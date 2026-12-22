@@ -1,0 +1,981 @@
+//! Architecture-aware LLVM 23 optimization, bitcode LTO, and native/cross-target
+//! machine code generation pipeline for Demantoid.
+//!
+//! Pipeline stages:
+//! 1. Pre-optimization IR line counting, optional unoptimized `.ll` dump, and RAII temp file setup.
+//! 2. Target CPU & feature resolution (`resolved_cpu` / `resolved_features`) with LLVM 23 normalization.
+//! 3. Native runtime (and Full-LTO C source) bitcode caching & linking via `clang -emit-llvm` + `llvm-link`.
+//! 4. Middle-end IR optimization via LLVM 23 `opt` across all 6 supported architectures.
+//! 5. Target machine codegen via `llc` (assembly or object file) and native linking via `clang` (`ld.lld`).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use demantoid_ast::{Diagnostic, Span};
+use demantoid_opt::{LtoMode, OptConfig, OptLevel, OptStats, TargetArch};
+
+static PIPELINE_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+static HAS_LLD: OnceLock<bool> = OnceLock::new();
+
+/// Link-time inputs: Demantoid C runtime, additional C/object inputs, and libraries.
+#[derive(Debug, Clone)]
+pub struct LinkConfig {
+    pub runtime_c_path: PathBuf,
+    pub c_sources: Vec<PathBuf>,
+    pub link_libs: Vec<String>,
+    pub link_dirs: Vec<String>,
+    pub auto_libs: Vec<String>,
+}
+
+/// Output artifact paths produced by the LLVM pipeline.
+#[derive(Debug, Clone)]
+pub struct EmitTargets<'a> {
+    pub output_path: &'a Path,
+    pub emit_llvm: Option<&'a Path>,       // Post-optimization LLVM IR (.ll)
+    pub emit_llvm_unopt: Option<&'a Path>, // Pre-optimization raw LLVM IR (.ll)
+    pub emit_bc: Option<&'a Path>,         // Post-optimization LLVM bitcode (.bc)
+    pub emit_asm: Option<&'a Path>,        // Post-optimization target assembly (.s)
+}
+
+impl Default for EmitTargets<'_> {
+    fn default() -> Self {
+        Self {
+            output_path: Path::new(""),
+            emit_llvm: None,
+            emit_llvm_unopt: None,
+            emit_bc: None,
+            emit_asm: None,
+        }
+    }
+}
+
+/// RAII guard that deterministically removes all temporary files on scope exit,
+/// including on early error returns.
+struct TempFileGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn make_temp(&mut self, prefix: &str, ext: &str) -> PathBuf {
+        let path = unique_temp_path(prefix, ext);
+        self.paths.push(path.clone());
+        path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
+    let seq = PIPELINE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}_{}_{}.{}", std::process::id(), seq, ext))
+}
+
+fn diag(msg: impl Into<String>) -> Vec<Diagnostic> {
+    vec![Diagnostic::new(msg, Span::default())]
+}
+
+fn run_tool(tool: &str, cmd: &mut Command, context: &str) -> Result<Output, Vec<Diagnostic>> {
+    let out = cmd
+        .output()
+        .map_err(|e| diag(format!("failed to invoke `{tool}` ({context}): {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let details = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(diag(format!(
+            "`{tool}` failed ({context}, status {}):\n{details}",
+            out.status
+        )));
+    }
+    Ok(out)
+}
+
+fn has_lld() -> bool {
+    *HAS_LLD.get_or_init(|| {
+        Command::new("ld.lld")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn fnv1a_64_init() -> u64 {
+    0xcbf2_9ce4_8422_2325
+}
+
+fn is_generic_cpu(cpu: &str) -> bool {
+    cpu.is_empty() || cpu.eq_ignore_ascii_case("generic")
+}
+
+/// Normalizes target feature names for LLVM 23 compatibility.
+fn normalize_features(target: TargetArch, features: Vec<String>) -> Vec<String> {
+    features
+        .into_iter()
+        .map(|feat| match (target, feat.as_str()) {
+            // AArch64 in LLVM 23 names full FP16 support `fullfp16` rather than `fp16`.
+            (TargetArch::Arm64, "+fp16") => "+fullfp16".to_string(),
+            (TargetArch::Arm64, "-fp16") => "-fullfp16".to_string(),
+            _ => feat,
+        })
+        .collect()
+}
+
+fn ir_defines_main(ir: &str) -> bool {
+    ir.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("define ") && trimmed.contains("@main(")
+    })
+}
+
+/// Builds the LLVM 23 `opt -passes=...` pipeline string for a given optimization level.
+///
+/// Note: LLVM 23 removed `default<Os>` and `default<Oz>`; size optimization uses
+/// `default<O2>` guided by `optsize`/`minsize` function attributes already in the IR.
+pub fn build_opt_pipeline(level: OptLevel, internalize: bool) -> Option<&'static str> {
+    match level {
+        OptLevel::O0 => None,
+        OptLevel::O1 => Some("default<O1>"),
+        OptLevel::O2 | OptLevel::Os | OptLevel::Oz => {
+            if internalize {
+                Some("internalize,default<O2>,globaldce")
+            } else {
+                Some("default<O2>")
+            }
+        }
+        OptLevel::O3 | OptLevel::Ofast => {
+            if internalize {
+                Some(
+                    "internalize,default<O3>,function(loop-distribute,loop-vectorize,slp-vectorizer,vector-combine,tailcallelim,aggressive-instcombine),globaldce,mergefunc",
+                )
+            } else {
+                Some(
+                    "default<O3>,function(loop-distribute,loop-vectorize,slp-vectorizer,vector-combine,tailcallelim,aggressive-instcombine),globaldce,mergefunc",
+                )
+            }
+        }
+    }
+}
+
+/// Builds architecture-aware LLVM 23 `llc` CLI arguments.
+pub fn llc_args(opt_cfg: &OptConfig, cpu: &str, mattr_arg: Option<&str>) -> Vec<String> {
+    let use_fast_math = opt_cfg.fast_math || opt_cfg.level.is_fast_math();
+    let mut args = Vec::with_capacity(8);
+
+    args.push(format!("-mtriple={}", opt_cfg.target.triple()));
+
+    if !is_generic_cpu(cpu) {
+        args.push(format!("-mcpu={cpu}"));
+    }
+
+    if let Some(mattr) = mattr_arg {
+        args.push(mattr.to_string());
+    }
+
+    args.push(format!("-O{}", opt_cfg.level.llvm_numeric().min(3)));
+
+    if matches!(
+        opt_cfg.target,
+        TargetArch::X86_64 | TargetArch::Arm64 | TargetArch::Riscv64
+    ) {
+        args.push("-relocation-model=pic".to_string());
+    }
+
+    // LLVM 23 X86 backend ignores --fp-contract (and emits a warning) in favor of IR
+    // fast-math flags; non-x86 backends (ARM64/ARM32/RISC-V/Wasm32) honor it cleanly.
+    if (opt_cfg.level.is_aggressive() || use_fast_math)
+        && !matches!(opt_cfg.target, TargetArch::X86_64 | TargetArch::X86)
+    {
+        args.push("-fp-contract=fast".to_string());
+    }
+
+    // Note: LLVM 23 removed `-enable-unsafe-fp-math`; IR fast-math flags drive unsafe
+    // FP transforms, while `--enable-no-trapping-fp-math` disables FP exception traps.
+    if use_fast_math {
+        args.push("--enable-no-trapping-fp-math".to_string());
+    }
+
+    args
+}
+
+fn clang_opt_flag(level: OptLevel) -> &'static str {
+    if level.is_minsize() {
+        "-Oz"
+    } else if level.is_size() {
+        "-Os"
+    } else {
+        match level {
+            OptLevel::O0 => "-O0",
+            OptLevel::O1 => "-O1",
+            OptLevel::O2 => "-O2",
+            OptLevel::O3 | OptLevel::Ofast => "-O3",
+            OptLevel::Os => "-Os",
+            OptLevel::Oz => "-Oz",
+        }
+    }
+}
+
+fn clang_bitcode_opt_flag(level: OptLevel) -> &'static str {
+    if level.is_minsize() {
+        "-Oz"
+    } else if level.is_size() {
+        "-Os"
+    } else {
+        "-O3"
+    }
+}
+
+fn append_clang_target_args(
+    cmd: &mut Command,
+    target: TargetArch,
+    cpu: &str,
+    features: &[String],
+    use_fast_math: bool,
+) {
+    if !is_generic_cpu(cpu) {
+        match target {
+            TargetArch::X86_64 | TargetArch::X86 => {
+                cmd.arg(format!("-march={cpu}"));
+            }
+            TargetArch::Arm64 | TargetArch::Arm32 => {
+                cmd.arg(format!("-mcpu={cpu}"));
+            }
+            TargetArch::Riscv64 | TargetArch::Wasm32 => {}
+        }
+    }
+
+    for feat in features {
+        if !feat.is_empty() {
+            cmd.arg("-Xclang")
+                .arg("-target-feature")
+                .arg("-Xclang")
+                .arg(feat);
+        }
+    }
+
+    if use_fast_math {
+        // Keep finite-math-only disabled so runtime `isnan()`/`isfinite()` remain sound.
+        cmd.arg("-ffast-math").arg("-fno-finite-math-only");
+    }
+}
+
+fn compile_c_to_bc(
+    c_path: &Path,
+    out_bc: &Path,
+    opt_cfg: &OptConfig,
+    cpu: &str,
+    features: &[String],
+    use_fast_math: bool,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut cmd = Command::new("clang");
+    cmd.arg("-std=c11")
+        .arg(clang_bitcode_opt_flag(opt_cfg.level))
+        .arg("-fno-math-errno");
+    append_clang_target_args(&mut cmd, opt_cfg.target, cpu, features, use_fast_math);
+    cmd.arg("-emit-llvm")
+        .arg("-c")
+        .arg(c_path)
+        .arg("-o")
+        .arg(out_bc);
+
+    run_tool(
+        "clang",
+        &mut cmd,
+        &format!("compile C bitcode `{}`", c_path.display()),
+    )?;
+    Ok(())
+}
+
+fn runtime_cache_hash(
+    runtime_bytes: &[u8],
+    opt_cfg: &OptConfig,
+    cpu: &str,
+    features: &[String],
+    use_fast_math: bool,
+) -> u64 {
+    let mut h = fnv1a_64_init();
+    h = fnv1a_64_update(h, b"dm-rt-bc-v1\0");
+    h = fnv1a_64_update(h, runtime_bytes);
+    h = fnv1a_64_update(h, b"\0");
+    h = fnv1a_64_update(h, opt_cfg.target.triple().as_bytes());
+    h = fnv1a_64_update(h, b"\0");
+    h = fnv1a_64_update(h, cpu.as_bytes());
+    h = fnv1a_64_update(h, b"\0");
+    for feat in features {
+        h = fnv1a_64_update(h, feat.as_bytes());
+        h = fnv1a_64_update(h, b",");
+    }
+    h = fnv1a_64_update(h, b"\0");
+    h = fnv1a_64_update(h, opt_cfg.level.as_flag().as_bytes());
+    h = fnv1a_64_update(h, &[u8::from(use_fast_math)]);
+    h
+}
+
+fn get_or_build_runtime_bc(
+    runtime_c_path: &Path,
+    opt_cfg: &OptConfig,
+    cpu: &str,
+    features: &[String],
+    use_fast_math: bool,
+    temps: &mut TempFileGuard,
+) -> Result<PathBuf, Vec<Diagnostic>> {
+    let runtime_bytes = std::fs::read(runtime_c_path).map_err(|e| {
+        diag(format!(
+            "failed to read runtime C source `{}`: {e}",
+            runtime_c_path.display()
+        ))
+    })?;
+
+    let hash = runtime_cache_hash(&runtime_bytes, opt_cfg, cpu, features, use_fast_math);
+    let cache_path = std::env::temp_dir().join(format!("dm_rt_cache_{hash:016x}.bc"));
+
+    if cache_path.is_file() {
+        return Ok(cache_path);
+    }
+
+    let tmp_bc = temps.make_temp("dm_rt_tmp", "bc");
+    compile_c_to_bc(runtime_c_path, &tmp_bc, opt_cfg, cpu, features, use_fast_math)?;
+
+    // Atomically publish into the shared temp cache so concurrent builds never observe
+    // a partially written bitcode file.
+    match std::fs::rename(&tmp_bc, &cache_path) {
+        Ok(()) => Ok(cache_path),
+        Err(_) if cache_path.is_file() => Ok(cache_path),
+        Err(_) => Ok(tmp_bc),
+    }
+}
+
+fn compile_c_sources_to_bc_parallel(
+    c_sources: &[PathBuf],
+    opt_cfg: &OptConfig,
+    cpu: &str,
+    features: &[String],
+    use_fast_math: bool,
+    temps: &mut TempFileGuard,
+) -> Result<(Vec<PathBuf>, Vec<bool>), Vec<Diagnostic>> {
+    let mut linked_flags = vec![false; c_sources.len()];
+    let mut jobs: Vec<(usize, &Path, PathBuf)> = Vec::new();
+
+    for (idx, path) in c_sources.iter().enumerate() {
+        let is_c_file = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("c"));
+        if is_c_file {
+            let out_bc = temps.make_temp("dm_csrc", "bc");
+            jobs.push((idx, path.as_path(), out_bc));
+        }
+    }
+
+    if jobs.is_empty() {
+        return Ok((Vec::new(), linked_flags));
+    }
+
+    let results: Vec<Result<(usize, PathBuf), Vec<Diagnostic>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|(idx, src_path, out_bc)| {
+                scope.spawn(move || {
+                    compile_c_to_bc(src_path, &out_bc, opt_cfg, cpu, features, use_fast_math)?;
+                    Ok((idx, out_bc))
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(res) => res,
+                Err(_) => Err(diag("parallel C bitcode compilation thread panicked")),
+            })
+            .collect()
+    });
+
+    let mut bc_paths = Vec::with_capacity(results.len());
+    let mut errors = Vec::new();
+    for res in results {
+        match res {
+            Ok((idx, bc_path)) => {
+                linked_flags[idx] = true;
+                bc_paths.push(bc_path);
+            }
+            Err(mut diags) => errors.append(&mut diags),
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    Ok((bc_paths, linked_flags))
+}
+
+/// Runs the complete LLVM 23 optimization, bitcode LTO, codegen, and linking pipeline.
+pub fn run_llvm_pipeline(
+    raw_ir: &str,
+    opt_cfg: &OptConfig,
+    link_cfg: &LinkConfig,
+    emit: &EmitTargets<'_>,
+    stats: &mut OptStats,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut temps = TempFileGuard::new();
+
+    // -------------------------------------------------------------------------
+    // Stage 1: Pre-Opt IR Counting & Optional Unoptimized IR Dump
+    // -------------------------------------------------------------------------
+    stats.ir_lines_before = raw_ir.lines().count();
+
+    if let Some(unopt_path) = emit.emit_llvm_unopt {
+        std::fs::write(unopt_path, raw_ir).map_err(|e| {
+            diag(format!(
+                "failed to write unoptimized LLVM IR `{}`: {e}",
+                unopt_path.display()
+            ))
+        })?;
+    }
+
+    let raw_ll_path = temps.make_temp("dm_raw", "ll");
+    std::fs::write(&raw_ll_path, raw_ir).map_err(|e| {
+        diag(format!(
+            "failed to write temporary LLVM IR `{}`: {e}",
+            raw_ll_path.display()
+        ))
+    })?;
+
+    // -------------------------------------------------------------------------
+    // Stage 2: Target CPU & Feature Resolution
+    // -------------------------------------------------------------------------
+    let cpu = opt_cfg
+        .target
+        .resolved_cpu(opt_cfg.cpu.as_deref(), opt_cfg.level);
+    let features = normalize_features(
+        opt_cfg.target,
+        opt_cfg
+            .target
+            .resolved_features(opt_cfg.cpu.as_deref(), &opt_cfg.features, opt_cfg.level),
+    );
+    let mattr_arg = if features.is_empty() {
+        None
+    } else {
+        Some(format!("-mattr={}", features.join(",")))
+    };
+    let use_fast_math = opt_cfg.fast_math || opt_cfg.level.is_fast_math();
+
+    // -------------------------------------------------------------------------
+    // Stage 3: Runtime (and Full-LTO C Source) Bitcode LTO Linking
+    // -------------------------------------------------------------------------
+    let mut runtime_linked_in_ir = false;
+    let mut c_sources_linked_in_ir = vec![false; link_cfg.c_sources.len()];
+    let mut opt_input_path = raw_ll_path.clone();
+
+    let should_link_runtime_bc = opt_cfg.target.supports_native_host_link()
+        && opt_cfg.lto != LtoMode::None
+        && opt_cfg.level != OptLevel::O0
+        && link_cfg.runtime_c_path.is_file();
+
+    if should_link_runtime_bc {
+        let rt_bc = get_or_build_runtime_bc(
+            &link_cfg.runtime_c_path,
+            opt_cfg,
+            &cpu,
+            &features,
+            use_fast_math,
+            &mut temps,
+        )?;
+
+        let extra_bc_paths = if opt_cfg.lto == LtoMode::Full && !link_cfg.c_sources.is_empty() {
+            let (bcs, flags) = compile_c_sources_to_bc_parallel(
+                &link_cfg.c_sources,
+                opt_cfg,
+                &cpu,
+                &features,
+                use_fast_math,
+                &mut temps,
+            )?;
+            c_sources_linked_in_ir = flags;
+            bcs
+        } else {
+            Vec::new()
+        };
+
+        let merged_bc = temps.make_temp("dm_merged", "bc");
+        let mut link_cmd = Command::new("llvm-link");
+        link_cmd.arg(&raw_ll_path).arg(&rt_bc);
+        for extra_bc in &extra_bc_paths {
+            link_cmd.arg(extra_bc);
+        }
+        link_cmd.arg("-o").arg(&merged_bc);
+
+        run_tool(
+            "llvm-link",
+            &mut link_cmd,
+            "merge Demantoid IR with runtime bitcode",
+        )?;
+
+        opt_input_path = merged_bc;
+        runtime_linked_in_ir = true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 4: LLVM 23 Middle-End IR Optimizer (`opt`) — All 6 Architectures
+    // -------------------------------------------------------------------------
+    let has_main = ir_defines_main(raw_ir);
+    let has_unlinked_c_sources = c_sources_linked_in_ir.iter().any(|&linked| !linked);
+    let can_internalize = runtime_linked_in_ir && has_main && !has_unlinked_c_sources;
+
+    let codegen_input_path: PathBuf = if let Some(pass_pipeline) =
+        build_opt_pipeline(opt_cfg.level, can_internalize)
+    {
+        let opt_bc = temps.make_temp("dm_opt", "bc");
+        let opt_start = Instant::now();
+
+        let mut opt_cmd = Command::new("opt");
+        opt_cmd.arg(format!("-passes={pass_pipeline}"));
+        if can_internalize && pass_pipeline.starts_with("internalize") {
+            opt_cmd.arg("-internalize-public-api-list=main");
+        }
+        opt_cmd.arg(format!("-mtriple={}", opt_cfg.target.triple()));
+        if !is_generic_cpu(&cpu) {
+            opt_cmd.arg(format!("-mcpu={cpu}"));
+        }
+        if let Some(ref mattr) = mattr_arg {
+            opt_cmd.arg(mattr);
+        }
+        opt_cmd.arg(&opt_input_path).arg("-o").arg(&opt_bc);
+
+        run_tool(
+            "opt",
+            &mut opt_cmd,
+            &format!(
+                "LLVM middle-end optimization ({}, {})",
+                opt_cfg.target.triple(),
+                opt_cfg.level.as_flag()
+            ),
+        )?;
+        stats.llvm_opt_ms = opt_start.elapsed().as_millis() as u64;
+
+        if let Some(bc_path) = emit.emit_bc {
+            std::fs::copy(&opt_bc, bc_path).map_err(|e| {
+                diag(format!(
+                    "failed to write optimized LLVM bitcode `{}`: {e}",
+                    bc_path.display()
+                ))
+            })?;
+        }
+
+        if emit.emit_llvm.is_some() || opt_cfg.emit_opt_report {
+            let mut dis_cmd = Command::new("llvm-dis");
+            dis_cmd.arg(&opt_bc).arg("-o").arg("-");
+            let dis_out = run_tool("llvm-dis", &mut dis_cmd, "disassemble optimized bitcode")?;
+            let dis_ir = String::from_utf8_lossy(&dis_out.stdout);
+            stats.ir_lines_after = dis_ir.lines().count();
+
+            if let Some(ll_path) = emit.emit_llvm {
+                std::fs::write(ll_path, dis_ir.as_bytes()).map_err(|e| {
+                    diag(format!(
+                        "failed to write optimized LLVM IR `{}`: {e}",
+                        ll_path.display()
+                    ))
+                })?;
+            }
+        }
+
+        opt_bc
+    } else {
+        // -O0: skip `opt`
+        stats.llvm_opt_ms = 0;
+        stats.ir_lines_after = stats.ir_lines_before;
+
+        if let Some(ll_path) = emit.emit_llvm {
+            std::fs::write(ll_path, raw_ir).map_err(|e| {
+                diag(format!(
+                    "failed to write LLVM IR `{}`: {e}",
+                    ll_path.display()
+                ))
+            })?;
+        }
+
+        if let Some(bc_path) = emit.emit_bc {
+            let mut as_cmd = Command::new("llvm-as");
+            as_cmd.arg(&raw_ll_path).arg("-o").arg(bc_path);
+            run_tool("llvm-as", &mut as_cmd, "assemble -O0 LLVM bitcode")?;
+        }
+
+        raw_ll_path
+    };
+
+    // -------------------------------------------------------------------------
+    // Stage 5: Architecture-Specific Machine Codegen (`llc`) & Linking (`clang`)
+    // -------------------------------------------------------------------------
+    let backend_args = llc_args(opt_cfg, &cpu, mattr_arg.as_deref());
+
+    if let Some(asm_path) = emit.emit_asm {
+        let mut llc_cmd = Command::new("llc");
+        llc_cmd
+            .args(&backend_args)
+            .arg("-filetype=asm")
+            .arg(&codegen_input_path)
+            .arg("-o")
+            .arg(asm_path);
+
+        run_tool(
+            "llc",
+            &mut llc_cmd,
+            &format!("emit assembly for {}", opt_cfg.target.triple()),
+        )?;
+        return Ok(());
+    }
+
+    if opt_cfg.target.supports_native_host_link() {
+        let obj_path = temps.make_temp("dm_obj", "o");
+        let mut llc_cmd = Command::new("llc");
+        llc_cmd
+            .args(&backend_args)
+            .arg("-filetype=obj")
+            .arg(&codegen_input_path)
+            .arg("-o")
+            .arg(&obj_path);
+
+        run_tool(
+            "llc",
+            &mut llc_cmd,
+            &format!("emit native object for {}", opt_cfg.target.triple()),
+        )?;
+
+        let mut link_cmd = Command::new("clang");
+        if has_lld() {
+            link_cmd.arg("-fuse-ld=lld");
+        }
+        link_cmd.arg(&obj_path);
+
+        let has_unlinked_c_file = link_cfg.c_sources.iter().enumerate().any(|(idx, path)| {
+            !c_sources_linked_in_ir.get(idx).copied().unwrap_or(false)
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("c"))
+        });
+
+        if !runtime_linked_in_ir || has_unlinked_c_file {
+            link_cmd
+                .arg(clang_opt_flag(opt_cfg.level))
+                .arg("-fno-math-errno");
+            append_clang_target_args(&mut link_cmd, opt_cfg.target, &cpu, &features, use_fast_math);
+        }
+
+        if !runtime_linked_in_ir {
+            link_cmd.arg(&link_cfg.runtime_c_path);
+        }
+
+        for (idx, c_src) in link_cfg.c_sources.iter().enumerate() {
+            if !c_sources_linked_in_ir.get(idx).copied().unwrap_or(false) {
+                link_cmd.arg(c_src);
+            }
+        }
+
+        for dir in &link_cfg.link_dirs {
+            link_cmd.arg(format!("-L{dir}"));
+        }
+        for lib in &link_cfg.link_libs {
+            link_cmd.arg(format!("-l{lib}"));
+        }
+        for lib in &link_cfg.auto_libs {
+            if !link_cfg.link_libs.contains(lib) {
+                link_cmd.arg(format!("-l{lib}"));
+            }
+        }
+
+        link_cmd.arg("-lm");
+        if opt_cfg.target.supports_pthreads() {
+            link_cmd.arg("-lpthread");
+        }
+        link_cmd.arg("-o").arg(emit.output_path);
+
+        run_tool("clang", &mut link_cmd, "native link")?;
+    } else {
+        // Cross-target object emission (x86 / ARM64 / ARM32 / RISC-V 64 / Wasm32)
+        let mut llc_cmd = Command::new("llc");
+        llc_cmd
+            .args(&backend_args)
+            .arg("-filetype=obj")
+            .arg(&codegen_input_path)
+            .arg("-o")
+            .arg(emit.output_path);
+
+        run_tool(
+            "llc",
+            &mut llc_cmd,
+            &format!("emit cross-target object for {}", opt_cfg.target.triple()),
+        )?;
+    }
+
+    drop(temps);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime_c_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/demantoid_rt.c")
+    }
+
+    fn empty_link_cfg() -> LinkConfig {
+        LinkConfig {
+            runtime_c_path: runtime_c_path(),
+            c_sources: Vec::new(),
+            link_libs: Vec::new(),
+            link_dirs: Vec::new(),
+            auto_libs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn opt_pipeline_strings_are_llvm23_valid() {
+        assert_eq!(build_opt_pipeline(OptLevel::O0, false), None);
+        assert_eq!(build_opt_pipeline(OptLevel::O0, true), None);
+        assert_eq!(build_opt_pipeline(OptLevel::O1, false), Some("default<O1>"));
+        assert_eq!(build_opt_pipeline(OptLevel::O2, false), Some("default<O2>"));
+        assert_eq!(build_opt_pipeline(OptLevel::Os, false), Some("default<O2>"));
+        assert_eq!(build_opt_pipeline(OptLevel::Oz, false), Some("default<O2>"));
+        assert_eq!(
+            build_opt_pipeline(OptLevel::O2, true),
+            Some("internalize,default<O2>,globaldce")
+        );
+        let o3 = build_opt_pipeline(OptLevel::O3, false).unwrap();
+        assert!(o3.starts_with("default<O3>,function("));
+        assert!(o3.contains("loop-vectorize"));
+        assert!(o3.ends_with(",globaldce,mergefunc"));
+
+        let o3_int = build_opt_pipeline(OptLevel::Ofast, true).unwrap();
+        assert!(o3_int.starts_with("internalize,default<O3>,function("));
+    }
+
+    #[test]
+    fn llc_args_respect_arch_and_llvm23_flags() {
+        let cfg_x64 = OptConfig::for_level(OptLevel::Ofast, TargetArch::X86_64);
+        let args_x64 = llc_args(&cfg_x64, "native", None);
+        assert!(args_x64.contains(&"-mtriple=x86_64-pc-linux-gnu".to_string()));
+        assert!(args_x64.contains(&"-mcpu=native".to_string()));
+        assert!(args_x64.contains(&"-O3".to_string()));
+        assert!(args_x64.contains(&"-relocation-model=pic".to_string()));
+        assert!(args_x64.contains(&"--enable-no-trapping-fp-math".to_string()));
+        assert!(!args_x64.contains(&"-fp-contract=fast".to_string()));
+        assert!(!args_x64.contains(&"-enable-unsafe-fp-math".to_string()));
+
+        let cfg_arm64 = OptConfig::for_level(OptLevel::O3, TargetArch::Arm64);
+        let args_arm64 = llc_args(&cfg_arm64, "neoverse-v2", Some("-mattr=+neon,+fullfp16"));
+        assert!(args_arm64.contains(&"-relocation-model=pic".to_string()));
+        assert!(args_arm64.contains(&"-fp-contract=fast".to_string()));
+
+        let cfg_wasm = OptConfig::for_level(OptLevel::O2, TargetArch::Wasm32);
+        let args_wasm = llc_args(&cfg_wasm, "generic", Some("-mattr=+simd128"));
+        assert!(!args_wasm.iter().any(|a| a.starts_with("-mcpu=")));
+        assert!(!args_wasm.contains(&"-relocation-model=pic".to_string()));
+    }
+
+    #[test]
+    fn normalize_features_handles_arm64_fp16() {
+        let out = normalize_features(
+            TargetArch::Arm64,
+            vec!["+neon".into(), "+fp16".into(), "-fp16".into()],
+        );
+        assert_eq!(out, vec!["+neon", "+fullfp16", "-fullfp16"]);
+    }
+
+    #[test]
+    fn end_to_end_native_x86_64_full_lto_and_emits() {
+        let ir = r#"target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @dm_puts_i64(i64)
+
+define i64 @dead_helper(i64 %x) {
+  %r = add i64 %x, 99
+  ret i64 %r
+}
+
+define i32 @main() {
+entry:
+  call void @dm_puts_i64(i64 42)
+  ret i32 0
+}
+"#;
+        let mut guard = TempFileGuard::new();
+        let bin = guard.make_temp("dm_test_bin", "out");
+        let ll_opt = guard.make_temp("dm_test_opt", "ll");
+        let ll_unopt = guard.make_temp("dm_test_unopt", "ll");
+        let bc_opt = guard.make_temp("dm_test_opt", "bc");
+
+        let mut cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        cfg.emit_opt_report = true;
+        let emit = EmitTargets {
+            output_path: &bin,
+            emit_llvm: Some(&ll_opt),
+            emit_llvm_unopt: Some(&ll_unopt),
+            emit_bc: Some(&bc_opt),
+            emit_asm: None,
+        };
+        let mut stats = OptStats::default();
+        run_llvm_pipeline(ir, &cfg, &empty_link_cfg(), &emit, &mut stats)
+            .expect("native O3 Full-LTO pipeline should succeed");
+
+        assert!(stats.ir_lines_before > 0);
+        assert!(stats.ir_lines_after > 0);
+        assert!(ll_opt.is_file());
+        assert!(ll_unopt.is_file());
+        assert!(bc_opt.is_file());
+
+        let opt_ir_text = std::fs::read_to_string(&ll_opt).unwrap();
+        assert!(!opt_ir_text.contains("@dead_helper"));
+
+        let run = Command::new(&bin).output().expect("execute built binary");
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+    }
+
+    #[test]
+    fn end_to_end_o0_skips_opt_and_emits_bitcode() {
+        let ir = r#"target triple = "x86_64-pc-linux-gnu"
+
+declare void @dm_puts_i64(i64)
+
+define i32 @main() {
+entry:
+  call void @dm_puts_i64(i64 7)
+  ret i32 0
+}
+"#;
+        let mut guard = TempFileGuard::new();
+        let bin = guard.make_temp("dm_test_o0", "out");
+        let bc = guard.make_temp("dm_test_o0", "bc");
+        let cfg = OptConfig::for_level(OptLevel::O0, TargetArch::X86_64);
+        let emit = EmitTargets {
+            output_path: &bin,
+            emit_bc: Some(&bc),
+            ..Default::default()
+        };
+        let mut stats = OptStats::default();
+        run_llvm_pipeline(ir, &cfg, &empty_link_cfg(), &emit, &mut stats)
+            .expect("O0 pipeline should succeed");
+
+        assert_eq!(stats.llvm_opt_ms, 0);
+        assert_eq!(stats.ir_lines_before, stats.ir_lines_after);
+        assert!(bc.is_file());
+
+        let run = Command::new(&bin).output().expect("execute O0 binary");
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "7");
+    }
+
+    #[test]
+    fn end_to_end_all_six_architectures_asm_and_cross_obj() {
+        let ir = r#"define i64 @add_mul(i64 %a, i64 %b) {
+entry:
+  %s = add i64 %a, %b
+  %m = mul i64 %s, 3
+  ret i64 %m
+}
+"#;
+        let targets = [
+            TargetArch::X86_64,
+            TargetArch::X86,
+            TargetArch::Arm64,
+            TargetArch::Arm32,
+            TargetArch::Riscv64,
+            TargetArch::Wasm32,
+        ];
+
+        let mut guard = TempFileGuard::new();
+        for target in targets {
+            let cfg = OptConfig::for_level(OptLevel::O3, target);
+            let asm = guard.make_temp(&format!("dm_asm_{target}"), "s");
+            let emit_asm = EmitTargets {
+                emit_asm: Some(&asm),
+                ..Default::default()
+            };
+            let mut stats = OptStats::default();
+            run_llvm_pipeline(ir, &cfg, &empty_link_cfg(), &emit_asm, &mut stats)
+                .unwrap_or_else(|e| panic!("asm failed for {target}: {e:?}"));
+            assert!(std::fs::metadata(&asm).unwrap().len() > 0);
+
+            if !target.supports_native_host_link() {
+                let obj = guard.make_temp(&format!("dm_obj_{target}"), "o");
+                let emit_obj = EmitTargets {
+                    output_path: &obj,
+                    ..Default::default()
+                };
+                let mut obj_stats = OptStats::default();
+                run_llvm_pipeline(ir, &cfg, &empty_link_cfg(), &emit_obj, &mut obj_stats)
+                    .unwrap_or_else(|e| panic!("obj failed for {target}: {e:?}"));
+                assert!(std::fs::metadata(&obj).unwrap().len() > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn end_to_end_full_lto_parallel_c_sources() {
+        let mut guard = TempFileGuard::new();
+        let c1 = guard.make_temp("dm_extra1", "c");
+        let c2 = guard.make_temp("dm_extra2", "c");
+        std::fs::write(&c1, "long long extra_a(long long x) { return x * 10; }\n").unwrap();
+        std::fs::write(&c2, "long long extra_b(long long x) { return x + 5; }\n").unwrap();
+
+        let ir = r#"target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-linux-gnu"
+
+declare i64 @extra_a(i64)
+declare i64 @extra_b(i64)
+declare void @dm_puts_i64(i64)
+
+define i32 @main() {
+entry:
+  %a = call i64 @extra_a(i64 4)
+  %b = call i64 @extra_b(i64 %a)
+  call void @dm_puts_i64(i64 %b)
+  ret i32 0
+}
+"#;
+        let bin = guard.make_temp("dm_csrc_lto", "out");
+        let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let mut link_cfg = empty_link_cfg();
+        link_cfg.c_sources = vec![c1, c2];
+        let emit = EmitTargets {
+            output_path: &bin,
+            ..Default::default()
+        };
+        let mut stats = OptStats::default();
+        run_llvm_pipeline(ir, &cfg, &link_cfg, &emit, &mut stats)
+            .expect("Full LTO with parallel C sources should succeed");
+
+        let run = Command::new(&bin).output().expect("execute binary");
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "45");
+    }
+}

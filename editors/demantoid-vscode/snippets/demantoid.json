@@ -1,0 +1,124 @@
+{
+  "Function Definition": {
+    "prefix": "def",
+    "body": [
+      "def ${1:name}(${2:arg: Int64}) -> ${3:Int64}",
+      "  $0",
+      "end"
+    ],
+    "description": "Define a Demantoid function"
+  },
+  "Verified Total Function": {
+    "prefix": "vdef",
+    "body": [
+      "verified total def ${1:name}(${2:x: Int64}) -> ${3:res}: ${4:Int64}",
+      "  requires ${5:x >= 0}",
+      "  ensures  ${6:res >= 0}",
+      "",
+      "  $0",
+      "end"
+    ],
+    "description": "Define a Lean 4 verified total function with requires/ensures contracts"
+  },
+  "Struct Definition": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name}",
+      "  ${2:field}: ${3:Int64}",
+      "  $0",
+      "end"
+    ],
+    "description": "Define an owning MVS struct"
+  },
+  "View Struct Definition": {
+    "prefix": "vstruct",
+    "body": [
+      "view struct ${1:Name}",
+      "  ${2:slice}: ${3:Str}",
+      "  $0",
+      "end"
+    ],
+    "description": "Define a zero-copy second-class view struct (no <'a> lifetimes)"
+  },
+  "Trait Definition": {
+    "prefix": "trait",
+    "body": [
+      "trait ${1:Drawable}",
+      "  def ${2:draw}(${3:mut canvas: Canvas})$0",
+      "end"
+    ],
+    "description": "Define a trait"
+  },
+  "Trait Implementation": {
+    "prefix": "impl",
+    "body": [
+      "impl ${1:Trait} for ${2:Type}",
+      "  def ${3:method}${4: -> ${5:Unit}}",
+      "    $0",
+      "  end",
+      "end"
+    ],
+    "description": "Implement a trait for a struct or type"
+  },
+  "Trait Delegation via Field": {
+    "prefix": "implvia",
+    "body": [
+      "impl ${1:Trait} for ${2:Type} via @${3:field}$0"
+    ],
+    "description": "Delegate an entire trait implementation to a struct field"
+  },
+  "Extern Spec (C FFI)": {
+    "prefix": "extern",
+    "body": [
+      "extern_spec(\"${1:libc}\"${2:, link: \"${3:c}\"})",
+      "  def ${4:fn_name}(${5:arg: CStr}) -> ${6:Int32}${7: as \"${8:c_symbol}\"}",
+      "  $0",
+      "end"
+    ],
+    "description": "Declare external C FFI function specifications with optional auto-link and symbol alias"
+  },
+  "Lexical Arena Region": {
+    "prefix": "region",
+    "body": [
+      "region do |${1:arena}|",
+      "  $0",
+      "end"
+    ],
+    "description": "Create a lexically scoped arena region for phase memory"
+  },
+  "Structured Concurrency Task Scope": {
+    "prefix": "tscope",
+    "body": [
+      "task_scope do |${1:s}|",
+      "  ${2:t1} = ${1:s}.spawn { ${3:expr1} }",
+      "  ${4:t2} = ${1:s}.spawn { ${5:expr2} }",
+      "  (${2:t1}.join, ${4:t2}.join)$0",
+      "end"
+    ],
+    "description": "Structured concurrency scope with automatic join before exit"
+  },
+  "Match Expression": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value}",
+      "when ${2:Some(v)}",
+      "  ${3:v}",
+      "when ${4:None}",
+      "  $0",
+      "end"
+    ],
+    "description": "Pattern matching with match/when/end"
+  },
+  "Main Entry Point": {
+    "prefix": "main",
+    "body": [
+      "module ${1:Main}",
+      "",
+      "def main -> Int64",
+      "  $0",
+      "  0",
+      "end"
+    ],
+    "description": "Demantoid module header and main entry point"
+  }
+}

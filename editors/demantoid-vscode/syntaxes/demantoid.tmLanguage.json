@@ -1,0 +1,470 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Demantoid",
+  "scopeName": "source.demantoid",
+  "fileTypes": [
+    "dm"
+  ],
+  "patterns": [
+    { "include": "#attributes" },
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#numbers" },
+    { "include": "#declarations" },
+    { "include": "#verification-keywords" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#instance-variables" },
+    { "include": "#symbols" },
+    { "include": "#types" },
+    { "include": "#functions" },
+    { "include": "#block-params" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "attributes": {
+      "name": "meta.attribute.demantoid",
+      "begin": "(#\\[)",
+      "beginCaptures": {
+        "1": { "name": "punctuation.definition.attribute.begin.demantoid" }
+      },
+      "end": "(\\])",
+      "endCaptures": {
+        "1": { "name": "punctuation.definition.attribute.end.demantoid" }
+      },
+      "patterns": [
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        {
+          "name": "entity.other.attribute-name.demantoid",
+          "match": "\\b[a-zA-Z_][a-zA-Z0-9_]*\\b"
+        },
+        {
+          "name": "punctuation.section.parens.begin.demantoid",
+          "match": "\\("
+        },
+        {
+          "name": "punctuation.section.parens.end.demantoid",
+          "match": "\\)"
+        },
+        {
+          "name": "punctuation.separator.comma.demantoid",
+          "match": ","
+        }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.demantoid",
+          "match": "#(?!\\[).*$"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.demantoid",
+      "begin": "\"",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.string.begin.demantoid" }
+      },
+      "end": "\"",
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.string.end.demantoid" }
+      },
+      "patterns": [
+        {
+          "name": "constant.character.escape.demantoid",
+          "match": "\\\\(?:[nrt0\\\\\"'#]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\\{[0-9a-fA-F]+\\})"
+        },
+        {
+          "name": "meta.embedded.line.demantoid",
+          "contentName": "source.demantoid.embedded",
+          "begin": "#\\{",
+          "beginCaptures": {
+            "0": { "name": "punctuation.section.embedded.begin.demantoid" }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": { "name": "punctuation.section.embedded.end.demantoid" }
+          },
+          "patterns": [
+            { "include": "#nested-braces" },
+            { "include": "$self" }
+          ]
+        }
+      ]
+    },
+    "nested-braces": {
+      "begin": "\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.braces.begin.demantoid" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.braces.end.demantoid" }
+      },
+      "patterns": [
+        { "include": "#nested-braces" },
+        { "include": "$self" }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.char.demantoid",
+      "match": "(')(?:(\\\\(?:[nrt0\\\\'\"]|x[0-9a-fA-F]{2}))|([^'\\\\]))(')",
+      "captures": {
+        "1": { "name": "punctuation.definition.char.begin.demantoid" },
+        "2": { "name": "constant.character.escape.demantoid" },
+        "4": { "name": "punctuation.definition.char.end.demantoid" }
+      }
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.demantoid",
+          "match": "\\b(0[xX][0-9a-fA-F][0-9a-fA-F_]*)(_?(?:[iu](?:8|16|32|64|128|size)|f(?:32|64)))?\\b",
+          "captures": {
+            "1": { "name": "constant.numeric.hex.demantoid" },
+            "2": { "name": "storage.type.numeric.suffix.demantoid" }
+          }
+        },
+        {
+          "name": "constant.numeric.binary.demantoid",
+          "match": "\\b(0[bB][01][01_]*)(_?(?:[iu](?:8|16|32|64|128|size)))?\\b",
+          "captures": {
+            "1": { "name": "constant.numeric.binary.demantoid" },
+            "2": { "name": "storage.type.numeric.suffix.demantoid" }
+          }
+        },
+        {
+          "name": "constant.numeric.float.demantoid",
+          "match": "\\b([0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?)(_?f(?:32|64))?\\b",
+          "captures": {
+            "1": { "name": "constant.numeric.float.demantoid" },
+            "2": { "name": "storage.type.numeric.suffix.demantoid" }
+          }
+        },
+        {
+          "name": "constant.numeric.integer.demantoid",
+          "match": "\\b([0-9][0-9_]*)(_?(?:[iu](?:8|16|32|64|128|size)|f(?:32|64)))?\\b",
+          "captures": {
+            "1": { "name": "constant.numeric.integer.demantoid" },
+            "2": { "name": "storage.type.numeric.suffix.demantoid" }
+          }
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(def)\\s+([a-z_][a-zA-Z0-9_]*[?!]?)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.demantoid" },
+            "2": { "name": "entity.name.function.demantoid" }
+          }
+        },
+        {
+          "match": "\\b(view)\\s+(struct)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.view.demantoid" },
+            "2": { "name": "keyword.declaration.struct.demantoid" },
+            "3": { "name": "entity.name.type.struct.demantoid" }
+          }
+        },
+        {
+          "match": "\\b(struct)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.struct.demantoid" },
+            "2": { "name": "entity.name.type.struct.demantoid" }
+          }
+        },
+        {
+          "match": "\\b(enum)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.enum.demantoid" },
+            "2": { "name": "entity.name.type.enum.demantoid" }
+          }
+        },
+        {
+          "match": "\\b(trait)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.trait.demantoid" },
+            "2": { "name": "entity.name.type.trait.demantoid" }
+          }
+        },
+        {
+          "match": "\\b(type)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.demantoid" },
+            "2": { "name": "entity.name.type.alias.demantoid" }
+          }
+        },
+        {
+          "match": "\\b(module)\\s+([A-Z][a-zA-Z0-9_.]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.module.demantoid" },
+            "2": { "name": "entity.name.namespace.demantoid" }
+          }
+        },
+        {
+          "match": "\\b(import|using)\\s+([a-zA-Z_][a-zA-Z0-9_.]*)",
+          "captures": {
+            "1": { "name": "keyword.control.import.demantoid" },
+            "2": { "name": "entity.name.namespace.demantoid" }
+          }
+        },
+        {
+          "match": "\\b(const)\\s+([A-Z_][A-Z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.const.demantoid" },
+            "2": { "name": "constant.other.caps.demantoid" }
+          }
+        }
+      ]
+    },
+    "verification-keywords": {
+      "patterns": [
+        {
+          "name": "storage.modifier.verification.demantoid",
+          "match": "\\b(verified|total|pure|spec|trusted|no_alloc)\\b"
+        },
+        {
+          "name": "keyword.control.verification.demantoid",
+          "match": "\\b(requires|ensures|invariant|decreases|proof|forall|in)\\b"
+        },
+        {
+          "name": "support.function.verification.demantoid",
+          "match": "\\b(old)\\b"
+        },
+        {
+          "name": "keyword.other.ffi.demantoid",
+          "match": "\\b(extern_spec|as)\\b"
+        },
+        {
+          "name": "keyword.other.ffi.link.demantoid",
+          "match": "\\b(link)(?=\\s*:)"
+        },
+        {
+          "name": "entity.other.attribute-name.verification.demantoid",
+          "match": "\\b(reason)(?=\\s*:)"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.demantoid",
+          "match": "\\b(if|elsif|else|then|unless|while|match|when|return|break|next|do|end|try|or|defer|region|task_scope)\\b"
+        },
+        {
+          "name": "keyword.other.demantoid",
+          "match": "\\b(module|import|using|impl|for|via|delegate|to|extend|where)\\b"
+        },
+        {
+          "name": "storage.modifier.demantoid",
+          "match": "\\b(pub|mut|take|uses|view|any|const|type|def|struct|enum|trait)\\b"
+        },
+        {
+          "name": "variable.language.self.demantoid",
+          "match": "\\bself\\b"
+        },
+        {
+          "name": "support.type.self.demantoid",
+          "match": "\\bSelf\\b"
+        },
+        {
+          "name": "support.function.builtin.demantoid",
+          "match": "\\b(assert|puts|eputs|print|eprint|spawn_detached)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.demantoid",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.language.nil.demantoid",
+          "match": "\\bnil\\b"
+        }
+      ]
+    },
+    "instance-variables": {
+      "name": "variable.other.member.demantoid",
+      "match": "(@)([a-zA-Z_][a-zA-Z0-9_]*)",
+      "captures": {
+        "1": { "name": "punctuation.definition.variable.demantoid" },
+        "2": { "name": "variable.other.member.demantoid" }
+      }
+    },
+    "symbols": {
+      "name": "constant.other.symbol.demantoid",
+      "match": "(?<![a-zA-Z0-9_:])(:)([a-zA-Z_][a-zA-Z0-9_]*[?!]?)",
+      "captures": {
+        "1": { "name": "punctuation.definition.symbol.demantoid" },
+        "2": { "name": "constant.other.symbol.demantoid" }
+      }
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.option-result.demantoid",
+          "match": "\\b(Option|Result)\\b"
+        },
+        {
+          "name": "support.constant.variant.demantoid",
+          "match": "\\b(Some|None|Ok|Err|Unit)\\b"
+        },
+        {
+          "name": "support.type.primitive.demantoid",
+          "match": "\\b(Bool|Char|Int|Int8|Int16|Int32|Int64|Int128|UInt8|UInt16|UInt32|UInt64|UInt128|ISize|USize|Size|Float32|Float64|String|Str|StringBuf|Bytes|ByteSlice|Slice|Array|FixedArray|Hash|Pool|Handle|Shared|Ref|Arena|Channel|Path|CStr|RawPtr|Ptr|MmioReg|MmioReadReg|Seq|Drop|Copy|Ffi)\\b"
+        },
+        {
+          "name": "constant.other.caps.demantoid",
+          "match": "\\b[A-Z][A-Z0-9_]{1,}\\b"
+        },
+        {
+          "name": "entity.name.type.demantoid",
+          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.predicate.demantoid",
+          "match": "\\b([a-z_][a-zA-Z0-9_]*\\?)(?![.?])"
+        },
+        {
+          "name": "entity.name.function.mutating.demantoid",
+          "match": "\\b([a-z_][a-zA-Z0-9_]*!)(?!=)"
+        },
+        {
+          "name": "entity.name.function.call.demantoid",
+          "match": "\\b([a-z_][a-zA-Z0-9_]*)(?=\\s*\\()"
+        }
+      ]
+    },
+    "block-params": {
+      "match": "(?<=\\bdo\\s|\\{)\\s*(\\|)([^|\\n]*)(\\|)",
+      "captures": {
+        "1": { "name": "punctuation.separator.block-params.begin.demantoid" },
+        "2": {
+          "patterns": [
+            {
+              "name": "variable.parameter.block.demantoid",
+              "match": "\\b[a-z_][a-zA-Z0-9_]*\\b"
+            },
+            {
+              "name": "punctuation.separator.comma.demantoid",
+              "match": ","
+            }
+          ]
+        },
+        "3": { "name": "punctuation.separator.block-params.end.demantoid" }
+      }
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.implication.demantoid",
+          "match": "==>"
+        },
+        {
+          "name": "keyword.operator.arrow.demantoid",
+          "match": "->"
+        },
+        {
+          "name": "keyword.operator.optional.demantoid",
+          "match": "\\?\\?|\\?\\.|&\\."
+        },
+        {
+          "name": "keyword.operator.range.demantoid",
+          "match": "\\.\\.\\.|\\.\\."
+        },
+        {
+          "name": "keyword.operator.shift.demantoid",
+          "match": "<<|>>"
+        },
+        {
+          "name": "keyword.operator.assignment.compound.demantoid",
+          "match": "\\+=|-=|\\*=|/="
+        },
+        {
+          "name": "keyword.operator.comparison.demantoid",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.logical.demantoid",
+          "match": "&&|\\|\\||!"
+        },
+        {
+          "name": "keyword.operator.assignment.demantoid",
+          "match": "="
+        },
+        {
+          "name": "keyword.operator.arithmetic.demantoid",
+          "match": "[+\\-*/%]"
+        },
+        {
+          "name": "keyword.operator.bitwise.demantoid",
+          "match": "[&|^]"
+        },
+        {
+          "name": "keyword.operator.optional.type.demantoid",
+          "match": "\\?"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.accessor.namespace.demantoid",
+          "match": "::"
+        },
+        {
+          "name": "punctuation.accessor.dot.demantoid",
+          "match": "\\."
+        },
+        {
+          "name": "punctuation.separator.colon.demantoid",
+          "match": ":"
+        },
+        {
+          "name": "punctuation.separator.comma.demantoid",
+          "match": ","
+        },
+        {
+          "name": "punctuation.terminator.statement.demantoid",
+          "match": ";"
+        },
+        {
+          "name": "punctuation.section.parens.begin.demantoid",
+          "match": "\\("
+        },
+        {
+          "name": "punctuation.section.parens.end.demantoid",
+          "match": "\\)"
+        },
+        {
+          "name": "punctuation.section.brackets.begin.demantoid",
+          "match": "\\["
+        },
+        {
+          "name": "punctuation.section.brackets.end.demantoid",
+          "match": "\\]"
+        },
+        {
+          "name": "punctuation.section.braces.begin.demantoid",
+          "match": "\\{"
+        },
+        {
+          "name": "punctuation.section.braces.end.demantoid",
+          "match": "\\}"
+        }
+      ]
+    }
+  }
+}

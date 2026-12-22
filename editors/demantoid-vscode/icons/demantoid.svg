@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bgGlow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#072219"/>
+      <stop offset="100%" stop-color="#0d3b2a"/>
+    </linearGradient>
+    <linearGradient id="crownTop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a7f3d0"/>
+      <stop offset="50%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="crownLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="crownRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="tableFace" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#d1fae5"/>
+      <stop offset="40%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="pavilionLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#065f46"/>
+    </linearGradient>
+    <linearGradient id="pavilionCenter" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="55%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#022c22"/>
+    </linearGradient>
+    <linearGradient id="pavilionRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#047857"/>
+      <stop offset="100%" stop-color="#022c22"/>
+    </linearGradient>
+    <linearGradient id="rimHighlight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ecfdf5" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#6ee7b7" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Subtle dark emerald badge -->
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#bgGlow)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="23.25" fill="none" stroke="#10b981" stroke-opacity="0.32" stroke-width="1.5"/>
+
+  <!-- Demantoid Garnet Faceted Gemstone -->
+  <!-- Outer crown & pavilion silhouette -->
+  <polygon points="36,24 92,24 110,50 64,108 18,50" fill="#064e3b"/>
+
+  <!-- Crown facets -->
+  <polygon points="36,24 46,35 18,50" fill="url(#crownLeft)"/>
+  <polygon points="36,24 92,24 82,35 46,35" fill="url(#crownTop)"/>
+  <polygon points="92,24 110,50 82,35" fill="url(#crownRight)"/>
+
+  <!-- Upper girdle transitional facets -->
+  <polygon points="18,50 46,35 42,50" fill="#a7f3d0" fill-opacity="0.85"/>
+  <polygon points="110,50 82,35 86,50" fill="#059669"/>
+
+  <!-- Central table facet -->
+  <polygon points="46,35 82,35 86,50 42,50" fill="url(#tableFace)"/>
+
+  <!-- Pavilion facets -->
+  <polygon points="18,50 42,50 64,108" fill="url(#pavilionLeft)"/>
+  <polygon points="42,50 86,50 64,108" fill="url(#pavilionCenter)"/>
+  <polygon points="86,50 110,50 64,108" fill="url(#pavilionRight)"/>
+
+  <!-- Internal dispersion light planes (Demantoid's signature fire) -->
+  <polygon points="46,35 64,50 42,50" fill="#ecfdf5" fill-opacity="0.32"/>
+  <polygon points="42,50 64,50 64,108" fill="#6ee7b7" fill-opacity="0.16"/>
+  <polygon points="82,35 86,50 64,50" fill="#047857" fill-opacity="0.28"/>
+
+  <!-- Crisp facet edge strokes -->
+  <g fill="none" stroke="url(#rimHighlight)" stroke-width="1.35" stroke-linejoin="round">
+    <polygon points="36,24 92,24 110,50 64,108 18,50"/>
+    <polyline points="18,50 110,50"/>
+    <polyline points="36,24 46,35 82,35 92,24"/>
+    <polyline points="46,35 42,50 64,108 86,50 82,35"/>
+  </g>
+
+  <!-- Specular sparkle star -->
+  <path d="M44 26 L46 31 L51 33 L46 35 L44 40 L42 35 L37 33 L42 31 Z" fill="#ffffff" fill-opacity="0.92"/>
+</svg>

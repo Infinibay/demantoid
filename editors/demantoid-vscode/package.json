@@ -1,0 +1,135 @@
+{
+  "name": "demantoid-lang",
+  "displayName": "Demantoid Language",
+  "description": "Language support for Demantoid (.dm): Ruby ergonomics, Mutable Value Semantics (zero-GC), LLVM native compilation, and Lean 4 formal verification.",
+  "version": "0.1.0",
+  "publisher": "demantoid",
+  "license": "MIT",
+  "icon": "icons/demantoid.svg",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters"
+  ],
+  "keywords": [
+    "demantoid",
+    "dm",
+    "ruby",
+    "mvs",
+    "llvm",
+    "lean4",
+    "formal-verification",
+    "systems"
+  ],
+  "activationEvents": [
+    "onLanguage:demantoid",
+    "onCommand:demantoid.runFile",
+    "onCommand:demantoid.verifyFile",
+    "onCommand:demantoid.auditFile",
+    "onCommand:demantoid.restartLsp"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "demantoid",
+        "aliases": [
+          "Demantoid",
+          "demantoid"
+        ],
+        "extensions": [
+          ".dm"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/demantoid.svg",
+          "dark": "./icons/demantoid.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "demantoid",
+        "scopeName": "source.demantoid",
+        "path": "./syntaxes/demantoid.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "demantoid",
+        "path": "./snippets/demantoid.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "demantoid.runFile",
+        "title": "Demantoid: Run Current File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "demantoid.verifyFile",
+        "title": "Demantoid: Verify with Lean 4",
+        "icon": "$(verified)"
+      },
+      {
+        "command": "demantoid.auditFile",
+        "title": "Demantoid: Audit TCB",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "demantoid.restartLsp",
+        "title": "Demantoid: Restart Language Server",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "demantoid.runFile",
+          "when": "resourceLangId == demantoid",
+          "group": "navigation@1"
+        },
+        {
+          "command": "demantoid.verifyFile",
+          "when": "resourceLangId == demantoid",
+          "group": "navigation@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "demantoid.runFile",
+          "when": "resourceLangId == demantoid",
+          "group": "demantoid@1"
+        },
+        {
+          "command": "demantoid.verifyFile",
+          "when": "resourceLangId == demantoid",
+          "group": "demantoid@2"
+        },
+        {
+          "command": "demantoid.auditFile",
+          "when": "resourceLangId == demantoid",
+          "group": "demantoid@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Demantoid",
+      "properties": {
+        "demantoid.compilerPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the Demantoid compiler (`dm`) executable. Leave empty to auto-discover `<workspace>/target/release/dm`, `<workspace>/target/debug/dm`, or `dm` on PATH."
+        },
+        "demantoid.enableLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in zero-dependency Demantoid LSP client (`dm lsp`) for live diagnostics, hover, completion, and go-to-definition."
+        }
+      }
+    }
+  }
+}

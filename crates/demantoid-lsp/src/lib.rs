@@ -1,0 +1,1002 @@
+pub mod analysis;
+pub mod json;
+pub mod text;
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use demantoid_ast::Diagnostic;
+
+use crate::analysis::{compute_completion, compute_definition, compute_hover, DocState, StdCatalog};
+use crate::json::{parse_json, JsonValue};
+use crate::text::{uri_to_path, Position};
+
+pub struct LspServer {
+    docs: HashMap<String, DocState>,
+    catalog: StdCatalog,
+    shutdown_requested: bool,
+}
+
+impl LspServer {
+    pub fn new(std_root: Option<PathBuf>) -> Self {
+        Self {
+            docs: HashMap::new(),
+            catalog: StdCatalog::load(std_root),
+            shutdown_requested: false,
+        }
+    }
+
+    /// Run the JSON-RPC 2.0 LSP loop over arbitrary `BufRead` / `Write` streams.
+    pub fn run<R: BufRead, W: Write>(&mut self, reader: &mut R, writer: &mut W) -> io::Result<()> {
+        while let Some(body) = read_rpc_message(reader)? {
+            let msg = match parse_json(&body) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let should_exit = self.handle_message(&msg, writer)?;
+            if should_exit {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_message<W: Write>(&mut self, msg: &JsonValue, writer: &mut W) -> io::Result<bool> {
+        let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
+            return Ok(false);
+        };
+        let id = msg.get("id").cloned();
+        let params = msg.get("params");
+
+        match method {
+            "initialize" => {
+                // Discover `std/` from workspace root if not already configured.
+                if self.catalog.std_root.is_none() {
+                    let root = params
+                        .and_then(|p| p.get("rootUri").and_then(|u| u.as_str()).and_then(uri_to_path))
+                        .or_else(|| {
+                            params
+                                .and_then(|p| p.get("rootPath").and_then(|r| r.as_str()))
+                                .map(PathBuf::from)
+                        });
+                    if let Some(root_dir) = root {
+                        if let Some(std_dir) = find_std_from(&root_dir) {
+                            self.catalog.reload_if_needed(Some(std_dir));
+                        }
+                    }
+                }
+
+                let result = JsonValue::obj(vec![
+                    (
+                        "capabilities",
+                        JsonValue::obj(vec![
+                            ("textDocumentSync", 1i64.into()),
+                            ("hoverProvider", true.into()),
+                            ("definitionProvider", true.into()),
+                            (
+                                "completionProvider",
+                                JsonValue::obj(vec![(
+                                    "triggerCharacters",
+                                    JsonValue::Array(vec![".".into(), "@".into(), ":".into()]),
+                                )]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "serverInfo",
+                        JsonValue::obj(vec![
+                            ("name", "demantoid-lsp".into()),
+                            ("version", "0.2.0".into()),
+                        ]),
+                    ),
+                ]);
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            "initialized" => {}
+            "shutdown" => {
+                self.shutdown_requested = true;
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, JsonValue::Null)?;
+                }
+            }
+            "exit" => {
+                return Ok(true);
+            }
+            "textDocument/didOpen" => {
+                if let Some(td) = params.and_then(|p| p.get("textDocument")) {
+                    if let (Some(uri), Some(text)) = (
+                        td.get("uri").and_then(|v| v.as_str()),
+                        td.get("text").and_then(|v| v.as_str()),
+                    ) {
+                        self.try_discover_std_from_uri(uri);
+                        let mut doc = DocState::new(uri.to_string(), text.to_string());
+                        let diags = doc.analyze(self.catalog.std_root.as_deref());
+                        publish_diagnostics(writer, &doc, &diags)?;
+                        self.docs.insert(uri.to_string(), doc);
+                    }
+                }
+            }
+            "textDocument/didChange" => {
+                if let (Some(uri), Some(changes)) = (
+                    params
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|td| td.get("uri"))
+                        .and_then(|v| v.as_str()),
+                    params
+                        .and_then(|p| p.get("contentChanges"))
+                        .and_then(|v| v.as_array()),
+                ) {
+                    if let Some(new_text) = changes
+                        .last()
+                        .and_then(|c| c.get("text"))
+                        .and_then(|v| v.as_str())
+                    {
+                        self.try_discover_std_from_uri(uri);
+                        let doc = self
+                            .docs
+                            .entry(uri.to_string())
+                            .or_insert_with(|| DocState::new(uri.to_string(), String::new()));
+                        doc.update_text(new_text.to_string());
+                        let diags = doc.analyze(self.catalog.std_root.as_deref());
+                        publish_diagnostics(writer, doc, &diags)?;
+                    }
+                }
+            }
+            "textDocument/didSave" => {
+                if let Some(uri) = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(|v| v.as_str())
+                {
+                    let saved_text = params
+                        .and_then(|p| p.get("text"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    if let Some(doc) = self.docs.get_mut(uri) {
+                        if let Some(t) = saved_text {
+                            doc.update_text(t);
+                        }
+                        let diags = doc.analyze(self.catalog.std_root.as_deref());
+                        publish_diagnostics(writer, doc, &diags)?;
+                    }
+                }
+            }
+            "textDocument/didClose" => {
+                if let Some(uri) = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(|v| v.as_str())
+                {
+                    self.docs.remove(uri);
+                    write_rpc_notification(
+                        writer,
+                        "textDocument/publishDiagnostics",
+                        JsonValue::obj(vec![
+                            ("uri", uri.into()),
+                            ("diagnostics", JsonValue::Array(Vec::new())),
+                        ]),
+                    )?;
+                }
+            }
+            "textDocument/hover" => {
+                let result = extract_uri_and_pos(params)
+                    .and_then(|(uri, pos)| {
+                        self.docs
+                            .get(uri)
+                            .and_then(|doc| compute_hover(doc, pos, &self.catalog))
+                    })
+                    .unwrap_or(JsonValue::Null);
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            "textDocument/definition" => {
+                let result = extract_uri_and_pos(params)
+                    .and_then(|(uri, pos)| {
+                        self.docs
+                            .get(uri)
+                            .and_then(|doc| compute_definition(doc, pos, &self.catalog))
+                    })
+                    .unwrap_or(JsonValue::Null);
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            "textDocument/completion" => {
+                let result = extract_uri_and_pos(params)
+                    .and_then(|(uri, pos)| {
+                        self.docs
+                            .get(uri)
+                            .map(|doc| compute_completion(doc, pos, &self.catalog))
+                    })
+                    .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            _ => {
+                if let Some(req_id) = id {
+                    write_rpc_error(writer, req_id, -32601, &format!("method not found: {method}"))?;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn try_discover_std_from_uri(&mut self, uri: &str) {
+        if self.catalog.std_root.is_some() {
+            return;
+        }
+        if let Some(p) = uri_to_path(uri) {
+            if let Some(parent) = p.parent() {
+                if let Some(std_dir) = find_std_from(parent) {
+                    self.catalog.reload_if_needed(Some(std_dir));
+                }
+            }
+        }
+    }
+}
+
+fn find_std_from(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let cand = dir.join("std");
+        if cand.is_dir() && cand.join("prelude.dm").exists() {
+            return Some(cand);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn extract_uri_and_pos(params: Option<&JsonValue>) -> Option<(&str, Position)> {
+    let p = params?;
+    let uri = p.get("textDocument")?.get("uri")?.as_str()?;
+    let pos_obj = p.get("position")?;
+    let line = pos_obj.get("line")?.as_usize()?;
+    let character = pos_obj.get("character")?.as_usize()?;
+    Some((uri, Position { line, character }))
+}
+
+fn publish_diagnostics<W: Write>(
+    writer: &mut W,
+    doc: &DocState,
+    diags: &[Diagnostic],
+) -> io::Result<()> {
+    let items: Vec<JsonValue> = diags
+        .iter()
+        .map(|d| {
+            let range = doc.line_index.span_to_range(&doc.text, d.span);
+            JsonValue::obj(vec![
+                ("range", range.to_json()),
+                ("severity", 1i64.into()), // DiagnosticSeverity::Error
+                ("source", "demantoid".into()),
+                ("message", d.message.clone().into()),
+            ])
+        })
+        .collect();
+
+    write_rpc_notification(
+        writer,
+        "textDocument/publishDiagnostics",
+        JsonValue::obj(vec![
+            ("uri", doc.uri.clone().into()),
+            ("diagnostics", JsonValue::Array(items)),
+        ]),
+    )
+}
+
+/// Entrypoint for `dm lsp`: runs the JSON-RPC 2.0 Language Server on stdin/stdout.
+pub fn run_stdio_server(std_root: Option<PathBuf>) -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut server = LspServer::new(std_root);
+    server.run(&mut reader, &mut writer)
+}
+
+// ============================================================================
+// JSON-RPC 2.0 Content-Length Framing
+// ============================================================================
+
+pub fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut content_length: Option<usize> = None;
+    let mut header_line = String::new();
+
+    loop {
+        header_line.clear();
+        let n = reader.read_line(&mut header_line)?;
+        if n == 0 {
+            return Ok(None); // Clean EOF
+        }
+        let trimmed = header_line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if content_length.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = val.trim().parse::<usize>() {
+                    content_length = Some(len);
+                }
+            }
+        }
+    }
+
+    let len = content_length.unwrap_or(0);
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let body = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(Some(body))
+}
+
+pub fn write_rpc_message<W: Write>(writer: &mut W, payload: &JsonValue) -> io::Result<()> {
+    let body = payload.to_json_string();
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    writer.write_all(header.as_bytes())?;
+    writer.write_all(body.as_bytes())?;
+    writer.flush()
+}
+
+fn write_rpc_response<W: Write>(
+    writer: &mut W,
+    id: JsonValue,
+    result: JsonValue,
+) -> io::Result<()> {
+    let msg = JsonValue::obj(vec![
+        ("jsonrpc", "2.0".into()),
+        ("id", id),
+        ("result", result),
+    ]);
+    write_rpc_message(writer, &msg)
+}
+
+fn write_rpc_error<W: Write>(
+    writer: &mut W,
+    id: JsonValue,
+    code: i64,
+    message: &str,
+) -> io::Result<()> {
+    let msg = JsonValue::obj(vec![
+        ("jsonrpc", "2.0".into()),
+        ("id", id),
+        (
+            "error",
+            JsonValue::obj(vec![("code", code.into()), ("message", message.into())]),
+        ),
+    ]);
+    write_rpc_message(writer, &msg)
+}
+
+fn write_rpc_notification<W: Write>(
+    writer: &mut W,
+    method: &str,
+    params: JsonValue,
+) -> io::Result<()> {
+    let msg = JsonValue::obj(vec![
+        ("jsonrpc", "2.0".into()),
+        ("method", method.into()),
+        ("params", params),
+    ]);
+    write_rpc_message(writer, &msg)
+}
+
+// ============================================================================
+// Unit Tests (In-Memory Framed JSON-RPC 2.0 Harness)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn workspace_std_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("std")
+    }
+
+    fn frame(v: &JsonValue) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_rpc_message(&mut out, v).unwrap();
+        out
+    }
+
+    fn parse_all_frames(bytes: &[u8]) -> Vec<JsonValue> {
+        let mut cursor = Cursor::new(bytes);
+        let mut out = Vec::new();
+        while let Some(body) = read_rpc_message(&mut cursor).unwrap() {
+            out.push(parse_json(&body).unwrap());
+        }
+        out
+    }
+
+    fn run_session(messages: Vec<JsonValue>) -> Vec<JsonValue> {
+        let mut input = Vec::new();
+        for m in &messages {
+            input.extend_from_slice(&frame(m));
+        }
+        let mut reader = Cursor::new(input);
+        let mut output = Vec::new();
+        let mut server = LspServer::new(Some(workspace_std_root()));
+        server.run(&mut reader, &mut output).unwrap();
+        parse_all_frames(&output)
+    }
+
+    fn init_msg(id: i64) -> JsonValue {
+        JsonValue::obj(vec![
+            ("jsonrpc", "2.0".into()),
+            ("id", id.into()),
+            ("method", "initialize".into()),
+            ("params", JsonValue::obj(vec![])),
+        ])
+    }
+
+    fn did_open_msg(uri: &str, text: &str) -> JsonValue {
+        JsonValue::obj(vec![
+            ("jsonrpc", "2.0".into()),
+            ("method", "textDocument/didOpen".into()),
+            (
+                "params",
+                JsonValue::obj(vec![(
+                    "textDocument",
+                    JsonValue::obj(vec![
+                        ("uri", uri.into()),
+                        ("languageId", "demantoid".into()),
+                        ("version", 1i64.into()),
+                        ("text", text.into()),
+                    ]),
+                )]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn test_json_roundtrip_and_escapes() {
+        let raw = r#"{"msg":"hello \"world\"\n\t\u0041\uD83D\uDE00","n":-42,"ok":true,"arr":[1,null]}"#;
+        let parsed = parse_json(raw).unwrap();
+        assert_eq!(parsed.get("msg").unwrap().as_str().unwrap(), "hello \"world\"\n\tA😀");
+        assert_eq!(parsed.get("n").unwrap().as_i64().unwrap(), -42);
+        let reserialized = parsed.to_json_string();
+        assert_eq!(parse_json(&reserialized).unwrap(), parsed);
+    }
+
+    #[test]
+    fn test_initialize_shutdown_exit() {
+        let replies = run_session(vec![
+            init_msg(1),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("method", "initialized".into()),
+                ("params", JsonValue::obj(vec![])),
+            ]),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "shutdown".into()),
+                ("params", JsonValue::Null),
+            ]),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("method", "exit".into()),
+                ("params", JsonValue::Null),
+            ]),
+        ]);
+
+        assert_eq!(replies.len(), 2);
+        let caps = replies[0].get("result").unwrap().get("capabilities").unwrap();
+        assert_eq!(caps.get("textDocumentSync").unwrap().as_i64(), Some(1));
+        assert_eq!(caps.get("hoverProvider"), Some(&JsonValue::Bool(true)));
+        assert_eq!(caps.get("definitionProvider"), Some(&JsonValue::Bool(true)));
+        let triggers = caps
+            .get("completionProvider")
+            .unwrap()
+            .get("triggerCharacters")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(triggers.len(), 3);
+        assert_eq!(replies[1].get("result"), Some(&JsonValue::Null));
+    }
+
+    #[test]
+    fn test_did_open_valid_and_mvs_error_diagnostics() {
+        let uri = "file:///tmp/test_mvs.dm";
+        let valid_src = "module TestMvs\nimport std.math\n\ndef main -> Int64\n  abs_i64(-7)\nend\n";
+        let bad_mvs_src = "module TestMvs\n\nstruct BadHolder\n  borrowed: Str\nend\n";
+
+        let replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(uri, valid_src),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("method", "textDocument/didChange".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        (
+                            "textDocument",
+                            JsonValue::obj(vec![("uri", uri.into()), ("version", 2i64.into())]),
+                        ),
+                        (
+                            "contentChanges",
+                            JsonValue::Array(vec![JsonValue::obj(vec![("text", bad_mvs_src.into())])]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ]);
+
+        // replies[0] = initialize, replies[1] = valid diagnostics, replies[2] = MVS error diagnostics
+        assert_eq!(replies.len(), 3);
+        let d_valid = replies[1]
+            .get("params")
+            .unwrap()
+            .get("diagnostics")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(d_valid.is_empty(), "expected 0 diagnostics for valid code, got {d_valid:?}");
+
+        let d_bad = replies[2]
+            .get("params")
+            .unwrap()
+            .get("diagnostics")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(d_bad.len(), 1);
+        let msg = d_bad[0].get("message").unwrap().as_str().unwrap();
+        assert!(
+            msg.contains("MVS rule") || msg.contains("view field"),
+            "unexpected diagnostic message: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_hover_signature_contracts_and_std_module() {
+        let uri = "file:///tmp/test_hover.dm";
+        let src = "\
+module HoverDemo
+import std.math
+
+struct Wallet
+  balance: Int64
+end
+
+impl Wallet
+  def peek -> Int64
+    @balance
+  end
+end
+
+verified total def deposit(x: Int64) -> res: Int64
+  requires x >= 0
+  ensures  res >= x
+  x + 1
+end
+
+def main -> Int64
+  deposit(10)
+end
+";
+        let replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(uri, src),
+            // Hover on `deposit` call at line 20, col 4
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "textDocument/hover".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 20i64.into()), ("character", 4i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Hover on `@balance` at line 9, col 6
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 3i64.into()),
+                ("method", "textDocument/hover".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 9i64.into()), ("character", 6i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Hover on `import std.math` at line 1, col 12
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 4i64.into()),
+                ("method", "textDocument/hover".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 1i64.into()), ("character", 12i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ]);
+
+        // replies: [init, publishDiagnostics, hover(deposit), hover(@balance), hover(std.math)]
+        let h_fn = replies[2]
+            .get("result")
+            .unwrap()
+            .get("contents")
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(h_fn.contains("verified total def deposit(x: Int64) -> res: Int64"), "{h_fn}");
+        assert!(h_fn.contains("requires x >= 0"), "{h_fn}");
+        assert!(h_fn.contains("ensures res >= x"), "{h_fn}");
+
+        let h_field = replies[3]
+            .get("result")
+            .unwrap()
+            .get("contents")
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(h_field.contains("@balance: Int64"), "{h_field}");
+
+        let h_std = replies[4]
+            .get("result")
+            .unwrap()
+            .get("contents")
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(h_std.contains("std.math"), "{h_std}");
+        assert!(h_std.contains("abs_i64"), "{h_std}");
+    }
+
+    #[test]
+    fn test_completion_keywords_fields_and_all_38_std_modules() {
+        let uri = "file:///tmp/test_comp.dm";
+        let src = "\
+module CompDemo
+import std.
+
+struct Point
+  px: Int64
+  py: Int64
+end
+
+impl Point
+  def sum -> Int64
+    @
+  end
+end
+";
+        let replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(uri, src),
+            // Completion after `import std.` (line 1, col 11)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 1i64.into()), ("character", 11i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Completion after `@` inside `impl Point` (line 10, col 5)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 3i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 10i64.into()), ("character", 5i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // General completion on blank line 2, col 0
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 4i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 2i64.into()), ("character", 0i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ]);
+
+        let std_items = replies[2].get("result").unwrap().as_array().unwrap();
+        assert_eq!(std_items.len(), 38, "expected all 38 std.* modules");
+        let std_labels: Vec<&str> = std_items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
+            .collect();
+        assert!(std_labels.contains(&"math"));
+        assert!(std_labels.contains(&"string"));
+        assert!(std_labels.contains(&"ffi"));
+
+        // Note: `import std.` had a syntax error so AST wasn't parsed on first open; let's verify
+        // `@` completion with a valid file in a second check below, and verify general completion has keywords + std symbols!
+        let gen_items = replies[4].get("result").unwrap().as_array().unwrap();
+        let gen_labels: Vec<&str> = gen_items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
+            .collect();
+        assert!(gen_labels.contains(&"verified"));
+        assert!(gen_labels.contains(&"std.math"));
+        assert!(gen_labels.contains(&"abs_i64"));
+    }
+
+    #[test]
+    fn test_completion_at_fields_and_definition_local_and_std_import() {
+        let uri = "file:///tmp/test_def.dm";
+        let src = "\
+module DefDemo
+import std.math
+
+struct Counter
+  value: Int64
+end
+
+impl Counter
+  def get -> Int64
+    @value
+  end
+end
+
+def helper(x: Int64) -> Int64
+  x + 1
+end
+
+def main -> Int64
+  helper(abs_i64(-5))
+end
+";
+        let replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(uri, src),
+            // Definition on `import std.math` (line 1, col 12)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "textDocument/definition".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 1i64.into()), ("character", 12i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Definition on local `helper` call (line 18, col 4)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 3i64.into()),
+                ("method", "textDocument/definition".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 18i64.into()), ("character", 4i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Definition on `abs_i64` (imported from std.math) (line 18, col 12)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 4i64.into()),
+                ("method", "textDocument/definition".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 18i64.into()), ("character", 12i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Completion on `@v` inside `impl Counter` (line 9, col 6)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 5i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 9i64.into()), ("character", 6i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ]);
+
+        // 1. `import std.math` -> file://.../std/math.dm
+        let def_import = replies[2].get("result").unwrap();
+        let imp_uri = def_import.get("uri").unwrap().as_str().unwrap();
+        assert!(imp_uri.ends_with("/std/math.dm"), "got {imp_uri}");
+
+        // 2. `helper` -> local line 13
+        let def_helper = replies[3].get("result").unwrap();
+        assert_eq!(def_helper.get("uri").unwrap().as_str().unwrap(), uri);
+        let helper_line = def_helper
+            .get("range")
+            .unwrap()
+            .get("start")
+            .unwrap()
+            .get("line")
+            .unwrap()
+            .as_i64();
+        assert_eq!(helper_line, Some(13));
+
+        // 3. `abs_i64` -> file://.../std/math.dm
+        let def_abs = replies[4].get("result").unwrap();
+        assert!(def_abs.get("uri").unwrap().as_str().unwrap().ends_with("/std/math.dm"));
+
+        // 4. `@v` completion -> `value`
+        let at_items = replies[5].get("result").unwrap().as_array().unwrap();
+        let labels: Vec<&str> = at_items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
+            .collect();
+        assert!(labels.contains(&"value"), "got {labels:?}");
+    }
+
+    #[test]
+    fn test_definition_at_field_enum_hover_and_did_close() {
+        let uri = "file:///tmp/test_extra.dm";
+        let src = "\
+module ExtraDemo
+
+enum Shape = Circle(Float64) | Empty
+
+struct Boxed
+  weight: Int64
+end
+
+impl Boxed
+  def w -> Int64
+    @weight
+  end
+end
+
+def main -> Int64
+  s = Shape::Circle(2.0)
+  0
+end
+";
+        let replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(uri, src),
+            // Definition on `@weight` (line 10, col 6) -> line 5
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "textDocument/definition".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 10i64.into()), ("character", 6i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Hover on `Shape::Circle` (line 15, col 14)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 3i64.into()),
+                ("method", "textDocument/hover".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 15i64.into()), ("character", 14i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // didClose clears diagnostics
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("method", "textDocument/didClose".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![("textDocument", JsonValue::obj(vec![("uri", uri.into())]))]),
+                ),
+            ]),
+        ]);
+
+        let def_field = replies[2].get("result").unwrap();
+        let field_line = def_field
+            .get("range")
+            .unwrap()
+            .get("start")
+            .unwrap()
+            .get("line")
+            .unwrap()
+            .as_i64();
+        assert_eq!(field_line, Some(5));
+
+        let hover_var = replies[3]
+            .get("result")
+            .unwrap()
+            .get("contents")
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(hover_var.contains("Shape::Circle(Float64)"), "{hover_var}");
+
+        let close_diags = replies[4]
+            .get("params")
+            .unwrap()
+            .get("diagnostics")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(close_diags.is_empty());
+    }
+}

@@ -1,0 +1,288 @@
+use std::fmt;
+
+use crate::arch::TargetArch;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OptLevel {
+    O0,
+    O1,
+    #[default]
+    O2,
+    O3,
+    Os,
+    Oz,
+    Ofast,
+}
+
+impl fmt::Display for OptLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_flag())
+    }
+}
+
+impl OptLevel {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "0" | "O0" | "-O0" | "o0" | "-o0" => Some(Self::O0),
+            "1" | "O1" | "-O1" | "o1" | "-o1" => Some(Self::O1),
+            "2" | "O2" | "-O2" | "o2" | "-o2" => Some(Self::O2),
+            "3" | "O3" | "-O3" | "o3" | "-o3" => Some(Self::O3),
+            "s" | "Os" | "-Os" | "os" | "-os" => Some(Self::Os),
+            "z" | "Oz" | "-Oz" | "oz" | "-oz" => Some(Self::Oz),
+            "fast" | "Ofast" | "-Ofast" | "ofast" | "-ofast" => Some(Self::Ofast),
+            _ => None,
+        }
+    }
+
+    pub fn from_u8(level: u8) -> Self {
+        match level {
+            0 => Self::O0,
+            1 => Self::O1,
+            2 => Self::O2,
+            _ => Self::O3,
+        }
+    }
+
+    pub fn llvm_numeric(self) -> u8 {
+        match self {
+            Self::O0 => 0,
+            Self::O1 => 1,
+            Self::O2 => 2,
+            Self::O3 => 3,
+            Self::Os => 2,
+            Self::Oz => 2,
+            Self::Ofast => 3,
+        }
+    }
+
+    pub fn is_size(self) -> bool {
+        matches!(self, Self::Os | Self::Oz)
+    }
+
+    pub fn is_minsize(self) -> bool {
+        matches!(self, Self::Oz)
+    }
+
+    pub fn is_aggressive(self) -> bool {
+        matches!(self, Self::O3 | Self::Ofast)
+    }
+
+    pub fn is_fast_math(self) -> bool {
+        matches!(self, Self::Ofast)
+    }
+
+    pub fn as_flag(self) -> &'static str {
+        match self {
+            Self::O0 => "-O0",
+            Self::O1 => "-O1",
+            Self::O2 => "-O2",
+            Self::O3 => "-O3",
+            Self::Os => "-Os",
+            Self::Oz => "-Oz",
+            Self::Ofast => "-Ofast",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LtoMode {
+    None,
+    #[default]
+    Thin,
+    Full,
+}
+
+impl fmt::Display for LtoMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl LtoMode {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "false" | "no" => Some(Self::None),
+            "thin" => Some(Self::Thin),
+            "full" | "fat" | "on" | "true" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Thin => "thin",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OptConfig {
+    pub level: OptLevel,
+    pub target: TargetArch,
+    pub cpu: Option<String>,
+    pub features: Vec<String>,
+    pub lto: LtoMode,
+    pub fast_math: bool,
+    pub auto_parallel: bool,
+    pub parallel_threshold: i64,
+    pub runtime_contracts: bool,
+    pub emit_opt_report: bool,
+}
+
+impl Default for OptConfig {
+    fn default() -> Self {
+        Self::for_level(OptLevel::O2, TargetArch::X86_64)
+    }
+}
+
+impl OptConfig {
+    pub fn for_level(level: OptLevel, target: TargetArch) -> Self {
+        let lto = match level {
+            OptLevel::O0 | OptLevel::O1 => LtoMode::None,
+            OptLevel::O2 | OptLevel::Os | OptLevel::Oz => LtoMode::Thin,
+            OptLevel::O3 | OptLevel::Ofast => LtoMode::Full,
+        };
+        let auto_parallel = level.is_aggressive() && target.supports_pthreads();
+        let fast_math = level == OptLevel::Ofast;
+        Self {
+            level,
+            target,
+            cpu: None,
+            features: Vec::new(),
+            lto,
+            fast_math,
+            auto_parallel,
+            parallel_threshold: 262_144,
+            runtime_contracts: true,
+            emit_opt_report: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OptStats {
+    pub constants_folded: usize,
+    pub consts_propagated: usize,
+    pub algebraic_simplifications: usize,
+    pub dead_branches_removed: usize,
+    pub dead_stmts_removed: usize,
+    pub dead_fns_eliminated: usize,
+    pub pure_fns_detected: usize,
+    pub readonly_fns_detected: usize,
+    pub willreturn_fns_detected: usize,
+    pub inline_hints_applied: usize,
+    pub noalias_params_verified: usize,
+    pub tail_calls_detected: usize,
+    pub vector_loops_annotated: usize,
+    pub parallel_loops_detected: usize,
+    pub assumes_emitted: usize,
+    pub intrinsics_lowered: usize,
+    pub ir_lines_before: usize,
+    pub ir_lines_after: usize,
+    pub ast_opt_ms: u64,
+    pub llvm_opt_ms: u64,
+}
+
+impl OptStats {
+    pub fn format_report(&self, cfg: &OptConfig) -> String {
+        let cpu = cfg.target.resolved_cpu(cfg.cpu.as_deref(), cfg.level);
+        let feats = cfg
+            .target
+            .resolved_features(cfg.cpu.as_deref(), &cfg.features, cfg.level);
+        let feats_str = if feats.is_empty() {
+            "(cpu default)".to_string()
+        } else {
+            feats.join(",")
+        };
+        let ir_delta = if self.ir_lines_before > 0 {
+            let pct = ((self.ir_lines_after as f64 - self.ir_lines_before as f64)
+                / self.ir_lines_before as f64)
+                * 100.0;
+            format!(
+                "{} -> {} ({:+.1}%)",
+                self.ir_lines_before, self.ir_lines_after, pct
+            )
+        } else {
+            format!("{} -> {}", self.ir_lines_before, self.ir_lines_after)
+        };
+
+        let mut out = String::new();
+        out.push_str("=== Demantoid Optimization Report ===\n");
+        out.push_str(&format!(
+            "  {:<28} {} ({})\n",
+            "Target:",
+            cfg.target,
+            cfg.target.triple()
+        ));
+        out.push_str(&format!(
+            "  {:<28} {} (LLVM -O{}, LTO: {})\n",
+            "Opt Level:",
+            cfg.level.as_flag(),
+            cfg.level.llvm_numeric(),
+            cfg.lto.as_str()
+        ));
+        out.push_str(&format!("  {:<28} {}\n", "CPU:", cpu));
+        out.push_str(&format!("  {:<28} {}\n", "Features:", feats_str));
+        out.push_str(&format!(
+            "  {:<28} fast-math={}, auto-parallel={} (threshold={}), contracts={}\n",
+            "Flags:",
+            cfg.fast_math,
+            cfg.auto_parallel,
+            cfg.parallel_threshold,
+            cfg.runtime_contracts
+        ));
+        out.push_str("--- AST & Interprocedural Passes ---\n");
+        out.push_str(&format!("  {:<28} {}\n", "Constants folded:", self.constants_folded));
+        out.push_str(&format!("  {:<28} {}\n", "Constants propagated:", self.consts_propagated));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "Algebraic simplifications:", self.algebraic_simplifications
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "Dead branches removed:", self.dead_branches_removed
+        ));
+        out.push_str(&format!("  {:<28} {}\n", "Dead stmts removed:", self.dead_stmts_removed));
+        out.push_str(&format!("  {:<28} {}\n", "Dead fns eliminated:", self.dead_fns_eliminated));
+        out.push_str("--- Semantic & Loop Analyses ---\n");
+        out.push_str(&format!("  {:<28} {}\n", "Pure fns (memory(none)):", self.pure_fns_detected));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "ReadOnly fns (memory(read)):", self.readonly_fns_detected
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "WillReturn fns:", self.willreturn_fns_detected
+        ));
+        out.push_str(&format!("  {:<28} {}\n", "Inline hints applied:", self.inline_hints_applied));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "NoAlias params verified:", self.noalias_params_verified
+        ));
+        out.push_str(&format!("  {:<28} {}\n", "Tail-recursive fns:", self.tail_calls_detected));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "Vectorizable loops:", self.vector_loops_annotated
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "Parallel reduction loops:", self.parallel_loops_detected
+        ));
+        out.push_str("--- Backend & IR ---\n");
+        out.push_str(&format!("  {:<28} {}\n", "Assumes emitted:", self.assumes_emitted));
+        out.push_str(&format!("  {:<28} {}\n", "Intrinsics lowered:", self.intrinsics_lowered));
+        out.push_str(&format!("  {:<28} {}\n", "LLVM IR lines:", ir_delta));
+        out.push_str(&format!(
+            "  {:<28} ast={}ms, llvm={}ms (total={}ms)\n",
+            "Timing:",
+            self.ast_opt_ms,
+            self.llvm_opt_ms,
+            self.ast_opt_ms + self.llvm_opt_ms
+        ));
+        out
+    }
+}

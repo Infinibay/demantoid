@@ -1,0 +1,12 @@
+{
+  "name": "demantoid",
+  "displayName": "Demantoid",
+  "description": "Development skill and workspace rules for the Demantoid language: Ruby-style syntax, MVS memory safety without lifetimes, 38 stdlib modules, Lean 4 formal verification, C FFI bindings, and the dm CLI.",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Write a verified total function in Demantoid and prove it with dm verify",
+    "Wrap a C library cleanly in Demantoid using extern_spec, trusted, and defer",
+    "Build a no_alloc binary parser in Demantoid using std.endian and view struct"
+  ]
+}

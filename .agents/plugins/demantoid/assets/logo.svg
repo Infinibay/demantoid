@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Demantoid gemstone logo">
+  <defs>
+    <linearGradient id="dm-outer" x1="18%" y1="12%" x2="85%" y2="88%">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="48%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="dm-table" x1="20%" y1="15%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#d1fae5"/>
+      <stop offset="45%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="dm-shadow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#064e3b"/>
+    </linearGradient>
+    <linearGradient id="dm-spark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#a7f3d0" stop-opacity="0.15"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer octagon/kite demantoid garnet silhouette (~10% margin on 128x128 canvas) -->
+  <polygon points="64,13 102,31 114,64 102,97 64,115 26,97 14,64 26,31" fill="url(#dm-outer)" stroke="#064e3b" stroke-width="2.5" stroke-linejoin="round"/>
+
+  <!-- Crown & pavilion facets for high-contrast gemstone depth -->
+  <polygon points="64,13 102,31 86,43 64,34" fill="#6ee7b7" fill-opacity="0.82"/>
+  <polygon points="64,13 26,31 42,43 64,34" fill="#a7f3d0" fill-opacity="0.9"/>
+  <polygon points="102,31 114,64 94,64 86,43" fill="#10b981" fill-opacity="0.9"/>
+  <polygon points="14,64 26,31 42,43 34,64" fill="#34d399" fill-opacity="0.88"/>
+  <polygon points="114,64 102,97 86,85 94,64" fill="url(#dm-shadow)" fill-opacity="0.92"/>
+  <polygon points="14,64 26,97 42,85 34,64" fill="#059669" fill-opacity="0.9"/>
+  <polygon points="102,97 64,115 64,94 86,85" fill="#064e3b" fill-opacity="0.9"/>
+  <polygon points="26,97 64,115 64,94 42,85" fill="#047857" fill-opacity="0.92"/>
+
+  <!-- Center emerald table facet -->
+  <polygon points="64,34 86,43 94,64 86,85 64,94 42,85 34,64 42,43" fill="url(#dm-table)" stroke="#065f46" stroke-width="1.5" stroke-linejoin="round"/>
+
+  <!-- Inner dispersion highlight -->
+  <polygon points="64,34 42,43 34,64 64,58" fill="url(#dm-spark)"/>
+  <polygon points="64,58 94,64 86,85 64,94" fill="#065f46" fill-opacity="0.32"/>
+
+  <!-- Crisp facet ridge lines -->
+  <g stroke="#d1fae5" stroke-opacity="0.48" stroke-width="1.2" fill="none">
+    <line x1="64" y1="13" x2="64" y2="34"/>
+    <line x1="102" y1="31" x2="86" y2="43"/>
+    <line x1="114" y1="64" x2="94" y2="64"/>
+    <line x1="26" y1="31" x2="42" y2="43"/>
+    <line x1="14" y1="64" x2="34" y2="64"/>
+    <line x1="64" y1="94" x2="64" y2="115"/>
+  </g>
+
+  <!-- Subtle specular gleam -->
+  <polygon points="48,40 52,47 59,51 52,55 48,62 44,55 37,51 44,47" fill="#ffffff" fill-opacity="0.9"/>
+</svg>

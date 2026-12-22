@@ -1,0 +1,8 @@
+[package]
+name = "demantoid-lexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+demantoid-ast = { path = "../demantoid-ast" }

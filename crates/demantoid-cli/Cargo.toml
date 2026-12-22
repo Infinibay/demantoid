@@ -1,0 +1,17 @@
+[package]
+name = "demantoid-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dm"
+path = "src/main.rs"
+
+[dependencies]
+demantoid-ast = { path = "../demantoid-ast" }
+demantoid-parser = { path = "../demantoid-parser" }
+demantoid-typeck = { path = "../demantoid-typeck" }
+demantoid-verify = { path = "../demantoid-verify" }
+demantoid-codegen-llvm = { path = "../demantoid-codegen-llvm" }
+demantoid-lsp = { path = "../demantoid-lsp" }

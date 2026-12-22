@@ -1,0 +1,9 @@
+[package]
+name = "demantoid-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+demantoid-ast = { path = "../demantoid-ast" }
+demantoid-lexer = { path = "../demantoid-lexer" }

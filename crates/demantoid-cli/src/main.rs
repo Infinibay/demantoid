@@ -1,0 +1,2147 @@
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+use demantoid_ast::{Diagnostic, FnBody, Item, ItemKind};
+use demantoid_codegen_llvm::{
+    compile_to_native_full, CodegenOptions, EmitTargets, LtoMode, OptLevel, OptStats, TargetArch,
+};
+use demantoid_parser::parse_str;
+use demantoid_typeck::load_and_check;
+use demantoid_verify::{audit_program, verify_program, VerifyOptions};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    let std_root = find_project_subdir("std");
+    let rt_path = find_project_subdir("runtime").map(|p| p.join("demantoid_rt.c"));
+
+    match args[0].as_str() {
+        "parse" => cmd_parse(&args[1..]),
+        "check" => cmd_check(&args[1..], std_root.as_deref()),
+        "verify" => cmd_verify(&args[1..], std_root.as_deref()),
+        "audit" => cmd_audit(&args[1..], std_root.as_deref()),
+        "build" => cmd_build(&args[1..], std_root.as_deref(), rt_path.as_deref()),
+        "run" => cmd_run(&args[1..], std_root.as_deref(), rt_path.as_deref()),
+        "bench" => cmd_bench(&args[1..], std_root.as_deref(), rt_path.as_deref()),
+        "fmt" => cmd_fmt(&args[1..]),
+        "init" => cmd_init(&args[1..]),
+        "test" => cmd_test(&args[1..], std_root.as_deref(), rt_path.as_deref()),
+        "lsp" => cmd_lsp(std_root),
+        other => {
+            eprintln!("error: unknown subcommand `{other}`");
+            print_usage();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn find_project_subdir(name: &str) -> Option<PathBuf> {
+    if let Ok(cwd) = env::current_dir() {
+        let mut cur = cwd.as_path();
+        loop {
+            let candidate = cur.join(name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(dir) = cur {
+            let candidate = dir.join(name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+fn render_errors(path: &str, diags: &[Diagnostic]) {
+    let src = fs::read_to_string(path).unwrap_or_default();
+    for d in diags {
+        if src.is_empty() || (d.span.start == 0 && d.span.end == 0) {
+            eprintln!("error: {}", d.message);
+        } else {
+            eprintln!("{}", d.render(path, &src));
+        }
+    }
+}
+
+fn cmd_parse(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("error: `dm parse` requires at least one `.dm` file");
+        return ExitCode::FAILURE;
+    }
+    let mut failed = false;
+    for path in args {
+        match fs::read_to_string(path) {
+            Ok(src) => match parse_str(&src) {
+                Ok(program) => {
+                    let s = program.summarize();
+                    let mod_name = s.module.as_deref().unwrap_or("<anonymous>");
+                    let no_alloc = if s.no_alloc { " [no_alloc]" } else { "" };
+                    println!(
+                        "OK  {path}\n    module={mod_name}{no_alloc} | structs={} view_structs={} enums={} traits={} impls={} | fns={} (verified={} total={} trusted={}) contracts={}",
+                        s.structs, s.view_structs, s.enums, s.traits, s.impls,
+                        s.fns, s.verified_fns, s.total_fns, s.trusted_fns, s.contracts
+                    );
+                }
+                Err(diags) => {
+                    failed = true;
+                    render_errors(path, &diags);
+                }
+            },
+            Err(err) => {
+                failed = true;
+                eprintln!("error: cannot read `{path}`: {err}");
+            }
+        }
+    }
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+fn cmd_check(args: &[String], std_root: Option<&Path>) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("error: `dm check` requires at least one `.dm` file");
+        return ExitCode::FAILURE;
+    }
+    let mut failed = false;
+    for path in args {
+        match load_and_check(Path::new(path), std_root) {
+            Ok(checked) => {
+                let mod_name = checked.program.module.as_deref().unwrap_or("<anonymous>");
+                let na = if checked.no_alloc { " [no_alloc]" } else { "" };
+                println!(
+                    "OK  {path} (module={mod_name}{na}, imports={}, structs={}, traits={}, fns={})",
+                    checked.imported_programs.len(),
+                    checked.structs.len(),
+                    checked.traits.len(),
+                    checked.functions.len()
+                );
+            }
+            Err(diags) => {
+                failed = true;
+                render_errors(path, &diags);
+            }
+        }
+    }
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut emit_lean_dir: Option<PathBuf> = None;
+    let mut lock_specs: Option<PathBuf> = None;
+    let mut check_lock: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--emit-lean" if i + 1 < args.len() => {
+                emit_lean_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--lock-specs" if i + 1 < args.len() => {
+                lock_specs = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--check-lock" if i + 1 < args.len() => {
+                check_lock = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                file = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(path) = file else {
+        eprintln!("error: `dm verify` requires a `.dm` file");
+        return ExitCode::FAILURE;
+    };
+
+    let checked = match load_and_check(Path::new(&path), std_root) {
+        Ok(c) => c,
+        Err(diags) => {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Check specs.lock upfront before running Lean 4 so tampering is caught immediately!
+    if let Some(ref lock_path) = check_lock {
+        let actual_hash = audit_program(&checked).specs_hash;
+        let expected = match fs::read_to_string(lock_path) {
+            Ok(s) => s.trim().to_string(),
+            Err(e) => {
+                eprintln!("error: cannot read lock file `{}`: {e}", lock_path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        if expected != actual_hash {
+            eprintln!(
+                "error: specs.lock mismatch! Contracts or trusted boundaries changed.\n  expected: {expected}\n  actual:   {actual_hash}"
+            );
+            return ExitCode::FAILURE;
+        }
+        println!("LOCK OK ({actual_hash})");
+    }
+
+    let opts = VerifyOptions {
+        emit_lean_dir,
+        run_lean: true,
+        lean_bin: None,
+    };
+
+    match verify_program(&checked, &opts) {
+        Ok(outcome) => {
+            if let Some(lock_path) = lock_specs {
+                if let Err(e) = fs::write(&lock_path, format!("{}\n", outcome.audit.specs_hash)) {
+                    eprintln!("error: failed to write `{}`: {e}", lock_path.display());
+                    return ExitCode::FAILURE;
+                }
+                println!("LOCKED specs.lock -> {} ({})", lock_path.display(), outcome.audit.specs_hash);
+            }
+            println!(
+                "VERIFIED {} (module={}, theorems={}/{}, lean_kernel={}, tcb_entries={})",
+                path,
+                outcome.module,
+                outcome.theorems_proved,
+                outcome.theorems_generated,
+                if outcome.lean_checked { "PASS" } else { "NONE" },
+                outcome.audit.entries.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(diags) => {
+            render_errors(&path, &diags);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut json = false;
+    for a in args {
+        if a == "--json" {
+            json = true;
+        } else if !a.starts_with('-') {
+            file = Some(a.clone());
+        }
+    }
+    let Some(path) = file else {
+        eprintln!("error: `dm audit` requires a `.dm` file");
+        return ExitCode::FAILURE;
+    };
+    let checked = match load_and_check(Path::new(&path), std_root) {
+        Ok(c) => c,
+        Err(diags) => {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = audit_program(&checked);
+    if json {
+        print!("{}", report.to_json());
+    } else {
+        println!("TCB Audit Report for {} (module={})", path, report.module);
+        println!("  verified functions: {}", report.verified_fns);
+        println!("  total functions:    {}", report.total_fns);
+        println!("  specs.lock hash:    {}", report.specs_hash);
+        println!("  trusted/extern TCB: {} entries", report.entries.len());
+        for e in &report.entries {
+            println!("    - [{}] {}: {}", e.kind, e.name, e.reason);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn host_target_arch() -> TargetArch {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        TargetArch::Arm64
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    {
+        TargetArch::X86_64
+    }
+}
+
+fn parse_flag_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<Option<&'a str>, String> {
+    let cur = args[*i].as_str();
+    if cur == flag {
+        if *i + 1 >= args.len() {
+            return Err(format!("option `{flag}` requires a value"));
+        }
+        let val = args[*i + 1].as_str();
+        *i += 2;
+        return Ok(Some(val));
+    }
+    if let Some(rest) = cur.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+        *i += 1;
+        return Ok(Some(rest));
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Default)]
+struct OptOverrides {
+    opt_level: Option<OptLevel>,
+    cpu: Option<String>,
+    features: Vec<String>,
+    lto: Option<LtoMode>,
+    fast_math: Option<bool>,
+    auto_parallel: Option<bool>,
+    parallel_threshold: Option<i64>,
+    emit_opt_report: bool,
+    emit_llvm: Option<PathBuf>,
+    emit_llvm_unopt: Option<PathBuf>,
+    emit_bc: Option<PathBuf>,
+    emit_asm: Option<PathBuf>,
+}
+
+impl OptOverrides {
+    fn try_parse_arg(
+        &mut self,
+        args: &[String],
+        i: &mut usize,
+        allow_emit_paths: bool,
+    ) -> Result<bool, String> {
+        let cur = args[*i].as_str();
+        match cur {
+            "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Ofast" => {
+                self.opt_level = OptLevel::from_str(cur);
+                *i += 1;
+                return Ok(true);
+            }
+            "--fast-math" => {
+                self.fast_math = Some(true);
+                *i += 1;
+                return Ok(true);
+            }
+            "--auto-parallel" => {
+                self.auto_parallel = Some(true);
+                *i += 1;
+                return Ok(true);
+            }
+            "--no-auto-parallel" => {
+                self.auto_parallel = Some(false);
+                *i += 1;
+                return Ok(true);
+            }
+            "--opt-report" => {
+                self.emit_opt_report = true;
+                *i += 1;
+                return Ok(true);
+            }
+            _ => {}
+        }
+
+        if cur.starts_with("-O") && cur.len() > 2 {
+            return Err(format!(
+                "unsupported optimization level `{cur}` (use -O0, -O1, -O2, -O3, -Os, -Oz, -Ofast)"
+            ));
+        }
+
+        if let Some(val) = parse_flag_value(args, i, "--opt-level")? {
+            let Some(lvl) = OptLevel::from_str(val) else {
+                return Err(format!(
+                    "unsupported optimization level `{val}` (use O0, O1, O2, O3, Os, Oz, Ofast)"
+                ));
+            };
+            self.opt_level = Some(lvl);
+            return Ok(true);
+        }
+
+        if let Some(val) = parse_flag_value(args, i, "--cpu")? {
+            self.cpu = Some(val.to_string());
+            return Ok(true);
+        }
+
+        if let Some(val) = parse_flag_value(args, i, "--features")? {
+            for feat in val.split(',') {
+                let trimmed = feat.trim();
+                if !trimmed.is_empty() {
+                    self.features.push(trimmed.to_string());
+                }
+            }
+            return Ok(true);
+        }
+
+        if let Some(val) = parse_flag_value(args, i, "--lto")? {
+            let Some(mode) = LtoMode::from_str(val) else {
+                return Err(format!(
+                    "unsupported LTO mode `{val}` (use none, thin, full)"
+                ));
+            };
+            self.lto = Some(mode);
+            return Ok(true);
+        }
+
+        if let Some(val) = parse_flag_value(args, i, "--par-threshold")? {
+            let parsed = val.parse::<i64>().map_err(|_| {
+                format!("invalid `--par-threshold` value `{val}` (expected non-negative integer)")
+            })?;
+            if parsed < 0 {
+                return Err(format!(
+                    "invalid `--par-threshold` value `{val}` (expected non-negative integer)"
+                ));
+            }
+            self.parallel_threshold = Some(parsed);
+            return Ok(true);
+        }
+
+        if allow_emit_paths {
+            if let Some(val) = parse_flag_value(args, i, "--emit-llvm")? {
+                self.emit_llvm = Some(PathBuf::from(val));
+                return Ok(true);
+            }
+            if let Some(val) = parse_flag_value(args, i, "--emit-llvm-unopt")? {
+                self.emit_llvm_unopt = Some(PathBuf::from(val));
+                return Ok(true);
+            }
+            if let Some(val) = parse_flag_value(args, i, "--emit-bc")? {
+                self.emit_bc = Some(PathBuf::from(val));
+                return Ok(true);
+            }
+            if let Some(val) = parse_flag_value(args, i, "--emit-asm")? {
+                self.emit_asm = Some(PathBuf::from(val));
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn to_codegen_options(
+        &self,
+        default_level: OptLevel,
+        target: TargetArch,
+        verified_gate: bool,
+        link_libs: Vec<String>,
+        link_dirs: Vec<String>,
+        c_sources: Vec<PathBuf>,
+    ) -> CodegenOptions {
+        let level = self.opt_level.unwrap_or(default_level);
+        let mut opts = CodegenOptions::for_level(level, target);
+        opts.runtime_contracts = !verified_gate;
+        if let Some(ref cpu) = self.cpu {
+            opts.cpu = Some(cpu.clone());
+        }
+        if !self.features.is_empty() {
+            opts.features.extend(self.features.iter().cloned());
+        }
+        if let Some(lto) = self.lto {
+            opts.lto = lto;
+        }
+        if let Some(fm) = self.fast_math {
+            opts.fast_math = fm;
+        }
+        if let Some(ap) = self.auto_parallel {
+            opts.auto_parallel = ap;
+        }
+        if let Some(th) = self.parallel_threshold {
+            opts.parallel_threshold = th;
+        }
+        opts.emit_opt_report = self.emit_opt_report;
+        opts.link_libs = link_libs;
+        opts.link_dirs = link_dirs;
+        opts.c_sources = c_sources;
+        opts
+    }
+
+    fn emit_targets<'a>(&'a self, output_path: &'a Path) -> EmitTargets<'a> {
+        EmitTargets {
+            output_path,
+            emit_llvm: self.emit_llvm.as_deref(),
+            emit_llvm_unopt: self.emit_llvm_unopt.as_deref(),
+            emit_bc: self.emit_bc.as_deref(),
+            emit_asm: self.emit_asm.as_deref(),
+        }
+    }
+}
+
+fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut target = TargetArch::X86_64;
+    let mut verified_gate = false;
+    let mut opt_overrides = OptOverrides::default();
+    let mut link_libs: Vec<String> = Vec::new();
+    let mut link_dirs: Vec<String> = Vec::new();
+    let mut c_sources: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match opt_overrides.try_parse_arg(args, &mut i, true) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match parse_flag_value(args, &mut i, "--target") {
+            Ok(Some(val)) => {
+                let Some(t) = TargetArch::from_str(val) else {
+                    eprintln!(
+                        "error: unsupported target `{val}` (use x86_64, x86, arm64, arm32, riscv64, wasm32)"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                target = t;
+                continue;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match args[i].as_str() {
+            "-o" if i + 1 < args.len() => {
+                output = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "-o" => {
+                eprintln!("error: option `-o` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "-l" if i + 1 < args.len() => {
+                link_libs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-l" => {
+                eprintln!("error: option `-l` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "-L" if i + 1 < args.len() => {
+                link_dirs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-L" => {
+                eprintln!("error: option `-L` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "--c-src" if i + 1 < args.len() => {
+                c_sources.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--c-src" => {
+                eprintln!("error: option `--c-src` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "--verified" => {
+                verified_gate = true;
+                i += 1;
+            }
+            other if other.starts_with("-l") && other.len() > 2 => {
+                link_libs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("-L") && other.len() > 2 => {
+                link_dirs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                file = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(path) = file else {
+        eprintln!("error: `dm build` requires a `.dm` file");
+        return ExitCode::FAILURE;
+    };
+    let Some(rt) = rt_path else {
+        eprintln!("error: cannot locate `runtime/demantoid_rt.c`");
+        return ExitCode::FAILURE;
+    };
+
+    let checked = match load_and_check(Path::new(&path), std_root) {
+        Ok(c) => c,
+        Err(diags) => {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Rattle's Iron Rule: if `--verified`, Lean 4 MUST prove all obligations before emitting a binary!
+    if verified_gate {
+        match verify_program(&checked, &VerifyOptions::default()) {
+            Ok(outcome) => {
+                println!(
+                    "VERIFIED {path} ({}/{} theorems proved in Lean 4)",
+                    outcome.theorems_proved, outcome.theorems_generated
+                );
+            }
+            Err(diags) => {
+                render_errors(&path, &diags);
+                eprintln!("BUILD ABORTED (--verified gate rejected unproved obligations)");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let out_path = output.unwrap_or_else(|| {
+        let stem = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("a.out");
+        if opt_overrides.emit_asm.is_some() {
+            PathBuf::from(format!("{stem}.s"))
+        } else if target.supports_native_host_link() {
+            PathBuf::from(stem)
+        } else {
+            PathBuf::from(format!("{stem}.o"))
+        }
+    });
+
+    let opts = opt_overrides.to_codegen_options(
+        OptLevel::O2,
+        target,
+        verified_gate,
+        link_libs,
+        link_dirs,
+        c_sources,
+    );
+    let emit = opt_overrides.emit_targets(&out_path);
+
+    match compile_to_native_full(&checked, &opts, rt, &emit) {
+        Ok(stats) => {
+            println!(
+                "BUILT {} -> {} (target={}, opt={}, lto={})",
+                path,
+                out_path.display(),
+                target.triple(),
+                opts.opt_level.as_flag(),
+                opts.lto.as_str(),
+            );
+            if opts.emit_opt_report {
+                print!("{}", stats.format_report(&opts.to_opt_config()));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(diags) => {
+            render_errors(&path, &diags);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut verified_gate = false;
+    let mut opt_overrides = OptOverrides::default();
+    let mut link_libs: Vec<String> = Vec::new();
+    let mut link_dirs: Vec<String> = Vec::new();
+    let mut c_sources: Vec<PathBuf> = Vec::new();
+    let mut pass_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            pass_args.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+
+        match opt_overrides.try_parse_arg(args, &mut i, true) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match args[i].as_str() {
+            "--verified" => {
+                verified_gate = true;
+                i += 1;
+            }
+            "-l" if i + 1 < args.len() => {
+                link_libs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-l" => {
+                eprintln!("error: option `-l` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "-L" if i + 1 < args.len() => {
+                link_dirs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-L" => {
+                eprintln!("error: option `-L` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "--c-src" if i + 1 < args.len() => {
+                c_sources.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--c-src" => {
+                eprintln!("error: option `--c-src` requires a value");
+                return ExitCode::FAILURE;
+            }
+            other if other.starts_with("-l") && other.len() > 2 => {
+                link_libs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("-L") && other.len() > 2 => {
+                link_dirs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                file = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Some(path) = file else {
+        eprintln!("error: `dm run` requires a `.dm` file");
+        return ExitCode::FAILURE;
+    };
+    let Some(rt) = rt_path else {
+        eprintln!("error: cannot locate `runtime/demantoid_rt.c`");
+        return ExitCode::FAILURE;
+    };
+
+    let checked = match load_and_check(Path::new(&path), std_root) {
+        Ok(c) => c,
+        Err(diags) => {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if verified_gate {
+        if let Err(diags) = verify_program(&checked, &VerifyOptions::default()) {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let tmp_bin = std::env::temp_dir().join(format!("dm_run_{}", std::process::id()));
+    let opts = opt_overrides.to_codegen_options(
+        OptLevel::O1,
+        host_target_arch(),
+        verified_gate,
+        link_libs,
+        link_dirs,
+        c_sources,
+    );
+    let emit = opt_overrides.emit_targets(&tmp_bin);
+
+    let stats = match compile_to_native_full(&checked, &opts, rt, &emit) {
+        Ok(s) => s,
+        Err(diags) => {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
+    if opts.emit_opt_report {
+        print!("{}", stats.format_report(&opts.to_opt_config()));
+    }
+
+    let status = Command::new(&tmp_bin).args(&pass_args).status();
+    let _ = fs::remove_file(&tmp_bin);
+    match status {
+        Ok(st) if st.success() => ExitCode::SUCCESS,
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!("error: failed to run compiled binary: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ============================================================================
+// `dm bench <file.dm>` — Multi-Tier Parallel Compiler & Runtime Benchmark
+// ============================================================================
+
+struct BenchCompiled {
+    level: OptLevel,
+    lto: LtoMode,
+    cpu: String,
+    bin_path: PathBuf,
+    compile_ms: f64,
+    binary_bytes: u64,
+    stats: OptStats,
+}
+
+struct BenchRow {
+    level: OptLevel,
+    lto: LtoMode,
+    cpu: String,
+    compile_ms: f64,
+    run_ms: f64,
+    binary_bytes: u64,
+    stats: OptStats,
+}
+
+fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut verified_gate = false;
+    let mut cpu_override: Option<String> = None;
+    let mut features: Vec<String> = Vec::new();
+    let mut runs: usize = 1;
+    let mut levels: Vec<OptLevel> = vec![
+        OptLevel::O0,
+        OptLevel::O1,
+        OptLevel::O2,
+        OptLevel::O3,
+        OptLevel::Ofast,
+    ];
+    let mut link_libs: Vec<String> = Vec::new();
+    let mut link_dirs: Vec<String> = Vec::new();
+    let mut c_sources: Vec<PathBuf> = Vec::new();
+    let mut pass_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            pass_args.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+
+        match parse_flag_value(args, &mut i, "--cpu") {
+            Ok(Some(val)) => {
+                cpu_override = Some(val.to_string());
+                continue;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match parse_flag_value(args, &mut i, "--features") {
+            Ok(Some(val)) => {
+                for feat in val.split(',') {
+                    let trimmed = feat.trim();
+                    if !trimmed.is_empty() {
+                        features.push(trimmed.to_string());
+                    }
+                }
+                continue;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match parse_flag_value(args, &mut i, "--runs") {
+            Ok(Some(val)) => {
+                let Ok(k) = val.parse::<usize>() else {
+                    eprintln!("error: invalid `--runs` value `{val}` (expected positive integer)");
+                    return ExitCode::FAILURE;
+                };
+                if k == 0 {
+                    eprintln!("error: `--runs` must be at least 1");
+                    return ExitCode::FAILURE;
+                }
+                runs = k;
+                continue;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match parse_flag_value(args, &mut i, "--levels") {
+            Ok(Some(val)) => {
+                let mut parsed_levels = Vec::new();
+                for item in val.split(',') {
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Some(lvl) = OptLevel::from_str(trimmed) else {
+                        eprintln!(
+                            "error: unsupported optimization level `{trimmed}` in `--levels` (use O0, O1, O2, O3, Os, Oz, Ofast)"
+                        );
+                        return ExitCode::FAILURE;
+                    };
+                    parsed_levels.push(lvl);
+                }
+                if parsed_levels.is_empty() {
+                    eprintln!("error: `--levels` must specify at least one optimization level");
+                    return ExitCode::FAILURE;
+                }
+                levels = parsed_levels;
+                continue;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match args[i].as_str() {
+            "--verified" => {
+                verified_gate = true;
+                i += 1;
+            }
+            "-l" if i + 1 < args.len() => {
+                link_libs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-l" => {
+                eprintln!("error: option `-l` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "-L" if i + 1 < args.len() => {
+                link_dirs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-L" => {
+                eprintln!("error: option `-L` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "--c-src" if i + 1 < args.len() => {
+                c_sources.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--c-src" => {
+                eprintln!("error: option `--c-src` requires a value");
+                return ExitCode::FAILURE;
+            }
+            other if other.starts_with("-l") && other.len() > 2 => {
+                link_libs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("-L") && other.len() > 2 => {
+                link_dirs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                file = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(path) = file else {
+        eprintln!("error: `dm bench` requires a `.dm` file");
+        return ExitCode::FAILURE;
+    };
+    let Some(rt) = rt_path else {
+        eprintln!("error: cannot locate `runtime/demantoid_rt.c`");
+        return ExitCode::FAILURE;
+    };
+
+    let checked = match load_and_check(Path::new(&path), std_root) {
+        Ok(c) => c,
+        Err(diags) => {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if verified_gate {
+        match verify_program(&checked, &VerifyOptions::default()) {
+            Ok(outcome) => {
+                println!(
+                    "VERIFIED {path} ({}/{} theorems proved in Lean 4)",
+                    outcome.theorems_proved, outcome.theorems_generated
+                );
+            }
+            Err(diags) => {
+                render_errors(&path, &diags);
+                eprintln!("BENCH ABORTED (--verified gate rejected unproved obligations)");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let target = host_target_arch();
+    let pid = std::process::id();
+
+    // Compile all requested optimization levels in parallel using std::thread::scope.
+    let compile_results: Vec<Result<BenchCompiled, (OptLevel, PathBuf, Vec<Diagnostic>)>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(levels.len());
+            for (idx, &level) in levels.iter().enumerate() {
+                let checked_ref = &checked;
+                let cpu_ref = cpu_override.as_deref();
+                let features_ref = &features;
+                let libs_ref = &link_libs;
+                let dirs_ref = &link_dirs;
+                let csrc_ref = &c_sources;
+
+                handles.push(scope.spawn(move || {
+                    let bin_path =
+                        std::env::temp_dir().join(format!("dm_bench_{}_{}", pid, idx));
+                    let mut opts = CodegenOptions::for_level(level, target);
+                    opts.runtime_contracts = !verified_gate;
+                    opts.emit_opt_report = true;
+                    if let Some(cpu) = cpu_ref {
+                        opts.cpu = Some(cpu.to_string());
+                    }
+                    if !features_ref.is_empty() {
+                        opts.features.extend(features_ref.iter().cloned());
+                    }
+                    opts.link_libs = libs_ref.clone();
+                    opts.link_dirs = dirs_ref.clone();
+                    opts.c_sources = csrc_ref.clone();
+
+                    let resolved_cpu = target.resolved_cpu(opts.cpu.as_deref(), level);
+                    let lto = opts.lto;
+                    let emit = EmitTargets {
+                        output_path: &bin_path,
+                        emit_llvm: None,
+                        emit_llvm_unopt: None,
+                        emit_bc: None,
+                        emit_asm: None,
+                    };
+
+                    let t0 = Instant::now();
+                    match compile_to_native_full(checked_ref, &opts, rt, &emit) {
+                        Ok(stats) => {
+                            let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            let binary_bytes =
+                                fs::metadata(&bin_path).map(|m| m.len()).unwrap_or(0);
+                            Ok(BenchCompiled {
+                                level,
+                                lto,
+                                cpu: resolved_cpu,
+                                bin_path,
+                                compile_ms,
+                                binary_bytes,
+                                stats,
+                            })
+                        }
+                        Err(diags) => Err((level, bin_path, diags)),
+                    }
+                }));
+            }
+
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("benchmark compiler thread panicked"))
+                .collect()
+        });
+
+    let mut compiled: Vec<BenchCompiled> = Vec::with_capacity(compile_results.len());
+    let mut build_failed = false;
+    for res in compile_results {
+        match res {
+            Ok(item) => compiled.push(item),
+            Err((level, bin_path, diags)) => {
+                let _ = fs::remove_file(&bin_path);
+                eprintln!("error: compilation failed at {}", level.as_flag());
+                render_errors(&path, &diags);
+                build_failed = true;
+            }
+        }
+    }
+    if build_failed {
+        for item in &compiled {
+            let _ = fs::remove_file(&item.bin_path);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    // Execute each compiled binary sequentially for accurate wall-clock measurements.
+    let mut rows: Vec<BenchRow> = Vec::with_capacity(compiled.len());
+    let mut run_failed = false;
+    for item in &compiled {
+        let mut total_run_ms = 0.0f64;
+        for run_idx in 0..runs {
+            let r0 = Instant::now();
+            match Command::new(&item.bin_path).args(&pass_args).output() {
+                Ok(out) if out.status.success() => {
+                    total_run_ms += r0.elapsed().as_secs_f64() * 1000.0;
+                }
+                Ok(out) => {
+                    eprintln!(
+                        "error: benchmark binary for {} exited with status {} (run {}/{})",
+                        item.level.as_flag(),
+                        out.status.code().unwrap_or(1),
+                        run_idx + 1,
+                        runs
+                    );
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stdout.trim().is_empty() {
+                        eprintln!("--- stdout ---\n{}", stdout.trim_end());
+                    }
+                    if !stderr.trim().is_empty() {
+                        eprintln!("--- stderr ---\n{}", stderr.trim_end());
+                    }
+                    run_failed = true;
+                    break;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "error: failed to execute benchmark binary for {}: {e}",
+                        item.level.as_flag()
+                    );
+                    run_failed = true;
+                    break;
+                }
+            }
+        }
+        let _ = fs::remove_file(&item.bin_path);
+        if run_failed {
+            break;
+        }
+        rows.push(BenchRow {
+            level: item.level,
+            lto: item.lto,
+            cpu: item.cpu.clone(),
+            compile_ms: item.compile_ms,
+            run_ms: total_run_ms / (runs as f64),
+            binary_bytes: item.binary_bytes,
+            stats: item.stats.clone(),
+        });
+    }
+
+    if run_failed {
+        for item in &compiled {
+            let _ = fs::remove_file(&item.bin_path);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    // Determine speedup baseline (prefer O0, else first level).
+    let (baseline_ms, speedup_header) =
+        if let Some(o0) = rows.iter().find(|r| r.level == OptLevel::O0) {
+            (o0.run_ms, "Speedup vs O0".to_string())
+        } else {
+            let first = &rows[0];
+            (
+                first.run_ms,
+                format!("Speedup vs {}", first.level.as_flag().trim_start_matches('-')),
+            )
+        };
+
+    println!(
+        "Benchmark: {} (target={}, runs={}, verified={})",
+        path,
+        target.triple(),
+        runs,
+        if verified_gate { "yes" } else { "no" }
+    );
+
+    let formatted: Vec<[String; 9]> = rows
+        .iter()
+        .map(|r| {
+            let speedup = if r.run_ms > 0.0 && baseline_ms > 0.0 {
+                format!("{:.2}x", baseline_ms / r.run_ms)
+            } else {
+                "1.00x".to_string()
+            };
+            let opt_ms = format!("{}/{}ms", r.stats.ast_opt_ms, r.stats.llvm_opt_ms);
+            let ir_lines = format!("{} -> {}", r.stats.ir_lines_before, r.stats.ir_lines_after);
+            [
+                r.level.as_flag().to_string(),
+                r.lto.as_str().to_string(),
+                r.cpu.clone(),
+                format!("{:.1}", r.compile_ms),
+                opt_ms,
+                format!("{:.2}", r.run_ms),
+                speedup,
+                format!("{:.1}", r.binary_bytes as f64 / 1024.0),
+                ir_lines,
+            ]
+        })
+        .collect();
+
+    let headers: [&str; 9] = [
+        "Level",
+        "LTO",
+        "CPU",
+        "Compile(ms)",
+        "Opt(ast/llvm)",
+        "Run(ms)",
+        &speedup_header,
+        "Binary(KB)",
+        "IR Lines",
+    ];
+    let right_align = [false, false, false, true, true, true, true, true, true];
+    let mut widths: [usize; 9] = headers.map(|h| h.len());
+    for row in &formatted {
+        for (c, cell) in row.iter().enumerate() {
+            if cell.len() > widths[c] {
+                widths[c] = cell.len();
+            }
+        }
+    }
+
+    let make_border = |widths: &[usize; 9]| -> String {
+        let mut s = String::from("+");
+        for w in widths {
+            s.push_str(&"-".repeat(*w + 2));
+            s.push('+');
+        }
+        s
+    };
+
+    let border = make_border(&widths);
+    println!("{border}");
+    print!("|");
+    for (c, h) in headers.iter().enumerate() {
+        print!(" {:<width$} |", h, width = widths[c]);
+    }
+    println!();
+    println!("{border}");
+    for row in &formatted {
+        print!("|");
+        for (c, cell) in row.iter().enumerate() {
+            if right_align[c] {
+                print!(" {:>width$} |", cell, width = widths[c]);
+            } else {
+                print!(" {:<width$} |", cell, width = widths[c]);
+            }
+        }
+        println!();
+    }
+    println!("{border}");
+
+    ExitCode::SUCCESS
+}
+
+fn cmd_lsp(std_root: Option<PathBuf>) -> ExitCode {
+    match demantoid_lsp::run_stdio_server(std_root) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: LSP server failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ============================================================================
+// `dm fmt` — Canonical 2-Space Ruby-Style Formatter for `.dm`
+// ============================================================================
+
+fn cmd_fmt(args: &[String]) -> ExitCode {
+    let mut check_only = false;
+    let mut files: Vec<String> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--check" => check_only = true,
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+            other => files.push(other.to_string()),
+        }
+    }
+    if files.is_empty() {
+        eprintln!("error: `dm fmt` requires at least one `.dm` file");
+        return ExitCode::FAILURE;
+    }
+
+    let mut needs_fmt = false;
+    let mut had_err = false;
+    for path in &files {
+        let src = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read `{path}`: {e}");
+                had_err = true;
+                continue;
+            }
+        };
+        let formatted = format_demantoid(&src);
+        if formatted != src {
+            if check_only {
+                println!("DIFF {path}");
+                needs_fmt = true;
+            } else if let Err(e) = fs::write(path, &formatted) {
+                eprintln!("error: cannot write `{path}`: {e}");
+                had_err = true;
+            } else {
+                println!("FMT  {path}");
+            }
+        } else if check_only {
+            println!("OK   {path}");
+        }
+    }
+
+    if had_err || (check_only && needs_fmt) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FmtBlock {
+    Normal,
+    Trait,
+    ExternSpec,
+    Match,
+    WhenBody,
+}
+
+#[derive(Debug, Default)]
+struct AstFmtHints {
+    block_module_lines: HashSet<usize>,
+    trait_block_fn_lines: HashSet<usize>,
+}
+
+fn collect_ast_fmt_hints(src: &str) -> AstFmtHints {
+    let mut hints = AstFmtHints::default();
+    let Ok(program) = parse_str(src) else {
+        return hints;
+    };
+    let mut line_starts = vec![0usize];
+    for (i, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
+    let offset_to_line = |off: usize| -> usize {
+        match line_starts.binary_search(&off) {
+            Ok(idx) => idx,
+            Err(idx) => idx.saturating_sub(1),
+        }
+    };
+
+    fn walk_items(
+        items: &[Item],
+        offset_to_line: &dyn Fn(usize) -> usize,
+        hints: &mut AstFmtHints,
+    ) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Module(m) => {
+                    hints.block_module_lines.insert(offset_to_line(item.span.start));
+                    walk_items(&m.items, offset_to_line, hints);
+                }
+                ItemKind::Trait(tr) => {
+                    for m in &tr.methods {
+                        if matches!(m.body, Some(FnBody::Block(_))) {
+                            hints.trait_block_fn_lines.insert(offset_to_line(m.span.start));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk_items(&program.items, &offset_to_line, &mut hints);
+    hints
+}
+
+#[derive(Debug)]
+struct ScannedLine {
+    words: Vec<String>,
+    has_standalone_eq: bool,
+    open_delims: usize,
+    close_delims: usize,
+    starts_with_close_delim: bool,
+}
+
+/// Scan code tokens on a single line while preserving string/char literals and `#` comments verbatim.
+fn scan_code_line(trimmed: &str) -> ScannedLine {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut words: Vec<String> = Vec::new();
+    let mut has_standalone_eq = false;
+    let mut open_delims = 0usize;
+    let mut close_delims = 0usize;
+    let mut starts_with_close_delim = false;
+    let mut saw_any_code = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment `# ...` (but NOT `#[...]` attribute)
+        if b == b'#' {
+            if bytes.get(i + 1) == Some(&b'[') {
+                // Attribute `#[...]`: skip to matching `]`
+                i += 2;
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                saw_any_code = true;
+                continue;
+            }
+            break;
+        }
+        // Double-quoted string literal (with escapes and nested `#{...}` interpolation)
+        if b == b'"' {
+            saw_any_code = true;
+            i += 1;
+            let mut interp_depth = 0usize;
+            while i < bytes.len() {
+                if interp_depth == 0 {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'{') {
+                        interp_depth = 1;
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                } else {
+                    if bytes[i] == b'{' {
+                        interp_depth += 1;
+                    } else if bytes[i] == b'}' {
+                        interp_depth -= 1;
+                    } else if bytes[i] == b'"' {
+                        // Inner string literal inside interpolation
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i += 2;
+                            } else if bytes[i] == b'"' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Char literal `'...'`
+        if b == b'\'' {
+            saw_any_code = true;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Delimiters
+        if matches!(b, b'(' | b'[' | b'{') {
+            saw_any_code = true;
+            open_delims += 1;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b')' | b']' | b'}') {
+            if !saw_any_code {
+                starts_with_close_delim = true;
+            }
+            saw_any_code = true;
+            if open_delims > 0 {
+                open_delims -= 1;
+            } else {
+                close_delims += 1;
+            }
+            i += 1;
+            continue;
+        }
+        // Operators involving `=`
+        if b == b'=' {
+            saw_any_code = true;
+            let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+            let next = bytes.get(i + 1).copied();
+            let compound = matches!(prev, Some(b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'='))
+                || matches!(next, Some(b'=' | b'>'));
+            if !compound && open_delims == 0 {
+                has_standalone_eq = true;
+            }
+            i += 1;
+            continue;
+        }
+        // Identifiers / keywords (keep `?` and `!` suffixes)
+        if b.is_ascii_alphabetic() || b == b'_' {
+            saw_any_code = true;
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'?' | b'!'))
+            {
+                i += 1;
+            }
+            words.push(trimmed[start..i].to_string());
+            continue;
+        }
+        saw_any_code = true;
+        i += 1;
+    }
+
+    ScannedLine {
+        words,
+        has_standalone_eq,
+        open_delims,
+        close_delims,
+        starts_with_close_delim,
+    }
+}
+
+pub fn format_demantoid(src: &str) -> String {
+    let normalized = src.replace("\r\n", "\n");
+    let hints = collect_ast_fmt_hints(&normalized);
+    let mut stack: Vec<FmtBlock> = Vec::new();
+    let mut delim_depth: usize = 0;
+    let mut saw_first_code_line = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for (line_idx, raw_line) in normalized.split('\n').enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            out_lines.push(String::new());
+            continue;
+        }
+
+        // Pure comment line: keep text verbatim at current indentation level.
+        if trimmed.starts_with('#') && !trimmed.starts_with("#[") {
+            let indent = (stack.len() + delim_depth) * 2;
+            out_lines.push(format!("{}{}", " ".repeat(indent), trimmed));
+            continue;
+        }
+
+        let scan = scan_code_line(trimmed);
+        let first = scan.words.first().map(|s| s.as_str()).unwrap_or("");
+        let is_first_code = !saw_first_code_line;
+        saw_first_code_line = true;
+
+        // 1. Pre-line dedents (`end`, `elsif`, `else`, `when`, leading closing delimiter)
+        let mut line_delim_adjust = 0usize;
+        if scan.starts_with_close_delim && scan.close_delims > 0 {
+            line_delim_adjust = scan.close_delims.min(delim_depth);
+        }
+
+        let mut temp_dedent = false;
+        match first {
+            "end" => {
+                if matches!(stack.last(), Some(FmtBlock::WhenBody)) {
+                    stack.pop();
+                }
+                stack.pop();
+            }
+            "elsif" | "else" => {
+                if matches!(stack.last(), Some(FmtBlock::WhenBody)) {
+                    stack.pop();
+                }
+                temp_dedent = !stack.is_empty();
+            }
+            "when" => {
+                if matches!(stack.last(), Some(FmtBlock::WhenBody)) {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+
+        let effective_block_depth = if temp_dedent {
+            stack.len().saturating_sub(1)
+        } else {
+            stack.len()
+        };
+        let effective_delim_depth = delim_depth.saturating_sub(line_delim_adjust);
+        let indent = (effective_block_depth + effective_delim_depth) * 2;
+        out_lines.push(format!("{}{}", " ".repeat(indent), trimmed));
+
+        // 2. Update delimiter nesting after emitting the line
+        delim_depth = delim_depth.saturating_sub(scan.close_delims) + scan.open_delims;
+
+        // 3. Post-line block opens (skip if balanced by an inline `end` on the same line)
+        let inline_ends = scan
+            .words
+            .iter()
+            .skip(if first == "end" { 1 } else { 0 })
+            .filter(|w| w.as_str() == "end")
+            .count();
+
+        let opened = detect_opened_block(
+            &scan,
+            line_idx,
+            is_first_code,
+            stack.last().copied(),
+            &hints,
+        );
+        if let Some(blk) = opened {
+            if inline_ends == 0 {
+                stack.push(blk);
+            }
+        }
+    }
+
+    // Trim trailing empty lines and ensure a single trailing newline for non-empty files.
+    while out_lines.last().is_some_and(|l| l.is_empty()) {
+        out_lines.pop();
+    }
+    if out_lines.is_empty() {
+        return String::new();
+    }
+    let mut result = out_lines.join("\n");
+    result.push('\n');
+    result
+}
+
+fn detect_opened_block(
+    scan: &ScannedLine,
+    line_idx: usize,
+    is_first_code: bool,
+    current_block: Option<FmtBlock>,
+    hints: &AstFmtHints,
+) -> Option<FmtBlock> {
+    let words = &scan.words;
+    if words.is_empty() {
+        return None;
+    }
+
+    // Skip leading modifiers (`pub`, `verified`, `total`, `pure`, `spec`, `view`, `trusted`)
+    let mut idx = 0usize;
+    while idx < words.len() {
+        match words[idx].as_str() {
+            "pub" | "verified" | "total" | "pure" | "spec" | "view" | "trusted" => idx += 1,
+            _ => break,
+        }
+    }
+    let head = words.get(idx).map(|s| s.as_str()).unwrap_or("");
+
+    match head {
+        "module" => {
+            if hints.block_module_lines.contains(&line_idx) {
+                return Some(FmtBlock::Normal);
+            }
+            if is_first_code {
+                return None; // File-level `module Foo` declaration (no `end`)
+            }
+            return Some(FmtBlock::Normal);
+        }
+        "struct" | "extend" => return Some(FmtBlock::Normal),
+        "enum" => {
+            // `enum Shape = Circle(Float64) | Empty` is a one-line enum declaration
+            if scan.has_standalone_eq {
+                return None;
+            }
+            return Some(FmtBlock::Normal);
+        }
+        "extern_spec" => return Some(FmtBlock::ExternSpec),
+        "trait" => {
+            // `trait Printable = Display + Debug` is a one-line trait alias
+            if scan.has_standalone_eq {
+                return None;
+            }
+            return Some(FmtBlock::Trait);
+        }
+        "impl" => {
+            // `impl Trait for Type via @field` is a one-line delegation
+            if words.iter().any(|w| w == "via") {
+                return None;
+            }
+            return Some(FmtBlock::Normal);
+        }
+        "def" => {
+            // One-line expression body: `def foo(x: Int64) -> Int64 = x + 1`
+            if scan.has_standalone_eq {
+                return None;
+            }
+            if matches!(current_block, Some(FmtBlock::ExternSpec)) {
+                return None;
+            }
+            if matches!(current_block, Some(FmtBlock::Trait)) {
+                return if hints.trait_block_fn_lines.contains(&line_idx) {
+                    Some(FmtBlock::Normal)
+                } else {
+                    None
+                };
+            }
+            return Some(FmtBlock::Normal);
+        }
+        "while" => return Some(FmtBlock::Normal),
+        "match" => return Some(FmtBlock::Match),
+        "when" => {
+            // `when Some(v) then expr` is single-line; `when Err(e)` opens a multi-line arm body
+            if words.iter().any(|w| w == "then") {
+                return None;
+            }
+            return Some(FmtBlock::WhenBody);
+        }
+        "if" => return Some(FmtBlock::Normal),
+        _ => {}
+    }
+
+    // Check for RHS `= if ...` or `= match ...` (ignoring postfix `return 0 if ...`)
+    if scan.has_standalone_eq {
+        if words.iter().any(|w| w == "match") {
+            return Some(FmtBlock::Match);
+        }
+        if words.iter().any(|w| w == "if") && !words.iter().any(|w| w == "then") {
+            return Some(FmtBlock::Normal);
+        }
+    }
+
+    // Check for trailing `do` block (`region do |r|`, `3.times do |i|`, `defer do`, `trusted(...) do`, etc.)
+    if words.iter().any(|w| w == "do") {
+        return Some(FmtBlock::Normal);
+    }
+
+    None
+}
+
+// ============================================================================
+// `dm init <dir>` — Project Scaffolder
+// ============================================================================
+
+fn cmd_init(args: &[String]) -> ExitCode {
+    let Some(dir_arg) = args.first() else {
+        eprintln!("error: `dm init` requires a target directory");
+        return ExitCode::FAILURE;
+    };
+    let root = PathBuf::from(dir_arg);
+    let pkg_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != ".")
+        .unwrap_or("demantoid_app");
+    let mod_name = to_pascal_case(pkg_name);
+
+    let dirs = [
+        root.clone(),
+        root.join("src"),
+        root.join("tests"),
+        root.join("specs"),
+    ];
+    for d in &dirs {
+        if let Err(e) = fs::create_dir_all(d) {
+            eprintln!("error: cannot create directory `{}`: {e}", d.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let toml_content = format!(
+        "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[verify]\nlean_gate = true\nspecs_lock = \"specs/specs.lock\"\n"
+    );
+    let main_dm = format!(
+        "# {mod_name} — Demantoid Application\nmodule {mod_name}\nimport std.math\n\nverified total def clamp_score(x: Int64) -> res: Int64\n  ensures res >= 0 && res <= 100\n\n  clamp_i64(x, 0, 100)\nend\n\ndef main -> Int64\n  score = clamp_score(120)\n  puts \"Hello from {pkg_name}! score=#{{score}}\"\n  0\nend\n"
+    );
+    let test_dm = format!(
+        "# Tests for {mod_name}\nmodule {mod_name}Test\nimport std.math\n\ndef test_math_kernels\n  assert abs_i64(-42) == 42\n  assert clamp_i64(150, 0, 100) == 100\n  assert min_i64(7, 3) == 3\n  assert max_i64(7, 3) == 7\nend\n\ndef main -> Int64\n  test_math_kernels\n  puts \"OK {pkg_name} tests passed\"\n  0\nend\n"
+    );
+
+    let files = [
+        (root.join("demantoid.toml"), toml_content),
+        (root.join("src/main.dm"), main_dm),
+        (root.join("tests/main_test.dm"), test_dm),
+        (root.join("specs/.keep"), String::new()),
+    ];
+
+    for (path, content) in &files {
+        if let Err(e) = fs::write(path, content) {
+            eprintln!("error: cannot write `{}`: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+        println!("CREATED {}", path.display());
+    }
+
+    println!("Initialized Demantoid project `{pkg_name}` in {}", root.display());
+    ExitCode::SUCCESS
+}
+
+fn to_pascal_case(s: &str) -> String {
+    let mut out = String::new();
+    let mut cap_next = true;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if cap_next {
+                out.push(ch.to_ascii_uppercase());
+                cap_next = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            cap_next = true;
+        }
+    }
+    if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out.insert(0, 'M');
+    }
+    out
+}
+
+// ============================================================================
+// `dm test [path]` — Native Test Runner
+// ============================================================================
+
+fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
+    let Some(rt) = rt_path else {
+        eprintln!("error: cannot locate `runtime/demantoid_rt.c`");
+        return ExitCode::FAILURE;
+    };
+
+    let mut target: Option<PathBuf> = None;
+    let mut opt_overrides = OptOverrides::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match opt_overrides.try_parse_arg(args, &mut i, false) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+        let cur = args[i].as_str();
+        if !cur.starts_with('-') {
+            target = Some(PathBuf::from(cur));
+            i += 1;
+        } else {
+            eprintln!("error: unknown option `{cur}`");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let target = target.unwrap_or_else(|| PathBuf::from("."));
+
+    let mut test_files = Vec::new();
+    discover_test_files(&target, &mut test_files);
+    test_files.sort();
+    test_files.dedup();
+
+    if test_files.is_empty() {
+        eprintln!(
+            "error: no `*_test.dm` files found under `{}`",
+            target.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    println!("running {} test file(s)", test_files.len());
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let opts = opt_overrides.to_codegen_options(
+        OptLevel::O1,
+        host_target_arch(),
+        false,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+
+    for (idx, path) in test_files.iter().enumerate() {
+        let start = Instant::now();
+        let path_str = path.to_string_lossy().to_string();
+
+        let checked = match load_and_check(path, std_root) {
+            Ok(c) => c,
+            Err(diags) => {
+                println!("test {} ... FAILED (typecheck)", path.display());
+                render_errors(&path_str, &diags);
+                failed += 1;
+                continue;
+            }
+        };
+
+        let tmp_bin =
+            std::env::temp_dir().join(format!("dm_test_{}_{}", std::process::id(), idx));
+        let emit = EmitTargets {
+            output_path: &tmp_bin,
+            emit_llvm: None,
+            emit_llvm_unopt: None,
+            emit_bc: None,
+            emit_asm: None,
+        };
+
+        match compile_to_native_full(&checked, &opts, rt, &emit) {
+            Ok(stats) => {
+                if opts.emit_opt_report {
+                    print!("{}", stats.format_report(&opts.to_opt_config()));
+                }
+            }
+            Err(diags) => {
+                println!("test {} ... FAILED (codegen)", path.display());
+                render_errors(&path_str, &diags);
+                failed += 1;
+                continue;
+            }
+        }
+
+        let output = Command::new(&tmp_bin).output();
+        let _ = fs::remove_file(&tmp_bin);
+        let elapsed_ms = start.elapsed().as_millis();
+
+        match output {
+            Ok(out) if out.status.success() => {
+                println!("test {} ... ok ({elapsed_ms}ms)", path.display());
+                passed += 1;
+            }
+            Ok(out) => {
+                println!(
+                    "test {} ... FAILED (exit {}, {elapsed_ms}ms)",
+                    path.display(),
+                    out.status.code().unwrap_or(1)
+                );
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stdout.trim().is_empty() {
+                    println!("--- stdout ---\n{}", stdout.trim_end());
+                }
+                if !stderr.trim().is_empty() {
+                    eprintln!("--- stderr ---\n{}", stderr.trim_end());
+                }
+                failed += 1;
+            }
+            Err(e) => {
+                println!("test {} ... FAILED ({e})", path.display());
+                failed += 1;
+            }
+        }
+    }
+
+    println!();
+    if failed == 0 {
+        println!("test result: ok. {passed} passed; 0 failed");
+        ExitCode::SUCCESS
+    } else {
+        println!("test result: FAILED. {passed} passed; {failed} failed");
+        ExitCode::FAILURE
+    }
+}
+
+fn discover_test_files(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        if path.extension().and_then(|e| e.to_str()) == Some("dm") {
+            out.push(path.to_path_buf());
+        }
+        return;
+    }
+    if !path.is_dir() {
+        return;
+    }
+    let tests_subdir = path.join("tests");
+    if tests_subdir.is_dir() {
+        walk_test_dir(&tests_subdir, out);
+    }
+    // Also check direct `*_test.dm` files in `path` (or recursively if no `tests/` subdir)
+    if tests_subdir.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && is_test_dm_file(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    } else {
+        walk_test_dir(path, out);
+    }
+}
+
+fn walk_test_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if p.is_dir() {
+            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
+                continue;
+            }
+            walk_test_dir(&p, out);
+        } else if is_test_dm_file(&p) {
+            out.push(p);
+        }
+    }
+}
+
+fn is_test_dm_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.ends_with("_test.dm"))
+}
+
+fn print_usage() {
+    println!("Demantoid compiler (dm) v0.2.0 — Ruby ergonomics · MVS zero-GC · LLVM · Lean 4");
+    println!();
+    println!("Usage:");
+    println!("  dm parse  <file.dm>...                      Lex & parse and report AST summary");
+    println!("  dm check  <file.dm>...                      Typecheck + MVS/View/Trait/no_alloc checks");
+    println!("  dm verify <file.dm> [--emit-lean <dir>] [--lock-specs <f>] [--check-lock <f>]");
+    println!("                                              Prove verified/total contracts via Lean 4");
+    println!("  dm build  <file.dm> [-o <out>] [--target x86_64|x86|arm64|arm32|riscv64|wasm32]");
+    println!("                      [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified]");
+    println!("                      [--cpu <cpu>] [--features <+f1,+f2,...>] [--lto none|thin|full]");
+    println!("                      [--fast-math] [--auto-parallel | --no-auto-parallel]");
+    println!("                      [--par-threshold <n>] [--opt-report]");
+    println!("                      [--emit-llvm <f.ll>] [--emit-llvm-unopt <f.ll>]");
+    println!("                      [--emit-bc <f.bc>] [--emit-asm <f.s>]");
+    println!("                      [-l <lib>] [-L <dir>] [--c-src <file.c>]");
+    println!("                                              Compile to native binary/object via LLVM 23 (default -O2)");
+    println!("  dm run    <file.dm> [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified]");
+    println!("                      [--cpu <cpu>] [--features <+f1,+f2,...>] [--lto none|thin|full]");
+    println!("                      [--fast-math] [--auto-parallel | --no-auto-parallel]");
+    println!("                      [--par-threshold <n>] [--opt-report]");
+    println!("                      [--emit-llvm <f.ll>] [--emit-llvm-unopt <f.ll>]");
+    println!("                      [--emit-bc <f.bc>] [--emit-asm <f.s>]");
+    println!("                      [-l <lib>] [-L <dir>] [--c-src <file.c>] [-- <args>...]");
+    println!("                                              Compile & execute natively (default -O1)");
+    println!("  dm bench  <file.dm> [--levels <O0,O1,O2,O3,Ofast>] [--runs <k>] [--cpu <cpu>]");
+    println!("                      [--verified] [-l <lib>] [-L <dir>] [--c-src <file.c>] [-- <args>...]");
+    println!("                                              Parallel multi-tier compile & sequential runtime benchmark");
+    println!("  dm audit  <file.dm> [--json]                Audit TCB (trusted / extern_spec / hash)");
+    println!("  dm fmt    <file.dm>... [--check]            Format `.dm` files (canonical 2-space style)");
+    println!("  dm init   <dir>                             Scaffold a new Demantoid project");
+    println!("  dm test   [path] [-O0..-O3|-Os|-Oz|-Ofast]  Discover & run `*_test.dm` tests natively (default -O1)");
+    println!("  dm lsp                                      Start the stdio JSON-RPC 2.0 Language Server");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_strings(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_opt_flags_and_overrides() {
+        let args = to_strings(&[
+            "-O3",
+            "--cpu",
+            "x86-64-v3",
+            "--features",
+            "+avx2, +fma",
+            "--lto=thin",
+            "--fast-math",
+            "--no-auto-parallel",
+            "--par-threshold",
+            "4096",
+            "--opt-report",
+            "--emit-llvm",
+            "out.ll",
+            "--emit-llvm-unopt",
+            "unopt.ll",
+            "--emit-bc",
+            "out.bc",
+            "--emit-asm",
+            "out.s",
+        ]);
+        let mut ov = OptOverrides::default();
+        let mut i = 0;
+        while i < args.len() {
+            assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
+        }
+        let opts = ov.to_codegen_options(
+            OptLevel::O2,
+            TargetArch::X86_64,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(opts.opt_level, OptLevel::O3);
+        assert_eq!(opts.cpu.as_deref(), Some("x86-64-v3"));
+        assert_eq!(opts.features, vec!["+avx2".to_string(), "+fma".to_string()]);
+        assert_eq!(opts.lto, LtoMode::Thin);
+        assert!(opts.fast_math);
+        assert!(!opts.auto_parallel);
+        assert_eq!(opts.parallel_threshold, 4096);
+        assert!(!opts.runtime_contracts);
+        assert!(opts.emit_opt_report);
+        assert_eq!(ov.emit_llvm.as_deref(), Some(Path::new("out.ll")));
+        assert_eq!(ov.emit_llvm_unopt.as_deref(), Some(Path::new("unopt.ll")));
+        assert_eq!(ov.emit_bc.as_deref(), Some(Path::new("out.bc")));
+        assert_eq!(ov.emit_asm.as_deref(), Some(Path::new("out.s")));
+    }
+
+    #[test]
+    fn o3_inherits_for_level_defaults_unless_overridden() {
+        let args = to_strings(&["-O3"]);
+        let mut ov = OptOverrides::default();
+        let mut i = 0;
+        assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
+        let opts = ov.to_codegen_options(
+            OptLevel::O2,
+            TargetArch::X86_64,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(opts.opt_level, OptLevel::O3);
+        assert_eq!(opts.lto, LtoMode::Full);
+        assert!(opts.auto_parallel);
+        assert!(!opts.fast_math);
+        assert!(opts.runtime_contracts);
+    }
+
+    #[test]
+    fn reject_invalid_opt_values() {
+        for bad in [
+            vec!["-O9"],
+            vec!["--opt-level", "bogus"],
+            vec!["--lto", "invalid"],
+            vec!["--par-threshold", "-5"],
+            vec!["--cpu"],
+        ] {
+            let args = to_strings(&bad);
+            let mut ov = OptOverrides::default();
+            let mut i = 0;
+            assert!(ov.try_parse_arg(&args, &mut i, true).is_err(), "expected error for {bad:?}");
+        }
+    }
+}

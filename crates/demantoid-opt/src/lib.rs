@@ -1,0 +1,811 @@
+pub mod analysis;
+pub mod arch;
+pub mod config;
+pub mod passes;
+
+pub use analysis::{
+    FnOptInfo, InlineHint, ParallelLoopInfo, ProgramAnalysis, Purity, ReductionOp,
+};
+pub use arch::TargetArch;
+pub use config::{LtoMode, OptConfig, OptLevel, OptStats};
+pub use passes::optimize_program;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use demantoid_ast::*;
+    use demantoid_typeck::check_str;
+
+    fn find_fn<'a>(prog: &'a Program, name: &str) -> Option<&'a FnDecl> {
+        for item in &prog.items {
+            match &item.kind {
+                ItemKind::Fn(f) if f.name == name => return Some(f),
+                ItemKind::Module(m) => {
+                    for sub in &m.items {
+                        if let ItemKind::Fn(f) = &sub.kind {
+                            if f.name == name {
+                                return Some(f);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn fn_body_stmts(f: &FnDecl) -> &[Stmt] {
+        match f.body.as_ref().expect("fn body") {
+            FnBody::Block(s) => s,
+            FnBody::Expr(_) => panic!("expected block body"),
+        }
+    }
+
+    fn assert_no_negative_int_lit_in_expr(expr: &Expr) {
+        match &expr.kind {
+            ExprKind::IntLit(raw) => {
+                assert!(
+                    !raw.starts_with('-'),
+                    "CRITICAL: found negative IntLit({raw:?}); must use UnaryOp::Neg!"
+                );
+            }
+            ExprKind::Unary { expr, .. } => assert_no_negative_int_lit_in_expr(expr),
+            ExprKind::Binary { left, right, .. } => {
+                assert_no_negative_int_lit_in_expr(left);
+                assert_no_negative_int_lit_in_expr(right);
+            }
+            ExprKind::Call { callee, args, .. } => {
+                assert_no_negative_int_lit_in_expr(callee);
+                for a in args {
+                    assert_no_negative_int_lit_in_expr(&a.value);
+                }
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                elsifs,
+                else_branch,
+            } => {
+                if let IfCond::Expr(c) = cond.as_ref() {
+                    assert_no_negative_int_lit_in_expr(c);
+                }
+                for s in then_branch {
+                    assert_no_negative_int_lit_in_stmt(s);
+                }
+                for (_, b) in elsifs {
+                    for s in b {
+                        assert_no_negative_int_lit_in_stmt(s);
+                    }
+                }
+                if let Some(eb) = else_branch {
+                    for s in eb {
+                        assert_no_negative_int_lit_in_stmt(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_no_negative_int_lit_in_stmt(stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Expr(e) | StmtKind::TypedLet { value: e, .. } => {
+                assert_no_negative_int_lit_in_expr(e)
+            }
+            StmtKind::Assign { value, .. } => assert_no_negative_int_lit_in_expr(value),
+            StmtKind::Return { value: Some(e), .. } => assert_no_negative_int_lit_in_expr(e),
+            StmtKind::While { cond, body, .. } => {
+                assert_no_negative_int_lit_in_expr(cond);
+                for s in body {
+                    assert_no_negative_int_lit_in_stmt(s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn target_arch_profiles_and_features() {
+        assert_eq!(TargetArch::from_str("x86_64"), Some(TargetArch::X86_64));
+        assert_eq!(TargetArch::from_str("amd64"), Some(TargetArch::X86_64));
+        assert_eq!(TargetArch::from_str("i686"), Some(TargetArch::X86));
+        assert_eq!(TargetArch::from_str("aarch64"), Some(TargetArch::Arm64));
+        assert_eq!(TargetArch::from_str("armv7"), Some(TargetArch::Arm32));
+        assert_eq!(TargetArch::from_str("rv64"), Some(TargetArch::Riscv64));
+        assert_eq!(TargetArch::from_str("wasm"), Some(TargetArch::Wasm32));
+        assert_eq!(TargetArch::from_str("unknown"), None);
+
+        assert!(TargetArch::X86_64.is_64bit());
+        assert!(TargetArch::Arm64.is_64bit());
+        assert!(TargetArch::Riscv64.is_64bit());
+        assert!(!TargetArch::X86.is_64bit());
+        assert!(!TargetArch::Arm32.is_64bit());
+        assert!(!TargetArch::Wasm32.is_64bit());
+
+        assert_eq!(TargetArch::X86_64.size_ty(), "i64");
+        assert_eq!(TargetArch::X86_64.ptr_bytes(), 8);
+        assert_eq!(TargetArch::X86_64.string_bytes(), 24);
+        assert_eq!(TargetArch::Wasm32.size_ty(), "i32");
+        assert_eq!(TargetArch::Wasm32.ptr_bytes(), 4);
+        assert_eq!(TargetArch::Wasm32.string_bytes(), 12);
+        assert!(!TargetArch::Wasm32.supports_pthreads());
+        assert!(TargetArch::Arm64.supports_pthreads());
+
+        // Exact LLVM 23.1.7 datalayouts and triples
+        assert_eq!(TargetArch::X86_64.triple(), "x86_64-pc-linux-gnu");
+        assert_eq!(
+            TargetArch::X86_64.datalayout(),
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        );
+        assert_eq!(
+            TargetArch::Riscv64.datalayout(),
+            "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+        );
+        assert_eq!(
+            TargetArch::Wasm32.datalayout(),
+            "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+        );
+
+        // Native CPU on X86_64 O3 must not inject conflicting default features
+        assert_eq!(TargetArch::X86_64.default_cpu(OptLevel::O3), "native");
+        assert!(TargetArch::X86_64
+            .resolved_features(None, &[], OptLevel::O3)
+            .is_empty());
+        assert_eq!(
+            TargetArch::X86_64.resolved_features(
+                Some("native"),
+                &["+fma".to_string()],
+                OptLevel::O2
+            ),
+            vec!["+fma".to_string()]
+        );
+        assert_eq!(
+            TargetArch::X86_64.resolved_features(None, &[], OptLevel::O2),
+            vec!["+sse4.2".to_string(), "+popcnt".to_string()]
+        );
+        assert_eq!(
+            TargetArch::Arm64.default_cpu(OptLevel::O3),
+            "neoverse-v2"
+        );
+        assert!(TargetArch::Arm64
+            .default_features(OptLevel::O3)
+            .contains(&"+sve"));
+        assert_eq!(TargetArch::X86_64.vector_width_hint(OptLevel::O3), 4);
+        assert_eq!(TargetArch::X86_64.interleave_count_hint(OptLevel::O3), 4);
+        assert_eq!(TargetArch::X86_64.interleave_count_hint(OptLevel::O2), 2);
+    }
+
+    #[test]
+    fn config_parsing_defaults_and_report() {
+        assert_eq!(OptLevel::from_str("-O0"), Some(OptLevel::O0));
+        assert_eq!(OptLevel::from_str("2"), Some(OptLevel::O2));
+        assert_eq!(OptLevel::from_str("Os"), Some(OptLevel::Os));
+        assert_eq!(OptLevel::from_str("-Oz"), Some(OptLevel::Oz));
+        assert_eq!(OptLevel::from_str("fast"), Some(OptLevel::Ofast));
+        assert_eq!(OptLevel::Ofast.llvm_numeric(), 3);
+        assert!(OptLevel::Ofast.is_fast_math());
+        assert!(OptLevel::Oz.is_minsize());
+        assert!(OptLevel::Os.is_size());
+
+        assert_eq!(LtoMode::from_str("thin"), Some(LtoMode::Thin));
+        assert_eq!(LtoMode::from_str("full"), Some(LtoMode::Full));
+        assert_eq!(LtoMode::from_str("none"), Some(LtoMode::None));
+
+        let c_o3 = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        assert_eq!(c_o3.lto, LtoMode::Full);
+        assert!(c_o3.auto_parallel);
+        assert!(!c_o3.fast_math);
+        assert_eq!(c_o3.parallel_threshold, 262_144);
+
+        let c_wasm = OptConfig::for_level(OptLevel::O3, TargetArch::Wasm32);
+        assert!(!c_wasm.auto_parallel);
+
+        let c_ofast = OptConfig::for_level(OptLevel::Ofast, TargetArch::Arm64);
+        assert!(c_ofast.fast_math);
+        assert!(c_ofast.auto_parallel);
+
+        let stats = OptStats {
+            constants_folded: 7,
+            ir_lines_before: 100,
+            ir_lines_after: 60,
+            ..Default::default()
+        };
+        let report = stats.format_report(&c_o3);
+        assert!(report.contains("Demantoid Optimization Report"));
+        assert!(report.contains("Constants folded:"));
+        assert!(report.contains("-40.0%"));
+    }
+
+    #[test]
+    fn o0_returns_minimal_analysis_and_zero_stats() {
+        let src = r#"
+module O0Test
+def add(a: Int64, b: Int64) -> Int64
+  a + b + 0
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O0, TargetArch::X86_64);
+        let (_, analysis, stats) = optimize_program(&checked, &cfg);
+        assert!(analysis.fn_info.is_empty());
+        assert_eq!(stats.constants_folded, 0);
+        assert_eq!(stats.algebraic_simplifications, 0);
+    }
+
+    #[test]
+    fn constant_folding_negative_and_suffixes() {
+        let src = r#"
+module FoldTest
+
+const BASE: Int64 = 10 + 5
+
+def neg_result() -> Int64
+  3 - 10
+end
+
+def double_neg() -> Int64
+  -(3 - 10)
+end
+
+def suffix_u8() -> UInt8
+  5_u8 + 3_u8
+end
+
+def bit_u8() -> UInt8
+  0xFF_u8 & 0x0F_u8
+end
+
+def shift_u32() -> UInt32
+  1_u32 << 4
+end
+
+def use_const() -> Int64
+  BASE * 2
+end
+
+def shadowed_const(BASE: Int64) -> Int64
+  BASE + 1
+end
+
+def string_fold() -> Str
+  "hello " + "world"
+end
+
+def bool_fold() -> Bool
+  (!false && (3 < 5)) || false
+end
+
+def div_zero_safe(x: Int64) -> Int64
+  if false
+    10 / 0
+  else
+    x
+  end
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (opt, _, stats) = optimize_program(&checked, &cfg);
+
+        assert!(stats.constants_folded >= 7);
+
+        // Verify negative result is UnaryOp::Neg(IntLit("7")), NEVER IntLit("-7")!
+        let neg_fn = find_fn(&opt.program, "neg_result").unwrap();
+        let stmts = fn_body_stmts(neg_fn);
+        assert_no_negative_int_lit_in_stmt(&stmts[0]);
+        match &stmts[0].kind {
+            StmtKind::Expr(Expr {
+                kind:
+                    ExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr,
+                    },
+                ..
+            }) => {
+                assert!(matches!(&expr.kind, ExprKind::IntLit(s) if s == "7"));
+            }
+            other => panic!("expected UnaryOp::Neg(IntLit(\"7\")), got {other:?}"),
+        }
+
+        // -(3 - 10) => 7
+        let dneg_fn = find_fn(&opt.program, "double_neg").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(dneg_fn)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::IntLit(s), .. }) if s == "7"
+        ));
+
+        // 5_u8 + 3_u8 => 8_u8
+        let u8_fn = find_fn(&opt.program, "suffix_u8").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(u8_fn)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::IntLit(s), .. }) if s == "8_u8"
+        ));
+
+        // 0xFF_u8 & 0x0F_u8 => 15_u8
+        let bit_fn = find_fn(&opt.program, "bit_u8").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(bit_fn)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::IntLit(s), .. }) if s == "15_u8"
+        ));
+
+        // 1_u32 << 4 => 16_u32
+        let sh_fn = find_fn(&opt.program, "shift_u32").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(sh_fn)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::IntLit(s), .. }) if s == "16_u32"
+        ));
+
+        // BASE * 2 => 30
+        let const_fn = find_fn(&opt.program, "use_const").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(const_fn)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::IntLit(s), .. }) if s == "30"
+        ));
+
+        // Shadowed param BASE must NOT be folded!
+        let sh_const_fn = find_fn(&opt.program, "shadowed_const").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(sh_const_fn)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::Binary { .. }, .. })
+        ));
+
+        // "hello " + "world" => "hello world"
+        let str_fn = find_fn(&opt.program, "string_fold").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(str_fn)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::StringLit(s), .. }) if s == "hello world"
+        ));
+
+        // (!false && (3 < 5)) || false => true
+        let bool_fn = find_fn(&opt.program, "bool_fold").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(bool_fn)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::BoolLit(true), .. })
+        ));
+    }
+
+    #[test]
+    fn algebraic_simplification_and_const_prop() {
+        let src = r#"
+module AlgTest
+
+def simp_int(x: Int64) -> Int64
+  k = 1
+  z = 0
+  (x + z) * k
+end
+
+def simp_bool(a: Bool) -> Bool
+  (true && a) || false
+end
+
+def keep_float(x: Float64) -> Float64
+  x + 0.0
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (opt, _, stats) = optimize_program(&checked, &cfg);
+
+        assert!(stats.consts_propagated >= 2);
+        assert!(stats.algebraic_simplifications >= 3);
+
+        // `(x + z) * k` after prop & simp => `x`
+        let f_int = find_fn(&opt.program, "simp_int").unwrap();
+        let last = fn_body_stmts(f_int).last().unwrap();
+        assert!(matches!(
+            &last.kind,
+            StmtKind::Expr(Expr { kind: ExprKind::Ident(n), .. }) if n == "x"
+        ));
+
+        // `(true && a) || false` => `a`
+        let f_bool = find_fn(&opt.program, "simp_bool").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(f_bool)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::Ident(n), .. }) if n == "a"
+        ));
+
+        // Float64 `x + 0.0` must NOT be touched by integer algebraic rules
+        let f_flt = find_fn(&opt.program, "keep_float").unwrap();
+        assert!(matches!(
+            &fn_body_stmts(f_flt)[0].kind,
+            StmtKind::Expr(Expr { kind: ExprKind::Binary { op: BinOp::Add, .. }, .. })
+        ));
+    }
+
+    #[test]
+    fn dead_branches_and_unreachable_stmts() {
+        let src = r#"
+module DeadBranchTest
+
+def pick(x: Int64) -> Int64
+  while false
+    x = x + 1
+  end
+  return 99 if false
+  if false
+    return 1
+  elsif true
+    return x + 1
+  else
+    return 2
+  end
+  dead_after = 123
+  dead_after
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (opt, _, stats) = optimize_program(&checked, &cfg);
+
+        assert!(stats.dead_branches_removed >= 3);
+        assert!(stats.dead_stmts_removed >= 2);
+
+        let f = find_fn(&opt.program, "pick").unwrap();
+        let stmts = fn_body_stmts(f);
+        assert_eq!(stmts.len(), 1);
+        assert!(matches!(
+            stmts[0].kind,
+            StmtKind::Return { guard: None, .. }
+        ));
+    }
+
+    #[test]
+    fn dead_function_elimination_respects_zero_arg_calls_and_drop() {
+        let src = r#"
+module DfeTest
+
+struct Guard
+  id: Int64
+end
+
+impl Drop for Guard
+  def drop! -> Unit
+    cleanup_zero_arg
+  end
+end
+
+def cleanup_zero_arg -> Unit
+  puts("dropped")
+end
+
+def live_helper(x: Int64) -> Int64
+  x + 1
+end
+
+def totally_dead_one(x: Int64) -> Int64
+  totally_dead_two(x)
+end
+
+def totally_dead_two(x: Int64) -> Int64
+  x * 2
+end
+
+def main -> Int64
+  g = Guard.new(id: 1)
+  live_helper(41)
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (opt, _, stats) = optimize_program(&checked, &cfg);
+
+        assert_eq!(stats.dead_fns_eliminated, 2);
+        assert!(find_fn(&opt.program, "main").is_some());
+        assert!(find_fn(&opt.program, "live_helper").is_some());
+        assert!(find_fn(&opt.program, "cleanup_zero_arg").is_some());
+        assert!(find_fn(&opt.program, "totally_dead_one").is_none());
+        assert!(find_fn(&opt.program, "totally_dead_two").is_none());
+    }
+
+    #[test]
+    fn purity_willreturn_inline_noalias_and_parallel_analysis() {
+        let src = r#"
+module PurityTest
+
+struct Vec2
+  x: Int64
+  y: Int64
+end
+
+impl Vec2
+  def norm2 -> Int64
+    @x * @x + @y * @y
+  end
+end
+
+verified total def sq(x: Int64) -> Int64
+  x * x
+end
+
+def sum_sq(a: Int64, b: Int64) -> Int64
+  sq(a) + sq(b)
+end
+
+def read_arr(arr: Array[Int64]) -> Int64
+  arr[0]
+end
+
+def logs_stuff(x: Int64) -> Int64
+  puts("hi")
+  x
+end
+
+def calls_impure(x: Int64) -> Int64
+  logs_stuff(x)
+end
+
+def bump(mut x: Int64, mut y: Int64) -> Unit
+  x += 1
+  y += 2
+end
+
+def caller -> Unit
+  a = 1
+  b = 2
+  bump(mut a, mut b)
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (_, analysis, stats) = optimize_program(&checked, &cfg);
+
+        let sq_info = &analysis.fn_info["sq"];
+        assert_eq!(sq_info.purity, Purity::Pure);
+        assert!(sq_info.will_return);
+        assert_eq!(sq_info.inline_hint, InlineHint::AlwaysInline);
+        assert!(sq_info.readonly_params.contains("x"));
+        assert!(sq_info.can_internalize);
+
+        assert_eq!(analysis.fn_info["sum_sq"].purity, Purity::Pure);
+        assert!(analysis.fn_info["sum_sq"].will_return);
+
+        assert_eq!(analysis.fn_info["Vec2::norm2"].purity, Purity::ReadOnly);
+        assert_eq!(analysis.fn_info["read_arr"].purity, Purity::ReadOnly);
+        assert_eq!(analysis.fn_info["logs_stuff"].purity, Purity::Impure);
+        assert_eq!(analysis.fn_info["calls_impure"].purity, Purity::Impure);
+
+        let bump_info = &analysis.fn_info["bump"];
+        assert_eq!(bump_info.purity, Purity::Impure);
+        assert!(bump_info.noalias_mut_params.contains("x"));
+        assert!(bump_info.noalias_mut_params.contains("y"));
+        assert!(stats.noalias_params_verified >= 2);
+    }
+
+    #[test]
+    fn parallel_thread_scope_analysis_for_many_functions() {
+        let mut src = String::from("module ManyFns\n");
+        for i in 0..20 {
+            src.push_str(&format!(
+                "def f{i}(x: Int64) -> Int64\n  x + {i}\nend\n"
+            ));
+        }
+        let checked = check_str(&src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (_, analysis, stats) = optimize_program(&checked, &cfg);
+        assert_eq!(analysis.fn_info.len(), 20);
+        assert_eq!(stats.pure_fns_detected, 20);
+    }
+
+    #[test]
+    fn tail_recursion_detection_strict_guards() {
+        let src = r#"
+module TailRecTest
+
+def fact_acc(n: Int64, acc: Int64) -> Int64
+  if n <= 1
+    acc
+  else
+    fact_acc(n - 1, n * acc)
+  end
+end
+
+def fib(n: Int64) -> Int64
+  if n <= 1
+    n
+  else
+    fib(n - 1) + fib(n - 2)
+  end
+end
+
+def with_defer(n: Int64) -> Int64
+  defer do
+    puts("bye")
+  end
+  if n <= 0
+    0
+  else
+    with_defer(n - 1)
+  end
+end
+
+def with_ensures(n: Int64) -> res: Int64
+  ensures res >= 0
+  if n <= 0
+    0
+  else
+    with_ensures(n - 1)
+  end
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (_, analysis, stats) = optimize_program(&checked, &cfg);
+
+        assert!(analysis.fn_info["fact_acc"].tail_recursive);
+        assert!(!analysis.fn_info["fib"].tail_recursive);
+        assert!(!analysis.fn_info["with_defer"].tail_recursive);
+        assert!(!analysis.fn_info["with_ensures"].tail_recursive);
+        assert_eq!(stats.tail_calls_detected, 1);
+
+        // When runtime_contracts is disabled, `with_ensures` becomes eligible for TCO!
+        let mut cfg_no_c = cfg.clone();
+        cfg_no_c.runtime_contracts = false;
+        let (_, analysis2, _) = optimize_program(&checked, &cfg_no_c);
+        assert!(analysis2.fn_info["with_ensures"].tail_recursive);
+    }
+
+    #[test]
+    fn vectorizable_and_parallel_reduction_loop_detection() {
+        let src = r#"
+module LoopTest
+
+def sum_i64(n: Int64) -> Int64
+  acc = 0
+  i = 0
+  while i < n
+    acc += i * i
+    i += 1
+  end
+  acc
+end
+
+def dot_f64(a: Array[Float64], b: Array[Float64], n: Int64) -> Float64
+  acc = 0.0
+  i = 0
+  while i < n
+    term = a[i] * b[i]
+    acc += term
+    i += 1
+  end
+  acc
+end
+
+def impure_helper(x: Int64) -> Int64
+  puts("side effect")
+  x
+end
+
+def not_parallel_impure(n: Int64) -> Int64
+  acc = 0
+  i = 0
+  while i < n
+    acc += impure_helper(i)
+    i += 1
+  end
+  acc
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+
+        // At O3 on x86_64, auto_parallel is enabled by default!
+        let cfg_o3 = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let (_, analysis, stats) = optimize_program(&checked, &cfg_o3);
+
+        assert_eq!(stats.vector_loops_annotated, 2);
+        assert_eq!(stats.parallel_loops_detected, 2);
+        assert_eq!(analysis.parallel_loops.len(), 2);
+
+        let ops: Vec<ReductionOp> = analysis
+            .parallel_loops
+            .values()
+            .map(|p| p.reduction_op)
+            .collect();
+        assert!(ops.contains(&ReductionOp::AddI64));
+        assert!(ops.contains(&ReductionOp::AddF64));
+
+        // Verify `dot_f64` substituted `term` into `rhs_expr`
+        let f64_loop = analysis
+            .parallel_loops
+            .values()
+            .find(|p| p.reduction_op == ReductionOp::AddF64)
+            .expect("f64 parallel loop");
+        assert_eq!(f64_loop.induction_var, "i");
+        assert_eq!(f64_loop.reduction_var, "acc");
+        assert!(matches!(
+            f64_loop.rhs_expr.kind,
+            ExprKind::Binary { op: BinOp::Mul, .. }
+        ));
+
+        // At O2, auto_parallel is disabled, so vectorizable loops are still found, parallel_loops is empty.
+        let cfg_o2 = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (_, analysis_o2, _) = optimize_program(&checked, &cfg_o2);
+        assert_eq!(analysis_o2.vectorizable_loops.len(), 2);
+        assert!(analysis_o2.parallel_loops.is_empty());
+    }
+
+    #[test]
+    fn edge_cases_i64_min_raii_proof_trusted_and_mul_reduction() {
+        let src = r#"
+module EdgeTest
+
+def proof_and_raii(x: Int64) -> Int64
+  proof do
+    y = x + 1
+  end
+  if true
+    local_val = x + 10
+    puts("hi")
+  end
+  x
+end
+
+def trusted_fn(x: Int64) -> Int64
+  trusted(reason: "test") do
+    x + 1
+  end
+end
+
+def mul_reduce(n: Int64) -> Int64
+  prod = 1
+  i = 1
+  while i < n
+    prod *= i
+    i += 1
+  end
+  prod
+end
+
+def mul_reduce_f64(n: Int64) -> Float64
+  prod = 1.0
+  i = 1
+  while i < n
+    prod = prod * i.to_f64
+    i += 1
+  end
+  prod
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let (opt, analysis, stats) = optimize_program(&checked, &cfg);
+
+        // `proof do ... end` stripped!
+        let pr_fn = find_fn(&opt.program, "proof_and_raii").unwrap();
+        let stmts = fn_body_stmts(pr_fn);
+        assert!(!stmts.iter().any(|s| matches!(s.kind, StmtKind::Proof(_))));
+        // `if true` with local binding `local_val = ...` MUST NOT be unsafely spliced!
+        assert!(stmts
+            .iter()
+            .any(|s| matches!(s.kind, StmtKind::Expr(Expr { kind: ExprKind::If { .. }, .. }))));
+
+        // TrustedBlock forces Impure + Normal inline hint
+        assert_eq!(analysis.fn_info["trusted_fn"].purity, Purity::Impure);
+        assert_eq!(analysis.fn_info["trusted_fn"].inline_hint, InlineHint::Normal);
+
+        // MulI64 and MulF64 parallel reductions detected!
+        let ops: Vec<ReductionOp> = analysis
+            .parallel_loops
+            .values()
+            .map(|p| p.reduction_op)
+            .collect();
+        assert!(ops.contains(&ReductionOp::MulI64));
+        assert!(ops.contains(&ReductionOp::MulF64));
+        assert_eq!(stats.parallel_loops_detected, 2);
+
+        // Ensure -i64::MIN is never folded into a negative IntLit
+        let big_src = r#"
+module BigLit
+def min_safe -> Int64
+  0 - 9223372036854775807 - 1
+end
+"#;
+        let big_checked = check_str(big_src).expect("typecheck");
+        let (big_opt, _, _) = optimize_program(&big_checked, &cfg);
+        let mf = find_fn(&big_opt.program, "min_safe").unwrap();
+        for s in fn_body_stmts(mf) {
+            assert_no_negative_int_lit_in_stmt(s);
+        }
+    }
+}

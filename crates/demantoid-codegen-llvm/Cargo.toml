@@ -1,0 +1,10 @@
+[package]
+name = "demantoid-codegen-llvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+demantoid-ast = { path = "../demantoid-ast" }
+demantoid-opt = { path = "../demantoid-opt" }
+demantoid-typeck = { path = "../demantoid-typeck" }

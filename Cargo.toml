@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/demantoid-ast",
+    "crates/demantoid-lexer",
+    "crates/demantoid-parser",
+    "crates/demantoid-typeck",
+    "crates/demantoid-opt",
+    "crates/demantoid-verify",
+    "crates/demantoid-codegen-llvm",
+    "crates/demantoid-lsp",
+    "crates/demantoid-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"

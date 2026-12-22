@@ -1,0 +1,651 @@
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+
+    pub fn merge(self, other: Span) -> Span {
+        Span {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub message: String,
+    pub span: Span,
+}
+
+impl Diagnostic {
+    pub fn new(message: impl Into<String>, span: Span) -> Self {
+        Self {
+            message: message.into(),
+            span,
+        }
+    }
+
+    pub fn render(&self, filename: &str, source: &str) -> String {
+        let mut line = 1usize;
+        let mut col = 1usize;
+        let mut line_start = 0usize;
+        let target = self.span.start.min(source.len());
+
+        for (idx, ch) in source.char_indices() {
+            if idx >= target {
+                break;
+            }
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+                line_start = idx + 1;
+            } else {
+                col += 1;
+            }
+        }
+
+        let line_end = source[line_start..]
+            .find('\n')
+            .map(|o| line_start + o)
+            .unwrap_or(source.len());
+        let snippet = &source[line_start..line_end];
+        let caret_pad = " ".repeat(col.saturating_sub(1));
+        let width = self.span.end.saturating_sub(self.span.start).max(1);
+        let carets = "^".repeat(width.min(snippet.len().saturating_sub(col.saturating_sub(1)).max(1)));
+
+        format!(
+            "error: {}\n  --> {}:{}:{}\n   |\n{:>3}| {}\n   | {}{}",
+            self.message, filename, line, col, line, snippet, caret_pad, carets
+        )
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({}..{})", self.message, self.span.start, self.span.end)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub module: Option<String>,
+    pub directives: Vec<Directive>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Directive {
+    NoAlloc(Span),
+    Using { path: Vec<String>, span: Span },
+    Import { path: Vec<String>, span: Span },
+}
+
+#[derive(Debug, Clone)]
+pub struct Attribute {
+    pub name: String,
+    pub args: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub attrs: Vec<Attribute>,
+    pub kind: ItemKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ItemKind {
+    Module(ModuleBlock),
+    Const(ConstDecl),
+    TypeAlias(TypeAliasDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
+    Extend(ExtendDecl),
+    ExternSpec(ExternSpecDecl),
+    Fn(FnDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleBlock {
+    pub name: String,
+    pub directives: Vec<Directive>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeAliasDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub target: TypeExpr,
+    pub refinement: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub is_pub: bool,
+    pub is_view: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub fields: Vec<FieldDecl>,
+    pub invariants: Vec<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub variants: Vec<EnumVariant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraitDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub alias_target: Option<TypeExpr>,
+    pub methods: Vec<FnDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplDecl {
+    pub generics: Vec<GenericParam>,
+    pub trait_ty: Option<TypeExpr>,
+    pub target_ty: TypeExpr,
+    pub via: Option<ImplVia>,
+    pub delegates: Vec<DelegateDecl>,
+    pub methods: Vec<FnDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ImplVia {
+    Field(String),
+    Variants,
+}
+
+#[derive(Debug, Clone)]
+pub struct DelegateDecl {
+    pub methods: Vec<String>,
+    pub target_field: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtendDecl {
+    pub target_ty: TypeExpr,
+    pub methods: Vec<FnDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternSpecDecl {
+    pub lib_name: String,
+    pub link_lib: Option<String>,
+    pub methods: Vec<FnDecl>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FnModifiers {
+    pub is_pub: bool,
+    pub is_verified: bool,
+    pub is_total: bool,
+    pub is_pure: bool,
+    pub is_spec: bool,
+    pub is_view: bool,
+    pub trusted_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnDecl {
+    pub modifiers: FnModifiers,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Param>,
+    pub ret: Option<ReturnSpec>,
+    pub extern_alias: Option<String>,
+    pub contracts: Vec<ContractClause>,
+    pub body: Option<FnBody>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum FnBody {
+    Expr(Expr),
+    Block(Vec<Stmt>),
+}
+
+#[derive(Debug, Clone)]
+pub enum Param {
+    Regular {
+        mode: ParamMode,
+        name: String,
+        ty: TypeExpr,
+        span: Span,
+    },
+    Uses {
+        items: Vec<UsesItem>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamMode {
+    Borrow,
+    Mut,
+    Take,
+    Using,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsesItem {
+    pub is_mut: bool,
+    pub field: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReturnSpec {
+    pub binding: Option<String>,
+    pub ty: TypeExpr,
+}
+
+#[derive(Debug, Clone)]
+pub enum ContractKind {
+    Requires,
+    Ensures,
+    Invariant,
+    Decreases,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContractClause {
+    pub kind: ContractKind,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum GenericParam {
+    Type {
+        name: String,
+        bound: Option<TypeExpr>,
+        span: Span,
+    },
+    Const {
+        name: String,
+        ty: TypeExpr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeExpr {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeKind {
+    Named {
+        path: Vec<String>,
+        args: Vec<TypeArg>,
+    },
+    Tuple(Vec<TypeExpr>),
+    Optional(Box<TypeExpr>),
+    Any(Box<TypeExpr>),
+    Mut(Box<TypeExpr>),
+    Sum(Vec<TypeExpr>),
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeArg {
+    Type(TypeExpr),
+    ConstExpr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Expr(Expr),
+    TypedLet {
+        name: String,
+        ty: TypeExpr,
+        value: Expr,
+    },
+    Assign {
+        target: AssignTarget,
+        op: AssignOp,
+        value: Expr,
+    },
+    Return {
+        value: Option<Expr>,
+        guard: Option<PostfixGuard>,
+    },
+    Break {
+        guard: Option<PostfixGuard>,
+    },
+    Next {
+        guard: Option<PostfixGuard>,
+    },
+    While {
+        cond: Expr,
+        contracts: Vec<ContractClause>,
+        body: Vec<Stmt>,
+    },
+    Defer(Vec<Stmt>),
+    Proof(Vec<Stmt>),
+}
+
+#[derive(Debug, Clone)]
+pub enum AssignTarget {
+    Expr(Expr),
+    Tuple(Vec<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+}
+
+#[derive(Debug, Clone)]
+pub enum PostfixGuard {
+    If(Expr),
+    Unless(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    IntLit(String),
+    FloatLit(String),
+    CharLit(char),
+    BoolLit(bool),
+    Nil,
+    StringLit(String),
+    InterpolatedString(Vec<StringPart>),
+    Symbol(String),
+    Ident(String),
+    FieldRef(String),
+    ArrayLit(Vec<Expr>),
+    Tuple(Vec<Expr>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Range {
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
+    Path {
+        base: Box<Expr>,
+        member: String,
+    },
+    FieldAccess {
+        base: Box<Expr>,
+        field: String,
+        safe_nav: bool,
+    },
+    Call {
+        callee: Box<Expr>,
+        type_args: Vec<TypeArg>,
+        args: Vec<Arg>,
+        block: Option<Block>,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    If {
+        cond: Box<IfCond>,
+        then_branch: Vec<Stmt>,
+        elsifs: Vec<(IfCond, Vec<Stmt>)>,
+        else_branch: Option<Vec<Stmt>>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    OrControl {
+        expr: Box<Expr>,
+        fallback: OrFallback,
+    },
+    Lambda {
+        params: Vec<String>,
+        body: Box<Expr>,
+    },
+    TrustedBlock {
+        reason: Option<String>,
+        body: Vec<Stmt>,
+    },
+    Forall {
+        var: String,
+        domain: Box<Expr>,
+        body: Box<Expr>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum StringPart {
+    Literal(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct Arg {
+    pub name: Option<String>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub params: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum IfCond {
+    Expr(Expr),
+    Binding { pattern: Pattern, value: Expr },
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard,
+    Ident(String),
+    Tuple(Vec<Pattern>),
+    Variant {
+        path: Vec<String>,
+        args: Vec<Pattern>,
+    },
+    Literal(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub enum OrFallback {
+    Return(Option<Box<Expr>>),
+    Next,
+    Break,
+    Expr(Box<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Neg,
+    Try,
+    Take,
+    Mut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Implies,
+    Coalesce,
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Shl,
+    Shr,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+#[derive(Debug, Default)]
+pub struct ProgramSummary {
+    pub module: Option<String>,
+    pub no_alloc: bool,
+    pub structs: usize,
+    pub view_structs: usize,
+    pub enums: usize,
+    pub traits: usize,
+    pub impls: usize,
+    pub fns: usize,
+    pub verified_fns: usize,
+    pub total_fns: usize,
+    pub trusted_fns: usize,
+    pub contracts: usize,
+}
+
+impl Program {
+    pub fn summarize(&self) -> ProgramSummary {
+        let mut s = ProgramSummary {
+            module: self.module.clone(),
+            ..Default::default()
+        };
+        for d in &self.directives {
+            if matches!(d, Directive::NoAlloc(_)) {
+                s.no_alloc = true;
+            }
+        }
+        Self::count_items(&self.items, &mut s);
+        s
+    }
+
+    fn count_fn(f: &FnDecl, s: &mut ProgramSummary) {
+        s.fns += 1;
+        if f.modifiers.is_verified {
+            s.verified_fns += 1;
+        }
+        if f.modifiers.is_total {
+            s.total_fns += 1;
+        }
+        if f.modifiers.trusted_reason.is_some() {
+            s.trusted_fns += 1;
+        }
+        s.contracts += f.contracts.len();
+    }
+
+    fn count_items(items: &[Item], s: &mut ProgramSummary) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Module(m) => Self::count_items(&m.items, s),
+                ItemKind::Struct(st) => {
+                    if st.is_view {
+                        s.view_structs += 1;
+                    } else {
+                        s.structs += 1;
+                    }
+                    s.contracts += st.invariants.len();
+                }
+                ItemKind::Enum(_) => s.enums += 1,
+                ItemKind::Trait(t) => {
+                    s.traits += 1;
+                    for m in &t.methods {
+                        Self::count_fn(m, s);
+                    }
+                }
+                ItemKind::Impl(im) => {
+                    s.impls += 1;
+                    for m in &im.methods {
+                        Self::count_fn(m, s);
+                    }
+                }
+                ItemKind::Extend(ex) => {
+                    for m in &ex.methods {
+                        Self::count_fn(m, s);
+                    }
+                }
+                ItemKind::ExternSpec(es) => {
+                    for m in &es.methods {
+                        Self::count_fn(m, s);
+                    }
+                }
+                ItemKind::Fn(f) => Self::count_fn(f, s),
+                ItemKind::Const(_) | ItemKind::TypeAlias(_) => {}
+            }
+        }
+    }
+}
