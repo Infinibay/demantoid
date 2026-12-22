@@ -1307,7 +1307,7 @@ pub fn compute_completion(doc: &DocState, pos: Position, catalog: &StdCatalog) -
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
-    // Context 1: `import std.` or `std.` -> suggest all 38 std.* modules
+    // Context 1: `import std.` or `std.` -> suggest all 76 std.* modules
     if let Some(after_std_dot) = extract_std_dot_prefix(line_prefix) {
         for info in catalog.modules.values() {
             if info.mod_name.starts_with(after_std_dot) {

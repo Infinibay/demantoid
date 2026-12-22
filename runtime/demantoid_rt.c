@@ -5,6 +5,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -17,10 +19,49 @@
 #if !defined(DM_NO_THREADS) && (defined(__unix__) || defined(__APPLE__) || defined(_POSIX_THREADS))
 #define DM_HAS_PTHREADS 1
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #else
 #define DM_HAS_PTHREADS 0
 #endif
+
+#if !defined(DM_NO_POSIX) && (defined(__unix__) || defined(__APPLE__))
+#define DM_HAS_POSIX 1
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
+#ifndef MAP_ANONYMOUS
+#ifdef MAP_ANON
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#endif
+#else
+#define DM_HAS_POSIX 0
+#endif
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#define DM_ENOSYS_VAL (-38)
 
 /* ============================================================================
  * Demantoid Runtime (C11) — x86, x86-64, ARM32, ARM64
@@ -878,18 +919,41 @@ DmString dm_file_read(DmStr path) {
     if (!f) {
         return dm_string_from_static("", 0);
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    if (sz < 0) sz = 0;
-    fseek(f, 0, SEEK_SET);
-    DmString res = dm_string_from_bytes(NULL, (size_t)sz);
-    DmStr view = dm_string_as_str(&res);
+    long sz = -1;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        sz = ftell(f);
+        if (fseek(f, 0, SEEK_SET) != 0) {
+            sz = -1;
+        }
+    }
     if (sz > 0) {
-        size_t nread = fread((char *)view.ptr, 1, (size_t)sz, f);
-        ((char *)view.ptr)[nread] = '\0';
+        DmStringBuf buf = dm_strbuf_with_capacity((size_t)sz);
+        size_t total = 0;
+        while (total < (size_t)sz) {
+            size_t n = fread(buf.ptr + total, 1, (size_t)sz - total, f);
+            if (n == 0) break;
+            total += n;
+        }
+        buf.len = total;
+        buf.ptr[total] = '\0';
+        fclose(f);
+        return dm_strbuf_freeze(&buf);
+    }
+    clearerr(f);
+    DmStringBuf buf = dm_strbuf_with_capacity(4096);
+    char chunk[4096];
+    for (;;) {
+        size_t n = fread(chunk, 1, sizeof(chunk), f);
+        if (n > 0) {
+            DmStr s = { chunk, n };
+            dm_strbuf_push_str(&buf, s);
+        }
+        if (n < sizeof(chunk)) {
+            break;
+        }
     }
     fclose(f);
-    return res;
+    return dm_strbuf_freeze(&buf);
 }
 
 int dm_file_write(DmStr path, DmStr content) {
@@ -897,20 +961,32 @@ int dm_file_write(DmStr path, DmStr content) {
     FILE *f = fopen(dm_string_as_cstr(&owned_path), "wb");
     dm_string_drop(&owned_path);
     if (!f) return 0;
+    bool ok = true;
     if (content.len > 0) {
-        fwrite(content.ptr, 1, content.len, f);
+        if (fwrite(content.ptr, 1, content.len, f) != content.len) {
+            ok = false;
+        }
     }
-    fclose(f);
-    return 1;
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    return ok ? 1 : 0;
 }
 
 int dm_file_exists(DmStr path) {
     DmString owned_path = dm_string_from_bytes(path.ptr, path.len);
+#if DM_HAS_POSIX
+    struct stat st;
+    int exists = (stat(dm_string_as_cstr(&owned_path), &st) == 0) ? 1 : 0;
+    dm_string_drop(&owned_path);
+    return exists;
+#else
     FILE *f = fopen(dm_string_as_cstr(&owned_path), "rb");
     dm_string_drop(&owned_path);
     if (!f) return 0;
     fclose(f);
     return 1;
+#endif
 }
 
 void dm_contract_fail(const char *kind, const char *fn_name, const char *expr) {
@@ -1386,6 +1462,13 @@ int dm_rt_file_remove(const DmStr *path) {
 
 int64_t dm_rt_file_size(const DmStr *path) {
     DmString owned_path = dm_string_from_bytes(path->ptr, path->len);
+#if DM_HAS_POSIX
+    struct stat st;
+    int rc = stat(dm_string_as_cstr(&owned_path), &st);
+    dm_string_drop(&owned_path);
+    if (rc != 0) return -1;
+    return (int64_t)st.st_size;
+#else
     FILE *f = fopen(dm_string_as_cstr(&owned_path), "rb");
     dm_string_drop(&owned_path);
     if (!f) return -1;
@@ -1396,6 +1479,7 @@ int64_t dm_rt_file_size(const DmStr *path) {
     long sz = ftell(f);
     fclose(f);
     return sz < 0 ? -1 : (int64_t)sz;
+#endif
 }
 
 /* ==================== C FFI Primitives ==================== */
@@ -1911,3 +1995,3154 @@ double dm_par_reduce_f64(
 }
 
 #endif
+
+
+/* ============================================================================
+ * Phase 0 Tier B: Buffer/FFI/Stdio, OS/Env/Term, FS/FD, Kernel IPC/Mmap/Poll/
+ * Signals, CSPRNG, Subprocess, and Networking/DNS Runtime Shims
+ * ========================================================================== */
+
+#if DM_HAS_POSIX
+static inline int32_t dm_neg_errno(void) {
+    int e = errno;
+    return e > 0 ? -(int32_t)e : -1;
+}
+
+static inline void dm_set_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+#endif
+
+/* ==================== Buffer / FFI / Sleep / Stdio Helpers ==================== */
+
+void dm_rt_ffi_bytes_from_ptr(DmStr *out, const void *ptr, size_t len) {
+    if (!out) return;
+    if (!ptr || len == 0) {
+        out->ptr = "";
+        out->len = 0;
+        return;
+    }
+    out->ptr = (const char *)ptr;
+    out->len = len;
+}
+
+void dm_rt_ffi_string_from_ptr(DmString *out, const void *ptr, size_t len) {
+    if (!out) return;
+    if (!ptr || len == 0) {
+        *out = dm_string_from_static("", 0);
+        return;
+    }
+    *out = dm_string_from_bytes((const char *)ptr, len);
+}
+
+void *dm_rt_array_data_ptr(DmArray *a) {
+    return a ? (void *)a->data : NULL;
+}
+
+void dm_rt_array_resize_u8(DmArray *a, size_t new_len) {
+    if (!a) return;
+    if (a->elem_size == 0) a->elem_size = 1;
+    if (new_len > a->cap) {
+        size_t new_cap = a->cap ? a->cap * 2 : 16;
+        while (new_cap < new_len) {
+            if (new_cap > (SIZE_MAX / 2)) {
+                new_cap = new_len;
+                break;
+            }
+            new_cap *= 2;
+        }
+        uint8_t *nd = (uint8_t *)realloc(a->data, new_cap * a->elem_size);
+        if (DM_UNLIKELY(!nd)) abort();
+        a->data = nd;
+        a->cap = new_cap;
+    }
+    if (new_len > a->len && a->data) {
+        memset(a->data + a->len * a->elem_size, 0, (new_len - a->len) * a->elem_size);
+    }
+    a->len = new_len;
+}
+
+void dm_rt_sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+#if DM_HAS_POSIX
+    struct timespec req;
+    struct timespec rem;
+    req.tv_sec = (time_t)(ns / 1000000000LL);
+    req.tv_nsec = (long)(ns % 1000000000LL);
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+        req = rem;
+    }
+#else
+    (void)ns;
+#endif
+}
+
+int32_t dm_rt_stdin_read_line(DmString *out) {
+    DmStringBuf buf = dm_strbuf_new();
+    bool got_any = false;
+    for (;;) {
+        int ch = fgetc(stdin);
+        if (ch == EOF) {
+            break;
+        }
+        got_any = true;
+        if (ch == '\n') {
+            break;
+        }
+        dm_rt_strbuf_push_byte(&buf, (uint8_t)ch);
+    }
+    if (!got_any) {
+        dm_strbuf_drop(&buf);
+        if (out) *out = dm_string_from_static("", 0);
+        return -1;
+    }
+    if (buf.len > 0 && buf.ptr[buf.len - 1] == '\r') {
+        buf.len--;
+        buf.ptr[buf.len] = '\0';
+    }
+    size_t n = buf.len;
+    if (out) {
+        *out = dm_strbuf_freeze(&buf);
+    } else {
+        dm_strbuf_drop(&buf);
+    }
+    return n > (size_t)INT32_MAX ? INT32_MAX : (int32_t)n;
+}
+
+void dm_rt_stdin_read_all(DmString *out) {
+    DmStringBuf buf = dm_strbuf_with_capacity(4096);
+    char chunk[4096];
+    for (;;) {
+        size_t n = fread(chunk, 1, sizeof(chunk), stdin);
+        if (n > 0) {
+            DmStr s = { chunk, n };
+            dm_strbuf_push_str(&buf, s);
+        }
+        if (n < sizeof(chunk)) {
+            break;
+        }
+    }
+    if (out) {
+        *out = dm_strbuf_freeze(&buf);
+    } else {
+        dm_strbuf_drop(&buf);
+    }
+}
+
+void dm_rt_eprint_str(const DmStr *s) {
+    if (s && s->len > 0) {
+        fwrite(s->ptr, 1, s->len, stderr);
+    }
+}
+
+void dm_rt_stdout_flush(void) {
+    fflush(stdout);
+}
+
+void dm_rt_stderr_flush(void) {
+    fflush(stderr);
+}
+
+/* ==================== OS / Env / Term / Sysinfo ==================== */
+
+int32_t dm_sys_errno(void) {
+    return (int32_t)errno;
+}
+
+void dm_sys_strerror(DmString *out, int32_t err) {
+    if (!out) return;
+    int e = err < 0 ? -(int)err : (int)err;
+#if DM_HAS_POSIX
+    char buf[256];
+    buf[0] = '\0';
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char *msg = strerror_r(e, buf, sizeof(buf));
+    if (msg) {
+        *out = dm_string_from_bytes(msg, strlen(msg));
+    } else {
+        *out = dm_string_from_static("unknown error", 13);
+    }
+#else
+    if (strerror_r(e, buf, sizeof(buf)) == 0) {
+        *out = dm_string_from_bytes(buf, strlen(buf));
+    } else {
+        *out = dm_string_from_static("unknown error", 13);
+    }
+#endif
+#else
+    const char *msg = strerror(e);
+    if (msg) {
+        *out = dm_string_from_bytes(msg, strlen(msg));
+    } else {
+        *out = dm_string_from_static("unknown error", 13);
+    }
+#endif
+}
+
+int64_t dm_os_pid(void) {
+#if DM_HAS_POSIX
+    return (int64_t)getpid();
+#else
+    return 0;
+#endif
+}
+
+int64_t dm_os_ppid(void) {
+#if DM_HAS_POSIX
+    return (int64_t)getppid();
+#else
+    return 0;
+#endif
+}
+
+int64_t dm_os_uid(void) {
+#if DM_HAS_POSIX
+    return (int64_t)getuid();
+#else
+    return 0;
+#endif
+}
+
+int64_t dm_os_gid(void) {
+#if DM_HAS_POSIX
+    return (int64_t)getgid();
+#else
+    return 0;
+#endif
+}
+
+int64_t dm_os_page_size(void) {
+#if DM_HAS_POSIX
+    long p = sysconf(_SC_PAGESIZE);
+    return p > 0 ? (int64_t)p : 4096;
+#else
+    return 4096;
+#endif
+}
+
+int64_t dm_os_cpu_count(void) {
+#if DM_HAS_POSIX
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int64_t)n : 1;
+#else
+    return 1;
+#endif
+}
+
+void dm_os_hostname(DmString *out) {
+    if (!out) return;
+#if DM_HAS_POSIX
+    char buf[256];
+    if (gethostname(buf, sizeof(buf)) == 0) {
+        buf[sizeof(buf) - 1] = '\0';
+        *out = dm_string_from_bytes(buf, strlen(buf));
+    } else {
+        *out = dm_string_from_static("", 0);
+    }
+#else
+    *out = dm_string_from_static("", 0);
+#endif
+}
+
+void dm_os_cwd(DmString *out) {
+    if (!out) return;
+#if DM_HAS_POSIX
+    char stack_buf[1024];
+    if (getcwd(stack_buf, sizeof(stack_buf)) != NULL) {
+        *out = dm_string_from_bytes(stack_buf, strlen(stack_buf));
+        return;
+    }
+    size_t cap = 2048;
+    while (errno == ERANGE && cap <= 1048576u) {
+        char *heap_buf = (char *)malloc(cap);
+        if (!heap_buf) break;
+        if (getcwd(heap_buf, cap) != NULL) {
+            *out = dm_string_from_bytes(heap_buf, strlen(heap_buf));
+            free(heap_buf);
+            return;
+        }
+        int saved = errno;
+        free(heap_buf);
+        errno = saved;
+        cap *= 2;
+    }
+    *out = dm_string_from_static("", 0);
+#else
+    *out = dm_string_from_static("", 0);
+#endif
+}
+
+int32_t dm_os_chdir(const DmStr *path) {
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    DmString owned = dm_string_from_bytes(path->ptr, path->len);
+    int rc = chdir(dm_string_as_cstr(&owned));
+    int saved = errno;
+    dm_string_drop(&owned);
+    if (rc != 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    return 0;
+#else
+    (void)path;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+void dm_os_temp_dir(DmString *out) {
+    if (!out) return;
+    const char *v = getenv("TMPDIR");
+    if (!v || v[0] == '\0') v = getenv("TEMP");
+    if (!v || v[0] == '\0') v = getenv("TMP");
+    if (v && v[0] != '\0') {
+        *out = dm_string_from_bytes(v, strlen(v));
+        return;
+    }
+    *out = dm_string_from_static("/tmp", 4);
+}
+
+void dm_os_home_dir(DmString *out) {
+    if (!out) return;
+    const char *v = getenv("HOME");
+    if (!v || v[0] == '\0') v = getenv("USERPROFILE");
+    if (v && v[0] != '\0') {
+        *out = dm_string_from_bytes(v, strlen(v));
+        return;
+    }
+    *out = dm_string_from_static("", 0);
+}
+
+int32_t dm_os_env_set(const DmStr *k, const DmStr *v) {
+#if DM_HAS_POSIX
+    if (!k || k->len == 0) return -EINVAL;
+    DmString ok = dm_string_from_bytes(k->ptr, k->len);
+    DmString ov = v ? dm_string_from_bytes(v->ptr, v->len) : dm_string_from_static("", 0);
+    int rc = setenv(dm_string_as_cstr(&ok), dm_string_as_cstr(&ov), 1);
+    int saved = errno;
+    dm_string_drop(&ok);
+    dm_string_drop(&ov);
+    if (rc != 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    return 0;
+#else
+    (void)k;
+    (void)v;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_os_env_remove(const DmStr *k) {
+#if DM_HAS_POSIX
+    if (!k || k->len == 0) return -EINVAL;
+    DmString ok = dm_string_from_bytes(k->ptr, k->len);
+    int rc = unsetenv(dm_string_as_cstr(&ok));
+    int saved = errno;
+    dm_string_drop(&ok);
+    if (rc != 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    return 0;
+#else
+    (void)k;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+void dm_os_exit(int32_t code) {
+    exit((int)code);
+}
+
+bool dm_os_isatty(int32_t fd) {
+#if DM_HAS_POSIX
+    return isatty((int)fd) != 0;
+#else
+    (void)fd;
+    return false;
+#endif
+}
+
+int64_t dm_os_term_cols(void) {
+#if DM_HAS_POSIX
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+        return (int64_t)ws.ws_col;
+    }
+    return 80;
+#else
+    return 80;
+#endif
+}
+
+int64_t dm_os_term_rows(void) {
+#if DM_HAS_POSIX
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+        return (int64_t)ws.ws_row;
+    }
+    return 24;
+#else
+    return 24;
+#endif
+}
+
+/* ==================== Filesystem & FD (std.fs & std.sys) ==================== */
+
+int32_t dm_fs_open(const DmStr *path, int32_t flags, int32_t mode) {
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    bool rd = (flags & 1) != 0;
+    bool wr = (flags & 2) != 0;
+    bool ap = (flags & 4) != 0;
+    int oflags = 0;
+    if (rd && (wr || ap)) {
+        oflags = O_RDWR;
+    } else if (wr || ap) {
+        oflags = O_WRONLY;
+    } else {
+        oflags = O_RDONLY;
+    }
+    if (ap) oflags |= O_APPEND;
+    if (flags & 8) oflags |= O_CREAT;
+    if (flags & 16) oflags |= O_TRUNC;
+    if (flags & 32) oflags |= O_EXCL;
+#ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+#endif
+    mode_t m = mode > 0 ? (mode_t)mode : (mode_t)0644;
+    DmString owned = dm_string_from_bytes(path->ptr, path->len);
+    const char *cpath = dm_string_as_cstr(&owned);
+    int fd;
+    do {
+        fd = open(cpath, oflags, m);
+    } while (fd < 0 && errno == EINTR);
+    int saved = errno;
+    dm_string_drop(&owned);
+    if (fd < 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+#ifndef O_CLOEXEC
+    dm_set_cloexec(fd);
+#endif
+    return (int32_t)fd;
+#else
+    (void)path;
+    (void)flags;
+    (void)mode;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_close(int32_t fd) {
+    if (fd < 0) return 0;
+#if DM_HAS_POSIX
+    return close((int)fd) == 0 ? 0 : dm_neg_errno();
+#else
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int64_t dm_fs_read(int32_t fd, void *buf, int64_t len) {
+#if DM_HAS_POSIX
+    if (len <= 0) return 0;
+    if (!buf) return -EINVAL;
+    ssize_t n;
+    do {
+        n = read((int)fd, buf, (size_t)len);
+    } while (n < 0 && errno == EINTR);
+    return n < 0 ? (int64_t)dm_neg_errno() : (int64_t)n;
+#else
+    (void)fd;
+    (void)buf;
+    (void)len;
+    return (int64_t)DM_ENOSYS_VAL;
+#endif
+}
+
+int64_t dm_fs_write(int32_t fd, const void *buf, int64_t len) {
+#if DM_HAS_POSIX
+    if (len <= 0) return 0;
+    if (!buf) return -EINVAL;
+    ssize_t n;
+    do {
+        n = write((int)fd, buf, (size_t)len);
+    } while (n < 0 && errno == EINTR);
+    return n < 0 ? (int64_t)dm_neg_errno() : (int64_t)n;
+#else
+    (void)fd;
+    (void)buf;
+    (void)len;
+    return (int64_t)DM_ENOSYS_VAL;
+#endif
+}
+
+int64_t dm_fs_seek(int32_t fd, int64_t offset, int32_t whence) {
+#if DM_HAS_POSIX
+    int w;
+    if (whence == 0) w = SEEK_SET;
+    else if (whence == 1) w = SEEK_CUR;
+    else if (whence == 2) w = SEEK_END;
+    else return -EINVAL;
+    off_t pos = lseek((int)fd, (off_t)offset, w);
+    return pos == (off_t)-1 ? (int64_t)dm_neg_errno() : (int64_t)pos;
+#else
+    (void)fd;
+    (void)offset;
+    (void)whence;
+    return (int64_t)DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_flush(int32_t fd) {
+#if DM_HAS_POSIX
+    return fsync((int)fd) == 0 ? 0 : dm_neg_errno();
+#else
+    (void)fd;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_truncate(int32_t fd, int64_t size) {
+#if DM_HAS_POSIX
+    int rc;
+    do {
+        rc = ftruncate((int)fd, (off_t)size);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? 0 : dm_neg_errno();
+#else
+    (void)fd;
+    (void)size;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_flock(int32_t fd, int32_t op) {
+#if DM_HAS_POSIX
+    int lop = 0;
+    if (op & 1) lop |= LOCK_SH;
+    if (op & 2) lop |= LOCK_EX;
+    if (op & 4) lop |= LOCK_NB;
+    if (op & 8) lop |= LOCK_UN;
+    int rc;
+    do {
+        rc = flock((int)fd, lop);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? 0 : dm_neg_errno();
+#else
+    (void)fd;
+    (void)op;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_stat(const DmStr *path, int32_t follow_links, DmArray *out_i64) {
+#if DM_HAS_POSIX
+    if (out_i64) {
+        if (out_i64->elem_size == 0) out_i64->elem_size = sizeof(int64_t);
+        dm_array_clear(out_i64);
+    }
+    if (!path || path->len == 0) return -EINVAL;
+    DmString owned = dm_string_from_bytes(path->ptr, path->len);
+    struct stat st;
+    int rc = follow_links ? stat(dm_string_as_cstr(&owned), &st)
+                          : lstat(dm_string_as_cstr(&owned), &st);
+    int saved = errno;
+    dm_string_drop(&owned);
+    if (rc != 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    int64_t ftype = 4;
+    if (S_ISREG(st.st_mode)) ftype = 1;
+    else if (S_ISDIR(st.st_mode)) ftype = 2;
+    else if (S_ISLNK(st.st_mode)) ftype = 3;
+#if defined(__APPLE__)
+    int64_t mtime_ms = (int64_t)st.st_mtimespec.tv_sec * 1000LL + (int64_t)(st.st_mtimespec.tv_nsec / 1000000L);
+    int64_t atime_ms = (int64_t)st.st_atimespec.tv_sec * 1000LL + (int64_t)(st.st_atimespec.tv_nsec / 1000000L);
+#else
+    int64_t mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000L);
+    int64_t atime_ms = (int64_t)st.st_atim.tv_sec * 1000LL + (int64_t)(st.st_atim.tv_nsec / 1000000L);
+#endif
+    if (out_i64) {
+        int64_t vals[8] = {
+            ftype,
+            (int64_t)st.st_size,
+            (int64_t)st.st_mode,
+            mtime_ms,
+            atime_ms,
+            (int64_t)st.st_uid,
+            (int64_t)st.st_gid,
+            (int64_t)st.st_ino
+        };
+        for (size_t i = 0; i < 8; i++) {
+            dm_array_push(out_i64, &vals[i]);
+        }
+    }
+    return 0;
+#else
+    if (out_i64) dm_array_clear(out_i64);
+    (void)path;
+    (void)follow_links;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_mkdir(const DmStr *path, int32_t mode) {
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    mode_t m = mode > 0 ? (mode_t)mode : (mode_t)0755;
+    DmString owned = dm_string_from_bytes(path->ptr, path->len);
+    int rc = mkdir(dm_string_as_cstr(&owned), m);
+    int saved = errno;
+    dm_string_drop(&owned);
+    if (rc != 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    return 0;
+#else
+    (void)path;
+    (void)mode;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_rmdir(const DmStr *path) {
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    DmString owned = dm_string_from_bytes(path->ptr, path->len);
+    int rc = rmdir(dm_string_as_cstr(&owned));
+    int saved = errno;
+    dm_string_drop(&owned);
+    if (rc != 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    return 0;
+#else
+    (void)path;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_rename(const DmStr *src, const DmStr *dst) {
+#if DM_HAS_POSIX
+    if (!src || src->len == 0 || !dst || dst->len == 0) return -EINVAL;
+    DmString osrc = dm_string_from_bytes(src->ptr, src->len);
+    DmString odst = dm_string_from_bytes(dst->ptr, dst->len);
+    int rc = rename(dm_string_as_cstr(&osrc), dm_string_as_cstr(&odst));
+    int saved = errno;
+    dm_string_drop(&osrc);
+    dm_string_drop(&odst);
+    if (rc != 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    return 0;
+#else
+    (void)src;
+    (void)dst;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_symlink(const DmStr *target, const DmStr *linkpath) {
+#if DM_HAS_POSIX
+    if (!target || target->len == 0 || !linkpath || linkpath->len == 0) return -EINVAL;
+    DmString otgt = dm_string_from_bytes(target->ptr, target->len);
+    DmString olnk = dm_string_from_bytes(linkpath->ptr, linkpath->len);
+    int rc = symlink(dm_string_as_cstr(&otgt), dm_string_as_cstr(&olnk));
+    int saved = errno;
+    dm_string_drop(&otgt);
+    dm_string_drop(&olnk);
+    if (rc != 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    return 0;
+#else
+    (void)target;
+    (void)linkpath;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_readlink(DmString *out, const DmStr *path) {
+    if (out) *out = dm_string_from_static("", 0);
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    DmString owned = dm_string_from_bytes(path->ptr, path->len);
+    const char *cpath = dm_string_as_cstr(&owned);
+    size_t cap = 256;
+    for (;;) {
+        char *buf = (char *)malloc(cap);
+        if (!buf) {
+            dm_string_drop(&owned);
+            return -ENOMEM;
+        }
+        ssize_t n = readlink(cpath, buf, cap);
+        if (n < 0) {
+            int saved = errno;
+            free(buf);
+            dm_string_drop(&owned);
+            errno = saved;
+            return dm_neg_errno();
+        }
+        if ((size_t)n < cap) {
+            if (out) *out = dm_string_from_bytes(buf, (size_t)n);
+            free(buf);
+            dm_string_drop(&owned);
+            return 0;
+        }
+        free(buf);
+        if (cap > 1048576u) {
+            dm_string_drop(&owned);
+            return -ENAMETOOLONG;
+        }
+        cap *= 2;
+    }
+#else
+    (void)path;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_chmod(const DmStr *path, int32_t mode) {
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    DmString owned = dm_string_from_bytes(path->ptr, path->len);
+    int rc = chmod(dm_string_as_cstr(&owned), (mode_t)mode);
+    int saved = errno;
+    dm_string_drop(&owned);
+    if (rc != 0) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    return 0;
+#else
+    (void)path;
+    (void)mode;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_realpath(DmString *out, const DmStr *path) {
+    if (out) *out = dm_string_from_static("", 0);
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    DmString owned = dm_string_from_bytes(path->ptr, path->len);
+    char *resolved = realpath(dm_string_as_cstr(&owned), NULL);
+    int saved = errno;
+    dm_string_drop(&owned);
+    if (!resolved) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    if (out) *out = dm_string_from_bytes(resolved, strlen(resolved));
+    free(resolved);
+    return 0;
+#else
+    (void)path;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_read_dir(DmArray *out_strings, const DmStr *path) {
+#if DM_HAS_POSIX
+    if (!path || path->len == 0 || !out_strings) return -EINVAL;
+    if (out_strings->elem_size == 0) out_strings->elem_size = sizeof(DmString);
+    DmString owned = dm_string_from_bytes(path->ptr, path->len);
+    DIR *dir = opendir(dm_string_as_cstr(&owned));
+    int saved = errno;
+    dm_string_drop(&owned);
+    if (!dir) {
+        errno = saved;
+        return dm_neg_errno();
+    }
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (!ent) {
+            saved = errno;
+            closedir(dir);
+            if (saved != 0) {
+                errno = saved;
+                return dm_neg_errno();
+            }
+            return 0;
+        }
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        DmString name = dm_string_from_bytes(ent->d_name, strlen(ent->d_name));
+        dm_array_push(out_strings, &name);
+    }
+#else
+    (void)out_strings;
+    (void)path;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+#if DM_HAS_POSIX
+static char *dm_fs_make_temp_template(const DmStr *prefix) {
+    DmString tdir;
+    dm_os_temp_dir(&tdir);
+    DmStr td = dm_string_as_str(&tdir);
+    bool need_slash = td.len > 0 && td.ptr[td.len - 1] != '/';
+    size_t plen = prefix ? prefix->len : 0;
+    size_t total = td.len + (need_slash ? 1u : 0u) + plen + 6u;
+    char *tmpl = (char *)malloc(total + 1u);
+    if (!tmpl) {
+        dm_string_drop(&tdir);
+        return NULL;
+    }
+    size_t off = 0;
+    if (td.len > 0) {
+        memcpy(tmpl + off, td.ptr, td.len);
+        off += td.len;
+    }
+    if (need_slash) {
+        tmpl[off++] = '/';
+    }
+    if (plen > 0) {
+        memcpy(tmpl + off, prefix->ptr, plen);
+        off += plen;
+    }
+    memcpy(tmpl + off, "XXXXXX", 6u);
+    tmpl[off + 6u] = '\0';
+    dm_string_drop(&tdir);
+    return tmpl;
+}
+#endif
+
+int32_t dm_fs_mkstemp(DmString *out_path, const DmStr *prefix) {
+    if (out_path) *out_path = dm_string_from_static("", 0);
+#if DM_HAS_POSIX
+    char *tmpl = dm_fs_make_temp_template(prefix);
+    if (!tmpl) return -ENOMEM;
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        int saved = errno;
+        free(tmpl);
+        errno = saved;
+        return dm_neg_errno();
+    }
+    dm_set_cloexec(fd);
+    if (out_path) *out_path = dm_string_from_bytes(tmpl, strlen(tmpl));
+    free(tmpl);
+    return (int32_t)fd;
+#else
+    (void)prefix;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_mkdtemp(DmString *out_path, const DmStr *prefix) {
+    if (out_path) *out_path = dm_string_from_static("", 0);
+#if DM_HAS_POSIX
+    char *tmpl = dm_fs_make_temp_template(prefix);
+    if (!tmpl) return -ENOMEM;
+    char *res = mkdtemp(tmpl);
+    if (!res) {
+        int saved = errno;
+        free(tmpl);
+        errno = saved;
+        return dm_neg_errno();
+    }
+    if (out_path) *out_path = dm_string_from_bytes(res, strlen(res));
+    free(tmpl);
+    return 0;
+#else
+    (void)prefix;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_read_bytes(DmArray *out_u8, const DmStr *path) {
+#if DM_HAS_POSIX
+    if (!out_u8 || !path || path->len == 0) return -EINVAL;
+    out_u8->elem_size = 1;
+    out_u8->len = 0;
+    int32_t fd = dm_fs_open(path, 1, 0);
+    if (fd < 0) return fd;
+    struct stat st;
+    if (fstat((int)fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        size_t need = (size_t)st.st_size;
+        if (need > out_u8->cap) {
+            uint8_t *nd = (uint8_t *)realloc(out_u8->data, need);
+            if (DM_UNLIKELY(!nd)) {
+                close((int)fd);
+                abort();
+            }
+            out_u8->data = nd;
+            out_u8->cap = need;
+        }
+    }
+    for (;;) {
+        if (out_u8->cap - out_u8->len < 4096u) {
+            size_t new_cap = out_u8->cap ? out_u8->cap * 2 : 4096u;
+            if (new_cap < out_u8->len + 4096u) new_cap = out_u8->len + 4096u;
+            uint8_t *nd = (uint8_t *)realloc(out_u8->data, new_cap);
+            if (DM_UNLIKELY(!nd)) {
+                close((int)fd);
+                abort();
+            }
+            out_u8->data = nd;
+            out_u8->cap = new_cap;
+        }
+        ssize_t n;
+        do {
+            n = read((int)fd, out_u8->data + out_u8->len, out_u8->cap - out_u8->len);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            int32_t err = dm_neg_errno();
+            close((int)fd);
+            return err;
+        }
+        if (n == 0) break;
+        out_u8->len += (size_t)n;
+    }
+    close((int)fd);
+    return 0;
+#else
+    (void)out_u8;
+    (void)path;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_fs_write_bytes(const DmStr *path, const DmStr *bytes) {
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    int32_t fd = dm_fs_open(path, 2 | 8 | 16, 0644);
+    if (fd < 0) return fd;
+    size_t off = 0;
+    size_t len = bytes ? bytes->len : 0;
+    while (off < len) {
+        ssize_t n;
+        do {
+            n = write((int)fd, bytes->ptr + off, len - off);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            int32_t err = dm_neg_errno();
+            close((int)fd);
+            return err;
+        }
+        off += (size_t)n;
+    }
+    if (close((int)fd) != 0) {
+        return dm_neg_errno();
+    }
+    return 0;
+#else
+    (void)path;
+    (void)bytes;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+/* ==================== Kernel IPC, Mmap, Poll & Signals ==================== */
+
+int32_t dm_sys_pipe(int32_t *out_r, int32_t *out_w) {
+#if DM_HAS_POSIX
+    int fds[2];
+    if (pipe(fds) != 0) return dm_neg_errno();
+    dm_set_cloexec(fds[0]);
+    dm_set_cloexec(fds[1]);
+    if (out_r) *out_r = (int32_t)fds[0];
+    if (out_w) *out_w = (int32_t)fds[1];
+    return 0;
+#else
+    if (out_r) *out_r = -1;
+    if (out_w) *out_w = -1;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_sys_fcntl_nonblock(int32_t fd, int32_t enable) {
+#if DM_HAS_POSIX
+    int flags = fcntl((int)fd, F_GETFL, 0);
+    if (flags < 0) return dm_neg_errno();
+    if (enable) flags |= O_NONBLOCK;
+    else flags &= ~O_NONBLOCK;
+    return fcntl((int)fd, F_SETFL, flags) == 0 ? 0 : dm_neg_errno();
+#else
+    (void)fd;
+    (void)enable;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+void *dm_sys_mmap(int64_t len, int32_t prot, int32_t flags, int32_t fd, int64_t offset) {
+#if DM_HAS_POSIX
+    if (len <= 0) return NULL;
+    int p = PROT_NONE;
+    if (prot & 1) p |= PROT_READ;
+    if (prot & 2) p |= PROT_WRITE;
+    if (prot & 4) p |= PROT_EXEC;
+    int f = 0;
+    if (flags & 1) f |= MAP_SHARED;
+    if (flags & 2) f |= MAP_PRIVATE;
+#ifdef MAP_ANONYMOUS
+    if (flags & 4) f |= MAP_ANONYMOUS;
+#endif
+    int use_fd = (flags & 4) ? -1 : (int)fd;
+    void *ptr = mmap(NULL, (size_t)len, p, f, use_fd, (off_t)offset);
+    return (ptr == MAP_FAILED) ? NULL : ptr;
+#else
+    (void)len;
+    (void)prot;
+    (void)flags;
+    (void)fd;
+    (void)offset;
+    return NULL;
+#endif
+}
+
+int32_t dm_sys_munmap(void *ptr, int64_t len) {
+#if DM_HAS_POSIX
+    if (!ptr || len <= 0) return -EINVAL;
+    return munmap(ptr, (size_t)len) == 0 ? 0 : dm_neg_errno();
+#else
+    (void)ptr;
+    (void)len;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_sys_mprotect(void *ptr, int64_t len, int32_t prot) {
+#if DM_HAS_POSIX
+    if (!ptr || len <= 0) return -EINVAL;
+    int p = PROT_NONE;
+    if (prot & 1) p |= PROT_READ;
+    if (prot & 2) p |= PROT_WRITE;
+    if (prot & 4) p |= PROT_EXEC;
+    return mprotect(ptr, (size_t)len, p) == 0 ? 0 : dm_neg_errno();
+#else
+    (void)ptr;
+    (void)len;
+    (void)prot;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_sys_poll_fd(int32_t fd, int32_t events, int32_t timeout_ms) {
+#if DM_HAS_POSIX
+    struct pollfd pfd;
+    pfd.fd = (int)fd;
+    pfd.events = 0;
+    pfd.revents = 0;
+    if (events & 1) pfd.events |= POLLIN;
+    if (events & 2) pfd.events |= POLLOUT;
+    int rc;
+    do {
+        rc = poll(&pfd, 1, (int)timeout_ms);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return dm_neg_errno();
+    if (rc == 0) return 0;
+    int32_t rev = 0;
+    if (pfd.revents & POLLIN) rev |= 1;
+    if (pfd.revents & POLLOUT) rev |= 2;
+    if (pfd.revents & (POLLERR | POLLNVAL)) rev |= 4;
+    if (pfd.revents & POLLHUP) rev |= 8;
+    return rev;
+#else
+    (void)fd;
+    (void)events;
+    (void)timeout_ms;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+static _Atomic uint32_t dm_sig_flags[64];
+
+#if DM_HAS_POSIX
+static void dm_sig_flag_handler(int sig) {
+    if (sig >= 0 && sig < 64) {
+        atomic_store_explicit(&dm_sig_flags[sig], 1u, memory_order_release);
+    }
+}
+#endif
+
+int32_t dm_sig_install_flag(int32_t sig) {
+#if DM_HAS_POSIX
+    if (sig <= 0 || sig >= 64) return -EINVAL;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = dm_sig_flag_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    return sigaction((int)sig, &sa, NULL) == 0 ? 0 : dm_neg_errno();
+#else
+    (void)sig;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+bool dm_sig_check_flag(int32_t sig) {
+    if (sig <= 0 || sig >= 64) return false;
+    return atomic_load_explicit(&dm_sig_flags[sig], memory_order_acquire) != 0u;
+}
+
+void dm_sig_clear_flag(int32_t sig) {
+    if (sig <= 0 || sig >= 64) return;
+    atomic_store_explicit(&dm_sig_flags[sig], 0u, memory_order_release);
+}
+
+int32_t dm_sig_ignore(int32_t sig) {
+#if DM_HAS_POSIX
+    if (sig <= 0 || sig >= 64) return -EINVAL;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    return sigaction((int)sig, &sa, NULL) == 0 ? 0 : dm_neg_errno();
+#else
+    (void)sig;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_sig_send(int64_t pid, int32_t sig) {
+#if DM_HAS_POSIX
+    return kill((pid_t)pid, (int)sig) == 0 ? 0 : dm_neg_errno();
+#else
+    (void)pid;
+    (void)sig;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+/* ==================== Kernel CSPRNG ==================== */
+
+int32_t dm_sys_csprng_fill(void *buf, int64_t len) {
+#if DM_HAS_POSIX
+    if (len <= 0) return 0;
+    if (!buf) return -EINVAL;
+    uint8_t *p = (uint8_t *)buf;
+    size_t rem = (size_t)len;
+#if defined(__linux__)
+    while (rem > 0) {
+        ssize_t n = getrandom(p, rem, 0);
+        if (n > 0) {
+            p += (size_t)n;
+            rem -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && errno == ENOSYS) {
+            break;
+        } else {
+            return dm_neg_errno();
+        }
+    }
+    if (rem == 0) return 0;
+#endif
+    int oflags = O_RDONLY;
+#ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+#endif
+    int fd;
+    do {
+        fd = open("/dev/urandom", oflags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return dm_neg_errno();
+#ifndef O_CLOEXEC
+    dm_set_cloexec(fd);
+#endif
+    while (rem > 0) {
+        ssize_t n = read(fd, p, rem);
+        if (n > 0) {
+            p += (size_t)n;
+            rem -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            int32_t err = n < 0 ? dm_neg_errno() : -EIO;
+            close(fd);
+            return err;
+        }
+    }
+    close(fd);
+    return 0;
+#else
+    (void)buf;
+    (void)len;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+uint64_t dm_sys_csprng_u64(void) {
+    uint64_t val = 0;
+    if (dm_sys_csprng_fill(&val, (int64_t)sizeof(val)) == 0) {
+        return val;
+    }
+    return 0;
+}
+
+/* ==================== Subprocess Execution (std.process & std.shell) ==================== */
+
+#if DM_HAS_POSIX
+static char **dm_proc_build_argv(const DmString *owned_prog, const DmArray *args_strings) {
+    size_t nargs = (args_strings && args_strings->data) ? args_strings->len : 0;
+    size_t es = (args_strings && args_strings->elem_size) ? args_strings->elem_size : sizeof(DmString);
+    char **argv = (char **)calloc(nargs + 2u, sizeof(char *));
+    if (!argv) return NULL;
+    argv[0] = (char *)dm_string_as_cstr(owned_prog);
+    for (size_t i = 0; i < nargs; i++) {
+        const DmString *arg_s = (const DmString *)(const void *)(args_strings->data + i * es);
+        argv[i + 1u] = (char *)dm_string_as_cstr(arg_s);
+    }
+    argv[nargs + 1u] = NULL;
+    return argv;
+}
+
+static int32_t dm_proc_status_to_code(int status) {
+    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int32_t)(128 + WTERMSIG(status));
+    return -1;
+}
+#endif
+
+int32_t dm_proc_run(
+    const DmStr *prog,
+    const DmArray *args_strings,
+    const DmStr *cwd,
+    const DmArray *env_kv,
+    const DmStr *stdin_data,
+    int32_t timeout_ms,
+    DmString *out_stdout,
+    DmString *out_stderr,
+    int32_t *out_exit_code
+) {
+    if (out_stdout) *out_stdout = dm_string_from_static("", 0);
+    if (out_stderr) *out_stderr = dm_string_from_static("", 0);
+    if (out_exit_code) *out_exit_code = -1;
+#if DM_HAS_POSIX
+    if (!prog || prog->len == 0) return -EINVAL;
+
+    DmString owned_prog = dm_string_from_bytes(prog->ptr, prog->len);
+    char **argv = dm_proc_build_argv(&owned_prog, args_strings);
+    if (!argv) {
+        dm_string_drop(&owned_prog);
+        return -ENOMEM;
+    }
+
+    bool has_cwd = cwd && cwd->len > 0;
+    DmString owned_cwd = has_cwd ? dm_string_from_bytes(cwd->ptr, cwd->len) : dm_string_from_static("", 0);
+    const char *cwd_cstr = has_cwd ? dm_string_as_cstr(&owned_cwd) : NULL;
+
+    size_t nenv = (env_kv && env_kv->data) ? env_kv->len : 0;
+    size_t env_es = (env_kv && env_kv->elem_size) ? env_kv->elem_size : sizeof(DmString);
+    char **env_keys = NULL;
+    char **env_vals = NULL;
+    size_t env_count = 0;
+    if (nenv > 0) {
+        env_keys = (char **)calloc(nenv, sizeof(char *));
+        env_vals = (char **)calloc(nenv, sizeof(char *));
+        if (!env_keys || !env_vals) {
+            free(env_keys);
+            free(env_vals);
+            free(argv);
+            dm_string_drop(&owned_cwd);
+            dm_string_drop(&owned_prog);
+            return -ENOMEM;
+        }
+        for (size_t i = 0; i < nenv; i++) {
+            const DmString *kv_s = (const DmString *)(const void *)(env_kv->data + i * env_es);
+            DmStr kv = dm_string_as_str(kv_s);
+            const char *eq = kv.len > 0 ? (const char *)memchr(kv.ptr, '=', kv.len) : NULL;
+            if (!eq || eq == kv.ptr) continue;
+            size_t klen = (size_t)(eq - kv.ptr);
+            size_t vlen = kv.len - klen - 1u;
+            char *kbuf = (char *)malloc(klen + 1u);
+            char *vbuf = (char *)malloc(vlen + 1u);
+            if (!kbuf || !vbuf) {
+                free(kbuf);
+                free(vbuf);
+                continue;
+            }
+            memcpy(kbuf, kv.ptr, klen);
+            kbuf[klen] = '\0';
+            if (vlen > 0) memcpy(vbuf, eq + 1, vlen);
+            vbuf[vlen] = '\0';
+            env_keys[env_count] = kbuf;
+            env_vals[env_count] = vbuf;
+            env_count++;
+        }
+    }
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    int err_p[2] = { -1, -1 };
+    int exec_p[2] = { -1, -1 };
+    int32_t ret = 0;
+
+    if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(err_p) != 0 || pipe(exec_p) != 0) {
+        ret = dm_neg_errno();
+        if (in_p[0] >= 0) { close(in_p[0]); close(in_p[1]); }
+        if (out_p[0] >= 0) { close(out_p[0]); close(out_p[1]); }
+        if (err_p[0] >= 0) { close(err_p[0]); close(err_p[1]); }
+        if (exec_p[0] >= 0) { close(exec_p[0]); close(exec_p[1]); }
+        goto cleanup_mem;
+    }
+    dm_set_cloexec(in_p[0]); dm_set_cloexec(in_p[1]);
+    dm_set_cloexec(out_p[0]); dm_set_cloexec(out_p[1]);
+    dm_set_cloexec(err_p[0]); dm_set_cloexec(err_p[1]);
+    dm_set_cloexec(exec_p[0]); dm_set_cloexec(exec_p[1]);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        ret = dm_neg_errno();
+        close(in_p[0]); close(in_p[1]);
+        close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        close(exec_p[0]); close(exec_p[1]);
+        goto cleanup_mem;
+    }
+
+    if (pid == 0) {
+        close(in_p[1]);
+        close(out_p[0]);
+        close(err_p[0]);
+        close(exec_p[0]);
+
+        if (dup2(in_p[0], STDIN_FILENO) < 0 ||
+            dup2(out_p[1], STDOUT_FILENO) < 0 ||
+            dup2(err_p[1], STDERR_FILENO) < 0) {
+            int err = errno;
+            ssize_t ignored = write(exec_p[1], &err, sizeof(err));
+            (void)ignored;
+            _exit(127);
+        }
+        close(in_p[0]);
+        close(out_p[1]);
+        close(err_p[1]);
+
+        if (cwd_cstr && chdir(cwd_cstr) != 0) {
+            int err = errno;
+            ssize_t ignored = write(exec_p[1], &err, sizeof(err));
+            (void)ignored;
+            _exit(127);
+        }
+        for (size_t i = 0; i < env_count; i++) {
+            (void)setenv(env_keys[i], env_vals[i], 1);
+        }
+
+        execvp(argv[0], argv);
+        int err = errno;
+        ssize_t ignored = write(exec_p[1], &err, sizeof(err));
+        (void)ignored;
+        _exit(127);
+    }
+
+    /* Parent */
+    close(in_p[0]);
+    close(out_p[1]);
+    close(err_p[1]);
+    close(exec_p[1]);
+
+    int child_err = 0;
+    ssize_t er;
+    do {
+        er = read(exec_p[0], &child_err, sizeof(child_err));
+    } while (er < 0 && errno == EINTR);
+    close(exec_p[0]);
+
+    if (er == (ssize_t)sizeof(child_err) && child_err != 0) {
+        close(in_p[1]);
+        close(out_p[0]);
+        close(err_p[0]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        ret = -(int32_t)child_err;
+        goto cleanup_mem;
+    }
+
+    int in_fd = in_p[1];
+    int out_fd = out_p[0];
+    int err_fd = err_p[0];
+    if (!stdin_data || stdin_data->len == 0) {
+        close(in_fd);
+        in_fd = -1;
+    } else {
+        (void)dm_sys_fcntl_nonblock((int32_t)in_fd, 1);
+    }
+    (void)dm_sys_fcntl_nonblock((int32_t)out_fd, 1);
+    (void)dm_sys_fcntl_nonblock((int32_t)err_fd, 1);
+
+    DmStringBuf out_buf = dm_strbuf_new();
+    DmStringBuf err_buf = dm_strbuf_new();
+    size_t stdin_off = 0;
+    int64_t deadline_ns = timeout_ms > 0
+        ? (dm_rt_time_monotonic_ns() + (int64_t)timeout_ms * 1000000LL)
+        : 0;
+    bool timed_out = false;
+    char tmp[4096];
+
+    while (in_fd >= 0 || out_fd >= 0 || err_fd >= 0) {
+        struct pollfd pfds[3];
+        int kinds[3];
+        nfds_t nfds = 0;
+        if (in_fd >= 0) {
+            pfds[nfds].fd = in_fd;
+            pfds[nfds].events = POLLOUT;
+            pfds[nfds].revents = 0;
+            kinds[nfds] = 0;
+            nfds++;
+        }
+        if (out_fd >= 0) {
+            pfds[nfds].fd = out_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            kinds[nfds] = 1;
+            nfds++;
+        }
+        if (err_fd >= 0) {
+            pfds[nfds].fd = err_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            kinds[nfds] = 2;
+            nfds++;
+        }
+
+        int poll_to = -1;
+        if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - dm_rt_time_monotonic_ns();
+            if (rem_ns <= 0) {
+                timed_out = true;
+                break;
+            }
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            poll_to = rem_ms > (int64_t)INT_MAX ? INT_MAX : (int)rem_ms;
+        }
+
+        int prc = poll(pfds, nfds, poll_to);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (prc == 0) {
+            if (timeout_ms > 0) {
+                timed_out = true;
+                break;
+            }
+            continue;
+        }
+
+        for (nfds_t i = 0; i < nfds; i++) {
+            short rev = pfds[i].revents;
+            if (rev == 0) continue;
+            if (kinds[i] == 0) {
+                if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+                    close(in_fd);
+                    in_fd = -1;
+                } else if (rev & POLLOUT) {
+                    ssize_t w = write(in_fd, stdin_data->ptr + stdin_off, stdin_data->len - stdin_off);
+                    if (w > 0) {
+                        stdin_off += (size_t)w;
+                        if (stdin_off >= stdin_data->len) {
+                            close(in_fd);
+                            in_fd = -1;
+                        }
+                    } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        close(in_fd);
+                        in_fd = -1;
+                    }
+                }
+            } else if (kinds[i] == 1) {
+                for (;;) {
+                    ssize_t r = read(out_fd, tmp, sizeof(tmp));
+                    if (r > 0) {
+                        DmStr chunk = { tmp, (size_t)r };
+                        dm_strbuf_push_str(&out_buf, chunk);
+                    } else if (r == 0) {
+                        close(out_fd);
+                        out_fd = -1;
+                        break;
+                    } else if (errno == EINTR) {
+                        continue;
+                    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    } else {
+                        close(out_fd);
+                        out_fd = -1;
+                        break;
+                    }
+                }
+            } else if (kinds[i] == 2) {
+                for (;;) {
+                    ssize_t r = read(err_fd, tmp, sizeof(tmp));
+                    if (r > 0) {
+                        DmStr chunk = { tmp, (size_t)r };
+                        dm_strbuf_push_str(&err_buf, chunk);
+                    } else if (r == 0) {
+                        close(err_fd);
+                        err_fd = -1;
+                        break;
+                    } else if (errno == EINTR) {
+                        continue;
+                    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    } else {
+                        close(err_fd);
+                        err_fd = -1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (in_fd >= 0) close(in_fd);
+    if (out_fd >= 0) close(out_fd);
+    if (err_fd >= 0) close(err_fd);
+
+    int status = 0;
+    if (timed_out) {
+        (void)kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (out_exit_code) *out_exit_code = dm_proc_status_to_code(status);
+        ret = -ETIMEDOUT;
+    } else if (timeout_ms > 0) {
+        for (;;) {
+            pid_t wr = waitpid(pid, &status, WNOHANG);
+            if (wr == pid) {
+                if (out_exit_code) *out_exit_code = dm_proc_status_to_code(status);
+                ret = 0;
+                break;
+            }
+            if (wr < 0) {
+                if (errno == EINTR) continue;
+                ret = dm_neg_errno();
+                break;
+            }
+            int64_t rem_ns = deadline_ns - dm_rt_time_monotonic_ns();
+            if (rem_ns <= 0) {
+                (void)kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                if (out_exit_code) *out_exit_code = dm_proc_status_to_code(status);
+                ret = -ETIMEDOUT;
+                break;
+            }
+            dm_rt_sleep_ns(rem_ns < 2000000LL ? rem_ns : 2000000LL);
+        }
+    } else {
+        pid_t wr;
+        do {
+            wr = waitpid(pid, &status, 0);
+        } while (wr < 0 && errno == EINTR);
+        if (wr < 0) {
+            ret = dm_neg_errno();
+        } else {
+            if (out_exit_code) *out_exit_code = dm_proc_status_to_code(status);
+            ret = 0;
+        }
+    }
+
+    if (out_stdout) *out_stdout = dm_strbuf_freeze(&out_buf);
+    else dm_strbuf_drop(&out_buf);
+    if (out_stderr) *out_stderr = dm_strbuf_freeze(&err_buf);
+    else dm_strbuf_drop(&err_buf);
+
+cleanup_mem:
+    for (size_t i = 0; i < env_count; i++) {
+        free(env_keys[i]);
+        free(env_vals[i]);
+    }
+    free(env_keys);
+    free(env_vals);
+    free(argv);
+    dm_string_drop(&owned_cwd);
+    dm_string_drop(&owned_prog);
+    return ret;
+#else
+    (void)prog;
+    (void)args_strings;
+    (void)cwd;
+    (void)env_kv;
+    (void)stdin_data;
+    (void)timeout_ms;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_proc_spawn(
+    const DmStr *prog,
+    const DmArray *args_strings,
+    const DmStr *cwd,
+    int32_t pipe_stdin,
+    int32_t pipe_stdout,
+    int32_t pipe_stderr,
+    int64_t *out_pid,
+    int32_t *out_stdin_fd,
+    int32_t *out_stdout_fd,
+    int32_t *out_stderr_fd
+) {
+    if (out_pid) *out_pid = -1;
+    if (out_stdin_fd) *out_stdin_fd = -1;
+    if (out_stdout_fd) *out_stdout_fd = -1;
+    if (out_stderr_fd) *out_stderr_fd = -1;
+#if DM_HAS_POSIX
+    if (!prog || prog->len == 0) return -EINVAL;
+    DmString owned_prog = dm_string_from_bytes(prog->ptr, prog->len);
+    char **argv = dm_proc_build_argv(&owned_prog, args_strings);
+    if (!argv) {
+        dm_string_drop(&owned_prog);
+        return -ENOMEM;
+    }
+    bool has_cwd = cwd && cwd->len > 0;
+    DmString owned_cwd = has_cwd ? dm_string_from_bytes(cwd->ptr, cwd->len) : dm_string_from_static("", 0);
+    const char *cwd_cstr = has_cwd ? dm_string_as_cstr(&owned_cwd) : NULL;
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    int err_p[2] = { -1, -1 };
+    int exec_p[2] = { -1, -1 };
+    int32_t ret = 0;
+
+    if ((pipe_stdin && pipe(in_p) != 0) ||
+        (pipe_stdout && pipe(out_p) != 0) ||
+        (pipe_stderr && pipe(err_p) != 0) ||
+        pipe(exec_p) != 0) {
+        ret = dm_neg_errno();
+        if (in_p[0] >= 0) { close(in_p[0]); close(in_p[1]); }
+        if (out_p[0] >= 0) { close(out_p[0]); close(out_p[1]); }
+        if (err_p[0] >= 0) { close(err_p[0]); close(err_p[1]); }
+        if (exec_p[0] >= 0) { close(exec_p[0]); close(exec_p[1]); }
+        goto spawn_cleanup;
+    }
+    if (pipe_stdin) { dm_set_cloexec(in_p[0]); dm_set_cloexec(in_p[1]); }
+    if (pipe_stdout) { dm_set_cloexec(out_p[0]); dm_set_cloexec(out_p[1]); }
+    if (pipe_stderr) { dm_set_cloexec(err_p[0]); dm_set_cloexec(err_p[1]); }
+    dm_set_cloexec(exec_p[0]); dm_set_cloexec(exec_p[1]);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        ret = dm_neg_errno();
+        if (pipe_stdin) { close(in_p[0]); close(in_p[1]); }
+        if (pipe_stdout) { close(out_p[0]); close(out_p[1]); }
+        if (pipe_stderr) { close(err_p[0]); close(err_p[1]); }
+        close(exec_p[0]); close(exec_p[1]);
+        goto spawn_cleanup;
+    }
+
+    if (pid == 0) {
+        close(exec_p[0]);
+        if (pipe_stdin) {
+            close(in_p[1]);
+            if (dup2(in_p[0], STDIN_FILENO) < 0) {
+                int err = errno;
+                ssize_t ignored = write(exec_p[1], &err, sizeof(err));
+                (void)ignored;
+                _exit(127);
+            }
+            close(in_p[0]);
+        }
+        if (pipe_stdout) {
+            close(out_p[0]);
+            if (dup2(out_p[1], STDOUT_FILENO) < 0) {
+                int err = errno;
+                ssize_t ignored = write(exec_p[1], &err, sizeof(err));
+                (void)ignored;
+                _exit(127);
+            }
+            close(out_p[1]);
+        }
+        if (pipe_stderr) {
+            close(err_p[0]);
+            if (dup2(err_p[1], STDERR_FILENO) < 0) {
+                int err = errno;
+                ssize_t ignored = write(exec_p[1], &err, sizeof(err));
+                (void)ignored;
+                _exit(127);
+            }
+            close(err_p[1]);
+        }
+        if (cwd_cstr && chdir(cwd_cstr) != 0) {
+            int err = errno;
+            ssize_t ignored = write(exec_p[1], &err, sizeof(err));
+            (void)ignored;
+            _exit(127);
+        }
+        execvp(argv[0], argv);
+        int err = errno;
+        ssize_t ignored = write(exec_p[1], &err, sizeof(err));
+        (void)ignored;
+        _exit(127);
+    }
+
+    if (pipe_stdin) close(in_p[0]);
+    if (pipe_stdout) close(out_p[1]);
+    if (pipe_stderr) close(err_p[1]);
+    close(exec_p[1]);
+
+    int child_err = 0;
+    ssize_t er;
+    do {
+        er = read(exec_p[0], &child_err, sizeof(child_err));
+    } while (er < 0 && errno == EINTR);
+    close(exec_p[0]);
+
+    if (er == (ssize_t)sizeof(child_err) && child_err != 0) {
+        if (pipe_stdin) close(in_p[1]);
+        if (pipe_stdout) close(out_p[0]);
+        if (pipe_stderr) close(err_p[0]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        ret = -(int32_t)child_err;
+        goto spawn_cleanup;
+    }
+
+    if (out_pid) *out_pid = (int64_t)pid;
+    if (pipe_stdin) {
+        if (out_stdin_fd) *out_stdin_fd = (int32_t)in_p[1];
+        else close(in_p[1]);
+    }
+    if (pipe_stdout) {
+        if (out_stdout_fd) *out_stdout_fd = (int32_t)out_p[0];
+        else close(out_p[0]);
+    }
+    if (pipe_stderr) {
+        if (out_stderr_fd) *out_stderr_fd = (int32_t)err_p[0];
+        else close(err_p[0]);
+    }
+    ret = 0;
+
+spawn_cleanup:
+    free(argv);
+    dm_string_drop(&owned_cwd);
+    dm_string_drop(&owned_prog);
+    return ret;
+#else
+    (void)prog;
+    (void)args_strings;
+    (void)cwd;
+    (void)pipe_stdin;
+    (void)pipe_stdout;
+    (void)pipe_stderr;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_proc_wait(int64_t pid, int32_t nonblock, int32_t *out_exit_code) {
+#if DM_HAS_POSIX
+    int status = 0;
+    int opts = nonblock ? WNOHANG : 0;
+    pid_t r;
+    do {
+        r = waitpid((pid_t)pid, &status, opts);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return dm_neg_errno();
+    if (r == 0) return 0;
+    if (out_exit_code) *out_exit_code = dm_proc_status_to_code(status);
+    return 1;
+#else
+    (void)pid;
+    (void)nonblock;
+    (void)out_exit_code;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_proc_kill(int64_t pid, int32_t sig) {
+#if DM_HAS_POSIX
+    return kill((pid_t)pid, (int)sig) == 0 ? 0 : dm_neg_errno();
+#else
+    (void)pid;
+    (void)sig;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+/* ==================== Real Networking & DNS (std.net & std.dns) ==================== */
+
+#if DM_HAS_POSIX
+static void dm_net_format_sockaddr(const struct sockaddr_storage *ss, DmString *out_ip, int32_t *out_port) {
+    char ipbuf[INET6_ADDRSTRLEN];
+    ipbuf[0] = '\0';
+    int32_t port = 0;
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)(const void *)ss;
+        (void)inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf));
+        port = (int32_t)ntohs(sin->sin_port);
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)(const void *)ss;
+        (void)inet_ntop(AF_INET6, &sin6->sin6_addr, ipbuf, sizeof(ipbuf));
+        port = (int32_t)ntohs(sin6->sin6_port);
+    }
+    if (out_ip) *out_ip = dm_string_from_bytes(ipbuf, strlen(ipbuf));
+    if (out_port) *out_port = port;
+}
+#endif
+
+int32_t dm_net_tcp_listen(const DmStr *host, int32_t port, int32_t backlog) {
+#if DM_HAS_POSIX
+    if (port < 0 || port > 65535) return -EINVAL;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", (int)port);
+
+    bool has_host = host && host->len > 0;
+    DmString owned_host = has_host ? dm_string_from_bytes(host->ptr, host->len) : dm_string_from_static("", 0);
+    const char *node = has_host ? dm_string_as_cstr(&owned_host) : NULL;
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = has_host ? 0 : AI_PASSIVE;
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(node, port_str, &hints, &res);
+    dm_string_drop(&owned_host);
+    if (gai != 0) {
+        if (gai == EAI_SYSTEM) return dm_neg_errno();
+        return -EINVAL;
+    }
+
+    int saved_err = EADDRNOTAVAIL;
+    int listen_fd = -1;
+    int bl = backlog > 0 ? (int)backlog : 128;
+    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) {
+            saved_err = errno;
+            continue;
+        }
+        dm_set_cloexec(fd);
+        int yes = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        if (bind(fd, rp->ai_addr, rp->ai_addrlen) == 0 && listen(fd, bl) == 0) {
+            listen_fd = fd;
+            break;
+        }
+        saved_err = errno;
+        close(fd);
+    }
+    freeaddrinfo(res);
+    if (listen_fd < 0) {
+        return saved_err > 0 ? -(int32_t)saved_err : -1;
+    }
+    return (int32_t)listen_fd;
+#else
+    (void)host;
+    (void)port;
+    (void)backlog;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_tcp_accept(int32_t listen_fd, DmString *out_peer_ip, int32_t *out_peer_port) {
+    if (out_peer_ip) *out_peer_ip = dm_string_from_static("", 0);
+    if (out_peer_port) *out_peer_port = 0;
+#if DM_HAS_POSIX
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    int cfd;
+    do {
+        cfd = accept((int)listen_fd, (struct sockaddr *)&ss, &slen);
+    } while (cfd < 0 && errno == EINTR);
+    if (cfd < 0) return dm_neg_errno();
+    dm_set_cloexec(cfd);
+    dm_net_format_sockaddr(&ss, out_peer_ip, out_peer_port);
+    return (int32_t)cfd;
+#else
+    (void)listen_fd;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_tcp_connect(const DmStr *host, int32_t port, int32_t timeout_ms) {
+#if DM_HAS_POSIX
+    if (!host || host->len == 0 || port <= 0 || port > 65535) return -EINVAL;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", (int)port);
+
+    DmString owned_host = dm_string_from_bytes(host->ptr, host->len);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(dm_string_as_cstr(&owned_host), port_str, &hints, &res);
+    dm_string_drop(&owned_host);
+    if (gai != 0) {
+        if (gai == EAI_SYSTEM) return dm_neg_errno();
+        return -EHOSTUNREACH;
+    }
+
+    int64_t deadline_ns = timeout_ms > 0
+        ? (dm_rt_time_monotonic_ns() + (int64_t)timeout_ms * 1000000LL)
+        : 0;
+    int saved_err = ECONNREFUSED;
+    int conn_fd = -1;
+
+    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) {
+            saved_err = errno;
+            continue;
+        }
+        dm_set_cloexec(fd);
+
+        if (timeout_ms > 0) {
+            (void)dm_sys_fcntl_nonblock((int32_t)fd, 1);
+            int rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+            if (rc == 0) {
+                (void)dm_sys_fcntl_nonblock((int32_t)fd, 0);
+                conn_fd = fd;
+                break;
+            }
+            if (errno == EINPROGRESS) {
+                bool connected = false;
+                for (;;) {
+                    int64_t rem_ns = deadline_ns - dm_rt_time_monotonic_ns();
+                    if (rem_ns <= 0) {
+                        saved_err = ETIMEDOUT;
+                        break;
+                    }
+                    int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+                    int pto = rem_ms > (int64_t)INT_MAX ? INT_MAX : (int)rem_ms;
+                    struct pollfd pfd;
+                    pfd.fd = fd;
+                    pfd.events = POLLOUT;
+                    pfd.revents = 0;
+                    int prc = poll(&pfd, 1, pto);
+                    if (prc < 0 && errno == EINTR) continue;
+                    if (prc == 0) {
+                        saved_err = ETIMEDOUT;
+                        break;
+                    }
+                    if (prc < 0) {
+                        saved_err = errno;
+                        break;
+                    }
+                    int so_err = 0;
+                    socklen_t optlen = sizeof(so_err);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &optlen) == 0 && so_err == 0) {
+                        connected = true;
+                    } else {
+                        saved_err = so_err ? so_err : errno;
+                    }
+                    break;
+                }
+                if (connected) {
+                    (void)dm_sys_fcntl_nonblock((int32_t)fd, 0);
+                    conn_fd = fd;
+                    break;
+                }
+            } else {
+                saved_err = errno;
+            }
+            close(fd);
+        } else {
+            int rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+            if (rc == 0) {
+                conn_fd = fd;
+                break;
+            }
+            if (errno == EINTR) {
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                int prc;
+                do {
+                    prc = poll(&pfd, 1, -1);
+                } while (prc < 0 && errno == EINTR);
+                int so_err = 0;
+                socklen_t optlen = sizeof(so_err);
+                if (prc > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &optlen) == 0 && so_err == 0) {
+                    conn_fd = fd;
+                    break;
+                }
+                saved_err = so_err ? so_err : errno;
+            } else {
+                saved_err = errno;
+            }
+            close(fd);
+        }
+    }
+    freeaddrinfo(res);
+    if (conn_fd < 0) {
+        return saved_err > 0 ? -(int32_t)saved_err : -1;
+    }
+    return (int32_t)conn_fd;
+#else
+    (void)host;
+    (void)port;
+    (void)timeout_ms;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_tcp_local_port(int32_t fd) {
+#if DM_HAS_POSIX
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getsockname((int)fd, (struct sockaddr *)&ss, &slen) != 0) {
+        return dm_neg_errno();
+    }
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)(const void *)&ss;
+        return (int32_t)ntohs(sin->sin_port);
+    }
+    if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)(const void *)&ss;
+        return (int32_t)ntohs(sin6->sin6_port);
+    }
+    return -EAFNOSUPPORT;
+#else
+    (void)fd;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_set_nodelay(int32_t fd, int32_t on) {
+#if DM_HAS_POSIX
+    int val = on ? 1 : 0;
+    return setsockopt((int)fd, IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val)) == 0
+        ? 0 : dm_neg_errno();
+#else
+    (void)fd;
+    (void)on;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_set_timeouts(int32_t fd, int32_t read_ms, int32_t write_ms) {
+#if DM_HAS_POSIX
+    if (read_ms >= 0) {
+        struct timeval tv;
+        tv.tv_sec = (time_t)(read_ms / 1000);
+        tv.tv_usec = (suseconds_t)((read_ms % 1000) * 1000);
+        if (setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+            return dm_neg_errno();
+        }
+    }
+    if (write_ms >= 0) {
+        struct timeval tv;
+        tv.tv_sec = (time_t)(write_ms / 1000);
+        tv.tv_usec = (suseconds_t)((write_ms % 1000) * 1000);
+        if (setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+            return dm_neg_errno();
+        }
+    }
+    return 0;
+#else
+    (void)fd;
+    (void)read_ms;
+    (void)write_ms;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_shutdown(int32_t fd, int32_t how) {
+#if DM_HAS_POSIX
+    int h;
+    if (how == 0) h = SHUT_RD;
+    else if (how == 1) h = SHUT_WR;
+    else if (how == 2) h = SHUT_RDWR;
+    else return -EINVAL;
+    return shutdown((int)fd, h) == 0 ? 0 : dm_neg_errno();
+#else
+    (void)fd;
+    (void)how;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_udp_bind(const DmStr *host, int32_t port) {
+#if DM_HAS_POSIX
+    if (port < 0 || port > 65535) return -EINVAL;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", (int)port);
+
+    bool has_host = host && host->len > 0;
+    DmString owned_host = has_host ? dm_string_from_bytes(host->ptr, host->len) : dm_string_from_static("", 0);
+    const char *node = has_host ? dm_string_as_cstr(&owned_host) : NULL;
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = has_host ? 0 : AI_PASSIVE;
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(node, port_str, &hints, &res);
+    dm_string_drop(&owned_host);
+    if (gai != 0) {
+        if (gai == EAI_SYSTEM) return dm_neg_errno();
+        return -EINVAL;
+    }
+
+    int saved_err = EADDRNOTAVAIL;
+    int ufd = -1;
+    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) {
+            saved_err = errno;
+            continue;
+        }
+        dm_set_cloexec(fd);
+        int yes = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        if (bind(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+            ufd = fd;
+            break;
+        }
+        saved_err = errno;
+        close(fd);
+    }
+    freeaddrinfo(res);
+    if (ufd < 0) {
+        return saved_err > 0 ? -(int32_t)saved_err : -1;
+    }
+    return (int32_t)ufd;
+#else
+    (void)host;
+    (void)port;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int64_t dm_net_udp_send_to(int32_t fd, const void *buf, int64_t len, const DmStr *host, int32_t port) {
+#if DM_HAS_POSIX
+    if (len < 0 || (len > 0 && !buf) || !host || host->len == 0 || port <= 0 || port > 65535) {
+        return -EINVAL;
+    }
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", (int)port);
+
+    DmString owned_host = dm_string_from_bytes(host->ptr, host->len);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(dm_string_as_cstr(&owned_host), port_str, &hints, &res);
+    dm_string_drop(&owned_host);
+    if (gai != 0) {
+        if (gai == EAI_SYSTEM) return (int64_t)dm_neg_errno();
+        return -EHOSTUNREACH;
+    }
+
+    int saved_err = EHOSTUNREACH;
+    ssize_t sent = -1;
+    const void *payload = buf ? buf : (const void *)"";
+    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        do {
+            sent = sendto((int)fd, payload, (size_t)len, 0, rp->ai_addr, rp->ai_addrlen);
+        } while (sent < 0 && errno == EINTR);
+        if (sent >= 0) break;
+        saved_err = errno;
+    }
+    freeaddrinfo(res);
+    if (sent < 0) {
+        return saved_err > 0 ? -(int64_t)saved_err : -1;
+    }
+    return (int64_t)sent;
+#else
+    (void)fd;
+    (void)buf;
+    (void)len;
+    (void)host;
+    (void)port;
+    return (int64_t)DM_ENOSYS_VAL;
+#endif
+}
+
+int64_t dm_net_udp_recv_from(int32_t fd, void *buf, int64_t cap, DmString *out_ip, int32_t *out_port) {
+    if (out_ip) *out_ip = dm_string_from_static("", 0);
+    if (out_port) *out_port = 0;
+#if DM_HAS_POSIX
+    if (cap < 0 || (cap > 0 && !buf)) return -EINVAL;
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    ssize_t n;
+    do {
+        n = recvfrom((int)fd, buf, (size_t)cap, 0, (struct sockaddr *)&ss, &slen);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return (int64_t)dm_neg_errno();
+    dm_net_format_sockaddr(&ss, out_ip, out_port);
+    return (int64_t)n;
+#else
+    (void)fd;
+    (void)buf;
+    (void)cap;
+    return (int64_t)DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_unix_listen(const DmStr *path, int32_t backlog) {
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (path->len >= sizeof(addr.sun_path)) return -ENAMETOOLONG;
+    memcpy(addr.sun_path, path->ptr, path->len);
+    addr.sun_path[path->len] = '\0';
+
+    struct stat st;
+    if (lstat(addr.sun_path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+        (void)unlink(addr.sun_path);
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return dm_neg_errno();
+    dm_set_cloexec(fd);
+    int bl = backlog > 0 ? (int)backlog : 128;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, bl) != 0) {
+        int32_t err = dm_neg_errno();
+        close(fd);
+        return err;
+    }
+    return (int32_t)fd;
+#else
+    (void)path;
+    (void)backlog;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_unix_connect(const DmStr *path) {
+#if DM_HAS_POSIX
+    if (!path || path->len == 0) return -EINVAL;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (path->len >= sizeof(addr.sun_path)) return -ENAMETOOLONG;
+    memcpy(addr.sun_path, path->ptr, path->len);
+    addr.sun_path[path->len] = '\0';
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return dm_neg_errno();
+    dm_set_cloexec(fd);
+    int rc;
+    do {
+        rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    } while (rc < 0 && errno == EINTR);
+    if (rc != 0) {
+        int32_t err = dm_neg_errno();
+        close(fd);
+        return err;
+    }
+    return (int32_t)fd;
+#else
+    (void)path;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_unix_accept(int32_t listen_fd) {
+#if DM_HAS_POSIX
+    int cfd;
+    do {
+        cfd = accept((int)listen_fd, NULL, NULL);
+    } while (cfd < 0 && errno == EINTR);
+    if (cfd < 0) return dm_neg_errno();
+    dm_set_cloexec(cfd);
+    return (int32_t)cfd;
+#else
+    (void)listen_fd;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+int32_t dm_net_dns_lookup(DmArray *out_ips, const DmStr *host) {
+#if DM_HAS_POSIX
+    if (!out_ips || !host || host->len == 0) return -EINVAL;
+    if (out_ips->elem_size == 0) out_ips->elem_size = sizeof(DmString);
+
+    DmString owned_host = dm_string_from_bytes(host->ptr, host->len);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(dm_string_as_cstr(&owned_host), NULL, &hints, &res);
+    dm_string_drop(&owned_host);
+    if (gai != 0) {
+        return gai < 0 ? (int32_t)gai : -(int32_t)gai;
+    }
+
+    char ipbuf[INET6_ADDRSTRLEN];
+    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        ipbuf[0] = '\0';
+        if (rp->ai_family == AF_INET) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)(const void *)rp->ai_addr;
+            if (!inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf))) continue;
+        } else if (rp->ai_family == AF_INET6) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)(const void *)rp->ai_addr;
+            if (!inet_ntop(AF_INET6, &sin6->sin6_addr, ipbuf, sizeof(ipbuf))) continue;
+        } else {
+            continue;
+        }
+        size_t iplen = strlen(ipbuf);
+        DmStr cand = { ipbuf, iplen };
+        bool dup = false;
+        for (size_t i = 0; i < out_ips->len; i++) {
+            const DmString *existing = (const DmString *)(const void *)(out_ips->data + i * out_ips->elem_size);
+            if (dm_str_eq(dm_string_as_str(existing), cand)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            DmString s = dm_string_from_bytes(ipbuf, iplen);
+            dm_array_push(out_ips, &s);
+        }
+    }
+    freeaddrinfo(res);
+    return 0;
+#else
+    (void)out_ips;
+    (void)host;
+    return DM_ENOSYS_VAL;
+#endif
+}
+
+
+/* ============================================================================
+ * Atomics, Sync Primitives (Mutex/RwLock/Cond), MPMC Channels & Thread Helpers
+ * ========================================================================== */
+
+/* ==================== Atomics (_Atomic int64_t Heap Box) ==================== */
+
+typedef struct {
+    _Atomic int64_t val;
+} DmAtomicI64;
+
+static inline memory_order dm_order_load(int32_t order) {
+    switch (order) {
+        case 0: return memory_order_relaxed;
+        case 1: return memory_order_acquire;
+        case 2: return memory_order_acquire;
+        case 3: return memory_order_acquire;
+        default: return memory_order_seq_cst;
+    }
+}
+
+static inline memory_order dm_order_store(int32_t order) {
+    switch (order) {
+        case 0: return memory_order_relaxed;
+        case 1: return memory_order_release;
+        case 2: return memory_order_release;
+        case 3: return memory_order_release;
+        default: return memory_order_seq_cst;
+    }
+}
+
+static inline memory_order dm_order_rmw(int32_t order) {
+    switch (order) {
+        case 0: return memory_order_relaxed;
+        case 1: return memory_order_acquire;
+        case 2: return memory_order_release;
+        case 3: return memory_order_acq_rel;
+        default: return memory_order_seq_cst;
+    }
+}
+
+static inline memory_order dm_order_cas_fail(memory_order succ) {
+    if (succ == memory_order_release) return memory_order_relaxed;
+    if (succ == memory_order_acq_rel) return memory_order_acquire;
+    return succ;
+}
+
+void *dm_atomic_i64_new(int64_t init) {
+    DmAtomicI64 *a = (DmAtomicI64 *)malloc(sizeof(DmAtomicI64));
+    if (DM_UNLIKELY(!a)) abort();
+    atomic_init(&a->val, init);
+    return (void *)a;
+}
+
+void dm_atomic_i64_free(void *p) {
+    free(p);
+}
+
+int64_t dm_atomic_i64_load(void *p, int32_t order) {
+    if (!p) return 0;
+    DmAtomicI64 *a = (DmAtomicI64 *)p;
+    return atomic_load_explicit(&a->val, dm_order_load(order));
+}
+
+void dm_atomic_i64_store(void *p, int64_t val, int32_t order) {
+    if (!p) return;
+    DmAtomicI64 *a = (DmAtomicI64 *)p;
+    atomic_store_explicit(&a->val, val, dm_order_store(order));
+}
+
+int64_t dm_atomic_i64_swap(void *p, int64_t val, int32_t order) {
+    if (!p) return 0;
+    DmAtomicI64 *a = (DmAtomicI64 *)p;
+    return atomic_exchange_explicit(&a->val, val, dm_order_rmw(order));
+}
+
+bool dm_atomic_i64_cas(void *p, int64_t expected, int64_t desired, int32_t order) {
+    if (!p) return false;
+    DmAtomicI64 *a = (DmAtomicI64 *)p;
+    memory_order succ = dm_order_rmw(order);
+    memory_order fail = dm_order_cas_fail(succ);
+    int64_t exp = expected;
+    return atomic_compare_exchange_strong_explicit(&a->val, &exp, desired, succ, fail);
+}
+
+int64_t dm_atomic_i64_fetch_add(void *p, int64_t v, int32_t order) {
+    if (!p) return 0;
+    DmAtomicI64 *a = (DmAtomicI64 *)p;
+    return atomic_fetch_add_explicit(&a->val, v, dm_order_rmw(order));
+}
+
+int64_t dm_atomic_i64_fetch_sub(void *p, int64_t v, int32_t order) {
+    if (!p) return 0;
+    DmAtomicI64 *a = (DmAtomicI64 *)p;
+    return atomic_fetch_sub_explicit(&a->val, v, dm_order_rmw(order));
+}
+
+int64_t dm_atomic_i64_fetch_and(void *p, int64_t v, int32_t order) {
+    if (!p) return 0;
+    DmAtomicI64 *a = (DmAtomicI64 *)p;
+    return atomic_fetch_and_explicit(&a->val, v, dm_order_rmw(order));
+}
+
+int64_t dm_atomic_i64_fetch_or(void *p, int64_t v, int32_t order) {
+    if (!p) return 0;
+    DmAtomicI64 *a = (DmAtomicI64 *)p;
+    return atomic_fetch_or_explicit(&a->val, v, dm_order_rmw(order));
+}
+
+int64_t dm_atomic_i64_fetch_xor(void *p, int64_t v, int32_t order) {
+    if (!p) return 0;
+    DmAtomicI64 *a = (DmAtomicI64 *)p;
+    return atomic_fetch_xor_explicit(&a->val, v, dm_order_rmw(order));
+}
+
+void dm_atomic_fence(int32_t order) {
+    atomic_thread_fence(dm_order_rmw(order));
+}
+
+/* ==================== Sync Primitives (Mutex, RwLock, Cond) ==================== */
+
+#if DM_HAS_PTHREADS
+
+void *dm_sync_mutex_new(void) {
+    pthread_mutex_t *m = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+    if (DM_UNLIKELY(!m)) abort();
+    if (pthread_mutex_init(m, NULL) != 0) {
+        free(m);
+        abort();
+    }
+    return (void *)m;
+}
+
+void dm_sync_mutex_free(void *p) {
+    if (!p) return;
+    pthread_mutex_t *m = (pthread_mutex_t *)p;
+    (void)pthread_mutex_destroy(m);
+    free(m);
+}
+
+void dm_sync_mutex_lock(void *p) {
+    if (!p) return;
+    (void)pthread_mutex_lock((pthread_mutex_t *)p);
+}
+
+bool dm_sync_mutex_try_lock(void *p) {
+    if (!p) return false;
+    return pthread_mutex_trylock((pthread_mutex_t *)p) == 0;
+}
+
+void dm_sync_mutex_unlock(void *p) {
+    if (!p) return;
+    (void)pthread_mutex_unlock((pthread_mutex_t *)p);
+}
+
+void *dm_sync_rwlock_new(void) {
+    pthread_rwlock_t *rw = (pthread_rwlock_t *)malloc(sizeof(pthread_rwlock_t));
+    if (DM_UNLIKELY(!rw)) abort();
+    if (pthread_rwlock_init(rw, NULL) != 0) {
+        free(rw);
+        abort();
+    }
+    return (void *)rw;
+}
+
+void dm_sync_rwlock_free(void *p) {
+    if (!p) return;
+    pthread_rwlock_t *rw = (pthread_rwlock_t *)p;
+    (void)pthread_rwlock_destroy(rw);
+    free(rw);
+}
+
+void dm_sync_rwlock_read_lock(void *p) {
+    if (!p) return;
+    (void)pthread_rwlock_rdlock((pthread_rwlock_t *)p);
+}
+
+bool dm_sync_rwlock_try_read_lock(void *p) {
+    if (!p) return false;
+    return pthread_rwlock_tryrdlock((pthread_rwlock_t *)p) == 0;
+}
+
+void dm_sync_rwlock_write_lock(void *p) {
+    if (!p) return;
+    (void)pthread_rwlock_wrlock((pthread_rwlock_t *)p);
+}
+
+bool dm_sync_rwlock_try_write_lock(void *p) {
+    if (!p) return false;
+    return pthread_rwlock_trywrlock((pthread_rwlock_t *)p) == 0;
+}
+
+void dm_sync_rwlock_unlock(void *p) {
+    if (!p) return;
+    (void)pthread_rwlock_unlock((pthread_rwlock_t *)p);
+}
+
+void *dm_sync_cond_new(void) {
+    pthread_cond_t *cv = (pthread_cond_t *)malloc(sizeof(pthread_cond_t));
+    if (DM_UNLIKELY(!cv)) abort();
+    if (pthread_cond_init(cv, NULL) != 0) {
+        free(cv);
+        abort();
+    }
+    return (void *)cv;
+}
+
+void dm_sync_cond_free(void *p) {
+    if (!p) return;
+    pthread_cond_t *cv = (pthread_cond_t *)p;
+    (void)pthread_cond_destroy(cv);
+    free(cv);
+}
+
+void dm_sync_cond_wait(void *cv, void *mu) {
+    if (!cv || !mu) return;
+    (void)pthread_cond_wait((pthread_cond_t *)cv, (pthread_mutex_t *)mu);
+}
+
+bool dm_sync_cond_wait_timeout_ms(void *cv, void *mu, int64_t timeout_ms) {
+    if (!cv || !mu) return false;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return false;
+    if (timeout_ms < 0) timeout_ms = 0;
+    int64_t add_sec = timeout_ms / 1000LL;
+    int64_t add_nsec = (timeout_ms % 1000LL) * 1000000LL;
+    ts.tv_sec += (time_t)add_sec;
+    ts.tv_nsec += (long)add_nsec;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    int rc = pthread_cond_timedwait((pthread_cond_t *)cv, (pthread_mutex_t *)mu, &ts);
+    return rc != ETIMEDOUT;
+}
+
+void dm_sync_cond_notify_one(void *cv) {
+    if (!cv) return;
+    (void)pthread_cond_signal((pthread_cond_t *)cv);
+}
+
+void dm_sync_cond_notify_all(void *cv) {
+    if (!cv) return;
+    (void)pthread_cond_broadcast((pthread_cond_t *)cv);
+}
+
+#else
+
+typedef struct {
+    bool locked;
+} DmStubMutex;
+
+typedef struct {
+    int32_t state; /* 0 = unlocked, >0 = readers, -1 = writer */
+} DmStubRwLock;
+
+typedef struct {
+    uint8_t dummy;
+} DmStubCond;
+
+void *dm_sync_mutex_new(void) {
+    DmStubMutex *m = (DmStubMutex *)calloc(1, sizeof(DmStubMutex));
+    if (DM_UNLIKELY(!m)) abort();
+    return (void *)m;
+}
+
+void dm_sync_mutex_free(void *p) { free(p); }
+
+void dm_sync_mutex_lock(void *p) {
+    if (!p) return;
+    ((DmStubMutex *)p)->locked = true;
+}
+
+bool dm_sync_mutex_try_lock(void *p) {
+    if (!p) return false;
+    DmStubMutex *m = (DmStubMutex *)p;
+    if (m->locked) return false;
+    m->locked = true;
+    return true;
+}
+
+void dm_sync_mutex_unlock(void *p) {
+    if (!p) return;
+    ((DmStubMutex *)p)->locked = false;
+}
+
+void *dm_sync_rwlock_new(void) {
+    DmStubRwLock *rw = (DmStubRwLock *)calloc(1, sizeof(DmStubRwLock));
+    if (DM_UNLIKELY(!rw)) abort();
+    return (void *)rw;
+}
+
+void dm_sync_rwlock_free(void *p) { free(p); }
+
+void dm_sync_rwlock_read_lock(void *p) {
+    if (!p) return;
+    DmStubRwLock *rw = (DmStubRwLock *)p;
+    if (rw->state >= 0) rw->state++;
+}
+
+bool dm_sync_rwlock_try_read_lock(void *p) {
+    if (!p) return false;
+    DmStubRwLock *rw = (DmStubRwLock *)p;
+    if (rw->state < 0) return false;
+    rw->state++;
+    return true;
+}
+
+void dm_sync_rwlock_write_lock(void *p) {
+    if (!p) return;
+    ((DmStubRwLock *)p)->state = -1;
+}
+
+bool dm_sync_rwlock_try_write_lock(void *p) {
+    if (!p) return false;
+    DmStubRwLock *rw = (DmStubRwLock *)p;
+    if (rw->state != 0) return false;
+    rw->state = -1;
+    return true;
+}
+
+void dm_sync_rwlock_unlock(void *p) {
+    if (!p) return;
+    DmStubRwLock *rw = (DmStubRwLock *)p;
+    if (rw->state > 0) rw->state--;
+    else rw->state = 0;
+}
+
+void *dm_sync_cond_new(void) {
+    DmStubCond *cv = (DmStubCond *)calloc(1, sizeof(DmStubCond));
+    if (DM_UNLIKELY(!cv)) abort();
+    return (void *)cv;
+}
+
+void dm_sync_cond_free(void *p) { free(p); }
+
+void dm_sync_cond_wait(void *cv, void *mu) {
+    (void)cv;
+    (void)mu;
+}
+
+bool dm_sync_cond_wait_timeout_ms(void *cv, void *mu, int64_t timeout_ms) {
+    (void)cv;
+    (void)mu;
+    (void)timeout_ms;
+    return false;
+}
+
+void dm_sync_cond_notify_one(void *cv) { (void)cv; }
+void dm_sync_cond_notify_all(void *cv) { (void)cv; }
+
+#endif
+
+/* ==================== MPMC Channels (Int64 & String) ==================== */
+
+typedef struct {
+#if DM_HAS_PTHREADS
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+#endif
+    int64_t *buf;
+    size_t head;
+    size_t len;
+    size_t alloc_cap;
+    size_t bound; /* 0 = unbounded, >0 = bounded */
+    bool closed;
+} DmChanI64;
+
+static void dm_chan_i64_grow(DmChanI64 *c) {
+    size_t new_cap = c->alloc_cap ? c->alloc_cap * 2u : 16u;
+    int64_t *nb = (int64_t *)malloc(new_cap * sizeof(int64_t));
+    if (DM_UNLIKELY(!nb)) abort();
+    for (size_t i = 0; i < c->len; i++) {
+        nb[i] = c->buf[(c->head + i) % c->alloc_cap];
+    }
+    free(c->buf);
+    c->buf = nb;
+    c->head = 0;
+    c->alloc_cap = new_cap;
+}
+
+void *dm_chan_i64_new(int64_t cap) {
+    DmChanI64 *c = (DmChanI64 *)calloc(1, sizeof(DmChanI64));
+    if (DM_UNLIKELY(!c)) abort();
+    c->bound = cap > 0 ? (size_t)cap : 0u;
+    c->alloc_cap = c->bound > 0 ? c->bound : 16u;
+    c->buf = (int64_t *)malloc(c->alloc_cap * sizeof(int64_t));
+    if (DM_UNLIKELY(!c->buf)) abort();
+#if DM_HAS_PTHREADS
+    if (pthread_mutex_init(&c->mu, NULL) != 0 ||
+        pthread_cond_init(&c->not_empty, NULL) != 0 ||
+        pthread_cond_init(&c->not_full, NULL) != 0) {
+        free(c->buf);
+        free(c);
+        abort();
+    }
+#endif
+    return (void *)c;
+}
+
+void dm_chan_i64_free(void *ch) {
+    if (!ch) return;
+    DmChanI64 *c = (DmChanI64 *)ch;
+#if DM_HAS_PTHREADS
+    (void)pthread_cond_destroy(&c->not_full);
+    (void)pthread_cond_destroy(&c->not_empty);
+    (void)pthread_mutex_destroy(&c->mu);
+#endif
+    free(c->buf);
+    free(c);
+}
+
+int32_t dm_chan_i64_send(void *ch, int64_t val) {
+    if (!ch) return -1;
+    DmChanI64 *c = (DmChanI64 *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+    while (!c->closed && c->bound > 0 && c->len >= c->bound) {
+        pthread_cond_wait(&c->not_full, &c->mu);
+    }
+#else
+    if (!c->closed && c->bound > 0 && c->len >= c->bound) {
+        return 1;
+    }
+#endif
+    if (c->closed) {
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        return -1;
+    }
+    if (c->bound == 0 && c->len == c->alloc_cap) {
+        dm_chan_i64_grow(c);
+    }
+    c->buf[(c->head + c->len) % c->alloc_cap] = val;
+    c->len++;
+#if DM_HAS_PTHREADS
+    pthread_cond_signal(&c->not_empty);
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 0;
+}
+
+int32_t dm_chan_i64_try_send(void *ch, int64_t val) {
+    if (!ch) return -1;
+    DmChanI64 *c = (DmChanI64 *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    if (c->closed) {
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        return -1;
+    }
+    if (c->bound > 0 && c->len >= c->bound) {
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        return 1;
+    }
+    if (c->bound == 0 && c->len == c->alloc_cap) {
+        dm_chan_i64_grow(c);
+    }
+    c->buf[(c->head + c->len) % c->alloc_cap] = val;
+    c->len++;
+#if DM_HAS_PTHREADS
+    pthread_cond_signal(&c->not_empty);
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 0;
+}
+
+int32_t dm_chan_i64_recv(void *ch, int64_t *out_val) {
+    if (!ch) return -1;
+    DmChanI64 *c = (DmChanI64 *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+    while (c->len == 0 && !c->closed) {
+        pthread_cond_wait(&c->not_empty, &c->mu);
+    }
+#endif
+    if (c->len == 0) {
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        return -1;
+    }
+    int64_t v = c->buf[c->head];
+    c->head = (c->head + 1u) % c->alloc_cap;
+    c->len--;
+    if (out_val) *out_val = v;
+#if DM_HAS_PTHREADS
+    if (c->bound > 0) {
+        pthread_cond_signal(&c->not_full);
+    }
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 0;
+}
+
+int32_t dm_chan_i64_try_recv(void *ch, int64_t *out_val) {
+    if (!ch) return -1;
+    DmChanI64 *c = (DmChanI64 *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    if (c->len == 0) {
+        int32_t rc = c->closed ? -1 : 1;
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        return rc;
+    }
+    int64_t v = c->buf[c->head];
+    c->head = (c->head + 1u) % c->alloc_cap;
+    c->len--;
+    if (out_val) *out_val = v;
+#if DM_HAS_PTHREADS
+    if (c->bound > 0) {
+        pthread_cond_signal(&c->not_full);
+    }
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 0;
+}
+
+void dm_chan_i64_close(void *ch) {
+    if (!ch) return;
+    DmChanI64 *c = (DmChanI64 *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    c->closed = true;
+#if DM_HAS_PTHREADS
+    pthread_cond_broadcast(&c->not_empty);
+    pthread_cond_broadcast(&c->not_full);
+    pthread_mutex_unlock(&c->mu);
+#endif
+}
+
+int64_t dm_chan_i64_len(void *ch) {
+    if (!ch) return 0;
+    DmChanI64 *c = (DmChanI64 *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    int64_t n = (int64_t)c->len;
+#if DM_HAS_PTHREADS
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return n;
+}
+
+bool dm_chan_i64_is_closed(void *ch) {
+    if (!ch) return true;
+    DmChanI64 *c = (DmChanI64 *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    bool cl = c->closed;
+#if DM_HAS_PTHREADS
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return cl;
+}
+
+typedef struct {
+#if DM_HAS_PTHREADS
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+#endif
+    DmString *buf;
+    size_t head;
+    size_t len;
+    size_t alloc_cap;
+    size_t bound;
+    bool closed;
+} DmChanStr;
+
+static void dm_chan_str_grow(DmChanStr *c) {
+    size_t new_cap = c->alloc_cap ? c->alloc_cap * 2u : 16u;
+    DmString *nb = (DmString *)malloc(new_cap * sizeof(DmString));
+    if (DM_UNLIKELY(!nb)) abort();
+    for (size_t i = 0; i < c->len; i++) {
+        nb[i] = c->buf[(c->head + i) % c->alloc_cap];
+    }
+    free(c->buf);
+    c->buf = nb;
+    c->head = 0;
+    c->alloc_cap = new_cap;
+}
+
+void *dm_chan_str_new(int64_t cap) {
+    DmChanStr *c = (DmChanStr *)calloc(1, sizeof(DmChanStr));
+    if (DM_UNLIKELY(!c)) abort();
+    c->bound = cap > 0 ? (size_t)cap : 0u;
+    c->alloc_cap = c->bound > 0 ? c->bound : 16u;
+    c->buf = (DmString *)malloc(c->alloc_cap * sizeof(DmString));
+    if (DM_UNLIKELY(!c->buf)) abort();
+#if DM_HAS_PTHREADS
+    if (pthread_mutex_init(&c->mu, NULL) != 0 ||
+        pthread_cond_init(&c->not_empty, NULL) != 0 ||
+        pthread_cond_init(&c->not_full, NULL) != 0) {
+        free(c->buf);
+        free(c);
+        abort();
+    }
+#endif
+    return (void *)c;
+}
+
+void dm_chan_str_free(void *ch) {
+    if (!ch) return;
+    DmChanStr *c = (DmChanStr *)ch;
+    for (size_t i = 0; i < c->len; i++) {
+        dm_string_drop(&c->buf[(c->head + i) % c->alloc_cap]);
+    }
+#if DM_HAS_PTHREADS
+    (void)pthread_cond_destroy(&c->not_full);
+    (void)pthread_cond_destroy(&c->not_empty);
+    (void)pthread_mutex_destroy(&c->mu);
+#endif
+    free(c->buf);
+    free(c);
+}
+
+int32_t dm_chan_str_send(void *ch, const DmStr *s) {
+    if (!ch) return -1;
+    DmChanStr *c = (DmChanStr *)ch;
+    DmString owned = (s && s->len > 0)
+        ? dm_string_from_bytes(s->ptr, s->len)
+        : dm_string_from_static("", 0);
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+    while (!c->closed && c->bound > 0 && c->len >= c->bound) {
+        pthread_cond_wait(&c->not_full, &c->mu);
+    }
+#else
+    if (!c->closed && c->bound > 0 && c->len >= c->bound) {
+        dm_string_drop(&owned);
+        return 1;
+    }
+#endif
+    if (c->closed) {
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        dm_string_drop(&owned);
+        return -1;
+    }
+    if (c->bound == 0 && c->len == c->alloc_cap) {
+        dm_chan_str_grow(c);
+    }
+    c->buf[(c->head + c->len) % c->alloc_cap] = owned;
+    c->len++;
+#if DM_HAS_PTHREADS
+    pthread_cond_signal(&c->not_empty);
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 0;
+}
+
+int32_t dm_chan_str_try_send(void *ch, const DmStr *s) {
+    if (!ch) return -1;
+    DmChanStr *c = (DmChanStr *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    if (c->closed) {
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        return -1;
+    }
+    if (c->bound > 0 && c->len >= c->bound) {
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        return 1;
+    }
+    if (c->bound == 0 && c->len == c->alloc_cap) {
+        dm_chan_str_grow(c);
+    }
+    c->buf[(c->head + c->len) % c->alloc_cap] = (s && s->len > 0)
+        ? dm_string_from_bytes(s->ptr, s->len)
+        : dm_string_from_static("", 0);
+    c->len++;
+#if DM_HAS_PTHREADS
+    pthread_cond_signal(&c->not_empty);
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 0;
+}
+
+int32_t dm_chan_str_recv(void *ch, DmString *out_s) {
+    if (!ch) {
+        if (out_s) *out_s = dm_string_from_static("", 0);
+        return -1;
+    }
+    DmChanStr *c = (DmChanStr *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+    while (c->len == 0 && !c->closed) {
+        pthread_cond_wait(&c->not_empty, &c->mu);
+    }
+#endif
+    if (c->len == 0) {
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        if (out_s) *out_s = dm_string_from_static("", 0);
+        return -1;
+    }
+    DmString v = c->buf[c->head];
+    c->head = (c->head + 1u) % c->alloc_cap;
+    c->len--;
+    if (out_s) *out_s = v;
+    else dm_string_drop(&v);
+#if DM_HAS_PTHREADS
+    if (c->bound > 0) {
+        pthread_cond_signal(&c->not_full);
+    }
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 0;
+}
+
+int32_t dm_chan_str_try_recv(void *ch, DmString *out_s) {
+    if (!ch) {
+        if (out_s) *out_s = dm_string_from_static("", 0);
+        return -1;
+    }
+    DmChanStr *c = (DmChanStr *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    if (c->len == 0) {
+        int32_t rc = c->closed ? -1 : 1;
+#if DM_HAS_PTHREADS
+        pthread_mutex_unlock(&c->mu);
+#endif
+        if (out_s) *out_s = dm_string_from_static("", 0);
+        return rc;
+    }
+    DmString v = c->buf[c->head];
+    c->head = (c->head + 1u) % c->alloc_cap;
+    c->len--;
+    if (out_s) *out_s = v;
+    else dm_string_drop(&v);
+#if DM_HAS_PTHREADS
+    if (c->bound > 0) {
+        pthread_cond_signal(&c->not_full);
+    }
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return 0;
+}
+
+void dm_chan_str_close(void *ch) {
+    if (!ch) return;
+    DmChanStr *c = (DmChanStr *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    c->closed = true;
+#if DM_HAS_PTHREADS
+    pthread_cond_broadcast(&c->not_empty);
+    pthread_cond_broadcast(&c->not_full);
+    pthread_mutex_unlock(&c->mu);
+#endif
+}
+
+int64_t dm_chan_str_len(void *ch) {
+    if (!ch) return 0;
+    DmChanStr *c = (DmChanStr *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    int64_t n = (int64_t)c->len;
+#if DM_HAS_PTHREADS
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return n;
+}
+
+bool dm_chan_str_is_closed(void *ch) {
+    if (!ch) return true;
+    DmChanStr *c = (DmChanStr *)ch;
+#if DM_HAS_PTHREADS
+    pthread_mutex_lock(&c->mu);
+#endif
+    bool cl = c->closed;
+#if DM_HAS_PTHREADS
+    pthread_mutex_unlock(&c->mu);
+#endif
+    return cl;
+}
+
+/* ==================== Thread & Crypto Helpers ==================== */
+
+int64_t dm_rt_par_num_threads(void) {
+    return dm_par_num_threads();
+}
+
+void dm_thread_yield(void) {
+#if DM_HAS_PTHREADS
+    (void)sched_yield();
+#endif
+}
+
+uint64_t dm_thread_current_id(void) {
+#if DM_HAS_PTHREADS
+    pthread_t self = pthread_self();
+    uint64_t id = 0;
+    size_t n = sizeof(self) < sizeof(id) ? sizeof(self) : sizeof(id);
+    memcpy(&id, &self, n);
+    return id;
+#else
+    return 1u;
+#endif
+}
+
+void dm_crypto_zeroize(void *ptr, int64_t len) {
+    if (!ptr || len <= 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (int64_t i = 0; i < len; i++) {
+        p[i] = 0;
+    }
+    atomic_signal_fence(memory_order_seq_cst);
+}

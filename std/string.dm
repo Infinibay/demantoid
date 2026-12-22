@@ -519,3 +519,121 @@ pub def str_indent(text: Str, spaces: Int64) -> String
   end
   buf.freeze
 end
+
+# Elimina la indentación común mínima de todas las líneas no vacías
+pub def str_dedent(text: Str) -> String
+  len = text.size.to_int
+  return "" if len == 0
+
+  # Pass 1: find minimum leading whitespace (' ' or '\t') across non-empty lines
+  min_indent = -1
+  pos = 0
+  while pos < len
+    rest = text.slice(pos, len)
+    nl = rest.index_of('\n')
+    line = if nl < 0 then rest else rest.slice(0, nl) end
+    llen = line.size.to_int
+    j = 0
+    while j < llen && (line.byte_at(j) == 32_u8 || line.byte_at(j) == 9_u8)
+      j += 1
+    end
+    if j < llen
+      if min_indent < 0 || j < min_indent
+        min_indent = j
+      end
+    end
+    if nl >= 0
+      pos = pos + nl + 1
+    else
+      break
+    end
+  end
+
+  return text.to_string if min_indent <= 0
+
+  # Pass 2: strip `min_indent` leading whitespace bytes from each line
+  buf = StringBuf.with_capacity(len.to_u64)
+  pos = 0
+  while pos < len
+    rest = text.slice(pos, len)
+    nl = rest.index_of('\n')
+    line = if nl < 0 then rest else rest.slice(0, nl) end
+    llen = line.size.to_int
+    strip = 0
+    while strip < min_indent && strip < llen && (line.byte_at(strip) == 32_u8 || line.byte_at(strip) == 9_u8)
+      strip += 1
+    end
+    buf << line.slice(strip, llen)
+    if nl >= 0
+      buf.push_byte!(10_u8)
+      pos = pos + nl + 1
+    else
+      break
+    end
+  end
+  buf.freeze
+end
+
+# Convierte a PascalCase ("hello_world-foo bar" -> "HelloWorldFooBar")
+pub def str_pascal_case(text: Str) -> String
+  len = text.size.to_int
+  buf = StringBuf.with_capacity(len.to_u64)
+  i = 0
+  cap_next = true
+  while i < len
+    b = text.byte_at(i)
+    if ascii_alnum?(b)
+      if cap_next
+        buf.push_byte!(ascii_to_upper(b))
+        cap_next = false
+      else
+        buf.push_byte!(ascii_to_lower(b))
+      end
+    else
+      cap_next = true
+    end
+    i += 1
+  end
+  buf.freeze
+end
+
+# Convierte a Title Case ("hello world-from demantoid" -> "Hello World-From Demantoid")
+pub def str_title_case(text: Str) -> String
+  len = text.size.to_int
+  buf = StringBuf.with_capacity(len.to_u64)
+  i = 0
+  cap_next = true
+  while i < len
+    b = text.byte_at(i)
+    if ascii_alpha?(b)
+      if cap_next
+        buf.push_byte!(ascii_to_upper(b))
+        cap_next = false
+      else
+        buf.push_byte!(ascii_to_lower(b))
+      end
+    else
+      buf.push_byte!(b)
+      cap_next = !ascii_digit?(b)
+    end
+    i += 1
+  end
+  buf.freeze
+end
+
+# Cuenta las ocurrencias no solapadas de `sub` en `text`
+pub def str_count_substr(text: Str, sub: Str) -> Int64
+  sub_len = sub.size.to_int
+  len = text.size.to_int
+  return 0 if sub_len == 0 || sub_len > len
+  count = 0
+  pos = 0
+  while pos + sub_len <= len
+    rest = text.slice(pos, len)
+    idx = rest.index_of_str(sub)
+    break if idx < 0
+    count += 1
+    pos = pos + idx + sub_len
+  end
+  count
+end

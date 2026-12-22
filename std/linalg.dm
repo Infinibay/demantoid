@@ -2,6 +2,7 @@
 
 module StdLinalg
 import std.math
+import std.complex
 
 # === Verified Index & Shape Kernels (Lean 4 Proved) ===
 
@@ -471,4 +472,449 @@ pub def mat_det_3x3(m: Matrix) -> Float64
   h = m.data[7]
   k = m.data[8]
   a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g)
+end
+
+# === Advanced Dense Linear Algebra (mat_sub, LU Solve, General Det, Inverse, QR, Cholesky) ===
+
+pub def mat_sub(a: Matrix, b: Matrix) -> Matrix
+  if a.rows != b.rows || a.cols != b.cols || a.rows <= 0 || a.cols <= 0
+    return Matrix.zeros(0, 0)
+  end
+  total = mat_total_elems(a.rows, a.cols)
+  out = Array[Float64].with_capacity(total)
+  i = 0
+  while i < total
+    out.push!(a.data[i] - b.data[i])
+    i += 1
+  end
+  Matrix.new(rows: a.rows, cols: a.cols, data: out)
+end
+
+# Gaussian elimination with partial pivoting solving A * x = b
+pub def mat_lu_solve(a: Matrix, b: Array[Float64]) -> Result[Array[Float64], String]
+  n = a.rows
+  if n <= 0 || a.cols != n
+    return Err("mat_lu_solve requires a non-empty square matrix")
+  end
+  if b.size.to_int != n
+    return Err("mat_lu_solve RHS vector length mismatch")
+  end
+
+  # Copy A and b into working buffers
+  u = Array[Float64].with_capacity((n * n).to_u64)
+  i = 0
+  while i < n * n
+    u.push!(a.data[i])
+    i += 1
+  end
+  rhs = Array[Float64].with_capacity(n.to_u64)
+  i = 0
+  while i < n
+    rhs.push!(b[i])
+    i += 1
+  end
+
+  # Forward elimination with partial pivoting
+  k = 0
+  while k < n
+    piv_row = k
+    piv_abs = Math.abs(u[k * n + k])
+    r = k + 1
+    while r < n
+      cand = Math.abs(u[r * n + k])
+      if cand > piv_abs
+        piv_abs = cand
+        piv_row = r
+      end
+      r += 1
+    end
+    if piv_abs < 0.000000000001
+      return Err("singular matrix in mat_lu_solve")
+    end
+    if piv_row != k
+      c = k
+      while c < n
+        tmp = u[k * n + c]
+        u[k * n + c] = u[piv_row * n + c]
+        u[piv_row * n + c] = tmp
+        c += 1
+      end
+      tb = rhs[k]
+      rhs[k] = rhs[piv_row]
+      rhs[piv_row] = tb
+    end
+
+    piv = u[k * n + k]
+    r = k + 1
+    while r < n
+      factor = u[r * n + k] / piv
+      u[r * n + k] = 0.0
+      c = k + 1
+      while c < n
+        u[r * n + c] = u[r * n + c] - factor * u[k * n + c]
+        c += 1
+      end
+      rhs[r] = rhs[r] - factor * rhs[k]
+      r += 1
+    end
+    k += 1
+  end
+
+  # Back substitution
+  x = vec_zeros(n)
+  i = n - 1
+  while i >= 0
+    s = rhs[i]
+    c = i + 1
+    while c < n
+      s -= u[i * n + c] * x[c]
+      c += 1
+    end
+    x[i] = s / u[i * n + i]
+    i -= 1
+  end
+  Ok(x)
+end
+
+# General NxN determinant via LU elimination with partial pivoting
+pub def mat_det(a: Matrix) -> Float64
+  n = a.rows
+  return 0.0 if n <= 0 || a.cols != n
+  return a.data[0] if n == 1
+  return mat_det_2x2(a) if n == 2
+  return mat_det_3x3(a) if n == 3
+
+  u = Array[Float64].with_capacity((n * n).to_u64)
+  i = 0
+  while i < n * n
+    u.push!(a.data[i])
+    i += 1
+  end
+
+  det = 1.0
+  k = 0
+  while k < n
+    piv_row = k
+    piv_abs = Math.abs(u[k * n + k])
+    r = k + 1
+    while r < n
+      cand = Math.abs(u[r * n + k])
+      if cand > piv_abs
+        piv_abs = cand
+        piv_row = r
+      end
+      r += 1
+    end
+    return 0.0 if piv_abs < 0.000000000000001
+    if piv_row != k
+      det = -det
+      c = k
+      while c < n
+        tmp = u[k * n + c]
+        u[k * n + c] = u[piv_row * n + c]
+        u[piv_row * n + c] = tmp
+        c += 1
+      end
+    end
+    piv = u[k * n + k]
+    det = det * piv
+    r = k + 1
+    while r < n
+      factor = u[r * n + k] / piv
+      c = k + 1
+      while c < n
+        u[r * n + c] = u[r * n + c] - factor * u[k * n + c]
+        c += 1
+      end
+      r += 1
+    end
+    k += 1
+  end
+  det
+end
+
+# General NxN matrix inverse via Gauss-Jordan elimination with partial pivoting
+pub def mat_inverse(a: Matrix) -> Result[Matrix, String]
+  n = a.rows
+  if n <= 0 || a.cols != n
+    return Err("mat_inverse requires a non-empty square matrix")
+  end
+
+  # Augmented matrix [A | I] of shape n x (2*n)
+  cols2 = n * 2
+  aug = vec_zeros(n * cols2)
+  r = 0
+  while r < n
+    c = 0
+    while c < n
+      aug[r * cols2 + c] = a.data[r * n + c]
+      c += 1
+    end
+    aug[r * cols2 + n + r] = 1.0
+    r += 1
+  end
+
+  k = 0
+  while k < n
+    piv_row = k
+    piv_abs = Math.abs(aug[k * cols2 + k])
+    r = k + 1
+    while r < n
+      cand = Math.abs(aug[r * cols2 + k])
+      if cand > piv_abs
+        piv_abs = cand
+        piv_row = r
+      end
+      r += 1
+    end
+    if piv_abs < 0.000000000001
+      return Err("singular matrix in mat_inverse")
+    end
+    if piv_row != k
+      c = 0
+      while c < cols2
+        tmp = aug[k * cols2 + c]
+        aug[k * cols2 + c] = aug[piv_row * cols2 + c]
+        aug[piv_row * cols2 + c] = tmp
+        c += 1
+      end
+    end
+
+    inv_piv = 1.0 / aug[k * cols2 + k]
+    c = 0
+    while c < cols2
+      aug[k * cols2 + c] = aug[k * cols2 + c] * inv_piv
+      c += 1
+    end
+
+    r = 0
+    while r < n
+      if r != k
+        factor = aug[r * cols2 + k]
+        if factor != 0.0
+          c = 0
+          while c < cols2
+            aug[r * cols2 + c] = aug[r * cols2 + c] - factor * aug[k * cols2 + c]
+            c += 1
+          end
+        end
+      end
+      r += 1
+    end
+    k += 1
+  end
+
+  inv_data = Array[Float64].with_capacity((n * n).to_u64)
+  r = 0
+  while r < n
+    c = 0
+    while c < n
+      inv_data.push!(aug[r * cols2 + n + c])
+      c += 1
+    end
+    r += 1
+  end
+  Ok(Matrix.new(rows: n, cols: n, data: inv_data))
+end
+
+pub struct QrDecomp
+  q: Matrix
+  r: Matrix
+end
+
+# Thin QR decomposition (A = Q * R) via Modified Gram-Schmidt for m >= n
+pub def mat_qr_decomp(a: Matrix) -> Result[QrDecomp, String]
+  m = a.rows
+  n = a.cols
+  if m <= 0 || n <= 0 || m < n
+    return Err("mat_qr_decomp requires m >= n > 0")
+  end
+
+  q_data = Array[Float64].with_capacity((m * n).to_u64)
+  i = 0
+  while i < m * n
+    q_data.push!(a.data[i])
+    i += 1
+  end
+  r_data = vec_zeros(n * n)
+
+  k = 0
+  while k < n
+    norm_sq = 0.0
+    row = 0
+    while row < m
+      v = q_data[row * n + k]
+      norm_sq += v * v
+      row += 1
+    end
+    rkk = Math.sqrt(norm_sq)
+    if rkk < 0.000000000001
+      return Err("rank-deficient matrix in mat_qr_decomp")
+    end
+    r_data[k * n + k] = rkk
+    row = 0
+    while row < m
+      q_data[row * n + k] = q_data[row * n + k] / rkk
+      row += 1
+    end
+
+    j = k + 1
+    while j < n
+      dot = 0.0
+      row = 0
+      while row < m
+        dot += q_data[row * n + k] * q_data[row * n + j]
+        row += 1
+      end
+      r_data[k * n + j] = dot
+      row = 0
+      while row < m
+        q_data[row * n + j] = q_data[row * n + j] - dot * q_data[row * n + k]
+        row += 1
+      end
+      j += 1
+    end
+    k += 1
+  end
+
+  Ok(QrDecomp.new(
+      q: Matrix.new(rows: m, cols: n, data: q_data),
+      r: Matrix.new(rows: n, cols: n, data: r_data)
+  ))
+end
+
+# Cholesky decomposition (A = L * L^T) for symmetric positive-definite matrices
+pub def mat_cholesky(a: Matrix) -> Result[Matrix, String]
+  n = a.rows
+  if n <= 0 || a.cols != n
+    return Err("mat_cholesky requires a non-empty square matrix")
+  end
+  l = vec_zeros(n * n)
+  i = 0
+  while i < n
+    j = 0
+    while j <= i
+      s = 0.0
+      k = 0
+      while k < j
+        s += l[i * n + k] * l[j * n + k]
+        k += 1
+      end
+      if i == j
+        diag = a.data[i * n + i] - s
+        if diag <= 0.0
+          return Err("matrix is not positive definite in mat_cholesky")
+        end
+        l[i * n + j] = Math.sqrt(diag)
+      else
+        l[i * n + j] = (a.data[i * n + j] - s) / l[j * n + j]
+      end
+      j += 1
+    end
+    i += 1
+  end
+  Ok(Matrix.new(rows: n, cols: n, data: l))
+end
+
+# === Radix-2 Fast Fourier Transform (FFT / IFFT over Array[Complex]) ===
+
+def linalg_is_pow2_i64?(n: Int64) -> Bool
+  n > 0 && ((n.to_u64 & (n.to_u64 - 1_u64)) == 0_u64)
+end
+
+def linalg_fft_core(xs: Array[Complex], inverse: Bool) -> Array[Complex]
+  n = xs.size.to_int
+  return Array[Complex].new if n == 0
+
+  # Fallback exact O(N^2) DFT for non-power-of-two lengths
+  if !linalg_is_pow2_i64?(n)
+    out = Array[Complex].with_capacity(n.to_u64)
+    sign = if inverse then 1.0 else -1.0 end
+    scale = if inverse then 1.0 / n.to_f64 else 1.0 end
+    k = 0
+    while k < n
+      acc_re = 0.0
+      acc_im = 0.0
+      j = 0
+      while j < n
+        angle = sign * 2.0 * math_pi * (k * j).to_f64 / n.to_f64
+        w = Complex.from_polar(1.0, angle)
+        prod = xs[j].mul(w)
+        acc_re += prod.re
+        acc_im += prod.im
+        j += 1
+      end
+      out.push!(Complex.new(re: acc_re * scale, im: acc_im * scale))
+      k += 1
+    end
+    return out
+  end
+
+  # Copy into working array
+  a = Array[Complex].with_capacity(n.to_u64)
+  i = 0
+  while i < n
+    a.push!(xs[i])
+    i += 1
+  end
+
+  # Bit-reversal permutation
+  j = 0
+  i = 1
+  while i < n
+    bit = n / 2
+    while j >= bit
+      j -= bit
+      bit = bit / 2
+    end
+    j += bit
+    if i < j
+      tmp = a[i]
+      a[i] = a[j]
+      a[j] = tmp
+    end
+    i += 1
+  end
+
+  # Iterative Cooley-Tukey butterflies
+  sign = if inverse then 1.0 else -1.0 end
+  len = 2
+  while len <= n
+    half = len / 2
+    ang = sign * 2.0 * math_pi / len.to_f64
+    wlen = Complex.from_polar(1.0, ang)
+    i = 0
+    while i < n
+      w = Complex.one
+      k = 0
+      while k < half
+        u = a[i + k]
+        v = a[i + k + half].mul(w)
+        a[i + k] = u.add(v)
+        a[i + k + half] = u.sub(v)
+        w = w.mul(wlen)
+        k += 1
+      end
+      i += len
+    end
+    len = len * 2
+  end
+
+  if inverse
+    inv_n = 1.0 / n.to_f64
+    i = 0
+    while i < n
+      a[i] = a[i].scale(inv_n)
+      i += 1
+    end
+  end
+  a
+end
+
+pub def cplx_fft(xs: Array[Complex]) -> Array[Complex]
+  linalg_fft_core(xs, false)
+end
+
+pub def cplx_ifft(xs: Array[Complex]) -> Array[Complex]
+  linalg_fft_core(xs, true)
 end

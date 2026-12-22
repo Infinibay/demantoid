@@ -4,6 +4,15 @@
 
 module StdCsv
 
+# Strips optional UTF-8 BOM (0xEF 0xBB 0xBF) from CSV input (zero-copy!)
+pub def csv_strip_bom(text: Str) -> Str
+  if text.size.to_int >= 3 && text.byte_at(0) == 0xEF_u8 && text.byte_at(1) == 0xBB_u8 && text.byte_at(2) == 0xBF_u8
+    text.slice(3, text.size)
+  else
+    text
+  end
+end
+
 # Scans from `start` to the end of the current RFC 4180 record (index of unquoted '\n' or len)
 # 100% SIMD memchr driven: counts '"' parity via index_of('"') so even quoted single-line rows
 # avoid per-byte scanning completely, while preserving full multiline quoted RFC 4180 support!
@@ -147,11 +156,12 @@ def csv_extract_field_with(line: Str, target_col: Int64, sep_byte: UInt8) -> Str
   ""
 end
 
-# Zero-copy header column index lookup (0 Array / 0 StringBuf allocations on standard headers!)
-def csv_find_header_col(header_line: Str, column_name: Str) -> Int64
+# Zero-copy header column index lookup with configurable delimiter
+def csv_find_header_col_with(header_line: Str, column_name: Str, sep_byte: UInt8) -> Int64
   len = header_line.size.to_int
   i = 0
   col = 0
+  is_comma = sep_byte == 44_u8
 
   while i <= len
     if i < len && header_line.byte_at(i) == 34_u8
@@ -182,32 +192,58 @@ def csv_find_header_col(header_line: Str, column_name: Str) -> Int64
       if i < len && header_line.byte_at(i) == 34_u8
         i += 1
       end
-      comma = header_line.slice(i, len).index_of(',')
-      break if comma < 0
-      i = i + comma + 1
+      if is_comma
+        comma = header_line.slice(i, len).index_of(',')
+        break if comma < 0
+        i = i + comma + 1
+      else
+        while i < len && header_line.byte_at(i) != sep_byte
+          i += 1
+        end
+        break if i >= len
+        i += 1
+      end
       col += 1
     else
-      comma = header_line.slice(i, len).index_of(',')
-      end_p = if comma < 0 then len else i + comma end
-      if header_line.slice(i, end_p).trim == column_name
-        return col
+      if is_comma
+        comma = header_line.slice(i, len).index_of(',')
+        end_p = if comma < 0 then len else i + comma end
+        if header_line.slice(i, end_p).trim == column_name
+          return col
+        end
+        break if comma < 0
+        i = end_p + 1
+      else
+        start_u = i
+        while i < len && header_line.byte_at(i) != sep_byte
+          i += 1
+        end
+        if header_line.slice(start_u, i).trim == column_name
+          return col
+        end
+        break if i >= len
+        i += 1
       end
-      break if comma < 0
-      i = end_p + 1
       col += 1
     end
   end
   -1
 end
 
-# Quote-aware RFC 4180 record splitter (handles embedded newlines inside quoted fields)
+# Zero-copy header column index lookup (comma separator)
+def csv_find_header_col(header_line: Str, column_name: Str) -> Int64
+  csv_find_header_col_with(header_line, column_name, 44_u8)
+end
+
+# Quote-aware RFC 4180 record splitter (handles embedded newlines inside quoted fields + UTF-8 BOM)
 pub def csv_rows(text: Str) -> Array[String]
+  src = csv_strip_bom(text)
   rows = Array[String].new
   pos = 0
-  len = text.size.to_int
+  len = src.size.to_int
   while pos < len
-    row_end = csv_next_row_end(text, pos)
-    line = csv_trim_cr(text.slice(pos, row_end))
+    row_end = csv_next_row_end(src, pos)
+    line = csv_trim_cr(src.slice(pos, row_end))
     if !line.blank?
       rows.push!(line.to_string)
     end
@@ -219,12 +255,13 @@ end
 
 # Zero-copy count of non-blank RFC 4180 rows
 pub def csv_row_count(text: Str) -> Int64
+  src = csv_strip_bom(text)
   count = 0
   pos = 0
-  len = text.size.to_int
+  len = src.size.to_int
   while pos < len
-    row_end = csv_next_row_end(text, pos)
-    line = csv_trim_cr(text.slice(pos, row_end))
+    row_end = csv_next_row_end(src, pos)
+    line = csv_trim_cr(src.slice(pos, row_end))
     if !line.blank?
       count += 1
     end
@@ -302,18 +339,19 @@ pub def csv_parse_row(line: Str) -> Array[String]
   csv_parse_row_with(line, 44_u8)
 end
 
-# Zero-copy row lookup: scans to `row_idx` without allocating intermediate rows
-pub def csv_cell(text: Str, row_idx: Int64, col_idx: Int64) -> String
+# Zero-copy row lookup with custom delimiter byte
+pub def csv_cell_with(text: Str, row_idx: Int64, col_idx: Int64, sep_byte: UInt8) -> String
   return "" if row_idx < 0 || col_idx < 0
+  src = csv_strip_bom(text)
   pos = 0
-  len = text.size.to_int
+  len = src.size.to_int
   cur = 0
   while pos < len
-    row_end = csv_next_row_end(text, pos)
-    line = csv_trim_cr(text.slice(pos, row_end))
+    row_end = csv_next_row_end(src, pos)
+    line = csv_trim_cr(src.slice(pos, row_end))
     if !line.blank?
       if cur == row_idx
-        return csv_extract_field_with(line, col_idx, 44_u8)
+        return csv_extract_field_with(line, col_idx, sep_byte)
       end
       cur += 1
     end
@@ -323,26 +361,32 @@ pub def csv_cell(text: Str, row_idx: Int64, col_idx: Int64) -> String
   ""
 end
 
-# Zero-copy header + data row lookup (0-based `data_row_idx` after header)
-pub def csv_get_by_header(text: Str, data_row_idx: Int64, column_name: Str) -> String
+# Zero-copy row lookup: scans to `row_idx` without allocating intermediate rows
+pub def csv_cell(text: Str, row_idx: Int64, col_idx: Int64) -> String
+  csv_cell_with(text, row_idx, col_idx, 44_u8)
+end
+
+# Zero-copy header + data row lookup with custom delimiter byte (0-based `data_row_idx` after header)
+pub def csv_get_by_header_with(text: Str, data_row_idx: Int64, column_name: Str, sep_byte: UInt8) -> String
   return "" if data_row_idx < 0
+  src = csv_strip_bom(text)
   pos = 0
-  len = text.size.to_int
+  len = src.size.to_int
   target_col = -1
   found_header = false
   cur_data = 0
 
   while pos < len
-    row_end = csv_next_row_end(text, pos)
-    line = csv_trim_cr(text.slice(pos, row_end))
+    row_end = csv_next_row_end(src, pos)
+    line = csv_trim_cr(src.slice(pos, row_end))
     if !line.blank?
       if !found_header
-        target_col = csv_find_header_col(line, column_name)
+        target_col = csv_find_header_col_with(line, column_name, sep_byte)
         return "" if target_col < 0
         found_header = true
       else
         if cur_data == data_row_idx
-          return csv_extract_field_with(line, target_col, 44_u8)
+          return csv_extract_field_with(line, target_col, sep_byte)
         end
         cur_data += 1
       end
@@ -353,15 +397,21 @@ pub def csv_get_by_header(text: Str, data_row_idx: Int64, column_name: Str) -> S
   ""
 end
 
-# Returns trimmed header column names from the first non-blank row
-pub def csv_headers(text: Str) -> Array[String]
+# Zero-copy header + data row lookup (0-based `data_row_idx` after header)
+pub def csv_get_by_header(text: Str, data_row_idx: Int64, column_name: Str) -> String
+  csv_get_by_header_with(text, data_row_idx, column_name, 44_u8)
+end
+
+# Returns trimmed header column names from the first non-blank row using custom delimiter byte
+pub def csv_headers_with(text: Str, sep_byte: UInt8) -> Array[String]
+  src = csv_strip_bom(text)
   pos = 0
-  len = text.size.to_int
+  len = src.size.to_int
   while pos < len
-    row_end = csv_next_row_end(text, pos)
-    line = csv_trim_cr(text.slice(pos, row_end))
+    row_end = csv_next_row_end(src, pos)
+    line = csv_trim_cr(src.slice(pos, row_end))
     if !line.blank?
-      raw = csv_parse_row(line)
+      raw = csv_parse_row_with(line, sep_byte)
       n = raw.size.to_int
       out = Array[String].with_capacity(n)
       i = 0
@@ -377,24 +427,30 @@ pub def csv_headers(text: Str) -> Array[String]
   Array[String].new
 end
 
-# Extracts all data cells in `col_name` as `Array[String]`
-pub def csv_column_str(text: Str, col_name: Str) -> Array[String]
+# Returns trimmed header column names from the first non-blank row
+pub def csv_headers(text: Str) -> Array[String]
+  csv_headers_with(text, 44_u8)
+end
+
+# Extracts all data cells in `col_name` using custom delimiter byte
+pub def csv_column_str_with(text: Str, col_name: Str, sep_byte: UInt8) -> Array[String]
+  src = csv_strip_bom(text)
   out = Array[String].new
   pos = 0
-  len = text.size.to_int
+  len = src.size.to_int
   target_col = -1
   found_header = false
 
   while pos < len
-    row_end = csv_next_row_end(text, pos)
-    line = csv_trim_cr(text.slice(pos, row_end))
+    row_end = csv_next_row_end(src, pos)
+    line = csv_trim_cr(src.slice(pos, row_end))
     if !line.blank?
       if !found_header
-        target_col = csv_find_header_col(line, col_name)
+        target_col = csv_find_header_col_with(line, col_name, sep_byte)
         return out if target_col < 0
         found_header = true
       else
-        out.push!(csv_extract_field_with(line, target_col, 44_u8))
+        out.push!(csv_extract_field_with(line, target_col, sep_byte))
       end
     end
     break if row_end >= len
@@ -403,17 +459,23 @@ pub def csv_column_str(text: Str, col_name: Str) -> Array[String]
   out
 end
 
+# Extracts all data cells in `col_name` as `Array[String]`
+pub def csv_column_str(text: Str, col_name: Str) -> Array[String]
+  csv_column_str_with(text, col_name, 44_u8)
+end
+
 # Extracts all data cells in `col_name` parsed as `Float64`
 pub def csv_column_f64(text: Str, col_name: Str) -> Array[Float64]
+  src = csv_strip_bom(text)
   out = Array[Float64].new
   pos = 0
-  len = text.size.to_int
+  len = src.size.to_int
   target_col = -1
   found_header = false
 
   while pos < len
-    row_end = csv_next_row_end(text, pos)
-    line = csv_trim_cr(text.slice(pos, row_end))
+    row_end = csv_next_row_end(src, pos)
+    line = csv_trim_cr(src.slice(pos, row_end))
     if !line.blank?
       if !found_header
         target_col = csv_find_header_col(line, col_name)
@@ -432,15 +494,16 @@ end
 
 # Extracts all data cells in `col_name` parsed as `Int64`
 pub def csv_column_i64(text: Str, col_name: Str) -> Array[Int64]
+  src = csv_strip_bom(text)
   out = Array[Int64].new
   pos = 0
-  len = text.size.to_int
+  len = src.size.to_int
   target_col = -1
   found_header = false
 
   while pos < len
-    row_end = csv_next_row_end(text, pos)
-    line = csv_trim_cr(text.slice(pos, row_end))
+    row_end = csv_next_row_end(src, pos)
+    line = csv_trim_cr(src.slice(pos, row_end))
     if !line.blank?
       if !found_header
         target_col = csv_find_header_col(line, col_name)

@@ -90,8 +90,22 @@ pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
     let mut verified_fns = 0usize;
     let mut total_fns = 0usize;
 
+    let mut imp_verified = 0usize;
+    let mut imp_total = 0usize;
+    for imp in &checked.imported_programs {
+        let imp_mod = imp.module.as_deref().unwrap_or("<imported>");
+        collect_audit_items(
+            &imp.items,
+            Some(imp_mod),
+            &mut entries,
+            &mut imp_verified,
+            &mut imp_total,
+        );
+    }
+
     collect_audit_items(
         &checked.program.items,
+        None,
         &mut entries,
         &mut verified_fns,
         &mut total_fns,
@@ -109,6 +123,7 @@ pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
 
 fn collect_audit_items(
     items: &[Item],
+    imported_from: Option<&str>,
     entries: &mut Vec<AuditEntry>,
     verified_fns: &mut usize,
     total_fns: &mut usize,
@@ -116,7 +131,7 @@ fn collect_audit_items(
     for item in items {
         match &item.kind {
             ItemKind::Module(m) => {
-                collect_audit_items(&m.items, entries, verified_fns, total_fns);
+                collect_audit_items(&m.items, imported_from, entries, verified_fns, total_fns);
             }
             ItemKind::ExternSpec(es) => {
                 for m in &es.methods {
@@ -128,28 +143,76 @@ fn collect_audit_items(
                         Some(lib) => format!(", link: -l{lib}"),
                         None => String::new(),
                     };
+                    let import_note = match imported_from {
+                        Some(mod_name) => format!(" [imported from `{mod_name}`]"),
+                        None => String::new(),
+                    };
                     entries.push(AuditEntry {
                         kind: "extern_spec".to_string(),
                         name: format!("{}::{}", es.lib_name, m.name),
                         reason: format!(
-                            "external C/FFI contract from `{}`{alias_note}{link_note}",
+                            "external C/FFI contract from `{}`{alias_note}{link_note}{import_note}",
                             es.lib_name
                         ),
                         span: m.span,
                     });
                 }
             }
-            ItemKind::Fn(f) => collect_audit_fn(f, None, entries, verified_fns, total_fns),
+            ItemKind::Fn(f) => {
+                collect_audit_fn(f, None, imported_from, entries, verified_fns, total_fns);
+            }
             ItemKind::Impl(im) => {
                 let target = match &im.target_ty.kind {
                     TypeKind::Named { path, .. } => path.join("::"),
                     other => format!("{other:?}"),
                 };
                 for m in &im.methods {
-                    collect_audit_fn(m, Some(&target), entries, verified_fns, total_fns);
+                    collect_audit_fn(
+                        m,
+                        Some(&target),
+                        imported_from,
+                        entries,
+                        verified_fns,
+                        total_fns,
+                    );
                 }
             }
-            _ => {}
+            ItemKind::Extend(ex) => {
+                let target = match &ex.target_ty.kind {
+                    TypeKind::Named { path, .. } => path.join("::"),
+                    other => format!("{other:?}"),
+                };
+                for m in &ex.methods {
+                    collect_audit_fn(
+                        m,
+                        Some(&target),
+                        imported_from,
+                        entries,
+                        verified_fns,
+                        total_fns,
+                    );
+                }
+            }
+            ItemKind::Trait(tr) => {
+                for m in &tr.methods {
+                    collect_audit_fn(
+                        m,
+                        Some(&tr.name),
+                        imported_from,
+                        entries,
+                        verified_fns,
+                        total_fns,
+                    );
+                }
+            }
+            ItemKind::Const(c) => {
+                let const_name = match imported_from {
+                    Some(mod_name) => format!("{mod_name}::{}", c.name),
+                    None => c.name.clone(),
+                };
+                collect_trusted_expr(&c.value, &const_name, imported_from, entries);
+            }
+            ItemKind::TypeAlias(_) | ItemKind::Struct(_) | ItemKind::Enum(_) => {}
         }
     }
 }
@@ -157,6 +220,7 @@ fn collect_audit_items(
 fn collect_audit_fn(
     f: &FnDecl,
     owner: Option<&str>,
+    imported_from: Option<&str>,
     entries: &mut Vec<AuditEntry>,
     verified_fns: &mut usize,
     total_fns: &mut usize,
@@ -167,102 +231,232 @@ fn collect_audit_fn(
     if f.modifiers.is_total {
         *total_fns += 1;
     }
-    let full_name = match owner {
+    let base_name = match owner {
         Some(o) => format!("{o}.{}", f.name),
         None => f.name.clone(),
     };
+    let full_name = match imported_from {
+        Some(mod_name) => format!("{mod_name}::{base_name}"),
+        None => base_name,
+    };
     if let Some(reason) = &f.modifiers.trusted_reason {
+        let annotated_reason = match imported_from {
+            Some(mod_name) => format!("{reason} [imported from `{mod_name}`]"),
+            None => reason.clone(),
+        };
         entries.push(AuditEntry {
             kind: "trusted_fn".to_string(),
             name: full_name.clone(),
-            reason: reason.clone(),
+            reason: annotated_reason,
             span: f.span,
         });
     }
     if let Some(body) = &f.body {
         match body {
-            FnBody::Expr(e) => collect_trusted_expr(e, &full_name, entries),
+            FnBody::Expr(e) => collect_trusted_expr(e, &full_name, imported_from, entries),
             FnBody::Block(stmts) => {
                 for s in stmts {
-                    collect_trusted_stmt(s, &full_name, entries);
+                    collect_trusted_stmt(s, &full_name, imported_from, entries);
                 }
             }
         }
     }
 }
 
-fn collect_trusted_stmt(stmt: &Stmt, fn_name: &str, entries: &mut Vec<AuditEntry>) {
+fn collect_trusted_stmt(
+    stmt: &Stmt,
+    fn_name: &str,
+    imported_from: Option<&str>,
+    entries: &mut Vec<AuditEntry>,
+) {
     match &stmt.kind {
         StmtKind::Expr(e) | StmtKind::TypedLet { value: e, .. } => {
-            collect_trusted_expr(e, fn_name, entries)
+            collect_trusted_expr(e, fn_name, imported_from, entries);
         }
-        StmtKind::Assign { value, .. } => collect_trusted_expr(value, fn_name, entries),
-        StmtKind::Return { value: Some(e), .. } => collect_trusted_expr(e, fn_name, entries),
-        StmtKind::While { cond, body, .. } => {
-            collect_trusted_expr(cond, fn_name, entries);
+        StmtKind::Assign { target, value, .. } => {
+            if let AssignTarget::Expr(lhs) = target {
+                collect_trusted_expr(lhs, fn_name, imported_from, entries);
+            }
+            collect_trusted_expr(value, fn_name, imported_from, entries);
+        }
+        StmtKind::Return { value, guard } => {
+            if let Some(e) = value {
+                collect_trusted_expr(e, fn_name, imported_from, entries);
+            }
+            if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                collect_trusted_expr(c, fn_name, imported_from, entries);
+            }
+        }
+        StmtKind::Break { guard } | StmtKind::Next { guard } => {
+            if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                collect_trusted_expr(c, fn_name, imported_from, entries);
+            }
+        }
+        StmtKind::While {
+            cond,
+            contracts,
+            body,
+        } => {
+            collect_trusted_expr(cond, fn_name, imported_from, entries);
+            for c in contracts {
+                collect_trusted_expr(&c.expr, fn_name, imported_from, entries);
+            }
             for s in body {
-                collect_trusted_stmt(s, fn_name, entries);
+                collect_trusted_stmt(s, fn_name, imported_from, entries);
             }
         }
         StmtKind::Defer(body) | StmtKind::Proof(body) => {
             for s in body {
-                collect_trusted_stmt(s, fn_name, entries);
+                collect_trusted_stmt(s, fn_name, imported_from, entries);
             }
         }
-        _ => {}
     }
 }
 
-fn collect_trusted_expr(expr: &Expr, fn_name: &str, entries: &mut Vec<AuditEntry>) {
+fn collect_trusted_if_cond(
+    cond: &IfCond,
+    fn_name: &str,
+    imported_from: Option<&str>,
+    entries: &mut Vec<AuditEntry>,
+) {
+    match cond {
+        IfCond::Expr(e) => collect_trusted_expr(e, fn_name, imported_from, entries),
+        IfCond::Binding { value, .. } => {
+            collect_trusted_expr(value, fn_name, imported_from, entries)
+        }
+    }
+}
+
+fn collect_trusted_expr(
+    expr: &Expr,
+    fn_name: &str,
+    imported_from: Option<&str>,
+    entries: &mut Vec<AuditEntry>,
+) {
     match &expr.kind {
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::Nil
+        | ExprKind::StringLit(_)
+        | ExprKind::Symbol(_)
+        | ExprKind::Ident(_)
+        | ExprKind::FieldRef(_) => {}
+        ExprKind::InterpolatedString(parts) => {
+            for p in parts {
+                if let StringPart::Expr(e) = p {
+                    collect_trusted_expr(e, fn_name, imported_from, entries);
+                }
+            }
+        }
+        ExprKind::ArrayLit(elems) | ExprKind::Tuple(elems) => {
+            for e in elems {
+                collect_trusted_expr(e, fn_name, imported_from, entries);
+            }
+        }
         ExprKind::TrustedBlock { reason, body } => {
+            let base_reason = reason
+                .clone()
+                .unwrap_or_else(|| "<unspecified>".to_string());
+            let annotated_reason = match imported_from {
+                Some(mod_name) => format!("{base_reason} [imported from `{mod_name}`]"),
+                None => base_reason,
+            };
             entries.push(AuditEntry {
                 kind: "trusted_block".to_string(),
                 name: fn_name.to_string(),
-                reason: reason.clone().unwrap_or_else(|| "<unspecified>".to_string()),
+                reason: annotated_reason,
                 span: expr.span,
             });
             for s in body {
-                collect_trusted_stmt(s, fn_name, entries);
+                collect_trusted_stmt(s, fn_name, imported_from, entries);
             }
         }
-        ExprKind::Call { callee, args, block, .. } => {
-            collect_trusted_expr(callee, fn_name, entries);
+        ExprKind::Call {
+            callee,
+            args,
+            block,
+            ..
+        } => {
+            collect_trusted_expr(callee, fn_name, imported_from, entries);
             for a in args {
-                collect_trusted_expr(&a.value, fn_name, entries);
+                collect_trusted_expr(&a.value, fn_name, imported_from, entries);
             }
             if let Some(b) = block {
                 for s in &b.body {
-                    collect_trusted_stmt(s, fn_name, entries);
+                    collect_trusted_stmt(s, fn_name, imported_from, entries);
                 }
             }
         }
         ExprKind::Binary { left, right, .. } => {
-            collect_trusted_expr(left, fn_name, entries);
-            collect_trusted_expr(right, fn_name, entries);
+            collect_trusted_expr(left, fn_name, imported_from, entries);
+            collect_trusted_expr(right, fn_name, imported_from, entries);
         }
-        ExprKind::Unary { expr, .. } => collect_trusted_expr(expr, fn_name, entries),
+        ExprKind::Unary { expr, .. } => {
+            collect_trusted_expr(expr, fn_name, imported_from, entries);
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_trusted_expr(s, fn_name, imported_from, entries);
+            }
+            if let Some(e) = end {
+                collect_trusted_expr(e, fn_name, imported_from, entries);
+            }
+        }
+        ExprKind::Path { base, .. } | ExprKind::FieldAccess { base, .. } => {
+            collect_trusted_expr(base, fn_name, imported_from, entries);
+        }
+        ExprKind::Index { base, index } => {
+            collect_trusted_expr(base, fn_name, imported_from, entries);
+            collect_trusted_expr(index, fn_name, imported_from, entries);
+        }
         ExprKind::If {
+            cond,
             then_branch,
             elsifs,
             else_branch,
-            ..
         } => {
+            collect_trusted_if_cond(cond, fn_name, imported_from, entries);
             for s in then_branch {
-                collect_trusted_stmt(s, fn_name, entries);
+                collect_trusted_stmt(s, fn_name, imported_from, entries);
             }
-            for (_, b) in elsifs {
+            for (c, b) in elsifs {
+                collect_trusted_if_cond(c, fn_name, imported_from, entries);
                 for s in b {
-                    collect_trusted_stmt(s, fn_name, entries);
+                    collect_trusted_stmt(s, fn_name, imported_from, entries);
                 }
             }
             if let Some(eb) = else_branch {
                 for s in eb {
-                    collect_trusted_stmt(s, fn_name, entries);
+                    collect_trusted_stmt(s, fn_name, imported_from, entries);
                 }
             }
         }
-        _ => {}
+        ExprKind::Match { scrutinee, arms } => {
+            collect_trusted_expr(scrutinee, fn_name, imported_from, entries);
+            for arm in arms {
+                for s in &arm.body {
+                    collect_trusted_stmt(s, fn_name, imported_from, entries);
+                }
+            }
+        }
+        ExprKind::OrControl { expr, fallback } => {
+            collect_trusted_expr(expr, fn_name, imported_from, entries);
+            match fallback {
+                OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
+                    collect_trusted_expr(e, fn_name, imported_from, entries);
+                }
+                OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
+            }
+        }
+        ExprKind::Lambda { body, .. } => {
+            collect_trusted_expr(body, fn_name, imported_from, entries);
+        }
+        ExprKind::Forall { domain, body, .. } => {
+            collect_trusted_expr(domain, fn_name, imported_from, entries);
+            collect_trusted_expr(body, fn_name, imported_from, entries);
+        }
     }
 }
 
@@ -1262,5 +1456,121 @@ end
         assert!(report.entries[0].reason.contains("-lsqlite3"));
         assert_eq!(report.entries[1].name, "sqlite3::close!");
         assert!(report.entries[1].reason.contains("sqlite3_close"));
+    }
+
+    #[test]
+    fn audit_is_transitive_across_imported_modules() {
+        let imp_src = r#"
+module StdSys
+
+extern_spec("libc")
+  def sys_getpid -> Int32 as "getpid"
+end
+
+trusted(reason: "raw syscall wrapper") def raw_pid -> Int32
+  libc.sys_getpid
+end
+
+pub def safe_pid -> Int32
+  trusted(reason: "delegates to libc getpid") do
+    libc.sys_getpid
+  end
+end
+"#;
+        let main_src = r#"
+module App
+
+verified total def inc(x: Int64) -> res: Int64
+  requires x < Int64::MAX
+  ensures  res == x + 1
+  x + 1
+end
+
+def main -> Int32
+  safe_pid
+end
+"#;
+        let imp_checked = check_str(imp_src).expect("imp typecheck ok");
+        let main_only = check_str(main_src).expect("main typecheck ok");
+        let main_only_hash = audit_program(&main_only).specs_hash;
+
+        let combined = demantoid_typeck::check_with_imports(
+            main_only.program,
+            vec![imp_checked.program],
+        )
+        .expect("combined typecheck ok");
+
+        let report = audit_program(&combined);
+        // specs_hash hashes `&checked.program` only (stable lock semantics)
+        assert_eq!(report.specs_hash, main_only_hash);
+        // verified/total counts are for the main module
+        assert_eq!(report.verified_fns, 1);
+        assert_eq!(report.total_fns, 1);
+        // TCB entries are transitive: extern_spec + trusted_fn + trusted_block from StdSys
+        assert_eq!(report.entries.len(), 3);
+        assert!(report.entries.iter().any(|e| e.kind == "extern_spec"
+            && e.name == "libc::sys_getpid"
+            && e.reason.contains("StdSys")));
+        assert!(report.entries.iter().any(|e| e.kind == "trusted_fn"
+            && e.name == "StdSys::raw_pid"
+            && e.reason.contains("raw syscall wrapper")));
+        assert!(report.entries.iter().any(|e| e.kind == "trusted_block"
+            && e.name == "StdSys::safe_pid"
+            && e.reason.contains("delegates to libc getpid")));
+    }
+
+    #[test]
+    fn audit_detects_trusted_blocks_in_match_or_defer_block_and_elsif() {
+        let src = r#"
+module HiddenTrusted
+
+def with_cb(f: Int64) -> Int64 = f
+
+def sneaky(opt: Int64?, flag: Int64) -> Int64
+  defer do
+    trusted(reason: "hidden in defer") do
+      0
+    end
+  end
+
+  val = opt or trusted(reason: "hidden in or fallback") do
+    1
+  end
+
+  picked = match flag
+  when 0
+    trusted(reason: "hidden in match arm") do
+      2
+    end
+  when _
+    0
+  end
+
+  branch = if flag == 1
+    10
+  elsif flag == 2
+    trusted(reason: "hidden in elsif") do
+      3
+    end
+  else
+    0
+  end
+
+  with_cb(val) do |x|
+    trusted(reason: "hidden in call block") do
+      x + picked + branch
+    end
+  end
+end
+"#;
+        let checked = check_str(src).expect("typecheck ok");
+        let report = audit_program(&checked);
+        let reasons: Vec<&str> = report.entries.iter().map(|e| e.reason.as_str()).collect();
+        assert_eq!(report.entries.len(), 5, "all 5 trusted blocks must be audited: {reasons:?}");
+        assert!(reasons.contains(&"hidden in defer"));
+        assert!(reasons.contains(&"hidden in or fallback"));
+        assert!(reasons.contains(&"hidden in match arm"));
+        assert!(reasons.contains(&"hidden in elsif"));
+        assert!(reasons.contains(&"hidden in call block"));
     }
 }

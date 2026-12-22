@@ -2,7 +2,7 @@
 # 100% `no_alloc`: zero heap allocations, 2nd-class `view struct ByteReader` (0 <'a>).
 
 module StdEndian
-  no_alloc
+no_alloc
 
 # Verified byte-packing & unpacking arithmetic (Lean 4)
 pub verified total def endian_pack_be_u16(b0: UInt64, b1: UInt64) -> res: UInt64
@@ -103,6 +103,27 @@ pub def endian_read_le_u64(b: Bytes, off: Size) -> UInt64
   (hi << 32_u64) | lo
 end
 
+# Signed little-endian & big-endian integer readers (two's complement)
+pub def endian_read_le_i32(b: Bytes, off: Size) -> Int32
+  u = endian_read_le_u32(b, off)
+  res: Int32 = u.to_i64
+  res
+end
+
+pub def endian_read_be_i32(b: Bytes, off: Size) -> Int32
+  u = endian_read_be_u32(b, off)
+  res: Int32 = u.to_i64
+  res
+end
+
+pub def endian_read_le_i64(b: Bytes, off: Size) -> Int64
+  endian_read_le_u64(b, off).to_i64
+end
+
+pub def endian_read_be_i64(b: Bytes, off: Size) -> Int64
+  endian_read_be_u64(b, off).to_i64
+end
+
 # Zero-copy binary protocol cursor (2nd-class `view struct`: 0 heap, 0 lifetimes)
 pub view struct ByteReader
   data: Bytes
@@ -119,6 +140,17 @@ impl ByteReader
   end
 
   pub def eof? -> Bool = @pos >= @data.size
+
+  pub def peek_u8 -> UInt8
+    return 0_u8 if @pos >= @data.size
+    @data.byte_at(@pos)
+  end
+
+  pub def seek!(new_pos: Size) -> Bool
+    return false if new_pos > @data.size
+    @pos = new_pos
+    true
+  end
 
   pub def skip!(n: Size) -> Bool
     return false if n > remaining
@@ -175,6 +207,26 @@ impl ByteReader
     v
   end
 
+  pub def read_le_i32! -> Int32
+    u = read_le_u32!
+    res: Int32 = u.to_i64
+    res
+  end
+
+  pub def read_be_i32! -> Int32
+    u = read_be_u32!
+    res: Int32 = u.to_i64
+    res
+  end
+
+  pub def read_le_i64! -> Int64
+    read_le_u64!.to_i64
+  end
+
+  pub def read_be_i64! -> Int64
+    read_be_u64!.to_i64
+  end
+
   pub def read_bytes!(n: Size) -> Bytes
     rem = remaining
     take_n = if n > rem then rem else n end
@@ -182,4 +234,24 @@ impl ByteReader
     @pos += take_n
     @data[start..start + take_n]
   end
+
+  pub def read_varint! -> UInt64
+    result: UInt64 = 0_u64
+    shift: UInt64 = 0_u64
+    step = 0
+    while step < 10 && @pos < @data.size
+      byte = @data.byte_at(@pos).to_u64
+      @pos += 1_u64
+      result = result | ((byte & 127_u64) << shift)
+      return result if (byte & 128_u64) == 0_u64
+      shift += 7_u64
+      step += 1
+    end
+    result
+  end
+end
+
+# Unsigned LEB128 varint reader advancing a `ByteReader` cursor (zero-heap)
+pub def endian_varint_read!(mut rd: ByteReader) -> UInt64
+  rd.read_varint!
 end

@@ -1,6 +1,31 @@
 # Demantoid Standard Library — IO & Files (Ruby-style clean API)
+# Backwards-compatible v0.1/v0.2 API + v1.0 upgrades (`stdin_read_line`, `stdin_read_all`,
+# `eprint_str`, `stdout_flush!`, `stderr_flush!`, `read_bytes`, `write_bytes`).
 
 module StdIo
+
+extern_spec("dm_rt")
+  def io_rt_stdin_read_line(mut out: String) -> Int32 as "dm_rt_stdin_read_line"
+  def io_rt_stdin_read_all(mut out: String) as "dm_rt_stdin_read_all"
+  def io_rt_eprint_str(s: Str) as "dm_rt_eprint_str"
+  def io_rt_stdout_flush as "dm_rt_stdout_flush"
+  def io_rt_stderr_flush as "dm_rt_stderr_flush"
+  def io_rt_read_bytes(mut out_u8: Array[UInt8], path: Str) -> Int32 as "dm_fs_read_bytes"
+  def io_rt_write_bytes(path: Str, bytes: Bytes) -> Int32 as "dm_fs_write_bytes"
+  def io_rt_strerror(mut out: String, err: Int32) as "dm_sys_strerror"
+end
+
+def io_strerror(code: Int32) -> String
+  msg = ""
+  trusted(reason: "dm_sys_strerror initializes out String with thread-safe strerror_r text") do
+    dm_rt.io_rt_strerror(mut msg, code)
+  end
+  msg
+end
+
+# ---------------------------------------------------------------------------
+# 1. Existing v0.1/v0.2 File & Console API (100% Backwards-Compatible)
+# ---------------------------------------------------------------------------
 
 pub def read_text(path: Str) -> String
   File.read(path)
@@ -92,4 +117,76 @@ pub def print_divider(width: Int64)
     print chunk.slice(0, rem)
   end
   puts ""
+end
+
+# ---------------------------------------------------------------------------
+# 2. v1.0 Stdin, Stderr, Flush & One-Shot Binary File I/O
+# ---------------------------------------------------------------------------
+
+# Reads one line from stdin (stripping trailing `\n` / `\r\n`), returning `None` on EOF.
+pub def stdin_read_line -> Option[String]
+  line = ""
+  rc = trusted(reason: "dm_rt_stdin_read_line reads safely from libc stdin into owned String out-param") do
+    dm_rt.io_rt_stdin_read_line(mut line)
+  end
+  if rc < 0_i32
+    None
+  else
+    Some(line)
+  end
+end
+
+# Reads all remaining bytes from stdin until EOF into a String.
+pub def stdin_read_all -> String
+  out = ""
+  trusted(reason: "dm_rt_stdin_read_all drains libc stdin safely into owned String out-param") do
+    dm_rt.io_rt_stdin_read_all(mut out)
+  end
+  out
+end
+
+# Writes a string directly to stderr without a trailing newline.
+pub def eprint_str(s: Str)
+  trusted(reason: "dm_rt_eprint_str writes s.len bytes from valid DmStr view to libc stderr") do
+    dm_rt.io_rt_eprint_str(s)
+  end
+end
+
+# Flushes stdout immediately.
+pub def stdout_flush!
+  trusted(reason: "dm_rt_stdout_flush calls libc fflush(stdout)") do
+    dm_rt.io_rt_stdout_flush
+  end
+end
+
+# Flushes stderr immediately.
+pub def stderr_flush!
+  trusted(reason: "dm_rt_stderr_flush calls libc fflush(stderr)") do
+    dm_rt.io_rt_stderr_flush
+  end
+end
+
+# Reads the entire contents of a file as raw bytes (supports binary data and non-seekable streams).
+pub def read_bytes(path: Str) -> Result[Array[UInt8], String]
+  out = Array[UInt8].new
+  rc = trusted(reason: "dm_fs_read_bytes opens path and populates owned Array[UInt8] with exact byte count") do
+    dm_rt.io_rt_read_bytes(mut out, path)
+  end
+  if rc < 0_i32
+    Err(io_strerror(rc))
+  else
+    Ok(out)
+  end
+end
+
+# Writes raw bytes atomically-open/truncate to `path`, returning `Ok(true)` or `Err(message)`.
+pub def write_bytes(path: Str, data: Bytes) -> Result[Bool, String]
+  rc = trusted(reason: "dm_fs_write_bytes opens path and writes data.len bytes from valid Bytes slice") do
+    dm_rt.io_rt_write_bytes(path, data)
+  end
+  if rc < 0_i32
+    Err(io_strerror(rc))
+  else
+    Ok(true)
+  end
 end

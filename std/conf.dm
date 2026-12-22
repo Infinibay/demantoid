@@ -14,7 +14,10 @@ def conf_strip_comment(line: Str) -> Str
   i = 0
   while i < len
     b = line.byte_at(i)
-    if b == 34_u8 && !in_sq
+    if b == 92_u8 && in_dq && i + 1 < len
+      i += 2
+      next
+    elsif b == 34_u8 && !in_sq
       in_dq = !in_dq
     elsif b == 39_u8 && !in_dq
       in_sq = !in_sq
@@ -24,6 +27,37 @@ def conf_strip_comment(line: Str) -> Str
     i += 1
   end
   line.trim
+end
+
+pub def conf_unescape(val: Str) -> String
+  return val.to_string if val.index_of('\\') < 0
+  len = val.size.to_int
+  buf = StringBuf.with_capacity(len.to_size)
+  i = 0
+  while i < len
+    b = val.byte_at(i)
+    if b == 92_u8 && i + 1 < len
+      nxt = val.byte_at(i + 1)
+      if nxt == 34_u8
+        buf.push_byte!(34_u8)
+      elsif nxt == 92_u8
+        buf.push_byte!(92_u8)
+      elsif nxt == 110_u8
+        buf.push_byte!(10_u8)
+      elsif nxt == 114_u8
+        buf.push_byte!(13_u8)
+      elsif nxt == 116_u8
+        buf.push_byte!(9_u8)
+      else
+        buf.push_byte!(nxt)
+      end
+      i += 2
+    else
+      buf.push_byte!(b)
+      i += 1
+    end
+  end
+  buf.freeze
 end
 
 def conf_unquote(val: Str) -> Str
@@ -128,8 +162,47 @@ pub def conf_get_or(text: Str, section: Str, key: Str, fallback: Str) -> Str
   if !conf_has?(text, section, key)
     return fallback
   end
-  v = conf_get(text, section, key)
-  if v.empty? then fallback else v end
+  conf_get(text, section, key)
+end
+
+# Obtiene un valor descomillado y con escapes `\"`, `\\`, `\n`, `\r`, `\t` resueltos
+pub def conf_get_unescaped(text: Str, section: Str, key: Str) -> String
+  raw = conf_get(text, section, key)
+  conf_unescape(raw)
+end
+
+def conf_interpolate_depth(text: Str, section: Str, val: Str, depth: Int64) -> String
+  return val.to_string if depth > 8 || val.index_of_str("${") < 0
+  len = val.size.to_int
+  buf = StringBuf.with_capacity((len + 16).to_size)
+  i = 0
+  while i < len
+    if val.byte_at(i) == 36_u8 && i + 1 < len && val.byte_at(i + 1) == 123_u8
+      close = val.slice(i + 2, len).index_of('}')
+      if close > 0
+        var_name = val.slice(i + 2, i + 2 + close).trim
+        resolved = if conf_has?(text, section, var_name)
+          conf_get_unescaped(text, section, var_name)
+        elsif !section.empty? && conf_has?(text, "", var_name)
+          conf_get_unescaped(text, "", var_name)
+        else
+          ""
+        end
+        buf << conf_interpolate_depth(text, section, resolved, depth + 1)
+        i = i + 2 + close + 1
+        next
+      end
+    end
+    buf.push_byte!(val.byte_at(i))
+    i += 1
+  end
+  buf.freeze
+end
+
+# Resuelve escapes `\"` y referencias `${VAR}` (primero en `section`, luego en raíz `""`)
+pub def conf_get_interpolated(text: Str, section: Str, key: Str) -> String
+  unesc = conf_get_unescaped(text, section, key)
+  conf_interpolate_depth(text, section, unesc, 0)
 end
 
 pub def conf_get_i64(text: Str, section: Str, key: Str, fallback: Int64) -> Int64

@@ -313,3 +313,143 @@ pub def join_f64(items: Array[Float64], sep: Str, prec: Int64) -> String
   end
   buf.freeze
 end
+
+# === v1.0 Array Ergonomics (Option, Zip, Chunk, Partition, Rotate, O(N) Uniq) ===
+
+pub def array_min_i64_opt(items: Array[Int64]) -> Option[Int64]
+  return None if items.empty?
+  Some(array_min_i64(items))
+end
+
+pub def array_max_i64_opt(items: Array[Int64]) -> Option[Int64]
+  return None if items.empty?
+  Some(array_max_i64(items))
+end
+
+pub def array_zip_i64(a: Array[Int64], b: Array[Int64]) -> Array[(Int64, Int64)]
+  na = a.size.to_int
+  nb = b.size.to_int
+  n = if na < nb then na else nb end
+  out = Array[(Int64, Int64)].with_capacity(n.to_u64)
+  i = 0
+  while i < n
+    out.push!((a[i], b[i]))
+    i += 1
+  end
+  out
+end
+
+pub def array_chunk_i64(items: Array[Int64], chunk_size: Int64) -> Array[Array[Int64]]
+  out = Array[Array[Int64]].new
+  n = items.size.to_int
+  return out if n == 0 || chunk_size <= 0
+  i = 0
+  while i < n
+    stop = i + chunk_size
+    if stop > n
+      stop = n
+    end
+    chunk = Array[Int64].with_capacity((stop - i).to_u64)
+    j = i
+    while j < stop
+      chunk.push!(items[j])
+      j += 1
+    end
+    out.push!(take chunk)
+    i = stop
+  end
+  out
+end
+
+# Partitions `items` into `(less_than_pivot, greater_or_equal_pivot)` preserving relative order
+pub def array_partition_i64(items: Array[Int64], pivot: Int64) -> (Array[Int64], Array[Int64])
+  n = items.size.to_int
+  left = Array[Int64].new
+  right = Array[Int64].new
+  i = 0
+  while i < n
+    v = items[i]
+    if v < pivot
+      left.push!(v)
+    else
+      right.push!(v)
+    end
+    i += 1
+  end
+  (take left, take right)
+end
+
+def array_reverse_subrange_i64!(mut items: Array[Int64], lo: Int64, hi: Int64)
+  l = lo
+  r = hi
+  while l < r
+    tmp = items[l]
+    items[l] = items[r]
+    items[r] = tmp
+    l += 1
+    r -= 1
+  end
+end
+
+# In-place O(N) left-rotation by `k` (negative `k` rotates right; Ruby Array#rotate semantics)
+pub def array_rotate_i64!(mut items: Array[Int64], k: Int64)
+  n = items.size.to_int
+  return if n <= 1
+  shift = k % n
+  if shift < 0
+    shift += n
+  end
+  return if shift == 0
+  array_reverse_subrange_i64!(mut items, 0, shift - 1)
+  array_reverse_subrange_i64!(mut items, shift, n - 1)
+  array_reverse_subrange_i64!(mut items, 0, n - 1)
+end
+
+def array_hash_i64(v: Int64) -> UInt64
+  x = v.to_u64 + 0x9e3779b97f4a7c15_u64
+  x = (x ^ (x >> 30_u64)) * 0xbf58476d1ce4e5b9_u64
+  x = (x ^ (x >> 27_u64)) * 0x94d049bb133111eb_u64
+  x ^ (x >> 31_u64)
+end
+
+# O(N) order-preserving deduplication via open-addressing hash table
+pub def array_uniq_fast_i64(items: Array[Int64]) -> Array[Int64]
+  n = items.size.to_int
+  return Array[Int64].new if n == 0
+  cap = 16
+  target = (n * 10) / 7 + 2
+  while cap < target && cap < 1073741824
+    cap = cap * 2
+  end
+  mask = cap - 1
+  ht_keys = Array[Int64].with_capacity(cap.to_u64)
+  ht_used = Array[UInt8].with_capacity(cap.to_u64)
+  i = 0
+  while i < cap
+    ht_keys.push!(0)
+    ht_used.push!(0_u8)
+    i += 1
+  end
+
+  out = Array[Int64].with_capacity(n.to_u64)
+  i = 0
+  while i < n
+    v = items[i]
+    slot = (array_hash_i64(v) & mask.to_u64).to_i64
+    seen = false
+    while ht_used[slot] != 0_u8
+      if ht_keys[slot] == v
+        seen = true
+        break
+      end
+      slot = (slot + 1) & mask
+    end
+    if !seen
+      ht_used[slot] = 1_u8
+      ht_keys[slot] = v
+      out.push!(v)
+    end
+    i += 1
+  end
+  out
+end

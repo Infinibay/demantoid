@@ -139,4 +139,47 @@ impl IntRange
       n * (s / 2)
     end
   end
+
+  pub def step_array(step: Int64) -> Array[Int64]
+    out = Array[Int64].new
+    return out if step <= 0 || empty?
+    end_excl = if @inclusive then @hi + 1 else @hi end
+    cur = @lo
+    while cur < end_excl
+      out.push!(cur)
+      break if end_excl - cur <= step
+      cur += step
+    end
+    out
+  end
+
+  pub def reverse_array -> Array[Int64]
+    n = size
+    out = Array[Int64].with_capacity(if n > 0 then n.to_u64 else 0_u64 end)
+    return out if n <= 0
+    last = if @inclusive then @hi else @hi - 1 end
+    i = 0
+    while i < n
+      out.push!(last - i)
+      i += 1
+    end
+    out
+  end
+end
+
+pub def range_intersect(a: IntRange, b: IntRange) -> Option[IntRange]
+  return None if a.empty? || b.empty?
+  a_end = if a.inclusive? then a.hi + 1 else a.hi end
+  b_end = if b.inclusive? then b.hi + 1 else b.hi end
+  lo = if a.lo >= b.lo then a.lo else b.lo end
+  hi = if a_end <= b_end then a_end else b_end end
+  if lo < hi
+    Some(IntRange.exclusive(lo, hi))
+  else
+    None
+  end
+end
+
+pub def range_reverse_array(r: IntRange) -> Array[Int64]
+  r.reverse_array
 end

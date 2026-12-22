@@ -338,3 +338,171 @@ end
 pub def fmt_f64(v: Float64, prec: Int64) -> String
   Math.fmt_f64(v, prec)
 end
+
+# === Extended Float64 Transcendentals & IEEE-754 Utilities ===
+
+pub def atan_f64(x: Float64) -> Float64
+  Math.atan2(x, 1.0)
+end
+
+pub def asin_f64(x: Float64) -> Float64
+  return Math.sqrt(-1.0) if x < -1.0 || x > 1.0
+  Math.atan2(x, Math.sqrt(1.0 - x * x))
+end
+
+pub def acos_f64(x: Float64) -> Float64
+  return Math.sqrt(-1.0) if x < -1.0 || x > 1.0
+  Math.atan2(Math.sqrt(1.0 - x * x), x)
+end
+
+pub def expm1_f64(x: Float64) -> Float64
+  if Math.abs(x) < 0.00001
+    x2 = x * x
+    x3 = x2 * x
+    x4 = x3 * x
+    x5 = x4 * x
+    return x + 0.5 * x2 + x3 / 6.0 + x4 / 24.0 + x5 / 120.0
+  end
+  Math.exp(x) - 1.0
+end
+
+pub def ln1p_f64(x: Float64) -> Float64
+  return Math.ln(1.0 + x) if x <= -1.0
+  if Math.abs(x) < 0.00001
+    x2 = x * x
+    x3 = x2 * x
+    x4 = x3 * x
+    x5 = x4 * x
+    return x - 0.5 * x2 + x3 / 3.0 - 0.25 * x4 + 0.2 * x5
+  end
+  u = 1.0 + x
+  if u == 1.0
+    x
+  else
+    Math.ln(u) * (x / (u - 1.0))
+  end
+end
+
+pub def sinh_f64(x: Float64) -> Float64
+  if Math.abs(x) < 0.0001
+    x3 = x * x * x
+    return x + x3 / 6.0 + (x3 * x * x) / 120.0
+  end
+  0.5 * (Math.exp(x) - Math.exp(-x))
+end
+
+pub def cosh_f64(x: Float64) -> Float64
+  0.5 * (Math.exp(x) + Math.exp(-x))
+end
+
+pub def tanh_f64(x: Float64) -> Float64
+  return 1.0 if x > 20.0
+  return -1.0 if x < -20.0
+  if Math.abs(x) < 0.0001
+    x3 = x * x * x
+    return x - x3 / 3.0 + (2.0 * x3 * x * x) / 15.0
+  end
+  e2m1 = expm1_f64(2.0 * x)
+  e2m1 / (e2m1 + 2.0)
+end
+
+pub def hypot_f64(x: Float64, y: Float64) -> Float64
+  ax = Math.abs(x)
+  ay = Math.abs(y)
+  m = if ax >= ay then ax else ay end
+  return 0.0 if m == 0.0
+  rx = ax / m
+  ry = ay / m
+  m * Math.sqrt(rx * rx + ry * ry)
+end
+
+pub def trunc_f64(x: Float64) -> Float64
+  if x >= 0.0 then Math.floor(x) else Math.ceil(x) end
+end
+
+pub def copysign_f64(mag: Float64, sgn: Float64) -> Float64
+  a = Math.abs(mag)
+  if sgn < 0.0 then -a else a end
+end
+
+pub def fma_f64(a: Float64, b: Float64, c: Float64) -> Float64
+  a * b + c
+end
+
+pub def is_inf?(x: Float64) -> Bool
+  !Math.finite?(x) && !Math.nan?(x)
+end
+
+# === Extended Number Theory ===
+
+def math_mul_mod_u64(a: UInt64, b: UInt64, m: UInt64) -> UInt64
+  if m <= 3037000499_u64
+    return ((a % m) * (b % m)) % m
+  end
+  res: UInt64 = 0_u64
+  x = a % m
+  y = b % m
+  while y > 0_u64
+    if (y & 1_u64) == 1_u64
+      if res >= m - x
+        res = res - (m - x)
+      else
+        res = res + x
+      end
+    end
+    if x >= m - x
+      x = x - (m - x)
+    else
+      x = x + x
+    end
+    y = y >> 1_u64
+  end
+  res
+end
+
+pub def math_mod_pow(base: Int64, exp: Int64, modulus: Int64) -> Int64
+  return 0 if modulus <= 1 || exp < 0
+  m = modulus.to_u64
+  b0 = mod_euclid(base, modulus).to_u64
+  res: UInt64 = 1_u64
+  e = exp.to_u64
+  while e > 0_u64
+    if (e & 1_u64) == 1_u64
+      res = math_mul_mod_u64(res, b0, m)
+    end
+    b0 = math_mul_mod_u64(b0, b0, m)
+    e = e >> 1_u64
+  end
+  res.to_i64
+end
+
+pub struct ExtGcdResult
+  gcd: Int64
+  x: Int64
+  y: Int64
+end
+
+pub def math_ext_gcd(a: Int64, b: Int64) -> ExtGcdResult
+  old_r = a
+  r = b
+  old_s = 1
+  s = 0
+  old_t = 0
+  t = 1
+  while r != 0
+    q = old_r / r
+    nr = old_r - q * r
+    old_r = r
+    r = nr
+    ns = old_s - q * s
+    old_s = s
+    s = ns
+    nt = old_t - q * t
+    old_t = t
+    t = nt
+  end
+  if old_r < 0
+    return ExtGcdResult.new(gcd: -old_r, x: -old_s, y: -old_t)
+  end
+  ExtGcdResult.new(gcd: old_r, x: old_s, y: old_t)
+end

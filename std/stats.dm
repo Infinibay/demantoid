@@ -486,3 +486,165 @@ pub def stat_histogram(xs: Array[Float64], num_buckets: Int64) -> Array[Int64]
   end
   bins
 end
+
+# === Higher Moments, Weighted Mean, Rank Correlation, Normal Distribution & Welch t-Test ===
+
+pub def stat_weighted_mean(xs: Array[Float64], weights: Array[Float64]) -> Float64
+  nx = xs.size.to_int
+  nw = weights.size.to_int
+  n = if nx < nw then nx else nw end
+  return 0.0 if n == 0
+  wsum = 0.0
+  vsum = 0.0
+  i = 0
+  while i < n
+    w = weights[i]
+    vsum += xs[i] * w
+    wsum += w
+    i += 1
+  end
+  return 0.0 if wsum == 0.0
+  vsum / wsum
+end
+
+# Population skewness (third standardized central moment: m3 / s^3)
+pub def stat_skewness(xs: Array[Float64]) -> Float64
+  n = xs.size.to_int
+  return 0.0 if n < 2
+  mu = stat_mean(xs)
+  m2 = 0.0
+  m3 = 0.0
+  i = 0
+  while i < n
+    d = xs[i] - mu
+    d2 = d * d
+    m2 += d2
+    m3 += d2 * d
+    i += 1
+  end
+  nf = n.to_f64
+  v = m2 / nf
+  return 0.0 if v <= 0.0
+  sd = Math.sqrt(v)
+  (m3 / nf) / (sd * sd * sd)
+end
+
+# Population excess kurtosis (m4 / s^4 - 3.0; 0.0 for Normal distribution)
+pub def stat_kurtosis(xs: Array[Float64]) -> Float64
+  n = xs.size.to_int
+  return 0.0 if n < 2
+  mu = stat_mean(xs)
+  m2 = 0.0
+  m4 = 0.0
+  i = 0
+  while i < n
+    d = xs[i] - mu
+    d2 = d * d
+    m2 += d2
+    m4 += d2 * d2
+    i += 1
+  end
+  nf = n.to_f64
+  v = m2 / nf
+  return 0.0 if v <= 0.0
+  (m4 / nf) / (v * v) - 3.0
+end
+
+# Compute fractional average ranks (1-based) with exact tie handling
+def stat_compute_ranks(xs: Array[Float64], n: Int64) -> Array[Float64]
+  ranks = Array[Float64].with_capacity(n.to_u64)
+  i = 0
+  while i < n
+    xi = xs[i]
+    less_cnt = 0
+    eq_cnt = 0
+    j = 0
+    while j < n
+      xj = xs[j]
+      if xj < xi
+        less_cnt += 1
+      elsif xj == xi
+        eq_cnt += 1
+      end
+      j += 1
+    end
+    # Average rank of tied positions (less_cnt + 1) .. (less_cnt + eq_cnt)
+    avg_rank = less_cnt.to_f64 + 0.5 * (eq_cnt + 1).to_f64
+    ranks.push!(avg_rank)
+    i += 1
+  end
+  ranks
+end
+
+# Spearman rank correlation coefficient (handles ties via average ranks)
+pub def stat_spearman_corr(xs: Array[Float64], ys: Array[Float64]) -> Float64
+  nx = xs.size.to_int
+  ny = ys.size.to_int
+  n = if nx < ny then nx else ny end
+  return 0.0 if n < 2
+  rx = stat_compute_ranks(xs, n)
+  ry = stat_compute_ranks(ys, n)
+  stat_pearson_corr(rx, ry)
+end
+
+# Normal (Gaussian) probability density function
+pub def stat_normal_pdf(x: Float64, mean: Float64, stddev: Float64) -> Float64
+  return 0.0 if stddev <= 0.0
+  z = (x - mean) / stddev
+  inv_sqrt_2pi = 0.3989422804014327
+  (inv_sqrt_2pi / stddev) * Math.exp(-0.5 * z * z)
+end
+
+# Abramowitz & Stegun 7.1.26 erf approximation (max error < 1.5e-7)
+def stat_erf_approx(x: Float64) -> Float64
+  sgn = if x < 0.0 then -1.0 else 1.0 end
+  ax = Math.abs(x)
+  t = 1.0 / (1.0 + 0.3275911 * ax)
+  a1 = 0.254829592
+  a2 = -0.284496736
+  a3 = 1.421413741
+  a4 = -1.453152027
+  a5 = 1.061405429
+  poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t
+  y = 1.0 - poly * Math.exp(-ax * ax)
+  sgn * y
+end
+
+# Normal (Gaussian) cumulative distribution function
+pub def stat_normal_cdf(x: Float64, mean: Float64, stddev: Float64) -> Float64
+  return 0.0 if stddev <= 0.0
+  z = (x - mean) / (stddev * 1.4142135623730951)
+  0.5 * (1.0 + stat_erf_approx(z))
+end
+
+pub struct WelchTTest
+  t_stat: Float64
+  df: Float64
+  mean_diff: Float64
+end
+
+# Welch's unequal-variances two-sample t-test
+pub def stat_t_test_welch(xs: Array[Float64], ys: Array[Float64]) -> WelchTTest
+  nx = xs.size.to_int
+  ny = ys.size.to_int
+  if nx < 2 || ny < 2
+    return WelchTTest.new(t_stat: 0.0, df: 0.0, mean_diff: 0.0)
+  end
+  mx = stat_mean(xs)
+  my = stat_mean(ys)
+  vx = stat_sample_variance(xs)
+  vy = stat_sample_variance(ys)
+  nxf = nx.to_f64
+  nyf = ny.to_f64
+  sx = vx / nxf
+  sy = vy / nyf
+  se2 = sx + sy
+  diff = mx - my
+  if se2 <= 0.0
+    return WelchTTest.new(t_stat: 0.0, df: (nx + ny - 2).to_f64, mean_diff: diff)
+  end
+  t_val = diff / Math.sqrt(se2)
+  df_denom = (sx * sx) / (nxf - 1.0) + (sy * sy) / (nyf - 1.0)
+  df_val = if df_denom <= 0.0 then (nx + ny - 2).to_f64 else (se2 * se2) / df_denom end
+  WelchTTest.new(t_stat: t_val, df: df_val, mean_diff: diff)
+end

@@ -381,6 +381,7 @@ struct EnumLayout {
 
 #[derive(Debug, Clone)]
 struct ExternFnMeta {
+    lib_name: String,
     c_name: String,
     params: Vec<(ParamMode, String, CgTy)>,
     ret: CgTy,
@@ -736,8 +737,7 @@ impl LlvmCodegen {
         writeln!(full).unwrap();
 
         let sz = self.opts.target.size_ty();
-        let sb = self.opts.target.string_bytes();
-        writeln!(full, "%DmString = type {{ [{sb} x i8] }}").unwrap();
+        writeln!(full, "%DmString = type {{ [3 x {sz}] }}").unwrap();
         writeln!(full, "%DmStr = type {{ ptr, {sz} }}").unwrap();
         writeln!(full, "%DmStringBuf = type {{ ptr, {sz}, {sz} }}").unwrap();
         writeln!(full, "%DmArray = type {{ ptr, {sz}, {sz}, {sz} }}").unwrap();
@@ -781,8 +781,8 @@ impl LlvmCodegen {
         writeln!(full).unwrap();
 
         // Runtime & extern_spec C FFI declarations
-        self.write_runtime_decls(&mut full);
-        self.write_extern_decls(&mut full);
+        let runtime_decls = self.write_runtime_decls(&mut full);
+        self.write_extern_decls(&mut full, &runtime_decls);
         writeln!(full).unwrap();
 
         full.push_str(&self.globals);
@@ -859,7 +859,7 @@ impl LlvmCodegen {
         writeln!(out, "attributes #11 = {{ cold noreturn nounwind }}").unwrap();
     }
 
-    fn write_runtime_decls(&self, out: &mut String) {
+    fn write_runtime_decls(&self, out: &mut String) -> HashSet<String> {
         let sz = self.opts.target.size_ty();
         let decls = format!(
             r#"declare void @dm_rt_string_from_static(ptr, ptr, {sz}) #4
@@ -908,6 +908,8 @@ declare ptr @dm_array_get_ptr(ptr, {sz}) #10
 declare {sz} @dm_array_len(ptr) #2
 declare void @dm_array_reverse(ptr) #7
 declare void @dm_array_free(ptr) #9
+declare ptr @dm_rt_array_data_ptr(ptr) #2
+declare void @dm_rt_array_resize_u8(ptr, {sz}) #0
 declare void @dm_rt_pool_new(ptr, {sz}) #3
 declare void @dm_rt_pool_insert(ptr, ptr, ptr) #0
 declare i1 @dm_rt_pool_contains(ptr, ptr) #5
@@ -923,6 +925,7 @@ declare void @dm_region_free(ptr) #9
 declare void @dm_rt_puts_str(ptr) #8
 declare void @dm_rt_print_str(ptr) #8
 declare void @dm_rt_eputs_str(ptr) #8
+declare void @dm_rt_eprint_str(ptr) #10
 declare void @dm_puts_i64(i64) #8
 declare void @dm_puts_u64(i64) #8
 declare void @dm_puts_f64(double) #8
@@ -960,6 +963,7 @@ declare i64 @dm_u64_bswap(i64) #1
 declare i32 @dm_u32_bswap(i32) #1
 declare i64 @dm_rt_time_now_ms() #8
 declare i64 @dm_rt_time_monotonic_ns() #8
+declare void @dm_rt_sleep_ns(i64) #0
 declare void @dm_rt_init_args(i32, ptr) #7
 declare i64 @dm_rt_args_count() #5
 declare void @dm_rt_args_get(ptr, i64) #6
@@ -974,6 +978,8 @@ declare ptr @dm_string_as_cstr(ptr) #5
 declare ptr @dm_rt_str_to_cstr(ptr, ptr) #10
 declare ptr @dm_rt_str_as_ptr(ptr) #2
 declare void @dm_rt_ffi_from_cstr(ptr, ptr) #10
+declare void @dm_rt_ffi_bytes_from_ptr(ptr, ptr, {sz}) #3
+declare void @dm_rt_ffi_string_from_ptr(ptr, ptr, {sz}) #10
 declare {sz} @dm_rt_ffi_cstr_len(ptr) #5
 declare ptr @dm_rt_ffi_alloc({sz}) #10
 declare void @dm_rt_ffi_free(ptr) #9
@@ -1001,17 +1007,29 @@ declare double @llvm.ceil.f64(double)
 declare double @llvm.round.f64(double)
 declare void @llvm.assume(i1)"#
         );
+        let mut declared = HashSet::new();
+        for line in decls.lines() {
+            if let Some(at_pos) = line.find('@') {
+                let rest = &line[at_pos + 1..];
+                if let Some(paren_pos) = rest.find('(') {
+                    declared.insert(rest[..paren_pos].to_string());
+                }
+            }
+        }
         out.push_str(&decls);
         writeln!(out).unwrap();
+        declared
     }
 
-    fn write_extern_decls(&self, out: &mut String) {
+    fn write_extern_decls(&self, out: &mut String, already_declared: &HashSet<String>) {
         let mut keys: Vec<_> = self.extern_fns.keys().cloned().collect();
         keys.sort();
         let mut emitted: HashSet<&str> = HashSet::new();
         for key in keys {
             let emeta = &self.extern_fns[&key];
-            if !emitted.insert(emeta.c_name.as_str()) {
+            if already_declared.contains(emeta.c_name.as_str())
+                || !emitted.insert(emeta.c_name.as_str())
+            {
                 continue;
             }
             let use_sret = matches!(emeta.ret, CgTy::Struct(_))
@@ -1252,6 +1270,7 @@ declare void @llvm.assume(i1)"#
                         self.extern_fns.insert(
                             (es.lib_name.clone(), m.name.clone()),
                             ExternFnMeta {
+                                lib_name: es.lib_name.clone(),
                                 c_name,
                                 params,
                                 ret,
@@ -2147,21 +2166,63 @@ declare void @llvm.assume(i1)"#
     }
 
     fn is_droppable(&mut self, ty: &CgTy) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_droppable_inner(ty, &mut visiting)
+    }
+
+    fn is_droppable_inner(&mut self, ty: &CgTy, visiting: &mut HashSet<String>) -> bool {
         match ty {
             CgTy::DmString | CgTy::DmStringBuf | CgTy::DmArray(_) | CgTy::DmPool(_) => true,
             CgTy::Struct(name) => {
-                if self.drop_impls.contains(name) {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                let has_own_drop = if self.drop_impls.contains(name) {
                     let _ = self.ensure_generic_method(name, "drop!");
                     true
                 } else {
                     false
-                }
+                };
+                let has_droppable_field = if let Some(layout) = self.structs.get(name).cloned() {
+                    let mut any = false;
+                    for (_, fty) in &layout.fields {
+                        if self.is_droppable_inner(fty, visiting) {
+                            any = true;
+                        }
+                    }
+                    any
+                } else {
+                    false
+                };
+                visiting.remove(name);
+                has_own_drop || has_droppable_field
             }
+            CgTy::Option(inner) => self.is_droppable_inner(inner, visiting),
+            CgTy::Result(ok, err) => {
+                let d_ok = self.is_droppable_inner(ok, visiting);
+                let d_err = self.is_droppable_inner(err, visiting);
+                d_ok || d_err
+            }
+            CgTy::Tuple(elems) => {
+                let mut any = false;
+                for e in elems {
+                    if self.is_droppable_inner(e, visiting) {
+                        any = true;
+                    }
+                }
+                any
+            }
+            CgTy::FixedArray(elem, n) => *n > 0 && self.is_droppable_inner(elem, visiting),
             _ => false,
         }
     }
 
     fn emit_drop_call(&mut self, ptr: &str, ty: &CgTy) {
+        let mut visiting = HashSet::new();
+        self.emit_drop_call_inner(ptr, ty, &mut visiting);
+    }
+
+    fn emit_drop_call_inner(&mut self, ptr: &str, ty: &CgTy, visiting: &mut HashSet<String>) {
         match ty {
             CgTy::DmString => {
                 writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {ptr})").unwrap();
@@ -2169,20 +2230,191 @@ declare void @llvm.assume(i1)"#
             CgTy::DmStringBuf => {
                 writeln!(self.body_ir, "  call void @dm_strbuf_drop(ptr {ptr})").unwrap();
             }
-            CgTy::DmArray(_) => {
+            CgTy::DmArray(elem) => {
+                if self.is_droppable_inner(elem, visiting) {
+                    let sz = self.opts.target.size_ty();
+                    let (data_ptr, len_val) = self.hoist_array_data_and_len(ptr);
+                    let elem_slot_ll = elem.llvm_slot_name(self.opts.target);
+                    let idx_ptr = self.fresh_tmp();
+                    writeln!(self.entry_allocas, "  {idx_ptr} = alloca {sz}").unwrap();
+                    writeln!(self.body_ir, "  store {sz} 0, ptr {idx_ptr}").unwrap();
+                    let cond_lbl = self.fresh_lbl("arr_drop_c");
+                    let body_lbl = self.fresh_lbl("arr_drop_b");
+                    let done_lbl = self.fresh_lbl("arr_drop_d");
+                    writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                    writeln!(self.body_ir, "{cond_lbl}:").unwrap();
+                    let iv = self.fresh_tmp();
+                    let cmp = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {iv} = load {sz}, ptr {idx_ptr}").unwrap();
+                    writeln!(self.body_ir, "  {cmp} = icmp ult {sz} {iv}, {len_val}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {cmp}, label %{body_lbl}, label %{done_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{body_lbl}:").unwrap();
+                    let egep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {egep} = getelementptr inbounds {elem_slot_ll}, ptr {data_ptr}, {sz} {iv}"
+                    )
+                    .unwrap();
+                    self.emit_drop_call_inner(&egep, elem, visiting);
+                    let next = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {next} = add {sz} {iv}, 1").unwrap();
+                    writeln!(self.body_ir, "  store {sz} {next}, ptr {idx_ptr}").unwrap();
+                    writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                }
                 writeln!(self.body_ir, "  call void @dm_array_free(ptr {ptr})").unwrap();
             }
             CgTy::DmPool(_) => {
                 writeln!(self.body_ir, "  call void @dm_pool_free(ptr {ptr})").unwrap();
             }
             CgTy::Struct(name) => {
-                if let Some(meta) = self
-                    .method_metas
-                    .get(&(name.clone(), "drop!".to_string()))
-                    .cloned()
-                    .or_else(|| self.ensure_generic_method(name, "drop!"))
-                {
-                    writeln!(self.body_ir, "  call void @{}(ptr {ptr})", meta.llvm_name).unwrap();
+                if !visiting.insert(name.clone()) {
+                    return;
+                }
+                if self.drop_impls.contains(name) {
+                    if let Some(meta) = self
+                        .method_metas
+                        .get(&(name.clone(), "drop!".to_string()))
+                        .cloned()
+                        .or_else(|| self.ensure_generic_method(name, "drop!"))
+                    {
+                        writeln!(self.body_ir, "  call void @{}(ptr {ptr})", meta.llvm_name)
+                            .unwrap();
+                    }
+                }
+                if let Some(layout) = self.structs.get(name).cloned() {
+                    for (idx, (_, fty)) in layout.fields.iter().enumerate().rev() {
+                        if self.is_droppable_inner(fty, visiting) {
+                            let fgep = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {fgep} = getelementptr inbounds %struct.{name}, ptr {ptr}, i32 0, i32 {idx}"
+                            )
+                            .unwrap();
+                            self.emit_drop_call_inner(&fgep, fty, visiting);
+                        }
+                    }
+                }
+                visiting.remove(name);
+            }
+            CgTy::Option(inner) => {
+                if self.is_droppable_inner(inner, visiting) {
+                    let opt_ll = ty.llvm_name(self.opts.target);
+                    let tag = self.load_tag_i8(&opt_ll, ptr);
+                    let is_some = self.fresh_tmp();
+                    let some_lbl = self.fresh_lbl("opt_drop_some");
+                    let done_lbl = self.fresh_lbl("opt_drop_done");
+                    writeln!(self.body_ir, "  {is_some} = icmp eq i8 {tag}, 1").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {is_some}, label %{some_lbl}, label %{done_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{some_lbl}:").unwrap();
+                    let gep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep} = getelementptr inbounds {opt_ll}, ptr {ptr}, i32 0, i32 1"
+                    )
+                    .unwrap();
+                    self.emit_drop_call_inner(&gep, inner, visiting);
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                }
+            }
+            CgTy::Result(ok, err) => {
+                let ok_drop = self.is_droppable_inner(ok, visiting);
+                let err_drop = self.is_droppable_inner(err, visiting);
+                if ok_drop || err_drop {
+                    let res_ll = ty.llvm_name(self.opts.target);
+                    let tag = self.load_tag_i8(&res_ll, ptr);
+                    let is_ok = self.fresh_tmp();
+                    let ok_lbl = self.fresh_lbl("res_drop_ok");
+                    let err_lbl = self.fresh_lbl("res_drop_err");
+                    let done_lbl = self.fresh_lbl("res_drop_done");
+                    writeln!(self.body_ir, "  {is_ok} = icmp eq i8 {tag}, 1").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {is_ok}, label %{ok_lbl}, label %{err_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                    if ok_drop {
+                        let gep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {gep} = getelementptr inbounds {res_ll}, ptr {ptr}, i32 0, i32 1"
+                        )
+                        .unwrap();
+                        self.emit_drop_call_inner(&gep, ok, visiting);
+                    }
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{err_lbl}:").unwrap();
+                    if err_drop {
+                        let gep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {gep} = getelementptr inbounds {res_ll}, ptr {ptr}, i32 0, i32 2"
+                        )
+                        .unwrap();
+                        self.emit_drop_call_inner(&gep, err, visiting);
+                    }
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                }
+            }
+            CgTy::Tuple(elems) => {
+                let tup_ll = ty.llvm_name(self.opts.target);
+                for (idx, ety) in elems.iter().enumerate().rev() {
+                    if self.is_droppable_inner(ety, visiting) {
+                        let gep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {gep} = getelementptr inbounds {tup_ll}, ptr {ptr}, i32 0, i32 {idx}"
+                        )
+                        .unwrap();
+                        self.emit_drop_call_inner(&gep, ety, visiting);
+                    }
+                }
+            }
+            CgTy::FixedArray(elem, n) => {
+                if *n > 0 && self.is_droppable_inner(elem, visiting) {
+                    let sz = self.opts.target.size_ty();
+                    let fa_ll = ty.llvm_name(self.opts.target);
+                    let idx_ptr = self.fresh_tmp();
+                    writeln!(self.entry_allocas, "  {idx_ptr} = alloca {sz}").unwrap();
+                    writeln!(self.body_ir, "  store {sz} 0, ptr {idx_ptr}").unwrap();
+                    let cond_lbl = self.fresh_lbl("fa_drop_c");
+                    let body_lbl = self.fresh_lbl("fa_drop_b");
+                    let done_lbl = self.fresh_lbl("fa_drop_d");
+                    writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                    writeln!(self.body_ir, "{cond_lbl}:").unwrap();
+                    let iv = self.fresh_tmp();
+                    let cmp = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {iv} = load {sz}, ptr {idx_ptr}").unwrap();
+                    writeln!(self.body_ir, "  {cmp} = icmp ult {sz} {iv}, {n}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {cmp}, label %{body_lbl}, label %{done_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{body_lbl}:").unwrap();
+                    let egep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {egep} = getelementptr inbounds {fa_ll}, ptr {ptr}, {sz} 0, {sz} {iv}"
+                    )
+                    .unwrap();
+                    self.emit_drop_call_inner(&egep, elem, visiting);
+                    let next = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {next} = add {sz} {iv}, 1").unwrap();
+                    writeln!(self.body_ir, "  store {sz} {next}, ptr {idx_ptr}").unwrap();
+                    writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
                 }
             }
             _ => {}
@@ -2218,6 +2450,14 @@ declare void @llvm.assume(i1)"#
         }
     }
 
+    fn emit_drop_scopes_from(&mut self, fctx: &FnEmitCtx, start_depth: usize) {
+        if start_depth < fctx.drop_scopes.len() {
+            for scope in fctx.drop_scopes[start_depth..].iter().rev() {
+                self.emit_drop_scope_vars(scope);
+            }
+        }
+    }
+
     fn emit_auto_join_all_task_scopes(&mut self, fctx: &FnEmitCtx) {
         for scope in fctx.task_scopes.iter().rev() {
             for slot in scope.iter().rev() {
@@ -2235,8 +2475,32 @@ declare void @llvm.assume(i1)"#
         }
         let flag = self.fresh_tmp();
         writeln!(self.entry_allocas, "  {flag} = alloca i1").unwrap();
+        writeln!(self.entry_allocas, "  store i1 false, ptr {flag}").unwrap();
         writeln!(self.body_ir, "  store i1 true, ptr {flag}").unwrap();
         if let Some(scope) = fctx.drop_scopes.last_mut() {
+            scope.push(DropVar {
+                name: name.to_string(),
+                ptr: slot.ptr.clone(),
+                ty: slot.ty.clone(),
+                flag_ptr: flag,
+            });
+        }
+    }
+
+    fn register_owned_local_in_fn_scope(
+        &mut self,
+        name: &str,
+        slot: &LocalSlot,
+        fctx: &mut FnEmitCtx,
+    ) {
+        if !self.is_droppable(&slot.ty) || slot.ptr.starts_with("%arg_") {
+            return;
+        }
+        let flag = self.fresh_tmp();
+        writeln!(self.entry_allocas, "  {flag} = alloca i1").unwrap();
+        writeln!(self.entry_allocas, "  store i1 false, ptr {flag}").unwrap();
+        writeln!(self.body_ir, "  store i1 true, ptr {flag}").unwrap();
+        if let Some(scope) = fctx.drop_scopes.first_mut() {
             scope.push(DropVar {
                 name: name.to_string(),
                 ptr: slot.ptr.clone(),
@@ -2276,7 +2540,7 @@ declare void @llvm.assume(i1)"#
         match &expr.kind {
             ExprKind::Ident(name) => self.mark_local_moved(name, fctx),
             ExprKind::Unary {
-                op: UnaryOp::Take,
+                op: UnaryOp::Take | UnaryOp::Try,
                 expr: inner,
             } => self.mark_expr_escaped(inner, fctx),
             ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
@@ -2284,11 +2548,81 @@ declare void @llvm.assume(i1)"#
                     self.mark_expr_escaped(e, fctx);
                 }
             }
+            ExprKind::FieldAccess { base, field, .. } => {
+                if matches!(field.as_str(), "unwrap" | "unwrap_err") {
+                    self.mark_expr_escaped(base, fctx);
+                }
+            }
+            ExprKind::OrControl { expr: inner, .. } => {
+                self.mark_expr_escaped(inner, fctx);
+            }
+            ExprKind::Binary {
+                op: BinOp::Coalesce,
+                left,
+                ..
+            } => {
+                self.mark_expr_escaped(left, fctx);
+            }
             ExprKind::Call { callee, args, .. } => {
+                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if matches!(field.as_str(), "unwrap" | "unwrap_err" | "unwrap_or") {
+                        self.mark_expr_escaped(base, fctx);
+                        return;
+                    }
+                    if field == "new" {
+                        let has_named = args.iter().any(|a| a.name.is_some());
+                        if let ExprKind::Ident(bname) = &base.kind {
+                            if !has_named
+                                && self
+                                    .method_metas
+                                    .contains_key(&(bname.clone(), "new".to_string()))
+                            {
+                                return;
+                            }
+                            if let Some(layout) = self.structs.get(bname).cloned() {
+                                for (pos, a) in args.iter().enumerate() {
+                                    let fty = if let Some(ref aname) = a.name {
+                                        layout
+                                            .fields
+                                            .iter()
+                                            .find(|(n, _)| n == aname)
+                                            .map(|(_, t)| t.clone())
+                                    } else {
+                                        layout.fields.get(pos).map(|(_, t)| t.clone())
+                                    };
+                                    if let Some(ft) = fty {
+                                        if self.is_droppable(&ft) {
+                                            self.mark_expr_escaped(&a.value, fctx);
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 let is_wrap = match &callee.kind {
                     ExprKind::Ident(n) => {
+                        if let Some(layout) = self.structs.get(n).cloned() {
+                            for (pos, a) in args.iter().enumerate() {
+                                let fty = if let Some(ref aname) = a.name {
+                                    layout
+                                        .fields
+                                        .iter()
+                                        .find(|(nm, _)| nm == aname)
+                                        .map(|(_, t)| t.clone())
+                                } else {
+                                    layout.fields.get(pos).map(|(_, t)| t.clone())
+                                };
+                                if let Some(ft) = fty {
+                                    if self.is_droppable(&ft) {
+                                        self.mark_expr_escaped(&a.value, fctx);
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         matches!(n.as_str(), "Some" | "Ok" | "Err")
-                            || self.structs.contains_key(n)
                             || self.generic_structs.contains_key(n)
                     }
                     ExprKind::Path { .. } => true,
@@ -2305,10 +2639,60 @@ declare void @llvm.assume(i1)"#
         }
     }
 
+    fn infer_expr_struct_type(&self, expr: &Expr, fctx: &FnEmitCtx) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Ident(n) => match fctx.locals.get(n).map(|s| &s.ty) {
+                Some(CgTy::Struct(s)) => Some(s.clone()),
+                _ => None,
+            },
+            ExprKind::FieldRef(field) => {
+                let owner = fctx.owner.as_ref()?;
+                let layout = self.structs.get(owner)?;
+                match layout.fields.iter().find(|(n, _)| n == field).map(|(_, t)| t) {
+                    Some(CgTy::Struct(s)) => Some(s.clone()),
+                    _ => None,
+                }
+            }
+            ExprKind::FieldAccess { base, field, .. } => {
+                let sname = self.infer_expr_struct_type(base, fctx)?;
+                let layout = self.structs.get(&sname)?;
+                match layout.fields.iter().find(|(n, _)| n == field).map(|(_, t)| t) {
+                    Some(CgTy::Struct(s)) => Some(s.clone()),
+                    _ => None,
+                }
+            }
+            ExprKind::Index { base, .. } => {
+                if let ExprKind::Ident(n) = &base.kind {
+                    match fctx.locals.get(n).map(|s| &s.ty) {
+                        Some(CgTy::DmArray(inner))
+                        | Some(CgTy::FixedArray(inner, _))
+                        | Some(CgTy::DmPool(inner)) => match inner.as_ref() {
+                            CgTy::Struct(s) => Some(s.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn expr_produces_fresh_owned(&self, expr: &Expr, fctx: &FnEmitCtx) -> bool {
         match &expr.kind {
             ExprKind::FieldRef(_) | ExprKind::Index { .. } => false,
-            ExprKind::Ident(name) => self.find_drop_var(name, fctx).is_some(),
+            ExprKind::Ident(name) => {
+                name == "None"
+                    || self.find_drop_var(name, fctx).is_some()
+                    || (!fctx.locals.contains_key(name)
+                        && (self.fn_metas.contains_key(name)
+                            || fctx.owner.as_ref().is_some_and(|o| {
+                                self.method_metas.contains_key(&(o.clone(), name.clone()))
+                                    || self.struct_generics_origin.contains_key(o)
+                            })))
+            }
             ExprKind::Unary {
                 op: UnaryOp::Take | UnaryOp::Try,
                 ..
@@ -2330,14 +2714,11 @@ declare void @llvm.assume(i1)"#
                     {
                         return true;
                     }
-                    // If `base` is a local struct, check whether `field` is a struct field vs a method
-                    if let Some(slot) = fctx.locals.get(bname) {
-                        if let CgTy::Struct(sname) = &slot.ty {
-                            if let Some(layout) = self.structs.get(sname) {
-                                if layout.fields.iter().any(|(n, _)| n == field) {
-                                    return false;
-                                }
-                            }
+                }
+                if let Some(sname) = self.infer_expr_struct_type(base, fctx) {
+                    if let Some(layout) = self.structs.get(&sname) {
+                        if layout.fields.iter().any(|(n, _)| n == field) {
+                            return false;
                         }
                     }
                 }
@@ -2361,7 +2742,25 @@ declare void @llvm.assume(i1)"#
                     stmts
                         .last()
                         .and_then(|s| match &s.kind {
-                            StmtKind::Expr(e) => Some(self.expr_produces_fresh_owned(e, fctx)),
+                            StmtKind::Expr(e) => {
+                                if let ExprKind::Ident(n) = &e.kind {
+                                    if stmts.iter().any(|st| match &st.kind {
+                                        StmtKind::TypedLet { name, .. } => name == n,
+                                        StmtKind::Assign {
+                                            target:
+                                                AssignTarget::Expr(Expr {
+                                                    kind: ExprKind::Ident(t),
+                                                    ..
+                                                }),
+                                            ..
+                                        } => t == n,
+                                        _ => false,
+                                    }) {
+                                        return Some(true);
+                                    }
+                                }
+                                Some(self.expr_produces_fresh_owned(e, fctx))
+                            }
                             _ => None,
                         })
                         .unwrap_or(true)
@@ -2382,6 +2781,8 @@ declare void @llvm.assume(i1)"#
             ExprKind::StringLit(_)
             | ExprKind::InterpolatedString(_)
             | ExprKind::ArrayLit(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::Nil
             | ExprKind::Binary { .. }
             | ExprKind::TrustedBlock { .. }
             | ExprKind::OrControl { .. } => true,
@@ -2550,7 +2951,7 @@ declare void @llvm.assume(i1)"#
                 let prev_exp = fctx.expected_ty.replace(target_ty.clone());
                 let val = self.emit_expr(value, fctx);
                 fctx.expected_ty = prev_exp;
-                if fresh {
+                if fresh && self.is_droppable(&target_ty) {
                     self.mark_expr_escaped(value, fctx);
                 }
                 let coerced = self.coerce_val(val, &target_ty);
@@ -2578,12 +2979,12 @@ declare void @llvm.assume(i1)"#
                 fctx.expected_ty = prev_exp;
                 match target {
                     AssignTarget::Tuple(names) => {
-                        if let CgTy::Tuple(elems) = &rhs.ty {
+                        if fresh && self.is_droppable(&rhs.ty) {
+                            self.mark_expr_escaped(value, fctx);
+                        }
+                        if let CgTy::Tuple(elems) = rhs.ty.clone() {
                             let lt = rhs.ty.llvm_name(self.opts.target);
                             for (i, n) in names.iter().enumerate() {
-                                if n == "_" {
-                                    continue;
-                                }
                                 if let Some(ety) = elems.get(i) {
                                     let gep = self.fresh_tmp();
                                     writeln!(
@@ -2592,6 +2993,12 @@ declare void @llvm.assume(i1)"#
                                         rhs.reg
                                     )
                                     .unwrap();
+                                    if n == "_" {
+                                        if fresh && self.is_droppable(ety) {
+                                            self.emit_drop_call(&gep, ety);
+                                        }
+                                        continue;
+                                    }
                                     let ev = if ety.is_aggregate() {
                                         Val { reg: gep, ty: ety.clone() }
                                     } else {
@@ -2601,6 +3008,9 @@ declare void @llvm.assume(i1)"#
                                         Val { reg: t, ty: ety.clone() }
                                     };
                                     let slot = self.alloc_and_init_slot(&ev);
+                                    if fresh {
+                                        self.register_owned_local(n, &slot, fctx);
+                                    }
                                     fctx.locals.insert(n.clone(), slot);
                                 }
                             }
@@ -2610,7 +3020,7 @@ declare void @llvm.assume(i1)"#
                         match (&lhs.kind, op) {
                             (ExprKind::Ident(name), AssignOp::Assign) => {
                                 if let Some(existing) = fctx.locals.get(name).cloned() {
-                                    if fresh {
+                                    if fresh && self.is_droppable(&existing.ty) {
                                         self.mark_expr_escaped(value, fctx);
                                     }
                                     let c = self.coerce_val(rhs, &existing.ty);
@@ -2631,9 +3041,11 @@ declare void @llvm.assume(i1)"#
                                             )
                                             .unwrap();
                                         }
+                                    } else if fresh {
+                                        self.register_owned_local_in_fn_scope(name, &existing, fctx);
                                     }
                                 } else {
-                                    if fresh {
+                                    if fresh && self.is_droppable(&rhs.ty) {
                                         self.mark_expr_escaped(value, fctx);
                                     }
                                     let slot = self.alloc_and_init_slot(&rhs);
@@ -2644,8 +3056,10 @@ declare void @llvm.assume(i1)"#
                                 }
                             }
                             _ => {
-                                self.mark_expr_escaped(value, fctx);
                                 if let Some((lptr, lty)) = self.emit_lvalue_ptr(lhs, fctx) {
+                                    if self.is_droppable(&lty) {
+                                        self.mark_expr_escaped(value, fctx);
+                                    }
                                     let new_val = if *op == AssignOp::Assign {
                                         self.coerce_val(rhs, &lty)
                                     } else {
@@ -2694,26 +3108,30 @@ declare void @llvm.assume(i1)"#
                 }
             }
             StmtKind::Break { guard } => {
-                if let Some((break_lbl, _)) = fctx.loop_stack.last().cloned() {
+                if let Some((break_lbl, _, drop_depth)) = fctx.loop_stack.last().cloned() {
                     if let Some(g) = guard {
                         self.emit_guarded(g, fctx, |cg, fctx| {
+                            cg.emit_drop_scopes_from(fctx, drop_depth);
                             writeln!(cg.body_ir, "  br label %{break_lbl}").unwrap();
                             fctx.terminated = true;
                         });
                     } else {
+                        self.emit_drop_scopes_from(fctx, drop_depth);
                         writeln!(self.body_ir, "  br label %{break_lbl}").unwrap();
                         fctx.terminated = true;
                     }
                 }
             }
             StmtKind::Next { guard } => {
-                if let Some((_, cont_lbl)) = fctx.loop_stack.last().cloned() {
+                if let Some((_, cont_lbl, drop_depth)) = fctx.loop_stack.last().cloned() {
                     if let Some(g) = guard {
                         self.emit_guarded(g, fctx, |cg, fctx| {
+                            cg.emit_drop_scopes_from(fctx, drop_depth);
                             writeln!(cg.body_ir, "  br label %{cont_lbl}").unwrap();
                             fctx.terminated = true;
                         });
                     } else {
+                        self.emit_drop_scopes_from(fctx, drop_depth);
                         writeln!(self.body_ir, "  br label %{cont_lbl}").unwrap();
                         fctx.terminated = true;
                     }
@@ -2765,8 +3183,10 @@ declare void @llvm.assume(i1)"#
         )
         .unwrap();
         writeln!(self.body_ir, "{body_lbl}:").unwrap();
+        let drop_depth = fctx.drop_scopes.len();
         fctx.drop_scopes.push(Vec::new());
-        fctx.loop_stack.push((end_lbl.clone(), cond_lbl.clone()));
+        fctx.loop_stack
+            .push((end_lbl.clone(), cond_lbl.clone(), drop_depth));
         for s in body {
             self.emit_stmt(s, fctx);
         }
@@ -3499,8 +3919,11 @@ declare void @llvm.assume(i1)"#
                     elems.len().max(4)
                 )
                 .unwrap();
+                let elem_droppable = self.is_droppable(&elem_ty);
                 if let Some(fv) = first_val {
-                    self.mark_expr_escaped(&elems[0], fctx);
+                    if elem_droppable {
+                        self.mark_expr_escaped(&elems[0], fctx);
+                    }
                     let s = self.store_to_slot(&fv);
                     writeln!(
                         self.body_ir,
@@ -3511,7 +3934,9 @@ declare void @llvm.assume(i1)"#
                 }
                 for e in elems.iter().skip(1) {
                     let v = self.emit_expr(e, fctx);
-                    self.mark_expr_escaped(e, fctx);
+                    if elem_droppable {
+                        self.mark_expr_escaped(e, fctx);
+                    }
                     let cv = self.coerce_val(v, &elem_ty);
                     let s = self.store_to_slot(&cv);
                     writeln!(
@@ -3528,7 +3953,9 @@ declare void @llvm.assume(i1)"#
                     .iter()
                     .map(|e| {
                         let v = self.emit_expr(e, fctx);
-                        self.mark_expr_escaped(e, fctx);
+                        if self.is_droppable(&v.ty) {
+                            self.mark_expr_escaped(e, fctx);
+                        }
                         v
                     })
                     .collect();
@@ -3657,7 +4084,7 @@ declare void @llvm.assume(i1)"#
                 // Static 0-arg namespace calls (e.g. `Clock.now_ms`, `Clock.monotonic_ns`, `Env.args_count`, `Ffi.null`)
                 if let ExprKind::Ident(tname) = &base.kind {
                     if tname == "Clock" {
-                        return self.emit_clock_call(field);
+                        return self.emit_clock_call(field, &[], fctx);
                     }
                     if tname == "Env" && field == "args_count" {
                         return self.emit_env_call(field, &[], fctx);
@@ -4142,9 +4569,7 @@ declare void @llvm.assume(i1)"#
                 let prev_exp = fctx.expected_ty.take();
                 fctx.expected_ty = target_inner.clone();
                 let v = if let Some(a0) = args.first() {
-                    let r = self.emit_expr(&a0.value, fctx);
-                    self.mark_expr_escaped(&a0.value, fctx);
-                    r
+                    self.emit_expr(&a0.value, fctx)
                 } else {
                     Val {
                         reg: "0".to_string(),
@@ -4157,6 +4582,11 @@ declare void @llvm.assume(i1)"#
                 } else {
                     v
                 };
+                if let Some(a0) = args.first() {
+                    if self.is_droppable(&inner_val.ty) {
+                        self.mark_expr_escaped(&a0.value, fctx);
+                    }
+                }
                 return self.make_some(inner_val);
             }
             if name == "Ok" {
@@ -4170,9 +4600,7 @@ declare void @llvm.assume(i1)"#
                 let prev_exp = fctx.expected_ty.take();
                 fctx.expected_ty = target_ok.clone();
                 let v = if let Some(a0) = args.first() {
-                    let r = self.emit_expr(&a0.value, fctx);
-                    self.mark_expr_escaped(&a0.value, fctx);
-                    r
+                    self.emit_expr(&a0.value, fctx)
                 } else {
                     Val {
                         reg: "0".to_string(),
@@ -4184,6 +4612,11 @@ declare void @llvm.assume(i1)"#
                     Some(tok) if !matches!(tok, CgTy::Void) => self.coerce_val(v, &tok),
                     _ => v,
                 };
+                if let Some(a0) = args.first() {
+                    if self.is_droppable(&ok_val.ty) {
+                        self.mark_expr_escaped(&a0.value, fctx);
+                    }
+                }
                 return self.make_result_ok(ok_val, target_err);
             }
             if name == "Err" {
@@ -4197,9 +4630,7 @@ declare void @llvm.assume(i1)"#
                 let prev_exp = fctx.expected_ty.take();
                 fctx.expected_ty = target_err.clone();
                 let ev = if let Some(a0) = args.first() {
-                    let r = self.emit_expr(&a0.value, fctx);
-                    self.mark_expr_escaped(&a0.value, fctx);
-                    r
+                    self.emit_expr(&a0.value, fctx)
                 } else {
                     Val {
                         reg: "0".to_string(),
@@ -4211,6 +4642,11 @@ declare void @llvm.assume(i1)"#
                     Some(terr) if !matches!(terr, CgTy::Void) => self.coerce_val(ev, &terr),
                     _ => ev,
                 };
+                if let Some(a0) = args.first() {
+                    if self.is_droppable(&err_val.ty) {
+                        self.mark_expr_escaped(&a0.value, fctx);
+                    }
+                }
                 return self.make_result_err(target_ok, err_val);
             }
             // `old(expr)` inside `ensures`
@@ -4264,18 +4700,18 @@ declare void @llvm.assume(i1)"#
             }
 
             // Ruby-style IO & assertions
-            if matches!(name.as_str(), "puts" | "print" | "eputs") {
+            if matches!(name.as_str(), "puts" | "print" | "eputs" | "eprint") {
                 if let Some(arg) = args.first() {
                     let v = self.emit_expr(&arg.value, fctx);
                     self.emit_io_print(name, v);
-                } else {
+                } else if name == "puts" || name == "eputs" {
                     let empty = self.make_static_str("");
-                    writeln!(
-                        self.body_ir,
-                        "  call void @dm_rt_puts_str(ptr {})",
-                        empty.reg
-                    )
-                    .unwrap();
+                    let rt = if name == "eputs" {
+                        "@dm_rt_eputs_str"
+                    } else {
+                        "@dm_rt_puts_str"
+                    };
+                    writeln!(self.body_ir, "  call void {rt}(ptr {})", empty.reg).unwrap();
                 }
                 return Val {
                     reg: "0".to_string(),
@@ -4407,10 +4843,17 @@ declare void @llvm.assume(i1)"#
             // Static namespace builtins: `File.*`, `Math.*`, `Bits.*`, `Clock.*`, `Env.*`, `Ffi.*`, and `extern_spec` libs!
             if let ExprKind::Ident(bname) = &base.kind {
                 match bname.as_str() {
-                    "File" => return self.emit_file_call(field, args, fctx),
+                    "File"
+                        if matches!(
+                            field.as_str(),
+                            "read" | "write" | "exists?" | "append" | "remove" | "size"
+                        ) =>
+                    {
+                        return self.emit_file_call(field, args, fctx);
+                    }
                     "Math" => return self.emit_math_call(field, args, fctx),
                     "Bits" => return self.emit_bits_call(field, args, fctx),
-                    "Clock" => return self.emit_clock_call(field),
+                    "Clock" => return self.emit_clock_call(field, args, fctx),
                     "Env" => return self.emit_env_call(field, args, fctx),
                     "Ffi" => return self.emit_ffi_call(field, args, fctx),
                     _ => {}
@@ -4813,7 +5256,7 @@ declare void @llvm.assume(i1)"#
         }
     }
 
-    fn emit_clock_call(&mut self, method: &str) -> Val {
+    fn emit_clock_call(&mut self, method: &str, args: &[Arg], fctx: &mut FnEmitCtx) -> Val {
         match method {
             "now_ms" => {
                 let t = self.fresh_tmp();
@@ -4829,6 +5272,26 @@ declare void @llvm.assume(i1)"#
                 Val {
                     reg: t,
                     ty: CgTy::I64,
+                }
+            }
+            "sleep_ms" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let ms = self.coerce_val(v, &CgTy::I64);
+                let ns = self.fresh_tmp();
+                writeln!(self.body_ir, "  {ns} = mul i64 {}, 1000000", ms.reg).unwrap();
+                writeln!(self.body_ir, "  call void @dm_rt_sleep_ns(i64 {ns})").unwrap();
+                Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::Void,
+                }
+            }
+            "sleep_ns" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let ns = self.coerce_val(v, &CgTy::I64);
+                writeln!(self.body_ir, "  call void @dm_rt_sleep_ns(i64 {})", ns.reg).unwrap();
+                Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::Void,
                 }
             }
             _ => Val {
@@ -4923,6 +5386,34 @@ declare void @llvm.assume(i1)"#
                 .unwrap();
                 out
             }
+            "bytes_from_ptr" if args.len() >= 2 => {
+                let pv = self.emit_expr(&args[0].value, fctx);
+                let lv = self.emit_expr(&args[1].value, fctx);
+                let p = self.coerce_val(pv, &CgTy::RawPtr);
+                let n = self.coerce_size(lv);
+                let out = self.alloc_agg(&CgTy::DmBytes);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_ffi_bytes_from_ptr(ptr {}, ptr {}, {sz} {})",
+                    out.reg, p.reg, n.reg
+                )
+                .unwrap();
+                out
+            }
+            "string_from_ptr" if args.len() >= 2 => {
+                let pv = self.emit_expr(&args[0].value, fctx);
+                let lv = self.emit_expr(&args[1].value, fctx);
+                let p = self.coerce_val(pv, &CgTy::RawPtr);
+                let n = self.coerce_size(lv);
+                let out = self.alloc_agg(&CgTy::DmString);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_ffi_string_from_ptr(ptr {}, ptr {}, {sz} {})",
+                    out.reg, p.reg, n.reg
+                )
+                .unwrap();
+                out
+            }
             "cstr_len" if !args.is_empty() => {
                 let v = self.emit_expr(&args[0].value, fctx);
                 let p = self.coerce_val(v, &CgTy::RawPtr);
@@ -4972,7 +5463,7 @@ declare void @llvm.assume(i1)"#
         args: &[Arg],
         fctx: &mut FnEmitCtx,
     ) -> Val {
-        let mut arg_vals = Vec::new();
+        let mut arg_vals: Vec<(Val, bool)> = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let is_mut = emeta
                 .params
@@ -4987,7 +5478,7 @@ declare void @llvm.assume(i1)"#
                     _ => &a.value,
                 };
                 if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
-                    arg_vals.push(Val { reg: ptr, ty });
+                    arg_vals.push((Val { reg: ptr, ty }, true));
                     continue;
                 }
             }
@@ -4999,9 +5490,10 @@ declare void @llvm.assume(i1)"#
             {
                 self.mark_expr_escaped(&a.value, fctx);
             }
-            arg_vals.push(v);
+            arg_vals.push((v, false));
         }
 
+        let is_dm_rt = emeta.lib_name == "dm_rt";
         let use_sret = matches!(emeta.ret, CgTy::Struct(_))
             && emeta
                 .ret
@@ -5020,20 +5512,30 @@ declare void @llvm.assume(i1)"#
             None
         };
 
-        for ((mode, _, pty), aval) in emeta.params.iter().zip(arg_vals.into_iter()) {
+        for ((mode, _, pty), (aval, is_lvalue)) in emeta.params.iter().zip(arg_vals.into_iter()) {
             if *mode == ParamMode::Mut {
-                if matches!(aval.ty, CgTy::DmBytes | CgTy::DmStr)
+                if !is_dm_rt
+                    && matches!(aval.ty, CgTy::DmBytes | CgTy::DmStr)
                     && matches!(pty, CgTy::RawPtr | CgTy::DmBytes)
                 {
                     let p = self.coerce_val(aval, &CgTy::RawPtr);
                     call_parts.push(format!("ptr {}", p.reg));
-                } else if aval.ty.is_aggregate() || aval.reg.starts_with('%') {
+                } else if is_dm_rt
+                    && matches!(pty, CgTy::RawPtr)
+                    && matches!(aval.ty, CgTy::DmBytes | CgTy::DmStr)
+                {
+                    let p = self.coerce_val(aval, &CgTy::RawPtr);
+                    call_parts.push(format!("ptr {}", p.reg));
+                } else if is_lvalue || aval.ty.is_aggregate() {
                     call_parts.push(format!("ptr {}", aval.reg));
                 } else {
-                    let s = self.store_to_slot(&aval);
+                    let cv = self.coerce_val(aval, pty);
+                    let s = self.store_to_slot(&cv);
                     call_parts.push(format!("ptr {}", s.ptr));
                 }
-            } else if matches!(pty, CgTy::RawPtr | CgTy::DmBytes | CgTy::DmStr) {
+            } else if matches!(pty, CgTy::RawPtr)
+                || (!is_dm_rt && matches!(pty, CgTy::DmBytes | CgTy::DmStr))
+            {
                 let cv = self.coerce_val(aval, &CgTy::RawPtr);
                 call_parts.push(format!("ptr {}", cv.reg));
             } else if pty.is_aggregate() {
@@ -5133,6 +5635,7 @@ declare void @llvm.assume(i1)"#
                     return Some(out);
                 }
                 if name == "FixedArray" {
+                    let prev_exp = fctx.expected_ty.take();
                     let fill_val = args
                         .first()
                         .map(|a| self.emit_expr(&a.value, fctx))
@@ -5140,8 +5643,11 @@ declare void @llvm.assume(i1)"#
                             reg: "0".to_string(),
                             ty: CgTy::U8,
                         });
-                    // Length inferred later by typed let / struct field; default 256 for FixedRingBuf
-                    let ty = CgTy::FixedArray(Box::new(fill_val.ty.clone()), 256);
+                    fctx.expected_ty = prev_exp;
+                    let ty = match &fctx.expected_ty {
+                        Some(CgTy::FixedArray(e, n)) => CgTy::FixedArray(e.clone(), *n),
+                        _ => CgTy::FixedArray(Box::new(fill_val.ty.clone()), 256),
+                    };
                     let out = self.zero_val(&ty);
                     return Some(out);
                 }
@@ -5240,7 +5746,6 @@ declare void @llvm.assume(i1)"#
             .iter()
             .map(|a| {
                 let v = self.emit_expr(&a.value, fctx);
-                self.mark_expr_escaped(&a.value, fctx);
                 (a.name.clone(), v)
             })
             .collect();
@@ -5283,6 +5788,11 @@ declare void @llvm.assume(i1)"#
             };
             if let Some(idx) = fidx {
                 if let Some((_, fty)) = layout.fields.get(idx) {
+                    if self.is_droppable(fty) {
+                        if let Some(arg) = args.get(pos) {
+                            self.mark_expr_escaped(&arg.value, fctx);
+                        }
+                    }
                     let c = self.coerce_val(val, fty);
                     let gep = self.fresh_tmp();
                     writeln!(
@@ -5304,15 +5814,21 @@ declare void @llvm.assume(i1)"#
         let out = self.zero_val(&sty);
 
         for (pos, arg) in args.iter().enumerate() {
-            let val = self.emit_expr(&arg.value, fctx);
-            self.mark_expr_escaped(&arg.value, fctx);
             let fidx = if let Some(ref aname) = arg.name {
                 layout.fields.iter().position(|(n, _)| n == aname)
             } else {
                 Some(pos)
             };
+            let target_fty = fidx.and_then(|idx| layout.fields.get(idx).map(|(_, t)| t.clone()));
+            let prev_exp = fctx.expected_ty.take();
+            fctx.expected_ty = target_fty;
+            let val = self.emit_expr(&arg.value, fctx);
+            fctx.expected_ty = prev_exp;
             if let Some(idx) = fidx {
                 if let Some((_, fty)) = layout.fields.get(idx) {
+                    if self.is_droppable(fty) {
+                        self.mark_expr_escaped(&arg.value, fctx);
+                    }
                     let c = self.coerce_val(val, fty);
                     let gep = self.fresh_tmp();
                     writeln!(
@@ -5343,14 +5859,18 @@ declare void @llvm.assume(i1)"#
             }
         }
 
-        // 2. Integer numeric conversions `.to_u16`, `.to_u32`, `.to_u64`, `.to_i64`, `.to_int`, `.to_size`, `.abs`
+        // 2. Integer numeric conversions `.to_i8`, `.to_i16`, `.to_i32`, `.to_i64`, `.to_u8`, `.to_u16`, `.to_u32`, `.to_u64`, `.to_f32`, `.to_f64`, `.abs`
         if bval.ty.is_int() {
             match field {
+                "to_i8" => return self.coerce_val(bval, &CgTy::I8),
+                "to_i16" => return self.coerce_val(bval, &CgTy::I16),
+                "to_i32" => return self.coerce_val(bval, &CgTy::I32),
+                "to_i64" | "to_int" => return self.coerce_val(bval, &CgTy::I64),
                 "to_u8" => return self.coerce_val(bval, &CgTy::U8),
                 "to_u16" => return self.coerce_val(bval, &CgTy::U16),
                 "to_u32" => return self.coerce_val(bval, &CgTy::U32),
                 "to_u64" | "to_size" => return self.coerce_val(bval, &CgTy::U64),
-                "to_i64" | "to_int" => return self.coerce_val(bval, &CgTy::I64),
+                "to_f32" => return self.coerce_val(bval, &CgTy::F32),
                 "to_f64" => return self.coerce_val(bval, &CgTy::F64),
                 "abs" => {
                     let iv = self.coerce_val(bval, &CgTy::I64);
@@ -5466,7 +5986,13 @@ declare void @llvm.assume(i1)"#
                         ty: CgTy::I1,
                     };
                 }
+                "to_i8" => return self.coerce_val(fv, &CgTy::I8),
+                "to_i16" => return self.coerce_val(fv, &CgTy::I16),
+                "to_i32" => return self.coerce_val(fv, &CgTy::I32),
                 "to_i64" | "to_int" => return self.coerce_val(fv, &CgTy::I64),
+                "to_u8" => return self.coerce_val(fv, &CgTy::U8),
+                "to_u16" => return self.coerce_val(fv, &CgTy::U16),
+                "to_u32" => return self.coerce_val(fv, &CgTy::U32),
                 "to_u64" | "to_size" => return self.coerce_val(fv, &CgTy::U64),
                 "to_f32" => return self.coerce_val(fv, &CgTy::F32),
                 "to_f64" => return fv,
@@ -5551,6 +6077,15 @@ declare void @llvm.assume(i1)"#
                             backing.reg, sv.reg
                         )
                         .unwrap();
+                        let tmp_name = format!("__cstr_backing_{}", self.tmp_counter);
+                        self.register_owned_local(
+                            &tmp_name,
+                            &LocalSlot {
+                                ptr: backing.reg.clone(),
+                                ty: CgTy::DmString,
+                            },
+                            fctx,
+                        );
                     }
                     return Val {
                         reg: t,
@@ -5924,7 +6459,9 @@ declare void @llvm.assume(i1)"#
                 }
                 "push!" if !args.is_empty() => {
                     let v = self.emit_expr(&args[0].value, fctx);
-                    self.mark_expr_escaped(&args[0].value, fctx);
+                    if self.is_droppable(&elem_ty) {
+                        self.mark_expr_escaped(&args[0].value, fctx);
+                    }
                     let cv = self.coerce_val(v, &elem_ty);
                     let s = self.store_to_slot(&cv);
                     writeln!(
@@ -5934,6 +6471,35 @@ declare void @llvm.assume(i1)"#
                     )
                     .unwrap();
                     return Val { reg: "0".to_string(), ty: CgTy::Void };
+                }
+                "as_mut_ptr" | "as_ptr" => {
+                    let gep = self.fresh_tmp();
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 0",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {t} = load ptr, ptr {gep}").unwrap();
+                    return Val {
+                        reg: t,
+                        ty: CgTy::RawPtr,
+                    };
+                }
+                "resize!" if !args.is_empty() => {
+                    let n = self.emit_expr(&args[0].value, fctx);
+                    let ns = self.coerce_size(n);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_array_resize_u8(ptr {}, {sz} {})",
+                        bval.reg, ns.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
                 }
                 "pop!" => {
                     let out = self.alloc_agg(&elem_ty);
@@ -6023,6 +6589,25 @@ declare void @llvm.assume(i1)"#
             }
         }
 
+        // 5b. FixedArray[T, N] methods (`as_mut_ptr`, `as_ptr`, `size`, `len`)
+        if let CgTy::FixedArray(_, n) = bval.ty.clone() {
+            match field {
+                "as_mut_ptr" | "as_ptr" => {
+                    return Val {
+                        reg: bval.reg,
+                        ty: CgTy::RawPtr,
+                    };
+                }
+                "size" | "len" => {
+                    return Val {
+                        reg: n.to_string(),
+                        ty: CgTy::U64,
+                    };
+                }
+                _ => {}
+            }
+        }
+
         // 6. Pool[T] methods
         if let CgTy::DmPool(elem_ty) = bval.ty.clone() {
             let sz = self.opts.target.size_ty();
@@ -6039,7 +6624,9 @@ declare void @llvm.assume(i1)"#
                 }
                 "insert!" if !args.is_empty() => {
                     let v = self.emit_expr(&args[0].value, fctx);
-                    self.mark_expr_escaped(&args[0].value, fctx);
+                    if self.is_droppable(&elem_ty) {
+                        self.mark_expr_escaped(&args[0].value, fctx);
+                    }
                     let cv = self.coerce_val(v, &elem_ty);
                     let s = self.store_to_slot(&cv);
                     let h = self.alloc_agg(&CgTy::DmHandle(elem_ty));
@@ -6434,6 +7021,7 @@ declare void @llvm.assume(i1)"#
                 let rt = match func {
                     "print" => "@dm_rt_print_str",
                     "eputs" => "@dm_rt_eputs_str",
+                    "eprint" => "@dm_rt_eprint_str",
                     _ => "@dm_rt_puts_str",
                 };
                 writeln!(self.body_ir, "  call void {rt}(ptr {})", sv.reg).unwrap();
@@ -6495,11 +7083,15 @@ declare void @llvm.assume(i1)"#
         if let Some(p) = blk.params.first() {
             fctx.locals.insert(p.clone(), idx_slot.clone());
         }
-        fctx.loop_stack.push((end_lbl.clone(), step_lbl.clone()));
+        let drop_depth = fctx.drop_scopes.len();
+        fctx.drop_scopes.push(Vec::new());
+        fctx.loop_stack
+            .push((end_lbl.clone(), step_lbl.clone(), drop_depth));
         for s in &blk.body {
             self.emit_stmt(s, fctx);
         }
         fctx.loop_stack.pop();
+        let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
         if let Some(p) = blk.params.first() {
             fctx.locals.remove(p);
         }
@@ -6507,6 +7099,7 @@ declare void @llvm.assume(i1)"#
             fctx.locals.insert(p, s);
         }
         if !fctx.terminated {
+            self.emit_drop_scope_vars(&iter_drops);
             writeln!(self.body_ir, "  br label %{step_lbl}").unwrap();
         }
         fctx.terminated = false;
@@ -6678,11 +7271,15 @@ declare void @llvm.assume(i1)"#
                 fctx.locals.insert(p1.clone(), idx.clone());
             }
         }
-        fctx.loop_stack.push((end_l.clone(), step_l.clone()));
+        let drop_depth = fctx.drop_scopes.len();
+        fctx.drop_scopes.push(Vec::new());
+        fctx.loop_stack
+            .push((end_l.clone(), step_l.clone(), drop_depth));
         for s in &blk.body {
             self.emit_stmt(s, fctx);
         }
         fctx.loop_stack.pop();
+        let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
 
         if let Some(p0) = blk.params.first() {
             fctx.locals.remove(p0);
@@ -6698,6 +7295,7 @@ declare void @llvm.assume(i1)"#
         }
 
         if !fctx.terminated {
+            self.emit_drop_scope_vars(&iter_drops);
             writeln!(self.body_ir, "  br label %{step_l}").unwrap();
         }
         fctx.terminated = false;
@@ -6866,7 +7464,24 @@ declare void @llvm.assume(i1)"#
         writeln!(self.body_ir, "  br i1 {}, label %{keep_l}, label %{step_l}", ci1.reg).unwrap();
 
         writeln!(self.body_ir, "{keep_l}:").unwrap();
-        writeln!(self.body_ir, "  call void @dm_array_push(ptr {}, ptr {eptr})", out_arr.reg).unwrap();
+        if matches!(elem_ty, CgTy::DmString) {
+            let cloned = self.alloc_agg(&CgTy::DmString);
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_string_clone(ptr {}, ptr {eptr})",
+                cloned.reg
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  call void @dm_array_push(ptr {}, ptr {})",
+                out_arr.reg, cloned.reg
+            )
+            .unwrap();
+        } else {
+            writeln!(self.body_ir, "  call void @dm_array_push(ptr {}, ptr {eptr})", out_arr.reg)
+                .unwrap();
+        }
         writeln!(self.body_ir, "  br label %{step_l}").unwrap();
 
         writeln!(self.body_ir, "{step_l}:").unwrap();
@@ -7124,6 +7739,9 @@ declare void @llvm.assume(i1)"#
         let prev_exp = fctx.expected_ty.replace(payload_ty.clone());
         let fv = self.emit_expr(fallback_expr, fctx);
         fctx.expected_ty = prev_exp;
+        if self.is_droppable(payload_ty) {
+            self.mark_expr_escaped(fallback_expr, fctx);
+        }
         let cfv = self.coerce_val(fv, payload_ty);
         self.store_into_ptr(&res_slot.reg, &cfv);
         writeln!(self.body_ir, "  br label %{end_lbl}").unwrap();
@@ -7237,6 +7855,10 @@ declare void @llvm.assume(i1)"#
                 } else {
                     self.zero_val(&fctx.ret_ty.clone())
                 };
+                if self.is_droppable(&err) {
+                    self.mark_expr_escaped(inner, fctx);
+                    self.mark_ptr_moved(&v.reg, fctx);
+                }
                 self.emit_return_val(Some(ret_err), fctx);
 
                 writeln!(self.body_ir, "{ok_lbl}:").unwrap();
@@ -7313,18 +7935,24 @@ declare void @llvm.assume(i1)"#
         match fallback {
             OrFallback::Return(opt_e) => {
                 let prev = fctx.expected_ty.replace(fctx.ret_ty.clone());
-                let rv = opt_e.as_ref().map(|e| self.emit_expr(e, fctx));
+                let rv = opt_e.as_ref().map(|e| {
+                    let r = self.emit_expr(e, fctx);
+                    self.mark_expr_escaped(e, fctx);
+                    r
+                });
                 fctx.expected_ty = prev;
                 self.emit_return_val(rv, fctx);
             }
             OrFallback::Break => {
-                if let Some((break_lbl, _)) = fctx.loop_stack.last().cloned() {
+                if let Some((break_lbl, _, drop_depth)) = fctx.loop_stack.last().cloned() {
+                    self.emit_drop_scopes_from(fctx, drop_depth);
                     writeln!(self.body_ir, "  br label %{break_lbl}").unwrap();
                     fctx.terminated = true;
                 }
             }
             OrFallback::Next => {
-                if let Some((_, cont_lbl)) = fctx.loop_stack.last().cloned() {
+                if let Some((_, cont_lbl, drop_depth)) = fctx.loop_stack.last().cloned() {
+                    self.emit_drop_scopes_from(fctx, drop_depth);
                     writeln!(self.body_ir, "  br label %{cont_lbl}").unwrap();
                     fctx.terminated = true;
                 }
@@ -8257,6 +8885,25 @@ declare void @llvm.assume(i1)"#
         if &v.ty == target {
             return v;
         }
+        // FixedArray length coercion: copy min(m, n) elements into zero-initialized target
+        if let (CgTy::FixedArray(src_elem, m), CgTy::FixedArray(dst_elem, n)) =
+            (v.ty.clone(), target)
+        {
+            let out = self.zero_val(target);
+            let copy_elems = m.min(*n);
+            if src_elem.as_ref() == dst_elem.as_ref() && copy_elems > 0 {
+                let bytes = copy_elems
+                    * dst_elem.slot_size(self.opts.target, &self.structs, &self.payload_enums);
+                let sz = self.opts.target.size_ty();
+                writeln!(
+                    self.body_ir,
+                    "  call void @llvm.memcpy.p0.p0.{sz}(ptr {}, ptr {}, {sz} {bytes}, i1 false)",
+                    out.reg, v.reg
+                )
+                .unwrap();
+            }
+            return out;
+        }
         // Option coercions: Option(A) -> Option(B), and T -> Option(T)
         if let CgTy::Option(dst_inner) = target {
             if let CgTy::Option(src_inner) = v.ty.clone() {
@@ -8546,7 +9193,7 @@ struct FnEmitCtx {
     defers: Vec<Vec<Stmt>>,
     drop_scopes: Vec<Vec<DropVar>>,
     task_scopes: Vec<Vec<String>>,
-    loop_stack: Vec<(String, String)>, // (break_lbl, continue_lbl)
+    loop_stack: Vec<(String, String, usize)>, // (break_lbl, continue_lbl, drop_depth)
     terminated: bool,
     subst: HashMap<String, CgTy>,
     expected_ty: Option<CgTy>,
@@ -9973,5 +10620,270 @@ end
 "#;
         let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
         assert_eq!(stdout, "FAST_ARR_FLOAT_OK");
+    }
+
+    #[test]
+    fn phase0_recursive_raii_drop_glue_zero_double_free() {
+        let dm_src = r##"
+module Phase0RecursiveRaiiTest
+
+struct OwnedHandle
+  id: Int64
+end
+
+impl Drop for OwnedHandle
+  def drop!
+    puts "drop:#{@id}"
+  end
+end
+
+struct Wrapper
+  handle: OwnedHandle
+  name: String
+end
+
+def make_wrapper(id: Int64, label: Str) -> Wrapper
+  h = OwnedHandle.new(id: id)
+  s = "#{label}_long_heap_allocated_string_payload_exceeding_sso_24b"
+  Wrapper.new(handle: h, name: s)
+end
+
+def make_opt_some(id: Int64) -> Option[OwnedHandle]
+  h = OwnedHandle.new(id: id)
+  Some(h)
+end
+
+def make_res_ok(id: Int64) -> Result[OwnedHandle, Int64]
+  h = OwnedHandle.new(id: id)
+  Ok(h)
+end
+
+def make_res_err_handle(id: Int64) -> Result[Int64, OwnedHandle]
+  h = OwnedHandle.new(id: id)
+  Err(h)
+end
+
+def make_handle_array -> Array[OwnedHandle]
+  arr = Array[OwnedHandle].new
+  h1 = OwnedHandle.new(id: 30)
+  arr.push!(h1)
+  arr.push!(OwnedHandle.new(id: 31))
+  arr.push!(OwnedHandle.new(id: 32))
+  arr
+end
+
+def test_nested_struct
+  w = make_wrapper(1, "nested")
+  assert(w.handle.id == 1)
+  assert(w.name.size > 24_u64)
+  puts "before_wrapper_drop"
+end
+
+def test_option_drop_and_unwrap
+  opt_some = make_opt_some(10)
+  assert(opt_some.some?)
+
+  opt_none: Option[OwnedHandle] = None
+  assert(opt_none.none?)
+
+  opt_unwrap = make_opt_some(11)
+  unwrapped = opt_unwrap.unwrap
+  assert(unwrapped.id == 11)
+  puts "before_option_drop"
+end
+
+def test_result_drop
+  r_ok = make_res_ok(20)
+  assert(r_ok.ok?)
+
+  r_err_i: Result[OwnedHandle, Int64] = Err(404)
+  assert(r_err_i.err?)
+
+  r_err_h = make_res_err_handle(21)
+  assert(r_err_h.err?)
+  puts "before_result_drop"
+end
+
+def test_array_and_tuple_drop
+  arr = make_handle_array()
+  assert(arr.size == 3_u64)
+
+  pair = (OwnedHandle.new(id: 40), OwnedHandle.new(id: 41))
+  puts "before_array_tuple_drop"
+end
+
+extern_spec("libc")
+  def c_strlen(s: CStr) -> Size as "strlen"
+end
+
+def test_str_as_cstr_temp_drop -> Size
+  # Slice > 23 bytes forces heap backing DmString for Str.as_cstr; must drop cleanly each iteration
+  long = "  abcdefghijklmnopqrstuvwxyz0123456789  "
+  sub = long.trim
+  total = 0_u64
+  i = 0
+  while i < 3
+    total += libc.c_strlen(sub.as_cstr)
+    i += 1
+  end
+  total
+end
+
+def main -> Int64
+  test_nested_struct()
+  test_option_drop_and_unwrap()
+  test_result_drop()
+  test_array_and_tuple_drop()
+  assert(test_str_as_cstr_temp_drop() == 108_u64)
+  puts "RECURSIVE_RAII_OK"
+  0
+end
+"##;
+        // Verify IR contains recursive drop glue and Str.as_cstr backing drop
+        let checked = check_str(dm_src).expect("typecheck ok");
+        let ir = emit_llvm_ir(&checked, &CodegenOptions::default()).expect("ir ok");
+        assert!(ir.contains("opt_drop_some"), "missing Option recursive drop glue");
+        assert!(ir.contains("res_drop_ok"), "missing Result recursive drop glue");
+        assert!(ir.contains("arr_drop_b"), "missing Array element recursive drop loop");
+        assert!(
+            ir.contains("@dm_rt_str_to_cstr") && ir.contains("@dm_rt_string_drop"),
+            "missing Str.as_cstr temp backing drop"
+        );
+
+        let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "before_wrapper_drop",
+                "drop:1",
+                "before_option_drop",
+                "drop:11",
+                "drop:10",
+                "before_result_drop",
+                "drop:21",
+                "drop:20",
+                "before_array_tuple_drop",
+                "drop:41",
+                "drop:40",
+                "drop:30",
+                "drop:31",
+                "drop:32",
+                "RECURSIVE_RAII_OK",
+            ]
+        );
+    }
+
+    #[test]
+    fn phase0_builtins_and_dm_rt_extern_spec_abi() {
+        let dm_src = r##"
+module Phase0BuiltinsAndDmRt
+
+extern_spec("dm_rt")
+  def os_cwd(mut out: String) as "dm_os_cwd"
+  def os_pid -> Int64 as "dm_os_pid"
+  def fs_read_dir(mut out: Array[String], path: Str) -> Int32 as "dm_fs_read_dir"
+  def fs_open(path: Str, flags: Int32, mode: Int32) -> Int32 as "dm_fs_open"
+  def fs_close(fd: Int32) -> Int32 as "dm_fs_close"
+  def proc_wait(pid: Int64, nonblock: Int32, mut code: Int32) -> Int32 as "dm_proc_wait"
+  def rt_sleep_ns(ns: Int64) as "dm_rt_sleep_ns"
+end
+
+struct File
+  fd: Int32
+end
+
+impl File
+  def open_readonly(path: Str) -> File
+    fd = dm_rt.fs_open(path, 0_i32, 0_i32)
+    File.new(fd: fd)
+  end
+
+  def close_now!
+    if @fd >= 0_i32
+      _rc = dm_rt.fs_close(@fd)
+      @fd = -1_i32
+    end
+  end
+end
+
+impl Drop for File
+  def drop!
+    if @fd >= 0_i32
+      _rc = dm_rt.fs_close(@fd)
+      @fd = -1_i32
+    end
+  end
+end
+
+def main -> Int64
+  # 1. Array[UInt8].resize! + .as_mut_ptr + Ffi.bytes_from_ptr + Ffi.string_from_ptr
+  buf = Array[UInt8].new
+  buf.resize!(8_u64)
+  assert(buf.size == 8_u64)
+  buf[0] = 68_u8  # 'D'
+  buf[1] = 101_u8 # 'e'
+  buf[2] = 109_u8 # 'm'
+  buf[3] = 97_u8  # 'a'
+  p: RawPtr = buf.as_mut_ptr
+  assert(!Ffi.null?(p))
+  b: Bytes = Ffi.bytes_from_ptr(p, 4_u64)
+  assert(b.size == 4_u64)
+  assert(b.byte_at(0_u64) == 68_u8)
+  assert(b.byte_at(3_u64) == 97_u8)
+  s: String = Ffi.string_from_ptr(p, 4_u64)
+  assert(s == "Dema")
+
+  # 2. Clock.sleep_ms & Clock.sleep_ns
+  t0 = Clock.monotonic_ns
+  Clock.sleep_ms(1)
+  Clock.sleep_ns(1000)
+  dm_rt.rt_sleep_ns(1000)
+  t1 = Clock.monotonic_ns
+  assert(t1 >= t0)
+
+  # 3. eprint builtin
+  eprint("")
+
+  # 4. extern_spec("dm_rt") with mut String, Str, String->Str coercion, mut Array[String], mut Int32
+  cwd = ""
+  dm_rt.os_cwd(mut cwd)
+  assert(cwd.size > 0_u64)
+  assert(dm_rt.os_pid > 0)
+
+  entries = Array[String].new
+  rc_dir = dm_rt.fs_read_dir(mut entries, cwd)
+  assert(rc_dir == 0_i32)
+  assert(entries.size > 0_u64)
+
+  # mut Int32 out-param (waiting on invalid pid returns error, tests pointer ABI cleanly)
+  exit_code: Int32 = 99_i32
+  _w = dm_rt.proc_wait(-999999, 1_i32, mut exit_code)
+
+  # 5. Legacy File.exists? coexists with struct File (`File.new`, `File.open_readonly`, Drop)
+  assert(File.exists?("/dev/null"))
+  f = File.open_readonly("/dev/null")
+  assert(f.fd >= 0_i32)
+
+  puts "PHASE0_BUILTINS_OK"
+  0
+end
+"##;
+        let checked = check_str(dm_src).expect("typecheck ok");
+        let ir = emit_llvm_ir(&checked, &CodegenOptions::default()).expect("ir ok");
+        assert!(ir.contains("call void @dm_rt_array_resize_u8("));
+        assert!(ir.contains("call void @dm_rt_ffi_bytes_from_ptr("));
+        assert!(ir.contains("call void @dm_rt_ffi_string_from_ptr("));
+        assert!(ir.contains("call void @dm_rt_sleep_ns("));
+        assert!(ir.contains("call void @dm_rt_eprint_str("));
+        // Duplicate runtime decl dedup check: dm_rt_sleep_ns must only be declared ONCE
+        assert_eq!(
+            ir.matches("declare void @dm_rt_sleep_ns(").count(),
+            1,
+            "duplicate declare for @dm_rt_sleep_ns!"
+        );
+
+        let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+        assert_eq!(stdout, "PHASE0_BUILTINS_OK");
     }
 }

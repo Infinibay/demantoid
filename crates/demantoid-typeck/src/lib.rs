@@ -151,6 +151,9 @@ impl Ty {
         }
         match (self, target) {
             (Ty::Array(a), Ty::Array(b)) => a.can_coerce_to(b),
+            (Ty::FixedArray(a, n1), Ty::FixedArray(b, n2)) => {
+                a.can_coerce_to(b) && (n1.is_none() || n2.is_none() || n1 == n2)
+            }
             (Ty::Pool(a), Ty::Pool(b)) => a.can_coerce_to(b),
             (Ty::Handle(a), Ty::Handle(b)) => a.can_coerce_to(b),
             (Ty::Option(a), Ty::Option(b)) => a.can_coerce_to(b),
@@ -1331,8 +1334,16 @@ impl Checker {
                             ));
                         } else if (bname == "Math" && field == "fmt_f64")
                             || (bname == "Env" && matches!(field.as_str(), "arg" | "get"))
-                            || (bname == "Ffi" && matches!(field.as_str(), "from_cstr" | "alloc"))
-                            || bname == "File"
+                            || (bname == "Ffi"
+                                && matches!(
+                                    field.as_str(),
+                                    "from_cstr" | "string_from_ptr" | "alloc"
+                                ))
+                            || (bname == "File"
+                                && matches!(
+                                    field.as_str(),
+                                    "read" | "write" | "exists?" | "append" | "remove" | "size"
+                                ))
                         {
                             self.errors.push(Diagnostic::new(
                                 format!(
@@ -1354,6 +1365,7 @@ impl Checker {
                         ("Bits", "popcount" | "clz" | "ctz" | "bswap64") => Some(Ty::UInt64),
                         ("Bits", "bswap32") => Some(Ty::UInt32),
                         ("Clock", "now_ms" | "monotonic_ns") => Some(Ty::Int64),
+                        ("Clock", "sleep_ms" | "sleep_ns") => Some(Ty::Unit),
                         ("Env", "args_count") => Some(Ty::Int64),
                         ("Env", "arg" | "get") => Some(Ty::String),
                         ("Env", "has?") => Some(Ty::Bool),
@@ -1362,40 +1374,71 @@ impl Checker {
                         ("File", "size") => Some(Ty::Int64),
                         ("Ffi", "null" | "alloc") => Some(Ty::RawPtr),
                         ("Ffi", "null?") => Some(Ty::Bool),
-                        ("Ffi", "from_cstr") => Some(Ty::String),
+                        ("Ffi", "from_cstr" | "string_from_ptr") => Some(Ty::String),
+                        ("Ffi", "bytes_from_ptr") => Some(Ty::Bytes),
                         ("Ffi", "cstr_len") => Some(Ty::UInt64),
                         ("Ffi", "free") => Some(Ty::Unit),
                         _ => self
                             .methods
                             .get(&(bname.clone(), field.clone()))
-                            .map(|sig| sig.ret.clone()),
+                            .map(|sig| sig.ret.clone())
+                            .or_else(|| self.resolve_constructor_type(base, field)),
                     };
                     if let Some(ty) = static_builtin_ty {
-                        let origin = if ty.is_copy() && !ty.is_view() {
+                        let origin = if ty.is_copy() || ty.is_view() {
                             Origin::StaticLit
                         } else {
                             Origin::LocalOwned
                         };
                         return (ty, origin);
                     }
-                } else if self.no_alloc {
-                    if let Some(root) = Self::extract_root_ident(base) {
-                        if matches!(
-                            root,
-                            "Array" | "StringBuf" | "Hash" | "Pool" | "Shared"
-                        ) && matches!(field.as_str(), "new" | "with_capacity")
-                        {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "`{root}.{field}` allocates on the heap, which is forbidden in a `no_alloc` module"
-                                ),
-                                expr.span,
-                            ));
+                } else {
+                    if self.no_alloc {
+                        if let Some(root) = Self::extract_root_ident(base) {
+                            if matches!(
+                                root,
+                                "Array" | "StringBuf" | "Hash" | "Pool" | "Shared"
+                            ) && matches!(field.as_str(), "new" | "with_capacity")
+                            {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "`{root}.{field}` allocates on the heap, which is forbidden in a `no_alloc` module"
+                                    ),
+                                    expr.span,
+                                ));
+                            }
+                        }
+                    }
+                    if let ExprKind::Call {
+                        callee,
+                        type_args,
+                        args,
+                        block,
+                    } = &base.kind
+                    {
+                        if !type_args.is_empty() && args.is_empty() && block.is_none() {
+                            if let ExprKind::Ident(bname) = &callee.kind {
+                                let static_ty = self
+                                    .methods
+                                    .get(&(bname.clone(), field.clone()))
+                                    .map(|sig| sig.ret.clone())
+                                    .or_else(|| self.resolve_constructor_type(base, field));
+                                if let Some(ty) = static_ty {
+                                    let origin = if ty.is_copy() || ty.is_view() {
+                                        Origin::StaticLit
+                                    } else {
+                                        Origin::LocalOwned
+                                    };
+                                    return (ty, origin);
+                                }
+                            }
                         }
                     }
                 }
                 let (bty, borigin) = self.check_expr(base, env, ctx);
-                if self.no_alloc && matches!(field.as_str(), "to_string" | "clone" | "push!") {
+                if self.no_alloc
+                    && matches!(field.as_str(), "to_string" | "clone" | "push!" | "resize!")
+                {
                     if matches!(bty, Ty::Str | Ty::String | Ty::Array(_)) {
                         self.errors.push(Diagnostic::new(
                             format!("method `.{field}` may allocate on the heap, which is forbidden in a `no_alloc` module"),
@@ -1453,7 +1496,13 @@ impl Checker {
                             Ty::Float64
                         }
                         "to_f32" => Ty::Float32,
+                        "to_i8" => Ty::Int8,
+                        "to_i16" => Ty::Int16,
+                        "to_i32" => Ty::Int32,
                         "to_i64" | "to_int" => Ty::Int64,
+                        "to_u8" => Ty::UInt8,
+                        "to_u16" => Ty::UInt16,
+                        "to_u32" => Ty::UInt32,
                         "to_u64" | "to_size" => Ty::UInt64,
                         "nan?" | "is_nan?" | "finite?" | "is_finite?" => Ty::Bool,
                         _ => Ty::Unknown,
@@ -1466,11 +1515,15 @@ impl Checker {
                     | Ty::UInt32
                     | Ty::UInt16
                     | Ty::UInt8 => match field.as_str() {
+                        "to_i8" => Ty::Int8,
+                        "to_i16" => Ty::Int16,
+                        "to_i32" => Ty::Int32,
+                        "to_i64" | "to_int" | "abs" => Ty::Int64,
                         "to_u8" => Ty::UInt8,
                         "to_u16" => Ty::UInt16,
                         "to_u32" => Ty::UInt32,
                         "to_u64" | "to_size" => Ty::UInt64,
-                        "to_i64" | "to_int" | "abs" => Ty::Int64,
+                        "to_f32" => Ty::Float32,
                         "to_f64" => Ty::Float64,
                         _ => Ty::Unknown,
                     },
@@ -1514,7 +1567,14 @@ impl Checker {
                     Ty::Array(_) => match field.as_str() {
                         "size" | "len" => Ty::UInt64,
                         "empty?" => Ty::Bool,
-                        "clear!" | "push!" | "reverse!" => Ty::Unit,
+                        "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
+                        "clear!" | "push!" | "reverse!" | "resize!" => Ty::Unit,
+                        _ => Ty::Unknown,
+                    },
+                    Ty::FixedArray(_, _) => match field.as_str() {
+                        "size" | "len" => Ty::UInt64,
+                        "empty?" => Ty::Bool,
+                        "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
                         _ => Ty::Unknown,
                     },
                     _ => Ty::Unknown,
@@ -1532,25 +1592,6 @@ impl Checker {
                 block,
                 ..
             } => {
-                // Check `no_alloc` heap constructors like `Array.new`, `StringBuf.new`, `Pool.new`
-                if self.no_alloc {
-                    if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
-                        let base_name = Self::extract_root_ident(base).unwrap_or("");
-                        if matches!(
-                            base_name,
-                            "Array" | "StringBuf" | "Hash" | "Pool" | "Shared"
-                        ) && matches!(field.as_str(), "new" | "with_capacity")
-                        {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "`{base_name}.{field}` allocates on the heap, which is forbidden in a `no_alloc` module"
-                                ),
-                                expr.span,
-                            ));
-                        }
-                    }
-                }
-
                 // MVS Rule 3: Exclusive mutability — check no two `mut` args alias the same root var,
                 // and no var is passed both `mut` and borrowed in the same call!
                 let mut mut_roots: HashMap<String, Span> = HashMap::new();
@@ -1641,6 +1682,11 @@ impl Checker {
                                 name: st.name.clone(),
                                 is_view: st.is_view,
                             }
+                        } else if matches!(
+                            name.as_str(),
+                            "puts" | "print" | "eputs" | "eprint" | "assert"
+                        ) {
+                            Ty::Unit
                         } else if name == "Ok" {
                             Ty::Result(Box::new(first_arg_ty), Box::new(Ty::Unknown))
                         } else if name == "Err" {
@@ -1651,24 +1697,14 @@ impl Checker {
                             Ty::Unknown
                         }
                     }
-                    ExprKind::FieldAccess { base, field, .. } if field == "new" => {
-                        if let Some(root) = Self::extract_root_ident(base) {
-                            if let Some(st) = self.structs.get(root) {
-                                Ty::Struct {
-                                    name: st.name.clone(),
-                                    is_view: st.is_view,
-                                }
-                            } else if root == "StringBuf" {
-                                Ty::StringBuf
-                            } else if root == "Array" {
-                                Ty::Array(Box::new(Ty::Unknown))
-                            } else if root == "Pool" {
-                                Ty::Pool(Box::new(Ty::Unknown))
-                            } else {
-                                callee_ty
-                            }
-                        } else {
+                    ExprKind::FieldAccess { base, field, .. }
+                        if matches!(field.as_str(), "new" | "with_capacity" | "filled") =>
+                    {
+                        if !matches!(callee_ty, Ty::Unknown) {
                             callee_ty
+                        } else {
+                            self.resolve_constructor_type(base, field)
+                                .unwrap_or(callee_ty)
                         }
                     }
                     _ => callee_ty,
@@ -1919,6 +1955,53 @@ impl Checker {
         }
     }
 
+    fn resolve_constructor_type(&self, base: &Expr, field: &str) -> Option<Ty> {
+        if !matches!(field, "new" | "with_capacity" | "filled") {
+            return None;
+        }
+        let (root, type_args): (&str, &[TypeArg]) = match &base.kind {
+            ExprKind::Ident(name) => (name.as_str(), &[]),
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+                block,
+            } if !type_args.is_empty() && args.is_empty() && block.is_none() => {
+                match &callee.kind {
+                    ExprKind::Ident(name) => (name.as_str(), type_args.as_slice()),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let first_ty = type_args
+            .first()
+            .and_then(|a| match a {
+                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                _ => None,
+            })
+            .unwrap_or(Ty::Unknown);
+        match root {
+            "StringBuf" => Some(Ty::StringBuf),
+            "Array" => Some(Ty::Array(Box::new(first_ty))),
+            "Pool" => Some(Ty::Pool(Box::new(first_ty))),
+            "FixedArray" => {
+                let len = type_args.get(1).and_then(|a| match a {
+                    TypeArg::ConstExpr(Expr {
+                        kind: ExprKind::IntLit(s),
+                        ..
+                    }) => s.replace('_', "").parse::<usize>().ok(),
+                    _ => None,
+                });
+                Some(Ty::FixedArray(Box::new(first_ty), len))
+            }
+            _ => self.structs.get(root).map(|st| Ty::Struct {
+                name: st.name.clone(),
+                is_view: st.is_view,
+            }),
+        }
+    }
+
     fn extract_root_ident(expr: &Expr) -> Option<&str> {
         match &expr.kind {
             ExprKind::Ident(s) => Some(s.as_str()),
@@ -2108,5 +2191,183 @@ end
                 panic!("Typecheck failed for {name}:\n{}", rendered.join("\n\n"));
             }
         }
+    }
+
+    #[test]
+    fn typechecks_phase0_builtins_and_generic_array_preservation() {
+        let ok_src = r#"
+module Phase0Builtins
+
+def slice_from_param(ptr: RawPtr, len: Size) -> Bytes
+  Ffi.bytes_from_ptr(ptr, len)
+end
+
+def main
+  u1: Unit = Clock.sleep_ms(5)
+  u2: Unit = Clock.sleep_ns(1000)
+  u3: Unit = eprint("diagnostic")
+
+  buf = Array[UInt8].with_capacity(32)
+  u4: Unit = buf.resize!(16)
+  p: RawPtr = buf.as_mut_ptr
+  b: Bytes = Ffi.bytes_from_ptr(p, 16)
+  s: String = Ffi.string_from_ptr(p, 16)
+  n: Size = b.size
+  m: Size = s.size
+
+  nums = Array[Int64].new
+  p2: RawPtr = nums.as_mut_ptr
+  _done = (u1, u2, u3, u4, n, m, p2)
+end
+"#;
+        check_str(ok_src).expect("Phase 0 builtins must typecheck cleanly");
+
+        let bad_bytes = r#"
+module BadBytes
+def bad(p: RawPtr)
+  x: Int64 = Ffi.bytes_from_ptr(p, 4)
+end
+"#;
+        let errs = check_str(bad_bytes).expect_err("Bytes must not coerce to Int64");
+        assert!(errs[0].message.contains("type mismatch"));
+
+        let bad_eprint = r#"
+module BadEprint
+def bad
+  x: Int64 = eprint("err")
+end
+"#;
+        let errs2 = check_str(bad_eprint).expect_err("eprint returns Unit, not Int64");
+        assert!(errs2[0].message.contains("type mismatch"));
+
+        let bad_sleep = r#"
+module BadSleep
+def bad
+  x: Int64 = Clock.sleep_ms(10)
+end
+"#;
+        let errs3 = check_str(bad_sleep).expect_err("Clock.sleep_ms returns Unit, not Int64");
+        assert!(errs3[0].message.contains("type mismatch"));
+    }
+
+    #[test]
+    fn no_alloc_allows_phase0_safe_builtins_and_rejects_allocating_ones() {
+        let good = r#"
+module EmbeddedPhase0Ok
+  no_alloc
+
+def poll(buf: Array[UInt8], n: Size) -> Bytes
+  Clock.sleep_ms(1)
+  Clock.sleep_ns(500)
+  eprint("tick")
+  p: RawPtr = buf.as_mut_ptr
+  Ffi.bytes_from_ptr(p, n)
+end
+"#;
+        check_str(good).expect("no_alloc-safe Phase 0 builtins must pass");
+
+        let bad_str_ptr = r#"
+module EmbeddedBadStringFromPtr
+  no_alloc
+def bad(p: RawPtr, n: Size) -> String
+  Ffi.string_from_ptr(p, n)
+end
+"#;
+        let errs = check_str(bad_str_ptr).expect_err("Ffi.string_from_ptr in no_alloc must fail");
+        assert!(errs[0].message.contains("no_alloc"));
+
+        let bad_resize = r#"
+module EmbeddedBadResize
+  no_alloc
+def bad(mut buf: Array[UInt8])
+  buf.resize!(64)
+end
+"#;
+        let errs2 = check_str(bad_resize).expect_err("Array.resize! in no_alloc must fail");
+        assert!(errs2[0].message.contains("no_alloc"));
+    }
+
+    #[test]
+    fn extern_spec_accepts_mut_args_for_ffi_types() {
+        let src = r#"
+module ExternMutArgs
+
+extern_spec("sys")
+  def fill_all(
+    mut a: Int32,
+    mut b: Int64,
+    mut s: String,
+    mut arr: Array[UInt8],
+    mut view: Str,
+    mut ptr: RawPtr
+  ) -> Int32 as "sys_fill_all"
+end
+
+def run -> Int32
+  a: Int32 = 1
+  b: Int64 = 2
+  s: String = "hello"
+  arr = Array[UInt8].new
+  view: Str = "world"
+  ptr: RawPtr = Ffi.null
+  rc: Int32 = trusted(reason: "test extern_spec mut args") do
+    sys.fill_all(mut a, mut b, mut s, mut arr, mut view, mut ptr)
+  end
+  rc
+end
+"#;
+        check_str(src).expect("extern_spec with mut args must typecheck cleanly");
+    }
+
+    #[test]
+    fn file_struct_coexists_with_legacy_file_builtins() {
+        let src = r#"
+module FsCoexist
+
+struct File
+  fd: Int32
+end
+
+impl File
+  pub def open(path: Str) -> Result[File, Str]
+    Ok(File.new(fd: 3))
+  end
+
+  pub def create(path: Str) -> Result[File, Str]
+    Ok(File.new(fd: 4))
+  end
+
+  pub def open_with(path: Str, flags: Int32) -> Result[File, Str]
+    Ok(File.new(fd: 5))
+  end
+
+  pub def read!(mut buf: Array[UInt8]) -> Int64
+    @fd.to_i64
+  end
+
+  pub def write!(data: Str) -> Int64
+    data.size.to_i64
+  end
+end
+
+def main
+  # Legacy 6 File.* builtins continue to work
+  s: String = File.read("a.txt")
+  ok: Bool = File.exists?("a.txt")
+  sz: Int64 = File.size("a.txt")
+
+  # Struct File constructors, static methods, and instance methods work without conflict
+  f0: File = File.new(fd: 1)
+  r1: Result[File, Str] = File.open("a.txt")
+  r2: Result[File, Str] = File.create("b.txt")
+  r3: Result[File, Str] = File.open_with("c.txt", 0)
+  f1: File = r1.unwrap
+  buf = Array[UInt8].new
+  n1: Int64 = f1.read!(mut buf)
+  n2: Int64 = f0.write!("hi")
+  _all = (s, ok, sz, r2, r3, n1, n2)
+end
+"#;
+        check_str(src).expect("struct File and legacy File.* builtins must coexist cleanly");
     }
 }

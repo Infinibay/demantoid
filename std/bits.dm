@@ -2,7 +2,7 @@
 # 100% `no_alloc`: zero heap allocations, cross-compilable to x86_64/x86/arm64/arm32.
 
 module StdBits
-  no_alloc
+no_alloc
 
 # Hardware-accelerated bit operations (wrapping `Bits.*` builtins)
 pub def bit_popcount(x: UInt64) -> UInt64 = Bits.popcount(x)
@@ -120,7 +120,7 @@ end
 
 impl BitSet256
   pub def new -> BitSet256
-    BitSet256.new(words: FixedArray.filled(0_u64))
+    BitSet256.new(words: FixedArray[UInt64, 4].filled(0_u64))
   end
 
   pub def set!(pos: UInt64)
@@ -153,6 +153,80 @@ impl BitSet256
   pub def empty? -> Bool
     @words[0] == 0_u64 && @words[1] == 0_u64 && @words[2] == 0_u64 && @words[3] == 0_u64
   end
+
+  pub def toggle!(pos: UInt64)
+    if pos < 256_u64
+      wi = (pos >> 6_u64).to_size
+      bi = pos & 63_u64
+      @words[wi] = @words[wi] ^ (1_u64 << bi)
+    end
+  end
+
+  pub def clear_all!
+    @words[0] = 0_u64
+    @words[1] = 0_u64
+    @words[2] = 0_u64
+    @words[3] = 0_u64
+  end
+
+  pub def union(other: BitSet256) -> BitSet256
+    out = BitSet256.new
+    out.words[0] = @words[0] | other.words[0]
+    out.words[1] = @words[1] | other.words[1]
+    out.words[2] = @words[2] | other.words[2]
+    out.words[3] = @words[3] | other.words[3]
+    out
+  end
+
+  pub def intersect(other: BitSet256) -> BitSet256
+    out = BitSet256.new
+    out.words[0] = @words[0] & other.words[0]
+    out.words[1] = @words[1] & other.words[1]
+    out.words[2] = @words[2] & other.words[2]
+    out.words[3] = @words[3] & other.words[3]
+    out
+  end
+end
+
+# SWAR O(1) 64-bit bit reversal
+pub def bit_reverse64(x: UInt64) -> UInt64
+  v = x
+  v = ((v >> 1_u64) & 0x5555555555555555_u64) | ((v & 0x5555555555555555_u64) << 1_u64)
+  v = ((v >> 2_u64) & 0x3333333333333333_u64) | ((v & 0x3333333333333333_u64) << 2_u64)
+  v = ((v >> 4_u64) & 0x0F0F0F0F0F0F0F0F_u64) | ((v & 0x0F0F0F0F0F0F0F0F_u64) << 4_u64)
+  Bits.bswap64(v)
+end
+
+# Parallel bit extract (BMI2 PEXT semantics): packs bits selected by `mask` into LSBs
+pub def bit_extract_u64(x: UInt64, mask: UInt64) -> UInt64
+  res: UInt64 = 0_u64
+  bb: UInt64 = 1_u64
+  m = mask
+  while m != 0_u64
+    lsb = m & (0_u64 - m)
+    if (x & lsb) != 0_u64
+      res = res | bb
+    end
+    bb = bb << 1_u64
+    m = m & (m - 1_u64)
+  end
+  res
+end
+
+# Parallel bit deposit (BMI2 PDEP semantics): scatters LSBs of `x` into `mask` positions
+pub def bit_deposit_u64(x: UInt64, mask: UInt64) -> UInt64
+  res: UInt64 = 0_u64
+  bb: UInt64 = 1_u64
+  m = mask
+  while m != 0_u64
+    lsb = m & (0_u64 - m)
+    if (x & bb) != 0_u64
+      res = res | lsb
+    end
+    bb = bb << 1_u64
+    m = m & (m - 1_u64)
+  end
+  res
 end
 
 # Verified arithmetic kernels (Lean 4)

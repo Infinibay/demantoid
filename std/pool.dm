@@ -80,4 +80,9 @@ impl PoolStats
     return 0 if @capacity == 0_u64
     ((@active * 100_u64) / @capacity).to_i64
   end
+
+  pub def free_pct -> Int64
+    return 0 if @capacity == 0_u64
+    ((@free_slots * 100_u64) / @capacity).to_i64
+  end
 end

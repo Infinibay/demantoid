@@ -409,6 +409,25 @@ pub def json_unescape(raw: Str) -> String
         h3 = json_hex_val(t.byte_at(i + 5))
         if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0
           cp = (h0 * 4096) + (h1 * 256) + (h2 * 16) + h3
+          # Handle UTF-16 surrogate pair: \uD800..\uDBFF followed by \uDC00..\uDFFF
+          if cp >= 0xD800 && cp <= 0xDBFF && i + 11 < limit && t.byte_at(i + 6) == 92_u8 && t.byte_at(i + 7) == 117_u8
+            l0 = json_hex_val(t.byte_at(i + 8))
+            l1 = json_hex_val(t.byte_at(i + 9))
+            l2 = json_hex_val(t.byte_at(i + 10))
+            l3 = json_hex_val(t.byte_at(i + 11))
+            if l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0
+              lo_cp = (l0 * 4096) + (l1 * 256) + (l2 * 16) + l3
+              if lo_cp >= 0xDC00 && lo_cp <= 0xDFFF
+                full_cp = 0x10000 + ((cp - 0xD800) * 1024) + (lo_cp - 0xDC00)
+                buf.push_byte!((240 + (full_cp / 262144)).to_u8)
+                buf.push_byte!((128 + ((full_cp / 4096) % 64)).to_u8)
+                buf.push_byte!((128 + ((full_cp / 64) % 64)).to_u8)
+                buf.push_byte!((128 + (full_cp % 64)).to_u8)
+                i += 12
+                next
+              end
+            end
+          end
           if cp <= 127
             buf.push_byte!(cp.to_u8)
           elsif cp <= 2047
@@ -549,7 +568,12 @@ pub def json_get_raw(json: Str, key: Str) -> Str
     return "" if c != 34_u8
     key_end = json_skip_string_fast(json, i, len)
     return "" if key_end < 0
-    matched = (key_end - i - 2 == key_len) && (json.slice(i + 1, key_end - 1) == key)
+    raw_key_inner = json.slice(i + 1, key_end - 1)
+    matched = if raw_key_inner.index_of('\\') < 0
+      (key_end - i - 2 == key_len) && (raw_key_inner == key)
+    else
+      json_unescape(json.slice(i, key_end)) == key
+    end
 
     i = key_end
     return "" if i >= len
@@ -860,4 +884,406 @@ impl JsonArrayBuilder
     @buf.push_byte!(93_u8)
     @buf.freeze
   end
+end
+
+# ---------------------------------------------------------------------------
+# JSON v2 Additions: Pretty-Printer, Minifier, RFC 6901 JSON Pointer,
+# Offset-Reporting Validator, and Single-Pass Flat-Arena DOM
+# ---------------------------------------------------------------------------
+
+def json_push_indent!(mut buf: StringBuf, spaces: Int64)
+  i = 0
+  while i < spaces
+    buf.push_byte!(32_u8)
+    i += 1
+  end
+end
+
+# Strips all insignificant whitespace outside string literals
+pub def json_minify(raw: Str) -> String
+  len = raw.size.to_int
+  buf = StringBuf.with_capacity(len.to_size)
+  in_str = false
+  i = 0
+  while i < len
+    b = raw.byte_at(i)
+    if in_str
+      buf.push_byte!(b)
+      if b == 92_u8 && i + 1 < len
+        i += 1
+        buf.push_byte!(raw.byte_at(i))
+      elsif b == 34_u8
+        in_str = false
+      end
+    else
+      if b == 34_u8
+        in_str = true
+        buf.push_byte!(b)
+      elsif !json_is_ws?(b)
+        buf.push_byte!(b)
+      end
+    end
+    i += 1
+  end
+  buf.freeze
+end
+
+# Pretty-prints a JSON value with `indent` spaces per nesting level
+pub def json_pretty(raw: Str, indent: Int64) -> String
+  step = if indent < 0 then 0 else indent end
+  len = raw.size.to_int
+  buf = StringBuf.with_capacity((len * 2 + 16).to_size)
+  depth = 0
+  in_str = false
+  i = 0
+  while i < len
+    b = raw.byte_at(i)
+    if in_str
+      buf.push_byte!(b)
+      if b == 92_u8 && i + 1 < len
+        i += 1
+        buf.push_byte!(raw.byte_at(i))
+      elsif b == 34_u8
+        in_str = false
+      end
+      i += 1
+    elsif json_is_ws?(b)
+      i += 1
+    elsif b == 34_u8
+      in_str = true
+      buf.push_byte!(b)
+      i += 1
+    elsif b == 123_u8 || b == 91_u8
+      close_ch = if b == 123_u8 then 125_u8 else 93_u8 end
+      nxt = json_skip_ws_len(raw, i + 1, len)
+      if nxt < len && raw.byte_at(nxt) == close_ch
+        buf.push_byte!(b)
+        buf.push_byte!(close_ch)
+        i = nxt + 1
+      else
+        buf.push_byte!(b)
+        depth += 1
+        buf.push_byte!(10_u8)
+        json_push_indent!(mut buf, depth * step)
+        i += 1
+      end
+    elsif b == 125_u8 || b == 93_u8
+      if depth > 0
+        depth -= 1
+      end
+      buf.push_byte!(10_u8)
+      json_push_indent!(mut buf, depth * step)
+      buf.push_byte!(b)
+      i += 1
+    elsif b == 44_u8
+      buf.push_byte!(44_u8)
+      buf.push_byte!(10_u8)
+      json_push_indent!(mut buf, depth * step)
+      i += 1
+    elsif b == 58_u8
+      buf << ": "
+      i += 1
+    else
+      buf.push_byte!(b)
+      i += 1
+    end
+  end
+  buf.freeze
+end
+
+# RFC 6901 JSON Pointer unescaping (`~1` -> `/`, `~0` -> `~`)
+def json_pointer_unescape_seg(seg: Str) -> String
+  return seg.to_string if seg.index_of('~') < 0
+  len = seg.size.to_int
+  buf = StringBuf.with_capacity(len.to_size)
+  i = 0
+  while i < len
+    b = seg.byte_at(i)
+    if b == 126_u8 && i + 1 < len
+      nxt = seg.byte_at(i + 1)
+      if nxt == 49_u8
+        buf.push_byte!(47_u8)
+        i += 2
+        next
+      elsif nxt == 48_u8
+        buf.push_byte!(126_u8)
+        i += 2
+        next
+      end
+    end
+    buf.push_byte!(b)
+    i += 1
+  end
+  buf.freeze
+end
+
+def json_is_nonneg_int?(s: Str) -> Bool
+  len = s.size.to_int
+  return false if len == 0
+  if len > 1 && s.byte_at(0) == 48_u8
+    return false
+  end
+  i = 0
+  while i < len
+    return false if !json_is_digit?(s.byte_at(i))
+    i += 1
+  end
+  true
+end
+
+# Evaluates an RFC 6901 JSON Pointer (e.g. "/users/0/name", "" for root) returning raw JSON slice
+pub def json_pointer(raw: Str, ptr: Str) -> Str
+  return raw.trim if ptr.empty?
+  return "" if ptr.byte_at(0) != 47_u8
+  cur = raw.trim
+  rest = ptr.slice(1, ptr.size)
+  while true
+    return "" if cur.empty?
+    slash = rest.index_of('/')
+    seg_raw = if slash < 0 then rest else rest.slice(0, slash) end
+    seg = json_pointer_unescape_seg(seg_raw)
+    c0 = cur.byte_at(0)
+    if c0 == 123_u8
+      cur = json_get_raw(cur, seg)
+    elsif c0 == 91_u8
+      return "" if !json_is_nonneg_int?(seg)
+      cur = json_array_get(cur, seg.to_i64)
+    else
+      return ""
+    end
+    break if slash < 0
+    rest = rest.slice(slash + 1, rest.size)
+  end
+  cur
+end
+
+# Strict RFC 8259 validator returning byte offset & diagnostic on syntax error
+def json_validate_val_err(s: Str, start: Int64, len: Int64, depth: Int64) -> Result[Int64, String]
+  return Err("JSON nesting depth exceeds 64 at byte #{start}") if depth > 64
+  i = json_skip_ws_len(s, start, len)
+  return Err("unexpected end of JSON input at byte #{i}") if i >= len
+  b = s.byte_at(i)
+  if b == 34_u8
+    end_s = json_parse_string_body(s, i, len)
+    return Err("invalid JSON string starting at byte #{i}") if end_s < 0
+    Ok(end_s)
+  elsif b == 123_u8
+    i = json_skip_ws_len(s, i + 1, len)
+    return Err("unclosed JSON object at byte #{i}") if i >= len
+    return Ok(i + 1) if s.byte_at(i) == 125_u8
+    while true
+      return Err("expected string key in JSON object at byte #{i}") if s.byte_at(i) != 34_u8
+      k_end = json_parse_string_body(s, i, len)
+      return Err("invalid JSON object key at byte #{i}") if k_end < 0
+      i = json_skip_ws_len(s, k_end, len)
+      return Err("expected ':' after key at byte #{i}") if i >= len || s.byte_at(i) != 58_u8
+      v_end = try json_validate_val_err(s, i + 1, len, depth + 1)
+      i = json_skip_ws_len(s, v_end, len)
+      return Err("unclosed JSON object at byte #{i}") if i >= len
+      c = s.byte_at(i)
+      if c == 125_u8
+        return Ok(i + 1)
+      elsif c == 44_u8
+        i = json_skip_ws_len(s, i + 1, len)
+        return Err("trailing comma in JSON object at byte #{i}") if i >= len || s.byte_at(i) == 125_u8
+      else
+        return Err("expected ',' or '}' in JSON object at byte #{i}")
+      end
+    end
+    Err("unclosed JSON object at byte #{i}")
+  elsif b == 91_u8
+    i = json_skip_ws_len(s, i + 1, len)
+    return Err("unclosed JSON array at byte #{i}") if i >= len
+    return Ok(i + 1) if s.byte_at(i) == 93_u8
+    while true
+      v_end = try json_validate_val_err(s, i, len, depth + 1)
+      i = json_skip_ws_len(s, v_end, len)
+      return Err("unclosed JSON array at byte #{i}") if i >= len
+      c = s.byte_at(i)
+      if c == 93_u8
+        return Ok(i + 1)
+      elsif c == 44_u8
+        i = json_skip_ws_len(s, i + 1, len)
+        return Err("trailing comma in JSON array at byte #{i}") if i >= len || s.byte_at(i) == 93_u8
+      else
+        return Err("expected ',' or ']' in JSON array at byte #{i}")
+      end
+    end
+    Err("unclosed JSON array at byte #{i}")
+  elsif b == 116_u8
+    if i + 4 <= len && s.slice(i, i + 4) == "true"
+      Ok(i + 4)
+    else
+      Err("invalid literal at byte #{i}")
+    end
+  elsif b == 102_u8
+    if i + 5 <= len && s.slice(i, i + 5) == "false"
+      Ok(i + 5)
+    else
+      Err("invalid literal at byte #{i}")
+    end
+  elsif b == 110_u8
+    if i + 4 <= len && s.slice(i, i + 4) == "null"
+      Ok(i + 4)
+    else
+      Err("invalid literal at byte #{i}")
+    end
+  elsif b == 45_u8 || json_is_digit?(b)
+    n_end = json_parse_number_len(s, i, len, b)
+    return Err("invalid JSON number at byte #{i}") if n_end < 0
+    Ok(n_end)
+  else
+    Err("unexpected token at byte #{i}")
+  end
+end
+
+pub def json_validate_err(raw: Str) -> Result[Bool, String]
+  len = raw.size.to_int
+  return Err("empty JSON input at byte 0") if len == 0
+  end_pos = try json_validate_val_err(raw, 0, len, 0)
+  after = json_skip_ws_len(raw, end_pos, len)
+  if after != len
+    Err("trailing characters after JSON value at byte #{after}")
+  else
+    Ok(true)
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Flat-Arena Single-Pass JSON DOM (`JsonNode`, `json_parse_dom`)
+# ---------------------------------------------------------------------------
+
+pub enum JsonKind = Null | Bool | Number | String | Array | Object
+
+pub struct JsonNode
+  kind: JsonKind
+  key: String
+  str_val: String
+  num_val: Float64
+  bool_val: Bool
+  parent: Int64
+  child_count: Int64
+end
+
+def json_dom_parse_value!(mut nodes: Array[JsonNode], s: Str, start: Int64, len: Int64, parent: Int64, key: String, depth: Int64) -> Result[Int64, String]
+  return Err("JSON DOM nesting depth exceeds 64 at byte #{start}") if depth > 64
+  i = json_skip_ws_len(s, start, len)
+  return Err("unexpected EOF in JSON DOM at byte #{i}") if i >= len
+  b = s.byte_at(i)
+
+  if b == 34_u8
+    end_s = json_parse_string_body(s, i, len)
+    return Err("invalid JSON string at byte #{i}") if end_s < 0
+    val = json_unescape(s.slice(i, end_s))
+    nodes.push!(JsonNode.new(kind: JsonKind::String, key: key, str_val: val, num_val: 0.0, bool_val: false, parent: parent, child_count: 0))
+    Ok(end_s)
+  elsif b == 123_u8
+    my_idx = nodes.size.to_int
+    nodes.push!(JsonNode.new(kind: JsonKind::Object, key: key, str_val: "", num_val: 0.0, bool_val: false, parent: parent, child_count: 0))
+    i = json_skip_ws_len(s, i + 1, len)
+    return Err("unclosed JSON object at byte #{i}") if i >= len
+    return Ok(i + 1) if s.byte_at(i) == 125_u8
+    cnt = 0
+    while true
+      return Err("expected object key at byte #{i}") if s.byte_at(i) != 34_u8
+      k_end = json_parse_string_body(s, i, len)
+      return Err("invalid object key at byte #{i}") if k_end < 0
+      child_key = json_unescape(s.slice(i, k_end))
+      i = json_skip_ws_len(s, k_end, len)
+      return Err("expected ':' at byte #{i}") if i >= len || s.byte_at(i) != 58_u8
+      v_end = try json_dom_parse_value!(mut nodes, s, i + 1, len, my_idx, child_key, depth + 1)
+      cnt += 1
+      i = json_skip_ws_len(s, v_end, len)
+      return Err("unclosed JSON object at byte #{i}") if i >= len
+      c = s.byte_at(i)
+      if c == 125_u8
+        nodes[my_idx] = JsonNode.new(kind: JsonKind::Object, key: key.to_string, str_val: "", num_val: 0.0, bool_val: false, parent: parent, child_count: cnt)
+        return Ok(i + 1)
+      elsif c == 44_u8
+        i = json_skip_ws_len(s, i + 1, len)
+        return Err("trailing comma in JSON object at byte #{i}") if i >= len || s.byte_at(i) == 125_u8
+      else
+        return Err("expected ',' or '}' at byte #{i}")
+      end
+    end
+    Err("unclosed JSON object at byte #{i}")
+  elsif b == 91_u8
+    my_idx = nodes.size.to_int
+    nodes.push!(JsonNode.new(kind: JsonKind::Array, key: key, str_val: "", num_val: 0.0, bool_val: false, parent: parent, child_count: 0))
+    i = json_skip_ws_len(s, i + 1, len)
+    return Err("unclosed JSON array at byte #{i}") if i >= len
+    return Ok(i + 1) if s.byte_at(i) == 93_u8
+    cnt = 0
+    while true
+      v_end = try json_dom_parse_value!(mut nodes, s, i, len, my_idx, "", depth + 1)
+      cnt += 1
+      i = json_skip_ws_len(s, v_end, len)
+      return Err("unclosed JSON array at byte #{i}") if i >= len
+      c = s.byte_at(i)
+      if c == 93_u8
+        nodes[my_idx] = JsonNode.new(kind: JsonKind::Array, key: key.to_string, str_val: "", num_val: 0.0, bool_val: false, parent: parent, child_count: cnt)
+        return Ok(i + 1)
+      elsif c == 44_u8
+        i = json_skip_ws_len(s, i + 1, len)
+        return Err("trailing comma in JSON array at byte #{i}") if i >= len || s.byte_at(i) == 93_u8
+      else
+        return Err("expected ',' or ']' at byte #{i}")
+      end
+    end
+    Err("unclosed JSON array at byte #{i}")
+  elsif b == 116_u8 && i + 4 <= len && s.slice(i, i + 4) == "true"
+    nodes.push!(JsonNode.new(kind: JsonKind::Bool, key: key, str_val: "true", num_val: 0.0, bool_val: true, parent: parent, child_count: 0))
+    Ok(i + 4)
+  elsif b == 102_u8 && i + 5 <= len && s.slice(i, i + 5) == "false"
+    nodes.push!(JsonNode.new(kind: JsonKind::Bool, key: key, str_val: "false", num_val: 0.0, bool_val: false, parent: parent, child_count: 0))
+    Ok(i + 5)
+  elsif b == 110_u8 && i + 4 <= len && s.slice(i, i + 4) == "null"
+    nodes.push!(JsonNode.new(kind: JsonKind::Null, key: key, str_val: "null", num_val: 0.0, bool_val: false, parent: parent, child_count: 0))
+    Ok(i + 4)
+  elsif b == 45_u8 || json_is_digit?(b)
+    n_end = json_parse_number_len(s, i, len, b)
+    return Err("invalid JSON number at byte #{i}") if n_end < 0
+    num_s = s.slice(i, n_end)
+    nodes.push!(JsonNode.new(kind: JsonKind::Number, key: key, str_val: num_s.to_string, num_val: num_s.to_f64, bool_val: false, parent: parent, child_count: 0))
+    Ok(n_end)
+  else
+    Err("unexpected token in JSON DOM at byte #{i}")
+  end
+end
+
+pub def json_parse_dom(raw: Str) -> Result[Array[JsonNode], String]
+  len = raw.size.to_int
+  return Err("empty JSON input at byte 0") if len == 0
+  nodes = Array[JsonNode].new
+  end_pos = try json_dom_parse_value!(mut nodes, raw, 0, len, -1, "", 0)
+  after = json_skip_ws_len(raw, end_pos, len)
+  return Err("trailing characters after JSON value at byte #{after}") if after != len
+  Ok(nodes)
+end
+
+pub def json_dom_get_child(nodes: Array[JsonNode], parent_idx: Int64, key: Str) -> Int64
+  n = nodes.size.to_int
+  i = parent_idx + 1
+  while i < n
+    if nodes[i].parent == parent_idx && nodes[i].key == key
+      return i
+    end
+    i += 1
+  end
+  -1
+end
+
+pub def json_dom_array_at(nodes: Array[JsonNode], parent_idx: Int64, elem_idx: Int64) -> Int64
+  return -1 if elem_idx < 0
+  n = nodes.size.to_int
+  seen = 0
+  i = parent_idx + 1
+  while i < n
+    if nodes[i].parent == parent_idx
+      return i if seen == elem_idx
+      seen += 1
+    end
+    i += 1
+  end
+  -1
 end

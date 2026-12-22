@@ -21,7 +21,7 @@ fn parse_theorem_counts(stdout: &str) -> Option<(usize, usize)> {
 }
 
 #[test]
-fn checks_all_38_std_modules() {
+fn checks_all_76_std_modules() {
     let root = repo_root();
     let dm = dm_bin();
 
@@ -32,7 +32,7 @@ fn checks_all_38_std_modules() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "dm"))
         .collect();
     std_files.sort();
-    assert_eq!(std_files.len(), 38, "expected 38 std/*.dm modules");
+    assert_eq!(std_files.len(), 76, "expected 76 std/*.dm modules");
 
     for f in std_files {
         let out = Command::new(&dm)
@@ -51,41 +51,81 @@ fn checks_all_38_std_modules() {
 }
 
 #[test]
-fn verifies_all_24_std_modules_in_lean4() {
+fn verifies_all_64_std_modules_in_lean4() {
     let root = repo_root();
     let dm = dm_bin();
 
     let verified_files = [
-        "std/prelude.dm",
-        "std/region.dm",
-        "std/pool.dm",
-        "std/bits.dm",
-        "std/endian.dm",
-        "std/checksum.dm",
-        "std/ringbuf.dm",
-        "std/bytes.dm",
-        "std/encoding.dm",
-        "std/crypto.dm",
-        "std/rand.dm",
-        "std/time.dm",
-        "std/log.dm",
-        "std/semver.dm",
-        "std/string.dm",
-        "std/map.dm",
-        "std/range.dm",
-        "std/url.dm",
-        "std/http.dm",
-        "std/ansi.dm",
-        "std/math.dm",
         "std/algo.dm",
-        "std/stats.dm",
+        "std/ansi.dm",
+        "std/archive.dm",
+        "std/async.dm",
+        "std/atomic.dm",
+        "std/bigint.dm",
+        "std/bits.dm",
+        "std/buf.dm",
+        "std/bytes.dm",
+        "std/cbor.dm",
+        "std/channel.dm",
+        "std/checksum.dm",
+        "std/cli.dm",
+        "std/collections.dm",
+        "std/complex.dm",
+        "std/compress.dm",
+        "std/crypto.dm",
+        "std/decimal.dm",
+        "std/diff.dm",
+        "std/dns.dm",
+        "std/encoding.dm",
+        "std/endian.dm",
+        "std/fmt.dm",
+        "std/fs.dm",
+        "std/html.dm",
+        "std/http.dm",
         "std/linalg.dm",
+        "std/log.dm",
+        "std/map.dm",
+        "std/math.dm",
+        "std/mem.dm",
+        "std/mmio.dm",
+        "std/net.dm",
+        "std/os.dm",
+        "std/par.dm",
+        "std/path.dm",
+        "std/pool.dm",
+        "std/prelude.dm",
+        "std/process.dm",
+        "std/rand.dm",
+        "std/range.dm",
+        "std/regex.dm",
+        "std/region.dm",
+        "std/ringbuf.dm",
+        "std/sanitize.dm",
+        "std/semver.dm",
+        "std/shell.dm",
+        "std/signal.dm",
+        "std/simd.dm",
+        "std/sqlite.dm",
+        "std/sse.dm",
+        "std/stats.dm",
+        "std/string.dm",
+        "std/sync.dm",
+        "std/sys.dm",
+        "std/term.dm",
+        "std/thread.dm",
+        "std/time.dm",
+        "std/tls.dm",
+        "std/unicode.dm",
+        "std/url.dm",
+        "std/uuid.dm",
+        "std/ws.dm",
+        "std/xml.dm",
     ];
-    assert_eq!(verified_files.len(), 24);
+    assert_eq!(verified_files.len(), 64);
 
     let total_proved: usize = std::thread::scope(|s| {
         let mut handles = Vec::new();
-        for chunk in verified_files.chunks(6) {
+        for chunk in verified_files.chunks(8) {
             let root = &root;
             let dm = &dm;
             handles.push(s.spawn(move || -> usize {
@@ -121,13 +161,13 @@ fn verifies_all_24_std_modules_in_lean4() {
     });
 
     assert!(
-        total_proved >= 152,
-        "expected at least 152 proved Lean 4 theorems across 24 std modules, got {total_proved}"
+        total_proved >= 392,
+        "expected at least 392 proved Lean 4 theorems across 64 std modules, got {total_proved}"
     );
 }
 
 #[test]
-fn compiles_and_executes_all_20_programs_natively() {
+fn compiles_and_executes_all_28_programs_natively() {
     let root = repo_root();
     let dm = dm_bin();
 
@@ -138,7 +178,7 @@ fn compiles_and_executes_all_20_programs_natively() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "dm"))
         .collect();
     programs.sort();
-    assert_eq!(programs.len(), 20, "expected 20 runnable .dm programs");
+    assert_eq!(programs.len(), 28, "expected 28 runnable .dm programs");
 
     for prog in programs {
         let mut cmd = Command::new(&dm);
@@ -313,6 +353,47 @@ fn cross_compiles_no_alloc_programs_to_x86_arm64_and_arm32() {
             assert!(
                 out.status.success(),
                 "cross-compile of {prog} for {target} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(obj.exists() && std::fs::metadata(&obj).unwrap().len() > 0);
+            let _ = std::fs::remove_file(&obj);
+        }
+    }
+}
+
+#[test]
+fn cross_compiles_new_no_alloc_std_modules_to_arm64_and_x86() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+
+    let no_alloc_modules = [
+        ("mem", "std/mem.dm"),
+        ("mmio", "std/mmio.dm"),
+        ("simd", "std/simd.dm"),
+        ("decimal", "std/decimal.dm"),
+        ("complex", "std/complex.dm"),
+    ];
+
+    for (tag, module_path) in no_alloc_modules {
+        for target in ["arm64", "x86"] {
+            let obj = std::env::temp_dir()
+                .join(format!("dm_e2e_noalloc_{tag}_{target}_{pid}.o"));
+            let out = Command::new(&dm)
+                .current_dir(&root)
+                .args([
+                    "build",
+                    module_path,
+                    "--target",
+                    target,
+                    "-o",
+                    obj.to_str().unwrap(),
+                ])
+                .output()
+                .expect("cross-compile no_alloc std module");
+            assert!(
+                out.status.success(),
+                "cross-compile of {module_path} for {target} failed:\n{}",
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(obj.exists() && std::fs::metadata(&obj).unwrap().len() > 0);

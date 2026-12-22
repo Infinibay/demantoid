@@ -2,7 +2,7 @@
 # 100% `no_alloc`: CRC-32 IEEE, CRC-16/CCITT-FALSE, Adler-32, Fletcher-16, XOR.
 
 module StdChecksum
-  no_alloc
+no_alloc
 
 # Verified modular accumulator step invariants (Lean 4)
 pub verified total def checksum_adler_step(acc: UInt64, byte: UInt64) -> res: UInt64
@@ -177,4 +177,306 @@ pub def xor_checksum(data: Bytes) -> UInt8
     i += 1_u64
   end
   acc
+end
+
+# === Internal Zero-Heap Helpers ===
+
+def checksum_rotl64(x: UInt64, r: UInt64) -> UInt64
+  (x << r) | (x >> (64_u64 - r))
+end
+
+def checksum_read_le_u32(data: Bytes, off: Size) -> UInt64
+  b0 = data.byte_at(off).to_u64
+  b1 = data.byte_at(off + 1_u64).to_u64
+  b2 = data.byte_at(off + 2_u64).to_u64
+  b3 = data.byte_at(off + 3_u64).to_u64
+  b0 | (b1 << 8_u64) | (b2 << 16_u64) | (b3 << 24_u64)
+end
+
+def checksum_read_le_u64(data: Bytes, off: Size) -> UInt64
+  lo = checksum_read_le_u32(data, off)
+  hi = checksum_read_le_u32(data, off + 4_u64)
+  lo | (hi << 32_u64)
+end
+
+# === CRC-32C (Castagnoli, polynomial 0x82F63B78 reflected) ===
+# Check vector: crc32c("123456789".bytes) == 0xE3069283_u32
+pub def crc32c(data: Bytes) -> UInt32
+  crc: UInt32 = 0xFFFFFFFF_u32
+  n = data.size
+  return 0_u32 if n == 0_u64
+
+  nib: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  nib[0]  = 0x00000000_u32
+  nib[1]  = 0x105EC76F_u32
+  nib[2]  = 0x20BD8EDE_u32
+  nib[3]  = 0x30E349B1_u32
+  nib[4]  = 0x417B1DBC_u32
+  nib[5]  = 0x5125DAD3_u32
+  nib[6]  = 0x61C69362_u32
+  nib[7]  = 0x7198540D_u32
+  nib[8]  = 0x82F63B78_u32
+  nib[9]  = 0x92A8FC17_u32
+  nib[10] = 0xA24BB5A6_u32
+  nib[11] = 0xB21572C9_u32
+  nib[12] = 0xC38D26C4_u32
+  nib[13] = 0xD3D3E1AB_u32
+  nib[14] = 0xE330A81A_u32
+  nib[15] = 0xF36E6F75_u32
+
+  if n < 256_u64
+    i: Size = 0_u64
+    while i < n
+      b = data.byte_at(i).to_u32
+      crc = (crc >> 4_u32) ^ nib[((crc ^ b) & 15_u32).to_size]
+      crc = (crc >> 4_u32) ^ nib[((crc ^ (b >> 4_u32)) & 15_u32).to_size]
+      i += 1_u64
+    end
+    return crc ^ 0xFFFFFFFF_u32
+  end
+
+  tbl: FixedArray[UInt32, 256] = FixedArray.filled(0_u32)
+  hi: Size = 0_u64
+  while hi < 16_u64
+    base_hi = nib[hi]
+    row = hi << 4_u64
+    lo: Size = 0_u64
+    while lo < 16_u64
+      v = nib[lo]
+      tbl[row | lo] = (v >> 4_u32) ^ nib[(v & 15_u32).to_size] ^ base_hi
+      lo += 1_u64
+    end
+    hi += 1_u64
+  end
+
+  i: Size = 0_u64
+  while i + 4_u64 <= n
+    crc = (crc >> 8_u32) ^ tbl[((crc ^ data.byte_at(i).to_u32) & 255_u32).to_size]
+    crc = (crc >> 8_u32) ^ tbl[((crc ^ data.byte_at(i + 1_u64).to_u32) & 255_u32).to_size]
+    crc = (crc >> 8_u32) ^ tbl[((crc ^ data.byte_at(i + 2_u64).to_u32) & 255_u32).to_size]
+    crc = (crc >> 8_u32) ^ tbl[((crc ^ data.byte_at(i + 3_u64).to_u32) & 255_u32).to_size]
+    i += 4_u64
+  end
+  while i < n
+    crc = (crc >> 8_u32) ^ tbl[((crc ^ data.byte_at(i).to_u32) & 255_u32).to_size]
+    i += 1_u64
+  end
+  crc ^ 0xFFFFFFFF_u32
+end
+
+# === Streaming IEEE CRC-32 Hasher (100% Zero-Heap) ===
+
+pub struct Crc32Hasher
+  crc: UInt32
+  nib: FixedArray[UInt32, 16]
+end
+
+impl Crc32Hasher
+  pub def new -> Crc32Hasher
+    h = Crc32Hasher.new(crc: 0xFFFFFFFF_u32)
+    h.nib[0]  = 0x00000000_u32
+    h.nib[1]  = 0x1DB71064_u32
+    h.nib[2]  = 0x3B6E20C8_u32
+    h.nib[3]  = 0x26D930AC_u32
+    h.nib[4]  = 0x76DC4190_u32
+    h.nib[5]  = 0x6B6B51F4_u32
+    h.nib[6]  = 0x4DB26158_u32
+    h.nib[7]  = 0x5005713C_u32
+    h.nib[8]  = 0xEDB88320_u32
+    h.nib[9]  = 0xF00F9344_u32
+    h.nib[10] = 0xD6D6A3E8_u32
+    h.nib[11] = 0xCB61B38C_u32
+    h.nib[12] = 0x9B64C2B0_u32
+    h.nib[13] = 0x86D3D2D4_u32
+    h.nib[14] = 0xA00AE278_u32
+    h.nib[15] = 0xBDBDF21C_u32
+    h
+  end
+
+  pub def update!(data: Bytes)
+    c = @crc
+    n = data.size
+    i: Size = 0_u64
+    while i < n
+      b = data.byte_at(i).to_u32
+      c = (c >> 4_u32) ^ @nib[((c ^ b) & 15_u32).to_size]
+      c = (c >> 4_u32) ^ @nib[((c ^ (b >> 4_u32)) & 15_u32).to_size]
+      i += 1_u64
+    end
+    @crc = c
+  end
+
+  pub def finish -> UInt32
+    @crc ^ 0xFFFFFFFF_u32
+  end
+
+  pub def reset!
+    @crc = 0xFFFFFFFF_u32
+  end
+end
+
+# === CRC-64/ECMA-182 (poly 0x42F0E1EBA9EA3693, non-reflected, init 0, xorout 0) ===
+# Check vector: crc64_ecma("123456789".bytes) == 0x6C40DF5F0B497347_u64
+pub def crc64_ecma(data: Bytes) -> UInt64
+  poly: UInt64 = 0x42F0E1EBA9EA3693_u64
+  crc: UInt64 = 0_u64
+  n = data.size
+  i: Size = 0_u64
+  while i < n
+    crc = crc ^ (data.byte_at(i).to_u64 << 56_u64)
+    bit = 0
+    while bit < 8
+      if (crc & 0x8000000000000000_u64) != 0_u64
+        crc = (crc << 1_u64) ^ poly
+      else
+        crc = crc << 1_u64
+      end
+      bit += 1
+    end
+    i += 1_u64
+  end
+  crc
+end
+
+# === xxHash64 (Official 64-bit Non-Cryptographic Hash, 100% no_alloc) ===
+# Check vectors:
+#   xxhash64("".bytes, 0_u64)          == 0xEF46DB3751D8E999_u64
+#   xxhash64("123456789".bytes, 0_u64) == 0x8CB841DB40E6AE83_u64
+
+def checksum_xxh64_round(acc: UInt64, input: UInt64) -> UInt64
+  p1: UInt64 = 0x9E3779B185EBCA87_u64
+  p2: UInt64 = 0xC2B2AE3D27D4EB4F_u64
+  checksum_rotl64(acc + input * p2, 31_u64) * p1
+end
+
+def checksum_xxh64_merge_round(acc: UInt64, val: UInt64) -> UInt64
+  p1: UInt64 = 0x9E3779B185EBCA87_u64
+  p4: UInt64 = 0x85EBCA77C2B2AE63_u64
+  v = checksum_xxh64_round(0_u64, val)
+  ((acc ^ v) * p1) + p4
+end
+
+pub def xxhash64(data: Bytes, seed: UInt64) -> UInt64
+  p1: UInt64 = 0x9E3779B185EBCA87_u64
+  p2: UInt64 = 0xC2B2AE3D27D4EB4F_u64
+  p3: UInt64 = 0x165667B19E3779F9_u64
+  p4: UInt64 = 0x85EBCA77C2B2AE63_u64
+  p5: UInt64 = 0x27D4EB2F165667C5_u64
+
+  n = data.size
+  i: Size = 0_u64
+  h: UInt64 = 0_u64
+
+  if n >= 32_u64
+    v1 = seed + p1 + p2
+    v2 = seed + p2
+    v3 = seed
+    v4 = seed - p1
+    while i + 32_u64 <= n
+      v1 = checksum_xxh64_round(v1, checksum_read_le_u64(data, i))
+      v2 = checksum_xxh64_round(v2, checksum_read_le_u64(data, i + 8_u64))
+      v3 = checksum_xxh64_round(v3, checksum_read_le_u64(data, i + 16_u64))
+      v4 = checksum_xxh64_round(v4, checksum_read_le_u64(data, i + 24_u64))
+      i += 32_u64
+    end
+    h = checksum_rotl64(v1, 1_u64) + checksum_rotl64(v2, 7_u64) + checksum_rotl64(v3, 12_u64) + checksum_rotl64(v4, 18_u64)
+    h = checksum_xxh64_merge_round(h, v1)
+    h = checksum_xxh64_merge_round(h, v2)
+    h = checksum_xxh64_merge_round(h, v3)
+    h = checksum_xxh64_merge_round(h, v4)
+  else
+    h = seed + p5
+  end
+
+  h = h + n
+
+  while i + 8_u64 <= n
+    k1 = checksum_xxh64_round(0_u64, checksum_read_le_u64(data, i))
+    h = checksum_rotl64(h ^ k1, 27_u64) * p1 + p4
+    i += 8_u64
+  end
+
+  while i + 4_u64 <= n
+    k1 = checksum_read_le_u32(data, i) * p1
+    h = checksum_rotl64(h ^ k1, 23_u64) * p2 + p3
+    i += 4_u64
+  end
+
+  while i < n
+    k1 = data.byte_at(i).to_u64 * p5
+    h = checksum_rotl64(h ^ k1, 11_u64) * p1
+    i += 1_u64
+  end
+
+  h = h ^ (h >> 33_u64)
+  h = h * p2
+  h = h ^ (h >> 29_u64)
+  h = h * p3
+  h = h ^ (h >> 32_u64)
+  h
+end
+
+# === SipHash-2-4 (Aumasson & Bernstein Keyed PRF, Anti-HashDoS, 100% no_alloc) ===
+# Check vectors (k0=0x0706050403020100, k1=0x0f0e0d0c0b0a0908):
+#   siphash24("".bytes, k0, k1) == 0x726FDB47DD0E0E31_u64
+
+struct ChecksumSipState
+  v0: UInt64
+  v1: UInt64
+  v2: UInt64
+  v3: UInt64
+end
+
+def checksum_sipround!(mut st: ChecksumSipState)
+  st.v0 = st.v0 + st.v1
+  st.v1 = checksum_rotl64(st.v1, 13_u64) ^ st.v0
+  st.v0 = checksum_rotl64(st.v0, 32_u64)
+  st.v2 = st.v2 + st.v3
+  st.v3 = checksum_rotl64(st.v3, 16_u64) ^ st.v2
+  st.v0 = st.v0 + st.v3
+  st.v3 = checksum_rotl64(st.v3, 21_u64) ^ st.v0
+  st.v2 = st.v2 + st.v1
+  st.v1 = checksum_rotl64(st.v1, 17_u64) ^ st.v2
+  st.v2 = checksum_rotl64(st.v2, 32_u64)
+end
+
+pub def siphash24(data: Bytes, k0: UInt64, k1: UInt64) -> UInt64
+  st = ChecksumSipState.new(
+    v0: k0 ^ 0x736F6D6570736575_u64,
+    v1: k1 ^ 0x646F72616E646F6D_u64,
+    v2: k0 ^ 0x6C7967656E657261_u64,
+    v3: k1 ^ 0x7465646279746573_u64
+  )
+
+  n = data.size
+  i: Size = 0_u64
+  while i + 8_u64 <= n
+    m = checksum_read_le_u64(data, i)
+    st.v3 = st.v3 ^ m
+    checksum_sipround!(mut st)
+    checksum_sipround!(mut st)
+    st.v0 = st.v0 ^ m
+    i += 8_u64
+  end
+
+  b: UInt64 = (n & 255_u64) << 56_u64
+  rem = n - i
+  j: Size = 0_u64
+  while j < rem
+    b = b | (data.byte_at(i + j).to_u64 << (j * 8_u64))
+    j += 1_u64
+  end
+
+  st.v3 = st.v3 ^ b
+  checksum_sipround!(mut st)
+  checksum_sipround!(mut st)
+  st.v0 = st.v0 ^ b
+
+  st.v2 = st.v2 ^ 0xFF_u64
+  checksum_sipround!(mut st)
+  checksum_sipround!(mut st)
+  checksum_sipround!(mut st)
+  checksum_sipround!(mut st)
+
+  st.v0 ^ st.v1 ^ st.v2 ^ st.v3
 end

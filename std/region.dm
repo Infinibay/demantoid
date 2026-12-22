@@ -83,6 +83,20 @@ pub verified total def region_mb(n: UInt64) -> res: UInt64
   n * 1048576
 end
 
+pub verified total def region_gb(n: UInt64) -> res: UInt64
+  requires n <= 17179869183
+  ensures  res == n * 1073741824
+
+  n * 1073741824
+end
+
+pub verified total def region_is_aligned?(addr: UInt64, align: UInt64) -> res: Bool
+  requires align > 0
+  ensures  res == ((addr % align) == 0)
+
+  (addr % align) == 0
+end
+
 # Human-readable byte formatter (e.g. "512 B", "4.0 KB", "2.5 MB", "1.0 GB")
 pub def region_format_bytes(bytes: Size) -> String
   if bytes < 1024_u64

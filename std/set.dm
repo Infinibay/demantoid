@@ -198,6 +198,54 @@ impl StrSet
     @len = 0
     @tombstones = 0
   end
+
+  pub def disjoint?(other: StrSet) -> Bool
+    i = 0
+    while i < @cap
+      if @states[i] == 1_u8 && other.has?(@keys[i].as_str)
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+
+  pub def superset?(other: StrSet) -> Bool
+    return false if @len < other.size
+    i = 0
+    while i < other.cap
+      if other.states[i] == 1_u8 && !has?(other.keys[i].as_str)
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+
+  pub def symmetric_difference(other: StrSet) -> StrSet
+    out = StrSet.with_capacity(@len + other.size)
+    i = 0
+    while i < @cap
+      if @states[i] == 1_u8
+        k = @keys[i].as_str
+        if !other.has?(k)
+          out.add!(k)
+        end
+      end
+      i += 1
+    end
+    i = 0
+    while i < other.cap
+      if other.states[i] == 1_u8
+        k = other.keys[i].as_str
+        if !has?(k)
+          out.add!(k)
+        end
+      end
+      i += 1
+    end
+    out
+  end
 end
 
 # ============================================================
@@ -363,6 +411,54 @@ impl IntSet
     @len = 0
     @tombstones = 0
   end
+
+  pub def disjoint?(other: IntSet) -> Bool
+    i = 0
+    while i < @cap
+      if @states[i] == 1_u8 && other.has?(@keys[i])
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+
+  pub def superset?(other: IntSet) -> Bool
+    return false if @len < other.size
+    i = 0
+    while i < other.cap
+      if other.states[i] == 1_u8 && !has?(other.keys[i])
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+
+  pub def symmetric_difference(other: IntSet) -> IntSet
+    out = IntSet.with_capacity(@len + other.size)
+    i = 0
+    while i < @cap
+      if @states[i] == 1_u8
+        k = @keys[i]
+        if !other.has?(k)
+          out.add!(k)
+        end
+      end
+      i += 1
+    end
+    i = 0
+    while i < other.cap
+      if other.states[i] == 1_u8
+        k = other.keys[i]
+        if !has?(k)
+          out.add!(k)
+        end
+      end
+      i += 1
+    end
+    out
+  end
 end
 
 # ============================================================
@@ -495,4 +591,28 @@ pub def intset_subset?(a: IntSet, b: IntSet) -> Bool
     i += 1
   end
   true
+end
+
+pub def set_str_symmetric_difference(a: StrSet, b: StrSet) -> StrSet
+  a.symmetric_difference(b)
+end
+
+pub def set_str_disjoint?(a: StrSet, b: StrSet) -> Bool
+  a.disjoint?(b)
+end
+
+pub def set_str_superset?(a: StrSet, b: StrSet) -> Bool
+  a.superset?(b)
+end
+
+pub def set_int_symmetric_difference(a: IntSet, b: IntSet) -> IntSet
+  a.symmetric_difference(b)
+end
+
+pub def set_int_disjoint?(a: IntSet, b: IntSet) -> Bool
+  a.disjoint?(b)
+end
+
+pub def set_int_superset?(a: IntSet, b: IntSet) -> Bool
+  a.superset?(b)
 end

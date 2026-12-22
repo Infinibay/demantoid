@@ -38,6 +38,16 @@ pub verified total def progress_filled_cols(done: Int64, total: Int64, width: In
   end
 end
 
+pub verified total def ansi_clamp_u8(v: Int64) -> res: Int64
+  ensures res >= 0 && res <= 255
+
+  if v < 0
+    0
+  else
+    if v > 255 then 255 else v end
+  end
+end
+
 # ============================================================
 # ANSI SGR Styling & Escape Stripping
 # ============================================================
@@ -62,6 +72,26 @@ pub def ansi_dim(text: Str) -> String
   ansi_wrap("2", text)
 end
 
+pub def ansi_italic(text: Str) -> String
+  ansi_wrap("3", text)
+end
+
+pub def ansi_underline(text: Str) -> String
+  ansi_wrap("4", text)
+end
+
+pub def ansi_inverse(text: Str) -> String
+  ansi_wrap("7", text)
+end
+
+pub def ansi_strike(text: Str) -> String
+  ansi_wrap("9", text)
+end
+
+pub def ansi_black(text: Str) -> String
+  ansi_wrap("30", text)
+end
+
 pub def ansi_red(text: Str) -> String
   ansi_wrap("31", text)
 end
@@ -84,6 +114,66 @@ end
 
 pub def ansi_cyan(text: Str) -> String
   ansi_wrap("36", text)
+end
+
+pub def ansi_white(text: Str) -> String
+  ansi_wrap("37", text)
+end
+
+pub def ansi_bright_black(text: Str) -> String
+  ansi_wrap("90", text)
+end
+
+pub def ansi_bright_red(text: Str) -> String
+  ansi_wrap("91", text)
+end
+
+pub def ansi_bright_green(text: Str) -> String
+  ansi_wrap("92", text)
+end
+
+pub def ansi_bright_yellow(text: Str) -> String
+  ansi_wrap("93", text)
+end
+
+pub def ansi_bright_blue(text: Str) -> String
+  ansi_wrap("94", text)
+end
+
+pub def ansi_bright_magenta(text: Str) -> String
+  ansi_wrap("95", text)
+end
+
+pub def ansi_bright_cyan(text: Str) -> String
+  ansi_wrap("96", text)
+end
+
+pub def ansi_bright_white(text: Str) -> String
+  ansi_wrap("97", text)
+end
+
+pub def ansi_fg256(color: Int64, text: Str) -> String
+  c = ansi_clamp_u8(color)
+  ansi_wrap("38;5;#{c}", text)
+end
+
+pub def ansi_bg256(color: Int64, text: Str) -> String
+  c = ansi_clamp_u8(color)
+  ansi_wrap("48;5;#{c}", text)
+end
+
+pub def ansi_rgb(r: Int64, g: Int64, b: Int64, text: Str) -> String
+  cr = ansi_clamp_u8(r)
+  cg = ansi_clamp_u8(g)
+  cb = ansi_clamp_u8(b)
+  ansi_wrap("38;2;#{cr};#{cg};#{cb}", text)
+end
+
+pub def ansi_bg_rgb(r: Int64, g: Int64, b: Int64, text: Str) -> String
+  cr = ansi_clamp_u8(r)
+  cg = ansi_clamp_u8(g)
+  cb = ansi_clamp_u8(b)
+  ansi_wrap("48;2;#{cr};#{cg};#{cb}", text)
 end
 
 # Elimina todas las secuencias ANSI CSI (`ESC [ ... <final>`) de `text`

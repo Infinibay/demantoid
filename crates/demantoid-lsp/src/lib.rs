@@ -682,7 +682,7 @@ end
     }
 
     #[test]
-    fn test_completion_keywords_fields_and_all_38_std_modules() {
+    fn test_completion_keywords_fields_and_all_76_std_modules() {
         let uri = "file:///tmp/test_comp.dm";
         let src = "\
 module CompDemo
@@ -753,7 +753,7 @@ end
         ]);
 
         let std_items = replies[2].get("result").unwrap().as_array().unwrap();
-        assert_eq!(std_items.len(), 38, "expected all 38 std.* modules");
+        assert_eq!(std_items.len(), 76, "expected all 76 std.* modules");
         let std_labels: Vec<&str> = std_items
             .iter()
             .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
@@ -761,6 +761,12 @@ end
         assert!(std_labels.contains(&"math"));
         assert!(std_labels.contains(&"string"));
         assert!(std_labels.contains(&"ffi"));
+        assert!(std_labels.contains(&"fs"));
+        assert!(std_labels.contains(&"net"));
+        assert!(std_labels.contains(&"http"));
+        assert!(std_labels.contains(&"regex"));
+        assert!(std_labels.contains(&"simd"));
+        assert!(std_labels.contains(&"sqlite"));
 
         // Note: `import std.` had a syntax error so AST wasn't parsed on first open; let's verify
         // `@` completion with a valid file in a second check below, and verify general completion has keywords + std symbols!
