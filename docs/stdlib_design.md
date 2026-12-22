@@ -20,7 +20,7 @@ Every Phase 2 author MUST follow these exact facts verified directly against the
    - Supported types in Lean 4: `Int`/`Int64`/`Int32`/`Int16`/`Int8`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`Size`/`USize` (mapped to Lean `Int`), `Bool`, `Unit`, refined `type Alias = Int64/UInt64 where ...`, and non-generic scalar-only `struct`s.
    - Machine bounds are auto-emitted for `Int`/`Int64` and `UInt`/`UInt64`/`Size`/`USize`. Narrower types (`UInt8`, `UInt16`, `UInt32`) need explicit `requires` bounds if arithmetic depends on them.
    - Supported body constructs: pure expressions, `let`, local/field assignments (`=`, `+=`, `-=`, `*=`, `/=`) including MVS `mut` struct transforms with `old(...)`, `return` (unguarded), arithmetic (`+`, `-`, `*`, `/`, `%`), comparisons, boolean ops (`&&`, `||`, `!`, `==>`), and **`if ... else ... end`**.
-   - **FORBIDDEN inside `verified total def`:** `elsif` (use nested `if ... else if ... end end`!), bitwise operators (`&`, `|`, `^`, `<<`, `>>`), `while` loops, `Float64`, `Str`/`String`/`Array`.
+   - **FORBIDDEN inside `verified total def`:** bitwise operators (`&`, `|`, `^`, `<<`, `>>`), `while` loops, `Float64`, `Str`/`String`/`Array`. (`if ... elsif ... else ... end` is supported!)
    - Every `/` or `%` automatically generates a `_div_safe` theorem proved by `omega` (`rhs != 0 && !(lhs == I64_MIN && rhs == -1)`).
    - Every `ensures` theorem is discharged by `first | trivial | omega | (repeat split) <;> omega | decide | grind`.
    - Calling another `verified total def` inside a `verified total def` requires the callee to have at least one `ensures` clause (so `<callee>_vir` is emitted).
@@ -283,7 +283,7 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
 ## Section 4: Rattle / Lean 4 Formal Verification Plan (`dm verify`)
 
 Every function below **MUST** carry `pub verified total def` + `requires`/`ensures` and pass `dm verify std/<file>.dm` in Lean 4.37.1 with **0 `sorry`** and **`lean_kernel=PASS`**.  
-*(Reminder: NO `elsif`, NO bitwise ops, NO `while`, NO `Float64`/`Str` inside `verified total def` bodies!)*
+*(Reminder: NO bitwise ops, NO `while`, NO `Float64`/`Str` inside `verified total def` bodies!)*
 
 ### 4.1 `std-lowlevel` Verified Functions (~26 functions, ~40+ theorems)
 

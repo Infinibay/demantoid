@@ -29,12 +29,10 @@ pub verified total def is_leap_year?(y: Int64) -> res: Bool
 
   if (y % 400) == 0
     true
+  elsif (y % 100) == 0
+    false
   else
-    if (y % 100) == 0
-      false
-    else
-      (y % 4) == 0
-    end
+    (y % 4) == 0
   end
 end
 
@@ -49,12 +47,10 @@ pub verified total def days_in_month(y: Int64, m: Int64) -> res: Int64
     else
       28
     end
+  elsif m == 4 || m == 6 || m == 9 || m == 11
+    30
   else
-    if m == 4 || m == 6 || m == 9 || m == 11
-      30
-    else
-      31
-    end
+    31
   end
 end
 
@@ -70,8 +66,10 @@ pub verified total def clamp_tz_offset(secs: Int64) -> res: Int64
 
   if secs < -86400
     -86400
+  elsif secs > 86400
+    86400
   else
-    if secs > 86400 then 86400 else secs end
+    secs
   end
 end
 

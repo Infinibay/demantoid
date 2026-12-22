@@ -21,8 +21,10 @@ pub verified total def clamp_mode(mode: Int64) -> res: Int64
 
   if mode < 0
     0
+  elsif mode > 4095
+    4095
   else
-    if mode > 4095 then 4095 else mode end
+    mode
   end
 end
 

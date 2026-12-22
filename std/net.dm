@@ -55,36 +55,22 @@ pub verified total def cidr_octet_mask(bits: Int64) -> res: Int64
 
   if bits == 0
     0
+  elsif bits == 1
+    128
+  elsif bits == 2
+    192
+  elsif bits == 3
+    224
+  elsif bits == 4
+    240
+  elsif bits == 5
+    248
+  elsif bits == 6
+    252
+  elsif bits == 7
+    254
   else
-    if bits == 1
-      128
-    else
-      if bits == 2
-        192
-      else
-        if bits == 3
-          224
-        else
-          if bits == 4
-            240
-          else
-            if bits == 5
-              248
-            else
-              if bits == 6
-                252
-              else
-                if bits == 7
-                  254
-                else
-                  255
-                end
-              end
-            end
-          end
-        end
-      end
-    end
+    255
   end
 end
 
@@ -96,132 +82,70 @@ pub verified total def cidr_prefix_mask(plen: Int64) -> res: Int64
 
   if plen == 0
     0
+  elsif plen == 1
+    2147483648
+  elsif plen == 2
+    3221225472
+  elsif plen == 3
+    3758096384
+  elsif plen == 4
+    4026531840
+  elsif plen == 5
+    4160749568
+  elsif plen == 6
+    4227858432
+  elsif plen == 7
+    4261412864
+  elsif plen == 8
+    4278190080
+  elsif plen == 9
+    4286578688
+  elsif plen == 10
+    4290772992
+  elsif plen == 11
+    4292870144
+  elsif plen == 12
+    4293918720
+  elsif plen == 13
+    4294443008
+  elsif plen == 14
+    4294705152
+  elsif plen == 15
+    4294836224
+  elsif plen == 16
+    4294901760
+  elsif plen == 17
+    4294934528
+  elsif plen == 18
+    4294950912
+  elsif plen == 19
+    4294959104
+  elsif plen == 20
+    4294963200
+  elsif plen == 21
+    4294965248
+  elsif plen == 22
+    4294966272
+  elsif plen == 23
+    4294966784
+  elsif plen == 24
+    4294967040
+  elsif plen == 25
+    4294967168
+  elsif plen == 26
+    4294967232
+  elsif plen == 27
+    4294967264
+  elsif plen == 28
+    4294967280
+  elsif plen == 29
+    4294967288
+  elsif plen == 30
+    4294967292
+  elsif plen == 31
+    4294967294
   else
-    if plen == 1
-      2147483648
-    else
-      if plen == 2
-        3221225472
-      else
-        if plen == 3
-          3758096384
-        else
-          if plen == 4
-            4026531840
-          else
-            if plen == 5
-              4160749568
-            else
-              if plen == 6
-                4227858432
-              else
-                if plen == 7
-                  4261412864
-                else
-                  if plen == 8
-                    4278190080
-                  else
-                    if plen == 9
-                      4286578688
-                    else
-                      if plen == 10
-                        4290772992
-                      else
-                        if plen == 11
-                          4292870144
-                        else
-                          if plen == 12
-                            4293918720
-                          else
-                            if plen == 13
-                              4294443008
-                            else
-                              if plen == 14
-                                4294705152
-                              else
-                                if plen == 15
-                                  4294836224
-                                else
-                                  if plen == 16
-                                    4294901760
-                                  else
-                                    if plen == 17
-                                      4294934528
-                                    else
-                                      if plen == 18
-                                        4294950912
-                                      else
-                                        if plen == 19
-                                          4294959104
-                                        else
-                                          if plen == 20
-                                            4294963200
-                                          else
-                                            if plen == 21
-                                              4294965248
-                                            else
-                                              if plen == 22
-                                                4294966272
-                                              else
-                                                if plen == 23
-                                                  4294966784
-                                                else
-                                                  if plen == 24
-                                                    4294967040
-                                                  else
-                                                    if plen == 25
-                                                      4294967168
-                                                    else
-                                                      if plen == 26
-                                                        4294967232
-                                                      else
-                                                        if plen == 27
-                                                          4294967264
-                                                        else
-                                                          if plen == 28
-                                                            4294967280
-                                                          else
-                                                            if plen == 29
-                                                              4294967288
-                                                            else
-                                                              if plen == 30
-                                                                4294967292
-                                                              else
-                                                                if plen == 31
-                                                                  4294967294
-                                                                else
-                                                                  4294967295
-                                                                end
-                                                              end
-                                                            end
-                                                          end
-                                                        end
-                                                      end
-                                                    end
-                                                  end
-                                                end
-                                              end
-                                            end
-                                          end
-                                        end
-                                      end
-                                    end
-                                  end
-                                end
-                              end
-                            end
-                          end
-                        end
-                      end
-                    end
-                  end
-                end
-              end
-            end
-          end
-        end
-      end
-    end
+    4294967295
   end
 end
 

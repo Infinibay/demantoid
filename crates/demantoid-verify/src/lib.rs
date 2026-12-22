@@ -1033,23 +1033,57 @@ impl<'a> LeanEmitter<'a> {
             ExprKind::If {
                 cond,
                 then_branch,
+                elsifs,
                 else_branch,
-                ..
             } => {
-                if let IfCond::Expr(ce) = cond.as_ref() {
-                    let g = self.emit_expr(ce, None, &HashMap::new(), true);
-                    guards.push(g.clone());
-                    for s in then_branch {
-                        self.collect_div_checks_stmt(s, guards, out);
-                    }
-                    guards.pop();
-                    if let Some(eb) = else_branch {
-                        guards.push(format!("¬({g})"));
-                        for s in eb {
+                let mut pushed_negs = 0usize;
+                match cond.as_ref() {
+                    IfCond::Expr(ce) => {
+                        self.collect_div_checks(ce, guards, out);
+                        let g = self.emit_expr(ce, None, &HashMap::new(), true);
+                        guards.push(g.clone());
+                        for s in then_branch {
                             self.collect_div_checks_stmt(s, guards, out);
                         }
                         guards.pop();
+                        guards.push(format!("¬({g})"));
+                        pushed_negs += 1;
                     }
+                    IfCond::Binding { value, .. } => {
+                        self.collect_div_checks(value, guards, out);
+                        for s in then_branch {
+                            self.collect_div_checks_stmt(s, guards, out);
+                        }
+                    }
+                }
+                for (ec, eb) in elsifs {
+                    match ec {
+                        IfCond::Expr(ce) => {
+                            self.collect_div_checks(ce, guards, out);
+                            let g = self.emit_expr(ce, None, &HashMap::new(), true);
+                            guards.push(g.clone());
+                            for s in eb {
+                                self.collect_div_checks_stmt(s, guards, out);
+                            }
+                            guards.pop();
+                            guards.push(format!("¬({g})"));
+                            pushed_negs += 1;
+                        }
+                        IfCond::Binding { value, .. } => {
+                            self.collect_div_checks(value, guards, out);
+                            for s in eb {
+                                self.collect_div_checks_stmt(s, guards, out);
+                            }
+                        }
+                    }
+                }
+                if let Some(eb) = else_branch {
+                    for s in eb {
+                        self.collect_div_checks_stmt(s, guards, out);
+                    }
+                }
+                for _ in 0..pushed_negs {
+                    guards.pop();
                 }
             }
             ExprKind::Unary { expr: inner, .. } => self.collect_div_checks(inner, guards, out),
@@ -1215,36 +1249,99 @@ impl<'a> LeanEmitter<'a> {
             ExprKind::If {
                 cond,
                 then_branch,
+                elsifs,
                 else_branch,
-                ..
-            } => {
-                let c_str = match cond.as_ref() {
-                    IfCond::Expr(e) => self.emit_expr(e, self_replacement, env, true),
-                    IfCond::Binding { value, .. } => self.emit_expr(value, self_replacement, env, true),
-                };
-                let t_str = then_branch
-                    .last()
-                    .and_then(|s| match &s.kind {
-                        StmtKind::Expr(e) | StmtKind::Return { value: Some(e), .. } => {
-                            Some(self.emit_expr(e, self_replacement, env, as_prop))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "0".to_string());
-                let e_str = else_branch
-                    .as_ref()
-                    .and_then(|b| b.last())
-                    .and_then(|s| match &s.kind {
-                        StmtKind::Expr(e) | StmtKind::Return { value: Some(e), .. } => {
-                            Some(self.emit_expr(e, self_replacement, env, as_prop))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "0".to_string());
-                format!("(if {c_str} then {t_str} else {e_str})")
-            }
+            } => self.emit_if_chain(
+                cond,
+                then_branch,
+                elsifs,
+                else_branch.as_deref(),
+                self_replacement,
+                env,
+                as_prop,
+            ),
             _ => "0".to_string(),
         }
+    }
+
+    fn emit_branch_expr(
+        &self,
+        stmts: &[Stmt],
+        self_replacement: Option<&str>,
+        env: &HashMap<String, String>,
+        as_prop: bool,
+    ) -> String {
+        let mut lets: Vec<(String, String)> = Vec::new();
+        let mut ret_expr = "0".to_string();
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let is_last = idx + 1 == stmts.len();
+            match &stmt.kind {
+                StmtKind::TypedLet { name, value, .. } => {
+                    let v = self.emit_expr(value, self_replacement, env, false);
+                    lets.push((sanitize_lean_ident(name), v));
+                }
+                StmtKind::Assign {
+                    target:
+                        AssignTarget::Expr(Expr {
+                            kind: ExprKind::Ident(name),
+                            ..
+                        }),
+                    op: AssignOp::Assign,
+                    value,
+                } => {
+                    let v = self.emit_expr(value, self_replacement, env, false);
+                    lets.push((sanitize_lean_ident(name), v));
+                }
+                StmtKind::Return {
+                    value: Some(e),
+                    guard: None,
+                } => {
+                    ret_expr = self.emit_expr(e, self_replacement, env, as_prop);
+                }
+                StmtKind::Expr(e) if is_last => {
+                    ret_expr = self.emit_expr(e, self_replacement, env, as_prop);
+                }
+                _ => {}
+            }
+        }
+        let mut full = ret_expr;
+        for (name, val) in lets.into_iter().rev() {
+            full = format!("(let {name} := {val}; {full})");
+        }
+        full
+    }
+
+    fn emit_if_chain(
+        &self,
+        cond: &IfCond,
+        then_branch: &[Stmt],
+        elsifs: &[(IfCond, Vec<Stmt>)],
+        else_branch: Option<&[Stmt]>,
+        self_replacement: Option<&str>,
+        env: &HashMap<String, String>,
+        as_prop: bool,
+    ) -> String {
+        let c_str = match cond {
+            IfCond::Expr(e) => self.emit_expr(e, self_replacement, env, true),
+            IfCond::Binding { value, .. } => self.emit_expr(value, self_replacement, env, true),
+        };
+        let t_str = self.emit_branch_expr(then_branch, self_replacement, env, as_prop);
+        let e_str = if let Some(((next_cond, next_then), rest)) = elsifs.split_first() {
+            self.emit_if_chain(
+                next_cond,
+                next_then,
+                rest,
+                else_branch,
+                self_replacement,
+                env,
+                as_prop,
+            )
+        } else if let Some(eb) = else_branch {
+            self.emit_branch_expr(eb, self_replacement, env, as_prop)
+        } else {
+            "0".to_string()
+        };
+        format!("(if {c_str} then {t_str} else {e_str})")
     }
 }
 
@@ -1357,8 +1454,10 @@ verified total def clamp_i64(x: Int64, lo: Int64, hi: Int64) -> res: Int64
 
   if x < lo
     lo
+  elsif x > hi
+    hi
   else
-    if x > hi then hi else x end
+    x
   end
 end
 
@@ -1572,5 +1671,51 @@ end
         assert!(reasons.contains(&"hidden in match arm"));
         assert!(reasons.contains(&"hidden in elsif"));
         assert!(reasons.contains(&"hidden in call block"));
+    }
+
+    #[test]
+    fn lean4_proves_elsif_chains_and_guarded_div() {
+        let src = r#"
+module ElsifVerify
+
+verified total def classify(x: Int64) -> res: Int64
+  ensures res >= -1 && res <= 2
+  ensures (x < 0 ==> res == -1)
+  ensures (x == 0 ==> res == 0)
+  ensures (x > 0 && x <= 10 ==> res == 1)
+  ensures (x > 10 ==> res == 2)
+
+  if x < 0
+    -1
+  elsif x == 0
+    0
+  elsif x <= 10
+    1
+  else
+    2
+  end
+end
+
+verified total def guarded_div(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures  (b == 0 ==> res == 0)
+  ensures  (b == 1 ==> res == a)
+
+  if b == 0
+    0
+  elsif b == 1
+    a
+  elsif b > 1
+    a / b
+  else
+    a / b
+  end
+end
+"#;
+        let checked = check_str(src).expect("typecheck ok");
+        let outcome = verify_program(&checked, &VerifyOptions::default())
+            .expect("Lean 4 kernel should prove elsif chains and guarded divisions");
+        assert!(outcome.lean_checked);
+        assert_eq!(outcome.theorems_proved, 9); // 5 ensures classify + 2 div_safe + 2 ensures guarded_div
     }
 }

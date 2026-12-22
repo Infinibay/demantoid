@@ -321,7 +321,9 @@ pub verified total def clamp(x: UInt64, lo: UInt64, hi: UInt64) -> res: UInt64
 
   if x < lo
     lo
+  elsif x > hi
+    hi
   else
-    if x > hi then hi else x end
+    x
   end
 end

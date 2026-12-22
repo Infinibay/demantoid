@@ -35,8 +35,10 @@ pub verified total def clamp_redirects(n: Int64) -> res: Int64
 
   if n < 0
     0
+  elsif n > 20
+    20
   else
-    if n > 20 then 20 else n end
+    n
   end
 end
 

@@ -25,8 +25,8 @@ verified total def transfer!(mut from: Account, mut to: Account, amount: Positiv
 end
 ```
 
-### Pattern B: Branching Without `elsif` (Required by Lean 4 VIR)
-Never write `elsif` inside `verified total def`; nest `if ... else if ... end end`:
+### Pattern B: Branching with `elsif` (Lowered to Lean 4 VIR)
+`if ... elsif ... else ... end` is lowered directly to nested `if/then/else` terms in Lean 4 VIR, including division-safety path guards:
 
 ```ruby
 verified total def clamp_i64(x: Int64, lo: Int64, hi: Int64) -> res: Int64
@@ -35,12 +35,10 @@ verified total def clamp_i64(x: Int64, lo: Int64, hi: Int64) -> res: Int64
 
   if x < lo
     lo
+  elsif x > hi
+    hi
   else
-    if x > hi
-      hi
-    else
-      x
-    end
+    x
   end
 end
 ```
@@ -69,7 +67,7 @@ Keep loops, bitwise ops, `Float64`, and `Bytes`/`Array` indexing in normal funct
 2. Common causes:
    - Missing `requires` overflow guard (e.g., `a <= Int64::MAX - b`, `b > 0`, `!(a == Int64::MIN && b == -1)`).
    - Narrow integer (`UInt8`/`UInt16`/`UInt32`) missing explicit `requires x <= 255` bound.
-   - Using `elsif`, bitwise operators, `while`, or calling a `verified total def` without an `ensures` clause.
+   - Using bitwise operators, `while`, or calling a `verified total def` without an `ensures` clause.
 3. Lock contracts in CI:
    ```bash
    dm verify src/core.dm --lock-specs specs.lock

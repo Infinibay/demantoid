@@ -50,12 +50,10 @@ pub verified total def clamp_timeout_ms(ms: Int64) -> res: Int64
 
   if ms <= 0
     0
+  elsif ms > 2147483647
+    2147483647
   else
-    if ms > 2147483647
-      2147483647
-    else
-      ms
-    end
+    ms
   end
 end
 

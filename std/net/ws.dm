@@ -39,12 +39,10 @@ pub verified total def header_len(payload_len: Int64, masked: Bool) -> res: Int6
 
   base = if payload_len < 126
     2
+  elsif payload_len <= 65535
+    4
   else
-    if payload_len <= 65535
-      4
-    else
-      10
-    end
+    10
   end
   if masked
     base + 4

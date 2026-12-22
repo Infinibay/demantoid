@@ -17,8 +17,10 @@ pub verified total def histogram_bucket(scaled_pos: Int64, span: Int64, num_buck
   raw = (scaled_pos * num_buckets) / span
   if raw < 0
     0
+  elsif raw >= num_buckets
+    num_buckets - 1
   else
-    if raw >= num_buckets then num_buckets - 1 else raw end
+    raw
   end
 end
 
@@ -36,8 +38,10 @@ pub verified total def percentile_rank(p: Int64, n: Int64) -> res: Int64
   raw = (p * (n - 1)) / 100
   if raw < 0
     0
+  elsif raw >= n
+    n - 1
   else
-    if raw >= n then n - 1 else raw end
+    raw
   end
 end
 

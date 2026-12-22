@@ -23,8 +23,10 @@ pub verified total def clamp_coord(pos: Int64) -> res: Int64
 
   if pos < 1
     1
+  elsif pos > 9999
+    9999
   else
-    if pos > 9999 then 9999 else pos end
+    pos
   end
 end
 
@@ -44,8 +46,10 @@ pub verified total def clamp_u8(v: Int64) -> res: Int64
 
   if v < 0
     0
+  elsif v > 255
+    255
   else
-    if v > 255 then 255 else v end
+    v
   end
 end
 
@@ -56,12 +60,12 @@ pub verified total def progress_percent(done: Int64, total: Int64) -> res: Int64
   p = (done * 100) / total
   if done >= total
     100
+  elsif p < 0
+    0
+  elsif p > 100
+    100
   else
-    if p < 0
-      0
-    else
-      if p > 100 then 100 else p end
-    end
+    p
   end
 end
 
@@ -72,12 +76,12 @@ pub verified total def progress_filled_cols(done: Int64, total: Int64, width: In
   f = (done * width) / total
   if done >= total
     width
+  elsif f < 0
+    0
+  elsif f > width
+    width
   else
-    if f < 0
-      0
-    else
-      if f > width then width else f end
-    end
+    f
   end
 end
 

@@ -159,13 +159,12 @@ Import with `import std.<module>`. Always prefer `std/` over hand-rolling. See [
 - **Placement**: Top-level `verified total def` (not `impl` methods).
 - **Supported types**: `Int`/`Int64`/`Int32`/`Int16`/`Int8`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`Size`/`USize`, `Bool`, `Unit`, refined aliases (`type NonZeroI64 = Int64 where self != 0`), and non-generic scalar-only `struct`s.
 - **Machine bounds**: Auto-emitted for `Int`/`Int64`/`UInt`/`UInt64`/`Size`/`USize`. Narrower widths (`UInt8`/`UInt16`/`UInt32`) need explicit `requires` bounds when arithmetic relies on them.
-- **Supported body forms**: Pure expressions, `let`, local/field assignments (`=`, `+=`, `-=`, `*=`, `/=`) including MVS `mut` struct transforms with `old(field)`, unguarded `return`, `+`/`-`/`*`/`/`/`%`, comparisons, `&&`/`||`/`!`/`==>`, and **`if ... else ... end`**.
+- **Supported body forms**: Pure expressions, `let`, local/field assignments (`=`, `+=`, `-=`, `*=`, `/=`) including MVS `mut` struct transforms with `old(field)`, unguarded `return`, `+`/`-`/`*`/`/`/`%`, comparisons, `&&`/`||`/`!`/`==>`, and **`if ... elsif ... else ... end`**.
 - **Division safety**: Every `/` or `%` automatically generates a `_div_safe` theorem (`rhs != 0 && !(lhs == Int64::MIN && rhs == -1)`).
 - **Calling verified helpers**: Any `verified total def` callee must have at least one `ensures` clause.
 - **Tactics**: Discharged automatically via `omega`, `split <;> omega`, `decide`, and `grind`.
 
 ### Strictly Forbidden Inside `verified total def`
-- `elsif` — rewrite as nested `if ... else if ... end end`.
 - Bitwise operators (`&`, `|`, `^`, `<<`, `>>`).
 - `while` loops (keep loops outside `verified total def` and prove pure step/index kernels).
 - `Float64`, `Str`, `String`, `Array`.

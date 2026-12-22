@@ -18,7 +18,7 @@ Apply these rules whenever editing or creating `.dm` files or working in a Deman
    - **`std.data.*`**: `value` (`ValueArena` O(1)), `json`, `toml`, `yaml`, `csv`, `envfile`, `sqlite` (`SqlValue` w/ `Null`/`Blob`, `PreparedStmt`).
    - **`std.math` / `std.math.*`**: `std.math` (+ `Complex`), `decimal` (`no_alloc`), `bigint`, `stats`, `linalg` (SIMD-accelerated).
 5. **Respect Demantoid compiler & Lean 4 invariants**:
-   - Inside `verified total def`: never use `elsif` (use nested `if ... else if ... end end`), bitwise ops (`&`, `|`, `^`, `<<`, `>>`), `while`, `Float64`, or `Str`/`String`/`Array`.
+   - Inside `verified total def`: never use bitwise ops (`&`, `|`, `^`, `<<`, `>>`), `while`, `Float64`, or `Str`/`String`/`Array` (`if ... elsif ... else ... end` is supported).
    - Unary bitwise NOT `~` does not exist; use XOR masks (`x ^ 0xFFFFFFFF_u32`, `x ^ 255_u8`).
    - Use module-qualified calls (`import std.data.json` → `json.parse(...)`, or `import std.data.json as j` → `j.parse(...)`) to keep code clean and collision-free.
 6. **Guard formal specifications against drift**: When a project maintains a `specs.lock` file, verify with `dm verify --check-lock specs.lock` and never weaken `requires`/`ensures` contracts without explicit user approval.

@@ -37,8 +37,10 @@ pub verified total def range_sum_incl(lo: Int64, hi: Int64) -> res: Int64
   s = ((hi - lo + 1) * (lo + hi)) / 2
   if lo > hi
     0
+  elsif s < 0
+    0
   else
-    if s < 0 then 0 else s end
+    s
   end
 end
 
@@ -48,12 +50,10 @@ pub verified total def range_clamp_bound(x: Int64, lo: Int64, hi: Int64) -> res:
 
   if x < lo
     lo
+  elsif x > hi
+    hi
   else
-    if x > hi
-      hi
-    else
-      x
-    end
+    x
   end
 end
 

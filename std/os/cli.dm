@@ -36,12 +36,10 @@ pub verified total def suggest_threshold(len: Int64) -> res: Int64
 
   if len <= 4
     1
+  elsif len <= 8
+    2
   else
-    if len <= 8
-      2
-    else
-      3
-    end
+    3
   end
 end
 

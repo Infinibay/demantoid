@@ -28,8 +28,10 @@ pub verified total def clamp_i64(x: Int64, lo: Int64, hi: Int64) -> res: Int64
 
   if x < lo
     lo
+  elsif x > hi
+    hi
   else
-    if x > hi then hi else x end
+    x
   end
 end
 
@@ -60,8 +62,10 @@ pub verified total def mod_euclid(a: Int64, b: Int64) -> res: Int64
   cand = if r < 0 then r + b else r end
   if cand < 0
     0
+  elsif cand >= b
+    b - 1
   else
-    if cand >= b then b - 1 else cand end
+    cand
   end
 end
 

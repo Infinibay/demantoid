@@ -20,12 +20,12 @@ pub verified total def depth_step(depth: Int64, kind: Int64) -> res: Int64
 
   if kind == 0
     depth
+  elsif kind == 1
+    depth + 1
+  elsif depth == 0
+    -1
   else
-    if kind == 1
-      depth + 1
-    else
-      if depth == 0 then -1 else depth - 1 end
-    end
+    depth - 1
   end
 end
 
@@ -42,16 +42,12 @@ pub verified total def prefix_within?(
 
   if !prefix_matches
     false
+  elsif target_len < root_len
+    false
+  elsif target_len == root_len
+    true
   else
-    if target_len < root_len
-      false
-    else
-      if target_len == root_len
-        true
-      else
-        next_is_sep
-      end
-    end
+    next_is_sep
   end
 end
 

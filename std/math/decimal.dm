@@ -17,8 +17,10 @@ pub verified total def clamp_scale(scale: Int64) -> res: Int64
 
   if scale < 0
     0
+  elsif scale > 9
+    9
   else
-    if scale > 9 then 9 else scale end
+    scale
   end
 end
 
@@ -31,36 +33,24 @@ pub verified total def pow10(scale: Int64) -> res: Int64
 
   if scale == 0
     1
+  elsif scale == 1
+    10
+  elsif scale == 2
+    100
+  elsif scale == 3
+    1000
+  elsif scale == 4
+    10000
+  elsif scale == 5
+    100000
+  elsif scale == 6
+    1000000
+  elsif scale == 7
+    10000000
+  elsif scale == 8
+    100000000
   else
-    if scale == 1
-      10
-    else
-      if scale == 2
-        100
-      else
-        if scale == 3
-          1000
-        else
-          if scale == 4
-            10000
-          else
-            if scale == 5
-              100000
-            else
-              if scale == 6
-                1000000
-              else
-                if scale == 7
-                  10000000
-                else
-                  if scale == 8 then 100000000 else 1000000000 end
-                end
-              end
-            end
-          end
-        end
-      end
-    end
+    1000000000
   end
 end
 

@@ -34,8 +34,10 @@ pub verified total def buf_cap_clamp(cap: Int64) -> res: Int64
 
   if cap < 64
     64
+  elsif cap > 1048576
+    1048576
   else
-    if cap > 1048576 then 1048576 else cap end
+    cap
   end
 end
 
@@ -45,25 +47,19 @@ pub verified total def seek_target(origin: Int64, pos: Int64, len: Int64, offset
   ensures  res == -1 || (res >= 0 && res <= len)
 
   if origin == 0
-    if offset >= 0 && offset <= len
-      offset
+    if offset >= 0 && offset <= len then offset else -1 end
+  elsif origin == 1
+    if offset >= 0
+      if offset <= len - pos then pos + offset else -1 end
+    elsif pos + offset >= 0
+      pos + offset
     else
       -1
     end
+  elsif offset <= 0
+    if len + offset >= 0 then len + offset else -1 end
   else
-    if origin == 1
-      if offset >= 0
-        if offset <= len - pos then pos + offset else -1 end
-      else
-        if pos + offset >= 0 then pos + offset else -1 end
-      end
-    else
-      if offset <= 0
-        if len + offset >= 0 then len + offset else -1 end
-      else
-        -1
-      end
-    end
+    -1
   end
 end
 

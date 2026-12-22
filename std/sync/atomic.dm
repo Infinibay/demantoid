@@ -36,12 +36,10 @@ pub verified total def clamp_order(order: Int64) -> res: Int64
 
   if order < 0
     0
+  elsif order > 4
+    4
   else
-    if order > 4
-      4
-    else
-      order
-    end
+    order
   end
 end
 

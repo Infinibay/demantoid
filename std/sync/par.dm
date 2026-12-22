@@ -31,12 +31,10 @@ pub verified total def clamp_threads(req: Int64) -> res: Int64
 
   if req < 1
     1
+  elsif req > 64
+    64
   else
-    if req > 64
-      64
-    else
-      req
-    end
+    req
   end
 end
 

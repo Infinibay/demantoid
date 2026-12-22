@@ -15,12 +15,12 @@ pub verified total def slice_len(len: UInt64, start: UInt64, end_pos: UInt64) ->
 
   if start >= len
     0
+  elsif end_pos > len
+    len - start
+  elsif end_pos <= start
+    0
   else
-    if end_pos > len
-      len - start
-    else
-      if end_pos <= start then 0 else end_pos - start end
-    end
+    end_pos - start
   end
 end
 
@@ -30,40 +30,24 @@ pub verified total def varint_len_u64(v: UInt64) -> res: UInt64
 
   if v < 128
     1
+  elsif v < 16384
+    2
+  elsif v < 2097152
+    3
+  elsif v < 268435456
+    4
+  elsif v < 34359738368
+    5
+  elsif v < 4398046511104
+    6
+  elsif v < 562949953421312
+    7
+  elsif v < 72057594037927936
+    8
+  elsif v < 9223372036854775808
+    9
   else
-    if v < 16384
-      2
-    else
-      if v < 2097152
-        3
-      else
-        if v < 268435456
-          4
-        else
-          if v < 34359738368
-            5
-          else
-            if v < 4398046511104
-              6
-            else
-              if v < 562949953421312
-                7
-              else
-                if v < 72057594037927936
-                  8
-                else
-                  if v < 9223372036854775808
-                    9
-                  else
-                    10
-                  end
-                end
-              end
-            end
-          end
-        end
-      end
-    end
+    10
   end
 end
 

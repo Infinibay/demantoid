@@ -34,8 +34,10 @@ pub verified total def clamp_exit_code(code: Int64) -> res: Int64
 
   if code < 0
     0
+  elsif code > 255
+    255
   else
-    if code > 255 then 255 else code end
+    code
   end
 end
 
@@ -45,8 +47,10 @@ pub verified total def clamp_workers(cpus: Int64, max_workers: Int64) -> res: In
 
   if cpus <= 1
     1
+  elsif cpus > max_workers
+    max_workers
   else
-    if cpus > max_workers then max_workers else cpus end
+    cpus
   end
 end
 
