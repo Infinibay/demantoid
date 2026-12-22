@@ -5,17 +5,15 @@
 #   3. Dense Float64 SIMD vectorization & FMA contraction (dot product + matmul)
 #   4. Auto-parallelized large counted Int64 & Float64 reduction loops
 #   5. Lean-4 verified total def kernels (`llvm.assume` contract optimization)
-#   6. Tail-call optimized (TCO) deep recursion (1,000,000 depth, zero stack overflow)
+#   6. Tail-call optimized (TCO) deep recursion (200,000 depth, zero stack overflow)
 #   7. SIMD-accelerated runtime string transforms (`upcase` / `downcase` / int formatting)
 
 module OptimizerSimdParallelBench
 
-import std.time
-import std.bits
-import std.linalg
+import std.os.time
+import std.core.bits
+import std.math.linalg
 import std.math
-import std.string
-import std.io
 
 const OPT_MAGIC_A: Int64 = 1024
 const OPT_MAGIC_B: Int64 = 2048
@@ -70,7 +68,7 @@ def optbench_const_and_branches -> Int64
 end
 
 def optbench_bit_intrinsics -> Int64
-  sw = Stopwatch.start
+  t0 = Instant.now
   acc: UInt64 = 0_u64
   i: UInt64 = 1_u64
   while i <= 400000_u64
@@ -82,12 +80,12 @@ def optbench_bit_intrinsics -> Int64
     acc = acc + p + lz + tz + (bs & 255_u64)
     i += 1_u64
   end
-  us = sw.elapsed_us
-  if acc == 0_u64
-    error_msg("bit intrinsics failed")
+  us = t0.elapsed.as_us
+  if acc == 0_u64 || bits.popcount(acc) == 0_u64
+    puts "ERROR: bit intrinsics failed"
     return -1
   end
-  puts "  Bit Intrinsics (400k x 4 ops)     | #{fmt_f64(us.to_f64 / 1000.0, 3)} ms | acc=#{acc}"
+  puts "  Bit Intrinsics (400k x 4 ops)     | #{math.fmt_f64(us.to_f64 / 1000.0, 3)} ms | acc=#{acc}"
   us
 end
 
@@ -102,14 +100,14 @@ def optbench_simd_dot_and_matmul -> Int64
     i += 1
   end
 
-  sw = Stopwatch.start
+  t0 = Instant.now
   dot = 0.0
   rep = 0
   while rep < 40
-    dot += vec_dot(a, b)
+    dot += linalg.dot(a, b)
     rep += 1
   end
-  dot_us = sw.elapsed_us
+  dot_us = t0.elapsed.as_us
 
   # 96x96 dense Float64 matmul (tests LTO Array inlining + SIMD + FMA)
   dim = 96
@@ -126,53 +124,53 @@ def optbench_simd_dot_and_matmul -> Int64
     r += 1
   end
 
-  sw.reset!
-  prod = matmul(m1, m2)
-  mm_us = sw.elapsed_us
+  t1 = Instant.now
+  prod = linalg.matmul(m1, m2).unwrap
+  mm_us = t1.elapsed.as_us
   tr = prod.trace
   if dot <= 0.0 || tr <= 0.0
-    error_msg("simd dot/matmul failed")
+    puts "ERROR: simd dot/matmul failed"
     return -1
   end
-  puts "  SIMD vec_dot (64k x 40)           | #{fmt_f64(dot_us.to_f64 / 1000.0, 3)} ms | dot=#{fmt_f64(dot, 1)}"
-  puts "  SIMD matmul (96x96 dense f64)     | #{fmt_f64(mm_us.to_f64 / 1000.0, 3)} ms | trace=#{fmt_f64(tr, 2)}"
+  puts "  SIMD linalg.dot (64k x 40)        | #{math.fmt_f64(dot_us.to_f64 / 1000.0, 3)} ms | dot=#{math.fmt_f64(dot, 1)}"
+  puts "  SIMD linalg.matmul (96x96 f64)    | #{math.fmt_f64(mm_us.to_f64 / 1000.0, 3)} ms | trace=#{math.fmt_f64(tr, 2)}"
   dot_us + mm_us
 end
 
 def optbench_parallel_reductions -> Int64
   # Large pure counted Int64 reduction (auto-parallelized at -O3 / --auto-parallel!)
   n_int = 20000000
-  sw = Stopwatch.start
+  t0 = Instant.now
   sum_i = 0
   i = 0
   while i < n_int
     sum_i += (i * 3 + 1) ^ (i >> 2)
     i += 1
   end
-  i_us = sw.elapsed_us
+  i_us = t0.elapsed.as_us
 
   # Large pure counted Float64 reduction (auto-parallelized + SIMD FMA!)
   n_flt = 8000000
-  sw.reset!
+  t1 = Instant.now
   sum_f = 0.0
   j = 0
   while j < n_flt
     sum_f += 1.0 / (1.0 + j.to_f64 * 0.0001)
     j += 1
   end
-  f_us = sw.elapsed_us
+  f_us = t1.elapsed.as_us
 
   if sum_i == 0 || sum_f <= 0.0
-    error_msg("parallel reduction failed")
+    puts "ERROR: parallel reduction failed"
     return -1
   end
-  puts "  Par-Reduce Int64 (20M iters)      | #{fmt_f64(i_us.to_f64 / 1000.0, 3)} ms | sum=#{sum_i}"
-  puts "  Par-Reduce Float64 (8M iters)     | #{fmt_f64(f_us.to_f64 / 1000.0, 3)} ms | sum=#{fmt_f64(sum_f, 4)}"
+  puts "  Par-Reduce Int64 (20M iters)      | #{math.fmt_f64(i_us.to_f64 / 1000.0, 3)} ms | sum=#{sum_i}"
+  puts "  Par-Reduce Float64 (8M iters)     | #{math.fmt_f64(f_us.to_f64 / 1000.0, 3)} ms | sum=#{math.fmt_f64(sum_f, 4)}"
   i_us + f_us
 end
 
 def optbench_verified_and_tco -> Int64
-  sw = Stopwatch.start
+  t0 = Instant.now
   acc = 0
   i = 0
   while i < 500000
@@ -180,23 +178,23 @@ def optbench_verified_and_tco -> Int64
     acc += optbench_verified_scale(c)
     i += 1
   end
-  v_us = sw.elapsed_us
+  v_us = t0.elapsed.as_us
 
-  sw.reset!
+  t1 = Instant.now
   tco_res = optbench_tco_sum(200000, 0)
-  tco_us = sw.elapsed_us
+  tco_us = t1.elapsed.as_us
   if acc <= 0 || tco_res != 20000100000
-    error_msg("verified/tco check failed: tco=#{tco_res}")
+    puts "ERROR: verified/tco check failed: tco=#{tco_res}"
     return -1
   end
-  puts "  Verified Contracts (500k calls)   | #{fmt_f64(v_us.to_f64 / 1000.0, 3)} ms | acc=#{acc}"
-  puts "  Tail-Call Recursion (200k depth)  | #{fmt_f64(tco_us.to_f64 / 1000.0, 3)} ms | sum=#{tco_res}"
+  puts "  Verified Contracts (500k calls)   | #{math.fmt_f64(v_us.to_f64 / 1000.0, 3)} ms | acc=#{acc}"
+  puts "  Tail-Call Recursion (200k depth)  | #{math.fmt_f64(tco_us.to_f64 / 1000.0, 3)} ms | sum=#{tco_res}"
   v_us + tco_us
 end
 
 def optbench_simd_strings -> Int64
   s = "Demantoid-Compiler-Optimization-Engine-AVX2-NEON-LLVM23-ZeroGC-Verified-Fast-2026!"
-  sw = Stopwatch.start
+  t0 = Instant.now
   total = 0
   i = 0
   while i < 50000
@@ -205,20 +203,20 @@ def optbench_simd_strings -> Int64
     total += d.size.to_int
     i += 1
   end
-  us = sw.elapsed_us
+  us = t0.elapsed.as_us
   if total != 50000 * s.size.to_int
-    error_msg("simd strings failed")
+    puts "ERROR: simd strings failed"
     return -1
   end
-  puts "  SIMD Strings (50k up+down)        | #{fmt_f64(us.to_f64 / 1000.0, 3)} ms | bytes=#{total}"
+  puts "  SIMD Strings (50k up+down)        | #{math.fmt_f64(us.to_f64 / 1000.0, 3)} ms | bytes=#{total}"
   us
 end
 
 def main -> Int64
-  puts section_banner("Demantoid Optimizer, SIMD & Parallel Benchmark")
+  puts "=== Demantoid Optimizer, SIMD & Parallel Benchmark ==="
   folded = optbench_const_and_branches
   if folded != OPT_FOLDED_EXPECT
-    error_msg("constant folding mismatch: #{folded}")
+    puts "ERROR: constant folding mismatch: #{folded}"
     return 1
   end
   total = 0
@@ -237,6 +235,6 @@ def main -> Int64
   t5 = optbench_simd_strings
   return 1 if t5 < 0
   total += t5
-  puts "  TOTAL OPTIMIZER BENCH TIME: #{fmt_f64(total.to_f64 / 1000.0, 3)} ms"
+  puts "  TOTAL OPTIMIZER BENCH TIME: #{math.fmt_f64(total.to_f64 / 1000.0, 3)} ms"
   0
 end

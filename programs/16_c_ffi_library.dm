@@ -1,6 +1,6 @@
-# Program 16: Real C11 Library Wrapped in Ruby-Idiomatic Demantoid via `std.ffi`
+# Program 16: Real C11 Library Wrapped in Ruby-Idiomatic Demantoid via `std.os.ffi`
 #
-# Showcases Demantoid v0.2 C FFI:
+# Showcases Demantoid C FFI:
 #   - `as "c_symbol"` aliasing for Ruby-idiomatic `?`/`!` method names
 #   - `extern_spec("libm", link: "m")` auto-linking without manual `-lm`
 #   - `#[repr(C)]` struct ABI interop and opaque handle wrapping
@@ -12,7 +12,7 @@
 
 module CFfiLibraryDemo
 
-import std.ffi
+import std.os.ffi
 
 # 1. C ABI Struct (`#[repr(C)]`) matching `DmDemoVec2` in `counter_c.c`
 #[repr(C)]
@@ -53,42 +53,42 @@ impl Counter
     Counter.new(raw: ptr)
   end
 
-  def open? -> Bool = !ffi_null?(@raw)
+  def open? -> Bool = !ffi.null?(@raw)
 
   def inc! -> Int64
-    return 0 if ffi_null?(@raw)
+    return 0 if ffi.null?(@raw)
     trusted(reason: "@raw is checked non-null before calling dm_demo_counter_inc") do
       counter_c.inc!(@raw)
     end
   end
 
   def add!(delta: Int64) -> Int64
-    return 0 if ffi_null?(@raw)
+    return 0 if ffi.null?(@raw)
     trusted(reason: "@raw is checked non-null before calling dm_demo_counter_add") do
       counter_c.add!(@raw, delta)
     end
   end
 
   def value -> Int64
-    return 0 if ffi_null?(@raw)
+    return 0 if ffi.null?(@raw)
     trusted(reason: "@raw is checked non-null before calling dm_demo_counter_get") do
       counter_c.get(@raw)
     end
   end
 
   def label -> String
-    return "" if ffi_null?(@raw)
+    return "" if ffi.null?(@raw)
     trusted(reason: "dm_demo_counter_label returns an owned NUL-terminated buffer inside DmDemoCounter") do
-      ffi_from_cstr(counter_c.label(@raw))
+      ffi.from_cstr(counter_c.label(@raw))
     end
   end
 
   def close!
-    if !ffi_null?(@raw)
+    if !ffi.null?(@raw)
       trusted(reason: "dm_demo_counter_free releases the opaque C handle exactly once") do
         counter_c.free!(@raw)
       end
-      @raw = ffi_null
+      @raw = ffi.null
     end
   end
 end
@@ -133,27 +133,27 @@ impl Vec2
 end
 
 def test_std_ffi
-  assert ffi_c_strlen("Demantoid") == 9_u64
-  assert ffi_c_strlen("  hello  ".trim) == 5_u64
-  assert ffi_c_atoi("12345") == 12345_i32
-  assert ffi_c_atoi("-98") == -98_i32
-  assert ffi_c_abs(-42_i32) == 42_i32
-  assert ffi_c_abs(17_i32) == 17_i32
-  pid = ffi_c_getpid
+  assert ffi.c_strlen("Demantoid") == 9_u64
+  assert ffi.c_strlen("  hello  ".trim) == 5_u64
+  assert ffi.c_atoi("12345") == 12345_i32
+  assert ffi.c_atoi("-98") == -98_i32
+  assert ffi.c_abs(-42_i32) == 42_i32
+  assert ffi.c_abs(17_i32) == 17_i32
+  pid = ffi.c_getpid
   assert pid > 0_i32
 
-  assert ffi_c_memcmp("ABCD".bytes, "ABCD".bytes, 4_u64) == 0_i32
-  assert ffi_c_memcmp("ABCA".bytes, "ABCD".bytes, 4_u64) < 0_i32
-  assert ffi_c_memcmp("ABCE".bytes, "ABCD".bytes, 4_u64) > 0_i32
+  assert ffi.c_memcmp("ABCD".bytes, "ABCD".bytes, 4_u64) == 0_i32
+  assert ffi.c_memcmp("ABCA".bytes, "ABCD".bytes, 4_u64) < 0_i32
+  assert ffi.c_memcmp("ABCE".bytes, "ABCD".bytes, 4_u64) > 0_i32
 
   # NULL-safe helpers + manual FFI allocation/free
-  assert ffi_null?(ffi_null)
-  assert ffi_from_cstr(ffi_null) == ""
-  assert ffi_cstr_len(ffi_null) == 0_u64
-  buf = ffi_alloc(64_u64)
-  assert !ffi_null?(buf)
-  ffi_free(buf)
-  puts "  [OK] std.ffi aliased libc & memory helpers (pid=#{pid})"
+  assert ffi.null?(ffi.null)
+  assert ffi.from_cstr(ffi.null) == ""
+  assert ffi.cstr_len(ffi.null) == 0_u64
+  buf = ffi.alloc(64_u64)
+  assert !ffi.null?(buf)
+  ffi.free(buf)
+  puts "  [OK] std.os.ffi aliased libc & memory helpers (pid=#{pid})"
 end
 
 def test_counter_wrapper
@@ -195,7 +195,7 @@ def test_vec2_and_libm_autolink
 end
 
 def main -> Int64
-  puts "=== Program 16: Real C11 Library + std.ffi Aliasing & Auto-Link Demo ==="
+  puts "=== Program 16: Real C11 Library + std.os.ffi Aliasing & Auto-Link Demo ==="
   test_std_ffi
   test_counter_wrapper
   test_vec2_and_libm_autolink

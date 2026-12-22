@@ -226,8 +226,17 @@ impl Parser {
                 path.push(seg);
                 end = sp;
             }
+            let alias = if self.at_ident("as") {
+                self.bump();
+                let (al, sp) = self.expect_ident("alias after `as`")?;
+                end = sp;
+                Some(al)
+            } else {
+                None
+            };
             return Ok(Directive::Import {
                 path,
+                alias,
                 span: start.merge(end),
             });
         }
@@ -999,14 +1008,20 @@ impl Parser {
                 params.push(GenericParam::Const { name, ty, span });
             } else {
                 let (name, nspan) = self.expect_ident("generic parameter name")?;
-                let bound = if matches!(self.peek_kind(), TokenKind::Colon) {
+                let mut bounds = Vec::new();
+                if matches!(self.peek_kind(), TokenKind::Colon) {
                     self.bump();
-                    Some(self.parse_type()?)
-                } else {
-                    None
-                };
-                let span = bound.as_ref().map(|b| nspan.merge(b.span)).unwrap_or(nspan);
-                params.push(GenericParam::Type { name, bound, span });
+                    bounds.push(self.parse_type()?);
+                    while matches!(self.peek_kind(), TokenKind::Plus) {
+                        self.bump();
+                        bounds.push(self.parse_type()?);
+                    }
+                }
+                let span = bounds
+                    .last()
+                    .map(|b| nspan.merge(b.span))
+                    .unwrap_or(nspan);
+                params.push(GenericParam::Type { name, bounds, span });
             }
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 self.bump();

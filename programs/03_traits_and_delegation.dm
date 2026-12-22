@@ -1,7 +1,6 @@
 # Programa 03: Composición sin Herencia (`trait` + `impl` + `via` + `delegate` + monomorfización)
 module TraitsAndDelegation
 import std.prelude
-import std.string
 
 trait Auditable
   def audit_tag -> String
@@ -60,7 +59,7 @@ impl Printable for Ticket
 end
 
 def main -> Int64
-  puts section_banner("COMPOSICION SIN HERENCIA (TRAITS + VIA + DELEGATE)")
+  puts "=== COMPOSICION SIN HERENCIA (TRAITS + VIA + DELEGATE) ==="
 
   inv = Invoice.new(
     code: "INV-2026-01",
@@ -78,8 +77,8 @@ def main -> Int64
 
   # `print_printable` de `std.prelude` acepta cualquier tipo que se comporte como `Printable`
   # y se monomorfiza estáticamente para `Invoice` y `Ticket` (costo cero en runtime!)
-  print_printable(inv)
-  print_printable(tkt)
+  prelude.print_printable(inv)
+  prelude.print_printable(tkt)
 
   assert inv.cents == 20_000
   0

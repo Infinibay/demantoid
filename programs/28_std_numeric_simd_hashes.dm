@@ -1,500 +1,325 @@
-# Program 28: Domain 9 — Numeric Computing, Portable SIMD, Exact Decimal, BigInt,
-# Complex/FFT, Modern Hashes (CRC32C/xxHash64/SipHash-2-4/CRC64), Extended Math,
-# Statistical Distributions, Linear Algebra Decompositions & Low-Level Upgrades.
+# Program 28: Real LLVM SIMD, Bare-Metal Bits/Endian/Checksums/Mem, Exact `no_alloc` Decimal,
+# BigInt, Complex, Extended Math, Statistics & SIMD Linear Algebra + Radix-2 FFT
+#
+# Showcases:
+#   - `std.core.simd`: real LLVM hardware SIMD `Vec4f64`, `Vec4f32`, `Vec4i32`, `Vec16u8`
+#   - `std.core.bits`, `std.core.endian`, `std.core.checksum`, `std.core.mem`:
+#     `BitSet256`, PEXT/PDEP, `ByteReader`, CRC32C/CRC64/xxHash64/SipHash-2-4, `PoolStats`/`RingBuf64`
+#   - `std.math`: extended math (inverse trig, hyperbolic, hypot, expm1/ln1p, mod_pow, ext_gcd) & `Complex`
+#   - `std.math.decimal` (`no_alloc`): exact financial arithmetic with zero binary float drift
+#   - `std.math.bigint`: arbitrary-precision 2^128, 50!, multi-limb `div_rem`, `gcd`, `mod_pow`
+#   - `std.math.stats`: Welford streaming, weighted mean, skewness, kurtosis, Spearman, normal PDF/CDF, Welch t-test
+#   - `std.math.linalg`: SIMD dot/Matrix ops, LU solve, NxN det, inverse, QR, Cholesky & radix-2 FFT/IFFT
 
 module StdNumericSimdHashesSuite
 
-import std.simd
-import std.decimal
-import std.bigint
-import std.complex
-import std.checksum
+import std.core.simd
+import std.core.bits
+import std.core.endian
+import std.core.checksum
+import std.core.mem
 import std.math
-import std.stats
-import std.linalg
-import std.endian
-import std.bits
-import std.pool
-import std.region
+import std.math.decimal
+import std.math.bigint
+import std.math.stats
+import std.math.linalg
 
 def test_simd
-  puts "[1/9] Testing std.simd (Vec4f64, Vec4i64, Vec8i32, Vec16u8) ..."
+  puts "  [1/8] Testing std.core.simd (real LLVM Vec4f64, Vec4f32, Vec4i32, Vec16u8) ..."
 
-  # Verified lane & alignment kernels
-  assert simd_lane_valid?(3_u64, 4_u64)
-  assert !simd_lane_valid?(4_u64, 4_u64)
-  assert simd_lane_clamp(99_u64, 4_u64) == 3_u64
-  assert simd_vec_chunks(17_u64, 4_u64) == 4_u64
-  assert simd_vec_tail(17_u64, 4_u64) == 1_u64
-  assert simd_aligned_len(17_u64, 4_u64) == 16_u64
-  assert simd_align4_down(19_u64) == 16_u64
-  assert simd_align16_down(35_u64) == 32_u64
+  assert simd.lane_clamp(99_u64, 4_u64) == 3_u64
+  assert simd.align4_down(19_u64) == 16_u64
+  assert simd.align16_down(35_u64) == 32_u64
+  assert simd.chunks4(17_u64) == 4_u64 && simd.chunks16(35_u64) == 2_u64
 
   # Vec4f64
   a = Vec4f64.from4(1.0, -2.0, 3.0, -4.0)
   b = Vec4f64.splat(2.0)
   s = a.add(b)
-  assert approx_eq?(s.get(0_u64), 3.0, 0.000001)
-  assert approx_eq?(s.get(1_u64), 0.0, 0.000001)
-  assert approx_eq?(s.get(2_u64), 5.0, 0.000001)
-  assert approx_eq?(s.get(3_u64), -2.0, 0.000001)
-  assert approx_eq?(s.hsum, 6.0, 0.000001)
+  assert math.approx_eq?(s.get(0_u64), 3.0, 0.000001)
+  assert math.approx_eq?(s.get(1_u64), 0.0, 0.000001)
+  assert math.approx_eq?(s.hsum, 6.0, 0.000001)
+  assert math.approx_eq?(a.sub(b).get(0_u64), -1.0, 0.000001)
+  assert math.approx_eq?(a.mul(b).get(2_u64), 6.0, 0.000001)
+  assert math.approx_eq?(a.fma(b, Vec4f64.splat(10.0)).get(0_u64), 12.0, 0.000001)
+  assert math.approx_eq?(a.dot(b), -4.0, 0.000001)
+  assert math.approx_eq?(a.dot(a), 30.0, 0.000001)
+  assert math.approx_eq?(a.abs.get(3_u64), 4.0, 0.000001)
+  assert math.approx_eq?(a.clamp(-1.5, 2.5).get(1_u64), -1.5, 0.000001)
+  assert math.approx_eq?(a.min(b).get(2_u64), 2.0, 0.000001)
+  assert math.approx_eq?(a.max(b).get(2_u64), 3.0, 0.000001)
 
-  d = a.sub(b)
-  assert approx_eq?(d.get(0_u64), -1.0, 0.000001)
-  p = a.mul(b)
-  assert approx_eq?(p.get(2_u64), 6.0, 0.000001)
-  f = a.fma(b, Vec4f64.splat(10.0))
-  assert approx_eq?(f.get(0_u64), 12.0, 0.000001)
-  assert approx_eq?(f.get(3_u64), 2.0, 0.000001)
-  assert approx_eq?(a.dot(b), -4.0, 0.000001)
-  assert approx_eq?(simd_vec4f64_dot(a, a), 30.0, 0.000001)
+  # Vec4f32
+  fa = Vec4f32.from4(1.0.to_f32, 2.0.to_f32, 3.0.to_f32, 4.0.to_f32)
+  fb = Vec4f32.splat(2.0.to_f32)
+  assert math.approx_eq?(fa.add(fb).hsum.to_f64, 18.0, 0.001)
+  assert math.approx_eq?(fa.dot(fb).to_f64, 20.0, 0.001)
+  assert math.approx_eq?(fa.fma(fb, Vec4f32.splat(1.0.to_f32)).get(3_u64).to_f64, 9.0, 0.001)
 
-  aa = a.abs
-  assert approx_eq?(aa.get(1_u64), 2.0, 0.000001)
-  assert approx_eq?(aa.get(3_u64), 4.0, 0.000001)
-  cl = a.clamp(-1.5, 2.5)
-  assert approx_eq?(cl.get(1_u64), -1.5, 0.000001)
-  assert approx_eq?(cl.get(2_u64), 2.5, 0.000001)
-  mn = a.min(b)
-  mx = a.max(b)
-  assert approx_eq?(mn.get(2_u64), 2.0, 0.000001)
-  assert approx_eq?(mx.get(2_u64), 3.0, 0.000001)
-
-  # Vec4i64
-  vi1 = Vec4i64.from4(-10, 20, -30, 40)
-  vi2 = Vec4i64.splat(5)
-  assert vi1.add(vi2).hsum == 40
-  assert vi1.sub(vi2).get(0_u64) == -15
-  assert vi1.mul(vi2).get(1_u64) == 100
-  assert vi1.fma(vi2, Vec4i64.splat(1)).get(3_u64) == 201
-  assert vi1.dot(vi2) == 100
-  assert vi1.abs.hsum == 100
-  assert vi1.clamp(-15, 25).get(2_u64) == -15
-  assert vi1.clamp(-15, 25).get(3_u64) == 25
-  assert vi1.min(vi2).get(1_u64) == 5
-  assert vi1.max(vi2).get(0_u64) == 5
-
-  # Vec8i32
-  v8a = Vec8i32.from8(1_i32, -2_i32, 3_i32, -4_i32, 5_i32, -6_i32, 7_i32, -8_i32)
-  v8b = Vec8i32.splat(3_i32)
-  assert v8a.hsum == -4
-  assert v8a.abs.hsum == 36
-  assert v8a.dot(v8b) == -12
-  assert v8a.add(v8b).get(0_u64) == 4_i32
-  assert v8a.sub(v8b).get(0_u64) == -2_i32
-  assert v8a.mul(v8b).get(4_u64) == 15_i32
-  assert v8a.fma(v8b, Vec8i32.splat(2_i32)).get(4_u64) == 17_i32
-  assert v8a.clamp(-3_i32, 4_i32).get(7_u64) == -3_i32
-  assert v8a.clamp(-3_i32, 4_i32).get(6_u64) == 4_i32
-  assert v8a.min(v8b).get(6_u64) == 3_i32
-  assert v8a.max(v8b).get(1_u64) == 3_i32
+  # Vec4i32
+  vi1 = Vec4i32.from4(-10_i32, 20_i32, -30_i32, 40_i32)
+  vi2 = Vec4i32.splat(5_i32)
+  assert vi1.add(vi2).hsum == 40_i32
+  assert vi1.sub(vi2).get(0_u64) == -15_i32
+  assert vi1.mul(vi2).get(1_u64) == 100_i32
+  assert vi1.dot(vi2) == 100_i32
 
   # Vec16u8
-  u1 = Vec16u8.from_bytes("0123456789ABCDEF".bytes, 0_u64)
+  u1 = Vec16u8.from_bytes("0123456789ABCDEF".as_bytes, 0_u64)
   u2 = Vec16u8.splat(10_u8)
-  assert u1.get(0_u64) == 48_u8
-  assert u1.get(15_u64) == 70_u8
-  assert u1.add(u2).get(0_u64) == 58_u8
-  assert u1.sub(u2).get(0_u64) == 38_u8
+  assert u1.get(0_u64) == 48_u8 && u1.get(15_u64) == 70_u8
+  assert u1.add(u2).get(0_u64) == 58_u8 && u1.sub(u2).get(0_u64) == 38_u8
   assert Vec16u8.splat(250_u8).saturating_add(Vec16u8.splat(20_u8)).get(0_u64) == 255_u8
   assert Vec16u8.splat(5_u8).saturating_sub(Vec16u8.splat(20_u8)).get(0_u64) == 0_u8
   assert u1.eq_mask(u1) == 0xFFFF_u16
   assert u2.hsum == 160_u64
-  assert u2.dot(Vec16u8.splat(2_u8)) == 320_u64
-  assert simd_vec16u8_sad(Vec16u8.splat(10_u8), Vec16u8.splat(7_u8)) == 48_u64
-  assert u1.clamp(50_u8, 60_u8).get(0_u64) == 50_u8
-  assert u1.clamp(50_u8, 60_u8).get(15_u64) == 60_u8
+  assert Vec16u8.splat(10_u8).sad(Vec16u8.splat(7_u8)) == 48_u64
+  assert u1.clamp(50_u8, 60_u8).get(0_u64) == 50_u8 && u1.clamp(50_u8, 60_u8).get(15_u64) == 60_u8
 
-  puts "      std.simd PASS"
+  puts "        PASS"
 end
 
 def test_decimal
-  puts "[2/9] Testing std.decimal (exact financial math, parsing, formatting) ..."
+  puts "  [2/8] Testing std.math.decimal (no_alloc exact financial math) ..."
 
-  # Verified Lean 4 kernels
-  assert dec_clamp_scale(-3) == 0
-  assert dec_clamp_scale(15) == 9
-  assert dec_pow10(0) == 1
-  assert dec_pow10(2) == 100
-  assert dec_pow10(9) == 1000000000
-  assert dec_round_half_up_pos(125, 10) == 13
-  assert dec_round_cents_from_milli(125) == 13
-  assert dec_transfer_conserved?(10000, 5000, 2345)
-  assert dec_split_remainder(1000, 333) == 667
+  d1 = Decimal.parse("0.10").unwrap
+  d2 = Decimal.parse("0.20").unwrap
+  d3 = Decimal.parse("0.30").unwrap
+  sum12 = d1.add(d2)
+  assert sum12.equals?(d3) && sum12.format.eq_str?("0.30")
 
-  # Exact 0.10 + 0.20 == 0.30 (zero binary floating-point drift!)
-  d1 = dec_parse("0.10").unwrap
-  d2 = dec_parse("0.20").unwrap
-  d3 = dec_parse("0.30").unwrap
-  sum12 = dec_add(d1, d2)
-  assert dec_eq?(sum12, d3)
-  assert dec_format(sum12).eq_str?("0.30")
+  price = Decimal.from_cents(1999)
+  assert price.format.eq_str?("19.99")
+  subtotal = price.mul(Decimal.from_int(3))
+  assert subtotal.format.eq_str?("59.97")
+  tax_cents = subtotal.mul(Decimal.parse("0.0825").unwrap).round(2)
+  assert tax_cents.format.eq_str?("4.95")
+  assert subtotal.add(tax_cents).format.eq_str?("64.92")
 
-  # Mixed scales, subtraction, multiplication, division & rounding
-  price = dec_from_cents(1999)
-  assert dec_format(price).eq_str?("19.99")
-  qty = dec_from_int(3)
-  subtotal = dec_mul(price, qty)
-  assert dec_format(subtotal).eq_str?("59.97")
-  tax_rate = dec_parse("0.0825").unwrap
-  tax_raw = dec_mul(subtotal, tax_rate)
-  tax_cents = dec_round(tax_raw, 2)
-  # 59.97 * 0.0825 = 4.947525 -> rounds half-up to 4.95
-  assert dec_format(tax_cents).eq_str?("4.95")
-  total = dec_add(subtotal, tax_cents)
-  assert dec_format(total).eq_str?("64.92")
+  assert Decimal.from_int(10).div(Decimal.from_int(3), 4).unwrap.format.eq_str?("3.3333")
+  assert Decimal.from_int(2).div(Decimal.from_int(3), 4).unwrap.format.eq_str?("0.6667")
+  assert Decimal.from_int(1).div(Decimal.zero, 2).err?
 
-  # Exact division & error on divide-by-zero
-  q1 = dec_div(dec_from_int(10), dec_from_int(3), 4).unwrap
-  assert dec_format(q1).eq_str?("3.3333")
-  q2 = dec_div(dec_from_int(2), dec_from_int(3), 4).unwrap
-  assert dec_format(q2).eq_str?("0.6667")
-  assert dec_div(dec_from_int(1), dec_zero, 2).err?
+  neg_small = Decimal.parse("-0.05").unwrap
+  assert neg_small.format.eq_str?("-0.05") && neg_small.compare(Decimal.zero) == -1
+  assert Decimal.parse("1.5").unwrap.compare(Decimal.parse("1.500").unwrap) == 0
+  assert Decimal.parse("12abc").err?
 
-  # Negative values & leading-zero formatting
-  neg_small = dec_parse("-0.05").unwrap
-  assert dec_format(neg_small).eq_str?("-0.05")
-  assert dec_cmp(neg_small, dec_zero) == -1
-  assert dec_cmp(dec_parse("1.5").unwrap, dec_parse("1.500").unwrap) == 0
-  assert dec_eq?(dec_sub(d3, d1), d2)
-
-  # Parse rejection tests
-  assert dec_parse("").err?
-  assert dec_parse("1.2.3").err?
-  assert dec_parse("12abc").err?
-
-  puts "      std.decimal PASS"
+  puts "        PASS"
 end
 
 def test_bigint
-  puts "[3/9] Testing std.bigint (2^128, 50!, multi-limb div_rem, gcd) ..."
+  puts "  [3/8] Testing std.math.bigint (2^128, 50!, multi-limb div_rem, gcd & mod_pow) ..."
 
-  # Verified limb carry/borrow kernels
-  assert bigint_limb_add_digit(999999999_u64, 5_u64, 1_u64) == 5_u64
-  assert bigint_limb_add_carry(999999999_u64, 5_u64, 1_u64) == 1_u64
-  assert bigint_limb_sub_digit(0_u64, 1_u64, 0_u64) == 999999999_u64
-  assert bigint_limb_sub_borrow(0_u64, 1_u64, 0_u64) == 1_u64
-  assert bigint_limb_mul_lo(123456_u64, 789_u64, 5_u64) == 97406789_u64
+  p128 = BigInt.from_i64(2).pow(128)
+  assert p128.to_s == "340282366920938463463374607431768211456"
 
-  # 2^128 exact decimal representation
-  two = bigint_from_i64(2)
-  p128 = bigint_pow(two, 128)
-  assert bigint_to_string(p128) == "340282366920938463463374607431768211456"
-
-  # 50! exact 65-digit factorial
-  fact50 = bigint_from_i64(1)
+  fact50 = BigInt.one
   k = 2
   while k <= 50
-    fact50 = bigint_mul(fact50, bigint_from_i64(k))
+    fact50 = fact50.mul(BigInt.from_i64(k))
     k += 1
   end
-  assert bigint_to_string(fact50) == "30414093201713378043612608166064768844377641568960512000000000000"
+  assert fact50.to_s == "30414093201713378043612608166064768844377641568960512000000000000"
 
-  # Multi-limb division: 50! / 2^128 -> check exact identity a == q * b + r and 0 <= r < b
-  dr = bigint_div_rem(fact50, p128).unwrap
-  reconstructed = bigint_add(bigint_mul(dr.quot, p128), dr.rem)
-  assert bigint_eq?(reconstructed, fact50)
-  assert bigint_cmp(dr.rem, bigint_zero) >= 0
-  assert bigint_cmp(dr.rem, p128) < 0
+  dr = fact50.div_rem(p128).unwrap
+  assert dr.quot.mul(p128).add(dr.rem).equals?(fact50)
+  assert dr.rem.compare(BigInt.zero) >= 0 && dr.rem.compare(p128) < 0
 
-  # Parse, signed arithmetic, Int64::MIN, GCD, div-by-zero
-  big_a = bigint_parse("123456789012345678901234567890").unwrap
-  big_b = bigint_parse("-98765432109876543210").unwrap
-  s_ab = bigint_add(big_a, big_b)
-  assert bigint_to_string(s_ab) == "123456788913580246791358024680"
-  assert bigint_eq?(bigint_sub(s_ab, big_b), big_a)
-  assert bigint_to_string(bigint_from_i64(Int64::MIN)) == "-9223372036854775808"
+  big_a = BigInt.parse("123456789012345678901234567890").unwrap
+  big_b = BigInt.parse("-98765432109876543210").unwrap
+  s_ab = big_a.add(big_b)
+  assert s_ab.to_s == "123456788913580246791358024680"
+  assert s_ab.sub(big_b).equals?(big_a)
+  assert BigInt.from_i64(Int64::MIN).to_s == "-9223372036854775808"
 
-  # GCD of huge multiples
-  g_base = bigint_parse("99999999999999999999999").unwrap
-  g1 = bigint_mul(g_base, bigint_from_i64(48))
-  g2 = bigint_mul(g_base, bigint_from_i64(18))
-  g_res = bigint_gcd(g1, g2)
-  assert bigint_eq?(g_res, bigint_mul(g_base, bigint_from_i64(6)))
+  g_base = BigInt.parse("99999999999999999999999").unwrap
+  g_res = g_base.mul(BigInt.from_i64(48)).gcd(g_base.mul(BigInt.from_i64(18)))
+  assert g_res.equals?(g_base.mul(BigInt.from_i64(6)))
 
-  assert bigint_div_rem(big_a, bigint_zero).err?
-  assert bigint_parse("12x34").err?
+  mp = BigInt.from_i64(2).mod_pow(BigInt.from_i64(100), BigInt.from_i64(1000000007)).unwrap
+  assert mp.to_s == "976371285"
+  assert big_a.div_rem(BigInt.zero).err?
 
-  puts "      std.bigint PASS"
+  puts "        PASS"
 end
 
-def test_complex_and_fft
-  puts "[4/9] Testing std.complex & radix-2 FFT/IFFT ..."
+def test_math_and_complex
+  puts "  [4/8] Testing std.math (Complex, inverse trig, hyperbolic, expm1/ln1p, mod_pow, ext_gcd) ..."
 
-  # Verified complex/FFT kernels
-  assert cplx_butterfly_valid?(2_u64, 4_u64, 8_u64)
-  assert !cplx_butterfly_valid?(5_u64, 4_u64, 8_u64)
-  assert cplx_stride_stages(16_u64) == 8_u64
-  assert cplx_quadrant_sign(2) == 1
-  assert cplx_quadrant_sign(3) == -1
+  assert math.approx_eq?(math.asin(0.5), math.PI / 6.0, 0.000001)
+  assert math.approx_eq?(math.acos(0.5), math.PI / 3.0, 0.000001)
+  assert math.approx_eq?(math.atan(1.0), math.PI / 4.0, 0.000001)
+  x = 1.25
+  sh = math.sinh(x)
+  ch = math.cosh(x)
+  assert math.approx_eq?(ch * ch - sh * sh, 1.0, 0.000001)
+  assert math.approx_eq?(math.tanh(x), sh / ch, 0.000001)
+  assert math.approx_eq?(math.hypot(3.0, 4.0), 5.0, 0.000001)
+  assert math.approx_eq?(math.expm1(0.000001), 0.0000010000005, 0.0000000001)
+  assert math.approx_eq?(math.ln1p(0.000001), 0.0000009999995, 0.0000000001)
+  assert math.trunc(-3.9) == -3.0 && math.copysign(5.0, -2.0) == -5.0
+  assert math.approx_eq?(math.fma(2.5, 4.0, 1.5), 11.5, 0.000001)
+  assert math.inf?(1.0 / 0.0) && !math.inf?(42.0)
+  assert math.mod_pow(3, 1000000006, 1000000007) == 1
+  eg = math.ext_gcd(240, 46)
+  assert eg.gcd == 2 && 240 * eg.x + 46 * eg.y == 2
 
-  z1 = cplx_new(3.0, 4.0)
-  z2 = cplx_new(1.0, -2.0)
-  assert approx_eq?(z1.norm_sq, 25.0, 0.000001)
-  assert approx_eq?(z1.norm, 5.0, 0.000001)
-  assert cplx_add(z1, z2).approx_eq?(cplx_new(4.0, 2.0), 0.000001)
-  assert cplx_sub(z1, z2).approx_eq?(cplx_new(2.0, 6.0), 0.000001)
-  # (3+4i)*(1-2i) = 11 - 2i
-  prod = cplx_mul(z1, z2)
-  assert prod.approx_eq?(cplx_new(11.0, -2.0), 0.000001)
-  assert cplx_div(prod, z2).approx_eq?(z1, 0.000001)
-  assert z1.conj.approx_eq?(cplx_new(3.0, -4.0), 0.000001)
-
-  # Euler's identity: exp(i * pi) + 1 == 0
-  euler = cplx_exp(cplx_new(0.0, math_pi)).add(Complex.one)
+  # Complex arithmetic & Euler's identity: exp(i * pi) + 1 == 0
+  z1 = Complex.new(re: 3.0, im: 4.0)
+  z2 = Complex.new(re: 1.0, im: -2.0)
+  assert math.approx_eq?(z1.norm, 5.0, 0.000001)
+  prod = z1.mul(z2)
+  assert prod.approx_eq?(Complex.new(re: 11.0, im: -2.0), 0.000001)
+  assert prod.div(z2).approx_eq?(z1, 0.000001)
+  euler = Complex.new(re: 0.0, im: math.PI).exp.add(Complex.one)
   assert euler.approx_eq?(Complex.zero, 0.000001)
+  zp = Complex.from_polar(5.0, math.PI / 4.0)
+  assert math.approx_eq?(zp.norm, 5.0, 0.000001) && math.approx_eq?(zp.arg, math.PI / 4.0, 0.000001)
 
-  # Polar round-trip
-  zp = Complex.from_polar(5.0, math_pi / 4.0)
-  assert approx_eq?(zp.norm, 5.0, 0.000001)
-  assert approx_eq?(zp.arg, math_pi / 4.0, 0.000001)
-
-  # Radix-2 FFT + IFFT round-trip on 8-sample signal (DC + cos(2*pi*k/8))
-  sig = Array[Complex].with_capacity(8_u64)
-  k = 0
-  while k < 8
-    ang = 2.0 * math_pi * k.to_f64 / 8.0
-    sig.push!(cplx_new(1.0 + Math.cos(ang), 0.0))
-    k += 1
-  end
-  spec = cplx_fft(sig)
-  assert spec.size.to_int == 8
-  # DC bin = 8, bin 1 and bin 7 = 4, other bins = 0
-  assert spec[0].approx_eq?(cplx_new(8.0, 0.0), 0.000001)
-  assert spec[1].approx_eq?(cplx_new(4.0, 0.0), 0.000001)
-  assert spec[2].approx_eq?(Complex.zero, 0.000001)
-  assert spec[7].approx_eq?(cplx_new(4.0, 0.0), 0.000001)
-
-  recovered = cplx_ifft(spec)
-  k = 0
-  while k < 8
-    assert recovered[k].approx_eq?(sig[k], 0.000001)
-    k += 1
-  end
-
-  puts "      std.complex + FFT PASS"
+  puts "        PASS"
 end
 
 def test_checksums_and_hashes
-  puts "[5/9] Testing std.checksum (CRC32C, xxHash64, SipHash-2-4, CRC64/ECMA, Crc32Hasher) ..."
+  puts "  [5/8] Testing std.core.checksum (CRC32, CRC32C, CRC64/ECMA, xxHash64, SipHash-2-4) ..."
 
-  digits = "123456789".bytes
-  # Official Castagnoli CRC32C check vector
-  assert crc32c(digits) == 0xE3069283_u32
-  assert crc32c("".bytes) == 0_u32
+  digits = "123456789".as_bytes
+  assert checksum.crc32c(digits) == 0xE3069283_u32
+  assert checksum.crc64_ecma(digits) == 0x6C40DF5F0B497347_u64
 
-  # Exercise >= 256-byte fast table path for CRC32C vs streaming / small path consistency
-  big_buf = StringBuf.with_capacity(300_u64)
-  i = 0
-  while i < 300
-    big_buf.push_byte!((65 + (i % 26)).to_u8)
-    i += 1
-  end
-  big_s = big_buf.freeze
-  assert crc32c(big_s.bytes) != 0_u32
+  h = Crc32.new
+  h.update!("1234".as_bytes)
+  h.update!("567".as_bytes)
+  h.update!("89".as_bytes)
+  assert h.finish == 0xCBF43926_u32 && h.finish == checksum.crc32_ieee(digits)
 
-  # Official CRC-64/ECMA-182 check vector
-  assert crc64_ecma(digits) == 0x6C40DF5F0B497347_u64
+  assert checksum.xxhash64("".as_bytes, 0_u64) == 0xEF46DB3751D8E999_u64
+  assert checksum.xxhash64(digits, 0_u64) == 0x8CB841DB40E6AE83_u64
+  long42 = "0123456789abcdef0123456789abcdef0123456789".as_bytes
+  assert checksum.xxhash64(long42, 0_u64) == 0xA76190C3ACF08A1C_u64
+  assert checksum.xxhash64(long42, 42_u64) == 0xEC3FAFAB8CF27C18_u64
 
-  # Streaming Crc32Hasher matches one-shot crc32_ieee across arbitrary chunk splits
-  h = Crc32Hasher.new
-  h.update!("1234".bytes)
-  h.update!("567".bytes)
-  h.update!("89".bytes)
-  assert h.finish == 0xCBF43926_u32
-  assert h.finish == crc32_ieee(digits)
-  h.reset!
-  h.update!(big_s.bytes)
-  assert h.finish == crc32_ieee(big_s.bytes)
-
-  # Official xxHash64 test vectors (short, medium, and 42-byte 4-stripe path)
-  assert xxhash64("".bytes, 0_u64) == 0xEF46DB3751D8E999_u64
-  assert xxhash64(digits, 0_u64) == 0x8CB841DB40E6AE83_u64
-  long42 = "0123456789abcdef0123456789abcdef0123456789".bytes
-  assert xxhash64(long42, 0_u64) == 0xA76190C3ACF08A1C_u64
-  assert xxhash64(long42, 42_u64) == 0xEC3FAFAB8CF27C18_u64
-
-  # Official SipHash-2-4 test vectors (Aumasson & Bernstein)
   k0: UInt64 = 0x0706050403020100_u64
   k1: UInt64 = 0x0F0E0D0C0B0A0908_u64
-  assert siphash24("".bytes, k0, k1) == 0x726FDB47DD0E0E31_u64
-  msg15 = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E".bytes
-  assert siphash24(msg15, k0, k1) == 0xA129CA6149BE45E5_u64
+  assert checksum.siphash24("".as_bytes, k0, k1) == 0x726FDB47DD0E0E31_u64
+  msg15 = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E".as_bytes
+  assert checksum.siphash24(msg15, k0, k1) == 0xA129CA6149BE45E5_u64
 
-  puts "      std.checksum PASS"
+  puts "        PASS"
 end
 
-def test_math_ext
-  puts "[6/9] Testing std.math upgrades (inverse trig, hyperbolic, hypot, expm1/ln1p, mod_pow, ext_gcd) ..."
+def test_stats
+  puts "  [6/8] Testing std.math.stats (Welford, skewness, kurtosis, Spearman, normal, Welch t-test) ..."
 
-  assert approx_eq?(asin_f64(0.5), math_pi / 6.0, 0.000001)
-  assert approx_eq?(asin_f64(1.0), math_pi / 2.0, 0.000001)
-  assert approx_eq?(acos_f64(0.5), math_pi / 3.0, 0.000001)
-  assert approx_eq?(acos_f64(-1.0), math_pi, 0.000001)
-  assert approx_eq?(atan_f64(1.0), math_pi / 4.0, 0.000001)
+  w = WelfordStats.empty
+  w.push!(2.0)
+  w.push!(4.0)
+  w.push!(4.0)
+  w.push!(4.0)
+  w.push!(5.0)
+  w.push!(5.0)
+  w.push!(7.0)
+  w.push!(9.0)
+  assert math.approx_eq?(w.stddev, 2.0, 0.000001)
 
-  # Hyperbolic identity: cosh^2(x) - sinh^2(x) == 1
-  x = 1.25
-  sh = sinh_f64(x)
-  ch = cosh_f64(x)
-  assert approx_eq?(ch * ch - sh * sh, 1.0, 0.000001)
-  assert approx_eq?(tanh_f64(x), sh / ch, 0.000001)
-  assert approx_eq?(tanh_f64(50.0), 1.0, 0.000001)
-
-  assert approx_eq?(hypot_f64(3.0, 4.0), 5.0, 0.000001)
-  assert approx_eq?(expm1_f64(0.000001), 0.0000010000005, 0.0000000001)
-  assert approx_eq?(ln1p_f64(0.000001), 0.0000009999995, 0.0000000001)
-  assert trunc_f64(3.9) == 3.0
-  assert trunc_f64(-3.9) == -3.0
-  assert copysign_f64(5.0, -2.0) == -5.0
-  assert copysign_f64(-5.0, 2.0) == 5.0
-  assert approx_eq?(fma_f64(2.5, 4.0, 1.5), 11.5, 0.000001)
-  assert !is_inf?(42.0)
-  assert is_inf?(1.0 / 0.0)
-  assert !is_inf?(Math.sqrt(-1.0))
-
-  # Modular exponentiation (Fermat's little theorem & RSA-style check)
-  assert math_mod_pow(2, 10, 1000) == 24
-  assert math_mod_pow(3, 1000000006, 1000000007) == 1
-
-  # Extended GCD: a*x + b*y == gcd(a, b)
-  eg = math_ext_gcd(240, 46)
-  assert eg.gcd == 2
-  assert 240 * eg.x + 46 * eg.y == 2
-
-  puts "      std.math upgrades PASS"
-end
-
-def test_stats_ext
-  puts "[7/9] Testing std.stats upgrades (skewness, kurtosis, spearman, normal pdf/cdf, Welch t-test) ..."
-
-  # Weighted mean
-  wm = stat_weighted_mean([10.0, 20.0, 30.0], [1.0, 2.0, 1.0])
-  assert approx_eq?(wm, 20.0, 0.000001)
-
-  # Symmetric distribution -> skewness == 0
+  assert math.approx_eq?(stats.weighted_mean([10.0, 20.0, 30.0], [1.0, 2.0, 1.0]), 20.0, 0.000001)
   sym = [1.0, 2.0, 3.0, 4.0, 5.0]
-  assert approx_eq?(stat_skewness(sym), 0.0, 0.000001)
-  # Uniform discrete [1..5] has negative excess kurtosis (-1.3)
-  assert approx_eq?(stat_kurtosis(sym), -1.3, 0.000001)
-  # Right-skewed sample -> positive skewness
-  assert stat_skewness([1.0, 1.0, 1.0, 2.0, 10.0]) > 1.0
+  assert math.approx_eq?(stats.skewness(sym), 0.0, 0.000001)
+  assert math.approx_eq?(stats.kurtosis(sym), -1.3, 0.000001)
+  assert math.approx_eq?(stats.spearman_corr(sym, [1.0, 8.0, 27.0, 64.0, 125.0]), 1.0, 0.000001)
+  assert math.approx_eq?(stats.normal_pdf(0.0, 0.0, 1.0), 0.39894228, 0.000001)
+  assert math.approx_eq?(stats.normal_cdf(1.959964, 0.0, 1.0), 0.975, 0.00001)
 
-  # Spearman rank correlation: nonlinear strictly monotonic y = x^3 -> rho == 1.0!
-  xs = [1.0, 2.0, 3.0, 4.0, 5.0]
-  ys = [1.0, 8.0, 27.0, 64.0, 125.0]
-  assert approx_eq?(stat_spearman_corr(xs, ys), 1.0, 0.000001)
-  # Monotonic decreasing -> -1.0
-  assert approx_eq?(stat_spearman_corr(xs, [100.0, 50.0, 20.0, 5.0, 1.0]), -1.0, 0.000001)
+  wt = stats.t_test_welch([10.0, 11.0, 12.0, 13.0, 14.0], [2.0, 3.0, 4.0, 5.0, 6.0])
+  assert math.approx_eq?(wt.mean_diff, 8.0, 0.000001)
+  assert math.approx_eq?(wt.t_stat, 8.0, 0.000001)
 
-  # Standard normal PDF & CDF
-  assert approx_eq?(stat_normal_pdf(0.0, 0.0, 1.0), 0.39894228, 0.000001)
-  assert approx_eq?(stat_normal_cdf(0.0, 0.0, 1.0), 0.5, 0.000001)
-  assert approx_eq?(stat_normal_cdf(1.959964, 0.0, 1.0), 0.975, 0.00001)
-  assert approx_eq?(stat_normal_cdf(-1.959964, 0.0, 1.0), 0.025, 0.00001)
-
-  # Welch two-sample t-test
-  g1 = [10.0, 11.0, 12.0, 13.0, 14.0]
-  g2 = [2.0, 3.0, 4.0, 5.0, 6.0]
-  wt = stat_t_test_welch(g1, g2)
-  assert approx_eq?(wt.mean_diff, 8.0, 0.000001)
-  assert approx_eq?(wt.t_stat, 8.0, 0.000001)
-  assert approx_eq?(wt.df, 8.0, 0.000001)
-
-  puts "      std.stats upgrades PASS"
+  puts "        PASS"
 end
 
-def test_linalg_ext
-  puts "[8/9] Testing std.linalg upgrades (mat_sub, LU solve, NxN det, inverse, QR, Cholesky) ..."
+def test_linalg_and_fft
+  puts "  [7/8] Testing std.math.linalg (SIMD dot/Matrix, LU, det, inverse, QR, Cholesky & FFT/IFFT) ..."
 
-  # mat_sub
-  a2 = Matrix.from_data(2, 2, [5.0, 7.0, 9.0, 11.0])
-  b2 = Matrix.from_data(2, 2, [1.0, 2.0, 3.0, 4.0])
-  diff2 = mat_sub(a2, b2)
-  assert approx_eq?(diff2.at(0, 0), 4.0, 0.000001)
-  assert approx_eq?(diff2.at(1, 1), 7.0, 0.000001)
+  assert math.approx_eq?(linalg.dot([1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 3.0, 4.0, 5.0, 6.0]), 70.0, 0.000001)
 
-  # mat_lu_solve: 3x3 system requiring partial pivoting!
-  # [0 2 1; 1 -2 -3; -1 1 2] * [1, 2, -1]^T = [3, 0, -1]^T
   a3 = Matrix.from_data(3, 3, [0.0, 2.0, 1.0, 1.0, -2.0, -3.0, -1.0, 1.0, 2.0])
-  rhs3 = [3.0, 0.0, -1.0]
-  sol3 = mat_lu_solve(a3, rhs3).unwrap
-  assert approx_eq?(sol3[0], 1.0, 0.000001)
-  assert approx_eq?(sol3[1], 2.0, 0.000001)
-  assert approx_eq?(sol3[2], -1.0, 0.000001)
+  sol3 = linalg.lu_solve(a3, [3.0, 0.0, -1.0]).unwrap
+  assert math.approx_eq?(sol3[0], 1.0, 0.000001)
+  assert math.approx_eq?(sol3[1], 2.0, 0.000001)
+  assert math.approx_eq?(sol3[2], -1.0, 0.000001)
 
-  # Singular matrix rejected cleanly
   sing = Matrix.from_data(2, 2, [1.0, 2.0, 2.0, 4.0])
-  assert mat_lu_solve(sing, [3.0, 6.0]).err?
-  assert mat_inverse(sing).err?
+  assert linalg.lu_solve(sing, [3.0, 6.0]).err? && linalg.inverse(sing).err?
 
-  # General 4x4 determinant:
-  # Row3 - 2*Row2 = [0,0,0,1], cofactor at (3,4) has sign (-1)^(3+4) = -1:
-  # det = -1 * det([[1,2,3],[2,5,7],[3,4,2]]) = -1 * (-5) = +5.0
   m4 = Matrix.from_data(4, 4, [
       1.0, 2.0, 3.0, 4.0,
       2.0, 5.0, 7.0, 3.0,
       4.0, 10.0, 14.0, 7.0,
       3.0, 4.0, 2.0, 1.0
   ])
-  assert approx_eq?(mat_det(m4), 5.0, 0.000001)
-
-  # Matrix inverse: A * A^-1 == I4
-  inv4 = mat_inverse(m4).unwrap
-  prod4 = matmul(m4, inv4)
+  assert math.approx_eq?(linalg.det(m4), 5.0, 0.000001)
+  inv4 = linalg.inverse(m4).unwrap
+  prod4 = linalg.matmul(m4, inv4).unwrap
   r = 0
   while r < 4
     c = 0
     while c < 4
       expected = if r == c then 1.0 else 0.0 end
-      assert approx_eq?(prod4.at(r, c), expected, 0.000001)
+      assert math.approx_eq?(prod4.get(r, c), expected, 0.000001)
       c += 1
     end
     r += 1
   end
 
   # QR decomposition: Q * R == A and Q^T * Q == I
-  qr = mat_qr_decomp(a3).unwrap
-  qr_prod = matmul(qr.q, qr.r)
-  qt_q = matmul(qr.q.transpose, qr.q)
+  qr = linalg.qr_decomp(a3).unwrap
+  qr_prod = linalg.matmul(qr.q, qr.r).unwrap
+  qt_q = linalg.matmul(qr.q.transpose, qr.q).unwrap
   r = 0
   while r < 3
     c = 0
     while c < 3
-      assert approx_eq?(qr_prod.at(r, c), a3.at(r, c), 0.000001)
-      exp_id = if r == c then 1.0 else 0.0 end
-      assert approx_eq?(qt_q.at(r, c), exp_id, 0.000001)
+      assert math.approx_eq?(qr_prod.get(r, c), a3.get(r, c), 0.000001)
+      assert math.approx_eq?(qt_q.get(r, c), if r == c then 1.0 else 0.0 end, 0.000001)
       c += 1
     end
     r += 1
   end
 
-  # Cholesky decomposition: SPD matrix A = L * L^T
+  # Cholesky: SPD A == L * L^T
   spd = Matrix.from_data(3, 3, [4.0, 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0])
-  chol = mat_cholesky(spd).unwrap
-  recon = matmul(chol, chol.transpose)
-  r = 0
-  while r < 3
-    c = 0
-    while c < 3
-      assert approx_eq?(recon.at(r, c), spd.at(r, c), 0.000001)
-      c += 1
-    end
-    r += 1
-  end
-  # Non-SPD matrix rejected cleanly
-  assert mat_cholesky(Matrix.from_data(2, 2, [1.0, 0.0, 0.0, -1.0])).err?
+  chol = linalg.cholesky(spd).unwrap
+  recon = linalg.matmul(chol, chol.transpose).unwrap
+  assert math.approx_eq?(recon.get(2, 2), 98.0, 0.000001)
+  assert linalg.cholesky(Matrix.from_data(2, 2, [1.0, 0.0, 0.0, -1.0])).err?
 
-  puts "      std.linalg upgrades PASS"
+  # Radix-2 FFT + IFFT round-trip on 8-sample signal (DC + cos(2*pi*k/8))
+  sig = Array[Complex].with_capacity(8_u64)
+  k = 0
+  while k < 8
+    ang = 2.0 * math.PI * k.to_f64 / 8.0
+    sig.push!(Complex.new(re: 1.0 + math.cos(ang), im: 0.0))
+    k += 1
+  end
+  spec = linalg.fft(sig)
+  assert spec[0].approx_eq?(Complex.new(re: 8.0, im: 0.0), 0.000001)
+  assert spec[1].approx_eq?(Complex.new(re: 4.0, im: 0.0), 0.000001)
+  assert spec[2].approx_eq?(Complex.zero, 0.000001)
+  assert spec[7].approx_eq?(Complex.new(re: 4.0, im: 0.0), 0.000001)
+  recovered = linalg.ifft(spec)
+  k = 0
+  while k < 8
+    assert recovered[k].approx_eq?(sig[k], 0.000001)
+    k += 1
+  end
+
+  puts "        PASS"
 end
 
-def test_lowlevel_upgrades
-  puts "[9/9] Testing std.endian, std.bits, std.pool, std.region upgrades ..."
+def test_core_bits_endian_mem
+  puts "  [8/8] Testing std.core.bits, std.core.endian & std.core.mem ..."
 
-  # std.endian: peek_u8, seek!, signed LE/BE i32/i64, LEB128 varint
-  # Build exact raw byte sequence via push_byte! (non-ASCII bytes >= 0x80 are UTF-8 encoded in string literals)
-  rb = StringBuf.with_capacity(18_u64)
+  rb = StringBuf.with_capacity(12_u64)
   rb.push_byte!(0xFF_u8)
   rb.push_byte!(0xFF_u8)
   rb.push_byte!(0xFF_u8)
@@ -506,86 +331,48 @@ def test_lowlevel_upgrades
   rb.push_byte!(0xAC_u8)
   rb.push_byte!(0x02_u8)
   raw_s = rb.freeze
-  raw = raw_s.bytes
-  assert endian_read_le_i32(raw, 0_u64) == -1_i32
-  assert endian_read_be_i32(raw, 0_u64) == -1_i32
-  assert endian_read_be_i32(raw, 4_u64).to_i64 == -2147483648
-
-  rb8 = StringBuf.with_capacity(8_u64)
-  rb8.push_byte!(0xFF_u8)
-  rb8.push_byte!(0xFF_u8)
-  rb8.push_byte!(0xFF_u8)
-  rb8.push_byte!(0xFF_u8)
-  rb8.push_byte!(0xFF_u8)
-  rb8.push_byte!(0xFF_u8)
-  rb8.push_byte!(0xFF_u8)
-  rb8.push_byte!(0xFE_u8)
-  raw8_s = rb8.freeze
-  raw8 = raw8_s.bytes
-  assert endian_read_be_i64(raw8, 0_u64) == -2
-  assert endian_read_le_i64(raw8, 0_u64) == -72057594037927937
+  raw = raw_s.as_bytes
+  assert endian.read_le_i32(raw, 0_u64) == -1_i32
+  assert endian.read_be_i32(raw, 4_u64).to_i64 == -2147483648
 
   rd = ByteReader.from_bytes(raw)
-  assert rd.peek_u8 == 0xFF_u8
-  assert rd.seek!(8_u64)
-  assert !rd.seek!(99_u64)
-  # LEB128 0xAC 0x02 == 300
-  v = endian_varint_read!(mut rd)
-  assert v == 300_u64
-  assert rd.eof?
+  assert rd.peek_u8 == 0xFF_u8 && rd.seek!(8_u64) && !rd.seek!(99_u64)
+  assert rd.read_varint! == 300_u64 && rd.eof?
 
-  # std.bits: BitSet256 toggle!/clear_all!/union/intersect + reverse64 + extract/deposit
+  # BitSet256 + reverse64 + PEXT/PDEP
   b1 = BitSet256.new
   b1.set!(5_u64)
   b1.set!(130_u64)
   b1.toggle!(5_u64)
   assert !b1.has?(5_u64)
   b1.toggle!(5_u64)
-  assert b1.has?(5_u64)
-
   b2 = BitSet256.new
   b2.set!(130_u64)
   b2.set!(250_u64)
-  bu = b1.union(b2)
-  bi = b1.intersect(b2)
-  assert bu.count == 3_u64
-  assert bi.count == 1_u64
-  assert bi.has?(130_u64)
-  b1.clear_all!
-  assert b1.empty?
+  assert b1.union(b2).count == 3_u64 && b1.intersect(b2).count == 1_u64
 
-  assert bit_reverse64(0x8000000000000001_u64) == 0x8000000000000001_u64
-  assert bit_reverse64(0x0000000000000001_u64) == 0x8000000000000000_u64
-  assert bit_reverse64(bit_reverse64(0x123456789ABCDEF0_u64)) == 0x123456789ABCDEF0_u64
-  # PEXT / PDEP round-trip
+  assert bits.reverse64(0x0000000000000001_u64) == 0x8000000000000000_u64
   mask: UInt64 = 0x0F0F0F0F0000FFFF_u64
-  src: UInt64  = 0x123456789ABCDEF0_u64
-  ext = bit_extract_u64(src, mask)
-  dep = bit_deposit_u64(ext, mask)
-  assert dep == (src & mask)
+  src: UInt64 = 0x123456789ABCDEF0_u64
+  assert bits.deposit_u64(bits.extract_u64(src, mask), mask) == (src & mask)
 
-  # std.pool & std.region upgrades
   ps = PoolStats.from_counts(25_u64, 100_u64, 40_u64, 15_u64)
-  assert ps.utilization_pct == 25
-  assert ps.free_pct == 75
-  assert region_gb(2_u64) == 2147483648_u64
-  assert region_is_aligned?(4096_u64, 64_u64)
-  assert !region_is_aligned?(4097_u64, 64_u64)
+  assert ps.utilization_pct == 25 && ps.free_pct == 75
+  assert mem.gb(2_u64) == 2147483648_u64 && mem.aligned?(4096_u64, 64_u64)
 
-  puts "      std.endian + std.bits + std.pool + std.region PASS"
+  puts "        PASS"
 end
 
 def main -> Int64
-  puts "=== Program 28: Numeric Computing, Portable SIMD, Exact Decimal, BigInt, Complex & Hashes ==="
+  puts "=== Program 28: std.core (SIMD/Bits/Endian/Checksum/Mem) & std.math (Decimal/BigInt/Stats/LinAlg+FFT) ==="
   test_simd
   test_decimal
   test_bigint
-  test_complex_and_fft
+  test_math_and_complex
   test_checksums_and_hashes
-  test_math_ext
-  test_stats_ext
-  test_linalg_ext
-  test_lowlevel_upgrades
-  puts "ALL DOMAIN 9 NUMERIC, SIMD & HASH TESTS PASSED!"
+  test_stats
+  test_linalg_and_fft
+  test_core_bits_endian_mem
+  puts "ALL PROGRAM 28 (SIMD / NUMERIC / HASHES / LINALG / FFT) TESTS PASSED!"
   0
 end

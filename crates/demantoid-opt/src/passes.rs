@@ -2159,9 +2159,12 @@ impl ReachState {
     fn visit_fn(&mut self, f: &FnDecl) {
         for g in &f.generics {
             match g {
-                GenericParam::Type { bound: Some(b), .. } => self.visit_type_expr(b),
+                GenericParam::Type { bounds, .. } => {
+                    for b in bounds {
+                        self.visit_type_expr(b);
+                    }
+                }
                 GenericParam::Const { ty, .. } => self.visit_type_expr(ty),
-                _ => {}
             }
         }
         for p in &f.params {

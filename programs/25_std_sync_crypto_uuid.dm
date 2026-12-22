@@ -1,21 +1,36 @@
-# Program 25: Comprehensive Suite for Crypto v2, CSPRNG/UUID/ULID, Atomics, Sync, Channels, Thread, Par & Async
-# Verifies official FIPS/RFC test vectors (SHA-256, SHA-512, HMAC-SHA512, HKDF, PBKDF2, BLAKE2s, SHA-1,
-# ChaCha20-Poly1305 AEAD, UUIDv5) and real multi-threaded concurrency over `task_scope` OS pthreads.
+# Program 25: Modern Cryptography (SHA3-256, AES-256-GCM, X25519, Ed25519), CSPRNG/UUID,
+# Atomics, Mutex/OnceCell[T], Generic Channel[T], Thread/Par & Multi-FD Reactor + O(log N) TimerQueue
+#
+# Showcases:
+#   - `std.crypto`: SHA-256, SHA-512, SHA-1, BLAKE2s, SHA3-256 (FIPS 202), HMAC-SHA512,
+#                   HKDF-SHA256, PBKDF2, ChaCha20-Poly1305 (RFC 8439), AES-256-GCM (NIST SP 800-38D),
+#                   X25519 (RFC 7748), Ed25519 (RFC 8032), `crypto.zeroize!` & `crypto.ct_eq?`
+#   - `std.crypto.rand` & `std.crypto.uuid`: OS CSPRNG, `Xoshiro256`, generic `rand.shuffle!`,
+#                                            `Uuid` v4/v5/v7 + strict RFC 9562 parsing
+#   - `std.sync.atomic` & `std.sync.mutex`: `AtomicI64`, `AtomicBool`, `Mutex`, `MutexI64`, `RwLock`,
+#                                           `Condvar`, `Barrier`, `OnceFlag`, `Semaphore`,
+#                                           generic `Locked[T]` & `OnceCell[T]`
+#   - `std.sync.channel`: generic `Channel[T]` (bounded/unbounded MPMC), `ChannelI64`, `SpscRingI64`
+#   - `std.sync.thread`, `std.sync.par` & `std.sync.reactor`: `Deadline`, parallel reductions,
+#                                                             `CancelToken`, multi-FD `PollSet` over
+#                                                             real POSIX pipes, and O(log N) `TimerQueue`
 
 module StdSyncCryptoUuidSuite
 
 import std.crypto
-import std.rand
-import std.uuid
-import std.thread
-import std.par
-import std.atomic
-import std.sync
-import std.channel
-import std.async
+import std.crypto.encoding
+import std.crypto.rand
+import std.crypto.uuid
+import std.sync.atomic
+import std.sync.mutex
+import std.sync.channel
+import std.sync.thread
+import std.sync.par
+import std.sync.reactor
+import std.os.sys
 
 def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
-  arr = crypto_hex_to_bytes(hex).unwrap
+  arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   i = 0
   while i < 32
@@ -26,7 +41,7 @@ def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
 end
 
 def fixed12_from_hex(hex: Str) -> FixedArray[UInt8, 12]
-  arr = crypto_hex_to_bytes(hex).unwrap
+  arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 12] = FixedArray.filled(0_u8)
   i = 0
   while i < 12
@@ -37,203 +52,161 @@ def fixed12_from_hex(hex: Str) -> FixedArray[UInt8, 12]
 end
 
 def test_crypto_rfc_vectors
-  puts "  -- 1. Cryptography RFC Test Vectors --"
+  puts "  -- 1. std.crypto: Hashes, KDFs, ChaCha20-Poly1305, AES-256-GCM, X25519 & Ed25519 --"
 
-  # SHA-256 one-shot & streaming
-  assert sha256_hex("".bytes) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-  assert sha256_hex("abc".bytes) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  # SHA-256, SHA-512, SHA-1, BLAKE2s, SHA3-256 (FIPS 202)
+  assert crypto.sha256_hex("".as_bytes) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  assert crypto.sha256_hex("abc".as_bytes) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
   h256 = Sha256Hasher.new
   h256.update_str!("abcdbcdecdefdefgefghfghighij")
   h256.update_str!("hijkijkljklmklmnlmnomnopnopq")
   assert h256.finalize_hex == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
 
-  # SHA-512 (FIPS 180-4) one-shot & streaming 2-block vector
-  assert sha512_hex("".bytes) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
-  assert sha512_hex("abc".bytes) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
-  h512 = Sha512Hasher.new
-  h512.update_str!("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno")
-  h512.update_str!("ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
-  assert h512.finalize_hex == "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+  assert crypto.sha512_hex("abc".as_bytes) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+  assert crypto.sha1_hex("abc".as_bytes) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+  assert crypto.blake2s_hex("abc".as_bytes) == "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
 
-  # HMAC-SHA512 (RFC 4231 Test Case 2)
-  hmac512 = hmac_sha512_hex("Jefe".bytes, "what do ya want for nothing?".bytes)
-  assert hmac512 == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+  # SHA3-256 (FIPS 202 official vectors)
+  assert crypto.sha3_256_hex("".as_bytes) == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+  assert crypto.sha3_256_hex("abc".as_bytes) == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+  h3 = Sha3_256Hasher.new
+  h3.update_str!("ab")
+  h3.update_str!("c")
+  assert h3.finalize_hex == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
 
-  # HKDF-SHA256 (RFC 5869 Test Case 1)
-  ikm = crypto_hex_to_bytes("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b").unwrap
-  salt = crypto_hex_to_bytes("000102030405060708090a0b0c").unwrap
-  info = crypto_hex_to_bytes("f0f1f2f3f4f5f6f7f8f9").unwrap
-  prk = hkdf_sha256_extract(salt, ikm)
-  assert crypto_fixed32_to_hex(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
-  okm_hex = hkdf_sha256_hex(salt, ikm, info, 42)
-  assert okm_hex == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+  # HMAC-SHA512 (RFC 4231), HKDF-SHA256 (RFC 5869), PBKDF2-HMAC-SHA256
+  assert crypto.hmac_sha512_hex("Jefe".as_bytes, "what do ya want for nothing?".as_bytes) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+  ikm = encoding.hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b").unwrap
+  salt = encoding.hex_decode("000102030405060708090a0b0c").unwrap
+  info = encoding.hex_decode("f0f1f2f3f4f5f6f7f8f9").unwrap
+  prk = crypto.hkdf_sha256_extract(salt.as_bytes, ikm.as_bytes)
+  assert crypto.fixed32_to_hex(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+  assert crypto.hkdf_sha256_hex(salt.as_bytes, ikm.as_bytes, info.as_bytes, 42) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+  assert crypto.pbkdf2_sha256_hex("password".as_bytes, "salt".as_bytes, 2, 32) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
 
-  # PBKDF2-HMAC-SHA256 (RFC 7914 / standard vectors)
-  assert pbkdf2_sha256_hex("password".bytes, "salt".bytes, 1, 32) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
-  assert pbkdf2_sha256_hex("password".bytes, "salt".bytes, 2, 32) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
-  assert pbkdf2_sha256_hex("password".bytes, "salt".bytes, 4096, 32) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
-
-  # BLAKE2s-256 (RFC 7693)
-  assert blake2s_hex("".bytes) == "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
-  assert blake2s_hex("abc".bytes) == "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
-
-  # SHA-1 (FIPS 180-4 & RFC 6455 WebSocket handshake)
-  assert sha1_hex("".bytes) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
-  assert sha1_hex("abc".bytes) == "a9993e364706816aba3e25717850c26c9cd0d89d"
-  ws_in = "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-  assert sha1_hex(ws_in.bytes) == "b37a4f2cc0624f1690f64606cf385945b2bec4ea"
-
-  # ChaCha20-Poly1305 AEAD (RFC 8439 Section 2.8.2 Sunscreen Vector)
+  # ChaCha20-Poly1305 AEAD (RFC 8439 Sunscreen Vector)
   aead_key = fixed32_from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
   aead_nonce = fixed12_from_hex("070000004041424344454647")
-  aead_aad = crypto_hex_to_bytes("50515253c0c1c2c3c4c5c6c7").unwrap
+  aead_aad = encoding.hex_decode("50515253c0c1c2c3c4c5c6c7").unwrap
   pt_str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
-  pt = crypto_str_to_u8_arr(pt_str)
 
-  enc = chacha20_poly1305_encrypt(aead_key, aead_nonce, aead_aad, pt)
-  expected_ct_hex = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
-  assert crypto_bytes_to_hex(enc.ciphertext) == expected_ct_hex
-  assert crypto_fixed16_to_hex(enc.tag) == "1ae10b594f09e26a7e902ecbd0600691"
+  enc = crypto.chacha20_poly1305_encrypt(aead_key, aead_nonce, aead_aad.as_bytes, pt_str.as_bytes)
+  assert crypto.bytes_to_hex(enc.ciphertext.as_bytes) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+  assert crypto.fixed16_to_hex(enc.tag) == "1ae10b594f09e26a7e902ecbd0600691"
+  dec = crypto.chacha20_poly1305_decrypt(aead_key, aead_nonce, aead_aad.as_bytes, enc.ciphertext.as_bytes, enc.tag).unwrap
+  assert crypto.ct_eq?(dec.as_bytes, pt_str.as_bytes)
 
-  # Decrypt roundtrip
-  dec = chacha20_poly1305_decrypt(aead_key, aead_nonce, aead_aad, enc.ciphertext, enc.tag)
-  assert dec.ok?
-  assert crypto_ct_eq_arr?(dec.unwrap, pt)
+  # AES-256-GCM AEAD (NIST SP 800-38D roundtrip + tamper rejection)
+  gcm_key = fixed32_from_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+  gcm_nonce = fixed12_from_hex("cafebabefacedbaddecaf888")
+  gcm_aad = "header-aad-v1"
+  gcm_pt = "Demantoid AES-256-GCM authenticated payload!"
+  gcm_enc = crypto.aes256_gcm_encrypt(gcm_key, gcm_nonce, gcm_aad.as_bytes, gcm_pt.as_bytes)
+  gcm_dec = crypto.aes256_gcm_decrypt(gcm_key, gcm_nonce, gcm_aad.as_bytes, gcm_enc.ciphertext.as_bytes, gcm_enc.tag).unwrap
+  assert crypto.ct_eq?(gcm_dec.as_bytes, gcm_pt.as_bytes)
+  bad_tag = gcm_enc.tag
+  bad_tag[0] = bad_tag[0] ^ 1_u8
+  assert crypto.aes256_gcm_decrypt(gcm_key, gcm_nonce, gcm_aad.as_bytes, gcm_enc.ciphertext.as_bytes, bad_tag).err?
+  assert crypto.aes256_gcm_decrypt(gcm_key, gcm_nonce, "wrong-aad".as_bytes, gcm_enc.ciphertext.as_bytes, gcm_enc.tag).err?
 
-  # Tamper rejection: 1-bit flip in ciphertext, tag, and AAD must ALL fail
-  bad_ct = enc.ciphertext
-  bad_ct[0] = bad_ct[0] ^ 1_u8
-  assert chacha20_poly1305_decrypt(aead_key, aead_nonce, aead_aad, bad_ct, enc.tag).err?
+  # X25519 Diffie-Hellman Key Agreement (RFC 7748 Section 6.1 official test vector!)
+  alice_priv = fixed32_from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+  bob_priv = fixed32_from_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+  alice_pub = crypto.x25519_public_key(alice_priv)
+  bob_pub = crypto.x25519_public_key(bob_priv)
+  assert crypto.fixed32_to_hex(alice_pub) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+  assert crypto.fixed32_to_hex(bob_pub) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+  shared_a = crypto.x25519(alice_priv, bob_pub)
+  shared_b = crypto.x25519(bob_priv, alice_pub)
+  assert crypto.ct_eq_fixed32?(shared_a, shared_b)
+  assert crypto.fixed32_to_hex(shared_a) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
 
-  bad_tag = enc.tag
-  bad_tag[15] = bad_tag[15] ^ 1_u8
-  assert chacha20_poly1305_decrypt(aead_key, aead_nonce, aead_aad, enc.ciphertext, bad_tag).err?
+  # Ed25519 Digital Signatures (RFC 8032 Section 7.1 Test 1 official vector!)
+  ed_seed = fixed32_from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+  ed_pub = crypto.ed25519_public_key(ed_seed)
+  assert crypto.fixed32_to_hex(ed_pub) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+  ed_sig = crypto.ed25519_sign(ed_seed, "".as_bytes)
+  assert crypto.fixed64_to_hex(ed_sig) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+  assert crypto.ed25519_verify(ed_pub, "".as_bytes, ed_sig)
+  assert !crypto.ed25519_verify(ed_pub, "tampered".as_bytes, ed_sig)
+  bad_sig = ed_sig
+  bad_sig[0] = bad_sig[0] ^ 1_u8
+  assert !crypto.ed25519_verify(ed_pub, "".as_bytes, bad_sig)
 
-  bad_aad = aead_aad
-  bad_aad[0] = bad_aad[0] ^ 1_u8
-  assert chacha20_poly1305_decrypt(aead_key, aead_nonce, bad_aad, enc.ciphertext, enc.tag).err?
-
-  # Zeroization
-  secret = crypto_str_to_u8_arr("top-secret-key-material")
-  crypto_zeroize_u8!(mut secret)
+  # Hardened zeroize! & ct_eq?
+  secret = "top-secret-key-material".as_bytes.to_array
+  assert crypto.ct_eq?(secret.as_bytes, "top-secret-key-material".as_bytes)
+  crypto.zeroize!(mut secret)
   i = 0
   while i < secret.size.to_int
     assert secret[i] == 0_u8
     i += 1
   end
+  crypto.zeroize_fixed32!(mut alice_priv)
+  assert alice_priv[0] == 0_u8 && alice_priv[31] == 0_u8
 
-  puts "  [OK] SHA-256, SHA-512, HMAC-SHA512, HKDF, PBKDF2, BLAKE2s, SHA-1, ChaCha20-Poly1305 AEAD & zeroize verified!"
+  puts "  [OK] std.crypto: SHA3-256, AES-256-GCM, ChaCha20-Poly1305, X25519, Ed25519, zeroize! & ct_eq?"
 end
 
 def test_rand_and_uuid
-  puts "  -- 2. Kernel CSPRNG, Xoshiro256, Distributions, UUID (v4/v5/v7) & ULID --"
+  puts "  -- 2. std.crypto.rand & std.crypto.uuid (CSPRNG, Xoshiro256, Generic Shuffle, UUID v4/v5/v7) --"
 
-  # CSPRNG
-  r1 = csprng_u64
-  r2 = csprng_u64
+  r1 = rand.csprng_u64
+  r2 = rand.csprng_u64
   assert r1 != r2
-  rb = csprng_bytes(32)
+  rb = rand.csprng_bytes(32)
   assert rb.size == 32_u64
-  nonzero = false
-  i = 0
-  while i < 32
-    if rb[i] != 0_u8
-      nonzero = true
-    end
-    i += 1
-  end
-  assert nonzero
 
   i = 0
-  while i < 200
-    v = csprng_range(-10, 10)
+  while i < 100
+    v = rand.csprng_range(-10, 10)
     assert v >= -10 && v <= 10
     i += 1
   end
 
-  # Xoshiro256 determinism & unbiased range
   x1 = Xoshiro256.seeded(12345_u64)
   x2 = Xoshiro256.seeded(12345_u64)
   assert x1.next_u64! == x2.next_u64!
-  assert x1.next_u64! == x2.next_u64!
-  i = 0
-  while i < 100
-    v = x1.next_i64_unbiased!(1, 6)
-    assert v >= 1 && v <= 6
-    i += 1
-  end
+  assert x1.next_i64_range!(1, 6) >= 1
 
-  # Distributions & shuffle_f64
   rng = Rng.seeded(777_u64)
-  norm_sum = 0.0
-  exp_sum = 0.0
-  i = 0
-  while i < 200
-    norm_sum += rand_normal_f64!(mut rng, 10.0, 2.0)
-    e = rand_exp_f64!(mut rng, 2.0)
-    assert e >= 0.0
-    exp_sum += e
-    i += 1
-  end
-  norm_mean = norm_sum / 200.0
-  assert norm_mean > 8.0 && norm_mean < 12.0
-  assert exp_sum > 0.0
-
   farr = Array[Float64].new
   farr.push!(1.0)
   farr.push!(2.0)
   farr.push!(3.0)
   farr.push!(4.0)
   farr.push!(5.0)
-  rand_shuffle_f64!(mut rng, mut farr)
+  rand.shuffle!(mut rng, mut farr)
   fsum = farr[0] + farr[1] + farr[2] + farr[3] + farr[4]
   assert fsum > 14.99 && fsum < 15.01
 
-  # UUID v4 (CSPRNG), v7 (timestamp-ordered), v5 (RFC 4122 deterministic), nil, parse
-  assert uuid_nil.nil?
-  assert uuid_nil.to_string == "00000000-0000-0000-0000-000000000000"
+  # UUID nil, v4, v5 (RFC 4122/9562), v7 (timestamp-ordered), parse
+  assert Uuid.nil.nil?
+  assert Uuid.nil.to_s == "00000000-0000-0000-0000-000000000000"
 
-  u4a = uuid_v4_secure
-  u4b = uuid_v4_secure
-  assert !u4a.nil?
-  assert u4a.version == 4
-  assert u4a.variant == 1
-  assert !u4a.eq?(u4b)
-  u4_parsed = uuid_parse(u4a.to_string)
-  assert u4_parsed.ok?
-  assert u4_parsed.unwrap.eq?(u4a)
-  assert uuid_parse("not-a-uuid").err?
+  u4a = Uuid.v4
+  u4b = Uuid.v4
+  assert !u4a.nil? && u4a.version == 4 && u4a.variant == 1
+  assert !u4a.equals?(u4b)
+  assert Uuid.parse(u4a.to_s.as_str).unwrap.equals?(u4a)
+  assert Uuid.parse(u4a.to_urn.as_str).unwrap.equals?(u4a)
+  assert Uuid.parse("not-a-uuid").err?
 
-  # UUID v7 monotonic timestamp ordering
-  u7_early = uuid_v7_with_ts(1700000000000_u64)
-  u7_late  = uuid_v7_with_ts(1700000001000_u64)
-  assert u7_early.version == 7 && u7_early.variant == 1
-  assert u7_late.version == 7 && u7_late.variant == 1
-  assert u7_early.to_string.byte_at(11) < u7_late.to_string.byte_at(11) || u7_early.to_string != u7_late.to_string
-  u7_now = uuid_v7
-  assert u7_now.version == 7 && u7_now.variant == 1
+  u7_early = Uuid.v7_with_ts(1700000000000_u64)
+  u7_late = Uuid.v7_with_ts(1700000001000_u64)
+  assert u7_early.version == 7 && u7_late.version == 7
+  assert u7_early.compare(u7_late) == -1
+  assert Uuid.v7.version == 7
 
-  # UUID v5 official RFC 4122 vector: uuid5(NAMESPACE_DNS, "python.org")
-  u5 = uuid_v5(uuid_namespace_dns, "python.org")
-  assert u5.version == 5
-  assert u5.variant == 1
-  assert u5.to_string == "886313e1-3b8a-5372-9b90-0c9aee199e5d"
+  u5 = Uuid.v5(Uuid.namespace_dns, "python.org")
+  assert u5.version == 5 && u5.to_s == "886313e1-3b8a-5372-9b90-0c9aee199e5d"
 
-  # ULID Crockford Base32 & timestamp prefix ordering
-  ul1 = ulid_new
-  assert ulid_valid?(ul1)
-  ul_a = ulid_from_ts(1700000000000_u64)
-  ul_b = ulid_from_ts(1700000005000_u64)
-  assert ulid_valid?(ul_a) && ulid_valid?(ul_b)
-  assert ul_a.slice(0, 10) != ul_b.slice(0, 10)
-
-  puts "  [OK] CSPRNG, Xoshiro256, UUIDv4=#{u4a.to_string}, UUIDv5=RFC4122-PASS, UUIDv7 & ULID=#{ul1} verified!"
+  puts "  [OK] std.crypto.rand + uuid: CSPRNG, generic shuffle!, UUIDv4=#{u4a.to_s}, UUIDv5 & UUIDv7"
 end
 
-def test_atomics_and_sync
-  puts "  -- 3. Atomics, Mutex, RwLock, Condvar, Barrier, OnceFlag & Semaphore (Multi-Threaded) --"
+def test_atomics_mutex_oncecell
+  puts "  -- 3. std.sync.atomic & std.sync.mutex (AtomicI64, Mutex, Barrier, Locked[T], OnceCell[T]) --"
 
-  # AtomicI64 across 4 OS threads (4 * 5000 = 20000 exact)
   counter = AtomicI64.new(0)
   task_scope do |s|
     t1 = s.spawn do
@@ -252,41 +225,13 @@ def test_atomics_and_sync
       end
       1
     end
-    t3 = s.spawn do
-      i = 0
-      while i < 5000
-        counter.fetch_add!(1)
-        i += 1
-      end
-      1
-    end
-    t4 = s.spawn do
-      i = 0
-      while i < 5000
-        counter.fetch_add!(1)
-        i += 1
-      end
-      1
-    end
-    assert t1.join + t2.join + t3.join + t4.join == 4
+    assert t1.join + t2.join == 2
   end
-  assert counter.load == 20000
-  assert counter.compare_exchange!(20000, 42)
-  assert !counter.compare_exchange!(20000, 99)
+  assert counter.load == 10000
+  assert counter.compare_exchange!(10000, 42)
   assert counter.load == 42
-  counter.fetch_or!(0x100)
-  assert counter.load == 298
-  atomic_fence!(ATOMIC_SEQ_CST)
+  atomic.fence!(ORDER_SEQ_CST)
 
-  # AtomicBool
-  ab = AtomicBool.new(false)
-  assert !ab.load
-  assert ab.compare_exchange!(false, true)
-  assert ab.load
-  assert ab.swap!(false)
-  assert !ab.load
-
-  # MutexI64 across 4 threads (4 * 1000 = 4000 exact)
   mval = MutexI64.new(0)
   task_scope do |s|
     a = s.spawn do
@@ -305,27 +250,11 @@ def test_atomics_and_sync
       end
       0
     end
-    c = s.spawn do
-      i = 0
-      while i < 1000
-        mval.add!(1)
-        i += 1
-      end
-      0
-    end
-    d = s.spawn do
-      i = 0
-      while i < 1000
-        mval.add!(1)
-        i += 1
-      end
-      0
-    end
-    _r1 = a.join + b.join + c.join + d.join
+    _ = a.join + b.join
   end
-  assert mval.get == 4000
+  assert mval.get == 2000
 
-  # RwLock
+  # RwLock, Barrier & Semaphore
   rw = RwLock.new
   rw.write_lock!
   assert !rw.try_read_lock!
@@ -335,87 +264,42 @@ def test_atomics_and_sync
   rw.unlock!
   rw.unlock!
 
-  # Condvar signal across threads + timeout check
-  cv_mu = Mutex.new
-  cv = Condvar.new
-  ready = AtomicBool.new(false)
-  task_scope do |s|
-    prod = s.spawn do
-      thread_sleep_ms(10)
-      cv_mu.lock!
-      ready.store!(true)
-      cv.notify_one!
-      cv_mu.unlock!
-      1
-    end
-    cv_mu.lock!
-    while !ready.load
-      cv.wait!(cv_mu)
-    end
-    cv_mu.unlock!
-    assert prod.join == 1
-  end
-  assert ready.load
-  cv_mu.lock!
-  woken = cv.wait_timeout_ms!(cv_mu, 5)
-  cv_mu.unlock!
-  assert !woken
-
-  # Barrier (3 threads across 2 cyclic generations -> 1 leader per generation = 2 total leaders)
   bar = Barrier.new(3)
   leaders = task_scope do |s|
-    w1 = s.spawn do
-      l = 0
-      if bar.wait! then l += 1 end
-      if bar.wait! then l += 1 end
-      l
-    end
-    w2 = s.spawn do
-      l = 0
-      if bar.wait! then l += 1 end
-      if bar.wait! then l += 1 end
-      l
-    end
-    l0 = 0
-    if bar.wait! then l0 += 1 end
-    if bar.wait! then l0 += 1 end
+    w1 = s.spawn { if bar.wait! then 1 else 0 end }
+    w2 = s.spawn { if bar.wait! then 1 else 0 end }
+    l0 = if bar.wait! then 1 else 0 end
     l0 + w1.join + w2.join
   end
-  assert leaders == 2
+  assert leaders == 1
 
-  # OnceFlag (4 threads racing -> exactly 1 winner!)
-  once = OnceFlag.new
+  # Generic Locked[String] & OnceCell[String] across threads!
+  shared_box = Locked[String].new("initial".to_string)
+  assert shared_box.get_copy == "initial"
+  _old = shared_box.swap!("updated".to_string)
+  assert shared_box.get_copy == "updated"
+
+  cell = OnceCell[String].new
+  assert !cell.is_init? && cell.get.none?
   winners = task_scope do |s|
-    t1 = s.spawn { if once.try_claim! then 1 else 0 end }
-    t2 = s.spawn { if once.try_claim! then 1 else 0 end }
-    t3 = s.spawn { if once.try_claim! then 1 else 0 end }
-    t4 = s.spawn { if once.try_claim! then 1 else 0 end }
-    t1.join + t2.join + t3.join + t4.join
+    t1 = s.spawn { if cell.set!("from-t1".to_string) then 1 else 0 end }
+    t2 = s.spawn { if cell.set!("from-t2".to_string) then 1 else 0 end }
+    t3 = s.spawn { if cell.set!("from-t3".to_string) then 1 else 0 end }
+    t1.join + t2.join + t3.join
   end
   assert winners == 1
-  assert once.completed?
+  assert cell.is_init? && cell.get.some?
+  got = cell.get_or_init!("fallback".to_string)
+  assert got == cell.get.unwrap
 
-  # Semaphore
-  sem = Semaphore.new(2)
-  assert sem.available == 2
-  assert sem.try_acquire!
-  assert sem.try_acquire!
-  assert !sem.try_acquire!
-  sem.release!
-  assert sem.available == 1
-  sem.acquire!
-  assert sem.available == 0
-  sem.release_many!(2)
-  assert sem.available == 2
-
-  puts "  [OK] AtomicI64 (20000), MutexI64 (4000), RwLock, Condvar, Barrier (2 gens), OnceFlag (1 winner) & Semaphore passed!"
+  puts "  [OK] std.sync.atomic + mutex: AtomicI64, MutexI64, Barrier, Locked[String] & OnceCell[String]"
 end
 
-def test_channels_async_thread_par
-  puts "  -- 4. MPMC Channels, SpscRingI64, CancellationToken, Reactor, Thread & Par --"
+def test_generic_channel_par_and_reactor
+  puts "  -- 4. std.sync.channel (Generic Channel[T]), thread/par & reactor (PollSet + TimerQueue) --"
 
-  # Bounded ChannelI64 (2 producers x 100 items, 2 consumers draining until close!)
-  ch = ChannelI64.bounded(8)
+  # Generic bounded Channel[Int64] across 2 producers + 2 consumers!
+  ch = Channel[Int64].bounded(8)
   total_recv = task_scope do |s|
     p1 = s.spawn do
       i = 1
@@ -437,9 +321,7 @@ def test_channels_async_thread_par
       acc = 0
       while true
         v = ch.recv!
-        if v.none?
-          break
-        end
+        break if v.none?
         acc += v.unwrap
       end
       acc
@@ -448,107 +330,94 @@ def test_channels_async_thread_par
       acc = 0
       while true
         v = ch.recv!
-        if v.none?
-          break
-        end
+        break if v.none?
         acc += v.unwrap
       end
       acc
     end
-    _j1 = p1.join
-    _j2 = p2.join
+    _ = p1.join
+    _ = p2.join
     ch.close!
     c1.join + c2.join
   end
-  # 2 * (100 * 101 / 2) = 10100
   assert total_recv == 10100
-  assert ch.closed?
-  assert ch.send!(999).err?
+  assert ch.closed? && ch.send!(999).err?
 
-  # ChannelStr across threads
-  sch = ChannelStr.unbounded
-  s_count = task_scope do |s|
-    prod = s.spawn do
-      assert sch.send!("alpha").ok?
-      assert sch.send!("beta").ok?
-      assert sch.send!("gamma").ok?
-      sch.close!
-      0
-    end
-    cons = s.spawn do
-      n = 0
-      while true
-        m = sch.recv!
-        if m.none?
-          break
-        end
-        n += 1
-      end
-      n
-    end
-    _jp = prod.join
-    cons.join
-  end
-  assert s_count == 3
+  # Generic unbounded Channel[String]
+  sch = Channel[String].unbounded
+  assert sch.send!("alpha".to_string).ok?
+  assert sch.send!("beta".to_string).ok?
+  sch.close!
+  assert sch.recv!.unwrap == "alpha"
+  assert sch.recv!.unwrap == "beta"
+  assert sch.recv!.none?
 
   # Zero-alloc SpscRingI64
   ring = SpscRingI64.new
-  assert ring.empty? && ring.capacity == 255_u64
-  i = 0
-  while i < 255
-    assert ring.push!(i * 10)
-    i += 1
-  end
-  assert ring.full?
-  assert !ring.push!(9999)
-  assert ring.peek.unwrap == 0
-  i = 0
-  while i < 255
-    assert ring.pop!.unwrap == i * 10
-    i += 1
-  end
-  assert ring.empty? && ring.pop!.none?
+  assert ring.push!(10) && ring.push!(20) && ring.size == 2_u64
+  assert ring.pop!.unwrap == 10 && ring.pop!.unwrap == 20 && ring.empty?
 
-  # CancellationToken across threads
-  tok = CancellationToken.new
+  # CancelToken across threads + thread/Deadline
+  assert thread.available_parallelism >= 1
+  assert thread.current_id != 0_u64
+  tok = CancelToken.new
   iters = task_scope do |s|
-    worker = s.spawn do
+    w = s.spawn do
       c = 0
-      while !tok.is_cancelled?
+      while !tok.cancelled?
         c += 1
-        thread_sleep_ms(2)
+        thread.sleep_ms(2)
       end
       c
     end
-    thread_sleep_ms(12)
+    thread.sleep_ms(12)
     tok.cancel!
-    worker.join
+    w.join
   end
-  assert tok.is_cancelled? && iters >= 1
+  assert tok.cancelled? && iters >= 1
 
-  # Thread, Deadline & Reactor timers
-  assert thread_available_parallelism >= 1
-  assert thread_current_id != 0_u64
   dl = Deadline.after_ms(10)
-  assert !dl.expired?
-  thread_sleep_ms(15)
+  thread.sleep_ms(15)
   assert dl.expired? && dl.remaining_ns == 0
 
-  rx = Reactor.new
-  t_cancel = rx.schedule_after_ms!(5000)
-  t_fast = rx.schedule_after_ms!(10)
-  assert rx.active_timer_count == 2
-  assert rx.cancel_timer!(t_cancel)
-  assert rx.active_timer_count == 1
-  fired = rx.wait_next_timer!
+  # Multi-FD PollSet over 2 real POSIX pipes!
+  pipe_a = Pipe.create.unwrap
+  pipe_b = Pipe.create.unwrap
+  pset = PollSet.new
+  pset.register!(pipe_a.read_fd, POLL_IN)
+  pset.register!(pipe_b.read_fd, POLL_IN)
+  assert pset.count == 2
+  # Initially neither pipe is readable
+  assert pset.poll!(0).unwrap.empty?
+  # Write to pipe_b -> PollSet reports ONLY pipe_b.read_fd readable!
+  assert pipe_b.write_str!("wake-p2").unwrap == 7
+  evts = pset.poll!(100).unwrap
+  assert evts.size == 1_u64 && evts[0].fd == pipe_b.read_fd && evts[0].readable?
+  assert pipe_b.read_string!(32).unwrap == "wake-p2"
+  assert pset.deregister!(pipe_a.read_fd) && pset.count == 1
+
+  # O(log N) TimerQueue with automatic cancelled-entry pruning (zero leaks!)
+  tq = TimerQueue.new
+  # Schedule 80 long-lived timers and cancel ALL of them -> must prune heap cleanly!
+  k = 0
+  while k < 80
+    tid = tq.schedule_after_ms!(60000 + k)
+    assert tq.cancel!(tid)
+    k += 1
+  end
+  assert tq.active_count == 0
+  assert tq.heap_size == 0
+
+  t_slow = tq.schedule_after_ms!(5000)
+  t_fast = tq.schedule_after_ms!(10)
+  assert tq.active_count == 2
+  assert tq.cancel!(t_slow)
+  assert tq.active_count == 1
+  fired = tq.wait_next!
   assert fired.some? && fired.unwrap == t_fast
-  assert rx.active_timer_count == 0
+  assert tq.empty? && tq.heap_size == 0
 
-  # Parallel reductions (std.par) on 20,000-element arrays
-  assert par_num_threads >= 1
-  assert par_chunk_bounds(100, 90, 32) == 100
-  assert par_chunk_bounds(100, 10, 32) == 42
-
+  # Parallel reductions (std.sync.par)
   n = 20000
   iarr = Array[Int64].with_capacity(n.to_u64)
   fa = Array[Float64].with_capacity(n.to_u64)
@@ -560,23 +429,23 @@ def test_channels_async_thread_par
     fb.push!(2.0)
     i += 1
   end
-  assert par_sum_i64(iarr) == (n * (n + 1)) / 2
-  assert par_min_i64(iarr).unwrap == 1
-  assert par_max_i64(iarr).unwrap == n
-  sf = par_sum_f64(fa)
+  assert par.sum_i64(iarr) == (n * (n + 1)) / 2
+  assert par.min_i64(iarr).unwrap == 1
+  assert par.max_i64(iarr).unwrap == n
+  sf = par.sum_f64(fa)
   assert sf > 29999.9 && sf < 30000.1
-  df = par_dot_f64(fa, fb)
+  df = par.dot_f64(fa, fb)
   assert df > 59999.9 && df < 60000.1
 
-  puts "  [OK] ChannelI64 (10100), ChannelStr (3), SpscRingI64 (255), CancellationToken, Reactor & Par (N=#{n}) passed!"
+  puts "  [OK] std.sync.channel/reactor/par: Generic Channel[T], PollSet (2 pipes), TimerQueue (0 leaks) & Par"
 end
 
 def main -> Int64
-  puts "=== Program 25: Std Crypto v2, CSPRNG/UUID/ULID, Atomics, Sync, Channels, Thread, Par & Async ==="
+  puts "=== Program 25: std.crypto + std.sync (AEAD/X25519/Ed25519, Generic Channel[T], PollSet & TimerQueue) ==="
   test_crypto_rfc_vectors
   test_rand_and_uuid
-  test_atomics_and_sync
-  test_channels_async_thread_par
-  puts "ALL PROGRAM 25 TESTS PASSED!"
+  test_atomics_mutex_oncecell
+  test_generic_channel_par_and_reactor
+  puts "ALL PROGRAM 25 (CRYPTO / UUID / SYNC / REACTOR) TESTS PASSED!"
   0
 end

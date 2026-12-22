@@ -1,7 +1,5 @@
 # Programa 05: Grafos y Árboles Seguros con `Pool[T]` + `Handle[T]` (0 <'a>, 0 ciclos)
 module GraphPoolHandles
-import std.string
-import std.io
 
 struct TreeNode
   name: String
@@ -11,7 +9,7 @@ struct TreeNode
 end
 
 def main -> Int64
-  puts section_banner("GRAFOS Y ARBOLES CON POOL + HANDLE GENERACIONAL")
+  puts "=== GRAFOS Y ARBOLES CON POOL + HANDLE GENERACIONAL ==="
 
   tree = Pool[TreeNode].new
 

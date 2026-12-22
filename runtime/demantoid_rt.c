@@ -5146,3 +5146,170 @@ void dm_crypto_zeroize(void *ptr, int64_t len) {
     }
     atomic_signal_fence(memory_order_seq_cst);
 }
+
+void dm_array_u8_zeroize(DmArray *a) {
+    if (!a || !a->data || a->len == 0) return;
+    dm_crypto_zeroize(a->data, (int64_t)(a->len * a->elem_size));
+}
+
+bool dm_crypto_ct_eq(const DmStr *a, const DmStr *b) {
+    if (!a || !b) return false;
+    if (a->len != b->len) return false;
+    volatile uint8_t diff = 0;
+    const uint8_t *pa = (const uint8_t *)a->ptr;
+    const uint8_t *pb = (const uint8_t *)b->ptr;
+    for (size_t i = 0; i < a->len; i++) {
+        diff = (uint8_t)(diff | (uint8_t)(pa[i] ^ pb[i]));
+    }
+    atomic_signal_fence(memory_order_seq_cst);
+    return diff == 0;
+}
+
+void dm_rt_bytes_to_array(DmArray *out, const DmStr *b) {
+    if (!out) return;
+    size_t len = (b && b->ptr) ? b->len : 0;
+    *out = dm_array_with_capacity(1, len);
+    if (len > 0 && out->data) {
+        memcpy(out->data, b->ptr, len);
+        out->len = len;
+    }
+}
+
+/* Portable errno -> IoErrorKind tag mapping:
+ *  0=Other, 1=NotFound, 2=PermissionDenied, 3=AlreadyExists, 4=WouldBlock,
+ *  5=Interrupted, 6=BrokenPipe, 7=TimedOut, 8=InvalidInput, 9=IsADirectory,
+ * 10=NotADirectory, 11=DirectoryNotEmpty, 12=UnexpectedEof, 13=ConnectionRefused,
+ * 14=ConnectionReset, 15=AddrInUse, 16=Unsupported
+ */
+int32_t dm_os_errno_to_kind(int32_t err) {
+    int e = err < 0 ? -err : err;
+    switch (e) {
+        case ENOENT: return 1;
+        case EACCES:
+        case EPERM: return 2;
+        case EEXIST: return 3;
+#ifdef EAGAIN
+        case EAGAIN: return 4;
+#endif
+#if defined(EWOULDBLOCK) && (!defined(EAGAIN) || EWOULDBLOCK != EAGAIN)
+        case EWOULDBLOCK: return 4;
+#endif
+        case EINTR: return 5;
+        case EPIPE: return 6;
+#ifdef ETIMEDOUT
+        case ETIMEDOUT: return 7;
+#endif
+        case EINVAL: return 8;
+        case EISDIR: return 9;
+        case ENOTDIR: return 10;
+#ifdef ENOTEMPTY
+        case ENOTEMPTY: return 11;
+#endif
+#ifdef ECONNREFUSED
+        case ECONNREFUSED: return 13;
+#endif
+#ifdef ECONNRESET
+        case ECONNRESET: return 14;
+#endif
+#ifdef EADDRINUSE
+        case EADDRINUSE: return 15;
+#endif
+#ifdef ENOSYS
+        case ENOSYS: return 16;
+#endif
+#if defined(ENOTSUP) && (!defined(ENOSYS) || ENOTSUP != ENOSYS)
+        case ENOTSUP: return 16;
+#endif
+        default: return 0;
+    }
+}
+
+int32_t dm_sys_poll_many(const int32_t *fds, const int16_t *events, int16_t *revents, int32_t count, int32_t timeout_ms) {
+#if !defined(_WIN32)
+    if (count < 0) return -EINVAL;
+    if (count == 0) {
+        if (timeout_ms > 0) {
+            dm_rt_sleep_ns((int64_t)timeout_ms * 1000000LL);
+        }
+        return 0;
+    }
+    if (!fds || !events || !revents) return -EINVAL;
+    struct pollfd stack_pfds[64];
+    struct pollfd *pfds = stack_pfds;
+    if (count > 64) {
+        pfds = (struct pollfd *)malloc((size_t)count * sizeof(struct pollfd));
+        if (!pfds) return -ENOMEM;
+    }
+    for (int32_t i = 0; i < count; i++) {
+        pfds[i].fd = fds[i];
+        short ev = 0;
+        if (events[i] & 1) ev |= POLLIN;
+        if (events[i] & 4) ev |= POLLOUT;
+        pfds[i].events = ev;
+        pfds[i].revents = 0;
+    }
+    int rc = poll(pfds, (nfds_t)count, timeout_ms);
+    int saved = errno;
+    if (rc >= 0) {
+        for (int32_t i = 0; i < count; i++) {
+            int16_t re = 0;
+            if (pfds[i].revents & POLLIN) re |= 1;
+            if (pfds[i].revents & POLLOUT) re |= 4;
+            if (pfds[i].revents & POLLERR) re |= 8;
+            if (pfds[i].revents & POLLHUP) re |= 16;
+            if (pfds[i].revents & POLLNVAL) re |= 32;
+            revents[i] = re;
+        }
+    }
+    if (pfds != stack_pfds) free(pfds);
+    return rc < 0 ? -saved : (int32_t)rc;
+#else
+    (void)fds; (void)events; (void)revents; (void)count; (void)timeout_ms;
+    return -ENOSYS;
+#endif
+}
+
+int32_t dm_os_tz_offset_secs(int64_t unix_secs) {
+    time_t t = (time_t)unix_secs;
+    struct tm local_tm;
+    struct tm utc_tm;
+#if defined(_WIN32)
+    if (localtime_s(&local_tm, &t) != 0 || gmtime_s(&utc_tm, &t) != 0) return 0;
+#else
+    if (!localtime_r(&t, &local_tm) || !gmtime_r(&t, &utc_tm)) return 0;
+#endif
+    /* Compute (local - utc) in seconds without relying on non-standard tm_gmtoff */
+    int64_t l_days = (int64_t)local_tm.tm_yday;
+    int64_t u_days = (int64_t)utc_tm.tm_yday;
+    int64_t day_diff = l_days - u_days;
+    if (local_tm.tm_year > utc_tm.tm_year) day_diff = 1;
+    else if (local_tm.tm_year < utc_tm.tm_year) day_diff = -1;
+    int64_t l_sec = (int64_t)local_tm.tm_hour * 3600 + (int64_t)local_tm.tm_min * 60 + (int64_t)local_tm.tm_sec;
+    int64_t u_sec = (int64_t)utc_tm.tm_hour * 3600 + (int64_t)utc_tm.tm_min * 60 + (int64_t)utc_tm.tm_sec;
+    return (int32_t)(day_diff * 86400 + (l_sec - u_sec));
+}
+
+int32_t dm_os_tz_name(DmString *out, int64_t unix_secs) {
+    if (!out) return -EINVAL;
+    time_t t = (time_t)unix_secs;
+    struct tm local_tm;
+#if defined(_WIN32)
+    if (localtime_s(&local_tm, &t) != 0) {
+        *out = dm_string_from_static("UTC", 3);
+        return 0;
+    }
+#else
+    if (!localtime_r(&t, &local_tm)) {
+        *out = dm_string_from_static("UTC", 3);
+        return 0;
+    }
+#endif
+    char buf[64];
+    size_t n = strftime(buf, sizeof(buf), "%Z", &local_tm);
+    if (n == 0) {
+        *out = dm_string_from_static("UTC", 3);
+    } else {
+        *out = dm_string_from_bytes(buf, n);
+    }
+    return 0;
+}

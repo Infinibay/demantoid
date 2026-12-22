@@ -84,8 +84,15 @@ pub struct Program {
 #[derive(Debug, Clone)]
 pub enum Directive {
     NoAlloc(Span),
-    Using { path: Vec<String>, span: Span },
-    Import { path: Vec<String>, span: Span },
+    Using {
+        path: Vec<String>,
+        span: Span,
+    },
+    Import {
+        path: Vec<String>,
+        alias: Option<String>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -301,7 +308,7 @@ pub struct ContractClause {
 pub enum GenericParam {
     Type {
         name: String,
-        bound: Option<TypeExpr>,
+        bounds: Vec<TypeExpr>,
         span: Span,
     },
     Const {

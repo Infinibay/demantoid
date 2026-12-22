@@ -198,6 +198,8 @@ pub struct FnSig {
 pub struct CheckedProgram {
     pub program: Program,
     pub imported_programs: Vec<Program>,
+    pub import_aliases: HashMap<String, String>, // alias -> target module name
+    pub module_pub_fns: HashMap<(String, String), FnSig>, // (module_name, fn_name) -> pub sig
     pub structs: HashMap<String, StructInfo>,
     pub enums: HashMap<String, Vec<String>>,
     pub traits: HashMap<String, TraitInfo>,
@@ -236,6 +238,7 @@ pub fn load_and_check(
     let program = parse_str(&src)?;
 
     let mut imported_programs = Vec::new();
+    let mut import_aliases = HashMap::new();
     let mut visited = HashSet::new();
     let base_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -245,9 +248,10 @@ pub fn load_and_check(
         std_root,
         &mut visited,
         &mut imported_programs,
+        &mut import_aliases,
     )?;
 
-    check_with_imports(program, imported_programs)
+    check_with_imports_and_aliases(program, imported_programs, import_aliases)
 }
 
 fn collect_imports(
@@ -256,9 +260,10 @@ fn collect_imports(
     std_root: Option<&Path>,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<Program>,
+    aliases: &mut HashMap<String, String>,
 ) -> Result<(), Vec<Diagnostic>> {
     for dir in &program.directives {
-        if let Directive::Import { path, span } = dir {
+        if let Directive::Import { path, alias, span } = dir {
             let file_path = resolve_import_path(path, base_dir, std_root).ok_or_else(|| {
                 vec![Diagnostic::new(
                     format!("cannot resolve import `{}`", path.join(".")),
@@ -266,7 +271,9 @@ fn collect_imports(
                 )]
             })?;
             let canon = file_path.canonicalize().unwrap_or(file_path.clone());
-            if visited.insert(canon) {
+            let default_alias = path.last().cloned().unwrap_or_default();
+            let eff_alias = alias.clone().unwrap_or_else(|| default_alias.clone());
+            if visited.insert(canon.clone()) {
                 let src = std::fs::read_to_string(&file_path).map_err(|e| {
                     vec![Diagnostic::new(
                         format!("failed to read import `{}`: {e}", file_path.display()),
@@ -274,9 +281,27 @@ fn collect_imports(
                     )]
                 })?;
                 let parsed = parse_str(&src)?;
+                let mod_name = parsed
+                    .module
+                    .clone()
+                    .unwrap_or_else(|| default_alias.clone());
+                aliases.insert(eff_alias, mod_name.clone());
+                aliases.entry(default_alias).or_insert(mod_name);
                 let sub_dir = file_path.parent().unwrap_or(base_dir);
-                collect_imports(&parsed, sub_dir, std_root, visited, out)?;
+                collect_imports(&parsed, sub_dir, std_root, visited, out, aliases)?;
                 out.push(parsed);
+            } else if let Some(existing) = out.iter().find(|p| {
+                p.module
+                    .as_deref()
+                    .is_some_and(|m| aliases.get(&default_alias).map(|s| s.as_str()) == Some(m))
+            }) {
+                let mod_name = existing
+                    .module
+                    .clone()
+                    .unwrap_or_else(|| default_alias.clone());
+                aliases.insert(eff_alias, mod_name);
+            } else if let Some(mod_name) = aliases.get(&default_alias).cloned() {
+                aliases.insert(eff_alias, mod_name);
             }
         }
     }
@@ -318,13 +343,23 @@ pub fn check_with_imports(
     program: Program,
     imported_programs: Vec<Program>,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
-    let checker = Checker::new(program, imported_programs);
+    check_with_imports_and_aliases(program, imported_programs, HashMap::new())
+}
+
+pub fn check_with_imports_and_aliases(
+    program: Program,
+    imported_programs: Vec<Program>,
+    import_aliases: HashMap<String, String>,
+) -> Result<CheckedProgram, Vec<Diagnostic>> {
+    let checker = Checker::new(program, imported_programs, import_aliases);
     checker.run()
 }
 
 struct Checker {
     program: Program,
     imported_programs: Vec<Program>,
+    import_aliases: HashMap<String, String>,
+    module_pub_fns: HashMap<(String, String), FnSig>,
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, Vec<String>>,
     enum_variants: HashMap<(String, String), Vec<Ty>>,
@@ -339,7 +374,11 @@ struct Checker {
 }
 
 impl Checker {
-    fn new(program: Program, imported_programs: Vec<Program>) -> Self {
+    fn new(
+        program: Program,
+        imported_programs: Vec<Program>,
+        import_aliases: HashMap<String, String>,
+    ) -> Self {
         let no_alloc = program
             .directives
             .iter()
@@ -347,6 +386,8 @@ impl Checker {
         Self {
             program,
             imported_programs,
+            import_aliases,
+            module_pub_fns: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
             enum_variants: HashMap::new(),
@@ -371,7 +412,14 @@ impl Checker {
             .collect();
 
         self.collect_type_names(&all_items);
-        self.collect_definitions(&all_items);
+        let imported_clones = self.imported_programs.clone();
+        for p in &imported_clones {
+            let mname = p.module.clone().unwrap_or_default();
+            self.collect_definitions_in(&p.items, Some(&mname), true);
+        }
+        let main_mname = self.program.module.clone();
+        let main_items_def = self.program.items.clone();
+        self.collect_definitions_in(&main_items_def, main_mname.as_deref(), false);
 
         // Pass 2: check MVS Rule 1 (no view fields inside persistent structs)
         self.check_struct_view_rules(&all_items);
@@ -387,6 +435,8 @@ impl Checker {
             Ok(CheckedProgram {
                 program: self.program,
                 imported_programs: self.imported_programs,
+                import_aliases: self.import_aliases,
+                module_pub_fns: self.module_pub_fns,
                 structs: self.structs,
                 enums: self.enums,
                 traits: self.traits,
@@ -443,10 +493,13 @@ impl Checker {
         }
     }
 
-    fn collect_definitions(&mut self, items: &[Item]) {
+    fn collect_definitions_in(&mut self, items: &[Item], mod_name: Option<&str>, is_imported: bool) {
         for item in items {
             match &item.kind {
-                ItemKind::Module(m) => self.collect_definitions(&m.items),
+                ItemKind::Module(m) => {
+                    let next_mod = Some(m.name.as_str());
+                    self.collect_definitions_in(&m.items, next_mod, is_imported);
+                }
                 ItemKind::TypeAlias(ta) => {
                     let base = self.resolve_type(&ta.target);
                     let ty = if ta.refinement.is_some() {
@@ -492,7 +545,15 @@ impl Checker {
                     let prev_tp = self.push_generic_params(&f.generics);
                     let sig = self.fn_to_sig(f);
                     self.active_type_params = prev_tp;
-                    self.functions.insert(f.name.clone(), sig);
+                    if let Some(m) = mod_name {
+                        if !is_imported || f.modifiers.is_pub {
+                            self.module_pub_fns
+                                .insert((m.to_string(), f.name.clone()), sig.clone());
+                        }
+                    }
+                    if !is_imported || f.modifiers.is_pub {
+                        self.functions.insert(f.name.clone(), sig);
+                    }
                 }
                 ItemKind::Impl(im) => {
                     let prev_tp = self.push_generic_params(&im.generics);
@@ -919,6 +980,42 @@ impl Checker {
 
         let mut env: HashMap<String, VarInfo> = HashMap::new();
         let mut uses_clause: Option<HashMap<String, bool>> = None; // field -> is_mut
+
+        if let Some(sname) = self_struct {
+            let self_ty = match sname {
+                "Int" | "Int64" | "I64" => Ty::Int64,
+                "Int32" | "I32" => Ty::Int32,
+                "Int16" | "I16" => Ty::Int16,
+                "Int8" | "I8" => Ty::Int8,
+                "UInt" | "UInt64" | "U64" | "Size" | "USize" => Ty::UInt64,
+                "UInt32" | "U32" => Ty::UInt32,
+                "UInt16" | "U16" => Ty::UInt16,
+                "UInt8" | "U8" | "Byte" => Ty::UInt8,
+                "Float" | "Float64" | "F64" => Ty::Float64,
+                "Float32" | "F32" => Ty::Float32,
+                "Bool" => Ty::Bool,
+                "Char" => Ty::Char,
+                "String" => Ty::String,
+                "Str" => Ty::Str,
+                "Bytes" => Ty::Bytes,
+                _ => {
+                    let is_view = self.structs.get(sname).is_some_and(|st| st.is_view);
+                    Ty::Struct {
+                        name: sname.to_string(),
+                        is_view,
+                    }
+                }
+            };
+            env.insert(
+                "self".to_string(),
+                VarInfo {
+                    ty: self_ty,
+                    origin: Origin::Param,
+                    moved: false,
+                    moved_span: None,
+                },
+            );
+        }
 
         for p in &f.params {
             match p {
@@ -1364,6 +1461,21 @@ impl Checker {
                         ("Math", "fmt_f64") => Some(Ty::String),
                         ("Bits", "popcount" | "clz" | "ctz" | "bswap64") => Some(Ty::UInt64),
                         ("Bits", "bswap32") => Some(Ty::UInt32),
+                        ("Simd", "add_f64x4" | "sub_f64x4" | "mul_f64x4" | "fma_f64x4" | "min_f64x4" | "max_f64x4") => {
+                            Some(Ty::FixedArray(Box::new(Ty::Float64), Some(4)))
+                        }
+                        ("Simd", "dot_f64x4" | "hsum_f64x4") => Some(Ty::Float64),
+                        ("Simd", "add_f32x4" | "sub_f32x4" | "mul_f32x4" | "fma_f32x4") => {
+                            Some(Ty::FixedArray(Box::new(Ty::Float32), Some(4)))
+                        }
+                        ("Simd", "dot_f32x4" | "hsum_f32x4") => Some(Ty::Float32),
+                        ("Simd", "add_i32x4" | "sub_i32x4" | "mul_i32x4") => {
+                            Some(Ty::FixedArray(Box::new(Ty::Int32), Some(4)))
+                        }
+                        ("Simd", "hsum_i32x4") => Some(Ty::Int32),
+                        ("Simd", "add_u8x16" | "xor_u8x16" | "min_u8x16" | "max_u8x16") => {
+                            Some(Ty::FixedArray(Box::new(Ty::UInt8), Some(16)))
+                        }
                         ("Clock", "now_ms" | "monotonic_ns") => Some(Ty::Int64),
                         ("Clock", "sleep_ms" | "sleep_ns") => Some(Ty::Unit),
                         ("Env", "args_count") => Some(Ty::Int64),
@@ -1379,9 +1491,15 @@ impl Checker {
                         ("Ffi", "cstr_len") => Some(Ty::UInt64),
                         ("Ffi", "free") => Some(Ty::Unit),
                         _ => self
-                            .methods
-                            .get(&(bname.clone(), field.clone()))
+                            .import_aliases
+                            .get(bname)
+                            .and_then(|m| self.module_pub_fns.get(&(m.clone(), field.clone())))
                             .map(|sig| sig.ret.clone())
+                            .or_else(|| {
+                                self.methods
+                                    .get(&(bname.clone(), field.clone()))
+                                    .map(|sig| sig.ret.clone())
+                            })
                             .or_else(|| self.resolve_constructor_type(base, field)),
                     };
                     if let Some(ty) = static_builtin_ty {
@@ -1505,7 +1623,13 @@ impl Checker {
                         "to_u32" => Ty::UInt32,
                         "to_u64" | "to_size" => Ty::UInt64,
                         "nan?" | "is_nan?" | "finite?" | "is_finite?" => Ty::Bool,
-                        _ => Ty::Unknown,
+                        _ => {
+                            let tn = if matches!(bty.base_ty(), Ty::Float32) { "Float32" } else { "Float64" };
+                            self.methods
+                                .get(&(tn.to_string(), field.clone()))
+                                .map(|s| s.ret.clone())
+                                .unwrap_or(Ty::Unknown)
+                        }
                     },
                     Ty::Int64
                     | Ty::Int32
@@ -1525,8 +1649,34 @@ impl Checker {
                         "to_u64" | "to_size" => Ty::UInt64,
                         "to_f32" => Ty::Float32,
                         "to_f64" => Ty::Float64,
-                        _ => Ty::Unknown,
+                        _ => {
+                            let tn = match bty.base_ty() {
+                                Ty::Int64 => "Int64",
+                                Ty::Int32 => "Int32",
+                                Ty::Int16 => "Int16",
+                                Ty::Int8 => "Int8",
+                                Ty::UInt64 => "UInt64",
+                                Ty::UInt32 => "UInt32",
+                                Ty::UInt16 => "UInt16",
+                                Ty::UInt8 => "UInt8",
+                                _ => "Int64",
+                            };
+                            self.methods
+                                .get(&(tn.to_string(), field.clone()))
+                                .map(|s| s.ret.clone())
+                                .unwrap_or(Ty::Unknown)
+                        }
                     },
+                    Ty::Bool => self
+                        .methods
+                        .get(&("Bool".to_string(), field.clone()))
+                        .map(|s| s.ret.clone())
+                        .unwrap_or(Ty::Unknown),
+                    Ty::Char => self
+                        .methods
+                        .get(&("Char".to_string(), field.clone()))
+                        .map(|s| s.ret.clone())
+                        .unwrap_or(Ty::Unknown),
                     Ty::String | Ty::Str => match field.as_str() {
                         "size" | "len" | "byte_len" => Ty::UInt64,
                         "empty?" | "blank?" | "casecmp?" | "starts_with?" | "ends_with?"
@@ -1534,14 +1684,22 @@ impl Checker {
                         "trim" | "as_str" | "take_chars" | "take_graphemes" | "strip_prefix"
                         | "strip_suffix" | "slice" => Ty::Str,
                         "to_string" | "upcase" | "downcase" => Ty::String,
-                        "bytes" => Ty::Bytes,
+                        "bytes" | "as_bytes" => Ty::Bytes,
+                        "to_array" => Ty::Array(Box::new(Ty::UInt8)),
                         "as_cstr" => Ty::CStr,
                         "as_ptr" => Ty::RawPtr,
                         "index_of" | "index_of_str" | "rindex_of" | "to_i64" | "to_int"
                         | "parse_i64" => Ty::Int64,
                         "to_f64" | "parse_f64" => Ty::Float64,
                         "byte_at" => Ty::UInt8,
-                        _ => Ty::Unknown,
+                        _ => {
+                            let tn = if matches!(bty.base_ty(), Ty::String) { "String" } else { "Str" };
+                            self.methods
+                                .get(&(tn.to_string(), field.clone()))
+                                .or_else(|| self.methods.get(&("Str".to_string(), field.clone())))
+                                .map(|s| s.ret.clone())
+                                .unwrap_or(Ty::Unknown)
+                        }
                     },
                     Ty::StringBuf => match field.as_str() {
                         "freeze" => Ty::String,
@@ -1555,10 +1713,15 @@ impl Checker {
                         "size" | "len" => Ty::UInt64,
                         "empty?" => Ty::Bool,
                         "byte_at" => Ty::UInt8,
-                        "slice" => Ty::Bytes,
+                        "slice" | "as_bytes" => Ty::Bytes,
+                        "to_array" => Ty::Array(Box::new(Ty::UInt8)),
                         "as_ptr" => Ty::RawPtr,
                         "as_cstr" => Ty::CStr,
-                        _ => Ty::Unknown,
+                        _ => self
+                            .methods
+                            .get(&("Bytes".to_string(), field.clone()))
+                            .map(|s| s.ret.clone())
+                            .unwrap_or(Ty::Unknown),
                     },
                     Ty::RawPtr | Ty::CStr => match field.as_str() {
                         "null?" | "is_null?" => Ty::Bool,
@@ -1568,6 +1731,7 @@ impl Checker {
                         "size" | "len" => Ty::UInt64,
                         "empty?" => Ty::Bool,
                         "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
+                        "as_bytes" => Ty::Bytes,
                         "clear!" | "push!" | "reverse!" | "resize!" => Ty::Unit,
                         _ => Ty::Unknown,
                     },

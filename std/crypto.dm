@@ -1,22 +1,28 @@
-# Demantoid Standard Library — Production Cryptography Suite (Pure Demantoid, Zero TCB)
-# Preserves all v0.2 APIs (FNV-1a, DJB2, ct_eq?, sha256_hex, hmac_sha256_hex) and adds:
-#   - Streaming Sha256Hasher, sha256_bytes, hmac_sha256_bytes
-#   - SHA-512 (FIPS 180-4): Sha512Hasher, sha512_bytes, sha512_hex
-#   - HMAC-SHA512 (RFC 2104 / RFC 4231): hmac_sha512_bytes, hmac_sha512_hex
-#   - HKDF-SHA256 (RFC 5869): hkdf_sha256_extract, hkdf_sha256_expand, hkdf_sha256, hkdf_sha256_hex
-#   - PBKDF2-HMAC-SHA256 (RFC 2898 / 6070): pbkdf2_sha256, pbkdf2_sha256_hex
-#   - BLAKE2s-256 (RFC 7693): Blake2sHasher, blake2s_bytes, blake2s_hex
-#   - SHA-1 (FIPS 180-4 / RFC 6455 WebSocket handshake): Sha1Hasher, sha1_bytes, sha1_hex
-#   - ChaCha20 + Poly1305 + ChaCha20-Poly1305 AEAD (RFC 8439)
-#   - Constant-time comparisons & secret zeroization (crypto_zeroize_u8!)
+# Demantoid Standard Library — Production Cryptography Suite
+# Pure Demantoid implementations + hardened dm_rt constant-time & volatile zeroization primitives:
+#   - Hardened security primitives: ct_eq?, zeroize!, zeroize_fixed32!, zeroize_fixed64!
+#   - Fast non-crypto hashes: fnv1a_64, fnv1a_32, djb2_64
+#   - Cryptographic hashes: SHA-256, SHA-512, SHA-1, BLAKE2s-256, SHA3-256 (FIPS 202 Keccak-f[1600])
+#   - MACs & KDFs: HMAC-SHA256, HMAC-SHA512, HKDF-SHA256, PBKDF2-HMAC-SHA256
+#   - AEAD ciphers: ChaCha20-Poly1305 (RFC 8439) & AES-256-GCM (NIST SP 800-38D)
+#   - Asymmetric cryptography: X25519 (RFC 7748) & Ed25519 (RFC 8032)
 
 module StdCrypto
+
+import std.prelude
+import std.error
+
+extern_spec("dm_rt")
+  def rt_ct_eq(a: Bytes, b: Bytes) -> Bool as "dm_crypto_ct_eq"
+  def rt_array_u8_zeroize(mut buf: Array[UInt8]) as "dm_array_u8_zeroize"
+  def rt_crypto_zeroize(ptr: RawPtr, len: Int64) as "dm_crypto_zeroize"
+end
 
 # ============================================================================
 # Lean 4 Verified Cryptographic Padding & Framing Kernels
 # ============================================================================
 
-pub verified total def crypto_sha256_padded_len(msg_len: UInt64) -> res: UInt64
+pub verified total def sha256_padded_len(msg_len: UInt64) -> res: UInt64
   requires msg_len <= 1000000000
   ensures  res >= msg_len + 9 && (res % 64) == 0
 
@@ -28,7 +34,7 @@ pub verified total def crypto_sha256_padded_len(msg_len: UInt64) -> res: UInt64
   end
 end
 
-pub verified total def crypto_sha512_padded_len(msg_len: UInt64) -> res: UInt64
+pub verified total def sha512_padded_len(msg_len: UInt64) -> res: UInt64
   requires msg_len <= 1000000000
   ensures  res >= msg_len + 17 && (res % 128) == 0
 
@@ -40,7 +46,7 @@ pub verified total def crypto_sha512_padded_len(msg_len: UInt64) -> res: UInt64
   end
 end
 
-pub verified total def crypto_pad16_len(len: UInt64) -> res: UInt64
+pub verified total def pad16_len(len: UInt64) -> res: UInt64
   requires len <= 1000000000
   ensures  res < 16 && ((len + res) % 16) == 0
 
@@ -52,7 +58,7 @@ pub verified total def crypto_pad16_len(len: UInt64) -> res: UInt64
   end
 end
 
-pub verified total def crypto_hkdf_blocks(out_len: Int64) -> res: Int64
+pub verified total def hkdf_blocks(out_len: Int64) -> res: Int64
   requires out_len >= 0 && out_len <= 8160
   ensures  res >= 0 && res <= 255
 
@@ -64,7 +70,67 @@ pub verified total def crypto_hkdf_blocks(out_len: Int64) -> res: Int64
 end
 
 # ============================================================================
-# Non-Cryptographic Fast Hashes & Constant-Time / Hygiene Utilities
+# Hardened Constant-Time Comparison & Volatile Zeroization (dm_rt)
+# ============================================================================
+
+pub def ct_eq?(a: Bytes, b: Bytes) -> Bool
+  trusted(reason: "dm_crypto_ct_eq performs volatile constant-time byte comparison with atomic_signal_fence") do
+    dm_rt.rt_ct_eq(a, b)
+  end
+end
+
+pub def zeroize!(mut buf: Array[UInt8])
+  trusted(reason: "dm_array_u8_zeroize scrubs Array[UInt8] backing memory via volatile writes and compiler fence") do
+    dm_rt.rt_array_u8_zeroize(mut buf)
+  end
+end
+
+pub def zeroize_fixed32!(mut buf: FixedArray[UInt8, 32])
+  trusted(reason: "dm_crypto_zeroize scrubs 32-byte FixedArray via volatile writes and compiler fence") do
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 32)
+  end
+end
+
+pub def zeroize_fixed64!(mut buf: FixedArray[UInt8, 64])
+  trusted(reason: "dm_crypto_zeroize scrubs 64-byte FixedArray via volatile writes and compiler fence") do
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 64)
+  end
+end
+
+def zeroize_fixed16!(mut buf: FixedArray[UInt8, 16])
+  trusted(reason: "dm_crypto_zeroize scrubs 16-byte FixedArray via volatile writes and compiler fence") do
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 16)
+  end
+end
+
+def zeroize_u32_60!(mut buf: FixedArray[UInt32, 60])
+  trusted(reason: "dm_crypto_zeroize scrubs 240-byte AES-256 round key schedule via volatile writes") do
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 240)
+  end
+end
+
+pub def ct_eq_fixed16?(a: FixedArray[UInt8, 16], b: FixedArray[UInt8, 16]) -> Bool
+  ba = trusted(reason: "borrowing 16-byte FixedArray as Bytes slice for constant-time compare") do
+    Ffi.bytes_from_ptr(a.as_ptr, 16)
+  end
+  bb = trusted(reason: "borrowing 16-byte FixedArray as Bytes slice for constant-time compare") do
+    Ffi.bytes_from_ptr(b.as_ptr, 16)
+  end
+  ct_eq?(ba, bb)
+end
+
+pub def ct_eq_fixed32?(a: FixedArray[UInt8, 32], b: FixedArray[UInt8, 32]) -> Bool
+  ba = trusted(reason: "borrowing 32-byte FixedArray as Bytes slice for constant-time compare") do
+    Ffi.bytes_from_ptr(a.as_ptr, 32)
+  end
+  bb = trusted(reason: "borrowing 32-byte FixedArray as Bytes slice for constant-time compare") do
+    Ffi.bytes_from_ptr(b.as_ptr, 32)
+  end
+  ct_eq?(ba, bb)
+end
+
+# ============================================================================
+# Non-Cryptographic Fast Hashes
 # ============================================================================
 
 pub def fnv1a_64(data: Bytes) -> UInt64
@@ -102,194 +168,94 @@ pub def djb2_64(data: Bytes) -> UInt64
   h
 end
 
-# Constant-time equality over equal-length byte slices (never short-circuits on byte mismatch)
-pub def ct_eq?(a: Bytes, b: Bytes) -> Bool
-  la = a.size.to_int
-  lb = b.size.to_int
-  return false if la != lb
-  diff: UInt8 = 0_u8
-  i = 0
-  while i < la
-    diff = diff | (a.byte_at(i) ^ b.byte_at(i))
-    i += 1
-  end
-  diff == 0_u8
-end
-
-pub def crypto_ct_eq_arr?(a: Array[UInt8], b: Array[UInt8]) -> Bool
-  la = a.size.to_int
-  lb = b.size.to_int
-  return false if la != lb
-  diff: UInt8 = 0_u8
-  i = 0
-  while i < la
-    diff = diff | (a[i] ^ b[i])
-    i += 1
-  end
-  diff == 0_u8
-end
-
-pub def crypto_ct_eq_fixed16?(a: FixedArray[UInt8, 16], b: FixedArray[UInt8, 16]) -> Bool
-  diff: UInt8 = 0_u8
-  i = 0
-  while i < 16
-    diff = diff | (a[i] ^ b[i])
-    i += 1
-  end
-  diff == 0_u8
-end
-
-# Scrub secret byte arrays to zero in-place
-pub def crypto_zeroize_u8!(mut buf: Array[UInt8])
-  n = buf.size.to_int
-  i = 0
-  while i < n
-    buf[i] = 0_u8
-    i += 1
-  end
-end
-
-pub def crypto_zeroize_fixed32!(mut buf: FixedArray[UInt8, 32])
-  i = 0
-  while i < 32
-    buf[i] = 0_u8
-    i += 1
-  end
-end
-
-pub def crypto_zeroize_fixed64!(mut buf: FixedArray[UInt8, 64])
-  i = 0
-  while i < 64
-    buf[i] = 0_u8
-    i += 1
-  end
-end
-
 # ============================================================================
-# Shared Bitwise & Hex Conversion Helpers
+# Internal Bitwise & Formatting Helpers
 # ============================================================================
 
-def crypto_rotr32(x: UInt32, n: UInt32) -> UInt32
+def rotr32(x: UInt32, n: UInt32) -> UInt32
   (x >> n) | (x << (32_u32 - n))
 end
 
-def crypto_rotl32(x: UInt32, n: UInt32) -> UInt32
+def rotl32(x: UInt32, n: UInt32) -> UInt32
   (x << n) | (x >> (32_u32 - n))
 end
 
-def crypto_rotr64(x: UInt64, n: UInt64) -> UInt64
+def rotr64(x: UInt64, n: UInt64) -> UInt64
   (x >> n) | (x << (64_u64 - n))
 end
 
-def crypto_hex_nibble_lower(n: UInt32) -> UInt8
+def rotl64(x: UInt64, n: UInt64) -> UInt64
+  return x if n == 0_u64
+  (x << n) | (x >> (64_u64 - n))
+end
+
+def hex_nibble_lower(n: UInt32) -> UInt8
   v = (n & 15_u32).to_u8
   if v < 10_u8 then 48_u8 + v else 87_u8 + v end
 end
 
-def crypto_hex_val(ch: UInt8) -> Int64
-  if ch >= 48_u8 && ch <= 57_u8
-    (ch - 48_u8).to_i64
-  elsif ch >= 97_u8 && ch <= 102_u8
-    (ch - 87_u8).to_i64
-  elsif ch >= 65_u8 && ch <= 70_u8
-    (ch - 55_u8).to_i64
-  else
-    -1
-  end
-end
-
-pub def crypto_bytes_to_hex(data: Array[UInt8]) -> String
+pub def bytes_to_hex(data: Bytes) -> String
   n = data.size.to_int
   buf = StringBuf.with_capacity((n * 2).to_u64)
   i = 0
   while i < n
-    b = data[i].to_u32
-    buf.push_byte!(crypto_hex_nibble_lower(b >> 4_u32))
-    buf.push_byte!(crypto_hex_nibble_lower(b & 15_u32))
+    b = data.byte_at(i).to_u32
+    buf.push_byte!(hex_nibble_lower(b >> 4_u32))
+    buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
   buf.freeze
 end
 
-pub def crypto_fixed16_to_hex(d: FixedArray[UInt8, 16]) -> String
+pub def fixed16_to_hex(d: FixedArray[UInt8, 16]) -> String
   buf = StringBuf.with_capacity(32)
   i = 0
   while i < 16
     b = d[i].to_u32
-    buf.push_byte!(crypto_hex_nibble_lower(b >> 4_u32))
-    buf.push_byte!(crypto_hex_nibble_lower(b & 15_u32))
+    buf.push_byte!(hex_nibble_lower(b >> 4_u32))
+    buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
   buf.freeze
 end
 
-pub def crypto_fixed20_to_hex(d: FixedArray[UInt8, 20]) -> String
+pub def fixed20_to_hex(d: FixedArray[UInt8, 20]) -> String
   buf = StringBuf.with_capacity(40)
   i = 0
   while i < 20
     b = d[i].to_u32
-    buf.push_byte!(crypto_hex_nibble_lower(b >> 4_u32))
-    buf.push_byte!(crypto_hex_nibble_lower(b & 15_u32))
+    buf.push_byte!(hex_nibble_lower(b >> 4_u32))
+    buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
   buf.freeze
 end
 
-pub def crypto_fixed32_to_hex(d: FixedArray[UInt8, 32]) -> String
+pub def fixed32_to_hex(d: FixedArray[UInt8, 32]) -> String
   buf = StringBuf.with_capacity(64)
   i = 0
   while i < 32
     b = d[i].to_u32
-    buf.push_byte!(crypto_hex_nibble_lower(b >> 4_u32))
-    buf.push_byte!(crypto_hex_nibble_lower(b & 15_u32))
+    buf.push_byte!(hex_nibble_lower(b >> 4_u32))
+    buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
   buf.freeze
 end
 
-pub def crypto_fixed64_to_hex(d: FixedArray[UInt8, 64]) -> String
+pub def fixed64_to_hex(d: FixedArray[UInt8, 64]) -> String
   buf = StringBuf.with_capacity(128)
   i = 0
   while i < 64
     b = d[i].to_u32
-    buf.push_byte!(crypto_hex_nibble_lower(b >> 4_u32))
-    buf.push_byte!(crypto_hex_nibble_lower(b & 15_u32))
+    buf.push_byte!(hex_nibble_lower(b >> 4_u32))
+    buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
   buf.freeze
 end
 
-pub def crypto_hex_to_bytes(hex: Str) -> Result[Array[UInt8], String]
-  n = hex.size.to_int
-  if (n % 2) != 0
-    return Err("crypto_hex_to_bytes: odd hex string length")
-  end
-  out = Array[UInt8].with_capacity((n / 2).to_u64)
-  i = 0
-  while i < n
-    hi = crypto_hex_val(hex.byte_at(i))
-    lo = crypto_hex_val(hex.byte_at(i + 1))
-    if hi < 0 || lo < 0
-      return Err("crypto_hex_to_bytes: invalid hex digit")
-    end
-    out.push!(((hi << 4) | lo).to_u8)
-    i += 2
-  end
-  Ok(out)
-end
-
-pub def crypto_str_to_u8_arr(s: Str) -> Array[UInt8]
-  n = s.size.to_int
-  out = Array[UInt8].with_capacity(n.to_u64)
-  i = 0
-  while i < n
-    out.push!(s.byte_at(i))
-    i += 1
-  end
-  out
-end
-
-def crypto_le32_arr(data: Array[UInt8], off: Int64) -> UInt32
+def le32_fixed12(data: FixedArray[UInt8, 12], off: Int64) -> UInt32
   b0 = data[off].to_u32
   b1 = data[off + 1].to_u32
   b2 = data[off + 2].to_u32
@@ -297,7 +263,7 @@ def crypto_le32_arr(data: Array[UInt8], off: Int64) -> UInt32
   b0 | (b1 << 8_u32) | (b2 << 16_u32) | (b3 << 24_u32)
 end
 
-def crypto_le32_fixed32(data: FixedArray[UInt8, 32], off: Int64) -> UInt32
+def le32_fixed16(data: FixedArray[UInt8, 16], off: Int64) -> UInt32
   b0 = data[off].to_u32
   b1 = data[off + 1].to_u32
   b2 = data[off + 2].to_u32
@@ -305,7 +271,7 @@ def crypto_le32_fixed32(data: FixedArray[UInt8, 32], off: Int64) -> UInt32
   b0 | (b1 << 8_u32) | (b2 << 16_u32) | (b3 << 24_u32)
 end
 
-def crypto_le32_fixed12(data: FixedArray[UInt8, 12], off: Int64) -> UInt32
+def le32_fixed32(data: FixedArray[UInt8, 32], off: Int64) -> UInt32
   b0 = data[off].to_u32
   b1 = data[off + 1].to_u32
   b2 = data[off + 2].to_u32
@@ -313,7 +279,7 @@ def crypto_le32_fixed12(data: FixedArray[UInt8, 12], off: Int64) -> UInt32
   b0 | (b1 << 8_u32) | (b2 << 16_u32) | (b3 << 24_u32)
 end
 
-def crypto_le32_fixed16(data: FixedArray[UInt8, 16], off: Int64) -> UInt32
+def le32_fixed64(data: FixedArray[UInt8, 64], off: Int64) -> UInt32
   b0 = data[off].to_u32
   b1 = data[off + 1].to_u32
   b2 = data[off + 2].to_u32
@@ -321,23 +287,31 @@ def crypto_le32_fixed16(data: FixedArray[UInt8, 16], off: Int64) -> UInt32
   b0 | (b1 << 8_u32) | (b2 << 16_u32) | (b3 << 24_u32)
 end
 
-def crypto_le32_fixed64(data: FixedArray[UInt8, 64], off: Int64) -> UInt32
+def be32_fixed32(data: FixedArray[UInt8, 32], off: Int64) -> UInt32
   b0 = data[off].to_u32
   b1 = data[off + 1].to_u32
   b2 = data[off + 2].to_u32
   b3 = data[off + 3].to_u32
-  b0 | (b1 << 8_u32) | (b2 << 16_u32) | (b3 << 24_u32)
+  (b0 << 24_u32) | (b1 << 16_u32) | (b2 << 8_u32) | b3
+end
+
+def be64_fixed16(data: FixedArray[UInt8, 16], off: Int64) -> UInt64
+  b0 = data[off].to_u64
+  b1 = data[off + 1].to_u64
+  b2 = data[off + 2].to_u64
+  b3 = data[off + 3].to_u64
+  b4 = data[off + 4].to_u64
+  b5 = data[off + 5].to_u64
+  b6 = data[off + 6].to_u64
+  b7 = data[off + 7].to_u64
+  (b0 << 56_u64) | (b1 << 48_u64) | (b2 << 40_u64) | (b3 << 32_u64) | (b4 << 24_u64) | (b5 << 16_u64) | (b6 << 8_u64) | b7
 end
 
 # ============================================================================
 # SHA-256 (FIPS 180-4) — Streaming & One-Shot + HMAC-SHA256 (RFC 2104)
 # ============================================================================
 
-struct CryptoSha256Digest
-  bytes: FixedArray[UInt8, 32]
-end
-
-struct CryptoSha256Ctx
+struct Sha256Ctx
   h: FixedArray[UInt32, 8]
   k: FixedArray[UInt32, 64]
   w: FixedArray[UInt32, 64]
@@ -346,13 +320,13 @@ struct CryptoSha256Ctx
   total_bytes: UInt64
 end
 
-struct CryptoHmacBuf
+struct Hmac256Buf
   ipad: FixedArray[UInt8, 64]
   opad: FixedArray[UInt8, 64]
 end
 
-def crypto_sha256_init -> CryptoSha256Ctx
-  ctx = CryptoSha256Ctx.new(blk_len: 0, total_bytes: 0_u64)
+def sha256_init -> Sha256Ctx
+  ctx = Sha256Ctx.new(blk_len: 0, total_bytes: 0_u64)
 
   ctx.h[0] = 0x6a09e667_u32
   ctx.h[1] = 0xbb67ae85_u32
@@ -430,7 +404,7 @@ def crypto_sha256_init -> CryptoSha256Ctx
   ctx
 end
 
-def crypto_sha256_compress_words!(mut ctx: CryptoSha256Ctx)
+def sha256_compress_words!(mut ctx: Sha256Ctx)
   i = 16
   while i < 64
     w15 = ctx.w[i - 15]
@@ -497,7 +471,7 @@ def crypto_sha256_compress_words!(mut ctx: CryptoSha256Ctx)
   ctx.h[7] = ctx.h[7] + hh
 end
 
-def crypto_sha256_compress!(mut ctx: CryptoSha256Ctx)
+def sha256_compress!(mut ctx: Sha256Ctx)
   i = 0
   while i < 16
     j = i * 4
@@ -508,20 +482,20 @@ def crypto_sha256_compress!(mut ctx: CryptoSha256Ctx)
     ctx.w[i] = (b0 << 24_u32) | (b1 << 16_u32) | (b2 << 8_u32) | b3
     i += 1
   end
-  crypto_sha256_compress_words!(mut ctx)
+  sha256_compress_words!(mut ctx)
 end
 
-def crypto_sha256_push_byte!(mut ctx: CryptoSha256Ctx, byte: UInt8)
+def sha256_push_byte!(mut ctx: Sha256Ctx, byte: UInt8)
   ctx.blk[ctx.blk_len] = byte
   ctx.blk_len += 1
   ctx.total_bytes = ctx.total_bytes + 1_u64
   if ctx.blk_len == 64
-    crypto_sha256_compress!(mut ctx)
+    sha256_compress!(mut ctx)
     ctx.blk_len = 0
   end
 end
 
-def crypto_sha256_update_bytes!(mut ctx: CryptoSha256Ctx, data: Bytes)
+def sha256_update_bytes!(mut ctx: Sha256Ctx, data: Bytes)
   len = data.size.to_int
   return if len == 0
   ctx.total_bytes = ctx.total_bytes + len.to_u64
@@ -536,7 +510,7 @@ def crypto_sha256_update_bytes!(mut ctx: CryptoSha256Ctx, data: Bytes)
     end
     ctx.blk_len = bl
     if bl == 64
-      crypto_sha256_compress!(mut ctx)
+      sha256_compress!(mut ctx)
       ctx.blk_len = 0
     end
   end
@@ -553,7 +527,7 @@ def crypto_sha256_update_bytes!(mut ctx: CryptoSha256Ctx, data: Bytes)
       off += 4
       wi += 1
     end
-    crypto_sha256_compress_words!(mut ctx)
+    sha256_compress_words!(mut ctx)
     i += 64
   end
 
@@ -566,52 +540,7 @@ def crypto_sha256_update_bytes!(mut ctx: CryptoSha256Ctx, data: Bytes)
   ctx.blk_len = bl
 end
 
-def crypto_sha256_update_arr!(mut ctx: CryptoSha256Ctx, data: Array[UInt8])
-  len = data.size.to_int
-  return if len == 0
-  ctx.total_bytes = ctx.total_bytes + len.to_u64
-  i = 0
-
-  if ctx.blk_len > 0
-    bl = ctx.blk_len
-    while i < len && bl < 64
-      ctx.blk[bl] = data[i]
-      bl += 1
-      i += 1
-    end
-    ctx.blk_len = bl
-    if bl == 64
-      crypto_sha256_compress!(mut ctx)
-      ctx.blk_len = 0
-    end
-  end
-
-  while i + 64 <= len
-    wi = 0
-    off = i
-    while wi < 16
-      b0 = data[off].to_u32
-      b1 = data[off + 1].to_u32
-      b2 = data[off + 2].to_u32
-      b3 = data[off + 3].to_u32
-      ctx.w[wi] = (b0 << 24_u32) | (b1 << 16_u32) | (b2 << 8_u32) | b3
-      off += 4
-      wi += 1
-    end
-    crypto_sha256_compress_words!(mut ctx)
-    i += 64
-  end
-
-  bl = ctx.blk_len
-  while i < len
-    ctx.blk[bl] = data[i]
-    bl += 1
-    i += 1
-  end
-  ctx.blk_len = bl
-end
-
-def crypto_sha256_finish!(mut ctx: CryptoSha256Ctx) -> CryptoSha256Digest
+def sha256_finish!(mut ctx: Sha256Ctx) -> FixedArray[UInt8, 32]
   bit_len: UInt64 = ctx.total_bytes * 8_u64
 
   ctx.blk[ctx.blk_len] = 0x80_u8
@@ -622,7 +551,7 @@ def crypto_sha256_finish!(mut ctx: CryptoSha256Ctx) -> CryptoSha256Digest
       ctx.blk[ctx.blk_len] = 0_u8
       ctx.blk_len += 1
     end
-    crypto_sha256_compress!(mut ctx)
+    sha256_compress!(mut ctx)
     ctx.blk_len = 0
   end
 
@@ -639,275 +568,68 @@ def crypto_sha256_finish!(mut ctx: CryptoSha256Ctx) -> CryptoSha256Digest
   ctx.blk[61] = ((bit_len >> 16_u64) & 255_u64).to_u8
   ctx.blk[62] = ((bit_len >> 8_u64) & 255_u64).to_u8
   ctx.blk[63] = (bit_len & 255_u64).to_u8
-  crypto_sha256_compress!(mut ctx)
+  sha256_compress!(mut ctx)
 
-  out = CryptoSha256Digest.new
+  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   i = 0
   while i < 8
     word = ctx.h[i]
     j = i * 4
-    out.bytes[j]     = ((word >> 24_u32) & 255_u32).to_u8
-    out.bytes[j + 1] = ((word >> 16_u32) & 255_u32).to_u8
-    out.bytes[j + 2] = ((word >> 8_u32) & 255_u32).to_u8
-    out.bytes[j + 3] = (word & 255_u32).to_u8
+    out[j]     = ((word >> 24_u32) & 255_u32).to_u8
+    out[j + 1] = ((word >> 16_u32) & 255_u32).to_u8
+    out[j + 2] = ((word >> 8_u32) & 255_u32).to_u8
+    out[j + 3] = (word & 255_u32).to_u8
     i += 1
   end
   out
 end
 
-def crypto_digest_to_hex(d: CryptoSha256Digest) -> String
-  crypto_fixed32_to_hex(d.bytes)
-end
-
-# Public streaming SHA-256 hasher
 pub struct Sha256Hasher
-  ctx: CryptoSha256Ctx
+  ctx: Sha256Ctx
 end
 
 impl Sha256Hasher
   pub def new -> Sha256Hasher
-    Sha256Hasher.new(ctx: crypto_sha256_init)
+    Sha256Hasher.new(ctx: sha256_init())
   end
 
-  pub def update_bytes!(data: Bytes)
-    crypto_sha256_update_bytes!(mut @ctx, data)
-  end
-
-  pub def update_arr!(data: Array[UInt8])
-    crypto_sha256_update_arr!(mut @ctx, data)
+  pub def update!(data: Bytes)
+    sha256_update_bytes!(mut @ctx, data)
   end
 
   pub def update_str!(s: Str)
-    crypto_sha256_update_bytes!(mut @ctx, s.bytes)
+    sha256_update_bytes!(mut @ctx, s.as_bytes)
   end
 
   pub def update_byte!(b: UInt8)
-    crypto_sha256_push_byte!(mut @ctx, b)
+    sha256_push_byte!(mut @ctx, b)
   end
 
-  pub def finalize_bytes -> FixedArray[UInt8, 32]
+  pub def finalize -> FixedArray[UInt8, 32]
     c = @ctx
-    d = crypto_sha256_finish!(mut c)
-    d.bytes
+    sha256_finish!(mut c)
   end
 
   pub def finalize_hex -> String
-    c = @ctx
-    d = crypto_sha256_finish!(mut c)
-    crypto_digest_to_hex(d)
+    fixed32_to_hex(finalize)
   end
 end
 
-pub def sha256_bytes(data: Bytes) -> FixedArray[UInt8, 32]
-  ctx = crypto_sha256_init
-  crypto_sha256_update_bytes!(mut ctx, data)
-  d = crypto_sha256_finish!(mut ctx)
-  d.bytes
-end
-
-pub def sha256_arr(data: Array[UInt8]) -> FixedArray[UInt8, 32]
-  ctx = crypto_sha256_init
-  crypto_sha256_update_arr!(mut ctx, data)
-  d = crypto_sha256_finish!(mut ctx)
-  d.bytes
+pub def sha256(data: Bytes) -> FixedArray[UInt8, 32]
+  ctx = sha256_init()
+  sha256_update_bytes!(mut ctx, data)
+  sha256_finish!(mut ctx)
 end
 
 pub def sha256_hex(data: Bytes) -> String
-  ctx = crypto_sha256_init
-  crypto_sha256_update_bytes!(mut ctx, data)
-  digest = crypto_sha256_finish!(mut ctx)
-  crypto_digest_to_hex(digest)
-end
-
-def crypto_hmac_sha256_pads_bytes(key: Bytes) -> CryptoHmacBuf
-  pads = CryptoHmacBuf.new
-  klen = key.size.to_int
-  if klen > 64
-    kctx = crypto_sha256_init
-    crypto_sha256_update_bytes!(mut kctx, key)
-    kd = crypto_sha256_finish!(mut kctx)
-    i = 0
-    while i < 32
-      pads.ipad[i] = kd.bytes[i] ^ 0x36_u8
-      pads.opad[i] = kd.bytes[i] ^ 0x5c_u8
-      i += 1
-    end
-    while i < 64
-      pads.ipad[i] = 0x36_u8
-      pads.opad[i] = 0x5c_u8
-      i += 1
-    end
-  else
-    i = 0
-    while i < klen
-      kb = key.byte_at(i)
-      pads.ipad[i] = kb ^ 0x36_u8
-      pads.opad[i] = kb ^ 0x5c_u8
-      i += 1
-    end
-    while i < 64
-      pads.ipad[i] = 0x36_u8
-      pads.opad[i] = 0x5c_u8
-      i += 1
-    end
-  end
-  pads
-end
-
-def crypto_hmac_sha256_pads_arr(key: Array[UInt8]) -> CryptoHmacBuf
-  pads = CryptoHmacBuf.new
-  klen = key.size.to_int
-  if klen > 64
-    kctx = crypto_sha256_init
-    crypto_sha256_update_arr!(mut kctx, key)
-    kd = crypto_sha256_finish!(mut kctx)
-    i = 0
-    while i < 32
-      pads.ipad[i] = kd.bytes[i] ^ 0x36_u8
-      pads.opad[i] = kd.bytes[i] ^ 0x5c_u8
-      i += 1
-    end
-    while i < 64
-      pads.ipad[i] = 0x36_u8
-      pads.opad[i] = 0x5c_u8
-      i += 1
-    end
-  else
-    i = 0
-    while i < klen
-      kb = key[i]
-      pads.ipad[i] = kb ^ 0x36_u8
-      pads.opad[i] = kb ^ 0x5c_u8
-      i += 1
-    end
-    while i < 64
-      pads.ipad[i] = 0x36_u8
-      pads.opad[i] = 0x5c_u8
-      i += 1
-    end
-  end
-  pads
-end
-
-def crypto_hmac_sha256_with_pads_bytes(pads: CryptoHmacBuf, msg: Bytes) -> CryptoSha256Digest
-  ictx = crypto_sha256_init
-  i = 0
-  while i < 64
-    ictx.blk[i] = pads.ipad[i]
-    i += 1
-  end
-  ictx.total_bytes = 64_u64
-  crypto_sha256_compress!(mut ictx)
-  crypto_sha256_update_bytes!(mut ictx, msg)
-  inner = crypto_sha256_finish!(mut ictx)
-
-  octx = crypto_sha256_init
-  i = 0
-  while i < 64
-    octx.blk[i] = pads.opad[i]
-    i += 1
-  end
-  octx.total_bytes = 96_u64
-  crypto_sha256_compress!(mut octx)
-  i = 0
-  while i < 32
-    octx.blk[i] = inner.bytes[i]
-    i += 1
-  end
-  octx.blk_len = 32
-  crypto_sha256_finish!(mut octx)
-end
-
-def crypto_hmac_sha256_with_pads_arr(pads: CryptoHmacBuf, msg: Array[UInt8]) -> CryptoSha256Digest
-  ictx = crypto_sha256_init
-  i = 0
-  while i < 64
-    ictx.blk[i] = pads.ipad[i]
-    i += 1
-  end
-  ictx.total_bytes = 64_u64
-  crypto_sha256_compress!(mut ictx)
-  crypto_sha256_update_arr!(mut ictx, msg)
-  inner = crypto_sha256_finish!(mut ictx)
-
-  octx = crypto_sha256_init
-  i = 0
-  while i < 64
-    octx.blk[i] = pads.opad[i]
-    i += 1
-  end
-  octx.total_bytes = 96_u64
-  crypto_sha256_compress!(mut octx)
-  i = 0
-  while i < 32
-    octx.blk[i] = inner.bytes[i]
-    i += 1
-  end
-  octx.blk_len = 32
-  crypto_sha256_finish!(mut octx)
-end
-
-def crypto_hmac_sha256_with_pads_fixed32(pads: CryptoHmacBuf, msg: FixedArray[UInt8, 32]) -> CryptoSha256Digest
-  ictx = crypto_sha256_init
-  i = 0
-  while i < 64
-    ictx.blk[i] = pads.ipad[i]
-    i += 1
-  end
-  ictx.total_bytes = 96_u64
-  crypto_sha256_compress!(mut ictx)
-  i = 0
-  while i < 32
-    ictx.blk[i] = msg[i]
-    i += 1
-  end
-  ictx.blk_len = 32
-  inner = crypto_sha256_finish!(mut ictx)
-
-  octx = crypto_sha256_init
-  i = 0
-  while i < 64
-    octx.blk[i] = pads.opad[i]
-    i += 1
-  end
-  octx.total_bytes = 96_u64
-  crypto_sha256_compress!(mut octx)
-  i = 0
-  while i < 32
-    octx.blk[i] = inner.bytes[i]
-    i += 1
-  end
-  octx.blk_len = 32
-  crypto_sha256_finish!(mut octx)
-end
-
-pub def hmac_sha256_bytes(key: Bytes, msg: Bytes) -> FixedArray[UInt8, 32]
-  pads = crypto_hmac_sha256_pads_bytes(key)
-  d = crypto_hmac_sha256_with_pads_bytes(pads, msg)
-  d.bytes
-end
-
-pub def hmac_sha256_arr(key: Array[UInt8], msg: Array[UInt8]) -> FixedArray[UInt8, 32]
-  pads = crypto_hmac_sha256_pads_arr(key)
-  d = crypto_hmac_sha256_with_pads_arr(pads, msg)
-  d.bytes
-end
-
-pub def hmac_sha256_hex(key: Bytes, msg: Bytes) -> String
-  pads = crypto_hmac_sha256_pads_bytes(key)
-  outer = crypto_hmac_sha256_with_pads_bytes(pads, msg)
-  crypto_digest_to_hex(outer)
+  fixed32_to_hex(sha256(data))
 end
 
 # ============================================================================
-# SHA-512 (FIPS 180-4) & HMAC-SHA512 (RFC 2104 / RFC 4231)
+# SHA-512 (FIPS 180-4)
 # ============================================================================
 
-struct CryptoSha512Digest
-  bytes: FixedArray[UInt8, 64]
-end
-
-struct CryptoSha512Ctx
+struct Sha512Ctx
   h: FixedArray[UInt64, 8]
   k: FixedArray[UInt64, 80]
   w: FixedArray[UInt64, 80]
@@ -916,13 +638,13 @@ struct CryptoSha512Ctx
   total_bytes: UInt64
 end
 
-struct CryptoHmac512Buf
+struct Hmac512Buf
   ipad: FixedArray[UInt8, 128]
   opad: FixedArray[UInt8, 128]
 end
 
-def crypto_sha512_init -> CryptoSha512Ctx
-  ctx = CryptoSha512Ctx.new(blk_len: 0, total_bytes: 0_u64)
+def sha512_init -> Sha512Ctx
+  ctx = Sha512Ctx.new(blk_len: 0, total_bytes: 0_u64)
 
   ctx.h[0] = 0x6a09e667f3bcc908_u64
   ctx.h[1] = 0xbb67ae8584caa73b_u64
@@ -1016,13 +738,13 @@ def crypto_sha512_init -> CryptoSha512Ctx
   ctx
 end
 
-def crypto_sha512_compress_words!(mut ctx: CryptoSha512Ctx)
+def sha512_compress_words!(mut ctx: Sha512Ctx)
   i = 16
   while i < 80
     w15 = ctx.w[i - 15]
     w2  = ctx.w[i - 2]
-    s0 = crypto_rotr64(w15, 1_u64) ^ crypto_rotr64(w15, 8_u64) ^ (w15 >> 7_u64)
-    s1 = crypto_rotr64(w2, 19_u64) ^ crypto_rotr64(w2, 61_u64) ^ (w2 >> 6_u64)
+    s0 = rotr64(w15, 1_u64) ^ rotr64(w15, 8_u64) ^ (w15 >> 7_u64)
+    s1 = rotr64(w2, 19_u64) ^ rotr64(w2, 61_u64) ^ (w2 >> 6_u64)
     ctx.w[i] = ctx.w[i - 16] + s0 + ctx.w[i - 7] + s1
     i += 1
   end
@@ -1038,10 +760,10 @@ def crypto_sha512_compress_words!(mut ctx: CryptoSha512Ctx)
 
   i = 0
   while i < 80
-    s1 = crypto_rotr64(e, 14_u64) ^ crypto_rotr64(e, 18_u64) ^ crypto_rotr64(e, 41_u64)
+    s1 = rotr64(e, 14_u64) ^ rotr64(e, 18_u64) ^ rotr64(e, 41_u64)
     ch = g ^ (e & (f ^ g))
     t1 = hh + s1 + ch + ctx.k[i] + ctx.w[i]
-    s0 = crypto_rotr64(a, 28_u64) ^ crypto_rotr64(a, 34_u64) ^ crypto_rotr64(a, 39_u64)
+    s0 = rotr64(a, 28_u64) ^ rotr64(a, 34_u64) ^ rotr64(a, 39_u64)
     maj = (a & b) | (c & (a | b))
     t2 = s0 + maj
 
@@ -1066,7 +788,7 @@ def crypto_sha512_compress_words!(mut ctx: CryptoSha512Ctx)
   ctx.h[7] = ctx.h[7] + hh
 end
 
-def crypto_sha512_compress!(mut ctx: CryptoSha512Ctx)
+def sha512_compress!(mut ctx: Sha512Ctx)
   i = 0
   while i < 16
     j = i * 8
@@ -1081,10 +803,20 @@ def crypto_sha512_compress!(mut ctx: CryptoSha512Ctx)
     ctx.w[i] = (b0 << 56_u64) | (b1 << 48_u64) | (b2 << 40_u64) | (b3 << 32_u64) | (b4 << 24_u64) | (b5 << 16_u64) | (b6 << 8_u64) | b7
     i += 1
   end
-  crypto_sha512_compress_words!(mut ctx)
+  sha512_compress_words!(mut ctx)
 end
 
-def crypto_sha512_update_bytes!(mut ctx: CryptoSha512Ctx, data: Bytes)
+def sha512_push_byte!(mut ctx: Sha512Ctx, byte: UInt8)
+  ctx.blk[ctx.blk_len] = byte
+  ctx.blk_len += 1
+  ctx.total_bytes = ctx.total_bytes + 1_u64
+  if ctx.blk_len == 128
+    sha512_compress!(mut ctx)
+    ctx.blk_len = 0
+  end
+end
+
+def sha512_update_bytes!(mut ctx: Sha512Ctx, data: Bytes)
   len = data.size.to_int
   return if len == 0
   ctx.total_bytes = ctx.total_bytes + len.to_u64
@@ -1099,7 +831,7 @@ def crypto_sha512_update_bytes!(mut ctx: CryptoSha512Ctx, data: Bytes)
     end
     ctx.blk_len = bl
     if bl == 128
-      crypto_sha512_compress!(mut ctx)
+      sha512_compress!(mut ctx)
       ctx.blk_len = 0
     end
   end
@@ -1120,7 +852,7 @@ def crypto_sha512_update_bytes!(mut ctx: CryptoSha512Ctx, data: Bytes)
       off += 8
       wi += 1
     end
-    crypto_sha512_compress_words!(mut ctx)
+    sha512_compress_words!(mut ctx)
     i += 128
   end
 
@@ -1133,56 +865,7 @@ def crypto_sha512_update_bytes!(mut ctx: CryptoSha512Ctx, data: Bytes)
   ctx.blk_len = bl
 end
 
-def crypto_sha512_update_arr!(mut ctx: CryptoSha512Ctx, data: Array[UInt8])
-  len = data.size.to_int
-  return if len == 0
-  ctx.total_bytes = ctx.total_bytes + len.to_u64
-  i = 0
-
-  if ctx.blk_len > 0
-    bl = ctx.blk_len
-    while i < len && bl < 128
-      ctx.blk[bl] = data[i]
-      bl += 1
-      i += 1
-    end
-    ctx.blk_len = bl
-    if bl == 128
-      crypto_sha512_compress!(mut ctx)
-      ctx.blk_len = 0
-    end
-  end
-
-  while i + 128 <= len
-    wi = 0
-    off = i
-    while wi < 16
-      b0 = data[off].to_u64
-      b1 = data[off + 1].to_u64
-      b2 = data[off + 2].to_u64
-      b3 = data[off + 3].to_u64
-      b4 = data[off + 4].to_u64
-      b5 = data[off + 5].to_u64
-      b6 = data[off + 6].to_u64
-      b7 = data[off + 7].to_u64
-      ctx.w[wi] = (b0 << 56_u64) | (b1 << 48_u64) | (b2 << 40_u64) | (b3 << 32_u64) | (b4 << 24_u64) | (b5 << 16_u64) | (b6 << 8_u64) | b7
-      off += 8
-      wi += 1
-    end
-    crypto_sha512_compress_words!(mut ctx)
-    i += 128
-  end
-
-  bl = ctx.blk_len
-  while i < len
-    ctx.blk[bl] = data[i]
-    bl += 1
-    i += 1
-  end
-  ctx.blk_len = bl
-end
-
-def crypto_sha512_finish!(mut ctx: CryptoSha512Ctx) -> CryptoSha512Digest
+def sha512_finish!(mut ctx: Sha512Ctx) -> FixedArray[UInt8, 64]
   bit_hi: UInt64 = ctx.total_bytes >> 61_u64
   bit_lo: UInt64 = ctx.total_bytes << 3_u64
 
@@ -1194,7 +877,7 @@ def crypto_sha512_finish!(mut ctx: CryptoSha512Ctx) -> CryptoSha512Digest
       ctx.blk[ctx.blk_len] = 0_u8
       ctx.blk_len += 1
     end
-    crypto_sha512_compress!(mut ctx)
+    sha512_compress!(mut ctx)
     ctx.blk_len = 0
   end
 
@@ -1220,83 +903,784 @@ def crypto_sha512_finish!(mut ctx: CryptoSha512Ctx) -> CryptoSha512Digest
   ctx.blk[125] = ((bit_lo >> 16_u64) & 255_u64).to_u8
   ctx.blk[126] = ((bit_lo >> 8_u64) & 255_u64).to_u8
   ctx.blk[127] = (bit_lo & 255_u64).to_u8
-  crypto_sha512_compress!(mut ctx)
+  sha512_compress!(mut ctx)
 
-  out = CryptoSha512Digest.new
+  out: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
   i = 0
   while i < 8
     word = ctx.h[i]
     j = i * 8
-    out.bytes[j]     = ((word >> 56_u64) & 255_u64).to_u8
-    out.bytes[j + 1] = ((word >> 48_u64) & 255_u64).to_u8
-    out.bytes[j + 2] = ((word >> 40_u64) & 255_u64).to_u8
-    out.bytes[j + 3] = ((word >> 32_u64) & 255_u64).to_u8
-    out.bytes[j + 4] = ((word >> 24_u64) & 255_u64).to_u8
-    out.bytes[j + 5] = ((word >> 16_u64) & 255_u64).to_u8
-    out.bytes[j + 6] = ((word >> 8_u64) & 255_u64).to_u8
-    out.bytes[j + 7] = (word & 255_u64).to_u8
+    out[j]     = ((word >> 56_u64) & 255_u64).to_u8
+    out[j + 1] = ((word >> 48_u64) & 255_u64).to_u8
+    out[j + 2] = ((word >> 40_u64) & 255_u64).to_u8
+    out[j + 3] = ((word >> 32_u64) & 255_u64).to_u8
+    out[j + 4] = ((word >> 24_u64) & 255_u64).to_u8
+    out[j + 5] = ((word >> 16_u64) & 255_u64).to_u8
+    out[j + 6] = ((word >> 8_u64) & 255_u64).to_u8
+    out[j + 7] = (word & 255_u64).to_u8
     i += 1
   end
   out
 end
 
 pub struct Sha512Hasher
-  ctx: CryptoSha512Ctx
+  ctx: Sha512Ctx
 end
 
 impl Sha512Hasher
   pub def new -> Sha512Hasher
-    Sha512Hasher.new(ctx: crypto_sha512_init)
+    Sha512Hasher.new(ctx: sha512_init())
   end
 
-  pub def update_bytes!(data: Bytes)
-    crypto_sha512_update_bytes!(mut @ctx, data)
-  end
-
-  pub def update_arr!(data: Array[UInt8])
-    crypto_sha512_update_arr!(mut @ctx, data)
+  pub def update!(data: Bytes)
+    sha512_update_bytes!(mut @ctx, data)
   end
 
   pub def update_str!(s: Str)
-    crypto_sha512_update_bytes!(mut @ctx, s.bytes)
+    sha512_update_bytes!(mut @ctx, s.as_bytes)
   end
 
-  pub def finalize_bytes -> FixedArray[UInt8, 64]
+  pub def update_byte!(b: UInt8)
+    sha512_push_byte!(mut @ctx, b)
+  end
+
+  pub def finalize -> FixedArray[UInt8, 64]
     c = @ctx
-    d = crypto_sha512_finish!(mut c)
-    d.bytes
+    sha512_finish!(mut c)
   end
 
   pub def finalize_hex -> String
-    c = @ctx
-    d = crypto_sha512_finish!(mut c)
-    crypto_fixed64_to_hex(d.bytes)
+    fixed64_to_hex(finalize)
   end
 end
 
-pub def sha512_bytes(data: Bytes) -> FixedArray[UInt8, 64]
-  ctx = crypto_sha512_init
-  crypto_sha512_update_bytes!(mut ctx, data)
-  d = crypto_sha512_finish!(mut ctx)
-  d.bytes
+pub def sha512(data: Bytes) -> FixedArray[UInt8, 64]
+  ctx = sha512_init()
+  sha512_update_bytes!(mut ctx, data)
+  sha512_finish!(mut ctx)
 end
 
 pub def sha512_hex(data: Bytes) -> String
-  crypto_fixed64_to_hex(sha512_bytes(data))
+  fixed64_to_hex(sha512(data))
 end
 
-pub def hmac_sha512_bytes(key: Bytes, msg: Bytes) -> FixedArray[UInt8, 64]
-  pads = CryptoHmac512Buf.new
-  klen = key.size.to_int
+# ============================================================================
+# SHA-1 (FIPS 180-4 — Legacy / RFC 6455 WebSocket & UUIDv5)
+# ============================================================================
 
+struct Sha1Ctx
+  h: FixedArray[UInt32, 5]
+  w: FixedArray[UInt32, 80]
+  blk: FixedArray[UInt8, 64]
+  blk_len: Int64
+  total_bytes: UInt64
+end
+
+def sha1_init -> Sha1Ctx
+  ctx = Sha1Ctx.new(blk_len: 0, total_bytes: 0_u64)
+  ctx.h[0] = 0x67452301_u32
+  ctx.h[1] = 0xefcdab89_u32
+  ctx.h[2] = 0x98badcfe_u32
+  ctx.h[3] = 0x10325476_u32
+  ctx.h[4] = 0xc3d2e1f0_u32
+  ctx
+end
+
+def sha1_compress!(mut ctx: Sha1Ctx)
+  i = 0
+  while i < 16
+    j = i * 4
+    b0 = ctx.blk[j].to_u32
+    b1 = ctx.blk[j + 1].to_u32
+    b2 = ctx.blk[j + 2].to_u32
+    b3 = ctx.blk[j + 3].to_u32
+    ctx.w[i] = (b0 << 24_u32) | (b1 << 16_u32) | (b2 << 8_u32) | b3
+    i += 1
+  end
+  while i < 80
+    ctx.w[i] = rotl32(ctx.w[i - 3] ^ ctx.w[i - 8] ^ ctx.w[i - 14] ^ ctx.w[i - 16], 1_u32)
+    i += 1
+  end
+
+  a = ctx.h[0]
+  b = ctx.h[1]
+  c = ctx.h[2]
+  d = ctx.h[3]
+  e = ctx.h[4]
+
+  i = 0
+  while i < 80
+    f: UInt32 = 0_u32
+    k: UInt32 = 0_u32
+    if i < 20
+      f = (b & c) | ((b ^ 0xFFFFFFFF_u32) & d)
+      k = 0x5a827999_u32
+    elsif i < 40
+      f = b ^ c ^ d
+      k = 0x6ed9eba1_u32
+    elsif i < 60
+      f = (b & c) | (b & d) | (c & d)
+      k = 0x8f1bbcdc_u32
+    else
+      f = b ^ c ^ d
+      k = 0xca62c1d6_u32
+    end
+    temp = rotl32(a, 5_u32) + f + e + k + ctx.w[i]
+    e = d
+    d = c
+    c = rotl32(b, 30_u32)
+    b = a
+    a = temp
+    i += 1
+  end
+
+  ctx.h[0] = ctx.h[0] + a
+  ctx.h[1] = ctx.h[1] + b
+  ctx.h[2] = ctx.h[2] + c
+  ctx.h[3] = ctx.h[3] + d
+  ctx.h[4] = ctx.h[4] + e
+end
+
+def sha1_update_bytes!(mut ctx: Sha1Ctx, data: Bytes)
+  len = data.size.to_int
+  i = 0
+  while i < len
+    ctx.blk[ctx.blk_len] = data.byte_at(i)
+    ctx.blk_len += 1
+    ctx.total_bytes = ctx.total_bytes + 1_u64
+    if ctx.blk_len == 64
+      sha1_compress!(mut ctx)
+      ctx.blk_len = 0
+    end
+    i += 1
+  end
+end
+
+def sha1_finish!(mut ctx: Sha1Ctx) -> FixedArray[UInt8, 20]
+  bit_len: UInt64 = ctx.total_bytes * 8_u64
+
+  ctx.blk[ctx.blk_len] = 0x80_u8
+  ctx.blk_len += 1
+
+  if ctx.blk_len > 56
+    while ctx.blk_len < 64
+      ctx.blk[ctx.blk_len] = 0_u8
+      ctx.blk_len += 1
+    end
+    sha1_compress!(mut ctx)
+    ctx.blk_len = 0
+  end
+
+  while ctx.blk_len < 56
+    ctx.blk[ctx.blk_len] = 0_u8
+    ctx.blk_len += 1
+  end
+
+  ctx.blk[56] = ((bit_len >> 56_u64) & 255_u64).to_u8
+  ctx.blk[57] = ((bit_len >> 48_u64) & 255_u64).to_u8
+  ctx.blk[58] = ((bit_len >> 40_u64) & 255_u64).to_u8
+  ctx.blk[59] = ((bit_len >> 32_u64) & 255_u64).to_u8
+  ctx.blk[60] = ((bit_len >> 24_u64) & 255_u64).to_u8
+  ctx.blk[61] = ((bit_len >> 16_u64) & 255_u64).to_u8
+  ctx.blk[62] = ((bit_len >> 8_u64) & 255_u64).to_u8
+  ctx.blk[63] = (bit_len & 255_u64).to_u8
+  sha1_compress!(mut ctx)
+
+  out: FixedArray[UInt8, 20] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 5
+    word = ctx.h[i]
+    j = i * 4
+    out[j]     = ((word >> 24_u32) & 255_u32).to_u8
+    out[j + 1] = ((word >> 16_u32) & 255_u32).to_u8
+    out[j + 2] = ((word >> 8_u32) & 255_u32).to_u8
+    out[j + 3] = (word & 255_u32).to_u8
+    i += 1
+  end
+  out
+end
+
+pub struct Sha1Hasher
+  ctx: Sha1Ctx
+end
+
+impl Sha1Hasher
+  pub def new -> Sha1Hasher
+    Sha1Hasher.new(ctx: sha1_init())
+  end
+
+  pub def update!(data: Bytes)
+    sha1_update_bytes!(mut @ctx, data)
+  end
+
+  pub def update_str!(s: Str)
+    sha1_update_bytes!(mut @ctx, s.as_bytes)
+  end
+
+  pub def finalize -> FixedArray[UInt8, 20]
+    c = @ctx
+    sha1_finish!(mut c)
+  end
+
+  pub def finalize_hex -> String
+    fixed20_to_hex(finalize)
+  end
+end
+
+pub def sha1(data: Bytes) -> FixedArray[UInt8, 20]
+  ctx = sha1_init()
+  sha1_update_bytes!(mut ctx, data)
+  sha1_finish!(mut ctx)
+end
+
+pub def sha1_hex(data: Bytes) -> String
+  fixed20_to_hex(sha1(data))
+end
+
+# ============================================================================
+# BLAKE2s-256 (RFC 7693)
+# ============================================================================
+
+struct Blake2sCtx
+  h: FixedArray[UInt32, 8]
+  t0: UInt32
+  t1: UInt32
+  blk: FixedArray[UInt8, 64]
+  blk_len: Int64
+end
+
+def blake2s_init -> Blake2sCtx
+  ctx = Blake2sCtx.new(t0: 0_u32, t1: 0_u32, blk_len: 0)
+  ctx.h[0] = 0x6a09e667_u32 ^ 0x01010020_u32
+  ctx.h[1] = 0xbb67ae85_u32
+  ctx.h[2] = 0x3c6ef372_u32
+  ctx.h[3] = 0xa54ff53a_u32
+  ctx.h[4] = 0x510e527f_u32
+  ctx.h[5] = 0x9b05688c_u32
+  ctx.h[6] = 0x1f83d9ab_u32
+  ctx.h[7] = 0x5be0cd19_u32
+  ctx
+end
+
+def blake2s_g!(mut v: FixedArray[UInt32, 16], a: Int64, b: Int64, c: Int64, d: Int64, x: UInt32, y: UInt32)
+  v[a] = v[a] + v[b] + x
+  v[d] = rotr32(v[d] ^ v[a], 16_u32)
+  v[c] = v[c] + v[d]
+  v[b] = rotr32(v[b] ^ v[c], 12_u32)
+  v[a] = v[a] + v[b] + y
+  v[d] = rotr32(v[d] ^ v[a], 8_u32)
+  v[c] = v[c] + v[d]
+  v[b] = rotr32(v[b] ^ v[c], 7_u32)
+end
+
+def blake2s_sigma(r: Int64, idx: Int64) -> Int64
+  if r == 0
+    if idx == 0 then 0 elsif idx == 1 then 1 elsif idx == 2 then 2 elsif idx == 3 then 3
+    elsif idx == 4 then 4 elsif idx == 5 then 5 elsif idx == 6 then 6 elsif idx == 7 then 7
+    elsif idx == 8 then 8 elsif idx == 9 then 9 elsif idx == 10 then 10 elsif idx == 11 then 11
+    elsif idx == 12 then 12 elsif idx == 13 then 13 elsif idx == 14 then 14 else 15 end
+  elsif r == 1
+    if idx == 0 then 14 elsif idx == 1 then 10 elsif idx == 2 then 4 elsif idx == 3 then 8
+    elsif idx == 4 then 9 elsif idx == 5 then 15 elsif idx == 6 then 13 elsif idx == 7 then 6
+    elsif idx == 8 then 1 elsif idx == 9 then 12 elsif idx == 10 then 0 elsif idx == 11 then 2
+    elsif idx == 12 then 11 elsif idx == 13 then 7 elsif idx == 14 then 5 else 3 end
+  elsif r == 2
+    if idx == 0 then 11 elsif idx == 1 then 8 elsif idx == 2 then 12 elsif idx == 3 then 0
+    elsif idx == 4 then 5 elsif idx == 5 then 2 elsif idx == 6 then 15 elsif idx == 7 then 13
+    elsif idx == 8 then 10 elsif idx == 9 then 14 elsif idx == 10 then 3 elsif idx == 11 then 6
+    elsif idx == 12 then 7 elsif idx == 13 then 1 elsif idx == 14 then 9 else 4 end
+  elsif r == 3
+    if idx == 0 then 7 elsif idx == 1 then 9 elsif idx == 2 then 3 elsif idx == 3 then 1
+    elsif idx == 4 then 13 elsif idx == 5 then 12 elsif idx == 6 then 11 elsif idx == 7 then 14
+    elsif idx == 8 then 2 elsif idx == 9 then 6 elsif idx == 10 then 5 elsif idx == 11 then 10
+    elsif idx == 12 then 4 elsif idx == 13 then 0 elsif idx == 14 then 15 else 8 end
+  elsif r == 4
+    if idx == 0 then 9 elsif idx == 1 then 0 elsif idx == 2 then 5 elsif idx == 3 then 7
+    elsif idx == 4 then 2 elsif idx == 5 then 4 elsif idx == 6 then 10 elsif idx == 7 then 15
+    elsif idx == 8 then 14 elsif idx == 9 then 1 elsif idx == 10 then 11 elsif idx == 11 then 12
+    elsif idx == 12 then 6 elsif idx == 13 then 8 elsif idx == 14 then 3 else 13 end
+  elsif r == 5
+    if idx == 0 then 2 elsif idx == 1 then 12 elsif idx == 2 then 6 elsif idx == 3 then 10
+    elsif idx == 4 then 0 elsif idx == 5 then 11 elsif idx == 6 then 8 elsif idx == 7 then 3
+    elsif idx == 8 then 4 elsif idx == 9 then 13 elsif idx == 10 then 7 elsif idx == 11 then 5
+    elsif idx == 12 then 15 elsif idx == 13 then 14 elsif idx == 14 then 1 else 9 end
+  elsif r == 6
+    if idx == 0 then 12 elsif idx == 1 then 5 elsif idx == 2 then 1 elsif idx == 3 then 15
+    elsif idx == 4 then 14 elsif idx == 5 then 13 elsif idx == 6 then 4 elsif idx == 7 then 10
+    elsif idx == 8 then 0 elsif idx == 9 then 7 elsif idx == 10 then 6 elsif idx == 11 then 3
+    elsif idx == 12 then 9 elsif idx == 13 then 2 elsif idx == 14 then 8 else 11 end
+  elsif r == 7
+    if idx == 0 then 13 elsif idx == 1 then 11 elsif idx == 2 then 7 elsif idx == 3 then 14
+    elsif idx == 4 then 12 elsif idx == 5 then 1 elsif idx == 6 then 3 elsif idx == 7 then 9
+    elsif idx == 8 then 5 elsif idx == 9 then 0 elsif idx == 10 then 15 elsif idx == 11 then 4
+    elsif idx == 12 then 8 elsif idx == 13 then 6 elsif idx == 14 then 2 else 10 end
+  elsif r == 8
+    if idx == 0 then 6 elsif idx == 1 then 15 elsif idx == 2 then 14 elsif idx == 3 then 9
+    elsif idx == 4 then 11 elsif idx == 5 then 3 elsif idx == 6 then 0 elsif idx == 7 then 8
+    elsif idx == 8 then 12 elsif idx == 9 then 2 elsif idx == 10 then 13 elsif idx == 11 then 7
+    elsif idx == 12 then 1 elsif idx == 13 then 4 elsif idx == 14 then 10 else 5 end
+  else
+    if idx == 0 then 10 elsif idx == 1 then 2 elsif idx == 2 then 8 elsif idx == 3 then 4
+    elsif idx == 4 then 7 elsif idx == 5 then 6 elsif idx == 6 then 1 elsif idx == 7 then 5
+    elsif idx == 8 then 15 elsif idx == 9 then 11 elsif idx == 10 then 9 elsif idx == 11 then 14
+    elsif idx == 12 then 3 elsif idx == 13 then 12 elsif idx == 14 then 13 else 0 end
+  end
+end
+
+def blake2s_compress!(mut ctx: Blake2sCtx, is_last: Bool)
+  m: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  i = 0
+  while i < 16
+    m[i] = le32_fixed64(ctx.blk, i * 4)
+    i += 1
+  end
+
+  v: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  i = 0
+  while i < 8
+    v[i] = ctx.h[i]
+    i += 1
+  end
+  v[8]  = 0x6a09e667_u32
+  v[9]  = 0xbb67ae85_u32
+  v[10] = 0x3c6ef372_u32
+  v[11] = 0xa54ff53a_u32
+  v[12] = 0x510e527f_u32 ^ ctx.t0
+  v[13] = 0x9b05688c_u32 ^ ctx.t1
+  v[14] = if is_last then 0x1f83d9ab_u32 ^ 0xFFFFFFFF_u32 else 0x1f83d9ab_u32 end
+  v[15] = 0x5be0cd19_u32
+
+  r = 0
+  while r < 10
+    blake2s_g!(mut v, 0, 4, 8,  12, m[blake2s_sigma(r, 0)],  m[blake2s_sigma(r, 1)])
+    blake2s_g!(mut v, 1, 5, 9,  13, m[blake2s_sigma(r, 2)],  m[blake2s_sigma(r, 3)])
+    blake2s_g!(mut v, 2, 6, 10, 14, m[blake2s_sigma(r, 4)],  m[blake2s_sigma(r, 5)])
+    blake2s_g!(mut v, 3, 7, 11, 15, m[blake2s_sigma(r, 6)],  m[blake2s_sigma(r, 7)])
+    blake2s_g!(mut v, 0, 5, 10, 15, m[blake2s_sigma(r, 8)],  m[blake2s_sigma(r, 9)])
+    blake2s_g!(mut v, 1, 6, 11, 12, m[blake2s_sigma(r, 10)], m[blake2s_sigma(r, 11)])
+    blake2s_g!(mut v, 2, 7, 8,  13, m[blake2s_sigma(r, 12)], m[blake2s_sigma(r, 13)])
+    blake2s_g!(mut v, 3, 4, 9,  14, m[blake2s_sigma(r, 14)], m[blake2s_sigma(r, 15)])
+    r += 1
+  end
+
+  i = 0
+  while i < 8
+    ctx.h[i] = ctx.h[i] ^ v[i] ^ v[i + 8]
+    i += 1
+  end
+end
+
+def blake2s_inc!(mut ctx: Blake2sCtx, inc: UInt32)
+  old_t0 = ctx.t0
+  ctx.t0 = ctx.t0 + inc
+  if ctx.t0 < old_t0
+    ctx.t1 = ctx.t1 + 1_u32
+  end
+end
+
+def blake2s_update_bytes!(mut ctx: Blake2sCtx, data: Bytes)
+  len = data.size.to_int
+  i = 0
+  while i < len
+    if ctx.blk_len == 64
+      blake2s_inc!(mut ctx, 64_u32)
+      blake2s_compress!(mut ctx, false)
+      ctx.blk_len = 0
+    end
+    ctx.blk[ctx.blk_len] = data.byte_at(i)
+    ctx.blk_len += 1
+    i += 1
+  end
+end
+
+def blake2s_finish!(mut ctx: Blake2sCtx) -> FixedArray[UInt8, 32]
+  rem_len = ctx.blk_len.to_u32
+  blake2s_inc!(mut ctx, rem_len)
+  while ctx.blk_len < 64
+    ctx.blk[ctx.blk_len] = 0_u8
+    ctx.blk_len += 1
+  end
+  blake2s_compress!(mut ctx, true)
+
+  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 8
+    w = ctx.h[i]
+    j = i * 4
+    out[j]     = (w & 255_u32).to_u8
+    out[j + 1] = ((w >> 8_u32) & 255_u32).to_u8
+    out[j + 2] = ((w >> 16_u32) & 255_u32).to_u8
+    out[j + 3] = ((w >> 24_u32) & 255_u32).to_u8
+    i += 1
+  end
+  out
+end
+
+pub struct Blake2sHasher
+  ctx: Blake2sCtx
+end
+
+impl Blake2sHasher
+  pub def new -> Blake2sHasher
+    Blake2sHasher.new(ctx: blake2s_init())
+  end
+
+  pub def update!(data: Bytes)
+    blake2s_update_bytes!(mut @ctx, data)
+  end
+
+  pub def update_str!(s: Str)
+    blake2s_update_bytes!(mut @ctx, s.as_bytes)
+  end
+
+  pub def finalize -> FixedArray[UInt8, 32]
+    c = @ctx
+    blake2s_finish!(mut c)
+  end
+
+  pub def finalize_hex -> String
+    fixed32_to_hex(finalize)
+  end
+end
+
+pub def blake2s(data: Bytes) -> FixedArray[UInt8, 32]
+  ctx = blake2s_init()
+  blake2s_update_bytes!(mut ctx, data)
+  blake2s_finish!(mut ctx)
+end
+
+pub def blake2s_hex(data: Bytes) -> String
+  fixed32_to_hex(blake2s(data))
+end
+
+# ============================================================================
+# SHA3-256 (FIPS 202 — Pure Keccak-f[1600], Domain 0x06, Rate 136 Bytes)
+# ============================================================================
+
+struct Sha3Ctx
+  st: FixedArray[UInt64, 25]
+  blk: FixedArray[UInt8, 136]
+  blk_len: Int64
+end
+
+def keccak_rc(round: Int64) -> UInt64
+  if round == 0 then 0x0000000000000001_u64
+  elsif round == 1 then 0x0000000000008082_u64
+  elsif round == 2 then 0x800000000000808a_u64
+  elsif round == 3 then 0x8000000080008000_u64
+  elsif round == 4 then 0x000000000000808b_u64
+  elsif round == 5 then 0x0000000080000001_u64
+  elsif round == 6 then 0x8000000080008081_u64
+  elsif round == 7 then 0x8000000000008009_u64
+  elsif round == 8 then 0x000000000000008a_u64
+  elsif round == 9 then 0x0000000000000088_u64
+  elsif round == 10 then 0x0000000080008009_u64
+  elsif round == 11 then 0x000000008000000a_u64
+  elsif round == 12 then 0x000000008000808b_u64
+  elsif round == 13 then 0x800000000000008b_u64
+  elsif round == 14 then 0x8000000000008089_u64
+  elsif round == 15 then 0x8000000000008003_u64
+  elsif round == 16 then 0x8000000000008002_u64
+  elsif round == 17 then 0x8000000000000080_u64
+  elsif round == 18 then 0x000000000000800a_u64
+  elsif round == 19 then 0x800000008000000a_u64
+  elsif round == 20 then 0x8000000080008081_u64
+  elsif round == 21 then 0x8000000000008080_u64
+  elsif round == 22 then 0x0000000080000001_u64
+  else 0x8000000080008008_u64
+  end
+end
+
+def keccak_f1600!(mut a: FixedArray[UInt64, 25])
+  c: FixedArray[UInt64, 5] = FixedArray.filled(0_u64)
+  d: FixedArray[UInt64, 5] = FixedArray.filled(0_u64)
+  row: FixedArray[UInt64, 5] = FixedArray.filled(0_u64)
+
+  round = 0
+  while round < 24
+    # Theta
+    x = 0
+    while x < 5
+      c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]
+      x += 1
+    end
+    x = 0
+    while x < 5
+      d[x] = c[(x + 4) % 5] ^ rotl64(c[(x + 1) % 5], 1_u64)
+      x += 1
+    end
+    y = 0
+    while y < 5
+      off = y * 5
+      a[off]     = a[off] ^ d[0]
+      a[off + 1] = a[off + 1] ^ d[1]
+      a[off + 2] = a[off + 2] ^ d[2]
+      a[off + 3] = a[off + 3] ^ d[3]
+      a[off + 4] = a[off + 4] ^ d[4]
+      y += 1
+    end
+
+    # Rho & Pi
+    px = 1
+    py = 0
+    cur = a[1]
+    t = 0
+    while t < 24
+      r = (((t + 1) * (t + 2)) / 2) % 64
+      nx = py
+      ny = (2 * px + 3 * py) % 5
+      idx = nx + 5 * ny
+      tmp = a[idx]
+      a[idx] = rotl64(cur, r.to_u64)
+      cur = tmp
+      px = nx
+      py = ny
+      t += 1
+    end
+
+    # Chi
+    y = 0
+    while y < 5
+      off = y * 5
+      row[0] = a[off]
+      row[1] = a[off + 1]
+      row[2] = a[off + 2]
+      row[3] = a[off + 3]
+      row[4] = a[off + 4]
+      x = 0
+      while x < 5
+        a[off + x] = row[x] ^ ((row[(x + 1) % 5] ^ 0xFFFFFFFFFFFFFFFF_u64) & row[(x + 2) % 5])
+        x += 1
+      end
+      y += 1
+    end
+
+    # Iota
+    a[0] = a[0] ^ keccak_rc(round)
+    round += 1
+  end
+end
+
+def sha3_absorb_block!(mut ctx: Sha3Ctx)
+  i = 0
+  while i < 17
+    j = i * 8
+    w = ctx.blk[j].to_u64 |
+        (ctx.blk[j + 1].to_u64 << 8_u64) |
+        (ctx.blk[j + 2].to_u64 << 16_u64) |
+        (ctx.blk[j + 3].to_u64 << 24_u64) |
+        (ctx.blk[j + 4].to_u64 << 32_u64) |
+        (ctx.blk[j + 5].to_u64 << 40_u64) |
+        (ctx.blk[j + 6].to_u64 << 48_u64) |
+        (ctx.blk[j + 7].to_u64 << 56_u64)
+    ctx.st[i] = ctx.st[i] ^ w
+    i += 1
+  end
+  keccak_f1600!(mut ctx.st)
+end
+
+def sha3_init -> Sha3Ctx
+  Sha3Ctx.new(st: FixedArray.filled(0_u64), blk: FixedArray.filled(0_u8), blk_len: 0)
+end
+
+def sha3_update_bytes!(mut ctx: Sha3Ctx, data: Bytes)
+  len = data.size.to_int
+  i = 0
+  while i < len
+    ctx.blk[ctx.blk_len] = data.byte_at(i)
+    ctx.blk_len += 1
+    if ctx.blk_len == 136
+      sha3_absorb_block!(mut ctx)
+      ctx.blk_len = 0
+    end
+    i += 1
+  end
+end
+
+def sha3_finish!(mut ctx: Sha3Ctx) -> FixedArray[UInt8, 32]
+  i = ctx.blk_len
+  while i < 136
+    ctx.blk[i] = 0_u8
+    i += 1
+  end
+  # FIPS 202 SHA-3 domain suffix 0x06 and pad10*1 final bit 0x80
+  ctx.blk[ctx.blk_len] = ctx.blk[ctx.blk_len] ^ 0x06_u8
+  ctx.blk[135] = ctx.blk[135] ^ 0x80_u8
+  sha3_absorb_block!(mut ctx)
+
+  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 4
+    w = ctx.st[i]
+    j = i * 8
+    out[j]     = (w & 255_u64).to_u8
+    out[j + 1] = ((w >> 8_u64) & 255_u64).to_u8
+    out[j + 2] = ((w >> 16_u64) & 255_u64).to_u8
+    out[j + 3] = ((w >> 24_u64) & 255_u64).to_u8
+    out[j + 4] = ((w >> 32_u64) & 255_u64).to_u8
+    out[j + 5] = ((w >> 40_u64) & 255_u64).to_u8
+    out[j + 6] = ((w >> 48_u64) & 255_u64).to_u8
+    out[j + 7] = ((w >> 56_u64) & 255_u64).to_u8
+    i += 1
+  end
+  out
+end
+
+pub struct Sha3_256Hasher
+  ctx: Sha3Ctx
+end
+
+impl Sha3_256Hasher
+  pub def new -> Sha3_256Hasher
+    Sha3_256Hasher.new(ctx: sha3_init())
+  end
+
+  pub def update!(data: Bytes)
+    sha3_update_bytes!(mut @ctx, data)
+  end
+
+  pub def update_str!(s: Str)
+    sha3_update_bytes!(mut @ctx, s.as_bytes)
+  end
+
+  pub def finalize -> FixedArray[UInt8, 32]
+    c = @ctx
+    sha3_finish!(mut c)
+  end
+
+  pub def finalize_hex -> String
+    fixed32_to_hex(finalize)
+  end
+end
+
+pub def sha3_256(data: Bytes) -> FixedArray[UInt8, 32]
+  ctx = sha3_init()
+  sha3_update_bytes!(mut ctx, data)
+  sha3_finish!(mut ctx)
+end
+
+pub def sha3_256_hex(data: Bytes) -> String
+  fixed32_to_hex(sha3_256(data))
+end
+
+# ============================================================================
+# HMAC-SHA256 & HMAC-SHA512 (RFC 2104 / RFC 4231)
+# ============================================================================
+
+def hmac_sha256_pads(key: Bytes) -> Hmac256Buf
+  pads = Hmac256Buf.new
+  klen = key.size.to_int
+  if klen > 64
+    kd = sha256(key)
+    i = 0
+    while i < 32
+      pads.ipad[i] = kd[i] ^ 0x36_u8
+      pads.opad[i] = kd[i] ^ 0x5c_u8
+      i += 1
+    end
+    while i < 64
+      pads.ipad[i] = 0x36_u8
+      pads.opad[i] = 0x5c_u8
+      i += 1
+    end
+  else
+    i = 0
+    while i < klen
+      kb = key.byte_at(i)
+      pads.ipad[i] = kb ^ 0x36_u8
+      pads.opad[i] = kb ^ 0x5c_u8
+      i += 1
+    end
+    while i < 64
+      pads.ipad[i] = 0x36_u8
+      pads.opad[i] = 0x5c_u8
+      i += 1
+    end
+  end
+  pads
+end
+
+def hmac_sha256_with_pads(pads: Hmac256Buf, msg: Bytes) -> FixedArray[UInt8, 32]
+  ictx = sha256_init()
+  i = 0
+  while i < 64
+    ictx.blk[i] = pads.ipad[i]
+    i += 1
+  end
+  ictx.total_bytes = 64_u64
+  sha256_compress!(mut ictx)
+  sha256_update_bytes!(mut ictx, msg)
+  inner = sha256_finish!(mut ictx)
+
+  octx = sha256_init()
+  i = 0
+  while i < 64
+    octx.blk[i] = pads.opad[i]
+    i += 1
+  end
+  octx.total_bytes = 96_u64
+  sha256_compress!(mut octx)
+  i = 0
+  while i < 32
+    octx.blk[i] = inner[i]
+    i += 1
+  end
+  octx.blk_len = 32
+  sha256_finish!(mut octx)
+end
+
+def hmac_sha256_with_pads_fixed32(pads: Hmac256Buf, msg: FixedArray[UInt8, 32]) -> FixedArray[UInt8, 32]
+  ictx = sha256_init()
+  i = 0
+  while i < 64
+    ictx.blk[i] = pads.ipad[i]
+    i += 1
+  end
+  ictx.total_bytes = 96_u64
+  sha256_compress!(mut ictx)
+  i = 0
+  while i < 32
+    ictx.blk[i] = msg[i]
+    i += 1
+  end
+  ictx.blk_len = 32
+  inner = sha256_finish!(mut ictx)
+
+  octx = sha256_init()
+  i = 0
+  while i < 64
+    octx.blk[i] = pads.opad[i]
+    i += 1
+  end
+  octx.total_bytes = 96_u64
+  sha256_compress!(mut octx)
+  i = 0
+  while i < 32
+    octx.blk[i] = inner[i]
+    i += 1
+  end
+  octx.blk_len = 32
+  sha256_finish!(mut octx)
+end
+
+pub def hmac_sha256(key: Bytes, msg: Bytes) -> FixedArray[UInt8, 32]
+  pads = hmac_sha256_pads(key)
+  hmac_sha256_with_pads(pads, msg)
+end
+
+pub def hmac_sha256_hex(key: Bytes, msg: Bytes) -> String
+  fixed32_to_hex(hmac_sha256(key, msg))
+end
+
+pub def hmac_sha512(key: Bytes, msg: Bytes) -> FixedArray[UInt8, 64]
+  pads = Hmac512Buf.new
+  klen = key.size.to_int
   if klen > 128
-    kctx = crypto_sha512_init
-    crypto_sha512_update_bytes!(mut kctx, key)
-    kd = crypto_sha512_finish!(mut kctx)
+    kd = sha512(key)
     i = 0
     while i < 64
-      pads.ipad[i] = kd.bytes[i] ^ 0x36_u8
-      pads.opad[i] = kd.bytes[i] ^ 0x5c_u8
+      pads.ipad[i] = kd[i] ^ 0x36_u8
+      pads.opad[i] = kd[i] ^ 0x5c_u8
       i += 1
     end
     while i < 128
@@ -1319,69 +1703,63 @@ pub def hmac_sha512_bytes(key: Bytes, msg: Bytes) -> FixedArray[UInt8, 64]
     end
   end
 
-  ictx = crypto_sha512_init
+  ictx = sha512_init()
   i = 0
   while i < 128
     ictx.blk[i] = pads.ipad[i]
     i += 1
   end
   ictx.total_bytes = 128_u64
-  crypto_sha512_compress!(mut ictx)
-  crypto_sha512_update_bytes!(mut ictx, msg)
-  inner = crypto_sha512_finish!(mut ictx)
+  sha512_compress!(mut ictx)
+  sha512_update_bytes!(mut ictx, msg)
+  inner = sha512_finish!(mut ictx)
 
-  octx = crypto_sha512_init
+  octx = sha512_init()
   i = 0
   while i < 128
     octx.blk[i] = pads.opad[i]
     i += 1
   end
   octx.total_bytes = 192_u64
-  crypto_sha512_compress!(mut octx)
+  sha512_compress!(mut octx)
   i = 0
   while i < 64
-    octx.blk[i] = inner.bytes[i]
+    octx.blk[i] = inner[i]
     i += 1
   end
   octx.blk_len = 64
-  outer = crypto_sha512_finish!(mut octx)
-  outer.bytes
+  sha512_finish!(mut octx)
 end
 
 pub def hmac_sha512_hex(key: Bytes, msg: Bytes) -> String
-  crypto_fixed64_to_hex(hmac_sha512_bytes(key, msg))
+  fixed64_to_hex(hmac_sha512(key, msg))
 end
 
 # ============================================================================
-# HKDF-SHA256 (RFC 5869)
+# HKDF-SHA256 (RFC 5869) & PBKDF2-HMAC-SHA256 (RFC 2898 / 6070)
 # ============================================================================
 
-pub def hkdf_sha256_extract(salt: Array[UInt8], ikm: Array[UInt8]) -> FixedArray[UInt8, 32]
+pub def hkdf_sha256_extract(salt: Bytes, ikm: Bytes) -> FixedArray[UInt8, 32]
   if salt.size.to_int == 0
-    zsalt = Array[UInt8].with_capacity(32)
-    i = 0
-    while i < 32
-      zsalt.push!(0_u8)
-      i += 1
+    zsalt: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+    zb = trusted(reason: "borrowing 32-byte zero salt FixedArray as Bytes slice") do
+      Ffi.bytes_from_ptr(zsalt.as_ptr, 32)
     end
-    return hmac_sha256_arr(zsalt, ikm)
+    return hmac_sha256(zb, ikm)
   end
-  hmac_sha256_arr(salt, ikm)
+  hmac_sha256(salt, ikm)
 end
 
-pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Array[UInt8], out_len: Int64) -> Array[UInt8]
+pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Bytes, out_len: Int64) -> Array[UInt8]
   out = Array[UInt8].with_capacity(if out_len > 0 then out_len.to_u64 else 1_u64 end)
   return out if out_len <= 0 || out_len > 8160
 
-  prk_arr = Array[UInt8].with_capacity(32)
-  i = 0
-  while i < 32
-    prk_arr.push!(prk[i])
-    i += 1
+  prk_b = trusted(reason: "borrowing 32-byte PRK FixedArray as Bytes slice") do
+    Ffi.bytes_from_ptr(prk.as_ptr, 32)
   end
-  pads = crypto_hmac_sha256_pads_arr(prk_arr)
+  pads = hmac_sha256_pads(prk_b)
 
-  n_blocks = (out_len + 31) / 32
+  n_blocks = hkdf_blocks(out_len)
   info_len = info.size.to_int
   prev: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   has_prev = false
@@ -1398,13 +1776,12 @@ pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Array[UInt8], out_l
     end
     j = 0
     while j < info_len
-      msg.push!(info[j])
+      msg.push!(info.byte_at(j))
       j += 1
     end
     msg.push!(counter.to_u8)
 
-    t = crypto_hmac_sha256_with_pads_arr(pads, msg)
-    prev = t.bytes
+    prev = hmac_sha256_with_pads(pads, msg.as_bytes)
     has_prev = true
 
     j = 0
@@ -1414,27 +1791,27 @@ pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Array[UInt8], out_l
     end
     counter += 1
   end
+  zeroize_fixed32!(mut prev)
   out
 end
 
-pub def hkdf_sha256(salt: Array[UInt8], ikm: Array[UInt8], info: Array[UInt8], out_len: Int64) -> Array[UInt8]
+pub def hkdf_sha256(salt: Bytes, ikm: Bytes, info: Bytes, out_len: Int64) -> Array[UInt8]
   prk = hkdf_sha256_extract(salt, ikm)
-  hkdf_sha256_expand(prk, info, out_len)
+  res = hkdf_sha256_expand(prk, info, out_len)
+  zeroize_fixed32!(mut prk)
+  res
 end
 
-pub def hkdf_sha256_hex(salt: Array[UInt8], ikm: Array[UInt8], info: Array[UInt8], out_len: Int64) -> String
-  crypto_bytes_to_hex(hkdf_sha256(salt, ikm, info, out_len))
+pub def hkdf_sha256_hex(salt: Bytes, ikm: Bytes, info: Bytes, out_len: Int64) -> String
+  raw = hkdf_sha256(salt, ikm, info, out_len)
+  bytes_to_hex(raw.as_bytes)
 end
-
-# ============================================================================
-# PBKDF2-HMAC-SHA256 (RFC 2898 / RFC 6070 / RFC 7914)
-# ============================================================================
 
 pub def pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> Array[UInt8]
   out = Array[UInt8].with_capacity(if dk_len > 0 then dk_len.to_u64 else 1_u64 end)
   return out if dk_len <= 0 || iterations <= 0
 
-  pads = crypto_hmac_sha256_pads_bytes(password)
+  pads = hmac_sha256_pads(password)
   slen = salt.size.to_int
   blocks = (dk_len + 31) / 32
 
@@ -1452,12 +1829,12 @@ pub def pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_len: I
     sb.push!(((b_u32 >> 8_u32) & 255_u32).to_u8)
     sb.push!((b_u32 & 255_u32).to_u8)
 
-    u = crypto_hmac_sha256_with_pads_arr(pads, sb).bytes
+    u = hmac_sha256_with_pads(pads, sb.as_bytes)
     t = u
 
     it = 1
     while it < iterations
-      u = crypto_hmac_sha256_with_pads_fixed32(pads, u).bytes
+      u = hmac_sha256_with_pads_fixed32(pads, u)
       j = 0
       while j < 32
         t[j] = t[j] ^ u[j]
@@ -1471,745 +1848,1303 @@ pub def pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_len: I
       out.push!(t[j])
       j += 1
     end
+    zeroize_fixed32!(mut u)
+    zeroize_fixed32!(mut t)
     blk += 1
   end
   out
 end
 
 pub def pbkdf2_sha256_hex(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> String
-  crypto_bytes_to_hex(pbkdf2_sha256(password, salt, iterations, dk_len))
+  raw = pbkdf2_sha256(password, salt, iterations, dk_len)
+  bytes_to_hex(raw.as_bytes)
 end
 
 # ============================================================================
-# BLAKE2s-256 (RFC 7693)
+# Authenticated Encryption (AEAD) Shared Type
 # ============================================================================
 
-struct CryptoBlake2sCtx
-  h: FixedArray[UInt32, 8]
-  t0: UInt32
-  t1: UInt32
-  blk: FixedArray[UInt8, 64]
-  blk_len: Int64
+pub struct AeadCiphertext
+  ciphertext: Array[UInt8]
+  tag: FixedArray[UInt8, 16]
 end
 
-def crypto_blake2s_init -> CryptoBlake2sCtx
-  ctx = CryptoBlake2sCtx.new(t0: 0_u32, t1: 0_u32, blk_len: 0)
-  # IV XOR param block (digest_len=32, key_len=0, fanout=1, depth=1 -> 0x01010020)
-  ctx.h[0] = 0x6a09e667_u32 ^ 0x01010020_u32
-  ctx.h[1] = 0xbb67ae85_u32
-  ctx.h[2] = 0x3c6ef372_u32
-  ctx.h[3] = 0xa54ff53a_u32
-  ctx.h[4] = 0x510e527f_u32
-  ctx.h[5] = 0x9b05688c_u32
-  ctx.h[6] = 0x1f83d9ab_u32
-  ctx.h[7] = 0x5be0cd19_u32
-  ctx
+# ============================================================================
+# ChaCha20 + Poly1305 + ChaCha20-Poly1305 AEAD (RFC 8439)
+# ============================================================================
+
+def chacha_qr!(mut s: FixedArray[UInt32, 16], a: Int64, b: Int64, c: Int64, d: Int64)
+  s[a] = s[a] + s[b]
+  s[d] = rotl32(s[d] ^ s[a], 16_u32)
+  s[c] = s[c] + s[d]
+  s[b] = rotl32(s[b] ^ s[c], 12_u32)
+  s[a] = s[a] + s[b]
+  s[d] = rotl32(s[d] ^ s[a], 8_u32)
+  s[c] = s[c] + s[d]
+  s[b] = rotl32(s[b] ^ s[c], 7_u32)
 end
 
-def crypto_blake2s_g!(mut v: FixedArray[UInt32, 16], a: Int64, b: Int64, c: Int64, d: Int64, x: UInt32, y: UInt32)
-  v[a] = v[a] + v[b] + x
-  v[d] = crypto_rotr32(v[d] ^ v[a], 16_u32)
-  v[c] = v[c] + v[d]
-  v[b] = crypto_rotr32(v[b] ^ v[c], 12_u32)
-  v[a] = v[a] + v[b] + y
-  v[d] = crypto_rotr32(v[d] ^ v[a], 8_u32)
-  v[c] = v[c] + v[d]
-  v[b] = crypto_rotr32(v[b] ^ v[c], 7_u32)
+pub def chacha20_block(key: FixedArray[UInt8, 32], counter: UInt32, nonce: FixedArray[UInt8, 12]) -> FixedArray[UInt8, 64]
+  init: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
+  init[0]  = 0x61707865_u32
+  init[1]  = 0x3320646e_u32
+  init[2]  = 0x79622d32_u32
+  init[3]  = 0x6b206574_u32
+  init[4]  = le32_fixed32(key, 0)
+  init[5]  = le32_fixed32(key, 4)
+  init[6]  = le32_fixed32(key, 8)
+  init[7]  = le32_fixed32(key, 12)
+  init[8]  = le32_fixed32(key, 16)
+  init[9]  = le32_fixed32(key, 20)
+  init[10] = le32_fixed32(key, 24)
+  init[11] = le32_fixed32(key, 28)
+  init[12] = counter
+  init[13] = le32_fixed12(nonce, 0)
+  init[14] = le32_fixed12(nonce, 4)
+  init[15] = le32_fixed12(nonce, 8)
+
+  work = init
+  r = 0
+  while r < 10
+    chacha_qr!(mut work, 0, 4, 8,  12)
+    chacha_qr!(mut work, 1, 5, 9,  13)
+    chacha_qr!(mut work, 2, 6, 10, 14)
+    chacha_qr!(mut work, 3, 7, 11, 15)
+    chacha_qr!(mut work, 0, 5, 10, 15)
+    chacha_qr!(mut work, 1, 6, 11, 12)
+    chacha_qr!(mut work, 2, 7, 8,  13)
+    chacha_qr!(mut work, 3, 4, 9,  14)
+    r += 1
+  end
+
+  out: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 16
+    w = work[i] + init[i]
+    j = i * 4
+    out[j]     = (w & 255_u32).to_u8
+    out[j + 1] = ((w >> 8_u32) & 255_u32).to_u8
+    out[j + 2] = ((w >> 16_u32) & 255_u32).to_u8
+    out[j + 3] = ((w >> 24_u32) & 255_u32).to_u8
+    i += 1
+  end
+  out
 end
 
-def crypto_blake2s_sigma(r: Int64, idx: Int64) -> Int64
-  # RFC 7693 Section 2.7 SIGMA schedule (10 rounds x 16 entries)
-  if r == 0
-    if idx == 0 then 0 elsif idx == 1 then 1 elsif idx == 2 then 2 elsif idx == 3 then 3
-    elsif idx == 4 then 4 elsif idx == 5 then 5 elsif idx == 6 then 6 elsif idx == 7 then 7
-    elsif idx == 8 then 8 elsif idx == 9 then 9 elsif idx == 10 then 10 elsif idx == 11 then 11
-    elsif idx == 12 then 12 elsif idx == 13 then 13 elsif idx == 14 then 14 else 15 end
-    elsif r == 1
-      if idx == 0 then 14 elsif idx == 1 then 10 elsif idx == 2 then 4 elsif idx == 3 then 8
-      elsif idx == 4 then 9 elsif idx == 5 then 15 elsif idx == 6 then 13 elsif idx == 7 then 6
-      elsif idx == 8 then 1 elsif idx == 9 then 12 elsif idx == 10 then 0 elsif idx == 11 then 2
-      elsif idx == 12 then 11 elsif idx == 13 then 7 elsif idx == 14 then 5 else 3 end
-      elsif r == 2
-        if idx == 0 then 11 elsif idx == 1 then 8 elsif idx == 2 then 12 elsif idx == 3 then 0
-        elsif idx == 4 then 5 elsif idx == 5 then 2 elsif idx == 6 then 15 elsif idx == 7 then 13
-        elsif idx == 8 then 10 elsif idx == 9 then 14 elsif idx == 10 then 3 elsif idx == 11 then 6
-        elsif idx == 12 then 7 elsif idx == 13 then 1 elsif idx == 14 then 9 else 4 end
-        elsif r == 3
-          if idx == 0 then 7 elsif idx == 1 then 9 elsif idx == 2 then 3 elsif idx == 3 then 1
-          elsif idx == 4 then 13 elsif idx == 5 then 12 elsif idx == 6 then 11 elsif idx == 7 then 14
-          elsif idx == 8 then 2 elsif idx == 9 then 6 elsif idx == 10 then 5 elsif idx == 11 then 10
-          elsif idx == 12 then 4 elsif idx == 13 then 0 elsif idx == 14 then 15 else 8 end
-          elsif r == 4
-            if idx == 0 then 9 elsif idx == 1 then 0 elsif idx == 2 then 5 elsif idx == 3 then 7
-            elsif idx == 4 then 2 elsif idx == 5 then 4 elsif idx == 6 then 10 elsif idx == 7 then 15
-            elsif idx == 8 then 14 elsif idx == 9 then 1 elsif idx == 10 then 11 elsif idx == 11 then 12
-            elsif idx == 12 then 6 elsif idx == 13 then 8 elsif idx == 14 then 3 else 13 end
-            elsif r == 5
-              if idx == 0 then 2 elsif idx == 1 then 12 elsif idx == 2 then 6 elsif idx == 3 then 10
-              elsif idx == 4 then 0 elsif idx == 5 then 11 elsif idx == 6 then 8 elsif idx == 7 then 3
-              elsif idx == 8 then 4 elsif idx == 9 then 13 elsif idx == 10 then 7 elsif idx == 11 then 5
-              elsif idx == 12 then 15 elsif idx == 13 then 14 elsif idx == 14 then 1 else 9 end
-              elsif r == 6
-                if idx == 0 then 12 elsif idx == 1 then 5 elsif idx == 2 then 1 elsif idx == 3 then 15
-                elsif idx == 4 then 14 elsif idx == 5 then 13 elsif idx == 6 then 4 elsif idx == 7 then 10
-                elsif idx == 8 then 0 elsif idx == 9 then 7 elsif idx == 10 then 6 elsif idx == 11 then 3
-                elsif idx == 12 then 9 elsif idx == 13 then 2 elsif idx == 14 then 8 else 11 end
-                elsif r == 7
-                  if idx == 0 then 13 elsif idx == 1 then 11 elsif idx == 2 then 7 elsif idx == 3 then 14
-                  elsif idx == 4 then 12 elsif idx == 5 then 1 elsif idx == 6 then 3 elsif idx == 7 then 9
-                  elsif idx == 8 then 5 elsif idx == 9 then 0 elsif idx == 10 then 15 elsif idx == 11 then 4
-                  elsif idx == 12 then 8 elsif idx == 13 then 6 elsif idx == 14 then 2 else 10 end
-                  elsif r == 8
-                    if idx == 0 then 6 elsif idx == 1 then 15 elsif idx == 2 then 14 elsif idx == 3 then 9
-                    elsif idx == 4 then 11 elsif idx == 5 then 3 elsif idx == 6 then 0 elsif idx == 7 then 8
-                    elsif idx == 8 then 12 elsif idx == 9 then 2 elsif idx == 10 then 13 elsif idx == 11 then 7
-                    elsif idx == 12 then 1 elsif idx == 13 then 4 elsif idx == 14 then 10 else 5 end
-                    else
-                      if idx == 0 then 10 elsif idx == 1 then 2 elsif idx == 2 then 8 elsif idx == 3 then 4
-                      elsif idx == 4 then 7 elsif idx == 5 then 6 elsif idx == 6 then 1 elsif idx == 7 then 5
-                      elsif idx == 8 then 15 elsif idx == 9 then 11 elsif idx == 10 then 9 elsif idx == 11 then 14
-                      elsif idx == 12 then 3 elsif idx == 13 then 12 elsif idx == 14 then 13 else 0 end
-                      end
-                    end
-
-                    def crypto_blake2s_compress!(mut ctx: CryptoBlake2sCtx, is_last: Bool)
-                      m: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
-                      i = 0
-                      while i < 16
-                        m[i] = crypto_le32_fixed64(ctx.blk, i * 4)
-                        i += 1
-                      end
-
-                      v: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
-                      i = 0
-                      while i < 8
-                        v[i] = ctx.h[i]
-                        i += 1
-                      end
-                      v[8]  = 0x6a09e667_u32
-                      v[9]  = 0xbb67ae85_u32
-                      v[10] = 0x3c6ef372_u32
-                      v[11] = 0xa54ff53a_u32
-                      v[12] = 0x510e527f_u32 ^ ctx.t0
-                      v[13] = 0x9b05688c_u32 ^ ctx.t1
-                      v[14] = if is_last then 0x1f83d9ab_u32 ^ 0xFFFFFFFF_u32 else 0x1f83d9ab_u32 end
-                      v[15] = 0x5be0cd19_u32
-
-                      r = 0
-                      while r < 10
-                        crypto_blake2s_g!(mut v, 0, 4, 8,  12, m[crypto_blake2s_sigma(r, 0)],  m[crypto_blake2s_sigma(r, 1)])
-                        crypto_blake2s_g!(mut v, 1, 5, 9,  13, m[crypto_blake2s_sigma(r, 2)],  m[crypto_blake2s_sigma(r, 3)])
-                        crypto_blake2s_g!(mut v, 2, 6, 10, 14, m[crypto_blake2s_sigma(r, 4)],  m[crypto_blake2s_sigma(r, 5)])
-                        crypto_blake2s_g!(mut v, 3, 7, 11, 15, m[crypto_blake2s_sigma(r, 6)],  m[crypto_blake2s_sigma(r, 7)])
-                        crypto_blake2s_g!(mut v, 0, 5, 10, 15, m[crypto_blake2s_sigma(r, 8)],  m[crypto_blake2s_sigma(r, 9)])
-                        crypto_blake2s_g!(mut v, 1, 6, 11, 12, m[crypto_blake2s_sigma(r, 10)], m[crypto_blake2s_sigma(r, 11)])
-                        crypto_blake2s_g!(mut v, 2, 7, 8,  13, m[crypto_blake2s_sigma(r, 12)], m[crypto_blake2s_sigma(r, 13)])
-                        crypto_blake2s_g!(mut v, 3, 4, 9,  14, m[crypto_blake2s_sigma(r, 14)], m[crypto_blake2s_sigma(r, 15)])
-                        r += 1
-                      end
-
-                      i = 0
-                      while i < 8
-                        ctx.h[i] = ctx.h[i] ^ v[i] ^ v[i + 8]
-                        i += 1
-                      end
-                    end
-
-                    def crypto_blake2s_inc!(mut ctx: CryptoBlake2sCtx, inc: UInt32)
-                      old_t0 = ctx.t0
-                      ctx.t0 = ctx.t0 + inc
-                      if ctx.t0 < old_t0
-                        ctx.t1 = ctx.t1 + 1_u32
-                      end
-                    end
-
-                    def crypto_blake2s_update_bytes!(mut ctx: CryptoBlake2sCtx, data: Bytes)
-                      len = data.size.to_int
-                      i = 0
-                      while i < len
-                        if ctx.blk_len == 64
-                          crypto_blake2s_inc!(mut ctx, 64_u32)
-                          crypto_blake2s_compress!(mut ctx, false)
-                          ctx.blk_len = 0
-                        end
-                        ctx.blk[ctx.blk_len] = data.byte_at(i)
-                        ctx.blk_len += 1
-                        i += 1
-                      end
-                    end
-
-                    def crypto_blake2s_finish!(mut ctx: CryptoBlake2sCtx) -> FixedArray[UInt8, 32]
-                      rem_len = ctx.blk_len.to_u32
-                      crypto_blake2s_inc!(mut ctx, rem_len)
-                      while ctx.blk_len < 64
-                        ctx.blk[ctx.blk_len] = 0_u8
-                        ctx.blk_len += 1
-                      end
-                      crypto_blake2s_compress!(mut ctx, true)
-
-                      out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
-                      i = 0
-                      while i < 8
-                        w = ctx.h[i]
-                        j = i * 4
-                        out[j]     = (w & 255_u32).to_u8
-                        out[j + 1] = ((w >> 8_u32) & 255_u32).to_u8
-                        out[j + 2] = ((w >> 16_u32) & 255_u32).to_u8
-                        out[j + 3] = ((w >> 24_u32) & 255_u32).to_u8
-                        i += 1
-                      end
-                      out
-                    end
-
-                    pub struct Blake2sHasher
-                      ctx: CryptoBlake2sCtx
-                    end
-
-                    impl Blake2sHasher
-                      pub def new -> Blake2sHasher
-                        Blake2sHasher.new(ctx: crypto_blake2s_init)
-                      end
-
-                      pub def update_bytes!(data: Bytes)
-                        crypto_blake2s_update_bytes!(mut @ctx, data)
-                      end
-
-                      pub def update_str!(s: Str)
-                        crypto_blake2s_update_bytes!(mut @ctx, s.bytes)
-                      end
-
-                      pub def finalize_bytes -> FixedArray[UInt8, 32]
-                        c = @ctx
-                        crypto_blake2s_finish!(mut c)
-                      end
-
-                      pub def finalize_hex -> String
-                        c = @ctx
-                        crypto_fixed32_to_hex(crypto_blake2s_finish!(mut c))
-                      end
-                    end
-
-                    pub def blake2s_bytes(data: Bytes) -> FixedArray[UInt8, 32]
-                      ctx = crypto_blake2s_init
-                      crypto_blake2s_update_bytes!(mut ctx, data)
-                      crypto_blake2s_finish!(mut ctx)
-                    end
-
-                    pub def blake2s_hex(data: Bytes) -> String
-                      crypto_fixed32_to_hex(blake2s_bytes(data))
-                    end
-
-                    # ============================================================================
-                    # SHA-1 (FIPS 180-4 — Legacy / RFC 6455 WebSocket Handshake Only)
-                    # ============================================================================
-
-                    struct CryptoSha1Ctx
-                      h: FixedArray[UInt32, 5]
-                      w: FixedArray[UInt32, 80]
-                      blk: FixedArray[UInt8, 64]
-                      blk_len: Int64
-                      total_bytes: UInt64
-                    end
-
-                    def crypto_sha1_init -> CryptoSha1Ctx
-                      ctx = CryptoSha1Ctx.new(blk_len: 0, total_bytes: 0_u64)
-                      ctx.h[0] = 0x67452301_u32
-                      ctx.h[1] = 0xefcdab89_u32
-                      ctx.h[2] = 0x98badcfe_u32
-                      ctx.h[3] = 0x10325476_u32
-                      ctx.h[4] = 0xc3d2e1f0_u32
-                      ctx
-                    end
-
-                    def crypto_sha1_compress!(mut ctx: CryptoSha1Ctx)
-                      i = 0
-                      while i < 16
-                        j = i * 4
-                        b0 = ctx.blk[j].to_u32
-                        b1 = ctx.blk[j + 1].to_u32
-                        b2 = ctx.blk[j + 2].to_u32
-                        b3 = ctx.blk[j + 3].to_u32
-                        ctx.w[i] = (b0 << 24_u32) | (b1 << 16_u32) | (b2 << 8_u32) | b3
-                        i += 1
-                      end
-                      while i < 80
-                        ctx.w[i] = crypto_rotl32(ctx.w[i - 3] ^ ctx.w[i - 8] ^ ctx.w[i - 14] ^ ctx.w[i - 16], 1_u32)
-                        i += 1
-                      end
-
-                      a = ctx.h[0]
-                      b = ctx.h[1]
-                      c = ctx.h[2]
-                      d = ctx.h[3]
-                      e = ctx.h[4]
-
-                      i = 0
-                      while i < 80
-                        f: UInt32 = 0_u32
-                        k: UInt32 = 0_u32
-                        if i < 20
-                          f = (b & c) | ((b ^ 0xFFFFFFFF_u32) & d)
-                          k = 0x5a827999_u32
-                        elsif i < 40
-                          f = b ^ c ^ d
-                          k = 0x6ed9eba1_u32
-                        elsif i < 60
-                          f = (b & c) | (b & d) | (c & d)
-                          k = 0x8f1bbcdc_u32
-                        else
-                          f = b ^ c ^ d
-                          k = 0xca62c1d6_u32
-                        end
-                        temp = crypto_rotl32(a, 5_u32) + f + e + k + ctx.w[i]
-                        e = d
-                        d = c
-                        c = crypto_rotl32(b, 30_u32)
-                        b = a
-                        a = temp
-                        i += 1
-                      end
-
-                      ctx.h[0] = ctx.h[0] + a
-                      ctx.h[1] = ctx.h[1] + b
-                      ctx.h[2] = ctx.h[2] + c
-                      ctx.h[3] = ctx.h[3] + d
-                      ctx.h[4] = ctx.h[4] + e
-                    end
-
-                    def crypto_sha1_update_bytes!(mut ctx: CryptoSha1Ctx, data: Bytes)
-                      len = data.size.to_int
-                      i = 0
-                      while i < len
-                        ctx.blk[ctx.blk_len] = data.byte_at(i)
-                        ctx.blk_len += 1
-                        ctx.total_bytes = ctx.total_bytes + 1_u64
-                        if ctx.blk_len == 64
-                          crypto_sha1_compress!(mut ctx)
-                          ctx.blk_len = 0
-                        end
-                        i += 1
-                      end
-                    end
-
-                    def crypto_sha1_finish!(mut ctx: CryptoSha1Ctx) -> FixedArray[UInt8, 20]
-                      bit_len: UInt64 = ctx.total_bytes * 8_u64
-
-                      ctx.blk[ctx.blk_len] = 0x80_u8
-                      ctx.blk_len += 1
-
-                      if ctx.blk_len > 56
-                        while ctx.blk_len < 64
-                          ctx.blk[ctx.blk_len] = 0_u8
-                          ctx.blk_len += 1
-                        end
-                        crypto_sha1_compress!(mut ctx)
-                        ctx.blk_len = 0
-                      end
-
-                      while ctx.blk_len < 56
-                        ctx.blk[ctx.blk_len] = 0_u8
-                        ctx.blk_len += 1
-                      end
-
-                      ctx.blk[56] = ((bit_len >> 56_u64) & 255_u64).to_u8
-                      ctx.blk[57] = ((bit_len >> 48_u64) & 255_u64).to_u8
-                      ctx.blk[58] = ((bit_len >> 40_u64) & 255_u64).to_u8
-                      ctx.blk[59] = ((bit_len >> 32_u64) & 255_u64).to_u8
-                      ctx.blk[60] = ((bit_len >> 24_u64) & 255_u64).to_u8
-                      ctx.blk[61] = ((bit_len >> 16_u64) & 255_u64).to_u8
-                      ctx.blk[62] = ((bit_len >> 8_u64) & 255_u64).to_u8
-                      ctx.blk[63] = (bit_len & 255_u64).to_u8
-                      crypto_sha1_compress!(mut ctx)
-
-                      out: FixedArray[UInt8, 20] = FixedArray.filled(0_u8)
-                      i = 0
-                      while i < 5
-                        word = ctx.h[i]
-                        j = i * 4
-                        out[j]     = ((word >> 24_u32) & 255_u32).to_u8
-                        out[j + 1] = ((word >> 16_u32) & 255_u32).to_u8
-                        out[j + 2] = ((word >> 8_u32) & 255_u32).to_u8
-                        out[j + 3] = (word & 255_u32).to_u8
-                        i += 1
-                      end
-                      out
-                    end
-
-                    pub struct Sha1Hasher
-                      ctx: CryptoSha1Ctx
-                    end
-
-                    impl Sha1Hasher
-                      pub def new -> Sha1Hasher
-                        Sha1Hasher.new(ctx: crypto_sha1_init)
-                      end
-
-                      pub def update_bytes!(data: Bytes)
-                        crypto_sha1_update_bytes!(mut @ctx, data)
-                      end
-
-                      pub def update_str!(s: Str)
-                        crypto_sha1_update_bytes!(mut @ctx, s.bytes)
-                      end
-
-                      pub def finalize_bytes -> FixedArray[UInt8, 20]
-                        c = @ctx
-                        crypto_sha1_finish!(mut c)
-                      end
-
-                      pub def finalize_hex -> String
-                        c = @ctx
-                        crypto_fixed20_to_hex(crypto_sha1_finish!(mut c))
-                      end
-                    end
-
-                    pub def sha1_bytes(data: Bytes) -> FixedArray[UInt8, 20]
-                      ctx = crypto_sha1_init
-                      crypto_sha1_update_bytes!(mut ctx, data)
-                      crypto_sha1_finish!(mut ctx)
-                    end
-
-                    pub def sha1_hex(data: Bytes) -> String
-                      crypto_fixed20_to_hex(sha1_bytes(data))
-                    end
-
-                    # ============================================================================
-                    # ChaCha20 Stream Cipher (RFC 8439 Section 2.3 & 2.4)
-                    # ============================================================================
-
-                    def crypto_chacha_qr!(mut s: FixedArray[UInt32, 16], a: Int64, b: Int64, c: Int64, d: Int64)
-                      s[a] = s[a] + s[b]
-                      s[d] = crypto_rotl32(s[d] ^ s[a], 16_u32)
-                      s[c] = s[c] + s[d]
-                      s[b] = crypto_rotl32(s[b] ^ s[c], 12_u32)
-                      s[a] = s[a] + s[b]
-                      s[d] = crypto_rotl32(s[d] ^ s[a], 8_u32)
-                      s[c] = s[c] + s[d]
-                      s[b] = crypto_rotl32(s[b] ^ s[c], 7_u32)
-                    end
-
-                    pub def chacha20_block(key: FixedArray[UInt8, 32], counter: UInt32, nonce: FixedArray[UInt8, 12]) -> FixedArray[UInt8, 64]
-                      init: FixedArray[UInt32, 16] = FixedArray.filled(0_u32)
-                      init[0]  = 0x61707865_u32
-                      init[1]  = 0x3320646e_u32
-                      init[2]  = 0x79622d32_u32
-                      init[3]  = 0x6b206574_u32
-                      init[4]  = crypto_le32_fixed32(key, 0)
-                      init[5]  = crypto_le32_fixed32(key, 4)
-                      init[6]  = crypto_le32_fixed32(key, 8)
-                      init[7]  = crypto_le32_fixed32(key, 12)
-                      init[8]  = crypto_le32_fixed32(key, 16)
-                      init[9]  = crypto_le32_fixed32(key, 20)
-                      init[10] = crypto_le32_fixed32(key, 24)
-                      init[11] = crypto_le32_fixed32(key, 28)
-                      init[12] = counter
-                      init[13] = crypto_le32_fixed12(nonce, 0)
-                      init[14] = crypto_le32_fixed12(nonce, 4)
-                      init[15] = crypto_le32_fixed12(nonce, 8)
-
-                      work = init
-                      r = 0
-                      while r < 10
-                        crypto_chacha_qr!(mut work, 0, 4, 8,  12)
-                        crypto_chacha_qr!(mut work, 1, 5, 9,  13)
-                        crypto_chacha_qr!(mut work, 2, 6, 10, 14)
-                        crypto_chacha_qr!(mut work, 3, 7, 11, 15)
-                        crypto_chacha_qr!(mut work, 0, 5, 10, 15)
-                        crypto_chacha_qr!(mut work, 1, 6, 11, 12)
-                        crypto_chacha_qr!(mut work, 2, 7, 8,  13)
-                        crypto_chacha_qr!(mut work, 3, 4, 9,  14)
-                        r += 1
-                      end
-
-                      out: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
-                      i = 0
-                      while i < 16
-                        w = work[i] + init[i]
-                        j = i * 4
-                        out[j]     = (w & 255_u32).to_u8
-                        out[j + 1] = ((w >> 8_u32) & 255_u32).to_u8
-                        out[j + 2] = ((w >> 16_u32) & 255_u32).to_u8
-                        out[j + 3] = ((w >> 24_u32) & 255_u32).to_u8
-                        i += 1
-                      end
-                      out
-                    end
-
-                    pub def chacha20_xor(key: FixedArray[UInt8, 32], counter: UInt32, nonce: FixedArray[UInt8, 12], data: Array[UInt8]) -> Array[UInt8]
-                      n = data.size.to_int
-                      out = Array[UInt8].with_capacity(n.to_u64)
-                      off = 0
-                      ctr = counter
-                      while off < n
-                        ks = chacha20_block(key, ctr, nonce)
-                        j = 0
-                        while j < 64 && off + j < n
-                          out.push!(data[off + j] ^ ks[j])
-                          j += 1
-                        end
-                        off += 64
-                        ctr = ctr + 1_u32
-                      end
-                      out
-                    end
-
-                    # ============================================================================
-                    # Poly1305 One-Time Authenticator (RFC 8439 Section 2.5 — 26-bit Donna Limbs)
-                    # ============================================================================
-
-                    pub def poly1305_mac(key: FixedArray[UInt8, 32], msg: Array[UInt8]) -> FixedArray[UInt8, 16]
-                      t0 = crypto_le32_fixed32(key, 0).to_u64
-                      t1 = crypto_le32_fixed32(key, 4).to_u64
-                      t2 = crypto_le32_fixed32(key, 8).to_u64
-                      t3 = crypto_le32_fixed32(key, 12).to_u64
-
-                      r0 = t0 & 0x03ffffff_u64
-                      r1 = ((t0 >> 26_u64) | (t1 << 6_u64)) & 0x03ffff03_u64
-                      r2 = ((t1 >> 20_u64) | (t2 << 12_u64)) & 0x03ffc0ff_u64
-                      r3 = ((t2 >> 14_u64) | (t3 << 18_u64)) & 0x03f03fff_u64
-                      r4 = (t3 >> 8_u64) & 0x000fffff_u64
-
-                      s1 = r1 * 5_u64
-                      s2 = r2 * 5_u64
-                      s3 = r3 * 5_u64
-                      s4 = r4 * 5_u64
-
-                      h0: UInt64 = 0_u64
-                      h1: UInt64 = 0_u64
-                      h2: UInt64 = 0_u64
-                      h3: UInt64 = 0_u64
-                      h4: UInt64 = 0_u64
-
-                      n = msg.size.to_int
-                      off = 0
-                      blk: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-
-                      while off < n
-                        rem = n - off
-                        hibit: UInt64 = 0_u64
-                        if rem >= 16
-                          i = 0
-                          while i < 16
-                            blk[i] = msg[off + i]
-                            i += 1
-                          end
-                          hibit = 1_u64 << 24_u64
-                          off += 16
-                        else
-                          i = 0
-                          while i < rem
-                            blk[i] = msg[off + i]
-                            i += 1
-                          end
-                          blk[rem] = 1_u8
-                          i = rem + 1
-                          while i < 16
-                            blk[i] = 0_u8
-                            i += 1
-                          end
-                          hibit = 0_u64
-                          off = n
-                        end
-
-                        m0 = crypto_le32_fixed16(blk, 0).to_u64
-                        m1 = crypto_le32_fixed16(blk, 4).to_u64
-                        m2 = crypto_le32_fixed16(blk, 8).to_u64
-                        m3 = crypto_le32_fixed16(blk, 12).to_u64
-
-                        h0 = h0 + (m0 & 0x03ffffff_u64)
-                        h1 = h1 + (((m0 >> 26_u64) | (m1 << 6_u64)) & 0x03ffffff_u64)
-                        h2 = h2 + (((m1 >> 20_u64) | (m2 << 12_u64)) & 0x03ffffff_u64)
-                        h3 = h3 + (((m2 >> 14_u64) | (m3 << 18_u64)) & 0x03ffffff_u64)
-                        h4 = h4 + ((m3 >> 8_u64) | hibit)
-
-                        d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
-                        d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
-                        d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
-                        d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
-                        d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
-
-                        c = d0 >> 26_u64
-                        h0 = d0 & 0x03ffffff_u64
-                        d1 = d1 + c
-
-                        c = d1 >> 26_u64
-                        h1 = d1 & 0x03ffffff_u64
-                        d2 = d2 + c
-
-                        c = d2 >> 26_u64
-                        h2 = d2 & 0x03ffffff_u64
-                        d3 = d3 + c
-
-                        c = d3 >> 26_u64
-                        h3 = d3 & 0x03ffffff_u64
-                        d4 = d4 + c
-
-                        c = d4 >> 26_u64
-                        h4 = d4 & 0x03ffffff_u64
-                        h0 = h0 + c * 5_u64
-
-                        c = h0 >> 26_u64
-                        h0 = h0 & 0x03ffffff_u64
-                        h1 = h1 + c
-                      end
-
-                      # Final full carry propagation
-                      c = h1 >> 26_u64
-                      h1 = h1 & 0x03ffffff_u64
-                      h2 = h2 + c
-
-                      c = h2 >> 26_u64
-                      h2 = h2 & 0x03ffffff_u64
-                      h3 = h3 + c
-
-                      c = h3 >> 26_u64
-                      h3 = h3 & 0x03ffffff_u64
-                      h4 = h4 + c
-
-                      c = h4 >> 26_u64
-                      h4 = h4 & 0x03ffffff_u64
-                      h0 = h0 + c * 5_u64
-
-                      c = h0 >> 26_u64
-                      h0 = h0 & 0x03ffffff_u64
-                      h1 = h1 + c
-
-                      # Compute h - p = h + 5 - 2^130
-                      g0 = h0 + 5_u64
-                      c = g0 >> 26_u64
-                      g0 = g0 & 0x03ffffff_u64
-
-                      g1 = h1 + c
-                      c = g1 >> 26_u64
-                      g1 = g1 & 0x03ffffff_u64
-
-                      g2 = h2 + c
-                      c = g2 >> 26_u64
-                      g2 = g2 & 0x03ffffff_u64
-
-                      g3 = h3 + c
-                      c = g3 >> 26_u64
-                      g3 = g3 & 0x03ffffff_u64
-
-                      g4 = h4 + c - (1_u64 << 26_u64)
-
-                      # Constant-time select h if g4 underflowed (bit 63 == 1), else g
-                      mask = (g4 >> 63_u64) - 1_u64
-                      inv_mask = mask ^ 0xFFFFFFFFFFFFFFFF_u64
-                      h0 = (h0 & inv_mask) | (g0 & mask)
-                      h1 = (h1 & inv_mask) | (g1 & mask)
-                      h2 = (h2 & inv_mask) | (g2 & mask)
-                      h3 = (h3 & inv_mask) | (g3 & mask)
-                      h4 = (h4 & inv_mask) | (g4 & mask)
-
-                      # Recombine limbs into 32-bit words and add s = key[16..32]
-                      f0 = ((h0) | (h1 << 26_u64)) & 0xFFFFFFFF_u64
-                      f1 = ((h1 >> 6_u64) | (h2 << 20_u64)) & 0xFFFFFFFF_u64
-                      f2 = ((h2 >> 12_u64) | (h3 << 14_u64)) & 0xFFFFFFFF_u64
-                      f3 = ((h3 >> 18_u64) | (h4 << 8_u64)) & 0xFFFFFFFF_u64
-
-                      f0 = f0 + crypto_le32_fixed32(key, 16).to_u64
-                      f1 = f1 + crypto_le32_fixed32(key, 20).to_u64 + (f0 >> 32_u64)
-                      f2 = f2 + crypto_le32_fixed32(key, 24).to_u64 + (f1 >> 32_u64)
-                      f3 = f3 + crypto_le32_fixed32(key, 28).to_u64 + (f2 >> 32_u64)
-
-                      tag: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-                      tag[0]  = (f0 & 255_u64).to_u8
-                      tag[1]  = ((f0 >> 8_u64) & 255_u64).to_u8
-                      tag[2]  = ((f0 >> 16_u64) & 255_u64).to_u8
-                      tag[3]  = ((f0 >> 24_u64) & 255_u64).to_u8
-
-                      tag[4]  = (f1 & 255_u64).to_u8
-                      tag[5]  = ((f1 >> 8_u64) & 255_u64).to_u8
-                      tag[6]  = ((f1 >> 16_u64) & 255_u64).to_u8
-                      tag[7]  = ((f1 >> 24_u64) & 255_u64).to_u8
-
-                      tag[8]  = (f2 & 255_u64).to_u8
-                      tag[9]  = ((f2 >> 8_u64) & 255_u64).to_u8
-                      tag[10] = ((f2 >> 16_u64) & 255_u64).to_u8
-                      tag[11] = ((f2 >> 24_u64) & 255_u64).to_u8
-
-                      tag[12] = (f3 & 255_u64).to_u8
-                      tag[13] = ((f3 >> 8_u64) & 255_u64).to_u8
-                      tag[14] = ((f3 >> 16_u64) & 255_u64).to_u8
-                      tag[15] = ((f3 >> 24_u64) & 255_u64).to_u8
-                      tag
-                    end
-
-                    # ============================================================================
-                    # ChaCha20-Poly1305 AEAD (RFC 8439 Section 2.8)
-                    # ============================================================================
-
-                    pub struct AeadCiphertext
-                      ciphertext: Array[UInt8]
-                      tag: FixedArray[UInt8, 16]
-                    end
-
-                    def crypto_push_le64!(mut buf: Array[UInt8], v: UInt64)
-                      buf.push!((v & 255_u64).to_u8)
-                      buf.push!(((v >> 8_u64) & 255_u64).to_u8)
-                      buf.push!(((v >> 16_u64) & 255_u64).to_u8)
-                      buf.push!(((v >> 24_u64) & 255_u64).to_u8)
-                      buf.push!(((v >> 32_u64) & 255_u64).to_u8)
-                      buf.push!(((v >> 40_u64) & 255_u64).to_u8)
-                      buf.push!(((v >> 48_u64) & 255_u64).to_u8)
-                      buf.push!(((v >> 56_u64) & 255_u64).to_u8)
-                    end
-
-                    def crypto_aead_compute_tag(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Array[UInt8], ciphertext: Array[UInt8]) -> FixedArray[UInt8, 16]
-                      otk_blk = chacha20_block(key, 0_u32, nonce)
-                      otk: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
-                      i = 0
-                      while i < 32
-                        otk[i] = otk_blk[i]
-                        i += 1
-                      end
-
-                      aad_len = aad.size.to_int
-                      ct_len = ciphertext.size.to_int
-                      aad_pad = crypto_pad16_len(aad_len.to_u64).to_int
-                      ct_pad = crypto_pad16_len(ct_len.to_u64).to_int
-                      total = aad_len + aad_pad + ct_len + ct_pad + 16
-
-                      mac_data = Array[UInt8].with_capacity(total.to_u64)
-                      i = 0
-                      while i < aad_len
-                        mac_data.push!(aad[i])
-                        i += 1
-                      end
-                      i = 0
-                      while i < aad_pad
-                        mac_data.push!(0_u8)
-                        i += 1
-                      end
-                      i = 0
-                      while i < ct_len
-                        mac_data.push!(ciphertext[i])
-                        i += 1
-                      end
-                      i = 0
-                      while i < ct_pad
-                        mac_data.push!(0_u8)
-                        i += 1
-                      end
-                      crypto_push_le64!(mut mac_data, aad_len.to_u64)
-                      crypto_push_le64!(mut mac_data, ct_len.to_u64)
-
-                      tag = poly1305_mac(otk, mac_data)
-                      crypto_zeroize_fixed32!(mut otk)
-                      tag
-                    end
-
-                    pub def chacha20_poly1305_encrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Array[UInt8], plaintext: Array[UInt8]) -> AeadCiphertext
-                      ct = chacha20_xor(key, 1_u32, nonce, plaintext)
-                      tag = crypto_aead_compute_tag(key, nonce, aad, ct)
-                      AeadCiphertext.new(ciphertext: ct, tag: tag)
-                    end
-
-                    pub def chacha20_poly1305_decrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Array[UInt8], ciphertext: Array[UInt8], tag: FixedArray[UInt8, 16]) -> Result[Array[UInt8], String]
-                      expected = crypto_aead_compute_tag(key, nonce, aad, ciphertext)
-                      if !crypto_ct_eq_fixed16?(tag, expected)
-                        return Err("chacha20-poly1305: authentication tag mismatch")
-                      end
-                      Ok(chacha20_xor(key, 1_u32, nonce, ciphertext))
-                    end
+pub def chacha20_xor(key: FixedArray[UInt8, 32], counter: UInt32, nonce: FixedArray[UInt8, 12], data: Bytes) -> Array[UInt8]
+  n = data.size.to_int
+  out = Array[UInt8].with_capacity(if n > 0 then n.to_u64 else 1_u64 end)
+  off = 0
+  ctr = counter
+  while off < n
+    ks = chacha20_block(key, ctr, nonce)
+    j = 0
+    while j < 64 && off + j < n
+      out.push!(data.byte_at(off + j) ^ ks[j])
+      j += 1
+    end
+    zeroize_fixed64!(mut ks)
+    off += 64
+    ctr = ctr + 1_u32
+  end
+  out
+end
+
+pub def poly1305_mac(key: FixedArray[UInt8, 32], msg: Bytes) -> FixedArray[UInt8, 16]
+  t0 = le32_fixed32(key, 0).to_u64
+  t1 = le32_fixed32(key, 4).to_u64
+  t2 = le32_fixed32(key, 8).to_u64
+  t3 = le32_fixed32(key, 12).to_u64
+
+  r0 = t0 & 0x03ffffff_u64
+  r1 = ((t0 >> 26_u64) | (t1 << 6_u64)) & 0x03ffff03_u64
+  r2 = ((t1 >> 20_u64) | (t2 << 12_u64)) & 0x03ffc0ff_u64
+  r3 = ((t2 >> 14_u64) | (t3 << 18_u64)) & 0x03f03fff_u64
+  r4 = (t3 >> 8_u64) & 0x000fffff_u64
+
+  s1 = r1 * 5_u64
+  s2 = r2 * 5_u64
+  s3 = r3 * 5_u64
+  s4 = r4 * 5_u64
+
+  h0: UInt64 = 0_u64
+  h1: UInt64 = 0_u64
+  h2: UInt64 = 0_u64
+  h3: UInt64 = 0_u64
+  h4: UInt64 = 0_u64
+
+  n = msg.size.to_int
+  off = 0
+  blk: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+
+  while off < n
+    rem = n - off
+    hibit: UInt64 = 0_u64
+    if rem >= 16
+      i = 0
+      while i < 16
+        blk[i] = msg.byte_at(off + i)
+        i += 1
+      end
+      hibit = 1_u64 << 24_u64
+      off += 16
+    else
+      i = 0
+      while i < rem
+        blk[i] = msg.byte_at(off + i)
+        i += 1
+      end
+      blk[rem] = 1_u8
+      i = rem + 1
+      while i < 16
+        blk[i] = 0_u8
+        i += 1
+      end
+      hibit = 0_u64
+      off = n
+    end
+
+    m0 = le32_fixed16(blk, 0).to_u64
+    m1 = le32_fixed16(blk, 4).to_u64
+    m2 = le32_fixed16(blk, 8).to_u64
+    m3 = le32_fixed16(blk, 12).to_u64
+
+    h0 = h0 + (m0 & 0x03ffffff_u64)
+    h1 = h1 + (((m0 >> 26_u64) | (m1 << 6_u64)) & 0x03ffffff_u64)
+    h2 = h2 + (((m1 >> 20_u64) | (m2 << 12_u64)) & 0x03ffffff_u64)
+    h3 = h3 + (((m2 >> 14_u64) | (m3 << 18_u64)) & 0x03ffffff_u64)
+    h4 = h4 + ((m3 >> 8_u64) | hibit)
+
+    d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+    d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+    d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+    d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+    d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+
+    c = d0 >> 26_u64
+    h0 = d0 & 0x03ffffff_u64
+    d1 = d1 + c
+
+    c = d1 >> 26_u64
+    h1 = d1 & 0x03ffffff_u64
+    d2 = d2 + c
+
+    c = d2 >> 26_u64
+    h2 = d2 & 0x03ffffff_u64
+    d3 = d3 + c
+
+    c = d3 >> 26_u64
+    h3 = d3 & 0x03ffffff_u64
+    d4 = d4 + c
+
+    c = d4 >> 26_u64
+    h4 = d4 & 0x03ffffff_u64
+    h0 = h0 + c * 5_u64
+
+    c = h0 >> 26_u64
+    h0 = h0 & 0x03ffffff_u64
+    h1 = h1 + c
+  end
+
+  c = h1 >> 26_u64
+  h1 = h1 & 0x03ffffff_u64
+  h2 = h2 + c
+
+  c = h2 >> 26_u64
+  h2 = h2 & 0x03ffffff_u64
+  h3 = h3 + c
+
+  c = h3 >> 26_u64
+  h3 = h3 & 0x03ffffff_u64
+  h4 = h4 + c
+
+  c = h4 >> 26_u64
+  h4 = h4 & 0x03ffffff_u64
+  h0 = h0 + c * 5_u64
+
+  c = h0 >> 26_u64
+  h0 = h0 & 0x03ffffff_u64
+  h1 = h1 + c
+
+  g0 = h0 + 5_u64
+  c = g0 >> 26_u64
+  g0 = g0 & 0x03ffffff_u64
+
+  g1 = h1 + c
+  c = g1 >> 26_u64
+  g1 = g1 & 0x03ffffff_u64
+
+  g2 = h2 + c
+  c = g2 >> 26_u64
+  g2 = g2 & 0x03ffffff_u64
+
+  g3 = h3 + c
+  c = g3 >> 26_u64
+  g3 = g3 & 0x03ffffff_u64
+
+  g4 = h4 + c - (1_u64 << 26_u64)
+
+  mask = (g4 >> 63_u64) - 1_u64
+  inv_mask = mask ^ 0xFFFFFFFFFFFFFFFF_u64
+  h0 = (h0 & inv_mask) | (g0 & mask)
+  h1 = (h1 & inv_mask) | (g1 & mask)
+  h2 = (h2 & inv_mask) | (g2 & mask)
+  h3 = (h3 & inv_mask) | (g3 & mask)
+  h4 = (h4 & inv_mask) | (g4 & mask)
+
+  f0 = ((h0) | (h1 << 26_u64)) & 0xFFFFFFFF_u64
+  f1 = ((h1 >> 6_u64) | (h2 << 20_u64)) & 0xFFFFFFFF_u64
+  f2 = ((h2 >> 12_u64) | (h3 << 14_u64)) & 0xFFFFFFFF_u64
+  f3 = ((h3 >> 18_u64) | (h4 << 8_u64)) & 0xFFFFFFFF_u64
+
+  f0 = f0 + le32_fixed32(key, 16).to_u64
+  f1 = f1 + le32_fixed32(key, 20).to_u64 + (f0 >> 32_u64)
+  f2 = f2 + le32_fixed32(key, 24).to_u64 + (f1 >> 32_u64)
+  f3 = f3 + le32_fixed32(key, 28).to_u64 + (f2 >> 32_u64)
+
+  tag: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  tag[0]  = (f0 & 255_u64).to_u8
+  tag[1]  = ((f0 >> 8_u64) & 255_u64).to_u8
+  tag[2]  = ((f0 >> 16_u64) & 255_u64).to_u8
+  tag[3]  = ((f0 >> 24_u64) & 255_u64).to_u8
+  tag[4]  = (f1 & 255_u64).to_u8
+  tag[5]  = ((f1 >> 8_u64) & 255_u64).to_u8
+  tag[6]  = ((f1 >> 16_u64) & 255_u64).to_u8
+  tag[7]  = ((f1 >> 24_u64) & 255_u64).to_u8
+  tag[8]  = (f2 & 255_u64).to_u8
+  tag[9]  = ((f2 >> 8_u64) & 255_u64).to_u8
+  tag[10] = ((f2 >> 16_u64) & 255_u64).to_u8
+  tag[11] = ((f2 >> 24_u64) & 255_u64).to_u8
+  tag[12] = (f3 & 255_u64).to_u8
+  tag[13] = ((f3 >> 8_u64) & 255_u64).to_u8
+  tag[14] = ((f3 >> 16_u64) & 255_u64).to_u8
+  tag[15] = ((f3 >> 24_u64) & 255_u64).to_u8
+  tag
+end
+
+def push_le64!(mut buf: Array[UInt8], v: UInt64)
+  buf.push!((v & 255_u64).to_u8)
+  buf.push!(((v >> 8_u64) & 255_u64).to_u8)
+  buf.push!(((v >> 16_u64) & 255_u64).to_u8)
+  buf.push!(((v >> 24_u64) & 255_u64).to_u8)
+  buf.push!(((v >> 32_u64) & 255_u64).to_u8)
+  buf.push!(((v >> 40_u64) & 255_u64).to_u8)
+  buf.push!(((v >> 48_u64) & 255_u64).to_u8)
+  buf.push!(((v >> 56_u64) & 255_u64).to_u8)
+end
+
+def chacha_aead_tag(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Bytes, ciphertext: Bytes) -> FixedArray[UInt8, 16]
+  otk_blk = chacha20_block(key, 0_u32, nonce)
+  otk: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 32
+    otk[i] = otk_blk[i]
+    i += 1
+  end
+  zeroize_fixed64!(mut otk_blk)
+
+  aad_len = aad.size.to_int
+  ct_len = ciphertext.size.to_int
+  aad_pad = pad16_len(aad_len.to_u64).to_int
+  ct_pad = pad16_len(ct_len.to_u64).to_int
+  total = aad_len + aad_pad + ct_len + ct_pad + 16
+
+  mac_data = Array[UInt8].with_capacity(total.to_u64)
+  i = 0
+  while i < aad_len
+    mac_data.push!(aad.byte_at(i))
+    i += 1
+  end
+  i = 0
+  while i < aad_pad
+    mac_data.push!(0_u8)
+    i += 1
+  end
+  i = 0
+  while i < ct_len
+    mac_data.push!(ciphertext.byte_at(i))
+    i += 1
+  end
+  i = 0
+  while i < ct_pad
+    mac_data.push!(0_u8)
+    i += 1
+  end
+  push_le64!(mut mac_data, aad_len.to_u64)
+  push_le64!(mut mac_data, ct_len.to_u64)
+
+  tag = poly1305_mac(otk, mac_data.as_bytes)
+  zeroize_fixed32!(mut otk)
+  tag
+end
+
+pub def chacha20_poly1305_encrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Bytes, plaintext: Bytes) -> AeadCiphertext
+  ct = chacha20_xor(key, 1_u32, nonce, plaintext)
+  tag = chacha_aead_tag(key, nonce, aad, ct.as_bytes)
+  AeadCiphertext.new(ciphertext: ct, tag: tag)
+end
+
+pub def chacha20_poly1305_decrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Bytes, ciphertext: Bytes, tag: FixedArray[UInt8, 16]) -> Result[Array[UInt8], CryptoError]
+  expected = chacha_aead_tag(key, nonce, aad, ciphertext)
+  if !ct_eq_fixed16?(tag, expected)
+    return Err(CryptoError.of("chacha20-poly1305: authentication tag mismatch"))
+  end
+  Ok(chacha20_xor(key, 1_u32, nonce, ciphertext))
+end
+
+# ============================================================================
+# AES-256-GCM (FIPS 197 + NIST SP 800-38D, Constant-Time Algebraic S-Box & GHASH)
+# ============================================================================
+
+def aes_xtime(b: UInt8) -> UInt8
+  hi = (b >> 7_u8) & 1_u8
+  (b << 1_u8) ^ (hi * 0x1b_u8)
+end
+
+def aes_gf256_mul(a: UInt8, b: UInt8) -> UInt8
+  p: UInt8 = 0_u8
+  aa = a
+  bb = b
+  i = 0
+  while i < 8
+    mask = 0_u8 - (bb & 1_u8)
+    p = p ^ (aa & mask)
+    hi = (aa >> 7_u8) & 1_u8
+    aa = (aa << 1_u8) ^ (hi * 0x1b_u8)
+    bb = bb >> 1_u8
+    i += 1
+  end
+  p
+end
+
+# Constant-time algebraic AES S-box (zero secret-indexed table lookups)
+def aes_sbox(x: UInt8) -> UInt8
+  x2 = aes_gf256_mul(x, x)
+  x3 = aes_gf256_mul(x2, x)
+  x6 = aes_gf256_mul(x3, x3)
+  x12 = aes_gf256_mul(x6, x6)
+  x15 = aes_gf256_mul(x12, x3)
+  x30 = aes_gf256_mul(x15, x15)
+  x60 = aes_gf256_mul(x30, x30)
+  x120 = aes_gf256_mul(x60, x60)
+  x240 = aes_gf256_mul(x120, x120)
+  x252 = aes_gf256_mul(x240, x12)
+  inv = aes_gf256_mul(x252, x2)
+
+  u = inv.to_u32
+  r1 = ((u << 1_u32) | (u >> 7_u32)) & 255_u32
+  r2 = ((u << 2_u32) | (u >> 6_u32)) & 255_u32
+  r3 = ((u << 3_u32) | (u >> 5_u32)) & 255_u32
+  r4 = ((u << 4_u32) | (u >> 4_u32)) & 255_u32
+  ((u ^ r1 ^ r2 ^ r3 ^ r4 ^ 0x63_u32) & 255_u32).to_u8
+end
+
+def aes_sub_word(w: UInt32) -> UInt32
+  b0 = aes_sbox(((w >> 24_u32) & 255_u32).to_u8).to_u32
+  b1 = aes_sbox(((w >> 16_u32) & 255_u32).to_u8).to_u32
+  b2 = aes_sbox(((w >> 8_u32) & 255_u32).to_u8).to_u32
+  b3 = aes_sbox((w & 255_u32).to_u8).to_u32
+  (b0 << 24_u32) | (b1 << 16_u32) | (b2 << 8_u32) | b3
+end
+
+def aes256_key_schedule(key: FixedArray[UInt8, 32]) -> FixedArray[UInt32, 60]
+  w: FixedArray[UInt32, 60] = FixedArray.filled(0_u32)
+  i = 0
+  while i < 8
+    w[i] = be32_fixed32(key, i * 4)
+    i += 1
+  end
+  rcon: UInt8 = 1_u8
+  i = 8
+  while i < 60
+    temp = w[i - 1]
+    if (i % 8) == 0
+      temp = aes_sub_word(rotl32(temp, 8_u32)) ^ (rcon.to_u32 << 24_u32)
+      rcon = aes_xtime(rcon)
+    elsif (i % 8) == 4
+      temp = aes_sub_word(temp)
+    end
+    w[i] = w[i - 8] ^ temp
+    i += 1
+  end
+  w
+end
+
+def aes_add_round_key!(mut s: FixedArray[UInt8, 16], rk: FixedArray[UInt32, 60], round: Int64)
+  c = 0
+  while c < 4
+    w = rk[round * 4 + c]
+    off = c * 4
+    s[off]     = s[off] ^ ((w >> 24_u32) & 255_u32).to_u8
+    s[off + 1] = s[off + 1] ^ ((w >> 16_u32) & 255_u32).to_u8
+    s[off + 2] = s[off + 2] ^ ((w >> 8_u32) & 255_u32).to_u8
+    s[off + 3] = s[off + 3] ^ (w & 255_u32).to_u8
+    c += 1
+  end
+end
+
+def aes256_encrypt_block(rk: FixedArray[UInt32, 60], inp: FixedArray[UInt8, 16]) -> FixedArray[UInt8, 16]
+  s = inp
+  aes_add_round_key!(mut s, rk, 0)
+
+  round = 1
+  while round <= 14
+    # SubBytes
+    i = 0
+    while i < 16
+      s[i] = aes_sbox(s[i])
+      i += 1
+    end
+
+    # ShiftRows
+    t1 = s[1]
+    s[1] = s[5]
+    s[5] = s[9]
+    s[9] = s[13]
+    s[13] = t1
+
+    t2 = s[2]
+    t6 = s[6]
+    s[2] = s[10]
+    s[6] = s[14]
+    s[10] = t2
+    s[14] = t6
+
+    t15 = s[15]
+    s[15] = s[11]
+    s[11] = s[7]
+    s[7] = s[3]
+    s[3] = t15
+
+    # MixColumns (rounds 1..13)
+    if round < 14
+      c = 0
+      while c < 4
+        base = c * 4
+        a0 = s[base]
+        a1 = s[base + 1]
+        a2 = s[base + 2]
+        a3 = s[base + 3]
+        t = a0 ^ a1 ^ a2 ^ a3
+        s[base]     = a0 ^ t ^ aes_xtime(a0 ^ a1)
+        s[base + 1] = a1 ^ t ^ aes_xtime(a1 ^ a2)
+        s[base + 2] = a2 ^ t ^ aes_xtime(a2 ^ a3)
+        s[base + 3] = a3 ^ t ^ aes_xtime(a3 ^ a0)
+        c += 1
+      end
+    end
+
+    aes_add_round_key!(mut s, rk, round)
+    round += 1
+  end
+  s
+end
+
+struct GcmState
+  hi: UInt64
+  lo: UInt64
+end
+
+# Constant-time GF(2^128) multiplication (NIST SP 800-38D Algorithm 1)
+def ghash_mul(x: GcmState, y: GcmState) -> GcmState
+  z_hi: UInt64 = 0_u64
+  z_lo: UInt64 = 0_u64
+  v_hi = y.hi
+  v_lo = y.lo
+
+  i = 0
+  while i < 128
+    bit = if i < 64
+      (x.hi >> (63 - i).to_u64) & 1_u64
+    else
+      (x.lo >> (127 - i).to_u64) & 1_u64
+    end
+    mask = 0_u64 - bit
+    z_hi = z_hi ^ (v_hi & mask)
+    z_lo = z_lo ^ (v_lo & mask)
+
+    rmask = 0_u64 - (v_lo & 1_u64)
+    v_lo = (v_lo >> 1_u64) | (v_hi << 63_u64)
+    v_hi = (v_hi >> 1_u64) ^ (0xe100000000000000_u64 & rmask)
+    i += 1
+  end
+  GcmState.new(hi: z_hi, lo: z_lo)
+end
+
+def ghash_update_bytes!(mut y: GcmState, h: GcmState, data: Bytes)
+  n = data.size.to_int
+  off = 0
+  blk: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  while off < n
+    rem = n - off
+    chunk = if rem >= 16 then 16 else rem end
+    i = 0
+    while i < chunk
+      blk[i] = data.byte_at(off + i)
+      i += 1
+    end
+    while i < 16
+      blk[i] = 0_u8
+      i += 1
+    end
+    y.hi = y.hi ^ be64_fixed16(blk, 0)
+    y.lo = y.lo ^ be64_fixed16(blk, 8)
+    y = ghash_mul(y, h)
+    off += chunk
+  end
+end
+
+def gcm_inc32!(mut ctr: FixedArray[UInt8, 16])
+  w = (ctr[12].to_u32 << 24_u32) | (ctr[13].to_u32 << 16_u32) | (ctr[14].to_u32 << 8_u32) | ctr[15].to_u32
+  w = w + 1_u32
+  ctr[12] = ((w >> 24_u32) & 255_u32).to_u8
+  ctr[13] = ((w >> 16_u32) & 255_u32).to_u8
+  ctr[14] = ((w >> 8_u32) & 255_u32).to_u8
+  ctr[15] = (w & 255_u32).to_u8
+end
+
+def gcm_gctr(rk: FixedArray[UInt32, 60], icb: FixedArray[UInt8, 16], data: Bytes) -> Array[UInt8]
+  n = data.size.to_int
+  out = Array[UInt8].with_capacity(if n > 0 then n.to_u64 else 1_u64 end)
+  return out if n == 0
+  cb = icb
+  off = 0
+  while off < n
+    ks = aes256_encrypt_block(rk, cb)
+    j = 0
+    while j < 16 && off + j < n
+      out.push!(data.byte_at(off + j) ^ ks[j])
+      j += 1
+    end
+    zeroize_fixed16!(mut ks)
+    gcm_inc32!(mut cb)
+    off += 16
+  end
+  out
+end
+
+def gcm_compute_tag(rk: FixedArray[UInt32, 60], j0: FixedArray[UInt8, 16], aad: Bytes, ciphertext: Bytes) -> FixedArray[UInt8, 16]
+  zeros: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  h_blk = aes256_encrypt_block(rk, zeros)
+  h = GcmState.new(hi: be64_fixed16(h_blk, 0), lo: be64_fixed16(h_blk, 8))
+  zeroize_fixed16!(mut h_blk)
+
+  s = GcmState.new(hi: 0_u64, lo: 0_u64)
+  ghash_update_bytes!(mut s, h, aad)
+  ghash_update_bytes!(mut s, h, ciphertext)
+
+  # Final length block: 64-bit big-endian bit lengths of AAD and ciphertext
+  s.hi = s.hi ^ (aad.size * 8_u64)
+  s.lo = s.lo ^ (ciphertext.size * 8_u64)
+  s = ghash_mul(s, h)
+
+  mask = aes256_encrypt_block(rk, j0)
+  tag: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 8
+    shift = ((7 - i) * 8).to_u64
+    tag[i]     = (((s.hi >> shift) & 255_u64).to_u8) ^ mask[i]
+    tag[i + 8] = (((s.lo >> shift) & 255_u64).to_u8) ^ mask[i + 8]
+    i += 1
+  end
+  zeroize_fixed16!(mut mask)
+  tag
+end
+
+def gcm_make_j0(nonce: FixedArray[UInt8, 12]) -> FixedArray[UInt8, 16]
+  j0: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 12
+    j0[i] = nonce[i]
+    i += 1
+  end
+  j0[15] = 1_u8
+  j0
+end
+
+pub def aes256_gcm_encrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Bytes, plaintext: Bytes) -> AeadCiphertext
+  rk = aes256_key_schedule(key)
+  j0 = gcm_make_j0(nonce)
+  icb = j0
+  gcm_inc32!(mut icb)
+  ct = gcm_gctr(rk, icb, plaintext)
+  tag = gcm_compute_tag(rk, j0, aad, ct.as_bytes)
+  zeroize_u32_60!(mut rk)
+  AeadCiphertext.new(ciphertext: ct, tag: tag)
+end
+
+pub def aes256_gcm_decrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Bytes, ciphertext: Bytes, tag: FixedArray[UInt8, 16]) -> Result[Array[UInt8], CryptoError]
+  rk = aes256_key_schedule(key)
+  j0 = gcm_make_j0(nonce)
+  expected = gcm_compute_tag(rk, j0, aad, ciphertext)
+  if !ct_eq_fixed16?(tag, expected)
+    zeroize_u32_60!(mut rk)
+    return Err(CryptoError.of("aes256-gcm: authentication tag mismatch"))
+  end
+  icb = j0
+  gcm_inc32!(mut icb)
+  pt = gcm_gctr(rk, icb, ciphertext)
+  zeroize_u32_60!(mut rk)
+  Ok(pt)
+end
+
+# ============================================================================
+# GF(2^255 - 19) Field Arithmetic (16 x 16-bit Signed Limbs, Constant-Time)
+# ============================================================================
+
+struct Fe25519
+  v: FixedArray[Int64, 16]
+end
+
+def fe_zero -> Fe25519
+  Fe25519.new(v: FixedArray.filled(0))
+end
+
+def fe_one -> Fe25519
+  o = fe_zero()
+  o.v[0] = 1
+  o
+end
+
+def fe_car!(mut o: Fe25519)
+  i = 0
+  while i < 16
+    o.v[i] = o.v[i] + 65536
+    c = o.v[i] >> 16
+    if i < 15
+      o.v[i + 1] = o.v[i + 1] + c - 1
+    else
+      o.v[0] = o.v[0] + 38 * (c - 1)
+    end
+    o.v[i] = o.v[i] - (c << 16)
+    i += 1
+  end
+end
+
+def fe_sel!(mut p: Fe25519, mut q: Fe25519, b: Int64)
+  c = 0 - (b & 1)
+  i = 0
+  while i < 16
+    t = c & (p.v[i] ^ q.v[i])
+    p.v[i] = p.v[i] ^ t
+    q.v[i] = q.v[i] ^ t
+    i += 1
+  end
+end
+
+def fe_add(a: Fe25519, b: Fe25519) -> Fe25519
+  o = fe_zero()
+  i = 0
+  while i < 16
+    o.v[i] = a.v[i] + b.v[i]
+    i += 1
+  end
+  o
+end
+
+def fe_sub(a: Fe25519, b: Fe25519) -> Fe25519
+  o = fe_zero()
+  i = 0
+  while i < 16
+    o.v[i] = a.v[i] - b.v[i]
+    i += 1
+  end
+  o
+end
+
+def fe_mul(a: Fe25519, b: Fe25519) -> Fe25519
+  t: FixedArray[Int64, 31] = FixedArray.filled(0)
+  i = 0
+  while i < 16
+    ai = a.v[i]
+    j = 0
+    while j < 16
+      t[i + j] = t[i + j] + ai * b.v[j]
+      j += 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < 15
+    t[i] = t[i] + 38 * t[i + 16]
+    i += 1
+  end
+  o = fe_zero()
+  i = 0
+  while i < 16
+    o.v[i] = t[i]
+    i += 1
+  end
+  fe_car!(mut o)
+  fe_car!(mut o)
+  o
+end
+
+def fe_sq(a: Fe25519) -> Fe25519
+  fe_mul(a, a)
+end
+
+def fe_inv(i: Fe25519) -> Fe25519
+  c = i
+  a = 253
+  while a >= 0
+    c = fe_sq(c)
+    if a != 2 && a != 4
+      c = fe_mul(c, i)
+    end
+    a -= 1
+  end
+  c
+end
+
+def fe_pow2523(i: Fe25519) -> Fe25519
+  c = i
+  a = 250
+  while a >= 0
+    c = fe_sq(c)
+    if a != 1
+      c = fe_mul(c, i)
+    end
+    a -= 1
+  end
+  c
+end
+
+def fe_unpack(inp: FixedArray[UInt8, 32]) -> Fe25519
+  o = fe_zero()
+  i = 0
+  while i < 16
+    o.v[i] = inp[2 * i].to_i64 + (inp[2 * i + 1].to_i64 << 8)
+    i += 1
+  end
+  o.v[15] = o.v[15] & 0x7fff
+  o
+end
+
+def fe_pack(n: Fe25519) -> FixedArray[UInt8, 32]
+  t = n
+  fe_car!(mut t)
+  fe_car!(mut t)
+  fe_car!(mut t)
+
+  m = fe_zero()
+  j = 0
+  while j < 2
+    m.v[0] = t.v[0] - 0xffed
+    i = 1
+    while i < 15
+      m.v[i] = t.v[i] - 0xffff - ((m.v[i - 1] >> 16) & 1)
+      m.v[i - 1] = m.v[i - 1] & 0xffff
+      i += 1
+    end
+    m.v[15] = t.v[15] - 0x7fff - ((m.v[14] >> 16) & 1)
+    b = (m.v[15] >> 16) & 1
+    m.v[14] = m.v[14] & 0xffff
+    fe_sel!(mut t, mut m, 1 - b)
+    j += 1
+  end
+
+  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 16
+    out[2 * i]     = (t.v[i] & 255).to_u8
+    out[2 * i + 1] = ((t.v[i] >> 8) & 255).to_u8
+    i += 1
+  end
+  out
+end
+
+def fe_parity(a: Fe25519) -> UInt8
+  d = fe_pack(a)
+  d[0] & 1_u8
+end
+
+def fe_neq?(a: Fe25519, b: Fe25519) -> Bool
+  pa = fe_pack(a)
+  pb = fe_pack(b)
+  !ct_eq_fixed32?(pa, pb)
+end
+
+# ============================================================================
+# X25519 Diffie-Hellman Key Agreement (RFC 7748)
+# ============================================================================
+
+pub def x25519(scalar: FixedArray[UInt8, 32], u_coord: FixedArray[UInt8, 32]) -> FixedArray[UInt8, 32]
+  z = scalar
+  z[0] = z[0] & 248_u8
+  z[31] = (z[31] & 127_u8) | 64_u8
+
+  x = fe_unpack(u_coord)
+  a = fe_one()
+  b = x
+  c = fe_zero()
+  d = fe_one()
+
+  a24 = fe_zero()
+  a24.v[0] = 0xdb41
+  a24.v[1] = 1
+
+  i = 254
+  while i >= 0
+    r = ((z[i >> 3] >> (i & 7).to_u8) & 1_u8).to_i64
+    fe_sel!(mut a, mut b, r)
+    fe_sel!(mut c, mut d, r)
+
+    e = fe_add(a, c)
+    a = fe_sub(a, c)
+    c = fe_add(b, d)
+    b = fe_sub(b, d)
+    dd = fe_sq(e)
+    f = fe_sq(a)
+    a = fe_mul(c, a)
+    c = fe_mul(b, e)
+    e = fe_add(a, c)
+    a = fe_sub(a, c)
+    b = fe_sq(a)
+    c = fe_sub(dd, f)
+    a = fe_mul(c, a24)
+    a = fe_add(a, dd)
+    c = fe_mul(c, a)
+    a = fe_mul(dd, f)
+    d = fe_mul(b, x)
+    b = fe_sq(e)
+
+    fe_sel!(mut a, mut b, r)
+    fe_sel!(mut c, mut d, r)
+    i -= 1
+  end
+
+  zeroize_fixed32!(mut z)
+  fe_pack(fe_mul(a, fe_inv(c)))
+end
+
+pub def x25519_public_key(secret: FixedArray[UInt8, 32]) -> FixedArray[UInt8, 32]
+  base: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  base[0] = 9_u8
+  x25519(secret, base)
+end
+
+# ============================================================================
+# Ed25519 Digital Signatures (RFC 8032)
+# ============================================================================
+
+struct EdPoint
+  x: Fe25519
+  y: Fe25519
+  z: Fe25519
+  t: Fe25519
+end
+
+def ed_const_d -> Fe25519
+  o = fe_zero()
+  o.v[0]  = 0x78a3
+  o.v[1]  = 0x1359
+  o.v[2]  = 0x4dca
+  o.v[3]  = 0x75eb
+  o.v[4]  = 0xd8ab
+  o.v[5]  = 0x4141
+  o.v[6]  = 0x0a4d
+  o.v[7]  = 0x0070
+  o.v[8]  = 0xe898
+  o.v[9]  = 0x7779
+  o.v[10] = 0x4079
+  o.v[11] = 0x8cc7
+  o.v[12] = 0xfe73
+  o.v[13] = 0x2b6f
+  o.v[14] = 0x6cee
+  o.v[15] = 0x5203
+  o
+end
+
+def ed_const_d2 -> Fe25519
+  o = fe_zero()
+  o.v[0]  = 0xf159
+  o.v[1]  = 0x26b2
+  o.v[2]  = 0x9b94
+  o.v[3]  = 0xebd6
+  o.v[4]  = 0xb156
+  o.v[5]  = 0x8283
+  o.v[6]  = 0x149a
+  o.v[7]  = 0x00e0
+  o.v[8]  = 0xd130
+  o.v[9]  = 0xeef3
+  o.v[10] = 0x80f2
+  o.v[11] = 0x198e
+  o.v[12] = 0xfce7
+  o.v[13] = 0x56df
+  o.v[14] = 0xd9dc
+  o.v[15] = 0x2406
+  o
+end
+
+def ed_const_sqrtm1 -> Fe25519
+  o = fe_zero()
+  o.v[0]  = 0xa0b0
+  o.v[1]  = 0x4a0e
+  o.v[2]  = 0x1b27
+  o.v[3]  = 0xc4ee
+  o.v[4]  = 0xe478
+  o.v[5]  = 0xad2f
+  o.v[6]  = 0x1806
+  o.v[7]  = 0x2f43
+  o.v[8]  = 0xd7a7
+  o.v[9]  = 0x3dfb
+  o.v[10] = 0x0099
+  o.v[11] = 0x2b4d
+  o.v[12] = 0xdf0b
+  o.v[13] = 0x4fc1
+  o.v[14] = 0x2480
+  o.v[15] = 0x2b83
+  o
+end
+
+def ed_basepoint -> EdPoint
+  bx = fe_zero()
+  bx.v[0]  = 0xd51a
+  bx.v[1]  = 0x8f25
+  bx.v[2]  = 0x2d60
+  bx.v[3]  = 0xc956
+  bx.v[4]  = 0xa7b2
+  bx.v[5]  = 0x9525
+  bx.v[6]  = 0xc760
+  bx.v[7]  = 0x692c
+  bx.v[8]  = 0xdc5c
+  bx.v[9]  = 0xfdd6
+  bx.v[10] = 0xe231
+  bx.v[11] = 0xc0a4
+  bx.v[12] = 0x53fe
+  bx.v[13] = 0xcd6e
+  bx.v[14] = 0x36d3
+  bx.v[15] = 0x2169
+
+  by = fe_zero()
+  by.v[0] = 0x6658
+  i = 1
+  while i < 16
+    by.v[i] = 0x6666
+    i += 1
+  end
+
+  EdPoint.new(x: bx, y: by, z: fe_one(), t: fe_mul(bx, by))
+end
+
+def ed_neutral -> EdPoint
+  EdPoint.new(x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero())
+end
+
+def ed_cswap!(mut p: EdPoint, mut q: EdPoint, b: Int64)
+  fe_sel!(mut p.x, mut q.x, b)
+  fe_sel!(mut p.y, mut q.y, b)
+  fe_sel!(mut p.z, mut q.z, b)
+  fe_sel!(mut p.t, mut q.t, b)
+end
+
+# Complete unified addition in extended twisted Edwards coordinates
+def ed_add(p: EdPoint, q: EdPoint) -> EdPoint
+  d2 = ed_const_d2()
+  a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x))
+  b = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x))
+  c = fe_mul(fe_mul(p.t, d2), q.t)
+  zz = fe_mul(p.z, q.z)
+  d = fe_add(zz, zz)
+  e = fe_sub(b, a)
+  f = fe_sub(d, c)
+  g = fe_add(d, c)
+  h = fe_add(b, a)
+  EdPoint.new(x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h))
+end
+
+def ed_scalarmult(q: EdPoint, s: FixedArray[UInt8, 32]) -> EdPoint
+  p = ed_neutral()
+  qq = q
+  i = 255
+  while i >= 0
+    b = ((s[i >> 3] >> (i & 7).to_u8) & 1_u8).to_i64
+    ed_cswap!(mut p, mut qq, b)
+    qq = ed_add(qq, p)
+    p = ed_add(p, p)
+    ed_cswap!(mut p, mut qq, b)
+    i -= 1
+  end
+  p
+end
+
+def ed_pack(p: EdPoint) -> FixedArray[UInt8, 32]
+  zi = fe_inv(p.z)
+  tx = fe_mul(p.x, zi)
+  ty = fe_mul(p.y, zi)
+  r = fe_pack(ty)
+  r[31] = r[31] ^ (fe_parity(tx) << 7_u8)
+  r
+end
+
+struct EdUnpackResult
+  ok: Bool
+  point: EdPoint
+end
+
+# Unpacks 32-byte Ed25519 point and returns -A (negated X & T) for verification equation S*B + k*(-A) == R
+def ed_unpack_neg(pk: FixedArray[UInt8, 32]) -> EdUnpackResult
+  y = fe_unpack(pk)
+  # Check y < p (RFC 8032 canonical encoding check)
+  y_canon = fe_pack(y)
+  y_in = pk
+  y_in[31] = y_in[31] & 0x7f_u8
+  if !ct_eq_fixed32?(y_canon, y_in)
+    return EdUnpackResult.new(ok: false, point: ed_neutral())
+  end
+
+  d = ed_const_d()
+  y2 = fe_sq(y)
+  num = fe_sub(y2, fe_one())
+  den = fe_add(fe_mul(y2, d), fe_one())
+  den2 = fe_sq(den)
+  den3 = fe_mul(den2, den)
+  den7 = fe_mul(fe_sq(den3), den)
+
+  x = fe_mul(fe_mul(num, den3), fe_pow2523(fe_mul(num, den7)))
+  chk = fe_mul(den, fe_sq(x))
+  if fe_neq?(chk, num)
+    if fe_neq?(chk, fe_sub(fe_zero(), num))
+      return EdUnpackResult.new(ok: false, point: ed_neutral())
+    end
+    x = fe_mul(x, ed_const_sqrtm1())
+  end
+
+  sign_bit = (pk[31] >> 7_u8) & 1_u8
+  if !fe_neq?(x, fe_zero()) && sign_bit == 1_u8
+    return EdUnpackResult.new(ok: false, point: ed_neutral())
+  end
+  if fe_parity(x) != sign_bit
+    x = fe_sub(fe_zero(), x)
+  end
+
+  # Negate X to yield -A = (-X, Y, 1, -X*Y)
+  neg_x = fe_sub(fe_zero(), x)
+  EdUnpackResult.new(ok: true, point: EdPoint.new(x: neg_x, y: y, z: fe_one(), t: fe_mul(neg_x, y)))
+end
+
+def ed_l_byte(i: Int64) -> Int64
+  if i == 0 then 0xed
+  elsif i == 1 then 0xd3
+  elsif i == 2 then 0xf5
+  elsif i == 3 then 0x5c
+  elsif i == 4 then 0x1a
+  elsif i == 5 then 0x63
+  elsif i == 6 then 0x12
+  elsif i == 7 then 0x58
+  elsif i == 8 then 0xd6
+  elsif i == 9 then 0x9c
+  elsif i == 10 then 0xf7
+  elsif i == 11 then 0xa2
+  elsif i == 12 then 0xde
+  elsif i == 13 then 0xf9
+  elsif i == 14 then 0xde
+  elsif i == 15 then 0x14
+  elsif i == 31 then 0x10
+  else 0
+  end
+end
+
+def ed_mod_l(mut x: FixedArray[Int64, 64]) -> FixedArray[UInt8, 32]
+  i = 63
+  while i >= 32
+    carry: Int64 = 0
+    j = i - 32
+    k = i - 12
+    while j < k
+      x[j] = x[j] + carry - 16 * x[i] * ed_l_byte(j - (i - 32))
+      carry = (x[j] + 128) >> 8
+      x[j] = x[j] - (carry << 8)
+      j += 1
+    end
+    x[j] = x[j] + carry
+    x[i] = 0
+    i -= 1
+  end
+
+  carry: Int64 = 0
+  j = 0
+  while j < 32
+    x[j] = x[j] + carry - (x[31] >> 4) * ed_l_byte(j)
+    carry = x[j] >> 8
+    x[j] = x[j] & 255
+    j += 1
+  end
+  j = 0
+  while j < 32
+    x[j] = x[j] - carry * ed_l_byte(j)
+    j += 1
+  end
+
+  r: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 32
+    if i < 31
+      x[i + 1] = x[i + 1] + (x[i] >> 8)
+    end
+    r[i] = (x[i] & 255).to_u8
+    i += 1
+  end
+  r
+end
+
+def ed_reduce64(h: FixedArray[UInt8, 64]) -> FixedArray[UInt8, 32]
+  x: FixedArray[Int64, 64] = FixedArray.filled(0)
+  i = 0
+  while i < 64
+    x[i] = h[i].to_i64
+    i += 1
+  end
+  ed_mod_l(mut x)
+end
+
+def ed_scalar_lt_l?(s: FixedArray[UInt8, 32]) -> Bool
+  i = 31
+  while i >= 0
+    sb = s[i].to_i64
+    lb = ed_l_byte(i)
+    return true if sb < lb
+    return false if sb > lb
+    i -= 1
+  end
+  false
+end
+
+pub def ed25519_public_key(seed: FixedArray[UInt8, 32]) -> FixedArray[UInt8, 32]
+  sb = trusted(reason: "borrowing 32-byte Ed25519 seed as Bytes slice for SHA-512") do
+    Ffi.bytes_from_ptr(seed.as_ptr, 32)
+  end
+  h = sha512(sb)
+  a: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 32
+    a[i] = h[i]
+    i += 1
+  end
+  a[0] = a[0] & 248_u8
+  a[31] = (a[31] & 127_u8) | 64_u8
+
+  pk = ed_pack(ed_scalarmult(ed_basepoint(), a))
+  zeroize_fixed64!(mut h)
+  zeroize_fixed32!(mut a)
+  pk
+end
+
+pub def ed25519_sign(seed: FixedArray[UInt8, 32], msg: Bytes) -> FixedArray[UInt8, 64]
+  sb = trusted(reason: "borrowing 32-byte Ed25519 seed as Bytes slice for SHA-512") do
+    Ffi.bytes_from_ptr(seed.as_ptr, 32)
+  end
+  h = sha512(sb)
+  a: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 32
+    a[i] = h[i]
+    i += 1
+  end
+  a[0] = a[0] & 248_u8
+  a[31] = (a[31] & 127_u8) | 64_u8
+
+  bp = ed_basepoint()
+  pk = ed_pack(ed_scalarmult(bp, a))
+
+  # r = SHA-512(prefix || msg) mod L
+  rh = Sha512Hasher.new
+  i = 32
+  while i < 64
+    rh.update_byte!(h[i])
+    i += 1
+  end
+  rh.update!(msg)
+  r_digest = rh.finalize
+  r_scalar = ed_reduce64(r_digest)
+  r_bytes = ed_pack(ed_scalarmult(bp, r_scalar))
+
+  # k = SHA-512(R || A || msg) mod L
+  kh = Sha512Hasher.new
+  i = 0
+  while i < 32
+    kh.update_byte!(r_bytes[i])
+    i += 1
+  end
+  i = 0
+  while i < 32
+    kh.update_byte!(pk[i])
+    i += 1
+  end
+  kh.update!(msg)
+  k_digest = kh.finalize
+  k_scalar = ed_reduce64(k_digest)
+
+  # S = (r + k * a) mod L
+  x: FixedArray[Int64, 64] = FixedArray.filled(0)
+  i = 0
+  while i < 32
+    x[i] = r_scalar[i].to_i64
+    i += 1
+  end
+  i = 0
+  while i < 32
+    ki = k_scalar[i].to_i64
+    j = 0
+    while j < 32
+      x[i + j] = x[i + j] + ki * a[j].to_i64
+      j += 1
+    end
+    i += 1
+  end
+  s_bytes = ed_mod_l(mut x)
+
+  sig: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 32
+    sig[i] = r_bytes[i]
+    sig[i + 32] = s_bytes[i]
+    i += 1
+  end
+
+  zeroize_fixed64!(mut h)
+  zeroize_fixed32!(mut a)
+  zeroize_fixed64!(mut r_digest)
+  zeroize_fixed32!(mut r_scalar)
+  sig
+end
+
+pub def ed25519_verify(pub_key: FixedArray[UInt8, 32], msg: Bytes, sig: FixedArray[UInt8, 64]) -> Bool
+  r_sig: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  s_sig: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 32
+    r_sig[i] = sig[i]
+    s_sig[i] = sig[i + 32]
+    i += 1
+  end
+
+  # RFC 8032 Section 5.1.7: S must be strictly less than L (non-malleable)
+  return false if !ed_scalar_lt_l?(s_sig)
+
+  unpacked = ed_unpack_neg(pub_key)
+  return false if !unpacked.ok
+
+  # k = SHA-512(R || A || msg) mod L
+  kh = Sha512Hasher.new
+  i = 0
+  while i < 32
+    kh.update_byte!(r_sig[i])
+    i += 1
+  end
+  i = 0
+  while i < 32
+    kh.update_byte!(pub_key[i])
+    i += 1
+  end
+  kh.update!(msg)
+  k_scalar = ed_reduce64(kh.finalize)
+
+  # Check S*B + k*(-A) == R
+  sb_pt = ed_scalarmult(ed_basepoint(), s_sig)
+  ka_pt = ed_scalarmult(unpacked.point, k_scalar)
+  r_check = ed_pack(ed_add(sb_pt, ka_pt))
+
+  ct_eq_fixed32?(r_check, r_sig)
+end

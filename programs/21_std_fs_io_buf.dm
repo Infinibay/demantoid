@@ -1,54 +1,41 @@
-# Program 21: Comprehensive Filesystem, Streaming RAII I/O, Buffered I/O, ByteBuf & Path Suite
+# Program 21: Filesystem, Composable Streaming I/O Traits, Buffered Adapters, ByteBuf & FilePath
 #
-# Exercises all Domain 1 deliverables:
-#   1. `std.buf`: ByteBuf (BE/LE u8/u16/u32/u64/i64, varint u64/i64, reserve, truncate, clear)
-#                 + ByteCursor (checked Option/Result reads, seek Start/Current/End, peek, EOF/overflow errors)
-#   2. `std.path`: v0.1 backwards compatibility + `path_join_all`, `path_split_components`,
-#                  `path_relative_to`, cross-platform separator helpers, verified `path_is_within_root?`
-#   3. `std.io`: v0.1 backwards compatibility + `read_bytes`/`write_bytes`, `eprint_str`,
-#                `stdout_flush!`, `stderr_flush!`
-#   4. `std.fs`: RAII `File` (`open`, `create`, `open_with`, `read!`, `read_exact!`, `read_to_string!`,
-#                `write_all!`, `seek!`, `tell!`, `flush!`, `truncate!`, `flock`, `metadata`, `impl Drop`),
-#                `BufReader` (`read_line!`, `read_until!`, `read_all_lines!`),
-#                `BufWriter` (`write_str!`, `write_line!`, RAII auto-flush on Drop!),
-#                `fs_mkdir`/`fs_mkdir_all`/`fs_rmdir`/`fs_remove_dir_all`/`fs_rename`/`fs_copy`,
-#                `fs_symlink`/`fs_read_link`/`fs_stat`/`fs_lstat`/`fs_chmod`/`fs_canonicalize`,
-#                `fs_read_dir`/`fs_walk_dir` (including symlink cycle safety & max_depth),
-#                RAII `TempFile` & `TempDir` auto-cleanup on scope exit + `keep!`.
+# Showcases the pre-v1.0 hierarchical I/O stack:
+#   - `std.error`: Portable `IoError` & `IoErrorKind` (zero hardcoded OS errno tables)
+#   - `std.io`: Composable `Reader`/`Writer`/`Seeker` traits, generic `io.copy!`/`io.read_all!`/
+#               `io.read_exact!`/`io.read_to_string!`/`io.write_all!`, `BufReader[R]`, `BufWriter[W]`
+#               (RAII auto-flush on Drop), in-memory `Cursor`, and console handles
+#   - `std.io.bytes`: Zero-copy `Bytes` utilities + `ByteBuf` (`as_bytes`, BE/LE codecs, varints)
+#   - `std.io.path`: Zero-copy `Str` path views, verified traversal guard `path.is_within_root?`,
+#                    and owned `FilePath` (`Printable`, `Equatable`, `Hashable`)
+#   - `std.io.fs`: RAII `File` (`Reader` + `Writer` + `Seeker` + `Drop`), `OpenOptions`, `Metadata`,
+#                  directory/symlink/walk ops, and RAII `TempFile` & `TempDir`
 
 module StdFsIoBufTest
 
-import std.buf
-import std.path
+import std.error
 import std.io
-import std.fs
+import std.io.bytes
+import std.io.path
+import std.io.fs
 
 # ---------------------------------------------------------------------------
-# 1. std.buf: ByteBuf & ByteCursor + Verified Kernels
+# 1. std.io.bytes: ByteBuf (BE/LE, varints, zero-copy as_bytes) & Bytes utils
 # ---------------------------------------------------------------------------
 
-def test_buf
+def test_bytes_and_bytebuf
   # Verified kernels
-  assert buf_can_read?(0, 10, 10)
-  assert !buf_can_read?(5, 10, 6)
-  assert buf_remaining(3, 10) == 7
-  assert buf_clamp_read(8, 10, 5) == 2
-  assert buf_seek_target(0, 0, 10, 4) == 4
-  assert buf_seek_target(0, 0, 10, 11) == -1
-  assert buf_seek_target(1, 4, 10, -2) == 2
-  assert buf_seek_target(2, 4, 10, -3) == 7
-  assert buf_varint_len_u64(0_u64) == 1_u64
-  assert buf_varint_len_u64(127_u64) == 1_u64
-  assert buf_varint_len_u64(128_u64) == 2_u64
-  assert buf_varint_len_u64(300_u64) == 2_u64
-  assert buf_varint_len_u64(0xFFFFFFFFFFFFFFFF_u64) == 10_u64
+  assert bytes.slice_len(10_u64, 2_u64, 7_u64) == 5_u64
+  assert bytes.slice_len(10_u64, 8_u64, 20_u64) == 2_u64
+  assert bytes.varint_len_u64(0_u64) == 1_u64
+  assert bytes.varint_len_u64(127_u64) == 1_u64
+  assert bytes.varint_len_u64(128_u64) == 2_u64
+  assert bytes.varint_len_u64(300_u64) == 2_u64
+  assert bytes.varint_len_u64(0xFFFFFFFFFFFFFFFF_u64) == 10_u64
 
-  # ByteBuf push & random-access reads
-  b = ByteBuf.new
+  # ByteBuf push & sequential checked reads
+  b = ByteBuf.with_capacity(128)
   assert b.empty?
-  b.reserve!(64)
-  assert b.capacity >= 64
-
   b.push_u8!(0xAB_u8)
   b.push_be_u16!(0x1234_u16)
   b.push_le_u16!(0x5678_u16)
@@ -58,367 +45,401 @@ def test_buf
   b.push_le_u64!(0xFEDCBA9876543210_u64)
   b.push_be_i64!(-1234567890123)
   b.push_le_i64!(-42)
-  b.push_varint_u64!(0_u64)
-  b.push_varint_u64!(300_u64)
-  b.push_varint_u64!(0xFFFFFFFFFFFFFFFF_u64)
+  b.push_varint!(0_u64)
+  b.push_varint!(300_u64)
+  b.push_varint!(0xFFFFFFFFFFFFFFFF_u64)
   b.push_varint_i64!(-1)
   b.push_varint_i64!(1000000)
   b.push_varint_i64!(-9876543210)
   b.push_str!("hello\nworld")
 
+  # Zero-copy Bytes view via ByteBuf.as_bytes
+  view = b.as_bytes
+  assert view.size == b.size
+  assert view.byte_at(0_u64) == 0xAB_u8
+  assert bytes.starts_with?(view, view.slice(0_u64, 5_u64))
+  assert bytes.ends_with?(view, "world".as_bytes)
+  assert bytes.index_of(view, 10_u8).some?
   assert b.get(0).unwrap == 0xAB_u8
   assert b.get(-1).none?
   assert b.get(99999).none?
-  assert b.read_be_u16(1).unwrap == 0x1234_u16
-  assert b.read_le_u16(3).unwrap == 0x5678_u16
-  assert b.read_be_u32(5).unwrap == 0xDEADBEEF_u32
-  assert b.read_le_u32(9).unwrap == 0x01020304_u32
-  assert b.read_be_u64(13).unwrap == 0x0123456789ABCDEF_u64
-  assert b.read_le_u64(21).unwrap == 0xFEDCBA9876543210_u64
-  assert b.read_be_i64(29).unwrap == -1234567890123
-  assert b.read_le_i64(37).unwrap == -42
 
-  # ByteCursor sequential decode + peek + seek
-  cur = b.cursor
-  assert cur.pos == 0
-  assert cur.peek_u8.unwrap == 0xAB_u8
-  assert cur.peek_at(1).unwrap == 0x12_u8
-  assert cur.read_u8!.unwrap == 0xAB_u8
-  assert cur.read_be_u16!.unwrap == 0x1234_u16
-  assert cur.read_le_u16!.unwrap == 0x5678_u16
-  assert cur.read_be_u32!.unwrap == 0xDEADBEEF_u32
-  assert cur.read_le_u32!.unwrap == 0x01020304_u32
-  assert cur.read_be_u64!.unwrap == 0x0123456789ABCDEF_u64
-  assert cur.read_le_u64!.unwrap == 0xFEDCBA9876543210_u64
-  assert cur.read_be_i64!.unwrap == -1234567890123
-  assert cur.read_le_i64!.unwrap == -42
+  # Sequential decode via ByteBuf read cursor
+  assert b.read_pos == 0
+  assert b.peek_u8.unwrap == 0xAB_u8
+  assert b.read_u8!.unwrap == 0xAB_u8
+  assert b.read_be_u16!.unwrap == 0x1234_u16
+  assert b.read_le_u16!.unwrap == 0x5678_u16
+  assert b.read_be_u32!.unwrap == 0xDEADBEEF_u32
+  assert b.read_le_u32!.unwrap == 0x01020304_u32
+  assert b.read_be_u64!.unwrap == 0x0123456789ABCDEF_u64
+  assert b.read_le_u64!.unwrap == 0xFEDCBA9876543210_u64
+  assert b.read_be_i64!.unwrap == -1234567890123
+  assert b.read_le_i64!.unwrap == -42
 
-  assert cur.read_varint_u64!.unwrap == 0_u64
-  assert cur.read_varint_u64!.unwrap == 300_u64
-  assert cur.read_varint_u64!.unwrap == 0xFFFFFFFFFFFFFFFF_u64
-  assert cur.read_varint_i64!.unwrap == -1
-  assert cur.read_varint_i64!.unwrap == 1000000
-  assert cur.read_varint_i64!.unwrap == -9876543210
+  assert b.read_varint!.unwrap == 0_u64
+  assert b.read_varint!.unwrap == 300_u64
+  assert b.read_varint!.unwrap == 0xFFFFFFFFFFFFFFFF_u64
+  assert b.read_varint_i64!.unwrap == -1
+  assert b.read_varint_i64!.unwrap == 1000000
+  assert b.read_varint_i64!.unwrap == -9876543210
 
-  line1_buf = cur.read_until!(10_u8).unwrap
-  assert line1_buf.to_string == "hello\n"
-  rest_str = cur.read_string!(5).unwrap
-  assert rest_str == "world"
-  assert cur.eof?
-  assert cur.read_u8!.none?
-  assert cur.read_exact!(1).err?
+  assert bytes.eq?(b.unread_bytes, "hello\nworld".as_bytes)
+  assert b.read_string!(6).unwrap == "hello\n"
+  assert b.read_string!(5).unwrap == "world"
+  assert b.eof?
+  assert b.read_u8!.err?
+  match b.read_exact!(1)
+    when Err(e) then assert e.unexpected_eof?
+    when Ok(_) then assert false
+  end
 
-  # Seek checks
-  assert cur.seek!(BufSeekFrom::Start(5)).unwrap == 5
-  assert cur.read_be_u32!.unwrap == 0xDEADBEEF_u32
-  assert cur.seek!(BufSeekFrom::End(-5)).unwrap == b.len - 5
-  assert cur.read_string!(5).unwrap == "world"
-  assert cur.seek!(BufSeekFrom::Start(-1)).err?
-  assert cur.seek!(BufSeekFrom::End(1)).err?
-
-  # Varint overflow error check (10 continuation bytes)
+  # Varint overflow error check (10 continuation bytes leaves read_pos untouched)
   bad = ByteBuf.new
   k = 0
   while k < 10
     bad.push_u8!(0xFF_u8)
     k += 1
   end
-  bad_cur = bad.cursor
-  assert bad_cur.read_varint_u64!.err?
-  assert bad_cur.pos == 0
+  assert bad.read_varint!.err?
+  assert bad.read_pos == 0
 
-  # Truncate & clear
-  b.truncate!(5)
-  assert b.len == 5
+  # Hexdump & equality
+  b_copy = ByteBuf.from_bytes(b.as_bytes)
+  assert b.equals?(b_copy)
+  hd = bytes.hexdump("Demantoid!".as_bytes, 16)
+  assert hd.contains?("44 65 6d 61") && hd.contains?("|Demantoid!|")
+
+  b.rewind!
+  assert b.read_pos == 0
   b.clear!
   assert b.empty?
 
-  print_kv("std.buf", "PASS")
+  puts "  [OK] std.io.bytes: ByteBuf (BE/LE, varints, zero-copy as_bytes) & Bytes utils"
 end
 
 # ---------------------------------------------------------------------------
-# 2. std.path: Backwards-Compat + Traversal Guard + Relative/Split/JoinAll
+# 2. std.io.path: Zero-Copy Path Views, Traversal Guard & FilePath
 # ---------------------------------------------------------------------------
 
 def test_path
-  # Existing API backwards compatibility
-  assert path_absolute?("/var/log")
-  assert path_relative?("src/main.dm")
-  assert path_join("/usr", "bin") == "/usr/bin"
-  assert path_join3("/usr", "local", "bin") == "/usr/local/bin"
-  assert path_dirname("/a/b/c.txt") == "/a/b"
-  assert path_basename("/a/b/c.txt") == "c.txt"
-  assert path_extname("/a/b/c.txt") == ".txt"
-  assert path_stem("/a/b/c.txt") == "c"
-  assert path_with_ext("/a/b/c.txt", "dm") == "/a/b/c.dm"
-  assert path_has_ext?("app.DM", "dm")
-  assert path_normalize("/a/b/../c/./d") == "/a/c/d"
+  # Core path operations
+  assert path.absolute?("/var/log")
+  assert path.relative?("src/main.dm")
+  assert path.join("/usr", "bin") == "/usr/bin"
+  assert path.join3("/usr", "local", "bin") == "/usr/local/bin"
+  assert path.dirname("/a/b/c.txt") == "/a/b"
+  assert path.basename("/a/b/c.txt") == "c.txt"
+  assert path.extname("/a/b/c.txt") == ".txt"
+  assert path.stem("/a/b/c.txt") == "c"
+  assert path.with_ext("/a/b/c.txt", "dm") == "/a/b/c.dm"
+  assert path.has_ext?("app.DM", "dm")
+  assert path.normalize("/a/b/../c/./d") == "/a/c/d"
 
   # Cross-platform separator helpers
-  assert path_separator == "/"
-  assert path_is_sep?(47_u8)
-  assert path_is_sep?(92_u8)
-  assert !path_is_sep?(65_u8)
-  assert path_has_windows_drive?("C:\\Users\\demo")
-  assert !path_has_windows_drive?("/usr/bin")
-  assert path_to_posix("a\\b\\c.txt") == "a/b/c.txt"
+  assert path.separator == "/"
+  assert path.is_sep?(47_u8)
+  assert path.is_sep?(92_u8)
+  assert !path.is_sep?(65_u8)
+  assert path.has_windows_drive?("C:\\Users\\demo")
+  assert !path.has_windows_drive?("/usr/bin")
+  assert path.to_posix("a\\b\\c.txt") == "a/b/c.txt"
 
-  # path_join_all
+  # join_all & split_components
   parts = Array[String].new
   parts.push!("/srv")
   parts.push!("www")
   parts.push!("static")
   parts.push!("index.html")
-  assert path_join_all(parts) == "/srv/www/static/index.html"
+  assert path.join_all(parts) == "/srv/www/static/index.html"
 
-  # path_split_components
-  comps = path_split_components("/srv/www//static/index.html")
+  comps = path.split_components("/srv/www//static/index.html")
   assert comps.size == 5_u64
   assert comps[0] == "/"
   assert comps[1] == "srv"
   assert comps[4] == "index.html"
 
-  # Verified path_is_within_root? (security traversal guard)
-  assert path_is_within_root?("/srv/app", "/srv/app")
-  assert path_is_within_root?("/srv/app", "/srv/app/static/logo.png")
-  assert path_is_within_root?("/srv/app", "static/./logo.png")
-  assert path_is_within_root?("/srv/app", "a/b/../c.txt")
-  # Must reject sibling prefix confusion & traversal attacks!
-  assert !path_is_within_root?("/srv/app", "/srv/app2/secret")
-  assert !path_is_within_root?("/srv/app", "/srv/app/../../etc/passwd")
-  assert !path_is_within_root?("/srv/app", "../etc/passwd")
-  assert !path_is_within_root?("/srv/app", "..\\..\\etc\\passwd")
-  assert !path_is_within_root?("/srv/app", "/etc/passwd")
-  assert !path_is_within_root?("", "/srv/app")
-  assert !path_is_within_root?("/srv/app", "")
+  # Verified path.is_within_root? (security traversal guard)
+  assert path.is_within_root?("/srv/app", "/srv/app")
+  assert path.is_within_root?("/srv/app", "/srv/app/static/logo.png")
+  assert path.is_within_root?("/srv/app", "static/./logo.png")
+  assert path.is_within_root?("/srv/app", "a/b/../c.txt")
+  assert !path.is_within_root?("/srv/app", "/srv/app2/secret")
+  assert !path.is_within_root?("/srv/app", "/srv/app/../../etc/passwd")
+  assert !path.is_within_root?("/srv/app", "../etc/passwd")
+  assert !path.is_within_root?("/srv/app", "..\\..\\etc\\passwd")
+  assert !path.is_within_root?("/srv/app", "/etc/passwd")
+  assert !path.is_within_root?("", "/srv/app")
+  assert !path.is_within_root?("/srv/app", "")
 
-  # path_relative_to
-  assert path_relative_to("/srv/app", "/srv/app/static/a.js").unwrap == "static/a.js"
-  assert path_relative_to("/srv/app/a/b", "/srv/app/c/d.txt").unwrap == "../../c/d.txt"
-  assert path_relative_to("/srv/app", "/srv/app").unwrap == "."
-  assert path_relative_to("/srv/app", "rel/file").none?
-  assert path_expand_tilde("~/docs/readme.md", "/home/alice") == "/home/alice/docs/readme.md"
+  # relative_to & expand_tilde
+  assert path.relative_to("/srv/app", "/srv/app/static/a.js").unwrap == "static/a.js"
+  assert path.relative_to("/srv/app/a/b", "/srv/app/c/d.txt").unwrap == "../../c/d.txt"
+  assert path.relative_to("/srv/app", "/srv/app").unwrap == "."
+  assert path.relative_to("/srv/app", "rel/file").none?
+  assert path.expand_tilde("~/docs/readme.md", "/home/alice") == "/home/alice/docs/readme.md"
 
-  print_kv("std.path", "PASS")
+  # Owned FilePath value type (Printable, Equatable, Hashable)
+  fp = FilePath.of("/srv/app").join("assets/../images/logo.png").normalize
+  assert fp.absolute? && !fp.relative?
+  assert fp.as_str == "/srv/app/images/logo.png"
+  assert fp.file_name == "logo.png"
+  assert fp.stem == "logo"
+  assert fp.ext == ".png"
+  assert fp.has_ext?("PNG")
+  assert fp.parent.as_str == "/srv/app/images"
+  fp_svg = fp.with_ext("svg")
+  assert fp_svg.to_s == "/srv/app/images/logo.svg"
+  assert fp.equals?(FilePath.of("/srv/app/images/logo.png"))
+  assert fp.hash64 == FilePath.of("/srv/app/images/logo.png").hash64
+  assert !fp.equals?(fp_svg)
+
+  puts "  [OK] std.io.path: zero-copy views, verified traversal guard & FilePath"
 end
 
 # ---------------------------------------------------------------------------
-# 3. std.fs & std.io: File RAII, BufReader/BufWriter, Dir/Walk/Symlink/Temp
+# 3. std.io: Cursor, Reader/Writer/Seeker & Generic io.copy! / io.read_exact!
 # ---------------------------------------------------------------------------
 
-def write_with_early_drop(path: Str) -> Result[Bool, IoError]
-  f = try File.create(path)
-  _ = try f.write_all_str!("RAII-closed-automatically!")
-  # No explicit f.close! — impl Drop closes fd deterministically on return
-  Ok(true)
+def test_cursor_and_generic_io
+  assert io.buf_cap_clamp(16) == 64
+  assert io.seek_target(0, 0, 10, 4) == 4
+  assert io.seek_target(0, 0, 10, 11) == -1
+  assert io.seek_target(1, 4, 10, -2) == 2
+  assert io.seek_target(2, 4, 10, -3) == 7
+
+  # Cursor implements Reader, Writer, Seeker
+  src = Cursor.from_str("0123456789ABCDEF")
+  assert src.len == 16 && src.position == 0 && !src.eof?
+  head4 = io.read_exact!(mut src, 4).unwrap
+  assert bytes.to_string(head4.as_bytes) == "0123"
+  assert src.seek!(SeekFrom::Start(4)).unwrap == 4
+  _ = src.write!("XXXX".as_bytes).unwrap
+  assert src.seek!(SeekFrom::Start(0)).unwrap == 0
+  assert io.read_to_string!(mut src).unwrap == "0123XXXX89ABCDEF"
+  assert src.eof?
+  assert src.seek!(SeekFrom::Start(-1)).err?
+  assert src.seek!(SeekFrom::End(1)).err?
+
+  # Generic io.copy! from Cursor -> Cursor
+  src.rewind!
+  dst = Cursor.new
+  copied = io.copy!(mut src, mut dst).unwrap
+  assert copied == 16
+  assert dst.to_string == "0123XXXX89ABCDEF"
+
+  # Generic BufReader[Cursor] & BufWriter[Cursor]
+  src.rewind!
+  br_c = BufReader[Cursor].with_capacity(take src, 64)
+  assert br_c.read_line!.unwrap.unwrap == "0123XXXX89ABCDEF"
+  assert br_c.read_line!.unwrap.none?
+
+  puts "  [OK] std.io: Cursor, Reader/Writer/Seeker traits, io.copy! & BufReader[Cursor]"
 end
 
-def write_with_bufwriter_autoflush(path: Str) -> Result[Bool, IoError]
-  bw = try BufWriter.create(path)
+# ---------------------------------------------------------------------------
+# 4. std.io.fs: File RAII, BufReader[File], BufWriter[File], Dir/Walk/TempDir
+# ---------------------------------------------------------------------------
+
+def write_with_early_drop(p: Str) -> Result[Unit, IoError]
+  f = try File.create(p)
+  try f.write_all!("RAII-closed-automatically!".as_bytes)
+  # No explicit f.close! — impl Drop closes fd deterministically on scope exit
+  Ok(Unit)
+end
+
+def write_with_bufwriter_autoflush(p: Str) -> Result[Unit, IoError]
+  f = try File.create(p)
+  bw = BufWriter[File].new(take f)
   _ = try bw.write_line!("first buffered line")
   _ = try bw.write_line!("second buffered line")
   _ = try bw.write_str!("third line")
-  # No explicit bw.flush! or bw.close! — impl Drop flushes & closes on scope exit!
-  Ok(true)
+  # No explicit bw.flush! — BufWriter[File] Drop flushes buffer & File Drop closes fd!
+  Ok(Unit)
 end
 
-def test_fs_and_io
-  # Verified mode/flag/capacity/depth kernels
-  assert fs_mode_valid?(420)
-  assert !fs_mode_valid?(5000)
-  assert fs_clamp_mode(-5) == 0
-  assert fs_clamp_mode(9999) == 4095
-  assert fs_open_flags_valid?(1)
-  assert !fs_open_flags_valid?(0)
-  assert fs_buf_cap_clamp(16) == 64
-  assert fs_walk_depth_allowed?(5, -1)
-  assert !fs_walk_depth_allowed?(3, 2)
+def test_fs_and_buffered_files
+  assert fs.clamp_mode(-5) == 0
+  assert fs.clamp_mode(9999) == 4095
 
-  # Create a TempDir workspace that auto-cleans everything at the end of this function
-  ws = TempDir.create("dm_test_fs_").unwrap
+  # TempDir workspace auto-cleans on Drop
+  ws = TempDir.create("dm_test_p21_").unwrap
   root = ws.dir_path.to_string
-  assert fs_is_dir?(root)
+  assert fs.is_dir?(root)
 
   # --- A. File RAII, OpenOptions, Seek/Tell/Truncate/Flock/Metadata ---
   raii_path = ws.child_path("raii.txt")
   assert write_with_early_drop(raii_path).ok?
-  assert read_text(raii_path) == "RAII-closed-automatically!"
+  assert fs.read_string(raii_path).unwrap == "RAII-closed-automatically!"
 
   rw_path = ws.child_path("rw.bin")
   rw = OpenOptions.new.read(true).write(true).create(true).truncate(true).open(rw_path).unwrap
   assert rw.lock_exclusive!.ok?
-  assert rw.write_all_str!("0123456789ABCDEF").unwrap == 16
+  assert rw.write_str!("0123456789ABCDEF").unwrap == 16
   assert rw.tell!.unwrap == 16
   assert rw.seek!(SeekFrom::Start(4)).unwrap == 4
-  assert rw.write_all_str!("XXXX").unwrap == 4
+  assert rw.write_str!("XXXX").unwrap == 4
   assert rw.flush!.ok?
   assert rw.seek!(SeekFrom::Start(0)).unwrap == 0
   assert rw.read_to_string!.unwrap == "0123XXXX89ABCDEF"
 
-  # Truncate & read_exact!
+  # Truncate & generic io.read_exact! on File
   assert rw.truncate!(8).ok?
   assert rw.seek!(SeekFrom::Start(0)).unwrap == 0
-  exact = rw.read_exact!(8).unwrap
+  exact = io.read_exact!(mut rw, 8).unwrap
   assert exact.size == 8_u64
   assert exact[4] == 88_u8 # 'X'
-  assert rw.read_exact!(1).err? # UnexpectedEof
+  match io.read_exact!(mut rw, 1)
+    when Err(e) then assert e.unexpected_eof?
+    when Ok(_) then assert false
+  end
   meta_rw = rw.metadata.unwrap
-  assert meta_rw.is_file?
-  assert meta_rw.size == 8
+  assert meta_rw.is_file? && meta_rw.size == 8
   assert rw.unlock!.ok?
   assert rw.close!.ok?
   assert rw.closed?
 
-  # create_new must fail with AlreadyExists on existing file
+  # Portable IoError checks: AlreadyExists & NotFound
   dup = OpenOptions.new.write(true).create_new(true).open(rw_path)
-  assert dup.err?
   match dup
-    when Err(e) then assert e.is_already_exists?
+    when Err(e) then assert e.already_exists?
     when Ok(_) then assert false
   end
 
-  # Missing file returns NotFound
   miss = File.open(ws.child_path("does_not_exist.txt"))
-  assert miss.err?
   match miss
-    when Err(e) then assert e.is_not_found?
+    when Err(e) then assert e.not_found?
     when Ok(_) then assert false
   end
 
-  # --- B. BufWriter (auto-flush on Drop!) & BufReader ---
+  # --- B. Generic BufWriter[File] (RAII auto-flush) & BufReader[File] ---
   buf_path = ws.child_path("buffered.txt")
   assert write_with_bufwriter_autoflush(buf_path).ok?
 
-  br = BufReader.open(buf_path).unwrap
+  f_read = File.open(buf_path).unwrap
+  br = BufReader[File].new(take f_read)
   lines = br.read_all_lines!.unwrap
   assert lines.size == 3_u64
   assert lines[0] == "first buffered line"
   assert lines[1] == "second buffered line"
   assert lines[2] == "third line"
-  assert br.close!.ok?
 
-  # --- C. std.io binary read_bytes / write_bytes / flush / eprint_str ---
+  # --- C. Generic io.copy! directly from Cursor -> File -> Cursor ---
+  stream_path = ws.child_path("streamed.bin")
+  mem_src = Cursor.from_str("streaming-via-io-copy!")
+  f_dst = File.create(stream_path).unwrap
+  assert io.copy!(mut mem_src, mut f_dst).unwrap == 22
+  assert f_dst.close!.ok?
+
+  f_src = File.open(stream_path).unwrap
+  mem_dst = Cursor.new
+  assert io.copy!(mut f_src, mut mem_dst).unwrap == 22
+  assert mem_dst.to_string == "streaming-via-io-copy!"
+
+  # --- D. Binary read_bytes/write_bytes & console flush helpers ---
   bin_path = ws.child_path("binary.dat")
   raw_buf = ByteBuf.new
   raw_buf.push_u8!(0_u8)
   raw_buf.push_u8!(1_u8)
   raw_buf.push_u8!(255_u8)
   raw_buf.push_u8!(42_u8)
-  raw_str = raw_buf.to_string
-  assert write_bytes(bin_path, raw_str.bytes).ok?
-  got_bytes = read_bytes(bin_path).unwrap
-  assert got_bytes.size == 4_u64
-  assert got_bytes[0] == 0_u8
-  assert got_bytes[1] == 1_u8
-  assert got_bytes[2] == 255_u8
-  assert got_bytes[3] == 42_u8
-  stdout_flush!
-  stderr_flush!
-  eprint_str("")
+  assert fs.write_bytes(bin_path, raw_buf.as_bytes).ok?
+  got_bytes = fs.read_bytes(bin_path).unwrap
+  assert bytes.eq?(got_bytes.as_bytes, raw_buf.as_bytes)
+  io.stdout_flush!
+  io.stderr_flush!
+  io.eprint_str("")
 
-  # --- D. Directories, mkdir_all, rename, copy, symlink, read_link, stat/lstat, chmod, realpath, walk_dir ---
+  # --- E. Directories, mkdir_all, copy_file, rename, chmod, symlink, realpath, walk ---
   nested = ws.child_path("a/b/c")
-  assert fs_mkdir_all(nested, 493_i32).ok?
-  assert fs_is_dir?(nested)
+  assert fs.mkdir_all(nested, 493_i32).ok?
+  assert fs.is_dir?(nested)
 
-  src_file = path_join(nested, "hello.txt")
-  assert write_text(src_file, "demantoid-fs-copy-test")
+  src_file = path.join(nested, "hello.txt")
+  assert fs.write_string(src_file, "demantoid-fs-copy-test").ok?
   copied_file = ws.child_path("a/copied.txt")
-  assert fs_copy(src_file, copied_file).unwrap == 22
-  assert read_text(copied_file) == "demantoid-fs-copy-test"
+  assert fs.copy_file(src_file, copied_file).unwrap == 22
+  assert fs.read_string(copied_file).unwrap == "demantoid-fs-copy-test"
 
   moved_file = ws.child_path("a/moved.txt")
-  assert fs_rename(copied_file, moved_file).ok?
-  assert !fs_exists?(copied_file)
-  assert fs_is_file?(moved_file)
+  assert fs.rename(copied_file, moved_file).ok?
+  assert !fs.exists?(copied_file)
+  assert fs.is_file?(moved_file)
 
-  # chmod 0600 (384) and verify permissions via stat
-  assert fs_chmod(moved_file, 384_i32).ok?
-  st_moved = fs_stat(moved_file).unwrap
+  assert fs.chmod(moved_file, 384_i32).ok?
+  st_moved = fs.stat(moved_file).unwrap
   assert st_moved.permissions == 384
   assert !st_moved.readonly?
 
-  # Symlink, read_link, lstat vs stat, canonicalize
   link_path = ws.child_path("a/link_to_moved")
-  assert fs_symlink(moved_file, link_path).ok?
-  assert fs_is_symlink?(link_path)
-  assert fs_read_link(link_path).unwrap == moved_file
-  lst = fs_lstat(link_path).unwrap
-  assert lst.is_symlink?
-  fst = fs_stat(link_path).unwrap
-  assert fst.is_file?
-  canon_link = fs_canonicalize(link_path).unwrap
-  canon_real = fs_canonicalize(moved_file).unwrap
-  assert canon_link == canon_real
+  assert fs.symlink(moved_file, link_path).ok?
+  assert fs.is_symlink?(link_path)
+  assert fs.read_link(link_path).unwrap == moved_file
+  assert fs.lstat(link_path).unwrap.is_symlink?
+  assert fs.stat(link_path).unwrap.is_file?
+  assert fs.realpath(link_path).unwrap == fs.realpath(moved_file).unwrap
 
-  # Symlink cycle test: symlink pointing back to root directory — walk_dir must NOT loop!
-  cycle_link = path_join(nested, "loop_to_root")
-  assert fs_symlink(root, cycle_link).ok?
+  # Symlink cycle safety: walk must NOT loop!
+  cycle_link = path.join(nested, "loop_to_root")
+  assert fs.symlink(root, cycle_link).ok?
 
-  # read_dir
-  a_entries = fs_read_dir(ws.child_path("a")).unwrap
-  assert a_entries.size == 3_u64 # b, moved.txt, link_to_moved
+  a_entries = fs.read_dir(ws.child_path("a")).unwrap
+  assert a_entries.size == 3_u64
 
-  # walk_dir (unlimited & max_depth=0)
-  all_walk = fs_walk_dir(ws.child_path("a"), -1).unwrap
+  all_walk = fs.walk(ws.child_path("a"), -1).unwrap
   assert all_walk.size >= 6_u64
-  shallow_walk = fs_walk_dir(ws.child_path("a"), 0).unwrap
+  shallow_walk = fs.walk(ws.child_path("a"), 0).unwrap
   assert shallow_walk.size == 3_u64
 
-  # fs_remove_dir_all cleans subtree safely without following cycle_link!
-  assert fs_remove_dir_all(ws.child_path("a")).ok?
-  assert !fs_exists?(ws.child_path("a"))
-  assert fs_is_dir?(root) # root still intact!
+  assert fs.remove_dir_all(ws.child_path("a")).ok?
+  assert !fs.exists?(ws.child_path("a"))
+  assert fs.is_dir?(root)
 
-  # --- E. TempFile & TempDir RAII Auto-Cleanup ---
+  # --- F. TempFile & TempDir RAII Auto-Cleanup ---
   saved_tmp_file = ""
   if true
     tf = TempFile.create("dm_raii_file_").unwrap
     saved_tmp_file = tf.file_path.to_string
-    assert fs_is_file?(saved_tmp_file)
-    assert tf.write_str!("ephemeral secret").unwrap == 16
+    assert fs.is_file?(saved_tmp_file)
+    assert tf.write_str!("ephemeral secret").ok?
     assert tf.rewind!.unwrap == 0
     assert tf.read_to_string!.unwrap == "ephemeral secret"
   end
-  # TempFile dropped at end of if-block -> file MUST be auto-deleted!
-  assert !fs_exists?(saved_tmp_file)
+  assert !fs.exists?(saved_tmp_file)
 
   saved_tmp_dir = ""
   if true
     td = TempDir.create("dm_raii_dir_").unwrap
     saved_tmp_dir = td.dir_path.to_string
-    assert fs_is_dir?(saved_tmp_dir)
-    assert write_text(td.child_path("nested.txt"), "gone soon")
-    assert fs_is_file?(td.child_path("nested.txt"))
+    assert fs.is_dir?(saved_tmp_dir)
+    assert fs.write_string(td.child_path("nested.txt"), "gone soon").ok?
+    assert fs.is_file?(td.child_path("nested.txt"))
   end
-  # TempDir dropped at end of if-block -> non-empty dir MUST be auto-deleted!
-  assert !fs_exists?(saved_tmp_dir)
+  assert !fs.exists?(saved_tmp_dir)
 
-  # TempFile.keep! preserves file past Drop
   kept_file = ""
   if true
     tfk = TempFile.create("dm_kept_").unwrap
     kept_file = tfk.file_path.to_string
-    _ = tfk.write_str!("kept").unwrap
+    assert tfk.write_str!("kept").ok?
     tfk.keep!
   end
-  assert fs_is_file?(kept_file)
-  assert fs_remove_file(kept_file).ok?
-  assert !fs_exists?(kept_file)
+  assert fs.is_file?(kept_file)
+  assert fs.remove_file(kept_file).ok?
+  assert !fs.exists?(kept_file)
 
-  # Explicitly verify ws cleanup before exit (also would happen via Drop)
   assert ws.cleanup!.ok?
-  assert !fs_exists?(root)
+  assert !fs.exists?(root)
 
-  print_kv("std.io", "PASS")
-  print_kv("std.fs", "PASS")
+  puts "  [OK] std.io.fs: File RAII, BufReader[File]/BufWriter[File], Dir/Walk/Symlink & TempDir"
 end
 
 def main -> Int64
-  puts "=== Program 21: std.buf, std.path, std.io & std.fs Comprehensive Suite ==="
-  test_buf
+  puts "=== Program 21: std.io, std.io.bytes, std.io.path, std.io.fs & std.error ==="
+  test_bytes_and_bytebuf
   test_path
-  test_fs_and_io
-  puts "ALL DOMAIN 1 (FS / IO / PATH / BUF) TESTS PASSED!"
+  test_cursor_and_generic_io
+  test_fs_and_buffered_files
+  puts "ALL PROGRAM 21 (FS / IO / BYTES / PATH / ERROR) TESTS PASSED!"
   0
 end

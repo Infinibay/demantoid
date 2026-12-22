@@ -1,150 +1,42 @@
-# Program 23: std.sanitize, std.process, std.shell & Declarative std.cli Test Suite
+# Program 23: Subprocess Execution, Shell Quoting/Splitting, Declarative CLI & Time/TZif TimeZones
 #
-# Tests:
-#   1. std.sanitize: Lean-4 verified byte kernels, NUL/CRLF/control guards,
-#      filename & path-traversal defense, HTTP header/log/URL/SQL/HTML sanitizers
-#   2. std.process: direct execvp (zero shell), cwd/env/stdin, timeouts,
-#      spawned Child pipes (`write_stdin!`/`read_stdout_all!`/`try_wait!`/`wait!`),
-#      and deterministic RAII `impl Drop` reaping of abandoned children
-#   3. std.shell: POSIX/PowerShell/cmd quoting, shlex splitting, `shell_which`,
-#      and parameterized `bash_run`/`sh_run` immune to shell injection
-#   4. std.cli: declarative `CliApp` (non-greedy flags, count flags, single/multi
-#      options, env & default fallbacks, subcommands, edit-distance suggestions,
-#      `--help`/`--version`, plus 100% backwards-compatible `cli_parse`)
+# Showcases:
+#   - `std.os.process`: Direct `execvp` `Command` (zero shell), cwd/env/stdin, timeouts,
+#                       spawned RAII `Child` pipes (`write_stdin!`/`read_stdout_all!`/`wait!`/`Drop`),
+#                       `process.which`, `process.quote_arg`, `process.join_command`, `process.split_shell`
+#   - `std.os.cli`: Declarative `CliSpec` + `CliArgs` (non-greedy flags, count flags, multi opts,
+#                   env & default fallbacks, subcommands, edit-distance suggestions, `--help`/`--version`)
+#                   and ad-hoc `cli.parse`
+#   - `std.os.time`: `Duration` (ns precision + `humanize`), monotonic `Instant`, `DateTime`
+#                    (UTC + local offset, `parse_iso8601`, `parse`/`format`, RFC 2822),
+#                    and pure-Demantoid RFC 8536 TZif binary `TimeZone` parser
 
 module StdProcessShellCliTest
 
-import std.sanitize
-import std.process
-import std.shell
-import std.cli
+import std.os.process
+import std.os.cli
+import std.os.time
 
 def make_nul_str(prefix: Str, suffix: Str) -> String
-  buf = StringBuf.with_capacity(prefix.size + suffix.size + 1)
+  buf = StringBuf.with_capacity(prefix.size + suffix.size + 1_u64)
   buf << prefix
   buf.push_byte!(0_u8)
   buf << suffix
   buf.freeze
 end
 
-def make_esc_log -> String
-  buf = StringBuf.with_capacity(64)
-  buf.push_byte!(27_u8)
-  buf << "[31mALERT"
-  buf.push_byte!(27_u8)
-  buf << "[0m\r\nforged_line"
-  buf.freeze
-end
+def test_process_and_shell
+  puts "  -- Part 1: std.os.process (Command, RAII Child, quote_arg & split_shell) --"
 
-def test_sanitize
-  puts "  -- Part 1: std.sanitize (Tier A + Lean 4 Verified) --"
+  assert process.clamp_timeout_ms(-10) == 0
+  assert process.clamp_timeout_ms(500) == 500
 
-  # Verified kernels
-  assert sanitize_is_nul?(0_u8)
-  assert !sanitize_is_nul?(65_u8)
-  assert sanitize_is_crlf?(10_u8)
-  assert sanitize_is_crlf?(13_u8)
-  assert !sanitize_is_crlf?(32_u8)
-  assert sanitize_is_ctrl?(27_u8)
-  assert sanitize_is_ctrl?(127_u8)
-  assert !sanitize_is_ctrl?(65_u8)
-  assert sanitize_ascii_lower(65_u8) == 97_u8
-  assert sanitize_ascii_lower(90_u8) == 122_u8
-  assert sanitize_ascii_lower(48_u8) == 48_u8
-
-  # NUL & CRLF detection
-  nul_s = make_nul_str("hello", "world")
-  assert sanitize_has_nul?(nul_s)
-  assert !sanitize_has_nul?("clean_string")
-  assert sanitize_no_nul(nul_s).err?
-  assert sanitize_no_nul("clean").unwrap == "clean"
-
-  assert sanitize_has_crlf?("line1\r\nline2")
-  assert sanitize_has_crlf?("line1\n")
-  assert !sanitize_has_crlf?("single line")
-
-  # Control stripping
-  ctrl_buf = StringBuf.with_capacity(16)
-  ctrl_buf << "ab"
-  ctrl_buf.push_byte!(1_u8)
-  ctrl_buf.push_byte!(27_u8)
-  ctrl_buf << "cd"
-  ctrl_buf.push_byte!(127_u8)
-  assert sanitize_no_ctrl(ctrl_buf.freeze) == "abcd"
-
-  # Identifiers & SQL identifiers
-  assert sanitize_ident("valid_name_42").unwrap == "valid_name_42"
-  assert sanitize_ident("_priv").ok?
-  assert sanitize_ident("9bad").err?
-  assert sanitize_ident("bad-dash").err?
-  assert sanitize_ident("").err?
-
-  assert sanitize_sql_ident("users_table").unwrap == "users_table"
-  assert sanitize_sql_ident("users; DROP TABLE x").err?
-  assert sanitize_sql_quote_ident("orders_2026").unwrap == "\"orders_2026\""
-
-  # Filename sanitization & Windows reserved device names
-  assert sanitize_filename("../../../etc/passwd").unwrap == "etcpasswd"
-  assert sanitize_filename("..\\bad:name*?.txt").unwrap == "badname.txt"
-  assert sanitize_filename("  report_v1.pdf  ").unwrap == "report_v1.pdf"
-  assert sanitize_filename("...").err?
-  assert sanitize_filename("///").err?
-  assert sanitize_filename("CON").err?
-  assert sanitize_filename("nul.txt").err?
-  assert sanitize_filename("COM1.log").err?
-  assert sanitize_filename("lpt9").err?
-
-  # Strict path-traversal guard
-  assert sanitize_path_within?("/srv/www", "assets/app.js")
-  assert sanitize_path_within?("/srv/www", "a/b/../c.txt")
-  assert sanitize_path_within?("/srv/www", ".")
-  assert !sanitize_path_within?("/srv/www", "../etc/passwd")
-  assert !sanitize_path_within?("/srv/www", "a/../../etc/passwd")
-  assert !sanitize_path_within?("/srv/www", "/etc/passwd")
-  assert !sanitize_path_within?("/srv/www", "a\\..\\secret")
-  assert !sanitize_path_within?("/srv/www", "C:windows")
-  assert !sanitize_path_within?("/srv/www", nul_s)
-
-  # HTTP header CRLF / NUL injection guard
-  assert sanitize_header_value("application/json; charset=utf-8").ok?
-  assert sanitize_header_value("foo\tbar").ok?
-  assert sanitize_header_value("ok\r\nSet-Cookie: evil=1").err?
-  assert sanitize_header_value("ok\nX-Injected: 1").err?
-  assert sanitize_header_value(nul_s).err?
-
-  # Log line sanitizer (strips ANSI CSI & neutralizes CR/LF)
-  cleaned_log = sanitize_log_line(make_esc_log)
-  assert cleaned_log == "ALERT  forged_line"
-  assert !sanitize_has_crlf?(cleaned_log)
-
-  # URL safe scheme guard (strips control bytes before checking)
-  assert sanitize_url_safe_scheme?("https://example.com/path")
-  assert sanitize_url_safe_scheme?("HTTP://example.com")
-  assert sanitize_url_safe_scheme?("mailto:user@example.com")
-  assert !sanitize_url_safe_scheme?("javascript:alert(1)")
-  assert !sanitize_url_safe_scheme?("\tjava\nscript:alert(1)")
-  assert !sanitize_url_safe_scheme?("data:text/html,<script>x</script>")
-  assert !sanitize_url_safe_scheme?("ftp://example.com")
-
-  # HTML text escaping
-  esc = sanitize_html_text("<script>alert(\"x\") & 'y'</script>")
-  assert esc == "&lt;script&gt;alert(&quot;x&quot;) &amp; &#39;y&#39;&lt;/script&gt;"
-
-  puts "  [OK] std.sanitize: all 12 sanitizers & Lean 4 byte kernels passed"
-end
-
-def test_process
-  puts "  -- Part 2: std.process (Zero-Shell execvp, Pipes, Timeouts & RAII Child) --"
-
-  # 1. Real /bin/echo via proc_run
+  # 1. Direct /bin/echo via process.run
   echo_args = Array[String].new
   echo_args.push!("demantoid")
   echo_args.push!("zero-shell")
-  r1 = proc_run("/bin/echo", echo_args)
-  assert r1.ok?
-  o1 = r1.unwrap
-  assert o1.ok
-  assert o1.exit_code == 0
+  o1 = process.run("/bin/echo", echo_args).unwrap
+  assert o1.success? && o1.exit_code == 0_i32
   assert o1.stdout == "demantoid zero-shell\n"
 
   # 2. Direct execvp injection resistance: shell metacharacters are pure data
@@ -152,8 +44,7 @@ def test_process
   cmd_inj = Command.new("/bin/echo")
   cmd_inj.arg!(inj_payload)
   o_inj = cmd_inj.output!.unwrap
-  assert o_inj.ok
-  assert o_inj.stdout == "#{inj_payload}\n"
+  assert o_inj.ok? && o_inj.stdout == "#{inj_payload}\n"
 
   # 3. Working directory, custom env var, and stdin_str!
   cmd_env = Command.new("sh")
@@ -163,7 +54,7 @@ def test_process
   cmd_env.arg!("printf '%s|%s|' \"$DM_PROC_TEST_TOKEN\" \"$(pwd -P)\"; cat")
   cmd_env.stdin_str!("from_stdin")
   o_env = cmd_env.output!.unwrap
-  assert o_env.ok
+  assert o_env.ok?
   assert o_env.stdout.starts_with?("emerald_77|")
   assert o_env.stdout.ends_with?("|from_stdin")
 
@@ -171,8 +62,7 @@ def test_process
   cmd_fail = Command.new("sh")
   cmd_fail.arg!("-c")
   cmd_fail.arg!("exit 7")
-  st = cmd_fail.status!.unwrap
-  assert st == 7
+  assert cmd_fail.status!.unwrap == 7_i32
 
   # 5. Timeout enforcement
   cmd_slow = Command.new("sleep")
@@ -180,12 +70,10 @@ def test_process
   cmd_slow.timeout_ms!(120)
   r_to = cmd_slow.output!
   assert r_to.err?
-  assert r_to.unwrap_err.contains?("timed out")
 
   # 6. Missing executable & NUL rejection
   cmd_missing = Command.new("/nonexistent_demantoid_binary_xyz_999")
   assert cmd_missing.output!.err?
-
   cmd_nul = Command.new("/bin/echo")
   cmd_nul.arg!(make_nul_str("bad", "arg"))
   assert cmd_nul.output!.err?
@@ -194,13 +82,10 @@ def test_process
   cmd_cat = Command.new("cat")
   child = cmd_cat.spawn!.unwrap
   assert child.pid > 0
-  nw = child.write_stdin!("piped_line_1\npiped_line_2\n").unwrap
-  assert nw == 26
+  assert child.write_stdin!("piped_line_1\npiped_line_2\n").unwrap == 26
   child.close_stdin!
-  out_s = child.read_stdout_all!.unwrap
-  assert out_s == "piped_line_1\npiped_line_2\n"
-  ec = child.wait!.unwrap
-  assert ec == 0
+  assert child.read_stdout_all!.unwrap == "piped_line_1\npiped_line_2\n"
+  assert child.wait!.unwrap == 0_i32
 
   # 8. Deterministic RAII Child.drop! on an abandoned background process
   if true
@@ -208,37 +93,26 @@ def test_process
     cmd_bg.arg!("10")
     bg = cmd_bg.spawn!.unwrap
     assert bg.pid > 0
-    tw = bg.try_wait!.unwrap
-    assert tw.none?
-    # Leaving block without calling wait!/kill! -> Child.drop! kills & reaps cleanly
+    assert bg.try_wait!.unwrap.none?
+    # Leaving block kills & reaps cleanly via Child.drop!
   end
 
-  puts "  [OK] std.process: /bin/echo, injection immunity, env/cwd/stdin, timeout, pipes & RAII Drop passed"
-end
+  # 9. Shell quoting, joining, shlex splitting & PATH lookup
+  assert process.safe_arg?("plain_arg-1.0/foo")
+  assert !process.safe_arg?("hello world")
+  assert process.quote_arg("") == "''"
+  assert process.quote_arg("hello world") == "'hello world'"
+  assert process.quote_arg("it's") == "'it'\\''s'"
+  assert process.quote_arg("$(rm -rf /)") == "'$(rm -rf /)'"
 
-def test_shell
-  puts "  -- Part 3: std.shell (Quoting, Shlex Splitting, shell_which & Parameterized Runners) --"
+  j_argv = Array[String].new
+  j_argv.push!("echo")
+  j_argv.push!("hello world")
+  j_argv.push!("it's")
+  assert process.join_command(j_argv) == "echo 'hello world' 'it'\\''s'"
 
-  # 1. POSIX quoting
-  assert shell_quote_posix("").unwrap == "''"
-  assert shell_quote_posix("hello world").unwrap == "'hello world'"
-  assert shell_quote_posix("it's").unwrap == "'it'\\''s'"
-  assert shell_quote_posix("$(rm -rf /)").unwrap == "'$(rm -rf /)'"
-  assert shell_quote_posix(make_nul_str("a", "b")).err?
-
-  # 2. PowerShell quoting
-  assert shell_quote_powershell("it's $env:PATH").unwrap == "'it''s $env:PATH'"
-  assert shell_quote_powershell(make_nul_str("a", "b")).err?
-
-  # 3. cmd.exe quoting
-  assert shell_quote_cmd("").unwrap == "\"\""
-  assert shell_quote_cmd("a&b|c%PATH%").unwrap == "a^&b^|c^%PATH^%"
-  assert shell_quote_cmd("bad\nline").err?
-  assert shell_quote_cmd("bad\rline").err?
-
-  # 4. POSIX shlex splitting
-  toks = shell_split_posix("cmd --flag 'hello world' \"a\\\"b\\\\c\" '' foo\\ bar # trailing comment").unwrap
-  assert toks.size.to_int == 6
+  toks = process.split_shell("cmd --flag 'hello world' \"a\\\"b\\\\c\" '' foo\\ bar # trailing comment").unwrap
+  assert toks.size == 6_u64
   assert toks[0] == "cmd"
   assert toks[1] == "--flag"
   assert toks[2] == "hello world"
@@ -246,68 +120,43 @@ def test_shell
   assert toks[4] == ""
   assert toks[5] == "foo bar"
 
-  assert shell_split_posix("echo 'unterminated").err?
-  assert shell_split_posix("echo \"unterminated").err?
-  assert shell_split_posix("echo trailing\\").err?
+  assert process.split_shell("echo 'unterminated").err?
+  assert process.split_shell("echo \"unterminated").err?
+  assert process.split_shell("echo trailing\\").err?
 
-  # 5. shell_which
-  sh_path = shell_which("sh")
-  assert sh_path.some?
-  assert shell_which("bash").some?
-  assert shell_which("nonexistent_demantoid_cmd_999").none?
+  assert process.which("sh").some?
+  assert process.which("nonexistent_demantoid_cmd_999").none?
 
-  # 6. Safe parameterized bash_run (immune to command injection!)
-  b_args = Array[String].new
-  b_args.push!("$(echo INJECTED); rm -rf /")
-  b_args.push!("it's safe & clean")
-  b_out = bash_run("printf '%s||%s' \"$1\" \"$2\"", b_args).unwrap
-  assert b_out.ok
-  assert b_out.stdout == "$(echo INJECTED); rm -rf /||it's safe & clean"
-
-  # 7. Safe parameterized sh_run
-  s_args = Array[String].new
-  s_args.push!("alpha")
-  s_args.push!("beta")
-  s_out = sh_run("printf '%s:%s' \"$1\" \"$2\"", s_args).unwrap
-  assert s_out.ok
-  assert s_out.stdout == "alpha:beta"
-
-  # 8. shell_run with ShellKind::Bash
-  k_out = shell_run(ShellKind::Bash, "printf '%s' \"$1\"", s_args).unwrap
-  assert k_out.ok
-  assert k_out.stdout == "alpha"
-
-  puts "  [OK] std.shell: POSIX/PowerShell/cmd quoting, shlex split, shell_which & bash_run passed"
+  puts "  [OK] std.os.process: Command, Child RAII, timeouts, quote_arg, split_shell & which"
 end
 
 def test_cli
-  puts "  -- Part 4: std.cli (Declarative CliApp + Backwards-Compatible cli_parse) --"
+  puts "  -- Part 2: std.os.cli (Declarative CliSpec + CliArgs & Ad-Hoc cli.parse) --"
 
-  # 1. Backwards-compatibility check for legacy cli_parse
-  legacy_argv = Array[String].new
-  legacy_argv.push!("--mode=fast")
-  legacy_argv.push!("-vh")
-  legacy_argv.push!("target.dm")
-  legacy = cli_parse(legacy_argv)
-  assert legacy.get_opt("mode") == "fast"
-  assert legacy.has_flag?("v")
-  assert legacy.has_flag?("h")
-  assert legacy.positional(0) == "target.dm"
+  # 1. Ad-hoc parser
+  ad_argv = Array[String].new
+  ad_argv.push!("--mode=fast")
+  ad_argv.push!("-vq")
+  ad_argv.push!("target.dm")
+  ad = cli.parse(ad_argv).unwrap
+  assert ad.get_opt("mode").unwrap == "fast"
+  assert ad.has_flag?("v") && ad.has_flag?("q")
+  assert ad.pos(0).unwrap == "target.dm"
 
-  # 2. Declarative CliApp setup
-  app = CliApp.new("dmtool", "1.0.0", "Demantoid build & inspection CLI")
-  app.flag!("verbose", "v", "Enable verbose logging")
-  app.count_flag!("debug", "d", "Increase debug level (-d, -dd, -ddd)")
-  app.opt!("output", "o", "a.out", "", "Output artifact path")
-  app.opt!("jobs", "j", "4", "", "Parallel worker count")
-  app.opt!("path-env", "p", "fallback", "PATH", "Path inherited from PATH env")
-  app.multi_opt!("include", "I", "Add include search directory")
-  app.pos!("input", true, "Input source file")
-  app.pos!("extra", false, "Optional extra target")
-  app.subcommand!("build", "Compile project targets")
-  app.subcommand!("check", "Type-check without codegen")
+  # 2. Declarative CliSpec
+  spec = CliSpec.new("dmtool", "1.0.0", "Demantoid build & inspection CLI")
+  spec.flag!("verbose", "v", "Enable verbose logging")
+  spec.count_flag!("debug", "d", "Increase debug level (-d, -dd, -ddd)")
+  spec.opt!("output", "o", "a.out", "", "Output artifact path")
+  spec.opt!("jobs", "j", "4", "", "Parallel worker count")
+  spec.opt!("path-env", "p", "fallback", "PATH", "Path inherited from PATH env")
+  spec.multi_opt!("include", "I", "Add include search directory")
+  spec.pos!("input", true, "Input source file")
+  spec.pos!("extra", false, "Optional extra target")
+  spec.subcommand!("build", "Compile project targets")
+  spec.subcommand!("check", "Type-check without codegen")
 
-  # 3. Non-greedy flag test! `--verbose input.dm` MUST NOT swallow `input.dm`!
+  # 3. Non-greedy flags, count flags, multi opts, env fallback, subcommand
   argv1 = Array[String].new
   argv1.push!("build")
   argv1.push!("--verbose")
@@ -321,45 +170,41 @@ def test_cli
   argv1.push!("--include=/opt/inc")
   argv1.push!("--include")
   argv1.push!("./inc")
-  m1 = app.parse(argv1).unwrap
+  m1 = spec.parse(argv1).unwrap
   assert m1.subcommand.unwrap == "build"
-  assert m1.flag?("verbose")
+  assert m1.has_flag?("verbose")
   assert m1.flag_count("debug") == 3
   assert m1.pos_count == 1
   assert m1.pos(0).unwrap == "main.dm"
   assert m1.pos_by_name("input").unwrap == "main.dm"
-  assert m1.get_str("output").unwrap == "dist/app"
-  assert m1.get_i64("jobs").unwrap == 8
-  # Env fallback picked up real PATH (not "fallback")
-  path_val = m1.get_str("path-env").unwrap
+  assert m1.get_opt("output").unwrap == "dist/app"
+  assert m1.get_opt_i64("jobs").unwrap == 8
+  path_val = m1.get_opt("path-env").unwrap
   assert !path_val.empty? && path_val != "fallback"
   incs = m1.get_all("include")
-  assert incs.size.to_int == 3
-  assert incs[0] == "/usr/include"
-  assert incs[1] == "/opt/inc"
-  assert incs[2] == "./inc"
+  assert incs.size == 3_u64
+  assert incs[0] == "/usr/include" && incs[1] == "/opt/inc" && incs[2] == "./inc"
 
   # 4. Defaults & `--` positional separator
   argv2 = Array[String].new
   argv2.push!("--")
   argv2.push!("-literal-name.dm")
-  m2 = app.parse(argv2).unwrap
-  assert !m2.flag?("verbose")
+  m2 = spec.parse(argv2).unwrap
+  assert !m2.has_flag?("verbose")
   assert m2.flag_count("debug") == 0
-  assert m2.get_str("output").unwrap == "a.out"
-  assert m2.get_i64("jobs").unwrap == 4
+  assert m2.get_opt("output").unwrap == "a.out"
+  assert m2.get_opt_i64("jobs").unwrap == 4
   assert m2.pos(0).unwrap == "-literal-name.dm"
 
-  # 5. `--help` and `--version` bypass required positional validation
+  # 5. --help & --version bypass required positionals
   argv_help = Array[String].new
   argv_help.push!("--help")
-  mh = app.parse(argv_help).unwrap
+  mh = spec.parse(argv_help).unwrap
   assert mh.help_requested?
-  help_s = app.render_help
+  help_s = spec.help_text
   assert help_s.contains?("dmtool 1.0.0")
   assert help_s.contains?("USAGE:")
   assert help_s.contains?("COMMANDS:")
-  assert help_s.contains?("ARGS:")
   assert help_s.contains?("OPTIONS:")
   assert help_s.contains?("--verbose")
   assert help_s.contains?("[default: a.out]")
@@ -367,41 +212,116 @@ def test_cli
 
   argv_ver = Array[String].new
   argv_ver.push!("-V")
-  mv = app.parse(argv_ver).unwrap
+  mv = spec.parse(argv_ver).unwrap
   assert mv.version_requested?
   assert mv.version_text == "dmtool 1.0.0"
 
-  # 6. Error diagnostics: unknown flag with edit-distance suggestion
+  # 6. Edit-distance suggestion on typo & missing required positional
   argv_typo = Array[String].new
   argv_typo.push!("--verbse")
   argv_typo.push!("main.dm")
-  r_typo = app.parse(argv_typo)
+  r_typo = spec.parse(argv_typo)
   assert r_typo.err?
-  assert r_typo.unwrap_err.contains?("did you mean '--verbose'?")
+  assert r_typo.unwrap_err.message.contains?("did you mean '--verbose'?")
 
-  # 7. Missing required positional
   argv_missing = Array[String].new
   argv_missing.push!("--verbose")
-  r_miss = app.parse(argv_missing)
+  r_miss = spec.parse(argv_missing)
   assert r_miss.err?
-  assert r_miss.unwrap_err.contains?("missing required argument '<input>'")
+  assert r_miss.unwrap_err.message.contains?("missing required argument '<input>'")
 
-  # 8. Invalid integer parsing in get_i64
+  # 7. Invalid integer parsing
   argv_bad_int = Array[String].new
   argv_bad_int.push!("--jobs=abc")
   argv_bad_int.push!("main.dm")
-  m_bad = app.parse(argv_bad_int).unwrap
-  assert m_bad.get_i64("jobs").err?
+  m_bad = spec.parse(argv_bad_int).unwrap
+  assert m_bad.get_opt_i64("jobs").err?
 
-  puts "  [OK] std.cli: CliApp non-greedy flags, count/multi/env/default opts, subcommands, suggestions & --help passed"
+  puts "  [OK] std.os.cli: CliSpec + CliArgs (flags, counts, multi, env, subcommands, suggestions)"
+end
+
+def test_time_and_tzif
+  puts "  -- Part 3: std.os.time (Duration, Instant, DateTime & TZif TimeZone) --"
+
+  # Verified calendar & unit kernels
+  assert time.is_leap_year?(2024) && !time.is_leap_year?(2025) && !time.is_leap_year?(1900) && time.is_leap_year?(2000)
+  assert time.days_in_month(2024, 2) == 29 && time.days_in_month(2025, 2) == 28
+  assert time.secs_to_ns(5) == 5000000000
+  assert time.clamp_tz_offset(99999) == 86400
+
+  # Duration & Instant
+  d1 = Duration.from_ms(1500)
+  d2 = Duration.from_secs(2)
+  assert d1.as_ms == 1500 && d1.humanize == "1s 500ms"
+  assert d2.sub(d1).equals?(Duration.from_ms(500))
+  assert d1.compare(d2) == -1
+
+  t0 = Instant.now
+  time.sleep_ms(10)
+  assert t0.elapsed.as_ms >= 5
+
+  # DateTime ISO-8601, strftime format/parse, RFC 2822, UTC/offset conversions
+  dt = DateTime.parse_iso8601("2026-04-01T12:30:45Z").unwrap
+  assert dt.year == 2026 && dt.month == 4 && dt.day == 1 && dt.hour == 12 && dt.min == 30 && dt.sec == 45
+  assert dt.to_iso8601 == "2026-04-01T12:30:45Z"
+  assert dt.weekday_name == "Wednesday"
+  assert dt.day_of_year == 91
+
+  dt_tz = DateTime.parse_iso8601("2026-04-01T14:30:45+02:00").unwrap
+  assert dt_tz.equals?(dt)
+  assert dt_tz.to_utc.to_iso8601 == "2026-04-01T12:30:45Z"
+  assert DateTime.parse_iso8601("2025-02-29T00:00:00Z").err?
+
+  fmt_s = dt.format("%Y/%m/%d %H:%M:%S %Z")
+  assert fmt_s == "2026/04/01 12:30:45 UTC"
+  parsed_fmt = DateTime.parse(fmt_s.as_str, "%Y/%m/%d %H:%M:%S %Z").unwrap
+  assert parsed_fmt.equals?(dt)
+  assert dt.to_rfc2822 == "Wed, 01 Apr 2026 12:30:45 +0000"
+
+  epoch = DateTime.from_unix(0)
+  assert epoch.weekday == 4 && epoch.weekday_name == "Thursday"
+  assert epoch.add_secs(86400).to_iso8601 == "1970-01-02T00:00:00Z"
+
+  # now_utc & now_local sanity
+  now_u = DateTime.now_utc
+  now_l = DateTime.now_local
+  assert now_u.year >= 2025 && now_l.year >= 2025
+
+  # Pure RFC 8536 TZif TimeZone parser!
+  tz_utc = TimeZone.utc
+  assert tz_utc.offset_at(dt.to_unix) == 0_i32 && tz_utc.abbrev_at(dt.to_unix) == "UTC"
+
+  # Load real system TZif file if /usr/share/zoneinfo/America/New_York exists
+  ny_res = TimeZone.load("America/New_York")
+  if ny_res.ok?
+    ny = ny_res.unwrap
+    # Jan 15, 2026 12:00:00 UTC -> EST (-05:00 = -18000s, non-DST)
+    winter = DateTime.parse_iso8601("2026-01-15T12:00:00Z").unwrap.to_unix
+    assert ny.offset_at(winter) == -18000_i32
+    assert !ny.is_dst_at?(winter)
+    assert ny.abbrev_at(winter) == "EST"
+    ny_w = ny.to_local(winter)
+    assert ny_w.hour == 7 && ny_w.tz_name == "EST"
+
+    # Jul 15, 2026 12:00:00 UTC -> EDT (-04:00 = -14400s, DST)
+    summer = DateTime.parse_iso8601("2026-07-15T12:00:00Z").unwrap.to_unix
+    assert ny.offset_at(summer) == -14400_i32
+    assert ny.is_dst_at?(summer)
+    assert ny.abbrev_at(summer) == "EDT"
+    ny_s = ny.to_local(summer)
+    assert ny_s.hour == 8 && ny_s.tz_name == "EDT"
+  end
+  # Reject path traversal in IANA timezone name
+  assert TimeZone.load("../../etc/passwd").err?
+
+  puts "  [OK] std.os.time: Duration, Instant, DateTime format/parse & TZif TimeZone"
 end
 
 def main -> Int64
-  puts "=== Program 23: std.sanitize, std.process, std.shell & std.cli ==="
-  test_sanitize
-  test_process
-  test_shell
+  puts "=== Program 23: std.os.process, std.os.cli & std.os.time ==="
+  test_process_and_shell
   test_cli
-  puts "ALL PROCESS, SHELL, SANITIZE & CLI TESTS PASSED!"
+  test_time_and_tzif
+  puts "ALL PROGRAM 23 (PROCESS / SHELL / CLI / TIME) TESTS PASSED!"
   0
 end

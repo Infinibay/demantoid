@@ -37,28 +37,47 @@ impl StdCatalog {
         let Some(root) = std_root else {
             return catalog;
         };
-        let Ok(entries) = fs::read_dir(&root) else {
-            return catalog;
+        Self::scan_dir(&root, &root, &mut catalog.modules);
+        catalog
+    }
+
+    fn scan_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, StdModuleInfo>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if path.is_dir() {
+                Self::scan_dir(root, &path, out);
+                continue;
+            }
             if path.extension().and_then(|e| e.to_str()) != Some("dm") {
                 continue;
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
+            let mut segs = Vec::new();
+            for comp in rel.with_extension("").components() {
+                if let Some(s) = comp.as_os_str().to_str() {
+                    segs.push(s.to_string());
+                }
+            }
+            if segs.is_empty() {
+                continue;
+            }
+            let mod_name = segs.join(".");
             let Ok(source) = fs::read_to_string(&path) else {
                 continue;
             };
-            let summary = extract_header_summary(&source, stem);
+            let summary = extract_header_summary(&source, &mod_name);
             if let Ok(program) = parse_str(&source) {
                 let line_index = LineIndex::new(&source);
                 let uri = path_to_uri(&path);
-                catalog.modules.insert(
-                    stem.to_string(),
+                out.insert(
+                    mod_name.clone(),
                     StdModuleInfo {
-                        mod_name: stem.to_string(),
+                        mod_name,
                         path,
                         uri,
                         summary,
@@ -69,7 +88,6 @@ impl StdCatalog {
                 );
             }
         }
-        catalog
     }
 
     pub fn reload_if_needed(&mut self, candidate_root: Option<PathBuf>) {
@@ -185,7 +203,7 @@ fn collect_imports_for_lsp(
     out: &mut Vec<ImportedFile>,
 ) -> Result<(), Vec<Diagnostic>> {
     for dir in &program.directives {
-        if let Directive::Import { path, span } = dir {
+        if let Directive::Import { path, span, .. } = dir {
             let file_path = resolve_import_path(path, base_dir, std_root).ok_or_else(|| {
                 vec![Diagnostic::new(
                     format!("cannot resolve import `{}`", path.join(".")),
@@ -307,10 +325,14 @@ fn format_generic_params(generics: &[GenericParam]) -> String {
     let parts: Vec<String> = generics
         .iter()
         .map(|g| match g {
-            GenericParam::Type { name, bound, .. } => match bound {
-                Some(b) => format!("{name}: {}", format_type_expr(b)),
-                None => name.clone(),
-            },
+            GenericParam::Type { name, bounds, .. } => {
+                if bounds.is_empty() {
+                    name.clone()
+                } else {
+                    let bs: Vec<String> = bounds.iter().map(format_type_expr).collect();
+                    format!("{name}: {}", bs.join(" + "))
+                }
+            }
             GenericParam::Const { name, ty, .. } => {
                 format!("const {name}: {}", format_type_expr(ty))
             }

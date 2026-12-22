@@ -4,7 +4,6 @@
 #   dm run --verified programs/02_verified_bank_and_math.dm
 module VerifiedBankAndMath
 import std.math
-import std.string
 
 type PositiveU64 = UInt64 where self > 0
 
@@ -34,7 +33,7 @@ verified total def apply_discount(price: Int64, discount: Int64) -> res: Int64
 end
 
 def main -> Int64
-  puts section_banner("VERIFICACION FORMAL (LEAN 4) + EJECUCION NATIVA")
+  puts "=== VERIFICACION FORMAL (LEAN 4) + EJECUCION NATIVA ==="
 
   alice = Account.new(id: 1, balance: 1_000)
   bob   = Account.new(id: 2, balance: 250)
@@ -47,18 +46,19 @@ def main -> Int64
   assert bob.balance == 600
 
   # Funciones verificadas de std.math
-  puts "safe_div(100, 7)     = #{safe_div(100, 7)}"
-  puts "clamp_i64(150, 0, 100) = #{clamp_i64(150, 0, 100)}"
-  puts "abs_i64(-42)         = #{abs_i64(-42)}"
+  puts "safe_div(100, 7)       = #{math.safe_div(100, 7)}"
+  puts "clamp_i64(150, 0, 100) = #{math.clamp_i64(150, 0, 100)}"
+  puts "abs_i64(-42)           = #{math.abs_i64(-42)}"
   puts "apply_discount(80, 25) = #{apply_discount(80, 25)}"
-  puts "gcd(48, 18) = #{gcd(48, 18)}, lcm(12, 18) = #{lcm(12, 18)}, isqrt(144) = #{isqrt(144)}"
+  puts "gcd(48, 18) = #{math.gcd(48, 18)}, lcm(12, 18) = #{math.lcm(12, 18)}, isqrt(144) = #{math.isqrt(144)}"
 
-  assert safe_div(100, 7) == 14
-  assert clamp_i64(150, 0, 100) == 100
+  assert math.safe_div(100, 7) == 14
+  assert math.clamp_i64(150, 0, 100) == 100
+  assert math.abs_i64(-42) == 42
   assert apply_discount(80, 25) == 55
-  assert gcd(48, 18) == 6
-  assert lcm(12, 18) == 36
-  assert isqrt(144) == 12
+  assert math.gcd(48, 18) == 6
+  assert math.lcm(12, 18) == 36
+  assert math.isqrt(144) == 12
 
   0
 end

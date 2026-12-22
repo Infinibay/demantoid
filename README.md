@@ -1,15 +1,15 @@
-# **Demantoid v0.2** (Stdlib v1.0 · Generics · RAII · `task_scope` · LSP · IDE)
+# **Demantoid** (Pre-v1.0 · Jerarquía `std/` · Genéricos · Traits · RAII · OpenSSL TLS · Lean 4 · LSP)
 
-Lenguaje de programación compilado nativo (**x86, x86-64, ARM32, ARM64** vía **LLVM 23**) que combina:
-- **Ergonomía y claridad de Ruby** (`def ... end`, `@campo`, interpolación `"#{x}"`, predicados `?`, mutación `!`, bloques inlined `do |x| ... end` / `{ |x| ... }`).
-- **Memoria determinista sin GC y sin `<'a>`** (*Mutable Value Semantics* en 5 capas + **RAII automático por alcance léxico** con `impl Drop` en orden LIFO: `struct` dueño de sus campos, vistas de 2ª clase `Str` / `Bytes` / `view struct`, regiones léxicas `region do |arena|`, `Pool[T]` + `Handle[T]` generacionales y `no_alloc` para bare-metal).
-- **Sistema de tipos v0.2**: **genéricos monomorfizados** (`Box[T]`, `Pair[A, B]`, `impl[T]`, `identity[T]`, `swap![T]`), **`Option[T]` / `T?`** y **`Result[T, E]`** reales en LLVM (`Some`/`None`/`nil`/`Ok`/`Err`, `try`, `or return|next|break|fallback`, `??` perezoso, navegación segura `?.`/`&.`) y **payload enums** (`enum Shape = Circle(Float64) | Rect(Float64, Float64) | Empty`) con `match` exhaustivo.
-- **Concurrencia estructurada paralela (`task_scope`)**: hilos reales del sistema operativo (`pthreads`) con `task_scope do |s| ... s.spawn { ... } ... h.join ... end` y *auto-join* determinista al salir del bloque.
-- **Strings unificados de alto rendimiento**: `String` (ABI de 24B en 64-bit / 12B en 32-bit con `.rodata`, SSO 23B/11B, terminador `\0` gratis para C FFI y cero *subslice pinning leaks*) + `Str` (vista prestada con coerción automática) + `StringBuf` con *freeze* zero-copy O(1).
+Lenguaje de programación compilado nativo (**x86, x86-64, ARM32, ARM64, RISC-V 64, Wasm32** vía **LLVM 23**) que combina:
+- **Ergonomía y claridad de Ruby** (`def ... end`, `@campo`, interpolación `"#{x}"`, predicados `?`, mutación `!`, bloques inlined `do |x| ... end` / `{ |x| ... }`, llamadas calificadas por módulo `json.parse(...)`, `fs.read_string(...)`, `import std.data.json as j`).
+- **Memoria determinista sin GC y sin `<'a>`** (*Mutable Value Semantics* en 5 capas + **RAII automático por alcance léxico** con `impl Drop` en orden LIFO: `struct` dueño de sus campos, vistas de 2ª clase `Str` / `Bytes` / `Array[UInt8].as_bytes` zero-copy / `view struct`, regiones léxicas `region do |arena|`, `Pool[T]` + `Handle[T]` generacionales y `no_alloc` para bare-metal).
+- **Sistema de tipos con genéricos y traits sobre primitivos**: **genéricos monomorfizados** con bounds compuestos (`Map[K: Hashable + Equatable, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T: Comparable]`, `Channel[T]`, `BufReader[R: Reader]`, `sort![T: Comparable]`), traits implementados en tipos primitivos/builtins (`Int64`, `Float64`, `String`, `Str`, `Bytes`), **`Option[T]` / `T?`** y **`Result[T, E]`** estructurados (`IoError`, `ParseError`, `CryptoError`, `TlsError`, `DbError`), y **payload enums** con `match` exhaustivo.
+- **Concurrencia estructurada paralela (`task_scope`)**: hilos reales del sistema operativo (`pthreads`) con `task_scope do |s| ... s.spawn { ... } ... h.join ... end`, `Channel[T]`, `Locked[T]`, `OnceCell[T]` y `PollSet` multi-fd + `TimerQueue` O(log N).
+- **Strings y buffers unificados de alto rendimiento**: `String` (ABI de 24B en 64-bit / 12B en 32-bit con `.rodata`, SSO 23B/11B, terminador `\0` gratis para C FFI) + `Str` / `Bytes` zero-copy + `Array[UInt8].as_bytes` O(1) + `StringBuf` con *freeze* zero-copy O(1).
 - **Composición pura sin herencia**: `trait` + `impl`, monomorfización estática por defecto, `impl Trait via @campo`, `delegate :m to: @campo`, `enum ... via variants` y `extend` léxico.
-- **FFI C nativo de primera clase**: `extern_spec("lib", link: "m")`, alias idiomáticos `def c_hypot(...) -> Float64 as "hypot"`, `#[repr(C)]`, bloques auditables `trusted(reason: ...)`, `defer` determinista y `std.ffi`.
-- **Verificación formal matemática estilo Rattle + Lean 4**: contratos `requires`/`ensures`/`invariant`, `verified total def`, VIR funcional puro probado por el **kernel real de Lean 4** (**152 teoremas en 24 módulos de `std/`, 0 `sorry`**), bloqueo `specs.lock` contra *spec gaming* y auditoría TCB `dm audit`.
-- **Ecosistema IDE y Tooling integrado**: Language Server zero-dependency (`dm lsp`), formateador canónico (`dm fmt`), scaffolder (`dm init`), test runner nativo (`dm test`), extensión VSIX para Antigravity IDE / VS Code y Antigravity Agent Plugin.
+- **FFI C nativo de primera clase**: `extern_spec("ssl", link: "ssl")`, alias idiomáticos `def c_hypot(...) -> Float64 as "hypot"`, `#[repr(C)]`, bloques auditables `trusted(reason: ...)`, `defer` determinista y auto-link aislado por módulo importado.
+- **Verificación formal matemática estilo Rattle + Lean 4**: contratos `requires`/`ensures`/`invariant`, `verified total def`, VIR funcional puro probado por el **kernel real de Lean 4** (**319 teoremas no triviales en 44 módulos de `std/`, 0 `sorry`, 0 tautologías**), bloqueo `specs.lock` contra *spec gaming* y auditoría TCB `dm audit`.
+- **Ecosistema IDE y Tooling integrado**: Language Server zero-dependency (`dm lsp`), formateador canónico (`dm fmt`), scaffolder (`dm init`), test runner nativo (`dm test` + `std.test`), extensión VSIX para Antigravity IDE / VS Code y Antigravity Agent Plugin.
 
 ---
 
@@ -120,65 +120,21 @@ dm audit programs/16_c_ffi_library.dm
 
 ---
 
-## Librería Estándar Ruby-Style (`std/` — 38 módulos · 152 teoremas Lean 4 · 0 `sorry`)
+## Librería Estándar Jerárquica (`std/` — 62 módulos en 10 dominios + raíz · 319 teoremas Lean 4 no triviales · 0 `sorry`)
 
-### 1. Bajo Nivel (`no_alloc`), Binarios, Memoria y C FFI (9 módulos · 62 teoremas)
-
-| Módulo | Perfil | Lean 4 | Resumen |
-| :--- | :---: | :---: | :--- |
-| `std/prelude.dm` | `no_alloc`-clean | **12** | Traits base (`Printable`, `Describable`, `Resettable`, `Equatable`, `Comparable`, `Hashable`, `Default`) + predicados verificados (`even?`, `odd?`, `between?`, `in_range?`, `nonzero?`, `divisible_by?`) |
-| `std/bits.dm` | **`no_alloc`** | **15** | `Bits.*` hardware (`popcount`, `clz`, `ctz`), rotaciones, `BitSet64`/`BitSet256` en stack, alineamiento y aritmética saturada |
-| `std/endian.dm` | **`no_alloc`** | **8** | Pack/unpack BE/LE, `bswap16/32/64` y cursor binario zero-copy `view struct ByteReader` |
-| `std/checksum.dm` | **`no_alloc`** | **4** | `crc32_ieee` (tablas nibble/byte 4× unrolled), `crc16_ccitt`, `adler32`, `fletcher16`, `xor_checksum` |
-| `std/ringbuf.dm` | **`no_alloc`** | **4** | `RingBuf64`, `RingBuf256`, `RingBufI64` en stack con wrap bitmask branchless e índices circulares verificados |
-| `std/bytes.dm` | zero-copy | **2** | Comparación, búsqueda, conteo, `bytes_hexdump` y cotas verificadas de slices |
-| `std/region.dm` | arenas | **14** | Helpers verificados de alineamiento/padding/tamaños para `region do \|arena\|` y `region_format_bytes` |
-| `std/pool.dm` | pools | **3** | `GraphNode`, `PoolStats` y kernels generacionales verificados (`pool_slot_valid?`, `pool_next_gen`, `pool_next_cap`) |
-| `std/ffi.dm` | C FFI | — | Wrappers NULL-safe de `libc` (`strlen`, `atoi`, `abs`, `getpid`, `memcmp`) y memoria (`ffi_null`, `ffi_from_cstr`, `ffi_alloc`/`ffi_free`) |
-
-### 2. Sistemas, CLI, IO, Configs, Encoding, Criptografía, PRNG y Tiempo (13 módulos · 24 teoremas)
-
-| Módulo | Lean 4 | Resumen |
-| :--- | :---: | :--- |
-| `std/io.dm` | — | `read_text`, `write_text`, `append_text`, `remove_file`, `file_size`, `file_exists?`, `read_lines`/`write_lines`, `print_kv`, `print_divider` (0 alloc) |
-| `std/path.dm` | — | Ergonomía `Pathname` zero-copy (`path_join`, `path_dirname`, `path_basename`, `path_extname`, `path_stem`, `path_normalize`) |
-| `std/cli.dm` | — | `Env` (`cli_env_get`/`has?`, `cli_raw_args`) y parser `CliArgs` (`--flag`, `-f`, `--k=v`, `--k v`, `--`, posicionales) |
-| `std/conf.dm` | — | `.conf` / `.ini` / `.env` (con `export K=V`), `.casecmp?` sin allocs, `conf_sections`/`conf_keys` y `ConfBuilder` |
-| `std/toml.dm` | — | Tablas `[a.b]`, strings escapados, `Float64`, arrays inline, `toml_tables`/`toml_keys` y `TomlBuilder` |
-| `std/yaml.dm` | — | Secciones anidadas, listas `- item` y flow `[a, b]`, escapes, `Float64` y `YamlBuilder` |
-| `std/encoding.dm` | **6** | Hex (`hex_encode`/`decode`/`valid?`) y Base64 / Base64url RFC 4648 con longitudes verificadas |
-| `std/crypto.dm` | **2** | FNV-1a (32/64), DJB2, SHA-256 (FIPS 180-4, 8× unrolled), HMAC-SHA256 (RFC 4231) y comparación tiempo-constante `ct_eq?` |
-| `std/rand.dm` | **3** | PRNG determinista SplitMix64 (`Rng`), rangos/floats/barajado y `uuid_v4!` (RFC 4122) |
-| `std/time.dm` | **9** | `Duration`, `Stopwatch` monotónico, calendario civil UTC O(1) Howard Hinnant (`DateTime`, ISO-8601) y conversiones verificadas |
-| `std/log.dm` | **1** | `LogLevel` + `Logger` estructurado en texto plano o JSON con filtro verificado |
-| `std/semver.dm` | **3** | `SemVer` parser/formatter/comparator y rangos (`^`, `~`, `>=`, `<=`, `>`, `<`, `=`) con compatibilidad verificada |
-| `std/glob.dm` | — | `glob_match?` y `glob_filter` iterativos libres de ReDoS (`*`, `?`, `[a-z]`, `[!a-z]`, `**`) |
-
-### 3. Web, Ruby-Core, HashMap/Set, HTML/Markdown, JSON/URL/HTTP y ANSI TUI (10 módulos · 29 teoremas)
-
-| Módulo | Lean 4 | Resumen |
-| :--- | :---: | :--- |
-| `std/string.dm` | **8** | Suite Ruby (`str_split`, `str_lines`, `str_words`, `str_replace`, `ljust`/`rjust`/`center`, `chomp`, `truncate`, `snake`/`kebab`/`camel_case`) + ASCII verificado |
-| `std/map.dm` | **3** | `StrMap` y `IntMap` (con `.inc!` estilo Ruby `tally`) en Demantoid puro con open addressing + FNV-1a |
-| `std/set.dm` | — | `StrSet` y `IntSet` con álgebra de conjuntos (`union`, `intersection`, `difference`, `subset?`) |
-| `std/range.dm` | **6** | `IntRange` inclusivo/exclusivo con `contains?`, `clamp`, `overlap?`, `to_array` y `.sum` en O(1) |
-| `std/json.dm` | — | Validador estricto RFC 8259 (`json_valid?`), rutas anidadas, tipos, `JsonBuilder` y `JsonArrayBuilder` |
-| `std/url.dm` | **1** | `view struct UrlParts` zero-copy single-pass (`url_parse`), `url_encode`/`decode`, `url_join` y `QueryBuilder` |
-| `std/http.dm` | **7** | Clasificadores HTTP verificados, tabla de status/MIME, `view struct HttpReqLine`, headers case-insensitive y cookies |
-| `std/html.dm` | — | Escape seguro contra XSS (`html_write_escaped!`, `html_escape`/`unescape`) y `HtmlBuilder` |
-| `std/md.dm` | — | Markdown → HTML seguro contra XSS (bloquea `javascript:`/`data:`/`vbscript:`, H1–H6, listas ordenadas, `~~del~~`, `MdBuilder`) |
-| `std/ansi.dm` | **4** | Colores ANSI, `ansi_strip`, `progress_bar` (aritmética verificada) y `TableBuilder` con ancho automático |
-
-### 4. Data Science, Matemáticas, Estadística, Álgebra Lineal, Algoritmos y CSV (6 módulos · 37 teoremas)
-
-| Módulo | Lean 4 | Resumen |
-| :--- | :---: | :--- |
-| `std/math.dm` | **21** | Kernels enteros verificados (`abs`, `clamp`, `safe_div`, `div_ceil`, `mod_euclid`, `midpoint`, `saturating_*`, `sum_range` O(1)), teoría de números y suite `Float64` completa |
-| `std/array.dm` | — | Ergonomía Ruby (`min`/`max`/`sum`/`product`, `include?`, `index`, `take`/`drop`/`slice`, `uniq`, `concat`, `linspace`, `join_strings`/`join_f64`) |
-| `std/csv.dm` | — | CSV RFC 4180 quote-aware multilínea, escaneo SIMD zero-copy (`csv_cell`, `csv_get_by_header`), columnas tipadas (`str`/`f64`/`i64`) y `CsvBuilder` |
-| `std/algo.dm` | **4** | Quicksort iterativo Hoare + median-of-3 (stack fijo, 0 heap allocs), `bsearch`/`lower_bound`/`upper_bound`, `kth_smallest_f64`, Kadane, Levenshtein |
-| `std/stats.dm` | **5** | `WelfordStats` streaming, media/varianza/mediana/cuantiles/IQR, `Summary5`, regresión lineal OLS (`LinearFit`), Pearson, z-scores, EMA e histogramas |
-| `std/linalg.dm` | **7** | Vectores `Float64` (`dot`, normas, coseno, `ml_sigmoid`/`ml_relu`/`vec_softmax`) y `Matrix` densa row-major (`matmul` transpuesta 4× unrolled, `transpose`, `trace`, `det_2x2`/`3x3`) |
+| Dominio | Módulos | Destacados |
+| :--- | :--- | :--- |
+| **Raíz (3)** | `std.prelude`, `std.error`, `std.test` | Traits base (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) + impls en primitivos; `IoError` portable, `ParseError` con línea/columna, `CryptoError`, `TlsError`, `DbError`; framework `std.test` + `BenchTimer`. |
+| **`std.core.*` (6 · `no_alloc`)** | `bits`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc` (cross-compile `arm64`/`x86`/`arm32`/`riscv64`/`wasm32`); **84 teoremas Lean 4**; `RingBuf`, `PoolStats`, `MmioReg32/64`, CRC32 4× unrolled, y **vectores SIMD LLVM reales (`<4 x double>`, `<4 x float>`, `<4 x i32>`, `<16 x i8>`)**. |
+| **`std.col.*` (7 · genéricos)** | `iter`, `map`, `set`, `deque`, `array`, `algo`, `range` | 100% genéricos monomorfizados: `Iterator[T]`, `Map[K: Hashable + Equatable, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T: Comparable]`, `LruCache[K, V]`, `algo.sort![T]`, `algo.binary_search[T]`, `array.uniq`/`join`/`zip`, `IntRange`. |
+| **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | API Ruby limpia sin prefijos C; Unicode RFC 3629 con **case folding real (Latin/Griego/Cirílico), normalización NFC/NFD y grapheme clusters**; `fmt` consciente del ancho Unicode; motor **Regex Thompson NFA O(N·M)** con `ParseError`. |
+| **`std.io` / `std.io.*` (5)** | `std.io`, `bytes`, `fs`, `path`, `compress` | Traits componibles `Reader`/`Writer`/`Seeker` + `BufReader[R]`/`BufWriter[W]`/`Cursor`; `File` RAII con `IoError` portable; `ByteBuf.as_bytes` zero-copy; **DEFLATE con Dynamic Huffman (`btype=2`) + Gzip/Zlib/LZ4/TAR.GZ** interoperable byte a byte con `gzip -9`. |
+| **`std.os` / `std.os.*` (8)** | `std.os`, `sys`, `process`, `time`, `cli`, `term`, `log`, `ffi` | `os.env`/`args`/`cwd`/`pid` unificados; `OwnedFd`/`Pipe`/`Mmap`/señales; `Command`/`Child` RAII + `quote_arg`; `Duration` ns + `Instant` + **`DateTime` UTC/local + parser binario TZif (`/usr/share/zoneinfo`)**; `CliSpec`; `TableBuilder` UTF-8; `Logger` sobre `Writer`. |
+| **`std.sync.*` (6)** | `atomic`, `mutex`, `channel`, `thread`, `par`, `reactor` | `AtomicI64/Bool`, `Mutex`/`RwLock`/`Barrier`/`Semaphore`/`Locked[T]`/`OnceCell[T]`, **`Channel[T]` genérico** sobre `task_scope`, y **`PollSet` multi-fd + `TimerQueue` O(log N) sin leaks + `CancelToken`**. |
+| **`std.crypto` / `std.crypto.*` (4)** | `std.crypto`, `rand`, `encoding`, `uuid` | `zeroize!` volátil + `ct_eq?` con barrera C; SHA-256/512, **SHA3-256**, BLAKE2s, HMAC/HKDF/PBKDF2, ChaCha20-Poly1305, **AES-256-GCM constant-time puro**, **X25519** y **Ed25519** puros; CSPRNG + `rand.shuffle![T]`; Hex/Base64/Base32; UUID v4/v5/v7. |
+| **`std.net` / `std.net.*` (6)** | `std.net`, `dns`, `tls`, `url`, `http`, `ws` | IPv4 + **IPv6** (`IpAddr`, `TcpStream`/`UnixStream: Reader + Writer + Drop`); DNS RFC 1035; **OpenSSL TLS 1.2/1.3 real (`TlsStream`)** con auto-link aislado; **HTTP/HTTPS client** con chunked + gzip automático + router/server; WebSocket RFC 6455 sin SHA-1 duplicado. |
+| **`std.data.*` (7)** | `value`, `json`, `toml`, `yaml`, `csv`, `envfile`, `sqlite` | **DOM único `ValueArena` O(1)** compartido entre JSON/TOML/YAML con `ParseError` línea/columna; CSV streaming sobre `Writer`; `.env`/`.ini` sin colisiones; **SQLite3 con `SqlValue` (`Null`/`Int`/`Real`/`Text`/`Blob`), `PreparedStmt` RAII y transacciones**. |
+| **`std.math` / `std.math.*` (5)** | `std.math`, `decimal`, `bigint`, `stats`, `linalg` | Kernels verificados + `Complex`; `Decimal` `no_alloc`; `BigInt`; `WelfordStats`/OLS/Welch; `Matrix` acelerada con **SIMD LLVM (`Vec4f64`)**, LU/QR/Cholesky y FFT. |
 
 ---
 

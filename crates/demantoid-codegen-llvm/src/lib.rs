@@ -501,6 +501,9 @@ struct LlvmCodegen {
     analysis: ProgramAnalysis,
     stats: OptStats,
     all_items: Vec<Item>,
+    all_modules: Vec<(String, bool, Vec<Item>)>, // (mod_name, is_imported, items)
+    import_aliases: HashMap<String, String>,     // alias -> mod_name
+    current_module: String,
     consts: HashMap<String, i64>,
     type_aliases: HashMap<String, CgTy>,
     structs: HashMap<String, StructLayout>,
@@ -510,14 +513,16 @@ struct LlvmCodegen {
     payload_enums: HashMap<String, EnumLayout>,
     traits: HashMap<String, TraitDecl>,
     fn_metas: HashMap<String, FnMeta>,
+    module_fn_metas: HashMap<(String, String), FnMeta>,
     method_metas: HashMap<(String, String), FnMeta>,
     extern_fns: HashMap<(String, String), ExternFnMeta>,
-    generic_fns: HashMap<String, FnDecl>,
-    generic_impls: HashMap<String, Vec<ImplDecl>>,
+    generic_fns: HashMap<String, (String, FnDecl)>,
+    module_generic_fns: HashMap<(String, String), FnDecl>,
+    generic_impls: HashMap<String, Vec<(String, ImplDecl)>>,
     drop_impls: HashSet<String>,
     generic_drop_impls: HashSet<String>,
     monomorphized: HashSet<String>,
-    pending_monos: Vec<(String, FnDecl, Option<String>, HashMap<String, CgTy>)>,
+    pending_monos: Vec<(String, FnDecl, Option<String>, HashMap<String, CgTy>, String)>,
     extra_types: Vec<String>,
     outlined_fns: String,
     globals: String,
@@ -542,15 +547,34 @@ impl LlvmCodegen {
         stats: OptStats,
     ) -> Self {
         let mut all_items = Vec::new();
-        for p in &checked.imported_programs {
-            flatten_items(&p.items, &mut all_items);
+        let mut all_modules = Vec::new();
+        for (idx, p) in checked.imported_programs.iter().enumerate() {
+            let mut mod_items = Vec::new();
+            flatten_items(&p.items, &mut mod_items);
+            all_items.extend(mod_items.iter().cloned());
+            let mname = p
+                .module
+                .clone()
+                .unwrap_or_else(|| format!("__imp_{idx}"));
+            all_modules.push((mname, true, mod_items));
         }
-        flatten_items(&checked.program.items, &mut all_items);
+        let mut main_items = Vec::new();
+        flatten_items(&checked.program.items, &mut main_items);
+        all_items.extend(main_items.iter().cloned());
+        let main_mod = checked
+            .program
+            .module
+            .clone()
+            .unwrap_or_else(|| "__main".to_string());
+        all_modules.push((main_mod.clone(), false, main_items));
         Self {
             opts,
             analysis,
             stats,
             all_items,
+            all_modules,
+            import_aliases: checked.import_aliases.clone(),
+            current_module: main_mod,
             consts: HashMap::new(),
             type_aliases: HashMap::new(),
             structs: HashMap::new(),
@@ -560,9 +584,11 @@ impl LlvmCodegen {
             payload_enums: HashMap::new(),
             traits: HashMap::new(),
             fn_metas: HashMap::new(),
+            module_fn_metas: HashMap::new(),
             method_metas: HashMap::new(),
             extern_fns: HashMap::new(),
             generic_fns: HashMap::new(),
+            module_generic_fns: HashMap::new(),
             generic_impls: HashMap::new(),
             drop_impls: HashSet::new(),
             generic_drop_impls: HashSet::new(),
@@ -661,14 +687,18 @@ impl LlvmCodegen {
     fn generate(&mut self) -> Result<String, Vec<Diagnostic>> {
         self.collect_metadata();
 
-        // Emit functions & methods
-        let items = self.all_items.clone();
-        for item in &items {
-            self.emit_item(item)?;
+        // Emit functions & methods per module so module-local lookups & mangling stay isolated
+        let modules = self.all_modules.clone();
+        for (mod_name, is_imported, mod_items) in &modules {
+            self.current_module = mod_name.clone();
+            for item in mod_items {
+                self.emit_item_in_module(item, mod_name, *is_imported)?;
+            }
         }
 
         // Emit any generic or trait-polymorphic monomorphized functions/methods requested by call sites
-        while let Some((mono_name, fdecl, owner, subst)) = self.pending_monos.pop() {
+        while let Some((mono_name, fdecl, owner, subst, mod_ctx)) = self.pending_monos.pop() {
+            self.current_module = mod_ctx;
             self.emit_fn_decl(&fdecl, owner.as_deref(), Some(&mono_name), &subst)?;
         }
 
@@ -910,6 +940,7 @@ declare void @dm_array_reverse(ptr) #7
 declare void @dm_array_free(ptr) #9
 declare ptr @dm_rt_array_data_ptr(ptr) #2
 declare void @dm_rt_array_resize_u8(ptr, {sz}) #0
+declare void @dm_rt_bytes_to_array(ptr, ptr) #10
 declare void @dm_rt_pool_new(ptr, {sz}) #3
 declare void @dm_rt_pool_insert(ptr, ptr, ptr) #0
 declare i1 @dm_rt_pool_contains(ptr, ptr) #5
@@ -1005,6 +1036,15 @@ declare double @llvm.fabs.f64(double)
 declare double @llvm.floor.f64(double)
 declare double @llvm.ceil.f64(double)
 declare double @llvm.round.f64(double)
+declare <4 x double> @llvm.fma.v4f64(<4 x double>, <4 x double>, <4 x double>)
+declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
+declare double @llvm.vector.reduce.fadd.v4f64(double, <4 x double>)
+declare float @llvm.vector.reduce.fadd.v4f32(float, <4 x float>)
+declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)
+declare <4 x double> @llvm.minnum.v4f64(<4 x double>, <4 x double>)
+declare <4 x double> @llvm.maxnum.v4f64(<4 x double>, <4 x double>)
+declare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)
+declare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)
 declare void @llvm.assume(i1)"#
         );
         let mut declared = HashSet::new();
@@ -1176,109 +1216,137 @@ declare void @llvm.assume(i1)"#
                 );
             }
         }
-        // Pass 3: function and method signatures
-        for item in &items {
-            match &item.kind {
-                ItemKind::Fn(f) => {
-                    if !f.generics.is_empty() || self.fn_has_trait_param(f) {
-                        self.generic_fns.insert(f.name.clone(), f.clone());
-                    } else {
-                        let meta = self.build_fn_meta(f, None, None, &HashMap::new());
-                        self.fn_metas.insert(f.name.clone(), meta);
-                    }
-                }
-                ItemKind::Impl(im) => {
-                    let target = self.type_ident(&im.target_ty);
-                    let is_drop = im
-                        .trait_ty
-                        .as_ref()
-                        .is_some_and(|tr| self.type_ident(tr) == "Drop");
-                    if !im.generics.is_empty() || self.generic_structs.contains_key(&target) {
-                        self.generic_impls
-                            .entry(target.clone())
-                            .or_default()
-                            .push(im.clone());
-                        if is_drop {
-                            self.generic_drop_impls.insert(target);
-                        }
-                        continue;
-                    }
-                    if is_drop {
-                        self.drop_impls.insert(target.clone());
-                    }
-                    for m in &im.methods {
-                        let meta = self.build_fn_meta(m, Some(&target), None, &HashMap::new());
-                        self.method_metas
-                            .insert((target.clone(), m.name.clone()), meta);
-                    }
-                    // Register delegated methods (`via @field` and `delegate :m to: @field`)
-                    if let (Some(tr_ty), Some(ImplVia::Field(field_name))) = (&im.trait_ty, &im.via)
-                    {
-                        let tr_name = self.type_ident(tr_ty);
-                        if let Some(tr_decl) = self.traits.get(&tr_name).cloned() {
-                            for tm in &tr_decl.methods {
-                                let meta =
-                                    self.build_fn_meta(tm, Some(&target), None, &HashMap::new());
-                                self.method_metas
-                                    .insert((target.clone(), tm.name.clone()), meta);
+        // Pass 3: function and method signatures (module-scoped to guarantee zero symbol collisions!)
+        let modules = self.all_modules.clone();
+        for (mod_name, is_imported, mod_items) in &modules {
+            for item in mod_items {
+                match &item.kind {
+                    ItemKind::Fn(f) => {
+                        if !f.generics.is_empty() || self.fn_has_trait_param(f) {
+                            self.module_generic_fns
+                                .insert((mod_name.clone(), f.name.clone()), f.clone());
+                            if !is_imported || f.modifiers.is_pub {
+                                self.generic_fns
+                                    .insert(f.name.clone(), (mod_name.clone(), f.clone()));
+                            }
+                        } else {
+                            let ov_name = if *is_imported && f.name != "main" {
+                                Some(format!(
+                                    "dm_mod_{}__{}",
+                                    sanitize_sym(mod_name),
+                                    sanitize_sym(&f.name)
+                                ))
+                            } else {
+                                None
+                            };
+                            let meta =
+                                self.build_fn_meta(f, None, ov_name.as_deref(), &HashMap::new());
+                            self.module_fn_metas
+                                .insert((mod_name.clone(), f.name.clone()), meta.clone());
+                            if !is_imported || f.modifiers.is_pub {
+                                self.fn_metas.insert(f.name.clone(), meta);
                             }
                         }
-                        let _ = field_name;
                     }
-                    for d in &im.delegates {
-                        if let Some(layout) = self.structs.get(&target).cloned() {
-                            if let Some((_, CgTy::Struct(ft))) =
-                                layout.fields.iter().find(|(n, _)| n == &d.target_field)
-                            {
-                                for mname in &d.methods {
-                                    if let Some(orig) =
-                                        self.method_metas.get(&(ft.clone(), mname.clone())).cloned()
-                                    {
-                                        let mut forwarded = orig;
-                                        forwarded.llvm_name =
-                                            format!("dm_{target}__{}", sanitize_sym(mname));
-                                        forwarded.is_method_of = Some(target.clone());
-                                        self.method_metas
-                                            .insert((target.clone(), mname.clone()), forwarded);
+                    ItemKind::Impl(im) => {
+                        let target = self.type_ident(&im.target_ty);
+                        let is_drop = im
+                            .trait_ty
+                            .as_ref()
+                            .is_some_and(|tr| self.type_ident(tr) == "Drop");
+                        if !im.generics.is_empty() || self.generic_structs.contains_key(&target) {
+                            self.generic_impls
+                                .entry(target.clone())
+                                .or_default()
+                                .push((mod_name.clone(), im.clone()));
+                            if is_drop {
+                                self.generic_drop_impls.insert(target);
+                            }
+                            continue;
+                        }
+                        if is_drop {
+                            self.drop_impls.insert(target.clone());
+                        }
+                        for m in &im.methods {
+                            let meta = self.build_fn_meta(m, Some(&target), None, &HashMap::new());
+                            self.method_metas
+                                .insert((target.clone(), m.name.clone()), meta);
+                        }
+                        // Register delegated methods (`via @field` and `delegate :m to: @field`)
+                        if let (Some(tr_ty), Some(ImplVia::Field(field_name))) =
+                            (&im.trait_ty, &im.via)
+                        {
+                            let tr_name = self.type_ident(tr_ty);
+                            if let Some(tr_decl) = self.traits.get(&tr_name).cloned() {
+                                for tm in &tr_decl.methods {
+                                    let meta = self.build_fn_meta(
+                                        tm,
+                                        Some(&target),
+                                        None,
+                                        &HashMap::new(),
+                                    );
+                                    self.method_metas
+                                        .insert((target.clone(), tm.name.clone()), meta);
+                                }
+                            }
+                            let _ = field_name;
+                        }
+                        for d in &im.delegates {
+                            if let Some(layout) = self.structs.get(&target).cloned() {
+                                if let Some((_, CgTy::Struct(ft))) =
+                                    layout.fields.iter().find(|(n, _)| n == &d.target_field)
+                                {
+                                    for mname in &d.methods {
+                                        if let Some(orig) = self
+                                            .method_metas
+                                            .get(&(ft.clone(), mname.clone()))
+                                            .cloned()
+                                        {
+                                            let mut forwarded = orig;
+                                            forwarded.llvm_name =
+                                                format!("dm_{target}__{}", sanitize_sym(mname));
+                                            forwarded.is_method_of = Some(target.clone());
+                                            self.method_metas
+                                                .insert((target.clone(), mname.clone()), forwarded);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                ItemKind::ExternSpec(es) => {
-                    for m in &es.methods {
-                        let params: Vec<(ParamMode, String, CgTy)> = m
-                            .params
-                            .iter()
-                            .filter_map(|p| match p {
-                                Param::Regular { mode, name, ty, .. } => {
-                                    Some((*mode, name.clone(), self.lower_type(ty, &HashMap::new())))
-                                }
-                                Param::Uses { .. } => None,
-                            })
-                            .collect();
-                        let ret = m
-                            .ret
-                            .as_ref()
-                            .map(|r| self.lower_type(&r.ty, &HashMap::new()))
-                            .unwrap_or(CgTy::Void);
-                        let c_name = m
-                            .extern_alias
-                            .clone()
-                            .unwrap_or_else(|| m.name.clone());
-                        self.extern_fns.insert(
-                            (es.lib_name.clone(), m.name.clone()),
-                            ExternFnMeta {
-                                lib_name: es.lib_name.clone(),
-                                c_name,
-                                params,
-                                ret,
-                            },
-                        );
+                    ItemKind::ExternSpec(es) => {
+                        for m in &es.methods {
+                            let params: Vec<(ParamMode, String, CgTy)> = m
+                                .params
+                                .iter()
+                                .filter_map(|p| match p {
+                                    Param::Regular { mode, name, ty, .. } => Some((
+                                        *mode,
+                                        name.clone(),
+                                        self.lower_type(ty, &HashMap::new()),
+                                    )),
+                                    Param::Uses { .. } => None,
+                                })
+                                .collect();
+                            let ret = m
+                                .ret
+                                .as_ref()
+                                .map(|r| self.lower_type(&r.ty, &HashMap::new()))
+                                .unwrap_or(CgTy::Void);
+                            let c_name = m.extern_alias.clone().unwrap_or_else(|| m.name.clone());
+                            self.extern_fns.insert(
+                                (es.lib_name.clone(), m.name.clone()),
+                                ExternFnMeta {
+                                    lib_name: es.lib_name.clone(),
+                                    c_name,
+                                    params,
+                                    ret,
+                                },
+                            );
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -1374,7 +1442,7 @@ declare void @llvm.assume(i1)"#
         }
         let (base_name, subst) = self.struct_generics_origin.get(mangled_struct)?.clone();
         let impls = self.generic_impls.get(&base_name)?.clone();
-        for im in impls {
+        for (im_mod, im) in impls {
             if let Some(m) = im.methods.iter().find(|m| m.name == method_name) {
                 let mono_fn = format!("dm_{mangled_struct}__{}", sanitize_sym(&m.name));
                 let meta = self.build_fn_meta(m, Some(mangled_struct), Some(&mono_fn), &subst);
@@ -1386,6 +1454,7 @@ declare void @llvm.assume(i1)"#
                         m.clone(),
                         Some(mangled_struct.to_string()),
                         subst,
+                        im_mod,
                     ));
                 }
                 return Some(meta);
@@ -1484,6 +1553,57 @@ declare void @llvm.assume(i1)"#
         })
     }
 
+    fn is_builtin_impl_target(name: &str) -> bool {
+        matches!(
+            name,
+            "Int" | "Int64" | "I64" | "Int32" | "I32" | "Int16" | "I16" | "Int8" | "I8"
+            | "UInt" | "UInt64" | "U64" | "Size" | "USize" | "UInt32" | "U32"
+            | "UInt16" | "U16" | "UInt8" | "U8" | "Byte"
+            | "Float" | "Float64" | "F64" | "Float32" | "F32"
+            | "Bool" | "Char" | "String" | "Str" | "Bytes"
+        )
+    }
+
+    fn owner_cgty(&self, owner: &str) -> CgTy {
+        match owner {
+            "Int" | "Int64" | "I64" => CgTy::I64,
+            "Int32" | "I32" | "Char" => CgTy::I32,
+            "Int16" | "I16" => CgTy::I16,
+            "Int8" | "I8" => CgTy::I8,
+            "UInt" | "UInt64" | "U64" | "Size" | "USize" => CgTy::U64,
+            "UInt32" | "U32" => CgTy::U32,
+            "UInt16" | "U16" => CgTy::U16,
+            "UInt8" | "U8" | "Byte" => CgTy::U8,
+            "Float" | "Float64" | "F64" => CgTy::F64,
+            "Float32" | "F32" => CgTy::F32,
+            "Bool" => CgTy::I1,
+            "String" => CgTy::DmString,
+            "Str" => CgTy::DmStr,
+            "Bytes" => CgTy::DmBytes,
+            _ => CgTy::Struct(owner.to_string()),
+        }
+    }
+
+    fn cgty_builtin_name(ty: &CgTy) -> Option<&'static str> {
+        match ty {
+            CgTy::I64 => Some("Int64"),
+            CgTy::I32 => Some("Int32"),
+            CgTy::I16 => Some("Int16"),
+            CgTy::I8 => Some("Int8"),
+            CgTy::U64 => Some("UInt64"),
+            CgTy::U32 => Some("UInt32"),
+            CgTy::U16 => Some("UInt16"),
+            CgTy::U8 => Some("UInt8"),
+            CgTy::F64 => Some("Float64"),
+            CgTy::F32 => Some("Float32"),
+            CgTy::I1 => Some("Bool"),
+            CgTy::DmString => Some("String"),
+            CgTy::DmStr => Some("Str"),
+            CgTy::DmBytes => Some("Bytes"),
+            _ => None,
+        }
+    }
+
     fn build_fn_meta(
         &mut self,
         f: &FnDecl,
@@ -1491,12 +1611,18 @@ declare void @llvm.assume(i1)"#
         override_name: Option<&str>,
         subst: &HashMap<String, CgTy>,
     ) -> FnMeta {
+        let mut eff_subst = subst.clone();
+        if let Some(o) = owner {
+            eff_subst
+                .entry("Self".to_string())
+                .or_insert_with(|| self.owner_cgty(o));
+        }
         let params: Vec<(ParamMode, String, CgTy)> = f
             .params
             .iter()
             .filter_map(|p| match p {
                 Param::Regular { mode, name, ty, .. } => {
-                    Some((*mode, name.clone(), self.lower_type(ty, subst)))
+                    Some((*mode, name.clone(), self.lower_type(ty, &eff_subst)))
                 }
                 Param::Uses { .. } => None,
             })
@@ -1504,7 +1630,7 @@ declare void @llvm.assume(i1)"#
         let ret = f
             .ret
             .as_ref()
-            .map(|r| self.lower_type(&r.ty, subst))
+            .map(|r| self.lower_type(&r.ty, &eff_subst))
             .unwrap_or(CgTy::Void);
         let llvm_name = if let Some(ov) = override_name {
             ov.to_string()
@@ -1680,18 +1806,33 @@ declare void @llvm.assume(i1)"#
         }
     }
 
-    fn emit_item(&mut self, item: &Item) -> Result<(), Vec<Diagnostic>> {
+    fn emit_item_in_module(
+        &mut self,
+        item: &Item,
+        mod_name: &str,
+        is_imported: bool,
+    ) -> Result<(), Vec<Diagnostic>> {
         match &item.kind {
             ItemKind::Fn(f) => {
                 if !self.fn_has_trait_param(f) && f.generics.is_empty() && f.body.is_some() {
-                    self.emit_fn_decl(f, None, None, &HashMap::new())?;
+                    let ov = if is_imported && f.name != "main" {
+                        Some(format!(
+                            "dm_mod_{}__{}",
+                            sanitize_sym(mod_name),
+                            sanitize_sym(&f.name)
+                        ))
+                    } else {
+                        None
+                    };
+                    self.emit_fn_decl(f, None, ov.as_deref(), &HashMap::new())?;
                 }
             }
             ItemKind::Impl(im) => {
                 let target = self.type_ident(&im.target_ty);
                 if !im.generics.is_empty()
                     || self.generic_structs.contains_key(&target)
-                    || !self.structs.contains_key(&target)
+                    || (!self.structs.contains_key(&target)
+                        && !Self::is_builtin_impl_target(&target))
                 {
                     return Ok(());
                 }
@@ -1957,9 +2098,28 @@ declare void @llvm.assume(i1)"#
             task_scopes: Vec::new(),
             loop_stack: Vec::new(),
             terminated: false,
-            subst: subst.clone(),
+            subst: {
+                let mut s = subst.clone();
+                if let Some(o) = owner {
+                    s.entry("Self".to_string())
+                        .or_insert_with(|| self.owner_cgty(o));
+                }
+                s
+            },
             expected_ty: None,
         };
+
+        // Bind `self` inside impl methods (works for both structs AND primitive/builtin trait impls!)
+        if let Some(o) = owner {
+            let sty = self.owner_cgty(o);
+            fctx.locals.insert(
+                "self".to_string(),
+                LocalSlot {
+                    ptr: "%self".to_string(),
+                    ty: sty,
+                },
+            );
+        }
 
         // Bind parameters into local slots
         for (mode, pname, pty) in &meta.params {
@@ -3019,7 +3179,9 @@ declare void @llvm.assume(i1)"#
                     AssignTarget::Expr(lhs) => {
                         match (&lhs.kind, op) {
                             (ExprKind::Ident(name), AssignOp::Assign) => {
-                                if let Some(existing) = fctx.locals.get(name).cloned() {
+                                if matches!(rhs.ty, CgTy::Void) {
+                                    // Void expression assigned (e.g., `_ = try fn_returning_unit`) — nothing to store
+                                } else if let Some(existing) = fctx.locals.get(name).cloned() {
                                     if fresh && self.is_droppable(&existing.ty) {
                                         self.mark_expr_escaped(value, fctx);
                                     }
@@ -3832,8 +3994,13 @@ declare void @llvm.assume(i1)"#
                         return self.emit_direct_call(&meta, Some("%self"), &[], fctx);
                     }
                 }
-                // 0-arg free function
-                if let Some(meta) = self.fn_metas.get(name).cloned() {
+                // 0-arg free function (module-local first, then global public)
+                if let Some(meta) = self
+                    .module_fn_metas
+                    .get(&(self.current_module.clone(), name.clone()))
+                    .cloned()
+                    .or_else(|| self.fn_metas.get(name).cloned())
+                {
                     return self.emit_direct_call(&meta, None, &[], fctx);
                 }
                 Val {
@@ -4102,12 +4269,41 @@ declare void @llvm.assume(i1)"#
                     {
                         return self.emit_extern_call(&emeta, &[], fctx);
                     }
+                    if let Some(target_mod) = self.import_aliases.get(tname).cloned() {
+                        if let Some(meta) = self
+                            .module_fn_metas
+                            .get(&(target_mod, field.clone()))
+                            .cloned()
+                        {
+                            return self.emit_direct_call(&meta, None, &[], fctx);
+                        }
+                    }
                     if let Some(meta) = self
                         .method_metas
                         .get(&(tname.clone(), field.clone()))
                         .cloned()
                     {
                         return self.emit_direct_call(&meta, Some("null"), &[], fctx);
+                    }
+                }
+                // Static 0-arg methods on generic structs: e.g. `Map[String, Int64].new`, `Set[T].new`
+                if let ExprKind::Call {
+                    callee: inner_callee,
+                    type_args: base_targs,
+                    ..
+                } = &base.kind
+                {
+                    if let ExprKind::Ident(bname) = &inner_callee.kind {
+                        if self.generic_structs.contains_key(bname) {
+                            let mangled = self.instantiate_struct_from_type_args(
+                                bname,
+                                base_targs,
+                                &fctx.subst,
+                            );
+                            if let Some(meta) = self.ensure_generic_method(&mangled, field) {
+                                return self.emit_direct_call(&meta, Some("null"), &[], fctx);
+                            }
+                        }
                     }
                 }
                 // Check static constructor `StringBuf.new`, `Array[T].new`, `Pool[T].new`
@@ -4754,76 +4950,32 @@ declare void @llvm.assume(i1)"#
                 }
             }
 
-            // Regular function
-            if let Some(meta) = self.fn_metas.get(name).cloned() {
+            // Regular function: check module-local first (private + public), then global public
+            if let Some(meta) = self
+                .module_fn_metas
+                .get(&(self.current_module.clone(), name.clone()))
+                .cloned()
+                .or_else(|| self.fn_metas.get(name).cloned())
+            {
                 return self.emit_direct_call(&meta, None, args, fctx);
             }
 
             // Generic or trait-polymorphic function -> monomorphize on demand!
-            if let Some(gdecl) = self.generic_fns.get(name).cloned() {
-                let mut eval_args = Vec::new();
-                for (i, a) in args.iter().enumerate() {
-                    let is_mut = gdecl
-                        .params
-                        .get(i)
-                        .is_some_and(|p| matches!(p, Param::Regular { mode: ParamMode::Mut, .. }));
-                    if is_mut {
-                        let inner = match &a.value.kind {
-                            ExprKind::Unary {
-                                op: UnaryOp::Mut,
-                                expr,
-                            } => expr.as_ref(),
-                            _ => &a.value,
-                        };
-                        if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
-                            eval_args.push(Val { reg: ptr, ty });
-                            continue;
-                        }
-                    }
-                    eval_args.push(self.emit_expr(&a.value, fctx));
-                }
-                let mut subst = HashMap::new();
-                let mut generic_names = HashSet::new();
-                for (i, gp) in gdecl.generics.iter().enumerate() {
-                    if let GenericParam::Type { name: gp_name, .. } = gp {
-                        generic_names.insert(gp_name.clone());
-                        if let Some(TypeArg::Type(t)) = type_args.get(i) {
-                            let cty = self.lower_type(t, &fctx.subst);
-                            subst.insert(gp_name.clone(), cty);
-                        }
-                    }
-                }
-                for (p, av) in gdecl.params.iter().zip(eval_args.iter()) {
-                    if let Param::Regular { ty, .. } = p {
-                        self.unify_type_expr(ty, &av.ty, &generic_names, &mut subst);
-                    }
-                }
-                let mut suffix_parts = Vec::new();
-                if !gdecl.generics.is_empty() {
-                    for gp in &gdecl.generics {
-                        if let GenericParam::Type { name: gp_name, .. } = gp {
-                            let cty = subst.get(gp_name).cloned().unwrap_or(CgTy::I64);
-                            suffix_parts.push(cty.mangle());
-                        }
-                    }
-                } else {
-                    for p in &gdecl.params {
-                        if let Param::Regular { ty, .. } = p {
-                            let tname = self.type_ident(ty);
-                            if self.traits.contains_key(&tname) {
-                                if let Some(cty) = subst.get(&tname) {
-                                    suffix_parts.push(cty.mangle());
-                                }
-                            }
-                        }
-                    }
-                }
-                let mono_name = format!("dm_fn_{}__{}", sanitize_sym(name), suffix_parts.join("_"));
-                let meta = self.build_fn_meta(&gdecl, None, Some(&mono_name), &subst);
-                if self.monomorphized.insert(mono_name.clone()) {
-                    self.pending_monos.push((mono_name, gdecl, None, subst));
-                }
-                return self.emit_direct_call_with_vals(&meta, None, eval_args, fctx);
+            if let Some((gmod, gdecl)) = self
+                .module_generic_fns
+                .get(&(self.current_module.clone(), name.clone()))
+                .cloned()
+                .map(|g| (self.current_module.clone(), g))
+                .or_else(|| self.generic_fns.get(name).cloned())
+            {
+                return self.emit_generic_fn_call(
+                    &gdecl,
+                    None,
+                    type_args,
+                    args,
+                    fctx,
+                    &gmod,
+                );
             }
         }
 
@@ -4840,7 +4992,7 @@ declare void @llvm.assume(i1)"#
                 fctx.expected_ty = prev_exp;
                 return self.emit_safe_nav(bval, field, args, block, fctx);
             }
-            // Static namespace builtins: `File.*`, `Math.*`, `Bits.*`, `Clock.*`, `Env.*`, `Ffi.*`, and `extern_spec` libs!
+            // Static namespace builtins: `File.*`, `Math.*`, `Bits.*`, `Simd.*`, `Clock.*`, `Env.*`, `Ffi.*`, `extern_spec` libs, and qualified module calls (`fs.read_string`)!
             if let ExprKind::Ident(bname) = &base.kind {
                 match bname.as_str() {
                     "File"
@@ -4853,6 +5005,7 @@ declare void @llvm.assume(i1)"#
                     }
                     "Math" => return self.emit_math_call(field, args, fctx),
                     "Bits" => return self.emit_bits_call(field, args, fctx),
+                    "Simd" => return self.emit_simd_call(field, args, fctx),
                     "Clock" => return self.emit_clock_call(field, args, fctx),
                     "Env" => return self.emit_env_call(field, args, fctx),
                     "Ffi" => return self.emit_ffi_call(field, args, fctx),
@@ -4865,7 +5018,48 @@ declare void @llvm.assume(i1)"#
                 {
                     return self.emit_extern_call(&emeta, args, fctx);
                 }
-                // Static methods on struct types (e.g. `GraphNode.root(...)`, `JsonBuilder.object()`)
+                // Qualified module function call: e.g. `json.parse(s)`, `fs.read_string(p)`
+                if let Some(target_mod) = self.import_aliases.get(bname).cloned() {
+                    if let Some(meta) = self
+                        .module_fn_metas
+                        .get(&(target_mod.clone(), field.clone()))
+                        .cloned()
+                    {
+                        return self.emit_direct_call(&meta, None, args, fctx);
+                    }
+                    if let Some(gdecl) = self
+                        .module_generic_fns
+                        .get(&(target_mod.clone(), field.clone()))
+                        .cloned()
+                    {
+                        return self.emit_generic_fn_call(
+                            &gdecl,
+                            Some(&target_mod),
+                            type_args,
+                            args,
+                            fctx,
+                            &target_mod,
+                        );
+                    }
+                }
+                // Static methods on generic type param (e.g. `K.default` inside `impl[K, V]`)
+                if let Some(sub_ty) = fctx.subst.get(bname).cloned() {
+                    let concrete_name = match &sub_ty {
+                        CgTy::Struct(s) => Some(s.clone()),
+                        other => Self::cgty_builtin_name(other).map(|s| s.to_string()),
+                    };
+                    if let Some(cname) = concrete_name {
+                        if let Some(meta) = self
+                            .method_metas
+                            .get(&(cname.clone(), field.clone()))
+                            .cloned()
+                            .or_else(|| self.ensure_generic_method(&cname, field))
+                        {
+                            return self.emit_direct_call(&meta, Some("null"), args, fctx);
+                        }
+                    }
+                }
+                // Static methods on struct or primitive types (e.g. `GraphNode.root(...)`, `Int64.default`)
                 let has_named = args.iter().any(|a| a.name.is_some());
                 if !(field == "new" && has_named) {
                     if let Some(meta) = self
@@ -5253,6 +5447,261 @@ declare void @llvm.assume(i1)"#
                 reg: "0".to_string(),
                 ty: CgTy::U64,
             },
+        }
+    }
+
+    fn emit_generic_fn_call(
+        &mut self,
+        gdecl: &FnDecl,
+        mod_prefix: Option<&str>,
+        type_args: &[TypeArg],
+        args: &[Arg],
+        fctx: &mut FnEmitCtx,
+        mod_ctx: &str,
+    ) -> Val {
+        let mut eval_args = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let is_mut = gdecl
+                .params
+                .get(i)
+                .is_some_and(|p| matches!(p, Param::Regular { mode: ParamMode::Mut, .. }));
+            if is_mut {
+                let inner = match &a.value.kind {
+                    ExprKind::Unary {
+                        op: UnaryOp::Mut,
+                        expr,
+                    } => expr.as_ref(),
+                    _ => &a.value,
+                };
+                if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
+                    eval_args.push(Val { reg: ptr, ty });
+                    continue;
+                }
+            }
+            eval_args.push(self.emit_expr(&a.value, fctx));
+        }
+        let mut subst = HashMap::new();
+        let mut generic_names = HashSet::new();
+        for (i, gp) in gdecl.generics.iter().enumerate() {
+            if let GenericParam::Type { name: gp_name, .. } = gp {
+                generic_names.insert(gp_name.clone());
+                if let Some(TypeArg::Type(t)) = type_args.get(i) {
+                    let cty = self.lower_type(t, &fctx.subst);
+                    subst.insert(gp_name.clone(), cty);
+                }
+            }
+        }
+        for (p, av) in gdecl.params.iter().zip(eval_args.iter()) {
+            if let Param::Regular { ty, .. } = p {
+                self.unify_type_expr(ty, &av.ty, &generic_names, &mut subst);
+            }
+        }
+        let mut suffix_parts = Vec::new();
+        if !gdecl.generics.is_empty() {
+            for gp in &gdecl.generics {
+                if let GenericParam::Type { name: gp_name, .. } = gp {
+                    let cty = subst.get(gp_name).cloned().unwrap_or(CgTy::I64);
+                    suffix_parts.push(cty.mangle());
+                }
+            }
+        } else {
+            for p in &gdecl.params {
+                if let Param::Regular { ty, .. } = p {
+                    let tname = self.type_ident(ty);
+                    if self.traits.contains_key(&tname) {
+                        if let Some(cty) = subst.get(&tname) {
+                            suffix_parts.push(cty.mangle());
+                        }
+                    }
+                }
+            }
+        }
+        let mono_name = if let Some(mp) = mod_prefix {
+            format!(
+                "dm_mod_{}__{}__{}",
+                sanitize_sym(mp),
+                sanitize_sym(&gdecl.name),
+                suffix_parts.join("_")
+            )
+        } else {
+            format!(
+                "dm_fn_{}__{}",
+                sanitize_sym(&gdecl.name),
+                suffix_parts.join("_")
+            )
+        };
+        let meta = self.build_fn_meta(gdecl, None, Some(&mono_name), &subst);
+        if self.monomorphized.insert(mono_name.clone()) {
+            self.pending_monos
+                .push((mono_name, gdecl.clone(), None, subst, mod_ctx.to_string()));
+        }
+        self.emit_direct_call_with_vals(&meta, None, eval_args, fctx)
+    }
+
+    fn emit_simd_call(&mut self, method: &str, args: &[Arg], fctx: &mut FnEmitCtx) -> Val {
+        let fmf = self.fmf();
+        match method {
+            "add_f64x4" | "sub_f64x4" | "mul_f64x4" | "min_f64x4" | "max_f64x4"
+                if args.len() >= 2 =>
+            {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let b = self.emit_expr(&args[1].value, fctx);
+                let va = self.fresh_tmp();
+                let vb = self.fresh_tmp();
+                let vr = self.fresh_tmp();
+                let out = self.alloc_agg(&CgTy::FixedArray(Box::new(CgTy::F64), 4));
+                writeln!(self.body_ir, "  {va} = load <4 x double>, ptr {}, align 8", a.reg).unwrap();
+                writeln!(self.body_ir, "  {vb} = load <4 x double>, ptr {}, align 8", b.reg).unwrap();
+                match method {
+                    "add_f64x4" => writeln!(self.body_ir, "  {vr} = fadd {fmf}<4 x double> {va}, {vb}").unwrap(),
+                    "sub_f64x4" => writeln!(self.body_ir, "  {vr} = fsub {fmf}<4 x double> {va}, {vb}").unwrap(),
+                    "mul_f64x4" => writeln!(self.body_ir, "  {vr} = fmul {fmf}<4 x double> {va}, {vb}").unwrap(),
+                    "min_f64x4" => writeln!(self.body_ir, "  {vr} = call <4 x double> @llvm.minnum.v4f64(<4 x double> {va}, <4 x double> {vb})").unwrap(),
+                    _ => writeln!(self.body_ir, "  {vr} = call <4 x double> @llvm.maxnum.v4f64(<4 x double> {va}, <4 x double> {vb})").unwrap(),
+                }
+                writeln!(self.body_ir, "  store <4 x double> {vr}, ptr {}, align 8", out.reg).unwrap();
+                self.stats.intrinsics_lowered += 1;
+                out
+            }
+            "fma_f64x4" if args.len() >= 3 => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let b = self.emit_expr(&args[1].value, fctx);
+                let c = self.emit_expr(&args[2].value, fctx);
+                let va = self.fresh_tmp();
+                let vb = self.fresh_tmp();
+                let vc = self.fresh_tmp();
+                let vr = self.fresh_tmp();
+                let out = self.alloc_agg(&CgTy::FixedArray(Box::new(CgTy::F64), 4));
+                writeln!(self.body_ir, "  {va} = load <4 x double>, ptr {}, align 8", a.reg).unwrap();
+                writeln!(self.body_ir, "  {vb} = load <4 x double>, ptr {}, align 8", b.reg).unwrap();
+                writeln!(self.body_ir, "  {vc} = load <4 x double>, ptr {}, align 8", c.reg).unwrap();
+                writeln!(self.body_ir, "  {vr} = call <4 x double> @llvm.fma.v4f64(<4 x double> {va}, <4 x double> {vb}, <4 x double> {vc})").unwrap();
+                writeln!(self.body_ir, "  store <4 x double> {vr}, ptr {}, align 8", out.reg).unwrap();
+                self.stats.intrinsics_lowered += 1;
+                out
+            }
+            "hsum_f64x4" if !args.is_empty() => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let va = self.fresh_tmp();
+                let r = self.fresh_tmp();
+                writeln!(self.body_ir, "  {va} = load <4 x double>, ptr {}, align 8", a.reg).unwrap();
+                writeln!(self.body_ir, "  {r} = call {fmf}double @llvm.vector.reduce.fadd.v4f64(double -0.0, <4 x double> {va})").unwrap();
+                self.stats.intrinsics_lowered += 1;
+                Val { reg: r, ty: CgTy::F64 }
+            }
+            "dot_f64x4" if args.len() >= 2 => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let b = self.emit_expr(&args[1].value, fctx);
+                let va = self.fresh_tmp();
+                let vb = self.fresh_tmp();
+                let vm = self.fresh_tmp();
+                let r = self.fresh_tmp();
+                writeln!(self.body_ir, "  {va} = load <4 x double>, ptr {}, align 8", a.reg).unwrap();
+                writeln!(self.body_ir, "  {vb} = load <4 x double>, ptr {}, align 8", b.reg).unwrap();
+                writeln!(self.body_ir, "  {vm} = fmul {fmf}<4 x double> {va}, {vb}").unwrap();
+                writeln!(self.body_ir, "  {r} = call {fmf}double @llvm.vector.reduce.fadd.v4f64(double -0.0, <4 x double> {vm})").unwrap();
+                self.stats.intrinsics_lowered += 1;
+                Val { reg: r, ty: CgTy::F64 }
+            }
+            "add_f32x4" | "sub_f32x4" | "mul_f32x4" if args.len() >= 2 => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let b = self.emit_expr(&args[1].value, fctx);
+                let va = self.fresh_tmp();
+                let vb = self.fresh_tmp();
+                let vr = self.fresh_tmp();
+                let out = self.alloc_agg(&CgTy::FixedArray(Box::new(CgTy::F32), 4));
+                writeln!(self.body_ir, "  {va} = load <4 x float>, ptr {}, align 4", a.reg).unwrap();
+                writeln!(self.body_ir, "  {vb} = load <4 x float>, ptr {}, align 4", b.reg).unwrap();
+                let op = match method { "add_f32x4" => "fadd", "sub_f32x4" => "fsub", _ => "fmul" };
+                writeln!(self.body_ir, "  {vr} = {op} {fmf}<4 x float> {va}, {vb}").unwrap();
+                writeln!(self.body_ir, "  store <4 x float> {vr}, ptr {}, align 4", out.reg).unwrap();
+                self.stats.intrinsics_lowered += 1;
+                out
+            }
+            "fma_f32x4" if args.len() >= 3 => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let b = self.emit_expr(&args[1].value, fctx);
+                let c = self.emit_expr(&args[2].value, fctx);
+                let va = self.fresh_tmp();
+                let vb = self.fresh_tmp();
+                let vc = self.fresh_tmp();
+                let vr = self.fresh_tmp();
+                let out = self.alloc_agg(&CgTy::FixedArray(Box::new(CgTy::F32), 4));
+                writeln!(self.body_ir, "  {va} = load <4 x float>, ptr {}, align 4", a.reg).unwrap();
+                writeln!(self.body_ir, "  {vb} = load <4 x float>, ptr {}, align 4", b.reg).unwrap();
+                writeln!(self.body_ir, "  {vc} = load <4 x float>, ptr {}, align 4", c.reg).unwrap();
+                writeln!(self.body_ir, "  {vr} = call <4 x float> @llvm.fma.v4f32(<4 x float> {va}, <4 x float> {vb}, <4 x float> {vc})").unwrap();
+                writeln!(self.body_ir, "  store <4 x float> {vr}, ptr {}, align 4", out.reg).unwrap();
+                self.stats.intrinsics_lowered += 1;
+                out
+            }
+            "hsum_f32x4" if !args.is_empty() => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let va = self.fresh_tmp();
+                let r = self.fresh_tmp();
+                writeln!(self.body_ir, "  {va} = load <4 x float>, ptr {}, align 4", a.reg).unwrap();
+                writeln!(self.body_ir, "  {r} = call {fmf}float @llvm.vector.reduce.fadd.v4f32(float -0.0, <4 x float> {va})").unwrap();
+                self.stats.intrinsics_lowered += 1;
+                Val { reg: r, ty: CgTy::F32 }
+            }
+            "dot_f32x4" if args.len() >= 2 => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let b = self.emit_expr(&args[1].value, fctx);
+                let va = self.fresh_tmp();
+                let vb = self.fresh_tmp();
+                let vm = self.fresh_tmp();
+                let r = self.fresh_tmp();
+                writeln!(self.body_ir, "  {va} = load <4 x float>, ptr {}, align 4", a.reg).unwrap();
+                writeln!(self.body_ir, "  {vb} = load <4 x float>, ptr {}, align 4", b.reg).unwrap();
+                writeln!(self.body_ir, "  {vm} = fmul {fmf}<4 x float> {va}, {vb}").unwrap();
+                writeln!(self.body_ir, "  {r} = call {fmf}float @llvm.vector.reduce.fadd.v4f32(float -0.0, <4 x float> {vm})").unwrap();
+                self.stats.intrinsics_lowered += 1;
+                Val { reg: r, ty: CgTy::F32 }
+            }
+            "add_i32x4" | "sub_i32x4" | "mul_i32x4" if args.len() >= 2 => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let b = self.emit_expr(&args[1].value, fctx);
+                let va = self.fresh_tmp();
+                let vb = self.fresh_tmp();
+                let vr = self.fresh_tmp();
+                let out = self.alloc_agg(&CgTy::FixedArray(Box::new(CgTy::I32), 4));
+                writeln!(self.body_ir, "  {va} = load <4 x i32>, ptr {}, align 4", a.reg).unwrap();
+                writeln!(self.body_ir, "  {vb} = load <4 x i32>, ptr {}, align 4", b.reg).unwrap();
+                let op = match method { "add_i32x4" => "add", "sub_i32x4" => "sub", _ => "mul" };
+                writeln!(self.body_ir, "  {vr} = {op} <4 x i32> {va}, {vb}").unwrap();
+                writeln!(self.body_ir, "  store <4 x i32> {vr}, ptr {}, align 4", out.reg).unwrap();
+                self.stats.intrinsics_lowered += 1;
+                out
+            }
+            "hsum_i32x4" if !args.is_empty() => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let va = self.fresh_tmp();
+                let r = self.fresh_tmp();
+                writeln!(self.body_ir, "  {va} = load <4 x i32>, ptr {}, align 4", a.reg).unwrap();
+                writeln!(self.body_ir, "  {r} = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> {va})").unwrap();
+                self.stats.intrinsics_lowered += 1;
+                Val { reg: r, ty: CgTy::I32 }
+            }
+            "add_u8x16" | "xor_u8x16" | "min_u8x16" | "max_u8x16" if args.len() >= 2 => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let b = self.emit_expr(&args[1].value, fctx);
+                let va = self.fresh_tmp();
+                let vb = self.fresh_tmp();
+                let vr = self.fresh_tmp();
+                let out = self.alloc_agg(&CgTy::FixedArray(Box::new(CgTy::U8), 16));
+                writeln!(self.body_ir, "  {va} = load <16 x i8>, ptr {}, align 1", a.reg).unwrap();
+                writeln!(self.body_ir, "  {vb} = load <16 x i8>, ptr {}, align 1", b.reg).unwrap();
+                match method {
+                    "add_u8x16" => writeln!(self.body_ir, "  {vr} = add <16 x i8> {va}, {vb}").unwrap(),
+                    "xor_u8x16" => writeln!(self.body_ir, "  {vr} = xor <16 x i8> {va}, {vb}").unwrap(),
+                    "min_u8x16" => writeln!(self.body_ir, "  {vr} = call <16 x i8> @llvm.umin.v16i8(<16 x i8> {va}, <16 x i8> {vb})").unwrap(),
+                    _ => writeln!(self.body_ir, "  {vr} = call <16 x i8> @llvm.umax.v16i8(<16 x i8> {va}, <16 x i8> {vb})").unwrap(),
+                }
+                writeln!(self.body_ir, "  store <16 x i8> {vr}, ptr {}, align 1", out.reg).unwrap();
+                self.stats.intrinsics_lowered += 1;
+                out
+            }
+            _ => Val { reg: "0".to_string(), ty: CgTy::I64 },
         }
     }
 
@@ -6054,11 +6503,21 @@ declare void @llvm.assume(i1)"#
                     return Val { reg: t, ty: CgTy::I1 };
                 }
                 "as_str" => return sv,
-                "bytes" => {
+                "bytes" | "as_bytes" => {
                     return Val {
                         reg: sv.reg,
                         ty: CgTy::DmBytes,
                     };
+                }
+                "to_array" => {
+                    let out = self.alloc_agg(&CgTy::DmArray(Box::new(CgTy::U8)));
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_bytes_to_array(ptr {}, ptr {})",
+                        out.reg, sv.reg
+                    )
+                    .unwrap();
+                    return out;
                 }
                 "as_cstr" => {
                     let t = self.fresh_tmp();
@@ -6487,6 +6946,44 @@ declare void @llvm.assume(i1)"#
                         ty: CgTy::RawPtr,
                     };
                 }
+                "as_bytes" => {
+                    let out = self.alloc_agg(&CgTy::DmBytes);
+                    let d_gep = self.fresh_tmp();
+                    let d_ptr = self.fresh_tmp();
+                    let l_gep = self.fresh_tmp();
+                    let l_val = self.fresh_tmp();
+                    let out_p = self.fresh_tmp();
+                    let out_l = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {d_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 0",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {d_ptr} = load ptr, ptr {d_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {l_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {l_val} = load {sz}, ptr {l_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {out_p} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 0",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store ptr {d_ptr}, ptr {out_p}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {out_l} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 1",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store {sz} {l_val}, ptr {out_l}").unwrap();
+                    return out;
+                }
                 "resize!" if !args.is_empty() => {
                     let n = self.emit_expr(&args[0].value, fctx);
                     let ns = self.coerce_size(n);
@@ -6883,6 +7380,37 @@ declare void @llvm.assume(i1)"#
                         ty: fty.clone(),
                     });
                 }
+            }
+        }
+
+        // 10. Trait / impl methods defined on primitive or builtin types (`impl Hashable for Int64`, `impl Equatable for String`, etc.)
+        if let Some(prim_name) = Self::cgty_builtin_name(&bval.ty) {
+            let found = self
+                .method_metas
+                .get(&(prim_name.to_string(), field.to_string()))
+                .cloned()
+                .or_else(|| {
+                    if prim_name == "String" {
+                        self.method_metas
+                            .get(&("Str".to_string(), field.to_string()))
+                            .cloned()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(meta) = found {
+                let self_ptr = if bval.ty.is_aggregate() {
+                    if meta.is_method_of.as_deref() == Some("Str")
+                        && matches!(bval.ty, CgTy::DmString)
+                    {
+                        self.string_to_str(&bval).reg
+                    } else {
+                        bval.reg.clone()
+                    }
+                } else {
+                    self.store_to_slot(&bval).ptr
+                };
+                return self.emit_direct_call(&meta, Some(&self_ptr), args, fctx);
             }
         }
 
@@ -10885,5 +11413,120 @@ end
 
         let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
         assert_eq!(stdout, "PHASE0_BUILTINS_OK");
+    }
+
+    #[test]
+    fn stdlib_redesign_phase0_primitives_generics_as_bytes_and_simd() {
+        let dm_src = r#"
+module Phase0RedesignTest
+
+trait Hashable
+  def hash64 -> UInt64
+end
+
+trait Equatable
+  def equals?(other: Self) -> Bool
+end
+
+impl Hashable for Int64
+  def hash64 -> UInt64
+    (self.to_u64 * 0x9e3779b97f4a7c15_u64) ^ (self.to_u64 >> 32_u64)
+  end
+end
+
+impl Equatable for Int64
+  def equals?(other: Self) -> Bool
+    self == other
+  end
+end
+
+impl Hashable for String
+  def hash64 -> UInt64
+    h = 0xcbf29ce484222325_u64
+    n = self.size.to_int
+    i = 0
+    while i < n
+      h = (h ^ self.byte_at(i).to_u64) * 0x100000001b3_u64
+      i += 1
+    end
+    h
+  end
+end
+
+impl Equatable for String
+  def equals?(other: Self) -> Bool
+    self == other
+  end
+end
+
+struct MiniEntry[K: Hashable + Equatable, V]
+  key: K
+  val: V
+end
+
+impl[K, V] MiniEntry[K, V]
+  def matches?(probe: K) -> Bool
+    @key.equals?(probe)
+  end
+
+  def key_hash -> UInt64
+    @key.hash64
+  end
+end
+
+def main -> Int64
+  # 1. Primitive & builtin trait impls + generic bounds monomorphization
+  ei = MiniEntry[Int64, String].new(key: 42, val: "answer")
+  assert(ei.matches?(42))
+  assert(!ei.matches?(99))
+  assert(ei.key_hash != 0_u64)
+
+  es = MiniEntry[String, Int64].new(key: "demantoid", val: 7)
+  assert(es.matches?("demantoid"))
+  assert(!es.matches?("other"))
+  assert(es.key_hash != 0_u64)
+
+  # 2. Array[UInt8].as_bytes (zero-copy) & Bytes.to_array round-trip
+  arr = Array[UInt8].new
+  arr.push!(65_u8)
+  arr.push!(66_u8)
+  arr.push!(67_u8)
+  bv: Bytes = arr.as_bytes
+  assert(bv.size == 3_u64)
+  assert(bv.byte_at(0) == 65_u8)
+  assert(bv.byte_at(2) == 67_u8)
+  arr2 = bv.to_array
+  assert(arr2.size == 3_u64)
+  assert(arr2[1] == 66_u8)
+
+  # 3. Real LLVM SIMD vector intrinsics
+  va = FixedArray.filled(0.0)
+  vb = FixedArray.filled(0.0)
+  va[0] = 1.0
+  va[1] = 2.0
+  va[2] = 3.0
+  va[3] = 4.0
+  vb[0] = 10.0
+  vb[1] = 20.0
+  vb[2] = 30.0
+  vb[3] = 40.0
+  vsum = Simd.add_f64x4(va, vb)
+  assert(vsum[0] == 11.0 && vsum[3] == 44.0)
+  dot = Simd.dot_f64x4(va, vb)
+  assert(dot == 300.0)
+
+  puts "PHASE0_REDESIGN_OK"
+  0
+end
+"#;
+        let checked = check_str(dm_src).expect("typecheck ok");
+        let ir = emit_llvm_ir(&checked, &CodegenOptions::default()).expect("ir ok");
+        assert!(ir.contains("<4 x double>"), "expected real LLVM <4 x double> SIMD IR");
+        assert!(ir.contains("@llvm.vector.reduce.fadd.v4f64"), "expected LLVM vector reduce");
+        assert!(ir.contains("@dm_Int64__hash64"), "expected primitive Int64 trait impl");
+        assert!(ir.contains("@dm_String__equals_q"), "expected builtin String trait impl");
+
+        let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+        assert_eq!(stdout, "PHASE0_REDESIGN_OK");
     }
 }
