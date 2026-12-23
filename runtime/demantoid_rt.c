@@ -107,6 +107,118 @@ static DM_NOINLINE DM_COLD void dm_array_oob_abort(size_t idx, size_t len) {
     abort();
 }
 
+static DM_NOINLINE DM_COLD void dm_oom_abort(const char *what) {
+    fprintf(stderr, "demantoid: allocation overflow or out of memory in %s\n", what);
+    abort();
+}
+
+static inline size_t dm_checked_add_size(size_t a, size_t b, const char *what) {
+    if (DM_UNLIKELY(a > SIZE_MAX - b)) {
+        dm_oom_abort(what);
+    }
+    return a + b;
+}
+
+static inline size_t dm_checked_mul_size(size_t a, size_t b, const char *what) {
+    if (DM_UNLIKELY(b != 0 && a > SIZE_MAX / b)) {
+        dm_oom_abort(what);
+    }
+    return a * b;
+}
+
+static inline size_t dm_grow_cap(size_t cur, size_t min_cap, size_t floor_cap, const char *what) {
+    size_t cap = cur < floor_cap ? floor_cap : cur;
+    while (cap < min_cap) {
+        if (cap > SIZE_MAX / 2u) {
+            cap = min_cap;
+            break;
+        }
+        cap *= 2u;
+    }
+    if (DM_UNLIKELY(cap < min_cap)) {
+        dm_oom_abort(what);
+    }
+    return cap;
+}
+
+/* Encode Unicode scalar value `ch` as UTF-8 into `out[4]`. Returns 0 if invalid. */
+static inline size_t dm_encode_utf8_char(int32_t ch, char out[4]) {
+    uint32_t cp = (uint32_t)ch;
+    if (ch < 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        return 0;
+    }
+    if (cp <= 0x7Fu) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp <= 0x7FFu) {
+        out[0] = (char)(0xC0u | (cp >> 6));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp <= 0xFFFFu) {
+        out[0] = (char)(0xE0u | (cp >> 12));
+        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    out[0] = (char)(0xF0u | (cp >> 18));
+    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+static int64_t dm_mem_find_sub(const char *hay, size_t hlen, const char *needle, size_t nlen) {
+    if (nlen == 0) return 0;
+    if (nlen > hlen || !hay || !needle) return -1;
+    unsigned char first = (unsigned char)needle[0];
+    if (nlen == 1) {
+        const char *hit = (const char *)memchr(hay, first, hlen);
+        return hit ? (int64_t)(hit - hay) : -1;
+    }
+    const char *p = hay;
+    const char *end = hay + (hlen - nlen) + 1;
+    while (p < end) {
+        const char *hit = (const char *)memchr(p, first, (size_t)(end - p));
+        if (!hit) return -1;
+        if (memcmp(hit + 1, needle + 1, nlen - 1) == 0) {
+            return (int64_t)(hit - hay);
+        }
+        p = hit + 1;
+    }
+    return -1;
+}
+
+static int64_t dm_mem_rfind_sub(const char *hay, size_t hlen, const char *needle, size_t nlen) {
+    if (nlen == 0) return (int64_t)hlen;
+    if (nlen > hlen || !hay || !needle) return -1;
+#if defined(__GLIBC__) || defined(_GNU_SOURCE)
+    unsigned char first = (unsigned char)needle[0];
+    if (nlen == 1) {
+        const char *hit = (const char *)memrchr(hay, first, hlen);
+        return hit ? (int64_t)(hit - hay) : -1;
+    }
+    size_t search_len = hlen - nlen + 1;
+    while (search_len > 0) {
+        const char *hit = (const char *)memrchr(hay, first, search_len);
+        if (!hit) return -1;
+        if (memcmp(hit + 1, needle + 1, nlen - 1) == 0) {
+            return (int64_t)(hit - hay);
+        }
+        search_len = (size_t)(hit - hay);
+    }
+    return -1;
+#else
+    for (size_t i = hlen - nlen + 1; i > 0; i--) {
+        if (memcmp(hay + (i - 1), needle, nlen) == 0) {
+            return (int64_t)(i - 1);
+        }
+    }
+    return -1;
+#endif
+}
+
 typedef struct {
     uint8_t raw[DM_STR_SIZE];
 } DmString;
@@ -152,7 +264,11 @@ DmString dm_string_from_bytes(const char *ptr, size_t len) {
         s.raw[DM_SSO_MAX] = (uint8_t)(DM_SSO_MAX - len);
         return s;
     }
-    size_t total = sizeof(DmHeapStrHeader) + len + 1;
+    size_t total = dm_checked_add_size(
+        sizeof(DmHeapStrHeader),
+        dm_checked_add_size(len, 1u, "dm_string_from_bytes"),
+        "dm_string_from_bytes"
+    );
     DmHeapStrHeader *hdr = (DmHeapStrHeader *)malloc(total);
     if (DM_UNLIKELY(!hdr)) {
         fprintf(stderr, "demantoid: out of memory allocating String (%zu bytes)\n", len);
@@ -163,6 +279,8 @@ DmString dm_string_from_bytes(const char *ptr, size_t len) {
     char *data = (char *)(hdr + 1);
     if (ptr) {
         memcpy(data, ptr, len);
+    } else {
+        memset(data, 0, len);
     }
     data[len] = '\0';
     dm_str_write_ptr_len(&s, data, len, DM_TAG_HEAP);
@@ -275,8 +393,14 @@ bool dm_str_contains(DmStr haystack, DmStr needle) {
 
 int64_t dm_str_index_of_char(DmStr s, int32_t ch) {
     if (s.len == 0) return -1;
-    const char *hit = (const char *)memchr(s.ptr, (unsigned char)ch, s.len);
-    return hit ? (int64_t)(hit - s.ptr) : -1;
+    if ((uint32_t)ch <= 0x7Fu) {
+        const char *hit = (const char *)memchr(s.ptr, (unsigned char)ch, s.len);
+        return hit ? (int64_t)(hit - s.ptr) : -1;
+    }
+    char utf8[4];
+    size_t n = dm_encode_utf8_char(ch, utf8);
+    if (n == 0) return -1;
+    return dm_mem_find_sub(s.ptr, s.len, utf8, n);
 }
 
 DmStr dm_str_slice(DmStr s, size_t start, size_t end) {
@@ -356,7 +480,7 @@ int64_t dm_str_parse_i64(DmStr s) {
 }
 
 DmString dm_str_concat(DmStr a, DmStr b) {
-    size_t total = a.len + b.len;
+    size_t total = dm_checked_add_size(a.len, b.len, "dm_str_concat");
     if (total <= DM_SSO_MAX) {
         DmString s;
         memset(s.raw, 0, DM_STR_SIZE);
@@ -366,12 +490,21 @@ DmString dm_str_concat(DmStr a, DmStr b) {
         s.raw[DM_SSO_MAX] = (uint8_t)(DM_SSO_MAX - total);
         return s;
     }
-    DmString s = dm_string_from_bytes(NULL, total);
-    DmStr v = dm_string_as_str(&s);
-    char *dst = (char *)v.ptr;
+    size_t alloc_bytes = dm_checked_add_size(
+        sizeof(DmHeapStrHeader),
+        dm_checked_add_size(total, 1u, "dm_str_concat"),
+        "dm_str_concat"
+    );
+    DmHeapStrHeader *hdr = (DmHeapStrHeader *)malloc(alloc_bytes);
+    if (DM_UNLIKELY(!hdr)) dm_oom_abort("dm_str_concat");
+    atomic_init(&hdr->rc, 1);
+    hdr->cap = total;
+    char *dst = (char *)(hdr + 1);
     if (a.len) memcpy(dst, a.ptr, a.len);
     if (b.len) memcpy(dst + a.len, b.ptr, b.len);
     dst[total] = '\0';
+    DmString s;
+    dm_str_write_ptr_len(&s, dst, total, DM_TAG_HEAP);
     return s;
 }
 
@@ -387,8 +520,13 @@ DmStringBuf dm_strbuf_with_capacity(size_t cap) {
     DmStringBuf b;
     b.len = 0;
     b.cap = cap < 32 ? 32 : cap;
-    DmHeapStrHeader *hdr = (DmHeapStrHeader *)malloc(sizeof(DmHeapStrHeader) + b.cap + 1);
-    if (DM_UNLIKELY(!hdr)) abort();
+    size_t total = dm_checked_add_size(
+        sizeof(DmHeapStrHeader),
+        dm_checked_add_size(b.cap, 1u, "dm_strbuf_with_capacity"),
+        "dm_strbuf_with_capacity"
+    );
+    DmHeapStrHeader *hdr = (DmHeapStrHeader *)malloc(total);
+    if (DM_UNLIKELY(!hdr)) dm_oom_abort("dm_strbuf_with_capacity");
     atomic_init(&hdr->rc, 1);
     hdr->cap = b.cap;
     b.ptr = (char *)(hdr + 1);
@@ -401,12 +539,16 @@ DmStringBuf dm_strbuf_new(void) {
 }
 
 static DM_NOINLINE DM_COLD void dm_strbuf_grow(DmStringBuf *b, size_t extra) {
-    size_t needed = b->len + extra;
-    size_t new_cap = b->cap ? b->cap * 2 : 32;
-    while (new_cap < needed) new_cap *= 2;
+    size_t needed = dm_checked_add_size(b->len, extra, "dm_strbuf_grow");
+    size_t new_cap = dm_grow_cap(b->cap, needed, 32u, "dm_strbuf_grow");
+    size_t total = dm_checked_add_size(
+        sizeof(DmHeapStrHeader),
+        dm_checked_add_size(new_cap, 1u, "dm_strbuf_grow"),
+        "dm_strbuf_grow"
+    );
     DmHeapStrHeader *old_hdr = b->ptr ? (((DmHeapStrHeader *)b->ptr) - 1) : NULL;
-    DmHeapStrHeader *hdr = (DmHeapStrHeader *)realloc(old_hdr, sizeof(DmHeapStrHeader) + new_cap + 1);
-    if (DM_UNLIKELY(!hdr)) abort();
+    DmHeapStrHeader *hdr = (DmHeapStrHeader *)realloc(old_hdr, total);
+    if (DM_UNLIKELY(!hdr)) dm_oom_abort("dm_strbuf_grow");
     if (!old_hdr) {
         atomic_init(&hdr->rc, 1);
     }
@@ -416,7 +558,7 @@ static DM_NOINLINE DM_COLD void dm_strbuf_grow(DmStringBuf *b, size_t extra) {
 }
 
 static inline void dm_strbuf_reserve(DmStringBuf *b, size_t extra) {
-    if (DM_UNLIKELY(b->len + extra > b->cap)) {
+    if (DM_UNLIKELY(extra > b->cap - b->len)) {
         dm_strbuf_grow(b, extra);
     }
 }
@@ -495,7 +637,8 @@ void dm_strbuf_push_f64(DmStringBuf *b, double val) {
     char tmp[64];
     int n = snprintf(tmp, sizeof(tmp), "%.6g", val);
     if (n > 0) {
-        DmStr s = { tmp, (size_t)n };
+        size_t len = (size_t)n >= sizeof(tmp) ? (sizeof(tmp) - 1u) : (size_t)n;
+        DmStr s = { tmp, len };
         dm_strbuf_push_str(b, s);
     }
 }
@@ -506,13 +649,27 @@ void dm_strbuf_push_bool(DmStringBuf *b, int val) {
 }
 
 void dm_strbuf_push_char(DmStringBuf *b, int32_t ch) {
-    size_t len = b->len;
-    if (DM_UNLIKELY(len >= b->cap)) {
-        dm_strbuf_grow(b, 1);
+    if (DM_LIKELY((uint32_t)ch <= 0x7Fu)) {
+        size_t len = b->len;
+        if (DM_UNLIKELY(len >= b->cap)) {
+            dm_strbuf_grow(b, 1);
+        }
+        b->ptr[len] = (char)ch;
+        b->len = len + 1;
+        b->ptr[len + 1] = '\0';
+        return;
     }
-    b->ptr[len] = (char)ch;
-    b->len = len + 1;
-    b->ptr[len + 1] = '\0';
+    char utf8[4];
+    size_t n = dm_encode_utf8_char(ch, utf8);
+    if (n == 0) {
+        /* U+FFFD replacement character for invalid scalar values */
+        utf8[0] = (char)0xEF;
+        utf8[1] = (char)0xBF;
+        utf8[2] = (char)0xBD;
+        n = 3;
+    }
+    DmStr s = { utf8, n };
+    dm_strbuf_push_str(b, s);
 }
 
 DmStr dm_strbuf_as_str(const DmStringBuf *b) {
@@ -585,15 +742,19 @@ DmArray dm_array_with_capacity(size_t elem_size, size_t cap) {
     a.elem_size = elem_size ? elem_size : 1;
     a.len = 0;
     a.cap = cap;
-    a.data = cap ? (uint8_t *)malloc(cap * a.elem_size) : NULL;
-    if (DM_UNLIKELY(cap && !a.data)) abort();
+    size_t bytes = dm_checked_mul_size(cap, a.elem_size, "dm_array_with_capacity");
+    a.data = cap ? (uint8_t *)malloc(bytes) : NULL;
+    if (DM_UNLIKELY(cap && !a.data)) dm_oom_abort("dm_array_with_capacity");
     return a;
 }
 
 static DM_NOINLINE DM_COLD void dm_array_grow(DmArray *a) {
-    size_t new_cap = a->cap ? a->cap * 2 : 8;
-    a->data = (uint8_t *)realloc(a->data, new_cap * a->elem_size);
-    if (DM_UNLIKELY(!a->data)) abort();
+    size_t min_cap = dm_checked_add_size(a->cap, 1u, "dm_array_grow");
+    size_t new_cap = dm_grow_cap(a->cap, min_cap, 8u, "dm_array_grow");
+    size_t bytes = dm_checked_mul_size(new_cap, a->elem_size, "dm_array_grow");
+    uint8_t *nd = (uint8_t *)realloc(a->data, bytes);
+    if (DM_UNLIKELY(!nd)) dm_oom_abort("dm_array_grow");
+    a->data = nd;
     a->cap = new_cap;
 }
 
@@ -720,8 +881,8 @@ static inline size_t dm_pool_header_size(void) { return 8; }
 DmPool dm_pool_new(size_t elem_size) {
     DmPool p;
     p.elem_size = elem_size ? elem_size : 1;
-    size_t raw = dm_pool_header_size() + p.elem_size;
-    p.slot_stride = (raw + 7u) & ~7u;
+    size_t raw = dm_checked_add_size(dm_pool_header_size(), p.elem_size, "dm_pool_new");
+    p.slot_stride = dm_checked_add_size(raw, 7u, "dm_pool_new") & ~(size_t)7u;
     p.slots = NULL;
     p.len = 0;
     p.cap = 0;
@@ -745,9 +906,15 @@ DmHandle dm_pool_insert(DmPool *p, const void *elem) {
         }
     }
     size_t old_cap = p->cap;
-    size_t new_cap = old_cap ? old_cap * 2 : 16;
-    p->slots = (uint8_t *)realloc(p->slots, new_cap * p->slot_stride);
-    if (DM_UNLIKELY(!p->slots)) abort();
+    if (DM_UNLIKELY(old_cap >= (size_t)UINT32_MAX)) {
+        dm_oom_abort("dm_pool_insert");
+    }
+    size_t new_cap = dm_grow_cap(old_cap, old_cap + 1u, 16u, "dm_pool_insert");
+    if (new_cap > (size_t)UINT32_MAX) new_cap = (size_t)UINT32_MAX;
+    size_t bytes = dm_checked_mul_size(new_cap, p->slot_stride, "dm_pool_insert");
+    uint8_t *nslots = (uint8_t *)realloc(p->slots, bytes);
+    if (DM_UNLIKELY(!nslots)) dm_oom_abort("dm_pool_insert");
+    p->slots = nslots;
     memset(p->slots + old_cap * p->slot_stride, 0, (new_cap - old_cap) * p->slot_stride);
     p->cap = new_cap;
 
@@ -820,8 +987,9 @@ typedef struct {
 } DmRegion;
 
 static DM_NOINLINE DM_COLD DmRegionChunk *dm_region_chunk_new(size_t cap) {
-    DmRegionChunk *c = (DmRegionChunk *)malloc(sizeof(DmRegionChunk) + cap);
-    if (DM_UNLIKELY(!c)) abort();
+    size_t total = dm_checked_add_size(sizeof(DmRegionChunk), cap, "dm_region_chunk_new");
+    DmRegionChunk *c = (DmRegionChunk *)malloc(total);
+    if (DM_UNLIKELY(!c)) dm_oom_abort("dm_region_chunk_new");
     c->next = NULL;
     c->cap = cap;
     c->used = 0;
@@ -831,31 +999,54 @@ static DM_NOINLINE DM_COLD DmRegionChunk *dm_region_chunk_new(size_t cap) {
 
 DmRegion *dm_region_new(size_t initial_cap) {
     DmRegion *r = (DmRegion *)malloc(sizeof(DmRegion));
-    if (DM_UNLIKELY(!r)) abort();
+    if (DM_UNLIKELY(!r)) dm_oom_abort("dm_region_new");
     r->head = dm_region_chunk_new(initial_cap < 4096 ? 4096 : initial_cap);
     r->total_used = 0;
     return r;
 }
 
+static inline size_t dm_sanitize_align(size_t align) {
+    if (align <= 8u) return 8u;
+    if ((align & (align - 1u)) == 0u) return align;
+    /* Round non-power-of-two alignments up to the next power of two */
+    size_t p = 8u;
+    while (p < align) {
+        if (p > SIZE_MAX / 2u) dm_oom_abort("dm_region_alloc");
+        p <<= 1;
+    }
+    return p;
+}
+
 void *dm_region_alloc(DmRegion *r, size_t size, size_t align) {
-    if (align < 8) align = 8;
+    align = dm_sanitize_align(align);
     DmRegionChunk *c = r->head;
     size_t aligned;
-    if (DM_LIKELY(align == 8)) {
-        aligned = (c->used + 7u) & ~(size_t)7u;
+    bool fits = true;
+    if (DM_LIKELY(align == 8u)) {
+        if (DM_UNLIKELY(c->used > SIZE_MAX - 7u)) {
+            fits = false;
+            aligned = c->cap;
+        } else {
+            aligned = (c->used + 7u) & ~(size_t)7u;
+        }
     } else {
         uintptr_t cur = (uintptr_t)(c->data + c->used);
-        uintptr_t aligned_addr = (cur + (align - 1u)) & ~(uintptr_t)(align - 1u);
-        aligned = (size_t)(aligned_addr - (uintptr_t)c->data);
+        if (DM_UNLIKELY(cur > UINTPTR_MAX - (align - 1u))) {
+            fits = false;
+            aligned = c->cap;
+        } else {
+            uintptr_t aligned_addr = (cur + (align - 1u)) & ~(uintptr_t)(align - 1u);
+            aligned = (size_t)(aligned_addr - (uintptr_t)c->data);
+        }
     }
-    if (DM_UNLIKELY(aligned > c->cap || size > c->cap - aligned)) {
-        size_t next_cap = c->cap * 2;
-        if (next_cap < size + align) next_cap = size + align;
+    if (DM_UNLIKELY(!fits || aligned > c->cap || size > c->cap - aligned)) {
+        size_t min_cap = dm_checked_add_size(size, align, "dm_region_alloc");
+        size_t next_cap = dm_grow_cap(c->cap, min_cap, 4096u, "dm_region_alloc");
         DmRegionChunk *nc = dm_region_chunk_new(next_cap);
         nc->next = c;
         r->head = nc;
         c = nc;
-        if (DM_LIKELY(align == 8)) {
+        if (DM_LIKELY(align == 8u)) {
             aligned = 0;
         } else {
             uintptr_t cur = (uintptr_t)c->data;
@@ -870,7 +1061,8 @@ void *dm_region_alloc(DmRegion *r, size_t size, size_t align) {
 }
 
 DmString dm_region_alloc_string(DmRegion *r, DmStr src) {
-    char *mem = (char *)dm_region_alloc(r, src.len + 1, 1);
+    size_t alloc_len = dm_checked_add_size(src.len, 1u, "dm_region_alloc_string");
+    char *mem = (char *)dm_region_alloc(r, alloc_len, 1);
     if (src.len > 0) memcpy(mem, src.ptr, src.len);
     mem[src.len] = '\0';
     DmString s;
@@ -1051,9 +1243,7 @@ bool dm_rt_str_ends_with(const DmStr *s, const DmStr *suf) {
 }
 bool dm_rt_str_contains(const DmStr *s, const DmStr *n) { return dm_str_contains(*s, *n); }
 int64_t dm_rt_str_index_of_char(const DmStr *s, int32_t ch) {
-    if (s->len == 0) return -1;
-    const char *hit = (const char *)memchr(s->ptr, (unsigned char)ch, s->len);
-    return hit ? (int64_t)(hit - s->ptr) : -1;
+    return dm_str_index_of_char(*s, ch);
 }
 void dm_rt_str_slice(DmStr *out, const DmStr *s, size_t start, size_t end) {
     size_t len = s->len;
@@ -1088,7 +1278,7 @@ void dm_rt_strbuf_push_str(DmStringBuf * restrict b, const DmStr * restrict s) {
     size_t slen = s->len;
     if (DM_UNLIKELY(slen == 0)) return;
     size_t len = b->len;
-    if (DM_UNLIKELY(len + slen > b->cap)) {
+    if (DM_UNLIKELY(slen > b->cap - len)) {
         dm_strbuf_grow(b, slen);
     }
     if (slen == 1) {
@@ -1201,17 +1391,23 @@ bool dm_rt_str_eq_ci(const DmStr *a, const DmStr *b) {
 
 int64_t dm_rt_str_rindex_of_char(const DmStr *s, int32_t ch) {
     if (s->len == 0) return -1;
+    if ((uint32_t)ch <= 0x7Fu) {
 #if defined(__GLIBC__) || defined(_GNU_SOURCE)
-    const char *hit = (const char *)memrchr(s->ptr, (unsigned char)ch, s->len);
-    return hit ? (int64_t)(hit - s->ptr) : -1;
+        const char *hit = (const char *)memrchr(s->ptr, (unsigned char)ch, s->len);
+        return hit ? (int64_t)(hit - s->ptr) : -1;
 #else
-    for (size_t i = s->len; i > 0; i--) {
-        if ((unsigned char)s->ptr[i - 1] == (unsigned char)ch) {
-            return (int64_t)(i - 1);
+        for (size_t i = s->len; i > 0; i--) {
+            if ((unsigned char)s->ptr[i - 1] == (unsigned char)ch) {
+                return (int64_t)(i - 1);
+            }
         }
-    }
-    return -1;
+        return -1;
 #endif
+    }
+    char utf8[4];
+    size_t n = dm_encode_utf8_char(ch, utf8);
+    if (n == 0) return -1;
+    return dm_mem_rfind_sub(s->ptr, s->len, utf8, n);
 }
 
 int64_t dm_rt_str_rindex_of_str(const DmStr *haystack, const DmStr *needle) {
@@ -1269,18 +1465,29 @@ bool dm_f64_is_finite(double x) { return isfinite(x) != 0; }
 double dm_rt_str_parse_f64(const DmStr *s) {
     DmStr t = dm_str_trim(*s);
     if (t.len == 0) return 0.0;
-    char buf[128];
+    char stack_buf[128];
+    char *buf = stack_buf;
+    size_t cap = sizeof(stack_buf);
+    if (t.len >= cap) {
+        size_t alloc_sz = dm_checked_add_size(t.len, 1u, "dm_rt_str_parse_f64");
+        buf = (char *)malloc(alloc_sz);
+        if (DM_UNLIKELY(!buf)) return 0.0;
+        cap = alloc_sz;
+    }
     size_t out_len = 0;
-    for (size_t i = 0; i < t.len && out_len + 1 < sizeof(buf); i++) {
+    for (size_t i = 0; i < t.len && out_len + 1 < cap; i++) {
         char c = t.ptr[i];
         if (c == '_') continue;
         buf[out_len++] = c;
     }
     buf[out_len] = '\0';
-    if (out_len == 0) return 0.0;
-    char *endp = NULL;
-    double val = strtod(buf, &endp);
-    if (endp == buf) return 0.0;
+    double val = 0.0;
+    if (out_len > 0) {
+        char *endp = NULL;
+        double parsed = strtod(buf, &endp);
+        if (endp != buf) val = parsed;
+    }
+    if (buf != stack_buf) free(buf);
     return val;
 }
 
@@ -1443,14 +1650,16 @@ int dm_rt_file_append(const DmStr *path, const DmStr *content) {
     FILE *f = fopen(dm_string_as_cstr(&owned_path), "ab");
     dm_string_drop(&owned_path);
     if (!f) return 0;
+    bool ok = true;
     if (content->len > 0) {
         if (fwrite(content->ptr, 1, content->len, f) != content->len) {
-            fclose(f);
-            return 0;
+            ok = false;
         }
     }
-    fclose(f);
-    return 1;
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    return ok ? 1 : 0;
 }
 
 int dm_rt_file_remove(const DmStr *path) {
@@ -1679,8 +1888,7 @@ static void dm_par_execute_worker(uint32_t worker_id) {
             uint32_t c = atomic_fetch_add_explicit(&dm_par_pool.next_chunk, 1u, memory_order_relaxed);
             if (c >= num_chunks) break;
             uint64_t lo_off = (uint64_t)c * chunk_size;
-            uint64_t hi_off = lo_off + chunk_size;
-            if (hi_off > total_u) hi_off = total_u;
+            uint64_t hi_off = (chunk_size > total_u - lo_off) ? total_u : (lo_off + chunk_size);
             int64_t lo = (int64_t)((uint64_t)start + lo_off);
             int64_t hi = (int64_t)((uint64_t)start + hi_off);
             fn(lo, hi, ctx);
@@ -2046,16 +2254,10 @@ void dm_rt_array_resize_u8(DmArray *a, size_t new_len) {
     if (!a) return;
     if (a->elem_size == 0) a->elem_size = 1;
     if (new_len > a->cap) {
-        size_t new_cap = a->cap ? a->cap * 2 : 16;
-        while (new_cap < new_len) {
-            if (new_cap > (SIZE_MAX / 2)) {
-                new_cap = new_len;
-                break;
-            }
-            new_cap *= 2;
-        }
-        uint8_t *nd = (uint8_t *)realloc(a->data, new_cap * a->elem_size);
-        if (DM_UNLIKELY(!nd)) abort();
+        size_t new_cap = dm_grow_cap(a->cap, new_len, 16u, "dm_rt_array_resize_u8");
+        size_t bytes = dm_checked_mul_size(new_cap, a->elem_size, "dm_rt_array_resize_u8");
+        uint8_t *nd = (uint8_t *)realloc(a->data, bytes);
+        if (DM_UNLIKELY(!nd)) dm_oom_abort("dm_rt_array_resize_u8");
         a->data = nd;
         a->cap = new_cap;
     }
@@ -2154,7 +2356,12 @@ int32_t dm_sys_errno(void) {
 
 void dm_sys_strerror(DmString *out, int32_t err) {
     if (!out) return;
-    int e = err < 0 ? -(int)err : (int)err;
+    uint32_t ue = err < 0 ? (uint32_t)0 - (uint32_t)err : (uint32_t)err;
+    if (ue > (uint32_t)INT_MAX) {
+        *out = dm_string_from_static("unknown error", 13);
+        return;
+    }
+    int e = (int)ue;
 #if DM_HAS_POSIX
     char buf[256];
     buf[0] = '\0';
@@ -2798,7 +3005,14 @@ static char *dm_fs_make_temp_template(const DmStr *prefix) {
     DmStr td = dm_string_as_str(&tdir);
     bool need_slash = td.len > 0 && td.ptr[td.len - 1] != '/';
     size_t plen = prefix ? prefix->len : 0;
-    size_t total = td.len + (need_slash ? 1u : 0u) + plen + 6u;
+    size_t slash_len = need_slash ? 1u : 0u;
+    if (td.len > SIZE_MAX - slash_len ||
+        td.len + slash_len > SIZE_MAX - plen ||
+        td.len + slash_len + plen > SIZE_MAX - 7u) {
+        dm_string_drop(&tdir);
+        return NULL;
+    }
+    size_t total = td.len + slash_len + plen + 6u;
     char *tmpl = (char *)malloc(total + 1u);
     if (!tmpl) {
         dm_string_drop(&tdir);
@@ -2888,12 +3102,12 @@ int32_t dm_fs_read_bytes(DmArray *out_u8, const DmStr *path) {
     }
     for (;;) {
         if (out_u8->cap - out_u8->len < 4096u) {
-            size_t new_cap = out_u8->cap ? out_u8->cap * 2 : 4096u;
-            if (new_cap < out_u8->len + 4096u) new_cap = out_u8->len + 4096u;
+            size_t min_cap = dm_checked_add_size(out_u8->len, 4096u, "dm_fs_read_bytes");
+            size_t new_cap = dm_grow_cap(out_u8->cap, min_cap, 4096u, "dm_fs_read_bytes");
             uint8_t *nd = (uint8_t *)realloc(out_u8->data, new_cap);
             if (DM_UNLIKELY(!nd)) {
                 close((int)fd);
-                abort();
+                dm_oom_abort("dm_fs_read_bytes");
             }
             out_u8->data = nd;
             out_u8->cap = new_cap;
@@ -3042,10 +3256,25 @@ int32_t dm_sys_poll_fd(int32_t fd, int32_t events, int32_t timeout_ms) {
     pfd.revents = 0;
     if (events & 1) pfd.events |= POLLIN;
     if (events & 2) pfd.events |= POLLOUT;
+    int64_t deadline_ns = timeout_ms > 0
+        ? (dm_rt_time_monotonic_ns() + (int64_t)timeout_ms * 1000000LL)
+        : 0;
     int rc;
-    do {
-        rc = poll(&pfd, 1, (int)timeout_ms);
-    } while (rc < 0 && errno == EINTR);
+    for (;;) {
+        int cur_to = (int)timeout_ms;
+        if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - dm_rt_time_monotonic_ns();
+            if (rem_ns <= 0) {
+                rc = 0;
+                break;
+            }
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            cur_to = rem_ms > (int64_t)INT_MAX ? INT_MAX : (int)rem_ms;
+        }
+        rc = poll(&pfd, 1, cur_to);
+        if (rc < 0 && errno == EINTR) continue;
+        break;
+    }
     if (rc < 0) return dm_neg_errno();
     if (rc == 0) return 0;
     int32_t rev = 0;
@@ -3209,6 +3438,66 @@ static int32_t dm_proc_status_to_code(int status) {
     if (WIFSIGNALED(status)) return (int32_t)(128 + WTERMSIG(status));
     return -1;
 }
+
+static int dm_move_fd_above_stdio(int fd) {
+    if (fd < 0 || fd > 2) return fd;
+#ifdef F_DUPFD_CLOEXEC
+    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (nfd >= 0) {
+        close(fd);
+        return nfd;
+    }
+#endif
+    int nfd2 = fcntl(fd, F_DUPFD, 3);
+    if (nfd2 >= 0) {
+        dm_set_cloexec(nfd2);
+        close(fd);
+        return nfd2;
+    }
+    return fd;
+}
+
+static ssize_t dm_write_nosigpipe(int fd, const void *buf, size_t len) {
+    sigset_t pipe_set, old_set, pending_set;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    bool mask_ok = false;
+    bool was_blocked = false;
+#if DM_HAS_PTHREADS
+    if (pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set) == 0) {
+        mask_ok = true;
+        was_blocked = sigismember(&old_set, SIGPIPE) == 1;
+    }
+#else
+    if (sigprocmask(SIG_BLOCK, &pipe_set, &old_set) == 0) {
+        mask_ok = true;
+        was_blocked = sigismember(&old_set, SIGPIPE) == 1;
+    }
+#endif
+    ssize_t w = write(fd, buf, len);
+    int saved_errno = errno;
+    if (mask_ok) {
+        if (w < 0 && saved_errno == EPIPE && !was_blocked) {
+            sigemptyset(&pending_set);
+            if (sigpending(&pending_set) == 0 && sigismember(&pending_set, SIGPIPE) == 1) {
+#if defined(__linux__) || defined(_POSIX_REALTIME_SIGNALS)
+                struct timespec zero_ts = { 0, 0 };
+                while (sigtimedwait(&pipe_set, NULL, &zero_ts) < 0 && errno == EINTR) {}
+#else
+                int sig_out = 0;
+                (void)sigwait(&pipe_set, &sig_out);
+#endif
+            }
+        }
+#if DM_HAS_PTHREADS
+        (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+#else
+        (void)sigprocmask(SIG_SETMASK, &old_set, NULL);
+#endif
+    }
+    errno = saved_errno;
+    return w;
+}
 #endif
 
 int32_t dm_proc_run(
@@ -3267,7 +3556,16 @@ int32_t dm_proc_run(
             if (!kbuf || !vbuf) {
                 free(kbuf);
                 free(vbuf);
-                continue;
+                for (size_t j = 0; j < env_count; j++) {
+                    free(env_keys[j]);
+                    free(env_vals[j]);
+                }
+                free(env_keys);
+                free(env_vals);
+                free(argv);
+                dm_string_drop(&owned_cwd);
+                dm_string_drop(&owned_prog);
+                return -ENOMEM;
             }
             memcpy(kbuf, kv.ptr, klen);
             kbuf[klen] = '\0';
@@ -3314,6 +3612,11 @@ int32_t dm_proc_run(
         close(err_p[0]);
         close(exec_p[0]);
 
+        exec_p[1] = dm_move_fd_above_stdio(exec_p[1]);
+        in_p[0] = dm_move_fd_above_stdio(in_p[0]);
+        out_p[1] = dm_move_fd_above_stdio(out_p[1]);
+        err_p[1] = dm_move_fd_above_stdio(err_p[1]);
+
         if (dup2(in_p[0], STDIN_FILENO) < 0 ||
             dup2(out_p[1], STDOUT_FILENO) < 0 ||
             dup2(err_p[1], STDERR_FILENO) < 0) {
@@ -3322,9 +3625,9 @@ int32_t dm_proc_run(
             (void)ignored;
             _exit(127);
         }
-        close(in_p[0]);
-        close(out_p[1]);
-        close(err_p[1]);
+        if (in_p[0] > 2) close(in_p[0]);
+        if (out_p[1] > 2) close(out_p[1]);
+        if (err_p[1] > 2) close(err_p[1]);
 
         if (cwd_cstr && chdir(cwd_cstr) != 0) {
             int err = errno;
@@ -3445,7 +3748,7 @@ int32_t dm_proc_run(
                     close(in_fd);
                     in_fd = -1;
                 } else if (rev & POLLOUT) {
-                    ssize_t w = write(in_fd, stdin_data->ptr + stdin_off, stdin_data->len - stdin_off);
+                    ssize_t w = dm_write_nosigpipe(in_fd, stdin_data->ptr + stdin_off, stdin_data->len - stdin_off);
                     if (w > 0) {
                         stdin_off += (size_t)w;
                         if (stdin_off >= stdin_data->len) {
@@ -3636,35 +3939,45 @@ int32_t dm_proc_spawn(
 
     if (pid == 0) {
         close(exec_p[0]);
+        exec_p[1] = dm_move_fd_above_stdio(exec_p[1]);
         if (pipe_stdin) {
             close(in_p[1]);
+            in_p[0] = dm_move_fd_above_stdio(in_p[0]);
+        }
+        if (pipe_stdout) {
+            close(out_p[0]);
+            out_p[1] = dm_move_fd_above_stdio(out_p[1]);
+        }
+        if (pipe_stderr) {
+            close(err_p[0]);
+            err_p[1] = dm_move_fd_above_stdio(err_p[1]);
+        }
+        if (pipe_stdin) {
             if (dup2(in_p[0], STDIN_FILENO) < 0) {
                 int err = errno;
                 ssize_t ignored = write(exec_p[1], &err, sizeof(err));
                 (void)ignored;
                 _exit(127);
             }
-            close(in_p[0]);
+            if (in_p[0] > 2) close(in_p[0]);
         }
         if (pipe_stdout) {
-            close(out_p[0]);
             if (dup2(out_p[1], STDOUT_FILENO) < 0) {
                 int err = errno;
                 ssize_t ignored = write(exec_p[1], &err, sizeof(err));
                 (void)ignored;
                 _exit(127);
             }
-            close(out_p[1]);
+            if (out_p[1] > 2) close(out_p[1]);
         }
         if (pipe_stderr) {
-            close(err_p[0]);
             if (dup2(err_p[1], STDERR_FILENO) < 0) {
                 int err = errno;
                 ssize_t ignored = write(exec_p[1], &err, sizeof(err));
                 (void)ignored;
                 _exit(127);
             }
-            close(err_p[1]);
+            if (err_p[1] > 2) close(err_p[1]);
         }
         if (cwd_cstr && chdir(cwd_cstr) != 0) {
             int err = errno;
@@ -4537,8 +4850,14 @@ bool dm_sync_cond_wait_timeout_ms(void *cv, void *mu, int64_t timeout_ms) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return false;
     if (timeout_ms < 0) timeout_ms = 0;
+    /* Clamp timeout to 100 years (~3.15e9 s) to prevent time_t signed overflow */
+    const int64_t max_add_sec = 3153600000LL;
     int64_t add_sec = timeout_ms / 1000LL;
     int64_t add_nsec = (timeout_ms % 1000LL) * 1000000LL;
+    if (add_sec > max_add_sec) {
+        add_sec = max_add_sec;
+        add_nsec = 0;
+    }
     ts.tv_sec += (time_t)add_sec;
     ts.tv_nsec += (long)add_nsec;
     if (ts.tv_nsec >= 1000000000L) {
@@ -4546,7 +4865,7 @@ bool dm_sync_cond_wait_timeout_ms(void *cv, void *mu, int64_t timeout_ms) {
         ts.tv_nsec -= 1000000000L;
     }
     int rc = pthread_cond_timedwait((pthread_cond_t *)cv, (pthread_mutex_t *)mu, &ts);
-    return rc != ETIMEDOUT;
+    return rc == 0;
 }
 
 void dm_sync_cond_notify_one(void *cv) {
@@ -4683,9 +5002,11 @@ typedef struct {
 } DmChanI64;
 
 static void dm_chan_i64_grow(DmChanI64 *c) {
-    size_t new_cap = c->alloc_cap ? c->alloc_cap * 2u : 16u;
-    int64_t *nb = (int64_t *)malloc(new_cap * sizeof(int64_t));
-    if (DM_UNLIKELY(!nb)) abort();
+    size_t min_cap = dm_checked_add_size(c->alloc_cap, 1u, "dm_chan_i64_grow");
+    size_t new_cap = dm_grow_cap(c->alloc_cap, min_cap, 16u, "dm_chan_i64_grow");
+    size_t bytes = dm_checked_mul_size(new_cap, sizeof(int64_t), "dm_chan_i64_grow");
+    int64_t *nb = (int64_t *)malloc(bytes);
+    if (DM_UNLIKELY(!nb)) dm_oom_abort("dm_chan_i64_grow");
     for (size_t i = 0; i < c->len; i++) {
         nb[i] = c->buf[(c->head + i) % c->alloc_cap];
     }
@@ -4697,15 +5018,27 @@ static void dm_chan_i64_grow(DmChanI64 *c) {
 
 void *dm_chan_i64_new(int64_t cap) {
     DmChanI64 *c = (DmChanI64 *)calloc(1, sizeof(DmChanI64));
-    if (DM_UNLIKELY(!c)) abort();
+    if (DM_UNLIKELY(!c)) dm_oom_abort("dm_chan_i64_new");
     c->bound = cap > 0 ? (size_t)cap : 0u;
     c->alloc_cap = c->bound > 0 ? c->bound : 16u;
-    c->buf = (int64_t *)malloc(c->alloc_cap * sizeof(int64_t));
-    if (DM_UNLIKELY(!c->buf)) abort();
+    size_t bytes = dm_checked_mul_size(c->alloc_cap, sizeof(int64_t), "dm_chan_i64_new");
+    c->buf = (int64_t *)malloc(bytes);
+    if (DM_UNLIKELY(!c->buf)) dm_oom_abort("dm_chan_i64_new");
 #if DM_HAS_PTHREADS
-    if (pthread_mutex_init(&c->mu, NULL) != 0 ||
-        pthread_cond_init(&c->not_empty, NULL) != 0 ||
-        pthread_cond_init(&c->not_full, NULL) != 0) {
+    if (pthread_mutex_init(&c->mu, NULL) != 0) {
+        free(c->buf);
+        free(c);
+        abort();
+    }
+    if (pthread_cond_init(&c->not_empty, NULL) != 0) {
+        (void)pthread_mutex_destroy(&c->mu);
+        free(c->buf);
+        free(c);
+        abort();
+    }
+    if (pthread_cond_init(&c->not_full, NULL) != 0) {
+        (void)pthread_cond_destroy(&c->not_empty);
+        (void)pthread_mutex_destroy(&c->mu);
         free(c->buf);
         free(c);
         abort();
@@ -4896,9 +5229,11 @@ typedef struct {
 } DmChanStr;
 
 static void dm_chan_str_grow(DmChanStr *c) {
-    size_t new_cap = c->alloc_cap ? c->alloc_cap * 2u : 16u;
-    DmString *nb = (DmString *)malloc(new_cap * sizeof(DmString));
-    if (DM_UNLIKELY(!nb)) abort();
+    size_t min_cap = dm_checked_add_size(c->alloc_cap, 1u, "dm_chan_str_grow");
+    size_t new_cap = dm_grow_cap(c->alloc_cap, min_cap, 16u, "dm_chan_str_grow");
+    size_t bytes = dm_checked_mul_size(new_cap, sizeof(DmString), "dm_chan_str_grow");
+    DmString *nb = (DmString *)malloc(bytes);
+    if (DM_UNLIKELY(!nb)) dm_oom_abort("dm_chan_str_grow");
     for (size_t i = 0; i < c->len; i++) {
         nb[i] = c->buf[(c->head + i) % c->alloc_cap];
     }
@@ -4910,15 +5245,27 @@ static void dm_chan_str_grow(DmChanStr *c) {
 
 void *dm_chan_str_new(int64_t cap) {
     DmChanStr *c = (DmChanStr *)calloc(1, sizeof(DmChanStr));
-    if (DM_UNLIKELY(!c)) abort();
+    if (DM_UNLIKELY(!c)) dm_oom_abort("dm_chan_str_new");
     c->bound = cap > 0 ? (size_t)cap : 0u;
     c->alloc_cap = c->bound > 0 ? c->bound : 16u;
-    c->buf = (DmString *)malloc(c->alloc_cap * sizeof(DmString));
-    if (DM_UNLIKELY(!c->buf)) abort();
+    size_t bytes = dm_checked_mul_size(c->alloc_cap, sizeof(DmString), "dm_chan_str_new");
+    c->buf = (DmString *)malloc(bytes);
+    if (DM_UNLIKELY(!c->buf)) dm_oom_abort("dm_chan_str_new");
 #if DM_HAS_PTHREADS
-    if (pthread_mutex_init(&c->mu, NULL) != 0 ||
-        pthread_cond_init(&c->not_empty, NULL) != 0 ||
-        pthread_cond_init(&c->not_full, NULL) != 0) {
+    if (pthread_mutex_init(&c->mu, NULL) != 0) {
+        free(c->buf);
+        free(c);
+        abort();
+    }
+    if (pthread_cond_init(&c->not_empty, NULL) != 0) {
+        (void)pthread_mutex_destroy(&c->mu);
+        free(c->buf);
+        free(c);
+        abort();
+    }
+    if (pthread_cond_init(&c->not_full, NULL) != 0) {
+        (void)pthread_cond_destroy(&c->not_empty);
+        (void)pthread_mutex_destroy(&c->mu);
         free(c->buf);
         free(c);
         abort();
@@ -5148,16 +5495,23 @@ void dm_crypto_zeroize(void *ptr, int64_t len) {
 }
 
 void dm_array_u8_zeroize(DmArray *a) {
-    if (!a || !a->data || a->len == 0) return;
-    dm_crypto_zeroize(a->data, (int64_t)(a->len * a->elem_size));
+    if (!a || !a->data) return;
+    size_t n_elems = a->cap > a->len ? a->cap : a->len;
+    if (n_elems == 0) return;
+    size_t es = a->elem_size ? a->elem_size : 1u;
+    size_t total = dm_checked_mul_size(n_elems, es, "dm_array_u8_zeroize");
+    if (total > (size_t)INT64_MAX) total = (size_t)INT64_MAX;
+    dm_crypto_zeroize(a->data, (int64_t)total);
 }
 
 bool dm_crypto_ct_eq(const DmStr *a, const DmStr *b) {
     if (!a || !b) return false;
     if (a->len != b->len) return false;
+    if (a->len == 0) return true;
+    if (!a->ptr || !b->ptr) return false;
     volatile uint8_t diff = 0;
-    const uint8_t *pa = (const uint8_t *)a->ptr;
-    const uint8_t *pb = (const uint8_t *)b->ptr;
+    const volatile uint8_t *pa = (const volatile uint8_t *)a->ptr;
+    const volatile uint8_t *pb = (const volatile uint8_t *)b->ptr;
     for (size_t i = 0; i < a->len; i++) {
         diff = (uint8_t)(diff | (uint8_t)(pa[i] ^ pb[i]));
     }
@@ -5182,7 +5536,9 @@ void dm_rt_bytes_to_array(DmArray *out, const DmStr *b) {
  * 14=ConnectionReset, 15=AddrInUse, 16=Unsupported
  */
 int32_t dm_os_errno_to_kind(int32_t err) {
-    int e = err < 0 ? -err : err;
+    uint32_t ue = err < 0 ? (uint32_t)0 - (uint32_t)err : (uint32_t)err;
+    if (ue > (uint32_t)INT_MAX) return 0;
+    int e = (int)ue;
     switch (e) {
         case ENOENT: return 1;
         case EACCES:
@@ -5225,7 +5581,7 @@ int32_t dm_os_errno_to_kind(int32_t err) {
 }
 
 int32_t dm_sys_poll_many(const int32_t *fds, const int16_t *events, int16_t *revents, int32_t count, int32_t timeout_ms) {
-#if !defined(_WIN32)
+#if DM_HAS_POSIX
     if (count < 0) return -EINVAL;
     if (count == 0) {
         if (timeout_ms > 0) {
@@ -5237,6 +5593,7 @@ int32_t dm_sys_poll_many(const int32_t *fds, const int16_t *events, int16_t *rev
     struct pollfd stack_pfds[64];
     struct pollfd *pfds = stack_pfds;
     if (count > 64) {
+        if ((size_t)count > SIZE_MAX / sizeof(struct pollfd)) return -ENOMEM;
         pfds = (struct pollfd *)malloc((size_t)count * sizeof(struct pollfd));
         if (!pfds) return -ENOMEM;
     }
@@ -5248,8 +5605,26 @@ int32_t dm_sys_poll_many(const int32_t *fds, const int16_t *events, int16_t *rev
         pfds[i].events = ev;
         pfds[i].revents = 0;
     }
-    int rc = poll(pfds, (nfds_t)count, timeout_ms);
-    int saved = errno;
+    int64_t deadline_ns = timeout_ms > 0
+        ? (dm_rt_time_monotonic_ns() + (int64_t)timeout_ms * 1000000LL)
+        : 0;
+    int rc;
+    for (;;) {
+        int cur_to = (int)timeout_ms;
+        if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - dm_rt_time_monotonic_ns();
+            if (rem_ns <= 0) {
+                rc = 0;
+                break;
+            }
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            cur_to = rem_ms > (int64_t)INT_MAX ? INT_MAX : (int)rem_ms;
+        }
+        rc = poll(pfds, (nfds_t)count, cur_to);
+        if (rc < 0 && errno == EINTR) continue;
+        break;
+    }
+    int32_t err_ret = rc < 0 ? dm_neg_errno() : (int32_t)rc;
     if (rc >= 0) {
         for (int32_t i = 0; i < count; i++) {
             int16_t re = 0;
@@ -5262,10 +5637,10 @@ int32_t dm_sys_poll_many(const int32_t *fds, const int16_t *events, int16_t *rev
         }
     }
     if (pfds != stack_pfds) free(pfds);
-    return rc < 0 ? -saved : (int32_t)rc;
+    return err_ret;
 #else
     (void)fds; (void)events; (void)revents; (void)count; (void)timeout_ms;
-    return -ENOSYS;
+    return DM_ENOSYS_VAL;
 #endif
 }
 

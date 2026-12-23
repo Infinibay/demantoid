@@ -150,19 +150,40 @@ fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
 
     let mut i = 0;
     while i < args.len() {
+        match parse_flag_value(args, &mut i, "--emit-cert") {
+            Ok(Some(val)) => {
+                emit_cert_dir = Some(PathBuf::from(val));
+                continue;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+        match parse_flag_value(args, &mut i, "--lock-specs") {
+            Ok(Some(val)) => {
+                lock_specs = Some(PathBuf::from(val));
+                continue;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+        match parse_flag_value(args, &mut i, "--check-lock") {
+            Ok(Some(val)) => {
+                check_lock = Some(PathBuf::from(val));
+                continue;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
         match args[i].as_str() {
-            "--emit-cert" if i + 1 < args.len() => {
-                emit_cert_dir = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--lock-specs" if i + 1 < args.len() => {
-                lock_specs = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--check-lock" if i + 1 < args.len() => {
-                check_lock = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
             other if !other.starts_with('-') => {
                 file = Some(other.to_string());
                 i += 1;
@@ -244,7 +265,10 @@ fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
     for a in args {
         if a == "--json" {
             json = true;
-        } else if !a.starts_with('-') {
+        } else if a.starts_with('-') {
+            eprintln!("error: unknown option `{a}`");
+            return ExitCode::FAILURE;
+        } else {
             file = Some(a.clone());
         }
     }
@@ -487,7 +511,7 @@ impl OptOverrides {
 fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
     let mut output: Option<PathBuf> = None;
-    let mut target = TargetArch::X86_64;
+    let mut target = host_target_arch();
     let mut verified_gate = false;
     let mut opt_overrides = OptOverrides::default();
     let mut link_libs: Vec<String> = Vec::new();
@@ -1791,7 +1815,19 @@ fn detect_opened_block(
 // ============================================================================
 
 fn cmd_init(args: &[String]) -> ExitCode {
-    let Some(dir_arg) = args.first() else {
+    let mut dir_arg: Option<&str> = None;
+    for a in args {
+        if a.starts_with('-') {
+            eprintln!("error: unknown option `{a}`");
+            return ExitCode::FAILURE;
+        }
+        if dir_arg.is_some() {
+            eprintln!("error: `dm init` accepts only a single target directory");
+            return ExitCode::FAILURE;
+        }
+        dir_arg = Some(a.as_str());
+    }
+    let Some(dir_arg) = dir_arg else {
         eprintln!("error: `dm init` requires a target directory");
         return ExitCode::FAILURE;
     };
@@ -2189,5 +2225,13 @@ mod tests {
             let mut i = 0;
             assert!(ov.try_parse_arg(&args, &mut i, true).is_err(), "expected error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn reject_unknown_flags_in_audit_verify_init() {
+        assert_eq!(cmd_audit(&to_strings(&["--unknown", "foo.dm"]), None), ExitCode::FAILURE);
+        assert_eq!(cmd_verify(&to_strings(&["foo.dm", "--lock-specs"]), None), ExitCode::FAILURE);
+        assert_eq!(cmd_init(&to_strings(&["--unknown-flag"])), ExitCode::FAILURE);
+        assert_eq!(cmd_init(&to_strings(&["dir1", "dir2"])), ExitCode::FAILURE);
     }
 }

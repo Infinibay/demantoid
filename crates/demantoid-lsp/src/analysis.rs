@@ -637,13 +637,21 @@ pub fn compute_hover(doc: &DocState, pos: Position, catalog: &StdCatalog) -> Opt
         .line_index
         .span_to_range(&doc.text, Span::new(cw.start, cw.end));
 
-    // 2. Hover on `std.<mod>`
-    if cw.qualifier.as_deref() == Some("std") {
-        if let Some(info) = catalog.modules.get(&cw.word) {
-            return Some(make_hover_json(
-                format_std_module_hover(info),
-                Some(hover_range),
-            ));
+    // 2. Hover on `std.<mod>` or nested `std.<dir>.<mod>`
+    if let Some(ref qual) = cw.qualifier {
+        let std_mod_key = if qual == "std" {
+            Some(cw.word.clone())
+        } else {
+            qual.strip_prefix("std.")
+                .map(|sub| format!("{sub}.{}", cw.word))
+        };
+        if let Some(mod_key) = std_mod_key {
+            if let Some(info) = catalog.modules.get(&mod_key) {
+                return Some(make_hover_json(
+                    format_std_module_hover(info),
+                    Some(hover_range),
+                ));
+            }
         }
     }
 
@@ -990,8 +998,9 @@ fn extract_std_import_on_line(line: &str) -> Option<String> {
     let mod_part = rest.strip_prefix("std.")?;
     let name: String = mod_part
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '.'))
         .collect();
+    let name = name.trim_end_matches('.').to_string();
     if name.is_empty() { None } else { Some(name) }
 }
 
@@ -1042,22 +1051,30 @@ pub fn compute_definition(doc: &DocState, pos: Position, catalog: &StdCatalog) -
 
     let cw = word_at_offset(&doc.text, offset)?;
 
-    // 2. `std.<mod>` anywhere in code -> jump to `std/<mod>.dm`
-    if cw.qualifier.as_deref() == Some("std") {
-        if let Some(info) = catalog.modules.get(&cw.word) {
-            return Some(make_location_json(
-                info.uri.clone(),
-                Range {
-                    start: Position {
-                        line: 0,
-                        character: 0,
+    // 2. `std.<mod>` or nested `std.<dir>.<mod>` anywhere in code -> jump to `std/<...>.dm`
+    if let Some(ref qual) = cw.qualifier {
+        let std_mod_key = if qual == "std" {
+            Some(cw.word.clone())
+        } else {
+            qual.strip_prefix("std.")
+                .map(|sub| format!("{sub}.{}", cw.word))
+        };
+        if let Some(mod_key) = std_mod_key {
+            if let Some(info) = catalog.modules.get(&mod_key) {
+                return Some(make_location_json(
+                    info.uri.clone(),
+                    Range {
+                        start: Position {
+                            line: 0,
+                            character: 0,
+                        },
+                        end: Position {
+                            line: 0,
+                            character: 0,
+                        },
                     },
-                    end: Position {
-                        line: 0,
-                        character: 0,
-                    },
-                },
-            ));
+                ));
+            }
         }
     }
 
@@ -1117,6 +1134,27 @@ pub fn compute_definition(doc: &DocState, pos: Position, catalog: &StdCatalog) -
                         let range = doc.ast_line_index.span_to_range(&doc.ast_source, *span);
                         return Some(make_location_json(doc.uri.clone(), range));
                     }
+                }
+            }
+        }
+    }
+
+    // 5b. Qualified module lookup (e.g. `std.text.string.split` or `string.split`)
+    if let Some(ref qual) = cw.qualifier {
+        let mod_key = qual.strip_prefix("std.").unwrap_or(qual.as_str());
+        if let Some(info) = catalog.modules.get(mod_key) {
+            if let Some(span) = find_def_span_in_items(&info.program.items, &cw.word) {
+                let range = info.line_index.span_to_range(&info.source, span);
+                return Some(make_location_json(info.uri.clone(), range));
+            }
+        }
+        for imp in &doc.imported {
+            let matches_imp = imp.program.module.as_deref() == Some(qual.as_str())
+                || imp.path.file_stem().and_then(|s| s.to_str()) == Some(mod_key);
+            if matches_imp {
+                if let Some(span) = find_def_span_in_items(&imp.program.items, &cw.word) {
+                    let range = imp.line_index.span_to_range(&imp.source, span);
+                    return Some(make_location_json(imp.uri.clone(), range));
                 }
             }
         }
@@ -1347,8 +1385,9 @@ pub fn compute_completion(doc: &DocState, pos: Position, catalog: &StdCatalog) -
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
-    // Context 1: `import std.` or `std.` -> suggest all 76 std.* modules
+    // Context 1: `import std.` or `std.` -> suggest matching `std.*` modules
     if let Some(after_std_dot) = extract_std_dot_prefix(line_prefix) {
+        let is_import_line = line_prefix.trim_start().starts_with("import ");
         for info in catalog.modules.values() {
             if info.mod_name.starts_with(after_std_dot) {
                 items.push(completion_item(
@@ -1359,7 +1398,9 @@ pub fn compute_completion(doc: &DocState, pos: Position, catalog: &StdCatalog) -
                 ));
             }
         }
-        return JsonValue::Array(items);
+        if !items.is_empty() || is_import_line {
+            return JsonValue::Array(items);
+        }
     }
 
     // Context 2: `@` -> fields of enclosing `impl` target struct
@@ -1735,16 +1776,10 @@ fn prefix_before_col(line: &str, utf16_col: usize) -> &str {
 }
 
 fn extract_std_dot_prefix(prefix: &str) -> Option<&str> {
-    let trimmed = prefix.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-    if let Some(before) = trimmed.strip_suffix("std.") {
-        // Ensure `std.` isn't part of a longer identifier like `mystd.`
-        if before
-            .chars()
-            .last()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
-        {
-            return Some(&prefix[trimmed.len()..]);
-        }
+    let trimmed = prefix.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+    let rest = &prefix[trimmed.len()..];
+    if let Some(after_std) = rest.strip_prefix("std.") {
+        return Some(after_std);
     }
     None
 }
@@ -1763,8 +1798,10 @@ fn extract_colon_colon_prefix(prefix: &str) -> Option<(&str, &str)> {
     let word = &prefix[before_word.len()..];
     let before_cc = before_word.strip_suffix("::")?;
     let qual_start = before_cc
-        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !c.is_ascii_alphanumeric() && c != '_')
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let qual = &before_cc[qual_start..];
     if qual.is_empty() {
@@ -1780,8 +1817,10 @@ fn extract_dot_prefix(prefix: &str) -> Option<(&str, &str)> {
     let word = &prefix[before_word.len()..];
     let before_dot = before_word.strip_suffix('.')?;
     let recv_start = before_dot
-        .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '@'))
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '@'))
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let recv = &before_dot[recv_start..];
     if recv.is_empty() {
@@ -1793,8 +1832,10 @@ fn extract_dot_prefix(prefix: &str) -> Option<(&str, &str)> {
 
 fn extract_trailing_word(prefix: &str) -> &str {
     let start = prefix
-        .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '?' | '!' | '@' | '.'))
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '?' | '!' | '@' | '.'))
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     &prefix[start..]
 }

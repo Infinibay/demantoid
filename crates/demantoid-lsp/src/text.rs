@@ -59,12 +59,13 @@ impl LineIndex {
     }
 
     pub fn offset_to_position(&self, text: &str, byte_offset: usize) -> Position {
-        let clamped = byte_offset.min(self.len);
+        let max_len = self.len.min(text.len());
+        let clamped = floor_char_boundary(text, byte_offset.min(max_len));
         let line = match self.line_starts.binary_search(&clamped) {
             Ok(idx) => idx,
             Err(idx) => idx.saturating_sub(1),
         };
-        let line_start = self.line_starts[line];
+        let line_start = floor_char_boundary(text, self.line_starts[line].min(max_len));
         let mut utf16_col = 0usize;
         for (rel_idx, ch) in text[line_start..].char_indices() {
             if line_start + rel_idx >= clamped {
@@ -82,14 +83,17 @@ impl LineIndex {
     }
 
     pub fn position_to_offset(&self, text: &str, pos: Position) -> usize {
-        let Some(&line_start) = self.line_starts.get(pos.line) else {
-            return self.len;
+        let max_len = self.len.min(text.len());
+        let Some(&raw_start) = self.line_starts.get(pos.line) else {
+            return max_len;
         };
-        let line_end = self
+        let line_start = floor_char_boundary(text, raw_start.min(max_len));
+        let raw_end = self
             .line_starts
             .get(pos.line + 1)
             .copied()
-            .unwrap_or(self.len);
+            .unwrap_or(max_len);
+        let line_end = floor_char_boundary(text, raw_end.min(max_len)).max(line_start);
         let slice = &text[line_start..line_end];
         let mut utf16_col = 0usize;
         for (rel_idx, ch) in slice.char_indices() {
@@ -105,9 +109,10 @@ impl LineIndex {
     }
 
     pub fn span_to_range(&self, text: &str, span: Span) -> Range {
-        let start_off = span.start.min(self.len);
-        let mut end_off = span.end.min(self.len);
-        if end_off <= start_off && start_off < self.len {
+        let max_len = self.len.min(text.len());
+        let start_off = floor_char_boundary(text, span.start.min(max_len));
+        let mut end_off = floor_char_boundary(text, span.end.min(max_len));
+        if end_off <= start_off && start_off < max_len {
             // Ensure at least a 1-char squiggle for point spans
             if let Some(ch) = text[start_off..].chars().next() {
                 if ch != '\n' {
@@ -122,10 +127,13 @@ impl LineIndex {
     }
 
     pub fn line_text<'a>(&self, text: &'a str, line: usize) -> &'a str {
-        let Some(&start) = self.line_starts.get(line) else {
+        let max_len = self.len.min(text.len());
+        let Some(&raw_start) = self.line_starts.get(line) else {
             return "";
         };
-        let end = self.line_starts.get(line + 1).copied().unwrap_or(self.len);
+        let start = floor_char_boundary(text, raw_start.min(max_len));
+        let raw_end = self.line_starts.get(line + 1).copied().unwrap_or(max_len);
+        let end = floor_char_boundary(text, raw_end.min(max_len)).max(start);
         text[start..end].trim_end_matches(['\r', '\n'])
     }
 }
@@ -150,8 +158,8 @@ pub fn word_at_offset(text: &str, offset: usize) -> Option<CursorWord> {
     if bytes.is_empty() {
         return None;
     }
-    let mut probe = offset.min(bytes.len());
-    // If cursor is right after an identifier char (end of token), step back 1 byte.
+    let mut probe = floor_char_boundary(text, offset.min(bytes.len()));
+    // If cursor is right after an identifier char (end of token), step back 1 char.
     if probe == bytes.len()
         || !is_ident_char(text[probe..].chars().next().unwrap_or(' '))
     {
@@ -207,8 +215,8 @@ pub fn word_at_offset(text: &str, offset: usize) -> Option<CursorWord> {
         return None;
     }
 
-    // Check for preceding `::` or `.` qualifier
-    let qualifier = if !is_field && start >= 2 && &text[start - 2..start] == "::" {
+    // Check for preceding `::` or `.` qualifier (compare raw bytes to avoid UTF-8 char-boundary panics)
+    let qualifier = if !is_field && start >= 2 && text.as_bytes()[start - 2..start] == *b"::" {
         let mut qstart = start - 2;
         while qstart > 0 {
             let prev = prev_char_boundary(text, qstart);
@@ -245,6 +253,16 @@ pub fn word_at_offset(text: &str, offset: usize) -> Option<CursorWord> {
         start,
         end,
     })
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 fn prev_char_boundary(s: &str, mut idx: usize) -> usize {

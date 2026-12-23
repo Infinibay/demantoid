@@ -37,8 +37,8 @@ end
 #   - `"..."` double-quoted identifiers (with `""` escape)
 pub def placeholder_count(sql: Str) -> Int64
   len = sql.size.to_int
-  count = 0
-  max_numbered = 0
+  next_idx = 1
+  max_param = 0
   i = 0
 
   while i < len
@@ -94,7 +94,7 @@ pub def placeholder_count(sql: Str) -> Int64
         i += 1
       end
     elsif b == 63_u8
-      # `?` or `?N`
+      # `?` or `?N` (SQLite numbers anonymous `?` at `max_param + 1`)
       if i + 1 < len && sql.byte_at(i + 1) >= 49_u8 && sql.byte_at(i + 1) <= 57_u8
         j = i + 1
         num = 0
@@ -102,12 +102,18 @@ pub def placeholder_count(sql: Str) -> Int64
           num = num * 10 + (sql.byte_at(j) - 48_u8).to_i64
           j += 1
         end
-        if num > max_numbered
-          max_numbered = num
+        if num > max_param
+          max_param = num
+        end
+        if num >= next_idx
+          next_idx = num + 1
         end
         i = j
       else
-        count += 1
+        if next_idx > max_param
+          max_param = next_idx
+        end
+        next_idx += 1
         i += 1
       end
     elsif b == 36_u8 && i + 1 < len && sql.byte_at(i + 1) >= 49_u8 && sql.byte_at(i + 1) <= 57_u8
@@ -117,8 +123,11 @@ pub def placeholder_count(sql: Str) -> Int64
         num = num * 10 + (sql.byte_at(j) - 48_u8).to_i64
         j += 1
       end
-      if num > max_numbered
-        max_numbered = num
+      if num > max_param
+        max_param = num
+      end
+      if num >= next_idx
+        next_idx = num + 1
       end
       i = j
     else
@@ -126,7 +135,7 @@ pub def placeholder_count(sql: Str) -> Int64
     end
   end
 
-  if max_numbered > count then max_numbered else count end
+  max_param
 end
 
 # ============================================================
@@ -360,34 +369,27 @@ def read_current_row(stmt: RawPtr) -> SqliteRow
       end
       SqlValue::Real(fv)
     elsif ctype == 3
-      nbytes = trusted(reason: "SQLITE_TEXT column byte length via sqlite3_column_bytes") do
-        sqlite3.c_column_bytes(stmt, cu).to_i64
-      end
-      if nbytes <= 0
-        SqlValue::Text("".to_string)
-      else
-        txt = trusted(reason: "nbytes > 0; sqlite3_column_text returns valid NUL-terminated UTF-8") do
-          Ffi.from_cstr(sqlite3.c_column_text(stmt, cu))
+      txt = trusted(reason: "SQLite requires calling sqlite3_column_text before sqlite3_column_bytes") do
+        ptr = sqlite3.c_column_text(stmt, cu)
+        nbytes = sqlite3.c_column_bytes(stmt, cu).to_i64
+        if nbytes <= 0
+          "".to_string
+        else
+          Ffi.from_cstr(ptr)
         end
-        SqlValue::Text(txt)
       end
+      SqlValue::Text(txt)
     elsif ctype == 4
-      nbytes = trusted(reason: "SQLITE_BLOB column byte length via sqlite3_column_bytes") do
-        sqlite3.c_column_bytes(stmt, cu).to_i64
-      end
-      if nbytes <= 0
-        SqlValue::Blob(Array[UInt8].new)
-      else
-        blob_arr = trusted(reason: "nbytes > 0; sqlite3_column_blob pointer is valid until next step and copied immediately") do
-          ptr = sqlite3.c_column_blob(stmt, cu)
-          if Ffi.null?(ptr)
-            Array[UInt8].new
-          else
-            Ffi.bytes_from_ptr(ptr, nbytes).to_array
-          end
+      blob_arr = trusted(reason: "SQLite requires calling sqlite3_column_blob before sqlite3_column_bytes") do
+        ptr = sqlite3.c_column_blob(stmt, cu)
+        nbytes = sqlite3.c_column_bytes(stmt, cu).to_i64
+        if nbytes <= 0 || Ffi.null?(ptr)
+          Array[UInt8].new
+        else
+          Ffi.bytes_from_ptr(ptr, nbytes).to_array
         end
-        SqlValue::Blob(blob_arr)
       end
+      SqlValue::Blob(blob_arr)
     else
       SqlValue::Null
     end
@@ -680,6 +682,9 @@ impl SqliteDb
     end
     if rc != 0
       return Err(DbError.of(rc, db_errmsg(@raw).as_str))
+    end
+    if Ffi.null?(stmt)
+      return Err(DbError.of(21, "empty or comment-only SQL statement"))
     end
     Ok(PreparedStmt.new(db_raw: @raw, stmt: stmt))
   end

@@ -1516,3 +1516,423 @@ def main -> Int64 = bad_caller(10)
     assert!(!bad_build.status.success(), "false contracts MUST fail dm build --verified");
     assert!(!bad_bin.exists(), "no binary may be emitted on verification failure");
 }
+
+#[test]
+fn regression_runtime_utf8_char_ops_proc_sigpipe_and_condvar() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+
+    let src_file = std::env::temp_dir().join(format!("dm_e2e_rt_reg_{pid}.dm"));
+    let src = r#"module RuntimeRegressionTest
+
+import std.prelude
+import std.os.process
+import std.os.sys
+import std.sync.mutex
+import std.crypto
+import std.text.string
+
+extern_spec("dm_rt")
+  def rt_region_new(cap: Size) -> RawPtr as "dm_region_new"
+  def rt_region_alloc(r: RawPtr, sz: Size, align: Size) -> RawPtr as "dm_region_alloc"
+  def rt_region_free(r: RawPtr) as "dm_region_free"
+  def rt_errno_to_kind(err: Int32) -> Int32 as "dm_os_errno_to_kind"
+  def rt_parse_f64(s: Str) -> Float64 as "dm_rt_str_parse_f64"
+end
+
+def main -> Int64
+  # 1. Non-ASCII Char search must not truncate to low byte ('Ł' U+0141 != 'A' 0x41)
+  assert "ABC".index_of('Ł') == -1
+  assert "ABC".rindex_of('Ł') == -1
+  assert "café!".index_of('é') == 3
+  assert "café!é".rindex_of('é') == 6
+  assert "a😀b😀c".index_of('😀') == 1
+  assert "a😀b😀c".rindex_of('😀') == 6
+
+  # 2. dm_rt_str_parse_f64 must not silently truncate floats longer than 127 bytes
+  long_f = "0." + string.repeat("0", 140) + "5e141"
+  parsed_f = trusted(reason: "calling runtime f64 parser on valid Str") do
+    dm_rt.rt_parse_f64(long_f.as_str)
+  end
+  assert parsed_f > 4.9 && parsed_f < 5.1
+
+  # 3. dm_proc_run piping large stdin to a child that exits immediately must not die to SIGPIPE
+  big_stdin = string.repeat("abcdefghij", 30000) # 300 KB > OS pipe buffer
+  cmd = Command.new("true")
+  cmd.stdin_str!(big_stdin.as_str)
+  res = cmd.output!
+  assert res.ok?
+  assert res.unwrap.exit_code == 0_i32
+
+  # 4. Condvar wait_timeout_ms! returns false on timeout
+  mtx = Mutex.new
+  cv = Condvar.new
+  mtx.lock!
+  notified = cv.wait_timeout_ms!(mtx, 5)
+  mtx.unlock!
+  assert !notified
+
+  # 5. INT32_MIN error handling must not trigger signed overflow UB
+  min_i32: Int32 = -2147483648_i32
+  kind = trusted(reason: "pure errno mapping for INT32_MIN") do
+    dm_rt.rt_errno_to_kind(min_i32)
+  end
+  assert kind == 0
+  err_msg = sys.strerror(min_i32)
+  assert !err_msg.empty?
+
+  # 6. Region non-power-of-two alignment must not corrupt or overlap allocations
+  trusted(reason: "testing dm_region_alloc non-power-of-two alignment rounding") do
+    r = dm_rt.rt_region_new(4096_u64)
+    p1 = dm_rt.rt_region_alloc(r, 10_u64, 24_u64)
+    p2 = dm_rt.rt_region_alloc(r, 10_u64, 24_u64)
+    assert !Ffi.null?(p1) && !Ffi.null?(p2)
+    dm_rt.rt_region_free(r)
+  end
+
+  # 7. crypto.zeroize! scrubs allocated capacity even after clear!
+  secret = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 16
+    secret.push!(0xAA_u8)
+    i += 1
+  end
+  secret.clear!
+  crypto.zeroize!(mut secret)
+
+  puts "RUNTIME_REGRESSIONS_OK"
+  0
+end
+"#;
+    std::fs::write(&src_file, src).unwrap();
+    let out = Command::new(&dm)
+        .current_dir(&root)
+        .args(["run", src_file.to_str().unwrap()])
+        .output()
+        .expect("run runtime regression test");
+    let _ = std::fs::remove_file(&src_file);
+    assert!(
+        out.status.success(),
+        "runtime regression test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "RUNTIME_REGRESSIONS_OK"
+    );
+}
+
+#[test]
+fn regression_c_runtime_direct_unit_checks() {
+    let root = repo_root();
+    let pid = std::process::id();
+    let rt_c = root.join("runtime").join("demantoid_rt.c");
+    let harness_c = std::env::temp_dir().join(format!("dm_rt_unit_{pid}.c"));
+    let harness_bin = std::env::temp_dir().join(format!("dm_rt_unit_{pid}"));
+
+    let c_src = r#"
+#include <assert.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { uint8_t raw[sizeof(void *) * 3]; } DmString;
+typedef struct { const char *ptr; size_t len; } DmStr;
+typedef struct { char *ptr; size_t len; size_t cap; } DmStringBuf;
+typedef struct { uint8_t *data; size_t len; size_t cap; size_t elem_size; } DmArray;
+typedef struct DmRegion DmRegion;
+
+DmStringBuf dm_strbuf_new(void);
+void dm_strbuf_push_char(DmStringBuf *b, int32_t ch);
+DmString dm_strbuf_freeze(DmStringBuf *b);
+DmStr dm_string_as_str(const DmString *s);
+void dm_string_drop(DmString *s);
+int64_t dm_str_index_of_char(DmStr s, int32_t ch);
+int64_t dm_rt_str_rindex_of_char(const DmStr *s, int32_t ch);
+DmRegion *dm_region_new(size_t initial_cap);
+void *dm_region_alloc(DmRegion *r, size_t size, size_t align);
+void dm_region_free(DmRegion *r);
+DmArray dm_array_with_capacity(size_t elem_size, size_t cap);
+void dm_array_push(DmArray *a, const void *elem);
+void dm_array_clear(DmArray *a);
+void dm_array_u8_zeroize(DmArray *a);
+void dm_array_free(DmArray *a);
+bool dm_crypto_ct_eq(const DmStr *a, const DmStr *b);
+void dm_sys_strerror(DmString *out, int32_t err);
+int32_t dm_os_errno_to_kind(int32_t err);
+void *dm_sync_mutex_new(void);
+void dm_sync_mutex_lock(void *p);
+void dm_sync_mutex_unlock(void *p);
+void dm_sync_mutex_free(void *p);
+void *dm_sync_cond_new(void);
+bool dm_sync_cond_wait_timeout_ms(void *cv, void *mu, int64_t timeout_ms);
+void dm_sync_cond_free(void *p);
+
+int main(void) {
+    /* 1. dm_strbuf_push_char UTF-8 encoding + invalid surrogate replacement */
+    DmStringBuf sb = dm_strbuf_new();
+    dm_strbuf_push_char(&sb, 'A');
+    dm_strbuf_push_char(&sb, 0x00E9);   /* é (2 bytes) */
+    dm_strbuf_push_char(&sb, 0x2014);   /* — (3 bytes) */
+    dm_strbuf_push_char(&sb, 0x1F600);  /* 😀 (4 bytes) */
+    dm_strbuf_push_char(&sb, 0xD800);   /* invalid surrogate -> U+FFFD */
+    DmString s = dm_strbuf_freeze(&sb);
+    DmStr v = dm_string_as_str(&s);
+    const char expected[] = "A\xC3\xA9\xE2\x80\x94\xF0\x9F\x98\x80\xEF\xBF\xBD";
+    assert(v.len == sizeof(expected) - 1);
+    assert(memcmp(v.ptr, expected, v.len) == 0);
+    assert(dm_str_index_of_char(v, 0x0141) == -1);
+    assert(dm_str_index_of_char(v, 0x00E9) == 1);
+    assert(dm_rt_str_rindex_of_char(&v, 0x1F600) == 6);
+    dm_string_drop(&s);
+
+    /* 2. dm_region_alloc non-power-of-2 align rounds up to 32 and never overlaps */
+    DmRegion *r = dm_region_new(4096);
+    void *p1 = dm_region_alloc(r, 10, 24);
+    void *p2 = dm_region_alloc(r, 10, 24);
+    assert(((uintptr_t)p1 % 32u) == 0u);
+    assert(((uintptr_t)p2 % 32u) == 0u);
+    assert((uintptr_t)p2 >= (uintptr_t)p1 + 10u);
+    dm_region_free(r);
+
+    /* 3. dm_array_u8_zeroize scrubs backing capacity even after clear */
+    DmArray secret = dm_array_with_capacity(1, 32);
+    for (int i = 0; i < 16; i++) {
+        uint8_t b = 0xAB;
+        dm_array_push(&secret, &b);
+    }
+    dm_array_clear(&secret);
+    assert(secret.len == 0);
+    dm_array_u8_zeroize(&secret);
+    for (int i = 0; i < 16; i++) {
+        assert(secret.data[i] == 0);
+    }
+    dm_array_free(&secret);
+
+    /* 4. dm_crypto_ct_eq NULL safety */
+    DmStr null_nonempty = { NULL, 4 };
+    DmStr ok_str = { "abcd", 4 };
+    assert(!dm_crypto_ct_eq(&null_nonempty, &ok_str));
+    DmStr empty_null = { NULL, 0 };
+    assert(dm_crypto_ct_eq(&empty_null, &empty_null));
+
+    /* 5. INT32_MIN error handling */
+    assert(dm_os_errno_to_kind(INT32_MIN) == 0);
+    DmString emsg;
+    dm_sys_strerror(&emsg, INT32_MIN);
+    assert(dm_string_as_str(&emsg).len > 0);
+    dm_string_drop(&emsg);
+
+    /* 6. Condvar timeout returns false on timeout */
+    void *mu = dm_sync_mutex_new();
+    void *cv = dm_sync_cond_new();
+    dm_sync_mutex_lock(mu);
+    bool woken = dm_sync_cond_wait_timeout_ms(cv, mu, 5);
+    dm_sync_mutex_unlock(mu);
+    assert(!woken);
+    dm_sync_cond_free(cv);
+    dm_sync_mutex_free(mu);
+
+    puts("C_RT_UNIT_OK");
+    return 0;
+}
+"#;
+    std::fs::write(&harness_c, c_src).unwrap();
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            harness_c.to_str().unwrap(),
+            rt_c.to_str().unwrap(),
+            "-lpthread",
+            "-lm",
+            "-o",
+            harness_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile C runtime unit harness");
+    let _ = std::fs::remove_file(&harness_c);
+    assert!(
+        cc.status.success(),
+        "C runtime harness compile failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&harness_bin)
+        .output()
+        .expect("run C runtime unit harness");
+    let _ = std::fs::remove_file(&harness_bin);
+    assert!(
+        run.status.success(),
+        "C runtime harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "C_RT_UNIT_OK");
+}
+
+#[test]
+fn regression_stdlib_ws_path_base32_sqlite_compress() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+
+    let src_file = std::env::temp_dir().join(format!("dm_e2e_std_reg_{pid}.dm"));
+    let src = r#"module StdlibRegressionTest
+
+import std.prelude
+import std.net.ws
+import std.io.path
+import std.crypto.encoding
+import std.data.sqlite
+import std.io.compress
+
+def main -> Int64
+  # 1. WebSocket decode_frame must not overflow `pos + plen` when 64-bit plen == Int64::MAX
+  bad_ws = Array[UInt8].new
+  bad_ws.push!(0x82_u8) # FIN | BINARY
+  bad_ws.push!(0x7F_u8) # 64-bit extended length, unmasked
+  bad_ws.push!(0x7F_u8)
+  bad_ws.push!(0xFF_u8)
+  bad_ws.push!(0xFF_u8)
+  bad_ws.push!(0xFF_u8)
+  bad_ws.push!(0xFF_u8)
+  bad_ws.push!(0xFF_u8)
+  bad_ws.push!(0xFF_u8)
+  bad_ws.push!(0xFF_u8)
+  ws_res = ws.decode_frame(bad_ws, 0)
+  assert ws_res.err?
+
+  # 2. path.is_within_root? with "." root must accept safe relative paths and reject escapes
+  assert path.is_within_root?(".", "foo/bar")
+  assert path.is_within_root?(".", "./a/b/../c")
+  assert !path.is_within_root?(".", "../outside")
+  assert !path.is_within_root?(".", "/etc/passwd")
+
+  # 3. base32_decode must validate RFC 4648 padding
+  assert encoding.base32_decode("=").err?
+  assert encoding.base32_decode("======").err?
+  assert encoding.base32_decode("MZXW6=").err?
+  assert encoding.base32_decode("MZXW6=======").err?
+  b32_ok = encoding.base32_decode("MZXW6===")
+  assert b32_ok.ok?
+  assert b32_ok.unwrap.size == 3_u64
+
+  # 4. sqlite placeholder_count mixed ?1, ? and empty prepare error
+  assert sqlite.placeholder_count("SELECT ?1, ?") == 2
+  assert sqlite.placeholder_count("SELECT ?3, ?") == 4
+  db = SqliteDb.open_memory.unwrap
+  assert db.prepare("").err?
+  assert db.prepare("   -- just a comment").err?
+  _ = db.exec!("CREATE TABLE t (s TEXT, b BLOB)")
+  q = SqlQuery.of("INSERT INTO t VALUES (?1, ?)")
+  q.bind_text!("hello")
+  blob_in = Array[UInt8].new
+  blob_in.push!(1_u8)
+  blob_in.push!(0_u8)
+  blob_in.push!(2_u8)
+  q.bind_blob_array!(blob_in)
+  assert db.exec_query!(q).ok?
+  rows = db.query_sql!("SELECT s, b FROM t").unwrap
+  assert rows.size == 1_u64
+  assert rows[0].get_text(0).unwrap == "hello"
+  assert rows[0].get_blob(1).unwrap.size == 3_u64
+  db.close!
+
+  # 5. compress lz4_decompress overflow check with large max_out
+  bad_lz4 = Array[UInt8].new
+  bad_lz4.push!(0xF0_u8) # lit_len=15, match=0
+  bad_lz4.push!(0x10_u8) # extra=16 -> total lit_len=31, but 0 literal bytes follow
+  assert compress.lz4_decompress(bad_lz4, 9223372036854775807).err?
+
+  puts "STDLIB_REGRESSIONS_OK"
+  0
+end
+"#;
+    std::fs::write(&src_file, src).unwrap();
+    let out = Command::new(&dm)
+        .current_dir(&root)
+        .args(["run", src_file.to_str().unwrap()])
+        .output()
+        .expect("run stdlib regression test");
+    let _ = std::fs::remove_file(&src_file);
+    assert!(
+        out.status.success(),
+        "stdlib regression test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "STDLIB_REGRESSIONS_OK"
+    );
+}
+
+#[test]
+fn regression_cli_flag_validation_audit_verify_init() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+
+    // 1. `dm audit --bogus` must fail instead of silently ignoring unknown flags
+    let audit_bad = Command::new(&dm)
+        .current_dir(&root)
+        .args(["audit", "--bogus", "programs/02_verified_bank_and_math.dm"])
+        .output()
+        .expect("dm audit --bogus");
+    assert!(!audit_bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&audit_bad.stderr).contains("unknown option"),
+        "{}",
+        String::from_utf8_lossy(&audit_bad.stderr)
+    );
+
+    // 2. `dm verify <file> --lock-specs` without value must report missing value (not unknown option)
+    let verify_missing = Command::new(&dm)
+        .current_dir(&root)
+        .args(["verify", "programs/02_verified_bank_and_math.dm", "--lock-specs"])
+        .output()
+        .expect("dm verify --lock-specs missing");
+    assert!(!verify_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify_missing.stderr).contains("requires a value"),
+        "{}",
+        String::from_utf8_lossy(&verify_missing.stderr)
+    );
+
+    // 3. `dm verify <file> --lock-specs=<path>` must work with `=` form
+    let lock_path = std::env::temp_dir().join(format!("dm_e2e_eq_lock_{pid}.lock"));
+    let verify_eq = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "verify",
+            "programs/02_verified_bank_and_math.dm",
+            &format!("--lock-specs={}", lock_path.display()),
+        ])
+        .output()
+        .expect("dm verify --lock-specs=...");
+    assert!(
+        verify_eq.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify_eq.stderr)
+    );
+    assert!(lock_path.exists());
+    let _ = std::fs::remove_file(&lock_path);
+
+    // 4. `dm init --badflag` must fail and not create a directory named `--badflag`
+    let tmp_cwd = std::env::temp_dir().join(format!("dm_e2e_init_guard_{pid}"));
+    let _ = std::fs::create_dir_all(&tmp_cwd);
+    let init_bad = Command::new(&dm)
+        .current_dir(&tmp_cwd)
+        .args(["init", "--badflag"])
+        .output()
+        .expect("dm init --badflag");
+    assert!(!init_bad.status.success());
+    assert!(!tmp_cwd.join("--badflag").exists());
+    let _ = std::fs::remove_dir_all(&tmp_cwd);
+}

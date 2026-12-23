@@ -391,6 +391,9 @@ pub def is_within_root?(root: Str, target: Str) -> Bool
   if norm_root == "/"
     return absolute?(resolved)
   end
+  if norm_root == "."
+    return !absolute?(resolved) && resolved != ".." && !resolved.starts_with?("../")
+  end
 
   rlen = norm_root.size.to_int
   tlen = resolved.size.to_int
