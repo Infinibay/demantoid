@@ -28,6 +28,7 @@ pub enum TokenKind {
     KwTrait,
     KwImpl,
     KwFor,
+    KwIn,
     KwConst,
     KwType,
     KwWhere,
@@ -40,10 +41,12 @@ pub enum TokenKind {
     KwUnless,
     KwWhile,
     KwMatch,
+    KwCase,
     KwWhen,
     KwReturn,
     KwBreak,
     KwNext,
+    KwYield,
     KwDo,
     KwTry,
     KwOr,
@@ -64,14 +67,17 @@ pub enum TokenKind {
     Comma,
     Dot,
     DotDot,
+    DotDotEq,     // ..=
     DotDotDot,
     Colon,
     ColonColon,
     Arrow,        // ->
+    FatArrow,     // =>
     Implies,      // ==>
     AmpDot,       // &.
     QuestionDot,  // ?.
     QuestionQ,    // ??
+    QuestionQEq,  // ??=
     Question,     // ?
     Eq,           // =
     EqEq,         // ==
@@ -96,6 +102,7 @@ pub enum TokenKind {
     AmpAmp,       // &&
     Pipe,         // |
     PipePipe,     // ||
+    PipeGt,       // |>
     Caret,        // ^
 }
 
@@ -118,6 +125,7 @@ impl Token {
             TokenKind::KwTrait => Some("trait"),
             TokenKind::KwImpl => Some("impl"),
             TokenKind::KwFor => Some("for"),
+            TokenKind::KwIn => Some("in"),
             TokenKind::KwConst => Some("const"),
             TokenKind::KwType => Some("type"),
             TokenKind::KwWhere => Some("where"),
@@ -130,10 +138,12 @@ impl Token {
             TokenKind::KwUnless => Some("unless"),
             TokenKind::KwWhile => Some("while"),
             TokenKind::KwMatch => Some("match"),
+            TokenKind::KwCase => Some("case"),
             TokenKind::KwWhen => Some("when"),
             TokenKind::KwReturn => Some("return"),
             TokenKind::KwBreak => Some("break"),
             TokenKind::KwNext => Some("next"),
+            TokenKind::KwYield => Some("yield"),
             TokenKind::KwDo => Some("do"),
             TokenKind::KwTry => Some("try"),
             TokenKind::KwOr => Some("or"),
@@ -521,6 +531,7 @@ impl<'a> Lexer<'a> {
             "trait" => TokenKind::KwTrait,
             "impl" => TokenKind::KwImpl,
             "for" => TokenKind::KwFor,
+            "in" => TokenKind::KwIn,
             "const" => TokenKind::KwConst,
             "type" => TokenKind::KwType,
             "where" => TokenKind::KwWhere,
@@ -533,10 +544,12 @@ impl<'a> Lexer<'a> {
             "unless" => TokenKind::KwUnless,
             "while" => TokenKind::KwWhile,
             "match" => TokenKind::KwMatch,
+            "case" => TokenKind::KwCase,
             "when" => TokenKind::KwWhen,
             "return" => TokenKind::KwReturn,
             "break" => TokenKind::KwBreak,
             "next" => TokenKind::KwNext,
+            "yield" => TokenKind::KwYield,
             "do" => TokenKind::KwDo,
             "try" => TokenKind::KwTry,
             "or" => TokenKind::KwOr,
@@ -561,7 +574,10 @@ impl<'a> Lexer<'a> {
         let (kind, len) = match (b0, b1, b2) {
             (b'=', Some(b'='), Some(b'>')) => (TokenKind::Implies, 3),
             (b'.', Some(b'.'), Some(b'.')) => (TokenKind::DotDotDot, 3),
+            (b'.', Some(b'.'), Some(b'=')) => (TokenKind::DotDotEq, 3),
+            (b'?', Some(b'?'), Some(b'=')) => (TokenKind::QuestionQEq, 3),
             (b'-', Some(b'>'), _) => (TokenKind::Arrow, 2),
+            (b'=', Some(b'>'), _) => (TokenKind::FatArrow, 2),
             (b':', Some(b':'), _) => (TokenKind::ColonColon, 2),
             (b'.', Some(b'.'), _) => (TokenKind::DotDot, 2),
             (b'=', Some(b'='), _) => (TokenKind::EqEq, 2),
@@ -576,6 +592,7 @@ impl<'a> Lexer<'a> {
             (b'/', Some(b'='), _) => (TokenKind::SlashEq, 2),
             (b'&', Some(b'&'), _) => (TokenKind::AmpAmp, 2),
             (b'|', Some(b'|'), _) => (TokenKind::PipePipe, 2),
+            (b'|', Some(b'>'), _) => (TokenKind::PipeGt, 2),
             (b'&', Some(b'.'), _) => (TokenKind::AmpDot, 2),
             (b'?', Some(b'.'), _) => (TokenKind::QuestionDot, 2),
             (b'?', Some(b'?'), _) => (TokenKind::QuestionQ, 2),
@@ -616,5 +633,111 @@ impl<'a> Lexer<'a> {
             kind,
             span: Span::new(start, self.pos),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(src: &str) -> Vec<TokenKind> {
+        tokenize(src)
+            .expect("should tokenize")
+            .into_iter()
+            .map(|t| t.kind)
+            .filter(|k| !matches!(k, TokenKind::Eof))
+            .collect()
+    }
+
+    #[test]
+    fn lexes_new_keywords_and_operators() {
+        assert_eq!(
+            kinds("case in yield |> => ??= ..= .. ... ==>"),
+            vec![
+                TokenKind::KwCase,
+                TokenKind::KwIn,
+                TokenKind::KwYield,
+                TokenKind::PipeGt,
+                TokenKind::FatArrow,
+                TokenKind::QuestionQEq,
+                TokenKind::DotDotEq,
+                TokenKind::DotDot,
+                TokenKind::DotDotDot,
+                TokenKind::Implies,
+            ]
+        );
+    }
+
+    #[test]
+    fn distinguishes_predicate_optional_coalesce_ternary_and_symbol() {
+        assert_eq!(
+            kinds("x.empty? ? :yes : :no"),
+            vec![
+                TokenKind::Ident("x".into()),
+                TokenKind::Dot,
+                TokenKind::Ident("empty?".into()),
+                TokenKind::Question,
+                TokenKind::Colon,
+                TokenKind::Ident("yes".into()),
+                TokenKind::Colon,
+                TokenKind::Colon,
+                TokenKind::Ident("no".into()),
+            ]
+        );
+        assert_eq!(
+            kinds("Str? port??=8080 x?.foo x??y"),
+            vec![
+                TokenKind::Ident("Str".into()),
+                TokenKind::Question,
+                TokenKind::Ident("port".into()),
+                TokenKind::QuestionQEq,
+                TokenKind::IntLit("8080".into()),
+                TokenKind::Ident("x".into()),
+                TokenKind::QuestionDot,
+                TokenKind::Ident("foo".into()),
+                TokenKind::Ident("x".into()),
+                TokenKind::QuestionQ,
+                TokenKind::Ident("y".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_symbol_to_proc_with_predicate_and_bang_suffixes() {
+        assert_eq!(
+            kinds("users.select(&:active?).map(&:name).each(&:clear!)"),
+            vec![
+                TokenKind::Ident("users".into()),
+                TokenKind::Dot,
+                TokenKind::Ident("select".into()),
+                TokenKind::LParen,
+                TokenKind::Amp,
+                TokenKind::Colon,
+                TokenKind::Ident("active?".into()),
+                TokenKind::RParen,
+                TokenKind::Dot,
+                TokenKind::Ident("map".into()),
+                TokenKind::LParen,
+                TokenKind::Amp,
+                TokenKind::Colon,
+                TokenKind::Ident("name".into()),
+                TokenKind::RParen,
+                TokenKind::Dot,
+                TokenKind::Ident("each".into()),
+                TokenKind::LParen,
+                TokenKind::Amp,
+                TokenKind::Colon,
+                TokenKind::Ident("clear!".into()),
+                TokenKind::RParen,
+            ]
+        );
+    }
+
+    #[test]
+    fn contextual_words_stay_identifiers() {
+        assert_eq!(
+            kinds("with not"),
+            vec![TokenKind::Ident("with".into()), TokenKind::Ident("not".into())]
+        );
     }
 }

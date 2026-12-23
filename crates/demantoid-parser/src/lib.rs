@@ -741,11 +741,12 @@ impl Parser {
         let generics = self.parse_opt_generic_params()?;
 
         let mut params = Vec::new();
+        let mut inline_contracts = Vec::new();
         if matches!(self.peek_kind(), TokenKind::LParen) {
             self.bump();
             self.skip_only_newlines();
             while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-                params.push(self.parse_param()?);
+                params.push(self.parse_param(&mut inline_contracts)?);
                 self.skip_only_newlines();
                 if matches!(self.peek_kind(), TokenKind::Comma) {
                     self.bump();
@@ -759,20 +760,31 @@ impl Parser {
 
         let ret = if matches!(self.peek_kind(), TokenKind::Arrow) {
             self.bump();
-            if matches!(self.peek_kind(), TokenKind::Ident(_))
+            let spec = if matches!(self.peek_kind(), TokenKind::Ident(_))
                 && matches!(self.peek_at(1).kind, TokenKind::Colon)
             {
                 let (binding, _) = self.expect_ident("return binding")?;
                 self.bump(); // `:`
                 let ty = self.parse_type()?;
-                Some(ReturnSpec {
+                ReturnSpec {
                     binding: Some(binding),
                     ty,
-                })
+                }
             } else {
                 let ty = self.parse_type()?;
-                Some(ReturnSpec { binding: None, ty })
+                ReturnSpec { binding: None, ty }
+            };
+            if matches!(self.peek_kind(), TokenKind::KwWhere) {
+                let wstart = self.bump().span;
+                let expr = self.parse_expr()?;
+                let cspan = wstart.merge(expr.span);
+                inline_contracts.push(ContractClause {
+                    kind: ContractKind::Ensures,
+                    expr,
+                    span: cspan,
+                });
             }
+            Some(spec)
         } else {
             None
         };
@@ -803,7 +815,7 @@ impl Parser {
                 params,
                 ret,
                 extern_alias,
-                contracts: Vec::new(),
+                contracts: inline_contracts,
                 body: Some(FnBody::Expr(expr)),
                 span,
             });
@@ -826,13 +838,14 @@ impl Parser {
                 params,
                 ret,
                 extern_alias,
-                contracts: Vec::new(),
+                contracts: inline_contracts,
                 body: None,
                 span: start.merge(end),
             });
         }
 
-        let contracts = self.parse_contract_clauses()?;
+        let mut contracts = inline_contracts;
+        contracts.extend(self.parse_contract_clauses()?);
 
         if allow_abstract && matches!(self.peek_kind(), TokenKind::KwEnd) {
             let end = self.bump().span;
@@ -902,7 +915,7 @@ impl Parser {
         Ok(reason)
     }
 
-    fn parse_param(&mut self) -> Result<Param, ()> {
+    fn parse_param(&mut self, inline_contracts: &mut Vec<ContractClause>) -> Result<Param, ()> {
         let start = self.peek().span;
         if self.at_ident("uses") && matches!(self.peek_at(1).kind, TokenKind::LParen) {
             self.bump(); // `uses`
@@ -954,7 +967,18 @@ impl Parser {
         let (name, _) = self.expect_ident("parameter name")?;
         self.expect(TokenKind::Colon, "`:`")?;
         let ty = self.parse_type()?;
-        let span = start.merge(ty.span);
+        let mut end = ty.span;
+        if matches!(self.peek_kind(), TokenKind::KwWhere) {
+            let wstart = self.bump().span;
+            let expr = self.parse_expr()?;
+            end = expr.span;
+            inline_contracts.push(ContractClause {
+                kind: ContractKind::Requires,
+                span: wstart.merge(expr.span),
+                expr,
+            });
+        }
+        let span = start.merge(end);
         Ok(Param::Regular {
             mode,
             name,
@@ -1232,6 +1256,25 @@ impl Parser {
             });
         }
 
+        // `for pat in expr ... end`
+        if matches!(self.peek_kind(), TokenKind::KwFor) {
+            self.bump();
+            let pattern = self.parse_for_pattern()?;
+            self.expect(TokenKind::KwIn, "`in` in `for` loop")?;
+            let iter = self.parse_expr()?;
+            self.skip_newlines();
+            let body = self.parse_block_until_end()?;
+            let end = self.expect(TokenKind::KwEnd, "`end` for `for` loop")?.span;
+            return Ok(Stmt {
+                kind: StmtKind::For {
+                    pattern,
+                    iter,
+                    body,
+                },
+                span: start.merge(end),
+            });
+        }
+
         // `defer { ... }` or `defer do ... end`
         if self.at_ident("defer")
             && matches!(self.peek_at(1).kind, TokenKind::LBrace | TokenKind::KwDo)
@@ -1267,38 +1310,78 @@ impl Parser {
             self.skip_only_newlines();
             let value = self.parse_expr()?;
             let span = start.merge(value.span);
-            return Ok(Stmt {
+            let stmt = Stmt {
                 kind: StmtKind::TypedLet { name, ty, value },
                 span,
-            });
+            };
+            return self.maybe_wrap_postfix_guard(stmt);
         }
 
-        // Tuple destructuring assignment: `a, b = expr`
-        if matches!(self.peek_kind(), TokenKind::Ident(_))
-            && matches!(self.peek_at(1).kind, TokenKind::Comma)
-        {
-            let saved = self.pos;
-            if let Some((names, value)) = self.try_parse_tuple_assign()? {
-                let span = start.merge(value.span);
-                return Ok(Stmt {
-                    kind: StmtKind::Assign {
-                        target: AssignTarget::Tuple(names),
-                        op: AssignOp::Assign,
-                        value,
-                    },
-                    span,
-                });
-            }
-            self.pos = saved;
-        }
-
-        // Expression or assignment statement
+        // Expression or assignment statement (including parallel multi-assign / swap)
         let mut expr = self.parse_expr()?;
+
+        // Parallel multi-assign / tuple destructuring:
+        // `a, b = expr`, `a, b = b, a`, `arr[i], arr[j] = arr[j], arr[i]`, `@x, @y = @y, @x`
+        if matches!(self.peek_kind(), TokenKind::Comma) {
+            let mut lhs_exprs = vec![expr];
+            while matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                self.skip_only_newlines();
+                lhs_exprs.push(self.parse_expr()?);
+            }
+            self.expect(TokenKind::Eq, "`=` in multi-assignment")?;
+            self.skip_only_newlines();
+            let first_rhs = self.parse_expr()?;
+            let value = if matches!(self.peek_kind(), TokenKind::Comma) {
+                let mut rhs_exprs = vec![first_rhs];
+                while matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                    self.skip_only_newlines();
+                    rhs_exprs.push(self.parse_expr()?);
+                }
+                let rspan = rhs_exprs
+                    .first()
+                    .unwrap()
+                    .span
+                    .merge(rhs_exprs.last().unwrap().span);
+                Expr {
+                    kind: ExprKind::Tuple(rhs_exprs),
+                    span: rspan,
+                }
+            } else {
+                first_rhs
+            };
+            let span = start.merge(value.span);
+            let all_idents = lhs_exprs
+                .iter()
+                .all(|e| matches!(e.kind, ExprKind::Ident(_)));
+            let target = if all_idents {
+                let names = lhs_exprs
+                    .into_iter()
+                    .map(|e| match e.kind {
+                        ExprKind::Ident(s) => s,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                AssignTarget::Tuple(names)
+            } else {
+                AssignTarget::Multi(lhs_exprs)
+            };
+            let stmt = Stmt {
+                kind: StmtKind::Assign {
+                    target,
+                    op: AssignOp::Assign,
+                    value,
+                },
+                span,
+            };
+            return self.maybe_wrap_postfix_guard(stmt);
+        }
 
         // Ruby-style command call without parens at statement level: `puts "Hola"` / `print x`
         if let ExprKind::Ident(ref name) = expr.kind {
             if matches!(name.as_str(), "puts" | "print" | "eputs" | "assert")
-                && matches!(
+                && (matches!(
                     self.peek_kind(),
                     TokenKind::StringLit(_)
                         | TokenKind::StringStart(_)
@@ -1307,10 +1390,16 @@ impl Parser {
                         | TokenKind::CharLit(_)
                         | TokenKind::KwTrue
                         | TokenKind::KwFalse
+                        | TokenKind::KwNil
                         | TokenKind::FieldRef(_)
                         | TokenKind::Ident(_)
                         | TokenKind::LParen
-                )
+                        | TokenKind::LBracket
+                        | TokenKind::Colon
+                        | TokenKind::Bang
+                        | TokenKind::Minus
+                ) || (matches!(self.peek_kind(), TokenKind::LBrace)
+                    && self.looks_like_map_literal()))
             {
                 let arg = self.parse_expr()?;
                 let span = expr.span.merge(arg.span);
@@ -1336,6 +1425,7 @@ impl Parser {
             TokenKind::MinusEq => Some(AssignOp::SubAssign),
             TokenKind::StarEq => Some(AssignOp::MulAssign),
             TokenKind::SlashEq => Some(AssignOp::DivAssign),
+            TokenKind::QuestionQEq => Some(AssignOp::CoalesceAssign),
             _ => None,
         };
 
@@ -1344,41 +1434,72 @@ impl Parser {
             self.skip_only_newlines();
             let value = self.parse_expr()?;
             let span = start.merge(value.span);
-            return Ok(Stmt {
+            let stmt = Stmt {
                 kind: StmtKind::Assign {
                     target: AssignTarget::Expr(expr),
                     op,
                     value,
                 },
                 span,
-            });
+            };
+            return self.maybe_wrap_postfix_guard(stmt);
         }
 
         let span = expr.span;
-        Ok(Stmt {
+        let stmt = Stmt {
             kind: StmtKind::Expr(expr),
+            span,
+        };
+        self.maybe_wrap_postfix_guard(stmt)
+    }
+
+    fn maybe_wrap_postfix_guard(&mut self, stmt: Stmt) -> Result<Stmt, ()> {
+        let Some(guard) = self.parse_opt_postfix_guard()? else {
+            return Ok(stmt);
+        };
+        let (cond_expr, guard_end) = match guard {
+            PostfixGuard::If(c) => {
+                let end = c.span;
+                (c, end)
+            }
+            PostfixGuard::Unless(c) => {
+                let end = c.span;
+                let neg = Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(c),
+                    },
+                    span: end,
+                };
+                (neg, end)
+            }
+        };
+        let span = stmt.span.merge(guard_end);
+        Ok(Stmt {
+            kind: StmtKind::Expr(Expr {
+                kind: ExprKind::If {
+                    cond: Box::new(IfCond::Expr(cond_expr)),
+                    then_branch: vec![stmt],
+                    elsifs: Vec::new(),
+                    else_branch: None,
+                },
+                span,
+            }),
             span,
         })
     }
 
-    fn try_parse_tuple_assign(&mut self) -> Result<Option<(Vec<String>, Expr)>, ()> {
-        let mut names = Vec::new();
-        while let TokenKind::Ident(s) = self.peek_kind().clone() {
-            self.bump();
-            names.push(s);
-            if matches!(self.peek_kind(), TokenKind::Comma) {
+    fn parse_for_pattern(&mut self) -> Result<Pattern, ()> {
+        let first = self.parse_pattern()?;
+        if matches!(self.peek_kind(), TokenKind::Comma) {
+            let mut pats = vec![first];
+            while matches!(self.peek_kind(), TokenKind::Comma) {
                 self.bump();
-            } else {
-                break;
+                pats.push(self.parse_pattern()?);
             }
-        }
-        if names.len() >= 2 && matches!(self.peek_kind(), TokenKind::Eq) {
-            self.bump();
-            self.skip_only_newlines();
-            let value = self.parse_expr()?;
-            Ok(Some((names, value)))
+            Ok(Pattern::Tuple(pats))
         } else {
-            Ok(None)
+            Ok(first)
         }
     }
 
@@ -1436,6 +1557,12 @@ impl Parser {
                     self.bump();
                     OrFallback::Break
                 }
+                TokenKind::KwDo => {
+                    self.bump();
+                    let body = self.parse_block_until_end()?;
+                    self.expect(TokenKind::KwEnd, "`end` for `or do` block")?;
+                    OrFallback::Block(body)
+                }
                 _ => OrFallback::Expr(Box::new(self.parse_expr()?)),
             };
             let end = self.tokens[self.pos.saturating_sub(1)].span;
@@ -1453,26 +1580,41 @@ impl Parser {
 
     fn infix_bp(kind: &TokenKind) -> Option<(u8, u8)> {
         let bp = match kind {
-            TokenKind::Implies => (2, 1),     // right-assoc
-            TokenKind::QuestionQ => (4, 3),   // right-assoc
-            TokenKind::PipePipe => (5, 6),
-            TokenKind::AmpAmp => (7, 8),
+            TokenKind::Implies => (2, 1),   // right-assoc
+            TokenKind::PipeGt => (3, 4),    // left-assoc: low precedence above `=`/`or`, below `??`/`||`
+            TokenKind::Question => (6, 5),  // right-assoc ternary `? :`
+            TokenKind::QuestionQ => (8, 7), // right-assoc `??`
+            TokenKind::PipePipe => (9, 10),
+            TokenKind::AmpAmp => (11, 12),
             TokenKind::EqEq
             | TokenKind::BangEq
             | TokenKind::Lt
             | TokenKind::Le
             | TokenKind::Gt
-            | TokenKind::Ge => (9, 10),
-            TokenKind::DotDot | TokenKind::DotDotDot => (11, 12),
-            TokenKind::Pipe => (13, 14),
-            TokenKind::Caret => (15, 16),
-            TokenKind::Amp => (17, 18),
-            TokenKind::Shl | TokenKind::Shr => (19, 20),
-            TokenKind::Plus | TokenKind::Minus => (21, 22),
-            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => (23, 24),
+            | TokenKind::Ge
+            | TokenKind::KwIn => (13, 14),
+            TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::DotDotDot => (15, 16),
+            TokenKind::Pipe => (17, 18),
+            TokenKind::Caret => (19, 20),
+            TokenKind::Amp => (21, 22),
+            TokenKind::Shl | TokenKind::Shr => (23, 24),
+            TokenKind::Plus | TokenKind::Minus => (25, 26),
+            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => (27, 28),
             _ => return None,
         };
         Some(bp)
+    }
+
+    fn is_chainable_cmp(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+        )
     }
 
     fn token_to_binop(kind: &TokenKind) -> Option<BinOp> {
@@ -1487,6 +1629,7 @@ impl Parser {
             TokenKind::Le => BinOp::Le,
             TokenKind::Gt => BinOp::Gt,
             TokenKind::Ge => BinOp::Ge,
+            TokenKind::KwIn => BinOp::In,
             TokenKind::Pipe => BinOp::BitOr,
             TokenKind::Caret => BinOp::BitXor,
             TokenKind::Amp => BinOp::BitAnd,
@@ -1505,6 +1648,58 @@ impl Parser {
         let mut lhs = self.parse_prefix()?;
 
         loop {
+            // Allow leading `|>` on continuation lines:
+            //   x
+            //     |> f(1)
+            //     |> g
+            if matches!(self.peek_kind(), TokenKind::Newline) && min_bp <= 3 {
+                let mut look = self.pos;
+                while matches!(
+                    self.tokens.get(look).map(|t| &t.kind),
+                    Some(TokenKind::Newline)
+                ) {
+                    look += 1;
+                }
+                if matches!(
+                    self.tokens.get(look).map(|t| &t.kind),
+                    Some(TokenKind::PipeGt)
+                ) {
+                    self.pos = look;
+                }
+            }
+
+            // Two-token `not in` or `!in` -> `!(lhs in rhs)`
+            let is_not_in = (matches!(self.peek_kind(), TokenKind::Ident(s) if s == "not")
+                || matches!(self.peek_kind(), TokenKind::Bang))
+                && matches!(self.peek_at(1).kind, TokenKind::KwIn);
+            if is_not_in {
+                let (l_bp, r_bp) = (13, 14);
+                if l_bp < min_bp {
+                    break;
+                }
+                let not_span = self.bump().span;
+                self.bump(); // `in`
+                self.skip_only_newlines();
+                let rhs = self.parse_prec(r_bp)?;
+                let inner_span = lhs.span.merge(rhs.span);
+                let in_expr = Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::In,
+                        left: Box::new(lhs),
+                        right: Box::new(rhs),
+                    },
+                    span: inner_span,
+                };
+                lhs = Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(in_expr),
+                    },
+                    span: inner_span.merge(not_span),
+                };
+                continue;
+            }
+
             let kind = self.peek_kind().clone();
             let Some((l_bp, r_bp)) = Self::infix_bp(&kind) else {
                 break;
@@ -1513,19 +1708,94 @@ impl Parser {
                 break;
             }
 
-            // Ranges (`..` and `...`), including half-open `14..`
-            if matches!(kind, TokenKind::DotDot | TokenKind::DotDotDot) {
+            // Pipeline operator `|>` -> prepend `lhs` to call args (or call `rhs(lhs)`)
+            if matches!(kind, TokenKind::PipeGt) {
+                self.bump();
+                self.skip_only_newlines();
+                let rhs = self.parse_prec(r_bp)?;
+                let span = lhs.span.merge(rhs.span);
+                let first_arg = Arg {
+                    name: None,
+                    span: lhs.span,
+                    value: lhs,
+                };
+                lhs = match rhs.kind {
+                    ExprKind::Call {
+                        callee,
+                        type_args,
+                        mut args,
+                        block,
+                    } => {
+                        args.insert(0, first_arg);
+                        Expr {
+                            kind: ExprKind::Call {
+                                callee,
+                                type_args,
+                                args,
+                                block,
+                            },
+                            span,
+                        }
+                    }
+                    _ => Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(rhs),
+                            type_args: Vec::new(),
+                            args: vec![first_arg],
+                            block: None,
+                        },
+                        span,
+                    },
+                };
+                continue;
+            }
+
+            // Ternary `cond ? then_expr : else_expr` -> `ExprKind::If`
+            if matches!(kind, TokenKind::Question) {
+                self.bump();
+                self.skip_only_newlines();
+                let then_expr = self.parse_prec(1)?;
+                self.skip_only_newlines();
+                self.expect(TokenKind::Colon, "`:` in ternary expression")?;
+                self.skip_only_newlines();
+                let else_expr = self.parse_prec(r_bp)?;
+                let span = lhs.span.merge(else_expr.span);
+                lhs = Expr {
+                    kind: ExprKind::If {
+                        cond: Box::new(IfCond::Expr(lhs)),
+                        then_branch: vec![Stmt {
+                            span: then_expr.span,
+                            kind: StmtKind::Expr(then_expr),
+                        }],
+                        elsifs: Vec::new(),
+                        else_branch: Some(vec![Stmt {
+                            span: else_expr.span,
+                            kind: StmtKind::Expr(else_expr),
+                        }]),
+                    },
+                    span,
+                };
+                continue;
+            }
+
+            // Ranges (`..`, `..=`, and `...`), including half-open `14..`
+            if matches!(
+                kind,
+                TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::DotDotDot
+            ) {
                 let op_tok = self.bump();
-                let inclusive = matches!(kind, TokenKind::DotDot);
+                let inclusive = matches!(kind, TokenKind::DotDot | TokenKind::DotDotEq);
                 let end = if matches!(
                     self.peek_kind(),
                     TokenKind::RBracket
                         | TokenKind::RParen
+                        | TokenKind::RBrace
                         | TokenKind::Comma
                         | TokenKind::Colon
                         | TokenKind::Newline
                         | TokenKind::Semi
                         | TokenKind::KwEnd
+                        | TokenKind::KwThen
                         | TokenKind::Eof
                 ) {
                     None
@@ -1542,6 +1812,77 @@ impl Parser {
                     },
                     span,
                 };
+                continue;
+            }
+
+            // Chained comparisons: `a <= b <= c` -> `(a <= b) && (b <= c)`
+            if Self::is_chainable_cmp(&kind) {
+                let first_op = Self::token_to_binop(&kind).unwrap();
+                self.bump();
+                self.skip_only_newlines();
+                let first_rhs = self.parse_prec(r_bp)?;
+                if Self::is_chainable_cmp(self.peek_kind()) {
+                    let mut chain: Vec<(BinOp, Expr)> = vec![(first_op, first_rhs)];
+                    while Self::is_chainable_cmp(self.peek_kind()) {
+                        let next_kind = self.bump().kind;
+                        let next_op = Self::token_to_binop(&next_kind).unwrap();
+                        self.skip_only_newlines();
+                        let next_rhs = self.parse_prec(r_bp)?;
+                        chain.push((next_op, next_rhs));
+                    }
+                    let mut iter = chain.into_iter();
+                    let (op0, rhs0) = iter.next().unwrap();
+                    let mut prev = rhs0.clone();
+                    let mut acc = Expr {
+                        span: lhs.span.merge(rhs0.span),
+                        kind: ExprKind::Binary {
+                            op: op0,
+                            left: Box::new(lhs),
+                            right: Box::new(rhs0),
+                        },
+                    };
+                    let remaining: Vec<(BinOp, Expr)> = iter.collect();
+                    let last_idx = remaining.len().saturating_sub(1);
+                    for (idx, (op_i, rhs_i)) in remaining.into_iter().enumerate() {
+                        let next_prev = if idx < last_idx {
+                            Some(rhs_i.clone())
+                        } else {
+                            None
+                        };
+                        let cmp = Expr {
+                            span: prev.span.merge(rhs_i.span),
+                            kind: ExprKind::Binary {
+                                op: op_i,
+                                left: Box::new(prev),
+                                right: Box::new(rhs_i),
+                            },
+                        };
+                        acc = Expr {
+                            span: acc.span.merge(cmp.span),
+                            kind: ExprKind::Binary {
+                                op: BinOp::And,
+                                left: Box::new(acc),
+                                right: Box::new(cmp),
+                            },
+                        };
+                        if let Some(np) = next_prev {
+                            prev = np;
+                        } else {
+                            break;
+                        }
+                    }
+                    lhs = acc;
+                } else {
+                    let span = lhs.span.merge(first_rhs.span);
+                    lhs = Expr {
+                        kind: ExprKind::Binary {
+                            op: first_op,
+                            left: Box::new(lhs),
+                            right: Box::new(first_rhs),
+                        },
+                        span,
+                    };
+                }
                 continue;
             }
 
@@ -1626,9 +1967,9 @@ impl Parser {
                     span,
                 })
             }
-            TokenKind::DotDot | TokenKind::DotDotDot => {
-                let inclusive = matches!(self.bump().kind, TokenKind::DotDot);
-                let end = self.parse_prec(12)?;
+            TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::DotDotDot => {
+                let inclusive = matches!(self.bump().kind, TokenKind::DotDot | TokenKind::DotDotEq);
+                let end = self.parse_prec(16)?;
                 let span = start.merge(end.span);
                 Ok(Expr {
                     kind: ExprKind::Range {
@@ -1639,10 +1980,53 @@ impl Parser {
                     span,
                 })
             }
+            TokenKind::KwYield
+                if !matches!(self.peek_at(1).kind, TokenKind::LParen)
+                    && Self::can_start_yield_arg(&self.peek_at(1).kind) =>
+            {
+                self.bump();
+                let arg = self.parse_prec(1)?;
+                let span = start.merge(arg.span);
+                Ok(Expr {
+                    kind: ExprKind::Yield(vec![arg]),
+                    span,
+                })
+            }
             TokenKind::Pipe => self.parse_lambda(),
             TokenKind::Ident(s) if s == "forall" => self.parse_forall(),
             _ => self.parse_postfix(),
         }
+    }
+
+    fn can_start_yield_arg(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::IntLit(_)
+                | TokenKind::FloatLit(_)
+                | TokenKind::CharLit(_)
+                | TokenKind::KwTrue
+                | TokenKind::KwFalse
+                | TokenKind::KwNil
+                | TokenKind::StringLit(_)
+                | TokenKind::StringStart(_)
+                | TokenKind::FieldRef(_)
+                | TokenKind::Ident(_)
+                | TokenKind::Colon
+                | TokenKind::LBracket
+                | TokenKind::LBrace
+                | TokenKind::Bang
+                | TokenKind::Minus
+                | TokenKind::KwTry
+                | TokenKind::KwTake
+                | TokenKind::KwMut
+                | TokenKind::DotDot
+                | TokenKind::DotDotEq
+                | TokenKind::DotDotDot
+                | TokenKind::Pipe
+                | TokenKind::KwMatch
+                | TokenKind::KwCase
+                | TokenKind::KwYield
+        )
     }
 
     fn parse_lambda(&mut self) -> Result<Expr, ()> {
@@ -1672,11 +2056,7 @@ impl Parser {
     fn parse_forall(&mut self) -> Result<Expr, ()> {
         let start = self.bump().span; // `forall`
         let (var, _) = self.expect_ident("quantifier variable")?;
-        if !self.at_ident("in") {
-            self.error_here("expected `in` after `forall` variable");
-            return Err(());
-        }
-        self.bump();
+        self.expect(TokenKind::KwIn, "`in` after `forall` variable")?;
         let domain = self.parse_expr()?;
         self.expect(TokenKind::Colon, "`:` after `forall` domain")?;
         let body = self.parse_expr()?;
@@ -1723,8 +2103,15 @@ impl Parser {
                     };
                 }
                 TokenKind::LParen => {
-                    let (args, end) = self.parse_call_args()?;
-                    let block = self.parse_opt_trailing_block()?;
+                    let (args, sym_block, end) = self.parse_call_args()?;
+                    let trailing_block = self.parse_opt_trailing_block()?;
+                    if sym_block.is_some() && trailing_block.is_some() {
+                        self.error(
+                            "cannot pass both `&:method` and a trailing block",
+                            trailing_block.as_ref().unwrap().span,
+                        );
+                    }
+                    let block = trailing_block.or(sym_block);
                     let span_end = block.as_ref().map(|b| b.span).unwrap_or(end);
                     let span = expr.span.merge(span_end);
                     if let ExprKind::Call {
@@ -1813,7 +2200,7 @@ impl Parser {
                         };
                     }
                 }
-                TokenKind::KwDo | TokenKind::LBrace => {
+                TokenKind::KwDo => {
                     let block = self.parse_trailing_block()?;
                     let span = expr.span.merge(block.span);
                     expr = Expr {
@@ -1822,6 +2209,65 @@ impl Parser {
                             type_args: Vec::new(),
                             args: Vec::new(),
                             block: Some(block),
+                        },
+                        span,
+                    };
+                }
+                TokenKind::LBrace if !self.looks_like_map_literal() => {
+                    let block = self.parse_trailing_block()?;
+                    let span = expr.span.merge(block.span);
+                    expr = Expr {
+                        kind: ExprKind::Call {
+                            callee: Box::new(expr),
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                            block: Some(block),
+                        },
+                        span,
+                    };
+                }
+                TokenKind::Ident(s)
+                    if s == "with"
+                        && matches!(self.peek_at(1).kind, TokenKind::LBrace)
+                        && !matches!(
+                            &expr.kind,
+                            ExprKind::Ident(n)
+                                if matches!(n.as_str(), "puts" | "print" | "eputs" | "assert")
+                        ) =>
+                {
+                    self.bump(); // `with`
+                    self.bump(); // `{`
+                    self.skip_only_newlines();
+                    let mut updates = Vec::new();
+                    while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                        let (fname, fspan) =
+                            self.expect_ident_like("field name in `with` update")?;
+                        self.expect(TokenKind::Colon, "`:` in `with` update")?;
+                        self.skip_only_newlines();
+                        let val = if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RBrace)
+                        {
+                            Expr {
+                                kind: ExprKind::Ident(fname.clone()),
+                                span: fspan,
+                            }
+                        } else {
+                            self.parse_expr()?
+                        };
+                        updates.push((fname, val));
+                        self.skip_only_newlines();
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                            self.skip_only_newlines();
+                        } else {
+                            break;
+                        }
+                    }
+                    let end = self.expect(TokenKind::RBrace, "`}`")?.span;
+                    let span = expr.span.merge(end);
+                    expr = Expr {
+                        kind: ExprKind::StructUpdate {
+                            base: Box::new(expr),
+                            updates,
                         },
                         span,
                     };
@@ -1866,26 +2312,67 @@ impl Parser {
         false
     }
 
-    fn parse_call_args(&mut self) -> Result<(Vec<Arg>, Span), ()> {
+    fn parse_call_args(&mut self) -> Result<(Vec<Arg>, Option<Block>, Span), ()> {
         self.expect(TokenKind::LParen, "`(`")?;
         self.skip_only_newlines();
         let mut args = Vec::new();
+        let mut sym_block = None;
         while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
             let astart = self.peek().span;
-            let (name, value) = if self.peek().as_ident_like().is_some()
+            // Symbol-to-proc shorthand: `&:method` (e.g. `users.map(&:name)`, `users.select(&:active?)`)
+            if matches!(self.peek_kind(), TokenKind::Amp)
                 && matches!(self.peek_at(1).kind, TokenKind::Colon)
             {
-                let (k, _) = self.expect_ident_like("argument name")?;
+                let amp_span = self.bump().span; // `&`
                 self.bump(); // `:`
-                self.skip_only_newlines();
-                let v = self.parse_expr()?;
-                (Some(k), v)
+                let (method, mspan) = self.expect_ident_like("method name after `&:`")?;
+                let blk_span = amp_span.merge(mspan);
+                let blk = Block {
+                    params: vec!["__it".to_string()],
+                    body: vec![Stmt {
+                        kind: StmtKind::Expr(Expr {
+                            kind: ExprKind::FieldAccess {
+                                base: Box::new(Expr {
+                                    kind: ExprKind::Ident("__it".to_string()),
+                                    span: blk_span,
+                                }),
+                                field: method,
+                                safe_nav: false,
+                            },
+                            span: blk_span,
+                        }),
+                        span: blk_span,
+                    }],
+                    span: blk_span,
+                };
+                if sym_block.is_some() {
+                    self.error("duplicate `&:method` block argument", blk_span);
+                }
+                sym_block = Some(blk);
             } else {
-                let v = self.parse_expr()?;
-                (None, v)
-            };
-            let span = astart.merge(value.span);
-            args.push(Arg { name, value, span });
+                let (name, value) = if self.peek().as_ident_like().is_some()
+                    && matches!(self.peek_at(1).kind, TokenKind::Colon)
+                {
+                    let (k, kspan) = self.expect_ident_like("argument name")?;
+                    self.bump(); // `:`
+                    self.skip_only_newlines();
+                    // Named argument shorthand: `User.new(id:, name:, role:)` -> `id: id, name: name, role: role`
+                    let v = if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RParen) {
+                        Expr {
+                            kind: ExprKind::Ident(k.clone()),
+                            span: kspan,
+                        }
+                    } else {
+                        self.parse_expr()?
+                    };
+                    (Some(k), v)
+                } else {
+                    let v = self.parse_expr()?;
+                    (None, v)
+                };
+                let span = astart.merge(value.span);
+                args.push(Arg { name, value, span });
+            }
             self.skip_only_newlines();
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 self.bump();
@@ -1895,11 +2382,57 @@ impl Parser {
             }
         }
         let end = self.expect(TokenKind::RParen, "`)`")?.span;
-        Ok((args, end))
+        Ok((args, sym_block, end))
+    }
+
+    fn looks_like_map_literal(&self) -> bool {
+        if !matches!(self.peek_kind(), TokenKind::LBrace) {
+            return false;
+        }
+        let mut idx = self.pos + 1;
+        while matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(TokenKind::Newline)
+        ) {
+            idx += 1;
+        }
+        // In postfix position, `{}` is an empty block, `{ |...| }` or `{ || ... }` is a block.
+        if matches!(
+            self.tokens.get(idx).map(|t| &t.kind),
+            Some(TokenKind::RBrace | TokenKind::Pipe | TokenKind::PipePipe | TokenKind::Eof) | None
+        ) {
+            return false;
+        }
+        // Scan forward at nesting depth 0 looking for `=>` before `,`, `;`, `}`, or EOF.
+        let mut depth = 0usize;
+        while let Some(tok) = self.tokens.get(idx) {
+            match tok.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::FatArrow if depth == 0 => return true,
+                TokenKind::Comma | TokenKind::Semi | TokenKind::Eof if depth == 0 => return false,
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
     }
 
     fn parse_opt_trailing_block(&mut self) -> Result<Option<Block>, ()> {
-        if matches!(self.peek_kind(), TokenKind::KwDo | TokenKind::LBrace) {
+        if matches!(self.peek_kind(), TokenKind::KwDo)
+            || (matches!(self.peek_kind(), TokenKind::LBrace) && !self.looks_like_map_literal())
+        {
             Ok(Some(self.parse_trailing_block()?))
         } else {
             Ok(None)
@@ -1917,7 +2450,12 @@ impl Parser {
         };
 
         let mut params = Vec::new();
-        if matches!(self.peek_kind(), TokenKind::Pipe) {
+        let mut has_explicit_params = false;
+        if matches!(self.peek_kind(), TokenKind::PipePipe) {
+            has_explicit_params = true;
+            self.bump();
+        } else if matches!(self.peek_kind(), TokenKind::Pipe) {
+            has_explicit_params = true;
             self.bump();
             while !matches!(self.peek_kind(), TokenKind::Pipe | TokenKind::Eof) {
                 if matches!(self.peek_kind(), TokenKind::KwMut | TokenKind::KwTake) {
@@ -1940,6 +2478,11 @@ impl Parser {
         } else {
             self.expect(TokenKind::KwEnd, "`end`")?.span
         };
+
+        // Implicit `it` parameter in single-arg blocks with no explicit `|params|`
+        if !has_explicit_params && block_references_unbound_it(&body) {
+            params.push("it".to_string());
+        }
 
         Ok(Block {
             params,
@@ -2108,8 +2651,37 @@ impl Parser {
                     span: tok.span.merge(end),
                 })
             }
+            TokenKind::LBrace => self.parse_map_lit(),
             TokenKind::KwIf => self.parse_if_expr(),
-            TokenKind::KwMatch => self.parse_match_expr(),
+            TokenKind::KwMatch | TokenKind::KwCase => self.parse_match_expr(),
+            TokenKind::KwYield => {
+                let start = self.bump().span;
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.bump();
+                    self.skip_only_newlines();
+                    let mut args = Vec::new();
+                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                        args.push(self.parse_expr()?);
+                        self.skip_only_newlines();
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                            self.skip_only_newlines();
+                        } else {
+                            break;
+                        }
+                    }
+                    let end = self.expect(TokenKind::RParen, "`)`")?.span;
+                    Ok(Expr {
+                        kind: ExprKind::Yield(args),
+                        span: start.merge(end),
+                    })
+                } else {
+                    Ok(Expr {
+                        kind: ExprKind::Yield(Vec::new()),
+                        span: start,
+                    })
+                }
+            }
             _ => {
                 self.error(
                     format!("expected expression, found {:?}", tok.kind),
@@ -2118,6 +2690,32 @@ impl Parser {
                 Err(())
             }
         }
+    }
+
+    fn parse_map_lit(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(TokenKind::LBrace, "`{`")?.span;
+        self.skip_only_newlines();
+        let mut entries = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let key = self.parse_expr()?;
+            self.skip_only_newlines();
+            self.expect(TokenKind::FatArrow, "`=>` in map literal")?;
+            self.skip_only_newlines();
+            let val = self.parse_expr()?;
+            entries.push((key, val));
+            self.skip_only_newlines();
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                self.skip_only_newlines();
+            } else {
+                break;
+            }
+        }
+        let end = self.expect(TokenKind::RBrace, "`}`")?.span;
+        Ok(Expr {
+            kind: ExprKind::MapLit(entries),
+            span: start.merge(end),
+        })
     }
 
     fn parse_interpolated_string(&mut self, prefix: String, start: Span) -> Result<Expr, ()> {
@@ -2255,14 +2853,22 @@ impl Parser {
     }
 
     fn parse_match_expr(&mut self) -> Result<Expr, ()> {
-        let start = self.expect(TokenKind::KwMatch, "`match`")?.span;
+        let start = if matches!(self.peek_kind(), TokenKind::KwMatch | TokenKind::KwCase) {
+            self.bump().span
+        } else {
+            self.error_here(format!(
+                "expected `match` or `case`, found {:?}",
+                self.peek_kind()
+            ));
+            return Err(());
+        };
         let scrutinee = self.parse_expr()?;
         self.skip_newlines();
 
         let mut arms = Vec::new();
         while matches!(self.peek_kind(), TokenKind::KwWhen) {
             let astart = self.bump().span;
-            let pattern = self.parse_pattern()?;
+            let pattern = self.parse_when_pattern()?;
             if matches!(self.peek_kind(), TokenKind::KwThen) {
                 self.bump();
             }
@@ -2285,6 +2891,50 @@ impl Parser {
         })
     }
 
+    fn parse_when_pattern(&mut self) -> Result<Pattern, ()> {
+        let first = self.parse_pattern()?;
+        if matches!(self.peek_kind(), TokenKind::Comma) {
+            let mut pats = vec![first];
+            while matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                self.skip_only_newlines();
+                pats.push(self.parse_pattern()?);
+            }
+            Ok(Pattern::Or(pats))
+        } else {
+            Ok(first)
+        }
+    }
+
+    fn parse_pattern_bound_expr(&mut self) -> Result<Expr, ()> {
+        if matches!(self.peek_kind(), TokenKind::Minus) {
+            let start = self.bump().span;
+            let inner = self.parse_pattern_bound_expr()?;
+            let span = start.merge(inner.span);
+            return Ok(Expr {
+                kind: ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(inner),
+                },
+                span,
+            });
+        }
+        let mut expr = self.parse_primary()?;
+        while matches!(self.peek_kind(), TokenKind::ColonColon) {
+            self.bump();
+            let (member, mspan) = self.expect_ident_like("path member")?;
+            let span = expr.span.merge(mspan);
+            expr = Expr {
+                kind: ExprKind::Path {
+                    base: Box::new(expr),
+                    member,
+                },
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
     fn parse_pattern(&mut self) -> Result<Pattern, ()> {
         match self.peek().clone() {
             Token {
@@ -2296,14 +2946,26 @@ impl Parser {
             }
             Token {
                 kind: TokenKind::Ident(first),
-                ..
+                span: first_span,
             } => {
                 self.bump();
-                let mut path = vec![first];
+                let mut path = vec![first.clone()];
+                let mut expr = Expr {
+                    kind: ExprKind::Ident(first),
+                    span: first_span,
+                };
                 while matches!(self.peek_kind(), TokenKind::ColonColon) {
                     self.bump();
-                    let (seg, _) = self.expect_ident("pattern segment")?;
-                    path.push(seg);
+                    let (seg, seg_span) = self.expect_ident("pattern segment")?;
+                    path.push(seg.clone());
+                    let span = expr.span.merge(seg_span);
+                    expr = Expr {
+                        kind: ExprKind::Path {
+                            base: Box::new(expr),
+                            member: seg,
+                        },
+                        span,
+                    };
                 }
                 if matches!(self.peek_kind(), TokenKind::LParen) {
                     self.bump();
@@ -2318,6 +2980,18 @@ impl Parser {
                     }
                     self.expect(TokenKind::RParen, "`)`")?;
                     Ok(Pattern::Variant { path, args })
+                } else if matches!(
+                    self.peek_kind(),
+                    TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::DotDotDot
+                ) {
+                    let op_kind = self.bump().kind;
+                    let inclusive = matches!(op_kind, TokenKind::DotDot | TokenKind::DotDotEq);
+                    let end = self.parse_pattern_bound_expr()?;
+                    Ok(Pattern::Range {
+                        start: Box::new(expr),
+                        end: Box::new(end),
+                        inclusive,
+                    })
                 } else if path.len() > 1
                     || path[0]
                         .chars()
@@ -2349,7 +3023,292 @@ impl Parser {
                 self.expect(TokenKind::RParen, "`)`")?;
                 Ok(Pattern::Tuple(elems))
             }
-            _ => Ok(Pattern::Literal(self.parse_primary()?)),
+            _ => {
+                let start_expr = self.parse_pattern_bound_expr()?;
+                if matches!(
+                    self.peek_kind(),
+                    TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::DotDotDot
+                ) {
+                    let op_kind = self.bump().kind;
+                    let inclusive = matches!(op_kind, TokenKind::DotDot | TokenKind::DotDotEq);
+                    let end_expr = self.parse_pattern_bound_expr()?;
+                    Ok(Pattern::Range {
+                        start: Box::new(start_expr),
+                        end: Box::new(end_expr),
+                        inclusive,
+                    })
+                } else {
+                    Ok(Pattern::Literal(start_expr))
+                }
+            }
+        }
+    }
+}
+
+fn pattern_binds_name(pat: &Pattern, target: &str) -> bool {
+    match pat {
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => false,
+        Pattern::Ident(name) => name == target,
+        Pattern::Tuple(pats) | Pattern::Or(pats) => {
+            pats.iter().any(|p| pattern_binds_name(p, target))
+        }
+        Pattern::Variant { args, .. } => args.iter().any(|p| pattern_binds_name(p, target)),
+    }
+}
+
+fn pattern_references_it(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Wildcard | Pattern::Ident(_) => false,
+        Pattern::Literal(e) => expr_references_unbound_it(e),
+        Pattern::Range { start, end, .. } => {
+            expr_references_unbound_it(start) || expr_references_unbound_it(end)
+        }
+        Pattern::Tuple(pats) | Pattern::Or(pats) => pats.iter().any(pattern_references_it),
+        Pattern::Variant { args, .. } => args.iter().any(pattern_references_it),
+    }
+}
+
+fn block_references_unbound_it(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Expr(e) => {
+                if expr_references_unbound_it(e) {
+                    return true;
+                }
+            }
+            StmtKind::TypedLet { name, value, .. } => {
+                if expr_references_unbound_it(value) {
+                    return true;
+                }
+                if name == "it" {
+                    return false;
+                }
+            }
+            StmtKind::Assign { target, op, value } => {
+                if expr_references_unbound_it(value) {
+                    return true;
+                }
+                match target {
+                    AssignTarget::Expr(lhs) => {
+                        if let ExprKind::Ident(name) = &lhs.kind {
+                            if name == "it" {
+                                // `it = ...` introduces/shadows `it`, while `it += ...` reads it first.
+                                return *op != AssignOp::Assign;
+                            }
+                        } else if expr_references_unbound_it(lhs) {
+                            return true;
+                        }
+                    }
+                    AssignTarget::Tuple(names) => {
+                        if names.iter().any(|n| n == "it") {
+                            return false;
+                        }
+                    }
+                    AssignTarget::Multi(targets) => {
+                        let mut shadows = false;
+                        for t in targets {
+                            if let ExprKind::Ident(name) = &t.kind {
+                                if name == "it" {
+                                    shadows = true;
+                                }
+                            } else if expr_references_unbound_it(t) {
+                                return true;
+                            }
+                        }
+                        if shadows {
+                            return false;
+                        }
+                    }
+                }
+            }
+            StmtKind::Return { value, guard } => {
+                if value.as_ref().is_some_and(expr_references_unbound_it) {
+                    return true;
+                }
+                if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                    if expr_references_unbound_it(c) {
+                        return true;
+                    }
+                }
+            }
+            StmtKind::Break { guard } | StmtKind::Next { guard } => {
+                if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                    if expr_references_unbound_it(c) {
+                        return true;
+                    }
+                }
+            }
+            StmtKind::While {
+                cond,
+                contracts,
+                body,
+            } => {
+                if expr_references_unbound_it(cond)
+                    || contracts.iter().any(|c| expr_references_unbound_it(&c.expr))
+                    || block_references_unbound_it(body)
+                {
+                    return true;
+                }
+            }
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                if expr_references_unbound_it(iter) || pattern_references_it(pattern) {
+                    return true;
+                }
+                if !pattern_binds_name(pattern, "it") && block_references_unbound_it(body) {
+                    return true;
+                }
+            }
+            StmtKind::Defer(body) | StmtKind::Proof(body) => {
+                if block_references_unbound_it(body) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn expr_references_unbound_it(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(name) => name == "it",
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::Nil
+        | ExprKind::StringLit(_)
+        | ExprKind::Symbol(_)
+        | ExprKind::FieldRef(_) => false,
+        ExprKind::InterpolatedString(parts) => parts.iter().any(|p| match p {
+            StringPart::Literal(_) => false,
+            StringPart::Expr(e) => expr_references_unbound_it(e),
+        }),
+        ExprKind::ArrayLit(elems) | ExprKind::Tuple(elems) | ExprKind::Yield(elems) => {
+            elems.iter().any(expr_references_unbound_it)
+        }
+        ExprKind::MapLit(entries) => entries
+            .iter()
+            .any(|(k, v)| expr_references_unbound_it(k) || expr_references_unbound_it(v)),
+        ExprKind::Unary { expr, .. } => expr_references_unbound_it(expr),
+        ExprKind::Binary { left, right, .. } => {
+            expr_references_unbound_it(left) || expr_references_unbound_it(right)
+        }
+        ExprKind::Range { start, end, .. } => {
+            start.as_deref().is_some_and(expr_references_unbound_it)
+                || end.as_deref().is_some_and(expr_references_unbound_it)
+        }
+        ExprKind::Path { base, .. } | ExprKind::FieldAccess { base, .. } => {
+            expr_references_unbound_it(base)
+        }
+        ExprKind::Index { base, index } => {
+            expr_references_unbound_it(base) || expr_references_unbound_it(index)
+        }
+        ExprKind::StructUpdate { base, updates } => {
+            expr_references_unbound_it(base)
+                || updates.iter().any(|(_, v)| expr_references_unbound_it(v))
+        }
+        ExprKind::Call {
+            callee,
+            args,
+            block,
+            ..
+        } => {
+            if expr_references_unbound_it(callee)
+                || args.iter().any(|a| expr_references_unbound_it(&a.value))
+            {
+                return true;
+            }
+            if let Some(b) = block {
+                if !b.params.iter().any(|p| p == "it") && block_references_unbound_it(&b.body) {
+                    return true;
+                }
+            }
+            false
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            elsifs,
+            else_branch,
+        } => {
+            let then_bound = match cond.as_ref() {
+                IfCond::Expr(e) => {
+                    if expr_references_unbound_it(e) {
+                        return true;
+                    }
+                    false
+                }
+                IfCond::Binding { pattern, value } => {
+                    if expr_references_unbound_it(value) || pattern_references_it(pattern) {
+                        return true;
+                    }
+                    pattern_binds_name(pattern, "it")
+                }
+            };
+            if !then_bound && block_references_unbound_it(then_branch) {
+                return true;
+            }
+            for (ec, eb) in elsifs {
+                let eb_bound = match ec {
+                    IfCond::Expr(e) => {
+                        if expr_references_unbound_it(e) {
+                            return true;
+                        }
+                        false
+                    }
+                    IfCond::Binding { pattern, value } => {
+                        if expr_references_unbound_it(value) || pattern_references_it(pattern) {
+                            return true;
+                        }
+                        pattern_binds_name(pattern, "it")
+                    }
+                };
+                if !eb_bound && block_references_unbound_it(eb) {
+                    return true;
+                }
+            }
+            if let Some(eb) = else_branch {
+                if block_references_unbound_it(eb) {
+                    return true;
+                }
+            }
+            false
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            if expr_references_unbound_it(scrutinee) {
+                return true;
+            }
+            for arm in arms {
+                if pattern_references_it(&arm.pattern) {
+                    return true;
+                }
+                if !pattern_binds_name(&arm.pattern, "it") && block_references_unbound_it(&arm.body)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        ExprKind::OrControl { expr, fallback } => {
+            if expr_references_unbound_it(expr) {
+                return true;
+            }
+            match fallback {
+                OrFallback::Return(Some(e)) | OrFallback::Expr(e) => expr_references_unbound_it(e),
+                OrFallback::Block(stmts) => block_references_unbound_it(stmts),
+                OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => false,
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            !params.iter().any(|p| p == "it") && expr_references_unbound_it(body)
+        }
+        ExprKind::TrustedBlock { body, .. } => block_references_unbound_it(body),
+        ExprKind::Forall { var, domain, body } => {
+            expr_references_unbound_it(domain) || (var != "it" && expr_references_unbound_it(body))
         }
     }
 }
@@ -2426,5 +3385,853 @@ end
         let errs = parse_str(src).expect_err("should fail on missing parameter type");
         let rendered = errs[0].render("bad.dm", src);
         assert!(rendered.contains("bad.dm:2:"), "rendered:\n{rendered}");
+    }
+
+    fn first_fn(src: &str) -> FnDecl {
+        let prog = parse_str(src).unwrap_or_else(|errs| {
+            let rendered: Vec<_> = errs.iter().map(|e| e.render("test.dm", src)).collect();
+            panic!("parse failed:\n{}", rendered.join("\n\n"));
+        });
+        prog.items
+            .into_iter()
+            .find_map(|it| match it.kind {
+                ItemKind::Fn(f) => Some(f),
+                _ => None,
+            })
+            .expect("expected a function item")
+    }
+
+    fn first_fn_stmts(src: &str) -> Vec<Stmt> {
+        match first_fn(src).body.expect("expected fn body") {
+            FnBody::Block(stmts) => stmts,
+            FnBody::Expr(e) => vec![Stmt {
+                span: e.span,
+                kind: StmtKind::Expr(e),
+            }],
+        }
+    }
+
+    #[test]
+    fn parses_all_workspace_dm_files_without_regressions() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let mut files = Vec::new();
+        fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|e| e == "dm") {
+                    out.push(p);
+                }
+            }
+        }
+        for sub in ["examples", "std", "programs"] {
+            walk(&root.join(sub), &mut files);
+        }
+        files.sort();
+        assert!(files.len() >= 80, "expected >= 80 .dm files, found {}", files.len());
+        for path in files {
+            let src = std::fs::read_to_string(&path).expect("read .dm");
+            if let Err(errs) = parse_str(&src) {
+                let name = path.display().to_string();
+                let rendered: Vec<_> = errs.iter().map(|e| e.render(&name, &src)).collect();
+                panic!("Regression parsing {name}:\n{}", rendered.join("\n\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn ternary_desugars_to_if_and_respects_predicates_and_symbols() {
+        let stmts = first_fn_stmts(
+            r#"
+def t(a: Int64, b: Int64, ok: Bool, s: Str?) -> Int64
+  x = a < b ? a : b
+  y = ok ? :yes : :no
+  z = s&.empty? ? 0 : 1
+  w = a ? b : ok ? 1 : 2
+  x
+end
+"#,
+        );
+        // x = a < b ? a : b
+        match &stmts[0].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::If {
+                    cond,
+                    then_branch,
+                    elsifs,
+                    else_branch,
+                } => {
+                    assert!(matches!(
+                        cond.as_ref(),
+                        IfCond::Expr(Expr {
+                            kind: ExprKind::Binary { op: BinOp::Lt, .. },
+                            ..
+                        })
+                    ));
+                    assert_eq!(then_branch.len(), 1);
+                    assert!(elsifs.is_empty());
+                    assert_eq!(else_branch.as_ref().unwrap().len(), 1);
+                }
+                other => panic!("expected If, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // y = ok ? :yes : :no
+        match &stmts[1].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    assert!(matches!(
+                        &then_branch[0].kind,
+                        StmtKind::Expr(Expr {
+                            kind: ExprKind::Symbol(s),
+                            ..
+                        }) if s == "yes"
+                    ));
+                    assert!(matches!(
+                        &else_branch.as_ref().unwrap()[0].kind,
+                        StmtKind::Expr(Expr {
+                            kind: ExprKind::Symbol(s),
+                            ..
+                        }) if s == "no"
+                    ));
+                }
+                other => panic!("expected If, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // w = a ? b : (ok ? 1 : 2) (right-assoc)
+        match &stmts[3].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::If { else_branch, .. } => {
+                    assert!(matches!(
+                        &else_branch.as_ref().unwrap()[0].kind,
+                        StmtKind::Expr(Expr {
+                            kind: ExprKind::If { .. },
+                            ..
+                        })
+                    ));
+                }
+                other => panic!("expected right-assoc If, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chained_comparisons_desugar_to_logical_and() {
+        let f = first_fn(
+            r#"
+verified def clamp_check(bits: Int64, lo: Int64, hi: Int64) -> Bool
+  requires 0 <= bits <= 8
+  lo <= bits < hi && bits == bits == bits
+end
+"#,
+        );
+        // requires 0 <= bits <= 8 -> (0 <= bits) && (bits <= 8)
+        match &f.contracts[0].expr.kind {
+            ExprKind::Binary {
+                op: BinOp::And,
+                left,
+                right,
+            } => {
+                assert!(matches!(
+                    &left.kind,
+                    ExprKind::Binary { op: BinOp::Le, .. }
+                ));
+                assert!(matches!(
+                    &right.kind,
+                    ExprKind::Binary { op: BinOp::Le, .. }
+                ));
+            }
+            other => panic!("expected desugared And chain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn case_is_alias_for_match_with_or_and_range_patterns() {
+        let stmts = first_fn_stmts(
+            r#"
+def days(m: Int64) -> Int64
+  case m
+  when 4, 6, 9, 11 then 30
+  when 0..9 then 1
+  when 10..=20 then 2
+  when 21...30 then 3
+  when -5..-1 then -1
+  when _ then 31
+  end
+end
+"#,
+        );
+        match &stmts[0].kind {
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Match { arms, .. },
+                ..
+            }) => {
+                assert_eq!(arms.len(), 6);
+                assert!(matches!(&arms[0].pattern, Pattern::Or(ps) if ps.len() == 4));
+                assert!(matches!(
+                    &arms[1].pattern,
+                    Pattern::Range {
+                        inclusive: true,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    &arms[2].pattern,
+                    Pattern::Range {
+                        inclusive: true,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    &arms[3].pattern,
+                    Pattern::Range {
+                        inclusive: false,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    &arms[4].pattern,
+                    Pattern::Range {
+                        inclusive: true,
+                        ..
+                    }
+                ));
+                assert!(matches!(&arms[5].pattern, Pattern::Wildcard));
+            }
+            other => panic!("expected Match from case, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn named_argument_shorthand_desugars() {
+        let stmts = first_fn_stmts(
+            r#"
+def mk(id: Int64, name: Str, role: Str) -> User
+  User.new(id:, name:, role:, tag: :admin)
+end
+"#,
+        );
+        match &stmts[0].kind {
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Call { args, .. },
+                ..
+            }) => {
+                assert_eq!(args.len(), 4);
+                assert_eq!(args[0].name.as_deref(), Some("id"));
+                assert!(matches!(&args[0].value.kind, ExprKind::Ident(s) if s == "id"));
+                assert_eq!(args[1].name.as_deref(), Some("name"));
+                assert!(matches!(&args[1].value.kind, ExprKind::Ident(s) if s == "name"));
+                assert_eq!(args[2].name.as_deref(), Some("role"));
+                assert!(matches!(&args[2].value.kind, ExprKind::Ident(s) if s == "role"));
+                assert_eq!(args[3].name.as_deref(), Some("tag"));
+                assert!(matches!(&args[3].value.kind, ExprKind::Symbol(s) if s == "admin"));
+            }
+            other => panic!("expected Call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipeline_operator_desugars_left_associatively_with_low_precedence() {
+        let stmts = first_fn_stmts(
+            r#"
+def pipe(x: Int64) -> Int64
+  a = x |> f
+  b = x |> f(1, 2)
+  c = x |> mod.f(3)
+  d = x ?? 0 |> f |> g(4)
+  e = x
+    |> f
+    |> g(5)
+  a
+end
+"#,
+        );
+        // x |> f -> f(x)
+        match &stmts[0].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::Call { callee, args, .. } => {
+                    assert!(matches!(&callee.kind, ExprKind::Ident(s) if s == "f"));
+                    assert_eq!(args.len(), 1);
+                    assert!(matches!(&args[0].value.kind, ExprKind::Ident(s) if s == "x"));
+                }
+                other => panic!("expected Call, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // x |> f(1, 2) -> f(x, 1, 2)
+        match &stmts[1].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::Call { args, .. } => {
+                    assert_eq!(args.len(), 3);
+                    assert!(matches!(&args[0].value.kind, ExprKind::Ident(s) if s == "x"));
+                }
+                other => panic!("expected Call, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // x |> mod.f(3) -> mod.f(x, 3)
+        match &stmts[2].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::Call { callee, args, .. } => {
+                    assert!(matches!(
+                        &callee.kind,
+                        ExprKind::FieldAccess { field, .. } if field == "f"
+                    ));
+                    assert_eq!(args.len(), 2);
+                }
+                other => panic!("expected Call, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // x ?? 0 |> f |> g(4) -> g(f(x ?? 0), 4)
+        match &stmts[3].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::Call { callee, args, .. } => {
+                    assert!(matches!(&callee.kind, ExprKind::Ident(s) if s == "g"));
+                    assert_eq!(args.len(), 2);
+                    match &args[0].value.kind {
+                        ExprKind::Call {
+                            callee: inner_c,
+                            args: inner_a,
+                            ..
+                        } => {
+                            assert!(matches!(&inner_c.kind, ExprKind::Ident(s) if s == "f"));
+                            assert!(matches!(
+                                &inner_a[0].value.kind,
+                                ExprKind::Binary {
+                                    op: BinOp::Coalesce,
+                                    ..
+                                }
+                            ));
+                        }
+                        other => panic!("expected inner Call, got {other:?}"),
+                    }
+                }
+                other => panic!("expected outer Call, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // Multiline pipeline
+        match &stmts[4].kind {
+            StmtKind::Assign { value, .. } => {
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::Call { callee, args, .. }
+                        if matches!(&callee.kind, ExprKind::Ident(s) if s == "g") && args.len() == 2
+                ));
+            }
+            other => panic!("expected Assign, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn postfix_if_and_unless_on_general_stmts_and_control_flow() {
+        let stmts = first_fn_stmts(
+            r#"
+def guards(ok: Bool, ready: Bool) -> Int64
+  retries = 0
+  retries += 1 if ok
+  log.warn("x") unless ready
+  return 0 if !ok
+  retries
+end
+"#,
+        );
+        // retries += 1 if ok -> Expr(If { cond: ok, then_branch: [Assign(AddAssign)] })
+        match &stmts[1].kind {
+            StmtKind::Expr(Expr {
+                kind:
+                    ExprKind::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                        ..
+                    },
+                ..
+            }) => {
+                assert!(matches!(
+                    cond.as_ref(),
+                    IfCond::Expr(Expr {
+                        kind: ExprKind::Ident(s),
+                        ..
+                    }) if s == "ok"
+                ));
+                assert!(matches!(
+                    &then_branch[0].kind,
+                    StmtKind::Assign {
+                        op: AssignOp::AddAssign,
+                        ..
+                    }
+                ));
+                assert!(else_branch.is_none());
+            }
+            other => panic!("expected postfix If stmt, got {other:?}"),
+        }
+        // log.warn("x") unless ready -> Expr(If { cond: Not(ready), then_branch: [Call] })
+        match &stmts[2].kind {
+            StmtKind::Expr(Expr {
+                kind: ExprKind::If { cond, .. },
+                ..
+            }) => {
+                assert!(matches!(
+                    cond.as_ref(),
+                    IfCond::Expr(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::Not,
+                            ..
+                        },
+                        ..
+                    })
+                ));
+            }
+            other => panic!("expected postfix Unless stmt, got {other:?}"),
+        }
+        // return 0 if !ok stays StmtKind::Return with PostfixGuard
+        assert!(matches!(
+            &stmts[3].kind,
+            StmtKind::Return {
+                guard: Some(PostfixGuard::If(_)),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn implicit_it_in_blocks_and_nested_shadowing() {
+        let stmts = first_fn_stmts(
+            r#"
+def blocks(xs: Array[Int64])
+  a = xs.select { it > 0 }
+  b = xs.map do
+    it * 2
+  end
+  c = xs.each { puts "hi" }
+  d = xs.map { |x| x + 1 }
+  e = outer { xs.select { it > 0 } }
+  f = matrix.map { it.select { it > 0 } }
+end
+"#,
+        );
+        let block_params = |stmt: &Stmt| -> Vec<String> {
+            match &stmt.kind {
+                StmtKind::Assign { value, .. } => match &value.kind {
+                    ExprKind::Call { block: Some(b), .. } => b.params.clone(),
+                    other => panic!("expected Call with block, got {other:?}"),
+                },
+                other => panic!("expected Assign, got {other:?}"),
+            }
+        };
+        assert_eq!(block_params(&stmts[0]), vec!["it"]);
+        assert_eq!(block_params(&stmts[1]), vec!["it"]);
+        assert_eq!(block_params(&stmts[2]), Vec::<String>::new());
+        assert_eq!(block_params(&stmts[3]), vec!["x"]);
+        // outer block does NOT reference unbound `it` because inner block binds it
+        assert_eq!(block_params(&stmts[4]), Vec::<String>::new());
+        // matrix.map DOES reference unbound `it` via `it.select`
+        assert_eq!(block_params(&stmts[5]), vec!["it"]);
+    }
+
+    #[test]
+    fn symbol_to_proc_desugars_to_block() {
+        let stmts = first_fn_stmts(
+            r#"
+def names(users: Array[User])
+  a = users.map(&:name)
+  b = users.select(&:active?)
+  c = users.each(&:reset!)
+end
+"#,
+        );
+        for (idx, expected_field) in [(0, "name"), (1, "active?"), (2, "reset!")] {
+            match &stmts[idx].kind {
+                StmtKind::Assign { value, .. } => match &value.kind {
+                    ExprKind::Call {
+                        args,
+                        block: Some(blk),
+                        ..
+                    } => {
+                        assert!(args.is_empty());
+                        assert_eq!(blk.params, vec!["__it"]);
+                        assert!(matches!(
+                            &blk.body[0].kind,
+                            StmtKind::Expr(Expr {
+                                kind: ExprKind::FieldAccess { field, .. },
+                                ..
+                            }) if field == expected_field
+                        ));
+                    }
+                    other => panic!("expected Call with desugared block, got {other:?}"),
+                },
+                other => panic!("expected Assign, got {other:?}"),
+            }
+        }
+        // Passing both `&:name` and a trailing block should error
+        assert!(parse_str("def f(xs: Array[Int64])\n  xs.map(&:foo) { |x| x }\nend\n").is_err());
+    }
+
+    #[test]
+    fn inline_where_contracts_desugar_to_fn_contracts() {
+        let f = first_fn(
+            r#"
+verified total def f(bits: Int64 where 0 <= bits <= 8) -> res: Int64 where 0 <= res <= 255
+  bits * 2
+end
+"#,
+        );
+        assert_eq!(f.contracts.len(), 2);
+        assert!(matches!(f.contracts[0].kind, ContractKind::Requires));
+        assert!(matches!(f.contracts[1].kind, ContractKind::Ensures));
+        // Also works on 1-line `= expr` functions
+        let f2 = first_fn(
+            "def g(x: Int64 where x >= 0) -> res: Int64 where res >= 0 = x + 1\n",
+        );
+        assert_eq!(f2.contracts.len(), 2);
+    }
+
+    #[test]
+    fn in_and_not_in_operators_and_forall_coexist() {
+        let stmts = first_fn_stmts(
+            r#"
+def check(x: Int64, m: Int64) -> Bool
+  a = x in 200..299
+  b = m in (4, 6, 9, 11)
+  c = x not in 200..299
+  d = m !in (4, 6, 9, 11)
+  a && b && c && d
+end
+"#,
+        );
+        assert!(matches!(
+            &stmts[0].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::Binary { op: BinOp::In, .. },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &stmts[1].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::Binary { op: BinOp::In, .. },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &stmts[2].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr,
+                    },
+                    ..
+                },
+                ..
+            } if matches!(&expr.kind, ExprKind::Binary { op: BinOp::In, .. })
+        ));
+        assert!(matches!(
+            &stmts[3].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr,
+                    },
+                    ..
+                },
+                ..
+            } if matches!(&expr.kind, ExprKind::Binary { op: BinOp::In, .. })
+        ));
+    }
+
+    #[test]
+    fn coalesce_assign_or_do_block_and_parallel_swap() {
+        let stmts = first_fn_stmts(
+            r#"
+def sugar(a: Int64, b: Int64)
+  @cache ??= compute()
+  port ??= 8080
+  user = find(a) or do
+    log("missing")
+    return
+  end
+  a, b = b, a
+  arr[i], arr[j] = arr[j], arr[i]
+end
+"#,
+        );
+        assert!(matches!(
+            &stmts[0].kind,
+            StmtKind::Assign {
+                op: AssignOp::CoalesceAssign,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &stmts[1].kind,
+            StmtKind::Assign {
+                op: AssignOp::CoalesceAssign,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &stmts[2].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::OrControl {
+                        fallback: OrFallback::Block(b),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if b.len() == 2
+        ));
+        assert!(matches!(
+            &stmts[3].kind,
+            StmtKind::Assign {
+                target: AssignTarget::Tuple(names),
+                value: Expr { kind: ExprKind::Tuple(vs), .. },
+                ..
+            } if names == &["a", "b"] && vs.len() == 2
+        ));
+        assert!(matches!(
+            &stmts[4].kind,
+            StmtKind::Assign {
+                target: AssignTarget::Multi(ts),
+                value: Expr { kind: ExprKind::Tuple(vs), .. },
+                ..
+            } if ts.len() == 2 && vs.len() == 2
+        ));
+    }
+
+    #[test]
+    fn struct_update_with_and_contextual_ident() {
+        let stmts = first_fn_stmts(
+            r#"
+def upd(cfg: Config, tls: Bool) -> Config
+  with = 42
+  c1 = cfg with { port: 443, tls: }
+  c2 = c1 with { host: "0.0.0.0" }
+  c2
+end
+"#,
+        );
+        assert!(matches!(
+            &stmts[0].kind,
+            StmtKind::Assign {
+                target: AssignTarget::Expr(Expr {
+                    kind: ExprKind::Ident(n),
+                    ..
+                }),
+                ..
+            } if n == "with"
+        ));
+        match &stmts[1].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::StructUpdate { updates, .. } => {
+                    assert_eq!(updates.len(), 2);
+                    assert_eq!(updates[0].0, "port");
+                    assert_eq!(updates[1].0, "tls");
+                    assert!(matches!(&updates[1].1.kind, ExprKind::Ident(s) if s == "tls"));
+                }
+                other => panic!("expected StructUpdate, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn map_literals_disambiguated_from_blocks() {
+        let stmts = first_fn_stmts(
+            r#"
+def maps(xs: Array[Int64])
+  empty = {}
+  m = { "k" => "v", "n" => "2" }
+  b1 = xs.select { it > 0 }
+  b2 = xs.map { |x| { "x" => x } }
+  b3 = xs.map { { "x" => it } }
+  puts { "a" => 1 }
+end
+"#,
+        );
+        assert!(matches!(
+            &stmts[0].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::MapLit(e),
+                    ..
+                },
+                ..
+            } if e.is_empty()
+        ));
+        assert!(matches!(
+            &stmts[1].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::MapLit(e),
+                    ..
+                },
+                ..
+            } if e.len() == 2
+        ));
+        assert!(matches!(
+            &stmts[2].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::Call { block: Some(b), .. },
+                    ..
+                },
+                ..
+            } if b.params == ["it"]
+        ));
+        assert!(matches!(
+            &stmts[3].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::Call { block: Some(b), .. },
+                    ..
+                },
+                ..
+            } if b.params == ["x"]
+                && matches!(
+                    &b.body[0].kind,
+                    StmtKind::Expr(Expr { kind: ExprKind::MapLit(e), .. }) if e.len() == 1
+                )
+        ));
+        assert!(matches!(
+            &stmts[4].kind,
+            StmtKind::Assign {
+                value: Expr {
+                    kind: ExprKind::Call { block: Some(b), .. },
+                    ..
+                },
+                ..
+            } if b.params == ["it"]
+                && matches!(
+                    &b.body[0].kind,
+                    StmtKind::Expr(Expr { kind: ExprKind::MapLit(e), .. }) if e.len() == 1
+                )
+        ));
+        assert!(matches!(
+            &stmts[5].kind,
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Call { args, block: None, .. },
+                ..
+            }) if args.len() == 1 && matches!(&args[0].value.kind, ExprKind::MapLit(e) if e.len() == 1)
+        ));
+    }
+
+    #[test]
+    fn for_in_loops_and_impl_for_coexist_and_yield_forms() {
+        let prog = parse_str(
+            r#"
+impl Enumerable[Int64] for MySeq
+  def each
+    for i in 0..10
+      yield i
+    end
+    for (k, v) in headers
+      yield(k, v)
+    end
+    for x in arr
+      yield if x > 0
+      r = yield(x) + 1
+    end
+  end
+end
+"#,
+        )
+        .expect("should parse impl-for, for-in, and yield");
+        let im = match &prog.items[0].kind {
+            ItemKind::Impl(im) => im,
+            other => panic!("expected Impl, got {other:?}"),
+        };
+        assert!(im.trait_ty.is_some());
+        let stmts = match im.methods[0].body.as_ref().unwrap() {
+            FnBody::Block(s) => s,
+            _ => panic!("expected block"),
+        };
+        assert_eq!(stmts.len(), 3);
+        // 1. for i in 0..10 { yield i }
+        match &stmts[0].kind {
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                assert!(matches!(pattern, Pattern::Ident(s) if s == "i"));
+                assert!(matches!(iter.kind, ExprKind::Range { .. }));
+                assert!(matches!(
+                    &body[0].kind,
+                    StmtKind::Expr(Expr {
+                        kind: ExprKind::Yield(a),
+                        ..
+                    }) if a.len() == 1
+                ));
+            }
+            other => panic!("expected For, got {other:?}"),
+        }
+        // 2. for (k, v) in headers { yield(k, v) }
+        match &stmts[1].kind {
+            StmtKind::For { pattern, body, .. } => {
+                assert!(matches!(pattern, Pattern::Tuple(ps) if ps.len() == 2));
+                assert!(matches!(
+                    &body[0].kind,
+                    StmtKind::Expr(Expr {
+                        kind: ExprKind::Yield(a),
+                        ..
+                    }) if a.len() == 2
+                ));
+            }
+            other => panic!("expected For tuple, got {other:?}"),
+        }
+        // 3. yield if x > 0 and r = yield(x) + 1
+        match &stmts[2].kind {
+            StmtKind::For { body, .. } => {
+                assert!(matches!(
+                    &body[0].kind,
+                    StmtKind::Expr(Expr {
+                        kind: ExprKind::If { then_branch, .. },
+                        ..
+                    }) if matches!(
+                        &then_branch[0].kind,
+                        StmtKind::Expr(Expr { kind: ExprKind::Yield(a), .. }) if a.is_empty()
+                    )
+                ));
+                assert!(matches!(
+                    &body[1].kind,
+                    StmtKind::Assign {
+                        value: Expr {
+                            kind: ExprKind::Binary {
+                                op: BinOp::Add,
+                                left,
+                                ..
+                            },
+                            ..
+                        },
+                        ..
+                    } if matches!(&left.kind, ExprKind::Yield(a) if a.len() == 1)
+                ));
+            }
+            other => panic!("expected For, got {other:?}"),
+        }
     }
 }
