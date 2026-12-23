@@ -808,4 +808,204 @@ end
             assert_no_negative_int_lit_in_stmt(s);
         }
     }
+
+    #[test]
+    fn opt_handles_new_syntax_folding_prop_and_mutation_safety() {
+        let src = r#"
+module NewSyntaxOpt
+
+struct Pair
+  a: Int64
+  b: Int64
+end
+
+def with_default(x: Int64 = 10 + 20) -> Int64
+  x
+end
+
+def fold_new_exprs(p: Pair, opt: Option[Int64]) -> Int64
+  p2 = p with { a: 2 + 3 }
+  _m = { "k" => 4 * 5 }
+  arr = [1 + 2]
+  _sp = [...arr, 3 + 4]
+  _in_b = true && (p2.a in 0..10)
+  v = opt or do
+    6 + 7
+  end
+  v
+end
+
+def for_shadowing_safe -> Int64
+  i = 100
+  sum = 0
+  for i in 0..5
+    sum += i
+  end
+  sum + i
+end
+
+def mutation_blocks_const_prop(p: Pair, opt: Option[Int64]) -> Int64
+  a = 1
+  b = 2
+  a, b = b, a
+
+  c = 10
+  { a: c } = p
+
+  d = 5
+  _x = opt or do
+    d = 99
+    0
+  end
+
+  e: Option[Int64] = None
+  e ??= 7
+
+  a + b + c + d
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (opt, _, stats) = optimize_program(&checked, &cfg);
+
+        assert!(stats.constants_folded >= 5);
+        assert!(stats.algebraic_simplifications >= 1);
+
+        // Default param `10 + 20` folded to `30`
+        let wd = find_fn(&opt.program, "with_default").unwrap();
+        if let Param::Regular {
+            default: Some(def_e),
+            ..
+        } = &wd.params[0]
+        {
+            assert!(matches!(&def_e.kind, ExprKind::IntLit(s) if s == "30"));
+        } else {
+            panic!("expected folded default param");
+        }
+
+        // In `for_shadowing_safe`, loop body `sum += i` must NOT have `i` replaced by `100`!
+        let fs = find_fn(&opt.program, "for_shadowing_safe").unwrap();
+        let for_stmt = fn_body_stmts(fs)
+            .iter()
+            .find(|s| matches!(s.kind, StmtKind::For { .. }))
+            .expect("for stmt");
+        if let StmtKind::For { body, .. } = &for_stmt.kind {
+            if let StmtKind::Assign { value, .. } = &body[0].kind {
+                assert!(
+                    matches!(&value.kind, ExprKind::Ident(n) if n == "i"),
+                    "loop var `i` must NOT be replaced by outer const `100`, got {value:?}"
+                );
+            } else {
+                panic!("expected assign in for body");
+            }
+        }
+
+        // In `mutation_blocks_const_prop`, `a`, `b`, `c`, `d` were mutated via swap / destructure / or-block,
+        // so the final `a + b + c + d` must NOT be folded to a constant!
+        let mb = find_fn(&opt.program, "mutation_blocks_const_prop").unwrap();
+        let last = fn_body_stmts(mb).last().unwrap();
+        assert!(
+            matches!(last.kind, StmtKind::Expr(Expr { kind: ExprKind::Binary { .. }, .. })),
+            "mutated variables must not be wrongly const-propagated, got {last:?}"
+        );
+    }
+
+    #[test]
+    fn opt_dfe_and_analysis_for_new_syntax() {
+        let src = r#"
+module NewSyntaxDfeAndAnalysis
+
+struct Cfg
+  val: Int64
+end
+
+struct NamedCfg
+  name: String
+  val: Int64
+end
+
+def default_helper -> Int64
+  42
+end
+
+def or_block_helper -> Int64
+  7
+end
+
+def update_helper -> Int64
+  9
+end
+
+def map_helper -> Int64
+  11
+end
+
+def spread_helper -> Array[Int64]
+  [1, 2]
+end
+
+def truly_dead -> Int64
+  999
+end
+
+def uses_default(x: Int64 = default_helper()) -> Int64
+  x
+end
+
+def pure_update(c: Cfg) -> Cfg
+  c with { val: 10 }
+end
+
+def cloning_update(c: NamedCfg) -> NamedCfg
+  c with { val: 10 }
+end
+
+def builds_map -> Map[String, Int64]
+  { "a" => map_helper() }
+end
+
+def non_tail_in_or_block(n: Int64, opt: Option[Int64]) -> Int64
+  if n <= 0
+    return 0
+  end
+  v = opt or do
+    non_tail_in_or_block(n - 1, None)
+  end
+  v + 1
+end
+
+def main -> Int64
+  c = Cfg.new(val: 1)
+  c2 = c with { val: update_helper() }
+  _nc = cloning_update(NamedCfg.new(name: "x", val: 1))
+  _m = builds_map()
+  _sp = [...spread_helper(), 3]
+  opt: Option[Int64] = None
+  v = opt or do
+    or_block_helper()
+  end
+  _pu = pure_update(c2)
+  _nt = non_tail_in_or_block(1, None)
+  uses_default() + v
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (opt, analysis, stats) = optimize_program(&checked, &cfg);
+
+        // DFE keeps every helper referenced by new syntax, and eliminates `truly_dead`!
+        assert_eq!(stats.dead_fns_eliminated, 1);
+        assert!(find_fn(&opt.program, "default_helper").is_some());
+        assert!(find_fn(&opt.program, "or_block_helper").is_some());
+        assert!(find_fn(&opt.program, "update_helper").is_some());
+        assert!(find_fn(&opt.program, "map_helper").is_some());
+        assert!(find_fn(&opt.program, "spread_helper").is_some());
+        assert!(find_fn(&opt.program, "truly_dead").is_none());
+
+        // Analysis checks:
+        assert_eq!(analysis.fn_info["pure_update"].purity, Purity::ReadOnly);
+        assert_eq!(analysis.fn_info["cloning_update"].purity, Purity::Impure);
+        assert_eq!(analysis.fn_info["builds_map"].purity, Purity::Impure);
+        assert!(!analysis.fn_info["non_tail_in_or_block"].tail_recursive);
+    }
 }

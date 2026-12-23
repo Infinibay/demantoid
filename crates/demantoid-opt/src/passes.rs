@@ -634,8 +634,14 @@ fn optimize_fn(
     let mut local_types: HashMap<String, Ty> = HashMap::new();
     let mut shadowed: HashSet<String> = HashSet::new();
 
-    for p in &f.params {
-        if let Param::Regular { name, ty, .. } = p {
+    for p in &mut f.params {
+        if let Param::Regular {
+            name, ty, default, ..
+        } = p
+        {
+            if let Some(def_expr) = default {
+                fold_expr(def_expr, const_env, &shadowed, &local_types, stats);
+            }
             shadowed.insert(name.clone());
             local_types.insert(name.clone(), resolve_param_ty(ty, type_aliases));
         }
@@ -708,7 +714,25 @@ fn collect_local_bindings_stmts(
                 }
                 AssignTarget::Tuple(names) => {
                     for n in names {
-                        shadowed.insert(n.clone());
+                        if n != "_" {
+                            shadowed.insert(n.clone());
+                        }
+                    }
+                }
+                AssignTarget::Multi(targets) => {
+                    for t in targets {
+                        if let ExprKind::Ident(n) = &t.kind {
+                            if n != "_" {
+                                shadowed.insert(n.clone());
+                            }
+                        }
+                    }
+                }
+                AssignTarget::StructFields(fields) => {
+                    for (_, binding) in fields {
+                        if binding != "_" {
+                            shadowed.insert(binding.clone());
+                        }
                     }
                 }
                 _ => {}
@@ -716,14 +740,17 @@ fn collect_local_bindings_stmts(
             StmtKind::While { body, .. } | StmtKind::Defer(body) => {
                 collect_local_bindings_stmts(body, aliases, shadowed, local_types);
             }
-            StmtKind::Expr(e) => {
-                if let ExprKind::If {
+            StmtKind::For { pattern, body, .. } => {
+                collect_pattern_bindings(pattern, shadowed);
+                collect_local_bindings_stmts(body, aliases, shadowed, local_types);
+            }
+            StmtKind::Expr(e) => match &e.kind {
+                ExprKind::If {
                     then_branch,
                     elsifs,
                     else_branch,
                     ..
-                } = &e.kind
-                {
+                } => {
                     collect_local_bindings_stmts(then_branch, aliases, shadowed, local_types);
                     for (_, b) in elsifs {
                         collect_local_bindings_stmts(b, aliases, shadowed, local_types);
@@ -732,9 +759,61 @@ fn collect_local_bindings_stmts(
                         collect_local_bindings_stmts(eb, aliases, shadowed, local_types);
                     }
                 }
-            }
+                ExprKind::Match { arms, .. } => {
+                    for arm in arms {
+                        collect_pattern_bindings(&arm.pattern, shadowed);
+                        collect_local_bindings_stmts(&arm.body, aliases, shadowed, local_types);
+                    }
+                }
+                ExprKind::OrControl {
+                    fallback: OrFallback::Block(stmts),
+                    ..
+                }
+                | ExprKind::TrustedBlock { body: stmts, .. } => {
+                    collect_local_bindings_stmts(stmts, aliases, shadowed, local_types);
+                }
+                _ => {}
+            },
             _ => {}
         }
+    }
+}
+
+fn collect_pattern_bindings(pat: &Pattern, out: &mut HashSet<String>) {
+    match pat {
+        Pattern::Ident(n) if n != "_" => {
+            out.insert(n.clone());
+        }
+        Pattern::Tuple(ps) | Pattern::Or(ps) => {
+            for p in ps {
+                collect_pattern_bindings(p, out);
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for a in args {
+                collect_pattern_bindings(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remove_pattern_bindings(pat: &Pattern, env: &mut HashMap<String, Expr>) {
+    match pat {
+        Pattern::Ident(n) => {
+            env.remove(n);
+        }
+        Pattern::Tuple(ps) | Pattern::Or(ps) => {
+            for p in ps {
+                remove_pattern_bindings(p, env);
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for a in args {
+                remove_pattern_bindings(a, env);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -794,6 +873,32 @@ fn collect_old_vars(expr: &Expr, out: &mut HashSet<String>) {
             collect_old_vars(domain, out);
             collect_old_vars(body, out);
         }
+        ExprKind::ArrayLit(es) | ExprKind::Tuple(es) | ExprKind::Yield(es) => {
+            for e in es {
+                collect_old_vars(e, out);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_old_vars(s, out);
+            }
+            if let Some(e) = end {
+                collect_old_vars(e, out);
+            }
+        }
+        ExprKind::StructUpdate { base, updates } => {
+            collect_old_vars(base, out);
+            for (_, v) in updates {
+                collect_old_vars(v, out);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_old_vars(k, out);
+                collect_old_vars(v, out);
+            }
+        }
+        ExprKind::Spread(inner) => collect_old_vars(inner, out),
         _ => {}
     }
 }
@@ -803,7 +908,7 @@ fn collect_all_idents(expr: &Expr, out: &mut HashSet<String>) {
         ExprKind::Ident(n) => {
             out.insert(n.clone());
         }
-        ExprKind::Unary { expr, .. } => collect_all_idents(expr, out),
+        ExprKind::Unary { expr, .. } | ExprKind::Spread(expr) => collect_all_idents(expr, out),
         ExprKind::Binary { left, right, .. } => {
             collect_all_idents(left, out);
             collect_all_idents(right, out);
@@ -819,6 +924,31 @@ fn collect_all_idents(expr: &Expr, out: &mut HashSet<String>) {
             collect_all_idents(callee, out);
             for a in args {
                 collect_all_idents(&a.value, out);
+            }
+        }
+        ExprKind::ArrayLit(es) | ExprKind::Tuple(es) | ExprKind::Yield(es) => {
+            for e in es {
+                collect_all_idents(e, out);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_all_idents(s, out);
+            }
+            if let Some(e) = end {
+                collect_all_idents(e, out);
+            }
+        }
+        ExprKind::StructUpdate { base, updates } => {
+            collect_all_idents(base, out);
+            for (_, v) in updates {
+                collect_all_idents(v, out);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_all_idents(k, out);
+                collect_all_idents(v, out);
             }
         }
         _ => {}
@@ -867,19 +997,24 @@ impl AssignScan {
                             }
                         }
                         AssignTarget::Multi(targets) => {
-                            // TODO(swarm-sugar): assign-scan for multi-assign
                             for t in targets {
-                                if let Some(root) = expr_root_name(t) {
-                                    self.disqualified.insert(root.to_string());
+                                if let ExprKind::Ident(n) = &t.kind {
+                                    *self.assign_count.entry(n.clone()).or_insert(0) += 1;
+                                    self.disqualified.insert(n.clone());
+                                } else {
+                                    if let Some(root) = expr_root_name(t) {
+                                        self.disqualified.insert(root.to_string());
+                                    }
+                                    self.scan_expr(t);
                                 }
-                                self.scan_expr(t);
                             }
                         }
                         AssignTarget::StructFields(fields) => {
-                            // TODO(swarm-sugar): assign-scan for struct field destructuring
                             for (_, binding) in fields {
-                                *self.assign_count.entry(binding.clone()).or_insert(0) += 1;
-                                self.disqualified.insert(binding.clone());
+                                if binding != "_" {
+                                    *self.assign_count.entry(binding.clone()).or_insert(0) += 1;
+                                    self.disqualified.insert(binding.clone());
+                                }
                             }
                         }
                     }
@@ -907,7 +1042,6 @@ impl AssignScan {
                     iter,
                     body,
                 } => {
-                    // TODO(swarm-sugar): assign-scan for `for` loops
                     self.scan_pattern(pattern);
                     self.scan_expr(iter);
                     self.scan_stmts(body, true);
@@ -939,9 +1073,13 @@ impl AssignScan {
                     self.scan_pattern(p);
                 }
             }
-            Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
+            Pattern::Wildcard => {}
+            Pattern::Literal(e) => self.scan_expr(e),
+            Pattern::Range { start, end, .. } => {
+                self.scan_expr(start);
+                self.scan_expr(end);
+            }
             Pattern::Or(ps) => {
-                // TODO(swarm-sugar): scan bindings in `Pattern::Or`
                 for p in ps {
                     self.scan_pattern(p);
                 }
@@ -1050,8 +1188,10 @@ impl AssignScan {
             }
             ExprKind::OrControl { expr, fallback } => {
                 self.scan_expr(expr);
-                if let OrFallback::Return(Some(e)) | OrFallback::Expr(e) = fallback {
-                    self.scan_expr(e);
+                match fallback {
+                    OrFallback::Return(Some(e)) | OrFallback::Expr(e) => self.scan_expr(e),
+                    OrFallback::Block(stmts) => self.scan_stmts(stmts, true),
+                    OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
                 }
             }
             ExprKind::Lambda { params, body } => {
@@ -1066,6 +1206,24 @@ impl AssignScan {
                 self.scan_expr(domain);
                 self.scan_expr(body);
             }
+            ExprKind::StructUpdate { base, updates } => {
+                self.scan_expr(base);
+                for (_, v) in updates {
+                    self.scan_expr(v);
+                }
+            }
+            ExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    self.scan_expr(k);
+                    self.scan_expr(v);
+                }
+            }
+            ExprKind::Yield(args) => {
+                for a in args {
+                    self.scan_expr(a);
+                }
+            }
+            ExprKind::Spread(inner) => self.scan_expr(inner),
             _ => {}
         }
     }
@@ -1160,10 +1318,20 @@ fn subst_consts_in_stmt(stmt: &mut Stmt, env: &HashMap<String, Expr>, stats: &mu
         StmtKind::TypedLet { value, .. } => subst_consts_in_expr(value, env, stats),
         StmtKind::Assign { target, value, .. } => {
             subst_consts_in_expr(value, env, stats);
-            if let AssignTarget::Expr(lhs) = target {
-                if let ExprKind::Index { index, .. } = &mut lhs.kind {
-                    subst_consts_in_expr(index, env, stats);
+            match target {
+                AssignTarget::Expr(lhs) => {
+                    if let ExprKind::Index { index, .. } = &mut lhs.kind {
+                        subst_consts_in_expr(index, env, stats);
+                    }
                 }
+                AssignTarget::Multi(targets) => {
+                    for t in targets {
+                        if let ExprKind::Index { index, .. } = &mut t.kind {
+                            subst_consts_in_expr(index, env, stats);
+                        }
+                    }
+                }
+                AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => {}
             }
         }
         StmtKind::Return { value, guard } => {
@@ -1193,11 +1361,18 @@ fn subst_consts_in_stmt(stmt: &mut Stmt, env: &HashMap<String, Expr>, stats: &mu
                 subst_consts_in_stmt(s, env, stats);
             }
         }
-        StmtKind::For { iter, body, .. } => {
-            // TODO(swarm-sugar): const-prop inside `for` loops respecting pattern shadowing
+        StmtKind::For {
+            pattern,
+            iter,
+            body,
+        } => {
             subst_consts_in_expr(iter, env, stats);
-            for s in body {
-                subst_consts_in_stmt(s, env, stats);
+            let mut inner_env = env.clone();
+            remove_pattern_bindings(pattern, &mut inner_env);
+            if !inner_env.is_empty() {
+                for s in body {
+                    subst_consts_in_stmt(s, &inner_env, stats);
+                }
             }
         }
         StmtKind::Defer(body) => {
@@ -1283,22 +1458,32 @@ fn subst_consts_in_expr(expr: &mut Expr, env: &HashMap<String, Expr>, stats: &mu
             elsifs,
             else_branch,
         } => {
+            let mut then_env = env.clone();
             match cond.as_mut() {
-                IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                IfCond::Expr(e) => {
                     subst_consts_in_expr(e, env, stats);
+                }
+                IfCond::Binding { pattern, value } => {
+                    subst_consts_in_expr(value, env, stats);
+                    remove_pattern_bindings(pattern, &mut then_env);
                 }
             }
             for s in then_branch {
-                subst_consts_in_stmt(s, env, stats);
+                subst_consts_in_stmt(s, &then_env, stats);
             }
             for (c, b) in elsifs {
+                let mut e_env = env.clone();
                 match c {
-                    IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                    IfCond::Expr(e) => {
                         subst_consts_in_expr(e, env, stats);
+                    }
+                    IfCond::Binding { pattern, value } => {
+                        subst_consts_in_expr(value, env, stats);
+                        remove_pattern_bindings(pattern, &mut e_env);
                     }
                 }
                 for s in b {
-                    subst_consts_in_stmt(s, env, stats);
+                    subst_consts_in_stmt(s, &e_env, stats);
                 }
             }
             if let Some(eb) = else_branch {
@@ -1310,15 +1495,26 @@ fn subst_consts_in_expr(expr: &mut Expr, env: &HashMap<String, Expr>, stats: &mu
         ExprKind::Match { scrutinee, arms } => {
             subst_consts_in_expr(scrutinee, env, stats);
             for arm in arms {
+                subst_consts_in_pattern(&mut arm.pattern, env, stats);
+                let mut inner_env = env.clone();
+                remove_pattern_bindings(&arm.pattern, &mut inner_env);
                 for s in &mut arm.body {
-                    subst_consts_in_stmt(s, env, stats);
+                    subst_consts_in_stmt(s, &inner_env, stats);
                 }
             }
         }
         ExprKind::OrControl { expr: inner, fallback } => {
             subst_consts_in_expr(inner, env, stats);
-            if let OrFallback::Return(Some(e)) | OrFallback::Expr(e) = fallback {
-                subst_consts_in_expr(e, env, stats);
+            match fallback {
+                OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
+                    subst_consts_in_expr(e, env, stats);
+                }
+                OrFallback::Block(stmts) => {
+                    for s in stmts {
+                        subst_consts_in_stmt(s, env, stats);
+                    }
+                }
+                OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
             }
         }
         ExprKind::Lambda { params, body } => {
@@ -1339,7 +1535,48 @@ fn subst_consts_in_expr(expr: &mut Expr, env: &HashMap<String, Expr>, stats: &mu
             inner_env.remove(var);
             subst_consts_in_expr(body, &inner_env, stats);
         }
+        ExprKind::StructUpdate { base, updates } => {
+            subst_consts_in_expr(base, env, stats);
+            for (_, v) in updates {
+                subst_consts_in_expr(v, env, stats);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                subst_consts_in_expr(k, env, stats);
+                subst_consts_in_expr(v, env, stats);
+            }
+        }
+        ExprKind::Yield(args) => {
+            for a in args {
+                subst_consts_in_expr(a, env, stats);
+            }
+        }
+        ExprKind::Spread(inner) => {
+            subst_consts_in_expr(inner, env, stats);
+        }
         _ => {}
+    }
+}
+
+fn subst_consts_in_pattern(pat: &mut Pattern, env: &HashMap<String, Expr>, stats: &mut OptStats) {
+    match pat {
+        Pattern::Literal(e) => subst_consts_in_expr(e, env, stats),
+        Pattern::Range { start, end, .. } => {
+            subst_consts_in_expr(start, env, stats);
+            subst_consts_in_expr(end, env, stats);
+        }
+        Pattern::Or(ps) | Pattern::Tuple(ps) => {
+            for p in ps {
+                subst_consts_in_pattern(p, env, stats);
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for a in args {
+                subst_consts_in_pattern(a, env, stats);
+            }
+        }
+        Pattern::Wildcard | Pattern::Ident(_) => {}
     }
 }
 
@@ -1419,10 +1656,20 @@ fn optimize_stmts(
             }
             StmtKind::Assign { target, value, .. } => {
                 fold_expr(value, const_env, shadowed, local_types, stats);
-                if let AssignTarget::Expr(lhs) = target {
-                    if let ExprKind::Index { index, .. } = &mut lhs.kind {
-                        fold_expr(index, const_env, shadowed, local_types, stats);
+                match target {
+                    AssignTarget::Expr(lhs) => {
+                        if let ExprKind::Index { index, .. } = &mut lhs.kind {
+                            fold_expr(index, const_env, shadowed, local_types, stats);
+                        }
                     }
+                    AssignTarget::Multi(targets) => {
+                        for t in targets {
+                            if let ExprKind::Index { index, .. } = &mut t.kind {
+                                fold_expr(index, const_env, shadowed, local_types, stats);
+                            }
+                        }
+                    }
+                    AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => {}
                 }
             }
             StmtKind::Return { value, guard } => {
@@ -1450,10 +1697,15 @@ fn optimize_stmts(
             StmtKind::Defer(body) => {
                 optimize_stmts(body, const_env, shadowed, local_types, true, stats);
             }
-            StmtKind::For { iter, body, .. } => {
-                // TODO(swarm-sugar): const-fold inside `for` loops
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
                 fold_expr(iter, const_env, shadowed, local_types, stats);
-                optimize_stmts(body, const_env, shadowed, local_types, true, stats);
+                let mut inner_shadow = shadowed.clone();
+                collect_pattern_bindings(pattern, &mut inner_shadow);
+                optimize_stmts(body, const_env, &inner_shadow, local_types, true, stats);
             }
         }
 
@@ -1549,6 +1801,7 @@ fn is_proven_bool(expr: &Expr, local_types: &HashMap<String, Ty>) -> bool {
                 | BinOp::Le
                 | BinOp::Gt
                 | BinOp::Ge
+                | BinOp::In
                 | BinOp::And
                 | BinOp::Or
                 | BinOp::Implies
@@ -1613,8 +1866,8 @@ fn is_pure_side_effect_free_expr(expr: &Expr) -> bool {
             matches!(op, UnaryOp::Not | UnaryOp::Neg) && is_pure_side_effect_free_expr(expr)
         }
         ExprKind::Binary { op, left, right } => {
-            // Avoid eliminating potential div-by-zero traps.
-            !matches!(op, BinOp::Div | BinOp::Rem)
+            // Avoid eliminating potential div-by-zero traps or custom `in` calls.
+            !matches!(op, BinOp::Div | BinOp::Rem | BinOp::In)
                 && is_pure_side_effect_free_expr(left)
                 && is_pure_side_effect_free_expr(right)
         }
@@ -2016,7 +2269,10 @@ fn fold_expr(
         ExprKind::Match { scrutinee, arms } => {
             fold_expr(scrutinee, const_env, shadowed, local_types, stats);
             for arm in arms {
-                optimize_stmts(&mut arm.body, const_env, shadowed, local_types, false, stats);
+                fold_pattern(&mut arm.pattern, const_env, shadowed, local_types, stats);
+                let mut inner_shadow = shadowed.clone();
+                collect_pattern_bindings(&arm.pattern, &mut inner_shadow);
+                optimize_stmts(&mut arm.body, const_env, &inner_shadow, local_types, false, stats);
             }
         }
         ExprKind::Call {
@@ -2070,8 +2326,14 @@ fn fold_expr(
         }
         ExprKind::OrControl { expr: inner, fallback } => {
             fold_expr(inner, const_env, shadowed, local_types, stats);
-            if let OrFallback::Return(Some(e)) | OrFallback::Expr(e) = fallback {
-                fold_expr(e, const_env, shadowed, local_types, stats);
+            match fallback {
+                OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
+                    fold_expr(e, const_env, shadowed, local_types, stats);
+                }
+                OrFallback::Block(stmts) => {
+                    optimize_stmts(stmts, const_env, shadowed, local_types, false, stats);
+                }
+                OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
             }
         }
         ExprKind::Lambda { params, body } => {
@@ -2090,7 +2352,54 @@ fn fold_expr(
             inner_shadow.insert(var.clone());
             fold_expr(body, const_env, &inner_shadow, local_types, stats);
         }
+        ExprKind::StructUpdate { base, updates } => {
+            fold_expr(base, const_env, shadowed, local_types, stats);
+            for (_, v) in updates {
+                fold_expr(v, const_env, shadowed, local_types, stats);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                fold_expr(k, const_env, shadowed, local_types, stats);
+                fold_expr(v, const_env, shadowed, local_types, stats);
+            }
+        }
+        ExprKind::Yield(args) => {
+            for a in args {
+                fold_expr(a, const_env, shadowed, local_types, stats);
+            }
+        }
+        ExprKind::Spread(inner) => {
+            fold_expr(inner, const_env, shadowed, local_types, stats);
+        }
         _ => {}
+    }
+}
+
+fn fold_pattern(
+    pat: &mut Pattern,
+    const_env: &HashMap<String, ConstValue>,
+    shadowed: &HashSet<String>,
+    local_types: &HashMap<String, Ty>,
+    stats: &mut OptStats,
+) {
+    match pat {
+        Pattern::Literal(e) => fold_expr(e, const_env, shadowed, local_types, stats),
+        Pattern::Range { start, end, .. } => {
+            fold_expr(start, const_env, shadowed, local_types, stats);
+            fold_expr(end, const_env, shadowed, local_types, stats);
+        }
+        Pattern::Or(ps) | Pattern::Tuple(ps) => {
+            for p in ps {
+                fold_pattern(p, const_env, shadowed, local_types, stats);
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for a in args {
+                fold_pattern(a, const_env, shadowed, local_types, stats);
+            }
+        }
+        Pattern::Wildcard | Pattern::Ident(_) => {}
     }
 }
 
@@ -2212,8 +2521,11 @@ impl ReachState {
             }
         }
         for p in &f.params {
-            if let Param::Regular { ty, .. } = p {
+            if let Param::Regular { ty, default, .. } = p {
                 self.visit_type_expr(ty);
+                if let Some(def_expr) = default {
+                    self.visit_expr(def_expr);
+                }
             }
         }
         if let Some(r) = &f.ret {
@@ -2241,8 +2553,14 @@ impl ReachState {
                     self.visit_expr(value);
                 }
                 StmtKind::Assign { target, value, .. } => {
-                    if let AssignTarget::Expr(lhs) = target {
-                        self.visit_expr(lhs);
+                    match target {
+                        AssignTarget::Expr(lhs) => self.visit_expr(lhs),
+                        AssignTarget::Multi(targets) => {
+                            for t in targets {
+                                self.visit_expr(t);
+                            }
+                        }
+                        AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => {}
                     }
                     self.visit_expr(value);
                 }
@@ -2282,7 +2600,9 @@ impl ReachState {
                     iter,
                     body,
                 } => {
-                    // TODO(swarm-sugar): DCE reachability visit for `for` loops
+                    self.reachable_methods.insert("next!".to_string());
+                    self.reachable_methods.insert("iter".to_string());
+                    self.reachable_methods.insert("each".to_string());
                     self.visit_pattern(pattern);
                     self.visit_expr(iter);
                     self.visit_stmts(body);
@@ -2309,13 +2629,11 @@ impl ReachState {
             }
             Pattern::Literal(e) => self.visit_expr(e),
             Pattern::Or(ps) => {
-                // TODO(swarm-sugar): DCE reachability visit for `Pattern::Or`
                 for p in ps {
                     self.visit_pattern(p);
                 }
             }
             Pattern::Range { start, end, .. } => {
-                // TODO(swarm-sugar): DCE reachability visit for `Pattern::Range`
                 self.visit_expr(start);
                 self.visit_expr(end);
             }
@@ -2362,7 +2680,12 @@ impl ReachState {
                 }
             }
             ExprKind::Unary { expr, .. } => self.visit_expr(expr),
-            ExprKind::Binary { left, right, .. } => {
+            ExprKind::Binary { op, left, right } => {
+                if *op == BinOp::In {
+                    self.reachable_methods.insert("contains?".to_string());
+                    self.reachable_methods.insert("has?".to_string());
+                    self.reachable_methods.insert("equals?".to_string());
+                }
                 self.visit_expr(left);
                 self.visit_expr(right);
             }
@@ -2427,8 +2750,10 @@ impl ReachState {
             }
             ExprKind::OrControl { expr, fallback } => {
                 self.visit_expr(expr);
-                if let OrFallback::Return(Some(e)) | OrFallback::Expr(e) = fallback {
-                    self.visit_expr(e);
+                match fallback {
+                    OrFallback::Return(Some(e)) | OrFallback::Expr(e) => self.visit_expr(e),
+                    OrFallback::Block(stmts) => self.visit_stmts(stmts),
+                    OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
                 }
             }
             ExprKind::Lambda { body, .. } => self.visit_expr(body),
@@ -2437,6 +2762,29 @@ impl ReachState {
                 self.visit_expr(domain);
                 self.visit_expr(body);
             }
+            ExprKind::StructUpdate { base, updates } => {
+                self.visit_expr(base);
+                for (_, v) in updates {
+                    self.visit_expr(v);
+                }
+            }
+            ExprKind::MapLit(entries) => {
+                self.reachable_types.insert("Map".to_string());
+                self.reachable_methods.insert("with_capacity".to_string());
+                self.reachable_methods.insert("set!".to_string());
+                self.reachable_methods.insert("hash".to_string());
+                self.reachable_methods.insert("equals?".to_string());
+                for (k, v) in entries {
+                    self.visit_expr(k);
+                    self.visit_expr(v);
+                }
+            }
+            ExprKind::Yield(args) => {
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            ExprKind::Spread(inner) => self.visit_expr(inner),
             _ => {}
         }
     }
