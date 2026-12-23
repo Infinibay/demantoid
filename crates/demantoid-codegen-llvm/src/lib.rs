@@ -391,6 +391,7 @@ struct ExternFnMeta {
 struct FnMeta {
     llvm_name: String,
     params: Vec<(ParamMode, String, CgTy)>,
+    param_defaults: Vec<Option<Expr>>,
     ret: CgTy,
     is_method_of: Option<String>,
 }
@@ -512,9 +513,14 @@ struct LlvmCodegen {
     enums: HashMap<String, HashMap<String, i32>>,
     payload_enums: HashMap<String, EnumLayout>,
     traits: HashMap<String, TraitDecl>,
+    trait_modules: HashMap<String, String>,
+    struct_trait_impls: HashMap<String, Vec<(String, TypeExpr, String)>>,
     fn_metas: HashMap<String, FnMeta>,
     module_fn_metas: HashMap<(String, String), FnMeta>,
     method_metas: HashMap<(String, String), FnMeta>,
+    block_fns: HashMap<String, (String, FnDecl)>,
+    module_block_fns: HashMap<(String, String), FnDecl>,
+    block_methods: HashMap<(String, String), (String, FnDecl)>,
     extern_fns: HashMap<(String, String), ExternFnMeta>,
     generic_fns: HashMap<String, (String, FnDecl)>,
     module_generic_fns: HashMap<(String, String), FnDecl>,
@@ -583,9 +589,14 @@ impl LlvmCodegen {
             enums: HashMap::new(),
             payload_enums: HashMap::new(),
             traits: HashMap::new(),
+            trait_modules: HashMap::new(),
+            struct_trait_impls: HashMap::new(),
             fn_metas: HashMap::new(),
             module_fn_metas: HashMap::new(),
             method_metas: HashMap::new(),
+            block_fns: HashMap::new(),
+            module_block_fns: HashMap::new(),
+            block_methods: HashMap::new(),
             extern_fns: HashMap::new(),
             generic_fns: HashMap::new(),
             module_generic_fns: HashMap::new(),
@@ -1113,6 +1124,14 @@ declare void @llvm.assume(i1)"#
     fn collect_metadata(&mut self) {
         let items = self.all_items.clone();
         // Pass 1: constants, enums, traits, type aliases, struct names
+        let modules_p1 = self.all_modules.clone();
+        for (mod_name, _, mod_items) in &modules_p1 {
+            for item in mod_items {
+                if let ItemKind::Trait(tr) = &item.kind {
+                    self.trait_modules.insert(tr.name.clone(), mod_name.clone());
+                }
+            }
+        }
         for item in &items {
             match &item.kind {
                 ItemKind::Const(c) => {
@@ -1222,7 +1241,14 @@ declare void @llvm.assume(i1)"#
             for item in mod_items {
                 match &item.kind {
                     ItemKind::Fn(f) => {
-                        if !f.generics.is_empty() || self.fn_has_trait_param(f) {
+                        if Self::fn_has_yield(f) {
+                            self.module_block_fns
+                                .insert((mod_name.clone(), f.name.clone()), f.clone());
+                            if !is_imported || f.modifiers.is_pub {
+                                self.block_fns
+                                    .insert(f.name.clone(), (mod_name.clone(), f.clone()));
+                            }
+                        } else if !f.generics.is_empty() || self.fn_has_trait_param(f) {
                             self.module_generic_fns
                                 .insert((mod_name.clone(), f.name.clone()), f.clone());
                             if !is_imported || f.modifiers.is_pub {
@@ -1249,11 +1275,21 @@ declare void @llvm.assume(i1)"#
                         }
                     }
                     ItemKind::Impl(im) => {
-                        let target = self.type_ident(&im.target_ty);
+                        let raw_target = self.type_ident(&im.target_ty);
+                        let target = Self::canonical_builtin_target(&raw_target).to_string();
                         let is_drop = im
                             .trait_ty
                             .as_ref()
                             .is_some_and(|tr| self.type_ident(tr) == "Drop");
+                        if let Some(ref tr_ty) = im.trait_ty {
+                            if im.via.is_none() {
+                                let tr_name = self.type_ident(tr_ty);
+                                self.struct_trait_impls
+                                    .entry(target.clone())
+                                    .or_default()
+                                    .push((tr_name, tr_ty.clone(), mod_name.clone()));
+                            }
+                        }
                         if !im.generics.is_empty() || self.generic_structs.contains_key(&target) {
                             self.generic_impls
                                 .entry(target.clone())
@@ -1268,9 +1304,51 @@ declare void @llvm.assume(i1)"#
                             self.drop_impls.insert(target.clone());
                         }
                         for m in &im.methods {
-                            let meta = self.build_fn_meta(m, Some(&target), None, &HashMap::new());
-                            self.method_metas
-                                .insert((target.clone(), m.name.clone()), meta);
+                            if Self::fn_has_yield(m) {
+                                self.block_methods.insert(
+                                    (target.clone(), m.name.clone()),
+                                    (mod_name.clone(), m.clone()),
+                                );
+                            } else {
+                                let meta =
+                                    self.build_fn_meta(m, Some(&target), None, &HashMap::new());
+                                self.method_metas
+                                    .insert((target.clone(), m.name.clone()), meta);
+                            }
+                        }
+                        // Inherit non-overridden default trait methods for non-generic impls
+                        if let Some(ref tr_ty) = im.trait_ty {
+                            if im.via.is_none() {
+                                let tr_name = self.type_ident(tr_ty);
+                                if let Some(tr_decl) = self.traits.get(&tr_name).cloned() {
+                                    let tr_subst =
+                                        self.compute_trait_subst(&tr_decl, tr_ty, &HashMap::new());
+                                    for dm in &tr_decl.methods {
+                                        if dm.body.is_none() {
+                                            continue;
+                                        }
+                                        if im.methods.iter().any(|m| m.name == dm.name) {
+                                            continue;
+                                        }
+                                        let key = (target.clone(), dm.name.clone());
+                                        if Self::fn_has_yield(dm) {
+                                            // Yielding default trait methods are resolved via find_block_method
+                                            continue;
+                                        }
+                                        if !self.method_metas.contains_key(&key)
+                                            && !self.block_methods.contains_key(&key)
+                                        {
+                                            let meta = self.build_fn_meta(
+                                                dm,
+                                                Some(&target),
+                                                None,
+                                                &tr_subst,
+                                            );
+                                            self.method_metas.insert(key, meta);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         // Register delegated methods (`via @field` and `delegate :m to: @field`)
                         if let (Some(tr_ty), Some(ImplVia::Field(field_name))) =
@@ -1310,6 +1388,41 @@ declare void @llvm.assume(i1)"#
                                                 .insert((target.clone(), mname.clone()), forwarded);
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                    ItemKind::Extend(ex) => {
+                        let raw_target = self.type_ident(&ex.target_ty);
+                        let target = Self::canonical_builtin_target(&raw_target).to_string();
+                        if self.generic_structs.contains_key(&target) {
+                            self.generic_impls.entry(target.clone()).or_default().push((
+                                mod_name.clone(),
+                                ImplDecl {
+                                    generics: Vec::new(),
+                                    trait_ty: None,
+                                    target_ty: ex.target_ty.clone(),
+                                    via: None,
+                                    delegates: Vec::new(),
+                                    methods: ex.methods.clone(),
+                                },
+                            ));
+                        } else {
+                            for m in &ex.methods {
+                                if Self::fn_has_yield(m) {
+                                    self.block_methods.insert(
+                                        (target.clone(), m.name.clone()),
+                                        (mod_name.clone(), m.clone()),
+                                    );
+                                } else {
+                                    let meta = self.build_fn_meta(
+                                        m,
+                                        Some(&target),
+                                        None,
+                                        &HashMap::new(),
+                                    );
+                                    self.method_metas
+                                        .insert((target.clone(), m.name.clone()), meta);
                                 }
                             }
                         }
@@ -1432,6 +1545,243 @@ declare void @llvm.assume(i1)"#
         self.instantiate_struct(base_name, &concrete)
     }
 
+    fn compute_trait_subst(
+        &mut self,
+        tr_decl: &TraitDecl,
+        tr_ty: &TypeExpr,
+        outer_subst: &HashMap<String, CgTy>,
+    ) -> HashMap<String, CgTy> {
+        let mut merged = outer_subst.clone();
+        if let TypeKind::Named { args, .. } = &tr_ty.kind {
+            for (gp, arg) in tr_decl.generics.iter().zip(args.iter()) {
+                if let (GenericParam::Type { name, .. }, TypeArg::Type(t)) = (gp, arg) {
+                    let cty = self.lower_type(t, outer_subst);
+                    merged.insert(name.clone(), cty);
+                }
+            }
+        }
+        merged
+    }
+
+    fn canonical_builtin_target(name: &str) -> &str {
+        match name {
+            "Int" | "Int64" | "I64" => "Int64",
+            "Int32" | "I32" => "Int32",
+            "Int16" | "I16" => "Int16",
+            "Int8" | "I8" => "Int8",
+            "UInt" | "UInt64" | "U64" | "Size" | "USize" => "UInt64",
+            "UInt32" | "U32" => "UInt32",
+            "UInt16" | "U16" => "UInt16",
+            "UInt8" | "U8" | "Byte" => "UInt8",
+            "Float" | "Float64" | "F64" => "Float64",
+            "Float32" | "F32" => "Float32",
+            _ => name,
+        }
+    }
+
+    fn fn_has_yield(f: &FnDecl) -> bool {
+        match &f.body {
+            Some(FnBody::Expr(e)) => Self::expr_has_yield(e),
+            Some(FnBody::Block(stmts)) => stmts.iter().any(Self::stmt_has_yield),
+            None => false,
+        }
+    }
+
+    fn stmt_has_yield(stmt: &Stmt) -> bool {
+        match &stmt.kind {
+            StmtKind::Expr(e) | StmtKind::TypedLet { value: e, .. } => Self::expr_has_yield(e),
+            StmtKind::Assign { value, .. } => Self::expr_has_yield(value),
+            StmtKind::Return { value, guard } => {
+                value.as_ref().is_some_and(Self::expr_has_yield)
+                    || matches!(guard, Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) if Self::expr_has_yield(c))
+            }
+            StmtKind::Break { guard } | StmtKind::Next { guard } => {
+                matches!(guard, Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) if Self::expr_has_yield(c))
+            }
+            StmtKind::While { cond, body, .. } => {
+                Self::expr_has_yield(cond) || body.iter().any(Self::stmt_has_yield)
+            }
+            StmtKind::For { iter, body, .. } => {
+                Self::expr_has_yield(iter) || body.iter().any(Self::stmt_has_yield)
+            }
+            StmtKind::Defer(body) | StmtKind::Proof(body) => body.iter().any(Self::stmt_has_yield),
+        }
+    }
+
+    fn expr_has_yield(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Yield(_) => true,
+            ExprKind::InterpolatedString(parts) => parts
+                .iter()
+                .any(|p| matches!(p, StringPart::Expr(e) if Self::expr_has_yield(e))),
+            ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => es.iter().any(Self::expr_has_yield),
+            ExprKind::Unary { expr: inner, .. } | ExprKind::Spread(inner) => {
+                Self::expr_has_yield(inner)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                Self::expr_has_yield(left) || Self::expr_has_yield(right)
+            }
+            ExprKind::Range { start, end, .. } => {
+                start.as_deref().is_some_and(Self::expr_has_yield)
+                    || end.as_deref().is_some_and(Self::expr_has_yield)
+            }
+            ExprKind::Path { base, .. } | ExprKind::FieldAccess { base, .. } => {
+                Self::expr_has_yield(base)
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                block,
+                ..
+            } => {
+                Self::expr_has_yield(callee)
+                    || args.iter().any(|a| Self::expr_has_yield(&a.value))
+                    || block
+                        .as_ref()
+                        .is_some_and(|b| b.body.iter().any(Self::stmt_has_yield))
+            }
+            ExprKind::Index { base, index } => {
+                Self::expr_has_yield(base) || Self::expr_has_yield(index)
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                elsifs,
+                else_branch,
+            } => {
+                let c_hit = match cond.as_ref() {
+                    IfCond::Expr(e) | IfCond::Binding { value: e, .. } => Self::expr_has_yield(e),
+                };
+                c_hit
+                    || then_branch.iter().any(Self::stmt_has_yield)
+                    || elsifs.iter().any(|(c, b)| {
+                        (match c {
+                            IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                                Self::expr_has_yield(e)
+                            }
+                        }) || b.iter().any(Self::stmt_has_yield)
+                    })
+                    || else_branch
+                        .as_deref()
+                        .is_some_and(|b| b.iter().any(Self::stmt_has_yield))
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                Self::expr_has_yield(scrutinee)
+                    || arms
+                        .iter()
+                        .any(|a| a.body.iter().any(Self::stmt_has_yield))
+            }
+            ExprKind::OrControl { expr: inner, fallback } => {
+                Self::expr_has_yield(inner)
+                    || match fallback {
+                        OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
+                            Self::expr_has_yield(e)
+                        }
+                        OrFallback::Block(stmts) => stmts.iter().any(Self::stmt_has_yield),
+                        _ => false,
+                    }
+            }
+            ExprKind::Lambda { body, .. } => Self::expr_has_yield(body),
+            ExprKind::TrustedBlock { body, .. } => body.iter().any(Self::stmt_has_yield),
+            ExprKind::Forall { domain, body, .. } => {
+                Self::expr_has_yield(domain) || Self::expr_has_yield(body)
+            }
+            ExprKind::StructUpdate { base, updates } => {
+                Self::expr_has_yield(base) || updates.iter().any(|(_, e)| Self::expr_has_yield(e))
+            }
+            ExprKind::MapLit(entries) => entries
+                .iter()
+                .any(|(k, v)| Self::expr_has_yield(k) || Self::expr_has_yield(v)),
+            _ => false,
+        }
+    }
+
+    fn find_block_method(
+        &mut self,
+        owner: &str,
+        method_name: &str,
+    ) -> Option<(String, FnDecl, HashMap<String, CgTy>)> {
+        // 1. Explicit non-generic yielding method
+        if let Some((mmod, mdecl)) = self
+            .block_methods
+            .get(&(owner.to_string(), method_name.to_string()))
+            .cloned()
+        {
+            return Some((mmod, mdecl, HashMap::new()));
+        }
+        // 2. Generic struct: explicit impl methods first, then trait default methods
+        if let Some((base_name, base_subst)) = self.struct_generics_origin.get(owner).cloned() {
+            if let Some(impls) = self.generic_impls.get(&base_name).cloned() {
+                for (im_mod, im) in &impls {
+                    if let Some(m) = im.methods.iter().find(|m| m.name == method_name) {
+                        if Self::fn_has_yield(m) {
+                            return Some((im_mod.clone(), m.clone(), base_subst));
+                        } else {
+                            // Overridden by a non-yielding explicit method -> let normal dispatch handle it
+                            return None;
+                        }
+                    }
+                }
+                for (_, im) in &impls {
+                    if let Some(ref tr_ty) = im.trait_ty {
+                        if im.via.is_none() {
+                            let tr_name = self.type_ident(tr_ty);
+                            if let Some(tr_decl) = self.traits.get(&tr_name).cloned() {
+                                if let Some(dm) = tr_decl
+                                    .methods
+                                    .iter()
+                                    .find(|m| m.name == method_name && m.body.is_some())
+                                {
+                                    if Self::fn_has_yield(dm) {
+                                        let merged =
+                                            self.compute_trait_subst(&tr_decl, tr_ty, &base_subst);
+                                        let tr_mod = self
+                                            .trait_modules
+                                            .get(&tr_name)
+                                            .cloned()
+                                            .unwrap_or_else(|| self.current_module.clone());
+                                        return Some((tr_mod, dm.clone(), merged));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        // 3. Non-generic struct/builtin: if overridden in method_metas, don't shadow with trait default
+        if self
+            .method_metas
+            .contains_key(&(owner.to_string(), method_name.to_string()))
+        {
+            return None;
+        }
+        if let Some(tr_impls) = self.struct_trait_impls.get(owner).cloned() {
+            for (tr_name, tr_ty, _) in tr_impls {
+                if let Some(tr_decl) = self.traits.get(&tr_name).cloned() {
+                    if let Some(dm) = tr_decl
+                        .methods
+                        .iter()
+                        .find(|m| m.name == method_name && m.body.is_some())
+                    {
+                        if Self::fn_has_yield(dm) {
+                            let tr_subst =
+                                self.compute_trait_subst(&tr_decl, &tr_ty, &HashMap::new());
+                            let tr_mod = self
+                                .trait_modules
+                                .get(&tr_name)
+                                .cloned()
+                                .unwrap_or_else(|| self.current_module.clone());
+                            return Some((tr_mod, dm.clone(), tr_subst));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn ensure_generic_method(&mut self, mangled_struct: &str, method_name: &str) -> Option<FnMeta> {
         if let Some(meta) = self
             .method_metas
@@ -1442,8 +1792,12 @@ declare void @llvm.assume(i1)"#
         }
         let (base_name, subst) = self.struct_generics_origin.get(mangled_struct)?.clone();
         let impls = self.generic_impls.get(&base_name)?.clone();
-        for (im_mod, im) in impls {
+        // Pass 1: explicit impl methods (overrides win!)
+        for (im_mod, im) in &impls {
             if let Some(m) = im.methods.iter().find(|m| m.name == method_name) {
+                if Self::fn_has_yield(m) {
+                    return None;
+                }
                 let mono_fn = format!("dm_{mangled_struct}__{}", sanitize_sym(&m.name));
                 let meta = self.build_fn_meta(m, Some(mangled_struct), Some(&mono_fn), &subst);
                 self.method_metas
@@ -1454,10 +1808,54 @@ declare void @llvm.assume(i1)"#
                         m.clone(),
                         Some(mangled_struct.to_string()),
                         subst,
-                        im_mod,
+                        im_mod.clone(),
                     ));
                 }
                 return Some(meta);
+            }
+        }
+        // Pass 2: non-yielding default trait methods
+        for (_, im) in &impls {
+            if let Some(ref tr_ty) = im.trait_ty {
+                if im.via.is_none() {
+                    let tr_name = self.type_ident(tr_ty);
+                    if let Some(tr_decl) = self.traits.get(&tr_name).cloned() {
+                        if let Some(dm) = tr_decl
+                            .methods
+                            .iter()
+                            .find(|m| m.name == method_name && m.body.is_some())
+                        {
+                            if Self::fn_has_yield(dm) {
+                                return None;
+                            }
+                            let merged_subst = self.compute_trait_subst(&tr_decl, tr_ty, &subst);
+                            let mono_fn = format!("dm_{mangled_struct}__{}", sanitize_sym(&dm.name));
+                            let meta = self.build_fn_meta(
+                                dm,
+                                Some(mangled_struct),
+                                Some(&mono_fn),
+                                &merged_subst,
+                            );
+                            self.method_metas
+                                .insert((mangled_struct.to_string(), dm.name.clone()), meta.clone());
+                            if self.monomorphized.insert(mono_fn.clone()) {
+                                let tr_mod = self
+                                    .trait_modules
+                                    .get(&tr_name)
+                                    .cloned()
+                                    .unwrap_or_else(|| self.current_module.clone());
+                                self.pending_monos.push((
+                                    mono_fn,
+                                    dm.clone(),
+                                    Some(mangled_struct.to_string()),
+                                    merged_subst,
+                                    tr_mod,
+                                ));
+                            }
+                            return Some(meta);
+                        }
+                    }
+                }
             }
         }
         None
@@ -1617,16 +2015,21 @@ declare void @llvm.assume(i1)"#
                 .entry("Self".to_string())
                 .or_insert_with(|| self.owner_cgty(o));
         }
-        let params: Vec<(ParamMode, String, CgTy)> = f
-            .params
-            .iter()
-            .filter_map(|p| match p {
-                Param::Regular { mode, name, ty, .. } => {
-                    Some((*mode, name.clone(), self.lower_type(ty, &eff_subst)))
-                }
-                Param::Uses { .. } => None,
-            })
-            .collect();
+        let mut params: Vec<(ParamMode, String, CgTy)> = Vec::new();
+        let mut param_defaults: Vec<Option<Expr>> = Vec::new();
+        for p in &f.params {
+            if let Param::Regular {
+                mode,
+                name,
+                ty,
+                default,
+                ..
+            } = p
+            {
+                params.push((*mode, name.clone(), self.lower_type(ty, &eff_subst)));
+                param_defaults.push(default.clone());
+            }
+        }
         let ret = f
             .ret
             .as_ref()
@@ -1642,6 +2045,7 @@ declare void @llvm.assume(i1)"#
         FnMeta {
             llvm_name,
             params,
+            param_defaults,
             ret,
             is_method_of: owner.map(|s| s.to_string()),
         }
@@ -1814,7 +2218,11 @@ declare void @llvm.assume(i1)"#
     ) -> Result<(), Vec<Diagnostic>> {
         match &item.kind {
             ItemKind::Fn(f) => {
-                if !self.fn_has_trait_param(f) && f.generics.is_empty() && f.body.is_some() {
+                if !Self::fn_has_yield(f)
+                    && !self.fn_has_trait_param(f)
+                    && f.generics.is_empty()
+                    && f.body.is_some()
+                {
                     let ov = if is_imported && f.name != "main" {
                         Some(format!(
                             "dm_mod_{}__{}",
@@ -1828,7 +2236,8 @@ declare void @llvm.assume(i1)"#
                 }
             }
             ItemKind::Impl(im) => {
-                let target = self.type_ident(&im.target_ty);
+                let raw_target = self.type_ident(&im.target_ty);
+                let target = Self::canonical_builtin_target(&raw_target).to_string();
                 if !im.generics.is_empty()
                     || self.generic_structs.contains_key(&target)
                     || (!self.structs.contains_key(&target)
@@ -1837,8 +2246,38 @@ declare void @llvm.assume(i1)"#
                     return Ok(());
                 }
                 for m in &im.methods {
-                    if m.body.is_some() {
-                        self.emit_fn_decl(m, Some(&target), None, &HashMap::new())?;
+                    if m.body.is_some() && !Self::fn_has_yield(m) {
+                        let sym = format!("dm_{target}__{}", sanitize_sym(&m.name));
+                        if self.monomorphized.insert(sym) {
+                            self.emit_fn_decl(m, Some(&target), None, &HashMap::new())?;
+                        }
+                    }
+                }
+                // Emit non-overridden non-yielding default trait methods
+                if let Some(ref tr_ty) = im.trait_ty {
+                    if im.via.is_none() {
+                        let tr_name = self.type_ident(tr_ty);
+                        if let Some(tr_decl) = self.traits.get(&tr_name).cloned() {
+                            let tr_subst =
+                                self.compute_trait_subst(&tr_decl, tr_ty, &HashMap::new());
+                            let saved_mod = self.current_module.clone();
+                            if let Some(tmod) = self.trait_modules.get(&tr_name).cloned() {
+                                self.current_module = tmod;
+                            }
+                            for dm in &tr_decl.methods {
+                                if dm.body.is_none() || Self::fn_has_yield(dm) {
+                                    continue;
+                                }
+                                if im.methods.iter().any(|m| m.name == dm.name) {
+                                    continue;
+                                }
+                                let sym = format!("dm_{target}__{}", sanitize_sym(&dm.name));
+                                if self.monomorphized.insert(sym) {
+                                    self.emit_fn_decl(dm, Some(&target), None, &tr_subst)?;
+                                }
+                            }
+                            self.current_module = saved_mod;
+                        }
                     }
                 }
                 // Synthesize `impl Trait for Struct via @field` forwarding methods!
@@ -1854,6 +2293,24 @@ declare void @llvm.assume(i1)"#
                 for d in &im.delegates {
                     for mname in &d.methods {
                         self.emit_delegated_method(&target, mname, &d.target_field)?;
+                    }
+                }
+            }
+            ItemKind::Extend(ex) => {
+                let raw_target = self.type_ident(&ex.target_ty);
+                let target = Self::canonical_builtin_target(&raw_target).to_string();
+                if self.generic_structs.contains_key(&target)
+                    || (!self.structs.contains_key(&target)
+                        && !Self::is_builtin_impl_target(&target))
+                {
+                    return Ok(());
+                }
+                for m in &ex.methods {
+                    if m.body.is_some() && !Self::fn_has_yield(m) {
+                        let sym = format!("dm_{target}__{}", sanitize_sym(&m.name));
+                        if self.monomorphized.insert(sym) {
+                            self.emit_fn_decl(m, Some(&target), None, &HashMap::new())?;
+                        }
                     }
                 }
             }
@@ -2097,6 +2554,9 @@ declare void @llvm.assume(i1)"#
             drop_scopes: vec![Vec::new()],
             task_scopes: Vec::new(),
             loop_stack: Vec::new(),
+            yield_stack: Vec::new(),
+            inline_ret_stack: Vec::new(),
+            narrowed_option_origins: HashMap::new(),
             terminated: false,
             subst: {
                 let mut s = subst.clone();
@@ -2224,7 +2684,9 @@ declare void @llvm.assume(i1)"#
     fn expr_has_forall(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Forall { .. } => true,
-            ExprKind::Unary { expr: inner, .. } => Self::expr_has_forall(inner),
+            ExprKind::Unary { expr: inner, .. } | ExprKind::Spread(inner) => {
+                Self::expr_has_forall(inner)
+            }
             ExprKind::Binary { left, right, .. } => {
                 Self::expr_has_forall(left) || Self::expr_has_forall(right)
             }
@@ -2271,6 +2733,9 @@ declare void @llvm.assume(i1)"#
             StmtKind::Assign { value, .. } => Self::expr_has_forall(value),
             StmtKind::Return { value, .. } => {
                 value.as_ref().is_some_and(Self::expr_has_forall)
+            }
+            StmtKind::For { iter, body, .. } => {
+                Self::expr_has_forall(iter) || body.iter().any(Self::stmt_has_forall)
             }
             _ => false,
         }
@@ -2703,6 +3168,7 @@ declare void @llvm.assume(i1)"#
                 op: UnaryOp::Take | UnaryOp::Try,
                 expr: inner,
             } => self.mark_expr_escaped(inner, fctx),
+            ExprKind::Spread(inner) => self.mark_expr_escaped(inner, fctx),
             ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
                 for e in elems {
                     self.mark_expr_escaped(e, fctx);
@@ -2836,6 +3302,7 @@ declare void @llvm.assume(i1)"#
                     None
                 }
             }
+            ExprKind::StructUpdate { base, .. } => self.infer_expr_struct_type(base, fctx),
             _ => None,
         }
     }
@@ -2945,12 +3412,31 @@ declare void @llvm.assume(i1)"#
             | ExprKind::Nil
             | ExprKind::Binary { .. }
             | ExprKind::TrustedBlock { .. }
-            | ExprKind::OrControl { .. } => true,
+            | ExprKind::OrControl { .. }
+            | ExprKind::StructUpdate { .. }
+            | ExprKind::MapLit(_) => true,
             _ => false,
         }
     }
 
     fn emit_return_val(&mut self, val: Option<Val>, fctx: &mut FnEmitCtx) {
+        // Early return inside an inline-expanded yielding method (e.g. Enumerable#find / any?)
+        if let Some(frame) = fctx.inline_ret_stack.last().cloned() {
+            if let Some(ref v) = val {
+                self.mark_ptr_moved(&v.reg, fctx);
+            }
+            if let Some(ref rslot) = frame.res_slot {
+                if let Some(v) = val {
+                    let c = self.coerce_val(v, &frame.ret_ty);
+                    self.store_into_ptr(&rslot.ptr, &c);
+                }
+            }
+            self.emit_drop_scopes_from(fctx, frame.base_drop_depth);
+            writeln!(self.body_ir, "  br label %{}", frame.end_lbl).unwrap();
+            fctx.terminated = true;
+            return;
+        }
+
         if let Some(ref v) = val {
             self.mark_ptr_moved(&v.reg, fctx);
         }
@@ -3122,11 +3608,51 @@ declare void @llvm.assume(i1)"#
                 fctx.locals.insert(name.clone(), slot);
             }
             StmtKind::Assign { target, op, value } => {
+                // Lazy `??=` (CoalesceAssign): ONLY evaluate RHS when target Option[T] is None (tag == 0)!
+                if *op == AssignOp::CoalesceAssign {
+                    if let AssignTarget::Expr(lhs) = target {
+                        if let Some((lptr, lty)) = self.emit_lvalue_ptr_for_option_assign(lhs, fctx) {
+                            if let CgTy::Option(inner_ty) = lty.clone() {
+                                let opt_ll = lty.llvm_name(self.opts.target);
+                                let tag = self.load_tag_i8(&opt_ll, &lptr);
+                                let is_none = self.fresh_tmp();
+                                let set_lbl = self.fresh_lbl("ca_set");
+                                let done_lbl = self.fresh_lbl("ca_done");
+                                writeln!(self.body_ir, "  {is_none} = icmp eq i8 {tag}, 0").unwrap();
+                                writeln!(
+                                    self.body_ir,
+                                    "  br i1 {is_none}, label %{set_lbl}, label %{done_lbl}"
+                                )
+                                .unwrap();
+                                writeln!(self.body_ir, "{set_lbl}:").unwrap();
+                                let prev_exp = fctx.expected_ty.replace(lty.clone());
+                                let rhs = self.emit_expr(value, fctx);
+                                fctx.expected_ty = prev_exp;
+                                if self.is_droppable(&inner_ty) {
+                                    self.mark_expr_escaped(value, fctx);
+                                }
+                                let wrapped = if matches!(rhs.ty, CgTy::Option(_)) {
+                                    self.coerce_val(rhs, &lty)
+                                } else {
+                                    let ci = self.coerce_val(rhs, &inner_ty);
+                                    self.make_some(ci)
+                                };
+                                self.store_into_ptr(&lptr, &wrapped);
+                                writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                                writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                                return;
+                            }
+                        }
+                    }
+                }
                 let fresh = self.expr_produces_fresh_owned(value, fctx);
                 let assign_exp = match target {
                     AssignTarget::Expr(lhs) if *op == AssignOp::Assign => {
                         if let ExprKind::Ident(name) = &lhs.kind {
-                            fctx.locals.get(name).map(|s| s.ty.clone())
+                            fctx.narrowed_option_origins
+                                .get(name)
+                                .or_else(|| fctx.locals.get(name))
+                                .map(|s| s.ty.clone())
                         } else {
                             None
                         }
@@ -3144,6 +3670,8 @@ declare void @llvm.assume(i1)"#
                         }
                         if let CgTy::Tuple(elems) = rhs.ty.clone() {
                             let lt = rhs.ty.llvm_name(self.opts.target);
+                            // Extract all RHS values first before writing any LHS target (parallel swap!)
+                            let mut extracted: Vec<(String, Val)> = Vec::new();
                             for (i, n) in names.iter().enumerate() {
                                 if let Some(ety) = elems.get(i) {
                                     let gep = self.fresh_tmp();
@@ -3160,18 +3688,122 @@ declare void @llvm.assume(i1)"#
                                         continue;
                                     }
                                     let ev = if ety.is_aggregate() {
-                                        Val { reg: gep, ty: ety.clone() }
+                                        let tmp = self.alloc_agg(ety);
+                                        self.emit_memcpy(&tmp.reg, &gep, ety);
+                                        tmp
                                     } else {
                                         let t = self.fresh_tmp();
                                         let elt = ety.llvm_name(self.opts.target);
                                         writeln!(self.body_ir, "  {t} = load {elt}, ptr {gep}").unwrap();
                                         Val { reg: t, ty: ety.clone() }
                                     };
-                                    let slot = self.alloc_and_init_slot(&ev);
-                                    if fresh {
-                                        self.register_owned_local(n, &slot, fctx);
+                                    extracted.push((n.clone(), ev));
+                                }
+                            }
+                            for (n, ev) in extracted {
+                                self.assign_val_to_ident(&n, ev, fresh, fctx);
+                            }
+                        }
+                    }
+                    AssignTarget::Multi(targets) => {
+                        if fresh && self.is_droppable(&rhs.ty) {
+                            self.mark_expr_escaped(value, fctx);
+                        }
+                        if let CgTy::Tuple(elems) = rhs.ty.clone() {
+                            let lt = rhs.ty.llvm_name(self.opts.target);
+                            let mut extracted: Vec<(&Expr, Val)> = Vec::new();
+                            for (i, texpr) in targets.iter().enumerate() {
+                                if let Some(ety) = elems.get(i) {
+                                    let gep = self.fresh_tmp();
+                                    writeln!(
+                                        self.body_ir,
+                                        "  {gep} = getelementptr inbounds {lt}, ptr {}, i32 0, i32 {i}",
+                                        rhs.reg
+                                    )
+                                    .unwrap();
+                                    if matches!(&texpr.kind, ExprKind::Ident(n) if n == "_") {
+                                        if fresh && self.is_droppable(ety) {
+                                            self.emit_drop_call(&gep, ety);
+                                        }
+                                        continue;
                                     }
-                                    fctx.locals.insert(n.clone(), slot);
+                                    let ev = if ety.is_aggregate() {
+                                        let tmp = self.alloc_agg(ety);
+                                        self.emit_memcpy(&tmp.reg, &gep, ety);
+                                        tmp
+                                    } else {
+                                        let t = self.fresh_tmp();
+                                        let elt = ety.llvm_name(self.opts.target);
+                                        writeln!(self.body_ir, "  {t} = load {elt}, ptr {gep}").unwrap();
+                                        Val { reg: t, ty: ety.clone() }
+                                    };
+                                    extracted.push((texpr, ev));
+                                }
+                            }
+                            for (texpr, ev) in extracted {
+                                if let ExprKind::Ident(n) = &texpr.kind {
+                                    self.assign_val_to_ident(n, ev, fresh, fctx);
+                                } else if let Some((lptr, lty)) = self.emit_lvalue_ptr(texpr, fctx) {
+                                    let c = self.coerce_val(ev, &lty);
+                                    self.store_into_ptr(&lptr, &c);
+                                }
+                            }
+                        }
+                    }
+                    AssignTarget::StructFields(fields) => {
+                        let is_borrowed_lvalue = matches!(
+                            value.kind,
+                            ExprKind::Ident(_)
+                                | ExprKind::FieldRef(_)
+                                | ExprKind::FieldAccess { .. }
+                                | ExprKind::Index { .. }
+                        );
+                        if !is_borrowed_lvalue && fresh && self.is_droppable(&rhs.ty) {
+                            self.mark_expr_escaped(value, fctx);
+                        }
+                        if let CgTy::Struct(sname) = rhs.ty.clone() {
+                            if let Some(layout) = self.structs.get(&sname).cloned() {
+                                for (fname, local_name) in fields {
+                                    if local_name == "_" {
+                                        continue;
+                                    }
+                                    if let Some((idx, (_, fty))) = layout
+                                        .fields
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, (n, _))| n == fname)
+                                    {
+                                        let gep = self.fresh_tmp();
+                                        writeln!(
+                                            self.body_ir,
+                                            "  {gep} = getelementptr inbounds %struct.{sname}, ptr {}, i32 0, i32 {idx}",
+                                            rhs.reg
+                                        )
+                                        .unwrap();
+                                        let (fval, owns_field) =
+                                            if matches!(fty, CgTy::DmString) && is_borrowed_lvalue {
+                                                let cloned = self.alloc_agg(&CgTy::DmString);
+                                                writeln!(
+                                                    self.body_ir,
+                                                    "  call void @dm_rt_string_clone(ptr {}, ptr {gep})",
+                                                    cloned.reg
+                                                )
+                                                .unwrap();
+                                                (cloned, true)
+                                            } else {
+                                                let v = self.load_slot(&LocalSlot {
+                                                    ptr: gep,
+                                                    ty: fty.clone(),
+                                                });
+                                                (v, !is_borrowed_lvalue && fresh)
+                                            };
+                                        self.assign_val_to_ident(
+                                            local_name,
+                                            fval,
+                                            owns_field,
+                                            fctx,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3181,40 +3813,52 @@ declare void @llvm.assume(i1)"#
                             (ExprKind::Ident(name), AssignOp::Assign) => {
                                 if matches!(rhs.ty, CgTy::Void) {
                                     // Void expression assigned (e.g., `_ = try fn_returning_unit`) — nothing to store
-                                } else if let Some(existing) = fctx.locals.get(name).cloned() {
-                                    if fresh && self.is_droppable(&existing.ty) {
-                                        self.mark_expr_escaped(value, fctx);
-                                    }
-                                    let c = self.coerce_val(rhs, &existing.ty);
-                                    // Copy into temp if needed before dropping old value (handles `s = s + "a"`)
-                                    let existing_dv = self.find_drop_var(name, fctx);
-                                    if let Some(ref dv) = existing_dv {
-                                        if c.reg != dv.ptr {
-                                            self.emit_drop_var_if_live(dv);
-                                        }
-                                    }
-                                    self.store_into_ptr(&existing.ptr, &c);
-                                    if let Some(ref dv) = existing_dv {
-                                        if fresh {
-                                            writeln!(
-                                                self.body_ir,
-                                                "  store i1 true, ptr {}",
-                                                dv.flag_ptr
-                                            )
-                                            .unwrap();
-                                        }
-                                    } else if fresh {
-                                        self.register_owned_local_in_fn_scope(name, &existing, fctx);
-                                    }
                                 } else {
-                                    if fresh && self.is_droppable(&rhs.ty) {
-                                        self.mark_expr_escaped(value, fctx);
+                                    // If `name` was narrowed from Option[T] to T and RHS is Option[T] (e.g. `x = None`),
+                                    // restore the original Option slot so the full `{ i8, T }` is overwritten!
+                                    if matches!(rhs.ty, CgTy::Option(_)) {
+                                        if let Some(orig) = fctx.narrowed_option_origins.remove(name)
+                                        {
+                                            fctx.locals.insert(name.clone(), orig);
+                                        }
                                     }
-                                    let slot = self.alloc_and_init_slot(&rhs);
-                                    if fresh {
-                                        self.register_owned_local(name, &slot, fctx);
+                                    if let Some(existing) = fctx.locals.get(name).cloned() {
+                                        if fresh && self.is_droppable(&existing.ty) {
+                                            self.mark_expr_escaped(value, fctx);
+                                        }
+                                        let c = self.coerce_val(rhs, &existing.ty);
+                                        // Copy into temp if needed before dropping old value (handles `s = s + "a"`)
+                                        let existing_dv = self.find_drop_var(name, fctx);
+                                        if let Some(ref dv) = existing_dv {
+                                            if c.reg != dv.ptr {
+                                                self.emit_drop_var_if_live(dv);
+                                            }
+                                        }
+                                        self.store_into_ptr(&existing.ptr, &c);
+                                        if let Some(ref dv) = existing_dv {
+                                            if fresh {
+                                                writeln!(
+                                                    self.body_ir,
+                                                    "  store i1 true, ptr {}",
+                                                    dv.flag_ptr
+                                                )
+                                                .unwrap();
+                                            }
+                                        } else if fresh {
+                                            self.register_owned_local_in_fn_scope(
+                                                name, &existing, fctx,
+                                            );
+                                        }
+                                    } else {
+                                        if fresh && self.is_droppable(&rhs.ty) {
+                                            self.mark_expr_escaped(value, fctx);
+                                        }
+                                        let slot = self.alloc_and_init_slot(&rhs);
+                                        if fresh {
+                                            self.register_owned_local(name, &slot, fctx);
+                                        }
+                                        fctx.locals.insert(name.clone(), slot);
                                     }
-                                    fctx.locals.insert(name.clone(), slot);
                                 }
                             }
                             _ => {
@@ -3234,25 +3878,47 @@ declare void @llvm.assume(i1)"#
                                             AssignOp::SubAssign => BinOp::Sub,
                                             AssignOp::MulAssign => BinOp::Mul,
                                             AssignOp::DivAssign => BinOp::Div,
-                                            AssignOp::CoalesceAssign => {
-                                                // TODO(swarm-sugar): implement `??=` codegen
-                                                BinOp::Coalesce
-                                            }
+                                            AssignOp::CoalesceAssign => BinOp::Coalesce,
                                             AssignOp::Assign => unreachable!(),
                                         };
                                         self.emit_binop(bin, cur, rhs)
                                     };
                                     let c = self.coerce_val(new_val, &lty);
                                     self.store_into_ptr(&lptr, &c);
+                                } else if *op == AssignOp::Assign {
+                                    // Map index assignment `m[k] = v` -> `m.set!(k, v)`
+                                    if let ExprKind::Index { base, index } = &lhs.kind {
+                                        let bval = if let Some((p, t)) = self.emit_lvalue_ptr(base, fctx) {
+                                            Val { reg: p, ty: t }
+                                        } else {
+                                            self.emit_expr(base, fctx)
+                                        };
+                                        if let CgTy::Struct(sname) = &bval.ty {
+                                            if let Some(meta) = self
+                                                .method_metas
+                                                .get(&(sname.clone(), "set!".to_string()))
+                                                .cloned()
+                                                .or_else(|| self.ensure_generic_method(sname, "set!"))
+                                            {
+                                                let kv = self.emit_expr(index, fctx);
+                                                if self.is_droppable(&kv.ty) {
+                                                    self.mark_expr_escaped(index, fctx);
+                                                }
+                                                if self.is_droppable(&rhs.ty) {
+                                                    self.mark_expr_escaped(value, fctx);
+                                                }
+                                                let _ = self.emit_direct_call_with_vals(
+                                                    &meta,
+                                                    Some(&bval.reg),
+                                                    vec![kv, rhs],
+                                                    fctx,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                    AssignTarget::Multi(_targets) => {
-                        // TODO(swarm-sugar): implement parallel multi-assign / swap codegen
-                    }
-                    AssignTarget::StructFields(_fields) => {
-                        // TODO(swarm-sugar): implement struct field destructuring codegen
                     }
                 }
             }
@@ -3268,6 +3934,8 @@ declare void @llvm.assume(i1)"#
                         fctx.expected_ty = prev;
                         cg.emit_return_val(v, fctx);
                     });
+                    // Control-flow Option[T] narrowing after early-return nil guard!
+                    self.apply_post_exit_guard_narrowing(g, fctx);
                 } else {
                     let prev = fctx.expected_ty.replace(fctx.ret_ty.clone());
                     let v = value.as_ref().map(|e| {
@@ -3280,13 +3948,14 @@ declare void @llvm.assume(i1)"#
                 }
             }
             StmtKind::Break { guard } => {
-                if let Some((break_lbl, _, drop_depth)) = fctx.loop_stack.last().cloned() {
+                if let Some((break_lbl, drop_depth, _, _)) = fctx.loop_stack.last().cloned() {
                     if let Some(g) = guard {
                         self.emit_guarded(g, fctx, |cg, fctx| {
                             cg.emit_drop_scopes_from(fctx, drop_depth);
                             writeln!(cg.body_ir, "  br label %{break_lbl}").unwrap();
                             fctx.terminated = true;
                         });
+                        self.apply_post_exit_guard_narrowing(g, fctx);
                     } else {
                         self.emit_drop_scopes_from(fctx, drop_depth);
                         writeln!(self.body_ir, "  br label %{break_lbl}").unwrap();
@@ -3295,13 +3964,14 @@ declare void @llvm.assume(i1)"#
                 }
             }
             StmtKind::Next { guard } => {
-                if let Some((_, cont_lbl, drop_depth)) = fctx.loop_stack.last().cloned() {
+                if let Some((_, _, cont_lbl, drop_depth)) = fctx.loop_stack.last().cloned() {
                     if let Some(g) = guard {
                         self.emit_guarded(g, fctx, |cg, fctx| {
                             cg.emit_drop_scopes_from(fctx, drop_depth);
                             writeln!(cg.body_ir, "  br label %{cont_lbl}").unwrap();
                             fctx.terminated = true;
                         });
+                        self.apply_post_exit_guard_narrowing(g, fctx);
                     } else {
                         self.emit_drop_scopes_from(fctx, drop_depth);
                         writeln!(self.body_ir, "  br label %{cont_lbl}").unwrap();
@@ -3323,12 +3993,666 @@ declare void @llvm.assume(i1)"#
             StmtKind::Defer(body) => {
                 fctx.defers.push(body.clone());
             }
-            StmtKind::For { .. } => {
-                // TODO(swarm-sugar): implement `for pat in iter ... end` codegen
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                self.emit_for_loop(pattern, iter, body, fctx);
             }
             StmtKind::Proof(_) => {
                 // Ghost proof code: erased completely at runtime (0 overhead!)
             }
+        }
+    }
+
+    fn assign_val_to_ident(
+        &mut self,
+        name: &str,
+        ev: Val,
+        fresh: bool,
+        fctx: &mut FnEmitCtx,
+    ) {
+        if matches!(ev.ty, CgTy::Option(_)) {
+            if let Some(orig) = fctx.narrowed_option_origins.remove(name) {
+                fctx.locals.insert(name.to_string(), orig);
+            }
+        }
+        if let Some(existing) = fctx.locals.get(name).cloned() {
+            let c = self.coerce_val(ev, &existing.ty);
+            let existing_dv = self.find_drop_var(name, fctx);
+            if let Some(ref dv) = existing_dv {
+                if c.reg != dv.ptr {
+                    self.emit_drop_var_if_live(dv);
+                }
+            }
+            self.store_into_ptr(&existing.ptr, &c);
+            if let Some(ref dv) = existing_dv {
+                if fresh {
+                    writeln!(self.body_ir, "  store i1 true, ptr {}", dv.flag_ptr).unwrap();
+                }
+            } else if fresh {
+                self.register_owned_local_in_fn_scope(name, &existing, fctx);
+            }
+        } else {
+            let slot = self.alloc_and_init_slot(&ev);
+            if fresh {
+                self.register_owned_local(name, &slot, fctx);
+            }
+            fctx.locals.insert(name.to_string(), slot);
+        }
+    }
+
+    fn is_nil_or_none_expr(expr: &Expr) -> bool {
+        matches!(&expr.kind, ExprKind::Nil)
+            || matches!(&expr.kind, ExprKind::Ident(n) if n == "None")
+    }
+
+    /// Recognizes Option nil-guard expressions:
+    /// Returns `Some((var_name, true))` if true implies `var` is Some (`x != nil`, `x.some?`, `!x.none?`),
+    /// or `Some((var_name, false))` if true implies `var` is None (`x == nil`, `x.none?`, `!x.some?`).
+    fn detect_option_nil_guard(expr: &Expr) -> Option<(String, bool)> {
+        match &expr.kind {
+            ExprKind::Binary {
+                op: op @ (BinOp::Eq | BinOp::Ne),
+                left,
+                right,
+            } => {
+                let is_ne = *op == BinOp::Ne;
+                if Self::is_nil_or_none_expr(right) {
+                    if let ExprKind::Ident(name) = &left.kind {
+                        return Some((name.clone(), is_ne));
+                    }
+                } else if Self::is_nil_or_none_expr(left) {
+                    if let ExprKind::Ident(name) = &right.kind {
+                        return Some((name.clone(), is_ne));
+                    }
+                }
+                None
+            }
+            ExprKind::FieldAccess { base, field, safe_nav: false } => {
+                if let ExprKind::Ident(name) = &base.kind {
+                    match field.as_str() {
+                        "some?" | "is_some?" => return Some((name.clone(), true)),
+                        "none?" | "is_none?" => return Some((name.clone(), false)),
+                        _ => {}
+                    }
+                }
+                None
+            }
+            ExprKind::Call { callee, args, block: None, .. } if args.is_empty() => {
+                Self::detect_option_nil_guard(callee)
+            }
+            ExprKind::Unary { op: UnaryOp::Not, expr: inner } => {
+                let (name, is_some) = Self::detect_option_nil_guard(inner)?;
+                Some((name, !is_some))
+            }
+            _ => None,
+        }
+    }
+
+    fn narrow_option_local(
+        &mut self,
+        var_name: &str,
+        fctx: &mut FnEmitCtx,
+    ) -> Option<LocalSlot> {
+        let slot = fctx.locals.get(var_name)?.clone();
+        if let CgTy::Option(inner) = &slot.ty {
+            if matches!(inner.as_ref(), CgTy::Void) {
+                return None;
+            }
+            let opt_ll = slot.ty.llvm_name(self.opts.target);
+            let gep = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {gep} = getelementptr inbounds {opt_ll}, ptr {}, i32 0, i32 1",
+                slot.ptr
+            )
+            .unwrap();
+            fctx.narrowed_option_origins
+                .entry(var_name.to_string())
+                .or_insert_with(|| slot.clone());
+            fctx.locals.insert(
+                var_name.to_string(),
+                LocalSlot {
+                    ptr: gep,
+                    ty: (**inner).clone(),
+                },
+            );
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    fn apply_post_exit_guard_narrowing(&mut self, guard: &PostfixGuard, fctx: &mut FnEmitCtx) {
+        match guard {
+            PostfixGuard::If(cond) => {
+                if let Some((var_name, false)) = Self::detect_option_nil_guard(cond) {
+                    let _ = self.narrow_option_local(&var_name, fctx);
+                }
+            }
+            PostfixGuard::Unless(cond) => {
+                if let Some((var_name, true)) = Self::detect_option_nil_guard(cond) {
+                    let _ = self.narrow_option_local(&var_name, fctx);
+                }
+            }
+        }
+    }
+
+    fn try_emit_narrowed_option_method(
+        &mut self,
+        base: &Expr,
+        field: &str,
+        fctx: &FnEmitCtx,
+    ) -> Option<Val> {
+        let ExprKind::Ident(name) = &base.kind else {
+            return None;
+        };
+        if !fctx.narrowed_option_origins.contains_key(name) {
+            return None;
+        }
+        match field {
+            "unwrap" | "unwrap_or" => {
+                let slot = fctx.locals.get(name)?;
+                Some(self.load_slot(slot))
+            }
+            "some?" | "is_some?" => Some(Val {
+                reg: "true".to_string(),
+                ty: CgTy::I1,
+            }),
+            "none?" | "is_none?" => Some(Val {
+                reg: "false".to_string(),
+                ty: CgTy::I1,
+            }),
+            _ => None,
+        }
+    }
+
+    fn emit_lvalue_ptr_for_option_assign(
+        &mut self,
+        expr: &Expr,
+        fctx: &mut FnEmitCtx,
+    ) -> Option<(String, CgTy)> {
+        if let ExprKind::Ident(name) = &expr.kind {
+            if let Some(orig) = fctx.narrowed_option_origins.get(name) {
+                return Some((orig.ptr.clone(), orig.ty.clone()));
+            }
+        }
+        self.emit_lvalue_ptr(expr, fctx)
+    }
+
+    fn emit_for_loop(
+        &mut self,
+        pattern: &Pattern,
+        iter: &Expr,
+        body: &[Stmt],
+        fctx: &mut FnEmitCtx,
+    ) {
+        // Fast path 1: Range literal `for i in a..b` / `a..=b` / `a...b`
+        if let ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } = &iter.kind
+        {
+            let start_val = start
+                .as_ref()
+                .map(|e| self.emit_expr(e, fctx))
+                .unwrap_or(Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::I64,
+                });
+            let end_val = if let Some(ee) = end {
+                let ev = self.emit_expr(ee, fctx);
+                self.coerce_val(ev, &start_val.ty)
+            } else {
+                Val {
+                    reg: i64::MAX.to_string(),
+                    ty: start_val.ty.clone(),
+                }
+            };
+            let idx_slot = self.alloc_and_init_slot(&start_val);
+            let idx_ll = start_val.ty.llvm_name(self.opts.target);
+            let cmp_op = if start_val.ty.is_unsigned() {
+                if *inclusive { "icmp ule" } else { "icmp ult" }
+            } else if *inclusive {
+                "icmp sle"
+            } else {
+                "icmp slt"
+            };
+
+            let cond_l = self.fresh_lbl("for_c");
+            let body_l = self.fresh_lbl("for_b");
+            let step_l = self.fresh_lbl("for_s");
+            let end_l = self.fresh_lbl("for_e");
+
+            writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+            writeln!(self.body_ir, "{cond_l}:").unwrap();
+            let cur = self.load_slot(&idx_slot);
+            let cmp = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {cmp} = {cmp_op} {idx_ll} {}, {}",
+                cur.reg, end_val.reg
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+            )
+            .unwrap();
+
+            writeln!(self.body_ir, "{body_l}:").unwrap();
+            let mut saved_binds = Vec::new();
+            self.bind_runtime_pattern(pattern, cur, fctx, &mut saved_binds);
+            let drop_depth = fctx.drop_scopes.len();
+            fctx.drop_scopes.push(Vec::new());
+            fctx.loop_stack
+                .push((end_l.clone(), drop_depth, step_l.clone(), drop_depth));
+            for s in body {
+                self.emit_stmt(s, fctx);
+            }
+            fctx.loop_stack.pop();
+            let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
+            Self::restore_pattern_bindings(fctx, saved_binds);
+            if !fctx.terminated {
+                self.emit_drop_scope_vars(&iter_drops);
+                writeln!(self.body_ir, "  br label %{step_l}").unwrap();
+            }
+            fctx.terminated = false;
+
+            writeln!(self.body_ir, "{step_l}:").unwrap();
+            let cur2 = self.load_slot(&idx_slot);
+            let nxt = self.fresh_tmp();
+            writeln!(self.body_ir, "  {nxt} = add {idx_ll} {}, 1", cur2.reg).unwrap();
+            writeln!(self.body_ir, "  store {idx_ll} {nxt}, ptr {}", idx_slot.ptr).unwrap();
+            writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+            writeln!(self.body_ir, "{end_l}:").unwrap();
+            return;
+        }
+
+        // Evaluate iter (prefer lvalue ptr so we don't copy aggregates or lose mutability for iterators!)
+        let is_lvalue_iter = matches!(
+            iter.kind,
+            ExprKind::Ident(_)
+                | ExprKind::FieldRef(_)
+                | ExprKind::FieldAccess { .. }
+                | ExprKind::Index { .. }
+        );
+        let (iter_val, drop_temp_iter) = if let Some((ptr, ty)) = self.emit_lvalue_ptr(iter, fctx) {
+            let v = if ty.is_aggregate() {
+                Val { reg: ptr, ty }
+            } else {
+                self.load_slot(&LocalSlot { ptr, ty })
+            };
+            (v, false)
+        } else {
+            let v = self.emit_expr(iter, fctx);
+            let should_drop = !is_lvalue_iter && self.is_droppable(&v.ty);
+            (v, should_drop)
+        };
+
+        match iter_val.ty.clone() {
+            // Fast path 2: Array[T]
+            CgTy::DmArray(elem_ty) => {
+                let sz = self.opts.target.size_ty();
+                let (data_ptr, len) = self.hoist_array_data_and_len(&iter_val.reg);
+                let len64 = self.from_size_val(len);
+                let idx = self.alloc_and_init_slot(&Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::I64,
+                });
+                let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
+                let direct_gep = Self::can_direct_gep_array_elem(&elem_ty);
+
+                let cond_l = self.fresh_lbl("for_arr_c");
+                let body_l = self.fresh_lbl("for_arr_b");
+                let step_l = self.fresh_lbl("for_arr_s");
+                let end_l = self.fresh_lbl("for_arr_e");
+
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                writeln!(self.body_ir, "{cond_l}:").unwrap();
+                let i = self.load_slot(&idx);
+                let cmp = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {cmp} = icmp slt i64 {}, {}",
+                    i.reg, len64.reg
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+                )
+                .unwrap();
+
+                writeln!(self.body_ir, "{body_l}:").unwrap();
+                let isz = self.coerce_size(i);
+                let eptr = self.fresh_tmp();
+                if direct_gep {
+                    writeln!(
+                        self.body_ir,
+                        "  {eptr} = getelementptr inbounds {elem_slot_ll}, ptr {data_ptr}, {sz} {}",
+                        isz.reg
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.body_ir,
+                        "  {eptr} = call ptr @dm_array_get_ptr(ptr {}, {sz} {})",
+                        iter_val.reg, isz.reg
+                    )
+                    .unwrap();
+                }
+                let eval = self.load_slot(&LocalSlot {
+                    ptr: eptr,
+                    ty: *elem_ty,
+                });
+                let mut saved_binds = Vec::new();
+                self.bind_runtime_pattern(pattern, eval, fctx, &mut saved_binds);
+                let drop_depth = fctx.drop_scopes.len();
+                fctx.drop_scopes.push(Vec::new());
+                fctx.loop_stack
+                    .push((end_l.clone(), drop_depth, step_l.clone(), drop_depth));
+                for s in body {
+                    self.emit_stmt(s, fctx);
+                }
+                fctx.loop_stack.pop();
+                let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
+                Self::restore_pattern_bindings(fctx, saved_binds);
+                if !fctx.terminated {
+                    self.emit_drop_scope_vars(&iter_drops);
+                    writeln!(self.body_ir, "  br label %{step_l}").unwrap();
+                }
+                fctx.terminated = false;
+
+                writeln!(self.body_ir, "{step_l}:").unwrap();
+                let i2 = self.load_slot(&idx);
+                let ni = self.fresh_tmp();
+                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i2.reg).unwrap();
+                writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+                writeln!(self.body_ir, "{end_l}:").unwrap();
+            }
+            // Fast path 3: FixedArray[T, N]
+            CgTy::FixedArray(elem_ty, n) => {
+                let idx = self.alloc_and_init_slot(&Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::I64,
+                });
+                let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
+
+                let cond_l = self.fresh_lbl("for_fa_c");
+                let body_l = self.fresh_lbl("for_fa_b");
+                let step_l = self.fresh_lbl("for_fa_s");
+                let end_l = self.fresh_lbl("for_fa_e");
+
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                writeln!(self.body_ir, "{cond_l}:").unwrap();
+                let i = self.load_slot(&idx);
+                let cmp = self.fresh_tmp();
+                writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {n}", i.reg).unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+                )
+                .unwrap();
+
+                writeln!(self.body_ir, "{body_l}:").unwrap();
+                let eptr = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {eptr} = getelementptr inbounds [{n} x {elem_slot_ll}], ptr {}, i64 0, i64 {}",
+                    iter_val.reg, i.reg
+                )
+                .unwrap();
+                let eval = self.load_slot(&LocalSlot {
+                    ptr: eptr,
+                    ty: *elem_ty,
+                });
+                let mut saved_binds = Vec::new();
+                self.bind_runtime_pattern(pattern, eval, fctx, &mut saved_binds);
+                let drop_depth = fctx.drop_scopes.len();
+                fctx.drop_scopes.push(Vec::new());
+                fctx.loop_stack
+                    .push((end_l.clone(), drop_depth, step_l.clone(), drop_depth));
+                for s in body {
+                    self.emit_stmt(s, fctx);
+                }
+                fctx.loop_stack.pop();
+                let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
+                Self::restore_pattern_bindings(fctx, saved_binds);
+                if !fctx.terminated {
+                    self.emit_drop_scope_vars(&iter_drops);
+                    writeln!(self.body_ir, "  br label %{step_l}").unwrap();
+                }
+                fctx.terminated = false;
+
+                writeln!(self.body_ir, "{step_l}:").unwrap();
+                let i2 = self.load_slot(&idx);
+                let ni = self.fresh_tmp();
+                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i2.reg).unwrap();
+                writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+                writeln!(self.body_ir, "{end_l}:").unwrap();
+            }
+            // Fast path 4: Str / String / Bytes -> byte loop yielding UInt8
+            CgTy::DmStr | CgTy::DmString | CgTy::DmBytes => {
+                let sv = self.string_to_str(&iter_val);
+                let sz = self.opts.target.size_ty();
+                let len = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {len} = call {sz} @dm_rt_str_len(ptr {})",
+                    sv.reg
+                )
+                .unwrap();
+                let len64 = self.from_size_val(len);
+                let idx = self.alloc_and_init_slot(&Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::I64,
+                });
+
+                let cond_l = self.fresh_lbl("for_str_c");
+                let body_l = self.fresh_lbl("for_str_b");
+                let step_l = self.fresh_lbl("for_str_s");
+                let end_l = self.fresh_lbl("for_str_e");
+
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                writeln!(self.body_ir, "{cond_l}:").unwrap();
+                let i = self.load_slot(&idx);
+                let cmp = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {cmp} = icmp slt i64 {}, {}",
+                    i.reg, len64.reg
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+                )
+                .unwrap();
+
+                writeln!(self.body_ir, "{body_l}:").unwrap();
+                let isz = self.coerce_size(i);
+                let b = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {b} = call i8 @dm_rt_str_byte_at(ptr {}, {sz} {})",
+                    sv.reg, isz.reg
+                )
+                .unwrap();
+                let bval = Val {
+                    reg: b,
+                    ty: CgTy::U8,
+                };
+                let mut saved_binds = Vec::new();
+                self.bind_runtime_pattern(pattern, bval, fctx, &mut saved_binds);
+                let drop_depth = fctx.drop_scopes.len();
+                fctx.drop_scopes.push(Vec::new());
+                fctx.loop_stack
+                    .push((end_l.clone(), drop_depth, step_l.clone(), drop_depth));
+                for s in body {
+                    self.emit_stmt(s, fctx);
+                }
+                fctx.loop_stack.pop();
+                let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
+                Self::restore_pattern_bindings(fctx, saved_binds);
+                if !fctx.terminated {
+                    self.emit_drop_scope_vars(&iter_drops);
+                    writeln!(self.body_ir, "  br label %{step_l}").unwrap();
+                }
+                fctx.terminated = false;
+
+                writeln!(self.body_ir, "{step_l}:").unwrap();
+                let i2 = self.load_slot(&idx);
+                let ni = self.fresh_tmp();
+                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i2.reg).unwrap();
+                writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+                writeln!(self.body_ir, "{end_l}:").unwrap();
+            }
+            // Fast path 5: Struct implementing `next!`, `.iter` -> `next!`, or `each` (Enumerable!)
+            CgTy::Struct(sname) => {
+                // 5a: Direct `next! -> Option[T]`
+                if let Some(next_meta) = self
+                    .method_metas
+                    .get(&(sname.clone(), "next!".to_string()))
+                    .cloned()
+                    .or_else(|| self.ensure_generic_method(&sname, "next!"))
+                {
+                    if let CgTy::Option(inner_ty) = next_meta.ret.clone() {
+                        self.emit_for_next_loop(&iter_val.reg, &next_meta, &inner_ty, pattern, body, fctx);
+                    }
+                } else if let Some((emod, edecl, esubst)) = self.find_block_method(&sname, "each") {
+                    // 5b: `Enumerable#each` via zero-GC inline yield expansion!
+                    let synth_blk = Self::pattern_and_body_to_block(pattern, body);
+                    let _ = self.emit_inline_yield_call(
+                        &edecl,
+                        Some((iter_val.reg.clone(), CgTy::Struct(sname))),
+                        &[],
+                        &[],
+                        Some(&synth_blk),
+                        &esubst,
+                        &emod,
+                        fctx,
+                    );
+                } else if let Some(iter_meta) = self
+                    .method_metas
+                    .get(&(sname.clone(), "iter".to_string()))
+                    .cloned()
+                    .or_else(|| self.ensure_generic_method(&sname, "iter"))
+                {
+                    // 5c: `.iter` returning an Iterator struct with `next! -> Option[T]`
+                    let it_val = self.emit_direct_call_with_vals(
+                        &iter_meta,
+                        Some(&iter_val.reg),
+                        Vec::new(),
+                        fctx,
+                    );
+                    if let CgTy::Struct(it_sname) = it_val.ty.clone() {
+                        if let Some(next_meta) = self
+                            .method_metas
+                            .get(&(it_sname.clone(), "next!".to_string()))
+                            .cloned()
+                            .or_else(|| self.ensure_generic_method(&it_sname, "next!"))
+                        {
+                            if let CgTy::Option(inner_ty) = next_meta.ret.clone() {
+                                self.emit_for_next_loop(
+                                    &it_val.reg,
+                                    &next_meta,
+                                    &inner_ty,
+                                    pattern,
+                                    body,
+                                    fctx,
+                                );
+                            }
+                        }
+                        if self.is_droppable(&it_val.ty) {
+                            self.emit_drop_call(&it_val.reg, &it_val.ty);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if drop_temp_iter {
+            self.emit_drop_call(&iter_val.reg, &iter_val.ty);
+        }
+    }
+
+    fn emit_for_next_loop(
+        &mut self,
+        iter_ptr: &str,
+        next_meta: &FnMeta,
+        elem_ty: &CgTy,
+        pattern: &Pattern,
+        body: &[Stmt],
+        fctx: &mut FnEmitCtx,
+    ) {
+        let cond_l = self.fresh_lbl("for_it_c");
+        let body_l = self.fresh_lbl("for_it_b");
+        let end_l = self.fresh_lbl("for_it_e");
+
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        writeln!(self.body_ir, "{cond_l}:").unwrap();
+        let opt_val = self.emit_direct_call_with_vals(next_meta, Some(iter_ptr), Vec::new(), fctx);
+        let opt_ll = opt_val.ty.llvm_name(self.opts.target);
+        let tag = self.load_tag_i8(&opt_ll, &opt_val.reg);
+        let has_val = self.fresh_tmp();
+        writeln!(self.body_ir, "  {has_val} = icmp ne i8 {tag}, 0").unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {has_val}, label %{body_l}, label %{end_l}"
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{body_l}:").unwrap();
+        let eval = self.load_agg_field(&opt_ll, &opt_val.reg, 1, elem_ty);
+        let mut saved_binds = Vec::new();
+        self.bind_runtime_pattern(pattern, eval, fctx, &mut saved_binds);
+        let drop_depth = fctx.drop_scopes.len();
+        fctx.drop_scopes.push(Vec::new());
+        fctx.loop_stack
+            .push((end_l.clone(), drop_depth, cond_l.clone(), drop_depth));
+        for s in body {
+            self.emit_stmt(s, fctx);
+        }
+        fctx.loop_stack.pop();
+        let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
+        Self::restore_pattern_bindings(fctx, saved_binds);
+        if !fctx.terminated {
+            self.emit_drop_scope_vars(&iter_drops);
+            writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        }
+        fctx.terminated = false;
+        writeln!(self.body_ir, "{end_l}:").unwrap();
+    }
+
+    fn pattern_and_body_to_block(pattern: &Pattern, body: &[Stmt]) -> Block {
+        let params = match pattern {
+            Pattern::Ident(n) => vec![n.clone()],
+            Pattern::Wildcard => vec!["_".to_string()],
+            Pattern::Tuple(pats) => pats
+                .iter()
+                .map(|p| match p {
+                    Pattern::Ident(n) => n.clone(),
+                    _ => "_".to_string(),
+                })
+                .collect(),
+            _ => vec!["_".to_string()],
+        };
+        Block {
+            params,
+            body: body.to_vec(),
+            span: Span::default(),
         }
     }
 
@@ -3361,7 +4685,7 @@ declare void @llvm.assume(i1)"#
         let drop_depth = fctx.drop_scopes.len();
         fctx.drop_scopes.push(Vec::new());
         fctx.loop_stack
-            .push((end_lbl.clone(), cond_lbl.clone(), drop_depth));
+            .push((end_lbl.clone(), drop_depth, cond_lbl.clone(), drop_depth));
         for s in body {
             self.emit_stmt(s, fctx);
         }
@@ -3393,8 +4717,23 @@ declare void @llvm.assume(i1)"#
                             out.insert(n.clone());
                         }
                     }
+                    AssignTarget::Multi(targets) => {
+                        for t in targets {
+                            if let ExprKind::Ident(n) = &t.kind {
+                                out.insert(n.clone());
+                            }
+                        }
+                    }
+                    AssignTarget::StructFields(fields) => {
+                        for (_, local_name) in fields {
+                            out.insert(local_name.clone());
+                        }
+                    }
                     _ => {}
                 },
+                StmtKind::For { body, .. } => {
+                    Self::collect_body_assigned_idents(body, out);
+                }
                 _ => {}
             }
         }
@@ -3520,6 +4859,9 @@ declare void @llvm.assume(i1)"#
             drop_scopes: vec![Vec::new()],
             task_scopes: Vec::new(),
             loop_stack: Vec::new(),
+            yield_stack: Vec::new(),
+            inline_ret_stack: Vec::new(),
+            narrowed_option_origins: HashMap::new(),
             terminated: false,
             subst: fctx.subst.clone(),
             expected_ty: None,
@@ -3821,10 +5163,15 @@ declare void @llvm.assume(i1)"#
                     .iter()
                     .enumerate()
                     .find(|(_, (n, _))| n == field)?;
+                let self_ptr = fctx
+                    .locals
+                    .get("self")
+                    .map(|s| s.ptr.as_str())
+                    .unwrap_or("%self");
                 let gep = self.fresh_tmp();
                 writeln!(
                     self.body_ir,
-                    "  {gep} = getelementptr inbounds %struct.{owner}, ptr %self, i32 0, i32 {idx}"
+                    "  {gep} = getelementptr inbounds %struct.{owner}, ptr {self_ptr}, i32 0, i32 {idx}"
                 )
                 .unwrap();
                 Some((gep, fty.clone()))
@@ -3998,13 +5345,18 @@ declare void @llvm.assume(i1)"#
                 }
                 // 0-arg method on `self`
                 if let Some(owner) = fctx.owner.clone() {
+                    let self_ptr = fctx
+                        .locals
+                        .get("self")
+                        .map(|s| s.ptr.clone())
+                        .unwrap_or_else(|| "%self".to_string());
                     if let Some(meta) = self
                         .method_metas
                         .get(&(owner.clone(), name.clone()))
                         .cloned()
                         .or_else(|| self.ensure_generic_method(&owner, name))
                     {
-                        return self.emit_direct_call(&meta, Some("%self"), &[], fctx);
+                        return self.emit_direct_call(&meta, Some(&self_ptr), &[], fctx);
                     }
                 }
                 // 0-arg free function (module-local first, then global public)
@@ -4084,49 +5436,123 @@ declare void @llvm.assume(i1)"#
                 }
             }
             ExprKind::ArrayLit(elems) => {
-                let first_val = elems.first().map(|e| self.emit_expr(e, fctx));
-                let elem_ty = first_val.as_ref().map(|v| v.ty.clone()).unwrap_or(CgTy::I64);
-                let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
-                let arr = self.alloc_agg(&arr_ty);
-                let esz = elem_ty
-                    .byte_size(self.opts.target, &self.structs, &self.payload_enums)
-                    .max(1);
-                let sz = self.opts.target.size_ty();
-                writeln!(
-                    self.body_ir,
-                    "  call void @dm_rt_array_with_capacity(ptr {}, {sz} {esz}, {sz} {})",
-                    arr.reg,
-                    elems.len().max(4)
-                )
-                .unwrap();
-                let elem_droppable = self.is_droppable(&elem_ty);
-                if let Some(fv) = first_val {
-                    if elem_droppable {
-                        self.mark_expr_escaped(&elems[0], fctx);
-                    }
-                    let s = self.store_to_slot(&fv);
+                let has_spread = elems.iter().any(|e| matches!(e.kind, ExprKind::Spread(_)));
+                if !has_spread {
+                    let first_val = elems.first().map(|e| self.emit_expr(e, fctx));
+                    let elem_ty = first_val
+                        .as_ref()
+                        .map(|v| v.ty.clone())
+                        .or_else(|| match &fctx.expected_ty {
+                            Some(CgTy::DmArray(t)) => Some((**t).clone()),
+                            _ => None,
+                        })
+                        .unwrap_or(CgTy::I64);
+                    let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
+                    let arr = self.alloc_agg(&arr_ty);
+                    let esz = elem_ty
+                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        .max(1);
+                    let sz = self.opts.target.size_ty();
                     writeln!(
                         self.body_ir,
-                        "  call void @dm_array_push(ptr {}, ptr {})",
-                        arr.reg, s.ptr
+                        "  call void @dm_rt_array_with_capacity(ptr {}, {sz} {esz}, {sz} {})",
+                        arr.reg,
+                        elems.len().max(4)
                     )
                     .unwrap();
-                }
-                for e in elems.iter().skip(1) {
-                    let v = self.emit_expr(e, fctx);
-                    if elem_droppable {
-                        self.mark_expr_escaped(e, fctx);
+                    let elem_droppable = self.is_droppable(&elem_ty);
+                    if let Some(fv) = first_val {
+                        if elem_droppable {
+                            self.mark_expr_escaped(&elems[0], fctx);
+                        }
+                        let s = self.store_to_slot(&fv);
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_array_push(ptr {}, ptr {})",
+                            arr.reg, s.ptr
+                        )
+                        .unwrap();
                     }
-                    let cv = self.coerce_val(v, &elem_ty);
-                    let s = self.store_to_slot(&cv);
+                    for e in elems.iter().skip(1) {
+                        let v = self.emit_expr(e, fctx);
+                        if elem_droppable {
+                            self.mark_expr_escaped(e, fctx);
+                        }
+                        let cv = self.coerce_val(v, &elem_ty);
+                        let s = self.store_to_slot(&cv);
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_array_push(ptr {}, ptr {})",
+                            arr.reg, s.ptr
+                        )
+                        .unwrap();
+                    }
+                    arr
+                } else {
+                    // Array literal containing `...spread` elements
+                    let mut pre_eval: Vec<(bool, Val)> = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        match &e.kind {
+                            ExprKind::Spread(inner) => {
+                                let sv = self.emit_expr(inner, fctx);
+                                pre_eval.push((true, sv));
+                            }
+                            _ => {
+                                let v = self.emit_expr(e, fctx);
+                                pre_eval.push((false, v));
+                            }
+                        }
+                    }
+                    let elem_ty = pre_eval
+                        .iter()
+                        .find_map(|(is_sp, v)| {
+                            if *is_sp {
+                                match &v.ty {
+                                    CgTy::DmArray(t) | CgTy::FixedArray(t, _) => Some((**t).clone()),
+                                    _ => None,
+                                }
+                            } else {
+                                Some(v.ty.clone())
+                            }
+                        })
+                        .or_else(|| match &fctx.expected_ty {
+                            Some(CgTy::DmArray(t)) => Some((**t).clone()),
+                            _ => None,
+                        })
+                        .unwrap_or(CgTy::I64);
+                    let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
+                    let arr = self.alloc_agg(&arr_ty);
+                    let esz = elem_ty
+                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        .max(1);
+                    let sz = self.opts.target.size_ty();
                     writeln!(
                         self.body_ir,
-                        "  call void @dm_array_push(ptr {}, ptr {})",
-                        arr.reg, s.ptr
+                        "  call void @dm_rt_array_with_capacity(ptr {}, {sz} {esz}, {sz} {})",
+                        arr.reg,
+                        elems.len().max(4)
                     )
                     .unwrap();
+                    let elem_droppable = self.is_droppable(&elem_ty);
+                    for (idx_e, (is_sp, v)) in pre_eval.into_iter().enumerate() {
+                        if is_sp {
+                            self.emit_push_spread_into_array(&arr.reg, &elem_ty, &v);
+                        } else {
+                            if elem_droppable {
+                                self.mark_expr_escaped(&elems[idx_e], fctx);
+                            }
+                            let cv = self.coerce_val(v, &elem_ty);
+                            let s = self.store_to_slot(&cv);
+                            writeln!(
+                                self.body_ir,
+                                "  call void @dm_array_push(ptr {}, ptr {})",
+                                arr.reg, s.ptr
+                            )
+                            .unwrap();
+                        }
+                    }
+                    arr
                 }
-                arr
             }
             ExprKind::Tuple(elems) => {
                 let vals: Vec<Val> = elems
@@ -4199,6 +5625,62 @@ declare void @llvm.assume(i1)"#
                 // Lazy null/none coalescing `opt ?? fallback`
                 if *op == BinOp::Coalesce {
                     return self.emit_coalesce(left, right, fctx);
+                }
+                // Membership operator `x in container` (Range / Tuple / Array / Str / Map / Set)
+                if *op == BinOp::In {
+                    return self.emit_in_op(left, right, fctx);
+                }
+                // Option nil comparison `x == nil`, `x != nil`, `x == None`, `x != None`
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if Self::is_nil_or_none_expr(right) {
+                        if let ExprKind::Ident(name) = &left.kind {
+                            if let Some(orig) = fctx.narrowed_option_origins.get(name).cloned() {
+                                let opt_ll = orig.ty.llvm_name(self.opts.target);
+                                let tag = self.load_tag_i8(&opt_ll, &orig.ptr);
+                                let t = self.fresh_tmp();
+                                let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
+                                writeln!(self.body_ir, "  {t} = icmp {pred} i8 {tag}, 0").unwrap();
+                                return Val { reg: t, ty: CgTy::I1 };
+                            }
+                        }
+                        let prev = fctx.expected_ty.take();
+                        let lv = self.emit_expr(left, fctx);
+                        fctx.expected_ty = prev;
+                        if matches!(lv.ty, CgTy::Option(_)) {
+                            let opt_ll = lv.ty.llvm_name(self.opts.target);
+                            let tag = self.load_tag_i8(&opt_ll, &lv.reg);
+                            let t = self.fresh_tmp();
+                            let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
+                            writeln!(self.body_ir, "  {t} = icmp {pred} i8 {tag}, 0").unwrap();
+                            return Val { reg: t, ty: CgTy::I1 };
+                        }
+                        let rv = self.emit_expr(right, fctx);
+                        return self.emit_binop(*op, lv, rv);
+                    } else if Self::is_nil_or_none_expr(left) {
+                        if let ExprKind::Ident(name) = &right.kind {
+                            if let Some(orig) = fctx.narrowed_option_origins.get(name).cloned() {
+                                let opt_ll = orig.ty.llvm_name(self.opts.target);
+                                let tag = self.load_tag_i8(&opt_ll, &orig.ptr);
+                                let t = self.fresh_tmp();
+                                let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
+                                writeln!(self.body_ir, "  {t} = icmp {pred} i8 {tag}, 0").unwrap();
+                                return Val { reg: t, ty: CgTy::I1 };
+                            }
+                        }
+                        let prev = fctx.expected_ty.take();
+                        let rv = self.emit_expr(right, fctx);
+                        fctx.expected_ty = prev;
+                        if matches!(rv.ty, CgTy::Option(_)) {
+                            let opt_ll = rv.ty.llvm_name(self.opts.target);
+                            let tag = self.load_tag_i8(&opt_ll, &rv.reg);
+                            let t = self.fresh_tmp();
+                            let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
+                            writeln!(self.body_ir, "  {t} = icmp {pred} i8 {tag}, 0").unwrap();
+                            return Val { reg: t, ty: CgTy::I1 };
+                        }
+                        let lv = self.emit_expr(left, fctx);
+                        return self.emit_binop(*op, lv, rv);
+                    }
                 }
                 // Short-circuiting logical `&&` and `||`
                 if matches!(op, BinOp::And | BinOp::Or) {
@@ -4325,6 +5807,10 @@ declare void @llvm.assume(i1)"#
                         return v;
                     }
                 }
+                // If `base` is an Option[T] narrowed to T, still allow explicit `.unwrap` / `.some?` / `.none?`!
+                if let Some(v) = self.try_emit_narrowed_option_method(base, field, fctx) {
+                    return v;
+                }
                 let bval = self.emit_expr(base, fctx);
                 self.emit_field_or_method(bval, field, &[], None, fctx)
             }
@@ -4392,6 +5878,22 @@ declare void @llvm.assume(i1)"#
                             ty: CgTy::U8,
                         }
                     }
+                    (CgTy::Struct(sname), _) => {
+                        if let Some(meta) = self
+                            .method_metas
+                            .get(&(sname.clone(), "get".to_string()))
+                            .cloned()
+                            .or_else(|| self.ensure_generic_method(sname, "get"))
+                        {
+                            let kv = self.emit_expr(index, fctx);
+                            self.emit_direct_call_with_vals(&meta, Some(&bval.reg), vec![kv], fctx)
+                        } else {
+                            Val {
+                                reg: "0".to_string(),
+                                ty: CgTy::I64,
+                            }
+                        }
+                    }
                     _ => Val {
                         reg: "0".to_string(),
                         ty: CgTy::I64,
@@ -4408,6 +5910,12 @@ declare void @llvm.assume(i1)"#
             ExprKind::OrControl { expr: inner, fallback } => {
                 self.emit_or_control(inner, fallback, fctx)
             }
+            ExprKind::StructUpdate { base, updates } => {
+                self.emit_struct_update(base, updates, fctx)
+            }
+            ExprKind::MapLit(entries) => self.emit_map_lit(entries, fctx),
+            ExprKind::Yield(yargs) => self.emit_yield(yargs, fctx),
+            ExprKind::Spread(inner) => self.emit_expr(inner, fctx),
             ExprKind::TrustedBlock { body, .. } => {
                 let mut last = Val {
                     reg: "0".to_string(),
@@ -4575,6 +6083,59 @@ declare void @llvm.assume(i1)"#
     }
 
     fn emit_binop(&mut self, op: BinOp, lv: Val, rv: Val) -> Val {
+        // Option == Option / Option != Option
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            if let (CgTy::Option(li), CgTy::Option(ri)) = (lv.ty.clone(), rv.ty.clone()) {
+                let l_ll = lv.ty.llvm_name(self.opts.target);
+                let r_ll = rv.ty.llvm_name(self.opts.target);
+                let ltag = self.load_tag_i8(&l_ll, &lv.reg);
+                let rtag = self.load_tag_i8(&r_ll, &rv.reg);
+                let tags_eq = self.fresh_tmp();
+                writeln!(self.body_ir, "  {tags_eq} = icmp eq i8 {ltag}, {rtag}").unwrap();
+                let res = self.alloc_and_init_slot(&Val {
+                    reg: "false".to_string(),
+                    ty: CgTy::I1,
+                });
+                let same_tag_lbl = self.fresh_lbl("opt_eq_tag");
+                let both_some_lbl = self.fresh_lbl("opt_eq_some");
+                let both_none_lbl = self.fresh_lbl("opt_eq_none");
+                let end_lbl = self.fresh_lbl("opt_eq_end");
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {tags_eq}, label %{same_tag_lbl}, label %{end_lbl}"
+                )
+                .unwrap();
+                writeln!(self.body_ir, "{same_tag_lbl}:").unwrap();
+                let is_some = self.fresh_tmp();
+                writeln!(self.body_ir, "  {is_some} = icmp ne i8 {ltag}, 0").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {is_some}, label %{both_some_lbl}, label %{both_none_lbl}"
+                )
+                .unwrap();
+                writeln!(self.body_ir, "{both_none_lbl}:").unwrap();
+                writeln!(self.body_ir, "  store i1 true, ptr {}", res.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{end_lbl}").unwrap();
+                writeln!(self.body_ir, "{both_some_lbl}:").unwrap();
+                if matches!(li.as_ref(), CgTy::Void) || matches!(ri.as_ref(), CgTy::Void) {
+                    writeln!(self.body_ir, "  store i1 true, ptr {}", res.ptr).unwrap();
+                } else {
+                    let lpay = self.load_agg_field(&l_ll, &lv.reg, 1, &li);
+                    let rpay = self.load_agg_field(&r_ll, &rv.reg, 1, &ri);
+                    let peq = self.emit_binop(BinOp::Eq, lpay, rpay);
+                    self.store_into_ptr(&res.ptr, &peq);
+                }
+                writeln!(self.body_ir, "  br label %{end_lbl}").unwrap();
+                writeln!(self.body_ir, "{end_lbl}:").unwrap();
+                let eq_v = self.load_slot(&res);
+                if op == BinOp::Ne {
+                    let ne = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {ne} = xor i1 {}, true", eq_v.reg).unwrap();
+                    return Val { reg: ne, ty: CgTy::I1 };
+                }
+                return eq_v;
+            }
+        }
         // String/Str/Bytes equality & concatenation
         if matches!(lv.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes)
             && matches!(rv.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes)
@@ -4706,6 +6267,1176 @@ declare void @llvm.assume(i1)"#
         };
         writeln!(self.body_ir, "  {t} = {instr} {lt} {}, {}", l.reg, r.reg).unwrap();
         Val { reg: t, ty: res_ty }
+    }
+
+    fn emit_push_spread_into_array(&mut self, dst_arr_ptr: &str, dst_elem_ty: &CgTy, src: &Val) {
+        let sz = self.opts.target.size_ty();
+        match src.ty.clone() {
+            CgTy::DmArray(src_elem) => {
+                let (data_ptr, len) = self.hoist_array_data_and_len(&src.reg);
+                let len64 = self.from_size_val(len);
+                let idx = self.alloc_and_init_slot(&Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::I64,
+                });
+                let elem_slot_ll = src_elem.llvm_slot_name(self.opts.target);
+                let direct_gep = Self::can_direct_gep_array_elem(&src_elem);
+
+                let cond_l = self.fresh_lbl("sp_c");
+                let body_l = self.fresh_lbl("sp_b");
+                let end_l = self.fresh_lbl("sp_e");
+
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                writeln!(self.body_ir, "{cond_l}:").unwrap();
+                let i = self.load_slot(&idx);
+                let cmp = self.fresh_tmp();
+                writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {}", i.reg, len64.reg).unwrap();
+                writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}").unwrap();
+
+                writeln!(self.body_ir, "{body_l}:").unwrap();
+                let isz = self.coerce_size(i.clone());
+                let eptr = self.fresh_tmp();
+                if direct_gep {
+                    writeln!(
+                        self.body_ir,
+                        "  {eptr} = getelementptr inbounds {elem_slot_ll}, ptr {data_ptr}, {sz} {}",
+                        isz.reg
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.body_ir,
+                        "  {eptr} = call ptr @dm_array_get_ptr(ptr {}, {sz} {})",
+                        src.reg, isz.reg
+                    )
+                    .unwrap();
+                }
+                if matches!(dst_elem_ty, CgTy::DmString) && matches!(src_elem.as_ref(), CgTy::DmString) {
+                    let cloned = self.alloc_agg(&CgTy::DmString);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_clone(ptr {}, ptr {eptr})",
+                        cloned.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_array_push(ptr {dst_arr_ptr}, ptr {})",
+                        cloned.reg
+                    )
+                    .unwrap();
+                } else if src_elem.as_ref() == dst_elem_ty {
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_array_push(ptr {dst_arr_ptr}, ptr {eptr})"
+                    )
+                    .unwrap();
+                } else {
+                    let ev = self.load_slot(&LocalSlot {
+                        ptr: eptr,
+                        ty: *src_elem,
+                    });
+                    let cv = self.coerce_val(ev, dst_elem_ty);
+                    let s = self.store_to_slot(&cv);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_array_push(ptr {dst_arr_ptr}, ptr {})",
+                        s.ptr
+                    )
+                    .unwrap();
+                }
+                let ni = self.fresh_tmp();
+                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+                writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                writeln!(self.body_ir, "{end_l}:").unwrap();
+            }
+            CgTy::FixedArray(src_elem, n) => {
+                let idx = self.alloc_and_init_slot(&Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::I64,
+                });
+                let elem_slot_ll = src_elem.llvm_slot_name(self.opts.target);
+                let cond_l = self.fresh_lbl("spfa_c");
+                let body_l = self.fresh_lbl("spfa_b");
+                let end_l = self.fresh_lbl("spfa_e");
+
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                writeln!(self.body_ir, "{cond_l}:").unwrap();
+                let i = self.load_slot(&idx);
+                let cmp = self.fresh_tmp();
+                writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {n}", i.reg).unwrap();
+                writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}").unwrap();
+
+                writeln!(self.body_ir, "{body_l}:").unwrap();
+                let eptr = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {eptr} = getelementptr inbounds [{n} x {elem_slot_ll}], ptr {}, i64 0, i64 {}",
+                    src.reg, i.reg
+                )
+                .unwrap();
+                if matches!(dst_elem_ty, CgTy::DmString) && matches!(src_elem.as_ref(), CgTy::DmString) {
+                    let cloned = self.alloc_agg(&CgTy::DmString);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_clone(ptr {}, ptr {eptr})",
+                        cloned.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_array_push(ptr {dst_arr_ptr}, ptr {})",
+                        cloned.reg
+                    )
+                    .unwrap();
+                } else if src_elem.as_ref() == dst_elem_ty {
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_array_push(ptr {dst_arr_ptr}, ptr {eptr})"
+                    )
+                    .unwrap();
+                } else {
+                    let ev = self.load_slot(&LocalSlot {
+                        ptr: eptr,
+                        ty: *src_elem,
+                    });
+                    let cv = self.coerce_val(ev, dst_elem_ty);
+                    let s = self.store_to_slot(&cv);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_array_push(ptr {dst_arr_ptr}, ptr {})",
+                        s.ptr
+                    )
+                    .unwrap();
+                }
+                let ni = self.fresh_tmp();
+                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+                writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                writeln!(self.body_ir, "{end_l}:").unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_in_op(&mut self, left: &Expr, right: &Expr, fctx: &mut FnEmitCtx) -> Val {
+        let prev = fctx.expected_ty.take();
+        let lv = self.emit_expr(left, fctx);
+        fctx.expected_ty = prev;
+
+        // 1. Range literal: `x in a..b` / `a..=b` / `a...b` -> tight icmp bounds check
+        if let ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } = &right.kind
+        {
+            match (start.as_deref(), end.as_deref()) {
+                (Some(s), Some(e)) => {
+                    let lo = self.emit_expr(s, fctx);
+                    let hi = self.emit_expr(e, fctx);
+                    let c1 = self.emit_binop(BinOp::Ge, lv.clone(), lo);
+                    let c2 = self.emit_binop(if *inclusive { BinOp::Le } else { BinOp::Lt }, lv, hi);
+                    return self.emit_binop(BinOp::And, c1, c2);
+                }
+                (Some(s), None) => {
+                    let lo = self.emit_expr(s, fctx);
+                    return self.emit_binop(BinOp::Ge, lv, lo);
+                }
+                (None, Some(e)) => {
+                    let hi = self.emit_expr(e, fctx);
+                    return self.emit_binop(if *inclusive { BinOp::Le } else { BinOp::Lt }, lv, hi);
+                }
+                (None, None) => {
+                    return Val {
+                        reg: "true".to_string(),
+                        ty: CgTy::I1,
+                    };
+                }
+            }
+        }
+
+        // 2. Tuple literal: `x in (a, b, c)` -> short-circuit OR equality chain
+        if let ExprKind::Tuple(elems) = &right.kind {
+            if elems.is_empty() {
+                return Val {
+                    reg: "false".to_string(),
+                    ty: CgTy::I1,
+                };
+            }
+            let res = self.alloc_and_init_slot(&Val {
+                reg: "false".to_string(),
+                ty: CgTy::I1,
+            });
+            let end_l = self.fresh_lbl("in_tup_e");
+            for (idx, e) in elems.iter().enumerate() {
+                let ev = self.emit_expr(e, fctx);
+                let eq = self.emit_val_eq(lv.clone(), ev, fctx);
+                let hit_l = self.fresh_lbl(&format!("in_tup_h{idx}"));
+                let nxt_l = self.fresh_lbl(&format!("in_tup_n{idx}"));
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {}, label %{hit_l}, label %{nxt_l}",
+                    eq.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "{hit_l}:").unwrap();
+                writeln!(self.body_ir, "  store i1 true, ptr {}", res.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{end_l}").unwrap();
+                writeln!(self.body_ir, "{nxt_l}:").unwrap();
+            }
+            writeln!(self.body_ir, "  br label %{end_l}").unwrap();
+            writeln!(self.body_ir, "{end_l}:").unwrap();
+            return self.load_slot(&res);
+        }
+
+        // 3. Runtime container: Str/String, Array, FixedArray, or Struct (`contains?` / `has_key?` / `has?`)
+        let rv = if let Some((ptr, ty)) = self.emit_lvalue_ptr(right, fctx) {
+            if ty.is_aggregate() {
+                Val { reg: ptr, ty }
+            } else {
+                self.load_slot(&LocalSlot { ptr, ty })
+            }
+        } else {
+            self.emit_expr(right, fctx)
+        };
+
+        match rv.ty.clone() {
+            CgTy::DmStr | CgTy::DmString | CgTy::DmBytes => {
+                let hay = self.string_to_str(&rv);
+                let idx_r = self.fresh_tmp();
+                if matches!(lv.ty, CgTy::DmStr | CgTy::DmString | CgTy::DmBytes) {
+                    let needle = self.string_to_str(&lv);
+                    writeln!(
+                        self.body_ir,
+                        "  {idx_r} = call i64 @dm_rt_str_index_of_str(ptr {}, ptr {})",
+                        hay.reg, needle.reg
+                    )
+                    .unwrap();
+                } else {
+                    let ch = self.coerce_val(lv, &CgTy::I32);
+                    writeln!(
+                        self.body_ir,
+                        "  {idx_r} = call i64 @dm_rt_str_index_of_char(ptr {}, i32 {})",
+                        hay.reg, ch.reg
+                    )
+                    .unwrap();
+                }
+                let cmp = self.fresh_tmp();
+                writeln!(self.body_ir, "  {cmp} = icmp sge i64 {idx_r}, 0").unwrap();
+                Val {
+                    reg: cmp,
+                    ty: CgTy::I1,
+                }
+            }
+            CgTy::DmArray(elem_ty) => self.emit_array_contains(&rv.reg, &elem_ty, lv, fctx),
+            CgTy::FixedArray(elem_ty, n) => {
+                let res = self.alloc_and_init_slot(&Val {
+                    reg: "false".to_string(),
+                    ty: CgTy::I1,
+                });
+                let idx = self.alloc_and_init_slot(&Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::I64,
+                });
+                let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
+                let cond_l = self.fresh_lbl("in_fa_c");
+                let body_l = self.fresh_lbl("in_fa_b");
+                let hit_l = self.fresh_lbl("in_fa_h");
+                let step_l = self.fresh_lbl("in_fa_s");
+                let end_l = self.fresh_lbl("in_fa_e");
+
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                writeln!(self.body_ir, "{cond_l}:").unwrap();
+                let i = self.load_slot(&idx);
+                let cmp = self.fresh_tmp();
+                writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {n}", i.reg).unwrap();
+                writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}").unwrap();
+
+                writeln!(self.body_ir, "{body_l}:").unwrap();
+                let eptr = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {eptr} = getelementptr inbounds [{n} x {elem_slot_ll}], ptr {}, i64 0, i64 {}",
+                    rv.reg, i.reg
+                )
+                .unwrap();
+                let ev = self.load_slot(&LocalSlot {
+                    ptr: eptr,
+                    ty: *elem_ty,
+                });
+                let eq = self.emit_val_eq(ev, lv, fctx);
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {}, label %{hit_l}, label %{step_l}",
+                    eq.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "{hit_l}:").unwrap();
+                writeln!(self.body_ir, "  store i1 true, ptr {}", res.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{end_l}").unwrap();
+
+                writeln!(self.body_ir, "{step_l}:").unwrap();
+                let ni = self.fresh_tmp();
+                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+                writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+                writeln!(self.body_ir, "{end_l}:").unwrap();
+                self.load_slot(&res)
+            }
+            CgTy::Struct(sname) => {
+                for mname in ["contains?", "has_key?", "has?", "includes?"] {
+                    if let Some(meta) = self
+                        .method_metas
+                        .get(&(sname.clone(), mname.to_string()))
+                        .cloned()
+                        .or_else(|| self.ensure_generic_method(&sname, mname))
+                    {
+                        return self.emit_direct_call_with_vals(
+                            &meta,
+                            Some(&rv.reg),
+                            vec![lv],
+                            fctx,
+                        );
+                    }
+                }
+                Val {
+                    reg: "false".to_string(),
+                    ty: CgTy::I1,
+                }
+            }
+            _ => Val {
+                reg: "false".to_string(),
+                ty: CgTy::I1,
+            },
+        }
+    }
+
+    fn emit_val_eq(&mut self, a: Val, b: Val, fctx: &FnEmitCtx) -> Val {
+        if let CgTy::Struct(sname) = &a.ty {
+            if let Some(meta) = self
+                .method_metas
+                .get(&(sname.clone(), "equals?".to_string()))
+                .cloned()
+                .or_else(|| self.ensure_generic_method(sname, "equals?"))
+            {
+                return self.emit_direct_call_with_vals(&meta, Some(&a.reg), vec![b], fctx);
+            }
+        }
+        self.emit_binop(BinOp::Eq, a, b)
+    }
+
+    fn emit_array_contains(
+        &mut self,
+        arr_ptr: &str,
+        elem_ty: &CgTy,
+        needle: Val,
+        fctx: &FnEmitCtx,
+    ) -> Val {
+        let sz = self.opts.target.size_ty();
+        let (data_ptr, len) = self.hoist_array_data_and_len(arr_ptr);
+        let len64 = self.from_size_val(len);
+        let res = self.alloc_and_init_slot(&Val {
+            reg: "false".to_string(),
+            ty: CgTy::I1,
+        });
+        let idx = self.alloc_and_init_slot(&Val {
+            reg: "0".to_string(),
+            ty: CgTy::I64,
+        });
+        let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
+        let direct_gep = Self::can_direct_gep_array_elem(elem_ty);
+
+        let cond_l = self.fresh_lbl("in_arr_c");
+        let body_l = self.fresh_lbl("in_arr_b");
+        let hit_l = self.fresh_lbl("in_arr_h");
+        let step_l = self.fresh_lbl("in_arr_s");
+        let end_l = self.fresh_lbl("in_arr_e");
+
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        writeln!(self.body_ir, "{cond_l}:").unwrap();
+        let i = self.load_slot(&idx);
+        let cmp = self.fresh_tmp();
+        writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {}", i.reg, len64.reg).unwrap();
+        writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}").unwrap();
+
+        writeln!(self.body_ir, "{body_l}:").unwrap();
+        let isz = self.coerce_size(i.clone());
+        let eptr = self.fresh_tmp();
+        if direct_gep {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = getelementptr inbounds {elem_slot_ll}, ptr {data_ptr}, {sz} {}",
+                isz.reg
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = call ptr @dm_array_get_ptr(ptr {arr_ptr}, {sz} {})",
+                isz.reg
+            )
+            .unwrap();
+        }
+        let ev = self.load_slot(&LocalSlot {
+            ptr: eptr,
+            ty: elem_ty.clone(),
+        });
+        let eq = self.emit_val_eq(ev, needle, fctx);
+        writeln!(
+            self.body_ir,
+            "  br i1 {}, label %{hit_l}, label %{step_l}",
+            eq.reg
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{hit_l}:").unwrap();
+        writeln!(self.body_ir, "  store i1 true, ptr {}", res.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{end_l}").unwrap();
+
+        writeln!(self.body_ir, "{step_l}:").unwrap();
+        let ni = self.fresh_tmp();
+        writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+        writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+        writeln!(self.body_ir, "{end_l}:").unwrap();
+        self.load_slot(&res)
+    }
+
+    fn emit_struct_update(
+        &mut self,
+        base: &Expr,
+        updates: &[(String, Expr)],
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let prev_exp = fctx.expected_ty.take();
+        let base_val = self.emit_expr(base, fctx);
+        fctx.expected_ty = prev_exp;
+        let CgTy::Struct(sname) = base_val.ty.clone() else {
+            return base_val;
+        };
+        let Some(layout) = self.structs.get(&sname).cloned() else {
+            return base_val;
+        };
+        let out = self.alloc_agg(&CgTy::Struct(sname.clone()));
+        self.emit_memcpy(&out.reg, &base_val.reg, &CgTy::Struct(sname.clone()));
+        let updated_names: HashSet<&str> = updates.iter().map(|(n, _)| n.as_str()).collect();
+        for (idx, (fname, fty)) in layout.fields.iter().enumerate() {
+            if !updated_names.contains(fname.as_str()) && matches!(fty, CgTy::DmString) {
+                let src_gep = self.fresh_tmp();
+                let dst_gep = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {src_gep} = getelementptr inbounds %struct.{sname}, ptr {}, i32 0, i32 {idx}",
+                    base_val.reg
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {dst_gep} = getelementptr inbounds %struct.{sname}, ptr {}, i32 0, i32 {idx}",
+                    out.reg
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_string_clone(ptr {dst_gep}, ptr {src_gep})"
+                )
+                .unwrap();
+            }
+        }
+        for (uname, uexpr) in updates {
+            if let Some((idx, (_, fty))) = layout
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| n == uname)
+            {
+                let prev = fctx.expected_ty.replace(fty.clone());
+                let uv = self.emit_expr(uexpr, fctx);
+                fctx.expected_ty = prev;
+                if self.is_droppable(fty) {
+                    self.mark_expr_escaped(uexpr, fctx);
+                }
+                let cv = self.coerce_val(uv, fty);
+                let gep = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {gep} = getelementptr inbounds %struct.{sname}, ptr {}, i32 0, i32 {idx}",
+                    out.reg
+                )
+                .unwrap();
+                self.store_into_ptr(&gep, &cv);
+            }
+        }
+        out
+    }
+
+    fn emit_map_lit(&mut self, entries: &[(Expr, Expr)], fctx: &mut FnEmitCtx) -> Val {
+        if !self.generic_structs.contains_key("Map") {
+            self.errors.push(Diagnostic::new(
+                "map literal requires `import std.col.map` (or `Map[K, V]` in scope)",
+                Span::default(),
+            ));
+            return Val {
+                reg: "0".to_string(),
+                ty: CgTy::I64,
+            };
+        }
+        let exp_kv: Option<(CgTy, CgTy)> = match &fctx.expected_ty {
+            Some(CgTy::Struct(mangled)) => self
+                .struct_generics_origin
+                .get(mangled)
+                .and_then(|(base, subst)| {
+                    if base == "Map" {
+                        Some((
+                            subst.get("K").cloned().unwrap_or(CgTy::DmString),
+                            subst.get("V").cloned().unwrap_or(CgTy::I64),
+                        ))
+                    } else {
+                        None
+                    }
+                }),
+            _ => None,
+        };
+        let mut eval_pairs: Vec<(Val, Val)> = Vec::with_capacity(entries.len());
+        for (ke, ve) in entries {
+            let prev = fctx.expected_ty.take();
+            if let Some((ref kt, _)) = exp_kv {
+                fctx.expected_ty = Some(kt.clone());
+            }
+            let kv = self.emit_expr(ke, fctx);
+            if let Some((_, ref vt)) = exp_kv {
+                fctx.expected_ty = Some(vt.clone());
+            } else {
+                fctx.expected_ty = None;
+            }
+            let vv = self.emit_expr(ve, fctx);
+            fctx.expected_ty = prev;
+            if self.is_droppable(&kv.ty) {
+                self.mark_expr_escaped(ke, fctx);
+            }
+            if self.is_droppable(&vv.ty) {
+                self.mark_expr_escaped(ve, fctx);
+            }
+            eval_pairs.push((kv, vv));
+        }
+        let (k_ty, v_ty) = if let Some((kt, vt)) = exp_kv {
+            (kt, vt)
+        } else if let Some((k0, v0)) = eval_pairs.first() {
+            (k0.ty.clone(), v0.ty.clone())
+        } else {
+            (CgTy::DmString, CgTy::I64)
+        };
+        let mangled = self.instantiate_struct("Map", &[k_ty, v_ty]);
+        let map_val = if let Some(wc_meta) = self.ensure_generic_method(&mangled, "with_capacity") {
+            let cap = Val {
+                reg: entries.len().max(8).to_string(),
+                ty: CgTy::I64,
+            };
+            self.emit_direct_call_with_vals(&wc_meta, Some("null"), vec![cap], fctx)
+        } else if let Some(new_meta) = self.ensure_generic_method(&mangled, "new") {
+            self.emit_direct_call_with_vals(&new_meta, Some("null"), Vec::new(), fctx)
+        } else {
+            self.zero_val(&CgTy::Struct(mangled.clone()))
+        };
+        if let Some(set_meta) = self.ensure_generic_method(&mangled, "set!") {
+            for (kv, vv) in eval_pairs {
+                let _ = self.emit_direct_call_with_vals(
+                    &set_meta,
+                    Some(&map_val.reg),
+                    vec![kv, vv],
+                    fctx,
+                );
+            }
+        }
+        map_val
+    }
+
+    fn infer_expr_cgty(
+        &mut self,
+        expr: &Expr,
+        env: &HashMap<String, CgTy>,
+        subst: &HashMap<String, CgTy>,
+        owner: Option<&str>,
+    ) -> Option<CgTy> {
+        match &expr.kind {
+            ExprKind::IntLit(raw) => Some(if raw.ends_with("_u8") {
+                CgTy::U8
+            } else if raw.ends_with("_u16") {
+                CgTy::U16
+            } else if raw.ends_with("_u32") {
+                CgTy::U32
+            } else if raw.ends_with("_u64") {
+                CgTy::U64
+            } else if raw.ends_with("_i8") {
+                CgTy::I8
+            } else if raw.ends_with("_i16") {
+                CgTy::I16
+            } else if raw.ends_with("_i32") {
+                CgTy::I32
+            } else {
+                CgTy::I64
+            }),
+            ExprKind::FloatLit(_) => Some(CgTy::F64),
+            ExprKind::CharLit(_) => Some(CgTy::I32),
+            ExprKind::BoolLit(_) => Some(CgTy::I1),
+            ExprKind::StringLit(_) | ExprKind::InterpolatedString(_) => Some(CgTy::DmString),
+            ExprKind::Ident(n) => env.get(n).cloned().or_else(|| {
+                if self.consts.contains_key(n) {
+                    Some(CgTy::I64)
+                } else {
+                    None
+                }
+            }),
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::Not => Some(CgTy::I1),
+                _ => self.infer_expr_cgty(inner, env, subst, owner),
+            },
+            ExprKind::Binary { op, left, right } => match op {
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::Implies
+                | BinOp::In => Some(CgTy::I1),
+                _ => {
+                    let lt = self.infer_expr_cgty(left, env, subst, owner);
+                    let rt = self.infer_expr_cgty(right, env, subst, owner);
+                    match (lt, rt) {
+                        (Some(CgTy::DmString | CgTy::DmStr), _) if *op == BinOp::Add => {
+                            Some(CgTy::DmString)
+                        }
+                        (Some(CgTy::F64), _) | (_, Some(CgTy::F64)) => Some(CgTy::F64),
+                        (Some(t), _) => Some(t),
+                        (None, r) => r,
+                    }
+                }
+            },
+            ExprKind::Tuple(es) => {
+                let mut ts = Vec::with_capacity(es.len());
+                for e in es {
+                    ts.push(self.infer_expr_cgty(e, env, subst, owner)?);
+                }
+                Some(CgTy::Tuple(ts))
+            }
+            ExprKind::ArrayLit(es) => {
+                let et = es
+                    .first()
+                    .and_then(|e| self.infer_expr_cgty(e, env, subst, owner))
+                    .unwrap_or(CgTy::I64);
+                Some(CgTy::DmArray(Box::new(et)))
+            }
+            ExprKind::FieldAccess { base, field, .. } => {
+                let bt = self.infer_expr_cgty(base, env, subst, owner)?;
+                match (&bt, field.as_str()) {
+                    (_, "to_s" | "to_string") => Some(CgTy::DmString),
+                    (_, "to_f64" | "to_float") => Some(CgTy::F64),
+                    (_, "to_i64" | "to_int") => Some(CgTy::I64),
+                    (_, "to_u64") => Some(CgTy::U64),
+                    (_, "size" | "len") => Some(CgTy::U64),
+                    (_, "empty?" | "some?" | "none?" | "ok?" | "err?") => Some(CgTy::I1),
+                    (CgTy::Struct(sname), _) => {
+                        if let Some(m) = self.method_metas.get(&(sname.clone(), field.clone())) {
+                            return Some(m.ret.clone());
+                        }
+                        if let Some(layout) = self.structs.get(sname) {
+                            if let Some((_, fty)) = layout.fields.iter().find(|(n, _)| n == field) {
+                                return Some(fty.clone());
+                            }
+                        }
+                        None
+                    }
+                    _ => {
+                        if let Some(prim) = Self::cgty_builtin_name(&bt) {
+                            if let Some(m) = self.method_metas.get(&(prim.to_string(), field.clone())) {
+                                return Some(m.ret.clone());
+                            }
+                        }
+                        None
+                    }
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
+                if let ExprKind::Ident(n) = &callee.kind {
+                    if n == "Some" {
+                        let inner = args
+                            .first()
+                            .and_then(|a| self.infer_expr_cgty(&a.value, env, subst, owner))
+                            .unwrap_or(CgTy::I64);
+                        return Some(CgTy::Option(Box::new(inner)));
+                    }
+                    if self.structs.contains_key(n) {
+                        return Some(CgTy::Struct(n.clone()));
+                    }
+                    if let Some(m) = self.fn_metas.get(n) {
+                        return Some(m.ret.clone());
+                    }
+                }
+                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if let ExprKind::Ident(bname) = &base.kind {
+                        if field == "new" && self.structs.contains_key(bname) {
+                            return Some(CgTy::Struct(bname.clone()));
+                        }
+                    }
+                    return self.infer_expr_cgty(callee, env, subst, owner);
+                }
+                None
+            }
+            ExprKind::If { then_branch, .. } => then_branch.last().and_then(|s| match &s.kind {
+                StmtKind::Expr(e) => self.infer_expr_cgty(e, env, subst, owner),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn infer_block_ret_ty(
+        &mut self,
+        blk: &Block,
+        param_tys: &[CgTy],
+        fctx: &FnEmitCtx,
+    ) -> Option<CgTy> {
+        let mut env: HashMap<String, CgTy> = fctx
+            .locals
+            .iter()
+            .map(|(k, v)| (k.clone(), v.ty.clone()))
+            .collect();
+        if param_tys.len() == 1 && blk.params.len() > 1 {
+            if let CgTy::Tuple(elems) = &param_tys[0] {
+                for (p, t) in blk.params.iter().zip(elems.iter()) {
+                    env.insert(p.clone(), t.clone());
+                }
+            }
+        } else {
+            for (p, t) in blk.params.iter().zip(param_tys.iter()) {
+                env.insert(p.clone(), t.clone());
+            }
+        }
+        // Simple local binding scan for multi-statement blocks
+        for s in &blk.body {
+            match &s.kind {
+                StmtKind::TypedLet { name, ty, .. } => {
+                    let cty = self.lower_type(ty, &fctx.subst);
+                    env.insert(name.clone(), cty);
+                }
+                StmtKind::Assign {
+                    target: AssignTarget::Expr(Expr { kind: ExprKind::Ident(n), .. }),
+                    value,
+                    ..
+                } => {
+                    if let Some(t) =
+                        self.infer_expr_cgty(value, &env, &fctx.subst, fctx.owner.as_deref())
+                    {
+                        env.insert(n.clone(), t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        blk.body.last().and_then(|s| match &s.kind {
+            StmtKind::Expr(e) => {
+                self.infer_expr_cgty(e, &env, &fctx.subst, fctx.owner.as_deref())
+            }
+            _ => None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inline_yield_call(
+        &mut self,
+        fdecl: &FnDecl,
+        receiver: Option<(String, CgTy)>,
+        type_args: &[TypeArg],
+        args: &[Arg],
+        block: Option<&Block>,
+        base_subst: &HashMap<String, CgTy>,
+        mod_ctx: &str,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        // 1. Evaluate call arguments (with named arg & default param support) in CALLER context
+        let regular_params: Vec<(ParamMode, String, TypeExpr, Option<Expr>)> = fdecl
+            .params
+            .iter()
+            .filter_map(|p| match p {
+                Param::Regular {
+                    mode,
+                    name,
+                    ty,
+                    default,
+                    ..
+                } => Some((*mode, name.clone(), ty.clone(), default.clone())),
+                Param::Uses { .. } => None,
+            })
+            .collect();
+        let mut ordered: Vec<Option<&Arg>> = vec![None; regular_params.len()];
+        let mut pos_idx = 0usize;
+        for a in args {
+            if let Some(ref aname) = a.name {
+                if let Some(idx) = regular_params.iter().position(|(_, n, _, _)| n == aname) {
+                    ordered[idx] = Some(a);
+                }
+            } else {
+                while pos_idx < ordered.len() && ordered[pos_idx].is_some() {
+                    pos_idx += 1;
+                }
+                if pos_idx < ordered.len() {
+                    ordered[pos_idx] = Some(a);
+                    pos_idx += 1;
+                }
+            }
+        }
+        let mut eval_args: Vec<(String, ParamMode, Val)> = Vec::new();
+        for (i, (mode, pname, _, def_expr)) in regular_params.iter().enumerate() {
+            let av = if let Some(a) = ordered.get(i).copied().flatten() {
+                if *mode == ParamMode::Mut {
+                    let inner = match &a.value.kind {
+                        ExprKind::Unary {
+                            op: UnaryOp::Mut,
+                            expr,
+                        } => expr.as_ref(),
+                        _ => &a.value,
+                    };
+                    if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
+                        Val { reg: ptr, ty }
+                    } else {
+                        self.emit_expr(&a.value, fctx)
+                    }
+                } else {
+                    let v = self.emit_expr(&a.value, fctx);
+                    if *mode == ParamMode::Take {
+                        self.mark_expr_escaped(&a.value, fctx);
+                    }
+                    v
+                }
+            } else if let Some(de) = def_expr {
+                self.emit_expr(de, fctx)
+            } else {
+                Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::I64,
+                }
+            };
+            eval_args.push((pname.clone(), *mode, av));
+        }
+
+        // 2. Build callee substitution map
+        let mut callee_subst = base_subst.clone();
+        let mut generic_names = HashSet::new();
+        for (i, gp) in fdecl.generics.iter().enumerate() {
+            if let GenericParam::Type { name, .. } = gp {
+                generic_names.insert(name.clone());
+                if let Some(TypeArg::Type(t)) = type_args.get(i) {
+                    let cty = self.lower_type(t, &fctx.subst);
+                    callee_subst.insert(name.clone(), cty);
+                }
+            }
+        }
+        for ((_, _, pty, _), (_, _, av)) in regular_params.iter().zip(eval_args.iter()) {
+            self.unify_type_expr(pty, &av.ty, &generic_names, &mut callee_subst);
+        }
+        if let Some((_, ref rty)) = receiver {
+            callee_subst.insert("Self".to_string(), rty.clone());
+        }
+        // Infer remaining method-level generics (e.g. `map[U]`, `flat_map[U]`, `min_by[K]`) from caller's block!
+        if let Some(blk) = block {
+            let elem_guess: Vec<CgTy> = if let Some(t) = callee_subst.get("T") {
+                vec![t.clone()]
+            } else {
+                Vec::new()
+            };
+            let unresolved: Vec<String> = generic_names
+                .iter()
+                .filter(|g| !callee_subst.contains_key(*g))
+                .cloned()
+                .collect();
+            if !unresolved.is_empty() {
+                if let Some(blk_ret) = self.infer_block_ret_ty(blk, &elem_guess, fctx) {
+                    for g in unresolved {
+                        let inferred = if fdecl.name == "flat_map" {
+                            match &blk_ret {
+                                CgTy::DmArray(inner) | CgTy::FixedArray(inner, _) => {
+                                    (**inner).clone()
+                                }
+                                other => other.clone(),
+                            }
+                        } else {
+                            blk_ret.clone()
+                        };
+                        callee_subst.insert(g, inferred);
+                    }
+                }
+            }
+        }
+
+        let ret_ty = fdecl
+            .ret
+            .as_ref()
+            .map(|r| self.lower_type(&r.ty, &callee_subst))
+            .unwrap_or(CgTy::Void);
+        let end_lbl = self.fresh_lbl(&format!("inl_{}_end", sanitize_sym(&fdecl.name)));
+        let res_slot = if !matches!(ret_ty, CgTy::Void) {
+            let z = self.zero_val(&ret_ty);
+            Some(self.alloc_and_init_slot(&z))
+        } else {
+            None
+        };
+
+        // 3. Save caller context & set up callee context
+        let caller_locals = std::mem::take(&mut fctx.locals);
+        let caller_narrowed = std::mem::take(&mut fctx.narrowed_option_origins);
+        let caller_owner = fctx.owner.take();
+        let caller_subst = std::mem::replace(&mut fctx.subst, callee_subst.clone());
+        let caller_mod = std::mem::replace(&mut self.current_module, mod_ctx.to_string());
+        let caller_loop_stack = std::mem::take(&mut fctx.loop_stack);
+        let caller_inline_ret_stack = fctx.inline_ret_stack.clone();
+
+        let callee_owner = receiver.as_ref().and_then(|(_, ty)| match ty {
+            CgTy::Struct(s) => Some(s.clone()),
+            other => Self::cgty_builtin_name(other).map(|s| s.to_string()),
+        });
+        fctx.owner = callee_owner;
+
+        if let Some((rptr, rty)) = receiver {
+            fctx.locals.insert(
+                "self".to_string(),
+                LocalSlot {
+                    ptr: rptr,
+                    ty: rty,
+                },
+            );
+        }
+        let base_drop_depth = fctx.drop_scopes.len();
+        fctx.drop_scopes.push(Vec::new());
+        for ((_, _, pty_ast, _), (pname, mode, av)) in regular_params.iter().zip(eval_args.into_iter())
+        {
+            let pty = self.lower_type(pty_ast, &callee_subst);
+            let slot = if mode == ParamMode::Mut {
+                LocalSlot {
+                    ptr: av.reg,
+                    ty: pty,
+                }
+            } else {
+                let cv = self.coerce_val(av, &pty);
+                self.alloc_and_init_slot(&cv)
+            };
+            if mode == ParamMode::Take {
+                self.register_owned_local(&pname, &slot, fctx);
+            }
+            fctx.locals.insert(pname, slot);
+        }
+
+        // Push YieldTarget if a caller block was passed
+        let pushed_yield = if let Some(blk) = block {
+            fctx.yield_stack.push(YieldTarget {
+                block: blk.clone(),
+                caller_locals: caller_locals.clone(),
+                caller_narrowed: caller_narrowed.clone(),
+                caller_owner: caller_owner.clone(),
+                caller_subst: caller_subst.clone(),
+                caller_mod: caller_mod.clone(),
+                caller_loop_stack: caller_loop_stack.clone(),
+                caller_inline_ret_stack: caller_inline_ret_stack.clone(),
+            });
+            true
+        } else {
+            false
+        };
+
+        fctx.inline_ret_stack.push(InlineRetFrame {
+            end_lbl: end_lbl.clone(),
+            res_slot: res_slot.clone(),
+            ret_ty: ret_ty.clone(),
+            base_drop_depth,
+        });
+
+        // 4. Emit callee body inline!
+        if let Some(body) = &fdecl.body {
+            match body {
+                FnBody::Expr(expr) => {
+                    let prev_exp = fctx.expected_ty.replace(ret_ty.clone());
+                    let v = self.emit_expr(expr, fctx);
+                    fctx.expected_ty = prev_exp;
+                    if !fctx.terminated {
+                        if let Some(ref rslot) = res_slot {
+                            self.mark_expr_escaped(expr, fctx);
+                            self.mark_ptr_moved(&v.reg, fctx);
+                            let c = self.coerce_val(v, &ret_ty);
+                            self.store_into_ptr(&rslot.ptr, &c);
+                        }
+                    }
+                }
+                FnBody::Block(stmts) => {
+                    let len = stmts.len();
+                    for (idx, stmt) in stmts.iter().enumerate() {
+                        if fctx.terminated {
+                            break;
+                        }
+                        if idx + 1 == len && !matches!(ret_ty, CgTy::Void) {
+                            if let StmtKind::Expr(e) = &stmt.kind {
+                                let prev_exp = fctx.expected_ty.replace(ret_ty.clone());
+                                let v = self.emit_expr(e, fctx);
+                                fctx.expected_ty = prev_exp;
+                                if !fctx.terminated {
+                                    if let Some(ref rslot) = res_slot {
+                                        self.mark_expr_escaped(e, fctx);
+                                        self.mark_ptr_moved(&v.reg, fctx);
+                                        let c = self.coerce_val(v, &ret_ty);
+                                        self.store_into_ptr(&rslot.ptr, &c);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        self.emit_stmt(stmt, fctx);
+                    }
+                }
+            }
+        }
+
+        // 5. Clean up callee scope & branch to `end_lbl`
+        fctx.inline_ret_stack.pop();
+        if pushed_yield {
+            fctx.yield_stack.pop();
+        }
+        let callee_drops = fctx.drop_scopes.pop().unwrap_or_default();
+        if !fctx.terminated {
+            self.emit_drop_scope_vars(&callee_drops);
+            writeln!(self.body_ir, "  br label %{end_lbl}").unwrap();
+        }
+        fctx.terminated = false;
+        writeln!(self.body_ir, "{end_lbl}:").unwrap();
+
+        // 6. Restore caller context
+        fctx.locals = caller_locals;
+        fctx.narrowed_option_origins = caller_narrowed;
+        fctx.owner = caller_owner;
+        fctx.subst = caller_subst;
+        fctx.loop_stack = caller_loop_stack;
+        self.current_module = caller_mod;
+
+        if let Some(rslot) = res_slot {
+            self.load_slot(&rslot)
+        } else {
+            Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            }
+        }
+    }
+
+    fn emit_yield(&mut self, yargs: &[Expr], fctx: &mut FnEmitCtx) -> Val {
+        // 1. Evaluate yield arguments in CALLEE context
+        let mut arg_vals: Vec<Val> = Vec::with_capacity(yargs.len());
+        for a in yargs {
+            arg_vals.push(self.emit_expr(a, fctx));
+        }
+
+        // 2. Pop top YieldTarget
+        let Some(yt) = fctx.yield_stack.pop() else {
+            return Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            };
+        };
+
+        // 3. Swap to CALLER context (hiding callee's inline_ret_stack so `return` in caller block targets caller!)
+        let callee_locals = std::mem::replace(&mut fctx.locals, yt.caller_locals.clone());
+        let callee_narrowed =
+            std::mem::replace(&mut fctx.narrowed_option_origins, yt.caller_narrowed.clone());
+        let callee_owner = std::mem::replace(&mut fctx.owner, yt.caller_owner.clone());
+        let callee_subst = std::mem::replace(&mut fctx.subst, yt.caller_subst.clone());
+        let callee_mod = std::mem::replace(&mut self.current_module, yt.caller_mod.clone());
+        let callee_loop_stack =
+            std::mem::replace(&mut fctx.loop_stack, yt.caller_loop_stack.clone());
+        let callee_inline_ret_stack =
+            std::mem::replace(&mut fctx.inline_ret_stack, yt.caller_inline_ret_stack.clone());
+
+        // 4. Bind block parameters (with auto-destructuring of single Tuple arg across `|k, v|`!)
+        let mut bound_vals: Vec<Val> = Vec::new();
+        if arg_vals.len() == 1 && yt.block.params.len() > 1 {
+            if let CgTy::Tuple(elems) = arg_vals[0].ty.clone() {
+                let lt = arg_vals[0].ty.llvm_name(self.opts.target);
+                for (i, ety) in elems.iter().enumerate() {
+                    bound_vals.push(self.load_agg_field(&lt, &arg_vals[0].reg, i, ety));
+                }
+            } else {
+                bound_vals = arg_vals;
+            }
+        } else {
+            bound_vals = arg_vals;
+        }
+        for (pname, bval) in yt.block.params.iter().zip(bound_vals.into_iter()) {
+            if pname != "_" {
+                let slot = self.alloc_and_init_slot(&bval);
+                fctx.locals.insert(pname.clone(), slot);
+            }
+        }
+
+        // 5. Wire `break` (exits yielding method) and `next` (continues to next iteration of yielding method)
+        let yield_next_lbl = self.fresh_lbl("yield_next");
+        let block_drop_depth = fctx.drop_scopes.len();
+        let break_target = callee_inline_ret_stack
+            .last()
+            .map(|f| (f.end_lbl.clone(), f.base_drop_depth))
+            .or_else(|| {
+                fctx.loop_stack
+                    .last()
+                    .map(|(bl, bd, _, _)| (bl.clone(), *bd))
+            })
+            .unwrap_or_else(|| (yield_next_lbl.clone(), block_drop_depth));
+        fctx.loop_stack.push((
+            break_target.0,
+            break_target.1,
+            yield_next_lbl.clone(),
+            block_drop_depth,
+        ));
+
+        let prev_exp = fctx.expected_ty.take();
+        let res_val = self.emit_branch_stmts(&yt.block.body, fctx);
+        fctx.expected_ty = prev_exp;
+        fctx.loop_stack.pop();
+
+        let block_res_slot = if !matches!(res_val.ty, CgTy::Void) {
+            let z = self.zero_val(&res_val.ty);
+            let s = self.alloc_and_init_slot(&z);
+            if !fctx.terminated {
+                self.store_into_ptr(&s.ptr, &res_val);
+            }
+            Some(s)
+        } else {
+            None
+        };
+        if !fctx.terminated {
+            writeln!(self.body_ir, "  br label %{yield_next_lbl}").unwrap();
+        }
+        fctx.terminated = false;
+        writeln!(self.body_ir, "{yield_next_lbl}:").unwrap();
+
+        // 6. Restore CALLEE context and push YieldTarget back for the next `yield` in callee's loop!
+        fctx.locals = callee_locals;
+        fctx.narrowed_option_origins = callee_narrowed;
+        fctx.owner = callee_owner;
+        fctx.subst = callee_subst;
+        fctx.loop_stack = callee_loop_stack;
+        fctx.inline_ret_stack = callee_inline_ret_stack;
+        self.current_module = callee_mod;
+        fctx.yield_stack.push(yt);
+
+        if let Some(s) = block_res_slot {
+            self.load_slot(&s)
+        } else {
+            Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            }
+        }
     }
 
     fn emit_call(
@@ -4953,14 +7684,52 @@ declare void @llvm.assume(i1)"#
 
             // `self.method(args)` implicit call inside `impl`
             if let Some(owner) = fctx.owner.clone() {
+                let self_ptr = fctx
+                    .locals
+                    .get("self")
+                    .map(|s| s.ptr.clone())
+                    .unwrap_or_else(|| "%self".to_string());
+                if let Some((bmod, bmdecl, bsubst)) = self.find_block_method(&owner, name) {
+                    let sty = self.owner_cgty(&owner);
+                    return self.emit_inline_yield_call(
+                        &bmdecl,
+                        Some((self_ptr, sty)),
+                        type_args,
+                        args,
+                        block,
+                        &bsubst,
+                        &bmod,
+                        fctx,
+                    );
+                }
                 if let Some(meta) = self
                     .method_metas
                     .get(&(owner.clone(), name.clone()))
                     .cloned()
                     .or_else(|| self.ensure_generic_method(&owner, name))
                 {
-                    return self.emit_direct_call(&meta, Some("%self"), args, fctx);
+                    return self.emit_direct_call(&meta, Some(&self_ptr), args, fctx);
                 }
+            }
+
+            // Free block/yielding function (`def repeat(n: Int64); ... yield i ... end`)
+            if let Some((bmod, bfdecl)) = self
+                .module_block_fns
+                .get(&(self.current_module.clone(), name.clone()))
+                .cloned()
+                .map(|f| (self.current_module.clone(), f))
+                .or_else(|| self.block_fns.get(name).cloned())
+            {
+                return self.emit_inline_yield_call(
+                    &bfdecl,
+                    None,
+                    type_args,
+                    args,
+                    block,
+                    &HashMap::new(),
+                    &bmod,
+                    fctx,
+                );
             }
 
             // Regular function: check module-local first (private + public), then global public
@@ -5112,6 +7881,11 @@ declare void @llvm.assume(i1)"#
                 if let Some(v) = self.try_emit_type_constructor(base, args, fctx) {
                     return v;
                 }
+            }
+
+            // If `base` is an Option[T] narrowed to T, still allow explicit `.unwrap()` / `.unwrap_or(...)` / `.some?` / `.none?`!
+            if let Some(v) = self.try_emit_narrowed_option_method(base, field, fctx) {
+                return v;
             }
 
             // Special receiver-mutating methods need lvalue pointer if available
@@ -5472,26 +8246,60 @@ declare void @llvm.assume(i1)"#
         fctx: &mut FnEmitCtx,
         mod_ctx: &str,
     ) -> Val {
-        let mut eval_args = Vec::new();
-        for (i, a) in args.iter().enumerate() {
-            let is_mut = gdecl
-                .params
-                .get(i)
-                .is_some_and(|p| matches!(p, Param::Regular { mode: ParamMode::Mut, .. }));
-            if is_mut {
-                let inner = match &a.value.kind {
-                    ExprKind::Unary {
-                        op: UnaryOp::Mut,
-                        expr,
-                    } => expr.as_ref(),
-                    _ => &a.value,
-                };
-                if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
-                    eval_args.push(Val { reg: ptr, ty });
-                    continue;
+        let regular_params: Vec<(ParamMode, &str, &TypeExpr, Option<&Expr>)> = gdecl
+            .params
+            .iter()
+            .filter_map(|p| match p {
+                Param::Regular {
+                    mode,
+                    name,
+                    ty,
+                    default,
+                    ..
+                } => Some((*mode, name.as_str(), ty, default.as_ref())),
+                Param::Uses { .. } => None,
+            })
+            .collect();
+        let mut ordered: Vec<Option<&Arg>> = vec![None; regular_params.len()];
+        let mut pos_idx = 0usize;
+        for a in args {
+            if let Some(ref aname) = a.name {
+                if let Some(idx) = regular_params.iter().position(|(_, n, _, _)| n == aname) {
+                    ordered[idx] = Some(a);
+                }
+            } else {
+                while pos_idx < ordered.len() && ordered[pos_idx].is_some() {
+                    pos_idx += 1;
+                }
+                if pos_idx < ordered.len() {
+                    ordered[pos_idx] = Some(a);
+                    pos_idx += 1;
                 }
             }
-            eval_args.push(self.emit_expr(&a.value, fctx));
+        }
+        let mut eval_args = Vec::new();
+        for (i, (mode, _, _, def_expr)) in regular_params.iter().enumerate() {
+            if let Some(a) = ordered.get(i).copied().flatten() {
+                if *mode == ParamMode::Mut {
+                    let inner = match &a.value.kind {
+                        ExprKind::Unary {
+                            op: UnaryOp::Mut,
+                            expr,
+                        } => expr.as_ref(),
+                        _ => &a.value,
+                    };
+                    if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
+                        eval_args.push(Val { reg: ptr, ty });
+                        continue;
+                    }
+                }
+                eval_args.push(self.emit_expr(&a.value, fctx));
+                if *mode == ParamMode::Take {
+                    self.mark_expr_escaped(&a.value, fctx);
+                }
+            } else if let Some(de) = def_expr {
+                eval_args.push(self.emit_expr(de, fctx));
+            }
         }
         let mut subst = HashMap::new();
         let mut generic_names = HashSet::new();
@@ -5504,10 +8312,8 @@ declare void @llvm.assume(i1)"#
                 }
             }
         }
-        for (p, av) in gdecl.params.iter().zip(eval_args.iter()) {
-            if let Param::Regular { ty, .. } = p {
-                self.unify_type_expr(ty, &av.ty, &generic_names, &mut subst);
-            }
+        for ((_, _, pty, _), av) in regular_params.iter().zip(eval_args.iter()) {
+            self.unify_type_expr(pty, &av.ty, &generic_names, &mut subst);
         }
         let mut suffix_parts = Vec::new();
         if !gdecl.generics.is_empty() {
@@ -7085,15 +9891,75 @@ declare void @llvm.assume(i1)"#
                         return self.emit_array_map(&bval.reg, &elem_ty, blk, fctx);
                     }
                 }
-                "select" => {
+                "flat_map" => {
                     if let Some(blk) = block {
-                        return self.emit_array_select(&bval.reg, &elem_ty, blk, fctx);
+                        return self.emit_array_flat_map(&bval.reg, &elem_ty, blk, fctx);
                     }
                 }
-                "count" | "any?" | "all?" => {
+                "select" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_filter(&bval.reg, &elem_ty, true, blk, fctx);
+                    }
+                }
+                "reject" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_filter(&bval.reg, &elem_ty, false, blk, fctx);
+                    }
+                }
+                "count" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_pred(&bval.reg, &elem_ty, "count", blk, fctx);
+                    } else {
+                        let len_gep = self.fresh_tmp();
+                        let len = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  {len} = load {sz}, ptr {len_gep}").unwrap();
+                        let u64v = self.from_size_val(len);
+                        return self.coerce_val(u64v, &CgTy::I64);
+                    }
+                }
+                "any?" | "all?" | "none?" => {
                     if let Some(blk) = block {
                         return self.emit_array_pred(&bval.reg, &elem_ty, field, blk, fctx);
                     }
+                }
+                "find" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_find(&bval.reg, &elem_ty, blk, fctx);
+                    }
+                }
+                "reduce" | "inject" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_reduce(&bval.reg, &elem_ty, args, blk, fctx);
+                    }
+                }
+                "take" if !args.is_empty() => {
+                    let n = self.emit_expr(&args[0].value, fctx);
+                    return self.emit_array_take_drop(&bval.reg, &elem_ty, n, true);
+                }
+                "drop" if !args.is_empty() => {
+                    let n = self.emit_expr(&args[0].value, fctx);
+                    return self.emit_array_take_drop(&bval.reg, &elem_ty, n, false);
+                }
+                "to_a" => {
+                    return self.emit_array_take_drop(
+                        &bval.reg,
+                        &elem_ty,
+                        Val {
+                            reg: "0".to_string(),
+                            ty: CgTy::I64,
+                        },
+                        false,
+                    );
+                }
+                "contains?" if !args.is_empty() => {
+                    let needle = self.emit_expr(&args[0].value, fctx);
+                    return self.emit_array_contains(&bval.reg, &elem_ty, needle, fctx);
                 }
                 _ => {}
             }
@@ -7366,6 +10232,18 @@ declare void @llvm.assume(i1)"#
 
         // 9. Struct field read OR method call on struct
         if let CgTy::Struct(sname) = bval.ty.clone() {
+            if let Some((bmod, bmdecl, bsubst)) = self.find_block_method(&sname, field) {
+                return self.emit_inline_yield_call(
+                    &bmdecl,
+                    Some((bval.reg, CgTy::Struct(sname))),
+                    &[],
+                    args,
+                    block,
+                    &bsubst,
+                    &bmod,
+                    fctx,
+                );
+            }
             if let Some(meta) = self
                 .method_metas
                 .get(&(sname.clone(), field.to_string()))
@@ -7396,8 +10274,25 @@ declare void @llvm.assume(i1)"#
             }
         }
 
-        // 10. Trait / impl methods defined on primitive or builtin types (`impl Hashable for Int64`, `impl Equatable for String`, etc.)
+        // 10. Trait / impl / extend methods defined on primitive or builtin types
         if let Some(prim_name) = Self::cgty_builtin_name(&bval.ty) {
+            if let Some((bmod, bmdecl, bsubst)) = self.find_block_method(prim_name, field) {
+                let self_ptr = if bval.ty.is_aggregate() {
+                    bval.reg.clone()
+                } else {
+                    self.store_to_slot(&bval).ptr
+                };
+                return self.emit_inline_yield_call(
+                    &bmdecl,
+                    Some((self_ptr, bval.ty)),
+                    &[],
+                    args,
+                    block,
+                    &bsubst,
+                    &bmod,
+                    fctx,
+                );
+            }
             let found = self
                 .method_metas
                 .get(&(prim_name.to_string(), field.to_string()))
@@ -7440,34 +10335,58 @@ declare void @llvm.assume(i1)"#
         args: &[Arg],
         fctx: &mut FnEmitCtx,
     ) -> Val {
-        let mut arg_vals = Vec::new();
-        for (i, a) in args.iter().enumerate() {
-            let is_mut = meta
-                .params
-                .get(i)
-                .is_some_and(|(m, _, _)| *m == ParamMode::Mut);
-            if is_mut {
-                let inner = match &a.value.kind {
-                    ExprKind::Unary {
-                        op: UnaryOp::Mut,
-                        expr,
-                    } => expr.as_ref(),
-                    _ => &a.value,
-                };
-                if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
-                    arg_vals.push(Val { reg: ptr, ty });
-                    continue;
+        // Order positional & named arguments, filling omitted params from `param_defaults`!
+        let mut ordered: Vec<Option<&Arg>> = vec![None; meta.params.len()];
+        let mut pos_idx = 0usize;
+        for a in args {
+            if let Some(ref aname) = a.name {
+                if let Some(idx) = meta.params.iter().position(|(_, n, _)| n == aname) {
+                    ordered[idx] = Some(a);
+                }
+            } else {
+                while pos_idx < ordered.len() && ordered[pos_idx].is_some() {
+                    pos_idx += 1;
+                }
+                if pos_idx < ordered.len() {
+                    ordered[pos_idx] = Some(a);
+                    pos_idx += 1;
                 }
             }
-            let v = self.emit_expr(&a.value, fctx);
-            if meta
-                .params
-                .get(i)
-                .is_some_and(|(m, _, _)| *m == ParamMode::Take)
-            {
-                self.mark_expr_escaped(&a.value, fctx);
+        }
+        let mut arg_vals = Vec::with_capacity(meta.params.len());
+        for (i, (mode, _, pty)) in meta.params.iter().enumerate() {
+            if let Some(a) = ordered.get(i).copied().flatten() {
+                if *mode == ParamMode::Mut {
+                    let inner = match &a.value.kind {
+                        ExprKind::Unary {
+                            op: UnaryOp::Mut,
+                            expr,
+                        } => expr.as_ref(),
+                        _ => &a.value,
+                    };
+                    if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
+                        arg_vals.push(Val { reg: ptr, ty });
+                        continue;
+                    }
+                }
+                let prev = fctx.expected_ty.replace(pty.clone());
+                let v = self.emit_expr(&a.value, fctx);
+                fctx.expected_ty = prev;
+                if *mode == ParamMode::Take {
+                    self.mark_expr_escaped(&a.value, fctx);
+                }
+                arg_vals.push(v);
+            } else if let Some(def_expr) = meta.param_defaults.get(i).and_then(|d| d.as_ref()) {
+                let prev = fctx.expected_ty.replace(pty.clone());
+                let v = self.emit_expr(def_expr, fctx);
+                fctx.expected_ty = prev;
+                if *mode == ParamMode::Take {
+                    self.mark_expr_escaped(def_expr, fctx);
+                }
+                arg_vals.push(v);
+            } else {
+                arg_vals.push(self.zero_val(pty));
             }
-            arg_vals.push(v);
         }
         self.emit_direct_call_with_vals(meta, self_ptr, arg_vals, fctx)
     }
@@ -7627,7 +10546,7 @@ declare void @llvm.assume(i1)"#
         let drop_depth = fctx.drop_scopes.len();
         fctx.drop_scopes.push(Vec::new());
         fctx.loop_stack
-            .push((end_lbl.clone(), step_lbl.clone(), drop_depth));
+            .push((end_lbl.clone(), drop_depth, step_lbl.clone(), drop_depth));
         for s in &blk.body {
             self.emit_stmt(s, fctx);
         }
@@ -7815,7 +10734,7 @@ declare void @llvm.assume(i1)"#
         let drop_depth = fctx.drop_scopes.len();
         fctx.drop_scopes.push(Vec::new());
         fctx.loop_stack
-            .push((end_l.clone(), step_l.clone(), drop_depth));
+            .push((end_l.clone(), drop_depth, step_l.clone(), drop_depth));
         for s in &blk.body {
             self.emit_stmt(s, fctx);
         }
@@ -7865,29 +10784,37 @@ declare void @llvm.assume(i1)"#
         let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
         let direct_gep = Self::can_direct_gep_array_elem(elem_ty);
 
-        let res_elem_ty = elem_ty.clone();
-        let out_arr = self.alloc_agg(&CgTy::DmArray(Box::new(res_elem_ty.clone())));
-        let esz = res_elem_ty
-            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
-            .max(1);
-        writeln!(
-            self.body_ir,
-            "  call void @dm_rt_array_with_capacity(ptr {}, {sz} {esz}, {sz} {len})",
-            out_arr.reg
-        )
-        .unwrap();
+        // Allocate %DmArray up front (LLVM struct layout is identical for all element types!),
+        // emit the loop body into a staging buffer to capture the EXACT mapped element type `U`,
+        // then initialize `out_arr` with `sizeof(U)` before the loop!
+        let out_arr_reg = self.fresh_tmp();
+        writeln!(self.entry_allocas, "  {out_arr_reg} = alloca %DmArray").unwrap();
 
-        let idx = self.alloc_and_init_slot(&Val { reg: "0".to_string(), ty: CgTy::I64 });
+        let idx = self.alloc_and_init_slot(&Val {
+            reg: "0".to_string(),
+            ty: CgTy::I64,
+        });
         let cond_l = self.fresh_lbl("map_c");
         let body_l = self.fresh_lbl("map_b");
         let end_l = self.fresh_lbl("map_e");
+
+        let pre_loop_ir = std::mem::take(&mut self.body_ir);
 
         writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
         writeln!(self.body_ir, "{cond_l}:").unwrap();
         let i = self.load_slot(&idx);
         let cmp = self.fresh_tmp();
-        writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {}", i.reg, len64.reg).unwrap();
-        writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {cmp} = icmp slt i64 {}, {}",
+            i.reg, len64.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+        )
+        .unwrap();
 
         writeln!(self.body_ir, "{body_l}:").unwrap();
         let isz = self.coerce_size(i.clone());
@@ -7907,35 +10834,185 @@ declare void @llvm.assume(i1)"#
             )
             .unwrap();
         }
+        let saved_p0 = blk
+            .params
+            .first()
+            .and_then(|p| fctx.locals.get(p).cloned().map(|s| (p.clone(), s)));
         if let Some(p0) = blk.params.first() {
-            fctx.locals.insert(p0.clone(), LocalSlot { ptr: eptr, ty: elem_ty.clone() });
+            fctx.locals.insert(
+                p0.clone(),
+                LocalSlot {
+                    ptr: eptr,
+                    ty: elem_ty.clone(),
+                },
+            );
         }
-        let mut mapped = self.zero_val(&res_elem_ty);
-        for (bi, s) in blk.body.iter().enumerate() {
-            if bi + 1 == blk.body.len() {
-                if let StmtKind::Expr(e) = &s.kind {
-                    mapped = self.emit_expr(e, fctx);
-                    continue;
-                }
-            }
-            self.emit_stmt(s, fctx);
+        let prev_exp = fctx.expected_ty.take();
+        let mapped = self.emit_branch_stmts(&blk.body, fctx);
+        fctx.expected_ty = prev_exp;
+        if let Some(p0) = blk.params.first() {
+            fctx.locals.remove(p0);
         }
+        if let Some((p, s)) = saved_p0 {
+            fctx.locals.insert(p, s);
+        }
+        let res_elem_ty = if matches!(mapped.ty, CgTy::Void) {
+            elem_ty.clone()
+        } else {
+            mapped.ty.clone()
+        };
         let mc = self.coerce_val(mapped, &res_elem_ty);
         let ms = self.store_to_slot(&mc);
-        writeln!(self.body_ir, "  call void @dm_array_push(ptr {}, ptr {})", out_arr.reg, ms.ptr).unwrap();
+        writeln!(
+            self.body_ir,
+            "  call void @dm_array_push(ptr {out_arr_reg}, ptr {})",
+            ms.ptr
+        )
+        .unwrap();
         let ni = self.fresh_tmp();
         writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
         writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
         writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
 
         writeln!(self.body_ir, "{end_l}:").unwrap();
-        out_arr
+
+        let loop_ir = std::mem::replace(&mut self.body_ir, pre_loop_ir);
+        let esz = res_elem_ty
+            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .max(1);
+        writeln!(
+            self.body_ir,
+            "  call void @dm_rt_array_with_capacity(ptr {out_arr_reg}, {sz} {esz}, {sz} {len})"
+        )
+        .unwrap();
+        self.body_ir.push_str(&loop_ir);
+
+        Val {
+            reg: out_arr_reg,
+            ty: CgTy::DmArray(Box::new(res_elem_ty)),
+        }
     }
 
-    fn emit_array_select(
+    fn emit_array_flat_map(
         &mut self,
         arr_ptr: &str,
         elem_ty: &CgTy,
+        blk: &Block,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let sz = self.opts.target.size_ty();
+        let (data_ptr, len) = self.hoist_array_data_and_len(arr_ptr);
+        let len64 = self.from_size_val(len);
+        let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
+        let direct_gep = Self::can_direct_gep_array_elem(elem_ty);
+
+        let out_arr_reg = self.fresh_tmp();
+        writeln!(self.entry_allocas, "  {out_arr_reg} = alloca %DmArray").unwrap();
+
+        let idx = self.alloc_and_init_slot(&Val {
+            reg: "0".to_string(),
+            ty: CgTy::I64,
+        });
+        let cond_l = self.fresh_lbl("fmap_c");
+        let body_l = self.fresh_lbl("fmap_b");
+        let end_l = self.fresh_lbl("fmap_e");
+
+        let pre_loop_ir = std::mem::take(&mut self.body_ir);
+
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        writeln!(self.body_ir, "{cond_l}:").unwrap();
+        let i = self.load_slot(&idx);
+        let cmp = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {cmp} = icmp slt i64 {}, {}",
+            i.reg, len64.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{body_l}:").unwrap();
+        let isz = self.coerce_size(i.clone());
+        let eptr = self.fresh_tmp();
+        if direct_gep {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = getelementptr inbounds {elem_slot_ll}, ptr {data_ptr}, {sz} {}",
+                isz.reg
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = call ptr @dm_array_get_ptr(ptr {arr_ptr}, {sz} {})",
+                isz.reg
+            )
+            .unwrap();
+        }
+        let saved_p0 = blk
+            .params
+            .first()
+            .and_then(|p| fctx.locals.get(p).cloned().map(|s| (p.clone(), s)));
+        if let Some(p0) = blk.params.first() {
+            fctx.locals.insert(
+                p0.clone(),
+                LocalSlot {
+                    ptr: eptr,
+                    ty: elem_ty.clone(),
+                },
+            );
+        }
+        let prev_exp = fctx.expected_ty.take();
+        let sub_arr = self.emit_branch_stmts(&blk.body, fctx);
+        fctx.expected_ty = prev_exp;
+        if let Some(p0) = blk.params.first() {
+            fctx.locals.remove(p0);
+        }
+        if let Some((p, s)) = saved_p0 {
+            fctx.locals.insert(p, s);
+        }
+        let res_elem_ty = match &sub_arr.ty {
+            CgTy::DmArray(t) | CgTy::FixedArray(t, _) => (**t).clone(),
+            _ => elem_ty.clone(),
+        };
+        self.emit_push_spread_into_array(&out_arr_reg, &res_elem_ty, &sub_arr);
+        if self.is_droppable(&sub_arr.ty) {
+            self.emit_drop_call(&sub_arr.reg, &sub_arr.ty);
+        }
+
+        let ni = self.fresh_tmp();
+        writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+        writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+        writeln!(self.body_ir, "{end_l}:").unwrap();
+
+        let loop_ir = std::mem::replace(&mut self.body_ir, pre_loop_ir);
+        let esz = res_elem_ty
+            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .max(1);
+        writeln!(
+            self.body_ir,
+            "  call void @dm_rt_array_new(ptr {out_arr_reg}, {sz} {esz})"
+        )
+        .unwrap();
+        self.body_ir.push_str(&loop_ir);
+
+        Val {
+            reg: out_arr_reg,
+            ty: CgTy::DmArray(Box::new(res_elem_ty)),
+        }
+    }
+
+    fn emit_array_filter(
+        &mut self,
+        arr_ptr: &str,
+        elem_ty: &CgTy,
+        keep_when_true: bool,
         blk: &Block,
         fctx: &mut FnEmitCtx,
     ) -> Val {
@@ -7956,7 +11033,10 @@ declare void @llvm.assume(i1)"#
         )
         .unwrap();
 
-        let idx = self.alloc_and_init_slot(&Val { reg: "0".to_string(), ty: CgTy::I64 });
+        let idx = self.alloc_and_init_slot(&Val {
+            reg: "0".to_string(),
+            ty: CgTy::I64,
+        });
         let cond_l = self.fresh_lbl("sel_c");
         let body_l = self.fresh_lbl("sel_b");
         let keep_l = self.fresh_lbl("sel_k");
@@ -7967,8 +11047,17 @@ declare void @llvm.assume(i1)"#
         writeln!(self.body_ir, "{cond_l}:").unwrap();
         let i = self.load_slot(&idx);
         let cmp = self.fresh_tmp();
-        writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {}", i.reg, len64.reg).unwrap();
-        writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {cmp} = icmp slt i64 {}, {}",
+            i.reg, len64.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+        )
+        .unwrap();
 
         writeln!(self.body_ir, "{body_l}:").unwrap();
         let isz = self.coerce_size(i.clone());
@@ -7988,21 +11077,44 @@ declare void @llvm.assume(i1)"#
             )
             .unwrap();
         }
+        let saved_p0 = blk
+            .params
+            .first()
+            .and_then(|p| fctx.locals.get(p).cloned().map(|s| (p.clone(), s)));
         if let Some(p0) = blk.params.first() {
-            fctx.locals.insert(p0.clone(), LocalSlot { ptr: eptr.clone(), ty: elem_ty.clone() });
+            fctx.locals.insert(
+                p0.clone(),
+                LocalSlot {
+                    ptr: eptr.clone(),
+                    ty: elem_ty.clone(),
+                },
+            );
         }
-        let mut cond_val = Val { reg: "false".to_string(), ty: CgTy::I1 };
-        for (bi, s) in blk.body.iter().enumerate() {
-            if bi + 1 == blk.body.len() {
-                if let StmtKind::Expr(e) = &s.kind {
-                    cond_val = self.emit_expr(e, fctx);
-                    continue;
-                }
-            }
-            self.emit_stmt(s, fctx);
+        let prev_exp = fctx.expected_ty.take();
+        let cond_val = self.emit_branch_stmts(&blk.body, fctx);
+        fctx.expected_ty = prev_exp;
+        if let Some(p0) = blk.params.first() {
+            fctx.locals.remove(p0);
+        }
+        if let Some((p, s)) = saved_p0 {
+            fctx.locals.insert(p, s);
         }
         let ci1 = self.coerce_to_i1(&cond_val);
-        writeln!(self.body_ir, "  br i1 {}, label %{keep_l}, label %{step_l}", ci1.reg).unwrap();
+        if keep_when_true {
+            writeln!(
+                self.body_ir,
+                "  br i1 {}, label %{keep_l}, label %{step_l}",
+                ci1.reg
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  br i1 {}, label %{step_l}, label %{keep_l}",
+                ci1.reg
+            )
+            .unwrap();
+        }
 
         writeln!(self.body_ir, "{keep_l}:").unwrap();
         if matches!(elem_ty, CgTy::DmString) {
@@ -8020,8 +11132,12 @@ declare void @llvm.assume(i1)"#
             )
             .unwrap();
         } else {
-            writeln!(self.body_ir, "  call void @dm_array_push(ptr {}, ptr {eptr})", out_arr.reg)
-                .unwrap();
+            writeln!(
+                self.body_ir,
+                "  call void @dm_array_push(ptr {}, ptr {eptr})",
+                out_arr.reg
+            )
+            .unwrap();
         }
         writeln!(self.body_ir, "  br label %{step_l}").unwrap();
 
@@ -8050,12 +11166,24 @@ declare void @llvm.assume(i1)"#
         let direct_gep = Self::can_direct_gep_array_elem(elem_ty);
 
         let acc_init = match op {
-            "count" => Val { reg: "0".to_string(), ty: CgTy::I64 },
-            "any?" => Val { reg: "false".to_string(), ty: CgTy::I1 },
-            _ => Val { reg: "true".to_string(), ty: CgTy::I1 },
+            "count" => Val {
+                reg: "0".to_string(),
+                ty: CgTy::I64,
+            },
+            "any?" => Val {
+                reg: "false".to_string(),
+                ty: CgTy::I1,
+            },
+            _ => Val {
+                reg: "true".to_string(),
+                ty: CgTy::I1,
+            },
         };
         let acc = self.alloc_and_init_slot(&acc_init);
-        let idx = self.alloc_and_init_slot(&Val { reg: "0".to_string(), ty: CgTy::I64 });
+        let idx = self.alloc_and_init_slot(&Val {
+            reg: "0".to_string(),
+            ty: CgTy::I64,
+        });
 
         let cond_l = self.fresh_lbl("pred_c");
         let body_l = self.fresh_lbl("pred_b");
@@ -8066,8 +11194,17 @@ declare void @llvm.assume(i1)"#
         writeln!(self.body_ir, "{cond_l}:").unwrap();
         let i = self.load_slot(&idx);
         let cmp = self.fresh_tmp();
-        writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {}", i.reg, len64.reg).unwrap();
-        writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {cmp} = icmp slt i64 {}, {}",
+            i.reg, len64.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+        )
+        .unwrap();
 
         writeln!(self.body_ir, "{body_l}:").unwrap();
         let isz = self.coerce_size(i.clone());
@@ -8087,18 +11224,27 @@ declare void @llvm.assume(i1)"#
             )
             .unwrap();
         }
+        let saved_p0 = blk
+            .params
+            .first()
+            .and_then(|p| fctx.locals.get(p).cloned().map(|s| (p.clone(), s)));
         if let Some(p0) = blk.params.first() {
-            fctx.locals.insert(p0.clone(), LocalSlot { ptr: eptr, ty: elem_ty.clone() });
+            fctx.locals.insert(
+                p0.clone(),
+                LocalSlot {
+                    ptr: eptr,
+                    ty: elem_ty.clone(),
+                },
+            );
         }
-        let mut pval = Val { reg: "false".to_string(), ty: CgTy::I1 };
-        for (bi, s) in blk.body.iter().enumerate() {
-            if bi + 1 == blk.body.len() {
-                if let StmtKind::Expr(e) = &s.kind {
-                    pval = self.emit_expr(e, fctx);
-                    continue;
-                }
-            }
-            self.emit_stmt(s, fctx);
+        let prev_exp = fctx.expected_ty.take();
+        let pval = self.emit_branch_stmts(&blk.body, fctx);
+        fctx.expected_ty = prev_exp;
+        if let Some(p0) = blk.params.first() {
+            fctx.locals.remove(p0);
+        }
+        if let Some((p, s)) = saved_p0 {
+            fctx.locals.insert(p, s);
         }
         let pi1 = self.coerce_to_i1(&pval);
         match op {
@@ -8123,6 +11269,18 @@ declare void @llvm.assume(i1)"#
                 writeln!(self.body_ir, "  store i1 true, ptr {}", acc.ptr).unwrap();
                 writeln!(self.body_ir, "  br label %{end_l}").unwrap();
             }
+            "none?" => {
+                let hit_l = self.fresh_lbl("pred_none_hit");
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {}, label %{hit_l}, label %{step_l}",
+                    pi1.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "{hit_l}:").unwrap();
+                writeln!(self.body_ir, "  store i1 false, ptr {}", acc.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{end_l}").unwrap();
+            }
             _ => {
                 let fail_l = self.fresh_lbl("pred_all_fail");
                 writeln!(
@@ -8144,6 +11302,393 @@ declare void @llvm.assume(i1)"#
 
         writeln!(self.body_ir, "{end_l}:").unwrap();
         self.load_slot(&acc)
+    }
+
+    fn emit_array_find(
+        &mut self,
+        arr_ptr: &str,
+        elem_ty: &CgTy,
+        blk: &Block,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let sz = self.opts.target.size_ty();
+        let (data_ptr, len) = self.hoist_array_data_and_len(arr_ptr);
+        let len64 = self.from_size_val(len);
+        let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
+        let direct_gep = Self::can_direct_gep_array_elem(elem_ty);
+
+        let opt_ty = CgTy::Option(Box::new(elem_ty.clone()));
+        let res = self.zero_val(&opt_ty);
+        let idx = self.alloc_and_init_slot(&Val {
+            reg: "0".to_string(),
+            ty: CgTy::I64,
+        });
+
+        let cond_l = self.fresh_lbl("find_c");
+        let body_l = self.fresh_lbl("find_b");
+        let hit_l = self.fresh_lbl("find_h");
+        let step_l = self.fresh_lbl("find_s");
+        let end_l = self.fresh_lbl("find_e");
+
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        writeln!(self.body_ir, "{cond_l}:").unwrap();
+        let i = self.load_slot(&idx);
+        let cmp = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {cmp} = icmp slt i64 {}, {}",
+            i.reg, len64.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{body_l}:").unwrap();
+        let isz = self.coerce_size(i.clone());
+        let eptr = self.fresh_tmp();
+        if direct_gep {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = getelementptr inbounds {elem_slot_ll}, ptr {data_ptr}, {sz} {}",
+                isz.reg
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = call ptr @dm_array_get_ptr(ptr {arr_ptr}, {sz} {})",
+                isz.reg
+            )
+            .unwrap();
+        }
+        let saved_p0 = blk
+            .params
+            .first()
+            .and_then(|p| fctx.locals.get(p).cloned().map(|s| (p.clone(), s)));
+        if let Some(p0) = blk.params.first() {
+            fctx.locals.insert(
+                p0.clone(),
+                LocalSlot {
+                    ptr: eptr.clone(),
+                    ty: elem_ty.clone(),
+                },
+            );
+        }
+        let prev_exp = fctx.expected_ty.take();
+        let pval = self.emit_branch_stmts(&blk.body, fctx);
+        fctx.expected_ty = prev_exp;
+        if let Some(p0) = blk.params.first() {
+            fctx.locals.remove(p0);
+        }
+        if let Some((p, s)) = saved_p0 {
+            fctx.locals.insert(p, s);
+        }
+        let pi1 = self.coerce_to_i1(&pval);
+        writeln!(
+            self.body_ir,
+            "  br i1 {}, label %{hit_l}, label %{step_l}",
+            pi1.reg
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{hit_l}:").unwrap();
+        let found_val = if matches!(elem_ty, CgTy::DmString) {
+            let cloned = self.alloc_agg(&CgTy::DmString);
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_string_clone(ptr {}, ptr {eptr})",
+                cloned.reg
+            )
+            .unwrap();
+            cloned
+        } else {
+            self.load_slot(&LocalSlot {
+                ptr: eptr,
+                ty: elem_ty.clone(),
+            })
+        };
+        let some_v = self.make_some(found_val);
+        self.store_into_ptr(&res.reg, &some_v);
+        writeln!(self.body_ir, "  br label %{end_l}").unwrap();
+
+        writeln!(self.body_ir, "{step_l}:").unwrap();
+        let ni = self.fresh_tmp();
+        writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+        writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+        writeln!(self.body_ir, "{end_l}:").unwrap();
+        res
+    }
+
+    fn emit_array_reduce(
+        &mut self,
+        arr_ptr: &str,
+        elem_ty: &CgTy,
+        args: &[Arg],
+        blk: &Block,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let sz = self.opts.target.size_ty();
+        let (data_ptr, len) = self.hoist_array_data_and_len(arr_ptr);
+        let len64 = self.from_size_val(len);
+        let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
+        let direct_gep = Self::can_direct_gep_array_elem(elem_ty);
+
+        let (acc, start_idx) = if let Some(init_arg) = args.first() {
+            let iv = self.emit_expr(&init_arg.value, fctx);
+            if self.is_droppable(&iv.ty) {
+                self.mark_expr_escaped(&init_arg.value, fctx);
+            }
+            (self.alloc_and_init_slot(&iv), "0".to_string())
+        } else {
+            let z = self.zero_val(elem_ty);
+            let slot = self.alloc_and_init_slot(&z);
+            let has_first = self.fresh_tmp();
+            let init_l = self.fresh_lbl("red_init");
+            let cont_l = self.fresh_lbl("red_cont");
+            writeln!(self.body_ir, "  {has_first} = icmp sgt i64 {}, 0", len64.reg).unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {has_first}, label %{init_l}, label %{cont_l}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "{init_l}:").unwrap();
+            let p0 = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {p0} = call ptr @dm_array_get_ptr(ptr {arr_ptr}, {sz} 0)"
+            )
+            .unwrap();
+            let v0 = self.load_slot(&LocalSlot {
+                ptr: p0,
+                ty: elem_ty.clone(),
+            });
+            self.store_into_ptr(&slot.ptr, &v0);
+            writeln!(self.body_ir, "  br label %{cont_l}").unwrap();
+            writeln!(self.body_ir, "{cont_l}:").unwrap();
+            (slot, "1".to_string())
+        };
+
+        let idx = self.alloc_and_init_slot(&Val {
+            reg: start_idx,
+            ty: CgTy::I64,
+        });
+        let cond_l = self.fresh_lbl("red_c");
+        let body_l = self.fresh_lbl("red_b");
+        let end_l = self.fresh_lbl("red_e");
+
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        writeln!(self.body_ir, "{cond_l}:").unwrap();
+        let i = self.load_slot(&idx);
+        let cmp = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {cmp} = icmp slt i64 {}, {}",
+            i.reg, len64.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{body_l}:").unwrap();
+        let isz = self.coerce_size(i.clone());
+        let eptr = self.fresh_tmp();
+        if direct_gep {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = getelementptr inbounds {elem_slot_ll}, ptr {data_ptr}, {sz} {}",
+                isz.reg
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = call ptr @dm_array_get_ptr(ptr {arr_ptr}, {sz} {})",
+                isz.reg
+            )
+            .unwrap();
+        }
+        let saved_p0 = blk
+            .params
+            .first()
+            .and_then(|p| fctx.locals.get(p).cloned().map(|s| (p.clone(), s)));
+        let saved_p1 = blk
+            .params
+            .get(1)
+            .and_then(|p| fctx.locals.get(p).cloned().map(|s| (p.clone(), s)));
+        if let Some(p0) = blk.params.first() {
+            fctx.locals.insert(p0.clone(), acc.clone());
+        }
+        if let Some(p1) = blk.params.get(1) {
+            fctx.locals.insert(
+                p1.clone(),
+                LocalSlot {
+                    ptr: eptr,
+                    ty: elem_ty.clone(),
+                },
+            );
+        }
+        let prev_exp = fctx.expected_ty.replace(acc.ty.clone());
+        let next_acc = self.emit_branch_stmts(&blk.body, fctx);
+        fctx.expected_ty = prev_exp;
+        if let Some(p0) = blk.params.first() {
+            fctx.locals.remove(p0);
+        }
+        if let Some(p1) = blk.params.get(1) {
+            fctx.locals.remove(p1);
+        }
+        if let Some((p, s)) = saved_p0 {
+            fctx.locals.insert(p, s);
+        }
+        if let Some((p, s)) = saved_p1 {
+            fctx.locals.insert(p, s);
+        }
+        let coerced = self.coerce_val(next_acc, &acc.ty);
+        self.store_into_ptr(&acc.ptr, &coerced);
+
+        let ni = self.fresh_tmp();
+        writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+        writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+        writeln!(self.body_ir, "{end_l}:").unwrap();
+        self.load_slot(&acc)
+    }
+
+    fn emit_array_take_drop(
+        &mut self,
+        arr_ptr: &str,
+        elem_ty: &CgTy,
+        n_val: Val,
+        is_take: bool,
+    ) -> Val {
+        let sz = self.opts.target.size_ty();
+        let (data_ptr, len) = self.hoist_array_data_and_len(arr_ptr);
+        let len64 = self.from_size_val(len);
+        let n64 = self.coerce_val(n_val, &CgTy::I64);
+        // Clamp n to [0, len64]
+        let neg_cmp = self.fresh_tmp();
+        let n_pos = self.fresh_tmp();
+        let hi_cmp = self.fresh_tmp();
+        let n_clamped = self.fresh_tmp();
+        writeln!(self.body_ir, "  {neg_cmp} = icmp slt i64 {}, 0", n64.reg).unwrap();
+        writeln!(
+            self.body_ir,
+            "  {n_pos} = select i1 {neg_cmp}, i64 0, i64 {}",
+            n64.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {hi_cmp} = icmp sgt i64 {n_pos}, {}",
+            len64.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {n_clamped} = select i1 {hi_cmp}, i64 {}, i64 {n_pos}",
+            len64.reg
+        )
+        .unwrap();
+
+        let (start_reg, end_reg) = if is_take {
+            ("0".to_string(), n_clamped)
+        } else {
+            (n_clamped, len64.reg)
+        };
+
+        let out_arr = self.alloc_agg(&CgTy::DmArray(Box::new(elem_ty.clone())));
+        let esz = elem_ty
+            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .max(1);
+        writeln!(
+            self.body_ir,
+            "  call void @dm_rt_array_new(ptr {}, {sz} {esz})",
+            out_arr.reg
+        )
+        .unwrap();
+
+        let idx = self.alloc_and_init_slot(&Val {
+            reg: start_reg,
+            ty: CgTy::I64,
+        });
+        let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
+        let direct_gep = Self::can_direct_gep_array_elem(elem_ty);
+
+        let cond_l = self.fresh_lbl("td_c");
+        let body_l = self.fresh_lbl("td_b");
+        let end_l = self.fresh_lbl("td_e");
+
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        writeln!(self.body_ir, "{cond_l}:").unwrap();
+        let i = self.load_slot(&idx);
+        let cmp = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {cmp} = icmp slt i64 {}, {end_reg}",
+            i.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{body_l}:").unwrap();
+        let isz = self.coerce_size(i.clone());
+        let eptr = self.fresh_tmp();
+        if direct_gep {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = getelementptr inbounds {elem_slot_ll}, ptr {data_ptr}, {sz} {}",
+                isz.reg
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  {eptr} = call ptr @dm_array_get_ptr(ptr {arr_ptr}, {sz} {})",
+                isz.reg
+            )
+            .unwrap();
+        }
+        if matches!(elem_ty, CgTy::DmString) {
+            let cloned = self.alloc_agg(&CgTy::DmString);
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_string_clone(ptr {}, ptr {eptr})",
+                cloned.reg
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  call void @dm_array_push(ptr {}, ptr {})",
+                out_arr.reg, cloned.reg
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  call void @dm_array_push(ptr {}, ptr {eptr})",
+                out_arr.reg
+            )
+            .unwrap();
+        }
+        let ni = self.fresh_tmp();
+        writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+        writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+        writeln!(self.body_ir, "{end_l}:").unwrap();
+        out_arr
     }
 
     // ==================== Option / Result / Error Operators / If / Match ====================
@@ -8463,6 +12008,72 @@ declare void @llvm.assume(i1)"#
             }
         }
 
+        if let OrFallback::Block(stmts) = fallback {
+            let ok_lbl = self.fresh_lbl("or_ok");
+            let fail_lbl = self.fresh_lbl("or_fail");
+            let merge_lbl = self.fresh_lbl("or_merge");
+            let mut res_slot = if !matches!(payload_ty, CgTy::Void) {
+                Some(self.alloc_agg(&payload_ty))
+            } else {
+                None
+            };
+            writeln!(
+                self.body_ir,
+                "  br i1 {}, label %{ok_lbl}, label %{fail_lbl}",
+                is_ok.reg
+            )
+            .unwrap();
+
+            writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+            let ok_val = if let Some(ref ll) = agg_ll {
+                self.load_agg_field(ll, &v.reg, 1, &payload_ty)
+            } else {
+                v.clone()
+            };
+            if let Some(ref rs) = res_slot {
+                self.store_into_ptr(&rs.reg, &ok_val);
+            }
+            writeln!(self.body_ir, "  br label %{merge_lbl}").unwrap();
+
+            writeln!(self.body_ir, "{fail_lbl}:").unwrap();
+            fctx.terminated = false;
+            let prev_exp = if !matches!(payload_ty, CgTy::Void) {
+                fctx.expected_ty.replace(payload_ty.clone())
+            } else {
+                fctx.expected_ty.clone()
+            };
+            let fb_val = self.emit_branch_stmts(stmts, fctx);
+            fctx.expected_ty = prev_exp;
+            if !fctx.terminated {
+                if let Some(ref rs) = res_slot {
+                    if !matches!(fb_val.ty, CgTy::Void) {
+                        let c = self.coerce_val(fb_val, &rs.ty);
+                        self.store_into_ptr(&rs.reg, &c);
+                    }
+                } else if !matches!(fb_val.ty, CgTy::Void) {
+                    let s = self.alloc_and_init_slot(&fb_val);
+                    res_slot = Some(Val {
+                        reg: s.ptr,
+                        ty: s.ty,
+                    });
+                }
+                writeln!(self.body_ir, "  br label %{merge_lbl}").unwrap();
+            }
+            fctx.terminated = false;
+            writeln!(self.body_ir, "{merge_lbl}:").unwrap();
+            return if let Some(rs) = res_slot {
+                self.load_slot(&LocalSlot {
+                    ptr: rs.reg,
+                    ty: rs.ty,
+                })
+            } else {
+                Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::Void,
+                }
+            };
+        }
+
         let ok_lbl = self.fresh_lbl("or_ok");
         let fail_lbl = self.fresh_lbl("or_fail");
         writeln!(
@@ -8485,14 +12096,14 @@ declare void @llvm.assume(i1)"#
                 self.emit_return_val(rv, fctx);
             }
             OrFallback::Break => {
-                if let Some((break_lbl, _, drop_depth)) = fctx.loop_stack.last().cloned() {
+                if let Some((break_lbl, drop_depth, _, _)) = fctx.loop_stack.last().cloned() {
                     self.emit_drop_scopes_from(fctx, drop_depth);
                     writeln!(self.body_ir, "  br label %{break_lbl}").unwrap();
                     fctx.terminated = true;
                 }
             }
             OrFallback::Next => {
-                if let Some((_, cont_lbl, drop_depth)) = fctx.loop_stack.last().cloned() {
+                if let Some((_, _, cont_lbl, drop_depth)) = fctx.loop_stack.last().cloned() {
                     self.emit_drop_scopes_from(fctx, drop_depth);
                     writeln!(self.body_ir, "  br label %{cont_lbl}").unwrap();
                     fctx.terminated = true;
@@ -8504,15 +12115,7 @@ declare void @llvm.assume(i1)"#
                     writeln!(self.body_ir, "  br label %{ok_lbl}").unwrap();
                 }
             }
-            OrFallback::Block(stmts) => {
-                // TODO(swarm-sugar): implement `or do ... end` fallback block codegen
-                for s in stmts {
-                    self.emit_stmt(s, fctx);
-                }
-                if !fctx.terminated {
-                    writeln!(self.body_ir, "  br label %{ok_lbl}").unwrap();
-                }
-            }
+            OrFallback::Block(_) => unreachable!(),
         }
 
         writeln!(self.body_ir, "{ok_lbl}:").unwrap();
@@ -8549,10 +12152,7 @@ declare void @llvm.assume(i1)"#
                     }
                 }
             }
-            Pattern::Variant { .. } => {}
-            Pattern::Or(_) | Pattern::Range { .. } => {
-                // TODO(swarm-sugar): implement `Pattern::Or` and `Pattern::Range` bindings
-            }
+            Pattern::Variant { .. } | Pattern::Or(_) | Pattern::Range { .. } => {}
         }
     }
 
@@ -8625,6 +12225,11 @@ declare void @llvm.assume(i1)"#
         )
         .unwrap();
 
+        let nil_guard = match cond {
+            IfCond::Expr(e) => Self::detect_option_nil_guard(e),
+            IfCond::Binding { .. } => None,
+        };
+
         // Emit `then`
         writeln!(self.body_ir, "{then_lbl}:").unwrap();
         fctx.terminated = false;
@@ -8637,7 +12242,22 @@ declare void @llvm.assume(i1)"#
             };
             self.bind_runtime_pattern(&pat, payload, fctx, &mut saved_binds);
         }
+        let then_narrow_saved = if let Some((ref vname, true)) = nil_guard {
+            let prev_orig = fctx.narrowed_option_origins.get(vname).cloned();
+            self.narrow_option_local(vname, fctx)
+                .map(|old_slot| (vname.clone(), old_slot, prev_orig))
+        } else {
+            None
+        };
         let mut then_val = self.emit_branch_stmts(then_branch, fctx);
+        if let Some((vname, old_slot, prev_orig)) = then_narrow_saved {
+            fctx.locals.insert(vname.clone(), old_slot);
+            if let Some(po) = prev_orig {
+                fctx.narrowed_option_origins.insert(vname, po);
+            } else {
+                fctx.narrowed_option_origins.remove(&vname);
+            }
+        }
         Self::restore_pattern_bindings(fctx, saved_binds);
         if let Some(exp) = fctx.expected_ty.clone() {
             if !matches!(exp, CgTy::Void) && !matches!(then_val.ty, CgTy::Void) {
@@ -8680,6 +12300,13 @@ declare void @llvm.assume(i1)"#
         // Emit `else` / `elsif`
         writeln!(self.body_ir, "{else_lbl}:").unwrap();
         fctx.terminated = false;
+        let else_narrow_saved = if let Some((ref vname, false)) = nil_guard {
+            let prev_orig = fctx.narrowed_option_origins.get(vname).cloned();
+            self.narrow_option_local(vname, fctx)
+                .map(|old_slot| (vname.clone(), old_slot, prev_orig))
+        } else {
+            None
+        };
         let else_val = if !elsifs.is_empty() {
             let (ec, eb) = &elsifs[0];
             self.emit_if(ec, eb, &elsifs[1..], else_branch, fctx)
@@ -8691,6 +12318,14 @@ declare void @llvm.assume(i1)"#
                 ty: CgTy::Void,
             }
         };
+        if let Some((vname, old_slot, prev_orig)) = else_narrow_saved {
+            fctx.locals.insert(vname.clone(), old_slot);
+            if let Some(po) = prev_orig {
+                fctx.narrowed_option_origins.insert(vname, po);
+            } else {
+                fctx.narrowed_option_origins.remove(&vname);
+            }
+        }
         let else_term = fctx.terminated;
         let mut upgraded_slot: Option<LocalSlot> = None;
         if !else_term {
@@ -8723,6 +12358,12 @@ declare void @llvm.assume(i1)"#
 
         fctx.terminated = false;
         writeln!(self.body_ir, "{merge_lbl}:").unwrap();
+        // Post-guard narrowing: `if x == nil; return ...; end` (or `if x.none?; return ...; end`)
+        if then_term && elsifs.is_empty() && else_branch.is_none() {
+            if let Some((ref vname, false)) = nil_guard {
+                let _ = self.narrow_option_local(vname, fctx);
+            }
+        }
         if let (Some(flag), Some(uslot)) = (took_then_flag, upgraded_slot) {
             let fv = self.fresh_tmp();
             let zero_lbl = self.fresh_lbl("if_zero_none");
@@ -8758,6 +12399,13 @@ declare void @llvm.assume(i1)"#
     }
 
     fn emit_branch_stmts(&mut self, stmts: &[Stmt], fctx: &mut FnEmitCtx) -> Val {
+        let saved_narrowed = fctx.narrowed_option_origins.clone();
+        let saved_narrowed_slots: Vec<(String, Option<LocalSlot>)> = fctx
+            .locals
+            .iter()
+            .filter(|(_, s)| matches!(s.ty, CgTy::Option(_)))
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect();
         fctx.drop_scopes.push(Vec::new());
         let mut last = Val {
             reg: "0".to_string(),
@@ -8780,6 +12428,15 @@ declare void @llvm.assume(i1)"#
         let branch_drops = fctx.drop_scopes.pop().unwrap_or_default();
         if !fctx.terminated {
             self.emit_drop_scope_vars(&branch_drops);
+        }
+        // Restore any Option locals narrowed strictly inside this branch so narrowing doesn't leak out
+        for (k, orig) in saved_narrowed_slots {
+            if !saved_narrowed.contains_key(&k) && fctx.narrowed_option_origins.contains_key(&k) {
+                if let Some(s) = orig {
+                    fctx.locals.insert(k.clone(), s);
+                }
+                fctx.narrowed_option_origins.remove(&k);
+            }
         }
         last
     }
@@ -8879,6 +12536,9 @@ declare void @llvm.assume(i1)"#
             drop_scopes: vec![Vec::new()],
             task_scopes: Vec::new(),
             loop_stack: Vec::new(),
+            yield_stack: Vec::new(),
+            inline_ret_stack: Vec::new(),
+            narrowed_option_origins: HashMap::new(),
             terminated: false,
             subst: fctx.subst.clone(),
             expected_ty: None,
@@ -9014,8 +12674,14 @@ declare void @llvm.assume(i1)"#
                 Self::collect_expr_idents(e, out)
             }
             StmtKind::Assign { target, value, .. } => {
-                if let AssignTarget::Expr(lhs) = target {
-                    Self::collect_expr_idents(lhs, out);
+                match target {
+                    AssignTarget::Expr(lhs) => Self::collect_expr_idents(lhs, out),
+                    AssignTarget::Multi(targets) => {
+                        for t in targets {
+                            Self::collect_expr_idents(t, out);
+                        }
+                    }
+                    AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => {}
                 }
                 Self::collect_expr_idents(value, out);
             }
@@ -9044,7 +12710,6 @@ declare void @llvm.assume(i1)"#
                 }
             }
             StmtKind::For { iter, body, .. } => {
-                // TODO(swarm-sugar): collect captured idents inside `for` loops
                 Self::collect_expr_idents(iter, out);
                 for s in body {
                     Self::collect_stmt_idents(s, out);
@@ -9150,6 +12815,11 @@ declare void @llvm.assume(i1)"#
                     OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
                         Self::collect_expr_idents(e, out)
                     }
+                    OrFallback::Block(stmts) => {
+                        for s in stmts {
+                            Self::collect_stmt_idents(s, out);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -9163,13 +12833,50 @@ declare void @llvm.assume(i1)"#
                 Self::collect_expr_idents(domain, out);
                 Self::collect_expr_idents(body, out);
             }
+            ExprKind::StructUpdate { base, updates } => {
+                Self::collect_expr_idents(base, out);
+                for (_, e) in updates {
+                    Self::collect_expr_idents(e, out);
+                }
+            }
+            ExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    Self::collect_expr_idents(k, out);
+                    Self::collect_expr_idents(v, out);
+                }
+            }
+            ExprKind::Yield(args) => {
+                for a in args {
+                    Self::collect_expr_idents(a, out);
+                }
+            }
+            ExprKind::Spread(inner) => Self::collect_expr_idents(inner, out),
             _ => {}
         }
     }
 
     fn emit_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], fctx: &mut FnEmitCtx) -> Val {
         let prev_exp = fctx.expected_ty.take();
-        let sv = self.emit_expr(scrutinee, fctx);
+        let has_opt_arm = arms.iter().any(|a| match &a.pattern {
+            Pattern::Variant { path, .. } => {
+                matches!(path.last().map(|s| s.as_str()), Some("Some" | "None"))
+            }
+            Pattern::Literal(e) => matches!(e.kind, ExprKind::Nil),
+            _ => false,
+        });
+        let sv = if has_opt_arm {
+            if let ExprKind::Ident(name) = &scrutinee.kind {
+                if let Some(orig) = fctx.narrowed_option_origins.get(name).cloned() {
+                    self.load_slot(&orig)
+                } else {
+                    self.emit_expr(scrutinee, fctx)
+                }
+            } else {
+                self.emit_expr(scrutinee, fctx)
+            }
+        } else {
+            self.emit_expr(scrutinee, fctx)
+        };
         fctx.expected_ty = prev_exp;
         let merge_lbl = self.fresh_lbl("match_end");
         let mut res_slot: Option<LocalSlot> = None;
@@ -9331,9 +13038,25 @@ declare void @llvm.assume(i1)"#
                     arm_payload_binds.push((arm.pattern.clone(), sv.clone()));
                     writeln!(self.body_ir, "  br label %{arm_lbl}").unwrap();
                 }
-                Pattern::Or(_) | Pattern::Range { .. } => {
-                    // TODO(swarm-sugar): implement `Pattern::Or` and `Pattern::Range` match codegen
-                    writeln!(self.body_ir, "  br label %{next_lbl}").unwrap();
+                Pattern::Range {
+                    start,
+                    end,
+                    inclusive,
+                } => {
+                    self.emit_pattern_range_branch(
+                        &sv, start, end, *inclusive, &arm_lbl, &next_lbl, fctx,
+                    );
+                }
+                Pattern::Or(pats) => {
+                    self.emit_pattern_or_branch(
+                        pats,
+                        &sv,
+                        hoisted_tag_i8.as_deref(),
+                        hoisted_tag_i32.as_deref(),
+                        &arm_lbl,
+                        &next_lbl,
+                        fctx,
+                    );
                 }
             }
 
@@ -9407,6 +13130,171 @@ declare void @llvm.assume(i1)"#
             Val {
                 reg: "0".to_string(),
                 ty: CgTy::Void,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_pattern_range_branch(
+        &mut self,
+        sv: &Val,
+        start: &Expr,
+        end: &Expr,
+        inclusive: bool,
+        arm_lbl: &str,
+        next_lbl: &str,
+        fctx: &mut FnEmitCtx,
+    ) {
+        let lo = self.emit_expr(start, fctx);
+        let hi = self.emit_expr(end, fctx);
+        let c1 = self.emit_binop(BinOp::Ge, sv.clone(), lo);
+        let c2 = self.emit_binop(if inclusive { BinOp::Le } else { BinOp::Lt }, sv.clone(), hi);
+        let both = self.emit_binop(BinOp::And, c1, c2);
+        writeln!(
+            self.body_ir,
+            "  br i1 {}, label %{arm_lbl}, label %{next_lbl}",
+            both.reg
+        )
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_pattern_or_branch(
+        &mut self,
+        pats: &[Pattern],
+        sv: &Val,
+        hoisted_tag_i8: Option<&str>,
+        hoisted_tag_i32: Option<&str>,
+        arm_lbl: &str,
+        next_lbl: &str,
+        fctx: &mut FnEmitCtx,
+    ) {
+        if pats.is_empty() {
+            writeln!(self.body_ir, "  br label %{next_lbl}").unwrap();
+            return;
+        }
+        for (idx, subpat) in pats.iter().enumerate() {
+            let sub_next = if idx + 1 == pats.len() {
+                next_lbl.to_string()
+            } else {
+                self.fresh_lbl("or_pat_n")
+            };
+            match subpat {
+                Pattern::Wildcard | Pattern::Ident(_) => {
+                    writeln!(self.body_ir, "  br label %{arm_lbl}").unwrap();
+                }
+                Pattern::Literal(le) => {
+                    if matches!(le.kind, ExprKind::Nil) {
+                        if let Some(tag) = hoisted_tag_i8 {
+                            let cmp = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {cmp} = icmp eq i8 {tag}, 0").unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  br i1 {cmp}, label %{arm_lbl}, label %{sub_next}"
+                            )
+                            .unwrap();
+                        } else {
+                            writeln!(self.body_ir, "  br label %{sub_next}").unwrap();
+                        }
+                    } else {
+                        let lv = self.emit_expr(le, fctx);
+                        let cmp = self.emit_binop(BinOp::Eq, sv.clone(), lv);
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {}, label %{arm_lbl}, label %{sub_next}",
+                            cmp.reg
+                        )
+                        .unwrap();
+                    }
+                }
+                Pattern::Range {
+                    start,
+                    end,
+                    inclusive,
+                } => {
+                    self.emit_pattern_range_branch(
+                        sv, start, end, *inclusive, arm_lbl, &sub_next, fctx,
+                    );
+                }
+                Pattern::Variant { path, .. } => {
+                    let vname = path.last().map(|s| s.as_str()).unwrap_or("");
+                    match &sv.ty {
+                        CgTy::Option(_) => {
+                            let tag = hoisted_tag_i8.unwrap();
+                            let exp = if vname == "Some" { 1 } else { 0 };
+                            let cmp = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {cmp} = icmp eq i8 {tag}, {exp}").unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  br i1 {cmp}, label %{arm_lbl}, label %{sub_next}"
+                            )
+                            .unwrap();
+                        }
+                        CgTy::Result(_, _) => {
+                            let tag = hoisted_tag_i8.unwrap();
+                            let exp = if vname == "Ok" { 1 } else { 0 };
+                            let cmp = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {cmp} = icmp eq i8 {tag}, {exp}").unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  br i1 {cmp}, label %{arm_lbl}, label %{sub_next}"
+                            )
+                            .unwrap();
+                        }
+                        CgTy::PayloadEnum(ename) => {
+                            let vtag = self
+                                .payload_enums
+                                .get(ename)
+                                .and_then(|l| l.variants.get(vname))
+                                .map(|(t, _)| *t)
+                                .unwrap_or(0);
+                            let tag = hoisted_tag_i32.unwrap();
+                            let cmp = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {cmp} = icmp eq i32 {tag}, {vtag}").unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  br i1 {cmp}, label %{arm_lbl}, label %{sub_next}"
+                            )
+                            .unwrap();
+                        }
+                        CgTy::Enum(ename) => {
+                            let tag = self
+                                .enums
+                                .get(ename)
+                                .and_then(|m| m.get(vname))
+                                .copied()
+                                .unwrap_or(0);
+                            let cmp = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {cmp} = icmp eq i32 {}, {tag}", sv.reg)
+                                .unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  br i1 {cmp}, label %{arm_lbl}, label %{sub_next}"
+                            )
+                            .unwrap();
+                        }
+                        _ => {
+                            writeln!(self.body_ir, "  br label %{sub_next}").unwrap();
+                        }
+                    }
+                }
+                Pattern::Or(inner) => {
+                    self.emit_pattern_or_branch(
+                        inner,
+                        sv,
+                        hoisted_tag_i8,
+                        hoisted_tag_i32,
+                        arm_lbl,
+                        &sub_next,
+                        fctx,
+                    );
+                }
+                Pattern::Tuple(_) => {
+                    writeln!(self.body_ir, "  br label %{arm_lbl}").unwrap();
+                }
+            }
+            if idx + 1 < pats.len() {
+                writeln!(self.body_ir, "{sub_next}:").unwrap();
             }
         }
     }
@@ -9744,6 +13632,26 @@ struct DropVar {
     flag_ptr: String,
 }
 
+#[derive(Debug, Clone)]
+struct InlineRetFrame {
+    end_lbl: String,
+    res_slot: Option<LocalSlot>,
+    ret_ty: CgTy,
+    base_drop_depth: usize,
+}
+
+#[derive(Debug, Clone)]
+struct YieldTarget {
+    block: Block,
+    caller_locals: HashMap<String, LocalSlot>,
+    caller_narrowed: HashMap<String, LocalSlot>,
+    caller_owner: Option<String>,
+    caller_subst: HashMap<String, CgTy>,
+    caller_mod: String,
+    caller_loop_stack: Vec<(String, usize, String, usize)>,
+    caller_inline_ret_stack: Vec<InlineRetFrame>,
+}
+
 struct FnEmitCtx {
     fn_name: String,
     llvm_name: String,
@@ -9757,7 +13665,10 @@ struct FnEmitCtx {
     defers: Vec<Vec<Stmt>>,
     drop_scopes: Vec<Vec<DropVar>>,
     task_scopes: Vec<Vec<String>>,
-    loop_stack: Vec<(String, String, usize)>, // (break_lbl, continue_lbl, drop_depth)
+    loop_stack: Vec<(String, usize, String, usize)>, // (break_lbl, break_drop_depth, cont_lbl, cont_drop_depth)
+    yield_stack: Vec<YieldTarget>,
+    inline_ret_stack: Vec<InlineRetFrame>,
+    narrowed_option_origins: HashMap<String, LocalSlot>,
     terminated: bool,
     subst: HashMap<String, CgTy>,
     expected_ty: Option<CgTy>,
@@ -11564,5 +15475,1045 @@ end
 
         let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
         assert_eq!(stdout, "PHASE0_REDESIGN_OK");
+    }
+
+    #[test]
+    fn sugar_extend_builtins_and_structs_native() {
+        let dm_src = r#"
+module SugarExtendTest
+
+struct Duration
+  nanos: Int64
+end
+
+extend Int64
+  def ms -> Duration
+    Duration.new(nanos: self * 1_000_000)
+  end
+
+  def seconds -> Duration
+    Duration.new(nanos: self * 1_000_000_000)
+  end
+
+  def kb -> Int64
+    self * 1024
+  end
+
+  def mb -> Int64
+    self * 1024 * 1024
+  end
+end
+
+extend UInt64
+  def kb -> UInt64
+    self * 1024_u64
+  end
+end
+
+extend Duration
+  def to_ms -> Int64
+    @nanos / 1_000_000
+  end
+end
+
+def main -> Int64
+  d1 = 5.seconds
+  d2 = 200.ms
+  assert(d1.to_ms == 5000)
+  assert(d2.to_ms == 200)
+  assert(64.kb == 65536)
+  assert(16.mb == 16777216)
+  assert(4_u64.kb == 4096_u64)
+  puts "EXTEND_OK"
+  0
+end
+"#;
+        let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+        assert_eq!(stdout, "EXTEND_OK");
+    }
+
+    #[test]
+    fn sugar_for_in_ranges_arrays_strings_iterators_and_yield_native() {
+        let dm_src = r#"
+module SugarForAndYieldTest
+
+struct CountUp
+  cur: Int64
+  stop: Int64
+end
+
+impl CountUp
+  def next! -> Option[Int64]
+    if @cur < @stop
+      v = @cur
+      @cur = @cur + 1
+      Some(v)
+    else
+      None
+    end
+  end
+end
+
+struct SpanRange
+  lo: Int64
+  hi: Int64
+end
+
+impl SpanRange
+  def each
+    i = @lo
+    while i <= @hi
+      yield i
+      i += 1
+    end
+  end
+
+  def select_vals -> Array[Int64]
+    out = Array[Int64].new
+    each do |x|
+      if yield(x)
+        out.push!(x)
+      end
+    end
+    out
+  end
+
+  def find_val -> Option[Int64]
+    each do |x|
+      if yield(x)
+        return Some(x)
+      end
+    end
+    None
+  end
+end
+
+def repeat(n: Int64)
+  i = 0
+  while i < n
+    yield i
+    i += 1
+  end
+end
+
+def main -> Int64
+  # 1. for .. in inclusive (.., ..=) and exclusive (...) ranges with break/next
+  s_incl = 0
+  for i in 1..5
+    s_incl += i
+  end
+  assert(s_incl == 15)
+
+  s_incl2 = 0
+  for i in 1..=5
+    next if i == 3
+    s_incl2 += i
+  end
+  assert(s_incl2 == 12)
+
+  s_excl = 0
+  for i in 0...10
+    break if i == 5
+    s_excl += i
+  end
+  assert(s_excl == 10)
+
+  # 2. for in Array[Int64], Array[String], tuple destructuring
+  nums = [10, 20, 30, 40]
+  sum_arr = 0
+  for x in nums
+    sum_arr += x
+  end
+  assert(sum_arr == 100)
+
+  pairs = [(1, 10), (2, 20), (3, 30)]
+  psum = 0
+  for (a, b) in pairs
+    psum += a * b
+  end
+  assert(psum == 140)
+
+  # 3. for in FixedArray
+  fa: FixedArray[Int64, 3] = FixedArray.filled(0)
+  fa[0] = 10
+  fa[1] = 20
+  fa[2] = 30
+  fa_sum = 0
+  for v in fa
+    fa_sum += v
+  end
+  assert(fa_sum == 60)
+
+  # 4. for in String (yields UInt8 bytes)
+  bsum = 0
+  for ch in "ABC"
+    bsum += ch.to_int
+  end
+  assert(bsum == 65 + 66 + 67)
+
+  # 5. for in Iterator struct (`next! -> Option[T]`)
+  it = CountUp.new(cur: 1, stop: 6)
+  it_sum = 0
+  for n in it
+    it_sum += n
+  end
+  assert(it_sum == 15)
+
+  # 6. Zero-GC inline `yield` (direct, nested `select_vals` -> `each`, early `return` in `find_val`, `for` via `each`, free `repeat`)
+  sr = SpanRange.new(lo: 1, hi: 6)
+  evens = sr.select_vals { it % 2 == 0 }
+  assert(evens.size == 3_u64)
+  assert(evens[0] == 2 && evens[1] == 4 && evens[2] == 6)
+
+  found = sr.find_val { |x| x > 3 }
+  assert(found.some? && found.unwrap == 4)
+  missing = sr.find_val { |x| x > 100 }
+  assert(missing.none?)
+
+  sr_sum = 0
+  for x in sr
+    next if x == 2
+    break if x == 5
+    sr_sum += x
+  end
+  assert(sr_sum == 1 + 3 + 4)
+
+  rep_sum = 0
+  repeat(5) do |k|
+    rep_sum += k
+  end
+  assert(rep_sum == 10)
+
+  puts "FOR_AND_YIELD_OK"
+  0
+end
+"#;
+        let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+        assert_eq!(stdout, "FOR_AND_YIELD_OK");
+    }
+
+    #[test]
+    fn sugar_array_builtins_it_and_sym_to_proc_native() {
+        let dm_src = r#"
+module SugarArrayBuiltinsTest
+
+def main -> Int64
+  nums = [1, 2, 3, 4, 5, 6]
+
+  # map changing element type (Int64 -> Int64, String -> UInt64 via &:size)
+  doubled = nums.map { it * 2 }
+  assert(doubled.size == 6_u64 && doubled[5] == 12)
+
+  words = ["a", "bb", "ccc"]
+  lens = words.map(&:size)
+  assert(lens.size == 3_u64 && lens[0] == 1_u64 && lens[2] == 3_u64)
+
+  # select & reject
+  evens = nums.select { it % 2 == 0 }
+  odds = nums.reject { it % 2 == 0 }
+  assert(evens.size == 3_u64 && evens[0] == 2 && evens[2] == 6)
+  assert(odds.size == 3_u64 && odds[0] == 1 && odds[2] == 5)
+
+  # reduce & inject
+  total = nums.reduce(0) { |acc, x| acc + x }
+  prod = nums.inject(1) { |acc, x| acc * x }
+  assert(total == 21)
+  assert(prod == 720)
+
+  # find
+  f1 = nums.find { it > 4 }
+  f2 = nums.find { it > 99 }
+  assert(f1.some? && f1.unwrap == 5)
+  assert(f2.none?)
+
+  # any?, all?, none?, count
+  assert(nums.any? { it == 4 })
+  assert(nums.all? { it > 0 })
+  assert(nums.none? { it < 0 })
+  assert(!nums.none? { it == 3 })
+  assert(nums.count { it > 3 } == 3)
+
+  # flat_map
+  fm = [1, 2, 3].flat_map { |x| [x, x * 10] }
+  assert(fm.size == 6_u64 && fm[0] == 1 && fm[1] == 10 && fm[5] == 30)
+
+  # take, drop, to_a, contains?
+  t3 = nums.take(3)
+  d4 = nums.drop(4)
+  cp = nums.to_a
+  assert(t3.size == 3_u64 && t3[2] == 3)
+  assert(d4.size == 2_u64 && d4[0] == 5 && d4[1] == 6)
+  assert(cp.size == 6_u64 && cp[0] == 1)
+  assert(nums.contains?(4))
+  assert(!nums.contains?(42))
+
+  puts "ARRAY_BUILTINS_OK"
+  0
+end
+"#;
+        let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+        assert_eq!(stdout, "ARRAY_BUILTINS_OK");
+    }
+
+    #[test]
+    fn sugar_match_in_coalesce_or_block_swap_with_spread_destructure_native() {
+        let dm_src = r##"
+module SugarAllCoreTest
+
+struct Config
+  host: String
+  port: Int64
+  tls: Bool
+end
+
+struct LazyBox
+  val: Option[Int64]
+  calls: Int64
+end
+
+impl LazyBox
+  def compute! -> Int64
+    @calls = @calls + 1
+    77
+  end
+
+  def get_or_init! -> Int64
+    @val ??= self.compute!
+    @val.unwrap
+  end
+end
+
+def days_in_month(m: Int64) -> Int64
+  case m
+  when 2
+    28
+  when 4, 6, 9, 11
+    30
+  when 1..12
+    31
+  when -5..-1
+    -1
+  when _
+    0
+  end
+end
+
+def classify_char(c: Int64) -> Int64
+  match c
+  when 0...10
+    1
+  when 10..=20
+    2
+  when -1
+    -1
+  when _
+    99
+  end
+end
+
+def try_or_block_diverge(o: Option[Int64]) -> Int64
+  v = o or do
+    x = 100
+    return x + 1
+  end
+  v * 2
+end
+
+def try_or_block_value(o: Option[Int64]) -> Int64
+  v = o or do
+    base = 40
+    base + 2
+  end
+  v
+end
+
+def double_it(x: Int64) -> Int64
+  x * 2
+end
+
+def add_ten(x: Int64) -> Int64
+  x + 10
+end
+
+def main -> Int64
+  # 1. case/match with Or, Range (.., ..=, ...), negative literals
+  assert(days_in_month(2) == 28)
+  assert(days_in_month(4) == 30)
+  assert(days_in_month(11) == 30)
+  assert(days_in_month(7) == 31)
+  assert(days_in_month(-3) == -1)
+  assert(days_in_month(99) == 0)
+  assert(classify_char(9) == 1)
+  assert(classify_char(10) == 2)
+  assert(classify_char(20) == 2)
+  assert(classify_char(-1) == -1)
+
+  # 2. `in` / `not in` / `!in` (Range, Tuple, Array, String)
+  assert(5 in 1..10)
+  assert(10 in 1..=10)
+  assert(!(10 in 1...10))
+  assert(99 not in 1..10)
+  assert(5 in (2, 3, 5, 7))
+  assert(4 not in (2, 3, 5, 7))
+  arr = [10, 20, 30]
+  assert(20 in arr)
+  assert(25 not in arr)
+  assert("bar" in "foobar")
+  assert("baz" not in "foobar")
+
+  # 3. Lazy `??=` on local & @field
+  opt: Option[Int64] = None
+  opt ??= 42
+  opt ??= 99
+  assert(opt.unwrap == 42)
+  lb = LazyBox.new(val: None, calls: 0)
+  assert(lb.get_or_init! == 77)
+  assert(lb.get_or_init! == 77)
+  assert(lb.calls == 1)
+
+  # 4. `or do ... end` (both diverging and value-returning)
+  assert(try_or_block_diverge(Some(5)) == 10)
+  assert(try_or_block_diverge(None) == 101)
+  assert(try_or_block_value(Some(7)) == 7)
+  assert(try_or_block_value(None) == 42)
+
+  # 5. Parallel multi-assign / swap (locals, strings, loop fib, array elements)
+  a = 1
+  b = 2
+  a, b = b, a
+  assert(a == 2 && b == 1)
+
+  s1 = "hello"
+  s2 = "world"
+  s1, s2 = s2, s1
+  assert(s1 == "world" && s2 == "hello")
+
+  f0 = 0
+  f1 = 1
+  k = 0
+  while k < 10
+    f0, f1 = f1, f0 + f1
+    k += 1
+  end
+  assert(f0 == 55)
+
+  sw = [10, 20, 30]
+  sw[0], sw[2] = sw[2], sw[0]
+  assert(sw[0] == 30 && sw[2] == 10)
+
+  # 6. Struct update `with { ... }` (clones non-updated String safely!)
+  cfg = Config.new(host: "localhost", port: 8080, tls: false)
+  port = 9090
+  cfg2 = cfg with { port:, tls: true }
+  assert(cfg.port == 8080 && !cfg.tls && cfg.host == "localhost")
+  assert(cfg2.port == 9090 && cfg2.tls && cfg2.host == "localhost")
+
+  # 7. Struct field destructuring (`{ host, port } = cfg`, `{ host: h, port: p } = cfg2`)
+  { host, port: p1 } = cfg
+  assert(host == "localhost" && p1 == 8080)
+  { host: h2, tls } = cfg2
+  assert(h2 == "localhost" && tls)
+
+  # 8. Array spread `[...a, x, ...b]` (Int64 and String)
+  left = [1, 2]
+  right = [4, 5]
+  merged = [...left, 3, ...right]
+  assert(merged.size == 5_u64 && merged[0] == 1 && merged[2] == 3 && merged[4] == 5)
+
+  sl = ["a", "b"]
+  sr = ["d"]
+  smerged = [...sl, "c", ...sr]
+  assert(smerged.size == 4_u64 && smerged[0] == "a" && smerged[2] == "c" && smerged[3] == "d")
+
+  # 9. Ternary, chained comparisons, pipeline |>, raw strings
+  x = 5
+  tval = (0 <= x < 10) ? 100 : 200
+  assert(tval == 100)
+  pval = 5 |> double_it |> add_ten
+  assert(pval == 20)
+  raw1 = r"a\nb"
+  raw2 = r#"say "hi""#
+  assert(raw1.size == 4_u64)
+  assert(raw2.size == 8_u64)
+
+  puts "SUGAR_ALL_CORE_OK"
+  0
+end
+"##;
+        let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+        assert_eq!(stdout, "SUGAR_ALL_CORE_OK");
+    }
+
+    #[test]
+    fn sugar_default_traits_enumerable_and_map_lit_native() {
+        let dm_src = r#"
+module SugarDefaultTraitsAndMapTest
+
+trait Enumerable[T]
+  def each
+
+  def to_a -> Array[T]
+    out = Array[T].new
+    each do |x|
+      out.push!(x)
+    end
+    out
+  end
+
+  def select -> Array[T]
+    out = Array[T].new
+    each do |x|
+      if yield(x)
+        out.push!(x)
+      end
+    end
+    out
+  end
+
+  def reject -> Array[T]
+    out = Array[T].new
+    each do |x|
+      if !yield(x)
+        out.push!(x)
+      end
+    end
+    out
+  end
+
+  def map[U] -> Array[U]
+    out = Array[U].new
+    each do |x|
+      out.push!(yield(x))
+    end
+    out
+  end
+
+  def reduce[A](init: A) -> A
+    acc = init
+    each do |x|
+      acc = yield(acc, x)
+    end
+    acc
+  end
+
+  def find -> Option[T]
+    each do |x|
+      if yield(x)
+        return Some(x)
+      end
+    end
+    None
+  end
+
+  def any? -> Bool
+    each do |x|
+      if yield(x)
+        return true
+      end
+    end
+    false
+  end
+
+  def all? -> Bool
+    each do |x|
+      if !yield(x)
+        return false
+      end
+    end
+    true
+  end
+
+  def none? -> Bool
+    !any? { |x| yield(x) }
+  end
+
+  def count -> Int64
+    n = 0
+    each do |x|
+      if yield(x)
+        n += 1
+      end
+    end
+    n
+  end
+
+  def each_with_index
+    i = 0
+    each do |x|
+      yield(x, i)
+      i += 1
+    end
+  end
+
+  def take(n: Int64) -> Array[T]
+    out = Array[T].new
+    i = 0
+    each do |x|
+      break if i >= n
+      out.push!(x)
+      i += 1
+    end
+    out
+  end
+
+  def drop(n: Int64) -> Array[T]
+    out = Array[T].new
+    i = 0
+    each do |x|
+      if i >= n
+        out.push!(x)
+      end
+      i += 1
+    end
+    out
+  end
+end
+
+struct NumSpan
+  lo: Int64
+  hi: Int64
+end
+
+impl Enumerable[Int64] for NumSpan
+  def each
+    i = @lo
+    while i <= @hi
+      yield i
+      i += 1
+    end
+  end
+end
+
+struct MiniBag[T]
+  items: Array[T]
+end
+
+impl[T] Enumerable[T] for MiniBag[T]
+  def each
+    i = 0
+    n = @items.size.to_int
+    while i < n
+      yield @items[i]
+      i += 1
+    end
+  end
+end
+
+# Minimal generic Map[K, V] for testing MapLit `{ k => v }` + `m[k]` + `m[k] = v` + `k in m`
+struct Map[K, V]
+  keys: Array[K]
+  vals: Array[V]
+end
+
+impl[K, V] Map[K, V]
+  def with_capacity(n: Int64) -> Map[K, V]
+    Map[K, V].new(keys: Array[K].new, vals: Array[V].new)
+  end
+
+  def set!(k: K, v: V)
+    i = 0
+    n = @keys.size.to_int
+    while i < n
+      if @keys[i] == k
+        @vals[i] = v
+        return
+      end
+      i += 1
+    end
+    @keys.push!(k)
+    @vals.push!(v)
+  end
+
+  def get(k: K) -> Option[V]
+    i = 0
+    n = @keys.size.to_int
+    while i < n
+      if @keys[i] == k
+        return Some(@vals[i])
+      end
+      i += 1
+    end
+    None
+  end
+
+  def has_key?(k: K) -> Bool
+    i = 0
+    n = @keys.size.to_int
+    while i < n
+      if @keys[i] == k
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def size -> Int64
+    @keys.size.to_int
+  end
+end
+
+def main -> Int64
+  # 1. Non-generic struct inheriting ALL Enumerable[Int64] default methods!
+  sp = NumSpan.new(lo: 1, hi: 6)
+  a = sp.to_a
+  assert(a.size == 6_u64 && a[0] == 1 && a[5] == 6)
+
+  evens = sp.select { it % 2 == 0 }
+  odds = sp.reject { it % 2 == 0 }
+  assert(evens.size == 3_u64 && evens[2] == 6)
+  assert(odds.size == 3_u64 && odds[0] == 1)
+
+  sq = sp.map { |x| x * x }
+  assert(sq.size == 6_u64 && sq[5] == 36)
+
+  sum = sp.reduce(0) { |acc, x| acc + x }
+  assert(sum == 21)
+
+  f = sp.find { it > 4 }
+  assert(f.some? && f.unwrap == 5)
+  assert(sp.any? { it == 3 })
+  assert(sp.all? { it > 0 })
+  assert(sp.none? { it < 0 })
+  assert(sp.count { it > 3 } == 3)
+
+  weighted = 0
+  sp.each_with_index do |x, idx|
+    weighted += x * idx
+  end
+  # 1*0 + 2*1 + 3*2 + 4*3 + 5*4 + 6*5 = 0+2+6+12+20+30 = 70
+  assert(weighted == 70)
+
+  t3 = sp.take(3)
+  d4 = sp.drop(4)
+  assert(t3.size == 3_u64 && t3[2] == 3)
+  assert(d4.size == 2_u64 && d4[0] == 5 && d4[1] == 6)
+
+  # 2. Generic struct MiniBag[Int64] inheriting Enumerable[T] default methods!
+  bag = MiniBag[Int64].new(items: [10, 20, 30, 40])
+  bag_a = bag.to_a
+  assert(bag_a.size == 4_u64 && bag_a[3] == 40)
+  big = bag.select { it >= 25 }
+  assert(big.size == 2_u64 && big[0] == 30 && big[1] == 40)
+  bag_sum = bag.reduce(0) { |acc, x| acc + x }
+  assert(bag_sum == 100)
+
+  # 3. Map literal `{ k => v }` + `m[k]` + `m[k] = v` + `k in m`
+  m = { "a" => 10, "b" => 20 }
+  assert(m.size == 2)
+  assert("a" in m)
+  assert("z" not in m)
+  assert(m["b"].unwrap == 20)
+  m["c"] = 30
+  assert(m.size == 3 && m["c"].unwrap == 30)
+
+  puts "DEFAULT_TRAITS_AND_MAP_OK"
+  0
+end
+"#;
+        let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+        assert_eq!(stdout, "DEFAULT_TRAITS_AND_MAP_OK");
+    }
+
+    #[test]
+    fn sugar_ts_default_params_and_option_narrowing_native() {
+        let dm_src = r#"
+module SugarTsErgonomicsTest
+
+def connect(host: Str, port: Int64 = 8080, retries: Int64 = 3) -> Int64
+  port + retries + host.size.to_int
+end
+
+def add_default[T](a: T, b: Int64 = 10) -> Int64
+  b
+end
+
+def unwrap_early_nil(x: Option[Int64]) -> Int64
+  return -1 if x == nil
+  x + 10
+end
+
+def unwrap_early_none_method(x: Option[Int64]) -> Int64
+  return -2 if x.none?
+  x * 2
+end
+
+def unwrap_if_ne_nil(x: Option[Int64]) -> Int64
+  if x != nil
+    x + 5
+  else
+    0
+  end
+end
+
+def unwrap_if_eq_nil_else(x: Option[Int64]) -> Int64
+  if x == nil
+    -9
+  else
+    x + 1
+  end
+end
+
+def unwrap_if_block_return(x: Option[Int64]) -> Int64
+  if x == nil
+    return -3
+  end
+  x + 100
+end
+
+def reassign_after_narrow(opt: Option[Int64]) -> Int64
+  x = opt
+  return -1 if x == nil
+  v = x + 1
+  x = None
+  if x.none?
+    v
+  else
+    -999
+  end
+end
+
+def main -> Int64
+  # 1. Default parameters (all omitted, partial omitted, named override, all provided)
+  assert(connect("abc") == 8080 + 3 + 3)
+  assert(connect("abc", 9000) == 9000 + 3 + 3)
+  assert(connect("abc", retries: 7) == 8080 + 7 + 3)
+  assert(connect("abc", 443, 1) == 443 + 1 + 3)
+  assert(add_default(1) == 10)
+  assert(add_default(1, 25) == 25)
+
+  # 2. Control-flow Option[T] narrowing (zero-copy GEP + safe reassignment!)
+  assert(unwrap_early_nil(None) == -1)
+  assert(unwrap_early_nil(Some(5)) == 15)
+  assert(unwrap_early_none_method(None) == -2)
+  assert(unwrap_early_none_method(Some(7)) == 14)
+  assert(unwrap_if_ne_nil(None) == 0)
+  assert(unwrap_if_ne_nil(Some(8)) == 13)
+  assert(unwrap_if_eq_nil_else(None) == -9)
+  assert(unwrap_if_eq_nil_else(Some(9)) == 10)
+  assert(unwrap_if_block_return(None) == -3)
+  assert(unwrap_if_block_return(Some(4)) == 104)
+  assert(reassign_after_narrow(None) == -1)
+  assert(reassign_after_narrow(Some(41)) == 42)
+
+  puts "TS_ERGONOMICS_OK"
+  0
+end
+"#;
+        let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+        assert_eq!(stdout, "TS_ERGONOMICS_OK");
+    }
+
+    #[test]
+    fn sugar_edge_cases_o0_o3_tuple_yield_override_and_aggregate_narrowing() {
+        let dm_src = r#"
+module SugarEdgeCasesTest
+
+trait Enumerable[T]
+  def each
+
+  def map[U] -> Array[U]
+    out = Array[U].new
+    each do |x|
+      out.push!(yield(x))
+    end
+    out
+  end
+
+  def flat_map[U] -> Array[U]
+    out = Array[U].new
+    each do |x|
+      sub = yield(x)
+      for y in sub
+        out.push!(y)
+      end
+    end
+    out
+  end
+
+  def min_by[K] -> Option[T]
+    best: Option[T] = None
+    best_key: Option[K] = None
+    each do |x|
+      k = yield(x)
+      if best_key.none?
+        best = Some(x)
+        best_key = Some(k)
+      else
+        if k < best_key.unwrap
+          best = Some(x)
+          best_key = Some(k)
+        end
+      end
+    end
+    best
+  end
+
+  def max_by[K] -> Option[T]
+    best: Option[T] = None
+    best_key: Option[K] = None
+    each do |x|
+      k = yield(x)
+      if best_key.none?
+        best = Some(x)
+        best_key = Some(k)
+      else
+        if k > best_key.unwrap
+          best = Some(x)
+          best_key = Some(k)
+        end
+      end
+    end
+    best
+  end
+
+  def size_hint -> Int64
+    n = 0
+    each do |_x|
+      n += 1
+    end
+    n
+  end
+end
+
+struct PairList[K, V]
+  ks: Array[K]
+  vs: Array[V]
+end
+
+impl[K, V] Enumerable[(K, V)] for PairList[K, V]
+  def each
+    i = 0
+    n = @ks.size.to_int
+    while i < n
+      yield((@ks[i], @vs[i]))
+      i += 1
+    end
+  end
+end
+
+struct OverriddenSpan
+  lo: Int64
+  hi: Int64
+end
+
+impl Enumerable[Int64] for OverriddenSpan
+  def each
+    i = @lo
+    while i <= @hi
+      yield i
+      i += 1
+    end
+  end
+
+  # Override default trait method: must win over Enumerable#size_hint!
+  def size_hint -> Int64
+    999
+  end
+end
+
+struct Greeter
+  prefix: String
+end
+
+impl Greeter
+  def score(mult: Int64 = 10, bonus: Int64 = 5) -> Int64
+    @prefix.size.to_int * mult + bonus
+  end
+end
+
+def early_return_from_caller_block(sp: OverriddenSpan) -> Int64
+  sp.each do |x|
+    return x * 10 if x == 4
+  end
+  -1
+end
+
+def narrow_agg_string(s: Option[String]) -> Int64
+  return -1 if s == nil
+  s.size.to_int
+end
+
+def narrow_agg_if(s: Option[String]) -> Int64
+  if s.some?
+    s.size.to_int + 100
+  else
+    0
+  end
+end
+
+def main -> Int64
+  # 1. Enumerable[(K, V)] auto-destructuring in `for (k, v) in pl` and `pl.each { |k, v| ... }`
+  pl = PairList[Int64, Int64].new(ks: [1, 2, 3], vs: [10, 20, 30])
+  s1 = 0
+  for (k, v) in pl
+    s1 += k * v
+  end
+  assert(s1 == 140)
+
+  s2 = 0
+  pl.each do |k, v|
+    s2 += k + v
+  end
+  assert(s2 == 66)
+
+  # 2. Enumerable#map[U] changing element type (Int64 -> String), flat_map, min_by, max_by
+  sp = OverriddenSpan.new(lo: 1, hi: 5)
+  strs = sp.map { |x| "n#{x}" }
+  assert(strs.size == 5_u64 && strs[0] == "n1" && strs[4] == "n5")
+
+  fm = sp.flat_map { |x| [x, x * 10] }
+  assert(fm.size == 10_u64 && fm[0] == 1 && fm[1] == 10 && fm[9] == 50)
+
+  mn = sp.min_by { |x| (x - 3) * (x - 3) }
+  mx = sp.max_by { |x| x * 2 }
+  assert(mn.some? && mn.unwrap == 3)
+  assert(mx.some? && mx.unwrap == 5)
+
+  # 3. Override wins over default trait method
+  assert(sp.size_hint == 999)
+
+  # 4. Early `return` inside caller block passed to `each`
+  assert(early_return_from_caller_block(sp) == 40)
+
+  # 5. Aggregate Option[String] control-flow narrowing
+  assert(narrow_agg_string(None) == -1)
+  assert(narrow_agg_string(Some("hello")) == 5)
+  assert(narrow_agg_if(None) == 0)
+  assert(narrow_agg_if(Some("abc")) == 103)
+
+  # 6. Default params on struct method
+  g = Greeter.new(prefix: "hi")
+  assert(g.score == 25)
+  assert(g.score(3) == 11)
+  assert(g.score(bonus: 1) == 21)
+
+  # 7. `for` loop inside `task_scope` / `s.spawn`
+  par_res = task_scope do |s|
+    h = s.spawn do
+      acc = 0
+      for i in 1..10
+        acc += i
+      end
+      acc
+    end
+    h.join
+  end
+  assert(par_res == 55)
+
+  puts "EDGE_CASES_OK"
+  0
+end
+"#;
+        let stdout_o0 = compile_and_run_v02(
+            dm_src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        assert_eq!(stdout_o0, "EDGE_CASES_OK");
+        let stdout_o3 = compile_and_run_v02(
+            dm_src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        assert_eq!(stdout_o3, "EDGE_CASES_OK");
     }
 }
