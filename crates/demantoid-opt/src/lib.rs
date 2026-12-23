@@ -4,7 +4,8 @@ pub mod config;
 pub mod passes;
 
 pub use analysis::{
-    FnOptInfo, InlineHint, ParallelLoopInfo, ProgramAnalysis, Purity, ReductionOp,
+    is_safe_assume_expr, rewrite_self_to_ident, split_conjunctions, CalleeEnsuresFact, FnOptInfo,
+    InlineHint, IntRangeBound, ParallelLoopInfo, ProgramAnalysis, Purity, ReductionOp,
 };
 pub use arch::TargetArch;
 pub use config::{LtoMode, OptConfig, OptLevel, OptStats};
@@ -1267,5 +1268,210 @@ end
             !debug_str.contains("Ident(\"t\")"),
             "loop-local `t` must be substituted inside If rhs_expr: {debug_str}"
         );
+    }
+
+    #[test]
+    fn int_range_bound_llvm_range_and_overflow_soundness() {
+        // PositiveU64: UInt64 where self > 0 -> [1, u64::MAX] -> modular [1, 0)
+        let mut pos_u64 = IntRangeBound::full(64, true);
+        pos_u64.apply_cmp(BinOp::Gt, 0);
+        assert_eq!(pos_u64.to_llvm_range(), Some((64, 1, 0)));
+        assert_eq!(pos_u64.eval_cmp_const(BinOp::Eq, 0), Some(false));
+        assert_eq!(pos_u64.eval_cmp_const(BinOp::Gt, 0), Some(true));
+        assert_eq!(pos_u64.eval_cmp_const(BinOp::Gt, 1), None);
+
+        // BasisPoints: UInt64 where self <= 10_000 -> [0, 10000] -> [0, 10001)
+        let mut bps = IntRangeBound::full(64, true);
+        bps.apply_cmp(BinOp::Le, 10_000);
+        assert_eq!(bps.to_llvm_range(), Some((64, 0, 10_001)));
+        assert_eq!(bps.eval_cmp_const(BinOp::Gt, 10_000), Some(false));
+        assert_eq!(bps.eval_cmp_const(BinOp::Le, 10_000), Some(true));
+        assert_eq!(bps.eval_cmp_const(BinOp::Gt, 5_000), None);
+        // bps + 1 and bps * 2 cannot overflow unsigned!
+        let one_u64 = IntRangeBound::exact(64, true, 1);
+        let two_u64 = IntRangeBound::exact(64, true, 2);
+        assert_eq!(bps.add_no_overflow(&one_u64), (false, true));
+        assert_eq!(bps.mul_no_overflow(&two_u64), (false, true));
+
+        // NonZeroI64: Int64 where self != 0 -> modular [1, 0)
+        let mut nz_i64 = IntRangeBound::full(64, false);
+        nz_i64.apply_cmp(BinOp::Ne, 0);
+        assert_eq!(nz_i64.to_llvm_range(), Some((64, 1, 0)));
+        assert_eq!(nz_i64.eval_cmp_const(BinOp::Eq, 0), Some(false));
+        assert_eq!(nz_i64.eval_cmp_const(BinOp::Ne, 0), Some(true));
+        assert_eq!(nz_i64.eval_cmp_const(BinOp::Gt, 0), None);
+
+        // Positive signed Int64: self >= 1 -> [1, i64::MIN)
+        let mut pos_i64 = IntRangeBound::full(64, false);
+        pos_i64.apply_cmp(BinOp::Ge, 1);
+        assert_eq!(pos_i64.to_llvm_range(), Some((64, 1, i64::MIN)));
+
+        // Full set or empty set MUST NEVER emit a range (lo == hi is illegal in LLVM!)
+        let full_i64 = IntRangeBound::full(64, false);
+        assert_eq!(full_i64.to_llvm_range(), None);
+        let mut empty = IntRangeBound::full(64, false);
+        empty.apply_cmp(BinOp::Gt, 10);
+        empty.apply_cmp(BinOp::Lt, 5);
+        assert!(empty.is_empty());
+        assert_eq!(empty.to_llvm_range(), None);
+        assert_eq!(empty.eval_cmp_const(BinOp::Eq, 0), None);
+
+        // Unbounded Int64 + Int64 MUST NOT claim nsw/nuw!
+        assert_eq!(full_i64.add_no_overflow(&full_i64), (false, false));
+        assert_eq!(full_i64.mul_no_overflow(&full_i64), (false, false));
+    }
+
+    #[test]
+    fn verification_fact_extraction_and_refinement_dead_branch_soundness() {
+        let src = r#"
+module VerifyFactsTest
+  no_alloc
+
+type PositiveU64 = UInt64 where self > 0
+type BasisPoints = UInt64 where self <= 10_000
+
+struct Counter
+  val: Int64
+  limit: Int64
+  invariant @val >= 0 && @val <= @limit
+  invariant forall i in 0..10: i >= 0
+end
+
+impl Counter
+  def make(limit: Int64) -> Counter
+    Counter.new(val: 0, limit: limit)
+  end
+
+  verified total def current -> res: Int64
+    ensures res >= 0
+    @val
+  end
+end
+
+verified total def check_refined(x: PositiveU64, bps: BasisPoints, y: Int64 where 10 <= y <= 20) -> res: UInt64
+  ensures res >= 1
+  if x == 0
+    return 999_u64
+  end
+  if bps > 10_000_u64
+    return 888_u64
+  end
+  if y < 10
+    return 777_u64
+  end
+  x
+end
+
+verified def mutated_param_stays_sound(x: PositiveU64) -> UInt64
+  x = 0_u64
+  if x == 0_u64
+    1_u64
+  else
+    2_u64
+  end
+end
+
+def unverified_keeps_checks(x: PositiveU64) -> UInt64
+  requires x > 0_u64
+  if x == 0_u64
+    return 999_u64
+  end
+  x
+end
+
+verified total def verified_sum(n: Int64) -> res: Int64
+  requires n >= 0
+  ensures res >= 0
+  acc = 0
+  i = 0
+  while i < n
+    invariant i >= 0 && i <= n
+    decreases n - i
+    acc += i
+    i += 1
+  end
+  acc
+end
+
+def main -> Int64
+  c = Counter.make(100)
+  _v = c.current
+  _r = check_refined(5_u64, 250_u64, 15)
+  _m = mutated_param_stays_sound(5_u64)
+  _u = unverified_keeps_checks(5_u64)
+  _s = verified_sum(10)
+  0
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let mut cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        cfg.runtime_contracts = false;
+        let (opt, analysis, stats) = optimize_program(&checked, &cfg);
+
+        // 1. no_alloc / nofree / nosync propagation
+        let cr_info = &analysis.fn_info["check_refined"];
+        assert!(cr_info.is_verified);
+        assert!(cr_info.is_no_alloc);
+        assert!(cr_info.is_nofree);
+        assert!(cr_info.is_nosync);
+        assert!(cr_info.will_return);
+        assert!(stats.nofree_fns_detected >= 4);
+
+        // 2. Refined parameter & return bounds extracted
+        assert_eq!(cr_info.param_bounds["x"].to_llvm_range(), Some((64, 1, 0)));
+        assert_eq!(
+            cr_info.param_bounds["bps"].to_llvm_range(),
+            Some((64, 0, 10_001))
+        );
+        assert_eq!(cr_info.param_bounds["y"].to_llvm_range(), Some((64, 10, 21)));
+        assert_eq!(
+            cr_info.ret_bound.as_ref().and_then(|b| b.to_llvm_range()),
+            Some((64, 1, 0))
+        );
+
+        // 3. Struct invariants filtered (safe invariant kept, `forall` dropped!)
+        let invs = &analysis.struct_invariants["Counter"];
+        assert_eq!(invs.len(), 2); // `@val >= 0` and `@val <= @limit` (split from `&&`, forall excluded)
+
+        // 4. `self_nonnull` true for instance method `Counter::current`, false for static `Counter::make`!
+        assert!(analysis.fn_info["Counter::current"].self_nonnull);
+        assert!(!analysis.fn_info["Counter::make"].self_nonnull);
+
+        // 5. Verified `while` loop with `invariant`/`decreases` recognized!
+        assert!(stats.verified_while_loops >= 1);
+        assert!(!analysis.verified_bounded_while_loops.is_empty());
+        assert!(!analysis.non_wrapping_inc_spans.is_empty());
+
+        // 6. Dead branches elided in `check_refined`!
+        assert!(stats.verified_elided_checks >= 3);
+        let cr_fn = find_fn(&opt.program, "check_refined").unwrap();
+        let cr_stmts = fn_body_stmts(cr_fn);
+        assert_eq!(cr_stmts.len(), 1, "all 3 dead branches should be eliminated");
+
+        // 7. Negative soundness: `mutated_param_stays_sound` MUST NOT use entry bound on mutated `x`!
+        //    (x is assigned 0_u64, so constant propagation folds `0 == 0` -> `true` -> `1_u64`, NOT `2_u64`!)
+        let mut_fn = find_fn(&opt.program, "mutated_param_stays_sound").unwrap();
+        let mut_debug = format!("{:?}", fn_body_stmts(mut_fn));
+        assert!(
+            mut_debug.contains("\"1_u64\""),
+            "mutated param must fold to 1_u64, got {mut_debug}"
+        );
+
+        // 8. Negative soundness: unverified function MUST NOT have its check elided!
+        let unv_fn = find_fn(&opt.program, "unverified_keeps_checks").unwrap();
+        assert!(
+            fn_body_stmts(unv_fn).len() >= 2,
+            "unverified function must keep its `if x == 0` branch"
+        );
+        assert!(analysis.fn_info["unverified_keeps_checks"]
+            .param_bounds
+            .is_empty());
+
+        // 9. Negative soundness: with `runtime_contracts = true`, `check_refined` MUST NOT elide checks!
+        let cfg_rt = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let (opt_rt, _, stats_rt) = optimize_program(&checked, &cfg_rt);
+        assert_eq!(stats_rt.verified_elided_checks, 0);
+        let cr_fn_rt = find_fn(&opt_rt.program, "check_refined").unwrap();
+        assert!(fn_body_stmts(cr_fn_rt).len() >= 4);
     }
 }

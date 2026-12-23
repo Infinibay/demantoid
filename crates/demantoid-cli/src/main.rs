@@ -340,6 +340,7 @@ struct OptOverrides {
     fast_math: Option<bool>,
     auto_parallel: Option<bool>,
     parallel_threshold: Option<i64>,
+    runtime_contracts: Option<bool>,
     emit_opt_report: bool,
     emit_llvm: Option<PathBuf>,
     emit_llvm_unopt: Option<PathBuf>,
@@ -373,6 +374,16 @@ impl OptOverrides {
             }
             "--no-auto-parallel" => {
                 self.auto_parallel = Some(false);
+                *i += 1;
+                return Ok(true);
+            }
+            "--runtime-contracts" => {
+                self.runtime_contracts = Some(true);
+                *i += 1;
+                return Ok(true);
+            }
+            "--no-runtime-contracts" => {
+                self.runtime_contracts = Some(false);
                 *i += 1;
                 return Ok(true);
             }
@@ -471,7 +482,13 @@ impl OptOverrides {
     ) -> CodegenOptions {
         let level = self.opt_level.unwrap_or(default_level);
         let mut opts = CodegenOptions::for_level(level, target);
-        opts.runtime_contracts = !verified_gate;
+        // When `--verified` proved the module and opt level is -O2/-O3/-Ofast/-Os/-Oz,
+        // automatically elide redundant runtime contract checks & unlock full `@llvm.assume` /
+        // `range` / `willreturn` / `nofree` / `nsw`/`nuw` optimizations unless `--runtime-contracts`
+        // was explicitly requested.
+        opts.runtime_contracts = self
+            .runtime_contracts
+            .unwrap_or(!(verified_gate && level.llvm_numeric() >= 2));
         if let Some(ref cpu) = self.cpu {
             opts.cpu = Some(cpu.clone());
         }
@@ -840,6 +857,8 @@ struct BenchRow {
 fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
     let mut verified_gate = false;
+    let mut runtime_contracts_override: Option<bool> = None;
+    let mut emit_opt_report = false;
     let mut cpu_override: Option<String> = None;
     let mut features: Vec<String> = Vec::new();
     let mut runs: usize = 1;
@@ -946,6 +965,18 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
                 verified_gate = true;
                 i += 1;
             }
+            "--runtime-contracts" => {
+                runtime_contracts_override = Some(true);
+                i += 1;
+            }
+            "--no-runtime-contracts" => {
+                runtime_contracts_override = Some(false);
+                i += 1;
+            }
+            "--opt-report" => {
+                emit_opt_report = true;
+                i += 1;
+            }
             "-l" if i + 1 < args.len() => {
                 link_libs.push(args[i + 1].clone());
                 i += 2;
@@ -1041,7 +1072,8 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
                     let bin_path =
                         std::env::temp_dir().join(format!("dm_bench_{}_{}", pid, idx));
                     let mut opts = CodegenOptions::for_level(level, target);
-                    opts.runtime_contracts = !verified_gate;
+                    opts.runtime_contracts = runtime_contracts_override
+                        .unwrap_or(!(verified_gate && level.llvm_numeric() >= 2));
                     opts.emit_opt_report = true;
                     if let Some(cpu) = cpu_ref {
                         opts.cpu = Some(cpu.to_string());
@@ -1266,6 +1298,22 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
         println!();
     }
     println!("{border}");
+
+    if emit_opt_report {
+        if let Some(best) = rows
+            .iter()
+            .max_by_key(|r| (r.level.llvm_numeric(), usize::from(r.level == OptLevel::Ofast)))
+        {
+            let mut rep_opts = CodegenOptions::for_level(best.level, target);
+            rep_opts.runtime_contracts = runtime_contracts_override
+                .unwrap_or(!(verified_gate && best.level.llvm_numeric() >= 2));
+            rep_opts.cpu = cpu_override.clone();
+            rep_opts.features = features.clone();
+            rep_opts.emit_opt_report = true;
+            println!();
+            print!("{}", best.stats.format_report(&rep_opts.to_opt_config()));
+        }
+    }
 
     ExitCode::SUCCESS
 }
@@ -2108,7 +2156,7 @@ fn print_usage() {
     println!("                      [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified]");
     println!("                      [--cpu <cpu>] [--features <+f1,+f2,...>] [--lto none|thin|full]");
     println!("                      [--fast-math] [--auto-parallel | --no-auto-parallel]");
-    println!("                      [--par-threshold <n>] [--opt-report]");
+    println!("                      [--par-threshold <n>] [--runtime-contracts | --no-runtime-contracts] [--opt-report]");
     println!("                      [--emit-llvm <f.ll>] [--emit-llvm-unopt <f.ll>]");
     println!("                      [--emit-bc <f.bc>] [--emit-asm <f.s>]");
     println!("                      [-l <lib>] [-L <dir>] [--c-src <file.c>]");
@@ -2116,13 +2164,14 @@ fn print_usage() {
     println!("  dm run    <file.dm> [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified]");
     println!("                      [--cpu <cpu>] [--features <+f1,+f2,...>] [--lto none|thin|full]");
     println!("                      [--fast-math] [--auto-parallel | --no-auto-parallel]");
-    println!("                      [--par-threshold <n>] [--opt-report]");
+    println!("                      [--par-threshold <n>] [--runtime-contracts | --no-runtime-contracts] [--opt-report]");
     println!("                      [--emit-llvm <f.ll>] [--emit-llvm-unopt <f.ll>]");
     println!("                      [--emit-bc <f.bc>] [--emit-asm <f.s>]");
     println!("                      [-l <lib>] [-L <dir>] [--c-src <file.c>] [-- <args>...]");
     println!("                                              Compile & execute natively (default -O1)");
     println!("  dm bench  <file.dm> [--levels <O0,O1,O2,O3,Ofast>] [--runs <k>] [--cpu <cpu>]");
-    println!("                      [--verified] [-l <lib>] [-L <dir>] [--c-src <file.c>] [-- <args>...]");
+    println!("                      [--verified] [--runtime-contracts | --no-runtime-contracts] [--opt-report]");
+    println!("                      [-l <lib>] [-L <dir>] [--c-src <file.c>] [-- <args>...]");
     println!("                                              Parallel multi-tier compile & sequential runtime benchmark");
     println!("  dm audit  <file.dm> [--json]                Audit TCB (trusted / extern_spec / hash)");
     println!("  dm fmt    <file.dm>... [--check]            Format `.dm` files (canonical 2-space style)");
@@ -2233,5 +2282,77 @@ mod tests {
         assert_eq!(cmd_verify(&to_strings(&["foo.dm", "--lock-specs"]), None), ExitCode::FAILURE);
         assert_eq!(cmd_init(&to_strings(&["--unknown-flag"])), ExitCode::FAILURE);
         assert_eq!(cmd_init(&to_strings(&["dir1", "dir2"])), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn verified_and_runtime_contract_flag_matrix() {
+        // 1. --verified + -O2 / -O3 / -Ofast automatically disables runtime contracts
+        for lvl_flag in ["-O2", "-O3", "-Ofast"] {
+            let args = to_strings(&[lvl_flag]);
+            let mut ov = OptOverrides::default();
+            let mut i = 0;
+            assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
+            let opts = ov.to_codegen_options(
+                OptLevel::O2,
+                TargetArch::X86_64,
+                true,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            assert!(
+                !opts.runtime_contracts,
+                "--verified with {lvl_flag} should auto-elide runtime contracts"
+            );
+        }
+
+        // 2. --verified + -O3 + explicit --runtime-contracts keeps runtime contracts enabled
+        let args = to_strings(&["-O3", "--runtime-contracts"]);
+        let mut ov = OptOverrides::default();
+        let mut i = 0;
+        while i < args.len() {
+            assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
+        }
+        let opts = ov.to_codegen_options(
+            OptLevel::O2,
+            TargetArch::X86_64,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(opts.runtime_contracts);
+
+        // 3. --verified + -O0 keeps runtime contracts enabled for debugging unless overridden
+        let args = to_strings(&["-O0"]);
+        let mut ov = OptOverrides::default();
+        let mut i = 0;
+        assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
+        let opts = ov.to_codegen_options(
+            OptLevel::O2,
+            TargetArch::X86_64,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(opts.runtime_contracts);
+
+        // 4. explicit --no-runtime-contracts works even without --verified
+        let args = to_strings(&["-O2", "--no-runtime-contracts"]);
+        let mut ov = OptOverrides::default();
+        let mut i = 0;
+        while i < args.len() {
+            assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
+        }
+        let opts = ov.to_codegen_options(
+            OptLevel::O2,
+            TargetArch::X86_64,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!opts.runtime_contracts);
     }
 }

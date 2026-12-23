@@ -51,14 +51,368 @@ pub struct ParallelLoopInfo {
     pub rhs_expr: Expr,
 }
 
+/// Closed integer interval `[min, max]` (clamped to the integer type's domain) plus
+/// optional single excluded values (`x != c`), used for LLVM 23 `range(iN lo, hi)`
+/// attributes, proven `nsw`/`nuw` arithmetic, and refinement-aware dead-branch elision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntRangeBound {
+    pub bits: u32,
+    pub is_unsigned: bool,
+    pub min: i128,
+    pub max: i128,
+    pub excluded: Vec<i128>,
+}
+
+impl IntRangeBound {
+    pub fn type_min_for(bits: u32, is_unsigned: bool) -> i128 {
+        if is_unsigned {
+            0
+        } else {
+            -(1i128 << (bits - 1))
+        }
+    }
+
+    pub fn type_max_for(bits: u32, is_unsigned: bool) -> i128 {
+        if is_unsigned {
+            (1i128 << bits) - 1
+        } else {
+            (1i128 << (bits - 1)) - 1
+        }
+    }
+
+    pub fn full(bits: u32, is_unsigned: bool) -> Self {
+        Self {
+            bits,
+            is_unsigned,
+            min: Self::type_min_for(bits, is_unsigned),
+            max: Self::type_max_for(bits, is_unsigned),
+            excluded: Vec::new(),
+        }
+    }
+
+    pub fn exact(bits: u32, is_unsigned: bool, val: i128) -> Self {
+        let tmin = Self::type_min_for(bits, is_unsigned);
+        let tmax = Self::type_max_for(bits, is_unsigned);
+        if val < tmin || val > tmax {
+            Self {
+                bits,
+                is_unsigned,
+                min: 1,
+                max: 0,
+                excluded: Vec::new(),
+            }
+        } else {
+            Self {
+                bits,
+                is_unsigned,
+                min: val,
+                max: val,
+                excluded: Vec::new(),
+            }
+        }
+    }
+
+    pub fn from_ty(ty: &Ty) -> Option<Self> {
+        match ty.base_ty() {
+            Ty::Int8 => Some(Self::full(8, false)),
+            Ty::Int16 => Some(Self::full(16, false)),
+            Ty::Int32 => Some(Self::full(32, false)),
+            Ty::Int64 => Some(Self::full(64, false)),
+            Ty::UInt8 => Some(Self::full(8, true)),
+            Ty::UInt16 => Some(Self::full(16, true)),
+            Ty::UInt32 => Some(Self::full(32, true)),
+            Ty::UInt64 => Some(Self::full(64, true)),
+            _ => None,
+        }
+    }
+
+    pub fn type_min(&self) -> i128 {
+        Self::type_min_for(self.bits, self.is_unsigned)
+    }
+
+    pub fn type_max(&self) -> i128 {
+        Self::type_max_for(self.bits, self.is_unsigned)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.min > self.max
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.min == self.type_min() && self.max == self.type_max() && self.excluded.is_empty()
+    }
+
+    pub fn is_tighter_than_full(&self) -> bool {
+        !self.is_empty() && !self.is_full()
+    }
+
+    pub fn normalize(&mut self) {
+        if self.is_empty() {
+            self.excluded.clear();
+            return;
+        }
+        loop {
+            let mut changed = false;
+            if self.excluded.contains(&self.min) {
+                self.min = self.min.saturating_add(1);
+                changed = true;
+            }
+            if self.min <= self.max && self.excluded.contains(&self.max) {
+                self.max = self.max.saturating_sub(1);
+                changed = true;
+            }
+            if !changed || self.is_empty() {
+                break;
+            }
+        }
+        let (lo, hi) = (self.min, self.max);
+        self.excluded.retain(|&v| v > lo && v < hi);
+        self.excluded.sort_unstable();
+        self.excluded.dedup();
+    }
+
+    pub fn apply_cmp(&mut self, op: BinOp, c: i128) {
+        match op {
+            BinOp::Eq => {
+                self.min = self.min.max(c);
+                self.max = self.max.min(c);
+            }
+            BinOp::Ge => {
+                self.min = self.min.max(c);
+            }
+            BinOp::Gt => {
+                self.min = self.min.max(c.saturating_add(1));
+            }
+            BinOp::Le => {
+                self.max = self.max.min(c);
+            }
+            BinOp::Lt => {
+                self.max = self.max.min(c.saturating_sub(1));
+            }
+            BinOp::Ne => {
+                if c >= self.min && c <= self.max && !self.excluded.contains(&c) {
+                    self.excluded.push(c);
+                }
+            }
+            _ => {}
+        }
+        self.normalize();
+    }
+
+    pub fn intersect(&mut self, other: &Self) {
+        if self.bits != other.bits || self.is_unsigned != other.is_unsigned {
+            return;
+        }
+        self.min = self.min.max(other.min);
+        self.max = self.max.min(other.max);
+        for &e in &other.excluded {
+            if !self.excluded.contains(&e) {
+                self.excluded.push(e);
+            }
+        }
+        self.normalize();
+    }
+
+    /// Converts this bound into a 100% sound, LLVM 23-valid half-open modular range
+    /// `(bits, lo_signed, hi_signed)` for `range(iN lo, hi)`.
+    /// Guarantees `lo_signed != hi_signed` (never empty, never full set).
+    pub fn to_llvm_range(&self) -> Option<(u32, i64, i64)> {
+        if !matches!(self.bits, 8 | 16 | 32 | 64) || self.is_empty() || self.is_full() {
+            return None;
+        }
+        let tmin = self.type_min();
+        let tmax = self.type_max();
+        let mask: u64 = if self.bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.bits) - 1
+        };
+        let sign_ext = |v: u64| -> i64 {
+            let masked = v & mask;
+            match self.bits {
+                8 => (masked as u8 as i8) as i64,
+                16 => (masked as u16 as i16) as i64,
+                32 => (masked as u32 as i32) as i64,
+                64 => masked as i64,
+                _ => unreachable!(),
+            }
+        };
+
+        if self.min > tmin || self.max < tmax {
+            // Strictly smaller contiguous sub-interval [min, max] -> modular [min, max + 1).
+            let lo = sign_ext((self.min as i64 as u64) & mask);
+            let hi = sign_ext(((self.max.wrapping_add(1)) as i64 as u64) & mask);
+            if lo == hi {
+                return None;
+            }
+            return Some((self.bits, lo, hi));
+        }
+
+        // Full interval with single excluded value `c` (`x != c`): modular [c + 1, c).
+        if let Some(&c) = self.excluded.first() {
+            if c >= tmin && c <= tmax {
+                let lo = sign_ext(((c.wrapping_add(1)) as i64 as u64) & mask);
+                let hi = sign_ext((c as i64 as u64) & mask);
+                if lo != hi {
+                    return Some((self.bits, lo, hi));
+                }
+            }
+        }
+        None
+    }
+
+    /// Statically evaluates `var <op> c` ONLY when 100% proved true or 100% proved false
+    /// across every element in `[min, max] \ excluded`.
+    pub fn eval_cmp_const(&self, op: BinOp, c: i128) -> Option<bool> {
+        if self.is_empty() {
+            return None;
+        }
+        match op {
+            BinOp::Gt => {
+                if self.min > c {
+                    Some(true)
+                } else if self.max <= c {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Ge => {
+                if self.min >= c {
+                    Some(true)
+                } else if self.max < c {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Lt => {
+                if self.max < c {
+                    Some(true)
+                } else if self.min >= c {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Le => {
+                if self.max <= c {
+                    Some(true)
+                } else if self.min > c {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Eq => {
+                if self.min == c && self.max == c && !self.excluded.contains(&c) {
+                    Some(true)
+                } else if c < self.min || c > self.max || self.excluded.contains(&c) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Ne => {
+                if c < self.min || c > self.max || self.excluded.contains(&c) {
+                    Some(true)
+                } else if self.min == c && self.max == c && !self.excluded.contains(&c) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `(nsw, nuw)` proving whether `self + rhs` cannot overflow in signed/unsigned arithmetic.
+    pub fn add_no_overflow(&self, rhs: &Self) -> (bool, bool) {
+        if self.is_empty() || rhs.is_empty() || self.bits != rhs.bits || self.is_unsigned != rhs.is_unsigned {
+            return (false, false);
+        }
+        let lo = self.min.saturating_add(rhs.min);
+        let hi = self.max.saturating_add(rhs.max);
+        let smin = Self::type_min_for(self.bits, false);
+        let smax = Self::type_max_for(self.bits, false);
+        let umax = Self::type_max_for(self.bits, true);
+        let nsw = !self.is_unsigned && lo >= smin && hi <= smax;
+        let nuw = self.min >= 0 && rhs.min >= 0 && lo >= 0 && hi <= umax;
+        (nsw, nuw)
+    }
+
+    /// Returns `(nsw, nuw)` proving whether `self - rhs` cannot overflow in signed/unsigned arithmetic.
+    pub fn sub_no_overflow(&self, rhs: &Self) -> (bool, bool) {
+        if self.is_empty() || rhs.is_empty() || self.bits != rhs.bits || self.is_unsigned != rhs.is_unsigned {
+            return (false, false);
+        }
+        let lo = self.min.saturating_sub(rhs.max);
+        let hi = self.max.saturating_sub(rhs.min);
+        let smin = Self::type_min_for(self.bits, false);
+        let smax = Self::type_max_for(self.bits, false);
+        let umax = Self::type_max_for(self.bits, true);
+        let nsw = !self.is_unsigned && lo >= smin && hi <= smax;
+        let nuw = self.min >= 0 && rhs.min >= 0 && lo >= 0 && hi <= umax;
+        (nsw, nuw)
+    }
+
+    /// Returns `(nsw, nuw)` proving whether `self * rhs` cannot overflow in signed/unsigned arithmetic.
+    pub fn mul_no_overflow(&self, rhs: &Self) -> (bool, bool) {
+        if self.is_empty() || rhs.is_empty() || self.bits != rhs.bits || self.is_unsigned != rhs.is_unsigned {
+            return (false, false);
+        }
+        let corners = [
+            self.min.checked_mul(rhs.min),
+            self.min.checked_mul(rhs.max),
+            self.max.checked_mul(rhs.min),
+            self.max.checked_mul(rhs.max),
+        ];
+        let mut lo = i128::MAX;
+        let mut hi = i128::MIN;
+        for c in corners {
+            let Some(v) = c else {
+                return (false, false);
+            };
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        let smin = Self::type_min_for(self.bits, false);
+        let smax = Self::type_max_for(self.bits, false);
+        let umax = Self::type_max_for(self.bits, true);
+        let nsw = !self.is_unsigned && lo >= smin && hi <= smax;
+        let nuw = self.min >= 0 && rhs.min >= 0 && lo >= 0 && hi <= umax;
+        (nsw, nuw)
+    }
+}
+
+/// Verified callee postcondition facts (`ensures` & refined return bounds) safe for
+/// call-site `@llvm.assume` and `range(...)` optimization.
+#[derive(Debug, Clone)]
+pub struct CalleeEnsuresFact {
+    pub ret_binding: String,
+    pub param_names: Vec<(ParamMode, String)>,
+    pub ensures_exprs: Vec<Expr>,
+    pub ret_bound: Option<IntRangeBound>,
+    pub is_extern_spec: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FnOptInfo {
     pub purity: Purity,
     pub will_return: bool,
+    pub is_verified: bool,
+    pub is_no_alloc: bool,
+    pub is_nofree: bool,
+    pub is_nosync: bool,
+    pub self_nonnull: bool,
     pub inline_hint: InlineHint,
     pub tail_recursive: bool,
     pub readonly_params: HashSet<String>,
     pub noalias_mut_params: HashSet<String>,
+    pub mutated_params: HashSet<String>,
+    pub param_bounds: HashMap<String, IntRangeBound>,
+    pub ret_bound: Option<IntRangeBound>,
+    pub param_refinements: Vec<(String, Expr)>,
     pub can_internalize: bool,
 }
 
@@ -66,12 +420,20 @@ pub struct FnOptInfo {
 pub struct ProgramAnalysis {
     pub fn_info: HashMap<String, FnOptInfo>,
     pub vectorizable_loops: HashSet<Span>,
+    pub verified_bounded_while_loops: HashSet<Span>,
+    pub non_wrapping_inc_spans: HashSet<Span>,
     pub parallel_loops: HashMap<Span, ParallelLoopInfo>,
+    pub struct_invariants: HashMap<String, Vec<Expr>>,
+    pub type_refinements: HashMap<String, Expr>,
+    pub callee_ensures: HashMap<String, CalleeEnsuresFact>,
+    pub extern_ensures: HashMap<(String, String), CalleeEnsuresFact>,
+    pub spec_fns: HashSet<String>,
 }
 
 struct CollectedFn<'a> {
     key: String,
     owner: Option<String>,
+    no_alloc: bool,
     decl: &'a FnDecl,
 }
 
@@ -82,6 +444,9 @@ struct SharedIndex<'a> {
     methods_by_name: HashMap<String, Vec<String>>,
     struct_fields: HashSet<String>,
     const_names: HashSet<String>,
+    const_vals: HashMap<String, i128>,
+    type_refinements: HashMap<String, (TypeExpr, Expr)>,
+    spec_fns: HashSet<String>,
     extern_libs: HashSet<String>,
     extern_methods: HashSet<String>,
     droppable_types: HashSet<String>,
@@ -92,6 +457,7 @@ struct SharedIndex<'a> {
 struct CandidateVecLoop {
     span: Span,
     callees: Vec<String>,
+    is_verified_bounded: bool,
 }
 
 struct CandidateParLoop {
@@ -102,22 +468,37 @@ struct CandidateParLoop {
 
 struct LocalFnAnalysis {
     key: String,
+    owner: Option<String>,
+    fn_name: String,
     is_main: bool,
     is_total: bool,
+    is_verified: bool,
+    is_no_alloc: bool,
     local_purity: Purity,
+    local_nofree: bool,
+    local_nosync: bool,
+    uses_self: bool,
+    static_method_calls: HashSet<String>,
     callees: HashSet<String>,
     stmt_count: usize,
     has_loops: bool,
+    has_unbounded_loop: bool,
     has_nested_loops: bool,
     has_trusted: bool,
     has_trapping_or_contracts: bool,
     tail_recursive: bool,
     readonly_params: HashSet<String>,
     mut_params: Vec<(usize, String)>,
+    mutated_params: HashSet<String>,
+    param_bounds: HashMap<String, IntRangeBound>,
+    ret_bound: Option<IntRangeBound>,
+    param_refinements: Vec<(String, Expr)>,
+    callee_ensures: Option<CalleeEnsuresFact>,
     aliased_call_targets: Vec<(String, usize)>,
     mut_alias_edges: Vec<((String, usize), (String, usize))>,
     vectorizable_loops: Vec<CandidateVecLoop>,
     parallel_loops: Vec<CandidateParLoop>,
+    non_wrapping_inc_spans: Vec<Span>,
 }
 
 pub fn analyze_program(
@@ -127,6 +508,11 @@ pub fn analyze_program(
 ) -> ProgramAnalysis {
     let mut all_fns: Vec<CollectedFn<'_>> = Vec::new();
     let mut const_names: HashSet<String> = HashSet::new();
+    let mut const_vals: HashMap<String, i128> = HashMap::new();
+    let mut type_refinements: HashMap<String, (TypeExpr, Expr)> = HashMap::new();
+    let mut spec_fns: HashSet<String> = HashSet::new();
+    let mut raw_struct_invs: HashMap<String, Vec<Expr>> = HashMap::new();
+    let mut extern_specs: Vec<&ExternSpecDecl> = Vec::new();
     let mut extern_libs: HashSet<String> = HashSet::new();
     let mut extern_methods: HashSet<String> = HashSet::new();
 
@@ -135,13 +521,54 @@ pub fn analyze_program(
         .iter()
         .chain(std::iter::once(&checked.program))
     {
+        let prog_no_alloc = checked.no_alloc
+            || prog
+                .directives
+                .iter()
+                .any(|d| matches!(d, Directive::NoAlloc(_)));
         collect_program_items(
             &prog.items,
+            prog_no_alloc,
             &mut all_fns,
             &mut const_names,
+            &mut const_vals,
+            &mut type_refinements,
+            &mut spec_fns,
+            &mut raw_struct_invs,
+            &mut extern_specs,
             &mut extern_libs,
             &mut extern_methods,
         );
+    }
+
+    // Resolve chained type alias refinements (e.g. `type A = PositiveU64`).
+    let alias_keys: Vec<String> = type_refinements.keys().cloned().collect();
+    for _ in 0..alias_keys.len().min(8) {
+        let mut changed = false;
+        let snapshot = type_refinements.clone();
+        for (name, (target, _)) in &snapshot {
+            let tname = type_expr_name(target);
+            if let Some((_, parent_ref)) = snapshot.get(&tname) {
+                if let Some((cur_target, cur_ref)) = type_refinements.get_mut(name) {
+                    let combined = Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::And,
+                            left: Box::new(parent_ref.clone()),
+                            right: Box::new(cur_ref.clone()),
+                        },
+                        span: cur_ref.span,
+                    };
+                    if let Some((parent_target, _)) = snapshot.get(&tname) {
+                        *cur_target = parent_target.clone();
+                    }
+                    *cur_ref = combined;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 
     // Deduplicate by key keeping the last definition (matches codegen/typeck override semantics).
@@ -163,6 +590,10 @@ pub fn analyze_program(
     let mut fn_mut_param_indices: HashMap<String, Vec<(usize, String)>> = HashMap::new();
 
     for f in &collected {
+        if f.decl.modifiers.is_spec {
+            spec_fns.insert(f.decl.name.clone());
+            spec_fns.insert(f.key.clone());
+        }
         known_fns.insert(f.key.clone());
         if f.owner.is_none() {
             known_free_fns.insert(f.decl.name.clone());
@@ -210,6 +641,42 @@ pub fn analyze_program(
         }
     }
 
+    // Filter struct invariants to safe, non-trapping, non-spec, non-forall clauses.
+    let mut struct_invariants: HashMap<String, Vec<Expr>> = HashMap::new();
+    for (sname, invs) in raw_struct_invs {
+        let mut allowed = HashSet::new();
+        allowed.insert("self".to_string());
+        let mut safe_invs = Vec::new();
+        for inv in &invs {
+            for part in split_conjunctions(inv) {
+                if is_safe_assume_expr(part, &allowed, &const_names, &spec_fns) {
+                    safe_invs.push(part.clone());
+                }
+            }
+        }
+        if !safe_invs.is_empty() {
+            struct_invariants.insert(sname, safe_invs);
+        }
+    }
+
+    // Extract safe `extern_spec` postconditions and return bounds.
+    let mut extern_ensures: HashMap<(String, String), CalleeEnsuresFact> = HashMap::new();
+    for es in extern_specs {
+        for m in &es.methods {
+            if let Some(fact) = extract_callee_ensures_fact(
+                m,
+                true,
+                checked,
+                &type_refinements,
+                &const_names,
+                &const_vals,
+                &spec_fns,
+            ) {
+                extern_ensures.insert((es.lib_name.clone(), m.name.clone()), fact);
+            }
+        }
+    }
+
     let index = SharedIndex {
         checked,
         known_fns,
@@ -217,6 +684,9 @@ pub fn analyze_program(
         methods_by_name,
         struct_fields,
         const_names,
+        const_vals,
+        type_refinements,
+        spec_fns,
         extern_libs,
         extern_methods,
         droppable_types,
@@ -258,9 +728,11 @@ pub fn analyze_program(
     // Build global purity map via bottom-up fixed-point iteration.
     let mut purity_map: HashMap<String, Purity> = HashMap::with_capacity(locals.len());
     let mut call_graph: HashMap<String, &HashSet<String>> = HashMap::with_capacity(locals.len());
+    let mut static_called_methods: HashSet<String> = HashSet::new();
     for l in &locals {
         purity_map.insert(l.key.clone(), l.local_purity);
         call_graph.insert(l.key.clone(), &l.callees);
+        static_called_methods.extend(l.static_method_calls.iter().cloned());
     }
 
     loop {
@@ -304,7 +776,7 @@ pub fn analyze_program(
         } else {
             matches!(p, Purity::Pure | Purity::ReadOnly)
                 && !recursive_fns.contains(&l.key)
-                && !l.has_loops
+                && !l.has_unbounded_loop
                 && !l.has_trusted
                 && !l.has_trapping_or_contracts
         };
@@ -322,6 +794,46 @@ pub fn analyze_program(
                     will_return_map.insert(l.key.clone(), false);
                     changed = true;
                     break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Compute `nofree` and `nosync` via call-graph fixed-point iteration.
+    let mut nofree_map: HashMap<String, bool> = HashMap::with_capacity(locals.len());
+    let mut nosync_map: HashMap<String, bool> = HashMap::with_capacity(locals.len());
+    for l in &locals {
+        let p = purity_map[&l.key];
+        let base_nofree = l.local_nofree
+            || (matches!(p, Purity::Pure | Purity::ReadOnly) && !l.has_trusted && !l.has_trapping_or_contracts);
+        let base_nosync = l.local_nosync
+            && l.parallel_loops.is_empty()
+            && !l.has_trusted;
+        nofree_map.insert(l.key.clone(), base_nofree);
+        nosync_map.insert(l.key.clone(), base_nosync);
+    }
+    loop {
+        let mut changed = false;
+        for l in &locals {
+            if nofree_map[&l.key] {
+                for callee in &l.callees {
+                    if !nofree_map.get(callee).copied().unwrap_or(false) {
+                        nofree_map.insert(l.key.clone(), false);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if nosync_map[&l.key] {
+                for callee in &l.callees {
+                    if !nosync_map.get(callee).copied().unwrap_or(false) {
+                        nosync_map.insert(l.key.clone(), false);
+                        changed = true;
+                        break;
+                    }
                 }
             }
         }
@@ -353,12 +865,24 @@ pub fn analyze_program(
     }
 
     // Finalize ProgramAnalysis & stats.
-    let mut analysis = ProgramAnalysis::default();
+    let mut analysis = ProgramAnalysis {
+        struct_invariants,
+        type_refinements: index
+            .type_refinements
+            .iter()
+            .map(|(k, (_, e))| (k.clone(), e.clone()))
+            .collect(),
+        extern_ensures,
+        spec_fns: index.spec_fns.clone(),
+        ..Default::default()
+    };
     let allow_internalize = cfg.level != OptLevel::O0;
 
     for l in locals {
         let purity = purity_map[&l.key];
         let will_return = will_return_map[&l.key];
+        let is_nofree = nofree_map[&l.key];
+        let is_nosync = nosync_map[&l.key];
         let is_rec = recursive_fns.contains(&l.key);
 
         let inline_hint = if l.is_main || cfg.level == OptLevel::O0 {
@@ -394,6 +918,14 @@ pub fn analyze_program(
             }
         }
 
+        let self_nonnull = l.owner.is_some()
+            && l.uses_self
+            && !static_called_methods.contains(&l.key)
+            && !matches!(
+                l.fn_name.as_str(),
+                "new" | "with_capacity" | "default" | "empty" | "from" | "filled" | "wrap"
+            );
+
         // Update stats.
         match purity {
             Purity::Pure => stats.pure_fns_detected += 1,
@@ -402,6 +934,12 @@ pub fn analyze_program(
         }
         if will_return {
             stats.willreturn_fns_detected += 1;
+        }
+        if is_nofree {
+            stats.nofree_fns_detected += 1;
+        }
+        if is_nosync {
+            stats.nosync_fns_detected += 1;
         }
         if matches!(inline_hint, InlineHint::AlwaysInline | InlineHint::InlineHint) {
             stats.inline_hints_applied += 1;
@@ -416,8 +954,15 @@ pub fn analyze_program(
                 .callees
                 .iter()
                 .all(|c| purity_map.get(c).copied().unwrap_or(Purity::Impure) != Purity::Impure);
-            if callees_ok && analysis.vectorizable_loops.insert(cand.span) {
-                stats.vector_loops_annotated += 1;
+            if callees_ok {
+                if analysis.vectorizable_loops.insert(cand.span) {
+                    stats.vector_loops_annotated += 1;
+                }
+                if cand.is_verified_bounded
+                    && analysis.verified_bounded_while_loops.insert(cand.span)
+                {
+                    stats.verified_while_loops += 1;
+                }
             }
         }
         for cand in l.parallel_loops {
@@ -429,16 +974,31 @@ pub fn analyze_program(
                 stats.parallel_loops_detected += 1;
             }
         }
+        for sp in l.non_wrapping_inc_spans {
+            analysis.non_wrapping_inc_spans.insert(sp);
+        }
+        if let Some(ce) = l.callee_ensures {
+            analysis.callee_ensures.insert(l.key.clone(), ce);
+        }
 
         analysis.fn_info.insert(
             l.key,
             FnOptInfo {
                 purity,
                 will_return,
+                is_verified: l.is_verified,
+                is_no_alloc: l.is_no_alloc,
+                is_nofree,
+                is_nosync,
+                self_nonnull,
                 inline_hint,
                 tail_recursive: l.tail_recursive,
                 readonly_params: l.readonly_params,
                 noalias_mut_params,
+                mutated_params: l.mutated_params,
+                param_bounds: l.param_bounds,
+                ret_bound: l.ret_bound,
+                param_refinements: l.param_refinements,
                 can_internalize: allow_internalize && !l.is_main,
             },
         );
@@ -470,34 +1030,80 @@ fn can_reach(start: &str, target: &str, graph: &HashMap<String, &HashSet<String>
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_program_items<'a>(
     items: &'a [Item],
+    no_alloc: bool,
     out: &mut Vec<CollectedFn<'a>>,
     const_names: &mut HashSet<String>,
+    const_vals: &mut HashMap<String, i128>,
+    type_refinements: &mut HashMap<String, (TypeExpr, Expr)>,
+    spec_fns: &mut HashSet<String>,
+    struct_invs: &mut HashMap<String, Vec<Expr>>,
+    extern_specs: &mut Vec<&'a ExternSpecDecl>,
     extern_libs: &mut HashSet<String>,
     extern_methods: &mut HashSet<String>,
 ) {
     for item in items {
         match &item.kind {
             ItemKind::Module(m) => {
-                collect_program_items(&m.items, out, const_names, extern_libs, extern_methods);
+                let mod_no_alloc = no_alloc
+                    || m.directives
+                        .iter()
+                        .any(|d| matches!(d, Directive::NoAlloc(_)));
+                collect_program_items(
+                    &m.items,
+                    mod_no_alloc,
+                    out,
+                    const_names,
+                    const_vals,
+                    type_refinements,
+                    spec_fns,
+                    struct_invs,
+                    extern_specs,
+                    extern_libs,
+                    extern_methods,
+                );
             }
             ItemKind::Const(c) => {
                 const_names.insert(c.name.clone());
+                if let Some(v) = eval_const_i128(&c.value, const_vals) {
+                    const_vals.insert(c.name.clone(), v);
+                }
+            }
+            ItemKind::TypeAlias(ta) => {
+                if let Some(ref pred) = ta.refinement {
+                    type_refinements.insert(ta.name.clone(), (ta.target.clone(), pred.clone()));
+                }
+            }
+            ItemKind::Struct(st) => {
+                if st.generics.is_empty() && !st.invariants.is_empty() {
+                    struct_invs.insert(st.name.clone(), st.invariants.clone());
+                }
             }
             ItemKind::Fn(f) => {
+                if f.modifiers.is_spec {
+                    spec_fns.insert(f.name.clone());
+                }
                 out.push(CollectedFn {
                     key: f.name.clone(),
                     owner: None,
+                    no_alloc,
                     decl: f,
                 });
             }
             ItemKind::Impl(im) => {
                 let owner = type_expr_name(&im.target_ty);
                 for m in &im.methods {
+                    let key = format!("{owner}::{}", m.name);
+                    if m.modifiers.is_spec {
+                        spec_fns.insert(m.name.clone());
+                        spec_fns.insert(key.clone());
+                    }
                     out.push(CollectedFn {
-                        key: format!("{owner}::{}", m.name),
+                        key,
                         owner: Some(owner.clone()),
+                        no_alloc,
                         decl: m,
                     });
                 }
@@ -505,15 +1111,22 @@ fn collect_program_items<'a>(
             ItemKind::Extend(ex) => {
                 let owner = type_expr_name(&ex.target_ty);
                 for m in &ex.methods {
+                    let key = format!("{owner}::{}", m.name);
+                    if m.modifiers.is_spec {
+                        spec_fns.insert(m.name.clone());
+                        spec_fns.insert(key.clone());
+                    }
                     out.push(CollectedFn {
-                        key: format!("{owner}::{}", m.name),
+                        key,
                         owner: Some(owner.clone()),
+                        no_alloc,
                         decl: m,
                     });
                 }
             }
             ItemKind::ExternSpec(es) => {
                 extern_libs.insert(es.lib_name.clone());
+                extern_specs.push(es);
                 for m in &es.methods {
                     extern_methods.insert(m.name.clone());
                     extern_methods.insert(format!("{}::{}", es.lib_name, m.name));
@@ -522,6 +1135,579 @@ fn collect_program_items<'a>(
             _ => {}
         }
     }
+}
+
+/// Splits top-level logical conjunctions (`a && b && c`) into individual conjuncts.
+pub fn split_conjunctions(expr: &Expr) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    fn rec<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        if let ExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } = &e.kind
+        {
+            rec(left, out);
+            rec(right, out);
+        } else {
+            out.push(e);
+        }
+    }
+    rec(expr, &mut out);
+    out
+}
+
+/// Evaluates constant integer expressions (including `Int64::MAX`, `Int64::MIN`, `UInt64::MAX`,
+/// negated literals, and `const` identifiers) to `i128` for range bound extraction.
+pub fn eval_const_i128(expr: &Expr, const_vals: &HashMap<String, i128>) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::IntLit(raw) => parse_int_lit_i128(raw),
+        ExprKind::Ident(n) => const_vals.get(n).copied(),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => eval_const_i128(inner, const_vals)?.checked_neg(),
+        ExprKind::Path { base, member } => {
+            if let ExprKind::Ident(tname) = &base.kind {
+                match (tname.as_str(), member.as_str()) {
+                    ("Int8" | "I8", "MIN") => Some(i8::MIN as i128),
+                    ("Int8" | "I8", "MAX") => Some(i8::MAX as i128),
+                    ("Int16" | "I16", "MIN") => Some(i16::MIN as i128),
+                    ("Int16" | "I16", "MAX") => Some(i16::MAX as i128),
+                    ("Int32" | "I32", "MIN") => Some(i32::MIN as i128),
+                    ("Int32" | "I32", "MAX") => Some(i32::MAX as i128),
+                    ("Int" | "Int64" | "I64", "MIN") => Some(i64::MIN as i128),
+                    ("Int" | "Int64" | "I64", "MAX") => Some(i64::MAX as i128),
+                    ("UInt8" | "U8" | "Byte", "MIN") => Some(0),
+                    ("UInt8" | "U8" | "Byte", "MAX") => Some(u8::MAX as i128),
+                    ("UInt16" | "U16", "MIN") => Some(0),
+                    ("UInt16" | "U16", "MAX") => Some(u16::MAX as i128),
+                    ("UInt32" | "U32", "MIN") => Some(0),
+                    ("UInt32" | "U32", "MAX") => Some(u32::MAX as i128),
+                    ("UInt" | "UInt64" | "U64" | "Size" | "USize", "MIN") => Some(0),
+                    ("UInt" | "UInt64" | "U64" | "Size" | "USize", "MAX") => Some(u64::MAX as i128),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let l = eval_const_i128(left, const_vals)?;
+            let r = eval_const_i128(right, const_vals)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Div if r != 0 => l.checked_div(r),
+                BinOp::Rem if r != 0 => l.checked_rem(r),
+                BinOp::Shl if (0..127).contains(&r) => l.checked_shl(r as u32),
+                BinOp::Shr if (0..127).contains(&r) => l.checked_shr(r as u32),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_int_lit_i128(raw: &str) -> Option<i128> {
+    let body = raw
+        .strip_suffix("_u8")
+        .or_else(|| raw.strip_suffix("_u16"))
+        .or_else(|| raw.strip_suffix("_u32"))
+        .or_else(|| raw.strip_suffix("_u64"))
+        .or_else(|| raw.strip_suffix("_u128"))
+        .or_else(|| raw.strip_suffix("_i8"))
+        .or_else(|| raw.strip_suffix("_i16"))
+        .or_else(|| raw.strip_suffix("_i32"))
+        .or_else(|| raw.strip_suffix("_i64"))
+        .or_else(|| raw.strip_suffix("_i128"))
+        .unwrap_or(raw);
+    let clean: String = body.chars().filter(|&c| c != '_').collect();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        i128::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+        i128::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+        i128::from_str_radix(oct, 8).ok()
+    } else {
+        clean.parse::<i128>().ok()
+    }
+}
+
+fn flip_cmp(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        other => other,
+    }
+}
+
+fn negate_cmp(op: BinOp) -> Option<BinOp> {
+    match op {
+        BinOp::Eq => Some(BinOp::Ne),
+        BinOp::Ne => Some(BinOp::Eq),
+        BinOp::Lt => Some(BinOp::Ge),
+        BinOp::Le => Some(BinOp::Gt),
+        BinOp::Gt => Some(BinOp::Le),
+        BinOp::Ge => Some(BinOp::Lt),
+        _ => None,
+    }
+}
+
+/// Extracts constant integer bounds on `target_var` from a verified predicate expression
+/// (handling conjunctions `&&`, chained comparisons desugared to `&&`, `var op C`, `C op var`,
+/// and negated comparisons `!(var op C)`).
+pub fn extract_bounds_from_expr(
+    expr: &Expr,
+    target_var: &str,
+    const_vals: &HashMap<String, i128>,
+    bound: &mut IntRangeBound,
+) {
+    for part in split_conjunctions(expr) {
+        match &part.kind {
+            ExprKind::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                ) =>
+            {
+                if matches!(&left.kind, ExprKind::Ident(n) if n == target_var) {
+                    if let Some(c) = eval_const_i128(right, const_vals) {
+                        bound.apply_cmp(*op, c);
+                    }
+                } else if matches!(&right.kind, ExprKind::Ident(n) if n == target_var) {
+                    if let Some(c) = eval_const_i128(left, const_vals) {
+                        bound.apply_cmp(flip_cmp(*op), c);
+                    }
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+            } => {
+                if let ExprKind::Binary { op, left, right } = &inner.kind {
+                    if let Some(neg_op) = negate_cmp(*op) {
+                        if matches!(&left.kind, ExprKind::Ident(n) if n == target_var) {
+                            if let Some(c) = eval_const_i128(right, const_vals) {
+                                bound.apply_cmp(neg_op, c);
+                            }
+                        } else if matches!(&right.kind, ExprKind::Ident(n) if n == target_var) {
+                            if let Some(c) = eval_const_i128(left, const_vals) {
+                                bound.apply_cmp(flip_cmp(neg_op), c);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Substitutes identifier `from` with `to` in a pure refinement/contract expression.
+pub fn subst_ident_in_expr(expr: &Expr, from: &str, to: &str) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::Ident(n) if n == from => ExprKind::Ident(to.to_string()),
+        ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(subst_ident_in_expr(inner, from, to)),
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op: *op,
+            left: Box::new(subst_ident_in_expr(left, from, to)),
+            right: Box::new(subst_ident_in_expr(right, from, to)),
+        },
+        ExprKind::FieldAccess {
+            base,
+            field,
+            safe_nav,
+        } => ExprKind::FieldAccess {
+            base: Box::new(subst_ident_in_expr(base, from, to)),
+            field: field.clone(),
+            safe_nav: *safe_nav,
+        },
+        ExprKind::Path { base, member } => ExprKind::Path {
+            base: Box::new(subst_ident_in_expr(base, from, to)),
+            member: member.clone(),
+        },
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+            block,
+        } => ExprKind::Call {
+            callee: Box::new(subst_ident_in_expr(callee, from, to)),
+            type_args: type_args.clone(),
+            args: args
+                .iter()
+                .map(|a| Arg {
+                    name: a.name.clone(),
+                    value: subst_ident_in_expr(&a.value, from, to),
+                    span: a.span,
+                })
+                .collect(),
+            block: block.clone(),
+        },
+        _ => expr.kind.clone(),
+    };
+    Expr {
+        kind,
+        span: expr.span,
+    }
+}
+
+/// Rewrites struct invariant expressions (`@field` and `self`) to reference struct parameter `target`.
+pub fn rewrite_self_to_ident(expr: &Expr, target: &str) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::FieldRef(field) => ExprKind::FieldAccess {
+            base: Box::new(Expr {
+                kind: ExprKind::Ident(target.to_string()),
+                span: expr.span,
+            }),
+            field: field.clone(),
+            safe_nav: false,
+        },
+        ExprKind::Ident(n) if n == "self" => ExprKind::Ident(target.to_string()),
+        ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(rewrite_self_to_ident(inner, target)),
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op: *op,
+            left: Box::new(rewrite_self_to_ident(left, target)),
+            right: Box::new(rewrite_self_to_ident(right, target)),
+        },
+        ExprKind::FieldAccess {
+            base,
+            field,
+            safe_nav,
+        } => ExprKind::FieldAccess {
+            base: Box::new(rewrite_self_to_ident(base, target)),
+            field: field.clone(),
+            safe_nav: *safe_nav,
+        },
+        ExprKind::Path { base, member } => ExprKind::Path {
+            base: Box::new(rewrite_self_to_ident(base, target)),
+            member: member.clone(),
+        },
+        _ => expr.kind.clone(),
+    };
+    Expr {
+        kind,
+        span: expr.span,
+    }
+}
+
+fn is_ghost_or_spec_field(name: &str) -> bool {
+    matches!(
+        name,
+        "view"
+            | "to_int"
+            | "trunc_div"
+            | "to_u128"
+            | "to_i128"
+            | "to_u64_exact"
+            | "to_i64_exact"
+            | "count"
+            | "sum"
+    )
+}
+
+fn is_safe_assume_field_method(name: &str) -> bool {
+    matches!(
+        name,
+        "len" | "length" | "size" | "empty?" | "is_empty?" | "capacity"
+    )
+}
+
+fn is_int_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Int"
+            | "Int64"
+            | "I64"
+            | "Int32"
+            | "I32"
+            | "Int16"
+            | "I16"
+            | "Int8"
+            | "I8"
+            | "UInt"
+            | "UInt64"
+            | "U64"
+            | "Size"
+            | "USize"
+            | "UInt32"
+            | "U32"
+            | "UInt16"
+            | "U16"
+            | "UInt8"
+            | "U8"
+            | "Byte"
+    )
+}
+
+/// Strictly validates that an expression is 100% pure, side-effect-free, non-trapping,
+/// non-allocating, free of `forall`/`old(...)`/`spec` calls/ghost methods, and only
+/// references bound identifiers in `allowed_idents` or compile-time constants in `const_names`.
+pub fn is_safe_assume_expr(
+    expr: &Expr,
+    allowed_idents: &HashSet<String>,
+    const_names: &HashSet<String>,
+    spec_fns: &HashSet<String>,
+) -> bool {
+    match &expr.kind {
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::BoolLit(_) => true,
+        ExprKind::Ident(n) => {
+            !spec_fns.contains(n)
+                && (allowed_idents.contains(n) || const_names.contains(n))
+        }
+        ExprKind::FieldRef(_) => allowed_idents.contains("self"),
+        ExprKind::Path { base, member } => {
+            if let ExprKind::Ident(tname) = &base.kind {
+                is_int_type_name(tname) && matches!(member.as_str(), "MIN" | "MAX")
+            } else {
+                false
+            }
+        }
+        ExprKind::Unary { op, expr: inner } => {
+            matches!(op, UnaryOp::Not | UnaryOp::Neg)
+                && is_safe_assume_expr(inner, allowed_idents, const_names, spec_fns)
+        }
+        ExprKind::Binary { op, left, right } => {
+            if matches!(op, BinOp::Coalesce | BinOp::In) {
+                return false;
+            }
+            if matches!(op, BinOp::Div | BinOp::Rem) {
+                // Reject division/remainder inside assumes unless RHS is a known positive constant
+                // (never 0 and never -1 -> mathematically guaranteed non-trapping!).
+                let rhs_safe = match &right.kind {
+                    ExprKind::IntLit(raw) => parse_int_lit_i128(raw).is_some_and(|v| v > 0),
+                    _ => false,
+                };
+                if !rhs_safe {
+                    return false;
+                }
+            }
+            if matches!(op, BinOp::Shl | BinOp::Shr) {
+                let shift_safe = match &right.kind {
+                    ExprKind::IntLit(raw) => {
+                        parse_int_lit_i128(raw).is_some_and(|v| (0..8).contains(&v))
+                    }
+                    _ => false,
+                };
+                if !shift_safe {
+                    return false;
+                }
+            }
+            is_safe_assume_expr(left, allowed_idents, const_names, spec_fns)
+                && is_safe_assume_expr(right, allowed_idents, const_names, spec_fns)
+        }
+        ExprKind::FieldAccess {
+            base,
+            field,
+            safe_nav: false,
+        } => {
+            if field.ends_with('!') || is_ghost_or_spec_field(field) || spec_fns.contains(field) {
+                return false;
+            }
+            is_safe_assume_expr(base, allowed_idents, const_names, spec_fns)
+        }
+        ExprKind::Call {
+            callee,
+            args,
+            block: None,
+            ..
+        } => {
+            // Only allow 0-arg safe aggregate property getters (e.g. `arr.len()`, `s.size()`),
+            // never `old(...)`, never `spec def`, never arbitrary user/extern calls.
+            if !args.is_empty() {
+                return false;
+            }
+            match &callee.kind {
+                ExprKind::FieldAccess {
+                    base,
+                    field,
+                    safe_nav: false,
+                } => {
+                    is_safe_assume_field_method(field)
+                        && is_safe_assume_expr(base, allowed_idents, const_names, spec_fns)
+                }
+                _ => false,
+            }
+        }
+        // Reject Forall, Index (could OOB-abort!), If, Match, OrControl, Lambda, TrustedBlock,
+        // ArrayLit, MapLit, StringLit, InterpolatedString, StructUpdate, Yield, Spread, Nil, etc.
+        _ => false,
+    }
+}
+
+pub fn collect_type_refinements(items: &[Item], out: &mut HashMap<String, (TypeExpr, Expr)>) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Module(m) => collect_type_refinements(&m.items, out),
+            ItemKind::TypeAlias(ta) => {
+                if let Some(ref pred) = ta.refinement {
+                    out.insert(ta.name.clone(), (ta.target.clone(), pred.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn collect_const_i128s(items: &[Item], out: &mut HashMap<String, i128>) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Module(m) => collect_const_i128s(&m.items, out),
+            ItemKind::Const(c) => {
+                if let Some(v) = eval_const_i128(&c.value, out) {
+                    out.insert(c.name.clone(), v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extracts integer range bounds for all parameters of a verified function from both
+/// named refined type aliases (`type PositiveU64 = UInt64 where self > 0`) and `requires` clauses
+/// (including desugared inline `x: T where ...`).
+pub fn extract_fn_param_bounds(
+    f: &FnDecl,
+    type_refinements: &HashMap<String, (TypeExpr, Expr)>,
+    checked_aliases: &HashMap<String, Ty>,
+    const_vals: &HashMap<String, i128>,
+) -> HashMap<String, IntRangeBound> {
+    let mut out = HashMap::new();
+    for p in &f.params {
+        if let Param::Regular { name, ty, .. } = p {
+            let rty = resolve_ty_with_aliases(ty, checked_aliases);
+            let Some(mut bound) = IntRangeBound::from_ty(&rty) else {
+                continue;
+            };
+            let alias_name = type_expr_name(ty);
+            if let Some((_, ref_expr)) = type_refinements.get(&alias_name) {
+                extract_bounds_from_expr(ref_expr, "self", const_vals, &mut bound);
+            }
+            for c in &f.contracts {
+                if matches!(c.kind, ContractKind::Requires) {
+                    extract_bounds_from_expr(&c.expr, name, const_vals, &mut bound);
+                }
+            }
+            if bound.is_tighter_than_full() {
+                out.insert(name.clone(), bound);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_ty_with_aliases(ty: &TypeExpr, aliases: &HashMap<String, Ty>) -> Ty {
+    match &ty.kind {
+        TypeKind::Named { path, .. } => {
+            let name = path.last().map(String::as_str).unwrap_or("");
+            match name {
+                "Int" | "Int64" | "I64" => Ty::Int64,
+                "Int32" | "I32" => Ty::Int32,
+                "Int16" | "I16" => Ty::Int16,
+                "Int8" | "I8" => Ty::Int8,
+                "UInt" | "UInt64" | "U64" | "Size" | "USize" => Ty::UInt64,
+                "UInt32" | "U32" => Ty::UInt32,
+                "UInt16" | "U16" => Ty::UInt16,
+                "UInt8" | "U8" | "Byte" => Ty::UInt8,
+                _ => aliases.get(name).cloned().unwrap_or(Ty::Unknown),
+            }
+        }
+        TypeKind::Mut(inner) => resolve_ty_with_aliases(inner, aliases),
+        _ => Ty::Unknown,
+    }
+}
+
+fn extract_callee_ensures_fact(
+    f: &FnDecl,
+    is_extern_spec: bool,
+    checked: &CheckedProgram,
+    type_refinements: &HashMap<String, (TypeExpr, Expr)>,
+    const_names: &HashSet<String>,
+    const_vals: &HashMap<String, i128>,
+    spec_fns: &HashSet<String>,
+) -> Option<CalleeEnsuresFact> {
+    if !is_extern_spec && (!f.modifiers.is_verified || f.modifiers.trusted_reason.is_some()) {
+        return None;
+    }
+    let ret_binding = f
+        .ret
+        .as_ref()
+        .and_then(|r| r.binding.clone())
+        .unwrap_or_else(|| "result".to_string());
+
+    let mut allowed = HashSet::new();
+    allowed.insert(ret_binding.clone());
+    allowed.insert("result".to_string());
+    let mut param_names = Vec::new();
+    for p in &f.params {
+        if let Param::Regular { mode, name, .. } = p {
+            param_names.push((*mode, name.clone()));
+            if *mode != ParamMode::Mut {
+                allowed.insert(name.clone());
+            }
+        }
+    }
+
+    let mut ensures_exprs = Vec::new();
+    let mut ret_bound = f.ret.as_ref().and_then(|r| {
+        let rty = resolve_simple_ty(&r.ty, checked);
+        let mut b = IntRangeBound::from_ty(&rty)?;
+        let alias_name = type_expr_name(&r.ty);
+        if let Some((_, ref_expr)) = type_refinements.get(&alias_name) {
+            extract_bounds_from_expr(ref_expr, "self", const_vals, &mut b);
+            let rewritten = subst_ident_in_expr(ref_expr, "self", &ret_binding);
+            for part in split_conjunctions(&rewritten) {
+                if is_safe_assume_expr(part, &allowed, const_names, spec_fns) {
+                    ensures_exprs.push(part.clone());
+                }
+            }
+        }
+        Some(b)
+    });
+
+    for c in &f.contracts {
+        if matches!(c.kind, ContractKind::Ensures) {
+            for part in split_conjunctions(&c.expr) {
+                if let Some(ref mut b) = ret_bound {
+                    extract_bounds_from_expr(part, &ret_binding, const_vals, b);
+                    if ret_binding != "result" {
+                        extract_bounds_from_expr(part, "result", const_vals, b);
+                    }
+                }
+                if is_safe_assume_expr(part, &allowed, const_names, spec_fns) {
+                    ensures_exprs.push(part.clone());
+                }
+            }
+        }
+    }
+
+    let ret_bound = ret_bound.filter(|b| b.is_tighter_than_full());
+    if ensures_exprs.is_empty() && ret_bound.is_none() {
+        return None;
+    }
+    Some(CalleeEnsuresFact {
+        ret_binding,
+        param_names,
+        ensures_exprs,
+        ret_bound,
+        is_extern_spec,
+    })
 }
 
 pub(crate) fn type_expr_name(ty: &TypeExpr) -> String {
@@ -860,21 +2046,28 @@ struct FnWalker<'a> {
     stmt_count: usize,
     loop_depth: usize,
     has_loops: bool,
+    has_unbounded_loop: bool,
     has_nested_loops: bool,
     has_trusted: bool,
     has_defer: bool,
     has_task_scope: bool,
     has_trapping: bool,
     has_droppable_local: bool,
+    has_free_or_unknown_call: bool,
+    has_sync_or_io_call: bool,
+    uses_self: bool,
+    static_method_calls: HashSet<String>,
     local_types: HashMap<String, Ty>,
     param_names: HashSet<String>,
     mut_param_idx_by_name: HashMap<String, usize>,
     borrow_params: HashSet<String>,
     mutated_params: HashSet<String>,
+    all_mutated_params: HashSet<String>,
     aliased_call_targets: Vec<(String, usize)>,
     mut_alias_edges: Vec<((String, usize), (String, usize))>,
     vectorizable_loops: Vec<CandidateVecLoop>,
     parallel_loops: Vec<CandidateParLoop>,
+    non_wrapping_inc_spans: Vec<Span>,
     // Track simple local scalar initializations for loop analysis: var -> (init_expr, inferred_ty)
     var_inits: HashMap<String, (Expr, Ty)>,
 }
@@ -886,6 +2079,10 @@ impl<'a> FnWalker<'a> {
         let mut param_names = HashSet::new();
         let mut mut_param_idx_by_name = HashMap::new();
         let mut borrow_params = HashSet::new();
+        let mut has_free_or_unknown_call = f.decl.modifiers.trusted_reason.is_some()
+            || f.decl.body.is_none();
+        let mut has_sync_or_io_call = f.decl.modifiers.trusted_reason.is_some()
+            || f.decl.body.is_none();
 
         if f.decl.modifiers.trusted_reason.is_some()
             || f.decl.body.is_none()
@@ -896,6 +2093,8 @@ impl<'a> FnWalker<'a> {
         if let Some(owner) = &f.owner {
             if is_impure_module_or_type(owner) {
                 purity = Purity::Impure;
+                has_free_or_unknown_call = true;
+                has_sync_or_io_call = true;
             } else {
                 // Method reads self aggregate through pointer -> at most ReadOnly.
                 purity = purity.meet(Purity::ReadOnly);
@@ -924,6 +2123,14 @@ impl<'a> FnWalker<'a> {
                         purity = Purity::Impure;
                     } else if !is_scalar_ty(&rty) {
                         purity = purity.meet(Purity::ReadOnly);
+                    }
+                    if is_impure_capability_ty(&rty) {
+                        has_free_or_unknown_call = true;
+                        has_sync_or_io_call = true;
+                    }
+                    if *mode == ParamMode::Take && is_droppable_ty(&rty, index) {
+                        // Taking ownership of a droppable aggregate may drop/free it on return.
+                        has_free_or_unknown_call = true;
                     }
                     if *mode == ParamMode::Mut {
                         mut_param_idx_by_name.insert(name.clone(), reg_p_idx);
@@ -964,21 +2171,28 @@ impl<'a> FnWalker<'a> {
             stmt_count: 0,
             loop_depth: 0,
             has_loops: false,
+            has_unbounded_loop: false,
             has_nested_loops: false,
             has_trusted: f.decl.modifiers.trusted_reason.is_some(),
             has_defer: false,
             has_task_scope: false,
             has_trapping: cfg.runtime_contracts && !f.decl.contracts.is_empty(),
             has_droppable_local: false,
+            has_free_or_unknown_call,
+            has_sync_or_io_call,
+            uses_self: false,
+            static_method_calls: HashSet::new(),
             local_types,
             param_names,
             mut_param_idx_by_name,
             borrow_params,
             mutated_params: HashSet::new(),
+            all_mutated_params: HashSet::new(),
             aliased_call_targets: Vec::new(),
             mut_alias_edges: Vec::new(),
             vectorizable_loops: Vec::new(),
             parallel_loops: Vec::new(),
+            non_wrapping_inc_spans: Vec::new(),
             var_inits: HashMap::new(),
         }
     }
@@ -1219,6 +2433,9 @@ impl<'a> FnWalker<'a> {
                     match target {
                         AssignTarget::Expr(lhs) => match &lhs.kind {
                             ExprKind::Ident(name) => {
+                                if self.param_names.contains(name) {
+                                    self.all_mutated_params.insert(name.clone());
+                                }
                                 if self.borrow_params.contains(name) {
                                     self.mutated_params.insert(name.clone());
                                     self.purity = Purity::Impure;
@@ -1247,10 +2464,14 @@ impl<'a> FnWalker<'a> {
                                 }
                             }
                             ExprKind::FieldRef(_) => {
+                                self.uses_self = true;
                                 self.purity = Purity::Impure;
                             }
                             ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
                                 if let Some(root) = expr_root_ident(base) {
+                                    if self.param_names.contains(root) {
+                                        self.all_mutated_params.insert(root.to_string());
+                                    }
                                     if self.borrow_params.contains(root) {
                                         self.mutated_params.insert(root.to_string());
                                     }
@@ -1380,6 +2601,15 @@ impl<'a> FnWalker<'a> {
                     body,
                 } => {
                     self.has_loops = true;
+                    let has_verified_decreases = self.f.decl.modifiers.is_verified
+                        && self.f.decl.modifiers.trusted_reason.is_none()
+                        && !self.cfg.runtime_contracts
+                        && contracts
+                            .iter()
+                            .any(|c| matches!(c.kind, ContractKind::Decreases));
+                    if !has_verified_decreases {
+                        self.has_unbounded_loop = true;
+                    }
                     if self.loop_depth > 0 {
                         self.has_nested_loops = true;
                     }
@@ -1403,6 +2633,7 @@ impl<'a> FnWalker<'a> {
                         self.analyze_while_loop(
                             stmt.span,
                             cond,
+                            contracts,
                             body,
                             &stmts[..idx],
                             &block_inits,
@@ -1412,6 +2643,7 @@ impl<'a> FnWalker<'a> {
                 }
                 StmtKind::Defer(body) => {
                     self.has_defer = true;
+                    self.has_free_or_unknown_call = true;
                     self.purity = Purity::Impure;
                     self.walk_stmts(body, false);
                 }
@@ -1421,6 +2653,7 @@ impl<'a> FnWalker<'a> {
                     body,
                 } => {
                     self.has_loops = true;
+                    self.has_unbounded_loop = true;
                     if self.loop_depth > 0 {
                         self.has_nested_loops = true;
                     }
@@ -1532,6 +2765,7 @@ impl<'a> FnWalker<'a> {
             ExprKind::InterpolatedString(parts) => {
                 // Heap allocates a String!
                 self.purity = Purity::Impure;
+                self.has_free_or_unknown_call = true;
                 for p in parts {
                     if let StringPart::Expr(e) = p {
                         self.walk_expr(e);
@@ -1541,6 +2775,7 @@ impl<'a> FnWalker<'a> {
             ExprKind::ArrayLit(elems) => {
                 // Heap allocates an Array!
                 self.purity = Purity::Impure;
+                self.has_free_or_unknown_call = true;
                 for e in elems {
                     self.walk_expr(e);
                 }
@@ -1551,10 +2786,15 @@ impl<'a> FnWalker<'a> {
                 }
             }
             ExprKind::Ident(name) => {
+                if name == "self" {
+                    self.uses_self = true;
+                }
                 if !self.local_types.contains_key(name) && !self.index.const_names.contains(name) {
                     // Possible 0-arg function or method call!
                     if self.index.extern_methods.contains(name) || is_impure_builtin_name(name) {
                         self.purity = Purity::Impure;
+                        self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
                     } else if let Some(owner) = &self.f.owner {
                         let mkey = format!("{owner}::{name}");
                         if self.index.known_fns.contains(&mkey) {
@@ -1567,6 +2807,8 @@ impl<'a> FnWalker<'a> {
                             && !matches!(name.as_str(), "Math" | "Int64" | "Float64" | "String" | "Array" | "Option" | "Result")
                         {
                             self.purity = Purity::Impure;
+                            self.has_free_or_unknown_call = true;
+                            self.has_sync_or_io_call = true;
                         }
                     } else if self.index.known_free_fns.contains(name) {
                         self.callees.insert(name.clone());
@@ -1576,21 +2818,28 @@ impl<'a> FnWalker<'a> {
                         && !matches!(name.as_str(), "Math" | "Int64" | "Float64" | "String" | "Array" | "Option" | "Result")
                     {
                         self.purity = Purity::Impure;
+                        self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
                     }
                 }
             }
             ExprKind::FieldRef(_) => {
+                self.uses_self = true;
                 self.purity = self.purity.meet(Purity::ReadOnly);
             }
             ExprKind::Unary { op, expr } => {
                 if matches!(op, UnaryOp::Mut | UnaryOp::Take) {
                     if let Some(root) = expr_root_ident(expr) {
+                        if self.param_names.contains(root) {
+                            self.all_mutated_params.insert(root.to_string());
+                        }
                         if self.borrow_params.contains(root) {
                             self.mutated_params.insert(root.to_string());
                         }
                     }
                     if matches!(op, UnaryOp::Mut) {
                         if let ExprKind::FieldRef(_) = &expr.kind {
+                            self.uses_self = true;
                             self.purity = Purity::Impure;
                         }
                     }
@@ -1611,6 +2860,7 @@ impl<'a> FnWalker<'a> {
                     if !is_int_ty(&lt) {
                         // Likely `StringBuf << ...` or `Array << ...` heap mutation!
                         self.purity = Purity::Impure;
+                        self.has_free_or_unknown_call = true;
                     }
                 } else if *op == BinOp::In {
                     if !matches!(right.kind, ExprKind::Range { .. } | ExprKind::Tuple(_)) {
@@ -1634,6 +2884,7 @@ impl<'a> FnWalker<'a> {
                     {
                         // String concatenation allocates on heap!
                         self.purity = Purity::Impure;
+                        self.has_free_or_unknown_call = true;
                     }
                 }
             }
@@ -1650,9 +2901,12 @@ impl<'a> FnWalker<'a> {
                 if let ExprKind::Ident(bname) = &base.kind {
                     if self.index.extern_libs.contains(bname) || is_impure_module_or_type(bname) {
                         self.purity = Purity::Impure;
+                        self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
                     } else {
                         let key = format!("{bname}::{member}");
                         if self.index.known_fns.contains(&key) {
+                            self.static_method_calls.insert(key.clone());
                             self.callees.insert(key);
                         }
                     }
@@ -1664,11 +2918,23 @@ impl<'a> FnWalker<'a> {
                 if let ExprKind::Ident(bname) = &base.kind {
                     if self.index.extern_libs.contains(bname) || is_impure_module_or_type(bname) {
                         self.purity = Purity::Impure;
+                        self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
                         return;
+                    }
+                    if self.index.checked.structs.contains_key(bname) {
+                        let skey = format!("{bname}::{field}");
+                        if self.index.known_fns.contains(&skey) {
+                            self.static_method_calls.insert(skey.clone());
+                            self.callees.insert(skey);
+                            return;
+                        }
                     }
                 }
                 if is_impure_builtin_name(field) {
                     self.purity = Purity::Impure;
+                    self.has_free_or_unknown_call = true;
+                    self.has_sync_or_io_call = true;
                     return;
                 }
                 if matches!(field.as_str(), "unwrap" | "unwrap_err") {
@@ -1776,6 +3042,8 @@ impl<'a> FnWalker<'a> {
             }
             ExprKind::TrustedBlock { body, .. } => {
                 self.has_trusted = true;
+                self.has_free_or_unknown_call = true;
+                self.has_sync_or_io_call = true;
                 self.purity = Purity::Impure;
                 self.walk_stmts(body, false);
             }
@@ -1793,6 +3061,7 @@ impl<'a> FnWalker<'a> {
                     // Cloning non-Copy fields (e.g. String) allocates on heap.
                     self.purity = Purity::Impure;
                     self.has_droppable_local = true;
+                    self.has_free_or_unknown_call = true;
                 } else {
                     self.purity = self.purity.meet(Purity::ReadOnly);
                 }
@@ -1800,6 +3069,7 @@ impl<'a> FnWalker<'a> {
             ExprKind::MapLit(entries) => {
                 self.purity = Purity::Impure;
                 self.has_droppable_local = true;
+                self.has_free_or_unknown_call = true;
                 for (k, v) in entries {
                     self.walk_expr(k);
                     self.walk_expr(v);
@@ -1830,17 +3100,22 @@ impl<'a> FnWalker<'a> {
             ExprKind::Ident(name) => {
                 if name == "task_scope" {
                     self.has_task_scope = true;
+                    self.has_free_or_unknown_call = true;
+                    self.has_sync_or_io_call = true;
                 }
                 if matches!(name.as_str(), "assert" | "panic" | "abort") {
                     self.has_trapping = true;
                 }
                 if is_impure_builtin_name(name) || self.index.extern_methods.contains(name) {
                     self.purity = Purity::Impure;
+                    self.has_free_or_unknown_call = true;
+                    self.has_sync_or_io_call = true;
                     return;
                 }
                 if let Some(owner) = &self.f.owner {
                     let mkey = format!("{owner}::{name}");
                     if self.index.known_fns.contains(&mkey) {
+                        self.uses_self = true;
                         self.callees.insert(mkey.clone());
                         self.check_call_mut_aliasing(&mkey, None, args);
                         return;
@@ -1856,6 +3131,8 @@ impl<'a> FnWalker<'a> {
                 }
                 // Unknown call -> conservatively Impure.
                 self.purity = Purity::Impure;
+                self.has_free_or_unknown_call = true;
+                self.has_sync_or_io_call = true;
             }
             ExprKind::FieldAccess { base, field, .. } => {
                 self.walk_expr(base);
@@ -1863,11 +3140,25 @@ impl<'a> FnWalker<'a> {
                 // Check for mutating method call on borrow param (e.g. `arr.push!(x)`).
                 if field.ends_with('!') {
                     if let Some(root) = expr_root_ident(base) {
+                        if self.param_names.contains(root) {
+                            self.all_mutated_params.insert(root.to_string());
+                        }
                         if self.borrow_params.contains(root) {
                             self.mutated_params.insert(root.to_string());
                         }
                     }
                     self.purity = Purity::Impure;
+                    // If calling a known struct method `S::m!`, let fixed-point propagate nofree/nosync!
+                    let bty = self.infer_expr_ty(base);
+                    if let Ty::Struct { name, .. } = &bty {
+                        let mkey = format!("{name}::{field}");
+                        if self.index.known_fns.contains(&mkey) {
+                            self.callees.insert(mkey.clone());
+                            self.check_call_mut_aliasing(&mkey, Some(base), args);
+                            return;
+                        }
+                    }
+                    self.has_free_or_unknown_call = true;
                     return;
                 }
 
@@ -1878,6 +3169,8 @@ impl<'a> FnWalker<'a> {
                     }
                     if self.index.extern_libs.contains(bname) || is_impure_module_or_type(bname) {
                         self.purity = Purity::Impure;
+                        self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
                         return;
                     }
                     if field == "new" {
@@ -1887,6 +3180,7 @@ impl<'a> FnWalker<'a> {
                             "Array" | "StringBuf" | "String" | "Pool" | "Region" | "Bytes"
                         ) {
                             self.purity = Purity::Impure;
+                            self.has_free_or_unknown_call = true;
                             return;
                         }
                         if let Some(st) = self.index.checked.structs.get(bname) {
@@ -1901,6 +3195,7 @@ impl<'a> FnWalker<'a> {
                     }
                     let mkey = format!("{bname}::{field}");
                     if self.index.known_fns.contains(&mkey) {
+                        self.static_method_calls.insert(mkey.clone());
                         self.callees.insert(mkey.clone());
                         self.check_call_mut_aliasing(&mkey, None, args);
                         return;
@@ -1910,6 +3205,8 @@ impl<'a> FnWalker<'a> {
                 let bty = self.infer_expr_ty(base);
                 if is_impure_builtin_name(field) {
                     self.purity = Purity::Impure;
+                    self.has_free_or_unknown_call = true;
+                    self.has_sync_or_io_call = true;
                     return;
                 }
                 if matches!(field.as_str(), "unwrap" | "unwrap_err") {
@@ -1943,16 +3240,21 @@ impl<'a> FnWalker<'a> {
                     return;
                 }
                 self.purity = Purity::Impure;
+                self.has_free_or_unknown_call = true;
+                self.has_sync_or_io_call = true;
             }
             ExprKind::Path { base, member } => {
                 self.walk_expr(base);
                 if let ExprKind::Ident(bname) = &base.kind {
                     if self.index.extern_libs.contains(bname) || is_impure_module_or_type(bname) {
                         self.purity = Purity::Impure;
+                        self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
                         return;
                     }
                     let mkey = format!("{bname}::{member}");
                     if self.index.known_fns.contains(&mkey) {
+                        self.static_method_calls.insert(mkey.clone());
                         self.callees.insert(mkey.clone());
                         self.check_call_mut_aliasing(&mkey, None, args);
                         return;
@@ -1963,10 +3265,14 @@ impl<'a> FnWalker<'a> {
                     }
                 }
                 self.purity = Purity::Impure;
+                self.has_free_or_unknown_call = true;
+                self.has_sync_or_io_call = true;
             }
             _ => {
                 self.walk_expr(callee);
                 self.purity = Purity::Impure;
+                self.has_free_or_unknown_call = true;
+                self.has_sync_or_io_call = true;
             }
         }
     }
@@ -2048,102 +3354,126 @@ impl<'a> FnWalker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn analyze_while_loop(
         &mut self,
         loop_span: Span,
         cond: &Expr,
+        contracts: &[ContractClause],
         body: &[Stmt],
         prior_stmts: &[Stmt],
         block_inits: &HashMap<String, (Expr, Ty)>,
         prior_locals: &HashSet<String>,
     ) {
-        if body.len() < 2 {
-            return;
-        }
-        // 1. Match `while idx < end`
-        let (idx_var, end_expr) = match &cond.kind {
-            ExprKind::Binary {
-                op: BinOp::Lt,
-                left,
-                right,
-            } => match &left.kind {
-                ExprKind::Ident(n) => (n.clone(), right.as_ref().clone()),
-                _ => return,
-            },
-            _ => return,
+        let is_verified_bounded = self.f.decl.modifiers.is_verified
+            && self.f.decl.modifiers.trusted_reason.is_none()
+            && !self.cfg.runtime_contracts
+            && contracts
+                .iter()
+                .any(|c| matches!(c.kind, ContractKind::Invariant | ContractKind::Decreases));
+
+        // 1. Canonical `while idx < end` with trailing `idx += 1` / `idx = idx + 1`.
+        let canonical = if body.len() >= 2 {
+            match &cond.kind {
+                ExprKind::Binary {
+                    op: BinOp::Lt,
+                    left,
+                    right,
+                } => match &left.kind {
+                    ExprKind::Ident(n) => {
+                        let step_stmt = body.last().unwrap();
+                        if is_unit_increment(step_stmt, n) {
+                            Some((n.clone(), right.as_ref().clone(), step_stmt.span, &body[..body.len() - 1]))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
         };
 
-        // 2. Match trailing `idx += 1` or `idx = idx + 1`
-        let step_stmt = body.last().unwrap();
-        if !is_unit_increment(step_stmt, &idx_var) {
-            return;
-        }
-        let inner_body = &body[..body.len() - 1];
-        if inner_body.is_empty() {
-            return;
-        }
+        if let Some((idx_var, end_expr, step_span, inner_body)) = canonical {
+            // Ensure `idx_var` is not modified in `inner_body` and `end_expr` is loop-invariant.
+            let mut modified_vars = HashSet::new();
+            collect_modified_vars(inner_body, &mut modified_vars);
+            let idx_clean = !modified_vars.contains(&idx_var);
+            let end_inv = modified_vars
+                .iter()
+                .all(|mv| !expr_mentions_ident(&end_expr, mv));
 
-        // 3. Ensure `idx_var` is not modified in `inner_body` and `end_expr` is loop-invariant.
-        let mut modified_vars = HashSet::new();
-        collect_modified_vars(inner_body, &mut modified_vars);
-        if modified_vars.contains(&idx_var) {
-            return;
-        }
-        for mv in &modified_vars {
-            if expr_mentions_ident(&end_expr, mv) {
+            if idx_clean {
+                // Since `idx < end` was checked before entering the body and `idx` is not modified
+                // before `step_stmt` (`idx += 1`), `idx < TYPE::MAX` is 100% proven -> non-wrapping!
+                self.non_wrapping_inc_spans.push(step_span);
+            }
+
+            if idx_clean && end_inv && !inner_body.is_empty() {
+                // Vectorizability check: pure/numeric body with no control jumps/defer/trusted/impure calls.
+                let mut loop_callees = Vec::new();
+                let is_vec_safe = self.is_expr_loop_pure(&end_expr, &mut loop_callees)
+                    && self.is_body_vectorizable(inner_body, &mut loop_callees);
+                if is_vec_safe {
+                    self.vectorizable_loops.push(CandidateVecLoop {
+                        span: loop_span,
+                        callees: loop_callees.clone(),
+                        is_verified_bounded,
+                    });
+                }
+
+                // Parallel reduction loop check (when cfg.auto_parallel).
+                if self.cfg.auto_parallel && is_vec_safe {
+                    let idx_ty = block_inits
+                        .get(&idx_var)
+                        .map(|(_, t)| t.clone())
+                        .or_else(|| self.local_types.get(&idx_var).cloned())
+                        .unwrap_or(Ty::Unknown);
+                    if matches!(idx_ty.base_ty(), Ty::Int64) {
+                        let start_expr = match block_inits.get(&idx_var) {
+                            Some((e, _)) => Some(e.clone()),
+                            None => find_last_assign_expr(prior_stmts, &idx_var),
+                        };
+                        if let Some(start_expr) = start_expr {
+                            if let Some((par_info, mut par_callees)) = self.match_parallel_reduction(
+                                loop_span,
+                                &idx_var,
+                                start_expr,
+                                end_expr,
+                                inner_body,
+                                block_inits,
+                                prior_locals,
+                            ) {
+                                par_callees.extend(loop_callees);
+                                self.parallel_loops.push(CandidateParLoop {
+                                    span: loop_span,
+                                    info: par_info,
+                                    callees: par_callees,
+                                });
+                            }
+                        }
+                    }
+                }
                 return;
             }
         }
 
-        // 4. Vectorizability check: pure/numeric body with no control jumps/defer/trusted/impure calls.
-        let mut loop_callees = Vec::new();
-        let is_vec_safe = self.is_expr_loop_pure(&end_expr, &mut loop_callees)
-            && self.is_body_vectorizable(inner_body, &mut loop_callees);
-        if is_vec_safe {
-            self.vectorizable_loops.push(CandidateVecLoop {
-                span: loop_span,
-                callees: loop_callees.clone(),
-            });
-        }
-
-        // 5. Parallel reduction loop check (when cfg.auto_parallel).
-        if !self.cfg.auto_parallel || !is_vec_safe {
-            return;
-        }
-
-        // Parallel reduction codegen requires Int64 induction variable.
-        let idx_ty = block_inits
-            .get(&idx_var)
-            .map(|(_, t)| t.clone())
-            .or_else(|| self.local_types.get(&idx_var).cloned())
-            .unwrap_or(Ty::Unknown);
-        if !matches!(idx_ty.base_ty(), Ty::Int64) {
-            return;
-        }
-
-        let start_expr = match block_inits.get(&idx_var) {
-            Some((e, _)) => e.clone(),
-            None => match find_last_assign_expr(prior_stmts, &idx_var) {
-                Some(e) => e,
-                None => return,
-            },
-        };
-
-        if let Some((par_info, mut par_callees)) = self.match_parallel_reduction(
-            loop_span,
-            &idx_var,
-            start_expr,
-            end_expr,
-            inner_body,
-            block_inits,
-            prior_locals,
-        ) {
-            par_callees.extend(loop_callees);
-            self.parallel_loops.push(CandidateParLoop {
-                span: loop_span,
-                info: par_info,
-                callees: par_callees,
-            });
+        // 2. General verified bounded `while` loop with `invariant`/`decreases`
+        //    (e.g., `while i <= n`, decrementing `while i > 0`, or non-trailing step)
+        //    when the condition & body are vectorizable!
+        if is_verified_bounded && !body.is_empty() {
+            let mut loop_callees = Vec::new();
+            if self.is_expr_loop_pure(cond, &mut loop_callees)
+                && self.is_body_vectorizable(body, &mut loop_callees)
+            {
+                self.vectorizable_loops.push(CandidateVecLoop {
+                    span: loop_span,
+                    callees: loop_callees,
+                    is_verified_bounded: true,
+                });
+            }
         }
     }
 
@@ -2530,24 +3860,99 @@ fn analyze_single_fn(
         && !has_any_mut_param
         && check_strict_tail_recursion(f);
 
+    let is_verified = f.decl.modifiers.is_verified && f.decl.modifiers.trusted_reason.is_none();
+
+    let (param_bounds, ret_bound, param_refinements, callee_ensures) = if is_verified {
+        let pbounds = extract_fn_param_bounds(
+            f.decl,
+            &index.type_refinements,
+            &index.checked.type_aliases,
+            &index.const_vals,
+        );
+        let mut allowed_params: HashSet<String> = HashSet::new();
+        if f.owner.is_some() {
+            allowed_params.insert("self".to_string());
+        }
+        let mut prefs = Vec::new();
+        for p in &f.decl.params {
+            if let Param::Regular { name, ty, .. } = p {
+                allowed_params.insert(name.clone());
+                let alias_name = type_expr_name(ty);
+                if let Some((_, ref_expr)) = index.type_refinements.get(&alias_name) {
+                    let rewritten = subst_ident_in_expr(ref_expr, "self", name);
+                    let mut single_allowed = HashSet::new();
+                    single_allowed.insert(name.clone());
+                    for part in split_conjunctions(&rewritten) {
+                        if is_safe_assume_expr(
+                            part,
+                            &single_allowed,
+                            &index.const_names,
+                            &index.spec_fns,
+                        ) {
+                            prefs.push((name.clone(), part.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let ce = extract_callee_ensures_fact(
+            f.decl,
+            false,
+            index.checked,
+            &index.type_refinements,
+            &index.const_names,
+            &index.const_vals,
+            &index.spec_fns,
+        );
+        let rbound = ce.as_ref().and_then(|c| c.ret_bound.clone());
+        (pbounds, rbound, prefs, ce)
+    } else {
+        (HashMap::new(), None, Vec::new(), None)
+    };
+
+    let local_nofree = !walker.has_free_or_unknown_call
+        && !walker.has_trusted
+        && !walker.has_defer
+        && !walker.has_task_scope
+        && !walker.has_droppable_local;
+    let local_nosync = !walker.has_sync_or_io_call
+        && !walker.has_trusted
+        && !walker.has_task_scope
+        && !walker.has_defer;
+
     LocalFnAnalysis {
         key: f.key.clone(),
+        owner: f.owner.clone(),
+        fn_name: f.decl.name.clone(),
         is_main: f.owner.is_none() && f.decl.name == "main",
         is_total: f.decl.modifiers.is_total,
+        is_verified,
+        is_no_alloc: f.no_alloc,
         local_purity: walker.purity,
+        local_nofree,
+        local_nosync,
+        uses_self: walker.uses_self,
+        static_method_calls: walker.static_method_calls,
         callees: walker.callees,
         stmt_count: walker.stmt_count,
         has_loops: walker.has_loops,
+        has_unbounded_loop: walker.has_unbounded_loop,
         has_nested_loops: walker.has_nested_loops,
         has_trusted: walker.has_trusted,
         has_trapping_or_contracts: walker.has_trapping,
         tail_recursive,
         readonly_params,
         mut_params,
+        mutated_params: walker.all_mutated_params,
+        param_bounds,
+        ret_bound,
+        param_refinements,
+        callee_ensures,
         aliased_call_targets: walker.aliased_call_targets,
         mut_alias_edges: walker.mut_alias_edges,
         vectorizable_loops: walker.vectorizable_loops,
         parallel_loops: walker.parallel_loops,
+        non_wrapping_inc_spans: walker.non_wrapping_inc_spans,
     }
 }
 
