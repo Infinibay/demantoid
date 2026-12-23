@@ -262,6 +262,14 @@ fn collect_audit_fn(
             }
         }
     }
+    for p in &f.params {
+        if let Param::Regular {
+            default: Some(e), ..
+        } = p
+        {
+            collect_trusted_expr(e, &full_name, imported_from, entries);
+        }
+    }
 }
 
 fn collect_trusted_stmt(
@@ -284,7 +292,7 @@ fn collect_trusted_stmt(
                         collect_trusted_expr(lhs, fn_name, imported_from, entries);
                     }
                 }
-                AssignTarget::Tuple(_) => {}
+                AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => {}
             }
             collect_trusted_expr(value, fn_name, imported_from, entries);
         }
@@ -493,6 +501,9 @@ fn collect_trusted_expr(
             for a in args {
                 collect_trusted_expr(a, fn_name, imported_from, entries);
             }
+        }
+        ExprKind::Spread(inner) => {
+            collect_trusted_expr(inner, fn_name, imported_from, entries);
         }
     }
 }
@@ -1061,6 +1072,36 @@ impl<'a> LeanEmitter<'a> {
                         }
                         self.lower_stmts_to_lean(rest, &next_env, default_val)
                     }
+                    AssignTarget::StructFields(fields) => {
+                        let mut next_env = env.clone();
+                        for (_, local_name) in fields {
+                            next_env.remove(local_name);
+                        }
+                        let (rest_expr, final_env) =
+                            self.lower_stmts_to_lean(rest, &next_env, default_val);
+                        let is_bare_ident = !rhs.is_empty()
+                            && rhs
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                        if is_bare_ident || fields.len() <= 1 {
+                            let mut full = rest_expr;
+                            for (field_name, local_name) in fields.iter().rev() {
+                                let lname = sanitize_lean_ident(local_name);
+                                full = format!("(let {lname} := ({rhs}).{field_name}; {full})");
+                            }
+                            (full, final_env)
+                        } else {
+                            let idx = self.scrut_counter.get();
+                            self.scrut_counter.set(idx + 1);
+                            let tmp = format!("__scrut_{idx}");
+                            let mut full = rest_expr;
+                            for (field_name, local_name) in fields.iter().rev() {
+                                let lname = sanitize_lean_ident(local_name);
+                                full = format!("(let {lname} := ({tmp}).{field_name}; {full})");
+                            }
+                            (format!("(let {tmp} := {rhs}; {full})"), final_env)
+                        }
+                    }
                     _ => self.lower_stmts_to_lean(rest, env, default_val),
                 }
             }
@@ -1230,6 +1271,7 @@ impl<'a> LeanEmitter<'a> {
                     self.collect_div_checks(v, guards, env, out);
                 }
             }
+            ExprKind::Spread(inner) => self.collect_div_checks(inner, guards, env, out),
             _ => {}
         }
     }
@@ -1322,6 +1364,14 @@ impl<'a> LeanEmitter<'a> {
                                 local_env.insert(
                                     var.clone(),
                                     format!("{{ {cur} with {field} := {new_field} }}"),
+                                );
+                            }
+                        }
+                        AssignTarget::StructFields(fields) => {
+                            for (field_name, local_name) in fields {
+                                local_env.insert(
+                                    local_name.clone(),
+                                    format!("({rhs}).{field_name}"),
                                 );
                             }
                         }
@@ -1828,6 +1878,40 @@ impl<'a> LeanEmitter<'a> {
                 next_env.remove(name);
                 let body = self.emit_branch_expr(rest, self_replacement, &next_env, as_prop);
                 format!("(let {lname} := {new_val}; {body})")
+            }
+            StmtKind::Assign {
+                target: AssignTarget::StructFields(fields),
+                value,
+                ..
+            } => {
+                let rhs = self.emit_expr(value, self_replacement, env, false);
+                let mut next_env = env.clone();
+                for (_, local_name) in fields {
+                    next_env.remove(local_name);
+                }
+                let body = self.emit_branch_expr(rest, self_replacement, &next_env, as_prop);
+                let is_bare_ident = !rhs.is_empty()
+                    && rhs
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if is_bare_ident || fields.len() <= 1 {
+                    let mut full = body;
+                    for (field_name, local_name) in fields.iter().rev() {
+                        let lname = sanitize_lean_ident(local_name);
+                        full = format!("(let {lname} := ({rhs}).{field_name}; {full})");
+                    }
+                    full
+                } else {
+                    let idx = self.scrut_counter.get();
+                    self.scrut_counter.set(idx + 1);
+                    let tmp = format!("__scrut_{idx}");
+                    let mut full = body;
+                    for (field_name, local_name) in fields.iter().rev() {
+                        let lname = sanitize_lean_ident(local_name);
+                        full = format!("(let {lname} := ({tmp}).{field_name}; {full})");
+                    }
+                    format!("(let {tmp} := {rhs}; {full})")
+                }
             }
             StmtKind::Return { value, guard } => {
                 let ret_val = match value {
@@ -2819,5 +2903,56 @@ end
         assert!(reasons.contains(&"hidden in struct update"));
         assert!(reasons.contains(&"hidden in map lit"));
         assert!(reasons.contains(&"hidden in yield"));
+    }
+
+    #[test]
+    fn lean4_proves_struct_destructuring_and_audits_spread() {
+        let src = r#"
+module StructDestructVerify
+
+struct IntPair
+  a: Int64
+  b: Int64
+end
+
+verified total def sum_pair(pair: IntPair) -> res: Int64
+  ensures res == pair.a + pair.b
+
+  { a, b } = pair
+  a + b
+end
+
+verified total def safe_pair_div(pair: IntPair, flag: Bool) -> res: Int64
+  requires !(pair.a == Int64::MIN && pair.b == -1)
+  ensures  (pair.b == 0 ==> res == 0)
+  ensures  (pair.b != 0 && flag ==> res == pair.a / pair.b)
+
+  if flag
+    { a: num, b: den } = pair
+    return 0 if den == 0
+    num / den
+  else
+    { a, b } = pair with { a: pair.a }
+    return 0 if b == 0
+    a / b
+  end
+end
+
+def spread_audit(xs: Array[Int64]) -> Array[Int64]
+  [...trusted(reason: "hidden in array spread") do
+    xs
+  end]
+end
+"#;
+        let checked = check_str(src).expect("typecheck ok");
+        let outcome = verify_program(&checked, &VerifyOptions::default())
+            .expect("Lean 4 kernel should prove struct field destructuring contracts & div safety");
+        assert!(outcome.lean_checked);
+        assert!(!outcome.lean_source.contains("sorry"));
+        // sum_pair: 1 ensures
+        // safe_pair_div: 2 div_safe + 2 ensures = 4
+        assert_eq!(outcome.theorems_proved, 5);
+        assert_eq!(outcome.audit.entries.len(), 1);
+        assert_eq!(outcome.audit.entries[0].reason, "hidden in array spread");
     }
 }
