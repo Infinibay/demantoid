@@ -55,10 +55,42 @@ end
 # 2. Cross-Platform Separator & Drive Helpers
 # ============================================================
 
-pub def separator -> Str = "/"
+#[cfg(windows)]
+pub def sep -> Str = "\\"
 
+#[cfg(not(windows))]
+pub def sep -> Str = "/"
+
+pub def separator -> Str = sep
+
+#[cfg(windows)]
+pub def list_sep -> Str = ";"
+
+#[cfg(not(windows))]
+pub def list_sep -> Str = ":"
+
+#[cfg(windows)]
+def sep_byte -> UInt8 = 92_u8
+
+#[cfg(not(windows))]
+def sep_byte -> UInt8 = 47_u8
+
+# Cross-platform separator predicate: recognizes both `/` and `\` across platforms
+# (preserved for compatibility with existing cross-platform path tests).
 pub def is_sep?(b: UInt8) -> Bool
   b == 47_u8 || b == 92_u8
+end
+
+# OS-native separator predicate: `/` and `\` on Windows, strictly `/` on Unix
+# (where `\` is a valid filename byte, not a directory separator).
+#[cfg(windows)]
+pub def is_native_sep?(b: UInt8) -> Bool
+  b == 47_u8 || b == 92_u8
+end
+
+#[cfg(not(windows))]
+pub def is_native_sep?(b: UInt8) -> Bool
+  b == 47_u8
 end
 
 def is_ascii_alpha?(b: UInt8) -> Bool
@@ -69,6 +101,12 @@ pub def has_windows_drive?(p: Str) -> Bool
   len = p.size.to_int
   return false if len < 2
   is_ascii_alpha?(p.byte_at(0)) && p.byte_at(1) == 58_u8
+end
+
+pub def is_unc?(p: Str) -> Bool
+  len = p.size.to_int
+  return false if len < 2
+  is_sep?(p.byte_at(0)) && is_sep?(p.byte_at(1))
 end
 
 pub def to_posix(p: Str) -> String
@@ -92,6 +130,17 @@ end
 # 3. Core POSIX Path Functions (Module-Scoped Clean Names)
 # ============================================================
 
+#[cfg(windows)]
+def p_absolute?(p: Str) -> Bool
+  len = p.size.to_int
+  return false if len == 0
+  if has_windows_drive?(p) && len >= 3 && is_sep?(p.byte_at(2))
+    return true
+  end
+  is_unc?(p)
+end
+
+#[cfg(not(windows))]
 def p_absolute?(p: Str) -> Bool
   p.starts_with?("/")
 end
@@ -101,13 +150,32 @@ pub def absolute?(p: Str) -> Bool
 end
 
 def p_relative?(p: Str) -> Bool
-  !p.starts_with?("/")
+  !p_absolute?(p)
 end
 
 pub def relative?(p: Str) -> Bool
   p_relative?(p)
 end
 
+#[cfg(windows)]
+def trim_trailing_slashes(p: Str) -> Str
+  len = p.size.to_int
+  return p if len <= 1
+  min_len = if has_windows_drive?(p) && len >= 3 && is_sep?(p.byte_at(2))
+    3
+  elsif is_unc?(p)
+    2
+  else
+    1
+  end
+  end_idx = len
+  while end_idx > min_len && is_sep?(p.byte_at(end_idx - 1))
+    end_idx -= 1
+  end
+  p.slice(0, end_idx)
+end
+
+#[cfg(not(windows))]
 def trim_trailing_slashes(p: Str) -> Str
   len = p.size.to_int
   return p if len <= 1
@@ -118,6 +186,44 @@ def trim_trailing_slashes(p: Str) -> Str
   p.slice(0, end_idx)
 end
 
+#[cfg(windows)]
+def rindex_of_sep(p: Str) -> Int64
+  i = p.size.to_int - 1
+  while i >= 0
+    return i if is_sep?(p.byte_at(i))
+    i -= 1
+  end
+  -1
+end
+
+#[cfg(not(windows))]
+def rindex_of_sep(p: Str) -> Int64
+  p.rindex_of('/')
+end
+
+#[cfg(windows)]
+def p_join(a: Str, b: Str) -> String
+  return b.to_string if a.empty?
+  return a.to_string if b.empty?
+  return b.to_string if p_absolute?(b)
+
+  left = trim_trailing_slashes(a)
+  llen = left.size.to_int
+  if llen > 0 && is_sep?(left.byte_at(llen - 1))
+    buf = StringBuf.with_capacity(left.size + b.size)
+    buf << left
+    buf << b
+    return buf.freeze
+  end
+
+  buf = StringBuf.with_capacity(left.size + b.size + 1)
+  buf << left
+  buf.push_byte!(sep_byte)
+  buf << b
+  buf.freeze
+end
+
+#[cfg(not(windows))]
 def p_join(a: Str, b: Str) -> String
   return b.to_string if a.empty?
   return a.to_string if b.empty?
@@ -159,24 +265,62 @@ pub def join_all(parts: Array[String]) -> String
   acc
 end
 
+#[cfg(windows)]
+pub def dirname(p: Str) -> Str
+  return "." if p.empty?
+  trimmed = trim_trailing_slashes(p)
+  return trimmed if trimmed == "/" || trimmed == "\\"
+  if has_windows_drive?(trimmed) && trimmed.size.to_int == 3 && is_native_sep?(trimmed.byte_at(2))
+    return trimmed
+  end
+
+  slash = rindex_of_sep(trimmed)
+  return "." if slash < 0
+  return trimmed.slice(0, 1) if slash == 0
+  if has_windows_drive?(trimmed) && slash == 2
+    return trimmed.slice(0, 3)
+  end
+
+  trim_trailing_slashes(trimmed.slice(0, slash))
+end
+
+#[cfg(not(windows))]
 pub def dirname(p: Str) -> Str
   return "." if p.empty?
   trimmed = trim_trailing_slashes(p)
   return "/" if trimmed == "/"
 
-  slash = trimmed.rindex_of('/')
+  slash = rindex_of_sep(trimmed)
   return "." if slash < 0
   return "/" if slash == 0
 
   trim_trailing_slashes(trimmed.slice(0, slash))
 end
 
+#[cfg(windows)]
+pub def basename(p: Str) -> Str
+  return "" if p.empty?
+  trimmed = trim_trailing_slashes(p)
+  return trimmed if trimmed == "/" || trimmed == "\\"
+  if has_windows_drive?(trimmed) && trimmed.size.to_int == 3 && is_native_sep?(trimmed.byte_at(2))
+    return trimmed
+  end
+
+  slash = rindex_of_sep(trimmed)
+  if slash < 0
+    trimmed
+  else
+    trimmed.slice(slash + 1, trimmed.size)
+  end
+end
+
+#[cfg(not(windows))]
 pub def basename(p: Str) -> Str
   return "" if p.empty?
   trimmed = trim_trailing_slashes(p)
   return "/" if trimmed == "/"
 
-  slash = trimmed.rindex_of('/')
+  slash = rindex_of_sep(trimmed)
   if slash < 0
     trimmed
   else
@@ -247,6 +391,94 @@ pub def has_ext?(p: Str, ext: Str) -> Bool
   p_has_ext?(p, ext)
 end
 
+#[cfg(windows)]
+def p_normalize(p: Str) -> String
+  return "." if p.empty?
+  len = p.size.to_int
+  prefix = "".to_string
+  is_abs = false
+  pos = 0
+
+  if has_windows_drive?(p) && len >= 3 && is_sep?(p.byte_at(2))
+    pb = StringBuf.with_capacity(3)
+    pb.push_byte!(p.byte_at(0))
+    pb.push_byte!(58_u8)
+    pb.push_byte!(92_u8)
+    prefix = pb.freeze
+    is_abs = true
+    pos = 3
+  elsif is_unc?(p)
+    prefix = "\\\\".to_string
+    is_abs = true
+    pos = 2
+  elsif is_sep?(p.byte_at(0))
+    prefix = "\\".to_string
+    is_abs = true
+    pos = 1
+  end
+
+  segs = Array[String].new
+  sp = 0
+
+  while pos <= len
+    while pos < len && is_sep?(p.byte_at(pos))
+      pos += 1
+    end
+    break if pos >= len
+
+    start = pos
+    while pos < len && !is_sep?(p.byte_at(pos))
+      pos += 1
+    end
+    seg = p.slice(start, pos)
+
+    if seg == "."
+      # skip current-dir marker
+    elsif seg == ".."
+      if sp > 0 && segs[sp - 1] != ".."
+        sp -= 1
+      elsif !is_abs
+        if sp < segs.size.to_int
+          segs[sp] = ".."
+        else
+          segs.push!("..")
+        end
+        sp += 1
+      end
+    else
+      if sp < segs.size.to_int
+        segs[sp] = seg.to_string
+      else
+        segs.push!(seg.to_string)
+      end
+      sp += 1
+    end
+  end
+
+  if sp == 0
+    if is_abs
+      return prefix
+    else
+      return "."
+    end
+  end
+
+  buf = StringBuf.with_capacity(p.size + 4)
+  if is_abs
+    buf << prefix
+  end
+  i = 0
+  while i < sp
+    if i > 0
+      buf.push_byte!(92_u8)
+    end
+    buf << segs[i]
+    i += 1
+  end
+  buf.freeze
+end
+
+#[cfg(not(windows))]
 def p_normalize(p: Str) -> String
   return "." if p.empty?
   is_abs = p.starts_with?("/")
@@ -445,6 +677,10 @@ end
 pub def expand_tilde(p: Str, home: Str) -> String
   return home.to_string if p == "~"
   if p.starts_with?("~/")
+    return join(home, p.slice(2, p.size))
+  end
+  #[cfg(windows)]
+  if p.starts_with?("~\\")
     return join(home, p.slice(2, p.size))
   end
   p.to_string

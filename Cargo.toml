@@ -9,6 +9,7 @@ members = [
     "crates/demantoid-verify",
     "crates/demantoid-codegen-llvm",
     "crates/demantoid-lsp",
+    "crates/demantoid-rt",
     "crates/demantoid-cli",
 ]
 

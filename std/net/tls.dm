@@ -16,6 +16,7 @@ import std.net
 # 1. OpenSSL & Runtime C ABI Shims (Audited TCB Boundary)
 # ============================================================
 
+#[cfg(unix)]
 extern_spec("ssl", link: "ssl")
   def tls_client_method -> RawPtr as "TLS_client_method"
   def tls_server_method -> RawPtr as "TLS_server_method"
@@ -28,12 +29,19 @@ extern_spec("ssl", link: "ssl")
   def ssl_ctx_ctrl(ctx: RawPtr, cmd: Int32, larg: Int64, parg: RawPtr) -> Int64 as "SSL_CTX_ctrl"
   def ssl_ctx_use_certificate_chain_file(ctx: RawPtr, file: CStr) -> Int32 as "SSL_CTX_use_certificate_chain_file"
   def ssl_ctx_use_private_key_file(ctx: RawPtr, file: CStr, ftype: Int32) -> Int32 as "SSL_CTX_use_PrivateKey_file"
+  def ssl_ctx_use_certificate(ctx: RawPtr, x: RawPtr) -> Int32 as "SSL_CTX_use_certificate"
+  def ssl_ctx_use_private_key(ctx: RawPtr, pkey: RawPtr) -> Int32 as "SSL_CTX_use_PrivateKey"
+  def ssl_ctx_check_private_key(ctx: RawPtr) -> Int32 as "SSL_CTX_check_private_key"
+  def ssl_ctx_set_session_id_context(ctx: RawPtr, sid_ctx: RawPtr, sid_ctx_len: UInt32) -> Int32 as "SSL_CTX_set_session_id_context"
   def ssl_ctx_set_alpn_protos(ctx: RawPtr, protos: RawPtr, len: UInt32) -> Int32 as "SSL_CTX_set_alpn_protos"
+  def ssl_ctx_set_alpn_select_cb(ctx: RawPtr, cb: Fn(RawPtr, RawPtr, RawPtr, RawPtr, UInt32, RawPtr) -> Int32, arg: RawPtr) as "SSL_CTX_set_alpn_select_cb"
+  def ssl_select_next_proto(out: RawPtr, outlen: RawPtr, server: RawPtr, server_len: UInt32, client: RawPtr, client_len: UInt32) -> Int32 as "SSL_select_next_proto"
   def ssl_new(ctx: RawPtr) -> RawPtr as "SSL_new"
   def ssl_free(s: RawPtr) as "SSL_free"
   def ssl_set_fd(s: RawPtr, fd: Int32) -> Int32 as "SSL_set_fd"
   def ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: CStr) -> Int64 as "SSL_ctrl"
   def ssl_set1_host(s: RawPtr, host: CStr) -> Int32 as "SSL_set1_host"
+  def ssl_get0_param(s: RawPtr) -> RawPtr as "SSL_get0_param"
   def ssl_connect(s: RawPtr) -> Int32 as "SSL_connect"
   def ssl_accept(s: RawPtr) -> Int32 as "SSL_accept"
   def ssl_read(s: RawPtr, buf: RawPtr, num: Int32) -> Int32 as "SSL_read"
@@ -44,14 +52,73 @@ extern_spec("ssl", link: "ssl")
   def ssl_get_error(s: RawPtr, ret: Int32) -> Int32 as "SSL_get_error"
 end
 
+#[cfg(windows)]
+extern_spec("ssl", link: "libssl")
+  def tls_client_method -> RawPtr as "TLS_client_method"
+  def tls_server_method -> RawPtr as "TLS_server_method"
+  def ssl_ctx_new(meth: RawPtr) -> RawPtr as "SSL_CTX_new"
+  def ssl_ctx_free(ctx: RawPtr) as "SSL_CTX_free"
+  def ssl_ctx_set_default_verify_paths(ctx: RawPtr) -> Int32 as "SSL_CTX_set_default_verify_paths"
+  def ssl_ctx_load_verify_file(ctx: RawPtr, file: CStr) -> Int32 as "SSL_CTX_load_verify_file"
+  def ssl_ctx_load_verify_dir(ctx: RawPtr, dir: CStr) -> Int32 as "SSL_CTX_load_verify_dir"
+  def ssl_ctx_set_verify(ctx: RawPtr, mode: Int32, cb: RawPtr) as "SSL_CTX_set_verify"
+  def ssl_ctx_ctrl(ctx: RawPtr, cmd: Int32, larg: Int64, parg: RawPtr) -> Int64 as "SSL_CTX_ctrl"
+  def ssl_ctx_use_certificate_chain_file(ctx: RawPtr, file: CStr) -> Int32 as "SSL_CTX_use_certificate_chain_file"
+  def ssl_ctx_use_private_key_file(ctx: RawPtr, file: CStr, ftype: Int32) -> Int32 as "SSL_CTX_use_PrivateKey_file"
+  def ssl_ctx_use_certificate(ctx: RawPtr, x: RawPtr) -> Int32 as "SSL_CTX_use_certificate"
+  def ssl_ctx_use_private_key(ctx: RawPtr, pkey: RawPtr) -> Int32 as "SSL_CTX_use_PrivateKey"
+  def ssl_ctx_check_private_key(ctx: RawPtr) -> Int32 as "SSL_CTX_check_private_key"
+  def ssl_ctx_set_session_id_context(ctx: RawPtr, sid_ctx: RawPtr, sid_ctx_len: UInt32) -> Int32 as "SSL_CTX_set_session_id_context"
+  def ssl_ctx_set_alpn_protos(ctx: RawPtr, protos: RawPtr, len: UInt32) -> Int32 as "SSL_CTX_set_alpn_protos"
+  def ssl_ctx_set_alpn_select_cb(ctx: RawPtr, cb: Fn(RawPtr, RawPtr, RawPtr, RawPtr, UInt32, RawPtr) -> Int32, arg: RawPtr) as "SSL_CTX_set_alpn_select_cb"
+  def ssl_select_next_proto(out: RawPtr, outlen: RawPtr, server: RawPtr, server_len: UInt32, client: RawPtr, client_len: UInt32) -> Int32 as "SSL_select_next_proto"
+  def ssl_new(ctx: RawPtr) -> RawPtr as "SSL_new"
+  def ssl_free(s: RawPtr) as "SSL_free"
+  def ssl_set_fd(s: RawPtr, fd: Int32) -> Int32 as "SSL_set_fd"
+  def ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: CStr) -> Int64 as "SSL_ctrl"
+  def ssl_set1_host(s: RawPtr, host: CStr) -> Int32 as "SSL_set1_host"
+  def ssl_get0_param(s: RawPtr) -> RawPtr as "SSL_get0_param"
+  def ssl_connect(s: RawPtr) -> Int32 as "SSL_connect"
+  def ssl_accept(s: RawPtr) -> Int32 as "SSL_accept"
+  def ssl_read(s: RawPtr, buf: RawPtr, num: Int32) -> Int32 as "SSL_read"
+  def ssl_write(s: RawPtr, buf: RawPtr, num: Int32) -> Int32 as "SSL_write"
+  def ssl_shutdown(s: RawPtr) -> Int32 as "SSL_shutdown"
+  def ssl_get_version(s: RawPtr) -> CStr as "SSL_get_version"
+  def ssl_get_verify_result(s: RawPtr) -> Int64 as "SSL_get_verify_result"
+  def ssl_get_error(s: RawPtr, ret: Int32) -> Int32 as "SSL_get_error"
+end
+
+#[cfg(unix)]
 extern_spec("crypto", link: "crypto")
   def err_clear_error as "ERR_clear_error"
   def err_get_error -> UInt64 as "ERR_get_error"
   def err_error_string_n(e: UInt64, buf: RawPtr, len: Size) as "ERR_error_string_n"
+  def bio_new_mem_buf(buf: RawPtr, len: Int32) -> RawPtr as "BIO_new_mem_buf"
+  def bio_free(b: RawPtr) -> Int32 as "BIO_free"
+  def pem_read_bio_x509(bp: RawPtr, x: RawPtr, cb: RawPtr, u: RawPtr) -> RawPtr as "PEM_read_bio_X509"
+  def pem_read_bio_private_key(bp: RawPtr, x: RawPtr, cb: RawPtr, u: RawPtr) -> RawPtr as "PEM_read_bio_PrivateKey"
+  def x509_free(a: RawPtr) as "X509_free"
+  def evp_pkey_free(pkey: RawPtr) as "EVP_PKEY_free"
+  def x509_verify_param_set1_ip_asc(param: RawPtr, ipasc: CStr) -> Int32 as "X509_VERIFY_PARAM_set1_ip_asc"
+end
+
+#[cfg(windows)]
+extern_spec("crypto", link: "libcrypto")
+  def err_clear_error as "ERR_clear_error"
+  def err_get_error -> UInt64 as "ERR_get_error"
+  def err_error_string_n(e: UInt64, buf: RawPtr, len: Size) as "ERR_error_string_n"
+  def bio_new_mem_buf(buf: RawPtr, len: Int32) -> RawPtr as "BIO_new_mem_buf"
+  def bio_free(b: RawPtr) -> Int32 as "BIO_free"
+  def pem_read_bio_x509(bp: RawPtr, x: RawPtr, cb: RawPtr, u: RawPtr) -> RawPtr as "PEM_read_bio_X509"
+  def pem_read_bio_private_key(bp: RawPtr, x: RawPtr, cb: RawPtr, u: RawPtr) -> RawPtr as "PEM_read_bio_PrivateKey"
+  def x509_free(a: RawPtr) as "X509_free"
+  def evp_pkey_free(pkey: RawPtr) as "EVP_PKEY_free"
+  def x509_verify_param_set1_ip_asc(param: RawPtr, ipasc: CStr) -> Int32 as "X509_VERIFY_PARAM_set1_ip_asc"
 end
 
 extern_spec("dm_rt")
-  def tls_rt_close(fd: Int32) -> Int32 as "dm_fs_close"
+  def tls_rt_close(fd: Int32) -> Int32 as "dm_net_close"
+  def tls_rt_set_timeouts(fd: Int32, read_ms: Int32, write_ms: Int32) -> Int32 as "dm_net_set_timeouts"
 end
 
 # ============================================================
@@ -73,12 +140,24 @@ pub const MAX_CIPHERTEXT: Int64 = 16640
 
 const SSL_VERIFY_NONE: Int32 = 0_i32
 const SSL_VERIFY_PEER: Int32 = 1_i32
+const SSL_VERIFY_FAIL_IF_NO_PEER_CERT: Int32 = 2_i32
 const SSL_FILETYPE_PEM: Int32 = 1_i32
+const SSL_CTRL_EXTRA_CHAIN_CERT: Int32 = 14_i32
+const SSL_CTRL_MODE: Int32 = 33_i32
+const SSL_MODE_AUTO_RETRY: Int64 = 4
+const SSL_CTRL_SET_SESS_CACHE_MODE: Int32 = 44_i32
+const SSL_SESS_CACHE_SERVER: Int64 = 2
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: Int32 = 55_i32
 const SSL_CTRL_SET_MIN_PROTO_VERSION: Int32 = 123_i32
 const TLSEXT_NAMETYPE_HOST_NAME: Int64 = 0
+const SSL_ERROR_WANT_READ: Int32 = 2_i32
+const SSL_ERROR_WANT_WRITE: Int32 = 3_i32
 const SSL_ERROR_SYSCALL: Int32 = 5_i32
 const SSL_ERROR_ZERO_RETURN: Int32 = 6_i32
+const SSL_TLSEXT_ERR_OK: Int32 = 0_i32
+const SSL_TLSEXT_ERR_NOACK: Int32 = 3_i32
+const OPENSSL_NPN_NEGOTIATED: Int32 = 1_i32
+const SSL_WANT_IO_MAX_RETRIES: Int64 = 64
 
 # ============================================================
 # 3. Verified RFC 8446 Record Size Kernel (Formally Verified)
@@ -136,6 +215,96 @@ def close_fd_raw!(fd: Int32)
       dm_rt.tls_rt_close(fd)
     end
   end
+end
+
+# Returns true if `host` is a numeric IPv4 or IPv6 literal (which MUST NOT be sent in TLS SNI per RFC 6066 §3).
+pub def is_ip_literal?(host: Str) -> Bool
+  return false if host.empty?
+  trimmed = if host.starts_with?("[") && host.ends_with?("]") && host.size.to_int >= 2
+    host.slice(1, host.size.to_int - 1)
+  else
+    host
+  end
+  return true if trimmed.index_of(':') >= 0
+  net.parse_ip(trimmed).ok?
+end
+
+def strip_ip_brackets(host: Str) -> Str
+  if host.starts_with?("[") && host.ends_with?("]") && host.size.to_int >= 2
+    host.slice(1, host.size.to_int - 1)
+  else
+    host
+  end
+end
+
+def alpn_select_http11(s: RawPtr, out: RawPtr, outlen: RawPtr, in_p: RawPtr, inlen: UInt32, arg: RawPtr) -> Int32
+  _ = s
+  _ = arg
+  proto = "\x08http/1.1"
+  rc = trusted(reason: "SSL_select_next_proto selects http/1.1 from static ALPN wire bytes") do
+    ssl.ssl_select_next_proto(out, outlen, proto.as_bytes.as_ptr, 9_u32, in_p, inlen)
+  end
+  if rc == OPENSSL_NPN_NEGOTIATED then SSL_TLSEXT_ERR_OK else SSL_TLSEXT_ERR_NOACK end
+end
+
+def alpn_select_h2_http11(s: RawPtr, out: RawPtr, outlen: RawPtr, in_p: RawPtr, inlen: UInt32, arg: RawPtr) -> Int32
+  _ = s
+  _ = arg
+  proto = "\x02h2\x08http/1.1"
+  rc = trusted(reason: "SSL_select_next_proto selects h2 or http/1.1 from static ALPN wire bytes") do
+    ssl.ssl_select_next_proto(out, outlen, proto.as_bytes.as_ptr, 12_u32, in_p, inlen)
+  end
+  if rc == OPENSSL_NPN_NEGOTIATED then SSL_TLSEXT_ERR_OK else SSL_TLSEXT_ERR_NOACK end
+end
+
+def alpn_select_h2(s: RawPtr, out: RawPtr, outlen: RawPtr, in_p: RawPtr, inlen: UInt32, arg: RawPtr) -> Int32
+  _ = s
+  _ = arg
+  proto = "\x02h2"
+  rc = trusted(reason: "SSL_select_next_proto selects h2 from static ALPN wire bytes") do
+    ssl.ssl_select_next_proto(out, outlen, proto.as_bytes.as_ptr, 3_u32, in_p, inlen)
+  end
+  if rc == OPENSSL_NPN_NEGOTIATED then SSL_TLSEXT_ERR_OK else SSL_TLSEXT_ERR_NOACK end
+end
+
+def ssl_connect_retry(s: RawPtr) -> Int32
+  retries = 0
+  while retries < SSL_WANT_IO_MAX_RETRIES
+    openssl_clear_errors!()
+    rc = trusted(reason: "SSL_connect performs TLS client handshake on valid SSL handle") do
+      ssl.ssl_connect(s)
+    end
+    return rc if rc == 1_i32
+    serr = trusted(reason: "SSL_get_error inspects SSL_connect return code") do
+      ssl.ssl_get_error(s, rc)
+    end
+    if serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE
+      retries += 1
+      next
+    end
+    return rc
+  end
+  -1_i32
+end
+
+def ssl_accept_retry(s: RawPtr) -> Int32
+  retries = 0
+  while retries < SSL_WANT_IO_MAX_RETRIES
+    openssl_clear_errors!()
+    rc = trusted(reason: "SSL_accept performs TLS server handshake on valid SSL handle") do
+      ssl.ssl_accept(s)
+    end
+    return rc if rc == 1_i32
+    serr = trusted(reason: "SSL_get_error inspects SSL_accept return code") do
+      ssl.ssl_get_error(s, rc)
+    end
+    if serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE
+      retries += 1
+      next
+    end
+    return rc
+  end
+  -1_i32
 end
 
 def encode_alpn_wire(protos: Array[String]) -> Result[Array[UInt8], TlsError]
@@ -303,35 +472,41 @@ impl Reader for TlsStream
     want = if max_len > 2147483647 then 2147483647 else max_len end
     buf.resize!(want.to_size)
     want32: Int32 = want
-    openssl_clear_errors!()
-    n = trusted(reason: "buf is resized to want bytes and @ssl is an active OpenSSL handle") do
-      ssl.ssl_read(@ssl, buf.as_mut_ptr, want32)
-    end
-    if n > 0_i32
-      buf.resize!(n.to_i64.to_size)
-      return Ok(n.to_i64)
+    retries = 0
+    while retries < SSL_WANT_IO_MAX_RETRIES
+      openssl_clear_errors!()
+      n = trusted(reason: "buf is resized to want bytes and @ssl is an active OpenSSL handle") do
+        ssl.ssl_read(@ssl, buf.as_mut_ptr, want32)
+      end
+      if n > 0_i32
+        buf.resize!(n.to_i64.to_size)
+        return Ok(n.to_i64)
+      end
+      ssl_err = trusted(reason: "SSL_get_error inspects result of SSL_read on active handle") do
+        ssl.ssl_get_error(@ssl, n)
+      end
+      if ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE
+        retries += 1
+        next
+      end
+      buf.resize!(0_u64)
+      if ssl_err == SSL_ERROR_ZERO_RETURN
+        return Ok(0)
+      end
+      q_err = trusted(reason: "ERR_get_error checks OpenSSL error queue after SSL_read") do
+        crypto.err_get_error
+      end
+      if ssl_err == SSL_ERROR_SYSCALL && q_err == 0_u64
+        return Err(IoError.unexpected_eof("TlsError: unexpected EOF without close_notify (possible TLS truncation)"))
+      end
+      if q_err != 0_u64
+        msg = openssl_format_err(q_err)
+        return Err(IoError.other("TlsError: tls read failed: #{msg}"))
+      end
+      return Err(IoError.other("TlsError: tls read failed (ssl_err=#{ssl_err.to_i64})"))
     end
     buf.resize!(0_u64)
-    if n == 0_i32
-      return Ok(0)
-    end
-    ssl_err = trusted(reason: "SSL_get_error inspects result of SSL_read on active handle") do
-      ssl.ssl_get_error(@ssl, n)
-    end
-    if ssl_err == SSL_ERROR_ZERO_RETURN
-      return Ok(0)
-    end
-    q_err = trusted(reason: "ERR_get_error checks OpenSSL error queue after SSL_read") do
-      crypto.err_get_error
-    end
-    if ssl_err == SSL_ERROR_SYSCALL && q_err == 0_u64
-      return Ok(0)
-    end
-    if q_err != 0_u64
-      msg = openssl_format_err(q_err)
-      return Err(IoError.other("tls read failed: #{msg}"))
-    end
-    Err(IoError.other("tls read failed (ssl_err=#{ssl_err.to_i64})"))
+    Err(IoError.new_kind(IoErrorKind::WouldBlock, "TlsError: tls read exceeded WANT_READ/WANT_WRITE retry limit"))
   end
 end
 
@@ -342,15 +517,26 @@ impl Writer for TlsStream
     return Ok(0) if len == 0
     chunk = if len > 2147483647 then 2147483647 else len end
     chunk32: Int32 = chunk
-    openssl_clear_errors!()
-    n = trusted(reason: "data.as_ptr points to at least chunk valid bytes and @ssl is an active OpenSSL handle") do
-      ssl.ssl_write(@ssl, data.as_ptr, chunk32)
+    retries = 0
+    while retries < SSL_WANT_IO_MAX_RETRIES
+      openssl_clear_errors!()
+      n = trusted(reason: "data.as_ptr points to at least chunk valid bytes and @ssl is an active OpenSSL handle") do
+        ssl.ssl_write(@ssl, data.as_ptr, chunk32)
+      end
+      if n > 0_i32
+        return Ok(n.to_i64)
+      end
+      ssl_err = trusted(reason: "SSL_get_error inspects result of SSL_write on active handle") do
+        ssl.ssl_get_error(@ssl, n)
+      end
+      if ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE
+        retries += 1
+        next
+      end
+      err = openssl_last_error("tls write failed (ssl_err=#{ssl_err.to_i64})")
+      return Err(IoError.other(err.detail.as_str))
     end
-    if n > 0_i32
-      return Ok(n.to_i64)
-    end
-    err = openssl_last_error("tls write failed")
-    Err(IoError.other(err.detail.as_str))
+    Err(IoError.new_kind(IoErrorKind::WouldBlock, "TlsError: tls write exceeded WANT_READ/WANT_WRITE retry limit"))
   end
 
   pub def flush! -> Result[Unit, IoError]
@@ -399,8 +585,9 @@ impl TlsStream
     end
 
     min_ver = config.min_version.to_i64
-    _ = trusted(reason: "SSL_CTX_ctrl sets minimum TLS protocol version on valid SSL_CTX") do
+    _ = trusted(reason: "SSL_CTX_ctrl sets minimum TLS protocol version and auto-retry on valid SSL_CTX") do
       ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_ver, Ffi.null)
+      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_AUTO_RETRY, Ffi.null)
     end
 
     if config.verify_peer
@@ -468,6 +655,15 @@ impl TlsStream
         close_fd_raw!(raw_fd)
         return Err(err)
       end
+      rc_chk = trusted(reason: "SSL_CTX_check_private_key validates client cert and private key match") do
+        ssl.ssl_ctx_check_private_key(ctx)
+      end
+      if rc_chk != 1_i32
+        err = openssl_last_error("SSL_CTX_check_private_key failed (client cert/key mismatch)")
+        trusted(reason: "freeing SSL_CTX on key mismatch") do ssl.ssl_ctx_free(ctx) end
+        close_fd_raw!(raw_fd)
+        return Err(err)
+      end
     end
 
     if !config.alpn.empty?
@@ -514,28 +710,51 @@ impl TlsStream
 
     sni_str = if config.sni.empty? then host.to_string else config.sni.to_string end
     if !sni_str.empty?
-      _ = trusted(reason: "SSL_ctrl sets SNI hostname using NUL-terminated CStr") do
-        ssl.ssl_ctrl_sni(s, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_HOST_NAME, sni_str.as_cstr)
+      is_ip = is_ip_literal?(sni_str.as_str)
+      if !is_ip
+        # RFC 6066 §3: SNI MUST contain a DNS hostname, never a literal IPv4/IPv6 address
+        _ = trusted(reason: "SSL_ctrl sets SNI DNS hostname using NUL-terminated CStr") do
+          ssl.ssl_ctrl_sni(s, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_HOST_NAME, sni_str.as_cstr)
+        end
       end
       if config.verify_peer
-        rc_host = trusted(reason: "SSL_set1_host configures expected certificate hostname") do
-          ssl.ssl_set1_host(s, sni_str.as_cstr)
-        end
-        if rc_host != 1_i32
-          err = openssl_last_error("SSL_set1_host('#{sni_str}') failed")
-          trusted(reason: "freeing SSL and SSL_CTX on error path") do
-            ssl.ssl_free(s)
-            ssl.ssl_ctx_free(ctx)
+        if !is_ip
+          rc_host = trusted(reason: "SSL_set1_host configures expected certificate DNS hostname") do
+            ssl.ssl_set1_host(s, sni_str.as_cstr)
           end
-          close_fd_raw!(raw_fd)
-          return Err(err)
+          if rc_host != 1_i32
+            err = openssl_last_error("SSL_set1_host('#{sni_str}') failed")
+            trusted(reason: "freeing SSL and SSL_CTX on error path") do
+              ssl.ssl_free(s)
+              ssl.ssl_ctx_free(ctx)
+            end
+            close_fd_raw!(raw_fd)
+            return Err(err)
+          end
+        else
+          ip_clean = strip_ip_brackets(sni_str.as_str).to_string
+          vparam = trusted(reason: "SSL_get0_param returns borrowed X509_VERIFY_PARAM for active SSL handle") do
+            ssl.ssl_get0_param(s)
+          end
+          if !Ffi.null?(vparam)
+            rc_ip = trusted(reason: "X509_VERIFY_PARAM_set1_ip_asc validates peer certificate IP SAN") do
+              crypto.x509_verify_param_set1_ip_asc(vparam, ip_clean.as_cstr)
+            end
+            if rc_ip != 1_i32
+              err = openssl_last_error("X509_VERIFY_PARAM_set1_ip_asc('#{ip_clean}') failed")
+              trusted(reason: "freeing SSL and SSL_CTX on IP verify setup error") do
+                ssl.ssl_free(s)
+                ssl.ssl_ctx_free(ctx)
+              end
+              close_fd_raw!(raw_fd)
+              return Err(err)
+            end
+          end
         end
       end
     end
 
-    rc_conn = trusted(reason: "SSL_connect performs TLS client handshake on valid SSL handle") do
-      ssl.ssl_connect(s)
-    end
+    rc_conn = ssl_connect_retry(s)
     if rc_conn != 1_i32
       err = openssl_last_error("TLS handshake failed for #{host}:#{port}")
       trusted(reason: "freeing SSL and SSL_CTX on handshake error") do
@@ -622,6 +841,16 @@ impl TlsStream
       return Err(err)
     end
 
+    rc_chk = trusted(reason: "SSL_CTX_check_private_key validates server cert and key match") do
+      ssl.ssl_ctx_check_private_key(ctx)
+    end
+    if rc_chk != 1_i32
+      err = openssl_last_error("SSL_CTX_check_private_key failed (server cert/key mismatch)")
+      trusted(reason: "freeing server SSL_CTX on key mismatch") do ssl.ssl_ctx_free(ctx) end
+      close_fd_raw!(tcp_fd)
+      return Err(err)
+    end
+
     s = trusted(reason: "SSL_new creates server SSL session object") do
       ssl.ssl_new(ctx)
     end
@@ -645,9 +874,7 @@ impl TlsStream
       return Err(err)
     end
 
-    rc_acc = trusted(reason: "SSL_accept performs TLS server handshake on valid SSL handle") do
-      ssl.ssl_accept(s)
-    end
+    rc_acc = ssl_accept_retry(s)
     if rc_acc != 1_i32
       err = openssl_last_error("TLS server handshake (SSL_accept) failed")
       trusted(reason: "freeing server SSL and SSL_CTX on handshake error") do
@@ -665,6 +892,30 @@ impl TlsStream
   pub def accept_stream(take stream: TcpStream, cert_file: Str, key_file: Str) -> Result[TlsStream, TlsError]
     raw_fd = stream.into_raw_fd!
     TlsStream.accept(raw_fd, cert_file, key_file)
+  end
+
+  # Reads from the TLS stream, returning typed `TlsError` on truncation or protocol error.
+  pub def read_tls!(mut buf: Array[UInt8], max_len: Int64) -> Result[Int64, TlsError]
+    res = read!(mut buf, max_len)
+    if res.ok?
+      Ok(res.unwrap)
+    else
+      e = res.unwrap_err
+      Err(TlsError.with_code(e.os_code.to_i64, e.detail.as_str))
+    end
+  end
+
+  pub def set_timeouts!(read_ms: Int64, write_ms: Int64) -> Result[Unit, IoError]
+    return Err(IoError.invalid("tls set_timeouts on closed stream")) if @closed || @fd < 0_i32
+    r32: Int32 = read_ms
+    w32: Int32 = write_ms
+    rc = trusted(reason: "dm_net_set_timeouts configures SO_RCVTIMEO/SO_SNDTIMEO on owned TLS socket fd") do
+      dm_rt.tls_rt_set_timeouts(@fd, r32, w32)
+    end
+    if rc < 0_i32
+      return Err(IoError.from_errno_ctx(rc, "tls set_timeouts"))
+    end
+    Ok(Unit)
   end
 
   pub def read_all! -> Result[Array[UInt8], IoError]
@@ -751,6 +1002,458 @@ impl TlsStream
     if @fd >= 0_i32
       close_fd_raw!(@fd)
       @fd = -1_i32
+    end
+  end
+end
+
+# ============================================================
+# 6B. Reusable TLS Server Configuration & Acceptor (`TlsServerConfig`, `TlsAcceptor`)
+# ============================================================
+
+pub struct TlsServerConfig
+  cert_file: String
+  key_file: String
+  cert_pem: String
+  key_pem: String
+  alpn: Array[String]
+  min_version: UInt16
+  session_cache: Bool
+  require_client_cert: Bool
+  client_ca_file: String
+  client_ca_dir: String
+  handshake_timeout_ms: Int64
+end
+
+impl TlsServerConfig
+  pub def from_pem_files(cert_file: Str, key_file: Str) -> TlsServerConfig
+    alpn = Array[String].new
+    alpn.push!("http/1.1")
+    TlsServerConfig.new(
+      cert_file: cert_file.to_string,
+      key_file: key_file.to_string,
+      cert_pem: "",
+      key_pem: "",
+      alpn: take alpn,
+      min_version: 0x0303_u16,
+      session_cache: true,
+      require_client_cert: false,
+      client_ca_file: "",
+      client_ca_dir: "",
+      handshake_timeout_ms: 10000
+    )
+  end
+
+  pub def from_pem_memory(cert_pem: Str, key_pem: Str) -> TlsServerConfig
+    alpn = Array[String].new
+    alpn.push!("http/1.1")
+    TlsServerConfig.new(
+      cert_file: "",
+      key_file: "",
+      cert_pem: cert_pem.to_string,
+      key_pem: key_pem.to_string,
+      alpn: take alpn,
+      min_version: 0x0303_u16,
+      session_cache: true,
+      require_client_cert: false,
+      client_ca_file: "",
+      client_ca_dir: "",
+      handshake_timeout_ms: 10000
+    )
+  end
+
+  pub def with_min_version!(ver: UInt16)
+    @min_version = ver
+  end
+
+  pub def with_alpn!(proto: Str)
+    @alpn.push!(proto.to_string)
+  end
+
+  pub def set_alpn!(protos: Array[String])
+    @alpn.clear!
+    i = 0
+    while i < protos.size.to_int
+      @alpn.push!(protos[i].to_string)
+      i += 1
+    end
+  end
+
+  pub def with_session_cache!(enabled: Bool)
+    @session_cache = enabled
+  end
+
+  pub def with_client_auth!(ca_file: Str)
+    @require_client_cert = true
+    @client_ca_file = ca_file.to_string
+  end
+
+  pub def with_require_client_cert!(req: Bool)
+    @require_client_cert = req
+  end
+
+  pub def with_client_ca_file!(ca_file: Str)
+    @client_ca_file = ca_file.to_string
+  end
+
+  pub def with_client_ca_dir!(ca_dir: Str)
+    @client_ca_dir = ca_dir.to_string
+  end
+
+  pub def with_handshake_timeout!(ms: Int64)
+    @handshake_timeout_ms = ms
+  end
+
+  pub def clone -> TlsServerConfig
+    alpn_copy = Array[String].new
+    i = 0
+    while i < @alpn.size.to_int
+      alpn_copy.push!(@alpn[i].to_string)
+      i += 1
+    end
+    TlsServerConfig.new(
+      cert_file: @cert_file.to_string,
+      key_file: @key_file.to_string,
+      cert_pem: @cert_pem.to_string,
+      key_pem: @key_pem.to_string,
+      alpn: take alpn_copy,
+      min_version: @min_version,
+      session_cache: @session_cache,
+      require_client_cert: @require_client_cert,
+      client_ca_file: @client_ca_file.to_string,
+      client_ca_dir: @client_ca_dir.to_string,
+      handshake_timeout_ms: @handshake_timeout_ms
+    )
+  end
+
+  pub def valid? -> Bool
+    v = @min_version.to_i64
+    return false if v < VER_1_2 || v > VER_1_3
+    has_files = !@cert_file.empty? && !@key_file.empty?
+    has_mem = !@cert_pem.empty? && !@key_pem.empty?
+    return false if !has_files && !has_mem
+    if @require_client_cert && @client_ca_file.empty? && @client_ca_dir.empty?
+      return false
+    end
+    true
+  end
+end
+
+# Reusable TLS server acceptor holding a single shared `SSL_CTX` across all accepted connections.
+pub struct TlsAcceptor
+  ctx: RawPtr
+  closed: Bool
+  handshake_timeout_ms: Int64
+end
+
+impl Drop for TlsAcceptor
+  def drop!
+    close!
+  end
+end
+
+def load_pem_memory_into_ctx(ctx: RawPtr, cert_pem: Str, key_pem: Str) -> Result[Unit, TlsError]
+  clen = cert_pem.size.to_int
+  klen = key_pem.size.to_int
+  if clen <= 0 || clen > 16777216 || klen <= 0 || klen > 16777216
+    return Err(TlsError.of("TlsAcceptor: invalid PEM buffer size"))
+  end
+
+  openssl_clear_errors!()
+  cbio = trusted(reason: "BIO_new_mem_buf creates read-only BIO over cert_pem bytes") do
+    crypto.bio_new_mem_buf(cert_pem.as_bytes.as_ptr, clen.to_i32)
+  end
+  if Ffi.null?(cbio)
+    return Err(openssl_last_error("BIO_new_mem_buf (cert) failed"))
+  end
+
+  leaf = trusted(reason: "PEM_read_bio_X509 parses leaf X509 certificate from memory BIO") do
+    crypto.pem_read_bio_x509(cbio, Ffi.null, Ffi.null, Ffi.null)
+  end
+  if Ffi.null?(leaf)
+    err = openssl_last_error("PEM_read_bio_X509 failed to parse certificate")
+    trusted(reason: "freeing cert BIO on parse failure") do _ = crypto.bio_free(cbio) end
+    return Err(err)
+  end
+
+  rc_cert = trusted(reason: "SSL_CTX_use_certificate installs parsed leaf X509 cert (refcounted)") do
+    ssl.ssl_ctx_use_certificate(ctx, leaf)
+  end
+  trusted(reason: "X509_free releases local reference to leaf certificate") do
+    crypto.x509_free(leaf)
+  end
+  if rc_cert != 1_i32
+    err = openssl_last_error("SSL_CTX_use_certificate failed")
+    trusted(reason: "freeing cert BIO on SSL_CTX_use_certificate failure") do _ = crypto.bio_free(cbio) end
+    return Err(err)
+  end
+
+  # Load any additional intermediate CA certificates from the PEM chain
+  while true
+    extra = trusted(reason: "PEM_read_bio_X509 parses optional chain certificate from memory BIO") do
+      crypto.pem_read_bio_x509(cbio, Ffi.null, Ffi.null, Ffi.null)
+    end
+    break if Ffi.null?(extra)
+    rc_chain = trusted(reason: "SSL_CTX_ctrl(SSL_CTRL_EXTRA_CHAIN_CERT) adds intermediate chain cert") do
+      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_EXTRA_CHAIN_CERT, 0, extra)
+    end
+    if rc_chain != 1
+      err = openssl_last_error("SSL_CTX_add_extra_chain_cert failed")
+      trusted(reason: "freeing extra chain X509 and cert BIO on failure") do
+        crypto.x509_free(extra)
+        _ = crypto.bio_free(cbio)
+      end
+      return Err(err)
+    end
+  end
+  openssl_clear_errors!()
+  trusted(reason: "BIO_free releases cert memory BIO") do _ = crypto.bio_free(cbio) end
+
+  kbio = trusted(reason: "BIO_new_mem_buf creates read-only BIO over key_pem bytes") do
+    crypto.bio_new_mem_buf(key_pem.as_bytes.as_ptr, klen.to_i32)
+  end
+  if Ffi.null?(kbio)
+    return Err(openssl_last_error("BIO_new_mem_buf (key) failed"))
+  end
+
+  pkey = trusted(reason: "PEM_read_bio_PrivateKey parses private key from memory BIO") do
+    crypto.pem_read_bio_private_key(kbio, Ffi.null, Ffi.null, Ffi.null)
+  end
+  trusted(reason: "BIO_free releases key memory BIO") do _ = crypto.bio_free(kbio) end
+  if Ffi.null?(pkey)
+    return Err(openssl_last_error("PEM_read_bio_PrivateKey failed to parse private key"))
+  end
+
+  rc_key = trusted(reason: "SSL_CTX_use_PrivateKey installs parsed private key (refcounted)") do
+    ssl.ssl_ctx_use_private_key(ctx, pkey)
+  end
+  trusted(reason: "EVP_PKEY_free releases local reference to private key") do
+    crypto.evp_pkey_free(pkey)
+  end
+  if rc_key != 1_i32
+    return Err(openssl_last_error("SSL_CTX_use_PrivateKey failed"))
+  end
+  Ok(Unit)
+end
+
+impl TlsAcceptor
+  # Creates ONE reusable OpenSSL `SSL_CTX` configured from `TlsServerConfig`.
+  pub def bind(config: TlsServerConfig) -> Result[TlsAcceptor, TlsError]
+    if !config.valid?
+      return Err(TlsError.of("TlsAcceptor: invalid TlsServerConfig (require TLS 1.2+, cert+key, and CA for mTLS)"))
+    end
+
+    openssl_clear_errors!()
+    meth = trusted(reason: "TLS_server_method returns static OpenSSL server SSL_METHOD") do
+      ssl.tls_server_method
+    end
+    if Ffi.null?(meth)
+      return Err(openssl_last_error("TLS_server_method failed"))
+    end
+
+    ctx = trusted(reason: "SSL_CTX_new allocates reusable OpenSSL server context") do
+      ssl.ssl_ctx_new(meth)
+    end
+    if Ffi.null?(ctx)
+      return Err(openssl_last_error("SSL_CTX_new (TlsAcceptor) failed"))
+    end
+
+    min_v = if config.min_version.to_i64 < VER_1_2 then VER_1_2 else config.min_version.to_i64 end
+    _ = trusted(reason: "SSL_CTX_ctrl configures minimum TLS version (>= 1.2) and auto-retry") do
+      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_v, Ffi.null)
+      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_AUTO_RETRY, Ffi.null)
+    end
+
+    if config.session_cache
+      sid_ctx = "demantoid-tls"
+      _ = trusted(reason: "SSL_CTX_ctrl enables server session caching and sets session ID context") do
+        ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_SERVER, Ffi.null)
+        ssl.ssl_ctx_set_session_id_context(ctx, sid_ctx.as_bytes.as_ptr, 13_u32)
+      end
+    end
+
+    if !config.cert_pem.empty? && !config.key_pem.empty?
+      mem_res = load_pem_memory_into_ctx(ctx, config.cert_pem.as_str, config.key_pem.as_str)
+      if mem_res.err?
+        trusted(reason: "freeing SSL_CTX after PEM memory load error") do ssl.ssl_ctx_free(ctx) end
+        return Err(mem_res.unwrap_err)
+      end
+    else
+      rc_cert = trusted(reason: "SSL_CTX_use_certificate_chain_file loads server PEM cert chain") do
+        ssl.ssl_ctx_use_certificate_chain_file(ctx, config.cert_file.as_cstr)
+      end
+      if rc_cert != 1_i32
+        err = openssl_last_error("SSL_CTX_use_certificate_chain_file('#{config.cert_file}') failed")
+        trusted(reason: "freeing SSL_CTX on cert load error") do ssl.ssl_ctx_free(ctx) end
+        return Err(err)
+      end
+      rc_key = trusted(reason: "SSL_CTX_use_PrivateKey_file loads server PEM private key") do
+        ssl.ssl_ctx_use_private_key_file(ctx, config.key_file.as_cstr, SSL_FILETYPE_PEM)
+      end
+      if rc_key != 1_i32
+        err = openssl_last_error("SSL_CTX_use_PrivateKey_file('#{config.key_file}') failed")
+        trusted(reason: "freeing SSL_CTX on key load error") do ssl.ssl_ctx_free(ctx) end
+        return Err(err)
+      end
+    end
+
+    # Fail fast if private key does not match the loaded certificate
+    rc_chk = trusted(reason: "SSL_CTX_check_private_key validates certificate/key correspondence") do
+      ssl.ssl_ctx_check_private_key(ctx)
+    end
+    if rc_chk != 1_i32
+      err = openssl_last_error("SSL_CTX_check_private_key failed (certificate and private key mismatch)")
+      trusted(reason: "freeing SSL_CTX on cert/key mismatch") do ssl.ssl_ctx_free(ctx) end
+      return Err(err)
+    end
+
+    # Configure ALPN server protocol selection callback
+    if !config.alpn.empty?
+      has_h2 = false
+      has_h1 = false
+      ai = 0
+      while ai < config.alpn.size.to_int
+        ap = config.alpn[ai].as_str
+        if ap == "h2"
+          has_h2 = true
+        elsif ap == "http/1.1"
+          has_h1 = true
+        end
+        ai += 1
+      end
+      if has_h2 && has_h1
+        trusted(reason: "SSL_CTX_set_alpn_select_cb registers static h2+http/1.1 ALPN selector") do
+          ssl.ssl_ctx_set_alpn_select_cb(ctx, alpn_select_h2_http11, Ffi.null)
+        end
+      elsif has_h2
+        trusted(reason: "SSL_CTX_set_alpn_select_cb registers static h2 ALPN selector") do
+          ssl.ssl_ctx_set_alpn_select_cb(ctx, alpn_select_h2, Ffi.null)
+        end
+      else
+        trusted(reason: "SSL_CTX_set_alpn_select_cb registers static http/1.1 ALPN selector") do
+          ssl.ssl_ctx_set_alpn_select_cb(ctx, alpn_select_http11, Ffi.null)
+        end
+      end
+    end
+
+    # Optional mTLS client certificate authentication
+    if config.require_client_cert
+      if !config.client_ca_file.empty?
+        rc_ca = trusted(reason: "SSL_CTX_load_verify_file loads client CA file for mTLS") do
+          ssl.ssl_ctx_load_verify_file(ctx, config.client_ca_file.as_cstr)
+        end
+        if rc_ca != 1_i32
+          err = openssl_last_error("SSL_CTX_load_verify_file('#{config.client_ca_file}') failed")
+          trusted(reason: "freeing SSL_CTX on mTLS CA load error") do ssl.ssl_ctx_free(ctx) end
+          return Err(err)
+        end
+      end
+      if !config.client_ca_dir.empty?
+        rc_dir = trusted(reason: "SSL_CTX_load_verify_dir loads client CA dir for mTLS") do
+          ssl.ssl_ctx_load_verify_dir(ctx, config.client_ca_dir.as_cstr)
+        end
+        if rc_dir != 1_i32
+          err = openssl_last_error("SSL_CTX_load_verify_dir('#{config.client_ca_dir}') failed")
+          trusted(reason: "freeing SSL_CTX on mTLS CA dir load error") do ssl.ssl_ctx_free(ctx) end
+          return Err(err)
+        end
+      end
+      verify_flags: Int32 = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+      trusted(reason: "SSL_CTX_set_verify enforces mandatory client certificate verification (mTLS)") do
+        ssl.ssl_ctx_set_verify(ctx, verify_flags, Ffi.null)
+      end
+    end
+
+    Ok(TlsAcceptor.new(ctx: ctx, closed: false, handshake_timeout_ms: config.handshake_timeout_ms))
+  end
+
+  pub def from_pem_files(cert_file: Str, key_file: Str) -> Result[TlsAcceptor, TlsError]
+    TlsAcceptor.bind(TlsServerConfig.from_pem_files(cert_file, key_file))
+  end
+
+  pub def from_pem_memory(cert_pem: Str, key_pem: Str) -> Result[TlsAcceptor, TlsError]
+    TlsAcceptor.bind(TlsServerConfig.from_pem_memory(cert_pem, key_pem))
+  end
+
+  # Accepts a TLS server connection on `tcp_fd` reusing this acceptor's shared `SSL_CTX` (takes ownership of `tcp_fd`).
+  pub def accept_fd(tcp_fd: Int32) -> Result[TlsStream, TlsError]
+    if @closed || Ffi.null?(@ctx)
+      close_fd_raw!(tcp_fd)
+      return Err(TlsError.of("TlsAcceptor: acceptor is closed"))
+    end
+    TlsAcceptor.accept_fd_shared(@ctx, @handshake_timeout_ms, tcp_fd)
+  end
+
+  # Thread-safe helper accepting on a shared `SSL_CTX` borrowed from a live `TlsAcceptor` (e.g. inside `task_scope`).
+  pub def accept_fd_shared(shared_ctx: RawPtr, handshake_timeout_ms: Int64, tcp_fd: Int32) -> Result[TlsStream, TlsError]
+    if Ffi.null?(shared_ctx)
+      close_fd_raw!(tcp_fd)
+      return Err(TlsError.of("TlsAcceptor: null shared SSL_CTX"))
+    end
+    if tcp_fd < 0_i32
+      return Err(TlsError.of("TlsAcceptor: invalid socket fd"))
+    end
+    if handshake_timeout_ms > 0
+      t32: Int32 = handshake_timeout_ms
+      _ = trusted(reason: "dm_net_set_timeouts applies TLS handshake timeout on accepted fd") do
+        dm_rt.tls_rt_set_timeouts(tcp_fd, t32, t32)
+      end
+    end
+
+    openssl_clear_errors!()
+    # SSL_new increments OpenSSL's internal refcount on shared_ctx; SSL_free decrements it.
+    s = trusted(reason: "SSL_new creates server SSL session sharing acceptor SSL_CTX") do
+      ssl.ssl_new(shared_ctx)
+    end
+    if Ffi.null?(s)
+      err = openssl_last_error("SSL_new (TlsAcceptor) failed")
+      close_fd_raw!(tcp_fd)
+      return Err(err)
+    end
+
+    rc_fd = trusted(reason: "SSL_set_fd binds accepted socket fd to server SSL session") do
+      ssl.ssl_set_fd(s, tcp_fd)
+    end
+    if rc_fd != 1_i32
+      err = openssl_last_error("SSL_set_fd (TlsAcceptor) failed")
+      trusted(reason: "freeing SSL on set_fd failure") do ssl.ssl_free(s) end
+      close_fd_raw!(tcp_fd)
+      return Err(err)
+    end
+
+    rc_acc = ssl_accept_retry(s)
+    if rc_acc != 1_i32
+      err = openssl_last_error("TLS server handshake (TlsAcceptor::accept_fd) failed")
+      trusted(reason: "freeing SSL on handshake failure") do ssl.ssl_free(s) end
+      close_fd_raw!(tcp_fd)
+      return Err(err)
+    end
+
+    # ctx is Ffi.null because TlsAcceptor owns the SSL_CTX handle (OpenSSL refcount keeps it alive until SSL_free).
+    Ok(TlsStream.new(ctx: Ffi.null, ssl: s, fd: tcp_fd, closed: false))
+  end
+
+  # Consumes an accepted `TcpStream` and upgrades it to a server `TlsStream` reusing the shared `SSL_CTX`.
+  pub def accept(take stream: TcpStream) -> Result[TlsStream, TlsError]
+    raw_fd = stream.into_raw_fd!
+    accept_fd(raw_fd)
+  end
+
+  pub def raw_ctx -> RawPtr
+    @ctx
+  end
+
+  pub def open? -> Bool
+    !@closed && !Ffi.null?(@ctx)
+  end
+
+  pub def close!
+    return if @closed
+    @closed = true
+    if !Ffi.null?(@ctx)
+      trusted(reason: "TlsAcceptor::close! frees owned shared SSL_CTX handle once") do
+        ssl.ssl_ctx_free(@ctx)
+      end
+      @ctx = Ffi.null
     end
   end
 end

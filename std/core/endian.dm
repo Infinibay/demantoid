@@ -68,24 +68,97 @@ pub def bswap64(x: UInt64) -> UInt64 = Bits.bswap64(x)
 
 # ============================================================
 # Bounds-Checked Zero-Copy Slice Readers over `Bytes`
+# (Overflow-safe bounds checks: `off > b.size || b.size - off < N`)
 # ============================================================
 
+pub def try_read_be_u16(b: Bytes, off: Size) -> Option[UInt16]
+  return None if off > b.size || b.size - off < 2_u64
+  b0 = b.byte_at(off).to_u64
+  b1 = b.byte_at(off + 1_u64).to_u64
+  Some(((b0 << 8_u64) | b1).to_u16)
+end
+
+pub def try_read_le_u16(b: Bytes, off: Size) -> Option[UInt16]
+  return None if off > b.size || b.size - off < 2_u64
+  b0 = b.byte_at(off).to_u64
+  b1 = b.byte_at(off + 1_u64).to_u64
+  Some(((b1 << 8_u64) | b0).to_u16)
+end
+
+pub def try_read_be_u32(b: Bytes, off: Size) -> Option[UInt32]
+  return None if off > b.size || b.size - off < 4_u64
+  b0 = b.byte_at(off).to_u64
+  b1 = b.byte_at(off + 1_u64).to_u64
+  b2 = b.byte_at(off + 2_u64).to_u64
+  b3 = b.byte_at(off + 3_u64).to_u64
+  Some(((b0 << 24_u64) | (b1 << 16_u64) | (b2 << 8_u64) | b3).to_u32)
+end
+
+pub def try_read_le_u32(b: Bytes, off: Size) -> Option[UInt32]
+  return None if off > b.size || b.size - off < 4_u64
+  b0 = b.byte_at(off).to_u64
+  b1 = b.byte_at(off + 1_u64).to_u64
+  b2 = b.byte_at(off + 2_u64).to_u64
+  b3 = b.byte_at(off + 3_u64).to_u64
+  Some(((b3 << 24_u64) | (b2 << 16_u64) | (b1 << 8_u64) | b0).to_u32)
+end
+
+pub def try_read_be_u64(b: Bytes, off: Size) -> Option[UInt64]
+  return None if off > b.size || b.size - off < 8_u64
+  hi = read_be_u32(b, off).to_u64
+  lo = read_be_u32(b, off + 4_u64).to_u64
+  Some((hi << 32_u64) | lo)
+end
+
+pub def try_read_le_u64(b: Bytes, off: Size) -> Option[UInt64]
+  return None if off > b.size || b.size - off < 8_u64
+  lo = read_le_u32(b, off).to_u64
+  hi = read_le_u32(b, off + 4_u64).to_u64
+  Some((hi << 32_u64) | lo)
+end
+
+pub def try_read_le_i32(b: Bytes, off: Size) -> Option[Int32]
+  opt = try_read_le_u32(b, off)
+  return None if opt.none?
+  res: Int32 = opt.unwrap.to_i64
+  Some(res)
+end
+
+pub def try_read_be_i32(b: Bytes, off: Size) -> Option[Int32]
+  opt = try_read_be_u32(b, off)
+  return None if opt.none?
+  res: Int32 = opt.unwrap.to_i64
+  Some(res)
+end
+
+pub def try_read_le_i64(b: Bytes, off: Size) -> Option[Int64]
+  opt = try_read_le_u64(b, off)
+  return None if opt.none?
+  Some(opt.unwrap.to_i64)
+end
+
+pub def try_read_be_i64(b: Bytes, off: Size) -> Option[Int64]
+  opt = try_read_be_u64(b, off)
+  return None if opt.none?
+  Some(opt.unwrap.to_i64)
+end
+
 pub def read_be_u16(b: Bytes, off: Size) -> UInt16
-  return 0_u16 if off + 2_u64 > b.size
+  return 0_u16 if off > b.size || b.size - off < 2_u64
   b0 = b.byte_at(off).to_u64
   b1 = b.byte_at(off + 1_u64).to_u64
   ((b0 << 8_u64) | b1).to_u16
 end
 
 pub def read_le_u16(b: Bytes, off: Size) -> UInt16
-  return 0_u16 if off + 2_u64 > b.size
+  return 0_u16 if off > b.size || b.size - off < 2_u64
   b0 = b.byte_at(off).to_u64
   b1 = b.byte_at(off + 1_u64).to_u64
   ((b1 << 8_u64) | b0).to_u16
 end
 
 pub def read_be_u32(b: Bytes, off: Size) -> UInt32
-  return 0_u32 if off + 4_u64 > b.size
+  return 0_u32 if off > b.size || b.size - off < 4_u64
   b0 = b.byte_at(off).to_u64
   b1 = b.byte_at(off + 1_u64).to_u64
   b2 = b.byte_at(off + 2_u64).to_u64
@@ -94,7 +167,7 @@ pub def read_be_u32(b: Bytes, off: Size) -> UInt32
 end
 
 pub def read_le_u32(b: Bytes, off: Size) -> UInt32
-  return 0_u32 if off + 4_u64 > b.size
+  return 0_u32 if off > b.size || b.size - off < 4_u64
   b0 = b.byte_at(off).to_u64
   b1 = b.byte_at(off + 1_u64).to_u64
   b2 = b.byte_at(off + 2_u64).to_u64
@@ -103,14 +176,14 @@ pub def read_le_u32(b: Bytes, off: Size) -> UInt32
 end
 
 pub def read_be_u64(b: Bytes, off: Size) -> UInt64
-  return 0_u64 if off + 8_u64 > b.size
+  return 0_u64 if off > b.size || b.size - off < 8_u64
   hi = read_be_u32(b, off).to_u64
   lo = read_be_u32(b, off + 4_u64).to_u64
   (hi << 32_u64) | lo
 end
 
 pub def read_le_u64(b: Bytes, off: Size) -> UInt64
-  return 0_u64 if off + 8_u64 > b.size
+  return 0_u64 if off > b.size || b.size - off < 8_u64
   lo = read_le_u32(b, off).to_u64
   hi = read_le_u32(b, off + 4_u64).to_u64
   (hi << 32_u64) | lo
@@ -134,6 +207,91 @@ end
 
 pub def read_be_i64(b: Bytes, off: Size) -> Int64
   read_be_u64(b, off).to_i64
+end
+
+# ============================================================
+# Zero-Alloc Endian & LEB128 Varint Serializers
+# ============================================================
+
+pub def write_be_u16(v: UInt16) -> FixedArray[UInt8, 2]
+  u = v.to_u64
+  out: FixedArray[UInt8, 2] = FixedArray.filled(0_u8)
+  out[0] = ((u >> 8_u64) & 255_u64).to_u8
+  out[1] = (u & 255_u64).to_u8
+  out
+end
+
+pub def write_le_u16(v: UInt16) -> FixedArray[UInt8, 2]
+  u = v.to_u64
+  out: FixedArray[UInt8, 2] = FixedArray.filled(0_u8)
+  out[0] = (u & 255_u64).to_u8
+  out[1] = ((u >> 8_u64) & 255_u64).to_u8
+  out
+end
+
+pub def write_be_u32(v: UInt32) -> FixedArray[UInt8, 4]
+  u = v.to_u64
+  out: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
+  out[0] = ((u >> 24_u64) & 255_u64).to_u8
+  out[1] = ((u >> 16_u64) & 255_u64).to_u8
+  out[2] = ((u >> 8_u64) & 255_u64).to_u8
+  out[3] = (u & 255_u64).to_u8
+  out
+end
+
+pub def write_le_u32(v: UInt32) -> FixedArray[UInt8, 4]
+  u = v.to_u64
+  out: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
+  out[0] = (u & 255_u64).to_u8
+  out[1] = ((u >> 8_u64) & 255_u64).to_u8
+  out[2] = ((u >> 16_u64) & 255_u64).to_u8
+  out[3] = ((u >> 24_u64) & 255_u64).to_u8
+  out
+end
+
+pub def write_be_u64(v: UInt64) -> FixedArray[UInt8, 8]
+  out: FixedArray[UInt8, 8] = FixedArray.filled(0_u8)
+  out[0] = ((v >> 56_u64) & 255_u64).to_u8
+  out[1] = ((v >> 48_u64) & 255_u64).to_u8
+  out[2] = ((v >> 40_u64) & 255_u64).to_u8
+  out[3] = ((v >> 32_u64) & 255_u64).to_u8
+  out[4] = ((v >> 24_u64) & 255_u64).to_u8
+  out[5] = ((v >> 16_u64) & 255_u64).to_u8
+  out[6] = ((v >> 8_u64) & 255_u64).to_u8
+  out[7] = (v & 255_u64).to_u8
+  out
+end
+
+pub def write_le_u64(v: UInt64) -> FixedArray[UInt8, 8]
+  out: FixedArray[UInt8, 8] = FixedArray.filled(0_u8)
+  out[0] = (v & 255_u64).to_u8
+  out[1] = ((v >> 8_u64) & 255_u64).to_u8
+  out[2] = ((v >> 16_u64) & 255_u64).to_u8
+  out[3] = ((v >> 24_u64) & 255_u64).to_u8
+  out[4] = ((v >> 32_u64) & 255_u64).to_u8
+  out[5] = ((v >> 40_u64) & 255_u64).to_u8
+  out[6] = ((v >> 48_u64) & 255_u64).to_u8
+  out[7] = ((v >> 56_u64) & 255_u64).to_u8
+  out
+end
+
+# Encodes an unsigned 64-bit integer as LEB128 varint into `out`; returns bytes written (1..=10).
+pub def write_varint!(val: UInt64, mut out: FixedArray[UInt8, 10]) -> Size
+  v = val
+  n: Size = 0_u64
+  while n < 10_u64
+    byte = (v & 127_u64).to_u8
+    v = v >> 7_u64
+    if v != 0_u64
+      out[n] = byte | 128_u8
+      n += 1_u64
+    else
+      out[n] = byte
+      n += 1_u64
+      return n
+    end
+  end
+  n
 end
 
 # ============================================================
@@ -173,6 +331,81 @@ impl ByteReader
     true
   end
 
+  pub def try_read_u8! -> Option[UInt8]
+    return None if @pos >= @data.size
+    v = @data.byte_at(@pos)
+    @pos += 1_u64
+    Some(v)
+  end
+
+  pub def try_read_be_u16! -> Option[UInt16]
+    return None if remaining < 2_u64
+    v = read_be_u16(@data, @pos)
+    @pos += 2_u64
+    Some(v)
+  end
+
+  pub def try_read_le_u16! -> Option[UInt16]
+    return None if remaining < 2_u64
+    v = read_le_u16(@data, @pos)
+    @pos += 2_u64
+    Some(v)
+  end
+
+  pub def try_read_be_u32! -> Option[UInt32]
+    return None if remaining < 4_u64
+    v = read_be_u32(@data, @pos)
+    @pos += 4_u64
+    Some(v)
+  end
+
+  pub def try_read_le_u32! -> Option[UInt32]
+    return None if remaining < 4_u64
+    v = read_le_u32(@data, @pos)
+    @pos += 4_u64
+    Some(v)
+  end
+
+  pub def try_read_be_u64! -> Option[UInt64]
+    return None if remaining < 8_u64
+    v = read_be_u64(@data, @pos)
+    @pos += 8_u64
+    Some(v)
+  end
+
+  pub def try_read_le_u64! -> Option[UInt64]
+    return None if remaining < 8_u64
+    v = read_le_u64(@data, @pos)
+    @pos += 8_u64
+    Some(v)
+  end
+
+  pub def try_read_le_i32! -> Option[Int32]
+    opt = try_read_le_u32!
+    return None if opt.none?
+    res: Int32 = opt.unwrap.to_i64
+    Some(res)
+  end
+
+  pub def try_read_be_i32! -> Option[Int32]
+    opt = try_read_be_u32!
+    return None if opt.none?
+    res: Int32 = opt.unwrap.to_i64
+    Some(res)
+  end
+
+  pub def try_read_le_i64! -> Option[Int64]
+    opt = try_read_le_u64!
+    return None if opt.none?
+    Some(opt.unwrap.to_i64)
+  end
+
+  pub def try_read_be_i64! -> Option[Int64]
+    opt = try_read_be_u64!
+    return None if opt.none?
+    Some(opt.unwrap.to_i64)
+  end
+
   pub def read_u8! -> UInt8
     return 0_u8 if @pos >= @data.size
     v = @data.byte_at(@pos)
@@ -181,42 +414,42 @@ impl ByteReader
   end
 
   pub def read_be_u16! -> UInt16
-    return 0_u16 if @pos + 2_u64 > @data.size
+    return 0_u16 if remaining < 2_u64
     v = read_be_u16(@data, @pos)
     @pos += 2_u64
     v
   end
 
   pub def read_le_u16! -> UInt16
-    return 0_u16 if @pos + 2_u64 > @data.size
+    return 0_u16 if remaining < 2_u64
     v = read_le_u16(@data, @pos)
     @pos += 2_u64
     v
   end
 
   pub def read_be_u32! -> UInt32
-    return 0_u32 if @pos + 4_u64 > @data.size
+    return 0_u32 if remaining < 4_u64
     v = read_be_u32(@data, @pos)
     @pos += 4_u64
     v
   end
 
   pub def read_le_u32! -> UInt32
-    return 0_u32 if @pos + 4_u64 > @data.size
+    return 0_u32 if remaining < 4_u64
     v = read_le_u32(@data, @pos)
     @pos += 4_u64
     v
   end
 
   pub def read_be_u64! -> UInt64
-    return 0_u64 if @pos + 8_u64 > @data.size
+    return 0_u64 if remaining < 8_u64
     v = read_be_u64(@data, @pos)
     @pos += 8_u64
     v
   end
 
   pub def read_le_u64! -> UInt64
-    return 0_u64 if @pos + 8_u64 > @data.size
+    return 0_u64 if remaining < 8_u64
     v = read_le_u64(@data, @pos)
     @pos += 8_u64
     v
@@ -250,20 +483,42 @@ impl ByteReader
     @data[start..start + take_n]
   end
 
-  pub def read_varint! -> UInt64
+  # Strict LEB128 unsigned 64-bit varint decoder: rejects >64-bit overflow and EOF truncation
+  # without advancing `@pos` on error.
+  pub def try_read_varint! -> Option[UInt64]
+    orig = @pos
     result: UInt64 = 0_u64
     shift: UInt64 = 0_u64
     step = 0
-    while step < 10 && @pos < @data.size
+    while step < 10
+      if @pos >= @data.size
+        @pos = orig
+        return None
+      end
       byte = @data.byte_at(@pos).to_u64
       @pos += 1_u64
+      if step == 9 && byte > 1_u64
+        # 10th byte can only carry bit 63 (0x00 or 0x01); anything >= 2 overflows 64 bits
+        @pos = orig
+        return None
+      end
       result = result | ((byte & 127_u64) << shift)
-      return result if (byte & 128_u64) == 0_u64
+      return Some(result) if (byte & 128_u64) == 0_u64
       shift += 7_u64
       step += 1
     end
-    result
+    @pos = orig
+    None
   end
+
+  pub def read_varint! -> UInt64
+    opt = try_read_varint!
+    if opt.some? then opt.unwrap else 0_u64 end
+  end
+end
+
+pub def try_read_varint!(mut rd: ByteReader) -> Option[UInt64]
+  rd.try_read_varint!
 end
 
 pub def read_varint!(mut rd: ByteReader) -> UInt64

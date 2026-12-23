@@ -344,6 +344,75 @@ pub def base64_decode_strict(s: Str) -> Result[Array[UInt8], ParseError]
   Ok(out)
 end
 
+# Strict canonical Base64URL decoder (RFC 4648 Sections 5 & 3.5:
+# rejects whitespace, standard '+'/'/', invalid padding, and non-zero trailing bits).
+pub def base64url_decode_strict(s: Str) -> Result[Array[UInt8], ParseError]
+  len = s.size.to_int
+  out = Array[UInt8].with_capacity(if len > 0 then ((len * 3) / 4 + 1).to_u64 else 1_u64 end)
+  return Ok(out) if len == 0
+
+  # Strip valid trailing padding if present (must be 1 or 2 '=' and total length multiple of 4)
+  data_len = len
+  if s.byte_at(len - 1) == 61_u8
+    if (len % 4) != 0
+      return Err(ParseError.at(len, "base64url_decode_strict: padded input length must be a multiple of 4"))
+    end
+    data_len -= 1
+    if data_len > 0 && s.byte_at(data_len - 1) == 61_u8
+      data_len -= 1
+    end
+    if data_len == 0
+      return Err(ParseError.at(0, "base64url_decode_strict: padding with no data"))
+    end
+  end
+
+  rem = data_len % 4
+  if rem == 1
+    return Err(ParseError.at(data_len, "base64url_decode_strict: invalid trailing quantum (1 symbol)"))
+  end
+
+  full = data_len - rem
+  i = 0
+  while i < full
+    v0 = b64_val(s.byte_at(i), true)
+    return Err(ParseError.at(i, "base64url_decode_strict: invalid base64url character")) if v0 < 0
+    v1 = b64_val(s.byte_at(i + 1), true)
+    return Err(ParseError.at(i + 1, "base64url_decode_strict: invalid base64url character")) if v1 < 0
+    v2 = b64_val(s.byte_at(i + 2), true)
+    return Err(ParseError.at(i + 2, "base64url_decode_strict: invalid base64url character")) if v2 < 0
+    v3 = b64_val(s.byte_at(i + 3), true)
+    return Err(ParseError.at(i + 3, "base64url_decode_strict: invalid base64url character")) if v3 < 0
+    out.push!(((v0 << 2) | (v1 >> 4)).to_u8)
+    out.push!((((v1 & 15) << 4) | (v2 >> 2)).to_u8)
+    out.push!((((v2 & 3) << 6) | v3).to_u8)
+    i += 4
+  end
+
+  if rem == 2
+    v0 = b64_val(s.byte_at(full), true)
+    return Err(ParseError.at(full, "base64url_decode_strict: invalid base64url character")) if v0 < 0
+    v1 = b64_val(s.byte_at(full + 1), true)
+    return Err(ParseError.at(full + 1, "base64url_decode_strict: invalid base64url character")) if v1 < 0
+    if (v1 & 15) != 0
+      return Err(ParseError.at(full + 1, "base64url_decode_strict: non-canonical trailing bits"))
+    end
+    out.push!(((v0 << 2) | (v1 >> 4)).to_u8)
+  elsif rem == 3
+    v0 = b64_val(s.byte_at(full), true)
+    return Err(ParseError.at(full, "base64url_decode_strict: invalid base64url character")) if v0 < 0
+    v1 = b64_val(s.byte_at(full + 1), true)
+    return Err(ParseError.at(full + 1, "base64url_decode_strict: invalid base64url character")) if v1 < 0
+    v2 = b64_val(s.byte_at(full + 2), true)
+    return Err(ParseError.at(full + 2, "base64url_decode_strict: invalid base64url character")) if v2 < 0
+    if (v2 & 3) != 0
+      return Err(ParseError.at(full + 2, "base64url_decode_strict: non-canonical trailing bits"))
+    end
+    out.push!(((v0 << 2) | (v1 >> 4)).to_u8)
+    out.push!((((v1 & 15) << 4) | (v2 >> 2)).to_u8)
+  end
+  Ok(out)
+end
+
 # ============================================================================
 # Base32 Codec (RFC 4648 Section 6 — Alphabet A-Z, 2-7, '=' padding)
 # ============================================================================
@@ -461,6 +530,127 @@ pub def base32_decode(s: Str) -> Result[Array[UInt8], ParseError]
   end
   if seen_pad && (data_syms == 0 || ((data_syms + pad_count) % 8) != 0)
     return Err(ParseError.at(len, "base32_decode: invalid padding length"))
+  end
+  Ok(out)
+end
+
+# Strict canonical Base32 decoder (RFC 4648 Sections 6 & 3.5:
+# rejects whitespace, invalid padding, and non-zero trailing bits).
+pub def base32_decode_strict(s: Str) -> Result[Array[UInt8], ParseError]
+  len = s.size.to_int
+  out = Array[UInt8].with_capacity(if len > 0 then ((len * 5) / 8 + 1).to_u64 else 1_u64 end)
+  return Ok(out) if len == 0
+
+  data_len = len
+  pad_count = 0
+  while data_len > 0 && s.byte_at(data_len - 1) == 61_u8
+    data_len -= 1
+    pad_count += 1
+  end
+  if pad_count > 0
+    if (len % 8) != 0 || data_len == 0
+      return Err(ParseError.at(len, "base32_decode_strict: invalid base32 padding length"))
+    end
+    if pad_count != 1 && pad_count != 3 && pad_count != 4 && pad_count != 6
+      return Err(ParseError.at(data_len, "base32_decode_strict: invalid base32 padding count"))
+    end
+  end
+
+  rem = data_len % 8
+  if rem == 1 || rem == 3 || rem == 6
+    return Err(ParseError.at(data_len, "base32_decode_strict: invalid trailing base32 quantum"))
+  end
+
+  full = data_len - rem
+  i = 0
+  while i < full
+    v0 = b32_val(s.byte_at(i))
+    return Err(ParseError.at(i, "base32_decode_strict: invalid base32 character")) if v0 < 0
+    v1 = b32_val(s.byte_at(i + 1))
+    return Err(ParseError.at(i + 1, "base32_decode_strict: invalid base32 character")) if v1 < 0
+    v2 = b32_val(s.byte_at(i + 2))
+    return Err(ParseError.at(i + 2, "base32_decode_strict: invalid base32 character")) if v2 < 0
+    v3 = b32_val(s.byte_at(i + 3))
+    return Err(ParseError.at(i + 3, "base32_decode_strict: invalid base32 character")) if v3 < 0
+    v4 = b32_val(s.byte_at(i + 4))
+    return Err(ParseError.at(i + 4, "base32_decode_strict: invalid base32 character")) if v4 < 0
+    v5 = b32_val(s.byte_at(i + 5))
+    return Err(ParseError.at(i + 5, "base32_decode_strict: invalid base32 character")) if v5 < 0
+    v6 = b32_val(s.byte_at(i + 6))
+    return Err(ParseError.at(i + 6, "base32_decode_strict: invalid base32 character")) if v6 < 0
+    v7 = b32_val(s.byte_at(i + 7))
+    return Err(ParseError.at(i + 7, "base32_decode_strict: invalid base32 character")) if v7 < 0
+
+    out.push!(((v0 << 3) | (v1 >> 2)).to_u8)
+    out.push!((((v1 & 3) << 6) | (v2 << 1) | (v3 >> 4)).to_u8)
+    out.push!((((v3 & 15) << 4) | (v4 >> 1)).to_u8)
+    out.push!((((v4 & 1) << 7) | (v5 << 2) | (v6 >> 3)).to_u8)
+    out.push!((((v6 & 7) << 5) | v7).to_u8)
+    i += 8
+  end
+
+  if rem == 2
+    v0 = b32_val(s.byte_at(full))
+    return Err(ParseError.at(full, "base32_decode_strict: invalid base32 character")) if v0 < 0
+    v1 = b32_val(s.byte_at(full + 1))
+    return Err(ParseError.at(full + 1, "base32_decode_strict: invalid base32 character")) if v1 < 0
+    if (v1 & 3) != 0
+      return Err(ParseError.at(full + 1, "base32_decode_strict: non-canonical trailing bits"))
+    end
+    out.push!(((v0 << 3) | (v1 >> 2)).to_u8)
+  elsif rem == 4
+    v0 = b32_val(s.byte_at(full))
+    return Err(ParseError.at(full, "base32_decode_strict: invalid base32 character")) if v0 < 0
+    v1 = b32_val(s.byte_at(full + 1))
+    return Err(ParseError.at(full + 1, "base32_decode_strict: invalid base32 character")) if v1 < 0
+    v2 = b32_val(s.byte_at(full + 2))
+    return Err(ParseError.at(full + 2, "base32_decode_strict: invalid base32 character")) if v2 < 0
+    v3 = b32_val(s.byte_at(full + 3))
+    return Err(ParseError.at(full + 3, "base32_decode_strict: invalid base32 character")) if v3 < 0
+    if (v3 & 15) != 0
+      return Err(ParseError.at(full + 3, "base32_decode_strict: non-canonical trailing bits"))
+    end
+    out.push!(((v0 << 3) | (v1 >> 2)).to_u8)
+    out.push!((((v1 & 3) << 6) | (v2 << 1) | (v3 >> 4)).to_u8)
+  elsif rem == 5
+    v0 = b32_val(s.byte_at(full))
+    return Err(ParseError.at(full, "base32_decode_strict: invalid base32 character")) if v0 < 0
+    v1 = b32_val(s.byte_at(full + 1))
+    return Err(ParseError.at(full + 1, "base32_decode_strict: invalid base32 character")) if v1 < 0
+    v2 = b32_val(s.byte_at(full + 2))
+    return Err(ParseError.at(full + 2, "base32_decode_strict: invalid base32 character")) if v2 < 0
+    v3 = b32_val(s.byte_at(full + 3))
+    return Err(ParseError.at(full + 3, "base32_decode_strict: invalid base32 character")) if v3 < 0
+    v4 = b32_val(s.byte_at(full + 4))
+    return Err(ParseError.at(full + 4, "base32_decode_strict: invalid base32 character")) if v4 < 0
+    if (v4 & 1) != 0
+      return Err(ParseError.at(full + 4, "base32_decode_strict: non-canonical trailing bits"))
+    end
+    out.push!(((v0 << 3) | (v1 >> 2)).to_u8)
+    out.push!((((v1 & 3) << 6) | (v2 << 1) | (v3 >> 4)).to_u8)
+    out.push!((((v3 & 15) << 4) | (v4 >> 1)).to_u8)
+  elsif rem == 7
+    v0 = b32_val(s.byte_at(full))
+    return Err(ParseError.at(full, "base32_decode_strict: invalid base32 character")) if v0 < 0
+    v1 = b32_val(s.byte_at(full + 1))
+    return Err(ParseError.at(full + 1, "base32_decode_strict: invalid base32 character")) if v1 < 0
+    v2 = b32_val(s.byte_at(full + 2))
+    return Err(ParseError.at(full + 2, "base32_decode_strict: invalid base32 character")) if v2 < 0
+    v3 = b32_val(s.byte_at(full + 3))
+    return Err(ParseError.at(full + 3, "base32_decode_strict: invalid base32 character")) if v3 < 0
+    v4 = b32_val(s.byte_at(full + 4))
+    return Err(ParseError.at(full + 4, "base32_decode_strict: invalid base32 character")) if v4 < 0
+    v5 = b32_val(s.byte_at(full + 5))
+    return Err(ParseError.at(full + 5, "base32_decode_strict: invalid base32 character")) if v5 < 0
+    v6 = b32_val(s.byte_at(full + 6))
+    return Err(ParseError.at(full + 6, "base32_decode_strict: invalid base32 character")) if v6 < 0
+    if (v6 & 7) != 0
+      return Err(ParseError.at(full + 6, "base32_decode_strict: non-canonical trailing bits"))
+    end
+    out.push!(((v0 << 3) | (v1 >> 2)).to_u8)
+    out.push!((((v1 & 3) << 6) | (v2 << 1) | (v3 >> 4)).to_u8)
+    out.push!((((v3 & 15) << 4) | (v4 >> 1)).to_u8)
+    out.push!((((v4 & 1) << 7) | (v5 << 2) | (v6 >> 3)).to_u8)
   end
   Ok(out)
 end

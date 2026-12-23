@@ -25,14 +25,86 @@ pub const POLLOUT: Int32 = 2_i32
 pub const POLLERR: Int32 = 4_i32
 pub const POLLHUP: Int32 = 8_i32
 
-# Standard POSIX signal numbers
+# Standard signal numbers (OS-specific via #[cfg])
 pub const SIGHUP: Int32 = 1_i32
 pub const SIGINT: Int32 = 2_i32
 pub const SIGKILL: Int32 = 9_i32
-pub const SIGUSR1: Int32 = 10_i32
-pub const SIGUSR2: Int32 = 12_i32
+pub const SIGSEGV: Int32 = 11_i32
 pub const SIGPIPE: Int32 = 13_i32
+pub const SIGALRM: Int32 = 14_i32
 pub const SIGTERM: Int32 = 15_i32
+
+#[cfg(any(os = "macos", os = "freebsd"))]
+pub const SIGABRT: Int32 = 6_i32
+#[cfg(any(os = "macos", os = "freebsd"))]
+pub const SIGBUS: Int32 = 10_i32
+#[cfg(any(os = "macos", os = "freebsd"))]
+pub const SIGSYS: Int32 = 12_i32
+#[cfg(any(os = "macos", os = "freebsd"))]
+pub const SIGSTOP: Int32 = 17_i32
+#[cfg(any(os = "macos", os = "freebsd"))]
+pub const SIGTSTP: Int32 = 18_i32
+#[cfg(any(os = "macos", os = "freebsd"))]
+pub const SIGCONT: Int32 = 19_i32
+#[cfg(any(os = "macos", os = "freebsd"))]
+pub const SIGCHLD: Int32 = 20_i32
+#[cfg(any(os = "macos", os = "freebsd"))]
+pub const SIGUSR1: Int32 = 30_i32
+#[cfg(any(os = "macos", os = "freebsd"))]
+pub const SIGUSR2: Int32 = 31_i32
+#[cfg(any(os = "macos", os = "freebsd"))]
+const MAX_SIGNAL: Int32 = 32_i32
+
+#[cfg(windows)]
+pub const SIGBUS: Int32 = 7_i32
+#[cfg(windows)]
+pub const SIGCHLD: Int32 = 17_i32
+#[cfg(windows)]
+pub const SIGCONT: Int32 = 18_i32
+#[cfg(windows)]
+pub const SIGSTOP: Int32 = 19_i32
+#[cfg(windows)]
+pub const SIGTSTP: Int32 = 20_i32
+#[cfg(windows)]
+pub const SIGABRT: Int32 = 22_i32
+#[cfg(windows)]
+pub const SIGSYS: Int32 = 29_i32
+#[cfg(windows)]
+pub const SIGUSR1: Int32 = 30_i32
+#[cfg(windows)]
+pub const SIGUSR2: Int32 = 31_i32
+#[cfg(windows)]
+const MAX_SIGNAL: Int32 = 32_i32
+
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+pub const SIGABRT: Int32 = 6_i32
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+pub const SIGBUS: Int32 = 7_i32
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+pub const SIGUSR1: Int32 = 10_i32
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+pub const SIGUSR2: Int32 = 12_i32
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+pub const SIGCHLD: Int32 = 17_i32
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+pub const SIGCONT: Int32 = 18_i32
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+pub const SIGSTOP: Int32 = 19_i32
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+pub const SIGTSTP: Int32 = 20_i32
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+pub const SIGSYS: Int32 = 31_i32
+#[cfg(not(any(os = "macos", os = "freebsd", windows)))]
+const MAX_SIGNAL: Int32 = 64_i32
+
+# Linux eventfd flags (portable Demantoid ABI for dm_sys_eventfd)
+pub const EFD_CLOEXEC: Int32 = 1_i32
+pub const EFD_NONBLOCK: Int32 = 2_i32
+pub const EFD_SEMAPHORE: Int32 = 4_i32
+
+# Linux memfd_create flags (portable Demantoid ABI for dm_sys_memfd_create)
+pub const MFD_CLOEXEC: UInt32 = 1_u32
+pub const MFD_ALLOW_SEALING: UInt32 = 2_u32
 
 extern_spec("dm_rt")
   def sys_rt_errno -> Int32 as "dm_sys_errno"
@@ -46,9 +118,15 @@ extern_spec("dm_rt")
   def sys_rt_munmap(ptr: RawPtr, len: Int64) -> Int32 as "dm_sys_munmap"
   def sys_rt_mprotect(ptr: RawPtr, len: Int64, prot: Int32) -> Int32 as "dm_sys_mprotect"
   def sys_rt_poll_fd(fd: Int32, events: Int32, timeout_ms: Int32) -> Int32 as "dm_sys_poll_fd"
+  def sys_rt_ioctl_ptr(fd: Int32, request: UInt64, arg: RawPtr) -> Int32 as "dm_sys_ioctl_ptr"
+  def sys_rt_ioctl_val(fd: Int32, request: UInt64, arg: UInt64) -> Int32 as "dm_sys_ioctl_val"
+  def sys_rt_eventfd(initval: UInt32, flags: Int32) -> Int32 as "dm_sys_eventfd"
+  def sys_rt_memfd_create(name: CStr, flags: UInt32) -> Int32 as "dm_sys_memfd_create"
+  def sys_rt_madvise_dontneed(ptr: RawPtr, len: Int64) -> Int32 as "dm_sys_madvise_dontneed"
   def sys_rt_sig_install_flag(sig: Int32) -> Int32 as "dm_sig_install_flag"
   def sys_rt_sig_check_flag(sig: Int32) -> Bool as "dm_sig_check_flag"
   def sys_rt_sig_clear_flag(sig: Int32) as "dm_sig_clear_flag"
+  def sys_rt_sig_take_flag(sig: Int32) -> Bool as "dm_sig_take_flag"
   def sys_rt_sig_ignore(sig: Int32) -> Int32 as "dm_sig_ignore"
   def sys_rt_sig_send(pid: Int64, sig: Int32) -> Int32 as "dm_sig_send"
   def sys_rt_pid -> Int64 as "dm_os_pid"
@@ -184,6 +262,87 @@ end
 
 pub def poll_fd(fd: Int32, events: Int32, timeout_ms: Int32) -> Result[Int32, IoError]
   poll_fd_impl(fd, events, timeout_ms)
+end
+
+# Invokes POSIX ioctl(2) with a pointer argument (`arg` may be null for no-arg requests).
+pub def ioctl_ptr(fd: Int32, request: UInt64, arg: RawPtr) -> Result[Int32, IoError]
+  return Err(IoError.invalid("invalid file descriptor")) if fd < 0_i32
+  rc = trusted(reason: "dm_sys_ioctl_ptr invokes non-variadic ioctl(fd, request, ptr) on a validated fd") do
+    dm_rt.sys_rt_ioctl_ptr(fd, request, arg)
+  end
+  if rc < 0_i32
+    Err(IoError.from_errno(rc))
+  else
+    Ok(rc)
+  end
+end
+
+# Invokes POSIX ioctl(2) with an integer/value argument.
+pub def ioctl_val(fd: Int32, request: UInt64, arg: UInt64) -> Result[Int32, IoError]
+  return Err(IoError.invalid("invalid file descriptor")) if fd < 0_i32
+  rc = trusted(reason: "dm_sys_ioctl_val invokes non-variadic ioctl(fd, request, ulong) on a validated fd") do
+    dm_rt.sys_rt_ioctl_val(fd, request, arg)
+  end
+  if rc < 0_i32
+    Err(IoError.from_errno(rc))
+  else
+    Ok(rc)
+  end
+end
+
+# Creates a Linux eventfd(2) wrapped in an RAII `OwnedFd` (defaults to `EFD_CLOEXEC`).
+#[cfg(os = "linux")]
+pub def eventfd(initval: UInt32, flags: Int32 = 1_i32) -> Result[OwnedFd, IoError]
+  fd = trusted(reason: "dm_sys_eventfd creates an eventfd and wraps the returned fd in OwnedFd") do
+    dm_rt.sys_rt_eventfd(initval, flags)
+  end
+  if fd < 0_i32
+    Err(IoError.from_errno(fd))
+  else
+    Ok(OwnedFd.from_raw(fd))
+  end
+end
+
+#[cfg(not(os = "linux"))]
+pub def eventfd(initval: UInt32, flags: Int32 = 1_i32) -> Result[OwnedFd, IoError]
+  _ = initval
+  _ = flags
+  Err(IoError.unsupported("eventfd is only supported on Linux"))
+end
+
+# Creates a Linux anonymous memory-backed file via memfd_create(2) wrapped in an RAII `OwnedFd`.
+#[cfg(os = "linux")]
+pub def memfd_create(name: Str, flags: UInt32 = 1_u32) -> Result[OwnedFd, IoError]
+  fd = trusted(reason: "name.as_cstr guarantees a NUL-terminated buffer for memfd_create(2)") do
+    dm_rt.sys_rt_memfd_create(name.as_cstr, flags)
+  end
+  if fd < 0_i32
+    Err(IoError.from_errno(fd))
+  else
+    Ok(OwnedFd.from_raw(fd))
+  end
+end
+
+#[cfg(not(os = "linux"))]
+pub def memfd_create(name: Str, flags: UInt32 = 1_u32) -> Result[OwnedFd, IoError]
+  _ = name
+  _ = flags
+  Err(IoError.unsupported("memfd_create is only supported on Linux"))
+end
+
+# Advises the kernel via madvise(2) `MADV_DONTNEED` to discard pages in `[ptr, ptr + len)`.
+pub def madvise_dontneed(ptr: RawPtr, len: Int64) -> Result[Unit, IoError]
+  if Ffi.null?(ptr) || len <= 0
+    return Err(IoError.invalid("invalid madvise pointer or length"))
+  end
+  rc = trusted(reason: "dm_sys_madvise_dontneed invokes madvise(ptr, len, MADV_DONTNEED) on a non-null span") do
+    dm_rt.sys_rt_madvise_dontneed(ptr, len)
+  end
+  if rc < 0_i32
+    Err(IoError.from_errno(rc))
+  else
+    Ok(Unit)
+  end
 end
 
 # ============================================================
@@ -505,6 +664,13 @@ impl Mmap
     end
   end
 
+  pub def advise_dontneed! -> Result[Unit, IoError]
+    if !valid?
+      return Err(IoError.invalid("invalid mmap handle"))
+    end
+    madvise_dontneed(@ptr, @len)
+  end
+
   pub def fill!(byte: UInt8) -> Result[Unit, IoError]
     if !valid? || !writable?
       return Err(IoError.new_kind(IoErrorKind::PermissionDenied, "mmap region is not writable"))
@@ -590,28 +756,46 @@ end
 # ============================================================
 
 pub def valid_signal?(sig: Int32) -> Bool
-  sig >= 1_i32 && sig < 64_i32
+  sig >= 1_i32 && sig < MAX_SIGNAL
 end
 
 pub def catchable_signal?(sig: Int32) -> Bool
-  sig >= 1_i32 && sig < 64_i32 && sig != 9_i32 && sig != 19_i32
+  valid_signal?(sig) && sig != SIGKILL && sig != SIGSTOP
 end
 
 pub def signal_name(sig: Int32) -> Str
-  if sig == 1_i32
+  if sig == SIGHUP
     "SIGHUP"
-  elsif sig == 2_i32
+  elsif sig == SIGINT
     "SIGINT"
-  elsif sig == 9_i32
+  elsif sig == SIGABRT
+    "SIGABRT"
+  elsif sig == SIGBUS
+    "SIGBUS"
+  elsif sig == SIGKILL
     "SIGKILL"
-  elsif sig == 10_i32
+  elsif sig == SIGSEGV
+    "SIGSEGV"
+  elsif sig == SIGUSR1
     "SIGUSR1"
-  elsif sig == 12_i32
+  elsif sig == SIGUSR2
     "SIGUSR2"
-  elsif sig == 13_i32
+  elsif sig == SIGPIPE
     "SIGPIPE"
-  elsif sig == 15_i32
+  elsif sig == SIGALRM
+    "SIGALRM"
+  elsif sig == SIGTERM
     "SIGTERM"
+  elsif sig == SIGCHLD
+    "SIGCHLD"
+  elsif sig == SIGCONT
+    "SIGCONT"
+  elsif sig == SIGSTOP
+    "SIGSTOP"
+  elsif sig == SIGTSTP
+    "SIGTSTP"
+  elsif sig == SIGSYS
+    "SIGSYS"
   else
     "UNKNOWN"
   end
@@ -646,13 +830,11 @@ pub def clear_flag!(sig: Int32)
   end
 end
 
-# Checks if the signal flag was raised and atomically clears it if set.
+# Atomically checks and clears the signal flag without a TOCTOU window.
 pub def take_flag!(sig: Int32) -> Bool
-  if check_flag?(sig)
-    clear_flag!(sig)
-    true
-  else
-    false
+  return false if !valid_signal?(sig)
+  trusted(reason: "dm_sig_take_flag performs an atomic swap(false) on the signal flag table") do
+    dm_rt.sys_rt_sig_take_flag(sig)
   end
 end
 

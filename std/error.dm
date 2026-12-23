@@ -64,7 +64,13 @@ impl IoError
   end
 
   pub def from_errno(err: Int32) -> IoError
-    pos = if err < 0_i32 then 0_i32 - err else err end
+    pos = if err == -2147483648_i32
+      2147483647_i32
+    elsif err < 0_i32
+      0_i32 - err
+    else
+      err
+    end
     ktag = trusted(reason: "dm_os_errno_to_kind maps OS errno via C <errno.h> macros") do
       dm_rt.rt_errno_to_kind(pos)
     end
@@ -221,10 +227,90 @@ impl ParseError
 end
 
 # ============================================================
-# 3. Domain-Specific Errors (Crypto, TLS, Database)
+# 3. Domain-Specific Errors (Net, Crypto, TLS, Database)
 # ============================================================
 
+pub enum NetErrorKind = Other | ConnectionRefused | ConnectionReset | TimedOut | AddrInUse | AddrNotAvailable | DnsResolution | BrokenPipe | InvalidAddress | WouldBlock
+
+pub struct NetError
+  kind: NetErrorKind
+  os_code: Int32
+  detail: String
+end
+
+impl Error for NetError
+  pub def message -> Str
+    @detail.as_str
+  end
+
+  pub def code -> Int64
+    @os_code.to_i64
+  end
+end
+
+impl Printable for NetError
+  pub def to_s -> String
+    if @os_code != 0_i32
+      "NetError(#{@os_code}): #{@detail}"
+    else
+      "NetError: #{@detail}"
+    end
+  end
+end
+
+impl NetError
+  pub def of(detail: Str) -> NetError
+    NetError.new(kind: NetErrorKind::Other, os_code: 0_i32, detail: detail.to_string)
+  end
+
+  pub def new_kind(kind: NetErrorKind, detail: Str) -> NetError
+    NetError.new(kind: kind, os_code: 0_i32, detail: detail.to_string)
+  end
+
+  pub def with_code(kind: NetErrorKind, code: Int32, detail: Str) -> NetError
+    NetError.new(kind: kind, os_code: code, detail: detail.to_string)
+  end
+
+  pub def from_io(err: IoError) -> NetError
+    nk = match err.kind
+      when IoErrorKind::ConnectionRefused then NetErrorKind::ConnectionRefused
+      when IoErrorKind::ConnectionReset then NetErrorKind::ConnectionReset
+      when IoErrorKind::TimedOut then NetErrorKind::TimedOut
+      when IoErrorKind::AddrInUse then NetErrorKind::AddrInUse
+      when IoErrorKind::BrokenPipe then NetErrorKind::BrokenPipe
+      when IoErrorKind::WouldBlock then NetErrorKind::WouldBlock
+      when IoErrorKind::InvalidInput then NetErrorKind::InvalidAddress
+      when _ then NetErrorKind::Other
+    end
+    NetError.new(kind: nk, os_code: err.os_code, detail: err.detail.to_string)
+  end
+
+  pub def timed_out? -> Bool
+    match @kind
+      when NetErrorKind::TimedOut then true
+      when _ then false
+    end
+  end
+
+  pub def refused? -> Bool
+    match @kind
+      when NetErrorKind::ConnectionRefused then true
+      when _ then false
+    end
+  end
+
+  pub def dns_failed? -> Bool
+    match @kind
+      when NetErrorKind::DnsResolution then true
+      when _ then false
+    end
+  end
+end
+
+pub enum CryptoErrorKind = Other | InvalidKey | InvalidNonce | InvalidTag | AuthFailed | InvalidLength | InvalidInput | WeakKey | EntropyUnavailable
+
 pub struct CryptoError
+  kind: CryptoErrorKind
   detail: String
 end
 
@@ -234,7 +320,17 @@ impl Error for CryptoError
   end
 
   pub def code -> Int64
-    -1
+    match @kind
+      when CryptoErrorKind::InvalidKey then 1
+      when CryptoErrorKind::InvalidNonce then 2
+      when CryptoErrorKind::InvalidTag then 3
+      when CryptoErrorKind::AuthFailed then 4
+      when CryptoErrorKind::InvalidLength then 5
+      when CryptoErrorKind::InvalidInput then 6
+      when CryptoErrorKind::WeakKey then 7
+      when CryptoErrorKind::EntropyUnavailable then 8
+      when _ then -1
+    end
   end
 end
 
@@ -246,7 +342,49 @@ end
 
 impl CryptoError
   pub def of(detail: Str) -> CryptoError
-    CryptoError.new(detail: detail.to_string)
+    CryptoError.new(kind: CryptoErrorKind::Other, detail: detail.to_string)
+  end
+
+  pub def new_kind(kind: CryptoErrorKind, detail: Str) -> CryptoError
+    CryptoError.new(kind: kind, detail: detail.to_string)
+  end
+
+  pub def auth_failed(detail: Str) -> CryptoError
+    CryptoError.new(kind: CryptoErrorKind::AuthFailed, detail: detail.to_string)
+  end
+
+  pub def invalid_input(detail: Str) -> CryptoError
+    CryptoError.new(kind: CryptoErrorKind::InvalidInput, detail: detail.to_string)
+  end
+
+  pub def weak_key(detail: Str) -> CryptoError
+    CryptoError.new(kind: CryptoErrorKind::WeakKey, detail: detail.to_string)
+  end
+
+  pub def entropy_unavailable(detail: Str) -> CryptoError
+    CryptoError.new(kind: CryptoErrorKind::EntropyUnavailable, detail: detail.to_string)
+  end
+
+  pub def auth_failed? -> Bool
+    match @kind
+      when CryptoErrorKind::AuthFailed then true
+      when CryptoErrorKind::InvalidTag then true
+      when _ then false
+    end
+  end
+
+  pub def weak_key? -> Bool
+    match @kind
+      when CryptoErrorKind::WeakKey then true
+      when _ then false
+    end
+  end
+
+  pub def entropy_unavailable? -> Bool
+    match @kind
+      when CryptoErrorKind::EntropyUnavailable then true
+      when _ then false
+    end
   end
 end
 

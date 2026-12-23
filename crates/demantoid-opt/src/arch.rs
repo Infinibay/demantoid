@@ -1,5 +1,7 @@
 use std::fmt;
 
+pub use demantoid_ast::{CfgContext, TargetOs};
+
 use crate::config::OptLevel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -27,6 +29,35 @@ impl fmt::Display for TargetArch {
 }
 
 impl TargetArch {
+    pub fn host() -> Self {
+        if cfg!(target_arch = "x86_64") {
+            Self::X86_64
+        } else if cfg!(target_arch = "aarch64") {
+            Self::Arm64
+        } else if cfg!(target_arch = "x86") {
+            Self::X86
+        } else if cfg!(target_arch = "arm") {
+            Self::Arm32
+        } else if cfg!(target_arch = "riscv64") {
+            Self::Riscv64
+        } else if cfg!(target_arch = "wasm32") {
+            Self::Wasm32
+        } else {
+            Self::X86_64
+        }
+    }
+
+    pub fn as_cfg_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::X86 => "x86",
+            Self::Arm64 => "aarch64",
+            Self::Arm32 => "arm32",
+            Self::Riscv64 => "riscv64",
+            Self::Wasm32 => "wasm32",
+        }
+    }
+
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -261,5 +292,281 @@ impl TargetArch {
         }
 
         out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TargetAbi {
+    #[default]
+    Default,
+    Gnu,
+    Msvc,
+    Musl,
+    Eabihf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TargetSpec {
+    pub arch: TargetArch,
+    pub os: TargetOs,
+    pub abi: TargetAbi,
+}
+
+impl Default for TargetSpec {
+    fn default() -> Self {
+        Self::host()
+    }
+}
+
+impl fmt::Display for TargetSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.triple())
+    }
+}
+
+impl TargetSpec {
+    pub fn host() -> Self {
+        Self {
+            arch: TargetArch::host(),
+            os: TargetOs::host(),
+            abi: TargetAbi::Default,
+        }
+    }
+
+    pub fn new(arch: TargetArch, os: TargetOs) -> Self {
+        Self {
+            arch,
+            os,
+            abi: TargetAbi::Default,
+        }
+    }
+
+    pub fn from_arch(arch: TargetArch) -> Self {
+        let os = if arch == TargetArch::Wasm32 {
+            TargetOs::Unknown
+        } else {
+            TargetOs::host()
+        };
+        Self {
+            arch,
+            os,
+            abi: TargetAbi::Default,
+        }
+    }
+
+    pub fn with_os(mut self, os: TargetOs) -> Self {
+        self.os = os;
+        if os == TargetOs::Wasi {
+            self.arch = TargetArch::Wasm32;
+            self.abi = TargetAbi::Default;
+        }
+        self
+    }
+
+    /// Parses bare architecture aliases (`x86_64`, `arm64`, `wasm32`, ...),
+    /// bare OS aliases (`linux`, `macos`, `windows`, `freebsd`, `wasi`),
+    /// `arch-os` shorthands (`x86_64-windows`, `arm64-macos`, `wasm32-wasi`),
+    /// and full LLVM target triples (`x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc`,
+    /// `aarch64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+    /// `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `wasm32-unknown-wasi`, etc.).
+    pub fn parse(s: &str) -> Option<Self> {
+        let norm = s.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+
+        // 1. Existing bare arch names (100% backward compatible)
+        if let Some(arch) = TargetArch::from_str(&norm) {
+            return Some(Self::from_arch(arch));
+        }
+
+        // 2. Friendly OS-only aliases
+        match norm.as_str() {
+            "windows" | "win64" => {
+                return Some(Self {
+                    arch: TargetArch::X86_64,
+                    os: TargetOs::Windows,
+                    abi: TargetAbi::Msvc,
+                });
+            }
+            "win32" => {
+                return Some(Self {
+                    arch: TargetArch::X86,
+                    os: TargetOs::Windows,
+                    abi: TargetAbi::Msvc,
+                });
+            }
+            "macos" | "darwin" | "osx" => {
+                return Some(Self {
+                    arch: TargetArch::Arm64,
+                    os: TargetOs::Macos,
+                    abi: TargetAbi::Default,
+                });
+            }
+            "linux" => {
+                let arch = if matches!(TargetArch::host(), TargetArch::Arm64) {
+                    TargetArch::Arm64
+                } else {
+                    TargetArch::X86_64
+                };
+                return Some(Self {
+                    arch,
+                    os: TargetOs::Linux,
+                    abi: TargetAbi::Default,
+                });
+            }
+            "freebsd" => {
+                return Some(Self {
+                    arch: TargetArch::X86_64,
+                    os: TargetOs::Freebsd,
+                    abi: TargetAbi::Default,
+                });
+            }
+            "wasi" => {
+                return Some(Self {
+                    arch: TargetArch::Wasm32,
+                    os: TargetOs::Wasi,
+                    abi: TargetAbi::Default,
+                });
+            }
+            _ => {}
+        }
+
+        // 3. Full triples or `arch-os[-abi]` forms
+        let (arch, rest): (TargetArch, Vec<&str>) = if let Some(after) = norm.strip_prefix("x86-64-")
+        {
+            (TargetArch::X86_64, after.split('-').collect())
+        } else {
+            let mut parts = norm.split('-');
+            let first = parts.next()?;
+            let arch = TargetArch::from_str(first)?;
+            (arch, parts.collect())
+        };
+
+        if rest.is_empty() {
+            return Some(Self::from_arch(arch));
+        }
+
+        let mut os: Option<TargetOs> = None;
+        let mut abi = TargetAbi::Default;
+        let mut saw_unknown_os = false;
+
+        for part in &rest {
+            match *part {
+                "linux" => os = Some(TargetOs::Linux),
+                "windows" | "win32" | "win64" => os = Some(TargetOs::Windows),
+                p if p == "macos"
+                    || p == "darwin"
+                    || p == "osx"
+                    || p.starts_with("darwin")
+                    || p.starts_with("macosx") =>
+                {
+                    os = Some(TargetOs::Macos);
+                }
+                "wasi" | "wasip1" | "wasip2" => os = Some(TargetOs::Wasi),
+                p if p == "freebsd" || p.starts_with("freebsd") => os = Some(TargetOs::Freebsd),
+                "gnu" | "mingw" | "mingw32" => abi = TargetAbi::Gnu,
+                p if p == "msvc" || p.starts_with("msvc") => abi = TargetAbi::Msvc,
+                "musl" => abi = TargetAbi::Musl,
+                "gnueabihf" | "eabihf" => abi = TargetAbi::Eabihf,
+                "unknown" | "none" => saw_unknown_os = true,
+                "pc" | "apple" | "w64" => {}
+                _ => return None,
+            }
+        }
+
+        let resolved_os = match os {
+            Some(o) => o,
+            None if saw_unknown_os => TargetOs::Unknown,
+            None => return None,
+        };
+
+        Some(Self {
+            arch,
+            os: resolved_os,
+            abi,
+        })
+    }
+
+    pub fn triple(self) -> &'static str {
+        match (self.arch, self.os, self.abi) {
+            (TargetArch::X86_64, TargetOs::Linux, TargetAbi::Default) => "x86_64-pc-linux-gnu",
+            (TargetArch::X86_64, TargetOs::Linux, TargetAbi::Gnu) => "x86_64-unknown-linux-gnu",
+            (TargetArch::X86_64, TargetOs::Linux, TargetAbi::Musl) => "x86_64-unknown-linux-musl",
+            (TargetArch::X86_64, TargetOs::Windows, TargetAbi::Gnu) => "x86_64-pc-windows-gnu",
+            (TargetArch::X86_64, TargetOs::Windows, _) => "x86_64-pc-windows-msvc",
+            (TargetArch::X86_64, TargetOs::Macos, _) => "x86_64-apple-darwin",
+            (TargetArch::X86_64, TargetOs::Freebsd, _) => "x86_64-unknown-freebsd",
+            (TargetArch::X86, TargetOs::Linux, _) => "i686-unknown-linux-gnu",
+            (TargetArch::X86, TargetOs::Windows, TargetAbi::Gnu) => "i686-pc-windows-gnu",
+            (TargetArch::X86, TargetOs::Windows, _) => "i686-pc-windows-msvc",
+            (TargetArch::X86, TargetOs::Freebsd, _) => "i686-unknown-freebsd",
+            (TargetArch::Arm64, TargetOs::Linux, TargetAbi::Musl) => "aarch64-unknown-linux-musl",
+            (TargetArch::Arm64, TargetOs::Linux, _) => "aarch64-unknown-linux-gnu",
+            (TargetArch::Arm64, TargetOs::Macos, _) => "aarch64-apple-darwin",
+            (TargetArch::Arm64, TargetOs::Windows, TargetAbi::Gnu) => "aarch64-pc-windows-gnu",
+            (TargetArch::Arm64, TargetOs::Windows, _) => "aarch64-pc-windows-msvc",
+            (TargetArch::Arm64, TargetOs::Freebsd, _) => "aarch64-unknown-freebsd",
+            (TargetArch::Arm32, TargetOs::Linux, _) => "armv7-unknown-linux-gnueabihf",
+            (TargetArch::Riscv64, TargetOs::Linux, _) => "riscv64-unknown-linux-gnu",
+            (TargetArch::Riscv64, TargetOs::Freebsd, _) => "riscv64-unknown-freebsd",
+            (TargetArch::Wasm32, TargetOs::Wasi, _) => "wasm32-unknown-wasi",
+            (TargetArch::Wasm32, _, _) => "wasm32-unknown-unknown",
+            _ => self.arch.triple(),
+        }
+    }
+
+    pub fn datalayout(self) -> &'static str {
+        match (self.arch, self.os) {
+            (TargetArch::X86_64, TargetOs::Windows) => {
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            }
+            (TargetArch::X86_64, TargetOs::Macos) => {
+                "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            }
+            (TargetArch::Arm64, TargetOs::Windows) => {
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32"
+            }
+            (TargetArch::Arm64, TargetOs::Macos) => {
+                "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
+            }
+            _ => self.arch.datalayout(),
+        }
+    }
+
+    pub fn family(self) -> &'static str {
+        if self.is_wasm() {
+            "wasm"
+        } else {
+            self.os.family()
+        }
+    }
+
+    pub fn is_wasm(self) -> bool {
+        self.arch == TargetArch::Wasm32 || self.os == TargetOs::Wasi
+    }
+
+    pub fn supports_native_host_link(self) -> bool {
+        self.arch == TargetArch::host() && self.os == TargetOs::host()
+    }
+
+    pub fn supports_pthreads(self) -> bool {
+        self.os.is_unix() && !self.is_wasm()
+    }
+
+    pub fn supports_threads(self) -> bool {
+        !self.is_wasm()
+    }
+
+    pub fn needs_lpthread(self) -> bool {
+        self.os.is_unix() && !self.is_wasm()
+    }
+
+    pub fn needs_libm(self) -> bool {
+        self.os.is_unix() && !self.is_wasm()
+    }
+
+    pub fn cfg_context(self, no_alloc: bool) -> CfgContext {
+        CfgContext::new(self.os, self.arch.as_cfg_str(), no_alloc)
     }
 }

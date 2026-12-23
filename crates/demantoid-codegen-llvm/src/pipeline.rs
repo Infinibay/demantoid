@@ -11,14 +11,134 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 use demantoid_ast::{Diagnostic, Span};
-use demantoid_opt::{LtoMode, OptConfig, OptLevel, OptStats, TargetArch};
+use demantoid_opt::{LtoMode, OptConfig, OptLevel, OptStats, TargetArch, TargetOs};
 
 static PIPELINE_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 static HAS_LLD: OnceLock<bool> = OnceLock::new();
+static RT_BUILD_MU: Mutex<()> = Mutex::new(());
+
+fn rt_lib_filename() -> &'static str {
+    if cfg!(all(windows, target_env = "msvc")) {
+        "demantoid_rt.lib"
+    } else {
+        "libdemantoid_rt.a"
+    }
+}
+
+fn find_workspace_root(hint: Option<&Path>) -> Option<PathBuf> {
+    let is_root = |p: &Path| p.join("crates").join("demantoid-rt").join("Cargo.toml").is_file();
+    if let Some(h) = hint {
+        let mut cur = h;
+        loop {
+            if is_root(cur) {
+                return Some(cur.to_path_buf());
+            }
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = cwd.as_path();
+        loop {
+            if is_root(cur) {
+                return Some(cur.to_path_buf());
+            }
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(dir) = cur {
+            if is_root(dir) {
+                return Some(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+/// Locates (or lazily builds) the pure-Rust `demantoid-rt` staticlib (`libdemantoid_rt.a`).
+pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("DM_RT_LIB") {
+        let p = PathBuf::from(override_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let lib_name = rt_lib_filename();
+
+    if let Some(root) = find_workspace_root(workspace_hint) {
+        let candidates = [
+            root.join("target").join("release").join(lib_name),
+            root.join("target").join("debug").join(lib_name),
+            root.join("target")
+                .join("dm-rt-cache")
+                .join("release")
+                .join(lib_name),
+        ];
+        // Pick the most recently modified prebuilt staticlib (preferring release on ties).
+        let mut best: Option<(SystemTime, PathBuf)> = None;
+        for cand in candidates {
+            if cand.is_file() {
+                let mtime = std::fs::metadata(&cand)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let replace = match &best {
+                    None => true,
+                    Some((best_t, _)) => mtime > *best_t,
+                };
+                if replace {
+                    best = Some((mtime, cand));
+                }
+            }
+        }
+        if let Some((_, path)) = best {
+            return Some(path);
+        }
+
+        // Auto-build into an isolated cache dir so it never deadlocks with an outer `cargo` lock.
+        let _guard = RT_BUILD_MU.lock().unwrap_or_else(|e| e.into_inner());
+        let cache_dir = root.join("target").join("dm-rt-cache");
+        let built = cache_dir.join("release").join(lib_name);
+        if built.is_file() {
+            return Some(built);
+        }
+        let status = Command::new("cargo")
+            .arg("build")
+            .arg("-p")
+            .arg("demantoid-rt")
+            .arg("--release")
+            .arg("--target-dir")
+            .arg(&cache_dir)
+            .current_dir(&root)
+            .status();
+        if status.is_ok_and(|s| s.success()) && built.is_file() {
+            return Some(built);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join(lib_name);
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
+    }
+
+    None
+}
 
 /// Link-time inputs: Demantoid C runtime, additional C/object inputs, and libraries.
 #[derive(Debug, Clone)]
@@ -116,19 +236,6 @@ fn has_lld() -> bool {
     })
 }
 
-fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
-
-fn fnv1a_64_init() -> u64 {
-    0xcbf2_9ce4_8422_2325
-}
-
 fn is_generic_cpu(cpu: &str) -> bool {
     cpu.is_empty() || cpu.eq_ignore_ascii_case("generic")
 }
@@ -187,7 +294,7 @@ pub fn llc_args(opt_cfg: &OptConfig, cpu: &str, mattr_arg: Option<&str>) -> Vec<
     let use_fast_math = opt_cfg.fast_math || opt_cfg.level.is_fast_math();
     let mut args = Vec::with_capacity(8);
 
-    args.push(format!("-mtriple={}", opt_cfg.target.triple()));
+    args.push(format!("-mtriple={}", opt_cfg.target_spec().triple()));
 
     if !is_generic_cpu(cpu) {
         args.push(format!("-mcpu={cpu}"));
@@ -311,65 +418,6 @@ fn compile_c_to_bc(
     Ok(())
 }
 
-fn runtime_cache_hash(
-    runtime_bytes: &[u8],
-    opt_cfg: &OptConfig,
-    cpu: &str,
-    features: &[String],
-    use_fast_math: bool,
-) -> u64 {
-    let mut h = fnv1a_64_init();
-    h = fnv1a_64_update(h, b"dm-rt-bc-v1\0");
-    h = fnv1a_64_update(h, runtime_bytes);
-    h = fnv1a_64_update(h, b"\0");
-    h = fnv1a_64_update(h, opt_cfg.target.triple().as_bytes());
-    h = fnv1a_64_update(h, b"\0");
-    h = fnv1a_64_update(h, cpu.as_bytes());
-    h = fnv1a_64_update(h, b"\0");
-    for feat in features {
-        h = fnv1a_64_update(h, feat.as_bytes());
-        h = fnv1a_64_update(h, b",");
-    }
-    h = fnv1a_64_update(h, b"\0");
-    h = fnv1a_64_update(h, opt_cfg.level.as_flag().as_bytes());
-    h = fnv1a_64_update(h, &[u8::from(use_fast_math)]);
-    h
-}
-
-fn get_or_build_runtime_bc(
-    runtime_c_path: &Path,
-    opt_cfg: &OptConfig,
-    cpu: &str,
-    features: &[String],
-    use_fast_math: bool,
-    temps: &mut TempFileGuard,
-) -> Result<PathBuf, Vec<Diagnostic>> {
-    let runtime_bytes = std::fs::read(runtime_c_path).map_err(|e| {
-        diag(format!(
-            "failed to read runtime C source `{}`: {e}",
-            runtime_c_path.display()
-        ))
-    })?;
-
-    let hash = runtime_cache_hash(&runtime_bytes, opt_cfg, cpu, features, use_fast_math);
-    let cache_path = std::env::temp_dir().join(format!("dm_rt_cache_{hash:016x}.bc"));
-
-    if cache_path.is_file() {
-        return Ok(cache_path);
-    }
-
-    let tmp_bc = temps.make_temp("dm_rt_tmp", "bc");
-    compile_c_to_bc(runtime_c_path, &tmp_bc, opt_cfg, cpu, features, use_fast_math)?;
-
-    // Atomically publish into the shared temp cache so concurrent builds never observe
-    // a partially written bitcode file.
-    match std::fs::rename(&tmp_bc, &cache_path) {
-        Ok(()) => Ok(cache_path),
-        Err(_) if cache_path.is_file() => Ok(cache_path),
-        Err(_) => Ok(tmp_bc),
-    }
-}
-
 fn compile_c_sources_to_bc_parallel(
     c_sources: &[PathBuf],
     opt_cfg: &OptConfig,
@@ -487,58 +535,44 @@ pub fn run_llvm_pipeline(
     let use_fast_math = opt_cfg.fast_math || opt_cfg.level.is_fast_math();
 
     // -------------------------------------------------------------------------
-    // Stage 3: Runtime (and Full-LTO C Source) Bitcode LTO Linking
+    // Stage 3: Full-LTO User C Source Bitcode Linking (Rust runtime is linked as staticlib)
     // -------------------------------------------------------------------------
-    let mut runtime_linked_in_ir = false;
     let mut c_sources_linked_in_ir = vec![false; link_cfg.c_sources.len()];
     let mut opt_input_path = raw_ll_path.clone();
 
-    let should_link_runtime_bc = opt_cfg.target.supports_native_host_link()
-        && opt_cfg.lto != LtoMode::None
+    let should_link_user_c_bc = opt_cfg.target_spec().supports_native_host_link()
+        && opt_cfg.lto == LtoMode::Full
         && opt_cfg.level != OptLevel::O0
-        && link_cfg.runtime_c_path.is_file();
+        && !link_cfg.c_sources.is_empty();
 
-    if should_link_runtime_bc {
-        let rt_bc = get_or_build_runtime_bc(
-            &link_cfg.runtime_c_path,
+    if should_link_user_c_bc {
+        let (extra_bc_paths, flags) = compile_c_sources_to_bc_parallel(
+            &link_cfg.c_sources,
             opt_cfg,
             &cpu,
             &features,
             use_fast_math,
             &mut temps,
         )?;
+        c_sources_linked_in_ir = flags;
 
-        let extra_bc_paths = if opt_cfg.lto == LtoMode::Full && !link_cfg.c_sources.is_empty() {
-            let (bcs, flags) = compile_c_sources_to_bc_parallel(
-                &link_cfg.c_sources,
-                opt_cfg,
-                &cpu,
-                &features,
-                use_fast_math,
-                &mut temps,
+        if !extra_bc_paths.is_empty() {
+            let merged_bc = temps.make_temp("dm_merged", "bc");
+            let mut link_cmd = Command::new("llvm-link");
+            link_cmd.arg(&raw_ll_path);
+            for extra_bc in &extra_bc_paths {
+                link_cmd.arg(extra_bc);
+            }
+            link_cmd.arg("-o").arg(&merged_bc);
+
+            run_tool(
+                "llvm-link",
+                &mut link_cmd,
+                "merge Demantoid IR with user C bitcode",
             )?;
-            c_sources_linked_in_ir = flags;
-            bcs
-        } else {
-            Vec::new()
-        };
 
-        let merged_bc = temps.make_temp("dm_merged", "bc");
-        let mut link_cmd = Command::new("llvm-link");
-        link_cmd.arg(&raw_ll_path).arg(&rt_bc);
-        for extra_bc in &extra_bc_paths {
-            link_cmd.arg(extra_bc);
+            opt_input_path = merged_bc;
         }
-        link_cmd.arg("-o").arg(&merged_bc);
-
-        run_tool(
-            "llvm-link",
-            &mut link_cmd,
-            "merge Demantoid IR with runtime bitcode",
-        )?;
-
-        opt_input_path = merged_bc;
-        runtime_linked_in_ir = true;
     }
 
     // -------------------------------------------------------------------------
@@ -546,7 +580,11 @@ pub fn run_llvm_pipeline(
     // -------------------------------------------------------------------------
     let has_main = ir_defines_main(raw_ir);
     let has_unlinked_c_sources = c_sources_linked_in_ir.iter().any(|&linked| !linked);
-    let can_internalize = runtime_linked_in_ir && has_main && !has_unlinked_c_sources;
+    let can_internalize = opt_cfg.target_spec().supports_native_host_link()
+        && opt_cfg.lto != LtoMode::None
+        && opt_cfg.level != OptLevel::O0
+        && has_main
+        && !has_unlinked_c_sources;
 
     let codegen_input_path: PathBuf = if let Some(pass_pipeline) =
         build_opt_pipeline(opt_cfg.level, can_internalize)
@@ -559,7 +597,7 @@ pub fn run_llvm_pipeline(
         if can_internalize && pass_pipeline.starts_with("internalize") {
             opt_cmd.arg("-internalize-public-api-list=main");
         }
-        opt_cmd.arg(format!("-mtriple={}", opt_cfg.target.triple()));
+        opt_cmd.arg(format!("-mtriple={}", opt_cfg.target_spec().triple()));
         if !is_generic_cpu(&cpu) {
             opt_cmd.arg(format!("-mcpu={cpu}"));
         }
@@ -573,7 +611,7 @@ pub fn run_llvm_pipeline(
             &mut opt_cmd,
             &format!(
                 "LLVM middle-end optimization ({}, {})",
-                opt_cfg.target.triple(),
+                opt_cfg.target_spec().triple(),
                 opt_cfg.level.as_flag()
             ),
         )?;
@@ -634,6 +672,8 @@ pub fn run_llvm_pipeline(
     // -------------------------------------------------------------------------
     let backend_args = llc_args(opt_cfg, &cpu, mattr_arg.as_deref());
 
+    let spec = opt_cfg.target_spec();
+
     if let Some(asm_path) = emit.emit_asm {
         let mut llc_cmd = Command::new("llc");
         llc_cmd
@@ -646,12 +686,12 @@ pub fn run_llvm_pipeline(
         run_tool(
             "llc",
             &mut llc_cmd,
-            &format!("emit assembly for {}", opt_cfg.target.triple()),
+            &format!("emit assembly for {}", spec.triple()),
         )?;
         return Ok(());
     }
 
-    if opt_cfg.target.supports_native_host_link() {
+    if spec.supports_native_host_link() {
         let obj_path = temps.make_temp("dm_obj", "o");
         let mut llc_cmd = Command::new("llc");
         llc_cmd
@@ -664,7 +704,7 @@ pub fn run_llvm_pipeline(
         run_tool(
             "llc",
             &mut llc_cmd,
-            &format!("emit native object for {}", opt_cfg.target.triple()),
+            &format!("emit native object for {}", spec.triple()),
         )?;
 
         let mut link_cmd = Command::new("clang");
@@ -681,15 +721,11 @@ pub fn run_llvm_pipeline(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("c"))
         });
 
-        if !runtime_linked_in_ir || has_unlinked_c_file {
+        if has_unlinked_c_file {
             link_cmd
                 .arg(clang_opt_flag(opt_cfg.level))
                 .arg("-fno-math-errno");
             append_clang_target_args(&mut link_cmd, opt_cfg.target, &cpu, &features, use_fast_math);
-        }
-
-        if !runtime_linked_in_ir {
-            link_cmd.arg(&link_cfg.runtime_c_path);
         }
 
         for (idx, c_src) in link_cfg.c_sources.iter().enumerate() {
@@ -697,6 +733,9 @@ pub fn run_llvm_pipeline(
                 link_cmd.arg(c_src);
             }
         }
+
+        // Link pure-Rust demantoid-rt staticlib (`libdemantoid_rt.a`).
+        link_cmd.arg(&link_cfg.runtime_c_path);
 
         for dir in &link_cfg.link_dirs {
             link_cmd.arg(format!("-L{dir}"));
@@ -710,15 +749,24 @@ pub fn run_llvm_pipeline(
             }
         }
 
-        link_cmd.arg("-lm");
-        if opt_cfg.target.supports_pthreads() {
-            link_cmd.arg("-lpthread");
+        if spec.os == TargetOs::Windows {
+            link_cmd.args(["-lws2_32", "-lbcrypt", "-luserenv", "-lntdll"]);
+        } else {
+            if spec.needs_libm() {
+                link_cmd.arg("-lm");
+            }
+            if spec.needs_lpthread() {
+                link_cmd.arg("-lpthread");
+            }
+            if spec.os == TargetOs::Linux {
+                link_cmd.arg("-ldl");
+            }
         }
         link_cmd.arg("-o").arg(emit.output_path);
 
         run_tool("clang", &mut link_cmd, "native link")?;
     } else {
-        // Cross-target object emission (x86 / ARM64 / ARM32 / RISC-V 64 / Wasm32)
+        // Cross-target object emission (x86 / ARM64 / ARM32 / RISC-V 64 / Wasm32 / Windows / macOS / FreeBSD / WASI)
         let mut llc_cmd = Command::new("llc");
         llc_cmd
             .args(&backend_args)
@@ -730,7 +778,7 @@ pub fn run_llvm_pipeline(
         run_tool(
             "llc",
             &mut llc_cmd,
-            &format!("emit cross-target object for {}", opt_cfg.target.triple()),
+            &format!("emit cross-target object for {}", spec.triple()),
         )?;
     }
 
@@ -743,7 +791,9 @@ mod tests {
     use super::*;
 
     fn runtime_c_path() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/demantoid_rt.c")
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        resolve_rust_runtime_lib(Some(&root))
+            .expect("demantoid-rt staticlib must be resolvable or buildable")
     }
 
     fn empty_link_cfg() -> LinkConfig {

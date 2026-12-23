@@ -1,3 +1,9 @@
+pub mod cfg;
+pub use cfg::{
+    attrs_active, filter_cfg, filter_cfg_owned, host_arch_str, normalize_arch, CfgContext,
+    CfgPredicate, TargetOs,
+};
+
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -89,22 +95,38 @@ pub struct Program {
 
 #[derive(Debug, Clone)]
 pub enum Directive {
-    NoAlloc(Span),
+    NoAlloc {
+        attrs: Vec<Attribute>,
+        span: Span,
+    },
     Using {
+        attrs: Vec<Attribute>,
         path: Vec<String>,
         span: Span,
     },
     Import {
+        attrs: Vec<Attribute>,
         path: Vec<String>,
         alias: Option<String>,
         span: Span,
     },
 }
 
+impl Directive {
+    pub fn attrs(&self) -> &[Attribute] {
+        match self {
+            Directive::NoAlloc { attrs, .. }
+            | Directive::Using { attrs, .. }
+            | Directive::Import { attrs, .. } => attrs,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Attribute {
     pub name: String,
     pub args: Vec<String>,
+    pub cfg: Option<CfgPredicate>,
     pub span: Span,
 }
 
@@ -165,6 +187,7 @@ pub struct StructDecl {
 
 #[derive(Debug, Clone)]
 pub struct FieldDecl {
+    pub attrs: Vec<Attribute>,
     pub name: String,
     pub ty: TypeExpr,
     pub span: Span,
@@ -180,6 +203,7 @@ pub struct EnumDecl {
 
 #[derive(Debug, Clone)]
 pub struct EnumVariant {
+    pub attrs: Vec<Attribute>,
     pub name: String,
     pub fields: Vec<TypeExpr>,
     pub span: Span,
@@ -212,6 +236,7 @@ pub enum ImplVia {
 
 #[derive(Debug, Clone)]
 pub struct DelegateDecl {
+    pub attrs: Vec<Attribute>,
     pub methods: Vec<String>,
     pub target_field: String,
     pub span: Span,
@@ -243,6 +268,7 @@ pub struct FnModifiers {
 
 #[derive(Debug, Clone)]
 pub struct FnDecl {
+    pub attrs: Vec<Attribute>,
     pub modifiers: FnModifiers,
     pub name: String,
     pub generics: Vec<GenericParam>,
@@ -342,6 +368,10 @@ pub enum TypeKind {
     Any(Box<TypeExpr>),
     Mut(Box<TypeExpr>),
     Sum(Vec<TypeExpr>),
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -352,6 +382,7 @@ pub enum TypeArg {
 
 #[derive(Debug, Clone)]
 pub struct Stmt {
+    pub attrs: Vec<Attribute>,
     pub kind: StmtKind,
     pub span: Span,
 }
@@ -486,7 +517,10 @@ pub enum ExprKind {
     },
     Lambda {
         params: Vec<String>,
+        param_types: Vec<Option<TypeExpr>>,
+        ret_ty: Option<TypeExpr>,
         body: Box<Expr>,
+        block_body: Option<Vec<Stmt>>,
     },
     TrustedBlock {
         reason: Option<String>,
@@ -534,6 +568,7 @@ pub enum IfCond {
 
 #[derive(Debug, Clone)]
 pub struct MatchArm {
+    pub attrs: Vec<Attribute>,
     pub pattern: Pattern,
     pub body: Vec<Stmt>,
     pub span: Span,
@@ -623,7 +658,7 @@ impl Program {
             ..Default::default()
         };
         for d in &self.directives {
-            if matches!(d, Directive::NoAlloc(_)) {
+            if matches!(d, Directive::NoAlloc { .. }) {
                 s.no_alloc = true;
             }
         }
@@ -650,7 +685,7 @@ impl Program {
             match &item.kind {
                 ItemKind::Module(m) => {
                     for d in &m.directives {
-                        if matches!(d, Directive::NoAlloc(_)) {
+                        if matches!(d, Directive::NoAlloc { .. }) {
                             s.no_alloc = true;
                         }
                     }
@@ -720,7 +755,10 @@ mod tests {
                 attrs: Vec::new(),
                 kind: ItemKind::Module(ModuleBlock {
                     name: "Kernel".into(),
-                    directives: vec![Directive::NoAlloc(Span::new(0, 8))],
+                    directives: vec![Directive::NoAlloc {
+                        attrs: Vec::new(),
+                        span: Span::new(0, 8),
+                    }],
                     items: Vec::new(),
                 }),
                 span: Span::new(0, 20),

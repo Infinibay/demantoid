@@ -42,6 +42,7 @@ extern_spec("dm_rt")
   def fs_rt_truncate(fd: Int32, size: Int64) -> Int32 as "dm_fs_truncate"
   def fs_rt_flock(fd: Int32, op: Int32) -> Int32 as "dm_fs_flock"
   def fs_rt_stat(path: Str, follow_links: Int32, mut out_i64: Array[Int64]) -> Int32 as "dm_fs_stat"
+  def fs_rt_fstat(fd: Int32, mut out_i64: Array[Int64]) -> Int32 as "dm_fs_fstat"
   def fs_rt_mkdir(path: Str, mode: Int32) -> Int32 as "dm_fs_mkdir"
   def fs_rt_rmdir(path: Str) -> Int32 as "dm_fs_rmdir"
   def fs_rt_remove(path: Str) -> Int32 as "dm_rt_file_remove"
@@ -529,8 +530,27 @@ impl File
   end
 
   pub def metadata -> Result[Metadata, IoError]
-    return Err(IoError.invalid("file has no path")) if @path.empty?
-    stat(@path)
+    return Err(IoError.invalid("file is closed")) if @fd < 0_i32
+    vals = Array[Int64].with_capacity(8_u64)
+    rc = trusted(reason: "dm_fs_fstat queries open fd directly (TOCTOU-free) into owned Array[Int64]") do
+      dm_rt.fs_rt_fstat(@fd, mut vals)
+    end
+    if rc < 0_i32
+      return Err(IoError.from_errno(rc))
+    end
+    if vals.size.to_i64 < 8
+      return Err(IoError.other("incomplete fstat result"))
+    end
+    Ok(Metadata.new(
+      file_type: code_to_filetype(vals[0]),
+      size: vals[1],
+      mode: vals[2],
+      modified_ms: vals[3],
+      accessed_ms: vals[4],
+      uid: vals[5],
+      gid: vals[6],
+      inode: vals[7]
+    ))
   end
 
   pub def write_all!(data: Bytes) -> Result[Unit, IoError]
@@ -540,7 +560,8 @@ impl File
   end
 
   pub def write_str!(s: Str) -> Result[Int64, IoError]
-    write!(s.as_bytes)
+    return Err(IoError.invalid("file is closed")) if @fd < 0_i32
+    write_fd_all(@fd, s.as_bytes)
   end
 
   pub def read_to_end! -> Result[Array[UInt8], IoError]
@@ -629,6 +650,62 @@ end
 
 pub def write_string(p: Str, content: Str) -> Result[Unit, IoError]
   write_bytes(p, content.as_bytes)
+end
+
+# Crash-safe atomic write: creates a unique temporary file in the same directory
+# with `O_CREAT | O_EXCL`, writes all bytes, fsyncs, closes, and atomically renames
+# over `p`. On any failure prior to rename, the temporary file is removed.
+pub def write_atomic(p: Str, data: Bytes) -> Result[Unit, IoError]
+  return Err(IoError.invalid("write_atomic: empty path")) if p.empty?
+  base = path.basename(p)
+  if base.empty? || base == "." || base == ".." || base == "/" || base == "\\"
+    return Err(IoError.invalid("write_atomic: invalid target filename"))
+  end
+  dir = path.dirname(p)
+
+  attempt = 0
+  while attempt < 256
+    tmp_name = ".#{base}.dm_atomic_#{attempt}.tmp"
+    tmp_path = path.join(dir, tmp_name)
+    opened = OpenOptions.new.write(true).create_new(true).mode(420_i32).open(tmp_path)
+    match opened
+      when Ok(f)
+        w_res = f.write_all!(data)
+        if w_res.err?
+          _ = f.close!
+          _ = remove_file(tmp_path)
+          return w_res
+        end
+        s_res = f.sync!
+        if s_res.err?
+          _ = f.close!
+          _ = remove_file(tmp_path)
+          return s_res
+        end
+        c_res = f.close!
+        if c_res.err?
+          _ = remove_file(tmp_path)
+          return c_res
+        end
+        r_res = rename(tmp_path, p)
+        if r_res.err?
+          _ = remove_file(tmp_path)
+          return r_res
+        end
+        return Ok(Unit)
+      when Err(e)
+        if e.already_exists?
+          attempt += 1
+        else
+          return Err(e)
+        end
+    end
+  end
+  Err(IoError.new_kind(IoErrorKind::AlreadyExists, "write_atomic: exhausted temporary file attempts"))
+end
+
+pub def write_str_atomic(p: Str, text: Str) -> Result[Unit, IoError]
+  write_atomic(p, text.as_bytes)
 end
 
 pub def append_string(p: Str, content: Str) -> Result[Unit, IoError]

@@ -1625,10 +1625,11 @@ end
 }
 
 #[test]
-fn regression_c_runtime_direct_unit_checks() {
+fn regression_rust_runtime_c_abi_direct_unit_checks() {
     let root = repo_root();
     let pid = std::process::id();
-    let rt_c = root.join("runtime").join("demantoid_rt.c");
+    let rt_lib = demantoid_codegen_llvm::resolve_rust_runtime_lib(Some(&root))
+        .expect("locate or build demantoid-rt staticlib");
     let harness_c = std::env::temp_dir().join(format!("dm_rt_unit_{pid}.c"));
     let harness_bin = std::env::temp_dir().join(format!("dm_rt_unit_{pid}"));
 
@@ -1749,8 +1750,9 @@ int main(void) {
             "-Wextra",
             "-Werror",
             harness_c.to_str().unwrap(),
-            rt_c.to_str().unwrap(),
+            rt_lib.to_str().unwrap(),
             "-lpthread",
+            "-ldl",
             "-lm",
             "-o",
             harness_bin.to_str().unwrap(),
@@ -2125,4 +2127,935 @@ end
     let _ = std::fs::remove_file(&bin_rt);
     let _ = std::fs::remove_file(&ll_o3);
     let _ = std::fs::remove_file(&ll_rt);
+}
+
+#[test]
+fn e2e_mod_consts_and_std_os_ffi_sys_primitives() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+    let src_file = std::env::temp_dir().join(format!("dm_std_ffi_sys_e2e_{pid}.dm"));
+    let bin_file = std::env::temp_dir().join(format!("dm_std_ffi_sys_e2e_{pid}.bin"));
+
+    let prog = r#"
+module StdFfiSysE2e
+
+import std.os.ffi
+import std.os.sys
+
+def classify_poll(ev: Int32) -> Int64
+  match ev
+  when sys.POLLIN
+    1
+  when sys.POLLOUT, sys.POLLERR
+    2
+  when sys.POLLHUP
+    3
+  when _
+    0
+  end
+end
+
+def main
+  # 1. Module-qualified std.os.sys constants evaluate to exact values
+  assert sys.POLLIN == 1_i32
+  assert sys.POLLOUT == 2_i32
+  assert sys.POLLERR == 4_i32
+  assert sys.POLLHUP == 8_i32
+  assert sys.PROT_READ == 1_i32
+  assert sys.PROT_WRITE == 2_i32
+  assert sys.EFD_CLOEXEC == 1_i32
+  assert sys.EFD_NONBLOCK == 2_i32
+  assert sys.MFD_CLOEXEC == 1_u32
+  assert classify_poll(sys.POLLIN) == 1
+  assert classify_poll(sys.POLLOUT) == 2
+  assert classify_poll(sys.POLLERR) == 2
+  assert classify_poll(sys.POLLHUP) == 3
+  assert classify_poll(0_i32) == 0
+
+  # 2. std.os.ffi raw pointer arithmetic, typed R/W, memmove!, memset!
+  buf = ffi.alloc(64_u64)
+  defer do
+    ffi.free(buf)
+  end
+  assert !ffi.null?(buf)
+  addr = ffi.ptr_to_u64(buf)
+  assert addr != 0_u64
+  assert ffi.ptr_to_u64(ffi.u64_to_ptr(addr)) == addr
+  p8 = ffi.ptr_add(buf, 8_u64)
+  assert ffi.ptr_to_u64(p8) == addr + 8_u64
+
+  ffi.memset!(buf, 0xAA_u8, 64_u64)
+  assert ffi.read_u8(buf, 0_u64) == 0xAA_u8
+  assert ffi.read_u8(buf, 63_u64) == 0xAA_u8
+
+  ffi.write_u8!(buf, 0_u64, 0x12_u8)
+  ffi.write_u16!(buf, 2_u64, 0x3456_u16)
+  ffi.write_u32!(buf, 4_u64, 0x789ABCDE_u32)
+  ffi.write_u64!(buf, 8_u64, 0x0123456789ABCDEF_u64)
+
+  assert ffi.read_u8(buf, 0_u64) == 0x12_u8
+  assert ffi.read_u16(buf, 2_u64) == 0x3456_u16
+  assert ffi.read_u32(buf, 4_u64) == 0x789ABCDE_u32
+  assert ffi.read_u64(buf, 8_u64) == 0x0123456789ABCDEF_u64
+  assert ffi.read_u64(p8, 0_u64) == 0x0123456789ABCDEF_u64
+
+  # Overlapping memmove! check
+  ffi.memmove!(ffi.ptr_add(buf, 12_u64), ffi.ptr_add(buf, 8_u64), 8_u64)
+  assert ffi.read_u64(buf, 12_u64) == 0x0123456789ABCDEF_u64
+
+  # 3. std.os.sys eventfd + memfd_create + madvise_dontneed + ioctl_ptr
+  efd = sys.eventfd(3_u32, sys.EFD_CLOEXEC | sys.EFD_NONBLOCK).unwrap
+  assert efd.valid?
+  val_buf = ffi.alloc(8_u64)
+  defer do
+    ffi.free(val_buf)
+  end
+  n_read = efd.read_raw!(val_buf, 8).unwrap
+  assert n_read == 8
+  assert ffi.read_u64(val_buf, 0_u64) == 3_u64
+
+  mfd = sys.memfd_create("dm_test_memfd", sys.MFD_CLOEXEC).unwrap
+  assert mfd.valid?
+
+  mm = sys.mmap_anon_rw(4096).unwrap
+  ffi.write_u64!(mm.as_ptr, 0_u64, 0xDEADBEEF_u64)
+  assert ffi.read_u64(mm.as_ptr, 0_u64) == 0xDEADBEEF_u64
+  _ = sys.madvise_dontneed(mm.as_ptr, 4096).unwrap
+  assert ffi.read_u64(mm.as_ptr, 0_u64) == 0_u64
+
+  # ioctl_ptr with FIONREAD (0x541B) on a pipe with 5 bytes queued
+  p = sys.pipe.unwrap
+  _ = p.write_str!("hello").unwrap
+  avail_buf = ffi.alloc(4_u64)
+  defer do
+    ffi.free(avail_buf)
+  end
+  rc = sys.ioctl_ptr(p.read_fd, 0x541B_u64, avail_buf).unwrap
+  assert rc == 0_i32
+  assert ffi.read_u32(avail_buf, 0_u64) == 5_u32
+
+  # ioctl_val on invalid fd returns Err
+  bad = sys.ioctl_val(-1_i32, 0_u64, 0_u64)
+  assert bad.err?
+
+  puts("STD_FFI_SYS_E2E_OK")
+end
+"#;
+    std::fs::write(&src_file, prog).expect("write e2e prog");
+
+    let build = Command::new(&dm)
+        .current_dir(&root)
+        .args(["build", src_file.to_str().unwrap(), "-o", bin_file.to_str().unwrap()])
+        .output()
+        .expect("dm build std_ffi_sys_e2e");
+    assert!(
+        build.status.success(),
+        "dm build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&bin_file).output().expect("run std_ffi_sys_e2e");
+    assert!(
+        run.status.success(),
+        "std_ffi_sys_e2e exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "STD_FFI_SYS_E2E_OK"
+    );
+
+    let _ = std::fs::remove_file(&src_file);
+    let _ = std::fs::remove_file(&bin_file);
+}
+
+#[test]
+fn cfg_conditional_compilation_positive_negative_and_extern_link_filtering() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+    let src_file = std::env::temp_dir().join(format!("dm_cfg_pos_neg_{pid}.dm"));
+    let bin_file = std::env::temp_dir().join(format!("dm_cfg_pos_neg_{pid}.out"));
+
+    let prog = r##"module CfgE2eHost
+
+#[cfg(os = "windows")]
+import definitely_nonexistent_win32_module
+
+#[cfg(windows)]
+extern_spec("fake_win", link: "definitely_nonexistent_win32_lib_xyz")
+  def win_only_c_fn() -> Int32
+end
+
+#[cfg(os = "windows")]
+def broken_on_windows -> Int64
+  bad: Int64 = "windows_only_type_error"
+  bad
+end
+
+struct PlatHandle
+  #[cfg(unix)]
+  fd: Int32
+  #[cfg(windows)]
+  handle: Int64
+end
+
+impl PlatHandle
+  #[cfg(unix)]
+  def raw_id -> Int64
+    @fd.to_i64
+  end
+
+  #[cfg(windows)]
+  def raw_id -> Int64
+    @handle
+  end
+end
+
+extend Int64
+  #[cfg(family = "unix")]
+  def plat_bonus -> Int64
+    self + 10
+  end
+
+  #[cfg(family = "windows")]
+  def plat_bonus -> Int64
+    self + 20
+  end
+end
+
+#[cfg(all(unix, not(os = "macos")))]
+def linux_like_tag -> Str
+  "linux_like"
+end
+
+#[cfg(os = "macos")]
+def linux_like_tag -> Str
+  "macos"
+end
+
+#[cfg(windows)]
+def linux_like_tag -> Str
+  "windows"
+end
+
+def stmt_cfg_pick -> Str
+  #[cfg(windows)]
+  return 12345
+  #[cfg(unix)]
+  return "stmt_ok"
+end
+
+def main -> Int64
+  h = PlatHandle.new(fd: 7_i32)
+  assert h.raw_id == 7
+  assert 5.plat_bonus == 15
+  assert stmt_cfg_pick == "stmt_ok"
+  assert Target.is_unix?
+  assert !Target.is_windows?
+  assert !Target.is_wasm?
+  puts "#{Target.os}|#{Target.family}|#{linux_like_tag}|#{stmt_cfg_pick}"
+  0
+end
+"##;
+    std::fs::write(&src_file, prog).expect("write cfg e2e file");
+
+    // 1. Host (Linux) check passes — inactive Windows import, extern_spec, and type error are ignored
+    let chk_host = Command::new(&dm)
+        .current_dir(&root)
+        .args(["check", src_file.to_str().unwrap()])
+        .output()
+        .expect("dm check host");
+    assert!(
+        chk_host.status.success(),
+        "dm check on host failed:\n{}",
+        String::from_utf8_lossy(&chk_host.stderr)
+    );
+
+    // 2. Negative tests: targeting Windows activates the broken branch and nonexistent import -> MUST FAIL
+    for target_args in [
+        vec!["check", "--target", "windows", src_file.to_str().unwrap()],
+        vec!["check", "--os", "windows", src_file.to_str().unwrap()],
+        vec![
+            "check",
+            "--target",
+            "x86_64-pc-windows-gnu",
+            src_file.to_str().unwrap(),
+        ],
+    ] {
+        let out = Command::new(&dm)
+            .current_dir(&root)
+            .args(&target_args)
+            .output()
+            .expect("dm check windows");
+        assert!(
+            !out.status.success(),
+            "expected failure for {target_args:?}, but succeeded!\nstdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 3. Native build & run succeeds (confirming inactive extern_spec link lib was NOT linked!)
+    let build = Command::new(&dm)
+        .current_dir(&root)
+        .args(["build", src_file.to_str().unwrap(), "-o", bin_file.to_str().unwrap()])
+        .output()
+        .expect("dm build cfg");
+    assert!(
+        build.status.success(),
+        "dm build failed (inactive extern_spec link lib may have leaked!):\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&bin_file).output().expect("run cfg binary");
+    assert!(
+        run.status.success(),
+        "cfg binary failed:\nstderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "linux|unix|linux_like|stmt_ok"
+    );
+
+    let _ = std::fs::remove_file(&src_file);
+    let _ = std::fs::remove_file(&bin_file);
+}
+
+#[test]
+fn cfg_negative_linux_branch_passes_on_windows_macos_wasi_and_emits_triples() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+    let src_file = std::env::temp_dir().join(format!("dm_cfg_xplat_{pid}.dm"));
+
+    let prog = r#"module CfgXplatTest
+
+#[cfg(os = "linux")]
+verified def broken_on_linux(x: Int64) -> res: Int64
+  ensures res > 0
+  bad: Int64 = "linux_type_error"
+  bad
+end
+
+#[cfg(any(os = "windows", os = "macos", wasm))]
+verified total def safe_abs(x: Int64) -> res: Int64
+  requires x > -1000 && x < 1000
+  ensures res >= 0
+
+  if x < 0
+    -x
+  else
+    x
+  end
+end
+
+#[cfg(any(os = "windows", os = "macos", wasm))]
+def main -> Int64
+  #[cfg(os = "linux")]
+  return "impossible_on_non_linux"
+  safe_abs(-42)
+end
+"#;
+    std::fs::write(&src_file, prog).expect("write xplat cfg file");
+
+    // 1. Fails on host Linux because the Linux branch has a type error
+    let chk_linux = Command::new(&dm)
+        .current_dir(&root)
+        .args(["check", src_file.to_str().unwrap()])
+        .output()
+        .expect("dm check linux");
+    assert!(
+        !chk_linux.status.success(),
+        "expected dm check to fail on Linux"
+    );
+
+    // 2. Passes dm check for Windows, macOS, and WASI targets (including --os override)
+    for extra in [
+        vec!["--target", "windows"],
+        vec!["--target", "x86_64-pc-windows-gnu"],
+        vec!["--target", "x86_64-pc-windows-msvc"],
+        vec!["--target", "aarch64-pc-windows-msvc"],
+        vec!["--target", "macos"],
+        vec!["--target", "aarch64-apple-darwin"],
+        vec!["--target", "x86_64-apple-darwin"],
+        vec!["--target", "arm64", "--os", "macos"],
+        vec!["--target", "wasm32-wasi"],
+        vec!["--target", "wasm32", "--os", "wasi"],
+    ] {
+        let mut args = vec!["check"];
+        args.extend(extra.iter().copied());
+        args.push(src_file.to_str().unwrap());
+        let out = Command::new(&dm)
+            .current_dir(&root)
+            .args(&args)
+            .output()
+            .expect("dm check xplat");
+        assert!(
+            out.status.success(),
+            "dm {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. `dm verify --target windows` proves the active Windows branch cleanly!
+    let verify_win = Command::new(&dm)
+        .current_dir(&root)
+        .args(["verify", "--target", "windows", src_file.to_str().unwrap()])
+        .output()
+        .expect("dm verify windows");
+    assert!(
+        verify_win.status.success(),
+        "dm verify --target windows failed:\n{}",
+        String::from_utf8_lossy(&verify_win.stderr)
+    );
+
+    // 4. Cross-target LLVM IR & object/asm emission for Windows GNU, macOS ARM64, and WASI
+    for (target, expected_triple, expected_dl_prefix) in [
+        ("x86_64-pc-windows-gnu", "x86_64-pc-windows-gnu", "e-m:w-"),
+        ("aarch64-apple-darwin", "aarch64-apple-darwin", "e-m:o-"),
+        ("wasm32-wasi", "wasm32-unknown-wasi", "e-m:e-p:32:32-"),
+    ] {
+        let ll = std::env::temp_dir().join(format!("dm_cfg_xplat_{target}_{pid}.ll"));
+        let obj = std::env::temp_dir().join(format!("dm_cfg_xplat_{target}_{pid}.o"));
+        let build = Command::new(&dm)
+            .current_dir(&root)
+            .args([
+                "build",
+                src_file.to_str().unwrap(),
+                "--target",
+                target,
+                "--emit-llvm-unopt",
+                ll.to_str().unwrap(),
+                "-o",
+                obj.to_str().unwrap(),
+            ])
+            .output()
+            .expect("dm build cross");
+        assert!(
+            build.status.success(),
+            "dm build --target {target} failed:\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let ir = std::fs::read_to_string(&ll).expect("read emitted ll");
+        assert!(
+            ir.contains(&format!("target triple = \"{expected_triple}\"")),
+            "IR missing expected triple {expected_triple}:\n{ir}"
+        );
+        assert!(
+            ir.contains(&format!("target datalayout = \"{expected_dl_prefix}")),
+            "IR missing expected datalayout prefix {expected_dl_prefix}:\n{ir}"
+        );
+        assert!(obj.is_file() && std::fs::metadata(&obj).unwrap().len() > 0);
+        let _ = std::fs::remove_file(&ll);
+        let _ = std::fs::remove_file(&obj);
+    }
+
+    let _ = std::fs::remove_file(&src_file);
+}
+
+#[test]
+fn cfg_filters_imported_local_modules_before_typeck_and_codegen() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("dm_cfg_imp_dir_{pid}"));
+    let _ = std::fs::create_dir_all(&dir);
+    let helper_file = dir.join("plat_helper.dm");
+    let main_file = dir.join("main_app.dm");
+
+    let helper_src = r#"module PlatHelper
+
+#[cfg(windows)]
+pub def label -> Int64
+  broken: Int64 = "bad_in_imported_win_module"
+  broken
+end
+
+#[cfg(unix)]
+pub def label -> Str
+  "unix_imported_ok"
+end
+"#;
+    let main_src = r#"module MainApp
+import plat_helper
+
+def main -> Int64
+  msg: Str = plat_helper.label
+  puts msg
+  0
+end
+"#;
+    std::fs::write(&helper_file, helper_src).expect("write helper");
+    std::fs::write(&main_file, main_src).expect("write main");
+
+    // Host Linux: dm check helper and dm run main succeed and print "unix_imported_ok"
+    let chk_helper_linux = Command::new(&dm)
+        .current_dir(&root)
+        .args(["check", helper_file.to_str().unwrap()])
+        .output()
+        .expect("dm check helper linux");
+    assert!(
+        chk_helper_linux.status.success(),
+        "dm check helper on Linux failed:\n{}",
+        String::from_utf8_lossy(&chk_helper_linux.stderr)
+    );
+
+    let run = Command::new(&dm)
+        .current_dir(&root)
+        .args(["run", main_file.to_str().unwrap()])
+        .output()
+        .expect("dm run imported cfg");
+    assert!(
+        run.status.success(),
+        "dm run with cfg-filtered import failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "unix_imported_ok"
+    );
+
+    // Targeting Windows: fails on helper directly AND on main because imported `label` is Int64 on Windows!
+    let chk_helper_win = Command::new(&dm)
+        .current_dir(&root)
+        .args(["check", "--target", "windows", helper_file.to_str().unwrap()])
+        .output()
+        .expect("dm check helper windows");
+    assert!(
+        !chk_helper_win.status.success(),
+        "expected dm check --target windows to fail on broken windows branch inside helper module"
+    );
+
+    let chk_win = Command::new(&dm)
+        .current_dir(&root)
+        .args(["check", "--target", "windows", main_file.to_str().unwrap()])
+        .output()
+        .expect("dm check imported cfg windows");
+    assert!(
+        !chk_win.status.success(),
+        "expected dm check --target windows to fail because imported `plat_helper.label` signature changed under Windows cfg"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lang_ext_fn_types_lambdas_callbacks_and_rspec_blocks_e2e() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+    let src_file = std::env::temp_dir().join(format!("dm_lang_ext_fn_{pid}.dm"));
+    let bin_file = std::env::temp_dir().join(format!("dm_lang_ext_fn_{pid}.out"));
+
+    let prog = r##"module LangExtFnE2e
+
+struct Route
+  path: String
+  handler: Fn(Int64) -> Int64
+end
+
+impl Route
+  def dispatch(req: Int64) -> Int64
+    @handler(req)
+  end
+
+  def on(path: String, cb: Fn(Int64) -> Int64) -> Route
+    Route.new(path: take path, handler: cb)
+  end
+end
+
+def double_val(x: Int64) -> Int64
+  x * 2
+end
+
+def zero_arg_const -> Int64
+  99
+end
+
+def apply_i64(f: Fn(Int64) -> Int64, x: Int64) -> Int64
+  f(x)
+end
+
+def run_thunk(f: Fn() -> Int64) -> Int64
+  f()
+end
+
+def apply_str(f: Fn(Int64) -> String, x: Int64) -> String
+  f(x)
+end
+
+def make_adder(use_ten: Bool) -> Fn(Int64) -> Int64
+  if use_ten
+    |x| x + 10
+  else
+    |x| x + 1
+  end
+end
+
+def describe(title: Str, body: Fn() -> Unit) -> Unit
+  puts "suite:#{title}"
+  body()
+end
+
+def it(name: Str, body: Fn() -> Unit) -> Unit
+  body()
+  puts "spec:#{name}"
+end
+
+def before_each(body: Fn() -> Unit) -> Unit
+  body()
+end
+
+def main -> Int64
+  # 1. Top-level fn ref + expression lambda + block lambda
+  a = apply_i64(double_val, 21)
+  assert a == 42
+  b = apply_i64(|n| n * 3, 14)
+  assert b == 42
+  block_fn: Fn(Int64, Int64) -> Int64 = |x: Int64, y: Int64| -> Int64 do
+    s = x + y
+    s * 2
+  end
+  assert block_fn(10, 11) == 42
+
+  # 2. Zero-arg lambda & zero-arg top-level fn ref
+  assert run_thunk(|| 77) == 77
+  assert run_thunk(zero_arg_const) == 99
+
+  # 3. Struct Fn field: direct `r.handler(x)`, `@handler(x)` in impl, and trailing block `on(...) do |req| ... end`
+  r1 = Route.new(path: "/a", handler: |x| x + 5)
+  assert r1.handler(37) == 42
+  assert r1.dispatch(37) == 42
+  r2 = r1.on("/b") do |code|
+    code + 100
+  end
+  assert r2.dispatch(200) == 300
+
+  # 4. Array of Fn values + returning Fn from function + aggregate String return (sret)
+  ops: Array[Fn(Int64) -> Int64] = [double_val, |x| x + 1]
+  assert ops[0](20) == 40
+  assert ops[1](41) == 42
+  assert make_adder(true)(32) == 42
+  assert make_adder(false)(41) == 42
+
+  msg = apply_str(|n| "val=#{n}", 42)
+  assert msg == "val=42"
+
+  # 5. RSpec-style DSL: trailing `do ... end`, `do ... end` argument, nested `describe`/`it`, and 0-arg trailing block
+  before_each do
+    assert 1 + 1 == 2
+  end
+  describe("math") do
+    it("adds", do
+      assert 2 + 2 == 4
+    end)
+    it("subtracts") do
+      assert 5 - 3 == 2
+    end
+  end
+
+  puts "FN_E2E_OK"
+  0
+end
+"##;
+    std::fs::write(&src_file, prog).expect("write fn e2e");
+
+    let build = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "build",
+            "-O2",
+            src_file.to_str().unwrap(),
+            "-o",
+            bin_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dm build fn e2e");
+    assert!(
+        build.status.success(),
+        "dm build fn e2e failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&bin_file).output().expect("run fn e2e");
+    assert!(
+        run.status.success(),
+        "fn e2e binary failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("suite:math"), "stdout:\n{out}");
+    assert!(out.contains("spec:adds"), "stdout:\n{out}");
+    assert!(out.contains("FN_E2E_OK"), "stdout:\n{out}");
+
+    let _ = std::fs::remove_file(&src_file);
+    let _ = std::fs::remove_file(&bin_file);
+}
+
+#[test]
+fn lang_ext_llvm_volatile_fence_atomic_and_repr_c_e2e() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+    let src_file = std::env::temp_dir().join(format!("dm_lang_ext_lowlevel_{pid}.dm"));
+    let ll_file = std::env::temp_dir().join(format!("dm_lang_ext_lowlevel_{pid}.ll"));
+    let bin_file = std::env::temp_dir().join(format!("dm_lang_ext_lowlevel_{pid}.out"));
+
+    let prog = r#"module LangExtLowLevelE2e
+no_alloc
+
+#[repr(C)]
+struct HardwareRegs
+  tag: UInt8
+  flags: UInt16
+  counter: UInt32
+  value: UInt64
+end
+
+def main -> Int64
+  # 1. #[repr(C)] exact layout: tag@0 (1B), pad(1), flags@2 (2B), counter@4 (4B), value@8 (8B) => 16B, align 8
+  assert Mem.size_of[HardwareRegs]() == 16_u64
+  assert Mem.align_of[HardwareRegs]() == 8_u64
+  assert Mem.size_of[UInt32]() == 4_u64
+  assert Mem.align_of[UInt16]() == 2_u64
+
+  # 2. Volatile read/write u8/u16/u32/u64 + fences + volatile_zero on stack buffer (100% no_alloc!)
+  b8: UInt8 = 0_u8
+  p8 = Mem.addr_of(mut b8)
+  Mem.volatile_write_u8(p8, 0xAB_u8)
+  assert Mem.volatile_read_u8(p8) == 0xAB_u8
+
+  b16: UInt16 = 0_u16
+  p16 = Mem.addr_of(mut b16)
+  Mem.volatile_write_u16(p16, 0x1234_u16)
+  assert Mem.volatile_read_u16(p16) == 0x1234_u16
+
+  b32: UInt32 = 0_u32
+  p32 = Mem.addr_of(mut b32)
+  Mem.volatile_write_u32(p32, 0xDEADBEEF_u32)
+  assert Mem.volatile_read_u32(p32) == 0xDEADBEEF_u32
+
+  b64: UInt64 = 0_u64
+  p64 = Mem.addr_of(mut b64)
+  Mem.volatile_write_u64(p64, 0x0123456789ABCDEF_u64)
+  assert Mem.volatile_read_u64(p64) == 0x0123456789ABCDEF_u64
+
+  Mem.compiler_fence()
+  Mem.memory_fence()
+
+  Mem.volatile_zero(p64, 8_u64)
+  assert Mem.volatile_read_u64(p64) == 0_u64
+
+  # 3. Native LLVM inline atomics (i64, u64, i32, acquire/release/seq_cst, CAS, fences)
+  ai64: Int64 = 10
+  pa64 = Mem.addr_of(mut ai64)
+  Atomic.store_i64(pa64, 100)
+  assert Atomic.load_i64(pa64) == 100
+  prev_add = Atomic.fetch_add_i64(pa64, 25)
+  assert prev_add == 100
+  assert Atomic.load_i64_acquire(pa64) == 125
+  prev_sub = Atomic.fetch_sub_i64(pa64, 5)
+  assert prev_sub == 125
+  assert Atomic.load_i64_relaxed(pa64) == 120
+  prev_xchg = Atomic.exchange_i64(pa64, 50)
+  assert prev_xchg == 120
+  assert Atomic.cas_i64(pa64, 50, 77)
+  assert !Atomic.cas_i64(pa64, 50, 99)
+  assert Atomic.load_i64(pa64) == 77
+  Atomic.store_i64_release(pa64, 88)
+  assert Atomic.load_i64_acquire(pa64) == 88
+
+  au64: UInt64 = 1_u64
+  pau64 = Mem.addr_of(mut au64)
+  assert Atomic.fetch_add_u64(pau64, 9_u64) == 1_u64
+  assert Atomic.cas_u64(pau64, 10_u64, 20_u64)
+  assert Atomic.load_u64(pau64) == 20_u64
+
+  ai32: Int32 = 3_i32
+  pa32 = Mem.addr_of(mut ai32)
+  assert Atomic.fetch_add_i32(pa32, 4_i32) == 3_i32
+  assert Atomic.cas_i32(pa32, 7_i32, 9_i32)
+  assert Atomic.load_i32(pa32) == 9_i32
+
+  Atomic.fence_acquire()
+  Atomic.fence_release()
+  Atomic.fence_seq_cst()
+
+  puts "LOWLEVEL_INTRINSICS_OK"
+  0
+end
+"#;
+    std::fs::write(&src_file, prog).expect("write lowlevel e2e");
+
+    let build = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "build",
+            "-O3",
+            src_file.to_str().unwrap(),
+            "--emit-llvm-unopt",
+            ll_file.to_str().unwrap(),
+            "-o",
+            bin_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dm build lowlevel e2e");
+    assert!(
+        build.status.success(),
+        "dm build -O3 lowlevel e2e failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let ir = std::fs::read_to_string(&ll_file).expect("read unopt IR");
+    for needle in [
+        "load volatile i8",
+        "load volatile i16",
+        "load volatile i32",
+        "load volatile i64",
+        "store volatile i8",
+        "store volatile i16",
+        "store volatile i32",
+        "store volatile i64",
+        "fence syncscope(\"singlethread\") seq_cst",
+        "fence seq_cst",
+        "fence acquire",
+        "fence release",
+        "@llvm.memset.p0.i64(",
+        ", i1 true)",
+        "load atomic i64",
+        "store atomic i64",
+        "atomicrmw add ptr",
+        "cmpxchg ptr",
+    ] {
+        assert!(
+            ir.contains(needle),
+            "emitted LLVM IR missing native instruction `{needle}`:\n{ir}"
+        );
+    }
+
+    let run = Command::new(&bin_file).output().expect("run lowlevel e2e");
+    assert!(
+        run.status.success(),
+        "lowlevel e2e binary failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "LOWLEVEL_INTRINSICS_OK"
+    );
+
+    let _ = std::fs::remove_file(&src_file);
+    let _ = std::fs::remove_file(&ll_file);
+    let _ = std::fs::remove_file(&bin_file);
+}
+
+#[test]
+fn cfg_test_flag_and_dm_test_filter_e2e() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("dm_cfg_test_dir_{pid}"));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let alpha = dir.join("alpha_test.dm");
+    let beta = dir.join("beta_test.dm");
+    let dual = dir.join("dual_mode.dm");
+
+    std::fs::write(
+        &alpha,
+        r#"module AlphaTest
+#[cfg(test)]
+def secret_test_val -> Int64 = 42
+
+#[cfg(not(test))]
+def broken_if_not_test -> Int64
+  x: Int64 = "must_be_filtered_under_dm_test"
+  x
+end
+
+def main -> Int64
+  assert secret_test_val == 42
+  assert Env.get("DM_TEST_FILTER") == "alpha"
+  0
+end
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &beta,
+        r#"module BetaTest
+def main -> Int64
+  assert false
+  0
+end
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &dual,
+        r#"module DualMode
+#[cfg(test)]
+def test_only_broken -> Int64
+  bad: Int64 = "only_fails_with_test_flag"
+  bad
+end
+
+#[cfg(not(test))]
+def mode_tag -> Str = "prod"
+
+def main -> Int64
+  puts mode_tag
+  0
+end
+"#,
+    )
+    .unwrap();
+
+    // 1. Production check passes (ignores #[cfg(test)] broken fn), while `--test` fails!
+    let prod_chk = Command::new(&dm)
+        .current_dir(&root)
+        .args(["check", dual.to_str().unwrap()])
+        .output()
+        .expect("dm check prod");
+    assert!(
+        prod_chk.status.success(),
+        "prod check should ignore #[cfg(test)]:\n{}",
+        String::from_utf8_lossy(&prod_chk.stderr)
+    );
+
+    let test_chk = Command::new(&dm)
+        .current_dir(&root)
+        .args(["check", "--test", dual.to_str().unwrap()])
+        .output()
+        .expect("dm check --test");
+    assert!(
+        !test_chk.status.success(),
+        "dm check --test must activate #[cfg(test)] and catch error"
+    );
+
+    // 2. `dm test <dir> --filter alpha` runs ONLY alpha_test.dm with #[cfg(test)] + DM_TEST_FILTER=alpha!
+    let test_run = Command::new(&dm)
+        .current_dir(&root)
+        .args(["test", dir.to_str().unwrap(), "--filter", "alpha"])
+        .output()
+        .expect("dm test --filter alpha");
+    let stdout = String::from_utf8_lossy(&test_run.stdout);
+    let stderr = String::from_utf8_lossy(&test_run.stderr);
+    assert!(
+        test_run.status.success(),
+        "dm test --filter alpha failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("running 1 test file(s)"), "stdout:\n{stdout}");
+    assert!(stdout.contains("1 passed; 0 failed"), "stdout:\n{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

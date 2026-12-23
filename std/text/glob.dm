@@ -3,6 +3,16 @@
 
 module StdTextGlob
 
+#[cfg(windows)]
+def norm_sep(b: UInt8) -> UInt8
+  if b == 92_u8 then 47_u8 else b end
+end
+
+#[cfg(not(windows))]
+def norm_sep(b: UInt8) -> UInt8
+  b
+end
+
 def find_class_end(pattern: Str, start: Int64, plen: Int64) -> Int64
   i = start + 1
   if i < plen && (pattern.byte_at(i) == 33_u8 || pattern.byte_at(i) == 94_u8)
@@ -62,7 +72,7 @@ pub def match?(pattern: Str, text: Str) -> Bool
 
   pi = 0
   while pi < plen
-    pb = pattern.byte_at(pi)
+    pb = norm_sep(pattern.byte_at(pi))
 
     if pb == 42_u8
       # Check for `**`
@@ -72,8 +82,8 @@ pub def match?(pattern: Str, text: Str) -> Bool
         while pi < plen && pattern.byte_at(pi) == 42_u8
           pi += 1
         end
-        if pi < plen && pattern.byte_at(pi) == 47_u8
-          # `**/` matches zero or more path segments ending with `/`
+        if pi < plen && norm_sep(pattern.byte_at(pi)) == 47_u8
+          # `**/` matches zero or more path segments ending with `/` (or `\` on Windows)
           pi += 1
           any_seen = false
           j = 0
@@ -83,7 +93,7 @@ pub def match?(pattern: Str, text: Str) -> Bool
               hit = true
               any_seen = true
             end
-            if any_seen && j > 0 && text.byte_at(j - 1) == 47_u8
+            if any_seen && j > 0 && norm_sep(text.byte_at(j - 1)) == 47_u8
               hit = true
             end
             nxt[j] = if hit then 1_u8 else 0_u8 end
@@ -102,12 +112,12 @@ pub def match?(pattern: Str, text: Str) -> Bool
           end
         end
       else
-        # Single `*` matches 0+ non-`/` bytes
+        # Single `*` matches 0+ non-separator bytes
         pi += 1
         run = false
         j = 0
         while j <= tlen
-          if j > 0 && text.byte_at(j - 1) == 47_u8
+          if j > 0 && norm_sep(text.byte_at(j - 1)) == 47_u8
             run = false
           end
           if dp[j] == 1_u8
@@ -118,12 +128,12 @@ pub def match?(pattern: Str, text: Str) -> Bool
         end
       end
     elsif pb == 63_u8
-      # `?` matches any single non-`/` byte
+      # `?` matches any single non-separator byte
       pi += 1
       nxt[0] = 0_u8
       j = 1
       while j <= tlen
-        nxt[j] = if dp[j - 1] == 1_u8 && text.byte_at(j - 1) != 47_u8 then 1_u8 else 0_u8 end
+        nxt[j] = if dp[j - 1] == 1_u8 && norm_sep(text.byte_at(j - 1)) != 47_u8 then 1_u8 else 0_u8 end
         j += 1
       end
     elsif pb == 91_u8
@@ -133,7 +143,7 @@ pub def match?(pattern: Str, text: Str) -> Bool
         nxt[0] = 0_u8
         j = 1
         while j <= tlen
-          ch = text.byte_at(j - 1)
+          ch = norm_sep(text.byte_at(j - 1))
           if dp[j - 1] == 1_u8 && ch != 47_u8 && class_matches?(pattern, pi, close, ch)
             nxt[j] = 1_u8
           else
@@ -148,7 +158,7 @@ pub def match?(pattern: Str, text: Str) -> Bool
         nxt[0] = 0_u8
         j = 1
         while j <= tlen
-          nxt[j] = if dp[j - 1] == 1_u8 && text.byte_at(j - 1) == 91_u8 then 1_u8 else 0_u8 end
+          nxt[j] = if dp[j - 1] == 1_u8 && norm_sep(text.byte_at(j - 1)) == 91_u8 then 1_u8 else 0_u8 end
           j += 1
         end
       end
@@ -158,7 +168,7 @@ pub def match?(pattern: Str, text: Str) -> Bool
       nxt[0] = 0_u8
       j = 1
       while j <= tlen
-        nxt[j] = if dp[j - 1] == 1_u8 && text.byte_at(j - 1) == pb then 1_u8 else 0_u8 end
+        nxt[j] = if dp[j - 1] == 1_u8 && norm_sep(text.byte_at(j - 1)) == pb then 1_u8 else 0_u8 end
         j += 1
       end
     end

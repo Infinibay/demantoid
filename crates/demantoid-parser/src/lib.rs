@@ -175,13 +175,18 @@ impl Parser {
             if self.at_eof() {
                 break;
             }
+            let Ok(attrs) = self.parse_attributes() else {
+                self.sync_to_newline();
+                self.skip_newlines();
+                continue;
+            };
             if self.at_ident("no_alloc") || self.at_ident("using") || self.at_ident("import") {
-                if let Ok(d) = self.parse_directive() {
+                if let Ok(d) = self.parse_directive(attrs) {
                     directives.push(d);
                 } else {
                     self.sync_to_newline();
                 }
-            } else if let Ok(item) = self.parse_item() {
+            } else if let Ok(item) = self.parse_item_with_attrs(attrs) {
                 items.push(item);
             } else {
                 self.sync_to_newline();
@@ -196,13 +201,16 @@ impl Parser {
         }
     }
 
-    fn parse_directive(&mut self) -> Result<Directive, ()> {
+    fn parse_directive(&mut self, attrs: Vec<Attribute>) -> Result<Directive, ()> {
+        let attr_start = attrs.first().map(|a| a.span);
         if self.at_ident("no_alloc") {
             let tok = self.bump();
-            return Ok(Directive::NoAlloc(tok.span));
+            let span = attr_start.map_or(tok.span, |s| s.merge(tok.span));
+            return Ok(Directive::NoAlloc { attrs, span });
         }
         if self.at_ident("using") {
-            let start = self.bump().span;
+            let start = attr_start.unwrap_or_else(|| self.peek().span);
+            self.bump();
             let (first, mut end) = self.expect_ident("module path after `using`")?;
             let mut path = vec![first];
             while matches!(self.peek_kind(), TokenKind::ColonColon | TokenKind::Dot) {
@@ -212,12 +220,14 @@ impl Parser {
                 end = sp;
             }
             return Ok(Directive::Using {
+                attrs,
                 path,
                 span: start.merge(end),
             });
         }
         if self.at_ident("import") {
-            let start = self.bump().span;
+            let start = attr_start.unwrap_or_else(|| self.peek().span);
+            self.bump();
             let (first, mut end) = self.expect_ident("module path after `import`")?;
             let mut path = vec![first];
             while matches!(self.peek_kind(), TokenKind::ColonColon | TokenKind::Dot) {
@@ -235,6 +245,7 @@ impl Parser {
                 None
             };
             return Ok(Directive::Import {
+                attrs,
                 path,
                 alias,
                 span: start.merge(end),
@@ -250,7 +261,15 @@ impl Parser {
             let start = self.bump().span;
             let (name, _) = self.expect_ident("attribute name")?;
             let mut args = Vec::new();
-            if matches!(self.peek_kind(), TokenKind::LParen) {
+            let mut cfg = None;
+            if name == "cfg" {
+                self.expect(TokenKind::LParen, "`(` after `cfg`")?;
+                self.skip_only_newlines();
+                let pred = self.parse_cfg_predicate()?;
+                self.skip_only_newlines();
+                self.expect(TokenKind::RParen, "`)` after `cfg` predicate")?;
+                cfg = Some(pred);
+            } else if matches!(self.peek_kind(), TokenKind::LParen) {
                 self.bump();
                 while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
                     let (arg, _) = self.expect_ident_like("attribute argument")?;
@@ -267,6 +286,7 @@ impl Parser {
             attrs.push(Attribute {
                 name,
                 args,
+                cfg,
                 span: start.merge(end),
             });
             self.skip_newlines();
@@ -274,8 +294,81 @@ impl Parser {
         Ok(attrs)
     }
 
-    fn parse_item(&mut self) -> Result<Item, ()> {
-        let attrs = self.parse_attributes()?;
+    fn parse_cfg_predicate(&mut self) -> Result<CfgPredicate, ()> {
+        let (ident, ident_span) = self.expect_ident_like("cfg predicate")?;
+        self.skip_only_newlines();
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            self.bump(); // `(`
+            self.skip_only_newlines();
+            let mut sub = Vec::new();
+            while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                sub.push(self.parse_cfg_predicate()?);
+                self.skip_only_newlines();
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                    self.skip_only_newlines();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen, "`)` in cfg predicate")?;
+            match ident.as_str() {
+                "all" => Ok(CfgPredicate::All(sub)),
+                "any" => Ok(CfgPredicate::Any(sub)),
+                "not" => {
+                    if sub.len() != 1 {
+                        self.error(
+                            format!(
+                                "`not(...)` in `#[cfg(...)]` requires exactly 1 predicate, found {}",
+                                sub.len()
+                            ),
+                            ident_span,
+                        );
+                        return Err(());
+                    }
+                    Ok(CfgPredicate::Not(Box::new(sub.pop().unwrap())))
+                }
+                other => {
+                    self.error(
+                        format!(
+                            "unknown cfg combinator `{other}` (expected `all`, `any`, or `not`)"
+                        ),
+                        ident_span,
+                    );
+                    Err(())
+                }
+            }
+        } else if matches!(self.peek_kind(), TokenKind::Eq) {
+            self.bump(); // `=`
+            self.skip_only_newlines();
+            match self.peek().clone() {
+                Token {
+                    kind: TokenKind::StringLit(val),
+                    ..
+                } => {
+                    self.bump();
+                    Ok(CfgPredicate::KeyValue {
+                        key: ident,
+                        value: val,
+                    })
+                }
+                other => {
+                    self.error(
+                        format!(
+                            "expected string literal value in `#[cfg({ident} = ...)]`, found {:?}",
+                            other.kind
+                        ),
+                        other.span,
+                    );
+                    Err(())
+                }
+            }
+        } else {
+            Ok(CfgPredicate::Flag(ident))
+        }
+    }
+
+    fn parse_item_with_attrs(&mut self, attrs: Vec<Attribute>) -> Result<Item, ()> {
         let start = attrs
             .first()
             .map(|a| a.span)
@@ -347,8 +440,12 @@ impl Parser {
         })
     }
 
-    fn looks_like_fn_start(&self) -> bool {
-        match self.peek_kind() {
+    fn looks_like_fn_start_at(&self, idx: usize) -> bool {
+        let tok = self
+            .tokens
+            .get(idx)
+            .unwrap_or_else(|| self.tokens.last().unwrap());
+        match &tok.kind {
             TokenKind::KwDef | TokenKind::KwPub => true,
             TokenKind::Ident(s)
                 if matches!(
@@ -362,6 +459,49 @@ impl Parser {
         }
     }
 
+    fn looks_like_fn_start(&self) -> bool {
+        self.looks_like_fn_start_at(self.pos)
+    }
+
+    /// Scans forward past zero or more `#[...]` attributes (and intervening newlines/semis),
+    /// returning the token index of the token immediately following them.
+    fn skip_attrs_peek_index(&self) -> usize {
+        let mut idx = self.pos;
+        while matches!(self.tokens.get(idx).map(|t| &t.kind), Some(TokenKind::HashBracket)) {
+            idx += 1;
+            let mut depth = 1usize;
+            while idx < self.tokens.len() && depth > 0 {
+                match self.tokens[idx].kind {
+                    TokenKind::LBracket | TokenKind::HashBracket => depth += 1,
+                    TokenKind::RBracket => depth -= 1,
+                    TokenKind::Eof => break,
+                    _ => {}
+                }
+                idx += 1;
+            }
+            while matches!(
+                self.tokens.get(idx).map(|t| &t.kind),
+                Some(TokenKind::Newline | TokenKind::Semi)
+            ) {
+                idx += 1;
+            }
+        }
+        idx
+    }
+
+    fn looks_like_attributed_fn_start(&self) -> bool {
+        let idx = self.skip_attrs_peek_index();
+        self.looks_like_fn_start_at(idx)
+    }
+
+    fn looks_like_attributed_when(&self) -> bool {
+        if !matches!(self.peek_kind(), TokenKind::HashBracket) {
+            return false;
+        }
+        let idx = self.skip_attrs_peek_index();
+        matches!(self.tokens.get(idx).map(|t| &t.kind), Some(TokenKind::KwWhen))
+    }
+
     fn parse_module_block(&mut self) -> Result<ModuleBlock, ()> {
         self.expect(TokenKind::KwModule, "`module`")?;
         let (name, _) = self.expect_ident("module name")?;
@@ -369,10 +509,11 @@ impl Parser {
         let mut directives = Vec::new();
         let mut items = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            let attrs = self.parse_attributes()?;
             if self.at_ident("no_alloc") || self.at_ident("using") || self.at_ident("import") {
-                directives.push(self.parse_directive()?);
+                directives.push(self.parse_directive(attrs)?);
             } else {
-                items.push(self.parse_item()?);
+                items.push(self.parse_item_with_attrs(attrs)?);
             }
             self.skip_newlines();
         }
@@ -431,15 +572,23 @@ impl Parser {
         let mut invariants = Vec::new();
 
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
-            if self.at_ident("invariant") && !matches!(self.peek_at(1).kind, TokenKind::Colon) {
+            let fattrs = self.parse_attributes()?;
+            if fattrs.is_empty()
+                && self.at_ident("invariant")
+                && !matches!(self.peek_at(1).kind, TokenKind::Colon)
+            {
                 self.bump();
                 invariants.push(self.parse_expr()?);
             } else {
                 let (fname, fstart) = self.expect_ident("field name")?;
                 self.expect(TokenKind::Colon, "`:`")?;
                 let ty = self.parse_type()?;
-                let span = fstart.merge(ty.span);
+                let span = fattrs
+                    .first()
+                    .map_or(fstart, |a| a.span)
+                    .merge(ty.span);
                 fields.push(FieldDecl {
+                    attrs: fattrs,
                     name: fname,
                     ty,
                     span,
@@ -468,6 +617,7 @@ impl Parser {
 
         let mut variants = Vec::new();
         loop {
+            let vattrs = self.parse_attributes()?;
             let (vname, vstart) = self.expect_ident("enum variant name")?;
             let mut fields = Vec::new();
             let mut vend = vstart;
@@ -483,10 +633,12 @@ impl Parser {
                 }
                 vend = self.expect(TokenKind::RParen, "`)`")?.span;
             }
+            let span = vattrs.first().map_or(vstart, |a| a.span).merge(vend);
             variants.push(EnumVariant {
+                attrs: vattrs,
                 name: vname,
                 fields,
-                span: vstart.merge(vend),
+                span,
             });
             if matches!(self.peek_kind(), TokenKind::Pipe) {
                 self.bump();
@@ -524,7 +676,8 @@ impl Parser {
         self.skip_newlines();
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
-            methods.push(self.parse_fn(true)?);
+            let mattrs = self.parse_attributes()?;
+            methods.push(self.parse_fn_with_attrs(true, mattrs)?);
             self.skip_newlines();
         }
         self.expect(TokenKind::KwEnd, "`end` for trait")?;
@@ -575,10 +728,11 @@ impl Parser {
         let mut methods = Vec::new();
 
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            let mattrs = self.parse_attributes()?;
             if self.at_ident("delegate") {
-                delegates.push(self.parse_delegate()?);
+                delegates.push(self.parse_delegate(mattrs)?);
             } else {
-                methods.push(self.parse_fn(false)?);
+                methods.push(self.parse_fn_with_attrs(false, mattrs)?);
             }
             self.skip_newlines();
         }
@@ -594,8 +748,12 @@ impl Parser {
         })
     }
 
-    fn parse_delegate(&mut self) -> Result<DelegateDecl, ()> {
-        let start = self.bump().span; // `delegate`
+    fn parse_delegate(&mut self, attrs: Vec<Attribute>) -> Result<DelegateDecl, ()> {
+        let start = attrs
+            .first()
+            .map(|a| a.span)
+            .unwrap_or_else(|| self.peek().span);
+        self.bump(); // `delegate`
         let mut methods = Vec::new();
         loop {
             self.expect(TokenKind::Colon, "`:` before delegated method symbol")?;
@@ -615,6 +773,7 @@ impl Parser {
         self.expect(TokenKind::Colon, "`:` after `to`")?;
         let (target_field, end) = self.expect_field_ref()?;
         Ok(DelegateDecl {
+            attrs,
             methods,
             target_field,
             span: start.merge(end),
@@ -627,7 +786,8 @@ impl Parser {
         self.skip_newlines();
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
-            methods.push(self.parse_fn(false)?);
+            let mattrs = self.parse_attributes()?;
+            methods.push(self.parse_fn_with_attrs(false, mattrs)?);
             self.skip_newlines();
         }
         self.expect(TokenKind::KwEnd, "`end` for extend")?;
@@ -683,7 +843,8 @@ impl Parser {
 
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
-            methods.push(self.parse_fn(true)?);
+            let mattrs = self.parse_attributes()?;
+            methods.push(self.parse_fn_with_attrs(true, mattrs)?);
             self.skip_newlines();
         }
         self.expect(TokenKind::KwEnd, "`end` for extern_spec")?;
@@ -697,7 +858,18 @@ impl Parser {
     // ==================== Functions & Contracts ====================
 
     fn parse_fn(&mut self, allow_abstract: bool) -> Result<FnDecl, ()> {
-        let start = self.peek().span;
+        self.parse_fn_with_attrs(allow_abstract, Vec::new())
+    }
+
+    fn parse_fn_with_attrs(
+        &mut self,
+        allow_abstract: bool,
+        attrs: Vec<Attribute>,
+    ) -> Result<FnDecl, ()> {
+        let start = attrs
+            .first()
+            .map(|a| a.span)
+            .unwrap_or_else(|| self.peek().span);
         let mut modifiers = FnModifiers::default();
 
         loop {
@@ -809,6 +981,7 @@ impl Parser {
             let expr = self.parse_expr()?;
             let span = start.merge(expr.span);
             return Ok(FnDecl {
+                attrs,
                 modifiers,
                 name,
                 generics,
@@ -824,14 +997,15 @@ impl Parser {
         self.skip_newlines();
 
         // Inside `trait` or `extern_spec`: abstract signature without `end` if next token starts
-        // another member or closes the enclosing block.
+        // another member (optionally preceded by `#[...]`) or closes the enclosing block.
         if allow_abstract
             && !self.at_contract_clause()
             && (matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof)
-                || self.looks_like_fn_start())
+                || self.looks_like_attributed_fn_start())
         {
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             return Ok(FnDecl {
+                attrs,
                 modifiers,
                 name,
                 generics,
@@ -850,6 +1024,7 @@ impl Parser {
         if allow_abstract && matches!(self.peek_kind(), TokenKind::KwEnd) {
             let end = self.bump().span;
             return Ok(FnDecl {
+                attrs,
                 modifiers,
                 name,
                 generics,
@@ -862,9 +1037,10 @@ impl Parser {
             });
         }
 
-        if allow_abstract && (self.looks_like_fn_start() || self.at_eof()) {
+        if allow_abstract && (self.looks_like_attributed_fn_start() || self.at_eof()) {
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             return Ok(FnDecl {
+                attrs,
                 modifiers,
                 name,
                 generics,
@@ -881,6 +1057,7 @@ impl Parser {
         let end = self.expect(TokenKind::KwEnd, "`end` for function")?.span;
 
         Ok(FnDecl {
+            attrs,
             modifiers,
             name,
             generics,
@@ -1165,26 +1342,76 @@ impl Parser {
                 }
             }
             let end = self.expect(TokenKind::RParen, "`)`")?.span;
-            TypeExpr {
-                kind: TypeKind::Tuple(elems),
-                span: start.merge(end),
+            if matches!(self.peek_kind(), TokenKind::Arrow) {
+                self.bump();
+                let ret = self.parse_type()?;
+                let fspan = start.merge(ret.span);
+                TypeExpr {
+                    kind: TypeKind::Fn {
+                        params: elems,
+                        ret: Box::new(ret),
+                    },
+                    span: fspan,
+                }
+            } else {
+                TypeExpr {
+                    kind: TypeKind::Tuple(elems),
+                    span: start.merge(end),
+                }
             }
         } else {
             let (first, mut end) = self.expect_ident("type name")?;
-            let mut path = vec![first];
-            while matches!(self.peek_kind(), TokenKind::ColonColon | TokenKind::Dot) {
-                self.bump();
-                let (seg, sp) = self.expect_ident("type path segment")?;
-                path.push(seg);
-                end = sp;
-            }
-            let mut args = Vec::new();
-            if matches!(self.peek_kind(), TokenKind::LBracket) {
-                args = self.parse_type_args(&mut end)?;
-            }
-            TypeExpr {
-                kind: TypeKind::Named { path, args },
-                span: start.merge(end),
+            if matches!(first.as_str(), "Fn" | "FnPtr")
+                && matches!(self.peek_kind(), TokenKind::LParen)
+            {
+                self.bump(); // `(`
+                let mut params = Vec::new();
+                while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    params.push(self.parse_type()?);
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                end = self.expect(TokenKind::RParen, "`)` in `Fn(...)` type")?.span;
+                let ret = if matches!(self.peek_kind(), TokenKind::Arrow) {
+                    self.bump();
+                    let r = self.parse_type()?;
+                    end = r.span;
+                    r
+                } else {
+                    TypeExpr {
+                        kind: TypeKind::Named {
+                            path: vec!["Unit".to_string()],
+                            args: Vec::new(),
+                        },
+                        span: end,
+                    }
+                };
+                TypeExpr {
+                    kind: TypeKind::Fn {
+                        params,
+                        ret: Box::new(ret),
+                    },
+                    span: start.merge(end),
+                }
+            } else {
+                let mut path = vec![first];
+                while matches!(self.peek_kind(), TokenKind::ColonColon | TokenKind::Dot) {
+                    self.bump();
+                    let (seg, sp) = self.expect_ident("type path segment")?;
+                    path.push(seg);
+                    end = sp;
+                }
+                let mut args = Vec::new();
+                if matches!(self.peek_kind(), TokenKind::LBracket) {
+                    args = self.parse_type_args(&mut end)?;
+                }
+                TypeExpr {
+                    kind: TypeKind::Named { path, args },
+                    span: start.merge(end),
+                }
             }
         };
 
@@ -1261,7 +1488,8 @@ impl Parser {
                 | TokenKind::KwWhen
                 | TokenKind::RBrace
                 | TokenKind::Eof
-        ) {
+        ) && !self.looks_like_attributed_when()
+        {
             stmts.push(self.parse_stmt()?);
             self.skip_newlines();
         }
@@ -1269,6 +1497,16 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ()> {
+        let attrs = self.parse_attributes()?;
+        let mut stmt = self.parse_stmt_inner()?;
+        if !attrs.is_empty() {
+            stmt.span = attrs[0].span.merge(stmt.span);
+            stmt.attrs = attrs;
+        }
+        Ok(stmt)
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, ()> {
         let start = self.peek().span;
 
         // `return [expr] [if|unless cond]`
@@ -1292,6 +1530,7 @@ impl Parser {
             let guard = self.parse_opt_postfix_guard()?;
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             return Ok(Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::Return { value, guard },
                 span: start.merge(end),
             });
@@ -1303,6 +1542,7 @@ impl Parser {
             let guard = self.parse_opt_postfix_guard()?;
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             return Ok(Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::Break { guard },
                 span: start.merge(end),
             });
@@ -1314,6 +1554,7 @@ impl Parser {
             let guard = self.parse_opt_postfix_guard()?;
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             return Ok(Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::Next { guard },
                 span: start.merge(end),
             });
@@ -1328,6 +1569,7 @@ impl Parser {
             let body = self.parse_block_until_end()?;
             let end = self.expect(TokenKind::KwEnd, "`end` for while")?.span;
             return Ok(Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::While {
                     cond,
                     contracts,
@@ -1347,6 +1589,7 @@ impl Parser {
             let body = self.parse_block_until_end()?;
             let end = self.expect(TokenKind::KwEnd, "`end` for `for` loop")?.span;
             return Ok(Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::For {
                     pattern,
                     iter,
@@ -1363,6 +1606,7 @@ impl Parser {
             self.bump();
             let (body, end) = self.parse_braced_or_do_body()?;
             return Ok(Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::Defer(body),
                 span: start.merge(end),
             });
@@ -1375,6 +1619,7 @@ impl Parser {
             self.bump();
             let (body, end) = self.parse_braced_or_do_body()?;
             return Ok(Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::Proof(body),
                 span: start.merge(end),
             });
@@ -1387,6 +1632,7 @@ impl Parser {
             let value = self.parse_expr()?;
             let span = target_span.merge(value.span);
             let stmt = Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::Assign {
                     target: AssignTarget::StructFields(fields),
                     op: AssignOp::Assign,
@@ -1409,6 +1655,7 @@ impl Parser {
             let value = self.parse_expr()?;
             let span = start.merge(value.span);
             let stmt = Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::TypedLet { name, ty, value },
                 span,
             };
@@ -1466,6 +1713,7 @@ impl Parser {
                 AssignTarget::Multi(lhs_exprs)
             };
             let stmt = Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::Assign {
                     target,
                     op: AssignOp::Assign,
@@ -1533,6 +1781,7 @@ impl Parser {
             let value = self.parse_expr()?;
             let span = start.merge(value.span);
             let stmt = Stmt {
+                attrs: Vec::new(),
                 kind: StmtKind::Assign {
                     target: AssignTarget::Expr(expr),
                     op,
@@ -1545,6 +1794,7 @@ impl Parser {
 
         let span = expr.span;
         let stmt = Stmt {
+            attrs: Vec::new(),
             kind: StmtKind::Expr(expr),
             span,
         };
@@ -1641,6 +1891,7 @@ impl Parser {
         };
         let span = stmt.span.merge(guard_end);
         Ok(Stmt {
+            attrs: Vec::new(),
             kind: StmtKind::Expr(Expr {
                 kind: ExprKind::If {
                     cond: Box::new(IfCond::Expr(cond_expr)),
@@ -1937,11 +2188,13 @@ impl Parser {
                     kind: ExprKind::If {
                         cond: Box::new(IfCond::Expr(lhs)),
                         then_branch: vec![Stmt {
+                            attrs: Vec::new(),
                             span: then_expr.span,
                             kind: StmtKind::Expr(then_expr),
                         }],
                         elsifs: Vec::new(),
                         else_branch: Some(vec![Stmt {
+                            attrs: Vec::new(),
                             span: else_expr.span,
                             kind: StmtKind::Expr(else_expr),
                         }]),
@@ -2165,7 +2418,8 @@ impl Parser {
                     span,
                 })
             }
-            TokenKind::Pipe => self.parse_lambda(),
+            TokenKind::Pipe | TokenKind::PipePipe => self.parse_lambda(),
+            TokenKind::KwDo => self.parse_do_lambda(),
             TokenKind::Ident(s) if s == "forall" => self.parse_forall(),
             _ => self.parse_postfix(),
         }
@@ -2196,34 +2450,123 @@ impl Parser {
                 | TokenKind::DotDotEq
                 | TokenKind::DotDotDot
                 | TokenKind::Pipe
+                | TokenKind::PipePipe
                 | TokenKind::KwMatch
                 | TokenKind::KwCase
                 | TokenKind::KwYield
         )
     }
 
-    fn parse_lambda(&mut self) -> Result<Expr, ()> {
-        let start = self.expect(TokenKind::Pipe, "`|`")?.span;
+    fn parse_do_lambda(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(TokenKind::KwDo, "`do`")?.span;
         let mut params = Vec::new();
-        while !matches!(self.peek_kind(), TokenKind::Pipe | TokenKind::Eof) {
-            let (p, _) = self.expect_ident("lambda parameter")?;
-            params.push(p);
-            if matches!(self.peek_kind(), TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
+        let mut param_types = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::PipePipe) {
+            self.bump();
+        } else if matches!(self.peek_kind(), TokenKind::Pipe) {
+            self.bump();
+            while !matches!(self.peek_kind(), TokenKind::Pipe | TokenKind::Eof) {
+                let (p, _) = self.expect_ident("block parameter")?;
+                let pty = if matches!(self.peek_kind(), TokenKind::Colon) {
+                    self.bump();
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                params.push(p);
+                param_types.push(pty);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
             }
+            self.expect(TokenKind::Pipe, "`|`")?;
         }
-        self.expect(TokenKind::Pipe, "`|`")?;
-        let body = self.parse_expr()?;
-        let span = start.merge(body.span);
+        let stmts = self.parse_block_until_end()?;
+        let end = self.expect(TokenKind::KwEnd, "`end` for `do` block")?.span;
+        let span = start.merge(end);
         Ok(Expr {
             kind: ExprKind::Lambda {
                 params,
-                body: Box::new(body),
+                param_types,
+                ret_ty: None,
+                body: Box::new(Expr {
+                    kind: ExprKind::Nil,
+                    span,
+                }),
+                block_body: Some(stmts),
             },
             span,
         })
+    }
+
+    fn parse_lambda(&mut self) -> Result<Expr, ()> {
+        let mut params = Vec::new();
+        let mut param_types = Vec::new();
+        let start = if matches!(self.peek_kind(), TokenKind::PipePipe) {
+            self.bump().span
+        } else {
+            let s = self.expect(TokenKind::Pipe, "`|`")?.span;
+            while !matches!(self.peek_kind(), TokenKind::Pipe | TokenKind::Eof) {
+                let (p, _) = self.expect_ident("lambda parameter")?;
+                let pty = if matches!(self.peek_kind(), TokenKind::Colon) {
+                    self.bump();
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                params.push(p);
+                param_types.push(pty);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::Pipe, "`|`")?;
+            s
+        };
+
+        let ret_ty = if matches!(self.peek_kind(), TokenKind::Arrow) {
+            self.bump();
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+
+        if matches!(self.peek_kind(), TokenKind::KwDo) {
+            self.bump();
+            let stmts = self.parse_block_until_end()?;
+            let end = self.expect(TokenKind::KwEnd, "`end` for lambda block")?.span;
+            let span = start.merge(end);
+            Ok(Expr {
+                kind: ExprKind::Lambda {
+                    params,
+                    param_types,
+                    ret_ty,
+                    body: Box::new(Expr {
+                        kind: ExprKind::Nil,
+                        span,
+                    }),
+                    block_body: Some(stmts),
+                },
+                span,
+            })
+        } else {
+            let body = self.parse_expr()?;
+            let span = start.merge(body.span);
+            Ok(Expr {
+                kind: ExprKind::Lambda {
+                    params,
+                    param_types,
+                    ret_ty,
+                    body: Box::new(body),
+                    block_body: None,
+                },
+                span,
+            })
+        }
     }
 
     fn parse_forall(&mut self) -> Result<Expr, ()> {
@@ -2568,6 +2911,7 @@ impl Parser {
                 let blk = Block {
                     params: vec!["__it".to_string()],
                     body: vec![Stmt {
+                        attrs: Vec::new(),
                         kind: StmtKind::Expr(Expr {
                             kind: ExprKind::FieldAccess {
                                 base: Box::new(Expr {
@@ -3114,8 +3458,13 @@ impl Parser {
         self.skip_newlines();
 
         let mut arms = Vec::new();
-        while matches!(self.peek_kind(), TokenKind::KwWhen) {
-            let astart = self.bump().span;
+        while matches!(self.peek_kind(), TokenKind::KwWhen) || self.looks_like_attributed_when() {
+            let aattrs = self.parse_attributes()?;
+            let astart = aattrs
+                .first()
+                .map(|a| a.span)
+                .unwrap_or_else(|| self.peek().span);
+            self.expect(TokenKind::KwWhen, "`when`")?;
             let pattern = self.parse_when_pattern()?;
             if matches!(self.peek_kind(), TokenKind::KwThen) {
                 self.bump();
@@ -3123,6 +3472,7 @@ impl Parser {
             let body = self.parse_block_until_end()?;
             let aend = self.tokens[self.pos.saturating_sub(1)].span;
             arms.push(MatchArm {
+                attrs: aattrs,
                 pattern,
                 body,
                 span: astart.merge(aend),
@@ -3168,17 +3518,33 @@ impl Parser {
             });
         }
         let mut expr = self.parse_primary()?;
-        while matches!(self.peek_kind(), TokenKind::ColonColon) {
-            self.bump();
-            let (member, mspan) = self.expect_ident_like("path member")?;
-            let span = expr.span.merge(mspan);
-            expr = Expr {
-                kind: ExprKind::Path {
-                    base: Box::new(expr),
-                    member,
-                },
-                span,
-            };
+        loop {
+            if matches!(self.peek_kind(), TokenKind::ColonColon) {
+                self.bump();
+                let (member, mspan) = self.expect_ident_like("path member")?;
+                let span = expr.span.merge(mspan);
+                expr = Expr {
+                    kind: ExprKind::Path {
+                        base: Box::new(expr),
+                        member,
+                    },
+                    span,
+                };
+            } else if matches!(self.peek_kind(), TokenKind::Dot) {
+                self.bump();
+                let (field, fspan) = self.expect_ident_like("constant or field name")?;
+                let span = expr.span.merge(fspan);
+                expr = Expr {
+                    kind: ExprKind::FieldAccess {
+                        base: Box::new(expr),
+                        field,
+                        safe_nav: false,
+                    },
+                    span,
+                };
+            } else {
+                break;
+            }
         }
         Ok(expr)
     }
@@ -3202,6 +3568,35 @@ impl Parser {
                     kind: ExprKind::Ident(first),
                     span: first_span,
                 };
+                if matches!(self.peek_kind(), TokenKind::Dot) {
+                    while matches!(self.peek_kind(), TokenKind::Dot) {
+                        self.bump();
+                        let (field, fspan) = self.expect_ident_like("constant or field name")?;
+                        let span = expr.span.merge(fspan);
+                        expr = Expr {
+                            kind: ExprKind::FieldAccess {
+                                base: Box::new(expr),
+                                field,
+                                safe_nav: false,
+                            },
+                            span,
+                        };
+                    }
+                    if matches!(
+                        self.peek_kind(),
+                        TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::DotDotDot
+                    ) {
+                        let op_kind = self.bump().kind;
+                        let inclusive = matches!(op_kind, TokenKind::DotDot | TokenKind::DotDotEq);
+                        let end = self.parse_pattern_bound_expr()?;
+                        return Ok(Pattern::Range {
+                            start: Box::new(expr),
+                            end: Box::new(end),
+                            inclusive,
+                        });
+                    }
+                    return Ok(Pattern::Literal(expr));
+                }
                 while matches!(self.peek_kind(), TokenKind::ColonColon) {
                     self.bump();
                     let (seg, seg_span) = self.expect_ident("pattern segment")?;
@@ -3476,7 +3871,10 @@ fn expr_references_unbound_it(expr: &Expr) -> bool {
             block,
             ..
         } => {
-            if expr_references_unbound_it(callee)
+            // A direct call `it(...)` (e.g. RSpec `describe("...") do it("...") do ... end end`)
+            // invokes a function named `it`, rather than referencing an implicit `it` block parameter.
+            let callee_is_it_fn_call = matches!(&callee.kind, ExprKind::Ident(n) if n == "it");
+            if (!callee_is_it_fn_call && expr_references_unbound_it(callee))
                 || args.iter().any(|a| expr_references_unbound_it(&a.value))
             {
                 return true;
@@ -3562,8 +3960,17 @@ fn expr_references_unbound_it(expr: &Expr) -> bool {
                 OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => false,
             }
         }
-        ExprKind::Lambda { params, body } => {
-            !params.iter().any(|p| p == "it") && expr_references_unbound_it(body)
+        ExprKind::Lambda {
+            params,
+            body,
+            block_body,
+            ..
+        } => {
+            !params.iter().any(|p| p == "it")
+                && (expr_references_unbound_it(body)
+                    || block_body
+                        .as_ref()
+                        .is_some_and(|s| block_references_unbound_it(s)))
         }
         ExprKind::TrustedBlock { body, .. } => block_references_unbound_it(body),
         ExprKind::Forall { var, domain, body } => {
@@ -3664,6 +4071,7 @@ end
         match first_fn(src).body.expect("expected fn body") {
             FnBody::Block(stmts) => stmts,
             FnBody::Expr(e) => vec![Stmt {
+                attrs: Vec::new(),
                 span: e.span,
                 kind: StmtKind::Expr(e),
             }],
@@ -4871,5 +5279,174 @@ end
             },
             other => panic!("expected Regular, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_structured_cfg_attributes_across_items_methods_imports_and_stmts() {
+        let src = r#"
+module CfgParseTest
+
+#[cfg(unix)]
+import std.os.sys
+
+#[cfg(all(os = "linux", arch = "x86_64", not(no_alloc)))]
+const MAGIC: Int64 = 42
+
+#[cfg(any(os = "linux", os = "macos"))]
+struct PlatformFd
+  #[cfg(unix)]
+  fd: Int32
+  #[cfg(windows)]
+  handle: Int64
+end
+
+#[cfg(windows)]
+extern_spec("ws2_32", link: "ws2_32")
+  def closesocket(s: Int64) -> Int32
+end
+
+extern_spec("dm_rt")
+  def dm_common() -> Int32
+  #[cfg(unix)]
+  def dm_posix_only() -> Int32
+  #[cfg(windows)]
+  def dm_win_only() -> Int32
+end
+
+impl PlatformFd
+  #[cfg(unix)]
+  def close_it -> Int32
+    @fd
+  end
+
+  #[cfg(not(unix))]
+  def close_it -> Int32
+    0_i32
+  end
+end
+
+extend Int64
+  #[cfg(family = "unix")]
+  def plat_tag -> Int64
+    1
+  end
+end
+
+def pick_sep -> Str
+  #[cfg(windows)]
+  return "\\"
+  #[cfg(not(windows))]
+  return "/"
+end
+"#;
+        let prog = parse_str(src).expect("should parse all #[cfg(...)] constructs");
+        assert_eq!(prog.directives.len(), 1);
+        assert_eq!(prog.directives[0].attrs().len(), 1);
+        assert_eq!(
+            prog.directives[0].attrs()[0].cfg,
+            Some(CfgPredicate::Flag("unix".into()))
+        );
+
+        // Const has all(os="linux", arch="x86_64", not(no_alloc))
+        assert_eq!(
+            prog.items[0].attrs[0].cfg,
+            Some(CfgPredicate::All(vec![
+                CfgPredicate::KeyValue {
+                    key: "os".into(),
+                    value: "linux".into()
+                },
+                CfgPredicate::KeyValue {
+                    key: "arch".into(),
+                    value: "x86_64".into()
+                },
+                CfgPredicate::Not(Box::new(CfgPredicate::Flag("no_alloc".into()))),
+            ]))
+        );
+
+        // extern_spec("dm_rt") has 3 abstract methods with individual #[cfg] attrs
+        let dm_rt = prog
+            .items
+            .iter()
+            .find_map(|i| match &i.kind {
+                ItemKind::ExternSpec(es) if es.lib_name == "dm_rt" => Some(es),
+                _ => None,
+            })
+            .expect("dm_rt extern_spec");
+        assert_eq!(dm_rt.methods.len(), 3);
+        assert!(dm_rt.methods[0].attrs.is_empty());
+        assert_eq!(
+            dm_rt.methods[1].attrs[0].cfg,
+            Some(CfgPredicate::Flag("unix".into()))
+        );
+        assert_eq!(
+            dm_rt.methods[2].attrs[0].cfg,
+            Some(CfgPredicate::Flag("windows".into()))
+        );
+
+        // pick_sep has 2 statements with #[cfg] attrs
+        let pick_sep = prog
+            .items
+            .iter()
+            .find_map(|i| match &i.kind {
+                ItemKind::Fn(f) if f.name == "pick_sep" => Some(f),
+                _ => None,
+            })
+            .expect("pick_sep");
+        let FnBody::Block(stmts) = pick_sep.body.as_ref().unwrap() else {
+            panic!("expected block");
+        };
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(
+            stmts[0].attrs[0].cfg,
+            Some(CfgPredicate::Flag("windows".into()))
+        );
+        assert_eq!(
+            stmts[1].attrs[0].cfg,
+            Some(CfgPredicate::Not(Box::new(CfgPredicate::Flag(
+                "windows".into()
+            ))))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_cfg_predicates() {
+        assert!(parse_str("#[cfg]\ndef f -> Int64\n  1\nend\n").is_err());
+        assert!(parse_str("#[cfg()]\ndef f -> Int64\n  1\nend\n").is_err());
+        assert!(parse_str("#[cfg(not(unix, windows))]\ndef f -> Int64\n  1\nend\n").is_err());
+        assert!(parse_str("#[cfg(os = 123)]\ndef f -> Int64\n  1\nend\n").is_err());
+        assert!(parse_str("#[cfg(foo(unix))]\ndef f -> Int64\n  1\nend\n").is_err());
+    }
+
+    #[test]
+    fn parses_fn_types_lambdas_and_mem_size_of() {
+        let src = r#"
+module FnAndMemParse
+
+struct Route
+  handler: Fn(Int64, Int64) -> Int64
+  alt: (Int64) -> Bool
+  ffi_cb: FnPtr(RawPtr) -> Int32
+  thunk: Fn() -> Int64
+end
+
+def apply(f: Fn(Int64) -> Int64, x: Int64) -> Int64
+  g = || 42
+  h = |a: Int64, b: Int64| -> Int64 do
+    s = a + b
+    s
+  end
+  sz = Mem.size_of[Route]()
+  al = Mem.align_of[Route]()
+  f(x) + g() + h(1, 2) + sz.to_i64 + al.to_i64
+end
+"#;
+        let prog = parse_str(src).expect("should parse Fn types, lambdas, and Mem.size_of[T]()");
+        let ItemKind::Struct(st) = &prog.items[0].kind else {
+            panic!("expected struct");
+        };
+        assert!(matches!(&st.fields[0].ty.kind, TypeKind::Fn { params, .. } if params.len() == 2));
+        assert!(matches!(&st.fields[1].ty.kind, TypeKind::Fn { params, .. } if params.len() == 1));
+        assert!(matches!(&st.fields[2].ty.kind, TypeKind::Fn { params, .. } if params.len() == 1));
+        assert!(matches!(&st.fields[3].ty.kind, TypeKind::Fn { params, .. } if params.is_empty()));
     }
 }

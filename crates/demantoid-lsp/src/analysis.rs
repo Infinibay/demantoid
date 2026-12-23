@@ -171,10 +171,13 @@ impl DocState {
             .and_then(|p| p.parent())
             .unwrap_or_else(|| Path::new("."));
 
+        let mut filtered_program = program.clone();
+        filter_cfg(&mut filtered_program, &CfgContext::host());
+
         let mut visited = HashSet::new();
         let mut imported_files = Vec::new();
         if let Err(diags) = collect_imports_for_lsp(
-            &program,
+            &filtered_program,
             base_dir,
             std_root,
             &mut visited,
@@ -188,7 +191,7 @@ impl DocState {
             imported_files.iter().map(|f| f.program.clone()).collect();
         self.imported = imported_files;
 
-        match check_with_imports(program, imported_programs) {
+        match check_with_imports(filtered_program, imported_programs) {
             Ok(_) => Vec::new(),
             Err(diags) => diags,
         }
@@ -218,7 +221,7 @@ fn collect_imports_for_lsp(
                         *span,
                     )]
                 })?;
-                let parsed = parse_str(&src).map_err(|errs| {
+                let mut parsed = parse_str(&src).map_err(|errs| {
                     // Attribute parse errors inside an imported file to the import directive span
                     errs.into_iter()
                         .map(|d| {
@@ -229,6 +232,7 @@ fn collect_imports_for_lsp(
                         })
                         .collect::<Vec<_>>()
                 })?;
+                filter_cfg(&mut parsed, &CfgContext::host());
                 let sub_dir = file_path.parent().unwrap_or(base_dir);
                 collect_imports_for_lsp(&parsed, sub_dir, std_root, visited, out)?;
                 let line_index = LineIndex::new(&src);
@@ -306,6 +310,10 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
             .map(format_type_expr)
             .collect::<Vec<_>>()
             .join(" + "),
+        TypeKind::Fn { params, ret } => {
+            let ps: Vec<String> = params.iter().map(format_type_expr).collect();
+            format!("Fn({}) -> {}", ps.join(", "), format_type_expr(ret))
+        }
     }
 }
 

@@ -1,0 +1,423 @@
+//! Core memory allocation, overflow-checked sizing, generational pool (`DmPool`),
+//! and scoped bump arena (`DmRegion`).
+
+use core::ffi::c_void;
+use core::ptr;
+
+use crate::string::{dm_str_write_ptr_len, DmStr, DmString, DM_TAG_REGION};
+
+extern "C" {
+    pub(crate) fn malloc(size: usize) -> *mut c_void;
+    pub(crate) fn calloc(nmemb: usize, size: usize) -> *mut c_void;
+    pub(crate) fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
+    pub(crate) fn free(ptr: *mut c_void);
+}
+
+#[inline(never)]
+#[cold]
+pub(crate) fn dm_oom_abort(what: &str) -> ! {
+    eprintln!("demantoid: allocation overflow or out of memory in {what}");
+    std::process::abort();
+}
+
+#[inline(never)]
+#[cold]
+pub(crate) fn dm_str_oob_abort(idx: usize, len: usize) -> ! {
+    eprintln!("demantoid: byte index {idx} out of bounds (len={len})");
+    std::process::abort();
+}
+
+#[inline(never)]
+#[cold]
+pub(crate) fn dm_array_oob_abort(idx: usize, len: usize) -> ! {
+    eprintln!("demantoid: Array index {idx} out of bounds (size={len})");
+    std::process::abort();
+}
+
+#[inline]
+pub(crate) fn dm_checked_add_size(a: usize, b: usize, what: &str) -> usize {
+    match a.checked_add(b) {
+        Some(v) => v,
+        None => dm_oom_abort(what),
+    }
+}
+
+#[inline]
+pub(crate) fn dm_checked_mul_size(a: usize, b: usize, what: &str) -> usize {
+    match a.checked_mul(b) {
+        Some(v) => v,
+        None => dm_oom_abort(what),
+    }
+}
+
+#[inline]
+pub(crate) fn dm_grow_cap(cur: usize, min_cap: usize, floor_cap: usize, what: &str) -> usize {
+    let mut cap = if cur < floor_cap { floor_cap } else { cur };
+    while cap < min_cap {
+        if cap > usize::MAX / 2 {
+            cap = min_cap;
+            break;
+        }
+        cap *= 2;
+    }
+    if cap < min_cap {
+        dm_oom_abort(what);
+    }
+    cap
+}
+
+// ==================== DmPool & DmHandle (Generational Arena) ====================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmHandle {
+    pub idx: u32,
+    pub gen: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DmPool {
+    /// Each slot: `[u32 gen][u8 alive][3B pad][elem_size bytes]` padded to 8B.
+    pub slots: *mut u8,
+    pub slot_stride: usize,
+    pub elem_size: usize,
+    pub len: usize,
+    pub cap: usize,
+}
+
+const DM_POOL_HEADER_SIZE: usize = 8;
+
+#[inline(never)]
+#[cold]
+fn dm_pool_invalid_abort(h: DmHandle) -> ! {
+    eprintln!(
+        "demantoid: stale or invalid Handle(idx={}, gen={})",
+        h.idx, h.gen
+    );
+    std::process::abort();
+}
+
+#[no_mangle]
+pub extern "C" fn dm_pool_new(elem_size: usize) -> DmPool {
+    let es = if elem_size != 0 { elem_size } else { 1 };
+    let raw = dm_checked_add_size(DM_POOL_HEADER_SIZE, es, "dm_pool_new");
+    let slot_stride = dm_checked_add_size(raw, 7, "dm_pool_new") & !7usize;
+    DmPool {
+        slots: ptr::null_mut(),
+        slot_stride,
+        elem_size: es,
+        len: 0,
+        cap: 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_pool_insert(p: *mut DmPool, elem: *const c_void) -> DmHandle {
+    let pool = &mut *p;
+    for i in 0..pool.cap {
+        let slot = pool.slots.add(i * pool.slot_stride);
+        if *slot.add(4) == 0 {
+            let mut gen = ptr::read_unaligned(slot as *const u32);
+            if gen == 0 {
+                gen = 1;
+            }
+            ptr::write_unaligned(slot as *mut u32, gen);
+            *slot.add(4) = 1;
+            ptr::copy_nonoverlapping(
+                elem as *const u8,
+                slot.add(DM_POOL_HEADER_SIZE),
+                pool.elem_size,
+            );
+            pool.len += 1;
+            return DmHandle {
+                idx: i as u32,
+                gen,
+            };
+        }
+    }
+
+    let old_cap = pool.cap;
+    if old_cap >= u32::MAX as usize {
+        dm_oom_abort("dm_pool_insert");
+    }
+    let mut new_cap = dm_grow_cap(old_cap, old_cap + 1, 16, "dm_pool_insert");
+    if new_cap > u32::MAX as usize {
+        new_cap = u32::MAX as usize;
+    }
+    let bytes = dm_checked_mul_size(new_cap, pool.slot_stride, "dm_pool_insert");
+    let nslots = realloc(pool.slots as *mut c_void, bytes) as *mut u8;
+    if nslots.is_null() {
+        dm_oom_abort("dm_pool_insert");
+    }
+    pool.slots = nslots;
+    ptr::write_bytes(
+        pool.slots.add(old_cap * pool.slot_stride),
+        0,
+        (new_cap - old_cap) * pool.slot_stride,
+    );
+    pool.cap = new_cap;
+
+    let slot = pool.slots.add(old_cap * pool.slot_stride);
+    let gen: u32 = 1;
+    ptr::write_unaligned(slot as *mut u32, gen);
+    *slot.add(4) = 1;
+    ptr::copy_nonoverlapping(
+        elem as *const u8,
+        slot.add(DM_POOL_HEADER_SIZE),
+        pool.elem_size,
+    );
+    pool.len += 1;
+    DmHandle {
+        idx: old_cap as u32,
+        gen,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_pool_contains(p: *const DmPool, h: DmHandle) -> bool {
+    let pool = &*p;
+    if (h.idx as usize) >= pool.cap {
+        return false;
+    }
+    let slot = pool.slots.add((h.idx as usize) * pool.slot_stride);
+    if *slot.add(4) == 0 {
+        return false;
+    }
+    let gen = ptr::read_unaligned(slot as *const u32);
+    gen == h.gen
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_pool_get_ptr(p: *const DmPool, h: DmHandle) -> *mut c_void {
+    if !dm_pool_contains(p, h) {
+        dm_pool_invalid_abort(h);
+    }
+    let pool = &*p;
+    pool.slots
+        .add((h.idx as usize) * pool.slot_stride + DM_POOL_HEADER_SIZE) as *mut c_void
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_pool_remove(p: *mut DmPool, h: DmHandle) -> bool {
+    if !dm_pool_contains(p, h) {
+        return false;
+    }
+    let pool = &mut *p;
+    let slot = pool.slots.add((h.idx as usize) * pool.slot_stride);
+    let mut gen = ptr::read_unaligned(slot as *const u32);
+    gen = gen.wrapping_add(1);
+    if gen == 0 {
+        gen = 1;
+    }
+    ptr::write_unaligned(slot as *mut u32, gen);
+    *slot.add(4) = 0;
+    pool.len -= 1;
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_pool_len(p: *const DmPool) -> usize {
+    (*p).len
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_pool_free(p: *mut DmPool) {
+    let pool = &mut *p;
+    free(pool.slots as *mut c_void);
+    pool.slots = ptr::null_mut();
+    pool.len = 0;
+    pool.cap = 0;
+}
+
+// Pointer-ABI pool shims
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_pool_new(out: *mut DmPool, elem_size: usize) {
+    *out = dm_pool_new(elem_size);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_pool_insert(
+    out: *mut DmHandle,
+    p: *mut DmPool,
+    elem: *const c_void,
+) {
+    *out = dm_pool_insert(p, elem);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_pool_contains(p: *const DmPool, h: *const DmHandle) -> bool {
+    dm_pool_contains(p, *h)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_pool_get_ptr(p: *const DmPool, h: *const DmHandle) -> *mut c_void {
+    dm_pool_get_ptr(p, *h)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_pool_remove(p: *mut DmPool, h: *const DmHandle) -> bool {
+    dm_pool_remove(p, *h)
+}
+
+// ==================== DmRegion (Scoped Bump Arena) ====================
+
+#[repr(C)]
+pub struct DmRegionChunk {
+    pub next: *mut DmRegionChunk,
+    pub cap: usize,
+    pub used: usize,
+    pub _pad: usize,
+}
+
+#[repr(C)]
+pub struct DmRegion {
+    pub head: *mut DmRegionChunk,
+    pub total_used: usize,
+}
+
+#[inline]
+unsafe fn dm_region_chunk_data(c: *mut DmRegionChunk) -> *mut u8 {
+    (c as *mut u8).add(core::mem::size_of::<DmRegionChunk>())
+}
+
+#[inline(never)]
+#[cold]
+unsafe fn dm_region_chunk_new(cap: usize) -> *mut DmRegionChunk {
+    let total = dm_checked_add_size(
+        core::mem::size_of::<DmRegionChunk>(),
+        cap,
+        "dm_region_chunk_new",
+    );
+    let c = malloc(total) as *mut DmRegionChunk;
+    if c.is_null() {
+        dm_oom_abort("dm_region_chunk_new");
+    }
+    (*c).next = ptr::null_mut();
+    (*c).cap = cap;
+    (*c).used = 0;
+    (*c)._pad = 0;
+    c
+}
+
+#[inline]
+fn dm_sanitize_align(align: usize) -> usize {
+    if align <= 8 {
+        return 8;
+    }
+    if (align & (align - 1)) == 0 {
+        return align;
+    }
+    let mut p = 8usize;
+    while p < align {
+        if p > usize::MAX / 2 {
+            dm_oom_abort("dm_region_alloc");
+        }
+        p <<= 1;
+    }
+    p
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_region_new(initial_cap: usize) -> *mut DmRegion {
+    let r = malloc(core::mem::size_of::<DmRegion>()) as *mut DmRegion;
+    if r.is_null() {
+        dm_oom_abort("dm_region_new");
+    }
+    let cap = if initial_cap < 4096 {
+        4096
+    } else {
+        initial_cap
+    };
+    (*r).head = dm_region_chunk_new(cap);
+    (*r).total_used = 0;
+    r
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_region_alloc(
+    r: *mut DmRegion,
+    size: usize,
+    align: usize,
+) -> *mut c_void {
+    let region = &mut *r;
+    let align = dm_sanitize_align(align);
+    let mut c = region.head;
+    let data = dm_region_chunk_data(c);
+    let (fits, mut aligned) = if align == 8 {
+        if (*c).used > usize::MAX - 7 {
+            (false, (*c).cap)
+        } else {
+            (true, ((*c).used + 7) & !7usize)
+        }
+    } else {
+        let cur = (data as usize).wrapping_add((*c).used);
+        if cur > usize::MAX - (align - 1) {
+            (false, (*c).cap)
+        } else {
+            let aligned_addr = (cur + (align - 1)) & !(align - 1);
+            (true, aligned_addr - (data as usize))
+        }
+    };
+
+    if !fits || aligned > (*c).cap || size > (*c).cap - aligned {
+        let min_cap = dm_checked_add_size(size, align, "dm_region_alloc");
+        let next_cap = dm_grow_cap((*c).cap, min_cap, 4096, "dm_region_alloc");
+        let nc = dm_region_chunk_new(next_cap);
+        (*nc).next = c;
+        region.head = nc;
+        c = nc;
+        if align == 8 {
+            aligned = 0;
+        } else {
+            let ndata = dm_region_chunk_data(c) as usize;
+            let aligned_addr = (ndata + (align - 1)) & !(align - 1);
+            aligned = aligned_addr - ndata;
+        }
+    }
+    let ptr_out = dm_region_chunk_data(c).add(aligned);
+    (*c).used = aligned + size;
+    region.total_used += size;
+    ptr_out as *mut c_void
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_region_alloc_string(r: *mut DmRegion, src: DmStr) -> DmString {
+    let alloc_len = dm_checked_add_size(src.len, 1, "dm_region_alloc_string");
+    let mem = dm_region_alloc(r, alloc_len, 1) as *mut u8;
+    if src.len > 0 && !src.ptr.is_null() {
+        ptr::copy_nonoverlapping(src.ptr, mem, src.len);
+    }
+    *mem.add(src.len) = 0;
+    let mut s = DmString::empty();
+    dm_str_write_ptr_len(&mut s, mem, src.len, DM_TAG_REGION);
+    s
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_region_alloc_string(
+    out: *mut DmString,
+    r: *mut DmRegion,
+    src: *const DmStr,
+) {
+    *out = dm_region_alloc_string(r, *src);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_region_used(r: *const DmRegion) -> usize {
+    (*r).total_used
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_region_free(r: *mut DmRegion) {
+    if r.is_null() {
+        return;
+    }
+    let mut c = (*r).head;
+    while !c.is_null() {
+        let next = (*c).next;
+        free(c as *mut c_void);
+        c = next;
+    }
+    free(r as *mut c_void);
+}

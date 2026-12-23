@@ -8,7 +8,7 @@ pub use analysis::{
     CalleeEnsuresFact, FnOptInfo, InlineHint, IntRangeBound, ParallelLoopInfo, ProgramAnalysis,
     Purity, ReductionOp,
 };
-pub use arch::TargetArch;
+pub use arch::{TargetAbi, TargetArch, TargetOs, TargetSpec};
 pub use config::{LtoMode, OptConfig, OptLevel, OptStats};
 pub use passes::optimize_program;
 
@@ -176,6 +176,56 @@ mod tests {
         assert_eq!(TargetArch::X86_64.vector_width_hint(OptLevel::O3), 4);
         assert_eq!(TargetArch::X86_64.interleave_count_hint(OptLevel::O3), 4);
         assert_eq!(TargetArch::X86_64.interleave_count_hint(OptLevel::O2), 2);
+
+        // Multi-OS TargetSpec triples & datalayouts
+        let win_gnu = TargetSpec::parse("x86_64-pc-windows-gnu").unwrap();
+        assert_eq!(win_gnu.arch, TargetArch::X86_64);
+        assert_eq!(win_gnu.os, TargetOs::Windows);
+        assert_eq!(win_gnu.triple(), "x86_64-pc-windows-gnu");
+        assert!(win_gnu.datalayout().starts_with("e-m:w-"));
+
+        let win_msvc = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        assert_eq!(win_msvc.triple(), "x86_64-pc-windows-msvc");
+        assert_eq!(TargetSpec::parse("windows").unwrap().os, TargetOs::Windows);
+
+        let win_arm64 = TargetSpec::parse("aarch64-pc-windows-msvc").unwrap();
+        assert_eq!(win_arm64.arch, TargetArch::Arm64);
+        assert_eq!(win_arm64.os, TargetOs::Windows);
+        assert_eq!(win_arm64.triple(), "aarch64-pc-windows-msvc");
+
+        let mac_arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        assert_eq!(mac_arm64.arch, TargetArch::Arm64);
+        assert_eq!(mac_arm64.os, TargetOs::Macos);
+        assert_eq!(mac_arm64.triple(), "aarch64-apple-darwin");
+        assert!(mac_arm64.datalayout().starts_with("e-m:o-"));
+
+        let mac_x64 = TargetSpec::parse("x86_64-apple-darwin").unwrap();
+        assert_eq!(mac_x64.arch, TargetArch::X86_64);
+        assert_eq!(mac_x64.os, TargetOs::Macos);
+        assert_eq!(mac_x64.triple(), "x86_64-apple-darwin");
+
+        let lin_x64 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(lin_x64.arch, TargetArch::X86_64);
+        assert_eq!(lin_x64.os, TargetOs::Linux);
+        assert_eq!(lin_x64.triple(), "x86_64-unknown-linux-gnu");
+
+        let lin_arm64 = TargetSpec::parse("aarch64-unknown-linux-gnu").unwrap();
+        assert_eq!(lin_arm64.arch, TargetArch::Arm64);
+        assert_eq!(lin_arm64.os, TargetOs::Linux);
+        assert_eq!(lin_arm64.triple(), "aarch64-unknown-linux-gnu");
+
+        let wasi = TargetSpec::parse("wasm32-wasi").unwrap();
+        assert_eq!(wasi.arch, TargetArch::Wasm32);
+        assert_eq!(wasi.os, TargetOs::Wasi);
+        assert_eq!(wasi.triple(), "wasm32-unknown-wasi");
+        assert!(wasi.is_wasm());
+        assert_eq!(wasi.family(), "wasm");
+
+        assert_eq!(
+            TargetSpec::parse("arm64").unwrap().with_os(TargetOs::Macos),
+            mac_arm64
+        );
+        assert!(TargetSpec::parse("x86_64-bogus").is_none());
     }
 
     #[test]

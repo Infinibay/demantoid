@@ -2,9 +2,26 @@
 
 module StdCryptoRand
 
+import std.prelude
+import std.error
+
+extern_spec("libc")
+  def rand_c_abort as "abort"
+  #[cfg(os = "linux")]
+  def os_getrandom(buf: RawPtr, buflen: Size, flags: UInt32) -> Int64 as "getrandom"
+  #[cfg(any(os = "macos", os = "freebsd"))]
+  def os_arc4random_buf(buf: RawPtr, nbytes: Size) as "arc4random_buf"
+end
+
+#[cfg(windows)]
+extern_spec("bcrypt", link: "bcrypt")
+  def win_bcrypt_gen_random(alg: RawPtr, buf: RawPtr, len: UInt32, flags: UInt32) -> Int32 as "BCryptGenRandom"
+end
+
 extern_spec("dm_rt")
-  def rt_csprng_u64 -> UInt64 as "dm_sys_csprng_u64"
   def rt_csprng_fill(buf: RawPtr, len: Int64) -> Int32 as "dm_sys_csprng_fill"
+  def rand_rt_errno -> Int32 as "dm_sys_errno"
+  def rand_rt_ptr_add(base: RawPtr, offset: UInt64) -> RawPtr as "dm_rt_ffi_ptr_add"
 end
 
 # ============================================================================
@@ -55,42 +72,169 @@ def rotl64(x: UInt64, k: UInt64) -> UInt64
 end
 
 # ============================================================================
-# Kernel CSPRNG (getrandom / /dev/urandom via dm_rt)
+# Kernel CSPRNG (Direct OS Entropy — Fail-Closed, Zero Silent Zero Fallback)
+#   - Linux: getrandom(2) with safe /dev/urandom fallback on ENOSYS
+#   - macOS / FreeBSD: arc4random_buf(3)
+#   - Windows: BCryptGenRandom (BCRYPT_USE_SYSTEM_PREFERRED_RNG)
 # ============================================================================
 
-pub def csprng_u64 -> UInt64
-  trusted(reason: "dm_sys_csprng_u64 reads 8 bytes from OS CSPRNG (getrandom/urandom) with no pointers") do
-    dm_rt.rt_csprng_u64
+def csprng_fatal_abort(err: CryptoError)
+  _ = err
+  trusted(reason: "fail-closed abort on OS CSPRNG entropy failure prevents silent zero output (CWE-338)") do
+    libc.rand_c_abort
   end
 end
 
-pub def csprng_fill!(mut buf: Array[UInt8])
-  n = buf.size.to_int
-  return if n <= 0
-  rc = trusted(reason: "dm_sys_csprng_fill writes exactly buf.size bytes into live Array[UInt8] backing storage") do
-    dm_rt.rt_csprng_fill(buf.as_mut_ptr, n)
-  end
-  if rc != 0_i32
-    i = 0
-    while i < n
-      w = csprng_u64
-      b = 0
-      while b < 8 && i < n
-        buf[i] = ((w >> (b * 8).to_u64) & 255_u64).to_u8
-        b += 1
-        i += 1
+#[cfg(os = "linux")]
+def os_csprng_fill_raw(ptr: RawPtr, len: Int64) -> Result[Int64, CryptoError]
+  return Ok(0) if len <= 0
+  return Err(CryptoError.of("CSPRNG destination buffer is null")) if Ffi.null?(ptr)
+  filled: Int64 = 0
+  while filled < len
+    cur = trusted(reason: "filled < len; advancing pointer within caller-validated buffer") do
+      dm_rt.rand_rt_ptr_add(ptr, filled.to_u64)
+    end
+    rem = (len - filled).to_u64
+    n = trusted(reason: "getrandom(2) writes at most rem bytes into live buffer [cur, cur + rem)") do
+      libc.os_getrandom(cur, rem, 0_u32)
+    end
+    if n > 0
+      filled += n
+    else
+      err = trusted(reason: "dm_sys_errno reads thread-local errno after failed getrandom(2)") do
+        dm_rt.rand_rt_errno
+      end
+      if err == 4_i32
+        # EINTR: retry interrupted syscall
+      elsif err == 38_i32
+        # ENOSYS: kernel lacks getrandom(2), fall back safely to /dev/urandom
+        rc = trusted(reason: "dm_sys_csprng_fill reads remaining bytes from /dev/urandom and fails closed on error") do
+          dm_rt.rt_csprng_fill(cur, len - filled)
+        end
+        if rc == 0_i32
+          return Ok(len)
+        else
+          return Err(CryptoError.of("OS CSPRNG (/dev/urandom) failed with errno #{0_i32 - rc}"))
+        end
+      else
+        return Err(CryptoError.of("Linux getrandom(2) failed with errno #{err}"))
       end
     end
   end
+  Ok(filled)
 end
 
+#[cfg(any(os = "macos", os = "freebsd"))]
+def os_csprng_fill_raw(ptr: RawPtr, len: Int64) -> Result[Int64, CryptoError]
+  return Ok(0) if len <= 0
+  return Err(CryptoError.of("CSPRNG destination buffer is null")) if Ffi.null?(ptr)
+  trusted(reason: "arc4random_buf fills exactly len bytes from kernel CSPRNG into live buffer") do
+    libc.os_arc4random_buf(ptr, len.to_u64)
+  end
+  Ok(len)
+end
+
+#[cfg(windows)]
+def os_csprng_fill_raw(ptr: RawPtr, len: Int64) -> Result[Int64, CryptoError]
+  return Ok(0) if len <= 0
+  return Err(CryptoError.of("CSPRNG destination buffer is null")) if Ffi.null?(ptr)
+  # BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002
+  filled: Int64 = 0
+  max_chunk: Int64 = 1073741824
+  while filled < len
+    rem = len - filled
+    chunk = if rem > max_chunk then max_chunk else rem end
+    cur = trusted(reason: "filled < len; advancing pointer within caller-validated buffer") do
+      dm_rt.rand_rt_ptr_add(ptr, filled.to_u64)
+    end
+    status = trusted(reason: "BCryptGenRandom with BCRYPT_USE_SYSTEM_PREFERRED_RNG fills chunk bytes into live buffer") do
+      bcrypt.win_bcrypt_gen_random(Ffi.null, cur, chunk.to_u32, 2_u32)
+    end
+    if status < 0_i32
+      return Err(CryptoError.of("Windows BCryptGenRandom failed with NTSTATUS #{status}"))
+    end
+    filled += chunk
+  end
+  Ok(filled)
+end
+
+#[cfg(not(any(os = "linux", os = "macos", os = "freebsd", windows)))]
+def os_csprng_fill_raw(ptr: RawPtr, len: Int64) -> Result[Int64, CryptoError]
+  return Ok(0) if len <= 0
+  return Err(CryptoError.of("CSPRNG destination buffer is null")) if Ffi.null?(ptr)
+  rc = trusted(reason: "dm_sys_csprng_fill fills len bytes from OS CSPRNG or returns negative errno") do
+    dm_rt.rt_csprng_fill(ptr, len)
+  end
+  if rc == 0_i32
+    Ok(len)
+  else
+    Err(CryptoError.of("OS CSPRNG unavailable on target #{Target.os} (rc=#{rc})"))
+  end
+end
+
+# Fallible OS CSPRNG buffer fill: returns `Ok(bytes_written)` or `Err(CryptoError)`. Never silently fills zeros.
+pub def try_fill!(mut buf: Array[UInt8]) -> Result[Int64, CryptoError]
+  n = buf.size.to_int
+  return Ok(0) if n <= 0
+  os_csprng_fill_raw(buf.as_mut_ptr, n)
+end
+
+# Fallible OS CSPRNG byte generator: returns `Ok(bytes)` of length `n` or `Err(CryptoError)`.
+pub def try_bytes(n: Int64) -> Result[Array[UInt8], CryptoError]
+  if n < 0
+    return Err(CryptoError.of("CSPRNG byte count must be non-negative (got #{n})"))
+  end
+  out = Array[UInt8].with_capacity(if n > 0 then n.to_u64 else 1_u64 end)
+  return Ok(out) if n == 0
+  out.resize!(n.to_u64, 0_u8)
+  _ = try try_fill!(mut out)
+  Ok(out)
+end
+
+# Fallible OS CSPRNG 64-bit word generator.
+pub def try_u64 -> Result[UInt64, CryptoError]
+  buf = Array[UInt8].with_capacity(8_u64)
+  buf.resize!(8_u64, 0_u8)
+  _ = try try_fill!(mut buf)
+  val: UInt64 = 0_u64
+  i = 0
+  while i < 8
+    val = val | (buf[i].to_u64 << (i * 8).to_u64)
+    i += 1
+  end
+  Ok(val)
+end
+
+# Infallible OS CSPRNG 64-bit word (aborts fail-closed if OS entropy fails; never returns silent zeros).
+pub def csprng_u64 -> UInt64
+  res = try_u64
+  if res.ok?
+    res.unwrap
+  else
+    csprng_fatal_abort(res.unwrap_err)
+    0_u64
+  end
+end
+
+# Infallible OS CSPRNG buffer fill (aborts fail-closed if OS entropy fails; never leaves silent zeros).
+pub def csprng_fill!(mut buf: Array[UInt8])
+  res = try_fill!(mut buf)
+  if res.err?
+    csprng_fatal_abort(res.unwrap_err)
+  end
+end
+
+# Infallible OS CSPRNG byte array generator (aborts fail-closed if OS entropy fails).
 pub def csprng_bytes(n: Int64) -> Array[UInt8]
   count = clamp_count(n)
-  out = Array[UInt8].with_capacity(if count > 0 then count.to_u64 else 1_u64 end)
-  return out if count == 0
-  out.resize!(count.to_u64, 0_u8)
-  csprng_fill!(mut out)
-  out
+  return Array[UInt8].new if count == 0
+  res = try_bytes(count)
+  if res.ok?
+    res.unwrap
+  else
+    csprng_fatal_abort(res.unwrap_err)
+    Array[UInt8].new
+  end
 end
 
 # Unbiased rejection sampling over [lo, hi] using OS CSPRNG (zero modulo bias)

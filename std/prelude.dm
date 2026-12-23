@@ -268,7 +268,15 @@ end
 
 impl Comparable for Float64
   pub def compare(other: Self) -> Int64
-    if self < other
+    a_nan = self.nan?
+    b_nan = other.nan?
+    if a_nan && b_nan
+      0
+    elsif a_nan
+      1
+    elsif b_nan
+      -1
+    elsif self < other
       -1
     elsif self > other
       1

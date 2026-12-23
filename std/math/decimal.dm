@@ -144,18 +144,174 @@ impl DecimalBuf
 end
 
 # ============================================================
-# Internal Helpers
+# Internal Exact 128-Bit & Rounding Helpers (Zero-Heap)
 # ============================================================
+
+struct U128
+  hi: UInt64
+  lo: UInt64
+end
+
+struct U128Div
+  q_hi: UInt64
+  q_lo: UInt64
+  rem: UInt64
+end
+
+def abs_u64(v: Int64) -> UInt64
+  if v >= 0
+    v.to_u64
+  elsif v == Int64::MIN
+    9223372036854775808_u64
+  else
+    (-v).to_u64
+  end
+end
+
+def u64_mul_wide(a: UInt64, b: UInt64) -> U128
+  mask32: UInt64 = 0xFFFFFFFF_u64
+  a0 = a & mask32
+  a1 = a >> 32_u64
+  b0 = b & mask32
+  b1 = b >> 32_u64
+
+  p00 = a0 * b0
+  p01 = a0 * b1
+  p10 = a1 * b0
+  p11 = a1 * b1
+
+  mid = (p00 >> 32_u64) + (p01 & mask32) + (p10 & mask32)
+  lo = (p00 & mask32) | ((mid & mask32) << 32_u64)
+  hi = p11 + (p01 >> 32_u64) + (p10 >> 32_u64) + (mid >> 32_u64)
+  U128.new(hi: hi, lo: lo)
+end
+
+def u128_cmp(a: U128, b: U128) -> Int64
+  if a.hi < b.hi
+    -1
+  elsif a.hi > b.hi
+    1
+  elsif a.lo < b.lo
+    -1
+  elsif a.lo > b.lo
+    1
+  else
+    0
+  end
+end
+
+# Exact 128-bit unsigned division by `d` (valid for 1 <= d < 2^63, e.g. powers of 10 up to 10^9).
+def u128_div_u64(n: U128, d: UInt64) -> U128Div
+  return U128Div.new(q_hi: 0_u64, q_lo: 0_u64, rem: 0_u64) if d == 0_u64
+  q_hi: UInt64 = 0_u64
+  q_lo: UInt64 = 0_u64
+  rem: UInt64 = 0_u64
+  i = 63
+  while i >= 0
+    bit = (n.hi >> i.to_u64) & 1_u64
+    rem = (rem << 1_u64) | bit
+    if rem >= d
+      rem -= d
+      q_hi = q_hi | (1_u64 << i.to_u64)
+    end
+    i -= 1
+  end
+  i = 63
+  while i >= 0
+    bit = (n.lo >> i.to_u64) & 1_u64
+    rem = (rem << 1_u64) | bit
+    if rem >= d
+      rem -= d
+      q_lo = q_lo | (1_u64 << i.to_u64)
+    end
+    i -= 1
+  end
+  U128Div.new(q_hi: q_hi, q_lo: q_lo, rem: rem)
+end
+
+def u64_to_signed_checked(mag: UInt64, neg: Bool) -> Result[Int64, DecimalError]
+  if neg
+    if mag > 9223372036854775808_u64
+      return Err(DecimalError::Overflow)
+    end
+    if mag == 9223372036854775808_u64
+      Ok(Int64::MIN)
+    else
+      Ok(0 - mag.to_i64)
+    end
+  else
+    if mag > 9223372036854775807_u64
+      return Err(DecimalError::Overflow)
+    end
+    Ok(mag.to_i64)
+  end
+end
+
+def u64_to_signed_sat(mag: UInt64, neg: Bool) -> Int64
+  if neg
+    if mag >= 9223372036854775808_u64
+      Int64::MIN
+    else
+      0 - mag.to_i64
+    end
+  else
+    if mag >= 9223372036854775807_u64
+      Int64::MAX
+    else
+      mag.to_i64
+    end
+  end
+end
+
+def checked_add_i64(a: Int64, b: Int64) -> Result[Int64, DecimalError]
+  if b > 0 && a > Int64::MAX - b
+    Err(DecimalError::Overflow)
+  elsif b < 0 && a < Int64::MIN - b
+    Err(DecimalError::Overflow)
+  else
+    Ok(a + b)
+  end
+end
+
+def checked_mul_i64_pow10(v: Int64, factor: Int64) -> Result[Int64, DecimalError]
+  return Ok(0) if v == 0
+  return Ok(v) if factor == 1
+  neg = v < 0
+  prod = u64_mul_wide(abs_u64(v), factor.to_u64)
+  if prod.hi != 0_u64
+    return Err(DecimalError::Overflow)
+  end
+  u64_to_signed_checked(prod.lo, neg)
+end
 
 def round_div_i64(num: Int64, den: Int64) -> Int64
   return 0 if den == 0
   neg = (num < 0 && den > 0) || (num > 0 && den < 0)
-  an = if num < 0 then -num else num end
-  ad = if den < 0 then -den else den end
+  an = abs_u64(num)
+  ad = abs_u64(den)
   q = an / ad
   r = an % ad
-  q_adj = if r * 2 >= ad then q + 1 else q end
-  if neg then -q_adj else q_adj end
+  q_adj = if r >= ad - r then q + 1_u64 else q end
+  u64_to_signed_sat(q_adj, neg)
+end
+
+def round_half_even_i64(num: Int64, den: Int64) -> Int64
+  return 0 if den == 0
+  neg = (num < 0 && den > 0) || (num > 0 && den < 0)
+  an = abs_u64(num)
+  ad = abs_u64(den)
+  q = an / ad
+  r = an % ad
+  other = ad - r
+  round_up = if r > other
+    true
+  elsif r == other
+    (q & 1_u64) == 1_u64
+  else
+    false
+  end
+  q_adj = if round_up then q + 1_u64 else q end
+  u64_to_signed_sat(q_adj, neg)
 end
 
 # ============================================================
@@ -205,7 +361,8 @@ impl Decimal
       return Err(DecimalError::MissingDigits)
     end
 
-    mantissa: Int64 = 0
+    limit: UInt64 = if neg then 9223372036854775808_u64 else 9223372036854775807_u64 end
+    mantissa: UInt64 = 0_u64
     scale: Int64 = 0
     seen_dot = false
     digits: Int64 = 0
@@ -218,20 +375,21 @@ impl Decimal
         end
         seen_dot = true
       elsif b >= 48_u8 && b <= 57_u8
-        d = (b - 48_u8).to_i64
+        d = (b - 48_u8).to_u64
         if seen_dot
-          if scale < 9
-            if mantissa > 900000000000000000
-              return Err(DecimalError::Overflow)
-            end
-            mantissa = mantissa * 10 + d
-            scale += 1
-          end
-        else
-          if mantissa > 900000000000000000
+          if scale >= 9
             return Err(DecimalError::Overflow)
           end
-          mantissa = mantissa * 10 + d
+          if mantissa > (limit - d) / 10_u64
+            return Err(DecimalError::Overflow)
+          end
+          mantissa = mantissa * 10_u64 + d
+          scale += 1
+        else
+          if mantissa > (limit - d) / 10_u64
+            return Err(DecimalError::Overflow)
+          end
+          mantissa = mantissa * 10_u64 + d
         end
         digits += 1
       elsif b == 95_u8
@@ -245,7 +403,7 @@ impl Decimal
     if digits == 0
       return Err(DecimalError::MissingDigits)
     end
-    final_m = if neg then -mantissa else mantissa end
+    final_m = try u64_to_signed_checked(mantissa, neg)
     Ok(Decimal.new(mantissa: final_m, scale: scale))
   end
 
@@ -277,8 +435,55 @@ impl Decimal
     Decimal.new(mantissa: rounded, scale: target)
   end
 
+  # Banker's rounding (IEEE 754 / financial half-to-even rounding) to `places` decimal places.
+  pub def round_half_even(places: Int64) -> Decimal
+    target = clamp_scale(places)
+    sc = clamp_scale(@scale)
+    if target == sc
+      return Decimal.new(mantissa: @mantissa, scale: target)
+    end
+    if target > sc
+      factor = pow10(target - sc)
+      scaled = checked_mul_i64_pow10(@mantissa, factor)
+      if scaled.ok?
+        return Decimal.new(mantissa: scaled.unwrap, scale: target)
+      else
+        return Decimal.new(mantissa: if @mantissa < 0 then Int64::MIN else Int64::MAX end, scale: target)
+      end
+    end
+    factor = pow10(sc - target)
+    rounded = round_half_even_i64(@mantissa, factor)
+    Decimal.new(mantissa: rounded, scale: target)
+  end
+
   pub def rescale(new_scale: Int64) -> Decimal
     self.round(new_scale)
+  end
+
+  pub def checked_add(other: Decimal) -> Result[Decimal, DecimalError]
+    sa = clamp_scale(@scale)
+    sb = clamp_scale(other.scale)
+    if sa == sb
+      sum = try checked_add_i64(@mantissa, other.mantissa)
+      return Ok(Decimal.new(mantissa: sum, scale: sa))
+    end
+    if sa > sb
+      factor = pow10(sa - sb)
+      scaled_b = try checked_mul_i64_pow10(other.mantissa, factor)
+      sum = try checked_add_i64(@mantissa, scaled_b)
+      return Ok(Decimal.new(mantissa: sum, scale: sa))
+    end
+    factor = pow10(sb - sa)
+    scaled_a = try checked_mul_i64_pow10(@mantissa, factor)
+    sum = try checked_add_i64(scaled_a, other.mantissa)
+    Ok(Decimal.new(mantissa: sum, scale: sb))
+  end
+
+  pub def checked_sub(other: Decimal) -> Result[Decimal, DecimalError]
+    if other.mantissa == Int64::MIN
+      return Err(DecimalError::Overflow)
+    end
+    self.checked_add(other.neg)
   end
 
   pub def add(other: Decimal) -> Decimal
@@ -299,16 +504,55 @@ impl Decimal
     self.add(other.neg)
   end
 
-  pub def mul(other: Decimal) -> Decimal
+  # Checked exact multiplication using 128-bit intermediate product (never silently overflows).
+  pub def checked_mul(other: Decimal) -> Result[Decimal, DecimalError]
     sa = clamp_scale(@scale)
     sb = clamp_scale(other.scale)
-    prod = @mantissa * other.mantissa
+    if @mantissa == 0 || other.mantissa == 0
+      drop0 = mul_drop_scale(sa, sb)
+      out_sc0 = if drop0 == 0 then sa + sb else 9 end
+      return Ok(Decimal.new(mantissa: 0, scale: out_sc0))
+    end
+    neg = (@mantissa < 0 && other.mantissa > 0) || (@mantissa > 0 && other.mantissa < 0)
+    prod = u64_mul_wide(abs_u64(@mantissa), abs_u64(other.mantissa))
     drop = mul_drop_scale(sa, sb)
     if drop == 0
-      return Decimal.new(mantissa: prod, scale: sa + sb)
+      if prod.hi != 0_u64
+        return Err(DecimalError::Overflow)
+      end
+      m = try u64_to_signed_checked(prod.lo, neg)
+      return Ok(Decimal.new(mantissa: m, scale: sa + sb))
     end
-    factor = pow10(drop)
-    Decimal.new(mantissa: round_div_i64(prod, factor), scale: 9)
+    factor = pow10(drop).to_u64
+    dv = u128_div_u64(prod, factor)
+    q_hi = dv.q_hi
+    q_lo = dv.q_lo
+    if dv.rem >= factor - dv.rem
+      if q_lo == 18446744073709551615_u64
+        q_lo = 0_u64
+        q_hi += 1_u64
+      else
+        q_lo += 1_u64
+      end
+    end
+    if q_hi != 0_u64
+      return Err(DecimalError::Overflow)
+    end
+    m = try u64_to_signed_checked(q_lo, neg)
+    Ok(Decimal.new(mantissa: m, scale: 9))
+  end
+
+  pub def mul(other: Decimal) -> Decimal
+    res = self.checked_mul(other)
+    if res.ok?
+      return res.unwrap
+    end
+    sa = clamp_scale(@scale)
+    sb = clamp_scale(other.scale)
+    drop = mul_drop_scale(sa, sb)
+    out_sc = if drop == 0 then sa + sb else 9 end
+    neg = (@mantissa < 0 && other.mantissa > 0) || (@mantissa > 0 && other.mantissa < 0)
+    Decimal.new(mantissa: if neg then Int64::MIN else Int64::MAX end, scale: out_sc)
   end
 
   pub def div(other: Decimal, target_scale: Int64) -> Result[Decimal, DecimalError]
@@ -349,23 +593,25 @@ impl Decimal
     Ok(Decimal.new(mantissa: scaled_q, scale: ts))
   end
 
+  # Overflow-free exact comparison using 128-bit scaled magnitudes.
   pub def compare(other: Decimal) -> Int64
+    if @mantissa == 0 && other.mantissa == 0
+      return 0
+    end
+    if @mantissa < 0 && other.mantissa >= 0
+      return -1
+    end
+    if @mantissa >= 0 && other.mantissa < 0
+      return 1
+    end
     sa = clamp_scale(@scale)
     sb = clamp_scale(other.scale)
-    ma = @mantissa
-    mb = other.mantissa
-    if sa > sb
-      mb = mb * pow10(sa - sb)
-    elsif sb > sa
-      ma = ma * pow10(sb - sa)
-    end
-    if ma < mb
-      -1
-    elsif ma > mb
-      1
-    else
-      0
-    end
+    fa = if sb > sa then pow10(sb - sa).to_u64 else 1_u64 end
+    fb = if sa > sb then pow10(sa - sb).to_u64 else 1_u64 end
+    wa = u64_mul_wide(abs_u64(@mantissa), fa)
+    wb = u64_mul_wide(abs_u64(other.mantissa), fb)
+    c = u128_cmp(wa, wb)
+    if @mantissa < 0 then -c else c end
   end
 
   pub def equals?(other: Decimal) -> Bool

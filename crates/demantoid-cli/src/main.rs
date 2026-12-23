@@ -7,10 +7,11 @@ use std::time::Instant;
 
 use demantoid_ast::{Diagnostic, FnBody, Item, ItemKind};
 use demantoid_codegen_llvm::{
-    compile_to_native_full, CodegenOptions, EmitTargets, LtoMode, OptLevel, OptStats, TargetArch,
+    compile_to_native_full, resolve_rust_runtime_lib, CodegenOptions, EmitTargets, LtoMode,
+    OptLevel, OptStats, TargetOs, TargetSpec,
 };
 use demantoid_parser::parse_str;
-use demantoid_typeck::load_and_check;
+use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{audit_program, verify_program, VerifyOptions};
 
 fn main() -> ExitCode {
@@ -21,7 +22,7 @@ fn main() -> ExitCode {
     }
 
     let std_root = find_project_subdir("std");
-    let rt_path = find_project_subdir("runtime").map(|p| p.join("demantoid_rt.c"));
+    let rt_path = resolve_rust_runtime_lib(std_root.as_deref().and_then(|p| p.parent()));
 
     match args[0].as_str() {
         "parse" => cmd_parse(&args[1..]),
@@ -115,13 +116,46 @@ fn cmd_parse(args: &[String]) -> ExitCode {
 }
 
 fn cmd_check(args: &[String], std_root: Option<&Path>) -> ExitCode {
-    if args.is_empty() {
+    let mut files: Vec<String> = Vec::new();
+    let mut target_spec = TargetSpec::host();
+    let mut os_override: Option<TargetOs> = None;
+    let mut cfg_test = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match try_parse_target_arg(args, &mut i, &mut target_spec, &mut os_override) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+        let cur = args[i].as_str();
+        if cur == "--test" {
+            cfg_test = true;
+            i += 1;
+            continue;
+        }
+        if cur.starts_with('-') {
+            eprintln!("error: unknown option `{cur}`");
+            return ExitCode::FAILURE;
+        }
+        files.push(cur.to_string());
+        i += 1;
+    }
+
+    if files.is_empty() {
         eprintln!("error: `dm check` requires at least one `.dm` file");
         return ExitCode::FAILURE;
     }
+
+    let resolved_target = resolve_target_spec(target_spec, os_override);
+    let cfg = resolved_target.cfg_context(false).with_test(cfg_test);
+
     let mut failed = false;
-    for path in args {
-        match load_and_check(Path::new(path), std_root) {
+    for path in &files {
+        match load_and_check_with_cfg(Path::new(path), std_root, &cfg) {
             Ok(checked) => {
                 let mod_name = checked.program.module.as_deref().unwrap_or("<anonymous>");
                 let na = if checked.no_alloc { " [no_alloc]" } else { "" };
@@ -147,9 +181,25 @@ fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut emit_cert_dir: Option<PathBuf> = None;
     let mut lock_specs: Option<PathBuf> = None;
     let mut check_lock: Option<PathBuf> = None;
+    let mut target_spec = TargetSpec::host();
+    let mut os_override: Option<TargetOs> = None;
+    let mut cfg_test = false;
 
     let mut i = 0;
     while i < args.len() {
+        match try_parse_target_arg(args, &mut i, &mut target_spec, &mut os_override) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+        if args[i] == "--test" {
+            cfg_test = true;
+            i += 1;
+            continue;
+        }
         match parse_flag_value(args, &mut i, "--emit-cert") {
             Ok(Some(val)) => {
                 emit_cert_dir = Some(PathBuf::from(val));
@@ -200,7 +250,10 @@ fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let checked = match load_and_check(Path::new(&path), std_root) {
+    let resolved_target = resolve_target_spec(target_spec, os_override);
+    let cfg = resolved_target.cfg_context(false).with_test(cfg_test);
+
+    let checked = match load_and_check_with_cfg(Path::new(&path), std_root, &cfg) {
         Ok(c) => c,
         Err(diags) => {
             render_errors(&path, &diags);
@@ -262,21 +315,42 @@ fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
 fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
     let mut json = false;
-    for a in args {
+    let mut target_spec = TargetSpec::host();
+    let mut os_override: Option<TargetOs> = None;
+    let mut cfg_test = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match try_parse_target_arg(args, &mut i, &mut target_spec, &mut os_override) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+        let a = args[i].as_str();
         if a == "--json" {
             json = true;
+            i += 1;
+        } else if a == "--test" {
+            cfg_test = true;
+            i += 1;
         } else if a.starts_with('-') {
             eprintln!("error: unknown option `{a}`");
             return ExitCode::FAILURE;
         } else {
-            file = Some(a.clone());
+            file = Some(a.to_string());
+            i += 1;
         }
     }
     let Some(path) = file else {
         eprintln!("error: `dm audit` requires a `.dm` file");
         return ExitCode::FAILURE;
     };
-    let checked = match load_and_check(Path::new(&path), std_root) {
+    let resolved_target = resolve_target_spec(target_spec, os_override);
+    let cfg = resolved_target.cfg_context(false).with_test(cfg_test);
+    let checked = match load_and_check_with_cfg(Path::new(&path), std_root, &cfg) {
         Ok(c) => c,
         Err(diags) => {
             render_errors(&path, &diags);
@@ -299,14 +373,37 @@ fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn host_target_arch() -> TargetArch {
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    {
-        TargetArch::Arm64
+fn try_parse_target_arg(
+    args: &[String],
+    i: &mut usize,
+    target_spec: &mut TargetSpec,
+    os_override: &mut Option<TargetOs>,
+) -> Result<bool, String> {
+    if let Some(val) = parse_flag_value(args, i, "--target")? {
+        let Some(spec) = TargetSpec::parse(val) else {
+            return Err(format!(
+                "unsupported target `{val}` (examples: x86_64, arm64, riscv64, wasm32, linux, macos, windows, wasm32-wasi, x86_64-pc-windows-gnu, aarch64-apple-darwin)"
+            ));
+        };
+        *target_spec = spec;
+        return Ok(true);
     }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
-    {
-        TargetArch::X86_64
+    if let Some(val) = parse_flag_value(args, i, "--os")? {
+        let Some(os) = TargetOs::from_str(val) else {
+            return Err(format!(
+                "unsupported target OS `{val}` (use linux, macos, windows, freebsd, wasi)"
+            ));
+        };
+        *os_override = Some(os);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn resolve_target_spec(spec: TargetSpec, os_override: Option<TargetOs>) -> TargetSpec {
+    match os_override {
+        Some(os) => spec.with_os(os),
+        None => spec,
     }
 }
 
@@ -474,14 +571,14 @@ impl OptOverrides {
     fn to_codegen_options(
         &self,
         default_level: OptLevel,
-        target: TargetArch,
+        target: TargetSpec,
         verified_gate: bool,
         link_libs: Vec<String>,
         link_dirs: Vec<String>,
         c_sources: Vec<PathBuf>,
     ) -> CodegenOptions {
         let level = self.opt_level.unwrap_or(default_level);
-        let mut opts = CodegenOptions::for_level(level, target);
+        let mut opts = CodegenOptions::for_target(level, target);
         // When `--verified` proved the module and opt level is -O2/-O3/-Ofast/-Os/-Oz,
         // automatically elide redundant runtime contract checks & unlock full `@llvm.assume` /
         // `range` / `willreturn` / `nofree` / `nsw`/`nuw` optimizations unless `--runtime-contracts`
@@ -528,7 +625,9 @@ impl OptOverrides {
 fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
     let mut output: Option<PathBuf> = None;
-    let mut target = host_target_arch();
+    let mut target_spec = TargetSpec::host();
+    let mut os_override: Option<TargetOs> = None;
+    let mut cfg_test = false;
     let mut verified_gate = false;
     let mut opt_overrides = OptOverrides::default();
     let mut link_libs: Vec<String> = Vec::new();
@@ -546,18 +645,9 @@ fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
             }
         }
 
-        match parse_flag_value(args, &mut i, "--target") {
-            Ok(Some(val)) => {
-                let Some(t) = TargetArch::from_str(val) else {
-                    eprintln!(
-                        "error: unsupported target `{val}` (use x86_64, x86, arm64, arm32, riscv64, wasm32)"
-                    );
-                    return ExitCode::FAILURE;
-                };
-                target = t;
-                continue;
-            }
-            Ok(None) => {}
+        match try_parse_target_arg(args, &mut i, &mut target_spec, &mut os_override) {
+            Ok(true) => continue,
+            Ok(false) => {}
             Err(msg) => {
                 eprintln!("error: {msg}");
                 return ExitCode::FAILURE;
@@ -601,6 +691,10 @@ fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
                 verified_gate = true;
                 i += 1;
             }
+            "--test" => {
+                cfg_test = true;
+                i += 1;
+            }
             other if other.starts_with("-l") && other.len() > 2 => {
                 link_libs.push(other[2..].to_string());
                 i += 1;
@@ -625,11 +719,14 @@ fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
         return ExitCode::FAILURE;
     };
     let Some(rt) = rt_path else {
-        eprintln!("error: cannot locate `runtime/demantoid_rt.c`");
+        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
         return ExitCode::FAILURE;
     };
 
-    let checked = match load_and_check(Path::new(&path), std_root) {
+    let target = resolve_target_spec(target_spec, os_override);
+    let cfg = target.cfg_context(false).with_test(cfg_test);
+
+    let checked = match load_and_check_with_cfg(Path::new(&path), std_root, &cfg) {
         Ok(c) => c,
         Err(diags) => {
             render_errors(&path, &diags);
@@ -662,7 +759,11 @@ fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
         if opt_overrides.emit_asm.is_some() {
             PathBuf::from(format!("{stem}.s"))
         } else if target.supports_native_host_link() {
-            PathBuf::from(stem)
+            if target.os == TargetOs::Windows {
+                PathBuf::from(format!("{stem}.exe"))
+            } else {
+                PathBuf::from(stem)
+            }
         } else {
             PathBuf::from(format!("{stem}.o"))
         }
@@ -703,6 +804,7 @@ fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
 fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
     let mut verified_gate = false;
+    let mut cfg_test = false;
     let mut opt_overrides = OptOverrides::default();
     let mut link_libs: Vec<String> = Vec::new();
     let mut link_dirs: Vec<String> = Vec::new();
@@ -728,6 +830,10 @@ fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> 
         match args[i].as_str() {
             "--verified" => {
                 verified_gate = true;
+                i += 1;
+            }
+            "--test" => {
+                cfg_test = true;
                 i += 1;
             }
             "-l" if i + 1 < args.len() => {
@@ -777,11 +883,16 @@ fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> 
         return ExitCode::FAILURE;
     };
     let Some(rt) = rt_path else {
-        eprintln!("error: cannot locate `runtime/demantoid_rt.c`");
+        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
         return ExitCode::FAILURE;
     };
 
-    let checked = match load_and_check(Path::new(&path), std_root) {
+    let host_target = TargetSpec::host();
+    let checked = match load_and_check_with_cfg(
+        Path::new(&path),
+        std_root,
+        &host_target.cfg_context(false).with_test(cfg_test),
+    ) {
         Ok(c) => c,
         Err(diags) => {
             render_errors(&path, &diags);
@@ -799,7 +910,7 @@ fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> 
     let tmp_bin = std::env::temp_dir().join(format!("dm_run_{}", std::process::id()));
     let opts = opt_overrides.to_codegen_options(
         OptLevel::O1,
-        host_target_arch(),
+        host_target,
         verified_gate,
         link_libs,
         link_dirs,
@@ -1025,11 +1136,16 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
         return ExitCode::FAILURE;
     };
     let Some(rt) = rt_path else {
-        eprintln!("error: cannot locate `runtime/demantoid_rt.c`");
+        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
         return ExitCode::FAILURE;
     };
 
-    let checked = match load_and_check(Path::new(&path), std_root) {
+    let target = TargetSpec::host();
+    let checked = match load_and_check_with_cfg(
+        Path::new(&path),
+        std_root,
+        &target.cfg_context(false),
+    ) {
         Ok(c) => c,
         Err(diags) => {
             render_errors(&path, &diags);
@@ -1053,7 +1169,6 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
         }
     }
 
-    let target = host_target_arch();
     let pid = std::process::id();
 
     // Compile all requested optimization levels in parallel using std::thread::scope.
@@ -1071,7 +1186,7 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
                 handles.push(scope.spawn(move || {
                     let bin_path =
                         std::env::temp_dir().join(format!("dm_bench_{}_{}", pid, idx));
-                    let mut opts = CodegenOptions::for_level(level, target);
+                    let mut opts = CodegenOptions::for_target(level, target);
                     opts.runtime_contracts = runtime_contracts_override
                         .unwrap_or(!(verified_gate && level.llvm_numeric() >= 2));
                     opts.emit_opt_report = true;
@@ -1085,7 +1200,7 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
                     opts.link_dirs = dirs_ref.clone();
                     opts.c_sources = csrc_ref.clone();
 
-                    let resolved_cpu = target.resolved_cpu(opts.cpu.as_deref(), level);
+                    let resolved_cpu = target.arch.resolved_cpu(opts.cpu.as_deref(), level);
                     let lto = opts.lto;
                     let emit = EmitTargets {
                         output_path: &bin_path,
@@ -1304,7 +1419,7 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
             .iter()
             .max_by_key(|r| (r.level.llvm_numeric(), usize::from(r.level == OptLevel::Ofast)))
         {
-            let mut rep_opts = CodegenOptions::for_level(best.level, target);
+            let mut rep_opts = CodegenOptions::for_target(best.level, target);
             rep_opts.runtime_contracts = runtime_contracts_override
                 .unwrap_or(!(verified_gate && best.level.llvm_numeric() >= 2));
             rep_opts.cpu = cpu_override.clone();
@@ -1472,12 +1587,29 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
         // Line comment `# ...` (but NOT `#[...]` attribute)
         if b == b'#' {
             if bytes.get(i + 1) == Some(&b'[') {
-                // Attribute `#[...]`: skip to matching `]`
+                // Attribute `#[...]`: skip to matching `]` while respecting string literals
                 i += 2;
-                while i < bytes.len() && bytes[i] != b']' {
-                    i += 1;
-                }
-                if i < bytes.len() {
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i += 2;
+                            } else if bytes[i] == b'"' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if bytes[i] == b'[' {
+                        depth += 1;
+                    } else if bytes[i] == b']' {
+                        depth -= 1;
+                    }
                     i += 1;
                 }
                 saw_any_code = true;
@@ -1956,11 +2088,12 @@ fn to_pascal_case(s: &str) -> String {
 
 fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
     let Some(rt) = rt_path else {
-        eprintln!("error: cannot locate `runtime/demantoid_rt.c`");
+        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
         return ExitCode::FAILURE;
     };
 
     let mut target: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
     let mut opt_overrides = OptOverrides::default();
 
     let mut i = 0;
@@ -1968,6 +2101,17 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
         match opt_overrides.try_parse_arg(args, &mut i, false) {
             Ok(true) => continue,
             Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+        match parse_flag_value(args, &mut i, "--filter") {
+            Ok(Some(val)) => {
+                filter = Some(val.to_string());
+                continue;
+            }
+            Ok(None) => {}
             Err(msg) => {
                 eprintln!("error: {msg}");
                 return ExitCode::FAILURE;
@@ -1989,11 +2133,20 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
     discover_test_files(&target, &mut test_files);
     test_files.sort();
     test_files.dedup();
+    if let Some(ref flt) = filter {
+        if target.is_dir() {
+            test_files.retain(|p| p.to_string_lossy().contains(flt.as_str()));
+        }
+    }
 
     if test_files.is_empty() {
         eprintln!(
-            "error: no `*_test.dm` files found under `{}`",
-            target.display()
+            "error: no `*_test.dm` files found under `{}`{}",
+            target.display(),
+            filter
+                .as_deref()
+                .map(|f| format!(" matching filter `{f}`"))
+                .unwrap_or_default()
         );
         return ExitCode::FAILURE;
     }
@@ -2001,9 +2154,11 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
     println!("running {} test file(s)", test_files.len());
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let host_target = TargetSpec::host();
+    let cfg = host_target.cfg_context(false).with_test(true);
     let opts = opt_overrides.to_codegen_options(
         OptLevel::O1,
-        host_target_arch(),
+        host_target,
         false,
         Vec::new(),
         Vec::new(),
@@ -2014,7 +2169,7 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
         let start = Instant::now();
         let path_str = path.to_string_lossy().to_string();
 
-        let checked = match load_and_check(path, std_root) {
+        let checked = match load_and_check_with_cfg(path, std_root, &cfg) {
             Ok(c) => c,
             Err(diags) => {
                 println!("test {} ... FAILED (typecheck)", path.display());
@@ -2048,7 +2203,11 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
             }
         }
 
-        let output = Command::new(&tmp_bin).output();
+        let mut run_cmd = Command::new(&tmp_bin);
+        if let Some(ref flt) = filter {
+            run_cmd.env("DM_TEST_FILTER", flt);
+        }
+        let output = run_cmd.output();
         let _ = fs::remove_file(&tmp_bin);
         let elapsed_ms = start.elapsed().as_millis();
 
@@ -2149,10 +2308,12 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  dm parse  <file.dm>...                      Lex & parse and report AST summary");
-    println!("  dm check  <file.dm>...                      Typecheck + MVS/View/Trait/no_alloc checks");
-    println!("  dm verify <file.dm> [--emit-cert <dir>] [--lock-specs <f>] [--check-lock <f>]");
+    println!("  dm check  <file.dm>... [--target <triple|arch|os>] [--os <linux|macos|windows|freebsd|wasi>] [--test]");
+    println!("                                              Typecheck + MVS/View/Trait/no_alloc + #[cfg] checks");
+    println!("  dm verify <file.dm> [--target <triple|arch|os>] [--os <os>] [--test] [--emit-cert <dir>]");
+    println!("                      [--lock-specs <f>] [--check-lock <f>]");
     println!("                                              Prove verified/total contracts via native Demantoid verifier");
-    println!("  dm build  <file.dm> [-o <out>] [--target x86_64|x86|arm64|arm32|riscv64|wasm32]");
+    println!("  dm build  <file.dm> [-o <out>] [--target <triple|arch|os>] [--os <linux|macos|windows|freebsd|wasi>] [--test]");
     println!("                      [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified]");
     println!("                      [--cpu <cpu>] [--features <+f1,+f2,...>] [--lto none|thin|full]");
     println!("                      [--fast-math] [--auto-parallel | --no-auto-parallel]");
@@ -2173,10 +2334,12 @@ fn print_usage() {
     println!("                      [--verified] [--runtime-contracts | --no-runtime-contracts] [--opt-report]");
     println!("                      [-l <lib>] [-L <dir>] [--c-src <file.c>] [-- <args>...]");
     println!("                                              Parallel multi-tier compile & sequential runtime benchmark");
-    println!("  dm audit  <file.dm> [--json]                Audit TCB (trusted / extern_spec / hash)");
+    println!("  dm audit  <file.dm> [--target <triple|arch|os>] [--os <os>] [--json]");
+    println!("                                              Audit TCB (trusted / extern_spec / hash)");
     println!("  dm fmt    <file.dm>... [--check]            Format `.dm` files (canonical 2-space style)");
     println!("  dm init   <dir>                             Scaffold a new Demantoid project");
-    println!("  dm test   [path] [-O0..-O3|-Os|-Oz|-Ofast]  Discover & run `*_test.dm` tests natively (default -O1)");
+    println!("  dm test   [path] [--filter <substr>] [-O0..-O3|-Os|-Oz|-Ofast]");
+    println!("                                              Discover & run `*_test.dm` tests natively with #[cfg(test)] (default -O1)");
     println!("  dm lsp                                      Start the stdio JSON-RPC 2.0 Language Server");
 }
 
@@ -2218,7 +2381,7 @@ mod tests {
         }
         let opts = ov.to_codegen_options(
             OptLevel::O2,
-            TargetArch::X86_64,
+            TargetSpec::from_arch(demantoid_codegen_llvm::TargetArch::X86_64),
             true,
             Vec::new(),
             Vec::new(),
@@ -2247,7 +2410,7 @@ mod tests {
         assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
         let opts = ov.to_codegen_options(
             OptLevel::O2,
-            TargetArch::X86_64,
+            TargetSpec::from_arch(demantoid_codegen_llvm::TargetArch::X86_64),
             false,
             Vec::new(),
             Vec::new(),
@@ -2294,7 +2457,7 @@ mod tests {
             assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
             let opts = ov.to_codegen_options(
                 OptLevel::O2,
-                TargetArch::X86_64,
+                TargetSpec::from_arch(demantoid_codegen_llvm::TargetArch::X86_64),
                 true,
                 Vec::new(),
                 Vec::new(),
@@ -2315,7 +2478,7 @@ mod tests {
         }
         let opts = ov.to_codegen_options(
             OptLevel::O2,
-            TargetArch::X86_64,
+            TargetSpec::from_arch(demantoid_codegen_llvm::TargetArch::X86_64),
             true,
             Vec::new(),
             Vec::new(),
@@ -2330,7 +2493,7 @@ mod tests {
         assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
         let opts = ov.to_codegen_options(
             OptLevel::O2,
-            TargetArch::X86_64,
+            TargetSpec::from_arch(demantoid_codegen_llvm::TargetArch::X86_64),
             true,
             Vec::new(),
             Vec::new(),
@@ -2347,12 +2510,39 @@ mod tests {
         }
         let opts = ov.to_codegen_options(
             OptLevel::O2,
-            TargetArch::X86_64,
+            TargetSpec::from_arch(demantoid_codegen_llvm::TargetArch::X86_64),
             false,
             Vec::new(),
             Vec::new(),
             Vec::new(),
         );
         assert!(!opts.runtime_contracts);
+    }
+
+    #[test]
+    fn parse_target_and_os_flag_combinations() {
+        let args = to_strings(&["--target", "arm64", "--os", "macos"]);
+        let mut spec = TargetSpec::host();
+        let mut os_ov = None;
+        let mut i = 0;
+        while i < args.len() {
+            assert!(try_parse_target_arg(&args, &mut i, &mut spec, &mut os_ov).unwrap());
+        }
+        let resolved = resolve_target_spec(spec, os_ov);
+        assert_eq!(resolved.triple(), "aarch64-apple-darwin");
+        assert_eq!(resolved.os, TargetOs::Macos);
+
+        let args2 = to_strings(&["--target=x86_64-pc-windows-gnu"]);
+        let mut spec2 = TargetSpec::host();
+        let mut os_ov2 = None;
+        let mut j = 0;
+        assert!(try_parse_target_arg(&args2, &mut j, &mut spec2, &mut os_ov2).unwrap());
+        let resolved2 = resolve_target_spec(spec2, os_ov2);
+        assert_eq!(resolved2.triple(), "x86_64-pc-windows-gnu");
+        assert_eq!(resolved2.os, TargetOs::Windows);
+
+        let bad = to_strings(&["--os", "solaris"]);
+        let mut k = 0;
+        assert!(try_parse_target_arg(&bad, &mut k, &mut spec2, &mut os_ov2).is_err());
     }
 }

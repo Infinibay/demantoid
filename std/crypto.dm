@@ -1663,9 +1663,32 @@ def hmac_sha256_with_pads_fixed32(pads: Hmac256Buf, msg: FixedArray[UInt8, 32]) 
   sha256_finish!(mut octx)
 end
 
+def zeroize_hmac256_pads!(mut pads: Hmac256Buf)
+  zeroize_fixed64!(mut pads.ipad)
+  zeroize_fixed64!(mut pads.opad)
+end
+
+def zeroize_i64_64!(mut buf: FixedArray[Int64, 64])
+  trusted(reason: "dm_crypto_zeroize scrubs 512-byte Ed25519 scalar product buffer via volatile writes") do
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 512)
+  end
+end
+
+def ct_is_zero_fixed32?(a: FixedArray[UInt8, 32]) -> Bool
+  acc: UInt8 = 0_u8
+  i = 0
+  while i < 32
+    acc = acc | a[i]
+    i += 1
+  end
+  acc == 0_u8
+end
+
 pub def hmac_sha256(key: Bytes, msg: Bytes) -> FixedArray[UInt8, 32]
   pads = hmac_sha256_pads(key)
-  hmac_sha256_with_pads(pads, msg)
+  res = hmac_sha256_with_pads(pads, msg)
+  zeroize_hmac256_pads!(mut pads)
+  res
 end
 
 pub def hmac_sha256_hex(key: Bytes, msg: Bytes) -> String
@@ -1750,9 +1773,11 @@ pub def hkdf_sha256_extract(salt: Bytes, ikm: Bytes) -> FixedArray[UInt8, 32]
   hmac_sha256(salt, ikm)
 end
 
-pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Bytes, out_len: Int64) -> Array[UInt8]
-  out = Array[UInt8].with_capacity(if out_len > 0 then out_len.to_u64 else 1_u64 end)
-  return out if out_len <= 0 || out_len > 8160
+pub def try_hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Bytes, out_len: Int64) -> Result[Array[UInt8], CryptoError]
+  if out_len <= 0 || out_len > 8160
+    return Err(CryptoError.invalid_input("hkdf_sha256_expand: out_len must be in 1..=8160 (got #{out_len})"))
+  end
+  out = Array[UInt8].with_capacity(out_len.to_u64)
 
   prk_b = trusted(reason: "borrowing 32-byte PRK FixedArray as Bytes slice") do
     Ffi.bytes_from_ptr(prk.as_ptr, 32)
@@ -1782,6 +1807,7 @@ pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Bytes, out_len: Int
     msg.push!(counter.to_u8)
 
     prev = hmac_sha256_with_pads(pads, msg.as_bytes)
+    zeroize!(mut msg)
     has_prev = true
 
     j = 0
@@ -1792,7 +1818,20 @@ pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Bytes, out_len: Int
     counter += 1
   end
   zeroize_fixed32!(mut prev)
-  out
+  zeroize_hmac256_pads!(mut pads)
+  Ok(out)
+end
+
+pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Bytes, out_len: Int64) -> Array[UInt8]
+  res = try_hkdf_sha256_expand(prk, info, out_len)
+  if res.ok? then res.unwrap else Array[UInt8].new end
+end
+
+pub def try_hkdf_sha256(salt: Bytes, ikm: Bytes, info: Bytes, out_len: Int64) -> Result[Array[UInt8], CryptoError]
+  prk = hkdf_sha256_extract(salt, ikm)
+  res = try_hkdf_sha256_expand(prk, info, out_len)
+  zeroize_fixed32!(mut prk)
+  res
 end
 
 pub def hkdf_sha256(salt: Bytes, ikm: Bytes, info: Bytes, out_len: Int64) -> Array[UInt8]
@@ -1807,9 +1846,14 @@ pub def hkdf_sha256_hex(salt: Bytes, ikm: Bytes, info: Bytes, out_len: Int64) ->
   bytes_to_hex(raw.as_bytes)
 end
 
-pub def pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> Array[UInt8]
-  out = Array[UInt8].with_capacity(if dk_len > 0 then dk_len.to_u64 else 1_u64 end)
-  return out if dk_len <= 0 || iterations <= 0
+pub def try_pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> Result[Array[UInt8], CryptoError]
+  if iterations <= 0
+    return Err(CryptoError.invalid_input("pbkdf2_sha256: iterations must be >= 1"))
+  end
+  if dk_len <= 0
+    return Err(CryptoError.invalid_input("pbkdf2_sha256: dk_len must be >= 1"))
+  end
+  out = Array[UInt8].with_capacity(dk_len.to_u64)
 
   pads = hmac_sha256_pads(password)
   slen = salt.size.to_int
@@ -1850,9 +1894,16 @@ pub def pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_len: I
     end
     zeroize_fixed32!(mut u)
     zeroize_fixed32!(mut t)
+    zeroize!(mut sb)
     blk += 1
   end
-  out
+  zeroize_hmac256_pads!(mut pads)
+  Ok(out)
+end
+
+pub def pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> Array[UInt8]
+  res = try_pbkdf2_sha256(password, salt, iterations, dk_len)
+  if res.ok? then res.unwrap else Array[UInt8].new end
 end
 
 pub def pbkdf2_sha256_hex(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> String
@@ -2718,6 +2769,21 @@ pub def x25519(scalar: FixedArray[UInt8, 32], u_coord: FixedArray[UInt8, 32]) ->
   fe_pack(fe_mul(a, fe_inv(c)))
 end
 
+# Safe X25519 key agreement enforcing RFC 7748 Section 6.1 contributory check:
+# rejects low-order peer points that produce an all-zero shared secret.
+pub def try_x25519(scalar: FixedArray[UInt8, 32], u_coord: FixedArray[UInt8, 32]) -> Result[FixedArray[UInt8, 32], CryptoError]
+  shared = x25519(scalar, u_coord)
+  if ct_is_zero_fixed32?(shared)
+    zeroize_fixed32!(mut shared)
+    return Err(CryptoError.weak_key("x25519: all-zero shared secret rejected (low-order peer public key, RFC 7748 §6.1)"))
+  end
+  Ok(shared)
+end
+
+pub def x25519_valid_shared?(shared: FixedArray[UInt8, 32]) -> Bool
+  !ct_is_zero_fixed32?(shared)
+end
+
 pub def x25519_public_key(secret: FixedArray[UInt8, 32]) -> FixedArray[UInt8, 32]
   base: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   base[0] = 9_u8
@@ -3103,10 +3169,13 @@ pub def ed25519_sign(seed: FixedArray[UInt8, 32], msg: Bytes) -> FixedArray[UInt
     i += 1
   end
 
+  zeroize_i64_64!(mut x)
   zeroize_fixed64!(mut h)
   zeroize_fixed32!(mut a)
   zeroize_fixed64!(mut r_digest)
   zeroize_fixed32!(mut r_scalar)
+  zeroize_fixed64!(mut k_digest)
+  zeroize_fixed32!(mut k_scalar)
   sig
 end
 

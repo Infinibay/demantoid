@@ -553,7 +553,7 @@ pub fn analyze_program(
             || prog
                 .directives
                 .iter()
-                .any(|d| matches!(d, Directive::NoAlloc(_)));
+                .any(|d| matches!(d, Directive::NoAlloc { .. }));
         collect_program_items(
             &prog.items,
             prog_no_alloc,
@@ -1091,7 +1091,7 @@ fn collect_program_items<'a>(
                 let mod_no_alloc = no_alloc
                     || m.directives
                         .iter()
-                        .any(|d| matches!(d, Directive::NoAlloc(_)));
+                        .any(|d| matches!(d, Directive::NoAlloc { .. }));
                 collect_program_items(
                     &m.items,
                     mod_no_alloc,
@@ -1941,6 +1941,13 @@ fn resolve_simple_ty(ty: &TypeExpr, checked: &CheckedProgram) -> Ty {
         TypeKind::Tuple(elems) => {
             Ty::Tuple(elems.iter().map(|t| resolve_simple_ty(t, checked)).collect())
         }
+        TypeKind::Fn { params, ret } => Ty::Fn {
+            params: params
+                .iter()
+                .map(|t| resolve_simple_ty(t, checked))
+                .collect(),
+            ret: Box::new(resolve_simple_ty(ret, checked)),
+        },
         _ => Ty::Unknown,
     }
 }
@@ -1980,10 +1987,11 @@ fn is_int_ty(ty: &Ty) -> bool {
 
 fn is_impure_capability_ty(ty: &Ty) -> bool {
     match ty.base_ty() {
-        Ty::Region | Ty::Pool(_) | Ty::StringBuf | Ty::RawPtr | Ty::CStr => true,
+        Ty::Region | Ty::Pool(_) | Ty::StringBuf | Ty::RawPtr | Ty::CStr | Ty::Fn { .. } => true,
         Ty::Struct { name, .. } => matches!(
             name.as_str(),
             "Clock" | "Env" | "File" | "Ffi" | "Region" | "Arena" | "TaskScope" | "Rng" | "Rand"
+                | "Mem" | "Atomic"
         ),
         _ => false,
     }
@@ -2141,6 +2149,8 @@ fn is_impure_module_or_type(name: &str) -> bool {
             | "Env"
             | "File"
             | "Ffi"
+            | "Mem"
+            | "Atomic"
             | "Io"
             | "Process"
             | "Net"
@@ -3202,13 +3212,21 @@ impl<'a> FnWalker<'a> {
                     OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
                 }
             }
-            ExprKind::Lambda { params, body } => {
+            ExprKind::Lambda {
+                params,
+                body,
+                block_body,
+                ..
+            } => {
                 for p in params {
                     if self.param_names.contains(p) {
                         self.all_mutated_params.insert(p.clone());
                     }
                 }
                 self.walk_expr(body);
+                if let Some(stmts) = block_body {
+                    self.walk_stmts(stmts, false);
+                }
             }
             ExprKind::TrustedBlock { body, .. } => {
                 self.has_trusted = true;
@@ -4384,8 +4402,13 @@ fn count_self_calls_expr(
                 OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
             }
         }
-        ExprKind::Lambda { body, .. } => {
+        ExprKind::Lambda {
+            body, block_body, ..
+        } => {
             count_self_calls_expr(body, fn_name, is_method, false, tail_calls, non_tail_calls);
+            if let Some(stmts) = block_body {
+                count_self_calls_stmts(stmts, fn_name, is_method, false, tail_calls, non_tail_calls);
+            }
         }
         ExprKind::TrustedBlock { body, .. } => {
             count_self_calls_stmts(body, fn_name, is_method, false, tail_calls, non_tail_calls);
@@ -4544,8 +4567,17 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
                     _ => false,
                 }
         }
-        ExprKind::Lambda { params, body } => {
-            !params.iter().any(|p| p == name) && expr_mentions_ident(body, name)
+        ExprKind::Lambda {
+            params,
+            body,
+            block_body,
+            ..
+        } => {
+            !params.iter().any(|p| p == name)
+                && (expr_mentions_ident(body, name)
+                    || block_body
+                        .as_ref()
+                        .is_some_and(|stmts| stmts.iter().any(|s| stmt_mentions_ident(s, name))))
         }
         ExprKind::TrustedBlock { body, .. } => body.iter().any(|s| stmt_mentions_ident(s, name)),
         ExprKind::Forall { var, domain, body } => {
@@ -4958,6 +4990,7 @@ fn substitute_locals(expr: &Expr, subs: &[(String, Expr)]) -> Expr {
                     .iter()
                     .map(|s| match &s.kind {
                         StmtKind::Expr(e) => Stmt {
+                            attrs: s.attrs.clone(),
                             kind: StmtKind::Expr(substitute_locals(e, subs)),
                             span: s.span,
                         },

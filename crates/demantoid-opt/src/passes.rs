@@ -1068,12 +1068,20 @@ fn simplify_bounds_expr(
                 _ => {}
             }
         }
-        ExprKind::Lambda { params, body } => {
+        ExprKind::Lambda {
+            params,
+            body,
+            block_body,
+            ..
+        } => {
             let mut lb = bounds.clone();
             for p in params {
                 lb.remove(p);
             }
             simplify_bounds_expr(body, &lb, const_i128s, stats);
+            if let Some(stmts) = block_body {
+                simplify_bounds_stmts(stmts, &lb, const_i128s, stats);
+            }
         }
         ExprKind::StructUpdate { base, updates } => {
             simplify_bounds_expr(base, bounds, const_i128s, stats);
@@ -1320,8 +1328,13 @@ fn collect_local_bindings_expr(
                 OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
             }
         }
-        ExprKind::Lambda { body, .. } => {
+        ExprKind::Lambda {
+            body, block_body, ..
+        } => {
             collect_local_bindings_expr(body, aliases, shadowed, local_types);
+            if let Some(stmts) = block_body {
+                collect_local_bindings_stmts(stmts, aliases, shadowed, local_types);
+            }
         }
         ExprKind::TrustedBlock { body, .. } => {
             collect_local_bindings_stmts(body, aliases, shadowed, local_types);
@@ -1780,11 +1793,19 @@ impl AssignScan {
                     OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
                 }
             }
-            ExprKind::Lambda { params, body } => {
+            ExprKind::Lambda {
+                params,
+                body,
+                block_body,
+                ..
+            } => {
                 for p in params {
                     self.disqualified.insert(p.clone());
                 }
                 self.scan_expr(body);
+                if let Some(stmts) = block_body {
+                    self.scan_stmts(stmts, true);
+                }
             }
             ExprKind::TrustedBlock { body, .. } => self.scan_stmts(body, true),
             ExprKind::Forall { var, domain, body } => {
@@ -2103,12 +2124,22 @@ fn subst_consts_in_expr(expr: &mut Expr, env: &HashMap<String, Expr>, stats: &mu
                 OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
             }
         }
-        ExprKind::Lambda { params, body } => {
+        ExprKind::Lambda {
+            params,
+            body,
+            block_body,
+            ..
+        } => {
             let mut inner_env = env.clone();
             for p in params {
                 inner_env.remove(p);
             }
             subst_consts_in_expr(body, &inner_env, stats);
+            if let Some(stmts) = block_body {
+                for s in stmts {
+                    subst_consts_in_stmt(s, &inner_env, stats);
+                }
+            }
         }
         ExprKind::TrustedBlock { body, .. } => {
             for s in body {
@@ -2962,7 +2993,12 @@ fn fold_expr(
                 OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
             }
         }
-        ExprKind::Lambda { params, body } => {
+        ExprKind::Lambda {
+            params,
+            body,
+            block_body,
+            ..
+        } => {
             let mut inner_shadow = shadowed.clone();
             let mut inner_types = local_types.clone();
             for p in params {
@@ -2970,6 +3006,9 @@ fn fold_expr(
                 inner_types.remove(p);
             }
             fold_expr(body, const_env, &inner_shadow, &inner_types, stats);
+            if let Some(stmts) = block_body {
+                optimize_stmts(stmts, const_env, &inner_shadow, &inner_types, false, stats);
+            }
         }
         ExprKind::TrustedBlock { body, .. } => {
             optimize_stmts(body, const_env, shadowed, local_types, false, stats);
@@ -3135,6 +3174,12 @@ impl ReachState {
             }
             TypeKind::Optional(inner) | TypeKind::Any(inner) | TypeKind::Mut(inner) => {
                 self.visit_type_expr(inner);
+            }
+            TypeKind::Fn { params, ret } => {
+                for p in params {
+                    self.visit_type_expr(p);
+                }
+                self.visit_type_expr(ret);
             }
         }
     }
@@ -3392,7 +3437,24 @@ impl ReachState {
                     OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
                 }
             }
-            ExprKind::Lambda { body, .. } => self.visit_expr(body),
+            ExprKind::Lambda {
+                param_types,
+                ret_ty,
+                body,
+                block_body,
+                ..
+            } => {
+                for pt in param_types.iter().flatten() {
+                    self.visit_type_expr(pt);
+                }
+                if let Some(r) = ret_ty {
+                    self.visit_type_expr(r);
+                }
+                self.visit_expr(body);
+                if let Some(stmts) = block_body {
+                    self.visit_stmts(stmts);
+                }
+            }
             ExprKind::TrustedBlock { body, .. } => self.visit_stmts(body),
             ExprKind::Forall { domain, body, .. } => {
                 self.visit_expr(domain);

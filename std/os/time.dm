@@ -1153,6 +1153,52 @@ def tz_from_bytes_impl(name: Str, data: Bytes) -> Result[TimeZone, IoError]
   end
 end
 
+def tz_trim_trailing_sep(dir: Str) -> Str
+  end_idx = dir.size.to_int
+  while end_idx > 1 && (dir.byte_at(end_idx - 1) == 47_u8 || dir.byte_at(end_idx - 1) == 92_u8)
+    end_idx -= 1
+  end
+  dir.slice(0, end_idx)
+end
+
+def tz_candidate_dirs -> Array[String]
+  dirs = Array[String].new
+  if Env.has?("TZDIR")
+    env_dir = Env.get("TZDIR")
+    if !env_dir.empty?
+      dirs.push!(tz_trim_trailing_sep(env_dir.as_str).to_string)
+    end
+  end
+  #[cfg(os = "macos")]
+  dirs.push!("/var/db/timezone/zoneinfo")
+  #[cfg(os = "macos")]
+  dirs.push!("/usr/share/zoneinfo")
+  #[cfg(os = "linux")]
+  dirs.push!("/usr/share/zoneinfo")
+  #[cfg(os = "linux")]
+  dirs.push!("/usr/lib/zoneinfo")
+  #[cfg(os = "linux")]
+  dirs.push!("/etc/zoneinfo")
+  #[cfg(os = "freebsd")]
+  dirs.push!("/usr/share/zoneinfo")
+  #[cfg(os = "freebsd")]
+  dirs.push!("/usr/local/share/zoneinfo")
+  #[cfg(windows)]
+  if Env.has?("ProgramData")
+    pd = Env.get("ProgramData")
+    if !pd.empty?
+      dirs.push!("#{tz_trim_trailing_sep(pd.as_str)}\\zoneinfo")
+    end
+  else
+    dirs.push!("C:\\ProgramData\\zoneinfo")
+  end
+  #[cfg(windows)]
+  dirs.push!("/usr/share/zoneinfo")
+  #[cfg(not(any(os = "linux", os = "macos", os = "freebsd", windows)))]
+  dirs.push!("/usr/share/zoneinfo")
+  dirs
+end
+
 impl TimeZone
   pub def utc -> TimeZone
     offs = Array[Int32].with_capacity(1_u64)
@@ -1179,9 +1225,21 @@ impl TimeZone
     if !tz_valid_iana_name?(iana_name)
       return Err(IoError.invalid("invalid IANA timezone name: #{iana_name}"))
     end
-    full_path = "/usr/share/zoneinfo/#{iana_name}"
-    raw = try fs.read_bytes(full_path)
-    tz_from_bytes_impl(iana_name, raw.as_bytes)
+    dirs = tz_candidate_dirs
+    n = dirs.size.to_int
+    i = 0
+    last_err = IoError.new_kind(IoErrorKind::NotFound, "zoneinfo not found for #{iana_name}")
+    while i < n
+      full_path = "#{dirs[i]}/#{iana_name}"
+      res = fs.read_bytes(full_path)
+      if res.ok?
+        raw = res.unwrap
+        return tz_from_bytes_impl(iana_name, raw.as_bytes)
+      end
+      last_err = res.unwrap_err
+      i += 1
+    end
+    Err(last_err)
   end
 
   def type_idx_at(unix_secs: Int64) -> Int64

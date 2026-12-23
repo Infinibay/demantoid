@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::arch::TargetArch;
+use crate::arch::{TargetAbi, TargetArch, TargetOs, TargetSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OptLevel {
@@ -123,6 +123,8 @@ impl LtoMode {
 pub struct OptConfig {
     pub level: OptLevel,
     pub target: TargetArch,
+    pub target_os: TargetOs,
+    pub target_abi: TargetAbi,
     pub cpu: Option<String>,
     pub features: Vec<String>,
     pub lto: LtoMode,
@@ -135,22 +137,28 @@ pub struct OptConfig {
 
 impl Default for OptConfig {
     fn default() -> Self {
-        Self::for_level(OptLevel::O2, TargetArch::X86_64)
+        Self::for_target(OptLevel::O2, TargetSpec::host())
     }
 }
 
 impl OptConfig {
     pub fn for_level(level: OptLevel, target: TargetArch) -> Self {
+        Self::for_target(level, TargetSpec::from_arch(target))
+    }
+
+    pub fn for_target(level: OptLevel, spec: TargetSpec) -> Self {
         let lto = match level {
             OptLevel::O0 | OptLevel::O1 => LtoMode::None,
             OptLevel::O2 | OptLevel::Os | OptLevel::Oz => LtoMode::Thin,
             OptLevel::O3 | OptLevel::Ofast => LtoMode::Full,
         };
-        let auto_parallel = level.is_aggressive() && target.supports_pthreads();
+        let auto_parallel = level.is_aggressive() && spec.supports_threads();
         let fast_math = level == OptLevel::Ofast;
         Self {
             level,
-            target,
+            target: spec.arch,
+            target_os: spec.os,
+            target_abi: spec.abi,
             cpu: None,
             features: Vec::new(),
             lto,
@@ -159,6 +167,14 @@ impl OptConfig {
             parallel_threshold: 262_144,
             runtime_contracts: true,
             emit_opt_report: false,
+        }
+    }
+
+    pub fn target_spec(&self) -> TargetSpec {
+        TargetSpec {
+            arch: self.target,
+            os: self.target_os,
+            abi: self.target_abi,
         }
     }
 }
@@ -226,7 +242,7 @@ impl OptStats {
             "  {:<28} {} ({})\n",
             "Target:",
             cfg.target,
-            cfg.target.triple()
+            cfg.target_spec().triple()
         ));
         out.push_str(&format!(
             "  {:<28} {} (LLVM -O{}, LTO: {})\n",

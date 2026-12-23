@@ -1,0 +1,226 @@
+//! `DmArray` generic dynamic array and pointer-ABI shims.
+
+use core::ffi::c_void;
+use core::ptr;
+
+use crate::mem::{
+    dm_array_oob_abort, dm_checked_add_size, dm_checked_mul_size, dm_grow_cap, dm_oom_abort, free,
+    malloc, realloc,
+};
+use crate::string::DmStr;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DmArray {
+    pub data: *mut u8,
+    pub len: usize,
+    pub cap: usize,
+    pub elem_size: usize,
+}
+
+#[no_mangle]
+pub extern "C" fn dm_array_new(elem_size: usize) -> DmArray {
+    DmArray {
+        data: ptr::null_mut(),
+        len: 0,
+        cap: 0,
+        elem_size: if elem_size != 0 { elem_size } else { 1 },
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_array_with_capacity(elem_size: usize, cap: usize) -> DmArray {
+    let es = if elem_size != 0 { elem_size } else { 1 };
+    let bytes = dm_checked_mul_size(cap, es, "dm_array_with_capacity");
+    let data = if cap != 0 {
+        let p = malloc(bytes) as *mut u8;
+        if p.is_null() {
+            dm_oom_abort("dm_array_with_capacity");
+        }
+        p
+    } else {
+        ptr::null_mut()
+    };
+    DmArray {
+        data,
+        len: 0,
+        cap,
+        elem_size: es,
+    }
+}
+
+#[inline(never)]
+#[cold]
+unsafe fn dm_array_grow(a: *mut DmArray) {
+    let arr = &mut *a;
+    let min_cap = dm_checked_add_size(arr.cap, 1, "dm_array_grow");
+    let new_cap = dm_grow_cap(arr.cap, min_cap, 8, "dm_array_grow");
+    let bytes = dm_checked_mul_size(new_cap, arr.elem_size, "dm_array_grow");
+    let nd = realloc(arr.data as *mut c_void, bytes) as *mut u8;
+    if nd.is_null() {
+        dm_oom_abort("dm_array_grow");
+    }
+    arr.data = nd;
+    arr.cap = new_cap;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_array_push(a: *mut DmArray, elem: *const c_void) {
+    let arr = &mut *a;
+    let len = arr.len;
+    if len == arr.cap {
+        dm_array_grow(a);
+    }
+    let es = arr.elem_size;
+    let dst = arr.data.add(len * es);
+    ptr::copy_nonoverlapping(elem as *const u8, dst, es);
+    arr.len = len + 1;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_array_pop(a: *mut DmArray, out_elem: *mut c_void) -> bool {
+    let arr = &mut *a;
+    if arr.len == 0 {
+        return false;
+    }
+    let len = arr.len - 1;
+    arr.len = len;
+    if !out_elem.is_null() {
+        let es = arr.elem_size;
+        let src = arr.data.add(len * es);
+        ptr::copy_nonoverlapping(src, out_elem as *mut u8, es);
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_array_get_ptr(a: *const DmArray, idx: usize) -> *mut c_void {
+    let arr = &*a;
+    if idx >= arr.len {
+        dm_array_oob_abort(idx, arr.len);
+    }
+    arr.data.add(idx * arr.elem_size) as *mut c_void
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_array_len(a: *const DmArray) -> usize {
+    (*a).len
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_array_clear(a: *mut DmArray) {
+    (*a).len = 0;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_array_reverse(a: *mut DmArray) {
+    let arr = &mut *a;
+    let len = arr.len;
+    if len <= 1 {
+        return;
+    }
+    let es = arr.elem_size;
+    let half = len / 2;
+    let data = arr.data;
+    if es <= 64 {
+        let mut tmp = [0u8; 64];
+        for i in 0..half {
+            let pi = data.add(i * es);
+            let pj = data.add((len - 1 - i) * es);
+            ptr::copy_nonoverlapping(pi, tmp.as_mut_ptr(), es);
+            ptr::copy_nonoverlapping(pj, pi, es);
+            ptr::copy_nonoverlapping(tmp.as_ptr(), pj, es);
+        }
+        return;
+    }
+    let tmp = malloc(es) as *mut u8;
+    if tmp.is_null() {
+        std::process::abort();
+    }
+    for i in 0..half {
+        let pi = data.add(i * es);
+        let pj = data.add((len - 1 - i) * es);
+        ptr::copy_nonoverlapping(pi, tmp, es);
+        ptr::copy_nonoverlapping(pj, pi, es);
+        ptr::copy_nonoverlapping(tmp, pj, es);
+    }
+    free(tmp as *mut c_void);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_array_free(a: *mut DmArray) {
+    let arr = &mut *a;
+    free(arr.data as *mut c_void);
+    arr.data = ptr::null_mut();
+    arr.len = 0;
+    arr.cap = 0;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_array_new(out: *mut DmArray, elem_size: usize) {
+    *out = dm_array_new(elem_size);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_array_with_capacity(
+    out: *mut DmArray,
+    elem_size: usize,
+    cap: usize,
+) {
+    *out = dm_array_with_capacity(elem_size, cap);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_array_data_ptr(a: *mut DmArray) -> *mut c_void {
+    if a.is_null() {
+        ptr::null_mut()
+    } else {
+        (*a).data as *mut c_void
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_array_resize_u8(a: *mut DmArray, new_len: usize) {
+    if a.is_null() {
+        return;
+    }
+    let arr = &mut *a;
+    if arr.elem_size == 0 {
+        arr.elem_size = 1;
+    }
+    if new_len > arr.cap {
+        let new_cap = dm_grow_cap(arr.cap, new_len, 16, "dm_rt_array_resize_u8");
+        let bytes = dm_checked_mul_size(new_cap, arr.elem_size, "dm_rt_array_resize_u8");
+        let nd = realloc(arr.data as *mut c_void, bytes) as *mut u8;
+        if nd.is_null() {
+            dm_oom_abort("dm_rt_array_resize_u8");
+        }
+        arr.data = nd;
+        arr.cap = new_cap;
+    }
+    if new_len > arr.len && !arr.data.is_null() {
+        ptr::write_bytes(
+            arr.data.add(arr.len * arr.elem_size),
+            0,
+            (new_len - arr.len) * arr.elem_size,
+        );
+    }
+    arr.len = new_len;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_bytes_to_array(out: *mut DmArray, b: *const DmStr) {
+    if out.is_null() {
+        return;
+    }
+    let len = if !b.is_null() && !(*b).ptr.is_null() {
+        (*b).len
+    } else {
+        0
+    };
+    *out = dm_array_with_capacity(1, len);
+    if len > 0 && !(*out).data.is_null() {
+        ptr::copy_nonoverlapping((*b).ptr, (*out).data, len);
+        (*out).len = len;
+    }
+}

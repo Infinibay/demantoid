@@ -1,0 +1,10 @@
+[package]
+name = "demantoid-rt"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "100% pure Rust runtime for Demantoid with C ABI parity"
+
+[lib]
+name = "demantoid_rt"
+crate-type = ["staticlib", "rlib"]

@@ -425,7 +425,8 @@ impl ChannelStr
 end
 
 # ============================================================================
-# SpscRingI64 (Zero-Heap Fixed-Capacity SPSC Ring Buffer — 255 usable slots)
+# SpscRingI64 (Zero-Heap Lock-Free SPSC Ring Buffer — 255 usable slots)
+# Uses native LLVM inline acquire/release atomics on `@head` and `@tail` (0 C, 0 malloc).
 # ============================================================================
 
 pub struct SpscRingI64
@@ -444,39 +445,51 @@ impl SpscRingI64
   end
 
   pub def size -> UInt64
-    spsc_len(@head, @tail, 256_u64)
+    h = Atomic.load_u64_acquire(Mem.addr_of(@head))
+    t = Atomic.load_u64_acquire(Mem.addr_of(@tail))
+    spsc_len(h, t, 256_u64)
   end
 
   pub def empty? -> Bool
-    @head == @tail
+    h = Atomic.load_u64_acquire(Mem.addr_of(@head))
+    t = Atomic.load_u64_acquire(Mem.addr_of(@tail))
+    h == t
   end
 
   pub def full? -> Bool
-    spsc_next(@tail, 256_u64) == @head
+    h = Atomic.load_u64_acquire(Mem.addr_of(@head))
+    t = Atomic.load_u64_acquire(Mem.addr_of(@tail))
+    spsc_next(t, 256_u64) == h
   end
 
   pub def push!(val: Int64) -> Bool
-    next_tail = spsc_next(@tail, 256_u64)
-    return false if next_tail == @head
-    @data[@tail] = val
-    @tail = next_tail
+    t = Atomic.load_u64_relaxed(Mem.addr_of(mut @tail))
+    next_tail = spsc_next(t, 256_u64)
+    h = Atomic.load_u64_acquire(Mem.addr_of(mut @head))
+    return false if next_tail == h
+    @data[t] = val
+    Atomic.store_u64_release(Mem.addr_of(mut @tail), next_tail)
     true
   end
 
   pub def pop! -> Option[Int64]
-    return None if @head == @tail
-    v = @data[@head]
-    @head = spsc_next(@head, 256_u64)
+    h = Atomic.load_u64_relaxed(Mem.addr_of(mut @head))
+    t = Atomic.load_u64_acquire(Mem.addr_of(mut @tail))
+    return None if h == t
+    v = @data[h]
+    Atomic.store_u64_release(Mem.addr_of(mut @head), spsc_next(h, 256_u64))
     Some(v)
   end
 
   pub def peek -> Option[Int64]
-    return None if @head == @tail
-    Some(@data[@head])
+    h = Atomic.load_u64_relaxed(Mem.addr_of(@head))
+    t = Atomic.load_u64_acquire(Mem.addr_of(@tail))
+    return None if h == t
+    Some(@data[h])
   end
 
   pub def clear!
-    @head = 0_u64
-    @tail = 0_u64
+    Atomic.store_u64_release(Mem.addr_of(mut @head), 0_u64)
+    Atomic.store_u64_release(Mem.addr_of(mut @tail), 0_u64)
   end
 end

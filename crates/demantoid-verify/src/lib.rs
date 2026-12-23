@@ -511,8 +511,15 @@ fn collect_trusted_expr(
                 OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
             }
         }
-        ExprKind::Lambda { body, .. } => {
+        ExprKind::Lambda {
+            body, block_body, ..
+        } => {
             collect_trusted_expr(body, fn_name, imported_from, entries);
+            if let Some(stmts) = block_body {
+                for s in stmts {
+                    collect_trusted_stmt(s, fn_name, imported_from, entries);
+                }
+            }
         }
         ExprKind::Forall { domain, body, .. } => {
             collect_trusted_expr(domain, fn_name, imported_from, entries);
@@ -829,6 +836,17 @@ fn write_canonical_type(ty: &TypeExpr, out: &mut String) {
                 }
                 write_canonical_type(e, out);
             }
+        }
+        TypeKind::Fn { params, ret } => {
+            write!(out, "Fn(").unwrap();
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                write_canonical_type(p, out);
+            }
+            write!(out, ") -> ").unwrap();
+            write_canonical_type(ret, out);
         }
     }
 }
@@ -1219,9 +1237,23 @@ fn write_canonical_expr(expr: &Expr, out: &mut String) {
                 }
             }
         }
-        ExprKind::Lambda { params, body } => {
+        ExprKind::Lambda {
+            params,
+            body,
+            block_body,
+            ..
+        } => {
             write!(out, "|{}| ", params.join(",")).unwrap();
-            write_canonical_expr(body, out);
+            if let Some(stmts) = block_body {
+                write!(out, "do ").unwrap();
+                for s in stmts {
+                    write_canonical_stmt(s, out);
+                    write!(out, "; ").unwrap();
+                }
+                write!(out, "end").unwrap();
+            } else {
+                write_canonical_expr(body, out);
+            }
         }
         ExprKind::TrustedBlock { reason, body } => {
             write!(out, "trusted({reason:?}) {{").unwrap();
@@ -4664,5 +4696,249 @@ end
             assert!(outcome.is_verified(), "{fname} should be verified");
             assert!(outcome.theorems_proved >= 9, "{fname} should prove all obligations");
         }
+    }
+
+    #[test]
+    fn verifier_const_patterns_and_module_consts_positive_and_negative() {
+        use demantoid_typeck::check_with_imports_and_aliases;
+        use std::collections::HashMap;
+
+        // 1. Positive: uppercase consts, lowercase consts, Or-patterns of consts,
+        //    and safe division in fallback arm after `when ZERO`.
+        let ok_const_match = r#"
+module ConstMatchOk
+
+const ZERO: Int64 = 0
+const EXIT_IO: Int64 = 2
+const EXIT_HLT: Int64 = 5
+const EXIT_MMIO: Int64 = 6
+const low_one: Int64 = 1
+const low_two: Int64 = 2
+
+verified total def classify_exit(code: Int64) -> res: Int64
+  ensures code == EXIT_IO ==> res == 10
+  ensures (code == EXIT_HLT || code == EXIT_MMIO) ==> res == 20
+  ensures (code != EXIT_IO && code != EXIT_HLT && code != EXIT_MMIO) ==> res == 99
+
+  match code
+  when EXIT_IO
+    10
+  when EXIT_HLT, EXIT_MMIO
+    20
+  when _
+    99
+  end
+end
+
+verified total def classify_low(x: Int64) -> res: Int64
+  ensures x == low_one ==> res == 100
+  ensures x == low_two ==> res == 200
+  ensures (x != low_one && x != low_two) ==> res == 0
+
+  match x
+  when low_one
+    100
+  when low_two
+    200
+  when _
+    0
+  end
+end
+
+verified total def safe_div_after_zero_const(x: Int64) -> res: Int64
+  requires x >= 0
+  ensures  x == 0 ==> res == 0
+  ensures  x > 0 ==> res == 100 / x
+
+  match x
+  when ZERO
+    0
+  when _
+    100 / x
+  end
+end
+"#;
+        let outcome = verify_program(&check_str(ok_const_match).unwrap(), &VerifyOptions::default())
+            .expect("valid const match patterns and div safety after `when ZERO` should prove");
+        assert!(outcome.is_verified());
+
+        // 2. Positive: module-qualified `pub const` in contracts, bodies, and `match when mod.CONST`.
+        let mod_src = r#"
+module MySysConsts
+
+pub const POLLIN: Int64 = 1
+pub const POLLOUT: Int64 = 2
+pub const MAGIC: Int64 = 42
+"#;
+        let main_mod_ok = r#"
+module MainModConstOk
+
+verified total def use_mod_consts(ev: Int64) -> res: Int64
+  ensures ev == my_sys.POLLIN ==> res == my_sys.MAGIC
+  ensures ev == my_sys.POLLOUT ==> res == my_sys.MAGIC + 1
+  ensures (ev != my_sys.POLLIN && ev != my_sys.POLLOUT) ==> res == 0
+
+  match ev
+  when my_sys.POLLIN
+    my_sys.MAGIC
+  when my_sys.POLLOUT
+    my_sys.MAGIC + 1
+  when _
+    0
+  end
+end
+"#;
+        let mod_prog = check_str(mod_src).unwrap().program;
+        let main_prog = check_str(main_mod_ok).unwrap().program;
+        let mut aliases = HashMap::new();
+        aliases.insert("my_sys".to_string(), "MySysConsts".to_string());
+        let checked_mod =
+            check_with_imports_and_aliases(main_prog, vec![mod_prog.clone()], aliases.clone())
+                .expect("module-qualified consts should typecheck");
+        let mod_outcome = verify_program(&checked_mod, &VerifyOptions::default())
+            .expect("module-qualified consts in contracts and match arms should prove");
+        assert!(mod_outcome.is_verified());
+
+        // 3. Adversarial Negative 1 (Rule 7): false postcondition on uppercase `match ... when CONST` MUST FAIL!
+        let bad_upper = r#"
+module BadUpperConstMatch
+
+const EXIT_IO: Int64 = 2
+const EXIT_HLT: Int64 = 5
+
+verified total def wrong_post(code: Int64) -> res: Int64
+  ensures res == 10
+
+  match code
+  when EXIT_IO
+    10
+  when EXIT_HLT
+    20
+  when _
+    30
+  end
+end
+"#;
+        verify_program(&check_str(bad_upper).unwrap(), &VerifyOptions::default())
+            .expect_err("mutated false postcondition `ensures res == 10` on `match ... when CONST` MUST fail");
+
+        // 4. Adversarial Negative 2 (Rule 7): false postcondition on lowercase `const` pattern MUST FAIL!
+        //    (If `low_a` were wrongly treated as a wildcard binder, `res == 100` would vacuously hold!)
+        let bad_lower = r#"
+module BadLowerConstMatch
+
+const low_a: Int64 = 7
+const low_b: Int64 = 9
+
+verified total def wrong_low_post(x: Int64) -> res: Int64
+  ensures res == 100
+
+  match x
+  when low_a
+    100
+  when low_b
+    200
+  when _
+    300
+  end
+end
+"#;
+        verify_program(&check_str(bad_lower).unwrap(), &VerifyOptions::default())
+            .expect_err("lowercase `when low_a` MUST NOT act as wildcard; false `ensures res == 100` MUST fail");
+
+        // 5. Adversarial Negative 3 (Rule 7): false postcondition on Or-pattern `when A, B` MUST FAIL!
+        let bad_or = r#"
+module BadOrConstMatch
+
+const A: Int64 = 1
+const B: Int64 = 2
+
+verified total def wrong_or_post(x: Int64) -> res: Int64
+  ensures x == 3 ==> res == 10
+
+  match x
+  when A, B
+    10
+  when _
+    20
+  end
+end
+"#;
+        verify_program(&check_str(bad_or).unwrap(), &VerifyOptions::default())
+            .expect_err("false postcondition on Or-pattern `when A, B` MUST fail");
+
+        // 6. Adversarial Negative 4 (Rule 7): division by zero inside `when ZERO` arm MUST FAIL!
+        let bad_div_zero = r#"
+module BadDivInZeroConstArm
+
+const ZERO: Int64 = 0
+
+verified total def div_in_zero_arm(x: Int64) -> res: Int64
+  requires x >= 0
+  ensures  res >= 0
+
+  match x
+  when ZERO
+    100 / x
+  when _
+    1
+  end
+end
+"#;
+        verify_program(&check_str(bad_div_zero).unwrap(), &VerifyOptions::default())
+            .expect_err("division by zero inside `when ZERO` arm MUST fail");
+
+        // 7. Adversarial Negative 5 (Rule 7): loop with lowercase `when low_c` arm followed by `when _`
+        //    arm mutating loop counter `i = 0` MUST FAIL termination!
+        let bad_loop_low_const = r#"
+module BadLoopLowConst
+
+const low_c: Int64 = 42
+
+verified total def inf_loop_low_const(n: Int64) -> res: Int64
+  requires n >= 1
+  ensures  res == n
+
+  i = 0
+  while i < n
+    invariant i >= 0 && i <= n
+    decreases n - i
+
+    match i
+    when low_c
+      i = i + 1
+    when _
+      i = 0
+    end
+  end
+  i
+end
+"#;
+        verify_program(&check_str(bad_loop_low_const).unwrap(), &VerifyOptions::default())
+            .expect_err("loop with lowercase `when low_c` followed by mutating `when _` MUST fail termination");
+
+        // 8. Adversarial Negative 6 (Rule 7): false postcondition with module-qualified `my_sys.MAGIC` MUST FAIL!
+        let main_mod_bad = r#"
+module MainModConstBad
+
+verified total def wrong_mod_const(ev: Int64) -> res: Int64
+  ensures ev == my_sys.POLLIN ==> res == my_sys.MAGIC + 1
+
+  match ev
+  when my_sys.POLLIN
+    my_sys.MAGIC
+  when _
+    0
+  end
+end
+"#;
+        let checked_mod_bad = check_with_imports_and_aliases(
+            check_str(main_mod_bad).unwrap().program,
+            vec![mod_prog],
+            aliases,
+        )
+        .unwrap();
+        verify_program(&checked_mod_bad, &VerifyOptions::default())
+            .expect_err("false postcondition on module-qualified `my_sys.MAGIC` MUST fail");
     }
 }

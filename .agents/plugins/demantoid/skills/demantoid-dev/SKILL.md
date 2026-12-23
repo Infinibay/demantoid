@@ -44,7 +44,8 @@ For exhaustive API signatures and copy-paste patterns, load the progressive-disc
   - Functional struct update: `cfg with { port: 443, tls: true }` (clones non-updated owned fields safely).
   - Named argument & field punning shorthand: `User.new(id:, name:)`, `cfg with { port:, tls: true }`.
   - Map literals & indexing: `m = { "a" => 10, "b" => 20 }`, `m["a"]`, `m["c"] = 30`, `"a" in m`.
-  - `for ... in` loops over ranges (`for i in 1..10`), arrays, strings, `Iterator[T]`, and `Enumerable[T]` (including tuple destructuring `for (k, v) in map`).
+  - `for ... in` loops over ranges (`for i in 1..10`, `for i in 0...n`), arrays, strings, `Iterator[T]`, and `Enumerable[T]` (including tuple destructuring `for (k, v) in map`).
+  - **Ruby-style range inclusivity** (applies everywhere — `for`, `in`, `forall`, slicing): `a..b` and `a..=b` are **inclusive** (`[a, b]`); `a...b` is **exclusive / half-open** (`[a, b)`). Always use `0...i` (not `0..i`) for half-open loop/quantifier invariants and slices.
 - Numeric literals & suffixes: `10_000`, `0xFF_u8`, `0b1010_u64`, `42_i32`, `3.14`.
 - **No unary bitwise NOT `~`**: use XOR masks (`x ^ 0xFFFFFFFF_u32`, `x ^ 255_u8`, `x ^ 0xFFFFFFFFFFFFFFFF_u64`). Binary `&`, `|`, `^`, `<<`, `>>` work on all integer widths.
 
@@ -146,21 +147,28 @@ Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as 
 `demantoid-verify` compiles `verified total def` functions to pure functional VIR and proves every contract directly inside the **native pure-Rust Demantoid Formal Contract Verifier** — **zero external dependencies**, exact arbitrary-precision LIA + Gomory Mixed-Integer (GMI) cuts + bitwise semantics + MVS state transforms, emitting concrete counterexamples when a contract fails.
 
 ### What Proves Cleanly
-- **Placement**: Top-level `verified total def` (not `impl` methods).
-- **Supported types**: `Int`/`Int64`/`Int32`/`Int16`/`Int8`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`Size`/`USize`, `Bool`, `Unit`, refined aliases (`type NonZeroI64 = Int64 where self != 0`), inline `where` refinements (`x: Int64 where 0 <= x <= 8 -> res: Int64 where res >= 0`), and non-generic scalar-only `struct`s.
+- **Placement**: Top-level `verified` / `total` `def`, `impl` / `extend` methods (with implicit `self`, `@field`, and `const` generics), and nested `module` items.
+- **Supported types**: `Int`/`Int64`/`Int32`/`Int16`/`Int8`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`Size`/`USize`, `Bool`, `Unit`, `Option[T]` / `T?`, `Result[T, E]`, unit/payload enums, refined aliases (`type NonZeroI64 = Int64 where self != 0`), inline `where` refinements (`x: Int64 where 0 <= x <= 8 -> res: Int64 where res >= 0`), structs (including generic `const` structs with `invariant`s), `FixedArray`, and `Array`.
 - **Supported body & contract forms**:
-  - Arithmetic (`+`, `-`, `*`, `/`, `%`) and **bitwise operations (`&`, `|`, `^`, `<<`, `>>`)** including power-of-2 mask/shift identities.
+  - Arithmetic (`+`, `-`, `*`, `/`, `%`), width-aware exact casts (`.to_u128`, `.to_i128`, `.to_u64_exact`, `.to_i64_exact`), and **bitwise operations (`&`, `|`, `^`, `<<`, `>>`)** including power-of-2 mask/shift identities.
   - Comparisons, chained comparisons (`0 <= x <= 8`), boolean ops (`&&`, `||`, `!`, `==>`), ternary (`a < b ? a : b`).
-  - `if ... elsif ... else ... end`, `match`/`case` (literals, negative literals, identifiers, wildcards, Or patterns `when 4, 6, 9, 11`, Range patterns `when 0..9` / `10..=19` / `20...30`).
-  - Guarded & unguarded returns (`return 0 if b == 0`, `return 0 unless b != 0`).
+  - `if ... elsif ... else ... end`, `match`/`case` (literals, negative literals, identifiers, wildcards, Or patterns `when 4, 6, 9, 11`, Range patterns `when 0..9` / `10..=19` / `20...30`, and ADT variant patterns `when Some(v)` / `None` / `Ok(_)` / `Err(_)`), and `Option`/`nil` comparisons (`res == nil` / `res != nil`).
+  - Guarded & unguarded returns (`return 0 if b == 0`, `return 0 unless b != 0`) and `or return` (`checked_add` / `checked_sub`).
   - Membership predicates (`x in 0..9`, `b not in (0, -1)`).
-  - MVS `mut` struct transforms with `old(field)`, functional struct update (`cfg with { port: 443 }`), and struct field destructuring (`{ a, b } = pair`).
-  - **Call-site `requires` verification**: calling another `verified total def` automatically proves the callee's `requires` at the call site and unfolds its postconditions/body.
-- **Division safety**: Every `/` or `%` automatically generates a division-safety obligation (`rhs != 0 && !(lhs == Int64::MIN && rhs == -1)`).
-- **Concrete counterexamples**: Failed obligations report concrete variable assignments showing why the contract or division guard can fail.
+  - MVS `mut` struct transforms with `old(field)`, functional struct update (`cfg with { port: 443 }`), struct field destructuring (`{ a, b } = pair`), and **direct + nested `struct` `invariant`s** (assumed on entry, verified on exit).
+  - **Field-granular array indexing & updates** (`@data[tail] = byte`, `@accounts[i].balance = ...`) modeled with McCarthy Read-Over-Write (`Select`/`Store`) axioms and EUF congruence.
+  - **`while` loops with `invariant`, `decreases`, bounded `forall k in lo...hi`**, and early `return`/`break`/`next` (remember: `0...i` is half-open `[0, i)`, while `0..i` is inclusive `[0, i]`).
+  - **Recursive `verified`/`total` functions** with mandatory `decreases` termination measures (`0 <= m_call < m`).
+  - **`spec def` pure models & `proof` lemmas**: `.view.count(|u| !u)` / `.view.map(|a| a.field.to_int).sum` and `proof { Seq.lemma_sum_two_updates(...) }` (verified for bounds, `i != j`, and exact deltas).
+  - **Call-site `requires` verification**: calling another `verified` function or `impl`/`extend` method automatically proves its `requires` at the call site.
+- **Division & cast safety**: Every `/` or `%` automatically generates a width-aware division-safety obligation (`rhs != 0 && !(lhs == IntN::MIN && rhs == -1)`), and `.to_u64_exact`/`.to_i64_exact` check target range bounds.
+- **Concrete counterexamples**: Failed obligations report concrete variable assignments showing why the contract or safety guard can fail.
 
 ### Outside `verified total def`
-- Keep `while`/`for` loops, `Float64`, and heap types (`Str`, `String`, `Array`) outside `verified total def` and extract pure arithmetic/index/mask kernels into verified helpers.
+- Keep `Float64`/`Float32`, `Str`/`String` heap operations, and unannotated loops (without `invariant`/`decreases`, which are soundly havoced) outside verified proofs.
+
+### Contract-Driven LLVM Optimizations
+- Building verified code with `dm build --verified --no-runtime-contracts -O2` (or `-O3`/`-Ofast`) erases runtime contract checks and emits `@llvm.assume(i1 ...)` for verified `requires` clauses (without `forall`), alongside `willreturn` for `total` functions, `memory(none)`/`memory(read)` from purity analysis, and `noalias`/`readonly` from MVS.
 
 ### Anti-Spec-Gaming (`specs.lock`) & Verified Build Gate
 ```bash

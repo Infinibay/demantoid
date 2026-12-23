@@ -17,6 +17,17 @@ def hex_nibble(n: UInt32) -> UInt8
   if v < 10_u8 then 48_u8 + v else 87_u8 + v end
 end
 
+def hex_nibble_upper(n: UInt32) -> UInt8
+  v = (n & 15_u32).to_u8
+  if v < 10_u8 then 48_u8 + v else 55_u8 + v end
+end
+
+def push_hex_byte_upper!(mut buf: StringBuf, b: UInt8)
+  v = b.to_u32
+  buf.push_byte!(hex_nibble_upper(v >> 4_u32))
+  buf.push_byte!(hex_nibble_upper(v & 15_u32))
+end
+
 def hex_decode_nibble(ch: UInt8) -> Int64
   if ch >= 48_u8 && ch <= 57_u8
     (ch - 48_u8).to_i64
@@ -329,5 +340,99 @@ impl Uuid
       i += 1
     end
     buf.freeze
+  end
+
+  # Compact 32-character lowercase hexadecimal representation without hyphens.
+  pub def to_simple -> String
+    buf = StringBuf.with_capacity(32)
+    i = 0
+    while i < 16
+      push_hex_byte!(mut buf, @bytes[i])
+      i += 1
+    end
+    buf.freeze
+  end
+
+  # Canonical 36-character uppercase hyphenated representation.
+  pub def to_upper -> String
+    buf = StringBuf.with_capacity(36)
+    i = 0
+    while i < 16
+      if i == 4 || i == 6 || i == 8 || i == 10
+        buf.push_byte!(45_u8)
+      end
+      push_hex_byte_upper!(mut buf, @bytes[i])
+      i += 1
+    end
+    buf.freeze
+  end
+
+  # Extracts the 48-bit Unix millisecond timestamp from a UUIDv7 (returns None for non-v7 UUIDs).
+  pub def v7_timestamp_ms -> Option[UInt64]
+    return None if version != 7
+    ts: UInt64 = (@bytes[0].to_u64 << 40_u64) |
+      (@bytes[1].to_u64 << 32_u64) |
+      (@bytes[2].to_u64 << 24_u64) |
+      (@bytes[3].to_u64 << 16_u64) |
+      (@bytes[4].to_u64 << 8_u64) |
+      @bytes[5].to_u64
+    Some(ts)
+  end
+end
+
+# Monotonic RFC 9562 Section 6.2 UUIDv7 generator: guarantees strictly increasing
+# UUIDs even when multiple IDs are generated within the same millisecond.
+pub struct UuidV7Generator
+  last_ts_ms: UInt64
+  seq: UInt16
+end
+
+impl UuidV7Generator
+  pub def new -> UuidV7Generator
+    UuidV7Generator.new(last_ts_ms: 0_u64, seq: 0_u16)
+  end
+
+  pub def next_with_ts!(ts_ms: UInt64) -> Uuid
+    ts = ts_ms
+    if ts > @last_ts_ms
+      @last_ts_ms = ts
+      @seq = (csprng_u64 & 0x0FFF_u64).to_u16
+    else
+      # Same millisecond or clock went backwards: increment 12-bit rand_a counter
+      if @seq == 0x0FFF_u16
+        @last_ts_ms += 1_u64
+        @seq = 0_u16
+      else
+        @seq += 1_u16
+      end
+      ts = @last_ts_ms
+    end
+    r2 = csprng_u64
+    b: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+    b[0] = ((ts >> 40_u64) & 255_u64).to_u8
+    b[1] = ((ts >> 32_u64) & 255_u64).to_u8
+    b[2] = ((ts >> 24_u64) & 255_u64).to_u8
+    b[3] = ((ts >> 16_u64) & 255_u64).to_u8
+    b[4] = ((ts >> 8_u64) & 255_u64).to_u8
+    b[5] = (ts & 255_u64).to_u8
+
+    seq_u = @seq.to_u64
+    b[6] = (((seq_u >> 8_u64) & 15_u64).to_u8) | 0x70_u8
+    b[7] = (seq_u & 255_u64).to_u8
+    b[8] = (((r2 >> 56_u64) & 63_u64).to_u8) | 0x80_u8
+    b[9] = ((r2 >> 48_u64) & 255_u64).to_u8
+    b[10] = ((r2 >> 40_u64) & 255_u64).to_u8
+    b[11] = ((r2 >> 32_u64) & 255_u64).to_u8
+    b[12] = ((r2 >> 24_u64) & 255_u64).to_u8
+    b[13] = ((r2 >> 16_u64) & 255_u64).to_u8
+    b[14] = ((r2 >> 8_u64) & 255_u64).to_u8
+    b[15] = (r2 & 255_u64).to_u8
+    Uuid.new(bytes: b)
+  end
+
+  pub def next! -> Uuid
+    now = Clock.now_ms
+    ts = if now < 0 then 0_u64 else now.to_u64 end
+    next_with_ts!(ts)
   end
 end

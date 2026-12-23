@@ -22,10 +22,11 @@ extern_spec("dm_rt")
     mut out_stderr: String,
     mut out_exit_code: Int32
   ) -> Int32 as "dm_proc_run"
-  def proc_rt_spawn(
+  def proc_rt_spawn_env(
     prog: Str,
     args: Array[String],
     cwd: Str,
+    env_kv: Array[String],
     pipe_stdin: Int32,
     pipe_stdout: Int32,
     pipe_stderr: Int32,
@@ -33,7 +34,7 @@ extern_spec("dm_rt")
     mut out_stdin_fd: Int32,
     mut out_stdout_fd: Int32,
     mut out_stderr_fd: Int32
-  ) -> Int32 as "dm_proc_spawn"
+  ) -> Int32 as "dm_proc_spawn_env"
   def proc_rt_wait(pid: Int64, nonblock: Int32, mut out_exit_code: Int32) -> Int32 as "dm_proc_wait"
   def proc_rt_kill(pid: Int64, sig: Int32) -> Int32 as "dm_proc_kill"
   def proc_rt_close(fd: Int32) -> Int32 as "dm_fs_close"
@@ -408,11 +409,12 @@ impl Command
     p_in: Int32 = if @pipe_in then 1_i32 else 0_i32 end
     p_out: Int32 = if @pipe_out then 1_i32 else 0_i32 end
     p_err: Int32 = if @pipe_err then 1_i32 else 0_i32 end
-    rc = trusted(reason: "all strings validated NUL-free before invoking dm_proc_spawn direct execvp shim") do
-      dm_rt.proc_rt_spawn(
+    rc = trusted(reason: "all strings validated NUL-free before invoking dm_proc_spawn_env with custom env_kv") do
+      dm_rt.proc_rt_spawn_env(
         @prog,
         @args,
         @cwd,
+        @env_kv,
         p_in,
         p_out,
         p_err,
@@ -446,10 +448,62 @@ pub def run(program: Str, args: Array[String]) -> Result[ProcessOutput, IoError]
   cmd.output!
 end
 
+#[cfg(windows)]
+def win_pathext -> Array[String]
+  raw = os.env("PATHEXT")
+  if raw.some?
+    parts = os.split_paths(raw.unwrap.as_str)
+    return parts if !parts.empty?
+  end
+  exts = Array[String].with_capacity(4_u64)
+  exts.push!(".exe")
+  exts.push!(".cmd")
+  exts.push!(".bat")
+  exts.push!(".com")
+  exts
+end
+
+#[cfg(windows)]
+def win_probe_executable(base: Str, exts: Array[String]) -> Option[String]
+  if fs.is_file?(base)
+    return Some(base.to_string)
+  end
+  n = exts.size.to_int
+  i = 0
+  while i < n
+    cand = "#{base}#{exts[i]}"
+    if fs.is_file?(cand)
+      return Some(cand)
+    end
+    i += 1
+  end
+  None
+end
+
+#[cfg(windows)]
+pub def which(name: Str) -> Option[String]
+  return None if name.empty? || has_nul?(name)
+  exts = win_pathext
+  if name.index_of('/') >= 0 || name.index_of('\\') >= 0 || path.has_windows_drive?(name)
+    return win_probe_executable(name, exts)
+  end
+  dirs = os.path_entries()
+  n = dirs.size.to_int
+  i = 0
+  while i < n
+    candidate = path.join(dirs[i], name)
+    found = win_probe_executable(candidate, exts)
+    return found if found.some?
+    i += 1
+  end
+  None
+end
+
+#[cfg(not(windows))]
 pub def which(name: Str) -> Option[String]
   return None if name.empty? || has_nul?(name)
   if name.index_of('/') >= 0
-    if fs.exists?(name)
+    if fs.is_file?(name)
       return Some(name.to_string)
     end
     return None
@@ -459,12 +513,16 @@ pub def which(name: Str) -> Option[String]
   i = 0
   while i < n
     candidate = path.join(dirs[i], name)
-    if fs.exists?(candidate)
+    if fs.is_file?(candidate)
       return Some(candidate)
     end
     i += 1
   end
   None
+end
+
+pub def find_in_path(name: Str) -> Option[String]
+  which(name)
 end
 
 def safe_unquoted_byte?(b: UInt8) -> Bool

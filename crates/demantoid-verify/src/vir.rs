@@ -829,6 +829,7 @@ pub struct VirLowerer<'a> {
     structs: HashMap<String, StructDecl>,
     enums: HashMap<String, EnumDecl>,
     consts: HashMap<String, (TypeExpr, Expr)>,
+    module_consts: HashMap<(String, String), (TypeExpr, Expr)>,
     known_modules: HashSet<String>,
     fn_summaries: HashMap<String, VirFnSummary>,
     fn_param_info: HashMap<String, Vec<(String, ParamMode, Option<Expr>)>>,
@@ -847,6 +848,7 @@ impl<'a> VirLowerer<'a> {
         let mut structs = HashMap::new();
         let mut enums = HashMap::new();
         let mut consts = HashMap::new();
+        let mut module_consts = HashMap::new();
         let mut known_modules = HashSet::new();
 
         if let Some(m) = &checked.program.module {
@@ -866,17 +868,28 @@ impl<'a> VirLowerer<'a> {
 
         fn collect_decls(
             items: &[Item],
+            mod_name: Option<&str>,
             refinements: &mut HashMap<String, Expr>,
             structs: &mut HashMap<String, StructDecl>,
             enums: &mut HashMap<String, EnumDecl>,
             consts: &mut HashMap<String, (TypeExpr, Expr)>,
+            module_consts: &mut HashMap<(String, String), (TypeExpr, Expr)>,
             known_modules: &mut HashSet<String>,
         ) {
             for item in items {
                 match &item.kind {
                     ItemKind::Module(m) => {
                         known_modules.insert(m.name.clone());
-                        collect_decls(&m.items, refinements, structs, enums, consts, known_modules);
+                        collect_decls(
+                            &m.items,
+                            Some(&m.name),
+                            refinements,
+                            structs,
+                            enums,
+                            consts,
+                            module_consts,
+                            known_modules,
+                        );
                     }
                     ItemKind::TypeAlias(ta) => {
                         if let Some(pred) = &ta.refinement {
@@ -891,6 +904,12 @@ impl<'a> VirLowerer<'a> {
                     }
                     ItemKind::Const(c) => {
                         consts.insert(c.name.clone(), (c.ty.clone(), c.value.clone()));
+                        if let Some(m) = mod_name {
+                            module_consts.insert(
+                                (m.to_string(), c.name.clone()),
+                                (c.ty.clone(), c.value.clone()),
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -900,19 +919,23 @@ impl<'a> VirLowerer<'a> {
         for p in &checked.imported_programs {
             collect_decls(
                 &p.items,
+                p.module.as_deref(),
                 &mut refinements,
                 &mut structs,
                 &mut enums,
                 &mut consts,
+                &mut module_consts,
                 &mut known_modules,
             );
         }
         collect_decls(
             &checked.program.items,
+            checked.program.module.as_deref(),
             &mut refinements,
             &mut structs,
             &mut enums,
             &mut consts,
+            &mut module_consts,
             &mut known_modules,
         );
 
@@ -922,6 +945,7 @@ impl<'a> VirLowerer<'a> {
             structs,
             enums,
             consts,
+            module_consts,
             known_modules,
             fn_summaries: HashMap::new(),
             fn_param_info: HashMap::new(),
@@ -1402,10 +1426,58 @@ impl<'a> VirLowerer<'a> {
         }
     }
 
+    fn extract_dotted_mod_path(expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Ident(s) => Some(s.clone()),
+            ExprKind::FieldAccess {
+                base,
+                field,
+                safe_nav: false,
+            } => Some(format!("{}.{field}", Self::extract_dotted_mod_path(base)?)),
+            _ => None,
+        }
+    }
+
+    fn resolve_module_const<'b>(
+        &'b self,
+        base: &Expr,
+        field: &str,
+        env: Option<&HashMap<String, VirExpr>>,
+        var_types: Option<&HashMap<String, Ty>>,
+    ) -> Option<(String, &'b (TypeExpr, Expr))> {
+        let dotted = Self::extract_dotted_mod_path(base)?;
+        let root = dotted.split('.').next().unwrap_or("");
+        if env.is_some_and(|e| e.contains_key(root))
+            || var_types.is_some_and(|vt| vt.contains_key(root))
+        {
+            return None;
+        }
+        let target_mod = self
+            .checked
+            .import_aliases
+            .get(&dotted)
+            .cloned()
+            .or_else(|| {
+                if self.known_modules.contains(&dotted) {
+                    Some(dotted.clone())
+                } else {
+                    None
+                }
+            })?;
+        self.module_consts
+            .get(&(target_mod.clone(), field.to_string()))
+            .map(|c| (format!("{target_mod}.{field}"), c))
+    }
+
     fn expr_idents_bound_in(&self, expr: &Expr, env: &HashMap<String, VirExpr>) -> bool {
         match &expr.kind {
             ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Nil => true,
             ExprKind::Ident(name) => env.contains_key(name) || self.consts.contains_key(name),
+            ExprKind::FieldAccess {
+                base,
+                field,
+                safe_nav: false,
+            } => self.resolve_module_const(base, field, Some(env), None).is_some(),
             ExprKind::Unary { expr: inner, .. } => self.expr_idents_bound_in(inner, env),
             ExprKind::Binary { left, right, .. } => {
                 self.expr_idents_bound_in(left, env) && self.expr_idents_bound_in(right, env)
@@ -1877,6 +1949,9 @@ impl<'a> VirLowerer<'a> {
                 None
             }
             ExprKind::FieldAccess { base, field, .. } => {
+                if let Some((_, (cty, _))) = self.resolve_module_const(base, field, None, Some(var_types)) {
+                    return self.resolve_type_expr_to_ty(cty);
+                }
                 match field.as_str() {
                     "to_u64" | "to_u64_exact" | "to_usize" | "to_size" | "size" | "len" => {
                         return Some(Ty::UInt64);
@@ -2731,6 +2806,7 @@ impl<'a> VirLowerer<'a> {
         match body {
             FnBody::Expr(e) => {
                 let single = [Stmt {
+                    attrs: Vec::new(),
                     kind: StmtKind::Expr(e.clone()),
                     span: e.span,
                 }];
@@ -2981,6 +3057,7 @@ impl<'a> VirLowerer<'a> {
                     let (_, body_has_break) = collect_backedge_modified_vars_with_muts(
                         body,
                         Some(&self.mutating_self_fns),
+                        &self.consts,
                         &mut iter_mod,
                         &mut break_mod,
                     );
@@ -4589,10 +4666,12 @@ impl<'a> VirLowerer<'a> {
         if arms.is_empty() {
             return on_fallthrough(VirExpr::Unit, None, env, var_types);
         }
+        let scrut_ty = self.infer_expr_ty(scrutinee, var_types);
         let lower_with_scrut = |scrut_v: VirExpr, after_env: &HashMap<String, VirExpr>| {
             if matches!(scrut_v, VirExpr::Var(_) | VirExpr::Ctor { .. }) {
                 self.lower_match_arms_cps(
                     &scrut_v,
+                    scrut_ty.as_ref(),
                     arms,
                     after_env,
                     var_types,
@@ -4607,6 +4686,7 @@ impl<'a> VirLowerer<'a> {
                 let tmp = self.fresh_tmp("scrut");
                 let body = self.lower_match_arms_cps(
                     &VirExpr::Var(tmp.clone()),
+                    scrut_ty.as_ref(),
                     arms,
                     after_env,
                     var_types,
@@ -4645,6 +4725,7 @@ impl<'a> VirLowerer<'a> {
     fn lower_match_arms_cps(
         &self,
         scrut: &VirExpr,
+        scrut_ty: Option<&Ty>,
         arms: &[MatchArm],
         env: &HashMap<String, VirExpr>,
         var_types: &HashMap<String, Ty>,
@@ -4673,17 +4754,19 @@ impl<'a> VirLowerer<'a> {
                 on_fallthrough,
                 loop_kont,
             ),
-            Pattern::Ident(name) => self.bind_ssa(name, scrut.clone(), env, |arm_env| {
-                self.lower_stmts_cps(
-                    &first.body,
-                    arm_env,
-                    var_types,
-                    default_val,
-                    on_return,
-                    on_fallthrough,
-                    loop_kont,
-                )
-            }),
+            Pattern::Ident(name) if !self.consts.contains_key(name) => {
+                self.bind_ssa(name, scrut.clone(), env, |arm_env| {
+                    self.lower_stmts_cps(
+                        &first.body,
+                        arm_env,
+                        var_types,
+                        default_val,
+                        on_return,
+                        on_fallthrough,
+                        loop_kont,
+                    )
+                })
+            }
             Pattern::Literal(lit_expr) => {
                 let is_true = matches!(lit_expr.kind, ExprKind::BoolLit(true));
                 let is_false = matches!(lit_expr.kind, ExprKind::BoolLit(false));
@@ -4711,6 +4794,7 @@ impl<'a> VirLowerer<'a> {
                 );
                 let else_v = self.lower_match_arms_cps(
                     scrut,
+                    scrut_ty,
                     rest,
                     env,
                     var_types,
@@ -4725,7 +4809,7 @@ impl<'a> VirLowerer<'a> {
             }
             pat => {
                 if let Some((cond, bindings)) =
-                    self.lower_pattern_match(scrut, pat, None, env, var_types)
+                    self.lower_pattern_match(scrut, scrut_ty, pat, None, env, var_types)
                 {
                     let mut arm_env = env.clone();
                     for (bname, bval) in bindings {
@@ -4742,6 +4826,7 @@ impl<'a> VirLowerer<'a> {
                     );
                     let else_v = self.lower_match_arms_cps(
                         scrut,
+                        scrut_ty,
                         rest,
                         env,
                         var_types,
@@ -4756,7 +4841,7 @@ impl<'a> VirLowerer<'a> {
                 } else {
                     let mut arm_env = env.clone();
                     let mut bound = Vec::new();
-                    collect_pattern_idents(pat, &mut bound);
+                    collect_pattern_bound_idents(pat, &self.consts, &mut bound);
                     for b in bound {
                         arm_env.insert(
                             b.clone(),
@@ -4772,12 +4857,13 @@ impl<'a> VirLowerer<'a> {
                         on_fallthrough,
                         loop_kont,
                     );
-                    if pattern_is_irrefutable(pat) {
+                    if pattern_is_irrefutable(pat, &self.consts) {
                         then_v
                     } else {
                         // Refutable but unsupported pattern: soundly model as opaque branch!
                         let else_v = self.lower_match_arms_cps(
                             scrut,
+                            scrut_ty,
                             rest,
                             env,
                             var_types,
@@ -5833,7 +5919,7 @@ impl<'a> VirLowerer<'a> {
                 let mut q_types = var_types.clone();
                 self.collect_body_checks(body, guards, &mut q_env, &mut q_types, out);
             }
-            ExprKind::Lambda { params, body } => {
+            ExprKind::Lambda { params, body, .. } => {
                 // Lambda may be invoked in arbitrary contexts; check without outer path guards
                 let mut l_env = env.clone();
                 for p in params {
@@ -6031,7 +6117,7 @@ impl<'a> VirLowerer<'a> {
                     hit_irrefutable = true;
                     break;
                 }
-                Pattern::Ident(name) => {
+                Pattern::Ident(name) if !self.consts.contains_key(name) => {
                     let mut arm_env = env.clone();
                     arm_env.insert(name.clone(), scrut_vir.clone());
                     let mut arm_types = var_types.clone();
@@ -6059,7 +6145,7 @@ impl<'a> VirLowerer<'a> {
                     self.collect_pattern_checks(pat, guards, env, var_types, out);
                     let mut arm_env = env.clone();
                     let mut bound = Vec::new();
-                    collect_pattern_idents(pat, &mut bound);
+                    collect_pattern_bound_idents(pat, &self.consts, &mut bound);
                     for b in &bound {
                         arm_env.insert(
                             b.clone(),
@@ -6067,9 +6153,15 @@ impl<'a> VirLowerer<'a> {
                         );
                     }
                     let mut arm_types = var_types.clone();
-                    if let Some((cond, bindings)) =
-                        self.lower_pattern_match(&scrut_vir, pat, None, env, var_types)
-                    {
+                    let scrut_ty = self.infer_expr_ty(scrutinee, var_types);
+                    if let Some((cond, bindings)) = self.lower_pattern_match(
+                        &scrut_vir,
+                        scrut_ty.as_ref(),
+                        pat,
+                        None,
+                        env,
+                        var_types,
+                    ) {
                         for (bname, bval) in bindings {
                             arm_env.insert(bname, bval);
                         }
@@ -6108,7 +6200,7 @@ impl<'a> VirLowerer<'a> {
                             }
                             surviving.push((None, arm_env));
                         }
-                        if pattern_is_irrefutable(pat) {
+                        if pattern_is_irrefutable(pat, &self.consts) {
                             hit_irrefutable = true;
                             break;
                         }
@@ -6478,6 +6570,7 @@ impl<'a> VirLowerer<'a> {
                         let (_, body_has_break) = collect_backedge_modified_vars_with_muts(
                             body,
                             Some(&self.mutating_self_fns),
+                            &self.consts,
                             &mut iter_mod,
                             &mut break_mod,
                         );
@@ -7134,6 +7227,21 @@ impl<'a> VirLowerer<'a> {
                 }
             }
             ExprKind::FieldAccess { base, field, .. } => {
+                if let Some((const_key, (_, const_expr))) =
+                    self.resolve_module_const(base, field, Some(env), Some(var_types))
+                {
+                    if active_consts.insert(const_key.clone()) {
+                        let v = self.lower_expr_with_consts(
+                            const_expr,
+                            None,
+                            &HashMap::new(),
+                            &HashMap::new(),
+                            active_consts,
+                        );
+                        active_consts.remove(&const_key);
+                        return v;
+                    }
+                }
                 if field == "sum" {
                     if let Some(seq_sum) = self.try_lower_seq_sum(
                         base,
@@ -7776,9 +7884,44 @@ impl<'a> VirLowerer<'a> {
         Some(fields)
     }
 
+    fn resolve_const_pattern_variant<'b>(
+        &'b self,
+        path: &'b [String],
+        args: &[Pattern],
+        scrut_ty: Option<&Ty>,
+    ) -> Option<(&'b str, &'b Expr)> {
+        if path.len() != 1 || !args.is_empty() {
+            return None;
+        }
+        let name = path[0].as_str();
+        let is_ty_variant = match scrut_ty.map(|t| t.base_ty()) {
+            Some(Ty::Option(_)) => name == "None",
+            Some(Ty::Result(_, _)) => matches!(name, "Ok" | "Err"),
+            Some(Ty::Enum(ename)) => self
+                .enums
+                .get(ename)
+                .is_some_and(|en| en.variants.iter().any(|v| v.name == name)),
+            Some(_) => false,
+            None => {
+                matches!(name, "None" | "Some" | "Ok" | "Err")
+                    || self
+                        .enums
+                        .values()
+                        .any(|en| en.variants.iter().any(|v| v.name == name))
+            }
+        };
+        if !is_ty_variant {
+            if let Some((_, const_expr)) = self.consts.get(name) {
+                return Some((name, const_expr));
+            }
+        }
+        None
+    }
+
     fn lower_pattern_match(
         &self,
         scrut: &VirExpr,
+        scrut_ty: Option<&Ty>,
         pat: &Pattern,
         self_replacement: Option<&VirExpr>,
         env: &HashMap<String, VirExpr>,
@@ -7786,7 +7929,22 @@ impl<'a> VirLowerer<'a> {
     ) -> Option<(VirExpr, Vec<(String, VirExpr)>)> {
         match pat {
             Pattern::Wildcard => Some((VirExpr::Bool(true), Vec::new())),
-            Pattern::Ident(name) => Some((VirExpr::Bool(true), vec![(name.clone(), scrut.clone())])),
+            Pattern::Ident(name) => {
+                if let Some((_, const_expr)) = self.consts.get(name) {
+                    let mut active = HashSet::new();
+                    active.insert(name.clone());
+                    let cv = self.lower_expr_with_consts(
+                        const_expr,
+                        None,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &mut active,
+                    );
+                    Some((VirExpr::eq(scrut.clone(), cv), Vec::new()))
+                } else {
+                    Some((VirExpr::Bool(true), vec![(name.clone(), scrut.clone())]))
+                }
+            }
             Pattern::Literal(lit_expr) => {
                 let lit_v = self.lower_expr_internal(lit_expr, self_replacement, env, var_types);
                 Some((VirExpr::eq(scrut.clone(), lit_v), Vec::new()))
@@ -7808,8 +7966,14 @@ impl<'a> VirLowerer<'a> {
             Pattern::Or(pats) => {
                 let mut conds = Vec::with_capacity(pats.len());
                 for p in pats {
-                    let (c, binds) =
-                        self.lower_pattern_match(scrut, p, self_replacement, env, var_types)?;
+                    let (c, binds) = self.lower_pattern_match(
+                        scrut,
+                        scrut_ty,
+                        p,
+                        self_replacement,
+                        env,
+                        var_types,
+                    )?;
                     if !binds.is_empty() {
                         return None;
                     }
@@ -7822,13 +7986,39 @@ impl<'a> VirLowerer<'a> {
                 Some((cond, Vec::new()))
             }
             Pattern::Variant { path, args } => {
+                if let Some((cname, const_expr)) =
+                    self.resolve_const_pattern_variant(path, args, scrut_ty)
+                {
+                    let mut active = HashSet::new();
+                    active.insert(cname.to_string());
+                    let cv = self.lower_expr_with_consts(
+                        const_expr,
+                        None,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &mut active,
+                    );
+                    return Some((VirExpr::eq(scrut.clone(), cv), Vec::new()));
+                }
                 let tag = path.join("::");
                 let mut cond = VirExpr::is_variant(scrut.clone(), tag.clone());
                 let mut bindings = Vec::new();
                 for (idx, arg_pat) in args.iter().enumerate() {
                     let proj = VirExpr::ctor_arg(scrut.clone(), tag.clone(), idx);
-                    let (sub_cond, sub_binds) =
-                        self.lower_pattern_match(&proj, arg_pat, self_replacement, env, var_types)?;
+                    let arg_ty = match (scrut_ty.map(|t| t.base_ty()), path.last().map(|s| s.as_str()), idx) {
+                        (Some(Ty::Option(inner)), Some("Some"), 0) => Some(inner.as_ref()),
+                        (Some(Ty::Result(ok, _)), Some("Ok"), 0) => Some(ok.as_ref()),
+                        (Some(Ty::Result(_, err)), Some("Err"), 0) => Some(err.as_ref()),
+                        _ => None,
+                    };
+                    let (sub_cond, sub_binds) = self.lower_pattern_match(
+                        &proj,
+                        arg_ty,
+                        arg_pat,
+                        self_replacement,
+                        env,
+                        var_types,
+                    )?;
                     if sub_cond != VirExpr::Bool(true) {
                         cond = VirExpr::and(cond, sub_cond);
                     }
@@ -7952,7 +8142,13 @@ fn simplify_field_projections(expr: &VirExpr) -> VirExpr {
 }
 
 fn extract_count_bool_lambda(expr: &Expr) -> Option<bool> {
-    let ExprKind::Lambda { params, body } = &expr.kind else {
+    let ExprKind::Lambda {
+        params,
+        body,
+        block_body: None,
+        ..
+    } = &expr.kind
+    else {
         return None;
     };
     if params.len() != 1 {
@@ -7983,7 +8179,13 @@ fn extract_count_bool_lambda(expr: &Expr) -> Option<bool> {
 }
 
 fn extract_sum_field_lambda(expr: &Expr) -> Option<Option<String>> {
-    let ExprKind::Lambda { params, body } = &expr.kind else {
+    let ExprKind::Lambda {
+        params,
+        body,
+        block_body: None,
+        ..
+    } = &expr.kind
+    else {
         return None;
     };
     if params.len() != 1 {
@@ -8016,11 +8218,12 @@ fn extract_sum_field_lambda(expr: &Expr) -> Option<Option<String>> {
 fn collect_backedge_modified_vars_with_muts(
     stmts: &[Stmt],
     mut_fns: Option<&HashSet<String>>,
+    consts: &HashMap<String, (TypeExpr, Expr)>,
     iter_mod: &mut HashSet<String>,
     break_mod: &mut HashSet<String>,
 ) -> (bool, bool) {
     let (exits, has_break, _) =
-        collect_backedge_modified_vars_inner(stmts, mut_fns, iter_mod, break_mod);
+        collect_backedge_modified_vars_inner(stmts, mut_fns, consts, iter_mod, break_mod);
     (exits, has_break)
 }
 
@@ -8028,6 +8231,7 @@ fn collect_backedge_modified_vars_with_muts(
 fn collect_backedge_modified_vars_inner(
     stmts: &[Stmt],
     mut_fns: Option<&HashSet<String>>,
+    consts: &HashMap<String, (TypeExpr, Expr)>,
     iter_mod: &mut HashSet<String>,
     break_mod: &mut HashSet<String>,
 ) -> (bool, bool, bool) {
@@ -8135,6 +8339,7 @@ fn collect_backedge_modified_vars_inner(
                 let (tb_exits, tb_brk, tb_nxt) = collect_backedge_modified_vars_inner(
                     then_branch,
                     mut_fns,
+                    consts,
                     &mut tb_iter,
                     break_mod,
                 );
@@ -8169,8 +8374,13 @@ fn collect_backedge_modified_vars_inner(
                         }
                     }
                     let mut eb_iter = HashSet::new();
-                    let (eb_exits, eb_brk, eb_nxt) =
-                        collect_backedge_modified_vars_inner(eb, mut_fns, &mut eb_iter, break_mod);
+                    let (eb_exits, eb_brk, eb_nxt) = collect_backedge_modified_vars_inner(
+                        eb,
+                        mut_fns,
+                        consts,
+                        &mut eb_iter,
+                        break_mod,
+                    );
                     if eb_brk {
                         has_break = true;
                         break_mod.extend(path_mod.iter().cloned());
@@ -8189,8 +8399,13 @@ fn collect_backedge_modified_vars_inner(
 
                 if let Some(eb) = else_branch {
                     let mut el_iter = HashSet::new();
-                    let (el_exits, el_brk, el_nxt) =
-                        collect_backedge_modified_vars_inner(eb, mut_fns, &mut el_iter, break_mod);
+                    let (el_exits, el_brk, el_nxt) = collect_backedge_modified_vars_inner(
+                        eb,
+                        mut_fns,
+                        consts,
+                        &mut el_iter,
+                        break_mod,
+                    );
                     if el_brk {
                         has_break = true;
                         break_mod.extend(path_mod.iter().cloned());
@@ -8235,13 +8450,14 @@ fn collect_backedge_modified_vars_inner(
                 let mut has_irrefutable = false;
                 let mut surviving_mods = HashSet::new();
                 for arm in arms {
-                    if pattern_is_irrefutable(&arm.pattern) {
+                    if pattern_is_irrefutable(&arm.pattern, consts) {
                         has_irrefutable = true;
                     }
                     let mut a_iter = HashSet::new();
                     let (a_exits, a_brk, a_nxt) = collect_backedge_modified_vars_inner(
                         &arm.body,
                         mut_fns,
+                        consts,
                         &mut a_iter,
                         break_mod,
                     );
@@ -8354,12 +8570,41 @@ fn is_struct_vir(e: &VirExpr) -> bool {
     }
 }
 
-fn pattern_is_irrefutable(pat: &Pattern) -> bool {
+fn pattern_is_irrefutable(
+    pat: &Pattern,
+    consts: &HashMap<String, (TypeExpr, Expr)>,
+) -> bool {
     match pat {
-        Pattern::Wildcard | Pattern::Ident(_) => true,
-        Pattern::Tuple(pats) => pats.iter().all(pattern_is_irrefutable),
-        Pattern::Or(pats) => pats.iter().any(pattern_is_irrefutable),
+        Pattern::Wildcard => true,
+        Pattern::Ident(name) => !consts.contains_key(name),
+        Pattern::Tuple(pats) => pats.iter().all(|p| pattern_is_irrefutable(p, consts)),
+        Pattern::Or(pats) => pats.iter().any(|p| pattern_is_irrefutable(p, consts)),
         Pattern::Literal(_) | Pattern::Range { .. } | Pattern::Variant { .. } => false,
+    }
+}
+
+fn collect_pattern_bound_idents(
+    pat: &Pattern,
+    consts: &HashMap<String, (TypeExpr, Expr)>,
+    out: &mut Vec<String>,
+) {
+    match pat {
+        Pattern::Ident(name) => {
+            if !consts.contains_key(name) {
+                out.push(name.clone());
+            }
+        }
+        Pattern::Tuple(pats) | Pattern::Or(pats) => {
+            for p in pats {
+                collect_pattern_bound_idents(p, consts, out);
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for p in args {
+                collect_pattern_bound_idents(p, consts, out);
+            }
+        }
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
     }
 }
 

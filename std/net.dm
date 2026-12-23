@@ -23,6 +23,8 @@ extern_spec("dm_rt")
   def net_rt_tcp_local_port(fd: Int32) -> Int32 as "dm_net_tcp_local_port"
   def net_rt_set_nodelay(fd: Int32, on: Int32) -> Int32 as "dm_net_set_nodelay"
   def net_rt_set_timeouts(fd: Int32, read_ms: Int32, write_ms: Int32) -> Int32 as "dm_net_set_timeouts"
+  def net_rt_set_nonblocking(fd: Int32, enable: Int32) -> Int32 as "dm_net_set_nonblocking"
+  def net_rt_set_keepalive(fd: Int32, enable: Int32) -> Int32 as "dm_net_set_keepalive"
   def net_rt_shutdown(fd: Int32, how: Int32) -> Int32 as "dm_net_shutdown"
   def net_rt_udp_bind(host: Str, port: Int32) -> Int32 as "dm_net_udp_bind"
   def net_rt_udp_send_to(fd: Int32, buf: RawPtr, len: Int64, host: Str, port: Int32) -> Int64 as "dm_net_udp_send_to"
@@ -30,9 +32,9 @@ extern_spec("dm_rt")
   def net_rt_unix_listen(path: Str, backlog: Int32) -> Int32 as "dm_net_unix_listen"
   def net_rt_unix_connect(path: Str) -> Int32 as "dm_net_unix_connect"
   def net_rt_unix_accept(listen_fd: Int32) -> Int32 as "dm_net_unix_accept"
-  def net_rt_close(fd: Int32) -> Int32 as "dm_fs_close"
-  def net_rt_read(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_fs_read"
-  def net_rt_write(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_fs_write"
+  def net_rt_close(fd: Int32) -> Int32 as "dm_net_close"
+  def net_rt_read(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_net_read"
+  def net_rt_write(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_net_write"
 end
 
 # ============================================================
@@ -871,6 +873,30 @@ impl TcpStream
     Ok(Unit)
   end
 
+  pub def set_nonblocking!(enabled: Bool) -> Result[Unit, IoError]
+    return Err(IoError.invalid("tcp set_nonblocking on closed stream")) if @fd < 0_i32
+    flag: Int32 = if enabled then 1_i32 else 0_i32 end
+    rc = trusted(reason: "dm_net_set_nonblocking toggles non-blocking mode on valid socket fd") do
+      dm_rt.net_rt_set_nonblocking(@fd, flag)
+    end
+    if rc < 0_i32
+      return Err(io_err_i32(rc, "tcp set_nonblocking"))
+    end
+    Ok(Unit)
+  end
+
+  pub def set_keepalive!(enabled: Bool) -> Result[Unit, IoError]
+    return Err(IoError.invalid("tcp set_keepalive on closed stream")) if @fd < 0_i32
+    flag: Int32 = if enabled then 1_i32 else 0_i32 end
+    rc = trusted(reason: "dm_net_set_keepalive configures SO_KEEPALIVE on valid socket fd") do
+      dm_rt.net_rt_set_keepalive(@fd, flag)
+    end
+    if rc < 0_i32
+      return Err(io_err_i32(rc, "tcp set_keepalive"))
+    end
+    Ok(Unit)
+  end
+
   pub def shutdown!(how: Int64) -> Result[Unit, IoError]
     return Err(IoError.invalid("tcp shutdown on closed stream")) if @fd < 0_i32
     h32: Int32 = how
@@ -955,6 +981,30 @@ impl TcpListener
     end
     peer = format_peer_addr(peer_ip.as_str, peer_port.to_i64)
     Ok((TcpStream.new(fd: cfd), peer))
+  end
+
+  pub def set_nonblocking!(enabled: Bool) -> Result[Unit, IoError]
+    return Err(IoError.invalid("tcp listener set_nonblocking on closed listener")) if @fd < 0_i32
+    flag: Int32 = if enabled then 1_i32 else 0_i32 end
+    rc = trusted(reason: "dm_net_set_nonblocking toggles non-blocking mode on valid listening socket") do
+      dm_rt.net_rt_set_nonblocking(@fd, flag)
+    end
+    if rc < 0_i32
+      return Err(io_err_i32(rc, "tcp listener set_nonblocking"))
+    end
+    Ok(Unit)
+  end
+
+  pub def set_keepalive!(enabled: Bool) -> Result[Unit, IoError]
+    return Err(IoError.invalid("tcp listener set_keepalive on closed listener")) if @fd < 0_i32
+    flag: Int32 = if enabled then 1_i32 else 0_i32 end
+    rc = trusted(reason: "dm_net_set_keepalive configures SO_KEEPALIVE on valid listening socket") do
+      dm_rt.net_rt_set_keepalive(@fd, flag)
+    end
+    if rc < 0_i32
+      return Err(io_err_i32(rc, "tcp listener set_keepalive"))
+    end
+    Ok(Unit)
   end
 
   pub def fd -> Int32
@@ -1062,6 +1112,18 @@ impl UdpSocket
     end
     if rc < 0_i32
       return Err(io_err_i32(rc, "udp set_timeouts"))
+    end
+    Ok(Unit)
+  end
+
+  pub def set_nonblocking!(enabled: Bool) -> Result[Unit, IoError]
+    return Err(IoError.invalid("udp set_nonblocking on closed socket")) if @fd < 0_i32
+    flag: Int32 = if enabled then 1_i32 else 0_i32 end
+    rc = trusted(reason: "dm_net_set_nonblocking toggles non-blocking mode on valid UDP socket") do
+      dm_rt.net_rt_set_nonblocking(@fd, flag)
+    end
+    if rc < 0_i32
+      return Err(io_err_i32(rc, "udp set_nonblocking"))
     end
     Ok(Unit)
   end

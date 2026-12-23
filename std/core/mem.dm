@@ -364,35 +364,39 @@ end
 
 # ============================================================
 # Pure `no_alloc` Secure Scrub, Constant-Time Compare & Copy
+# Backed by native LLVM `Mem.volatile_zero`, `Mem.volatile_read_u8`,
+# and `Mem.compiler_fence` so `-O3` DSE / short-circuiting cannot strip them.
 # ============================================================
 
+pub def zero_secure_ptr!(ptr: RawPtr, len: UInt64)
+  return if Ffi.null?(ptr) || len == 0_u64
+  Mem.volatile_zero(ptr, len)
+  Mem.compiler_fence()
+end
+
 pub def zero_secure_64!(mut buf: FixedArray[UInt8, 64]) -> UInt8
+  Mem.volatile_zero(Mem.addr_of(mut buf), 64_u64)
+  Mem.compiler_fence()
+  acc: UInt8 = 0_u8
   i: Size = 0_u64
   while i < 64_u64
-    buf[i] = 0_u8
+    acc = acc | Mem.volatile_read_u8(Mem.addr_of(buf[i]))
     i += 1_u64
   end
-  acc: UInt8 = 0_u8
-  i = 0_u64
-  while i < 64_u64
-    acc = acc | buf[i]
-    i += 1_u64
-  end
+  Mem.compiler_fence()
   acc
 end
 
 pub def zero_secure_256!(mut buf: FixedArray[UInt8, 256]) -> UInt8
+  Mem.volatile_zero(Mem.addr_of(mut buf), 256_u64)
+  Mem.compiler_fence()
+  acc: UInt8 = 0_u8
   i: Size = 0_u64
   while i < 256_u64
-    buf[i] = 0_u8
+    acc = acc | Mem.volatile_read_u8(Mem.addr_of(buf[i]))
     i += 1_u64
   end
-  acc: UInt8 = 0_u8
-  i = 0_u64
-  while i < 256_u64
-    acc = acc | buf[i]
-    i += 1_u64
-  end
+  Mem.compiler_fence()
   acc
 end
 
@@ -417,9 +421,30 @@ pub def ct_eq_64?(a: FixedArray[UInt8, 64], b: FixedArray[UInt8, 64]) -> Bool
   diff: UInt8 = 0_u8
   i: Size = 0_u64
   while i < 64_u64
-    diff = diff | (a[i] ^ b[i])
+    ba = Mem.volatile_read_u8(Mem.addr_of(a[i]))
+    bb = Mem.volatile_read_u8(Mem.addr_of(b[i]))
+    diff = diff | (ba ^ bb)
+    Mem.compiler_fence()
     i += 1_u64
   end
+  Mem.compiler_fence()
+  diff == 0_u8
+end
+
+pub def ct_eq_bytes?(a: Bytes, b: Bytes) -> Bool
+  na = a.size
+  nb = b.size
+  return false if na != nb
+  diff: UInt8 = 0_u8
+  i: Size = 0_u64
+  while i < na
+    ba = Mem.volatile_read_u8(a.slice(i, i + 1_u64).as_ptr)
+    bb = Mem.volatile_read_u8(b.slice(i, i + 1_u64).as_ptr)
+    diff = diff | (ba ^ bb)
+    Mem.compiler_fence()
+    i += 1_u64
+  end
+  Mem.compiler_fence()
   diff == 0_u8
 end
 
@@ -480,18 +505,17 @@ impl FixedPool64
   end
 
   pub def clear_secure! -> Int64
-    i: Size = 0_u64
-    while i < 64_u64
-      @values[i] = 0
-      i += 1_u64
-    end
+    Mem.volatile_zero(Mem.addr_of(mut @values), 512_u64)
+    Mem.compiler_fence()
     @occupied = 0_u64
     acc = 0
-    i = 0_u64
+    i: Size = 0_u64
     while i < 64_u64
-      acc = acc | @values[i]
+      v = Mem.volatile_read_u64(Mem.addr_of(@values[i])).to_i64
+      acc = acc | v
       i += 1_u64
     end
+    Mem.compiler_fence()
     acc
   end
 end

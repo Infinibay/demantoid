@@ -2,7 +2,7 @@
 
 ## 1. Native Pure-Rust Formal Verification Recipes (`dm verify`)
 
-Demantoid's built-in verifier (`demantoid-verify`) proves contracts natively in pure Rust with **zero external dependencies**, using exact arbitrary-precision linear integer arithmetic (Simplex + Gomory Mixed-Integer cuts), bitwise reasoning, branch/match splitting, call-site `requires` verification, and concrete counterexample generation.
+Demantoid's built-in verifier (`demantoid-verify`) proves contracts natively in pure Rust with **zero external dependencies**, using exact arbitrary-precision linear integer arithmetic (Simplex + Gomory Mixed-Integer cuts), bitwise reasoning, ADTs (`Option`/`Result`/`nil`), McCarthy Read-Over-Write arrays (`Select`/`Store`), direct & nested `struct` `invariant`s, `while` loops with `invariant`/`decreases`/`forall`, `spec def`/`proof` sequence lemmas, call-site `requires` verification, and concrete counterexample generation.
 
 ### Pattern A: MVS `mut` Struct Conservation Proof (`old(...)`)
 Because MVS statically forbids mutable aliasing between `mut from` and `mut to`, the native verifier models the mutation as a pure state transform without separation logic:
@@ -82,7 +82,55 @@ verified total def caller_ok(n: Int64) -> res: Int64
 end
 ```
 
-Keep `while`/`for` loops, `Float64`, and `Bytes`/`Array` indexing in normal functions, and extract pure arithmetic/index/mask invariants into `verified total def` helpers.
+Keep `Float64`/`Float32`, `Str`/`String` heap operations, and unannotated loops outside `verified total def`, and extract pure arithmetic/index/mask invariants into `verified total def` helpers (or annotate `while` loops with `invariant` + `decreases` as shown below).
+
+### Pattern E: `impl` Struct Invariants, Array `Select`/`Store`, `while` + `forall` & ADT `match`
+Remember Demantoid's Ruby-style range syntax: `0...i` is half-open (`[0, i)`), while `0..i` and `0..=i` are inclusive (`[0, i]`).
+
+```ruby
+struct FixedSlab[const CAPACITY: Size]
+  used: FixedArray[Bool, CAPACITY]
+  free_count: Size
+
+  invariant CAPACITY > 0
+  invariant @free_count <= CAPACITY
+  invariant @free_count == @used.view.count(|u| !u)
+end
+
+impl[const CAPACITY: Size] FixedSlab[CAPACITY]
+  verified total def alloc! -> res: Size?
+    ensures match res
+      when Some(idx) then idx < CAPACITY && @used[idx] && @free_count == old(@free_count) - 1
+      when None      then @free_count == 0
+    end
+
+    return nil if @free_count == 0
+    i: Size = 0
+    while i < CAPACITY
+      invariant i <= CAPACITY
+      invariant forall k in 0...i: @used[k]
+      decreases CAPACITY - i
+
+      if !@used[i]
+        @used[i] = true
+        @free_count -= 1
+        return i
+      end
+      i += 1
+    end
+    nil
+  end
+end
+```
+
+### Pattern F: Contract-Driven LLVM Optimizations (`@llvm.assume`, `willreturn`, `noalias`)
+Once `dm verify` passes, building with `--verified --no-runtime-contracts` at `-O2`/`-O3`/`-Ofast` strips runtime contract checks and feeds proven facts into LLVM:
+- Verified `requires` (without `forall`) emit `call void @llvm.assume(i1 ...)`.
+- `total def` emits `willreturn`; pure/readonly functions emit `memory(none)` / `memory(read)`; MVS `mut` / `Borrow` params emit `noalias` / `readonly`.
+
+```bash
+dm build --verified --no-runtime-contracts -O3 src/main.dm -o bin/app
+```
 
 ### Debugging Verification Failures
 1. Read the concrete **counterexample** printed directly by `dm verify file.dm` (e.g., `counterexample: b = 0` or `a = -9223372036854775808, b = -1`).

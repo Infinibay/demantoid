@@ -45,9 +45,27 @@ end
 
 pub def fence!(order: Int32)
   o = clamp_order(order.to_i64).to_i32
-  trusted(reason: "dm_atomic_fence executes C11 atomic_thread_fence with verified memory order") do
-    dm_rt.dm_atomic_fence(o)
+  if o == ORDER_ACQUIRE
+    Atomic.fence_acquire()
+  elsif o == ORDER_RELEASE
+    Atomic.fence_release()
+  elsif o == ORDER_SEQ_CST || o == ORDER_ACQ_REL
+    Atomic.fence_seq_cst()
+  else
+    Mem.compiler_fence()
   end
+end
+
+pub def fence_acquire
+  Atomic.fence_acquire()
+end
+
+pub def fence_release
+  Atomic.fence_release()
+end
+
+pub def fence_seq_cst
+  Atomic.fence_seq_cst()
 end
 
 # ============================================================================
@@ -289,5 +307,674 @@ impl AtomicBool
         dm_rt.dm_atomic_i64_free(p)
       end
     end
+  end
+end
+
+# ============================================================================
+# AtomicU64 (Heap-Allocated RAII Handle, LLVM Native Atomics, Thread-Safe)
+# ============================================================================
+
+pub struct AtomicU64
+  ptr: RawPtr
+end
+
+impl Drop for AtomicU64
+  def drop!
+    if !Ffi.null?(@ptr)
+      p = @ptr
+      @ptr = Ffi.null
+      trusted(reason: "Ffi.free releases owned AtomicU64 cell exactly once on Drop") do
+        Ffi.free(p)
+      end
+    end
+  end
+end
+
+impl AtomicU64
+  pub def new(init: UInt64) -> AtomicU64
+    p = trusted(reason: "Ffi.alloc allocates an 8-byte aligned cell owned by AtomicU64") do
+      Ffi.alloc(8_u64)
+    end
+    if !Ffi.null?(p)
+      Atomic.store_u64(p, init)
+    end
+    AtomicU64.new(ptr: p)
+  end
+
+  pub def load -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    Atomic.load_u64(@ptr)
+  end
+
+  pub def load_acquire -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    Atomic.load_u64_acquire(@ptr)
+  end
+
+  pub def load_relaxed -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    Atomic.load_u64_relaxed(@ptr)
+  end
+
+  pub def load_ord(order: Int32) -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.load_u64_relaxed(@ptr)
+    elsif o == ORDER_ACQUIRE
+      Atomic.load_u64_acquire(@ptr)
+    else
+      Atomic.load_u64(@ptr)
+    end
+  end
+
+  pub def store!(val: UInt64)
+    return if Ffi.null?(@ptr)
+    Atomic.store_u64(@ptr, val)
+  end
+
+  pub def store_release!(val: UInt64)
+    return if Ffi.null?(@ptr)
+    Atomic.store_u64_release(@ptr, val)
+  end
+
+  pub def store_relaxed!(val: UInt64)
+    return if Ffi.null?(@ptr)
+    Atomic.store_u64_relaxed(@ptr, val)
+  end
+
+  pub def store_ord!(val: UInt64, order: Int32)
+    return if Ffi.null?(@ptr)
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.store_u64_relaxed(@ptr, val)
+    elsif o == ORDER_RELEASE
+      Atomic.store_u64_release(@ptr, val)
+    else
+      Atomic.store_u64(@ptr, val)
+    end
+  end
+
+  pub def swap!(val: UInt64) -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    Atomic.exchange_u64(@ptr, val)
+  end
+
+  pub def compare_exchange!(expected: UInt64, desired: UInt64) -> Bool
+    return false if Ffi.null?(@ptr)
+    Atomic.cas_u64(@ptr, expected, desired)
+  end
+
+  pub def fetch_add!(delta: UInt64) -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    Atomic.fetch_add_u64(@ptr, delta)
+  end
+
+  pub def fetch_sub!(delta: UInt64) -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    Atomic.fetch_sub_u64(@ptr, delta)
+  end
+
+  pub def fetch_and!(mask: UInt64) -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    while true
+      cur = Atomic.load_u64_relaxed(@ptr)
+      if Atomic.cas_u64(@ptr, cur, cur & mask)
+        return cur
+      end
+    end
+    0_u64
+  end
+
+  pub def fetch_or!(mask: UInt64) -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    while true
+      cur = Atomic.load_u64_relaxed(@ptr)
+      if Atomic.cas_u64(@ptr, cur, cur | mask)
+        return cur
+      end
+    end
+    0_u64
+  end
+
+  pub def fetch_xor!(mask: UInt64) -> UInt64
+    return 0_u64 if Ffi.null?(@ptr)
+    while true
+      cur = Atomic.load_u64_relaxed(@ptr)
+      if Atomic.cas_u64(@ptr, cur, cur ^ mask)
+        return cur
+      end
+    end
+    0_u64
+  end
+
+  pub def close!
+    if !Ffi.null?(@ptr)
+      p = @ptr
+      @ptr = Ffi.null
+      trusted(reason: "idempotent manual release of AtomicU64 handle") do
+        Ffi.free(p)
+      end
+    end
+  end
+end
+
+# ============================================================================
+# AtomicI32 (Heap-Allocated RAII Handle, LLVM Native Atomics, Thread-Safe)
+# ============================================================================
+
+pub struct AtomicI32
+  ptr: RawPtr
+end
+
+impl Drop for AtomicI32
+  def drop!
+    if !Ffi.null?(@ptr)
+      p = @ptr
+      @ptr = Ffi.null
+      trusted(reason: "Ffi.free releases owned AtomicI32 cell exactly once on Drop") do
+        Ffi.free(p)
+      end
+    end
+  end
+end
+
+impl AtomicI32
+  pub def new(init: Int32) -> AtomicI32
+    p = trusted(reason: "Ffi.alloc allocates a 4-byte aligned cell owned by AtomicI32") do
+      Ffi.alloc(4_u64)
+    end
+    if !Ffi.null?(p)
+      Atomic.store_i32(p, init)
+    end
+    AtomicI32.new(ptr: p)
+  end
+
+  pub def load -> Int32
+    return 0_i32 if Ffi.null?(@ptr)
+    Atomic.load_i32(@ptr)
+  end
+
+  pub def load_acquire -> Int32
+    return 0_i32 if Ffi.null?(@ptr)
+    Atomic.load_i32_acquire(@ptr)
+  end
+
+  pub def load_relaxed -> Int32
+    return 0_i32 if Ffi.null?(@ptr)
+    Atomic.load_i32_relaxed(@ptr)
+  end
+
+  pub def load_ord(order: Int32) -> Int32
+    return 0_i32 if Ffi.null?(@ptr)
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.load_i32_relaxed(@ptr)
+    elsif o == ORDER_ACQUIRE
+      Atomic.load_i32_acquire(@ptr)
+    else
+      Atomic.load_i32(@ptr)
+    end
+  end
+
+  pub def store!(val: Int32)
+    return if Ffi.null?(@ptr)
+    Atomic.store_i32(@ptr, val)
+  end
+
+  pub def store_release!(val: Int32)
+    return if Ffi.null?(@ptr)
+    Atomic.store_i32_release(@ptr, val)
+  end
+
+  pub def store_relaxed!(val: Int32)
+    return if Ffi.null?(@ptr)
+    Atomic.store_i32_relaxed(@ptr, val)
+  end
+
+  pub def store_ord!(val: Int32, order: Int32)
+    return if Ffi.null?(@ptr)
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.store_i32_relaxed(@ptr, val)
+    elsif o == ORDER_RELEASE
+      Atomic.store_i32_release(@ptr, val)
+    else
+      Atomic.store_i32(@ptr, val)
+    end
+  end
+
+  pub def swap!(val: Int32) -> Int32
+    return 0_i32 if Ffi.null?(@ptr)
+    Atomic.exchange_i32(@ptr, val)
+  end
+
+  pub def compare_exchange!(expected: Int32, desired: Int32) -> Bool
+    return false if Ffi.null?(@ptr)
+    Atomic.cas_i32(@ptr, expected, desired)
+  end
+
+  pub def fetch_add!(delta: Int32) -> Int32
+    return 0_i32 if Ffi.null?(@ptr)
+    Atomic.fetch_add_i32(@ptr, delta)
+  end
+
+  pub def fetch_sub!(delta: Int32) -> Int32
+    return 0_i32 if Ffi.null?(@ptr)
+    Atomic.fetch_sub_i32(@ptr, delta)
+  end
+
+  pub def close!
+    if !Ffi.null?(@ptr)
+      p = @ptr
+      @ptr = Ffi.null
+      trusted(reason: "idempotent manual release of AtomicI32 handle") do
+        Ffi.free(p)
+      end
+    end
+  end
+end
+
+# ============================================================================
+# Zero-Alloc Inline LLVM Atomics (0 malloc, 0 C FFI)
+# Ideal for stack/struct-embedded atomics, lock-free rings, and shared buffers.
+# ============================================================================
+
+pub struct InlineAtomicI64
+  val: Int64
+end
+
+impl InlineAtomicI64
+  pub def new(init: Int64) -> InlineAtomicI64
+    InlineAtomicI64.new(val: init)
+  end
+
+  pub def as_ptr -> RawPtr
+    Mem.addr_of(@val)
+  end
+
+  pub def load -> Int64
+    Atomic.load_i64(Mem.addr_of(@val))
+  end
+
+  pub def load_acquire -> Int64
+    Atomic.load_i64_acquire(Mem.addr_of(@val))
+  end
+
+  pub def load_relaxed -> Int64
+    Atomic.load_i64_relaxed(Mem.addr_of(@val))
+  end
+
+  pub def load_ord(order: Int32) -> Int64
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.load_i64_relaxed(Mem.addr_of(@val))
+    elsif o == ORDER_ACQUIRE
+      Atomic.load_i64_acquire(Mem.addr_of(@val))
+    else
+      Atomic.load_i64(Mem.addr_of(@val))
+    end
+  end
+
+  pub def store!(v: Int64)
+    Atomic.store_i64(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_release!(v: Int64)
+    Atomic.store_i64_release(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_relaxed!(v: Int64)
+    Atomic.store_i64_relaxed(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_ord!(v: Int64, order: Int32)
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.store_i64_relaxed(Mem.addr_of(mut @val), v)
+    elsif o == ORDER_RELEASE
+      Atomic.store_i64_release(Mem.addr_of(mut @val), v)
+    else
+      Atomic.store_i64(Mem.addr_of(mut @val), v)
+    end
+  end
+
+  pub def swap!(v: Int64) -> Int64
+    Atomic.exchange_i64(Mem.addr_of(mut @val), v)
+  end
+
+  pub def compare_exchange!(expected: Int64, desired: Int64) -> Bool
+    Atomic.cas_i64(Mem.addr_of(mut @val), expected, desired)
+  end
+
+  pub def fetch_add!(delta: Int64) -> Int64
+    Atomic.fetch_add_i64(Mem.addr_of(mut @val), delta)
+  end
+
+  pub def fetch_sub!(delta: Int64) -> Int64
+    Atomic.fetch_sub_i64(Mem.addr_of(mut @val), delta)
+  end
+
+  pub def fetch_and!(mask: Int64) -> Int64
+    p = Mem.addr_of(mut @val)
+    while true
+      cur = Atomic.load_i64_relaxed(p)
+      if Atomic.cas_i64(p, cur, cur & mask)
+        return cur
+      end
+    end
+    0
+  end
+
+  pub def fetch_or!(mask: Int64) -> Int64
+    p = Mem.addr_of(mut @val)
+    while true
+      cur = Atomic.load_i64_relaxed(p)
+      if Atomic.cas_i64(p, cur, cur | mask)
+        return cur
+      end
+    end
+    0
+  end
+
+  pub def fetch_xor!(mask: Int64) -> Int64
+    p = Mem.addr_of(mut @val)
+    while true
+      cur = Atomic.load_i64_relaxed(p)
+      if Atomic.cas_i64(p, cur, cur ^ mask)
+        return cur
+      end
+    end
+    0
+  end
+end
+
+pub struct InlineAtomicU64
+  val: UInt64
+end
+
+impl InlineAtomicU64
+  pub def new(init: UInt64) -> InlineAtomicU64
+    InlineAtomicU64.new(val: init)
+  end
+
+  pub def as_ptr -> RawPtr
+    Mem.addr_of(@val)
+  end
+
+  pub def load -> UInt64
+    Atomic.load_u64(Mem.addr_of(@val))
+  end
+
+  pub def load_acquire -> UInt64
+    Atomic.load_u64_acquire(Mem.addr_of(@val))
+  end
+
+  pub def load_relaxed -> UInt64
+    Atomic.load_u64_relaxed(Mem.addr_of(@val))
+  end
+
+  pub def load_ord(order: Int32) -> UInt64
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.load_u64_relaxed(Mem.addr_of(@val))
+    elsif o == ORDER_ACQUIRE
+      Atomic.load_u64_acquire(Mem.addr_of(@val))
+    else
+      Atomic.load_u64(Mem.addr_of(@val))
+    end
+  end
+
+  pub def store!(v: UInt64)
+    Atomic.store_u64(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_release!(v: UInt64)
+    Atomic.store_u64_release(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_relaxed!(v: UInt64)
+    Atomic.store_u64_relaxed(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_ord!(v: UInt64, order: Int32)
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.store_u64_relaxed(Mem.addr_of(mut @val), v)
+    elsif o == ORDER_RELEASE
+      Atomic.store_u64_release(Mem.addr_of(mut @val), v)
+    else
+      Atomic.store_u64(Mem.addr_of(mut @val), v)
+    end
+  end
+
+  pub def swap!(v: UInt64) -> UInt64
+    Atomic.exchange_u64(Mem.addr_of(mut @val), v)
+  end
+
+  pub def compare_exchange!(expected: UInt64, desired: UInt64) -> Bool
+    Atomic.cas_u64(Mem.addr_of(mut @val), expected, desired)
+  end
+
+  pub def fetch_add!(delta: UInt64) -> UInt64
+    Atomic.fetch_add_u64(Mem.addr_of(mut @val), delta)
+  end
+
+  pub def fetch_sub!(delta: UInt64) -> UInt64
+    Atomic.fetch_sub_u64(Mem.addr_of(mut @val), delta)
+  end
+
+  pub def fetch_and!(mask: UInt64) -> UInt64
+    p = Mem.addr_of(mut @val)
+    while true
+      cur = Atomic.load_u64_relaxed(p)
+      if Atomic.cas_u64(p, cur, cur & mask)
+        return cur
+      end
+    end
+    0_u64
+  end
+
+  pub def fetch_or!(mask: UInt64) -> UInt64
+    p = Mem.addr_of(mut @val)
+    while true
+      cur = Atomic.load_u64_relaxed(p)
+      if Atomic.cas_u64(p, cur, cur | mask)
+        return cur
+      end
+    end
+    0_u64
+  end
+
+  pub def fetch_xor!(mask: UInt64) -> UInt64
+    p = Mem.addr_of(mut @val)
+    while true
+      cur = Atomic.load_u64_relaxed(p)
+      if Atomic.cas_u64(p, cur, cur ^ mask)
+        return cur
+      end
+    end
+    0_u64
+  end
+end
+
+pub struct InlineAtomicI32
+  val: Int32
+end
+
+impl InlineAtomicI32
+  pub def new(init: Int32) -> InlineAtomicI32
+    InlineAtomicI32.new(val: init)
+  end
+
+  pub def as_ptr -> RawPtr
+    Mem.addr_of(@val)
+  end
+
+  pub def load -> Int32
+    Atomic.load_i32(Mem.addr_of(@val))
+  end
+
+  pub def load_acquire -> Int32
+    Atomic.load_i32_acquire(Mem.addr_of(@val))
+  end
+
+  pub def load_relaxed -> Int32
+    Atomic.load_i32_relaxed(Mem.addr_of(@val))
+  end
+
+  pub def load_ord(order: Int32) -> Int32
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.load_i32_relaxed(Mem.addr_of(@val))
+    elsif o == ORDER_ACQUIRE
+      Atomic.load_i32_acquire(Mem.addr_of(@val))
+    else
+      Atomic.load_i32(Mem.addr_of(@val))
+    end
+  end
+
+  pub def store!(v: Int32)
+    Atomic.store_i32(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_release!(v: Int32)
+    Atomic.store_i32_release(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_relaxed!(v: Int32)
+    Atomic.store_i32_relaxed(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_ord!(v: Int32, order: Int32)
+    o = clamp_order(order.to_i64).to_i32
+    if o == ORDER_RELAXED
+      Atomic.store_i32_relaxed(Mem.addr_of(mut @val), v)
+    elsif o == ORDER_RELEASE
+      Atomic.store_i32_release(Mem.addr_of(mut @val), v)
+    else
+      Atomic.store_i32(Mem.addr_of(mut @val), v)
+    end
+  end
+
+  pub def swap!(v: Int32) -> Int32
+    Atomic.exchange_i32(Mem.addr_of(mut @val), v)
+  end
+
+  pub def compare_exchange!(expected: Int32, desired: Int32) -> Bool
+    Atomic.cas_i32(Mem.addr_of(mut @val), expected, desired)
+  end
+
+  pub def fetch_add!(delta: Int32) -> Int32
+    Atomic.fetch_add_i32(Mem.addr_of(mut @val), delta)
+  end
+
+  pub def fetch_sub!(delta: Int32) -> Int32
+    Atomic.fetch_sub_i32(Mem.addr_of(mut @val), delta)
+  end
+
+  pub def fetch_and!(mask: Int32) -> Int32
+    p = Mem.addr_of(mut @val)
+    while true
+      cur = Atomic.load_i32_relaxed(p)
+      if Atomic.cas_i32(p, cur, cur & mask)
+        return cur
+      end
+    end
+    0_i32
+  end
+
+  pub def fetch_or!(mask: Int32) -> Int32
+    p = Mem.addr_of(mut @val)
+    while true
+      cur = Atomic.load_i32_relaxed(p)
+      if Atomic.cas_i32(p, cur, cur | mask)
+        return cur
+      end
+    end
+    0_i32
+  end
+
+  pub def fetch_xor!(mask: Int32) -> Int32
+    p = Mem.addr_of(mut @val)
+    while true
+      cur = Atomic.load_i32_relaxed(p)
+      if Atomic.cas_i32(p, cur, cur ^ mask)
+        return cur
+      end
+    end
+    0_i32
+  end
+end
+
+pub struct InlineAtomicBool
+  val: Int32
+end
+
+impl InlineAtomicBool
+  pub def new(init: Bool) -> InlineAtomicBool
+    InlineAtomicBool.new(val: if init then 1_i32 else 0_i32 end)
+  end
+
+  pub def as_ptr -> RawPtr
+    Mem.addr_of(@val)
+  end
+
+  pub def load -> Bool
+    Atomic.load_i32(Mem.addr_of(@val)) != 0_i32
+  end
+
+  pub def load_acquire -> Bool
+    Atomic.load_i32_acquire(Mem.addr_of(@val)) != 0_i32
+  end
+
+  pub def load_relaxed -> Bool
+    Atomic.load_i32_relaxed(Mem.addr_of(@val)) != 0_i32
+  end
+
+  pub def load_ord(order: Int32) -> Bool
+    o = clamp_order(order.to_i64).to_i32
+    v = if o == ORDER_RELAXED
+      Atomic.load_i32_relaxed(Mem.addr_of(@val))
+    elsif o == ORDER_ACQUIRE
+      Atomic.load_i32_acquire(Mem.addr_of(@val))
+    else
+      Atomic.load_i32(Mem.addr_of(@val))
+    end
+    v != 0_i32
+  end
+
+  pub def store!(v: Bool)
+    Atomic.store_i32(Mem.addr_of(mut @val), if v then 1_i32 else 0_i32 end)
+  end
+
+  pub def store_release!(v: Bool)
+    Atomic.store_i32_release(Mem.addr_of(mut @val), if v then 1_i32 else 0_i32 end)
+  end
+
+  pub def store_relaxed!(v: Bool)
+    Atomic.store_i32_relaxed(Mem.addr_of(mut @val), if v then 1_i32 else 0_i32 end)
+  end
+
+  pub def store_ord!(v: Bool, order: Int32)
+    o = clamp_order(order.to_i64).to_i32
+    iv = if v then 1_i32 else 0_i32 end
+    if o == ORDER_RELAXED
+      Atomic.store_i32_relaxed(Mem.addr_of(mut @val), iv)
+    elsif o == ORDER_RELEASE
+      Atomic.store_i32_release(Mem.addr_of(mut @val), iv)
+    else
+      Atomic.store_i32(Mem.addr_of(mut @val), iv)
+    end
+  end
+
+  pub def swap!(v: Bool) -> Bool
+    Atomic.exchange_i32(Mem.addr_of(mut @val), if v then 1_i32 else 0_i32 end) != 0_i32
+  end
+
+  pub def compare_exchange!(expected: Bool, desired: Bool) -> Bool
+    ev = if expected then 1_i32 else 0_i32 end
+    dv = if desired then 1_i32 else 0_i32 end
+    Atomic.cas_i32(Mem.addr_of(mut @val), ev, dv)
   end
 end
