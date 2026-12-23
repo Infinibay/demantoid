@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -628,6 +629,7 @@ struct LeanEmitter<'a> {
     checked: &'a CheckedProgram,
     refinements: HashMap<String, Expr>,
     structs: HashMap<String, StructDecl>,
+    scrut_counter: Cell<usize>,
 }
 
 impl<'a> LeanEmitter<'a> {
@@ -656,6 +658,7 @@ impl<'a> LeanEmitter<'a> {
             checked,
             refinements,
             structs,
+            scrut_counter: Cell::new(0),
         }
     }
 
@@ -780,7 +783,7 @@ impl<'a> LeanEmitter<'a> {
                             _ => {}
                         }
                     }
-                    let pred_lean = self.emit_expr(pred, Some(&lname), &HashMap::new(), false);
+                    let pred_lean = self.emit_expr(pred, Some(&lname), &HashMap::new(), true);
                     hyps.push((format!("h_ref{hyp_idx}"), pred_lean));
                     hyp_idx += 1;
                 }
@@ -799,12 +802,18 @@ impl<'a> LeanEmitter<'a> {
         // Collect division/modulo obligations inside body (for total / verified safety!)
         let mut div_checks: Vec<(String, String, Vec<String>)> = Vec::new();
         if let Some(body) = &f.body {
+            let empty_env = HashMap::new();
             match body {
-                FnBody::Expr(e) => self.collect_div_checks(e, &mut Vec::new(), &mut div_checks),
+                FnBody::Expr(e) => {
+                    self.collect_div_checks(e, &mut Vec::new(), &empty_env, &mut div_checks)
+                }
                 FnBody::Block(stmts) => {
-                    for s in stmts {
-                        self.collect_div_checks_stmt(s, &mut Vec::new(), &mut div_checks);
-                    }
+                    self.collect_div_checks_block(
+                        stmts,
+                        &mut Vec::new(),
+                        &empty_env,
+                        &mut div_checks,
+                    );
                 }
             }
         }
@@ -833,7 +842,11 @@ impl<'a> LeanEmitter<'a> {
                 "    ({rhs} ≠ 0) ∧ ¬({lhs} = I64_MIN ∧ {rhs} = -1) := by"
             )
             .unwrap();
-            writeln!(out, "  omega").unwrap();
+            writeln!(
+                out,
+                "  first | omega | (repeat split) <;> omega | decide | grind"
+            )
+            .unwrap();
             writeln!(out).unwrap();
             count += 1;
         }
@@ -938,79 +951,119 @@ impl<'a> LeanEmitter<'a> {
 
         match body {
             FnBody::Expr(e) => (self.emit_expr(e, None, &post_env, false), post_env),
-            FnBody::Block(stmts) => {
-                let mut lets: Vec<(String, String)> = Vec::new();
-                let mut ret_expr = "()".to_string();
+            FnBody::Block(stmts) => self.lower_stmts_to_lean(stmts, &post_env, "()"),
+        }
+    }
 
-                for (idx, stmt) in stmts.iter().enumerate() {
-                    let is_last = idx + 1 == stmts.len();
-                    match &stmt.kind {
-                        StmtKind::TypedLet { name, value, .. } => {
-                            let v = self.emit_expr(value, None, &post_env, false);
-                            lets.push((name.clone(), v));
+    fn lower_stmts_to_lean(
+        &self,
+        stmts: &[Stmt],
+        env: &HashMap<String, String>,
+        default_val: &str,
+    ) -> (String, HashMap<String, String>) {
+        let Some((first, rest)) = stmts.split_first() else {
+            return (default_val.to_string(), env.clone());
+        };
+        let is_last = rest.is_empty();
+        match &first.kind {
+            StmtKind::TypedLet { name, value, .. } => {
+                let lname = sanitize_lean_ident(name);
+                let v = self.emit_expr(value, None, env, false);
+                let mut next_env = env.clone();
+                next_env.remove(name);
+                let (rest_expr, final_env) = self.lower_stmts_to_lean(rest, &next_env, default_val);
+                (format!("(let {lname} := {v}; {rest_expr})"), final_env)
+            }
+            StmtKind::Assign { target, op, value } => {
+                let rhs = self.emit_expr(value, None, env, false);
+                match target {
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::Ident(name),
+                        ..
+                    }) => {
+                        let lname = sanitize_lean_ident(name);
+                        let cur = env.get(name).cloned().unwrap_or_else(|| lname.clone());
+                        let new_val = match op {
+                            AssignOp::Assign => rhs,
+                            AssignOp::AddAssign => format!("({cur} + {rhs})"),
+                            AssignOp::SubAssign => format!("({cur} - {rhs})"),
+                            AssignOp::MulAssign => format!("({cur} * {rhs})"),
+                            AssignOp::DivAssign => format!("(Int.tdiv {cur} {rhs})"),
+                        };
+                        if env.contains_key(name) {
+                            let mut next_env = env.clone();
+                            next_env.insert(name.clone(), new_val);
+                            self.lower_stmts_to_lean(rest, &next_env, default_val)
+                        } else {
+                            let (rest_expr, final_env) =
+                                self.lower_stmts_to_lean(rest, env, default_val);
+                            (format!("(let {lname} := {new_val}; {rest_expr})"), final_env)
                         }
-                        StmtKind::Assign { target, op, value } => {
-                            let rhs = self.emit_expr(value, None, &post_env, false);
-                            match target {
-                                AssignTarget::Expr(Expr {
-                                    kind: ExprKind::Ident(name),
-                                    ..
-                                }) => {
-                                    let new_val = match op {
-                                        AssignOp::Assign => rhs,
-                                        AssignOp::AddAssign => format!("({name} + {rhs})"),
-                                        AssignOp::SubAssign => format!("({name} - {rhs})"),
-                                        AssignOp::MulAssign => format!("({name} * {rhs})"),
-                                        AssignOp::DivAssign => format!("({name} / {rhs})"),
-                                    };
-                                    if post_env.contains_key(name) {
-                                        post_env.insert(name.clone(), new_val);
-                                    } else {
-                                        lets.push((name.clone(), new_val));
-                                    }
+                    }
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::FieldAccess { base, field, .. },
+                        ..
+                    }) => {
+                        let mut next_env = env.clone();
+                        if let ExprKind::Ident(var) = &base.kind {
+                            let cur = next_env
+                                .get(var)
+                                .cloned()
+                                .unwrap_or_else(|| sanitize_lean_ident(var));
+                            let cur_field = format!("({cur}).{field}");
+                            let new_field = match op {
+                                AssignOp::Assign => rhs,
+                                AssignOp::AddAssign => format!("({cur_field} + {rhs})"),
+                                AssignOp::SubAssign => format!("({cur_field} - {rhs})"),
+                                AssignOp::MulAssign => format!("({cur_field} * {rhs})"),
+                                AssignOp::DivAssign => format!("(Int.tdiv {cur_field} {rhs})"),
+                            };
+                            next_env.insert(
+                                var.clone(),
+                                format!("{{ {cur} with {field} := {new_field} }}"),
+                            );
+                        }
+                        self.lower_stmts_to_lean(rest, &next_env, default_val)
+                    }
+                    _ => self.lower_stmts_to_lean(rest, env, default_val),
+                }
+            }
+            StmtKind::Return { value, guard } => {
+                let ret_val = match value {
+                    Some(e) => self.emit_expr(e, None, env, false),
+                    None => default_val.to_string(),
+                };
+                match guard {
+                    None => (ret_val, env.clone()),
+                    Some(g) => {
+                        let cond_str = match g {
+                            PostfixGuard::If(c) => self.emit_expr(c, None, env, true),
+                            PostfixGuard::Unless(c) => {
+                                format!("¬({})", self.emit_expr(c, None, env, true))
+                            }
+                        };
+                        let (rest_expr, rest_env) =
+                            self.lower_stmts_to_lean(rest, env, default_val);
+                        let expr = format!("(if {cond_str} then {ret_val} else {rest_expr})");
+                        let mut merged_env = env.clone();
+                        for (k, before_val) in env {
+                            if let Some(after_val) = rest_env.get(k) {
+                                if after_val != before_val {
+                                    merged_env.insert(
+                                        k.clone(),
+                                        format!(
+                                            "(if {cond_str} then {before_val} else {after_val})"
+                                        ),
+                                    );
                                 }
-                                AssignTarget::Expr(Expr {
-                                    kind: ExprKind::FieldAccess { base, field, .. },
-                                    ..
-                                }) => {
-                                    if let ExprKind::Ident(var) = &base.kind {
-                                        let cur = post_env
-                                            .get(var)
-                                            .cloned()
-                                            .unwrap_or_else(|| var.clone());
-                                        let cur_field = format!("({cur}).{field}");
-                                        let new_field = match op {
-                                            AssignOp::Assign => rhs,
-                                            AssignOp::AddAssign => format!("({cur_field} + {rhs})"),
-                                            AssignOp::SubAssign => format!("({cur_field} - {rhs})"),
-                                            AssignOp::MulAssign => format!("({cur_field} * {rhs})"),
-                                            AssignOp::DivAssign => format!("({cur_field} / {rhs})"),
-                                        };
-                                        post_env.insert(
-                                            var.clone(),
-                                            format!("{{ {cur} with {field} := {new_field} }}"),
-                                        );
-                                    }
-                                }
-                                _ => {}
                             }
                         }
-                        StmtKind::Return { value: Some(e), guard: None } => {
-                            ret_expr = self.emit_expr(e, None, &post_env, false);
-                        }
-                        StmtKind::Expr(e) if is_last => {
-                            ret_expr = self.emit_expr(e, None, &post_env, false);
-                        }
-                        _ => {}
+                        (expr, merged_env)
                     }
                 }
-
-                let mut full = ret_expr;
-                for (name, val) in lets.into_iter().rev() {
-                    full = format!("let {name} := {val}; {full}");
-                }
-                (full, post_env)
             }
+            StmtKind::Expr(e) if is_last => (self.emit_expr(e, None, env, false), env.clone()),
+            _ => self.lower_stmts_to_lean(rest, env, default_val),
         }
     }
 
@@ -1018,17 +1071,18 @@ impl<'a> LeanEmitter<'a> {
         &self,
         expr: &Expr,
         guards: &mut Vec<String>,
+        env: &HashMap<String, String>,
         out: &mut Vec<(String, String, Vec<String>)>,
     ) {
         match &expr.kind {
             ExprKind::Binary { op, left, right } => {
                 if matches!(op, BinOp::Div | BinOp::Rem) {
-                    let l = self.emit_expr(left, None, &HashMap::new(), false);
-                    let r = self.emit_expr(right, None, &HashMap::new(), false);
+                    let l = self.emit_expr(left, None, env, false);
+                    let r = self.emit_expr(right, None, env, false);
                     out.push((l, r, guards.clone()));
                 }
-                self.collect_div_checks(left, guards, out);
-                self.collect_div_checks(right, guards, out);
+                self.collect_div_checks(left, guards, env, out);
+                self.collect_div_checks(right, guards, env, out);
             }
             ExprKind::If {
                 cond,
@@ -1036,80 +1090,192 @@ impl<'a> LeanEmitter<'a> {
                 elsifs,
                 else_branch,
             } => {
-                let mut pushed_negs = 0usize;
+                let saved_len = guards.len();
                 match cond.as_ref() {
                     IfCond::Expr(ce) => {
-                        self.collect_div_checks(ce, guards, out);
-                        let g = self.emit_expr(ce, None, &HashMap::new(), true);
+                        self.collect_div_checks(ce, guards, env, out);
+                        let g = self.emit_expr(ce, None, env, true);
                         guards.push(g.clone());
-                        for s in then_branch {
-                            self.collect_div_checks_stmt(s, guards, out);
-                        }
+                        self.collect_div_checks_block(then_branch, guards, env, out);
                         guards.pop();
                         guards.push(format!("¬({g})"));
-                        pushed_negs += 1;
                     }
                     IfCond::Binding { value, .. } => {
-                        self.collect_div_checks(value, guards, out);
-                        for s in then_branch {
-                            self.collect_div_checks_stmt(s, guards, out);
-                        }
+                        self.collect_div_checks(value, guards, env, out);
+                        self.collect_div_checks_block(then_branch, guards, env, out);
                     }
                 }
                 for (ec, eb) in elsifs {
                     match ec {
                         IfCond::Expr(ce) => {
-                            self.collect_div_checks(ce, guards, out);
-                            let g = self.emit_expr(ce, None, &HashMap::new(), true);
+                            self.collect_div_checks(ce, guards, env, out);
+                            let g = self.emit_expr(ce, None, env, true);
                             guards.push(g.clone());
-                            for s in eb {
-                                self.collect_div_checks_stmt(s, guards, out);
-                            }
+                            self.collect_div_checks_block(eb, guards, env, out);
                             guards.pop();
                             guards.push(format!("¬({g})"));
-                            pushed_negs += 1;
                         }
                         IfCond::Binding { value, .. } => {
-                            self.collect_div_checks(value, guards, out);
-                            for s in eb {
-                                self.collect_div_checks_stmt(s, guards, out);
-                            }
+                            self.collect_div_checks(value, guards, env, out);
+                            self.collect_div_checks_block(eb, guards, env, out);
                         }
                     }
                 }
                 if let Some(eb) = else_branch {
-                    for s in eb {
-                        self.collect_div_checks_stmt(s, guards, out);
+                    self.collect_div_checks_block(eb, guards, env, out);
+                }
+                guards.truncate(saved_len);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.collect_div_checks(scrutinee, guards, env, out);
+                let scrut_lean = self.emit_expr(scrutinee, None, env, false);
+                let saved_len = guards.len();
+                for arm in arms {
+                    match &arm.pattern {
+                        Pattern::Literal(lit_expr) => {
+                            self.collect_div_checks(lit_expr, guards, env, out);
+                            let lit_lean = self.emit_expr(lit_expr, None, env, false);
+                            let cond = format!("({scrut_lean} = {lit_lean})");
+                            guards.push(cond.clone());
+                            self.collect_div_checks_block(&arm.body, guards, env, out);
+                            guards.pop();
+                            guards.push(format!("¬({cond})"));
+                        }
+                        Pattern::Wildcard => {
+                            self.collect_div_checks_block(&arm.body, guards, env, out);
+                            break;
+                        }
+                        Pattern::Ident(name) => {
+                            let mut arm_env = env.clone();
+                            arm_env.insert(name.clone(), scrut_lean.clone());
+                            self.collect_div_checks_block(&arm.body, guards, &arm_env, out);
+                            break;
+                        }
+                        _ => {
+                            self.collect_div_checks_block(&arm.body, guards, env, out);
+                        }
                     }
                 }
-                for _ in 0..pushed_negs {
-                    guards.pop();
-                }
+                guards.truncate(saved_len);
             }
-            ExprKind::Unary { expr: inner, .. } => self.collect_div_checks(inner, guards, out),
-            ExprKind::Call { args, .. } => {
+            ExprKind::Unary { expr: inner, .. } => {
+                self.collect_div_checks(inner, guards, env, out)
+            }
+            ExprKind::Call { callee, args, .. } => {
+                self.collect_div_checks(callee, guards, env, out);
                 for a in args {
-                    self.collect_div_checks(&a.value, guards, out);
+                    self.collect_div_checks(&a.value, guards, env, out);
                 }
             }
+            ExprKind::FieldAccess { base, .. } => self.collect_div_checks(base, guards, env, out),
             _ => {}
         }
     }
 
-    fn collect_div_checks_stmt(
+    fn collect_div_checks_block(
         &self,
-        stmt: &Stmt,
+        stmts: &[Stmt],
         guards: &mut Vec<String>,
+        env: &HashMap<String, String>,
         out: &mut Vec<(String, String, Vec<String>)>,
     ) {
-        match &stmt.kind {
-            StmtKind::Expr(e) | StmtKind::TypedLet { value: e, .. } => {
-                self.collect_div_checks(e, guards, out)
+        let saved_len = guards.len();
+        let mut local_env = env.clone();
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::Expr(e) => {
+                    self.collect_div_checks(e, guards, &local_env, out);
+                }
+                StmtKind::TypedLet { name, value, .. } => {
+                    self.collect_div_checks(value, guards, &local_env, out);
+                    let v = self.emit_expr(value, None, &local_env, false);
+                    local_env.insert(name.clone(), v);
+                }
+                StmtKind::Assign { target, op, value } => {
+                    self.collect_div_checks(value, guards, &local_env, out);
+                    let rhs = self.emit_expr(value, None, &local_env, false);
+                    match target {
+                        AssignTarget::Expr(Expr {
+                            kind: ExprKind::Ident(name),
+                            ..
+                        }) => {
+                            let cur = local_env
+                                .get(name)
+                                .cloned()
+                                .unwrap_or_else(|| sanitize_lean_ident(name));
+                            let new_val = match op {
+                                AssignOp::Assign => rhs,
+                                AssignOp::AddAssign => format!("({cur} + {rhs})"),
+                                AssignOp::SubAssign => format!("({cur} - {rhs})"),
+                                AssignOp::MulAssign => format!("({cur} * {rhs})"),
+                                AssignOp::DivAssign => {
+                                    out.push((cur.clone(), rhs.clone(), guards.clone()));
+                                    format!("(Int.tdiv {cur} {rhs})")
+                                }
+                            };
+                            local_env.insert(name.clone(), new_val);
+                        }
+                        AssignTarget::Expr(Expr {
+                            kind: ExprKind::FieldAccess { base, field, .. },
+                            ..
+                        }) => {
+                            if let ExprKind::Ident(var) = &base.kind {
+                                let cur = local_env
+                                    .get(var)
+                                    .cloned()
+                                    .unwrap_or_else(|| sanitize_lean_ident(var));
+                                let cur_field = format!("({cur}).{field}");
+                                let new_field = match op {
+                                    AssignOp::Assign => rhs,
+                                    AssignOp::AddAssign => format!("({cur_field} + {rhs})"),
+                                    AssignOp::SubAssign => format!("({cur_field} - {rhs})"),
+                                    AssignOp::MulAssign => format!("({cur_field} * {rhs})"),
+                                    AssignOp::DivAssign => {
+                                        out.push((cur_field.clone(), rhs.clone(), guards.clone()));
+                                        format!("(Int.tdiv {cur_field} {rhs})")
+                                    }
+                                };
+                                local_env.insert(
+                                    var.clone(),
+                                    format!("{{ {cur} with {field} := {new_field} }}"),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                StmtKind::Return { value, guard } => match guard {
+                    None => {
+                        if let Some(e) = value {
+                            self.collect_div_checks(e, guards, &local_env, out);
+                        }
+                        break;
+                    }
+                    Some(PostfixGuard::If(cond)) => {
+                        self.collect_div_checks(cond, guards, &local_env, out);
+                        let g = self.emit_expr(cond, None, &local_env, true);
+                        if let Some(e) = value {
+                            guards.push(g.clone());
+                            self.collect_div_checks(e, guards, &local_env, out);
+                            guards.pop();
+                        }
+                        guards.push(format!("¬({g})"));
+                    }
+                    Some(PostfixGuard::Unless(cond)) => {
+                        self.collect_div_checks(cond, guards, &local_env, out);
+                        let g = self.emit_expr(cond, None, &local_env, true);
+                        if let Some(e) = value {
+                            guards.push(format!("¬({g})"));
+                            self.collect_div_checks(e, guards, &local_env, out);
+                            guards.pop();
+                        }
+                        guards.push(g);
+                    }
+                },
+                _ => {}
             }
-            StmtKind::Assign { value, .. } => self.collect_div_checks(value, guards, out),
-            StmtKind::Return { value: Some(e), .. } => self.collect_div_checks(e, guards, out),
-            _ => {}
         }
+        guards.truncate(saved_len);
     }
 
     fn emit_expr(
@@ -1217,7 +1383,13 @@ impl<'a> LeanEmitter<'a> {
                 let l = self.emit_expr(left, self_replacement, env, sub_prop);
                 let r = self.emit_expr(right, self_replacement, env, sub_prop);
                 match op {
-                    BinOp::Implies => format!("(({l}) → ({r}))"),
+                    BinOp::Implies => {
+                        if as_prop {
+                            format!("(({l}) → ({r}))")
+                        } else {
+                            format!("(!({l}) || ({r}))")
+                        }
+                    }
                     BinOp::And => {
                         if as_prop {
                             format!("(({l}) ∧ ({r}))")
@@ -1232,12 +1404,48 @@ impl<'a> LeanEmitter<'a> {
                             format!("(({l}) || ({r}))")
                         }
                     }
-                    BinOp::Eq => format!("({l} = {r})"),
-                    BinOp::Ne => format!("({l} ≠ {r})"),
-                    BinOp::Lt => format!("({l} < {r})"),
-                    BinOp::Le => format!("({l} ≤ {r})"),
-                    BinOp::Gt => format!("({l} > {r})"),
-                    BinOp::Ge => format!("({l} ≥ {r})"),
+                    BinOp::Eq => {
+                        if as_prop {
+                            format!("({l} = {r})")
+                        } else {
+                            format!("(decide ({l} = {r}))")
+                        }
+                    }
+                    BinOp::Ne => {
+                        if as_prop {
+                            format!("({l} ≠ {r})")
+                        } else {
+                            format!("(decide ({l} ≠ {r}))")
+                        }
+                    }
+                    BinOp::Lt => {
+                        if as_prop {
+                            format!("({l} < {r})")
+                        } else {
+                            format!("(decide ({l} < {r}))")
+                        }
+                    }
+                    BinOp::Le => {
+                        if as_prop {
+                            format!("({l} ≤ {r})")
+                        } else {
+                            format!("(decide ({l} ≤ {r}))")
+                        }
+                    }
+                    BinOp::Gt => {
+                        if as_prop {
+                            format!("({l} > {r})")
+                        } else {
+                            format!("(decide ({l} > {r}))")
+                        }
+                    }
+                    BinOp::Ge => {
+                        if as_prop {
+                            format!("({l} ≥ {r})")
+                        } else {
+                            format!("(decide ({l} ≥ {r}))")
+                        }
+                    }
                     BinOp::Add => format!("({l} + {r})"),
                     BinOp::Sub => format!("({l} - {r})"),
                     BinOp::Mul => format!("({l} * {r})"),
@@ -1260,7 +1468,92 @@ impl<'a> LeanEmitter<'a> {
                 env,
                 as_prop,
             ),
+            ExprKind::Match { scrutinee, arms } => {
+                self.emit_match(scrutinee, arms, self_replacement, env, as_prop)
+            }
             _ => "0".to_string(),
+        }
+    }
+
+    fn emit_match(
+        &self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        self_replacement: Option<&str>,
+        env: &HashMap<String, String>,
+        as_prop: bool,
+    ) -> String {
+        if arms.is_empty() {
+            return if as_prop { "True" } else { "0" }.to_string();
+        }
+        let scrut_str = self.emit_expr(scrutinee, self_replacement, env, false);
+        let is_bare_ident = !scrut_str.is_empty()
+            && scrut_str
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if is_bare_ident {
+            self.emit_match_arms(&scrut_str, arms, self_replacement, env, as_prop, false, false)
+        } else {
+            let idx = self.scrut_counter.get();
+            self.scrut_counter.set(idx + 1);
+            let scrut_var = format!("__scrut_{idx}");
+            let body = self.emit_match_arms(
+                &scrut_var,
+                arms,
+                self_replacement,
+                env,
+                as_prop,
+                false,
+                false,
+            );
+            format!("(let {scrut_var} := {scrut_str}; {body})")
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_match_arms(
+        &self,
+        scrut_var: &str,
+        arms: &[MatchArm],
+        self_replacement: Option<&str>,
+        env: &HashMap<String, String>,
+        as_prop: bool,
+        seen_bool_true: bool,
+        seen_bool_false: bool,
+    ) -> String {
+        let Some((first, rest)) = arms.split_first() else {
+            return if as_prop { "False" } else { "0" }.to_string();
+        };
+        match &first.pattern {
+            Pattern::Wildcard => self.emit_branch_expr(&first.body, self_replacement, env, as_prop),
+            Pattern::Ident(name) => {
+                let lname = sanitize_lean_ident(name);
+                let mut arm_env = env.clone();
+                arm_env.remove(name);
+                let body = self.emit_branch_expr(&first.body, self_replacement, &arm_env, as_prop);
+                format!("(let {lname} := {scrut_var}; {body})")
+            }
+            Pattern::Literal(lit_expr) => {
+                let is_true = matches!(lit_expr.kind, ExprKind::BoolLit(true));
+                let is_false = matches!(lit_expr.kind, ExprKind::BoolLit(false));
+                if (is_true && seen_bool_false) || (is_false && seen_bool_true) {
+                    return self.emit_branch_expr(&first.body, self_replacement, env, as_prop);
+                }
+                let lit_str = self.emit_expr(lit_expr, self_replacement, env, false);
+                let cond = format!("({scrut_var} = {lit_str})");
+                let then_str = self.emit_branch_expr(&first.body, self_replacement, env, as_prop);
+                let else_str = self.emit_match_arms(
+                    scrut_var,
+                    rest,
+                    self_replacement,
+                    env,
+                    as_prop,
+                    seen_bool_true || is_true,
+                    seen_bool_false || is_false,
+                );
+                format!("(if {cond} then {then_str} else {else_str})")
+            }
+            _ => self.emit_branch_expr(&first.body, self_replacement, env, as_prop),
         }
     }
 
@@ -1271,44 +1564,65 @@ impl<'a> LeanEmitter<'a> {
         env: &HashMap<String, String>,
         as_prop: bool,
     ) -> String {
-        let mut lets: Vec<(String, String)> = Vec::new();
-        let mut ret_expr = "0".to_string();
-        for (idx, stmt) in stmts.iter().enumerate() {
-            let is_last = idx + 1 == stmts.len();
-            match &stmt.kind {
-                StmtKind::TypedLet { name, value, .. } => {
-                    let v = self.emit_expr(value, self_replacement, env, false);
-                    lets.push((sanitize_lean_ident(name), v));
-                }
-                StmtKind::Assign {
-                    target:
-                        AssignTarget::Expr(Expr {
-                            kind: ExprKind::Ident(name),
-                            ..
-                        }),
-                    op: AssignOp::Assign,
-                    value,
-                } => {
-                    let v = self.emit_expr(value, self_replacement, env, false);
-                    lets.push((sanitize_lean_ident(name), v));
-                }
-                StmtKind::Return {
-                    value: Some(e),
-                    guard: None,
-                } => {
-                    ret_expr = self.emit_expr(e, self_replacement, env, as_prop);
-                }
-                StmtKind::Expr(e) if is_last => {
-                    ret_expr = self.emit_expr(e, self_replacement, env, as_prop);
-                }
-                _ => {}
+        let Some((first, rest)) = stmts.split_first() else {
+            return if as_prop { "False" } else { "0" }.to_string();
+        };
+        let is_last = rest.is_empty();
+        match &first.kind {
+            StmtKind::TypedLet { name, value, .. } => {
+                let lname = sanitize_lean_ident(name);
+                let v = self.emit_expr(value, self_replacement, env, false);
+                let mut next_env = env.clone();
+                next_env.remove(name);
+                let body = self.emit_branch_expr(rest, self_replacement, &next_env, as_prop);
+                format!("(let {lname} := {v}; {body})")
             }
+            StmtKind::Assign {
+                target:
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::Ident(name),
+                        ..
+                    }),
+                op,
+                value,
+            } => {
+                let lname = sanitize_lean_ident(name);
+                let rhs = self.emit_expr(value, self_replacement, env, false);
+                let cur = env.get(name).cloned().unwrap_or_else(|| lname.clone());
+                let new_val = match op {
+                    AssignOp::Assign => rhs,
+                    AssignOp::AddAssign => format!("({cur} + {rhs})"),
+                    AssignOp::SubAssign => format!("({cur} - {rhs})"),
+                    AssignOp::MulAssign => format!("({cur} * {rhs})"),
+                    AssignOp::DivAssign => format!("(Int.tdiv {cur} {rhs})"),
+                };
+                let mut next_env = env.clone();
+                next_env.remove(name);
+                let body = self.emit_branch_expr(rest, self_replacement, &next_env, as_prop);
+                format!("(let {lname} := {new_val}; {body})")
+            }
+            StmtKind::Return { value, guard } => {
+                let ret_val = match value {
+                    Some(e) => self.emit_expr(e, self_replacement, env, as_prop),
+                    None => if as_prop { "True" } else { "()" }.to_string(),
+                };
+                match guard {
+                    None => ret_val,
+                    Some(PostfixGuard::If(cond)) => {
+                        let c = self.emit_expr(cond, self_replacement, env, true);
+                        let rest_val = self.emit_branch_expr(rest, self_replacement, env, as_prop);
+                        format!("(if {c} then {ret_val} else {rest_val})")
+                    }
+                    Some(PostfixGuard::Unless(cond)) => {
+                        let c = self.emit_expr(cond, self_replacement, env, true);
+                        let rest_val = self.emit_branch_expr(rest, self_replacement, env, as_prop);
+                        format!("(if ¬({c}) then {ret_val} else {rest_val})")
+                    }
+                }
+            }
+            StmtKind::Expr(e) if is_last => self.emit_expr(e, self_replacement, env, as_prop),
+            _ => self.emit_branch_expr(rest, self_replacement, env, as_prop),
         }
-        let mut full = ret_expr;
-        for (name, val) in lets.into_iter().rev() {
-            full = format!("(let {name} := {val}; {full})");
-        }
-        full
     }
 
     fn emit_if_chain(
@@ -1717,5 +2031,323 @@ end
             .expect("Lean 4 kernel should prove elsif chains and guarded divisions");
         assert!(outcome.lean_checked);
         assert_eq!(outcome.theorems_proved, 9); // 5 ensures classify + 2 div_safe + 2 ensures guarded_div
+    }
+
+    #[test]
+    fn lean4_proves_match_literals_wildcard_ident_and_guarded_div() {
+        let src = r#"
+module MatchVerify
+
+verified total def http_class(code: Int64) -> res: Int64
+  ensures res >= 0 && res <= 3
+  ensures (code == 200 ==> res == 1)
+  ensures (code == 404 ==> res == 2)
+  ensures (code == 500 ==> res == 3)
+  ensures (code != 200 && code != 404 && code != 500 ==> res == 0)
+
+  match code
+  when 200
+    1
+  when 404
+    2
+  when 500
+    3
+  when _
+    0
+  end
+end
+
+verified total def match_div_wildcard(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures  (b == 0 ==> res == 0)
+  ensures  (b == 1 ==> res == a)
+
+  match b
+  when 0
+    0
+  when 1
+    a
+  when _
+    a / b
+  end
+end
+
+verified total def match_div_ident_binding(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures  (b == 0 ==> res == 0)
+  ensures  (b != 0 ==> res == a / b)
+
+  match b
+  when 0
+    0
+  when d
+    a / d
+  end
+end
+
+verified total def match_compound_scrutinee(x: Int64) -> res: Int64
+  ensures (x == -1 ==> res == 10)
+  ensures (x == 0 ==> res == 20)
+  ensures (x > 0 ==> res == x + 1)
+
+  match x + 1
+  when 0
+    10
+  when 1
+    20
+  when n
+    n
+  end
+end
+
+verified total def match_bool_exhaustive(flag: Bool) -> res: Bool
+  ensures (flag == true ==> res == false)
+  ensures (flag == false ==> res == true)
+
+  match flag
+  when true
+    false
+  when false
+    true
+  end
+end
+"#;
+        let checked = check_str(src).expect("typecheck ok");
+        let outcome = verify_program(&checked, &VerifyOptions::default())
+            .expect("Lean 4 kernel should prove match expressions and guarded divisions");
+        assert!(outcome.lean_checked);
+        assert!(!outcome.lean_source.contains("sorry"));
+        // 5 ensures http_class + 1 div_safe + 2 ensures match_div_wildcard
+        // + 1 div_safe + 2 ensures match_div_ident_binding
+        // + 3 ensures match_compound_scrutinee + 2 ensures match_bool_exhaustive = 16
+        assert_eq!(outcome.theorems_proved, 16);
+    }
+
+    #[test]
+    fn lean4_proves_match_with_negative_literal_pattern_ast() {
+        // Directly construct a `Pattern::Literal(UnaryOp::Neg(1))` arm to verify
+        // Lean 4 lowering and division-safety guards for negative literal patterns.
+        let src = r#"
+module MatchNegLit
+
+verified total def safe_neg_match(a: Int64, b: Int64) -> res: Int64
+  ensures (b == 0 ==> res == 0)
+  ensures (b == -1 ==> res == 1)
+
+  match b
+  when 0
+    0
+  when 1
+    1
+  when _
+    a / b
+  end
+end
+"#;
+        let mut checked = check_str(src).expect("typecheck ok");
+        // Replace `when 1` with `when -1` in the AST
+        if let ItemKind::Fn(f) = &mut checked.program.items[0].kind {
+            if let Some(FnBody::Block(stmts)) = &mut f.body {
+                if let StmtKind::Expr(Expr {
+                    kind: ExprKind::Match { arms, .. },
+                    ..
+                }) = &mut stmts[0].kind
+                {
+                    arms[1].pattern = Pattern::Literal(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(Expr {
+                                kind: ExprKind::IntLit("1".to_string()),
+                                span: Span::default(),
+                            }),
+                        },
+                        span: Span::default(),
+                    });
+                }
+            }
+        }
+        let outcome = verify_program(&checked, &VerifyOptions::default())
+            .expect("Lean 4 should prove division safety when `when 0` and `when -1` exclude traps");
+        assert!(outcome.lean_checked);
+        assert_eq!(outcome.theorems_proved, 3); // 1 div_safe + 2 ensures
+    }
+
+    #[test]
+    fn lean4_proves_guarded_returns_if_and_unless_with_div_safety() {
+        let src = r#"
+module GuardedReturnVerify
+
+verified total def safe_ratio_if(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures  (b == 0 ==> res == 0)
+  ensures  (b != 0 ==> res == a / b)
+
+  return 0 if b == 0
+  a / b
+end
+
+verified total def safe_ratio_unless(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures  (b == 0 ==> res == 0)
+  ensures  (b != 0 ==> res == a / b)
+
+  return 0 unless b != 0
+  a / b
+end
+
+verified total def safe_ratio_unless_in_val(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures  (b == 0 ==> res == 0)
+  ensures  (b != 0 ==> res == a / b)
+
+  return a / b unless b == 0
+  0
+end
+
+verified total def fully_guarded_div(a: Int64, b: Int64) -> res: Int64
+  ensures (b == 0 ==> res == 0)
+  ensures (a == Int64::MIN && b == -1 ==> res == Int64::MAX)
+
+  return 0 if b == 0
+  return Int64::MAX if a == Int64::MIN && b == -1
+  a / b
+end
+
+verified total def branch_guarded_return(a: Int64, b: Int64, flag: Bool) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures  (b == 0 ==> res == 0)
+
+  if flag
+    return 0 if b == 0
+    a / b
+  else
+    return 0 unless b != 0
+    a / b
+  end
+end
+
+verified total def match_arm_guarded_return(a: Int64, b: Int64, mode: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures  (mode == 0 ==> res == 0)
+  ensures  (b == 0 ==> res == 0)
+
+  match mode
+  when 0
+    0
+  when _
+    return 0 if b == 0
+    a / b
+  end
+end
+
+struct Wallet
+  balance: UInt64
+end
+
+verified total def maybe_debit!(mut w: Wallet, amount: UInt64)
+  ensures (old(w.balance) < amount ==> w.balance == old(w.balance))
+  ensures (old(w.balance) >= amount ==> w.balance == old(w.balance) - amount)
+
+  return if w.balance < amount
+  w.balance -= amount
+end
+"#;
+        let checked = check_str(src).expect("typecheck ok");
+        let outcome = verify_program(&checked, &VerifyOptions::default())
+            .expect("Lean 4 kernel should prove all guarded return contracts and div safety");
+        assert!(outcome.lean_checked);
+        assert!(!outcome.lean_source.contains("sorry"));
+        // safe_ratio_if: 1 div + 2 ensures = 3
+        // safe_ratio_unless: 1 div + 2 ensures = 3
+        // safe_ratio_unless_in_val: 1 div + 2 ensures = 3
+        // fully_guarded_div: 1 div + 2 ensures = 3
+        // branch_guarded_return: 2 div + 1 ensures = 3
+        // match_arm_guarded_return: 1 div + 2 ensures = 3
+        // maybe_debit!: 2 ensures = 2
+        assert_eq!(outcome.theorems_proved, 20);
+    }
+
+    #[test]
+    fn lean4_proves_bool_not_and_compound_refinement_edge_cases() {
+        let src = r#"
+module BoolEdgeCases
+
+type Percent = Int64 where self >= 0 && self <= 100
+
+verified total def complement_pct(p: Percent) -> res: Int64
+  ensures res >= 0 && res <= 100
+  ensures res + p == 100
+
+  100 - p
+end
+
+verified total def is_nonzero(x: Int64) -> res: Bool
+  ensures (x == 0 ==> res == false)
+  ensures (x != 0 ==> res == true)
+
+  !(x == 0)
+end
+
+verified total def choose_flag(flag: Bool, a: Int64, b: Int64) -> res: Int64
+  ensures (flag ==> res == a)
+  ensures (!flag ==> res == b)
+
+  return a if flag
+  b
+end
+
+verified total def choose_unless_flag(flag: Bool, a: Int64, b: Int64) -> res: Int64
+  ensures (!flag ==> res == a)
+  ensures (flag ==> res == b)
+
+  return a unless flag
+  b
+end
+"#;
+        let checked = check_str(src).expect("typecheck ok");
+        let outcome = verify_program(&checked, &VerifyOptions::default())
+            .expect("Lean 4 should prove Bool, UnaryOp::Not, and compound refinement predicates");
+        assert!(outcome.lean_checked);
+        assert_eq!(outcome.theorems_proved, 8);
+    }
+
+    #[test]
+    fn lean4_rejects_unguarded_div_after_wrong_return_guard() {
+        let src = r#"
+module BadGuardDiv
+
+verified total def bad_guard(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+
+  return 0 if b == 1
+  a / b
+end
+"#;
+        let checked = check_str(src).expect("typecheck ok");
+        let err = verify_program(&checked, &VerifyOptions::default())
+            .expect_err("Lean 4 MUST reject division when early return only guards b == 1!");
+        assert!(err[0].message.contains("Lean 4"));
+    }
+
+    #[test]
+    fn lean4_rejects_unguarded_div_in_match_arm() {
+        let src = r#"
+module BadMatchDiv
+
+verified total def bad_match_div(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+
+  match b
+  when 1
+    a
+  when _
+    a / b
+  end
+end
+"#;
+        let checked = check_str(src).expect("typecheck ok");
+        let err = verify_program(&checked, &VerifyOptions::default())
+            .expect_err("Lean 4 MUST reject division in wildcard arm when 0 is not excluded!");
+        assert!(err[0].message.contains("Lean 4"));
     }
 }
