@@ -175,6 +175,18 @@ impl IntRange
   end
 end
 
+impl Enumerable[Int64] for IntRange
+  pub def each
+    return if empty?
+    end_excl = if @inclusive then @hi + 1 else @hi end
+    cur = @lo
+    while cur < end_excl
+      yield cur
+      cur += 1
+    end
+  end
+end
+
 pub def intersect(a: IntRange, b: IntRange) -> Option[IntRange]
   return None if a.empty? || b.empty?
   a_end = if a.inclusive? then a.hi + 1 else a.hi end

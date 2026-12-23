@@ -3,6 +3,7 @@
 module StdColSet
 
 import std.prelude
+import std.col.iter
 
 # ============================================================
 # Private Helpers
@@ -268,5 +269,62 @@ impl[T: Hashable + Equatable] Set[T]
       i += 1
     end
     true
+  end
+
+  pub def iter -> SetIter[T]
+    SetIter[T].new(items: to_array, pos: 0)
+  end
+end
+
+pub struct SetIter[T]
+  items: Array[T]
+  pos: Int64
+end
+
+impl[T] SetIter[T]
+  pub def next! -> Option[T]
+    n = @items.size.to_int
+    return None if @pos < 0 || @pos >= n
+    v = @items[@pos]
+    @pos += 1
+    Some(v)
+  end
+
+  pub def remaining -> Int64
+    n = @items.size.to_int
+    if @pos >= n then 0 else n - @pos end
+  end
+
+  pub def empty? -> Bool
+    @pos >= @items.size.to_int
+  end
+end
+
+impl[T] Iterator[T] for SetIter[T]
+end
+
+impl[T] Enumerable[T] for SetIter[T]
+  pub def each
+    while true
+      if v = next!
+        yield v
+      else
+        break
+      end
+    end
+  end
+end
+
+impl[T: Hashable + Equatable] Enumerable[T] for Set[T]
+  pub def each
+    i = 0
+    while i < @cap
+      if @states[i] == 1_u8
+        if ev = @slots[i]
+          yield ev
+        end
+      end
+      i += 1
+    end
   end
 end

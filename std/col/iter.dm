@@ -1,5 +1,7 @@
-# Demantoid Standard Library — Generic Iterators
-# Iterator[T] trait, RangeIter, ArrayIter[T], and range helpers.
+# Demantoid Standard Library — Generic Iterators & Enumerable[T]
+# Iterator[T] trait, Enumerable[T] zero-GC default methods, RangeIter, ArrayIter[T],
+# zero-alloc lazy iterator adapters (TakeIter, DropIter, StepByIter, ZipIter, EnumerateIter),
+# and range helpers.
 
 module StdColIter
 
@@ -11,6 +13,203 @@ import std.prelude
 
 pub trait Iterator[T]
   def next! -> Option[T]
+end
+
+# ============================================================
+# Enumerable[T] Trait — Ruby-Grade Zero-GC Default Methods
+# ============================================================
+
+pub trait Enumerable[T]
+  def each
+
+  pub def each_with_index
+    i = 0
+    each do |x|
+      yield(x, i)
+      i += 1
+    end
+  end
+
+  pub def to_a -> Array[T]
+    out = Array[T].new
+    each do |x|
+      out.push!(x)
+    end
+    out
+  end
+
+  pub def first -> Option[T]
+    each do |x|
+      return Some(x)
+    end
+    None
+  end
+
+  pub def map[U] -> Array[U]
+    out = Array[U].new
+    each do |x|
+      out.push!(yield(x))
+    end
+    out
+  end
+
+  pub def select -> Array[T]
+    out = Array[T].new
+    each do |x|
+      if yield(x)
+        out.push!(x)
+      end
+    end
+    out
+  end
+
+  pub def reject -> Array[T]
+    out = Array[T].new
+    each do |x|
+      if !yield(x)
+        out.push!(x)
+      end
+    end
+    out
+  end
+
+  pub def reduce[A](init: A) -> A
+    acc = init
+    each do |x|
+      acc = yield(acc, x)
+    end
+    acc
+  end
+
+  pub def inject[A](init: A) -> A
+    acc = init
+    each do |x|
+      acc = yield(acc, x)
+    end
+    acc
+  end
+
+  pub def find -> Option[T]
+    each do |x|
+      if yield(x)
+        return Some(x)
+      end
+    end
+    None
+  end
+
+  pub def any? -> Bool
+    each do |x|
+      if yield(x)
+        return true
+      end
+    end
+    false
+  end
+
+  pub def all? -> Bool
+    each do |x|
+      if !yield(x)
+        return false
+      end
+    end
+    true
+  end
+
+  pub def none? -> Bool
+    each do |x|
+      if yield(x)
+        return false
+      end
+    end
+    true
+  end
+
+  pub def count -> Int64
+    n = 0
+    each do |_x|
+      n += 1
+    end
+    n
+  end
+
+  pub def count_if -> Int64
+    n = 0
+    each do |x|
+      if yield(x)
+        n += 1
+      end
+    end
+    n
+  end
+
+  pub def take(n: Int64) -> Array[T]
+    out = Array[T].new
+    return out if n <= 0
+    i = 0
+    each do |x|
+      break if i >= n
+      out.push!(x)
+      i += 1
+    end
+    out
+  end
+
+  pub def drop(n: Int64) -> Array[T]
+    out = Array[T].new
+    skip = if n < 0 then 0 else n end
+    i = 0
+    each do |x|
+      if i >= skip
+        out.push!(x)
+      end
+      i += 1
+    end
+    out
+  end
+
+  pub def flat_map[U] -> Array[U]
+    out = Array[U].new
+    each do |x|
+      sub = yield(x)
+      for y in sub
+        out.push!(y)
+      end
+    end
+    out
+  end
+
+  pub def min_by[K: Comparable] -> Option[T]
+    best: Option[T] = None
+    best_key: Option[K] = None
+    each do |x|
+      k = yield(x)
+      if best_key.none?
+        best = Some(x)
+        best_key = Some(k)
+      elsif k.compare(best_key.unwrap) < 0
+        best = Some(x)
+        best_key = Some(k)
+      end
+    end
+    best
+  end
+
+  pub def max_by[K: Comparable] -> Option[T]
+    best: Option[T] = None
+    best_key: Option[K] = None
+    each do |x|
+      k = yield(x)
+      if best_key.none?
+        best = Some(x)
+        best_key = Some(k)
+      elsif k.compare(best_key.unwrap) > 0
+        best = Some(x)
+        best_key = Some(k)
+      end
+    end
+    best
+  end
 end
 
 # ============================================================
@@ -107,6 +306,37 @@ impl RangeIter
     end
     n
   end
+
+  pub def take_iter(n: Int64) -> TakeIter[RangeIter, Int64]
+    TakeIter[RangeIter, Int64].from_iter(RangeIter.new(cur: @cur, stop: @stop, step: @step), n)
+  end
+
+  pub def drop_iter(n: Int64) -> DropIter[RangeIter, Int64]
+    DropIter[RangeIter, Int64].from_iter(RangeIter.new(cur: @cur, stop: @stop, step: @step), n)
+  end
+
+  pub def step_by(s: Int64) -> StepByIter[RangeIter, Int64]
+    StepByIter[RangeIter, Int64].from_iter(RangeIter.new(cur: @cur, stop: @stop, step: @step), s)
+  end
+
+  pub def enumerate -> EnumerateIter[RangeIter, Int64]
+    EnumerateIter[RangeIter, Int64].from_iter(RangeIter.new(cur: @cur, stop: @stop, step: @step))
+  end
+end
+
+impl Iterator[Int64] for RangeIter
+end
+
+impl Enumerable[Int64] for RangeIter
+  pub def each
+    while true
+      if v = next!
+        yield v
+      else
+        break
+      end
+    end
+  end
 end
 
 # ============================================================
@@ -156,6 +386,236 @@ impl[T] ArrayIter[T]
   pub def reset!
     @pos = 0
   end
+
+  def clone_iter -> ArrayIter[T]
+    n = @items.size.to_int
+    buf = Array[T].with_capacity(n.to_u64)
+    i = 0
+    while i < n
+      buf.push!(@items[i])
+      i += 1
+    end
+    ArrayIter[T].new(items: take buf, pos: @pos)
+  end
+
+  pub def take_iter(n: Int64) -> TakeIter[ArrayIter[T], T]
+    TakeIter[ArrayIter[T], T].from_iter(clone_iter, n)
+  end
+
+  pub def drop_iter(n: Int64) -> DropIter[ArrayIter[T], T]
+    DropIter[ArrayIter[T], T].from_iter(clone_iter, n)
+  end
+
+  pub def step_by(s: Int64) -> StepByIter[ArrayIter[T], T]
+    StepByIter[ArrayIter[T], T].from_iter(clone_iter, s)
+  end
+
+  pub def enumerate -> EnumerateIter[ArrayIter[T], T]
+    EnumerateIter[ArrayIter[T], T].from_iter(clone_iter)
+  end
+end
+
+impl[T] Iterator[T] for ArrayIter[T]
+end
+
+impl[T] Enumerable[T] for ArrayIter[T]
+  pub def each
+    while true
+      if v = next!
+        yield v
+      else
+        break
+      end
+    end
+  end
+end
+
+# ============================================================
+# Zero-Alloc Lazy Iterator Adapters
+# ============================================================
+
+pub struct TakeIter[I, T]
+  inner: I
+  remaining: Int64
+end
+
+impl[I, T] TakeIter[I, T]
+  pub def from_iter(inner: I, n: Int64) -> TakeIter[I, T]
+    rem = if n < 0 then 0 else n end
+    TakeIter[I, T].new(inner: take inner, remaining: rem)
+  end
+
+  pub def next! -> Option[T]
+    return None if @remaining <= 0
+    @remaining -= 1
+    @inner.next!
+  end
+end
+
+impl[I, T] Iterator[T] for TakeIter[I, T]
+end
+
+impl[I, T] Enumerable[T] for TakeIter[I, T]
+  pub def each
+    while true
+      if v = next!
+        yield v
+      else
+        break
+      end
+    end
+  end
+end
+
+pub struct DropIter[I, T]
+  inner: I
+  to_drop: Int64
+end
+
+impl[I, T] DropIter[I, T]
+  pub def from_iter(inner: I, n: Int64) -> DropIter[I, T]
+    skip = if n < 0 then 0 else n end
+    DropIter[I, T].new(inner: take inner, to_drop: skip)
+  end
+
+  pub def next! -> Option[T]
+    while @to_drop > 0
+      @to_drop -= 1
+      if @inner.next!.none?
+        @to_drop = 0
+        return None
+      end
+    end
+    @inner.next!
+  end
+end
+
+impl[I, T] Iterator[T] for DropIter[I, T]
+end
+
+impl[I, T] Enumerable[T] for DropIter[I, T]
+  pub def each
+    while true
+      if v = next!
+        yield v
+      else
+        break
+      end
+    end
+  end
+end
+
+pub struct StepByIter[I, T]
+  inner: I
+  step: Int64
+  first_done: Bool
+end
+
+impl[I, T] StepByIter[I, T]
+  pub def from_iter(inner: I, step: Int64) -> StepByIter[I, T]
+    s = if step <= 0 then 1 else step end
+    StepByIter[I, T].new(inner: take inner, step: s, first_done: false)
+  end
+
+  pub def next! -> Option[T]
+    if !@first_done
+      @first_done = true
+      return @inner.next!
+    end
+    skip = @step - 1
+    i = 0
+    while i < skip
+      return None if @inner.next!.none?
+      i += 1
+    end
+    @inner.next!
+  end
+end
+
+impl[I, T] Iterator[T] for StepByIter[I, T]
+end
+
+impl[I, T] Enumerable[T] for StepByIter[I, T]
+  pub def each
+    while true
+      if v = next!
+        yield v
+      else
+        break
+      end
+    end
+  end
+end
+
+pub struct ZipIter[A, B, IA, IB]
+  first: IA
+  second: IB
+end
+
+impl[A, B, IA, IB] ZipIter[A, B, IA, IB]
+  pub def from_iters(a: IA, b: IB) -> ZipIter[A, B, IA, IB]
+    ZipIter[A, B, IA, IB].new(first: take a, second: take b)
+  end
+
+  pub def next! -> Option[(A, B)]
+    if va = @first.next!
+      if vb = @second.next!
+        return Some((va, vb))
+      end
+    end
+    None
+  end
+end
+
+impl[A, B, IA, IB] Iterator[(A, B)] for ZipIter[A, B, IA, IB]
+end
+
+impl[A, B, IA, IB] Enumerable[(A, B)] for ZipIter[A, B, IA, IB]
+  pub def each
+    while true
+      if pair = next!
+        yield pair
+      else
+        break
+      end
+    end
+  end
+end
+
+pub struct EnumerateIter[I, T]
+  inner: I
+  idx: Int64
+end
+
+impl[I, T] EnumerateIter[I, T]
+  pub def from_iter(inner: I) -> EnumerateIter[I, T]
+    EnumerateIter[I, T].new(inner: take inner, idx: 0)
+  end
+
+  pub def next! -> Option[(Int64, T)]
+    if v = @inner.next!
+      cur = @idx
+      @idx += 1
+      Some((cur, v))
+    else
+      None
+    end
+  end
+end
+
+impl[I, T] Iterator[(Int64, T)] for EnumerateIter[I, T]
+end
+
+impl[I, T] Enumerable[(Int64, T)] for EnumerateIter[I, T]
+  pub def each
+    while true
+      if pair = next!
+        yield pair
+      else
+        break
+      end
+    end
+  end
 end
 
 # ============================================================
@@ -172,6 +632,26 @@ end
 
 pub def array_iter[T](items: Array[T]) -> ArrayIter[T]
   ArrayIter[T].from_array(items)
+end
+
+pub def take_iter[I, T](iter: I, n: Int64) -> TakeIter[I, T]
+  TakeIter[I, T].from_iter(take iter, n)
+end
+
+pub def drop_iter[I, T](iter: I, n: Int64) -> DropIter[I, T]
+  DropIter[I, T].from_iter(take iter, n)
+end
+
+pub def step_by_iter[I, T](iter: I, step: Int64) -> StepByIter[I, T]
+  StepByIter[I, T].from_iter(take iter, step)
+end
+
+pub def zip_iter[A, B, IA, IB](a: IA, b: IB) -> ZipIter[A, B, IA, IB]
+  ZipIter[A, B, IA, IB].from_iters(take a, take b)
+end
+
+pub def enumerate_iter[I, T](iter: I) -> EnumerateIter[I, T]
+  EnumerateIter[I, T].from_iter(take iter)
 end
 
 pub def count_range(start: Int64, stop: Int64, step: Int64) -> Int64

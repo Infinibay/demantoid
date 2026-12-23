@@ -171,6 +171,67 @@ pub def fill[T](val: T, n: Int64) -> Array[T]
   out
 end
 
+pub def chunks[T](arr: Array[T], size: Int64) -> Array[Array[T]]
+  out = Array[Array[T]].new
+  return out if size <= 0
+  n = arr.size.to_int
+  i = 0
+  while i < n
+    stop = if i + size < n then i + size else n end
+    chunk = Array[T].with_capacity((stop - i).to_u64)
+    j = i
+    while j < stop
+      chunk.push!(arr[j])
+      j += 1
+    end
+    out.push!(take chunk)
+    i = stop
+  end
+  out
+end
+
+pub def windows[T](arr: Array[T], size: Int64) -> Array[Array[T]]
+  out = Array[Array[T]].new
+  n = arr.size.to_int
+  return out if size <= 0 || size > n
+  lim = n - size + 1
+  i = 0
+  while i < lim
+    win = Array[T].with_capacity(size.to_u64)
+    j = 0
+    while j < size
+      win.push!(arr[i + j])
+      j += 1
+    end
+    out.push!(take win)
+    i += 1
+  end
+  out
+end
+
+pub def flatten[T](arrs: Array[Array[T]]) -> Array[T]
+  outer_n = arrs.size.to_int
+  total = 0
+  i = 0
+  while i < outer_n
+    total += arrs[i].size.to_int
+    i += 1
+  end
+  out = Array[T].with_capacity(total.to_u64)
+  i = 0
+  while i < outer_n
+    sub = arrs[i]
+    m = sub.size.to_int
+    j = 0
+    while j < m
+      out.push!(sub[j])
+      j += 1
+    end
+    i += 1
+  end
+  out
+end
+
 pub def join[T: Printable](arr: Array[T], sep: Str) -> String
   n = arr.size.to_int
   return "".to_string if n == 0

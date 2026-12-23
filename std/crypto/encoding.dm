@@ -22,14 +22,11 @@ end
 pub verified total def ascii_to_hex_nibble(b: Int64) -> res: Int64
   ensures res >= -1 && res <= 15
 
-  if b >= 48 && b <= 57
-    b - 48
-  elsif b >= 65 && b <= 70
-    b - 55
-  elsif b >= 97 && b <= 102
-    b - 87
-  else
-    -1
+  match b
+    when 48..57 then b - 48
+    when 65..70 then b - 55
+    when 97..102 then b - 87
+    when _ then -1
   end
 end
 

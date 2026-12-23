@@ -88,6 +88,19 @@ pub verified total def gb(n: UInt64) -> res: UInt64
   n * 1073741824
 end
 
+# Ergonomic byte-size unit extensions (`no_alloc`): `64.kb`, `16.mb`, `2.gb`
+extend Int64
+  pub def kb -> Int64 = self * 1024
+  pub def mb -> Int64 = self * 1048576
+  pub def gb -> Int64 = self * 1073741824
+end
+
+extend UInt64
+  pub def kb -> UInt64 = self * 1024_u64
+  pub def mb -> UInt64 = self * 1048576_u64
+  pub def gb -> UInt64 = self * 1073741824_u64
+end
+
 # Non-verified lightweight predicates
 pub def aligned?(addr: UInt64, align: UInt64) -> Bool
   align > 0_u64 && (addr % align) == 0_u64

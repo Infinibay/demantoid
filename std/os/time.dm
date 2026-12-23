@@ -41,16 +41,15 @@ pub verified total def days_in_month(y: Int64, m: Int64) -> res: Int64
   ensures  res >= 28 && res <= 31
   ensures  (m != 2 ==> res >= 30)
 
-  if m == 2
-    if ((y % 4) == 0 && (y % 100) != 0) || (y % 400) == 0
-      29
-    else
-      28
-    end
-  elsif m == 4 || m == 6 || m == 9 || m == 11
-    30
-  else
-    31
+  match m
+    when 2 then
+      if ((y % 4) == 0 && (y % 100) != 0) || (y % 400) == 0
+        29
+      else
+        28
+      end
+    when 4, 6, 9, 11 then 30
+    when _ then 31
   end
 end
 
@@ -153,6 +152,10 @@ impl Duration
     Duration.new(ns: hours * 3600000000000)
   end
 
+  pub def from_days(days: Int64) -> Duration
+    Duration.new(ns: days * 86400000000000)
+  end
+
   pub def as_ns -> Int64 = @ns
   pub def as_us -> Int64 = @ns / 1000
   pub def as_ms -> Int64 = @ns / 1000000
@@ -219,6 +222,21 @@ impl Duration
     end
     buf.freeze
   end
+end
+
+# Ergonomic Duration unit extensions: `500.ms`, `5.seconds`, `2.hours`, `7.days`
+extend Int64
+  pub def ns -> Duration = Duration.from_ns(self)
+  pub def us -> Duration = Duration.from_us(self)
+  pub def ms -> Duration = Duration.from_ms(self)
+  pub def sec -> Duration = Duration.from_secs(self)
+  pub def seconds -> Duration = Duration.from_secs(self)
+  pub def min -> Duration = Duration.from_mins(self)
+  pub def minutes -> Duration = Duration.from_mins(self)
+  pub def hour -> Duration = Duration.from_hours(self)
+  pub def hours -> Duration = Duration.from_hours(self)
+  pub def day -> Duration = Duration.from_days(self)
+  pub def days -> Duration = Duration.from_days(self)
 end
 
 # ============================================================

@@ -53,24 +53,16 @@ pub verified total def cidr_octet_mask(bits: Int64) -> res: Int64
   ensures  (bits == 0 ==> res == 0)
   ensures  (bits == 8 ==> res == 255)
 
-  if bits == 0
-    0
-  elsif bits == 1
-    128
-  elsif bits == 2
-    192
-  elsif bits == 3
-    224
-  elsif bits == 4
-    240
-  elsif bits == 5
-    248
-  elsif bits == 6
-    252
-  elsif bits == 7
-    254
-  else
-    255
+  match bits
+    when 0 then 0
+    when 1 then 128
+    when 2 then 192
+    when 3 then 224
+    when 4 then 240
+    when 5 then 248
+    when 6 then 252
+    when 7 then 254
+    when _ then 255
   end
 end
 
@@ -80,72 +72,40 @@ pub verified total def cidr_prefix_mask(plen: Int64) -> res: Int64
   ensures  (plen == 0 ==> res == 0)
   ensures  (plen == 32 ==> res == 4294967295)
 
-  if plen == 0
-    0
-  elsif plen == 1
-    2147483648
-  elsif plen == 2
-    3221225472
-  elsif plen == 3
-    3758096384
-  elsif plen == 4
-    4026531840
-  elsif plen == 5
-    4160749568
-  elsif plen == 6
-    4227858432
-  elsif plen == 7
-    4261412864
-  elsif plen == 8
-    4278190080
-  elsif plen == 9
-    4286578688
-  elsif plen == 10
-    4290772992
-  elsif plen == 11
-    4292870144
-  elsif plen == 12
-    4293918720
-  elsif plen == 13
-    4294443008
-  elsif plen == 14
-    4294705152
-  elsif plen == 15
-    4294836224
-  elsif plen == 16
-    4294901760
-  elsif plen == 17
-    4294934528
-  elsif plen == 18
-    4294950912
-  elsif plen == 19
-    4294959104
-  elsif plen == 20
-    4294963200
-  elsif plen == 21
-    4294965248
-  elsif plen == 22
-    4294966272
-  elsif plen == 23
-    4294966784
-  elsif plen == 24
-    4294967040
-  elsif plen == 25
-    4294967168
-  elsif plen == 26
-    4294967232
-  elsif plen == 27
-    4294967264
-  elsif plen == 28
-    4294967280
-  elsif plen == 29
-    4294967288
-  elsif plen == 30
-    4294967292
-  elsif plen == 31
-    4294967294
-  else
-    4294967295
+  match plen
+    when 0 then 0
+    when 1 then 2147483648
+    when 2 then 3221225472
+    when 3 then 3758096384
+    when 4 then 4026531840
+    when 5 then 4160749568
+    when 6 then 4227858432
+    when 7 then 4261412864
+    when 8 then 4278190080
+    when 9 then 4286578688
+    when 10 then 4290772992
+    when 11 then 4292870144
+    when 12 then 4293918720
+    when 13 then 4294443008
+    when 14 then 4294705152
+    when 15 then 4294836224
+    when 16 then 4294901760
+    when 17 then 4294934528
+    when 18 then 4294950912
+    when 19 then 4294959104
+    when 20 then 4294963200
+    when 21 then 4294965248
+    when 22 then 4294966272
+    when 23 then 4294966784
+    when 24 then 4294967040
+    when 25 then 4294967168
+    when 26 then 4294967232
+    when 27 then 4294967264
+    when 28 then 4294967280
+    when 29 then 4294967288
+    when 30 then 4294967292
+    when 31 then 4294967294
+    when _ then 4294967295
   end
 end
 

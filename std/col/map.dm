@@ -3,6 +3,7 @@
 module StdColMap
 
 import std.prelude
+import std.col.iter
 
 # ============================================================
 # Verified Open-Addressing Capacity & Probe Kernels (Lean 4)
@@ -275,10 +276,85 @@ impl[K: Hashable + Equatable, V] Map[K, V]
     @len = 0
     @used = 0
   end
+
+  pub def iter -> MapIter[K, V]
+    ks = Array[K].with_capacity(@len.to_u64)
+    vs = Array[V].with_capacity(@len.to_u64)
+    i = 0
+    while i < @cap
+      if @states[i] == 1_u8
+        if ek = @keys_buf[i]
+          if ev = @vals_buf[i]
+            ks.push!(ek)
+            vs.push!(ev)
+          end
+        end
+      end
+      i += 1
+    end
+    MapIter[K, V].new(keys: take ks, vals: take vs, pos: 0)
+  end
+end
+
+pub struct MapIter[K, V]
+  keys: Array[K]
+  vals: Array[V]
+  pos: Int64
+end
+
+impl[K, V] MapIter[K, V]
+  pub def next! -> Option[(K, V)]
+    n = @keys.size.to_int
+    return None if @pos < 0 || @pos >= n
+    k = @keys[@pos]
+    v = @vals[@pos]
+    @pos += 1
+    Some((k, v))
+  end
+
+  pub def remaining -> Int64
+    n = @keys.size.to_int
+    if @pos >= n then 0 else n - @pos end
+  end
+
+  pub def empty? -> Bool
+    @pos >= @keys.size.to_int
+  end
+end
+
+impl[K, V] Iterator[(K, V)] for MapIter[K, V]
+end
+
+impl[K, V] Enumerable[(K, V)] for MapIter[K, V]
+  pub def each
+    while true
+      if pair = next!
+        yield pair
+      else
+        break
+      end
+    end
+  end
+end
+
+impl[K: Hashable + Equatable, V] Enumerable[(K, V)] for Map[K, V]
+  pub def each
+    i = 0
+    while i < @cap
+      if @states[i] == 1_u8
+        if ek = @keys_buf[i]
+          if ev = @vals_buf[i]
+            yield((ek, ev))
+          end
+        end
+      end
+      i += 1
+    end
+  end
 end
 
 # ============================================================
-# Tally Helper
+# Tally & Group-By Helpers
 # ============================================================
 
 pub def tally[K: Hashable + Equatable](items: Array[K]) -> Map[K, Int64]
@@ -289,6 +365,26 @@ pub def tally[K: Hashable + Equatable](items: Array[K]) -> Map[K, Int64]
     k = items[i]
     cur = m.get_or(k, 0)
     m.set!(k, cur + 1)
+    i += 1
+  end
+  m
+end
+
+pub def group_by[T, K: Hashable + Equatable](items: Array[T]) -> Map[K, Array[T]]
+  n = items.size.to_int
+  m = Map[K, Array[T]].with_capacity(if n > 0 then n else 16 end)
+  i = 0
+  while i < n
+    item = items[i]
+    k = yield(item)
+    if bucket = m.delete!(k)
+      bucket.push!(item)
+      m.set!(k, take bucket)
+    else
+      arr = Array[T].new
+      arr.push!(item)
+      m.set!(k, take arr)
+    end
     i += 1
   end
   m

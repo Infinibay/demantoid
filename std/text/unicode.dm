@@ -20,16 +20,12 @@ pub verified total def utf8_lead_len(b: UInt8) -> res: Int64
   ensures  (b >= 240_u8 && b <= 244_u8) ==> res == 4
   ensures  b >= 245_u8 ==> res == 0
 
-  if b < 128_u8
-    1
-  elsif b >= 194_u8 && b <= 223_u8
-    2
-  elsif b >= 224_u8 && b <= 239_u8
-    3
-  elsif b >= 240_u8 && b <= 244_u8
-    4
-  else
-    0
+  match b
+    when 0_u8..127_u8 then 1
+    when 194_u8..223_u8 then 2
+    when 224_u8..239_u8 then 3
+    when 240_u8..244_u8 then 4
+    when _ then 0
   end
 end
 
@@ -43,16 +39,12 @@ pub verified total def encoded_len(cp: Int64) -> res: Int64
   ensures (cp >= 57344 && cp <= 65535) ==> res == 3
   ensures (cp >= 65536 && cp <= 1114111) ==> res == 4
 
-  if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)
-    0
-  elsif cp <= 127
-    1
-  elsif cp <= 2047
-    2
-  elsif cp <= 65535
-    3
-  else
-    4
+  match cp
+    when 0..127 then 1
+    when 128..2047 then 2
+    when 2048..55295, 57344..65535 then 3
+    when 65536..1114111 then 4
+    when _ then 0
   end
 end
 

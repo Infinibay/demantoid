@@ -3,6 +3,7 @@
 module StdColDeque
 
 import std.prelude
+import std.col.iter
 
 # ============================================================
 # Verified Circular Buffer, Heap & BitVec Index Kernels (Lean 4)
@@ -213,6 +214,71 @@ impl[T] Deque[T]
     @head = 0
     @len = 0
   end
+
+  pub def iter -> DequeIter[T]
+    out = Array[T].with_capacity(@len.to_u64)
+    i = 0
+    while i < @len
+      slot = ring_index(@head, i, @cap)
+      if v = @buf[slot]
+        out.push!(v)
+      end
+      i += 1
+    end
+    DequeIter[T].new(items: take out, pos: 0)
+  end
+end
+
+pub struct DequeIter[T]
+  items: Array[T]
+  pos: Int64
+end
+
+impl[T] DequeIter[T]
+  pub def next! -> Option[T]
+    n = @items.size.to_int
+    return None if @pos < 0 || @pos >= n
+    v = @items[@pos]
+    @pos += 1
+    Some(v)
+  end
+
+  pub def remaining -> Int64
+    n = @items.size.to_int
+    if @pos >= n then 0 else n - @pos end
+  end
+
+  pub def empty? -> Bool
+    @pos >= @items.size.to_int
+  end
+end
+
+impl[T] Iterator[T] for DequeIter[T]
+end
+
+impl[T] Enumerable[T] for DequeIter[T]
+  pub def each
+    while true
+      if v = next!
+        yield v
+      else
+        break
+      end
+    end
+  end
+end
+
+impl[T] Enumerable[T] for Deque[T]
+  pub def each
+    i = 0
+    while i < @len
+      slot = ring_index(@head, i, @cap)
+      if v = @buf[slot]
+        yield v
+      end
+      i += 1
+    end
+  end
 end
 
 # ============================================================
@@ -234,9 +300,7 @@ impl[T: Comparable] BinaryHeap[T]
     while idx > 0
       p = heap_parent(idx)
       if @data[idx].compare(@data[p]) < 0
-        tmp = @data[idx]
-        @data[idx] = @data[p]
-        @data[p] = tmp
+        @data[idx], @data[p] = @data[p], @data[idx]
         idx = p
       else
         break
@@ -265,9 +329,7 @@ impl[T: Comparable] BinaryHeap[T]
         smallest = right
       end
       if @data[smallest].compare(@data[idx]) < 0
-        tmp = @data[idx]
-        @data[idx] = @data[smallest]
-        @data[smallest] = tmp
+        @data[idx], @data[smallest] = @data[smallest], @data[idx]
         idx = smallest
       else
         break

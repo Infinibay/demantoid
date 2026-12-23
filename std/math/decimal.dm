@@ -31,26 +31,17 @@ pub verified total def pow10(scale: Int64) -> res: Int64
   ensures  scale == 2 ==> res == 100
   ensures  scale == 9 ==> res == 1000000000
 
-  if scale == 0
-    1
-  elsif scale == 1
-    10
-  elsif scale == 2
-    100
-  elsif scale == 3
-    1000
-  elsif scale == 4
-    10000
-  elsif scale == 5
-    100000
-  elsif scale == 6
-    1000000
-  elsif scale == 7
-    10000000
-  elsif scale == 8
-    100000000
-  else
-    1000000000
+  match scale
+    when 0 then 1
+    when 1 then 10
+    when 2 then 100
+    when 3 then 1000
+    when 4 then 10000
+    when 5 then 100000
+    when 6 then 1000000
+    when 7 then 10000000
+    when 8 then 100000000
+    when _ then 1000000000
   end
 end
 
