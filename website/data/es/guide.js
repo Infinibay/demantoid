@@ -35,7 +35,7 @@ window.DEMANTOID_I18N.es.guide = {
     },
     {
       cmd: "dm check",
-      usage: "dm check <archivo.dm>... [--test] [--target <arch>] [--target-os <os>]",
+      usage: "dm check <archivo.dm>... [--test] [--target <arch>] [--os <os>]",
       summary:
         "Resuelve `import`s, evalúa `#[cfg(...)]` y valida tipos, reglas MVS de exclusividad `mut`/`take`/`uses`, vistas de 2ª clase, exhaustividad de `match`, traits, `Option` narrowing/widening y restricciones `no_alloc`. Con `--test` activa `#[cfg(test)]`. Ejemplo: `dm check src/main.dm`.",
       chapterSlug: "introduccion"

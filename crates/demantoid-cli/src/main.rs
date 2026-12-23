@@ -52,6 +52,10 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("dm {} (Demantoid compiler)", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
 
     let std_root = find_project_subdir("std");
     let resolve_rt = || resolve_rust_runtime_lib(std_root.as_deref().and_then(|p| p.parent()));
@@ -2583,6 +2587,7 @@ fn print_usage() {
     println!("  dm test   [path] [--filter <substr>] [-O0..-O3|-Os|-Oz|-Ofast]");
     println!("                                              Discover & run `*_test.dm` tests natively with #[cfg(test)] (default -O1)");
     println!("  dm lsp                                      Start the stdio JSON-RPC 2.0 Language Server");
+    println!("  dm --version | -V                           Print compiler version");
 }
 
 #[cfg(test)]

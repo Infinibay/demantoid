@@ -2,7 +2,7 @@
 
 > **Status:** Active specification of the Demantoid compiler (Rust frontend + MIR/AST optimizer + LLVM 23 backend + native pure-Rust formal verifier + LSP).
 > **Supported targets:** `x86_64` (AMD64), `arm64` (`aarch64`), `x86` (i686), `arm32` (ARMv7), `riscv64`, `wasm32`.
-> **Operating systems (`--target-os` / `#[cfg(target_os = "...")]`):** `linux`, `macos`, `windows`, `freebsd`, `wasi`, `none`.
+> **Operating systems (`--os` / `#[cfg(target_os = "...")]`):** `linux`, `macos`, `windows`, `freebsd`, `wasi`, `none`.
 
 ---
 

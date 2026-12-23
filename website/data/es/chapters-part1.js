@@ -91,13 +91,13 @@ window.DEMANTOID_CHAPTERS_P1_ES = [
             type: "code",
             lang: "bash",
             title: "Compilación en release, validación y añadido al PATH",
-            code: "# 1. Compilar el binario optimizado `dm`\ncargo build --release --bin dm\n\n# 2. (Recomendado) Ejecutar toda la suite del workspace\n#    Incluye unitarios, LSP, 62 módulos std/, 319+ teoremas nativos y E2E\ncargo test --workspace\n\n# 3. Comprobar la versión y subcomandos disponibles\n./target/release/dm --help\n\n# 4. Instalar en ~/.local/bin (o crear enlace simbólico para desarrollo)\nmkdir -p ~/.local/bin\nln -sf \"$(pwd)/target/release/dm\" ~/.local/bin/dm\n\n# 5. Verificar que `dm` responde desde cualquier directorio\nwhich dm && dm --help"
+            code: "# 1. Compilar el binario optimizado `dm` y el runtime en Rust puro\ncargo build --release -p demantoid-cli -p demantoid-rt\n\n# 2. (Recomendado) Ejecutar toda la suite del workspace\n#    Incluye unitarios, LSP, 63 módulos std/, 319+ teoremas nativos y E2E\ncargo test --workspace\n\n# 3. Comprobar la versión y subcomandos disponibles\n./target/release/dm --version\n./target/release/dm --help\n\n# 4. Instalar en ~/.local/bin (o crear enlace simbólico para desarrollo)\nmkdir -p ~/.local/bin\nln -sf \"$(pwd)/target/release/dm\" ~/.local/bin/dm\n\n# 5. Verificar que `dm` responde desde cualquier directorio\nwhich dm && dm --version"
           },
           {
             type: "callout",
             kind: "tip",
             title: "Detección automática de `std/` y `libdemantoid_rt.a`",
-            text: "No necesitas variables de entorno para ejecutar `dm`: el compilador busca automáticamente las carpetas `std/` y `runtime/` ascendiendo desde el directorio de trabajo actual y, si no las encuentra ahí, ascendiendo desde la ruta del propio ejecutable `dm` (resuelto incluso tras un enlace simbólico)."
+            text: "No necesitas variables de entorno para ejecutar `dm`: el compilador busca automáticamente `std/` y el runtime en Rust puro `libdemantoid_rt.a` (`crates/demantoid-rt`) ascendiendo desde el directorio de trabajo actual y, si no los encuentra ahí, ascendiendo desde la ruta del propio ejecutable `dm` (resuelto incluso tras un enlace simbólico)."
           }
         ]
       },

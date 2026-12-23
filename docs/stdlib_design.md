@@ -1,6 +1,9 @@
 # Demantoid Standard Library Master Plan (`std/`)
 
-> **Status:** Phase 1 Master Blueprint — Ready for Phase 2 Implementation  
+> [!NOTE]
+> **Historical Design Blueprint (Archived):** This document captures the early Phase 1 architecture plan when the runtime was implemented in C11 (`runtime/demantoid_rt.c`) and before monomorphized generics and the hierarchical `std/` layout landed. Today, Demantoid ships a **100% pure-Rust runtime (`crates/demantoid-rt`)**, full monomorphized generics, and **63 hierarchical `std/` modules** (45 formally verified, 319+ proved theorems). See [README.md](../README.md) and [docs/spec.md](spec.md) for current ground truth.
+
+> **Status:** Historical Phase 1 Blueprint (Superseded by `crates/demantoid-rt` + hierarchical `std/`)
 > **Scope:** Compiler/Runtime Primitives + Standard Library Modules + Native Pure-Rust Formal Verification + Phase 3 Optimization  
 > **Compiler Reality Baseline:** `demantoid-typeck`, `demantoid-verify` (native pure-Rust exact LIA + GMI + Bitwise + MVS), `demantoid-codegen-llvm` (LLVM 23, `x86_64`/`x86`/`arm64`/`arm32`/`riscv64`/`wasm32`), `runtime/demantoid_rt.c` (C11)
 

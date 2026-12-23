@@ -6,13 +6,14 @@
 
 A natively compiled systems & application programming language combining **Ruby + TypeScript ergonomics**, **deterministic 5-layer Mutable Value Semantics (zero GC, zero `<'a>`)**, **first-class auditable C FFI**, **LLVM 23 code generation**, and a **native pure-Rust formal contract verifier** with zero external solver dependencies.
 
+[![CI](https://github.com/Infinibay/demantoid/actions/workflows/ci.yml/badge.svg)](https://github.com/Infinibay/demantoid/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Backend: LLVM 23](https://img.shields.io/badge/Backend-LLVM%2023-3b82f6.svg)](#proof-guided-llvm-23-compilation)
+[![Backend: LLVM 19–23](https://img.shields.io/badge/Backend-LLVM%2019%E2%80%9323-3b82f6.svg)](#proof-guided-llvm-23-compilation--benchmarks)
 [![Targets](https://img.shields.io/badge/Targets-x86__64%20%7C%20ARM64%20%7C%20x86%20%7C%20ARM32%20%7C%20RISC--V%20%7C%20Wasm32-6366f1.svg)](#the-dm-toolchain)
 [![Verifier](https://img.shields.io/badge/Formal%20Verifier-Pure%20Rust%20%280%20SMT%20deps%29-059669.svg)](#native-formal-verification-dm-verify)
 [![Stdlib](https://img.shields.io/badge/std%2F-63%20Modules%20%C2%B7%20319%2B%20Theorems-0ea5e9.svg)](#hierarchical-standard-library-std)
 
-[Interactive Docs (EN / ES)](website/index.html) · [Language Specification](docs/spec.md) · [Stdlib Architecture](docs/stdlib_design.md) · [VS Code / Antigravity Extension](editors/demantoid-vscode/README.md)
+[Interactive Docs (EN / ES)](https://infinibay.github.io/demantoid/) · [Local Docs Guide](website/README.md) · [Language Specification](docs/spec.md) · [VS Code / Antigravity Extension](editors/demantoid-vscode/README.md)
 
 </div>
 
@@ -80,12 +81,12 @@ import std.os.time
 import std.core.mem
 
 struct ServerConfig
-  host: Str
+  host: String
   port: Int64
   tls:  Bool
 end
 
-def connect(host: Str, port: Int64 = 8080, timeout: Duration = 5.seconds) -> String
+def format_endpoint(host: Str, port: Int64 = 8080, timeout: Duration = 5.seconds) -> String
   "#{host}:#{port} (timeout=#{timeout.as_ms}ms, buf=#{64.kb}B)"
 end
 
@@ -96,7 +97,7 @@ def main
 
   scores = [92, 65, 88, 100, 74]
   top = scores.select { it >= 80 }.map { it + 5 }
-  puts "#{connect(host, port)} | top=#{top.size}"
+  puts "#{format_endpoint(host, port)} | top=#{top.size}"
 
   task_scope do |scope|
     a = scope.spawn { top.sum }
@@ -109,7 +110,7 @@ end
 ### 3. First-Class Auditable C FFI (`extern_spec`, `#[repr(C)]`, `trusted`, `defer`)
 
 ```ruby
-import std.ffi
+import std.os.ffi
 
 #[repr(C)]
 struct Vec2C
@@ -150,9 +151,13 @@ impl Counter
   end
 end
 
-# Deterministic cleanup on scope exit:
-ctr = Counter.open("requests_total", 100, 5)
-defer { ctr.close! }
+def main
+  ctr = Counter.open("requests_total", 100, 5)
+  defer { ctr.close! }
+
+  dist = trusted(reason: "Pure C math call") { libm.c_hypot(3.0, 4.0) }
+  puts "hypot=#{dist}"
+end
 ```
 
 ```bash
@@ -168,21 +173,22 @@ dm audit programs/16_c_ffi_library.dm
 ### Prerequisites
 
 - **Rust toolchain** (1.75+ / Cargo, 2021 edition)
-- **LLVM / Clang** (`clang`, `opt`, `llc` — tested with LLVM 23) for native compilation and cross-compilation
+- **LLVM / Clang 19+** (`clang`, `opt`, `llc`, `llvm-link` on `PATH` — tested on LLVM 19–23) for native compilation and cross-compilation
 - Optional: OpenSSL development libraries (`libssl-dev`) for `std.net.tls` / HTTPS programs, and SQLite3 (`libsqlite3-dev`) for `std.data.sqlite`
 
 ### Build & Run the Full Verification Suite
 
 ```bash
-# Build the Rust runtime and compiler CLI (`dm`)
-cargo build --release --bin dm -p demantoid-rt
+# Build the pure-Rust runtime and compiler CLI (`dm`)
+cargo build --release -p demantoid-cli -p demantoid-rt
 
 # Run the entire workspace test suite (unit tests, LSP, 63 std checks,
 # 319+ native formal theorems, 29 runnable programs, x86_64/ARM64 asm, and 6-target cross-compile)
 cargo test --workspace
 
-# Optional: add `dm` to your PATH
+# Optional: add `dm` to your PATH and check the version
 export PATH="$PWD/target/release:$PATH"
+dm --version
 ```
 
 ### Create, Verify, and Run Your First Project
@@ -212,7 +218,7 @@ dm build --target arm64 -O3 ../programs/06_lowlevel_ringbuf_packet.dm -o /tmp/ri
 | **`dm parse`** | `dm parse <file.dm>...` | Lexes, parses, and prints a structured AST summary. |
 | **`dm check`** | `dm check <file.dm>... [--test]` | Type-checks with MVS, second-class views, traits, exhaustiveness, `#[cfg]`, and `no_alloc`. |
 | **`dm verify`** | `dm verify <file.dm> [--emit-cert dir] [--lock-specs f] [--check-lock f]` | Proves all `verified`/`total` contracts natively in pure Rust (0 SMT deps) with `specs.lock` enforcement. |
-| **`dm build`** | `dm build <file.dm> [-o out] [--target arch] [--verified] [-O0..-O3\|-Os\|-Oz\|-Ofast] [--opt-report]` | Compiles native binaries, `.o`, LLVM IR (`.ll`), bitcode (`.bc`), or assembly (`.s`) across 6 targets (`x86_64`, `x86`, `arm64`, `arm32`, `riscv64`, `wasm32`) and 4 OSes (`linux`, `macos`, `windows`, `wasi`). |
+| **`dm build`** | `dm build <file.dm> [-o out] [--target arch] [--os os] [--verified] [-O0..-O3\|-Os\|-Oz\|-Ofast] [--opt-report]` | Compiles native binaries, `.o`, LLVM IR (`.ll`), bitcode (`.bc`), or assembly (`.s`) across 6 targets (`x86_64`, `x86`, `arm64`, `arm32`, `riscv64`, `wasm32`) and 5 OSes (`linux`, `macos`, `windows`, `freebsd`, `wasi`). |
 | **`dm run`** | `dm run <file.dm> [--verified] [-l lib] [-L dir] [--c-src f.c] [-- <args>...]` | Compiles natively via LLVM 23 and executes immediately. |
 | **`dm bench`** | `dm bench <file.dm> [--levels O0,O2,O3,Ofast] [--runs k]` | Compiles optimization tiers in parallel and benchmarks sequential runtime speedups. |
 | **`dm audit`** | `dm audit <file.dm> [--json]` | Generates a TCB report covering `trusted` blocks, `extern_spec` symbols, linked libraries, and specification SHA-256 hashes. |
@@ -324,8 +330,8 @@ All 29 programs in `programs/` compile and execute natively in CI (`cargo test -
 ├── Cargo.toml                       # Rust workspace (10 crates)
 ├── docs/
 │   ├── spec.md                      # Formal language specification (EBNF, MVS rules, ABI, verification)
-│   ├── stdlib_design.md             # Standard library v1.0 architecture & design blueprint
-│   └── stdlib_expansion_plan.md     # Hierarchical std/ expansion roadmap & verification coverage
+│   ├── stdlib_design.md             # Historical Phase 1 stdlib blueprint (archived design reference)
+│   └── stdlib_expansion_plan.md     # Historical stdlib expansion plan (archived design reference)
 ├── std/                             # Hierarchical standard library (63 modules · 45 verified)
 ├── crates/
 │   ├── demantoid-ast/               # AST, spans, attributes (#[cfg], #[repr], #[multiversion]), diagnostics

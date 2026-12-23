@@ -91,13 +91,13 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             type: "code",
             lang: "bash",
             title: "Release build, verification, and adding to PATH",
-            code: "# 1. Build the optimized `dm` binary\ncargo build --release --bin dm\n\n# 2. (Recommended) Run the full workspace test suite\n#    Covers unit tests, LSP, 62 std/ modules, 319+ native theorems, and E2E\ncargo test --workspace\n\n# 3. Check version and available subcommands\n./target/release/dm --help\n\n# 4. Install into ~/.local/bin (or symlink for development)\nmkdir -p ~/.local/bin\nln -sf \"$(pwd)/target/release/dm\" ~/.local/bin/dm\n\n# 5. Verify `dm` responds from any directory\nwhich dm && dm --help"
+            code: "# 1. Build the optimized `dm` binary and pure-Rust runtime\ncargo build --release -p demantoid-cli -p demantoid-rt\n\n# 2. (Recommended) Run the full workspace test suite\n#    Covers unit tests, LSP, 63 std/ modules, 319+ native theorems, and E2E\ncargo test --workspace\n\n# 3. Check version and available subcommands\n./target/release/dm --version\n./target/release/dm --help\n\n# 4. Install into ~/.local/bin (or symlink for development)\nmkdir -p ~/.local/bin\nln -sf \"$(pwd)/target/release/dm\" ~/.local/bin/dm\n\n# 5. Verify `dm` responds from any directory\nwhich dm && dm --version"
           },
           {
             type: "callout",
             kind: "tip",
             title: "Automatic discovery of `std/` and `libdemantoid_rt.a`",
-            text: "You do not need environment variables to run `dm`: the compiler automatically locates `std/` and `runtime/` by walking up from the current working directory and, if not found there, walking up from the path of the `dm` executable itself (even through symlinks)."
+            text: "You do not need environment variables to run `dm`: the compiler automatically locates `std/` and the pure-Rust runtime `libdemantoid_rt.a` (`crates/demantoid-rt`) by walking up from the current working directory and, if not found there, walking up from the path of the `dm` executable itself (even through symlinks)."
           }
         ]
       },

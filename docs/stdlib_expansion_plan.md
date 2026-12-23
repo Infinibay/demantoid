@@ -1,6 +1,9 @@
 # Demantoid Standard Library Expansion Master Plan (`std/` v0.3 → v1.0)
 
-> **Status:** **COMPLETED and VERIFIED (v0.3 → v1.0)** — Phase 0 compiler/runtime foundations + all 9 domains (8 parallel teams) implemented, formally verified by the native pure-Rust verifier, and tested E2E at `-O2` and `-O3` with 100% backwards compatibility across `programs/01..20`.  
+> [!NOTE]
+> **Historical Engineering Log (Archived):** This expansion plan records the milestone that built out the initial OS, networking, crypto, concurrency, and data modules when the runtime lived in `runtime/demantoid_rt.c`. The runtime has since been migrated to **100% pure Rust (`crates/demantoid-rt`)** and the flat modules were consolidated into the current **63 hierarchical `std/` modules** (45 formally verified, 319+ proved theorems). See [README.md](../README.md) and [docs/spec.md](spec.md) for the current layout.
+
+> **Status:** **COMPLETED (Historical Milestone)** — Phase 0 compiler/runtime foundations + all 9 domains (8 parallel teams) implemented, formally verified by the native pure-Rust verifier, and tested E2E at `-O2` and `-O3`.
 > **Audited baseline (before):** 38 modules in `std/` (**11,316 lines**), **104 `pub verified total def`** formally proved, 4 `no_alloc` modules (`bits`, `endian`, `checksum`, `ringbuf`), `runtime/demantoid_rt.c` (**1,913 lines**), 20 E2E programs (`programs/01..20`).  
 > **Verified final result (after):** **76 modules in `std/`** (**38,675 lines**; **38 new** + **32 upgraded** + 6 existing untouched), **64 formally verified modules** (**281 `verified total def`**, **392 proved theorems**, `verifier=PASS`), **9 `no_alloc` modules** (`bits`, `checksum`, `complex`, `decimal`, `endian`, `mem`, `mmio`, `ringbuf`, `simd` — cross-compiling cleanly to `arm64` and `x86`), `runtime/demantoid_rt.c` (**5,148 lines**, +133 C11/POSIX/OS/net/sync shims), and **28 E2E programs** (`programs/01..28`).
 
