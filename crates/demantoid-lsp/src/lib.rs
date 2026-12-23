@@ -27,6 +27,10 @@ impl LspServer {
         }
     }
 
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown_requested
+    }
+
     /// Run the JSON-RPC 2.0 LSP loop over arbitrary `BufRead` / `Write` streams.
     pub fn run<R: BufRead, W: Write>(&mut self, reader: &mut R, writer: &mut W) -> io::Result<()> {
         while let Some(body) = read_rpc_message(reader)? {
@@ -48,6 +52,18 @@ impl LspServer {
         };
         let id = msg.get("id").cloned();
         let params = msg.get("params");
+
+        if self.shutdown_requested && method != "exit" {
+            if let Some(req_id) = id {
+                write_rpc_error(
+                    writer,
+                    req_id,
+                    -32600,
+                    "server is shutting down; only `exit` is accepted",
+                )?;
+            }
+            return Ok(false);
+        }
 
         match method {
             "initialize" => {
@@ -303,6 +319,8 @@ pub fn run_stdio_server(std_root: Option<PathBuf>) -> io::Result<()> {
 // JSON-RPC 2.0 Content-Length Framing
 // ============================================================================
 
+const MAX_RPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     let mut content_length: Option<usize> = None;
     let mut header_line = String::new();
@@ -322,9 +340,19 @@ pub fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>
         }
         if let Some((name, val)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
-                if let Ok(len) = val.trim().parse::<usize>() {
-                    content_length = Some(len);
+                let len = val.trim().parse::<usize>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid Content-Length header: `{}`", val.trim()),
+                    )
+                })?;
+                if len > MAX_RPC_MESSAGE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Content-Length {len} exceeds maximum {MAX_RPC_MESSAGE_BYTES}"),
+                    ));
                 }
+                content_length = Some(len);
             }
         }
     }
@@ -1006,5 +1034,304 @@ end
             .as_array()
             .unwrap();
         assert!(close_diags.is_empty());
+    }
+
+    #[test]
+    fn test_multibyte_utf8_no_panic_in_hover_def_completion() {
+        use crate::text::{word_at_offset, LineIndex};
+        use demantoid_ast::Span;
+
+        // 3-byte em-dash (`—`) and 4-byte emoji (`😀`) immediately before identifiers/qualifiers
+        let s1 = "# —foo\n# 😀bar\n";
+        let foo_off = s1.find("foo").unwrap();
+        let w1 = word_at_offset(s1, foo_off).expect("word after em-dash");
+        assert_eq!(w1.word, "foo");
+        let bar_off = s1.find("bar").unwrap();
+        let w2 = word_at_offset(s1, bar_off).expect("word after emoji");
+        assert_eq!(w2.word, "bar");
+
+        // Mid-UTF-8 byte offset must never panic in LineIndex::span_to_range / offset_to_position
+        let li = LineIndex::new(s1);
+        let emoji_start = s1.find('😀').unwrap();
+        let r = li.span_to_range(s1, Span::new(emoji_start + 1, emoji_start + 2));
+        assert_eq!(r.start.line, 1);
+
+        // Full LSP session: hover, goto-def, and completion after multi-byte UTF-8 chars (`—`, `😀`)
+        let uri = "file:///tmp/test_utf8.dm";
+        let src = "\
+module Utf8Demo
+
+enum Shape = Circle(Float64) | Empty
+
+def main -> Int64
+  # —Shape::
+  # 😀s.
+  # —foo
+  0
+end
+";
+        let replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(uri, src),
+            // Completion right after `# —Shape::` (line 5, UTF-16 col 12)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 5i64.into()), ("character", 12i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Completion right after `# 😀s.` (line 6, UTF-16 col 8: `# `=2 + `😀`=2 + `s.`=2 -> 6)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 3i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 6i64.into()), ("character", 8i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // General completion right after `# —foo` (line 7, col 8)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 4i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 7i64.into()), ("character", 8i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Hover on `Shape` after `—` (line 5, col 6)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 5i64.into()),
+                ("method", "textDocument/hover".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 5i64.into()), ("character", 6i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ]);
+
+        let cc_items = replies[2].get("result").unwrap().as_array().unwrap();
+        let cc_labels: Vec<&str> = cc_items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
+            .collect();
+        assert!(cc_labels.contains(&"Circle"), "got {cc_labels:?}");
+        assert!(replies[3].get("result").unwrap().as_array().is_some());
+        assert!(replies[4].get("result").unwrap().as_array().is_some());
+        let hover_md = replies[5]
+            .get("result")
+            .unwrap()
+            .get("contents")
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(hover_md.contains("enum Shape"), "{hover_md}");
+    }
+
+    #[test]
+    fn test_nested_std_module_hover_completion_and_qualified_definition() {
+        let uri = "file:///tmp/test_nested_std.dm";
+        let src = "\
+module NestedStdDemo
+import std.text.string
+import std.net.
+
+def main -> Int64
+  x = std.text.string.split(\"a,b\", \",\")
+  y = std.math.abs_i64(-1)
+  0
+end
+";
+        let replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(uri, src),
+            // Hover on `import std.text.string` (line 1, col 18)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "textDocument/hover".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 1i64.into()), ("character", 18i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Completion on `import std.net.` (line 2, col 15)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 3i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 2i64.into()), ("character", 15i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Goto-def on `std.text.string.split` -> must jump to `std/text/string.dm` (line 5, col 24)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 4i64.into()),
+                ("method", "textDocument/definition".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 5i64.into()), ("character", 24i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            // Completion on `std.math.abs` in code (line 6, col 18) -> must suggest `abs_i64`
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 5i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 6i64.into()), ("character", 18i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ]);
+
+        let hover_str = replies[2]
+            .get("result")
+            .unwrap()
+            .get("contents")
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(hover_str.contains("std.text.string"), "got {hover_str}");
+
+        let net_items = replies[3].get("result").unwrap().as_array().unwrap();
+        let net_labels: Vec<&str> = net_items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
+            .collect();
+        assert!(net_labels.contains(&"net.http"), "got {net_labels:?}");
+        assert!(net_labels.contains(&"net.tls"), "got {net_labels:?}");
+
+        let def_uri = replies[4]
+            .get("result")
+            .unwrap()
+            .get("uri")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(
+            def_uri.ends_with("/std/text/string.dm"),
+            "expected std/text/string.dm, got {def_uri}"
+        );
+
+        let math_items = replies[5].get("result").unwrap().as_array().unwrap();
+        let math_labels: Vec<&str> = math_items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
+            .collect();
+        assert!(math_labels.contains(&"abs_i64"), "got {math_labels:?}");
+    }
+
+    #[test]
+    fn test_json_surrogates_float_bounds_rpc_framing_and_post_shutdown() {
+        // Lone high surrogate followed by normal `\u0041` must preserve `'A'`
+        let parsed = parse_json(r#""\uD800\u0041""#).unwrap();
+        assert_eq!(parsed.as_str(), Some("\u{FFFD}A"));
+
+        // Out-of-range float must not saturate in as_i64()
+        assert_eq!(JsonValue::Float(1e30).as_i64(), None);
+        assert_eq!(JsonValue::Float(f64::INFINITY).as_i64(), None);
+        assert_eq!(JsonValue::Float(42.0).as_i64(), Some(42));
+
+        // Malformed and oversized Content-Length must return InvalidData error
+        let mut bad_hdr = Cursor::new(b"Content-Length: nope\r\n\r\n{}".as_slice());
+        assert_eq!(
+            read_rpc_message(&mut bad_hdr).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut huge_hdr = Cursor::new(b"Content-Length: 999999999999\r\n\r\n".as_slice());
+        assert_eq!(
+            read_rpc_message(&mut huge_hdr).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Request after `shutdown` must return -32600 InvalidRequest
+        let replies = run_session(vec![
+            init_msg(1),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "shutdown".into()),
+                ("params", JsonValue::Null),
+            ]),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 3i64.into()),
+                ("method", "textDocument/hover".into()),
+                ("params", JsonValue::obj(vec![])),
+            ]),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("method", "exit".into()),
+                ("params", JsonValue::Null),
+            ]),
+        ]);
+        assert_eq!(replies.len(), 3);
+        let err_code = replies[2]
+            .get("error")
+            .unwrap()
+            .get("code")
+            .unwrap()
+            .as_i64();
+        assert_eq!(err_code, Some(-32600));
     }
 }

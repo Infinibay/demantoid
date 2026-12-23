@@ -105,8 +105,8 @@ pub def rle_decompress(src: Array[UInt8], max_out: Int64) -> Result[Array[UInt8]
     i += 1
     if ctrl < 128
       lit_len = ctrl + 1
-      return Err(IoError.unexpected_eof("truncated RLE literal run")) if i + lit_len > n
-      return Err(IoError.invalid("RLE output exceeds max_out")) if out.size.to_int + lit_len > max_out
+      return Err(IoError.unexpected_eof("truncated RLE literal run")) if lit_len > n - i
+      return Err(IoError.invalid("RLE output exceeds max_out")) if lit_len > max_out - out.size.to_int
       k = 0
       while k < lit_len
         out.push!(src[i + k])
@@ -116,7 +116,7 @@ pub def rle_decompress(src: Array[UInt8], max_out: Int64) -> Result[Array[UInt8]
     else
       run_len = ctrl - 128 + 3
       return Err(IoError.unexpected_eof("truncated RLE repeat byte")) if i >= n
-      return Err(IoError.invalid("RLE output exceeds max_out")) if out.size.to_int + run_len > max_out
+      return Err(IoError.invalid("RLE output exceeds max_out")) if run_len > max_out - out.size.to_int
       b = src[i]
       i += 1
       k = 0
@@ -241,14 +241,14 @@ pub def lz4_decompress(src: Array[UInt8], max_out: Int64) -> Result[Array[UInt8]
         return Err(IoError.unexpected_eof("truncated LZ4 literal length")) if i >= n
         extra = src[i].to_i64
         i += 1
+        return Err(IoError.invalid("LZ4 literal length overflow")) if extra > max_out - lit_len
         lit_len += extra
-        return Err(IoError.invalid("LZ4 literal length overflow")) if lit_len > max_out
         break if extra != 255
       end
     end
 
-    return Err(IoError.unexpected_eof("truncated LZ4 literals")) if i + lit_len > n
-    return Err(IoError.invalid("LZ4 output exceeds max_out")) if out.size.to_int + lit_len > max_out
+    return Err(IoError.unexpected_eof("truncated LZ4 literals")) if lit_len > n - i
+    return Err(IoError.invalid("LZ4 output exceeds max_out")) if lit_len > max_out - out.size.to_int
     k = 0
     while k < lit_len
       out.push!(src[i + k])
@@ -258,7 +258,7 @@ pub def lz4_decompress(src: Array[UInt8], max_out: Int64) -> Result[Array[UInt8]
 
     break if i == n
 
-    return Err(IoError.unexpected_eof("truncated LZ4 match offset")) if i + 2 > n
+    return Err(IoError.unexpected_eof("truncated LZ4 match offset")) if n - i < 2
     offset = src[i].to_i64 + (src[i + 1].to_i64 * 256)
     i += 2
     return Err(IoError.invalid("invalid LZ4 offset 0")) if offset == 0
@@ -271,13 +271,13 @@ pub def lz4_decompress(src: Array[UInt8], max_out: Int64) -> Result[Array[UInt8]
         return Err(IoError.unexpected_eof("truncated LZ4 match length")) if i >= n
         extra = src[i].to_i64
         i += 1
+        return Err(IoError.invalid("LZ4 match length overflow")) if extra > max_out - mlen
         mlen += extra
-        return Err(IoError.invalid("LZ4 match length overflow")) if mlen > max_out
         break if extra != 255
       end
     end
 
-    return Err(IoError.invalid("LZ4 output exceeds max_out")) if out.size.to_int + mlen > max_out
+    return Err(IoError.invalid("LZ4 output exceeds max_out")) if mlen > max_out - out.size.to_int
     m = 0
     while m < mlen
       src_idx = out.size.to_int - offset

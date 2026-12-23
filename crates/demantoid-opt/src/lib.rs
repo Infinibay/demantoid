@@ -1008,4 +1008,264 @@ end
         assert_eq!(analysis.fn_info["builds_map"].purity, Purity::Impure);
         assert!(!analysis.fn_info["non_tail_in_or_block"].tail_recursive);
     }
+
+    #[test]
+    fn regression_const_shadowing_elsif_true_and_unit_dead_branch() {
+        let src = r#"
+module ShadowOptTest
+
+const VAL: Int64 = 999
+
+def if_let_shadows_const(opt: Option[Int64]) -> Int64
+  if VAL = opt
+    VAL
+  else
+    0
+  end
+end
+
+def elsif_true_promotes_to_else(c: Bool) -> Int64
+  if c
+    1
+  elsif true
+    2
+  else
+    3
+  end
+end
+
+def unit_trailing_dead_if -> Unit
+  if false
+    puts("never")
+  end
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+        let (opt, _, stats) = optimize_program(&checked, &cfg);
+
+        // `if Some(VAL) = opt` MUST NOT fold `VAL` inside `then_branch` to `999`!
+        let f_let = find_fn(&opt.program, "if_let_shadows_const").unwrap();
+        let stmts = fn_body_stmts(f_let);
+        match &stmts[0].kind {
+            StmtKind::Expr(Expr {
+                kind: ExprKind::If { then_branch, .. },
+                ..
+            }) => {
+                assert!(
+                    matches!(
+                        &then_branch[0].kind,
+                        StmtKind::Expr(Expr { kind: ExprKind::Ident(n), .. }) if n == "VAL"
+                    ),
+                    "expected shadowed Ident(\"VAL\"), got {:?}",
+                    then_branch[0]
+                );
+            }
+            other => panic!("expected If expr, got {other:?}"),
+        }
+
+        // `if c { 1 } elsif true { 2 } else { 3 }` promotes `elsif true` into `else_branch = Some([2])`!
+        let f_el = find_fn(&opt.program, "elsif_true_promotes_to_else").unwrap();
+        match &fn_body_stmts(f_el)[0].kind {
+            StmtKind::Expr(Expr {
+                kind:
+                    ExprKind::If {
+                        elsifs,
+                        else_branch,
+                        ..
+                    },
+                ..
+            }) => {
+                assert!(elsifs.is_empty(), "elsif true should be promoted to else");
+                assert!(else_branch.is_some(), "else_branch must be preserved");
+            }
+            other => panic!("expected If expr, got {other:?}"),
+        }
+
+        // Trailing `if false` in `-> Unit` function is removed because `Unit` resolves to `Ty::Unit`.
+        let f_u = find_fn(&opt.program, "unit_trailing_dead_if").unwrap();
+        assert!(fn_body_stmts(f_u).is_empty());
+        assert!(stats.dead_branches_removed >= 2);
+    }
+
+    #[test]
+    fn regression_purity_user_overrides_contracts_noalias_and_parallel_guards() {
+        let src = r#"
+module SoundnessAudit
+
+struct Logger
+  count: Int64
+end
+
+impl Logger
+  def len -> Int64
+    puts("side effect in len")
+    @count
+  end
+end
+
+def log(x: Int64) -> Int64
+  puts("logging")
+  x
+end
+
+def calls_user_log(x: Int64) -> Int64
+  log(x)
+end
+
+def calls_logger_len(l: Logger) -> Int64
+  l.len
+end
+
+def with_rt_contract(x: Int64) -> Int64
+  requires x > 0
+  x * 2
+end
+
+def calls_contracted(x: Int64) -> Int64
+  with_rt_contract(x)
+end
+
+def unwraps_opt(o: Option[Int64]) -> Int64
+  o.unwrap
+end
+
+def div_fn(a: Int64, b: Int64) -> Int64
+  a / b
+end
+
+def inner_bump(mut a: Int64, mut b: Int64) -> Unit
+  a += 1
+  b += 2
+end
+
+def outer_bump(mut x: Int64, mut y: Int64) -> Unit
+  inner_bump(mut x, mut y)
+end
+
+def named_bump(mut p: Int64, mut q: Int64) -> Unit
+  p += 1
+  q += 1
+end
+
+def alias_caller -> Unit
+  a = 10
+  b = 20
+  outer_bump(mut a, mut b)
+  named_bump(q: mut a, p: mut b)
+end
+
+def outer_mut_in_nested_while(cond: Bool, n: Int64) -> Int64
+  escaped = 0
+  acc = 0
+  if cond
+    i = 0
+    while i < n
+      escaped = i * 2
+      acc += escaped
+      i += 1
+    end
+  end
+  acc + escaped
+end
+
+def impure_in_if_rhs(n: Int64) -> Int64
+  outer = 0
+  acc = 0
+  i = 0
+  while i < n
+    acc += if i > 5
+      outer = i
+      1
+    else
+      0
+    end
+    i += 1
+  end
+  acc + outer
+end
+
+def pure_if_rhs_parallel(n: Int64) -> Int64
+  acc = 0
+  i = 0
+  while i < n
+    t = i * 2
+    acc += if t > 10
+      t
+    else
+      1
+    end
+    i += 1
+  end
+  acc
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let (_, analysis, _) = optimize_program(&checked, &cfg);
+
+        // User-defined `log` and `Logger::len` must NOT be falsely shadowed by pure/readonly builtins!
+        assert_eq!(analysis.fn_info["log"].purity, Purity::Impure);
+        assert_eq!(analysis.fn_info["calls_user_log"].purity, Purity::Impure);
+        assert_eq!(analysis.fn_info["calls_logger_len"].purity, Purity::Impure);
+
+        // Runtime-contracted function & its caller must be Impure (contracts print & abort).
+        assert_eq!(analysis.fn_info["with_rt_contract"].purity, Purity::Impure);
+        assert_eq!(analysis.fn_info["calls_contracted"].purity, Purity::Impure);
+
+        // `.unwrap` traps and is Impure / not will_return; integer division is not will_return.
+        assert_eq!(analysis.fn_info["unwraps_opt"].purity, Purity::Impure);
+        assert!(!analysis.fn_info["unwraps_opt"].will_return);
+        assert!(!analysis.fn_info["div_fn"].will_return);
+
+        // Disjoint calls preserve `noalias` (including named args), while aliased calls
+        // (tested directly on AST below as defense-in-depth) strip `noalias` interprocedurally.
+        assert_eq!(analysis.fn_info["outer_bump"].noalias_mut_params.len(), 2);
+        assert_eq!(analysis.fn_info["inner_bump"].noalias_mut_params.len(), 2);
+        assert_eq!(analysis.fn_info["named_bump"].noalias_mut_params.len(), 2);
+
+        // Defense-in-depth: construct an AST where `alias_caller` aliases `mut v` across
+        // both positional forwarding (`outer_bump` -> `inner_bump`) and swapped named args (`named_bump`).
+        let mut aliased = checked.clone();
+        let aliased_prog = demantoid_parser::parse_str(
+            r#"
+module AliasTest
+def inner_bump(mut a: Int64, mut b: Int64) -> Unit
+  a += 1
+  b += 2
+end
+def outer_bump(mut x: Int64, mut y: Int64) -> Unit
+  inner_bump(mut x, mut y)
+end
+def named_bump(mut p: Int64, mut q: Int64) -> Unit
+  p += 1
+  q += 1
+end
+def alias_caller -> Unit
+  v = 10
+  outer_bump(mut v, mut v)
+  named_bump(q: mut v, p: mut v)
+end
+"#,
+        )
+        .expect("parse aliased");
+        aliased.program = aliased_prog;
+        let (_, aliased_analysis, _) = optimize_program(&aliased, &cfg);
+        assert!(aliased_analysis.fn_info["outer_bump"].noalias_mut_params.is_empty());
+        assert!(aliased_analysis.fn_info["inner_bump"].noalias_mut_params.is_empty());
+        assert!(aliased_analysis.fn_info["named_bump"].noalias_mut_params.is_empty());
+
+        // Loops that mutate outer variables (`escaped` or `outer` inside `if`) must NOT be parallelized,
+        // while `pure_if_rhs_parallel` IS safely parallelized with `t` substituted inside `If`!
+        assert_eq!(analysis.parallel_loops.len(), 1);
+        let par = analysis.parallel_loops.values().next().unwrap();
+        assert_eq!(par.reduction_var, "acc");
+        assert!(matches!(par.rhs_expr.kind, ExprKind::If { .. }));
+        // Verify `t` was substituted inside the `If` expr (no dangling `t` ident)!
+        let debug_str = format!("{:?}", par.rhs_expr);
+        assert!(
+            !debug_str.contains("Ident(\"t\")"),
+            "loop-local `t` must be substituted inside If rhs_expr: {debug_str}"
+        );
+    }
 }

@@ -58,6 +58,23 @@ impl Ty {
             Ty::Option(inner) => inner.is_view(),
             Ty::Result(ok, err) => ok.is_view() || err.is_view(),
             Ty::Tuple(elems) => elems.iter().any(|t| t.is_view()),
+            Ty::Refined { base, .. } => base.is_view(),
+            _ => false,
+        }
+    }
+
+    pub fn contains_view(&self) -> bool {
+        match self {
+            Ty::Str | Ty::Bytes => true,
+            Ty::Struct { is_view, .. } => *is_view,
+            Ty::Array(inner)
+            | Ty::FixedArray(inner, _)
+            | Ty::Pool(inner)
+            | Ty::Option(inner) => inner.contains_view(),
+            Ty::Map(k, v) => k.contains_view() || v.contains_view(),
+            Ty::Result(ok, err) => ok.contains_view() || err.contains_view(),
+            Ty::Tuple(elems) => elems.iter().any(|t| t.contains_view()),
+            Ty::Refined { base, .. } => base.contains_view(),
             _ => false,
         }
     }
@@ -280,6 +297,7 @@ pub fn load_and_check(
     let mut imported_programs = Vec::new();
     let mut import_aliases = HashMap::new();
     let mut visited = HashSet::new();
+    let mut canon_to_module = HashMap::new();
     let base_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
 
     collect_imports(
@@ -287,6 +305,7 @@ pub fn load_and_check(
         base_dir,
         std_root,
         &mut visited,
+        &mut canon_to_module,
         &mut imported_programs,
         &mut import_aliases,
     )?;
@@ -299,6 +318,7 @@ fn collect_imports(
     base_dir: &Path,
     std_root: Option<&Path>,
     visited: &mut HashSet<PathBuf>,
+    canon_to_module: &mut HashMap<PathBuf, String>,
     out: &mut Vec<Program>,
     aliases: &mut HashMap<String, String>,
 ) -> Result<(), Vec<Diagnostic>> {
@@ -325,20 +345,21 @@ fn collect_imports(
                     .module
                     .clone()
                     .unwrap_or_else(|| default_alias.clone());
+                canon_to_module.insert(canon, mod_name.clone());
                 aliases.insert(eff_alias, mod_name.clone());
                 aliases.entry(default_alias).or_insert(mod_name);
                 let sub_dir = file_path.parent().unwrap_or(base_dir);
-                collect_imports(&parsed, sub_dir, std_root, visited, out, aliases)?;
+                collect_imports(
+                    &parsed,
+                    sub_dir,
+                    std_root,
+                    visited,
+                    canon_to_module,
+                    out,
+                    aliases,
+                )?;
                 out.push(parsed);
-            } else if let Some(existing) = out.iter().find(|p| {
-                p.module
-                    .as_deref()
-                    .is_some_and(|m| aliases.get(&default_alias).map(|s| s.as_str()) == Some(m))
-            }) {
-                let mod_name = existing
-                    .module
-                    .clone()
-                    .unwrap_or_else(|| default_alias.clone());
+            } else if let Some(mod_name) = canon_to_module.get(&canon).cloned() {
                 aliases.insert(eff_alias, mod_name);
             } else if let Some(mod_name) = aliases.get(&default_alias).cloned() {
                 aliases.insert(eff_alias, mod_name);
@@ -408,6 +429,10 @@ struct Checker {
     trait_impl_args: HashMap<(String, String), Vec<Ty>>,
     methods: HashMap<(String, String), FnSig>,
     functions: HashMap<String, FnSig>,
+    consts: HashMap<String, Ty>,
+    fn_generics: HashMap<String, Vec<GenericParam>>,
+    module_fn_generics: HashMap<(String, String), Vec<GenericParam>>,
+    method_generics: HashMap<(String, String), Vec<GenericParam>>,
     type_aliases: HashMap<String, Ty>,
     active_type_params: HashSet<String>,
     no_alloc: bool,
@@ -437,6 +462,10 @@ impl Checker {
             trait_impl_args: HashMap::new(),
             methods: HashMap::new(),
             functions: HashMap::new(),
+            consts: HashMap::new(),
+            fn_generics: HashMap::new(),
+            module_fn_generics: HashMap::new(),
+            method_generics: HashMap::new(),
             type_aliases: HashMap::new(),
             active_type_params: HashSet::new(),
             no_alloc,
@@ -596,6 +625,12 @@ impl Checker {
                     }
                     self.active_type_params = prev_tp;
                 }
+                ItemKind::Const(c) => {
+                    if !is_imported || c.is_pub {
+                        let ty = self.resolve_type(&c.ty);
+                        self.consts.insert(c.name.clone(), ty);
+                    }
+                }
                 ItemKind::Fn(f) => {
                     let prev_tp = self.push_generic_params(&f.generics);
                     let sig = self.fn_to_sig(f);
@@ -604,10 +639,17 @@ impl Checker {
                         if !is_imported || f.modifiers.is_pub {
                             self.module_pub_fns
                                 .insert((m.to_string(), f.name.clone()), sig.clone());
+                            if !f.generics.is_empty() {
+                                self.module_fn_generics
+                                    .insert((m.to_string(), f.name.clone()), f.generics.clone());
+                            }
                         }
                     }
                     if !is_imported || f.modifiers.is_pub {
                         self.functions.insert(f.name.clone(), sig);
+                        if !f.generics.is_empty() {
+                            self.fn_generics.insert(f.name.clone(), f.generics.clone());
+                        }
                     }
                 }
                 ItemKind::Impl(im) => {
@@ -651,6 +693,10 @@ impl Checker {
                         sig.ret = sig.ret.subst(&self_subst);
                         self.methods
                             .insert((target_name.clone(), m.name.clone()), sig);
+                        if !m.generics.is_empty() {
+                            self.method_generics
+                                .insert((target_name.clone(), m.name.clone()), m.generics.clone());
+                        }
                     }
 
                     // Inherit non-overridden default methods from implemented trait
@@ -830,7 +876,7 @@ impl Checker {
                             TypeArg::ConstExpr(Expr {
                                 kind: ExprKind::IntLit(s),
                                 ..
-                            }) => s.replace('_', "").parse::<usize>().ok(),
+                            }) => Self::parse_usize_lit(s),
                             _ => None,
                         });
                         Ty::FixedArray(Box::new(inner), len)
@@ -946,6 +992,7 @@ impl Checker {
             match &item.kind {
                 ItemKind::Module(m) => self.check_struct_view_rules(&m.items),
                 ItemKind::Struct(st) if !st.is_view => {
+                    let prev_tp = self.push_generic_params(&st.generics);
                     for f in &st.fields {
                         let fty = self.resolve_type(&f.ty);
                         if fty.is_view() {
@@ -956,19 +1003,17 @@ impl Checker {
                                 ),
                                 f.span,
                             ));
-                        }
-                        if let Ty::Array(elem) = &fty {
-                            if elem.is_view() {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "persistent struct `{}` field `{}` cannot hold an Array of second-class views",
-                                        st.name, f.name
-                                    ),
-                                    f.span,
-                                ));
-                            }
+                        } else if fty.contains_view() {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "persistent struct `{}` field `{}` cannot hold a container of second-class views",
+                                    st.name, f.name
+                                ),
+                                f.span,
+                            ));
                         }
                     }
+                    self.active_type_params = prev_tp;
                 }
                 _ => {}
             }
@@ -1096,7 +1141,37 @@ impl Checker {
     fn check_items_bodies(&mut self, items: &[Item], self_struct: Option<&str>) {
         for item in items {
             match &item.kind {
-                ItemKind::Module(m) => self.check_items_bodies(&m.items, None),
+                ItemKind::Module(m) => {
+                    let prev_no_alloc = self.no_alloc;
+                    if m.directives
+                        .iter()
+                        .any(|d| matches!(d, Directive::NoAlloc(_)))
+                    {
+                        self.no_alloc = true;
+                    }
+                    self.check_items_bodies(&m.items, None);
+                    self.no_alloc = prev_no_alloc;
+                }
+                ItemKind::Const(c) => {
+                    let declared = self.resolve_type(&c.ty);
+                    let mut env = HashMap::new();
+                    let ctx = FnCtx {
+                        self_struct: None,
+                        ret_ty: declared.clone(),
+                        uses_clause: None,
+                        in_loop: false,
+                    };
+                    let (vty, _) = self.check_expr(&c.value, &mut env, &ctx);
+                    if !vty.can_coerce_to(&declared) {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "type mismatch in const `{}`: expected `{declared:?}`, found `{vty:?}`",
+                                c.name
+                            ),
+                            c.value.span,
+                        ));
+                    }
+                }
                 ItemKind::Fn(f) => self.check_fn_body(f, self_struct),
                 ItemKind::Trait(tr) => {
                     let prev_tp = self.push_generic_params(&tr.generics);
@@ -1138,6 +1213,19 @@ impl Checker {
             if let Param::Uses { items, .. } = p {
                 let mut map = HashMap::new();
                 for u in items {
+                    if let Some(sname) = self_struct {
+                        if let Some(st) = self.structs.get(sname) {
+                            if !st.field_map.contains_key(&u.field) {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "unknown field `@{}` in `uses(...)` clause on struct `{sname}`",
+                                        u.field
+                                    ),
+                                    u.span,
+                                ));
+                            }
+                        }
+                    }
                     map.insert(u.field.clone(), u.is_mut);
                 }
                 uses_clause = Some(map);
@@ -1244,6 +1332,25 @@ impl Checker {
                 span,
             ));
         }
+        if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) && !ty.can_coerce_to(&ctx.ret_ty) {
+            self.errors.push(Diagnostic::new(
+                format!(
+                    "return type mismatch: expected `{:?}`, found `{ty:?}`",
+                    ctx.ret_ty
+                ),
+                span,
+            ));
+        }
+    }
+
+    fn merge_origin(a: Origin, b: Origin) -> Origin {
+        if a == Origin::LocalOwned || b == Origin::LocalOwned {
+            Origin::LocalOwned
+        } else if a == Origin::Param || b == Origin::Param {
+            Origin::Param
+        } else {
+            Origin::StaticLit
+        }
     }
 
     fn check_stmt(&mut self, stmt: &Stmt, env: &mut HashMap<String, VarInfo>, ctx: &FnCtx, is_tail: bool) {
@@ -1273,13 +1380,17 @@ impl Checker {
                                     && !Self::stmts_always_diverge(then_branch)
                                 {
                                     for name in Self::extract_narrowings_when_true(cond_e) {
-                                        Self::narrow_var_to_inner(env, &name);
+                                        if !Self::stmts_assign_var(then_branch, &name) {
+                                            Self::narrow_var_to_inner(env, &name);
+                                        }
                                     }
                                 } else if Self::stmts_always_diverge(then_branch)
                                     && !Self::stmts_always_diverge(eb)
                                 {
                                     for name in Self::extract_narrowings_when_false(cond_e) {
-                                        Self::narrow_var_to_inner(env, &name);
+                                        if !Self::stmts_assign_var(eb, &name) {
+                                            Self::narrow_var_to_inner(env, &name);
+                                        }
                                     }
                                 }
                             }
@@ -1477,9 +1588,47 @@ impl Checker {
                             }
                             (ExprKind::FieldRef(field), _) => {
                                 self.check_field_access_uses(field, true, lhs.span, ctx);
+                                if let Some(fty) = ctx
+                                    .self_struct
+                                    .as_ref()
+                                    .and_then(|s| self.structs.get(s))
+                                    .and_then(|st| st.field_map.get(field))
+                                    .cloned()
+                                {
+                                    if !val_ty.can_coerce_to(&fty) {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "type mismatch in assignment to `@{field}`: expected `{fty:?}`, found `{val_ty:?}`"
+                                            ),
+                                            value.span,
+                                        ));
+                                    }
+                                }
                             }
                             _ => {
-                                self.check_expr(lhs, env, ctx);
+                                if let Some(root_field) = Self::extract_root_field_ref(lhs) {
+                                    self.check_field_access_uses(root_field, true, lhs.span, ctx);
+                                }
+                                let (lhs_ty, _) = self.check_expr(lhs, env, ctx);
+                                if *op == AssignOp::Assign {
+                                    if !matches!(lhs_ty, Ty::Unknown) && !val_ty.can_coerce_to(&lhs_ty) {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "type mismatch in assignment: expected `{lhs_ty:?}`, found `{val_ty:?}`"
+                                            ),
+                                            value.span,
+                                        ));
+                                    }
+                                } else if !matches!(lhs_ty, Ty::Unknown)
+                                    && !val_ty.can_coerce_to(&lhs_ty)
+                                {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "type mismatch in compound assignment: left side has `{lhs_ty:?}`, right side has `{val_ty:?}`"
+                                        ),
+                                        value.span,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1517,6 +1666,9 @@ impl Checker {
                                     self.check_field_access_uses(field, true, t.span, ctx);
                                 }
                                 _ => {
+                                    if let Some(root_field) = Self::extract_root_field_ref(t) {
+                                        self.check_field_access_uses(root_field, true, t.span, ctx);
+                                    }
                                     self.check_expr(t, env, ctx);
                                 }
                             }
@@ -1601,6 +1753,11 @@ impl Checker {
                         }
                         let (ty, origin) = self.check_expr(v, &mut taken_env, ctx);
                         self.check_return_safety(&ty, origin, v.span, ctx);
+                    } else if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) {
+                        self.errors.push(Diagnostic::new(
+                            format!("missing return value: expected `{:?}`", ctx.ret_ty),
+                            stmt.span,
+                        ));
                     }
                     // After a guarded return, execution only continues when guard was NOT taken!
                     let fallthrough_narrow = if is_unless {
@@ -1614,6 +1771,11 @@ impl Checker {
                 } else if let Some(v) = value {
                     let (ty, origin) = self.check_expr(v, env, ctx);
                     self.check_return_safety(&ty, origin, v.span, ctx);
+                } else if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) {
+                    self.errors.push(Diagnostic::new(
+                        format!("missing return value: expected `{:?}`", ctx.ret_ty),
+                        stmt.span,
+                    ));
                 }
             }
             StmtKind::Break { guard } | StmtKind::Next { guard } => {
@@ -1657,7 +1819,9 @@ impl Checker {
                 for s in body {
                     self.check_stmt(s, &mut inner, &loop_ctx, false);
                 }
+                self.check_loop_moved_outer_vars(env, &inner, body);
                 Self::propagate_unnarrowings(env, &inner);
+                Self::propagate_moves(env, &inner);
             }
             StmtKind::For {
                 pattern,
@@ -1683,7 +1847,9 @@ impl Checker {
                 for s in body {
                     self.check_stmt(s, &mut inner, &loop_ctx, false);
                 }
+                self.check_loop_moved_outer_vars(env, &inner, body);
                 Self::propagate_unnarrowings(env, &inner);
+                Self::propagate_moves(env, &inner);
             }
             StmtKind::Defer(body) | StmtKind::Proof(body) => {
                 let mut inner = env.clone();
@@ -1751,6 +1917,119 @@ impl Checker {
                 }
             }
         }
+    }
+
+    fn propagate_moves(
+        outer: &mut HashMap<String, VarInfo>,
+        inner: &HashMap<String, VarInfo>,
+    ) {
+        for (name, outer_info) in outer.iter_mut() {
+            if !outer_info.moved {
+                if let Some(inner_info) = inner.get(name) {
+                    if inner_info.moved {
+                        outer_info.moved = true;
+                        outer_info.moved_span = inner_info.moved_span;
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_loop_moved_outer_vars(
+        &mut self,
+        outer: &HashMap<String, VarInfo>,
+        inner: &HashMap<String, VarInfo>,
+        body: &[Stmt],
+    ) {
+        if Self::stmts_always_diverge(body) {
+            return;
+        }
+        for (name, outer_info) in outer {
+            if !outer_info.moved && !outer_info.ty.is_copy() {
+                if let Some(inner_info) = inner.get(name) {
+                    if inner_info.moved {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "use of moved value `{name}` in loop: `{name}` is moved inside loop body without being reassigned before the next iteration"
+                            ),
+                            inner_info.moved_span.unwrap_or_default(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn stmts_assign_var(stmts: &[Stmt], target_name: &str) -> bool {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::TypedLet { name, .. } if name == target_name => return true,
+                StmtKind::Assign { target, .. } => match target {
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::Ident(name),
+                        ..
+                    }) if name == target_name => return true,
+                    AssignTarget::Tuple(names) if names.iter().any(|n| n == target_name) => {
+                        return true;
+                    }
+                    AssignTarget::Multi(exprs)
+                        if exprs.iter().any(|e| {
+                            matches!(&e.kind, ExprKind::Ident(n) if n == target_name)
+                        }) =>
+                    {
+                        return true;
+                    }
+                    AssignTarget::StructFields(fs)
+                        if fs.iter().any(|(_, b)| b == target_name) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                },
+                StmtKind::Expr(Expr {
+                    kind:
+                        ExprKind::If {
+                            then_branch,
+                            elsifs,
+                            else_branch,
+                            ..
+                        },
+                    ..
+                }) => {
+                    if Self::stmts_assign_var(then_branch, target_name)
+                        || elsifs
+                            .iter()
+                            .any(|(_, b)| Self::stmts_assign_var(b, target_name))
+                        || else_branch
+                            .as_ref()
+                            .is_some_and(|b| Self::stmts_assign_var(b, target_name))
+                    {
+                        return true;
+                    }
+                }
+                StmtKind::Expr(Expr {
+                    kind: ExprKind::Match { arms, .. },
+                    ..
+                }) => {
+                    if arms
+                        .iter()
+                        .any(|a| Self::stmts_assign_var(&a.body, target_name))
+                    {
+                        return true;
+                    }
+                }
+                StmtKind::While { body, .. }
+                | StmtKind::For { body, .. }
+                | StmtKind::Defer(body)
+                | StmtKind::Proof(body) => {
+                    if Self::stmts_assign_var(body, target_name) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn infer_for_elem_ty(&self, iter: &Expr, iter_ty: &Ty) -> Ty {
@@ -2002,8 +2281,8 @@ impl Checker {
         ctx: &FnCtx,
     ) -> (Ty, Origin) {
         match &expr.kind {
-            ExprKind::IntLit(_) => (Ty::Int64, Origin::StaticLit),
-            ExprKind::FloatLit(_) => (Ty::Float64, Origin::StaticLit),
+            ExprKind::IntLit(raw) => (Self::parse_int_lit_ty(raw), Origin::StaticLit),
+            ExprKind::FloatLit(raw) => (Self::parse_float_lit_ty(raw), Origin::StaticLit),
             ExprKind::CharLit(_) => (Ty::Char, Origin::StaticLit),
             ExprKind::BoolLit(_) => (Ty::Bool, Origin::StaticLit),
             ExprKind::Nil => (Ty::Option(Box::new(Ty::Unknown)), Origin::StaticLit),
@@ -2034,6 +2313,8 @@ impl Checker {
                         ));
                     }
                     (info.ty, info.origin)
+                } else if let Some(cty) = self.consts.get(name) {
+                    (cty.clone(), Origin::StaticLit)
                 } else if let Some(st) = self.structs.get(name) {
                     (
                         Ty::Struct {
@@ -2088,7 +2369,7 @@ impl Checker {
                     } else {
                         self.check_expr(e, env, ctx).0
                     };
-                    if t.is_view() {
+                    if t.contains_view() {
                         self.errors.push(Diagnostic::new(
                             "cannot store second-class view inside dynamic `Array` (MVS rule: views never escape into heap containers)",
                             e.span,
@@ -2144,7 +2425,12 @@ impl Checker {
                         }
                         (ty, Origin::LocalOwned)
                     }
-                    UnaryOp::Mut => self.check_expr(inner, env, ctx),
+                    UnaryOp::Mut => {
+                        if let Some(root_field) = Self::extract_root_field_ref(inner) {
+                            self.check_field_access_uses(root_field, true, expr.span, ctx);
+                        }
+                        self.check_expr(inner, env, ctx)
+                    }
                     UnaryOp::Not => {
                         self.check_expr(inner, env, ctx);
                         (Ty::Bool, Origin::StaticLit)
@@ -2176,7 +2462,9 @@ impl Checker {
                             for name in narrows {
                                 Self::narrow_var_to_inner(&mut r_env, &name);
                             }
-                            self.check_expr(right, &mut r_env, ctx)
+                            let res = self.check_expr(right, &mut r_env, ctx);
+                            Self::propagate_moves(env, &r_env);
+                            res
                         }
                     }
                     BinOp::Or => {
@@ -2188,7 +2476,9 @@ impl Checker {
                             for name in narrows {
                                 Self::narrow_var_to_inner(&mut r_env, &name);
                             }
-                            self.check_expr(right, &mut r_env, ctx)
+                            let res = self.check_expr(right, &mut r_env, ctx);
+                            Self::propagate_moves(env, &r_env);
+                            res
                         }
                     }
                     _ => self.check_expr(right, env, ctx),
@@ -2230,7 +2520,22 @@ impl Checker {
                     | BinOp::Or
                     | BinOp::Implies => Ty::Bool,
                     BinOp::Coalesce => match lt {
-                        Ty::Option(inner) => *inner,
+                        Ty::Option(inner) => {
+                            if matches!(inner.as_ref(), Ty::Unknown) {
+                                rt
+                            } else {
+                                let opt_lt = Ty::Option(inner.clone());
+                                if !rt.can_coerce_to(&inner) && !rt.can_coerce_to(&opt_lt) {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "type mismatch in `??` fallback: expected `{inner:?}`, found `{rt:?}`"
+                                        ),
+                                        right.span,
+                                    ));
+                                }
+                                *inner
+                            }
+                        }
                         other => other,
                     },
                     _ => lt,
@@ -2246,8 +2551,20 @@ impl Checker {
                 }
                 (Ty::Unknown, Origin::StaticLit)
             }
-            ExprKind::Path { base, .. } => {
+            ExprKind::Path { base, member } => {
                 let (bty, _) = self.check_expr(base, env, ctx);
+                if let Ty::Enum(ename) = &bty {
+                    if let Some(variants) = self.enums.get(ename) {
+                        if !variants.iter().any(|v| v == member)
+                            && !self.methods.contains_key(&(ename.clone(), member.clone()))
+                        {
+                            self.errors.push(Diagnostic::new(
+                                format!("unknown variant `{member}` for enum `{ename}`"),
+                                expr.span,
+                            ));
+                        }
+                    }
+                }
                 (bty, Origin::StaticLit)
             }
             ExprKind::FieldAccess {
@@ -2261,14 +2578,26 @@ impl Checker {
             }
             ExprKind::Call {
                 callee,
+                type_args,
                 args,
                 block,
-                ..
             } => {
-                // MVS Rule 3: Exclusive mutability — check no two `mut` args alias the same root var,
-                // and no var is passed both `mut` and borrowed in the same call!
+                // MVS Rule 3: Exclusive mutability — check no two `mut` args alias the same root
+                // (variable or `@field`), no root is both `mut` and borrowed/taken in the same call,
+                // and no method receiver aliases a `mut`/`take` argument.
                 let mut mut_roots: HashMap<String, Span> = HashMap::new();
                 let mut borrow_roots: HashMap<String, Span> = HashMap::new();
+                let mut take_roots: HashMap<String, Span> = HashMap::new();
+
+                if let ExprKind::FieldAccess { base, .. } = &callee.kind {
+                    if let Some(root) = Self::extract_root_key(base) {
+                        let is_value_receiver =
+                            root.starts_with('@') || env.contains_key(&root);
+                        if is_value_receiver {
+                            borrow_roots.insert(root, base.span);
+                        }
+                    }
+                }
 
                 for arg in args {
                     match &arg.value.kind {
@@ -2276,50 +2605,106 @@ impl Checker {
                             op: UnaryOp::Mut,
                             expr: inner,
                         } => {
-                            if let Some(root) = Self::extract_root_ident(inner) {
-                                if mut_roots.contains_key(root) {
+                            if let Some(root) = Self::extract_root_key(inner) {
+                                if mut_roots.contains_key(&root) {
                                     self.errors.push(Diagnostic::new(
                                         format!(
                                             "cannot pass `mut {root}` more than once in the same call (mutable aliasing violates MVS exclusive mutability)"
                                         ),
                                         arg.span,
                                     ));
-                                } else if borrow_roots.contains_key(root) {
+                                } else if borrow_roots.contains_key(&root) {
                                     self.errors.push(Diagnostic::new(
                                         format!(
                                             "cannot pass `mut {root}` while `{root}` is also borrowed in the same call (MVS rule)"
                                         ),
                                         arg.span,
                                     ));
+                                } else if take_roots.contains_key(&root) {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "cannot pass `mut {root}` while `{root}` is also moved via `take` in the same call (MVS rule)"
+                                        ),
+                                        arg.span,
+                                    ));
                                 }
-                                mut_roots.insert(root.to_string(), arg.span);
+                                mut_roots.insert(root, arg.span);
                             }
                         }
                         ExprKind::Unary {
-                            op: UnaryOp::Take, ..
-                        } => {}
+                            op: UnaryOp::Take,
+                            expr: inner,
+                        } => {
+                            if let Some(root) = Self::extract_root_key(inner) {
+                                let is_copy = !root.starts_with('@')
+                                    && env.get(&root).is_some_and(|v| v.ty.is_copy());
+                                if !is_copy {
+                                    if mut_roots.contains_key(&root) {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "cannot move `take {root}` while `{root}` is also passed as `mut` in the same call (MVS rule)"
+                                            ),
+                                            arg.span,
+                                        ));
+                                    } else if borrow_roots.contains_key(&root) {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "cannot move `take {root}` while `{root}` is also borrowed in the same call (MVS rule)"
+                                            ),
+                                            arg.span,
+                                        ));
+                                    }
+                                    take_roots.insert(root, arg.span);
+                                }
+                            }
+                        }
                         _ => {
-                            if let Some(root) = Self::extract_root_ident(&arg.value) {
-                                if mut_roots.contains_key(root) {
+                            if let Some(root) = Self::extract_root_key(&arg.value) {
+                                if mut_roots.contains_key(&root) {
                                     self.errors.push(Diagnostic::new(
                                         format!(
                                             "cannot borrow `{root}` while it is also passed as `mut {root}` in the same call (MVS rule)"
                                         ),
                                         arg.span,
                                     ));
+                                } else if take_roots.contains_key(&root) {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "cannot borrow `{root}` while it is also moved via `take {root}` in the same call (MVS rule)"
+                                        ),
+                                        arg.span,
+                                    ));
                                 }
-                                borrow_roots.insert(root.to_string(), arg.span);
+                                borrow_roots.insert(root, arg.span);
                             }
                         }
                     }
                 }
 
+                let mut call_generics: Option<Vec<GenericParam>> = None;
                 let (callee_ty, callee_origin, mut call_sig) = match &callee.kind {
                     ExprKind::FieldAccess {
                         base,
                         field,
                         safe_nav,
-                    } => self.check_field_access(base, field, *safe_nav, callee.span, env, ctx),
+                    } => {
+                        if let ExprKind::Ident(bname) = &base.kind {
+                            if !env.contains_key(bname) {
+                                if let Some(mname) = self.import_aliases.get(bname) {
+                                    call_generics = self
+                                        .module_fn_generics
+                                        .get(&(mname.clone(), field.clone()))
+                                        .cloned();
+                                } else {
+                                    call_generics = self
+                                        .method_generics
+                                        .get(&(bname.clone(), field.clone()))
+                                        .cloned();
+                                }
+                            }
+                        }
+                        self.check_field_access(base, field, *safe_nav, callee.span, env, ctx)
+                    }
                     _ => {
                         let (t, o) = self.check_expr(callee, env, ctx);
                         (t, o, None)
@@ -2336,15 +2721,46 @@ impl Checker {
                             call_sig = match (method_sig, fn_sig) {
                                 (Some(ms), Some(fs)) => {
                                     if args.len() > ms.params.len() && args.len() <= fs.params.len() {
+                                        call_generics = self.fn_generics.get(name).cloned();
                                         Some(fs)
                                     } else {
+                                        if let Some(s) = &ctx.self_struct {
+                                            call_generics = self
+                                                .method_generics
+                                                .get(&(s.clone(), name.clone()))
+                                                .cloned();
+                                        }
                                         Some(ms)
                                     }
                                 }
-                                (Some(ms), None) => Some(ms),
-                                (None, Some(fs)) => Some(fs),
+                                (Some(ms), None) => {
+                                    if let Some(s) = &ctx.self_struct {
+                                        call_generics = self
+                                            .method_generics
+                                            .get(&(s.clone(), name.clone()))
+                                            .cloned();
+                                    }
+                                    Some(ms)
+                                }
+                                (None, Some(fs)) => {
+                                    call_generics = self.fn_generics.get(name).cloned();
+                                    Some(fs)
+                                }
                                 (None, None) => None,
                             };
+                        }
+                    }
+                }
+                if call_generics.is_none() {
+                    if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                        if let Some(sname) = match &base.kind {
+                            ExprKind::Ident(v) => env.get(v).and_then(|vi| match vi.ty.base_ty() {
+                                Ty::Struct { name, .. } => Some(name.clone()),
+                                _ => None,
+                            }),
+                            _ => None,
+                        } {
+                            call_generics = self.method_generics.get(&(sname, field.clone())).cloned();
                         }
                     }
                 }
@@ -2362,7 +2778,30 @@ impl Checker {
                 }
                 let first_arg_ty = arg_tys.first().cloned().unwrap_or(Ty::Unknown);
 
+                let mut generic_subst: HashMap<String, Ty> = HashMap::new();
                 if let Some(sig) = &call_sig {
+                    if let Some(generics) = &call_generics {
+                        let type_param_names: Vec<String> = generics
+                            .iter()
+                            .filter_map(|g| match g {
+                                GenericParam::Type { name, .. } => Some(name.clone()),
+                                GenericParam::Const { .. } => None,
+                            })
+                            .collect();
+                        let explicit_tys: Vec<Ty> = type_args
+                            .iter()
+                            .filter_map(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                TypeArg::ConstExpr(_) => None,
+                            })
+                            .collect();
+                        for (tp_name, ety) in type_param_names.iter().zip(explicit_tys.iter()) {
+                            generic_subst.insert(tp_name.clone(), ety.clone());
+                        }
+                        self.infer_generic_subst(sig, args, &arg_tys, &mut generic_subst, expr.span);
+                        self.check_generic_bounds(generics, &generic_subst, &sig.name, expr.span);
+                    }
+
                     // Struct literal constructor `MyStruct.new(field1: v1, ...)` coexists with
                     // user-defined `def new(...)` convenience methods (e.g. `Deque[T].new(buf: ...)`).
                     let is_struct_field_ctor = match &callee.kind {
@@ -2380,7 +2819,16 @@ impl Checker {
                         _ => false,
                     };
                     if !is_struct_field_ctor {
-                        self.check_call_args(sig, args, &arg_tys, expr.span);
+                        if generic_subst.is_empty() {
+                            self.check_call_args(sig, args, &arg_tys, expr.span);
+                        } else {
+                            let mut inst_sig = sig.clone();
+                            for (_, _, pty) in &mut inst_sig.params {
+                                *pty = pty.subst(&generic_subst);
+                            }
+                            inst_sig.ret = inst_sig.ret.subst(&generic_subst);
+                            self.check_call_args(&inst_sig, args, &arg_tys, expr.span);
+                        }
                     }
                 }
 
@@ -2401,7 +2849,11 @@ impl Checker {
                 let ret_ty = match &callee.kind {
                     ExprKind::Ident(name) => {
                         if let Some(sig) = &call_sig {
-                            sig.ret.clone()
+                            if generic_subst.is_empty() {
+                                sig.ret.clone()
+                            } else {
+                                sig.ret.subst(&generic_subst)
+                            }
                         } else if let Some(st) = self.structs.get(name) {
                             Ty::Struct {
                                 name: st.name.clone(),
@@ -2426,7 +2878,11 @@ impl Checker {
                         if matches!(field.as_str(), "new" | "with_capacity" | "filled") =>
                     {
                         if !matches!(callee_ty, Ty::Unknown) {
-                            callee_ty
+                            if generic_subst.is_empty() {
+                                callee_ty
+                            } else {
+                                callee_ty.subst(&generic_subst)
+                            }
                         } else {
                             self.resolve_constructor_type(base, field)
                                 .unwrap_or(callee_ty)
@@ -2439,7 +2895,13 @@ impl Checker {
                     {
                         first_arg_ty
                     }
-                    _ => callee_ty,
+                    _ => {
+                        if generic_subst.is_empty() {
+                            callee_ty
+                        } else {
+                            callee_ty.subst(&generic_subst)
+                        }
+                    }
                 };
 
                 let res_origin = if ret_ty.is_copy() && !ret_ty.is_view() {
@@ -2485,25 +2947,43 @@ impl Checker {
                     }
                     IfCond::Binding { pattern, value } => {
                         let (vty, vorig) = self.check_expr(value, env, ctx);
+                        let bound_ty = match vty {
+                            Ty::Option(v) => *v,
+                            Ty::Result(ok, _) => *ok,
+                            other => other,
+                        };
                         then_env = env.clone();
-                        self.check_pattern(pattern, &vty, value.span, &mut then_env, ctx);
-                        self.bind_pattern(pattern, &vty, vorig, &mut then_env);
+                        self.check_pattern(pattern, &bound_ty, value.span, &mut then_env, ctx);
+                        self.bind_pattern(pattern, &bound_ty, vorig, &mut then_env);
                     }
                 }
                 let mut res_ty = Ty::Unit;
                 let mut res_orig = Origin::StaticLit;
+                let mut all_diverge = else_branch.is_some();
+
+                let then_diverges = Self::stmts_always_diverge(then_branch);
+                if !then_diverges {
+                    all_diverge = false;
+                }
                 for (idx, s) in then_branch.iter().enumerate() {
                     let last = idx + 1 == then_branch.len();
                     if last {
                         if let StmtKind::Expr(e) = &s.kind {
                             let (t, o) = self.check_expr(e, &mut then_env, ctx);
-                            res_ty = t;
-                            res_orig = o;
+                            if !then_diverges {
+                                res_ty = t;
+                                res_orig = o;
+                            }
                             continue;
                         }
                     }
                     self.check_stmt(s, &mut then_env, ctx, false);
                 }
+                if !then_diverges {
+                    Self::propagate_unnarrowings(env, &then_env);
+                    Self::propagate_moves(env, &then_env);
+                }
+
                 for (c, b) in elsifs {
                     let mut e_env = fallthrough_env.clone();
                     match c {
@@ -2519,54 +2999,142 @@ impl Checker {
                         }
                         IfCond::Binding { pattern, value } => {
                             let (vty, vorig) = self.check_expr(value, &mut e_env, ctx);
-                            self.check_pattern(pattern, &vty, value.span, &mut e_env, ctx);
-                            self.bind_pattern(pattern, &vty, vorig, &mut e_env);
+                            let bound_ty = match vty {
+                                Ty::Option(v) => *v,
+                                Ty::Result(ok, _) => *ok,
+                                other => other,
+                            };
+                            self.check_pattern(pattern, &bound_ty, value.span, &mut e_env, ctx);
+                            self.bind_pattern(pattern, &bound_ty, vorig, &mut e_env);
                         }
                     }
-                    for s in b {
+                    let b_diverges = Self::stmts_always_diverge(b);
+                    if !b_diverges {
+                        all_diverge = false;
+                    }
+                    for (idx, s) in b.iter().enumerate() {
+                        let last = idx + 1 == b.len();
+                        if last {
+                            if let StmtKind::Expr(e) = &s.kind {
+                                let (t, o) = self.check_expr(e, &mut e_env, ctx);
+                                if !b_diverges {
+                                    if matches!(res_ty, Ty::Unit | Ty::Unknown) {
+                                        res_ty = t;
+                                    } else if !matches!(t, Ty::Unit | Ty::Unknown)
+                                        && !t.can_coerce_to(&res_ty)
+                                        && !res_ty.can_coerce_to(&t)
+                                    {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "type mismatch between `if`/`elsif` branches: expected `{res_ty:?}`, found `{t:?}`"
+                                            ),
+                                            e.span,
+                                        ));
+                                    }
+                                    res_orig = Self::merge_origin(res_orig, o);
+                                }
+                                continue;
+                            }
+                        }
                         self.check_stmt(s, &mut e_env, ctx, false);
+                    }
+                    if !b_diverges {
+                        Self::propagate_unnarrowings(env, &e_env);
+                        Self::propagate_moves(env, &e_env);
                     }
                 }
                 if let Some(eb) = else_branch {
                     let mut e_env = fallthrough_env;
+                    let eb_diverges = Self::stmts_always_diverge(eb);
+                    if !eb_diverges {
+                        all_diverge = false;
+                    }
                     for (idx, s) in eb.iter().enumerate() {
                         let last = idx + 1 == eb.len();
                         if last {
                             if let StmtKind::Expr(e) = &s.kind {
                                 let (t, o) = self.check_expr(e, &mut e_env, ctx);
-                                if matches!(res_ty, Ty::Unit | Ty::Unknown) {
-                                    res_ty = t;
-                                }
-                                if o == Origin::LocalOwned {
-                                    res_orig = Origin::LocalOwned;
+                                if !eb_diverges {
+                                    if matches!(res_ty, Ty::Unit | Ty::Unknown) {
+                                        res_ty = t;
+                                    } else if !matches!(t, Ty::Unit | Ty::Unknown)
+                                        && !t.can_coerce_to(&res_ty)
+                                        && !res_ty.can_coerce_to(&t)
+                                    {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "type mismatch between `if` and `else` branches: expected `{res_ty:?}`, found `{t:?}`"
+                                            ),
+                                            e.span,
+                                        ));
+                                    }
+                                    res_orig = Self::merge_origin(res_orig, o);
                                 }
                                 continue;
                             }
                         }
                         self.check_stmt(s, &mut e_env, ctx, false);
                     }
+                    if !eb_diverges {
+                        Self::propagate_unnarrowings(env, &e_env);
+                        Self::propagate_moves(env, &e_env);
+                    }
                 }
-                (res_ty, res_orig)
+                if all_diverge {
+                    (Ty::Unknown, Origin::StaticLit)
+                } else {
+                    (res_ty, res_orig)
+                }
             }
             ExprKind::Match { scrutinee, arms } => {
                 let (sty, sorig) = self.check_expr(scrutinee, env, ctx);
+                self.check_match_exhaustiveness(&sty, arms, expr.span);
                 let mut res_ty = Ty::Unknown;
+                let mut res_orig = Origin::StaticLit;
+                let mut all_diverge = !arms.is_empty();
                 for arm in arms {
                     let mut a_env = env.clone();
                     self.check_pattern(&arm.pattern, &sty, arm.span, &mut a_env, ctx);
                     self.bind_pattern(&arm.pattern, &sty, sorig, &mut a_env);
+                    let arm_diverges = Self::stmts_always_diverge(&arm.body);
+                    if !arm_diverges {
+                        all_diverge = false;
+                    }
                     for (idx, s) in arm.body.iter().enumerate() {
                         if idx + 1 == arm.body.len() {
                             if let StmtKind::Expr(e) = &s.kind {
-                                let (t, _) = self.check_expr(e, &mut a_env, ctx);
-                                res_ty = t;
+                                let (t, o) = self.check_expr(e, &mut a_env, ctx);
+                                if !arm_diverges {
+                                    if matches!(res_ty, Ty::Unknown | Ty::Unit) {
+                                        res_ty = t;
+                                    } else if !matches!(t, Ty::Unknown | Ty::Unit)
+                                        && !t.can_coerce_to(&res_ty)
+                                        && !res_ty.can_coerce_to(&t)
+                                    {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "type mismatch between `match` arms: expected `{res_ty:?}`, found `{t:?}`"
+                                            ),
+                                            e.span,
+                                        ));
+                                    }
+                                    res_orig = Self::merge_origin(res_orig, o);
+                                }
                                 continue;
                             }
                         }
                         self.check_stmt(s, &mut a_env, ctx, false);
                     }
+                    if !arm_diverges {
+                        Self::propagate_unnarrowings(env, &a_env);
+                        Self::propagate_moves(env, &a_env);
+                    }
                 }
-                (res_ty, Origin::LocalOwned)
+                if all_diverge {
+                    (Ty::Unknown, Origin::StaticLit)
+                } else {
+                    (res_ty, res_orig)
+                }
             }
             ExprKind::OrControl { expr: inner, fallback } => {
                 let (ty, orig) = self.check_expr(inner, env, ctx);
@@ -2576,25 +3144,29 @@ impl Checker {
                     other => other,
                 };
                 let mut fallback_val_ty: Option<Ty> = None;
+                let mut res_orig = orig;
                 match fallback {
                     OrFallback::Return(Some(e)) => {
                         let (rty, rorig) = self.check_expr(e, env, ctx);
                         self.check_return_safety(&rty, rorig, e.span, ctx);
                     }
                     OrFallback::Expr(e) => {
-                        let (ety, _) = self.check_expr(e, env, ctx);
+                        let (ety, eorig) = self.check_expr(e, env, ctx);
                         fallback_val_ty = Some(ety);
+                        res_orig = Self::merge_origin(res_orig, eorig);
                     }
                     OrFallback::Block(stmts) => {
                         let mut blk_env = env.clone();
                         let diverges = Self::stmts_always_diverge(stmts);
                         let mut blk_ty = Ty::Unit;
+                        let mut blk_orig = Origin::StaticLit;
                         for (idx, s) in stmts.iter().enumerate() {
                             let last = idx + 1 == stmts.len();
                             if last {
                                 if let StmtKind::Expr(e) = &s.kind {
-                                    let (t, _) = self.check_expr(e, &mut blk_env, ctx);
+                                    let (t, o) = self.check_expr(e, &mut blk_env, ctx);
                                     blk_ty = t;
+                                    blk_orig = o;
                                     continue;
                                 }
                             }
@@ -2602,6 +3174,9 @@ impl Checker {
                         }
                         if !diverges {
                             fallback_val_ty = Some(blk_ty);
+                            res_orig = Self::merge_origin(res_orig, blk_orig);
+                            Self::propagate_unnarrowings(env, &blk_env);
+                            Self::propagate_moves(env, &blk_env);
                         }
                     }
                     OrFallback::Next | OrFallback::Break => {
@@ -2617,14 +3192,21 @@ impl Checker {
                             ));
                         }
                     }
-                    OrFallback::Return(None) => {}
+                    OrFallback::Return(None) => {
+                        if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) {
+                            self.errors.push(Diagnostic::new(
+                                format!("missing return value: expected `{:?}`", ctx.ret_ty),
+                                expr.span,
+                            ));
+                        }
+                    }
                 }
                 let res_ty = if matches!(unwrapped, Ty::Unknown) {
                     fallback_val_ty.unwrap_or(Ty::Unknown)
                 } else {
                     unwrapped
                 };
-                (res_ty, orig)
+                (res_ty, res_orig)
             }
             ExprKind::Lambda { params, body } => {
                 let mut inner = env.clone();
@@ -2637,6 +3219,7 @@ impl Checker {
             ExprKind::TrustedBlock { body, .. } => {
                 let mut inner = env.clone();
                 let mut res = (Ty::Unit, Origin::StaticLit);
+                let diverges = Self::stmts_always_diverge(body);
                 for (idx, s) in body.iter().enumerate() {
                     if idx + 1 == body.len() {
                         if let StmtKind::Expr(e) = &s.kind {
@@ -2646,7 +3229,15 @@ impl Checker {
                     }
                     self.check_stmt(s, &mut inner, ctx, false);
                 }
-                res
+                if !diverges {
+                    Self::propagate_unnarrowings(env, &inner);
+                    Self::propagate_moves(env, &inner);
+                }
+                if diverges {
+                    (Ty::Unknown, Origin::StaticLit)
+                } else {
+                    res
+                }
             }
             ExprKind::Forall { var, domain, body } => {
                 self.check_expr(domain, env, ctx);
@@ -2656,12 +3247,14 @@ impl Checker {
                 (Ty::Bool, Origin::StaticLit)
             }
             ExprKind::StructUpdate { base, updates } => {
-                let (bty, _) = self.check_expr(base, env, ctx);
+                let (bty, borig) = self.check_expr(base, env, ctx);
                 match bty.base_ty() {
                     Ty::Struct { name, is_view } => {
                         let st_opt = self.structs.get(name).cloned();
+                        let mut upd_orig = borig;
                         for (fname, fexpr) in updates {
-                            let (vty, _) = self.check_expr(fexpr, env, ctx);
+                            let (vty, vorig) = self.check_expr(fexpr, env, ctx);
+                            upd_orig = Self::merge_origin(upd_orig, vorig);
                             if let Some(st) = &st_opt {
                                 match st.field_map.get(fname) {
                                     None => {
@@ -2685,12 +3278,17 @@ impl Checker {
                                 }
                             }
                         }
+                        let final_orig = if *is_view {
+                            upd_orig
+                        } else {
+                            Origin::LocalOwned
+                        };
                         (
                             Ty::Struct {
                                 name: name.clone(),
                                 is_view: *is_view,
                             },
-                            Origin::LocalOwned,
+                            final_orig,
                         )
                     }
                     Ty::Unknown | Ty::TypeParam(_) => {
@@ -2725,13 +3323,13 @@ impl Checker {
                 for (k, v) in entries {
                     let (kt, _) = self.check_expr(k, env, ctx);
                     let (vt, _) = self.check_expr(v, env, ctx);
-                    if kt.is_view() {
+                    if kt.contains_view() {
                         self.errors.push(Diagnostic::new(
                             "cannot store second-class view as key inside dynamic `Map` (MVS rule: views never escape into heap containers)",
                             k.span,
                         ));
                     }
-                    if vt.is_view() {
+                    if vt.contains_view() {
                         self.errors.push(Diagnostic::new(
                             "cannot store second-class view as value inside dynamic `Map` (MVS rule: views never escape into heap containers)",
                             v.span,
@@ -2794,8 +3392,8 @@ impl Checker {
                 if self.no_alloc {
                     if matches!(
                         bname.as_str(),
-                        "Array" | "StringBuf" | "Hash" | "Pool" | "Shared"
-                    ) && matches!(field, "new" | "with_capacity")
+                        "Array" | "StringBuf" | "String" | "Map" | "Hash" | "Pool" | "Shared"
+                    ) && matches!(field, "new" | "with_capacity" | "filled")
                     {
                         self.errors.push(Diagnostic::new(
                             format!(
@@ -2891,8 +3489,8 @@ impl Checker {
                 if let Some(root) = Self::extract_root_ident(base) {
                     if matches!(
                         root,
-                        "Array" | "StringBuf" | "Hash" | "Pool" | "Shared"
-                    ) && matches!(field, "new" | "with_capacity")
+                        "Array" | "StringBuf" | "String" | "Map" | "Hash" | "Pool" | "Shared"
+                    ) && matches!(field, "new" | "with_capacity" | "filled")
                     {
                         self.errors.push(Diagnostic::new(
                             format!(
@@ -2933,8 +3531,33 @@ impl Checker {
         }
 
         let (bty, borigin) = self.check_expr(base, env, ctx);
-        if self.no_alloc && matches!(field, "to_string" | "clone" | "push!" | "resize!") {
-            if matches!(bty, Ty::Str | Ty::String | Ty::Array(_)) {
+        if self.no_alloc {
+            let allocates = match bty.base_ty() {
+                Ty::Str | Ty::String => {
+                    matches!(field, "to_string" | "clone" | "upcase" | "downcase" | "to_array")
+                }
+                Ty::StringBuf => {
+                    matches!(field, "push!" | "push_byte!" | "freeze" | "to_string" | "clone")
+                }
+                Ty::Bytes => matches!(field, "to_array" | "to_string" | "clone"),
+                Ty::Array(_) => matches!(
+                    field,
+                    "to_string"
+                        | "clone"
+                        | "push!"
+                        | "resize!"
+                        | "map"
+                        | "flat_map"
+                        | "select"
+                        | "reject"
+                        | "take"
+                        | "drop"
+                        | "to_a"
+                ),
+                Ty::Map(_, _) => matches!(field, "set!" | "keys" | "values" | "entries" | "clone"),
+                _ => false,
+            };
+            if allocates {
                 self.errors.push(Diagnostic::new(
                     format!("method `.{field}` may allocate on the heap, which is forbidden in a `no_alloc` module"),
                     span,
@@ -3212,6 +3835,15 @@ impl Checker {
                         }
                     });
                 if let Some(idx) = matched_idx {
+                    if provided[idx] {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "duplicate argument `{aname}` in call to `{}`",
+                                sig.name
+                            ),
+                            arg.span,
+                        ));
+                    }
                     provided[idx] = true;
                     let expected = &sig.params[idx].2;
                     if !arg_ty.can_coerce_to(expected) {
@@ -3341,8 +3973,80 @@ impl Checker {
             }
             Pattern::Variant { path, args } => {
                 let vname = path.last().map(|s| s.as_str()).unwrap_or("");
+                match ty.base_ty() {
+                    Ty::Option(_) => {
+                        if vname == "Some" {
+                            if args.len() != 1 {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "pattern `Some` expects 1 argument, found {}",
+                                        args.len()
+                                    ),
+                                    span,
+                                ));
+                            }
+                        } else if vname == "None" {
+                            if !args.is_empty() {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "pattern `None` expects 0 arguments, found {}",
+                                        args.len()
+                                    ),
+                                    span,
+                                ));
+                            }
+                        } else {
+                            self.errors.push(Diagnostic::new(
+                                format!("unknown variant `{vname}` for `Option`"),
+                                span,
+                            ));
+                        }
+                    }
+                    Ty::Result(_, _) => {
+                        if matches!(vname, "Ok" | "Err") {
+                            if args.len() != 1 {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "pattern `{vname}` expects 1 argument, found {}",
+                                        args.len()
+                                    ),
+                                    span,
+                                ));
+                            }
+                        } else {
+                            self.errors.push(Diagnostic::new(
+                                format!("unknown variant `{vname}` for `Result`"),
+                                span,
+                            ));
+                        }
+                    }
+                    Ty::Enum(ename) => {
+                        if let Some(variants) = self.enums.get(ename) {
+                            if !variants.iter().any(|v| v == vname) {
+                                self.errors.push(Diagnostic::new(
+                                    format!("unknown variant `{vname}` for enum `{ename}`"),
+                                    span,
+                                ));
+                            } else if let Some(ftys) =
+                                self.enum_variants.get(&(ename.clone(), vname.to_string()))
+                            {
+                                if !args.is_empty() && args.len() != ftys.len() {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "variant `{ename}::{vname}` expects {} field(s), found {}",
+                                            ftys.len(),
+                                            args.len()
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 for (i, p) in args.iter().enumerate() {
-                    let elem = match ty {
+                    let elem = match ty.base_ty() {
                         Ty::Option(inner) if vname == "Some" && i == 0 => inner.as_ref().clone(),
                         Ty::Result(ok, _) if vname == "Ok" && i == 0 => ok.as_ref().clone(),
                         Ty::Result(_, err) if vname == "Err" && i == 0 => err.as_ref().clone(),
@@ -3395,12 +4099,7 @@ impl Checker {
                 }
             }
             Pattern::Ident(name) => {
-                let inner = match ty {
-                    Ty::Option(v) => v.as_ref().clone(),
-                    Ty::Result(ok, _) => ok.as_ref().clone(),
-                    other => other.clone(),
-                };
-                env.insert(name.clone(), VarInfo::new(inner, origin));
+                env.insert(name.clone(), VarInfo::new(ty.clone(), origin));
             }
             Pattern::Tuple(pats) => {
                 for (i, p) in pats.iter().enumerate() {
@@ -3496,7 +4195,7 @@ impl Checker {
                     TypeArg::ConstExpr(Expr {
                         kind: ExprKind::IntLit(s),
                         ..
-                    }) => s.replace('_', "").parse::<usize>().ok(),
+                    }) => Self::parse_usize_lit(s),
                     _ => None,
                 });
                 Some(Ty::FixedArray(Box::new(first_ty), len))
@@ -3516,6 +4215,418 @@ impl Checker {
             }
             ExprKind::Call { callee, .. } => Self::extract_root_ident(callee),
             _ => None,
+        }
+    }
+
+    fn extract_root_field_ref(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::FieldRef(f) => Some(f.as_str()),
+            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+                Self::extract_root_field_ref(base)
+            }
+            ExprKind::Call { callee, .. } => Self::extract_root_field_ref(callee),
+            _ => None,
+        }
+    }
+
+    fn extract_root_key(expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Ident(s) => Some(s.clone()),
+            ExprKind::FieldRef(f) => Some(format!("@{f}")),
+            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+                Self::extract_root_key(base)
+            }
+            ExprKind::Call { callee, .. } => Self::extract_root_key(callee),
+            _ => None,
+        }
+    }
+
+    fn parse_int_lit_ty(raw: &str) -> Ty {
+        if raw.ends_with("_u8") {
+            Ty::UInt8
+        } else if raw.ends_with("_u16") {
+            Ty::UInt16
+        } else if raw.ends_with("_u32") {
+            Ty::UInt32
+        } else if raw.ends_with("_u64") || raw.ends_with("_usize") || raw.ends_with("_size") {
+            Ty::UInt64
+        } else if raw.ends_with("_i8") {
+            Ty::Int8
+        } else if raw.ends_with("_i16") {
+            Ty::Int16
+        } else if raw.ends_with("_i32") {
+            Ty::Int32
+        } else {
+            Ty::Int64
+        }
+    }
+
+    fn parse_float_lit_ty(raw: &str) -> Ty {
+        if raw.ends_with("_f32") {
+            Ty::Float32
+        } else {
+            Ty::Float64
+        }
+    }
+
+    fn parse_usize_lit(raw: &str) -> Option<usize> {
+        let mut s = raw;
+        for suf in [
+            "_u8", "_u16", "_u32", "_u64", "_i8", "_i16", "_i32", "_i64", "_usize", "_size",
+        ] {
+            if let Some(stripped) = s.strip_suffix(suf) {
+                s = stripped;
+                break;
+            }
+        }
+        let clean = s.replace('_', "");
+        if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+            usize::from_str_radix(hex, 16).ok()
+        } else if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+            usize::from_str_radix(bin, 2).ok()
+        } else if let Some(oct) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+            usize::from_str_radix(oct, 8).ok()
+        } else {
+            clean.parse::<usize>().ok()
+        }
+    }
+
+    fn unify_type_param(
+        &mut self,
+        param_ty: &Ty,
+        arg_ty: &Ty,
+        subst: &mut HashMap<String, Ty>,
+        fn_name: &str,
+        span: Span,
+    ) {
+        if matches!(arg_ty, Ty::Unknown) {
+            return;
+        }
+        match param_ty {
+            Ty::TypeParam(tp) => {
+                if let Some(existing) = subst.get(tp).cloned() {
+                    if !matches!(existing, Ty::Unknown | Ty::TypeParam(_))
+                        && !matches!(arg_ty, Ty::TypeParam(_))
+                        && !arg_ty.can_coerce_to(&existing)
+                        && !existing.can_coerce_to(arg_ty)
+                    {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "type mismatch for generic parameter `{tp}` in call to `{fn_name}`: inferred `{existing:?}` and `{arg_ty:?}`"
+                            ),
+                            span,
+                        ));
+                    }
+                } else if !matches!(arg_ty, Ty::TypeParam(_)) {
+                    subst.insert(tp.clone(), arg_ty.clone());
+                }
+            }
+            Ty::Array(p_in) => {
+                if let Ty::Array(a_in) = arg_ty.base_ty() {
+                    self.unify_type_param(p_in, a_in, subst, fn_name, span);
+                }
+            }
+            Ty::FixedArray(p_in, _) => {
+                if let Ty::FixedArray(a_in, _) = arg_ty.base_ty() {
+                    self.unify_type_param(p_in, a_in, subst, fn_name, span);
+                }
+            }
+            Ty::Option(p_in) => match arg_ty.base_ty() {
+                Ty::Option(a_in) => self.unify_type_param(p_in, a_in, subst, fn_name, span),
+                other => self.unify_type_param(p_in, other, subst, fn_name, span),
+            },
+            Ty::Result(p_ok, p_err) => {
+                if let Ty::Result(a_ok, a_err) = arg_ty.base_ty() {
+                    self.unify_type_param(p_ok, a_ok, subst, fn_name, span);
+                    self.unify_type_param(p_err, a_err, subst, fn_name, span);
+                }
+            }
+            Ty::Map(p_k, p_v) => {
+                if let Ty::Map(a_k, a_v) = arg_ty.base_ty() {
+                    self.unify_type_param(p_k, a_k, subst, fn_name, span);
+                    self.unify_type_param(p_v, a_v, subst, fn_name, span);
+                }
+            }
+            Ty::Pool(p_in) => {
+                if let Ty::Pool(a_in) = arg_ty.base_ty() {
+                    self.unify_type_param(p_in, a_in, subst, fn_name, span);
+                }
+            }
+            Ty::Handle(p_in) => {
+                if let Ty::Handle(a_in) = arg_ty.base_ty() {
+                    self.unify_type_param(p_in, a_in, subst, fn_name, span);
+                }
+            }
+            Ty::Tuple(p_elems) => {
+                if let Ty::Tuple(a_elems) = arg_ty.base_ty() {
+                    for (pe, ae) in p_elems.iter().zip(a_elems.iter()) {
+                        self.unify_type_param(pe, ae, subst, fn_name, span);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn infer_generic_subst(
+        &mut self,
+        sig: &FnSig,
+        args: &[Arg],
+        arg_tys: &[Ty],
+        subst: &mut HashMap<String, Ty>,
+        call_span: Span,
+    ) {
+        let n_params = sig.params.len();
+        let mut used = vec![false; n_params];
+        let mut pos_idx = 0usize;
+        for (arg, arg_ty) in args.iter().zip(arg_tys.iter()) {
+            let idx_opt = if let Some(aname) = &arg.name {
+                sig.params.iter().position(|(_, p, _)| p == aname)
+            } else {
+                while pos_idx < n_params && used[pos_idx] {
+                    pos_idx += 1;
+                }
+                if pos_idx < n_params {
+                    let i = pos_idx;
+                    pos_idx += 1;
+                    Some(i)
+                } else {
+                    None
+                }
+            };
+            if let Some(idx) = idx_opt {
+                used[idx] = true;
+                let param_ty = &sig.params[idx].2;
+                self.unify_type_param(param_ty, arg_ty, subst, &sig.name, arg.span);
+            } else {
+                let _ = call_span;
+            }
+        }
+    }
+
+    fn concrete_type_name(ty: &Ty) -> Option<&str> {
+        match ty.base_ty() {
+            Ty::Int64 => Some("Int64"),
+            Ty::Int32 => Some("Int32"),
+            Ty::Int16 => Some("Int16"),
+            Ty::Int8 => Some("Int8"),
+            Ty::UInt64 => Some("UInt64"),
+            Ty::UInt32 => Some("UInt32"),
+            Ty::UInt16 => Some("UInt16"),
+            Ty::UInt8 => Some("UInt8"),
+            Ty::Float64 => Some("Float64"),
+            Ty::Float32 => Some("Float32"),
+            Ty::Bool => Some("Bool"),
+            Ty::Char => Some("Char"),
+            Ty::String => Some("String"),
+            Ty::Str => Some("Str"),
+            Ty::Bytes => Some("Bytes"),
+            Ty::Struct { name, .. } => Some(name.as_str()),
+            Ty::Enum(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    fn is_builtin_prelude_trait_satisfied(ty: &Ty, trait_name: &str) -> bool {
+        matches!(
+            (ty.base_ty(), trait_name),
+            (
+                Ty::Int64
+                    | Ty::Int32
+                    | Ty::Int16
+                    | Ty::Int8
+                    | Ty::UInt64
+                    | Ty::UInt32
+                    | Ty::UInt16
+                    | Ty::UInt8
+                    | Ty::Float64
+                    | Ty::Float32
+                    | Ty::Bool
+                    | Ty::Char
+                    | Ty::String
+                    | Ty::Str,
+                "Equatable" | "Comparable" | "Hashable" | "Printable"
+            )
+        )
+    }
+
+    fn check_generic_bounds(
+        &mut self,
+        generics: &[GenericParam],
+        subst: &HashMap<String, Ty>,
+        fn_name: &str,
+        span: Span,
+    ) {
+        for gp in generics {
+            if let GenericParam::Type { name, bounds, .. } = gp {
+                let Some(concrete_ty) = subst.get(name) else {
+                    continue;
+                };
+                let Some(tname) = Self::concrete_type_name(concrete_ty) else {
+                    continue;
+                };
+                for bound in bounds {
+                    let bound_names: Vec<String> = match &bound.kind {
+                        TypeKind::Sum(parts) => parts.iter().map(|p| self.type_name(p)).collect(),
+                        _ => vec![self.type_name(bound)],
+                    };
+                    for bname in bound_names {
+                        if bname.is_empty() || !self.traits.contains_key(&bname) {
+                            continue;
+                        }
+                        let ok = self
+                            .trait_impls
+                            .get(tname)
+                            .is_some_and(|s| s.contains(&bname))
+                            || Self::is_builtin_prelude_trait_satisfied(concrete_ty, &bname);
+                        if !ok {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "type `{tname}` does not satisfy trait bound `{bname}` for generic parameter `{name}` in call to `{fn_name}`"
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_irrefutable_pattern(pat: &Pattern) -> bool {
+        match pat {
+            Pattern::Wildcard | Pattern::Ident(_) => true,
+            Pattern::Tuple(ps) => ps.iter().all(Self::is_irrefutable_pattern),
+            Pattern::Or(ps) => ps.iter().any(Self::is_irrefutable_pattern),
+            Pattern::Literal(_) | Pattern::Range { .. } | Pattern::Variant { .. } => false,
+        }
+    }
+
+    fn collect_covered_patterns(
+        pat: &Pattern,
+        has_catchall: &mut bool,
+        variants: &mut HashSet<String>,
+        bools: &mut HashSet<bool>,
+    ) {
+        match pat {
+            Pattern::Wildcard | Pattern::Ident(_) => *has_catchall = true,
+            Pattern::Or(ps) => {
+                for p in ps {
+                    Self::collect_covered_patterns(p, has_catchall, variants, bools);
+                }
+            }
+            Pattern::Variant { path, args } => {
+                if args.iter().all(Self::is_irrefutable_pattern) {
+                    if let Some(last) = path.last() {
+                        variants.insert(last.clone());
+                    }
+                }
+            }
+            Pattern::Literal(Expr {
+                kind: ExprKind::BoolLit(b),
+                ..
+            }) => {
+                bools.insert(*b);
+            }
+            Pattern::Literal(Expr {
+                kind: ExprKind::Nil,
+                ..
+            }) => {
+                variants.insert("None".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn check_match_exhaustiveness(&mut self, scrutinee_ty: &Ty, arms: &[MatchArm], span: Span) {
+        let mut has_catchall = false;
+        let mut covered_variants = HashSet::new();
+        let mut covered_bools = HashSet::new();
+        for arm in arms {
+            Self::collect_covered_patterns(
+                &arm.pattern,
+                &mut has_catchall,
+                &mut covered_variants,
+                &mut covered_bools,
+            );
+        }
+        if has_catchall {
+            return;
+        }
+        match scrutinee_ty.base_ty() {
+            Ty::Enum(ename) => {
+                if let Some(all_variants) = self.enums.get(ename) {
+                    let missing: Vec<&str> = all_variants
+                        .iter()
+                        .filter(|v| !covered_variants.contains(v.as_str()))
+                        .map(|s| s.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "non-exhaustive `match` on enum `{ename}`: missing variant(s) {}",
+                                missing.join(", ")
+                            ),
+                            span,
+                        ));
+                    }
+                }
+            }
+            Ty::Option(_) => {
+                let mut missing = Vec::new();
+                if !covered_variants.contains("Some") {
+                    missing.push("Some(_)");
+                }
+                if !covered_variants.contains("None") {
+                    missing.push("None");
+                }
+                if !missing.is_empty() {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "non-exhaustive `match` on `Option`: missing {}",
+                            missing.join(", ")
+                        ),
+                        span,
+                    ));
+                }
+            }
+            Ty::Result(_, _) => {
+                let mut missing = Vec::new();
+                if !covered_variants.contains("Ok") {
+                    missing.push("Ok(_)");
+                }
+                if !covered_variants.contains("Err") {
+                    missing.push("Err(_)");
+                }
+                if !missing.is_empty() {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "non-exhaustive `match` on `Result`: missing {}",
+                            missing.join(", ")
+                        ),
+                        span,
+                    ));
+                }
+            }
+            Ty::Bool => {
+                let mut missing = Vec::new();
+                if !covered_bools.contains(&true) {
+                    missing.push("true");
+                }
+                if !covered_bools.contains(&false) {
+                    missing.push("false");
+                }
+                if !missing.is_empty() {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "non-exhaustive `match` on `Bool`: missing {}",
+                            missing.join(", ")
+                        ),
+                        span,
+                    ));
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -4482,5 +5593,441 @@ end
                 panic!("Typecheck failed for stdlib file {name}:\n{}", rendered.join("\n\n"));
             }
         }
+    }
+
+    #[test]
+    fn rejects_views_hidden_in_nested_containers_and_refined_types() {
+        let refined_view = r#"
+module BadRefinedView
+type NonEmptyStr = Str where s.size > 0
+struct Holder
+  s: NonEmptyStr
+end
+"#;
+        let errs = check_str(refined_view).expect_err("refined Str inside persistent struct must fail");
+        assert!(errs[0].message.contains("second-class view"));
+
+        let fixed_arr_view = r#"
+module BadFixedView
+struct Holder
+  parts: FixedArray[Str, 4]
+end
+"#;
+        let errs2 = check_str(fixed_arr_view).expect_err("FixedArray[Str, 4] in persistent struct must fail");
+        assert!(errs2[0].message.contains("second-class view"));
+
+        let map_view = r#"
+module BadMapView
+struct Holder
+  m: Map[String, Str]
+end
+"#;
+        let errs3 = check_str(map_view).expect_err("Map[String, Str] in persistent struct must fail");
+        assert!(errs3[0].message.contains("second-class view"));
+
+        let nested_arr_view = r#"
+module BadNestedArrView
+struct Holder
+  xs: Option[Array[Str]]
+end
+"#;
+        let errs4 = check_str(nested_arr_view).expect_err("Option[Array[Str]] in persistent struct must fail");
+        assert!(errs4[0].message.contains("second-class view"));
+    }
+
+    #[test]
+    fn view_escape_in_elsif_rejected_and_param_view_match_allowed() {
+        let bad_elsif = r#"
+module BadElsifEscape
+def leak(x: Int64, s: Str) -> Str
+  if x == 1
+    s
+  elsif x == 2
+    local_s = "tmp #{x}"
+    local_s.as_str
+  else
+    s
+  end
+end
+"#;
+        let errs = check_str(bad_elsif).expect_err("leaking local view in elsif must fail");
+        assert!(errs[0].message.contains("view escape"));
+
+        let good_match = r#"
+module GoodMatchView
+def pick(a: Str, b: Str, flag: Bool) -> Str
+  match flag
+  when true then a
+  when false then b
+  end
+end
+"#;
+        check_str(good_match).expect("returning param view from match must pass");
+    }
+
+    #[test]
+    fn checks_return_types_branch_types_and_missing_return_values() {
+        let bad_tail = r#"
+module BadTail
+def foo -> Int64
+  "not an int"
+end
+"#;
+        let errs = check_str(bad_tail).expect_err("returning String from Int64 fn must fail");
+        assert!(errs[0].message.contains("return type mismatch"));
+
+        let bad_ret = r#"
+module BadRet
+def foo(c: Bool) -> Bool
+  return "nope" if c
+  true
+end
+"#;
+        let errs2 = check_str(bad_ret).expect_err("guarded return of String from Bool fn must fail");
+        assert!(errs2[0].message.contains("return type mismatch"));
+
+        let bare_ret = r#"
+module BareRet
+def foo -> Int64
+  return
+end
+"#;
+        let errs3 = check_str(bare_ret).expect_err("bare return in Int64 fn must fail");
+        assert!(errs3[0].message.contains("missing return value"));
+
+        let bad_branch = r#"
+module BadBranch
+def foo(c: Bool) -> Int64
+  if c
+    1
+  else
+    "oops"
+  end
+end
+"#;
+        let errs4 = check_str(bad_branch).expect_err("mismatched if/else branch types must fail");
+        assert!(errs4[0].message.contains("type mismatch"));
+    }
+
+    #[test]
+    fn mvs_aliasing_receiver_fieldref_take_and_move_propagation() {
+        let field_alias = r#"
+module FieldAlias
+struct Acc
+  bal: Int64
+end
+struct Bank
+  a: Acc
+end
+def swap!(mut x: Acc, mut y: Acc)
+  x.bal += y.bal
+end
+impl Bank
+  def bad
+    swap!(mut @a, mut @a)
+  end
+end
+"#;
+        let errs = check_str(field_alias).expect_err("mut @a aliased twice must fail");
+        assert!(errs[0].message.contains("mutable aliasing"));
+
+        let recv_alias = r#"
+module RecvAlias
+struct Acc
+  bal: Int64
+end
+impl Acc
+  def merge!(mut other: Acc)
+    @bal += other.bal
+  end
+end
+def bad
+  a = Acc.new(bal: 10)
+  a.merge!(mut a)
+end
+"#;
+        let errs2 = check_str(recv_alias).expect_err("receiver aliasing mut arg must fail");
+        assert!(errs2[0].message.contains("MVS rule"));
+
+        let take_borrow = r#"
+module TakeBorrow
+struct Boxed
+  val: Int64
+end
+def both(a: Boxed, take b: Boxed) -> Int64 = a.val + b.val
+def bad -> Int64
+  x = Boxed.new(val: 1)
+  both(x, take x)
+end
+"#;
+        let errs3 = check_str(take_borrow).expect_err("borrowing and taking same var in call must fail");
+        assert!(errs3[0].message.contains("MVS rule"));
+
+        let moved_in_if = r#"
+module MoveInIf
+struct Boxed
+  val: Int64
+end
+def consume(take b: Boxed) -> Int64 = b.val
+def bad(c: Bool) -> Int64
+  x = Boxed.new(val: 1)
+  if c
+    _ = consume(take x)
+  end
+  x.val
+end
+"#;
+        let errs4 = check_str(moved_in_if).expect_err("use after conditional move in if must fail");
+        assert!(errs4[0].message.contains("use of moved value"));
+
+        let moved_in_loop = r#"
+module MoveInLoop
+struct Boxed
+  val: Int64
+end
+def consume(take b: Boxed) -> Int64 = b.val
+def bad(n: Int64)
+  x = Boxed.new(val: 1)
+  i = 0
+  while i < n
+    _ = consume(take x)
+    i += 1
+  end
+end
+"#;
+        let errs5 = check_str(moved_in_loop).expect_err("moving outer var inside loop must fail");
+        assert!(errs5[0].message.contains("use of moved value"));
+
+        // Moving inside a diverging `if` branch is safe after the `if`!
+        let safe_diverging_move = r#"
+module SafeDivMove
+struct Boxed
+  val: Int64
+end
+def consume(take b: Boxed) -> Int64 = b.val
+def ok(c: Bool) -> Int64
+  x = Boxed.new(val: 1)
+  if c
+    return consume(take x)
+  end
+  x.val
+end
+"#;
+        check_str(safe_diverging_move).expect("move in diverging if branch is safe on fallthrough");
+    }
+
+    #[test]
+    fn option_narrowing_invalidated_across_if_and_uses_read_only_enforced() {
+        let bad_narrow = r#"
+module BadNarrowIf
+def f(opt: Option[Int64], c: Bool) -> Int64
+  x: Option[Int64] = opt
+  return 0 if x == nil
+  if c
+    x = None
+  end
+  y: Int64 = x
+  y
+end
+"#;
+        let errs = check_str(bad_narrow).expect_err("unnarrowing inside if must propagate");
+        assert!(errs[0].message.contains("type mismatch"));
+
+        let bad_uses_mut = r#"
+module BadUsesMut
+struct State
+  count: Int64
+end
+def bump!(mut x: Int64)
+  x += 1
+end
+impl State
+  def bad(uses(@count))
+    bump!(mut @count)
+  end
+end
+"#;
+        let errs2 = check_str(bad_uses_mut).expect_err("passing mut @count violates read-only uses(@count)");
+        assert!(errs2[0].message.contains("cannot mutate `@count`"));
+    }
+
+    #[test]
+    fn no_alloc_nested_module_and_allocating_methods_rejected() {
+        let nested_no_alloc = r#"
+module Outer
+module Inner
+  no_alloc
+  def bad
+    _m = Map[String, Int64].new
+  end
+end
+"#;
+        let errs = check_str(nested_no_alloc).expect_err("Map.new in nested no_alloc module must fail");
+        assert!(errs[0].message.contains("no_alloc"));
+
+        let array_map = r#"
+module NoAllocArrMap
+  no_alloc
+def bad(xs: Array[Int64]) -> Array[Int64]
+  xs.select { it > 0 }
+end
+"#;
+        let errs2 = check_str(array_map).expect_err("Array.select in no_alloc must fail");
+        assert!(errs2[0].message.contains("no_alloc"));
+
+        let str_upcase = r#"
+module NoAllocUpcase
+  no_alloc
+def bad(s: Str) -> String
+  s.upcase
+end
+"#;
+        let errs3 = check_str(str_upcase).expect_err("Str.upcase in no_alloc must fail");
+        assert!(errs3[0].message.contains("no_alloc"));
+    }
+
+    #[test]
+    fn generic_substitution_unification_and_trait_bounds() {
+        let bad_generic_ret = r#"
+module BadGenRet
+def identity[T](x: T) -> T
+  x
+end
+def main
+  b: Bool = identity(42)
+end
+"#;
+        let errs = check_str(bad_generic_ret).expect_err("identity(42) returns Int64, not Bool");
+        assert!(errs[0].message.contains("type mismatch"));
+
+        let bad_unify = r#"
+module BadUnify
+def same[T](a: T, b: T) -> T
+  a
+end
+def main
+  _ = same(1, "hello")
+end
+"#;
+        let errs2 = check_str(bad_unify).expect_err("same(1, \"hello\") must fail generic unification");
+        assert!(errs2[0].message.contains("type mismatch"));
+
+        let bad_bound = r#"
+module BadBound
+trait Show
+  def show -> String
+end
+struct Plain
+  x: Int64
+end
+def display[T: Show](v: T) -> String
+  v.show
+end
+def main -> String
+  p = Plain.new(x: 1)
+  display(p)
+end
+"#;
+        let errs3 = check_str(bad_bound).expect_err("Plain does not implement Show");
+        assert!(errs3[0].message.contains("does not satisfy trait bound `Show`"));
+    }
+
+    #[test]
+    fn match_exhaustiveness_variant_validation_and_pattern_option_binding() {
+        let non_exhaustive_enum = r#"
+module NonExEnum
+enum Color = Red | Green | Blue
+def code(c: Color) -> Int64
+  match c
+  when Red then 1
+  when Green then 2
+  end
+end
+"#;
+        let errs = check_str(non_exhaustive_enum).expect_err("missing Blue variant must fail");
+        assert!(errs[0].message.contains("non-exhaustive"));
+        assert!(errs[0].message.contains("Blue"));
+
+        let refutable_opt = r#"
+module RefutableOpt
+def f(opt: Option[Int64]) -> Int64
+  match opt
+  when Some(1) then 10
+  when None then 0
+  end
+end
+"#;
+        let errs2 = check_str(refutable_opt).expect_err("Some(1) does not cover all Some(_) values");
+        assert!(errs2[0].message.contains("non-exhaustive"));
+
+        let unknown_variant = r#"
+module BadVar
+enum Color = Red | Green
+def f -> Color
+  Color::Purple
+end
+"#;
+        let errs3 = check_str(unknown_variant).expect_err("unknown variant Purple must fail");
+        assert!(errs3[0].message.contains("unknown variant `Purple`"));
+
+        let for_opt_not_unwrapped = r#"
+module ForOpt
+def f(xs: Array[Option[Int64]])
+  for x in xs
+    n: Int64 = x
+  end
+end
+"#;
+        let errs4 = check_str(for_opt_not_unwrapped)
+            .expect_err("for loop over Array[Option[Int64]] must bind Option[Int64], not Int64");
+        assert!(errs4[0].message.contains("type mismatch"));
+    }
+
+    #[test]
+    fn const_typechecking_duplicate_named_arg_and_coalesce_fallback() {
+        let bad_const = r#"
+module BadConst
+const PORT: Int64 = "not a number"
+"#;
+        let errs = check_str(bad_const).expect_err("const initializer type mismatch must fail");
+        assert!(errs[0].message.contains("type mismatch in const `PORT`"));
+
+        let dup_arg = r#"
+module DupArg
+def add(a: Int64, b: Int64) -> Int64 = a + b
+def main -> Int64
+  add(a: 1, a: 2)
+end
+"#;
+        let errs2 = check_str(dup_arg).expect_err("duplicate named argument must fail");
+        assert!(errs2[0].message.contains("duplicate argument `a`"));
+
+        let bad_coalesce = r#"
+module BadCoalesceFallback
+def f(opt: Option[Int64]) -> Int64
+  opt ?? "wrong"
+end
+"#;
+        let errs3 = check_str(bad_coalesce).expect_err("mismatched ?? fallback type must fail");
+        assert!(errs3[0].message.contains("type mismatch in `??`"));
+
+        let nil_coalesce = r#"
+module NilCoalesce
+def f -> Bool
+  x: Int64 = nil ?? 42
+  x == 42
+end
+"#;
+        check_str(nil_coalesce).expect("nil ?? 42 must infer Int64");
+
+        let suffixed_lit = r#"
+module SuffixedLit
+def f
+  xs = [1_u8, 2_u8]
+  b: Array[Bool] = xs
+end
+"#;
+        let errs4 = check_str(suffixed_lit).expect_err("Array[UInt8] must not coerce to Array[Bool]");
+        assert!(errs4[0].message.contains("type mismatch"));
     }
 }

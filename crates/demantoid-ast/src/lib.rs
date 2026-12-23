@@ -56,10 +56,16 @@ impl Diagnostic {
             .find('\n')
             .map(|o| line_start + o)
             .unwrap_or(source.len());
-        let snippet = &source[line_start..line_end];
+        let snippet = source[line_start..line_end].trim_end_matches('\r');
         let caret_pad = " ".repeat(col.saturating_sub(1));
-        let width = self.span.end.saturating_sub(self.span.start).max(1);
-        let carets = "^".repeat(width.min(snippet.len().saturating_sub(col.saturating_sub(1)).max(1)));
+        let end_clamped = self.span.end.min(line_end).max(target);
+        let width = if source.is_char_boundary(target) && source.is_char_boundary(end_clamped) {
+            source[target..end_clamped].chars().count().max(1)
+        } else {
+            self.span.end.saturating_sub(self.span.start).max(1)
+        };
+        let snippet_chars = snippet.chars().count();
+        let carets = "^".repeat(width.min(snippet_chars.saturating_sub(col.saturating_sub(1)).max(1)));
 
         format!(
             "error: {}\n  --> {}:{}:{}\n   |\n{:>3}| {}\n   | {}{}",
@@ -642,7 +648,14 @@ impl Program {
     fn count_items(items: &[Item], s: &mut ProgramSummary) {
         for item in items {
             match &item.kind {
-                ItemKind::Module(m) => Self::count_items(&m.items, s),
+                ItemKind::Module(m) => {
+                    for d in &m.directives {
+                        if matches!(d, Directive::NoAlloc(_)) {
+                            s.no_alloc = true;
+                        }
+                    }
+                    Self::count_items(&m.items, s);
+                }
                 ItemKind::Struct(st) => {
                     if st.is_view {
                         s.view_structs += 1;
@@ -678,5 +691,41 @@ impl Program {
                 ItemKind::Const(_) | ItemKind::TypeAlias(_) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_render_handles_utf8_and_crlf() {
+        let src = "x = \"héllo\"\r\ny = 1\r\n";
+        let start = src.find("\"héllo\"").unwrap();
+        let end = start + "\"héllo\"".len();
+        let diag = Diagnostic::new("bad string", Span::new(start, end));
+        let rendered = diag.render("test.dm", src);
+        // `"héllo"` has 7 Unicode characters (8 UTF-8 bytes); carets should match char count
+        assert!(rendered.contains("^^^^^^^"), "rendered:\n{rendered}");
+        assert!(!rendered.contains("^^^^^^^^"), "rendered:\n{rendered}");
+        assert!(!rendered.contains('\r'), "rendered should strip CR:\n{rendered}");
+    }
+
+    #[test]
+    fn summarize_detects_no_alloc_inside_module_block() {
+        let prog = Program {
+            module: None,
+            directives: Vec::new(),
+            items: vec![Item {
+                attrs: Vec::new(),
+                kind: ItemKind::Module(ModuleBlock {
+                    name: "Kernel".into(),
+                    directives: vec![Directive::NoAlloc(Span::new(0, 8))],
+                    items: Vec::new(),
+                }),
+                span: Span::new(0, 20),
+            }],
+        };
+        assert!(prog.summarize().no_alloc);
     }
 }

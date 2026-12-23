@@ -163,7 +163,7 @@ struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    interp_stack: Vec<usize>, // brace nesting depth per active `#{ ... }`
+    interp_stack: Vec<(usize, Span)>, // (brace nesting depth, opening `#{` span) per active interpolation
     errors: Vec<Diagnostic>,
 }
 
@@ -186,10 +186,10 @@ impl<'a> Lexer<'a> {
         self.bytes.get(self.pos + offset).copied()
     }
 
-    fn bump(&mut self) -> Option<u8> {
-        let b = self.bytes.get(self.pos).copied()?;
-        self.pos += 1;
-        Some(b)
+    fn bump_char(&mut self) -> Option<char> {
+        let ch = self.src.get(self.pos..)?.chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
     }
 
     fn run(mut self) -> Result<Vec<Token>, Vec<Diagnostic>> {
@@ -237,11 +237,17 @@ impl<'a> Lexer<'a> {
                     let start = self.pos;
                     self.pos += 1;
                     let name_start = self.pos;
-                    while let Some(c) = self.peek() {
-                        if c.is_ascii_alphanumeric() || c == b'_' {
-                            self.pos += 1;
-                        } else {
-                            break;
+                    if self
+                        .peek()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                    {
+                        self.pos += 1;
+                        while let Some(c) = self.peek() {
+                            if c.is_ascii_alphanumeric() || c == b'_' {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
                         }
                     }
                     if self.pos == name_start {
@@ -270,7 +276,7 @@ impl<'a> Lexer<'a> {
                 b'{' => {
                     let start = self.pos;
                     self.pos += 1;
-                    if let Some(depth) = self.interp_stack.last_mut() {
+                    if let Some((depth, _)) = self.interp_stack.last_mut() {
                         *depth += 1;
                     }
                     tokens.push(Token {
@@ -279,7 +285,7 @@ impl<'a> Lexer<'a> {
                     });
                 }
                 b'}' => {
-                    if let Some(depth) = self.interp_stack.last_mut() {
+                    if let Some((depth, _)) = self.interp_stack.last_mut() {
                         if *depth == 0 {
                             self.interp_stack.pop();
                             let tok = self.lex_string(false);
@@ -302,6 +308,13 @@ impl<'a> Lexer<'a> {
                     }
                 }
             }
+        }
+
+        for (_, open_span) in self.interp_stack.drain(..) {
+            self.errors.push(Diagnostic::new(
+                "unterminated string interpolation",
+                open_span.merge(Span::new(self.pos, self.pos)),
+            ));
         }
 
         tokens.push(Token {
@@ -337,8 +350,9 @@ impl<'a> Lexer<'a> {
                     };
                 }
                 b'#' if self.peek_at(1) == Some(b'{') => {
+                    let interp_open = Span::new(self.pos, self.pos + 2);
                     self.pos += 2;
-                    self.interp_stack.push(0);
+                    self.interp_stack.push((0, interp_open));
                     let kind = if opening {
                         TokenKind::StringStart(out)
                     } else {
@@ -350,17 +364,18 @@ impl<'a> Lexer<'a> {
                     };
                 }
                 b'\\' => {
+                    let esc_start = self.pos;
                     self.pos += 1;
-                    if let Some(esc) = self.bump() {
+                    if let Some(esc) = self.bump_char() {
                         match esc {
-                            b'n' => out.push('\n'),
-                            b'r' => out.push('\r'),
-                            b't' => out.push('\t'),
-                            b'0' => out.push('\0'),
-                            b'\\' => out.push('\\'),
-                            b'"' => out.push('"'),
-                            b'#' => out.push('#'),
-                            b'x' => {
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            '0' => out.push('\0'),
+                            '\\' => out.push('\\'),
+                            '"' => out.push('"'),
+                            '#' => out.push('#'),
+                            'x' => {
                                 if let (Some(h1), Some(h2)) = (self.peek(), self.peek_at(1)) {
                                     if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
                                         let hex = &self.src[self.pos..self.pos + 2];
@@ -368,12 +383,22 @@ impl<'a> Lexer<'a> {
                                             out.push(val as char);
                                             self.pos += 2;
                                         }
+                                    } else {
+                                        self.errors.push(Diagnostic::new(
+                                            "invalid hex escape sequence `\\x`: expected two hex digits",
+                                            Span::new(esc_start, self.pos),
+                                        ));
                                     }
+                                } else {
+                                    self.errors.push(Diagnostic::new(
+                                        "invalid hex escape sequence `\\x`: expected two hex digits",
+                                        Span::new(esc_start, self.pos),
+                                    ));
                                 }
                             }
                             other => {
                                 out.push('\\');
-                                out.push(other as char);
+                                out.push(other);
                             }
                         }
                     }
@@ -391,7 +416,11 @@ impl<'a> Lexer<'a> {
             Span::new(start, self.pos),
         ));
         Token {
-            kind: TokenKind::StringLit(out),
+            kind: if opening {
+                TokenKind::StringLit(out)
+            } else {
+                TokenKind::StringEnd(out)
+            },
             span: Span::new(start, self.pos),
         }
     }
@@ -452,24 +481,69 @@ impl<'a> Lexer<'a> {
     fn lex_char(&mut self) -> Token {
         let start = self.pos;
         self.pos += 1; // opening `'`
-        let ch = if self.peek() == Some(b'\\') {
+        if self.peek() == Some(b'\'') {
             self.pos += 1;
-            match self.bump() {
-                Some(b'n') => '\n',
-                Some(b'r') => '\r',
-                Some(b't') => '\t',
-                Some(b'0') => '\0',
-                Some(b'\\') => '\\',
-                Some(b'\'') => '\'',
-                Some(c) => c as char,
+            self.errors.push(Diagnostic::new(
+                "empty character literal",
+                Span::new(start, self.pos),
+            ));
+            return Token {
+                kind: TokenKind::CharLit('\0'),
+                span: Span::new(start, self.pos),
+            };
+        }
+        if matches!(self.peek(), None | Some(b'\n')) {
+            self.errors.push(Diagnostic::new(
+                "unterminated character literal",
+                Span::new(start, self.pos),
+            ));
+            return Token {
+                kind: TokenKind::CharLit('\0'),
+                span: Span::new(start, self.pos),
+            };
+        }
+
+        let ch = if self.peek() == Some(b'\\') {
+            let esc_start = self.pos;
+            self.pos += 1;
+            match self.bump_char() {
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('0') => '\0',
+                Some('\\') => '\\',
+                Some('\'') => '\'',
+                Some('"') => '"',
+                Some('x') => {
+                    if let (Some(h1), Some(h2)) = (self.peek(), self.peek_at(1)) {
+                        if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
+                            let hex = &self.src[self.pos..self.pos + 2];
+                            if let Ok(val) = u8::from_str_radix(hex, 16) {
+                                self.pos += 2;
+                                val as char
+                            } else {
+                                '\0'
+                            }
+                        } else {
+                            self.errors.push(Diagnostic::new(
+                                "invalid hex escape sequence `\\x`: expected two hex digits",
+                                Span::new(esc_start, self.pos),
+                            ));
+                            '\0'
+                        }
+                    } else {
+                        self.errors.push(Diagnostic::new(
+                            "invalid hex escape sequence `\\x`: expected two hex digits",
+                            Span::new(esc_start, self.pos),
+                        ));
+                        '\0'
+                    }
+                }
+                Some(c) => c,
                 None => '\0',
             }
-        } else if self.pos < self.bytes.len() {
-            let c = self.src[self.pos..].chars().next().unwrap();
-            self.pos += c.len_utf8();
-            c
         } else {
-            '\0'
+            self.bump_char().unwrap_or('\0')
         };
 
         if self.peek() == Some(b'\'') {
@@ -489,15 +563,71 @@ impl<'a> Lexer<'a> {
 
     fn lex_number(&mut self) -> Token {
         let start = self.pos;
-        if self.peek() == Some(b'0') && matches!(self.peek_at(1), Some(b'x' | b'X' | b'b' | b'B'))
+        if self.peek() == Some(b'0')
+            && matches!(self.peek_at(1), Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O'))
         {
+            let radix_ch = self.peek_at(1).unwrap();
             self.pos += 2;
-            while let Some(c) = self.peek() {
-                if c.is_ascii_hexdigit() || c == b'_' {
-                    self.pos += 1;
-                } else {
-                    break;
+            let mut has_digit = false;
+            match radix_ch {
+                b'x' | b'X' => {
+                    while let Some(c) = self.peek() {
+                        if c.is_ascii_hexdigit() {
+                            has_digit = true;
+                            self.pos += 1;
+                        } else if c == b'_' {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
                 }
+                b'b' | b'B' => {
+                    while let Some(c) = self.peek() {
+                        if matches!(c, b'0' | b'1') {
+                            has_digit = true;
+                            self.pos += 1;
+                        } else if c == b'_' {
+                            self.pos += 1;
+                        } else if c.is_ascii_hexdigit() {
+                            self.errors.push(Diagnostic::new(
+                                format!("invalid binary digit `{}`", c as char),
+                                Span::new(self.pos, self.pos + 1),
+                            ));
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                b'o' | b'O' => {
+                    while let Some(c) = self.peek() {
+                        if matches!(c, b'0'..=b'7') {
+                            has_digit = true;
+                            self.pos += 1;
+                        } else if c == b'_' {
+                            self.pos += 1;
+                        } else if c.is_ascii_digit() {
+                            self.errors.push(Diagnostic::new(
+                                format!("invalid octal digit `{}`", c as char),
+                                Span::new(self.pos, self.pos + 1),
+                            ));
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            if !has_digit {
+                self.errors.push(Diagnostic::new(
+                    format!(
+                        "invalid numeric literal: expected digits after `0{}`",
+                        radix_ch as char
+                    ),
+                    Span::new(start, self.pos),
+                ));
             }
             self.consume_num_suffix();
             return Token {
@@ -524,6 +654,36 @@ impl<'a> Lexer<'a> {
                 } else {
                     break;
                 }
+            }
+        }
+
+        // Optional scientific notation exponent: `1e10`, `1.5e-3`, `2E+4_f64`
+        if matches!(self.peek(), Some(b'e' | b'E'))
+            && (self.peek_at(1).is_some_and(|c| c.is_ascii_digit())
+                || matches!(self.peek_at(1), Some(b'+' | b'-')))
+        {
+            is_float = true;
+            let exp_start = self.pos;
+            self.pos += 1; // `e` or `E`
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let mut has_exp_digit = false;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    has_exp_digit = true;
+                    self.pos += 1;
+                } else if c == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if !has_exp_digit {
+                self.errors.push(Diagnostic::new(
+                    "expected digits in float exponent",
+                    Span::new(exp_start, self.pos),
+                ));
             }
         }
 
@@ -827,5 +987,56 @@ mod tests {
         );
         // Unterminated raw string reports error
         assert!(tokenize(r#"r#"unterminated"#).is_err());
+    }
+
+    #[test]
+    fn escaped_multibyte_utf8_in_string_and_char_does_not_panic() {
+        let toks = tokenize("\"\\é\" '\\é'").expect("escaped UTF-8 should not panic");
+        assert!(matches!(&toks[0].kind, TokenKind::StringLit(s) if s == "\\é"));
+        assert!(matches!(&toks[1].kind, TokenKind::CharLit('é')));
+    }
+
+    #[test]
+    fn invalid_hex_escape_and_empty_char_literals_report_errors() {
+        assert!(tokenize("\"\\xZZ\"").is_err());
+        assert!(tokenize("\"\\x1\"").is_err());
+        assert!(tokenize("'\\xZZ'").is_err());
+        assert!(tokenize("''").is_err());
+        assert!(tokenize("'''").is_err());
+        assert_eq!(kinds("'\\x41' '\\\"'"), vec![TokenKind::CharLit('A'), TokenKind::CharLit('"')]);
+    }
+
+    #[test]
+    fn unterminated_string_interpolation_reports_error() {
+        let errs = tokenize("\"hello #{1 + 2").expect_err("unclosed interpolation must error");
+        assert!(errs
+            .iter()
+            .any(|e| e.message.contains("unterminated string interpolation")));
+    }
+
+    #[test]
+    fn numeric_radix_and_scientific_notation_lexing() {
+        assert_eq!(
+            kinds("0b1010_u8 0o755_u32 0xFF_u64 1e10 1.5e-3 2E+4_f64"),
+            vec![
+                TokenKind::IntLit("0b1010_u8".into()),
+                TokenKind::IntLit("0o755_u32".into()),
+                TokenKind::IntLit("0xFF_u64".into()),
+                TokenKind::FloatLit("1e10".into()),
+                TokenKind::FloatLit("1.5e-3".into()),
+                TokenKind::FloatLit("2E+4_f64".into()),
+            ]
+        );
+        // Invalid binary/octal digits, empty radix prefixes, and empty float exponents must error
+        assert!(tokenize("0b102").is_err());
+        assert!(tokenize("0bdead").is_err());
+        assert!(tokenize("0o789").is_err());
+        assert!(tokenize("0x").is_err());
+        assert!(tokenize("0b").is_err());
+        assert!(tokenize("0o").is_err());
+        assert!(tokenize("0x_u8").is_err());
+        assert!(tokenize("1.5e+").is_err());
+        // Leading digit after `@` is not a valid field name
+        assert!(tokenize("@123").is_err());
     }
 }

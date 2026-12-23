@@ -39,7 +39,14 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Int(n) => Some(*n),
-            JsonValue::Float(f) if f.fract() == 0.0 => Some(*f as i64),
+            JsonValue::Float(f)
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= (i64::MIN as f64)
+                    && *f < 9223372036854775808.0 =>
+            {
+                Some(*f as i64)
+            }
             _ => None,
         }
     }
@@ -263,6 +270,7 @@ impl<'a> JsonParser<'a> {
                         if (0xD800..=0xDBFF).contains(&code) {
                             // UTF-16 surrogate pair
                             if self.bytes[self.pos..].starts_with(b"\\u") {
+                                let saved_pos = self.pos;
                                 self.pos += 2;
                                 let low = self.parse_hex4()?;
                                 if (0xDC00..=0xDFFF).contains(&low) {
@@ -272,6 +280,8 @@ impl<'a> JsonParser<'a> {
                                         .ok_or_else(|| self.err("invalid surrogate pair"))?;
                                     out.push(ch);
                                 } else {
+                                    // Lone high surrogate followed by a non-low escape: rewind so the next escape is parsed normally.
+                                    self.pos = saved_pos;
                                     out.push(char::REPLACEMENT_CHARACTER);
                                 }
                             } else {

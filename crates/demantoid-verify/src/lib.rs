@@ -224,7 +224,25 @@ fn collect_audit_items(
                 };
                 collect_trusted_expr(&c.value, &const_name, imported_from, entries);
             }
-            ItemKind::TypeAlias(_) | ItemKind::Struct(_) | ItemKind::Enum(_) => {}
+            ItemKind::Struct(st) => {
+                let st_name = match imported_from {
+                    Some(mod_name) => format!("{mod_name}::{}", st.name),
+                    None => st.name.clone(),
+                };
+                for inv in &st.invariants {
+                    collect_trusted_expr(inv, &st_name, imported_from, entries);
+                }
+            }
+            ItemKind::TypeAlias(ta) => {
+                if let Some(pred) = &ta.refinement {
+                    let ta_name = match imported_from {
+                        Some(mod_name) => format!("{mod_name}::{}", ta.name),
+                        None => ta.name.clone(),
+                    };
+                    collect_trusted_expr(pred, &ta_name, imported_from, entries);
+                }
+            }
+            ItemKind::Enum(_) => {}
         }
     }
 }
@@ -272,6 +290,9 @@ fn collect_audit_fn(
                 }
             }
         }
+    }
+    for c in &f.contracts {
+        collect_trusted_expr(&c.expr, &full_name, imported_from, entries);
     }
     for p in &f.params {
         if let Param::Regular {
@@ -470,6 +491,7 @@ fn collect_trusted_expr(
         ExprKind::Match { scrutinee, arms } => {
             collect_trusted_expr(scrutinee, fn_name, imported_from, entries);
             for arm in arms {
+                collect_trusted_pattern(&arm.pattern, fn_name, imported_from, entries);
                 for s in &arm.body {
                     collect_trusted_stmt(s, fn_name, imported_from, entries);
                 }
@@ -519,6 +541,32 @@ fn collect_trusted_expr(
     }
 }
 
+fn collect_trusted_pattern(
+    pat: &Pattern,
+    fn_name: &str,
+    imported_from: Option<&str>,
+    entries: &mut Vec<AuditEntry>,
+) {
+    match pat {
+        Pattern::Literal(e) => collect_trusted_expr(e, fn_name, imported_from, entries),
+        Pattern::Range { start, end, .. } => {
+            collect_trusted_expr(start, fn_name, imported_from, entries);
+            collect_trusted_expr(end, fn_name, imported_from, entries);
+        }
+        Pattern::Or(pats) | Pattern::Tuple(pats) => {
+            for p in pats {
+                collect_trusted_pattern(p, fn_name, imported_from, entries);
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for p in args {
+                collect_trusted_pattern(p, fn_name, imported_from, entries);
+            }
+        }
+        Pattern::Wildcard | Pattern::Ident(_) => {}
+    }
+}
+
 pub fn compute_specs_hash(program: &Program) -> String {
     let mut canonical = String::new();
     writeln!(
@@ -527,34 +575,707 @@ pub fn compute_specs_hash(program: &Program) -> String {
         program.module.as_deref().unwrap_or("Main")
     )
     .unwrap();
-    for item in &program.items {
+    write_canonical_items(&program.items, "", &mut canonical);
+    sha256_hex(canonical.as_bytes())
+}
+
+fn write_canonical_items(items: &[Item], prefix: &str, out: &mut String) {
+    for item in items {
         match &item.kind {
-            ItemKind::TypeAlias(ta) if ta.refinement.is_some() => {
-                writeln!(canonical, "type {} = {:?} where {:?}", ta.name, ta.target.kind, ta.refinement).unwrap();
+            ItemKind::Module(m) => {
+                let next_prefix = if prefix.is_empty() {
+                    format!("{}::", m.name)
+                } else {
+                    format!("{prefix}{}::", m.name)
+                };
+                write_canonical_items(&m.items, &next_prefix, out);
             }
-            ItemKind::Struct(st) if !st.invariants.is_empty() => {
-                writeln!(canonical, "struct {} invariants={:?}", st.name, st.invariants).unwrap();
+            ItemKind::Const(c) => {
+                write!(out, "const {prefix}{}: ", c.name).unwrap();
+                write_canonical_type(&c.ty, out);
+                write!(out, " = ").unwrap();
+                write_canonical_expr(&c.value, out);
+                writeln!(out).unwrap();
             }
-            ItemKind::Fn(f)
-                if f.modifiers.is_verified
-                    || f.modifiers.is_total
-                    || f.modifiers.trusted_reason.is_some()
-                    || !f.contracts.is_empty() =>
-            {
-                writeln!(
-                    canonical,
-                    "fn {} mods={:?} params={:?} ret={:?} contracts={:?}",
-                    f.name, f.modifiers, f.params, f.ret, f.contracts
-                )
-                .unwrap();
+            ItemKind::TypeAlias(ta) => {
+                write!(out, "type {prefix}{}", ta.name).unwrap();
+                write_canonical_generics(&ta.generics, out);
+                write!(out, " = ").unwrap();
+                write_canonical_type(&ta.target, out);
+                if let Some(ref pred) = ta.refinement {
+                    write!(out, " where ").unwrap();
+                    write_canonical_expr(pred, out);
+                }
+                writeln!(out).unwrap();
+            }
+            ItemKind::Struct(st) => {
+                write!(out, "struct {prefix}{}", st.name).unwrap();
+                write_canonical_generics(&st.generics, out);
+                write!(out, " {{").unwrap();
+                for (i, f) in st.fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ", ").unwrap();
+                    }
+                    write!(out, "{}: ", f.name).unwrap();
+                    write_canonical_type(&f.ty, out);
+                }
+                write!(out, "}}").unwrap();
+                if !st.invariants.is_empty() {
+                    write!(out, " invariants=[").unwrap();
+                    for (i, inv) in st.invariants.iter().enumerate() {
+                        if i > 0 {
+                            write!(out, "; ").unwrap();
+                        }
+                        write_canonical_expr(inv, out);
+                    }
+                    write!(out, "]").unwrap();
+                }
+                writeln!(out).unwrap();
+            }
+            ItemKind::Fn(f) => {
+                write_canonical_fn(f, prefix, None, out);
+            }
+            ItemKind::Impl(im) => {
+                let mut target = String::new();
+                write_canonical_type(&im.target_ty, &mut target);
+                let owner = if let Some(ref tr) = im.trait_ty {
+                    let mut tr_s = String::new();
+                    write_canonical_type(tr, &mut tr_s);
+                    format!("impl<{tr_s}> {target}")
+                } else {
+                    format!("impl {target}")
+                };
+                for m in &im.methods {
+                    write_canonical_fn(m, prefix, Some(&owner), out);
+                }
+            }
+            ItemKind::Extend(ex) => {
+                let mut target = String::new();
+                write_canonical_type(&ex.target_ty, &mut target);
+                let owner = format!("extend {target}");
+                for m in &ex.methods {
+                    write_canonical_fn(m, prefix, Some(&owner), out);
+                }
+            }
+            ItemKind::Trait(tr) => {
+                let owner = format!("trait {}", tr.name);
+                for m in &tr.methods {
+                    write_canonical_fn(m, prefix, Some(&owner), out);
+                }
             }
             ItemKind::ExternSpec(es) => {
-                writeln!(canonical, "extern_spec {} methods={:?}", es.lib_name, es.methods).unwrap();
+                writeln!(
+                    out,
+                    "extern_spec {prefix}{} link={:?}",
+                    es.lib_name, es.link_lib
+                )
+                .unwrap();
+                for m in &es.methods {
+                    write!(out, "  extern_fn {} alias={:?} ", m.name, m.extern_alias).unwrap();
+                    write_canonical_fn_sig(m, out);
+                    writeln!(out).unwrap();
+                }
             }
-            _ => {}
+            ItemKind::Enum(_) => {}
         }
     }
-    sha256_hex(canonical.as_bytes())
+}
+
+fn write_canonical_fn(f: &FnDecl, prefix: &str, owner: Option<&str>, out: &mut String) {
+    if !(f.modifiers.is_verified
+        || f.modifiers.is_total
+        || f.modifiers.trusted_reason.is_some()
+        || !f.contracts.is_empty())
+    {
+        return;
+    }
+    match owner {
+        Some(o) => write!(out, "fn {prefix}{o}::{} ", f.name).unwrap(),
+        None => write!(out, "fn {prefix}{} ", f.name).unwrap(),
+    }
+    write_canonical_fn_sig(f, out);
+    writeln!(out).unwrap();
+}
+
+fn write_canonical_fn_sig(f: &FnDecl, out: &mut String) {
+    write!(out, "mods={:?}", f.modifiers).unwrap();
+    write_canonical_generics(&f.generics, out);
+    write!(out, " params=(").unwrap();
+    for (i, p) in f.params.iter().enumerate() {
+        if i > 0 {
+            write!(out, ", ").unwrap();
+        }
+        match p {
+            Param::Regular {
+                mode,
+                name,
+                ty,
+                default,
+                ..
+            } => {
+                write!(out, "{mode:?} {name}: ").unwrap();
+                write_canonical_type(ty, out);
+                if let Some(d) = default {
+                    write!(out, " = ").unwrap();
+                    write_canonical_expr(d, out);
+                }
+            }
+            Param::Uses { items, .. } => {
+                write!(out, "uses[").unwrap();
+                for (j, it) in items.iter().enumerate() {
+                    if j > 0 {
+                        write!(out, ", ").unwrap();
+                    }
+                    write!(out, "{}{}", if it.is_mut { "mut " } else { "" }, it.field).unwrap();
+                }
+                write!(out, "]").unwrap();
+            }
+        }
+    }
+    write!(out, ")").unwrap();
+    if let Some(r) = &f.ret {
+        write!(out, " -> ").unwrap();
+        if let Some(b) = &r.binding {
+            write!(out, "{b}: ").unwrap();
+        }
+        write_canonical_type(&r.ty, out);
+    }
+    write!(out, " contracts=[").unwrap();
+    for (i, c) in f.contracts.iter().enumerate() {
+        if i > 0 {
+            write!(out, "; ").unwrap();
+        }
+        write!(out, "{:?}: ", c.kind).unwrap();
+        write_canonical_expr(&c.expr, out);
+    }
+    write!(out, "]").unwrap();
+}
+
+fn write_canonical_generics(generics: &[GenericParam], out: &mut String) {
+    if generics.is_empty() {
+        return;
+    }
+    write!(out, "[").unwrap();
+    for (i, g) in generics.iter().enumerate() {
+        if i > 0 {
+            write!(out, ", ").unwrap();
+        }
+        match g {
+            GenericParam::Type { name, bounds, .. } => {
+                write!(out, "{name}").unwrap();
+                if !bounds.is_empty() {
+                    write!(out, ": ").unwrap();
+                    for (j, b) in bounds.iter().enumerate() {
+                        if j > 0 {
+                            write!(out, " + ").unwrap();
+                        }
+                        write_canonical_type(b, out);
+                    }
+                }
+            }
+            GenericParam::Const { name, ty, .. } => {
+                write!(out, "const {name}: ").unwrap();
+                write_canonical_type(ty, out);
+            }
+        }
+    }
+    write!(out, "]").unwrap();
+}
+
+fn write_canonical_type(ty: &TypeExpr, out: &mut String) {
+    match &ty.kind {
+        TypeKind::Named { path, args } => {
+            write!(out, "{}", path.join("::")).unwrap();
+            if !args.is_empty() {
+                write!(out, "[").unwrap();
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ", ").unwrap();
+                    }
+                    match a {
+                        TypeArg::Type(t) => write_canonical_type(t, out),
+                        TypeArg::ConstExpr(e) => write_canonical_expr(e, out),
+                    }
+                }
+                write!(out, "]").unwrap();
+            }
+        }
+        TypeKind::Tuple(elems) => {
+            write!(out, "(").unwrap();
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                write_canonical_type(e, out);
+            }
+            write!(out, ")").unwrap();
+        }
+        TypeKind::Optional(inner) => {
+            write_canonical_type(inner, out);
+            write!(out, "?").unwrap();
+        }
+        TypeKind::Any(inner) => {
+            write!(out, "any ").unwrap();
+            write_canonical_type(inner, out);
+        }
+        TypeKind::Mut(inner) => {
+            write!(out, "mut ").unwrap();
+            write_canonical_type(inner, out);
+        }
+        TypeKind::Sum(elems) => {
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    write!(out, " | ").unwrap();
+                }
+                write_canonical_type(e, out);
+            }
+        }
+    }
+}
+
+fn write_canonical_pattern(pat: &Pattern, out: &mut String) {
+    match pat {
+        Pattern::Wildcard => write!(out, "_").unwrap(),
+        Pattern::Ident(s) => write!(out, "{s}").unwrap(),
+        Pattern::Literal(e) => write_canonical_expr(e, out),
+        Pattern::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            write_canonical_expr(start, out);
+            write!(out, "{}", if *inclusive { "..=" } else { "..." }).unwrap();
+            write_canonical_expr(end, out);
+        }
+        Pattern::Or(pats) => {
+            write!(out, "or(").unwrap();
+            for (i, p) in pats.iter().enumerate() {
+                if i > 0 {
+                    write!(out, " | ").unwrap();
+                }
+                write_canonical_pattern(p, out);
+            }
+            write!(out, ")").unwrap();
+        }
+        Pattern::Tuple(pats) => {
+            write!(out, "(").unwrap();
+            for (i, p) in pats.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                write_canonical_pattern(p, out);
+            }
+            write!(out, ")").unwrap();
+        }
+        Pattern::Variant { path, args } => {
+            write!(out, "{}(", path.join("::")).unwrap();
+            for (i, p) in args.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                write_canonical_pattern(p, out);
+            }
+            write!(out, ")").unwrap();
+        }
+    }
+}
+
+fn write_canonical_stmt(stmt: &Stmt, out: &mut String) {
+    match &stmt.kind {
+        StmtKind::Expr(e) => write_canonical_expr(e, out),
+        StmtKind::TypedLet { name, ty, value } => {
+            write!(out, "let {name}: ").unwrap();
+            write_canonical_type(ty, out);
+            write!(out, " = ").unwrap();
+            write_canonical_expr(value, out);
+        }
+        StmtKind::Assign { target, op, value } => {
+            match target {
+                AssignTarget::Expr(e) => write_canonical_expr(e, out),
+                AssignTarget::Tuple(ns) => write!(out, "({})", ns.join(", ")).unwrap(),
+                AssignTarget::Multi(es) => {
+                    for (i, e) in es.iter().enumerate() {
+                        if i > 0 {
+                            write!(out, ", ").unwrap();
+                        }
+                        write_canonical_expr(e, out);
+                    }
+                }
+                AssignTarget::StructFields(fs) => {
+                    write!(out, "{{").unwrap();
+                    for (i, (f, l)) in fs.iter().enumerate() {
+                        if i > 0 {
+                            write!(out, ", ").unwrap();
+                        }
+                        write!(out, "{f}:{l}").unwrap();
+                    }
+                    write!(out, "}}").unwrap();
+                }
+            }
+            write!(out, " {op:?} ").unwrap();
+            write_canonical_expr(value, out);
+        }
+        StmtKind::Return { value, guard } => {
+            write!(out, "return").unwrap();
+            if let Some(e) = value {
+                write!(out, " ").unwrap();
+                write_canonical_expr(e, out);
+            }
+            if let Some(g) = guard {
+                match g {
+                    PostfixGuard::If(c) => {
+                        write!(out, " if ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                    PostfixGuard::Unless(c) => {
+                        write!(out, " unless ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                }
+            }
+        }
+        StmtKind::Break { guard } => {
+            write!(out, "break").unwrap();
+            if let Some(g) = guard {
+                match g {
+                    PostfixGuard::If(c) => {
+                        write!(out, " if ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                    PostfixGuard::Unless(c) => {
+                        write!(out, " unless ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                }
+            }
+        }
+        StmtKind::Next { guard } => {
+            write!(out, "next").unwrap();
+            if let Some(g) = guard {
+                match g {
+                    PostfixGuard::If(c) => {
+                        write!(out, " if ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                    PostfixGuard::Unless(c) => {
+                        write!(out, " unless ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                }
+            }
+        }
+        StmtKind::While {
+            cond,
+            contracts,
+            body,
+        } => {
+            write!(out, "while ").unwrap();
+            write_canonical_expr(cond, out);
+            for c in contracts {
+                write!(out, " {:?} ", c.kind).unwrap();
+                write_canonical_expr(&c.expr, out);
+            }
+            write!(out, " {{").unwrap();
+            for s in body {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}").unwrap();
+        }
+        StmtKind::For {
+            pattern,
+            iter,
+            body,
+        } => {
+            write!(out, "for ").unwrap();
+            write_canonical_pattern(pattern, out);
+            write!(out, " in ").unwrap();
+            write_canonical_expr(iter, out);
+            write!(out, " {{").unwrap();
+            for s in body {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}").unwrap();
+        }
+        StmtKind::Defer(body) => {
+            write!(out, "defer {{").unwrap();
+            for s in body {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}").unwrap();
+        }
+        StmtKind::Proof(body) => {
+            write!(out, "proof {{").unwrap();
+            for s in body {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}").unwrap();
+        }
+    }
+}
+
+fn write_canonical_expr(expr: &Expr, out: &mut String) {
+    match &expr.kind {
+        ExprKind::IntLit(s) => write!(out, "int({s})").unwrap(),
+        ExprKind::FloatLit(s) => write!(out, "float({s})").unwrap(),
+        ExprKind::CharLit(c) => write!(out, "char({c:?})").unwrap(),
+        ExprKind::BoolLit(b) => write!(out, "bool({b})").unwrap(),
+        ExprKind::Nil => write!(out, "nil").unwrap(),
+        ExprKind::StringLit(s) => write!(out, "str({s:?})").unwrap(),
+        ExprKind::Symbol(s) => write!(out, "sym({s})").unwrap(),
+        ExprKind::Ident(s) => write!(out, "id({s})").unwrap(),
+        ExprKind::FieldRef(s) => write!(out, "@{s}").unwrap(),
+        ExprKind::InterpolatedString(parts) => {
+            write!(out, "istr(").unwrap();
+            for p in parts {
+                match p {
+                    StringPart::Literal(s) => write!(out, "{s:?},").unwrap(),
+                    StringPart::Expr(e) => {
+                        write_canonical_expr(e, out);
+                        write!(out, ",").unwrap();
+                    }
+                }
+            }
+            write!(out, ")").unwrap();
+        }
+        ExprKind::ArrayLit(es) => {
+            write!(out, "[").unwrap();
+            for (i, e) in es.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                write_canonical_expr(e, out);
+            }
+            write!(out, "]").unwrap();
+        }
+        ExprKind::Tuple(es) => {
+            write!(out, "(").unwrap();
+            for (i, e) in es.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                write_canonical_expr(e, out);
+            }
+            write!(out, ")").unwrap();
+        }
+        ExprKind::Unary { op, expr } => {
+            write!(out, "({op:?} ").unwrap();
+            write_canonical_expr(expr, out);
+            write!(out, ")").unwrap();
+        }
+        ExprKind::Binary { op, left, right } => {
+            write!(out, "(").unwrap();
+            write_canonical_expr(left, out);
+            write!(out, " {op:?} ").unwrap();
+            write_canonical_expr(right, out);
+            write!(out, ")").unwrap();
+        }
+        ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            write!(out, "range(").unwrap();
+            if let Some(s) = start {
+                write_canonical_expr(s, out);
+            }
+            write!(out, "{}", if *inclusive { "..=" } else { "..." }).unwrap();
+            if let Some(e) = end {
+                write_canonical_expr(e, out);
+            }
+            write!(out, ")").unwrap();
+        }
+        ExprKind::Path { base, member } => {
+            write_canonical_expr(base, out);
+            write!(out, "::{member}").unwrap();
+        }
+        ExprKind::FieldAccess {
+            base,
+            field,
+            safe_nav,
+        } => {
+            write_canonical_expr(base, out);
+            write!(out, "{}{field}", if *safe_nav { "?." } else { "." }).unwrap();
+        }
+        ExprKind::Call {
+            callee,
+            args,
+            block,
+            ..
+        } => {
+            write_canonical_expr(callee, out);
+            write!(out, "(").unwrap();
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                if let Some(n) = &a.name {
+                    write!(out, "{n}: ").unwrap();
+                }
+                write_canonical_expr(&a.value, out);
+            }
+            write!(out, ")").unwrap();
+            if let Some(b) = block {
+                write!(out, " do |{}| ", b.params.join(",")).unwrap();
+                for s in &b.body {
+                    write_canonical_stmt(s, out);
+                    write!(out, "; ").unwrap();
+                }
+                write!(out, "end").unwrap();
+            }
+        }
+        ExprKind::Index { base, index } => {
+            write_canonical_expr(base, out);
+            write!(out, "[").unwrap();
+            write_canonical_expr(index, out);
+            write!(out, "]").unwrap();
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            elsifs,
+            else_branch,
+        } => {
+            write!(out, "if ").unwrap();
+            match cond.as_ref() {
+                IfCond::Expr(e) => write_canonical_expr(e, out),
+                IfCond::Binding { pattern, value } => {
+                    write_canonical_pattern(pattern, out);
+                    write!(out, " = ").unwrap();
+                    write_canonical_expr(value, out);
+                }
+            }
+            write!(out, " {{").unwrap();
+            for s in then_branch {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}").unwrap();
+            for (c, b) in elsifs {
+                write!(out, " elsif ").unwrap();
+                match c {
+                    IfCond::Expr(e) => write_canonical_expr(e, out),
+                    IfCond::Binding { pattern, value } => {
+                        write_canonical_pattern(pattern, out);
+                        write!(out, " = ").unwrap();
+                        write_canonical_expr(value, out);
+                    }
+                }
+                write!(out, " {{").unwrap();
+                for s in b {
+                    write_canonical_stmt(s, out);
+                    write!(out, "; ").unwrap();
+                }
+                write!(out, "}}").unwrap();
+            }
+            if let Some(eb) = else_branch {
+                write!(out, " else {{").unwrap();
+                for s in eb {
+                    write_canonical_stmt(s, out);
+                    write!(out, "; ").unwrap();
+                }
+                write!(out, "}}").unwrap();
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            write!(out, "match ").unwrap();
+            write_canonical_expr(scrutinee, out);
+            write!(out, " {{").unwrap();
+            for arm in arms {
+                write!(out, " when ").unwrap();
+                write_canonical_pattern(&arm.pattern, out);
+                write!(out, " => ").unwrap();
+                for s in &arm.body {
+                    write_canonical_stmt(s, out);
+                    write!(out, "; ").unwrap();
+                }
+            }
+            write!(out, "}}").unwrap();
+        }
+        ExprKind::OrControl { expr, fallback } => {
+            write_canonical_expr(expr, out);
+            write!(out, " or ").unwrap();
+            match fallback {
+                OrFallback::Return(opt) => {
+                    write!(out, "return").unwrap();
+                    if let Some(e) = opt {
+                        write!(out, " ").unwrap();
+                        write_canonical_expr(e, out);
+                    }
+                }
+                OrFallback::Next => write!(out, "next").unwrap(),
+                OrFallback::Break => write!(out, "break").unwrap(),
+                OrFallback::Expr(e) => write_canonical_expr(e, out),
+                OrFallback::Block(stmts) => {
+                    write!(out, "{{").unwrap();
+                    for s in stmts {
+                        write_canonical_stmt(s, out);
+                        write!(out, "; ").unwrap();
+                    }
+                    write!(out, "}}").unwrap();
+                }
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            write!(out, "|{}| ", params.join(",")).unwrap();
+            write_canonical_expr(body, out);
+        }
+        ExprKind::TrustedBlock { reason, body } => {
+            write!(out, "trusted({reason:?}) {{").unwrap();
+            for s in body {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}").unwrap();
+        }
+        ExprKind::Forall { var, domain, body } => {
+            write!(out, "forall {var} in ").unwrap();
+            write_canonical_expr(domain, out);
+            write!(out, ": ").unwrap();
+            write_canonical_expr(body, out);
+        }
+        ExprKind::StructUpdate { base, updates } => {
+            write_canonical_expr(base, out);
+            write!(out, " with {{").unwrap();
+            for (i, (k, v)) in updates.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                write!(out, "{k}: ").unwrap();
+                write_canonical_expr(v, out);
+            }
+            write!(out, "}}").unwrap();
+        }
+        ExprKind::MapLit(kvs) => {
+            write!(out, "{{").unwrap();
+            for (i, (k, v)) in kvs.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                write_canonical_expr(k, out);
+                write!(out, " => ").unwrap();
+                write_canonical_expr(v, out);
+            }
+            write!(out, "}}").unwrap();
+        }
+        ExprKind::Yield(args) => {
+            write!(out, "yield(").unwrap();
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ").unwrap();
+                }
+                write_canonical_expr(a, out);
+            }
+            write!(out, ")").unwrap();
+        }
+        ExprKind::Spread(inner) => {
+            write!(out, "...").unwrap();
+            write_canonical_expr(inner, out);
+        }
+    }
 }
 
 // ==================== Native Demantoid Formal Contract Verifier ====================
@@ -621,6 +1342,10 @@ pub fn verify_program(
             ObligationKind::CallRequires { callee } => {
                 format!("call precondition for `{callee}`")
             }
+            ObligationKind::Decreases { callee } => {
+                format!("termination (`decreases`) for `{callee}`")
+            }
+            ObligationKind::ExactCast => "exact integer cast bounds".to_string(),
             ObligationKind::Ensures => "postcondition (`ensures`)".to_string(),
         };
 
@@ -698,7 +1423,21 @@ fn write_certificate_file(dir: &std::path::Path, module: &str, cert: &str) -> Re
 }
 
 fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                write!(out, "\\u{:04x}", c as u32).unwrap();
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // Minimal, dependency-free SHA-256 for `specs.lock`
@@ -1868,5 +2607,1022 @@ end
         let bad3 = check_str(bad_mul).expect("typecheck ok");
         verify_program(&bad3, &VerifyOptions::default())
             .expect_err("native verifier MUST reject `x * y >= 0` when signs can differ!");
+    }
+
+    #[test]
+    fn vir_substitute_avoids_variable_capture_in_let_and_inlining() {
+        use crate::vir::VirExpr;
+        use std::collections::HashMap;
+
+        // Direct test: (let x = 10; x + y)[y := x] must alpha-rename `x` so `y` is NOT captured!
+        let expr = VirExpr::Let {
+            name: "x".to_string(),
+            val: Box::new(VirExpr::int(10)),
+            body: Box::new(VirExpr::add(
+                VirExpr::Var("x".to_string()),
+                VirExpr::Var("y".to_string()),
+            )),
+        };
+        let mut subst = HashMap::new();
+        subst.insert("y".to_string(), VirExpr::Var("x".to_string()));
+        let res = expr.substitute(&subst);
+        match res {
+            VirExpr::Let { name, body, .. } => {
+                assert_ne!(name, "x", "bound var must be alpha-renamed to avoid capture");
+                assert_eq!(
+                    *body,
+                    VirExpr::add(VirExpr::Var(name), VirExpr::Var("x".to_string()))
+                );
+            }
+            other => panic!("expected Let, got {other:?}"),
+        }
+
+        // End-to-end: helper binds local `x = 10`, caller passes its own parameter `x`!
+        let ok_src = r#"
+module CaptureAvoidOk
+
+verified total def add_ten(y: Int64) -> res: Int64
+  x = 10
+  x + y
+end
+
+verified total def caller_ok(x: Int64) -> res: Int64
+  ensures res == x + 10
+  add_ten(x)
+end
+"#;
+        let ok_checked = check_str(ok_src).expect("typecheck ok");
+        let outcome = verify_program(&ok_checked, &VerifyOptions::default())
+            .expect("capture-avoiding inlining should prove caller_ok");
+        assert!(outcome.is_verified());
+
+        let bad_src = r#"
+module CaptureAvoidBad
+
+verified total def add_ten(y: Int64) -> res: Int64
+  x = 10
+  x + y
+end
+
+verified total def caller_bad(x: Int64) -> res: Int64
+  ensures res == 20
+  add_ten(x)
+end
+"#;
+        let bad_checked = check_str(bad_src).expect("typecheck ok");
+        verify_program(&bad_checked, &VerifyOptions::default())
+            .expect_err("add_ten(x) MUST NOT capture x and falsely prove res == 20!");
+    }
+
+    #[test]
+    fn verifier_handles_early_return_and_mutations_in_if_and_match() {
+        // Negative: early return inside non-last `if` MUST NOT be skipped!
+        let bad_early_ret = r#"
+module BadEarlyRetIf
+
+verified total def sneaky_ret(x: Int64) -> res: Int64
+  ensures res == 1
+
+  if x == 0
+    return 999
+  end
+  1
+end
+"#;
+        verify_program(&check_str(bad_early_ret).unwrap(), &VerifyOptions::default())
+            .expect_err("early return inside non-last `if` MUST be modeled!");
+
+        // Positive: early return inside `if` guards subsequent division and proves ensures!
+        let ok_early_ret = r#"
+module OkEarlyRetIf
+
+verified total def guarded_by_if_ret(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures (b == 0 ==> res == 0)
+  ensures (b != 0 ==> res == a / b)
+
+  if b == 0
+    return 0
+  end
+  a / b
+end
+"#;
+        let outcome = verify_program(&check_str(ok_early_ret).unwrap(), &VerifyOptions::default())
+            .expect("early return in if should guard division and prove ensures");
+        assert!(outcome.is_verified());
+
+        // Negative: mutation of `mut` param inside `if` MUST NOT be dropped!
+        let bad_if_mut = r#"
+module BadIfMut
+
+struct Wallet
+  balance: UInt64
+end
+
+verified total def sneaky_mut!(mut w: Wallet, flag: Bool)
+  ensures w.balance == old(w.balance)
+
+  if flag
+    w.balance += 100
+  end
+end
+"#;
+        verify_program(&check_str(bad_if_mut).unwrap(), &VerifyOptions::default())
+            .expect_err("mutation of mut param inside `if` MUST NOT be ignored!");
+
+        // Positive: mutation of `mut` param inside `if` + return value binding!
+        let ok_if_mut = r#"
+module OkIfMut
+
+struct Wallet
+  balance: UInt64
+end
+
+verified total def maybe_credit!(mut w: Wallet, flag: Bool) -> res: UInt64
+  requires w.balance <= UInt64::MAX - 10
+  ensures (flag ==> w.balance == old(w.balance) + 10)
+  ensures (!flag ==> w.balance == old(w.balance))
+  ensures res == w.balance
+
+  if flag
+    w.balance += 10
+  end
+  w.balance
+end
+"#;
+        let outcome = verify_program(&check_str(ok_if_mut).unwrap(), &VerifyOptions::default())
+            .expect("conditional mut update + return binding should prove");
+        assert!(outcome.is_verified());
+
+        // Negative: mutation inside `if` setting divisor to 0 MUST fail div_safe!
+        let bad_if_div = r#"
+module BadIfDiv
+
+verified total def div_after_if_mut(x: Int64, flag: Bool) -> res: Int64
+  d = 1
+  if flag
+    d = 0
+  end
+  x / d
+end
+"#;
+        verify_program(&check_str(bad_if_div).unwrap(), &VerifyOptions::default())
+            .expect_err("divisor mutated to 0 inside `if` MUST fail div_safe!");
+
+        // Positive: divisor set to safe nonzero values in both branches passes!
+        let ok_if_div = r#"
+module OkIfDiv
+
+verified total def div_after_safe_if(x: Int64, flag: Bool) -> res: Int64
+  d = 1
+  if flag
+    d = 2
+  else
+    d = 3
+  end
+  x / d
+end
+"#;
+        verify_program(&check_str(ok_if_div).unwrap(), &VerifyOptions::default())
+            .expect("divisor set to 2 or 3 across branches should pass div_safe");
+
+        // Negative: mutation inside `match` setting divisor to 0 MUST fail div_safe!
+        let bad_match_mut_div = r#"
+module BadMatchMutDiv
+
+verified total def div_after_match_mut(x: Int64, mode: Int64) -> res: Int64
+  d = 1
+  match mode
+  when 0
+    d = 0
+  when _
+    d = 2
+  end
+  x / d
+end
+"#;
+        verify_program(&check_str(bad_match_mut_div).unwrap(), &VerifyOptions::default())
+            .expect_err("divisor mutated to 0 inside `match` MUST fail div_safe!");
+    }
+
+    #[test]
+    fn verifier_handles_while_and_for_loops_soundly() {
+        // Negative: while loop modifying local MUST NOT be skipped!
+        let bad_while_ensures = r#"
+module BadWhileEnsures
+
+verified total def loop_modifies_y() -> res: Int64
+  ensures res == 0
+
+  y = 0
+  while y < 10
+    y += 1
+  end
+  y
+end
+"#;
+        verify_program(&check_str(bad_while_ensures).unwrap(), &VerifyOptions::default())
+            .expect_err("while loop modifying y MUST NOT falsely prove res == 0!");
+
+        // Negative: division by zero inside while loop MUST be checked!
+        let bad_while_div = r#"
+module BadWhileDiv
+
+verified total def div_in_while(x: Int64) -> res: Int64
+  y = x
+  while y > 0
+    _z = 1 / 0
+    y -= 1
+  end
+  0
+end
+"#;
+        verify_program(&check_str(bad_while_div).unwrap(), &VerifyOptions::default())
+            .expect_err("division by zero inside while loop MUST fail verification!");
+
+        // Negative: `for` shadowing outer `i = 1` with `0..10` MUST fail div_safe!
+        let bad_for_shadow = r#"
+module BadForShadow
+
+verified total def div_by_for_var(x: Int64) -> res: Int64
+  requires x >= 0
+  i = 1
+  for i in 0..10
+    _z = x / i
+  end
+  0
+end
+"#;
+        verify_program(&check_str(bad_for_shadow).unwrap(), &VerifyOptions::default())
+            .expect_err("for loop var `0..10` shadowing `i = 1` MUST fail div_safe at i = 0!");
+
+        // Positive: `for i in 1..10` excludes 0 and -1 so `x / i` is safe!
+        let ok_for_range = r#"
+module OkForRange
+
+verified total def safe_for_div(x: Int64) -> res: Int64
+  for i in 1..10
+    _z = x / i
+  end
+  0
+end
+"#;
+        verify_program(&check_str(ok_for_range).unwrap(), &VerifyOptions::default())
+            .expect("for i in 1..10 excludes 0 and -1 so x / i should prove safe");
+
+        // Negative: loop-carried mutation inside `for` MUST fail div_safe!
+        let bad_for_carried = r#"
+module BadForCarried
+
+verified total def div_loop_carried(x: Int64) -> res: Int64
+  d = 1
+  for i in 1..10
+    _z = x / d
+    d = 0
+  end
+  0
+end
+"#;
+        verify_program(&check_str(bad_for_carried).unwrap(), &VerifyOptions::default())
+            .expect_err("loop-carried mutation `d = 0` inside `for` MUST fail div_safe!");
+
+        // Negative: post-loop mutation inside `for` MUST fail div_safe!
+        let bad_for_post = r#"
+module BadForPost
+
+verified total def div_post_for(x: Int64) -> res: Int64
+  d = 1
+  for i in 1..10
+    d = 0
+  end
+  x / d
+end
+"#;
+        verify_program(&check_str(bad_for_post).unwrap(), &VerifyOptions::default())
+            .expect_err("mutation `d = 0` inside `for` MUST fail subsequent `x / d`!");
+    }
+
+    #[test]
+    fn verifier_handles_mut_params_locals_ret_binding_and_mut_calls() {
+        // Positive: local binding before mut update + return value binding!
+        let ok_src = r#"
+module OkMutLocals
+
+struct Account
+  balance: UInt64
+end
+
+verified total def add_twice!(mut a: Account, x: UInt64) -> res: UInt64
+  requires a.balance <= UInt64::MAX - x - x
+  requires x <= 1000000
+  ensures a.balance == old(a.balance) + 2 * x
+  ensures res == a.balance
+
+  d = x + x
+  a.balance += d
+  a.balance
+end
+"#;
+        let outcome = verify_program(&check_str(ok_src).unwrap(), &VerifyOptions::default())
+            .expect("local binding before mut update + ret binding should prove");
+        assert!(outcome.is_verified());
+
+        // Negative: reassigning non-mut param `x = 999` before `a.balance += x` MUST NOT prove `old + x`!
+        let bad_shadow = r#"
+module BadMutShadow
+
+struct Account
+  balance: Int64
+end
+
+verified total def shadow_bug!(mut a: Account, x: Int64)
+  ensures a.balance == old(a.balance) + x
+
+  x = 999
+  a.balance += x
+end
+"#;
+        verify_program(&check_str(bad_shadow).unwrap(), &VerifyOptions::default())
+            .expect_err("reassigning local param `x = 999` MUST NOT satisfy `old(a.balance) + x`!");
+
+        // Negative: mut function returning wrong value MUST fail `ensures res == ...`!
+        let bad_ret = r#"
+module BadMutRet
+
+struct Account
+  balance: UInt64
+end
+
+verified total def bad_ret!(mut a: Account) -> res: UInt64
+  ensures res == 42
+
+  a.balance = 42
+  0
+end
+"#;
+        verify_program(&check_str(bad_ret).unwrap(), &VerifyOptions::default())
+            .expect_err("mut function returning 0 MUST fail `ensures res == 42`!");
+
+        // Negative: calling a mut helper MUST havoc `w` and MUST NOT inject contradictory ensures!
+        let bad_mut_call = r#"
+module BadMutCall
+
+struct Wallet
+  balance: UInt64
+end
+
+verified total def debit!(mut w: Wallet, amt: UInt64) -> res: UInt64
+  requires w.balance >= amt
+  ensures  w.balance == old(w.balance) - amt
+  ensures  res == w.balance
+
+  w.balance -= amt
+  w.balance
+end
+
+verified total def bogus_after_mut_call!(mut w: Wallet, amt: UInt64) -> res: Int64
+  requires w.balance >= amt
+  ensures  res == 999999
+
+  _r = debit!(mut w, amt)
+  0
+end
+"#;
+        verify_program(&check_str(bad_mut_call).unwrap(), &VerifyOptions::default())
+            .expect_err("calling a mut-param verified fn MUST NOT inject contradictory ensures!");
+
+        // Negative: calling debit! twice with only `w.balance >= amt` MUST fail second call requires!
+        let bad_double_debit = r#"
+module BadDoubleDebit
+
+struct Wallet
+  balance: UInt64
+end
+
+verified total def debit!(mut w: Wallet, amt: UInt64)
+  requires w.balance >= amt
+  ensures  w.balance == old(w.balance) - amt
+
+  w.balance -= amt
+end
+
+verified total def double_debit!(mut w: Wallet, amt: UInt64)
+  requires w.balance >= amt
+
+  debit!(mut w, amt)
+  debit!(mut w, amt)
+end
+"#;
+        verify_program(&check_str(bad_double_debit).unwrap(), &VerifyOptions::default())
+            .expect_err("second debit!(mut w, amt) after havocing w MUST fail requires!");
+    }
+
+    #[test]
+    fn verifier_checks_short_circuit_nested_exprs_and_fallbacks() {
+        // Positive: short-circuit `&&` and `||` guard division on RHS!
+        let ok_sc = r#"
+module OkShortCircuit
+
+verified total def guarded_and(a: Int64, b: Int64) -> res: Bool
+  requires !(a == Int64::MIN && b == -1)
+
+  b != 0 && (a / b) > 0
+end
+
+verified total def guarded_or(a: Int64, b: Int64) -> res: Bool
+  requires !(a == Int64::MIN && b == -1)
+
+  b == 0 || (a / b) > 0
+end
+"#;
+        let outcome = verify_program(&check_str(ok_sc).unwrap(), &VerifyOptions::default())
+            .expect("short-circuit && and || should guard RHS division");
+        assert!(outcome.is_verified());
+
+        // Negative: division by zero inside Index, OrControl, and Defer MUST fail!
+        let bad_index_div = r#"
+module BadIndexDiv
+
+verified total def idx_div(arr: Array[Int64], b: Int64) -> res: Int64
+  arr[10 / b]
+end
+"#;
+        verify_program(&check_str(bad_index_div).unwrap(), &VerifyOptions::default())
+            .expect_err("unguarded division inside index expression MUST fail!");
+
+        let bad_or_ret = r#"
+module BadOrRet
+
+verified total def or_ret_sneaky(opt: Int64?) -> res: Int64
+  ensures res == 1
+
+  _x = opt or return 999
+  1
+end
+"#;
+        verify_program(&check_str(bad_or_ret).unwrap(), &VerifyOptions::default())
+            .expect_err("`opt or return 999` MUST NOT falsely prove `ensures res == 1`!");
+
+        let bad_tuple_assign = r#"
+module BadTupleAssign
+
+verified total def tuple_zero_div(x: Int64) -> res: Int64
+  a = 1
+  b = 1
+  a, b = (0, 2)
+  x / a
+end
+"#;
+        verify_program(&check_str(bad_tuple_assign).unwrap(), &VerifyOptions::default())
+            .expect_err("tuple assignment setting divisor to 0 MUST fail div_safe!");
+
+        // Negative: `x in arr` fallback MUST NOT be `Bool(false)`!
+        let bad_in_arr = r#"
+module BadInArr
+
+verified total def fake_not_in(x: Int64, arr: Array[Int64]) -> res: Bool
+  ensures !res
+
+  x in arr
+end
+"#;
+        verify_program(&check_str(bad_in_arr).unwrap(), &VerifyOptions::default())
+            .expect_err("`x in arr` MUST NOT lower to Bool(false) and prove `!(x in arr)`!");
+
+        let bad_in_div = r#"
+module BadInDiv
+
+verified total def div_under_in(x: Int64, arr: Array[Int64]) -> res: Int64
+  if x in arr
+    1 / 0
+  else
+    0
+  end
+end
+"#;
+        verify_program(&check_str(bad_in_div).unwrap(), &VerifyOptions::default())
+            .expect_err("`if x in arr { 1 / 0 }` MUST NOT be proved vacuously safe!");
+
+        // Negative: enum match MUST NOT take first arm unconditionally!
+        let bad_enum_match = r#"
+module BadEnumMatch
+
+enum Color = Red | Blue
+
+verified total def color_code(c: Color) -> res: Int64
+  ensures res == 1
+
+  match c
+  when Color::Red
+    1
+  when Color::Blue
+    2
+  end
+end
+"#;
+        verify_program(&check_str(bad_enum_match).unwrap(), &VerifyOptions::default())
+            .expect_err("enum match MUST NOT take first arm unconditionally!");
+
+        // Negative: `if x = opt` (IfCond::Binding) MUST NOT alias outer `x = 1`!
+        let bad_if_bind = r#"
+module BadIfBind
+
+verified total def if_bind_shadow(opt: Int64?) -> res: Int64
+  x = 1
+  if x = opt
+    10 / x
+  else
+    0
+  end
+end
+"#;
+        verify_program(&check_str(bad_if_bind).unwrap(), &VerifyOptions::default())
+            .expect_err("`if x = opt` MUST havoc `x` and fail `10 / x`!");
+    }
+
+    #[test]
+    fn verifier_checks_recursion_named_args_methods_and_return_refinements() {
+        // Negative: recursive call violating `requires` MUST fail!
+        let bad_rec_req = r#"
+module BadRecReq
+
+verified total def bad_rec(n: Int64) -> res: Int64
+  requires n >= 0
+  decreases n
+  ensures res >= 0
+
+  if n == 0
+    0
+  else
+    bad_rec(n - 10)
+  end
+end
+"#;
+        verify_program(&check_str(bad_rec_req).unwrap(), &VerifyOptions::default())
+            .expect_err("recursive call violating `requires n >= 0` MUST fail!");
+
+        // Negative: recursive fn without `decreases` MUST fail (prevents circular `ensures false`)!
+        let bad_rec_no_dec = r#"
+module BadRecNoDec
+
+verified total def circular_proof(n: Int64) -> res: Int64
+  requires n >= 0
+  ensures res == 42
+
+  circular_proof(n)
+end
+"#;
+        verify_program(&check_str(bad_rec_no_dec).unwrap(), &VerifyOptions::default())
+            .expect_err("recursive verified fn without `decreases` MUST fail!");
+
+        // Positive: well-founded recursive fn WITH `decreases n` passes!
+        let ok_rec = r#"
+module OkRec
+
+verified total def count_down(n: Int64) -> res: Int64
+  requires n >= 0
+  decreases n
+  ensures res == 0
+
+  if n == 0
+    0
+  else
+    count_down(n - 1)
+  end
+end
+"#;
+        let outcome = verify_program(&check_str(ok_rec).unwrap(), &VerifyOptions::default())
+            .expect("well-founded recursive fn with decreases should verify");
+        assert!(outcome.is_verified());
+
+        // Negative: non-decreasing `decreases n` MUST fail!
+        let bad_rec_dec = r#"
+module BadRecDec
+
+verified total def bad_dec(n: Int64) -> res: Int64
+  requires n >= 0
+  decreases n
+  ensures res == 0
+
+  if n == 0
+    0
+  else
+    bad_dec(n)
+  end
+end
+"#;
+        verify_program(&check_str(bad_rec_dec).unwrap(), &VerifyOptions::default())
+            .expect_err("non-decreasing recursive call MUST fail `decreases` check!");
+
+        // Negative: named arguments swapped MUST check the right parameter!
+        let bad_named_args = r#"
+module BadNamedArgs
+
+verified total def div_req(a: Int64, b: Int64) -> res: Int64
+  requires b != 0 && !(a == Int64::MIN && b == -1)
+  a / b
+end
+
+verified total def call_bad() -> res: Int64
+  div_req(b: 0, a: 10)
+end
+"#;
+        verify_program(&check_str(bad_named_args).unwrap(), &VerifyOptions::default())
+            .expect_err("swapped named args `div_req(b: 0, a: 10)` MUST fail `requires b != 0`!");
+
+        // Positive: valid swapped named args passes!
+        let ok_named_args = r#"
+module OkNamedArgs
+
+verified total def div_req(a: Int64, b: Int64) -> res: Int64
+  requires b != 0 && !(a == Int64::MIN && b == -1)
+  ensures res == a / b
+  a / b
+end
+
+verified total def call_ok() -> res: Int64
+  ensures res == 5
+  div_req(b: 2, a: 10)
+end
+"#;
+        verify_program(&check_str(ok_named_args).unwrap(), &VerifyOptions::default())
+            .expect("valid swapped named args should prove");
+
+        // Negative: refined return type MUST be proved!
+        let bad_ret_ref = r#"
+module BadRetRef
+
+type NonZeroI64 = Int64 where self != 0
+
+verified total def bad_mk_nz(x: Int64) -> res: NonZeroI64
+  0
+end
+"#;
+        verify_program(&check_str(bad_ret_ref).unwrap(), &VerifyOptions::default())
+            .expect_err("returning 0 for NonZeroI64 MUST fail return refinement check!");
+
+        // Positive: valid refined return type passes!
+        let ok_ret_ref = r#"
+module OkRetRef
+
+type NonZeroI64 = Int64 where self != 0
+
+verified total def ok_mk_nz(x: Int64) -> res: NonZeroI64
+  requires x > 0
+  x
+end
+"#;
+        verify_program(&check_str(ok_ret_ref).unwrap(), &VerifyOptions::default())
+            .expect("returning positive x for NonZeroI64 should prove");
+
+        // Negative: method call `obj.helper(x)` MUST NOT mis-resolve to free fn `helper(x)`!
+        let bad_method_collision = r#"
+module BadMethodCollision
+
+struct Boxed
+  val: Int64
+end
+
+impl Boxed
+  def helper(x: Int64) -> Int64
+    @val + x
+  end
+end
+
+verified total def helper(x: Int64) -> res: Int64
+  ensures res == 42
+  42
+end
+
+verified total def use_boxed(b: Boxed, x: Int64) -> res: Int64
+  ensures res == 42
+  b.helper(x)
+end
+"#;
+        verify_program(
+            &check_str(bad_method_collision).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("b.helper(x) MUST NOT mis-resolve to free fn helper(x) and prove res == 42!");
+    }
+
+    #[test]
+    fn verifier_checks_narrow_int_div_overflow_consts_exact_casts_and_impls() {
+        // Negative: Int32::MIN / -1 and Int8::MIN / -1 MUST fail without overflow guard!
+        let bad_i32_div = r#"
+module BadI32Div
+
+verified total def bad_div32(a: Int32, b: Int32) -> res: Int32
+  requires b != 0
+  a / b
+end
+"#;
+        let err32 = verify_program(&check_str(bad_i32_div).unwrap(), &VerifyOptions::default())
+            .expect_err("Int32::MIN / -1 MUST fail division safety!");
+        assert!(err32[0].message.contains("-2147483648"));
+
+        let bad_i8_div = r#"
+module BadI8Div
+
+verified total def bad_div8(a: Int8, b: Int8) -> res: Int8
+  requires b != 0
+  a / b
+end
+"#;
+        let err8 = verify_program(&check_str(bad_i8_div).unwrap(), &VerifyOptions::default())
+            .expect_err("Int8::MIN / -1 MUST fail division safety!");
+        assert!(err8[0].message.contains("-128"));
+
+        // Positive: guarded Int32 division + refined UInt8 bounds + module const!
+        let ok_narrow_const = r#"
+module OkNarrowConst
+
+const MIN_HEADER: Int64 = 14
+
+type PosU8 = UInt8 where self > 0
+
+verified total def safe_div32(a: Int32, b: Int32) -> res: Int32
+  requires b != 0 && !(a == Int32::MIN && b == -1)
+  a / b
+end
+
+verified total def pos_u8_bounds(b: PosU8) -> res: Int64
+  ensures res >= 1 && res <= 255
+  b.to_int
+end
+
+verified total def check_header(n: Int64) -> res: Int64
+  ensures res >= 0
+
+  return 0 if n < MIN_HEADER
+  n - 14
+end
+"#;
+        let outcome = verify_program(
+            &check_str(ok_narrow_const).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect("guarded Int32 div, refined UInt8 bounds, and module const should prove");
+        assert!(outcome.is_verified());
+
+        // Negative: verified method inside `impl` with false postcondition MUST fail!
+        let bad_impl = r#"
+module BadImplVerify
+
+struct Counter
+  val: Int64
+end
+
+impl Counter
+  verified total def bad_inc!(delta: Int64)
+    requires delta > 0
+    ensures @val == old(@val) + delta
+
+    @val -= delta
+  end
+end
+"#;
+        verify_program(&check_str(bad_impl).unwrap(), &VerifyOptions::default())
+            .expect_err("false postcondition on verified `impl` method MUST fail!");
+
+        // Positive: verified method inside `impl` with valid postcondition passes!
+        let ok_impl = r#"
+module OkImplVerify
+
+struct Counter
+  val: Int64
+end
+
+impl Counter
+  verified total def inc!(delta: Int64)
+    requires delta >= 0
+    ensures @val == old(@val) + delta
+
+    @val += delta
+  end
+end
+"#;
+        let outcome = verify_program(&check_str(ok_impl).unwrap(), &VerifyOptions::default())
+            .expect("valid verified `impl` method should prove");
+        assert!(outcome.is_verified());
+
+        // Negative: `.to_u64_exact` on potentially negative Int64 MUST fail bounds check!
+        let bad_exact_cast = r#"
+module BadExactCast
+
+verified total def bad_cast(x: Int64) -> res: UInt64
+  x.to_u64_exact
+end
+"#;
+        verify_program(
+            &check_str(bad_exact_cast).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("`.to_u64_exact` on unguarded signed Int64 MUST fail!");
+    }
+
+    #[test]
+    fn specs_hash_is_span_independent_covers_impl_and_const_and_escapes_json() {
+        let v1 = r#"
+module HashTest
+
+const LIMIT: Int64 = 10
+
+struct Counter
+  val: Int64
+end
+
+impl Counter
+  verified total def inc!(d: Int64)
+    requires d >= 0 && d <= LIMIT
+    ensures @val == old(@val) + d
+    @val += d
+  end
+end
+"#;
+        // Same specs, added comments + whitespace + different body formatting
+        let v1_commented = r#"
+# Extra comment shifting all byte spans!
+
+module HashTest
+
+const LIMIT: Int64 = 10
+
+struct Counter
+  val: Int64
+end
+
+impl Counter
+  verified total def inc!(d: Int64)
+    requires d >= 0 && d <= LIMIT
+    ensures @val == old(@val) + d
+    # body comment
+    @val += d
+  end
+end
+"#;
+        // Tamper with `const LIMIT`
+        let v2_const = v1.replace("const LIMIT: Int64 = 10", "const LIMIT: Int64 = 999");
+        // Tamper with `impl` method contract
+        let v3_impl = v1.replace("ensures @val == old(@val) + d", "ensures true");
+
+        let h1 = audit_program(&check_str(v1).unwrap()).specs_hash;
+        let h1_c = audit_program(&check_str(v1_commented).unwrap()).specs_hash;
+        let h2 = audit_program(&check_str(&v2_const).unwrap()).specs_hash;
+        let h3 = audit_program(&check_str(&v3_impl).unwrap()).specs_hash;
+
+        assert_eq!(h1, h1_c, "comments/span shifts must not cause specs.lock drift");
+        assert_ne!(h1, h2, "const change must invalidate specs.lock");
+        assert_ne!(h1, h3, "impl method contract tampering must invalidate specs.lock");
+
+        // Verify JSON escaping handles newlines and tabs
+        let report = AuditReport {
+            module: "M".to_string(),
+            verified_fns: 0,
+            total_fns: 0,
+            specs_hash: "abc".to_string(),
+            entries: vec![AuditEntry {
+                kind: "trusted_block".to_string(),
+                name: "f".to_string(),
+                reason: "line1\n\t\"quoted\"".to_string(),
+                span: Span::default(),
+            }],
+        };
+        let json = report.to_json();
+        assert!(json.contains("line1\\n\\t\\\"quoted\\\""));
+    }
+
+    #[test]
+    fn verifier_guard_stack_never_leaks_and_impl_calls_check_requires_and_recursion() {
+        // 1. Negative: `OrControl` inside `||` RHS MUST NOT corrupt guard stack and leak `!flag`!
+        let bad_guard_leak_or = r#"
+module BadGuardLeakOr
+
+verified total def sneaky(flag: Bool, a: UInt64, b: UInt64) -> res: Int64
+  _c = flag || ((a.checked_add(b) or return 0) > 0)
+  if flag
+    1 / 0
+  else
+    0
+  end
+end
+"#;
+        verify_program(
+            &check_str(bad_guard_leak_or).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("guard pushed by OrControl inside `||` RHS MUST NOT leak `!flag`!");
+
+        // 1b. Negative: `if ... return` inside `||` RHS MUST NOT leak `!flag`!
+        let bad_guard_leak_if = r#"
+module BadGuardLeakIf
+
+verified total def sneaky_if(flag: Bool, b: Int64) -> res: Int64
+  _c = flag || ((if b == 0 then return 0 else 1 end) > 0)
+  if flag
+    1 / 0
+  else
+    0
+  end
+end
+"#;
+        verify_program(
+            &check_str(bad_guard_leak_if).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("guard pushed by `if ... return` inside `||` RHS MUST NOT leak `!flag`!");
+
+        // 2. Negative: calling a verified `impl` method with a bad arg MUST fail call-site `requires`!
+        let bad_impl_call = r#"
+module BadImplCallReq
+
+struct Meter
+  limit: Int64
+end
+
+impl Meter
+  verified total def scale(factor: Int64) -> res: Int64
+    requires factor > 0
+    ensures  res == @limit * factor
+    @limit * factor
+  end
+end
+
+verified total def call_bad(m: Meter) -> res: Int64
+  m.scale(0)
+end
+"#;
+        let err = verify_program(&check_str(bad_impl_call).unwrap(), &VerifyOptions::default())
+            .expect_err("calling verified impl method with factor=0 MUST fail call precondition!");
+        assert!(err[0].message.contains("Meter.scale"));
+
+        // 2b. Positive: calling a verified `impl` method with valid arg proves both requires and ensures!
+        let ok_impl_call = r#"
+module OkImplCallReq
+
+struct Meter
+  limit: Int64
+end
+
+impl Meter
+  verified total def scale(factor: Int64) -> res: Int64
+    requires factor > 0
+    ensures  res == @limit * factor
+    @limit * factor
+  end
+end
+
+verified total def call_ok(m: Meter) -> res: Int64
+  requires m.limit >= 0
+  ensures  res == m.limit * 2
+  m.scale(2)
+end
+"#;
+        let outcome = verify_program(&check_str(ok_impl_call).unwrap(), &VerifyOptions::default())
+            .expect("valid call to verified impl method should prove");
+        assert!(outcome.is_verified());
+
+        // 2c. Negative: unguarded recursive `impl` method (implicit `self` call) MUST fail!
+        let bad_impl_rec = r#"
+module BadImplRec
+
+struct Counter
+  val: Int64
+end
+
+impl Counter
+  verified total def loop_forever(n: Int64) -> res: Int64
+    requires n >= 0
+    ensures  res == 42
+    loop_forever(n)
+  end
+end
+"#;
+        verify_program(&check_str(bad_impl_rec).unwrap(), &VerifyOptions::default())
+            .expect_err("unguarded recursive impl method MUST fail termination check!");
+
+        // 2d. Negative: recursive `impl` method violating `requires` MUST fail!
+        let bad_impl_rec_req = r#"
+module BadImplRecReq
+
+struct Counter
+  val: Int64
+end
+
+impl Counter
+  verified total def rec_bad_req(n: Int64) -> res: Int64
+    requires n >= 0
+    decreases n
+    ensures  res >= 0
+    if n == 0
+      0
+    else
+      rec_bad_req(n - 5)
+    end
+  end
+end
+"#;
+        verify_program(&check_str(bad_impl_rec_req).unwrap(), &VerifyOptions::default())
+            .expect_err("recursive impl method violating `requires n >= 0` MUST fail!");
     }
 }

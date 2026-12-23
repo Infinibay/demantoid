@@ -260,7 +260,7 @@ end
 
 pub def decode_frame(buf: Array[UInt8], offset: Int64) -> Result[(WsFrame, Int64), IoError]
   total = buf.size.to_int
-  if offset < 0 || offset + 2 > total
+  if offset < 0 || total < 2 || offset > total - 2
     return Err(IoError.unexpected_eof("WS frame truncated (need at least 2 bytes)"))
   end
   b0 = buf[offset]
@@ -285,13 +285,13 @@ pub def decode_frame(buf: Array[UInt8], offset: Int64) -> Result[(WsFrame, Int64
   plen = len7
 
   if len7 == 126
-    if pos + 2 > total
+    if total - pos < 2
       return Err(IoError.unexpected_eof("WS truncated 16-bit payload length"))
     end
     plen = (buf[pos].to_i64 * 256) + buf[pos + 1].to_i64
     pos += 2
   elsif len7 == 127
-    if pos + 8 > total
+    if total - pos < 8
       return Err(IoError.unexpected_eof("WS truncated 64-bit payload length"))
     end
     if (buf[pos] & 0x80_u8) != 0_u8
@@ -309,14 +309,14 @@ pub def decode_frame(buf: Array[UInt8], offset: Int64) -> Result[(WsFrame, Int64
 
   mk = WsMaskKey.none
   if masked
-    if pos + 4 > total
+    if total - pos < 4
       return Err(IoError.unexpected_eof("WS truncated masking key"))
     end
     mk = WsMaskKey.new(k0: buf[pos], k1: buf[pos + 1], k2: buf[pos + 2], k3: buf[pos + 3])
     pos += 4
   end
 
-  if pos + plen > total
+  if plen < 0 || plen > total - pos
     return Err(IoError.unexpected_eof("WS frame payload truncated (need #{plen} bytes)"))
   end
 

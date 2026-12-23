@@ -421,12 +421,17 @@ pub def base32_decode(s: Str) -> Result[Array[UInt8], ParseError]
   acc: UInt64 = 0_u64
   bits = 0
   data_syms = 0
+  pad_count = 0
   seen_pad = false
   i = 0
   while i < len
     b = s.byte_at(i)
     if b == 61_u8
       seen_pad = true
+      pad_count += 1
+      if pad_count > 6
+        return Err(ParseError.at(i, "base32_decode: excess padding characters"))
+      end
       i += 1
       next
     end
@@ -453,6 +458,9 @@ pub def base32_decode(s: Str) -> Result[Array[UInt8], ParseError]
   rem = data_syms % 8
   if rem == 1 || rem == 3 || rem == 6
     return Err(ParseError.at(len, "base32_decode: invalid trailing base32 quantum"))
+  end
+  if seen_pad && (data_syms == 0 || ((data_syms + pad_count) % 8) != 0)
+    return Err(ParseError.at(len, "base32_decode: invalid padding length"))
   end
   Ok(out)
 end
