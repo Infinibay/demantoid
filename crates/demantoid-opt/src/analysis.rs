@@ -85,6 +85,7 @@ struct SharedIndex<'a> {
     extern_libs: HashSet<String>,
     extern_methods: HashSet<String>,
     droppable_types: HashSet<String>,
+    fn_param_names: HashMap<String, Vec<String>>,
     fn_mut_param_indices: HashMap<String, Vec<(usize, String)>>,
 }
 
@@ -114,6 +115,7 @@ struct LocalFnAnalysis {
     readonly_params: HashSet<String>,
     mut_params: Vec<(usize, String)>,
     aliased_call_targets: Vec<(String, usize)>,
+    mut_alias_edges: Vec<((String, usize), (String, usize))>,
     vectorizable_loops: Vec<CandidateVecLoop>,
     parallel_loops: Vec<CandidateParLoop>,
 }
@@ -157,6 +159,7 @@ pub fn analyze_program(
     let mut known_fns = HashSet::new();
     let mut known_free_fns = HashSet::new();
     let mut methods_by_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut fn_param_names: HashMap<String, Vec<String>> = HashMap::new();
     let mut fn_mut_param_indices: HashMap<String, Vec<(usize, String)>> = HashMap::new();
 
     for f in &collected {
@@ -170,15 +173,18 @@ pub fn analyze_program(
                 .push(f.key.clone());
         }
         let mut reg_idx = 0usize;
+        let mut pnames = Vec::new();
         let mut muts = Vec::new();
         for p in &f.decl.params {
             if let Param::Regular { mode, name, .. } = p {
+                pnames.push(name.clone());
                 if *mode == ParamMode::Mut {
                     muts.push((reg_idx, name.clone()));
                 }
                 reg_idx += 1;
             }
         }
+        fn_param_names.insert(f.key.clone(), pnames);
         if !muts.is_empty() {
             fn_mut_param_indices.insert(f.key.clone(), muts);
         }
@@ -214,6 +220,7 @@ pub fn analyze_program(
         extern_libs,
         extern_methods,
         droppable_types,
+        fn_param_names,
         fn_mut_param_indices,
     };
 
@@ -323,11 +330,25 @@ pub fn analyze_program(
         }
     }
 
-    // Aggregate call-site mut aliasing violations across the whole program.
+    // Aggregate call-site mut aliasing violations across the whole program,
+    // and propagate aliasing transitively through forwarding calls (`outer(mut p, mut q)` -> `inner(mut p, mut q)`).
     let mut aliased_mut_params: HashSet<(String, usize)> = HashSet::new();
+    let mut alias_edges: Vec<((String, usize), (String, usize))> = Vec::new();
     for l in &locals {
         for pair in &l.aliased_call_targets {
             aliased_mut_params.insert(pair.clone());
+        }
+        alias_edges.extend(l.mut_alias_edges.iter().cloned());
+    }
+    loop {
+        let mut changed = false;
+        for (src, dst) in &alias_edges {
+            if aliased_mut_params.contains(src) && aliased_mut_params.insert(dst.clone()) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -763,7 +784,6 @@ fn is_readonly_aggregate_method(name: &str) -> bool {
             | "err?"
             | "is_ok?"
             | "is_err?"
-            | "unwrap"
             | "unwrap_or"
     )
 }
@@ -848,9 +868,11 @@ struct FnWalker<'a> {
     has_droppable_local: bool,
     local_types: HashMap<String, Ty>,
     param_names: HashSet<String>,
+    mut_param_idx_by_name: HashMap<String, usize>,
     borrow_params: HashSet<String>,
     mutated_params: HashSet<String>,
     aliased_call_targets: Vec<(String, usize)>,
+    mut_alias_edges: Vec<((String, usize), (String, usize))>,
     vectorizable_loops: Vec<CandidateVecLoop>,
     parallel_loops: Vec<CandidateParLoop>,
     // Track simple local scalar initializations for loop analysis: var -> (init_expr, inferred_ty)
@@ -862,9 +884,13 @@ impl<'a> FnWalker<'a> {
         let mut purity = Purity::Pure;
         let mut local_types = HashMap::new();
         let mut param_names = HashSet::new();
+        let mut mut_param_idx_by_name = HashMap::new();
         let mut borrow_params = HashSet::new();
 
-        if f.decl.modifiers.trusted_reason.is_some() || f.decl.body.is_none() {
+        if f.decl.modifiers.trusted_reason.is_some()
+            || f.decl.body.is_none()
+            || (cfg.runtime_contracts && !f.decl.contracts.is_empty())
+        {
             purity = Purity::Impure;
         }
         if let Some(owner) = &f.owner {
@@ -887,6 +913,7 @@ impl<'a> FnWalker<'a> {
             );
         }
 
+        let mut reg_p_idx = 0usize;
         for p in &f.decl.params {
             match p {
                 Param::Regular { mode, name, ty, .. } => {
@@ -898,11 +925,15 @@ impl<'a> FnWalker<'a> {
                     } else if !is_scalar_ty(&rty) {
                         purity = purity.meet(Purity::ReadOnly);
                     }
+                    if *mode == ParamMode::Mut {
+                        mut_param_idx_by_name.insert(name.clone(), reg_p_idx);
+                    }
                     if *mode == ParamMode::Borrow {
                         borrow_params.insert(name.clone());
                     }
                     param_names.insert(name.clone());
                     local_types.insert(name.clone(), rty);
+                    reg_p_idx += 1;
                 }
                 Param::Uses { items, .. } => {
                     for it in items {
@@ -941,9 +972,11 @@ impl<'a> FnWalker<'a> {
             has_droppable_local: false,
             local_types,
             param_names,
+            mut_param_idx_by_name,
             borrow_params,
             mutated_params: HashSet::new(),
             aliased_call_targets: Vec::new(),
+            mut_alias_edges: Vec::new(),
             vectorizable_loops: Vec::new(),
             parallel_loops: Vec::new(),
             var_inits: HashMap::new(),
@@ -1341,18 +1374,40 @@ impl<'a> FnWalker<'a> {
                         self.walk_guard(g);
                     }
                 }
-                StmtKind::While { cond, body, .. } => {
+                StmtKind::While {
+                    cond,
+                    contracts,
+                    body,
+                } => {
                     self.has_loops = true;
                     if self.loop_depth > 0 {
                         self.has_nested_loops = true;
                     }
+                    let prior_locals: HashSet<String> = self.local_types.keys().cloned().collect();
                     self.walk_expr(cond);
+                    if self.cfg.runtime_contracts && !contracts.is_empty() {
+                        self.has_trapping = true;
+                        self.purity = Purity::Impure;
+                        for c in contracts {
+                            self.walk_expr(&c.expr);
+                        }
+                    }
                     self.loop_depth += 1;
                     self.walk_stmts(body, false);
                     self.loop_depth -= 1;
 
-                    if allow_loop_patterns && self.loop_depth == 0 {
-                        self.analyze_while_loop(stmt.span, cond, body, &stmts[..idx], &block_inits);
+                    if allow_loop_patterns
+                        && self.loop_depth == 0
+                        && !(self.cfg.runtime_contracts && !contracts.is_empty())
+                    {
+                        self.analyze_while_loop(
+                            stmt.span,
+                            cond,
+                            body,
+                            &stmts[..idx],
+                            &block_inits,
+                            &prior_locals,
+                        );
                     }
                 }
                 StmtKind::Defer(body) => {
@@ -1545,6 +1600,12 @@ impl<'a> FnWalker<'a> {
             ExprKind::Binary { op, left, right } => {
                 self.walk_expr(left);
                 self.walk_expr(right);
+                if matches!(op, BinOp::Div | BinOp::Rem) {
+                    let lt = self.infer_expr_ty(left);
+                    if !matches!(lt.base_ty(), Ty::Float64 | Ty::Float32) {
+                        self.has_trapping = true;
+                    }
+                }
                 if *op == BinOp::Shl {
                     let lt = self.infer_expr_ty(left);
                     if !is_int_ty(&lt) {
@@ -1610,11 +1671,9 @@ impl<'a> FnWalker<'a> {
                     self.purity = Purity::Impure;
                     return;
                 }
-                if is_scalar_ty(&bty) && is_pure_math_method(field) {
-                    return;
-                }
-                if is_readonly_aggregate_method(field) {
-                    self.purity = self.purity.meet(Purity::ReadOnly);
+                if matches!(field.as_str(), "unwrap" | "unwrap_err") {
+                    self.has_trapping = true;
+                    self.purity = Purity::Impure;
                     return;
                 }
                 if let Ty::Struct { name, .. } = &bty {
@@ -1633,6 +1692,13 @@ impl<'a> FnWalker<'a> {
                         self.callees.insert(mkey);
                         return;
                     }
+                }
+                if is_scalar_ty(&bty) && is_pure_math_method(field) {
+                    return;
+                }
+                if is_readonly_aggregate_method(field) {
+                    self.purity = self.purity.meet(Purity::ReadOnly);
+                    return;
                 }
                 if let Some(candidates) = self.index.methods_by_name.get(field) {
                     for c in candidates {
@@ -1668,6 +1734,7 @@ impl<'a> FnWalker<'a> {
             ExprKind::Index { base, index } => {
                 self.walk_expr(base);
                 self.walk_expr(index);
+                self.has_trapping = true;
                 self.purity = self.purity.meet(Purity::ReadOnly);
             }
             ExprKind::If {
@@ -1771,9 +1838,6 @@ impl<'a> FnWalker<'a> {
                     self.purity = Purity::Impure;
                     return;
                 }
-                if is_pure_math_method(name) {
-                    return;
-                }
                 if let Some(owner) = &self.f.owner {
                     let mkey = format!("{owner}::{name}");
                     if self.index.known_fns.contains(&mkey) {
@@ -1785,6 +1849,9 @@ impl<'a> FnWalker<'a> {
                 if self.index.known_free_fns.contains(name) {
                     self.callees.insert(name.clone());
                     self.check_call_mut_aliasing(name, None, args);
+                    return;
+                }
+                if is_pure_math_method(name) {
                     return;
                 }
                 // Unknown call -> conservatively Impure.
@@ -1845,15 +1912,13 @@ impl<'a> FnWalker<'a> {
                     self.purity = Purity::Impure;
                     return;
                 }
+                if matches!(field.as_str(), "unwrap" | "unwrap_err") {
+                    self.has_trapping = true;
+                    self.purity = Purity::Impure;
+                    return;
+                }
                 if matches!(field.as_str(), "times" | "each" | "map" | "filter" | "fold") {
                     self.has_loops = true;
-                }
-                if is_scalar_ty(&bty) && is_pure_math_method(field) {
-                    return;
-                }
-                if is_readonly_aggregate_method(field) {
-                    self.purity = self.purity.meet(Purity::ReadOnly);
-                    return;
                 }
                 if let Ty::Struct { name, .. } = &bty {
                     let mkey = format!("{name}::{field}");
@@ -1862,6 +1927,13 @@ impl<'a> FnWalker<'a> {
                         self.check_call_mut_aliasing(&mkey, Some(base), args);
                         return;
                     }
+                }
+                if is_scalar_ty(&bty) && is_pure_math_method(field) {
+                    return;
+                }
+                if is_readonly_aggregate_method(field) {
+                    self.purity = self.purity.meet(Purity::ReadOnly);
+                    return;
                 }
                 if let Some(candidates) = self.index.methods_by_name.get(field) {
                     for c in candidates {
@@ -1903,9 +1975,30 @@ impl<'a> FnWalker<'a> {
         let Some(mut_params) = self.index.fn_mut_param_indices.get(callee_key) else {
             return;
         };
+        // Resolve positional + named arguments into formal parameter order.
+        let pnames = self.index.fn_param_names.get(callee_key);
+        let formal_len = pnames.map_or(args.len(), |v| v.len().max(args.len()));
+        let mut ordered: Vec<Option<&Arg>> = vec![None; formal_len];
+        let mut pos_idx = 0usize;
+        for a in args {
+            if let Some(ref aname) = a.name {
+                if let Some(idx) = pnames.and_then(|v| v.iter().position(|n| n == aname)) {
+                    ordered[idx] = Some(a);
+                    continue;
+                }
+            }
+            while pos_idx < ordered.len() && ordered[pos_idx].is_some() {
+                pos_idx += 1;
+            }
+            if pos_idx < ordered.len() {
+                ordered[pos_idx] = Some(a);
+                pos_idx += 1;
+            }
+        }
+
         let recv_root = receiver.and_then(expr_root_ident);
         for &(p_idx, _) in mut_params {
-            let Some(arg) = args.get(p_idx) else {
+            let Some(arg) = ordered.get(p_idx).copied().flatten() else {
                 continue;
             };
             let Some(arg_root) = expr_root_ident(&arg.value) else {
@@ -1916,16 +2009,27 @@ impl<'a> FnWalker<'a> {
             if self.borrow_params.contains(arg_root) {
                 self.mutated_params.insert(arg_root.to_string());
             }
+            // If this mut argument forwards one of the caller's own `mut` params,
+            // propagate aliasing from caller -> callee!
+            if let Some(&caller_p_idx) = self.mut_param_idx_by_name.get(arg_root) {
+                self.mut_alias_edges.push((
+                    (self.f.key.clone(), caller_p_idx),
+                    (callee_key.to_string(), p_idx),
+                ));
+            }
             let mut aliases = false;
             if let Some(rr) = recv_root {
                 if rr == arg_root {
                     aliases = true;
                 }
             }
-            for (other_idx, other_arg) in args.iter().enumerate() {
+            for (other_idx, other_arg_opt) in ordered.iter().enumerate() {
                 if other_idx == p_idx {
                     continue;
                 }
+                let Some(other_arg) = other_arg_opt else {
+                    continue;
+                };
                 match expr_root_ident(&other_arg.value) {
                     Some(oroot) if oroot == arg_root => {
                         aliases = true;
@@ -1951,6 +2055,7 @@ impl<'a> FnWalker<'a> {
         body: &[Stmt],
         prior_stmts: &[Stmt],
         block_inits: &HashMap<String, (Expr, Ty)>,
+        prior_locals: &HashSet<String>,
     ) {
         if body.len() < 2 {
             return;
@@ -1992,7 +2097,8 @@ impl<'a> FnWalker<'a> {
 
         // 4. Vectorizability check: pure/numeric body with no control jumps/defer/trusted/impure calls.
         let mut loop_callees = Vec::new();
-        let is_vec_safe = self.is_body_vectorizable(inner_body, &mut loop_callees);
+        let is_vec_safe = self.is_expr_loop_pure(&end_expr, &mut loop_callees)
+            && self.is_body_vectorizable(inner_body, &mut loop_callees);
         if is_vec_safe {
             self.vectorizable_loops.push(CandidateVecLoop {
                 span: loop_span,
@@ -2005,6 +2111,16 @@ impl<'a> FnWalker<'a> {
             return;
         }
 
+        // Parallel reduction codegen requires Int64 induction variable.
+        let idx_ty = block_inits
+            .get(&idx_var)
+            .map(|(_, t)| t.clone())
+            .or_else(|| self.local_types.get(&idx_var).cloned())
+            .unwrap_or(Ty::Unknown);
+        if !matches!(idx_ty.base_ty(), Ty::Int64) {
+            return;
+        }
+
         let start_expr = match block_inits.get(&idx_var) {
             Some((e, _)) => e.clone(),
             None => match find_last_assign_expr(prior_stmts, &idx_var) {
@@ -2013,14 +2129,16 @@ impl<'a> FnWalker<'a> {
             },
         };
 
-        if let Some((par_info, par_callees)) = self.match_parallel_reduction(
+        if let Some((par_info, mut par_callees)) = self.match_parallel_reduction(
             loop_span,
             &idx_var,
             start_expr,
             end_expr,
             inner_body,
             block_inits,
+            prior_locals,
         ) {
+            par_callees.extend(loop_callees);
             self.parallel_loops.push(CandidateParLoop {
                 span: loop_span,
                 info: par_info,
@@ -2174,14 +2292,14 @@ impl<'a> FnWalker<'a> {
                     IfCond::Binding { .. } => false,
                 };
                 cond_ok
-                    && self.is_body_vectorizable(then_branch, callees)
+                    && self.is_pure_expr_branch(then_branch, callees)
                     && elsifs.iter().all(|(c, b)| {
                         matches!(c, IfCond::Expr(e) if self.is_expr_loop_pure(e, callees))
-                            && self.is_body_vectorizable(b, callees)
+                            && self.is_pure_expr_branch(b, callees)
                     })
                     && else_branch
                         .as_deref()
-                        .is_none_or(|b| self.is_body_vectorizable(b, callees))
+                        .is_none_or(|b| self.is_pure_expr_branch(b, callees))
             }
             ExprKind::TrustedBlock { .. }
             | ExprKind::Match { .. }
@@ -2197,6 +2315,15 @@ impl<'a> FnWalker<'a> {
         }
     }
 
+    fn is_pure_expr_branch(&self, stmts: &[Stmt], callees: &mut Vec<String>) -> bool {
+        stmts.iter().all(|s| match &s.kind {
+            StmtKind::Expr(e) => self.is_expr_loop_pure(e, callees),
+            StmtKind::Proof(_) => true,
+            _ => false,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn match_parallel_reduction(
         &self,
         loop_span: Span,
@@ -2205,6 +2332,7 @@ impl<'a> FnWalker<'a> {
         end_expr: Expr,
         inner_body: &[Stmt],
         block_inits: &HashMap<String, (Expr, Ty)>,
+        prior_locals: &HashSet<String>,
     ) -> Option<(ParallelLoopInfo, Vec<String>)> {
         // Must be zero or more pure local bindings followed by one reduction assignment.
         let (prefix_stmts, red_stmt) = inner_body.split_at(inner_body.len() - 1);
@@ -2217,7 +2345,11 @@ impl<'a> FnWalker<'a> {
         for s in prefix_stmts {
             match &s.kind {
                 StmtKind::TypedLet { name, value, .. } => {
-                    if name == idx_var || block_inits.contains_key(name) || self.param_names.contains(name) {
+                    if name == idx_var
+                        || block_inits.contains_key(name)
+                        || prior_locals.contains(name)
+                        || self.param_names.contains(name)
+                    {
                         return None;
                     }
                     if !self.is_expr_loop_pure(value, &mut callees) {
@@ -2232,7 +2364,11 @@ impl<'a> FnWalker<'a> {
                     op: AssignOp::Assign,
                     value,
                 } => {
-                    if name == idx_var || block_inits.contains_key(name) || self.param_names.contains(name) {
+                    if name == idx_var
+                        || block_inits.contains_key(name)
+                        || prior_locals.contains(name)
+                        || self.param_names.contains(name)
+                    {
                         return None;
                     }
                     if !self.is_expr_loop_pure(value, &mut callees) {
@@ -2409,6 +2545,7 @@ fn analyze_single_fn(
         readonly_params,
         mut_params,
         aliased_call_targets: walker.aliased_call_targets,
+        mut_alias_edges: walker.mut_alias_edges,
         vectorizable_loops: walker.vectorizable_loops,
         parallel_loops: walker.parallel_loops,
     }
@@ -2961,79 +3098,162 @@ fn is_unit_increment(stmt: &Stmt, idx_var: &str) -> bool {
 fn collect_modified_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
     for s in stmts {
         match &s.kind {
-            StmtKind::TypedLet { name, .. } => {
+            StmtKind::TypedLet { name, value, .. } => {
                 out.insert(name.clone());
+                collect_modified_vars_expr(value, out);
             }
-            StmtKind::Assign { target, .. } => match target {
-                AssignTarget::Expr(lhs) => {
-                    if let Some(root) = expr_root_ident(lhs) {
-                        out.insert(root.to_string());
+            StmtKind::Assign { target, value, .. } => {
+                collect_modified_vars_expr(value, out);
+                match target {
+                    AssignTarget::Expr(lhs) => {
+                        if let Some(root) = expr_root_ident(lhs) {
+                            out.insert(root.to_string());
+                        }
+                        collect_modified_vars_expr(lhs, out);
                     }
-                }
-                AssignTarget::Tuple(names) => {
-                    for n in names {
-                        out.insert(n.clone());
+                    AssignTarget::Tuple(names) => {
+                        for n in names {
+                            out.insert(n.clone());
+                        }
                     }
-                }
-                AssignTarget::Multi(targets) => {
-                    for t in targets {
-                        if let Some(root) = expr_root_ident(t) {
-                            if root != "_" {
-                                out.insert(root.to_string());
+                    AssignTarget::Multi(targets) => {
+                        for t in targets {
+                            if let Some(root) = expr_root_ident(t) {
+                                if root != "_" {
+                                    out.insert(root.to_string());
+                                }
+                            }
+                            collect_modified_vars_expr(t, out);
+                        }
+                    }
+                    AssignTarget::StructFields(fields) => {
+                        for (_, binding) in fields {
+                            if binding != "_" {
+                                out.insert(binding.clone());
                             }
                         }
                     }
                 }
-                AssignTarget::StructFields(fields) => {
-                    for (_, binding) in fields {
-                        if binding != "_" {
-                            out.insert(binding.clone());
-                        }
-                    }
+            }
+            StmtKind::Return { value, guard } => {
+                if let Some(v) = value {
+                    collect_modified_vars_expr(v, out);
                 }
-            },
-            StmtKind::While { body, .. } | StmtKind::Defer(body) => {
+                if let Some(PostfixGuard::If(e) | PostfixGuard::Unless(e)) = guard {
+                    collect_modified_vars_expr(e, out);
+                }
+            }
+            StmtKind::Break { guard } | StmtKind::Next { guard } => {
+                if let Some(PostfixGuard::If(e) | PostfixGuard::Unless(e)) = guard {
+                    collect_modified_vars_expr(e, out);
+                }
+            }
+            StmtKind::While { cond, body, .. } => {
+                collect_modified_vars_expr(cond, out);
                 collect_modified_vars(body, out);
             }
-            StmtKind::For { pattern, body, .. } => {
+            StmtKind::Defer(body) => {
+                collect_modified_vars(body, out);
+            }
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                collect_modified_vars_expr(iter, out);
                 collect_pattern_bound_vars(pattern, out);
                 collect_modified_vars(body, out);
             }
             StmtKind::Expr(e) => collect_modified_vars_expr(e, out),
-            _ => {}
+            StmtKind::Proof(_) => {}
         }
     }
 }
 
 fn collect_modified_vars_expr(expr: &Expr, out: &mut HashSet<String>) {
     match &expr.kind {
+        ExprKind::Unary { op, expr: inner } => {
+            if matches!(op, UnaryOp::Mut) {
+                if let Some(root) = expr_root_ident(inner) {
+                    out.insert(root.to_string());
+                }
+            }
+            collect_modified_vars_expr(inner, out);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_modified_vars_expr(left, out);
+            collect_modified_vars_expr(right, out);
+        }
+        ExprKind::Index { base, index } => {
+            collect_modified_vars_expr(base, out);
+            collect_modified_vars_expr(index, out);
+        }
+        ExprKind::FieldAccess { base, field, .. } => {
+            if field.ends_with('!') {
+                if let Some(root) = expr_root_ident(base) {
+                    out.insert(root.to_string());
+                }
+            }
+            collect_modified_vars_expr(base, out);
+        }
         ExprKind::If {
+            cond,
             then_branch,
             elsifs,
             else_branch,
-            ..
         } => {
+            match cond.as_ref() {
+                IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                    collect_modified_vars_expr(e, out);
+                }
+            }
             collect_modified_vars(then_branch, out);
-            for (_, b) in elsifs {
+            for (c, b) in elsifs {
+                match c {
+                    IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                        collect_modified_vars_expr(e, out);
+                    }
+                }
                 collect_modified_vars(b, out);
             }
             if let Some(eb) = else_branch {
                 collect_modified_vars(eb, out);
             }
         }
-        ExprKind::Match { arms, .. } => {
+        ExprKind::Match { scrutinee, arms } => {
+            collect_modified_vars_expr(scrutinee, out);
             for a in arms {
                 collect_modified_vars(&a.body, out);
             }
         }
         ExprKind::OrControl { expr, fallback } => {
             collect_modified_vars_expr(expr, out);
-            if let OrFallback::Block(stmts) = fallback {
-                collect_modified_vars(stmts, out);
+            match fallback {
+                OrFallback::Block(stmts) => collect_modified_vars(stmts, out),
+                OrFallback::Expr(e) | OrFallback::Return(Some(e)) => {
+                    collect_modified_vars_expr(e, out);
+                }
+                _ => {}
             }
         }
-        ExprKind::Call { block: Some(blk), .. } => {
-            collect_modified_vars(&blk.body, out);
+        ExprKind::Call {
+            callee,
+            args,
+            block,
+            ..
+        } => {
+            collect_modified_vars_expr(callee, out);
+            for a in args {
+                collect_modified_vars_expr(&a.value, out);
+            }
+            if let Some(blk) = block {
+                collect_modified_vars(&blk.body, out);
+            }
+        }
+        ExprKind::Tuple(es) | ExprKind::ArrayLit(es) | ExprKind::Yield(es) => {
+            for e in es {
+                collect_modified_vars_expr(e, out);
+            }
         }
         ExprKind::TrustedBlock { body, .. } => collect_modified_vars(body, out),
         _ => {}
@@ -3126,6 +3346,43 @@ fn substitute_locals(expr: &Expr, subs: &[(String, Expr)]) -> Expr {
             ExprKind::Yield(args.iter().map(|a| substitute_locals(a, subs)).collect())
         }
         ExprKind::Spread(inner) => ExprKind::Spread(Box::new(substitute_locals(inner, subs))),
+        ExprKind::If {
+            cond,
+            then_branch,
+            elsifs,
+            else_branch,
+        } => {
+            let sub_cond = |c: &IfCond| -> IfCond {
+                match c {
+                    IfCond::Expr(e) => IfCond::Expr(substitute_locals(e, subs)),
+                    IfCond::Binding { pattern, value } => IfCond::Binding {
+                        pattern: pattern.clone(),
+                        value: substitute_locals(value, subs),
+                    },
+                }
+            };
+            let sub_stmts = |stmts: &[Stmt]| -> Vec<Stmt> {
+                stmts
+                    .iter()
+                    .map(|s| match &s.kind {
+                        StmtKind::Expr(e) => Stmt {
+                            kind: StmtKind::Expr(substitute_locals(e, subs)),
+                            span: s.span,
+                        },
+                        _ => s.clone(),
+                    })
+                    .collect()
+            };
+            ExprKind::If {
+                cond: Box::new(sub_cond(cond)),
+                then_branch: sub_stmts(then_branch),
+                elsifs: elsifs
+                    .iter()
+                    .map(|(c, b)| (sub_cond(c), sub_stmts(b)))
+                    .collect(),
+                else_branch: else_branch.as_ref().map(|b| sub_stmts(b)),
+            }
+        }
         ExprKind::Range {
             start,
             end,
