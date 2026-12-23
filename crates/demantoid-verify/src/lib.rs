@@ -1,14 +1,17 @@
-use std::cell::Cell;
-use std::collections::HashMap;
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+pub mod bigint;
+pub mod simplex;
+pub mod solver;
+pub mod vir;
 
-static LEAN_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::time::Instant;
 
 use demantoid_ast::*;
-use demantoid_typeck::{CheckedProgram, Ty};
+use demantoid_typeck::CheckedProgram;
+
+use crate::solver::{format_counterexample, prove_obligation, ProofResult};
+use crate::vir::{ObligationKind, VirLowerer};
 
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
@@ -79,6 +82,18 @@ pub struct VerifyOutcome {
     pub lean_source: String,
     pub lean_checked: bool,
     pub audit: AuditReport,
+}
+
+impl VerifyOutcome {
+    pub fn is_verified(&self) -> bool {
+        let Self { lean_checked, .. } = self;
+        *lean_checked
+    }
+
+    pub fn certificate(&self) -> &str {
+        let Self { lean_source, .. } = self;
+        lean_source
+    }
 }
 
 pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
@@ -546,1440 +561,144 @@ pub fn compute_specs_hash(program: &Program) -> String {
     sha256_hex(canonical.as_bytes())
 }
 
-// ==================== Functional VIR -> Lean 4 Emitter & Checker ====================
+// ==================== Native Demantoid Formal Contract Verifier ====================
 
 pub fn verify_program(
     checked: &CheckedProgram,
     opts: &VerifyOptions,
 ) -> Result<VerifyOutcome, Vec<Diagnostic>> {
+    let start = Instant::now();
     let audit = audit_program(checked);
     let module = audit.module.clone();
 
-    let mut emitter = LeanEmitter::new(checked);
-    let (lean_source, theorems_generated) = emitter.emit_module(&module)?;
+    let mut lowerer = VirLowerer::new(checked);
+    let vir_mod = lowerer.lower_module(&module)?;
+    let theorems_generated = vir_mod.obligations.len();
 
-    if let Some(dir) = &opts.emit_lean_dir {
-        let _ = std::fs::create_dir_all(dir);
-        let out_file = dir.join(format!("{module}.lean"));
-        std::fs::write(&out_file, &lean_source).map_err(|e| {
-            vec![Diagnostic::new(
-                format!("failed to write Lean file `{}`: {e}", out_file.display()),
-                Span::default(),
-            )]
-        })?;
-    }
+    let mut cert = String::new();
+    writeln!(
+        cert,
+        "# Demantoid Native Formal Verification Certificate (module `{module}`)"
+    )
+    .unwrap();
+    writeln!(cert, "# Engine: demantoid-verify pure-Rust exact LIA + GMI + Bitwise + MVS").unwrap();
+    writeln!(cert, "# Obligations: {theorems_generated}").unwrap();
+    writeln!(cert).unwrap();
 
     if theorems_generated == 0 {
+        if let Some(dir) = &opts.emit_lean_dir {
+            write_certificate_file(dir, &module, &cert)?;
+        }
         return Ok(VerifyOutcome {
             module,
             theorems_generated: 0,
             theorems_proved: 0,
-            lean_source,
+            lean_source: cert,
             lean_checked: false,
             audit,
         });
     }
 
     if !opts.run_lean {
+        for ob in &vir_mod.obligations {
+            writeln!(cert, "[PENDING] {} ({}): {}", ob.name, ob.fn_name, ob.goal).unwrap();
+        }
+        if let Some(dir) = &opts.emit_lean_dir {
+            write_certificate_file(dir, &module, &cert)?;
+        }
         return Ok(VerifyOutcome {
             module,
             theorems_generated,
             theorems_proved: 0,
-            lean_source,
+            lean_source: cert,
             lean_checked: false,
             audit,
         });
     }
 
-    let lean_bin = find_lean_binary(opts.lean_bin.as_deref()).ok_or_else(|| {
-        vec![Diagnostic::new(
-            "Lean 4 binary not found in PATH or ~/.elan/bin/lean; install Lean 4 to run formal verification",
-            Span::default(),
-        )]
-    })?;
+    let mut proved = 0usize;
+    let mut failures: Vec<Diagnostic> = Vec::new();
 
-    // Check with real Lean 4 kernel!
-    let seq = LEAN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "demantoid_verify_{}_{}_{}.lean",
-        module,
-        std::process::id(),
-        seq
-    ));
-    std::fs::write(&tmp_path, &lean_source).map_err(|e| {
-        vec![Diagnostic::new(
-            format!("failed to write temp Lean file: {e}"),
-            Span::default(),
-        )]
-    })?;
-
-    let output = Command::new(&lean_bin)
-        .arg(&tmp_path)
-        .output()
-        .map_err(|e| {
-            vec![Diagnostic::new(
-                format!("failed to execute Lean 4 `{}`: {e}", lean_bin.display()),
-                Span::default(),
-            )]
-        })?;
-
-    let _ = std::fs::remove_file(&tmp_path);
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // Reject `sorry` or non-zero exit status from Lean 4 kernel!
-    if !output.status.success() || stdout.contains("declaration uses 'sorry'") {
-        let details = if !stderr.trim().is_empty() {
-            format!("{stdout}\n{stderr}")
-        } else {
-            stdout.to_string()
+    for ob in &vir_mod.obligations {
+        let kind_label = match &ob.kind {
+            ObligationKind::DivSafe => "division safety".to_string(),
+            ObligationKind::CallRequires { callee } => {
+                format!("call precondition for `{callee}`")
+            }
+            ObligationKind::Ensures => "postcondition (`ensures`)".to_string(),
         };
-        return Err(vec![Diagnostic::new(
-            format!(
-                "formal verification failed in Lean 4 kernel (module `{module}`):\n{}",
-                details.trim()
-            ),
-            Span::default(),
-        )]);
+
+        match prove_obligation(&vir_mod, ob) {
+            ProofResult::Proved { branches } => {
+                proved += 1;
+                writeln!(
+                    cert,
+                    "[PROVED] {} ({kind_label}, {branches} branch{}): {}",
+                    ob.name,
+                    if branches == 1 { "" } else { "es" },
+                    ob.goal
+                )
+                .unwrap();
+            }
+            ProofResult::Failed {
+                reason,
+                counterexample,
+            } => {
+                let cex_note = match counterexample {
+                    Some(ref cex) if !cex.is_empty() => {
+                        format!("\n  counterexample: {}", format_counterexample(cex))
+                    }
+                    _ => String::new(),
+                };
+                writeln!(cert, "[FAILED] {} ({kind_label}): {reason}{cex_note}", ob.name).unwrap();
+                failures.push(Diagnostic::new(
+                    format!(
+                        "formal verification failed in Demantoid native verifier (module `{module}`, fn `{}`, obligation `{}` [{kind_label}]): {reason}\n  goal: {}{cex_note}",
+                        ob.fn_name, ob.name, ob.goal
+                    ),
+                    ob.span,
+                ));
+            }
+        }
+    }
+
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    writeln!(
+        cert,
+        "\n# Summary: {proved}/{theorems_generated} proved in {elapsed_ms:.2} ms"
+    )
+    .unwrap();
+
+    if let Some(dir) = &opts.emit_lean_dir {
+        write_certificate_file(dir, &module, &cert)?;
+    }
+
+    if !failures.is_empty() {
+        return Err(failures);
     }
 
     Ok(VerifyOutcome {
         module,
         theorems_generated,
-        theorems_proved: theorems_generated,
-        lean_source,
+        theorems_proved: proved,
+        lean_source: cert,
         lean_checked: true,
         audit,
     })
 }
 
-fn find_lean_binary(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        if p.exists() {
-            return Some(p.to_path_buf());
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let elan = PathBuf::from(home).join(".elan/bin/lean");
-        if elan.exists() {
-            return Some(elan);
-        }
-    }
-    if Command::new("lean").arg("--version").output().is_ok() {
-        return Some(PathBuf::from("lean"));
-    }
-    None
-}
-
-struct LeanEmitter<'a> {
-    checked: &'a CheckedProgram,
-    refinements: HashMap<String, Expr>,
-    structs: HashMap<String, StructDecl>,
-    scrut_counter: Cell<usize>,
-}
-
-impl<'a> LeanEmitter<'a> {
-    fn new(checked: &'a CheckedProgram) -> Self {
-        let mut refinements = HashMap::new();
-        let mut structs = HashMap::new();
-        for item in checked
-            .imported_programs
-            .iter()
-            .flat_map(|p| p.items.iter())
-            .chain(checked.program.items.iter())
-        {
-            match &item.kind {
-                ItemKind::TypeAlias(ta) => {
-                    if let Some(pred) = &ta.refinement {
-                        refinements.insert(ta.name.clone(), pred.clone());
-                    }
-                }
-                ItemKind::Struct(st) => {
-                    structs.insert(st.name.clone(), st.clone());
-                }
-                _ => {}
-            }
-        }
-        Self {
-            checked,
-            refinements,
-            structs,
-            scrut_counter: Cell::new(0),
-        }
-    }
-
-    fn emit_module(&mut self, module: &str) -> Result<(String, usize), Vec<Diagnostic>> {
-        let mut out = String::new();
-        let mut theorem_count = 0usize;
-
-        writeln!(
-            out,
-            "-- Auto-generated Functional VIR & Lean 4 Verification Obligations for Demantoid module `{module}`"
-        )
-        .unwrap();
-        writeln!(out, "namespace Demantoid_{module}").unwrap();
-        writeln!(out).unwrap();
-        writeln!(out, "def I64_MIN : Int := -9223372036854775808").unwrap();
-        writeln!(out, "def I64_MAX : Int := 9223372036854775807").unwrap();
-        writeln!(out, "def U64_MAX : Int := 18446744073709551615").unwrap();
-        writeln!(out).unwrap();
-
-        // Emit simple structs used in verified functions
-        for st in self.structs.values() {
-            if st.is_view || !st.generics.is_empty() {
-                continue;
-            }
-            if st
-                .fields
-                .iter()
-                .all(|f| self.is_lean_scalar_type(&f.ty))
-            {
-                writeln!(out, "structure {} where", st.name).unwrap();
-                for f in &st.fields {
-                    writeln!(out, "  {} : {}", f.name, self.lean_type(&f.ty)).unwrap();
-                }
-                writeln!(out, "  deriving DecidableEq, Repr").unwrap();
-                writeln!(out).unwrap();
-            }
-        }
-
-        for item in &self.checked.program.items {
-            if let ItemKind::Fn(f) = &item.kind {
-                if (f.modifiers.is_verified || f.modifiers.is_total)
-                    && f.modifiers.trusted_reason.is_none()
-                    && f.body.is_some()
-                {
-                    theorem_count += self.emit_fn_obligations(f, &mut out)?;
-                }
-            }
-        }
-
-        writeln!(out, "end Demantoid_{module}").unwrap();
-        Ok((out, theorem_count))
-    }
-
-    fn is_lean_scalar_type(&self, ty: &TypeExpr) -> bool {
-        let r = self.resolve_type_name(ty);
-        matches!(
-            r.as_str(),
-            "Int" | "Int64" | "Int32" | "Int16" | "Int8"
-                | "UInt" | "UInt64" | "UInt32" | "UInt16" | "UInt8" | "Size" | "USize"
-                | "Bool"
-        ) || self.refinements.contains_key(&r)
-    }
-
-    fn resolve_type_name(&self, ty: &TypeExpr) -> String {
-        match &ty.kind {
-            TypeKind::Named { path, .. } => path.last().cloned().unwrap_or_default(),
-            _ => String::new(),
-        }
-    }
-
-    fn lean_type(&self, ty: &TypeExpr) -> String {
-        let name = self.resolve_type_name(ty);
-        match name.as_str() {
-            "Bool" => "Bool".to_string(),
-            "Unit" => "Unit".to_string(),
-            _ if self.structs.contains_key(&name) => name,
-            _ => "Int".to_string(),
-        }
-    }
-
-    fn emit_fn_obligations(
-        &self,
-        f: &FnDecl,
-        out: &mut String,
-    ) -> Result<usize, Vec<Diagnostic>> {
-        let mut count = 0usize;
-
-        // Collect parameters & hypotheses (refinement predicates + machine bounds + requires)
-        let mut param_decls = Vec::new();
-        let mut hyps: Vec<(String, String)> = Vec::new();
-        let mut mut_params: Vec<(String, String)> = Vec::new();
-        let mut hyp_idx = 0usize;
-
-        for p in &f.params {
-            if let Param::Regular { mode, name, ty, .. } = p {
-                let lname = sanitize_lean_ident(name);
-                let ltype = self.lean_type(ty);
-                param_decls.push(format!("({lname} : {ltype})"));
-                if *mode == ParamMode::Mut {
-                    mut_params.push((name.clone(), ltype.clone()));
-                }
-                let raw_name = self.resolve_type_name(ty);
-                // Add integer machine bounds for signed/unsigned types
-                if matches!(raw_name.as_str(), "UInt" | "UInt64" | "Size" | "USize") {
-                    hyps.push((format!("h_b{hyp_idx}"), format!("0 ≤ {lname} ∧ {lname} ≤ U64_MAX")));
-                    hyp_idx += 1;
-                } else if matches!(raw_name.as_str(), "Int" | "Int64") {
-                    hyps.push((format!("h_b{hyp_idx}"), format!("I64_MIN ≤ {lname} ∧ {lname} ≤ I64_MAX")));
-                    hyp_idx += 1;
-                } else if let Some(pred) = self.refinements.get(&raw_name) {
-                    // Add base type bounds + refinement predicate replacing `self` with `lname`
-                    if let Some(Ty::Refined { base, .. }) = self.checked.type_aliases.get(&raw_name) {
-                        match base.as_ref() {
-                            Ty::UInt64 => {
-                                hyps.push((format!("h_b{hyp_idx}"), format!("0 ≤ {lname} ∧ {lname} ≤ U64_MAX")));
-                                hyp_idx += 1;
-                            }
-                            Ty::Int64 => {
-                                hyps.push((format!("h_b{hyp_idx}"), format!("I64_MIN ≤ {lname} ∧ {lname} ≤ I64_MAX")));
-                                hyp_idx += 1;
-                            }
-                            _ => {}
-                        }
-                    }
-                    let pred_lean = self.emit_expr(pred, Some(&lname), &HashMap::new(), true);
-                    hyps.push((format!("h_ref{hyp_idx}"), pred_lean));
-                    hyp_idx += 1;
-                }
-            }
-        }
-
-        // Collect `requires` clauses
-        for c in &f.contracts {
-            if matches!(c.kind, ContractKind::Requires) {
-                let e = self.emit_expr(&c.expr, None, &HashMap::new(), true);
-                hyps.push((format!("h_req{hyp_idx}"), e));
-                hyp_idx += 1;
-            }
-        }
-
-        // Collect division/modulo obligations inside body (for total / verified safety!)
-        let mut div_checks: Vec<(String, String, Vec<String>)> = Vec::new();
-        if let Some(body) = &f.body {
-            let empty_env = HashMap::new();
-            match body {
-                FnBody::Expr(e) => {
-                    self.collect_div_checks(e, &mut Vec::new(), &empty_env, &mut div_checks)
-                }
-                FnBody::Block(stmts) => {
-                    self.collect_div_checks_block(
-                        stmts,
-                        &mut Vec::new(),
-                        &empty_env,
-                        &mut div_checks,
-                    );
-                }
-            }
-        }
-
-        let lean_fn_name = sanitize_lean_ident(&f.name);
-
-        // Emit division safety theorems (proves b != 0 AND !(a == I64_MIN && b == -1))
-        for (i, (lhs, rhs, guards)) in div_checks.iter().enumerate() {
-            let mut all_hyps = hyps.clone();
-            for (gi, g) in guards.iter().enumerate() {
-                all_hyps.push((format!("h_g{gi}"), g.clone()));
-            }
-            let params_str = param_decls.join(" ");
-            let hyps_str = all_hyps
-                .iter()
-                .map(|(n, p)| format!("({n} : {p})"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            writeln!(
-                out,
-                "theorem {lean_fn_name}_div_safe_{i} {params_str} {hyps_str} :"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "    ({rhs} ≠ 0) ∧ ¬({lhs} = I64_MIN ∧ {rhs} = -1) := by"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "  first | omega | (repeat split) <;> omega | decide | grind"
-            )
-            .unwrap();
-            writeln!(out).unwrap();
-            count += 1;
-        }
-
-        // Emit Functional VIR definition + postcondition (`ensures`) theorems if any `ensures` exist
-        let ensures_clauses: Vec<&ContractClause> = f
-            .contracts
-            .iter()
-            .filter(|c| matches!(c.kind, ContractKind::Ensures))
-            .collect();
-
-        if !ensures_clauses.is_empty() {
-            let ret_binding = f
-                .ret
-                .as_ref()
-                .and_then(|r| r.binding.clone())
-                .unwrap_or_else(|| "result".to_string());
-            let ret_ltype = f
-                .ret
-                .as_ref()
-                .map(|r| self.lean_type(&r.ty))
-                .unwrap_or_else(|| "Unit".to_string());
-
-            // Check if this function mutates params (MVS functional state transform!)
-            let (vir_body, post_env) = self.lower_fn_body_to_lean(f.body.as_ref().unwrap(), &mut_params);
-
-            let params_str = param_decls.join(" ");
-            let hyps_str = hyps
-                .iter()
-                .map(|(n, p)| format!("({n} : {p})"))
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            if mut_params.is_empty() {
-                writeln!(
-                    out,
-                    "def {lean_fn_name}_vir {params_str} : {ret_ltype} :="
-                )
-                .unwrap();
-                writeln!(out, "  {vir_body}").unwrap();
-                writeln!(out).unwrap();
-
-                for (ei, c) in ensures_clauses.iter().enumerate() {
-                    let mut env_map = HashMap::new();
-                    env_map.insert(
-                        ret_binding.clone(),
-                        format!("({lean_fn_name}_vir {})", self.param_names_str(f)),
-                    );
-                    let ens_lean = self.emit_expr(&c.expr, None, &env_map, true);
-                    writeln!(
-                        out,
-                        "theorem {lean_fn_name}_ensures_{ei} {params_str} {hyps_str} :"
-                    )
-                    .unwrap();
-                    writeln!(out, "    {ens_lean} := by").unwrap();
-                    writeln!(out, "  unfold {lean_fn_name}_vir").unwrap();
-                    writeln!(out, "  first | trivial | omega | (repeat split) <;> omega | decide | grind").unwrap();
-                    writeln!(out).unwrap();
-                    count += 1;
-                }
-            } else {
-                // MVS pure functional state transform for `mut` params!
-                // Every `mut x` starts as `x` (`old(x)`) and becomes its updated expression in `post_env`.
-                for (ei, c) in ensures_clauses.iter().enumerate() {
-                    let ens_lean = self.emit_expr(&c.expr, None, &post_env, true);
-                    writeln!(
-                        out,
-                        "theorem {lean_fn_name}_ensures_{ei} {params_str} {hyps_str} :"
-                    )
-                    .unwrap();
-                    writeln!(out, "    {ens_lean} := by").unwrap();
-                    writeln!(out, "  first | trivial | omega | (repeat split) <;> omega | decide | grind").unwrap();
-                    writeln!(out).unwrap();
-                    count += 1;
-                }
-            }
-        }
-
-        Ok(count)
-    }
-
-    fn param_names_str(&self, f: &FnDecl) -> String {
-        f.params
-            .iter()
-            .filter_map(|p| match p {
-                Param::Regular { name, .. } => Some(sanitize_lean_ident(name)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
-    fn lower_fn_body_to_lean(
-        &self,
-        body: &FnBody,
-        mut_params: &[(String, String)],
-    ) -> (String, HashMap<String, String>) {
-        let mut post_env: HashMap<String, String> = HashMap::new();
-        for (mp, _) in mut_params {
-            post_env.insert(mp.clone(), sanitize_lean_ident(mp));
-        }
-
-        match body {
-            FnBody::Expr(e) => (self.emit_expr(e, None, &post_env, false), post_env),
-            FnBody::Block(stmts) => self.lower_stmts_to_lean(stmts, &post_env, "()"),
-        }
-    }
-
-    fn lower_stmts_to_lean(
-        &self,
-        stmts: &[Stmt],
-        env: &HashMap<String, String>,
-        default_val: &str,
-    ) -> (String, HashMap<String, String>) {
-        let Some((first, rest)) = stmts.split_first() else {
-            return (default_val.to_string(), env.clone());
-        };
-        let is_last = rest.is_empty();
-        match &first.kind {
-            StmtKind::TypedLet { name, value, .. } => {
-                let lname = sanitize_lean_ident(name);
-                let v = self.emit_expr(value, None, env, false);
-                let mut next_env = env.clone();
-                next_env.remove(name);
-                let (rest_expr, final_env) = self.lower_stmts_to_lean(rest, &next_env, default_val);
-                (format!("(let {lname} := {v}; {rest_expr})"), final_env)
-            }
-            StmtKind::Assign { target, op, value } => {
-                let rhs = self.emit_expr(value, None, env, false);
-                match target {
-                    AssignTarget::Expr(Expr {
-                        kind: ExprKind::Ident(name),
-                        ..
-                    }) => {
-                        let lname = sanitize_lean_ident(name);
-                        let cur = env.get(name).cloned().unwrap_or_else(|| lname.clone());
-                        let new_val = match op {
-                            AssignOp::Assign | AssignOp::CoalesceAssign => rhs,
-                            AssignOp::AddAssign => format!("({cur} + {rhs})"),
-                            AssignOp::SubAssign => format!("({cur} - {rhs})"),
-                            AssignOp::MulAssign => format!("({cur} * {rhs})"),
-                            AssignOp::DivAssign => format!("(Int.tdiv {cur} {rhs})"),
-                        };
-                        if env.contains_key(name) {
-                            let mut next_env = env.clone();
-                            next_env.insert(name.clone(), new_val);
-                            self.lower_stmts_to_lean(rest, &next_env, default_val)
-                        } else {
-                            let (rest_expr, final_env) =
-                                self.lower_stmts_to_lean(rest, env, default_val);
-                            (format!("(let {lname} := {new_val}; {rest_expr})"), final_env)
-                        }
-                    }
-                    AssignTarget::Expr(Expr {
-                        kind: ExprKind::FieldAccess { base, field, .. },
-                        ..
-                    }) => {
-                        let mut next_env = env.clone();
-                        if let ExprKind::Ident(var) = &base.kind {
-                            let cur = next_env
-                                .get(var)
-                                .cloned()
-                                .unwrap_or_else(|| sanitize_lean_ident(var));
-                            let cur_field = format!("({cur}).{field}");
-                            let new_field = match op {
-                                AssignOp::Assign | AssignOp::CoalesceAssign => rhs,
-                                AssignOp::AddAssign => format!("({cur_field} + {rhs})"),
-                                AssignOp::SubAssign => format!("({cur_field} - {rhs})"),
-                                AssignOp::MulAssign => format!("({cur_field} * {rhs})"),
-                                AssignOp::DivAssign => format!("(Int.tdiv {cur_field} {rhs})"),
-                            };
-                            next_env.insert(
-                                var.clone(),
-                                format!("{{ {cur} with {field} := {new_field} }}"),
-                            );
-                        }
-                        self.lower_stmts_to_lean(rest, &next_env, default_val)
-                    }
-                    AssignTarget::StructFields(fields) => {
-                        let mut next_env = env.clone();
-                        for (_, local_name) in fields {
-                            next_env.remove(local_name);
-                        }
-                        let (rest_expr, final_env) =
-                            self.lower_stmts_to_lean(rest, &next_env, default_val);
-                        let is_bare_ident = !rhs.is_empty()
-                            && rhs
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '_');
-                        if is_bare_ident || fields.len() <= 1 {
-                            let mut full = rest_expr;
-                            for (field_name, local_name) in fields.iter().rev() {
-                                let lname = sanitize_lean_ident(local_name);
-                                full = format!("(let {lname} := ({rhs}).{field_name}; {full})");
-                            }
-                            (full, final_env)
-                        } else {
-                            let idx = self.scrut_counter.get();
-                            self.scrut_counter.set(idx + 1);
-                            let tmp = format!("__scrut_{idx}");
-                            let mut full = rest_expr;
-                            for (field_name, local_name) in fields.iter().rev() {
-                                let lname = sanitize_lean_ident(local_name);
-                                full = format!("(let {lname} := ({tmp}).{field_name}; {full})");
-                            }
-                            (format!("(let {tmp} := {rhs}; {full})"), final_env)
-                        }
-                    }
-                    _ => self.lower_stmts_to_lean(rest, env, default_val),
-                }
-            }
-            StmtKind::Return { value, guard } => {
-                let ret_val = match value {
-                    Some(e) => self.emit_expr(e, None, env, false),
-                    None => default_val.to_string(),
-                };
-                match guard {
-                    None => (ret_val, env.clone()),
-                    Some(g) => {
-                        let cond_str = match g {
-                            PostfixGuard::If(c) => self.emit_expr(c, None, env, true),
-                            PostfixGuard::Unless(c) => {
-                                format!("¬({})", self.emit_expr(c, None, env, true))
-                            }
-                        };
-                        let (rest_expr, rest_env) =
-                            self.lower_stmts_to_lean(rest, env, default_val);
-                        let expr = format!("(if {cond_str} then {ret_val} else {rest_expr})");
-                        let mut merged_env = env.clone();
-                        for (k, before_val) in env {
-                            if let Some(after_val) = rest_env.get(k) {
-                                if after_val != before_val {
-                                    merged_env.insert(
-                                        k.clone(),
-                                        format!(
-                                            "(if {cond_str} then {before_val} else {after_val})"
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        (expr, merged_env)
-                    }
-                }
-            }
-            StmtKind::Expr(e) if is_last => (self.emit_expr(e, None, env, false), env.clone()),
-            _ => self.lower_stmts_to_lean(rest, env, default_val),
-        }
-    }
-
-    fn collect_div_checks(
-        &self,
-        expr: &Expr,
-        guards: &mut Vec<String>,
-        env: &HashMap<String, String>,
-        out: &mut Vec<(String, String, Vec<String>)>,
-    ) {
-        match &expr.kind {
-            ExprKind::Binary { op, left, right } => {
-                if matches!(op, BinOp::Div | BinOp::Rem) {
-                    let l = self.emit_expr(left, None, env, false);
-                    let r = self.emit_expr(right, None, env, false);
-                    out.push((l, r, guards.clone()));
-                }
-                self.collect_div_checks(left, guards, env, out);
-                self.collect_div_checks(right, guards, env, out);
-            }
-            ExprKind::If {
-                cond,
-                then_branch,
-                elsifs,
-                else_branch,
-            } => {
-                let saved_len = guards.len();
-                match cond.as_ref() {
-                    IfCond::Expr(ce) => {
-                        self.collect_div_checks(ce, guards, env, out);
-                        let g = self.emit_expr(ce, None, env, true);
-                        guards.push(g.clone());
-                        self.collect_div_checks_block(then_branch, guards, env, out);
-                        guards.pop();
-                        guards.push(format!("¬({g})"));
-                    }
-                    IfCond::Binding { value, .. } => {
-                        self.collect_div_checks(value, guards, env, out);
-                        self.collect_div_checks_block(then_branch, guards, env, out);
-                    }
-                }
-                for (ec, eb) in elsifs {
-                    match ec {
-                        IfCond::Expr(ce) => {
-                            self.collect_div_checks(ce, guards, env, out);
-                            let g = self.emit_expr(ce, None, env, true);
-                            guards.push(g.clone());
-                            self.collect_div_checks_block(eb, guards, env, out);
-                            guards.pop();
-                            guards.push(format!("¬({g})"));
-                        }
-                        IfCond::Binding { value, .. } => {
-                            self.collect_div_checks(value, guards, env, out);
-                            self.collect_div_checks_block(eb, guards, env, out);
-                        }
-                    }
-                }
-                if let Some(eb) = else_branch {
-                    self.collect_div_checks_block(eb, guards, env, out);
-                }
-                guards.truncate(saved_len);
-            }
-            ExprKind::Match { scrutinee, arms } => {
-                self.collect_div_checks(scrutinee, guards, env, out);
-                let scrut_lean = self.emit_expr(scrutinee, None, env, false);
-                let saved_len = guards.len();
-                for arm in arms {
-                    match &arm.pattern {
-                        Pattern::Wildcard => {
-                            self.collect_div_checks_block(&arm.body, guards, env, out);
-                            break;
-                        }
-                        Pattern::Ident(name) => {
-                            let mut arm_env = env.clone();
-                            arm_env.insert(name.clone(), scrut_lean.clone());
-                            self.collect_div_checks_block(&arm.body, guards, &arm_env, out);
-                            break;
-                        }
-                        pat => {
-                            self.collect_div_checks_pattern(pat, guards, env, out);
-                            if let Some(cond) =
-                                self.pattern_match_cond(&scrut_lean, pat, None, env)
-                            {
-                                guards.push(cond.clone());
-                                self.collect_div_checks_block(&arm.body, guards, env, out);
-                                guards.pop();
-                                guards.push(format!("¬({cond})"));
-                            } else {
-                                self.collect_div_checks_block(&arm.body, guards, env, out);
-                            }
-                        }
-                    }
-                }
-                guards.truncate(saved_len);
-            }
-            ExprKind::Unary { expr: inner, .. } => {
-                self.collect_div_checks(inner, guards, env, out)
-            }
-            ExprKind::Call { callee, args, .. } => {
-                self.collect_div_checks(callee, guards, env, out);
-                for a in args {
-                    self.collect_div_checks(&a.value, guards, env, out);
-                }
-            }
-            ExprKind::FieldAccess { base, .. } => self.collect_div_checks(base, guards, env, out),
-            ExprKind::Range { start, end, .. } => {
-                if let Some(s) = start {
-                    self.collect_div_checks(s, guards, env, out);
-                }
-                if let Some(e) = end {
-                    self.collect_div_checks(e, guards, env, out);
-                }
-            }
-            ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) | ExprKind::Yield(elems) => {
-                for e in elems {
-                    self.collect_div_checks(e, guards, env, out);
-                }
-            }
-            ExprKind::StructUpdate { base, updates } => {
-                self.collect_div_checks(base, guards, env, out);
-                for (_, v) in updates {
-                    self.collect_div_checks(v, guards, env, out);
-                }
-            }
-            ExprKind::MapLit(entries) => {
-                for (k, v) in entries {
-                    self.collect_div_checks(k, guards, env, out);
-                    self.collect_div_checks(v, guards, env, out);
-                }
-            }
-            ExprKind::Spread(inner) => self.collect_div_checks(inner, guards, env, out),
-            _ => {}
-        }
-    }
-
-    fn collect_div_checks_pattern(
-        &self,
-        pat: &Pattern,
-        guards: &mut Vec<String>,
-        env: &HashMap<String, String>,
-        out: &mut Vec<(String, String, Vec<String>)>,
-    ) {
-        match pat {
-            Pattern::Literal(e) => self.collect_div_checks(e, guards, env, out),
-            Pattern::Range { start, end, .. } => {
-                self.collect_div_checks(start, guards, env, out);
-                self.collect_div_checks(end, guards, env, out);
-            }
-            Pattern::Or(pats) => {
-                for p in pats {
-                    self.collect_div_checks_pattern(p, guards, env, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_div_checks_block(
-        &self,
-        stmts: &[Stmt],
-        guards: &mut Vec<String>,
-        env: &HashMap<String, String>,
-        out: &mut Vec<(String, String, Vec<String>)>,
-    ) {
-        let saved_len = guards.len();
-        let mut local_env = env.clone();
-        for stmt in stmts {
-            match &stmt.kind {
-                StmtKind::Expr(e) => {
-                    self.collect_div_checks(e, guards, &local_env, out);
-                }
-                StmtKind::TypedLet { name, value, .. } => {
-                    self.collect_div_checks(value, guards, &local_env, out);
-                    let v = self.emit_expr(value, None, &local_env, false);
-                    local_env.insert(name.clone(), v);
-                }
-                StmtKind::Assign { target, op, value } => {
-                    self.collect_div_checks(value, guards, &local_env, out);
-                    let rhs = self.emit_expr(value, None, &local_env, false);
-                    match target {
-                        AssignTarget::Expr(Expr {
-                            kind: ExprKind::Ident(name),
-                            ..
-                        }) => {
-                            let cur = local_env
-                                .get(name)
-                                .cloned()
-                                .unwrap_or_else(|| sanitize_lean_ident(name));
-                            let new_val = match op {
-                                AssignOp::Assign | AssignOp::CoalesceAssign => rhs,
-                                AssignOp::AddAssign => format!("({cur} + {rhs})"),
-                                AssignOp::SubAssign => format!("({cur} - {rhs})"),
-                                AssignOp::MulAssign => format!("({cur} * {rhs})"),
-                                AssignOp::DivAssign => {
-                                    out.push((cur.clone(), rhs.clone(), guards.clone()));
-                                    format!("(Int.tdiv {cur} {rhs})")
-                                }
-                            };
-                            local_env.insert(name.clone(), new_val);
-                        }
-                        AssignTarget::Expr(Expr {
-                            kind: ExprKind::FieldAccess { base, field, .. },
-                            ..
-                        }) => {
-                            if let ExprKind::Ident(var) = &base.kind {
-                                let cur = local_env
-                                    .get(var)
-                                    .cloned()
-                                    .unwrap_or_else(|| sanitize_lean_ident(var));
-                                let cur_field = format!("({cur}).{field}");
-                                let new_field = match op {
-                                    AssignOp::Assign | AssignOp::CoalesceAssign => rhs,
-                                    AssignOp::AddAssign => format!("({cur_field} + {rhs})"),
-                                    AssignOp::SubAssign => format!("({cur_field} - {rhs})"),
-                                    AssignOp::MulAssign => format!("({cur_field} * {rhs})"),
-                                    AssignOp::DivAssign => {
-                                        out.push((cur_field.clone(), rhs.clone(), guards.clone()));
-                                        format!("(Int.tdiv {cur_field} {rhs})")
-                                    }
-                                };
-                                local_env.insert(
-                                    var.clone(),
-                                    format!("{{ {cur} with {field} := {new_field} }}"),
-                                );
-                            }
-                        }
-                        AssignTarget::StructFields(fields) => {
-                            for (field_name, local_name) in fields {
-                                local_env.insert(
-                                    local_name.clone(),
-                                    format!("({rhs}).{field_name}"),
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                StmtKind::Return { value, guard } => match guard {
-                    None => {
-                        if let Some(e) = value {
-                            self.collect_div_checks(e, guards, &local_env, out);
-                        }
-                        break;
-                    }
-                    Some(PostfixGuard::If(cond)) => {
-                        self.collect_div_checks(cond, guards, &local_env, out);
-                        let g = self.emit_expr(cond, None, &local_env, true);
-                        if let Some(e) = value {
-                            guards.push(g.clone());
-                            self.collect_div_checks(e, guards, &local_env, out);
-                            guards.pop();
-                        }
-                        guards.push(format!("¬({g})"));
-                    }
-                    Some(PostfixGuard::Unless(cond)) => {
-                        self.collect_div_checks(cond, guards, &local_env, out);
-                        let g = self.emit_expr(cond, None, &local_env, true);
-                        if let Some(e) = value {
-                            guards.push(format!("¬({g})"));
-                            self.collect_div_checks(e, guards, &local_env, out);
-                            guards.pop();
-                        }
-                        guards.push(g);
-                    }
-                },
-                StmtKind::For { iter, body, .. } => {
-                    self.collect_div_checks(iter, guards, &local_env, out);
-                    self.collect_div_checks_block(body, guards, &local_env, out);
-                }
-                _ => {}
-            }
-        }
-        guards.truncate(saved_len);
-    }
-
-    fn emit_expr(
-        &self,
-        expr: &Expr,
-        self_replacement: Option<&str>,
-        env: &HashMap<String, String>,
-        as_prop: bool,
-    ) -> String {
-        match &expr.kind {
-            ExprKind::IntLit(raw) => {
-                let cleaned = raw
-                    .split('_')
-                    .take_while(|part| {
-                        part.chars().all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X' || c == 'b' || c == 'B')
-                    })
-                    .collect::<String>();
-                if let Some(hex) = cleaned.strip_prefix("0x").or_else(|| cleaned.strip_prefix("0X")) {
-                    i128::from_str_radix(hex, 16)
-                        .map(|n| n.to_string())
-                        .unwrap_or(cleaned)
-                } else if let Some(bin) = cleaned.strip_prefix("0b").or_else(|| cleaned.strip_prefix("0B")) {
-                    i128::from_str_radix(bin, 2)
-                        .map(|n| n.to_string())
-                        .unwrap_or(cleaned)
-                } else {
-                    cleaned
-                }
-            }
-            ExprKind::BoolLit(b) => {
-                if as_prop {
-                    if *b { "True" } else { "False" }.to_string()
-                } else {
-                    if *b { "true" } else { "false" }.to_string()
-                }
-            }
-            ExprKind::Ident(name) => {
-                if name == "self" {
-                    if let Some(rep) = self_replacement {
-                        return rep.to_string();
-                    }
-                }
-                if let Some(mapped) = env.get(name) {
-                    mapped.clone()
-                } else {
-                    sanitize_lean_ident(name)
-                }
-            }
-            ExprKind::Path { base, member } => {
-                if let ExprKind::Ident(b) = &base.kind {
-                    match (b.as_str(), member.as_str()) {
-                        ("Int64" | "Int", "MIN") => return "I64_MIN".to_string(),
-                        ("Int64" | "Int", "MAX") => return "I64_MAX".to_string(),
-                        ("UInt64" | "UInt", "MAX") => return "U64_MAX".to_string(),
-                        _ => {}
-                    }
-                }
-                format!("{}.{member}", self.emit_expr(base, self_replacement, env, false))
-            }
-            ExprKind::FieldAccess { base, field, .. } => {
-                if field == "to_int" {
-                    return self.emit_expr(base, self_replacement, env, false);
-                }
-                let b = self.emit_expr(base, self_replacement, env, false);
-                format!("({b}).{field}")
-            }
-            ExprKind::Call { callee, args, .. } => {
-                // `old(expr)` evaluates `expr` with original pre-state variable names (empty `env`!)
-                if let ExprKind::Ident(name) = &callee.kind {
-                    if name == "old" && args.len() == 1 {
-                        return self.emit_expr(&args[0].value, self_replacement, &HashMap::new(), as_prop);
-                    }
-                    let arg_strs: Vec<_> = args
-                        .iter()
-                        .map(|a| self.emit_expr(&a.value, self_replacement, env, false))
-                        .collect();
-                    return format!("({name}_vir {})", arg_strs.join(" "));
-                }
-                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
-                    if field == "trunc_div" && args.len() == 1 {
-                        let l = self.emit_expr(base, self_replacement, env, false);
-                        let r = self.emit_expr(&args[0].value, self_replacement, env, false);
-                        return format!("(Int.tdiv {l} {r})");
-                    }
-                }
-                "0".to_string()
-            }
-            ExprKind::Unary { op, expr: inner } => match op {
-                UnaryOp::Not => {
-                    let e = self.emit_expr(inner, self_replacement, env, as_prop);
-                    if as_prop {
-                        format!("¬({e})")
-                    } else {
-                        format!("!({e})")
-                    }
-                }
-                UnaryOp::Neg => {
-                    let e = self.emit_expr(inner, self_replacement, env, false);
-                    format!("(-{e})")
-                }
-                _ => self.emit_expr(inner, self_replacement, env, as_prop),
-            },
-            ExprKind::Binary { op, left, right } => {
-                if matches!(op, BinOp::In) {
-                    return self.emit_in_expr(left, right, self_replacement, env, as_prop);
-                }
-                let sub_prop = matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) && as_prop;
-                let l = self.emit_expr(left, self_replacement, env, sub_prop);
-                let r = self.emit_expr(right, self_replacement, env, sub_prop);
-                match op {
-                    BinOp::Implies => {
-                        if as_prop {
-                            format!("(({l}) → ({r}))")
-                        } else {
-                            format!("(!({l}) || ({r}))")
-                        }
-                    }
-                    BinOp::And => {
-                        if as_prop {
-                            format!("(({l}) ∧ ({r}))")
-                        } else {
-                            format!("(({l}) && ({r}))")
-                        }
-                    }
-                    BinOp::Or => {
-                        if as_prop {
-                            format!("(({l}) ∨ ({r}))")
-                        } else {
-                            format!("(({l}) || ({r}))")
-                        }
-                    }
-                    BinOp::Eq => {
-                        if as_prop {
-                            format!("({l} = {r})")
-                        } else {
-                            format!("(decide ({l} = {r}))")
-                        }
-                    }
-                    BinOp::Ne => {
-                        if as_prop {
-                            format!("({l} ≠ {r})")
-                        } else {
-                            format!("(decide ({l} ≠ {r}))")
-                        }
-                    }
-                    BinOp::Lt => {
-                        if as_prop {
-                            format!("({l} < {r})")
-                        } else {
-                            format!("(decide ({l} < {r}))")
-                        }
-                    }
-                    BinOp::Le => {
-                        if as_prop {
-                            format!("({l} ≤ {r})")
-                        } else {
-                            format!("(decide ({l} ≤ {r}))")
-                        }
-                    }
-                    BinOp::Gt => {
-                        if as_prop {
-                            format!("({l} > {r})")
-                        } else {
-                            format!("(decide ({l} > {r}))")
-                        }
-                    }
-                    BinOp::Ge => {
-                        if as_prop {
-                            format!("({l} ≥ {r})")
-                        } else {
-                            format!("(decide ({l} ≥ {r}))")
-                        }
-                    }
-                    BinOp::Add => format!("({l} + {r})"),
-                    BinOp::Sub => format!("({l} - {r})"),
-                    BinOp::Mul => format!("({l} * {r})"),
-                    BinOp::Div => format!("(Int.tdiv {l} {r})"),
-                    BinOp::Rem => format!("(Int.tmod {l} {r})"),
-                    _ => format!("({l})"),
-                }
-            }
-            ExprKind::If {
-                cond,
-                then_branch,
-                elsifs,
-                else_branch,
-            } => self.emit_if_chain(
-                cond,
-                then_branch,
-                elsifs,
-                else_branch.as_deref(),
-                self_replacement,
-                env,
-                as_prop,
+fn write_certificate_file(dir: &std::path::Path, module: &str, cert: &str) -> Result<(), Vec<Diagnostic>> {
+    let _ = std::fs::create_dir_all(dir);
+    let out_file = dir.join(format!("{module}.vir.txt"));
+    std::fs::write(&out_file, cert).map_err(|e| {
+        vec![Diagnostic::new(
+            format!(
+                "failed to write verification certificate `{}`: {e}",
+                out_file.display()
             ),
-            ExprKind::Match { scrutinee, arms } => {
-                self.emit_match(scrutinee, arms, self_replacement, env, as_prop)
-            }
-            ExprKind::StructUpdate { base, updates } => {
-                let b = self.emit_expr(base, self_replacement, env, false);
-                if updates.is_empty() {
-                    b
-                } else {
-                    let fields: Vec<String> = updates
-                        .iter()
-                        .map(|(fname, fval)| {
-                            let v = self.emit_expr(fval, self_replacement, env, false);
-                            format!("{fname} := {v}")
-                        })
-                        .collect();
-                    format!("{{ {b} with {} }}", fields.join(", "))
-                }
-            }
-            _ => "0".to_string(),
-        }
-    }
-
-    fn emit_in_expr(
-        &self,
-        left: &Expr,
-        right: &Expr,
-        self_replacement: Option<&str>,
-        env: &HashMap<String, String>,
-        as_prop: bool,
-    ) -> String {
-        let l = self.emit_expr(left, self_replacement, env, false);
-        let prop = match &right.kind {
-            ExprKind::Range {
-                start,
-                end,
-                inclusive,
-            } => match (start.as_deref(), end.as_deref()) {
-                (Some(s), Some(e)) => {
-                    let s_str = self.emit_expr(s, self_replacement, env, false);
-                    let e_str = self.emit_expr(e, self_replacement, env, false);
-                    if *inclusive {
-                        format!("(({s_str} ≤ {l}) ∧ ({l} ≤ {e_str}))")
-                    } else {
-                        format!("(({s_str} ≤ {l}) ∧ ({l} < {e_str}))")
-                    }
-                }
-                (Some(s), None) => {
-                    let s_str = self.emit_expr(s, self_replacement, env, false);
-                    format!("({s_str} ≤ {l})")
-                }
-                (None, Some(e)) => {
-                    let e_str = self.emit_expr(e, self_replacement, env, false);
-                    if *inclusive {
-                        format!("({l} ≤ {e_str})")
-                    } else {
-                        format!("({l} < {e_str})")
-                    }
-                }
-                (None, None) => "True".to_string(),
-            },
-            ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
-                if elems.is_empty() {
-                    "False".to_string()
-                } else {
-                    let parts: Vec<String> = elems
-                        .iter()
-                        .map(|el| {
-                            let v = self.emit_expr(el, self_replacement, env, false);
-                            format!("({l} = {v})")
-                        })
-                        .collect();
-                    format!("({})", parts.join(" ∨ "))
-                }
-            }
-            _ => "False".to_string(),
-        };
-        if as_prop {
-            prop
-        } else {
-            format!("(decide ({prop}))")
-        }
-    }
-
-    fn pattern_match_cond(
-        &self,
-        scrut_var: &str,
-        pat: &Pattern,
-        self_replacement: Option<&str>,
-        env: &HashMap<String, String>,
-    ) -> Option<String> {
-        match pat {
-            Pattern::Literal(lit_expr) => {
-                let lit_str = self.emit_expr(lit_expr, self_replacement, env, false);
-                Some(format!("({scrut_var} = {lit_str})"))
-            }
-            Pattern::Range {
-                start,
-                end,
-                inclusive,
-            } => {
-                let s = self.emit_expr(start, self_replacement, env, false);
-                let e = self.emit_expr(end, self_replacement, env, false);
-                if *inclusive {
-                    Some(format!("(({s} ≤ {scrut_var}) ∧ ({scrut_var} ≤ {e}))"))
-                } else {
-                    Some(format!("(({s} ≤ {scrut_var}) ∧ ({scrut_var} < {e}))"))
-                }
-            }
-            Pattern::Or(pats) => {
-                let mut conds = Vec::with_capacity(pats.len());
-                for p in pats {
-                    match self.pattern_match_cond(scrut_var, p, self_replacement, env) {
-                        Some(c) => conds.push(c),
-                        None => return None,
-                    }
-                }
-                if conds.is_empty() {
-                    Some("False".to_string())
-                } else {
-                    Some(format!("({})", conds.join(" ∨ ")))
-                }
-            }
-            Pattern::Wildcard | Pattern::Ident(_) => None,
-            _ => None,
-        }
-    }
-
-    fn emit_match(
-        &self,
-        scrutinee: &Expr,
-        arms: &[MatchArm],
-        self_replacement: Option<&str>,
-        env: &HashMap<String, String>,
-        as_prop: bool,
-    ) -> String {
-        if arms.is_empty() {
-            return if as_prop { "True" } else { "0" }.to_string();
-        }
-        let scrut_str = self.emit_expr(scrutinee, self_replacement, env, false);
-        let is_bare_ident = !scrut_str.is_empty()
-            && scrut_str
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if is_bare_ident {
-            self.emit_match_arms(&scrut_str, arms, self_replacement, env, as_prop, false, false)
-        } else {
-            let idx = self.scrut_counter.get();
-            self.scrut_counter.set(idx + 1);
-            let scrut_var = format!("__scrut_{idx}");
-            let body = self.emit_match_arms(
-                &scrut_var,
-                arms,
-                self_replacement,
-                env,
-                as_prop,
-                false,
-                false,
-            );
-            format!("(let {scrut_var} := {scrut_str}; {body})")
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_match_arms(
-        &self,
-        scrut_var: &str,
-        arms: &[MatchArm],
-        self_replacement: Option<&str>,
-        env: &HashMap<String, String>,
-        as_prop: bool,
-        seen_bool_true: bool,
-        seen_bool_false: bool,
-    ) -> String {
-        let Some((first, rest)) = arms.split_first() else {
-            return if as_prop { "False" } else { "0" }.to_string();
-        };
-        match &first.pattern {
-            Pattern::Wildcard => self.emit_branch_expr(&first.body, self_replacement, env, as_prop),
-            Pattern::Ident(name) => {
-                let lname = sanitize_lean_ident(name);
-                let mut arm_env = env.clone();
-                arm_env.remove(name);
-                let body = self.emit_branch_expr(&first.body, self_replacement, &arm_env, as_prop);
-                format!("(let {lname} := {scrut_var}; {body})")
-            }
-            Pattern::Literal(lit_expr) => {
-                let is_true = matches!(lit_expr.kind, ExprKind::BoolLit(true));
-                let is_false = matches!(lit_expr.kind, ExprKind::BoolLit(false));
-                if (is_true && seen_bool_false) || (is_false && seen_bool_true) {
-                    return self.emit_branch_expr(&first.body, self_replacement, env, as_prop);
-                }
-                let lit_str = self.emit_expr(lit_expr, self_replacement, env, false);
-                let cond = format!("({scrut_var} = {lit_str})");
-                let then_str = self.emit_branch_expr(&first.body, self_replacement, env, as_prop);
-                let else_str = self.emit_match_arms(
-                    scrut_var,
-                    rest,
-                    self_replacement,
-                    env,
-                    as_prop,
-                    seen_bool_true || is_true,
-                    seen_bool_false || is_false,
-                );
-                format!("(if {cond} then {then_str} else {else_str})")
-            }
-            pat @ (Pattern::Or(_) | Pattern::Range { .. }) => {
-                let then_str = self.emit_branch_expr(&first.body, self_replacement, env, as_prop);
-                if let Some(cond) = self.pattern_match_cond(scrut_var, pat, self_replacement, env) {
-                    let else_str = self.emit_match_arms(
-                        scrut_var,
-                        rest,
-                        self_replacement,
-                        env,
-                        as_prop,
-                        seen_bool_true,
-                        seen_bool_false,
-                    );
-                    format!("(if {cond} then {then_str} else {else_str})")
-                } else {
-                    then_str
-                }
-            }
-            _ => self.emit_branch_expr(&first.body, self_replacement, env, as_prop),
-        }
-    }
-
-    fn emit_branch_expr(
-        &self,
-        stmts: &[Stmt],
-        self_replacement: Option<&str>,
-        env: &HashMap<String, String>,
-        as_prop: bool,
-    ) -> String {
-        let Some((first, rest)) = stmts.split_first() else {
-            return if as_prop { "False" } else { "0" }.to_string();
-        };
-        let is_last = rest.is_empty();
-        match &first.kind {
-            StmtKind::TypedLet { name, value, .. } => {
-                let lname = sanitize_lean_ident(name);
-                let v = self.emit_expr(value, self_replacement, env, false);
-                let mut next_env = env.clone();
-                next_env.remove(name);
-                let body = self.emit_branch_expr(rest, self_replacement, &next_env, as_prop);
-                format!("(let {lname} := {v}; {body})")
-            }
-            StmtKind::Assign {
-                target:
-                    AssignTarget::Expr(Expr {
-                        kind: ExprKind::Ident(name),
-                        ..
-                    }),
-                op,
-                value,
-            } => {
-                let lname = sanitize_lean_ident(name);
-                let rhs = self.emit_expr(value, self_replacement, env, false);
-                let cur = env.get(name).cloned().unwrap_or_else(|| lname.clone());
-                let new_val = match op {
-                    AssignOp::Assign | AssignOp::CoalesceAssign => rhs,
-                    AssignOp::AddAssign => format!("({cur} + {rhs})"),
-                    AssignOp::SubAssign => format!("({cur} - {rhs})"),
-                    AssignOp::MulAssign => format!("({cur} * {rhs})"),
-                    AssignOp::DivAssign => format!("(Int.tdiv {cur} {rhs})"),
-                };
-                let mut next_env = env.clone();
-                next_env.remove(name);
-                let body = self.emit_branch_expr(rest, self_replacement, &next_env, as_prop);
-                format!("(let {lname} := {new_val}; {body})")
-            }
-            StmtKind::Assign {
-                target: AssignTarget::StructFields(fields),
-                value,
-                ..
-            } => {
-                let rhs = self.emit_expr(value, self_replacement, env, false);
-                let mut next_env = env.clone();
-                for (_, local_name) in fields {
-                    next_env.remove(local_name);
-                }
-                let body = self.emit_branch_expr(rest, self_replacement, &next_env, as_prop);
-                let is_bare_ident = !rhs.is_empty()
-                    && rhs
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_');
-                if is_bare_ident || fields.len() <= 1 {
-                    let mut full = body;
-                    for (field_name, local_name) in fields.iter().rev() {
-                        let lname = sanitize_lean_ident(local_name);
-                        full = format!("(let {lname} := ({rhs}).{field_name}; {full})");
-                    }
-                    full
-                } else {
-                    let idx = self.scrut_counter.get();
-                    self.scrut_counter.set(idx + 1);
-                    let tmp = format!("__scrut_{idx}");
-                    let mut full = body;
-                    for (field_name, local_name) in fields.iter().rev() {
-                        let lname = sanitize_lean_ident(local_name);
-                        full = format!("(let {lname} := ({tmp}).{field_name}; {full})");
-                    }
-                    format!("(let {tmp} := {rhs}; {full})")
-                }
-            }
-            StmtKind::Return { value, guard } => {
-                let ret_val = match value {
-                    Some(e) => self.emit_expr(e, self_replacement, env, as_prop),
-                    None => if as_prop { "True" } else { "()" }.to_string(),
-                };
-                match guard {
-                    None => ret_val,
-                    Some(PostfixGuard::If(cond)) => {
-                        let c = self.emit_expr(cond, self_replacement, env, true);
-                        let rest_val = self.emit_branch_expr(rest, self_replacement, env, as_prop);
-                        format!("(if {c} then {ret_val} else {rest_val})")
-                    }
-                    Some(PostfixGuard::Unless(cond)) => {
-                        let c = self.emit_expr(cond, self_replacement, env, true);
-                        let rest_val = self.emit_branch_expr(rest, self_replacement, env, as_prop);
-                        format!("(if ¬({c}) then {ret_val} else {rest_val})")
-                    }
-                }
-            }
-            StmtKind::Expr(e) if is_last => self.emit_expr(e, self_replacement, env, as_prop),
-            _ => self.emit_branch_expr(rest, self_replacement, env, as_prop),
-        }
-    }
-
-    fn emit_if_chain(
-        &self,
-        cond: &IfCond,
-        then_branch: &[Stmt],
-        elsifs: &[(IfCond, Vec<Stmt>)],
-        else_branch: Option<&[Stmt]>,
-        self_replacement: Option<&str>,
-        env: &HashMap<String, String>,
-        as_prop: bool,
-    ) -> String {
-        let c_str = match cond {
-            IfCond::Expr(e) => self.emit_expr(e, self_replacement, env, true),
-            IfCond::Binding { value, .. } => self.emit_expr(value, self_replacement, env, true),
-        };
-        let t_str = self.emit_branch_expr(then_branch, self_replacement, env, as_prop);
-        let e_str = if let Some(((next_cond, next_then), rest)) = elsifs.split_first() {
-            self.emit_if_chain(
-                next_cond,
-                next_then,
-                rest,
-                else_branch,
-                self_replacement,
-                env,
-                as_prop,
-            )
-        } else if let Some(eb) = else_branch {
-            self.emit_branch_expr(eb, self_replacement, env, as_prop)
-        } else {
-            "0".to_string()
-        };
-        format!("(if {c_str} then {t_str} else {e_str})")
-    }
-}
-
-fn sanitize_lean_ident(name: &str) -> String {
-    let base = name.replace('!', "_mut").replace('?', "_pred");
-    match base.as_str() {
-        "from" | "to" | "by" | "where" | "with" | "in" | "do" | "let" | "if" | "then" | "else"
-        | "match" | "end" | "have" | "show" | "fun" | "def" | "theorem" | "type" | "structure" => {
-            format!("dm_{base}")
-        }
-        _ => base,
-    }
+            Span::default(),
+        )]
+    })
 }
 
 fn escape_json(s: &str) -> String {
@@ -2097,7 +816,7 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 kernel should mathematically prove all theorems");
-        assert!(outcome.lean_checked);
+        assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 5); // 2 ensures max + 1 ensures clamp + 1 div_safe + 1 ensures safe_div
     }
 
@@ -2124,7 +843,7 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 should prove financial conservation without Separation Logic!");
-        assert!(outcome.lean_checked);
+        assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 3);
     }
 
@@ -2141,8 +860,9 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let err = verify_program(&checked, &VerifyOptions::default())
-            .expect_err("Lean 4 MUST reject Int64::MIN / -1 trap!");
-        assert!(err[0].message.contains("Lean 4"));
+            .expect_err("native verifier MUST reject Int64::MIN / -1 trap!");
+        assert!(err[0].message.contains("Demantoid native verifier"));
+        assert!(err[0].message.contains("-9223372036854775808"));
     }
 
     #[test]
@@ -2159,8 +879,9 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let err = verify_program(&checked, &VerifyOptions::default())
-            .expect_err("Lean 4 MUST reject false postcondition!");
-        assert!(err[0].message.contains("Lean 4"));
+            .expect_err("native verifier MUST reject false postcondition!");
+        assert!(err[0].message.contains("Demantoid native verifier"));
+        assert!(err[0].message.contains("broken_inc"));
     }
 
     #[test]
@@ -2341,7 +1062,7 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 kernel should prove elsif chains and guarded divisions");
-        assert!(outcome.lean_checked);
+        assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 9); // 5 ensures classify + 2 div_safe + 2 ensures guarded_div
     }
 
@@ -2427,8 +1148,8 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 kernel should prove match expressions and guarded divisions");
-        assert!(outcome.lean_checked);
-        assert!(!outcome.lean_source.contains("sorry"));
+        assert!(outcome.is_verified());
+        assert!(!outcome.certificate().contains("sorry"));
         // 5 ensures http_class + 1 div_safe + 2 ensures match_div_wildcard
         // + 1 div_safe + 2 ensures match_div_ident_binding
         // + 3 ensures match_compound_scrutinee + 2 ensures match_bool_exhaustive = 16
@@ -2480,7 +1201,7 @@ end
         }
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 should prove division safety when `when 0` and `when -1` exclude traps");
-        assert!(outcome.lean_checked);
+        assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 3); // 1 div_safe + 2 ensures
     }
 
@@ -2567,8 +1288,8 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 kernel should prove all guarded return contracts and div safety");
-        assert!(outcome.lean_checked);
-        assert!(!outcome.lean_source.contains("sorry"));
+        assert!(outcome.is_verified());
+        assert!(!outcome.certificate().contains("sorry"));
         // safe_ratio_if: 1 div + 2 ensures = 3
         // safe_ratio_unless: 1 div + 2 ensures = 3
         // safe_ratio_unless_in_val: 1 div + 2 ensures = 3
@@ -2619,7 +1340,7 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 should prove Bool, UnaryOp::Not, and compound refinement predicates");
-        assert!(outcome.lean_checked);
+        assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 8);
     }
 
@@ -2637,8 +1358,9 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let err = verify_program(&checked, &VerifyOptions::default())
-            .expect_err("Lean 4 MUST reject division when early return only guards b == 1!");
-        assert!(err[0].message.contains("Lean 4"));
+            .expect_err("native verifier MUST reject division when early return only guards b == 1!");
+        assert!(err[0].message.contains("Demantoid native verifier"));
+        assert!(err[0].message.contains("b = 0"));
     }
 
     #[test]
@@ -2659,8 +1381,9 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let err = verify_program(&checked, &VerifyOptions::default())
-            .expect_err("Lean 4 MUST reject division in wildcard arm when 0 is not excluded!");
-        assert!(err[0].message.contains("Lean 4"));
+            .expect_err("native verifier MUST reject division in wildcard arm when 0 is not excluded!");
+        assert!(err[0].message.contains("Demantoid native verifier"));
+        assert!(err[0].message.contains("b = 0"));
     }
 
     #[test]
@@ -2727,8 +1450,8 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 kernel should prove Pattern::Or and Pattern::Range contracts & div safety");
-        assert!(outcome.lean_checked);
-        assert!(!outcome.lean_source.contains("sorry"));
+        assert!(outcome.is_verified());
+        assert!(!outcome.certificate().contains("sorry"));
         // days_in_month: 3 ensures
         // score_bucket: 4 ensures
         // div_guarded_by_range_pattern: 1 div + 1 ensures = 2
@@ -2773,8 +1496,8 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 kernel should prove `in` / `not in` / `!in` expressions and div guards");
-        assert!(outcome.lean_checked);
-        assert!(!outcome.lean_source.contains("sorry"));
+        assert!(outcome.is_verified());
+        assert!(!outcome.certificate().contains("sorry"));
         // is_digit: 2 ensures
         // is_short_month: 2 ensures
         // not_trapping_div: 1 div + 2 ensures = 3
@@ -2822,8 +1545,8 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 kernel should prove StructUpdate, ternary, chained comparisons, and inline where");
-        assert!(outcome.lean_checked);
-        assert!(!outcome.lean_source.contains("sorry"));
+        assert!(outcome.is_verified());
+        assert!(!outcome.certificate().contains("sorry"));
         // enable_https: 3 ensures
         // min_ternary: 2 ensures
         // byte_bound: 1 ensures
@@ -2849,8 +1572,9 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let err = verify_program(&checked, &VerifyOptions::default())
-            .expect_err("Lean 4 MUST reject division in wildcard arm when `when 1..10` does not exclude 0!");
-        assert!(err[0].message.contains("Lean 4"));
+            .expect_err("native verifier MUST reject division in wildcard arm when `when 1..10` does not exclude 0!");
+        assert!(err[0].message.contains("Demantoid native verifier"));
+        assert!(err[0].message.contains("b = 0"));
     }
 
     #[test]
@@ -2947,12 +1671,206 @@ end
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("Lean 4 kernel should prove struct field destructuring contracts & div safety");
-        assert!(outcome.lean_checked);
-        assert!(!outcome.lean_source.contains("sorry"));
+        assert!(outcome.is_verified());
+        assert!(!outcome.certificate().contains("sorry"));
         // sum_pair: 1 ensures
         // safe_pair_div: 2 div_safe + 2 ensures = 4
         assert_eq!(outcome.theorems_proved, 5);
         assert_eq!(outcome.audit.entries.len(), 1);
         assert_eq!(outcome.audit.entries[0].reason, "hidden in array spread");
+    }
+
+    #[test]
+    fn native_verifier_proves_bitwise_masks_shifts_and_rejects_unsound_signed_mask() {
+        let ok_src = r#"
+module BitwiseVerify
+
+verified total def low_byte(x: Int64) -> res: Int64
+  ensures res >= 0 && res <= 255
+
+  x & 255
+end
+
+verified total def page_aligned_via_mask(addr: UInt64) -> res: Bool
+  ensures res == ((addr % 4096) == 0)
+
+  (addr & 4095) == 0
+end
+
+verified total def div8_via_shr(x: UInt64) -> res: UInt64
+  ensures res == x / 8 && res * 8 <= x
+
+  x >> 3
+end
+
+verified total def mul4_via_shl(x: Int64) -> res: Int64
+  requires x >= 0 && x <= 1000000
+  ensures  res == x * 4 && (res % 4) == 0
+
+  x << 2
+end
+"#;
+        let checked = check_str(ok_src).expect("typecheck ok");
+        let outcome = verify_program(&checked, &VerifyOptions::default())
+            .expect("native verifier should prove bitwise mask/shift identities");
+        assert!(outcome.is_verified());
+        assert_eq!(outcome.theorems_proved, 4);
+        assert!(outcome.certificate().contains("[PROVED]"));
+
+        // Negative test: for signed `x` that may be negative, `(x & 255) == (x % 256)` is FALSE (`-1 & 255 = 255 != -1`)!
+        let bad_signed_mask = r#"
+module BadSignedMask
+
+verified total def bad_mask_mod(x: Int64) -> res: Int64
+  ensures res == x % 256
+
+  x & 255
+end
+"#;
+        let bad_checked = check_str(bad_signed_mask).expect("typecheck ok");
+        verify_program(&bad_checked, &VerifyOptions::default())
+            .expect_err("native verifier MUST reject signed `(x & 255) == (x % 256)` when x can be negative!");
+
+        // Negative test: `x & 255` is NOT `<= 254`!
+        let bad_bound = r#"
+module BadMaskBound
+
+verified total def bad_low_byte(x: Int64) -> res: Int64
+  ensures res <= 254
+
+  x & 255
+end
+"#;
+        let bad_checked2 = check_str(bad_bound).expect("typecheck ok");
+        verify_program(&bad_checked2, &VerifyOptions::default())
+            .expect_err("native verifier MUST reject `x & 255 <= 254`!");
+    }
+
+    #[test]
+    fn native_verifier_checks_call_site_requires_and_unfolds_verified_helpers() {
+        let ok_src = r#"
+module HelperVerify
+
+verified total def checked_half(x: Int64) -> res: Int64
+  requires x >= 0 && x <= 1000
+  ensures  res >= 0 && res <= 500 && res * 2 <= x
+
+  x / 2
+end
+
+verified total def caller_ok(n: Int64) -> res: Int64
+  requires n >= 0 && n <= 500
+  ensures  res >= 0 && res <= 500
+
+  checked_half(n * 2)
+end
+"#;
+        let checked = check_str(ok_src).expect("typecheck ok");
+        let outcome = verify_program(&checked, &VerifyOptions::default())
+            .expect("valid helper call satisfies call-site requires and postcondition");
+        assert!(outcome.is_verified());
+        // checked_half: 1 div_safe + 1 ensures; caller_ok: 1 call_req + 1 ensures = 4
+        assert_eq!(outcome.theorems_proved, 4);
+
+        let bad_caller = r#"
+module BadHelperCall
+
+verified total def checked_half(x: Int64) -> res: Int64
+  requires x >= 0 && x <= 1000
+  ensures  res >= 0 && res <= 500
+
+  x / 2
+end
+
+verified total def caller_bad(n: Int64) -> res: Int64
+  requires n >= 0 && n <= 600
+  ensures  res >= 0
+
+  checked_half(n * 2)
+end
+"#;
+        let bad_checked = check_str(bad_caller).expect("typecheck ok");
+        let err = verify_program(&bad_checked, &VerifyOptions::default())
+            .expect_err("native verifier MUST reject violated call-site requires!");
+        assert!(err[0].message.contains("call precondition"));
+        assert!(err[0].message.contains("checked_half"));
+    }
+
+    #[test]
+    fn native_verifier_soundness_for_negative_tmod_divisibility_and_nonlinear_bounds() {
+        // 1. Proves nonlinear percentile bound WITHOUT clamping!
+        let ok_src = r#"
+module NonlinearAndNegMod
+
+verified total def unclamped_percentile(p: Int64, n: Int64) -> res: Int64
+  requires p >= 0 && p <= 100 && n > 0 && n <= 1000000
+  ensures  res >= 0 && res < n
+
+  (p * (n - 1)) / 100
+end
+
+verified total def neg_mod_sign(x: Int64) -> res: Int64
+  requires x <= 0
+  ensures  res <= 0 && res > -4
+
+  x % 4
+end
+
+verified total def div400_implies_div4(y: Int64) -> res: Int64
+  requires y >= 0 && (y % 400) == 0
+  ensures  res == 0
+
+  y % 4
+end
+"#;
+        let checked = check_str(ok_src).expect("typecheck ok");
+        let outcome = verify_program(&checked, &VerifyOptions::default())
+            .expect("native verifier should prove unclamped percentile, negative tmod sign, and divisibility");
+        assert!(outcome.is_verified());
+        assert_eq!(outcome.theorems_proved, 6); // 3 div_safe + 3 ensures
+
+        // 2. Rejects false `x % 4 >= 0` when x can be negative!
+        let bad_neg_mod = r#"
+module BadNegMod
+
+verified total def bad_mod(x: Int64) -> res: Int64
+  ensures res >= 0
+
+  x % 4
+end
+"#;
+        let bad1 = check_str(bad_neg_mod).expect("typecheck ok");
+        verify_program(&bad1, &VerifyOptions::default())
+            .expect_err("native verifier MUST reject `x % 4 >= 0` when x can be negative!");
+
+        // 3. Rejects false divisibility implication `(y % 4) == 0 ==> (y % 8) == 0`!
+        let bad_divis = r#"
+module BadDivisibility
+
+verified total def bad_div4_div8(y: Int64) -> res: Int64
+  requires y >= 0 && (y % 4) == 0
+  ensures  res == 0
+
+  y % 8
+end
+"#;
+        let bad2 = check_str(bad_divis).expect("typecheck ok");
+        verify_program(&bad2, &VerifyOptions::default())
+            .expect_err("native verifier MUST reject `(y % 4) == 0 ==> (y % 8) == 0`!");
+
+        // 4. Rejects false nonlinear sign claim `x * y >= 0` when signs can differ!
+        let bad_mul = r#"
+module BadMulSign
+
+verified total def bad_prod(x: Int64, y: Int64) -> res: Int64
+  requires x >= -10 && x <= 10 && y >= -10 && y <= 10
+  ensures  res >= 0
+
+  x * y
+end
+"#;
+        let bad3 = check_str(bad_mul).expect("typecheck ok");
+        verify_program(&bad3, &VerifyOptions::default())
+            .expect_err("native verifier MUST reject `x * y >= 0` when signs can differ!");
     }
 }
