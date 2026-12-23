@@ -1245,8 +1245,8 @@ window.DEMANTOID_GUIDE = {
             {
               type: "callout",
               kind: "tip",
-              title: "Prueba los 19 programas ejecutables en `programs/`",
-              text: "Además de los 6 diseños de `examples/`, el repositorio incluye 19 programas ejecutables en `programs/` (desde `01_hello_ruby_style.dm` hasta `19_raii_and_task_scope.dm`) que puedes ejecutar ya mismo con `dm run programs/02_verified_bank_and_math.dm`."
+              title: "Prueba los 29 programas ejecutables en `programs/`",
+              text: "Además de los 6 diseños de `examples/`, el repositorio incluye 29 programas ejecutables en `programs/` (desde `01_hello_ruby_style.dm` hasta `29_std_https_tls_gzip.dm`) que puedes ejecutar ya mismo con `dm run programs/02_verified_bank_and_math.dm`."
             }
           ]
         }
