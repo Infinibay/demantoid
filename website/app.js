@@ -346,8 +346,17 @@
   /* ==========================================================================
    * Safe Inline Markdown & Block Renderers
    * ========================================================================== */
-  function renderInlineMarkdown(text) {
+  function stripInlineMarkdown(text) {
+    return String(text == null ? "" : text)
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1$2");
+  }
+
+  function renderInlineMarkdown(text, opts) {
     if (text == null) return "";
+    var noLinks = Boolean(opts && opts.noLinks);
     // Protect inline code spans first so bold/italic don't alter code inside backticks
     var codeSlots = [];
     var escaped = escapeHtml(String(text));
@@ -356,8 +365,9 @@
       codeSlots.push('<code class="inline-code">' + code + "</code>");
       return token;
     });
-    // Links: [label](href) — allow only safe hash/http/https URLs
+    // Links: [label](href) — allow only safe hash/http/https URLs (strip link wrapper if inside <a>/<button>)
     escaped = escaped.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (_, label, href) {
+      if (noLinks) return label;
       var trimmed = href.trim();
       var isSafe = trimmed.startsWith("#") || trimmed.startsWith("https://") || trimmed.startsWith("http://");
       if (!isSafe) return label;
@@ -388,7 +398,7 @@
     html += '<div class="code-header">';
     html += '<div class="code-header-left">';
     html += '<span class="code-dots" aria-hidden="true"><span></span><span></span><span></span></span>';
-    html += '<span class="code-title">' + escapeHtml(title) + "</span>";
+    html += '<span class="code-title">' + renderInlineMarkdown(title, { noLinks: true }) + "</span>";
     html += '<span class="code-lang-tag">' + escapeHtml(langLabel) + "</span>";
     html += "</div>";
     html += '<button type="button" class="copy-btn" data-copy="' + encodeCopyPayload(opts.code) + '">';
@@ -423,7 +433,7 @@
     var title = block.title || defaultTitles[kind] || "Nota";
     return (
       '<div class="callout callout-' + escapeHtml(kind) + '">' +
-      '<div class="callout-header"><span>' + icon + "</span><span>" + escapeHtml(title) + "</span></div>" +
+      '<div class="callout-header"><span>' + icon + "</span><span>" + renderInlineMarkdown(title, { noLinks: true }) + "</span></div>" +
       '<div class="callout-body">' + renderInlineMarkdown(block.text || "") + "</div>" +
       "</div>"
     );
@@ -459,11 +469,12 @@
     var activeStage = stages[activeIdx] || stages[0];
     var detail = preset.override || activeStage;
 
-    var html = '<div class="pipeline-card" data-pipeline-root="true">';
+    var pipeTitle = title || "Pipeline Interactivo: Verificador Formal → Optimizador LLVM 23";
+    var html = '<div class="pipeline-card" data-pipeline-root="true" data-pipeline-title="' + escapeHtml(pipeTitle) + '">';
     html += '<div class="pipeline-top">';
     html += '<h3 class="pipeline-title">';
     html += '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--emerald-400)" stroke-width="2"><polygon points="12 2 22 8.5 18 22 6 22 2 8.5 12 2"/></svg>';
-    html += "<span>" + escapeHtml(title || "Pipeline Interactivo: Verificador Formal → Optimizador LLVM 23") + "</span></h3>";
+    html += "<span>" + renderInlineMarkdown(pipeTitle, { noLinks: true }) + "</span></h3>";
     html += '<div class="pipeline-filters">';
     PIPELINE_PRESETS.forEach(function (p) {
       html += '<button type="button" class="pipe-chip' + (p.id === state.pipeline.preset ? " active" : "") + '" data-pipe-preset="' + p.id + '">' + escapeHtml(p.label) + "</button>";
@@ -619,7 +630,7 @@
       if (!list.length) return;
       list.forEach(function (c) { assigned.add(c.slug); });
       html += '<div class="sidebar-group">';
-      html += '<div class="sidebar-group-title">' + escapeHtml(part.title) + "</div>";
+      html += '<div class="sidebar-group-title">' + renderInlineMarkdown(part.title, { noLinks: true }) + "</div>";
       html += '<ul class="sidebar-list">';
       list.forEach(function (ch) {
         var done = isChapterCompleted(ch.slug);
@@ -627,7 +638,7 @@
         var cls = "sidebar-item" + (active ? " active" : "") + (done ? " done" : "");
         html += '<li><a href="#guide/' + encodeURIComponent(ch.slug) + '" class="' + cls + '">';
         html += '<span class="sidebar-num">' + (done ? "✓" : escapeHtml(String(ch.number || "•"))) + "</span>";
-        html += '<span class="sidebar-label">' + escapeHtml(ch.shortTitle || ch.title) + "</span>";
+        html += '<span class="sidebar-label">' + renderInlineMarkdown(ch.shortTitle || ch.title, { noLinks: true }) + "</span>";
         html += "</a></li>";
       });
       html += "</ul></div>";
@@ -642,7 +653,7 @@
         var active = activeSlug === ch.slug;
         html += '<li><a href="#guide/' + encodeURIComponent(ch.slug) + '" class="sidebar-item' + (active ? " active" : "") + (done ? " done" : "") + '">';
         html += '<span class="sidebar-num">' + (done ? "✓" : escapeHtml(String(ch.number || "•"))) + "</span>";
-        html += '<span class="sidebar-label">' + escapeHtml(ch.shortTitle || ch.title) + "</span></a></li>";
+        html += '<span class="sidebar-label">' + renderInlineMarkdown(ch.shortTitle || ch.title, { noLinks: true }) + "</span></a></li>";
       });
       html += "</ul></div>";
     }
@@ -705,7 +716,7 @@
     html += '<div>';
     html += '<div class="hero-eyebrow"><span>◆</span><span>Compilado Nativo LLVM 23 · Verificación Formal Sin Dependencias</span></div>';
     html += '<h1 class="hero-title">Escribe como Ruby.<br><span class="gradient-text">Demuestra y corre como metal.</span></h1>';
-    html += '<p class="hero-lead">' + escapeHtml(meta.tagline || FALLBACK_GUIDE.meta.tagline) + "</p>";
+    html += '<p class="hero-lead">' + renderInlineMarkdown(meta.tagline || FALLBACK_GUIDE.meta.tagline) + "</p>";
     html += '<div class="hero-ctas">';
     html += '<a href="' + ctaHref + '" class="btn btn-primary">' + escapeHtml(ctaLabel) + "</a>";
     html += '<a href="#stdlib" class="btn btn-secondary">Explorar ' + (STDLIB.modules ? STDLIB.modules.length : 62) + " módulos std/</a>";
@@ -741,8 +752,8 @@
       html += '<span class="chapter-card-num">CAPÍTULO ' + String(ch.number || "").padStart(2, "0") + "</span>";
       html += '<span class="badge' + (done ? " badge-emerald" : "") + '">' + (done ? "✓ Completado" : escapeHtml(ch.level || "Guía")) + "</span>";
       html += "</div>";
-      html += "<h3>" + escapeHtml(ch.title) + "</h3>";
-      html += "<p>" + renderInlineMarkdown(ch.summary || "") + "</p>";
+      html += "<h3>" + renderInlineMarkdown(ch.title, { noLinks: true }) + "</h3>";
+      html += "<p>" + renderInlineMarkdown(ch.summary || "", { noLinks: true }) + "</p>";
       html += '<div class="chapter-card-foot">';
       html += "<span>" + (ch.readMinutes || 5) + " min de lectura</span>";
       html += "<span>" + ((ch.quiz && ch.quiz.length) ? ch.quiz.length + " mini-retos →" : "Leer →") + "</span>";
@@ -775,7 +786,7 @@
     if (!hasRealGuide) {
       html += '<div class="fallback-banner"><strong>Vista previa:</strong> <code>website/data/guide.js</code> aún no está presente en esta rama.</div>';
     }
-    html += '<div class="breadcrumbs"><a href="#home">Inicio</a><span>/</span><span>' + escapeHtml(partObj ? partObj.title : "Tutorial") + "</span></div>";
+    html += '<div class="breadcrumbs"><a href="#home">Inicio</a><span>/</span><span>' + renderInlineMarkdown(partObj ? partObj.title : "Tutorial", { noLinks: true }) + "</span></div>";
 
     html += '<header class="chapter-header">';
     html += '<div class="chapter-meta-row">';
@@ -786,7 +797,7 @@
       html += '<span class="badge badge-cyan">' + escapeHtml(b) + "</span>";
     });
     html += "</div>";
-    html += '<h1 class="chapter-title">' + escapeHtml(ch.title) + "</h1>";
+    html += '<h1 class="chapter-title">' + renderInlineMarkdown(ch.title, { noLinks: true }) + "</h1>";
     if (ch.summary) {
       html += '<p class="chapter-summary">' + renderInlineMarkdown(ch.summary) + "</p>";
     }
@@ -801,7 +812,7 @@
     (ch.sections || []).forEach(function (sec) {
       var secId = sec.id || ("sec-" + Math.random().toString(36).slice(2, 7));
       html += '<section class="doc-section" id="' + escapeHtml(secId) + '">';
-      html += '<h2><span>' + escapeHtml(sec.title) + '</span><a class="section-anchor" href="#guide/' + encodeURIComponent(ch.slug) + "/" + encodeURIComponent(secId) + '" aria-label="Enlace a sección">#</a></h2>';
+      html += '<h2><span>' + renderInlineMarkdown(sec.title, { noLinks: true }) + '</span><a class="section-anchor" href="#guide/' + encodeURIComponent(ch.slug) + "/" + encodeURIComponent(secId) + '" aria-label="Enlace a sección">#</a></h2>';
       (sec.blocks || []).forEach(function (block) {
         html += renderBlock(block);
       });
@@ -814,12 +825,12 @@
     if (prev) {
       html += '<a href="#guide/' + encodeURIComponent(prev.slug) + '" class="pager-card prev">';
       html += '<span class="pager-dir">← Anterior</span>';
-      html += '<span class="pager-title">' + escapeHtml(prev.title) + "</span></a>";
+      html += '<span class="pager-title">' + renderInlineMarkdown(prev.title, { noLinks: true }) + "</span></a>";
     }
     if (next) {
       html += '<a href="#guide/' + encodeURIComponent(next.slug) + '" class="pager-card next">';
       html += '<span class="pager-dir">Siguiente →</span>';
-      html += '<span class="pager-title">' + escapeHtml(next.title) + "</span></a>";
+      html += '<span class="pager-title">' + renderInlineMarkdown(next.title, { noLinks: true }) + "</span></a>";
     }
     html += "</nav>";
     html += "</article>";
@@ -829,7 +840,7 @@
     html += '<h2 class="toc-title">En esta página</h2>';
     html += '<ul class="toc-list" id="toc-list">';
     (ch.sections || []).forEach(function (sec, sIdx) {
-      html += '<li><a href="#guide/' + encodeURIComponent(ch.slug) + "/" + encodeURIComponent(sec.id) + '" class="toc-link' + (sIdx === 0 ? " active" : "") + '" data-toc-target="' + escapeHtml(sec.id) + '">' + escapeHtml(sec.title) + "</a></li>";
+      html += '<li><a href="#guide/' + encodeURIComponent(ch.slug) + "/" + encodeURIComponent(sec.id) + '" class="toc-link' + (sIdx === 0 ? " active" : "") + '" data-toc-target="' + escapeHtml(sec.id) + '">' + renderInlineMarkdown(sec.title, { noLinks: true }) + "</a></li>";
     });
     if (ch.quiz && ch.quiz.length) {
       html += '<li><a href="#guide/' + encodeURIComponent(ch.slug) + '/mini-retos" class="toc-link" data-toc-target="mini-retos">✦ Mini-retos (' + ch.quiz.length + ")</a></li>";
@@ -877,7 +888,7 @@
       if (mod.verified) html += '<span class="badge badge-emerald">✓ verified</span>';
       html += '<span class="badge">' + (isExp ? "−" : "+") + "</span>";
       html += "</div></div>";
-      html += '<div class="module-summary">' + renderInlineMarkdown(mod.summary || "") + "</div>";
+      html += '<div class="module-summary">' + renderInlineMarkdown(mod.summary || "", { noLinks: true }) + "</div>";
       html += "</button>";
 
       if (isExp) {
@@ -1000,7 +1011,7 @@
         title: "Cap. " + (ch.number || "") + ": " + ch.title,
         subtitle: ch.summary || "",
         href: "#guide/" + encodeURIComponent(ch.slug),
-        haystack: normalizeText([ch.title, ch.shortTitle, ch.summary, (ch.badges || []).join(" ")].join(" "))
+        haystack: normalizeText(stripInlineMarkdown([ch.title, ch.shortTitle, ch.summary, (ch.badges || []).join(" ")].join(" ")))
       });
       (ch.sections || []).forEach(function (sec) {
         searchIndex.push({
@@ -1008,7 +1019,7 @@
           title: sec.title,
           subtitle: "Cap. " + (ch.number || "") + " · " + ch.title,
           href: "#guide/" + encodeURIComponent(ch.slug) + "/" + encodeURIComponent(sec.id),
-          haystack: normalizeText(sec.title + " " + ch.title)
+          haystack: normalizeText(stripInlineMarkdown(sec.title + " " + ch.title))
         });
       });
     });
@@ -1044,7 +1055,7 @@
 
   function scoreSearch(item, qNorm) {
     if (!qNorm) return 1;
-    var titleNorm = normalizeText(item.title);
+    var titleNorm = normalizeText(stripInlineMarkdown(item.title));
     if (titleNorm === qNorm) return 120;
     if (titleNorm.startsWith(qNorm)) return 95;
     if (titleNorm.indexOf(qNorm) !== -1) return 75;
@@ -1088,10 +1099,10 @@
       return (
         '<button type="button" class="search-result-item' + sel + '" data-search-idx="' + idx + '">' +
         '<div class="search-result-top">' +
-        '<span class="search-result-title">' + escapeHtml(res.title) + "</span>" +
+        '<span class="search-result-title">' + renderInlineMarkdown(res.title, { noLinks: true }) + "</span>" +
         '<span class="search-result-kind">' + escapeHtml(res.kind) + "</span>" +
         "</div>" +
-        '<div class="search-result-sub">' + escapeHtml(res.subtitle) + "</div>" +
+        '<div class="search-result-sub">' + renderInlineMarkdown(res.subtitle, { noLinks: true }) + "</div>" +
         "</button>"
       );
     }).join("");
@@ -1229,6 +1240,10 @@
         targetSlug = nextCh ? nextCh.slug : "";
       }
       shell.innerHTML = renderGuideView(targetSlug);
+      var activeChapter = (GUIDE.chapters || []).find(function (c) { return c.slug === targetSlug; }) || (GUIDE.chapters || [])[0];
+      document.title = activeChapter
+        ? stripInlineMarkdown(activeChapter.title) + " — Demantoid"
+        : "Tutorial — Demantoid";
       setupTocScrollSpy();
       if (route.anchor) {
         var anchorEl = document.getElementById(route.anchor);
@@ -1247,6 +1262,7 @@
         state.stdlibFilter.expanded.add(route.param);
       }
       shell.innerHTML = renderStdlibView();
+      document.title = (route.param ? stripInlineMarkdown(route.param) + " · " : "") + "Librería Estándar — Demantoid";
       bindStdlibInput();
       if (route.param) {
         var modEl = document.getElementById("mod-" + route.param.replace(/[^a-zA-Z0-9_-]/g, "-"));
@@ -1258,9 +1274,11 @@
       }
     } else if (route.view === "cli") {
       shell.innerHTML = renderCliView();
+      document.title = "CLI y Optimizador LLVM 23 — Demantoid";
       global.scrollTo({ top: 0, behavior: "auto" });
     } else {
       shell.innerHTML = renderHomeView();
+      document.title = "Demantoid — Tutorial Oficial y Documentación";
       global.scrollTo({ top: 0, behavior: "auto" });
     }
 
@@ -1368,8 +1386,7 @@
         state.pipeline.preset = pipePreset.getAttribute("data-pipe-preset");
         var root = pipePreset.closest("[data-pipeline-root]");
         if (root) {
-          var titleEl = root.querySelector(".pipeline-title span");
-          root.outerHTML = renderPipelineWidget(titleEl ? titleEl.textContent : undefined);
+          root.outerHTML = renderPipelineWidget(root.getAttribute("data-pipeline-title") || undefined);
         }
         return;
       }
@@ -1381,8 +1398,7 @@
         state.pipeline.stageIdx = Number(pipeStage.getAttribute("data-pipe-stage"));
         var rootEl = pipeStage.closest("[data-pipeline-root]");
         if (rootEl) {
-          var tEl = rootEl.querySelector(".pipeline-title span");
-          rootEl.outerHTML = renderPipelineWidget(tEl ? tEl.textContent : undefined);
+          rootEl.outerHTML = renderPipelineWidget(rootEl.getAttribute("data-pipeline-title") || undefined);
         }
         return;
       }
