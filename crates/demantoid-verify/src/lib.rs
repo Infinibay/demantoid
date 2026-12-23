@@ -4088,7 +4088,7 @@ impl[const CAPACITY: Size] FixedSlab[CAPACITY]
     i: Size = 0
     while i < CAPACITY - 1
       invariant i <= CAPACITY - 1
-      invariant forall k in 0..i: @used[k]
+      invariant forall k in 0...i: @used[k]
       decreases (CAPACITY - 1) - i
 
       if !@used[i]
@@ -4104,6 +4104,426 @@ end
 "#;
         verify_program(&check_str(bad_slab_alloc).unwrap(), &VerifyOptions::default())
             .expect_err("FixedSlab.alloc! missing last slot MUST fail!");
+    }
+
+    #[test]
+    fn verifier_rejects_all_nine_adversarial_audit_repros() {
+        // Bug #1: `next` inside `if` in `while` loop MUST fail `decreases` (infinite loop!)
+        let bug1_next = r#"
+module Bug1Next
+
+verified total def inf_next(n: Size) -> res: Size
+  requires n >= 1
+  ensures  res == n
+
+  i: Size = 0
+  while i < n
+    invariant i <= n
+    decreases n - i
+
+    if i == 0
+      next
+    end
+    i += 1
+  end
+  i
+end
+"#;
+        verify_program(&check_str(bug1_next).unwrap(), &VerifyOptions::default())
+            .expect_err("Bug #1: `if i == 0 then next end; i += 1` MUST fail termination");
+
+        // Bug #1b: `break` inside `if` in `while` loop MUST NOT assume `!cond` after loop
+        let bug1_break = r#"
+module Bug1Break
+
+verified total def early_break(n: Size) -> res: Size
+  requires n == 10
+  ensures  res == 10
+
+  i: Size = 0
+  while i < n
+    invariant i <= n
+    decreases n - i
+
+    if i == 0
+      break
+    end
+    i += 1
+  end
+  i
+end
+"#;
+        verify_program(&check_str(bug1_break).unwrap(), &VerifyOptions::default())
+            .expect_err("Bug #1b: `if i == 0 then break end` MUST NOT assume `!cond` after loop");
+
+        // Bug #2a: `or next` inside `while` loop MUST fail `decreases`
+        let bug2_or_next = r#"
+module Bug2OrNext
+
+verified total def inf_or_next(n: Size, opt: Size?) -> res: Size
+  requires n >= 1
+  ensures  res == n
+
+  i: Size = 0
+  while i < n
+    invariant i <= n
+    decreases n - i
+
+    x = opt or next
+    i += 1
+  end
+  i
+end
+"#;
+        verify_program(&check_str(bug2_or_next).unwrap(), &VerifyOptions::default())
+            .expect_err("Bug #2a: `x = opt or next; i += 1` MUST fail termination");
+
+        // Bug #2b: `or break` inside `while` loop MUST set `has_break` and NOT assume `!cond`
+        let bug2_or_break = r#"
+module Bug2OrBreak
+
+verified total def early_or_break(n: Size, opt: Size?) -> res: Size
+  requires n == 10
+  ensures  res == 10
+
+  i: Size = 0
+  while i < n
+    invariant i <= n
+    decreases n - i
+
+    x = opt or break
+    i += 1
+  end
+  i
+end
+"#;
+        verify_program(&check_str(bug2_or_break).unwrap(), &VerifyOptions::default())
+            .expect_err("Bug #2b: `x = opt or break` MUST NOT assume `!cond` after loop");
+
+        // Bug #3: early `return` inside `while` condition MUST check postcondition!
+        let bug3_cond_ret = r#"
+module Bug3CondRet
+
+verified total def cond_early_ret(opt: Int64?) -> res: Int64
+  ensures res == 0
+
+  i: Int64 = 0
+  while (opt or return 999) < 10 && i < 5
+    invariant i >= 0 && i <= 5
+    decreases 5 - i
+
+    i += 1
+  end
+  0
+end
+"#;
+        verify_program(&check_str(bug3_cond_ret).unwrap(), &VerifyOptions::default())
+            .expect_err("Bug #3: `while (opt or return 999) < 10` MUST fail `ensures res == 0`");
+
+        // Bug #4: non-exhaustive `match` in `while` loop MUST NOT drop loop-carried mutations
+        let bug4_non_exhaustive_match = r#"
+module Bug4Match
+
+verified total def match_fallthrough_mut(x: Int64) -> res: Int64
+  ensures res == 0
+
+  i: Int64 = 0
+  y: Int64 = 0
+  while i < 5
+    invariant i >= 0 && i <= 5
+    decreases 5 - i
+
+    i += 1
+    y += 1
+    match x
+    when 0
+      return 0
+    end
+  end
+  y
+end
+"#;
+        verify_program(
+            &check_str(bug4_non_exhaustive_match).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Bug #4: non-exhaustive `match` in loop MUST NOT drop mutation of `y`");
+
+        // Bug #5: inclusive `..` / `..=` vs exclusive `...` in `forall`
+        let bug5_excl_to_incl = r#"
+module Bug5RangeExclToIncl
+
+struct Arr[const N: Size]
+  a: FixedArray[Bool, N]
+end
+
+impl[const N: Size] Arr[N]
+  verified total def bad_range(n: Size) -> Bool
+    requires n < N
+    requires forall k in 0...n: @a[k]
+    ensures  forall k in 0..=n: @a[k]
+
+    true
+  end
+end
+"#;
+        verify_program(&check_str(bug5_excl_to_incl).unwrap(), &VerifyOptions::default())
+            .expect_err("Bug #5: `0...n` (exclusive) MUST NOT prove `0..=n` (inclusive)");
+
+        let bug5_excl_to_dotdot = r#"
+module Bug5RangeExclToDotDot
+
+struct Arr[const N: Size]
+  a: FixedArray[Bool, N]
+end
+
+impl[const N: Size] Arr[N]
+  verified total def bad_range_dotdot(n: Size) -> Bool
+    requires n < N
+    requires forall k in 0...n: @a[k]
+    ensures  forall k in 0..n: @a[k]
+
+    true
+  end
+end
+"#;
+        verify_program(
+            &check_str(bug5_excl_to_dotdot).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Bug #5: `0...n` (exclusive) MUST NOT prove `0..n` (inclusive in Demantoid)");
+
+        // Positive check for Bug #5: inclusive `0..=n` DOES prove exclusive `0...n` AND `@a[n]`!
+        let ok5_incl_to_excl = r#"
+module Ok5RangeInclToExcl
+
+struct Arr[const N: Size]
+  a: FixedArray[Bool, N]
+end
+
+impl[const N: Size] Arr[N]
+  verified total def good_range(n: Size) -> Bool
+    requires n < N
+    requires forall k in 0..=n: @a[k]
+    ensures  forall k in 0...n: @a[k]
+    ensures  @a[n]
+
+    true
+  end
+end
+"#;
+        let ok5 = verify_program(&check_str(ok5_incl_to_excl).unwrap(), &VerifyOptions::default())
+            .expect("inclusive 0..=n should prove exclusive 0...n and a[n]");
+        assert!(ok5.is_verified());
+
+        // Bug #6: variable capture in `forall` binder MUST NOT capture outer SSA `x = k`
+        let bug6_capture = r#"
+module Bug6Capture
+
+verified total def bad_capture(k: Size) -> Size
+  x = k
+  i: Size = 0
+  while i < 1
+    invariant i <= 1
+    invariant forall k in 0...10: x == k
+    decreases 1 - i
+
+    i += 1
+  end
+  i
+end
+"#;
+        verify_program(&check_str(bug6_capture).unwrap(), &VerifyOptions::default())
+            .expect_err("Bug #6: `forall k in 0...10: x == k` with `x = k` MUST fail");
+
+        // Bug #7: variable capture in `CountBool` forall-implies-zero axiom (diagonal only!)
+        let bug7_diag = r#"
+module Bug7DiagCount
+
+struct Grid[const N: Size]
+  cells: FixedArray[FixedArray[Bool, N], N]
+end
+
+impl[const N: Size] Grid[N]
+  verified total def bad_diag(k: Size) -> Bool
+    requires N > 1
+    requires k < N
+    requires @cells[k].size == N
+    requires forall k in 0...N: @cells[k][k]
+    ensures  @cells[k].view.count(|u| !u) == 0
+
+    true
+  end
+end
+"#;
+        verify_program(&check_str(bug7_diag).unwrap(), &VerifyOptions::default())
+            .expect_err("Bug #7: diagonal `forall k: @cells[k][k]` MUST NOT prove row count == 0");
+
+        // Bug #8: nested struct invariants MUST be checked on exit (direct mutation,
+        // corrupt-then-verified-call, block mutation, unverified call) while valid verified calls pass!
+        let bug8_nested_corrupt = r#"
+module Bug8NestedCorrupt
+
+struct Inner[const N: Size]
+  len: Size
+  invariant @len <= N
+end
+
+struct Outer
+  buf: Inner[4]
+end
+
+impl Outer
+  verified total def corrupt!
+    @buf.len = 999
+  end
+end
+"#;
+        verify_program(
+            &check_str(bug8_nested_corrupt).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Bug #8: `Outer.corrupt!` setting `@buf.len = 999` MUST fail nested struct invariant");
+
+        let bug8_corrupt_then_verified = r#"
+module Bug8CorruptThenVerified
+
+struct Inner[const N: Size]
+  len: Size
+  invariant @len <= N
+end
+
+impl[const N: Size] Inner[N]
+  verified total def reset!
+    @len = 0
+  end
+end
+
+struct Outer
+  buf: Inner[4]
+end
+
+impl Outer
+  verified total def sneaky!
+    @buf.len = 999
+    @buf.reset!()
+  end
+end
+"#;
+        verify_program(
+            &check_str(bug8_corrupt_then_verified).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Bug #8b: breaking nested invariant before calling verified method MUST fail");
+
+        let bug8_corrupt_in_block = r#"
+module Bug8CorruptInBlock
+
+struct Inner[const N: Size]
+  len: Size
+  invariant @len <= N
+end
+
+struct Outer
+  buf: Inner[4]
+end
+
+impl Outer
+  verified total def bad_block!
+    4.times do
+      @buf.len = 999
+    end
+  end
+end
+"#;
+        verify_program(
+            &check_str(bug8_corrupt_in_block).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Bug #8c: corrupting nested field inside `do` block MUST fail");
+
+        let bug8_unverified_call = r#"
+module Bug8UnverifiedCall
+
+struct Inner[const N: Size]
+  len: Size
+  invariant @len <= N
+end
+
+impl[const N: Size] Inner[N]
+  def unverified_mut!
+    @len = 999
+  end
+end
+
+struct Outer
+  buf: Inner[4]
+end
+
+impl Outer
+  verified total def bad_call!
+    @buf.unverified_mut!()
+  end
+end
+"#;
+        verify_program(
+            &check_str(bug8_unverified_call).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Bug #8d: calling unverified mutating method on nested struct field MUST fail");
+
+        // Bug #9a: const-generic capture in `array_len_expr` MUST NOT capture caller param `N`
+        let bug9a_const_capture = r#"
+module Bug9aConstCapture
+
+struct Buf[const N: Size]
+  used: FixedArray[Bool, N]
+end
+
+verified total def cross_buf(a: Buf[4], N: Size) -> Bool
+  requires N == 0
+  ensures  a.used.view.count(|u| !u) == 0
+
+  true
+end
+"#;
+        verify_program(
+            &check_str(bug9a_const_capture).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Bug #9a: `a: Buf[4]` MUST NOT capture caller param `N == 0` as array length");
+
+        // Bug #9b: `.to_i64` is truncating on `UInt64` and MUST NOT be stripped in `SeqSum`
+        let bug9b_trunc_i64 = r#"
+module Bug9bTruncI64
+
+struct Acc
+  balance: UInt64
+end
+
+struct Book
+  accounts: Array[Acc]
+end
+
+impl Book
+  spec def bad_sum -> Int
+    @accounts.view.map(|a| a.balance.to_i64).sum
+  end
+
+  verified total def bogus!(i: Size)
+    requires i < @accounts.size
+    requires @accounts[i].balance == 0_u64
+    ensures  bad_sum == old(bad_sum) + 18_446_744_073_709_551_615
+
+    @accounts[i].balance = 18_446_744_073_709_551_615_u64
+  end
+end
+"#;
+        verify_program(
+            &check_str(bug9b_trunc_i64).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Bug #9b: `.to_i64` wraps UInt64::MAX to -1 and MUST NOT be treated as lossless in SeqSum");
     }
 
     #[test]

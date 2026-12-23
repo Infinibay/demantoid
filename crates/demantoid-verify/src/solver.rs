@@ -777,10 +777,12 @@ impl ProofCtx {
                                 VirExpr::ge((**hi).clone(), (**len).clone()),
                             );
                             // `forall k in lo..hi: select(arr, k)` => if target==false then count == 0; if target==true then count == len
+                            // Soundness guard: `var` must NOT occur free in `a2` (otherwise `forall k: cells[k][k]` would capture `k`!).
                             let is_all_true = matches!(
                                 body.as_ref(),
                                 VirExpr::Select { array: a2, index }
                                     if a2.as_ref() == array.as_ref()
+                                        && !occurs_in(var, a2)
                                         && matches!(index.as_ref(), VirExpr::Var(v) if v == var)
                             );
                             let is_all_false = matches!(
@@ -790,6 +792,7 @@ impl ProofCtx {
                                         inner.as_ref(),
                                         VirExpr::Select { array: a2, index }
                                             if a2.as_ref() == array.as_ref()
+                                                && !occurs_in(var, a2)
                                                 && matches!(index.as_ref(), VirExpr::Var(v) if v == var)
                                     )
                             );
@@ -3352,9 +3355,8 @@ fn collect_select_indices_for_array(
             collect_select_indices_for_array(t, target_arr, out);
             collect_select_indices_for_array(e, target_arr, out);
         }
-        VirExpr::Let { val, body, .. } => {
+        VirExpr::Let { val, .. } => {
             collect_select_indices_for_array(val, target_arr, out);
-            collect_select_indices_for_array(body, target_arr, out);
         }
         VirExpr::Store {
             array,
@@ -3431,9 +3433,8 @@ fn collect_count_bool_terms(expr: &VirExpr, out: &mut Vec<VirExpr>) {
             collect_count_bool_terms(t, out);
             collect_count_bool_terms(e, out);
         }
-        VirExpr::Let { val, body, .. } => {
+        VirExpr::Let { val, .. } => {
             collect_count_bool_terms(val, out);
-            collect_count_bool_terms(body, out);
         }
         VirExpr::Select { array, index } => {
             collect_count_bool_terms(array, out);
@@ -3514,9 +3515,8 @@ fn collect_seq_sum_terms(expr: &VirExpr, out: &mut Vec<VirExpr>) {
             collect_seq_sum_terms(t, out);
             collect_seq_sum_terms(e, out);
         }
-        VirExpr::Let { val, body, .. } => {
+        VirExpr::Let { val, .. } => {
             collect_seq_sum_terms(val, out);
-            collect_seq_sum_terms(body, out);
         }
         VirExpr::Select { array, index } => {
             collect_seq_sum_terms(array, out);
@@ -3625,9 +3625,8 @@ fn collect_forall_ground_terms(
             collect_forall_ground_terms(t, bool_vars, seen, out);
             collect_forall_ground_terms(e, bool_vars, seen, out);
         }
-        VirExpr::Let { val, body, .. } => {
+        VirExpr::Let { val, .. } => {
             collect_forall_ground_terms(val, bool_vars, seen, out);
-            collect_forall_ground_terms(body, bool_vars, seen, out);
         }
         VirExpr::StructUpdate { base, updates } => {
             collect_forall_ground_terms(base, bool_vars, seen, out);
@@ -5850,6 +5849,42 @@ mod tests {
         );
         assert!(matches!(
             prove_obligation(&m, &count_oob_bad),
+            ProofResult::Failed { .. }
+        ));
+
+        // Negative (Bug #7): `forall k in 0..cap: select(select(cells, k), k)` (diagonal only)
+        // MUST NOT match `count_bool(select(cells, k), cap, false) == 0` via variable capture!
+        let cells = VirExpr::Var("cells".into());
+        let k_free = VirExpr::Var("k".into());
+        let cap2 = VirExpr::Var("cap".into());
+        let diag_fa = VirExpr::ForallRange {
+            var: "k".into(),
+            lo: Box::new(VirExpr::int(0)),
+            hi: Box::new(cap2.clone()),
+            body: Box::new(VirExpr::select(
+                VirExpr::select(cells.clone(), VirExpr::Var("k".into())),
+                VirExpr::Var("k".into()),
+            )),
+        };
+        let diag_bad = make_ob(
+            vec![("k", VirType::Int), ("cap", VirType::Int)],
+            vec![
+                VirExpr::gt(cap2.clone(), VirExpr::int(1)),
+                VirExpr::le(VirExpr::int(0), k_free.clone()),
+                VirExpr::lt(k_free.clone(), cap2.clone()),
+                diag_fa,
+            ],
+            VirExpr::eq(
+                VirExpr::CountBool {
+                    array: Box::new(VirExpr::select(cells, k_free)),
+                    len: Box::new(cap2),
+                    target: false,
+                },
+                VirExpr::int(0),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &diag_bad),
             ProofResult::Failed { .. }
         ));
     }

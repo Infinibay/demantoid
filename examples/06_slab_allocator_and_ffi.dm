@@ -48,7 +48,7 @@ impl[const BLOCK_SIZE: Size, const CAPACITY: Size] FixedSlab[BLOCK_SIZE, CAPACIT
     i: Size = 0
     while i < CAPACITY
       invariant i <= CAPACITY
-      invariant forall k in 0..i: @used[k]
+      invariant forall k in 0...i: @used[k]
       decreases CAPACITY - i
 
       if !@used[i]
