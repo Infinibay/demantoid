@@ -559,6 +559,23 @@ fn resolve_simple_ty(ty: &TypeExpr, checked: &CheckedProgram) -> Ty {
                         .unwrap_or(Ty::Unknown);
                     Ty::FixedArray(Box::new(inner), None)
                 }
+                "Map" => {
+                    let k = args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(resolve_simple_ty(t, checked)),
+                            _ => None,
+                        })
+                        .unwrap_or(Ty::Unknown);
+                    let v = args
+                        .get(1)
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(resolve_simple_ty(t, checked)),
+                            _ => None,
+                        })
+                        .unwrap_or(Ty::Unknown);
+                    Ty::Map(Box::new(k), Box::new(v))
+                }
                 "Pool" => Ty::Pool(Box::new(Ty::Unknown)),
                 "Handle" => Ty::Handle(Box::new(Ty::Unknown)),
                 "Option" => {
@@ -643,7 +660,7 @@ fn is_impure_capability_ty(ty: &Ty) -> bool {
 
 fn is_droppable_ty(ty: &Ty, index: &SharedIndex<'_>) -> bool {
     match ty.base_ty() {
-        Ty::String | Ty::StringBuf | Ty::Array(_) | Ty::Pool(_) | Ty::Region | Ty::Path => true,
+        Ty::String | Ty::StringBuf | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) | Ty::Region | Ty::Path => true,
         Ty::Struct { name, is_view } => !*is_view && index.droppable_types.contains(name),
         Ty::Option(inner) => is_droppable_ty(inner, index),
         Ty::Result(ok, err) => is_droppable_ty(ok, index) || is_droppable_ty(err, index),
@@ -973,6 +990,18 @@ impl<'a> FnWalker<'a> {
                     .unwrap_or(Ty::Unknown);
                 Ty::Array(Box::new(inner))
             }
+            ExprKind::MapLit(entries) => {
+                let (k, v) = entries
+                    .first()
+                    .map(|(ke, ve)| (self.infer_expr_ty(ke), self.infer_expr_ty(ve)))
+                    .unwrap_or((Ty::Unknown, Ty::Unknown));
+                Ty::Map(Box::new(k), Box::new(v))
+            }
+            ExprKind::StructUpdate { base, .. } => self.infer_expr_ty(base),
+            ExprKind::Spread(inner) => match self.infer_expr_ty(inner) {
+                Ty::Array(t) | Ty::FixedArray(t, _) => *t,
+                _ => Ty::Unknown,
+            },
             ExprKind::Ident(n) => {
                 if let Some(t) = self.local_types.get(n) {
                     t.clone()
@@ -1009,9 +1038,14 @@ impl<'a> FnWalker<'a> {
                 | BinOp::Le
                 | BinOp::Gt
                 | BinOp::Ge
+                | BinOp::In
                 | BinOp::And
                 | BinOp::Or
                 | BinOp::Implies => Ty::Bool,
+                BinOp::Coalesce => match self.infer_expr_ty(left) {
+                    Ty::Option(inner) => *inner,
+                    other => other,
+                },
                 _ => {
                     let lt = self.infer_expr_ty(left);
                     let rt = self.infer_expr_ty(right);
@@ -1028,6 +1062,7 @@ impl<'a> FnWalker<'a> {
             },
             ExprKind::Index { base, .. } => match self.infer_expr_ty(base) {
                 Ty::Array(inner) | Ty::FixedArray(inner, _) => *inner,
+                Ty::Map(_, val) => Ty::Option(val),
                 Ty::Bytes | Ty::Str | Ty::String => Ty::UInt8,
                 _ => Ty::Unknown,
             },
@@ -1196,27 +1231,99 @@ impl<'a> FnWalker<'a> {
                             }
                         },
                         AssignTarget::Tuple(names) => {
-                            for n in names {
+                            let vty = self.infer_expr_ty(value);
+                            for (i, n) in names.iter().enumerate() {
+                                if n == "_" {
+                                    continue;
+                                }
                                 if self.borrow_params.contains(n) {
                                     self.mutated_params.insert(n.clone());
                                     self.purity = Purity::Impure;
+                                } else if self.param_names.contains(n) {
+                                    self.purity = Purity::Impure;
                                 }
-                                self.local_types.entry(n.clone()).or_insert(Ty::Unknown);
+                                let ety = match &vty {
+                                    Ty::Tuple(ts) => ts.get(i).cloned().unwrap_or(Ty::Unknown),
+                                    _ => Ty::Unknown,
+                                };
+                                if is_droppable_ty(&ety, self.index) {
+                                    self.has_droppable_local = true;
+                                }
+                                self.local_types.entry(n.clone()).or_insert(ety);
+                                block_inits.remove(n);
                             }
                         }
                         AssignTarget::Multi(targets) => {
-                            // TODO(swarm-sugar): precise mutation/purity tracking for multi-assign
-                            self.purity = Purity::Impure;
-                            for t in targets {
-                                self.walk_expr(t);
+                            let vty = self.infer_expr_ty(value);
+                            for (i, t) in targets.iter().enumerate() {
+                                let ety = match &vty {
+                                    Ty::Tuple(ts) => ts.get(i).cloned().unwrap_or(Ty::Unknown),
+                                    _ => Ty::Unknown,
+                                };
+                                match &t.kind {
+                                    ExprKind::Ident(n) => {
+                                        if n == "_" {
+                                            continue;
+                                        }
+                                        if self.borrow_params.contains(n) {
+                                            self.mutated_params.insert(n.clone());
+                                            self.purity = Purity::Impure;
+                                        } else if self.param_names.contains(n) {
+                                            self.purity = Purity::Impure;
+                                        }
+                                        if is_droppable_ty(&ety, self.index) {
+                                            self.has_droppable_local = true;
+                                        }
+                                        self.local_types.entry(n.clone()).or_insert(ety);
+                                        block_inits.remove(n);
+                                    }
+                                    ExprKind::FieldRef(_) => {
+                                        self.purity = Purity::Impure;
+                                    }
+                                    ExprKind::FieldAccess { base, .. }
+                                    | ExprKind::Index { base, .. } => {
+                                        if let Some(root) = expr_root_ident(base) {
+                                            if self.borrow_params.contains(root) {
+                                                self.mutated_params.insert(root.to_string());
+                                            }
+                                        }
+                                        self.purity = Purity::Impure;
+                                        self.walk_expr(t);
+                                    }
+                                    _ => {
+                                        self.purity = Purity::Impure;
+                                        self.walk_expr(t);
+                                    }
+                                }
                             }
                         }
                         AssignTarget::StructFields(fields) => {
-                            // TODO(swarm-sugar): track bindings for struct field destructuring
-                            for (_, binding) in fields {
-                                self.local_types
-                                    .entry(binding.clone())
-                                    .or_insert(Ty::Unknown);
+                            let vty = self.infer_expr_ty(value);
+                            let st_name = match vty.base_ty() {
+                                Ty::Struct { name, .. } => Some(name.clone()),
+                                _ => None,
+                            };
+                            for (fname, binding) in fields {
+                                if binding == "_" {
+                                    continue;
+                                }
+                                if self.borrow_params.contains(binding) {
+                                    self.mutated_params.insert(binding.clone());
+                                    self.purity = Purity::Impure;
+                                } else if self.param_names.contains(binding) {
+                                    self.purity = Purity::Impure;
+                                }
+                                let fty = st_name
+                                    .as_ref()
+                                    .and_then(|sn| self.index.checked.structs.get(sn))
+                                    .and_then(|st| st.field_map.get(fname))
+                                    .cloned()
+                                    .unwrap_or(Ty::Unknown);
+                                if is_droppable_ty(&fty, self.index) {
+                                    self.has_droppable_local = true;
+                                }
+                                self.local_types.insert(binding.clone(), fty);
+                                block_inits.remove(binding);
                             }
                         }
                     }
@@ -1253,19 +1360,99 @@ impl<'a> FnWalker<'a> {
                     self.purity = Purity::Impure;
                     self.walk_stmts(body, false);
                 }
-                StmtKind::For { iter, body, .. } => {
-                    // TODO(swarm-sugar): full loop analysis for `for pat in iter`
+                StmtKind::For {
+                    pattern,
+                    iter,
+                    body,
+                } => {
                     self.has_loops = true;
                     if self.loop_depth > 0 {
                         self.has_nested_loops = true;
                     }
                     self.walk_expr(iter);
+                    self.walk_pattern(pattern);
+                    let elem_ty = if matches!(iter.kind, ExprKind::Range { .. }) {
+                        Ty::Int64
+                    } else {
+                        match self.infer_expr_ty(iter).base_ty() {
+                            Ty::Array(t) | Ty::FixedArray(t, _) => {
+                                self.purity = self.purity.meet(Purity::ReadOnly);
+                                (**t).clone()
+                            }
+                            Ty::Str | Ty::String | Ty::Bytes => {
+                                self.purity = self.purity.meet(Purity::ReadOnly);
+                                Ty::UInt8
+                            }
+                            Ty::Map(k, v) => {
+                                self.purity = self.purity.meet(Purity::ReadOnly);
+                                Ty::Tuple(vec![(**k).clone(), (**v).clone()])
+                            }
+                            _ => {
+                                // Custom iterator/enumerable (`next!`/`iter`/`each`) may mutate state.
+                                self.purity = Purity::Impure;
+                                Ty::Unknown
+                            }
+                        }
+                    };
+                    self.bind_pattern_locals(pattern, &elem_ty);
                     self.loop_depth += 1;
                     self.walk_stmts(body, false);
                     self.loop_depth -= 1;
                 }
                 StmtKind::Proof(_) => {}
             }
+        }
+    }
+
+    fn walk_pattern(&mut self, pat: &Pattern) {
+        match pat {
+            Pattern::Literal(e) => self.walk_expr(e),
+            Pattern::Range { start, end, .. } => {
+                self.walk_expr(start);
+                self.walk_expr(end);
+            }
+            Pattern::Or(ps) | Pattern::Tuple(ps) => {
+                for p in ps {
+                    self.walk_pattern(p);
+                }
+            }
+            Pattern::Variant { args, .. } => {
+                for a in args {
+                    self.walk_pattern(a);
+                }
+            }
+            Pattern::Wildcard | Pattern::Ident(_) => {}
+        }
+    }
+
+    fn bind_pattern_locals(&mut self, pat: &Pattern, ty: &Ty) {
+        match pat {
+            Pattern::Ident(n) if n != "_" => {
+                if is_droppable_ty(ty, self.index) {
+                    self.has_droppable_local = true;
+                }
+                self.local_types.insert(n.clone(), ty.clone());
+            }
+            Pattern::Tuple(ps) => {
+                for (i, p) in ps.iter().enumerate() {
+                    let elem = match ty {
+                        Ty::Tuple(ts) => ts.get(i).cloned().unwrap_or(Ty::Unknown),
+                        _ => Ty::Unknown,
+                    };
+                    self.bind_pattern_locals(p, &elem);
+                }
+            }
+            Pattern::Or(ps) => {
+                for p in ps {
+                    self.bind_pattern_locals(p, ty);
+                }
+            }
+            Pattern::Variant { args, .. } => {
+                for a in args {
+                    self.bind_pattern_locals(a, &Ty::Unknown);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1363,6 +1550,18 @@ impl<'a> FnWalker<'a> {
                     if !is_int_ty(&lt) {
                         // Likely `StringBuf << ...` or `Array << ...` heap mutation!
                         self.purity = Purity::Impure;
+                    }
+                } else if *op == BinOp::In {
+                    if !matches!(right.kind, ExprKind::Range { .. } | ExprKind::Tuple(_)) {
+                        self.purity = self.purity.meet(Purity::ReadOnly);
+                        if let Ty::Struct { name, .. } = self.infer_expr_ty(right) {
+                            for m in ["contains?", "has?"] {
+                                let mkey = format!("{name}::{m}");
+                                if self.index.known_fns.contains(&mkey) {
+                                    self.callees.insert(mkey);
+                                }
+                            }
+                        }
                     }
                 } else if *op == BinOp::Add {
                     let lt = self.infer_expr_ty(left);
@@ -1491,6 +1690,7 @@ impl<'a> FnWalker<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 self.walk_expr(scrutinee);
                 for arm in arms {
+                    self.walk_pattern(&arm.pattern);
                     self.walk_stmts(&arm.body, false);
                 }
             }
@@ -1499,7 +1699,6 @@ impl<'a> FnWalker<'a> {
                 match fallback {
                     OrFallback::Return(Some(e)) | OrFallback::Expr(e) => self.walk_expr(e),
                     OrFallback::Block(stmts) => {
-                        // TODO(swarm-sugar): analyze `or do ... end` fallback block
                         self.walk_stmts(stmts, false);
                     }
                     OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
@@ -1518,29 +1717,35 @@ impl<'a> FnWalker<'a> {
                 self.walk_expr(body);
             }
             ExprKind::StructUpdate { base, updates } => {
-                // TODO(swarm-sugar): analyze struct update expressions
                 self.walk_expr(base);
                 for (_, v) in updates {
                     self.walk_expr(v);
                 }
+                let bty = self.infer_expr_ty(base);
+                if is_droppable_ty(&bty, self.index) {
+                    // Cloning non-Copy fields (e.g. String) allocates on heap.
+                    self.purity = Purity::Impure;
+                    self.has_droppable_local = true;
+                } else {
+                    self.purity = self.purity.meet(Purity::ReadOnly);
+                }
             }
             ExprKind::MapLit(entries) => {
-                // TODO(swarm-sugar): analyze map literals
                 self.purity = Purity::Impure;
+                self.has_droppable_local = true;
                 for (k, v) in entries {
                     self.walk_expr(k);
                     self.walk_expr(v);
                 }
             }
             ExprKind::Yield(args) => {
-                // TODO(swarm-sugar): analyze yield expressions
                 self.purity = Purity::Impure;
                 for a in args {
                     self.walk_expr(a);
                 }
             }
             ExprKind::Spread(inner) => {
-                // TODO(swarm-sugar): analyze spread expressions
+                self.purity = self.purity.meet(Purity::ReadOnly);
                 self.walk_expr(inner);
             }
         }
@@ -1843,12 +2048,12 @@ impl<'a> FnWalker<'a> {
                         return false;
                     }
                 }
-                StmtKind::Assign { target, value, .. } => {
-                    if !self.is_expr_loop_pure(value, callees) {
+                StmtKind::Assign { target, op, value } => {
+                    if *op == AssignOp::CoalesceAssign || !self.is_expr_loop_pure(value, callees) {
                         return false;
                     }
-                    if let AssignTarget::Expr(lhs) = target {
-                        match &lhs.kind {
+                    match target {
+                        AssignTarget::Expr(lhs) => match &lhs.kind {
                             ExprKind::Ident(_) => {}
                             ExprKind::Index { base, index } => {
                                 if !self.is_expr_loop_pure(base, callees)
@@ -1858,13 +2063,11 @@ impl<'a> FnWalker<'a> {
                                 }
                             }
                             _ => return false,
-                        }
+                        },
+                        _ => return false,
                     }
                 }
-                StmtKind::For { .. } => {
-                    // TODO(swarm-sugar): vectorizability analysis for `for` loops
-                    return false;
-                }
+                StmtKind::For { .. } => return false,
             }
         }
         true
@@ -1900,6 +2103,9 @@ impl<'a> FnWalker<'a> {
                     && self.is_expr_loop_pure(expr, callees)
             }
             ExprKind::Binary { op, left, right } => {
+                if *op == BinOp::In {
+                    return false;
+                }
                 if *op == BinOp::Shl && !is_int_ty(&self.infer_expr_ty(left)) {
                     return false;
                 }
@@ -1984,7 +2190,6 @@ impl<'a> FnWalker<'a> {
             | ExprKind::Range { .. }
             | ExprKind::Path { .. }
             | ExprKind::Forall { .. }
-            // TODO(swarm-sugar): loop-purity analysis for new syntax expressions
             | ExprKind::StructUpdate { .. }
             | ExprKind::MapLit(_)
             | ExprKind::Yield(_)
@@ -2278,8 +2483,30 @@ fn count_self_calls_stmts(
                 count_self_calls_expr(value, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
             StmtKind::Assign { target, value, .. } => {
-                if let AssignTarget::Expr(lhs) = target {
-                    count_self_calls_expr(lhs, fn_name, is_method, false, tail_calls, non_tail_calls);
+                match target {
+                    AssignTarget::Expr(lhs) => {
+                        count_self_calls_expr(
+                            lhs,
+                            fn_name,
+                            is_method,
+                            false,
+                            tail_calls,
+                            non_tail_calls,
+                        );
+                    }
+                    AssignTarget::Multi(targets) => {
+                        for t in targets {
+                            count_self_calls_expr(
+                                t,
+                                fn_name,
+                                is_method,
+                                false,
+                                tail_calls,
+                                non_tail_calls,
+                            );
+                        }
+                    }
+                    AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => {}
                 }
                 count_self_calls_expr(value, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
@@ -2299,7 +2526,6 @@ fn count_self_calls_stmts(
                 count_self_calls_stmts(body, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
             StmtKind::For { iter, body, .. } => {
-                // TODO(swarm-sugar): tail-call accounting for `for` loops
                 count_self_calls_expr(iter, fn_name, is_method, false, tail_calls, non_tail_calls);
                 count_self_calls_stmts(body, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
@@ -2366,6 +2592,13 @@ fn count_self_calls_expr(
         ExprKind::Match { scrutinee, arms } => {
             count_self_calls_expr(scrutinee, fn_name, is_method, false, tail_calls, non_tail_calls);
             for arm in arms {
+                count_self_calls_pattern(
+                    &arm.pattern,
+                    fn_name,
+                    is_method,
+                    tail_calls,
+                    non_tail_calls,
+                );
                 count_self_calls_stmts(&arm.body, fn_name, is_method, in_tail, tail_calls, non_tail_calls);
             }
         }
@@ -2405,8 +2638,21 @@ fn count_self_calls_expr(
         }
         ExprKind::OrControl { expr, fallback } => {
             count_self_calls_expr(expr, fn_name, is_method, false, tail_calls, non_tail_calls);
-            if let OrFallback::Return(Some(e)) | OrFallback::Expr(e) = fallback {
-                count_self_calls_expr(e, fn_name, is_method, false, tail_calls, non_tail_calls);
+            match fallback {
+                OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
+                    count_self_calls_expr(e, fn_name, is_method, false, tail_calls, non_tail_calls);
+                }
+                OrFallback::Block(stmts) => {
+                    count_self_calls_stmts(
+                        stmts,
+                        fn_name,
+                        is_method,
+                        false,
+                        tail_calls,
+                        non_tail_calls,
+                    );
+                }
+                OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
             }
         }
         ExprKind::Lambda { body, .. } => {
@@ -2429,29 +2675,54 @@ fn count_self_calls_expr(
         | ExprKind::Ident(_)
         | ExprKind::FieldRef(_) => {}
         ExprKind::StructUpdate { base, updates } => {
-            // TODO(swarm-sugar): self-call counting for `StructUpdate`
             count_self_calls_expr(base, fn_name, is_method, false, tail_calls, non_tail_calls);
             for (_, v) in updates {
                 count_self_calls_expr(v, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
         }
         ExprKind::MapLit(entries) => {
-            // TODO(swarm-sugar): self-call counting for `MapLit`
             for (k, v) in entries {
                 count_self_calls_expr(k, fn_name, is_method, false, tail_calls, non_tail_calls);
                 count_self_calls_expr(v, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
         }
         ExprKind::Yield(args) => {
-            // TODO(swarm-sugar): self-call counting for `Yield`
             for a in args {
                 count_self_calls_expr(a, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
         }
         ExprKind::Spread(inner) => {
-            // TODO(swarm-sugar): self-call counting for `Spread`
             count_self_calls_expr(inner, fn_name, is_method, false, tail_calls, non_tail_calls);
         }
+    }
+}
+
+fn count_self_calls_pattern(
+    pat: &Pattern,
+    fn_name: &str,
+    is_method: bool,
+    tail_calls: &mut usize,
+    non_tail_calls: &mut usize,
+) {
+    match pat {
+        Pattern::Literal(e) => {
+            count_self_calls_expr(e, fn_name, is_method, false, tail_calls, non_tail_calls);
+        }
+        Pattern::Range { start, end, .. } => {
+            count_self_calls_expr(start, fn_name, is_method, false, tail_calls, non_tail_calls);
+            count_self_calls_expr(end, fn_name, is_method, false, tail_calls, non_tail_calls);
+        }
+        Pattern::Or(ps) | Pattern::Tuple(ps) => {
+            for p in ps {
+                count_self_calls_pattern(p, fn_name, is_method, tail_calls, non_tail_calls);
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for a in args {
+                count_self_calls_pattern(a, fn_name, is_method, tail_calls, non_tail_calls);
+            }
+        }
+        Pattern::Wildcard | Pattern::Ident(_) => {}
     }
 }
 
@@ -2528,9 +2799,11 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
         }
         ExprKind::Match { scrutinee, arms } => {
             expr_mentions_ident(scrutinee, name)
-                || arms
-                    .iter()
-                    .any(|a| a.body.iter().any(|s| stmt_mentions_ident(s, name)))
+                || arms.iter().any(|a| {
+                    pattern_mentions_ident(&a.pattern, name)
+                        || (!pattern_binds_ident(&a.pattern, name)
+                            && a.body.iter().any(|s| stmt_mentions_ident(s, name)))
+                })
         }
         ExprKind::OrControl { expr, fallback } => {
             expr_mentions_ident(expr, name)
@@ -2538,6 +2811,7 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
                     OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
                         expr_mentions_ident(e, name)
                     }
+                    OrFallback::Block(stmts) => stmts.iter().any(|s| stmt_mentions_ident(s, name)),
                     _ => false,
                 }
         }
@@ -2548,7 +2822,56 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
         ExprKind::Forall { var, domain, body } => {
             expr_mentions_ident(domain, name) || (var != name && expr_mentions_ident(body, name))
         }
+        ExprKind::StructUpdate { base, updates } => {
+            expr_mentions_ident(base, name)
+                || updates.iter().any(|(_, v)| expr_mentions_ident(v, name))
+        }
+        ExprKind::MapLit(entries) => entries
+            .iter()
+            .any(|(k, v)| expr_mentions_ident(k, name) || expr_mentions_ident(v, name)),
+        ExprKind::Yield(args) => args.iter().any(|a| expr_mentions_ident(a, name)),
+        ExprKind::Spread(inner) => expr_mentions_ident(inner, name),
         _ => false,
+    }
+}
+
+fn pattern_binds_ident(pat: &Pattern, name: &str) -> bool {
+    match pat {
+        Pattern::Ident(n) => n == name,
+        Pattern::Tuple(ps) | Pattern::Or(ps) => ps.iter().any(|p| pattern_binds_ident(p, name)),
+        Pattern::Variant { args, .. } => args.iter().any(|a| pattern_binds_ident(a, name)),
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => false,
+    }
+}
+
+fn pattern_mentions_ident(pat: &Pattern, name: &str) -> bool {
+    match pat {
+        Pattern::Literal(e) => expr_mentions_ident(e, name),
+        Pattern::Range { start, end, .. } => {
+            expr_mentions_ident(start, name) || expr_mentions_ident(end, name)
+        }
+        Pattern::Or(ps) | Pattern::Tuple(ps) => ps.iter().any(|p| pattern_mentions_ident(p, name)),
+        Pattern::Variant { args, .. } => args.iter().any(|a| pattern_mentions_ident(a, name)),
+        Pattern::Wildcard | Pattern::Ident(_) => false,
+    }
+}
+
+fn collect_pattern_bound_vars(pat: &Pattern, out: &mut HashSet<String>) {
+    match pat {
+        Pattern::Ident(n) if n != "_" => {
+            out.insert(n.clone());
+        }
+        Pattern::Tuple(ps) | Pattern::Or(ps) => {
+            for p in ps {
+                collect_pattern_bound_vars(p, out);
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for a in args {
+                collect_pattern_bound_vars(a, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2558,7 +2881,13 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
         StmtKind::TypedLet { value, .. } => expr_mentions_ident(value, name),
         StmtKind::Assign { target, value, .. } => {
             expr_mentions_ident(value, name)
-                || matches!(target, AssignTarget::Expr(lhs) if expr_mentions_ident(lhs, name))
+                || match target {
+                    AssignTarget::Expr(lhs) => expr_mentions_ident(lhs, name),
+                    AssignTarget::Multi(targets) => {
+                        targets.iter().any(|t| expr_mentions_ident(t, name))
+                    }
+                    AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => false,
+                }
         }
         StmtKind::Return { value, guard } => {
             value.as_ref().is_some_and(|v| expr_mentions_ident(v, name))
@@ -2574,9 +2903,15 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
         StmtKind::While { cond, body, .. } => {
             expr_mentions_ident(cond, name) || body.iter().any(|s| stmt_mentions_ident(s, name))
         }
-        StmtKind::For { iter, body, .. } => {
-            // TODO(swarm-sugar): check pattern shadowing in `stmt_mentions_ident`
-            expr_mentions_ident(iter, name) || body.iter().any(|s| stmt_mentions_ident(s, name))
+        StmtKind::For {
+            pattern,
+            iter,
+            body,
+        } => {
+            expr_mentions_ident(iter, name)
+                || pattern_mentions_ident(pattern, name)
+                || (!pattern_binds_ident(pattern, name)
+                    && body.iter().any(|s| stmt_mentions_ident(s, name)))
         }
         StmtKind::Defer(body) | StmtKind::Proof(body) => {
             body.iter().any(|s| stmt_mentions_ident(s, name))
@@ -2641,21 +2976,27 @@ fn collect_modified_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
                     }
                 }
                 AssignTarget::Multi(targets) => {
-                    // TODO(swarm-sugar): collect modified vars for multi-assign
                     for t in targets {
                         if let Some(root) = expr_root_ident(t) {
-                            out.insert(root.to_string());
+                            if root != "_" {
+                                out.insert(root.to_string());
+                            }
                         }
                     }
                 }
                 AssignTarget::StructFields(fields) => {
-                    // TODO(swarm-sugar): collect modified vars for struct destructuring
                     for (_, binding) in fields {
-                        out.insert(binding.clone());
+                        if binding != "_" {
+                            out.insert(binding.clone());
+                        }
                     }
                 }
             },
             StmtKind::While { body, .. } | StmtKind::Defer(body) => {
+                collect_modified_vars(body, out);
+            }
+            StmtKind::For { pattern, body, .. } => {
+                collect_pattern_bound_vars(pattern, out);
                 collect_modified_vars(body, out);
             }
             StmtKind::Expr(e) => collect_modified_vars_expr(e, out),
@@ -2684,6 +3025,15 @@ fn collect_modified_vars_expr(expr: &Expr, out: &mut HashSet<String>) {
             for a in arms {
                 collect_modified_vars(&a.body, out);
             }
+        }
+        ExprKind::OrControl { expr, fallback } => {
+            collect_modified_vars_expr(expr, out);
+            if let OrFallback::Block(stmts) = fallback {
+                collect_modified_vars(stmts, out);
+            }
+        }
+        ExprKind::Call { block: Some(blk), .. } => {
+            collect_modified_vars(&blk.body, out);
         }
         ExprKind::TrustedBlock { body, .. } => collect_modified_vars(body, out),
         _ => {}
@@ -2759,6 +3109,32 @@ fn substitute_locals(expr: &Expr, subs: &[(String, Expr)]) -> Expr {
             block: block.clone(),
         },
         ExprKind::Tuple(es) => ExprKind::Tuple(es.iter().map(|e| substitute_locals(e, subs)).collect()),
+        ExprKind::StructUpdate { base, updates } => ExprKind::StructUpdate {
+            base: Box::new(substitute_locals(base, subs)),
+            updates: updates
+                .iter()
+                .map(|(k, v)| (k.clone(), substitute_locals(v, subs)))
+                .collect(),
+        },
+        ExprKind::MapLit(entries) => ExprKind::MapLit(
+            entries
+                .iter()
+                .map(|(k, v)| (substitute_locals(k, subs), substitute_locals(v, subs)))
+                .collect(),
+        ),
+        ExprKind::Yield(args) => {
+            ExprKind::Yield(args.iter().map(|a| substitute_locals(a, subs)).collect())
+        }
+        ExprKind::Spread(inner) => ExprKind::Spread(Box::new(substitute_locals(inner, subs))),
+        ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => ExprKind::Range {
+            start: start.as_ref().map(|e| Box::new(substitute_locals(e, subs))),
+            end: end.as_ref().map(|e| Box::new(substitute_locals(e, subs))),
+            inclusive: *inclusive,
+        },
         _ => expr.kind.clone(),
     };
     Expr {
