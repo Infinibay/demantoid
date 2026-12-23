@@ -13,8 +13,10 @@ pub unsafe extern "C" fn dm_crypto_zeroize(ptr_val: *mut c_void, len: i64) {
     if ptr_val.is_null() || len <= 0 {
         return;
     }
+    let Ok(count) = usize::try_from(len) else {
+        std::process::abort();
+    };
     let p = ptr_val as *mut u8;
-    let count = len as usize;
     for i in 0..count {
         ptr::write_volatile(p.add(i), 0u8);
     }

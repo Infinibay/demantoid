@@ -39,6 +39,12 @@ mod unix_sock {
     pub const SO_KEEPALIVE: c_int = 9;
     #[cfg(target_os = "linux")]
     pub const MSG_NOSIGNAL: c_int = 0x4000;
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    pub const MSG_NOSIGNAL: c_int = 0x20000;
+    #[cfg(target_os = "openbsd")]
+    pub const MSG_NOSIGNAL: c_int = 0x0400;
+    #[cfg(target_os = "netbsd")]
+    pub const MSG_NOSIGNAL: c_int = 0x0400;
 
     #[cfg(any(
         target_os = "macos",
@@ -69,7 +75,13 @@ mod unix_sock {
             value: *const c_void,
             option_len: u32,
         ) -> c_int;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
         pub fn send(socket: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
         #[cfg(target_os = "linux")]
         pub fn recv(socket: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
@@ -160,7 +172,7 @@ pub unsafe extern "C" fn dm_net_tcp_accept(
     out_peer_port: *mut i32,
 ) -> i32 {
     if !out_peer_ip.is_null() {
-        *out_peer_ip = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out_peer_ip = dm_string_from_static(c"".as_ptr(), 0);
     }
     if !out_peer_port.is_null() {
         *out_peer_port = 0;
@@ -527,14 +539,33 @@ pub unsafe extern "C" fn dm_net_read(fd: i32, buf: *mut c_void, len: i64) -> i64
     }
     #[cfg(windows)]
     {
-        let slice = core::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
-        match win::with_handle_mut(fd, |h| match h {
-            WinHandle::TcpStream(s) => s.read(slice),
-            WinHandle::UdpSocket(u) => u.recv(slice),
-            WinHandle::File(f) => f.read(slice),
+        let Ok(want) = usize::try_from(len) else {
+            return -(errnos::EINVAL as i64);
+        };
+        let chunk_len = want.min(65536);
+        let mut tmp = [0u8; 4096];
+        let mut heap_tmp = if chunk_len > tmp.len() {
+            vec![0u8; chunk_len]
+        } else {
+            Vec::new()
+        };
+        let dst_slice: &mut [u8] = if chunk_len <= tmp.len() {
+            &mut tmp[..chunk_len]
+        } else {
+            &mut heap_tmp[..chunk_len]
+        };
+        match win::with_handle(fd, |h| match h {
+            WinHandle::TcpStream(s) => (&*s).read(dst_slice),
+            WinHandle::UdpSocket(u) => u.recv(dst_slice),
+            WinHandle::File(f) => (&*f).read(dst_slice),
             WinHandle::TcpListener(_) => Err(io::Error::from(io::ErrorKind::InvalidInput)),
         }) {
-            Some(Ok(n)) => n as i64,
+            Some(Ok(n)) => {
+                if n > 0 {
+                    core::ptr::copy_nonoverlapping(dst_slice.as_ptr(), buf as *mut u8, n);
+                }
+                n as i64
+            }
             Some(Err(e)) => io_err_to_neg_errno(&e) as i64,
             None => -(errnos::EBADF as i64),
         }
@@ -549,10 +580,19 @@ pub unsafe extern "C" fn dm_net_write(fd: i32, buf: *const c_void, len: i64) -> 
     if buf.is_null() {
         return -(errnos::EINVAL as i64);
     }
-    #[cfg(target_os = "linux")]
+    let Ok(count) = usize::try_from(len) else {
+        return -(errnos::EINVAL as i64);
+    };
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
     {
         loop {
-            let n = unix_sock::send(fd as c_int, buf, len as usize, unix_sock::MSG_NOSIGNAL);
+            let n = unix_sock::send(fd as c_int, buf, count, unix_sock::MSG_NOSIGNAL);
             if n < 0 {
                 let err = crate::os::last_os_errno();
                 if err == errnos::EINTR {
@@ -563,17 +603,29 @@ pub unsafe extern "C" fn dm_net_write(fd: i32, buf: *const c_void, len: i64) -> 
             return n as i64;
         }
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))
+    ))]
     {
         crate::fs::dm_fs_write(fd, buf, len)
     }
     #[cfg(windows)]
     {
-        let slice = core::slice::from_raw_parts(buf as *const u8, len as usize);
-        match win::with_handle_mut(fd, |h| match h {
-            WinHandle::TcpStream(s) => s.write(slice),
+        if count > isize::MAX as usize {
+            return -(errnos::EINVAL as i64);
+        }
+        let slice = core::slice::from_raw_parts(buf as *const u8, count);
+        match win::with_handle(fd, |h| match h {
+            WinHandle::TcpStream(s) => (&*s).write(slice),
             WinHandle::UdpSocket(u) => u.send(slice),
-            WinHandle::File(f) => f.write(slice),
+            WinHandle::File(f) => (&*f).write(slice),
             WinHandle::TcpListener(_) => Err(io::Error::from(io::ErrorKind::InvalidInput)),
         }) {
             Some(Ok(n)) => n as i64,
@@ -625,7 +677,16 @@ pub unsafe extern "C" fn dm_net_udp_send_to(
     host: *const DmStr,
     port: i32,
 ) -> i64 {
+    if fd < 0 {
+        return -(errnos::EBADF as i64);
+    }
     if len < 0 || (len > 0 && buf.is_null()) || port <= 0 || port > 65535 {
+        return -(errnos::EINVAL as i64);
+    }
+    let Ok(len_u) = usize::try_from(len) else {
+        return -(errnos::EINVAL as i64);
+    };
+    if len_u > isize::MAX as usize {
         return -(errnos::EINVAL as i64);
     }
     let Some(host_str) = dm_str_to_rust_string(host) else {
@@ -641,10 +702,10 @@ pub unsafe extern "C" fn dm_net_udp_send_to(
     if addrs.is_empty() {
         return -(errnos::EHOSTUNREACH as i64);
     }
-    let payload = if len == 0 {
+    let payload = if len_u == 0 {
         &[]
     } else {
-        core::slice::from_raw_parts(buf as *const u8, len as usize)
+        core::slice::from_raw_parts(buf as *const u8, len_u)
     };
 
     #[cfg(unix)]
@@ -696,18 +757,35 @@ pub unsafe extern "C" fn dm_net_udp_recv_from(
     out_port: *mut i32,
 ) -> i64 {
     if !out_ip.is_null() {
-        *out_ip = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out_ip = dm_string_from_static(c"".as_ptr(), 0);
     }
     if !out_port.is_null() {
         *out_port = 0;
     }
+    if fd < 0 {
+        return -(errnos::EBADF as i64);
+    }
     if cap < 0 || (cap > 0 && buf.is_null()) {
         return -(errnos::EINVAL as i64);
     }
-    let slice = if cap == 0 {
-        &mut []
+    let Ok(cap_u) = usize::try_from(cap) else {
+        return -(errnos::EINVAL as i64);
+    };
+    // Use an initialized bounce buffer so callers passing uninitialized memory never trigger
+    // `slice::from_raw_parts_mut` UB.
+    let recv_len = cap_u.min(65536);
+    let mut stack_tmp = [0u8; 4096];
+    let mut heap_tmp = if recv_len > stack_tmp.len() {
+        vec![0u8; recv_len]
     } else {
-        core::slice::from_raw_parts_mut(buf as *mut u8, cap as usize)
+        Vec::new()
+    };
+    let slice: &mut [u8] = if recv_len == 0 {
+        &mut []
+    } else if recv_len <= stack_tmp.len() {
+        &mut stack_tmp[..recv_len]
+    } else {
+        &mut heap_tmp[..recv_len]
     };
 
     #[cfg(unix)]
@@ -716,6 +794,9 @@ pub unsafe extern "C" fn dm_net_udp_recv_from(
         loop {
             match sock.recv_from(slice) {
                 Ok((n, peer)) => {
+                    if n > 0 {
+                        core::ptr::copy_nonoverlapping(slice.as_ptr(), buf as *mut u8, n);
+                    }
                     write_peer_addr(peer, out_ip, out_port);
                     return n as i64;
                 }
@@ -726,20 +807,20 @@ pub unsafe extern "C" fn dm_net_udp_recv_from(
     }
     #[cfg(windows)]
     {
-        let cloned = match win::with_handle(fd, |h| match h {
-            WinHandle::UdpSocket(u) => u.try_clone(),
+        let res = win::with_handle(fd, |h| match h {
+            WinHandle::UdpSocket(u) => u.recv_from(slice),
             _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
-        }) {
-            Some(Ok(u)) => u,
-            Some(Err(e)) => return io_err_to_neg_errno(&e) as i64,
-            None => return -(errnos::EBADF as i64),
-        };
-        match cloned.recv_from(slice) {
-            Ok((n, peer)) => {
+        });
+        match res {
+            Some(Ok((n, peer))) => {
+                if n > 0 {
+                    core::ptr::copy_nonoverlapping(slice.as_ptr(), buf as *mut u8, n);
+                }
                 write_peer_addr(peer, out_ip, out_port);
                 n as i64
             }
-            Err(e) => io_err_to_neg_errno(&e) as i64,
+            Some(Err(e)) => io_err_to_neg_errno(&e) as i64,
+            None => -(errnos::EBADF as i64),
         }
     }
 }
@@ -845,6 +926,8 @@ pub unsafe extern "C" fn dm_net_dns_lookup(out_ips: *mut DmArray, host: *const D
     }
     if (*out_ips).elem_size == 0 {
         (*out_ips).elem_size = size_of::<DmString>();
+    } else if (*out_ips).elem_size != size_of::<DmString>() {
+        return -errnos::EINVAL;
     }
     let addrs = match (host_str.as_str(), 0u16).to_socket_addrs() {
         Ok(it) => it,

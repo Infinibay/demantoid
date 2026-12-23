@@ -3,7 +3,7 @@ pub mod json;
 pub mod text;
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use demantoid_ast::Diagnostic;
@@ -16,6 +16,7 @@ pub struct LspServer {
     docs: HashMap<String, DocState>,
     catalog: StdCatalog,
     shutdown_requested: bool,
+    exit_received: bool,
 }
 
 impl LspServer {
@@ -24,11 +25,18 @@ impl LspServer {
             docs: HashMap::new(),
             catalog: StdCatalog::load(std_root),
             shutdown_requested: false,
+            exit_received: false,
         }
     }
 
     pub fn shutdown_requested(&self) -> bool {
         self.shutdown_requested
+    }
+
+    /// Returns `true` if the server should exit with code 0 (clean shutdown or clean EOF),
+    /// or `false` if `exit` was received without a preceding `shutdown` request (LSP 3.17 -> exit 1).
+    pub fn clean_exit(&self) -> bool {
+        !self.exit_received || self.shutdown_requested
     }
 
     /// Run the JSON-RPC 2.0 LSP loop over arbitrary `BufRead` / `Write` streams.
@@ -103,7 +111,7 @@ impl LspServer {
                         "serverInfo",
                         JsonValue::obj(vec![
                             ("name", "demantoid-lsp".into()),
-                            ("version", "0.2.0".into()),
+                            ("version", env!("CARGO_PKG_VERSION").into()),
                         ]),
                     ),
                 ]);
@@ -119,6 +127,7 @@ impl LspServer {
                 }
             }
             "exit" => {
+                self.exit_received = true;
                 return Ok(true);
             }
             "textDocument/didOpen" => {
@@ -129,7 +138,7 @@ impl LspServer {
                     ) {
                         self.try_discover_std_from_uri(uri);
                         let mut doc = DocState::new(uri.to_string(), text.to_string());
-                        let diags = doc.analyze(self.catalog.std_root.as_deref());
+                        let diags = doc.analyze(&self.catalog);
                         publish_diagnostics(writer, &doc, &diags)?;
                         self.docs.insert(uri.to_string(), doc);
                     }
@@ -156,7 +165,7 @@ impl LspServer {
                             .entry(uri.to_string())
                             .or_insert_with(|| DocState::new(uri.to_string(), String::new()));
                         doc.update_text(new_text.to_string());
-                        let diags = doc.analyze(self.catalog.std_root.as_deref());
+                        let diags = doc.analyze(&self.catalog);
                         publish_diagnostics(writer, doc, &diags)?;
                     }
                 }
@@ -175,7 +184,7 @@ impl LspServer {
                         if let Some(t) = saved_text {
                             doc.update_text(t);
                         }
-                        let diags = doc.analyze(self.catalog.std_root.as_deref());
+                        let diags = doc.analyze(&self.catalog);
                         publish_diagnostics(writer, doc, &diags)?;
                     }
                 }
@@ -306,13 +315,15 @@ fn publish_diagnostics<W: Write>(
 }
 
 /// Entrypoint for `dm lsp`: runs the JSON-RPC 2.0 Language Server on stdin/stdout.
-pub fn run_stdio_server(std_root: Option<PathBuf>) -> io::Result<()> {
+/// Returns `Ok(true)` for a clean exit (0) or `Ok(false)` if `exit` arrived without `shutdown` (1).
+pub fn run_stdio_server(std_root: Option<PathBuf>) -> io::Result<bool> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     let mut server = LspServer::new(std_root);
-    server.run(&mut reader, &mut writer)
+    server.run(&mut reader, &mut writer)?;
+    Ok(server.clean_exit())
 }
 
 // ============================================================================
@@ -320,24 +331,45 @@ pub fn run_stdio_server(std_root: Option<PathBuf>) -> io::Result<()> {
 // ============================================================================
 
 const MAX_RPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RPC_HEADER_LINE_BYTES: usize = 16 * 1024;
 
 pub fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     let mut content_length: Option<usize> = None;
-    let mut header_line = String::new();
+    let mut saw_header = false;
+    let mut line_buf = Vec::new();
 
     loop {
-        header_line.clear();
-        let n = reader.read_line(&mut header_line)?;
+        line_buf.clear();
+        let n = reader
+            .by_ref()
+            .take((MAX_RPC_HEADER_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line_buf)?;
         if n == 0 {
             return Ok(None); // Clean EOF
         }
+        if line_buf.len() > MAX_RPC_HEADER_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RPC header line exceeds maximum allowed length",
+            ));
+        }
+        let header_line = std::str::from_utf8(&line_buf).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in RPC header")
+        })?;
         let trimmed = header_line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             if content_length.is_some() {
                 break;
             }
+            if saw_header {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing Content-Length header before message body",
+                ));
+            }
             continue;
         }
+        saw_header = true;
         if let Some((name, val)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
                 let len = val.trim().parse::<usize>().map_err(|_| {
@@ -357,7 +389,12 @@ pub fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>
         }
     }
 
-    let len = content_length.unwrap_or(0);
+    let len = content_length.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing Content-Length header",
+        )
+    })?;
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let body = String::from_utf8(buf)
@@ -781,7 +818,7 @@ end
         ]);
 
         let std_items = replies[2].get("result").unwrap().as_array().unwrap();
-        assert_eq!(std_items.len(), 62, "expected all 62 std.* modules");
+        assert_eq!(std_items.len(), 63, "expected all 63 std.* modules");
         let std_labels: Vec<&str> = std_items
             .iter()
             .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
@@ -794,6 +831,7 @@ end
         assert!(std_labels.contains(&"net.http"));
         assert!(std_labels.contains(&"net.tls"));
         assert!(std_labels.contains(&"text.regex"));
+        assert!(std_labels.contains(&"core.cpu"));
         assert!(std_labels.contains(&"core.simd"));
         assert!(std_labels.contains(&"data.sqlite"));
         assert!(std_labels.contains(&"col.map"));
@@ -1258,8 +1296,8 @@ end
             .iter()
             .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
             .collect();
-        assert!(net_labels.contains(&"net.http"), "got {net_labels:?}");
-        assert!(net_labels.contains(&"net.tls"), "got {net_labels:?}");
+        assert!(net_labels.contains(&"http"), "got {net_labels:?}");
+        assert!(net_labels.contains(&"tls"), "got {net_labels:?}");
 
         let def_uri = replies[4]
             .get("result")
@@ -1333,5 +1371,106 @@ end
             .unwrap()
             .as_i64();
         assert_eq!(err_code, Some(-32600));
+    }
+
+    #[test]
+    fn regression_lsp_review_fixes() {
+        // 1. JSON recursion depth limit rejects deeply nested arrays instead of overflowing stack
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        assert!(parse_json(&deep).is_err());
+
+        // 2. Windows file:///C:/ URI conversion strips leading slash
+        assert_eq!(
+            uri_to_path("file:///C:/Users/dev/main.dm"),
+            Some(PathBuf::from("C:/Users/dev/main.dm"))
+        );
+
+        // 3. Missing Content-Length header after headers returns InvalidData
+        let mut no_cl = Cursor::new(b"Content-Type: application/vscode-jsonrpc\r\n\r\n{}".as_slice());
+        assert_eq!(
+            read_rpc_message(&mut no_cl).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 4. `exit` without `shutdown` reports `clean_exit() == false` (exit code 1 per LSP spec)
+        let mut input = Vec::new();
+        input.extend_from_slice(&frame(&JsonValue::obj(vec![
+            ("jsonrpc", "2.0".into()),
+            ("method", "exit".into()),
+            ("params", JsonValue::Null),
+        ])));
+        let mut reader = Cursor::new(input);
+        let mut output = Vec::new();
+        let mut server = LspServer::new(None);
+        server.run(&mut reader, &mut output).unwrap();
+        assert!(!server.clean_exit());
+
+        // 5. `import std.net.` completion strips `net.` prefix (suggests `http`, NOT `net.http`)
+        //    and `std.math.` in code suggests symbols (e.g. `abs_i64`) instead of only submodules!
+        let uri = "file:///tmp/test_alias_comp.dm";
+        let src = "module AliasComp\nimport std.net.\nimport std.data.json as j\ndef main -> Int64\n  std.math.\n  0\nend\n";
+        let replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(uri, src),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 1i64.into()), ("character", 15i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 3i64.into()),
+                ("method", "textDocument/completion".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "position",
+                            JsonValue::obj(vec![("line", 4i64.into()), ("character", 11i64.into())]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ]);
+        let net_items = replies[2].get("result").unwrap().as_array().unwrap();
+        let net_labels: Vec<&str> = net_items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
+            .collect();
+        assert!(net_labels.contains(&"http"), "got {net_labels:?}");
+        assert!(!net_labels.contains(&"net.http"), "duplicated prefix: {net_labels:?}");
+
+        let math_items = replies[3].get("result").unwrap().as_array().unwrap();
+        let math_labels: Vec<&str> = math_items
+            .iter()
+            .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
+            .collect();
+        assert!(math_labels.contains(&"abs_i64"), "expected std.math symbols, got {math_labels:?}");
+
+        // 6. Import alias typechecking (`import std.math as m; m.abs_i64(-1)`) yields 0 diagnostics!
+        let alias_src = "module AliasOk\nimport std.math as m\ndef main -> Int64\n  m.abs_i64(-1)\nend\n";
+        let alias_replies = run_session(vec![
+            init_msg(1),
+            did_open_msg("file:///tmp/alias_ok.dm", alias_src),
+        ]);
+        let diags = alias_replies[1]
+            .get("params")
+            .unwrap()
+            .get("diagnostics")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(diags.is_empty(), "expected 0 diagnostics for aliased import, got {diags:?}");
     }
 }

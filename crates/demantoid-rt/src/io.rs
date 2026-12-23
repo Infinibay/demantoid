@@ -48,6 +48,20 @@ pub extern "C" fn dm_puts_u64(v: u64) {
 }
 
 #[no_mangle]
+pub extern "C" fn dm_puts_i128(lo: u64, hi: i64) {
+    let val = ((lo as u128) | ((hi as u64 as u128) << 64)) as i128;
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{val}");
+}
+
+#[no_mangle]
+pub extern "C" fn dm_puts_u128(lo: u64, hi: u64) {
+    let val = (lo as u128) | ((hi as u128) << 64);
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{val}");
+}
+
+#[no_mangle]
 pub extern "C" fn dm_puts_f64(v: f64) {
     let mut out = io::stdout().lock();
     let s = format_f64_g6(v);
@@ -106,14 +120,14 @@ pub unsafe extern "C" fn dm_rt_stdin_read_line(out: *mut DmString) -> i32 {
     let n = match stdin.read_until(b'\n', &mut line) {
         Ok(0) => {
             if !out.is_null() {
-                *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+                *out = dm_string_from_static(c"".as_ptr(), 0);
             }
             return -1;
         }
         Ok(n) => n,
         Err(_) => {
             if !out.is_null() {
-                *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+                *out = dm_string_from_static(c"".as_ptr(), 0);
             }
             return -1;
         }

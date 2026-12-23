@@ -1,6 +1,10 @@
 # Rust / Cargo build artifacts
 /target/
+crates/demantoid-rt/Cargo.lock
 **/*.rs.bk
+
+# Packaged VS Code extensions
+*.vsix
 
 # Compiled LLVM / native build outputs
 *.o

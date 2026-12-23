@@ -1,4 +1,4 @@
-// Demantoid Standard Library Catalog (62 Hierarchical Modules · 11 Domains)
+// Demantoid Standard Library Catalog (63 Hierarchical Modules · 11 Domains)
 // Auto-loaded via <script src="data/stdlib.js"></script> (compatible with file:// and serve.sh)
 
 window.DEMANTOID_STDLIB = {
@@ -15,7 +15,7 @@ window.DEMANTOID_STDLIB = {
       label: "std.core.*",
       prefix: "std.core",
       description:
-        "6 módulos 100% `no_alloc` (cero heap) para programación de sistemas, bare-metal, compilación cruzada y vectores SIMD nativos LLVM.",
+        "7 módulos 100% `no_alloc` (cero heap) para programación de sistemas, bare-metal, introspección de CPU, caché/prefetch, CRC32C hardware y SIMD nativo `Vec[T, N]`.",
       noAlloc: true
     },
     {
@@ -259,7 +259,7 @@ window.DEMANTOID_STDLIB = {
       noAlloc: true,
       verified: true,
       summary:
-        "Módulo 100% `no_alloc` (cero heap, compilación cruzada bare-metal/WASM) con intrínsecos hardware de manipulación de bits (`popcount`, `clz`, `ctz`, rotaciones, `bswap`, `extract_u64`/`deposit_u64`), bitsets en stack `BitSet64` y `BitSet256`, y 8 kernels formalmente verificados de alineación (`align_up`, `align_down`, `div_ceil`) y aritmética saturada libre de desbordamientos.",
+        "Módulo 100% `no_alloc` (cero heap, compilación cruzada bare-metal/WASM) con intrínsecos hardware de manipulación de bits (`popcount`, `clz`, `ctz`, rotaciones `fshl`/`fshr`, `bswap`, `reverse64` vía `bitreverse`/`RBIT`, BMI2 `pext64`/`pdep64` vía `dispatch cpu`, `clmul64` vía `PCLMULQDQ`/`PMULL` y aritmética de doble ancho `widening_mul64`/`carrying_add64`/`borrowing_sub64`/`div_rem_u128_u64`), bitsets en stack `BitSet64` y `BitSet256`, y 8 kernels formalmente verificados de alineación (`align_up`, `align_down`, `div_ceil`) y aritmética saturada.",
       types: ["BitSet64", "BitSet256"],
       functions: [
         "popcount",
@@ -280,6 +280,13 @@ window.DEMANTOID_STDLIB = {
         "reverse64",
         "extract_u64",
         "deposit_u64",
+        "pext64",
+        "pdep64",
+        "clmul64",
+        "widening_mul64",
+        "carrying_add64",
+        "borrowing_sub64",
+        "div_rem_u128_u64",
         "align_down",
         "align_up",
         "align64_down",
@@ -308,6 +315,38 @@ window.DEMANTOID_STDLIB = {
         "  pages   = bits.div_ceil(10_000_u64, 4096_u64) # => 3",
         "  clamped = bits.clamp(512_u64, 64_u64, 256_u64)",
         "  puts \"bits=#{merged.count} aligned=#{aligned} pages=#{pages} clamp=#{clamped}\"",
+        "end"
+      ].join("\n")
+    },
+    {
+      name: "std.core.cpu",
+      domain: "core",
+      sourceFile: "std/core/cpu.dm",
+      noAlloc: true,
+      verified: true,
+      summary:
+        "Introspección de capacidades de CPU en runtime y primitivas de bajo nivel 100% `no_alloc` para x86_64 y ARM64: detección cacheada de extensiones (`has_feature?`, `feature_mask` sobre `CPUID` / `AT_HWCAP` / `sysctl`), `spin_hint` (`pause` / `yield`), `spin_loop` para esperas activas, contador de ciclos de hardware `cycles` (`rdtsc` / `CNTVCT_EL0`) y el kernel formalmente verificado de backoff exponencial `backoff_next`.",
+      types: [],
+      functions: [
+        "has_feature?",
+        "feature_mask",
+        "spin_hint",
+        "cycles",
+        "backoff_next",
+        "spin_loop"
+      ],
+      snippet: [
+        "import std.core.cpu",
+        "",
+        "def demo_cpu_primitives",
+        "  t0 = cpu.cycles",
+        "  spins: UInt64 = 1_u64",
+        "  cpu.spin_loop(spins)",
+        "  spins = cpu.backoff_next(spins, 64_u64)   # Verificado: 1 <= spins <= 64",
+        "  t1 = cpu.cycles",
+        "  has_avx2 = cpu.has_feature?(\"avx2\")",
+        "  has_neon = cpu.has_feature?(\"neon\")",
+        "  puts \"dt=#{t1 - t0} next_spins=#{spins} avx2=#{has_avx2} neon=#{has_neon} mask=#{cpu.feature_mask}\"",
         "end"
       ].join("\n")
     },
@@ -375,7 +414,7 @@ window.DEMANTOID_STDLIB = {
       noAlloc: true,
       verified: true,
       summary:
-        "Checksums, CRCs y hashes rápidos no criptográficos 100% `no_alloc` sobre slices `Bytes` zero-copy: CRC-32 IEEE (desenrollado 4x) con acumulador incremental `Crc32`, CRC-32C Castagnoli, CRC-16/CCITT-FALSE, CRC-64/ECMA, Adler-32, Fletcher-16, XOR-8, xxHash64 y SipHash-2-4. Incluye kernels formalmente verificados para los acumuladores modulares Adler y Fletcher.",
+        "Checksums, CRCs y hashes rápidos no criptográficos 100% `no_alloc` sobre slices `Bytes` zero-copy: CRC-32 IEEE (desenrollado 4x) con acumulador incremental `Crc32`, **CRC-32C Castagnoli acelerado por hardware** (SSE4.2 `crc32q`/`crc32b` en x86_64 y ARMv8-CRC `crc32cx`/`crc32cb` en ARM64 vía `dispatch cpu` con fallback portable), CRC-16/CCITT-FALSE, CRC-64/ECMA, Adler-32, Fletcher-16, XOR-8, xxHash64 y SipHash-2-4. Incluye kernels formalmente verificados para los acumuladores modulares Adler y Fletcher.",
       types: ["Crc32"],
       functions: [
         "adler_step",
@@ -420,7 +459,7 @@ window.DEMANTOID_STDLIB = {
       noAlloc: true,
       verified: true,
       summary:
-        "Primitivas de memoria determinista 100% `no_alloc` para bare-metal y tiempo real: 13 kernels verificados de alineación, páginas y anillos, extensiones de unidades (`64.kb`, `16.mb`, `2.gb` sobre `Int64`/`UInt64`), buffers circulares en stack (`RingBuf64`, `RingBuf256`, `RingBufI64`), `FixedPool64` con bitmask O(1), `BumpArena256` alineada, `PoolStats`, y borrado/comparación constant-time en stack (`zero_secure_64!`, `ct_eq_64?`).",
+        "Primitivas de memoria determinista 100% `no_alloc` para bare-metal y tiempo real: 13 kernels verificados de alineación, páginas y anillos, extensiones de unidades (`64.kb`, `16.mb`, `2.gb` sobre `Int64`/`UInt64`), primitivas de caché y escrituras *non-temporal* (`prefetch_read`, `prefetch_write`, `stream_store_u64!`, `stream_store_u128!`, `stream_copy!`), buffers circulares en stack (`RingBuf64`, `RingBuf256`, `RingBufI64`), `FixedPool64` con bitmask O(1), `BumpArena256` alineada, `PoolStats`, y borrado/comparación constant-time en stack (`zero_secure_64!`, `ct_eq_64?`).",
       types: [
         "GraphNode",
         "PoolStats",
@@ -455,6 +494,11 @@ window.DEMANTOID_STDLIB = {
         "fill_64!",
         "copy_64!",
         "ct_eq_64?",
+        "prefetch_read",
+        "prefetch_write",
+        "stream_store_u64!",
+        "stream_store_u128!",
+        "stream_copy!",
         "RingBuf64.new",
         "RingBuf256.new",
         "RingBufI64.new",
@@ -546,7 +590,7 @@ window.DEMANTOID_STDLIB = {
       noAlloc: true,
       verified: true,
       summary:
-        "Vectores SIMD portables 100% `no_alloc` que bajan directamente a vectores LLVM nativos (`<4 x double>`, `<4 x float>`, `<4 x i32>`, `<16 x i8>`) vía intrínsecos `Simd.*` en x86-64 (SSE/AVX/FMA), ARM64 (NEON) y WASM SIMD. Incluye FMA, producto punto, reducciones horizontales, aritmética saturada de bytes (`Vec16u8#saturating_add`, `eq_mask`, `sad`) y 5 kernels verificados de partición por chunks (`chunks4`, `chunks16`, `align4_down`).",
+        "Vectores SIMD portables 100% `no_alloc` apoyados en los tipos nativos `Vec[T, N]` (`u8x16`..`f64x4`) de LLVM en x86-64 (SSE/AVX2/FMA/SSSE3) y ARM64 (NEON). Incluye `Vec4f64`, `Vec4f32`, `Vec4i32`, `Vec16u8` con FMA, producto punto, reducciones horizontales, aritmética saturada (`saturating do`), `.bitmask` (`PMOVMSKB`), `shuffle` (`PSHUFB`/`TBL` vía `dispatch cpu`), búsqueda de bytes (`eq_byte_mask16`, `find_byte`), producto punto cuantizado `dot_i8x16` y 5 kernels verificados de partición (`chunks4`, `chunks16`, `align4_down`).",
       types: ["Vec4f64", "Vec4f32", "Vec4i32", "Vec16u8"],
       functions: [
         "lane_clamp",
@@ -554,6 +598,9 @@ window.DEMANTOID_STDLIB = {
         "align16_down",
         "chunks4",
         "chunks16",
+        "eq_byte_mask16",
+        "find_byte",
+        "dot_i8x16",
         "Vec4f64.zero",
         "Vec4f64.splat",
         "Vec4f64.from4",
@@ -573,6 +620,7 @@ window.DEMANTOID_STDLIB = {
         "Vec16u8#saturating_add",
         "Vec16u8#saturating_sub",
         "Vec16u8#eq_mask",
+        "Vec16u8#shuffle",
         "Vec16u8#sad"
       ],
       snippet: [
@@ -1986,8 +2034,8 @@ window.DEMANTOID_STDLIB = {
       noAlloc: false,
       verified: true,
       summary:
-        "Primitivas atómicas de hardware respaldadas por `<stdatomic.h>` de C11 (`AtomicI64` y `AtomicBool` con `Drop` RAII) seguras para compartir entre hilos reales de `task_scope`, junto a órdenes de memoria explícitos (`ORDER_RELAXED`, `ORDER_ACQUIRE`, `ORDER_RELEASE`, `ORDER_ACQ_REL`, `ORDER_SEQ_CST`), barrera `fence!` y el kernel formalmente verificado `clamp_order`.",
-      types: ["AtomicI64", "AtomicBool"],
+        "Primitivas atómicas de hardware (`AtomicI64`, `AtomicBool` con `Drop` RAII y **`AtomicU128`** `#[repr(C, align(16))]` con `LOCK CMPXCHG16B` en x86_64 y `CASP` en ARM64) seguras para compartir entre hilos reales de `task_scope`, junto a órdenes de memoria explícitos (`ORDER_RELAXED`, `ORDER_ACQUIRE`, `ORDER_RELEASE`, `ORDER_ACQ_REL`, `ORDER_SEQ_CST`), barrera `fence!` y el kernel formalmente verificado `clamp_order`.",
+      types: ["AtomicI64", "AtomicBool", "AtomicU128"],
       functions: [
         "fence!",
         "clamp_order",
@@ -2010,7 +2058,11 @@ window.DEMANTOID_STDLIB = {
         "AtomicBool#store!",
         "AtomicBool#swap!",
         "AtomicBool#compare_exchange!",
-        "AtomicBool#close!"
+        "AtomicBool#close!",
+        "AtomicU128.new",
+        "AtomicU128#load",
+        "AtomicU128#store!",
+        "AtomicU128#compare_exchange!"
       ],
       snippet: [
         "import std.sync.atomic",
@@ -2304,7 +2356,7 @@ window.DEMANTOID_STDLIB = {
       noAlloc: false,
       verified: true,
       summary:
-        "Suite criptográfica moderna en Demantoid puro reforzada con primitivas endurecidas de `dm_rt` (`ct_eq?` constant-time contra timing attacks y `zeroize!`/`zeroize_fixed32!`/`zeroize_fixed64!` volátiles): hashes streaming y one-shot (SHA-256, SHA-512, SHA-1, BLAKE2s-256, SHA3-256 Keccak), MACs y KDFs (HMAC-SHA256/512, HKDF-SHA256, PBKDF2-HMAC-SHA256), cifrado autenticado AEAD (ChaCha20-Poly1305 RFC 8439, AES-256-GCM NIST SP 800-38D), X25519 (RFC 7748) y Ed25519 (RFC 8032). Incluye 4 kernels verificados de padding y bloques.",
+        "Suite criptográfica moderna en Demantoid puro reforzada con primitivas endurecidas de `dm_rt` (`ct_eq?` constant-time contra timing attacks y `zeroize!`/`zeroize_fixed32!`/`zeroize_fixed64!` volátiles) y aceleración hardware vía `dispatch cpu` (`AES-NI` en x86_64 y `ARMv8-AES` en ARM64 para `aes256_encrypt_block` con fallback constant-time): hashes streaming y one-shot (SHA-256, SHA-512, SHA-1, BLAKE2s-256, SHA3-256 Keccak), MACs y KDFs (HMAC-SHA256/512, HKDF-SHA256, PBKDF2-HMAC-SHA256), cifrado autenticado AEAD (ChaCha20-Poly1305 RFC 8439, AES-256-GCM NIST SP 800-38D), X25519 (RFC 7748) y Ed25519 (RFC 8032). Incluye 4 kernels verificados de padding y bloques.",
       types: [
         "Sha256Hasher",
         "Sha512Hasher",

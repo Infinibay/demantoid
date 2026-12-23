@@ -24,10 +24,10 @@ pub verified total def map_probe_slot(base: Int64, step: Int64, cap: Int64) -> r
   requires cap > 0 && base >= 0 && base < cap && step >= 0 && step < cap
   ensures  res >= 0 && res < cap && (base + step < cap ==> res == base + step) && (base + step >= cap ==> res == base + step - cap)
 
-  if base + step < cap
+  if base < cap - step
     base + step
   else
-    base + step - cap
+    base - (cap - step)
   end
 end
 

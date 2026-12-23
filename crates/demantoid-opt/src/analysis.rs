@@ -65,6 +65,7 @@ pub struct IntRangeBound {
 
 impl IntRangeBound {
     pub fn type_min_for(bits: u32, is_unsigned: bool) -> i128 {
+        let bits = bits.clamp(1, 127);
         if is_unsigned {
             0
         } else {
@@ -73,6 +74,7 @@ impl IntRangeBound {
     }
 
     pub fn type_max_for(bits: u32, is_unsigned: bool) -> i128 {
+        let bits = bits.clamp(1, 127);
         if is_unsigned {
             (1i128 << bits) - 1
         } else {
@@ -189,10 +191,8 @@ impl IntRangeBound {
             BinOp::Lt => {
                 self.max = self.max.min(c.saturating_sub(1));
             }
-            BinOp::Ne => {
-                if c >= self.min && c <= self.max && !self.excluded.contains(&c) {
-                    self.excluded.push(c);
-                }
+            BinOp::Ne if c >= self.min && c <= self.max && !self.excluded.contains(&c) => {
+                self.excluded.push(c);
             }
             _ => {}
         }
@@ -536,7 +536,7 @@ pub fn analyze_program(
 ) -> ProgramAnalysis {
     let mut all_fns: Vec<CollectedFn<'_>> = Vec::new();
     let mut const_names: HashSet<String> = HashSet::new();
-    let mut const_vals: HashMap<String, i128> = HashMap::new();
+    let mut const_vals_opt: HashMap<String, Option<i128>> = HashMap::new();
     let mut type_refinements: HashMap<String, (TypeExpr, Expr)> = HashMap::new();
     let mut spec_fns: HashSet<String> = HashSet::new();
     let mut raw_struct_invs: HashMap<String, Vec<Expr>> = HashMap::new();
@@ -559,7 +559,7 @@ pub fn analyze_program(
             prog_no_alloc,
             &mut all_fns,
             &mut const_names,
-            &mut const_vals,
+            &mut const_vals_opt,
             &mut type_refinements,
             &mut spec_fns,
             &mut raw_struct_invs,
@@ -568,6 +568,10 @@ pub fn analyze_program(
             &mut extern_methods,
         );
     }
+    let const_vals: HashMap<String, i128> = const_vals_opt
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|val| (k, val)))
+        .collect();
 
     // Resolve chained type alias refinements (e.g. `type A = PositiveU64`).
     let alias_keys: Vec<String> = type_refinements.keys().cloned().collect();
@@ -811,7 +815,8 @@ pub fn analyze_program(
     let mut will_return_map: HashMap<String, bool> = HashMap::with_capacity(locals.len());
     for l in &locals {
         let p = purity_map[&l.key];
-        let base_wr = if l.is_total {
+        // H10: Never trust `total` on `trusted` functions (verifier skips their bodies).
+        let base_wr = if l.is_total && !l.has_trusted {
             true
         } else {
             matches!(p, Purity::Pure | Purity::ReadOnly)
@@ -826,7 +831,7 @@ pub fn analyze_program(
     loop {
         let mut changed = false;
         for l in &locals {
-            if l.is_total || !will_return_map[&l.key] {
+            if (l.is_total && !l.has_trusted) || !will_return_map[&l.key] {
                 continue;
             }
             for callee in &l.callees {
@@ -846,9 +851,9 @@ pub fn analyze_program(
     let mut nofree_map: HashMap<String, bool> = HashMap::with_capacity(locals.len());
     let mut nosync_map: HashMap<String, bool> = HashMap::with_capacity(locals.len());
     for l in &locals {
-        let p = purity_map[&l.key];
-        let base_nofree = l.local_nofree
-            || (matches!(p, Purity::Pure | Purity::ReadOnly) && !l.has_trusted && !l.has_trapping_or_contracts);
+        // C2: Never override `local_nofree == false` back to `true` (e.g. `Take` droppable params
+        // or `impl Drop` values may call `free()` even in otherwise ReadOnly functions!).
+        let base_nofree = l.local_nofree;
         let base_nosync = l.local_nosync
             && l.parallel_loops.is_empty()
             && !l.has_trusted;
@@ -1077,7 +1082,7 @@ fn collect_program_items<'a>(
     no_alloc: bool,
     out: &mut Vec<CollectedFn<'a>>,
     const_names: &mut HashSet<String>,
-    const_vals: &mut HashMap<String, i128>,
+    const_vals: &mut HashMap<String, Option<i128>>,
     type_refinements: &mut HashMap<String, (TypeExpr, Expr)>,
     spec_fns: &mut HashSet<String>,
     struct_invs: &mut HashMap<String, Vec<Expr>>,
@@ -1108,9 +1113,21 @@ fn collect_program_items<'a>(
             }
             ItemKind::Const(c) => {
                 const_names.insert(c.name.clone());
-                if let Some(v) = eval_const_i128(&c.value, const_vals) {
-                    const_vals.insert(c.name.clone(), v);
-                }
+                let flat: HashMap<String, i128> = const_vals
+                    .iter()
+                    .filter_map(|(k, v)| v.map(|val| (k.clone(), val)))
+                    .collect();
+                let val = eval_const_i128(&c.value, &flat);
+                // C3/C4: Tombstone collisions or non-integer consts so another module's
+                // same-named integer const can never leak into this symbol!
+                const_vals
+                    .entry(c.name.clone())
+                    .and_modify(|slot| {
+                        if *slot != val {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(val);
             }
             ItemKind::TypeAlias(ta) => {
                 if let Some(ref pred) = ta.refinement {
@@ -1224,8 +1241,10 @@ pub fn eval_const_i128(expr: &Expr, const_vals: &HashMap<String, i128>) -> Optio
                     ("Int16" | "I16", "MAX") => Some(i16::MAX as i128),
                     ("Int32" | "I32", "MIN") => Some(i32::MIN as i128),
                     ("Int32" | "I32", "MAX") => Some(i32::MAX as i128),
-                    ("Int" | "Int64" | "I64", "MIN") => Some(i64::MIN as i128),
-                    ("Int" | "Int64" | "I64", "MAX") => Some(i64::MAX as i128),
+                    ("Int" | "Int64" | "I64" | "ISize", "MIN") => Some(i64::MIN as i128),
+                    ("Int" | "Int64" | "I64" | "ISize", "MAX") => Some(i64::MAX as i128),
+                    ("Int128" | "I128", "MIN") => Some(i128::MIN),
+                    ("Int128" | "I128", "MAX") => Some(i128::MAX),
                     ("UInt8" | "U8" | "Byte", "MIN") => Some(0),
                     ("UInt8" | "U8" | "Byte", "MAX") => Some(u8::MAX as i128),
                     ("UInt16" | "U16", "MIN") => Some(0),
@@ -1234,6 +1253,7 @@ pub fn eval_const_i128(expr: &Expr, const_vals: &HashMap<String, i128>) -> Optio
                     ("UInt32" | "U32", "MAX") => Some(u32::MAX as i128),
                     ("UInt" | "UInt64" | "U64" | "Size" | "USize", "MIN") => Some(0),
                     ("UInt" | "UInt64" | "U64" | "Size" | "USize", "MAX") => Some(u64::MAX as i128),
+                    ("UInt128" | "U128", "MIN") => Some(0),
                     _ => None,
                 }
             } else {
@@ -1241,18 +1261,42 @@ pub fn eval_const_i128(expr: &Expr, const_vals: &HashMap<String, i128>) -> Optio
             }
         }
         ExprKind::Binary { op, left, right } => {
+            // H11: Reject constant-folding binary ops involving explicit narrow integer
+            // suffixes (`_u8`, `_i8`, `_u16`, `_i16`, `_u32`, `_i32`) where runtime wraps
+            // at the narrow bit-width (e.g. `255_u8 << 4` is `240`, not `4080`).
+            let narrow_bounds = expr_narrow_int_bounds(left).or_else(|| expr_narrow_int_bounds(right));
             let l = eval_const_i128(left, const_vals)?;
             let r = eval_const_i128(right, const_vals)?;
-            match op {
-                BinOp::Add => l.checked_add(r),
-                BinOp::Sub => l.checked_sub(r),
-                BinOp::Mul => l.checked_mul(r),
-                BinOp::Div if r != 0 => l.checked_div(r),
-                BinOp::Rem if r != 0 => l.checked_rem(r),
-                BinOp::Shl if (0..127).contains(&r) => l.checked_shl(r as u32),
-                BinOp::Shr if (0..127).contains(&r) => l.checked_shr(r as u32),
-                _ => None,
+            let res = match op {
+                BinOp::Add => l.checked_add(r)?,
+                BinOp::Sub => l.checked_sub(r)?,
+                BinOp::Mul => l.checked_mul(r)?,
+                BinOp::Div if r != 0 => l.checked_div(r)?,
+                BinOp::Rem if r != 0 => l.checked_rem(r)?,
+                BinOp::Shl if (0..127).contains(&r) => {
+                    if let Some((bits, _, _)) = narrow_bounds {
+                        if r >= bits as i128 {
+                            return None;
+                        }
+                    }
+                    l.checked_shl(r as u32)?
+                }
+                BinOp::Shr if (0..127).contains(&r) => {
+                    if let Some((bits, _, _)) = narrow_bounds {
+                        if r >= bits as i128 {
+                            return None;
+                        }
+                    }
+                    l.checked_shr(r as u32)?
+                }
+                _ => return None,
+            };
+            if let Some((_, min_v, max_v)) = narrow_bounds {
+                if res < min_v || res > max_v {
+                    return None;
+                }
             }
+            Some(res)
         }
         _ => None,
     }
@@ -1477,15 +1521,20 @@ fn is_safe_assume_field_method(name: &str) -> bool {
 fn is_int_type_name(name: &str) -> bool {
     matches!(
         name,
-        "Int"
+        "Int128"
+            | "I128"
+            | "Int"
             | "Int64"
             | "I64"
+            | "ISize"
             | "Int32"
             | "I32"
             | "Int16"
             | "I16"
             | "Int8"
             | "I8"
+            | "UInt128"
+            | "U128"
             | "UInt"
             | "UInt64"
             | "U64"
@@ -1574,6 +1623,28 @@ pub fn is_safe_assume_expr(
         ExprKind::Binary { op, left, right } => {
             if matches!(op, BinOp::Coalesce | BinOp::In) {
                 return false;
+            }
+            // M15: Never allow `String + String` (heap allocation) inside `@llvm.assume`!
+            if matches!(op, BinOp::Add) {
+                let is_non_numeric = |e: &Expr| -> bool {
+                    match &e.kind {
+                        ExprKind::StringLit(_) | ExprKind::InterpolatedString(_) => true,
+                        ExprKind::Ident(n) => {
+                            matches!(allowed_types.get(n), Some(AssumeBaseTy::Other))
+                        }
+                        ExprKind::FieldRef(f) => match allowed_types.get("self") {
+                            Some(AssumeBaseTy::Struct(sname)) => matches!(
+                                struct_fields.get(sname).and_then(|fm| fm.get(f)),
+                                Some(AssumeBaseTy::Other)
+                            ),
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                };
+                if is_non_numeric(left) || is_non_numeric(right) {
+                    return false;
+                }
             }
             if matches!(op, BinOp::Div | BinOp::Rem) {
                 let rhs_safe = match &right.kind {
@@ -2189,6 +2260,7 @@ struct FnWalker<'a> {
     has_droppable_local: bool,
     has_free_or_unknown_call: bool,
     has_sync_or_io_call: bool,
+    has_addr_of_or_raw_ptr: bool,
     uses_self: bool,
     static_method_calls: HashSet<String>,
     local_types: HashMap<String, Ty>,
@@ -2214,10 +2286,7 @@ impl<'a> FnWalker<'a> {
         let mut mut_param_idx_by_name = HashMap::new();
         let mut borrow_params = HashSet::new();
         let has_trait_param = f.decl.params.iter().any(|p| match p {
-            Param::Regular { ty, .. } => {
-                let n = type_expr_name(ty);
-                index.checked.traits.contains_key(&n)
-            }
+            Param::Regular { ty, .. } => type_expr_mentions_trait(ty, &index.checked.traits),
             _ => false,
         });
         let is_generic_fn = f.is_generic || has_trait_param;
@@ -2275,8 +2344,11 @@ impl<'a> FnWalker<'a> {
                         has_sync_or_io_call = true;
                     }
                     if *mode == ParamMode::Take && is_droppable_ty(&rty, index) {
-                        // Taking ownership of a droppable aggregate may drop/free it on return.
+                        // Taking ownership of a droppable aggregate may drop/free it on return
+                        // (and user `impl Drop` may perform arbitrary side effects / sync).
+                        purity = Purity::Impure;
                         has_free_or_unknown_call = true;
+                        has_sync_or_io_call = true;
                     }
                     if *mode == ParamMode::Mut {
                         mut_param_idx_by_name.insert(name.clone(), reg_p_idx);
@@ -2326,6 +2398,7 @@ impl<'a> FnWalker<'a> {
             has_droppable_local: false,
             has_free_or_unknown_call,
             has_sync_or_io_call,
+            has_addr_of_or_raw_ptr: false,
             uses_self: false,
             static_method_calls: HashSet::new(),
             local_types,
@@ -3029,6 +3102,14 @@ impl<'a> FnWalker<'a> {
                     let lt = self.infer_expr_ty(left);
                     if !is_int_ty(&lt) {
                         // Likely `StringBuf << ...` or `Array << ...` heap mutation!
+                        if let Some(root) = expr_root_ident(left) {
+                            if self.param_names.contains(root) {
+                                self.all_mutated_params.insert(root.to_string());
+                            }
+                            if self.borrow_params.contains(root) {
+                                self.mutated_params.insert(root.to_string());
+                            }
+                        }
                         self.purity = Purity::Impure;
                         self.has_free_or_unknown_call = true;
                     }
@@ -3085,6 +3166,21 @@ impl<'a> FnWalker<'a> {
             ExprKind::FieldAccess { base, field, .. } => {
                 self.walk_expr(base);
                 let bty = self.infer_expr_ty(base);
+                // C1: Paren-free mutating method call (`arr.clear!`, `m.lock!`) mutates `base`!
+                if field.ends_with('!') {
+                    if let Some(root) = expr_root_ident(base) {
+                        if self.param_names.contains(root) {
+                            self.all_mutated_params.insert(root.to_string());
+                        }
+                        if self.borrow_params.contains(root) {
+                            self.mutated_params.insert(root.to_string());
+                        }
+                    }
+                    self.purity = Purity::Impure;
+                    self.has_free_or_unknown_call = true;
+                    self.has_sync_or_io_call = true;
+                    return;
+                }
                 if let ExprKind::Ident(bname) = &base.kind {
                     if self.index.extern_libs.contains(bname) || is_impure_module_or_type(bname) {
                         self.purity = Purity::Impure;
@@ -3132,7 +3228,7 @@ impl<'a> FnWalker<'a> {
                 if is_scalar_ty(&bty) && is_pure_math_method(field) {
                     return;
                 }
-                if is_readonly_aggregate_method(field) {
+                if is_builtin_readonly_aggregate_ty(&bty) && is_readonly_aggregate_method(field) {
                     self.purity = self.purity.meet(Purity::ReadOnly);
                     return;
                 }
@@ -3235,6 +3331,15 @@ impl<'a> FnWalker<'a> {
                 self.purity = Purity::Impure;
                 self.walk_stmts(body, false);
             }
+            ExprKind::SaturatingBlock { body } => {
+                self.walk_stmts(body, false);
+            }
+            ExprKind::DispatchCpu { arms, fallback } => {
+                for arm in arms {
+                    self.walk_stmts(&arm.body, false);
+                }
+                self.walk_stmts(fallback, false);
+            }
             ExprKind::Forall { domain, body, .. } => {
                 self.walk_expr(domain);
                 self.walk_expr(body);
@@ -3298,6 +3403,7 @@ impl<'a> FnWalker<'a> {
                     self.has_trapping = true;
                 }
                 if is_impure_builtin_name(name) || self.index.extern_methods.contains(name) {
+                    self.mark_args_borrow_mutated(args);
                     self.purity = Purity::Impure;
                     self.has_free_or_unknown_call = true;
                     self.has_sync_or_io_call = true;
@@ -3306,27 +3412,47 @@ impl<'a> FnWalker<'a> {
                 if let Some(owner) = &self.f.owner {
                     let mkey = format!("{owner}::{name}");
                     if self.index.known_fns.contains(&mkey) {
-                        self.uses_self = true;
+                        let is_static_ctor = matches!(
+                            name.as_str(),
+                            "new" | "with_capacity" | "default" | "empty" | "from" | "filled" | "wrap"
+                        );
+                        if !is_static_ctor {
+                            self.uses_self = true;
+                        }
                         self.callees.insert(mkey.clone());
-                        self.check_call_mut_aliasing(&mkey, None, args);
+                        let implicit_recv = (!is_static_ctor).then_some("self");
+                        self.check_call_mut_aliasing_with_root(&mkey, implicit_recv, args);
+                        self.mark_args_borrow_mutated(args);
                         return;
                     }
                 }
                 if self.index.known_free_fns.contains(name) {
                     self.callees.insert(name.clone());
                     self.check_call_mut_aliasing(name, None, args);
+                    self.mark_args_borrow_mutated(args);
                     return;
                 }
                 if is_pure_math_method(name) {
                     return;
                 }
-                // Unknown call -> conservatively Impure.
+                // Unknown call -> conservatively Impure & may mutate any passed Borrow param.
+                self.mark_args_borrow_mutated(args);
                 self.purity = Purity::Impure;
                 self.has_free_or_unknown_call = true;
                 self.has_sync_or_io_call = true;
             }
             ExprKind::FieldAccess { base, field, .. } => {
                 self.walk_expr(base);
+
+                // C1 / M14: `Mem.addr_of(x)` takes a raw pointer to `x` (may mutate `x` & breaks TCO!).
+                if matches!(&base.kind, ExprKind::Ident(b) if b == "Mem") && field == "addr_of" {
+                    self.has_addr_of_or_raw_ptr = true;
+                    self.mark_args_borrow_mutated(args);
+                    self.purity = Purity::Impure;
+                    self.has_free_or_unknown_call = true;
+                    self.has_sync_or_io_call = true;
+                    return;
+                }
 
                 // Check for mutating method call on borrow param (e.g. `arr.push!(x)`).
                 if field.ends_with('!') {
@@ -3338,6 +3464,7 @@ impl<'a> FnWalker<'a> {
                             self.mutated_params.insert(root.to_string());
                         }
                     }
+                    self.mark_args_borrow_mutated(args);
                     self.purity = Purity::Impure;
                     // If calling a known struct method `S::m!`, let fixed-point propagate nofree/nosync!
                     let bty = self.infer_expr_ty(base);
@@ -3359,6 +3486,7 @@ impl<'a> FnWalker<'a> {
                         return;
                     }
                     if self.index.extern_libs.contains(bname) || is_impure_module_or_type(bname) {
+                        self.mark_args_borrow_mutated(args);
                         self.purity = Purity::Impure;
                         self.has_free_or_unknown_call = true;
                         self.has_sync_or_io_call = true;
@@ -3375,11 +3503,19 @@ impl<'a> FnWalker<'a> {
                             return;
                         }
                         if let Some(st) = self.index.checked.structs.get(bname) {
-                            if st.fields.iter().all(|(_, ty, _)| is_scalar_ty(ty)) {
-                                // Pure value struct construction (all scalar fields) -> at most ReadOnly.
+                            let has_drop = self
+                                .index
+                                .known_fns
+                                .contains(&format!("{bname}::drop!"));
+                            if !has_drop && st.fields.iter().all(|(_, ty, _)| is_scalar_ty(ty)) {
+                                // Pure value struct construction (all scalar fields, no Drop) -> at most ReadOnly.
                                 self.purity = self.purity.meet(Purity::ReadOnly);
                             } else {
                                 self.purity = Purity::Impure;
+                                self.has_free_or_unknown_call = true;
+                                if has_drop {
+                                    self.has_sync_or_io_call = true;
+                                }
                             }
                             return;
                         }
@@ -3389,12 +3525,23 @@ impl<'a> FnWalker<'a> {
                         self.static_method_calls.insert(mkey.clone());
                         self.callees.insert(mkey.clone());
                         self.check_call_mut_aliasing(&mkey, None, args);
+                        self.mark_args_borrow_mutated(args);
+                        return;
+                    }
+                    // C7: Module-qualified free function call `mod.fn(...)`!
+                    if self.index.known_free_fns.contains(field)
+                        && !self.local_types.contains_key(bname)
+                    {
+                        self.callees.insert(field.clone());
+                        self.check_call_mut_aliasing(field, None, args);
+                        self.mark_args_borrow_mutated(args);
                         return;
                     }
                 }
 
                 let bty = self.infer_expr_ty(base);
                 if is_impure_builtin_name(field) {
+                    self.mark_args_borrow_mutated(args);
                     self.purity = Purity::Impure;
                     self.has_free_or_unknown_call = true;
                     self.has_sync_or_io_call = true;
@@ -3413,13 +3560,14 @@ impl<'a> FnWalker<'a> {
                     if self.index.known_fns.contains(&mkey) {
                         self.callees.insert(mkey.clone());
                         self.check_call_mut_aliasing(&mkey, Some(base), args);
+                        self.mark_args_borrow_mutated(args);
                         return;
                     }
                 }
                 if is_scalar_ty(&bty) && is_pure_math_method(field) {
                     return;
                 }
-                if is_readonly_aggregate_method(field) {
+                if is_builtin_readonly_aggregate_ty(&bty) && is_readonly_aggregate_method(field) {
                     self.purity = self.purity.meet(Purity::ReadOnly);
                     return;
                 }
@@ -3428,8 +3576,10 @@ impl<'a> FnWalker<'a> {
                         self.callees.insert(c.clone());
                         self.check_call_mut_aliasing(c, Some(base), args);
                     }
+                    self.mark_args_borrow_mutated(args);
                     return;
                 }
+                self.mark_args_borrow_mutated(args);
                 self.purity = Purity::Impure;
                 self.has_free_or_unknown_call = true;
                 self.has_sync_or_io_call = true;
@@ -3438,6 +3588,7 @@ impl<'a> FnWalker<'a> {
                 self.walk_expr(base);
                 if let ExprKind::Ident(bname) = &base.kind {
                     if self.index.extern_libs.contains(bname) || is_impure_module_or_type(bname) {
+                        self.mark_args_borrow_mutated(args);
                         self.purity = Purity::Impure;
                         self.has_free_or_unknown_call = true;
                         self.has_sync_or_io_call = true;
@@ -3448,6 +3599,13 @@ impl<'a> FnWalker<'a> {
                         self.static_method_calls.insert(mkey.clone());
                         self.callees.insert(mkey.clone());
                         self.check_call_mut_aliasing(&mkey, None, args);
+                        self.mark_args_borrow_mutated(args);
+                        return;
+                    }
+                    if self.index.known_free_fns.contains(member) {
+                        self.callees.insert(member.clone());
+                        self.check_call_mut_aliasing(member, None, args);
+                        self.mark_args_borrow_mutated(args);
                         return;
                     }
                     if self.index.checked.enums.contains_key(bname) {
@@ -3455,12 +3613,14 @@ impl<'a> FnWalker<'a> {
                         return;
                     }
                 }
+                self.mark_args_borrow_mutated(args);
                 self.purity = Purity::Impure;
                 self.has_free_or_unknown_call = true;
                 self.has_sync_or_io_call = true;
             }
             _ => {
                 self.walk_expr(callee);
+                self.mark_args_borrow_mutated(args);
                 self.purity = Purity::Impure;
                 self.has_free_or_unknown_call = true;
                 self.has_sync_or_io_call = true;
@@ -3468,7 +3628,27 @@ impl<'a> FnWalker<'a> {
         }
     }
 
+    fn mark_args_borrow_mutated(&mut self, args: &[Arg]) {
+        for a in args {
+            if let Some(root) = expr_root_ident(&a.value) {
+                if self.borrow_params.contains(root) {
+                    self.mutated_params.insert(root.to_string());
+                }
+            }
+        }
+    }
+
     fn check_call_mut_aliasing(&mut self, callee_key: &str, receiver: Option<&Expr>, args: &[Arg]) {
+        let recv_root = receiver.and_then(expr_root_ident);
+        self.check_call_mut_aliasing_with_root(callee_key, recv_root, args);
+    }
+
+    fn check_call_mut_aliasing_with_root(
+        &mut self,
+        callee_key: &str,
+        recv_root: Option<&str>,
+        args: &[Arg],
+    ) {
         let Some(mut_params) = self.index.fn_mut_param_indices.get(callee_key) else {
             return;
         };
@@ -3493,7 +3673,6 @@ impl<'a> FnWalker<'a> {
             }
         }
 
-        let recv_root = receiver.and_then(expr_root_ident);
         for &(p_idx, _) in mut_params {
             let Some(arg) = ordered.get(p_idx).copied().flatten() else {
                 continue;
@@ -3764,13 +3943,59 @@ impl<'a> FnWalker<'a> {
                 if *op == BinOp::Shl && !is_int_ty(&self.infer_expr_ty(left)) {
                     return false;
                 }
+                if *op == BinOp::Add {
+                    let lt = self.infer_expr_ty(left);
+                    let rt = self.infer_expr_ty(right);
+                    if matches!(lt.base_ty(), Ty::String | Ty::Str | Ty::StringBuf)
+                        || matches!(rt.base_ty(), Ty::String | Ty::Str | Ty::StringBuf)
+                    {
+                        return false;
+                    }
+                }
+                if matches!(op, BinOp::Div | BinOp::Rem) {
+                    let safe_div = eval_const_i128(right, &self.index.const_vals)
+                        .is_some_and(|v| v > 0)
+                        || matches!(self.infer_expr_ty(left).base_ty(), Ty::Float64 | Ty::Float32);
+                    if !safe_div {
+                        return false;
+                    }
+                }
                 self.is_expr_loop_pure(left, callees) && self.is_expr_loop_pure(right, callees)
             }
             ExprKind::Index { base, index } => {
                 self.is_expr_loop_pure(base, callees) && self.is_expr_loop_pure(index, callees)
             }
             ExprKind::FieldAccess { base, field, .. } => {
-                !is_impure_builtin_name(field) && self.is_expr_loop_pure(base, callees)
+                if field.ends_with('!')
+                    || is_impure_builtin_name(field)
+                    || matches!(field.as_str(), "unwrap" | "unwrap_err")
+                {
+                    return false;
+                }
+                if !self.is_expr_loop_pure(base, callees) {
+                    return false;
+                }
+                let bty = self.infer_expr_ty(base);
+                if let Ty::Struct { name, .. } = &bty {
+                    if self
+                        .index
+                        .checked
+                        .structs
+                        .get(name)
+                        .is_some_and(|st| st.field_map.contains_key(field))
+                    {
+                        return true;
+                    }
+                    let mkey = format!("{name}::{field}");
+                    if self.index.known_fns.contains(&mkey) {
+                        callees.push(mkey);
+                        return true;
+                    }
+                    return false;
+                }
+                (is_scalar_ty(&bty) && is_pure_math_method(field))
+                    || (is_builtin_readonly_aggregate_ty(&bty)
+                        && is_readonly_aggregate_method(field))
             }
             ExprKind::Call {
                 callee,
@@ -3786,7 +4011,10 @@ impl<'a> FnWalker<'a> {
                 }
                 match &callee.kind {
                     ExprKind::Ident(n) => {
-                        if is_impure_builtin_name(n) || self.index.extern_methods.contains(n) {
+                        if n.ends_with('!')
+                            || is_impure_builtin_name(n)
+                            || self.index.extern_methods.contains(n)
+                        {
                             return false;
                         }
                         if is_pure_math_method(n) {
@@ -3799,7 +4027,10 @@ impl<'a> FnWalker<'a> {
                         false
                     }
                     ExprKind::FieldAccess { base, field, .. } => {
-                        if is_impure_builtin_name(field) {
+                        if field.ends_with('!')
+                            || is_impure_builtin_name(field)
+                            || matches!(field.as_str(), "unwrap" | "unwrap_err")
+                        {
                             return false;
                         }
                         if let ExprKind::Ident(bname) = &base.kind {
@@ -3812,8 +4043,13 @@ impl<'a> FnWalker<'a> {
                                 return false;
                             }
                         }
-                        self.is_expr_loop_pure(base, callees)
-                            && (is_pure_math_method(field) || is_readonly_aggregate_method(field))
+                        if !self.is_expr_loop_pure(base, callees) {
+                            return false;
+                        }
+                        let bty = self.infer_expr_ty(base);
+                        (is_scalar_ty(&bty) && is_pure_math_method(field))
+                            || (is_builtin_readonly_aggregate_ty(&bty)
+                                && is_readonly_aggregate_method(field))
                     }
                     _ => false,
                 }
@@ -3839,6 +4075,8 @@ impl<'a> FnWalker<'a> {
                         .is_none_or(|b| self.is_pure_expr_branch(b, callees))
             }
             ExprKind::TrustedBlock { .. }
+            | ExprKind::SaturatingBlock { .. }
+            | ExprKind::DispatchCpu { .. }
             | ExprKind::Match { .. }
             | ExprKind::OrControl { .. }
             | ExprKind::Lambda { .. }
@@ -3892,7 +4130,7 @@ impl<'a> FnWalker<'a> {
                     if !self.is_expr_loop_pure(value, &mut callees) {
                         return None;
                     }
-                    let expanded = substitute_locals(value, &local_subs);
+                    let expanded = substitute_locals_bounded(value, &local_subs)?;
                     loop_locals.insert(name.clone());
                     local_subs.push((name.clone(), expanded));
                 }
@@ -3911,7 +4149,7 @@ impl<'a> FnWalker<'a> {
                     if !self.is_expr_loop_pure(value, &mut callees) {
                         return None;
                     }
-                    let expanded = substitute_locals(value, &local_subs);
+                    let expanded = substitute_locals_bounded(value, &local_subs)?;
                     loop_locals.insert(name.clone());
                     local_subs.push((name.clone(), expanded));
                 }
@@ -3967,7 +4205,7 @@ impl<'a> FnWalker<'a> {
             _ => return None,
         };
 
-        let rhs_expr = substitute_locals(&raw_rhs, &local_subs);
+        let rhs_expr = substitute_locals_bounded(&raw_rhs, &local_subs)?;
 
         // RHS must be pure and must NOT read `red_var` (no loop-carried dep outside reduction).
         if !self.is_expr_loop_pure(&rhs_expr, &mut callees) || expr_mentions_ident(&rhs_expr, &red_var) {
@@ -4062,6 +4300,7 @@ fn analyze_single_fn(
     let tail_recursive = f.decl.name != "main"
         && !walker.has_defer
         && !walker.has_task_scope
+        && !walker.has_addr_of_or_raw_ptr
         && !has_ensures
         && !walker.has_droppable_local
         && !has_any_mut_param
@@ -4410,8 +4649,28 @@ fn count_self_calls_expr(
                 count_self_calls_stmts(stmts, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
         }
-        ExprKind::TrustedBlock { body, .. } => {
+        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
             count_self_calls_stmts(body, fn_name, is_method, false, tail_calls, non_tail_calls);
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                count_self_calls_stmts(
+                    &arm.body,
+                    fn_name,
+                    is_method,
+                    false,
+                    tail_calls,
+                    non_tail_calls,
+                );
+            }
+            count_self_calls_stmts(
+                fallback,
+                fn_name,
+                is_method,
+                false,
+                tail_calls,
+                non_tail_calls,
+            );
         }
         ExprKind::Forall { domain, body, .. } => {
             count_self_calls_expr(domain, fn_name, is_method, false, tail_calls, non_tail_calls);
@@ -4481,7 +4740,8 @@ fn count_self_calls_pattern(
 fn expr_root_ident(expr: &Expr) -> Option<&str> {
     match &expr.kind {
         ExprKind::Ident(n) => Some(n.as_str()),
-        ExprKind::FieldRef(f) => Some(f.as_str()),
+        // C7: `@field` aliases `self` (NOT a separate variable named `field`)!
+        ExprKind::FieldRef(_) => Some("self"),
         ExprKind::Unary {
             op: UnaryOp::Mut | UnaryOp::Take,
             expr,
@@ -4579,7 +4839,14 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
                         .as_ref()
                         .is_some_and(|stmts| stmts.iter().any(|s| stmt_mentions_ident(s, name))))
         }
-        ExprKind::TrustedBlock { body, .. } => body.iter().any(|s| stmt_mentions_ident(s, name)),
+        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+            body.iter().any(|s| stmt_mentions_ident(s, name))
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            arms.iter()
+                .any(|a| a.body.iter().any(|s| stmt_mentions_ident(s, name)))
+                || fallback.iter().any(|s| stmt_mentions_ident(s, name))
+        }
         ExprKind::Forall { var, domain, body } => {
             expr_mentions_ident(domain, name) || (var != name && expr_mentions_ident(body, name))
         }
@@ -4804,7 +5071,12 @@ fn collect_modified_vars_expr(expr: &Expr, out: &mut HashSet<String>) {
             }
             collect_modified_vars_expr(inner, out);
         }
-        ExprKind::Binary { left, right, .. } => {
+        ExprKind::Binary { op, left, right } => {
+            if *op == BinOp::Shl {
+                if let Some(root) = expr_root_ident(left) {
+                    out.insert(root.to_string());
+                }
+            }
             collect_modified_vars_expr(left, out);
             collect_modified_vars_expr(right, out);
         }
@@ -4866,6 +5138,15 @@ fn collect_modified_vars_expr(expr: &Expr, out: &mut HashSet<String>) {
             block,
             ..
         } => {
+            if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                if matches!(&base.kind, ExprKind::Ident(b) if b == "Mem") && field == "addr_of" {
+                    for a in args {
+                        if let Some(root) = expr_root_ident(&a.value) {
+                            out.insert(root.to_string());
+                        }
+                    }
+                }
+            }
             collect_modified_vars_expr(callee, out);
             for a in args {
                 collect_modified_vars_expr(&a.value, out);
@@ -4874,12 +5155,33 @@ fn collect_modified_vars_expr(expr: &Expr, out: &mut HashSet<String>) {
                 collect_modified_vars(&blk.body, out);
             }
         }
+        ExprKind::StructUpdate { base, updates } => {
+            collect_modified_vars_expr(base, out);
+            for (_, v) in updates {
+                collect_modified_vars_expr(v, out);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_modified_vars_expr(k, out);
+                collect_modified_vars_expr(v, out);
+            }
+        }
+        ExprKind::Spread(inner) => collect_modified_vars_expr(inner, out),
         ExprKind::Tuple(es) | ExprKind::ArrayLit(es) | ExprKind::Yield(es) => {
             for e in es {
                 collect_modified_vars_expr(e, out);
             }
         }
-        ExprKind::TrustedBlock { body, .. } => collect_modified_vars(body, out),
+        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+            collect_modified_vars(body, out)
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                collect_modified_vars(&arm.body, out);
+            }
+            collect_modified_vars(fallback, out);
+        }
         _ => {}
     }
 }
@@ -4899,38 +5201,114 @@ fn find_last_assign_expr(stmts: &[Stmt], var: &str) -> Option<Expr> {
     None
 }
 
-fn substitute_locals(expr: &Expr, subs: &[(String, Expr)]) -> Expr {
+fn expr_narrow_int_bounds(expr: &Expr) -> Option<(u32, i128, i128)> {
+    match &expr.kind {
+        ExprKind::IntLit(raw) => {
+            if raw.ends_with("_u8") {
+                Some((8, 0, u8::MAX as i128))
+            } else if raw.ends_with("_i8") {
+                Some((8, i8::MIN as i128, i8::MAX as i128))
+            } else if raw.ends_with("_u16") {
+                Some((16, 0, u16::MAX as i128))
+            } else if raw.ends_with("_i16") {
+                Some((16, i16::MIN as i128, i16::MAX as i128))
+            } else if raw.ends_with("_u32") {
+                Some((32, 0, u32::MAX as i128))
+            } else if raw.ends_with("_i32") {
+                Some((32, i32::MIN as i128, i32::MAX as i128))
+            } else {
+                None
+            }
+        }
+        ExprKind::Unary { expr: inner, .. } => expr_narrow_int_bounds(inner),
+        ExprKind::Binary { left, right, .. } => {
+            expr_narrow_int_bounds(left).or_else(|| expr_narrow_int_bounds(right))
+        }
+        _ => None,
+    }
+}
+
+fn type_expr_mentions_trait(
+    ty: &TypeExpr,
+    traits: &HashMap<String, demantoid_typeck::TraitInfo>,
+) -> bool {
+    match &ty.kind {
+        TypeKind::Named { path, args } => {
+            path.last().is_some_and(|n| traits.contains_key(n))
+                || args.iter().any(|a| match a {
+                    TypeArg::Type(t) => type_expr_mentions_trait(t, traits),
+                    TypeArg::ConstExpr(_) => false,
+                })
+        }
+        TypeKind::Optional(inner) | TypeKind::Mut(inner) => {
+            type_expr_mentions_trait(inner, traits)
+        }
+        TypeKind::Tuple(ts) | TypeKind::Sum(ts) => {
+            ts.iter().any(|t| type_expr_mentions_trait(t, traits))
+        }
+        TypeKind::Fn { params, ret } => {
+            params.iter().any(|t| type_expr_mentions_trait(t, traits))
+                || type_expr_mentions_trait(ret, traits)
+        }
+        TypeKind::Any(_) => true,
+    }
+}
+
+fn is_builtin_readonly_aggregate_ty(ty: &Ty) -> bool {
+    matches!(
+        ty.base_ty(),
+        Ty::Array(_)
+            | Ty::FixedArray(_, _)
+            | Ty::Bytes
+            | Ty::Str
+            | Ty::String
+            | Ty::StringBuf
+            | Ty::Option(_)
+            | Ty::Result(_, _)
+    )
+}
+
+fn substitute_locals_bounded(expr: &Expr, subs: &[(String, Expr)]) -> Option<Expr> {
+    let mut budget = 512usize;
+    substitute_locals_rec(expr, subs, &mut budget)
+}
+
+fn substitute_locals_rec(expr: &Expr, subs: &[(String, Expr)], budget: &mut usize) -> Option<Expr> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
     if subs.is_empty() {
-        return expr.clone();
+        return Some(expr.clone());
     }
     let kind = match &expr.kind {
         ExprKind::Ident(n) => {
             for (k, v) in subs.iter().rev() {
                 if k == n {
-                    return v.clone();
+                    return Some(v.clone());
                 }
             }
             expr.kind.clone()
         }
         ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
             op: *op,
-            expr: Box::new(substitute_locals(inner, subs)),
+            expr: Box::new(substitute_locals_rec(inner, subs, budget)?),
         },
         ExprKind::Binary { op, left, right } => ExprKind::Binary {
             op: *op,
-            left: Box::new(substitute_locals(left, subs)),
-            right: Box::new(substitute_locals(right, subs)),
+            left: Box::new(substitute_locals_rec(left, subs, budget)?),
+            right: Box::new(substitute_locals_rec(right, subs, budget)?),
         },
         ExprKind::Index { base, index } => ExprKind::Index {
-            base: Box::new(substitute_locals(base, subs)),
-            index: Box::new(substitute_locals(index, subs)),
+            base: Box::new(substitute_locals_rec(base, subs, budget)?),
+            index: Box::new(substitute_locals_rec(index, subs, budget)?),
         },
         ExprKind::FieldAccess {
             base,
             field,
             safe_nav,
         } => ExprKind::FieldAccess {
-            base: Box::new(substitute_locals(base, subs)),
+            base: Box::new(substitute_locals_rec(base, subs, budget)?),
             field: field.clone(),
             safe_nav: *safe_nav,
         },
@@ -4939,73 +5317,108 @@ fn substitute_locals(expr: &Expr, subs: &[(String, Expr)]) -> Expr {
             type_args,
             args,
             block,
-        } => ExprKind::Call {
-            callee: Box::new(substitute_locals(callee, subs)),
-            type_args: type_args.clone(),
-            args: args
-                .iter()
-                .map(|a| Arg {
+        } => {
+            let new_callee = Box::new(substitute_locals_rec(callee, subs, budget)?);
+            let mut new_args = Vec::with_capacity(args.len());
+            for a in args {
+                new_args.push(Arg {
                     name: a.name.clone(),
-                    value: substitute_locals(&a.value, subs),
+                    value: substitute_locals_rec(&a.value, subs, budget)?,
                     span: a.span,
-                })
-                .collect(),
-            block: block.clone(),
-        },
-        ExprKind::Tuple(es) => ExprKind::Tuple(es.iter().map(|e| substitute_locals(e, subs)).collect()),
-        ExprKind::StructUpdate { base, updates } => ExprKind::StructUpdate {
-            base: Box::new(substitute_locals(base, subs)),
-            updates: updates
-                .iter()
-                .map(|(k, v)| (k.clone(), substitute_locals(v, subs)))
-                .collect(),
-        },
-        ExprKind::MapLit(entries) => ExprKind::MapLit(
-            entries
-                .iter()
-                .map(|(k, v)| (substitute_locals(k, subs), substitute_locals(v, subs)))
-                .collect(),
-        ),
-        ExprKind::Yield(args) => {
-            ExprKind::Yield(args.iter().map(|a| substitute_locals(a, subs)).collect())
+                });
+            }
+            ExprKind::Call {
+                callee: new_callee,
+                type_args: type_args.clone(),
+                args: new_args,
+                block: block.clone(),
+            }
         }
-        ExprKind::Spread(inner) => ExprKind::Spread(Box::new(substitute_locals(inner, subs))),
+        ExprKind::Tuple(es) => {
+            let mut out = Vec::with_capacity(es.len());
+            for e in es {
+                out.push(substitute_locals_rec(e, subs, budget)?);
+            }
+            ExprKind::Tuple(out)
+        }
+        ExprKind::StructUpdate { base, updates } => {
+            let new_base = Box::new(substitute_locals_rec(base, subs, budget)?);
+            let mut new_upd = Vec::with_capacity(updates.len());
+            for (k, v) in updates {
+                new_upd.push((k.clone(), substitute_locals_rec(v, subs, budget)?));
+            }
+            ExprKind::StructUpdate {
+                base: new_base,
+                updates: new_upd,
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.push((
+                    substitute_locals_rec(k, subs, budget)?,
+                    substitute_locals_rec(v, subs, budget)?,
+                ));
+            }
+            ExprKind::MapLit(out)
+        }
+        ExprKind::Yield(args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(substitute_locals_rec(a, subs, budget)?);
+            }
+            ExprKind::Yield(out)
+        }
+        ExprKind::Spread(inner) => {
+            ExprKind::Spread(Box::new(substitute_locals_rec(inner, subs, budget)?))
+        }
         ExprKind::If {
             cond,
             then_branch,
             elsifs,
             else_branch,
         } => {
-            let sub_cond = |c: &IfCond| -> IfCond {
+            let sub_cond = |c: &IfCond, b: &mut usize| -> Option<IfCond> {
                 match c {
-                    IfCond::Expr(e) => IfCond::Expr(substitute_locals(e, subs)),
-                    IfCond::Binding { pattern, value } => IfCond::Binding {
+                    IfCond::Expr(e) => Some(IfCond::Expr(substitute_locals_rec(e, subs, b)?)),
+                    IfCond::Binding { pattern, value } => Some(IfCond::Binding {
                         pattern: pattern.clone(),
-                        value: substitute_locals(value, subs),
-                    },
+                        value: substitute_locals_rec(value, subs, b)?,
+                    }),
                 }
             };
-            let sub_stmts = |stmts: &[Stmt]| -> Vec<Stmt> {
-                stmts
-                    .iter()
-                    .map(|s| match &s.kind {
-                        StmtKind::Expr(e) => Stmt {
-                            attrs: s.attrs.clone(),
-                            kind: StmtKind::Expr(substitute_locals(e, subs)),
-                            span: s.span,
-                        },
-                        _ => s.clone(),
-                    })
-                    .collect()
+            let sub_stmts = |stmts: &[Stmt], b: &mut usize| -> Option<Vec<Stmt>> {
+                let mut out = Vec::with_capacity(stmts.len());
+                for s in stmts {
+                    let kind = match &s.kind {
+                        StmtKind::Expr(e) => {
+                            StmtKind::Expr(substitute_locals_rec(e, subs, b)?)
+                        }
+                        _ => s.kind.clone(),
+                    };
+                    out.push(Stmt {
+                        attrs: s.attrs.clone(),
+                        kind,
+                        span: s.span,
+                    });
+                }
+                Some(out)
+            };
+            let new_cond = Box::new(sub_cond(cond, budget)?);
+            let new_then = sub_stmts(then_branch, budget)?;
+            let mut new_elsifs = Vec::with_capacity(elsifs.len());
+            for (c, b) in elsifs {
+                new_elsifs.push((sub_cond(c, budget)?, sub_stmts(b, budget)?));
+            }
+            let new_else = match else_branch {
+                Some(b) => Some(sub_stmts(b, budget)?),
+                None => None,
             };
             ExprKind::If {
-                cond: Box::new(sub_cond(cond)),
-                then_branch: sub_stmts(then_branch),
-                elsifs: elsifs
-                    .iter()
-                    .map(|(c, b)| (sub_cond(c), sub_stmts(b)))
-                    .collect(),
-                else_branch: else_branch.as_ref().map(|b| sub_stmts(b)),
+                cond: new_cond,
+                then_branch: new_then,
+                elsifs: new_elsifs,
+                else_branch: new_else,
             }
         }
         ExprKind::Range {
@@ -5013,14 +5426,20 @@ fn substitute_locals(expr: &Expr, subs: &[(String, Expr)]) -> Expr {
             end,
             inclusive,
         } => ExprKind::Range {
-            start: start.as_ref().map(|e| Box::new(substitute_locals(e, subs))),
-            end: end.as_ref().map(|e| Box::new(substitute_locals(e, subs))),
+            start: match start {
+                Some(e) => Some(Box::new(substitute_locals_rec(e, subs, budget)?)),
+                None => None,
+            },
+            end: match end {
+                Some(e) => Some(Box::new(substitute_locals_rec(e, subs, budget)?)),
+                None => None,
+            },
             inclusive: *inclusive,
         },
         _ => expr.kind.clone(),
     };
-    Expr {
+    Some(Expr {
         kind,
         span: expr.span,
-    }
+    })
 }

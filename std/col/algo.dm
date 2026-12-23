@@ -57,6 +57,44 @@ def insertion_sort_range![T: Comparable](mut arr: Array[T], lo: Int64, hi: Int64
   end
 end
 
+def sift_down_range![T: Comparable](mut arr: Array[T], lo: Int64, start: Int64, count: Int64)
+  root = start
+  while root * 2 + 1 < count
+    child = root * 2 + 1
+    swap_idx = root
+    if arr[lo + swap_idx].compare(arr[lo + child]) < 0
+      swap_idx = child
+    end
+    if child + 1 < count && arr[lo + swap_idx].compare(arr[lo + child + 1]) < 0
+      swap_idx = child + 1
+    end
+    break if swap_idx == root
+    tmp = arr[lo + root]
+    arr[lo + root] = arr[lo + swap_idx]
+    arr[lo + swap_idx] = tmp
+    root = swap_idx
+  end
+end
+
+def heapsort_range![T: Comparable](mut arr: Array[T], lo: Int64, hi: Int64)
+  count = hi - lo + 1
+  return if count <= 1
+  start = (count - 2) / 2
+  while start >= 0
+    sift_down_range!(mut arr, lo, start, count)
+    break if start == 0
+    start -= 1
+  end
+  end_idx = count - 1
+  while end_idx > 0
+    tmp = arr[lo + end_idx]
+    arr[lo + end_idx] = arr[lo]
+    arr[lo] = tmp
+    sift_down_range!(mut arr, lo, 0, end_idx)
+    end_idx -= 1
+  end
+end
+
 pub def sort![T: Comparable](mut arr: Array[T])
   n = arr.size.to_int
   return if n <= 1
@@ -65,15 +103,32 @@ pub def sort![T: Comparable](mut arr: Array[T])
     return
   end
 
-  # Fixed stack of (lo, hi) pairs: always push larger partition first, so depth <= 64
+  # Introsort depth budget: 2 * floor(log2(n)) guarantees O(n log n) worst-case
+  max_depth = 0
+  tmp_n = n
+  while tmp_n > 1
+    tmp_n = tmp_n / 2
+    max_depth += 2
+  end
+
+  # Fixed stack of (lo, hi, depth) triples: always push larger partition first, so depth <= 64
   stack_lo: FixedArray[Int64, 64] = FixedArray.filled(0)
   stack_hi: FixedArray[Int64, 64] = FixedArray.filled(0)
+  stack_depth: FixedArray[Int64, 64] = FixedArray.filled(0)
   sp = 0
   lo = 0
   hi = n - 1
+  depth = max_depth
 
   while true
     while hi - lo > 16
+      if depth <= 0
+        heapsort_range!(mut arr, lo, hi)
+        hi = lo
+        break
+      end
+      depth -= 1
+
       mid = bsearch_midpoint(lo, hi)
       # Median-of-3: sort arr[lo], arr[mid], arr[hi]
       if arr[mid].compare(arr[lo]) < 0
@@ -113,17 +168,27 @@ pub def sort![T: Comparable](mut arr: Array[T])
       left_len = j - lo + 1
       right_len = hi - j
       if left_len > right_len
-        if j > lo && sp < 64
-          stack_lo[sp] = lo
-          stack_hi[sp] = j
-          sp += 1
+        if j > lo
+          if sp < 64
+            stack_lo[sp] = lo
+            stack_hi[sp] = j
+            stack_depth[sp] = depth
+            sp += 1
+          else
+            heapsort_range!(mut arr, lo, j)
+          end
         end
         lo = j + 1
       else
-        if j + 1 < hi && sp < 64
-          stack_lo[sp] = j + 1
-          stack_hi[sp] = hi
-          sp += 1
+        if j + 1 < hi
+          if sp < 64
+            stack_lo[sp] = j + 1
+            stack_hi[sp] = hi
+            stack_depth[sp] = depth
+            sp += 1
+          else
+            heapsort_range!(mut arr, j + 1, hi)
+          end
         end
         hi = j
       end
@@ -137,6 +202,7 @@ pub def sort![T: Comparable](mut arr: Array[T])
     sp -= 1
     lo = stack_lo[sp]
     hi = stack_hi[sp]
+    depth = stack_depth[sp]
   end
 end
 

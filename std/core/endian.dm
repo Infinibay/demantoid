@@ -480,7 +480,7 @@ impl ByteReader
     take_n = if n > rem then rem else n end
     start = @pos
     @pos += take_n
-    @data[start..start + take_n]
+    @data[start...start + take_n]
   end
 
   # Strict LEB128 unsigned 64-bit varint decoder: rejects >64-bit overflow and EOF truncation

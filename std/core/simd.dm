@@ -358,26 +358,21 @@ impl Vec16u8
   end
 
   pub def saturating_add(other: Vec16u8) -> Vec16u8
-    out = Vec16u8.new
-    i: Size = 0_u64
-    while i < 16_u64
-      s = @lanes[i].to_u64 + other.lanes[i].to_u64
-      out.lanes[i] = if s > 255_u64 then 255_u8 else s.to_u8 end
-      i += 1_u64
+    a = u8x16.from_array(@lanes)
+    b = u8x16.from_array(other.lanes)
+    res = saturating do
+      a + b
     end
-    out
+    Vec16u8.new(lanes: res.to_array)
   end
 
   pub def saturating_sub(other: Vec16u8) -> Vec16u8
-    out = Vec16u8.new
-    i: Size = 0_u64
-    while i < 16_u64
-      a = @lanes[i]
-      b = other.lanes[i]
-      out.lanes[i] = if a >= b then (a.to_u64 - b.to_u64).to_u8 else 0_u8 end
-      i += 1_u64
+    a = u8x16.from_array(@lanes)
+    b = u8x16.from_array(other.lanes)
+    res = saturating do
+      a - b
     end
-    out
+    Vec16u8.new(lanes: res.to_array)
   end
 
   pub def hsum -> UInt64
@@ -391,15 +386,24 @@ impl Vec16u8
   end
 
   pub def eq_mask(other: Vec16u8) -> UInt16
-    mask: UInt64 = 0_u64
-    i: Size = 0_u64
-    while i < 16_u64
-      if @lanes[i] == other.lanes[i]
-        mask = mask | (1_u64 << i)
-      end
-      i += 1_u64
+    a = u8x16.from_array(@lanes)
+    b = u8x16.from_array(other.lanes)
+    (a == b).bitmask.to_u16
+  end
+
+  # 16-byte dynamic lookup table shuffle (`PSHUFB` on x86_64 SSSE3/AVX2, `TBL` on ARM64 NEON).
+  pub def shuffle(indices: Vec16u8) -> Vec16u8
+    a = u8x16.from_array(@lanes)
+    idx = u8x16.from_array(indices.lanes)
+    res = dispatch cpu
+      when x86_64("ssse3")
+        a.shuffle(idx)
+      when aarch64("neon")
+        a.shuffle(idx)
+      else
+        a.shuffle(idx)
     end
-    mask.to_u16
+    Vec16u8.new(lanes: res.to_array)
   end
 
   pub def sad(other: Vec16u8) -> UInt64
@@ -413,4 +417,41 @@ impl Vec16u8
     end
     acc
   end
+end
+
+# ============================================================
+# Native SIMD Scanners & Quantized Dot Products (Zero-Heap)
+# ============================================================
+
+# Compares all 16 lanes of `v` against `needle` and returns a 16-bit bitmask
+# (`PCMPEQB` + `PMOVMSKB` on x86_64, `CMEQ` + NEON mask on ARM64).
+pub def eq_byte_mask16(v: u8x16, needle: UInt8) -> UInt64
+  (v == needle).bitmask
+end
+
+# 16-byte SIMD byte search (`memchr` style) using `PCMPEQB` + `PMOVMSKB` + `TZCNT`.
+pub def find_byte(data: Bytes, needle: UInt8) -> Int64
+  n = data.size
+  i: Size = 0_u64
+  p = data.as_ptr
+  while i + 16_u64 <= n
+    v = u8x16.load(p, i.to_i64)
+    mask = (v == needle).bitmask
+    if mask != 0_u64
+      return (i + mask.ctz).to_i64
+    end
+    i += 16_u64
+  end
+  while i < n
+    if data.byte_at(i) == needle
+      return i.to_i64
+    end
+    i += 1_u64
+  end
+  -1
+end
+
+# Quantized 16-lane signed int8 dot product -> Int32 (`SDOT` on ARM64 dotprod / `VPMADDUBSW` on x86_64).
+pub def dot_i8x16(a: i8x16, b: i8x16) -> Int32
+  a.dot_i8x16(b)
 end

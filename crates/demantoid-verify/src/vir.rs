@@ -118,6 +118,7 @@ pub enum VirExpr {
     Opaque(String),
 }
 
+#[allow(clippy::should_implement_trait)]
 impl VirExpr {
     pub fn int(v: i64) -> Self {
         VirExpr::Int(BigInt::from_i64(v))
@@ -819,6 +820,7 @@ struct StructInvTarget<'a> {
 struct FnEntry<'a> {
     decl: &'a FnDecl,
     full_name: String,
+    bare_name: Option<String>,
     owner_ty: Option<&'a TypeExpr>,
     impl_generics: &'a [GenericParam],
 }
@@ -839,6 +841,7 @@ pub struct VirLowerer<'a> {
     current_var_type_exprs: RefCell<HashMap<String, TypeExpr>>,
     current_const_env: RefCell<HashMap<String, VirExpr>>,
     in_bool_obligation_cps: Cell<bool>,
+    in_spec_fn: Cell<bool>,
     tmp_counter: Cell<usize>,
 }
 
@@ -866,6 +869,7 @@ impl<'a> VirLowerer<'a> {
             known_modules.insert(target.clone());
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn collect_decls(
             items: &[Item],
             mod_name: Option<&str>,
@@ -955,26 +959,46 @@ impl<'a> VirLowerer<'a> {
             current_var_type_exprs: RefCell::new(HashMap::new()),
             current_const_env: RefCell::new(HashMap::new()),
             in_bool_obligation_cps: Cell::new(false),
+            in_spec_fn: Cell::new(false),
             tmp_counter: Cell::new(0),
         }
     }
 
-    fn collect_fn_entries<'b>(items: &'b [Item], out: &mut Vec<FnEntry<'b>>) {
+    fn collect_fn_entries<'b>(
+        items: &'b [Item],
+        mod_prefix: Option<&str>,
+        out: &mut Vec<FnEntry<'b>>,
+    ) {
         for item in items {
             match &item.kind {
-                ItemKind::Module(m) => Self::collect_fn_entries(&m.items, out),
-                ItemKind::Fn(f) => out.push(FnEntry {
-                    decl: f,
-                    full_name: f.name.clone(),
-                    owner_ty: None,
-                    impl_generics: &[],
-                }),
+                ItemKind::Module(m) => {
+                    let nested = match mod_prefix {
+                        Some(p) => format!("{p}.{}", m.name),
+                        None => m.name.clone(),
+                    };
+                    Self::collect_fn_entries(&m.items, Some(&nested), out);
+                }
+                ItemKind::Fn(f) => {
+                    let full_name = match mod_prefix {
+                        Some(p) => format!("{p}::{}", f.name),
+                        None => f.name.clone(),
+                    };
+                    let bare_name = mod_prefix.map(|_| f.name.clone());
+                    out.push(FnEntry {
+                        decl: f,
+                        full_name,
+                        bare_name,
+                        owner_ty: None,
+                        impl_generics: &[],
+                    });
+                }
                 ItemKind::Impl(im) => {
                     let target = format_type_owner(&im.target_ty);
                     for m in &im.methods {
                         out.push(FnEntry {
                             decl: m,
                             full_name: format!("{target}.{}", m.name),
+                            bare_name: None,
                             owner_ty: Some(&im.target_ty),
                             impl_generics: &im.generics,
                         });
@@ -986,6 +1010,7 @@ impl<'a> VirLowerer<'a> {
                         out.push(FnEntry {
                             decl: m,
                             full_name: format!("{target}.{}", m.name),
+                            bare_name: None,
                             owner_ty: Some(&ex.target_ty),
                             impl_generics: &[],
                         });
@@ -999,10 +1024,10 @@ impl<'a> VirLowerer<'a> {
     pub fn lower_module(&mut self, module: &str) -> Result<VirModule, Vec<Diagnostic>> {
         let mut all_entries: Vec<FnEntry<'a>> = Vec::new();
         for p in &self.checked.imported_programs {
-            Self::collect_fn_entries(&p.items, &mut all_entries);
+            Self::collect_fn_entries(&p.items, p.module.as_deref(), &mut all_entries);
         }
         let local_start = all_entries.len();
-        Self::collect_fn_entries(&self.checked.program.items, &mut all_entries);
+        Self::collect_fn_entries(&self.checked.program.items, None, &mut all_entries);
 
         // Pass 0: compute the transitive fixed-point closure of methods that mutate `self`
         // (either directly via `@field = ...` / `!` methods, or transitively by calling
@@ -1036,12 +1061,19 @@ impl<'a> VirLowerer<'a> {
         }
 
         // Pass 1: build summaries for all verified/total/spec functions (and contracted/trusted fns for call-site requires)
+        let mut bare_seen: HashSet<String> = HashSet::new();
+        let mut bare_collided: HashSet<String> = HashSet::new();
+        for entry in &all_entries[local_start..] {
+            if entry.bare_name.is_none() {
+                bare_seen.insert(entry.full_name.clone());
+            }
+        }
         for entry in &all_entries {
             let f = entry.decl;
             let is_spec = f.modifiers.is_spec;
             let is_verifiable = (f.modifiers.is_verified || f.modifiers.is_total)
                 && f.modifiers.trusted_reason.is_none();
-            if is_verifiable && f.body.is_some() {
+            if (is_verifiable || is_spec) && f.body.is_some() {
                 self.verified_fns.insert(entry.full_name.clone());
             }
             let is_trusted_contracted = f.modifiers.trusted_reason.is_some()
@@ -1058,33 +1090,82 @@ impl<'a> VirLowerer<'a> {
                     is_verifiable || is_spec,
                     is_verifiable || is_spec || is_trusted_contracted,
                 );
-                self.fn_summaries.insert(entry.full_name.clone(), summary);
+                self.fn_summaries
+                    .insert(entry.full_name.clone(), summary.clone());
                 self.fn_param_info
-                    .insert(entry.full_name.clone(), param_info);
+                    .insert(entry.full_name.clone(), param_info.clone());
                 if !decreases.is_empty() {
-                    self.fn_decreases.insert(entry.full_name.clone(), decreases);
+                    self.fn_decreases
+                        .insert(entry.full_name.clone(), decreases.clone());
+                }
+                // Register unambiguous bare alias for imported/nested free functions so unqualified
+                // calls still resolve, while removing bare aliases on cross-module collisions!
+                if let Some(bare) = &entry.bare_name {
+                    if bare_seen.contains(bare) {
+                        bare_collided.insert(bare.clone());
+                        if !all_entries[local_start..]
+                            .iter()
+                            .any(|e| e.bare_name.is_none() && e.full_name == *bare)
+                        {
+                            self.fn_summaries.remove(bare);
+                            self.fn_param_info.remove(bare);
+                            self.fn_decreases.remove(bare);
+                        }
+                    } else if !bare_collided.contains(bare) {
+                        bare_seen.insert(bare.clone());
+                        self.fn_summaries.insert(bare.clone(), summary);
+                        self.fn_param_info.insert(bare.clone(), param_info);
+                        if !decreases.is_empty() {
+                            self.fn_decreases.insert(bare.clone(), decreases);
+                        }
+                    }
                 }
             }
         }
 
-        // Pass 2: collect all proof obligations for local verified/total functions with bodies
+        // Pass 2: collect all proof obligations for local verified/total/spec functions with bodies
         let mut obligations = Vec::new();
         let mut call_graph: HashMap<String, Vec<(String, Span)>> = HashMap::new();
+        let mut checked_in_graph: HashSet<String> = HashSet::new();
         let mut diagnostics = Vec::new();
 
         for entry in &all_entries[local_start..] {
             let f = entry.decl;
-            if (f.modifiers.is_verified || f.modifiers.is_total)
-                && f.modifiers.trusted_reason.is_none()
-                && f.body.is_some()
-            {
-                let callees = self.collect_fn_obligations(entry, &mut obligations)?;
+            let is_checked_fn =
+                (f.modifiers.is_verified || f.modifiers.is_total || f.modifiers.is_spec)
+                    && f.modifiers.trusted_reason.is_none();
+            if is_checked_fn && f.body.is_some() {
+                let prev_spec = self.in_spec_fn.replace(f.modifiers.is_spec);
+                let callees_res = self.collect_fn_obligations(entry, &mut obligations);
+                self.in_spec_fn.set(prev_spec);
+                let mut callees = callees_res?;
+                // Also record calls to unverified local helpers so mutual recursion
+                // `verified f -> unverified g -> verified f` is caught even with `ensures true`!
+                if let Some(body) = &f.body {
+                    let mut all_body_callees = Vec::new();
+                    self.collect_all_callees_in_body(body, entry.owner_ty, &mut all_body_callees);
+                    for (c, sp) in all_body_callees {
+                        if !callees.iter().any(|(existing, _)| existing == &c) {
+                            callees.push((c, sp));
+                        }
+                    }
+                }
+                checked_in_graph.insert(entry.full_name.clone());
                 call_graph.insert(entry.full_name.clone(), callees);
+            } else if let Some(body) = &f.body {
+                // Record call edges through unverified local helpers so mutual recursion
+                // `verified f -> unverified g -> verified f` is caught!
+                let mut helper_callees = Vec::new();
+                self.collect_all_callees_in_body(body, entry.owner_ty, &mut helper_callees);
+                call_graph.insert(entry.full_name.clone(), helper_callees);
             }
         }
 
-        // Check for unguarded recursion / mutual recursion cycles among verified functions
+        // Check for unguarded recursion / mutual recursion cycles among verified/total/spec functions
         for (fn_name, callees) in &call_graph {
+            if !checked_in_graph.contains(fn_name) {
+                continue;
+            }
             let has_decreases = self
                 .fn_decreases
                 .get(fn_name)
@@ -1095,7 +1176,7 @@ impl<'a> VirLowerer<'a> {
                     if !has_decreases {
                         diagnostics.push(Diagnostic::new(
                             format!(
-                                "recursive verified/total function `{fn_name}` requires a `decreases` termination measure"
+                                "recursive verified/total/spec function `{fn_name}` requires a `decreases` termination measure"
                             ),
                             *span,
                         ));
@@ -1103,7 +1184,7 @@ impl<'a> VirLowerer<'a> {
                 } else if can_reach(&call_graph, callee, fn_name, &mut HashSet::new()) {
                     diagnostics.push(Diagnostic::new(
                         format!(
-                            "mutually recursive verified/total cycle between `{fn_name}` and `{callee}` lacks a termination proof"
+                            "mutually recursive verified/total/spec cycle between `{fn_name}` and `{callee}` lacks a termination proof"
                         ),
                         *span,
                     ));
@@ -1152,10 +1233,10 @@ impl<'a> VirLowerer<'a> {
 
     fn resolve_type_expr_to_ty(&self, ty: &TypeExpr) -> Option<Ty> {
         match &ty.kind {
-            TypeKind::Mut(inner) => return self.resolve_type_expr_to_ty(inner),
+            TypeKind::Mut(inner) => self.resolve_type_expr_to_ty(inner),
             TypeKind::Optional(inner) => {
                 let inner_ty = self.resolve_type_expr_to_ty(inner).unwrap_or(Ty::Unknown);
-                return Some(Ty::Option(Box::new(inner_ty)));
+                Some(Ty::Option(Box::new(inner_ty)))
             }
             TypeKind::Named { path, args } => {
                 let name = path.last().cloned().unwrap_or_default();
@@ -1163,18 +1244,23 @@ impl<'a> VirLowerer<'a> {
                     return None;
                 }
                 match name.as_str() {
-                    "Int" | "Int64" | "ISize" => return Some(Ty::Int64),
-                    "Int32" => return Some(Ty::Int32),
-                    "Int16" => return Some(Ty::Int16),
-                    "Int8" => return Some(Ty::Int8),
-                    "UInt" | "UInt64" | "Size" | "USize" => return Some(Ty::UInt64),
-                    "UInt32" => return Some(Ty::UInt32),
-                    "UInt16" => return Some(Ty::UInt16),
-                    "UInt8" => return Some(Ty::UInt8),
-                    "Bool" => return Some(Ty::Bool),
-                    "Unit" => return Some(Ty::Unit),
-                    "Float64" => return Some(Ty::Float64),
-                    "Float32" => return Some(Ty::Float32),
+                    "Int128" | "I128" => Some(Ty::Int128),
+                    "Int" | "Int64" | "ISize" => Some(Ty::Int64),
+                    "Int32" => Some(Ty::Int32),
+                    "Int16" => Some(Ty::Int16),
+                    "Int8" => Some(Ty::Int8),
+                    "UInt128" | "U128" => Some(Ty::UInt128),
+                    "UInt" | "UInt64" | "Size" | "USize" => Some(Ty::UInt64),
+                    "UInt32" => Some(Ty::UInt32),
+                    "UInt16" => Some(Ty::UInt16),
+                    "UInt8" => Some(Ty::UInt8),
+                    "Bool" => Some(Ty::Bool),
+                    "Unit" => Some(Ty::Unit),
+                    "Float64" => Some(Ty::Float64),
+                    "Float32" => Some(Ty::Float32),
+                    "Bytes" => Some(Ty::Bytes),
+                    "Str" => Some(Ty::Str),
+                    "String" => Some(Ty::String),
                     "Array" => {
                         let elem = args
                             .first()
@@ -1183,7 +1269,7 @@ impl<'a> VirLowerer<'a> {
                                 _ => None,
                             })
                             .unwrap_or(Ty::Unknown);
-                        return Some(Ty::Array(Box::new(elem)));
+                        Some(Ty::Array(Box::new(elem)))
                     }
                     "FixedArray" => {
                         let elem = args
@@ -1193,7 +1279,7 @@ impl<'a> VirLowerer<'a> {
                                 _ => None,
                             })
                             .unwrap_or(Ty::Unknown);
-                        return Some(Ty::FixedArray(Box::new(elem), None));
+                        Some(Ty::FixedArray(Box::new(elem), None))
                     }
                     "Option" => {
                         let elem = args
@@ -1203,7 +1289,7 @@ impl<'a> VirLowerer<'a> {
                                 _ => None,
                             })
                             .unwrap_or(Ty::Unknown);
-                        return Some(Ty::Option(Box::new(elem)));
+                        Some(Ty::Option(Box::new(elem)))
                     }
                     "Result" => {
                         let ok = args
@@ -1220,16 +1306,16 @@ impl<'a> VirLowerer<'a> {
                                 _ => None,
                             })
                             .unwrap_or(Ty::Unknown);
-                        return Some(Ty::Result(Box::new(ok), Box::new(err)));
+                        Some(Ty::Result(Box::new(ok), Box::new(err)))
                     }
                     _ if self.structs.contains_key(&name) => {
-                        return Some(Ty::Struct {
+                        Some(Ty::Struct {
                             name,
                             is_view: false,
-                        });
+                        })
                     }
                     _ if self.enums.contains_key(&name) => {
-                        return Some(Ty::Enum(name));
+                        Some(Ty::Enum(name))
                     }
                     _ => {
                         if let Some(aliased) = self.checked.type_aliases.get(&name) {
@@ -1242,7 +1328,7 @@ impl<'a> VirLowerer<'a> {
                         {
                             return Some(Ty::TypeParam(name));
                         }
-                        return None;
+                        None
                     }
                 }
             }
@@ -1271,24 +1357,30 @@ impl<'a> VirLowerer<'a> {
         }
     }
 
-    fn int_bounds_for_ty(ty: &Ty, var_expr: &VirExpr) -> Option<VirExpr> {
-        let (lo, hi) = match ty {
-            Ty::UInt64 => (BigInt::zero(), u64_max()),
-            Ty::Int64 => (i64_min(), i64_max()),
-            Ty::UInt32 => (BigInt::zero(), BigInt::from_u64(u32::MAX as u64)),
-            Ty::Int32 => (
+    fn int_range_for_ty(ty: &Ty) -> Option<(BigInt, BigInt)> {
+        match ty.base_ty() {
+            Ty::UInt128 => Some((BigInt::zero(), BigInt::from_u128(u128::MAX))),
+            Ty::Int128 => Some((BigInt::from_i128(i128::MIN), BigInt::from_i128(i128::MAX))),
+            Ty::UInt64 => Some((BigInt::zero(), u64_max())),
+            Ty::Int64 => Some((i64_min(), i64_max())),
+            Ty::UInt32 => Some((BigInt::zero(), BigInt::from_u64(u32::MAX as u64))),
+            Ty::Int32 => Some((
                 BigInt::from_i64(i32::MIN as i64),
                 BigInt::from_i64(i32::MAX as i64),
-            ),
-            Ty::UInt16 => (BigInt::zero(), BigInt::from_i64(u16::MAX as i64)),
-            Ty::Int16 => (
+            )),
+            Ty::UInt16 => Some((BigInt::zero(), BigInt::from_i64(u16::MAX as i64))),
+            Ty::Int16 => Some((
                 BigInt::from_i64(i16::MIN as i64),
                 BigInt::from_i64(i16::MAX as i64),
-            ),
-            Ty::UInt8 => (BigInt::zero(), BigInt::from_i64(255)),
-            Ty::Int8 => (BigInt::from_i64(-128), BigInt::from_i64(127)),
-            _ => return None,
-        };
+            )),
+            Ty::UInt8 => Some((BigInt::zero(), BigInt::from_i64(255))),
+            Ty::Int8 => Some((BigInt::from_i64(-128), BigInt::from_i64(127))),
+            _ => None,
+        }
+    }
+
+    fn int_bounds_for_ty(ty: &Ty, var_expr: &VirExpr) -> Option<VirExpr> {
+        let (lo, hi) = Self::int_range_for_ty(ty)?;
         Some(VirExpr::and(
             VirExpr::le(VirExpr::Int(lo), var_expr.clone()),
             VirExpr::le(var_expr.clone(), VirExpr::Int(hi)),
@@ -1301,7 +1393,8 @@ impl<'a> VirLowerer<'a> {
             Ty::Int16 => Some(BigInt::from_i64(i16::MIN as i64)),
             Ty::Int32 => Some(BigInt::from_i64(i32::MIN as i64)),
             Ty::Int64 => Some(i64_min()),
-            Ty::UInt8 | Ty::UInt16 | Ty::UInt32 | Ty::UInt64 => None,
+            Ty::Int128 => Some(BigInt::from_i128(i128::MIN)),
+            Ty::UInt8 | Ty::UInt16 | Ty::UInt32 | Ty::UInt64 | Ty::UInt128 => None,
             _ => Some(i64_min()),
         }
     }
@@ -1309,7 +1402,7 @@ impl<'a> VirLowerer<'a> {
     fn is_unsigned_ty(ty: &Ty) -> bool {
         matches!(
             ty.base_ty(),
-            Ty::UInt8 | Ty::UInt16 | Ty::UInt32 | Ty::UInt64
+            Ty::UInt8 | Ty::UInt16 | Ty::UInt32 | Ty::UInt64 | Ty::UInt128
         )
     }
 
@@ -1725,7 +1818,7 @@ impl<'a> VirLowerer<'a> {
                 ));
                 return;
             }
-            "Array" => {
+            "Array" | "Bytes" | "Str" | "String" => {
                 let sz = VirExpr::Field {
                     base: Box::new(var_expr.clone()),
                     field: "size".to_string(),
@@ -1907,6 +2000,10 @@ impl<'a> VirLowerer<'a> {
                     Some(Ty::Int16)
                 } else if s.ends_with("_i32") {
                     Some(Ty::Int32)
+                } else if s.ends_with("_i128") {
+                    Some(Ty::Int128)
+                } else if s.ends_with("_u128") {
+                    Some(Ty::UInt128)
                 } else if s.ends_with("_i64") || s.ends_with("_isize") {
                     Some(Ty::Int64)
                 } else if s.ends_with("_u8") {
@@ -1953,13 +2050,15 @@ impl<'a> VirLowerer<'a> {
                     return self.resolve_type_expr_to_ty(cty);
                 }
                 match field.as_str() {
+                    "to_u128" => return Some(Ty::UInt128),
+                    "to_i128" => return Some(Ty::Int128),
                     "to_u64" | "to_u64_exact" | "to_usize" | "to_size" | "size" | "len" => {
                         return Some(Ty::UInt64);
                     }
                     "to_u32" => return Some(Ty::UInt32),
                     "to_u16" => return Some(Ty::UInt16),
                     "to_u8" => return Some(Ty::UInt8),
-                    "to_i64" | "to_int" => return Some(Ty::Int64),
+                    "to_i64" | "to_i64_exact" | "to_int" => return Some(Ty::Int64),
                     "to_i32" => return Some(Ty::Int32),
                     "to_i16" => return Some(Ty::Int16),
                     "to_i8" => return Some(Ty::Int8),
@@ -1972,6 +2071,15 @@ impl<'a> VirLowerer<'a> {
                             if let Some(fd) = st.fields.iter().find(|f| f.name == *field) {
                                 return self.resolve_type_expr_to_ty(&fd.ty);
                             }
+                        }
+                    }
+                    if let Some(owner) = ty_owner_name(&bty) {
+                        if let Some(sig) = self
+                            .checked
+                            .methods
+                            .get(&(owner, field.clone()))
+                        {
+                            return Some(sig.ret.clone());
                         }
                     }
                 }
@@ -2011,13 +2119,44 @@ impl<'a> VirLowerer<'a> {
                 if let Some(bty) = self.infer_expr_ty(base, var_types) {
                     match bty.base_ty() {
                         Ty::Array(elem) | Ty::FixedArray(elem, _) => return Some((**elem).clone()),
+                        Ty::Bytes | Ty::Str | Ty::String => return Some(Ty::UInt8),
                         _ => {}
                     }
                 }
                 None
             }
-            ExprKind::Path { base, .. } => {
+            ExprKind::Path { base, member } => {
                 if let ExprKind::Ident(en) = &base.kind {
+                    if !self.enums.contains_key(en) {
+                        if matches!(member.as_str(), "MIN" | "MAX") {
+                            match en.as_str() {
+                                "Int128" | "I128" => return Some(Ty::Int128),
+                                "UInt128" | "U128" => return Some(Ty::UInt128),
+                                "Int64" | "I64" | "Int" | "ISize" => return Some(Ty::Int64),
+                                "UInt64" | "U64" | "UInt" | "Size" | "USize" => {
+                                    return Some(Ty::UInt64)
+                                }
+                                "Int32" | "I32" => return Some(Ty::Int32),
+                                "UInt32" | "U32" => return Some(Ty::UInt32),
+                                "Int16" | "I16" => return Some(Ty::Int16),
+                                "UInt16" | "U16" => return Some(Ty::UInt16),
+                                "Int8" | "I8" => return Some(Ty::Int8),
+                                "UInt8" | "U8" | "Byte" => return Some(Ty::UInt8),
+                                "Float64" | "F64" | "Float" => return Some(Ty::Float64),
+                                "Float32" | "F32" => return Some(Ty::Float32),
+                                _ => {}
+                            }
+                        } else if matches!(
+                            member.as_str(),
+                            "INFINITY" | "NEG_INFINITY" | "NAN" | "EPSILON"
+                        ) {
+                            match en.as_str() {
+                                "Float64" | "F64" | "Float" => return Some(Ty::Float64),
+                                "Float32" | "F32" => return Some(Ty::Float32),
+                                _ => {}
+                            }
+                        }
+                    }
                     if self.enums.contains_key(en) {
                         return Some(Ty::Enum(en.clone()));
                     }
@@ -2054,6 +2193,18 @@ impl<'a> VirLowerer<'a> {
                             }
                         }
                     }
+                    if let Some(owner) = self
+                        .infer_expr_ty(base, var_types)
+                        .and_then(|t| ty_owner_name(&t))
+                    {
+                        if let Some(sig) = self
+                            .checked
+                            .methods
+                            .get(&(owner, field.clone()))
+                        {
+                            return Some(sig.ret.clone());
+                        }
+                    }
                 }
                 if let Some((cname, _)) =
                     self.resolve_verified_callee(callee, None, &HashMap::new(), var_types)
@@ -2077,6 +2228,21 @@ impl<'a> VirLowerer<'a> {
                     }
                 }
                 None
+            }
+            ExprKind::StructUpdate { base, .. } => self.infer_expr_ty(base, var_types),
+            ExprKind::OrControl { expr, fallback } => {
+                if let Some(t) = self.infer_expr_ty(expr, var_types) {
+                    match t.base_ty() {
+                        Ty::Option(inner) => return Some((**inner).clone()),
+                        Ty::Result(ok, _) => return Some((**ok).clone()),
+                        _ => {}
+                    }
+                }
+                match fallback {
+                    OrFallback::Expr(e) => self.infer_expr_ty(e, var_types),
+                    OrFallback::Block(stmts) => self.infer_block_ty(stmts, var_types),
+                    _ => None,
+                }
             }
             ExprKind::If {
                 then_branch,
@@ -2102,6 +2268,7 @@ impl<'a> VirLowerer<'a> {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn build_fn_summary(
         &self,
         entry: &FnEntry<'a>,
@@ -2122,8 +2289,10 @@ impl<'a> VirLowerer<'a> {
         let mut fn_const_env = HashMap::new();
         let mut fn_var_type_exprs = HashMap::new();
 
+        let mut const_generic_names: HashSet<String> = HashSet::new();
         for g in entry.impl_generics.iter().chain(f.generics.iter()) {
             if let GenericParam::Const { name, ty, .. } = g {
+                const_generic_names.insert(name.clone());
                 init_env.insert(name.clone(), VirExpr::Var(name.clone()));
                 fn_const_env.insert(name.clone(), VirExpr::Var(name.clone()));
                 let g_ty = self.resolve_type_expr_to_ty(ty).unwrap_or(Ty::UInt64);
@@ -2274,6 +2443,25 @@ impl<'a> VirLowerer<'a> {
 
         *self.current_var_type_exprs.borrow_mut() = prev_vte;
         *self.current_const_env.borrow_mut() = prev_cenv;
+
+        // C10: Never expose unbound const-generic parameters (e.g. `N` in `Ring[N]`) in
+        // `VirFnSummary.ensures` or `pure_body`, where callers of distinct instantiations
+        // (`Ring[4]` vs `Ring[8]`) would conflate `N == N` or suffer capture by a local `N`.
+        let requires: Vec<VirExpr> = if const_generic_names.is_empty() {
+            requires
+        } else {
+            let mut cg_subst = HashMap::new();
+            for cg in &const_generic_names {
+                cg_subst.insert(cg.clone(), VirExpr::Opaque(self.fresh_tmp(&format!("cg_{cg}"))));
+            }
+            requires.into_iter().map(|r| r.substitute(&cg_subst)).collect()
+        };
+        if !const_generic_names.is_empty() {
+            ensures.retain(|e| !vir_expr_mentions_any(e, &const_generic_names));
+        }
+        let pure_body = pure_body.filter(|pb| {
+            const_generic_names.is_empty() || !vir_expr_mentions_any(pb, &const_generic_names)
+        });
 
         let summary = VirFnSummary {
             name: entry.full_name.clone(),
@@ -3084,6 +3272,7 @@ impl<'a> VirLowerer<'a> {
                         }
                         let cond_exit = self.lower_expr_internal(cond, None, &e_env, var_types);
                         hyps.push(VirExpr::not(cond_exit));
+                        self.havoc_mut_calls_in_expr(cond, &mut e_env);
                         (e_env, hyps)
                     } else {
                         let mut all_mod = HashSet::new();
@@ -3736,6 +3925,13 @@ impl<'a> VirLowerer<'a> {
         modified: &HashSet<String>,
     ) -> HashMap<String, VirExpr> {
         let (c_v, then_init_env) = self.lower_if_cond_env(cond, env, var_types);
+        let mut else_init_env = env.clone();
+        match cond {
+            IfCond::Expr(e) => self.havoc_mut_calls_in_expr(e, &mut else_init_env),
+            IfCond::Binding { value, .. } => {
+                self.havoc_mut_calls_in_expr(value, &mut else_init_env);
+            }
+        }
         let then_env = self.eval_nonreturning_block_env(then_branch, &then_init_env, var_types);
         let else_env = if let Some(((next_cond, next_then), rest)) = elsifs.split_first() {
             self.merge_if_envs(
@@ -3743,14 +3939,14 @@ impl<'a> VirLowerer<'a> {
                 next_then,
                 rest,
                 else_branch,
-                env,
+                &else_init_env,
                 var_types,
                 modified,
             )
         } else if let Some(eb) = else_branch {
-            self.eval_nonreturning_block_env(eb, env, var_types)
+            self.eval_nonreturning_block_env(eb, &else_init_env, var_types)
         } else {
-            env.clone()
+            else_init_env
         };
 
         let mut out = env.clone();
@@ -3876,6 +4072,20 @@ impl<'a> VirLowerer<'a> {
                     );
                     for v in modified {
                         cur_env.insert(v.clone(), VirExpr::Opaque(self.fresh_tmp(&format!("mut_{v}"))));
+                    }
+                }
+                StmtKind::Defer(body) => {
+                    let mut modified = HashSet::new();
+                    collect_modified_vars_in_stmts_with_muts(
+                        body,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
+                    for v in modified {
+                        cur_env.insert(
+                            v.clone(),
+                            VirExpr::Opaque(self.fresh_tmp(&format!("defer_{v}"))),
+                        );
                     }
                 }
                 _ => {}
@@ -4166,16 +4376,42 @@ impl<'a> VirLowerer<'a> {
                 kind: ExprKind::FieldAccess { .. } | ExprKind::Index { .. },
                 ..
             }) => {
-                let mut next_env = env.clone();
                 if let Some((root_name, steps)) = extract_lvalue_path(lhs) {
-                    let cur_root = next_env
-                        .get(&root_name)
-                        .cloned()
-                        .unwrap_or_else(|| VirExpr::Var(root_name.clone()));
-                    let updated =
-                        self.update_nested_lvalue(&cur_root, &steps, op, rhs, env, var_types);
-                    next_env.insert(root_name, updated);
-                } else if let Some(root_name) = extract_root_ident(lhs) {
+                    return self.lower_lvalue_indices_then(
+                        &steps,
+                        Vec::new(),
+                        env,
+                        var_types,
+                        default_val,
+                        on_return,
+                        loop_kont,
+                        &|resolved_steps, after_env| {
+                            let mut next_env = after_env.clone();
+                            let cur_root = next_env
+                                .get(&root_name)
+                                .cloned()
+                                .unwrap_or_else(|| VirExpr::Var(root_name.clone()));
+                            let updated = self.update_nested_lvalue_resolved(
+                                &cur_root,
+                                resolved_steps,
+                                op,
+                                rhs.clone(),
+                            );
+                            next_env.insert(root_name.clone(), updated);
+                            self.lower_stmts_cps(
+                                rest,
+                                &next_env,
+                                var_types,
+                                default_val,
+                                on_return,
+                                on_fallthrough,
+                                loop_kont,
+                            )
+                        },
+                    );
+                }
+                let mut next_env = env.clone();
+                if let Some(root_name) = extract_root_ident(lhs) {
                     next_env.insert(
                         root_name.clone(),
                         VirExpr::Opaque(self.fresh_tmp(&format!("lval_mut_{root_name}"))),
@@ -4286,7 +4522,7 @@ impl<'a> VirLowerer<'a> {
                             .map(|el| self.lower_expr_internal(el, None, env, var_types))
                             .collect();
                         let mut dummy_types = var_types.clone();
-                        for (t, v) in targets.iter().zip(vals.into_iter()) {
+                        for (t, v) in targets.iter().zip(vals) {
                             self.apply_assign_to_env(
                                 &AssignTarget::Expr(t.clone()),
                                 AssignOp::Assign,
@@ -4445,7 +4681,7 @@ impl<'a> VirLowerer<'a> {
                             .iter()
                             .map(|el| self.lower_expr_internal(el, None, env, var_types))
                             .collect();
-                        for (n, v) in names.iter().zip(vals.into_iter()) {
+                        for (n, v) in names.iter().zip(vals) {
                             env.insert(n.clone(), v);
                         }
                         return;
@@ -4465,7 +4701,7 @@ impl<'a> VirLowerer<'a> {
                             .iter()
                             .map(|el| self.lower_expr_internal(el, None, env, var_types))
                             .collect();
-                        for (t, v) in targets.iter().zip(vals.into_iter()) {
+                        for (t, v) in targets.iter().zip(vals) {
                             self.apply_assign_to_env(
                                 &AssignTarget::Expr(t.clone()),
                                 AssignOp::Assign,
@@ -4548,6 +4784,327 @@ impl<'a> VirLowerer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn lower_lvalue_indices_then(
+        &self,
+        steps: &[LValueStep<'_>],
+        mut acc: Vec<ResolvedLValueStep>,
+        env: &HashMap<String, VirExpr>,
+        var_types: &HashMap<String, Ty>,
+        default_val: &VirExpr,
+        on_return: &CpsCont<'_>,
+        loop_kont: Option<&LoopKont<'_>>,
+        cont: &dyn Fn(&[ResolvedLValueStep], &HashMap<String, VirExpr>) -> VirExpr,
+    ) -> VirExpr {
+        let Some((first, rest)) = steps.split_first() else {
+            return cont(&acc, env);
+        };
+        match first {
+            LValueStep::Field(f) => {
+                acc.push(ResolvedLValueStep::Field(f.clone()));
+                self.lower_lvalue_indices_then(
+                    rest,
+                    acc,
+                    env,
+                    var_types,
+                    default_val,
+                    on_return,
+                    loop_kont,
+                    cont,
+                )
+            }
+            LValueStep::Index(idx_ast) => {
+                if expr_can_return(idx_ast)
+                    || (loop_kont.is_some() && expr_can_loop_ctrl(idx_ast))
+                {
+                    self.lower_value_then(
+                        idx_ast,
+                        env,
+                        var_types,
+                        default_val,
+                        on_return,
+                        loop_kont,
+                        &|idx_v, _, after_env, _| {
+                            let mut next_acc = acc.clone();
+                            next_acc.push(ResolvedLValueStep::Index(idx_v));
+                            self.lower_lvalue_indices_then(
+                                rest,
+                                next_acc,
+                                after_env,
+                                var_types,
+                                default_val,
+                                on_return,
+                                loop_kont,
+                                cont,
+                            )
+                        },
+                    )
+                } else {
+                    let idx_v = self.lower_expr_internal(idx_ast, None, env, var_types);
+                    let mut after_env = env.clone();
+                    self.havoc_mut_calls_in_expr(idx_ast, &mut after_env);
+                    acc.push(ResolvedLValueStep::Index(idx_v));
+                    self.lower_lvalue_indices_then(
+                        rest,
+                        acc,
+                        &after_env,
+                        var_types,
+                        default_val,
+                        on_return,
+                        loop_kont,
+                        cont,
+                    )
+                }
+            }
+        }
+    }
+
+    fn update_nested_lvalue_resolved(
+        &self,
+        cur: &VirExpr,
+        steps: &[ResolvedLValueStep],
+        op: AssignOp,
+        rhs: VirExpr,
+    ) -> VirExpr {
+        debug_assert!(!steps.is_empty());
+        match &steps[0] {
+            ResolvedLValueStep::Field(field) => {
+                let cur_field = VirExpr::Field {
+                    base: Box::new(cur.clone()),
+                    field: field.clone(),
+                };
+                let new_field = if steps.len() == 1 {
+                    self.apply_assign_op(op, cur_field, rhs)
+                } else {
+                    self.update_nested_lvalue_resolved(&cur_field, &steps[1..], op, rhs)
+                };
+                VirExpr::StructUpdate {
+                    base: Box::new(cur.clone()),
+                    updates: vec![(field.clone(), new_field)],
+                }
+            }
+            ResolvedLValueStep::Index(idx_vir) => {
+                let cur_elem = VirExpr::select(cur.clone(), idx_vir.clone());
+                let new_elem = if steps.len() == 1 {
+                    self.apply_assign_op(op, cur_elem, rhs)
+                } else {
+                    self.update_nested_lvalue_resolved(&cur_elem, &steps[1..], op, rhs)
+                };
+                VirExpr::store(cur.clone(), idx_vir.clone(), new_elem)
+            }
+        }
+    }
+
+    fn collect_all_callees_in_body(
+        &self,
+        body: &FnBody,
+        owner_ty: Option<&TypeExpr>,
+        out: &mut Vec<(String, Span)>,
+    ) {
+        let mut var_types = HashMap::new();
+        if let Some(ot) = owner_ty {
+            if let Some(ty) = self.resolve_type_expr_to_ty(ot) {
+                var_types.insert("self".to_string(), ty);
+            }
+        }
+        match body {
+            FnBody::Expr(e) => self.collect_all_callees_in_expr(e, &var_types, out),
+            FnBody::Block(stmts) => self.collect_all_callees_in_stmts(stmts, &var_types, out),
+        }
+    }
+
+    fn collect_all_callees_in_stmts(
+        &self,
+        stmts: &[Stmt],
+        var_types: &HashMap<String, Ty>,
+        out: &mut Vec<(String, Span)>,
+    ) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Expr(e) | StmtKind::TypedLet { value: e, .. } => {
+                    self.collect_all_callees_in_expr(e, var_types, out);
+                }
+                StmtKind::Assign { target, value, .. } => {
+                    if let AssignTarget::Expr(lhs) = target {
+                        self.collect_all_callees_in_expr(lhs, var_types, out);
+                    } else if let AssignTarget::Multi(targets) = target {
+                        for t in targets {
+                            self.collect_all_callees_in_expr(t, var_types, out);
+                        }
+                    }
+                    self.collect_all_callees_in_expr(value, var_types, out);
+                }
+                StmtKind::Return { value, guard } => {
+                    if let Some(e) = value {
+                        self.collect_all_callees_in_expr(e, var_types, out);
+                    }
+                    if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                        self.collect_all_callees_in_expr(c, var_types, out);
+                    }
+                }
+                StmtKind::Break { guard } | StmtKind::Next { guard } => {
+                    if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                        self.collect_all_callees_in_expr(c, var_types, out);
+                    }
+                }
+                StmtKind::While { cond, body, .. } => {
+                    self.collect_all_callees_in_expr(cond, var_types, out);
+                    self.collect_all_callees_in_stmts(body, var_types, out);
+                }
+                StmtKind::For { iter, body, .. } => {
+                    self.collect_all_callees_in_expr(iter, var_types, out);
+                    self.collect_all_callees_in_stmts(body, var_types, out);
+                }
+                StmtKind::Defer(body) | StmtKind::Proof(body) => {
+                    self.collect_all_callees_in_stmts(body, var_types, out);
+                }
+            }
+        }
+    }
+
+    fn collect_all_callees_in_expr(
+        &self,
+        expr: &Expr,
+        var_types: &HashMap<String, Ty>,
+        out: &mut Vec<(String, Span)>,
+    ) {
+        match &expr.kind {
+            ExprKind::Call {
+                callee,
+                args,
+                block,
+                ..
+            } => {
+                if let Some((cname, _)) =
+                    self.resolve_verified_callee(callee, None, &HashMap::new(), var_types)
+                {
+                    out.push((cname, expr.span));
+                } else if let ExprKind::Ident(n) = &callee.kind {
+                    out.push((n.clone(), expr.span));
+                } else if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if let Some(dotted) = Self::extract_dotted_mod_path(base) {
+                        let target_mod = self
+                            .checked
+                            .import_aliases
+                            .get(&dotted)
+                            .cloned()
+                            .unwrap_or(dotted);
+                        out.push((format!("{target_mod}::{field}"), expr.span));
+                    }
+                    self.collect_all_callees_in_expr(base, var_types, out);
+                } else if let ExprKind::Path { base, member } = &callee.kind {
+                    if let Some(dotted) = Self::extract_dotted_mod_path(base) {
+                        let target_mod = self
+                            .checked
+                            .import_aliases
+                            .get(&dotted)
+                            .cloned()
+                            .unwrap_or(dotted);
+                        out.push((format!("{target_mod}::{member}"), expr.span));
+                    }
+                }
+                for a in args {
+                    self.collect_all_callees_in_expr(&a.value, var_types, out);
+                }
+                if let Some(b) = block {
+                    self.collect_all_callees_in_stmts(&b.body, var_types, out);
+                }
+            }
+            ExprKind::FieldAccess { base, field, .. } => {
+                if let Some((cname, _)) =
+                    self.resolve_verified_callee(expr, None, &HashMap::new(), var_types)
+                {
+                    out.push((cname, expr.span));
+                } else if let Some(dotted) = Self::extract_dotted_mod_path(base) {
+                    if self.known_modules.contains(&dotted) {
+                        out.push((format!("{dotted}::{field}"), expr.span));
+                    }
+                }
+                self.collect_all_callees_in_expr(base, var_types, out);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.collect_all_callees_in_expr(left, var_types, out);
+                self.collect_all_callees_in_expr(right, var_types, out);
+            }
+            ExprKind::Unary { expr: inner, .. } | ExprKind::Spread(inner) => {
+                self.collect_all_callees_in_expr(inner, var_types, out);
+            }
+            ExprKind::Index { base, index } => {
+                self.collect_all_callees_in_expr(base, var_types, out);
+                self.collect_all_callees_in_expr(index, var_types, out);
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                elsifs,
+                else_branch,
+            } => {
+                match &**cond {
+                    IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                        self.collect_all_callees_in_expr(e, var_types, out);
+                    }
+                }
+                self.collect_all_callees_in_stmts(then_branch, var_types, out);
+                for (ec, eb) in elsifs {
+                    match ec {
+                        IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                            self.collect_all_callees_in_expr(e, var_types, out);
+                        }
+                    }
+                    self.collect_all_callees_in_stmts(eb, var_types, out);
+                }
+                if let Some(eb) = else_branch {
+                    self.collect_all_callees_in_stmts(eb, var_types, out);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.collect_all_callees_in_expr(scrutinee, var_types, out);
+                for arm in arms {
+                    self.collect_all_callees_in_stmts(&arm.body, var_types, out);
+                }
+            }
+            ExprKind::OrControl { expr: inner, fallback } => {
+                self.collect_all_callees_in_expr(inner, var_types, out);
+                match fallback {
+                    OrFallback::Expr(e) | OrFallback::Return(Some(e)) => {
+                        self.collect_all_callees_in_expr(e, var_types, out);
+                    }
+                    OrFallback::Block(stmts) => {
+                        self.collect_all_callees_in_stmts(stmts, var_types, out);
+                    }
+                    _ => {}
+                }
+            }
+            ExprKind::Tuple(es) | ExprKind::ArrayLit(es) | ExprKind::Yield(es) => {
+                for e in es {
+                    self.collect_all_callees_in_expr(e, var_types, out);
+                }
+            }
+            ExprKind::StructUpdate { base, updates } => {
+                self.collect_all_callees_in_expr(base, var_types, out);
+                for (_, v) in updates {
+                    self.collect_all_callees_in_expr(v, var_types, out);
+                }
+            }
+            ExprKind::Lambda { body, block_body, .. } => {
+                self.collect_all_callees_in_expr(body, var_types, out);
+                if let Some(stmts) = block_body {
+                    self.collect_all_callees_in_stmts(stmts, var_types, out);
+                }
+            }
+            ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+                self.collect_all_callees_in_stmts(body, var_types, out);
+            }
+            ExprKind::DispatchCpu { arms, fallback } => {
+                for arm in arms {
+                    self.collect_all_callees_in_stmts(&arm.body, var_types, out);
+                }
+                self.collect_all_callees_in_stmts(fallback, var_types, out);
+            }
+            _ => {}
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lower_if_cps(
         &self,
@@ -4564,15 +5121,62 @@ impl<'a> VirLowerer<'a> {
     ) -> VirExpr {
         let lower_branches = |c_v: VirExpr,
                               then_env: &HashMap<String, VirExpr>,
-                              else_init_env: &HashMap<String, VirExpr>| {
+                              else_init_env: &HashMap<String, VirExpr>,
+                              shadowed: &[(String, Option<VirExpr>)]| {
+            let restore_env = |e: &HashMap<String, VirExpr>| -> HashMap<String, VirExpr> {
+                if shadowed.is_empty() {
+                    return e.clone();
+                }
+                let mut r = e.clone();
+                for (name, prev) in shadowed {
+                    if let Some(p) = prev {
+                        r.insert(name.clone(), p.clone());
+                    } else {
+                        r.remove(name);
+                    }
+                }
+                r
+            };
+            let on_then_ret = |v: VirExpr,
+                               ast: Option<&Expr>,
+                               e: &HashMap<String, VirExpr>,
+                               t: &HashMap<String, Ty>| {
+                let restored = restore_env(e);
+                on_return(v, ast, &restored, t)
+            };
+            let on_then_fall = |v: VirExpr,
+                                ast: Option<&Expr>,
+                                e: &HashMap<String, VirExpr>,
+                                t: &HashMap<String, Ty>| {
+                let restored = restore_env(e);
+                on_fallthrough(v, ast, &restored, t)
+            };
+            let on_then_break = |v: VirExpr,
+                                 ast: Option<&Expr>,
+                                 e: &HashMap<String, VirExpr>,
+                                 t: &HashMap<String, Ty>| {
+                let restored = restore_env(e);
+                (loop_kont.unwrap().on_break)(v, ast, &restored, t)
+            };
+            let on_then_next = |v: VirExpr,
+                                ast: Option<&Expr>,
+                                e: &HashMap<String, VirExpr>,
+                                t: &HashMap<String, Ty>| {
+                let restored = restore_env(e);
+                (loop_kont.unwrap().on_next)(v, ast, &restored, t)
+            };
+            let then_lk = loop_kont.map(|_| LoopKont {
+                on_break: &on_then_break,
+                on_next: &on_then_next,
+            });
             let t_v = self.lower_stmts_cps(
                 then_branch,
                 then_env,
                 var_types,
                 default_val,
-                on_return,
-                on_fallthrough,
-                loop_kont,
+                &on_then_ret,
+                &on_then_fall,
+                then_lk.as_ref(),
             );
             let e_v = if let Some(((next_cond, next_then), rest)) = elsifs.split_first() {
                 self.lower_if_cps(
@@ -4613,7 +5217,7 @@ impl<'a> VirLowerer<'a> {
                     default_val,
                     on_return,
                     loop_kont,
-                    &|c_v, _, after_env, _| lower_branches(c_v, after_env, after_env),
+                    &|c_v, _, after_env, _| lower_branches(c_v, after_env, after_env, &[]),
                 );
             }
             IfCond::Binding { pattern, value }
@@ -4630,13 +5234,17 @@ impl<'a> VirLowerer<'a> {
                         let mut then_env = after_env.clone();
                         let mut bound = Vec::new();
                         collect_pattern_idents(pattern, &mut bound);
+                        let shadowed: Vec<(String, Option<VirExpr>)> = bound
+                            .iter()
+                            .map(|name| (name.clone(), after_env.get(name).cloned()))
+                            .collect();
                         for name in bound {
                             then_env.insert(
                                 name.clone(),
                                 VirExpr::Opaque(self.fresh_tmp(&format!("bind_{name}"))),
                             );
                         }
-                        lower_branches(self.opaque_bool("if_bind"), &then_env, after_env)
+                        lower_branches(self.opaque_bool("if_bind"), &then_env, after_env, &shadowed)
                     },
                 );
             }
@@ -4644,11 +5252,19 @@ impl<'a> VirLowerer<'a> {
         }
         let (c_v, then_env) = self.lower_if_cond_env(cond, env, var_types);
         let mut else_init_env = env.clone();
+        let mut shadowed = Vec::new();
         match cond {
             IfCond::Expr(e) => self.havoc_mut_calls_in_expr(e, &mut else_init_env),
-            IfCond::Binding { value, .. } => self.havoc_mut_calls_in_expr(value, &mut else_init_env),
+            IfCond::Binding { pattern, value } => {
+                self.havoc_mut_calls_in_expr(value, &mut else_init_env);
+                let mut bound = Vec::new();
+                collect_pattern_idents(pattern, &mut bound);
+                for name in bound {
+                    shadowed.push((name.clone(), else_init_env.get(&name).cloned()));
+                }
+            }
         }
-        lower_branches(c_v, &then_env, &else_init_env)
+        lower_branches(c_v, &then_env, &else_init_env, &shadowed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4755,15 +5371,55 @@ impl<'a> VirLowerer<'a> {
                 loop_kont,
             ),
             Pattern::Ident(name) if !self.consts.contains_key(name) => {
+                let shadowed = vec![(name.clone(), env.get(name).cloned())];
+                let restore = |e: &HashMap<String, VirExpr>| {
+                    let mut r = e.clone();
+                    for (k, prev) in &shadowed {
+                        if let Some(p) = prev {
+                            r.insert(k.clone(), p.clone());
+                        } else {
+                            r.remove(k);
+                        }
+                    }
+                    r
+                };
+                let on_arm_ret = |v: VirExpr,
+                                  ast: Option<&Expr>,
+                                  e: &HashMap<String, VirExpr>,
+                                  t: &HashMap<String, Ty>| {
+                    on_return(v, ast, &restore(e), t)
+                };
+                let on_arm_fall = |v: VirExpr,
+                                   ast: Option<&Expr>,
+                                   e: &HashMap<String, VirExpr>,
+                                   t: &HashMap<String, Ty>| {
+                    on_fallthrough(v, ast, &restore(e), t)
+                };
+                let on_arm_break = |v: VirExpr,
+                                    ast: Option<&Expr>,
+                                    e: &HashMap<String, VirExpr>,
+                                    t: &HashMap<String, Ty>| {
+                    (loop_kont.unwrap().on_break)(v, ast, &restore(e), t)
+                };
+                let on_arm_next = |v: VirExpr,
+                                   ast: Option<&Expr>,
+                                   e: &HashMap<String, VirExpr>,
+                                   t: &HashMap<String, Ty>| {
+                    (loop_kont.unwrap().on_next)(v, ast, &restore(e), t)
+                };
+                let arm_lk = loop_kont.map(|_| LoopKont {
+                    on_break: &on_arm_break,
+                    on_next: &on_arm_next,
+                });
                 self.bind_ssa(name, scrut.clone(), env, |arm_env| {
                     self.lower_stmts_cps(
                         &first.body,
                         arm_env,
                         var_types,
                         default_val,
-                        on_return,
-                        on_fallthrough,
-                        loop_kont,
+                        &on_arm_ret,
+                        &on_arm_fall,
+                        arm_lk.as_ref(),
                     )
                 })
             }
@@ -4808,6 +5464,54 @@ impl<'a> VirLowerer<'a> {
                 VirExpr::ite(cond, then_v, else_v)
             }
             pat => {
+                let mut bound_names = Vec::new();
+                collect_pattern_bound_idents(pat, &self.consts, &mut bound_names);
+                let shadowed: Vec<(String, Option<VirExpr>)> = bound_names
+                    .iter()
+                    .map(|b| (b.clone(), env.get(b).cloned()))
+                    .collect();
+                let restore = |e: &HashMap<String, VirExpr>| {
+                    if shadowed.is_empty() {
+                        return e.clone();
+                    }
+                    let mut r = e.clone();
+                    for (k, prev) in &shadowed {
+                        if let Some(p) = prev {
+                            r.insert(k.clone(), p.clone());
+                        } else {
+                            r.remove(k);
+                        }
+                    }
+                    r
+                };
+                let on_arm_ret = |v: VirExpr,
+                                  ast: Option<&Expr>,
+                                  e: &HashMap<String, VirExpr>,
+                                  t: &HashMap<String, Ty>| {
+                    on_return(v, ast, &restore(e), t)
+                };
+                let on_arm_fall = |v: VirExpr,
+                                   ast: Option<&Expr>,
+                                   e: &HashMap<String, VirExpr>,
+                                   t: &HashMap<String, Ty>| {
+                    on_fallthrough(v, ast, &restore(e), t)
+                };
+                let on_arm_break = |v: VirExpr,
+                                    ast: Option<&Expr>,
+                                    e: &HashMap<String, VirExpr>,
+                                    t: &HashMap<String, Ty>| {
+                    (loop_kont.unwrap().on_break)(v, ast, &restore(e), t)
+                };
+                let on_arm_next = |v: VirExpr,
+                                   ast: Option<&Expr>,
+                                   e: &HashMap<String, VirExpr>,
+                                   t: &HashMap<String, Ty>| {
+                    (loop_kont.unwrap().on_next)(v, ast, &restore(e), t)
+                };
+                let arm_lk = loop_kont.map(|_| LoopKont {
+                    on_break: &on_arm_break,
+                    on_next: &on_arm_next,
+                });
                 if let Some((cond, bindings)) =
                     self.lower_pattern_match(scrut, scrut_ty, pat, None, env, var_types)
                 {
@@ -4820,9 +5524,9 @@ impl<'a> VirLowerer<'a> {
                         &arm_env,
                         var_types,
                         default_val,
-                        on_return,
-                        on_fallthrough,
-                        loop_kont,
+                        &on_arm_ret,
+                        &on_arm_fall,
+                        arm_lk.as_ref(),
                     );
                     let else_v = self.lower_match_arms_cps(
                         scrut,
@@ -4840,9 +5544,7 @@ impl<'a> VirLowerer<'a> {
                     VirExpr::ite(cond, then_v, else_v)
                 } else {
                     let mut arm_env = env.clone();
-                    let mut bound = Vec::new();
-                    collect_pattern_bound_idents(pat, &self.consts, &mut bound);
-                    for b in bound {
+                    for b in &bound_names {
                         arm_env.insert(
                             b.clone(),
                             VirExpr::Opaque(self.fresh_tmp(&format!("pat_{b}"))),
@@ -4853,9 +5555,9 @@ impl<'a> VirLowerer<'a> {
                         &arm_env,
                         var_types,
                         default_val,
-                        on_return,
-                        on_fallthrough,
-                        loop_kont,
+                        &on_arm_ret,
+                        &on_arm_fall,
+                        arm_lk.as_ref(),
                     );
                     if pattern_is_irrefutable(pat, &self.consts) {
                         then_v
@@ -5025,7 +5727,11 @@ impl<'a> VirLowerer<'a> {
                                     self.havoc_mut_calls_in_expr(&a.value, &mut next_env);
                                 }
                                 let mut all_blk_mod = HashSet::new();
-                                collect_modified_vars_in_stmts(&b.body, &mut all_blk_mod);
+                                collect_modified_vars_in_stmts_with_muts(
+                                    &b.body,
+                                    Some(&self.mutating_self_fns),
+                                    &mut all_blk_mod,
+                                );
                                 for v in all_blk_mod {
                                     if v != "self" {
                                         next_env.insert(
@@ -5298,7 +6004,7 @@ impl<'a> VirLowerer<'a> {
                                 self.check_stmt_verified_self_calls(s, env, var_types, fields)
                             })
                     })
-                    && else_branch.as_deref().map_or(true, |eb| {
+                    && else_branch.as_deref().is_none_or(|eb| {
                         eb.iter()
                             .all(|s| self.check_stmt_verified_self_calls(s, env, var_types, fields))
                     })
@@ -5339,6 +6045,48 @@ impl<'a> VirLowerer<'a> {
                 let param_info = callee_name
                     .as_deref()
                     .and_then(|n| self.fn_param_info.get(n));
+                let checked_fn_sig = match &callee.kind {
+                    ExprKind::Ident(n) => self.checked.functions.get(n),
+                    ExprKind::FieldAccess { base, field, .. } => {
+                        if let Some(dotted) = Self::extract_dotted_mod_path(base) {
+                            let target_mod = self
+                                .checked
+                                .import_aliases
+                                .get(&dotted)
+                                .cloned()
+                                .unwrap_or(dotted);
+                            if self.known_modules.contains(&target_mod) {
+                                self.checked.functions.get(field)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    ExprKind::Path { base, member } => {
+                        if let Some(dotted) = Self::extract_dotted_mod_path(base) {
+                            let target_mod = self
+                                .checked
+                                .import_aliases
+                                .get(&dotted)
+                                .cloned()
+                                .unwrap_or(dotted);
+                            if self.known_modules.contains(&target_mod) {
+                                self.checked.functions.get(member)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let method_field_name = match &callee.kind {
+                    ExprKind::FieldAccess { field, .. } => Some(field.as_str()),
+                    _ => None,
+                };
                 for (i, a) in args.iter().enumerate() {
                     self.havoc_mut_calls_in_expr(&a.value, env);
                     let is_explicit_mut = matches!(
@@ -5353,11 +6101,26 @@ impl<'a> VirLowerer<'a> {
                             if let Some(aname) = &a.name {
                                 pi.iter().find(|(pn, _, _)| pn == aname)
                             } else {
-                                pi.get(i)
+                                let offset =
+                                    usize::from(pi.first().is_some_and(|(pn, _, _)| pn == "self"));
+                                pi.get(i + offset)
                             }
                         })
                         .map(|(_, mode, _)| *mode == ParamMode::Mut)
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || checked_fn_sig
+                            .and_then(|sig| sig.params.get(i))
+                            .map(|(mode, _, _)| *mode == ParamMode::Mut)
+                            .unwrap_or(false)
+                        || method_field_name.is_some_and(|mf| {
+                            self.checked.methods.iter().any(|((_, m), sig)| {
+                                m == mf
+                                    && sig
+                                        .params
+                                        .get(i)
+                                        .is_some_and(|(mode, _, _)| *mode == ParamMode::Mut)
+                            })
+                        });
                     if is_explicit_mut || is_param_mut {
                         let inner = match &a.value.kind {
                             ExprKind::Unary {
@@ -5504,7 +6267,7 @@ impl<'a> VirLowerer<'a> {
                     _ => {}
                 }
             }
-            ExprKind::TrustedBlock { body, .. } => {
+            ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
                 let mut modified = HashSet::new();
                 collect_modified_vars_in_stmts_with_muts(
                     body,
@@ -5514,7 +6277,28 @@ impl<'a> VirLowerer<'a> {
                 for v in modified {
                     env.insert(
                         v.clone(),
-                        VirExpr::Opaque(self.fresh_tmp(&format!("trusted_{v}"))),
+                        VirExpr::Opaque(self.fresh_tmp(&format!("blk_{v}"))),
+                    );
+                }
+            }
+            ExprKind::DispatchCpu { arms, fallback } => {
+                let mut modified = HashSet::new();
+                for arm in arms {
+                    collect_modified_vars_in_stmts_with_muts(
+                        &arm.body,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
+                }
+                collect_modified_vars_in_stmts_with_muts(
+                    fallback,
+                    Some(&self.mutating_self_fns),
+                    &mut modified,
+                );
+                for v in modified {
+                    env.insert(
+                        v.clone(),
+                        VirExpr::Opaque(self.fresh_tmp(&format!("cpu_{v}"))),
                     );
                 }
             }
@@ -5636,29 +6420,37 @@ impl<'a> VirLowerer<'a> {
                 }
             }
             ExprKind::Binary { op, left, right } => {
+                let pre_left_env = env.clone();
+                let pre_left_types = var_types.clone();
                 self.collect_body_checks(left, guards, env, var_types, out);
                 match op {
                     BinOp::And | BinOp::Implies => {
                         let saved = guards.len();
-                        let g = self.lower_expr_internal(left, None, env, var_types);
+                        let g =
+                            self.lower_expr_internal(left, None, &pre_left_env, &pre_left_types);
                         guards.push(g);
                         self.collect_body_checks(right, guards, env, var_types, out);
                         guards.truncate(saved);
                     }
                     BinOp::Or => {
                         let saved = guards.len();
-                        let g = self.lower_expr_internal(left, None, env, var_types);
+                        let g =
+                            self.lower_expr_internal(left, None, &pre_left_env, &pre_left_types);
                         guards.push(VirExpr::not(g));
                         self.collect_body_checks(right, guards, env, var_types, out);
                         guards.truncate(saved);
                     }
                     BinOp::Div | BinOp::Rem => {
+                        let pre_right_env = env.clone();
+                        let pre_right_types = var_types.clone();
                         self.collect_body_checks(right, guards, env, var_types, out);
-                        let l = self.lower_expr_internal(left, None, env, var_types);
-                        let r = self.lower_expr_internal(right, None, env, var_types);
+                        let l =
+                            self.lower_expr_internal(left, None, &pre_left_env, &pre_left_types);
+                        let r =
+                            self.lower_expr_internal(right, None, &pre_right_env, &pre_right_types);
                         let lhs_ty = self
-                            .infer_expr_ty(left, var_types)
-                            .or_else(|| self.infer_expr_ty(right, var_types));
+                            .infer_expr_ty(left, &pre_left_types)
+                            .or_else(|| self.infer_expr_ty(right, &pre_right_types));
                         let signed_min = match lhs_ty {
                             Some(t) => Self::signed_min_for_ty(&t),
                             None => Some(i64_min()),
@@ -5670,6 +6462,133 @@ impl<'a> VirLowerer<'a> {
                             guards: guards.clone(),
                             span: expr.span,
                         });
+                    }
+                    BinOp::Shl | BinOp::Shr => {
+                        let pre_right_env = env.clone();
+                        let pre_right_types = var_types.clone();
+                        self.collect_body_checks(right, guards, env, var_types, out);
+                        let l =
+                            self.lower_expr_internal(left, None, &pre_left_env, &pre_left_types);
+                        let r =
+                            self.lower_expr_internal(right, None, &pre_right_env, &pre_right_types);
+                        let lhs_ty = self.infer_expr_ty(left, &pre_left_types);
+                        let bit_width: i64 = match lhs_ty.as_ref().map(|t| t.base_ty()) {
+                            Some(Ty::Int8 | Ty::UInt8) => 8,
+                            Some(Ty::Int16 | Ty::UInt16) => 16,
+                            Some(Ty::Int32 | Ty::UInt32) => 32,
+                            _ => 64,
+                        };
+                        out.casts.push(CastCheck {
+                            expr: r.clone(),
+                            min: BigInt::zero(),
+                            max: BigInt::from_i64(bit_width - 1),
+                            guards: guards.clone(),
+                            span: expr.span,
+                        });
+                        if matches!(op, BinOp::Shl) && !self.in_spec_fn.get() && bit_width < 64 {
+                            if let Some((lo, hi)) =
+                                lhs_ty.as_ref().and_then(Self::int_range_for_ty)
+                            {
+                                let mut check_guards = guards.clone();
+                                // If `left` is a lossless widening cast (e.g. `buf[i].to_u16`),
+                                // propagate the narrower source type's exact range (e.g. `0..=255`).
+                                let src_ty = match &left.kind {
+                                    ExprKind::FieldAccess { base, field, .. }
+                                        if matches!(
+                                            field.as_str(),
+                                            "to_u16" | "to_u32" | "to_u64" | "to_i16" | "to_i32" | "to_i64"
+                                        ) =>
+                                    {
+                                        self.infer_expr_ty(base, &pre_left_types)
+                                            .or_else(|| lhs_ty.clone())
+                                    }
+                                    _ => lhs_ty.clone(),
+                                };
+                                if let Some(st) = &src_ty {
+                                    if matches!(
+                                        l,
+                                        VirExpr::Field { .. }
+                                            | VirExpr::Select { .. }
+                                            | VirExpr::FnCall { .. }
+                                    ) {
+                                        if let Some(b) = Self::int_bounds_for_ty(st, &l) {
+                                            check_guards.push(b);
+                                        }
+                                    }
+                                }
+                                out.casts.push(CastCheck {
+                                    expr: VirExpr::Shl(Box::new(l), Box::new(r)),
+                                    min: lo,
+                                    max: hi,
+                                    guards: check_guards,
+                                    span: expr.span,
+                                });
+                            }
+                        }
+                    }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                        let pre_right_env = env.clone();
+                        let pre_right_types = var_types.clone();
+                        self.collect_body_checks(right, guards, env, var_types, out);
+                        if !self.in_spec_fn.get() {
+                            let l_ty = self.infer_expr_ty(left, &pre_left_types);
+                            let r_ty = self.infer_expr_ty(right, &pre_right_types);
+                            let lhs_ty = l_ty.clone().or_else(|| r_ty.clone());
+                            if let Some((lo, hi)) =
+                                lhs_ty.as_ref().and_then(Self::int_range_for_ty)
+                            {
+                                let l = self.lower_expr_internal(
+                                    left,
+                                    None,
+                                    &pre_left_env,
+                                    &pre_left_types,
+                                );
+                                let r = self.lower_expr_internal(
+                                    right,
+                                    None,
+                                    &pre_right_env,
+                                    &pre_right_types,
+                                );
+                                let mut check_guards = guards.clone();
+                                if let Some(lt) = &l_ty {
+                                    if matches!(
+                                        l,
+                                        VirExpr::Field { .. }
+                                            | VirExpr::Select { .. }
+                                            | VirExpr::FnCall { .. }
+                                    ) {
+                                        if let Some(b) = Self::int_bounds_for_ty(lt, &l) {
+                                            check_guards.push(b);
+                                        }
+                                    }
+                                }
+                                if let Some(rt) = &r_ty {
+                                    if matches!(
+                                        r,
+                                        VirExpr::Field { .. }
+                                            | VirExpr::Select { .. }
+                                            | VirExpr::FnCall { .. }
+                                    ) {
+                                        if let Some(b) = Self::int_bounds_for_ty(rt, &r) {
+                                            check_guards.push(b);
+                                        }
+                                    }
+                                }
+                                let res = match op {
+                                    BinOp::Add => VirExpr::add(l, r),
+                                    BinOp::Sub => VirExpr::sub(l, r),
+                                    BinOp::Mul => VirExpr::mul(l, r),
+                                    _ => unreachable!(),
+                                };
+                                out.casts.push(CastCheck {
+                                    expr: res,
+                                    min: lo,
+                                    max: hi,
+                                    guards: check_guards,
+                                    span: expr.span,
+                                });
+                            }
+                        }
                     }
                     _ => {
                         self.collect_body_checks(right, guards, env, var_types, out);
@@ -5696,7 +6615,33 @@ impl<'a> VirLowerer<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 let _ = self.collect_match_checks(scrutinee, arms, guards, env, var_types, out);
             }
-            ExprKind::Unary { expr: inner, .. } | ExprKind::Spread(inner) => {
+            ExprKind::Unary { op, expr: inner } => {
+                let pre_env = env.clone();
+                let pre_types = var_types.clone();
+                self.collect_body_checks(inner, guards, env, var_types, out);
+                if matches!(op, UnaryOp::Neg) && !self.in_spec_fn.get() {
+                    if let Some(ty) = self.infer_expr_ty(inner, &pre_types) {
+                        if let Some((lo, hi)) = Self::int_range_for_ty(&ty) {
+                            if !Self::is_unsigned_ty(&ty) {
+                                let v = self.lower_expr_internal(
+                                    inner,
+                                    None,
+                                    &pre_env,
+                                    &pre_types,
+                                );
+                                out.casts.push(CastCheck {
+                                    expr: VirExpr::Neg(Box::new(v)),
+                                    min: lo,
+                                    max: hi,
+                                    guards: guards.clone(),
+                                    span: expr.span,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::Spread(inner) => {
                 self.collect_body_checks(inner, guards, env, var_types, out);
             }
             ExprKind::Call {
@@ -5758,9 +6703,21 @@ impl<'a> VirLowerer<'a> {
                         });
                     }
                 }
-                // Check block body if present (havocing block params)
+                // Check block body if present (havocing block params and variables modified across iterations)
                 if let Some(b) = block {
                     let mut blk_env = env.clone();
+                    let mut blk_mod = HashSet::new();
+                    collect_modified_vars_in_stmts_with_muts(
+                        &b.body,
+                        Some(&self.mutating_self_fns),
+                        &mut blk_mod,
+                    );
+                    for v in blk_mod {
+                        blk_env.insert(
+                            v.clone(),
+                            VirExpr::Opaque(self.fresh_tmp(&format!("blk_loop_{v}"))),
+                        );
+                    }
                     for bp in &b.params {
                         blk_env.insert(
                             bp.clone(),
@@ -5780,9 +6737,12 @@ impl<'a> VirLowerer<'a> {
                 self.havoc_mut_calls_in_expr(expr, env);
             }
             ExprKind::FieldAccess { base, field, .. } => {
+                let pre_base_env = env.clone();
+                let pre_base_types = var_types.clone();
                 self.collect_body_checks(base, guards, env, var_types, out);
                 if field == "to_u64_exact" {
-                    let b_vir = self.lower_expr_internal(base, None, env, var_types);
+                    let b_vir =
+                        self.lower_expr_internal(base, None, &pre_base_env, &pre_base_types);
                     out.casts.push(CastCheck {
                         expr: b_vir,
                         min: BigInt::zero(),
@@ -5790,8 +6750,18 @@ impl<'a> VirLowerer<'a> {
                         guards: guards.clone(),
                         span: expr.span,
                     });
-                } else if field == "to_i64_exact" {
-                    let b_vir = self.lower_expr_internal(base, None, env, var_types);
+                } else if field == "to_i64_exact"
+                    || (field == "to_int"
+                        && !self.in_spec_fn.get()
+                        && matches!(
+                            self.infer_expr_ty(base, &pre_base_types)
+                                .as_ref()
+                                .map(|t| t.base_ty()),
+                            Some(Ty::UInt64)
+                        ))
+                {
+                    let b_vir =
+                        self.lower_expr_internal(base, None, &pre_base_env, &pre_base_types);
                     out.casts.push(CastCheck {
                         expr: b_vir,
                         min: i64_min(),
@@ -5864,8 +6834,10 @@ impl<'a> VirLowerer<'a> {
                 expr: inner,
                 fallback,
             } => {
+                let pre_env = env.clone();
+                let pre_types = var_types.clone();
                 self.collect_body_checks(inner, guards, env, var_types, out);
-                let (ok_cond, _) = self.lower_or_control_probe(inner, env, var_types);
+                let (ok_cond, _) = self.lower_or_control_probe(inner, &pre_env, &pre_types);
                 let mut fb_env = env.clone();
                 let mut fb_types = var_types.clone();
                 let fb_saved = guards.len();
@@ -5893,10 +6865,16 @@ impl<'a> VirLowerer<'a> {
                     // Merge any mutations from fallback
                     let mut modified = HashSet::new();
                     match fallback {
-                        OrFallback::Expr(e) => collect_modified_vars_in_expr(e, &mut modified),
-                        OrFallback::Block(stmts) => {
-                            collect_modified_vars_in_stmts(stmts, &mut modified)
-                        }
+                        OrFallback::Expr(e) => collect_modified_vars_in_expr_with_muts(
+                            e,
+                            Some(&self.mutating_self_fns),
+                            &mut modified,
+                        ),
+                        OrFallback::Block(stmts) => collect_modified_vars_in_stmts_with_muts(
+                            stmts,
+                            Some(&self.mutating_self_fns),
+                            &mut modified,
+                        ),
                         _ => {}
                     }
                     for v in modified {
@@ -5919,7 +6897,12 @@ impl<'a> VirLowerer<'a> {
                 let mut q_types = var_types.clone();
                 self.collect_body_checks(body, guards, &mut q_env, &mut q_types, out);
             }
-            ExprKind::Lambda { params, body, .. } => {
+            ExprKind::Lambda {
+                params,
+                body,
+                block_body,
+                ..
+            } => {
                 // Lambda may be invoked in arbitrary contexts; check without outer path guards
                 let mut l_env = env.clone();
                 for p in params {
@@ -5930,16 +6913,71 @@ impl<'a> VirLowerer<'a> {
                 }
                 let mut l_types = var_types.clone();
                 let mut empty_guards = Vec::new();
-                self.collect_body_checks(body, &mut empty_guards, &mut l_env, &mut l_types, out);
+                if let Some(stmts) = block_body {
+                    let _ = self.collect_body_checks_block(
+                        stmts,
+                        &mut empty_guards,
+                        &mut l_env,
+                        &mut l_types,
+                        out,
+                    );
+                } else {
+                    self.collect_body_checks(body, &mut empty_guards, &mut l_env, &mut l_types, out);
+                }
             }
-            ExprKind::TrustedBlock { body, .. } => {
-                // Trusted block is explicitly TCB (audited), but havoc any variables it modifies
+            ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+                // Trusted/saturating block: havoc any variables it modifies soundly
                 let mut modified = HashSet::new();
-                collect_modified_vars_in_stmts(body, &mut modified);
+                collect_modified_vars_in_stmts_with_muts(
+                    body,
+                    Some(&self.mutating_self_fns),
+                    &mut modified,
+                );
                 for v in modified {
                     env.insert(
                         v.clone(),
                         VirExpr::Opaque(self.fresh_tmp(&format!("trusted_{v}"))),
+                    );
+                }
+            }
+            ExprKind::DispatchCpu { arms, fallback } => {
+                for arm in arms {
+                    let mut a_env = env.clone();
+                    let mut a_types = var_types.clone();
+                    let _ = self.collect_body_checks_block(
+                        &arm.body,
+                        guards,
+                        &mut a_env,
+                        &mut a_types,
+                        out,
+                    );
+                }
+                let mut f_env = env.clone();
+                let mut f_types = var_types.clone();
+                let _ = self.collect_body_checks_block(
+                    fallback,
+                    guards,
+                    &mut f_env,
+                    &mut f_types,
+                    out,
+                );
+                let mut modified = HashSet::new();
+                for arm in arms {
+                    collect_modified_vars_in_stmts_with_muts(
+                        &arm.body,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
+                }
+                collect_modified_vars_in_stmts_with_muts(
+                    fallback,
+                    Some(&self.mutating_self_fns),
+                    &mut modified,
+                );
+                for v in modified {
+                    env.insert(
+                        v.clone(),
+                        VirExpr::Opaque(self.fresh_tmp(&format!("cpu_{v}"))),
                     );
                 }
             }
@@ -5964,21 +7002,27 @@ impl<'a> VirLowerer<'a> {
         let mut neg_guards_for_after: Vec<VirExpr> = Vec::new();
 
         // Main `if` branch
-        let (first_cond_vir, mut then_env) = match cond {
+        let (first_cond_vir, mut then_env, first_shadowed) = match cond {
             IfCond::Expr(ce) => {
+                let pre_env = env.clone();
+                let pre_types = var_types.clone();
                 self.collect_body_checks(ce, guards, env, var_types, out);
-                let g = self.lower_expr_internal(ce, None, env, var_types);
-                (Some(g), env.clone())
+                let g = self.lower_expr_internal(ce, None, &pre_env, &pre_types);
+                (Some(g), env.clone(), Vec::new())
             }
             IfCond::Binding { pattern, value } => {
                 self.collect_body_checks(value, guards, env, var_types, out);
                 let mut te = env.clone();
                 let mut bound = Vec::new();
                 collect_pattern_idents(pattern, &mut bound);
+                let shadowed: Vec<(String, Option<VirExpr>)> = bound
+                    .iter()
+                    .map(|b| (b.clone(), env.get(b).cloned()))
+                    .collect();
                 for b in bound {
                     te.insert(b.clone(), VirExpr::Opaque(self.fresh_tmp(&format!("bind_{b}"))));
                 }
-                (None, te)
+                (None, te, shadowed)
             }
         };
 
@@ -5995,6 +7039,13 @@ impl<'a> VirLowerer<'a> {
             out,
         );
         guards.truncate(then_saved);
+        for (b, prev) in first_shadowed {
+            if let Some(p) = prev {
+                then_env.insert(b, p);
+            } else {
+                then_env.remove(&b);
+            }
+        }
         if let Some(g) = first_cond_vir {
             if then_ret {
                 neg_guards_for_after.push(VirExpr::not(g.clone()));
@@ -6008,21 +7059,27 @@ impl<'a> VirLowerer<'a> {
 
         // `elsif` branches
         for (ec, eb) in elsifs {
-            let (ec_vir, mut eb_env) = match ec {
+            let (ec_vir, mut eb_env, eb_shadowed) = match ec {
                 IfCond::Expr(ce) => {
+                    let pre_env = env.clone();
+                    let pre_types = var_types.clone();
                     self.collect_body_checks(ce, guards, env, var_types, out);
-                    let g = self.lower_expr_internal(ce, None, env, var_types);
-                    (Some(g), env.clone())
+                    let g = self.lower_expr_internal(ce, None, &pre_env, &pre_types);
+                    (Some(g), env.clone(), Vec::new())
                 }
                 IfCond::Binding { pattern, value } => {
                     self.collect_body_checks(value, guards, env, var_types, out);
                     let mut ee = env.clone();
                     let mut bound = Vec::new();
                     collect_pattern_idents(pattern, &mut bound);
+                    let shadowed: Vec<(String, Option<VirExpr>)> = bound
+                        .iter()
+                        .map(|b| (b.clone(), env.get(b).cloned()))
+                        .collect();
                     for b in bound {
                         ee.insert(b.clone(), VirExpr::Opaque(self.fresh_tmp(&format!("bind_{b}"))));
                     }
-                    (None, ee)
+                    (None, ee, shadowed)
                 }
             };
             let mut eb_types = var_types.clone();
@@ -6033,6 +7090,13 @@ impl<'a> VirLowerer<'a> {
             let eb_ret =
                 self.collect_body_checks_block(eb, guards, &mut eb_env, &mut eb_types, out);
             guards.truncate(eb_saved);
+            for (b, prev) in eb_shadowed {
+                if let Some(p) = prev {
+                    eb_env.insert(b, p);
+                } else {
+                    eb_env.remove(&b);
+                }
+            }
             if let Some(g) = ec_vir {
                 if eb_ret {
                     neg_guards_for_after.push(VirExpr::not(g.clone()));
@@ -6068,9 +7132,9 @@ impl<'a> VirLowerer<'a> {
 
         // Propagate negation of unconditionally returning branches to subsequent statements!
         // (Only when no surviving earlier branch had an opaque binding condition.)
-        if surviving.len() == 1 && neg_guards_for_after.len() == (1 + elsifs.len()) {
-            guards.extend(neg_guards_for_after);
-        } else if !neg_guards_for_after.is_empty() && elsifs.is_empty() && else_branch.is_none() {
+        if (surviving.len() == 1 && neg_guards_for_after.len() == (1 + elsifs.len()))
+            || (!neg_guards_for_after.is_empty() && elsifs.is_empty() && else_branch.is_none())
+        {
             guards.extend(neg_guards_for_after);
         } else if else_ret && elsifs.is_empty() && surviving.len() == 1 {
             // `if c { ... } else { return ... }` => `c` holds after!
@@ -6093,8 +7157,10 @@ impl<'a> VirLowerer<'a> {
         var_types: &mut HashMap<String, Ty>,
         out: &mut CheckCollector,
     ) -> bool {
+        let pre_env = env.clone();
+        let pre_types = var_types.clone();
         self.collect_body_checks(scrutinee, guards, env, var_types, out);
-        let scrut_vir = self.lower_expr_internal(scrutinee, None, env, var_types);
+        let scrut_vir = self.lower_expr_internal(scrutinee, None, &pre_env, &pre_types);
         let saved_len = guards.len();
         let mut surviving: Vec<(Option<VirExpr>, HashMap<String, VirExpr>)> = Vec::new();
         let mut hit_irrefutable = false;
@@ -6118,10 +7184,11 @@ impl<'a> VirLowerer<'a> {
                     break;
                 }
                 Pattern::Ident(name) if !self.consts.contains_key(name) => {
+                    let prev = env.get(name).cloned();
                     let mut arm_env = env.clone();
                     arm_env.insert(name.clone(), scrut_vir.clone());
                     let mut arm_types = var_types.clone();
-                    if let Some(st) = self.infer_expr_ty(scrutinee, var_types) {
+                    if let Some(st) = self.infer_expr_ty(scrutinee, &pre_types) {
                         arm_types.insert(name.clone(), st);
                     }
                     let ret = self.collect_body_checks_block(
@@ -6132,8 +7199,10 @@ impl<'a> VirLowerer<'a> {
                         out,
                     );
                     if !ret {
-                        // Restore/remove pattern-local binding if it wasn't in outer env
-                        if !env.contains_key(name) {
+                        // Restore shadowed outer binding or remove pattern-local binding
+                        if let Some(p) = prev {
+                            arm_env.insert(name.clone(), p);
+                        } else {
                             arm_env.remove(name);
                         }
                         surviving.push((None, arm_env));
@@ -6146,6 +7215,10 @@ impl<'a> VirLowerer<'a> {
                     let mut arm_env = env.clone();
                     let mut bound = Vec::new();
                     collect_pattern_bound_idents(pat, &self.consts, &mut bound);
+                    let prevs: Vec<(String, Option<VirExpr>)> = bound
+                        .iter()
+                        .map(|b| (b.clone(), env.get(b).cloned()))
+                        .collect();
                     for b in &bound {
                         arm_env.insert(
                             b.clone(),
@@ -6153,7 +7226,7 @@ impl<'a> VirLowerer<'a> {
                         );
                     }
                     let mut arm_types = var_types.clone();
-                    let scrut_ty = self.infer_expr_ty(scrutinee, var_types);
+                    let scrut_ty = self.infer_expr_ty(scrutinee, &pre_types);
                     if let Some((cond, bindings)) = self.lower_pattern_match(
                         &scrut_vir,
                         scrut_ty.as_ref(),
@@ -6176,9 +7249,11 @@ impl<'a> VirLowerer<'a> {
                         );
                         guards.truncate(arm_saved);
                         if !ret {
-                            for b in &bound {
-                                if !env.contains_key(b) {
-                                    arm_env.remove(b);
+                            for (b, prev) in prevs {
+                                if let Some(p) = prev {
+                                    arm_env.insert(b, p);
+                                } else {
+                                    arm_env.remove(&b);
                                 }
                             }
                             surviving.push((Some(cond.clone()), arm_env));
@@ -6193,9 +7268,11 @@ impl<'a> VirLowerer<'a> {
                             out,
                         );
                         if !ret {
-                            for b in &bound {
-                                if !env.contains_key(b) {
-                                    arm_env.remove(b);
+                            for (b, prev) in prevs {
+                                if let Some(p) = prev {
+                                    arm_env.insert(b, p);
+                                } else {
+                                    arm_env.remove(&b);
                                 }
                             }
                             surviving.push((None, arm_env));
@@ -6269,27 +7346,39 @@ impl<'a> VirLowerer<'a> {
         }
     }
 
+    fn resolve_module_fn_name(&self, base: &Expr, member: &str) -> Option<String> {
+        let dotted = Self::extract_dotted_mod_path(base)?;
+        let target_mod = self
+            .checked
+            .import_aliases
+            .get(&dotted)
+            .cloned()
+            .or_else(|| {
+                if self.known_modules.contains(&dotted) {
+                    Some(dotted.clone())
+                } else {
+                    None
+                }
+            })?;
+        let qualified = format!("{target_mod}::{member}");
+        if self.fn_summaries.contains_key(&qualified) {
+            return Some(qualified);
+        }
+        if self.checked.program.module.as_deref() == Some(target_mod.as_str())
+            && self.fn_summaries.contains_key(member)
+        {
+            return Some(member.to_string());
+        }
+        None
+    }
+
     fn resolve_verified_callee_name_only(&self, callee: &Expr) -> Option<String> {
         match &callee.kind {
             ExprKind::Ident(name) if name != "old" && self.fn_summaries.contains_key(name) => {
                 Some(name.clone())
             }
-            ExprKind::FieldAccess { base, field, .. } => {
-                if let ExprKind::Ident(m) = &base.kind {
-                    if self.known_modules.contains(m) && self.fn_summaries.contains_key(field) {
-                        return Some(field.clone());
-                    }
-                }
-                None
-            }
-            ExprKind::Path { base, member } => {
-                if let ExprKind::Ident(m) = &base.kind {
-                    if self.known_modules.contains(m) && self.fn_summaries.contains_key(member) {
-                        return Some(member.clone());
-                    }
-                }
-                None
-            }
+            ExprKind::FieldAccess { base, field, .. } => self.resolve_module_fn_name(base, field),
+            ExprKind::Path { base, member } => self.resolve_module_fn_name(base, member),
             _ => None,
         }
     }
@@ -6320,9 +7409,12 @@ impl<'a> VirLowerer<'a> {
                 None
             }
             ExprKind::FieldAccess { base, field, .. } => {
-                if let ExprKind::Ident(m) = &base.kind {
-                    if self.known_modules.contains(m) && self.fn_summaries.contains_key(field) {
-                        return Some((field.clone(), None));
+                let root_is_local = Self::extract_dotted_mod_path(base)
+                    .and_then(|d| d.split('.').next().map(str::to_string))
+                    .is_some_and(|r| env.contains_key(&r) || var_types.contains_key(&r));
+                if !root_is_local {
+                    if let Some(mod_fn) = self.resolve_module_fn_name(base, field) {
+                        return Some((mod_fn, None));
                     }
                 }
                 // Check receiver type for verified `impl`/`extend` methods (`obj.method(...)`)
@@ -6336,14 +7428,9 @@ impl<'a> VirLowerer<'a> {
                 }
                 None
             }
-            ExprKind::Path { base, member } => {
-                if let ExprKind::Ident(m) = &base.kind {
-                    if self.known_modules.contains(m) && self.fn_summaries.contains_key(member) {
-                        return Some((member.clone(), None));
-                    }
-                }
-                None
-            }
+            ExprKind::Path { base, member } => self
+                .resolve_module_fn_name(base, member)
+                .map(|n| (n, None)),
             _ => None,
         }
     }
@@ -6514,8 +7601,10 @@ impl<'a> VirLowerer<'a> {
                         break;
                     }
                     Some(PostfixGuard::If(cond)) => {
+                        let pre_env = local_env.clone();
+                        let pre_types = local_types.clone();
                         self.collect_body_checks(cond, guards, local_env, local_types, out);
-                        let g = self.lower_expr_internal(cond, None, local_env, local_types);
+                        let g = self.lower_expr_internal(cond, None, &pre_env, &pre_types);
                         if let Some(e) = value {
                             let mut ret_env = local_env.clone();
                             let mut ret_types = local_types.clone();
@@ -6527,8 +7616,10 @@ impl<'a> VirLowerer<'a> {
                         guards.push(VirExpr::not(g));
                     }
                     Some(PostfixGuard::Unless(cond)) => {
+                        let pre_env = local_env.clone();
+                        let pre_types = local_types.clone();
                         self.collect_body_checks(cond, guards, local_env, local_types, out);
-                        let g = self.lower_expr_internal(cond, None, local_env, local_types);
+                        let g = self.lower_expr_internal(cond, None, &pre_env, &pre_types);
                         if let Some(e) = value {
                             let mut ret_env = local_env.clone();
                             let mut ret_types = local_types.clone();
@@ -6646,6 +7737,21 @@ impl<'a> VirLowerer<'a> {
 
                         // 3. Loop invariant preservation on every non-returning, non-breaking path
                         // (both normal fallthrough AND `next` / `or next` back-edges!)
+                        // Apply any mutations occurring in `cond` before entering `body`!
+                        let mut after_cond_env = head_env.clone();
+                        self.havoc_mut_calls_in_expr(cond, &mut after_cond_env);
+                        let mut cond_mod = HashSet::new();
+                        collect_modified_vars_in_expr_with_muts(
+                            cond,
+                            Some(&self.mutating_self_fns),
+                            &mut cond_mod,
+                        );
+                        for v in &cond_mod {
+                            after_cond_env.insert(
+                                v.clone(),
+                                VirExpr::Opaque(self.fresh_tmp(&format!("cond_mut_{v}"))),
+                            );
+                        }
                         let prev_bool_cps = self.in_bool_obligation_cps.replace(true);
                         let noop_cont = |_: VirExpr,
                                          _: Option<&Expr>,
@@ -6664,15 +7770,26 @@ impl<'a> VirLowerer<'a> {
                                 on_break: &noop_cont,
                                 on_next: &eval_preserve,
                             };
-                            let goal = self.lower_stmts_cps(
+                            let mut goal = self.lower_stmts_cps(
                                 body,
-                                &head_env,
+                                &after_cond_env,
                                 local_types,
                                 &VirExpr::Unit,
                                 &noop_cont,
                                 &eval_preserve,
                                 Some(&lk),
                             );
+                            if cond_has_next {
+                                goal = VirExpr::and(
+                                    eval_preserve(
+                                        VirExpr::Unit,
+                                        None,
+                                        &after_cond_env,
+                                        local_types,
+                                    ),
+                                    goal,
+                                );
+                            }
                             out.extra.push(ExtraCheck {
                                 name_suffix: "loop_inv_preserve".to_string(),
                                 kind: ObligationKind::LoopInvariantPreserve,
@@ -6705,7 +7822,7 @@ impl<'a> VirLowerer<'a> {
                             };
                             let mut goal = self.lower_stmts_cps(
                                 body,
-                                &head_env,
+                                &after_cond_env,
                                 local_types,
                                 &VirExpr::Unit,
                                 &noop_cont,
@@ -6714,7 +7831,7 @@ impl<'a> VirLowerer<'a> {
                             );
                             if cond_has_next {
                                 goal = VirExpr::and(
-                                    eval_dec(VirExpr::Unit, None, &head_env, local_types),
+                                    eval_dec(VirExpr::Unit, None, &after_cond_env, local_types),
                                     goal,
                                 );
                             }
@@ -6751,10 +7868,25 @@ impl<'a> VirLowerer<'a> {
                             let exit_cond =
                                 self.lower_expr_internal(cond, None, local_env, local_types);
                             guards.push(VirExpr::not(exit_cond));
+                            self.havoc_mut_calls_in_expr(cond, local_env);
+                            for v in &cond_mod {
+                                local_env.insert(
+                                    v.clone(),
+                                    VirExpr::Opaque(self.fresh_tmp(&format!("post_cond_{v}"))),
+                                );
+                            }
                         } else {
                             let mut all_mod = HashSet::new();
-                            collect_modified_vars_in_expr(cond, &mut all_mod);
-                            collect_modified_vars_in_stmts(body, &mut all_mod);
+                            collect_modified_vars_in_expr_with_muts(
+                                cond,
+                                Some(&self.mutating_self_fns),
+                                &mut all_mod,
+                            );
+                            collect_modified_vars_in_stmts_with_muts(
+                                body,
+                                Some(&self.mutating_self_fns),
+                                &mut all_mod,
+                            );
                             for v in &all_mod {
                                 local_env.insert(
                                     v.clone(),
@@ -6765,8 +7897,16 @@ impl<'a> VirLowerer<'a> {
                     } else {
                         // Loop without invariants: soundly havoc all modified variables
                         let mut modified = HashSet::new();
-                        collect_modified_vars_in_expr(cond, &mut modified);
-                        collect_modified_vars_in_stmts(body, &mut modified);
+                        collect_modified_vars_in_expr_with_muts(
+                            cond,
+                            Some(&self.mutating_self_fns),
+                            &mut modified,
+                        );
+                        collect_modified_vars_in_stmts_with_muts(
+                            body,
+                            Some(&self.mutating_self_fns),
+                            &mut modified,
+                        );
 
                         let mut loop_env = local_env.clone();
                         for v in &modified {
@@ -6777,8 +7917,11 @@ impl<'a> VirLowerer<'a> {
                         }
                         let mut loop_types = local_types.clone();
                         let while_saved = guards.len();
+                        let pre_cond_env = loop_env.clone();
+                        let pre_cond_types = loop_types.clone();
                         self.collect_body_checks(cond, guards, &mut loop_env, &mut loop_types, out);
-                        let cond_vir = self.lower_expr_internal(cond, None, &loop_env, &loop_types);
+                        let cond_vir =
+                            self.lower_expr_internal(cond, None, &pre_cond_env, &pre_cond_types);
                         guards.push(cond_vir);
                         let _ = self.collect_body_checks_block(
                             body,
@@ -6802,9 +7945,11 @@ impl<'a> VirLowerer<'a> {
                     iter,
                     body,
                 } => {
+                    let pre_iter_env = local_env.clone();
+                    let pre_iter_types = local_types.clone();
                     self.collect_body_checks(iter, guards, local_env, local_types, out);
 
-                    // Lower range bounds BEFORE havocing loop variables
+                    // Lower range bounds from pre-iter state BEFORE havocing loop variables
                     let range_bounds = match (&pattern, &iter.kind) {
                         (
                             Pattern::Ident(var_name),
@@ -6814,19 +7959,28 @@ impl<'a> VirLowerer<'a> {
                                 inclusive,
                             },
                         ) => {
-                            let s = start
-                                .as_deref()
-                                .map(|e| self.lower_expr_internal(e, None, local_env, local_types));
-                            let e = end
-                                .as_deref()
-                                .map(|e| self.lower_expr_internal(e, None, local_env, local_types));
+                            let s = start.as_deref().map(|e| {
+                                self.lower_expr_internal(e, None, &pre_iter_env, &pre_iter_types)
+                            });
+                            let e = end.as_deref().map(|e| {
+                                self.lower_expr_internal(e, None, &pre_iter_env, &pre_iter_types)
+                            });
                             Some((var_name.clone(), s, e, *inclusive))
                         }
                         _ => None,
                     };
 
                     let mut modified = HashSet::new();
-                    collect_modified_vars_in_stmts(body, &mut modified);
+                    collect_modified_vars_in_expr_with_muts(
+                        iter,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
+                    collect_modified_vars_in_stmts_with_muts(
+                        body,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
                     let mut pat_vars = Vec::new();
                     collect_pattern_idents(pattern, &mut pat_vars);
 
@@ -6882,7 +8036,11 @@ impl<'a> VirLowerer<'a> {
                 StmtKind::Defer(body) => {
                     // Defer executes at scope exit, after subsequent statements may have modified vars
                     let mut later_modified = HashSet::new();
-                    collect_modified_vars_in_stmts(&stmts[idx + 1..], &mut later_modified);
+                    collect_modified_vars_in_stmts_with_muts(
+                        &stmts[idx + 1..],
+                        Some(&self.mutating_self_fns),
+                        &mut later_modified,
+                    );
                     let mut defer_env = local_env.clone();
                     for v in &later_modified {
                         defer_env.insert(
@@ -6900,6 +8058,7 @@ impl<'a> VirLowerer<'a> {
                     );
                 }
                 StmtKind::Proof(body) => {
+                    let prev_spec = self.in_spec_fn.replace(true);
                     let mut p_env = local_env.clone();
                     let mut p_types = local_types.clone();
                     for p_stmt in body {
@@ -6912,6 +8071,7 @@ impl<'a> VirLowerer<'a> {
                         &mut p_types,
                         out,
                     );
+                    self.in_spec_fn.set(prev_spec);
                 }
             }
         }
@@ -7191,24 +8351,38 @@ impl<'a> VirLowerer<'a> {
             ExprKind::Path { base, member } => {
                 if let ExprKind::Ident(b) = &base.kind {
                     match (b.as_str(), member.as_str()) {
-                        ("Int64" | "Int" | "ISize", "MIN") => return VirExpr::Int(i64_min()),
-                        ("Int64" | "Int" | "ISize", "MAX") => return VirExpr::Int(i64_max()),
-                        ("UInt64" | "UInt" | "Size" | "USize", "MAX") => {
+                        ("Int128" | "I128", "MIN") => {
+                            return VirExpr::Int(BigInt::from_i128(i128::MIN));
+                        }
+                        ("Int128" | "I128", "MAX") => {
+                            return VirExpr::Int(BigInt::from_i128(i128::MAX));
+                        }
+                        ("UInt128" | "U128", "MAX") => {
+                            return VirExpr::Int(BigInt::from_u128(u128::MAX));
+                        }
+                        ("UInt128" | "U128", "MIN") => return VirExpr::int(0),
+                        ("Int64" | "I64" | "Int" | "ISize", "MIN") => return VirExpr::Int(i64_min()),
+                        ("Int64" | "I64" | "Int" | "ISize", "MAX") => return VirExpr::Int(i64_max()),
+                        ("UInt64" | "U64" | "UInt" | "Size" | "USize", "MAX") => {
                             return VirExpr::Int(u64_max());
                         }
-                        ("UInt64" | "UInt" | "Size" | "USize", "MIN") => return VirExpr::int(0),
-                        ("Int32", "MIN") => return VirExpr::int(i32::MIN as i64),
-                        ("Int32", "MAX") => return VirExpr::int(i32::MAX as i64),
-                        ("UInt32", "MAX") => return VirExpr::Int(BigInt::from_u64(u32::MAX as u64)),
-                        ("UInt32", "MIN") => return VirExpr::int(0),
-                        ("Int16", "MIN") => return VirExpr::int(i16::MIN as i64),
-                        ("Int16", "MAX") => return VirExpr::int(i16::MAX as i64),
-                        ("UInt16", "MAX") => return VirExpr::int(u16::MAX as i64),
-                        ("UInt16", "MIN") => return VirExpr::int(0),
-                        ("Int8", "MIN") => return VirExpr::int(-128),
-                        ("Int8", "MAX") => return VirExpr::int(127),
-                        ("UInt8", "MAX") => return VirExpr::int(255),
-                        ("UInt8", "MIN") => return VirExpr::int(0),
+                        ("UInt64" | "U64" | "UInt" | "Size" | "USize", "MIN") => {
+                            return VirExpr::int(0)
+                        }
+                        ("Int32" | "I32", "MIN") => return VirExpr::int(i32::MIN as i64),
+                        ("Int32" | "I32", "MAX") => return VirExpr::int(i32::MAX as i64),
+                        ("UInt32" | "U32", "MAX") => {
+                            return VirExpr::Int(BigInt::from_u64(u32::MAX as u64))
+                        }
+                        ("UInt32" | "U32", "MIN") => return VirExpr::int(0),
+                        ("Int16" | "I16", "MIN") => return VirExpr::int(i16::MIN as i64),
+                        ("Int16" | "I16", "MAX") => return VirExpr::int(i16::MAX as i64),
+                        ("UInt16" | "U16", "MAX") => return VirExpr::int(u16::MAX as i64),
+                        ("UInt16" | "U16", "MIN") => return VirExpr::int(0),
+                        ("Int8" | "I8", "MIN") => return VirExpr::int(-128),
+                        ("Int8" | "I8", "MAX") => return VirExpr::int(127),
+                        ("UInt8" | "U8" | "Byte", "MAX") => return VirExpr::int(255),
+                        ("UInt8" | "U8" | "Byte", "MIN") => return VirExpr::int(0),
                         _ => {}
                     }
                     if self.enums.contains_key(b) {
@@ -7253,7 +8427,61 @@ impl<'a> VirLowerer<'a> {
                         return seq_sum;
                     }
                 }
-                if field == "to_int" || field == "to_i128" || field == "to_u64_exact" || field == "to_i64_exact" {
+                if field == "to_int"
+                    || field == "to_i128"
+                    || field == "to_u64_exact"
+                    || field == "to_i64_exact"
+                {
+                    let non_int = matches!(
+                        self.infer_expr_ty(base, var_types).as_ref().map(|t| t.base_ty()),
+                        Some(
+                            Ty::Float64
+                                | Ty::Float32
+                                | Ty::String
+                                | Ty::Str
+                                | Ty::Bytes
+                                | Ty::Bool
+                                | Ty::Char
+                        )
+                    );
+                    if !non_int {
+                        return self.lower_expr_with_consts(
+                            base,
+                            self_replacement,
+                            env,
+                            var_types,
+                            active_consts,
+                        );
+                    }
+                }
+                let lossless_widen = matches!(
+                    (
+                        field.as_str(),
+                        self.infer_expr_ty(base, var_types)
+                            .as_ref()
+                            .map(|t| t.base_ty()),
+                    ),
+                    ("to_u16", Some(Ty::UInt8))
+                        | ("to_u32", Some(Ty::UInt8 | Ty::UInt16))
+                        | (
+                            "to_u64" | "to_size" | "to_usize",
+                            Some(Ty::UInt8 | Ty::UInt16 | Ty::UInt32)
+                        )
+                        | ("to_i16", Some(Ty::Int8 | Ty::UInt8))
+                        | ("to_i32", Some(Ty::Int8 | Ty::UInt8 | Ty::Int16 | Ty::UInt16))
+                        | (
+                            "to_i64",
+                            Some(
+                                Ty::Int8
+                                    | Ty::UInt8
+                                    | Ty::Int16
+                                    | Ty::UInt16
+                                    | Ty::Int32
+                                    | Ty::UInt32
+                            ),
+                        )
+                );
+                if lossless_widen {
                     return self.lower_expr_with_consts(
                         base,
                         self_replacement,
@@ -7317,10 +8545,19 @@ impl<'a> VirLowerer<'a> {
             ExprKind::Call { callee, args, .. } => {
                 if let ExprKind::Ident(name) = &callee.kind {
                     if name == "old" && args.len() == 1 {
+                        // Preserve alpha-renamed quantifier bindings (`__q_*`) inside `old(...)`
+                        // while clearing local SSA bindings so `old(x)` refers to entry-state `x`.
+                        let q_env: HashMap<String, VirExpr> = env
+                            .iter()
+                            .filter(|(_, v)| {
+                                matches!(v, VirExpr::Var(vn) if vn.starts_with("__q_"))
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
                         return self.lower_expr_with_consts(
                             &args[0].value,
                             self_replacement,
-                            &HashMap::new(),
+                            &q_env,
                             var_types,
                             active_consts,
                         );
@@ -8000,7 +9237,20 @@ impl<'a> VirLowerer<'a> {
                     );
                     return Some((VirExpr::eq(scrut.clone(), cv), Vec::new()));
                 }
-                let tag = path.join("::");
+                let tag = if path.len() == 1 {
+                    let vname = &path[0];
+                    match scrut_ty.map(|t| t.base_ty()) {
+                        Some(Ty::Enum(en)) => format!("{en}::{vname}"),
+                        Some(Ty::Option(_)) if vname == "Some" || vname == "None" => vname.clone(),
+                        Some(Ty::Result(_, _)) if vname == "Ok" || vname == "Err" => vname.clone(),
+                        _ if matches!(vname.as_str(), "Some" | "None" | "Ok" | "Err") => {
+                            vname.clone()
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    path.join("::")
+                };
                 let mut cond = VirExpr::is_variant(scrut.clone(), tag.clone());
                 let mut bindings = Vec::new();
                 for (idx, arg_pat) in args.iter().enumerate() {
@@ -8034,6 +9284,81 @@ impl<'a> VirLowerer<'a> {
 enum LValueStep<'a> {
     Field(String),
     Index(&'a Expr),
+}
+
+#[derive(Clone)]
+enum ResolvedLValueStep {
+    Field(String),
+    Index(VirExpr),
+}
+
+fn vir_expr_mentions_any(expr: &VirExpr, names: &HashSet<String>) -> bool {
+    match expr {
+        VirExpr::Var(v) => names.contains(v),
+        VirExpr::Int(_) | VirExpr::Bool(_) | VirExpr::Unit | VirExpr::Opaque(_) => false,
+        VirExpr::Not(e)
+        | VirExpr::Neg(e)
+        | VirExpr::IsVariant { expr: e, .. }
+        | VirExpr::CtorArg { expr: e, .. }
+        | VirExpr::Field { base: e, .. } => vir_expr_mentions_any(e, names),
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b)
+        | VirExpr::Select { array: a, index: b }
+        | VirExpr::CountBool { array: a, len: b, .. }
+        | VirExpr::SeqSum { array: a, len: b, .. } => {
+            vir_expr_mentions_any(a, names) || vir_expr_mentions_any(b, names)
+        }
+        VirExpr::Ite(cond, then_e, else_e) => {
+            vir_expr_mentions_any(cond, names)
+                || vir_expr_mentions_any(then_e, names)
+                || vir_expr_mentions_any(else_e, names)
+        }
+        VirExpr::Let { name, val, body } => {
+            vir_expr_mentions_any(val, names)
+                || (!names.contains(name) && vir_expr_mentions_any(body, names))
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            vir_expr_mentions_any(array, names)
+                || vir_expr_mentions_any(index, names)
+                || vir_expr_mentions_any(value, names)
+        }
+        VirExpr::ForallRange { var, lo, hi, body } => {
+            vir_expr_mentions_any(lo, names)
+                || vir_expr_mentions_any(hi, names)
+                || (!names.contains(var) && vir_expr_mentions_any(body, names))
+        }
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            args.iter().any(|a| vir_expr_mentions_any(a, names))
+        }
+        VirExpr::StructLit { fields, .. } => {
+            fields.iter().any(|(_, v)| vir_expr_mentions_any(v, names))
+        }
+        VirExpr::StructUpdate { base, updates } => {
+            vir_expr_mentions_any(base, names)
+                || updates.iter().any(|(_, v)| vir_expr_mentions_any(v, names))
+        }
+    }
 }
 
 fn extract_lvalue_path(expr: &Expr) -> Option<(String, Vec<LValueStep<'_>>)> {
@@ -8510,10 +9835,12 @@ fn ty_owner_name(ty: &Ty) -> Option<String> {
     match ty.base_ty() {
         Ty::Struct { name, .. } => Some(name.clone()),
         Ty::Enum(name) => Some(name.clone()),
+        Ty::Int128 => Some("Int128".to_string()),
         Ty::Int64 => Some("Int64".to_string()),
         Ty::Int32 => Some("Int32".to_string()),
         Ty::Int16 => Some("Int16".to_string()),
         Ty::Int8 => Some("Int8".to_string()),
+        Ty::UInt128 => Some("UInt128".to_string()),
         Ty::UInt64 => Some("UInt64".to_string()),
         Ty::UInt32 => Some("UInt32".to_string()),
         Ty::UInt16 => Some("UInt16".to_string()),
@@ -8533,6 +9860,8 @@ fn format_type_owner(ty: &TypeExpr) -> String {
 
 fn int_min_max_for_ty(ty: &Ty) -> Option<(BigInt, BigInt)> {
     match ty {
+        Ty::UInt128 => Some((BigInt::zero(), BigInt::from_u128(u128::MAX))),
+        Ty::Int128 => Some((BigInt::from_i128(i128::MIN), BigInt::from_i128(i128::MAX))),
         Ty::UInt64 => Some((BigInt::zero(), u64_max())),
         Ty::Int64 => Some((i64_min(), i64_max())),
         Ty::UInt32 => Some((BigInt::zero(), BigInt::from_u64(u32::MAX as u64))),
@@ -8894,8 +10223,14 @@ fn collect_modified_vars_in_expr_with_muts(
                 _ => {}
             }
         }
-        ExprKind::TrustedBlock { body, .. } => {
+        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
             collect_modified_vars_in_stmts_with_muts(body, mut_fns, out);
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                collect_modified_vars_in_stmts_with_muts(&arm.body, mut_fns, out);
+            }
+            collect_modified_vars_in_stmts_with_muts(fallback, mut_fns, out);
         }
         _ => {}
     }
@@ -9130,7 +10465,18 @@ fn expr_scan_loop_ctrl(expr: &Expr) -> (bool, bool) {
             }
             (b, n)
         }
-        ExprKind::TrustedBlock { body, .. } => stmts_scan_loop_ctrl(body),
+        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+            stmts_scan_loop_ctrl(body)
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            let (mut b, mut n) = stmts_scan_loop_ctrl(fallback);
+            for arm in arms {
+                let (ab, an) = stmts_scan_loop_ctrl(&arm.body);
+                b |= ab;
+                n |= an;
+            }
+            (b, n)
+        }
         _ => (false, false),
     }
 }
@@ -9223,7 +10569,12 @@ fn expr_can_return(expr: &Expr) -> bool {
             StringPart::Expr(e) => expr_can_return(e),
             StringPart::Literal(_) => false,
         }),
-        ExprKind::TrustedBlock { body, .. } => stmts_can_return(body),
+        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+            stmts_can_return(body)
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            stmts_can_return(fallback) || arms.iter().any(|a| stmts_can_return(&a.body))
+        }
         _ => false,
     }
 }

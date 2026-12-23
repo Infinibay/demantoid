@@ -2,11 +2,11 @@
 //! machine code generation pipeline for Demantoid.
 //!
 //! Pipeline stages:
-//! 1. Pre-optimization IR line counting, optional unoptimized `.ll` dump, and RAII temp file setup.
+//! 1. Pre-optimization IR line counting, optional unoptimized `.ll` dump, and private RAII temp dir setup.
 //! 2. Target CPU & feature resolution (`resolved_cpu` / `resolved_features`) with LLVM 23 normalization.
-//! 3. Native runtime (and Full-LTO C source) bitcode caching & linking via `clang -emit-llvm` + `llvm-link`.
+//! 3. Full-LTO user C source bitcode linking (`clang -emit-llvm` + `llvm-link`) + pure-Rust `demantoid-rt` staticlib.
 //! 4. Middle-end IR optimization via LLVM 23 `opt` across all 6 supported architectures.
-//! 5. Target machine codegen via `llc` (assembly or object file) and native linking via `clang` (`ld.lld`).
+//! 5. Target machine codegen via `llc` (assembly or object file) and native linking via `clang`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -67,6 +67,28 @@ fn find_workspace_root(hint: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+fn newest_rt_source_mtime(root: &Path) -> SystemTime {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    let rt_dir = root.join("crates").join("demantoid-rt");
+    let mut stack = vec![rt_dir.join("Cargo.toml"), rt_dir.join("src")];
+    while let Some(p) = stack.pop() {
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&p) {
+                    for entry in rd.flatten() {
+                        stack.push(entry.path());
+                    }
+                }
+            } else if let Ok(m) = meta.modified() {
+                if m > newest {
+                    newest = m;
+                }
+            }
+        }
+    }
+    newest
+}
+
 /// Locates (or lazily builds) the pure-Rust `demantoid-rt` staticlib (`libdemantoid_rt.a`).
 pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf> {
     if let Ok(override_path) = std::env::var("DM_RT_LIB") {
@@ -79,6 +101,7 @@ pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf
     let lib_name = rt_lib_filename();
 
     if let Some(root) = find_workspace_root(workspace_hint) {
+        let src_mtime = newest_rt_source_mtime(&root);
         let candidates = [
             root.join("target").join("release").join(lib_name),
             root.join("target").join("debug").join(lib_name),
@@ -87,13 +110,16 @@ pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf
                 .join("release")
                 .join(lib_name),
         ];
-        // Pick the most recently modified prebuilt staticlib (preferring release on ties).
+        // Pick the most recently modified fresh prebuilt staticlib (not older than rt sources).
         let mut best: Option<(SystemTime, PathBuf)> = None;
         for cand in candidates {
             if cand.is_file() {
                 let mtime = std::fs::metadata(&cand)
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
+                if mtime < src_mtime {
+                    continue;
+                }
                 let replace = match &best {
                     None => true,
                     Some((best_t, _)) => mtime > *best_t,
@@ -108,13 +134,19 @@ pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf
         }
 
         // Auto-build into an isolated cache dir so it never deadlocks with an outer `cargo` lock.
+        // Capture output instead of inheriting stdout so `dm lsp` / callers never get corrupted.
         let _guard = RT_BUILD_MU.lock().unwrap_or_else(|e| e.into_inner());
         let cache_dir = root.join("target").join("dm-rt-cache");
         let built = cache_dir.join("release").join(lib_name);
         if built.is_file() {
-            return Some(built);
+            let mtime = std::fs::metadata(&built)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            if mtime >= src_mtime {
+                return Some(built);
+            }
         }
-        let status = Command::new("cargo")
+        let out = Command::new("cargo")
             .arg("build")
             .arg("-p")
             .arg("demantoid-rt")
@@ -122,8 +154,8 @@ pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf
             .arg("--target-dir")
             .arg(&cache_dir)
             .current_dir(&root)
-            .status();
-        if status.is_ok_and(|s| s.success()) && built.is_file() {
+            .output();
+        if out.is_ok_and(|o| o.status.success()) && built.is_file() {
             return Some(built);
         }
     }
@@ -172,19 +204,51 @@ impl Default for EmitTargets<'_> {
     }
 }
 
-/// RAII guard that deterministically removes all temporary files on scope exit,
-/// including on early error returns.
+/// RAII guard that creates a private (mode 0700 on Unix) temporary directory
+/// and deterministically removes all temporary files on scope exit.
 struct TempFileGuard {
+    dir: PathBuf,
     paths: Vec<PathBuf>,
 }
 
 impl TempFileGuard {
     fn new() -> Self {
-        Self { paths: Vec::new() }
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = PIPELINE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = base.join(format!("dm_build_{pid}_{seq}_{nanos:x}"));
+            let created = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new().mode(0o700).create(&dir)
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir(&dir)
+                }
+            };
+            if created.is_ok() {
+                return Self {
+                    dir,
+                    paths: Vec::new(),
+                };
+            }
+        }
+        Self {
+            dir: base,
+            paths: Vec::new(),
+        }
     }
 
     fn make_temp(&mut self, prefix: &str, ext: &str) -> PathBuf {
-        let path = unique_temp_path(prefix, ext);
+        let seq = PIPELINE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = self.dir.join(format!("{prefix}_{seq}.{ext}"));
         self.paths.push(path.clone());
         path
     }
@@ -195,12 +259,40 @@ impl Drop for TempFileGuard {
         for path in &self.paths {
             let _ = std::fs::remove_file(path);
         }
+        if self.dir != std::env::temp_dir() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
-fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
-    let seq = PIPELINE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{prefix}_{}_{}.{}", std::process::id(), seq, ext))
+fn validate_link_inputs(link_cfg: &LinkConfig) -> Result<(), Vec<Diagnostic>> {
+    for lib in link_cfg.link_libs.iter().chain(link_cfg.auto_libs.iter()) {
+        if lib.is_empty()
+            || lib.starts_with('-')
+            || lib.contains('\0')
+            || lib.chars().any(char::is_whitespace)
+        {
+            return Err(diag(format!(
+                "invalid library name `{lib}` (must not start with `-` or contain whitespace)"
+            )));
+        }
+    }
+    for dir in &link_cfg.link_dirs {
+        if dir.is_empty() || dir.starts_with('-') || dir.contains('\0') {
+            return Err(diag(format!(
+                "invalid library search directory `{dir}` (must not start with `-`)"
+            )));
+        }
+    }
+    for src in &link_cfg.c_sources {
+        let s = src.to_string_lossy();
+        if s.starts_with('-') || s.contains('\0') {
+            return Err(diag(format!(
+                "invalid C/object input path `{s}` (must not start with `-`)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn diag(msg: impl Into<String>) -> Vec<Diagnostic> {
@@ -400,7 +492,8 @@ fn compile_c_to_bc(
     use_fast_math: bool,
 ) -> Result<(), Vec<Diagnostic>> {
     let mut cmd = Command::new("clang");
-    cmd.arg("-std=c11")
+    cmd.arg(format!("--target={}", opt_cfg.target_spec().triple()))
+        .arg("-std=c11")
         .arg(clang_bitcode_opt_flag(opt_cfg.level))
         .arg("-fno-math-errno");
     append_clang_target_args(&mut cmd, opt_cfg.target, cpu, features, use_fast_math);
@@ -491,6 +584,7 @@ pub fn run_llvm_pipeline(
     emit: &EmitTargets<'_>,
     stats: &mut OptStats,
 ) -> Result<(), Vec<Diagnostic>> {
+    validate_link_inputs(link_cfg)?;
     let mut temps = TempFileGuard::new();
 
     // -------------------------------------------------------------------------
@@ -688,7 +782,9 @@ pub fn run_llvm_pipeline(
             &mut llc_cmd,
             &format!("emit assembly for {}", spec.triple()),
         )?;
-        return Ok(());
+        if emit.output_path.as_os_str().is_empty() || emit.output_path == asm_path {
+            return Ok(());
+        }
     }
 
     if spec.supports_native_host_link() {
@@ -708,7 +804,8 @@ pub fn run_llvm_pipeline(
         )?;
 
         let mut link_cmd = Command::new("clang");
-        if has_lld() {
+        link_cmd.arg(format!("--target={}", spec.triple()));
+        if matches!(spec.os, TargetOs::Linux | TargetOs::Freebsd) && has_lld() {
             link_cmd.arg("-fuse-ld=lld");
         }
         link_cmd.arg(&obj_path);

@@ -16,7 +16,7 @@ struct FixedSlab[const BLOCK_SIZE: Size, const CAPACITY: Size]
   used: FixedArray[Bool, CAPACITY]
   free_count: Size
 
-  invariant BLOCK_SIZE >= 8 && CAPACITY > 0
+  invariant BLOCK_SIZE >= 8 && BLOCK_SIZE <= 1048576 && CAPACITY > 0 && CAPACITY <= 1048576
   invariant @free_count <= CAPACITY
   invariant @free_count == @used.view.count(|u| !u)
 end
@@ -68,7 +68,7 @@ impl[const BLOCK_SIZE: Size, const CAPACITY: Size] FixedSlab[BLOCK_SIZE, CAPACIT
     requires @used[tok.index]
 
     start = tok.index * BLOCK_SIZE
-    @memory.slice_mut(start .. start + BLOCK_SIZE)
+    @memory.slice_mut(start ... start + BLOCK_SIZE)
   end
 
   # `take tok` consume el token: garantiza a nivel de tipos que NO hay use-after-free ni double-free

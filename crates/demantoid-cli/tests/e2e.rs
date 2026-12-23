@@ -41,7 +41,7 @@ fn checks_all_62_std_modules() {
     let mut std_files = Vec::new();
     collect_dm_files_recursive(&root.join("std"), &mut std_files);
     std_files.sort();
-    assert_eq!(std_files.len(), 62, "expected 62 std/**/*.dm modules");
+    assert_eq!(std_files.len(), 63, "expected 63 std/**/*.dm modules");
 
     for f in std_files {
         let out = Command::new(&dm)
@@ -67,7 +67,7 @@ fn imports_all_62_std_modules_together_with_zero_collisions() {
     let mut std_files = Vec::new();
     collect_dm_files_recursive(&root.join("std"), &mut std_files);
     std_files.sort();
-    assert_eq!(std_files.len(), 62);
+    assert_eq!(std_files.len(), 63);
 
     let mut src = String::from("module TotalImportE2e\n\n");
     for f in &std_files {
@@ -3056,6 +3056,128 @@ end
     );
     assert!(stdout.contains("running 1 test file(s)"), "stdout:\n{stdout}");
     assert!(stdout.contains("1 passed; 0 failed"), "stdout:\n{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_regression_module_qualified_array_generic_instantiation() {
+    // Regression for Infinibay/Hyperion bug:
+    // `Array[mod_abi.Entry].new` and `arr[0]` on an array of a module-qualified struct
+    // must parse as generic type instantiation (never `Index(Array, mod.Type)`) and never
+    // emit fallback `ptr 0` in LLVM IR.
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("dm_e2e_mod_qual_arr_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let abi_file = dir.join("kvm_abi.dm");
+    let main_file = dir.join("main.dm");
+    let ir_file = dir.join("unopt.ll");
+    let bin_file = dir.join("app_bin");
+
+    std::fs::write(
+        &abi_file,
+        r#"module KvmAbi
+
+pub struct KvmCpuidEntry2
+  function: UInt32
+  index: UInt32
+  flags: UInt32
+  eax: UInt32
+  ebx: UInt32
+  ecx: UInt32
+  edx: UInt32
+end
+
+pub def make_entry(fn_id: UInt32, eax_val: UInt32) -> KvmCpuidEntry2
+  KvmCpuidEntry2(
+    function: fn_id,
+    index: 0_u32,
+    flags: 1_u32,
+    eax: eax_val,
+    ebx: 2_u32,
+    ecx: 3_u32,
+    edx: 4_u32,
+  )
+end
+
+pub def clone_entry(e: KvmCpuidEntry2, bump: Bool) -> KvmCpuidEntry2
+  KvmCpuidEntry2(
+    function: e.function,
+    index: e.index,
+    flags: e.flags,
+    eax: bump ? e.eax + 10_u32 : e.eax,
+    ebx: e.ebx,
+    ecx: e.ecx,
+    edx: e.edx,
+  )
+end
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &main_file,
+        r#"module HyperionRepro
+
+import kvm_abi
+
+pub def supported_cpuid(fd: Int32) -> Array[kvm_abi.KvmCpuidEntry2]
+  return Array[kvm_abi.KvmCpuidEntry2].new if fd < 0_i32
+  out = Array[kvm_abi.KvmCpuidEntry2].new
+  out.push!(kvm_abi.make_entry(7_u32, 42_u32))
+  out
+end
+
+def main -> Int64
+  empty = supported_cpuid(-1_i32)
+  assert empty.len == 0
+  entries = supported_cpuid(3_i32)
+  assert entries.len == 1
+  cloned = kvm_abi.clone_entry(entries[0], true)
+  assert cloned.function == 7_u32 && cloned.eax == 52_u32
+  puts "MOD_QUAL_ARR_OK:#{cloned.function}:#{cloned.eax}"
+  0
+end
+"#,
+    )
+    .unwrap();
+
+    let build = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "build",
+            main_file.to_str().unwrap(),
+            "--emit-llvm-unopt",
+            ir_file.to_str().unwrap(),
+            "-o",
+            bin_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dm build mod qual array repro");
+    assert!(
+        build.status.success(),
+        "dm build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let ir_text = std::fs::read_to_string(&ir_file).unwrap();
+    assert!(
+        !ir_text.contains("ptr 0"),
+        "LLVM IR must never contain fallback `ptr 0`"
+    );
+
+    let run = Command::new(&bin_file).output().expect("run compiled binary");
+    assert!(
+        run.status.success(),
+        "binary failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(out.trim(), "MOD_QUAL_ARR_OK:7:52");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

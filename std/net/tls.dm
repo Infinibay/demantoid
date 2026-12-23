@@ -48,6 +48,7 @@ extern_spec("ssl", link: "ssl")
   def ssl_write(s: RawPtr, buf: RawPtr, num: Int32) -> Int32 as "SSL_write"
   def ssl_shutdown(s: RawPtr) -> Int32 as "SSL_shutdown"
   def ssl_get_version(s: RawPtr) -> CStr as "SSL_get_version"
+  def ssl_get1_peer_certificate(s: RawPtr) -> RawPtr as "SSL_get1_peer_certificate"
   def ssl_get_verify_result(s: RawPtr) -> Int64 as "SSL_get_verify_result"
   def ssl_get_error(s: RawPtr, ret: Int32) -> Int32 as "SSL_get_error"
 end
@@ -62,7 +63,7 @@ extern_spec("ssl", link: "libssl")
   def ssl_ctx_load_verify_file(ctx: RawPtr, file: CStr) -> Int32 as "SSL_CTX_load_verify_file"
   def ssl_ctx_load_verify_dir(ctx: RawPtr, dir: CStr) -> Int32 as "SSL_CTX_load_verify_dir"
   def ssl_ctx_set_verify(ctx: RawPtr, mode: Int32, cb: RawPtr) as "SSL_CTX_set_verify"
-  def ssl_ctx_ctrl(ctx: RawPtr, cmd: Int32, larg: Int64, parg: RawPtr) -> Int64 as "SSL_CTX_ctrl"
+  def ssl_ctx_ctrl(ctx: RawPtr, cmd: Int32, larg: Int32, parg: RawPtr) -> Int32 as "SSL_CTX_ctrl"
   def ssl_ctx_use_certificate_chain_file(ctx: RawPtr, file: CStr) -> Int32 as "SSL_CTX_use_certificate_chain_file"
   def ssl_ctx_use_private_key_file(ctx: RawPtr, file: CStr, ftype: Int32) -> Int32 as "SSL_CTX_use_PrivateKey_file"
   def ssl_ctx_use_certificate(ctx: RawPtr, x: RawPtr) -> Int32 as "SSL_CTX_use_certificate"
@@ -75,7 +76,7 @@ extern_spec("ssl", link: "libssl")
   def ssl_new(ctx: RawPtr) -> RawPtr as "SSL_new"
   def ssl_free(s: RawPtr) as "SSL_free"
   def ssl_set_fd(s: RawPtr, fd: Int32) -> Int32 as "SSL_set_fd"
-  def ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: CStr) -> Int64 as "SSL_ctrl"
+  def ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int32, parg: CStr) -> Int32 as "SSL_ctrl"
   def ssl_set1_host(s: RawPtr, host: CStr) -> Int32 as "SSL_set1_host"
   def ssl_get0_param(s: RawPtr) -> RawPtr as "SSL_get0_param"
   def ssl_connect(s: RawPtr) -> Int32 as "SSL_connect"
@@ -84,7 +85,8 @@ extern_spec("ssl", link: "libssl")
   def ssl_write(s: RawPtr, buf: RawPtr, num: Int32) -> Int32 as "SSL_write"
   def ssl_shutdown(s: RawPtr) -> Int32 as "SSL_shutdown"
   def ssl_get_version(s: RawPtr) -> CStr as "SSL_get_version"
-  def ssl_get_verify_result(s: RawPtr) -> Int64 as "SSL_get_verify_result"
+  def ssl_get1_peer_certificate(s: RawPtr) -> RawPtr as "SSL_get1_peer_certificate"
+  def ssl_get_verify_result(s: RawPtr) -> Int32 as "SSL_get_verify_result"
   def ssl_get_error(s: RawPtr, ret: Int32) -> Int32 as "SSL_get_error"
 end
 
@@ -105,8 +107,8 @@ end
 #[cfg(windows)]
 extern_spec("crypto", link: "libcrypto")
   def err_clear_error as "ERR_clear_error"
-  def err_get_error -> UInt64 as "ERR_get_error"
-  def err_error_string_n(e: UInt64, buf: RawPtr, len: Size) as "ERR_error_string_n"
+  def err_get_error -> UInt32 as "ERR_get_error"
+  def err_error_string_n(e: UInt32, buf: RawPtr, len: Size) as "ERR_error_string_n"
   def bio_new_mem_buf(buf: RawPtr, len: Int32) -> RawPtr as "BIO_new_mem_buf"
   def bio_free(b: RawPtr) -> Int32 as "BIO_free"
   def pem_read_bio_x509(bp: RawPtr, x: RawPtr, cb: RawPtr, u: RawPtr) -> RawPtr as "PEM_read_bio_X509"
@@ -114,6 +116,79 @@ extern_spec("crypto", link: "libcrypto")
   def x509_free(a: RawPtr) as "X509_free"
   def evp_pkey_free(pkey: RawPtr) as "EVP_PKEY_free"
   def x509_verify_param_set1_ip_asc(param: RawPtr, ipasc: CStr) -> Int32 as "X509_VERIFY_PARAM_set1_ip_asc"
+end
+
+#[cfg(unix)]
+def call_ssl_ctx_ctrl(ctx: RawPtr, cmd: Int32, larg: Int64, parg: RawPtr) -> Int64
+  trusted(reason: "Unix LP64 OpenSSL SSL_CTX_ctrl takes C long (64-bit)") do
+    ssl.ssl_ctx_ctrl(ctx, cmd, larg, parg)
+  end
+end
+
+#[cfg(windows)]
+def call_ssl_ctx_ctrl(ctx: RawPtr, cmd: Int32, larg: Int64, parg: RawPtr) -> Int64
+  l32: Int32 = larg
+  trusted(reason: "Windows LLP64 OpenSSL SSL_CTX_ctrl takes C long (32-bit)") do
+    ssl.ssl_ctx_ctrl(ctx, cmd, l32, parg).to_i64
+  end
+end
+
+#[cfg(unix)]
+def call_ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: CStr) -> Int64
+  trusted(reason: "Unix LP64 OpenSSL SSL_ctrl takes C long (64-bit)") do
+    ssl.ssl_ctrl_sni(s, cmd, larg, parg)
+  end
+end
+
+#[cfg(windows)]
+def call_ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: CStr) -> Int64
+  l32: Int32 = larg
+  trusted(reason: "Windows LLP64 OpenSSL SSL_ctrl takes C long (32-bit)") do
+    ssl.ssl_ctrl_sni(s, cmd, l32, parg).to_i64
+  end
+end
+
+#[cfg(unix)]
+def call_ssl_get_verify_result(s: RawPtr) -> Int64
+  trusted(reason: "Unix LP64 OpenSSL SSL_get_verify_result returns C long (64-bit)") do
+    ssl.ssl_get_verify_result(s)
+  end
+end
+
+#[cfg(windows)]
+def call_ssl_get_verify_result(s: RawPtr) -> Int64
+  trusted(reason: "Windows LLP64 OpenSSL SSL_get_verify_result returns C long (32-bit)") do
+    ssl.ssl_get_verify_result(s).to_i64
+  end
+end
+
+#[cfg(unix)]
+def call_err_get_error -> UInt64
+  trusted(reason: "Unix LP64 OpenSSL ERR_get_error returns unsigned long (64-bit)") do
+    crypto.err_get_error
+  end
+end
+
+#[cfg(windows)]
+def call_err_get_error -> UInt64
+  trusted(reason: "Windows LLP64 OpenSSL ERR_get_error returns unsigned long (32-bit)") do
+    crypto.err_get_error.to_u64
+  end
+end
+
+#[cfg(unix)]
+def call_err_error_string_n(code: UInt64, buf: RawPtr, len: Size)
+  trusted(reason: "Unix LP64 OpenSSL ERR_error_string_n takes unsigned long (64-bit)") do
+    crypto.err_error_string_n(code, buf, len)
+  end
+end
+
+#[cfg(windows)]
+def call_err_error_string_n(code: UInt64, buf: RawPtr, len: Size)
+  c32: UInt32 = code.to_u32
+  trusted(reason: "Windows LLP64 OpenSSL ERR_error_string_n takes unsigned long (32-bit)") do
+    crypto.err_error_string_n(c32, buf, len)
+  end
 end
 
 extern_spec("dm_rt")
@@ -177,9 +252,7 @@ end
 def openssl_format_err(code: UInt64) -> String
   buf = Array[UInt8].with_capacity(256_u64)
   buf.resize!(256_u64)
-  trusted(reason: "buf is resized to 256 bytes for ERR_error_string_n NUL-terminated output") do
-    crypto.err_error_string_n(code, buf.as_mut_ptr, 256_u64)
-  end
+  call_err_error_string_n(code, buf.as_mut_ptr, 256_u64)
   sb = StringBuf.with_capacity(128)
   i = 0
   while i < 256
@@ -192,9 +265,7 @@ def openssl_format_err(code: UInt64) -> String
 end
 
 def openssl_last_error(ctx_msg: Str) -> TlsError
-  code = trusted(reason: "ERR_get_error reads and pops the thread-local OpenSSL error queue") do
-    crypto.err_get_error
-  end
+  code = call_err_get_error()
   if code == 0_u64
     TlsError.of(ctx_msg)
   else
@@ -494,7 +565,7 @@ impl Reader for TlsStream
         return Ok(0)
       end
       q_err = trusted(reason: "ERR_get_error checks OpenSSL error queue after SSL_read") do
-        crypto.err_get_error
+        call_err_get_error()
       end
       if ssl_err == SSL_ERROR_SYSCALL && q_err == 0_u64
         return Err(IoError.unexpected_eof("TlsError: unexpected EOF without close_notify (possible TLS truncation)"))
@@ -586,8 +657,8 @@ impl TlsStream
 
     min_ver = config.min_version.to_i64
     _ = trusted(reason: "SSL_CTX_ctrl sets minimum TLS protocol version and auto-retry on valid SSL_CTX") do
-      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_ver, Ffi.null)
-      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_AUTO_RETRY, Ffi.null)
+      _ = call_ssl_ctx_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_ver, Ffi.null)
+      _ = call_ssl_ctx_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_AUTO_RETRY, Ffi.null)
     end
 
     if config.verify_peer
@@ -714,7 +785,7 @@ impl TlsStream
       if !is_ip
         # RFC 6066 §3: SNI MUST contain a DNS hostname, never a literal IPv4/IPv6 address
         _ = trusted(reason: "SSL_ctrl sets SNI DNS hostname using NUL-terminated CStr") do
-          ssl.ssl_ctrl_sni(s, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_HOST_NAME, sni_str.as_cstr)
+          call_ssl_ctrl_sni(s, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_HOST_NAME, sni_str.as_cstr)
         end
       end
       if config.verify_peer
@@ -736,19 +807,25 @@ impl TlsStream
           vparam = trusted(reason: "SSL_get0_param returns borrowed X509_VERIFY_PARAM for active SSL handle") do
             ssl.ssl_get0_param(s)
           end
-          if !Ffi.null?(vparam)
-            rc_ip = trusted(reason: "X509_VERIFY_PARAM_set1_ip_asc validates peer certificate IP SAN") do
-              crypto.x509_verify_param_set1_ip_asc(vparam, ip_clean.as_cstr)
+          if Ffi.null?(vparam)
+            trusted(reason: "freeing SSL and SSL_CTX when SSL_get0_param is null (fail closed)") do
+              ssl.ssl_free(s)
+              ssl.ssl_ctx_free(ctx)
             end
-            if rc_ip != 1_i32
-              err = openssl_last_error("X509_VERIFY_PARAM_set1_ip_asc('#{ip_clean}') failed")
-              trusted(reason: "freeing SSL and SSL_CTX on IP verify setup error") do
-                ssl.ssl_free(s)
-                ssl.ssl_ctx_free(ctx)
-              end
-              close_fd_raw!(raw_fd)
-              return Err(err)
+            close_fd_raw!(raw_fd)
+            return Err(TlsError.of("TLS IP verification failed: SSL_get0_param returned null"))
+          end
+          rc_ip = trusted(reason: "X509_VERIFY_PARAM_set1_ip_asc validates peer certificate IP SAN") do
+            crypto.x509_verify_param_set1_ip_asc(vparam, ip_clean.as_cstr)
+          end
+          if rc_ip != 1_i32
+            err = openssl_last_error("X509_VERIFY_PARAM_set1_ip_asc('#{ip_clean}') failed")
+            trusted(reason: "freeing SSL and SSL_CTX on IP verify setup error") do
+              ssl.ssl_free(s)
+              ssl.ssl_ctx_free(ctx)
             end
+            close_fd_raw!(raw_fd)
+            return Err(err)
           end
         end
       end
@@ -766,9 +843,22 @@ impl TlsStream
     end
 
     if config.verify_peer
-      vr = trusted(reason: "SSL_get_verify_result returns X509_V_OK (0) on verified peer cert") do
-        ssl.ssl_get_verify_result(s)
+      peer_cert = trusted(reason: "SSL_get1_peer_certificate verifies peer actually presented a certificate") do
+        ssl.ssl_get1_peer_certificate(s)
       end
+      if Ffi.null?(peer_cert)
+        trusted(reason: "shutting down and freeing SSL when peer presented no certificate") do
+          ssl.ssl_shutdown(s)
+          ssl.ssl_free(s)
+          ssl.ssl_ctx_free(ctx)
+        end
+        close_fd_raw!(raw_fd)
+        return Err(TlsError.of("TLS peer certificate verification failed: peer presented no certificate"))
+      end
+      trusted(reason: "freeing owned X509 reference returned by SSL_get1_peer_certificate") do
+        crypto.x509_free(peer_cert)
+      end
+      vr = call_ssl_get_verify_result(s)
       if vr != 0
         trusted(reason: "shutting down and freeing SSL after verification failure") do
           ssl.ssl_shutdown(s)
@@ -816,7 +906,7 @@ impl TlsStream
     end
 
     _ = trusted(reason: "SSL_CTX_ctrl enforces TLS 1.2+ minimum on server SSL_CTX") do
-      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, VER_1_2, Ffi.null)
+      _ = call_ssl_ctx_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, VER_1_2, Ffi.null)
     end
 
     cert_owned = cert_file.to_string
@@ -1194,7 +1284,7 @@ def load_pem_memory_into_ctx(ctx: RawPtr, cert_pem: Str, key_pem: Str) -> Result
     end
     break if Ffi.null?(extra)
     rc_chain = trusted(reason: "SSL_CTX_ctrl(SSL_CTRL_EXTRA_CHAIN_CERT) adds intermediate chain cert") do
-      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_EXTRA_CHAIN_CERT, 0, extra)
+      call_ssl_ctx_ctrl(ctx, SSL_CTRL_EXTRA_CHAIN_CERT, 0, extra)
     end
     if rc_chain != 1
       err = openssl_last_error("SSL_CTX_add_extra_chain_cert failed")
@@ -1259,14 +1349,14 @@ impl TlsAcceptor
 
     min_v = if config.min_version.to_i64 < VER_1_2 then VER_1_2 else config.min_version.to_i64 end
     _ = trusted(reason: "SSL_CTX_ctrl configures minimum TLS version (>= 1.2) and auto-retry") do
-      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_v, Ffi.null)
-      ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_AUTO_RETRY, Ffi.null)
+      _ = call_ssl_ctx_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_v, Ffi.null)
+      _ = call_ssl_ctx_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_AUTO_RETRY, Ffi.null)
     end
 
     if config.session_cache
       sid_ctx = "demantoid-tls"
       _ = trusted(reason: "SSL_CTX_ctrl enables server session caching and sets session ID context") do
-        ssl.ssl_ctx_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_SERVER, Ffi.null)
+        call_ssl_ctx_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_SERVER, Ffi.null)
         ssl.ssl_ctx_set_session_id_context(ctx, sid_ctx.as_bytes.as_ptr, 13_u32)
       end
     end

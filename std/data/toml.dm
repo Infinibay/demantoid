@@ -206,7 +206,12 @@ def unescape_basic_inner(inner: Str) -> String
         h3 = hex_val(inner.byte_at(i + 5))
         if h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0
           cp = (h0 * 4096) + (h1 * 256) + (h2 * 16) + h3
-          if cp <= 127
+          if cp >= 55296 && cp <= 57343
+            # Reject lone UTF-16 surrogates (invalid in UTF-8/TOML) with U+FFFD
+            buf.push_byte!(239_u8)
+            buf.push_byte!(191_u8)
+            buf.push_byte!(189_u8)
+          elsif cp <= 127
             buf.push_byte!(cp.to_u8)
           elsif cp <= 2047
             buf.push_byte!((192 + (cp / 64)).to_u8)
@@ -752,7 +757,11 @@ def write_toml_float!(mut buf: StringBuf, v: Float64)
   end
 end
 
-def write_toml_inline_value!(mut buf: StringBuf, arena: ValueArena, id: Int64)
+def write_toml_inline_value!(mut buf: StringBuf, arena: ValueArena, id: Int64, depth: Int64)
+  if depth > 128
+    buf << "\"\""
+    return
+  end
   match arena.kind(id)
     when ValueKind::Null
       buf << "\"\""
@@ -789,7 +798,7 @@ def write_toml_inline_value!(mut buf: StringBuf, arena: ValueArena, id: Int64)
           buf << ", "
         end
         if cid = arena.array_at(id, i)
-          write_toml_inline_value!(mut buf, arena, cid)
+          write_toml_inline_value!(mut buf, arena, cid, depth + 1)
         end
         i += 1
       end
@@ -810,7 +819,7 @@ def write_toml_inline_value!(mut buf: StringBuf, arena: ValueArena, id: Int64)
             first = false
             write_toml_key!(mut buf, k)
             buf << " = "
-            write_toml_inline_value!(mut buf, arena, cid)
+            write_toml_inline_value!(mut buf, arena, cid, depth + 1)
           end
         end
         i += 1
@@ -825,7 +834,8 @@ def format_table_segment(k: Str) -> String
   buf.freeze
 end
 
-def write_toml_table!(mut buf: StringBuf, arena: ValueArena, obj_id: Int64, prefix: Str)
+def write_toml_table!(mut buf: StringBuf, arena: ValueArena, obj_id: Int64, prefix: Str, depth: Int64)
+  return if depth > 128
   ks = arena.object_keys(obj_id)
   n = ks.size.to_int
 
@@ -842,7 +852,7 @@ def write_toml_table!(mut buf: StringBuf, arena: ValueArena, obj_id: Int64, pref
         when _
           write_toml_key!(mut buf, k)
           buf << " = "
-          write_toml_inline_value!(mut buf, arena, cid)
+          write_toml_inline_value!(mut buf, arena, cid, depth + 1)
           buf.push_byte!(10_u8)
       end
     end
@@ -862,7 +872,7 @@ def write_toml_table!(mut buf: StringBuf, arena: ValueArena, obj_id: Int64, pref
             buf.push_byte!(10_u8)
           end
           buf << "[#{sub_path}]\n"
-          write_toml_table!(mut buf, arena, cid, sub_path.as_str)
+          write_toml_table!(mut buf, arena, cid, sub_path.as_str, depth + 1)
         when _
           # already emitted
       end
@@ -876,9 +886,9 @@ pub def stringify(arena: ValueArena) -> String
   buf = StringBuf.with_capacity(256)
   match arena.kind(arena.root)
     when ValueKind::Object
-      write_toml_table!(mut buf, arena, arena.root, "")
+      write_toml_table!(mut buf, arena, arena.root, "", 0)
     when _
-      write_toml_inline_value!(mut buf, arena, arena.root)
+      write_toml_inline_value!(mut buf, arena, arena.root, 0)
   end
   buf.freeze
 end

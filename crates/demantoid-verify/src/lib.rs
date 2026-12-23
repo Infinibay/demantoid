@@ -123,7 +123,7 @@ pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
         &mut total_fns,
     );
 
-    let specs_hash = compute_specs_hash(&checked.program);
+    let specs_hash = compute_specs_hash_checked(checked, &entries);
     AuditReport {
         module,
         verified_fns,
@@ -222,7 +222,7 @@ fn collect_audit_items(
                     Some(mod_name) => format!("{mod_name}::{}", c.name),
                     None => c.name.clone(),
                 };
-                collect_trusted_expr(&c.value, &const_name, imported_from, entries);
+                collect_trusted_expr(&c.value, &const_name, imported_from, false, entries);
             }
             ItemKind::Struct(st) => {
                 let st_name = match imported_from {
@@ -230,7 +230,7 @@ fn collect_audit_items(
                     None => st.name.clone(),
                 };
                 for inv in &st.invariants {
-                    collect_trusted_expr(inv, &st_name, imported_from, entries);
+                    collect_trusted_expr(inv, &st_name, imported_from, false, entries);
                 }
             }
             ItemKind::TypeAlias(ta) => {
@@ -239,7 +239,7 @@ fn collect_audit_items(
                         Some(mod_name) => format!("{mod_name}::{}", ta.name),
                         None => ta.name.clone(),
                     };
-                    collect_trusted_expr(pred, &ta_name, imported_from, entries);
+                    collect_trusted_expr(pred, &ta_name, imported_from, false, entries);
                 }
             }
             ItemKind::Enum(_) => {}
@@ -281,25 +281,26 @@ fn collect_audit_fn(
             span: f.span,
         });
     }
+    let is_trusted = f.modifiers.trusted_reason.is_some();
     if let Some(body) = &f.body {
         match body {
-            FnBody::Expr(e) => collect_trusted_expr(e, &full_name, imported_from, entries),
+            FnBody::Expr(e) => collect_trusted_expr(e, &full_name, imported_from, is_trusted, entries),
             FnBody::Block(stmts) => {
                 for s in stmts {
-                    collect_trusted_stmt(s, &full_name, imported_from, entries);
+                    collect_trusted_stmt(s, &full_name, imported_from, is_trusted, entries);
                 }
             }
         }
     }
     for c in &f.contracts {
-        collect_trusted_expr(&c.expr, &full_name, imported_from, entries);
+        collect_trusted_expr(&c.expr, &full_name, imported_from, is_trusted, entries);
     }
     for p in &f.params {
         if let Param::Regular {
             default: Some(e), ..
         } = p
         {
-            collect_trusted_expr(e, &full_name, imported_from, entries);
+            collect_trusted_expr(e, &full_name, imported_from, is_trusted, entries);
         }
     }
 }
@@ -308,37 +309,38 @@ fn collect_trusted_stmt(
     stmt: &Stmt,
     fn_name: &str,
     imported_from: Option<&str>,
+    in_trusted: bool,
     entries: &mut Vec<AuditEntry>,
 ) {
     match &stmt.kind {
         StmtKind::Expr(e) | StmtKind::TypedLet { value: e, .. } => {
-            collect_trusted_expr(e, fn_name, imported_from, entries);
+            collect_trusted_expr(e, fn_name, imported_from, in_trusted, entries);
         }
         StmtKind::Assign { target, value, .. } => {
             match target {
                 AssignTarget::Expr(lhs) => {
-                    collect_trusted_expr(lhs, fn_name, imported_from, entries);
+                    collect_trusted_expr(lhs, fn_name, imported_from, in_trusted, entries);
                 }
                 AssignTarget::Multi(targets) => {
                     for lhs in targets {
-                        collect_trusted_expr(lhs, fn_name, imported_from, entries);
+                        collect_trusted_expr(lhs, fn_name, imported_from, in_trusted, entries);
                     }
                 }
                 AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => {}
             }
-            collect_trusted_expr(value, fn_name, imported_from, entries);
+            collect_trusted_expr(value, fn_name, imported_from, in_trusted, entries);
         }
         StmtKind::Return { value, guard } => {
             if let Some(e) = value {
-                collect_trusted_expr(e, fn_name, imported_from, entries);
+                collect_trusted_expr(e, fn_name, imported_from, in_trusted, entries);
             }
             if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
-                collect_trusted_expr(c, fn_name, imported_from, entries);
+                collect_trusted_expr(c, fn_name, imported_from, in_trusted, entries);
             }
         }
         StmtKind::Break { guard } | StmtKind::Next { guard } => {
             if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
-                collect_trusted_expr(c, fn_name, imported_from, entries);
+                collect_trusted_expr(c, fn_name, imported_from, in_trusted, entries);
             }
         }
         StmtKind::While {
@@ -346,23 +348,23 @@ fn collect_trusted_stmt(
             contracts,
             body,
         } => {
-            collect_trusted_expr(cond, fn_name, imported_from, entries);
+            collect_trusted_expr(cond, fn_name, imported_from, in_trusted, entries);
             for c in contracts {
-                collect_trusted_expr(&c.expr, fn_name, imported_from, entries);
+                collect_trusted_expr(&c.expr, fn_name, imported_from, in_trusted, entries);
             }
             for s in body {
-                collect_trusted_stmt(s, fn_name, imported_from, entries);
+                collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
             }
         }
         StmtKind::For { iter, body, .. } => {
-            collect_trusted_expr(iter, fn_name, imported_from, entries);
+            collect_trusted_expr(iter, fn_name, imported_from, in_trusted, entries);
             for s in body {
-                collect_trusted_stmt(s, fn_name, imported_from, entries);
+                collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
             }
         }
         StmtKind::Defer(body) | StmtKind::Proof(body) => {
             for s in body {
-                collect_trusted_stmt(s, fn_name, imported_from, entries);
+                collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
             }
         }
     }
@@ -372,12 +374,13 @@ fn collect_trusted_if_cond(
     cond: &IfCond,
     fn_name: &str,
     imported_from: Option<&str>,
+    in_trusted: bool,
     entries: &mut Vec<AuditEntry>,
 ) {
     match cond {
-        IfCond::Expr(e) => collect_trusted_expr(e, fn_name, imported_from, entries),
+        IfCond::Expr(e) => collect_trusted_expr(e, fn_name, imported_from, in_trusted, entries),
         IfCond::Binding { value, .. } => {
-            collect_trusted_expr(value, fn_name, imported_from, entries)
+            collect_trusted_expr(value, fn_name, imported_from, in_trusted, entries)
         }
     }
 }
@@ -386,6 +389,7 @@ fn collect_trusted_expr(
     expr: &Expr,
     fn_name: &str,
     imported_from: Option<&str>,
+    in_trusted: bool,
     entries: &mut Vec<AuditEntry>,
 ) {
     match &expr.kind {
@@ -401,13 +405,13 @@ fn collect_trusted_expr(
         ExprKind::InterpolatedString(parts) => {
             for p in parts {
                 if let StringPart::Expr(e) = p {
-                    collect_trusted_expr(e, fn_name, imported_from, entries);
+                    collect_trusted_expr(e, fn_name, imported_from, in_trusted, entries);
                 }
             }
         }
         ExprKind::ArrayLit(elems) | ExprKind::Tuple(elems) => {
             for e in elems {
-                collect_trusted_expr(e, fn_name, imported_from, entries);
+                collect_trusted_expr(e, fn_name, imported_from, in_trusted, entries);
             }
         }
         ExprKind::TrustedBlock { reason, body } => {
@@ -425,7 +429,22 @@ fn collect_trusted_expr(
                 span: expr.span,
             });
             for s in body {
-                collect_trusted_stmt(s, fn_name, imported_from, entries);
+                collect_trusted_stmt(s, fn_name, imported_from, true, entries);
+            }
+        }
+        ExprKind::SaturatingBlock { body } => {
+            for s in body {
+                collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
+            }
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                for s in &arm.body {
+                    collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
+                }
+            }
+            for s in fallback {
+                collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
             }
         }
         ExprKind::Call {
@@ -434,37 +453,90 @@ fn collect_trusted_expr(
             block,
             ..
         } => {
-            collect_trusted_expr(callee, fn_name, imported_from, entries);
+            collect_trusted_expr(callee, fn_name, imported_from, in_trusted, entries);
             for a in args {
-                collect_trusted_expr(&a.value, fn_name, imported_from, entries);
+                collect_trusted_expr(&a.value, fn_name, imported_from, in_trusted, entries);
             }
             if let Some(b) = block {
                 for s in &b.body {
-                    collect_trusted_stmt(s, fn_name, imported_from, entries);
+                    collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
                 }
             }
         }
         ExprKind::Binary { left, right, .. } => {
-            collect_trusted_expr(left, fn_name, imported_from, entries);
-            collect_trusted_expr(right, fn_name, imported_from, entries);
+            collect_trusted_expr(left, fn_name, imported_from, in_trusted, entries);
+            collect_trusted_expr(right, fn_name, imported_from, in_trusted, entries);
         }
         ExprKind::Unary { expr, .. } => {
-            collect_trusted_expr(expr, fn_name, imported_from, entries);
+            collect_trusted_expr(expr, fn_name, imported_from, in_trusted, entries);
         }
         ExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_trusted_expr(s, fn_name, imported_from, entries);
+                collect_trusted_expr(s, fn_name, imported_from, in_trusted, entries);
             }
             if let Some(e) = end {
-                collect_trusted_expr(e, fn_name, imported_from, entries);
+                collect_trusted_expr(e, fn_name, imported_from, in_trusted, entries);
             }
         }
-        ExprKind::Path { base, .. } | ExprKind::FieldAccess { base, .. } => {
-            collect_trusted_expr(base, fn_name, imported_from, entries);
+        ExprKind::FieldAccess { base, field, .. } => {
+            if !in_trusted {
+                let raw_intrinsic = match &base.kind {
+                    ExprKind::Ident(bname)
+                        if (bname == "Ffi"
+                            && matches!(
+                                field.as_str(),
+                                "alloc"
+                                    | "free"
+                                    | "from_cstr"
+                                    | "string_from_ptr"
+                                    | "bytes_from_ptr"
+                                    | "cstr_len"
+                            ))
+                            || (bname == "Mem"
+                                && matches!(
+                                    field.as_str(),
+                                    "volatile_read_u8"
+                                        | "volatile_read_u16"
+                                        | "volatile_read_u32"
+                                        | "volatile_read_u64"
+                                        | "volatile_write_u8"
+                                        | "volatile_write_u16"
+                                        | "volatile_write_u32"
+                                        | "volatile_write_u64"
+                                        | "volatile_zero"
+                                        | "addr_of"
+                                )) =>
+                    {
+                        Some(format!("{bname}.{field}"))
+                    }
+                    _ if field == "as_ptr" => Some(".as_ptr".to_string()),
+                    _ => None,
+                };
+                if let Some(label) = raw_intrinsic {
+                    let reason = match imported_from {
+                        Some(mod_name) => {
+                            format!(
+                                "unchecked raw memory/FFI intrinsic `{label}` [imported from `{mod_name}`]"
+                            )
+                        }
+                        None => format!("unchecked raw memory/FFI intrinsic `{label}`"),
+                    };
+                    entries.push(AuditEntry {
+                        kind: "unsafe_intrinsic".to_string(),
+                        name: fn_name.to_string(),
+                        reason,
+                        span: expr.span,
+                    });
+                }
+            }
+            collect_trusted_expr(base, fn_name, imported_from, in_trusted, entries);
+        }
+        ExprKind::Path { base, .. } => {
+            collect_trusted_expr(base, fn_name, imported_from, in_trusted, entries);
         }
         ExprKind::Index { base, index } => {
-            collect_trusted_expr(base, fn_name, imported_from, entries);
-            collect_trusted_expr(index, fn_name, imported_from, entries);
+            collect_trusted_expr(base, fn_name, imported_from, in_trusted, entries);
+            collect_trusted_expr(index, fn_name, imported_from, in_trusted, entries);
         }
         ExprKind::If {
             cond,
@@ -472,40 +544,40 @@ fn collect_trusted_expr(
             elsifs,
             else_branch,
         } => {
-            collect_trusted_if_cond(cond, fn_name, imported_from, entries);
+            collect_trusted_if_cond(cond, fn_name, imported_from, in_trusted, entries);
             for s in then_branch {
-                collect_trusted_stmt(s, fn_name, imported_from, entries);
+                collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
             }
             for (c, b) in elsifs {
-                collect_trusted_if_cond(c, fn_name, imported_from, entries);
+                collect_trusted_if_cond(c, fn_name, imported_from, in_trusted, entries);
                 for s in b {
-                    collect_trusted_stmt(s, fn_name, imported_from, entries);
+                    collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
                 }
             }
             if let Some(eb) = else_branch {
                 for s in eb {
-                    collect_trusted_stmt(s, fn_name, imported_from, entries);
+                    collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
                 }
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            collect_trusted_expr(scrutinee, fn_name, imported_from, entries);
+            collect_trusted_expr(scrutinee, fn_name, imported_from, in_trusted, entries);
             for arm in arms {
-                collect_trusted_pattern(&arm.pattern, fn_name, imported_from, entries);
+                collect_trusted_pattern(&arm.pattern, fn_name, imported_from, in_trusted, entries);
                 for s in &arm.body {
-                    collect_trusted_stmt(s, fn_name, imported_from, entries);
+                    collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
                 }
             }
         }
         ExprKind::OrControl { expr, fallback } => {
-            collect_trusted_expr(expr, fn_name, imported_from, entries);
+            collect_trusted_expr(expr, fn_name, imported_from, in_trusted, entries);
             match fallback {
                 OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
-                    collect_trusted_expr(e, fn_name, imported_from, entries);
+                    collect_trusted_expr(e, fn_name, imported_from, in_trusted, entries);
                 }
                 OrFallback::Block(stmts) => {
                     for s in stmts {
-                        collect_trusted_stmt(s, fn_name, imported_from, entries);
+                        collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
                     }
                 }
                 OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
@@ -514,36 +586,36 @@ fn collect_trusted_expr(
         ExprKind::Lambda {
             body, block_body, ..
         } => {
-            collect_trusted_expr(body, fn_name, imported_from, entries);
+            collect_trusted_expr(body, fn_name, imported_from, in_trusted, entries);
             if let Some(stmts) = block_body {
                 for s in stmts {
-                    collect_trusted_stmt(s, fn_name, imported_from, entries);
+                    collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
                 }
             }
         }
         ExprKind::Forall { domain, body, .. } => {
-            collect_trusted_expr(domain, fn_name, imported_from, entries);
-            collect_trusted_expr(body, fn_name, imported_from, entries);
+            collect_trusted_expr(domain, fn_name, imported_from, in_trusted, entries);
+            collect_trusted_expr(body, fn_name, imported_from, in_trusted, entries);
         }
         ExprKind::StructUpdate { base, updates } => {
-            collect_trusted_expr(base, fn_name, imported_from, entries);
+            collect_trusted_expr(base, fn_name, imported_from, in_trusted, entries);
             for (_, v) in updates {
-                collect_trusted_expr(v, fn_name, imported_from, entries);
+                collect_trusted_expr(v, fn_name, imported_from, in_trusted, entries);
             }
         }
         ExprKind::MapLit(entries_kv) => {
             for (k, v) in entries_kv {
-                collect_trusted_expr(k, fn_name, imported_from, entries);
-                collect_trusted_expr(v, fn_name, imported_from, entries);
+                collect_trusted_expr(k, fn_name, imported_from, in_trusted, entries);
+                collect_trusted_expr(v, fn_name, imported_from, in_trusted, entries);
             }
         }
         ExprKind::Yield(args) => {
             for a in args {
-                collect_trusted_expr(a, fn_name, imported_from, entries);
+                collect_trusted_expr(a, fn_name, imported_from, in_trusted, entries);
             }
         }
         ExprKind::Spread(inner) => {
-            collect_trusted_expr(inner, fn_name, imported_from, entries);
+            collect_trusted_expr(inner, fn_name, imported_from, in_trusted, entries);
         }
     }
 }
@@ -552,22 +624,25 @@ fn collect_trusted_pattern(
     pat: &Pattern,
     fn_name: &str,
     imported_from: Option<&str>,
+    in_trusted: bool,
     entries: &mut Vec<AuditEntry>,
 ) {
     match pat {
-        Pattern::Literal(e) => collect_trusted_expr(e, fn_name, imported_from, entries),
+        Pattern::Literal(e) => {
+            collect_trusted_expr(e, fn_name, imported_from, in_trusted, entries);
+        }
         Pattern::Range { start, end, .. } => {
-            collect_trusted_expr(start, fn_name, imported_from, entries);
-            collect_trusted_expr(end, fn_name, imported_from, entries);
+            collect_trusted_expr(start, fn_name, imported_from, in_trusted, entries);
+            collect_trusted_expr(end, fn_name, imported_from, in_trusted, entries);
         }
         Pattern::Or(pats) | Pattern::Tuple(pats) => {
             for p in pats {
-                collect_trusted_pattern(p, fn_name, imported_from, entries);
+                collect_trusted_pattern(p, fn_name, imported_from, in_trusted, entries);
             }
         }
         Pattern::Variant { args, .. } => {
             for p in args {
-                collect_trusted_pattern(p, fn_name, imported_from, entries);
+                collect_trusted_pattern(p, fn_name, imported_from, in_trusted, entries);
             }
         }
         Pattern::Wildcard | Pattern::Ident(_) => {}
@@ -583,6 +658,32 @@ pub fn compute_specs_hash(program: &Program) -> String {
     )
     .unwrap();
     write_canonical_items(&program.items, "", &mut canonical);
+    sha256_hex(canonical.as_bytes())
+}
+
+pub fn compute_specs_hash_checked(checked: &CheckedProgram, audit_entries: &[AuditEntry]) -> String {
+    let mut canonical = String::new();
+    writeln!(
+        canonical,
+        "module={}",
+        checked.program.module.as_deref().unwrap_or("Main")
+    )
+    .unwrap();
+    write_canonical_items(&checked.program.items, "", &mut canonical);
+
+    let mut imported_sorted: Vec<&Program> = checked.imported_programs.iter().collect();
+    imported_sorted.sort_by(|a, b| a.module.cmp(&b.module));
+    for imp in imported_sorted {
+        let imp_mod = imp.module.as_deref().unwrap_or("<imported>");
+        writeln!(canonical, "import_module={imp_mod}").unwrap();
+        let prefix = format!("{imp_mod}::");
+        write_canonical_items(&imp.items, &prefix, &mut canonical);
+    }
+
+    // Include span-independent TCB boundaries (trusted_block / trusted_fn / extern_spec / unsafe_intrinsic)
+    for e in audit_entries {
+        writeln!(canonical, "tcb {} {} :: {}", e.kind, e.name, e.reason).unwrap();
+    }
     sha256_hex(canonical.as_bytes())
 }
 
@@ -683,25 +784,94 @@ fn write_canonical_items(items: &[Item], prefix: &str, out: &mut String) {
                     writeln!(out).unwrap();
                 }
             }
-            ItemKind::Enum(_) => {}
+            ItemKind::Enum(en) => {
+                write!(out, "enum {prefix}{}", en.name).unwrap();
+                write_canonical_generics(&en.generics, out);
+                write!(out, " {{").unwrap();
+                for (i, v) in en.variants.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ", ").unwrap();
+                    }
+                    write!(out, "{}", v.name).unwrap();
+                    if !v.fields.is_empty() {
+                        write!(out, "(").unwrap();
+                        for (j, fty) in v.fields.iter().enumerate() {
+                            if j > 0 {
+                                write!(out, ", ").unwrap();
+                            }
+                            write_canonical_type(fty, out);
+                        }
+                        write!(out, ")").unwrap();
+                    }
+                }
+                writeln!(out, "}}").unwrap();
+            }
         }
     }
 }
 
 fn write_canonical_fn(f: &FnDecl, prefix: &str, owner: Option<&str>, out: &mut String) {
-    if !(f.modifiers.is_verified
+    let include_sig = f.modifiers.is_verified
         || f.modifiers.is_total
+        || f.modifiers.is_spec
         || f.modifiers.trusted_reason.is_some()
-        || !f.contracts.is_empty())
-    {
-        return;
+        || !f.contracts.is_empty();
+    if include_sig {
+        match owner {
+            Some(o) => write!(out, "fn {prefix}{o}::{} ", f.name).unwrap(),
+            None => write!(out, "fn {prefix}{} ", f.name).unwrap(),
+        }
+        write_canonical_fn_sig(f, out);
+        if f.modifiers.is_spec {
+            if let Some(ref body) = f.body {
+                write!(out, " spec_body=").unwrap();
+                match body {
+                    FnBody::Expr(e) => write_canonical_expr(e, out),
+                    FnBody::Block(stmts) => {
+                        write!(out, "{{").unwrap();
+                        for s in stmts {
+                            write_canonical_stmt(s, out);
+                            write!(out, "; ").unwrap();
+                        }
+                        write!(out, "}}").unwrap();
+                    }
+                }
+            }
+        }
+        writeln!(out).unwrap();
     }
-    match owner {
-        Some(o) => write!(out, "fn {prefix}{o}::{} ", f.name).unwrap(),
-        None => write!(out, "fn {prefix}{} ", f.name).unwrap(),
+    // Always hash any `trusted(...) do ... end` blocks inside ANY function body so adding,
+    // removing, or modifying a trusted block invalidates `specs.lock`.
+    if let Some(ref body) = f.body {
+        let mut tblocks = Vec::new();
+        let fn_label = match owner {
+            Some(o) => format!("{prefix}{o}::{}", f.name),
+            None => format!("{prefix}{}", f.name),
+        };
+        match body {
+            FnBody::Expr(e) => collect_trusted_expr(
+                e,
+                &fn_label,
+                None,
+                f.modifiers.trusted_reason.is_some(),
+                &mut tblocks,
+            ),
+            FnBody::Block(stmts) => {
+                for s in stmts {
+                    collect_trusted_stmt(
+                        s,
+                        &fn_label,
+                        None,
+                        f.modifiers.trusted_reason.is_some(),
+                        &mut tblocks,
+                    );
+                }
+            }
+        }
+        for tb in tblocks {
+            writeln!(out, "body_tcb {} {} :: {}", tb.kind, tb.name, tb.reason).unwrap();
+        }
     }
-    write_canonical_fn_sig(f, out);
-    writeln!(out).unwrap();
 }
 
 fn write_canonical_fn_sig(f: &FnDecl, out: &mut String) {
@@ -1263,6 +1433,31 @@ fn write_canonical_expr(expr: &Expr, out: &mut String) {
             }
             write!(out, "}}").unwrap();
         }
+        ExprKind::SaturatingBlock { body } => {
+            write!(out, "saturating {{").unwrap();
+            for s in body {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}").unwrap();
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            write!(out, "dispatch cpu {{").unwrap();
+            for arm in arms {
+                write!(out, "when {}({:?}) {{", arm.arch, arm.features).unwrap();
+                for s in &arm.body {
+                    write_canonical_stmt(s, out);
+                    write!(out, "; ").unwrap();
+                }
+                write!(out, "}} ").unwrap();
+            }
+            write!(out, "else {{").unwrap();
+            for s in fallback {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}}}").unwrap();
+        }
         ExprKind::Forall { var, domain, body } => {
             write!(out, "forall {var} in ").unwrap();
             write_canonical_expr(domain, out);
@@ -1503,7 +1698,7 @@ fn sha256_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -1721,8 +1916,9 @@ end
         .expect("combined typecheck ok");
 
         let report = audit_program(&combined);
-        // specs_hash hashes `&checked.program` only (stable lock semantics)
-        assert_eq!(report.specs_hash, main_only_hash);
+        // specs_hash hashes imported modules and transitive TCB entries too so
+        // `dm verify --check-lock specs.lock` catches changes in imported contracts/TCB!
+        assert_ne!(report.specs_hash, main_only_hash);
         // verified/total counts are for the main module
         assert_eq!(report.verified_fns, 1);
         assert_eq!(report.total_fns, 1);
@@ -1893,6 +2089,7 @@ verified total def match_div_ident_binding(a: Int64, b: Int64) -> res: Int64
 end
 
 verified total def match_compound_scrutinee(x: Int64) -> res: Int64
+  requires x < Int64::MAX
   ensures (x == -1 ==> res == 10)
   ensures (x == 0 ==> res == 20)
   ensures (x > 0 ==> res == x + 1)
@@ -1926,8 +2123,8 @@ end
         assert!(!outcome.certificate().contains("sorry"));
         // 5 ensures http_class + 1 div_safe + 2 ensures match_div_wildcard
         // + 1 div_safe + 2 ensures match_div_ident_binding
-        // + 3 ensures match_compound_scrutinee + 2 ensures match_bool_exhaustive = 16
-        assert_eq!(outcome.theorems_proved, 16);
+        // + 3 ensures + 1 add-overflow match_compound_scrutinee + 2 ensures match_bool_exhaustive = 17
+        assert_eq!(outcome.theorems_proved, 17);
     }
 
     #[test]
@@ -2115,7 +2312,7 @@ end
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("native verifier should prove Bool, UnaryOp::Not, and compound refinement predicates");
         assert!(outcome.is_verified());
-        assert_eq!(outcome.theorems_proved, 8);
+        assert_eq!(outcome.theorems_proved, 9); // includes arithmetic overflow check
     }
 
     #[test]
@@ -2325,7 +2522,7 @@ end
         // min_ternary: 2 ensures
         // byte_bound: 1 ensures
         // inline_where_fn: 1 ensures
-        assert_eq!(outcome.theorems_proved, 7);
+        assert_eq!(outcome.theorems_proved, 9); // includes arithmetic overflow checks
     }
 
     #[test]
@@ -2488,7 +2685,8 @@ end
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("native verifier should prove bitwise mask/shift identities");
         assert!(outcome.is_verified());
-        assert_eq!(outcome.theorems_proved, 4);
+        // 4 ensures + 2 shift-width bounds checks (`x >> 3`, `x << 2`)
+        assert_eq!(outcome.theorems_proved, 6);
         assert!(outcome.certificate().contains("[PROVED]"));
 
         // Negative test: for signed `x` that may be negative, `(x & 255) == (x % 256)` is FALSE (`-1 & 255 = 255 != -1`)!
@@ -2544,7 +2742,7 @@ end
             .expect("valid helper call satisfies call-site requires and postcondition");
         assert!(outcome.is_verified());
         // checked_half: 1 div_safe + 1 ensures; caller_ok: 1 call_req + 1 ensures = 4
-        assert_eq!(outcome.theorems_proved, 4);
+        assert_eq!(outcome.theorems_proved, 5); // includes arithmetic overflow check
 
         let bad_caller = r#"
 module BadHelperCall
@@ -2601,7 +2799,7 @@ end
         let outcome = verify_program(&checked, &VerifyOptions::default())
             .expect("native verifier should prove unclamped percentile, negative tmod sign, and divisibility");
         assert!(outcome.is_verified());
-        assert_eq!(outcome.theorems_proved, 6); // 3 div_safe + 3 ensures
+        assert_eq!(outcome.theorems_proved, 8); // includes arithmetic overflow checks // 3 div_safe + 3 ensures
 
         // 2. Rejects false `x % 4 >= 0` when x can be negative!
         let bad_neg_mod = r#"
@@ -2681,11 +2879,13 @@ end
 module CaptureAvoidOk
 
 verified total def add_ten(y: Int64) -> res: Int64
+  requires y <= Int64::MAX - 10
   x = 10
   x + y
 end
 
 verified total def caller_ok(x: Int64) -> res: Int64
+  requires x <= Int64::MAX - 10
   ensures res == x + 10
   add_ten(x)
 end
@@ -3605,14 +3805,15 @@ end
 
 impl Meter
   verified total def scale(factor: Int64) -> res: Int64
-    requires factor > 0
+    requires factor > 0 && factor <= 1000000
+    requires @limit >= -1000000000 && @limit <= 1000000000
     ensures  res == @limit * factor
     @limit * factor
   end
 end
 
 verified total def call_ok(m: Meter) -> res: Int64
-  requires m.limit >= 0
+  requires m.limit >= 0 && m.limit <= 1000000000
   ensures  res == m.limit * 2
   m.scale(2)
 end
@@ -4940,5 +5141,359 @@ end
         .unwrap();
         verify_program(&checked_mod_bad, &VerifyOptions::default())
             .expect_err("false postcondition on module-qualified `my_sys.MAGIC` MUST fail");
+    }
+
+    #[test]
+    fn verifier_rejects_all_fourteen_review_soundness_repros() {
+        // C1: `spec def` with unproven false ensures / unguarded recursion MUST FAIL
+        let c1_spec = r#"
+module C1SpecContra
+
+spec def contra(x: Int64) -> r: Int64
+  ensures r == 0 && r == 1
+  contra(x)
+end
+
+verified total def exploit(x: Int64) -> r: Int64
+  ensures r == 42
+  c = contra(x)
+  if c == 0 then 0 else 42 end
+end
+"#;
+        verify_program(&check_str(c1_spec).unwrap(), &VerifyOptions::default())
+            .expect_err("C1: recursive/false spec def MUST fail verification");
+
+        // C2: `.to_int` on UInt64 must NOT silently assume non-negative Int64 without bounds check
+        let c2_to_int = r#"
+module C2ToInt
+
+verified total def bad_to_int(x: UInt64) -> r: Int64
+  ensures r >= 0
+  x.to_int
+end
+"#;
+        verify_program(&check_str(c2_to_int).unwrap(), &VerifyOptions::default())
+            .expect_err("C2: UInt64.to_int without x <= Int64::MAX MUST fail");
+
+        // C3a: Narrow integer overflow `200_u8 + 100_u8 > 200_u8` MUST FAIL
+        let c3_u8_add = r#"
+module C3U8Add
+
+verified total def bad_u8_add -> r: Bool
+  ensures r == true
+  (200_u8 + 100_u8) > 200_u8
+end
+"#;
+        verify_program(&check_str(c3_u8_add).unwrap(), &VerifyOptions::default())
+            .expect_err("C3a: 200_u8 + 100_u8 overflow MUST fail");
+
+        // C3b: Unary negation `-Int64::MIN` overflow MUST FAIL
+        let c3_neg_min = r#"
+module C3NegMin
+
+verified total def bad_neg(x: Int64) -> r: Int64
+  requires x < 0
+  ensures  r > 0
+  -x
+end
+"#;
+        verify_program(&check_str(c3_neg_min).unwrap(), &VerifyOptions::default())
+            .expect_err("C3b: -Int64::MIN overflow MUST fail");
+
+        // C3c: Narrow shift `1_u8 << 8` (LLVM poison) MUST FAIL
+        let c3_u8_shl = r#"
+module C3U8Shl
+
+verified total def bad_u8_shl -> r: UInt8
+  1_u8 << 8_u8
+end
+"#;
+        verify_program(&check_str(c3_u8_shl).unwrap(), &VerifyOptions::default())
+            .expect_err("C3c: 1_u8 << 8_u8 shift out-of-width MUST fail");
+
+        // C4: Condition lowered AFTER mutating call havoc (`if x > 0 && zero_x!(mut x)`) MUST FAIL
+        let c4_cond_havoc = r#"
+module C4CondHavoc
+
+def zero_x!(mut x: Int64) -> Bool
+  x = 0
+  true
+end
+
+verified total def bad_cond_havoc(mut x: Int64) -> Int64
+  if x > 0 && zero_x!(mut x)
+    10 / x
+  else
+    0
+  end
+end
+"#;
+        verify_program(&check_str(c4_cond_havoc).unwrap(), &VerifyOptions::default())
+            .expect_err("C4: mutating call in if condition MUST NOT leave post-havoc x > 0 guard");
+
+        // C5: Pattern variable shadowing outer `x` must NOT leak into outer scope
+        let c5_shadow = r#"
+module C5Shadow
+
+verified total def bad_shadow -> Int64
+  x = 0
+  match Some(5)
+  when Some(x)
+    x
+  when None
+    0
+  end
+  10 / x
+end
+"#;
+        verify_program(&check_str(c5_shadow).unwrap(), &VerifyOptions::default())
+            .expect_err("C5: shadowed pattern var `Some(x)` MUST NOT overwrite outer `x = 0`");
+
+        // C6: Unqualified enum pattern `when Red` must NOT be UNSAT/dead branch
+        let c6_enum_pat = r#"
+module C6EnumPat
+
+enum Color = Red | Blue
+
+verified total def bad_enum_pat(c: Color) -> Int64
+  match c
+  when Red
+    10 / 0
+  when Blue
+    1
+  end
+end
+"#;
+        verify_program(&check_str(c6_enum_pat).unwrap(), &VerifyOptions::default())
+            .expect_err("C6: division by zero inside unqualified `when Red` arm MUST fail");
+
+        // C7: Unverified callee with `mut` param (even when called with/without `mut`) MUST havoc
+        let c7_unverified_mut = r#"
+module C7UnverifiedMut
+
+def zero_mut(mut x: Int64) -> Int64
+  x = 0
+  0
+end
+
+verified total def bad_unverified_mut -> Int64
+  x = 5
+  _ = zero_mut(mut x)
+  10 / x
+end
+"#;
+        verify_program(&check_str(c7_unverified_mut).unwrap(), &VerifyOptions::default())
+            .expect_err("C7: mut call to unverified helper MUST havoc `x`");
+
+        // C8: Mutation in `if` condition must propagate to `else` branch in `merge_if_envs`
+        let c8_else_cond_mut = r#"
+module C8ElseCondMut
+
+def clear_false!(mut x: Int64) -> Bool
+  x = 0
+  false
+end
+
+verified total def bad_else_cond_mut -> r: Int64
+  ensures r == 5
+  x = 5
+  if clear_false!(mut x)
+    x = 5
+  else
+    x
+  end
+  x
+end
+"#;
+        verify_program(&check_str(c8_else_cond_mut).unwrap(), &VerifyOptions::default())
+            .expect_err("C8: condition mutation MUST havoc `x` in `else` branch");
+
+        // C9: Mutual recursion through unverified local helper MUST FAIL termination check
+        // (even with trivial `ensures true` so the cycle check itself is exercised!)
+        let c9_mutual = r#"
+module C9Mutual
+
+def unverified_bounce(n: Int64) -> Int64
+  verified_loop(n)
+end
+
+verified total def verified_loop(n: Int64) -> res: Int64
+  ensures true
+  unverified_bounce(n)
+end
+"#;
+        let c9_errs = verify_program(&check_str(c9_mutual).unwrap(), &VerifyOptions::default())
+            .expect_err("C9: mutual recursion through unverified helper MUST fail");
+        assert!(
+            c9_errs
+                .iter()
+                .any(|d| d.message.contains("mutually recursive")),
+            "C9: expected mutually recursive termination diagnostic, got: {c9_errs:?}"
+        );
+
+        // C10: Const-generic `Ring[4].cap() == Ring[8].cap()` must NOT prove `N == N`
+        let c10_const_gen = r#"
+module C10ConstGen
+
+struct Ring[const N: Size]
+  len: Size
+end
+
+impl[const N: Size] Ring[N]
+  verified total def cap -> r: Size
+    ensures r == N
+    N
+  end
+end
+
+verified total def bad_caps(a: Ring[4], b: Ring[8]) -> r: Bool
+  ensures r == true
+  a.cap == b.cap
+end
+"#;
+        verify_program(&check_str(c10_const_gen).unwrap(), &VerifyOptions::default())
+            .expect_err("C10: distinct const-generic instantiations MUST NOT prove equal");
+
+        // C11: `do ... end` block mutating variable across iterations MUST havoc before checking body
+        let c11_do_block = r#"
+module C11DoBlock
+
+def repeat_twice(n: Int64) -> Int64 = n
+
+verified total def bad_do_block -> Int64
+  x = 1
+  repeat_twice(2) do
+    _ = 10 / x
+    x = 0
+  end
+  0
+end
+"#;
+        verify_program(&check_str(c11_do_block).unwrap(), &VerifyOptions::default())
+            .expect_err("C11: division inside repeated `do` block that zeroes `x` MUST fail");
+
+        // C12: `while` loop with invariant whose `cond` mutates variable MUST havoc before body/exit
+        let c12_while_cond_mut = r#"
+module C12WhileCondMut
+
+def zap_true!(mut x: Int64) -> Bool
+  x = 0
+  true
+end
+
+verified total def bad_while_cond -> Int64
+  x = 1
+  i = 0
+  while i < 1 && zap_true!(mut x)
+    invariant x == 1 && i >= 0 && i <= 1
+    decreases 1 - i
+    i = i + 1
+  end
+  10 / x
+end
+"#;
+        verify_program(&check_str(c12_while_cond_mut).unwrap(), &VerifyOptions::default())
+            .expect_err("C12: mutating call in while condition MUST fail invariant preservation");
+
+        // C13: `old(...)` inside `forall` must NOT unbind quantifier var `k`
+        let c13_old_forall = r#"
+module C13OldForall
+
+verified total def bad_old_forall(mut a: FixedArray[Int64, 4])
+  requires a[0] == 1 && a[1] == 2
+  ensures  forall k in 0...2: a[k] == old(a[k])
+  a[0] = 99
+  a[1] = 1
+end
+"#;
+        verify_program(&check_str(c13_old_forall).unwrap(), &VerifyOptions::default())
+            .expect_err("C13: `old(a[k])` inside `forall k` MUST preserve quantifier var `k`");
+
+        // C14: `arr[opt or return 0] = 1` early return inside LHS index MUST be modeled
+        let c14_lhs_index = r#"
+module C14LhsIndex
+
+verified total def bad_lhs_index(mut arr: FixedArray[Int64, 4], opt: Int64?) -> r: Int64
+  ensures r == 1
+  arr[opt or return 0] = 1
+  1
+end
+"#;
+        verify_program(&check_str(c14_lhs_index).unwrap(), &VerifyOptions::default())
+            .expect_err("C14: `or return 0` inside LHS index MUST fail `ensures r == 1`");
+
+        // Audit: direct `Ffi.free` / `Mem.volatile_write_u64` outside `trusted` MUST be audited
+        let audit_unsafe = r#"
+module AuditUnsafeIntrinsic
+
+def sneaky(p: RawPtr)
+  Ffi.free(p)
+  Mem.volatile_write_u64(p, 0_u64)
+end
+"#;
+        let audit_rep = audit_program(&check_str(audit_unsafe).unwrap());
+        assert!(
+            audit_rep.entries.iter().any(|e| e.kind == "unsafe_intrinsic" && e.reason.contains("Ffi.free")),
+            "dm audit MUST flag unchecked Ffi.free"
+        );
+        assert!(
+            audit_rep.entries.iter().any(|e| e.kind == "unsafe_intrinsic" && e.reason.contains("Mem.volatile_write_u64")),
+            "dm audit MUST flag unchecked Mem.volatile_write_u64"
+        );
+
+        // specs.lock: changing `spec def` body, `enum` variants, or `trusted` block MUST change specs_hash
+        let s_base = r#"
+module LockTest
+enum E = A | B
+spec def f(x: Int64) -> Int64 = x + 1
+def g -> Int64
+  trusted(reason: "ok") do
+    1
+  end
+end
+"#;
+        let s_spec_changed = s_base.replace("x + 1", "x + 2");
+        let s_enum_changed = s_base.replace("A | B", "A | B | C");
+        let s_trusted_changed = s_base.replace("\"ok\"", "\"tampered\"");
+        let h_base = audit_program(&check_str(s_base).unwrap()).specs_hash;
+        assert_ne!(h_base, audit_program(&check_str(&s_spec_changed).unwrap()).specs_hash);
+        assert_ne!(h_base, audit_program(&check_str(&s_enum_changed).unwrap()).specs_hash);
+        assert_ne!(h_base, audit_program(&check_str(&s_trusted_changed).unwrap()).specs_hash);
+    }
+
+    #[test]
+    fn verifier_supports_int128_and_uint128_soundly() {
+        let valid_128 = r#"
+module Verify128
+
+verified total def safe_u128_div(a: UInt128, d: UInt64) -> res: UInt128
+  requires d > 0
+  ensures  res <= a
+  a / d.to_u128
+end
+
+verified total def safe_i128_div(a: Int128, b: Int128) -> res: Int128
+  requires b != 0
+  requires !(a == Int128::MIN && b == -1)
+  ensures  res == a / b
+  a / b
+end
+"#;
+        let rep = verify_program(&check_str(valid_128).unwrap(), &VerifyOptions::default())
+            .expect("valid 128-bit contracts must verify");
+        assert!(rep.theorems_proved > 0 && rep.verified);
+
+        // Negative test: missing `!(a == Int128::MIN && b == -1)` guard MUST fail!
+        let unsafe_i128_div = r#"
+module UnsafeI128Div
+
+verified total def bad_div(a: Int128, b: Int128) -> res: Int128
+  requires b != 0
+  ensures  res == a / b
+  a / b
+end
+"#;
+        verify_program(&check_str(unsafe_i128_div).unwrap(), &VerifyOptions::default())
+            .expect_err("i128::MIN / -1 without guard MUST be rejected by verifier");
     }
 }

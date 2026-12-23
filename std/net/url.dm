@@ -137,8 +137,15 @@ pub def parse_strict(u: Str) -> Result[UrlParts, ParseError]
       end
     end
   else
+    first_colon = h.index_of(':')
     colon = h.rindex_of(':')
-    if colon >= 0
+    if first_colon >= 0
+      if first_colon == 0
+        return Err(ParseError.at(s_idx + 3, "URL missing hostname before port"))
+      end
+      if first_colon != colon
+        return Err(ParseError.at(s_idx + 3 + colon, "URL host contains multiple ':' outside IPv6 brackets"))
+      end
       if port(u) < 0
         return Err(ParseError.at(s_idx + 3 + colon + 1, "URL has invalid port"))
       end
@@ -262,30 +269,11 @@ pub def effective_port(u: Str) -> Int64
 end
 
 pub def path(u: Str) -> Str
-  idx = u.index_of_str("://")
-  start = if idx < 0 then 0 else idx + 3 end
-  rest = u.slice(start, u.size)
-  slash = rest.index_of('/')
-  return "/" if slash < 0
-  after = rest.slice(slash, rest.size)
-  q = after.index_of('?')
-  h = after.index_of('#')
-  end_p = if q >= 0 && (h < 0 || q < h)
-    q
-  elsif h >= 0
-    h
-  else
-    after.size.to_int
-  end
-  after.slice(0, end_p)
+  parse(u).path
 end
 
 pub def query(u: Str) -> Str
-  q = u.index_of('?')
-  return "" if q < 0
-  after = u.slice(q + 1, u.size)
-  h = after.index_of('#')
-  if h < 0 then after else after.slice(0, h) end
+  parse(u).query
 end
 
 pub def fragment(u: Str) -> Str
@@ -378,9 +366,20 @@ pub def safe_scheme?(u: Str) -> Bool
   sc.casecmp?("http") || sc.casecmp?("https") || sc.casecmp?("mailto")
 end
 
+def has_rfc3986_scheme?(s: Str) -> Bool
+  colon = s.index_of(':')
+  return false if colon <= 0
+  i = 0
+  while i < colon
+    return false if !valid_scheme_char?(s.byte_at(i), i == 0)
+    i += 1
+  end
+  true
+end
+
 pub def join(base: Str, rel: Str) -> String
   return base.to_string if rel.empty?
-  return rel.to_string if rel.index_of_str("://") >= 0
+  return rel.to_string if rel.index_of_str("://") >= 0 || has_rfc3986_scheme?(rel)
   parts = parse(base)
   if rel.starts_with?("//") && !parts.scheme.empty?
     return "#{parts.scheme}:#{rel}"

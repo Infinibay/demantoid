@@ -380,8 +380,17 @@ impl<'a> Lexer<'a> {
                                     if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
                                         let hex = &self.src[self.pos..self.pos + 2];
                                         if let Ok(val) = u8::from_str_radix(hex, 16) {
-                                            out.push(val as char);
                                             self.pos += 2;
+                                            if val > 0x7F {
+                                                self.errors.push(Diagnostic::new(
+                                                    format!(
+                                                        "out-of-range ASCII hex escape `\\x{hex}` in UTF-8 string (must be <= 0x7F)"
+                                                    ),
+                                                    Span::new(esc_start, self.pos),
+                                                ));
+                                            } else {
+                                                out.push(val as char);
+                                            }
                                         }
                                     } else {
                                         self.errors.push(Diagnostic::new(
@@ -520,7 +529,17 @@ impl<'a> Lexer<'a> {
                             let hex = &self.src[self.pos..self.pos + 2];
                             if let Ok(val) = u8::from_str_radix(hex, 16) {
                                 self.pos += 2;
-                                val as char
+                                if val > 0x7F {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "out-of-range ASCII hex escape `\\x{hex}` in char literal (must be <= 0x7F)"
+                                        ),
+                                        Span::new(esc_start, self.pos),
+                                    ));
+                                    '\0'
+                                } else {
+                                    val as char
+                                }
                             } else {
                                 '\0'
                             }
@@ -538,6 +557,13 @@ impl<'a> Lexer<'a> {
                         ));
                         '\0'
                     }
+                }
+                Some('\n' | '\r') => {
+                    self.errors.push(Diagnostic::new(
+                        "unterminated character escape before newline",
+                        Span::new(esc_start, self.pos),
+                    ));
+                    '\0'
                 }
                 Some(c) => c,
                 None => '\0',
@@ -723,14 +749,54 @@ impl<'a> Lexer<'a> {
         }
 
         // Ruby-style predicate (`empty?`) or in-place mutation (`push!`) suffixes.
-        // Only attach `?` to lowercase identifiers (so `Str?` lexes as `Ident("Str")`, `Question`)
-        // and never steal `?.`, `??`, or `!=`.
-        if starts_lower {
+        // Never attach `?`/`!` to control-flow or literal keywords (except known method names
+        // `nil?`, `match?`, and `next!`), only attach to lowercase identifiers, and never steal
+        // `?.`, `??`, or `!=`.
+        let base_text = &self.src[start..self.pos];
+        let is_non_suffix_kw = matches!(
+            base_text,
+            "module"
+                | "end"
+                | "def"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "trait"
+                | "impl"
+                | "for"
+                | "in"
+                | "const"
+                | "type"
+                | "where"
+                | "mut"
+                | "take"
+                | "if"
+                | "elsif"
+                | "else"
+                | "then"
+                | "unless"
+                | "while"
+                | "case"
+                | "when"
+                | "return"
+                | "break"
+                | "yield"
+                | "do"
+                | "try"
+                | "or"
+        );
+        if starts_lower && !is_non_suffix_kw {
             match self.peek() {
-                Some(b'?') if !matches!(self.peek_at(1), Some(b'.' | b'?')) => {
+                Some(b'?')
+                    if !matches!(base_text, "next" | "true" | "false")
+                        && !matches!(self.peek_at(1), Some(b'.' | b'?')) =>
+                {
                     self.pos += 1;
                 }
-                Some(b'!') if self.peek_at(1) != Some(b'=') => {
+                Some(b'!')
+                    if !matches!(base_text, "nil" | "match")
+                        && self.peek_at(1) != Some(b'=') =>
+                {
                     self.pos += 1;
                 }
                 _ => {}

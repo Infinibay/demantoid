@@ -170,9 +170,15 @@ mod tests {
             TargetArch::Arm64.default_cpu(OptLevel::O3),
             "neoverse-v2"
         );
-        assert!(TargetArch::Arm64
+        assert!(!TargetArch::Arm64
             .default_features(OptLevel::O3)
             .contains(&"+sve"));
+        assert!(!TargetArch::Riscv64
+            .default_features(OptLevel::O3)
+            .contains(&"+v"));
+        assert!(TargetArch::Arm64
+            .resolved_features(Some("apple-m2"), &[], OptLevel::O3)
+            .is_empty());
         assert_eq!(TargetArch::X86_64.vector_width_hint(OptLevel::O3), 4);
         assert_eq!(TargetArch::X86_64.interleave_count_hint(OptLevel::O3), 4);
         assert_eq!(TargetArch::X86_64.interleave_count_hint(OptLevel::O2), 2);
@@ -1524,5 +1530,126 @@ end
         assert_eq!(stats_rt.verified_elided_checks, 0);
         let cr_fn_rt = find_fn(&opt_rt.program, "check_refined").unwrap();
         assert!(fn_body_stmts(cr_fn_rt).len() >= 4);
+    }
+
+    #[test]
+    fn regression_opt_review_soundness() {
+        let src = r#"
+module OptSoundnessReg
+
+struct Guard
+  fd: Int64
+end
+
+impl Drop for Guard
+  def drop!
+    puts("drop")
+  end
+end
+
+struct Boxed
+  val: Int64
+end
+
+impl Boxed
+  def bump_both(mut a: Boxed, mut b: Int64)
+    a.val += 1
+    b += 1
+  end
+
+  def alias_self_field!
+    bump_both(mut self, mut @val)
+  end
+end
+
+def take_guard(take g: Guard) -> Int64
+  g.fd
+end
+
+def mutate_via_shl(sb: StringBuf)
+  sb << "hi"
+end
+
+def mutate_paren_free(arr: Array[Int64])
+  arr.clear!
+end
+
+def addr_of_not_const_prop -> Int64
+  x = 42
+  p = Mem.addr_of(x)
+  Mem.volatile_write_u64(p, 99_u64)
+  x
+end
+
+trusted(reason: "might loop") total def trusted_inf -> Int64
+  while true
+    0
+  end
+  0
+end
+
+def main -> Int64
+  g = Guard.new(fd: 7)
+  _a = take_guard(take g)
+  sb = StringBuf.new
+  mutate_via_shl(sb)
+  arr: Array[Int64] = [1, 2]
+  mutate_paren_free(arr)
+  _b = addr_of_not_const_prop
+  _c = trusted_inf
+  mut bx = Boxed.new(val: 1)
+  bx.alias_self_field!
+  0
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let (opt, analysis, _) = optimize_program(&checked, &cfg);
+
+        // C1: `sb << "hi"` and `arr.clear!` MUST disqualify Borrow param from `readonly_params`!
+        assert!(!analysis.fn_info["mutate_via_shl"].readonly_params.contains("sb"));
+        assert!(!analysis.fn_info["mutate_paren_free"].readonly_params.contains("arr"));
+
+        // C2: `take_guard` taking a droppable `impl Drop` struct MUST NOT be `nofree` or `nosync` or `Pure`!
+        let tg = &analysis.fn_info["take_guard"];
+        assert!(!tg.is_nofree, "Take droppable param must NOT be nofree");
+        assert!(!tg.is_nosync, "Take Drop param must NOT be nosync");
+        assert_eq!(tg.purity, Purity::Impure);
+
+        // H8: `Mem.addr_of(x)` must NOT constant-propagate `x` into `42`!
+        let addr_fn = find_fn(&opt.program, "addr_of_not_const_prop").unwrap();
+        let addr_dbg = format!("{:?}", fn_body_stmts(addr_fn));
+        assert!(
+            addr_dbg.contains("Ident(\"x\")"),
+            "Mem.addr_of(x) must preserve local `x`, got: {addr_dbg}"
+        );
+
+        // H10: `trusted total def` MUST NOT be marked `will_return`!
+        assert!(!analysis.fn_info["trusted_inf"].will_return);
+
+        // C7: `bump_both(mut self, mut @val)` aliases `self` and `@val` -> `a` and `b` MUST NOT be `noalias`!
+        assert!(
+            !analysis.fn_info["Boxed::bump_both"]
+                .noalias_mut_params
+                .contains("a")
+        );
+        assert!(
+            !analysis.fn_info["Boxed::bump_both"]
+                .noalias_mut_params
+                .contains("b")
+        );
+
+        // H11: Narrow-width `255_u8 << 4` must NOT fold to 4080!
+        let narrow_expr = demantoid_parser::parse_str("module M\ndef f -> UInt8 = 255_u8 << 4\n")
+            .unwrap();
+        if let ItemKind::Fn(f) = &narrow_expr.items[0].kind {
+            if let Some(FnBody::Expr(e)) = &f.body {
+                assert_eq!(
+                    crate::analysis::eval_const_i128(e, &std::collections::HashMap::new()),
+                    None,
+                    "255_u8 << 4 overflows u8 and must not fold to 4080"
+                );
+            }
+        }
     }
 }

@@ -2,7 +2,13 @@
 
 use core::ffi::{c_char, c_int, CStr};
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
+
+static ENV_LOCK: RwLock<()> = RwLock::new(());
+
+pub(crate) fn env_read_lock() -> RwLockReadGuard<'static, ()> {
+    ENV_LOCK.read().unwrap_or_else(|e| e.into_inner())
+}
 
 use crate::string::{
     dm_str_to_rust_string, dm_string_from_bytes, dm_string_from_rust_bytes,
@@ -207,7 +213,7 @@ pub unsafe extern "C" fn dm_sys_strerror(out: *mut DmString, err: i32) {
         err as u32
     };
     if ue > i32::MAX as u32 {
-        *out = dm_string_from_static(b"unknown error\0".as_ptr() as *const c_char, 13);
+        *out = dm_string_from_static(c"unknown error".as_ptr(), 13);
         return;
     }
     let code = ue as i32;
@@ -343,19 +349,19 @@ pub unsafe extern "C" fn dm_rt_args_get(out: *mut DmString, idx: i64) {
     if out.is_null() {
         return;
     }
-    if idx < 0 {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+    let Ok(i) = usize::try_from(idx) else {
+        *out = dm_string_from_static(c"".as_ptr(), 0);
         return;
-    }
+    };
     if let Ok(guard) = ARGS_STORE.lock() {
         if let Some(ref v) = *guard {
-            if let Some(bytes) = v.get(idx as usize) {
+            if let Some(bytes) = v.get(i) {
                 *out = dm_string_from_rust_bytes(bytes);
                 return;
             }
         }
     }
-    *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+    *out = dm_string_from_static(c"".as_ptr(), 0);
 }
 
 #[no_mangle]
@@ -364,20 +370,21 @@ pub unsafe extern "C" fn dm_rt_env_get(out: *mut DmString, name: *const DmStr) {
         return;
     }
     let Some(key) = dm_str_to_rust_string(name) else {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out = dm_string_from_static(c"".as_ptr(), 0);
         return;
     };
     if key.is_empty() || key.contains('\0') {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out = dm_string_from_static(c"".as_ptr(), 0);
         return;
     }
+    let _g = env_read_lock();
     match std::env::var_os(&key) {
         Some(val) => {
             let s = val.to_string_lossy();
             *out = dm_string_from_bytes(s.as_ptr() as *const c_char, s.len());
         }
         None => {
-            *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+            *out = dm_string_from_static(c"".as_ptr(), 0);
         }
     }
 }
@@ -390,6 +397,7 @@ pub unsafe extern "C" fn dm_rt_env_has(name: *const DmStr) -> bool {
     if key.is_empty() || key.contains('\0') {
         return false;
     }
+    let _g = env_read_lock();
     std::env::var_os(&key).is_some()
 }
 
@@ -405,6 +413,7 @@ pub unsafe extern "C" fn dm_os_env_set(k: *const DmStr, v: *const DmStr) -> i32 
     if val.contains('\0') {
         return -errnos::EINVAL;
     }
+    let _g = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
     std::env::set_var(&key, &val);
     0
 }
@@ -417,12 +426,14 @@ pub unsafe extern "C" fn dm_os_env_remove(k: *const DmStr) -> i32 {
     if key.is_empty() || key.contains('\0') || key.contains('=') {
         return -errnos::EINVAL;
     }
+    let _g = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var(&key);
     0
 }
 
 #[no_mangle]
 pub extern "C" fn dm_os_env_count() -> i64 {
+    let _g = env_read_lock();
     std::env::vars_os().count() as i64
 }
 
@@ -431,15 +442,16 @@ pub unsafe extern "C" fn dm_os_env_key_at(out: *mut DmString, idx: i64) {
     if out.is_null() {
         return;
     }
-    if idx < 0 {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+    let Ok(i) = usize::try_from(idx) else {
+        *out = dm_string_from_static(c"".as_ptr(), 0);
         return;
-    }
-    if let Some((k, _)) = std::env::vars_os().nth(idx as usize) {
+    };
+    let _g = env_read_lock();
+    if let Some((k, _)) = std::env::vars_os().nth(i) {
         let s = k.to_string_lossy();
         *out = dm_string_from_bytes(s.as_ptr() as *const c_char, s.len());
     } else {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out = dm_string_from_static(c"".as_ptr(), 0);
     }
 }
 
@@ -448,15 +460,16 @@ pub unsafe extern "C" fn dm_os_env_val_at(out: *mut DmString, idx: i64) {
     if out.is_null() {
         return;
     }
-    if idx < 0 {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+    let Ok(i) = usize::try_from(idx) else {
+        *out = dm_string_from_static(c"".as_ptr(), 0);
         return;
-    }
-    if let Some((_, v)) = std::env::vars_os().nth(idx as usize) {
+    };
+    let _g = env_read_lock();
+    if let Some((_, v)) = std::env::vars_os().nth(i) {
         let s = v.to_string_lossy();
         *out = dm_string_from_bytes(s.as_ptr() as *const c_char, s.len());
     } else {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out = dm_string_from_static(c"".as_ptr(), 0);
     }
 }
 
@@ -468,12 +481,18 @@ pub unsafe extern "C" fn dm_os_env_all(
     if out_keys.is_null() || out_vals.is_null() {
         return -errnos::EINVAL;
     }
+    let expected = core::mem::size_of::<DmString>();
     if (*out_keys).elem_size == 0 {
-        (*out_keys).elem_size = core::mem::size_of::<DmString>();
+        (*out_keys).elem_size = expected;
+    } else if (*out_keys).elem_size != expected {
+        return -errnos::EINVAL;
     }
     if (*out_vals).elem_size == 0 {
-        (*out_vals).elem_size = core::mem::size_of::<DmString>();
+        (*out_vals).elem_size = expected;
+    } else if (*out_vals).elem_size != expected {
+        return -errnos::EINVAL;
     }
+    let _g = env_read_lock();
     for (k, v) in std::env::vars_os() {
         let ks = k.to_string_lossy();
         let vs = v.to_string_lossy();
@@ -501,15 +520,12 @@ mod unix_os {
 
     #[cfg(target_os = "linux")]
     pub const SC_PAGESIZE: c_int = 30;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "dragonfly"))]
     pub const SC_PAGESIZE: c_int = 29;
+    #[cfg(target_os = "freebsd")]
+    pub const SC_PAGESIZE: c_int = 47;
+    #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+    pub const SC_PAGESIZE: c_int = 28;
 
     #[cfg(target_os = "linux")]
     pub const TIOCGWINSZ: c_ulong = 0x5413;
@@ -680,7 +696,7 @@ pub unsafe extern "C" fn dm_os_hostname(out: *mut DmString) {
             let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
             *out = dm_string_from_bytes(buf.as_ptr() as *const c_char, len);
         } else {
-            *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+            *out = dm_string_from_static(c"".as_ptr(), 0);
         }
     }
     #[cfg(windows)]
@@ -688,12 +704,12 @@ pub unsafe extern "C" fn dm_os_hostname(out: *mut DmString) {
         if let Ok(name) = std::env::var("COMPUTERNAME") {
             *out = dm_string_from_rust_str(&name);
         } else {
-            *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+            *out = dm_string_from_static(c"".as_ptr(), 0);
         }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out = dm_string_from_static(c"".as_ptr(), 0);
     }
 }
 
@@ -708,7 +724,7 @@ pub unsafe extern "C" fn dm_os_cwd(out: *mut DmString) {
             *out = dm_string_from_bytes(s.as_ptr() as *const c_char, s.len());
         }
         Err(_) => {
-            *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+            *out = dm_string_from_static(c"".as_ptr(), 0);
         }
     }
 }
@@ -745,7 +761,7 @@ pub unsafe extern "C" fn dm_os_temp_dir(out: *mut DmString) {
     if !s.is_empty() {
         *out = dm_string_from_rust_str(&s);
     } else {
-        *out = dm_string_from_static(b"/tmp\0".as_ptr() as *const c_char, 4);
+        *out = dm_string_from_static(c"/tmp".as_ptr(), 4);
     }
 }
 
@@ -762,7 +778,7 @@ pub unsafe extern "C" fn dm_os_home_dir(out: *mut DmString) {
             }
         }
     }
-    *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+    *out = dm_string_from_static(c"".as_ptr(), 0);
 }
 
 #[no_mangle]
@@ -778,7 +794,7 @@ pub extern "C" fn dm_os_isatty(fd: i32) -> bool {
     }
     #[cfg(windows)]
     unsafe {
-        if fd < 0 {
+        if fd < 0 || fd >= crate::fd_table::win::FIRST_VIRTUAL_FD {
             return false;
         }
         win_os::_isatty(fd as c_int) != 0

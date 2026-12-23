@@ -35,10 +35,10 @@ pub verified total def ring_index(head: Int64, offset: Int64, cap: Int64) -> res
   requires cap > 0 && head >= 0 && head < cap && offset >= 0 && offset < cap
   ensures  res >= 0 && res < cap && (head + offset < cap ==> res == head + offset) && (head + offset >= cap ==> res == head + offset - cap)
 
-  if head + offset < cap
+  if head < cap - offset
     head + offset
   else
-    head + offset - cap
+    head - (cap - offset)
   end
 end
 

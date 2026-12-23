@@ -22,7 +22,7 @@ use crate::string::{
 use crate::sys::dm_sys_csprng_fill;
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
 
@@ -38,6 +38,20 @@ mod unix_fs {
     pub const LOCK_NB: c_int = 4;
     pub const LOCK_UN: c_int = 8;
 
+    #[cfg(all(target_os = "linux", target_pointer_width = "32", target_env = "gnu"))]
+    extern "C" {
+        pub fn close(fd: c_int) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        #[link_name = "lseek64"]
+        pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+        pub fn fsync(fd: c_int) -> c_int;
+        #[link_name = "ftruncate64"]
+        pub fn ftruncate(fd: c_int, length: i64) -> c_int;
+        pub fn flock(fd: c_int, operation: c_int) -> c_int;
+    }
+
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "32", target_env = "gnu")))]
     extern "C" {
         pub fn close(fd: c_int) -> c_int;
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
@@ -89,11 +103,11 @@ mod win_flock {
 #[no_mangle]
 pub unsafe extern "C" fn dm_file_read(path: DmStr) -> DmString {
     let Some(p) = dm_str_to_rust_string(&path) else {
-        return dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        return dm_string_from_static(c"".as_ptr(), 0);
     };
     match fs::read(&p) {
         Ok(bytes) => dm_string_from_bytes(bytes.as_ptr() as *const c_char, bytes.len()),
-        Err(_) => dm_string_from_static(b"\0".as_ptr() as *const c_char, 0),
+        Err(_) => dm_string_from_static(c"".as_ptr(), 0),
     }
 }
 
@@ -180,16 +194,20 @@ pub unsafe extern "C" fn dm_rt_file_remove(path: *const DmStr) -> c_int {
     let res = if is_real_dir {
         fs::remove_dir(path_obj)
     } else {
-        fs::remove_file(path_obj).or_else(|e| {
-            // On Windows, directory symlinks must be removed via `remove_dir`.
-            #[cfg(windows)]
-            {
+        #[cfg(windows)]
+        {
+            fs::remove_file(path_obj).or_else(|e| {
+                // On Windows, directory symlinks must be removed via `remove_dir`.
                 if fs::symlink_metadata(path_obj).is_ok_and(|m| m.file_type().is_symlink()) {
                     return fs::remove_dir(path_obj);
                 }
-            }
-            Err(e)
-        })
+                Err(e)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(path_obj)
+        }
     };
     if res.is_ok() {
         1
@@ -321,20 +339,38 @@ pub unsafe extern "C" fn dm_fs_read(fd: i32, buf: *mut c_void, len: i64) -> i64 
     }
     #[cfg(windows)]
     {
-        let slice = core::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
-        if fd == 0 {
-            return match io::stdin().read(slice) {
-                Ok(n) => n as i64,
-                Err(e) => io_err_to_neg_errno(&e) as i64,
-            };
-        }
-        match win::with_handle_mut(fd, |h| match h {
-            WinHandle::File(f) => f.read(slice),
-            WinHandle::TcpStream(s) => s.read(slice),
-            WinHandle::UdpSocket(u) => u.recv(slice),
-            WinHandle::TcpListener(_) => Err(io::Error::from(io::ErrorKind::InvalidInput)),
-        }) {
-            Some(Ok(n)) => n as i64,
+        let Ok(want) = usize::try_from(len) else {
+            return -(errnos::EINVAL as i64);
+        };
+        let chunk_len = want.min(65536);
+        let mut tmp = [0u8; 4096];
+        let mut heap_tmp = if chunk_len > tmp.len() {
+            vec![0u8; chunk_len]
+        } else {
+            Vec::new()
+        };
+        let dst_slice: &mut [u8] = if chunk_len <= tmp.len() {
+            &mut tmp[..chunk_len]
+        } else {
+            &mut heap_tmp[..chunk_len]
+        };
+        let res = if fd == 0 {
+            Some(io::stdin().read(dst_slice))
+        } else {
+            win::with_handle(fd, |h| match h {
+                WinHandle::File(f) => (&*f).read(dst_slice),
+                WinHandle::TcpStream(s) => (&*s).read(dst_slice),
+                WinHandle::UdpSocket(u) => u.recv(dst_slice),
+                WinHandle::TcpListener(_) => Err(io::Error::from(io::ErrorKind::InvalidInput)),
+            })
+        };
+        match res {
+            Some(Ok(n)) => {
+                if n > 0 {
+                    ptr::copy_nonoverlapping(dst_slice.as_ptr(), buf as *mut u8, n);
+                }
+                n as i64
+            }
             Some(Err(e)) => io_err_to_neg_errno(&e) as i64,
             None => -(errnos::EBADF as i64),
         }
@@ -349,10 +385,13 @@ pub unsafe extern "C" fn dm_fs_write(fd: i32, buf: *const c_void, len: i64) -> i
     if buf.is_null() {
         return -(errnos::EINVAL as i64);
     }
+    let Ok(count) = usize::try_from(len) else {
+        return -(errnos::EINVAL as i64);
+    };
     #[cfg(unix)]
     {
         loop {
-            let n = unix_fs::write(fd as c_int, buf, len as usize);
+            let n = unix_fs::write(fd as c_int, buf, count);
             if n < 0 {
                 let err = crate::os::last_os_errno();
                 if err == errnos::EINTR {
@@ -365,7 +404,10 @@ pub unsafe extern "C" fn dm_fs_write(fd: i32, buf: *const c_void, len: i64) -> i
     }
     #[cfg(windows)]
     {
-        let slice = core::slice::from_raw_parts(buf as *const u8, len as usize);
+        if count > isize::MAX as usize {
+            return -(errnos::EINVAL as i64);
+        }
+        let slice = core::slice::from_raw_parts(buf as *const u8, count);
         if fd == 1 {
             return match io::stdout().write(slice) {
                 Ok(n) => n as i64,
@@ -378,9 +420,9 @@ pub unsafe extern "C" fn dm_fs_write(fd: i32, buf: *const c_void, len: i64) -> i
                 Err(e) => io_err_to_neg_errno(&e) as i64,
             };
         }
-        match win::with_handle_mut(fd, |h| match h {
-            WinHandle::File(f) => f.write(slice),
-            WinHandle::TcpStream(s) => s.write(slice),
+        match win::with_handle(fd, |h| match h {
+            WinHandle::File(f) => (&*f).write(slice),
+            WinHandle::TcpStream(s) => (&*s).write(slice),
             WinHandle::UdpSocket(u) => u.send(slice),
             WinHandle::TcpListener(_) => Err(io::Error::from(io::ErrorKind::InvalidInput)),
         }) {
@@ -418,8 +460,8 @@ pub extern "C" fn dm_fs_seek(fd: i32, offset: i64, whence: i32) -> i64 {
             2 => SeekFrom::End(offset),
             _ => return -(errnos::EINVAL as i64),
         };
-        match win::with_handle_mut(fd, |h| match h {
-            WinHandle::File(f) => f.seek(seek_from),
+        match win::with_handle(fd, |h| match h {
+            WinHandle::File(f) => (&*f).seek(seek_from),
             _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
         }) {
             Some(Ok(pos)) => pos as i64,
@@ -433,10 +475,15 @@ pub extern "C" fn dm_fs_seek(fd: i32, offset: i64, whence: i32) -> i64 {
 pub extern "C" fn dm_fs_flush(fd: i32) -> i32 {
     #[cfg(unix)]
     unsafe {
-        if unix_fs::fsync(fd as c_int) == 0 {
-            0
-        } else {
-            crate::os::neg_last_errno()
+        loop {
+            if unix_fs::fsync(fd as c_int) == 0 {
+                return 0;
+            }
+            let err = crate::os::last_os_errno();
+            if err == errnos::EINTR {
+                continue;
+            }
+            return -err.max(1);
         }
     }
     #[cfg(windows)]
@@ -633,6 +680,8 @@ pub unsafe extern "C" fn dm_fs_stat(
     if !out_i64.is_null() {
         if (*out_i64).elem_size == 0 {
             (*out_i64).elem_size = size_of::<i64>();
+        } else if (*out_i64).elem_size != size_of::<i64>() {
+            return -errnos::EINVAL;
         }
         dm_array_clear(out_i64);
     }
@@ -661,6 +710,8 @@ pub unsafe extern "C" fn dm_fs_fstat(fd: i32, out_i64: *mut DmArray) -> i32 {
     if !out_i64.is_null() {
         if (*out_i64).elem_size == 0 {
             (*out_i64).elem_size = size_of::<i64>();
+        } else if (*out_i64).elem_size != size_of::<i64>() {
+            return -errnos::EINVAL;
         }
         dm_array_clear(out_i64);
     }
@@ -704,18 +755,22 @@ pub unsafe extern "C" fn dm_fs_mkdir(path: *const DmStr, mode: i32) -> i32 {
     if p.is_empty() {
         return -errnos::EINVAL;
     }
-    if let Err(e) = fs::create_dir(&p) {
-        return io_err_to_neg_errno(&e);
-    }
     #[cfg(unix)]
     {
+        let mut builder = fs::DirBuilder::new();
         if mode > 0 {
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode as u32));
+            builder.mode(mode as u32);
+        }
+        if let Err(e) = builder.create(&p) {
+            return io_err_to_neg_errno(&e);
         }
     }
     #[cfg(not(unix))]
     {
         let _ = mode;
+        if let Err(e) = fs::create_dir(&p) {
+            return io_err_to_neg_errno(&e);
+        }
     }
     0
 }
@@ -786,7 +841,7 @@ pub unsafe extern "C" fn dm_fs_symlink(target: *const DmStr, linkpath: *const Dm
 #[no_mangle]
 pub unsafe extern "C" fn dm_fs_readlink(out: *mut DmString, path: *const DmStr) -> i32 {
     if !out.is_null() {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out = dm_string_from_static(c"".as_ptr(), 0);
     }
     let Some(p) = dm_str_to_rust_string(path) else {
         return -errnos::EINVAL;
@@ -840,7 +895,7 @@ pub unsafe extern "C" fn dm_fs_chmod(path: *const DmStr, mode: i32) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn dm_fs_realpath(out: *mut DmString, path: *const DmStr) -> i32 {
     if !out.is_null() {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out = dm_string_from_static(c"".as_ptr(), 0);
     }
     let Some(p) = dm_str_to_rust_string(path) else {
         return -errnos::EINVAL;
@@ -873,6 +928,8 @@ pub unsafe extern "C" fn dm_fs_read_dir(out_strings: *mut DmArray, path: *const 
     }
     if (*out_strings).elem_size == 0 {
         (*out_strings).elem_size = size_of::<DmString>();
+    } else if (*out_strings).elem_size != size_of::<DmString>() {
+        return -errnos::EINVAL;
     }
     let entries = match fs::read_dir(&p) {
         Ok(rd) => rd,
@@ -894,22 +951,23 @@ pub unsafe extern "C" fn dm_fs_read_dir(out_strings: *mut DmArray, path: *const 
 
 // ==================== Portable Temp Files & Dirs ====================
 
-fn random_temp_suffix() -> [u8; 12] {
+fn random_temp_suffix() -> Result<[u8; 12], i32> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut raw = [0u8; 6];
     let rc = unsafe { dm_sys_csprng_fill(raw.as_mut_ptr() as *mut c_void, raw.len() as i64) };
     if rc != 0 {
-        let nanos = crate::time::dm_rt_time_monotonic_ns() as u64;
-        let pid = std::process::id() as u64;
-        let mix = nanos ^ (pid << 16);
-        raw = mix.to_le_bytes()[..6].try_into().unwrap_or([0xA5; 6]);
+        return Err(rc);
     }
     let mut out = [0u8; 12];
     for (i, &b) in raw.iter().enumerate() {
         out[i * 2] = HEX[(b >> 4) as usize];
         out[i * 2 + 1] = HEX[(b & 0x0F) as usize];
     }
-    out
+    Ok(out)
+}
+
+fn temp_prefix_safe(pref: &str) -> bool {
+    !pref.contains('/') && !pref.contains('\\') && !pref.contains('\0') && !pref.contains("..")
 }
 
 fn temp_dir_path() -> std::path::PathBuf {
@@ -926,13 +984,19 @@ fn temp_dir_path() -> std::path::PathBuf {
 #[no_mangle]
 pub unsafe extern "C" fn dm_fs_mkstemp(out_path: *mut DmString, prefix: *const DmStr) -> i32 {
     if !out_path.is_null() {
-        *out_path = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out_path = dm_string_from_static(c"".as_ptr(), 0);
     }
     let dir = temp_dir_path();
     let pref = dm_str_to_rust_string(prefix).unwrap_or_default();
+    if !temp_prefix_safe(&pref) {
+        return -errnos::EINVAL;
+    }
 
     for _ in 0..64 {
-        let suf = random_temp_suffix();
+        let suf = match random_temp_suffix() {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
         let suf_str = core::str::from_utf8(&suf).unwrap_or("000000000000");
         let candidate = dir.join(format!("{pref}{suf_str}"));
         let mut opts = OpenOptions::new();
@@ -960,19 +1024,26 @@ pub unsafe extern "C" fn dm_fs_mkstemp(out_path: *mut DmString, prefix: *const D
 #[no_mangle]
 pub unsafe extern "C" fn dm_fs_mkdtemp(out_path: *mut DmString, prefix: *const DmStr) -> i32 {
     if !out_path.is_null() {
-        *out_path = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out_path = dm_string_from_static(c"".as_ptr(), 0);
     }
     let dir = temp_dir_path();
     let pref = dm_str_to_rust_string(prefix).unwrap_or_default();
+    if !temp_prefix_safe(&pref) {
+        return -errnos::EINVAL;
+    }
 
     for _ in 0..64 {
-        let suf = random_temp_suffix();
+        let suf = match random_temp_suffix() {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
         let suf_str = core::str::from_utf8(&suf).unwrap_or("000000000000");
         let candidate = dir.join(format!("{pref}{suf_str}"));
-        match fs::create_dir(&candidate) {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&candidate) {
             Ok(()) => {
-                #[cfg(unix)]
-                let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
                 if !out_path.is_null() {
                     let s = candidate.to_string_lossy();
                     *out_path = dm_string_from_rust_str(&s);

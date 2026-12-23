@@ -15,7 +15,7 @@ import std.prelude
 #   kind == 1: normal component (+1)
 #   kind == 2: ".." (-1; returns -1 if attempting to escape above root)
 pub verified total def depth_step(depth: Int64, kind: Int64) -> res: Int64
-  requires depth >= 0 && kind >= 0 && kind <= 2
+  requires depth >= 0 && depth < Int64::MAX && kind >= 0 && kind <= 2
   ensures  res == -1 || res >= 0
 
   if kind == 0
@@ -620,17 +620,26 @@ pub def is_within_root?(root: Str, target: Str) -> Bool
     normalize(join(norm_root, target_posix))
   end
 
-  if norm_root == "/"
+  if norm_root == "/" || norm_root == "\\"
     return absolute?(resolved)
   end
   if norm_root == "."
-    return !absolute?(resolved) && resolved != ".." && !resolved.starts_with?("../")
+    return !absolute?(resolved) && resolved != ".." && !resolved.starts_with?("../") && !resolved.starts_with?("..\\")
   end
 
   rlen = norm_root.size.to_int
   tlen = resolved.size.to_int
   prefix_matches = resolved.starts_with?(norm_root)
-  next_is_sep = if tlen > rlen then resolved.byte_at(rlen) == 47_u8 else false end
+  root_ends_with_sep = rlen > 0 && (norm_root.byte_at(rlen - 1) == 47_u8 || norm_root.byte_at(rlen - 1) == 92_u8)
+  if root_ends_with_sep
+    return prefix_matches
+  end
+  next_is_sep = if tlen > rlen
+    nb = resolved.byte_at(rlen)
+    nb == 47_u8 || nb == 92_u8
+  else
+    false
+  end
   prefix_within?(rlen, tlen, prefix_matches, next_is_sep)
 end
 

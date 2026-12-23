@@ -142,14 +142,19 @@ def sorted_quantile(sorted: Array[Float64], q: Float64) -> Float64
   n = sorted.size.to_int
   return 0.0 if n == 0
   return sorted[0] if n == 1
+  return 0.0 / 0.0 if Math.nan?(q)
   qc = math.clamp_f64(q, 0.0, 1.0)
   pos = qc * (n - 1).to_f64
   lo = Math.floor(pos).to_i64
   hi = Math.ceil(pos).to_i64
   if lo < 0
     lo = 0
+  elsif lo >= n
+    lo = n - 1
   end
-  if hi >= n
+  if hi < 0
+    hi = 0
+  elsif hi >= n
     hi = n - 1
   end
   return sorted[lo] if lo == hi

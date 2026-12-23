@@ -146,6 +146,7 @@ pub def decode_name(pkt: Array[UInt8], start_offset: Int64) -> Result[(String, I
   jumped = false
   jumps = 0
   labels = 0
+  wire_len = 0
 
   while true
     if pos >= plen
@@ -183,6 +184,10 @@ pub def decode_name(pkt: Array[UInt8], start_offset: Int64) -> Result[(String, I
     end
     if pos + 1 + b > plen
       return Err(ParseError.at(pos, "DNS label exceeds packet bounds"))
+    end
+    wire_len += 1 + b
+    if wire_len > 254
+      return Err(ParseError.at(pos, "DNS name exceeds RFC 1035 255-byte wire limit"))
     end
     if labels > 0
       sb.push_byte!(46_u8)

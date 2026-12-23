@@ -1,8 +1,8 @@
-# Demantoid Standard Library Reference (`std/` — 62 Hierarchical Modules)
+# Demantoid Standard Library Reference (`std/` — 63 Hierarchical Modules)
 
-Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> as alias`). Prefer module-qualified calls (e.g. `json.parse(...)`, `array.chunks(...)`, `iter.range_iter(...)`). Builtins available without import include `String`, `Str`, `StringBuf`, `Bytes`, `Array[T]`, `FixedArray[T, N]`, `Pool[T]`, `Handle[T]`, `Option[T]`, `Result[T, E]`, `File.*`, `Env.*`, `Clock.*`, `Math.*`, `Bits.*`, `Ffi.*`, `puts`, and `assert`.
+Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> as alias`). Prefer module-qualified calls (e.g. `json.parse(...)`, `array.chunks(...)`, `iter.range_iter(...)`). Builtins available without import include `String`, `Str`, `StringBuf`, `Bytes`, `Array[T]`, `FixedArray[T, N]`, `Vec[T, N]` (`u8x16`..`f64x4`), `Int128`/`UInt128`, `Float16`/`BFloat16`, `Pool[T]`, `Handle[T]`, `Option[T]`, `Result[T, E]`, `File.*`, `Env.*`, `Clock.*`, `Math.*`, `Bits.*`, `Cpu.*`, `Mem.*`, `Atomic.*`, `CryptoHw.*`, `Ffi.*`, `puts`, and `assert`.
 
-44 of the 62 `std/` modules carry formally verified kernels proved by the native pure-Rust Demantoid verifier (**319+ non-trivial theorems**).
+45 of the 63 `std/` modules carry formally verified kernels proved by the native pure-Rust Demantoid verifier (**319+ non-trivial theorems**).
 
 ---
 
@@ -15,13 +15,14 @@ Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> 
 
 ---
 
-## 2. `std.core.*` — Bare-Metal `no_alloc` & SIMD (6 modules)
-- **`std.core.bits`** (`no_alloc`, formally verified): `popcount`/`clz`/`ctz`, rotations, `BitSet64`/`BitSet256`, verified alignment & saturating arithmetic.
+## 2. `std.core.*` — Bare-Metal `no_alloc`, CPU & SIMD (7 modules)
+- **`std.core.bits`** (`no_alloc`, formally verified): `popcount`/`clz`/`ctz`, `rotl`/`rotr` (`fshl`/`fshr`), `reverse64` (`bitreverse`/`RBIT`), BMI2 `pext64`/`pdep64` (`dispatch cpu`), `clmul64` (`PCLMULQDQ`/`PMULL`), `widening_mul64`, `carrying_add64`, `borrowing_sub64`, `div_rem_u128_u64`, `BitSet64`/`BitSet256`, verified alignment & saturating arithmetic.
+- **`std.core.cpu`** (`no_alloc`, formally verified): `has_feature?`, `feature_mask` (`CPUID`/`AT_HWCAP`/`sysctl`), `spin_hint` (`pause`/`yield`), `spin_loop`, `cycles` (`rdtsc`/`CNTVCT_EL0`), verified exponential `backoff_next`.
 - **`std.core.endian`** (`no_alloc`, formally verified): Verified BE/LE pack/unpack, byte-swaps, zero-copy `view struct ByteReader`.
-- **`std.core.checksum`** (`no_alloc`, formally verified): `crc32_ieee` (4× unrolled), `crc16_ccitt`, `adler32`, `fletcher16`, `xor_checksum`.
-- **`std.core.mem`** (`no_alloc`, formally verified): Verified alignment/budget kernels, `RingBuf`, `PoolStats`, and **`extend Int64` / `extend UInt64` byte-size units (`.kb`, `.mb`, `.gb`)**.
+- **`std.core.checksum`** (`no_alloc`, formally verified): `crc32_ieee` (4× unrolled), hardware-accelerated `crc32c` (SSE4.2 / ARMv8-CRC via `dispatch cpu`), `crc16_ccitt`, `adler32`, `fletcher16`, `xor_checksum`, `xxhash64`, `siphash24`.
+- **`std.core.mem`** (`no_alloc`, formally verified): Verified alignment/budget kernels, `RingBuf`, `PoolStats`, **`extend Int64` / `extend UInt64` byte-size units (`.kb`, `.mb`, `.gb`)**, plus `prefetch_read`/`prefetch_write`, `stream_store_u64!`/`stream_store_u128!` (`movnti`), and `stream_copy!`.
 - **`std.core.mmio`** (`no_alloc`, formally verified): Volatile `MmioReg32`/`MmioReg64`, `compiler_fence`, `memory_barrier`, verified bitfield masks.
-- **`std.core.simd`** (`no_alloc`, formally verified): Real LLVM vector intrinsics (`Vec4f64`, `Vec4f32`, `Vec4i32`, `Vec16i8`).
+- **`std.core.simd`** (`no_alloc`, formally verified): Native LLVM SIMD (`Vec[T, N]` / `u8x16`..`f64x4`, `Vec4f64`, `Vec4f32`, `Vec4i32`, `Vec16u8`) with `saturating do`, `.bitmask`, `.shuffle` (`PSHUFB`/`TBL`), `eq_byte_mask16`, `find_byte`, and `dot_i8x16`.
 
 ---
 
@@ -71,7 +72,7 @@ Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> 
 ---
 
 ## 7. `std.sync.*` — Atomics, Locks, Channels, Threads, Parallelism & Reactor (6 modules)
-- **`std.sync.atomic`** (formally verified): `AtomicI64`, `AtomicBool`, verified memory ordering.
+- **`std.sync.atomic`** (formally verified): `AtomicI64`, `AtomicBool`, `AtomicU128` (`#[repr(C, align(16))]` → `CMPXCHG16B`/`CASP`), verified memory ordering.
 - **`std.sync.mutex`** (formally verified): `Mutex`, `RwLock`, `Barrier`, `Semaphore`, `Locked[T]`, `OnceCell[T]`.
 - **`std.sync.channel`** (formally verified): Generic `Channel[T]` for `task_scope` threads.
 - **`std.sync.thread`** (formally verified): Sleep & deadline helpers.
@@ -81,7 +82,7 @@ Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> 
 ---
 
 ## 8. `std.crypto` & `std.crypto.*` — Modern Cryptography, CSPRNG, Codecs & UUID (4 modules)
-- **`std.crypto`** (formally verified): Volatile `zeroize!`, `ct_eq?`, SHA-256/512, SHA3-256, BLAKE2s, HMAC/HKDF/PBKDF2, ChaCha20-Poly1305, AES-256-GCM, X25519, Ed25519.
+- **`std.crypto`** (formally verified): Volatile `zeroize!`, `ct_eq?`, SHA-256/512, SHA3-256, BLAKE2s, HMAC/HKDF/PBKDF2, ChaCha20-Poly1305, AES-256-GCM (hardware AES-NI / ARMv8-AES via `dispatch cpu` + constant-time fallback), X25519, Ed25519.
 - **`std.crypto.rand`** (formally verified): OS CSPRNG + SplitMix64 `Rng` + `shuffle![T]`.
 - **`std.crypto.encoding`** (formally verified): RFC 4648 Hex, Base64, Base64URL, Base32.
 - **`std.crypto.uuid`**: UUID v4, v5, v7 generation & formatting.

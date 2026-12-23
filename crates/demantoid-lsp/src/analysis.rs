@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use demantoid_ast::*;
 use demantoid_parser::parse_str;
-use demantoid_typeck::check_with_imports;
+use demantoid_typeck::check_with_imports_and_cfg;
 
 use crate::json::JsonValue;
 use crate::text::{path_to_uri, uri_to_path, word_at_offset, LineIndex, Position, Range};
@@ -154,8 +154,8 @@ impl DocState {
         self.text = text;
     }
 
-    /// Parse & typecheck this document in memory (resolving `std/` and local imports).
-    pub fn analyze(&mut self, std_root: Option<&Path>) -> Vec<Diagnostic> {
+    /// Parse & typecheck this document in memory (resolving `std/` from cached `StdCatalog` and local imports).
+    pub fn analyze(&mut self, catalog: &StdCatalog) -> Vec<Diagnostic> {
         let program = match parse_str(&self.text) {
             Ok(p) => p,
             Err(diags) => return diags,
@@ -171,17 +171,28 @@ impl DocState {
             .and_then(|p| p.parent())
             .unwrap_or_else(|| Path::new("."));
 
+        let is_test_file = self
+            .path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with("_test.dm"));
+        let cfg = CfgContext::host().with_test(is_test_file);
+
         let mut filtered_program = program.clone();
-        filter_cfg(&mut filtered_program, &CfgContext::host());
+        filter_cfg(&mut filtered_program, &cfg);
 
         let mut visited = HashSet::new();
         let mut imported_files = Vec::new();
+        let mut import_aliases = HashMap::new();
         if let Err(diags) = collect_imports_for_lsp(
             &filtered_program,
             base_dir,
-            std_root,
+            catalog,
+            &cfg,
             &mut visited,
             &mut imported_files,
+            &mut import_aliases,
         ) {
             self.imported = imported_files;
             return diags;
@@ -191,7 +202,8 @@ impl DocState {
             imported_files.iter().map(|f| f.program.clone()).collect();
         self.imported = imported_files;
 
-        match check_with_imports(filtered_program, imported_programs) {
+        match check_with_imports_and_cfg(filtered_program, imported_programs, import_aliases, &cfg)
+        {
             Ok(_) => Vec::new(),
             Err(diags) => diags,
         }
@@ -201,42 +213,76 @@ impl DocState {
 fn collect_imports_for_lsp(
     program: &Program,
     base_dir: &Path,
-    std_root: Option<&Path>,
+    catalog: &StdCatalog,
+    cfg: &CfgContext,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<ImportedFile>,
+    aliases: &mut HashMap<String, String>,
 ) -> Result<(), Vec<Diagnostic>> {
     for dir in &program.directives {
-        if let Directive::Import { path, span, .. } = dir {
-            let file_path = resolve_import_path(path, base_dir, std_root).ok_or_else(|| {
-                vec![Diagnostic::new(
-                    format!("cannot resolve import `{}`", path.join(".")),
-                    *span,
-                )]
-            })?;
+        if let Directive::Import {
+            path, alias, span, ..
+        } = dir
+        {
+            // Fast path: reuse cached StdCatalog AST for `std.*` imports instead of re-reading/parsing disk
+            let cached_std = if path.first().map(|s| s.as_str()) == Some("std") && path.len() >= 2 {
+                let key = path[1..].join(".");
+                catalog.modules.get(&key)
+            } else {
+                None
+            };
+
+            let file_path = if let Some(info) = cached_std {
+                info.path.clone()
+            } else {
+                resolve_import_path(path, base_dir, catalog.std_root.as_deref()).ok_or_else(
+                    || {
+                        vec![Diagnostic::new(
+                            format!("cannot resolve import `{}`", path.join(".")),
+                            *span,
+                        )]
+                    },
+                )?
+            };
+
             let canon = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
+            let canonical_mod_name: String;
             if visited.insert(canon) {
-                let src = fs::read_to_string(&file_path).map_err(|e| {
-                    vec![Diagnostic::new(
-                        format!("failed to read import `{}`: {e}", file_path.display()),
-                        *span,
-                    )]
-                })?;
-                let mut parsed = parse_str(&src).map_err(|errs| {
-                    // Attribute parse errors inside an imported file to the import directive span
-                    errs.into_iter()
-                        .map(|d| {
-                            Diagnostic::new(
-                                format!("in import `{}`: {}", path.join("."), d.message),
-                                *span,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })?;
-                filter_cfg(&mut parsed, &CfgContext::host());
+                let (src, line_index, uri, mut parsed) = if let Some(info) = cached_std {
+                    (
+                        info.source.clone(),
+                        info.line_index.clone(),
+                        info.uri.clone(),
+                        info.program.clone(),
+                    )
+                } else {
+                    let src = fs::read_to_string(&file_path).map_err(|e| {
+                        vec![Diagnostic::new(
+                            format!("failed to read import `{}`: {e}", file_path.display()),
+                            *span,
+                        )]
+                    })?;
+                    let parsed = parse_str(&src).map_err(|errs| {
+                        errs.into_iter()
+                            .map(|d| {
+                                Diagnostic::new(
+                                    format!("in import `{}`: {}", path.join("."), d.message),
+                                    *span,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })?;
+                    let line_index = LineIndex::new(&src);
+                    let uri = path_to_uri(&file_path);
+                    (src, line_index, uri, parsed)
+                };
+                filter_cfg(&mut parsed, cfg);
+                canonical_mod_name = parsed
+                    .module
+                    .clone()
+                    .unwrap_or_else(|| path.last().cloned().unwrap_or_default());
                 let sub_dir = file_path.parent().unwrap_or(base_dir);
-                collect_imports_for_lsp(&parsed, sub_dir, std_root, visited, out)?;
-                let line_index = LineIndex::new(&src);
-                let uri = path_to_uri(&file_path);
+                collect_imports_for_lsp(&parsed, sub_dir, catalog, cfg, visited, out, aliases)?;
                 out.push(ImportedFile {
                     path: file_path,
                     uri,
@@ -244,6 +290,29 @@ fn collect_imports_for_lsp(
                     line_index,
                     program: parsed,
                 });
+            } else {
+                canonical_mod_name = cached_std
+                    .and_then(|info| info.program.module.clone())
+                    .or_else(|| {
+                        out.iter()
+                            .find(|f| {
+                                f.path
+                                    .canonicalize()
+                                    .unwrap_or_else(|_| f.path.clone())
+                                    == file_path.canonicalize().unwrap_or_else(|_| file_path.clone())
+                            })
+                            .and_then(|f| f.program.module.clone())
+                    })
+                    .unwrap_or_else(|| path.last().cloned().unwrap_or_default());
+            }
+
+            if let Some(a) = alias {
+                aliases.insert(a.clone(), canonical_mod_name.clone());
+            }
+            if let Some(last) = path.last() {
+                if last != &canonical_mod_name {
+                    aliases.entry(last.clone()).or_insert(canonical_mod_name);
+                }
             }
         }
     }
@@ -587,7 +656,7 @@ fn enclosing_impl_target(items: &[Item], offset: usize) -> Option<String> {
     None
 }
 
-fn enclosing_fn<'a>(items: &'a [Item], offset: usize) -> Option<&'a FnDecl> {
+fn enclosing_fn(items: &[Item], offset: usize) -> Option<&FnDecl> {
     for item in items {
         if offset >= item.span.start && offset <= item.span.end {
             match &item.kind {
@@ -1396,18 +1465,37 @@ pub fn compute_completion(doc: &DocState, pos: Position, catalog: &StdCatalog) -
     // Context 1: `import std.` or `std.` -> suggest matching `std.*` modules
     if let Some(after_std_dot) = extract_std_dot_prefix(line_prefix) {
         let is_import_line = line_prefix.trim_start().starts_with("import ");
-        for info in catalog.modules.values() {
-            if info.mod_name.starts_with(after_std_dot) {
-                items.push(completion_item(
-                    &info.mod_name,
-                    9, // Module
-                    Some(&format!("std.{}", info.mod_name)),
-                    Some(&info.summary),
-                ));
+        // If outside `import`, check if the prefix before the last `.` is already a concrete module
+        // (e.g., `std.math.` or `std.io.`) so Context 4 can show that module's public symbols!
+        let exact_mod_member_access = !is_import_line
+            && after_std_dot
+                .rsplit_once('.')
+                .is_some_and(|(m, _)| catalog.modules.contains_key(m));
+        if !exact_mod_member_access {
+            // Strip already-typed parent segment (e.g., after `import std.net.` suggest `http`, not `net.http`)
+            let segment_prefix = after_std_dot
+                .rfind('.')
+                .map(|idx| &after_std_dot[..=idx])
+                .unwrap_or("");
+            for info in catalog.modules.values() {
+                if info.mod_name.starts_with(after_std_dot) {
+                    let label = info
+                        .mod_name
+                        .strip_prefix(segment_prefix)
+                        .unwrap_or(&info.mod_name);
+                    if seen.insert(label.to_string()) {
+                        items.push(completion_item(
+                            label,
+                            9, // Module
+                            Some(&format!("std.{}", info.mod_name)),
+                            Some(&info.summary),
+                        ));
+                    }
+                }
             }
-        }
-        if !items.is_empty() || is_import_line {
-            return JsonValue::Array(items);
+            if !items.is_empty() || is_import_line {
+                return JsonValue::Array(items);
+            }
         }
     }
 
@@ -1680,15 +1768,13 @@ fn collect_item_completions(
                     ));
                 }
             }
-            ItemKind::Const(c) => {
-                if c.name.starts_with(prefix) && seen.insert(c.name.clone()) {
-                    out.push(completion_item(
-                        &c.name,
-                        21,
-                        Some(&format!("const {}: {}", c.name, format_type_expr(&c.ty))),
-                        owner,
-                    ));
-                }
+            ItemKind::Const(c) if c.name.starts_with(prefix) && seen.insert(c.name.clone()) => {
+                out.push(completion_item(
+                    &c.name,
+                    21,
+                    Some(&format!("const {}: {}", c.name, format_type_expr(&c.ty))),
+                    owner,
+                ));
             }
             _ => {}
         }
@@ -1738,15 +1824,15 @@ fn collect_pub_completions(
                     ));
                 }
             }
-            ItemKind::Trait(tr) if tr.is_pub => {
-                if tr.name.starts_with(prefix) && seen.insert(tr.name.clone()) {
-                    out.push(completion_item(
-                        &tr.name,
-                        8,
-                        Some(&format!("trait {} (std.{mod_name})", tr.name)),
-                        Some(&doc_label),
-                    ));
-                }
+            ItemKind::Trait(tr)
+                if tr.is_pub && tr.name.starts_with(prefix) && seen.insert(tr.name.clone()) =>
+            {
+                out.push(completion_item(
+                    &tr.name,
+                    8,
+                    Some(&format!("trait {} (std.{mod_name})", tr.name)),
+                    Some(&doc_label),
+                ));
             }
             _ => {}
         }

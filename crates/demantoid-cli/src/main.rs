@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use demantoid_ast::{Diagnostic, FnBody, Item, ItemKind};
@@ -14,6 +15,37 @@ use demantoid_parser::parse_str;
 use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{audit_program, verify_program, VerifyOptions};
 
+static CLI_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct CliTempFile(PathBuf);
+
+impl Drop for CliTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn make_unique_temp_bin(prefix: &str) -> PathBuf {
+    let seq = CLI_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    std::env::temp_dir().join(format!(
+        "{prefix}_{}_{}_{}{ext}",
+        std::process::id(),
+        seq,
+        ts
+    ))
+}
+
+fn nonzero_exit_code(code: Option<i32>) -> ExitCode {
+    let raw = code.unwrap_or(1);
+    let byte = (raw & 0xFF) as u8;
+    ExitCode::from(if byte == 0 { 1 } else { byte })
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
@@ -22,19 +54,31 @@ fn main() -> ExitCode {
     }
 
     let std_root = find_project_subdir("std");
-    let rt_path = resolve_rust_runtime_lib(std_root.as_deref().and_then(|p| p.parent()));
+    let resolve_rt = || resolve_rust_runtime_lib(std_root.as_deref().and_then(|p| p.parent()));
 
     match args[0].as_str() {
         "parse" => cmd_parse(&args[1..]),
         "check" => cmd_check(&args[1..], std_root.as_deref()),
         "verify" => cmd_verify(&args[1..], std_root.as_deref()),
         "audit" => cmd_audit(&args[1..], std_root.as_deref()),
-        "build" => cmd_build(&args[1..], std_root.as_deref(), rt_path.as_deref()),
-        "run" => cmd_run(&args[1..], std_root.as_deref(), rt_path.as_deref()),
-        "bench" => cmd_bench(&args[1..], std_root.as_deref(), rt_path.as_deref()),
+        "build" => {
+            let rt_path = resolve_rt();
+            cmd_build(&args[1..], std_root.as_deref(), rt_path.as_deref())
+        }
+        "run" => {
+            let rt_path = resolve_rt();
+            cmd_run(&args[1..], std_root.as_deref(), rt_path.as_deref())
+        }
+        "bench" => {
+            let rt_path = resolve_rt();
+            cmd_bench(&args[1..], std_root.as_deref(), rt_path.as_deref())
+        }
         "fmt" => cmd_fmt(&args[1..]),
         "init" => cmd_init(&args[1..]),
-        "test" => cmd_test(&args[1..], std_root.as_deref(), rt_path.as_deref()),
+        "test" => {
+            let rt_path = resolve_rt();
+            cmd_test(&args[1..], std_root.as_deref(), rt_path.as_deref())
+        }
         "lsp" => cmd_lsp(std_root),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
@@ -44,12 +88,31 @@ fn main() -> ExitCode {
     }
 }
 
+fn is_valid_project_subdir(name: &str, candidate: &Path) -> bool {
+    if !candidate.is_dir() {
+        return false;
+    }
+    if name == "std" {
+        candidate.join("prelude.dm").is_file()
+    } else {
+        true
+    }
+}
+
 fn find_project_subdir(name: &str) -> Option<PathBuf> {
+    if name == "std" {
+        if let Ok(env_root) = env::var("DM_STD_ROOT") {
+            let p = PathBuf::from(env_root);
+            if is_valid_project_subdir(name, &p) {
+                return Some(p);
+            }
+        }
+    }
     if let Ok(cwd) = env::current_dir() {
         let mut cur = cwd.as_path();
         loop {
             let candidate = cur.join(name);
-            if candidate.exists() {
+            if is_valid_project_subdir(name, &candidate) {
                 return Some(candidate);
             }
             match cur.parent() {
@@ -62,7 +125,7 @@ fn find_project_subdir(name: &str) -> Option<PathBuf> {
         let mut cur = exe.parent();
         while let Some(dir) = cur {
             let candidate = dir.join(name);
-            if candidate.exists() {
+            if is_valid_project_subdir(name, &candidate) {
                 return Some(candidate);
             }
             cur = dir.parent();
@@ -72,12 +135,24 @@ fn find_project_subdir(name: &str) -> Option<PathBuf> {
 }
 
 fn render_errors(path: &str, diags: &[Diagnostic]) {
-    let src = fs::read_to_string(path).unwrap_or_default();
+    let default_src = fs::read_to_string(path).unwrap_or_default();
     for d in diags {
-        if src.is_empty() || (d.span.start == 0 && d.span.end == 0) {
-            eprintln!("error: {}", d.message);
+        let (eff_path_owned, eff_src_owned);
+        let (eff_path, eff_src): (&str, &str) = if let Some(ref f) = d.file {
+            eff_path_owned = f.to_string_lossy().into_owned();
+            eff_src_owned = fs::read_to_string(f).unwrap_or_default();
+            (&eff_path_owned, &eff_src_owned)
         } else {
-            eprintln!("{}", d.render(path, &src));
+            (path, &default_src)
+        };
+        if eff_src.is_empty() || (d.span.start == 0 && d.span.end == 0) {
+            if let Some(ref f) = d.file {
+                eprintln!("error in {}: {}", f.display(), d.message);
+            } else {
+                eprintln!("error: {}", d.message);
+            }
+        } else {
+            eprintln!("{}", d.render(eff_path, eff_src));
         }
     }
 }
@@ -235,6 +310,10 @@ fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
         match args[i].as_str() {
             other if !other.starts_with('-') => {
+                if file.is_some() {
+                    eprintln!("error: `dm verify` accepts only one `.dm` file (unexpected `{other}`)");
+                    return ExitCode::FAILURE;
+                }
                 file = Some(other.to_string());
                 i += 1;
             }
@@ -340,6 +419,10 @@ fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
             eprintln!("error: unknown option `{a}`");
             return ExitCode::FAILURE;
         } else {
+            if file.is_some() {
+                eprintln!("error: `dm audit` accepts only one `.dm` file (unexpected `{a}`)");
+                return ExitCode::FAILURE;
+            }
             file = Some(a.to_string());
             i += 1;
         }
@@ -704,6 +787,10 @@ fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
                 i += 1;
             }
             other if !other.starts_with('-') => {
+                if file.is_some() {
+                    eprintln!("error: `dm build` accepts only one `.dm` file (unexpected `{other}`)");
+                    return ExitCode::FAILURE;
+                }
                 file = Some(other.to_string());
                 i += 1;
             }
@@ -752,13 +839,14 @@ fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
     }
 
     let out_path = output.unwrap_or_else(|| {
+        if let Some(ref asm) = opt_overrides.emit_asm {
+            return asm.clone();
+        }
         let stem = Path::new(&path)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("a.out");
-        if opt_overrides.emit_asm.is_some() {
-            PathBuf::from(format!("{stem}.s"))
-        } else if target.supports_native_host_link() {
+        if target.supports_native_host_link() {
             if target.os == TargetOs::Windows {
                 PathBuf::from(format!("{stem}.exe"))
             } else {
@@ -869,6 +957,10 @@ fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> 
                 i += 1;
             }
             other if !other.starts_with('-') => {
+                if file.is_some() {
+                    eprintln!("error: `dm run` accepts only one `.dm` file (unexpected `{other}`; pass program arguments after `--`)");
+                    return ExitCode::FAILURE;
+                }
                 file = Some(other.to_string());
                 i += 1;
             }
@@ -907,7 +999,8 @@ fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> 
         }
     }
 
-    let tmp_bin = std::env::temp_dir().join(format!("dm_run_{}", std::process::id()));
+    let tmp_guard = CliTempFile(make_unique_temp_bin("dm_run"));
+    let tmp_bin = tmp_guard.0.clone();
     let opts = opt_overrides.to_codegen_options(
         OptLevel::O1,
         host_target,
@@ -930,10 +1023,10 @@ fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> 
     }
 
     let status = Command::new(&tmp_bin).args(&pass_args).status();
-    let _ = fs::remove_file(&tmp_bin);
+    drop(tmp_guard);
     match status {
         Ok(st) if st.success() => ExitCode::SUCCESS,
-        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Ok(st) => nonzero_exit_code(st.code()),
         Err(e) => {
             eprintln!("error: failed to run compiled binary: {e}");
             ExitCode::FAILURE
@@ -1121,6 +1214,10 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
                 i += 1;
             }
             other if !other.starts_with('-') => {
+                if file.is_some() {
+                    eprintln!("error: `dm bench` accepts only one `.dm` file (unexpected `{other}`)");
+                    return ExitCode::FAILURE;
+                }
                 file = Some(other.to_string());
                 i += 1;
             }
@@ -1169,10 +1266,9 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
         }
     }
 
-    let pid = std::process::id();
-
     // Compile all requested optimization levels in parallel using std::thread::scope.
-    let compile_results: Vec<Result<BenchCompiled, (OptLevel, PathBuf, Vec<Diagnostic>)>> =
+    type BenchCompileResult = Result<BenchCompiled, (OptLevel, PathBuf, Vec<Diagnostic>)>;
+    let compile_results: Vec<BenchCompileResult> =
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(levels.len());
             for (idx, &level) in levels.iter().enumerate() {
@@ -1184,8 +1280,7 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
                 let csrc_ref = &c_sources;
 
                 handles.push(scope.spawn(move || {
-                    let bin_path =
-                        std::env::temp_dir().join(format!("dm_bench_{}_{}", pid, idx));
+                    let bin_path = make_unique_temp_bin(&format!("dm_bench_{idx}"));
                     let mut opts = CodegenOptions::for_target(level, target);
                     opts.runtime_contracts = runtime_contracts_override
                         .unwrap_or(!(verified_gate && level.llvm_numeric() >= 2));
@@ -1435,7 +1530,8 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
 
 fn cmd_lsp(std_root: Option<PathBuf>) -> ExitCode {
     match demantoid_lsp::run_stdio_server(std_root) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("error: LSP server failed: {e}");
             ExitCode::FAILURE
@@ -1569,8 +1665,16 @@ struct ScannedLine {
     starts_with_close_delim: bool,
 }
 
-/// Scan code tokens on a single line while preserving string/char literals and `#` comments verbatim.
-fn scan_code_line(trimmed: &str) -> ScannedLine {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FmtStringState {
+    Normal,
+    DoubleQuote { interp_depth: usize },
+    RawString { hashes: usize },
+}
+
+/// Scan code tokens on a single line while preserving string/char literals and `#` comments verbatim,
+/// tracking multi-line string literal state across lines.
+fn scan_code_line(trimmed: &str, str_state: &mut FmtStringState) -> ScannedLine {
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
     let mut words: Vec<String> = Vec::new();
@@ -1583,6 +1687,73 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
     let mut saw_any_code = false;
 
     while i < bytes.len() {
+        // Continue an active multi-line raw string from a previous line
+        if let FmtStringState::RawString { hashes } = *str_state {
+            saw_any_code = true;
+            if bytes[i] == b'"' {
+                let mut matched = true;
+                for h in 0..hashes {
+                    if bytes.get(i + 1 + h) != Some(&b'#') {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    i += 1 + hashes;
+                    *str_state = FmtStringState::Normal;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Continue an active multi-line double-quoted string from a previous line
+        if let FmtStringState::DoubleQuote { mut interp_depth } = *str_state {
+            saw_any_code = true;
+            if interp_depth == 0 {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'{') {
+                    interp_depth = 1;
+                    *str_state = FmtStringState::DoubleQuote { interp_depth };
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    *str_state = FmtStringState::Normal;
+                    continue;
+                }
+                i += 1;
+                continue;
+            } else {
+                if bytes[i] == b'{' {
+                    interp_depth += 1;
+                    *str_state = FmtStringState::DoubleQuote { interp_depth };
+                } else if bytes[i] == b'}' {
+                    interp_depth -= 1;
+                    *str_state = FmtStringState::DoubleQuote { interp_depth };
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+        }
+
         let b = bytes[i];
         // Line comment `# ...` (but NOT `#[...]` attribute)
         if b == b'#' {
@@ -1595,7 +1766,7 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
                         i += 1;
                         while i < bytes.len() {
                             if bytes[i] == b'\\' {
-                                i += 2;
+                                i = (i + 2).min(bytes.len());
                             } else if bytes[i] == b'"' {
                                 i += 1;
                                 break;
@@ -1627,6 +1798,7 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
                 saw_any_code = true;
                 just_saw_standalone_eq = false;
                 i += 1 + hashes + 1;
+                let mut closed = false;
                 while i < bytes.len() {
                     if bytes[i] == b'"' {
                         let mut matched = true;
@@ -1638,10 +1810,14 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
                         }
                         if matched {
                             i += 1 + hashes;
+                            closed = true;
                             break;
                         }
                     }
                     i += 1;
+                }
+                if !closed {
+                    *str_state = FmtStringState::RawString { hashes };
                 }
                 continue;
             }
@@ -1652,10 +1828,11 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
             just_saw_standalone_eq = false;
             i += 1;
             let mut interp_depth = 0usize;
+            let mut closed = false;
             while i < bytes.len() {
                 if interp_depth == 0 {
                     if bytes[i] == b'\\' {
-                        i += 2;
+                        i = (i + 2).min(bytes.len());
                         continue;
                     }
                     if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'{') {
@@ -1665,6 +1842,7 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
                     }
                     if bytes[i] == b'"' {
                         i += 1;
+                        closed = true;
                         break;
                     }
                     i += 1;
@@ -1678,7 +1856,7 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
                         i += 1;
                         while i < bytes.len() {
                             if bytes[i] == b'\\' {
-                                i += 2;
+                                i = (i + 2).min(bytes.len());
                             } else if bytes[i] == b'"' {
                                 i += 1;
                                 break;
@@ -1690,6 +1868,9 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
                     }
                     i += 1;
                 }
+            }
+            if !closed {
+                *str_state = FmtStringState::DoubleQuote { interp_depth };
             }
             continue;
         }
@@ -1792,9 +1973,20 @@ pub fn format_demantoid(src: &str) -> String {
     let mut stack: Vec<FmtBlock> = Vec::new();
     let mut delim_depth: usize = 0;
     let mut saw_first_code_line = false;
+    let mut str_state = FmtStringState::Normal;
     let mut out_lines: Vec<String> = Vec::new();
 
     for (line_idx, raw_line) in normalized.split('\n').enumerate() {
+        // Lines continuing a multi-line string literal MUST be preserved verbatim (never trimmed/indented)
+        if str_state != FmtStringState::Normal {
+            let scan = scan_code_line(raw_line, &mut str_state);
+            out_lines.push(raw_line.to_string());
+            if str_state == FmtStringState::Normal {
+                delim_depth = delim_depth.saturating_sub(scan.close_delims) + scan.open_delims;
+            }
+            continue;
+        }
+
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             out_lines.push(String::new());
@@ -1808,7 +2000,7 @@ pub fn format_demantoid(src: &str) -> String {
             continue;
         }
 
-        let scan = scan_code_line(trimmed);
+        let scan = scan_code_line(trimmed, &mut str_state);
         let first = scan.words.first().map(|s| s.as_str()).unwrap_or("");
         let is_first_code = !saw_first_code_line;
         saw_first_code_line = true;
@@ -1994,9 +2186,30 @@ fn detect_opened_block(
 // `dm init <dir>` — Project Scaffolder
 // ============================================================================
 
+fn escape_dm_and_toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn cmd_init(args: &[String]) -> ExitCode {
     let mut dir_arg: Option<&str> = None;
+    let mut force = false;
     for a in args {
+        if a == "--force" {
+            force = true;
+            continue;
+        }
         if a.starts_with('-') {
             eprintln!("error: unknown option `{a}`");
             return ExitCode::FAILURE;
@@ -2017,6 +2230,7 @@ fn cmd_init(args: &[String]) -> ExitCode {
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty() && *s != ".")
         .unwrap_or("demantoid_app");
+    let pkg_escaped = escape_dm_and_toml_str(pkg_name);
     let mod_name = to_pascal_case(pkg_name);
 
     let dirs = [
@@ -2033,13 +2247,13 @@ fn cmd_init(args: &[String]) -> ExitCode {
     }
 
     let toml_content = format!(
-        "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[verify]\nverify_gate = true\nspecs_lock = \"specs/specs.lock\"\n"
+        "[package]\nname = \"{pkg_escaped}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[verify]\nverify_gate = true\nspecs_lock = \"specs/specs.lock\"\n"
     );
     let main_dm = format!(
-        "# {mod_name} — Demantoid Application\nmodule {mod_name}\nimport std.math\n\nverified total def clamp_score(x: Int64) -> res: Int64\n  ensures res >= 0 && res <= 100\n\n  clamp_i64(x, 0, 100)\nend\n\ndef main -> Int64\n  score = clamp_score(120)\n  puts \"Hello from {pkg_name}! score=#{{score}}\"\n  0\nend\n"
+        "# {mod_name} — Demantoid Application\nmodule {mod_name}\nimport std.math\n\nverified total def clamp_score(x: Int64) -> res: Int64\n  ensures res >= 0 && res <= 100\n\n  clamp_i64(x, 0, 100)\nend\n\ndef main -> Int64\n  score = clamp_score(120)\n  puts \"Hello from {pkg_escaped}! score=#{{score}}\"\n  0\nend\n"
     );
     let test_dm = format!(
-        "# Tests for {mod_name}\nmodule {mod_name}Test\nimport std.math\n\ndef test_math_kernels\n  assert abs_i64(-42) == 42\n  assert clamp_i64(150, 0, 100) == 100\n  assert min_i64(7, 3) == 3\n  assert max_i64(7, 3) == 7\nend\n\ndef main -> Int64\n  test_math_kernels\n  puts \"OK {pkg_name} tests passed\"\n  0\nend\n"
+        "# Tests for {mod_name}\nmodule {mod_name}Test\nimport std.math\n\ndef test_math_kernels\n  assert abs_i64(-42) == 42\n  assert clamp_i64(150, 0, 100) == 100\n  assert min_i64(7, 3) == 3\n  assert max_i64(7, 3) == 7\nend\n\ndef main -> Int64\n  test_math_kernels\n  puts \"OK {pkg_escaped} tests passed\"\n  0\nend\n"
     );
 
     let files = [
@@ -2048,6 +2262,18 @@ fn cmd_init(args: &[String]) -> ExitCode {
         (root.join("tests/main_test.dm"), test_dm),
         (root.join("specs/.keep"), String::new()),
     ];
+
+    if !force {
+        for (path, _) in &files {
+            if path.exists() {
+                eprintln!(
+                    "error: `{}` already exists (pass `--force` to overwrite)",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     for (path, content) in &files {
         if let Err(e) = fs::write(path, content) {
@@ -2119,6 +2345,10 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
         }
         let cur = args[i].as_str();
         if !cur.starts_with('-') {
+            if target.is_some() {
+                eprintln!("error: `dm test` accepts only one target path (unexpected `{cur}`)");
+                return ExitCode::FAILURE;
+            }
             target = Some(PathBuf::from(cur));
             i += 1;
         } else {
@@ -2133,9 +2363,18 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
     discover_test_files(&target, &mut test_files);
     test_files.sort();
     test_files.dedup();
+    // Forward `--filter` via `DM_TEST_FILTER` so test functions inside every `*_test.dm`
+    // can match even when the filename itself doesn't contain the filter substring.
     if let Some(ref flt) = filter {
         if target.is_dir() {
-            test_files.retain(|p| p.to_string_lossy().contains(flt.as_str()));
+            let matching_paths: Vec<PathBuf> = test_files
+                .iter()
+                .filter(|p| p.to_string_lossy().contains(flt.as_str()))
+                .cloned()
+                .collect();
+            if !matching_paths.is_empty() {
+                test_files = matching_paths;
+            }
         }
     }
 
@@ -2179,8 +2418,8 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
             }
         };
 
-        let tmp_bin =
-            std::env::temp_dir().join(format!("dm_test_{}_{}", std::process::id(), idx));
+        let tmp_guard = CliTempFile(make_unique_temp_bin(&format!("dm_test_{idx}")));
+        let tmp_bin = tmp_guard.0.clone();
         let emit = EmitTargets {
             output_path: &tmp_bin,
             emit_llvm: None,
@@ -2208,7 +2447,7 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
             run_cmd.env("DM_TEST_FILTER", flt);
         }
         let output = run_cmd.output();
-        let _ = fs::remove_file(&tmp_bin);
+        drop(tmp_guard);
         let elapsed_ms = start.elapsed().as_millis();
 
         match output {
@@ -2304,7 +2543,10 @@ fn is_test_dm_file(path: &Path) -> bool {
 }
 
 fn print_usage() {
-    println!("Demantoid compiler (dm) v0.2.0 — Ruby ergonomics · MVS zero-GC · LLVM · Native Formal Verifier");
+    println!(
+        "Demantoid compiler (dm) v{} — Ruby ergonomics · MVS zero-GC · LLVM · Native Formal Verifier",
+        env!("CARGO_PKG_VERSION")
+    );
     println!();
     println!("Usage:");
     println!("  dm parse  <file.dm>...                      Lex & parse and report AST summary");
@@ -2544,5 +2786,20 @@ mod tests {
         let bad = to_strings(&["--os", "solaris"]);
         let mut k = 0;
         assert!(try_parse_target_arg(&bad, &mut k, &mut spec2, &mut os_ov2).is_err());
+    }
+
+    #[test]
+    fn fmt_preserves_multiline_strings_verbatim() {
+        let src = "module M\ndef f -> String\n  s = \"line1\n    indented if end\nline3\"\n  r = r#\"\n      raw end\n\"#\n  s\nend\n";
+        let out = format_demantoid(src);
+        assert!(
+            out.contains("\"line1\n    indented if end\nline3\""),
+            "multiline double-quoted string was corrupted:\n{out}"
+        );
+        assert!(
+            out.contains("r#\"\n      raw end\n\"#"),
+            "multiline raw string was corrupted:\n{out}"
+        );
+        assert!(out.ends_with("  s\nend\n"), "indent drifted after multiline strings:\n{out}");
     }
 }

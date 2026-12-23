@@ -450,6 +450,10 @@ impl[I, T] TakeIter[I, T]
     @remaining -= 1
     @inner.next!
   end
+
+  pub def enumerate -> EnumerateIter[TakeIter[I, T], T]
+    EnumerateIter[TakeIter[I, T], T].from_iter(TakeIter[I, T].new(inner: @inner, remaining: @remaining))
+  end
 end
 
 impl[I, T] Iterator[T] for TakeIter[I, T]
@@ -487,6 +491,10 @@ impl[I, T] DropIter[I, T]
       end
     end
     @inner.next!
+  end
+
+  pub def enumerate -> EnumerateIter[DropIter[I, T], T]
+    EnumerateIter[DropIter[I, T], T].from_iter(DropIter[I, T].new(inner: @inner, to_drop: @to_drop))
   end
 end
 
@@ -530,6 +538,10 @@ impl[I, T] StepByIter[I, T]
     end
     @inner.next!
   end
+
+  pub def enumerate -> EnumerateIter[StepByIter[I, T], T]
+    EnumerateIter[StepByIter[I, T], T].from_iter(StepByIter[I, T].new(inner: @inner, step: @step, first_done: @first_done))
+  end
 end
 
 impl[I, T] Iterator[T] for StepByIter[I, T]
@@ -564,6 +576,22 @@ impl[A, B, IA, IB] ZipIter[A, B, IA, IB]
       end
     end
     None
+  end
+
+  pub def take_n(n: Int64) -> TakeIter[ZipIter[A, B, IA, IB], (A, B)]
+    TakeIter[ZipIter[A, B, IA, IB], (A, B)].from_iter(ZipIter[A, B, IA, IB].new(first: @first, second: @second), n)
+  end
+
+  pub def drop_n(n: Int64) -> DropIter[ZipIter[A, B, IA, IB], (A, B)]
+    DropIter[ZipIter[A, B, IA, IB], (A, B)].from_iter(ZipIter[A, B, IA, IB].new(first: @first, second: @second), n)
+  end
+
+  pub def step_by(s: Int64) -> StepByIter[ZipIter[A, B, IA, IB], (A, B)]
+    StepByIter[ZipIter[A, B, IA, IB], (A, B)].from_iter(ZipIter[A, B, IA, IB].new(first: @first, second: @second), s)
+  end
+
+  pub def enumerate -> EnumerateIter[ZipIter[A, B, IA, IB], (A, B)]
+    EnumerateIter[ZipIter[A, B, IA, IB], (A, B)].from_iter(ZipIter[A, B, IA, IB].new(first: @first, second: @second))
   end
 end
 
@@ -634,23 +662,23 @@ pub def array_iter[T](items: Array[T]) -> ArrayIter[T]
   ArrayIter[T].from_array(items)
 end
 
-pub def take_iter[I, T](iter: I, n: Int64) -> TakeIter[I, T]
+pub def take_iter[I: Iterator[T], T](iter: I, n: Int64) -> TakeIter[I, T]
   TakeIter[I, T].from_iter(take iter, n)
 end
 
-pub def drop_iter[I, T](iter: I, n: Int64) -> DropIter[I, T]
+pub def drop_iter[I: Iterator[T], T](iter: I, n: Int64) -> DropIter[I, T]
   DropIter[I, T].from_iter(take iter, n)
 end
 
-pub def step_by_iter[I, T](iter: I, step: Int64) -> StepByIter[I, T]
+pub def step_by_iter[I: Iterator[T], T](iter: I, step: Int64) -> StepByIter[I, T]
   StepByIter[I, T].from_iter(take iter, step)
 end
 
-pub def zip_iter[A, B, IA, IB](a: IA, b: IB) -> ZipIter[A, B, IA, IB]
+pub def zip_iter[A, B, IA: Iterator[A], IB: Iterator[B]](a: IA, b: IB) -> ZipIter[A, B, IA, IB]
   ZipIter[A, B, IA, IB].from_iters(take a, take b)
 end
 
-pub def enumerate_iter[I, T](iter: I) -> EnumerateIter[I, T]
+pub def enumerate_iter[I: Iterator[T], T](iter: I) -> EnumerateIter[I, T]
   EnumerateIter[I, T].from_iter(take iter)
 end
 

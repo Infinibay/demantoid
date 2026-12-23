@@ -136,10 +136,29 @@ def parse_string_body(s: Str, start: Int64, len: Int64) -> Int64
         i += 2
       elsif esc == 117_u8
         return -1 if i + 5 >= len
-        if hex_val(s.byte_at(i + 2)) < 0 || hex_val(s.byte_at(i + 3)) < 0 || hex_val(s.byte_at(i + 4)) < 0 || hex_val(s.byte_at(i + 5)) < 0
+        h0 = hex_val(s.byte_at(i + 2))
+        h1 = hex_val(s.byte_at(i + 3))
+        h2 = hex_val(s.byte_at(i + 4))
+        h3 = hex_val(s.byte_at(i + 5))
+        return -1 if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0
+        cp = (h0 * 4096) + (h1 * 256) + (h2 * 16) + h3
+        if cp >= 0xD800 && cp <= 0xDBFF
+          # High surrogate MUST be followed by a valid low surrogate `\uDC00..\uDFFF`
+          return -1 if i + 11 >= len || s.byte_at(i + 6) != 92_u8 || s.byte_at(i + 7) != 117_u8
+          l0 = hex_val(s.byte_at(i + 8))
+          l1 = hex_val(s.byte_at(i + 9))
+          l2 = hex_val(s.byte_at(i + 10))
+          l3 = hex_val(s.byte_at(i + 11))
+          return -1 if l0 < 0 || l1 < 0 || l2 < 0 || l3 < 0
+          lo_cp = (l0 * 4096) + (l1 * 256) + (l2 * 16) + l3
+          return -1 if lo_cp < 0xDC00 || lo_cp > 0xDFFF
+          i += 12
+        elsif cp >= 0xDC00 && cp <= 0xDFFF
+          # Unpaired low surrogate is invalid UTF-8
           return -1
+        else
+          i += 6
         end
-        i += 6
       else
         return -1
       end
@@ -447,7 +466,12 @@ pub def unescape(raw: Str) -> String
               end
             end
           end
-          if cp <= 127
+          if cp >= 0xD800 && cp <= 0xDFFF
+            # Lone surrogate fallback: emit U+FFFD replacement char (valid UTF-8, never CESU-8)
+            buf.push_byte!(0xEF_u8)
+            buf.push_byte!(0xBF_u8)
+            buf.push_byte!(0xBD_u8)
+          elsif cp <= 127
             buf.push_byte!(cp.to_u8)
           elsif cp <= 2047
             buf.push_byte!((192 + (cp / 64)).to_u8)
@@ -680,7 +704,7 @@ def push_indent!(mut buf: StringBuf, spaces: Int64)
 end
 
 def write_arena_node!(mut buf: StringBuf, arena: ValueArena, id: Int64, indent: Int64, depth: Int64)
-  if id < 0 || id >= arena.size
+  if id < 0 || id >= arena.size || depth > 128
     buf << "null"
     return
   end

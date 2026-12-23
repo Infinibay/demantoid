@@ -20,7 +20,7 @@ use crate::string::{
 #[cfg(unix)]
 use std::os::unix::io::IntoRawFd;
 #[cfg(unix)]
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 
 #[cfg(windows)]
 use crate::fd_table::win::{self, WinHandle};
@@ -48,6 +48,7 @@ mod unix_proc {
 
     extern "C" {
         pub fn kill(pid: i32, sig: c_int) -> c_int;
+        pub fn setpgid(pid: i32, pgid: i32) -> c_int;
         pub fn waitpid(pid: i32, status: *mut c_int, options: c_int) -> i32;
         pub fn sigemptyset(set: *mut c_void) -> c_int;
         pub fn sigaddset(set: *mut c_void, signum: c_int) -> c_int;
@@ -91,12 +92,18 @@ unsafe fn extract_string_array(arr: *const DmArray) -> Vec<String> {
         return Vec::new();
     }
     let a = &*arr;
-    let es = if a.elem_size != 0 {
+    let expected = size_of::<DmString>();
+    let es = if a.elem_size == 0 {
+        expected
+    } else if a.elem_size == expected {
         a.elem_size
     } else {
-        size_of::<DmString>()
+        return Vec::new();
     };
-    let mut out = Vec::with_capacity(a.len);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(a.len).is_err() {
+        return Vec::new();
+    }
     for i in 0..a.len {
         let s_ptr = a.data.add(i * es) as *const DmString;
         let view = dm_string_as_str(s_ptr);
@@ -118,10 +125,10 @@ pub unsafe extern "C" fn dm_proc_run(
     out_exit_code: *mut i32,
 ) -> i32 {
     if !out_stdout.is_null() {
-        *out_stdout = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out_stdout = dm_string_from_static(c"".as_ptr(), 0);
     }
     if !out_stderr.is_null() {
-        *out_stderr = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out_stderr = dm_string_from_static(c"".as_ptr(), 0);
     }
     if !out_exit_code.is_null() {
         *out_exit_code = -1;
@@ -162,6 +169,15 @@ pub unsafe extern "C" fn dm_proc_run(
     });
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    // Place the child in its own process group when a timeout is set so timeout kill
+    // terminates any grandchild processes holding stdout/stderr open.
+    #[cfg(unix)]
+    if timeout_ms > 0 {
+        cmd.pre_exec(|| {
+            let _ = unix_proc::setpgid(0, 0);
+            Ok(())
+        });
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -201,6 +217,12 @@ pub unsafe extern "C" fn dm_proc_run(
                 Ok(None) => {
                     let now = Instant::now();
                     if now >= deadline {
+                        #[cfg(unix)]
+                        if let Ok(pgid) = i32::try_from(child.id()) {
+                            if pgid > 0 {
+                                let _ = unix_proc::kill(-pgid, 9);
+                            }
+                        }
                         let _ = child.kill();
                         let st = child.wait().ok();
                         break (-errnos::ETIMEDOUT, st);
@@ -434,11 +456,14 @@ pub unsafe extern "C" fn dm_proc_wait(
     // Fallback for PIDs not spawned via `dm_proc_spawn` on Unix.
     #[cfg(unix)]
     {
+        let Ok(pid32) = i32::try_from(pid) else {
+            return -errnos::EINVAL;
+        };
         const WNOHANG: core::ffi::c_int = 1;
         let mut status: core::ffi::c_int = 0;
         let opts = if nonblock != 0 { WNOHANG } else { 0 };
         loop {
-            let r = unix_proc::waitpid(pid as i32, &mut status, opts);
+            let r = unix_proc::waitpid(pid32, &mut status, opts);
             if r < 0 {
                 let err = crate::os::last_os_errno();
                 if err == errnos::EINTR {
@@ -472,7 +497,10 @@ pub unsafe extern "C" fn dm_proc_wait(
 pub extern "C" fn dm_proc_kill(pid: i64, sig: i32) -> i32 {
     #[cfg(unix)]
     unsafe {
-        if unix_proc::kill(pid as i32, sig as core::ffi::c_int) == 0 {
+        let Ok(pid32) = i32::try_from(pid) else {
+            return -errnos::EINVAL;
+        };
+        if unix_proc::kill(pid32, sig as core::ffi::c_int) == 0 {
             0
         } else {
             crate::os::neg_last_errno()

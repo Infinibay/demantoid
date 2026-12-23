@@ -561,6 +561,8 @@ struct ProofCtx {
     max_branches: usize,
 }
 
+type ProveResult = Result<(), (String, Option<Vec<(String, String)>>)>;
+
 impl ProofCtx {
     fn fresh_var(&mut self, prefix: &str) -> String {
         let id = self.fresh_id;
@@ -568,11 +570,7 @@ impl ProofCtx {
         format!("__{prefix}_{id}")
     }
 
-    fn prove_goal(
-        &mut self,
-        assumptions: &[VirExpr],
-        goal: &VirExpr,
-    ) -> Result<(), (String, Option<Vec<(String, String)>>)> {
+    fn prove_goal(&mut self, assumptions: &[VirExpr], goal: &VirExpr) -> ProveResult {
         let g = simplify(goal, &self.bool_vars);
         match g {
             VirExpr::Bool(true) => Ok(()),
@@ -623,7 +621,7 @@ impl ProofCtx {
         bool_model: &mut HashMap<String, bool>,
         var_subst: &mut HashMap<String, VirExpr>,
         theory_state: &mut TheoryState,
-    ) -> Result<(), (String, Option<Vec<(String, String)>>)> {
+    ) -> ProveResult {
         // 1. Flatten conjunctions, simplify, eliminate top-level Lets, Skolemize negated foralls,
         //    apply array ROW, CountBool, SeqSum, and forall instantiation axioms.
         loop {
@@ -952,13 +950,11 @@ impl ProofCtx {
                     if !is_bool_expr(a, &self.bool_vars) && !is_bool_expr(b, &self.bool_vars) {
                         if let Some((var_name, target)) = extract_useful_subst(a, b) {
                             if !var_subst.contains_key(&var_name) && !occurs_in(&var_name, &target)
-                            {
-                                if has_nonlinear_or_branch(&next, &var_name) {
+                                && has_nonlinear_or_branch(&next, &var_name) {
                                     insert_var_subst(var_subst, var_name, target);
                                     changed = true;
                                     break;
                                 }
-                            }
                         }
                     }
                 }
@@ -1170,7 +1166,7 @@ impl ProofCtx {
         bool_model: &HashMap<String, bool>,
         var_subst: &HashMap<String, VirExpr>,
         theory_state: &TheoryState,
-    ) -> Result<(), (String, Option<Vec<(String, String)>>)> {
+    ) -> ProveResult {
         if self.branches >= self.max_branches {
             return Err((
                 "branch exploration limit reached before completing proof".to_string(),
@@ -1378,12 +1374,12 @@ impl ProofCtx {
     }
 }
 
-fn is_simple_subst_expr(e: &VirExpr, bool_vars: &HashSet<String>) -> bool {
+fn is_simple_subst_expr(e: &VirExpr, _bool_vars: &HashSet<String>) -> bool {
     match e {
         VirExpr::Int(_) | VirExpr::Bool(_) | VirExpr::Unit | VirExpr::Var(_) => true,
-        VirExpr::Field { base, .. } => is_simple_subst_expr(base, bool_vars),
+        VirExpr::Field { base, .. } => is_simple_subst_expr(base, _bool_vars),
         VirExpr::Select { array, index } => {
-            is_simple_subst_expr(array, bool_vars) && is_simple_subst_expr(index, bool_vars)
+            is_simple_subst_expr(array, _bool_vars) && is_simple_subst_expr(index, _bool_vars)
         }
         VirExpr::StructUpdate { .. } | VirExpr::StructLit { .. } | VirExpr::Store { .. } => {
             !contains_branch_or_let(e)
@@ -3312,11 +3308,10 @@ fn collect_select_indices_for_array(
 ) {
     match expr {
         VirExpr::Select { array, index } => {
-            if array.as_ref() == target_arr && !contains_branch_or_let(index) {
-                if !out.contains(index.as_ref()) {
+            if array.as_ref() == target_arr && !contains_branch_or_let(index)
+                && !out.contains(index.as_ref()) {
                     out.push((**index).clone());
                 }
-            }
             collect_select_indices_for_array(array, target_arr, out);
             collect_select_indices_for_array(index, target_arr, out);
         }
@@ -3564,11 +3559,10 @@ fn collect_forall_ground_terms(
     match expr {
         VirExpr::ForallRange { .. } => {}
         VirExpr::Select { array, index } => {
-            if !contains_branch_or_let(index) && !is_bool_expr(index, bool_vars) {
-                if seen.insert((**index).clone()) {
+            if !contains_branch_or_let(index) && !is_bool_expr(index, bool_vars)
+                && seen.insert((**index).clone()) {
                     out.push((**index).clone());
                 }
-            }
             collect_forall_ground_terms(array, bool_vars, seen, out);
             collect_forall_ground_terms(index, bool_vars, seen, out);
         }
@@ -3577,11 +3571,10 @@ fn collect_forall_ground_terms(
             index,
             value,
         } => {
-            if !contains_branch_or_let(index) && !is_bool_expr(index, bool_vars) {
-                if seen.insert((**index).clone()) {
+            if !contains_branch_or_let(index) && !is_bool_expr(index, bool_vars)
+                && seen.insert((**index).clone()) {
                     out.push((**index).clone());
                 }
-            }
             collect_forall_ground_terms(array, bool_vars, seen, out);
             collect_forall_ground_terms(index, bool_vars, seen, out);
             collect_forall_ground_terms(value, bool_vars, seen, out);
@@ -4141,6 +4134,26 @@ fn check_flat_conjunction(atoms: &[&VirExpr], lp_only_prune: bool) -> FlatCheck 
     let mut unknown_sign_divs: Vec<(LinExpr, usize, usize, BigInt)> = Vec::new();
     let mut all_eqs = eqs.clone();
     let mut all_les = les.clone();
+    // Tighten integer disequalities `d != 0` when LP already proves `d >= 0` (=> `d >= 1`)
+    // or `d <= 0` (=> `d <= -1`), unlocking division/bitwise axioms before lazy splitting!
+    let mut tightened = false;
+    for d in &diseqs {
+        if lin_implies_ge(&lia, d, &BigInt::zero()) {
+            add_lin_ge_rec(&mut lia, d, &LinExpr::from_const(BigInt::one()), &mut all_les);
+            tightened = true;
+        } else if lin_implies_le(&lia, d, &BigInt::zero()) {
+            add_lin_le_rec(
+                &mut lia,
+                d,
+                &LinExpr::from_const(BigInt::from_i64(-1)),
+                &mut all_les,
+            );
+            tightened = true;
+        }
+    }
+    if tightened && (lia.is_unsat() || lia.check_lp() == LpResult::Unsat) {
+        return FlatCheck::Unsat;
+    }
     apply_theory_axioms(
         &mut tb,
         &mut lia,
@@ -4320,7 +4333,7 @@ fn apply_theory_axioms(
                     if other_nonneg {
                         add_lin_le_rec(lia, &res_lin, &other, out_les);
                         if let Some(k) = c.as_pow2_minus_one() {
-                            if k >= 1 && k <= 63 {
+                            if (1..=63).contains(&k) {
                                 let modulus = BigInt::pow2(k);
                                 let (_q, r) =
                                     tb.intern_div_mod(other, LinExpr::from_const(modulus));
@@ -4707,19 +4720,19 @@ fn apply_modular_and_elim_tightening(
             }
 
             // Substitute piv_var into all other equalities
-            for j in 0..elim_eqs.len() {
+            for (j, eq) in elim_eqs.iter_mut().enumerate() {
                 if j == i {
                     continue;
                 }
-                if let Some(c) = elim_eqs[j].terms.remove(&piv_var) {
+                if let Some(c) = eq.terms.remove(&piv_var) {
                     let sub_term = rhs_expr.scale(&c);
-                    elim_eqs[j] = elim_eqs[j].add(&sub_term);
-                    if !elim_eqs[j].terms.is_empty() {
-                        lia.add_eq(&elim_eqs[j].to_terms_vec(), -&elim_eqs[j].constant);
+                    *eq = eq.add(&sub_term);
+                    if !eq.terms.is_empty() {
+                        lia.add_eq(&eq.to_terms_vec(), -&eq.constant);
                         if lia.is_unsat() {
                             return;
                         }
-                    } else if !elim_eqs[j].constant.is_zero() {
+                    } else if !eq.constant.is_zero() {
                         lia.add_eq(&[], BigInt::one()); // UNSAT!
                         return;
                     }

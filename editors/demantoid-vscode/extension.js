@@ -146,7 +146,12 @@ function findOnPath(cmd) {
  */
 function shellQuote(arg) {
   if (process.platform === 'win32') {
-    return `"${arg.replace(/"/g, '\\"')}"`;
+    const shell = (vscode.env.shell || '').toLowerCase();
+    if (shell.includes('cmd')) {
+      return `"${arg.replace(/"/g, '""')}"`;
+    }
+    // PowerShell single-quoted literal string (no variable or backtick expansion)
+    return `'${arg.replace(/'/g, "''")}'`;
   }
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
@@ -206,8 +211,10 @@ async function runOutputCommand(subcommand, label) {
         const child = cp.spawn(dmPath, [subcommand, doc.fileName], { cwd });
         let stdout = '';
         let stderr = '';
+        let cancelled = false;
 
         token.onCancellationRequested(() => {
+          cancelled = true;
           child.kill();
           outputChannel.appendLine('[cancelled]');
           resolve();
@@ -226,6 +233,10 @@ async function runOutputCommand(subcommand, label) {
         });
 
         child.on('error', (err) => {
+          if (cancelled) {
+            resolve();
+            return;
+          }
           outputChannel.appendLine(`error: failed to launch ${dmPath}: ${err.message}`);
           vscode.window.showErrorMessage(`Demantoid: Failed to launch \`dm\`: ${err.message}`);
           resolve();
@@ -233,6 +244,10 @@ async function runOutputCommand(subcommand, label) {
 
         child.on('close', (code) => {
           outputChannel.appendLine(`[exit code ${code}]`);
+          if (cancelled) {
+            resolve();
+            return;
+          }
           if (code === 0) {
             const firstLine = (stdout.trim().split('\n')[0] || `${label} succeeded`).slice(0, 140);
             vscode.window.showInformationMessage(`Demantoid: ${firstLine}`);
@@ -266,7 +281,8 @@ async function cmdRunFile() {
     runTerminal = vscode.window.createTerminal({ name: 'Demantoid', cwd });
   }
   runTerminal.show(true);
-  runTerminal.sendText(`${shellQuote(dmPath)} run ${shellQuote(doc.fileName)}`);
+  const cmdPrefix = process.platform === 'win32' && !(vscode.env.shell || '').toLowerCase().includes('cmd') ? '& ' : '';
+  runTerminal.sendText(`${cmdPrefix}${shellQuote(dmPath)} run ${shellQuote(doc.fileName)}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -907,31 +923,38 @@ async function activate(context) {
 
   context.subscriptions.push(outputChannel, lspOutputChannel, diagnostics, statusBarItem);
 
-  const startOrRestartLsp = async () => {
-    if (lspClient) {
-      await lspClient.stop();
-      lspClient = undefined;
-    }
+  let lspTransition = Promise.resolve();
+  const startOrRestartLsp = () => {
+    const run = async () => {
+      if (lspClient) {
+        const old = lspClient;
+        lspClient = undefined;
+        await old.stop();
+      }
 
-    const cfg = vscode.workspace.getConfiguration('demantoid');
-    if (!cfg.get('enableLsp', true)) {
-      updateStatusBar('stopped', 'Demantoid LSP disabled in settings');
-      return;
-    }
+      const cfg = vscode.workspace.getConfiguration('demantoid');
+      if (!cfg.get('enableLsp', true)) {
+        updateStatusBar('stopped', 'Demantoid LSP disabled in settings');
+        return;
+      }
 
-    const activeUri = vscode.window.activeTextEditor?.document?.uri;
-    const dmPath = resolveCompilerPath(activeUri);
-    if (!dmPath) {
-      lspOutputChannel.appendLine(
-        'Demantoid LSP: `dm` executable not found. Build with `cargo build --release --bin dm` or configure `demantoid.compilerPath`.'
-      );
-      updateStatusBar('standby', 'dm compiler not found (click to retry)');
-      return;
-    }
+      const activeUri = vscode.window.activeTextEditor?.document?.uri;
+      const dmPath = resolveCompilerPath(activeUri);
+      if (!dmPath) {
+        lspOutputChannel.appendLine(
+          'Demantoid LSP: `dm` executable not found. Build with `cargo build --release --bin dm` or configure `demantoid.compilerPath`.'
+        );
+        updateStatusBar('standby', 'dm compiler not found (click to retry)');
+        return;
+      }
 
-    const wsRoot = getWorkspaceRoot(activeUri);
-    lspClient = new DemantoidLspClient(dmPath, wsRoot, diagnostics, lspOutputChannel, updateStatusBar);
-    await lspClient.start();
+      const wsRoot = getWorkspaceRoot(activeUri);
+      const nextClient = new DemantoidLspClient(dmPath, wsRoot, diagnostics, lspOutputChannel, updateStatusBar);
+      lspClient = nextClient;
+      await nextClient.start();
+    };
+    lspTransition = lspTransition.then(run, run);
+    return lspTransition;
   };
 
   // Commands

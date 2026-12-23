@@ -14,29 +14,10 @@ pub def ctz(x: UInt64) -> UInt64 = Bits.ctz(x)
 pub def bswap64(x: UInt64) -> UInt64 = Bits.bswap64(x)
 pub def bswap32(x: UInt32) -> UInt32 = Bits.bswap32(x)
 
-pub def rotl32(x: UInt32, r: UInt32) -> UInt32
-  s = r & 31_u32
-  return x if s == 0_u32
-  (x << s) | (x >> (32_u32 - s))
-end
-
-pub def rotr32(x: UInt32, r: UInt32) -> UInt32
-  s = r & 31_u32
-  return x if s == 0_u32
-  (x >> s) | (x << (32_u32 - s))
-end
-
-pub def rotl64(x: UInt64, r: UInt64) -> UInt64
-  s = r & 63_u64
-  return x if s == 0_u64
-  (x << s) | (x >> (64_u64 - s))
-end
-
-pub def rotr64(x: UInt64, r: UInt64) -> UInt64
-  s = r & 63_u64
-  return x if s == 0_u64
-  (x >> s) | (x << (64_u64 - s))
-end
+pub def rotl32(x: UInt32, r: UInt32) -> UInt32 = x.rotl(r)
+pub def rotr32(x: UInt32, r: UInt32) -> UInt32 = x.rotr(r)
+pub def rotl64(x: UInt64, r: UInt64) -> UInt64 = x.rotl(r)
+pub def rotr64(x: UInt64, r: UInt64) -> UInt64 = x.rotr(r)
 
 pub def get?(x: UInt64, pos: UInt64) -> Bool
   return false if pos >= 64_u64
@@ -69,45 +50,27 @@ pub def next_pow2(x: UInt64) -> UInt64
   1_u64 << (64_u64 - lz)
 end
 
-# SWAR O(1) 64-bit bit reversal
-pub def reverse64(x: UInt64) -> UInt64
-  v = x
-  v = ((v >> 1_u64) & 0x5555555555555555_u64) | ((v & 0x5555555555555555_u64) << 1_u64)
-  v = ((v >> 2_u64) & 0x3333333333333333_u64) | ((v & 0x3333333333333333_u64) << 2_u64)
-  v = ((v >> 4_u64) & 0x0F0F0F0F0F0F0F0F_u64) | ((v & 0x0F0F0F0F0F0F0F0F_u64) << 4_u64)
-  Bits.bswap64(v)
-end
+# Hardware 64-bit bit reversal (`RBIT` on ARM64 / `@llvm.bitreverse.i64`)
+pub def reverse64(x: UInt64) -> UInt64 = x.bit_reverse
 
-# Parallel bit extract (BMI2 PEXT semantics): packs bits selected by `mask` into LSBs
+# Parallel bit extract (`PEXT` on x86_64 BMI2 via `dispatch cpu`, portable exact fallback elsewhere)
 pub def extract_u64(x: UInt64, mask: UInt64) -> UInt64
-  res: UInt64 = 0_u64
-  bb: UInt64 = 1_u64
-  m = mask
-  while m != 0_u64
-    lsb = m & (0_u64 - m)
-    if (x & lsb) != 0_u64
-      res = res | bb
-    end
-    bb = bb << 1_u64
-    m = m & (m - 1_u64)
+  dispatch cpu
+    when x86_64("bmi2")
+      x.pext(mask)
+    else
+      x.pext(mask)
   end
-  res
 end
 
-# Parallel bit deposit (BMI2 PDEP semantics): scatters LSBs of `x` into `mask` positions
+# Parallel bit deposit (`PDEP` on x86_64 BMI2 via `dispatch cpu`, portable exact fallback elsewhere)
 pub def deposit_u64(x: UInt64, mask: UInt64) -> UInt64
-  res: UInt64 = 0_u64
-  bb: UInt64 = 1_u64
-  m = mask
-  while m != 0_u64
-    lsb = m & (0_u64 - m)
-    if (x & bb) != 0_u64
-      res = res | lsb
-    end
-    bb = bb << 1_u64
-    m = m & (m - 1_u64)
+  dispatch cpu
+    when x86_64("bmi2")
+      x.pdep(mask)
+    else
+      x.pdep(mask)
   end
-  res
 end
 
 # ============================================================
@@ -326,4 +289,45 @@ pub verified total def clamp(x: UInt64, lo: UInt64, hi: UInt64) -> res: UInt64
   else
     x
   end
+end
+
+# ============================================================
+# Hardware Bit Manipulation, Carry-Less Multiply & 128-bit Widening Ops
+# ============================================================
+
+pub def bit_reverse64(x: UInt64) -> UInt64 = x.bit_reverse
+pub def bit_reverse32(x: UInt32) -> UInt32 = x.bit_reverse
+pub def pext64(x: UInt64, mask: UInt64) -> UInt64 = extract_u64(x, mask)
+pub def pdep64(x: UInt64, mask: UInt64) -> UInt64 = deposit_u64(x, mask)
+
+# GF(2) carry-less 64x64 -> 128 multiplication (`PCLMULQDQ` on x86_64, `PMULL` on ARM64).
+pub def clmul64(a: UInt64, b: UInt64) -> UInt128
+  dispatch cpu
+    when x86_64("pclmulqdq")
+      a.clmul(b)
+    when aarch64("pmull")
+      a.clmul(b)
+    else
+      a.clmul(b)
+  end
+end
+
+# Widening 64x64 -> (lo, hi) multiplication (`MULQ`/`MULX` on x86_64, `MUL`+`UMULH` on ARM64).
+pub def widening_mul64(a: UInt64, b: UInt64) -> (UInt64, UInt64)
+  a.widening_mul(b)
+end
+
+# Add with carry-in -> (sum, carry_out) (`ADC` on x86_64, `ADCS` on ARM64).
+pub def carrying_add64(a: UInt64, b: UInt64, carry_in: Bool) -> (UInt64, Bool)
+  a.carrying_add(b, carry_in)
+end
+
+# Subtract with borrow-in -> (diff, borrow_out) (`SBB` on x86_64, `SBCS` on ARM64).
+pub def borrowing_sub64(a: UInt64, b: UInt64, borrow_in: Bool) -> (UInt64, Bool)
+  a.borrowing_sub(b, borrow_in)
+end
+
+# 128-bit by 64-bit unsigned division and remainder (`DIVQ` when hi < divisor).
+pub def div_rem_u128_u64(num: UInt128, divisor: UInt64) -> (UInt64, UInt64)
+  num.div_rem_u64(divisor)
 end

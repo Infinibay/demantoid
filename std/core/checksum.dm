@@ -281,7 +281,42 @@ def read_le_u64_inner(data: Bytes, off: Size) -> UInt64
 end
 
 # Check vector: crc32c("123456789".bytes) == 0xE3069283_u32
+# Automatically uses hardware SSE4.2 (`CRC32Q`/`CRC32B`) on x86_64 and ARMv8-CRC (`CRC32CX`/`CRC32CB`)
+# on ARM64 via `dispatch cpu`, with zero-heap portable nibble/table fallback.
 pub def crc32c(data: Bytes) -> UInt32
+  n = data.size
+  return 0_u32 if n == 0_u64
+  dispatch cpu
+    when x86_64("sse4.2")
+      crc: UInt32 = 0xFFFFFFFF_u32
+      i: Size = 0_u64
+      while i + 8_u64 <= n
+        crc = CryptoHw.crc32c_u64(crc, read_le_u64_inner(data, i))
+        i += 8_u64
+      end
+      while i < n
+        crc = CryptoHw.crc32c_u8(crc, data.byte_at(i))
+        i += 1_u64
+      end
+      crc ^ 0xFFFFFFFF_u32
+    when aarch64("crc")
+      crc: UInt32 = 0xFFFFFFFF_u32
+      i: Size = 0_u64
+      while i + 8_u64 <= n
+        crc = CryptoHw.crc32c_u64(crc, read_le_u64_inner(data, i))
+        i += 8_u64
+      end
+      while i < n
+        crc = CryptoHw.crc32c_u8(crc, data.byte_at(i))
+        i += 1_u64
+      end
+      crc ^ 0xFFFFFFFF_u32
+    else
+      crc32c_sw(data)
+  end
+end
+
+def crc32c_sw(data: Bytes) -> UInt32
   crc: UInt32 = 0xFFFFFFFF_u32
   n = data.size
   return 0_u32 if n == 0_u64

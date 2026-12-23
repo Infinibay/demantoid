@@ -719,7 +719,19 @@ impl Mmap
     if !valid? || !readable?
       return Err(IoError.new_kind(IoErrorKind::PermissionDenied, "mmap region is not readable"))
     end
-    Ok(Ffi.from_cstr(@ptr))
+    view = trusted(reason: "borrowing live readable mmap region of @len bytes as bounded Bytes view") do
+      Ffi.bytes_from_ptr(@ptr, @len)
+    end
+    n = 0
+    while n < @len && view.byte_at(n) != 0_u8
+      n += 1
+    end
+    if n == 0
+      return Ok("".to_string)
+    end
+    Ok(trusted(reason: "n <= @len bytes up to first NUL within live readable mmap region") do
+      Ffi.string_from_ptr(@ptr, n)
+    end)
   end
 
   pub def equals_bytes?(data: Bytes) -> Bool

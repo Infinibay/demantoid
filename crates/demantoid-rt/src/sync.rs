@@ -360,6 +360,7 @@ pub unsafe extern "C" fn dm_sync_rwlock_unlock(p: *mut c_void) {
 struct CondState {
     waiters: usize,
     pending_ones: usize,
+    one_epoch: u64,
     broadcast_gen: u64,
 }
 
@@ -374,6 +375,7 @@ pub extern "C" fn dm_sync_cond_new() -> *mut c_void {
         mu: Mutex::new(CondState {
             waiters: 0,
             pending_ones: 0,
+            one_epoch: 0,
             broadcast_gen: 0,
         }),
         cv: Condvar::new(),
@@ -398,6 +400,7 @@ pub unsafe extern "C" fn dm_sync_cond_wait(cv: *mut c_void, mu: *mut c_void) {
     {
         let mut st = cond.mu.lock().unwrap_or_else(|e| e.into_inner());
         let start_bcast = st.broadcast_gen;
+        let start_one = st.one_epoch;
         st.waiters += 1;
         // Release logical mutex while holding cond.mu (eliminates lost-wakeup race).
         mutex.unlock();
@@ -407,7 +410,7 @@ pub unsafe extern "C" fn dm_sync_cond_wait(cv: *mut c_void, mu: *mut c_void) {
                 st.waiters -= 1;
                 break;
             }
-            if st.pending_ones > 0 {
+            if st.one_epoch != start_one && st.pending_ones > 0 {
                 st.pending_ones -= 1;
                 st.waiters -= 1;
                 break;
@@ -438,6 +441,7 @@ pub unsafe extern "C" fn dm_sync_cond_wait_timeout_ms(
     let notified = {
         let mut st = cond.mu.lock().unwrap_or_else(|e| e.into_inner());
         let start_bcast = st.broadcast_gen;
+        let start_one = st.one_epoch;
         st.waiters += 1;
         mutex.unlock();
 
@@ -446,7 +450,7 @@ pub unsafe extern "C" fn dm_sync_cond_wait_timeout_ms(
                 st.waiters -= 1;
                 break true;
             }
-            if st.pending_ones > 0 {
+            if st.one_epoch != start_one && st.pending_ones > 0 {
                 st.pending_ones -= 1;
                 st.waiters -= 1;
                 break true;
@@ -454,6 +458,9 @@ pub unsafe extern "C" fn dm_sync_cond_wait_timeout_ms(
             let now = Instant::now();
             if now >= deadline {
                 st.waiters -= 1;
+                if st.pending_ones > st.waiters {
+                    st.pending_ones = st.waiters;
+                }
                 break false;
             }
             let rem = deadline - now;
@@ -467,12 +474,15 @@ pub unsafe extern "C" fn dm_sync_cond_wait_timeout_ms(
                     st.waiters -= 1;
                     break true;
                 }
-                if st.pending_ones > 0 {
+                if st.one_epoch != start_one && st.pending_ones > 0 {
                     st.pending_ones -= 1;
                     st.waiters -= 1;
                     break true;
                 }
                 st.waiters -= 1;
+                if st.pending_ones > st.waiters {
+                    st.pending_ones = st.waiters;
+                }
                 break false;
             }
         }
@@ -491,6 +501,7 @@ pub unsafe extern "C" fn dm_sync_cond_notify_one(cv: *mut c_void) {
     let mut st = cond.mu.lock().unwrap_or_else(|e| e.into_inner());
     if st.waiters > st.pending_ones {
         st.pending_ones += 1;
+        st.one_epoch = st.one_epoch.wrapping_add(1);
         cond.cv.notify_one();
     }
 }
@@ -502,6 +513,7 @@ pub unsafe extern "C" fn dm_sync_cond_notify_all(cv: *mut c_void) {
     }
     let cond = &*(cv as *const DmCond);
     let mut st = cond.mu.lock().unwrap_or_else(|e| e.into_inner());
+    st.pending_ones = 0;
     if st.waiters > 0 {
         st.broadcast_gen = st.broadcast_gen.wrapping_add(1);
         cond.cv.notify_all();
@@ -524,8 +536,12 @@ struct DmChan<T> {
 
 impl<T> DmChan<T> {
     fn new(cap: i64) -> Self {
-        let bound = if cap > 0 { cap as usize } else { 0 };
-        let initial = if bound > 0 { bound } else { 16 };
+        let bound = if cap > 0 {
+            usize::try_from(cap).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        let initial = if bound > 0 { bound.min(1024) } else { 16 };
         Self {
             mu: Mutex::new(ChanInner {
                 buf: VecDeque::with_capacity(initial),
@@ -736,7 +752,7 @@ pub unsafe extern "C" fn dm_chan_str_send(ch: *mut c_void, s: *const DmStr) -> i
     let owned = if !s.is_null() && (*s).len > 0 {
         dm_string_from_bytes((*s).ptr as *const c_char, (*s).len)
     } else {
-        dm_string_from_static(b"\0".as_ptr() as *const c_char, 0)
+        dm_string_from_static(c"".as_ptr(), 0)
     };
     match (*(ch as *const DmChan<OwnedDmString>)).send(OwnedDmString(owned)) {
         Ok(()) => 0,
@@ -752,7 +768,7 @@ pub unsafe extern "C" fn dm_chan_str_try_send(ch: *mut c_void, s: *const DmStr) 
     let owned = if !s.is_null() && (*s).len > 0 {
         dm_string_from_bytes((*s).ptr as *const c_char, (*s).len)
     } else {
-        dm_string_from_static(b"\0".as_ptr() as *const c_char, 0)
+        dm_string_from_static(c"".as_ptr(), 0)
     };
     match (*(ch as *const DmChan<OwnedDmString>)).try_send(OwnedDmString(owned)) {
         Ok(()) => 0,
@@ -764,7 +780,7 @@ pub unsafe extern "C" fn dm_chan_str_try_send(ch: *mut c_void, s: *const DmStr) 
 pub unsafe extern "C" fn dm_chan_str_recv(ch: *mut c_void, out_s: *mut DmString) -> i32 {
     if ch.is_null() {
         if !out_s.is_null() {
-            *out_s = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+            *out_s = dm_string_from_static(c"".as_ptr(), 0);
         }
         return -1;
     }
@@ -777,7 +793,7 @@ pub unsafe extern "C" fn dm_chan_str_recv(ch: *mut c_void, out_s: *mut DmString)
         }
         None => {
             if !out_s.is_null() {
-                *out_s = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+                *out_s = dm_string_from_static(c"".as_ptr(), 0);
             }
             -1
         }
@@ -788,7 +804,7 @@ pub unsafe extern "C" fn dm_chan_str_recv(ch: *mut c_void, out_s: *mut DmString)
 pub unsafe extern "C" fn dm_chan_str_try_recv(ch: *mut c_void, out_s: *mut DmString) -> i32 {
     if ch.is_null() {
         if !out_s.is_null() {
-            *out_s = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+            *out_s = dm_string_from_static(c"".as_ptr(), 0);
         }
         return -1;
     }
@@ -801,7 +817,7 @@ pub unsafe extern "C" fn dm_chan_str_try_recv(ch: *mut c_void, out_s: *mut DmStr
         }
         Err(rc) => {
             if !out_s.is_null() {
-                *out_s = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+                *out_s = dm_string_from_static(c"".as_ptr(), 0);
             }
             rc
         }
@@ -928,7 +944,7 @@ struct DmParPool {
     wake_cv: Condvar,
     done_mu: Mutex<()>,
     done_cv: Condvar,
-    num_workers: u32,
+    num_workers: AtomicU32,
     remaining_workers: AtomicU32,
     next_chunk: AtomicU32,
     results: [AlignedResultSlot; DM_MAX_WORKERS],
@@ -1008,7 +1024,7 @@ fn par_execute_worker(pool: &DmParPool, job: ParJobSpec, worker_id: u32) {
 }
 
 fn get_par_pool() -> &'static DmParPool {
-    *PAR_POOL.get_or_init(|| {
+    PAR_POOL.get_or_init(|| {
         let target = configured_par_threads();
         let results: [AlignedResultSlot; DM_MAX_WORKERS] =
             core::array::from_fn(|_| AlignedResultSlot::new());
@@ -1022,7 +1038,7 @@ fn get_par_pool() -> &'static DmParPool {
             wake_cv: Condvar::new(),
             done_mu: Mutex::new(()),
             done_cv: Condvar::new(),
-            num_workers: target,
+            num_workers: AtomicU32::new(target),
             remaining_workers: AtomicU32::new(0),
             next_chunk: AtomicU32::new(0),
             results,
@@ -1077,11 +1093,7 @@ fn get_par_pool() -> &'static DmParPool {
                 break;
             }
         }
-        // Safe because nobody has seen `pool` yet until `get_or_init` returns.
-        let pool_ptr = pool as *const DmParPool as *mut DmParPool;
-        unsafe {
-            (*pool_ptr).num_workers = created;
-        }
+        pool.num_workers.store(created, Ordering::Release);
         pool
     })
 }
@@ -1142,7 +1154,7 @@ pub extern "C" fn dm_par_for(
     }
 
     let pool = get_par_pool();
-    let w = pool.num_workers;
+    let w = pool.num_workers.load(Ordering::Acquire);
     let Ok(_dispatch_guard) = pool.dispatch_mu.try_lock() else {
         f(start, end, ctx);
         return;
@@ -1200,7 +1212,7 @@ pub extern "C" fn dm_par_reduce_i64(
     }
 
     let pool = get_par_pool();
-    let w = pool.num_workers;
+    let w = pool.num_workers.load(Ordering::Acquire);
     let Ok(_dispatch_guard) = pool.dispatch_mu.try_lock() else {
         return f(start, end, ctx);
     };
@@ -1223,14 +1235,14 @@ pub extern "C" fn dm_par_reduce_i64(
     par_dispatch_and_wait(pool, job, active_bg);
 
     let mut local_res = [0i64; DM_MAX_WORKERS];
-    for i in 0..(num_chunks as usize) {
-        local_res[i] = pool.results[i].bits.load(Ordering::Relaxed) as i64;
+    for (slot, res) in local_res.iter_mut().zip(pool.results.iter()).take(num_chunks as usize) {
+        *slot = res.bits.load(Ordering::Relaxed) as i64;
     }
     drop(_dispatch_guard);
 
     let mut acc = local_res[0];
-    for i in 1..(num_chunks as usize) {
-        acc = comb(acc, local_res[i]);
+    for &val in local_res.iter().take(num_chunks as usize).skip(1) {
+        acc = comb(acc, val);
     }
     acc
 }
@@ -1261,7 +1273,7 @@ pub extern "C" fn dm_par_reduce_f64(
     }
 
     let pool = get_par_pool();
-    let w = pool.num_workers;
+    let w = pool.num_workers.load(Ordering::Acquire);
     let Ok(_dispatch_guard) = pool.dispatch_mu.try_lock() else {
         return f(start, end, ctx);
     };
@@ -1284,14 +1296,14 @@ pub extern "C" fn dm_par_reduce_f64(
     par_dispatch_and_wait(pool, job, active_bg);
 
     let mut local_res = [0.0f64; DM_MAX_WORKERS];
-    for i in 0..(num_chunks as usize) {
-        local_res[i] = f64::from_bits(pool.results[i].bits.load(Ordering::Relaxed));
+    for (slot, res) in local_res.iter_mut().zip(pool.results.iter()).take(num_chunks as usize) {
+        *slot = f64::from_bits(res.bits.load(Ordering::Relaxed));
     }
     drop(_dispatch_guard);
 
     let mut acc = local_res[0];
-    for i in 1..(num_chunks as usize) {
-        acc = comb(acc, local_res[i]);
+    for &val in local_res.iter().take(num_chunks as usize).skip(1) {
+        acc = comb(acc, val);
     }
     acc
 }

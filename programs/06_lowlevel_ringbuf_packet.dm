@@ -49,14 +49,19 @@ verified total def read_be_u16(b0: UInt64, b1: UInt64) -> res: UInt64
 end
 
 def parse_mini_packet(raw: Bytes) -> MiniPacket
+  if raw.size < 4_u64
+    return MiniPacket.new(magic: 0_u16, flags: 0_u8, payload_len: 0_u8, payload: raw[0...0])
+  end
   magic = read_be_u16(raw[0].to_u64, raw[1].to_u64).to_u16
   flags = raw[2]
   plen  = raw[3]
+  max_end = 4_u64 + plen.to_size
+  clamped_end = if max_end > raw.size then raw.size else max_end end
   MiniPacket.new(
     magic: magic,
     flags: flags,
-    payload_len: plen,
-    payload: raw[4..4 + plen.to_size]
+    payload_len: (clamped_end - 4_u64).to_u8,
+    payload: raw[4...clamped_end]
   )
 end
 

@@ -1,8 +1,8 @@
 [package]
 name = "demantoid-rt"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "100% pure Rust runtime for Demantoid with C ABI parity"
 
 [lib]

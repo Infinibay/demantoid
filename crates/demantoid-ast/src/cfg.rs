@@ -112,6 +112,7 @@ pub fn normalize_arch(s: &str) -> String {
         "arm32" | "arm" | "armv7" => "arm32".to_string(),
         "riscv64" | "rv64" => "riscv64".to_string(),
         "wasm32" | "wasm" => "wasm32".to_string(),
+        "wasm64" => "wasm64".to_string(),
         other => other.to_string(),
     }
 }
@@ -129,8 +130,10 @@ pub fn host_arch_str() -> &'static str {
         "riscv64"
     } else if cfg!(target_arch = "wasm32") {
         "wasm32"
+    } else if cfg!(target_arch = "wasm64") {
+        "wasm64"
     } else {
-        "x86_64"
+        "unknown"
     }
 }
 
@@ -186,7 +189,7 @@ impl CfgContext {
     }
 
     pub fn family(&self) -> &'static str {
-        if self.os == TargetOs::Wasi || self.arch == "wasm32" {
+        if self.os == TargetOs::Wasi || matches!(self.arch.as_str(), "wasm32" | "wasm64") {
             "wasm"
         } else {
             self.os.family()
@@ -194,14 +197,21 @@ impl CfgContext {
     }
 
     pub fn is_wasm(&self) -> bool {
-        self.os == TargetOs::Wasi || self.arch == "wasm32"
+        self.os == TargetOs::Wasi || matches!(self.arch.as_str(), "wasm32" | "wasm64")
     }
 
     pub fn eval(&self, pred: &CfgPredicate) -> bool {
+        self.eval_depth(pred, 0)
+    }
+
+    fn eval_depth(&self, pred: &CfgPredicate, depth: usize) -> bool {
+        if depth > 128 {
+            return false;
+        }
         match pred {
-            CfgPredicate::All(preds) => preds.iter().all(|p| self.eval(p)),
-            CfgPredicate::Any(preds) => preds.iter().any(|p| self.eval(p)),
-            CfgPredicate::Not(inner) => !self.eval(inner),
+            CfgPredicate::All(preds) => preds.iter().all(|p| self.eval_depth(p, depth + 1)),
+            CfgPredicate::Any(preds) => preds.iter().any(|p| self.eval_depth(p, depth + 1)),
+            CfgPredicate::Not(inner) => !self.eval_depth(inner, depth + 1),
             CfgPredicate::Flag(flag) => match flag.trim().to_ascii_lowercase().as_str() {
                 "unix" => self.os.is_unix(),
                 "windows" | "win32" | "win64" => self.os.is_windows(),
@@ -230,7 +240,7 @@ impl CfgContext {
 pub fn attrs_active(attrs: &[Attribute], ctx: &CfgContext) -> bool {
     attrs.iter().all(|a| {
         if a.name == "cfg" {
-            a.cfg.as_ref().is_none_or(|p| ctx.eval(p))
+            a.cfg.as_ref().is_some_and(|p| ctx.eval(p))
         } else {
             true
         }
@@ -240,16 +250,32 @@ pub fn attrs_active(attrs: &[Attribute], ctx: &CfgContext) -> bool {
 /// Deterministically filters out all `#[cfg(...)]`-disabled directives, items, fields,
 /// variants, methods, delegates, match arms, and statements in `program`.
 pub fn filter_cfg(program: &mut Program, ctx: &CfgContext) {
-    let prog_no_alloc = ctx.no_alloc
-        || program
-            .directives
-            .iter()
-            .any(|d| matches!(d, Directive::NoAlloc { attrs, .. } if attrs_active(attrs, ctx)));
+    // Evaluate `no_alloc` directives under `ctx` first so `#[cfg(not(no_alloc))] no_alloc`
+    // is never self-contradictorily stripped after setting `prog_no_alloc = true`.
+    let mut prog_no_alloc = ctx.no_alloc;
+    let mut kept_no_alloc = Vec::with_capacity(program.directives.len());
+    for d in &program.directives {
+        if matches!(d, Directive::NoAlloc { .. }) {
+            let active = attrs_active(d.attrs(), ctx);
+            if active {
+                prog_no_alloc = true;
+            }
+            kept_no_alloc.push(Some(active));
+        } else {
+            kept_no_alloc.push(None);
+        }
+    }
     let prog_ctx = ctx.with_no_alloc(prog_no_alloc);
 
-    program
-        .directives
-        .retain(|d| attrs_active(d.attrs(), &prog_ctx));
+    let mut idx = 0usize;
+    program.directives.retain(|d| {
+        let keep = match kept_no_alloc[idx] {
+            Some(active) => active,
+            None => attrs_active(d.attrs(), &prog_ctx),
+        };
+        idx += 1;
+        keep
+    });
     filter_items(&mut program.items, &prog_ctx);
 }
 
@@ -263,12 +289,29 @@ fn filter_items(items: &mut Vec<Item>, ctx: &CfgContext) {
     for item in items.iter_mut() {
         match &mut item.kind {
             ItemKind::Module(m) => {
-                let mod_no_alloc = ctx.no_alloc
-                    || m.directives.iter().any(
-                        |d| matches!(d, Directive::NoAlloc { attrs, .. } if attrs_active(attrs, ctx)),
-                    );
+                let mut mod_no_alloc = ctx.no_alloc;
+                let mut kept_no_alloc = Vec::with_capacity(m.directives.len());
+                for d in &m.directives {
+                    if matches!(d, Directive::NoAlloc { .. }) {
+                        let active = attrs_active(d.attrs(), ctx);
+                        if active {
+                            mod_no_alloc = true;
+                        }
+                        kept_no_alloc.push(Some(active));
+                    } else {
+                        kept_no_alloc.push(None);
+                    }
+                }
                 let mod_ctx = ctx.with_no_alloc(mod_no_alloc);
-                m.directives.retain(|d| attrs_active(d.attrs(), &mod_ctx));
+                let mut idx = 0usize;
+                m.directives.retain(|d| {
+                    let keep = match kept_no_alloc[idx] {
+                        Some(active) => active,
+                        None => attrs_active(d.attrs(), &mod_ctx),
+                    };
+                    idx += 1;
+                    keep
+                });
                 filter_items(&mut m.items, &mod_ctx);
             }
             ItemKind::Const(c) => {
@@ -517,8 +560,14 @@ fn filter_expr(expr: &mut Expr, ctx: &CfgContext) {
                 filter_stmts(stmts, ctx);
             }
         }
-        ExprKind::TrustedBlock { body, .. } => {
+        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
             filter_stmts(body, ctx);
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                filter_stmts(&mut arm.body, ctx);
+            }
+            filter_stmts(fallback, ctx);
         }
         ExprKind::Forall { domain, body, .. } => {
             filter_expr(domain, ctx);

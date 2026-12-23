@@ -60,10 +60,10 @@ end
 verified total def parse_ethernet(frame: Bytes) -> Result[EthFrame, NetError]
   return Err(NetError::TruncatedFrame) if frame.size < ETH_HEADER_LEN
 
-  # SMT ya probó `frame.size >= 14`: todos los slices y lecturas compilan SIN chequeos en runtime
+  # El verificador nativo ya probó `frame.size >= 14`: todos los slices y lecturas compilan SIN chequeos en runtime
   Ok(EthFrame.new(
-    dst_mac:   frame[0..6],
-    src_mac:   frame[6..12],
+    dst_mac:   frame[0...6],
+    src_mac:   frame[6...12],
     ethertype: read_be_u16(frame, 12),
     payload:   frame[14..]
   ))
@@ -86,7 +86,7 @@ verified total def parse_ipv4(pkt: Bytes) -> Result[Ipv4Packet, NetError]
     protocol:  pkt[9],
     src_ip:    read_be_u32(pkt, 12),
     dst_ip:    read_be_u32(pkt, 16),
-    payload:   pkt[ihl..total_len] # Probado: `ihl <= total_len <= pkt.size`!
+    payload:   pkt[ihl...total_len] # Probado: `ihl <= total_len <= pkt.size`!
   ))
 end
 
@@ -100,7 +100,7 @@ verified total def parse_udp(seg: Bytes) -> Result[UdpDatagram, NetError]
   Ok(UdpDatagram.new(
     src_port: read_be_u16(seg, 0),
     dst_port: read_be_u16(seg, 2),
-    payload:  seg[UDP_HEADER_LEN..udp_len]
+    payload:  seg[UDP_HEADER_LEN...udp_len]
   ))
 end
 

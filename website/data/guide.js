@@ -9,10 +9,10 @@ window.DEMANTOID_GUIDE = {
     tagline:
       "Ergonomía Ruby + TypeScript, memoria determinista MVS sin GC ni <'a>, compilación nativa LLVM 23 y verificador formal matemático integrado en Rust puro.",
     stats: [
-      { value: "62", label: "Módulos std/" },
+      { value: "63", label: "Módulos std/" },
       { value: "319+", label: "Teoremas nativos" },
       { value: "0 GC", label: "MVS + RAII sin <'a>" },
-      { value: "LLVM 23", label: "6 arquitecturas" }
+      { value: "LLVM 23", label: "x86_64/ARM64 + 4 targets" }
     ]
   },
 
@@ -33,9 +33,9 @@ window.DEMANTOID_GUIDE = {
     },
     {
       cmd: "dm check",
-      usage: "dm check <archivo.dm>...",
+      usage: "dm check <archivo.dm>... [--test] [--target <arch>] [--target-os <os>]",
       summary:
-        "Resuelve `import`s y valida tipos, reglas MVS de exclusividad `mut`/`take`/`uses`, vistas de 2ª clase, exhaustividad de `match`, traits, `Option` narrowing/widening y restricciones `no_alloc`. Ejemplo: `dm check src/main.dm`.",
+        "Resuelve `import`s, evalúa `#[cfg(...)]` y valida tipos, reglas MVS de exclusividad `mut`/`take`/`uses`, vistas de 2ª clase, exhaustividad de `match`, traits, `Option` narrowing/widening y restricciones `no_alloc`. Con `--test` activa `#[cfg(test)]`. Ejemplo: `dm check src/main.dm`.",
       chapterSlug: "introduccion"
     },
     {
@@ -79,9 +79,9 @@ window.DEMANTOID_GUIDE = {
     {
       cmd: "dm test",
       usage:
-        "dm test [ruta] [-O0..-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--cpu <cpu>] [--features <+f1,...>] [--lto none|thin|full] [--fast-math] [--auto-parallel|--no-auto-parallel] [--par-threshold <n>] [--runtime-contracts|--no-runtime-contracts] [--opt-report]",
+        "dm test [ruta] [--filter <patron>] [-O0..-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--cpu <cpu>] [--features <+f1,...>] [--lto none|thin|full] [--fast-math] [--auto-parallel|--no-auto-parallel] [--par-threshold <n>] [--runtime-contracts|--no-runtime-contracts] [--opt-report]",
       summary:
-        "Descubre recursivamente todos los archivos `*_test.dm` en `[ruta]` (o `.` / `tests/` por defecto), los compila nativamente (por defecto `-O1`) y reporta tiempos y fallos por archivo. Ejemplo: `dm test tests/ -O2`.",
+        "Descubre recursivamente todos los archivos `*_test.dm` en `[ruta]` (o `.` / `tests/` por defecto), activa `#[cfg(test)]`, permite filtrar por `--filter <patron>` (expone `DM_TEST_FILTER`), los compila nativamente (por defecto `-O1`) y reporta tiempos y fallos por archivo. Ejemplo: `dm test tests/ --filter math -O2`.",
       chapterSlug: "tooling-testing-lsp"
     },
     {

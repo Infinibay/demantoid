@@ -144,7 +144,7 @@ impl TargetArch {
     }
 
     pub fn supports_pthreads(self) -> bool {
-        !matches!(self, Self::Wasm32)
+        !matches!(self, Self::Wasm32) && TargetOs::host().is_unix()
     }
 
     pub fn default_cpu(self, level: OptLevel) -> &'static str {
@@ -152,7 +152,13 @@ impl TargetArch {
             Self::X86_64 => match level {
                 OptLevel::O0 | OptLevel::O1 => "x86-64",
                 OptLevel::O2 | OptLevel::Os | OptLevel::Oz => "x86-64-v2",
-                OptLevel::O3 | OptLevel::Ofast => "native",
+                OptLevel::O3 | OptLevel::Ofast => {
+                    if Self::host() == Self::X86_64 {
+                        "native"
+                    } else {
+                        "x86-64-v3"
+                    }
+                }
             },
             Self::X86 => match level {
                 OptLevel::O0 | OptLevel::O1 => "pentium4",
@@ -178,7 +184,7 @@ impl TargetArch {
     pub fn default_features(self, level: OptLevel) -> Vec<&'static str> {
         match self {
             Self::X86_64 => match level {
-                OptLevel::O0 | OptLevel::O1 => vec![],
+                OptLevel::O0 | OptLevel::O1 => vec!["+cx16"],
                 OptLevel::O2 | OptLevel::Os | OptLevel::Oz => vec!["+sse4.2", "+popcnt"],
                 OptLevel::O3 | OptLevel::Ofast => vec![],
             },
@@ -193,7 +199,7 @@ impl TargetArch {
                     vec!["+neon", "+lse", "+crc", "+dotprod"]
                 }
                 OptLevel::O3 | OptLevel::Ofast => {
-                    vec!["+neon", "+lse", "+crc", "+dotprod", "+fullfp16", "+sve"]
+                    vec!["+neon", "+lse", "+crc", "+dotprod", "+fullfp16"]
                 }
             },
             Self::Arm32 => match level {
@@ -202,14 +208,7 @@ impl TargetArch {
                     vec!["+neon", "+vfp4"]
                 }
             },
-            Self::Riscv64 => match level {
-                OptLevel::O0 | OptLevel::O1 | OptLevel::Os | OptLevel::Oz => {
-                    vec!["+m", "+a", "+f", "+d", "+c"]
-                }
-                OptLevel::O2 | OptLevel::O3 | OptLevel::Ofast => {
-                    vec!["+m", "+a", "+f", "+d", "+c", "+v"]
-                }
-            },
+            Self::Riscv64 => vec!["+m", "+a", "+f", "+d", "+c"],
             Self::Wasm32 => match level {
                 OptLevel::O0 | OptLevel::O1 => vec![],
                 OptLevel::Os | OptLevel::Oz => vec!["+bulk-memory"],
@@ -273,8 +272,7 @@ impl TargetArch {
         let mut out: Vec<String> = Vec::new();
 
         let skip_defaults = resolved.eq_ignore_ascii_case("native")
-            || (*self == Self::X86_64
-                && custom_cpu.map(str::trim).is_some_and(|s| !s.is_empty()));
+            || custom_cpu.map(str::trim).is_some_and(|s| !s.is_empty());
 
         if !skip_defaults {
             for feat in self.default_features(level) {
@@ -518,6 +516,9 @@ impl TargetSpec {
 
     pub fn datalayout(self) -> &'static str {
         match (self.arch, self.os) {
+            (TargetArch::X86, TargetOs::Windows) => {
+                "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:32-n8:16:32-a:0:32-S32"
+            }
             (TargetArch::X86_64, TargetOs::Windows) => {
                 "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
             }

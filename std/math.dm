@@ -134,14 +134,14 @@ end
 # ============================================================
 
 pub def gcd(a: Int64, b: Int64) -> Int64
-  x = a.abs
-  y = b.abs
-  while y != 0
+  x: UInt64 = if a < 0 then 0_u64 - a.to_u64 else a.to_u64 end
+  y: UInt64 = if b < 0 then 0_u64 - b.to_u64 else b.to_u64 end
+  while y != 0_u64
     t = x % y
     x = y
     y = t
   end
-  x
+  x.to_i64
 end
 
 pub def lcm(a: Int64, b: Int64) -> Int64
@@ -167,13 +167,14 @@ end
 
 pub def isqrt(n: Int64) -> Int64
   return 0 if n <= 0
-  x = n
-  y = (x + 1) / 2
+  un: UInt64 = n.to_u64
+  x: UInt64 = un
+  y: UInt64 = (x >> 1_u64) + (x & 1_u64)
   while y < x
     x = y
-    y = (x + n / x) / 2
+    y = (x + un / x) >> 1_u64
   end
-  x
+  x.to_i64
 end
 
 pub def factorial(n: Int64) -> Int64
@@ -268,6 +269,9 @@ pub def ext_gcd(a: Int64, b: Int64) -> ExtGcdResult
   old_t = 0
   t = 1
   while r != 0
+    if old_r == Int64::MIN && r == -1
+      return ExtGcdResult.new(gcd: 1, x: 0, y: -1)
+    end
     q = old_r / r
     nr = old_r - q * r
     old_r = r

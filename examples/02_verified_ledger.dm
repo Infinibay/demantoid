@@ -21,7 +21,7 @@ end
 enum TransferError = AccountFrozen | InsufficientFunds | BalanceOverflow
 
 # Bug clásico de x86-64/ARM corregido: `Int64::MIN / -1` causa trap de hardware (#DE / SIGFPE).
-# El solver SMT exige descartar ese caso explícitamente para aceptar `total`.
+# El verificador nativo exige descartar ese caso explícitamente para aceptar `total`.
 verified total def safe_div(a: Int64, b: NonZeroI64) -> res: Int64
   requires !(a == Int64::MIN && b == -1)
   ensures  res.to_int == a.to_int.trunc_div(b.to_int)
@@ -31,7 +31,7 @@ end
 
 # Transferencia atómica entre dos cuentas.
 # Gracias a MVS, el compilador PROHÍBE llamar `transfer!(mut a, mut a, 10)`.
-# Por eso Z3 demuestra la conservación del dinero en < 5 ms sin `requires from != to`!
+# Por eso el verificador nativo demuestra la conservación del dinero en < 5 ms sin `requires from != to`!
 verified total def transfer!(
   mut from: Account,
   mut to: Account,

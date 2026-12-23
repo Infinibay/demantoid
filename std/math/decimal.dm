@@ -566,31 +566,94 @@ impl Decimal
     shift = sb - sa + ts
     num = @mantissa
     den = other.mantissa
+    neg = (num < 0 && den > 0) || (num > 0 && den < 0)
+    an: UInt64 = abs_u64(num)
+    ad: UInt64 = abs_u64(den)
+    max_pos: UInt64 = 9223372036854775807_u64
+    max_mag: UInt64 = if neg then 9223372036854775808_u64 else max_pos end
 
     if shift >= 0
-      neg = (num < 0 && den > 0) || (num > 0 && den < 0)
-      an = if num < 0 then -num else num end
-      ad = if den < 0 then -den else den end
-      q = an / ad
-      r = an % ad
+      q: UInt64 = an / ad
+      r: UInt64 = an % ad
       s = 0
       while s < shift
-        r = r * 10
-        q = q * 10 + (r / ad)
-        r = r % ad
+        if q > max_mag / 10_u64
+          return Err(DecimalError::Overflow)
+        end
+        # Compute (r * 10) / ad and (r * 10) % ad without overflowing UInt64
+        w = u64_mul_wide(r, 10_u64)
+        # Since r < ad, (r * 10) / ad is in 0..9; find exact digit d via repeated subtraction or 64-bit fast path
+        d: UInt64 = 0_u64
+        if w.hi == 0_u64
+          d = w.lo / ad
+          r = w.lo % ad
+        else
+          # Binary search digit d in 0..=9 such that d * ad <= r * 10
+          cur = w
+          di: UInt64 = 0_u64
+          ad_w = U128.new(hi: 0_u64, lo: ad)
+          while di < 9_u64 && u128_cmp(cur, ad_w) >= 0
+            # cur -= ad
+            borrow: UInt64 = if cur.lo < ad then 1_u64 else 0_u64 end
+            cur = U128.new(hi: cur.hi - borrow, lo: cur.lo - ad)
+            di += 1_u64
+          end
+          d = di
+          r = cur.lo
+        end
+        q10 = q * 10_u64
+        if q10 > max_mag - d
+          return Err(DecimalError::Overflow)
+        end
+        q = q10 + d
         s += 1
       end
-      if r * 2 >= ad
-        q += 1
+      # Half-up rounding without overflowing `r * 2`
+      half_ad = (ad / 2_u64) + (ad & 1_u64)
+      if r >= half_ad
+        if q >= max_mag
+          return Err(DecimalError::Overflow)
+        end
+        q += 1_u64
       end
-      final_q = if neg then -q else q end
+      final_q = if neg
+        if q == 9223372036854775808_u64 then Int64::MIN else -(q.to_i64) end
+      else
+        q.to_i64
+      end
       return Ok(Decimal.new(mantissa: final_q, scale: ts))
     end
 
+    # shift < 0: divide an by (ad * 10^(-shift)) safely using 128-bit product
     neg_shift = -shift
-    factor = pow10(clamp_scale(neg_shift))
-    scaled_q = round_div_i64(num, den * factor)
-    Ok(Decimal.new(mantissa: scaled_q, scale: ts))
+    factor: UInt64 = pow10(clamp_scale(neg_shift)).to_u64
+    # First divide an by ad -> (q0, r0), then divide (q0 + r0/ad) by factor
+    q0 = an / ad
+    r0 = an % ad
+    q = q0 / factor
+    rem_q = q0 % factor
+    # Remainder is (rem_q * ad + r0) out of (factor * ad); compare 2 * rem vs denom
+    twice_rem_q = rem_q * 2_u64
+    round_up = if twice_rem_q > factor
+      true
+    elsif twice_rem_q < factor
+      false
+    else
+      # Exact tie on rem_q: check 2 * r0 >= ad (safe since r0 < ad)
+      r0 >= (ad / 2_u64) + (ad & 1_u64)
+    end
+    if round_up
+      if q >= max_mag
+        return Err(DecimalError::Overflow)
+      end
+      q += 1_u64
+    end
+    final_q = if neg
+      if q == 9223372036854775808_u64 then Int64::MIN else -(q.to_i64) end
+    else
+      q.to_i64
+    end
+    Ok(Decimal.new(mantissa: final_q, scale: ts))
   end
 
   # Overflow-free exact comparison using 128-bit scaled magnitudes.
@@ -625,19 +688,19 @@ impl Decimal
     if m < 0
       out[pos] = 45_u8
       pos += 1_u64
-      m = -m
     end
+    mag: UInt64 = abs_u64(m)
 
     tmp: FixedArray[UInt8, 24] = FixedArray.filled(48_u8)
     ndig: Int64 = 0
-    if m == 0
+    if mag == 0_u64
       tmp[0] = 48_u8
       ndig = 1
     else
-      v = m
-      while v > 0 && ndig < 24
-        tmp[ndig.to_size] = (48 + (v % 10)).to_u8
-        v = v / 10
+      v: UInt64 = mag
+      while v > 0_u64 && ndig < 24
+        tmp[ndig.to_size] = (48_u64 + (v % 10_u64)).to_u8
+        v = v / 10_u64
         ndig += 1
       end
     end

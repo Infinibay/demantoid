@@ -57,10 +57,34 @@ struct CTm {
     _ext: [usize; 4],
 }
 
+#[cfg(all(
+    unix,
+    any(
+        target_pointer_width = "64",
+        target_env = "musl",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_arch = "riscv32"
+    )
+))]
+type UnixTimeT = i64;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_pointer_width = "64",
+        target_env = "musl",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_arch = "riscv32"
+    ))
+))]
+type UnixTimeT = core::ffi::c_long;
+
 #[cfg(unix)]
 extern "C" {
-    fn localtime_r(timep: *const isize, result: *mut CTm) -> *mut CTm;
-    fn gmtime_r(timep: *const isize, result: *mut CTm) -> *mut CTm;
+    fn localtime_r(timep: *const UnixTimeT, result: *mut CTm) -> *mut CTm;
+    fn gmtime_r(timep: *const UnixTimeT, result: *mut CTm) -> *mut CTm;
     fn strftime(s: *mut c_char, max: usize, format: *const c_char, tm: *const CTm) -> usize;
 }
 
@@ -73,7 +97,8 @@ extern "C" {
 
 #[cfg(unix)]
 unsafe fn get_local_and_utc_tm(unix_secs: i64) -> Option<(CTm, CTm)> {
-    let t = unix_secs as isize;
+    let _env_guard = crate::os::env_read_lock();
+    let t = UnixTimeT::try_from(unix_secs).ok()?;
     let mut local_tm: CTm = core::mem::zeroed();
     let mut utc_tm: CTm = core::mem::zeroed();
     if localtime_r(&t, &mut local_tm).is_null() || gmtime_r(&t, &mut utc_tm).is_null() {
@@ -84,6 +109,7 @@ unsafe fn get_local_and_utc_tm(unix_secs: i64) -> Option<(CTm, CTm)> {
 
 #[cfg(windows)]
 unsafe fn get_local_and_utc_tm(unix_secs: i64) -> Option<(CTm, CTm)> {
+    let _env_guard = crate::os::env_read_lock();
     let t = unix_secs;
     let mut local_tm: CTm = core::mem::zeroed();
     let mut utc_tm: CTm = core::mem::zeroed();
@@ -122,20 +148,20 @@ pub unsafe extern "C" fn dm_os_tz_name(out: *mut DmString, unix_secs: i64) -> i3
         return -errnos::EINVAL;
     }
     let Some((local_tm, _)) = get_local_and_utc_tm(unix_secs) else {
-        *out = dm_string_from_static(b"UTC\0".as_ptr() as *const c_char, 3);
+        *out = dm_string_from_static(c"UTC".as_ptr(), 3);
         return 0;
     };
     #[cfg(any(unix, windows))]
     {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 128];
         let n = strftime(
             buf.as_mut_ptr() as *mut c_char,
             buf.len(),
-            b"%Z\0".as_ptr() as *const c_char,
+            c"%Z".as_ptr(),
             &local_tm,
         );
         if n == 0 {
-            *out = dm_string_from_static(b"UTC\0".as_ptr() as *const c_char, 3);
+            *out = dm_string_from_static(c"UTC".as_ptr(), 3);
         } else {
             *out = dm_string_from_bytes(buf.as_ptr() as *const c_char, n);
         }
@@ -143,7 +169,7 @@ pub unsafe extern "C" fn dm_os_tz_name(out: *mut DmString, unix_secs: i64) -> i3
     #[cfg(not(any(unix, windows)))]
     {
         let _ = local_tm;
-        *out = dm_string_from_static(b"UTC\0".as_ptr() as *const c_char, 3);
+        *out = dm_string_from_static(c"UTC".as_ptr(), 3);
     }
     0
 }

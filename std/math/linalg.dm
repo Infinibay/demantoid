@@ -14,7 +14,7 @@ import std.core.simd
 # ============================================================
 
 pub verified total def mat_index(r: Int64, c: Int64, rows: Int64, cols: Int64) -> res: Int64
-  requires rows > 0 && cols > 0 && r >= 0 && r < rows && c >= 0 && c < cols
+  requires rows > 0 && cols > 0 && rows <= 1000000000 && cols <= 1000000000 && r >= 0 && r < rows && c >= 0 && c < cols
   ensures  res == r * cols + c
   ensures  r == 0 ==> (res >= 0 && res < cols)
 
@@ -22,7 +22,7 @@ pub verified total def mat_index(r: Int64, c: Int64, rows: Int64, cols: Int64) -
 end
 
 pub verified total def mat_transpose_index(r: Int64, c: Int64, rows: Int64, cols: Int64) -> res: Int64
-  requires rows > 0 && cols > 0 && r >= 0 && r < rows && c >= 0 && c < cols
+  requires rows > 0 && cols > 0 && rows <= 1000000000 && cols <= 1000000000 && r >= 0 && r < rows && c >= 0 && c < cols
   ensures  res == c * rows + r
   ensures  c == 0 ==> (res >= 0 && res < rows)
 

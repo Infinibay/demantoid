@@ -67,12 +67,14 @@ window.DEMANTOID_CHAPTERS_P4 = [
               ["`Int16` / `UInt16`", "`int16_t` / `uint16_t`", "2 bytes", "Puertos, cabeceras de red y audio."],
               ["`Int32` / `UInt32`", "`int32_t` / `uint32_t`", "4 bytes", "Descriptores POSIX (`fd`), códigos de retorno (`int`)."],
               ["`Int64` / `UInt64`", "`int64_t` / `uint64_t`", "8 bytes", "Enteros de 64 bits exactos y contadores."],
+              ["`Int128` / `UInt128`", "`__int128` / `unsigned __int128`", "16 bytes (align 16)", "Enteros nativos de 128 bits y `AtomicU128` (`CMPXCHG16B`/`CASP`)."],
               ["`Size` / `USize`", "`size_t` / `uintptr_t`", "8 B (64-bit) · 4 B (32-bit)", "Longitudes de buffer y direcciones físicas."],
+              ["`Float16` / `BFloat16`", "`_Float16` / `__bf16`", "2 bytes (`half` / `bfloat`)", "Media precisión para ML/gráficos."],
               ["`Float32` / `Float64`", "`float` / `double`", "4 bytes / 8 bytes IEEE 754", "Interoperabilidad directa con `libm` y BLAS."],
               ["`Bool`", "`_Bool` / `bool`", "1 byte", "Valores lógicos `0` / `1`."],
               ["`RawPtr`", "`void *`", "Puntero nativo (`Copy`)", "Handles opacos de C; comprueba siempre `ffi.null?`."],
               ["`CStr`", "`const char *`", "Puntero NUL-terminado (`Copy`)", "Cadenas C; obtenidas con `.as_cstr` o `path.with_cstr`."],
-              ["`#[repr(C)] struct T` / `mut T`", "`const T *` / `T *` / `T` por valor", "Layout C exacto", "MVS garantiza que dos `mut T` nunca se solapan en C."]
+              ["`#[repr(C)]` / `#[repr(C, align(N))]` / `#[align(N)]`", "`struct T` / `_Alignas(N) struct T`", "Layout y alineación exacta", "MVS garantiza no-aliasing (`noalias`); consultable vía `Mem.size_of[T]()` y `Mem.align_of[T]()`."]
             ]
           },
           {
@@ -580,7 +582,7 @@ window.DEMANTOID_CHAPTERS_P4 = [
         blocks: [
           {
             type: "p",
-            text: "`dm test` descubre automáticamente todos los archivos `*_test.dm` (recursivamente dentro de `tests/` o la ruta indicada, ignorando `target/`, `.git` y `node_modules`), comprueba tipos/MVS, los compila nativamente vía LLVM 23 (por defecto en `-O1`, ajustable con `-O0..-O3`, `-Os`, `-Oz`, `-Ofast`) y ejecuta cada suite reportando tiempos y capturando `stdout`/`stderr` si alguna aserción falla."
+            text: "`dm test` descubre automáticamente todos los archivos `*_test.dm` (recursivamente dentro de `tests/` o la ruta indicada, ignorando `target/`, `.git` y `node_modules`), activa automáticamente `#[cfg(test)]`, acepta `--filter <patrón>` para ejecutar subconjuntos específicos (exponiendo `DM_TEST_FILTER`), comprueba tipos/MVS, los compila nativamente vía LLVM 23 (por defecto en `-O1`) y ejecuta cada suite reportando tiempos y capturando `stdout`/`stderr` si alguna aserción falla. También puedes activar `#[cfg(test)]` en chequeos con `dm check --test` y compilar código específico por plataforma con `#[cfg(target_os = \"linux\")]`, `#[cfg(target_arch = \"x86_64\")]`, `all(...)`, `any(...)` y `not(...)`."
           },
           {
             type: "p",

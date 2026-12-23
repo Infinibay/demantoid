@@ -75,7 +75,7 @@ window.DEMANTOID_CHAPTERS_P1 = [
         blocks: [
           {
             type: "p",
-            text: "El compilador `dm` y su verificador formal están escritos íntegramente en Rust; para generar código máquina nativo invoca la cadena de herramientas de **LLVM 23** (`clang`, `opt`, `llc`) y enlaza contra el runtime C11 minimalista `runtime/demantoid_rt.c`."
+            text: "El compilador `dm`, su verificador formal y el runtime `crates/demantoid-rt` están escritos íntegramente en Rust; para generar código máquina nativo invoca la cadena de herramientas de **LLVM 23** (`clang`, `opt`, `llc`) y enlaza contra la biblioteca estática `libdemantoid_rt.a`."
           },
           {
             type: "table",
@@ -96,7 +96,7 @@ window.DEMANTOID_CHAPTERS_P1 = [
           {
             type: "callout",
             kind: "tip",
-            title: "Detección automática de `std/` y `runtime/demantoid_rt.c`",
+            title: "Detección automática de `std/` y `libdemantoid_rt.a`",
             text: "No necesitas variables de entorno para ejecutar `dm`: el compilador busca automáticamente las carpetas `std/` y `runtime/` ascendiendo desde el directorio de trabajo actual y, si no las encuentra ahí, ascendiendo desde la ruta del propio ejecutable `dm` (resuelto incluso tras un enlace simbólico)."
           }
         ]
@@ -292,14 +292,14 @@ window.DEMANTOID_CHAPTERS_P1 = [
               ["**Enteros hexadecimales**", "`0xFF_u8`, `0xDEAD_BEEF_u32`, `0X1A2B`", "Prefijo `0x` / `0X`. Requiere al menos un dígito hexadecimal tras el prefijo."],
               ["**Enteros binarios**", "`0b1010_1100_u8`, `0B1111_0000_u64`", "Prefijo `0b` / `0B`. Solo dígitos `0` y `1` (otros dígitos producen error léxico)."],
               ["**Enteros octales**", "`0o755_u32`, `0o644`, `0O12`", "Prefijo `0o` / `0O`. Solo dígitos `0..7` (dígitos `8`/`9` producen error léxico)."],
-              ["**Sufijos numéricos**", "`_i8`, `_i16`, `_i32`, `_i64`, `_u8`, `_u16`, `_u32`, `_u64`, `_u128`, `_f32`, `_f64`", "Fijan el ancho y signo exacto del literal sin ambigüedad ni truncamiento silencioso."],
-              ["**Flotantes y notación científica**", "`3.14`, `1.0_f32`, `1e10`, `1.5e-3_f64`, `2E+4_f64`", "Infiere `Float64`. El exponente `e`/`E` con signo opcional `+`/`-` exige al menos un dígito."],
+              ["**Sufijos numéricos**", "`_i8`, `_i16`, `_i32`, `_i64`, `_i128`, `_u8`, `_u16`, `_u32`, `_u64`, `_u128`, `_f16`, `_bf16`, `_f32`, `_f64`", "Fijan el ancho y signo exacto del literal (incluidos enteros de 128 bits y media precisión `Float16`/`BFloat16`) sin ambigüedad."],
+              ["**Flotantes y notación científica**", "`3.14`, `1.5_f16`, `2.0_bf16`, `1.0_f32`, `1e10`, `1.5e-3_f64`, `2E+4_f64`", "Infiere `Float64`. Soporta `half` (`_f16`), `bfloat` (`_bf16`), `float` (`_f32`) y `double` (`_f64`)."],
               ["**Caracteres (`Char`)**", "`'a'`, `'é'`, `'\\n'`, `'\\r'`, `'\\t'`, `'\\0'`, `'\\\\'`, `'\\''`, `'\\\"'`, `'\\x41'`", "Escalar Unicode de 4 bytes. `\\xNN` exige exactamente dos dígitos hexadecimales; `''` es error."],
               ["**Strings interpolados**", "`\"Hola, #{nombre}! total=#{a + b}\"`", "Interpolación `#{expr}` arbitraria (incluso anidada). Escapes: `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`, `\\#`, `\\xNN`."],
               ["**Raw strings**", "`r\"^\\d{4}-\\d{2}-\\d{2}$\"`, `r#\"dijo \"#{no_interp}\"\"#`, `r##\"contiene \"#\"##`", "Sin escapes ni interpolación. Añade `#` exteriores para contener `\"` o `\"#` dentro sin escapar."],
               ["**Booleanos y ausencia**", "`true`, `false`, `nil`", "`Bool` y literal de `None` para cualquier `Option[T]` / `T?`."],
               ["**Símbolos léxicos**", "`:ok`, `:info`, `:clear!`, `&:size`", "Usados en `delegate :info, :warn to: @logger` y *symbol-to-proc* `&:metodo`."],
-              ["**Compuestos**", "Tupla `(1, \"ok\", true)`, Array `[1, 2, 3]`, Mapa `{ \"k\" => 1 }`", "Los literales de mapa usan flecha gruesa `=>` estilo Ruby; las tuplas se desestructuran por posición."]
+              ["**Compuestos**", "Tupla `(1, \"ok\", true)`, Array `[1, 2, 3]`, Mapa `{ \"k\" => 1 }`", "Los literales de mapa usan `=>`; las tuplas se desestructuran con `a, b = expr` o `(a, b) = expr`."]
             ]
           },
           {
@@ -565,13 +565,18 @@ window.DEMANTOID_CHAPTERS_P1 = [
               ["`Int16` (`I16`)", "2 B", "`-32_768 .. 32_767`", "`Copy`", "Audio PCM, coordenadas compactas y campos binarios de 16 bits."],
               ["`Int32` (`I32`)", "4 B", "`-2_147_483_648 .. 2_147_483_647`", "`Copy`", "Interoperabilidad C (`int32_t`), descriptores de archivo POSIX (`fd`)."],
               ["`Int64` (`Int`, `I64`)", "8 B", "`-9_223_372_036_854_775_808 .. 9_223_372_036_854_775_807`", "`Copy`", "Tipo entero por defecto para literales, aritmética general y contadores."],
+              ["`Int128`", "16 B", "`-2^127 .. 2^127 - 1` (`_i128`)", "`Copy`", "Finanzas de alta precisión, contadores sin overflow, timestamps y verificación formal."],
               ["`UInt8` (`U8`, `Byte`)", "1 B", "`0 .. 255`", "`Copy`", "Bytes crudos, buffers de red, criptografía, UTF-8 y `Bytes`."],
               ["`UInt16` (`U16`)", "2 B", "`0 .. 65_535`", "`Copy`", "Puertos TCP/UDP, cabeceras Ethernet/IPv4/DNS y checksums CRC-16."],
               ["`UInt32` (`U32`)", "4 B", "`0 .. 4_294_967_295`", "`Copy`", "Registros MMIO de 32 bits, direcciones IPv4, CRC-32 y máscaras."],
               ["`UInt64` (`UInt`, `U64`)", "8 B", "`0 .. 18_446_744_073_709_551_615`", "`Copy`", "Identificadores, saldos no negativos, hashes (`hash64`), timestamps ns."],
+              ["`UInt128`", "16 B", "`0 .. 2^128 - 1` (`_u128`)", "`Copy`", "Aritmética de doble ancho (`widening_mul`, `clmul`), UUIDs, IPv6 y `AtomicU128` (`CMPXCHG16B`/`CASP`)."],
               ["`Size` / `USize`", "8 B (64b) / 4 B (32b)", "`0 .. 2^64 - 1` (64-bit)", "`Copy`", "Índices, longitudes (`.size`), capacidades de `FixedArray` y `size_t` en C."],
-              ["`Float32` (`F32`)", "4 B", "IEEE 754 binary32 (`±3.40e38`, ~7 dígitos)", "`Copy`", "Gráficos, audio DSP, ML y SIMD `Vec4f32`."],
-              ["`Float64` (`Float`, `F64`)", "8 B", "IEEE 754 binary64 (`±1.79e308`, ~15 dígitos)", "`Copy`", "Cálculo científico por defecto, estadística, matrices y `Vec4f64`."],
+              ["`Float16` (`F16`)", "2 B", "IEEE 754 `half` (`_f16`)", "`Copy`", "Inferencia IA/ML, gráficos HDR, compresión de pesos y vectores `f16x8`."],
+              ["`BFloat16` (`BF16`)", "2 B", "Brain Float 16 `bfloat` (`_bf16`)", "`Copy`", "Entrenamiento/inferencia ML con el mismo rango dinámico que `Float32` y `bf16x8`."],
+              ["`Float32` (`F32`)", "4 B", "IEEE 754 binary32 (`±3.40e38`, ~7 dígitos)", "`Copy`", "Gráficos, audio DSP, ML y SIMD `f32x4` / `f32x8`."],
+              ["`Float64` (`Float`, `F64`)", "8 B", "IEEE 754 binary64 (`±1.79e308`, ~15 dígitos)", "`Copy`", "Cálculo científico por defecto, estadística, matrices y `f64x2` / `f64x4`."],
+              ["`Vec[T, N]` (`u8x16`..`f64x4`)", "16 B / 32 B", "Vector SIMD nativo LLVM (`<N x T>`)", "`Copy`", "Aceleración SSE/AVX2/NEON: broadcast escalar, `.bitmask`, `.shuffle`, `.fma`, `.dot_i8x16`, `saturating do`."],
               ["`Bool`", "1 B", "`true` o `false`", "`Copy`", "Predicados (`?`), condiciones, banderas y lógica proposicional."],
               ["`Char`", "4 B", "Escalar Unicode `U+0000 .. U+10FFFF`", "`Copy`", "Caracteres individuales (`'a'`, `'é'`, `'\\x41'`), procesamiento Unicode."],
               ["`Unit` (`Void`)", "0 B", "Valor único `Unit`", "`Copy`", "Funciones de procedimiento sin valor de retorno útil o `Result[Unit, E]`."],
@@ -593,7 +598,7 @@ window.DEMANTOID_CHAPTERS_P1 = [
           },
           {
             type: "p",
-            text: "Para convertir entre anchos numéricos de forma explícita y segura, Demantoid provee métodos integrados `.to_i8`, `.to_i16`, `.to_i32`, `.to_i64` (`.to_int`), `.to_u8`, `.to_u16`, `.to_u32`, `.to_u64` (`.to_size`), `.to_f32` y `.to_f64`. En código verificado con aritmética intermedia sin desbordamiento dispones además de ensanchamiento `.to_u128`/`.to_i128`, casts exactos verificados `.to_u64_exact`/`.to_i64_exact` (que obligan al verificador a demostrar que no hay truncamiento) y operaciones con detección de desbordamiento `.checked_add` / `.checked_sub`."
+            text: "Para convertir entre anchos numéricos de forma explícita y segura, Demantoid provee métodos integrados `.to_i8`, `.to_i16`, `.to_i32`, `.to_i64` (`.to_int`), `.to_i128`, `.to_u8`, `.to_u16`, `.to_u32`, `.to_u64` (`.to_size`), `.to_u128`, `.to_f16`, `.to_bf16`, `.to_f32` y `.to_f64`. Además, sobre `UInt64`/`UInt128` dispones de aritmética de doble ancho sin overflow (`.widening_mul`, `.carrying_add`, `.borrowing_sub`, `.div_rem_u64`), y en código verificado dispones de casts exactos verificados `.to_u64_exact`/`.to_i64_exact` y operaciones `.checked_add` / `.checked_sub`."
           },
           {
             type: "code",

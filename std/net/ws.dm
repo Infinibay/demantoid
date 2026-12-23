@@ -76,9 +76,32 @@ pub def accept_key(client_key: Str) -> String
   encoding.base64_encode(arr.as_bytes)
 end
 
+def sanitize_ws_hdr_val(s: Str, allow_space: Bool) -> String
+  n = s.size.to_int
+  sb = StringBuf.with_capacity(n.to_size)
+  i = 0
+  while i < n
+    b = s.byte_at(i)
+    ok = if allow_space
+      b >= 32_u8 && b != 127_u8
+    else
+      b > 32_u8 && b != 127_u8
+    end
+    if ok
+      sb.push_byte!(b)
+    end
+    i += 1
+  end
+  sb.freeze
+end
+
 pub def handshake_request(host: Str, path: Str, client_key: Str) -> String
-  p = if path.empty? then "/" else path end
-  "GET #{p} HTTP/1.1\r\nHost: #{host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{client_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  p_raw = if path.empty? then "/" else path end
+  p_safe = sanitize_ws_hdr_val(p_raw, false)
+  p = if p_safe.empty? then "/".to_string else p_safe end
+  h = sanitize_ws_hdr_val(host, false)
+  k = sanitize_ws_hdr_val(client_key, false)
+  "GET #{p} HTTP/1.1\r\nHost: #{h}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
 end
 
 pub def handshake_response(client_key: Str) -> String
@@ -289,6 +312,9 @@ pub def decode_frame(buf: Array[UInt8], offset: Int64) -> Result[(WsFrame, Int64
       return Err(IoError.unexpected_eof("WS truncated 16-bit payload length"))
     end
     plen = (buf[pos].to_i64 * 256) + buf[pos + 1].to_i64
+    if plen < 126
+      return Err(IoError.invalid("WS non-canonical 16-bit payload length"))
+    end
     pos += 2
   elsif len7 == 127
     if total - pos < 8
@@ -300,6 +326,9 @@ pub def decode_frame(buf: Array[UInt8], offset: Int64) -> Result[(WsFrame, Int64
     plen = (buf[pos].to_i64 << 56) | (buf[pos + 1].to_i64 << 48) | (buf[pos + 2].to_i64 << 40) |
       (buf[pos + 3].to_i64 << 32) | (buf[pos + 4].to_i64 << 24) | (buf[pos + 5].to_i64 << 16) |
       (buf[pos + 6].to_i64 << 8) | buf[pos + 7].to_i64
+    if plen <= 65535
+      return Err(IoError.invalid("WS non-canonical 64-bit payload length"))
+    end
     pos += 8
   end
 
@@ -374,6 +403,9 @@ pub def read_frame![R: Reader](mut r: R) -> Result[WsFrame, IoError]
   if len7 == 126
     ext = try io.read_exact!(mut r, 2)
     plen = (ext[0].to_i64 * 256) + ext[1].to_i64
+    if plen < 126
+      return Err(IoError.invalid("WS non-canonical 16-bit payload length"))
+    end
   elsif len7 == 127
     ext = try io.read_exact!(mut r, 8)
     if (ext[0] & 0x80_u8) != 0_u8
@@ -382,6 +414,9 @@ pub def read_frame![R: Reader](mut r: R) -> Result[WsFrame, IoError]
     plen = (ext[0].to_i64 << 56) | (ext[1].to_i64 << 48) | (ext[2].to_i64 << 40) |
       (ext[3].to_i64 << 32) | (ext[4].to_i64 << 24) | (ext[5].to_i64 << 16) |
       (ext[6].to_i64 << 8) | ext[7].to_i64
+    if plen <= 65535
+      return Err(IoError.invalid("WS non-canonical 64-bit payload length"))
+    end
   end
 
   if is_control_opcode?(op_i) && plen > 125

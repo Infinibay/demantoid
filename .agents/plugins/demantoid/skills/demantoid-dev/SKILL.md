@@ -3,10 +3,12 @@ name: demantoid-dev
 description: >-
   Develop, verify, debug, and build programs in the Demantoid language (.dm).
   Use when writing Demantoid syntax (Ruby + TypeScript ergonomics, Enumerable[T],
-  lazy iterators, for-in, extend units), using any of the 62 hierarchical std/
-  modules, proving verified total def contracts with the native pure-Rust
-  verifier, wrapping C libraries with extern_spec and std.ffi, building
-  no_alloc/MVS/task_scope code, or running dm CLI commands.
+  lazy iterators, for-in, extend units, Int128/UInt128, Float16/BFloat16, native
+  Vec[T, N] SIMD, dispatch cpu, #[multiversion], saturating do, #[repr(C, align(N))],
+  #[cfg]), using any of the 63 hierarchical std/ modules, proving verified total
+  def contracts with the native pure-Rust verifier, wrapping C libraries with
+  extern_spec and std.ffi, building no_alloc/MVS/task_scope code, or running dm
+  CLI commands.
 ---
 
 # Demantoid Development Guide
@@ -46,8 +48,19 @@ For exhaustive API signatures and copy-paste patterns, load the progressive-disc
   - Map literals & indexing: `m = { "a" => 10, "b" => 20 }`, `m["a"]`, `m["c"] = 30`, `"a" in m`.
   - `for ... in` loops over ranges (`for i in 1..10`, `for i in 0...n`), arrays, strings, `Iterator[T]`, and `Enumerable[T]` (including tuple destructuring `for (k, v) in map`).
   - **Ruby-style range inclusivity** (applies everywhere — `for`, `in`, `forall`, slicing): `a..b` and `a..=b` are **inclusive** (`[a, b]`); `a...b` is **exclusive / half-open** (`[a, b)`). Always use `0...i` (not `0..i`) for half-open loop/quantifier invariants and slices.
-- Numeric literals & suffixes: `10_000`, `0xFF_u8`, `0b1010_u64`, `42_i32`, `3.14`.
-- **No unary bitwise NOT `~`**: use XOR masks (`x ^ 0xFFFFFFFF_u32`, `x ^ 255_u8`, `x ^ 0xFFFFFFFFFFFFFFFF_u64`). Binary `&`, `|`, `^`, `<<`, `>>` work on all integer widths.
+- Numeric literals & suffixes: `10_000`, `0xFF_u8`, `0b1010_u64`, `42_i32`, `100_i128`, `0x1_0000_0000_0000_0000_u128`, `1.5_f16`, `2.0_bf16`, `3.14`.
+- **Parenthesized & bare tuple destructuring**: both `lo, hi = a.widening_mul(b)` and `(lo, hi) = a.widening_mul(b)` work uniformly.
+- **No unary bitwise NOT `~`**: use XOR masks (`x ^ 0xFFFFFFFF_u32`, `x ^ 255_u8`, `x ^ 0xFFFFFFFFFFFFFFFF_u64`). Binary `&`, `|`, `^`, `<<`, `>>` work on all integer widths (8..128 bits).
+
+### x86_64 & ARM64 Complex Types, SIMD, CPU Dispatch & Hardware Intrinsics
+- **128-bit integers & double-width ops**: `Int128` (`_i128`) and `UInt128` (`_u128`) with `MIN`/`MAX`, `#{x}` interpolation, `dm verify` support, plus `(lo, hi) = a.widening_mul(b)`, `(sum, carry) = a.carrying_add(b, cin)`, `(diff, borrow) = a.borrowing_sub(b, bin)`, and `(q, r) = x128.div_rem_u64(d)`.
+- **Half-precision floats**: `Float16` (`_f16`, LLVM `half`) and `BFloat16` (`_bf16`, LLVM `bfloat`) with `.to_f32` / `.to_f64`.
+- **Native SIMD (`Vec[T, N]` & aliases)**: `u8x16`, `u8x32`, `i8x16`, `i32x4`, `i32x8`, `u32x4`, `u64x2`, `u64x4`, `f16x8`, `bf16x8`, `f32x4`, `f32x8`, `f64x2`, `f64x4` with operators (`+ - * / & | ^ == != < <= > >=` + scalar broadcast), `.splat`, `.from_array`/`.to_array`, `.load`/`.load_aligned`/`.store`/`.store_aligned`/`.stream_store`, `.shuffle` (`PSHUFB`/`TBL`), `.bitmask` (`PMOVMSKB`), `.fma`, `.sum`, `.dot`, `.dot_i8x16`, `.min`/`.max`, `.sat_add`/`.sat_sub`, and `v[i]`.
+- **Saturating arithmetic block**: `saturating do ... end` compiles `+`/`-` on integer scalars & SIMD vectors to `@llvm.uadd.sat.*`/`@llvm.sadd.sat.*`/`@llvm.usub.sat.*`/`@llvm.ssub.sat.*`.
+- **Fast set-bit iteration**: `for bit in mask.ones ... end` lowers to a zero-alloc `TZCNT` + `BLSR` loop.
+- **Dynamic CPU dispatch & multiversioning**: `dispatch cpu when x86_64("avx2", "fma") ... when aarch64("neon") ... else ... end`, `#[target_feature("...")]`, and `#[multiversion("x86_64:avx2,fma", "x86_64:sse4.2", "aarch64:neon")]` (runtime `CPUID`/`AT_HWCAP` detection + `noinline` feature-isolated LLVM helpers).
+- **Explicit alignment & conditional compilation**: `#[repr(C, align(N))]`, `#[align(N)]`, `Mem.align_of[T]()` / `Mem.size_of[T]()`, and `#[cfg(target_os = "...")]` / `#[cfg(target_arch = "...")]` / `#[cfg(test)]` / `all(...)` / `any(...)` / `not(...)`.
+- **Hardware intrinsics**: `x.rotl(n)`/`x.rotr(n)`, `x.bit_reverse` (`RBIT`), `x.pext(m)`/`x.pdep(m)` (BMI2), `a.clmul(b)` (`PCLMULQDQ`/`PMULL`), `Atomic.load_u128`/`store_u128`/`cas_u128` + `std.sync.atomic.AtomicU128` (`CMPXCHG16B`/`CASP`), `Cpu.has_feature?`/`feature_mask`/`spin_hint`/`cycles`, `Mem.prefetch_read`/`prefetch_write`/`stream_store_u64`/`stream_store_u128`/`stream_copy!`, and `CryptoHw.*` (CRC32C, CLMUL, AES-NI/ARMv8-AES, SHA-NI/ARMv8-SHA2).
 
 ### TypeScript-Style Ergonomics
 - **Default parameter values** (with positional or named overrides):
@@ -122,20 +135,20 @@ For exhaustive API signatures and copy-paste patterns, load the progressive-disc
 
 ---
 
-## 2. Hierarchical Standard Library Index (`std/` — 62 Modules, 44 Verified Modules, 319+ Native Theorems)
+## 2. Hierarchical Standard Library Index (`std/` — 63 Modules, 45 Verified Modules, 319+ Native Theorems)
 
 Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as alias`). Prefer module-qualified calls (`json.parse(...)`, `array.chunks(...)`, `iter.range_iter(...)`). See [references/stdlib.md](./references/stdlib.md) for details.
 
 | Domain | Modules | Highlights |
 | :--- | :--- | :--- |
 | **Root (3)** | `std.prelude`, `std.error`, `std.test` | Core traits (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) + primitive impls; `IoError`, `ParseError`, `CryptoError`, `TlsError`, `DbError`; `std.test` assertions + `BenchTimer`. |
-| **`std.core.*` (6 · `no_alloc`)** | `bits`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc`; `BitSet64`/`256`, `ByteReader`, CRC32/Adler32/Fletcher16, `RingBuf`, `PoolStats`, `extend Int64`/`UInt64` (`.kb`/`.mb`/`.gb`), `MmioReg32/64`, real LLVM SIMD vectors (`Vec4f64`, `Vec4f32`, `Vec4i32`, `Vec16i8`). |
+| **`std.core.*` (7 · `no_alloc`)** | `bits`, `cpu`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc`; `bits` (`rotl`/`rotr`, `bit_reverse`, BMI2 `pext`/`pdep`, `clmul64`, `widening_mul64`/`carrying_add64`/`borrowing_sub64`/`div_rem_u128_u64`), `cpu` (`Cpu.has_feature?`/`spin_hint`/`cycles`, `backoff_next`), `ByteReader`, hardware CRC32C (`dispatch cpu`), `mem` (`.kb`/`.mb`/`.gb`, `prefetch_*`, `stream_store_*`, `stream_copy!`), `MmioReg32/64`, native SIMD `Vec[T, N]` (`saturating do`, `.bitmask`, `.shuffle`, `.dot_i8x16`). |
 | **`std.col.*` (7 · generic)** | `iter`, `map`, `set`, `deque`, `array`, `algo`, `range` | `Iterator[T]`, `Enumerable[T]` zero-GC default methods, lazy adapters (`TakeIter`, `DropIter`, `StepByIter`, `ZipIter`, `EnumerateIter`), `RangeIter`, `ArrayIter[T]`, `Map[K, V]` (`for (k, v) in map`, `tally`, `group_by`), `Set[T]`, `Deque[T]`, `BinaryHeap[T]`, `LruCache[K, V]`, `array.chunks`/`windows`/`flatten`, `algo.sort![T]`, `IntRange`. |
 | **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | Ruby string helpers, UTF-8/case folding/NFC/NFD/graphemes, Unicode-aware `fmt`, Thompson NFA `regex`, iterative ReDoS-free `glob`. |
 | **`std.io` / `std.io.*` (5)** | `std.io`, `bytes`, `fs`, `path`, `compress` | `Reader`/`Writer`/`Seeker`, `BufReader[R]`/`BufWriter[W]`/`Cursor`, `ByteBuf`, `File` RAII, path traversal guards, DEFLATE (Dynamic Huffman)/Gzip/Zlib/LZ4/TAR. |
 | **`std.os` / `std.os.*` (8)** | `std.os`, `sys`, `process`, `time`, `cli`, `term`, `log`, `ffi` | Env/args/cwd/pid, `OwnedFd`/`Pipe`/`Mmap`, `Command`/`Child`, `Duration` + `extend Int64` (`.ns`/`.us`/`.ms`/`.seconds`/`.minutes`/`.hours`/`.days`), `Instant`, `DateTime` + TZif, `CliSpec`, `TableBuilder`, `Logger`, `std.ffi`. |
-| **`std.sync.*` (6)** | `atomic`, `mutex`, `channel`, `thread`, `par`, `reactor` | `AtomicI64/Bool`, `Mutex`/`RwLock`/`Locked[T]`/`OnceCell[T]`, `Channel[T]`, `PollSet` + `TimerQueue` + `CancelToken`. |
-| **`std.crypto` / `std.crypto.*` (4)** | `std.crypto`, `rand`, `encoding`, `uuid` | SHA-2/3, BLAKE2s, HMAC/HKDF/PBKDF2, ChaCha20-Poly1305, AES-256-GCM, X25519, Ed25519, volatile `zeroize!`, `ct_eq?`, CSPRNG, Hex/Base64/Base32, UUID v4/v5/v7. |
+| **`std.sync.*` (6)** | `atomic`, `mutex`, `channel`, `thread`, `par`, `reactor` | `AtomicI64/Bool`, `AtomicU128` (`CMPXCHG16B`/`CASP`), `Mutex`/`RwLock`/`Locked[T]`/`OnceCell[T]`, `Channel[T]`, `PollSet` + `TimerQueue` + `CancelToken`. |
+| **`std.crypto` / `std.crypto.*` (4)** | `std.crypto`, `rand`, `encoding`, `uuid` | SHA-2/3, BLAKE2s, HMAC/HKDF/PBKDF2, ChaCha20-Poly1305, AES-256-GCM (hardware AES-NI/ARMv8-AES via `dispatch cpu` + constant-time fallback), X25519, Ed25519, volatile `zeroize!`, `ct_eq?`, CSPRNG, Hex/Base64/Base32, UUID v4/v5/v7. |
 | **`std.net` / `std.net.*` (6)** | `std.net`, `dns`, `tls`, `url`, `http`, `ws` | IPv4/IPv6/TCP/UDP/Unix, DNS, OpenSSL TLS 1.2/1.3 `TlsStream`, `UrlParts`, HTTP/HTTPS client & server, WebSocket RFC 6455. |
 | **`std.data.*` (7)** | `value`, `json`, `toml`, `yaml`, `csv`, `envfile`, `sqlite` | Unified `ValueArena` DOM for JSON/TOML/YAML, streaming CSV, `.env`/`.ini`, SQLite3 (`SqlValue`, `PreparedStmt`). |
 | **`std.math` / `std.math.*` (5)** | `std.math`, `decimal`, `bigint`, `stats`, `linalg` | Verified integer kernels + `Float64` math + `Complex`, `no_alloc` `Decimal`, `BigInt`, `WelfordStats`/OLS, SIMD `Matrix`/LU/QR/Cholesky/FFT. |
@@ -148,7 +161,7 @@ Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as 
 
 ### What Proves Cleanly
 - **Placement**: Top-level `verified` / `total` `def`, `impl` / `extend` methods (with implicit `self`, `@field`, and `const` generics), and nested `module` items.
-- **Supported types**: `Int`/`Int64`/`Int32`/`Int16`/`Int8`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`Size`/`USize`, `Bool`, `Unit`, `Option[T]` / `T?`, `Result[T, E]`, unit/payload enums, refined aliases (`type NonZeroI64 = Int64 where self != 0`), inline `where` refinements (`x: Int64 where 0 <= x <= 8 -> res: Int64 where res >= 0`), structs (including generic `const` structs with `invariant`s), `FixedArray`, and `Array`.
+- **Supported types**: `Int`/`Int64`/`Int32`/`Int16`/`Int8`/`Int128`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`UInt128`/`Size`/`USize`, `Bool`, `Unit`, `Option[T]` / `T?`, `Result[T, E]`, unit/payload enums, refined aliases (`type NonZeroI64 = Int64 where self != 0`), inline `where` refinements (`x: Int64 where 0 <= x <= 8 -> res: Int64 where res >= 0`), structs (including generic `const` structs with `invariant`s), `FixedArray`, and `Array`.
 - **Supported body & contract forms**:
   - Arithmetic (`+`, `-`, `*`, `/`, `%`), width-aware exact casts (`.to_u128`, `.to_i128`, `.to_u64_exact`, `.to_i64_exact`), and **bitwise operations (`&`, `|`, `^`, `<<`, `>>`)** including power-of-2 mask/shift identities.
   - Comparisons, chained comparisons (`0 <= x <= 8`), boolean ops (`&&`, `||`, `!`, `==>`), ternary (`a < b ? a : b`).

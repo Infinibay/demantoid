@@ -541,7 +541,8 @@ impl ByteBuf
 
   pub def read_exact!(count: Int64) -> Result[Array[UInt8], IoError]
     return Err(IoError.invalid("ByteBuf.read_exact!: negative count")) if count < 0
-    if @rpos + count > @data.size.to_i64
+    avail = @data.size.to_i64 - @rpos
+    if count > avail
       return Err(IoError.unexpected_eof("ByteBuf.read_exact!: unexpected EOF"))
     end
     out = Array[UInt8].with_capacity(count.to_size)

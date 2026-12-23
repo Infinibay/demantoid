@@ -2,8 +2,17 @@
 //!
 //! Exports the full C-ABI surface (`dm_*`) required by Demantoid's LLVM IR codegen and `std/`,
 //! using zero C source code and zero external crates.io dependencies.
+//!
+//! # Safety
+//!
+//! All `pub unsafe extern "C" fn dm_*` symbols follow the C ABI contract expected by
+//! `demantoid-codegen-llvm` and `std/`: non-null pointers must be valid, properly aligned
+//! for their declared `#[repr(C)]` types, and live for the duration of the call.
+
+#![allow(clippy::missing_safety_doc)]
 
 pub mod array;
+pub mod cpu;
 pub mod crypto;
 pub mod fd_table;
 pub mod ffi;
@@ -28,6 +37,7 @@ mod tests {
     use std::thread;
 
     use crate::array::*;
+    use crate::cpu::*;
     use crate::crypto::*;
     use crate::ffi::*;
     use crate::fs::*;
@@ -52,6 +62,7 @@ mod tests {
     fn test_abi_layouts() {
         let ptr_sz = size_of::<*const u8>();
         assert_eq!(size_of::<DmString>(), ptr_sz * 3);
+        assert_eq!(align_of::<DmString>(), align_of::<usize>());
         #[cfg(target_pointer_width = "64")]
         assert_eq!(size_of::<DmString>(), 24);
         assert_eq!(size_of::<DmStr>(), ptr_sz * 2);
@@ -107,8 +118,98 @@ mod tests {
             dm_string_drop(&mut up_m);
 
             assert_eq!(dm_str_parse_i64(mk_dmstr("  -1_024  ")), -1024);
-            let f = mk_dmstr("  3.14_15 ");
-            assert!((dm_rt_str_parse_f64(&f) - 3.1415).abs() < 1e-9);
+            let f = mk_dmstr("  12.34_56 ");
+            assert!((dm_rt_str_parse_f64(&f) - 12.3456).abs() < 1e-9);
+            // Multi-byte UTF-8 suffix must not panic on non-char boundary
+            let f_utf8 = mk_dmstr("1.5€");
+            assert!((dm_rt_str_parse_f64(&f_utf8) - 1.5).abs() < 1e-9);
+            assert_eq!(dm_rt_str_parse_f64(ptr::null()), 0.0);
+        }
+    }
+
+    #[test]
+    fn test_runtime_safety_regressions() {
+        unsafe {
+            // Self-aliasing dm_array_push across grow
+            let mut arr = dm_array_new(size_of::<i64>());
+            let first_val: i64 = 42;
+            dm_array_push(&mut arr, &first_val as *const i64 as *const c_void);
+            for _ in 0..32 {
+                let p0 = dm_array_get_ptr(&arr, 0);
+                dm_array_push(&mut arr, p0);
+            }
+            assert_eq!(dm_array_len(&arr), 33);
+            assert_eq!(*(dm_array_get_ptr(&arr, 32) as *const i64), 42);
+            dm_array_free(&mut arr);
+
+            // Self-aliasing dm_strbuf_push_str across grow
+            let mut sb = dm_strbuf_with_capacity(8);
+            dm_strbuf_push_str(&mut sb, mk_dmstr("abcd"));
+            for _ in 0..5 {
+                let cur = DmStr {
+                    ptr: sb.ptr,
+                    len: sb.len,
+                };
+                dm_strbuf_push_str(&mut sb, cur);
+            }
+            assert_eq!(sb.len, 128);
+            let mut frozen = dm_strbuf_freeze(&mut sb);
+            assert!(dm_string_as_str(&frozen).as_slice().starts_with(b"abcdabcd"));
+            dm_string_drop(&mut frozen);
+
+            // DmPool 16-byte alignment for 16B / SIMD elements
+            let mut pool16 = dm_pool_new(16);
+            let elem = [0xAAu8; 16];
+            let h = dm_pool_insert(&mut pool16, elem.as_ptr() as *const c_void);
+            let p = dm_pool_get_ptr(&pool16, h) as usize;
+            assert_eq!(p % 16, 0);
+            dm_pool_free(&mut pool16);
+
+            // UDP negative fd must return -EBADF without UB
+            let host = mk_dmstr("127.0.0.1");
+            assert!(dm_net_udp_send_to(-1, b"x".as_ptr() as *const c_void, 1, &host, 12345) < 0);
+            let mut ubuf = [0u8; 8];
+            let mut ip = DmString::empty();
+            let mut port = 0i32;
+            assert!(
+                dm_net_udp_recv_from(-1, ubuf.as_mut_ptr() as *mut c_void, 8, &mut ip, &mut port)
+                    < 0
+            );
+            dm_string_drop(&mut ip);
+
+            // 64-bit PID truncation must be rejected with -EINVAL (never signal 0 or -1)
+            assert!(dm_proc_kill(0x1_0000_0000, 0) < 0);
+            assert!(dm_proc_kill(0x1_FFFF_FFFF, 0) < 0);
+            assert!(dm_sig_send(0x1_0000_0000, 0) < 0);
+
+            // Temp prefix path traversal must be rejected
+            let mut tpath = DmString::empty();
+            let bad_pref = mk_dmstr("../escape_");
+            assert!(dm_fs_mkstemp(&mut tpath, &bad_pref) < 0);
+            assert!(dm_fs_mkdtemp(&mut tpath, &bad_pref) < 0);
+            dm_string_drop(&mut tpath);
+
+            // DmCond notify_all clears stale pending_ones
+            let mu = dm_sync_mutex_new();
+            let cv = dm_sync_cond_new();
+            dm_sync_cond_notify_one(cv);
+            dm_sync_cond_notify_all(cv);
+            dm_sync_mutex_lock(mu);
+            assert!(!dm_sync_cond_wait_timeout_ms(cv, mu, 5));
+            dm_sync_mutex_unlock(mu);
+            dm_sync_cond_free(cv);
+            dm_sync_mutex_free(mu);
+
+            // dm_string_from_static(null, 5) forces len = 0
+            let s_null = dm_string_from_static(ptr::null(), 5);
+            assert_eq!(dm_string_as_str(&s_null).len, 0);
+            assert!(!dm_str_starts_with(
+                mk_dmstr("abc"),
+                DmStr {
+                    ptr: ptr::null(),
+                    len: 1
+                }
+            ));
         }
     }
 
@@ -748,11 +849,58 @@ mod tests {
                 assert_eq!(val, 3);
                 dm_fs_close(efd);
 
-                let mfd = dm_sys_memfd_create(b"dm_test\0".as_ptr() as *const c_char, 1);
+                let mfd = dm_sys_memfd_create(c"dm_test".as_ptr(), 1);
                 assert!(mfd >= 0);
                 assert_eq!(dm_fs_write(mfd, b"memfd".as_ptr() as *const c_void, 5), 5);
                 dm_fs_close(mfd);
             }
+        }
+    }
+
+    #[test]
+    fn test_cpu_features_and_i128_formatting() {
+        unsafe {
+            let mask = dm_cpu_feature_mask();
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert_ne!(mask & CPU_FEAT_X86_SSE2, 0);
+                let sse2 = mk_dmstr("sse2");
+                assert!(dm_cpu_has_feature(&sse2));
+                assert!(dm_cpu_mask_matches(CPU_FEAT_X86_SSE2));
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                assert_ne!(mask & CPU_FEAT_ARM_NEON, 0);
+                let neon = mk_dmstr("neon");
+                assert!(dm_cpu_has_feature(&neon));
+                assert!(dm_cpu_mask_matches(CPU_FEAT_ARM_NEON));
+            }
+            let bogus = mk_dmstr("definitely_not_a_cpu_feature");
+            assert!(!dm_cpu_has_feature(&bogus));
+            let c0 = dm_cpu_cycles();
+            dm_cpu_spin_hint();
+            let c1 = dm_cpu_cycles();
+            assert!(c1 >= c0);
+
+            // Non-temporal streaming copy >= 256B
+            let src: Vec<u8> = (0..512).map(|i| (i * 13 % 251) as u8).collect();
+            let mut dst = vec![0u8; 512];
+            dm_mem_stream_copy(dst.as_mut_ptr(), src.as_ptr(), src.len());
+            assert_eq!(dst, src);
+
+            // 128-bit integer decimal formatting (MIN, MAX, U128::MAX)
+            let mut sb = dm_strbuf_new();
+            dm_strbuf_push_i128(&mut sb, 0, i64::MIN); // i128::MIN
+            dm_rt_strbuf_push_byte(&mut sb, b',');
+            dm_strbuf_push_u128(&mut sb, u64::MAX, u64::MAX); // u128::MAX
+            let mut s = dm_strbuf_freeze(&mut sb);
+            let view = dm_string_as_str(&s);
+            let got = core::str::from_utf8(core::slice::from_raw_parts(view.ptr, view.len)).unwrap();
+            assert_eq!(
+                got,
+                "-170141183460469231731687303715884105728,340282366920938463463374607431768211455"
+            );
+            dm_string_drop(&mut s);
         }
     }
 }

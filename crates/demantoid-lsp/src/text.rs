@@ -160,15 +160,14 @@ pub fn word_at_offset(text: &str, offset: usize) -> Option<CursorWord> {
     }
     let mut probe = floor_char_boundary(text, offset.min(bytes.len()));
     // If cursor is right after an identifier char (end of token), step back 1 char.
-    if probe == bytes.len()
-        || !is_ident_char(text[probe..].chars().next().unwrap_or(' '))
+    if probe > 0
+        && (probe == bytes.len()
+            || !is_ident_char(text[probe..].chars().next().unwrap_or(' ')))
     {
-        if probe > 0 {
-            let prev = prev_char_boundary(text, probe);
-            if let Some(ch) = text[prev..probe].chars().next() {
-                if is_ident_char(ch) {
-                    probe = prev;
-                }
+        let prev = prev_char_boundary(text, probe);
+        if let Some(ch) = text[prev..probe].chars().next() {
+            if is_ident_char(ch) {
+                probe = prev;
             }
         }
     }
@@ -276,19 +275,35 @@ fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Convert `file:///path/to/file.dm` to a `PathBuf` (with percent-decoding).
+/// Convert `file:///path/to/file.dm` (or Windows `file:///C:/...`) to a `PathBuf` (with percent-decoding).
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     let decoded = percent_decode(rest);
+    // Strip leading `/` before a Windows drive letter (e.g. `/C:/foo` -> `C:/foo`)
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        return Some(PathBuf::from(&decoded[1..]));
+    }
     Some(PathBuf::from(decoded))
 }
 
-/// Convert a filesystem `Path` to a `file://` URI.
+/// Convert a filesystem `Path` to a `file://` URI (handling POSIX and Windows paths).
 pub fn path_to_uri(path: &Path) -> String {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let s = abs.to_string_lossy();
+    let raw = abs.to_string_lossy();
+    // Strip Windows extended-length verbatim prefix `\\?\` if produced by canonicalize()
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = trimmed.replace('\\', "/");
     let mut out = String::from("file://");
-    for b in s.bytes() {
+    if !normalized.starts_with('/') {
+        out.push('/');
+    }
+    for b in normalized.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' | b':' => {
                 out.push(b as char);

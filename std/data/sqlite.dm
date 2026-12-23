@@ -9,6 +9,7 @@ module StdDataSqlite
 
 import std.prelude
 import std.error
+import std.os.ffi
 
 # ============================================================
 # 1. Safe SQL Identifier & Comment/Quote-Aware Placeholder Analysis
@@ -216,6 +217,10 @@ pub const SQLITE_OPEN_FULLMUTEX: Int32 = 65536_i32
 
 extern_spec("dm_rt")
   def sq_rt_read_u64(base: RawPtr, offset: UInt64) -> UInt64 as "dm_rt_ffi_read_u64"
+  def sq_rt_atomic_load(p: RawPtr, order: Int32) -> Int64 as "dm_atomic_i64_load"
+  def sq_rt_atomic_store(p: RawPtr, val: Int64, order: Int32) as "dm_atomic_i64_store"
+  def sq_rt_atomic_fetch_add(p: RawPtr, delta: Int64, order: Int32) -> Int64 as "dm_atomic_i64_fetch_add"
+  def sq_rt_atomic_fetch_sub(p: RawPtr, delta: Int64, order: Int32) -> Int64 as "dm_atomic_i64_fetch_sub"
   def sq_rt_write_u64(base: RawPtr, offset: UInt64, val: UInt64) as "dm_rt_ffi_write_u64"
 end
 
@@ -289,14 +294,14 @@ extern_spec("sqlite3", link: "sqlite3")
   def c_column_bytes(stmt: RawPtr, col: UInt32) -> Int32 as "sqlite3_column_bytes"
 end
 
-# Shared refcounted control block [alive: u64, ref_count: u64] preventing UAF when DB closes
-# while PreparedStmt or Transaction handles still exist (paired with sqlite3_close_v2).
+# Shared atomic refcounted control block [alive: AtomicI64, ref_count: AtomicI64] preventing UAF/data races
+# when DB closes while PreparedStmt or Transaction handles still exist (paired with sqlite3_close_v2).
 def ctrl_alloc -> RawPtr
   p = Ffi.alloc(16_u64)
   if !Ffi.null?(p)
-    trusted(reason: "ctrl block allocated for 16 bytes: offset 0 = alive(1), offset 8 = ref_count(1)") do
-      dm_rt.sq_rt_write_u64(p, 0_u64, 1_u64)
-      dm_rt.sq_rt_write_u64(p, 8_u64, 1_u64)
+    trusted(reason: "ctrl block allocated for 16 bytes (8-byte aligned): offset 0 = alive(1), offset 8 = ref_count(1)") do
+      dm_rt.sq_rt_atomic_store(p, 1, 3_i32)
+      dm_rt.sq_rt_atomic_store(ffi.ptr_add(p, 8_u64), 1, 3_i32)
     end
   end
   p
@@ -304,38 +309,31 @@ end
 
 def ctrl_alive?(ctrl: RawPtr) -> Bool
   return false if Ffi.null?(ctrl)
-  v = trusted(reason: "reading alive flag at offset 0 of valid 16-byte ctrl block") do
-    dm_rt.sq_rt_read_u64(ctrl, 0_u64)
+  v = trusted(reason: "atomic Acquire load of alive flag at offset 0 of valid 16-byte ctrl block") do
+    dm_rt.sq_rt_atomic_load(ctrl, 2_i32)
   end
-  v != 0_u64
+  v != 0
 end
 
 def ctrl_mark_closed!(ctrl: RawPtr)
   return if Ffi.null?(ctrl)
-  trusted(reason: "clearing alive flag at offset 0 of valid 16-byte ctrl block") do
-    dm_rt.sq_rt_write_u64(ctrl, 0_u64, 0_u64)
+  trusted(reason: "atomic Release store clearing alive flag at offset 0 of valid 16-byte ctrl block") do
+    dm_rt.sq_rt_atomic_store(ctrl, 0, 3_i32)
   end
 end
 
 def ctrl_retain!(ctrl: RawPtr)
   return if Ffi.null?(ctrl)
-  trusted(reason: "incrementing ref_count at offset 8 of valid 16-byte ctrl block") do
-    rc = dm_rt.sq_rt_read_u64(ctrl, 8_u64)
-    dm_rt.sq_rt_write_u64(ctrl, 8_u64, rc + 1_u64)
+  trusted(reason: "atomic fetch_add incrementing ref_count at offset 8 of valid 16-byte ctrl block") do
+    _ = dm_rt.sq_rt_atomic_fetch_add(ffi.ptr_add(ctrl, 8_u64), 1, 4_i32)
   end
 end
 
 def ctrl_release!(ctrl: RawPtr)
   return if Ffi.null?(ctrl)
-  should_free = trusted(reason: "decrementing ref_count at offset 8 of valid 16-byte ctrl block") do
-    rc = dm_rt.sq_rt_read_u64(ctrl, 8_u64)
-    if rc <= 1_u64
-      dm_rt.sq_rt_write_u64(ctrl, 8_u64, 0_u64)
-      true
-    else
-      dm_rt.sq_rt_write_u64(ctrl, 8_u64, rc - 1_u64)
-      false
-    end
+  should_free = trusted(reason: "atomic AcqRel fetch_sub decrementing ref_count at offset 8 of valid 16-byte ctrl block") do
+    prev = dm_rt.sq_rt_atomic_fetch_sub(ffi.ptr_add(ctrl, 8_u64), 1, 4_i32)
+    prev <= 1
   end
   if should_free
     Ffi.free(ctrl)
@@ -511,6 +509,7 @@ end
 
 def bind_raw_blob(stmt: RawPtr, p_idx: UInt32, data: Bytes) -> Int64
   n = data.size.to_i64
+  return 18 if n < 0 || n > 2147483647
   # SQLite treats NULL ptr in sqlite3_bind_blob as SQL NULL even when n==0;
   # use a non-null sentinel slice address with length 0 to preserve empty BLOB X''.
   sentinel = " "
@@ -623,7 +622,7 @@ impl PreparedStmt
   pub def bind_null!(idx: Int64) -> Result[Unit, DbError]
     return Err(DbError.of(21, "statement is finalized")) if Ffi.null?(@stmt)
     return Err(DbError.of(21, "database is closed")) if !ctrl_alive?(@ctrl)
-    return Err(DbError.of(25, "bind index must be >= 1")) if idx < 1
+    return Err(DbError.of(25, "bind index out of range (must be 1..=2147483647)")) if idx < 1 || idx > 2147483647
     rc = trusted(reason: "@stmt is non-null and idx is 1-based") do
       sqlite3.c_bind_null(@stmt, idx.to_u32).to_i64
     end
@@ -637,7 +636,7 @@ impl PreparedStmt
   pub def bind_int!(idx: Int64, val: Int64) -> Result[Unit, DbError]
     return Err(DbError.of(21, "statement is finalized")) if Ffi.null?(@stmt)
     return Err(DbError.of(21, "database is closed")) if !ctrl_alive?(@ctrl)
-    return Err(DbError.of(25, "bind index must be >= 1")) if idx < 1
+    return Err(DbError.of(25, "bind index out of range (must be 1..=2147483647)")) if idx < 1 || idx > 2147483647
     rc = trusted(reason: "@stmt is non-null and idx is 1-based") do
       sqlite3.c_bind_int64(@stmt, idx.to_u32, val).to_i64
     end
@@ -651,7 +650,7 @@ impl PreparedStmt
   pub def bind_real!(idx: Int64, val: Float64) -> Result[Unit, DbError]
     return Err(DbError.of(21, "statement is finalized")) if Ffi.null?(@stmt)
     return Err(DbError.of(21, "database is closed")) if !ctrl_alive?(@ctrl)
-    return Err(DbError.of(25, "bind index must be >= 1")) if idx < 1
+    return Err(DbError.of(25, "bind index out of range (must be 1..=2147483647)")) if idx < 1 || idx > 2147483647
     rc = trusted(reason: "@stmt is non-null and idx is 1-based") do
       sqlite3.c_bind_double(@stmt, idx.to_u32, val).to_i64
     end
@@ -665,7 +664,7 @@ impl PreparedStmt
   pub def bind_text!(idx: Int64, val: Str) -> Result[Unit, DbError]
     return Err(DbError.of(21, "statement is finalized")) if Ffi.null?(@stmt)
     return Err(DbError.of(21, "database is closed")) if !ctrl_alive?(@ctrl)
-    return Err(DbError.of(25, "bind index must be >= 1")) if idx < 1
+    return Err(DbError.of(25, "bind index out of range (must be 1..=2147483647)")) if idx < 1 || idx > 2147483647
     rc = bind_raw_text(@stmt, idx.to_u32, val)
     if rc != 0
       Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
@@ -677,7 +676,7 @@ impl PreparedStmt
   pub def bind_blob!(idx: Int64, data: Bytes) -> Result[Unit, DbError]
     return Err(DbError.of(21, "statement is finalized")) if Ffi.null?(@stmt)
     return Err(DbError.of(21, "database is closed")) if !ctrl_alive?(@ctrl)
-    return Err(DbError.of(25, "bind index must be >= 1")) if idx < 1
+    return Err(DbError.of(25, "bind index out of range (must be 1..=2147483647)")) if idx < 1 || idx > 2147483647
     rc = bind_raw_blob(@stmt, idx.to_u32, data)
     if rc != 0
       Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
@@ -689,7 +688,7 @@ impl PreparedStmt
   pub def bind_value!(idx: Int64, val: SqlValue) -> Result[Unit, DbError]
     return Err(DbError.of(21, "statement is finalized")) if Ffi.null?(@stmt)
     return Err(DbError.of(21, "database is closed")) if !ctrl_alive?(@ctrl)
-    return Err(DbError.of(25, "bind index must be >= 1")) if idx < 1
+    return Err(DbError.of(25, "bind index out of range (must be 1..=2147483647)")) if idx < 1 || idx > 2147483647
     rc = bind_value_at(@stmt, idx.to_u32, val)
     if rc != 0
       Err(DbError.of(rc, db_errmsg(@db_raw).as_str))

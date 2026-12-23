@@ -57,6 +57,8 @@ extern_spec("dm_rt")
   def fs_rt_mkdtemp(mut out_path: String, prefix: Str) -> Int32 as "dm_fs_mkdtemp"
   def fs_rt_read_bytes(mut out_u8: Array[UInt8], path: Str) -> Int32 as "dm_fs_read_bytes"
   def fs_rt_write_bytes(path: Str, bytes: Bytes) -> Int32 as "dm_fs_write_bytes"
+  def fs_rt_getpid -> Int64 as "dm_os_pid"
+  def fs_rt_mono_ns -> Int64 as "dm_rt_time_monotonic_ns"
 end
 
 def err_from_i64(err: Int64) -> IoError
@@ -662,10 +664,16 @@ pub def write_atomic(p: Str, data: Bytes) -> Result[Unit, IoError]
     return Err(IoError.invalid("write_atomic: invalid target filename"))
   end
   dir = path.dirname(p)
+  pid = trusted(reason: "dm_os_pid reads current process ID for unique atomic temp filename") do
+    dm_rt.fs_rt_getpid()
+  end
+  stamp = trusted(reason: "dm_rt_time_monotonic_ns reads monotonic timestamp for unique atomic temp filename") do
+    dm_rt.fs_rt_mono_ns()
+  end
 
   attempt = 0
   while attempt < 256
-    tmp_name = ".#{base}.dm_atomic_#{attempt}.tmp"
+    tmp_name = ".#{base}.dm_atomic_#{pid}_#{stamp}_#{attempt}.tmp"
     tmp_path = path.join(dir, tmp_name)
     opened = OpenOptions.new.write(true).create_new(true).mode(420_i32).open(tmp_path)
     match opened

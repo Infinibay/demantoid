@@ -1268,6 +1268,8 @@ def blake2s_compress!(mut ctx: Blake2sCtx, is_last: Bool)
     ctx.h[i] = ctx.h[i] ^ v[i] ^ v[i + 8]
     i += 1
   end
+  zeroize_u32_16!(mut m)
+  zeroize_u32_16!(mut v)
 end
 
 def blake2s_inc!(mut ctx: Blake2sCtx, inc: UInt32)
@@ -1311,6 +1313,16 @@ def blake2s_finish!(mut ctx: Blake2sCtx) -> FixedArray[UInt8, 32]
     out[j + 1] = ((w >> 8_u32) & 255_u32).to_u8
     out[j + 2] = ((w >> 16_u32) & 255_u32).to_u8
     out[j + 3] = ((w >> 24_u32) & 255_u32).to_u8
+    i += 1
+  end
+  i = 0
+  while i < 64
+    ctx.blk[i] = 0_u8
+    i += 1
+  end
+  i = 0
+  while i < 8
+    ctx.h[i] = 0_u32
     i += 1
   end
   out
@@ -1668,6 +1680,41 @@ def zeroize_hmac256_pads!(mut pads: Hmac256Buf)
   zeroize_fixed64!(mut pads.opad)
 end
 
+def zeroize_fixed128!(mut buf: FixedArray[UInt8, 128])
+  trusted(reason: "dm_crypto_zeroize scrubs 128-byte fixed secret buffer via volatile writes") do
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 128)
+  end
+end
+
+def zeroize_u64_8!(mut buf: FixedArray[UInt64, 8])
+  trusted(reason: "dm_crypto_zeroize scrubs 64-byte SHA-512 state via volatile writes") do
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 64)
+  end
+end
+
+def zeroize_u64_80!(mut buf: FixedArray[UInt64, 80])
+  trusted(reason: "dm_crypto_zeroize scrubs 640-byte SHA-512 message schedule via volatile writes") do
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 640)
+  end
+end
+
+def zeroize_u32_16!(mut buf: FixedArray[UInt32, 16])
+  trusted(reason: "dm_crypto_zeroize scrubs 64-byte ChaCha20 state via volatile writes") do
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 64)
+  end
+end
+
+def zeroize_sha512_ctx!(mut ctx: Sha512Ctx)
+  zeroize_u64_8!(mut ctx.h)
+  zeroize_u64_80!(mut ctx.w)
+  zeroize_fixed128!(mut ctx.blk)
+end
+
+def zeroize_hmac512_pads!(mut pads: Hmac512Buf)
+  zeroize_fixed128!(mut pads.ipad)
+  zeroize_fixed128!(mut pads.opad)
+end
+
 def zeroize_i64_64!(mut buf: FixedArray[Int64, 64])
   trusted(reason: "dm_crypto_zeroize scrubs 512-byte Ed25519 scalar product buffer via volatile writes") do
     dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 512)
@@ -1711,6 +1758,7 @@ pub def hmac_sha512(key: Bytes, msg: Bytes) -> FixedArray[UInt8, 64]
       pads.opad[i] = 0x5c_u8
       i += 1
     end
+    zeroize_fixed64!(mut kd)
   else
     i = 0
     while i < klen
@@ -1751,7 +1799,12 @@ pub def hmac_sha512(key: Bytes, msg: Bytes) -> FixedArray[UInt8, 64]
     i += 1
   end
   octx.blk_len = 64
-  sha512_finish!(mut octx)
+  out = sha512_finish!(mut octx)
+  zeroize_hmac512_pads!(mut pads)
+  zeroize_sha512_ctx!(mut ictx)
+  zeroize_sha512_ctx!(mut octx)
+  zeroize_fixed64!(mut inner)
+  out
 end
 
 pub def hmac_sha512_hex(key: Bytes, msg: Bytes) -> String
@@ -1850,8 +1903,8 @@ pub def try_pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_le
   if iterations <= 0
     return Err(CryptoError.invalid_input("pbkdf2_sha256: iterations must be >= 1"))
   end
-  if dk_len <= 0
-    return Err(CryptoError.invalid_input("pbkdf2_sha256: dk_len must be >= 1"))
+  if dk_len <= 0 || dk_len > 137438953440
+    return Err(CryptoError.invalid_input("pbkdf2_sha256: dk_len must be in 1..=(2^32 - 1) * 32"))
   end
   out = Array[UInt8].with_capacity(dk_len.to_u64)
 
@@ -1979,6 +2032,8 @@ pub def chacha20_block(key: FixedArray[UInt8, 32], counter: UInt32, nonce: Fixed
     out[j + 3] = ((w >> 24_u32) & 255_u32).to_u8
     i += 1
   end
+  zeroize_u32_16!(mut init)
+  zeroize_u32_16!(mut work)
   out
 end
 
@@ -2334,7 +2389,47 @@ def aes_add_round_key!(mut s: FixedArray[UInt8, 16], rk: FixedArray[UInt32, 60],
   end
 end
 
+def aes_rk_vec(rk: FixedArray[UInt32, 60], round: Int64) -> u8x16
+  bytes: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  c = 0
+  while c < 4
+    w = rk[round * 4 + c]
+    off = c * 4
+    bytes[off]     = ((w >> 24_u32) & 255_u32).to_u8
+    bytes[off + 1] = ((w >> 16_u32) & 255_u32).to_u8
+    bytes[off + 2] = ((w >> 8_u32) & 255_u32).to_u8
+    bytes[off + 3] = (w & 255_u32).to_u8
+    c += 1
+  end
+  u8x16.from_array(bytes)
+end
+
 def aes256_encrypt_block(rk: FixedArray[UInt32, 60], inp: FixedArray[UInt8, 16]) -> FixedArray[UInt8, 16]
+  dispatch cpu
+    when x86_64("aes")
+      st = u8x16.from_array(inp) ^ aes_rk_vec(rk, 0)
+      r = 1
+      while r <= 13
+        st = CryptoHw.aes_enc_round(st, aes_rk_vec(rk, r))
+        r += 1
+      end
+      st = CryptoHw.aes_enc_last(st, aes_rk_vec(rk, 14))
+      st.to_array
+    when aarch64("aes")
+      st = u8x16.from_array(inp) ^ aes_rk_vec(rk, 0)
+      r = 1
+      while r <= 13
+        st = CryptoHw.aes_enc_round(st, aes_rk_vec(rk, r))
+        r += 1
+      end
+      st = CryptoHw.aes_enc_last(st, aes_rk_vec(rk, 14))
+      st.to_array
+    else
+      aes256_encrypt_block_sw(rk, inp)
+  end
+end
+
+def aes256_encrypt_block_sw(rk: FixedArray[UInt32, 60], inp: FixedArray[UInt8, 16]) -> FixedArray[UInt8, 16]
   s = inp
   aes_add_round_key!(mut s, rk, 0)
 
@@ -2525,6 +2620,9 @@ pub def aes256_gcm_encrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 
 end
 
 pub def aes256_gcm_decrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Bytes, ciphertext: Bytes, tag: FixedArray[UInt8, 16]) -> Result[Array[UInt8], CryptoError]
+  if ciphertext.size.to_int > 68719476704
+    return Err(CryptoError.invalid_input("aes256-gcm: ciphertext exceeds NIST SP 800-38D 64 GiB counter limit"))
+  end
   rk = aes256_key_schedule(key)
   j0 = gcm_make_j0(nonce)
   expected = gcm_compute_tag(rk, j0, aad, ciphertext)
@@ -3170,6 +3268,7 @@ pub def ed25519_sign(seed: FixedArray[UInt8, 32], msg: Bytes) -> FixedArray[UInt
   end
 
   zeroize_i64_64!(mut x)
+  zeroize_sha512_ctx!(mut rh.ctx)
   zeroize_fixed64!(mut h)
   zeroize_fixed32!(mut a)
   zeroize_fixed64!(mut r_digest)

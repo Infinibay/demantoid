@@ -20,6 +20,7 @@ pub const DM_TAG_REGION: u8 = 0x82;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DmString {
+    pub _align: [usize; 0],
     pub raw: [u8; DM_STR_SIZE],
 }
 
@@ -28,7 +29,7 @@ impl DmString {
     pub const fn empty() -> Self {
         let mut raw = [0u8; DM_STR_SIZE];
         raw[DM_SSO_MAX] = DM_SSO_MAX as u8;
-        Self { raw }
+        Self { _align: [], raw }
     }
 }
 
@@ -43,7 +44,7 @@ impl DmStr {
     #[inline]
     pub const fn empty() -> Self {
         Self {
-            ptr: b"\0".as_ptr(),
+            ptr: c"".as_ptr() as *const u8,
             len: 0,
         }
     }
@@ -164,7 +165,7 @@ fn dm_find_sub(hay: &[u8], needle: &[u8]) -> i64 {
     while i < limit {
         if let Some(rel) = hay[i..limit].iter().position(|&b| b == first) {
             let pos = i + rel;
-            if &hay[pos + 1..pos + needle.len()] == &needle[1..] {
+            if hay[pos + 1..pos + needle.len()] == needle[1..] {
                 return pos as i64;
             }
             i = pos + 1;
@@ -193,7 +194,7 @@ fn dm_rfind_sub(hay: &[u8], needle: &[u8]) -> i64 {
     let mut search_end = hay.len() - needle.len() + 1;
     while search_end > 0 {
         if let Some(pos) = hay[..search_end].iter().rposition(|&b| b == first) {
-            if &hay[pos + 1..pos + needle.len()] == &needle[1..] {
+            if hay[pos + 1..pos + needle.len()] == needle[1..] {
                 return pos as i64;
             }
             search_end = pos;
@@ -209,18 +210,19 @@ fn dm_rfind_sub(hay: &[u8], needle: &[u8]) -> i64 {
 #[no_mangle]
 pub extern "C" fn dm_string_from_static(ptr_val: *const c_char, len: usize) -> DmString {
     let mut s = DmString::empty();
-    let p = if ptr_val.is_null() {
-        b"\0".as_ptr()
+    let (p, real_len) = if ptr_val.is_null() {
+        (c"".as_ptr() as *const u8, 0)
     } else {
-        ptr_val as *const u8
+        (ptr_val as *const u8, len)
     };
-    dm_str_write_ptr_len(&mut s, p, len, DM_TAG_STATIC);
+    dm_str_write_ptr_len(&mut s, p, real_len, DM_TAG_STATIC);
     s
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_string_from_bytes(ptr_val: *const c_char, len: usize) -> DmString {
     let mut s = DmString {
+        _align: [],
         raw: [0u8; DM_STR_SIZE],
     };
     if len <= DM_SSO_MAX {
@@ -285,7 +287,10 @@ pub unsafe extern "C" fn dm_string_clone(s: *const DmString) -> DmString {
     if sr.raw[DM_SSO_MAX] == DM_TAG_HEAP {
         let (ptr_val, _len) = dm_str_read_ptr_len(sr);
         let hdr = (ptr_val as *mut DmHeapStrHeader).sub(1);
-        (*hdr).rc.fetch_add(1, Ordering::Relaxed);
+        let old = (*hdr).rc.fetch_add(1, Ordering::Relaxed);
+        if old > (isize::MAX as usize) {
+            std::process::abort();
+        }
     }
     *sr
 }
@@ -348,7 +353,7 @@ pub unsafe extern "C" fn dm_str_trim(s: DmStr) -> DmStr {
     }
     DmStr {
         ptr: if s.ptr.is_null() {
-            b"\0".as_ptr()
+            c"".as_ptr() as *const u8
         } else {
             s.ptr.add(start)
         },
@@ -364,6 +369,9 @@ pub unsafe extern "C" fn dm_str_starts_with(s: DmStr, prefix: DmStr) -> bool {
     if prefix.len == 0 {
         return true;
     }
+    if prefix.ptr.is_null() || s.ptr.is_null() {
+        return false;
+    }
     s.as_slice().starts_with(prefix.as_slice())
 }
 
@@ -374,6 +382,9 @@ pub unsafe extern "C" fn dm_str_ends_with(s: DmStr, suffix: DmStr) -> bool {
     }
     if suffix.len == 0 {
         return true;
+    }
+    if suffix.ptr.is_null() || s.ptr.is_null() {
+        return false;
     }
     s.as_slice().ends_with(suffix.as_slice())
 }
@@ -415,7 +426,7 @@ pub unsafe extern "C" fn dm_str_slice(s: DmStr, mut start: usize, mut end: usize
     }
     DmStr {
         ptr: if s.ptr.is_null() {
-            b"\0".as_ptr()
+            c"".as_ptr() as *const u8
         } else {
             s.ptr.add(start)
         },
@@ -449,7 +460,7 @@ pub unsafe extern "C" fn dm_str_take_chars(s: DmStr, max_chars: usize) -> DmStr 
     }
     DmStr {
         ptr: if s.ptr.is_null() {
-            b"\0".as_ptr()
+            c"".as_ptr() as *const u8
         } else {
             s.ptr
         },
@@ -459,6 +470,9 @@ pub unsafe extern "C" fn dm_str_take_chars(s: DmStr, max_chars: usize) -> DmStr 
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_str_byte_at(s: DmStr, idx: usize) -> u8 {
+    if s.ptr.is_null() {
+        dm_str_oob_abort(idx, 0);
+    }
     if idx >= s.len {
         dm_str_oob_abort(idx, s.len);
     }
@@ -472,13 +486,23 @@ pub unsafe extern "C" fn dm_str_to_string(s: DmStr) -> DmString {
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_str_upcase(s: DmStr) -> DmString {
-    let out = dm_string_from_bytes(s.ptr as *const c_char, s.len);
-    let v = dm_string_as_str(&out);
-    let mut_ptr = v.ptr as *mut u8;
-    for i in 0..v.len {
-        let c = *mut_ptr.add(i);
-        if c.is_ascii_lowercase() {
-            *mut_ptr.add(i) = c - 32;
+    let mut out = dm_string_from_bytes(s.ptr as *const c_char, s.len);
+    let tag = out.raw[DM_SSO_MAX];
+    if (tag as usize) <= DM_SSO_MAX {
+        let len = DM_SSO_MAX - (tag as usize);
+        for b in &mut out.raw[..len] {
+            if b.is_ascii_lowercase() {
+                *b -= 32;
+            }
+        }
+    } else if tag == DM_TAG_HEAP {
+        let (ptr_val, len) = dm_str_read_ptr_len(&out);
+        let mut_ptr = ptr_val as *mut u8;
+        for i in 0..len {
+            let c = *mut_ptr.add(i);
+            if c.is_ascii_lowercase() {
+                *mut_ptr.add(i) = c - 32;
+            }
         }
     }
     out
@@ -486,13 +510,23 @@ pub unsafe extern "C" fn dm_str_upcase(s: DmStr) -> DmString {
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_str_downcase(s: DmStr) -> DmString {
-    let out = dm_string_from_bytes(s.ptr as *const c_char, s.len);
-    let v = dm_string_as_str(&out);
-    let mut_ptr = v.ptr as *mut u8;
-    for i in 0..v.len {
-        let c = *mut_ptr.add(i);
-        if c.is_ascii_uppercase() {
-            *mut_ptr.add(i) = c + 32;
+    let mut out = dm_string_from_bytes(s.ptr as *const c_char, s.len);
+    let tag = out.raw[DM_SSO_MAX];
+    if (tag as usize) <= DM_SSO_MAX {
+        let len = DM_SSO_MAX - (tag as usize);
+        for b in &mut out.raw[..len] {
+            if b.is_ascii_uppercase() {
+                *b += 32;
+            }
+        }
+    } else if tag == DM_TAG_HEAP {
+        let (ptr_val, len) = dm_str_read_ptr_len(&out);
+        let mut_ptr = ptr_val as *mut u8;
+        for i in 0..len {
+            let c = *mut_ptr.add(i);
+            if c.is_ascii_uppercase() {
+                *mut_ptr.add(i) = c + 32;
+            }
         }
     }
     out
@@ -537,6 +571,7 @@ pub unsafe extern "C" fn dm_str_concat(a: DmStr, b: DmStr) -> DmString {
     let total = dm_checked_add_size(a.len, b.len, "dm_str_concat");
     if total <= DM_SSO_MAX {
         let mut s = DmString {
+            _align: [],
             raw: [0u8; DM_STR_SIZE],
         };
         if a.len > 0 && !a.ptr.is_null() {
@@ -566,11 +601,19 @@ pub unsafe extern "C" fn dm_str_concat(a: DmStr, b: DmStr) -> DmString {
         },
     );
     let dst = hdr.add(1) as *mut u8;
-    if a.len > 0 && !a.ptr.is_null() {
-        ptr::copy_nonoverlapping(a.ptr, dst, a.len);
+    if a.len > 0 {
+        if !a.ptr.is_null() {
+            ptr::copy_nonoverlapping(a.ptr, dst, a.len);
+        } else {
+            ptr::write_bytes(dst, 0, a.len);
+        }
     }
-    if b.len > 0 && !b.ptr.is_null() {
-        ptr::copy_nonoverlapping(b.ptr, dst.add(a.len), b.len);
+    if b.len > 0 {
+        if !b.ptr.is_null() {
+            ptr::copy_nonoverlapping(b.ptr, dst.add(a.len), b.len);
+        } else {
+            ptr::write_bytes(dst.add(a.len), 0, b.len);
+        }
     }
     *dst.add(total) = 0;
     let mut s = DmString::empty();
@@ -658,12 +701,32 @@ unsafe fn dm_strbuf_reserve(b: *mut DmStringBuf, extra: usize) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_strbuf_push_str(b: *mut DmStringBuf, s: DmStr) {
-    if s.len == 0 || s.ptr.is_null() {
+    if b.is_null() || s.len == 0 || s.ptr.is_null() {
         return;
     }
+    // Guard against self-aliasing (e.g. `buf.push_str(buf.as_str())`) across realloc.
+    let self_offset = {
+        let buf = &*b;
+        if !buf.ptr.is_null() && buf.cap > 0 {
+            let start = buf.ptr as usize;
+            let end = start.saturating_add(buf.cap);
+            let sp = s.ptr as usize;
+            if sp >= start && sp < end {
+                Some(sp - start)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
     dm_strbuf_reserve(b, s.len);
     let buf = &mut *b;
-    ptr::copy_nonoverlapping(s.ptr, buf.ptr.add(buf.len), s.len);
+    let src = match self_offset {
+        Some(off) => buf.ptr.add(off) as *const u8,
+        None => s.ptr,
+    };
+    ptr::copy(src, buf.ptr.add(buf.len), s.len);
     buf.len += s.len;
     *buf.ptr.add(buf.len) = 0;
 }
@@ -736,6 +799,53 @@ pub unsafe extern "C" fn dm_strbuf_push_u64(b: *mut DmStringBuf, val: u64) {
     *buf.ptr.add(buf.len) = 0;
 }
 
+fn dm_fmt_u128_into(buf: &mut [u8; 48], mut v: u128) -> usize {
+    let mut pos = buf.len();
+    if v == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+        return pos;
+    }
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    pos
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_strbuf_push_u128(b: *mut DmStringBuf, lo: u64, hi: u64) {
+    let val = (lo as u128) | ((hi as u128) << 64);
+    let mut tmp = [0u8; 48];
+    let start = dm_fmt_u128_into(&mut tmp, val);
+    let slice = &tmp[start..];
+    dm_strbuf_reserve(b, slice.len());
+    let buf = &mut *b;
+    ptr::copy_nonoverlapping(slice.as_ptr(), buf.ptr.add(buf.len), slice.len());
+    buf.len += slice.len();
+    *buf.ptr.add(buf.len) = 0;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_strbuf_push_i128(b: *mut DmStringBuf, lo: u64, hi: i64) {
+    let val = ((lo as u128) | ((hi as u64 as u128) << 64)) as i128;
+    let mut tmp = [0u8; 48];
+    let neg = val < 0;
+    let u = val.unsigned_abs();
+    let mut start = dm_fmt_u128_into(&mut tmp, u);
+    if neg {
+        start -= 1;
+        tmp[start] = b'-';
+    }
+    let slice = &tmp[start..];
+    dm_strbuf_reserve(b, slice.len());
+    let buf = &mut *b;
+    ptr::copy_nonoverlapping(slice.as_ptr(), buf.ptr.add(buf.len), slice.len());
+    buf.len += slice.len();
+    *buf.ptr.add(buf.len) = 0;
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dm_strbuf_push_f64(b: *mut DmStringBuf, val: f64) {
     let s = format_f64_g6(val);
@@ -793,7 +903,7 @@ pub unsafe extern "C" fn dm_strbuf_as_str(b: *const DmStringBuf) -> DmStr {
     let buf = &*b;
     DmStr {
         ptr: if buf.ptr.is_null() {
-            b"\0".as_ptr()
+            c"".as_ptr() as *const u8
         } else {
             buf.ptr
         },
@@ -807,12 +917,13 @@ pub unsafe extern "C" fn dm_strbuf_freeze(b: *mut DmStringBuf) -> DmString {
     if buf.ptr.is_null() {
         buf.len = 0;
         buf.cap = 0;
-        return dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        return dm_string_from_static(c"".as_ptr(), 0);
     }
     let len = buf.len;
     let hdr = (buf.ptr as *mut DmHeapStrHeader).sub(1);
     let out = if len <= DM_SSO_MAX {
         let mut s = DmString {
+            _align: [],
             raw: [0u8; DM_STR_SIZE],
         };
         if len > 0 {
@@ -985,9 +1096,17 @@ pub unsafe extern "C" fn dm_rt_str_strip_prefix(
     s: *const DmStr,
     prefix: *const DmStr,
 ) {
-    if dm_rt_str_starts_with(s, prefix) {
-        (*out).ptr = (*s).ptr.add((*prefix).len);
-        (*out).len = (*s).len - (*prefix).len;
+    if out.is_null() || s.is_null() {
+        return;
+    }
+    if !prefix.is_null() && dm_rt_str_starts_with(s, prefix) {
+        let plen = (*prefix).len;
+        (*out).ptr = if plen == 0 || (*s).ptr.is_null() {
+            (*s).ptr
+        } else {
+            (*s).ptr.add(plen)
+        };
+        (*out).len = (*s).len - plen;
     } else {
         *out = *s;
     }
@@ -1061,7 +1180,7 @@ pub unsafe extern "C" fn dm_rt_str_eq_ci(a: *const DmStr, b: *const DmStr) -> bo
     }
     sa.iter()
         .zip(sb.iter())
-        .all(|(&ca, &cb)| ca.to_ascii_lowercase() == cb.to_ascii_lowercase())
+        .all(|(&ca, &cb)| ca.eq_ignore_ascii_case(&cb))
 }
 
 #[no_mangle]

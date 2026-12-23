@@ -21,7 +21,6 @@
     "mvs",
     "llvm",
     "formal-verification",
-    "formal-verification",
     "systems"
   ],
   "activationEvents": [

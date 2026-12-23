@@ -51,8 +51,7 @@ pub unsafe extern "C" fn dm_array_with_capacity(elem_size: usize, cap: usize) ->
 
 #[inline(never)]
 #[cold]
-unsafe fn dm_array_grow(a: *mut DmArray) {
-    let arr = &mut *a;
+unsafe fn dm_array_grow(arr: &mut DmArray) {
     let min_cap = dm_checked_add_size(arr.cap, 1, "dm_array_grow");
     let new_cap = dm_grow_cap(arr.cap, min_cap, 8, "dm_array_grow");
     let bytes = dm_checked_mul_size(new_cap, arr.elem_size, "dm_array_grow");
@@ -66,14 +65,35 @@ unsafe fn dm_array_grow(a: *mut DmArray) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_array_push(a: *mut DmArray, elem: *const c_void) {
+    if a.is_null() || elem.is_null() {
+        return;
+    }
     let arr = &mut *a;
     let len = arr.len;
+    let es = if arr.elem_size != 0 { arr.elem_size } else { 1 };
+    arr.elem_size = es;
+    let mut src = elem as *const u8;
     if len == arr.cap {
-        dm_array_grow(a);
+        // Guard against self-aliasing (pushing an element that lives inside `arr.data`).
+        let self_offset = if !arr.data.is_null() && arr.cap > 0 {
+            let start = arr.data as usize;
+            let end = start.saturating_add(arr.cap.saturating_mul(es));
+            let s = src as usize;
+            if s >= start && s < end {
+                Some(s - start)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        dm_array_grow(arr);
+        if let Some(off) = self_offset {
+            src = arr.data.add(off);
+        }
     }
-    let es = arr.elem_size;
     let dst = arr.data.add(len * es);
-    ptr::copy_nonoverlapping(elem as *const u8, dst, es);
+    ptr::copy_nonoverlapping(src, dst, es);
     arr.len = len + 1;
 }
 

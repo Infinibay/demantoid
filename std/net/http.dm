@@ -585,9 +585,9 @@ impl HttpHeaders
     end
   end
 
-  # Replaces all occurrences of `name` with `val` (ignores unsafe CRLF input).
+  # Replaces all occurrences of `name` with `val` (ignores invalid header names or unsafe CRLF input).
   pub def set!(name: Str, val: Str)
-    return if !header_safe?(name) || !header_safe?(val)
+    return if !header_name_safe?(name) || !header_safe?(val)
     lc = ascii_lower(name)
     if !@index.has?(lc)
       idx = @names.size.to_int
@@ -632,7 +632,7 @@ impl HttpHeaders
 
   # Appends a header value without overwriting existing entries (supports multi-headers like `Set-Cookie`).
   pub def append!(name: Str, val: Str)
-    return if !header_safe?(name) || !header_safe?(val)
+    return if !header_name_safe?(name) || !header_safe?(val)
     idx = @names.size.to_int
     @names.push!(name.to_string)
     @vals.push!(val.to_string)
@@ -1507,15 +1507,15 @@ impl HttpRequest
   pub def format_bytes -> Array[UInt8]
     blen = @body_bytes.size.to_int
     out = Array[UInt8].with_capacity((blen + 192).to_size)
-    push_str_bytes!(mut out, @method.as_str)
+    push_sanitized_target_bytes!(mut out, @method.as_str)
     out.push!(32_u8)
-    push_str_bytes!(mut out, @path.as_str)
+    push_sanitized_target_bytes!(mut out, @path.as_str)
     if !@raw_query.empty?
       out.push!(63_u8)
-      push_str_bytes!(mut out, @raw_query.as_str)
+      push_sanitized_target_bytes!(mut out, @raw_query.as_str)
     end
     out.push!(32_u8)
-    push_str_bytes!(mut out, @version.as_str)
+    push_sanitized_target_bytes!(mut out, @version.as_str)
     push_str_bytes!(mut out, "\r\n")
     hdr_s = @headers.format
     push_str_bytes!(mut out, hdr_s.as_str)
@@ -1958,6 +1958,63 @@ def parse_header_block(block: Str) -> Result[HttpHeaders, ParseError]
   parse_header_block_limit(block, 128)
 end
 
+# RFC 9112 §3.2 request-target safety guard: rejects whitespace, CRLF, NUL, and control chars (CWE-113 / CWE-444).
+pub def request_target_safe?(s: Str) -> Bool
+  n = s.size.to_int
+  return false if n == 0
+  i = 0
+  while i < n
+    b = s.byte_at(i)
+    return false if b <= 32_u8 || b >= 127_u8
+    i += 1
+  end
+  true
+end
+
+def push_sanitized_target_bytes!(mut out: Array[UInt8], s: Str)
+  n = s.size.to_int
+  i = 0
+  while i < n
+    b = s.byte_at(i)
+    if b > 32_u8 && b < 127_u8
+      out.push!(b)
+    end
+    i += 1
+  end
+end
+
+# RFC 9112 §6.3 strict Transfer-Encoding validator across ALL Transfer-Encoding header lines:
+# accepts ONLY a single final `chunked` coding (rejects obfuscated/stacked/duplicate chunked codings).
+def te_is_valid_chunked?(hdrs: HttpHeaders) -> Bool
+  tes = hdrs.get_all("Transfer-Encoding")
+  n = tes.size.to_int
+  return false if n == 0
+  chunked_count = 0
+  total_codings = 0
+  i = 0
+  while i < n
+    raw = tes[i].as_str
+    rlen = raw.size.to_int
+    pos = 0
+    while pos < rlen
+      c_idx = raw.slice(pos, rlen).index_of(',')
+      seg_end = if c_idx < 0 then rlen else pos + c_idx end
+      tok = ascii_lower(raw.slice(pos, seg_end).trim)
+      if !tok.empty?
+        total_codings += 1
+        if tok == "chunked"
+          chunked_count += 1
+        else
+          return false
+        end
+      end
+      pos = seg_end + 1
+    end
+    i += 1
+  end
+  total_codings == 1 && chunked_count == 1
+end
+
 def decode_framed_body_bytes(hdrs: HttpHeaders, raw: Array[UInt8], body_off: Int64) -> Result[Array[UInt8], ParseError]
   has_cl = hdrs.has?("Content-Length")
   has_te = hdrs.has?("Transfer-Encoding")
@@ -1966,11 +2023,10 @@ def decode_framed_body_bytes(hdrs: HttpHeaders, raw: Array[UInt8], body_off: Int
     return Err(ParseError.at(body_off, "HTTP smuggling guard: both Content-Length and Transfer-Encoding present"))
   end
   if has_te
-    te = ascii_lower(hdrs.get("Transfer-Encoding").as_str)
-    if te.as_str.contains?("chunked")
+    if te_is_valid_chunked?(hdrs)
       return chunked_decode_bytes(raw, body_off)
     end
-    return Err(ParseError.at(body_off, "HTTP unsupported Transfer-Encoding: #{hdrs.get("Transfer-Encoding")}"))
+    return Err(ParseError.at(body_off, "HTTP unsupported or invalid Transfer-Encoding: #{hdrs.get("Transfer-Encoding")}"))
   end
   avail = raw.size.to_int - body_off
   if has_cl
@@ -2390,11 +2446,10 @@ def inspect_body_framing(hdrs: HttpHeaders, max_body_bytes: Int64) -> Result[(Bo
     return Err(HttpReadErr.new(status: 400, detail: "HTTP smuggling guard: both Content-Length and Transfer-Encoding present"))
   end
   if has_te
-    te = ascii_lower(hdrs.get("Transfer-Encoding").as_str)
-    if te.as_str.contains?("chunked")
+    if te_is_valid_chunked?(hdrs)
       return Ok((true, 0))
     end
-    return Err(HttpReadErr.new(status: 400, detail: "HTTP unsupported Transfer-Encoding"))
+    return Err(HttpReadErr.new(status: 400, detail: "HTTP unsupported or invalid Transfer-Encoding"))
   end
   if has_cl
     cls = hdrs.get_all("Content-Length")
@@ -2689,16 +2744,31 @@ pub def read_response_from![R: Reader](
     if !no_body
       has_cl = hdrs.has?("Content-Length")
       has_te = hdrs.has?("Transfer-Encoding")
-      if has_te && ascii_lower(hdrs.get("Transfer-Encoding").as_str).as_str.contains?("chunked")
+      if has_cl && has_te
+        return Err(IoError.invalid("HTTP response smuggling guard: both Content-Length and Transfer-Encoding present"))
+      end
+      if has_te
+        if !te_is_valid_chunked?(hdrs)
+          return Err(IoError.invalid("HTTP response unsupported or invalid Transfer-Encoding"))
+        end
         ch_res = read_chunked_body_incremental!(mut stream, mut buf, mut pos, max_b, max_h)
         if ch_res.err?
           return Err(IoError.invalid(ch_res.unwrap_err.detail.as_str))
         end
         framed = ch_res.unwrap
       elsif has_cl
-        cl_val = parse_nonneg_dec(hdrs.get("Content-Length").as_str)
+        cls = hdrs.get_all("Content-Length")
+        cl_val = parse_nonneg_dec(cls[0].as_str)
         if cl_val < 0 || cl_val > max_b
           return Err(IoError.invalid("HTTP response invalid Content-Length"))
+        end
+        ci = 1
+        while ci < cls.size.to_int
+          other_cl = parse_nonneg_dec(cls[ci].as_str)
+          if other_cl != cl_val
+            return Err(IoError.invalid("HTTP response smuggling guard: conflicting duplicate Content-Length headers"))
+          end
+          ci += 1
         end
         while buf.size.to_int - pos < cl_val
           rem = cl_val - (buf.size.to_int - pos)
@@ -2817,6 +2887,9 @@ impl HttpConnection
     return Err(IoError.invalid("HttpConnection is closed")) if @closed
     if !header_name_safe?(method)
       return Err(IoError.invalid("HTTP invalid method"))
+    end
+    if !target.empty? && !request_target_safe?(target)
+      return Err(IoError.invalid("HTTP invalid request target (whitespace/CRLF/control byte rejected)"))
     end
     req_hdrs = headers.clone
     default_p = if @is_tls then 443 else 80 end
@@ -2944,6 +3017,9 @@ def request_once(
   if !header_name_safe?(method)
     return Err(IoError.invalid("HTTP invalid method"))
   end
+  if !request_target_safe?(target_url)
+    return Err(IoError.invalid("HTTP invalid URL (whitespace/CRLF/control byte rejected)"))
+  end
   parts = url.parse(target_url)
   is_https = parts.scheme.casecmp?("https")
   if !parts.scheme.empty? && !parts.scheme.casecmp?("http") && !is_https
@@ -2998,7 +3074,7 @@ def request_once(
   if is_https
     use_cfg = if custom = tls_cfg_opt
       c = custom.clone
-      if c.sni.empty?
+      if c.sni.empty? || !c.sni.as_str.casecmp?(connect_host)
         c.sni = connect_host.to_string
       end
       if timeout_ms > 0 && c.timeout_ms <= 0

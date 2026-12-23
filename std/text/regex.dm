@@ -84,6 +84,7 @@ struct RegexCompiler
   pat: String
   plen: Int64
   pos: Int64
+  depth: Int64
   err: String
   err_pos: Int64
   has_err: Bool
@@ -195,6 +196,7 @@ impl RegexCompiler
       pat: pat.to_string,
       plen: pat.size.to_int,
       pos: 0,
+      depth: 0,
       err: "".to_string,
       err_pos: 0,
       has_err: false
@@ -412,8 +414,14 @@ impl RegexCompiler
     end
     b = @pat.byte_at(@pos)
     if b == 40_u8 # '('
+      if @depth >= 128
+        fail!("regex group nesting depth exceeded")
+        return (-1, -1)
+      end
       @pos += 1
+      @depth += 1
       gs, ge = parse_expr!(mut re)
+      @depth -= 1
       return (-1, -1) if @has_err
       if @pos >= @plen || @pat.byte_at(@pos) != 41_u8
         fail!("unclosed group '('")

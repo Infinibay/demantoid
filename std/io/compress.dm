@@ -1246,6 +1246,9 @@ pub def tar_pack(entries: Array[TarEntry]) -> Result[Array[UInt8], IoError]
     end
     dlen = entries[idx].data.size.to_int
     return Err(IoError.invalid("TAR entry size mismatch")) if dlen != entries[idx].size && entries[idx].typeflag != 53_u8
+    if dlen < 0 || dlen >= 8589934592
+      return Err(IoError.invalid("TAR entry exceeds ustar 8 GiB octal size limit"))
+    end
 
     hdr = Array[UInt8].with_capacity(512_u64)
     hi = 0
@@ -1327,6 +1330,10 @@ pub def tar_unpack(archive: Array[UInt8]) -> Result[Array[TarEntry], IoError]
     fsize = try tar_read_octal(archive, off + 124, 12)
     mtime = try tar_read_octal(archive, off + 136, 12)
     typeflag = archive[off + 156]
+    # Security: only allow regular files ('0' / NUL) and directories ('5'); reject symlinks/hardlinks/devices
+    if typeflag != 0_u8 && typeflag != 48_u8 && typeflag != 53_u8
+      return Err(IoError.invalid("unsafe TAR entry typeflag rejected (symlinks/hardlinks/special files disallowed): #{name}"))
+    end
     return Err(IoError.invalid("negative TAR entry size")) if fsize < 0
     aligned = tar_aligned_size(fsize)
     return Err(IoError.unexpected_eof("truncated TAR entry payload")) if off + 512 + aligned > total
@@ -1381,6 +1388,10 @@ pub def tar_extract_entry(archive: Array[UInt8], target_name: Str) -> Result[Tar
     fsize = try tar_read_octal(archive, off + 124, 12)
     mtime = try tar_read_octal(archive, off + 136, 12)
     typeflag = archive[off + 156]
+    # Security: only allow regular files ('0' / NUL) and directories ('5'); reject symlinks/hardlinks/devices
+    if typeflag != 0_u8 && typeflag != 48_u8 && typeflag != 53_u8
+      return Err(IoError.invalid("unsafe TAR entry typeflag rejected (symlinks/hardlinks/special files disallowed): #{name}"))
+    end
     return Err(IoError.invalid("negative TAR entry size")) if fsize < 0
     aligned = tar_aligned_size(fsize)
     return Err(IoError.unexpected_eof("truncated TAR entry payload")) if off + 512 + aligned > total

@@ -696,6 +696,11 @@ def is_nonempty_container?(arena: ValueArena, id: Int64) -> Bool
 end
 
 def write_yaml_node!(mut buf: StringBuf, arena: ValueArena, id: Int64, indent: Int64)
+  if indent > 256
+    push_spaces!(mut buf, indent)
+    buf << "null\n"
+    return
+  end
   match arena.kind(id)
     when ValueKind::Array
       n = arena.array_len(id)

@@ -2,7 +2,7 @@
 # Demuestra:
 # - `no_alloc`: garantía en compilación de CERO alocaciones en heap (apto para kernel/embebido)
 # - `#[repr(C)]` y acceso MMIO tipado con semántica volatile (`MmioReg`)
-# - `FixedRingBuf[UInt8, 256]`: buffer circular en memoria estática, verificado por SMT,
+# - `FixedRingBuf[UInt8, 256]`: buffer circular en memoria estática, verificado formalmente,
 #   CERO bounds-checks en runtime, CERO `<'a>`, CERO GC
 # - Frontera `trusted` diminuta y auditable solo en el acceso al registro físico
 
@@ -36,7 +36,7 @@ impl[T: Copy, const N: Size] FixedRingBuf[T, N]
 
     return false if @len == N
 
-    # Aritmética lineal (sin `%` no lineal): Z3 prueba `tail < N` en ~2 ms
+    # Aritmética lineal (sin `%` no lineal): el verificador nativo prueba `tail < N` en ~2 ms
     # y LLVM elimina el bounds-check del acceso a `@data[tail]`.
     dist = N - @head
     tail = if @len < dist then @head + @len else @len - dist end

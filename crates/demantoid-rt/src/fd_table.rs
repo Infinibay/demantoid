@@ -6,7 +6,7 @@
 pub(crate) mod win {
     use std::fs::File;
     use std::net::{TcpListener, TcpStream, UdpSocket};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     pub const FIRST_VIRTUAL_FD: i32 = 3;
 
@@ -17,26 +17,27 @@ pub(crate) mod win {
         UdpSocket(UdpSocket),
     }
 
-    static TABLE: OnceLock<Mutex<Vec<Option<WinHandle>>>> = OnceLock::new();
+    static TABLE: OnceLock<Mutex<Vec<Option<Arc<WinHandle>>>>> = OnceLock::new();
 
-    fn table() -> &'static Mutex<Vec<Option<WinHandle>>> {
+    fn table() -> &'static Mutex<Vec<Option<Arc<WinHandle>>>> {
         TABLE.get_or_init(|| Mutex::new(Vec::new()))
     }
 
     pub fn insert(h: WinHandle) -> i32 {
+        let entry = Arc::new(h);
         let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
         for (i, slot) in guard.iter_mut().enumerate() {
             if slot.is_none() {
-                *slot = Some(h);
+                *slot = Some(entry);
                 return FIRST_VIRTUAL_FD + (i as i32);
             }
         }
         let idx = guard.len();
-        guard.push(Some(h));
+        guard.push(Some(entry));
         FIRST_VIRTUAL_FD + (idx as i32)
     }
 
-    pub fn remove(fd: i32) -> Option<WinHandle> {
+    pub fn remove(fd: i32) -> Option<Arc<WinHandle>> {
         if fd < FIRST_VIRTUAL_FD {
             return None;
         }
@@ -49,21 +50,19 @@ pub(crate) mod win {
         }
     }
 
-    pub fn with_handle<R>(fd: i32, f: impl FnOnce(&WinHandle) -> R) -> Option<R> {
+    /// Clones the `Arc<WinHandle>` under the global table lock and releases the lock immediately
+    /// so blocking I/O or `WSAPoll` never starves other threads.
+    pub fn get(fd: i32) -> Option<Arc<WinHandle>> {
         if fd < FIRST_VIRTUAL_FD {
             return None;
         }
         let idx = (fd - FIRST_VIRTUAL_FD) as usize;
         let guard = table().lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(idx).and_then(|s| s.as_ref()).map(f)
+        guard.get(idx).and_then(|s| s.as_ref()).cloned()
     }
 
-    pub fn with_handle_mut<R>(fd: i32, f: impl FnOnce(&mut WinHandle) -> R) -> Option<R> {
-        if fd < FIRST_VIRTUAL_FD {
-            return None;
-        }
-        let idx = (fd - FIRST_VIRTUAL_FD) as usize;
-        let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
-        guard.get_mut(idx).and_then(|s| s.as_mut()).map(f)
+    pub fn with_handle<R>(fd: i32, f: impl FnOnce(&WinHandle) -> R) -> Option<R> {
+        let h = get(fd)?;
+        Some(f(&h))
     }
 }

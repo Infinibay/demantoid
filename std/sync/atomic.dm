@@ -978,3 +978,63 @@ impl InlineAtomicBool
     Atomic.cas_i32(Mem.addr_of(mut @val), ev, dv)
   end
 end
+
+# ============================================================================
+# AtomicU128 (16-Byte Aligned Inline Cell: LOCK CMPXCHG16B on x86_64 / CASP on ARM64)
+# Eliminates ABA races by atomically packing `(ptr_u64, generation_u64)` in 128 bits.
+# ============================================================================
+
+#[repr(C, align(16))]
+pub struct AtomicU128
+  val: UInt128
+end
+
+impl AtomicU128
+  pub def new(init: UInt128) -> AtomicU128
+    AtomicU128.new(val: init)
+  end
+
+  pub def pack(lo: UInt64, hi: UInt64) -> UInt128
+    lo.to_u128 | (hi.to_u128 << 64_u128)
+  end
+
+  pub def unpack_lo(v: UInt128) -> UInt64
+    v.to_u64
+  end
+
+  pub def unpack_hi(v: UInt128) -> UInt64
+    (v >> 64_u128).to_u64
+  end
+
+  pub def load -> UInt128
+    Atomic.load_u128(Mem.addr_of(@val))
+  end
+
+  pub def load_acquire -> UInt128
+    Atomic.load_u128_acquire(Mem.addr_of(@val))
+  end
+
+  pub def load_relaxed -> UInt128
+    Atomic.load_u128_relaxed(Mem.addr_of(@val))
+  end
+
+  pub def store!(v: UInt128)
+    Atomic.store_u128(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_release!(v: UInt128)
+    Atomic.store_u128_release(Mem.addr_of(mut @val), v)
+  end
+
+  pub def store_relaxed!(v: UInt128)
+    Atomic.store_u128_relaxed(Mem.addr_of(mut @val), v)
+  end
+
+  pub def swap!(v: UInt128) -> UInt128
+    Atomic.exchange_u128(Mem.addr_of(mut @val), v)
+  end
+
+  pub def compare_exchange!(expected: UInt128, desired: UInt128) -> Bool
+    Atomic.cas_u128(Mem.addr_of(mut @val), expected, desired)
+  end
+end

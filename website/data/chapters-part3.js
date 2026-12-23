@@ -126,8 +126,8 @@ window.DEMANTOID_CHAPTERS_P3 = [
             type: "list",
             ordered: false,
             items: [
-              "**Enteros con signo (`Int8`, `Int16`, `Int32`, `Int64`):** exige demostrar `rhs != 0 && !(lhs == IntN::MIN && rhs == -1)`. En complemento a dos, `-Int64::MIN` (`9223372036854775808`) no cabe en `Int64` y la instrucción `idiv` dispara una trampa de hardware (`#DE` / `SIGFPE`) en x86-64.",
-              "**Enteros sin signo (`UInt8`, `UInt16`, `UInt32`, `UInt64`, `Size`, `USize`):** exige demostrar `rhs != 0`.",
+              "**Enteros con signo (`Int8`, `Int16`, `Int32`, `Int64`, `Int128`):** exige demostrar `rhs != 0 && !(lhs == IntN::MIN && rhs == -1)`. En complemento a dos, `-IntN::MIN` no cabe en `IntN` y la división dispara una trampa de hardware (`#DE` / `SIGFPE`) en x86-64.",
+              "**Enteros sin signo (`UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128`, `Size`, `USize`):** exige demostrar `rhs != 0`.",
               "**Casts sin pérdida (*lossless*) y casts exactos verificados:** para evitar desbordamientos intermedios (por ejemplo al calcular comisiones en puntos base `amount * bps / 10_000`), ensancha primero con `.to_u128` / `.to_i128` y reduce al ancho destino con `.to_u64_exact` / `.to_i64_exact`. Esto emite automáticamente una obligación `ExactCast` exigiendo demostrar `0 <= expr <= UInt64::MAX` (o `Int64::MIN <= expr <= Int64::MAX`)."
             ]
           },
@@ -662,9 +662,61 @@ window.DEMANTOID_CHAPTERS_P3 = [
             text: "Durante el desarrollo usa `dm run` (`-O1`, compilación instantánea y contratos activos en runtime). Para producción o *releases* críticos, pasa siempre por `dm build --verified -O3 --opt-report` (verificado en CI con `specs.lock` y `dm audit`, ver [Cap. 10](#guide/tooling-testing-lsp)) para unir pruebas matemáticas y velocidad máxima."
           }
         ]
+      },
+      // -----------------------------------------------------------------------
+      {
+        id: "hardware-x86-arm64-simd-cpu",
+        title: "Instrucciones Complejas x86_64 y ARM64: SIMD `Vec[T, N]`, `dispatch cpu`, `saturating do` y 128-bit",
+        blocks: [
+          {
+            type: "p",
+            text: "Más allá de las optimizaciones automáticas de LLVM, Demantoid ofrece **sintaxis de primera clase, ergonómica y segura** para explotar instrucciones complejas de **x86_64** y **ARM64 (AArch64)** sin caer en ensamblador inline ilegible ni perder portabilidad:"
+          },
+          {
+            type: "table",
+            caption: "Mapa de características del lenguaje a instrucciones reales de hardware x86_64 y ARM64 (verificadas contra `llc -O2`)",
+            headers: ["Característica / Sintaxis", "x86_64 emitido", "ARM64 (AArch64) emitido", "Uso principal"],
+            rows: [
+              ["`Int128` / `UInt128` + `.widening_mul` / `.carrying_add` / `.borrowing_sub` / `.div_rem_u64`", "`mulq` / `mulx` / `adcq` / `sbbq` / `divq`", "`mul` + `umulh` / `adds`+`adcs` / `subs`+`sbcs`", "Finanzas exactas, timers TSC/HPET, criptografía y bigints sin overflow."],
+              ["`Float16` (`_f16`) / `BFloat16` (`_bf16`)", "Conversión `f16c` / `avx512bf16` / soft-FP", "FP16 / BF16 nativo ARMv8.2+", "Inferencia IA/ML, gráficos HDR y compresión de tensores."],
+              ["`Vec[T, N]` (`u8x16`..`f64x4`), `.shuffle`, `.bitmask`, `.fma`, `.dot_i8x16`", "`pshufb`/`vpshufb`, `pmovmskb`, `vfmadd*`, SSE/AVX2", "`tbl`, extracción NEON, `fmla`, `sdot`", "Parsers ultrarrápidos (JSON/UTF-8), swizzle BGRA↔RGBA, IA cuantizada."],
+              ["`saturating do ... end` (escalares y SIMD)", "`paddusb`/`psubusb` (`@llvm.uadd.sat.*`)", "`uqadd`/`uqsub`/`sqadd`/`sqsub`", "Procesamiento de píxeles, audio PCM y contadores sin wrap-around."],
+              ["`for bit in mask.ones`", "`tzcnt` + `blsr` (`mask & (mask - 1)`)", "`rbit`+`clz` + despeje de bit", "Recorrido de bitmaps de páginas sucias, IRQ masks y resultados de `.bitmask`."],
+              ["`dispatch cpu` / `#[target_feature]` / `#[multiversion]`", "Detección única `CPUID` + helper `noinline` con `+avx2,+sse4.2,+crc32,+aes,+bmi2`", "Detección `AT_HWCAP`/`sysctl` + helper con `+neon,+crc,+aes,+pmull`", "Binarios portables que activan AVX2/AES-NI/CRC32C/NEON en runtime sin SIGILL."],
+              ["`#[repr(C, align(N))]` / `AtomicU128` (`Atomic.*_u128`)", "`lock cmpxchg16b` (`+cx16`)", "`casp` (`+lse`) / `ldaxp`+`stlxp`", "Colas lock-free sin ABA (puntero + generación), aislamiento de cache-lines (`align(64)`)."],
+              ["`x.rotl`/`rotr`, `x.bit_reverse`, `x.pext`/`pdep`, `a.clmul(b)`", "`rol`/`ror`, `pext`/`pdep` (BMI2), `pclmulqdq`", "`ror`, `rbit`, fallback BMI2, `pmull`", "Page tables, curvas/GHASH/GCM, CRC y compresión de bits."],
+              ["`Cpu.spin_hint`, `Cpu.cycles`, `Mem.prefetch_*`, `Mem.stream_store_*` / `stream_copy!`", "`pause`, `rdtsc`, `prefetcht0`, `movnti`", "`yield`, `mrs ..., CNTVCT_EL0`, `prfm`, stores streaming", "Spinlocks eficientes, telemetría ns, prefetch y copias framebuffer sin ensuciar L1/L2/L3."],
+              ["`CryptoHw.*` (`std.core.checksum.crc32c`, `std.crypto.aes256_encrypt_block`)", "`crc32q`/`crc32b`, `aesenc`/`aesenclast`/`aesdec`", "`crc32cx`/`crc32cb`, `aese`+`aesmc`", "Checksums de almacenamiento/red y cifrado AES-256-GCM acelerados por hardware."]
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "hardware_x86_arm64.dm — SIMD nativo, `saturating do`, `dispatch cpu`, `#[multiversion]`, `AtomicU128` y caché",
+            code: "module HardwareShowcase\nimport std.core.cpu\nimport std.core.mem\nimport std.sync.atomic\n\n# 1. Alineación explícita ABI C para evitar false-sharing o usar CMPXCHG16B\n#[repr(C, align(16))]\nstruct TaggedHead\n  ptr_addr: UInt64\n  gen: UInt64\nend\n\n# 2. Multiversioning automático: el compilador clona variantes y despacha por CPU en runtime\n#[multiversion(\"x86_64:avx2,fma\", \"x86_64:sse4.2\", \"aarch64:neon\")]\ndef contar_saturados(a: u8x16, b: u8x16) -> UInt64\n  c = saturating do\n    a + b                      # PADDUSB en x86_64 / UQADD en ARM64\n  end\n  (c == 255_u8).bitmask.popcount\nend\n\n# 3. Despacho explícito por CPU con aislamiento de target-features\ndef crc32c_word(seed: UInt32, x: UInt64) -> UInt32\n  dispatch cpu\n    when x86_64(\"sse4.2\")\n      CryptoHw.crc32c_u64(seed, x)     # Emite `crc32q` aislado con +sse4.2,+crc32\n    when aarch64(\"crc\")\n      CryptoHw.crc32c_u64(seed, x)     # Emite `crc32cx` aislado con +crc\n    else\n      CryptoHw.crc32c_u64(seed, x)     # Fallback portable\n  end\nend\n\ndef demo_hardware -> Int64\n  # Aritmética 128-bit y doble ancho con destructuring `(lo, hi)`\n  (lo, hi) = 0xFFFF_FFFF_FFFF_FFFF_u64.widening_mul(2_u64)\n  (q, r)   = (100_000_000_000_000_000_000_u128).div_rem_u64(1_000_000_000_u64)\n\n  # Media precisión Float16 / BFloat16\n  h: Float16   = 1.5_f16 + 2.5_f16\n  bf: BFloat16 = 3.0_bf16 * 4.0_bf16\n\n  # Búsqueda SIMD de comillas + bucle `mask.ones` (TZCNT + BLSR, 0 heap)\n  buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)\n  buf[2] = 34_u8; buf[11] = 34_u8\n  mask = (u8x16.from_array(buf) == 34_u8).bitmask\n  pos_sum: UInt64 = 0_u64\n  for bit in mask.ones\n    pos_sum += bit\n  end\n\n  # Atómico 128-bit (LOCK CMPXCHG16B / ARM64 CASP) + telemetría de ciclos y spin_hint\n  atom = AtomicU128.new(1_u128)\n  _ = atom.compare_exchange!(1_u128, 2_u128)\n  t0 = Cpu.cycles\n  Cpu.spin_hint\n  t1 = Cpu.cycles\n\n  puts \"lo=#{lo} hi=#{hi} q=#{q} r=#{r} h=#{h.to_f64} bf=#{bf.to_f32} pos=#{pos_sum} dt=#{t1 - t0} align=#{Mem.align_of[TaggedHead]()}\"\n  0\nend"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Seguridad contra SIGILL en `dispatch cpu` y `#[multiversion]`",
+            text: "Cada rama `when arch(\"feat\")` de `dispatch cpu` y cada variante de `#[multiversion]` se extrae a una función auxiliar `noinline` con el atributo LLVM `\"target-features\"` exacto. Así LLVM nunca filtra instrucciones AVX2/SSE4.2/AES-NI/CRC al cuerpo base de la función, garantizando que el mismo binario ejecute seguro en cualquier CPU y active la ruta rápida cuando el hardware lo soporte."
+          }
+        ]
       }
     ],
     quiz: [
+      {
+        question: "¿Cómo garantiza `dispatch cpu` que una instrucción AVX2 o AES-NI no provoque `SIGILL` en una CPU que no la soporta?",
+        options: [
+          "Capturando la señal `SIGILL` con un manejador POSIX",
+          "Detectando las capacidades reales en runtime (`CPUID`/`AT_HWCAP` con caché atómico) y aislando cada rama `when` en un helper `noinline` con su propio atributo LLVM `target-features`",
+          "Recompilando el binario con JIT en tiempo de ejecución",
+          "Forzando `-C target-cpu=native` en todos los targets"
+        ],
+        answerIndex: 1,
+        explanation:
+          "El aislamiento en helpers `noinline` con `target-features` impide que LLVM hoistee instrucciones avanzadas fuera del branch de detección de CPU."
+      },
       {
         question: "¿Qué sucede automáticamente con los chequeos de contratos en runtime cuando ejecutas `dm build --verified -O3 app.dm` (sin pasar `--runtime-contracts`)?",
         options: [

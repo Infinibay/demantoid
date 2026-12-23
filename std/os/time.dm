@@ -172,8 +172,9 @@ impl Duration
   end
 
   pub def humanize -> String
-    buf = StringBuf.with_capacity(28_u64)
     v = @ns
+    return "-2562047h 47m 16s" if v == Int64::MIN
+    buf = StringBuf.with_capacity(28_u64)
     if v < 0
       buf.push_byte!(45_u8)
       v = -v

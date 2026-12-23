@@ -231,18 +231,29 @@ def max_i64_par(arr: Array[Int64], lo: Int64, hi: Int64, threads: Int64) -> Int6
   end
 end
 
-def scale_f64_par!(mut arr: Array[Float64], factor: Float64, lo: Int64, hi: Int64, threads: Int64)
+def scale_f64_ptr_slice!(base: RawPtr, factor: Float64, lo: Int64, hi: Int64)
+  trusted(reason: "disjoint [lo, hi) slice within caller-owned Array[Float64] backing buffer") do
+    i = lo
+    while i < hi
+      p = Ffi.ptr_add(base, i * 8)
+      Mem.write_f64(p, Mem.read_f64(p) * factor)
+      i += 1
+    end
+  end
+end
+
+def scale_f64_ptr_par!(base: RawPtr, factor: Float64, lo: Int64, hi: Int64, threads: Int64)
   len = hi - lo
   if threads <= 1 || len < 2
-    scale_f64_slice!(mut arr, factor, lo, hi)
+    scale_f64_ptr_slice!(base, factor, lo, hi)
     return
   end
   left_threads = threads / 2
   right_threads = threads - left_threads
   mid = split_mid(lo, hi, left_threads, threads)
   task_scope do |s|
-    t = s.spawn { scale_f64_par!(mut arr, factor, lo, mid, left_threads); 0 }
-    scale_f64_par!(mut arr, factor, mid, hi, right_threads)
+    t = s.spawn { scale_f64_ptr_par!(base, factor, lo, mid, left_threads); 0 }
+    scale_f64_ptr_par!(base, factor, mid, hi, right_threads)
     _ = t.join
   end
 end
@@ -331,7 +342,8 @@ pub def scale_f64_with_threads!(mut arr: Array[Float64], factor: Float64, req_th
     scale_f64_slice!(mut arr, factor, 0, n)
     return
   end
-  scale_f64_par!(mut arr, factor, 0, n, threads)
+  base = arr.as_mut_ptr
+  scale_f64_ptr_par!(base, factor, 0, n, threads)
 end
 
 pub def scale_f64!(mut arr: Array[Float64], factor: Float64)

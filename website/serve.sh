@@ -18,14 +18,14 @@ echo "  Pulsa Ctrl+C para detener el servidor."
 echo "================================================================"
 
 if command -v python3 >/dev/null 2>&1; then
-  exec python3 -m http.server "$PORT" --directory "$SCRIPT_DIR"
+  exec python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$SCRIPT_DIR"
 elif command -v python >/dev/null 2>&1; then
   cd "$SCRIPT_DIR"
   exec python -m SimpleHTTPServer "$PORT"
 elif command -v npx >/dev/null 2>&1; then
-  exec npx --yes serve -l "$PORT" "$SCRIPT_DIR"
+  exec npx --yes serve -l "tcp://127.0.0.1:${PORT}" "$SCRIPT_DIR"
 elif command -v ruby >/dev/null 2>&1; then
-  exec ruby -run -ehttpd "$SCRIPT_DIR" -p"$PORT"
+  exec ruby -run -ehttpd "$SCRIPT_DIR" -b 127.0.0.1 -p"$PORT"
 else
   echo "No se encontró python3, python, npx ni ruby para iniciar un servidor HTTP." >&2
   echo "También puedes abrir directamente en tu navegador:" >&2

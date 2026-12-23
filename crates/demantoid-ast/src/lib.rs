@@ -29,6 +29,7 @@ impl Span {
 pub struct Diagnostic {
     pub message: String,
     pub span: Span,
+    pub file: Option<std::path::PathBuf>,
 }
 
 impl Diagnostic {
@@ -36,7 +37,15 @@ impl Diagnostic {
         Self {
             message: message.into(),
             span,
+            file: None,
         }
+    }
+
+    pub fn with_file(mut self, file: impl Into<std::path::PathBuf>) -> Self {
+        if self.file.is_none() {
+            self.file = Some(file.into());
+        }
+        self
     }
 
     pub fn render(&self, filename: &str, source: &str) -> String {
@@ -286,6 +295,7 @@ pub enum FnBody {
     Block(Vec<Stmt>),
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Param {
     Regular {
@@ -526,6 +536,13 @@ pub enum ExprKind {
         reason: Option<String>,
         body: Vec<Stmt>,
     },
+    SaturatingBlock {
+        body: Vec<Stmt>,
+    },
+    DispatchCpu {
+        arms: Vec<CpuDispatchArm>,
+        fallback: Vec<Stmt>,
+    },
     Forall {
         var: String,
         domain: Box<Expr>,
@@ -538,6 +555,14 @@ pub enum ExprKind {
     MapLit(Vec<(Expr, Expr)>),
     Yield(Vec<Expr>),
     Spread(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub struct CpuDispatchArm {
+    pub arch: String,
+    pub features: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -726,6 +751,125 @@ impl Program {
                 ItemKind::Const(_) | ItemKind::TypeAlias(_) => {}
             }
         }
+    }
+}
+
+/// Extracts an explicit power-of-two alignment from `#[repr(C, align(N))]` or `#[align(N)]`.
+pub fn attr_explicit_align(attrs: &[Attribute]) -> Option<usize> {
+    for attr in attrs {
+        if attr.name == "align" {
+            if let Some(arg) = attr.args.first() {
+                if let Ok(n) = arg.trim().parse::<usize>() {
+                    if n.is_power_of_two() && n <= 65_536 {
+                        return Some(n);
+                    }
+                }
+            }
+        } else if attr.name == "repr" {
+            for arg in &attr.args {
+                let t = arg.trim();
+                if let Some(inner) = t.strip_prefix("align(").and_then(|s| s.strip_suffix(')')) {
+                    if let Ok(n) = inner.trim().parse::<usize>() {
+                        if n.is_power_of_two() && n <= 65_536 {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Canonical runtime CPU feature bitmask position (matches `crates/demantoid-rt/src/cpu.rs`).
+pub fn cpu_feature_bit(arch: &str, feat: &str) -> Option<u64> {
+    let arch_norm = match arch.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "x86-64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => return None,
+    };
+    let f = feat.trim().to_ascii_lowercase();
+    match (arch_norm, f.as_str()) {
+        ("x86_64", "sse2") => Some(1 << 0),
+        ("x86_64", "ssse3") => Some(1 << 1),
+        ("x86_64", "sse4.1" | "sse41") => Some(1 << 2),
+        ("x86_64", "sse4.2" | "sse42") => Some(1 << 3),
+        ("x86_64", "popcnt") => Some(1 << 4),
+        ("x86_64", "avx") => Some(1 << 5),
+        ("x86_64", "avx2") => Some(1 << 6),
+        ("x86_64", "fma") => Some(1 << 7),
+        ("x86_64", "bmi1" | "bmi") => Some(1 << 8),
+        ("x86_64", "bmi2") => Some(1 << 9),
+        ("x86_64", "adx") => Some(1 << 10),
+        ("x86_64", "aes") => Some(1 << 11),
+        ("x86_64", "pclmulqdq" | "pclmul") => Some(1 << 12),
+        ("x86_64", "sha" | "sha-ni") => Some(1 << 13),
+        ("x86_64", "cx16" | "cmpxchg16b") => Some(1 << 14),
+        ("x86_64", "f16c") => Some(1 << 15),
+        ("x86_64", "avx512f") => Some(1 << 16),
+        ("x86_64", "avx512bw") => Some(1 << 17),
+        ("x86_64", "avx512vl") => Some(1 << 18),
+        ("x86_64", "avx512vnni") => Some(1 << 19),
+        ("x86_64", "avx512bf16") => Some(1 << 20),
+        ("aarch64", "neon") => Some(1 << 32),
+        ("aarch64", "crc" | "crc32") => Some(1 << 33),
+        ("aarch64", "aes") => Some(1 << 34),
+        ("aarch64", "pmull") => Some(1 << 35),
+        ("aarch64", "sha2") => Some(1 << 36),
+        ("aarch64", "sha3") => Some(1 << 37),
+        ("aarch64", "lse") => Some(1 << 38),
+        ("aarch64", "dotprod") => Some(1 << 39),
+        ("aarch64", "fp16" | "fullfp16") => Some(1 << 40),
+        ("aarch64", "bf16") => Some(1 << 41),
+        ("aarch64", "sve") => Some(1 << 42),
+        ("aarch64", "sve2") => Some(1 << 43),
+        _ => None,
+    }
+}
+
+/// Maps a Demantoid CPU feature name to the exact LLVM `"target-features"` token (with `+`).
+pub fn cpu_feature_llvm_token(arch: &str, feat: &str) -> Option<&'static str> {
+    let arch_norm = match arch.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "x86-64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => return None,
+    };
+    let f = feat.trim().to_ascii_lowercase();
+    match (arch_norm, f.as_str()) {
+        ("x86_64", "sse2") => Some("+sse2"),
+        ("x86_64", "ssse3") => Some("+ssse3"),
+        ("x86_64", "sse4.1" | "sse41") => Some("+sse4.1"),
+        ("x86_64", "sse4.2" | "sse42") => Some("+sse4.2,+crc32"),
+        ("x86_64", "popcnt") => Some("+popcnt"),
+        ("x86_64", "avx") => Some("+avx"),
+        ("x86_64", "avx2") => Some("+avx2,+ssse3"),
+        ("x86_64", "fma") => Some("+fma"),
+        ("x86_64", "bmi1" | "bmi") => Some("+bmi"),
+        ("x86_64", "bmi2") => Some("+bmi2"),
+        ("x86_64", "adx") => Some("+adx"),
+        ("x86_64", "aes") => Some("+aes"),
+        ("x86_64", "pclmulqdq" | "pclmul") => Some("+pclmul"),
+        ("x86_64", "sha" | "sha-ni") => Some("+sha"),
+        ("x86_64", "cx16" | "cmpxchg16b") => Some("+cx16"),
+        ("x86_64", "f16c") => Some("+f16c"),
+        ("x86_64", "avx512f") => Some("+avx512f"),
+        ("x86_64", "avx512bw") => Some("+avx512bw"),
+        ("x86_64", "avx512vl") => Some("+avx512vl"),
+        ("x86_64", "avx512vnni") => Some("+avx512vnni"),
+        ("x86_64", "avx512bf16") => Some("+avx512bf16"),
+        ("aarch64", "neon") => Some("+neon"),
+        ("aarch64", "crc" | "crc32") => Some("+crc"),
+        ("aarch64", "aes") => Some("+aes"),
+        ("aarch64", "pmull") => Some("+aes"),
+        ("aarch64", "sha2") => Some("+sha2"),
+        ("aarch64", "sha3") => Some("+sha3"),
+        ("aarch64", "lse") => Some("+lse"),
+        ("aarch64", "dotprod") => Some("+dotprod"),
+        ("aarch64", "fp16" | "fullfp16") => Some("+fullfp16"),
+        ("aarch64", "bf16") => Some("+bf16"),
+        ("aarch64", "sve") => Some("+sve"),
+        ("aarch64", "sve2") => Some("+sve2"),
+        _ => None,
     }
 }
 

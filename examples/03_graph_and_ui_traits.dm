@@ -46,7 +46,9 @@ end
 
 impl Timestamped for AuditInfo
   def created_at -> Timestamp = @created_at
-  def touch! = (@updated_at = Clock.now)
+  def touch!
+    @updated_at = Clock.now
+  end
 end
 
 struct Button

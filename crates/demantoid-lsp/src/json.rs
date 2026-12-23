@@ -169,10 +169,14 @@ impl fmt::Display for JsonError {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
     let mut parser = JsonParser {
+        input,
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     parser.skip_ws();
     let val = parser.parse_value()?;
@@ -187,8 +191,10 @@ pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -297,12 +303,15 @@ impl<'a> JsonParser<'a> {
             } else if b < 0x20 {
                 return Err(self.err("unescaped control character in string"));
             } else {
-                // Consume a full UTF-8 char directly from the slice
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| self.err("invalid UTF-8 in string"))?;
-                let ch = rest.chars().next().ok_or_else(|| self.err("unexpected EOF"))?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // Scan a full unescaped run in O(1) per byte (input is already valid UTF-8 `&str`)
+                let run_start = self.pos;
+                while let Some(&c) = self.bytes.get(self.pos) {
+                    if c == b'"' || c == b'\\' || c < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                out.push_str(&self.input[run_start..self.pos]);
             }
         }
         Err(self.err("unterminated string"))
@@ -364,11 +373,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, JsonError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.err("JSON nesting depth exceeded"));
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Array(items));
         }
         loop {
@@ -380,6 +394,7 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Array(items));
                 }
                 _ => return Err(self.err("expected `,` or `]` in array")),
@@ -388,11 +403,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, JsonError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.err("JSON nesting depth exceeded"));
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut entries = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Object(entries));
         }
         loop {
@@ -411,6 +431,7 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Object(entries));
                 }
                 _ => return Err(self.err("expected `,` or `}` in object")),

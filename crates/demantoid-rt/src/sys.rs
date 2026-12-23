@@ -38,6 +38,11 @@ extern "C" fn dm_sig_flag_handler(sig: c_int) {
     if (0..64).contains(&sig) {
         SIG_FLAGS[sig as usize].store(true, Ordering::Release);
     }
+    // MSVCRT resets signal disposition to SIG_DFL on delivery; re-arm immediately on Windows.
+    #[cfg(windows)]
+    unsafe {
+        let _ = win_sys::signal(sig, dm_sig_flag_handler as *const () as usize);
+    }
 }
 
 #[cfg(unix)]
@@ -103,7 +108,7 @@ mod unix_sys {
     #[repr(C)]
     pub struct SigAction {
         pub sa_handler: usize,
-        pub sa_mask: [u64; 16],
+        pub sa_mask: [c_ulong; 128 / core::mem::size_of::<c_ulong>()],
         pub sa_flags: c_int,
         pub sa_restorer: usize,
     }
@@ -116,18 +121,43 @@ mod unix_sys {
         pub sa_flags: c_int,
     }
 
-    #[cfg(any(
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
     #[repr(C)]
     pub struct SigAction {
         pub sa_handler: usize,
         pub sa_flags: c_int,
         pub sa_mask: [u32; 4],
     }
+
+    #[cfg(target_os = "openbsd")]
+    #[repr(C)]
+    pub struct SigAction {
+        pub sa_handler: usize,
+        pub sa_mask: u32,
+        pub sa_flags: c_int,
+    }
+
+    #[cfg(target_os = "netbsd")]
+    #[repr(C)]
+    pub struct SigAction {
+        pub sa_handler: usize,
+        pub sa_mask: [u32; 4],
+        pub sa_flags: c_int,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub const O_CLOEXEC: c_int = 0x80000;
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    pub const O_CLOEXEC: c_int = 0x100000;
+    #[cfg(target_os = "openbsd")]
+    pub const O_CLOEXEC: c_int = 0x10000;
+    #[cfg(target_os = "netbsd")]
+    pub const O_CLOEXEC: c_int = 0x0040_0000;
+
+    #[cfg(target_os = "linux")]
+    pub type NfdsT = c_ulong;
+    #[cfg(not(target_os = "linux"))]
+    pub type NfdsT = core::ffi::c_uint;
 
     #[cfg(target_os = "linux")]
     pub const EFD_SEMAPHORE: c_int = 0x1;
@@ -145,7 +175,26 @@ mod unix_sys {
 
     extern "C" {
         pub fn pipe(fds: *mut c_int) -> c_int;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
         pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        #[cfg(all(target_os = "linux", target_pointer_width = "32", target_env = "gnu"))]
+        #[link_name = "mmap64"]
+        pub fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "32", target_env = "gnu")))]
         pub fn mmap(
             addr: *mut c_void,
             len: usize,
@@ -157,7 +206,7 @@ mod unix_sys {
         pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
         pub fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
         pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
-        pub fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        pub fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: c_int) -> c_int;
         pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
         pub fn sigaction(
             signum: c_int,
@@ -260,16 +309,45 @@ pub unsafe extern "C" fn dm_sys_pipe(out_r: *mut i32, out_w: *mut i32) -> i32 {
     #[cfg(unix)]
     {
         let mut fds = [-1 as c_int; 2];
-        if unix_sys::pipe(fds.as_mut_ptr()) != 0 {
-            return neg_last_errno();
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            if unix_sys::pipe2(fds.as_mut_ptr(), unix_sys::O_CLOEXEC) != 0 {
+                if last_os_errno() == errnos::ENOSYS {
+                    if unix_sys::pipe(fds.as_mut_ptr()) != 0 {
+                        return neg_last_errno();
+                    }
+                    unix_sys::set_cloexec(fds[0]);
+                    unix_sys::set_cloexec(fds[1]);
+                } else {
+                    return neg_last_errno();
+                }
+            }
         }
-        unix_sys::set_cloexec(fds[0]);
-        unix_sys::set_cloexec(fds[1]);
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        {
+            if unix_sys::pipe(fds.as_mut_ptr()) != 0 {
+                return neg_last_errno();
+            }
+            unix_sys::set_cloexec(fds[0]);
+            unix_sys::set_cloexec(fds[1]);
+        }
         if !out_r.is_null() {
-            *out_r = fds[0] as i32;
+            *out_r = fds[0];
         }
         if !out_w.is_null() {
-            *out_w = fds[1] as i32;
+            *out_w = fds[1];
         }
         0
     }
@@ -362,8 +440,11 @@ pub extern "C" fn dm_sys_mmap(
         if (flags & 4) != 0 {
             f |= unix_sys::MAP_ANONYMOUS;
         }
+        let Ok(map_len) = usize::try_from(len) else {
+            return ptr::null_mut();
+        };
         let use_fd = if (flags & 4) != 0 { -1 } else { fd as c_int };
-        let res = unix_sys::mmap(ptr::null_mut(), len as usize, p, f, use_fd, offset);
+        let res = unix_sys::mmap(ptr::null_mut(), map_len, p, f, use_fd, offset);
         if res == (-1isize as *mut c_void) {
             ptr::null_mut()
         } else {
@@ -378,13 +459,16 @@ pub extern "C" fn dm_sys_mmap(
 }
 
 #[no_mangle]
-pub extern "C" fn dm_sys_munmap(ptr_val: *mut c_void, len: i64) -> i32 {
+pub unsafe extern "C" fn dm_sys_munmap(ptr_val: *mut c_void, len: i64) -> i32 {
     #[cfg(unix)]
-    unsafe {
+    {
         if ptr_val.is_null() || len <= 0 {
             return -errnos::EINVAL;
         }
-        if unix_sys::munmap(ptr_val, len as usize) == 0 {
+        let Ok(map_len) = usize::try_from(len) else {
+            return -errnos::EINVAL;
+        };
+        if unix_sys::munmap(ptr_val, map_len) == 0 {
             0
         } else {
             neg_last_errno()
@@ -398,12 +482,15 @@ pub extern "C" fn dm_sys_munmap(ptr_val: *mut c_void, len: i64) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn dm_sys_mprotect(ptr_val: *mut c_void, len: i64, prot: i32) -> i32 {
+pub unsafe extern "C" fn dm_sys_mprotect(ptr_val: *mut c_void, len: i64, prot: i32) -> i32 {
     #[cfg(unix)]
-    unsafe {
+    {
         if ptr_val.is_null() || len <= 0 {
             return -errnos::EINVAL;
         }
+        let Ok(map_len) = usize::try_from(len) else {
+            return -errnos::EINVAL;
+        };
         let mut p = unix_sys::PROT_NONE;
         if (prot & 1) != 0 {
             p |= unix_sys::PROT_READ;
@@ -414,7 +501,7 @@ pub extern "C" fn dm_sys_mprotect(ptr_val: *mut c_void, len: i64, prot: i32) -> 
         if (prot & 4) != 0 {
             p |= unix_sys::PROT_EXEC;
         }
-        if unix_sys::mprotect(ptr_val, len as usize, p) == 0 {
+        if unix_sys::mprotect(ptr_val, map_len, p) == 0 {
             0
         } else {
             neg_last_errno()
@@ -428,13 +515,16 @@ pub extern "C" fn dm_sys_mprotect(ptr_val: *mut c_void, len: i64, prot: i32) -> 
 }
 
 #[no_mangle]
-pub extern "C" fn dm_sys_madvise_dontneed(ptr_val: *mut c_void, len: i64) -> i32 {
+pub unsafe extern "C" fn dm_sys_madvise_dontneed(ptr_val: *mut c_void, len: i64) -> i32 {
     #[cfg(unix)]
-    unsafe {
+    {
         if ptr_val.is_null() || len <= 0 {
             return -errnos::EINVAL;
         }
-        if unix_sys::madvise(ptr_val, len as usize, unix_sys::MADV_DONTNEED) == 0 {
+        let Ok(map_len) = usize::try_from(len) else {
+            return -errnos::EINVAL;
+        };
+        if unix_sys::madvise(ptr_val, map_len, unix_sys::MADV_DONTNEED) == 0 {
             0
         } else {
             neg_last_errno()
@@ -476,8 +566,7 @@ pub extern "C" fn dm_sys_poll_fd(fd: i32, events: i32, timeout_ms: i32) -> i32 {
                 if now >= dl {
                     break 0;
                 }
-                let rem_ms = (dl - now).as_millis().max(1).min(i32::MAX as u128) as c_int;
-                rem_ms
+                (dl - now).as_millis().max(1).min(i32::MAX as u128) as c_int
             } else {
                 timeout_ms as c_int
             };
@@ -514,15 +603,15 @@ pub extern "C" fn dm_sys_poll_fd(fd: i32, events: i32, timeout_ms: i32) -> i32 {
     }
     #[cfg(windows)]
     {
-        let sock_opt = win::with_handle(fd, |h| match h {
-            WinHandle::TcpListener(l) => Some(l.as_raw_socket() as usize),
-            WinHandle::TcpStream(s) => Some(s.as_raw_socket() as usize),
-            WinHandle::UdpSocket(u) => Some(u.as_raw_socket() as usize),
-            WinHandle::File(_) => None,
-        })
-        .flatten();
-        let Some(sock) = sock_opt else {
+        // Keep the Arc<WinHandle> alive across WSAPoll to prevent concurrent close UAF/ABA.
+        let Some(handle) = win::get(fd) else {
             return -errnos::EBADF;
+        };
+        let sock = match &*handle {
+            WinHandle::TcpListener(l) => l.as_raw_socket() as usize,
+            WinHandle::TcpStream(s) => s.as_raw_socket() as usize,
+            WinHandle::UdpSocket(u) => u.as_raw_socket() as usize,
+            WinHandle::File(_) => return -errnos::EBADF,
         };
         let mut ev: i16 = 0;
         if (events & 1) != 0 {
@@ -537,6 +626,7 @@ pub extern "C" fn dm_sys_poll_fd(fd: i32, events: i32, timeout_ms: i32) -> i32 {
             revents: 0,
         };
         let rc = unsafe { win_sys::WSAPoll(&mut pfd, 1, timeout_ms as c_int) };
+        drop(handle);
         if rc < 0 {
             return crate::os::io_err_to_neg_errno(&std::io::Error::last_os_error());
         }
@@ -584,7 +674,10 @@ pub unsafe extern "C" fn dm_sys_poll_many(
     #[cfg(unix)]
     {
         let n = count as usize;
-        let mut pfds = Vec::with_capacity(n);
+        let mut pfds = Vec::new();
+        if pfds.try_reserve_exact(n).is_err() {
+            return -errnos::ENOMEM;
+        }
         for i in 0..n {
             let mut ev: i16 = 0;
             let in_ev = *events.add(i);
@@ -615,7 +708,7 @@ pub unsafe extern "C" fn dm_sys_poll_many(
             } else {
                 timeout_ms as c_int
             };
-            let r = unix_sys::poll(pfds.as_mut_ptr(), n as core::ffi::c_ulong, cur_to);
+            let r = unix_sys::poll(pfds.as_mut_ptr(), n as unix_sys::NfdsT, cur_to);
             if r < 0 && last_os_errno() == errnos::EINTR {
                 if any_signal_flag_pending() {
                     return -errnos::EINTR;
@@ -627,9 +720,9 @@ pub unsafe extern "C" fn dm_sys_poll_many(
         if rc < 0 {
             return neg_last_errno();
         }
-        for i in 0..n {
+        for (i, pfd) in pfds.iter().enumerate() {
             let mut re: i16 = 0;
-            let r = pfds[i].revents;
+            let r = pfd.revents;
             if (r & unix_sys::POLLIN) != 0 {
                 re |= 1;
             }
@@ -647,22 +740,32 @@ pub unsafe extern "C" fn dm_sys_poll_many(
             }
             *revents.add(i) = re;
         }
-        rc as i32
+        rc
     }
     #[cfg(windows)]
     {
         let n = count as usize;
-        let mut pfds = Vec::with_capacity(n);
+        let mut pfds = Vec::new();
+        let mut kept_handles = Vec::new();
+        if pfds.try_reserve_exact(n).is_err() || kept_handles.try_reserve_exact(n).is_err() {
+            return -errnos::ENOMEM;
+        }
         for i in 0..n {
             let fd = *fds.add(i);
-            let sock = win::with_handle(fd, |h| match h {
-                WinHandle::TcpListener(l) => Some(l.as_raw_socket() as usize),
-                WinHandle::TcpStream(s) => Some(s.as_raw_socket() as usize),
-                WinHandle::UdpSocket(u) => Some(u.as_raw_socket() as usize),
-                WinHandle::File(_) => None,
-            })
-            .flatten()
-            .unwrap_or(usize::MAX);
+            let sock = if let Some(h) = win::get(fd) {
+                let s = match &*h {
+                    WinHandle::TcpListener(l) => Some(l.as_raw_socket() as usize),
+                    WinHandle::TcpStream(s) => Some(s.as_raw_socket() as usize),
+                    WinHandle::UdpSocket(u) => Some(u.as_raw_socket() as usize),
+                    WinHandle::File(_) => None,
+                };
+                if s.is_some() {
+                    kept_handles.push(h);
+                }
+                s.unwrap_or(usize::MAX)
+            } else {
+                usize::MAX
+            };
             let in_ev = *events.add(i);
             let mut ev: i16 = 0;
             if (in_ev & 1) != 0 {
@@ -678,6 +781,7 @@ pub unsafe extern "C" fn dm_sys_poll_many(
             });
         }
         let rc = win_sys::WSAPoll(pfds.as_mut_ptr(), n as u32, timeout_ms as c_int);
+        drop(kept_handles);
         if rc < 0 {
             return crate::os::io_err_to_neg_errno(&std::io::Error::last_os_error());
         }
@@ -801,7 +905,7 @@ pub unsafe extern "C" fn dm_sys_memfd_create(name: *const c_char, flags: u32) ->
             native_flags |= 0x0002; // MFD_ALLOW_SEALING
         }
         let nm = if name.is_null() {
-            b"dm_memfd\0".as_ptr() as *const c_char
+            c"dm_memfd".as_ptr()
         } else {
             name
         };
@@ -936,7 +1040,10 @@ pub extern "C" fn dm_sig_ignore(sig: i32) -> i32 {
 pub extern "C" fn dm_sig_send(pid: i64, sig: i32) -> i32 {
     #[cfg(unix)]
     unsafe {
-        if unix_sys::kill(pid as i32, sig as c_int) == 0 {
+        let Ok(pid32) = i32::try_from(pid) else {
+            return -errnos::EINVAL;
+        };
+        if unix_sys::kill(pid32, sig as c_int) == 0 {
             0
         } else {
             neg_last_errno()
@@ -966,16 +1073,22 @@ pub unsafe extern "C" fn dm_sys_csprng_fill(buf: *mut c_void, len: i64) -> i32 {
     if buf.is_null() {
         return -errnos::EINVAL;
     }
-    let slice = core::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
+    let Ok(total_len) = usize::try_from(len) else {
+        return -errnos::EINVAL;
+    };
+    if total_len > isize::MAX as usize {
+        return -errnos::EINVAL;
+    }
+    let raw_ptr = buf as *mut u8;
 
     #[cfg(target_os = "linux")]
     {
         let mut off = 0usize;
         let mut use_urandom = false;
-        while off < slice.len() {
+        while off < total_len {
             let n = unix_sys::getrandom(
-                slice.as_mut_ptr().add(off) as *mut c_void,
-                slice.len() - off,
+                raw_ptr.add(off) as *mut c_void,
+                total_len - off,
                 0,
             );
             if n > 0 {
@@ -998,15 +1111,22 @@ pub unsafe extern "C" fn dm_sys_csprng_fill(buf: *mut c_void, len: i64) -> i32 {
             return 0;
         }
         // Fallback to /dev/urandom only if getrandom(2) returned ENOSYS on an ancient kernel.
+        // Read into an initialized stack bounce buffer so uninitialized caller memory never forms &mut [u8].
         use std::io::Read;
         let mut file = match std::fs::File::open("/dev/urandom") {
             Ok(f) => f,
             Err(e) => return crate::os::io_err_to_neg_errno(&e),
         };
-        match file.read_exact(&mut slice[off..]) {
-            Ok(()) => 0,
-            Err(e) => crate::os::io_err_to_neg_errno(&e),
+        let mut chunk = [0u8; 4096];
+        while off < total_len {
+            let want = (total_len - off).min(chunk.len());
+            if let Err(e) = file.read_exact(&mut chunk[..want]) {
+                return crate::os::io_err_to_neg_errno(&e);
+            }
+            ptr::copy_nonoverlapping(chunk.as_ptr(), raw_ptr.add(off), want);
+            off += want;
         }
+        0
     }
 
     #[cfg(any(
@@ -1018,7 +1138,7 @@ pub unsafe extern "C" fn dm_sys_csprng_fill(buf: *mut c_void, len: i64) -> i32 {
         target_os = "dragonfly"
     ))]
     {
-        unix_sys::arc4random_buf(slice.as_mut_ptr() as *mut c_void, slice.len());
+        unix_sys::arc4random_buf(raw_ptr as *mut c_void, total_len);
         0
     }
 
@@ -1040,20 +1160,27 @@ pub unsafe extern "C" fn dm_sys_csprng_fill(buf: *mut c_void, len: i64) -> i32 {
             Ok(f) => f,
             Err(e) => return crate::os::io_err_to_neg_errno(&e),
         };
-        match file.read_exact(slice) {
-            Ok(()) => 0,
-            Err(e) => crate::os::io_err_to_neg_errno(&e),
+        let mut chunk = [0u8; 4096];
+        let mut off = 0usize;
+        while off < total_len {
+            let want = (total_len - off).min(chunk.len());
+            if let Err(e) = file.read_exact(&mut chunk[..want]) {
+                return crate::os::io_err_to_neg_errno(&e);
+            }
+            ptr::copy_nonoverlapping(chunk.as_ptr(), raw_ptr.add(off), want);
+            off += want;
         }
+        0
     }
 
     #[cfg(windows)]
     {
         let mut off = 0usize;
-        while off < slice.len() {
-            let chunk = (slice.len() - off).min(u32::MAX as usize) as u32;
+        while off < total_len {
+            let chunk = (total_len - off).min(u32::MAX as usize) as u32;
             let status = win_sys::BCryptGenRandom(
                 ptr::null_mut(),
-                slice.as_mut_ptr().add(off),
+                raw_ptr.add(off),
                 chunk,
                 win_sys::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
             );

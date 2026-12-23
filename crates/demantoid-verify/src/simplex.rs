@@ -316,7 +316,8 @@ impl LiaSolver {
         }
     }
 
-    fn pivot_and_update(&mut self, leaving: usize, entering: usize, target_val: BigRat) {
+    fn pivot_and_update(&mut self, leaving: usize, entering: usize, target_val: BigRat) -> bool {
+        const MAX_COEFF_BITS: u32 = 4096;
         let row_i = self
             .basic_rows
             .remove(&leaving)
@@ -329,6 +330,8 @@ impl LiaSolver {
 
         self.vals[leaving] = target_val;
         self.vals[entering] = &self.vals[entering] + &theta;
+        let mut blowup = self.vals[entering].num.bit_len() > MAX_COEFF_BITS
+            || self.vals[entering].den.bit_len() > MAX_COEFF_BITS;
 
         // Build new row for `entering`:
         // entering = (1 / a_ij) * leaving + sum_{k != entering} (-a_ik / a_ij) * x_k
@@ -339,6 +342,10 @@ impl LiaSolver {
             if k != entering && !a_ik.is_zero() {
                 let coeff = -(&a_ik * &inv_a);
                 if !coeff.is_zero() {
+                    if coeff.num.bit_len() > MAX_COEFF_BITS || coeff.den.bit_len() > MAX_COEFF_BITS
+                    {
+                        blowup = true;
+                    }
                     new_row_j.insert(k, coeff);
                 }
             }
@@ -349,12 +356,21 @@ impl LiaSolver {
             if let Some(c) = row_b.remove(&entering) {
                 if !c.is_zero() {
                     self.vals[b] = &self.vals[b] + &(&c * &theta);
+                    if self.vals[b].num.bit_len() > MAX_COEFF_BITS
+                        || self.vals[b].den.bit_len() > MAX_COEFF_BITS
+                    {
+                        blowup = true;
+                    }
                     for (&k, nj_k) in &new_row_j {
                         let prod = &c * nj_k;
                         let entry = row_b.entry(k).or_insert_with(BigRat::zero);
                         *entry = &*entry + &prod;
                         if entry.is_zero() {
                             row_b.remove(&k);
+                        } else if entry.num.bit_len() > MAX_COEFF_BITS
+                            || entry.den.bit_len() > MAX_COEFF_BITS
+                        {
+                            blowup = true;
                         }
                     }
                 }
@@ -364,6 +380,7 @@ impl LiaSolver {
         self.is_basic[leaving] = false;
         self.is_basic[entering] = true;
         self.basic_rows.insert(entering, new_row_j);
+        !blowup
     }
 
     /// Run exact rational Simplex (Dutertre-de Moura with Bland's rule).
@@ -424,7 +441,11 @@ impl LiaSolver {
             }
 
             match chosen {
-                Some(j) => self.pivot_and_update(i, j, target),
+                Some(j) => {
+                    if !self.pivot_and_update(i, j, target) {
+                        return LpResult::Limit;
+                    }
+                }
                 None => {
                     self.unsat = true;
                     return LpResult::Unsat;

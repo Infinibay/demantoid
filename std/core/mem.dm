@@ -563,3 +563,32 @@ impl BumpArena256
     zero_secure_256!(mut @data)
   end
 end
+
+# ============================================================
+# Cache Prefetch & Non-Temporal Streaming Memory Primitives
+# ============================================================
+
+# Prefetches cache line at `ptr` for reading (`PREFETCHT0/1/2/NTA` on x86_64, `PRFM` on ARM64).
+pub def prefetch_read(ptr: RawPtr, locality: Int64 = 3)
+  Mem.prefetch_read(ptr, locality)
+end
+
+# Prefetches cache line at `ptr` for writing (`PREFETCHW` on x86_64, `PRFM PSTL1KEEP` on ARM64).
+pub def prefetch_write(ptr: RawPtr, locality: Int64 = 3)
+  Mem.prefetch_write(ptr, locality)
+end
+
+# Non-temporal 64-bit store bypassing L1/L2 cache (`MOVNTI` on x86_64, `STNP` on ARM64).
+pub def stream_store_u64!(ptr: RawPtr, val: UInt64)
+  Mem.stream_store_u64(ptr, val)
+end
+
+# Non-temporal 128-bit store bypassing L1/L2 cache (pointer must be 16-byte aligned).
+pub def stream_store_u128!(ptr: RawPtr, val: UInt128)
+  Mem.stream_store_u128(ptr, val)
+end
+
+# Non-temporal streaming copy for large framebuffers / DMA buffers without polluting L1/L2 cache.
+pub def stream_copy!(dst: RawPtr, src: RawPtr, len: Size)
+  Mem.stream_copy!(dst, src, len)
+end

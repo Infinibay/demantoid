@@ -86,7 +86,7 @@ pub struct DmPool {
     pub cap: usize,
 }
 
-const DM_POOL_HEADER_SIZE: usize = 8;
+const DM_POOL_HEADER_SIZE: usize = 16;
 
 #[inline(never)]
 #[cold]
@@ -102,7 +102,7 @@ fn dm_pool_invalid_abort(h: DmHandle) -> ! {
 pub extern "C" fn dm_pool_new(elem_size: usize) -> DmPool {
     let es = if elem_size != 0 { elem_size } else { 1 };
     let raw = dm_checked_add_size(DM_POOL_HEADER_SIZE, es, "dm_pool_new");
-    let slot_stride = dm_checked_add_size(raw, 7, "dm_pool_new") & !7usize;
+    let slot_stride = dm_checked_add_size(raw, 15, "dm_pool_new") & !15usize;
     DmPool {
         slots: ptr::null_mut(),
         slot_stride,
@@ -371,13 +371,14 @@ pub unsafe extern "C" fn dm_region_alloc(
             aligned = 0;
         } else {
             let ndata = dm_region_chunk_data(c) as usize;
-            let aligned_addr = (ndata + (align - 1)) & !(align - 1);
+            let aligned_addr = dm_checked_add_size(ndata, align - 1, "dm_region_alloc")
+                & !(align - 1);
             aligned = aligned_addr - ndata;
         }
     }
     let ptr_out = dm_region_chunk_data(c).add(aligned);
     (*c).used = aligned + size;
-    region.total_used += size;
+    region.total_used = region.total_used.saturating_add(size);
     ptr_out as *mut c_void
 }
 
@@ -385,8 +386,12 @@ pub unsafe extern "C" fn dm_region_alloc(
 pub unsafe extern "C" fn dm_region_alloc_string(r: *mut DmRegion, src: DmStr) -> DmString {
     let alloc_len = dm_checked_add_size(src.len, 1, "dm_region_alloc_string");
     let mem = dm_region_alloc(r, alloc_len, 1) as *mut u8;
-    if src.len > 0 && !src.ptr.is_null() {
-        ptr::copy_nonoverlapping(src.ptr, mem, src.len);
+    if src.len > 0 {
+        if !src.ptr.is_null() {
+            ptr::copy_nonoverlapping(src.ptr, mem, src.len);
+        } else {
+            ptr::write_bytes(mem, 0, src.len);
+        }
     }
     *mem.add(src.len) = 0;
     let mut s = DmString::empty();

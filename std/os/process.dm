@@ -500,10 +500,20 @@ pub def which(name: Str) -> Option[String]
 end
 
 #[cfg(not(windows))]
+def is_executable_file?(p: Str) -> Bool
+  match fs.stat(p)
+    when Ok(m)
+      m.is_file? && (m.mode & 73) != 0
+    when Err(_)
+      false
+  end
+end
+
+#[cfg(not(windows))]
 pub def which(name: Str) -> Option[String]
   return None if name.empty? || has_nul?(name)
   if name.index_of('/') >= 0
-    if fs.is_file?(name)
+    if is_executable_file?(name)
       return Some(name.to_string)
     end
     return None
@@ -513,7 +523,7 @@ pub def which(name: Str) -> Option[String]
   i = 0
   while i < n
     candidate = path.join(dirs[i], name)
-    if fs.is_file?(candidate)
+    if is_executable_file?(candidate)
       return Some(candidate)
     end
     i += 1

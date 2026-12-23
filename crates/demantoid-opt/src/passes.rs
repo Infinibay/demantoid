@@ -5,7 +5,7 @@ use demantoid_ast::*;
 use demantoid_typeck::{CheckedProgram, Ty};
 
 use crate::analysis::{
-    analyze_program, collect_const_i128s, collect_type_refinements, eval_const_i128,
+    analyze_program, collect_type_refinements, eval_const_i128,
     extract_fn_param_bounds, type_expr_name, IntRangeBound, ProgramAnalysis,
 };
 use crate::config::{OptConfig, OptLevel, OptStats};
@@ -450,10 +450,10 @@ pub fn optimize_program(
     let mut opt = checked.clone();
     let mut stats = OptStats::default();
 
-    // 1. Collect top-level ConstDecl values per program so colliding const names
-    //    across different modules never cross-contaminate each other.
+    // 1. Collect top-level ConstDecl values per program with tombstones so local
+    //    non-foldable/colliding consts shadow imported pub consts instead of leaking them.
     let mut pub_const_values: HashMap<String, Option<ConstValue>> = HashMap::new();
-    let mut imported_local_envs: Vec<HashMap<String, ConstValue>> =
+    let mut imported_local_envs: Vec<HashMap<String, Option<ConstValue>>> =
         Vec::with_capacity(opt.imported_programs.len());
     for prog in &opt.imported_programs {
         let mut local_env = HashMap::new();
@@ -464,11 +464,11 @@ pub fn optimize_program(
             pub_const_values
                 .entry(k)
                 .and_modify(|slot| {
-                    if slot.as_ref() != Some(&v) {
+                    if *slot != v {
                         *slot = None;
                     }
                 })
-                .or_insert(Some(v));
+                .or_insert(v);
         }
         imported_local_envs.push(local_env);
     }
@@ -480,23 +480,75 @@ pub fn optimize_program(
         .into_iter()
         .map(|local| {
             let mut merged = pub_const_env.clone();
-            merged.extend(local);
+            for (k, v) in local {
+                match v {
+                    Some(val) => {
+                        merged.insert(k, val);
+                    }
+                    None => {
+                        merged.remove(&k);
+                    }
+                }
+            }
             merged
         })
         .collect();
+    let mut main_local = HashMap::new();
+    collect_const_decls(&opt.program.items, &mut main_local, false);
     let mut main_const_env = pub_const_env;
-    collect_const_decls(&opt.program.items, &mut main_const_env, false);
+    for (k, v) in main_local {
+        match v {
+            Some(val) => {
+                main_const_env.insert(k, val);
+            }
+            None => {
+                main_const_env.remove(&k);
+            }
+        }
+    }
 
-    // 1b. Collect named refinement aliases and i128 const values for verified bound simplification.
+    // 1b. Collect named refinement aliases and per-program i128 const values for verified bound simplification.
     let mut type_refinements: HashMap<String, (TypeExpr, Expr)> = HashMap::new();
-    let mut const_i128s: HashMap<String, i128> = HashMap::new();
-    for prog in opt
-        .imported_programs
-        .iter()
-        .chain(std::iter::once(&opt.program))
-    {
+    let mut pub_i128s: HashMap<String, Option<i128>> = HashMap::new();
+    let mut imported_i128_envs: Vec<HashMap<String, i128>> =
+        Vec::with_capacity(opt.imported_programs.len());
+    for prog in &opt.imported_programs {
         collect_type_refinements(&prog.items, &mut type_refinements);
-        collect_const_i128s(&prog.items, &mut const_i128s);
+        let mut local_i = HashMap::new();
+        collect_const_i128s_checked(&prog.items, &mut local_i);
+        for (k, v) in &local_i {
+            pub_i128s
+                .entry(k.clone())
+                .and_modify(|slot| {
+                    if slot != v {
+                        *slot = None;
+                    }
+                })
+                .or_insert(*v);
+        }
+        imported_i128_envs.push(
+            local_i
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|val| (k, val)))
+                .collect(),
+        );
+    }
+    collect_type_refinements(&opt.program.items, &mut type_refinements);
+    let mut main_i128_local = HashMap::new();
+    collect_const_i128s_checked(&opt.program.items, &mut main_i128_local);
+    let mut main_const_i128s: HashMap<String, i128> = pub_i128s
+        .iter()
+        .filter_map(|(k, v)| v.map(|val| (k.clone(), val)))
+        .collect();
+    for (k, v) in main_i128_local {
+        match v {
+            Some(val) => {
+                main_const_i128s.insert(k, val);
+            }
+            None => {
+                main_const_i128s.remove(&k);
+            }
+        }
     }
     let enable_verified_bound_simp =
         !cfg.runtime_contracts && cfg.level.llvm_numeric() >= 2;
@@ -508,17 +560,18 @@ pub fn optimize_program(
     for _round in 0..max_rounds {
         let before = stats_change_sum(&stats);
 
-        for (prog, p_const_env) in opt
+        for ((prog, p_const_env), p_i128s) in opt
             .imported_programs
             .iter_mut()
             .zip(imported_const_envs.iter())
+            .zip(imported_i128_envs.iter())
         {
             optimize_items(
                 &mut prog.items,
                 p_const_env,
                 &opt.type_aliases,
                 &type_refinements,
-                &const_i128s,
+                p_i128s,
                 enable_const_prop,
                 enable_verified_bound_simp,
                 &mut stats,
@@ -529,7 +582,7 @@ pub fn optimize_program(
             &main_const_env,
             &opt.type_aliases,
             &type_refinements,
-            &const_i128s,
+            &main_const_i128s,
             enable_const_prop,
             enable_verified_bound_simp,
             &mut stats,
@@ -564,18 +617,62 @@ fn stats_change_sum(s: &OptStats) -> usize {
 
 fn collect_const_decls(
     items: &[Item],
-    out: &mut HashMap<String, ConstValue>,
+    out: &mut HashMap<String, Option<ConstValue>>,
     pub_only: bool,
 ) {
     for item in items {
         match &item.kind {
-            ItemKind::Module(m) => collect_const_decls(&m.items, out, pub_only),
-            ItemKind::Const(c) => {
-                if !pub_only || c.is_pub {
-                    if let Some(val) = eval_const_decl_expr(&c.value, &c.ty, out) {
-                        out.insert(c.name.clone(), val);
-                    }
+            ItemKind::Module(m) => {
+                // Nested modules can shadow or redefine const names with different values;
+                // collect with tombstones on collision.
+                let mut nested = HashMap::new();
+                collect_const_decls(&m.items, &mut nested, pub_only);
+                for (k, v) in nested {
+                    out.entry(k)
+                        .and_modify(|slot| {
+                            if *slot != v {
+                                *slot = None;
+                            }
+                        })
+                        .or_insert(v);
                 }
+            }
+            ItemKind::Const(c) if !pub_only || c.is_pub => {
+                let flat: HashMap<String, ConstValue> = out
+                    .iter()
+                    .filter_map(|(k, v)| v.clone().map(|val| (k.clone(), val)))
+                    .collect();
+                let val = eval_const_decl_expr(&c.value, &c.ty, &flat);
+                out.insert(c.name.clone(), val);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_const_i128s_checked(items: &[Item], out: &mut HashMap<String, Option<i128>>) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Module(m) => {
+                let mut nested = HashMap::new();
+                collect_const_i128s_checked(&m.items, &mut nested);
+                for (k, v) in nested {
+                    out.entry(k)
+                        .and_modify(|slot| {
+                            if *slot != v {
+                                *slot = None;
+                            }
+                        })
+                        .or_insert(v);
+                }
+            }
+            ItemKind::Const(c) => {
+                let flat: HashMap<String, i128> = out
+                    .iter()
+                    .filter_map(|(k, v)| v.map(|val| (k.clone(), val)))
+                    .collect();
+                let val = eval_const_i128(&c.value, &flat);
+                out.insert(c.name.clone(), val);
             }
             _ => {}
         }
@@ -1336,8 +1433,14 @@ fn collect_local_bindings_expr(
                 collect_local_bindings_stmts(stmts, aliases, shadowed, local_types);
             }
         }
-        ExprKind::TrustedBlock { body, .. } => {
+        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
             collect_local_bindings_stmts(body, aliases, shadowed, local_types);
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                collect_local_bindings_stmts(&arm.body, aliases, shadowed, local_types);
+            }
+            collect_local_bindings_stmts(fallback, aliases, shadowed, local_types);
         }
         ExprKind::Forall { domain, body, .. } => {
             collect_local_bindings_expr(domain, aliases, shadowed, local_types);
@@ -1719,6 +1822,19 @@ impl AssignScan {
                 block,
                 ..
             } => {
+                // H8: Taking the address of a variable (`Mem.addr_of(x)`) disqualifies it
+                // from single-assign constant propagation so volatile writes aren't dropped!
+                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if matches!(&base.kind, ExprKind::Ident(b) if b == "Mem")
+                        && field == "addr_of"
+                    {
+                        for a in args {
+                            if let Some(root) = expr_root_name(&a.value) {
+                                self.disqualified.insert(root.to_string());
+                            }
+                        }
+                    }
+                }
                 self.scan_expr(callee);
                 for a in args {
                     self.scan_expr(&a.value);
@@ -1807,7 +1923,15 @@ impl AssignScan {
                     self.scan_stmts(stmts, true);
                 }
             }
-            ExprKind::TrustedBlock { body, .. } => self.scan_stmts(body, true),
+            ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+                self.scan_stmts(body, true)
+            }
+            ExprKind::DispatchCpu { arms, fallback } => {
+                for arm in arms {
+                    self.scan_stmts(&arm.body, true);
+                }
+                self.scan_stmts(fallback, true);
+            }
             ExprKind::Forall { var, domain, body } => {
                 self.disqualified.insert(var.clone());
                 self.scan_expr(domain);
@@ -2141,8 +2265,18 @@ fn subst_consts_in_expr(expr: &mut Expr, env: &HashMap<String, Expr>, stats: &mu
                 }
             }
         }
-        ExprKind::TrustedBlock { body, .. } => {
+        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
             for s in body {
+                subst_consts_in_stmt(s, env, stats);
+            }
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                for s in &mut arm.body {
+                    subst_consts_in_stmt(s, env, stats);
+                }
+            }
+            for s in fallback {
                 subst_consts_in_stmt(s, env, stats);
             }
         }
@@ -3013,6 +3147,17 @@ fn fold_expr(
         ExprKind::TrustedBlock { body, .. } => {
             optimize_stmts(body, const_env, shadowed, local_types, false, stats);
         }
+        ExprKind::SaturatingBlock { body } => {
+            // Do not wrap-fold arithmetic inside saturating blocks with non-saturating folder.
+            let empty = HashMap::new();
+            optimize_stmts(body, &empty, shadowed, local_types, false, stats);
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                optimize_stmts(&mut arm.body, const_env, shadowed, local_types, false, stats);
+            }
+            optimize_stmts(fallback, const_env, shadowed, local_types, false, stats);
+        }
         ExprKind::Forall { var, domain, body } => {
             fold_expr(domain, const_env, shadowed, local_types, stats);
             let mut inner_shadow = shadowed.clone();
@@ -3380,6 +3525,8 @@ impl ReachState {
                 }
             }
             ExprKind::InterpolatedString(parts) => {
+                self.reachable_methods.insert("to_str".to_string());
+                self.reachable_methods.insert("to_string".to_string());
                 for p in parts {
                     if let StringPart::Expr(e) = p {
                         self.visit_expr(e);
@@ -3455,7 +3602,15 @@ impl ReachState {
                     self.visit_stmts(stmts);
                 }
             }
-            ExprKind::TrustedBlock { body, .. } => self.visit_stmts(body),
+            ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+                self.visit_stmts(body)
+            }
+            ExprKind::DispatchCpu { arms, fallback } => {
+                for arm in arms {
+                    self.visit_stmts(&arm.body);
+                }
+                self.visit_stmts(fallback);
+            }
             ExprKind::Forall { domain, body, .. } => {
                 self.visit_expr(domain);
                 self.visit_expr(body);

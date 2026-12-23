@@ -116,15 +116,15 @@
     ],
     modules: [
       {
-        name: "std.core.checked",
+        name: "std.core.bits",
         domain: "core",
-        sourceFile: "std/core/checked.dm",
+        sourceFile: "std/core/bits.dm",
         noAlloc: true,
         verified: true,
         summary: "Módulo de ejemplo en modo vista previa (`website/data/stdlib.js` pendiente de fusión).",
         types: [],
-        functions: ["checked_add", "saturating_sub"],
-        snippet: "import std.core.checked\n\nval = checked_add(40, 2)"
+        functions: ["popcount_u64", "clz_u64", "rotl_u64"],
+        snippet: "import std.core.bits\n\nval = bits.popcount_u64(0xFF_u64)"
       }
     ]
   };
@@ -809,8 +809,8 @@
     }
     html += "</div></header>";
 
-    (ch.sections || []).forEach(function (sec) {
-      var secId = sec.id || ("sec-" + Math.random().toString(36).slice(2, 7));
+    (ch.sections || []).forEach(function (sec, sIdx) {
+      var secId = sec.id || ("sec-" + sIdx);
       html += '<section class="doc-section" id="' + escapeHtml(secId) + '">';
       html += '<h2><span>' + renderInlineMarkdown(sec.title, { noLinks: true }) + '</span><a class="section-anchor" href="#guide/' + encodeURIComponent(ch.slug) + "/" + encodeURIComponent(secId) + '" aria-label="Enlace a sección">#</a></h2>';
       (sec.blocks || []).forEach(function (block) {
@@ -840,7 +840,8 @@
     html += '<h2 class="toc-title">En esta página</h2>';
     html += '<ul class="toc-list" id="toc-list">';
     (ch.sections || []).forEach(function (sec, sIdx) {
-      html += '<li><a href="#guide/' + encodeURIComponent(ch.slug) + "/" + encodeURIComponent(sec.id) + '" class="toc-link' + (sIdx === 0 ? " active" : "") + '" data-toc-target="' + escapeHtml(sec.id) + '">' + renderInlineMarkdown(sec.title, { noLinks: true }) + "</a></li>";
+      var secId = sec.id || ("sec-" + sIdx);
+      html += '<li><a href="#guide/' + encodeURIComponent(ch.slug) + "/" + encodeURIComponent(secId) + '" class="toc-link' + (sIdx === 0 ? " active" : "") + '" data-toc-target="' + escapeHtml(secId) + '">' + renderInlineMarkdown(sec.title, { noLinks: true }) + "</a></li>";
     });
     if (ch.quiz && ch.quiz.length) {
       html += '<li><a href="#guide/' + encodeURIComponent(ch.slug) + '/mini-retos" class="toc-link" data-toc-target="mini-retos">✦ Mini-retos (' + ch.quiz.length + ")</a></li>";
@@ -1152,12 +1153,20 @@
   function copyToClipboard(text, btnEl) {
     function markCopied() {
       if (btnEl) {
-        var orig = btnEl.innerHTML;
+        if (!btnEl._origCopyHtml) {
+          btnEl._origCopyHtml = btnEl.innerHTML;
+        }
+        if (btnEl._copyTimer) {
+          clearTimeout(btnEl._copyTimer);
+        }
         btnEl.classList.add("copied");
         btnEl.textContent = "✓ Copiado";
-        setTimeout(function () {
+        btnEl._copyTimer = setTimeout(function () {
           btnEl.classList.remove("copied");
-          btnEl.innerHTML = orig;
+          if (btnEl._origCopyHtml) {
+            btnEl.innerHTML = btnEl._origCopyHtml;
+          }
+          btnEl._copyTimer = null;
         }, 1400);
       }
       showToast("Copiado al portapapeles");
@@ -1232,6 +1241,10 @@
 
     var shell = document.getElementById("app-shell");
     if (!shell) return;
+    if (scrollSpyHandler) {
+      global.removeEventListener("scroll", scrollSpyHandler);
+      scrollSpyHandler = null;
+    }
 
     if (route.view === "guide") {
       var targetSlug = route.param;

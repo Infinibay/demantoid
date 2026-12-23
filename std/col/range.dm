@@ -34,13 +34,11 @@ pub verified total def range_sum_incl(lo: Int64, hi: Int64) -> res: Int64
   requires lo >= 0 && hi >= 0 && hi <= 1000000000
   ensures  res >= 0 && (lo > hi ==> res == 0) && (lo == hi ==> res == lo)
 
-  s = ((hi - lo + 1) * (lo + hi)) / 2
   if lo > hi
     0
-  elsif s < 0
-    0
   else
-    s
+    s = ((hi - lo + 1) * (lo + hi)) / 2
+    if s < 0 then 0 else s end
   end
 end
 
@@ -108,9 +106,9 @@ impl IntRange
 
   pub def overlap?(other: IntRange) -> Bool
     return false if empty? || other.empty?
-    a_end = if @inclusive then @hi + 1 else @hi end
-    b_end = if other.inclusive? then other.hi + 1 else other.hi end
-    @lo < b_end && other.lo < a_end
+    a_last = if @inclusive then @hi else @hi - 1 end
+    b_last = if other.inclusive? then other.hi else other.hi - 1 end
+    @lo <= b_last && other.lo <= a_last
   end
 
   pub def to_array -> Array[Int64]
@@ -151,12 +149,13 @@ impl IntRange
   pub def step_array(step: Int64) -> Array[Int64]
     out = Array[Int64].new
     return out if step <= 0 || empty?
-    end_excl = if @inclusive then @hi + 1 else @hi end
+    last = if @inclusive then @hi else @hi - 1 end
     cur = @lo
-    while cur < end_excl
+    while true
       out.push!(cur)
-      break if end_excl - cur <= step
+      break if cur > Int64::MAX - step
       cur += step
+      break if cur > last
     end
     out
   end
@@ -178,10 +177,11 @@ end
 impl Enumerable[Int64] for IntRange
   pub def each
     return if empty?
-    end_excl = if @inclusive then @hi + 1 else @hi end
+    last = if @inclusive then @hi else @hi - 1 end
     cur = @lo
-    while cur < end_excl
+    while true
       yield cur
+      break if cur == last
       cur += 1
     end
   end
@@ -189,12 +189,12 @@ end
 
 pub def intersect(a: IntRange, b: IntRange) -> Option[IntRange]
   return None if a.empty? || b.empty?
-  a_end = if a.inclusive? then a.hi + 1 else a.hi end
-  b_end = if b.inclusive? then b.hi + 1 else b.hi end
+  a_last = if a.inclusive? then a.hi else a.hi - 1 end
+  b_last = if b.inclusive? then b.hi else b.hi - 1 end
   lo = if a.lo >= b.lo then a.lo else b.lo end
-  hi = if a_end <= b_end then a_end else b_end end
-  if lo < hi
-    Some(IntRange.exclusive(lo, hi))
+  hi = if a_last <= b_last then a_last else b_last end
+  if lo <= hi
+    Some(IntRange.inclusive(lo, hi))
   else
     None
   end

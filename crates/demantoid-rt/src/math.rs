@@ -197,45 +197,77 @@ pub(crate) fn format_f64_g6(v: f64) -> String {
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_rt_str_parse_f64(s: *const DmStr) -> f64 {
+    if s.is_null() {
+        return 0.0;
+    }
     let t = dm_str_trim(*s);
     let bytes = t.as_slice();
     if bytes.is_empty() {
         return 0.0;
     }
-    let mut cleaned = Vec::with_capacity(bytes.len());
+    // Extract the leading ASCII float prefix (ignoring numeric `_` separators) into a
+    // stack buffer (spilling to Vec only if > 128 bytes) so multi-byte UTF-8 never slices
+    // mid-char and long decimal/scientific literals are never truncated.
+    let mut stack_buf = [0u8; 128];
+    let mut heap_buf: Option<Vec<u8>> = None;
+    let mut n = 0usize;
+    let mut has_alpha = false;
     for &b in bytes {
-        if b != b'_' {
-            cleaned.push(b);
+        if b == b'_' {
+            continue;
+        }
+        if b.is_ascii_digit()
+            || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E')
+            || b.is_ascii_alphabetic()
+        {
+            if b.is_ascii_alphabetic() && !matches!(b, b'e' | b'E') {
+                has_alpha = true;
+            }
+            if let Some(ref mut v) = heap_buf {
+                v.push(b);
+            } else if n < stack_buf.len() {
+                stack_buf[n] = b;
+                n += 1;
+            } else {
+                let mut v = Vec::with_capacity(bytes.len());
+                v.extend_from_slice(&stack_buf[..n]);
+                v.push(b);
+                heap_buf = Some(v);
+            }
+        } else {
+            break;
         }
     }
-    if cleaned.is_empty() {
+    let slice: &[u8] = match &heap_buf {
+        Some(v) => v.as_slice(),
+        None => &stack_buf[..n],
+    };
+    if slice.is_empty() {
         return 0.0;
     }
-    let Ok(text) = core::str::from_utf8(&cleaned) else {
+    let Ok(text) = core::str::from_utf8(slice) else {
         return 0.0;
     };
     if let Ok(v) = text.parse::<f64>() {
         return v;
     }
-    // Match C strtod prefix-parsing behavior for trailing non-numeric characters.
-    let mut best = 0.0;
-    for end in (1..=text.len()).rev() {
-        if let Ok(v) = text[..end].parse::<f64>() {
-            best = v;
-            break;
+    // Match C strtod prefix-parsing behavior for trailing ASCII letters (e.g. "3.5px").
+    if has_alpha || slice.len() > 1 {
+        for end in (1..slice.len()).rev() {
+            if let Ok(v) = text[..end].parse::<f64>() {
+                return v;
+            }
         }
     }
-    best
+    0.0
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn dm_rt_f64_format(out: *mut DmString, v: f64, mut prec: i32) {
-    if prec < 0 {
-        prec = 0;
+pub unsafe extern "C" fn dm_rt_f64_format(out: *mut DmString, v: f64, prec: i32) {
+    if out.is_null() {
+        return;
     }
-    if prec > 18 {
-        prec = 18;
-    }
+    let prec = prec.clamp(0, 18);
     let formatted = if v.is_nan() {
         "nan".to_string()
     } else if v.is_infinite() {
@@ -248,7 +280,7 @@ pub unsafe extern "C" fn dm_rt_f64_format(out: *mut DmString, v: f64, mut prec: 
         format!("{:.*}", prec as usize, v)
     };
     if formatted.is_empty() {
-        *out = dm_string_from_static(b"\0".as_ptr() as *const c_char, 0);
+        *out = dm_string_from_static(c"".as_ptr(), 0);
     } else {
         *out = dm_string_from_bytes(formatted.as_ptr() as *const c_char, formatted.len());
     }
