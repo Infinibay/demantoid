@@ -4524,6 +4524,125 @@ end
             &VerifyOptions::default(),
         )
         .expect_err("Bug #9b: `.to_i64` wraps UInt64::MAX to -1 and MUST NOT be treated as lossless in SeqSum");
+
+        // Follow-up #34 Hole 1a: transitive non-`!` self-mutation inside a `do` block MUST fail
+        let hole1a_transitive_block = r#"
+module Hole1aTransitiveBlock
+
+struct Inner[const N: Size]
+  len: Size
+  invariant @len <= N
+end
+
+impl[const N: Size] Inner[N]
+  verified total def reset!
+    @len = 0
+  end
+end
+
+struct Outer
+  buf: Inner[4]
+end
+
+impl Outer
+  def corrupt_leaf
+    @buf.len = 999
+  end
+
+  def corrupt_wrap
+    corrupt_leaf
+  end
+
+  verified total def attack!
+    4.times do
+      @buf.reset!()
+      corrupt_wrap
+    end
+  end
+end
+"#;
+        verify_program(
+            &check_str(hole1a_transitive_block).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Hole 1a: transitive non-`!` self-mutation inside `do` block MUST fail");
+
+        // Follow-up #34 Hole 1b: direct call to non-`!` self-mutating method MUST havoc `self` and fail
+        let hole1b_direct_non_bang = r#"
+module Hole1bDirectNonBang
+
+struct Inner[const N: Size]
+  len: Size
+  invariant @len <= N
+end
+
+struct Outer
+  buf: Inner[4]
+end
+
+impl Outer
+  def corrupt_leaf
+    @buf.len = 999
+  end
+
+  verified total def attack!
+    corrupt_leaf
+  end
+end
+"#;
+        verify_program(
+            &check_str(hole1b_direct_non_bang).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Hole 1b: direct call to non-`!` self-mutating method MUST havoc `self` and fail");
+
+        // Follow-up #34 Hole 2a: `IfCond::Binding` with `or next` inside `while` loop MUST fail termination
+        let hole2a_if_bind_next = r#"
+module Hole2aIfBindNext
+
+verified total def inf_if_bind_next(n: Size, opt: Size?) -> res: Size
+  requires n >= 1
+  ensures  res == n
+
+  i: Size = 0
+  while i < n
+    invariant i <= n
+    decreases n - i
+
+    if x = (opt or next)
+      i += 1
+    else
+      i += 1
+    end
+  end
+  i
+end
+"#;
+        verify_program(
+            &check_str(hole2a_if_bind_next).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Hole 2a: `if x = (opt or next)` inside `while` loop MUST fail termination");
+
+        // Follow-up #34 Hole 2b: `IfCond::Binding` with `or return 999` MUST fail `ensures res == 0`
+        let hole2b_if_bind_ret = r#"
+module Hole2bIfBindRet
+
+verified total def bad_if_bind_ret(opt: Int64?) -> res: Int64
+  ensures res == 0
+
+  if x = (opt or return 999)
+    0
+  else
+    0
+  end
+end
+"#;
+        verify_program(
+            &check_str(hole2b_if_bind_ret).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("Hole 2b: `if x = (opt or return 999)` MUST fail `ensures res == 0`");
     }
 
     #[test]

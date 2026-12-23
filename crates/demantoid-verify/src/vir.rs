@@ -980,6 +980,37 @@ impl<'a> VirLowerer<'a> {
         let local_start = all_entries.len();
         Self::collect_fn_entries(&self.checked.program.items, &mut all_entries);
 
+        // Pass 0: compute the transitive fixed-point closure of methods that mutate `self`
+        // (either directly via `@field = ...` / `!` methods, or transitively by calling
+        // another mutating method on `self` or a field of `self`, even without `!` suffix).
+        for entry in &all_entries {
+            let f = entry.decl;
+            if entry.owner_ty.is_some()
+                && (f.name.ends_with('!') || body_mutates_field_ref(f.body.as_ref()))
+            {
+                self.mutating_self_fns.insert(entry.full_name.clone());
+                self.mutating_self_fns.insert(f.name.clone());
+            }
+        }
+        loop {
+            let mut changed = false;
+            for entry in &all_entries {
+                if entry.owner_ty.is_none() || self.mutating_self_fns.contains(&entry.full_name) {
+                    continue;
+                }
+                if let Some(body) = entry.decl.body.as_ref() {
+                    if body_calls_mutating_self_fn(body, &self.mutating_self_fns) {
+                        self.mutating_self_fns.insert(entry.full_name.clone());
+                        self.mutating_self_fns.insert(entry.decl.name.clone());
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
         // Pass 1: build summaries for all verified/total/spec functions (and contracted/trusted fns for call-site requires)
         for entry in &all_entries {
             let f = entry.decl;
@@ -988,12 +1019,6 @@ impl<'a> VirLowerer<'a> {
                 && f.modifiers.trusted_reason.is_none();
             if is_verifiable && f.body.is_some() {
                 self.verified_fns.insert(entry.full_name.clone());
-            }
-            if entry.owner_ty.is_some()
-                && (f.name.ends_with('!') || body_mutates_field_ref(f.body.as_ref()))
-            {
-                self.mutating_self_fns.insert(entry.full_name.clone());
-                self.mutating_self_fns.insert(f.name.clone());
             }
             let is_trusted_contracted = f.modifiers.trusted_reason.is_some()
                 && (!f.contracts.is_empty() || self.has_refined_params(f));
@@ -2034,7 +2059,9 @@ impl<'a> VirLowerer<'a> {
         if let Some(owner_ty) = entry.owner_ty {
             let vty = self.vir_type(owner_ty);
             params.push(("self".to_string(), vty));
-            let self_mut = f.name.ends_with('!') || body_mutates_field_ref(f.body.as_ref());
+            let self_mut = f.name.ends_with('!')
+                || body_mutates_field_ref(f.body.as_ref())
+                || self.mutating_self_fns.contains(&entry.full_name);
             let mode = if self_mut {
                 ParamMode::Mut
             } else {
@@ -2222,7 +2249,9 @@ impl<'a> VirLowerer<'a> {
         if let Some(owner_ty) = entry.owner_ty {
             let vty = self.vir_type(owner_ty);
             params.push(("self".to_string(), vty));
-            let self_mut = f.name.ends_with('!') || body_mutates_field_ref(f.body.as_ref());
+            let self_mut = f.name.ends_with('!')
+                || body_mutates_field_ref(f.body.as_ref())
+                || self.mutating_self_fns.contains(&entry.full_name);
             if self_mut {
                 mut_params.push("self".to_string());
                 mut_struct_params.push(("self".to_string(), owner_ty));
@@ -2944,9 +2973,17 @@ impl<'a> VirLowerer<'a> {
                 if !invariants.is_empty() {
                     let mut iter_mod = HashSet::new();
                     let mut break_mod = HashSet::new();
-                    collect_modified_vars_in_expr(cond, &mut iter_mod);
-                    let (_, body_has_break) =
-                        collect_backedge_modified_vars(body, &mut iter_mod, &mut break_mod);
+                    collect_modified_vars_in_expr_with_muts(
+                        cond,
+                        Some(&self.mutating_self_fns),
+                        &mut iter_mod,
+                    );
+                    let (_, body_has_break) = collect_backedge_modified_vars_with_muts(
+                        body,
+                        Some(&self.mutating_self_fns),
+                        &mut iter_mod,
+                        &mut break_mod,
+                    );
                     let (cond_has_break, _) = expr_scan_loop_ctrl(cond);
                     let has_break = body_has_break || cond_has_break;
 
@@ -2973,8 +3010,16 @@ impl<'a> VirLowerer<'a> {
                         (e_env, hyps)
                     } else {
                         let mut all_mod = HashSet::new();
-                        collect_modified_vars_in_expr(cond, &mut all_mod);
-                        collect_modified_vars_in_stmts(body, &mut all_mod);
+                        collect_modified_vars_in_expr_with_muts(
+                            cond,
+                            Some(&self.mutating_self_fns),
+                            &mut all_mod,
+                        );
+                        collect_modified_vars_in_stmts_with_muts(
+                            body,
+                            Some(&self.mutating_self_fns),
+                            &mut all_mod,
+                        );
                         let mut e_env = env.clone();
                         for v in &all_mod {
                             e_env.insert(
@@ -3073,8 +3118,16 @@ impl<'a> VirLowerer<'a> {
                     }
                 } else {
                     let mut modified = HashSet::new();
-                    collect_modified_vars_in_expr(cond, &mut modified);
-                    collect_modified_vars_in_stmts(body, &mut modified);
+                    collect_modified_vars_in_expr_with_muts(
+                        cond,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
+                    collect_modified_vars_in_stmts_with_muts(
+                        body,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
                     let mut next_env = env.clone();
                     for v in &modified {
                         next_env.insert(
@@ -3105,8 +3158,16 @@ impl<'a> VirLowerer<'a> {
             }
             StmtKind::For { iter, body, .. } => {
                 let mut modified = HashSet::new();
-                collect_modified_vars_in_expr(iter, &mut modified);
-                collect_modified_vars_in_stmts(body, &mut modified);
+                collect_modified_vars_in_expr_with_muts(
+                    iter,
+                    Some(&self.mutating_self_fns),
+                    &mut modified,
+                );
+                collect_modified_vars_in_stmts_with_muts(
+                    body,
+                    Some(&self.mutating_self_fns),
+                    &mut modified,
+                );
                 let mut next_env = env.clone();
                 for v in &modified {
                     next_env.insert(v.clone(), VirExpr::Opaque(self.fresh_tmp(&format!("loop_{v}"))));
@@ -3133,7 +3194,11 @@ impl<'a> VirLowerer<'a> {
             }
             StmtKind::Defer(body) => {
                 let mut modified = HashSet::new();
-                collect_modified_vars_in_stmts(body, &mut modified);
+                collect_modified_vars_in_stmts_with_muts(
+                    body,
+                    Some(&self.mutating_self_fns),
+                    &mut modified,
+                );
                 if modified.is_empty() {
                     self.lower_stmts_cps(
                         rest,
@@ -3362,7 +3427,14 @@ impl<'a> VirLowerer<'a> {
                 if !any_ret && !any_loop_ctrl {
                     // Merge modified variables across branches with Ite so `rest` is lowered ONCE!
                     let mut modified = HashSet::new();
-                    collect_modified_vars_in_if(cond, then_branch, elsifs, else_branch.as_deref(), &mut modified);
+                    collect_modified_vars_in_if_with_muts(
+                        cond,
+                        then_branch,
+                        elsifs,
+                        else_branch.as_deref(),
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
                     if modified.is_empty() {
                         return self.lower_stmts_cps(
                             rest,
@@ -3434,9 +3506,17 @@ impl<'a> VirLowerer<'a> {
                         || arms.iter().any(|arm| stmts_can_loop_ctrl(&arm.body)));
                 if !any_ret && !any_loop_ctrl {
                     let mut modified = HashSet::new();
-                    collect_modified_vars_in_expr(scrutinee, &mut modified);
+                    collect_modified_vars_in_expr_with_muts(
+                        scrutinee,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
                     for arm in arms {
-                        collect_modified_vars_in_stmts(&arm.body, &mut modified);
+                        collect_modified_vars_in_stmts_with_muts(
+                            &arm.body,
+                            Some(&self.mutating_self_fns),
+                            &mut modified,
+                        );
                     }
                     if modified.is_empty() {
                         return self.lower_stmts_cps(
@@ -3657,11 +3737,12 @@ impl<'a> VirLowerer<'a> {
                     ..
                 }) => {
                     let mut modified = HashSet::new();
-                    collect_modified_vars_in_if(
+                    collect_modified_vars_in_if_with_muts(
                         cond,
                         then_branch,
                         elsifs,
                         else_branch.as_deref(),
+                        Some(&self.mutating_self_fns),
                         &mut modified,
                     );
                     if !modified.is_empty() {
@@ -3678,16 +3759,32 @@ impl<'a> VirLowerer<'a> {
                 }
                 StmtKind::While { cond, body, .. } => {
                     let mut modified = HashSet::new();
-                    collect_modified_vars_in_expr(cond, &mut modified);
-                    collect_modified_vars_in_stmts(body, &mut modified);
+                    collect_modified_vars_in_expr_with_muts(
+                        cond,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
+                    collect_modified_vars_in_stmts_with_muts(
+                        body,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
                     for v in modified {
                         cur_env.insert(v.clone(), VirExpr::Opaque(self.fresh_tmp(&format!("loop_{v}"))));
                     }
                 }
                 StmtKind::For { iter, body, .. } => {
                     let mut modified = HashSet::new();
-                    collect_modified_vars_in_expr(iter, &mut modified);
-                    collect_modified_vars_in_stmts(body, &mut modified);
+                    collect_modified_vars_in_expr_with_muts(
+                        iter,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
+                    collect_modified_vars_in_stmts_with_muts(
+                        body,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
                     for v in modified {
                         cur_env.insert(v.clone(), VirExpr::Opaque(self.fresh_tmp(&format!("loop_{v}"))));
                     }
@@ -3695,7 +3792,11 @@ impl<'a> VirLowerer<'a> {
                 StmtKind::Expr(e) => {
                     self.havoc_mut_calls_in_expr(e, &mut cur_env);
                     let mut modified = HashSet::new();
-                    collect_modified_vars_in_expr(e, &mut modified);
+                    collect_modified_vars_in_expr_with_muts(
+                        e,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
                     for v in modified {
                         cur_env.insert(v.clone(), VirExpr::Opaque(self.fresh_tmp(&format!("mut_{v}"))));
                     }
@@ -4424,8 +4525,10 @@ impl<'a> VirLowerer<'a> {
             };
             VirExpr::ite(c_v, t_v, e_v)
         };
-        if let IfCond::Expr(e) = cond {
-            if expr_can_return(e) || (loop_kont.is_some() && expr_can_loop_ctrl(e)) {
+        match cond {
+            IfCond::Expr(e)
+                if expr_can_return(e) || (loop_kont.is_some() && expr_can_loop_ctrl(e)) =>
+            {
                 return self.lower_value_then(
                     e,
                     env,
@@ -4436,6 +4539,31 @@ impl<'a> VirLowerer<'a> {
                     &|c_v, _, after_env, _| lower_branches(c_v, after_env, after_env),
                 );
             }
+            IfCond::Binding { pattern, value }
+                if expr_can_return(value) || (loop_kont.is_some() && expr_can_loop_ctrl(value)) =>
+            {
+                return self.lower_value_then(
+                    value,
+                    env,
+                    var_types,
+                    default_val,
+                    on_return,
+                    loop_kont,
+                    &|_val, _, after_env, _| {
+                        let mut then_env = after_env.clone();
+                        let mut bound = Vec::new();
+                        collect_pattern_idents(pattern, &mut bound);
+                        for name in bound {
+                            then_env.insert(
+                                name.clone(),
+                                VirExpr::Opaque(self.fresh_tmp(&format!("bind_{name}"))),
+                            );
+                        }
+                        lower_branches(self.opaque_bool("if_bind"), &then_env, after_env)
+                    },
+                );
+            }
+            _ => {}
         }
         let (c_v, then_env) = self.lower_if_cond_env(cond, env, var_types);
         let mut else_init_env = env.clone();
@@ -4692,7 +4820,11 @@ impl<'a> VirLowerer<'a> {
                             if let ExprKind::FieldRef(fname) = &base.kind {
                                 let args_touch_self = args.iter().any(|a| {
                                     let mut m = HashSet::new();
-                                    collect_modified_vars_in_expr(&a.value, &mut m);
+                                    collect_modified_vars_in_expr_with_muts(
+                                        &a.value,
+                                        Some(&self.mutating_self_fns),
+                                        &mut m,
+                                    );
                                     m.contains("self")
                                         || matches!(
                                             &a.value.kind,
@@ -4777,9 +4909,17 @@ impl<'a> VirLowerer<'a> {
                 // whose ONLY mutations to `self` are verified, precondition-free method calls on `@field`.
                 if let Some(b) = block {
                     let mut outer_mod = HashSet::new();
-                    collect_modified_vars_in_expr(callee, &mut outer_mod);
+                    collect_modified_vars_in_expr_with_muts(
+                        callee,
+                        Some(&self.mutating_self_fns),
+                        &mut outer_mod,
+                    );
                     for a in args {
-                        collect_modified_vars_in_expr(&a.value, &mut outer_mod);
+                        collect_modified_vars_in_expr_with_muts(
+                            &a.value,
+                            Some(&self.mutating_self_fns),
+                            &mut outer_mod,
+                        );
                     }
                     let callee_touches_self = outer_mod.contains("self")
                         || matches!(
@@ -4942,7 +5082,11 @@ impl<'a> VirLowerer<'a> {
             StmtKind::Proof(_) => true,
             _ => {
                 let mut m = HashSet::new();
-                collect_modified_vars_in_stmts(std::slice::from_ref(stmt), &mut m);
+                collect_modified_vars_in_stmts_with_muts(
+                    std::slice::from_ref(stmt),
+                    Some(&self.mutating_self_fns),
+                    &mut m,
+                );
                 !m.contains("self")
             }
         }
@@ -5086,7 +5230,11 @@ impl<'a> VirLowerer<'a> {
             | ExprKind::FieldRef(_) => true,
             _ => {
                 let mut m = HashSet::new();
-                collect_modified_vars_in_expr(expr, &mut m);
+                collect_modified_vars_in_expr_with_muts(
+                    expr,
+                    Some(&self.mutating_self_fns),
+                    &mut m,
+                );
                 !m.contains("self")
             }
         }
@@ -5140,9 +5288,9 @@ impl<'a> VirLowerer<'a> {
                         }
                     }
                 }
-                // Mutating method call (`obj.foo!(...)`) may mutate `obj`
+                // Mutating method call (`obj.foo!(...)` or transitively self-mutating method) may mutate `obj`
                 if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
-                    if field.ends_with('!') {
+                    if field.ends_with('!') || self.is_mutating_method_name(field) {
                         if let Some(root) = extract_root_ident(base) {
                             env.insert(
                                 root.clone(),
@@ -5150,10 +5298,24 @@ impl<'a> VirLowerer<'a> {
                             );
                         }
                     }
+                } else if let ExprKind::Ident(name) = &callee.kind {
+                    if (name.ends_with('!') || self.is_mutating_method_name(name))
+                        && (self.current_var_type_exprs.borrow().contains_key("self")
+                            || env.contains_key("self"))
+                    {
+                        env.insert(
+                            "self".to_string(),
+                            VirExpr::Opaque(self.fresh_tmp("mutself_self")),
+                        );
+                    }
                 }
                 if let Some(b) = block {
                     let mut modified = HashSet::new();
-                    collect_modified_vars_in_stmts(&b.body, &mut modified);
+                    collect_modified_vars_in_stmts_with_muts(
+                        &b.body,
+                        Some(&self.mutating_self_fns),
+                        &mut modified,
+                    );
                     for v in modified {
                         env.insert(
                             v.clone(),
@@ -5169,8 +5331,33 @@ impl<'a> VirLowerer<'a> {
             ExprKind::Unary { expr: inner, .. } | ExprKind::Spread(inner) => {
                 self.havoc_mut_calls_in_expr(inner, env);
             }
-            ExprKind::FieldAccess { base, .. } | ExprKind::Path { base, .. } => {
+            ExprKind::FieldAccess { base, field, .. } => {
                 self.havoc_mut_calls_in_expr(base, env);
+                // Zero-arg mutating method call syntax (`obj.foo!` or `self.corrupt_leaf`)
+                if field.ends_with('!') || self.is_mutating_method_on_expr(base, field) {
+                    if let Some(root) = extract_root_ident(base) {
+                        env.insert(
+                            root.clone(),
+                            VirExpr::Opaque(self.fresh_tmp(&format!("mutmethod_{root}"))),
+                        );
+                    }
+                }
+            }
+            ExprKind::Path { base, .. } => {
+                self.havoc_mut_calls_in_expr(base, env);
+            }
+            ExprKind::Ident(name) => {
+                // Zero-arg bare method call syntax on `self` (e.g. `corrupt_leaf`)
+                if (name.ends_with('!') || self.is_mutating_method_name(name))
+                    && !env.contains_key(name)
+                    && (self.current_var_type_exprs.borrow().contains_key("self")
+                        || env.contains_key("self"))
+                {
+                    env.insert(
+                        "self".to_string(),
+                        VirExpr::Opaque(self.fresh_tmp("mutself_self")),
+                    );
+                }
             }
             ExprKind::Index { base, index } => {
                 self.havoc_mut_calls_in_expr(base, env);
@@ -5216,7 +5403,11 @@ impl<'a> VirLowerer<'a> {
                     }
                     OrFallback::Block(stmts) => {
                         let mut modified = HashSet::new();
-                        collect_modified_vars_in_stmts(stmts, &mut modified);
+                        collect_modified_vars_in_stmts_with_muts(
+                            stmts,
+                            Some(&self.mutating_self_fns),
+                            &mut modified,
+                        );
                         for v in modified {
                             env.insert(
                                 v.clone(),
@@ -5229,7 +5420,11 @@ impl<'a> VirLowerer<'a> {
             }
             ExprKind::TrustedBlock { body, .. } => {
                 let mut modified = HashSet::new();
-                collect_modified_vars_in_stmts(body, &mut modified);
+                collect_modified_vars_in_stmts_with_muts(
+                    body,
+                    Some(&self.mutating_self_fns),
+                    &mut modified,
+                );
                 for v in modified {
                     env.insert(
                         v.clone(),
@@ -5239,6 +5434,29 @@ impl<'a> VirLowerer<'a> {
             }
             _ => {}
         }
+    }
+
+    fn is_mutating_method_name(&self, name: &str) -> bool {
+        self.mutating_self_fns.contains(name)
+    }
+
+    fn is_mutating_method_on_expr(&self, base: &Expr, field: &str) -> bool {
+        if !self.mutating_self_fns.contains(field) {
+            return false;
+        }
+        // Avoid confusing a struct field access with an unrelated struct's mutating method name.
+        if let Some((bty, _)) = self.resolve_expr_type_and_const_env(base, &HashMap::new()) {
+            let sname = self.resolve_type_name(&bty);
+            if let Some(st) = self.structs.get(&sname) {
+                if st.fields.iter().any(|f| f.name == field) {
+                    return false;
+                }
+                return self
+                    .mutating_self_fns
+                    .contains(&format!("{sname}.{field}"));
+            }
+        }
+        true
     }
 
     fn resolve_call_args(
@@ -6252,9 +6470,17 @@ impl<'a> VirLowerer<'a> {
                     if !invariants.is_empty() || !decreases_clauses.is_empty() {
                         let mut iter_mod = HashSet::new();
                         let mut break_mod = HashSet::new();
-                        collect_modified_vars_in_expr(cond, &mut iter_mod);
-                        let (_, body_has_break) =
-                            collect_backedge_modified_vars(body, &mut iter_mod, &mut break_mod);
+                        collect_modified_vars_in_expr_with_muts(
+                            cond,
+                            Some(&self.mutating_self_fns),
+                            &mut iter_mod,
+                        );
+                        let (_, body_has_break) = collect_backedge_modified_vars_with_muts(
+                            body,
+                            Some(&self.mutating_self_fns),
+                            &mut iter_mod,
+                            &mut break_mod,
+                        );
                         let (cond_has_break, cond_has_next) = expr_scan_loop_ctrl(cond);
                         let has_break = body_has_break || cond_has_break;
 
@@ -7787,19 +8013,21 @@ fn extract_sum_field_lambda(expr: &Expr) -> Option<Option<String>> {
 
 /// Collect variables modified on paths that can reach the loop back-edge (`iter_mod`)
 /// vs paths that reach `break` (`break_mod`). Returns `(always_exits_loop, has_break)`.
-fn collect_backedge_modified_vars(
+fn collect_backedge_modified_vars_with_muts(
     stmts: &[Stmt],
+    mut_fns: Option<&HashSet<String>>,
     iter_mod: &mut HashSet<String>,
     break_mod: &mut HashSet<String>,
 ) -> (bool, bool) {
     let (exits, has_break, _) =
-        collect_backedge_modified_vars_inner(stmts, iter_mod, break_mod);
+        collect_backedge_modified_vars_inner(stmts, mut_fns, iter_mod, break_mod);
     (exits, has_break)
 }
 
 /// Returns `(always_exits_loop_or_continues, has_break, has_next)`.
 fn collect_backedge_modified_vars_inner(
     stmts: &[Stmt],
+    mut_fns: Option<&HashSet<String>>,
     iter_mod: &mut HashSet<String>,
     break_mod: &mut HashSet<String>,
 ) -> (bool, bool, bool) {
@@ -7827,7 +8055,7 @@ fn collect_backedge_modified_vars_inner(
                         return (true, has_break, has_next);
                     }
                     Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) => {
-                        collect_modified_vars_in_expr(c, &mut path_mod);
+                        collect_modified_vars_in_expr_with_muts(c, mut_fns, &mut path_mod);
                         let (cb, cn) = expr_scan_loop_ctrl(c);
                         if cb {
                             has_break = true;
@@ -7848,7 +8076,7 @@ fn collect_backedge_modified_vars_inner(
                         return (true, true, has_next);
                     }
                     Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) => {
-                        collect_modified_vars_in_expr(c, &mut path_mod);
+                        collect_modified_vars_in_expr_with_muts(c, mut_fns, &mut path_mod);
                         let (_, cn) = expr_scan_loop_ctrl(c);
                         if cn {
                             has_next = true;
@@ -7866,7 +8094,7 @@ fn collect_backedge_modified_vars_inner(
                         return (true, has_break, true);
                     }
                     Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) => {
-                        collect_modified_vars_in_expr(c, &mut path_mod);
+                        collect_modified_vars_in_expr_with_muts(c, mut_fns, &mut path_mod);
                         let (cb, _) = expr_scan_loop_ctrl(c);
                         if cb {
                             has_break = true;
@@ -7888,7 +8116,7 @@ fn collect_backedge_modified_vars_inner(
             }) => {
                 match cond.as_ref() {
                     IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
-                        collect_modified_vars_in_expr(e, &mut path_mod);
+                        collect_modified_vars_in_expr_with_muts(e, mut_fns, &mut path_mod);
                         let (cb, cn) = expr_scan_loop_ctrl(e);
                         if cb {
                             has_break = true;
@@ -7904,8 +8132,12 @@ fn collect_backedge_modified_vars_inner(
                 let mut surviving_mods = HashSet::new();
 
                 let mut tb_iter = HashSet::new();
-                let (tb_exits, tb_brk, tb_nxt) =
-                    collect_backedge_modified_vars_inner(then_branch, &mut tb_iter, break_mod);
+                let (tb_exits, tb_brk, tb_nxt) = collect_backedge_modified_vars_inner(
+                    then_branch,
+                    mut_fns,
+                    &mut tb_iter,
+                    break_mod,
+                );
                 if tb_brk {
                     has_break = true;
                     break_mod.extend(path_mod.iter().cloned());
@@ -7924,7 +8156,7 @@ fn collect_backedge_modified_vars_inner(
                 for (ec, eb) in elsifs {
                     match ec {
                         IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
-                            collect_modified_vars_in_expr(e, &mut path_mod);
+                            collect_modified_vars_in_expr_with_muts(e, mut_fns, &mut path_mod);
                             let (cb, cn) = expr_scan_loop_ctrl(e);
                             if cb {
                                 has_break = true;
@@ -7938,7 +8170,7 @@ fn collect_backedge_modified_vars_inner(
                     }
                     let mut eb_iter = HashSet::new();
                     let (eb_exits, eb_brk, eb_nxt) =
-                        collect_backedge_modified_vars_inner(eb, &mut eb_iter, break_mod);
+                        collect_backedge_modified_vars_inner(eb, mut_fns, &mut eb_iter, break_mod);
                     if eb_brk {
                         has_break = true;
                         break_mod.extend(path_mod.iter().cloned());
@@ -7958,7 +8190,7 @@ fn collect_backedge_modified_vars_inner(
                 if let Some(eb) = else_branch {
                     let mut el_iter = HashSet::new();
                     let (el_exits, el_brk, el_nxt) =
-                        collect_backedge_modified_vars_inner(eb, &mut el_iter, break_mod);
+                        collect_backedge_modified_vars_inner(eb, mut_fns, &mut el_iter, break_mod);
                     if el_brk {
                         has_break = true;
                         break_mod.extend(path_mod.iter().cloned());
@@ -7986,7 +8218,7 @@ fn collect_backedge_modified_vars_inner(
                 kind: ExprKind::Match { scrutinee, arms },
                 ..
             }) => {
-                collect_modified_vars_in_expr(scrutinee, &mut path_mod);
+                collect_modified_vars_in_expr_with_muts(scrutinee, mut_fns, &mut path_mod);
                 let (sb, sn) = expr_scan_loop_ctrl(scrutinee);
                 if sb {
                     has_break = true;
@@ -8007,8 +8239,12 @@ fn collect_backedge_modified_vars_inner(
                         has_irrefutable = true;
                     }
                     let mut a_iter = HashSet::new();
-                    let (a_exits, a_brk, a_nxt) =
-                        collect_backedge_modified_vars_inner(&arm.body, &mut a_iter, break_mod);
+                    let (a_exits, a_brk, a_nxt) = collect_backedge_modified_vars_inner(
+                        &arm.body,
+                        mut_fns,
+                        &mut a_iter,
+                        break_mod,
+                    );
                     if a_brk {
                         has_break = true;
                         break_mod.extend(path_mod.iter().cloned());
@@ -8033,7 +8269,11 @@ fn collect_backedge_modified_vars_inner(
                 path_mod.extend(surviving_mods);
             }
             _ => {
-                collect_modified_vars_in_stmts(std::slice::from_ref(stmt), &mut path_mod);
+                collect_modified_vars_in_stmts_with_muts(
+                    std::slice::from_ref(stmt),
+                    mut_fns,
+                    &mut path_mod,
+                );
                 let (sb, sn) = stmts_scan_loop_ctrl(std::slice::from_ref(stmt));
                 if sb {
                     has_break = true;
@@ -8164,22 +8404,41 @@ fn body_mutates_field_ref(body: Option<&FnBody>) -> bool {
     modified.contains("self")
 }
 
+fn body_calls_mutating_self_fn(body: &FnBody, mut_fns: &HashSet<String>) -> bool {
+    let mut modified = HashSet::new();
+    match body {
+        FnBody::Expr(e) => collect_modified_vars_in_expr_with_muts(e, Some(mut_fns), &mut modified),
+        FnBody::Block(stmts) => {
+            collect_modified_vars_in_stmts_with_muts(stmts, Some(mut_fns), &mut modified)
+        }
+    }
+    modified.contains("self")
+}
+
 fn collect_modified_vars_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+    collect_modified_vars_in_stmts_with_muts(stmts, None, out);
+}
+
+fn collect_modified_vars_in_stmts_with_muts(
+    stmts: &[Stmt],
+    mut_fns: Option<&HashSet<String>>,
+    out: &mut HashSet<String>,
+) {
     for stmt in stmts {
         match &stmt.kind {
-            StmtKind::Expr(e) => collect_modified_vars_in_expr(e, out),
+            StmtKind::Expr(e) => collect_modified_vars_in_expr_with_muts(e, mut_fns, out),
             StmtKind::TypedLet { name, value, .. } => {
                 out.insert(name.clone());
-                collect_modified_vars_in_expr(value, out);
+                collect_modified_vars_in_expr_with_muts(value, mut_fns, out);
             }
             StmtKind::Assign { target, value, .. } => {
-                collect_modified_vars_in_expr(value, out);
+                collect_modified_vars_in_expr_with_muts(value, mut_fns, out);
                 match target {
                     AssignTarget::Expr(lhs) => {
                         if let Some(root) = extract_root_ident(lhs) {
                             out.insert(root);
                         }
-                        collect_modified_vars_in_expr(lhs, out);
+                        collect_modified_vars_in_expr_with_muts(lhs, mut_fns, out);
                     }
                     AssignTarget::Tuple(names) => {
                         for n in names {
@@ -8191,7 +8450,7 @@ fn collect_modified_vars_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
                             if let Some(root) = extract_root_ident(lhs) {
                                 out.insert(root);
                             }
-                            collect_modified_vars_in_expr(lhs, out);
+                            collect_modified_vars_in_expr_with_muts(lhs, mut_fns, out);
                         }
                     }
                     AssignTarget::StructFields(fields) => {
@@ -8203,70 +8462,86 @@ fn collect_modified_vars_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
             }
             StmtKind::Return { value, guard } => {
                 if let Some(e) = value {
-                    collect_modified_vars_in_expr(e, out);
+                    collect_modified_vars_in_expr_with_muts(e, mut_fns, out);
                 }
                 if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
-                    collect_modified_vars_in_expr(c, out);
+                    collect_modified_vars_in_expr_with_muts(c, mut_fns, out);
                 }
             }
             StmtKind::Break { guard } | StmtKind::Next { guard } => {
                 if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
-                    collect_modified_vars_in_expr(c, out);
+                    collect_modified_vars_in_expr_with_muts(c, mut_fns, out);
                 }
             }
             StmtKind::While { cond, body, .. } => {
-                collect_modified_vars_in_expr(cond, out);
-                collect_modified_vars_in_stmts(body, out);
+                collect_modified_vars_in_expr_with_muts(cond, mut_fns, out);
+                collect_modified_vars_in_stmts_with_muts(body, mut_fns, out);
             }
             StmtKind::For { iter, body, .. } => {
-                collect_modified_vars_in_expr(iter, out);
-                collect_modified_vars_in_stmts(body, out);
+                collect_modified_vars_in_expr_with_muts(iter, mut_fns, out);
+                collect_modified_vars_in_stmts_with_muts(body, mut_fns, out);
             }
             StmtKind::Defer(body) | StmtKind::Proof(body) => {
-                collect_modified_vars_in_stmts(body, out);
+                collect_modified_vars_in_stmts_with_muts(body, mut_fns, out);
             }
         }
     }
 }
 
-fn collect_modified_vars_in_if(
+fn collect_modified_vars_in_if_with_muts(
     cond: &IfCond,
     then_branch: &[Stmt],
     elsifs: &[(IfCond, Vec<Stmt>)],
     else_branch: Option<&[Stmt]>,
+    mut_fns: Option<&HashSet<String>>,
     out: &mut HashSet<String>,
 ) {
     match cond {
         IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
-            collect_modified_vars_in_expr(e, out);
+            collect_modified_vars_in_expr_with_muts(e, mut_fns, out);
         }
     }
-    collect_modified_vars_in_stmts(then_branch, out);
+    collect_modified_vars_in_stmts_with_muts(then_branch, mut_fns, out);
     for (c, b) in elsifs {
         match c {
             IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
-                collect_modified_vars_in_expr(e, out);
+                collect_modified_vars_in_expr_with_muts(e, mut_fns, out);
             }
         }
-        collect_modified_vars_in_stmts(b, out);
+        collect_modified_vars_in_stmts_with_muts(b, mut_fns, out);
     }
     if let Some(eb) = else_branch {
-        collect_modified_vars_in_stmts(eb, out);
+        collect_modified_vars_in_stmts_with_muts(eb, mut_fns, out);
     }
 }
 
 fn collect_modified_vars_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    collect_modified_vars_in_expr_with_muts(expr, None, out);
+}
+
+fn collect_modified_vars_in_expr_with_muts(
+    expr: &Expr,
+    mut_fns: Option<&HashSet<String>>,
+    out: &mut HashSet<String>,
+) {
     match &expr.kind {
         ExprKind::If {
             cond,
             then_branch,
             elsifs,
             else_branch,
-        } => collect_modified_vars_in_if(cond, then_branch, elsifs, else_branch.as_deref(), out),
+        } => collect_modified_vars_in_if_with_muts(
+            cond,
+            then_branch,
+            elsifs,
+            else_branch.as_deref(),
+            mut_fns,
+            out,
+        ),
         ExprKind::Match { scrutinee, arms } => {
-            collect_modified_vars_in_expr(scrutinee, out);
+            collect_modified_vars_in_expr_with_muts(scrutinee, mut_fns, out);
             for arm in arms {
-                collect_modified_vars_in_stmts(&arm.body, out);
+                collect_modified_vars_in_stmts_with_muts(&arm.body, mut_fns, out);
             }
         }
         ExprKind::Call {
@@ -8275,12 +8550,16 @@ fn collect_modified_vars_in_expr(expr: &Expr, out: &mut HashSet<String>) {
             block,
             ..
         } => {
-            collect_modified_vars_in_expr(callee, out);
+            collect_modified_vars_in_expr_with_muts(callee, mut_fns, out);
             if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
-                if field.ends_with('!') {
+                if field.ends_with('!') || mut_fns.is_some_and(|mf| mf.contains(field)) {
                     if let Some(root) = extract_root_ident(base) {
                         out.insert(root);
                     }
+                }
+            } else if let ExprKind::Ident(name) = &callee.kind {
+                if name.ends_with('!') || mut_fns.is_some_and(|mf| mf.contains(name)) {
+                    out.insert("self".to_string());
                 }
             }
             for a in args {
@@ -8293,70 +8572,85 @@ fn collect_modified_vars_in_expr(expr: &Expr, out: &mut HashSet<String>) {
                         out.insert(root);
                     }
                 }
-                collect_modified_vars_in_expr(&a.value, out);
+                collect_modified_vars_in_expr_with_muts(&a.value, mut_fns, out);
             }
             if let Some(b) = block {
-                collect_modified_vars_in_stmts(&b.body, out);
+                collect_modified_vars_in_stmts_with_muts(&b.body, mut_fns, out);
             }
         }
         ExprKind::Binary { left, right, .. } => {
-            collect_modified_vars_in_expr(left, out);
-            collect_modified_vars_in_expr(right, out);
+            collect_modified_vars_in_expr_with_muts(left, mut_fns, out);
+            collect_modified_vars_in_expr_with_muts(right, mut_fns, out);
         }
         ExprKind::Unary { expr: inner, .. } | ExprKind::Spread(inner) => {
-            collect_modified_vars_in_expr(inner, out);
+            collect_modified_vars_in_expr_with_muts(inner, mut_fns, out);
         }
-        ExprKind::FieldAccess { base, .. } | ExprKind::Path { base, .. } => {
-            collect_modified_vars_in_expr(base, out);
+        ExprKind::FieldAccess { base, field, .. } => {
+            collect_modified_vars_in_expr_with_muts(base, mut_fns, out);
+            if field.ends_with('!') || mut_fns.is_some_and(|mf| mf.contains(field)) {
+                if let Some(root) = extract_root_ident(base) {
+                    out.insert(root);
+                }
+            }
+        }
+        ExprKind::Path { base, .. } => {
+            collect_modified_vars_in_expr_with_muts(base, mut_fns, out);
+        }
+        ExprKind::Ident(name) => {
+            if name.ends_with('!') || mut_fns.is_some_and(|mf| mf.contains(name)) {
+                out.insert("self".to_string());
+            }
         }
         ExprKind::Index { base, index } => {
-            collect_modified_vars_in_expr(base, out);
-            collect_modified_vars_in_expr(index, out);
+            collect_modified_vars_in_expr_with_muts(base, mut_fns, out);
+            collect_modified_vars_in_expr_with_muts(index, mut_fns, out);
         }
         ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) | ExprKind::Yield(elems) => {
             for e in elems {
-                collect_modified_vars_in_expr(e, out);
+                collect_modified_vars_in_expr_with_muts(e, mut_fns, out);
             }
         }
         ExprKind::StructUpdate { base, updates } => {
-            collect_modified_vars_in_expr(base, out);
+            collect_modified_vars_in_expr_with_muts(base, mut_fns, out);
             for (_, v) in updates {
-                collect_modified_vars_in_expr(v, out);
+                collect_modified_vars_in_expr_with_muts(v, mut_fns, out);
             }
         }
         ExprKind::MapLit(entries) => {
             for (k, v) in entries {
-                collect_modified_vars_in_expr(k, out);
-                collect_modified_vars_in_expr(v, out);
+                collect_modified_vars_in_expr_with_muts(k, mut_fns, out);
+                collect_modified_vars_in_expr_with_muts(v, mut_fns, out);
             }
         }
         ExprKind::InterpolatedString(parts) => {
             for p in parts {
                 if let StringPart::Expr(e) = p {
-                    collect_modified_vars_in_expr(e, out);
+                    collect_modified_vars_in_expr_with_muts(e, mut_fns, out);
                 }
             }
         }
         ExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_modified_vars_in_expr(s, out);
+                collect_modified_vars_in_expr_with_muts(s, mut_fns, out);
             }
             if let Some(e) = end {
-                collect_modified_vars_in_expr(e, out);
+                collect_modified_vars_in_expr_with_muts(e, mut_fns, out);
             }
         }
         ExprKind::OrControl { expr, fallback } => {
-            collect_modified_vars_in_expr(expr, out);
+            collect_modified_vars_in_expr_with_muts(expr, mut_fns, out);
             match fallback {
                 OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
-                    collect_modified_vars_in_expr(e, out);
+                    collect_modified_vars_in_expr_with_muts(e, mut_fns, out);
                 }
-                OrFallback::Block(stmts) => collect_modified_vars_in_stmts(stmts, out),
+                OrFallback::Block(stmts) => {
+                    collect_modified_vars_in_stmts_with_muts(stmts, mut_fns, out)
+                }
                 _ => {}
             }
         }
         ExprKind::TrustedBlock { body, .. } => {
-            collect_modified_vars_in_stmts(body, out);
+            collect_modified_vars_in_stmts_with_muts(body, mut_fns, out);
         }
         _ => {}
     }
