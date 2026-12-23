@@ -11,7 +11,7 @@ env:
 
 jobs:
   build-and-test:
-    name: Build, Clippy & Full Test Suite (Ubuntu + LLVM 20)
+    name: Build, Clippy & Full Test Suite (Ubuntu)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -35,19 +35,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Install LLVM 20 toolchain and optional C libraries
+      - name: Install LLVM/Clang toolchain and optional C libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y lsb-release wget software-properties-common gnupg libssl-dev libsqlite3-dev
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          sudo add-apt-repository -y "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-20 main"
-          sudo apt-get update
-          sudo apt-get install -y clang-20 llvm-20
-          sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-20 100
-          sudo update-alternatives --install /usr/bin/opt opt /usr/bin/opt-20 100
-          sudo update-alternatives --install /usr/bin/llc llc /usr/bin/llc-20 100
-          sudo update-alternatives --install /usr/bin/llvm-link llvm-link /usr/bin/llvm-link-20 100
+          sudo apt-get install -y clang llvm libssl-dev libsqlite3-dev
           clang --version
+          opt --version
+          llc --version
+          llvm-link --version
 
       - name: Build pure-Rust runtime & compiler CLI
         run: cargo build --release -p demantoid-rt -p demantoid-cli
