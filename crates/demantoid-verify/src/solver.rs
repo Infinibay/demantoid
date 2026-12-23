@@ -311,6 +311,58 @@ fn unfold_expr(
                 .map(|(k, v)| (k.clone(), unfold_expr(v, fns, active, depth)))
                 .collect(),
         },
+        VirExpr::StructLit { name, fields } => VirExpr::StructLit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), unfold_expr(v, fns, active, depth)))
+                .collect(),
+        },
+        VirExpr::Ctor { tag, args } => VirExpr::Ctor {
+            tag: tag.clone(),
+            args: args
+                .iter()
+                .map(|a| unfold_expr(a, fns, active, depth))
+                .collect(),
+        },
+        VirExpr::IsVariant { expr, tag } => VirExpr::IsVariant {
+            expr: Box::new(unfold_expr(expr, fns, active, depth)),
+            tag: tag.clone(),
+        },
+        VirExpr::CtorArg { expr, tag, index } => VirExpr::CtorArg {
+            expr: Box::new(unfold_expr(expr, fns, active, depth)),
+            tag: tag.clone(),
+            index: *index,
+        },
+        VirExpr::Select { array, index } => VirExpr::Select {
+            array: Box::new(unfold_expr(array, fns, active, depth)),
+            index: Box::new(unfold_expr(index, fns, active, depth)),
+        },
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => VirExpr::Store {
+            array: Box::new(unfold_expr(array, fns, active, depth)),
+            index: Box::new(unfold_expr(index, fns, active, depth)),
+            value: Box::new(unfold_expr(value, fns, active, depth)),
+        },
+        VirExpr::ForallRange { var, lo, hi, body } => VirExpr::ForallRange {
+            var: var.clone(),
+            lo: Box::new(unfold_expr(lo, fns, active, depth)),
+            hi: Box::new(unfold_expr(hi, fns, active, depth)),
+            body: Box::new(unfold_expr(body, fns, active, depth)),
+        },
+        VirExpr::CountBool { array, len, target } => VirExpr::CountBool {
+            array: Box::new(unfold_expr(array, fns, active, depth)),
+            len: Box::new(unfold_expr(len, fns, active, depth)),
+            target: *target,
+        },
+        VirExpr::SeqSum { array, len, field } => VirExpr::SeqSum {
+            array: Box::new(unfold_expr(array, fns, active, depth)),
+            len: Box::new(unfold_expr(len, fns, active, depth)),
+            field: field.clone(),
+        },
         VirExpr::FnCall { name, args } => {
             let u_args: Vec<VirExpr> = args
                 .iter()
@@ -384,7 +436,11 @@ fn collect_call_summaries(
                 }
             }
         }
-        VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => {
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => {
             collect_call_summaries(a, fns, path_cond, out, fresh_id);
         }
         VirExpr::And(a, b) => {
@@ -453,8 +509,48 @@ fn collect_call_summaries(
                 collect_call_summaries(v, fns, path_cond, out, fresh_id);
             }
         }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_call_summaries(v, fns, path_cond, out, fresh_id);
+            }
+        }
+        VirExpr::Ctor { args, .. } => {
+            for a in args {
+                collect_call_summaries(a, fns, path_cond, out, fresh_id);
+            }
+        }
+        VirExpr::Select { array, index } => {
+            collect_call_summaries(array, fns, path_cond, out, fresh_id);
+            collect_call_summaries(index, fns, path_cond, out, fresh_id);
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            collect_call_summaries(array, fns, path_cond, out, fresh_id);
+            collect_call_summaries(index, fns, path_cond, out, fresh_id);
+            collect_call_summaries(value, fns, path_cond, out, fresh_id);
+        }
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            collect_call_summaries(array, fns, path_cond, out, fresh_id);
+            collect_call_summaries(len, fns, path_cond, out, fresh_id);
+        }
+        VirExpr::ForallRange { lo, hi, .. } => {
+            collect_call_summaries(lo, fns, path_cond, out, fresh_id);
+            collect_call_summaries(hi, fns, path_cond, out, fresh_id);
+        }
         _ => {}
     }
+}
+
+#[derive(Clone, Default)]
+struct TheoryState {
+    axiomatized_counts: HashSet<VirExpr>,
+    axiomatized_count_foralls: HashSet<(VirExpr, VirExpr)>,
+    axiomatized_count_selects: HashSet<(VirExpr, VirExpr)>,
+    axiomatized_sums: HashSet<VirExpr>,
+    instantiated_foralls: HashSet<(VirExpr, VirExpr)>,
 }
 
 struct ProofCtx {
@@ -513,7 +609,8 @@ impl ProofCtx {
                 formulas.push(simplify(&VirExpr::not(other), &self.bool_vars));
                 let mut bool_model = HashMap::new();
                 let mut var_subst = HashMap::new();
-                self.refute(formulas, &mut bool_model, &mut var_subst)
+                let mut theory_state = TheoryState::default();
+                self.refute(formulas, &mut bool_model, &mut var_subst, &mut theory_state)
             }
         }
     }
@@ -525,8 +622,10 @@ impl ProofCtx {
         mut formulas: Vec<VirExpr>,
         bool_model: &mut HashMap<String, bool>,
         var_subst: &mut HashMap<String, VirExpr>,
+        theory_state: &mut TheoryState,
     ) -> Result<(), (String, Option<Vec<(String, String)>>)> {
-        // 1. Flatten conjunctions, simplify, eliminate top-level Lets, propagate booleans & simple equalities
+        // 1. Flatten conjunctions, simplify, eliminate top-level Lets, Skolemize negated foralls,
+        //    apply array ROW, CountBool, SeqSum, and forall instantiation axioms.
         loop {
             let mut changed = false;
             let mut next = Vec::with_capacity(formulas.len());
@@ -571,11 +670,32 @@ impl ProofCtx {
                             }
                         }
                     }
+                    // Exact Skolemization of negated universal quantifier:
+                    // `!(forall k in lo..hi: P(k))` <=> `exists k_sk. lo <= k_sk < hi && !P(k_sk)`
+                    VirExpr::Not(inner)
+                        if matches!(inner.as_ref(), VirExpr::ForallRange { .. }) =>
+                    {
+                        if let VirExpr::ForallRange { var, lo, hi, body } = *inner {
+                            let sk = self.fresh_var("sk");
+                            let sk_var = VirExpr::Var(sk);
+                            let mut s = HashMap::new();
+                            s.insert(var, sk_var.clone());
+                            let inst_body = subst_capture_avoiding(&body, &s);
+                            next.push(VirExpr::le(*lo, sk_var.clone()));
+                            next.push(VirExpr::lt(sk_var, *hi));
+                            next.push(VirExpr::not(inst_body));
+                            changed = true;
+                        }
+                    }
                     other => {
                         // Lift any Let outside Ite branches/Or/Implies
                         if let Some((rewritten, lifted_eqs)) = self.lift_one_let(&other) {
                             next.push(rewritten);
                             next.extend(lifted_eqs);
+                            changed = true;
+                        } else if let Some(rewritten) = rewrite_one_select_store(&other) {
+                            // McCarthy Read-Over-Write: `select(store(a, i, v), j)` -> `ite(i == j, v, select(a, j))`
+                            next.push(rewritten);
                             changed = true;
                         } else {
                             next.push(other);
@@ -584,14 +704,252 @@ impl ProofCtx {
                 }
             }
 
-            // Detect equality bindings `x == const` or `x == y` (useful for simplifying nonlinear terms like lo == hi!)
+            // Emit sound CountBool axioms (bounds, Store-update, and forall-implies-zero/cap)
+            let mut count_terms: Vec<VirExpr> = Vec::new();
+            for f in &next {
+                collect_count_bool_terms(f, &mut count_terms);
+            }
+            for cb in &count_terms {
+                if let VirExpr::CountBool { array, len, target } = cb {
+                    if theory_state.axiomatized_counts.insert(cb.clone()) {
+                        // Bounds: 0 <= count <= len (when len >= 0)
+                        next.push(VirExpr::le(VirExpr::int(0), cb.clone()));
+                        next.push(VirExpr::implies(
+                            VirExpr::ge((**len).clone(), VirExpr::int(0)),
+                            VirExpr::le(cb.clone(), (**len).clone()),
+                        ));
+                        // Store-update axiom:
+                        // 0 <= idx < len ==> count(store(a, idx, val), len, target)
+                        //   == count(a, len, target) + (val == target ? 1 : 0) - (select(a, idx) == target ? 1 : 0)
+                        if let VirExpr::Store {
+                            array: inner,
+                            index: idx,
+                            value: val,
+                        } = array.as_ref()
+                        {
+                            let inner_cb = VirExpr::CountBool {
+                                array: inner.clone(),
+                                len: len.clone(),
+                                target: *target,
+                            };
+                            let add_one = VirExpr::ite(
+                                VirExpr::eq((**val).clone(), VirExpr::Bool(*target)),
+                                VirExpr::int(1),
+                                VirExpr::int(0),
+                            );
+                            let sub_one = VirExpr::ite(
+                                VirExpr::eq(
+                                    VirExpr::select((**inner).clone(), (**idx).clone()),
+                                    VirExpr::Bool(*target),
+                                ),
+                                VirExpr::int(1),
+                                VirExpr::int(0),
+                            );
+                            let rhs = VirExpr::sub(VirExpr::add(inner_cb, add_one), sub_one);
+                            let in_bounds = VirExpr::and(
+                                VirExpr::le(VirExpr::int(0), (**idx).clone()),
+                                VirExpr::lt((**idx).clone(), (**len).clone()),
+                            );
+                            next.push(VirExpr::implies(in_bounds, VirExpr::eq(cb.clone(), rhs)));
+                        }
+                        changed = true;
+                    }
+                    // Forall-implies-zero / cap axioms against any positive ForallRange in `next`
+                    let snapshot_foralls: Vec<VirExpr> = next
+                        .iter()
+                        .filter(|f| matches!(f, VirExpr::ForallRange { .. }))
+                        .cloned()
+                        .collect();
+                    for fa in snapshot_foralls {
+                        if let VirExpr::ForallRange {
+                            ref var,
+                            ref lo,
+                            ref hi,
+                            ref body,
+                        } = fa
+                        {
+                            let key = (cb.clone(), fa.clone());
+                            if theory_state.axiomatized_count_foralls.contains(&key) {
+                                continue;
+                            }
+                            let covers = VirExpr::and(
+                                VirExpr::le((**lo).clone(), VirExpr::int(0)),
+                                VirExpr::ge((**hi).clone(), (**len).clone()),
+                            );
+                            // `forall k in lo..hi: select(arr, k)` => if target==false then count == 0; if target==true then count == len
+                            let is_all_true = matches!(
+                                body.as_ref(),
+                                VirExpr::Select { array: a2, index }
+                                    if a2.as_ref() == array.as_ref()
+                                        && matches!(index.as_ref(), VirExpr::Var(v) if v == var)
+                            );
+                            let is_all_false = matches!(
+                                body.as_ref(),
+                                VirExpr::Not(inner)
+                                    if matches!(
+                                        inner.as_ref(),
+                                        VirExpr::Select { array: a2, index }
+                                            if a2.as_ref() == array.as_ref()
+                                                && matches!(index.as_ref(), VirExpr::Var(v) if v == var)
+                                    )
+                            );
+                            if (is_all_true && !*target) || (is_all_false && *target) {
+                                theory_state.axiomatized_count_foralls.insert(key);
+                                next.push(VirExpr::implies(
+                                    covers,
+                                    VirExpr::eq(cb.clone(), VirExpr::int(0)),
+                                ));
+                                changed = true;
+                            } else if (is_all_true && *target) || (is_all_false && !*target) {
+                                theory_state.axiomatized_count_foralls.insert(key);
+                                next.push(VirExpr::implies(
+                                    VirExpr::and(
+                                        covers,
+                                        VirExpr::ge((**len).clone(), VirExpr::int(0)),
+                                    ),
+                                    VirExpr::eq(cb.clone(), (**len).clone()),
+                                ));
+                                changed = true;
+                            }
+                        }
+                    }
+                    // Pigeonhole witness axioms for any `Select(arr, idx)` on the same array:
+                    // - `0 <= idx < len && select(arr, idx) == target ==> count >= 1`
+                    // - `0 <= idx < len && select(arr, idx) != target ==> count <= len - 1`
+                    let mut select_indices: Vec<VirExpr> = Vec::new();
+                    for f in &next {
+                        collect_select_indices_for_array(f, array, &mut select_indices);
+                    }
+                    for idx_e in select_indices {
+                        let key = (cb.clone(), idx_e.clone());
+                        if theory_state.axiomatized_count_selects.insert(key) {
+                            let in_bounds = VirExpr::and(
+                                VirExpr::le(VirExpr::int(0), idx_e.clone()),
+                                VirExpr::lt(idx_e.clone(), (**len).clone()),
+                            );
+                            let sel = VirExpr::select((**array).clone(), idx_e);
+                            let matches_target = VirExpr::eq(sel.clone(), VirExpr::Bool(*target));
+                            let differs_target = VirExpr::ne(sel, VirExpr::Bool(*target));
+                            next.push(VirExpr::implies(
+                                VirExpr::and(in_bounds.clone(), matches_target),
+                                VirExpr::ge(cb.clone(), VirExpr::int(1)),
+                            ));
+                            next.push(VirExpr::implies(
+                                VirExpr::and(in_bounds, differs_target),
+                                VirExpr::le(cb.clone(), VirExpr::sub((**len).clone(), VirExpr::int(1))),
+                            ));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            // Emit sound SeqSum single-store update axioms
+            let mut sum_terms: Vec<VirExpr> = Vec::new();
+            for f in &next {
+                collect_seq_sum_terms(f, &mut sum_terms);
+            }
+            for ss in &sum_terms {
+                if let VirExpr::SeqSum { array, len, field } = ss {
+                    if let VirExpr::Store {
+                        array: inner,
+                        index: idx,
+                        value: val,
+                    } = array.as_ref()
+                    {
+                        if theory_state.axiomatized_sums.insert(ss.clone()) {
+                            let inner_ss = VirExpr::SeqSum {
+                                array: inner.clone(),
+                                len: len.clone(),
+                                field: field.clone(),
+                            };
+                            let old_elem = VirExpr::select((**inner).clone(), (**idx).clone());
+                            let (new_v, old_v) = match field {
+                                Some(fld) => (
+                                    VirExpr::Field {
+                                        base: val.clone(),
+                                        field: fld.clone(),
+                                    },
+                                    VirExpr::Field {
+                                        base: Box::new(old_elem),
+                                        field: fld.clone(),
+                                    },
+                                ),
+                                None => ((**val).clone(), old_elem),
+                            };
+                            let rhs = VirExpr::sub(VirExpr::add(inner_ss, new_v), old_v);
+                            let in_bounds = VirExpr::and(
+                                VirExpr::le(VirExpr::int(0), (**idx).clone()),
+                                VirExpr::lt((**idx).clone(), (**len).clone()),
+                            );
+                            next.push(VirExpr::implies(in_bounds, VirExpr::eq(ss.clone(), rhs)));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            // Sound ground instantiation of positive `ForallRange` assumptions
+            {
+                let foralls: Vec<VirExpr> = next
+                    .iter()
+                    .filter(|f| matches!(f, VirExpr::ForallRange { .. }))
+                    .cloned()
+                    .collect();
+                if !foralls.is_empty() {
+                    let mut candidates: Vec<VirExpr> = Vec::new();
+                    let mut seen_cand: HashSet<VirExpr> = HashSet::new();
+                    for f in &next {
+                        collect_forall_ground_terms(
+                            f,
+                            &self.bool_vars,
+                            &mut seen_cand,
+                            &mut candidates,
+                        );
+                    }
+                    for fa in foralls {
+                        if let VirExpr::ForallRange {
+                            ref var,
+                            ref lo,
+                            ref hi,
+                            ref body,
+                        } = fa
+                        {
+                            let mut count_for_fa = theory_state
+                                .instantiated_foralls
+                                .iter()
+                                .filter(|(f0, _)| f0 == &fa)
+                                .count();
+                            for term in &candidates {
+                                if count_for_fa >= 16 {
+                                    break;
+                                }
+                                let key = (fa.clone(), term.clone());
+                                if theory_state.instantiated_foralls.insert(key) {
+                                    let mut s = HashMap::new();
+                                    s.insert(var.clone(), term.clone());
+                                    let inst_body = subst_capture_avoiding(body, &s);
+                                    let guard = VirExpr::and(
+                                        VirExpr::le((**lo).clone(), term.clone()),
+                                        VirExpr::lt(term.clone(), (**hi).clone()),
+                                    );
+                                    next.push(VirExpr::implies(guard, inst_body));
+                                    count_for_fa += 1;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Detect equality bindings `x == const` or `x == y` (useful for simplifying nonlinear terms, selects, and foralls!)
             for f in &next {
                 if let VirExpr::Eq(a, b) = f {
                     if !is_bool_expr(a, &self.bool_vars) && !is_bool_expr(b, &self.bool_vars) {
                         if let Some((var_name, target)) = extract_useful_subst(a, b) {
                             if !var_subst.contains_key(&var_name) && !occurs_in(&var_name, &target)
                             {
-                                // Only substitute when it actually simplifies another formula containing Mul/TDiv/TMod/Bitwise/Ite
                                 if has_nonlinear_or_branch(&next, &var_name) {
                                     insert_var_subst(var_subst, var_name, target);
                                     changed = true;
@@ -697,14 +1055,14 @@ impl ProofCtx {
                 if matches!(check_flat_conjunction(&probe_neg, true), FlatCheck::Unsat) {
                     // `cond` is already entailed TRUE!
                     formulas[idx] = replace_first_ite(&formulas[idx], true);
-                    return self.refute(formulas, bool_model, var_subst);
+                    return self.refute(formulas, bool_model, var_subst, theory_state);
                 }
                 let mut probe_pos = flat_only.clone();
                 probe_pos.push(&cond);
                 if matches!(check_flat_conjunction(&probe_pos, true), FlatCheck::Unsat) {
                     // `cond` is already entailed FALSE!
                     formulas[idx] = replace_first_ite(&formulas[idx], false);
-                    return self.refute(formulas, bool_model, var_subst);
+                    return self.refute(formulas, bool_model, var_subst, theory_state);
                 }
             }
 
@@ -722,7 +1080,8 @@ impl ProofCtx {
             b1.push(cond.clone());
             let mut bm1 = bool_model.clone();
             let mut vs1 = var_subst.clone();
-            self.refute(b1, &mut bm1, &mut vs1)?;
+            let mut ts1 = theory_state.clone();
+            self.refute(b1, &mut bm1, &mut vs1, &mut ts1)?;
 
             // Branch 2: cond is FALSE
             let mut b2 = formulas;
@@ -730,7 +1089,8 @@ impl ProofCtx {
             b2.push(VirExpr::not(cond));
             let mut bm2 = bool_model.clone();
             let mut vs2 = var_subst.clone();
-            return self.refute(b2, &mut bm2, &mut vs2);
+            let mut ts2 = theory_state.clone();
+            return self.refute(b2, &mut bm2, &mut vs2, &mut ts2);
         }
 
         // 4. Split any Implies, Or, or Boolean Eq/Ne
@@ -739,12 +1099,26 @@ impl ProofCtx {
                 VirExpr::Implies(a, b) => {
                     let mut rest = formulas.clone();
                     rest.remove(idx);
-                    return self.split_or(rest, VirExpr::not((**a).clone()), (**b).clone(), bool_model, var_subst);
+                    return self.split_or(
+                        rest,
+                        VirExpr::not((**a).clone()),
+                        (**b).clone(),
+                        bool_model,
+                        var_subst,
+                        theory_state,
+                    );
                 }
                 VirExpr::Or(a, b) => {
                     let mut rest = formulas.clone();
                     rest.remove(idx);
-                    return self.split_or(rest, (**a).clone(), (**b).clone(), bool_model, var_subst);
+                    return self.split_or(
+                        rest,
+                        (**a).clone(),
+                        (**b).clone(),
+                        bool_model,
+                        var_subst,
+                        theory_state,
+                    );
                 }
                 VirExpr::Eq(a, b)
                     if is_bool_expr(a, &self.bool_vars) || is_bool_expr(b, &self.bool_vars) =>
@@ -753,7 +1127,7 @@ impl ProofCtx {
                     rest.remove(idx);
                     let lhs = VirExpr::and((**a).clone(), (**b).clone());
                     let rhs = VirExpr::and(VirExpr::not((**a).clone()), VirExpr::not((**b).clone()));
-                    return self.split_or(rest, lhs, rhs, bool_model, var_subst);
+                    return self.split_or(rest, lhs, rhs, bool_model, var_subst, theory_state);
                 }
                 VirExpr::Ne(a, b)
                     if is_bool_expr(a, &self.bool_vars) || is_bool_expr(b, &self.bool_vars) =>
@@ -762,13 +1136,13 @@ impl ProofCtx {
                     rest.remove(idx);
                     let lhs = VirExpr::and((**a).clone(), VirExpr::not((**b).clone()));
                     let rhs = VirExpr::and(VirExpr::not((**a).clone()), (**b).clone());
-                    return self.split_or(rest, lhs, rhs, bool_model, var_subst);
+                    return self.split_or(rest, lhs, rhs, bool_model, var_subst, theory_state);
                 }
                 _ => {}
             }
         }
 
-        // 5. All formulas are now flat arithmetic literals! Run full LIA + theory solver!
+        // 5. All formulas are now flat arithmetic / theory literals! Run full LIA + theory solver!
         self.branches += 1;
         let refs: Vec<&VirExpr> = formulas.iter().collect();
         match check_flat_conjunction(&refs, false) {
@@ -792,6 +1166,7 @@ impl ProofCtx {
         b: VirExpr,
         bool_model: &HashMap<String, bool>,
         var_subst: &HashMap<String, VirExpr>,
+        theory_state: &TheoryState,
     ) -> Result<(), (String, Option<Vec<(String, String)>>)> {
         if self.branches >= self.max_branches {
             return Err((
@@ -803,13 +1178,15 @@ impl ProofCtx {
         b1.push(a);
         let mut bm1 = bool_model.clone();
         let mut vs1 = var_subst.clone();
-        self.refute(b1, &mut bm1, &mut vs1)?;
+        let mut ts1 = theory_state.clone();
+        self.refute(b1, &mut bm1, &mut vs1, &mut ts1)?;
 
         let mut b2 = base;
         b2.push(b);
         let mut bm2 = bool_model.clone();
         let mut vs2 = var_subst.clone();
-        self.refute(b2, &mut bm2, &mut vs2)
+        let mut ts2 = theory_state.clone();
+        self.refute(b2, &mut bm2, &mut vs2, &mut ts2)
     }
 
     fn lift_one_let(&mut self, expr: &VirExpr) -> Option<(VirExpr, Vec<VirExpr>)> {
@@ -856,7 +1233,9 @@ impl ProofCtx {
                 (**t).clone(),
                 (**e).clone(),
             ),
-            VirExpr::Or(_, _) | VirExpr::Implies(_, _) => expr.clone(),
+            VirExpr::Or(_, _) | VirExpr::Implies(_, _) | VirExpr::ForallRange { .. } => {
+                expr.clone()
+            }
             VirExpr::Neg(a) => VirExpr::Neg(Box::new(self.lift_let_rec(a, lifted, found))),
             VirExpr::Not(a) => VirExpr::Not(Box::new(self.lift_let_rec(a, lifted, found))),
             VirExpr::Add(a, b) => VirExpr::add(
@@ -938,6 +1317,52 @@ impl ProofCtx {
                     .map(|(k, v)| (k.clone(), self.lift_let_rec(v, lifted, found)))
                     .collect(),
             },
+            VirExpr::StructLit { name, fields } => VirExpr::StructLit {
+                name: name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.lift_let_rec(v, lifted, found)))
+                    .collect(),
+            },
+            VirExpr::Ctor { tag, args } => VirExpr::Ctor {
+                tag: tag.clone(),
+                args: args
+                    .iter()
+                    .map(|a| self.lift_let_rec(a, lifted, found))
+                    .collect(),
+            },
+            VirExpr::IsVariant { expr, tag } => VirExpr::IsVariant {
+                expr: Box::new(self.lift_let_rec(expr, lifted, found)),
+                tag: tag.clone(),
+            },
+            VirExpr::CtorArg { expr, tag, index } => VirExpr::CtorArg {
+                expr: Box::new(self.lift_let_rec(expr, lifted, found)),
+                tag: tag.clone(),
+                index: *index,
+            },
+            VirExpr::Select { array, index } => VirExpr::Select {
+                array: Box::new(self.lift_let_rec(array, lifted, found)),
+                index: Box::new(self.lift_let_rec(index, lifted, found)),
+            },
+            VirExpr::Store {
+                array,
+                index,
+                value,
+            } => VirExpr::Store {
+                array: Box::new(self.lift_let_rec(array, lifted, found)),
+                index: Box::new(self.lift_let_rec(index, lifted, found)),
+                value: Box::new(self.lift_let_rec(value, lifted, found)),
+            },
+            VirExpr::CountBool { array, len, target } => VirExpr::CountBool {
+                array: Box::new(self.lift_let_rec(array, lifted, found)),
+                len: Box::new(self.lift_let_rec(len, lifted, found)),
+                target: *target,
+            },
+            VirExpr::SeqSum { array, len, field } => VirExpr::SeqSum {
+                array: Box::new(self.lift_let_rec(array, lifted, found)),
+                len: Box::new(self.lift_let_rec(len, lifted, found)),
+                field: field.clone(),
+            },
             VirExpr::FnCall { name, args } => VirExpr::FnCall {
                 name: name.clone(),
                 args: args
@@ -954,7 +1379,13 @@ fn is_simple_subst_expr(e: &VirExpr, bool_vars: &HashSet<String>) -> bool {
     match e {
         VirExpr::Int(_) | VirExpr::Bool(_) | VirExpr::Unit | VirExpr::Var(_) => true,
         VirExpr::Field { base, .. } => is_simple_subst_expr(base, bool_vars),
-        VirExpr::StructUpdate { .. } => true,
+        VirExpr::Select { array, index } => {
+            is_simple_subst_expr(array, bool_vars) && is_simple_subst_expr(index, bool_vars)
+        }
+        VirExpr::StructUpdate { .. } | VirExpr::StructLit { .. } | VirExpr::Store { .. } => {
+            !contains_branch_or_let(e)
+        }
+        VirExpr::Ctor { args, .. } => args.iter().all(|a| !contains_branch_or_let(a)),
         _ => false,
     }
 }
@@ -971,7 +1402,9 @@ fn is_bool_expr(e: &VirExpr, bool_vars: &HashSet<String>) -> bool {
         | VirExpr::Lt(_, _)
         | VirExpr::Le(_, _)
         | VirExpr::Gt(_, _)
-        | VirExpr::Ge(_, _) => true,
+        | VirExpr::Ge(_, _)
+        | VirExpr::IsVariant { .. }
+        | VirExpr::ForallRange { .. } => true,
         VirExpr::Var(v) => bool_vars.contains(v),
         VirExpr::Ite(_, t, el) => is_bool_expr(t, bool_vars) || is_bool_expr(el, bool_vars),
         VirExpr::Let { name, val, body } => {
@@ -999,9 +1432,100 @@ fn is_flat_atom(e: &VirExpr, bool_vars: &HashSet<String>) -> bool {
                 && !is_bool_expr(b, bool_vars)
                 && !contains_branch_or_let(a)
                 && !contains_branch_or_let(b)
+                && !contains_unreduced_store(a)
+                && !contains_unreduced_store(b)
         }
         VirExpr::Lt(a, b) | VirExpr::Le(a, b) | VirExpr::Gt(a, b) | VirExpr::Ge(a, b) => {
-            !contains_branch_or_let(a) && !contains_branch_or_let(b)
+            !contains_branch_or_let(a)
+                && !contains_branch_or_let(b)
+                && !contains_unreduced_store(a)
+                && !contains_unreduced_store(b)
+        }
+        VirExpr::IsVariant { expr, .. } => {
+            !contains_branch_or_let(expr) && !contains_unreduced_store(expr)
+        }
+        VirExpr::Not(inner) => match inner.as_ref() {
+            VirExpr::IsVariant { expr, .. } => {
+                !contains_branch_or_let(expr) && !contains_unreduced_store(expr)
+            }
+            VirExpr::Select { .. }
+            | VirExpr::Field { .. }
+            | VirExpr::FnCall { .. }
+            | VirExpr::CtorArg { .. } => {
+                !contains_branch_or_let(inner) && !contains_unreduced_store(inner)
+            }
+            _ => false,
+        },
+        VirExpr::Select { .. }
+        | VirExpr::Field { .. }
+        | VirExpr::FnCall { .. }
+        | VirExpr::CtorArg { .. } => !contains_branch_or_let(e) && !contains_unreduced_store(e),
+        _ => false,
+    }
+}
+
+fn contains_unreduced_store(e: &VirExpr) -> bool {
+    match e {
+        VirExpr::Select { array, index } => {
+            matches!(array.as_ref(), VirExpr::Store { .. })
+                || contains_unreduced_store(array)
+                || contains_unreduced_store(index)
+        }
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            matches!(array.as_ref(), VirExpr::Store { .. })
+                || contains_unreduced_store(array)
+                || contains_unreduced_store(len)
+        }
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => contains_unreduced_store(a),
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b) => contains_unreduced_store(a) || contains_unreduced_store(b),
+        VirExpr::Ite(c, t, el) => {
+            contains_unreduced_store(c)
+                || contains_unreduced_store(t)
+                || contains_unreduced_store(el)
+        }
+        VirExpr::Let { val, body, .. } => {
+            contains_unreduced_store(val) || contains_unreduced_store(body)
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            contains_unreduced_store(array)
+                || contains_unreduced_store(index)
+                || contains_unreduced_store(value)
+        }
+        VirExpr::StructUpdate { base, updates } => {
+            contains_unreduced_store(base)
+                || updates.iter().any(|(_, v)| contains_unreduced_store(v))
+        }
+        VirExpr::StructLit { fields, .. } => {
+            fields.iter().any(|(_, v)| contains_unreduced_store(v))
+        }
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            args.iter().any(contains_unreduced_store)
         }
         _ => false,
     }
@@ -1009,10 +1533,12 @@ fn is_flat_atom(e: &VirExpr, bool_vars: &HashSet<String>) -> bool {
 
 fn contains_branch_or_let(e: &VirExpr) -> bool {
     match e {
-        VirExpr::Ite(_, _, _) | VirExpr::Let { .. } => true,
-        VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => {
-            contains_branch_or_let(a)
-        }
+        VirExpr::Ite(_, _, _) | VirExpr::Let { .. } | VirExpr::ForallRange { .. } => true,
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => contains_branch_or_let(a),
         VirExpr::Add(a, b)
         | VirExpr::Sub(a, b)
         | VirExpr::Mul(a, b)
@@ -1032,10 +1558,30 @@ fn contains_branch_or_let(e: &VirExpr) -> bool {
         | VirExpr::And(a, b)
         | VirExpr::Or(a, b)
         | VirExpr::Implies(a, b) => contains_branch_or_let(a) || contains_branch_or_let(b),
+        VirExpr::Select { array, index } => {
+            contains_branch_or_let(array) || contains_branch_or_let(index)
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            contains_branch_or_let(array)
+                || contains_branch_or_let(index)
+                || contains_branch_or_let(value)
+        }
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            contains_branch_or_let(array) || contains_branch_or_let(len)
+        }
         VirExpr::StructUpdate { base, updates } => {
             contains_branch_or_let(base) || updates.iter().any(|(_, v)| contains_branch_or_let(v))
         }
-        VirExpr::FnCall { args, .. } => args.iter().any(contains_branch_or_let),
+        VirExpr::StructLit { fields, .. } => {
+            fields.iter().any(|(_, v)| contains_branch_or_let(v))
+        }
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            args.iter().any(contains_branch_or_let)
+        }
         _ => false,
     }
 }
@@ -1055,11 +1601,16 @@ fn find_ite_cond_in_expr(e: &VirExpr) -> Option<VirExpr> {
             // If condition itself contains an Ite (outside Let/Or/Implies), split it first
             find_ite_cond_in_expr(c).or_else(|| Some((**c).clone()))
         }
-        // Never hoist an Ite condition out of Let (would escape Let-bound vars) or Or/Implies branches
-        VirExpr::Let { .. } | VirExpr::Or(_, _) | VirExpr::Implies(_, _) => None,
-        VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => {
-            find_ite_cond_in_expr(a)
-        }
+        // Never hoist an Ite condition out of Let/ForallRange (would escape bound vars) or Or/Implies branches
+        VirExpr::Let { .. }
+        | VirExpr::ForallRange { .. }
+        | VirExpr::Or(_, _)
+        | VirExpr::Implies(_, _) => None,
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => find_ite_cond_in_expr(a),
         VirExpr::Add(a, b)
         | VirExpr::Sub(a, b)
         | VirExpr::Mul(a, b)
@@ -1081,7 +1632,25 @@ fn find_ite_cond_in_expr(e: &VirExpr) -> Option<VirExpr> {
         }
         VirExpr::StructUpdate { base, updates } => find_ite_cond_in_expr(base)
             .or_else(|| updates.iter().find_map(|(_, v)| find_ite_cond_in_expr(v))),
-        VirExpr::FnCall { args, .. } => args.iter().find_map(find_ite_cond_in_expr),
+        VirExpr::StructLit { fields, .. } => {
+            fields.iter().find_map(|(_, v)| find_ite_cond_in_expr(v))
+        }
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            args.iter().find_map(find_ite_cond_in_expr)
+        }
+        VirExpr::Select { array, index } => {
+            find_ite_cond_in_expr(array).or_else(|| find_ite_cond_in_expr(index))
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => find_ite_cond_in_expr(array)
+            .or_else(|| find_ite_cond_in_expr(index))
+            .or_else(|| find_ite_cond_in_expr(value)),
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            find_ite_cond_in_expr(array).or_else(|| find_ite_cond_in_expr(len))
+        }
         _ => None,
     }
 }
@@ -1109,13 +1678,25 @@ fn replace_first_ite_rec(e: &VirExpr, take_then: bool, done: &mut bool) -> VirEx
                 }
             }
         }
-        // Match find_ite_cond_in_expr: never descend into Let, Or, or Implies
-        VirExpr::Let { .. } | VirExpr::Or(_, _) | VirExpr::Implies(_, _) => e.clone(),
+        // Match find_ite_cond_in_expr: never descend into Let, ForallRange, Or, or Implies
+        VirExpr::Let { .. }
+        | VirExpr::ForallRange { .. }
+        | VirExpr::Or(_, _)
+        | VirExpr::Implies(_, _) => e.clone(),
         VirExpr::Neg(a) => VirExpr::Neg(Box::new(replace_first_ite_rec(a, take_then, done))),
         VirExpr::Not(a) => VirExpr::Not(Box::new(replace_first_ite_rec(a, take_then, done))),
         VirExpr::Field { base, field } => VirExpr::Field {
             base: Box::new(replace_first_ite_rec(base, take_then, done)),
             field: field.clone(),
+        },
+        VirExpr::IsVariant { expr, tag } => VirExpr::IsVariant {
+            expr: Box::new(replace_first_ite_rec(expr, take_then, done)),
+            tag: tag.clone(),
+        },
+        VirExpr::CtorArg { expr, tag, index } => VirExpr::CtorArg {
+            expr: Box::new(replace_first_ite_rec(expr, take_then, done)),
+            tag: tag.clone(),
+            index: *index,
         },
         VirExpr::Add(a, b) => VirExpr::add(
             replace_first_ite_rec(a, take_then, done),
@@ -1192,6 +1773,43 @@ fn replace_first_ite_rec(e: &VirExpr, take_then: bool, done: &mut bool) -> VirEx
                 .map(|(k, v)| (k.clone(), replace_first_ite_rec(v, take_then, done)))
                 .collect(),
         },
+        VirExpr::StructLit { name, fields } => VirExpr::StructLit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), replace_first_ite_rec(v, take_then, done)))
+                .collect(),
+        },
+        VirExpr::Ctor { tag, args } => VirExpr::Ctor {
+            tag: tag.clone(),
+            args: args
+                .iter()
+                .map(|a| replace_first_ite_rec(a, take_then, done))
+                .collect(),
+        },
+        VirExpr::Select { array, index } => VirExpr::Select {
+            array: Box::new(replace_first_ite_rec(array, take_then, done)),
+            index: Box::new(replace_first_ite_rec(index, take_then, done)),
+        },
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => VirExpr::Store {
+            array: Box::new(replace_first_ite_rec(array, take_then, done)),
+            index: Box::new(replace_first_ite_rec(index, take_then, done)),
+            value: Box::new(replace_first_ite_rec(value, take_then, done)),
+        },
+        VirExpr::CountBool { array, len, target } => VirExpr::CountBool {
+            array: Box::new(replace_first_ite_rec(array, take_then, done)),
+            len: Box::new(replace_first_ite_rec(len, take_then, done)),
+            target: *target,
+        },
+        VirExpr::SeqSum { array, len, field } => VirExpr::SeqSum {
+            array: Box::new(replace_first_ite_rec(array, take_then, done)),
+            len: Box::new(replace_first_ite_rec(len, take_then, done)),
+            field: field.clone(),
+        },
         VirExpr::FnCall { name, args } => VirExpr::FnCall {
             name: name.clone(),
             args: args
@@ -1223,7 +1841,11 @@ fn extract_useful_subst(a: &VirExpr, b: &VirExpr) -> Option<(String, VirExpr)> {
 fn occurs_in(var: &str, expr: &VirExpr) -> bool {
     match expr {
         VirExpr::Var(v) => v == var,
-        VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => occurs_in(var, a),
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => occurs_in(var, a),
         VirExpr::Add(a, b)
         | VirExpr::Sub(a, b)
         | VirExpr::Mul(a, b)
@@ -1247,21 +1869,41 @@ fn occurs_in(var: &str, expr: &VirExpr) -> bool {
         VirExpr::Let { name, val, body } => {
             occurs_in(var, val) || (name != var && occurs_in(var, body))
         }
+        VirExpr::ForallRange {
+            var: qv,
+            lo,
+            hi,
+            body,
+        } => occurs_in(var, lo) || occurs_in(var, hi) || (qv != var && occurs_in(var, body)),
         VirExpr::StructUpdate { base, updates } => {
             occurs_in(var, base) || updates.iter().any(|(_, v)| occurs_in(var, v))
         }
-        VirExpr::FnCall { args, .. } => args.iter().any(|a| occurs_in(var, a)),
+        VirExpr::StructLit { fields, .. } => fields.iter().any(|(_, v)| occurs_in(var, v)),
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            args.iter().any(|a| occurs_in(var, a))
+        }
+        VirExpr::Select { array, index } => occurs_in(var, array) || occurs_in(var, index),
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => occurs_in(var, array) || occurs_in(var, index) || occurs_in(var, value),
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            occurs_in(var, array) || occurs_in(var, len)
+        }
         _ => false,
     }
 }
 
-/// Returns true if `var` appears anywhere in `expr`, either free or as a `Let` binder.
+/// Returns true if `var` appears anywhere in `expr`, either free or as a binder.
 fn occurs_anywhere(var: &str, expr: &VirExpr) -> bool {
     match expr {
         VirExpr::Var(v) => v == var,
-        VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => {
-            occurs_anywhere(var, a)
-        }
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => occurs_anywhere(var, a),
         VirExpr::Add(a, b)
         | VirExpr::Sub(a, b)
         | VirExpr::Mul(a, b)
@@ -1287,10 +1929,39 @@ fn occurs_anywhere(var: &str, expr: &VirExpr) -> bool {
         VirExpr::Let { name, val, body } => {
             name == var || occurs_anywhere(var, val) || occurs_anywhere(var, body)
         }
+        VirExpr::ForallRange {
+            var: qv,
+            lo,
+            hi,
+            body,
+        } => {
+            qv == var
+                || occurs_anywhere(var, lo)
+                || occurs_anywhere(var, hi)
+                || occurs_anywhere(var, body)
+        }
         VirExpr::StructUpdate { base, updates } => {
             occurs_anywhere(var, base) || updates.iter().any(|(_, v)| occurs_anywhere(var, v))
         }
-        VirExpr::FnCall { args, .. } => args.iter().any(|a| occurs_anywhere(var, a)),
+        VirExpr::StructLit { fields, .. } => fields.iter().any(|(_, v)| occurs_anywhere(var, v)),
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            args.iter().any(|a| occurs_anywhere(var, a))
+        }
+        VirExpr::Select { array, index } => {
+            occurs_anywhere(var, array) || occurs_anywhere(var, index)
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            occurs_anywhere(var, array)
+                || occurs_anywhere(var, index)
+                || occurs_anywhere(var, value)
+        }
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            occurs_anywhere(var, array) || occurs_anywhere(var, len)
+        }
         _ => false,
     }
 }
@@ -1439,6 +2110,98 @@ fn subst_capture_avoiding(expr: &VirExpr, subst: &HashMap<String, VirExpr>) -> V
                 .map(|(f, v)| (f.clone(), subst_capture_avoiding(v, subst)))
                 .collect(),
         },
+        VirExpr::StructLit { name, fields } => VirExpr::StructLit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(f, v)| (f.clone(), subst_capture_avoiding(v, subst)))
+                .collect(),
+        },
+        VirExpr::Ctor { tag, args } => VirExpr::Ctor {
+            tag: tag.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_capture_avoiding(a, subst))
+                .collect(),
+        },
+        VirExpr::IsVariant { expr, tag } => VirExpr::IsVariant {
+            expr: Box::new(subst_capture_avoiding(expr, subst)),
+            tag: tag.clone(),
+        },
+        VirExpr::CtorArg { expr, tag, index } => VirExpr::CtorArg {
+            expr: Box::new(subst_capture_avoiding(expr, subst)),
+            tag: tag.clone(),
+            index: *index,
+        },
+        VirExpr::Select { array, index } => VirExpr::Select {
+            array: Box::new(subst_capture_avoiding(array, subst)),
+            index: Box::new(subst_capture_avoiding(index, subst)),
+        },
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => VirExpr::Store {
+            array: Box::new(subst_capture_avoiding(array, subst)),
+            index: Box::new(subst_capture_avoiding(index, subst)),
+            value: Box::new(subst_capture_avoiding(value, subst)),
+        },
+        VirExpr::ForallRange { var, lo, hi, body } => {
+            let new_lo = subst_capture_avoiding(lo, subst);
+            let new_hi = subst_capture_avoiding(hi, subst);
+            let mut inner_subst = subst.clone();
+            inner_subst.remove(var);
+            if inner_subst.is_empty() {
+                return VirExpr::ForallRange {
+                    var: var.clone(),
+                    lo: Box::new(new_lo),
+                    hi: Box::new(new_hi),
+                    body: body.clone(),
+                };
+            }
+            let would_capture = inner_subst
+                .iter()
+                .any(|(k, v)| occurs_in(k, body) && occurs_in(var, v));
+            if would_capture {
+                let mut idx = 0usize;
+                let fresh = loop {
+                    let cand = format!("__qcap_{var}_{idx}");
+                    if !occurs_anywhere(&cand, body)
+                        && !inner_subst.contains_key(&cand)
+                        && !inner_subst.values().any(|v| occurs_anywhere(&cand, v))
+                    {
+                        break cand;
+                    }
+                    idx += 1;
+                };
+                inner_subst.insert(var.clone(), VirExpr::Var(fresh.clone()));
+                let new_body = subst_capture_avoiding(body, &inner_subst);
+                VirExpr::ForallRange {
+                    var: fresh,
+                    lo: Box::new(new_lo),
+                    hi: Box::new(new_hi),
+                    body: Box::new(new_body),
+                }
+            } else {
+                let new_body = subst_capture_avoiding(body, &inner_subst);
+                VirExpr::ForallRange {
+                    var: var.clone(),
+                    lo: Box::new(new_lo),
+                    hi: Box::new(new_hi),
+                    body: Box::new(new_body),
+                }
+            }
+        }
+        VirExpr::CountBool { array, len, target } => VirExpr::CountBool {
+            array: Box::new(subst_capture_avoiding(array, subst)),
+            len: Box::new(subst_capture_avoiding(len, subst)),
+            target: *target,
+        },
+        VirExpr::SeqSum { array, len, field } => VirExpr::SeqSum {
+            array: Box::new(subst_capture_avoiding(array, subst)),
+            len: Box::new(subst_capture_avoiding(len, subst)),
+            field: field.clone(),
+        },
         VirExpr::FnCall { name, args } => VirExpr::FnCall {
             name: name.clone(),
             args: args
@@ -1462,7 +2225,11 @@ fn insert_var_subst(var_subst: &mut HashMap<String, VirExpr>, key: String, val: 
 fn contains_opaque(expr: &VirExpr) -> bool {
     match expr {
         VirExpr::Opaque(_) => true,
-        VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => contains_opaque(a),
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => contains_opaque(a),
         VirExpr::Add(a, b)
         | VirExpr::Sub(a, b)
         | VirExpr::Mul(a, b)
@@ -1484,10 +2251,25 @@ fn contains_opaque(expr: &VirExpr) -> bool {
         | VirExpr::Implies(a, b) => contains_opaque(a) || contains_opaque(b),
         VirExpr::Ite(c, t, e) => contains_opaque(c) || contains_opaque(t) || contains_opaque(e),
         VirExpr::Let { val, body, .. } => contains_opaque(val) || contains_opaque(body),
+        VirExpr::ForallRange { lo, hi, body, .. } => {
+            contains_opaque(lo) || contains_opaque(hi) || contains_opaque(body)
+        }
         VirExpr::StructUpdate { base, updates } => {
             contains_opaque(base) || updates.iter().any(|(_, v)| contains_opaque(v))
         }
-        VirExpr::FnCall { args, .. } => args.iter().any(contains_opaque),
+        VirExpr::StructLit { fields, .. } => fields.iter().any(|(_, v)| contains_opaque(v)),
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            args.iter().any(contains_opaque)
+        }
+        VirExpr::Select { array, index } => contains_opaque(array) || contains_opaque(index),
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => contains_opaque(array) || contains_opaque(index) || contains_opaque(value),
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            contains_opaque(array) || contains_opaque(len)
+        }
         _ => false,
     }
 }
@@ -1559,6 +2341,55 @@ fn freshen_opaques(expr: &VirExpr, suffix: &str) -> VirExpr {
                 .map(|(k, v)| (k.clone(), freshen_opaques(v, suffix)))
                 .collect(),
         },
+        VirExpr::StructLit { name, fields } => VirExpr::StructLit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), freshen_opaques(v, suffix)))
+                .collect(),
+        },
+        VirExpr::Ctor { tag, args } => VirExpr::Ctor {
+            tag: tag.clone(),
+            args: args.iter().map(|a| freshen_opaques(a, suffix)).collect(),
+        },
+        VirExpr::IsVariant { expr, tag } => VirExpr::IsVariant {
+            expr: Box::new(freshen_opaques(expr, suffix)),
+            tag: tag.clone(),
+        },
+        VirExpr::CtorArg { expr, tag, index } => VirExpr::CtorArg {
+            expr: Box::new(freshen_opaques(expr, suffix)),
+            tag: tag.clone(),
+            index: *index,
+        },
+        VirExpr::Select { array, index } => VirExpr::Select {
+            array: Box::new(freshen_opaques(array, suffix)),
+            index: Box::new(freshen_opaques(index, suffix)),
+        },
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => VirExpr::Store {
+            array: Box::new(freshen_opaques(array, suffix)),
+            index: Box::new(freshen_opaques(index, suffix)),
+            value: Box::new(freshen_opaques(value, suffix)),
+        },
+        VirExpr::ForallRange { var, lo, hi, body } => VirExpr::ForallRange {
+            var: var.clone(),
+            lo: Box::new(freshen_opaques(lo, suffix)),
+            hi: Box::new(freshen_opaques(hi, suffix)),
+            body: Box::new(freshen_opaques(body, suffix)),
+        },
+        VirExpr::CountBool { array, len, target } => VirExpr::CountBool {
+            array: Box::new(freshen_opaques(array, suffix)),
+            len: Box::new(freshen_opaques(len, suffix)),
+            target: *target,
+        },
+        VirExpr::SeqSum { array, len, field } => VirExpr::SeqSum {
+            array: Box::new(freshen_opaques(array, suffix)),
+            len: Box::new(freshen_opaques(len, suffix)),
+            field: field.clone(),
+        },
         VirExpr::FnCall { name, args } => VirExpr::FnCall {
             name: name.clone(),
             args: args.iter().map(|a| freshen_opaques(a, suffix)).collect(),
@@ -1621,6 +2452,35 @@ fn expr_has_nonlinear_with(e: &VirExpr, var: &str, inside_nl: bool) -> bool {
             expr_has_nonlinear_with(val, var, inside_nl)
                 || (name != var && expr_has_nonlinear_with(body, var, inside_nl))
         }
+        VirExpr::Select { array, index } => {
+            expr_has_nonlinear_with(array, var, true) || expr_has_nonlinear_with(index, var, true)
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            expr_has_nonlinear_with(array, var, true)
+                || expr_has_nonlinear_with(index, var, true)
+                || expr_has_nonlinear_with(value, var, inside_nl)
+        }
+        VirExpr::ForallRange {
+            var: qv,
+            lo,
+            hi,
+            body,
+        } => {
+            expr_has_nonlinear_with(lo, var, true)
+                || expr_has_nonlinear_with(hi, var, true)
+                || (qv != var && expr_has_nonlinear_with(body, var, true))
+        }
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            expr_has_nonlinear_with(array, var, true) || expr_has_nonlinear_with(len, var, true)
+        }
+        VirExpr::IsVariant { expr, .. } | VirExpr::CtorArg { expr, .. } => {
+            expr_has_nonlinear_with(expr, var, true)
+        }
+        VirExpr::FnCall { args, .. } => args.iter().any(|a| expr_has_nonlinear_with(a, var, true)),
         _ => false,
     }
 }
@@ -1780,6 +2640,36 @@ pub fn simplify(expr: &VirExpr, bool_vars: &HashSet<String>) -> VirExpr {
                 (VirExpr::Bool(false), x) | (x, VirExpr::Bool(false)) => {
                     simplify(&VirExpr::not(x), bool_vars)
                 }
+                (
+                    VirExpr::Ctor { tag: t1, args: a1 },
+                    VirExpr::Ctor { tag: t2, args: a2 },
+                ) => {
+                    if t1 != t2 || a1.len() != a2.len() {
+                        VirExpr::Bool(false)
+                    } else if a1.is_empty() {
+                        VirExpr::Bool(true)
+                    } else {
+                        let conj = a1
+                            .into_iter()
+                            .zip(a2)
+                            .map(|(x, y)| VirExpr::eq(x, y))
+                            .reduce(VirExpr::and)
+                            .unwrap();
+                        simplify(&conj, bool_vars)
+                    }
+                }
+                (x, VirExpr::Ctor { tag, args }) | (VirExpr::Ctor { tag, args }, x)
+                    if !matches!(x, VirExpr::Ite(_, _, _) | VirExpr::Let { .. }) =>
+                {
+                    let mut cond = VirExpr::is_variant(x.clone(), tag.clone());
+                    for (idx, arg) in args.into_iter().enumerate() {
+                        cond = VirExpr::and(
+                            cond,
+                            VirExpr::eq(VirExpr::ctor_arg(x.clone(), tag.clone(), idx), arg),
+                        );
+                    }
+                    simplify(&cond, bool_vars)
+                }
                 (x, y) => VirExpr::eq(x, y),
             }
         }
@@ -1796,6 +2686,36 @@ pub fn simplify(expr: &VirExpr, bool_vars: &HashSet<String>) -> VirExpr {
                     simplify(&VirExpr::not(x), bool_vars)
                 }
                 (VirExpr::Bool(false), x) | (x, VirExpr::Bool(false)) => x,
+                (
+                    VirExpr::Ctor { tag: t1, args: a1 },
+                    VirExpr::Ctor { tag: t2, args: a2 },
+                ) => {
+                    if t1 != t2 || a1.len() != a2.len() {
+                        VirExpr::Bool(true)
+                    } else if a1.is_empty() {
+                        VirExpr::Bool(false)
+                    } else {
+                        let disj = a1
+                            .into_iter()
+                            .zip(a2)
+                            .map(|(x, y)| VirExpr::ne(x, y))
+                            .reduce(VirExpr::or)
+                            .unwrap();
+                        simplify(&disj, bool_vars)
+                    }
+                }
+                (x, VirExpr::Ctor { tag, args }) | (VirExpr::Ctor { tag, args }, x)
+                    if !matches!(x, VirExpr::Ite(_, _, _) | VirExpr::Let { .. }) =>
+                {
+                    let mut disj = VirExpr::not(VirExpr::is_variant(x.clone(), tag.clone()));
+                    for (idx, arg) in args.into_iter().enumerate() {
+                        disj = VirExpr::or(
+                            disj,
+                            VirExpr::ne(VirExpr::ctor_arg(x.clone(), tag.clone(), idx), arg),
+                        );
+                    }
+                    simplify(&disj, bool_vars)
+                }
                 (x, y) => VirExpr::ne(x, y),
             }
         }
@@ -1943,6 +2863,24 @@ pub fn simplify(expr: &VirExpr, bool_vars: &HashSet<String>) -> VirExpr {
                         bool_vars,
                     )
                 }
+                VirExpr::StructLit { name, fields } => {
+                    for (fname, fval) in fields.iter().rev() {
+                        if fname == field {
+                            return simplify(fval, bool_vars);
+                        }
+                    }
+                    VirExpr::Field {
+                        base: Box::new(VirExpr::StructLit { name, fields }),
+                        field: field.clone(),
+                    }
+                }
+                VirExpr::Store { array, .. } if field == "size" || field == "len" => simplify(
+                    &VirExpr::Field {
+                        base: array,
+                        field: field.clone(),
+                    },
+                    bool_vars,
+                ),
                 VirExpr::Ite(c, t, e) => simplify(
                     &VirExpr::ite(
                         *c,
@@ -1981,10 +2919,737 @@ pub fn simplify(expr: &VirExpr, bool_vars: &HashSet<String>) -> VirExpr {
                 .map(|(k, v)| (k.clone(), simplify(v, bool_vars)))
                 .collect(),
         },
+        VirExpr::StructLit { name, fields } => VirExpr::StructLit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), simplify(v, bool_vars)))
+                .collect(),
+        },
+        VirExpr::Ctor { tag, args } => VirExpr::Ctor {
+            tag: tag.clone(),
+            args: args.iter().map(|a| simplify(a, bool_vars)).collect(),
+        },
+        VirExpr::IsVariant { expr, tag } => {
+            let se = simplify(expr, bool_vars);
+            match se {
+                VirExpr::Ctor { tag: t1, .. } => VirExpr::Bool(t1 == *tag),
+                VirExpr::Ite(c, t, e) => simplify(
+                    &VirExpr::ite(
+                        *c,
+                        VirExpr::is_variant(*t, tag.clone()),
+                        VirExpr::is_variant(*e, tag.clone()),
+                    ),
+                    bool_vars,
+                ),
+                VirExpr::Let { name, val, body } => simplify(
+                    &VirExpr::Let {
+                        name,
+                        val,
+                        body: Box::new(VirExpr::is_variant(*body, tag.clone())),
+                    },
+                    bool_vars,
+                ),
+                other => VirExpr::is_variant(other, tag.clone()),
+            }
+        }
+        VirExpr::CtorArg { expr, tag, index } => {
+            let se = simplify(expr, bool_vars);
+            match se {
+                VirExpr::Ctor { tag: t1, mut args } if t1 == *tag && *index < args.len() => {
+                    simplify(&args.swap_remove(*index), bool_vars)
+                }
+                VirExpr::Ite(c, t, e) => simplify(
+                    &VirExpr::ite(
+                        *c,
+                        VirExpr::ctor_arg(*t, tag.clone(), *index),
+                        VirExpr::ctor_arg(*e, tag.clone(), *index),
+                    ),
+                    bool_vars,
+                ),
+                VirExpr::Let { name, val, body } => simplify(
+                    &VirExpr::Let {
+                        name,
+                        val,
+                        body: Box::new(VirExpr::ctor_arg(*body, tag.clone(), *index)),
+                    },
+                    bool_vars,
+                ),
+                other => VirExpr::ctor_arg(other, tag.clone(), *index),
+            }
+        }
+        VirExpr::Select { array, index } => {
+            let sa = simplify(array, bool_vars);
+            let si = simplify(index, bool_vars);
+            match sa {
+                VirExpr::Store {
+                    array: inner,
+                    index: wi,
+                    value: wv,
+                } => {
+                    if *wi == si {
+                        simplify(&wv, bool_vars)
+                    } else {
+                        VirExpr::select(VirExpr::store(*inner, *wi, *wv), si)
+                    }
+                }
+                VirExpr::Ite(c, t, e) => simplify(
+                    &VirExpr::ite(
+                        *c,
+                        VirExpr::select(*t, si.clone()),
+                        VirExpr::select(*e, si),
+                    ),
+                    bool_vars,
+                ),
+                VirExpr::Let { name, val, body } => simplify(
+                    &VirExpr::Let {
+                        name,
+                        val,
+                        body: Box::new(VirExpr::select(*body, si)),
+                    },
+                    bool_vars,
+                ),
+                other => VirExpr::select(other, si),
+            }
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => VirExpr::store(
+            simplify(array, bool_vars),
+            simplify(index, bool_vars),
+            simplify(value, bool_vars),
+        ),
+        VirExpr::ForallRange { var, lo, hi, body } => {
+            let slo = simplify(lo, bool_vars);
+            let shi = simplify(hi, bool_vars);
+            if let (VirExpr::Int(a), VirExpr::Int(b)) = (&slo, &shi) {
+                if a >= b {
+                    return VirExpr::Bool(true);
+                }
+            }
+            if slo == shi {
+                return VirExpr::Bool(true);
+            }
+            let sb = if bool_vars.contains(var) {
+                let mut inner_bv = bool_vars.clone();
+                inner_bv.remove(var);
+                simplify(body, &inner_bv)
+            } else {
+                simplify(body, bool_vars)
+            };
+            if sb == VirExpr::Bool(true) {
+                return VirExpr::Bool(true);
+            }
+            VirExpr::ForallRange {
+                var: var.clone(),
+                lo: Box::new(slo),
+                hi: Box::new(shi),
+                body: Box::new(sb),
+            }
+        }
+        VirExpr::CountBool { array, len, target } => {
+            let sa = simplify(array, bool_vars);
+            let sl = simplify(len, bool_vars);
+            match sa {
+                VirExpr::Ite(c, t, e) => simplify(
+                    &VirExpr::ite(
+                        *c,
+                        VirExpr::CountBool {
+                            array: t,
+                            len: Box::new(sl.clone()),
+                            target: *target,
+                        },
+                        VirExpr::CountBool {
+                            array: e,
+                            len: Box::new(sl),
+                            target: *target,
+                        },
+                    ),
+                    bool_vars,
+                ),
+                other => VirExpr::CountBool {
+                    array: Box::new(other),
+                    len: Box::new(sl),
+                    target: *target,
+                },
+            }
+        }
+        VirExpr::SeqSum { array, len, field } => {
+            let sa = simplify(array, bool_vars);
+            let sl = simplify(len, bool_vars);
+            match sa {
+                VirExpr::Ite(c, t, e) => simplify(
+                    &VirExpr::ite(
+                        *c,
+                        VirExpr::SeqSum {
+                            array: t,
+                            len: Box::new(sl.clone()),
+                            field: field.clone(),
+                        },
+                        VirExpr::SeqSum {
+                            array: e,
+                            len: Box::new(sl),
+                            field: field.clone(),
+                        },
+                    ),
+                    bool_vars,
+                ),
+                other => VirExpr::SeqSum {
+                    array: Box::new(other),
+                    len: Box::new(sl),
+                    field: field.clone(),
+                },
+            }
+        }
         VirExpr::FnCall { name, args } => VirExpr::FnCall {
             name: name.clone(),
             args: args.iter().map(|a| simplify(a, bool_vars)).collect(),
         },
+    }
+}
+
+/// Rewrite the first `Select(Store(a, i, v), j)` (outside `ForallRange` bodies) via McCarthy ROW:
+/// `Select(Store(a, i, v), j)` -> `Ite(Eq(i, j), v, Select(a, j))`.
+fn rewrite_one_select_store(expr: &VirExpr) -> Option<VirExpr> {
+    let mut done = false;
+    let out = rewrite_one_select_store_rec(expr, &mut done);
+    if done {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn rewrite_one_select_store_rec(expr: &VirExpr, done: &mut bool) -> VirExpr {
+    if *done {
+        return expr.clone();
+    }
+    match expr {
+        VirExpr::Select { array, index } => {
+            if let VirExpr::Store {
+                array: inner,
+                index: wi,
+                value: wv,
+            } = array.as_ref()
+            {
+                *done = true;
+                return VirExpr::ite(
+                    VirExpr::eq((**wi).clone(), (**index).clone()),
+                    (**wv).clone(),
+                    VirExpr::select((**inner).clone(), (**index).clone()),
+                );
+            }
+            let na = rewrite_one_select_store_rec(array, done);
+            let ni = rewrite_one_select_store_rec(index, done);
+            VirExpr::select(na, ni)
+        }
+        VirExpr::ForallRange { .. } => expr.clone(),
+        VirExpr::Neg(a) => VirExpr::Neg(Box::new(rewrite_one_select_store_rec(a, done))),
+        VirExpr::Not(a) => VirExpr::Not(Box::new(rewrite_one_select_store_rec(a, done))),
+        VirExpr::Field { base, field } => VirExpr::Field {
+            base: Box::new(rewrite_one_select_store_rec(base, done)),
+            field: field.clone(),
+        },
+        VirExpr::IsVariant { expr: a, tag } => VirExpr::IsVariant {
+            expr: Box::new(rewrite_one_select_store_rec(a, done)),
+            tag: tag.clone(),
+        },
+        VirExpr::CtorArg {
+            expr: a,
+            tag,
+            index,
+        } => VirExpr::CtorArg {
+            expr: Box::new(rewrite_one_select_store_rec(a, done)),
+            tag: tag.clone(),
+            index: *index,
+        },
+        VirExpr::Add(a, b) => VirExpr::add(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Sub(a, b) => VirExpr::sub(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Mul(a, b) => VirExpr::mul(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::TDiv(a, b) => VirExpr::tdiv(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::TMod(a, b) => VirExpr::tmod(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::BitAnd(a, b) => VirExpr::BitAnd(
+            Box::new(rewrite_one_select_store_rec(a, done)),
+            Box::new(rewrite_one_select_store_rec(b, done)),
+        ),
+        VirExpr::BitOr(a, b) => VirExpr::BitOr(
+            Box::new(rewrite_one_select_store_rec(a, done)),
+            Box::new(rewrite_one_select_store_rec(b, done)),
+        ),
+        VirExpr::BitXor(a, b) => VirExpr::BitXor(
+            Box::new(rewrite_one_select_store_rec(a, done)),
+            Box::new(rewrite_one_select_store_rec(b, done)),
+        ),
+        VirExpr::Shl(a, b) => VirExpr::Shl(
+            Box::new(rewrite_one_select_store_rec(a, done)),
+            Box::new(rewrite_one_select_store_rec(b, done)),
+        ),
+        VirExpr::Shr(a, b) => VirExpr::Shr(
+            Box::new(rewrite_one_select_store_rec(a, done)),
+            Box::new(rewrite_one_select_store_rec(b, done)),
+        ),
+        VirExpr::Eq(a, b) => VirExpr::eq(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Ne(a, b) => VirExpr::ne(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Lt(a, b) => VirExpr::lt(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Le(a, b) => VirExpr::le(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Gt(a, b) => VirExpr::gt(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Ge(a, b) => VirExpr::ge(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::And(a, b) => VirExpr::and(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Or(a, b) => VirExpr::or(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Implies(a, b) => VirExpr::implies(
+            rewrite_one_select_store_rec(a, done),
+            rewrite_one_select_store_rec(b, done),
+        ),
+        VirExpr::Ite(c, t, e) => VirExpr::ite(
+            rewrite_one_select_store_rec(c, done),
+            rewrite_one_select_store_rec(t, done),
+            rewrite_one_select_store_rec(e, done),
+        ),
+        VirExpr::Let { name, val, body } => VirExpr::Let {
+            name: name.clone(),
+            val: Box::new(rewrite_one_select_store_rec(val, done)),
+            body: Box::new(rewrite_one_select_store_rec(body, done)),
+        },
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => VirExpr::store(
+            rewrite_one_select_store_rec(array, done),
+            rewrite_one_select_store_rec(index, done),
+            rewrite_one_select_store_rec(value, done),
+        ),
+        VirExpr::StructUpdate { base, updates } => VirExpr::StructUpdate {
+            base: Box::new(rewrite_one_select_store_rec(base, done)),
+            updates: updates
+                .iter()
+                .map(|(k, v)| (k.clone(), rewrite_one_select_store_rec(v, done)))
+                .collect(),
+        },
+        VirExpr::StructLit { name, fields } => VirExpr::StructLit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), rewrite_one_select_store_rec(v, done)))
+                .collect(),
+        },
+        VirExpr::Ctor { tag, args } => VirExpr::Ctor {
+            tag: tag.clone(),
+            args: args
+                .iter()
+                .map(|a| rewrite_one_select_store_rec(a, done))
+                .collect(),
+        },
+        VirExpr::CountBool { array, len, target } => VirExpr::CountBool {
+            array: Box::new(rewrite_one_select_store_rec(array, done)),
+            len: Box::new(rewrite_one_select_store_rec(len, done)),
+            target: *target,
+        },
+        VirExpr::SeqSum { array, len, field } => VirExpr::SeqSum {
+            array: Box::new(rewrite_one_select_store_rec(array, done)),
+            len: Box::new(rewrite_one_select_store_rec(len, done)),
+            field: field.clone(),
+        },
+        VirExpr::FnCall { name, args } => VirExpr::FnCall {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| rewrite_one_select_store_rec(a, done))
+                .collect(),
+        },
+        _ => expr.clone(),
+    }
+}
+
+fn collect_select_indices_for_array(
+    expr: &VirExpr,
+    target_arr: &VirExpr,
+    out: &mut Vec<VirExpr>,
+) {
+    match expr {
+        VirExpr::Select { array, index } => {
+            if array.as_ref() == target_arr && !contains_branch_or_let(index) {
+                if !out.contains(index.as_ref()) {
+                    out.push((**index).clone());
+                }
+            }
+            collect_select_indices_for_array(array, target_arr, out);
+            collect_select_indices_for_array(index, target_arr, out);
+        }
+        VirExpr::ForallRange { .. } => {}
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => {
+            collect_select_indices_for_array(a, target_arr, out);
+        }
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b) => {
+            collect_select_indices_for_array(a, target_arr, out);
+            collect_select_indices_for_array(b, target_arr, out);
+        }
+        VirExpr::Ite(c, t, e) => {
+            collect_select_indices_for_array(c, target_arr, out);
+            collect_select_indices_for_array(t, target_arr, out);
+            collect_select_indices_for_array(e, target_arr, out);
+        }
+        VirExpr::Let { val, body, .. } => {
+            collect_select_indices_for_array(val, target_arr, out);
+            collect_select_indices_for_array(body, target_arr, out);
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            collect_select_indices_for_array(array, target_arr, out);
+            collect_select_indices_for_array(index, target_arr, out);
+            collect_select_indices_for_array(value, target_arr, out);
+        }
+        VirExpr::StructUpdate { base, updates } => {
+            collect_select_indices_for_array(base, target_arr, out);
+            for (_, v) in updates {
+                collect_select_indices_for_array(v, target_arr, out);
+            }
+        }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_select_indices_for_array(v, target_arr, out);
+            }
+        }
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            for a in args {
+                collect_select_indices_for_array(a, target_arr, out);
+            }
+        }
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            collect_select_indices_for_array(array, target_arr, out);
+            collect_select_indices_for_array(len, target_arr, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_count_bool_terms(expr: &VirExpr, out: &mut Vec<VirExpr>) {
+    match expr {
+        VirExpr::CountBool { array, len, .. } => {
+            if !contains_branch_or_let(expr) {
+                out.push(expr.clone());
+            }
+            collect_count_bool_terms(array, out);
+            collect_count_bool_terms(len, out);
+        }
+        VirExpr::ForallRange { .. } => {}
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => collect_count_bool_terms(a, out),
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b) => {
+            collect_count_bool_terms(a, out);
+            collect_count_bool_terms(b, out);
+        }
+        VirExpr::Ite(c, t, e) => {
+            collect_count_bool_terms(c, out);
+            collect_count_bool_terms(t, out);
+            collect_count_bool_terms(e, out);
+        }
+        VirExpr::Let { val, body, .. } => {
+            collect_count_bool_terms(val, out);
+            collect_count_bool_terms(body, out);
+        }
+        VirExpr::Select { array, index } => {
+            collect_count_bool_terms(array, out);
+            collect_count_bool_terms(index, out);
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            collect_count_bool_terms(array, out);
+            collect_count_bool_terms(index, out);
+            collect_count_bool_terms(value, out);
+        }
+        VirExpr::SeqSum { array, len, .. } => {
+            collect_count_bool_terms(array, out);
+            collect_count_bool_terms(len, out);
+        }
+        VirExpr::StructUpdate { base, updates } => {
+            collect_count_bool_terms(base, out);
+            for (_, v) in updates {
+                collect_count_bool_terms(v, out);
+            }
+        }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_count_bool_terms(v, out);
+            }
+        }
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            for a in args {
+                collect_count_bool_terms(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_seq_sum_terms(expr: &VirExpr, out: &mut Vec<VirExpr>) {
+    match expr {
+        VirExpr::SeqSum { array, len, .. } => {
+            if !contains_branch_or_let(expr) {
+                out.push(expr.clone());
+            }
+            collect_seq_sum_terms(array, out);
+            collect_seq_sum_terms(len, out);
+        }
+        VirExpr::ForallRange { .. } => {}
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => collect_seq_sum_terms(a, out),
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b) => {
+            collect_seq_sum_terms(a, out);
+            collect_seq_sum_terms(b, out);
+        }
+        VirExpr::Ite(c, t, e) => {
+            collect_seq_sum_terms(c, out);
+            collect_seq_sum_terms(t, out);
+            collect_seq_sum_terms(e, out);
+        }
+        VirExpr::Let { val, body, .. } => {
+            collect_seq_sum_terms(val, out);
+            collect_seq_sum_terms(body, out);
+        }
+        VirExpr::Select { array, index } => {
+            collect_seq_sum_terms(array, out);
+            collect_seq_sum_terms(index, out);
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            collect_seq_sum_terms(array, out);
+            collect_seq_sum_terms(index, out);
+            collect_seq_sum_terms(value, out);
+        }
+        VirExpr::CountBool { array, len, .. } => {
+            collect_seq_sum_terms(array, out);
+            collect_seq_sum_terms(len, out);
+        }
+        VirExpr::StructUpdate { base, updates } => {
+            collect_seq_sum_terms(base, out);
+            for (_, v) in updates {
+                collect_seq_sum_terms(v, out);
+            }
+        }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_seq_sum_terms(v, out);
+            }
+        }
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            for a in args {
+                collect_seq_sum_terms(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_forall_ground_terms(
+    expr: &VirExpr,
+    bool_vars: &HashSet<String>,
+    seen: &mut HashSet<VirExpr>,
+    out: &mut Vec<VirExpr>,
+) {
+    match expr {
+        VirExpr::ForallRange { .. } => {}
+        VirExpr::Select { array, index } => {
+            if !contains_branch_or_let(index) && !is_bool_expr(index, bool_vars) {
+                if seen.insert((**index).clone()) {
+                    out.push((**index).clone());
+                }
+            }
+            collect_forall_ground_terms(array, bool_vars, seen, out);
+            collect_forall_ground_terms(index, bool_vars, seen, out);
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            if !contains_branch_or_let(index) && !is_bool_expr(index, bool_vars) {
+                if seen.insert((**index).clone()) {
+                    out.push((**index).clone());
+                }
+            }
+            collect_forall_ground_terms(array, bool_vars, seen, out);
+            collect_forall_ground_terms(index, bool_vars, seen, out);
+            collect_forall_ground_terms(value, bool_vars, seen, out);
+        }
+        VirExpr::Var(v) if v.starts_with("__sk_") => {
+            if seen.insert(expr.clone()) {
+                out.push(expr.clone());
+            }
+        }
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => {
+            collect_forall_ground_terms(a, bool_vars, seen, out);
+        }
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b) => {
+            collect_forall_ground_terms(a, bool_vars, seen, out);
+            collect_forall_ground_terms(b, bool_vars, seen, out);
+        }
+        VirExpr::Ite(c, t, e) => {
+            collect_forall_ground_terms(c, bool_vars, seen, out);
+            collect_forall_ground_terms(t, bool_vars, seen, out);
+            collect_forall_ground_terms(e, bool_vars, seen, out);
+        }
+        VirExpr::Let { val, body, .. } => {
+            collect_forall_ground_terms(val, bool_vars, seen, out);
+            collect_forall_ground_terms(body, bool_vars, seen, out);
+        }
+        VirExpr::StructUpdate { base, updates } => {
+            collect_forall_ground_terms(base, bool_vars, seen, out);
+            for (_, v) in updates {
+                collect_forall_ground_terms(v, bool_vars, seen, out);
+            }
+        }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_forall_ground_terms(v, bool_vars, seen, out);
+            }
+        }
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            for a in args {
+                collect_forall_ground_terms(a, bool_vars, seen, out);
+            }
+        }
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            collect_forall_ground_terms(array, bool_vars, seen, out);
+            collect_forall_ground_terms(len, bool_vars, seen, out);
+        }
+        _ => {}
     }
 }
 
@@ -2069,6 +3734,13 @@ enum FlatCheck {
     Unknown(String),
 }
 
+#[derive(Debug, Clone)]
+struct UfApp {
+    func: String,
+    args: Vec<LinExpr>,
+    res: usize,
+}
+
 struct TheoryBuilder {
     var_ids: HashMap<String, usize>,
     var_names: Vec<String>,
@@ -2079,6 +3751,8 @@ struct TheoryBuilder {
     bit_map: HashMap<(BitOp, LinExpr, LinExpr), usize>,
     bit_terms: Vec<BitwiseTerm>,
     call_map: HashMap<(String, Vec<LinExpr>), usize>,
+    uf_apps: Vec<UfApp>,
+    tag_ids: HashMap<String, i64>,
 }
 
 impl TheoryBuilder {
@@ -2093,7 +3767,33 @@ impl TheoryBuilder {
             bit_map: HashMap::new(),
             bit_terms: Vec::new(),
             call_map: HashMap::new(),
+            uf_apps: Vec::new(),
+            tag_ids: HashMap::new(),
         }
+    }
+
+    fn tag_id(&mut self, tag: &str) -> BigInt {
+        if let Some(&id) = self.tag_ids.get(tag) {
+            return BigInt::from_i64(id);
+        }
+        let next_id = (self.tag_ids.len() as i64) + 1;
+        self.tag_ids.insert(tag.to_string(), next_id);
+        BigInt::from_i64(next_id)
+    }
+
+    fn intern_uf(&mut self, func: String, args: Vec<LinExpr>) -> LinExpr {
+        let key = (func.clone(), args.clone());
+        if let Some(&cid) = self.call_map.get(&key) {
+            return LinExpr::from_var(cid);
+        }
+        let cid = self.fresh_aux("uf");
+        self.call_map.insert(key, cid);
+        self.uf_apps.push(UfApp {
+            func,
+            args,
+            res: cid,
+        });
+        LinExpr::from_var(cid)
     }
 
     fn intern_var(&mut self, name: String) -> usize {
@@ -2129,14 +3829,41 @@ impl TheoryBuilder {
     fn lower_lin(&mut self, expr: &VirExpr) -> LinExpr {
         match expr {
             VirExpr::Int(n) => LinExpr::from_const(n.clone()),
+            VirExpr::Bool(b) => LinExpr::from_const(BigInt::from_i64(if *b { 1 } else { 0 })),
             VirExpr::Var(v) => {
                 let id = self.intern_var(v.clone());
                 LinExpr::from_var(id)
             }
-            VirExpr::Field { base, field } => {
-                let key = format!("{base}.{field}");
-                let id = self.intern_var(key);
-                LinExpr::from_var(id)
+            VirExpr::Field { base, field } => match base.as_ref() {
+                VirExpr::Select { array, index } => {
+                    let li = self.lower_lin(index);
+                    self.intern_uf(format!("__select_field:{array}.{field}"), vec![li])
+                }
+                VirExpr::CtorArg { expr, tag, index } => {
+                    let le = self.lower_lin(expr);
+                    self.intern_uf(format!("__ctor_arg_field:{tag}:{index}.{field}"), vec![le])
+                }
+                _ => {
+                    let key = format!("{base}.{field}");
+                    let id = self.intern_var(key);
+                    LinExpr::from_var(id)
+                }
+            },
+            VirExpr::Select { array, index } => {
+                let li = self.lower_lin(index);
+                self.intern_uf(format!("__select:{array}"), vec![li])
+            }
+            VirExpr::CtorArg { expr, tag, index } => {
+                let le = self.lower_lin(expr);
+                self.intern_uf(format!("__ctor_arg:{tag}:{index}"), vec![le])
+            }
+            VirExpr::CountBool { array, len, target } => {
+                let ll = self.lower_lin(len);
+                self.intern_uf(format!("__count_bool:{array}:{target}"), vec![ll])
+            }
+            VirExpr::SeqSum { array, len, field } => {
+                let ll = self.lower_lin(len);
+                self.intern_uf(format!("__seq_sum:{array}:{field:?}"), vec![ll])
             }
             VirExpr::Opaque(tag) => {
                 let id = self.intern_var(format!("<opaque:{tag}>"));
@@ -2229,13 +3956,7 @@ impl TheoryBuilder {
             VirExpr::Shr(a, b) => self.intern_bitwise(BitOp::Shr, a, b),
             VirExpr::FnCall { name, args } => {
                 let largs: Vec<LinExpr> = args.iter().map(|a| self.lower_lin(a)).collect();
-                let key = (name.clone(), largs);
-                if let Some(&cid) = self.call_map.get(&key) {
-                    return LinExpr::from_var(cid);
-                }
-                let cid = self.fresh_aux("fn");
-                self.call_map.insert(key, cid);
-                LinExpr::from_var(cid)
+                self.intern_uf(format!("__fn:{name}"), largs)
             }
             other => {
                 let id = self.intern_var(format!("<term:{other}>"));
@@ -2361,6 +4082,47 @@ fn check_flat_conjunction(atoms: &[&VirExpr], lp_only_prune: bool) -> FlatCheck 
                     .add(&LinExpr::from_const(BigInt::one()));
                 les.push(diff);
             }
+            VirExpr::IsVariant { expr, tag } => {
+                let le = tb.lower_lin(expr);
+                let tv = tb.intern_uf("__adt_tag".to_string(), vec![le]);
+                let tid = tb.tag_id(tag);
+                eqs.push(tv.sub(&LinExpr::from_const(tid)));
+            }
+            VirExpr::Not(inner) => match inner.as_ref() {
+                VirExpr::IsVariant { expr, tag } => {
+                    let le = tb.lower_lin(expr);
+                    let tv = tb.intern_uf("__adt_tag".to_string(), vec![le]);
+                    let tid = tb.tag_id(tag);
+                    let diff = tv.sub(&LinExpr::from_const(tid));
+                    if let Some(c) = diff.as_const() {
+                        if c.is_zero() {
+                            return FlatCheck::Unsat;
+                        }
+                    } else {
+                        diseqs.push(diff);
+                    }
+                }
+                VirExpr::Select { .. }
+                | VirExpr::Field { .. }
+                | VirExpr::FnCall { .. }
+                | VirExpr::CtorArg { .. }
+                | VirExpr::Opaque(_)
+                | VirExpr::Var(_) => {
+                    let lv = tb.lower_lin(inner);
+                    eqs.push(lv);
+                }
+                _ => {}
+            },
+            VirExpr::Select { .. }
+            | VirExpr::Field { .. }
+            | VirExpr::FnCall { .. }
+            | VirExpr::CtorArg { .. }
+            | VirExpr::Opaque(_)
+            | VirExpr::Var(_) => {
+                let lv = tb.lower_lin(atom);
+                eqs.push(lv.sub(&LinExpr::from_const(BigInt::one())));
+            }
+            VirExpr::ForallRange { .. } => {}
             _ => {}
         }
     }
@@ -2407,6 +4169,12 @@ fn check_flat_conjunction(atoms: &[&VirExpr], lp_only_prune: bool) -> FlatCheck 
         }
     }
 
+    // Eager EUF / Array-Select congruence propagation for LP-implied equal arguments
+    apply_eager_congruence(&tb.uf_apps, &mut lia, &mut all_eqs);
+    if lia.is_unsat() || lia.check_lp() == LpResult::Unsat {
+        return FlatCheck::Unsat;
+    }
+
     // Exact algebraic equality elimination + modular interval tightening!
     // Derives sound implied integer equalities/inequalities (e.g. divisibility congruence & byte packing).
     apply_modular_and_elim_tightening(&mut lia, &all_eqs, &all_les);
@@ -2419,12 +4187,13 @@ fn check_flat_conjunction(atoms: &[&VirExpr], lp_only_prune: bool) -> FlatCheck 
         return FlatCheck::Unknown("lp-sat".to_string());
     }
 
-    // Full LIA solve with lazy splitting on unknown-sign tdiv/tmod and disequalities (`!=`)
+    // Full LIA solve with lazy splitting on unknown-sign tdiv/tmod, disequalities, and EUF congruence
     let mut split_budget = 64usize;
     match solve_lia_with_lazy_splits(
         &mut lia,
         &diseqs,
         &unknown_sign_divs,
+        &tb.uf_apps,
         &all_eqs,
         &all_les,
         &mut split_budget,
@@ -2986,10 +4755,41 @@ fn apply_modular_and_elim_tightening(
     }
 }
 
+fn apply_eager_congruence(
+    uf_apps: &[UfApp],
+    lia: &mut LiaSolver,
+    all_eqs: &mut Vec<LinExpr>,
+) {
+    if uf_apps.len() < 2 {
+        return;
+    }
+    for i in 0..uf_apps.len() {
+        for j in (i + 1)..uf_apps.len() {
+            let a = &uf_apps[i];
+            let b = &uf_apps[j];
+            if a.func != b.func || a.args.len() != b.args.len() || a.res == b.res {
+                continue;
+            }
+            let all_args_eq = a.args.iter().zip(b.args.iter()).all(|(x, y)| {
+                let diff = x.sub(y);
+                lin_implies_le(lia, &diff, &BigInt::zero())
+                    && lin_implies_ge(lia, &diff, &BigInt::zero())
+            });
+            if all_args_eq {
+                add_lin_eq_rec(lia, &LinExpr::from_var(a.res), &LinExpr::from_var(b.res), all_eqs);
+                if lia.is_unsat() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn solve_lia_with_lazy_splits(
     lia: &mut LiaSolver,
     diseqs: &[LinExpr],
     unknown_sign_divs: &[(LinExpr, usize, usize, BigInt)],
+    uf_apps: &[UfApp],
     all_eqs: &[LinExpr],
     all_les: &[LinExpr],
     budget: &mut usize,
@@ -3022,6 +4822,7 @@ fn solve_lia_with_lazy_splits(
                         &mut s1,
                         diseqs,
                         unknown_sign_divs,
+                        uf_apps,
                         all_eqs,
                         all_les,
                         budget,
@@ -3041,6 +4842,7 @@ fn solve_lia_with_lazy_splits(
                         &mut s2,
                         diseqs,
                         unknown_sign_divs,
+                        uf_apps,
                         all_eqs,
                         all_les,
                         budget,
@@ -3066,6 +4868,7 @@ fn solve_lia_with_lazy_splits(
                         &mut s1,
                         diseqs,
                         unknown_sign_divs,
+                        uf_apps,
                         all_eqs,
                         &les1,
                         budget,
@@ -3084,10 +4887,115 @@ fn solve_lia_with_lazy_splits(
                         &mut s2,
                         diseqs,
                         unknown_sign_divs,
+                        uf_apps,
                         all_eqs,
                         &les2,
                         budget,
                     );
+                }
+            }
+
+            // 3. Check EUF / Array-Select congruence on the candidate integer model:
+            //    if f(x1..xk) and f(y1..yk) have equal arg values under `model` yet different results,
+            //    lazily split on (args equal => res equal) vs (some arg differs)!
+            for i in 0..uf_apps.len() {
+                for j in (i + 1)..uf_apps.len() {
+                    let a = &uf_apps[i];
+                    let b = &uf_apps[j];
+                    if a.func != b.func || a.args.len() != b.args.len() || a.res == b.res {
+                        continue;
+                    }
+                    let ra = model.get(a.res).cloned().unwrap_or_else(BigInt::zero);
+                    let rb = model.get(b.res).cloned().unwrap_or_else(BigInt::zero);
+                    if ra == rb {
+                        continue;
+                    }
+                    let args_equal_in_model = a
+                        .args
+                        .iter()
+                        .zip(b.args.iter())
+                        .all(|(x, y)| x.eval(&model) == y.eval(&model));
+                    if !args_equal_in_model {
+                        continue;
+                    }
+                    if *budget == 0 {
+                        return LiaResult::Unknown;
+                    }
+                    *budget -= 1;
+
+                    // Branch 0: all args equal AND results equal!
+                    {
+                        let mut s_eq = lia.clone();
+                        let mut eqs_eq = all_eqs.to_vec();
+                        for (x, y) in a.args.iter().zip(b.args.iter()) {
+                            add_lin_eq_rec(&mut s_eq, x, y, &mut eqs_eq);
+                        }
+                        add_lin_eq_rec(
+                            &mut s_eq,
+                            &LinExpr::from_var(a.res),
+                            &LinExpr::from_var(b.res),
+                            &mut eqs_eq,
+                        );
+                        apply_modular_and_elim_tightening(&mut s_eq, &eqs_eq, all_les);
+                        match solve_lia_with_lazy_splits(
+                            &mut s_eq,
+                            diseqs,
+                            unknown_sign_divs,
+                            uf_apps,
+                            &eqs_eq,
+                            all_les,
+                            budget,
+                        ) {
+                            LiaResult::Unsat => {}
+                            other => return other,
+                        }
+                    }
+
+                    // Other branches: for each arg k, either arg_a[k] < arg_b[k] or arg_a[k] > arg_b[k]
+                    for (x, y) in a.args.iter().zip(b.args.iter()) {
+                        let d = x.sub(y);
+                        if d.as_const().is_some_and(BigInt::is_zero) {
+                            continue;
+                        }
+                        // d <= -1
+                        let mut s1 = lia.clone();
+                        s1.add_le(&d.to_terms_vec(), &(-&d.constant) - &BigInt::one());
+                        let mut les1 = all_les.to_vec();
+                        les1.push(d.add(&LinExpr::from_const(BigInt::one())));
+                        apply_modular_and_elim_tightening(&mut s1, all_eqs, &les1);
+                        match solve_lia_with_lazy_splits(
+                            &mut s1,
+                            diseqs,
+                            unknown_sign_divs,
+                            uf_apps,
+                            all_eqs,
+                            &les1,
+                            budget,
+                        ) {
+                            LiaResult::Unsat => {}
+                            other => return other,
+                        }
+
+                        // d >= 1
+                        let mut s2 = lia.clone();
+                        s2.add_ge(&d.to_terms_vec(), &(-&d.constant) + &BigInt::one());
+                        let mut les2 = all_les.to_vec();
+                        les2.push(d.neg().add(&LinExpr::from_const(BigInt::one())));
+                        apply_modular_and_elim_tightening(&mut s2, all_eqs, &les2);
+                        match solve_lia_with_lazy_splits(
+                            &mut s2,
+                            diseqs,
+                            unknown_sign_divs,
+                            uf_apps,
+                            all_eqs,
+                            &les2,
+                            budget,
+                        ) {
+                            LiaResult::Unsat => {}
+                            other => return other,
+                        }
+                    }
+                    return LiaResult::Unsat;
                 }
             }
 
@@ -3688,6 +5596,261 @@ mod tests {
         assert!(matches!(
             prove_obligation(&m, &valid_shl),
             ProofResult::Proved { .. }
+        ));
+    }
+
+    #[test]
+    fn soundness_adt_constructors_tags_and_payloads() {
+        let m = empty_module();
+
+        // Negative: Some(v) == None MUST fail
+        let some_eq_none = make_ob(
+            vec![("v", VirType::Int)],
+            vec![],
+            VirExpr::eq(
+                VirExpr::ctor("Some", vec![VirExpr::Var("v".into())]),
+                VirExpr::ctor("None", vec![]),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &some_eq_none),
+            ProofResult::Failed { .. }
+        ));
+
+        // Positive: Some(v) != None MUST prove
+        let some_ne_none = make_ob(
+            vec![("v", VirType::Int)],
+            vec![],
+            VirExpr::ne(
+                VirExpr::ctor("Some", vec![VirExpr::Var("v".into())]),
+                VirExpr::ctor("None", vec![]),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &some_ne_none),
+            ProofResult::Proved { .. }
+        ));
+
+        // Symbolic Option: r == Some(5) ==> is_Some(r) && arg_Some_0(r) == 5
+        let sym_ok = make_ob(
+            vec![("r", VirType::Int)],
+            vec![VirExpr::eq(
+                VirExpr::Var("r".into()),
+                VirExpr::ctor("Some", vec![VirExpr::int(5)]),
+            )],
+            VirExpr::and(
+                VirExpr::is_variant(VirExpr::Var("r".into()), "Some"),
+                VirExpr::eq(
+                    VirExpr::ctor_arg(VirExpr::Var("r".into()), "Some", 0),
+                    VirExpr::int(5),
+                ),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &sym_ok),
+            ProofResult::Proved { .. }
+        ));
+
+        // Negative: symbolic Option r == Some(5) MUST NOT prove arg == 6 or is_None(r)
+        let sym_bad_arg = make_ob(
+            vec![("r", VirType::Int)],
+            vec![VirExpr::eq(
+                VirExpr::Var("r".into()),
+                VirExpr::ctor("Some", vec![VirExpr::int(5)]),
+            )],
+            VirExpr::eq(
+                VirExpr::ctor_arg(VirExpr::Var("r".into()), "Some", 0),
+                VirExpr::int(6),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &sym_bad_arg),
+            ProofResult::Failed { .. }
+        ));
+
+        let sym_bad_tag = make_ob(
+            vec![("r", VirType::Int)],
+            vec![VirExpr::eq(
+                VirExpr::Var("r".into()),
+                VirExpr::ctor("Some", vec![VirExpr::int(5)]),
+            )],
+            VirExpr::is_variant(VirExpr::Var("r".into()), "None"),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &sym_bad_tag),
+            ProofResult::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn soundness_array_row_and_congruence() {
+        let m = empty_module();
+        let a = VirExpr::Var("a".into());
+        let i = VirExpr::Var("i".into());
+        let j = VirExpr::Var("j".into());
+        let v = VirExpr::Var("v".into());
+
+        // Positive ROW same-index: select(store(a, i, v), i) == v
+        let row_same = make_ob(
+            vec![("i", VirType::Int), ("v", VirType::Int)],
+            vec![],
+            VirExpr::eq(
+                VirExpr::select(VirExpr::store(a.clone(), i.clone(), v.clone()), i.clone()),
+                v.clone(),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &row_same),
+            ProofResult::Proved { .. }
+        ));
+
+        // Positive ROW distinct-index: i != j ==> select(store(a, i, v), j) == select(a, j)
+        let row_diff_ok = make_ob(
+            vec![("i", VirType::Int), ("j", VirType::Int), ("v", VirType::Int)],
+            vec![VirExpr::ne(i.clone(), j.clone())],
+            VirExpr::eq(
+                VirExpr::select(VirExpr::store(a.clone(), i.clone(), v.clone()), j.clone()),
+                VirExpr::select(a.clone(), j.clone()),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &row_diff_ok),
+            ProofResult::Proved { .. }
+        ));
+
+        // Negative ROW without i != j: select(store(a, i, v), j) == select(a, j) MUST FAIL
+        let row_diff_bad = make_ob(
+            vec![("i", VirType::Int), ("j", VirType::Int), ("v", VirType::Int)],
+            vec![],
+            VirExpr::eq(
+                VirExpr::select(VirExpr::store(a.clone(), i.clone(), v.clone()), j.clone()),
+                VirExpr::select(a.clone(), j.clone()),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &row_diff_bad),
+            ProofResult::Failed { .. }
+        ));
+
+        // Positive congruence: i == j ==> select(a, i) == select(a, j)
+        let cong_ok = make_ob(
+            vec![("i", VirType::Int), ("j", VirType::Int)],
+            vec![VirExpr::eq(i.clone(), j.clone())],
+            VirExpr::eq(VirExpr::select(a.clone(), i.clone()), VirExpr::select(a.clone(), j.clone())),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &cong_ok),
+            ProofResult::Proved { .. }
+        ));
+
+        // Negative congruence: without i == j, select(a, i) == select(a, j) MUST FAIL
+        let cong_bad = make_ob(
+            vec![("i", VirType::Int), ("j", VirType::Int)],
+            vec![],
+            VirExpr::eq(VirExpr::select(a.clone(), i), VirExpr::select(a, j)),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &cong_bad),
+            ProofResult::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn soundness_forall_range_and_count_bool_axioms() {
+        let m = empty_module();
+        let a = VirExpr::Var("a".into());
+        let i = VirExpr::Var("i".into());
+        let j = VirExpr::Var("j".into());
+        let cap = VirExpr::Var("cap".into());
+
+        // Positive: step extension `(forall k in 0..i: a[k]) && a[i] && 0 <= i ==> forall k in 0..(i+1): a[k]`
+        let fa_i = VirExpr::ForallRange {
+            var: "k".into(),
+            lo: Box::new(VirExpr::int(0)),
+            hi: Box::new(i.clone()),
+            body: Box::new(VirExpr::select(a.clone(), VirExpr::Var("k".into()))),
+        };
+        let fa_i1 = VirExpr::ForallRange {
+            var: "k".into(),
+            lo: Box::new(VirExpr::int(0)),
+            hi: Box::new(VirExpr::add(i.clone(), VirExpr::int(1))),
+            body: Box::new(VirExpr::select(a.clone(), VirExpr::Var("k".into()))),
+        };
+        let step_ok = make_ob(
+            vec![("i", VirType::Int)],
+            vec![
+                VirExpr::le(VirExpr::int(0), i.clone()),
+                fa_i.clone(),
+                VirExpr::select(a.clone(), i.clone()),
+            ],
+            fa_i1.clone(),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &step_ok),
+            ProofResult::Proved { .. }
+        ));
+
+        // Negative: step extension WITHOUT a[i] MUST FAIL
+        let step_bad = make_ob(
+            vec![("i", VirType::Int)],
+            vec![VirExpr::le(VirExpr::int(0), i.clone()), fa_i.clone()],
+            fa_i1,
+        );
+        assert!(matches!(
+            prove_obligation(&m, &step_bad),
+            ProofResult::Failed { .. }
+        ));
+
+        // Negative: storing false at j < i violates forall k in 0..i: store(a, j, false)[k]
+        let fa_stored = VirExpr::ForallRange {
+            var: "k".into(),
+            lo: Box::new(VirExpr::int(0)),
+            hi: Box::new(i.clone()),
+            body: Box::new(VirExpr::select(
+                VirExpr::store(a.clone(), j.clone(), VirExpr::Bool(false)),
+                VirExpr::Var("k".into()),
+            )),
+        };
+        let store_violates = make_ob(
+            vec![("i", VirType::Int), ("j", VirType::Int)],
+            vec![
+                VirExpr::le(VirExpr::int(0), j.clone()),
+                VirExpr::lt(j.clone(), i.clone()),
+                fa_i,
+            ],
+            fa_stored,
+        );
+        assert!(matches!(
+            prove_obligation(&m, &store_violates),
+            ProofResult::Failed { .. }
+        ));
+
+        // Negative: count_bool with out-of-bounds idx MUST NOT apply store-update decrement
+        let count_oob_bad = make_ob(
+            vec![("i", VirType::Int), ("cap", VirType::Int)],
+            vec![
+                VirExpr::gt(cap.clone(), VirExpr::int(0)),
+                VirExpr::not(VirExpr::select(a.clone(), i.clone())),
+            ],
+            VirExpr::eq(
+                VirExpr::CountBool {
+                    array: Box::new(VirExpr::store(a.clone(), i, VirExpr::Bool(true))),
+                    len: Box::new(cap.clone()),
+                    target: false,
+                },
+                VirExpr::sub(
+                    VirExpr::CountBool {
+                        array: Box::new(a),
+                        len: Box::new(cap),
+                        target: false,
+                    },
+                    VirExpr::int(1),
+                ),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &count_oob_bad),
+            ProofResult::Failed { .. }
         ));
     }
 }
