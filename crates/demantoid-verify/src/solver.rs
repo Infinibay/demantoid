@@ -156,24 +156,27 @@ pub fn prove_obligation(module: &VirModule, ob: &VirObligation) -> ProofResult {
         .iter()
         .map(|a| {
             let unfolded = unfold_expr(a, &module.functions, &mut HashSet::new(), 0);
+            let simplified = simplify(&unfolded, &bool_vars);
             collect_call_summaries(
-                &unfolded,
+                &simplified,
                 &module.functions,
+                &mut Vec::new(),
                 &mut extra_assumptions,
                 &mut fresh_id,
             );
-            simplify(&unfolded, &bool_vars)
+            simplified
         })
         .collect();
 
     let unfolded_goal = unfold_expr(&ob.goal, &module.functions, &mut HashSet::new(), 0);
+    let goal = simplify(&unfolded_goal, &bool_vars);
     collect_call_summaries(
-        &unfolded_goal,
+        &goal,
         &module.functions,
+        &mut Vec::new(),
         &mut extra_assumptions,
         &mut fresh_id,
     );
-    let goal = simplify(&unfolded_goal, &bool_vars);
 
     let mut all_assumptions = assumptions;
     for ea in extra_assumptions {
@@ -316,12 +319,12 @@ fn unfold_expr(
             if depth < 4 && !active.contains(name) {
                 if let Some(summary) = fns.get(name) {
                     if let Some(body) = &summary.pure_body {
-                        if summary.params.len() == u_args.len() {
+                        if summary.params.len() == u_args.len() && !contains_opaque(body) {
                             let mut subst = HashMap::new();
                             for ((pname, _), arg_e) in summary.params.iter().zip(u_args.iter()) {
                                 subst.insert(pname.clone(), arg_e.clone());
                             }
-                            let inlined = body.substitute(&subst);
+                            let inlined = subst_capture_avoiding(body, &subst);
                             active.insert(name.clone());
                             let res = unfold_expr(&inlined, fns, active, depth + 1);
                             active.remove(name);
@@ -341,29 +344,66 @@ fn unfold_expr(
 fn collect_call_summaries(
     expr: &VirExpr,
     fns: &HashMap<String, VirFnSummary>,
+    path_cond: &mut Vec<VirExpr>,
     out: &mut Vec<VirExpr>,
     fresh_id: &mut usize,
 ) {
     match expr {
         VirExpr::FnCall { name, args } => {
             for a in args {
-                collect_call_summaries(a, fns, out, fresh_id);
+                collect_call_summaries(a, fns, path_cond, out, fresh_id);
             }
             if let Some(summary) = fns.get(name) {
                 if summary.params.len() == args.len() && !summary.ensures.is_empty() {
-                    let mut subst = HashMap::new();
+                    let call_id = *fresh_id;
+                    *fresh_id += 1;
+                    let suffix = format!("call_{call_id}");
+
+                    let mut param_subst = HashMap::new();
                     for ((pname, _), arg_e) in summary.params.iter().zip(args.iter()) {
-                        subst.insert(pname.clone(), arg_e.clone());
+                        param_subst.insert(pname.clone(), arg_e.clone());
                     }
-                    subst.insert(summary.ret_binding.clone(), expr.clone());
+                    let mut full_subst = param_subst.clone();
+                    full_subst.insert(summary.ret_binding.clone(), expr.clone());
+
+                    let mut pre_conds = path_cond.clone();
+                    for pref in &summary.param_refinements {
+                        let f_pref = freshen_opaques(pref, &suffix);
+                        pre_conds.push(subst_capture_avoiding(&f_pref, &param_subst));
+                    }
+                    for req in &summary.requires {
+                        let f_req = freshen_opaques(req, &suffix);
+                        pre_conds.push(subst_capture_avoiding(&f_req, &param_subst));
+                    }
+
                     for ens in &summary.ensures {
-                        out.push(ens.substitute(&subst));
+                        let f_ens = freshen_opaques(ens, &suffix);
+                        let post = subst_capture_avoiding(&f_ens, &full_subst);
+                        out.push(implies_all(&pre_conds, post));
                     }
                 }
             }
         }
         VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => {
-            collect_call_summaries(a, fns, out, fresh_id);
+            collect_call_summaries(a, fns, path_cond, out, fresh_id);
+        }
+        VirExpr::And(a, b) => {
+            collect_call_summaries(a, fns, path_cond, out, fresh_id);
+            path_cond.push((**a).clone());
+            collect_call_summaries(b, fns, path_cond, out, fresh_id);
+            path_cond.pop();
+        }
+        VirExpr::Or(a, b) => {
+            collect_call_summaries(a, fns, path_cond, out, fresh_id);
+            path_cond.push(VirExpr::not((**a).clone()));
+            collect_call_summaries(b, fns, path_cond, out, fresh_id);
+            path_cond.pop();
+        }
+        VirExpr::Implies(a, b) => {
+            collect_call_summaries(a, fns, path_cond, out, fresh_id);
+            path_cond.push((**a).clone());
+            collect_call_summaries(b, fns, path_cond, out, fresh_id);
+            path_cond.pop();
         }
         VirExpr::Add(a, b)
         | VirExpr::Sub(a, b)
@@ -380,26 +420,37 @@ fn collect_call_summaries(
         | VirExpr::Lt(a, b)
         | VirExpr::Le(a, b)
         | VirExpr::Gt(a, b)
-        | VirExpr::Ge(a, b)
-        | VirExpr::And(a, b)
-        | VirExpr::Or(a, b)
-        | VirExpr::Implies(a, b) => {
-            collect_call_summaries(a, fns, out, fresh_id);
-            collect_call_summaries(b, fns, out, fresh_id);
+        | VirExpr::Ge(a, b) => {
+            collect_call_summaries(a, fns, path_cond, out, fresh_id);
+            collect_call_summaries(b, fns, path_cond, out, fresh_id);
         }
         VirExpr::Ite(c, t, e) => {
-            collect_call_summaries(c, fns, out, fresh_id);
-            collect_call_summaries(t, fns, out, fresh_id);
-            collect_call_summaries(e, fns, out, fresh_id);
+            collect_call_summaries(c, fns, path_cond, out, fresh_id);
+            path_cond.push((**c).clone());
+            collect_call_summaries(t, fns, path_cond, out, fresh_id);
+            path_cond.pop();
+            path_cond.push(VirExpr::not((**c).clone()));
+            collect_call_summaries(e, fns, path_cond, out, fresh_id);
+            path_cond.pop();
         }
-        VirExpr::Let { val, body, .. } => {
-            collect_call_summaries(val, fns, out, fresh_id);
-            collect_call_summaries(body, fns, out, fresh_id);
+        VirExpr::Let { name, val, body } => {
+            collect_call_summaries(val, fns, path_cond, out, fresh_id);
+            let mut local_path = Vec::new();
+            let mut local_out = Vec::new();
+            collect_call_summaries(body, fns, &mut local_path, &mut local_out, fresh_id);
+            if let Some(conj) = and_all(local_out) {
+                let scoped = VirExpr::Let {
+                    name: name.clone(),
+                    val: val.clone(),
+                    body: Box::new(conj),
+                };
+                out.push(implies_all(path_cond, scoped));
+            }
         }
         VirExpr::StructUpdate { base, updates } => {
-            collect_call_summaries(base, fns, out, fresh_id);
+            collect_call_summaries(base, fns, path_cond, out, fresh_id);
             for (_, v) in updates {
-                collect_call_summaries(v, fns, out, fresh_id);
+                collect_call_summaries(v, fns, path_cond, out, fresh_id);
             }
         }
         _ => {}
@@ -442,7 +493,7 @@ impl ProofCtx {
                 if is_simple_subst_expr(&val, &self.bool_vars) {
                     let mut subst = HashMap::new();
                     subst.insert(name, *val);
-                    let next_body = body.substitute(&subst);
+                    let next_body = subst_capture_avoiding(&body, &subst);
                     self.prove_goal(assumptions, &next_body)
                 } else {
                     let vname = self.fresh_var("let");
@@ -451,7 +502,7 @@ impl ProofCtx {
                     }
                     let mut subst = HashMap::new();
                     subst.insert(name, VirExpr::Var(vname.clone()));
-                    let next_body = body.substitute(&subst);
+                    let next_body = subst_capture_avoiding(&body, &subst);
                     let mut next_assumptions = assumptions.to_vec();
                     next_assumptions.push(VirExpr::eq(VirExpr::Var(vname), *val));
                     self.prove_goal(&next_assumptions, &next_body)
@@ -484,7 +535,7 @@ impl ProofCtx {
                 let f = if var_subst.is_empty() {
                     simplify(&f, &self.bool_vars)
                 } else {
-                    simplify(&f.substitute(var_subst), &self.bool_vars)
+                    simplify(&subst_capture_avoiding(&f, var_subst), &self.bool_vars)
                 };
                 match f {
                     VirExpr::Bool(false) => return Ok(()),
@@ -501,7 +552,7 @@ impl ProofCtx {
                             }
                         } else {
                             bool_model.insert(v.clone(), true);
-                            var_subst.insert(v, VirExpr::Bool(true));
+                            insert_var_subst(var_subst, v, VirExpr::Bool(true));
                             changed = true;
                         }
                     }
@@ -515,13 +566,13 @@ impl ProofCtx {
                                 }
                             } else {
                                 bool_model.insert(v.clone(), false);
-                                var_subst.insert(v, VirExpr::Bool(false));
+                                insert_var_subst(var_subst, v, VirExpr::Bool(false));
                                 changed = true;
                             }
                         }
                     }
                     other => {
-                        // Lift any Let outside Ite/Or
+                        // Lift any Let outside Ite branches/Or/Implies
                         if let Some((rewritten, lifted_eqs)) = self.lift_one_let(&other) {
                             next.push(rewritten);
                             next.extend(lifted_eqs);
@@ -542,9 +593,57 @@ impl ProofCtx {
                             {
                                 // Only substitute when it actually simplifies another formula containing Mul/TDiv/TMod/Bitwise/Ite
                                 if has_nonlinear_or_branch(&next, &var_name) {
-                                    var_subst.insert(var_name, target);
+                                    insert_var_subst(var_subst, var_name, target);
                                     changed = true;
                                     break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Deduplicate identical lifted-let definitions: `v1 == rhs` & `v2 == rhs` => `v1 == v2`
+            if !changed {
+                let mut rhs_to_var: HashMap<&VirExpr, &str> = HashMap::new();
+                for f in &next {
+                    if let VirExpr::Eq(a, b) = f {
+                        if !is_bool_expr(a, &self.bool_vars) && !is_bool_expr(b, &self.bool_vars) {
+                            let pair = match (a.as_ref(), b.as_ref()) {
+                                (VirExpr::Var(v), rhs)
+                                    if !matches!(rhs, VirExpr::Var(_) | VirExpr::Int(_))
+                                        && !contains_branch_or_let(rhs) =>
+                                {
+                                    Some((v.as_str(), rhs))
+                                }
+                                (rhs, VirExpr::Var(v))
+                                    if !matches!(rhs, VirExpr::Var(_) | VirExpr::Int(_))
+                                        && !contains_branch_or_let(rhs) =>
+                                {
+                                    Some((v.as_str(), rhs))
+                                }
+                                _ => None,
+                            };
+                            if let Some((v, rhs)) = pair {
+                                if let Some(&prev_v) = rhs_to_var.get(rhs) {
+                                    if prev_v != v {
+                                        let (hi, lo) = if v > prev_v {
+                                            (v, prev_v)
+                                        } else {
+                                            (prev_v, v)
+                                        };
+                                        if !var_subst.contains_key(hi) {
+                                            insert_var_subst(
+                                                var_subst,
+                                                hi.to_string(),
+                                                VirExpr::Var(lo.to_string()),
+                                            );
+                                            changed = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    rhs_to_var.insert(rhs, v);
                                 }
                             }
                         }
@@ -555,6 +654,23 @@ impl ProofCtx {
             formulas = next;
             if !changed {
                 break;
+            }
+        }
+
+        // 1b. Direct propositional contradiction check (`P` and `!P` for arbitrary boolean atoms)
+        {
+            let mut pos_atoms: HashSet<&VirExpr> = HashSet::new();
+            for f in &formulas {
+                if !matches!(f, VirExpr::Not(_)) {
+                    pos_atoms.insert(f);
+                }
+            }
+            for f in &formulas {
+                if let VirExpr::Not(inner) = f {
+                    if pos_atoms.contains(inner.as_ref()) {
+                        return Ok(());
+                    }
+                }
             }
         }
 
@@ -722,7 +838,7 @@ impl ProofCtx {
                 if is_simple_subst_expr(val, &self.bool_vars) {
                     let mut subst = HashMap::new();
                     subst.insert(name.clone(), (**val).clone());
-                    body.substitute(&subst)
+                    subst_capture_avoiding(body, &subst)
                 } else {
                     let vname = self.fresh_var("let");
                     if is_bool_expr(val, &self.bool_vars) {
@@ -731,11 +847,16 @@ impl ProofCtx {
                     let mut subst = HashMap::new();
                     subst.insert(name.clone(), VirExpr::Var(vname.clone()));
                     lifted.push(VirExpr::eq(VirExpr::Var(vname), (**val).clone()));
-                    body.substitute(&subst)
+                    subst_capture_avoiding(body, &subst)
                 }
             }
-            // Don't descend into Ite branches or Or branches before splitting them
-            VirExpr::Ite(_, _, _) | VirExpr::Or(_, _) | VirExpr::Implies(_, _) => expr.clone(),
+            // Lift Let out of Ite condition (always evaluated), but never out of Ite/Or/Implies branches
+            VirExpr::Ite(c, t, e) => VirExpr::ite(
+                self.lift_let_rec(c, lifted, found),
+                (**t).clone(),
+                (**e).clone(),
+            ),
+            VirExpr::Or(_, _) | VirExpr::Implies(_, _) => expr.clone(),
             VirExpr::Neg(a) => VirExpr::Neg(Box::new(self.lift_let_rec(a, lifted, found))),
             VirExpr::Not(a) => VirExpr::Not(Box::new(self.lift_let_rec(a, lifted, found))),
             VirExpr::Add(a, b) => VirExpr::add(
@@ -853,7 +974,20 @@ fn is_bool_expr(e: &VirExpr, bool_vars: &HashSet<String>) -> bool {
         | VirExpr::Ge(_, _) => true,
         VirExpr::Var(v) => bool_vars.contains(v),
         VirExpr::Ite(_, t, el) => is_bool_expr(t, bool_vars) || is_bool_expr(el, bool_vars),
-        VirExpr::Let { body, .. } => is_bool_expr(body, bool_vars),
+        VirExpr::Let { name, val, body } => {
+            let val_is_bool = is_bool_expr(val, bool_vars);
+            if val_is_bool == bool_vars.contains(name) {
+                is_bool_expr(body, bool_vars)
+            } else {
+                let mut inner = bool_vars.clone();
+                if val_is_bool {
+                    inner.insert(name.clone());
+                } else {
+                    inner.remove(name);
+                }
+                is_bool_expr(body, &inner)
+            }
+        }
         _ => false,
     }
 }
@@ -918,12 +1052,11 @@ fn find_first_ite_cond(formulas: &[VirExpr]) -> Option<(usize, VirExpr)> {
 fn find_ite_cond_in_expr(e: &VirExpr) -> Option<VirExpr> {
     match e {
         VirExpr::Ite(c, _, _) => {
-            // If condition itself contains an Ite, split the inner condition first
+            // If condition itself contains an Ite (outside Let/Or/Implies), split it first
             find_ite_cond_in_expr(c).or_else(|| Some((**c).clone()))
         }
-        VirExpr::Let { val, body, .. } => {
-            find_ite_cond_in_expr(val).or_else(|| find_ite_cond_in_expr(body))
-        }
+        // Never hoist an Ite condition out of Let (would escape Let-bound vars) or Or/Implies branches
+        VirExpr::Let { .. } | VirExpr::Or(_, _) | VirExpr::Implies(_, _) => None,
         VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => {
             find_ite_cond_in_expr(a)
         }
@@ -943,9 +1076,7 @@ fn find_ite_cond_in_expr(e: &VirExpr) -> Option<VirExpr> {
         | VirExpr::Le(a, b)
         | VirExpr::Gt(a, b)
         | VirExpr::Ge(a, b)
-        | VirExpr::And(a, b)
-        | VirExpr::Or(a, b)
-        | VirExpr::Implies(a, b) => {
+        | VirExpr::And(a, b) => {
             find_ite_cond_in_expr(a).or_else(|| find_ite_cond_in_expr(b))
         }
         VirExpr::StructUpdate { base, updates } => find_ite_cond_in_expr(base)
@@ -978,15 +1109,8 @@ fn replace_first_ite_rec(e: &VirExpr, take_then: bool, done: &mut bool) -> VirEx
                 }
             }
         }
-        VirExpr::Let { name, val, body } => {
-            let nv = replace_first_ite_rec(val, take_then, done);
-            let nb = replace_first_ite_rec(body, take_then, done);
-            VirExpr::Let {
-                name: name.clone(),
-                val: Box::new(nv),
-                body: Box::new(nb),
-            }
-        }
+        // Match find_ite_cond_in_expr: never descend into Let, Or, or Implies
+        VirExpr::Let { .. } | VirExpr::Or(_, _) | VirExpr::Implies(_, _) => e.clone(),
         VirExpr::Neg(a) => VirExpr::Neg(Box::new(replace_first_ite_rec(a, take_then, done))),
         VirExpr::Not(a) => VirExpr::Not(Box::new(replace_first_ite_rec(a, take_then, done))),
         VirExpr::Field { base, field } => VirExpr::Field {
@@ -1061,14 +1185,6 @@ fn replace_first_ite_rec(e: &VirExpr, take_then: bool, done: &mut bool) -> VirEx
             replace_first_ite_rec(a, take_then, done),
             replace_first_ite_rec(b, take_then, done),
         ),
-        VirExpr::Or(a, b) => VirExpr::or(
-            replace_first_ite_rec(a, take_then, done),
-            replace_first_ite_rec(b, take_then, done),
-        ),
-        VirExpr::Implies(a, b) => VirExpr::implies(
-            replace_first_ite_rec(a, take_then, done),
-            replace_first_ite_rec(b, take_then, done),
-        ),
         VirExpr::StructUpdate { base, updates } => VirExpr::StructUpdate {
             base: Box::new(replace_first_ite_rec(base, take_then, done)),
             updates: updates
@@ -1136,6 +1252,329 @@ fn occurs_in(var: &str, expr: &VirExpr) -> bool {
         }
         VirExpr::FnCall { args, .. } => args.iter().any(|a| occurs_in(var, a)),
         _ => false,
+    }
+}
+
+/// Returns true if `var` appears anywhere in `expr`, either free or as a `Let` binder.
+fn occurs_anywhere(var: &str, expr: &VirExpr) -> bool {
+    match expr {
+        VirExpr::Var(v) => v == var,
+        VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => {
+            occurs_anywhere(var, a)
+        }
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b) => occurs_anywhere(var, a) || occurs_anywhere(var, b),
+        VirExpr::Ite(c, t, e) => {
+            occurs_anywhere(var, c) || occurs_anywhere(var, t) || occurs_anywhere(var, e)
+        }
+        VirExpr::Let { name, val, body } => {
+            name == var || occurs_anywhere(var, val) || occurs_anywhere(var, body)
+        }
+        VirExpr::StructUpdate { base, updates } => {
+            occurs_anywhere(var, base) || updates.iter().any(|(_, v)| occurs_anywhere(var, v))
+        }
+        VirExpr::FnCall { args, .. } => args.iter().any(|a| occurs_anywhere(var, a)),
+        _ => false,
+    }
+}
+
+/// Capture-avoiding simultaneous substitution over `VirExpr`.
+fn subst_capture_avoiding(expr: &VirExpr, subst: &HashMap<String, VirExpr>) -> VirExpr {
+    if subst.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        VirExpr::Int(_) | VirExpr::Bool(_) | VirExpr::Unit | VirExpr::Opaque(_) => expr.clone(),
+        VirExpr::Var(name) => subst.get(name).cloned().unwrap_or_else(|| expr.clone()),
+        VirExpr::Neg(a) => VirExpr::Neg(Box::new(subst_capture_avoiding(a, subst))),
+        VirExpr::Not(a) => VirExpr::Not(Box::new(subst_capture_avoiding(a, subst))),
+        VirExpr::Add(a, b) => VirExpr::add(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Sub(a, b) => VirExpr::sub(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Mul(a, b) => VirExpr::mul(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::TDiv(a, b) => VirExpr::tdiv(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::TMod(a, b) => VirExpr::tmod(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::BitAnd(a, b) => VirExpr::BitAnd(
+            Box::new(subst_capture_avoiding(a, subst)),
+            Box::new(subst_capture_avoiding(b, subst)),
+        ),
+        VirExpr::BitOr(a, b) => VirExpr::BitOr(
+            Box::new(subst_capture_avoiding(a, subst)),
+            Box::new(subst_capture_avoiding(b, subst)),
+        ),
+        VirExpr::BitXor(a, b) => VirExpr::BitXor(
+            Box::new(subst_capture_avoiding(a, subst)),
+            Box::new(subst_capture_avoiding(b, subst)),
+        ),
+        VirExpr::Shl(a, b) => VirExpr::Shl(
+            Box::new(subst_capture_avoiding(a, subst)),
+            Box::new(subst_capture_avoiding(b, subst)),
+        ),
+        VirExpr::Shr(a, b) => VirExpr::Shr(
+            Box::new(subst_capture_avoiding(a, subst)),
+            Box::new(subst_capture_avoiding(b, subst)),
+        ),
+        VirExpr::Eq(a, b) => VirExpr::eq(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Ne(a, b) => VirExpr::ne(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Lt(a, b) => VirExpr::lt(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Le(a, b) => VirExpr::le(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Gt(a, b) => VirExpr::gt(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Ge(a, b) => VirExpr::ge(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::And(a, b) => VirExpr::and(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Or(a, b) => VirExpr::or(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Implies(a, b) => VirExpr::implies(
+            subst_capture_avoiding(a, subst),
+            subst_capture_avoiding(b, subst),
+        ),
+        VirExpr::Ite(c, t, e) => VirExpr::ite(
+            subst_capture_avoiding(c, subst),
+            subst_capture_avoiding(t, subst),
+            subst_capture_avoiding(e, subst),
+        ),
+        VirExpr::Let { name, val, body } => {
+            let new_val = subst_capture_avoiding(val, subst);
+            let mut inner_subst = subst.clone();
+            inner_subst.remove(name);
+            if inner_subst.is_empty() {
+                return VirExpr::Let {
+                    name: name.clone(),
+                    val: Box::new(new_val),
+                    body: body.clone(),
+                };
+            }
+            let would_capture = inner_subst
+                .iter()
+                .any(|(k, v)| occurs_in(k, body) && occurs_in(name, v));
+            if would_capture {
+                let mut idx = 0usize;
+                let fresh = loop {
+                    let cand = format!("__cap_{name}_{idx}");
+                    if !occurs_anywhere(&cand, body)
+                        && !inner_subst.contains_key(&cand)
+                        && !inner_subst.values().any(|v| occurs_anywhere(&cand, v))
+                    {
+                        break cand;
+                    }
+                    idx += 1;
+                };
+                inner_subst.insert(name.clone(), VirExpr::Var(fresh.clone()));
+                let new_body = subst_capture_avoiding(body, &inner_subst);
+                VirExpr::Let {
+                    name: fresh,
+                    val: Box::new(new_val),
+                    body: Box::new(new_body),
+                }
+            } else {
+                let new_body = subst_capture_avoiding(body, &inner_subst);
+                VirExpr::Let {
+                    name: name.clone(),
+                    val: Box::new(new_val),
+                    body: Box::new(new_body),
+                }
+            }
+        }
+        VirExpr::Field { base, field } => VirExpr::Field {
+            base: Box::new(subst_capture_avoiding(base, subst)),
+            field: field.clone(),
+        },
+        VirExpr::StructUpdate { base, updates } => VirExpr::StructUpdate {
+            base: Box::new(subst_capture_avoiding(base, subst)),
+            updates: updates
+                .iter()
+                .map(|(f, v)| (f.clone(), subst_capture_avoiding(v, subst)))
+                .collect(),
+        },
+        VirExpr::FnCall { name, args } => VirExpr::FnCall {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_capture_avoiding(a, subst))
+                .collect(),
+        },
+    }
+}
+
+fn insert_var_subst(var_subst: &mut HashMap<String, VirExpr>, key: String, val: VirExpr) {
+    let resolved = subst_capture_avoiding(&val, var_subst);
+    let mut single = HashMap::new();
+    single.insert(key.clone(), resolved.clone());
+    for existing in var_subst.values_mut() {
+        *existing = subst_capture_avoiding(existing, &single);
+    }
+    var_subst.insert(key, resolved);
+}
+
+fn contains_opaque(expr: &VirExpr) -> bool {
+    match expr {
+        VirExpr::Opaque(_) => true,
+        VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::Field { base: a, .. } => contains_opaque(a),
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b) => contains_opaque(a) || contains_opaque(b),
+        VirExpr::Ite(c, t, e) => contains_opaque(c) || contains_opaque(t) || contains_opaque(e),
+        VirExpr::Let { val, body, .. } => contains_opaque(val) || contains_opaque(body),
+        VirExpr::StructUpdate { base, updates } => {
+            contains_opaque(base) || updates.iter().any(|(_, v)| contains_opaque(v))
+        }
+        VirExpr::FnCall { args, .. } => args.iter().any(contains_opaque),
+        _ => false,
+    }
+}
+
+fn freshen_opaques(expr: &VirExpr, suffix: &str) -> VirExpr {
+    match expr {
+        VirExpr::Opaque(tag) => VirExpr::Opaque(format!("{tag}#{suffix}")),
+        VirExpr::Int(_) | VirExpr::Bool(_) | VirExpr::Unit | VirExpr::Var(_) => expr.clone(),
+        VirExpr::Neg(a) => VirExpr::Neg(Box::new(freshen_opaques(a, suffix))),
+        VirExpr::Not(a) => VirExpr::Not(Box::new(freshen_opaques(a, suffix))),
+        VirExpr::Add(a, b) => VirExpr::add(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::Sub(a, b) => VirExpr::sub(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::Mul(a, b) => VirExpr::mul(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::TDiv(a, b) => {
+            VirExpr::tdiv(freshen_opaques(a, suffix), freshen_opaques(b, suffix))
+        }
+        VirExpr::TMod(a, b) => {
+            VirExpr::tmod(freshen_opaques(a, suffix), freshen_opaques(b, suffix))
+        }
+        VirExpr::BitAnd(a, b) => VirExpr::BitAnd(
+            Box::new(freshen_opaques(a, suffix)),
+            Box::new(freshen_opaques(b, suffix)),
+        ),
+        VirExpr::BitOr(a, b) => VirExpr::BitOr(
+            Box::new(freshen_opaques(a, suffix)),
+            Box::new(freshen_opaques(b, suffix)),
+        ),
+        VirExpr::BitXor(a, b) => VirExpr::BitXor(
+            Box::new(freshen_opaques(a, suffix)),
+            Box::new(freshen_opaques(b, suffix)),
+        ),
+        VirExpr::Shl(a, b) => VirExpr::Shl(
+            Box::new(freshen_opaques(a, suffix)),
+            Box::new(freshen_opaques(b, suffix)),
+        ),
+        VirExpr::Shr(a, b) => VirExpr::Shr(
+            Box::new(freshen_opaques(a, suffix)),
+            Box::new(freshen_opaques(b, suffix)),
+        ),
+        VirExpr::Eq(a, b) => VirExpr::eq(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::Ne(a, b) => VirExpr::ne(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::Lt(a, b) => VirExpr::lt(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::Le(a, b) => VirExpr::le(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::Gt(a, b) => VirExpr::gt(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::Ge(a, b) => VirExpr::ge(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::And(a, b) => VirExpr::and(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::Or(a, b) => VirExpr::or(freshen_opaques(a, suffix), freshen_opaques(b, suffix)),
+        VirExpr::Implies(a, b) => {
+            VirExpr::implies(freshen_opaques(a, suffix), freshen_opaques(b, suffix))
+        }
+        VirExpr::Ite(c, t, e) => VirExpr::ite(
+            freshen_opaques(c, suffix),
+            freshen_opaques(t, suffix),
+            freshen_opaques(e, suffix),
+        ),
+        VirExpr::Let { name, val, body } => VirExpr::Let {
+            name: name.clone(),
+            val: Box::new(freshen_opaques(val, suffix)),
+            body: Box::new(freshen_opaques(body, suffix)),
+        },
+        VirExpr::Field { base, field } => VirExpr::Field {
+            base: Box::new(freshen_opaques(base, suffix)),
+            field: field.clone(),
+        },
+        VirExpr::StructUpdate { base, updates } => VirExpr::StructUpdate {
+            base: Box::new(freshen_opaques(base, suffix)),
+            updates: updates
+                .iter()
+                .map(|(k, v)| (k.clone(), freshen_opaques(v, suffix)))
+                .collect(),
+        },
+        VirExpr::FnCall { name, args } => VirExpr::FnCall {
+            name: name.clone(),
+            args: args.iter().map(|a| freshen_opaques(a, suffix)).collect(),
+        },
+    }
+}
+
+fn and_all(exprs: Vec<VirExpr>) -> Option<VirExpr> {
+    exprs.into_iter().reduce(VirExpr::and)
+}
+
+fn implies_all(conds: &[VirExpr], body: VirExpr) -> VirExpr {
+    if let Some(prem) = and_all(conds.to_vec()) {
+        VirExpr::implies(prem, body)
+    } else {
+        body
     }
 }
 
@@ -1301,8 +1740,13 @@ pub fn simplify(expr: &VirExpr, bool_vars: &HashSet<String>) -> VirExpr {
             if let (VirExpr::Int(x), VirExpr::Int(y)) = (&sa, &sb) {
                 if !x.is_neg() {
                     if let Some(k) = y.to_u64() {
-                        if k < 64 {
-                            return VirExpr::Int(x * &BigInt::pow2(k as u32));
+                        if k == 0 {
+                            return sa;
+                        } else if k < 64 {
+                            let shifted = x * &BigInt::pow2(k as u32);
+                            if shifted <= i64_max() {
+                                return VirExpr::Int(shifted);
+                            }
                         }
                     }
                 }
@@ -1465,7 +1909,7 @@ pub fn simplify(expr: &VirExpr, bool_vars: &HashSet<String>) -> VirExpr {
             if is_simple_subst_expr(&sv, bool_vars) {
                 let mut subst = HashMap::new();
                 subst.insert(name.clone(), sv);
-                simplify(&body.substitute(&subst), bool_vars)
+                simplify(&subst_capture_avoiding(body, &subst), bool_vars)
             } else {
                 let sb = simplify(body, bool_vars);
                 if !occurs_in(name, &sb) {
@@ -1823,8 +2267,13 @@ impl TheoryBuilder {
                 BitOp::Shl => {
                     if !x.is_neg() {
                         if let Some(k) = y.to_u64() {
-                            if k < 64 {
-                                return LinExpr::from_const(x * &BigInt::pow2(k as u32));
+                            if k == 0 {
+                                return LinExpr::from_const(x.clone());
+                            } else if k < 64 {
+                                let shifted = x * &BigInt::pow2(k as u32);
+                                if shifted <= i64_max() {
+                                    return LinExpr::from_const(shifted);
+                                }
                             }
                         }
                     }
@@ -2737,5 +3186,508 @@ impl fmt::Display for ProofResult {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vir::ObligationKind;
+    use demantoid_ast::Span;
+
+    fn empty_module() -> VirModule {
+        VirModule {
+            name: "Test".to_string(),
+            functions: HashMap::new(),
+            obligations: Vec::new(),
+        }
+    }
+
+    fn make_ob(
+        params: Vec<(&str, VirType)>,
+        assumptions: Vec<VirExpr>,
+        goal: VirExpr,
+    ) -> VirObligation {
+        VirObligation {
+            name: "test_ob".to_string(),
+            fn_name: "test_fn".to_string(),
+            kind: ObligationKind::Ensures,
+            span: Span::new(0, 0),
+            params: params.into_iter().map(|(n, t)| (n.to_string(), t)).collect(),
+            assumptions,
+            goal,
+        }
+    }
+
+    #[test]
+    fn soundness_bitwise_and_shr_do_not_collide_with_simplex_slacks() {
+        // Regression test: previously, multi-var constraints allocated slack IDs >= N in LiaSolver,
+        // and then BitAnd (x & 255) / Shr (x >> 1) interned div_mod q/r at IDs N, N+1, colliding
+        // with those slacks and falsely proving `y == 0`!
+        let m = empty_module();
+
+        // Case 1: BitAnd mask alongside multi-var linear constraints
+        let false_ob_and = make_ob(
+            vec![("x", VirType::Int), ("y", VirType::Int), ("z", VirType::Int)],
+            vec![
+                VirExpr::ge(VirExpr::Var("x".into()), VirExpr::int(0)),
+                VirExpr::ge(VirExpr::Var("y".into()), VirExpr::int(0)),
+                VirExpr::le(
+                    VirExpr::add(VirExpr::Var("x".into()), VirExpr::Var("y".into())),
+                    VirExpr::int(10),
+                ),
+                VirExpr::eq(
+                    VirExpr::Var("z".into()),
+                    VirExpr::BitAnd(Box::new(VirExpr::Var("x".into())), Box::new(VirExpr::int(255))),
+                ),
+            ],
+            VirExpr::eq(VirExpr::Var("y".into()), VirExpr::int(0)),
+        );
+        assert!(
+            matches!(prove_obligation(&m, &false_ob_and), ProofResult::Failed { .. }),
+            "must NOT prove false theorem y == 0 when x + y <= 10 and z == (x & 255)"
+        );
+
+        // Case 2: Shr alongside multi-var linear constraints
+        let false_ob_shr = make_ob(
+            vec![("x", VirType::Int), ("y", VirType::Int), ("z", VirType::Int)],
+            vec![
+                VirExpr::ge(VirExpr::Var("x".into()), VirExpr::int(0)),
+                VirExpr::ge(VirExpr::Var("y".into()), VirExpr::int(0)),
+                VirExpr::le(
+                    VirExpr::add(VirExpr::Var("x".into()), VirExpr::Var("y".into())),
+                    VirExpr::int(10),
+                ),
+                VirExpr::eq(
+                    VirExpr::Var("z".into()),
+                    VirExpr::Shr(Box::new(VirExpr::Var("x".into())), Box::new(VirExpr::int(1))),
+                ),
+            ],
+            VirExpr::eq(VirExpr::Var("y".into()), VirExpr::int(0)),
+        );
+        assert!(
+            matches!(prove_obligation(&m, &false_ob_shr), ProofResult::Failed { .. }),
+            "must NOT prove false theorem y == 0 when x + y <= 10 and z == (x >> 1)"
+        );
+
+        // Valid theorem with same setup MUST still be proved
+        let valid_ob = make_ob(
+            vec![("x", VirType::Int), ("y", VirType::Int), ("z", VirType::Int)],
+            vec![
+                VirExpr::ge(VirExpr::Var("x".into()), VirExpr::int(0)),
+                VirExpr::ge(VirExpr::Var("y".into()), VirExpr::int(0)),
+                VirExpr::le(
+                    VirExpr::add(VirExpr::Var("x".into()), VirExpr::Var("y".into())),
+                    VirExpr::int(10),
+                ),
+                VirExpr::eq(
+                    VirExpr::Var("z".into()),
+                    VirExpr::BitAnd(Box::new(VirExpr::Var("x".into())), Box::new(VirExpr::int(255))),
+                ),
+            ],
+            VirExpr::eq(
+                VirExpr::Var("z".into()),
+                VirExpr::tmod(VirExpr::Var("x".into()), VirExpr::int(256)),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &valid_ob),
+            ProofResult::Proved { .. }
+        ));
+    }
+
+    #[test]
+    fn soundness_fncall_summary_not_hoisted_out_of_untaken_branch_or_let() {
+        // helper(a): requires a > 0, ensures res >= 1 && res <= a (no pure_body -> uses summary)
+        let mut m = empty_module();
+        m.functions.insert(
+            "helper".to_string(),
+            VirFnSummary {
+                name: "helper".to_string(),
+                params: vec![("a".to_string(), VirType::Int)],
+                ret_binding: "res".to_string(),
+                ret_ty: VirType::Int,
+                has_mut_params: false,
+                param_refinements: Vec::new(),
+                requires: vec![VirExpr::gt(VirExpr::Var("a".into()), VirExpr::int(0))],
+                ensures: vec![VirExpr::and(
+                    VirExpr::ge(VirExpr::Var("res".into()), VirExpr::int(1)),
+                    VirExpr::le(VirExpr::Var("res".into()), VirExpr::Var("a".into())),
+                )],
+                pure_body: None,
+            },
+        );
+
+        // False theorem: `let r = if a > 0 then helper(a) else 0; r >= 1`
+        // (When a <= 0, r == 0; hoisting `1 <= helper(a) <= a` unconditionally made a <= 0 UNSAT!)
+        let call_a = VirExpr::FnCall {
+            name: "helper".to_string(),
+            args: vec![VirExpr::Var("a".into())],
+        };
+        let ite_expr = VirExpr::ite(
+            VirExpr::gt(VirExpr::Var("a".into()), VirExpr::int(0)),
+            call_a.clone(),
+            VirExpr::int(0),
+        );
+        let false_ob = make_ob(
+            vec![("a", VirType::Int)],
+            vec![],
+            VirExpr::ge(ite_expr.clone(), VirExpr::int(1)),
+        );
+        assert!(
+            matches!(prove_obligation(&m, &false_ob), ProofResult::Failed { .. }),
+            "must NOT prove false postcondition on untaken else branch"
+        );
+
+        // False theorem: dead branch `if false then helper(a) else 0` must NOT force `a > 0`
+        let dead_branch_ob = make_ob(
+            vec![("a", VirType::Int)],
+            vec![VirExpr::eq(
+                VirExpr::ite(VirExpr::Bool(false), call_a.clone(), VirExpr::int(0)),
+                VirExpr::int(0),
+            )],
+            VirExpr::gt(VirExpr::Var("a".into()), VirExpr::int(0)),
+        );
+        assert!(
+            matches!(prove_obligation(&m, &dead_branch_ob), ProofResult::Failed { .. }),
+            "must NOT hoist summary from dead if-false branch"
+        );
+
+        // Valid theorem: `if a > 0 then helper(a) else 0` is always >= 0
+        let valid_ob = make_ob(
+            vec![("a", VirType::Int)],
+            vec![],
+            VirExpr::ge(ite_expr, VirExpr::int(0)),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &valid_ob),
+            ProofResult::Proved { .. }
+        ));
+
+        // Scoped Let with shadowing: outer `a < 0`, inner `let a = y + 1; helper(a) >= 1` where `y >= 0`.
+        // Must NOT confuse inner `a` with outer `a` (which would falsely prove `false`),
+        // AND must prove `helper(a) >= 1`!
+        let let_false_ob = make_ob(
+            vec![("a", VirType::Int), ("y", VirType::Int)],
+            vec![
+                VirExpr::lt(VirExpr::Var("a".into()), VirExpr::int(0)),
+                VirExpr::ge(VirExpr::Var("y".into()), VirExpr::int(0)),
+            ],
+            VirExpr::Let {
+                name: "a".to_string(),
+                val: Box::new(VirExpr::add(VirExpr::Var("y".into()), VirExpr::int(1))),
+                body: Box::new(VirExpr::eq(call_a.clone(), VirExpr::int(999))),
+            },
+        );
+        assert!(
+            matches!(prove_obligation(&m, &let_false_ob), ProofResult::Failed { .. }),
+            "must NOT falsely prove helper(a) == 999 under shadowed let"
+        );
+
+        let let_valid_ob = make_ob(
+            vec![("a", VirType::Int), ("y", VirType::Int)],
+            vec![
+                VirExpr::lt(VirExpr::Var("a".into()), VirExpr::int(0)),
+                VirExpr::ge(VirExpr::Var("y".into()), VirExpr::int(0)),
+            ],
+            VirExpr::Let {
+                name: "a".to_string(),
+                val: Box::new(VirExpr::add(VirExpr::Var("y".into()), VirExpr::int(1))),
+                body: Box::new(VirExpr::ge(call_a, VirExpr::int(1))),
+            },
+        );
+        assert!(matches!(
+            prove_obligation(&m, &let_valid_ob),
+            ProofResult::Proved { .. }
+        ));
+    }
+
+    #[test]
+    fn soundness_ite_splitting_respects_let_scope() {
+        let m = empty_module();
+        // Outer `x < 0`, `a == 5`, `!flag`.
+        // Assumption: `flag || (let x = a + 1; res == (if x > 0 then 1 else 2))`
+        // Inner `x = 6 > 0`, so `res == 1` (NOT `res == 2`).
+        let inner_let = VirExpr::Let {
+            name: "x".to_string(),
+            val: Box::new(VirExpr::add(VirExpr::Var("a".into()), VirExpr::int(1))),
+            body: Box::new(VirExpr::eq(
+                VirExpr::Var("res".into()),
+                VirExpr::ite(
+                    VirExpr::gt(VirExpr::Var("x".into()), VirExpr::int(0)),
+                    VirExpr::int(1),
+                    VirExpr::int(2),
+                ),
+            )),
+        };
+        let base_assumptions = vec![
+            VirExpr::lt(VirExpr::Var("x".into()), VirExpr::int(0)),
+            VirExpr::eq(VirExpr::Var("a".into()), VirExpr::int(5)),
+            VirExpr::not(VirExpr::Var("flag".into())),
+            VirExpr::or(VirExpr::Var("flag".into()), inner_let),
+        ];
+
+        let false_ob = make_ob(
+            vec![
+                ("x", VirType::Int),
+                ("a", VirType::Int),
+                ("res", VirType::Int),
+                ("flag", VirType::Bool),
+            ],
+            base_assumptions.clone(),
+            VirExpr::eq(VirExpr::Var("res".into()), VirExpr::int(2)),
+        );
+        assert!(
+            matches!(prove_obligation(&m, &false_ob), ProofResult::Failed { .. }),
+            "must NOT escape Let scope during Ite splitting and prove res == 2"
+        );
+
+        let valid_ob = make_ob(
+            vec![
+                ("x", VirType::Int),
+                ("a", VirType::Int),
+                ("res", VirType::Int),
+                ("flag", VirType::Bool),
+            ],
+            base_assumptions,
+            VirExpr::eq(VirExpr::Var("res".into()), VirExpr::int(1)),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &valid_ob),
+            ProofResult::Proved { .. }
+        ));
+
+        // Also test `Let` directly inside an `Ite` condition with shadowing outer `x < 0`
+        let ite_cond_let = VirExpr::ite(
+            VirExpr::Let {
+                name: "x".to_string(),
+                val: Box::new(VirExpr::add(VirExpr::Var("a".into()), VirExpr::int(1))),
+                body: Box::new(VirExpr::gt(VirExpr::Var("x".into()), VirExpr::int(0))),
+            },
+            VirExpr::eq(VirExpr::Var("res".into()), VirExpr::int(1)),
+            VirExpr::eq(VirExpr::Var("res".into()), VirExpr::int(2)),
+        );
+        let cond_assumptions = vec![
+            VirExpr::lt(VirExpr::Var("x".into()), VirExpr::int(0)),
+            VirExpr::eq(VirExpr::Var("a".into()), VirExpr::int(5)),
+            ite_cond_let,
+        ];
+        let cond_false_ob = make_ob(
+            vec![("x", VirType::Int), ("a", VirType::Int), ("res", VirType::Int)],
+            cond_assumptions.clone(),
+            VirExpr::eq(VirExpr::Var("res".into()), VirExpr::int(2)),
+        );
+        assert!(
+            matches!(prove_obligation(&m, &cond_false_ob), ProofResult::Failed { .. }),
+            "must NOT escape Let inside Ite condition and prove res == 2"
+        );
+        let cond_valid_ob = make_ob(
+            vec![("x", VirType::Int), ("a", VirType::Int), ("res", VirType::Int)],
+            cond_assumptions,
+            VirExpr::eq(VirExpr::Var("res".into()), VirExpr::int(1)),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &cond_valid_ob),
+            ProofResult::Proved { .. }
+        ));
+    }
+
+    #[test]
+    fn bool_shadowing_and_uninterpreted_predicate_contradiction() {
+        let m = empty_module();
+        // Bool param `b` shadowed by `let b = x + 1; b == x + 1` (int, not bool!)
+        let ob = make_ob(
+            vec![("b", VirType::Bool), ("x", VirType::Int)],
+            vec![VirExpr::Var("b".into())],
+            VirExpr::Let {
+                name: "b".to_string(),
+                val: Box::new(VirExpr::add(VirExpr::Var("x".into()), VirExpr::int(1))),
+                body: Box::new(VirExpr::eq(
+                    VirExpr::Var("b".into()),
+                    VirExpr::add(VirExpr::Var("x".into()), VirExpr::int(1)),
+                )),
+            },
+        );
+        assert!(matches!(
+            prove_obligation(&m, &ob),
+            ProofResult::Proved { .. }
+        ));
+
+        // Uninterpreted boolean predicate `p(x)` assumed true proves `p(x)`
+        let pred = VirExpr::FnCall {
+            name: "p".to_string(),
+            args: vec![VirExpr::Var("x".into())],
+        };
+        let pred_ob = make_ob(vec![("x", VirType::Int)], vec![pred.clone()], pred);
+        assert!(matches!(
+            prove_obligation(&m, &pred_ob),
+            ProofResult::Proved { .. }
+        ));
+    }
+
+    #[test]
+    fn soundness_capture_avoiding_substitution_in_let_and_unfold() {
+        let mut m = empty_module();
+        // `let a = x; (let x = 1; a == 1)` with `x == 5` must be FALSE (outer x is 5, not 1)!
+        let cap_expr = VirExpr::Let {
+            name: "a".to_string(),
+            val: Box::new(VirExpr::Var("x".into())),
+            body: Box::new(VirExpr::Let {
+                name: "x".to_string(),
+                val: Box::new(VirExpr::int(1)),
+                body: Box::new(VirExpr::eq(VirExpr::Var("a".into()), VirExpr::int(1))),
+            }),
+        };
+        let false_ob = make_ob(
+            vec![("x", VirType::Int)],
+            vec![VirExpr::eq(VirExpr::Var("x".into()), VirExpr::int(5))],
+            cap_expr,
+        );
+        assert!(
+            matches!(prove_obligation(&m, &false_ob), ProofResult::Failed { .. }),
+            "variable capture must NOT prove 5 == 1"
+        );
+
+        // Unfolding `helper(a, b) = (let x = a + 1; x + b)` with `helper(10, x)` and `x == 5`:
+        // Result is 11 + 5 = 16, NOT 11 + 11 = 22!
+        m.functions.insert(
+            "helper".to_string(),
+            VirFnSummary {
+                name: "helper".to_string(),
+                params: vec![
+                    ("a".to_string(), VirType::Int),
+                    ("b".to_string(), VirType::Int),
+                ],
+                ret_binding: "res".to_string(),
+                ret_ty: VirType::Int,
+                has_mut_params: false,
+                param_refinements: Vec::new(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                pure_body: Some(VirExpr::Let {
+                    name: "x".to_string(),
+                    val: Box::new(VirExpr::add(VirExpr::Var("a".into()), VirExpr::int(1))),
+                    body: Box::new(VirExpr::add(VirExpr::Var("x".into()), VirExpr::Var("b".into()))),
+                }),
+            },
+        );
+        let call = VirExpr::FnCall {
+            name: "helper".to_string(),
+            args: vec![VirExpr::int(10), VirExpr::Var("x".into())],
+        };
+        let false_unfold = make_ob(
+            vec![("x", VirType::Int)],
+            vec![VirExpr::eq(VirExpr::Var("x".into()), VirExpr::int(5))],
+            VirExpr::eq(call.clone(), VirExpr::int(22)),
+        );
+        assert!(
+            matches!(prove_obligation(&m, &false_unfold), ProofResult::Failed { .. }),
+            "unfolding must NOT capture caller variable x"
+        );
+        let valid_unfold = make_ob(
+            vec![("x", VirType::Int)],
+            vec![VirExpr::eq(VirExpr::Var("x".into()), VirExpr::int(5))],
+            VirExpr::eq(call, VirExpr::int(16)),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &valid_unfold),
+            ProofResult::Proved { .. }
+        ));
+    }
+
+    #[test]
+    fn soundness_opaque_pure_body_and_contract_do_not_equate_distinct_calls() {
+        let mut m = empty_module();
+        // Function whose pure_body contains an Opaque node
+        m.functions.insert(
+            "lookup".to_string(),
+            VirFnSummary {
+                name: "lookup".to_string(),
+                params: vec![("i".to_string(), VirType::Int)],
+                ret_binding: "res".to_string(),
+                ret_ty: VirType::Int,
+                has_mut_params: false,
+                param_refinements: Vec::new(),
+                requires: Vec::new(),
+                ensures: vec![VirExpr::eq(
+                    VirExpr::Var("res".into()),
+                    VirExpr::Opaque("arr_elem_0".into()),
+                )],
+                pure_body: Some(VirExpr::Opaque("arr_elem_0".into())),
+            },
+        );
+
+        let c1 = VirExpr::FnCall {
+            name: "lookup".to_string(),
+            args: vec![VirExpr::int(1)],
+        };
+        let c2 = VirExpr::FnCall {
+            name: "lookup".to_string(),
+            args: vec![VirExpr::int(2)],
+        };
+
+        let false_eq = make_ob(vec![], vec![], VirExpr::eq(c1.clone(), c2));
+        assert!(
+            matches!(prove_obligation(&m, &false_eq), ProofResult::Failed { .. }),
+            "must NOT prove lookup(1) == lookup(2) for opaque function"
+        );
+
+        let valid_refl = make_ob(vec![], vec![], VirExpr::eq(c1.clone(), c1));
+        assert!(matches!(
+            prove_obligation(&m, &valid_refl),
+            ProofResult::Proved { .. }
+        ));
+    }
+
+    #[test]
+    fn soundness_shl_constant_folding_checks_i64_overflow() {
+        let m = empty_module();
+        // `1 << 63` wraps to i64::MIN (< 0) in signed 64-bit arithmetic; must NOT prove > 0!
+        let false_shl_63 = make_ob(
+            vec![],
+            vec![],
+            VirExpr::gt(
+                VirExpr::Shl(Box::new(VirExpr::int(1)), Box::new(VirExpr::int(63))),
+                VirExpr::int(0),
+            ),
+        );
+        assert!(
+            matches!(prove_obligation(&m, &false_shl_63), ProofResult::Failed { .. }),
+            "must NOT fold 1 << 63 as positive 2^63"
+        );
+
+        // `2 << 63` overflows even u64; must NOT prove > 0!
+        let false_shl_u64 = make_ob(
+            vec![],
+            vec![],
+            VirExpr::gt(
+                VirExpr::Shl(Box::new(VirExpr::int(2)), Box::new(VirExpr::int(63))),
+                VirExpr::int(0),
+            ),
+        );
+        assert!(
+            matches!(prove_obligation(&m, &false_shl_u64), ProofResult::Failed { .. }),
+            "must NOT fold 2 << 63 as positive 2^64"
+        );
+
+        // Safe shifts within i64::MAX must still fold and prove
+        let valid_shl = make_ob(
+            vec![],
+            vec![],
+            VirExpr::and(
+                VirExpr::eq(
+                    VirExpr::Shl(Box::new(VirExpr::int(3)), Box::new(VirExpr::int(2))),
+                    VirExpr::int(12),
+                ),
+                VirExpr::eq(
+                    VirExpr::Shl(Box::new(VirExpr::int(5)), Box::new(VirExpr::int(0))),
+                    VirExpr::int(5),
+                ),
+            ),
+        );
+        assert!(matches!(
+            prove_obligation(&m, &valid_shl),
+            ProofResult::Proved { .. }
+        ));
     }
 }

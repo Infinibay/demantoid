@@ -20,7 +20,10 @@ pub enum LiaResult {
 /// using Dutertre-de Moura Simplex + Gomory Mixed-Integer (GMI) Cuts + Branch-and-Bound.
 #[derive(Clone)]
 pub struct LiaSolver {
-    num_orig_vars: usize,
+    /// Maps external user variable ID -> internal tableau variable ID.
+    /// Keeps dynamically added user/theory variables completely disjoint from slack variables.
+    user_to_internal: Vec<usize>,
+    is_slack: Vec<bool>,
     lower: Vec<Option<BigInt>>,
     upper: Vec<Option<BigInt>>,
     is_basic: Vec<bool>,
@@ -32,7 +35,8 @@ pub struct LiaSolver {
 impl LiaSolver {
     pub fn new(num_vars: usize) -> Self {
         Self {
-            num_orig_vars: num_vars,
+            user_to_internal: (0..num_vars).collect(),
+            is_slack: vec![false; num_vars],
             lower: vec![None; num_vars],
             upper: vec![None; num_vars],
             is_basic: vec![false; num_vars],
@@ -47,30 +51,48 @@ impl LiaSolver {
     }
 
     pub fn ensure_var(&mut self, var: usize) {
-        if var < self.lower.len() {
-            return;
-        }
-        while self.lower.len() <= var {
+        while self.user_to_internal.len() <= var {
+            let col = self.lower.len();
             self.lower.push(None);
             self.upper.push(None);
             self.is_basic.push(false);
+            self.is_slack.push(false);
             self.vals.push(BigRat::zero());
-        }
-        if var >= self.num_orig_vars {
-            self.num_orig_vars = var + 1;
+            self.user_to_internal.push(col);
         }
     }
 
+    #[inline]
+    fn intern_user_var(&mut self, var: usize) -> usize {
+        self.ensure_var(var);
+        self.user_to_internal[var]
+    }
+
     pub fn var_bounds(&self, var: usize) -> (Option<BigInt>, Option<BigInt>) {
-        if var < self.lower.len() {
-            (self.lower[var].clone(), self.upper[var].clone())
+        if let Some(&col) = self.user_to_internal.get(var) {
+            (self.lower[col].clone(), self.upper[col].clone())
         } else {
             (None, None)
         }
     }
 
-    /// Add integer linear inequality `sum(coeff * var) <= rhs`.
-    pub fn add_le(&mut self, raw_terms: &[(usize, BigInt)], mut rhs: BigInt) {
+    /// Add integer linear inequality `sum(coeff * var) <= rhs` over external user variable IDs.
+    pub fn add_le(&mut self, raw_terms: &[(usize, BigInt)], rhs: BigInt) {
+        if self.unsat {
+            return;
+        }
+        let mut mapped = Vec::with_capacity(raw_terms.len());
+        for (v, c) in raw_terms {
+            if c.is_zero() {
+                continue;
+            }
+            let col = self.intern_user_var(*v);
+            mapped.push((col, c.clone()));
+        }
+        self.add_le_internal(&mapped, rhs);
+    }
+
+    fn add_le_internal(&mut self, raw_terms: &[(usize, BigInt)], mut rhs: BigInt) {
         if self.unsat {
             return;
         }
@@ -79,7 +101,6 @@ impl LiaSolver {
             if c.is_zero() {
                 continue;
             }
-            self.ensure_var(*v);
             let entry = combined.entry(*v).or_insert_with(BigInt::zero);
             *entry = &*entry + c;
         }
@@ -122,7 +143,7 @@ impl LiaSolver {
         self.add_le(&neg_terms, -rhs);
     }
 
-    /// Add integer linear equality `sum(coeff * var) == rhs`.
+    /// Add integer linear equality `sum(coeff * var) == rhs` over external user variable IDs.
     pub fn add_eq(&mut self, raw_terms: &[(usize, BigInt)], mut rhs: BigInt) {
         if self.unsat {
             return;
@@ -132,8 +153,8 @@ impl LiaSolver {
             if c.is_zero() {
                 continue;
             }
-            self.ensure_var(*v);
-            let entry = combined.entry(*v).or_insert_with(BigInt::zero);
+            let col = self.intern_user_var(*v);
+            let entry = combined.entry(col).or_insert_with(BigInt::zero);
             *entry = &*entry + c;
         }
         combined.retain(|_, c| !c.is_zero());
@@ -221,6 +242,7 @@ impl LiaSolver {
         self.lower.push(lb);
         self.upper.push(ub);
         self.is_basic.push(true);
+        self.is_slack.push(true);
         self.vals.push(val_s);
         self.basic_rows.insert(s, row);
     }
@@ -462,7 +484,7 @@ impl LiaSolver {
             .copied()
             .filter(|&b| !self.vals[b].is_int())
             .collect();
-        frac_basics.sort_by_key(|&b| (b >= self.num_orig_vars, b));
+        frac_basics.sort_by_key(|&b| (self.is_slack[b], b));
 
         for b in frac_basics {
             let row = self.basic_rows.get(&b)?.clone();
@@ -577,7 +599,7 @@ impl LiaSolver {
                 }
             }
 
-            self.add_le(&int_terms, rhs);
+            self.add_le_internal(&int_terms, rhs);
             return Some(true);
         }
         None
@@ -623,8 +645,10 @@ impl LiaSolver {
                 }
             } else {
                 // All original variables are integers!
-                let model = (0..self.num_orig_vars)
-                    .map(|v| self.vals[v].num.clone())
+                let model = self
+                    .user_to_internal
+                    .iter()
+                    .map(|&col| self.vals[col].num.clone())
                     .collect();
                 return LiaResult::Sat(model);
             }
@@ -637,8 +661,10 @@ impl LiaSolver {
         }
 
         let Some(branch_var) = self.first_fractional_orig_var() else {
-            let model = (0..self.num_orig_vars)
-                .map(|v| self.vals[v].num.clone())
+            let model = self
+                .user_to_internal
+                .iter()
+                .map(|&col| self.vals[col].num.clone())
                 .collect();
             return LiaResult::Sat(model);
         };
@@ -661,7 +687,10 @@ impl LiaSolver {
     }
 
     fn first_fractional_orig_var(&self) -> Option<usize> {
-        (0..self.num_orig_vars).find(|&v| !self.vals[v].is_int())
+        self.user_to_internal
+            .iter()
+            .copied()
+            .find(|&col| !self.vals[col].is_int())
     }
 
     /// Soundly check whether `sum(terms) <= rhs` is implied by the current linear constraints
@@ -744,6 +773,62 @@ mod tests {
         s.add_le(&[(0, BigInt::one())], BigInt::from_i64(9));
         match s.solve_int() {
             LiaResult::Sat(m) => assert!(m[0] <= BigInt::from_i64(9)),
+            other => panic!("expected Sat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dynamic_vars_do_not_collide_with_existing_slacks() {
+        // Allocate 3 user vars (0, 1, 2), then add multi-var constraints creating slacks
+        // at internal columns 3 and 4. Dynamically adding user vars 3 and 4 MUST NOT alias
+        // those slack variables!
+        let mut s = LiaSolver::new(3);
+        // x0 + x1 == 10 (creates slack)
+        s.add_eq(&[(0, BigInt::one()), (1, BigInt::one())], BigInt::from_i64(10));
+        // x1 + x2 <= 5 (creates slack)
+        s.add_le(&[(1, BigInt::one()), (2, BigInt::one())], BigInt::from_i64(5));
+
+        // Now add dynamic user vars 3 and 4 with values that contradict 10 and <= 5
+        s.ensure_var(4);
+        s.add_eq(&[(3, BigInt::one())], BigInt::from_i64(100));
+        s.add_eq(&[(4, BigInt::one())], BigInt::from_i64(200));
+
+        // lp_implies_le must not falsely claim var 3 <= 10 or var 4 <= 5
+        assert!(!s.lp_implies_le(&[(3, BigInt::one())], BigInt::from_i64(10)));
+        assert!(!s.lp_implies_le(&[(4, BigInt::one())], BigInt::from_i64(5)));
+
+        match s.solve_int() {
+            LiaResult::Sat(m) => {
+                assert_eq!(m.len(), 5);
+                assert_eq!(&m[0] + &m[1], BigInt::from_i64(10));
+                assert!(&m[1] + &m[2] <= BigInt::from_i64(5));
+                assert_eq!(m[3], BigInt::from_i64(100));
+                assert_eq!(m[4], BigInt::from_i64(200));
+            }
+            other => panic!("expected Sat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gmi_cut_preserves_sat_integer_solutions() {
+        // 2*x + 2*y == 6, x >= 0, y >= 0, 3*x + y >= 5 -> SAT (e.g., x=2, y=1)
+        let mut s = LiaSolver::new(2);
+        s.add_ge(&[(0, BigInt::one())], BigInt::zero());
+        s.add_ge(&[(1, BigInt::one())], BigInt::zero());
+        s.add_eq(
+            &[(0, BigInt::from_i64(2)), (1, BigInt::from_i64(2))],
+            BigInt::from_i64(6),
+        );
+        s.add_ge(
+            &[(0, BigInt::from_i64(3)), (1, BigInt::one())],
+            BigInt::from_i64(5),
+        );
+        match s.solve_int() {
+            LiaResult::Sat(m) => {
+                assert!(m[0] >= BigInt::zero() && m[1] >= BigInt::zero());
+                assert_eq!(&m[0] + &m[1], BigInt::from_i64(3));
+                assert!(&(&BigInt::from_i64(3) * &m[0]) + &m[1] >= BigInt::from_i64(5));
+            }
             other => panic!("expected Sat, got {other:?}"),
         }
     }

@@ -61,6 +61,9 @@ impl BigInt {
     }
 
     pub fn parse_radix(s: &str, radix: u32) -> Option<Self> {
+        if !(2..=36).contains(&radix) {
+            return None;
+        }
         let s = s.trim();
         if s.is_empty() {
             return None;
@@ -893,5 +896,16 @@ mod tests {
             a.frac(),
             BigRat::new(BigInt::from_i64(255), BigInt::from_i64(256))
         );
+    }
+
+    #[test]
+    fn parse_radix_invalid_and_edge_cases() {
+        assert_eq!(BigInt::parse_radix("10", 0), None);
+        assert_eq!(BigInt::parse_radix("10", 1), None);
+        assert_eq!(BigInt::parse_radix("10", 37), None);
+        assert_eq!(BigInt::parse_radix("-ff", 16), Some(BigInt::from_i64(-255)));
+        assert_eq!(BigInt::parse_radix("-0", 10), Some(BigInt::zero()));
+        assert_eq!(BigInt::from_i128(i128::MIN).to_i128(), Some(i128::MIN));
+        assert_eq!(BigInt::from_i128(i128::MAX).to_i128(), Some(i128::MAX));
     }
 }
