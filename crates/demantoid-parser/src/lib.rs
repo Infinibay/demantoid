@@ -431,7 +431,7 @@ impl Parser {
         let mut invariants = Vec::new();
 
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
-            if self.at_ident("invariant") {
+            if self.at_ident("invariant") && !matches!(self.peek_at(1).kind, TokenKind::Colon) {
                 self.bump();
                 invariants.push(self.parse_expr()?);
             } else {
@@ -862,6 +862,21 @@ impl Parser {
             });
         }
 
+        if allow_abstract && (self.looks_like_fn_start() || self.at_eof()) {
+            let end = self.tokens[self.pos.saturating_sub(1)].span;
+            return Ok(FnDecl {
+                modifiers,
+                name,
+                generics,
+                params,
+                ret,
+                extern_alias,
+                contracts,
+                body: None,
+                span: start.merge(end),
+            });
+        }
+
         let stmts = self.parse_block_until_end()?;
         let end = self.expect(TokenKind::KwEnd, "`end` for function")?.span;
 
@@ -1054,10 +1069,10 @@ impl Parser {
                 let mut bounds = Vec::new();
                 if matches!(self.peek_kind(), TokenKind::Colon) {
                     self.bump();
-                    bounds.push(self.parse_type()?);
+                    bounds.push(self.parse_type_bound()?);
                     while matches!(self.peek_kind(), TokenKind::Plus) {
                         self.bump();
-                        bounds.push(self.parse_type()?);
+                        bounds.push(self.parse_type_bound()?);
                     }
                 }
                 let span = bounds
@@ -1074,6 +1089,29 @@ impl Parser {
         }
         self.expect(TokenKind::RBracket, "`]`")?;
         Ok(params)
+    }
+
+    fn parse_type_bound(&mut self) -> Result<TypeExpr, ()> {
+        let start = self.peek().span;
+        if self.at_ident("any") {
+            self.bump();
+            let inner = self.parse_type_bound()?;
+            let span = start.merge(inner.span);
+            return Ok(TypeExpr {
+                kind: TypeKind::Any(Box::new(inner)),
+                span,
+            });
+        }
+        if matches!(self.peek_kind(), TokenKind::KwMut) {
+            self.bump();
+            let inner = self.parse_type_bound()?;
+            let span = start.merge(inner.span);
+            return Ok(TypeExpr {
+                kind: TypeKind::Mut(Box::new(inner)),
+                span,
+            });
+        }
+        self.parse_type_atom()
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, ()> {
@@ -1177,14 +1215,32 @@ impl Parser {
         Ok(args)
     }
 
+    fn is_const_ident_name(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    }
+
     fn parse_type_arg(&mut self) -> Result<TypeArg, ()> {
-        // Const expressions like `256` or `BLOCK_SIZE * CAPACITY`
+        // Const expressions like `256`, `N + 1`, or `BLOCK_SIZE * CAPACITY`.
+        // Disambiguate `Ident + ...`: treat as const expr only when the identifier looks like a
+        // const name (all-uppercase/digits/`_`) and the RHS starts a const expression, so sum types
+        // like `Display + Eq` parse as `TypeKind::Sum`.
         let is_const_expr = matches!(self.peek_kind(), TokenKind::IntLit(_))
-            || (matches!(self.peek_kind(), TokenKind::Ident(_))
-                && matches!(
-                    self.peek_at(1).kind,
-                    TokenKind::Star | TokenKind::Plus | TokenKind::Minus | TokenKind::Slash
-                ));
+            || match (self.peek_kind(), &self.peek_at(1).kind) {
+                (
+                    TokenKind::Ident(_),
+                    TokenKind::Star | TokenKind::Minus | TokenKind::Slash,
+                ) => true,
+                (TokenKind::Ident(lhs), TokenKind::Plus) if Self::is_const_ident_name(lhs) => {
+                    match &self.peek_at(2).kind {
+                        TokenKind::IntLit(_) | TokenKind::LParen | TokenKind::Minus => true,
+                        TokenKind::Ident(rhs) => Self::is_const_ident_name(rhs),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
         if is_const_expr {
             Ok(TypeArg::ConstExpr(self.parse_expr()?))
         } else {
@@ -1221,7 +1277,13 @@ impl Parser {
             let value = if self.at_term()
                 || matches!(
                     self.peek_kind(),
-                    TokenKind::KwIf | TokenKind::KwUnless | TokenKind::KwEnd | TokenKind::RBrace
+                    TokenKind::KwIf
+                        | TokenKind::KwUnless
+                        | TokenKind::KwEnd
+                        | TokenKind::KwElse
+                        | TokenKind::KwElsif
+                        | TokenKind::KwWhen
+                        | TokenKind::RBrace
                 ) {
                 None
             } else {
@@ -1644,8 +1706,16 @@ impl Parser {
                 TokenKind::KwReturn => {
                     self.bump();
                     let val = if self.at_term()
-                        || matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::RBrace)
-                    {
+                        || matches!(
+                            self.peek_kind(),
+                            TokenKind::KwIf
+                                | TokenKind::KwUnless
+                                | TokenKind::KwEnd
+                                | TokenKind::KwElse
+                                | TokenKind::KwElsif
+                                | TokenKind::KwWhen
+                                | TokenKind::RBrace
+                        ) {
                         None
                     } else {
                         Some(Box::new(self.parse_expr()?))
@@ -2270,12 +2340,19 @@ impl Parser {
                 }
                 TokenKind::LBracket => {
                     // Uppercase identifier like `Array[UInt8]` / `Box[Int64]` -> type args,
-                    // or lowercase generic call like `identity[Int64](42)`.
+                    // module-qualified `Mod::Array[UInt8].new()` -> type args,
+                    // or generic call like `identity[Int64](42)` / `mod.identity[Int64](42)`.
                     let is_type_inst = matches!(
                         &expr.kind,
                         ExprKind::Ident(name) if name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                    ) || (matches!(&expr.kind, ExprKind::Ident(_))
-                        && self.looks_like_fn_type_args());
+                    ) || (matches!(
+                        &expr.kind,
+                        ExprKind::Path { member, .. } if member.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    ) && self.looks_like_type_inst_brackets())
+                        || (matches!(
+                            &expr.kind,
+                            ExprKind::Ident(_) | ExprKind::FieldAccess { .. } | ExprKind::Path { .. }
+                        ) && self.looks_like_fn_type_args());
                     if is_type_inst {
                         let mut end = expr.span;
                         let type_args = self.parse_type_args(&mut end)?;
@@ -2306,27 +2383,65 @@ impl Parser {
                 TokenKind::KwDo => {
                     let block = self.parse_trailing_block()?;
                     let span = expr.span.merge(block.span);
-                    expr = Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(expr),
-                            type_args: Vec::new(),
-                            args: Vec::new(),
-                            block: Some(block),
+                    expr = match expr.kind {
+                        ExprKind::Call {
+                            callee,
+                            type_args,
+                            args,
+                            block: None,
+                        } if !type_args.is_empty() && args.is_empty() => Expr {
+                            kind: ExprKind::Call {
+                                callee,
+                                type_args,
+                                args,
+                                block: Some(block),
+                            },
+                            span,
                         },
-                        span,
+                        kind => Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind,
+                                    span: expr.span,
+                                }),
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                                block: Some(block),
+                            },
+                            span,
+                        },
                     };
                 }
                 TokenKind::LBrace if !self.looks_like_map_literal() => {
                     let block = self.parse_trailing_block()?;
                     let span = expr.span.merge(block.span);
-                    expr = Expr {
-                        kind: ExprKind::Call {
-                            callee: Box::new(expr),
-                            type_args: Vec::new(),
-                            args: Vec::new(),
-                            block: Some(block),
+                    expr = match expr.kind {
+                        ExprKind::Call {
+                            callee,
+                            type_args,
+                            args,
+                            block: None,
+                        } if !type_args.is_empty() && args.is_empty() => Expr {
+                            kind: ExprKind::Call {
+                                callee,
+                                type_args,
+                                args,
+                                block: Some(block),
+                            },
+                            span,
                         },
-                        span,
+                        kind => Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind,
+                                    span: expr.span,
+                                }),
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                                block: Some(block),
+                            },
+                            span,
+                        },
                     };
                 }
                 TokenKind::Ident(s)
@@ -2382,16 +2497,19 @@ impl Parser {
         Ok(expr)
     }
 
-    fn looks_like_fn_type_args(&self) -> bool {
-        if !matches!(self.peek_kind(), TokenKind::LBracket) {
-            return false;
-        }
-        let first_inside = match &self.peek_at(1).kind {
-            TokenKind::Ident(s) => s.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+    fn looks_like_type_arg_start(&self) -> bool {
+        match &self.peek_at(1).kind {
+            TokenKind::Ident(s) => {
+                s == "any" || s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            }
+            TokenKind::LParen | TokenKind::KwMut => true,
             _ => false,
-        };
-        if !first_inside {
-            return false;
+        }
+    }
+
+    fn bracket_follower(&self) -> Option<&TokenKind> {
+        if !matches!(self.peek_kind(), TokenKind::LBracket) {
+            return None;
         }
         let mut depth = 0usize;
         let mut idx = self.pos;
@@ -2401,18 +2519,35 @@ impl Parser {
                 TokenKind::RBracket => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return matches!(
-                            self.tokens.get(idx + 1).map(|t| &t.kind),
-                            Some(TokenKind::LParen)
-                        );
+                        return self.tokens.get(idx + 1).map(|t| &t.kind);
                     }
                 }
-                TokenKind::Eof | TokenKind::Newline | TokenKind::Semi => return false,
+                TokenKind::Eof | TokenKind::Newline | TokenKind::Semi => return None,
                 _ => {}
             }
             idx += 1;
         }
-        false
+        None
+    }
+
+    fn looks_like_fn_type_args(&self) -> bool {
+        if !self.looks_like_type_arg_start() {
+            return false;
+        }
+        matches!(
+            self.bracket_follower(),
+            Some(TokenKind::LParen | TokenKind::KwDo | TokenKind::LBrace)
+        )
+    }
+
+    fn looks_like_type_inst_brackets(&self) -> bool {
+        if !self.looks_like_type_arg_start() {
+            return false;
+        }
+        matches!(
+            self.bracket_follower(),
+            Some(TokenKind::Dot | TokenKind::ColonColon | TokenKind::LParen)
+        )
     }
 
     fn parse_call_args(&mut self) -> Result<(Vec<Arg>, Option<Block>, Span), ()> {
@@ -3125,16 +3260,22 @@ impl Parser {
             } => {
                 self.bump();
                 let mut elems = Vec::new();
+                let mut saw_comma = false;
                 while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
                     elems.push(self.parse_pattern()?);
                     if matches!(self.peek_kind(), TokenKind::Comma) {
+                        saw_comma = true;
                         self.bump();
                     } else {
                         break;
                     }
                 }
                 self.expect(TokenKind::RParen, "`)`")?;
-                Ok(Pattern::Tuple(elems))
+                if !saw_comma && elems.len() == 1 {
+                    Ok(elems.into_iter().next().unwrap())
+                } else {
+                    Ok(Pattern::Tuple(elems))
+                }
             }
             _ => {
                 let start_expr = self.parse_pattern_bound_expr()?;
@@ -4546,5 +4687,189 @@ end
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn generic_param_multi_trait_bounds_are_separate_bounds() {
+        let f = first_fn(
+            r#"
+def uniq[T: Hashable + Equatable](arr: Array[T]) -> Array[T]
+  arr
+end
+"#,
+        );
+        assert_eq!(f.generics.len(), 1);
+        match &f.generics[0] {
+            GenericParam::Type { name, bounds, .. } => {
+                assert_eq!(name, "T");
+                assert_eq!(bounds.len(), 2, "expected 2 separate bounds, got {bounds:?}");
+                assert!(matches!(&bounds[0].kind, TypeKind::Named { path, .. } if path == &["Hashable"]));
+                assert!(matches!(&bounds[1].kind, TypeKind::Named { path, .. } if path == &["Equatable"]));
+            }
+            other => panic!("expected GenericParam::Type, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_return_before_else_elsif_when_and_or_return_guard() {
+        let stmts = first_fn_stmts(
+            r#"
+def early(c: Bool, n: Int64, opt: Option[Int64])
+  if c then return else puts("ok") end
+  case n
+  when 1 then return
+  when _ then puts("other")
+  end
+  _x = opt or return if c
+end
+"#,
+        );
+        assert_eq!(stmts.len(), 3);
+    }
+
+    #[test]
+    fn generic_method_and_module_qualified_calls_and_block_merge() {
+        let stmts = first_fn_stmts(
+            r#"
+def gen(m: Mod)
+  a = m.id[Int64](42)
+  b = Mod::id[Int64](42)
+  c = Mod::Array[UInt8].new()
+  d = collect[Int64] { it + 1 }
+  e = pair[(Int64, Str)]((1, "a"))
+  _all = (a, b, c, d, e)
+end
+"#,
+        );
+        // a = m.id[Int64](42) -> Call with type_args.len() == 1 and args.len() == 1
+        match &stmts[0].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::Call {
+                    callee,
+                    type_args,
+                    args,
+                    ..
+                } => {
+                    assert!(matches!(&callee.kind, ExprKind::FieldAccess { field, .. } if field == "id"));
+                    assert_eq!(type_args.len(), 1);
+                    assert_eq!(args.len(), 1);
+                }
+                other => panic!("expected generic method Call, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // d = collect[Int64] { it + 1 } -> single Call with both type_args and block
+        match &stmts[3].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::Call {
+                    type_args,
+                    block: Some(_),
+                    ..
+                } => {
+                    assert_eq!(type_args.len(), 1);
+                }
+                other => panic!("expected generic Call with merged block, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn struct_field_named_invariant_and_abstract_contract_methods_and_paren_pattern() {
+        let prog = parse_str(
+            r#"
+struct Check
+  invariant: Bool
+  invariant @invariant
+end
+
+trait Spec
+  def a(x: Int64) -> Int64
+    requires x > 0
+  def b(y: Int64) -> Int64
+end
+
+def pat(x: Int64) -> Int64
+  match x
+  when (y) then y
+  end
+end
+"#,
+        )
+        .expect("should parse invariant field, abstract contract method, and parenthesized pattern");
+        assert_eq!(prog.items.len(), 3);
+        match &prog.items[0].kind {
+            ItemKind::Struct(s) => {
+                assert_eq!(s.fields.len(), 1);
+                assert_eq!(s.fields[0].name, "invariant");
+                assert_eq!(s.invariants.len(), 1);
+            }
+            other => panic!("expected Struct, got {other:?}"),
+        }
+        match &prog.items[1].kind {
+            ItemKind::Trait(t) => {
+                assert_eq!(t.methods.len(), 2);
+                assert!(t.methods[0].body.is_none());
+                assert_eq!(t.methods[0].contracts.len(), 1);
+                assert!(t.methods[1].body.is_none());
+            }
+            other => panic!("expected Trait, got {other:?}"),
+        }
+        match &prog.items[2].kind {
+            ItemKind::Fn(f) => {
+                let FnBody::Block(stmts) = f.body.as_ref().unwrap() else {
+                    panic!("expected block");
+                };
+                match &stmts[0].kind {
+                    StmtKind::Expr(Expr {
+                        kind: ExprKind::Match { arms, .. },
+                        ..
+                    }) => {
+                        assert!(
+                            matches!(&arms[0].pattern, Pattern::Ident(n) if n == "y"),
+                            "expected unwrapped Pattern::Ident, got {:?}",
+                            arms[0].pattern
+                        );
+                    }
+                    other => panic!("expected Match, got {other:?}"),
+                }
+            }
+            other => panic!("expected Fn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sum_type_in_type_args_vs_const_expr() {
+        let f = first_fn(
+            r#"
+def f(a: Array[Display + Eq], b: FixedArray[UInt8, N + 1]) -> Int64
+  0
+end
+"#,
+        );
+        match &f.params[0] {
+            Param::Regular { ty, .. } => match &ty.kind {
+                TypeKind::Named { args, .. } => {
+                    assert!(matches!(
+                        &args[0],
+                        TypeArg::Type(TypeExpr {
+                            kind: TypeKind::Sum(parts),
+                            ..
+                        }) if parts.len() == 2
+                    ));
+                }
+                other => panic!("expected Named, got {other:?}"),
+            },
+            other => panic!("expected Regular, got {other:?}"),
+        }
+        match &f.params[1] {
+            Param::Regular { ty, .. } => match &ty.kind {
+                TypeKind::Named { args, .. } => {
+                    assert!(matches!(&args[1], TypeArg::ConstExpr(_)));
+                }
+                other => panic!("expected Named, got {other:?}"),
+            },
+            other => panic!("expected Regular, got {other:?}"),
+        }
     }
 }
