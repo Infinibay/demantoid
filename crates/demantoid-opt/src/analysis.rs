@@ -385,6 +385,31 @@ impl IntRangeBound {
     }
 }
 
+/// Coarse receiver kind used by `is_safe_assume_expr` so `FieldAccess` ONLY permits
+/// real struct data field reads or safe built-in aggregate length/empty getters — NEVER
+/// paren-free 0-arg method calls like `opt.unwrap` or `s.trapping_method`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssumeBaseTy {
+    Struct(String),
+    AggregateWithLen,
+    Other,
+}
+
+impl AssumeBaseTy {
+    pub fn from_ty(ty: &Ty) -> Self {
+        match ty.base_ty() {
+            Ty::Struct { name, .. } => Self::Struct(name.clone()),
+            Ty::Array(_)
+            | Ty::FixedArray(_, _)
+            | Ty::Str
+            | Ty::String
+            | Ty::Bytes
+            | Ty::StringBuf => Self::AggregateWithLen,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Verified callee postcondition facts (`ensures` & refined return bounds) safe for
 /// call-site `@llvm.assume` and `range(...)` optimization.
 #[derive(Debug, Clone)]
@@ -424,6 +449,7 @@ pub struct ProgramAnalysis {
     pub non_wrapping_inc_spans: HashSet<Span>,
     pub parallel_loops: HashMap<Span, ParallelLoopInfo>,
     pub struct_invariants: HashMap<String, Vec<Expr>>,
+    pub struct_field_types: HashMap<String, HashMap<String, AssumeBaseTy>>,
     pub type_refinements: HashMap<String, Expr>,
     pub callee_ensures: HashMap<String, CalleeEnsuresFact>,
     pub extern_ensures: HashMap<(String, String), CalleeEnsuresFact>,
@@ -434,6 +460,7 @@ struct CollectedFn<'a> {
     key: String,
     owner: Option<String>,
     no_alloc: bool,
+    is_generic: bool,
     decl: &'a FnDecl,
 }
 
@@ -443,6 +470,7 @@ struct SharedIndex<'a> {
     known_free_fns: HashSet<String>,
     methods_by_name: HashMap<String, Vec<String>>,
     struct_fields: HashSet<String>,
+    struct_field_types: HashMap<String, HashMap<String, AssumeBaseTy>>,
     const_names: HashSet<String>,
     const_vals: HashMap<String, i128>,
     type_refinements: HashMap<String, (TypeExpr, Expr)>,
@@ -622,11 +650,15 @@ pub fn analyze_program(
     }
 
     let mut struct_fields = HashSet::new();
+    let mut struct_field_types: HashMap<String, HashMap<String, AssumeBaseTy>> = HashMap::new();
     let mut droppable_types = HashSet::new();
     for (sname, sinfo) in &checked.structs {
-        for (fname, _, _) in &sinfo.fields {
+        let mut fm = HashMap::new();
+        for (fname, fty, _) in &sinfo.fields {
             struct_fields.insert(fname.clone());
+            fm.insert(fname.clone(), AssumeBaseTy::from_ty(fty));
         }
+        struct_field_types.insert(sname.clone(), fm);
         if !sinfo.is_view
             && (checked
                 .trait_impls
@@ -644,12 +676,18 @@ pub fn analyze_program(
     // Filter struct invariants to safe, non-trapping, non-spec, non-forall clauses.
     let mut struct_invariants: HashMap<String, Vec<Expr>> = HashMap::new();
     for (sname, invs) in raw_struct_invs {
-        let mut allowed = HashSet::new();
-        allowed.insert("self".to_string());
+        let mut allowed_types = HashMap::new();
+        allowed_types.insert("self".to_string(), AssumeBaseTy::Struct(sname.clone()));
         let mut safe_invs = Vec::new();
         for inv in &invs {
             for part in split_conjunctions(inv) {
-                if is_safe_assume_expr(part, &allowed, &const_names, &spec_fns) {
+                if is_safe_assume_expr(
+                    part,
+                    &allowed_types,
+                    &struct_field_types,
+                    &const_names,
+                    &spec_fns,
+                ) {
                     safe_invs.push(part.clone());
                 }
             }
@@ -668,6 +706,7 @@ pub fn analyze_program(
                 true,
                 checked,
                 &type_refinements,
+                &struct_field_types,
                 &const_names,
                 &const_vals,
                 &spec_fns,
@@ -683,6 +722,7 @@ pub fn analyze_program(
         known_free_fns,
         methods_by_name,
         struct_fields,
+        struct_field_types,
         const_names,
         const_vals,
         type_refinements,
@@ -867,6 +907,7 @@ pub fn analyze_program(
     // Finalize ProgramAnalysis & stats.
     let mut analysis = ProgramAnalysis {
         struct_invariants,
+        struct_field_types: index.struct_field_types.clone(),
         type_refinements: index
             .type_refinements
             .iter()
@@ -1085,25 +1126,30 @@ fn collect_program_items<'a>(
                 if f.modifiers.is_spec {
                     spec_fns.insert(f.name.clone());
                 }
+                let is_generic = !f.generics.is_empty();
                 out.push(CollectedFn {
                     key: f.name.clone(),
                     owner: None,
                     no_alloc,
+                    is_generic,
                     decl: f,
                 });
             }
             ItemKind::Impl(im) => {
                 let owner = type_expr_name(&im.target_ty);
+                let impl_generic = !im.generics.is_empty();
                 for m in &im.methods {
                     let key = format!("{owner}::{}", m.name);
                     if m.modifiers.is_spec {
                         spec_fns.insert(m.name.clone());
                         spec_fns.insert(key.clone());
                     }
+                    let is_generic = impl_generic || !m.generics.is_empty();
                     out.push(CollectedFn {
                         key,
                         owner: Some(owner.clone()),
                         no_alloc,
+                        is_generic,
                         decl: m,
                     });
                 }
@@ -1116,10 +1162,12 @@ fn collect_program_items<'a>(
                         spec_fns.insert(m.name.clone());
                         spec_fns.insert(key.clone());
                     }
+                    let is_generic = !m.generics.is_empty();
                     out.push(CollectedFn {
                         key,
                         owner: Some(owner.clone()),
                         no_alloc,
+                        is_generic,
                         decl: m,
                     });
                 }
@@ -1453,12 +1501,47 @@ fn is_int_type_name(name: &str) -> bool {
     )
 }
 
+fn infer_assume_base_ty(
+    expr: &Expr,
+    allowed_types: &HashMap<String, AssumeBaseTy>,
+    struct_fields: &HashMap<String, HashMap<String, AssumeBaseTy>>,
+) -> AssumeBaseTy {
+    match &expr.kind {
+        ExprKind::Ident(n) => allowed_types
+            .get(n)
+            .cloned()
+            .unwrap_or(AssumeBaseTy::Other),
+        ExprKind::FieldRef(field) => match allowed_types.get("self") {
+            Some(AssumeBaseTy::Struct(sname)) => struct_fields
+                .get(sname)
+                .and_then(|fm| fm.get(field))
+                .cloned()
+                .unwrap_or(AssumeBaseTy::Other),
+            _ => AssumeBaseTy::Other,
+        },
+        ExprKind::FieldAccess {
+            base,
+            field,
+            safe_nav: false,
+        } => match infer_assume_base_ty(base, allowed_types, struct_fields) {
+            AssumeBaseTy::Struct(sname) => struct_fields
+                .get(&sname)
+                .and_then(|fm| fm.get(field))
+                .cloned()
+                .unwrap_or(AssumeBaseTy::Other),
+            _ => AssumeBaseTy::Other,
+        },
+        _ => AssumeBaseTy::Other,
+    }
+}
+
 /// Strictly validates that an expression is 100% pure, side-effect-free, non-trapping,
-/// non-allocating, free of `forall`/`old(...)`/`spec` calls/ghost methods, and only
-/// references bound identifiers in `allowed_idents` or compile-time constants in `const_names`.
+/// non-allocating, free of `forall`/`old(...)`/`spec` calls/ghost methods/paren-free 0-arg
+/// method calls, and only references bound identifiers in `allowed_types` or constants.
 pub fn is_safe_assume_expr(
     expr: &Expr,
-    allowed_idents: &HashSet<String>,
+    allowed_types: &HashMap<String, AssumeBaseTy>,
+    struct_fields: &HashMap<String, HashMap<String, AssumeBaseTy>>,
     const_names: &HashSet<String>,
     spec_fns: &HashSet<String>,
 ) -> bool {
@@ -1469,9 +1552,14 @@ pub fn is_safe_assume_expr(
         | ExprKind::BoolLit(_) => true,
         ExprKind::Ident(n) => {
             !spec_fns.contains(n)
-                && (allowed_idents.contains(n) || const_names.contains(n))
+                && (allowed_types.contains_key(n) || const_names.contains(n))
         }
-        ExprKind::FieldRef(_) => allowed_idents.contains("self"),
+        ExprKind::FieldRef(field) => match allowed_types.get("self") {
+            Some(AssumeBaseTy::Struct(sname)) => struct_fields
+                .get(sname)
+                .is_some_and(|fm| fm.contains_key(field)),
+            _ => false,
+        },
         ExprKind::Path { base, member } => {
             if let ExprKind::Ident(tname) = &base.kind {
                 is_int_type_name(tname) && matches!(member.as_str(), "MIN" | "MAX")
@@ -1481,15 +1569,13 @@ pub fn is_safe_assume_expr(
         }
         ExprKind::Unary { op, expr: inner } => {
             matches!(op, UnaryOp::Not | UnaryOp::Neg)
-                && is_safe_assume_expr(inner, allowed_idents, const_names, spec_fns)
+                && is_safe_assume_expr(inner, allowed_types, struct_fields, const_names, spec_fns)
         }
         ExprKind::Binary { op, left, right } => {
             if matches!(op, BinOp::Coalesce | BinOp::In) {
                 return false;
             }
             if matches!(op, BinOp::Div | BinOp::Rem) {
-                // Reject division/remainder inside assumes unless RHS is a known positive constant
-                // (never 0 and never -1 -> mathematically guaranteed non-trapping!).
                 let rhs_safe = match &right.kind {
                     ExprKind::IntLit(raw) => parse_int_lit_i128(raw).is_some_and(|v| v > 0),
                     _ => false,
@@ -1509,8 +1595,8 @@ pub fn is_safe_assume_expr(
                     return false;
                 }
             }
-            is_safe_assume_expr(left, allowed_idents, const_names, spec_fns)
-                && is_safe_assume_expr(right, allowed_idents, const_names, spec_fns)
+            is_safe_assume_expr(left, allowed_types, struct_fields, const_names, spec_fns)
+                && is_safe_assume_expr(right, allowed_types, struct_fields, const_names, spec_fns)
         }
         ExprKind::FieldAccess {
             base,
@@ -1520,7 +1606,18 @@ pub fn is_safe_assume_expr(
             if field.ends_with('!') || is_ghost_or_spec_field(field) || spec_fns.contains(field) {
                 return false;
             }
-            is_safe_assume_expr(base, allowed_idents, const_names, spec_fns)
+            if !is_safe_assume_expr(base, allowed_types, struct_fields, const_names, spec_fns) {
+                return false;
+            }
+            // Strictly allow ONLY actual struct data fields OR safe built-in aggregate length/empty getters!
+            // Paren-free 0-arg method calls (e.g. `opt.unwrap`, `s.panic_now`) are ALWAYS rejected!
+            match infer_assume_base_ty(base, allowed_types, struct_fields) {
+                AssumeBaseTy::Struct(sname) => struct_fields
+                    .get(&sname)
+                    .is_some_and(|fm| fm.contains_key(field)),
+                AssumeBaseTy::AggregateWithLen => is_safe_assume_field_method(field),
+                AssumeBaseTy::Other => false,
+            }
         }
         ExprKind::Call {
             callee,
@@ -1528,8 +1625,6 @@ pub fn is_safe_assume_expr(
             block: None,
             ..
         } => {
-            // Only allow 0-arg safe aggregate property getters (e.g. `arr.len()`, `s.size()`),
-            // never `old(...)`, never `spec def`, never arbitrary user/extern calls.
             if !args.is_empty() {
                 return false;
             }
@@ -1540,13 +1635,21 @@ pub fn is_safe_assume_expr(
                     safe_nav: false,
                 } => {
                     is_safe_assume_field_method(field)
-                        && is_safe_assume_expr(base, allowed_idents, const_names, spec_fns)
+                        && matches!(
+                            infer_assume_base_ty(base, allowed_types, struct_fields),
+                            AssumeBaseTy::AggregateWithLen
+                        )
+                        && is_safe_assume_expr(
+                            base,
+                            allowed_types,
+                            struct_fields,
+                            const_names,
+                            spec_fns,
+                        )
                 }
                 _ => false,
             }
         }
-        // Reject Forall, Index (could OOB-abort!), If, Match, OrControl, Lambda, TrustedBlock,
-        // ArrayLit, MapLit, StringLit, InterpolatedString, StructUpdate, Yield, Spread, Nil, etc.
         _ => false,
     }
 }
@@ -1633,11 +1736,13 @@ fn resolve_ty_with_aliases(ty: &TypeExpr, aliases: &HashMap<String, Ty>) -> Ty {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_callee_ensures_fact(
     f: &FnDecl,
     is_extern_spec: bool,
     checked: &CheckedProgram,
     type_refinements: &HashMap<String, (TypeExpr, Expr)>,
+    struct_field_types: &HashMap<String, HashMap<String, AssumeBaseTy>>,
     const_names: &HashSet<String>,
     const_vals: &HashMap<String, i128>,
     spec_fns: &HashSet<String>,
@@ -1651,15 +1756,22 @@ fn extract_callee_ensures_fact(
         .and_then(|r| r.binding.clone())
         .unwrap_or_else(|| "result".to_string());
 
-    let mut allowed = HashSet::new();
-    allowed.insert(ret_binding.clone());
-    allowed.insert("result".to_string());
+    let ret_assume_ty = f
+        .ret
+        .as_ref()
+        .map(|r| AssumeBaseTy::from_ty(&resolve_simple_ty(&r.ty, checked)))
+        .unwrap_or(AssumeBaseTy::Other);
+
+    let mut allowed_types = HashMap::new();
+    allowed_types.insert(ret_binding.clone(), ret_assume_ty.clone());
+    allowed_types.insert("result".to_string(), ret_assume_ty);
     let mut param_names = Vec::new();
     for p in &f.params {
-        if let Param::Regular { mode, name, .. } = p {
+        if let Param::Regular { mode, name, ty, .. } = p {
             param_names.push((*mode, name.clone()));
             if *mode != ParamMode::Mut {
-                allowed.insert(name.clone());
+                let pty = resolve_simple_ty(ty, checked);
+                allowed_types.insert(name.clone(), AssumeBaseTy::from_ty(&pty));
             }
         }
     }
@@ -1673,7 +1785,13 @@ fn extract_callee_ensures_fact(
             extract_bounds_from_expr(ref_expr, "self", const_vals, &mut b);
             let rewritten = subst_ident_in_expr(ref_expr, "self", &ret_binding);
             for part in split_conjunctions(&rewritten) {
-                if is_safe_assume_expr(part, &allowed, const_names, spec_fns) {
+                if is_safe_assume_expr(
+                    part,
+                    &allowed_types,
+                    struct_field_types,
+                    const_names,
+                    spec_fns,
+                ) {
                     ensures_exprs.push(part.clone());
                 }
             }
@@ -1690,7 +1808,13 @@ fn extract_callee_ensures_fact(
                         extract_bounds_from_expr(part, "result", const_vals, b);
                     }
                 }
-                if is_safe_assume_expr(part, &allowed, const_names, spec_fns) {
+                if is_safe_assume_expr(
+                    part,
+                    &allowed_types,
+                    struct_field_types,
+                    const_names,
+                    spec_fns,
+                ) {
                     ensures_exprs.push(part.clone());
                 }
             }
@@ -2079,13 +2203,25 @@ impl<'a> FnWalker<'a> {
         let mut param_names = HashSet::new();
         let mut mut_param_idx_by_name = HashMap::new();
         let mut borrow_params = HashSet::new();
+        let has_trait_param = f.decl.params.iter().any(|p| match p {
+            Param::Regular { ty, .. } => {
+                let n = type_expr_name(ty);
+                index.checked.traits.contains_key(&n)
+            }
+            _ => false,
+        });
+        let is_generic_fn = f.is_generic || has_trait_param;
+
         let mut has_free_or_unknown_call = f.decl.modifiers.trusted_reason.is_some()
-            || f.decl.body.is_none();
+            || f.decl.body.is_none()
+            || is_generic_fn;
         let mut has_sync_or_io_call = f.decl.modifiers.trusted_reason.is_some()
-            || f.decl.body.is_none();
+            || f.decl.body.is_none()
+            || is_generic_fn;
 
         if f.decl.modifiers.trusted_reason.is_some()
             || f.decl.body.is_none()
+            || is_generic_fn
             || (cfg.runtime_contracts && !f.decl.contracts.is_empty())
         {
             purity = Purity::Impure;
@@ -2419,6 +2555,9 @@ impl<'a> FnWalker<'a> {
             match &stmt.kind {
                 StmtKind::Expr(e) => self.walk_expr(e),
                 StmtKind::TypedLet { name, ty, value } => {
+                    if self.param_names.contains(name) {
+                        self.all_mutated_params.insert(name.clone());
+                    }
                     let rty = resolve_simple_ty(ty, self.index.checked);
                     if is_droppable_ty(&rty, self.index) {
                         self.has_droppable_local = true;
@@ -2490,6 +2629,9 @@ impl<'a> FnWalker<'a> {
                                 if n == "_" {
                                     continue;
                                 }
+                                if self.param_names.contains(n) {
+                                    self.all_mutated_params.insert(n.clone());
+                                }
                                 if self.borrow_params.contains(n) {
                                     self.mutated_params.insert(n.clone());
                                     self.purity = Purity::Impure;
@@ -2519,6 +2661,9 @@ impl<'a> FnWalker<'a> {
                                         if n == "_" {
                                             continue;
                                         }
+                                        if self.param_names.contains(n) {
+                                            self.all_mutated_params.insert(n.clone());
+                                        }
                                         if self.borrow_params.contains(n) {
                                             self.mutated_params.insert(n.clone());
                                             self.purity = Purity::Impure;
@@ -2532,11 +2677,15 @@ impl<'a> FnWalker<'a> {
                                         block_inits.remove(n);
                                     }
                                     ExprKind::FieldRef(_) => {
+                                        self.uses_self = true;
                                         self.purity = Purity::Impure;
                                     }
                                     ExprKind::FieldAccess { base, .. }
                                     | ExprKind::Index { base, .. } => {
                                         if let Some(root) = expr_root_ident(base) {
+                                            if self.param_names.contains(root) {
+                                                self.all_mutated_params.insert(root.to_string());
+                                            }
                                             if self.borrow_params.contains(root) {
                                                 self.mutated_params.insert(root.to_string());
                                             }
@@ -2560,6 +2709,9 @@ impl<'a> FnWalker<'a> {
                             for (fname, binding) in fields {
                                 if binding == "_" {
                                     continue;
+                                }
+                                if self.param_names.contains(binding) {
+                                    self.all_mutated_params.insert(binding.clone());
                                 }
                                 if self.borrow_params.contains(binding) {
                                     self.mutated_params.insert(binding.clone());
@@ -2709,6 +2861,11 @@ impl<'a> FnWalker<'a> {
                     self.walk_pattern(a);
                 }
             }
+            Pattern::Ident(n) if n != "_" => {
+                if self.param_names.contains(n) {
+                    self.all_mutated_params.insert(n.clone());
+                }
+            }
             Pattern::Wildcard | Pattern::Ident(_) => {}
         }
     }
@@ -2716,6 +2873,9 @@ impl<'a> FnWalker<'a> {
     fn bind_pattern_locals(&mut self, pat: &Pattern, ty: &Ty) {
         match pat {
             Pattern::Ident(n) if n != "_" => {
+                if self.param_names.contains(n) {
+                    self.all_mutated_params.insert(n.clone());
+                }
                 if is_droppable_ty(ty, self.index) {
                     self.has_droppable_local = true;
                 }
@@ -2987,6 +3147,11 @@ impl<'a> FnWalker<'a> {
                     self.walk_expr(&a.value);
                 }
                 if let Some(blk) = block {
+                    for p in &blk.params {
+                        if self.param_names.contains(p) {
+                            self.all_mutated_params.insert(p.clone());
+                        }
+                    }
                     self.has_loops = true;
                     if self.loop_depth > 0 {
                         self.has_nested_loops = true;
@@ -3037,7 +3202,12 @@ impl<'a> FnWalker<'a> {
                     OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
                 }
             }
-            ExprKind::Lambda { body, .. } => {
+            ExprKind::Lambda { params, body } => {
+                for p in params {
+                    if self.param_names.contains(p) {
+                        self.all_mutated_params.insert(p.clone());
+                    }
+                }
                 self.walk_expr(body);
             }
             ExprKind::TrustedBlock { body, .. } => {
@@ -3091,7 +3261,10 @@ impl<'a> FnWalker<'a> {
     fn walk_if_cond(&mut self, cond: &IfCond) {
         match cond {
             IfCond::Expr(e) => self.walk_expr(e),
-            IfCond::Binding { value, .. } => self.walk_expr(value),
+            IfCond::Binding { pattern, value } => {
+                self.walk_pattern(pattern);
+                self.walk_expr(value);
+            }
         }
     }
 
@@ -3406,9 +3579,25 @@ impl<'a> FnWalker<'a> {
                 .all(|mv| !expr_mentions_ident(&end_expr, mv));
 
             if idx_clean {
-                // Since `idx < end` was checked before entering the body and `idx` is not modified
-                // before `step_stmt` (`idx += 1`), `idx < TYPE::MAX` is 100% proven -> non-wrapping!
-                self.non_wrapping_inc_spans.push(step_span);
+                // Soundness guard (UB #2): ONLY mark `step_span` non-wrapping when `idx` has a
+                // concrete integer type AND `end` has the EXACT same integer type & signedness
+                // (or is a compile-time constant fitting within `idx_ty`'s domain), so `idx < end`
+                // cannot widen/flip signedness or compare as float!
+                let idx_ty = block_inits
+                    .get(&idx_var)
+                    .map(|(_, t)| t.clone())
+                    .or_else(|| self.local_types.get(&idx_var).cloned())
+                    .unwrap_or(Ty::Unknown);
+                let end_ty = self.infer_expr_ty(&end_expr);
+                if let Some(idx_bound) = IntRangeBound::from_ty(&idx_ty) {
+                    let same_exact_int_ty =
+                        !matches!(end_ty.base_ty(), Ty::Unknown) && end_ty.base_ty() == idx_ty.base_ty();
+                    let const_fits_idx = eval_const_i128(&end_expr, &self.index.const_vals)
+                        .is_some_and(|c| c >= idx_bound.type_min() && c <= idx_bound.type_max());
+                    if same_exact_int_ty || const_fits_idx {
+                        self.non_wrapping_inc_spans.push(step_span);
+                    }
+                }
             }
 
             if idx_clean && end_inv && !inner_body.is_empty() {
@@ -3862,30 +4051,27 @@ fn analyze_single_fn(
 
     let is_verified = f.decl.modifiers.is_verified && f.decl.modifiers.trusted_reason.is_none();
 
-    let (param_bounds, ret_bound, param_refinements, callee_ensures) = if is_verified {
+    let (param_bounds, ret_bound, param_refinements, callee_ensures) = if is_verified && !f.is_generic {
         let pbounds = extract_fn_param_bounds(
             f.decl,
             &index.type_refinements,
             &index.checked.type_aliases,
             &index.const_vals,
         );
-        let mut allowed_params: HashSet<String> = HashSet::new();
-        if f.owner.is_some() {
-            allowed_params.insert("self".to_string());
-        }
         let mut prefs = Vec::new();
         for p in &f.decl.params {
             if let Param::Regular { name, ty, .. } = p {
-                allowed_params.insert(name.clone());
                 let alias_name = type_expr_name(ty);
                 if let Some((_, ref_expr)) = index.type_refinements.get(&alias_name) {
                     let rewritten = subst_ident_in_expr(ref_expr, "self", name);
-                    let mut single_allowed = HashSet::new();
-                    single_allowed.insert(name.clone());
+                    let rty = resolve_simple_ty(ty, index.checked);
+                    let mut single_allowed = HashMap::new();
+                    single_allowed.insert(name.clone(), AssumeBaseTy::from_ty(&rty));
                     for part in split_conjunctions(&rewritten) {
                         if is_safe_assume_expr(
                             part,
                             &single_allowed,
+                            &index.struct_field_types,
                             &index.const_names,
                             &index.spec_fns,
                         ) {
@@ -3900,6 +4086,7 @@ fn analyze_single_fn(
             false,
             index.checked,
             &index.type_refinements,
+            &index.struct_field_types,
             &index.const_names,
             &index.const_vals,
             &index.spec_fns,
