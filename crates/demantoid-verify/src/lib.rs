@@ -936,16 +936,32 @@ fn write_canonical_stmt(stmt: &Stmt, out: &mut String) {
         }
         StmtKind::Break { guard } => {
             write!(out, "break").unwrap();
-            if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
-                write!(out, " ").unwrap();
-                write_canonical_expr(c, out);
+            if let Some(g) = guard {
+                match g {
+                    PostfixGuard::If(c) => {
+                        write!(out, " if ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                    PostfixGuard::Unless(c) => {
+                        write!(out, " unless ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                }
             }
         }
         StmtKind::Next { guard } => {
             write!(out, "next").unwrap();
-            if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
-                write!(out, " ").unwrap();
-                write_canonical_expr(c, out);
+            if let Some(g) = guard {
+                match g {
+                    PostfixGuard::If(c) => {
+                        write!(out, " if ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                    PostfixGuard::Unless(c) => {
+                        write!(out, " unless ").unwrap();
+                        write_canonical_expr(c, out);
+                    }
+                }
             }
         }
         StmtKind::While {
@@ -3474,5 +3490,139 @@ end
         };
         let json = report.to_json();
         assert!(json.contains("line1\\n\\t\\\"quoted\\\""));
+    }
+
+    #[test]
+    fn verifier_guard_stack_never_leaks_and_impl_calls_check_requires_and_recursion() {
+        // 1. Negative: `OrControl` inside `||` RHS MUST NOT corrupt guard stack and leak `!flag`!
+        let bad_guard_leak_or = r#"
+module BadGuardLeakOr
+
+verified total def sneaky(flag: Bool, a: UInt64, b: UInt64) -> res: Int64
+  _c = flag || ((a.checked_add(b) or return 0) > 0)
+  if flag
+    1 / 0
+  else
+    0
+  end
+end
+"#;
+        verify_program(
+            &check_str(bad_guard_leak_or).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("guard pushed by OrControl inside `||` RHS MUST NOT leak `!flag`!");
+
+        // 1b. Negative: `if ... return` inside `||` RHS MUST NOT leak `!flag`!
+        let bad_guard_leak_if = r#"
+module BadGuardLeakIf
+
+verified total def sneaky_if(flag: Bool, b: Int64) -> res: Int64
+  _c = flag || ((if b == 0 then return 0 else 1 end) > 0)
+  if flag
+    1 / 0
+  else
+    0
+  end
+end
+"#;
+        verify_program(
+            &check_str(bad_guard_leak_if).unwrap(),
+            &VerifyOptions::default(),
+        )
+        .expect_err("guard pushed by `if ... return` inside `||` RHS MUST NOT leak `!flag`!");
+
+        // 2. Negative: calling a verified `impl` method with a bad arg MUST fail call-site `requires`!
+        let bad_impl_call = r#"
+module BadImplCallReq
+
+struct Meter
+  limit: Int64
+end
+
+impl Meter
+  verified total def scale(factor: Int64) -> res: Int64
+    requires factor > 0
+    ensures  res == @limit * factor
+    @limit * factor
+  end
+end
+
+verified total def call_bad(m: Meter) -> res: Int64
+  m.scale(0)
+end
+"#;
+        let err = verify_program(&check_str(bad_impl_call).unwrap(), &VerifyOptions::default())
+            .expect_err("calling verified impl method with factor=0 MUST fail call precondition!");
+        assert!(err[0].message.contains("Meter.scale"));
+
+        // 2b. Positive: calling a verified `impl` method with valid arg proves both requires and ensures!
+        let ok_impl_call = r#"
+module OkImplCallReq
+
+struct Meter
+  limit: Int64
+end
+
+impl Meter
+  verified total def scale(factor: Int64) -> res: Int64
+    requires factor > 0
+    ensures  res == @limit * factor
+    @limit * factor
+  end
+end
+
+verified total def call_ok(m: Meter) -> res: Int64
+  requires m.limit >= 0
+  ensures  res == m.limit * 2
+  m.scale(2)
+end
+"#;
+        let outcome = verify_program(&check_str(ok_impl_call).unwrap(), &VerifyOptions::default())
+            .expect("valid call to verified impl method should prove");
+        assert!(outcome.is_verified());
+
+        // 2c. Negative: unguarded recursive `impl` method (implicit `self` call) MUST fail!
+        let bad_impl_rec = r#"
+module BadImplRec
+
+struct Counter
+  val: Int64
+end
+
+impl Counter
+  verified total def loop_forever(n: Int64) -> res: Int64
+    requires n >= 0
+    ensures  res == 42
+    loop_forever(n)
+  end
+end
+"#;
+        verify_program(&check_str(bad_impl_rec).unwrap(), &VerifyOptions::default())
+            .expect_err("unguarded recursive impl method MUST fail termination check!");
+
+        // 2d. Negative: recursive `impl` method violating `requires` MUST fail!
+        let bad_impl_rec_req = r#"
+module BadImplRecReq
+
+struct Counter
+  val: Int64
+end
+
+impl Counter
+  verified total def rec_bad_req(n: Int64) -> res: Int64
+    requires n >= 0
+    decreases n
+    ensures  res >= 0
+    if n == 0
+      0
+    else
+      rec_bad_req(n - 5)
+    end
+  end
+end
+"#;
+        verify_program(&check_str(bad_impl_rec_req).unwrap(), &VerifyOptions::default())
+            .expect_err("recursive impl method violating `requires n >= 0` MUST fail!");
     }
 }
