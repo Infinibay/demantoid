@@ -1414,6 +1414,35 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
             }
             break;
         }
+        // Raw string literal `r"..."` or `r#"..."#`
+        if b == b'r' {
+            let mut hashes = 0usize;
+            while bytes.get(i + 1 + hashes) == Some(&b'#') {
+                hashes += 1;
+            }
+            if bytes.get(i + 1 + hashes) == Some(&b'"') {
+                saw_any_code = true;
+                just_saw_standalone_eq = false;
+                i += 1 + hashes + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut matched = true;
+                        for h in 0..hashes {
+                            if bytes.get(i + 1 + h) != Some(&b'#') {
+                                matched = false;
+                                break;
+                            }
+                        }
+                        if matched {
+                            i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
         // Double-quoted string literal (with escapes and nested `#{...}` interpolation)
         if b == b'"' {
             saw_any_code = true;

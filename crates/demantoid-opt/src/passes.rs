@@ -875,6 +875,13 @@ impl AssignScan {
                                 self.scan_expr(t);
                             }
                         }
+                        AssignTarget::StructFields(fields) => {
+                            // TODO(swarm-sugar): assign-scan for struct field destructuring
+                            for (_, binding) in fields {
+                                *self.assign_count.entry(binding.clone()).or_insert(0) += 1;
+                                self.disqualified.insert(binding.clone());
+                            }
+                        }
                     }
                 }
                 StmtKind::Expr(e) => self.scan_expr(e),

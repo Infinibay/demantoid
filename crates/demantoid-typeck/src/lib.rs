@@ -1173,6 +1173,20 @@ impl Checker {
                             self.check_expr(t, env, ctx);
                         }
                     }
+                    AssignTarget::StructFields(fields) => {
+                        // TODO(swarm-sugar): full struct field destructuring typechecking
+                        for (_, binding) in fields {
+                            env.insert(
+                                binding.clone(),
+                                VarInfo {
+                                    ty: Ty::Unknown,
+                                    origin: Origin::LocalOwned,
+                                    moved: false,
+                                    moved_span: None,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             StmtKind::Return { value, guard } => {
@@ -2089,6 +2103,11 @@ impl Checker {
                 for a in args {
                     self.check_expr(a, env, ctx);
                 }
+                (Ty::Unknown, Origin::LocalOwned)
+            }
+            ExprKind::Spread(inner) => {
+                // TODO(swarm-sugar): unwrap spread element type in array literals
+                self.check_expr(inner, env, ctx);
                 (Ty::Unknown, Origin::LocalOwned)
             }
         }

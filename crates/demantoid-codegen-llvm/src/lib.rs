@@ -3251,6 +3251,9 @@ declare void @llvm.assume(i1)"#
                     AssignTarget::Multi(_targets) => {
                         // TODO(swarm-sugar): implement parallel multi-assign / swap codegen
                     }
+                    AssignTarget::StructFields(_fields) => {
+                        // TODO(swarm-sugar): implement struct field destructuring codegen
+                    }
                 }
             }
             StmtKind::Return { value, guard } => {

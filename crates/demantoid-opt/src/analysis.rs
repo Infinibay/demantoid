@@ -1211,6 +1211,14 @@ impl<'a> FnWalker<'a> {
                                 self.walk_expr(t);
                             }
                         }
+                        AssignTarget::StructFields(fields) => {
+                            // TODO(swarm-sugar): track bindings for struct field destructuring
+                            for (_, binding) in fields {
+                                self.local_types
+                                    .entry(binding.clone())
+                                    .or_insert(Ty::Unknown);
+                            }
+                        }
                     }
                 }
                 StmtKind::Return { value, guard } => {
@@ -1530,6 +1538,10 @@ impl<'a> FnWalker<'a> {
                 for a in args {
                     self.walk_expr(a);
                 }
+            }
+            ExprKind::Spread(inner) => {
+                // TODO(swarm-sugar): analyze spread expressions
+                self.walk_expr(inner);
             }
         }
     }
@@ -1975,7 +1987,8 @@ impl<'a> FnWalker<'a> {
             // TODO(swarm-sugar): loop-purity analysis for new syntax expressions
             | ExprKind::StructUpdate { .. }
             | ExprKind::MapLit(_)
-            | ExprKind::Yield(_) => false,
+            | ExprKind::Yield(_)
+            | ExprKind::Spread(_) => false,
         }
     }
 
@@ -2435,6 +2448,10 @@ fn count_self_calls_expr(
                 count_self_calls_expr(a, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
         }
+        ExprKind::Spread(inner) => {
+            // TODO(swarm-sugar): self-call counting for `Spread`
+            count_self_calls_expr(inner, fn_name, is_method, false, tail_calls, non_tail_calls);
+        }
     }
 }
 
@@ -2629,6 +2646,12 @@ fn collect_modified_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
                         if let Some(root) = expr_root_ident(t) {
                             out.insert(root.to_string());
                         }
+                    }
+                }
+                AssignTarget::StructFields(fields) => {
+                    // TODO(swarm-sugar): collect modified vars for struct destructuring
+                    for (_, binding) in fields {
+                        out.insert(binding.clone());
                     }
                 }
             },

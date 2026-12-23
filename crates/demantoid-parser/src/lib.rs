@@ -968,6 +968,24 @@ impl Parser {
         self.expect(TokenKind::Colon, "`:`")?;
         let ty = self.parse_type()?;
         let mut end = ty.span;
+        let mut default = None;
+        if matches!(self.peek_kind(), TokenKind::KwWhere) {
+            let wstart = self.bump().span;
+            let expr = self.parse_expr()?;
+            end = expr.span;
+            inline_contracts.push(ContractClause {
+                kind: ContractKind::Requires,
+                span: wstart.merge(expr.span),
+                expr,
+            });
+        }
+        if matches!(self.peek_kind(), TokenKind::Eq) {
+            self.bump();
+            self.skip_only_newlines();
+            let expr = self.parse_expr()?;
+            end = expr.span;
+            default = Some(expr);
+        }
         if matches!(self.peek_kind(), TokenKind::KwWhere) {
             let wstart = self.bump().span;
             let expr = self.parse_expr()?;
@@ -983,6 +1001,7 @@ impl Parser {
             mode,
             name,
             ty,
+            default,
             span,
         })
     }
@@ -1299,6 +1318,23 @@ impl Parser {
             });
         }
 
+        // Struct field destructuring: `{ host, port } = cfg`, `{ host: h, port } = cfg`, `User { name, age } = u`
+        if let Some((fields, target_span)) = self.try_parse_struct_destructure() {
+            self.expect(TokenKind::Eq, "`=`")?;
+            self.skip_only_newlines();
+            let value = self.parse_expr()?;
+            let span = target_span.merge(value.span);
+            let stmt = Stmt {
+                kind: StmtKind::Assign {
+                    target: AssignTarget::StructFields(fields),
+                    op: AssignOp::Assign,
+                    value,
+                },
+                span,
+            };
+            return self.maybe_wrap_postfix_guard(stmt);
+        }
+
         // Typed local binding: `name: Type = expr`
         if matches!(self.peek_kind(), TokenKind::Ident(_))
             && matches!(self.peek_at(1).kind, TokenKind::Colon)
@@ -1451,6 +1487,73 @@ impl Parser {
             span,
         };
         self.maybe_wrap_postfix_guard(stmt)
+    }
+
+    fn try_parse_struct_destructure(&mut self) -> Option<(Vec<(String, String)>, Span)> {
+        let saved = self.pos;
+        let start = self.peek().span;
+        // Optional uppercase struct type prefix: `User { name, age } = u`
+        if let TokenKind::Ident(name) = self.peek_kind() {
+            if name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && matches!(self.peek_at(1).kind, TokenKind::LBrace)
+            {
+                self.bump();
+            } else {
+                return None;
+            }
+        }
+        if !matches!(self.peek_kind(), TokenKind::LBrace) {
+            self.pos = saved;
+            return None;
+        }
+        self.bump(); // `{`
+        self.skip_only_newlines();
+        let mut fields = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let field = match self.peek_kind().clone() {
+                TokenKind::Ident(s) => {
+                    self.bump();
+                    s
+                }
+                _ => {
+                    self.pos = saved;
+                    return None;
+                }
+            };
+            let binding = if matches!(self.peek_kind(), TokenKind::Colon) {
+                self.bump();
+                match self.peek_kind().clone() {
+                    TokenKind::Ident(s) => {
+                        self.bump();
+                        s
+                    }
+                    _ => {
+                        self.pos = saved;
+                        return None;
+                    }
+                }
+            } else {
+                field.clone()
+            };
+            fields.push((field, binding));
+            self.skip_only_newlines();
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                self.skip_only_newlines();
+            } else {
+                break;
+            }
+        }
+        if fields.is_empty() || !matches!(self.peek_kind(), TokenKind::RBrace) {
+            self.pos = saved;
+            return None;
+        }
+        let rbrace_span = self.bump().span;
+        if !matches!(self.peek_kind(), TokenKind::Eq) {
+            self.pos = saved;
+            return None;
+        }
+        Some((fields, start.merge(rbrace_span)))
     }
 
     fn maybe_wrap_postfix_guard(&mut self, stmt: Stmt) -> Result<Stmt, ()> {
@@ -2636,7 +2739,17 @@ impl Parser {
                 self.skip_only_newlines();
                 let mut elems = Vec::new();
                 while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
-                    elems.push(self.parse_expr()?);
+                    if matches!(self.peek_kind(), TokenKind::DotDotDot) {
+                        let sstart = self.bump().span;
+                        let inner = self.parse_expr()?;
+                        let span = sstart.merge(inner.span);
+                        elems.push(Expr {
+                            kind: ExprKind::Spread(Box::new(inner)),
+                            span,
+                        });
+                    } else {
+                        elems.push(self.parse_expr()?);
+                    }
                     self.skip_only_newlines();
                     if matches!(self.peek_kind(), TokenKind::Comma) {
                         self.bump();
@@ -3119,6 +3232,11 @@ fn block_references_unbound_it(stmts: &[Stmt]) -> bool {
                             return false;
                         }
                     }
+                    AssignTarget::StructFields(fields) => {
+                        if fields.iter().any(|(_, binding)| binding == "it") {
+                            return false;
+                        }
+                    }
                 }
             }
             StmtKind::Return { value, guard } => {
@@ -3193,7 +3311,7 @@ fn expr_references_unbound_it(expr: &Expr) -> bool {
         ExprKind::MapLit(entries) => entries
             .iter()
             .any(|(k, v)| expr_references_unbound_it(k) || expr_references_unbound_it(v)),
-        ExprKind::Unary { expr, .. } => expr_references_unbound_it(expr),
+        ExprKind::Unary { expr, .. } | ExprKind::Spread(expr) => expr_references_unbound_it(expr),
         ExprKind::Binary { left, right, .. } => {
             expr_references_unbound_it(left) || expr_references_unbound_it(right)
         }
@@ -4233,5 +4351,200 @@ end
             }
             other => panic!("expected For, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn default_parameter_values_and_inline_where_coexist() {
+        let f = first_fn(
+            r#"
+def connect(
+  host: Str,
+  port: Int64 where 0 < port <= 65535 = 8080,
+  timeout: Int64 = 5000 where timeout >= 0
+) -> Int64
+  port + timeout
+end
+"#,
+        );
+        assert_eq!(f.params.len(), 3);
+        assert_eq!(f.contracts.len(), 2);
+        match &f.params[0] {
+            Param::Regular { name, default, .. } => {
+                assert_eq!(name, "host");
+                assert!(default.is_none());
+            }
+            other => panic!("expected Regular, got {other:?}"),
+        }
+        match &f.params[1] {
+            Param::Regular { name, default, .. } => {
+                assert_eq!(name, "port");
+                assert!(matches!(
+                    default,
+                    Some(Expr { kind: ExprKind::IntLit(s), .. }) if s == "8080"
+                ));
+            }
+            other => panic!("expected Regular, got {other:?}"),
+        }
+        match &f.params[2] {
+            Param::Regular { name, default, .. } => {
+                assert_eq!(name, "timeout");
+                assert!(matches!(
+                    default,
+                    Some(Expr { kind: ExprKind::IntLit(s), .. }) if s == "5000"
+                ));
+            }
+            other => panic!("expected Regular, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn struct_field_destructuring_disambiguated_from_maps_and_blocks() {
+        let stmts = first_fn_stmts(
+            r#"
+def destr(cfg: Config, u: User)
+  { host, port } = cfg
+  { host: h, port } = cfg
+  User { name, age: a } = u
+  m = { "host" => host }
+  User { puts it }
+end
+"#,
+        );
+        assert!(matches!(
+            &stmts[0].kind,
+            StmtKind::Assign {
+                target: AssignTarget::StructFields(fs),
+                op: AssignOp::Assign,
+                ..
+            } if fs == &[("host".to_string(), "host".to_string()), ("port".to_string(), "port".to_string())]
+        ));
+        assert!(matches!(
+            &stmts[1].kind,
+            StmtKind::Assign {
+                target: AssignTarget::StructFields(fs),
+                ..
+            } if fs == &[("host".to_string(), "h".to_string()), ("port".to_string(), "port".to_string())]
+        ));
+        assert!(matches!(
+            &stmts[2].kind,
+            StmtKind::Assign {
+                target: AssignTarget::StructFields(fs),
+                ..
+            } if fs == &[("name".to_string(), "name".to_string()), ("age".to_string(), "a".to_string())]
+        ));
+        assert!(matches!(
+            &stmts[3].kind,
+            StmtKind::Assign {
+                value: Expr { kind: ExprKind::MapLit(e), .. },
+                ..
+            } if e.len() == 1
+        ));
+        assert!(matches!(
+            &stmts[4].kind,
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Call { block: Some(b), .. },
+                ..
+            }) if b.params == ["it"]
+        ));
+    }
+
+    #[test]
+    fn array_spread_and_exclusive_ranges_coexist() {
+        let stmts = first_fn_stmts(
+            r#"
+def spreads(a: Array[Int64], b: Array[Int64], x: Int64)
+  c = [...a, x, ...b]
+  d = [0...10]
+  e = a[...5]
+  f = b.map { [...it, 0] }
+end
+"#,
+        );
+        match &stmts[0].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::ArrayLit(elems) => {
+                    assert_eq!(elems.len(), 3);
+                    assert!(matches!(&elems[0].kind, ExprKind::Spread(e) if matches!(&e.kind, ExprKind::Ident(s) if s == "a")));
+                    assert!(matches!(&elems[1].kind, ExprKind::Ident(s) if s == "x"));
+                    assert!(matches!(&elems[2].kind, ExprKind::Spread(e) if matches!(&e.kind, ExprKind::Ident(s) if s == "b")));
+                }
+                other => panic!("expected ArrayLit, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // `[0...10]` is an array containing a single exclusive Range
+        match &stmts[1].kind {
+            StmtKind::Assign { value, .. } => match &value.kind {
+                ExprKind::ArrayLit(elems) => {
+                    assert_eq!(elems.len(), 1);
+                    assert!(matches!(
+                        &elems[0].kind,
+                        ExprKind::Range {
+                            start: Some(_),
+                            end: Some(_),
+                            inclusive: false
+                        }
+                    ));
+                }
+                other => panic!("expected ArrayLit with Range, got {other:?}"),
+            },
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // `a[...5]` still parses as prefix exclusive Range index
+        match &stmts[2].kind {
+            StmtKind::Assign { value, .. } => {
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::Index { index, .. }
+                        if matches!(&index.kind, ExprKind::Range { start: None, end: Some(_), inclusive: false })
+                ));
+            }
+            other => panic!("expected Assign, got {other:?}"),
+        }
+        // `b.map { [...it, 0] }` detects implicit `it` inside `Spread`
+        match &stmts[3].kind {
+            StmtKind::Assign { value, .. } => {
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::Call { block: Some(blk), .. } if blk.params == ["it"]
+                ));
+            }
+            other => panic!("expected Assign, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn raw_strings_parse_as_string_lit() {
+        let stmts = first_fn_stmts(
+            r###"
+def raw_demo(r: Int64) -> String
+  a = r"C:\path\n#{r}"
+  b = r#"quote "here" #{r}"#
+  c = r + 1
+  b
+end
+"###,
+        );
+        assert!(matches!(
+            &stmts[0].kind,
+            StmtKind::Assign {
+                value: Expr { kind: ExprKind::StringLit(s), .. },
+                ..
+            } if s == r"C:\path\n#{r}"
+        ));
+        assert!(matches!(
+            &stmts[1].kind,
+            StmtKind::Assign {
+                value: Expr { kind: ExprKind::StringLit(s), .. },
+                ..
+            } if s == r#"quote "here" #{r}"#
+        ));
+        assert!(matches!(
+            &stmts[2].kind,
+            StmtKind::Assign {
+                value: Expr { kind: ExprKind::Binary { op: BinOp::Add, .. }, .. },
+                ..
+            }
+        ));
     }
 }

@@ -376,14 +376,28 @@ pub fn format_fn_signature(f: &FnDecl) -> String {
             .params
             .iter()
             .map(|p| match p {
-                Param::Regular { mode, name, ty, .. } => {
+                Param::Regular {
+                    mode,
+                    name,
+                    ty,
+                    default,
+                    ..
+                } => {
                     let prefix = match mode {
                         ParamMode::Borrow => "",
                         ParamMode::Mut => "mut ",
                         ParamMode::Take => "take ",
                         ParamMode::Using => "using ",
                     };
-                    format!("{prefix}{name}: {}", format_type_expr(ty))
+                    if let Some(def) = default {
+                        format!(
+                            "{prefix}{name}: {} = {}",
+                            format_type_expr(ty),
+                            format_simple_expr(def)
+                        )
+                    } else {
+                        format!("{prefix}{name}: {}", format_type_expr(ty))
+                    }
                 }
                 Param::Uses { items, .. } => {
                     let list: Vec<String> = items

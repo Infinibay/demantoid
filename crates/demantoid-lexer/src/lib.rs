@@ -260,6 +260,10 @@ impl<'a> Lexer<'a> {
                 b'0'..=b'9' => {
                     tokens.push(self.lex_number());
                 }
+                b'r' if self.starts_raw_string().is_some() => {
+                    let hashes = self.starts_raw_string().unwrap();
+                    tokens.push(self.lex_raw_string(hashes));
+                }
                 c if c.is_ascii_alphabetic() || c == b'_' => {
                     tokens.push(self.lex_ident_or_kw());
                 }
@@ -388,6 +392,59 @@ impl<'a> Lexer<'a> {
         ));
         Token {
             kind: TokenKind::StringLit(out),
+            span: Span::new(start, self.pos),
+        }
+    }
+
+    fn starts_raw_string(&self) -> Option<usize> {
+        if self.peek() != Some(b'r') {
+            return None;
+        }
+        let mut hashes = 0usize;
+        while self.peek_at(1 + hashes) == Some(b'#') {
+            hashes += 1;
+        }
+        if self.peek_at(1 + hashes) == Some(b'"') {
+            Some(hashes)
+        } else {
+            None
+        }
+    }
+
+    fn lex_raw_string(&mut self, hashes: usize) -> Token {
+        let start = self.pos;
+        self.pos += 1 + hashes + 1; // consume `r`, `#`..., and opening `"`
+        let content_start = self.pos;
+
+        while self.pos < self.bytes.len() {
+            if self.bytes[self.pos] == b'"' {
+                let mut matched = true;
+                for h in 0..hashes {
+                    if self.peek_at(1 + h) != Some(b'#') {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    let content = self.src[content_start..self.pos].to_string();
+                    self.pos += 1 + hashes;
+                    return Token {
+                        kind: TokenKind::StringLit(content),
+                        span: Span::new(start, self.pos),
+                    };
+                }
+            }
+            let ch = self.src[self.pos..].chars().next().unwrap();
+            self.pos += ch.len_utf8();
+        }
+
+        let content = self.src[content_start..self.pos].to_string();
+        self.errors.push(Diagnostic::new(
+            "unterminated raw string literal",
+            Span::new(start, self.pos),
+        ));
+        Token {
+            kind: TokenKind::StringLit(content),
             span: Span::new(start, self.pos),
         }
     }
@@ -739,5 +796,36 @@ mod tests {
             kinds("with not"),
             vec![TokenKind::Ident("with".into()), TokenKind::Ident("not".into())]
         );
+    }
+
+    #[test]
+    fn lexes_raw_strings_without_escapes_or_interpolation() {
+        assert_eq!(
+            kinds(r###"r"C:\Users\name\n#{x}" r#"say "hi" \t #{y}"# r##"inner "# end"##"###),
+            vec![
+                TokenKind::StringLit(r"C:\Users\name\n#{x}".into()),
+                TokenKind::StringLit(r#"say "hi" \t #{y}"#.into()),
+                TokenKind::StringLit(r##"inner "# end"##.into()),
+            ]
+        );
+        // `r` followed by non-quote / non-`#"` remains an identifier
+        assert_eq!(
+            kinds("r = 1; r.foo; r#comment\nr_1"),
+            vec![
+                TokenKind::Ident("r".into()),
+                TokenKind::Eq,
+                TokenKind::IntLit("1".into()),
+                TokenKind::Semi,
+                TokenKind::Ident("r".into()),
+                TokenKind::Dot,
+                TokenKind::Ident("foo".into()),
+                TokenKind::Semi,
+                TokenKind::Ident("r".into()),
+                TokenKind::Newline,
+                TokenKind::Ident("r_1".into()),
+            ]
+        );
+        // Unterminated raw string reports error
+        assert!(tokenize(r#"r#"unterminated"#).is_err());
     }
 }

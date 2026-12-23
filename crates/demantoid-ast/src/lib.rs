@@ -260,6 +260,7 @@ pub enum Param {
         mode: ParamMode,
         name: String,
         ty: TypeExpr,
+        default: Option<Expr>,
         span: Span,
     },
     Uses {
@@ -391,6 +392,7 @@ pub enum AssignTarget {
     Expr(Expr),
     Tuple(Vec<String>),
     Multi(Vec<Expr>),
+    StructFields(Vec<(String, String)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,6 +497,7 @@ pub enum ExprKind {
     },
     MapLit(Vec<(Expr, Expr)>),
     Yield(Vec<Expr>),
+    Spread(Box<Expr>),
 }
 
 #[derive(Debug, Clone)]
