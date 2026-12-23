@@ -1,4 +1,4 @@
-# Programa 03: Composición sin Herencia (`trait` + `impl` + `via` + `delegate` + monomorfización)
+# Program 03: Composition without Inheritance (`trait` + `impl` + `via` + `delegate` + monomorphization)
 module TraitsAndDelegation
 import std.prelude
 
@@ -25,12 +25,12 @@ struct Invoice
   audit: AuditMeta
 end
 
-# Delegación declarativa de un trait completo en 1 línea (sin herencia!)
+# Declarative delegation of an entire trait in 1 line (no inheritance!)
 impl Auditable for Invoice via @audit
 
 impl Printable for Invoice
   def to_s -> String
-    "Factura #{@code}: $#{@cents / 100} #{audit_tag}"
+    "Invoice #{@code}: $#{@cents / 100} #{audit_tag}"
   end
 end
 
@@ -48,7 +48,7 @@ struct Ticket
 end
 
 impl Ticket
-  # Delegación granular de métodos puntuales
+  # Granular delegation of specific methods
   delegate :audit_tag, :bump_rev! to: @audit
 end
 
@@ -59,24 +59,24 @@ impl Printable for Ticket
 end
 
 def main -> Int64
-  puts "=== COMPOSICION SIN HERENCIA (TRAITS + VIA + DELEGATE) ==="
+  puts "=== COMPOSITION WITHOUT INHERITANCE (TRAITS + VIA + DELEGATE) ==="
 
   inv = Invoice.new(
     code: "INV-2026-01",
     cents: 15_000,
-    audit: AuditMeta.new(owner: "finanzas", rev: 1)
+    audit: AuditMeta.new(owner: "finance", rev: 1)
   )
   inv.add_charge!(5_000)
 
   tkt = Ticket.new(
-    title: "Optimizar LLVM IR",
+    title: "Optimize LLVM IR",
     priority: 1,
     audit: AuditMeta.new(owner: "core", rev: 3)
   )
   tkt.bump_rev!
 
-  # `print_printable` de `std.prelude` acepta cualquier tipo que se comporte como `Printable`
-  # y se monomorfiza estáticamente para `Invoice` y `Ticket` (costo cero en runtime!)
+  # `print_printable` from `std.prelude` accepts any type that implements `Printable`
+  # and is statically monomorphized for `Invoice` and `Ticket` (zero runtime cost!)
   prelude.print_printable(inv)
   prelude.print_printable(tkt)
 

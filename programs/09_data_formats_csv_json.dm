@@ -1,4 +1,4 @@
-# Programa 09: Formatos de Datos — CSV (RFC 4180), JSON y URLs con la stdlib de Demantoid
+# Program 09: Data Formats — CSV (RFC 4180), JSON, and URLs with the Demantoid stdlib
 module DataFormatsCsvJson
 import std.data.csv
 import std.data.json
@@ -6,39 +6,39 @@ import std.net.url
 
 def main -> Int64
   # === 1. CSV ===
-  puts "=== STD.DATA.CSV — PARSEO RFC 4180 Y GENERACION ==="
+  puts "=== STD.DATA.CSV — RFC 4180 PARSING AND GENERATION ==="
 
-  csv_doc = "id,nombre,ciudad,notas\n1,Ana,\"Buenos Aires, AR\",\"Cliente \"\"VIP\"\"\"\n2,Luis,Madrid,Regular\n"
+  csv_doc = "id,name,city,notes\n1,Ana,\"New York, NY\",\"Client \"\"VIP\"\"\"\n2,Luis,London,Regular\n"
   rows = csv.parse_rows(csv_doc).unwrap
-  puts "  Filas CSV: #{rows.size}"
+  puts "  CSV rows: #{rows.size}"
   assert rows.size == 3
 
-  ciudad_ana = csv.get_by_header(csv_doc, 0, "ciudad").unwrap
-  notas_ana  = csv.get_by_header(csv_doc, 0, "notas").unwrap
-  nombre_luis = csv.get_by_header(csv_doc, 1, "nombre").unwrap
-  puts "  Ana -> ciudad: #{ciudad_ana}"
-  puts "  Ana -> notas:  #{notas_ana}"
-  puts "  Luis -> nombre: #{nombre_luis}"
+  city_ana  = csv.get_by_header(csv_doc, 0, "city").unwrap
+  notes_ana = csv.get_by_header(csv_doc, 0, "notes").unwrap
+  name_luis = csv.get_by_header(csv_doc, 1, "name").unwrap
+  puts "  Ana -> city:  #{city_ana}"
+  puts "  Ana -> notes: #{notes_ana}"
+  puts "  Luis -> name: #{name_luis}"
 
-  assert ciudad_ana == "Buenos Aires, AR"
-  assert notas_ana == "Cliente \"VIP\""
-  assert nombre_luis == "Luis"
+  assert city_ana == "New York, NY"
+  assert notes_ana == "Client \"VIP\""
+  assert name_luis == "Luis"
 
-  # Generar una fila CSV con escapado automático
+  # Generate a CSV row with automatic escaping
   out_fields = Array[String].new
   out_fields.push!("3")
-  out_fields.push!("Sofía, Jr.")
-  out_fields.push!("Dice \"Hola\"")
+  out_fields.push!("Sophia, Jr.")
+  out_fields.push!("Says \"Hello\"")
   csv_line = csv.join_row(out_fields)
-  puts "  CSV generado: #{csv_line}"
-  assert csv_line == "3,\"Sofía, Jr.\",\"Dice \"\"Hola\"\"\""
+  puts "  Generated CSV: #{csv_line}"
+  assert csv_line == "3,\"Sophia, Jr.\",\"Says \"\"Hello\"\"\""
 
   # === 2. JSON ===
-  puts "=== STD.DATA.JSON — PARSEO, RUTAS ANIDADAS Y BUILDER ==="
+  puts "=== STD.DATA.JSON — PARSING, NESTED PATHS, AND BUILDER ==="
 
   json_doc = "{\"app\":\"Demantoid\",\"version\":1,\"verified\":true,\"server\":{\"host\":\"127.0.0.1\",\"port\":8080},\"targets\":[\"x86_64\",\"arm64\",\"arm32\"]}"
   assert json.valid?(json_doc)
-  assert !json.valid?("{\"roto\": ")
+  assert !json.valid?("{\"broken\": ")
   assert json.has?(json_doc, "app")
   assert !json.has?(json_doc, "missing")
 
@@ -54,7 +54,7 @@ def main -> Int64
   puts "  version:     #{ver}"
   puts "  verified?:   #{is_ver}"
   puts "  server.port: #{port}"
-  puts "  targets[1] de #{t_len}: #{t1}"
+  puts "  targets[1] of #{t_len}: #{t1}"
 
   assert app_name == "Demantoid"
   assert ver == 1
@@ -63,7 +63,7 @@ def main -> Int64
   assert t_len == 3
   assert t1 == "arm64"
 
-  # Construcción con JsonBuilder + round-trip
+  # Building with JsonBuilder + round-trip
   jb = JsonBuilder.object
   jb.kv_str!("lang", "Demantoid")
   jb.kv_str!("quote", "Ruby + \"Rust\"")
@@ -71,14 +71,14 @@ def main -> Int64
   jb.kv_bool!("zero_gc", true)
   jb.kv_null!("gc")
   built_json = jb.finish_object!
-  puts "  JSON construido: #{built_json}"
+  puts "  Built JSON: #{built_json}"
   assert json.valid?(built_json)
   assert json.get_str(built_json, "quote").unwrap == "Ruby + \"Rust\""
   assert json.get_i64(built_json, "year").unwrap == 2026
   assert json.get_bool(built_json, "zero_gc").unwrap
 
   # === 3. URL & Query Strings ===
-  puts "=== STD.NET.URL — PARSEO ZERO-COPY Y PERCENT-ENCODING ==="
+  puts "=== STD.NET.URL — ZERO-COPY PARSING AND PERCENT-ENCODING ==="
 
   u = "https://api.demantoid.dev:8443/v1/search?q=ruby+rust&page=2#top"
   qs = url.query(u)
@@ -95,10 +95,10 @@ def main -> Int64
   assert url.query_get(qs, "q").unwrap == "ruby rust"
   assert url.fragment(u) == "top"
 
-  encoded = url.encode("hola mundo/100%")
+  encoded = url.encode("hello world/100%")
   puts "  url.encode: #{encoded}"
-  assert encoded == "hola%20mundo%2F100%25"
-  assert url.decode(encoded).unwrap == "hola mundo/100%"
+  assert encoded == "hello%20world%2F100%25"
+  assert url.decode(encoded).unwrap == "hello world/100%"
 
   0
 end

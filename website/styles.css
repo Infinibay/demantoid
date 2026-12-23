@@ -365,6 +365,50 @@ button {
   background: var(--accent-400);
 }
 
+.lang-switcher {
+  display: inline-flex;
+  align-items: center;
+  height: 38px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.lang-btn {
+  height: 30px;
+  min-width: 34px;
+  padding: 0 8px;
+  border: none;
+  border-radius: calc(var(--radius-md) - 3px);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.lang-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.lang-btn.active {
+  background: var(--emerald-soft);
+  color: var(--emerald-400);
+  box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.3);
+}
+
+[data-theme="light"] .lang-btn.active {
+  color: var(--emerald-600);
+  box-shadow: inset 0 0 0 1px rgba(5, 150, 105, 0.32);
+}
+
 .icon-btn {
   width: 38px;
   height: 38px;

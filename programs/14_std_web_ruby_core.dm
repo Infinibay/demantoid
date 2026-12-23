@@ -1,4 +1,4 @@
-# Programa 14: Demantoid Stdlib — Web, Ruby-Core, Generic Collections, JSON/URL/HTTP & Terminal TUI
+# Program 14: Demantoid Stdlib — Web, Ruby-Core, Generic Collections, JSON/URL/HTTP & Terminal TUI
 module StdWebRubyCore
 
 import std.prelude

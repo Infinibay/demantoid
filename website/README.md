@@ -1,55 +1,56 @@
-# Sitio Web Oficial de Documentación y Tutorial de Demantoid
+# Demantoid Official Interactive Documentation & Tutorial
 
-Aplicación web estática **cero dependencias** (HTML5 + CSS3 + JavaScript puro, sin `node_modules` ni paso de compilación) que ofrece el tutorial paso a paso, la referencia del lenguaje, el explorador de los 62 módulos `std/` y el diagrama interactivo del pipeline de verificación y optimización LLVM 23.
+A **zero-dependency** static web application (pure HTML5 + CSS3 + vanilla JavaScript — no `node_modules` and no build step) offering the full step-by-step tutorial, language reference, interactive 63-module `std/` explorer, and live **Formal Verifier → LLVM 23** optimization pipeline visualizer, with built-in **English (default) and Spanish (`EN` / `ES`)** translation.
 
-## Inicio rápido
+## Quick Start
 
-### Opción 1 — Lanzador incluido (recomendado)
+### Option 1 — Included Launcher (Recommended)
 
 ```bash
-./website/serve.sh          # Sirve en http://localhost:8080
-./website/serve.sh 3000     # Puerto personalizado
+./website/serve.sh          # Serves at http://localhost:8080
+./website/serve.sh 3000     # Custom port
 ```
 
-El script usa `python3 -m http.server` y, si no está disponible, intenta automáticamente con `python`, `npx serve` o `ruby`.
+The script automatically uses `python3 -m http.server`, falling back to `python`, `npx serve`, or `ruby`.
 
-### Opción 2 — Servidor manual con Python
+### Option 2 — Manual Python Server
 
 ```bash
 python3 -m http.server -d website 8080
 ```
 
-### Opción 3 — Apertura directa sin servidor
+### Option 3 — Direct Local File (`file://`)
 
-Abre `website/index.html` directamente en tu navegador (`file://...`). Todos los scripts se cargan de forma clásica sin módulos ES ni peticiones CORS.
+Open `website/index.html` directly in your browser. All scripts load cleanly without ES modules or CORS fetches.
 
-## Características principales
+## Key Features
 
-- **Diseño inspirado en la gema Demantoid**: tema oscuro obsidiana con acentos esmeralda/prismáticos por defecto y selector instantáneo a tema claro porcelana (guardado en `localStorage`).
-- **Tutorial paso a paso con progreso persistente**: marca lecciones completadas, visualiza tu avance en la barra lateral y resuelve los **mini-retos interactivos** al final de cada capítulo con retroalimentación inmediata.
-- **Resaltador de sintaxis nativo para Demantoid (`highlighter.js`)**: tokenizador de una sola pasada para palabras clave de verificación (`verified`, `total`, `requires`, `ensures`, `invariant`, `forall`, `proof`, `old`, `no_alloc`, `trusted`, `extern_spec`), `@campos`, `:símbolos`, rangos `..`/`..=`/`...`, `==>`, `|>`, strings con `#{interpolación}` y raw strings `r#"..."#`, además de `bash`, `llvm`, `c`, `toml` y `json`.
-- **Buscador instantáneo (`Ctrl+K` / `Cmd+K` o `/`)**: búsqueda tolerante a acentos sobre capítulos, secciones, comandos `dm` y los 62 módulos `std/` con navegación completa por teclado (`↑`, `↓`, `Enter`, `Esc`).
-- **Explorador de la Librería Estándar (`#stdlib`)**: filtrado en vivo por los 11 dominios (`Root`, `std.core.*`, `std.col.*`, `std.text.*`, `std.io.*`, `std.os.*`, `std.sync.*`, `std.crypto.*`, `std.net.*`, `std.data.*`, `std.math.*`), chips `no_alloc` / `verified` y tarjetas desplegables con tipos, funciones y ejemplos copiables.
-- **Pipeline Interactivo Verificador → LLVM 23**: explica visualmente cómo `requires`, `ensures`, `total`, `MVS` y `no_alloc` se traducen a `@llvm.assume`, `range(...)`, `willreturn`, `noalias` y `nofree`.
+- **Bilingual English & Spanish (`EN` / `ES`)**: English is the default language, with an instant `EN | ES` toggle in the header (persisted in `localStorage`, and shareable via `?lang=en` or `?lang=es`). Switching languages preserves your exact chapter, section anchor, standard library filters, and saved tutorial progress.
+- **Demantoid Gem Design System**: Obsidian dark theme by default with emerald/prismatic accents and an instant porcelain light mode toggle (saved in `localStorage`).
+- **Interactive Tutorial with Local Progress**: Mark chapters complete, track progress in the header and sidebar, and solve interactive mini-challenges at the end of every chapter with instant feedback.
+- **Native Demantoid Syntax Highlighter (`highlighter.js`)**: Single-pass tokenizer for formal verification keywords (`verified`, `total`, `requires`, `ensures`, `invariant`, `forall`, `proof`, `old`, `no_alloc`, `trusted`, `extern_spec`), `@fields`, `:symbols`, ranges `..`/`..=`/`...`, `==>`, `|>`, `#{interpolation}`, and raw strings `r#"..."#`, plus `bash`, `llvm`, `c`, `toml`, and `json`.
+- **Instant Search (`Ctrl+K` / `Cmd+K` or `/`)**: Accent-tolerant search across all chapters, sections, `dm` CLI commands, and all 63 `std/` modules in the active language with full keyboard navigation (`↑`, `↓`, `Enter`, `Esc`).
+- **Standard Library Explorer (`#stdlib`)**: Live filtering across all 11 domains (`Root`, `std.core.*`, `std.col.*`, `std.text.*`, `std.io.*`, `std.os.*`, `std.sync.*`, `std.crypto.*`, `std.net.*`, `std.data.*`, `std.math.*`), `no_alloc` / `verified` toggle chips, and expandable API cards with copyable imports and examples.
+- **Interactive Verifier → LLVM 23 Pipeline**: Visually demonstrates how `requires`, `ensures`, `total`, `MVS`, and `no_alloc` lower to `@llvm.assume`, `range(...)`, `willreturn`, `noalias`, and `nofree`.
 
-## Estructura de archivos
+## File Structure
 
 ```text
 website/
-├── index.html          # Shell semántico, logo SVG Demantoid y modal de búsqueda
-├── styles.css          # Sistema de diseño oscuro/claro, tipografía y layout responsive
-├── highlighter.js      # Tokenizador y resaltador de sintaxis para .dm, LLVM IR, Bash y C
-├── app.js              # Router hash (#home, #guide/<slug>, #stdlib/<mod>, #cli), quizzes y progreso
-├── serve.sh            # Lanzador HTTP local cero dependencias
-├── README.md           # Esta guía
+├── index.html          # Semantic shell, Demantoid SVG mark, EN/ES switcher & search modal
+├── styles.css          # Dark/light design system, typography & responsive layout
+├── highlighter.js      # Syntax highlighter for .dm, LLVM IR, Bash, C, TOML & JSON
+├── app.js              # Bilingual i18n engine, hash router (#home, #guide, #stdlib, #cli), quizzes & progress
+├── serve.sh            # Zero-dependency local HTTP server launcher
+├── README.md           # This guide
 └── data/
-    ├── guide.js        # Contenido completo del tutorial (window.DEMANTOID_GUIDE)
-    └── stdlib.js       # Catálogo completo de los 62 módulos std/ (window.DEMANTOID_STDLIB)
+    ├── en/             # English tutorial (Parts I–IV), guide metadata & 63-module stdlib catalog
+    └── es/             # Spanish tutorial (Parts I–IV), guide metadata & 63-module stdlib catalog
 ```
 
-## Rutas de enlace profundo (hash)
+## Deep-Link Hash Routes
 
-- `#home` — Portada, estadísticas, pipeline interactivo y mapa de capítulos.
-- `#guide/<slug>` — Capítulo concreto del tutorial (y `#guide/<slug>/<seccion>`).
-- `#stdlib` y `#stdlib/<modulo>` — Explorador de la librería estándar (auto-despliega el módulo enlazado).
-- `#cli` — Referencia rápida de los subcomandos `dm` y el optimizador.
+- `#home` — Overview, key metrics, interactive pipeline, and chapter roadmap.
+- `#guide/<slug>` — Specific tutorial chapter (and `#guide/<slug>/<section>`).
+- `#stdlib` & `#stdlib/<module>` — Standard library explorer (auto-expands the linked module).
+- `#cli` — Quick reference for all 11 `dm` subcommands and the proof-guided optimizer.

@@ -3,7 +3,7 @@
 module StdPrelude
 
 # ============================================================
-# Core Behavioral Traits (Composición sin Herencia)
+# Core Behavioral Traits (Composition without Inheritance)
 # ============================================================
 
 pub trait Equatable

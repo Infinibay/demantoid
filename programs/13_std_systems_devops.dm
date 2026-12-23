@@ -1,4 +1,4 @@
-# Programa 13: Comprehensive Systems, CLI, Config, Encoding, Crypto, PRNG, UUID, Time, Log & Glob Suite
+# Program 13: Comprehensive Systems, CLI, Config, Encoding, Crypto, PRNG, UUID, Time, Log & Glob Suite
 # Tests 14 hierarchical stdlib modules with official NIST/RFC test vectors and real assertions.
 
 module StdSystemsDevopsTest

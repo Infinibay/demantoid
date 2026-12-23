@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="es" data-theme="dark">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Demantoid — Tutorial Oficial y Documentación</title>
-  <meta name="description" content="Tutorial interactivo, guía de referencia y catálogo completo de la librería estándar de Demantoid: memoria segura sin GC, verificación formal nativa y LLVM 23.">
+  <title>Demantoid — Official Tutorial & Documentation</title>
+  <meta name="description" content="Interactive tutorial, language reference, and complete 63-module standard library explorer for Demantoid: zero-GC MVS memory safety, native formal verification, and LLVM 23.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2334d399'/%3E%3Cstop offset='55%25' stop-color='%2310b981'/%3E%3Cstop offset='100%25' stop-color='%23047857'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpolygon points='32,4 56,22 47,58 17,58 8,22' fill='url(%23g)' stroke='%23a7f3d0' stroke-width='2.5'/%3E%3Cpolygon points='32,4 44,24 32,58 20,24' fill='%23ffffff' fill-opacity='0.18'/%3E%3Cpolygon points='8,22 20,24 32,4' fill='%23ffffff' fill-opacity='0.26'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -17,6 +17,12 @@
         if (saved === "light" || saved === "dark") {
           document.documentElement.setAttribute("data-theme", saved);
         }
+        var params = new URLSearchParams(window.location.search || "");
+        var qLang = params.get("lang");
+        var savedLang = qLang === "en" || qLang === "es" ? qLang : localStorage.getItem("demantoid_docs_lang");
+        if (savedLang === "en" || savedLang === "es") {
+          document.documentElement.setAttribute("lang", savedLang);
+        }
       } catch (e) {}
     })();
   </script>
@@ -26,7 +32,7 @@
 
   <header class="site-header">
     <div class="header-inner">
-      <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Abrir navegación" aria-expanded="false">
+      <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Open navigation" aria-expanded="false">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
           <line x1="4" y1="6" x2="20" y2="6"></line>
           <line x1="4" y1="12" x2="20" y2="12"></line>
@@ -34,7 +40,7 @@
         </svg>
       </button>
 
-      <a href="#home" class="brand-link" aria-label="Inicio de Demantoid">
+      <a href="#home" class="brand-link" id="brand-link" aria-label="Demantoid Home">
         <svg class="brand-logo" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
           <defs>
             <linearGradient id="dmGemGrad" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
@@ -53,30 +59,35 @@
         <span class="brand-version" id="header-version">v0.2</span>
       </a>
 
-      <nav class="top-nav" aria-label="Navegación principal">
-        <a href="#home" class="top-nav-link" data-nav="home">Inicio</a>
-        <a href="#guide" class="top-nav-link" data-nav="guide">Tutorial</a>
-        <a href="#stdlib" class="top-nav-link" data-nav="stdlib">Librería Std</a>
-        <a href="#cli" class="top-nav-link" data-nav="cli">CLI y Optimizador</a>
+      <nav class="top-nav" id="top-nav" aria-label="Main navigation">
+        <a href="#home" class="top-nav-link" data-nav="home" data-i18n="navHome">Home</a>
+        <a href="#guide" class="top-nav-link" data-nav="guide" data-i18n="navGuide">Tutorial</a>
+        <a href="#stdlib" class="top-nav-link" data-nav="stdlib" data-i18n="navStdlib">Std Library</a>
+        <a href="#cli" class="top-nav-link" data-nav="cli" data-i18n="navCli">CLI &amp; Optimizer</a>
       </nav>
 
       <div class="header-spacer"></div>
 
-      <button type="button" class="search-trigger" id="search-trigger" aria-label="Buscar en la documentación">
+      <button type="button" class="search-trigger" id="search-trigger" aria-label="Search documentation">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
           <circle cx="11" cy="11" r="7"></circle>
           <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
         </svg>
-        <span class="search-trigger-label">Buscar guías, std/, CLI...</span>
+        <span class="search-trigger-label" id="search-trigger-label">Search guides, std/, CLI...</span>
         <kbd>Ctrl K</kbd>
       </button>
 
-      <a href="#guide" class="progress-pill" id="header-progress-pill" title="Progreso del tutorial">
+      <a href="#guide" class="progress-pill" id="header-progress-pill" title="Tutorial progress">
         <span class="progress-dot"></span>
-        <span id="header-progress-text">0/0 lecciones</span>
+        <span id="header-progress-text">0/0 lessons</span>
       </a>
 
-      <button type="button" class="icon-btn" id="theme-toggle" aria-label="Cambiar tema claro u oscuro" title="Cambiar tema">
+      <div class="lang-switcher" id="lang-switcher" role="group" aria-label="Documentation language">
+        <button type="button" class="lang-btn active" data-lang="en" aria-pressed="true" title="English">EN</button>
+        <button type="button" class="lang-btn" data-lang="es" aria-pressed="false" title="Español">ES</button>
+      </div>
+
+      <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle light or dark theme" title="Toggle theme">
         <svg id="theme-icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="display:none">
           <circle cx="12" cy="12" r="4"></circle>
           <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
@@ -93,33 +104,33 @@
   <main class="app-shell" id="app-shell">
     <noscript>
       <div class="wide-layout">
-        <h1>Demantoid — Documentación</h1>
-        <p>Esta aplicación interactiva requiere JavaScript habilitado para cargar el tutorial y el explorador de la librería estándar.</p>
+        <h1>Demantoid — Documentation</h1>
+        <p>This interactive application requires JavaScript enabled to load the tutorial and standard library explorer.</p>
       </div>
     </noscript>
   </main>
 
   <footer class="site-footer">
-    <span><strong>Demantoid</strong> · Memoria segura en 5 capas · Verificación formal nativa · Compilación LLVM 23 · Cero dependencias web</span>
+    <span id="footer-text"><strong>Demantoid</strong> · 5-layer memory safety · Native formal verification · LLVM 23 compilation · Zero web dependencies</span>
   </footer>
 
   <!-- Instant Search Modal (Ctrl+K / Cmd+K / /) -->
-  <div class="modal-backdrop" id="search-modal" role="dialog" aria-modal="true" aria-label="Buscador instantáneo">
+  <div class="modal-backdrop" id="search-modal" role="dialog" aria-modal="true" aria-label="Instant search">
     <div class="search-dialog">
       <div class="search-input-wrap">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="color:var(--emerald-400);flex-shrink:0">
           <circle cx="11" cy="11" r="7"></circle>
           <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
         </svg>
-        <input type="text" id="search-modal-input" class="search-modal-input" placeholder="Buscar capítulos, secciones, comandos dm o módulos std.*..." autocomplete="off" spellcheck="false">
+        <input type="text" id="search-modal-input" class="search-modal-input" placeholder="Search chapters, sections, dm commands, or std.* modules..." autocomplete="off" spellcheck="false">
         <button type="button" class="btn btn-secondary btn-sm" id="search-close-btn">Esc</button>
       </div>
       <div class="search-results" id="search-results"></div>
       <div class="search-footer">
-        <div class="search-hints">
-          <span><kbd>↑</kbd> <kbd>↓</kbd> navegar</span>
-          <span><kbd>Enter</kbd> abrir</span>
-          <span><kbd>Esc</kbd> cerrar</span>
+        <div class="search-hints" id="search-hints">
+          <span><kbd>↑</kbd> <kbd>↓</kbd> navigate</span>
+          <span><kbd>Enter</kbd> open</span>
+          <span><kbd>Esc</kbd> close</span>
         </div>
         <span id="search-count-label"></span>
       </div>
@@ -128,14 +139,25 @@
 
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
-  <!-- Zero-build-step scripts: compatible with ./serve.sh and direct file:// -->
+  <!-- Zero-build-step scripts: bilingual EN (default) + ES, compatible with ./serve.sh and direct file:// -->
   <script src="highlighter.js"></script>
-  <script src="data/chapters-part1.js"></script>
-  <script src="data/chapters-part2.js"></script>
-  <script src="data/chapters-part3.js"></script>
-  <script src="data/chapters-part4.js"></script>
-  <script src="data/guide.js" onerror="window.__DM_GUIDE_MISSING = true"></script>
-  <script src="data/stdlib.js" onerror="window.__DM_STDLIB_MISSING = true"></script>
+
+  <!-- English documentation data (default) -->
+  <script src="data/en/chapters-part1.js"></script>
+  <script src="data/en/chapters-part2.js"></script>
+  <script src="data/en/chapters-part3.js"></script>
+  <script src="data/en/chapters-part4.js"></script>
+  <script src="data/en/guide.js"></script>
+  <script src="data/en/stdlib.js"></script>
+
+  <!-- Spanish documentation data -->
+  <script src="data/es/chapters-part1.js"></script>
+  <script src="data/es/chapters-part2.js"></script>
+  <script src="data/es/chapters-part3.js"></script>
+  <script src="data/es/chapters-part4.js"></script>
+  <script src="data/es/guide.js"></script>
+  <script src="data/es/stdlib.js"></script>
+
   <script src="app.js"></script>
 </body>
 </html>

@@ -1,5 +1,5 @@
-# Programa 02: Verificación Matemática Real (Verificador Nativo) + Ejecución Nativa (LLVM)
-# Probá:
+# Program 02: Real Mathematical Verification (Native Verifier) + Native Execution (LLVM)
+# Try:
 #   dm verify programs/02_verified_bank_and_math.dm
 #   dm run --verified programs/02_verified_bank_and_math.dm
 module VerifiedBankAndMath
@@ -12,8 +12,8 @@ struct Account
   balance: UInt64
 end
 
-# El verificador formal nativo prueba matemáticamente que la suma total de dinero SE CONSERVA
-# y gracias a MVS no existe aliasing mutable entre `from` y `to`!
+# The native formal verifier mathematically proves that the total sum of money IS CONSERVED
+# and thanks to MVS there is no mutable aliasing between `from` and `to`!
 verified total def transfer!(mut from: Account, mut to: Account, amount: PositiveU64)
   requires from.balance >= amount
   requires to.balance + amount <= UInt64::MAX
@@ -33,19 +33,19 @@ verified total def apply_discount(price: Int64, discount: Int64) -> res: Int64
 end
 
 def main -> Int64
-  puts "=== VERIFICACION FORMAL NATIVA + EJECUCION NATIVA ==="
+  puts "=== NATIVE FORMAL VERIFICATION + NATIVE EXECUTION ==="
 
   alice = Account.new(id: 1, balance: 1_000)
   bob   = Account.new(id: 2, balance: 250)
 
-  puts "Antes:   Alice=$#{alice.balance}, Bob=$#{bob.balance} (Total=$#{alice.balance + bob.balance})"
+  puts "Before: Alice=$#{alice.balance}, Bob=$#{bob.balance} (Total=$#{alice.balance + bob.balance})"
   transfer!(mut alice, mut bob, 350)
-  puts "Despues: Alice=$#{alice.balance}, Bob=$#{bob.balance} (Total=$#{alice.balance + bob.balance})"
+  puts "After:  Alice=$#{alice.balance}, Bob=$#{bob.balance} (Total=$#{alice.balance + bob.balance})"
 
   assert alice.balance == 650
   assert bob.balance == 600
 
-  # Funciones verificadas de std.math
+  # Verified functions from std.math
   puts "safe_div(100, 7)       = #{math.safe_div(100, 7)}"
   puts "clamp_i64(150, 0, 100) = #{math.clamp_i64(150, 0, 100)}"
   puts "abs_i64(-42)           = #{math.abs_i64(-42)}"

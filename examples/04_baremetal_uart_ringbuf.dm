@@ -1,21 +1,21 @@
-# Ejemplo 04 (MUY BAJO NIVEL #1): Driver UART Bare-Metal para ARM32 / x86
-# Demuestra:
-# - `no_alloc`: garantía en compilación de CERO alocaciones en heap (apto para kernel/embebido)
-# - `#[repr(C)]` y acceso MMIO tipado con semántica volatile (`MmioReg`)
-# - `FixedRingBuf[UInt8, 256]`: buffer circular en memoria estática, verificado formalmente,
-#   CERO bounds-checks en runtime, CERO `<'a>`, CERO GC
-# - Frontera `trusted` diminuta y auditable solo en el acceso al registro físico
+# Example 04 (LOW-LEVEL #1): Bare-Metal UART Driver for ARM32 / x86
+# Demonstrates:
+# - `no_alloc`: compile-time guarantee of ZERO heap allocations (kernel/embedded ready)
+# - `#[repr(C)]` and typed MMIO access with volatile semantics (`MmioReg`)
+# - `FixedRingBuf[UInt8, 256]`: static-memory circular buffer, formally verified,
+#   ZERO runtime bounds checks, ZERO `<'a>`, ZERO GC
+# - Tiny, auditable `trusted` boundary limited strictly to physical register access
 
 module BareMetalUart
-  no_alloc # El compilador RECHAZA cualquier uso de heap o `String` dinámico en este módulo
+  no_alloc # The compiler REJECTS any heap use or dynamic `String` in this module
 
-# --- 1. Ring Buffer de tamaño fijo (100% seguro, 0 unsafe, 0 heap, verificado @total) ---
+# --- 1. Fixed-size Ring Buffer (100% safe, 0 unsafe, 0 heap, verified @total) ---
 struct FixedRingBuf[T: Copy, const N: Size]
   data: FixedArray[T, N]
   head: Size
   len: Size
 
-  # Invariantes verificados al entrar y salir de cada método público
+  # Invariants verified on entry and exit of every public method
   invariant N > 0 && N <= 65_536
   invariant @head < N
   invariant @len <= N
@@ -36,8 +36,8 @@ impl[T: Copy, const N: Size] FixedRingBuf[T, N]
 
     return false if @len == N
 
-    # Aritmética lineal (sin `%` no lineal): el verificador nativo prueba `tail < N` en ~2 ms
-    # y LLVM elimina el bounds-check del acceso a `@data[tail]`.
+    # Linear arithmetic (no nonlinear `%`): the native verifier proves `tail < N` in ~2 ms
+    # and LLVM eliminates the bounds check on `@data[tail]`.
     dist = N - @head
     tail = if @len < dist then @head + @len else @len - dist end
 
@@ -59,12 +59,12 @@ impl[T: Copy, const N: Size] FixedRingBuf[T, N]
   end
 end
 
-# --- 2. Registros MMIO de un periférico UART (ej. ARM PL011) ---
+# --- 2. MMIO Registers of a UART peripheral (e.g. ARM PL011) ---
 #[repr(C)]
 struct Pl011Regs
   dr: MmioReg[UInt32]       # 0x00 Data Register
   _pad: FixedArray[UInt32, 5]
-  fr: MmioReadReg[UInt32]   # 0x18 Flag Register (solo lectura!)
+  fr: MmioReadReg[UInt32]   # 0x18 Flag Register (read-only!)
 end
 
 const UART_FR_TXFF: UInt32 = 1 << 5 # TX FIFO full
@@ -77,7 +77,7 @@ struct UartDriver
 end
 
 impl UartDriver
-  # Único bloque `trusted` del archivo: convertir una dirección física del hardware en `Mmio`
+  # Only `trusted` blocks in the file: converting a physical hardware address into `Mmio`
   trusted(reason: "PL011 UART MMIO base address fixed by SoC memory map")
   def regs_write_dr(byte: UInt8)
     ptr = Ptr[Pl011Regs].from_addr(@base_addr)
@@ -94,7 +94,7 @@ impl UartDriver
     (Ptr[Pl011Regs].from_addr(@base_addr).dr.read_volatile & 0xFF).to_u8
   end
 
-  # A partir de aquí TODO el driver es 100% seguro, limpio y sin `unsafe`:
+  # From here on, the ENTIRE driver is 100% safe, clean, and `unsafe`-free:
   def new(base_addr: USize) -> UartDriver
     UartDriver(
       base_addr: base_addr,
@@ -103,17 +103,17 @@ impl UartDriver
     )
   end
 
-  # Rutina llamada desde la interrupción de hardware (IRQ): O(1), 0 allocs, sin panics
+  # Routine invoked from the hardware interrupt (IRQ): O(1), 0 allocs, panic-free
   verified total def on_rx_irq!
-    # Acotado a 32 lecturas por IRQ para garantizar terminación (`total`) y latencia acotada
+    # Bounded to 32 reads per IRQ to guarantee termination (`total`) and bounded latency
     32.times do
       break if (regs_read_fr & UART_FR_RXFE) != 0
       byte = regs_read_dr
-      @rx_buf.push!(byte) # Si el ring buffer está lleno, descarta limpiamente sin panic
+      @rx_buf.push!(byte) # If the ring buffer is full, drops cleanly without panicking
     end
   end
 
-  # Envía un slice de bytes (`Str` o `Bytes`) sin alocar ni copiar nada
+  # Sends a byte slice (`Str` or `Bytes`) without allocating or copying anything
   def write_str!(msg: Str) -> Size
     sent: Size = 0
     msg.bytes.each do |b|

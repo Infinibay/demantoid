@@ -1,7 +1,7 @@
 // Demantoid Documentation — Part I: Fundamentos (Chapters 1, 2, 3)
 // Loaded before website/data/guide.js
 
-window.DEMANTOID_CHAPTERS_P1 = [
+window.DEMANTOID_CHAPTERS_P1_ES = [
   // ===========================================================================
   // CAPÍTULO 1: INTRODUCCIÓN, INSTALACIÓN, MÓDULOS Y CLI `dm`
   // ===========================================================================

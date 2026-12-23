@@ -1,10 +1,10 @@
-# Programa 07: Utilidad práctica CLI — Escritura, Lectura y Análisis de Logs con std.io.fs y std.text.string
+# Program 07: Practical CLI Utility — Writing, Reading, and Analyzing Logs with std.io.fs and std.text.string
 module LogAnalyzerCli
 import std.text.string
 import std.io.fs
 
 def main -> Int64
-  puts "=== ANALIZADOR DE LOGS (STD.IO.FS + STD.TEXT.STRING) ==="
+  puts "=== LOG ANALYZER (STD.IO.FS + STD.TEXT.STRING) ==="
 
   log_path = "/tmp/demantoid_sample.log"
   sample = "INFO:server_started\nWARN:high_latency\nERROR:db_timeout\nINFO:req_ok\nERROR:disk_full\n"
@@ -14,11 +14,11 @@ def main -> Int64
 
   content = fs.read_string(log_path).unwrap
   lines_n = string.count_char(content, '\n')
-  puts "  Archivo:      #{log_path}"
-  puts "  Bytes leidos: #{content.size}"
-  puts "  Lineas:       #{lines_n}"
+  puts "  File:       #{log_path}"
+  puts "  Bytes read: #{content.size}"
+  puts "  Lines:      #{lines_n}"
 
-  # Procesamiento zero-copy recorriendo offsets sobre `content` (Str)
+  # Zero-copy processing walking offsets over `content` (Str)
   errors = 0
   warns  = 0
   infos  = 0
@@ -34,7 +34,7 @@ def main -> Int64
 
     if level == "ERROR"
       errors += 1
-      puts "  [!] ERROR detectado -> #{detail}"
+      puts "  [!] ERROR detected -> #{detail}"
     elsif level == "WARN"
       warns += 1
     elsif level == "INFO"

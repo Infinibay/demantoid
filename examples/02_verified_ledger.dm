@@ -1,10 +1,10 @@
-# Ejemplo 02: Motor Financiero Verificado — Contratos Formales Nativos + MVS
-# Demuestra:
-# - Tipos de refinamiento (`type PositiveU64`, `type BasisPoints`)
-# - `verified total def` con `requires` / `ensures` / `old(...)` sin sintaxis `do` extra
-# - Sinergia MVS: `mut from, mut to` son disjuntos por compilación (sin `requires from != to`)
-# - `spec def` (código matemático borrado en runtime) + `proof { ... }` para lemas inductivos
-# - Frontera segura "Parse, Don't Validate" desde entrada externa sin abusar de `trusted`
+# Example 02: Verified Financial Engine — Native Formal Contracts + MVS
+# Demonstrates:
+# - Refinement types (`type PositiveU64`, `type BasisPoints`)
+# - `verified total def` with `requires` / `ensures` / `old(...)` without extra `do` syntax
+# - MVS synergy: `mut from, mut to` are disjoint at compile time (no `requires from != to`)
+# - `spec def` (mathematical code erased at runtime) + `proof { ... }` for inductive lemmas
+# - Safe "Parse, Don't Validate" boundary from external input without abusing `trusted`
 
 module VerifiedLedger
 
@@ -20,8 +20,8 @@ end
 
 enum TransferError = AccountFrozen | InsufficientFunds | BalanceOverflow
 
-# Bug clásico de x86-64/ARM corregido: `Int64::MIN / -1` causa trap de hardware (#DE / SIGFPE).
-# El verificador nativo exige descartar ese caso explícitamente para aceptar `total`.
+# Classic x86-64/ARM trap prevented: `Int64::MIN / -1` triggers a hardware trap (#DE / SIGFPE).
+# The native verifier requires explicitly ruling out that case to accept `total`.
 verified total def safe_div(a: Int64, b: NonZeroI64) -> res: Int64
   requires !(a == Int64::MIN && b == -1)
   ensures  res.to_int == a.to_int.trunc_div(b.to_int)
@@ -29,9 +29,9 @@ verified total def safe_div(a: Int64, b: NonZeroI64) -> res: Int64
   a / b
 end
 
-# Transferencia atómica entre dos cuentas.
-# Gracias a MVS, el compilador PROHÍBE llamar `transfer!(mut a, mut a, 10)`.
-# Por eso el verificador nativo demuestra la conservación del dinero en < 5 ms sin `requires from != to`!
+# Atomic transfer between two accounts.
+# Thanks to MVS, the compiler FORBIDS calling `transfer!(mut a, mut a, 10)`.
+# That lets the native verifier prove money conservation in < 5 ms without `requires from != to`!
 verified total def transfer!(
   mut from: Account,
   mut to: Account,
@@ -58,31 +58,31 @@ verified total def transfer!(
   Ok(Unit)
 end
 
-# Cálculo de comisión sin overflow intermedio (en `UInt128`) y probado <= amount.
-# Aquí `amount * bps / 10_000` usa aritmética no lineal, resuelta por el verificador formal nativo
-# de Demantoid (`demantoid-verify` en Rust puro, sin dependencias externas).
+# Fee calculation without intermediate overflow (in `UInt128`) and proven <= amount.
+# Here `amount * bps / 10_000` uses nonlinear arithmetic, solved by Demantoid's native
+# formal verifier (`demantoid-verify` in pure Rust, with zero external dependencies).
 verified total def compute_fee(amount: UInt64, bps: BasisPoints) -> fee: UInt64
   ensures fee <= amount
   ensures fee.to_int == (amount.to_int * bps.to_int) / 10_000
 
   wide = (amount.to_u128 * bps.to_u128) / 10_000_u128
-  wide.to_u64_exact # Seguro sin truncamiento: `bps <= 10_000` garantiza `wide <= amount <= UInt64::MAX`
+  wide.to_u64_exact # Safe without truncation: `bps <= 10_000` guarantees `wide <= amount <= UInt64::MAX`
 end
 
-# --- Conservación GLOBAL en un Ledger completo ---
+# --- GLOBAL conservation across a full Ledger ---
 
 struct Ledger
   accounts: Array[Account]
 end
 
 impl Ledger
-  # Modelo matemático borrado al compilar (0 costo en runtime)
+  # Mathematical model erased at compile time (0 runtime cost)
   spec def total_supply -> Int
     @accounts.view.map(|a| a.balance.to_int).sum
   end
 
-  # Aquí los índices `i` y `j` SÍ pueden coincidir, así que el contrato exige `i != j`.
-  # El bloque `proof { ... }` invoca un lema inductivo (verificado nativamente) sin ensuciar el código.
+  # Here indices `i` and `j` CAN coincide, so the contract requires `i != j`.
+  # The `proof { ... }` block invokes an inductive lemma (natively verified) without cluttering the code.
   verified total def transfer_by_index!(
     i: Size,
     j: Size,
@@ -103,7 +103,7 @@ impl Ledger
     @accounts[j].balance = new_to
 
     proof {
-      # Borrado en compilación; cierra la obligación inductiva sobre `Seq.sum`
+      # Erased at compile time; discharges the inductive obligation on `Seq.sum`
       Seq.lemma_sum_two_updates(@accounts.view, i, -amount.to_int, j, amount.to_int)
     }
 
@@ -111,13 +111,13 @@ impl Ledger
   end
 end
 
-# Frontera "Parse, Don't Validate": convierte entrada sucia (red/CLI) en tipos refinados
-# SIN usar `trusted` ni `assume`. El `if` en runtime construye la prueba estática.
+# "Parse, Don't Validate" boundary: converts untrusted input (network/CLI) into refined types
+# WITHOUT `trusted` or `assume`. The runtime `if` builds the static proof.
 verified def parse_positive_amount(raw_text: Str) -> Result[PositiveU64, Str]
-  val = try raw_text.trim.parse_u64.map_err(|_| "no es un entero válido")
+  val = try raw_text.trim.parse_u64.map_err(|_| "not a valid integer")
   if val > 0
-    Ok(PositiveU64.from(val)) # El verificador ve la guarda `val > 0` y promueve el tipo
+    Ok(PositiveU64.from(val)) # The verifier sees the `val > 0` guard and promotes the type
   else
-    Err("el monto debe ser mayor a cero")
+    Err("amount must be greater than zero")
   end
 end

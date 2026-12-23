@@ -2,7 +2,7 @@
 // Safe C FFI & TCB Audit, Real Projects Walkthrough (6 examples + 29 programs), and Testing/Tooling/LSP/CI
 // Auto-loaded before `data/guide.js` via <script src="data/chapters-part4.js"></script>
 
-window.DEMANTOID_CHAPTERS_P4 = [
+window.DEMANTOID_CHAPTERS_P4_ES = [
   // ===========================================================================
   // CAPÍTULO 8: C FFI SEGURO DE PRIMERA CLASE Y AUDITORÍA TCB (`dm audit`)
   // ===========================================================================

@@ -1,11 +1,11 @@
-# Ejemplo 01: Mini Servidor HTTP — Zero-Copy, String/Str/StringBuf, Regiones y Concurrencia
-# Demuestra:
-# - `view struct` (vista de 2ª clase sobre el buffer crudo, 0 <'a>, 0 copias)
-# - `String` (propio, sin pinning) vs `Str` (prestado con coerción automática)
-# - `StringBuf` con fusión de interpolación en bucle caliente
-# - `Hash[String, V].get(str_view)` sin alocar
-# - `region do |arena|` + `task_scope` estructurada + `spawn_detached`
-# - Propagación de errores con `try` y `or` (sin chocar con predicados `?`)
+# Example 01: Mini HTTP Server — Zero-Copy, String/Str/StringBuf, Regions & Concurrency
+# Demonstrates:
+# - `view struct` (2nd-class view over the raw buffer, 0 <'a>, 0 copies)
+# - `String` (owned, unpinned) vs `Str` (borrowed with automatic coercion)
+# - `StringBuf` with fused interpolation in a hot loop
+# - `Hash[String, V].get(str_view)` without allocating
+# - `region do |arena|` + structured `task_scope` + `spawn_detached`
+# - Error propagation with `try` and `or` (without clashing with `?` predicates)
 
 module HttpMini
 
@@ -25,9 +25,9 @@ struct HttpResponse
   body: String
 end
 
-# Vista de 2ª clase (estilo Swift ~Escapable / C# ref struct):
-# Puede contener `Str` y `Bytes` SIN anotaciones <'a>.
-# Regla única: vive en el stack/registros y JAMÁS puede guardarse en un `struct` normal ni en un `Array`.
+# 2nd-class view (Swift ~Escapable / C# ref struct style):
+# Can hold `Str` and `Bytes` WITHOUT <'a> annotations.
+# Single rule: lives on the stack/registers and can NEVER be stored in a normal `struct` or `Array`.
 view struct HttpRequest
   method: Str
   path: Str
@@ -37,7 +37,7 @@ end
 
 enum ParseError = EmptyRequest | MalformedLine | MissingHeader
 
-# Parsea un request crudo de hasta varios MB con 0 alocaciones en heap y 0 <'a>.
+# Parses a raw request up to several MB with 0 heap allocations and 0 <'a>.
 def parse_request(raw: Str) -> Result[HttpRequest, ParseError]
   head, body = raw.split_once("\r\n\r\n") or return Err(ParseError::MalformedLine)
   lines = head.lines
@@ -58,11 +58,11 @@ def parse_request(raw: Str) -> Result[HttpRequest, ParseError]
   Ok(HttpRequest.new(method: method, path: path, auth_token: token, body: body))
 end
 
-# Renderizado HTML en bucle caliente:
-# `buf << "<li>..."` fusiona la interpolación directo sobre el buffer (0 Strings temporales).
+# HTML rendering in a hot loop:
+# `buf << "<li>..."` fuses interpolation directly into the buffer (0 temporary Strings).
 def render_catalog(user_name: Str, products: Slice[Product]) -> String
   buf = StringBuf.with_capacity(products.size * 64 + 128)
-  buf << "<h1>Catálogo de #{Html.escaped(user_name.take_graphemes(32))}</h1><ul>"
+  buf << "<h1>Catalog for #{Html.escaped(user_name.take_graphemes(32))}</h1><ul>"
 
   products.each do |p|
     dollars = p.price_cents / 100
@@ -71,10 +71,10 @@ def render_catalog(user_name: Str, products: Slice[Product]) -> String
   end
 
   buf << "</ul>"
-  buf.freeze # O(1): transfiere el buffer directo a String sin copiar bytes
+  buf.freeze # O(1): transfers the buffer directly to String without copying bytes
 end
 
-# Helper reutilizable que aloca memoria temporal en CUALQUIER región que le pase el llamador
+# Reusable helper that allocates temporary memory in ANY region passed by the caller
 def decode_query_params[R](path: Str, using arena: Arena[R]) -> Ref[Array[(Str, Str)], R]
   pairs = arena.alloc(Array[(Str, Str)].new)
   if _, qs = path.split_once('?')
@@ -87,7 +87,7 @@ def decode_query_params[R](path: Str, using arena: Arena[R]) -> Ref[Array[(Str, 
   pairs
 end
 
-# Handler principal: une parseo zero-copy, lookup sin alocar, arena de request y paralelismo seguro
+# Main handler: combines zero-copy parsing, allocation-free lookup, request arena, and safe parallelism
 def handle_connection(
   raw_frame: Str,
   sessions: Hash[String, Session],
@@ -96,29 +96,29 @@ def handle_connection(
 ) -> Result[HttpResponse, ParseError]
   req = try parse_request(raw_frame)
 
-  # Búsqueda en `Hash[String, Session]` usando un `Str` prestado: 0 alocaciones, sin `.as_str()`
+  # Lookup in `Hash[String, Session]` using a borrowed `Str`: 0 allocations, no `.as_str()`
   session = if tok = req.auth_token
     sessions.get(tok)
   else
     nil
   end
 
-  user_label: Str = session&.user_id ?? "Invitado"
+  user_label: Str = session&.user_id ?? "Guest"
 
-  # Región léxica para datos temporales del request (se libera al cerrar `region`)
+  # Lexical region for temporary request data (freed when `region` exits)
   region do |arena|
     params = decode_query_params(req.path, using: arena)
 
-    # Concurrencia estructurada: los hilos prestan `req`, `params` y `catalog` SIN clonar nada.
-    # El compilador prueba que ambos hilos terminan antes de liberar `arena` y `raw_frame`.
+    # Structured concurrency: threads borrow `req`, `params`, and `catalog` WITHOUT cloning anything.
+    # The compiler proves both threads finish before `arena` and `raw_frame` are freed.
     html, metrics_tag = task_scope do |s|
       t_html = s.spawn { render_catalog(user_label, catalog) }
       t_meta = s.spawn { "path=#{req.path} params=#{params.size}" }
       (t_html.join, t_meta.join)
     end
 
-    # Si queremos guardar un dato que sobreviva a `raw_frame` (ej. telemetría en segundo plano),
-    # `.to_string` copia SOLO los pocos bytes necesarios y libera los posibles 50 MB de `raw_frame`.
+    # If we want to keep data that outlives `raw_frame` (e.g., background telemetry),
+    # `.to_string` copies ONLY the few needed bytes and releases the potentially 50 MB `raw_frame`.
     log_entry = Shared.new("#{req.method} #{metrics_tag} user=#{user_label}")
     spawn_detached(take log_entry) do |msg|
       audit_log.send!(msg)
@@ -126,7 +126,7 @@ def handle_connection(
 
     Ok(HttpResponse.new(
       status: 200,
-      content_type: "text/html; charset=utf-8", # Literal `.rodata`: 0 alocaciones!
+      content_type: "text/html; charset=utf-8", # `.rodata` literal: 0 allocations!
       body: take html
     ))
   end

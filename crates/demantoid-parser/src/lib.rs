@@ -1948,7 +1948,7 @@ impl Parser {
             return self.maybe_wrap_postfix_guard(stmt);
         }
 
-        // Ruby-style command call without parens at statement level: `puts "Hola"` / `print x`
+        // Ruby-style command call without parens at statement level: `puts "Hello"` / `print x`
         if let ExprKind::Ident(ref name) = expr.kind {
             if matches!(name.as_str(), "puts" | "print" | "eputs" | "assert")
                 && (matches!(
@@ -4537,7 +4537,7 @@ end
         let src = r#"
 module Interp
 def greet(name: Str, count: Int64) -> String
-  "Hola #{name.take_graphemes(10)} (#{count + 1})"
+  "Hello #{name.take_graphemes(10)} (#{count + 1})"
 end
 "#;
         let prog = parse_str(src).expect("should parse interpolated string");

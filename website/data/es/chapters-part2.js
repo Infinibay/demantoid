@@ -4,7 +4,7 @@
 //   - Cap. 5 (`memoria-mvs-no-alloc`): Seguridad de Memoria en 5 Capas (MVS + RAII + Concurrencia + no_alloc)
 // Auto-loaded via <script src="data/chapters-part2.js"></script>
 
-window.DEMANTOID_CHAPTERS_P2 = [
+window.DEMANTOID_CHAPTERS_P2_ES = [
   // ===========================================================================
   // CAPÍTULO 4: GENÉRICOS, TODOS LOS TRAITS, ENUMERABLE[T], COMPOSICIÓN Y EXTEND
   // ===========================================================================

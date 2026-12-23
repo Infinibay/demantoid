@@ -2,7 +2,7 @@
 // Chapters 6 (`verificacion-formal`) & 7 (`optimizacion-llvm`)
 // Loaded before `data/guide.js` via <script src="data/chapters-part3.js"></script>
 
-window.DEMANTOID_CHAPTERS_P3 = [
+window.DEMANTOID_CHAPTERS_P3_ES = [
   // ===========================================================================
   // CAPÍTULO 6: VERIFICACIÓN FORMAL NATIVA (`dm verify`)
   // ===========================================================================

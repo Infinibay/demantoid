@@ -1,37 +1,37 @@
-# Especificación Formal del Lenguaje **Demantoid** (v0.2 / Pre-v1.0)
+# Formal Specification of the **Demantoid** Language (v0.2 / Pre-v1.0)
 
-> **Estado:** Especificación vigente del compilador Demantoid (Frontend en Rust + Optimizador MIR/AST + Backend LLVM 23 + Verificador Formal Nativo en Rust puro + LSP).
-> **Targets soportados:** `x86_64` (AMD64), `arm64` (`aarch64`), `x86` (i686), `arm32` (ARMv7), `riscv64`, `wasm32`.
-> **Sistemas operativos (`--target-os` / `#[cfg(target_os = "...")]`):** `linux`, `macos`, `windows`, `freebsd`, `wasi`, `none`.
-
----
-
-## 1. Filosofía y Principios de Diseño
-
-1. **Legibilidad de Ruby + ergonomía de TypeScript:** bloques `def ... end` (y forma corta `= expr`), `@campo` para acceso al estado del `struct`, interpolación `"#{expr}"`, raw strings `r"..."`/`r#"..."#`, predicados `nombre?`, mutación explícita `nombre!`, bloques inlined zero-GC `do |x| ... end` / `{ it * 2 }` / `&:metodo`, parámetros por defecto, narrowing de `Option[T]`, `cfg with { ... }`, `{ a, b } = s`, `[...a, ...b]` y `|>`.
-2. **Memoria determinista sin GC y sin `<'a>`:** *Mutable Value Semantics* (MVS) en 5 capas + RAII determinista (`impl Drop` LIFO):
-   - Capa 1: `struct` dueño de sus campos (sin referencias prestadas almacenadas), préstamo inmutable por defecto, `mut` exclusivo, `take` para transferir propiedad, `uses(@campo)` para préstamos parciales.
-   - Capa 2: vistas de 2ª clase (`Str`, `Bytes`/`Slice[T]`, `view struct`, `view def`) que viven solo en stack/registros y jamás escapan a un `struct` normal.
-   - Capa 3: regiones léxicas tipadas (`region do |arena|`) como capacidades explícitas para memoria de fase.
-   - Capa 4: vidas dinámicas mediante `Pool[T]` + `Handle[T]` (8 bytes generacionales) y `Shared[T]` (ARC acíclico inmutable).
-   - Capa 5: concurrencia estructurada (`task_scope do |s| ... s.spawn { ... } ... end`, seguro incluso dentro de bucles `while`/`for`) y tareas desacopladas (`spawn_detached`).
-3. **Texto ergonómico de alto rendimiento:** separación entre `String` (propio, 24B/12B, `.rodata` + SSO 23B/11B + `\0` gratis para C FFI), `Str` (vista 16B/8B con coerción automática desde `String`/`StringBuf`), `StringBuf` (mutable con `.freeze` O(1) zero-copy), `Path` y `CStr`.
-4. **Composición sin herencia:** `trait` + `impl` (incluyendo métodos por defecto con `yield` como `Enumerable[T]` e impls sobre tipos primitivos), polimorfismo estático monomorfizado por defecto (`x: Drawable`), dinámico explícito (`any Drawable`), suma cerrada (`enum ... via variants`), delegación (`impl T for S via @campo`, `delegate :m to: @campo`) y extensiones léxicas (`extend`).
-5. **Hardware moderno x86_64 y ARM64 de primera clase:** enteros de 128 bits (`Int128`/`UInt128`) + aritmética de doble ancho (`widening_mul`, `carrying_add`, `borrowing_sub`, `div_rem_u64`), media precisión (`Float16`/`BFloat16`), SIMD nativo (`Vec[T, N]` y alias `u8x16`..`f64x4`), bloques `saturating do ... end`, despacho dinámico de CPU (`dispatch cpu`, `#[target_feature]`, `#[multiversion]`), alineación explícita (`#[repr(C, align(N))]`), atómicos de 128 bits (`Atomic.*_u128` / `AtomicU128` → `CMPXCHG16B`/`CASP`), iteración de bits (`for bit in mask.ones` → `TZCNT`+`BLSR`), bit-ops hardware (`rotl`/`rotr`/`bit_reverse`/`pext`/`pdep`/`clmul`), primitivas de CPU/caché (`Cpu.*`, `Mem.prefetch_*`/`stream_store_*`/`stream_copy!`) y aceleración cripto/CRC (`CryptoHw.*`).
-6. **Verificación formal nativa en Rust puro (0 dependencias externas):** contratos `requires` / `ensures` / `invariant` / `decreases` y `where` inline, modificadores `verified` / `total` / `pure`, funciones matemáticas `spec def`, bloques `proof { ... }`, frontera `trusted(reason: "...")` y `extern_spec`, sobre un **VIR funcional puro** (motor exacto LIA + cortes GMI + bitwise + enteros 8..128 bits + MVS + contraejemplos concretos + `specs.lock`).
+> **Status:** Active specification of the Demantoid compiler (Rust frontend + MIR/AST optimizer + LLVM 23 backend + native pure-Rust formal verifier + LSP).
+> **Supported targets:** `x86_64` (AMD64), `arm64` (`aarch64`), `x86` (i686), `arm32` (ARMv7), `riscv64`, `wasm32`.
+> **Operating systems (`--target-os` / `#[cfg(target_os = "...")]`):** `linux`, `macos`, `windows`, `freebsd`, `wasi`, `none`.
 
 ---
 
-## 2. Estructura Léxica
+## 1. Philosophy and Design Principles
 
-### 2.1 Comentarios y Terminadores
-- Comentarios de línea: `#` hasta el final de línea (`\n`).
-- Terminadores de sentencia: salto de línea (`\n`) o `;`.
-- Los saltos de línea se ignoran automáticamente dentro de `(...)`, `[...]` y tras operadores infijos o `,`, `->`, `=`, `|`, `:`.
+1. **Ruby readability + TypeScript ergonomics:** `def ... end` blocks (and short form `= expr`), `@field` for `struct` state access, `"#{expr}"` interpolation, raw strings `r"..."`/`r#"..."#`, `name?` predicates, explicit `name!` mutation, zero-GC inlined blocks `do |x| ... end` / `{ it * 2 }` / `&:method`, default parameters, `Option[T]` narrowing, `cfg with { ... }`, `{ a, b } = s`, `[...a, ...b]`, and `|>`.
+2. **Deterministic memory without GC or `<'a>`:** 5-layer *Mutable Value Semantics* (MVS) + deterministic RAII (`impl Drop` LIFO):
+   - Layer 1: `struct` owns its fields (no stored borrowed references), immutable borrow by default, exclusive `mut`, `take` to transfer ownership, `uses(@field)` for partial borrows.
+   - Layer 2: 2nd-class views (`Str`, `Bytes`/`Slice[T]`, `view struct`, `view def`) that live exclusively on the stack/in registers and never escape into a regular `struct`.
+   - Layer 3: typed lexical regions (`region do |arena|`) as explicit capabilities for phase-scoped memory.
+   - Layer 4: dynamic lifetimes via `Pool[T]` + `Handle[T]` (8-byte generational handles) and `Shared[T]` (immutable acyclic ARC).
+   - Layer 5: structured concurrency (`task_scope do |s| ... s.spawn { ... } ... end`, safe even inside `while`/`for` loops) and detached tasks (`spawn_detached`).
+3. **High-performance ergonomic text:** separation between `String` (owned, 24B/12B, `.rodata` + 23B/11B SSO + free `\0` terminator for C FFI), `Str` (16B/8B view with automatic coercion from `String`/`StringBuf`), `StringBuf` (mutable with O(1) zero-copy `.freeze`), `Path`, and `CStr`.
+4. **Composition without inheritance:** `trait` + `impl` (including default methods with `yield` such as `Enumerable[T]` and impls on primitive types), monomorphized static polymorphism by default (`x: Drawable`), explicit dynamic dispatch (`any Drawable`), closed sum types (`enum ... via variants`), delegation (`impl T for S via @field`, `delegate :m to: @field`), and lexical extensions (`extend`).
+5. **First-class modern x86_64 and ARM64 hardware:** 128-bit integers (`Int128`/`UInt128`) + double-width arithmetic (`widening_mul`, `carrying_add`, `borrowing_sub`, `div_rem_u64`), half-precision floats (`Float16`/`BFloat16`), native SIMD (`Vec[T, N]` and aliases `u8x16`..`f64x4`), `saturating do ... end` blocks, dynamic CPU dispatch (`dispatch cpu`, `#[target_feature]`, `#[multiversion]`), explicit alignment (`#[repr(C, align(N))]`), 128-bit atomics (`Atomic.*_u128` / `AtomicU128` → `CMPXCHG16B`/`CASP`), bit iteration (`for bit in mask.ones` → `TZCNT`+`BLSR`), hardware bit-ops (`rotl`/`rotr`/`bit_reverse`/`pext`/`pdep`/`clmul`), CPU/cache primitives (`Cpu.*`, `Mem.prefetch_*`/`stream_store_*`/`stream_copy!`), and crypto/CRC acceleration (`CryptoHw.*`).
+6. **Native formal verification in pure Rust (0 external dependencies):** `requires` / `ensures` / `invariant` / `decreases` contracts and inline `where` refinements, `verified` / `total` / `pure` modifiers, mathematical `spec def` functions, `proof { ... }` blocks, `trusted(reason: "...")` boundary, and `extern_spec`, built on a pure functional **VIR** (exact LIA solver + GMI cuts + bitwise reasoning + 8..128-bit integers + MVS + concrete counterexamples + `specs.lock`).
 
-### 2.2 Palabras Clave Reservadas y Contextuales
+---
+
+## 2. Lexical Structure
+
+### 2.1 Comments and Statement Terminators
+- Line comments: `#` through end of line (`\n`).
+- Statement terminators: newline (`\n`) or `;`.
+- Newlines are automatically ignored inside `(...)`, `[...]`, and after infix operators or `,`, `->`, `=`, `|`, `:`.
+
+### 2.2 Reserved and Contextual Keywords
 ```text
-# Reservadas
+# Reserved
 module   no_alloc  import   using    end      def      pub      struct   view
 enum     trait     impl     for      via      delegate to       extend
 const    type      where    mut      take     uses     any      self
@@ -42,30 +42,30 @@ verified total     pure     spec     trusted  extern_spec
 requires ensures   invariant decreases proof  old      forall
 true     false     nil
 
-# Contextuales (siguen siendo identificadores válidos fuera de su forma sintáctica)
-saturating (en `saturating do ... end`)
-dispatch   (en `dispatch cpu when ... else ... end`)
-cpu        (tras `dispatch`)
-task_scope (en `task_scope do |s| ... end`)
+# Contextual (remain valid identifiers outside their syntactic forms)
+saturating (in `saturating do ... end`)
+dispatch   (in `dispatch cpu when ... else ... end`)
+cpu        (after `dispatch`)
+task_scope (in `task_scope do |s| ... end`)
 ```
 
-### 2.3 Identificadores, Sufijos y Sigils
-- **Identificador normal:** `[a-z_][a-zA-Z0-9_]*` con sufijo opcional `?` (predicado booleano) o `!` (mutación in-place).
-  - *Regla de no-colisión:* `?` como sufijo forma parte del nombre del método (`empty?`, `has_feature?`). La propagación de errores sobre `Result` usa siempre el prefijo `try` (jamás `?` sufijo). `Option[T]` usa `T?` en posición de tipo y `?.` / `&.` / `??` / `??=` en expresiones.
-- **Identificador de Tipo / Constante:** `[A-Z][a-zA-Z0-9_]*` (más los alias SIMD en minúscula `u8x16`, `u8x32`, `i8x16`, `i32x4`, `i32x8`, `u32x4`, `u64x2`, `u64x4`, `f16x8`, `bf16x8`, `f32x4`, `f32x8`, `f64x2`, `f64x4`).
-- **Acceso a campo de instancia:** `@ident` (solo válido dentro de `impl` y `invariant` de `struct`).
-- **Símbolo léxico:** `:ident` (`delegate :info, :warn to: @logger`) y *symbol-to-proc* `&:ident` (`words.map(&:size)`).
+### 2.3 Identifiers, Suffixes, and Sigils
+- **Regular identifier:** `[a-z_][a-zA-Z0-9_]*` with optional `?` suffix (boolean predicate) or `!` suffix (in-place mutation).
+  - *Non-collision rule:* `?` as a suffix is part of the method name (`empty?`, `has_feature?`). Error propagation on `Result` always uses the `try` prefix (never a trailing `?`). `Option[T]` uses `T?` in type position and `?.` / `&.` / `??` / `??=` in expressions.
+- **Type / Constant identifier:** `[A-Z][a-zA-Z0-9_]*` (plus lowercase SIMD aliases `u8x16`, `u8x32`, `i8x16`, `i32x4`, `i32x8`, `u32x4`, `u64x2`, `u64x4`, `f16x8`, `bf16x8`, `f32x4`, `f32x8`, `f64x2`, `f64x4`).
+- **Instance field access:** `@ident` (valid only inside `impl` blocks and `struct` `invariant` clauses).
+- **Lexical symbol:** `:ident` (`delegate :info, :warn to: @logger`) and *symbol-to-proc* `&:ident` (`words.map(&:size)`).
 
-### 2.4 Literales
-- **Enteros:** decimales (`42`, `10_000`), hexadecimales (`0x0800`), binarios (`0b1010`), octales (`0o755`), con sufijo opcional `_i8`, `_i16`, `_i32`, `_i64`, `_i128`, `_u8`, `_u16`, `_u32`, `_u64`, `_u128`, `_isize`, `_usize`, `_size`.
-- **Flotantes:** `3.14`, `1.5e-6`, `1.0_f32`, `1.5_f16`, `2.0_bf16`, `3.14_f64`.
-- **Caracteres:** `'a'`, `'é'`, `'\n'`, `'\0'`, `'\x41'`.
-- **Strings e Interpolación:** `"texto #{expr} más texto"` (escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\#`, `\0`, `\xNN`).
-- **Raw Strings:** `r"sin\nescapes"`, `r#"contiene "comillas" y #{no_interp}"#`.
+### 2.4 Literals
+- **Integers:** decimal (`42`, `10_000`), hexadecimal (`0x0800`), binary (`0b1010`), octal (`0o755`), with optional suffix `_i8`, `_i16`, `_i32`, `_i64`, `_i128`, `_u8`, `_u16`, `_u32`, `_u64`, `_u128`, `_isize`, `_usize`, `_size`.
+- **Floating-point:** `3.14`, `1.5e-6`, `1.0_f32`, `1.5_f16`, `2.0_bf16`, `3.14_f64`.
+- **Characters:** `'a'`, `'é'`, `'\n'`, `'\0'`, `'\x41'`.
+- **Strings and Interpolation:** `"text #{expr} more text"` (escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\#`, `\0`, `\xNN`).
+- **Raw Strings:** `r"no\nescapes"`, `r#"contains "quotes" and #{no_interp}"#`.
 
 ---
 
-## 3. Gramática Formal (EBNF — Núcleo v0.2)
+## 3. Formal Grammar (EBNF — Core v0.2)
 
 ```ebnf
 Program        ::= ModuleHeader? Directive* TopItem* EOF
@@ -91,7 +91,7 @@ TopItem        ::= Attribute* (
                    )
 
 Attribute      ::= "#[" Ident ("(" AttrArgs? ")")? "]" Term?
-(* Ejemplos: #[repr(C)], #[repr(C, align(16))], #[align(64)],
+(* Examples: #[repr(C)], #[repr(C, align(16))], #[align(64)],
              #[cfg(all(target_os = "linux", not(test)))],
              #[target_feature("avx2,fma")],
              #[multiversion("x86_64:avx2,fma", "x86_64:sse4.2", "aarch64:neon")] *)
@@ -130,7 +130,7 @@ FnDecl         ::= FnModifier* "def" Ident GenericParams? ParamList?
                    ("->" ReturnSpec)? ("as" StringLit)?
                    ( "=" Expr Term
                    | Term ContractClause* BlockStmt* "end" Term
-                   | Term                  (* firma abstracta en trait / extern_spec *)
+                   | Term                  (* abstract signature in trait / extern_spec *)
                    )
 
 FnModifier     ::= "pub" | "verified" | "total" | "pure" | "spec" | "view"
@@ -156,7 +156,7 @@ TypeAtom       ::= ( PathIdent ("[" TypeArgList "]")?
                    | "(" (Type ("," Type)*)? ")"
                    ) "?"?
 TypeArgList    ::= TypeArg ("," TypeArg)*
-TypeArg        ::= Expr | Type  (* soporta `FixedArray[UInt8, N]`, `Vec[Float32, 8]`, `Array[mod.Type]` *)
+TypeArg        ::= Expr | Type  (* supports `FixedArray[UInt8, N]`, `Vec[Float32, 8]`, `Array[mod.Type]` *)
 
 SaturatingExpr ::= "saturating" "do" Term BlockStmt* "end"
 DispatchCpuExpr::= "dispatch" "cpu" Term
@@ -164,112 +164,112 @@ DispatchCpuExpr::= "dispatch" "cpu" Term
                    "else" Term BlockStmt* "end"
 ```
 
-### 3.1 Sentencias y Expresiones (Precedencia de Menor a Mayor)
+### 3.1 Statements and Expressions (Precedence from Lowest to Highest)
 
-| Nivel | Operadores / Formas | Asociatividad |
+| Level | Operators / Forms | Associativity |
 | :-: | :--- | :--- |
-| 1 | `=`, `+=`, `-=`, `*=`, `/=`, `??=` (asignación, destructuring `a, b = expr`, `(a, b) = expr`, `{ a, b } = s`, anotación `x: T = expr`) | Derecha |
-| 2 | `if` / `unless` postfijo en sentencias (`return 0 if n == 0`, `next unless ok`) | Postfijo |
-| 3 | `or` (fallback de control: `expr or return ...`, `expr or next`, `expr or break`, `expr or do ... end`, `expr or fallback`) | Izquierda |
-| 4 | `? :` (ternario `cond ? a : b`) | Derecha |
-| 5 | `==>` (implicación lógica en contratos/invariantes) | Derecha |
-| 6 | `\|>` (pipeline `x \|> f \|> g`) | Izquierda |
-| 7 | `??` (coalescencia perezosa sobre `Option`) | Derecha |
-| 8 | `\|\|` | Izquierda |
-| 9 | `&&` | Izquierda |
-| 10 | `==`, `!=`, `<`, `<=`, `>`, `>=` (encadenables: `0 <= x <= 8`), `in`, `not in`, `!in` | No asociativo |
-| 11 | `..`, `..=`, `...` (rangos: `..`/`..=` inclusivos `[a, b]`, `...` exclusivo `[a, b)`) | No asociativo |
-| 12 | `\|` (OR bit a bit) | Izquierda |
-| 13 | `^` (XOR bit a bit) | Izquierda |
-| 14 | `&` (AND bit a bit) | Izquierda |
-| 15 | `<<`, `>>` (shift / append `buf << str`) | Izquierda |
-| 16 | `+`, `-` | Izquierda |
-| 17 | `*`, `/`, `%` | Izquierda |
-| 18 | Prefijos: `!`, `-`, `try`, `take`, `mut` | Derecha |
-| 19 | Postfijos: `.m`, `?.m`, `&.m`, `(args)`, `[idx]`, `::Item`, `with { ... }`, bloques `do \|p\| ... end` / `{ \|p\| ... }` | Izquierda |
+| 1 | `=`, `+=`, `-=`, `*=`, `/=`, `??=` (assignment, destructuring `a, b = expr`, `(a, b) = expr`, `{ a, b } = s`, type annotation `x: T = expr`) | Right |
+| 2 | Postfix `if` / `unless` on statements (`return 0 if n == 0`, `next unless ok`) | Postfix |
+| 3 | `or` (control-flow fallback: `expr or return ...`, `expr or next`, `expr or break`, `expr or do ... end`, `expr or fallback`) | Left |
+| 4 | `? :` (ternary `cond ? a : b`) | Right |
+| 5 | `==>` (logical implication in contracts/invariants) | Right |
+| 6 | `\|>` (pipeline `x \|> f \|> g`) | Left |
+| 7 | `??` (lazy null-coalescing on `Option`) | Right |
+| 8 | `\|\|` | Left |
+| 9 | `&&` | Left |
+| 10 | `==`, `!=`, `<`, `<=`, `>`, `>=` (chainable: `0 <= x <= 8`), `in`, `not in`, `!in` | Non-associative |
+| 11 | `..`, `..=`, `...` (ranges: `..`/`..=` inclusive `[a, b]`, `...` exclusive `[a, b)`) | Non-associative |
+| 12 | `\|` (bitwise OR) | Left |
+| 13 | `^` (bitwise XOR) | Left |
+| 14 | `&` (bitwise AND) | Left |
+| 15 | `<<`, `>>` (bit shift / append `buf << str`) | Left |
+| 16 | `+`, `-` | Left |
+| 17 | `*`, `/`, `%` | Left |
+| 18 | Prefix: `!`, `-`, `try`, `take`, `mut` | Right |
+| 19 | Postfix: `.m`, `?.m`, `&.m`, `(args)`, `[idx]`, `::Item`, `with { ... }`, blocks `do \|p\| ... end` / `{ \|p\| ... }` | Left |
 
 ---
 
-## 4. Tipos Numéricos Extendidos, SIMD, Hardware x86_64 / ARM64 y Atributos
+## 4. Extended Numeric Types, SIMD, x86_64 / ARM64 Hardware, and Attributes
 
-### 4.1 Tipos de 128 bits y Media Precisión
-- **`Int128` (`_i128`) / `UInt128` (`_u128`)**: 16 bytes, alineación 16 bytes (`i128` nativo en LLVM). Soportan aritmética, bitwise, desplazamientos, `Int128::MIN`/`MAX`, `UInt128::MIN`/`MAX`, `.abs`, interpolación `"#{x}"`, `puts`, y verificación formal nativa en `dm verify`.
-- **Aritmética de doble ancho sobre `UInt64` / `UInt128`**:
-  - `(lo, hi) = a.widening_mul(b)` (`MULQ`/`MULX` en x86_64, `MUL`+`UMULH` en ARM64).
-  - `(sum, carry) = a.carrying_add(b, cin)` y `(diff, borrow) = a.borrowing_sub(b, bin)`.
-  - `(q, r) = x128.div_rem_u64(d)` (división exacta `128 ÷ 64`).
-- **`Float16` (`_f16`) y `BFloat16` (`_bf16`)**: 2 bytes (`half` y `bfloat` en LLVM 23), con aritmética nativa y conversiones `.to_f32` / `.to_f64`.
+### 4.1 128-Bit Integers and Half-Precision Floats
+- **`Int128` (`_i128`) / `UInt128` (`_u128`):** 16 bytes, 16-byte alignment (native `i128` in LLVM). Support arithmetic, bitwise ops, shifts, `Int128::MIN`/`MAX`, `UInt128::MIN`/`MAX`, `.abs`, `"#{x}"` interpolation, `puts`, and native formal verification in `dm verify`.
+- **Double-width arithmetic on `UInt64` / `UInt128`:**
+  - `(lo, hi) = a.widening_mul(b)` (`MULQ`/`MULX` on x86_64, `MUL`+`UMULH` on ARM64).
+  - `(sum, carry) = a.carrying_add(b, cin)` and `(diff, borrow) = a.borrowing_sub(b, bin)`.
+  - `(q, r) = x128.div_rem_u64(d)` (exact `128 ÷ 64` division).
+- **`Float16` (`_f16`) and `BFloat16` (`_bf16`):** 2 bytes (`half` and `bfloat` in LLVM 23), with native arithmetic and `.to_f32` / `.to_f64` conversions.
 
-### 4.2 Vectores SIMD Nativos (`Vec[T, N]`) y `saturating do`
-- **Tipos:** `Vec[T, N]` y los alias ergonómicos `u8x16`, `u8x32`, `i8x16`, `i32x4`, `i32x8`, `u32x4`, `u64x2`, `u64x4`, `f16x8`, `bf16x8`, `f32x4`, `f32x8`, `f64x2`, `f64x4`.
-- **Operaciones:** `+`, `-`, `*`, `/`, `&`, `|`, `^`, `==`, `!=`, `<`, `<=`, `>`, `>=` (con broadcast automático de escalares, p. ej. `vraw == 34_u8`), indexado `v[i]`, `.splat(x)`, `.from_array(arr)`, `.to_array`, `.load(ptr)`, `.load_aligned(ptr)`, `.store(ptr)`, `.store_aligned(ptr)`, `.stream_store(ptr)`, `.shuffle(idx)` (`PSHUFB`/`VPSHUFB`/`TBL`), `.bitmask` (`PMOVMSKB`/NEON), `.fma(b, c)`, `.sum`, `.dot(b)`, `.dot_i8x16(b)`, `.min(b)`, `.max(b)`, `.sat_add(b)`, `.sat_sub(b)`.
-- **Bloque `saturating do ... end`:** toda suma o resta (`+`, `-`) de enteros escalares o vectores SIMD dentro del bloque se compila a intrínsecos saturados sin wrap-around (`@llvm.uadd.sat.*`, `@llvm.sadd.sat.*`, `@llvm.usub.sat.*`, `@llvm.ssub.sat.*` → `PADDUSB`/`PSUBUSB`/`UQADD`/`UQSUB`).
-- **Iteración rápida de máscaras (`mask.ones`):** `for bit in mask.ones` itera los índices de los bits en `1` usando `TZCNT` (`ctz`) + `BLSR` (`mask & (mask - 1)`) sin asignaciones.
+### 4.2 Native SIMD Vectors (`Vec[T, N]`) and `saturating do`
+- **Types:** `Vec[T, N]` and ergonomic aliases `u8x16`, `u8x32`, `i8x16`, `i32x4`, `i32x8`, `u32x4`, `u64x2`, `u64x4`, `f16x8`, `bf16x8`, `f32x4`, `f32x8`, `f64x2`, `f64x4`.
+- **Operations:** `+`, `-`, `*`, `/`, `&`, `|`, `^`, `==`, `!=`, `<`, `<=`, `>`, `>=` (with automatic scalar broadcast, e.g., `vraw == 34_u8`), indexing `v[i]`, `.splat(x)`, `.from_array(arr)`, `.to_array`, `.load(ptr)`, `.load_aligned(ptr)`, `.store(ptr)`, `.store_aligned(ptr)`, `.stream_store(ptr)`, `.shuffle(idx)` (`PSHUFB`/`VPSHUFB`/`TBL`), `.bitmask` (`PMOVMSKB`/NEON), `.fma(b, c)`, `.sum`, `.dot(b)`, `.dot_i8x16(b)`, `.min(b)`, `.max(b)`, `.sat_add(b)`, `.sat_sub(b)`.
+- **`saturating do ... end` block:** every integer scalar or SIMD vector addition or subtraction (`+`, `-`) inside the block compiles to saturating intrinsics without wrap-around (`@llvm.uadd.sat.*`, `@llvm.sadd.sat.*`, `@llvm.usub.sat.*`, `@llvm.ssub.sat.*` → `PADDUSB`/`PSUBUSB`/`UQADD`/`UQSUB`).
+- **Fast bitmask iteration (`mask.ones`):** `for bit in mask.ones` iterates over set-bit indices using `TZCNT` (`ctz`) + `BLSR` (`mask & (mask - 1)`) with zero allocations.
 
-### 4.3 Despacho Dinámico de CPU, Multiversioning y Atributos de Layout / Compilación
+### 4.3 Dynamic CPU Dispatch, Multiversioning, and Layout / Compilation Attributes
 - **`dispatch cpu`:**
   ```ruby
   dispatch cpu
     when x86_64("avx2", "fma")
-      # Bajado a helper `noinline` con "target-features"="+avx2,+fma"
+      # Lowered to a `noinline` helper with "target-features"="+avx2,+fma"
     when aarch64("neon")
-      # Bajado a helper `noinline` con "target-features"="+neon"
+      # Lowered to a `noinline` helper with "target-features"="+neon"
     else
-      # Fallback portable
+      # Portable fallback
   end
   ```
-  Las features se detectan una sola vez en runtime con caché atómico (`CPUID` en x86_64; `getauxval(AT_HWCAP)`/`sysctl` en ARM64) mediante `dm_cpu_feature_mask`.
-- **`#[target_feature("avx2,fma")]`**: anota explícitamente las extensiones LLVM de una función.
-- **`#[multiversion("x86_64:avx2,fma", "x86_64:sse4.2", "aarch64:neon")]`**: clona automáticamente el cuerpo de la función por cada variante y genera un despachador en runtime.
-- **`#[repr(C)]`, `#[repr(C, align(N))]`, `#[align(N)]`**: controla el layout ABI C y fuerza alineación potencia de 2 (p. ej. `align(16)` para `CMPXCHG16B`/SIMD o `align(64)` para aislar líneas de caché). Consultable en tiempo de compilación vía `Mem.size_of[T]()` y `Mem.align_of[T]()`.
-- **`#[cfg(...)]`**: compilación condicional sobre módulos, imports, structs, campos, funciones y sentencias (`target_os`, `target_arch`, `target_family`, `test`, `all(...)`, `any(...)`, `not(...)`).
+  CPU features are detected once at runtime with an atomic cache (`CPUID` on x86_64; `getauxval(AT_HWCAP)`/`sysctl` on ARM64) via `dm_cpu_feature_mask`.
+- **`#[target_feature("avx2,fma")]`:** explicitly annotates the LLVM target extensions of a function.
+- **`#[multiversion("x86_64:avx2,fma", "x86_64:sse4.2", "aarch64:neon")]`:** automatically clones the function body per variant and generates a runtime dispatcher.
+- **`#[repr(C)]`, `#[repr(C, align(N))]`, `#[align(N)]`:** controls C ABI layout and enforces power-of-2 alignment (e.g., `align(16)` for `CMPXCHG16B`/SIMD or `align(64)` for cache-line isolation). Queryable at compile time via `Mem.size_of[T]()` and `Mem.align_of[T]()`.
+- **`#[cfg(...)]`:** conditional compilation on modules, imports, structs, fields, functions, and statements (`target_os`, `target_arch`, `target_family`, `test`, `all(...)`, `any(...)`, `not(...)`).
 
-### 4.4 Primitivas Hardware Integrales
-- **Bit-ops:** `x.popcount`, `x.clz`, `x.ctz`, `x.rotl(n)`, `x.rotr(n)` (`fshl`/`fshr`), `x.bit_reverse` (`bitreverse`/`RBIT`), `x.pext(mask)` / `x.pdep(mask)` (BMI2 en x86_64 con fallback portable), `a.clmul(b)` (`PCLMULQDQ`/`PMULL` con fallback portable).
-- **Atómicos 128-bit:** `Atomic.load_u128(ptr)`, `Atomic.store_u128(ptr, val)`, `Atomic.cas_u128(ptr, expected, desired)` (emiten `LOCK CMPXCHG16B` en x86_64 y `CASP` en ARM64; expuestos con seguridad de alineación en `std.sync.atomic.AtomicU128`).
-- **CPU y Caché:** `Cpu.has_feature?(name)`, `Cpu.feature_mask`, `Cpu.spin_hint` (`pause`/`yield`), `Cpu.cycles` (`rdtsc`/`CNTVCT_EL0`), `Mem.prefetch_read(ptr, locality)`, `Mem.prefetch_write(ptr, locality)` (`prefetcht0`/`prfm`), `Mem.stream_store_u64(ptr, val)`, `Mem.stream_store_u128(ptr, val)` (`movnti`), `Mem.stream_copy!(dst, src, len)`.
-- **Criptografía y Checksums Hardware (`CryptoHw.*`):** `crc32c_u8`, `crc32c_u64` (`SSE4.2` / `ARMv8-CRC`), `clmul64`, `aes_enc_round`, `aes_enc_last`, `aes_dec_round`, `aes_dec_last`, `aes_imc` (`AES-NI` / `ARMv8-AES`), `sha256_rnds2`, `sha256_msg1`, `sha256_msg2` (`SHA-NI` / `ARMv8-SHA2`).
-
----
-
-## 5. Reglas Semánticas del Núcleo (MVS, ABI y Verificación)
-
-### 5.1 Propiedad, Préstamos y Vistas (MVS sin `<'a>`)
-1. **Un `struct` normal es dueño exclusivo de sus campos:** ningún campo de un `struct` normal puede tener tipo vista (`Str`, `Bytes`, `Slice[T]`, `view struct`).
-2. **Parámetros:**
-   - `x: T` (sin modificador): préstamo inmutable durante la llamada (cero copias, cero moves).
-   - `mut x: T`: préstamo mutable exclusivo (dos argumentos `mut` jamás pueden solaparse → atributo LLVM `noalias`).
-   - `take x: T`: transfiere la propiedad al llamado (el llamador no puede volver a usar `x`).
-3. **Vistas de 2ª clase (`view struct`, `Str`, `Bytes`, `view def`):** acotadas léxicamente a la intersección de sus fuentes prestadas, sin anotaciones `<'a>`.
-4. **Bloques vs. Closures:** `do |x| ... end` y `{ |x| ... }` son **bloques inlined no-escapables** por defecto (0 heap, soportan `break`/`next`/`return`/`try` con RAII). Lambdas `|x: T| expr` y tipos `Fn(...) -> R` permiten callbacks tipados.
-5. **Scoping léxico independiente por rama:** las variables locales introducidas en ramas `if`/`elsif`/`else` o `match` no filtran su tipo ni truncan variables homónimas en ramas hermanas.
-
-### 5.2 Layout de Memoria ABI
-- **`String`:** 24 bytes (64-bit) / 12 bytes (32-bit). SSO 23B/11B + `.rodata` + heap + terminador `\0` gratis para C FFI.
-- **`Str` / `Bytes`:** 16 bytes (64-bit) / 8 bytes (32-bit), `Copy`, `(ptr, len)`. Coerción implícita desde `String`/`StringBuf`.
-- **`StringBuf`:** mismo ABI 24B/12B con SBO inline y `.freeze` O(1) zero-copy.
-- **`Option[T]` / `Result[T, E]`:** unboxed `{ i8, T }` y `{ i8, T, E }`.
-- **`no_alloc`:** prohíbe estáticamente cualquier invocación o tipo que requiera el allocator global del heap.
-
-### 5.3 Verificación Formal (3 Perfiles)
-- **Dev (`dm run` / `dm build`):** contratos compilados como aserciones en runtime (< 200 ms).
-- **Verify (`dm verify`):** Verificador formal nativo en Rust puro (`demantoid-verify`: LIA + GMI + bitwise + enteros 8..128 bits + `DivSafe` + `ExactCast` + `CallRequires` + `while`/`forall`/`decreases` + `spec def`/`proof` + contraejemplos concretos) y certificados opcionales `.vir.txt` (`--emit-cert`).
-- **Release Verified (`dm build --verified -O2|-O3`):** exige verificación completa, valida `specs.lock` y reporta TCB con `dm audit --json`; elimina chequeos redundantes en runtime e inyecta `@llvm.assume`, `range(...)`, `nsw`/`nuw` y `willreturn`.
+### 4.4 Built-In Hardware Primitives
+- **Bit-ops:** `x.popcount`, `x.clz`, `x.ctz`, `x.rotl(n)`, `x.rotr(n)` (`fshl`/`fshr`), `x.bit_reverse` (`bitreverse`/`RBIT`), `x.pext(mask)` / `x.pdep(mask)` (BMI2 on x86_64 with portable fallback), `a.clmul(b)` (`PCLMULQDQ`/`PMULL` with portable fallback).
+- **128-bit atomics:** `Atomic.load_u128(ptr)`, `Atomic.store_u128(ptr, val)`, `Atomic.cas_u128(ptr, expected, desired)` (emit `LOCK CMPXCHG16B` on x86_64 and `CASP` on ARM64; exposed with alignment safety in `std.sync.atomic.AtomicU128`).
+- **CPU and Cache:** `Cpu.has_feature?(name)`, `Cpu.feature_mask`, `Cpu.spin_hint` (`pause`/`yield`), `Cpu.cycles` (`rdtsc`/`CNTVCT_EL0`), `Mem.prefetch_read(ptr, locality)`, `Mem.prefetch_write(ptr, locality)` (`prefetcht0`/`prfm`), `Mem.stream_store_u64(ptr, val)`, `Mem.stream_store_u128(ptr, val)` (`movnti`), `Mem.stream_copy!(dst, src, len)`.
+- **Hardware Cryptography and Checksums (`CryptoHw.*`):** `crc32c_u8`, `crc32c_u64` (`SSE4.2` / `ARMv8-CRC`), `clmul64`, `aes_enc_round`, `aes_enc_last`, `aes_dec_round`, `aes_dec_last`, `aes_imc` (`AES-NI` / `ARMv8-AES`), `sha256_rnds2`, `sha256_msg1`, `sha256_msg2` (`SHA-NI` / `ARMv8-SHA2`).
 
 ---
 
-## 6. Arquitectura del Compilador (10 Crates en Rust + LLVM 23)
+## 5. Core Semantic Rules (MVS, ABI, and Verification)
+
+### 5.1 Ownership, Borrowing, and Views (MVS without `<'a>`)
+1. **A regular `struct` exclusively owns its fields:** no field of a regular `struct` may have a view type (`Str`, `Bytes`, `Slice[T]`, `view struct`).
+2. **Parameters:**
+   - `x: T` (no modifier): immutable borrow for the duration of the call (zero copies, zero moves).
+   - `mut x: T`: exclusive mutable borrow (two `mut` arguments may never alias → LLVM `noalias` attribute).
+   - `take x: T`: transfers ownership to the callee (the caller can no longer use `x`).
+3. **2nd-class views (`view struct`, `Str`, `Bytes`, `view def`):** lexically bounded to the intersection of their borrowed sources, without `<'a>` annotations.
+4. **Blocks vs. Closures:** `do |x| ... end` and `{ |x| ... }` are **non-escaping inlined blocks** by default (0 heap, supporting `break`/`next`/`return`/`try` with RAII). Lambdas `|x: T| expr` and `Fn(...) -> R` types enable typed callbacks.
+5. **Independent lexical scoping per branch:** local variables introduced in `if`/`elsif`/`else` or `match` branches do not leak their type or shadow/truncate identically named variables in sibling branches.
+
+### 5.2 ABI Memory Layout
+- **`String`:** 24 bytes (64-bit) / 12 bytes (32-bit). 23B/11B SSO + `.rodata` + heap + free `\0` terminator for C FFI.
+- **`Str` / `Bytes`:** 16 bytes (64-bit) / 8 bytes (32-bit), `Copy`, `(ptr, len)`. Implicit coercion from `String`/`StringBuf`.
+- **`StringBuf`:** same 24B/12B ABI with inline SBO and O(1) zero-copy `.freeze`.
+- **`Option[T]` / `Result[T, E]`:** unboxed `{ i8, T }` and `{ i8, T, E }`.
+- **`no_alloc`:** statically forbids any invocation or type that requires the global heap allocator.
+
+### 5.3 Formal Verification (3 Profiles)
+- **Dev (`dm run` / `dm build`):** contracts compiled as runtime assertions (< 200 ms).
+- **Verify (`dm verify`):** Native pure-Rust formal verifier (`demantoid-verify`: LIA + GMI + bitwise + 8..128-bit integers + `DivSafe` + `ExactCast` + `CallRequires` + `while`/`forall`/`decreases` + `spec def`/`proof` + concrete counterexamples) and optional `.vir.txt` certificates (`--emit-cert`).
+- **Release Verified (`dm build --verified -O2|-O3`):** requires full verification, validates `specs.lock`, and reports TCB via `dm audit --json`; eliminates redundant runtime checks and injects `@llvm.assume`, `range(...)`, `nsw`/`nuw`, and `willreturn`.
+
+---
+
+## 6. Compiler Architecture (10 Rust Crates + LLVM 23)
 
 ```text
 crates/
-├── demantoid-ast/          # Span, AST completo, atributos (#[cfg], #[repr], #[multiversion]), pretty-printer
-├── demantoid-lexer/        # Lexer con interpolación `#{...}`, raw strings, sufijos 128b/f16/bf16, `?`/`!`, `@campo`
-├── demantoid-parser/       # Parser descendiente recursivo + Pratt + `dispatch cpu` + `saturating do`
-├── demantoid-typeck/       # Type checker, genéricos, traits, MVS, views, Option narrowing, SIMD/CPU builtins, `no_alloc`
-├── demantoid-verify/       # Verificador formal nativo en Rust puro (VIR + LIA/GMI/Bitwise/128-bit/MVS) + `specs.lock` + audit
-├── demantoid-opt/          # Análisis de pureza, rangos, vectorización, auto-paralelización y reportes `--opt-report`
-├── demantoid-codegen-llvm/ # Emisor LLVM 23 IR (6 arquitecturas, LTO, SIMD, target-features, CMPXCHG16B/CASP, C FFI)
-├── demantoid-rt/           # Runtime Rust (`no_std`-friendly C ABI: String/Array/Pool/Region/Task/IO/Crypto/CPU/Atomics)
-├── demantoid-lsp/          # Language Server stdio JSON-RPC 2.0 (zero-dependency)
-└── demantoid-cli/          # Binario `dm` (11 subcomandos: init, parse, check, verify, build, run, bench, audit, test, fmt, lsp)
+├── demantoid-ast/          # Span, full AST, attributes (#[cfg], #[repr], #[multiversion]), pretty-printer
+├── demantoid-lexer/        # Lexer with `#{...}` interpolation, raw strings, 128b/f16/bf16 suffixes, `?`/`!`, `@field`
+├── demantoid-parser/       # Recursive-descent + Pratt parser + `dispatch cpu` + `saturating do`
+├── demantoid-typeck/       # Type checker, generics, traits, MVS, views, Option narrowing, SIMD/CPU builtins, `no_alloc`
+├── demantoid-verify/       # Native pure-Rust formal verifier (VIR + LIA/GMI/Bitwise/128-bit/MVS) + `specs.lock` + audit
+├── demantoid-opt/          # Purity analysis, range analysis, vectorization, auto-parallelization, and `--opt-report` reports
+├── demantoid-codegen-llvm/ # LLVM 23 IR emitter (6 architectures, LTO, SIMD, target-features, CMPXCHG16B/CASP, C FFI)
+├── demantoid-rt/           # Rust runtime (`no_std`-friendly C ABI: String/Array/Pool/Region/Task/IO/Crypto/CPU/Atomics)
+├── demantoid-lsp/          # Stdio JSON-RPC 2.0 Language Server (zero-dependency)
+└── demantoid-cli/          # `dm` binary (11 subcommands: init, parse, check, verify, build, run, bench, audit, test, fmt, lsp)
 ```

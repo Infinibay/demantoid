@@ -1,9 +1,9 @@
-# Programa 06 (MUY BAJO NIVEL): Módulo `no_alloc` con FixedRingBuf + `view struct` Zero-Copy
-# CERO alocaciones en heap, CERO `<'a>`, verificable nativamente y cross-compilable a ARM32/ARM64/x86!
+# Program 06 (LOW-LEVEL): `no_alloc` Module with FixedRingBuf + Zero-Copy `view struct`
+# ZERO heap allocations, ZERO `<'a>`, natively verifiable, and cross-compilable to ARM32/ARM64/x86!
 module LowLevelNoAlloc
   no_alloc
 
-# Buffer circular de 256 bytes 100% en el stack (cero heap)
+# 256-byte circular buffer allocated 100% on the stack (zero heap)
 struct RingBuf256
   data: FixedArray[UInt8, 256]
   head: Size
@@ -33,7 +33,7 @@ impl RingBuf256
   end
 end
 
-# Vista de 2ª clase zero-copy para un encabezado de paquete de protocolo binario
+# 2nd-class zero-copy view for a binary protocol packet header
 view struct MiniPacket
   magic: UInt16
   flags: UInt8
@@ -66,7 +66,7 @@ def parse_mini_packet(raw: Bytes) -> MiniPacket
 end
 
 def main -> Int64
-  puts "=== BAJO NIVEL [no_alloc]: RingBuf256 + MiniPacket view struct ==="
+  puts "=== LOW-LEVEL [no_alloc]: RingBuf256 + MiniPacket view struct ==="
 
   rb = RingBuf256.new(data: FixedArray.filled(0_u8), head: 0, len: 0)
   assert rb.empty?
@@ -81,9 +81,9 @@ def main -> Int64
   c = rb.pop_or_zero!
   assert a == 65_u8 && b == 66_u8 && c == 67_u8
   assert rb.empty?
-  puts "RingBuf256 OK (bytes leidos: A, B, C en 0 alocaciones heap)"
+  puts "RingBuf256 OK (bytes read: A, B, C with 0 heap allocations)"
 
-  # Parseo zero-copy sobre literal estático .rodata:
+  # Zero-copy parsing over a static .rodata literal:
   # Bytes: 'D'(0x44), 'M'(0x4D) -> magic 0x444D = 17485, flags=0x01, len=5, payload="HELLO"
   raw_pkt = "DM\x01\x05HELLO"
   pkt = parse_mini_packet(raw_pkt.bytes)

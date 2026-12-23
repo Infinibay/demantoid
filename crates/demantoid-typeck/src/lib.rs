@@ -6937,7 +6937,7 @@ end
         let src = r#"
 module BadEscape
 def leaked -> Str
-  local_s = "hola #{1 + 2}"
+  local_s = "hello #{1 + 2}"
   local_s.trim
 end
 "#;

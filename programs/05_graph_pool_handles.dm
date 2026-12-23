@@ -1,4 +1,4 @@
-# Programa 05: Grafos y Árboles Seguros con `Pool[T]` + `Handle[T]` (0 <'a>, 0 ciclos)
+# Program 05: Safe Graphs and Trees with `Pool[T]` + `Handle[T]` (0 <'a>, 0 cycles)
 module GraphPoolHandles
 
 struct TreeNode
@@ -9,35 +9,35 @@ struct TreeNode
 end
 
 def main -> Int64
-  puts "=== GRAFOS Y ARBOLES CON POOL + HANDLE GENERACIONAL ==="
+  puts "=== GRAPHS AND TREES WITH POOL + GENERATIONAL HANDLE ==="
 
   tree = Pool[TreeNode].new
 
-  # Insertar raíz y dos hijos referenciando al padre mediante Handle (8 bytes, Copy, 0 <'a>)
+  # Insert root and two children referencing their parent via Handle (8 bytes, Copy, 0 <'a>)
   dummy = Handle[TreeNode].new
   root_h = tree.insert!(TreeNode.new(name: "Root", value: 100, has_parent: false, parent: dummy))
   left_h = tree.insert!(TreeNode.new(name: "Left", value: 40, has_parent: true, parent: root_h))
   right_h = tree.insert!(TreeNode.new(name: "Right", value: 60, has_parent: true, parent: root_h))
 
-  puts "Nodos activos: #{tree.size}"
+  puts "Active nodes: #{tree.size}"
   puts "Root:  #{tree[root_h].name} = #{tree[root_h].value}"
-  puts "Left:  #{tree[left_h].name} = #{tree[left_h].value} (padre = #{tree[tree[left_h].parent].name})"
-  puts "Right: #{tree[right_h].name} = #{tree[right_h].value} (padre = #{tree[tree[right_h].parent].name})"
+  puts "Left:  #{tree[left_h].name} = #{tree[left_h].value} (parent = #{tree[tree[left_h].parent].name})"
+  puts "Right: #{tree[right_h].name} = #{tree[right_h].value} (parent = #{tree[tree[right_h].parent].name})"
 
-  # Mutación directa en O(1)
+  # Direct O(1) mutation
   tree[left_h].value += 15
   assert tree[left_h].value == 55
 
-  # Borrado individual O(1): incrementa generación e invalida el Handle viejo automáticamente!
+  # Single-element O(1) removal: bumps generation and automatically invalidates the old Handle!
   removed = tree.remove!(left_h)
   assert removed
   assert !tree.contains?(left_h)
   assert tree.contains?(root_h)
   assert tree.contains?(right_h)
 
-  # Reutilizar el slot físico con un nuevo nodo -> nueva generación, `left_h` sigue inválido!
+  # Reuse the physical slot with a new node -> new generation, `left_h` remains invalid!
   new_h = tree.insert!(TreeNode.new(name: "NewBranch", value: 99, has_parent: true, parent: root_h))
-  puts "Slot reutilizado: idx=#{new_h.idx} gen=#{new_h.gen} (left_h viejo gen=#{left_h.gen}, vivo?=#{tree.contains?(left_h)})"
+  puts "Reused slot: idx=#{new_h.idx} gen=#{new_h.gen} (old left_h gen=#{left_h.gen}, alive?=#{tree.contains?(left_h)})"
 
   assert !tree.contains?(left_h)
   assert tree.contains?(new_h)

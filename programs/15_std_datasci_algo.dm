@@ -1,4 +1,4 @@
-# Programa 15: Data Science, Math, Stats, Linear Algebra, Generic Algorithms & RFC 4180 CSV Suite
+# Program 15: Data Science, Math, Stats, Linear Algebra, Generic Algorithms & RFC 4180 CSV Suite
 # Tests ALL 6 data-science & algorithm modules end-to-end:
 #   std.math, std.col.array, std.data.csv, std.col.algo, std.math.stats, std.math.linalg
 

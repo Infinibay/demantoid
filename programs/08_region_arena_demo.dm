@@ -1,21 +1,21 @@
-# Programa 08: Regiones Léxicas (`region do |arena|`) — Alocación por Fase sin GC
+# Program 08: Lexical Regions (`region do |arena|`) — Phase-Based Allocation without GC
 module RegionArenaDemo
 import std.text.string
 import std.text.fmt
 import std.core.mem
 
 def main -> Int64
-  puts "=== REGIONES LEXICAS (ARENA DETERMINISTA SIN GC) ==="
+  puts "=== LEXICAL REGIONS (DETERMINISTIC ARENA WITHOUT GC) ==="
 
   total_processed = 0
 
-  # Simulamos 3 requests HTTP: cada iteración abre su propia arena léxica
-  # y libera el 100% de sus objetos temporales de golpe al cerrar `region`!
+  # Simulate 3 HTTP requests: each iteration opens its own lexical arena
+  # and frees 100% of its temporary objects at once when `region` exits!
   3.times do |req_id|
     region do |arena|
       temp_path = arena.alloc_string("/api/v1/orders/#{req_id + 100}")
       temp_hdr  = arena.alloc_string("Authorization: Bearer token_secret_#{req_id}")
-      temp_body = arena.alloc_string("payload_temporal_en_arena_sin_heap_individual")
+      temp_body = arena.alloc_string("temporary_payload_in_arena_without_individual_heap")
 
       used = arena.used
       aligned = mem.align16_up(used)
@@ -29,7 +29,7 @@ def main -> Int64
   end
 
   puts "----------------------------------------------------"
-  puts "  Requests procesados: #{total_processed}"
+  puts "  Processed requests: #{total_processed}"
   assert total_processed == 3
   0
 end

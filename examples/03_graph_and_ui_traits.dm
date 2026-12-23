@@ -1,16 +1,16 @@
-# Ejemplo 03: Composición sin Herencia (`trait` / `impl` / `via` / `any` / `enum`) + Grafos (`Pool`)
-# Demuestra:
-# - Separación total de datos (`struct`) y comportamiento (`trait` + `impl`)
-# - Colección heterogénea abierta (`Array[any Widget]`, sin `Box::new` ni object-safety global)
-# - Suma cerrada sin vtable (`enum UiNode` + `impl Widget for UiNode via variants`)
-# - Delegación de estado/métodos sin herencia (`impl Trait via @campo` y `delegate ... to:`)
-# - Árbol con puntero al padre (`Pool[Node]` + `Handle[Node]`, sin `Rc<RefCell<T>>` ni ciclos)
-# - Préstamos parciales de campos (`uses(@config)`) al iterar con `each_mut`
-# - Métodos de extensión léxicos y seguros (`extend` + `using`)
+# Example 03: Composition without Inheritance (`trait` / `impl` / `via` / `any` / `enum`) + Graphs (`Pool`)
+# Demonstrates:
+# - Full separation of data (`struct`) and behavior (`trait` + `impl`)
+# - Open heterogeneous collection (`Array[any Widget]`, without `Box::new` or global object-safety rules)
+# - Closed sum without vtable (`enum UiNode` + `impl Widget for UiNode via variants`)
+# - State/method delegation without inheritance (`impl Trait via @field` and `delegate ... to:`)
+# - Tree with parent pointer (`Pool[Node]` + `Handle[Node]`, without `Rc<RefCell<T>>` or reference cycles)
+# - Partial field borrows (`uses(@config)`) while iterating with `each_mut`
+# - Safe lexical extension methods (`extend` + `using`)
 
 module UiAndGraph
 
-# --- 1. Extensión léxica estilo Ruby Refinements (100% estática, 0 costo, 0 monkey-patching global) ---
+# --- 1. Lexical extension in Ruby Refinements style (100% static, 0 cost, 0 global monkey-patching) ---
 module TextExt
   extend Str
     def blank? -> Bool = self.trim.empty?
@@ -19,10 +19,10 @@ end
 
 using TextExt
 
-# --- 2. Composición de Traits: estático por defecto vs dinámico explícito (`any`) ---
+# --- 2. Trait Composition: static by default vs explicit dynamic (`any`) ---
 trait Drawable
   def draw(mut canvas: Canvas)
-  def clone_self -> Self # Método solo-estático: NO bloquea usar `any Drawable` para `draw`!
+  def clone_self -> Self # Static-only method: does NOT block using `any Drawable` for `draw`!
 end
 
 trait Clickable
@@ -30,7 +30,7 @@ trait Clickable
   def on_click!
 end
 
-# Alias de trait compuesto (evita repetir `Drawable + Clickable` en cada firma)
+# Composite trait alias (avoids repeating `Drawable + Clickable` in every signature)
 trait InteractiveWidget = Drawable + Clickable
 
 trait Timestamped
@@ -38,7 +38,7 @@ trait Timestamped
   def touch!
 end
 
-# Estado reutilizable (composición, no clase base)
+# Reusable state (composition, not a base class)
 struct AuditInfo
   created_at: Timestamp
   updated_at: Timestamp
@@ -60,7 +60,7 @@ struct Button
   logger: Logger
 end
 
-# Delega el trait completo en 1 línea (sin herencia, sin shadowing silencioso)
+# Delegates the entire trait in 1 line (no inheritance, no silent shadowing)
 impl Timestamped for Button via @audit
 
 impl Button
@@ -89,7 +89,7 @@ impl Clickable for Button
   def on_click!
     @clicks += 1
     touch!
-    info("Botón '#{@label}' presionado (#{@clicks})")
+    info("Button '#{@label}' clicked (#{@clicks})")
   end
 end
 
@@ -104,22 +104,22 @@ impl Drawable for Label
   def clone_self -> Label = Label.new(text: @text.clone, x: @x, y: @y)
 end
 
-# Polimorfismo estático por defecto: acepta cualquier tipo que se comporte como `Drawable`
-# sin escribir `impl Drawable` ni genéricos `[T: Drawable]`.
+# Static polymorphism by default: accepts any type that behaves as `Drawable`
+# without writing `impl Drawable` or `[T: Drawable]` generics.
 def render_single(item: Drawable, mut canvas: Canvas)
   item.draw(mut canvas)
 end
 
-# Colección heterogénea ABIERTA (ej. plugins): sin `Box::new`, usa SOO inline en el array.
+# OPEN heterogeneous collection (e.g. plugins): no `Box::new`, uses inline SOO in the array.
 def build_plugin_toolbar(btn: Button, lbl: Label) -> Array[any Drawable]
   [take btn, take lbl]
 end
 
-# Colección CERRADA (UI interna): 0 heap, 0 vtable, dispatch generado por el compilador.
+# CLOSED collection (internal UI): 0 heap, 0 vtable, compiler-generated dispatch.
 enum UiElement = Button | Label
 impl Drawable for UiElement via variants
 
-# --- 3. Árbol de escena con puntero al padre (sin `Rc<RefCell>`, sin `<'a>`, sin ciclos) ---
+# --- 3. Scene tree with parent pointer (no `Rc<RefCell>`, no `<'a>`, no cycles) ---
 struct SceneNode
   element: UiElement
   parent: Handle[SceneNode]?       # 8 bytes (idx: u32, gen: u32), Copy
@@ -133,7 +133,7 @@ end
 
 struct SceneTree
   config: ThemeConfig
-  nodes: Pool[SceneNode]           # Contiguo en memoria, borrado O(1) con generación
+  nodes: Pool[SceneNode]           # Contiguous in memory, O(1) removal with generation counter
   root: Handle[SceneNode]?
 end
 
@@ -151,19 +151,19 @@ impl SceneTree
     end
   end
 
-  # Préstamo parcial de campos (`uses(@config)`):
-  # Permite llamar a `apply_theme_to` mientras iteramos mutablemente `@nodes`!
-  # (En Rust esto exige desestructurar `self` o romper encapsulación.)
+  # Partial field borrow (`uses(@config)`):
+  # Allows calling `apply_theme_to` while mutably iterating `@nodes`!
+  # (In Rust this requires destructuring `self` or breaking encapsulation.)
   pub def apply_theme_to(uses(@config), mut node: SceneNode)
-    # Solo lee `@config`, así que es disjunto de `mut @nodes`
+    # Only reads `@config`, so it is disjoint from `mut @nodes`
     if @config.dark_mode
-      # ... ajustar contraste según `@config.scale`
+      # ... adjust contrast according to `@config.scale`
     end
   end
 
   pub def refresh_all!
     @nodes.each_mut do |node|
-      apply_theme_to(mut node) # ✅ Compila limpio sin pelea con el borrow checker!
+      apply_theme_to(mut node) # Compiles cleanly without fighting the borrow checker!
     end
   end
 end

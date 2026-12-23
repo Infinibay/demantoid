@@ -1,7 +1,9 @@
 // Demantoid Standard Library Catalog (63 Hierarchical Modules · 11 Domains)
 // Auto-loaded via <script src="data/stdlib.js"></script> (compatible with file:// and serve.sh)
 
-window.DEMANTOID_STDLIB = {
+window.DEMANTOID_I18N = window.DEMANTOID_I18N || {};
+window.DEMANTOID_I18N.es = window.DEMANTOID_I18N.es || {};
+window.DEMANTOID_I18N.es.stdlib = {
   domains: [
     {
       id: "root",

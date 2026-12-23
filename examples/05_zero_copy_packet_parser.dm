@@ -1,9 +1,9 @@
-# Ejemplo 05 (MUY BAJO NIVEL #2): Parser de Paquetes Ethernet + IPv4 + UDP Zero-Copy
-# Demuestra:
-# - Procesamiento de paquetes de red crudos directamente desde un buffer NIC/DMA (`Bytes`)
-# - `view struct` encadenados: 0 copias, 0 alocaciones en heap, 0 `<'a>`
-# - Verificación formal `verified total`: el compilador PRUEBA que ningún offset se sale
-#   del frame (CERO buffer over-reads estilo Heartbleed, CERO bounds-checks en runtime!)
+# Example 05 (LOW-LEVEL #2): Zero-Copy Ethernet + IPv4 + UDP Packet Parser
+# Demonstrates:
+# - Raw network packet processing directly from a NIC/DMA buffer (`Bytes`)
+# - Chained `view struct`s: 0 copies, 0 heap allocations, 0 `<'a>`
+# - Formal `verified total` proofs: the compiler PROVES no offset ever exceeds
+#   the frame (ZERO Heartbleed-style buffer over-reads, ZERO runtime bounds checks!)
 
 module NetPacketParser
   no_alloc
@@ -13,11 +13,11 @@ const ETHERTYPE_IPV4: UInt16 = 0x0800
 const IP_PROTO_UDP: UInt8    = 17
 const UDP_HEADER_LEN: Size   = 8
 
-# Todas estas vistas son `view struct`: existen solo en registros/stack durante el procesamiento
-# del paquete y comparten el buffer crudo de la NIC en 0 copias y 0 <'a>.
+# All of these views are `view struct`s: they live only in registers/stack while processing
+# the packet and share the raw NIC buffer with 0 copies and 0 <'a>.
 view struct EthFrame
-  dst_mac: Bytes   # siempre 6 bytes
-  src_mac: Bytes   # siempre 6 bytes
+  dst_mac: Bytes   # always 6 bytes
+  src_mac: Bytes   # always 6 bytes
   ethertype: UInt16
   payload: Bytes
 end
@@ -38,7 +38,7 @@ end
 
 enum NetError = TruncatedFrame | UnsupportedEthertype | InvalidIpv4Header | NotUdp | TruncatedUdp
 
-# Helper verificado de lectura big-endian sin bounds-check en runtime
+# Verified big-endian read helper with zero runtime bounds checks
 verified total def read_be_u16(buf: Bytes, offset: Size) -> UInt16
   requires offset + 2 <= buf.size
 
@@ -56,11 +56,11 @@ verified total def read_be_u32(buf: Bytes, offset: Size) -> UInt32
   buf[offset + 3].to_u32
 end
 
-# 1. Capa 2 — Ethernet
+# 1. Layer 2 — Ethernet
 verified total def parse_ethernet(frame: Bytes) -> Result[EthFrame, NetError]
   return Err(NetError::TruncatedFrame) if frame.size < ETH_HEADER_LEN
 
-  # El verificador nativo ya probó `frame.size >= 14`: todos los slices y lecturas compilan SIN chequeos en runtime
+  # The native verifier already proved `frame.size >= 14`: all slices and reads compile WITHOUT runtime checks
   Ok(EthFrame.new(
     dst_mac:   frame[0...6],
     src_mac:   frame[6...12],
@@ -69,7 +69,7 @@ verified total def parse_ethernet(frame: Bytes) -> Result[EthFrame, NetError]
   ))
 end
 
-# 2. Capa 3 — IPv4 (maneja `IHL` variable y `total_len` malicioso de la red!)
+# 2. Layer 3 — IPv4 (handles variable `IHL` and malicious `total_len` from the network!)
 verified total def parse_ipv4(pkt: Bytes) -> Result[Ipv4Packet, NetError]
   return Err(NetError::InvalidIpv4Header) if pkt.size < 20
 
@@ -78,7 +78,7 @@ verified total def parse_ipv4(pkt: Bytes) -> Result[Ipv4Packet, NetError]
   return Err(NetError::InvalidIpv4Header) if version != 4 || ihl < 20 || ihl > pkt.size
 
   total_len = read_be_u16(pkt, 2).to_size
-  # Evita bug clásico de paquetes forjados donde total_len < ihl o total_len > pkt.size
+  # Prevents classic forged-packet bug where total_len < ihl or total_len > pkt.size
   return Err(NetError::InvalidIpv4Header) if total_len < ihl || total_len > pkt.size
 
   Ok(Ipv4Packet.new(
@@ -86,11 +86,11 @@ verified total def parse_ipv4(pkt: Bytes) -> Result[Ipv4Packet, NetError]
     protocol:  pkt[9],
     src_ip:    read_be_u32(pkt, 12),
     dst_ip:    read_be_u32(pkt, 16),
-    payload:   pkt[ihl...total_len] # Probado: `ihl <= total_len <= pkt.size`!
+    payload:   pkt[ihl...total_len] # Proven: `ihl <= total_len <= pkt.size`!
   ))
 end
 
-# 3. Capa 4 — UDP
+# 3. Layer 4 — UDP
 verified total def parse_udp(seg: Bytes) -> Result[UdpDatagram, NetError]
   return Err(NetError::TruncatedUdp) if seg.size < UDP_HEADER_LEN
 
@@ -104,7 +104,7 @@ verified total def parse_udp(seg: Bytes) -> Result[UdpDatagram, NetError]
   ))
 end
 
-# Pipeline completo: de bytes crudos de la NIC directo a datagrama UDP en ~15 instrucciones
+# Full pipeline: from raw NIC bytes straight to a UDP datagram in ~15 instructions
 verified total def inspect_dns_query(nic_frame: Bytes) -> Result[UdpDatagram, NetError]
   eth = try parse_ethernet(nic_frame)
   return Err(NetError::UnsupportedEthertype) unless eth.ethertype == ETHERTYPE_IPV4

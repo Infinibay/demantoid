@@ -2,7 +2,9 @@
 // Combines Parts I–IV (chapters-part1.js .. chapters-part4.js) into window.DEMANTOID_GUIDE.
 // Compatible with ./serve.sh and direct file:// loading without any build step.
 
-window.DEMANTOID_GUIDE = {
+window.DEMANTOID_I18N = window.DEMANTOID_I18N || {};
+window.DEMANTOID_I18N.es = window.DEMANTOID_I18N.es || {};
+window.DEMANTOID_I18N.es.guide = {
   meta: {
     version: "0.2.0",
     title: "Demantoid",
@@ -108,9 +110,9 @@ window.DEMANTOID_GUIDE = {
   ],
 
   chapters: [].concat(
-    window.DEMANTOID_CHAPTERS_P1 || [],
-    window.DEMANTOID_CHAPTERS_P2 || [],
-    window.DEMANTOID_CHAPTERS_P3 || [],
-    window.DEMANTOID_CHAPTERS_P4 || []
+    window.DEMANTOID_CHAPTERS_P1_ES || [],
+    window.DEMANTOID_CHAPTERS_P2_ES || [],
+    window.DEMANTOID_CHAPTERS_P3_ES || [],
+    window.DEMANTOID_CHAPTERS_P4_ES || []
   )
 };
