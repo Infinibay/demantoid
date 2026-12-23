@@ -174,12 +174,22 @@ pub struct OptStats {
     pub pure_fns_detected: usize,
     pub readonly_fns_detected: usize,
     pub willreturn_fns_detected: usize,
+    pub nofree_fns_detected: usize,
+    pub nosync_fns_detected: usize,
     pub inline_hints_applied: usize,
     pub noalias_params_verified: usize,
+    pub deref_nonnull_params: usize,
     pub tail_calls_detected: usize,
     pub vector_loops_annotated: usize,
+    pub verified_while_loops: usize,
     pub parallel_loops_detected: usize,
     pub assumes_emitted: usize,
+    pub range_attrs_emitted: usize,
+    pub nsw_nuw_ops: usize,
+    pub verified_elided_checks: usize,
+    pub struct_invariants_assumed: usize,
+    pub callee_ensures_assumed: usize,
+    pub refinements_assumed: usize,
     pub intrinsics_lowered: usize,
     pub ir_lines_before: usize,
     pub ir_lines_after: usize,
@@ -258,10 +268,22 @@ impl OptStats {
             "  {:<28} {}\n",
             "WillReturn fns:", self.willreturn_fns_detected
         ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "NoFree fns (no_alloc/pure):", self.nofree_fns_detected
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "NoSync fns:", self.nosync_fns_detected
+        ));
         out.push_str(&format!("  {:<28} {}\n", "Inline hints applied:", self.inline_hints_applied));
         out.push_str(&format!(
             "  {:<28} {}\n",
             "NoAlias params verified:", self.noalias_params_verified
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "NonNull/Deref params:", self.deref_nonnull_params
         ));
         out.push_str(&format!("  {:<28} {}\n", "Tail-recursive fns:", self.tail_calls_detected));
         out.push_str(&format!(
@@ -270,10 +292,39 @@ impl OptStats {
         ));
         out.push_str(&format!(
             "  {:<28} {}\n",
+            "Verified bounded while loops:", self.verified_while_loops
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
             "Parallel reduction loops:", self.parallel_loops_detected
         ));
-        out.push_str("--- Backend & IR ---\n");
+        out.push_str("--- Verification-Driven Optimizations ---\n");
         out.push_str(&format!("  {:<28} {}\n", "Assumes emitted:", self.assumes_emitted));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "  Refinements assumed:", self.refinements_assumed
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "  Struct invariants assumed:", self.struct_invariants_assumed
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "  Callee ensures assumed:", self.callee_ensures_assumed
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "Range attrs emitted:", self.range_attrs_emitted
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "Proven nsw/nuw ops:", self.nsw_nuw_ops
+        ));
+        out.push_str(&format!(
+            "  {:<28} {}\n",
+            "Verified elided checks:", self.verified_elided_checks
+        ));
+        out.push_str("--- Backend & IR ---\n");
         out.push_str(&format!("  {:<28} {}\n", "Intrinsics lowered:", self.intrinsics_lowered));
         out.push_str(&format!("  {:<28} {}\n", "LLVM IR lines:", ir_delta));
         out.push_str(&format!(

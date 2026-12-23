@@ -4,7 +4,10 @@ use std::time::Instant;
 use demantoid_ast::*;
 use demantoid_typeck::{CheckedProgram, Ty};
 
-use crate::analysis::{analyze_program, type_expr_name, ProgramAnalysis};
+use crate::analysis::{
+    analyze_program, collect_const_i128s, collect_type_refinements, eval_const_i128,
+    extract_fn_param_bounds, type_expr_name, IntRangeBound, ProgramAnalysis,
+};
 use crate::config::{OptConfig, OptLevel, OptStats};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,6 +487,20 @@ pub fn optimize_program(
     let mut main_const_env = pub_const_env;
     collect_const_decls(&opt.program.items, &mut main_const_env, false);
 
+    // 1b. Collect named refinement aliases and i128 const values for verified bound simplification.
+    let mut type_refinements: HashMap<String, (TypeExpr, Expr)> = HashMap::new();
+    let mut const_i128s: HashMap<String, i128> = HashMap::new();
+    for prog in opt
+        .imported_programs
+        .iter()
+        .chain(std::iter::once(&opt.program))
+    {
+        collect_type_refinements(&prog.items, &mut type_refinements);
+        collect_const_i128s(&prog.items, &mut const_i128s);
+    }
+    let enable_verified_bound_simp =
+        !cfg.runtime_contracts && cfg.level.llvm_numeric() >= 2;
+
     // 2. Run AST optimization rounds (1 round at O1, up to 3 fixpoint rounds at O2+).
     let max_rounds = if cfg.level == OptLevel::O1 { 1 } else { 3 };
     let enable_const_prop = cfg.level != OptLevel::O1;
@@ -500,7 +517,10 @@ pub fn optimize_program(
                 &mut prog.items,
                 p_const_env,
                 &opt.type_aliases,
+                &type_refinements,
+                &const_i128s,
                 enable_const_prop,
+                enable_verified_bound_simp,
                 &mut stats,
             );
         }
@@ -508,7 +528,10 @@ pub fn optimize_program(
             &mut opt.program.items,
             &main_const_env,
             &opt.type_aliases,
+            &type_refinements,
+            &const_i128s,
             enable_const_prop,
+            enable_verified_bound_simp,
             &mut stats,
         );
 
@@ -536,6 +559,7 @@ fn stats_change_sum(s: &OptStats) -> usize {
         + s.algebraic_simplifications
         + s.dead_branches_removed
         + s.dead_stmts_removed
+        + s.verified_elided_checks
 }
 
 fn collect_const_decls(
@@ -601,11 +625,15 @@ fn eval_const_decl_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn optimize_items(
     items: &mut [Item],
     const_env: &HashMap<String, ConstValue>,
     type_aliases: &HashMap<String, Ty>,
+    type_refinements: &HashMap<String, (TypeExpr, Expr)>,
+    const_i128s: &HashMap<String, i128>,
     enable_const_prop: bool,
+    enable_verified_bound_simp: bool,
     stats: &mut OptStats,
 ) {
     for item in items {
@@ -615,21 +643,51 @@ fn optimize_items(
                     &mut m.items,
                     const_env,
                     type_aliases,
+                    type_refinements,
+                    const_i128s,
                     enable_const_prop,
+                    enable_verified_bound_simp,
                     stats,
                 );
             }
             ItemKind::Fn(f) => {
-                optimize_fn(f, const_env, type_aliases, enable_const_prop, stats);
+                optimize_fn(
+                    f,
+                    const_env,
+                    type_aliases,
+                    type_refinements,
+                    const_i128s,
+                    enable_const_prop,
+                    enable_verified_bound_simp,
+                    stats,
+                );
             }
             ItemKind::Impl(im) => {
                 for m in &mut im.methods {
-                    optimize_fn(m, const_env, type_aliases, enable_const_prop, stats);
+                    optimize_fn(
+                        m,
+                        const_env,
+                        type_aliases,
+                        type_refinements,
+                        const_i128s,
+                        enable_const_prop,
+                        enable_verified_bound_simp,
+                        stats,
+                    );
                 }
             }
             ItemKind::Extend(ex) => {
                 for m in &mut ex.methods {
-                    optimize_fn(m, const_env, type_aliases, enable_const_prop, stats);
+                    optimize_fn(
+                        m,
+                        const_env,
+                        type_aliases,
+                        type_refinements,
+                        const_i128s,
+                        enable_const_prop,
+                        enable_verified_bound_simp,
+                        stats,
+                    );
                 }
             }
             _ => {}
@@ -665,11 +723,15 @@ fn resolve_param_ty(ty: &TypeExpr, aliases: &HashMap<String, Ty>) -> Ty {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn optimize_fn(
     f: &mut FnDecl,
     const_env: &HashMap<String, ConstValue>,
     type_aliases: &HashMap<String, Ty>,
+    type_refinements: &HashMap<String, (TypeExpr, Expr)>,
+    const_i128s: &HashMap<String, i128>,
     enable_const_prop: bool,
+    enable_verified_bound_simp: bool,
     stats: &mut OptStats,
 ) {
     let mut local_types: HashMap<String, Ty> = HashMap::new();
@@ -716,6 +778,16 @@ fn optimize_fn(
         }
     }
 
+    // Pass A2: Verified refinement/contract-aware comparison simplification
+    // (100% sound: ONLY on `verified` non-trusted functions with `!runtime_contracts` and
+    // ONLY on unmodified parameters whose constant range proves the comparison!).
+    if enable_verified_bound_simp
+        && f.modifiers.is_verified
+        && f.modifiers.trusted_reason.is_none()
+    {
+        simplify_verified_bounds_fn(f, type_refinements, type_aliases, const_i128s, stats);
+    }
+
     // Pass B, C, D: Constant folding, algebraic simplification, dead branch & unreachable stmt elim.
     match &mut f.body {
         Some(FnBody::Expr(e)) => {
@@ -732,6 +804,307 @@ fn optimize_fn(
             );
         }
         None => {}
+    }
+}
+
+fn simplify_verified_bounds_fn(
+    f: &mut FnDecl,
+    type_refinements: &HashMap<String, (TypeExpr, Expr)>,
+    type_aliases: &HashMap<String, Ty>,
+    const_i128s: &HashMap<String, i128>,
+    stats: &mut OptStats,
+) {
+    let mut bounds = extract_fn_param_bounds(f, type_refinements, type_aliases, const_i128s);
+    if bounds.is_empty() {
+        return;
+    }
+
+    // Remove any `mut` parameter or any parameter mutated/reassigned anywhere in the body.
+    for p in &f.params {
+        if let Param::Regular {
+            mode: ParamMode::Mut,
+            name,
+            ..
+        } = p
+        {
+            bounds.remove(name);
+        }
+    }
+    let mut scan = AssignScan {
+        assign_count: HashMap::new(),
+        disqualified: HashSet::new(),
+    };
+    match &f.body {
+        Some(FnBody::Block(stmts)) => scan.scan_stmts(stmts, false),
+        Some(FnBody::Expr(e)) => scan.scan_expr(e),
+        None => return,
+    }
+    for k in scan.assign_count.keys().chain(scan.disqualified.iter()) {
+        bounds.remove(k);
+    }
+    if bounds.is_empty() {
+        return;
+    }
+
+    match &mut f.body {
+        Some(FnBody::Expr(e)) => simplify_bounds_expr(e, &bounds, const_i128s, stats),
+        Some(FnBody::Block(stmts)) => simplify_bounds_stmts(stmts, &bounds, const_i128s, stats),
+        None => {}
+    }
+}
+
+fn flip_bound_cmp(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        other => other,
+    }
+}
+
+fn simplify_bounds_stmts(
+    stmts: &mut [Stmt],
+    bounds: &HashMap<String, IntRangeBound>,
+    const_i128s: &HashMap<String, i128>,
+    stats: &mut OptStats,
+) {
+    for s in stmts {
+        match &mut s.kind {
+            StmtKind::Expr(e) | StmtKind::TypedLet { value: e, .. } => {
+                simplify_bounds_expr(e, bounds, const_i128s, stats);
+            }
+            StmtKind::Assign { target, value, .. } => {
+                simplify_bounds_expr(value, bounds, const_i128s, stats);
+                match target {
+                    AssignTarget::Expr(lhs) => {
+                        if let ExprKind::Index { index, .. } = &mut lhs.kind {
+                            simplify_bounds_expr(index, bounds, const_i128s, stats);
+                        }
+                    }
+                    AssignTarget::Multi(ts) => {
+                        for t in ts {
+                            if let ExprKind::Index { index, .. } = &mut t.kind {
+                                simplify_bounds_expr(index, bounds, const_i128s, stats);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            StmtKind::Return { value, guard } => {
+                if let Some(v) = value {
+                    simplify_bounds_expr(v, bounds, const_i128s, stats);
+                }
+                if let Some(PostfixGuard::If(e) | PostfixGuard::Unless(e)) = guard {
+                    simplify_bounds_expr(e, bounds, const_i128s, stats);
+                }
+            }
+            StmtKind::Break { guard } | StmtKind::Next { guard } => {
+                if let Some(PostfixGuard::If(e) | PostfixGuard::Unless(e)) = guard {
+                    simplify_bounds_expr(e, bounds, const_i128s, stats);
+                }
+            }
+            StmtKind::While { cond, body, .. } => {
+                simplify_bounds_expr(cond, bounds, const_i128s, stats);
+                simplify_bounds_stmts(body, bounds, const_i128s, stats);
+            }
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                simplify_bounds_expr(iter, bounds, const_i128s, stats);
+                let mut inner = bounds.clone();
+                remove_pattern_from_bounds(pattern, &mut inner);
+                if !inner.is_empty() {
+                    simplify_bounds_stmts(body, &inner, const_i128s, stats);
+                }
+            }
+            StmtKind::Defer(body) => simplify_bounds_stmts(body, bounds, const_i128s, stats),
+            StmtKind::Proof(_) => {}
+        }
+    }
+}
+
+fn remove_pattern_from_bounds(pat: &Pattern, bounds: &mut HashMap<String, IntRangeBound>) {
+    match pat {
+        Pattern::Ident(n) => {
+            bounds.remove(n);
+        }
+        Pattern::Tuple(ps) | Pattern::Or(ps) => {
+            for p in ps {
+                remove_pattern_from_bounds(p, bounds);
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for a in args {
+                remove_pattern_from_bounds(a, bounds);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn simplify_bounds_expr(
+    expr: &mut Expr,
+    bounds: &HashMap<String, IntRangeBound>,
+    const_i128s: &HashMap<String, i128>,
+    stats: &mut OptStats,
+) {
+    let span = expr.span;
+    match &mut expr.kind {
+        ExprKind::Unary { op, expr: inner } => {
+            if !matches!(op, UnaryOp::Mut | UnaryOp::Take) {
+                simplify_bounds_expr(inner, bounds, const_i128s, stats);
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let op = *op;
+            simplify_bounds_expr(left, bounds, const_i128s, stats);
+            simplify_bounds_expr(right, bounds, const_i128s, stats);
+
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                let proved = if let ExprKind::Ident(n) = &left.kind {
+                    bounds.get(n).and_then(|b| {
+                        eval_const_i128(right, const_i128s).and_then(|c| b.eval_cmp_const(op, c))
+                    })
+                } else if let ExprKind::Ident(n) = &right.kind {
+                    bounds.get(n).and_then(|b| {
+                        eval_const_i128(left, const_i128s)
+                            .and_then(|c| b.eval_cmp_const(flip_bound_cmp(op), c))
+                    })
+                } else {
+                    None
+                };
+                if let Some(val) = proved {
+                    *expr = Expr {
+                        kind: ExprKind::BoolLit(val),
+                        span,
+                    };
+                    stats.verified_elided_checks += 1;
+                    stats.constants_folded += 1;
+                }
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            elsifs,
+            else_branch,
+        } => {
+            let mut then_bounds = bounds.clone();
+            match cond.as_mut() {
+                IfCond::Expr(e) => simplify_bounds_expr(e, bounds, const_i128s, stats),
+                IfCond::Binding { pattern, value } => {
+                    simplify_bounds_expr(value, bounds, const_i128s, stats);
+                    remove_pattern_from_bounds(pattern, &mut then_bounds);
+                }
+            }
+            simplify_bounds_stmts(then_branch, &then_bounds, const_i128s, stats);
+            for (c, b) in elsifs {
+                let mut eb = bounds.clone();
+                match c {
+                    IfCond::Expr(e) => simplify_bounds_expr(e, bounds, const_i128s, stats),
+                    IfCond::Binding { pattern, value } => {
+                        simplify_bounds_expr(value, bounds, const_i128s, stats);
+                        remove_pattern_from_bounds(pattern, &mut eb);
+                    }
+                }
+                simplify_bounds_stmts(b, &eb, const_i128s, stats);
+            }
+            if let Some(eb) = else_branch {
+                simplify_bounds_stmts(eb, bounds, const_i128s, stats);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            simplify_bounds_expr(scrutinee, bounds, const_i128s, stats);
+            for arm in arms {
+                let mut ab = bounds.clone();
+                remove_pattern_from_bounds(&arm.pattern, &mut ab);
+                simplify_bounds_stmts(&mut arm.body, &ab, const_i128s, stats);
+            }
+        }
+        ExprKind::Call {
+            callee,
+            args,
+            block,
+            ..
+        } => {
+            simplify_bounds_expr(callee, bounds, const_i128s, stats);
+            for a in args {
+                simplify_bounds_expr(&mut a.value, bounds, const_i128s, stats);
+            }
+            if let Some(blk) = block {
+                let mut bb = bounds.clone();
+                for p in &blk.params {
+                    bb.remove(p);
+                }
+                simplify_bounds_stmts(&mut blk.body, &bb, const_i128s, stats);
+            }
+        }
+        ExprKind::Index { base, index } => {
+            simplify_bounds_expr(base, bounds, const_i128s, stats);
+            simplify_bounds_expr(index, bounds, const_i128s, stats);
+        }
+        ExprKind::FieldAccess { base, .. } => {
+            simplify_bounds_expr(base, bounds, const_i128s, stats);
+        }
+        ExprKind::Tuple(es) | ExprKind::ArrayLit(es) | ExprKind::Yield(es) => {
+            for e in es {
+                simplify_bounds_expr(e, bounds, const_i128s, stats);
+            }
+        }
+        ExprKind::OrControl { expr: inner, fallback } => {
+            simplify_bounds_expr(inner, bounds, const_i128s, stats);
+            match fallback {
+                OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
+                    simplify_bounds_expr(e, bounds, const_i128s, stats);
+                }
+                OrFallback::Block(stmts) => simplify_bounds_stmts(stmts, bounds, const_i128s, stats),
+                _ => {}
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            let mut lb = bounds.clone();
+            for p in params {
+                lb.remove(p);
+            }
+            simplify_bounds_expr(body, &lb, const_i128s, stats);
+        }
+        ExprKind::StructUpdate { base, updates } => {
+            simplify_bounds_expr(base, bounds, const_i128s, stats);
+            for (_, v) in updates {
+                simplify_bounds_expr(v, bounds, const_i128s, stats);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                simplify_bounds_expr(k, bounds, const_i128s, stats);
+                simplify_bounds_expr(v, bounds, const_i128s, stats);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                simplify_bounds_expr(s, bounds, const_i128s, stats);
+            }
+            if let Some(e) = end {
+                simplify_bounds_expr(e, bounds, const_i128s, stats);
+            }
+        }
+        ExprKind::InterpolatedString(parts) => {
+            for p in parts {
+                if let StringPart::Expr(e) = p {
+                    simplify_bounds_expr(e, bounds, const_i128s, stats);
+                }
+            }
+        }
+        ExprKind::Spread(inner) => simplify_bounds_expr(inner, bounds, const_i128s, stats),
+        // Do NOT simplify inside TrustedBlock!
+        _ => {}
     }
 }
 

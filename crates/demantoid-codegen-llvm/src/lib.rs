@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use demantoid_ast::*;
 use demantoid_opt::{
-    FnOptInfo, InlineHint, ParallelLoopInfo, ProgramAnalysis, Purity, ReductionOp,
+    is_safe_assume_expr, rewrite_self_to_ident, split_conjunctions, AssumeBaseTy,
+    CalleeEnsuresFact, FnOptInfo, InlineHint, IntRangeBound, ParallelLoopInfo, ProgramAnalysis,
+    Purity, ReductionOp,
 };
 use demantoid_typeck::CheckedProgram;
 
@@ -385,6 +387,7 @@ struct EnumLayout {
 #[derive(Debug, Clone)]
 struct ExternFnMeta {
     lib_name: String,
+    method_name: String,
     c_name: String,
     params: Vec<(ParamMode, String, CgTy)>,
     ret: CgTy,
@@ -393,6 +396,7 @@ struct ExternFnMeta {
 #[derive(Debug, Clone)]
 struct FnMeta {
     llvm_name: String,
+    analysis_key: String,
     params: Vec<(ParamMode, String, CgTy)>,
     param_defaults: Vec<Option<Expr>>,
     ret: CgTy,
@@ -1117,14 +1121,16 @@ declare void @llvm.assume(i1)"#
         declared
     }
 
-    fn write_extern_decls(&self, out: &mut String, already_declared: &HashSet<String>) {
+    fn write_extern_decls(&mut self, out: &mut String, already_declared: &HashSet<String>) {
         let mut keys: Vec<_> = self.extern_fns.keys().cloned().collect();
         keys.sort();
-        let mut emitted: HashSet<&str> = HashSet::new();
+        let mut emitted: HashSet<String> = HashSet::new();
+        let allow_verified_ranges =
+            !self.opts.runtime_contracts && self.opts.opt_level.llvm_numeric() >= 2;
         for key in keys {
-            let emeta = &self.extern_fns[&key];
+            let emeta = self.extern_fns[&key].clone();
             if already_declared.contains(emeta.c_name.as_str())
-                || !emitted.insert(emeta.c_name.as_str())
+                || !emitted.insert(emeta.c_name.clone())
             {
                 continue;
             }
@@ -1154,7 +1160,47 @@ declare void @llvm.assume(i1)"#
             } else if emeta.ret.is_aggregate() {
                 "ptr".to_string()
             } else {
-                emeta.ret.llvm_name(self.opts.target)
+                let base_ll = emeta.ret.llvm_name(self.opts.target);
+                if allow_verified_ranges && emeta.ret.is_int() {
+                    let my_range = self
+                        .analysis
+                        .extern_ensures
+                        .get(&(emeta.lib_name.clone(), emeta.method_name.clone()))
+                        .and_then(|f| f.ret_bound.as_ref())
+                        .and_then(|b| b.to_llvm_range());
+                    // Safeguard: only attach `range(...)` on `declare @c_name` if EVERY
+                    // `extern_spec` aliasing this `c_name` agrees on the exact same range!
+                    let all_agree = my_range.is_some()
+                        && self
+                            .extern_fns
+                            .values()
+                            .filter(|other| other.c_name == emeta.c_name)
+                            .all(|other| {
+                                let other_range = self
+                                    .analysis
+                                    .extern_ensures
+                                    .get(&(other.lib_name.clone(), other.method_name.clone()))
+                                    .and_then(|f| f.ret_bound.as_ref())
+                                    .and_then(|b| b.to_llvm_range());
+                                other_range == my_range
+                            });
+                    if all_agree {
+                        if let Some((bits, lo, hi)) = my_range {
+                            if bits == emeta.ret.int_bits() {
+                                self.stats.range_attrs_emitted += 1;
+                                format!("range(i{bits} {lo}, {hi}) {base_ll}")
+                            } else {
+                                base_ll
+                            }
+                        } else {
+                            base_ll
+                        }
+                    } else {
+                        base_ll
+                    }
+                } else {
+                    base_ll
+                }
             };
             writeln!(
                 out,
@@ -1593,6 +1639,7 @@ declare void @llvm.assume(i1)"#
                                 (es.lib_name.clone(), m.name.clone()),
                                 ExternFnMeta {
                                     lib_name: es.lib_name.clone(),
+                                    method_name: m.name.clone(),
                                     c_name,
                                     params,
                                     ret,
@@ -2121,7 +2168,18 @@ declare void @llvm.assume(i1)"#
             "String" => CgTy::DmString,
             "Str" => CgTy::DmStr,
             "Bytes" => CgTy::DmBytes,
-            _ => CgTy::Struct(owner.to_string()),
+            "StringBuf" => CgTy::DmStringBuf,
+            "Region" | "Arena" => CgTy::DmRegion,
+            "RawPtr" | "Ptr" => CgTy::RawPtr,
+            _ => {
+                if self.enums.contains_key(owner) {
+                    CgTy::Enum(owner.to_string())
+                } else if self.payload_enums.contains_key(owner) {
+                    CgTy::PayloadEnum(owner.to_string())
+                } else {
+                    CgTy::Struct(owner.to_string())
+                }
+            }
         }
     }
 
@@ -2186,8 +2244,12 @@ declare void @llvm.assume(i1)"#
         } else {
             format!("dm_fn_{}", sanitize_sym(&f.name))
         };
+        let analysis_key = owner
+            .map(|o| format!("{o}::{}", f.name))
+            .unwrap_or_else(|| f.name.clone());
         FnMeta {
             llvm_name,
+            analysis_key,
             params,
             param_defaults,
             ret,
@@ -2394,6 +2456,8 @@ declare void @llvm.assume(i1)"#
                 if !im.generics.is_empty()
                     || self.generic_structs.contains_key(&target)
                     || (!self.structs.contains_key(&target)
+                        && !self.enums.contains_key(&target)
+                        && !self.payload_enums.contains_key(&target)
                         && !Self::is_builtin_impl_target(&target))
                 {
                     return Ok(());
@@ -2454,6 +2518,8 @@ declare void @llvm.assume(i1)"#
                 let target = Self::canonical_builtin_target(&raw_target).to_string();
                 if self.generic_structs.contains_key(&target)
                     || (!self.structs.contains_key(&target)
+                        && !self.enums.contains_key(&target)
+                        && !self.payload_enums.contains_key(&target)
                         && !Self::is_builtin_impl_target(&target))
                 {
                     return Ok(());
@@ -2576,6 +2642,219 @@ declare void @llvm.assume(i1)"#
         Ok(())
     }
 
+    fn cgty_to_assume_base_ty(ty: &CgTy) -> AssumeBaseTy {
+        match ty {
+            CgTy::Struct(name) => AssumeBaseTy::Struct(name.clone()),
+            CgTy::DmArray(_)
+            | CgTy::FixedArray(_, _)
+            | CgTy::DmStr
+            | CgTy::DmString
+            | CgTy::DmBytes
+            | CgTy::DmStringBuf => AssumeBaseTy::AggregateWithLen,
+            _ => AssumeBaseTy::Other,
+        }
+    }
+
+    /// Returns `Some((size, align))` ONLY when the exact C/LLVM layout of `ty` is known
+    /// (with `size > 0` and power-of-two `align >= 1`), NEVER falling back to guessed sizes!
+    fn exact_byte_size_and_align(&self, ty: &CgTy) -> Option<(usize, usize)> {
+        let p = self.opts.target.ptr_bytes();
+        let (sz, al) = match ty {
+            CgTy::Void => return None,
+            CgTy::I1 | CgTy::I8 | CgTy::U8 => (1, 1),
+            CgTy::I16 | CgTy::U16 => (2, 2),
+            CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::F32 | CgTy::Enum(_) => (4, 4),
+            CgTy::I64 | CgTy::U64 | CgTy::F64 => {
+                let a = if self.opts.target == TargetArch::X86 { 4 } else { 8 };
+                (8, a)
+            }
+            CgTy::RawPtr | CgTy::DmRegion | CgTy::TaskScope => (p, p),
+            CgTy::TaskHandle(_) => (p * 2, p),
+            CgTy::DmString | CgTy::DmStringBuf => (p * 3, p),
+            CgTy::DmStr | CgTy::DmBytes => (p * 2, p),
+            CgTy::DmArray(_) => (p * 4, p),
+            CgTy::DmPool(_) => (p * 5, p),
+            CgTy::DmHandle(_) => (8, 4),
+            CgTy::Struct(name) => {
+                let layout = self.structs.get(name)?;
+                (layout.size, layout.align)
+            }
+            CgTy::PayloadEnum(name) => {
+                let layout = self.payload_enums.get(name)?;
+                (layout.total_size, layout.total_align)
+            }
+            CgTy::FixedArray(elem, n) => {
+                if *n == 0 {
+                    return None;
+                }
+                let (es, ea) = if matches!(elem.as_ref(), CgTy::Void) {
+                    (1, 1)
+                } else {
+                    self.exact_byte_size_and_align(elem)?
+                };
+                (es.checked_mul(*n)?, ea)
+            }
+            CgTy::Option(inner) => {
+                let (s, a) = if matches!(inner.as_ref(), CgTy::Void) {
+                    (1, 1)
+                } else {
+                    self.exact_byte_size_and_align(inner)?
+                };
+                let off = (1 + a - 1) & !(a - 1);
+                (((off + s) + a - 1) & !(a - 1), a)
+            }
+            CgTy::Result(ok, err) => {
+                let (ok_s, ok_a) = if matches!(ok.as_ref(), CgTy::Void) {
+                    (1, 1)
+                } else {
+                    self.exact_byte_size_and_align(ok)?
+                };
+                let (err_s, err_a) = if matches!(err.as_ref(), CgTy::Void) {
+                    (1, 1)
+                } else {
+                    self.exact_byte_size_and_align(err)?
+                };
+                let max_a = ok_a.max(err_a).max(1);
+                let off1 = (1 + ok_a - 1) & !(ok_a - 1);
+                let off2 = (off1 + ok_s + err_a - 1) & !(err_a - 1);
+                (((off2 + err_s) + max_a - 1) & !(max_a - 1), max_a)
+            }
+            CgTy::Tuple(elems) => {
+                let mut offset = 0usize;
+                let mut max_align = 1usize;
+                for e in elems {
+                    let (s, a) = if matches!(e, CgTy::Void) {
+                        (1, 1)
+                    } else {
+                        self.exact_byte_size_and_align(e)?
+                    };
+                    offset = (offset + a - 1) & !(a - 1);
+                    offset += s;
+                    max_align = max_align.max(a);
+                }
+                if offset == 0 {
+                    (1, 1)
+                } else {
+                    ((offset + max_align - 1) & !(max_align - 1), max_align)
+                }
+            }
+        };
+        if sz > 0 && al >= 1 && al.is_power_of_two() {
+            Some((sz, al))
+        } else {
+            None
+        }
+    }
+
+    fn ptr_deref_align_attrs(&self, ty: &CgTy) -> String {
+        if let Some((sz, al)) = self.exact_byte_size_and_align(ty) {
+            format!("nonnull dereferenceable({sz}) align {al}")
+        } else {
+            "nonnull".to_string()
+        }
+    }
+
+    fn emit_assume_i1(&mut self, val: &Val) {
+        let ci1 = self.coerce_to_i1(val);
+        writeln!(self.body_ir, "  call void @llvm.assume(i1 {})", ci1.reg).unwrap();
+        self.stats.assumes_emitted += 1;
+    }
+
+    fn emit_callee_ensures_assumes(
+        &mut self,
+        fact: &CalleeEnsuresFact,
+        ret_val: &Val,
+        param_vals: &[(ParamMode, String, Val)],
+    ) {
+        if self.opts.runtime_contracts
+            || self.opts.opt_level.llvm_numeric() < 2
+            || fact.ensures_exprs.is_empty()
+        {
+            return;
+        }
+
+        let mut tmp_ctx = FnEmitCtx {
+            fn_name: String::new(),
+            llvm_name: String::new(),
+            is_tail_recursive: false,
+            is_verified: false,
+            in_trusted_block: false,
+            immutable_param_bounds: HashMap::new(),
+            owner: None,
+            ret_ty: ret_val.ty.clone(),
+            ret_binding: fact.ret_binding.clone(),
+            locals: HashMap::new(),
+            old_snapshots: HashMap::new(),
+            contracts: Vec::new(),
+            defers: Vec::new(),
+            drop_scopes: vec![Vec::new()],
+            task_scopes: Vec::new(),
+            loop_stack: Vec::new(),
+            yield_stack: Vec::new(),
+            inline_ret_stack: Vec::new(),
+            narrowed_option_origins: HashMap::new(),
+            terminated: false,
+            subst: HashMap::new(),
+            expected_ty: None,
+        };
+
+        if !matches!(ret_val.ty, CgTy::Void) {
+            let rslot = if ret_val.ty.is_aggregate() {
+                LocalSlot {
+                    ptr: ret_val.reg.clone(),
+                    ty: ret_val.ty.clone(),
+                }
+            } else {
+                self.store_to_slot(ret_val)
+            };
+            tmp_ctx
+                .locals
+                .insert(fact.ret_binding.clone(), rslot.clone());
+            tmp_ctx.locals.insert("result".to_string(), rslot);
+        }
+
+        for (mode, pname, aval) in param_vals {
+            if *mode == ParamMode::Mut {
+                continue;
+            }
+            if matches!(aval.ty, CgTy::Void) {
+                continue;
+            }
+            let slot = if aval.ty.is_aggregate() {
+                LocalSlot {
+                    ptr: aval.reg.clone(),
+                    ty: aval.ty.clone(),
+                }
+            } else {
+                self.store_to_slot(aval)
+            };
+            tmp_ctx.locals.insert(pname.clone(), slot);
+        }
+
+        let allowed_types: HashMap<String, AssumeBaseTy> = tmp_ctx
+            .locals
+            .iter()
+            .map(|(k, s)| (k.clone(), Self::cgty_to_assume_base_ty(&s.ty)))
+            .collect();
+        let const_names: HashSet<String> = self.consts.keys().cloned().collect();
+
+        for expr in &fact.ensures_exprs {
+            if is_safe_assume_expr(
+                expr,
+                &allowed_types,
+                &self.analysis.struct_field_types,
+                &const_names,
+                &self.analysis.spec_fns,
+            ) {
+                let v = self.emit_expr(expr, &mut tmp_ctx);
+                if !tmp_ctx.terminated {
+                    self.emit_assume_i1(&v);
+                    self.stats.callee_ensures_assumed += 1;
+                }
+            }
+        }
+    }
+
     fn emit_fn_decl(
         &mut self,
         f: &FnDecl,
@@ -2585,51 +2864,132 @@ declare void @llvm.assume(i1)"#
     ) -> Result<(), Vec<Diagnostic>> {
         let meta = self.build_fn_meta(f, owner, override_name, subst);
         let ret_is_agg = meta.ret.is_aggregate();
-        let ret_ll = if ret_is_agg {
-            "void".to_string()
-        } else {
-            meta.ret.llvm_name(self.opts.target)
-        };
-
         let fn_key = owner
             .map(|o| format!("{o}::{}", f.name))
             .unwrap_or_else(|| f.name.clone());
-        let opt_info: Option<FnOptInfo> = self.analysis.fn_info.get(&fn_key).cloned();
+        // Soundness guard (UB #5): monomorphized generic functions/methods MUST NOT inherit
+        // uninstantiated `FnOptInfo` (`nofree`, `memory(none)`, `nosync`, `willreturn`, `readonly`).
+        let is_generic_or_mono = !subst.is_empty()
+            || !f.generics.is_empty()
+            || self.fn_has_trait_param(f)
+            || owner.is_some_and(|o| self.struct_generics_origin.contains_key(o));
+        let opt_info: Option<FnOptInfo> = if is_generic_or_mono {
+            None
+        } else {
+            self.analysis.fn_info.get(&fn_key).cloned()
+        };
         let opt_enabled = self.opts.opt_level != OptLevel::O0;
+        let is_verified = f.modifiers.is_verified && f.modifiers.trusted_reason.is_none();
+        let allow_verified_opts = !is_generic_or_mono
+            && is_verified
+            && !self.opts.runtime_contracts
+            && self.opts.opt_level.llvm_numeric() >= 2;
+
+        let ret_ll = if ret_is_agg {
+            "void".to_string()
+        } else if matches!(meta.ret, CgTy::Void) {
+            "void".to_string()
+        } else {
+            let base_ll = meta.ret.llvm_name(self.opts.target);
+            if opt_enabled {
+                let mut ret_prefix = String::from("noundef ");
+                if allow_verified_opts && meta.ret.is_int() {
+                    if let Some((bits, lo, hi)) = opt_info
+                        .as_ref()
+                        .and_then(|i| i.ret_bound.as_ref())
+                        .and_then(|b| b.to_llvm_range())
+                    {
+                        if bits == meta.ret.int_bits() {
+                            write!(ret_prefix, "range(i{bits} {lo}, {hi}) ").unwrap();
+                            self.stats.range_attrs_emitted += 1;
+                        }
+                    }
+                }
+                format!("{ret_prefix}{base_ll}")
+            } else {
+                base_ll
+            }
+        };
+
+        let has_rt_contracts = self.opts.runtime_contracts && !f.contracts.is_empty();
+        let self_nonnull = opt_info.as_ref().is_some_and(|i| i.self_nonnull);
 
         let mut sig_parts = Vec::new();
         if ret_is_agg {
             if opt_enabled {
-                sig_parts.push("ptr noalias nonnull %_ret".to_string());
+                let da = self.ptr_deref_align_attrs(&meta.ret);
+                sig_parts.push(format!("ptr noalias noundef {da} %_ret"));
+                self.stats.deref_nonnull_params += 1;
             } else {
                 sig_parts.push("ptr %_ret".to_string());
             }
         }
-        if owner.is_some() {
-            sig_parts.push("ptr %self".to_string());
+        if let Some(o) = owner {
+            if opt_enabled {
+                if self_nonnull {
+                    let sty = self.owner_cgty(o);
+                    let da = self.ptr_deref_align_attrs(&sty);
+                    let ro = if !has_rt_contracts
+                        && opt_info
+                            .as_ref()
+                            .is_some_and(|i| i.purity == Purity::ReadOnly)
+                    {
+                        " readonly"
+                    } else {
+                        ""
+                    };
+                    sig_parts.push(format!("ptr{ro} noundef {da} %self"));
+                    self.stats.deref_nonnull_params += 1;
+                } else {
+                    sig_parts.push("ptr noundef %self".to_string());
+                }
+            } else {
+                sig_parts.push("ptr %self".to_string());
+            }
         }
         for (mode, pname, pty) in &meta.params {
             if pty.is_aggregate() || *mode == ParamMode::Mut {
                 if opt_enabled {
+                    let mut attrs = Vec::new();
                     if *mode == ParamMode::Mut
                         && opt_info
                             .as_ref()
                             .is_some_and(|i| i.noalias_mut_params.contains(pname))
                     {
-                        sig_parts.push(format!("ptr noalias %arg_{pname}"));
+                        attrs.push("noalias".to_string());
                     } else if *mode == ParamMode::Borrow
                         && pty.is_aggregate()
                         && opt_info
                             .as_ref()
                             .is_some_and(|i| i.readonly_params.contains(pname))
                     {
-                        sig_parts.push(format!("ptr readonly %arg_{pname}"));
-                    } else {
-                        sig_parts.push(format!("ptr %arg_{pname}"));
+                        attrs.push("readonly".to_string());
                     }
+                    attrs.push("noundef".to_string());
+                    attrs.push(self.ptr_deref_align_attrs(pty));
+                    self.stats.deref_nonnull_params += 1;
+                    sig_parts.push(format!("ptr {} %arg_{pname}", attrs.join(" ")));
                 } else {
                     sig_parts.push(format!("ptr %arg_{pname}"));
                 }
+            } else if opt_enabled {
+                let mut pattrs = String::from("noundef");
+                if allow_verified_opts && pty.is_int() {
+                    if let Some((bits, lo, hi)) = opt_info
+                        .as_ref()
+                        .and_then(|i| i.param_bounds.get(pname))
+                        .and_then(|b| b.to_llvm_range())
+                    {
+                        if bits == pty.int_bits() {
+                            write!(pattrs, " range(i{bits} {lo}, {hi})").unwrap();
+                            self.stats.range_attrs_emitted += 1;
+                        }
+                    }
+                }
+                sig_parts.push(format!(
+                    "{} {pattrs} %arg_{pname}",
+                    pty.llvm_name(self.opts.target)
+                ));
             } else {
                 sig_parts.push(format!("{} %arg_{pname}", pty.llvm_name(self.opts.target)));
             }
@@ -2640,12 +3000,17 @@ declare void @llvm.assume(i1)"#
         } else {
             ""
         };
-        let has_rt_contracts = self.opts.runtime_contracts && !f.contracts.is_empty();
         let mut fn_attrs: Vec<&str> = vec!["#0"];
         if opt_enabled {
             if let Some(ref info) = opt_info {
                 if info.will_return && !has_rt_contracts {
                     fn_attrs.push("willreturn");
+                }
+                if info.is_nofree && !has_rt_contracts {
+                    fn_attrs.push("nofree");
+                }
+                if info.is_nosync && !has_rt_contracts {
+                    fn_attrs.push("nosync");
                 }
                 if !has_rt_contracts {
                     match info.purity {
@@ -2689,10 +3054,32 @@ declare void @llvm.assume(i1)"#
         self.entry_allocas.clear();
         let saved_body = std::mem::take(&mut self.body_ir);
 
+        let immutable_param_bounds = if allow_verified_opts {
+            if let Some(ref info) = opt_info {
+                let mut m = info.param_bounds.clone();
+                for (mode, pname, _) in &meta.params {
+                    if *mode == ParamMode::Mut {
+                        m.remove(pname);
+                    }
+                }
+                for mp in &info.mutated_params {
+                    m.remove(mp);
+                }
+                m
+            } else {
+                HashMap::new()
+            }
+        } else {
+            HashMap::new()
+        };
+
         let mut fctx = FnEmitCtx {
             fn_name: f.name.clone(),
             llvm_name: meta.llvm_name.clone(),
             is_tail_recursive: opt_info.as_ref().is_some_and(|i| i.tail_recursive),
+            is_verified,
+            in_trusted_block: false,
+            immutable_param_bounds,
             owner: owner.map(|s| s.to_string()),
             ret_ty: meta.ret.clone(),
             ret_binding: f
@@ -2760,8 +3147,9 @@ declare void @llvm.assume(i1)"#
             }
         }
 
-        // Emit runtime `requires` checks & capture `old(...)` snapshots, or emit
-        // `llvm.assume` hints from formally verified `requires` contracts when unchecked!
+        // Emit runtime `requires` checks & capture `old(...)` snapshots, OR emit
+        // sound `@llvm.assume` hints from formally verified `requires`, named `where`
+        // refinements, and struct `invariant`s when `!runtime_contracts` at O2+!
         if self.opts.runtime_contracts && !f.contracts.is_empty() {
             for c in &f.contracts {
                 if matches!(c.kind, ContractKind::Requires) {
@@ -2772,17 +3160,97 @@ declare void @llvm.assume(i1)"#
                     self.capture_old_exprs(&c.expr, &mut fctx);
                 }
             }
-        } else if !self.opts.runtime_contracts
-            && f.modifiers.is_verified
-            && self.opts.opt_level.llvm_numeric() >= 2
-            && !f.contracts.is_empty()
-        {
+        } else if allow_verified_opts {
+            let const_names: HashSet<String> = self.consts.keys().cloned().collect();
+            let mut allowed_types: HashMap<String, AssumeBaseTy> = meta
+                .params
+                .iter()
+                .map(|(_, n, t)| (n.clone(), Self::cgty_to_assume_base_ty(t)))
+                .collect();
+            if let Some(o) = owner {
+                if self_nonnull {
+                    let sty = self.owner_cgty(o);
+                    allowed_types.insert("self".to_string(), Self::cgty_to_assume_base_ty(&sty));
+                }
+            }
+
+            // (a) Verified `requires` clauses on both functions and impl/extend methods.
             for c in &f.contracts {
-                if matches!(c.kind, ContractKind::Requires) && !Self::expr_has_forall(&c.expr) {
-                    let v = self.emit_expr(&c.expr, &mut fctx);
-                    let ci1 = self.coerce_to_i1(&v);
-                    writeln!(self.body_ir, "  call void @llvm.assume(i1 {})", ci1.reg).unwrap();
-                    self.stats.assumes_emitted += 1;
+                if matches!(c.kind, ContractKind::Requires) {
+                    for part in split_conjunctions(&c.expr) {
+                        if is_safe_assume_expr(
+                            part,
+                            &allowed_types,
+                            &self.analysis.struct_field_types,
+                            &const_names,
+                            &self.analysis.spec_fns,
+                        ) {
+                            let v = self.emit_expr(part, &mut fctx);
+                            self.emit_assume_i1(&v);
+                        }
+                    }
+                }
+            }
+
+            // (b) Named parameter `where` refinements (e.g. `PositiveU64`, `BasisPoints`, `NonZeroI64`).
+            if let Some(ref info) = opt_info {
+                for (_, ref_expr) in &info.param_refinements {
+                    if is_safe_assume_expr(
+                        ref_expr,
+                        &allowed_types,
+                        &self.analysis.struct_field_types,
+                        &const_names,
+                        &self.analysis.spec_fns,
+                    ) {
+                        let v = self.emit_expr(ref_expr, &mut fctx);
+                        self.emit_assume_i1(&v);
+                        self.stats.refinements_assumed += 1;
+                    }
+                }
+            }
+
+            // (c) Struct `invariant`s on `self` for verified instance methods (ONLY when `self_nonnull`!).
+            if let Some(o) = owner {
+                if self_nonnull {
+                    if let Some(invs) = self.analysis.struct_invariants.get(o).cloned() {
+                        for inv in &invs {
+                            if is_safe_assume_expr(
+                                inv,
+                                &allowed_types,
+                                &self.analysis.struct_field_types,
+                                &const_names,
+                                &self.analysis.spec_fns,
+                            ) {
+                                let v = self.emit_expr(inv, &mut fctx);
+                                self.emit_assume_i1(&v);
+                                self.stats.struct_invariants_assumed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // (d) Struct `invariant`s on struct parameters of verified functions/methods.
+            for (_, pname, pty) in &meta.params {
+                if let CgTy::Struct(sname) = pty {
+                    if let Some(invs) = self.analysis.struct_invariants.get(sname).cloned() {
+                        let mut param_allowed = HashMap::new();
+                        param_allowed.insert(pname.clone(), AssumeBaseTy::Struct(sname.clone()));
+                        for inv in &invs {
+                            let rewritten = rewrite_self_to_ident(inv, pname);
+                            if is_safe_assume_expr(
+                                &rewritten,
+                                &param_allowed,
+                                &self.analysis.struct_field_types,
+                                &const_names,
+                                &self.analysis.spec_fns,
+                            ) {
+                                let v = self.emit_expr(&rewritten, &mut fctx);
+                                self.emit_assume_i1(&v);
+                                self.stats.struct_invariants_assumed += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2832,66 +3300,6 @@ declare void @llvm.assume(i1)"#
         self.body_ir.push_str(&fn_body);
         writeln!(self.body_ir, "}}").unwrap();
         Ok(())
-    }
-
-    fn expr_has_forall(expr: &Expr) -> bool {
-        match &expr.kind {
-            ExprKind::Forall { .. } => true,
-            ExprKind::Unary { expr: inner, .. } | ExprKind::Spread(inner) => {
-                Self::expr_has_forall(inner)
-            }
-            ExprKind::Binary { left, right, .. } => {
-                Self::expr_has_forall(left) || Self::expr_has_forall(right)
-            }
-            ExprKind::Index { base, index } => {
-                Self::expr_has_forall(base) || Self::expr_has_forall(index)
-            }
-            ExprKind::FieldAccess { base, .. } | ExprKind::Path { base, .. } => {
-                Self::expr_has_forall(base)
-            }
-            ExprKind::Call { callee, args, .. } => {
-                Self::expr_has_forall(callee)
-                    || args.iter().any(|a| Self::expr_has_forall(&a.value))
-            }
-            ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => es.iter().any(Self::expr_has_forall),
-            ExprKind::If {
-                cond,
-                then_branch,
-                elsifs,
-                else_branch,
-            } => {
-                let c_hit = match cond.as_ref() {
-                    IfCond::Expr(e) | IfCond::Binding { value: e, .. } => Self::expr_has_forall(e),
-                };
-                c_hit
-                    || then_branch.iter().any(Self::stmt_has_forall)
-                    || elsifs.iter().any(|(c, b)| {
-                        (match c {
-                            IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
-                                Self::expr_has_forall(e)
-                            }
-                        }) || b.iter().any(Self::stmt_has_forall)
-                    })
-                    || else_branch
-                        .as_deref()
-                        .is_some_and(|b| b.iter().any(Self::stmt_has_forall))
-            }
-            _ => false,
-        }
-    }
-
-    fn stmt_has_forall(stmt: &Stmt) -> bool {
-        match &stmt.kind {
-            StmtKind::Expr(e) | StmtKind::TypedLet { value: e, .. } => Self::expr_has_forall(e),
-            StmtKind::Assign { value, .. } => Self::expr_has_forall(value),
-            StmtKind::Return { value, .. } => {
-                value.as_ref().is_some_and(Self::expr_has_forall)
-            }
-            StmtKind::For { iter, body, .. } => {
-                Self::expr_has_forall(iter) || body.iter().any(Self::stmt_has_forall)
-            }
-            _ => false,
-        }
     }
 
     fn capture_old_exprs(&mut self, expr: &Expr, fctx: &mut FnEmitCtx) {
@@ -3911,7 +4319,40 @@ declare void @llvm.assume(i1)"#
                 };
                 let prev_exp = fctx.expected_ty.take();
                 fctx.expected_ty = assign_exp;
-                let rhs = self.emit_expr(value, fctx);
+                let rhs = if *op == AssignOp::Assign
+                    && self.opts.opt_level != OptLevel::O0
+                    && self.analysis.non_wrapping_inc_spans.contains(&stmt.span)
+                {
+                    if let ExprKind::Binary {
+                        op: BinOp::Add,
+                        left,
+                        right,
+                    } = &value.kind
+                    {
+                        let lv = self.emit_expr(left, fctx);
+                        let rv = self.emit_expr(right, fctx);
+                        let target_ty = fctx.expected_ty.clone();
+                        if lv.ty.is_int()
+                            && rv.ty.is_int()
+                            && target_ty.as_ref().is_none_or(|t| *t == lv.ty)
+                            && Self::common_int_ty(BinOp::Add, &lv.ty, &rv.ty) == lv.ty
+                        {
+                            let (nsw, nuw) = if lv.ty.is_unsigned() {
+                                (false, true)
+                            } else {
+                                (true, false)
+                            };
+                            self.stats.nsw_nuw_ops += 1;
+                            self.emit_binop_with_flags(BinOp::Add, lv, rv, nsw, nuw)
+                        } else {
+                            self.emit_binop(BinOp::Add, lv, rv)
+                        }
+                    } else {
+                        self.emit_expr(value, fctx)
+                    }
+                } else {
+                    self.emit_expr(value, fctx)
+                };
                 fctx.expected_ty = prev_exp;
                 match target {
                     AssignTarget::Tuple(names) => {
@@ -4131,7 +4572,26 @@ declare void @llvm.assume(i1)"#
                                             AssignOp::CoalesceAssign => BinOp::Coalesce,
                                             AssignOp::Assign => unreachable!(),
                                         };
-                                        self.emit_binop(bin, cur, rhs)
+                                        if *op == AssignOp::AddAssign
+                                            && self.opts.opt_level != OptLevel::O0
+                                            && self.analysis.non_wrapping_inc_spans.contains(&stmt.span)
+                                            && lty.is_int()
+                                            && rhs.ty.is_int()
+                                            && Self::common_int_ty(BinOp::Add, &lty, &rhs.ty) == lty
+                                        {
+                                            let (nsw, nuw) = if lty.is_unsigned() {
+                                                (false, true)
+                                            } else {
+                                                (true, false)
+                                            };
+                                            self.stats.nsw_nuw_ops += 1;
+                                            self.emit_binop_with_flags(bin, cur, rhs, nsw, nuw)
+                                        } else {
+                                            if *op == AssignOp::DivAssign {
+                                                self.emit_verified_div_assumes(&cur, &rhs, fctx);
+                                            }
+                                            self.emit_binop(bin, cur, rhs)
+                                        }
                                     };
                                     let c = self.coerce_val(new_val, &lty);
                                     self.store_into_ptr(&lptr, &c);
@@ -4229,7 +4689,11 @@ declare void @llvm.assume(i1)"#
                     }
                 }
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                cond,
+                contracts,
+                body,
+            } => {
                 let is_vec = self.analysis.vectorizable_loops.contains(&stmt.span);
                 if self.opts.auto_parallel && self.opts.target.supports_pthreads() {
                     if let Some(par_info) = self.analysis.parallel_loops.get(&stmt.span).cloned() {
@@ -4238,7 +4702,7 @@ declare void @llvm.assume(i1)"#
                         }
                     }
                 }
-                self.emit_sequential_while(cond, body, is_vec, fctx);
+                self.emit_sequential_while(cond, contracts, body, is_vec, fctx);
             }
             StmtKind::Defer(body) => {
                 fctx.defers.push(body.clone());
@@ -4532,7 +4996,22 @@ declare void @llvm.assume(i1)"#
                 writeln!(self.body_ir, "{inc_l}:").unwrap();
             }
             let nxt = self.fresh_tmp();
-            writeln!(self.body_ir, "  {nxt} = add {idx_ll} {}, 1", cur2.reg).unwrap();
+            let step_flags = if self.opts.opt_level != OptLevel::O0 && end.is_some() {
+                self.stats.nsw_nuw_ops += 1;
+                if start_val.ty.is_unsigned() {
+                    " nuw"
+                } else {
+                    " nsw"
+                }
+            } else {
+                ""
+            };
+            writeln!(
+                self.body_ir,
+                "  {nxt} = add{step_flags} {idx_ll} {}, 1",
+                cur2.reg
+            )
+            .unwrap();
             writeln!(self.body_ir, "  store {idx_ll} {nxt}, ptr {}", idx_slot.ptr).unwrap();
             writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
 
@@ -4638,7 +5117,13 @@ declare void @llvm.assume(i1)"#
                 writeln!(self.body_ir, "{step_l}:").unwrap();
                 let i2 = self.load_slot(&idx);
                 let ni = self.fresh_tmp();
-                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i2.reg).unwrap();
+                let step_flags = if self.opts.opt_level != OptLevel::O0 {
+                    self.stats.nsw_nuw_ops += 1;
+                    " nsw nuw"
+                } else {
+                    ""
+                };
+                writeln!(self.body_ir, "  {ni} = add{step_flags} i64 {}, 1", i2.reg).unwrap();
                 writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
                 writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
 
@@ -4701,7 +5186,13 @@ declare void @llvm.assume(i1)"#
                 writeln!(self.body_ir, "{step_l}:").unwrap();
                 let i2 = self.load_slot(&idx);
                 let ni = self.fresh_tmp();
-                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i2.reg).unwrap();
+                let step_flags = if self.opts.opt_level != OptLevel::O0 {
+                    self.stats.nsw_nuw_ops += 1;
+                    " nsw nuw"
+                } else {
+                    ""
+                };
+                writeln!(self.body_ir, "  {ni} = add{step_flags} i64 {}, 1", i2.reg).unwrap();
                 writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
                 writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
 
@@ -4779,7 +5270,13 @@ declare void @llvm.assume(i1)"#
                 writeln!(self.body_ir, "{step_l}:").unwrap();
                 let i2 = self.load_slot(&idx);
                 let ni = self.fresh_tmp();
-                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i2.reg).unwrap();
+                let step_flags = if self.opts.opt_level != OptLevel::O0 {
+                    self.stats.nsw_nuw_ops += 1;
+                    " nsw nuw"
+                } else {
+                    ""
+                };
+                writeln!(self.body_ir, "  {ni} = add{step_flags} i64 {}, 1", i2.reg).unwrap();
                 writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
                 writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
 
@@ -4926,6 +5423,7 @@ declare void @llvm.assume(i1)"#
     fn emit_sequential_while(
         &mut self,
         cond: &Expr,
+        contracts: &[ContractClause],
         body: &[Stmt],
         vectorize: bool,
         fctx: &mut FnEmitCtx,
@@ -4940,6 +5438,36 @@ declare void @llvm.assume(i1)"#
         };
         writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
         writeln!(self.body_ir, "{cond_lbl}:").unwrap();
+        // Emit proven loop `invariant` assumptions in the loop header for verified functions!
+        if !self.opts.runtime_contracts
+            && fctx.is_verified
+            && !fctx.in_trusted_block
+            && self.opts.opt_level.llvm_numeric() >= 2
+            && !contracts.is_empty()
+        {
+            let allowed_types: HashMap<String, AssumeBaseTy> = fctx
+                .locals
+                .iter()
+                .map(|(k, s)| (k.clone(), Self::cgty_to_assume_base_ty(&s.ty)))
+                .collect();
+            let const_names: HashSet<String> = self.consts.keys().cloned().collect();
+            for c in contracts {
+                if matches!(c.kind, ContractKind::Invariant) {
+                    for part in split_conjunctions(&c.expr) {
+                        if is_safe_assume_expr(
+                            part,
+                            &allowed_types,
+                            &self.analysis.struct_field_types,
+                            &const_names,
+                            &self.analysis.spec_fns,
+                        ) {
+                            let iv = self.emit_expr(part, fctx);
+                            self.emit_assume_i1(&iv);
+                        }
+                    }
+                }
+            }
+        }
         let cv = self.emit_expr(cond, fctx);
         let ci1 = self.coerce_to_i1(&cv);
         writeln!(
@@ -5156,6 +5684,9 @@ declare void @llvm.assume(i1)"#
             fn_name: chunk_fn_name.clone(),
             llvm_name: chunk_fn_name.clone(),
             is_tail_recursive: false,
+            is_verified: false,
+            in_trusted_block: false,
+            immutable_param_bounds: HashMap::new(),
             owner: None,
             ret_ty: acc_ty.clone(),
             ret_binding: "result".to_string(),
@@ -5398,7 +5929,7 @@ declare void @llvm.assume(i1)"#
 
         // Sequential fallback
         writeln!(self.body_ir, "{seq_lbl}:").unwrap();
-        self.emit_sequential_while(cond, body, is_vec, fctx);
+        self.emit_sequential_while(cond, &[], body, is_vec, fctx);
         writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
 
         writeln!(self.body_ir, "{done_lbl}:").unwrap();
@@ -6077,6 +6608,23 @@ declare void @llvm.assume(i1)"#
                 }
                 let lv = self.emit_expr(left, fctx);
                 let rv = self.emit_expr(right, fctx);
+                if matches!(op, BinOp::Div | BinOp::Rem) {
+                    self.emit_verified_div_assumes(&lv, &rv, fctx);
+                }
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                    && fctx.is_verified
+                    && !fctx.in_trusted_block
+                    && !self.opts.runtime_contracts
+                    && self.opts.opt_level.llvm_numeric() >= 2
+                    && lv.ty.is_int()
+                    && rv.ty.is_int()
+                {
+                    let (nsw, nuw) = self.proven_int_op_nowrap(*op, left, right, &lv.ty, &rv.ty, fctx);
+                    if nsw || nuw {
+                        self.stats.nsw_nuw_ops += 1;
+                        return self.emit_binop_with_flags(*op, lv, rv, nsw, nuw);
+                    }
+                }
                 self.emit_binop(*op, lv, rv)
             }
             ExprKind::FieldAccess {
@@ -6289,6 +6837,8 @@ declare void @llvm.assume(i1)"#
             ExprKind::Yield(yargs) => self.emit_yield(yargs, fctx),
             ExprKind::Spread(inner) => self.emit_expr(inner, fctx),
             ExprKind::TrustedBlock { body, .. } => {
+                let prev_trusted = fctx.in_trusted_block;
+                fctx.in_trusted_block = true;
                 let mut last = Val {
                     reg: "0".to_string(),
                     ty: CgTy::Void,
@@ -6302,6 +6852,7 @@ declare void @llvm.assume(i1)"#
                     }
                     self.emit_stmt(s, fctx);
                 }
+                fctx.in_trusted_block = prev_trusted;
                 last
             }
             _ => Val {
@@ -6462,7 +7013,158 @@ declare void @llvm.assume(i1)"#
         }
     }
 
+    fn common_int_ty(op: BinOp, l_ty: &CgTy, r_ty: &CgTy) -> CgTy {
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            l_ty.clone()
+        } else if l_ty.int_bits() > r_ty.int_bits() {
+            l_ty.clone()
+        } else if r_ty.int_bits() > l_ty.int_bits() {
+            r_ty.clone()
+        } else if r_ty.is_unsigned() && !l_ty.is_unsigned() {
+            r_ty.clone()
+        } else {
+            l_ty.clone()
+        }
+    }
+
+    fn emit_verified_div_assumes(&mut self, lv: &Val, rv: &Val, fctx: &FnEmitCtx) {
+        if self.opts.runtime_contracts
+            || !fctx.is_verified
+            || fctx.in_trusted_block
+            || self.opts.opt_level.llvm_numeric() < 2
+            || lv.ty.is_float()
+            || rv.ty.is_float()
+            || !lv.ty.is_int()
+            || !rv.ty.is_int()
+        {
+            return;
+        }
+        let common = Self::common_int_ty(BinOp::Div, &lv.ty, &rv.ty);
+        let bits = common.int_bits();
+        if !matches!(bits, 8 | 16 | 32 | 64) {
+            return;
+        }
+        let l = self.coerce_val(lv.clone(), &common);
+        let r = self.coerce_val(rv.clone(), &common);
+        let lt = common.llvm_name(self.opts.target);
+
+        let r_const = r.reg.parse::<i128>().ok();
+        let l_const = l.reg.parse::<i128>().ok();
+
+        // 1. Divisor != 0 (skip if divisor is already a non-zero constant)
+        if !r_const.is_some_and(|c| c != 0) {
+            let nz = self.fresh_tmp();
+            writeln!(self.body_ir, "  {nz} = icmp ne {lt} {}, 0", r.reg).unwrap();
+            writeln!(self.body_ir, "  call void @llvm.assume(i1 {nz})").unwrap();
+            self.stats.assumes_emitted += 1;
+        }
+
+        // 2. For signed division/remainder: !(lhs == MIN && rhs == -1)
+        if !common.is_unsigned() {
+            let min_val: i128 = -(1i128 << (bits - 1));
+            let already_safe =
+                r_const.is_some_and(|c| c != -1) || l_const.is_some_and(|c| c != min_val);
+            if !already_safe {
+                let is_min = self.fresh_tmp();
+                let is_m1 = self.fresh_tmp();
+                let both = self.fresh_tmp();
+                let safe = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {is_min} = icmp eq {lt} {}, {min_val}",
+                    l.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "  {is_m1} = icmp eq {lt} {}, -1", r.reg).unwrap();
+                writeln!(self.body_ir, "  {both} = and i1 {is_min}, {is_m1}").unwrap();
+                writeln!(self.body_ir, "  {safe} = xor i1 {both}, true").unwrap();
+                writeln!(self.body_ir, "  call void @llvm.assume(i1 {safe})").unwrap();
+                self.stats.assumes_emitted += 1;
+            }
+        }
+    }
+
+    fn expr_range_bound(
+        &self,
+        expr: &Expr,
+        target_ty: &CgTy,
+        fctx: &FnEmitCtx,
+    ) -> Option<IntRangeBound> {
+        let bits = target_ty.int_bits();
+        if !matches!(bits, 8 | 16 | 32 | 64) {
+            return None;
+        }
+        let is_unsigned = target_ty.is_unsigned();
+        match &expr.kind {
+            ExprKind::IntLit(raw) => {
+                let v = parse_int_literal(raw)? as i128;
+                let v_adj = if is_unsigned && v < 0 {
+                    (v as i64 as u64) as i128
+                } else {
+                    v
+                };
+                let b = IntRangeBound::exact(bits, is_unsigned, v_adj);
+                if b.is_empty() { None } else { Some(b) }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } if !is_unsigned => {
+                if let ExprKind::IntLit(raw) = &inner.kind {
+                    let v = (parse_int_literal(raw)? as i128).checked_neg()?;
+                    let b = IntRangeBound::exact(bits, false, v);
+                    if b.is_empty() { None } else { Some(b) }
+                } else {
+                    None
+                }
+            }
+            ExprKind::Ident(name) => {
+                if let Some(b) = fctx.immutable_param_bounds.get(name) {
+                    if b.bits == bits && b.is_unsigned == is_unsigned && !b.is_empty() {
+                        return Some(b.clone());
+                    }
+                }
+                if let Some(&cv) = self.consts.get(name) {
+                    let b = IntRangeBound::exact(bits, is_unsigned, cv as i128);
+                    if !b.is_empty() {
+                        return Some(b);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn proven_int_op_nowrap(
+        &self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        l_ty: &CgTy,
+        r_ty: &CgTy,
+        fctx: &FnEmitCtx,
+    ) -> (bool, bool) {
+        let common = Self::common_int_ty(op, l_ty, r_ty);
+        let Some(lb) = self.expr_range_bound(left, &common, fctx) else {
+            return (false, false);
+        };
+        let Some(rb) = self.expr_range_bound(right, &common, fctx) else {
+            return (false, false);
+        };
+        match op {
+            BinOp::Add => lb.add_no_overflow(&rb),
+            BinOp::Sub => lb.sub_no_overflow(&rb),
+            BinOp::Mul => lb.mul_no_overflow(&rb),
+            _ => (false, false),
+        }
+    }
+
     fn emit_binop(&mut self, op: BinOp, lv: Val, rv: Val) -> Val {
+        self.emit_binop_with_flags(op, lv, rv, false, false)
+    }
+
+    fn emit_binop_with_flags(&mut self, op: BinOp, lv: Val, rv: Val, nsw: bool, nuw: bool) -> Val {
         // Option == Option / Option != Option
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             if let (CgTy::Option(li), CgTy::Option(ri)) = (lv.ty.clone(), rv.ty.clone()) {
@@ -6640,9 +7342,33 @@ declare void @llvm.assume(i1)"#
         let t = self.fresh_tmp();
 
         let (instr, res_ty) = match op {
-            BinOp::Add => ("add", common),
-            BinOp::Sub => ("sub", common),
-            BinOp::Mul => ("mul", common),
+            BinOp::Add => (
+                match (nsw, nuw) {
+                    (true, true) => "add nuw nsw",
+                    (true, false) => "add nsw",
+                    (false, true) => "add nuw",
+                    (false, false) => "add",
+                },
+                common,
+            ),
+            BinOp::Sub => (
+                match (nsw, nuw) {
+                    (true, true) => "sub nuw nsw",
+                    (true, false) => "sub nsw",
+                    (false, true) => "sub nuw",
+                    (false, false) => "sub",
+                },
+                common,
+            ),
+            BinOp::Mul => (
+                match (nsw, nuw) {
+                    (true, true) => "mul nuw nsw",
+                    (true, false) => "mul nsw",
+                    (false, true) => "mul nuw",
+                    (false, false) => "mul",
+                },
+                common,
+            ),
             BinOp::Div => (if u { "udiv" } else { "sdiv" }, common),
             BinOp::Rem => (if u { "urem" } else { "srem" }, common),
             BinOp::BitAnd => ("and", common),
@@ -9250,7 +9976,8 @@ declare void @llvm.assume(i1)"#
             None
         };
 
-        for ((mode, _, pty), (aval, is_lvalue)) in emeta.params.iter().zip(arg_vals.into_iter()) {
+        let mut eval_param_vals: Vec<(ParamMode, String, Val)> = Vec::new();
+        for ((mode, pname, pty), (aval, is_lvalue)) in emeta.params.iter().zip(arg_vals.into_iter()) {
             if *mode == ParamMode::Mut {
                 if !is_dm_rt
                     && matches!(aval.ty, CgTy::DmBytes | CgTy::DmStr)
@@ -9276,16 +10003,19 @@ declare void @llvm.assume(i1)"#
             {
                 let cv = self.coerce_val(aval, &CgTy::RawPtr);
                 call_parts.push(format!("ptr {}", cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
             } else if pty.is_aggregate() {
                 let cv = self.coerce_val(aval, pty);
                 call_parts.push(format!("ptr {}", cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
             } else {
                 let cv = self.coerce_val(aval, pty);
                 call_parts.push(format!("{} {}", pty.llvm_name(self.opts.target), cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
             }
         }
 
-        if let Some(rs) = sret_slot {
+        let ret_val = if let Some(rs) = sret_slot {
             writeln!(
                 self.body_ir,
                 "  call void @{}({})",
@@ -9337,7 +10067,17 @@ declare void @llvm.assume(i1)"#
                 reg: t,
                 ty: emeta.ret.clone(),
             }
+        };
+
+        if let Some(fact) = self
+            .analysis
+            .extern_ensures
+            .get(&(emeta.lib_name.clone(), emeta.method_name.clone()))
+            .cloned()
+        {
+            self.emit_callee_ensures_assumes(&fact, &ret_val, &eval_param_vals);
         }
+        ret_val
     }
 
     fn extract_dotted_mod_name(expr: &Expr) -> Option<String> {
@@ -10872,6 +11612,22 @@ declare void @llvm.assume(i1)"#
             }
         }
 
+        // 9b. Methods defined on Enum / PayloadEnum types
+        if let CgTy::Enum(ename) | CgTy::PayloadEnum(ename) = &bval.ty {
+            if let Some(meta) = self
+                .method_metas
+                .get(&(ename.clone(), field.to_string()))
+                .cloned()
+            {
+                let self_ptr = if bval.ty.is_aggregate() {
+                    bval.reg.clone()
+                } else {
+                    self.store_to_slot(&bval).ptr
+                };
+                return self.emit_direct_call(&meta, Some(&self_ptr), args, fctx);
+            }
+        }
+
         // 10. Trait / impl / extend methods defined on primitive or builtin types
         if let Some(prim_name) = Self::cgty_builtin_name(&bval.ty) {
             if let Some((bmod, bmdecl, bsubst)) = self.find_block_method(prim_name, field) {
@@ -11017,7 +11773,8 @@ declare void @llvm.assume(i1)"#
         if let Some(sp) = self_ptr {
             call_parts.push(format!("ptr {sp}"));
         }
-        for ((mode, _, pty), aval) in meta.params.iter().zip(arg_vals.into_iter()) {
+        let mut eval_param_vals: Vec<(ParamMode, String, Val)> = Vec::new();
+        for ((mode, pname, pty), aval) in meta.params.iter().zip(arg_vals.into_iter()) {
             if *mode == ParamMode::Mut {
                 if aval.ty.is_aggregate() || aval.reg.starts_with('%') {
                     call_parts.push(format!("ptr {}", aval.reg));
@@ -11028,9 +11785,11 @@ declare void @llvm.assume(i1)"#
             } else if pty.is_aggregate() {
                 let cv = self.coerce_val(aval, pty);
                 call_parts.push(format!("ptr {}", cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
             } else {
                 let cv = self.coerce_val(aval, pty);
                 call_parts.push(format!("{} {}", pty.llvm_name(self.opts.target), cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
             }
         }
 
@@ -11044,7 +11803,7 @@ declare void @llvm.assume(i1)"#
                 .all(|(m, _, t)| *m != ParamMode::Mut && !t.is_aggregate());
         let call_kw = if is_tail { "tail call" } else { "call" };
 
-        if let Some(rs) = ret_slot {
+        let ret_val = if let Some(rs) = ret_slot {
             writeln!(
                 self.body_ir,
                 "  call void @{}({})",
@@ -11079,7 +11838,14 @@ declare void @llvm.assume(i1)"#
                 reg: t,
                 ty: meta.ret.clone(),
             }
+        };
+
+        if !is_tail {
+            if let Some(fact) = self.analysis.callee_ensures.get(&meta.analysis_key).cloned() {
+                self.emit_callee_ensures_assumes(&fact, &ret_val, &eval_param_vals);
+            }
         }
+        ret_val
     }
 
     fn emit_io_print(&mut self, func: &str, v: Val) {
@@ -11198,7 +11964,13 @@ declare void @llvm.assume(i1)"#
         if !loop_md.is_empty() {
             self.stats.vector_loops_annotated += 1;
         }
-        writeln!(self.body_ir, "  {next} = add i64 {}, 1", cur2.reg).unwrap();
+        let step_flags = if self.opts.opt_level != OptLevel::O0 {
+            self.stats.nsw_nuw_ops += 1;
+            " nsw nuw"
+        } else {
+            ""
+        };
+        writeln!(self.body_ir, "  {next} = add{step_flags} i64 {}, 1", cur2.reg).unwrap();
         writeln!(self.body_ir, "  store i64 {next}, ptr {}", idx_slot.ptr).unwrap();
         writeln!(self.body_ir, "  br label %{cond_lbl}{loop_md}").unwrap();
 
@@ -13262,6 +14034,9 @@ declare void @llvm.assume(i1)"#
             fn_name: task_fn_name.clone(),
             llvm_name: task_fn_name.clone(),
             is_tail_recursive: false,
+            is_verified: false,
+            in_trusted_block: false,
+            immutable_param_bounds: HashMap::new(),
             owner: None,
             ret_ty: CgTy::Void,
             ret_binding: "result".to_string(),
@@ -14376,6 +15151,9 @@ struct FnEmitCtx {
     fn_name: String,
     llvm_name: String,
     is_tail_recursive: bool,
+    is_verified: bool,
+    in_trusted_block: bool,
+    immutable_param_bounds: HashMap<String, IntRangeBound>,
     owner: Option<String>,
     ret_ty: CgTy,
     ret_binding: String,
@@ -15601,14 +16379,22 @@ end
         // OOB/trapping array get must stay #10 (never willreturn)
         assert!(ir.contains("declare ptr @dm_array_get_ptr(ptr, i64) #10"));
 
-        // 2. Internalization, purity, willreturn, MVS pointer attributes
-        assert!(ir.contains("define internal i64 @dm_fn_clamp_pos("));
+        // 2. Internalization, purity, willreturn, nofree, nosync, MVS pointer & range attributes
+        assert!(ir.contains("define internal noundef ") && ir.contains("@dm_fn_clamp_pos("));
         assert!(ir.contains("memory(none)"));
         assert!(ir.contains("willreturn"));
-        assert!(ir.contains("define internal double @dm_fn_norm2_vec(ptr readonly %arg_v)"));
+        assert!(ir.contains("nofree"));
+        assert!(ir.contains("nosync"));
+        assert!(ir.contains(
+            "define internal noundef double @dm_fn_norm2_vec(ptr readonly noundef nonnull dereferenceable(16) align 8 %arg_v)"
+        ));
         assert!(ir.contains("memory(read)"));
-        assert!(ir.contains("define internal void @dm_fn_bump_both(ptr noalias %arg_a, ptr noalias %arg_b)"));
-        assert!(ir.contains("define internal void @dm_fn_make_vec(ptr noalias nonnull %_ret,"));
+        assert!(ir.contains(
+            "define internal void @dm_fn_bump_both(ptr noalias noundef nonnull dereferenceable(8) align 8 %arg_a, ptr noalias noundef nonnull dereferenceable(8) align 8 %arg_b)"
+        ));
+        assert!(ir.contains(
+            "define internal void @dm_fn_make_vec(ptr noalias noundef nonnull dereferenceable(16) align 8 %_ret,"
+        ));
         // C main stays external
         assert!(ir.contains("define i32 @main(i32 %argc, ptr %argv) #0 {"));
 
@@ -17534,5 +18320,548 @@ end
                 "MOD_QUAL_STATIC_OK"
             );
         }
+    }
+
+    #[test]
+    fn verification_driven_llvm23_ir_soundness_and_o0_vs_o3_equivalence() {
+        let dm_src = r##"
+module VerifyOptShowcase
+  no_alloc
+
+type PositiveU64 = UInt64 where self > 0
+type BasisPoints = UInt64 where self <= 10_000
+type NonZeroI64  = Int64  where self != 0
+
+struct BoundedCounter
+  val: Int64
+  limit: Int64
+  invariant @val >= 0 && @val <= @limit
+  invariant forall k in 0..4: k >= 0
+end
+
+impl BoundedCounter
+  def make(limit: Int64) -> BoundedCounter
+    BoundedCounter.new(val: 0, limit: limit)
+  end
+
+  verified total def get_val -> res: Int64
+    ensures res >= 0
+    @val
+  end
+
+  verified total def check_invariant_branch -> Int64
+    if @val < 0
+      return 999_999
+    end
+    @val
+  end
+end
+
+verified total def inspect_counter(c: BoundedCounter) -> Int64
+  if c.val < 0
+    return 888_888
+  end
+  c.val + 1
+end
+
+verified total def safe_div(a: Int64, b: NonZeroI64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  a / b
+end
+
+verified total def fee_plus_one(bps: BasisPoints) -> res: UInt64
+  ensures res >= 1_u64 && res <= 10_001_u64
+  bps + 1_u64
+end
+
+verified total def call_verified_ensures(bps: BasisPoints) -> UInt64
+  r = fee_plus_one(bps)
+  if r == 0_u64
+    return 777_777_u64
+  end
+  r
+end
+
+verified total def sum_verified_while(n: Int64 where 0 <= n <= 1000) -> res: Int64
+  ensures res >= 0
+  acc = 0
+  i = 0
+  while i < n
+    invariant i >= 0 && i <= n
+    decreases n - i
+    acc += i
+    i += 1
+  end
+  acc
+end
+
+def unverified_div_and_add(a: Int64, b: Int64) -> Int64
+  requires b != 0
+  if b == 0
+    return 123_456
+  end
+  (a + b) / b
+end
+
+def main -> Int64
+  c = BoundedCounter.make(50)
+  v1 = c.get_val
+  v2 = c.check_invariant_branch
+  v3 = inspect_counter(c)
+  d = safe_div(100, 4)
+  f = call_verified_ensures(250_u64)
+  s = sum_verified_while(100)
+  u = unverified_div_and_add(20, 5)
+  puts v1
+  puts v2
+  puts v3
+  puts d
+  puts f
+  puts s
+  puts u
+  0
+end
+"##;
+        let checked = check_str(dm_src).expect("typecheck ok");
+        let mut opts_o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        opts_o3.runtime_contracts = false;
+        opts_o3.emit_opt_report = true;
+        let (ir, stats) = emit_llvm_ir_with_stats(&checked, &opts_o3).expect("ir ok");
+
+        // 1. Positive IR assertions for all verification-driven optimizations
+        assert!(ir.contains("range(i64 1, 0)"), "NonZeroI64/Positive range missing:\n{ir}");
+        assert!(ir.contains("range(i64 0, 10001)"), "BasisPoints range missing:\n{ir}");
+        assert!(ir.contains("range(i64 1, 10002)"), "fee_plus_one return range missing:\n{ir}");
+        assert!(ir.contains("range(i64 0, 1001)"), "inline where 0<=n<=1000 range missing:\n{ir}");
+        assert!(ir.contains("noundef"), "noundef missing");
+        assert!(ir.contains("nonnull dereferenceable("), "nonnull dereferenceable missing");
+        assert!(ir.contains("nofree"), "nofree missing");
+        assert!(ir.contains("nosync"), "nosync missing");
+        assert!(ir.contains("willreturn"), "willreturn missing");
+        assert!(ir.contains("call void @llvm.assume(i1 "), "llvm.assume missing");
+        assert!(ir.contains("add nuw i64"), "proven nuw on BasisPoints + 1 missing");
+        assert!(ir.contains("add nsw i64"), "proven nsw on verified while step missing");
+        assert!(ir.contains("!\"llvm.loop.vectorize.enable\", i1 true"), "verified while loop vectorize md missing");
+
+        assert!(stats.assumes_emitted >= 6);
+        assert!(stats.range_attrs_emitted >= 4);
+        assert!(stats.deref_nonnull_params >= 3);
+        assert!(stats.nofree_fns_detected >= 5);
+        assert!(stats.nsw_nuw_ops >= 2);
+        assert!(stats.struct_invariants_assumed >= 2);
+        assert!(stats.callee_ensures_assumed >= 1);
+        assert!(stats.refinements_assumed >= 2);
+        assert!(stats.verified_while_loops >= 1);
+
+        // 2. Negative soundness assertions:
+        //    - Static method `BoundedCounter::make` MUST NOT get `nonnull` on `%self`!
+        let make_line = ir
+            .lines()
+            .find(|l| l.contains("@dm_BoundedCounter__make("))
+            .expect("make fn line");
+        assert!(
+            !make_line.contains("nonnull %self") && !make_line.contains("dereferenceable(16) align 8 %self"),
+            "static method `make` must NOT mark %self nonnull/dereferenceable: {make_line}"
+        );
+        //    - Instance method `BoundedCounter::get_val` MUST get `nonnull dereferenceable(16) align 8 %self`!
+        let get_val_line = ir
+            .lines()
+            .find(|l| l.contains("@dm_BoundedCounter__get_val("))
+            .expect("get_val fn line");
+        assert!(
+            get_val_line.contains("nonnull dereferenceable(16) align 8 %self"),
+            "instance method `get_val` should have nonnull dereferenceable(16) align 8 %self: {get_val_line}"
+        );
+        //    - Unverified `unverified_div_and_add` MUST NOT emit `@llvm.assume` or `range(` or `add nsw`!
+        let unv_start = ir.find("@dm_fn_unverified_div_and_add(").expect("unv fn");
+        let unv_end = ir[unv_start..].find("\n}\n").map(|o| unv_start + o).unwrap();
+        let unv_ir = &ir[unv_start..unv_end];
+        assert!(!unv_ir.contains("@llvm.assume"), "unverified fn must NOT emit assume:\n{unv_ir}");
+        assert!(!unv_ir.contains("range("), "unverified fn must NOT emit range:\n{unv_ir}");
+        assert!(!unv_ir.contains("add nsw") && !unv_ir.contains("add nuw"), "arbitrary user add must NOT emit nsw/nuw:\n{unv_ir}");
+
+        // 3. Real LLVM 23 `opt` + `llc` native compilation & O0 vs O3 semantic equivalence!
+        let rt_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("demantoid_rt.c");
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bin_o0 = std::env::temp_dir().join(format!("dm_vopt_o0_{pid}_{seq}"));
+        let bin_o3 = std::env::temp_dir().join(format!("dm_vopt_o3_{pid}_{seq}"));
+        let opt_ll = std::env::temp_dir().join(format!("dm_vopt_o3_{pid}_{seq}.ll"));
+
+        let opts_o0 = CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64);
+        compile_to_native(&checked, &opts_o0, &rt_path, &bin_o0, None, None)
+            .expect("O0 native compile ok");
+        let o3_stats = compile_to_native_full(
+            &checked,
+            &opts_o3,
+            &rt_path,
+            &EmitTargets {
+                output_path: &bin_o3,
+                emit_llvm: Some(&opt_ll),
+                emit_llvm_unopt: None,
+                emit_bc: None,
+                emit_asm: None,
+            },
+        )
+        .expect("O3 verified native compile ok");
+
+        let out_o0 = Command::new(&bin_o0).output().expect("run O0");
+        let out_o3 = Command::new(&bin_o3).output().expect("run O3");
+        let post_opt_ir = std::fs::read_to_string(&opt_ll).expect("read post-opt ll");
+        let _ = std::fs::remove_file(&bin_o0);
+        let _ = std::fs::remove_file(&bin_o3);
+        let _ = std::fs::remove_file(&opt_ll);
+
+        assert!(out_o0.status.success());
+        assert!(out_o3.status.success());
+        assert_eq!(out_o0.stdout, out_o3.stdout, "O0 and O3 verified outputs MUST match!");
+        assert_eq!(
+            String::from_utf8_lossy(&out_o3.stdout).trim(),
+            "0\n0\n1\n25\n251\n4950\n5"
+        );
+
+        // 4. Proof of real LLVM 23 dead-branch elimination from struct invariants & callee ensures!
+        assert!(
+            !post_opt_ir.contains("999999"),
+            "struct invariant on self should eliminate `return 999_999` in post-opt IR!"
+        );
+        assert!(
+            !post_opt_ir.contains("888888"),
+            "struct invariant on param should eliminate `return 888_888` in post-opt IR!"
+        );
+        assert!(
+            !post_opt_ir.contains("777777"),
+            "callee ensures / range attr should eliminate `return 777_777` in post-opt IR!"
+        );
+        assert!(
+            o3_stats.ir_lines_after < o3_stats.ir_lines_before,
+            "O3 LLVM optimization should reduce IR lines ({} -> {})",
+            o3_stats.ir_lines_before,
+            o3_stats.ir_lines_after
+        );
+    }
+
+    #[test]
+    fn extern_spec_ensures_emits_range_and_callsite_assume_and_passes_llvm23_opt() {
+        let dm_src = r#"
+module ExternSpecOptTest
+
+extern_spec("libc")
+  def c_abs(x: Int32) -> res: Int32 as "abs"
+    ensures res >= 0_i32
+  end
+  def c_fd_op(fd: Int32) -> res: Int64 as "dm_fake_fd_op"
+    ensures res >= -1
+  end
+end
+
+verified def use_abs(x: Int32) -> Int32
+  r = trusted(reason: "pure libc abs") do
+    libc.c_abs(x)
+  end
+  if r < 0_i32
+    return 654_321_i32
+  end
+  r
+end
+
+def use_fd(fd: Int32) -> Int64
+  r = trusted(reason: "extern fd op") do
+    libc.c_fd_op(fd)
+  end
+  if r < -1
+    return 543_210
+  end
+  r
+end
+"#;
+        let checked = check_str(dm_src).expect("typecheck ok");
+        let mut opts = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        opts.runtime_contracts = false;
+        let (ir, stats) = emit_llvm_ir_with_stats(&checked, &opts).expect("ir ok");
+
+        assert!(
+            ir.contains("declare range(i32 0, -2147483648) i32 @abs(i32)"),
+            "extern_spec `abs` should get return range attribute:\n{ir}"
+        );
+        assert!(
+            ir.contains("declare range(i64 -1, -9223372036854775808) i64 @dm_fake_fd_op(i32)"),
+            "extern_spec `dm_fake_fd_op` should get return range attribute:\n{ir}"
+        );
+        assert!(ir.contains("call void @llvm.assume(i1 "));
+        assert!(stats.callee_ensures_assumed >= 2);
+        assert!(stats.range_attrs_emitted >= 2);
+
+        // Pipe through real LLVM 23 `opt -passes=default<O3>` to confirm 100% IR validity
+        // AND prove both dead branches (`654321` and `543210`) are eliminated!
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let raw_ll = std::env::temp_dir().join(format!("dm_ext_opt_{pid}_{seq}.ll"));
+        std::fs::write(&raw_ll, &ir).unwrap();
+        let opt_out = Command::new("opt")
+            .args(["-passes=default<O3>", "-S", raw_ll.to_str().unwrap(), "-o", "-"])
+            .output()
+            .expect("run llvm 23 opt");
+        let _ = std::fs::remove_file(&raw_ll);
+        assert!(
+            opt_out.status.success(),
+            "LLVM 23 opt failed:\n{}",
+            String::from_utf8_lossy(&opt_out.stderr)
+        );
+        let opt_ir = String::from_utf8_lossy(&opt_out.stdout);
+        assert!(!opt_ir.contains("654321"), "dead branch from extern_spec abs ensures must be eliminated:\n{opt_ir}");
+        assert!(!opt_ir.contains("543210"), "dead branch from extern_spec fd ensures must be eliminated:\n{opt_ir}");
+    }
+
+    #[test]
+    fn regression_soundness_all_five_ub_guards_and_shared_extern_symbol() {
+        let dm_src = r#"
+module SoundnessRegressionAll5
+
+type BasisPoints = UInt64 where self <= 10_000
+
+struct Boxed
+  x: Int64
+end
+
+impl Boxed
+  def panic_now -> Int64
+    assert(false)
+    0
+  end
+end
+
+enum Color = Red | Green | Blue
+
+impl Color
+  def is_red? -> Bool
+    self == Color::Red
+  end
+end
+
+extern_spec("libA")
+  def shared_bounded(x: Int64) -> res: Int64 as "dm_shared_c_sym"
+    ensures res >= 0
+  end
+end
+
+extern_spec("libB")
+  def shared_unbounded(x: Int64) -> Int64 as "dm_shared_c_sym"
+end
+
+# UB #1: paren-free 0-arg method calls (`o.unwrap`, `s.panic_now`) MUST NOT enter `@llvm.assume`!
+verified def ub1_opt_unwrap(o: Option[Int64]) -> Int64
+  requires o.unwrap > 0
+  1
+end
+
+verified def ub1_method_call(s: Boxed) -> Int64
+  requires s.panic_now > 0
+  s.x
+end
+
+# Positive control for UB #1: real struct field `s.x` & array `arr.len` STILL emit `@llvm.assume`!
+verified def ub1_safe_field_and_len(s: Boxed, arr: Array[Int64]) -> Int64
+  requires s.x > 0 && arr.len > 0
+  s.x
+end
+
+# UB #2: `while idx < end` with width mismatch, signedness mismatch, or float end MUST NOT emit `nsw`/`nuw`!
+def ub2_width_mismatch(n: Int64) -> UInt8
+  i: UInt8 = 0_u8
+  while i < n
+    i += 1_u8
+    break
+  end
+  i
+end
+
+def ub2_signedness_mismatch(e: UInt64) -> Int64
+  i: Int64 = 9223372036854775807
+  while i < e
+    i += 1
+    break
+  end
+  i
+end
+
+def ub2_float_end -> Int64
+  i: Int64 = 9223372036854775807
+  while i < 1.0e20
+    i += 1
+    break
+  end
+  i
+end
+
+# UB #3: parameter swap, pattern shadow, and TypedLet shadow MUST NOT inherit `BasisPoints` `nuw`!
+verified total def ub3_multi_swap(bps: BasisPoints, big: UInt64) -> UInt64
+  bps, big = big, bps
+  bps + 1_u64
+end
+
+verified def ub3_match_shadow(bps: BasisPoints, o: Option[UInt64]) -> UInt64
+  match o
+    when Some(bps)
+      bps + 1_u64
+    when None
+      0_u64
+  end
+end
+
+verified def ub3_typed_let_shadow(bps: BasisPoints, big: UInt64) -> UInt64
+  bps: UInt64 = big
+  bps + 1_u64
+end
+
+# UB #5: generic `take x: T` instantiated with droppable `String` MUST NOT get `nofree` / `memory(none)`!
+def ub5_drop_it[T](take x: T) -> Int64
+  42
+end
+
+def ub5_caller -> Int64
+  s = "hello_heap_string_long_enough_to_alloc_on_heap_1234567890".to_string
+  ub5_drop_it(take s)
+end
+
+def main -> Int64
+  c = Color::Red
+  assert(c.is_red?)
+  b = Boxed.new(x: 7)
+  assert(ub1_opt_unwrap(None) == 1)
+  assert(ub1_method_call(b) == 7)
+  arr = [10, 20]
+  assert(ub1_safe_field_and_len(b, arr) == 7)
+  assert(ub2_width_mismatch(256) == 1_u8)
+  _s = ub2_signedness_mismatch(10_000_000_000_000_000_000_u64)
+  _f = ub2_float_end
+  assert(ub3_multi_swap(10_u64, 18446744073709551615_u64) == 0_u64)
+  assert(ub3_match_shadow(10_u64, Some(18446744073709551615_u64)) == 0_u64)
+  assert(ub3_typed_let_shadow(10_u64, 18446744073709551615_u64) == 0_u64)
+  assert(ub5_caller == 42)
+  puts "ALL_5_UB_REGRESSIONS_OK"
+  0
+end
+"#;
+        let checked = check_str(dm_src).expect("typecheck ok");
+        let mut opts = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        opts.runtime_contracts = false;
+        let (ir, _) = emit_llvm_ir_with_stats(&checked, &opts).expect("ir ok");
+
+        let extract_fn = |sym: &str| -> String {
+            let start = ir
+                .find(&format!("@{sym}("))
+                .unwrap_or_else(|| panic!("missing function @{sym} in IR"));
+            let line_start = ir[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let end = ir[start..]
+                .find("\n}\n")
+                .map(|o| start + o + 3)
+                .unwrap_or(ir.len());
+            ir[line_start..end].to_string()
+        };
+
+        // UB #1 checks
+        let f_opt = extract_fn("dm_fn_ub1_opt_unwrap");
+        assert!(!f_opt.contains("@llvm.assume"), "o.unwrap MUST NOT emit assume:\n{f_opt}");
+        assert!(!f_opt.contains("contract_fail"), "o.unwrap MUST NOT trap in entry:\n{f_opt}");
+
+        let f_meth = extract_fn("dm_fn_ub1_method_call");
+        assert!(!f_meth.contains("@llvm.assume"), "s.panic_now MUST NOT emit assume:\n{f_meth}");
+        assert!(!f_meth.contains("dm_Boxed__panic_now"), "s.panic_now MUST NOT be called in entry:\n{f_meth}");
+
+        let f_safe = extract_fn("dm_fn_ub1_safe_field_and_len");
+        assert_eq!(
+            f_safe.matches("call void @llvm.assume(i1 ").count(),
+            2,
+            "safe s.x > 0 && arr.len > 0 MUST emit 2 assumes:\n{f_safe}"
+        );
+
+        // UB #2 checks
+        for sym in ["dm_fn_ub2_width_mismatch", "dm_fn_ub2_signedness_mismatch", "dm_fn_ub2_float_end"] {
+            let fn_ir = extract_fn(sym);
+            assert!(
+                !fn_ir.contains("add nsw") && !fn_ir.contains("add nuw"),
+                "mismatched while loop `{sym}` MUST NOT emit nsw/nuw:\n{fn_ir}"
+            );
+        }
+
+        // UB #3 checks
+        for sym in ["dm_fn_ub3_multi_swap", "dm_fn_ub3_match_shadow", "dm_fn_ub3_typed_let_shadow"] {
+            let fn_ir = extract_fn(sym);
+            assert!(
+                !fn_ir.contains("add nsw") && !fn_ir.contains("add nuw"),
+                "mutated/shadowed BasisPoints `{sym}` MUST NOT emit nsw/nuw:\n{fn_ir}"
+            );
+        }
+
+        // UB #4 check: 4-byte Enum `Color` must NOT get `dereferenceable(8) align 1`!
+        let f_color = extract_fn("dm_Color__is_red_q");
+        let color_sig = f_color.lines().next().unwrap();
+        assert!(
+            color_sig.contains("dereferenceable(4) align 4 %self"),
+            "4-byte Enum Color::is_red? must have dereferenceable(4) align 4 %self, got:\n{color_sig}"
+        );
+        assert!(
+            !color_sig.contains("dereferenceable(8)"),
+            "4-byte Enum must NEVER get dereferenceable(8):\n{color_sig}"
+        );
+
+        // UB #5 check: monomorphized `ub5_drop_it[String]` drops String -> MUST NOT get `nofree`/`memory(none)`!
+        let mono_sym = ir
+            .lines()
+            .find(|l| l.starts_with("define ") && l.contains("@dm_fn_ub5_drop_it"))
+            .expect("monomorphized ub5_drop_it");
+        assert!(
+            !mono_sym.contains("nofree")
+                && !mono_sym.contains("memory(none)")
+                && !mono_sym.contains("nosync"),
+            "monomorphized generic dropping String MUST NOT have nofree/memory(none)/nosync:\n{mono_sym}"
+        );
+        let caller_sig = extract_fn("dm_fn_ub5_caller");
+        let caller_line = caller_sig.lines().next().unwrap();
+        assert!(
+            !caller_line.contains("nofree") && !caller_line.contains("memory(none)"),
+            "caller of generic drop_it MUST NOT have nofree/memory(none):\n{caller_line}"
+        );
+
+        // Safeguard #6 check: shared `dm_shared_c_sym` must NOT get `range(...)` on `declare`!
+        let ext_decl = ir
+            .lines()
+            .find(|l| l.starts_with("declare ") && l.contains("@dm_shared_c_sym("))
+            .expect("shared extern decl");
+        assert!(
+            !ext_decl.contains("range("),
+            "conflicting extern_spec aliases on same C symbol must NOT emit range on declare:\n{ext_decl}"
+        );
+
+        // Execute natively at -O3 with full LLVM 23 optimization (including `ub1_opt_unwrap(None)`,
+        // `ub1_method_call`, wrapping `UInt64::MAX + 1 == 0`, `Color::Red.is_red?`, and String drop)!
+        let rt_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("demantoid_rt.c");
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bin = std::env::temp_dir().join(format!("dm_ub5_reg_{pid}_{seq}"));
+        compile_to_native(&checked, &opts, &rt_path, &bin, None, None)
+            .expect("O3 native compile of all-5-UB regression test must succeed");
+        let out = Command::new(&bin).output().expect("run binary");
+        let _ = std::fs::remove_file(&bin);
+        assert!(
+            out.status.success(),
+            "binary exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "ALL_5_UB_REGRESSIONS_OK"
+        );
     }
 }

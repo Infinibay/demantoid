@@ -1936,3 +1936,193 @@ fn regression_cli_flag_validation_audit_verify_init() {
     assert!(!tmp_cwd.join("--badflag").exists());
     let _ = std::fs::remove_dir_all(&tmp_cwd);
 }
+
+#[test]
+fn verified_o3_build_opt_report_and_bench_e2e() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let pid = std::process::id();
+
+    let src_file = std::env::temp_dir().join(format!("dm_e2e_vopt_{pid}.dm"));
+    let bin_o0 = std::env::temp_dir().join(format!("dm_e2e_vopt_o0_{pid}"));
+    let bin_o3 = std::env::temp_dir().join(format!("dm_e2e_vopt_o3_{pid}"));
+    let bin_rt = std::env::temp_dir().join(format!("dm_e2e_vopt_rt_{pid}"));
+    let ll_o3 = std::env::temp_dir().join(format!("dm_e2e_vopt_o3_{pid}.ll"));
+    let ll_rt = std::env::temp_dir().join(format!("dm_e2e_vopt_rt_{pid}.ll"));
+
+    let src = r##"module VerifiedOptE2E
+  no_alloc
+
+type PositiveU64 = UInt64 where self > 0
+type BasisPoints = UInt64 where self <= 10_000
+type NonZeroI64  = Int64  where self != 0
+
+struct Gauge
+  val: Int64
+  cap: Int64
+  invariant @val >= 0 && @val <= @cap
+end
+
+impl Gauge
+  verified total def value -> res: Int64
+    ensures res >= 0
+    if @val < 0
+      return 987_654
+    end
+    @val
+  end
+end
+
+verified total def safe_div(a: Int64, b: NonZeroI64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures res == a / b
+  a / b
+end
+
+verified total def compute_scaled(bps: BasisPoints) -> res: UInt64
+  ensures res >= 1_u64 && res <= 10_001_u64
+  if bps > 10_000_u64
+    return 876_543_u64
+  end
+  bps + 1_u64
+end
+
+verified total def verified_loop_sum(n: Int64 where 0 <= n <= 10000) -> res: Int64
+  ensures res >= 0
+  acc = 0
+  i = 0
+  while i < n
+    invariant i >= 0 && i <= n && acc >= 0
+    decreases n - i
+    acc += i
+    i += 1
+  end
+  acc
+end
+
+def main -> Int64
+  g = Gauge.new(val: 42, cap: 100)
+  gv = g.value
+  dv = safe_div(84, 2)
+  sc = compute_scaled(500_u64)
+  ls = verified_loop_sum(200)
+  puts gv
+  puts dv
+  puts sc
+  puts ls
+  0
+end
+"##;
+    std::fs::write(&src_file, src).unwrap();
+
+    // 1. Build at -O3 --verified --opt-report --emit-llvm
+    let b_o3 = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "build",
+            src_file.to_str().unwrap(),
+            "--verified",
+            "-O3",
+            "--opt-report",
+            "--emit-llvm",
+            ll_o3.to_str().unwrap(),
+            "-o",
+            bin_o3.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dm build --verified -O3");
+    let o3_stdout = String::from_utf8_lossy(&b_o3.stdout);
+    let o3_stderr = String::from_utf8_lossy(&b_o3.stderr);
+    assert!(
+        b_o3.status.success(),
+        "dm build --verified -O3 failed:\nstdout:\n{o3_stdout}\nstderr:\n{o3_stderr}"
+    );
+    assert!(o3_stdout.contains("VERIFIED"), "expected VERIFIED:\n{o3_stdout}");
+    assert!(o3_stdout.contains("contracts=false"), "expected auto contracts=false:\n{o3_stdout}");
+    assert!(o3_stdout.contains("Verification-Driven Optimizations"), "missing opt report section:\n{o3_stdout}");
+    assert!(o3_stdout.contains("Assumes emitted:"), "missing Assumes emitted:\n{o3_stdout}");
+    assert!(o3_stdout.contains("Range attrs emitted:"), "missing Range attrs emitted:\n{o3_stdout}");
+    assert!(o3_stdout.contains("Proven nsw/nuw ops:"), "missing Proven nsw/nuw ops:\n{o3_stdout}");
+    assert!(o3_stdout.contains("NoFree fns (no_alloc/pure):"), "missing NoFree fns:\n{o3_stdout}");
+    assert!(o3_stdout.contains("Verified elided checks:"), "missing Verified elided checks:\n{o3_stdout}");
+
+    // 2. Build at -O0 (with runtime contracts) and verify semantic equivalence!
+    let b_o0 = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "build",
+            src_file.to_str().unwrap(),
+            "-O0",
+            "-o",
+            bin_o0.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dm build -O0");
+    assert!(b_o0.status.success(), "dm build -O0 failed:\n{}", String::from_utf8_lossy(&b_o0.stderr));
+
+    // 3. Build at -O3 --verified --runtime-contracts and verify flag override keeps contracts=true!
+    let b_rt = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "build",
+            src_file.to_str().unwrap(),
+            "--verified",
+            "-O3",
+            "--runtime-contracts",
+            "--opt-report",
+            "--emit-llvm",
+            ll_rt.to_str().unwrap(),
+            "-o",
+            bin_rt.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dm build --verified -O3 --runtime-contracts");
+    let rt_stdout = String::from_utf8_lossy(&b_rt.stdout);
+    assert!(b_rt.status.success(), "dm build --runtime-contracts failed:\n{}", String::from_utf8_lossy(&b_rt.stderr));
+    assert!(rt_stdout.contains("contracts=true"), "expected explicit --runtime-contracts to keep contracts=true:\n{rt_stdout}");
+
+    // 4. Execute O0 & O3 binaries and verify identical outputs + dead branch elimination in post-opt IR!
+    let run_o0 = Command::new(&bin_o0).output().expect("run O0");
+    let run_o3 = Command::new(&bin_o3).output().expect("run O3");
+    assert!(run_o0.status.success());
+    assert!(run_o3.status.success());
+    assert_eq!(run_o0.stdout, run_o3.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&run_o3.stdout).trim(),
+        "42\n42\n501\n19900"
+    );
+
+    let ir_o3 = std::fs::read_to_string(&ll_o3).expect("read o3 ll");
+    assert!(!ir_o3.contains("987654"), "dead invariant branch 987654 should be eliminated in post-opt IR");
+    assert!(!ir_o3.contains("876543"), "dead refinement branch 876543 should be eliminated in post-opt IR");
+
+    // 5. Run `dm bench --verified --levels O0,O3 --opt-report`
+    let bench = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "bench",
+            src_file.to_str().unwrap(),
+            "--verified",
+            "--levels",
+            "O0,O3",
+            "--opt-report",
+        ])
+        .output()
+        .expect("dm bench --verified --opt-report");
+    let bench_stdout = String::from_utf8_lossy(&bench.stdout);
+    assert!(
+        bench.status.success(),
+        "dm bench failed:\nstdout:\n{bench_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&bench.stderr)
+    );
+    assert!(bench_stdout.contains("verified=yes"));
+    assert!(bench_stdout.contains("Demantoid Optimization Report"));
+    assert!(bench_stdout.contains("Verification-Driven Optimizations"));
+
+    let _ = std::fs::remove_file(&src_file);
+    let _ = std::fs::remove_file(&bin_o0);
+    let _ = std::fs::remove_file(&bin_o3);
+    let _ = std::fs::remove_file(&bin_rt);
+    let _ = std::fs::remove_file(&ll_o3);
+    let _ = std::fs::remove_file(&ll_rt);
+}
