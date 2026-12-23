@@ -501,6 +501,25 @@ window.DEMANTOID_GUIDE = {
               code: "type PositiveU64 = UInt64 where self > 0\ntype BasisPoints = UInt64 where self <= 10_000\ntype NonZeroI64  = Int64  where self != 0\n\n# Refinamiento inline en parámetros y valor de retorno\nverified total def porcentaje_seguro(\n  n: Int64 where 0 <= n <= 10_000\n) -> res: Int64 where 0 <= res <= 100\n  n / 100\nend"
             },
             {
+              type: "p",
+              text: "**¿Qué pasa si no se respeta un refinamiento?** Hay dos líneas de defensa según cómo compiles: en verificación estática (`dm verify` o `dm build --verified`), el compilador **rechaza el código antes de emitir binario** y entrega un contraejemplo concreto; si se invoca desde código no verificado en `dm run`, el contrato en runtime aborta inmediatamente:"
+            },
+            {
+              type: "compare",
+              leftTitle: "refinamiento_violado.dm (inválido)",
+              leftLang: "dm",
+              leftCode: "# 1) Llamar sin garantizar 0 <= x <= 10_000\nverified total def llamada_insegura(x: Int64) -> Int64\n  porcentaje_seguro(x)\nend\n\n# 2) Violar el `where` de retorno (0 <= res <= 100)\nverified total def porcentaje_roto(\n  n: Int64 where 0 <= n <= 20_000\n) -> res: Int64 where 0 <= res <= 100\n  n / 100\nend\n\n# 3) Llamada desde código no verificado (`dm run`)\ndef main -> Int64\n  puts \"#{porcentaje_seguro(-1)}\"\n  0\nend",
+              rightTitle: "Salida real de `dm verify` y `dm run`",
+              rightLang: "text",
+              rightCode: "$ dm verify refinamiento_violado.dm\nerror: formal verification failed (fn `llamada_insegura`,\n  call precondition for `porcentaje_seguro`)\n  goal: ((0 <= x) && (x <= 10000))\n  counterexample: x = -1\n  --> refinamiento_violado.dm:3:3\n   |\n 3 |   porcentaje_seguro(x)\n   |   ^^^^^^^^^^^^^^^^^^^^\n\nerror: formal verification failed (fn `porcentaje_roto`,\n  postcondition `ensures`)\n  goal: ((0 <= (n / 100)) && ((n / 100) <= 100))\n  counterexample: n = 10100\n  --> refinamiento_violado.dm:9:17\n   |\n 9 | ) -> res: Int64 where 0 <= res <= 100\n   |                 ^^^^^^^^^^^^^^^^^^^^^\n# exit code 1 (bloquea `dm build --verified`)\n\n$ dm run refinamiento_violado.dm\nCONTRACT VIOLATION [requires] in `porcentaje_seguro`:\n  contract condition evaluated to false\n# exit code 101"
+            },
+            {
+              type: "callout",
+              kind: "warning",
+              title: "Doble defensa: estática (0 costo) + runtime",
+              text: "Con `dm build --verified`, cualquier violación como `x = -1` o `n = 10100` detiene la compilación y nunca llega a producción; además, en `-O2`/`-O3`, una vez probado, el chequeo en runtime se elimina y pasa a LLVM como `@llvm.assume` y `range(...)`. Si ejecutas sin `--verified` (p. ej. `dm run`), los contratos siguen activos en runtime y abortan con código `101` en vez de propagar datos corruptos."
+            },
+            {
               type: "callout",
               kind: "verified",
               title: "«Parse, Don't Validate»",
