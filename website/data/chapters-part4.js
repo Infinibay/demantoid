@@ -1,0 +1,819 @@
+// Demantoid Interactive Documentation — Part IV (Chapters 8, 9, 10)
+// Safe C FFI & TCB Audit, Real Projects Walkthrough (6 examples + 29 programs), and Testing/Tooling/LSP/CI
+// Auto-loaded before `data/guide.js` via <script src="data/chapters-part4.js"></script>
+
+window.DEMANTOID_CHAPTERS_P4 = [
+  // ===========================================================================
+  // CAPÍTULO 8: C FFI SEGURO DE PRIMERA CLASE Y AUDITORÍA TCB (`dm audit`)
+  // ===========================================================================
+  {
+    slug: "c-ffi-auditoria",
+    part: "ecosistema",
+    number: 8,
+    title: "C FFI Seguro de Primera Clase y Auditoría TCB (`dm audit`)",
+    shortTitle: "C FFI y Auditoría TCB",
+    level: "Avanzado",
+    readMinutes: 14,
+    summary:
+      "Interoperabilidad nativa con bibliotecas C11 sin sobrecosto: frontera TCB auditable, ABI `#[repr(C)]`, `CStr` con 0 alocaciones, `extern_spec` con alias `as` y contratos `ensures`, envoltorios RAII (`impl Drop`/`defer`), errores reales de `dm check` y auditoría `dm audit --json`.",
+    badges: ["C FFI", "#[repr(C)]", "trusted", "dm audit"],
+    sections: [
+      {
+        id: "frontera-tcb",
+        title: "El Modelo de Frontera TCB (*Trusted Computing Base*)",
+        blocks: [
+          {
+            type: "p",
+            text: "Todo lenguaje de sistemas necesita invocar código C ya existente (POSIX, OpenSSL, SQLite3, drivers de hardware o bibliotecas C11 propias). El problema clásico es que una sola llamada C fuera del modelo del compilador puede introducir *buffer overflows*, fugas de memoria o *use-after-free* que quedan ocultos entre miles de líneas de código."
+          },
+          {
+            type: "p",
+            text: "Demantoid resuelve este problema con un **modelo explícito de frontera TCB** (*Trusted Computing Base*): toda superficie que el verificador formal no puede demostrar por sí mismo queda aislada detrás de **dos únicos mecanismos auditables**:"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**`extern_spec(\"lib\", link: \"...\")`:** declara la firma exacta, el símbolo C real (`as \"c_sym\"`), la biblioteca a enlazar y los contratos opcionales (`ensures`) que el código C promete cumplir.",
+              "**`trusted(reason: \"...\") do ... end` (o función `trusted(reason: \"...\")`):** encapsula la llamada puntual al código externo o a registros físicos MMIO, obligando al autor a documentar *por qué* se satisfacen las precondiciones de C en ese punto."
+            ]
+          },
+          {
+            type: "p",
+            text: "A diferencia de los bloques `unsafe` tradicionales, **la frontera TCB es auditable por máquina**: `dm audit` recorre todo el árbol de módulos importados, enumera cada `extern_spec`, `trusted_block` y `trusted_fn` con su `reason:`, y calcula una huella criptográfica SHA-256 (`specs.lock`) que permite detectar en CI cualquier ampliación no aprobada de la superficie de confianza."
+          },
+          {
+            type: "callout",
+            kind: "verified",
+            title: "`trusted` nunca desactiva tipos ni MVS",
+            text: "Incluso dentro de `trusted(reason: \"...\")`, `dm check` sigue aplicando el chequeo estricto de tipos (`String` vs `CStr`) y la exclusividad mutable de [MVS](#guide/memoria-mvs-no-alloc) (prohibiendo pasar `mut v` dos veces a C). `trusted` solo marca la frontera humana donde el código externo entra en la TCB."
+          }
+        ]
+      },
+      {
+        id: "abi-c-y-repr-c",
+        title: "ABI C11, Layouts `#[repr(C)]` y `CStr` con Cero Alocaciones",
+        blocks: [
+          {
+            type: "p",
+            text: "Para intercambiar datos con C sin serialización ni sobrecosto, Demantoid garantiza correspondencia binaria exacta con los tipos estándar de C11 (`<stdint.h>` y `<stddef.h>`) y respeta el orden y alineamiento de campos en cualquier struct anotado con `#[repr(C)]`:"
+          },
+          {
+            type: "table",
+            caption: "Correspondencia de tipos ABI entre Demantoid y C11",
+            headers: ["Tipo Demantoid", "Tipo C11 equivalente", "Tamaño / ABI", "Notas de uso en FFI"],
+            rows: [
+              ["`Int8` / `UInt8`", "`int8_t` / `uint8_t`", "1 byte", "Bytes crudos, banderas y buffers."],
+              ["`Int16` / `UInt16`", "`int16_t` / `uint16_t`", "2 bytes", "Puertos, cabeceras de red y audio."],
+              ["`Int32` / `UInt32`", "`int32_t` / `uint32_t`", "4 bytes", "Descriptores POSIX (`fd`), códigos de retorno (`int`)."],
+              ["`Int64` / `UInt64`", "`int64_t` / `uint64_t`", "8 bytes", "Enteros de 64 bits exactos y contadores."],
+              ["`Size` / `USize`", "`size_t` / `uintptr_t`", "8 B (64-bit) · 4 B (32-bit)", "Longitudes de buffer y direcciones físicas."],
+              ["`Float32` / `Float64`", "`float` / `double`", "4 bytes / 8 bytes IEEE 754", "Interoperabilidad directa con `libm` y BLAS."],
+              ["`Bool`", "`_Bool` / `bool`", "1 byte", "Valores lógicos `0` / `1`."],
+              ["`RawPtr`", "`void *`", "Puntero nativo (`Copy`)", "Handles opacos de C; comprueba siempre `ffi.null?`."],
+              ["`CStr`", "`const char *`", "Puntero NUL-terminado (`Copy`)", "Cadenas C; obtenidas con `.as_cstr` o `path.with_cstr`."],
+              ["`#[repr(C)] struct T` / `mut T`", "`const T *` / `T *` / `T` por valor", "Layout C exacto", "MVS garantiza que dos `mut T` nunca se solapan en C."]
+            ]
+          },
+          {
+            type: "p",
+            text: "Un diseño clave de Demantoid es que tanto `String` como `Path` mantienen un **byte `\\0` terminal nativo** en su layout de memoria. Por eso, llamar a `label.as_cstr` o `path.with_cstr do |c_path| ... end` pasa un `const char *` válido a C con **0 alocaciones (`malloc`) y 0 copias**."
+          },
+          {
+            type: "compare",
+            leftTitle: "programs/c_lib_demo/counter_c.c (C11)",
+            leftLang: "c",
+            leftCode: "#include <stdint.h>\n\ntypedef struct DmDemoVec2 {\n  double x;\n  double y;\n} DmDemoVec2;\n\ndouble vec2_dot(const DmDemoVec2 *a, const DmDemoVec2 *b) {\n  return a->x * b->x + a->y * b->y;\n}\n\nvoid vec2_scale(DmDemoVec2 *v, double factor) {\n  v->x *= factor;\n  v->y *= factor;\n}\n\nDmDemoVec2 vec2_add(const DmDemoVec2 *a, const DmDemoVec2 *b) {\n  DmDemoVec2 out = { a->x + b->x, a->y + b->y };\n  return out;\n}",
+            rightTitle: "Declaración equivalente en Demantoid (.dm)",
+            rightLang: "dm",
+            rightCode: "#[repr(C)]\nstruct Vec2C\n  x: Float64\n  y: Float64\nend\n\nextern_spec(\"counter_c\")\n  def dot(a: Vec2C, b: Vec2C) -> Float64 as \"vec2_dot\"\n  def scale!(mut v: Vec2C, factor: Float64) as \"vec2_scale\"\n  def add_vec(a: Vec2C, b: Vec2C) -> Vec2C as \"vec2_add\"\nend\n\n# `scale!` muta el struct en sitio vía puntero C sin copias;\n# `add_vec` recibe `Vec2C` de 16 bytes por valor ABI."
+          }
+        ]
+      },
+      {
+        id: "extern-spec-contratos-autolink",
+        title: "`extern_spec`, Alias `as \"c_sym\"`, Contratos FFI y Auto-Link",
+        blocks: [
+          {
+            type: "p",
+            text: "Los bloques `extern_spec` permiten exponer APIs de C con nombres idiomáticos de Demantoid (incluidos sufijos `?` y `!`) mediante `as \"simbolo_c\"`, declarar enlace automático aislado por módulo con `link: \"lib\"`, y adjuntar postcondiciones `ensures` que el verificador formal y el optimizador LLVM aprovechan:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Declaraciones `extern_spec` con contratos y auto-link (de `examples/06` y `programs/16`)",
+            code: "# 1. Contratos FFI sobre syscalls POSIX (`examples/06_slab_allocator_and_ffi.dm`)\nextern_spec(\"libc\")\n  def open(path: CStr, flags: Int32) -> Int32\n    ensures result >= -1\n  end\n\n  def read(fd: Int32, mut buf: Bytes) -> Int64\n    ensures result == -1 || (0 <= result && result.to_int <= buf.size.to_int)\n  end\n\n  def close(fd: Int32) -> Int32\nend\n\n# 2. Alias idiomáticos + auto-link aislado (`-lm` solo si el módulo se importa)\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**Alias `as \"c_sym\"`:** permite que el código Demantoid llame a `counter_c.inc!(@raw)` o `libm.c_hypot(3.0, 4.0)` mientras el enlazador resuelve exactamente `dm_demo_counter_inc` o `hypot`.",
+              "**Contratos `ensures` sobre C:** el verificador formal (`dm verify`) asume `result >= -1` y `result.to_int <= buf.size.to_int` como axiomas en las pruebas posteriores, y el optimizador LLVM 23 los baja como metadatos `range(...)` cuando la firma lo permite. Por transparencia, cada símbolo `extern_spec` queda listado en `dm audit` para revisión humana.",
+              "**Auto-link aislado por módulo:** `extern_spec(\"ssl\", link: \"ssl\")` (en `std.net.tls`) o `extern_spec(\"sqlite3\", link: \"sqlite3\")` (en `std.data.sqlite`) solo añade `-lssl` o `-lsqlite3` a la orden de enlazado si tu programa realmente importa ese módulo."
+            ]
+          }
+        ]
+      },
+      {
+        id: "raii-handles-y-std-os-ffi",
+        title: "Receta Completa: Envoltorio RAII de Handles C y `std.os.ffi`",
+        blocks: [
+          {
+            type: "p",
+            text: "El patrón idiomático para envolver cualquier recurso opaco de C (`FILE*`, `sqlite3*`, `SSL*`, `DmDemoCounter*`) consta de **5 pasos deterministas** que eliminan fugas y *double-free* sin GC:"
+          },
+          {
+            type: "list",
+            ordered: true,
+            items: [
+              "**Encapsula el `RawPtr` dentro de un `struct` dueño** (no expongas punteros crudos en tu API pública).",
+              "**Comprueba `ffi.null?(@raw)`** en cada método antes de cruzar la frontera C.",
+              "**Aísla cada llamada C** dentro de un bloque `trusted(reason: \"...\")` lo más pequeño posible.",
+              "**Convierte cadenas/buffers de salida de forma NULL-safe** usando `ffi.from_cstr`, `ffi.string_from_ptr` o `ffi.bytes_from_ptr`.",
+              "**Garantiza limpieza idempotente con `impl Drop` (o `defer`)**, poniendo `@raw = ffi.null` tras liberar el handle."
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Envoltorio RAII completo sobre `DmDemoCounter*` (basado en `programs/16_c_ffi_library.dm`)",
+            code: "module CounterWrapper\nimport std.os.ffi\n\nextern_spec(\"counter_c\")\n  def create(label: CStr, initial: Int64, step: Int64) -> RawPtr as \"dm_demo_counter_create\"\n  def inc!(handle: RawPtr) -> Int64                              as \"dm_demo_counter_inc\"\n  def label(handle: RawPtr) -> CStr                              as \"dm_demo_counter_label\"\n  def free!(handle: RawPtr)                                      as \"dm_demo_counter_free\"\nend\n\npub struct Counter\n  raw: RawPtr\nend\n\n# RAII determinista: garantiza liberar el recurso incluso ante `return` temprano o `try`\nimpl Drop for Counter\n  def drop!\n    close!\n  end\nend\n\nimpl Counter\n  pub def open(label: Str, initial: Int64, step: Int64) -> Counter\n    ptr = trusted(reason: \"dm_demo_counter_create copies NUL-terminated label and returns owned handle\") do\n      counter_c.create(label.as_cstr, initial, step)\n    end\n    Counter.new(raw: ptr)\n  end\n\n  pub def open? -> Bool = !ffi.null?(@raw)\n\n  pub def inc! -> Int64\n    return 0 if ffi.null?(@raw)\n    trusted(reason: \"@raw is checked non-null before calling dm_demo_counter_inc\") do\n      counter_c.inc!(@raw)\n    end\n  end\n\n  pub def label -> String\n    return \"\" if ffi.null?(@raw)\n    trusted(reason: \"dm_demo_counter_label returns a NUL-terminated buffer owned by DmDemoCounter\") do\n      ffi.from_cstr(counter_c.label(@raw))\n    end\n  end\n\n  # Idempotente: llamar a `close!` dos veces (o seguido de `drop!`) nunca hace double-free\n  pub def close!\n    if !ffi.null?(@raw)\n      trusted(reason: \"dm_demo_counter_free releases the opaque C handle at most once\") do\n        counter_c.free!(@raw)\n      end\n      @raw = ffi.null\n    end\n  end\nend"
+          },
+          {
+            type: "p",
+            text: "La librería estándar aplica exactamente este mismo patrón en `std/os/ffi.dm` (importable con `import std.os.ffi`). Observa cómo `c_memcmp` acota defensivamente la longitud al mínimo de ambos slices **antes** de entrar al bloque `trusted`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Extracto real de `std/os/ffi.dm`",
+            code: "extern_spec(\"libc\")\n  def ffi_c_strlen(s: CStr) -> Size as \"strlen\"\n  def ffi_c_memcmp(a: RawPtr, b: RawPtr, n: Size) -> Int32 as \"memcmp\"\nend\n\npub def null -> RawPtr = Ffi.null\npub def null?(ptr: RawPtr) -> Bool = Ffi.null?(ptr)\npub def from_cstr(ptr: CStr) -> String = Ffi.from_cstr(ptr)\n\npub def c_strlen(s: Str) -> Size\n  trusted(reason: \"s.as_cstr guarantees a NUL-terminated buffer valid for this call\") do\n    libc.ffi_c_strlen(s.as_cstr)\n  end\nend\n\npub def c_memcmp(a: Bytes, b: Bytes, n: Size) -> Int32\n  max_a = a.size\n  max_b = b.size\n  limit = if max_a < max_b then max_a else max_b end\n  cmp_n = if n < limit then n else limit end\n  return 0_i32 if cmp_n == 0_u64\n  trusted(reason: \"cmp_n is bounded by min(a.size, b.size) before calling libc memcmp\") do\n    libc.ffi_c_memcmp(a.as_ptr, b.as_ptr, cmp_n)\n  end\nend"
+          }
+        ]
+      },
+      {
+        id: "errores-frontera-ffi",
+        title: "¿Qué Pasa si Violas Tipos FFI, MVS o la Justificación `trusted`?",
+        blocks: [
+          {
+            type: "p",
+            text: "Demantoid protege la frontera C en dos capas complementarias: **`dm check`** rechaza errores de ABI/tipos (como pasar un `String` en vez de `CStr`) y violaciones de aliasing mutable (`mut v, mut v`) incluso dentro de `trusted`; y **`dm audit`** expone de inmediato cualquier símbolo externo o bloque `trusted` sin `reason:` (marcándolo explícitamente como `<unspecified>` para que CI lo bloquee):"
+          },
+          {
+            type: "compare",
+            leftTitle: "Errores comunes en frontera FFI (.dm)",
+            leftLang: "dm",
+            leftCode: "# Error 1: pasar `String` donde C exige `CStr` (falta `.as_cstr`)\ndef open_bad(path: String) -> Int32\n  trusted(reason: \"open\") do\n    libc.c_open(path, 0_i32)\n  end\nend\n\n# Error 2: aliasing mutable hacia C (viola MVS aun dentro de `trusted`)\ndef bad_alias(mut v: Vec2C)\n  trusted(reason: \"calling C swap\") do\n    counter_c.swap_vecs!(mut v, mut v)\n  end\nend\n\n# Mala práctica 3: `trusted` sin `reason:` (marcado por `dm audit`)\ndef sin_justificacion(x: Float64, y: Float64) -> Float64\n  trusted do\n    libm.c_hypot(x, y)\n  end\nend",
+            rightTitle: "Salidas reales de `dm check` y `dm audit`",
+            rightLang: "text",
+            rightCode: "$ dm check ffi_arg_mismatch.dm\nerror: type mismatch for argument `path` in call to `c_open`: expected `CStr`, found `String`\n  --> ffi_arg_mismatch.dm:9:17\n   |\n  9|     libc.c_open(path, 0_i32)\n   |                 ^^^^\n\n$ dm check ffi_mut_aliasing.dm\nerror: cannot pass `mut v` more than once in the same call (mutable aliasing violates MVS exclusive mutability)\n  --> ffi_mut_aliasing.dm:14:33\n   |\n 14|     counter_c.swap_vecs!(mut v, mut v)\n   |                                 ^^^^^\n\n$ dm audit ffi_no_reason_audit.dm\nTCB Audit Report for ffi_no_reason_audit.dm (module=FfiAuditDemo)\n  trusted/extern TCB: 2 entries\n    - [extern_spec] libm::c_hypot: external C/FFI contract from `libm` (alias `hypot`), link: -lm\n    - [trusted_block] sin_justificacion: <unspecified>"
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Política recomendada en CI: cero `<unspecified>` y `specs.lock` obligatorio",
+            text: "Aunque el parser permite escribir `trusted do ... end` sin `reason:` durante prototipado rápido, `dm audit` registra inmediatamente `\"reason\": \"<unspecified>\"` y cambia el `specs_hash`. En proyectos reales, combina `dm verify --check-lock specs.lock` con un chequeo `jq` sobre `dm audit --json` para prohibir cualquier bloque `trusted` sin justificación revisada."
+          }
+        ]
+      },
+      {
+        id: "compilacion-y-auditoria-tcb",
+        title: "Compilación con C, Enlazado y Salida Real de `dm audit`",
+        blocks: [
+          {
+            type: "p",
+            text: "Tanto `dm build`, `dm run` como `dm bench` aceptan fuentes C11 adicionales con `--c-src <archivo.c>`, rutas de bibliotecas con `-L <dir>` y bibliotecas externas con `-l <lib>`, además de aplicar automáticamente cualquier `link: \"...\"` declarado en `extern_spec`:"
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Compilar, ejecutar con C11 y auditar la TCB",
+            code: "# 1. Compilar y ejecutar `programs/16_c_ffi_library.dm` enlazando `counter_c.c` (`-lm` es automático)\ndm run --c-src programs/c_lib_demo/counter_c.c programs/16_c_ffi_library.dm\n# === Program 16: Real C11 Library + std.os.ffi Aliasing & Auto-Link Demo ===\n#   [OK] std.os.ffi aliased libc & memory helpers (pid=1257402)\n#   [OK] Counter C handle wrapper (aliased symbols): requests_total = 150\n#   [defer] Counter deterministically freed (open?=false)\n#   [OK] Vec2 #[repr(C)] + libm auto-link (-lm): hypot(3,4)=5.0, hypot(5,12)=13, v3=(9.5, 9)\n# ALL C FFI LIBRARY TESTS PASSED!\n\n# 2. Enlazar contra librerías nativas en directorios personalizados\ndm build -L /usr/local/lib -l mylib --c-src csrc/bridge.c src/app.dm -o bin/app"
+          },
+          {
+            type: "p",
+            text: "A continuación se muestra la **salida real exacta** de `dm audit` en modo humano y en modo `--json` sobre `examples/06_slab_allocator_and_ffi.dm`:"
+          },
+          {
+            type: "compare",
+            leftTitle: "dm audit examples/06_slab_allocator_and_ffi.dm",
+            leftLang: "text",
+            leftCode: "TCB Audit Report for examples/06_slab_allocator_and_ffi.dm (module=LowLevelAllocAndFfi)\n  verified functions: 3\n  total functions:    3\n  specs.lock hash:    c8d6dcd29bdc839200562213e5f8b41043464eb1e0b7142cc82506ef6f77c855\n  trusted/extern TCB: 6 entries\n    - [extern_spec] libc::open: external C/FFI contract from `libc`\n    - [extern_spec] libc::read: external C/FFI contract from `libc`\n    - [extern_spec] libc::close: external C/FFI contract from `libc`\n    - [trusted_block] read_small_config: POSIX open with validated NUL-terminated CStr\n    - [trusted_block] read_small_config: Closing owned valid fd\n    - [trusted_block] read_small_config: POSIX read into valid mutable slice",
+            rightTitle: "dm audit examples/06_slab_allocator_and_ffi.dm --json",
+            rightLang: "json",
+            rightCode: "{\n  \"module\": \"LowLevelAllocAndFfi\",\n  \"verified_fns\": 3,\n  \"total_fns\": 3,\n  \"specs_hash\": \"c8d6dcd29bdc839200562213e5f8b41043464eb1e0b7142cc82506ef6f77c855\",\n  \"tcb_entries\": [\n    {\"kind\": \"extern_spec\", \"name\": \"libc::open\", \"reason\": \"external C/FFI contract from `libc`\"},\n    {\"kind\": \"extern_spec\", \"name\": \"libc::read\", \"reason\": \"external C/FFI contract from `libc`\"},\n    {\"kind\": \"extern_spec\", \"name\": \"libc::close\", \"reason\": \"external C/FFI contract from `libc`\"},\n    {\"kind\": \"trusted_block\", \"name\": \"read_small_config\", \"reason\": \"POSIX open with validated NUL-terminated CStr\"},\n    {\"kind\": \"trusted_block\", \"name\": \"read_small_config\", \"reason\": \"Closing owned valid fd\"},\n    {\"kind\": \"trusted_block\", \"name\": \"read_small_config\", \"reason\": \"POSIX read into valid mutable slice\"}\n  ]\n}"
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Puerta de seguridad TCB automatizada en CI con `dm audit --json` + `jq`",
+            code: "# 1. Generar reporte JSON auditable de todo el grafo de imports\ndm audit examples/06_slab_allocator_and_ffi.dm --json > tcb_report.json\n\n# 2. Fallar si existe algún `trusted` sin `reason:` (<unspecified>)\njq -e '[.tcb_entries[] | select(.reason == \"<unspecified>\")] | length == 0' tcb_report.json\n\n# 3. Fallar si el número de entradas TCB supera el presupuesto aprobado\njq -e '.tcb_entries | length <= 6' tcb_report.json"
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "¿Por qué `label.as_cstr` y `path.with_cstr` pueden pasar cadenas a funciones C con 0 alocaciones en el heap?",
+        options: [
+          "Porque Demantoid copia el texto en un buffer global estático compartido",
+          "Porque `String` y `Path` mantienen un byte `\\0` terminal nativo en su representación en memoria",
+          "Porque las funciones C aceptan punteros sin terminador nulo",
+          "Porque `CStr` activa automáticamente el recolector de basura"
+        ],
+        answerIndex: 1,
+        explanation:
+          "El layout nativo de `String` y `Path` incluye un `\\0` terminal, permitiendo exponer un `const char *` (`CStr`) en tiempo O(1) y con 0 `malloc`."
+      },
+      {
+        question: "¿Qué ocurre si un bloque `trusted` se escribe sin `reason: \"...\"` y se ejecuta `dm audit`?",
+        options: [
+          "`dm audit` lo ignora y no lo incluye en el reporte",
+          "`dm audit` lo reporta explícitamente con `reason` igual a `<unspecified>` y altera la huella `specs_hash`",
+          "El compilador lo convierte automáticamente en una función `verified total`",
+          "Solo afecta a compilación para Wasm32"
+        ],
+        answerIndex: 1,
+        explanation:
+          "Cada bloque `trusted` entra en la TCB reportada por `dm audit` (tanto en texto como en `--json`); omitir `reason:` aparece como `<unspecified>`, facilitando que CI lo rechace."
+      },
+      {
+        question: "¿Qué garantiza envolver un `RawPtr` de C con `impl Drop` y poner `@raw = ffi.null` dentro de `close!`?",
+        options: [
+          "Libera el recurso de forma determinista incluso con `return` temprano o `try`, y evita *double-free* si `close!` se llama manualmente antes del `drop!`",
+          "Desactiva las comprobaciones de tipos de `dm check`",
+          "Hace que el handle C sea seguro para compartir sin `Mutex` entre hilos",
+          "Elimina la necesidad de declarar `extern_spec`"
+        ],
+        answerIndex: 0,
+        explanation:
+          "RAII ejecuta `drop!` al salir de cualquier ámbito léxico, y asignar `@raw = ffi.null` después de `free!` garantiza que `close!` sea 100% idempotente."
+      },
+      {
+        question: "¿Cuándo añade el compilador `-lm` si un módulo de `std/` declara `extern_spec(\"libm\", link: \"m\")`?",
+        options: [
+          "Siempre en todos los binarios Demantoid, aunque no usen matemáticas",
+          "Solo si el programa (directa o transitivamente) importa el módulo que contiene ese `extern_spec`",
+          "Nunca; el usuario siempre debe pasar `-lm` manualmente en CLI",
+          "Solo cuando se pasa el flag `--fast-math`"
+        ],
+        answerIndex: 1,
+        explanation:
+          "El auto-link está aislado por módulo importado: únicamente se añaden las banderas `-l<lib>` de los módulos realmente presentes en el grafo de dependencias."
+      }
+    ]
+  },
+
+  // ===========================================================================
+  // CAPÍTULO 9: RECORRIDO PROFUNDO POR LOS 6 PROYECTOS Y LOS 29 PROGRAMAS
+  // ===========================================================================
+  {
+    slug: "proyectos-reales",
+    part: "ecosistema",
+    number: 9,
+    title: "Recorrido Profundo: los 6 Proyectos de `examples/` y los 29 Programas de `programs/`",
+    shortTitle: "Proyectos Reales",
+    level: "Intermedio",
+    readMinutes: 18,
+    summary:
+      "Análisis arquitectónico guiado de los 6 diseños oficiales en `examples/` (49 teoremas probados en total: HTTP zero-copy, ledger financiero, UI/grafo con `Pool`, UART bare-metal `no_alloc`, parser Ethernet/IPv4/UDP y slab allocator + FFI) más el mapa completo y categorizado de los 29 programas ejecutables en `programs/`.",
+    badges: ["6 Ejemplos", "29 Programas", "49 Teoremas"],
+    sections: [
+      {
+        id: "mapa-ejemplos",
+        title: "Mapa Arquitectónico de los 6 Proyectos Oficiales (`examples/`)",
+        blocks: [
+          {
+            type: "p",
+            text: "La carpeta `examples/` contiene **6 diseños de referencia completos** que abarcan desde un servidor web concurrente hasta firmware *bare-metal* `no_alloc` y un *slab allocator* con tokens lineales. Juntos demuestran **49 teoremas formales** sin una sola dependencia SMT externa:"
+          },
+          {
+            type: "table",
+            caption: "Resumen verificado de los 6 proyectos oficiales en `examples/`",
+            headers: ["Archivo", "Dominio", "Modo", "Teoremas (`dm verify`)", "TCB (`dm audit`)", "Técnicas clave"],
+            rows: [
+              ["`01_http_mini_server.dm`", "Backend Web", "Estándar", "— (chequeado MVS)", "0 entradas", "`view struct`, `StringBuf <<`, `region`, `task_scope`, `spawn_detached`."],
+              ["`02_verified_ledger.dm`", "Finanzas / Formal", "Estándar", "**9/9 PROVED**", "**0 entradas**", "`PositiveU64`, `BasisPoints`, `transfer!` MVS, `.to_u64_exact`, `spec def` + `proof`."],
+              ["`03_graph_and_ui_traits.dm`", "UI / Grafos", "Estándar", "— (chequeado MVS)", "0 entradas", "`trait`, `via @audit`, `delegate`, `any Drawable`, `enum via variants`, `Pool[T]`, `uses(@config)`."],
+              ["`04_baremetal_uart_ringbuf.dm`", "Embebido / Driver", "**`no_alloc`**", "**16/16 PROVED**", "3 (`trusted_fn` MMIO)", "`FixedRingBuf[T: Copy, N]`, invariantes de struct, `#[repr(C)] Pl011Regs`, `on_rx_irq!` acotado."],
+              ["`05_zero_copy_packet_parser.dm`", "Red / Kernel", "**`no_alloc`**", "**7/7 PROVED**", "**0 entradas**", "`view struct` encadenados (Ethernet → IPv4 → UDP), `const` de módulo, `read_be_u16/u32`."],
+              ["`06_slab_allocator_and_ffi.dm`", "Sistemas / Allocator", "Estándar", "**17/17 PROVED**", "6 (`libc` + `trusted`)", "`FixedSlab[BLOCK_SIZE, CAPACITY]`, `BlockToken` lineal (`take`), `forall k in 0...i`, `with_cstr` + `defer`."]
+            ]
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Comandos reales de validación y verificación sobre `examples/`",
+            code: "# Comprobar tipos, MVS, vistas, traits y reglas `no_alloc` en los 6 ejemplos\ndm check examples/01_http_mini_server.dm examples/02_verified_ledger.dm \\\n         examples/03_graph_and_ui_traits.dm examples/04_baremetal_uart_ringbuf.dm \\\n         examples/05_zero_copy_packet_parser.dm examples/06_slab_allocator_and_ffi.dm\n\n# Demostrar los 49 teoremas formales nativos\ndm verify examples/02_verified_ledger.dm         # VERIFIED ... theorems=9/9,  verifier=PASS, tcb_entries=0\ndm verify examples/04_baremetal_uart_ringbuf.dm  # VERIFIED ... theorems=16/16, verifier=PASS, tcb_entries=3\ndm verify examples/05_zero_copy_packet_parser.dm # VERIFIED ... theorems=7/7,  verifier=PASS, tcb_entries=0\ndm verify examples/06_slab_allocator_and_ffi.dm  # VERIFIED ... theorems=17/17, verifier=PASS, tcb_entries=6"
+          }
+        ]
+      },
+      {
+        id: "ejemplo-01-http",
+        title: "01 · Servidor HTTP Zero-Copy (`examples/01_http_mini_server.dm`)",
+        blocks: [
+          {
+            type: "p",
+            text: "Este ejemplo muestra cómo construir un servidor HTTP de alto rendimiento con sintaxis tan limpia como Ruby pero con **cero copias durante el parseo**, **cero pausas de GC** y **cero anotaciones de lifetime `<'a>`**:"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**`view struct HttpRequest`:** almacena slices `Str` (`method`, `path`, `auth_token`, `body`) apuntando directamente al buffer de red de entrada. Al ser una vista de segunda clase, vive en el stack/registros y el compilador prohíbe guardarla en colecciones persistentes.",
+              "**`StringBuf << \"<li>...\"` + `.freeze`:** renderiza HTML fusionando la interpolación directamente en el buffer pre-dimensionado (0 `String` temporales) y transfiere el buffer a `String` en O(1).",
+              "**`Hash[String, Session].get(tok)`:** busca en la tabla de sesiones usando el `Str` prestado del header `Authorization: Bearer ...` sin alocar un `String` temporal.",
+              "**`region do |arena|` + `task_scope` + `spawn_detached`:** los parámetros de query se alocan en una arena ligada al request que se libera entera al salir; `task_scope` ejecuta el render HTML y las métricas en paralelo prestando `req`, `params` y `catalog` sin clonar; y `spawn_detached(take log_entry)` envía telemetría ligera en segundo plano liberando el buffer crudo de la petición."
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Extracto clave de `examples/01_http_mini_server.dm`",
+            code: "view struct HttpRequest\n  method: Str\n  path: Str\n  auth_token: Str?\n  body: Str\nend\n\ndef handle_connection(\n  raw_frame: Str,\n  sessions: Hash[String, Session],\n  catalog: Slice[Product],\n  mut audit_log: Channel[Shared[String]]\n) -> Result[HttpResponse, ParseError]\n  req = try parse_request(raw_frame)          # 0 alocaciones, 0 <'a>\n  session = if tok = req.auth_token then sessions.get(tok) else nil end\n  user_label: Str = session&.user_id ?? \"Invitado\"\n\n  region do |arena|\n    params = decode_query_params(req.path, using: arena)\n\n    # Hilos estructurados prestan `req`, `params` y `catalog` sin clonar\n    html, metrics_tag = task_scope do |s|\n      t_html = s.spawn { render_catalog(user_label, catalog) }\n      t_meta = s.spawn { \"path=#{req.path} params=#{params.size}\" }\n      (t_html.join, t_meta.join)\n    end\n\n    log_entry = Shared.new(\"#{req.method} #{metrics_tag} user=#{user_label}\")\n    spawn_detached(take log_entry) { |msg| audit_log.send!(msg) }\n\n    Ok(HttpResponse.new(status: 200, content_type: \"text/html; charset=utf-8\", body: take html))\n  end\nend"
+          }
+        ]
+      },
+      {
+        id: "ejemplo-02-ledger",
+        title: "02 · Motor Financiero Verificado (`examples/02_verified_ledger.dm`) — 9/9 PROVED",
+        blocks: [
+          {
+            type: "p",
+            text: "Este módulo demuestra la sinergia perfecta entre **tipos de refinamiento (`where`)**, **exclusividad MVS**, **aritmética de ancho extendido** y **lemas inductivos sobre secuencias** — todo con **0 entradas TCB** (`tcb_entries=0`):"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**Tipos de dominio `PositiveU64` y `BasisPoints`:** codifican `self > 0` y `self <= 10_000` (0.00%..100.00%) en el sistema de tipos.",
+              "**`safe_div`:** descarta explícitamente `!(a == Int64::MIN && b == -1)` para evitar traps de hardware (`SIGFPE` / `#DE`).",
+              "**`transfer!(mut from, mut to, amount)`:** gracias a MVS, llamar `transfer!(mut a, mut a, 10)` es ilegal en compilación; el verificador demuestra conservación exacta (`from.balance + to.balance == old(...)`) y atomicidad ante `Err(_)` sin escribir `requires from != to`.",
+              "**`compute_fee`:** realiza `(amount.to_u128 * bps.to_u128) / 10_000_u128` sin overflow intermedio y estrecha con `.to_u64_exact`, probando que `fee <= amount <= UInt64::MAX` sin truncamiento.",
+              "**`Ledger.transfer_by_index!` + `spec def total_supply` + `proof`:** al operar sobre un `Array[Account]` por índices `i, j` (donde sí podrían coincidir), el contrato exige `i != j` y cierra la conservación global con `Seq.lemma_sum_two_updates` (borrado en runtime).",
+              "**Frontera «Parse, Don't Validate» (`parse_positive_amount`):** convierte texto externo `Str` en `PositiveU64` usando un `if val > 0` normal sin `trusted`."
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Extracto clave de `examples/02_verified_ledger.dm` (`dm verify` → 9/9 PROVED)",
+            code: "type PositiveU64 = UInt64 where self > 0\ntype BasisPoints = UInt64 where self <= 10_000\n\nverified total def compute_fee(amount: UInt64, bps: BasisPoints) -> fee: UInt64\n  ensures fee <= amount\n  ensures fee.to_int == (amount.to_int * bps.to_int) / 10_000\n\n  wide = (amount.to_u128 * bps.to_u128) / 10_000_u128\n  wide.to_u64_exact\nend\n\nimpl Ledger\n  spec def total_supply -> Int\n    @accounts.view.map(|a| a.balance.to_int).sum\n  end\n\n  verified total def transfer_by_index!(i: Size, j: Size, amount: PositiveU64) -> res: Result[Unit, TransferError]\n    requires i < @accounts.size && j < @accounts.size\n    requires i != j\n    ensures  total_supply == old(total_supply)\n\n    from_acc = @accounts[i]\n    to_acc   = @accounts[j]\n    return Err(TransferError::AccountFrozen) if from_acc.frozen || to_acc.frozen\n    return Err(TransferError::InsufficientFunds) if from_acc.balance < amount\n    new_to = to_acc.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\n\n    @accounts[i].balance = from_acc.balance - amount\n    @accounts[j].balance = new_to\n\n    proof {\n      Seq.lemma_sum_two_updates(@accounts.view, i, -amount.to_int, j, amount.to_int)\n    }\n    Ok(Unit)\n  end\nend"
+          }
+        ]
+      },
+      {
+        id: "ejemplo-03-grafo-ui",
+        title: "03 · Grafo de Escena UI, Traits y Composición sin Herencia (`examples/03_graph_and_ui_traits.dm`)",
+        blocks: [
+          {
+            type: "p",
+            text: "Las interfaces gráficas con árboles padre-hijo y widgets heterogéneos suelen ser el punto más doloroso en lenguajes sin GC (en Rust obligan a `Rc<RefCell<T>>` o a pelear con el *borrow checker*). Este ejemplo muestra cómo Demantoid lo resuelve con elegancia:"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**Composición sin herencia:** `Button` reutiliza estado y métodos de `AuditInfo` y `Logger` en una sola línea con `impl Timestamped for Button via @audit` y `delegate :info, :warn to: @logger`.",
+              "**Tres modos de polimorfismo conviviendo:** estático por defecto (`item: Drawable`), suma cerrada sin vtable ni heap (`enum UiElement = Button | Label` + `impl Drawable for UiElement via variants`) y colección abierta para plugins (`Array[any Drawable]`).",
+              "**Árbol con puntero al padre sin ciclos:** `SceneTree` guarda todos los nodos en un `Pool[SceneNode]` contiguo y los enlaza mediante `Handle[SceneNode]` de 8 bytes con generación.",
+              "**Préstamo parcial `uses(@config)`:** permite llamar a `apply_theme_to(mut node)` mientras `@nodes.each_mut` muta los nodos, porque el compilador sabe que `@config` y `@nodes` son campos disjuntos."
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Extracto clave de `examples/03_graph_and_ui_traits.dm`",
+            code: "# Composición limpia sin clases base\nimpl Timestamped for Button via @audit\n\nimpl Button\n  delegate :info, :warn to: @logger\n  def valid_label? -> Bool = !@label.blank?   # vía `extend Str` + `using TextExt`\nend\n\n# Suma cerrada sin vtable vs colección abierta con `any`\nenum UiElement = Button | Label\nimpl Drawable for UiElement via variants\n\ndef build_plugin_toolbar(btn: Button, lbl: Label) -> Array[any Drawable]\n  [take btn, take lbl]\nend\n\n# Préstamo parcial `uses(@config)`: disjunto de `mut @nodes`!\nimpl SceneTree\n  pub def apply_theme_to(uses(@config), mut node: SceneNode)\n    if @config.dark_mode\n      # ajusta contraste usando `@config.scale`\n    end\n  end\n\n  pub def refresh_all!\n    @nodes.each_mut { |node| apply_theme_to(mut node) }\n  end\nend"
+          }
+        ]
+      },
+      {
+        id: "ejemplo-04-uart",
+        title: "04 · Driver UART PL011 Bare-Metal `no_alloc` (`examples/04_baremetal_uart_ringbuf.dm`) — 16/16 PROVED",
+        blocks: [
+          {
+            type: "p",
+            text: "Este driver para un periférico UART ARM PL011 demuestra que Demantoid funciona a nivel de firmware y kernel con **cero alocaciones dinámicas** (`no_alloc`), **latencia acotada** en interrupciones IRQ y **16/16 teoremas formales**:"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**Directiva `no_alloc`:** el compilador rechaza en tiempo de compilación cualquier uso de heap o `String` dinámico en el módulo.",
+              "**`FixedRingBuf[T: Copy, const N: Size]`:** mantiene tres invariantes de struct verificados (`N > 0 && N <= 65_536`, `@head < N`, `@len <= N`). En `push!`, evita el operador `%` no lineal calculando `dist = N - @head` y `tail = if @len < dist then @head + @len else @len - dist end`, de modo que `dm verify` prueba `tail < N` en milisegundos y LLVM elimina el *bounds-check*.",
+              "**Registros MMIO tipados (`#[repr(C)] Pl011Regs`):** separa registros de lectura/escritura (`MmioReg[UInt32]`) de registros de solo lectura (`MmioReadReg[UInt32]`) con semántica `volatile`.",
+              "**TCB mínima (3 entradas):** solo los 3 accesores físicos (`regs_write_dr`, `regs_read_fr`, `regs_read_dr`) son `trusted`. La rutina de interrupción `verified total def on_rx_irq!` limita el drenado a `32.times` para garantizar terminación y latencia acotada."
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Extracto clave de `examples/04_baremetal_uart_ringbuf.dm` (`dm verify` → 16/16 PROVED)",
+            code: "module BareMetalUart\n  no_alloc\n\nstruct FixedRingBuf[T: Copy, const N: Size]\n  data: FixedArray[T, N]\n  head: Size\n  len: Size\n\n  invariant N > 0 && N <= 65_536\n  invariant @head < N\n  invariant @len <= N\nend\n\nimpl[T: Copy, const N: Size] FixedRingBuf[T, N]\n  verified total def push!(byte: T) -> pushed: Bool\n    ensures pushed  ==> (@len == old(@len) + 1)\n    ensures !pushed ==> (@len == old(@len))\n\n    return false if @len == N\n    dist = N - @head\n    tail = if @len < dist then @head + @len else @len - dist end\n    @data[tail] = byte    # `tail < N` probado -> 0 bounds-check en runtime\n    @len += 1\n    true\n  end\nend\n\n#[repr(C)]\nstruct Pl011Regs\n  dr: MmioReg[UInt32]       # 0x00 Data Register\n  _pad: FixedArray[UInt32, 5]\n  fr: MmioReadReg[UInt32]   # 0x18 Flag Register (solo lectura)\nend\n\n# Rutina de interrupción (IRQ): O(1), 0 heap, terminación probada\nverified total def on_rx_irq!\n  32.times do\n    break if (regs_read_fr & UART_FR_RXFE) != 0\n    @rx_buf.push!(regs_read_dr)\n  end\nend"
+          }
+        ]
+      },
+      {
+        id: "ejemplo-05-packet",
+        title: "05 · Parser Zero-Copy Ethernet/IPv4/UDP (`examples/05_zero_copy_packet_parser.dm`) — 7/7 PROVED",
+        blocks: [
+          {
+            type: "p",
+            text: "Los parsers de protocolos de red son fuente histórica de vulnerabilidades críticas (lecturas fuera de límites tipo *Heartbleed*). Este módulo `no_alloc` con **0 entradas TCB** encadena tres `view struct` sobre el buffer DMA crudo de la NIC y demuestra matemáticamente que **ningún índice ni slice puede exceder el tamaño real del paquete**:"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**Constantes de módulo (`ETH_HEADER_LEN = 14`, `ETHERTYPE_IPV4 = 0x0800`, `IP_PROTO_UDP = 17`, `UDP_HEADER_LEN = 8`):** inyectadas directamente en el entorno del verificador formal.",
+              "**Lectores big-endian verificados (`read_be_u16`, `read_be_u32`):** declaran `requires offset + 2 <= buf.size` y `requires offset + 4 <= buf.size`; cada *call-site* debe demostrar esa precondición estáticamente.",
+              "**Validación de campos forjados en IPv4 y UDP:** `parse_ipv4` comprueba `ihl < 20 || ihl > pkt.size` y `total_len < ihl || total_len > pkt.size` antes de devolver `pkt[ihl..total_len]`."
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Extracto clave de `examples/05_zero_copy_packet_parser.dm` (`dm verify` → 7/7 PROVED)",
+            code: "module NetPacketParser\n  no_alloc\n\nconst ETH_HEADER_LEN: Size   = 14\nconst ETHERTYPE_IPV4: UInt16 = 0x0800\nconst IP_PROTO_UDP: UInt8    = 17\nconst UDP_HEADER_LEN: Size   = 8\n\nverified total def read_be_u16(buf: Bytes, offset: Size) -> UInt16\n  requires offset + 2 <= buf.size\n  (buf[offset].to_u16 << 8) | buf[offset + 1].to_u16\nend\n\nverified total def parse_ipv4(pkt: Bytes) -> Result[Ipv4Packet, NetError]\n  return Err(NetError::InvalidIpv4Header) if pkt.size < 20\n  version = pkt[0] >> 4\n  ihl     = (pkt[0] & 0x0F).to_size * 4\n  return Err(NetError::InvalidIpv4Header) if version != 4 || ihl < 20 || ihl > pkt.size\n\n  total_len = read_be_u16(pkt, 2).to_size\n  return Err(NetError::InvalidIpv4Header) if total_len < ihl || total_len > pkt.size\n\n  Ok(Ipv4Packet.new(\n    ihl_bytes: ihl, protocol: pkt[9],\n    src_ip: read_be_u32(pkt, 12), dst_ip: read_be_u32(pkt, 16),\n    payload: pkt[ihl..total_len]\n  ))\nend\n\nverified total def inspect_dns_query(nic_frame: Bytes) -> Result[UdpDatagram, NetError]\n  eth = try parse_ethernet(nic_frame)\n  return Err(NetError::UnsupportedEthertype) unless eth.ethertype == ETHERTYPE_IPV4\n  ip  = try parse_ipv4(eth.payload)\n  return Err(NetError::NotUdp) unless ip.protocol == IP_PROTO_UDP\n  Ok(try parse_udp(ip.payload))\nend"
+          }
+        ]
+      },
+      {
+        id: "ejemplo-06-slab-ffi",
+        title: "06 · Slab Allocator Determinista + FFI POSIX (`examples/06_slab_allocator_and_ffi.dm`) — 17/17 PROVED",
+        blocks: [
+          {
+            type: "p",
+            text: "El sexto proyecto combina **verificación formal avanzada** (17/17 teoremas sobre un allocator propio con bucle `while` cuantificado y tokens lineales) con **C FFI POSIX limpio** (`open`/`read`/`close` + `Path.with_cstr` + `defer`):"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**`FixedSlab[const BLOCK_SIZE: Size, const CAPACITY: Size]`:** aloca un bloque contiguo `FixedArray[UInt8, BLOCK_SIZE * CAPACITY]` con aritmética en `const` generics y demuestra `@free_count == @used.view.count(|u| !u)`.",
+              "**Token lineal `BlockToken` + `take tok`:** al no implementar `Copy`, pasar `take tok` a `free!` consume el token en compilación — haciendo **imposibles el *double-free* y el *use-after-free***.",
+              "**Bucle `while` verificado con `forall k in 0...i`:** usa rango semiabierto `0...i` y medida `decreases CAPACITY - i` para demostrar que si `@free_count > 0` siempre encuentra un slot libre.",
+              "**Acceso zero-copy `bytes_mut!` y C FFI con `defer`:** expone el bloque como `mut Bytes` sin punteros crudos y lee archivos POSIX con `path.with_cstr` (0 `malloc`) cerrando `fd` determinísticamente mediante `defer`."
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Extracto clave de `examples/06_slab_allocator_and_ffi.dm` (`dm verify` → 17/17 PROVED)",
+            code: "struct FixedSlab[const BLOCK_SIZE: Size, const CAPACITY: Size]\n  memory: FixedArray[UInt8, BLOCK_SIZE * CAPACITY]\n  used: FixedArray[Bool, CAPACITY]\n  free_count: Size\n\n  invariant BLOCK_SIZE >= 8 && CAPACITY > 0\n  invariant @free_count <= CAPACITY\n  invariant @free_count == @used.view.count(|u| !u)\nend\n\nstruct BlockToken\n  index: Size\nend\n\nimpl[const BLOCK_SIZE: Size, const CAPACITY: Size] FixedSlab[BLOCK_SIZE, CAPACITY]\n  verified total def alloc! -> res: BlockToken?\n    ensures match res\n      when Some(tok) then tok.index < CAPACITY && @used[tok.index] && @free_count == old(@free_count) - 1\n      when None      then @free_count == 0\n    end\n    return nil if @free_count == 0\n    i: Size = 0\n    while i < CAPACITY\n      invariant i <= CAPACITY\n      invariant forall k in 0...i: @used[k]\n      decreases CAPACITY - i\n      if !@used[i]\n        @used[i] = true\n        @free_count -= 1\n        return BlockToken.new(index: i)\n      end\n      i += 1\n    end\n    nil\n  end\n\n  verified total def free!(take tok: BlockToken)\n    requires tok.index < CAPACITY && @used[tok.index]\n    ensures  !@used[tok.index] && @free_count == old(@free_count) + 1\n    @used[tok.index] = false\n    @free_count += 1\n  end\nend"
+          }
+        ]
+      },
+      {
+        id: "mapa-29-programas",
+        title: "Mapa Categorizado de los 29 Programas Ejecutables (`programs/`)",
+        blocks: [
+          {
+            type: "p",
+            text: "Además de los 6 diseños de arquitectura en `examples/`, el repositorio incluye **29 programas completos y ejecutables** en `programs/` que cubren todo el lenguaje y los 62 módulos de la librería estándar. Puedes ejecutarlos directamente con `dm run <archivo>`:"
+          },
+          {
+            type: "table",
+            caption: "Catálogo completo de los 29 programas ejecutables en `programs/`",
+            headers: ["Categoría", "Programa", "Qué demuestra / Módulos clave", "Comando recomendado"],
+            rows: [
+              ["**Fundamentos**", "`01_hello_ruby_style.dm`", "Strings, `Str`, interpolación, bloques zero-GC y `defer`.", "`dm run programs/01_hello_ruby_style.dm`"],
+              ["**Fundamentos**", "`03_traits_and_delegation.dm`", "Composición `trait` + `impl` + `via` + `delegate` y monomorfización.", "`dm run programs/03_traits_and_delegation.dm`"],
+              ["**Fundamentos**", "`04_collections_and_stats.dm`", "Colecciones estilo Ruby (`Array`, `map`, `select`, `count`, `sum`) + `StringBuf`.", "`dm run programs/04_collections_and_stats.dm`"],
+              ["**Fundamentos**", "`18_generics_option_result.dm`", "Genéricos v0.2, `Option[T]`/`T?`, `Result[T, E]` y Payload Enums.", "`dm run programs/18_generics_option_result.dm`"],
+              ["**MVS / RAII / Conc.**", "`05_graph_pool_handles.dm`", "Grafos y árboles seguros con `Pool[T]` + `Handle[T]` (0 ciclos, 0 `<'a>`).", "`dm run programs/05_graph_pool_handles.dm`"],
+              ["**MVS / RAII / Conc.**", "`08_region_arena_demo.dm`", "Regiones léxicas `region do |arena|` — alocación por fase sin GC.", "`dm run programs/08_region_arena_demo.dm`"],
+              ["**MVS / RAII / Conc.**", "`19_raii_and_task_scope.dm`", "Destructores deterministas `impl Drop` (LIFO) y paralelismo `task_scope`.", "`dm run programs/19_raii_and_task_scope.dm`"],
+              ["**Verificación / Perf**", "`02_verified_bank_and_math.dm`", "Verificación formal real (`dm verify`) + ejecución nativa LLVM.", "`dm run --verified programs/02_verified_bank_and_math.dm`"],
+              ["**Verificación / Perf**", "`06_lowlevel_ringbuf_packet.dm`", "`no_alloc` con `FixedRingBuf` + `view struct` zero-copy cross-compilable.", "`dm run --verified programs/06_lowlevel_ringbuf_packet.dm`"],
+              ["**Verificación / Perf**", "`11_std_lowlevel_noalloc.dm`", "Suite `no_alloc`: `std.core.bits`, `endian`, `checksum` y `mem` (0 heap).", "`dm run programs/11_std_lowlevel_noalloc.dm`"],
+              ["**Verificación / Perf**", "`12_std_lowlevel_mem.dm`", "`std.io.bytes`, `std.core.mem` (regiones, pools) y `std.text.fmt`.", "`dm run programs/12_std_lowlevel_mem.dm`"],
+              ["**Verificación / Perf**", "`17_stdlib_benchmarks.dm`", "Suite de micro-benchmarks multi-dominio con `Instant` y aserciones.", "`dm bench --levels O0,O2,O3 programs/17_stdlib_benchmarks.dm`"],
+              ["**Verificación / Perf**", "`20_optimizer_simd_parallel_bench.dm`", "Pases del optimizador, `Vec4f64` SIMD y auto-paralelización LLVM 23.", "`dm bench --levels O0,O2,O3,Ofast programs/20_optimizer_simd_parallel_bench.dm`"],
+              ["**FFI / OS / IO / CLI**", "`07_log_analyzer_cli.dm`", "Utilidad CLI: escritura, lectura y análisis de logs (`std.io.fs`, `std.text.string`).", "`dm run programs/07_log_analyzer_cli.dm`"],
+              ["**FFI / OS / IO / CLI**", "`13_std_systems_devops.dm`", "14 módulos de sistemas/DevOps con vectores NIST/RFC (CLI, crypto, UUID, log, glob).", "`dm run programs/13_std_systems_devops.dm`"],
+              ["**FFI / OS / IO / CLI**", "`16_c_ffi_library.dm`", "Biblioteca C11 real (`counter_c.c`) envuelta con `std.os.ffi`, alias `as` y `-lm`.", "`dm run --c-src programs/c_lib_demo/counter_c.c programs/16_c_ffi_library.dm`"],
+              ["**FFI / OS / IO / CLI**", "`21_std_fs_io_buf.dm`", "Filesystem, traits `Reader`/`Writer`/`Seeker`, `BufReader`/`BufWriter`, `ByteBuf`, `FilePath`.", "`dm run programs/21_std_fs_io_buf.dm`"],
+              ["**FFI / OS / IO / CLI**", "`22_std_sys_os_kernel.dm`", "OS, syscalls POSIX, terminal ANSI UTF-8 y `std.core.mmio` / `mem` bare-metal.", "`dm run programs/22_std_sys_os_kernel.dm`"],
+              ["**FFI / OS / IO / CLI**", "`23_std_process_shell_cli.dm`", "Subprocesos, quoting de shell, CLI declarativo y zonas horarias TZif.", "`dm run programs/23_std_process_shell_cli.dm`"],
+              ["**Red / Crypto / Sync**", "`14_std_web_ruby_core.dm`", "Web, núcleo estilo Ruby, colecciones genéricas, JSON/URL/HTTP y terminal TUI.", "`dm run programs/14_std_web_ruby_core.dm`"],
+              ["**Red / Crypto / Sync**", "`24_std_net_http_ws.dm`", "Networking IPv4/IPv6, DNS, TLS, URL, cliente+servidor HTTP/1.1 y WebSockets.", "`dm run programs/24_std_net_http_ws.dm`"],
+              ["**Red / Crypto / Sync**", "`25_std_sync_crypto_uuid.dm`", "SHA3-256, AES-256-GCM, X25519, Ed25519, CSPRNG/UUID, `Mutex`/`Channel`/`PollSet`/`TimerQueue`.", "`dm run programs/25_std_sync_crypto_uuid.dm`"],
+              ["**Red / Crypto / Sync**", "`29_std_https_tls_gzip.dm`", "Demo estrella: HTTPS (OpenSSL TLS 1.3) + Auto-Gzip, Ed25519+X25519+AES-GCM y SQLite tipado.", "`dm run programs/29_std_https_tls_gzip.dm`"],
+              ["**Datos / Col / Math**", "`09_data_formats_csv_json.dm`", "Formatos de datos: CSV (RFC 4180), JSON y URLs.", "`dm run programs/09_data_formats_csv_json.dm`"],
+              ["**Datos / Col / Math**", "`10_configs_and_markdown.dm`", "Configuración (`.env`/`.ini`/`.toml`/`.yaml`) y DOM unificado `std.data.value`.", "`dm run programs/10_configs_and_markdown.dm`"],
+              ["**Datos / Col / Math**", "`15_std_datasci_algo.dm`", "Ciencia de datos y algoritmos: `std.math`, `stats`, `linalg`, `col.algo`, `col.array`, `csv`.", "`dm run programs/15_std_datasci_algo.dm`"],
+              ["**Datos / Col / Math**", "`26_std_collections_regex_unicode.dm`", "Colecciones genéricas, Unicode NFC/NFD/grafemas, formato, Regex Thompson NFA y glob.", "`dm run programs/26_std_collections_regex_unicode.dm`"],
+              ["**Datos / Col / Math**", "`27_std_formats_compress_db.dm`", "Compresión/archivos, `ValueArena` (JSON/TOML/YAML), CSV/Env y SQLite (`SqlValue`, Blob, transacciones).", "`dm run programs/27_std_formats_compress_db.dm`"],
+              ["**Datos / Col / Math**", "`28_std_numeric_simd_hashes.dm`", "SIMD LLVM real, `std.math.decimal` (`no_alloc`), `BigInt`, `Complex`, `stats`, `linalg` y FFT Radix-2.", "`dm run programs/28_std_numeric_simd_hashes.dm`"]
+            ]
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Audita cualquier programa antes de ejecutarlo",
+            text: "Puedes ejecutar `dm audit programs/29_std_https_tls_gzip.dm` o `dm check programs/*.dm` para inspeccionar en segundos los enlaces dinámicos (`-lssl`, `-lcrypto`, `-lsqlite3`, `-lz`) y validar todo el catálogo."
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "En `examples/02_verified_ledger.dm`, ¿por qué `transfer!(mut from, mut to, amount)` NO necesita `requires from != to`, pero `transfer_by_index!(i, j, amount)` SÍ exige `requires i != j`?",
+        options: [
+          "Porque `transfer!` no está verificado formalmente",
+          "Porque MVS ya prohíbe pasar la misma cuenta dos veces como `mut`, mientras que dos índices enteros `i` y `j` en un `Array` sí pueden tener el mismo valor",
+          "Porque `Array` solo permite un único elemento",
+          "Porque `transfer_by_index!` usa C FFI"
+        ],
+        answerIndex: 1,
+        explanation:
+          "La exclusividad MVS garantiza en compilación que `mut from` y `mut to` son ubicaciones disjuntas. Con índices `i, j: Size`, el tipo no impide `i == j`, por lo que el contrato debe exigir `requires i != j`."
+      },
+      {
+        question: "En `examples/06_slab_allocator_and_ffi.dm`, ¿qué mecanismo impide liberar el mismo bloque del slab dos veces (*double-free*)?",
+        options: [
+          "Un recolector de basura en segundo plano",
+          "`BlockToken` no implementa `Copy` y `free!(take tok: BlockToken)` consume su propiedad por valor",
+          "Una tabla hash global sincronizada con mutex",
+          "El atributo `#[repr(C)]`"
+        ],
+        answerIndex: 1,
+        explanation:
+          "Al consumir `take tok: BlockToken`, el llamador pierde el acceso al token; cualquier segundo uso en `free!` o `bytes_mut!` falla en compilación."
+      },
+      {
+        question: "En `examples/04_baremetal_uart_ringbuf.dm`, ¿por qué `on_rx_irq!` drena como máximo 32 bytes con `32.times do ... end` en lugar de un `while` infinito hasta vaciar la FIFO?",
+        options: [
+          "Porque Demantoid no soporta bucles `while`",
+          "Para garantizar terminación finita (`verified total`) y latencia de interrupción (IRQ) estrictamente acotada en tiempo real",
+          "Porque `FixedRingBuf` solo tiene capacidad de 32 bytes",
+          "Porque `MmioReadReg` solo se puede leer 32 veces"
+        ],
+        answerIndex: 1,
+        explanation:
+          "En firmware *bare-metal* una FIFO que recibe bytes continuamente podría bloquear una IRQ indefinidamente; acotarla a `32.times` garantiza terminación (`total`) y latencia determinista."
+      }
+    ]
+  },
+
+  // ===========================================================================
+  // CAPÍTULO 10: TESTING, FORMATEO, LSP, BENCHMARKS Y FLUJO PROFESIONAL
+  // ===========================================================================
+  {
+    slug: "tooling-testing-lsp",
+    part: "ecosistema",
+    number: 10,
+    title: "Testing, Formateo, LSP, Benchmarks y Flujo de Trabajo Profesional",
+    shortTitle: "Testing, LSP y CI",
+    level: "Intermedio",
+    readMinutes: 13,
+    summary:
+      "Guía completa del ecosistema profesional de Demantoid: pruebas nativas con `dm test` y `std.test` (`eq!`, `ne!`, `approx!`, `ok!`, `err!`, `BenchTimer`), formateador canónico `dm fmt`, servidor `dm lsp` con UTF-16 y extensión IDE, pipeline CI/CD completo y checklist de buenas prácticas.",
+    badges: ["dm test", "dm fmt", "dm lsp", "CI/CD"],
+    sections: [
+      {
+        id: "testing-std-test",
+        title: "Testing Nativo con `dm test` y `std.test`",
+        blocks: [
+          {
+            type: "p",
+            text: "`dm test` descubre automáticamente todos los archivos `*_test.dm` (recursivamente dentro de `tests/` o la ruta indicada, ignorando `target/`, `.git` y `node_modules`), comprueba tipos/MVS, los compila nativamente vía LLVM 23 (por defecto en `-O1`, ajustable con `-O0..-O3`, `-Os`, `-Oz`, `-Ofast`) y ejecuta cada suite reportando tiempos y capturando `stdout`/`stderr` si alguna aserción falla."
+          },
+          {
+            type: "p",
+            text: "El módulo `std.test` (`std/test.dm`) proporciona 9 aserciones tipadas y `BenchTimer` para micro-benchmarks de alta precisión sobre reloj monotónico:"
+          },
+          {
+            type: "table",
+            caption: "API completa de `std.test` (`std/test.dm`)",
+            headers: ["Función / Tipo", "Firma exacta", "Comportamiento ante fallo / Uso"],
+            rows: [
+              ["`test.eq!`", "`eq![T: Equatable + Printable](actual: T, expected: T)`", "Falla imprimiendo `expected` y `got` si `!actual.equals?(expected)`."],
+              ["`test.ne!`", "`ne![T: Equatable + Printable](actual: T, unexpected: T)`", "Falla si `actual.equals?(unexpected)`."],
+              ["`test.approx!`", "`approx!(actual: Float64, expected: Float64, eps: Float64)`", "Falla si `|actual - expected| > eps` o si `actual.nan?`."],
+              ["`test.true!`", "`true!(cond: Bool, label: Str)`", "Falla con la etiqueta descriptiva si `!cond`."],
+              ["`test.false!`", "`false!(cond: Bool, label: Str)`", "Falla con la etiqueta descriptiva si `cond`."],
+              ["`test.ok!`", "`ok![T, E: Printable](res: Result[T, E]) -> T`", "Desenvuelve `Ok(v)` o falla imprimiendo `Err(e.to_s)`."],
+              ["`test.err!`", "`err![T, E](res: Result[T, E]) -> E`", "Desenvuelve `Err(e)` o falla si recibió `Ok`."],
+              ["`test.some!`", "`some![T](opt: Option[T]) -> T`", "Desenvuelve `Some(v)` o falla si recibió `None`."],
+              ["`test.none!`", "`none![T](opt: Option[T])`", "Verifica que el `Option[T]` sea `None` / `nil`."],
+              ["`BenchTimer`", "`start(name, iters)`, `elapsed_ns`, `elapsed_ms`, `ns_per_op`, `report`", "Mide latencia con `Clock.monotonic_ns` e imprime `[BENCH] name: X ms (N iters, Y ns/op)`."]
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "tests/math_suite_test.dm (verificada con `dm test` y `dm fmt --check`)",
+            code: "module MathSuiteTest\n\nimport std.test\nimport std.math\nimport std.math.decimal\nimport std.data.json\n\ndef parse_port(raw: Str) -> Result[Int64, String]\n  if raw == \"8080\"\n    Ok(8080)\n  else\n    Err(\"puerto no soportado: #{raw}\")\n  end\nend\n\ndef main\n  # Aserciones de igualdad, desigualdad y punto flotante con epsilon\n  test.eq!(math.gcd(48, 18), 6)\n  test.ne!(math.clamp_i64(150, 0, 100), 150)\n  test.approx!(math.sqrt(2.0), 1.41421356, 1.0e-6)\n  test.true!(math.is_prime?(97), \"97 debe ser primo\")\n  test.false!(math.is_prime?(98), \"98 es compuesto\")\n\n  # Result[T, E] y Option[T]\n  puerto = test.ok!(parse_port(\"8080\"))\n  test.eq!(puerto, 8080)\n  err_msg = test.err!(parse_port(\"9999\"))\n  test.true!(err_msg.contains?(\"9999\"), \"el mensaje incluye el puerto\")\n\n  opt_val = test.some!(Some(42))\n  test.eq!(opt_val, 42)\n  test.none!(None)\n\n  # Aritmética decimal exacta (no_alloc) y JSON\n  precio = decimal.parse(\"19.95\").unwrap\n  doble  = precio.add(precio)\n  test.true!(doble.format.eq_str?(\"39.90\"), \"suma decimal exacta\")\n  test.true!(json.valid?(\"{\\\"ok\\\":true}\"), \"JSON válido\")\n\n  # Micro-benchmark integrado con BenchTimer\n  timer = BenchTimer.start(\"gcd_10k\", 10_000)\n  10_000.times { |i| math.gcd(i + 48, 18) }\n  timer.report\nend"
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Salida real de `dm test` y ejecución de `BenchTimer`",
+            code: "$ dm test tests/math_suite_test.dm\nrunning 1 test file(s)\ntest tests/math_suite_test.dm ... ok (755ms)\n\ntest result: ok. 1 passed; 0 failed\n\n# Ejecutar directamente con `dm run` para ver la línea `[BENCH]` en stdout\n$ dm run -O3 tests/math_suite_test.dm\n  [BENCH] gcd_10k: 0.000 ms (10000 iters, 0.0 ns/op)\n\n# Descubrir y correr toda la suite del proyecto en `-O2`\n$ dm test -O2"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Trait bounds en `std.test`",
+            text: "`test.eq!` y `test.ne!` exigen `Equatable + Printable`, y `test.ok!` exige `E: Printable` para imprimir diagnósticos útiles al fallar. Si pruebas un `Result[T, MiError]` cuyo error aún no implementa `Printable`, implementa `Printable` o verifica `test.true!(res.ok?, \"...\")` / `res.unwrap`."
+          }
+        ]
+      },
+      {
+        id: "formateador-dm-fmt",
+        title: "Formateador Canónico (`dm fmt` y `dm fmt --check`)",
+        blocks: [
+          {
+            type: "p",
+            text: "`dm fmt` impone un único estilo oficial en todo el ecosistema Demantoid: **indentación canónica de 2 espacios estilo Ruby**, sin debates de formato en revisiones de código."
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**Sensible al AST:** distingue entre cabeceras `module Foo` y bloques `module Foo ... end`, y entre firmas abstractas en `trait`/`extern_spec` y métodos por defecto con cuerpo.",
+              "**Preservación exacta de literales:** mantiene intactos comentarios `#`, atributos `#[repr(C)]`, raw strings `r#\"...\"#` e interpolaciones anidadas `\"#{...}\"`.",
+              "**Modo verificación para CI (`--check`):** no modifica archivos; imprime `OK   <ruta>` o `DIFF <ruta>` y devuelve código de salida distinto de `0` si algún archivo diverge."
+            ]
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Formateo local y verificación en CI",
+            code: "# Formatear in-place (imprime `FMT  <ruta>` para cada archivo modificado)\ndm fmt src/*.dm tests/*_test.dm\n\n# Verificar en CI o pre-commit sin modificar archivos\ndm fmt --check src/*.dm tests/*_test.dm\n# OK   src/main.dm\n# OK   tests/math_suite_test.dm"
+          }
+        ]
+      },
+      {
+        id: "lsp-y-ide",
+        title: "Language Server (`dm lsp`) y Extensión IDE (`editors/demantoid-vscode/`)",
+        blocks: [
+          {
+            type: "p",
+            text: "El compilador integra el crate `demantoid-lsp`, un **servidor LSP JSON-RPC 2.0 sobre `stdio` con cero dependencias externas** (tanto el backend en Rust como el cliente `extension.js` de la extensión IDE funcionan sin `node_modules`). Incluye un conversor `LineIndex` de offsets UTF-8 a unidades **UTF-16** según la especificación LSP, de modo que diagnósticos, hover y saltos de definición son exactos incluso en archivos con acentos, tildes o emojis."
+          },
+          {
+            type: "table",
+            caption: "Capacidades integradas de `dm lsp` (v0.2.0)",
+            headers: ["Capacidad LSP", "Triggers / Eventos", "Qué ofrece en el editor"],
+            rows: [
+              ["**Diagnósticos en vivo**", "`didOpen`, `didChange`, `didSave`, `didClose`", "Errores inmediatos de lexer, parser, tipos, MVS, vistas de 2ª clase y `no_alloc`."],
+              ["**Hover enriquecido**", "`textDocument/hover`", "Firmas completas, tipos inferidos, contratos `verified`/`requires`/`ensures` y documentación."],
+              ["**Autocompletado**", "`textDocument/completion` (triggers `.`, `@`, `:`)", "`@campos`, métodos de struct/trait, palabras clave y catálogo completo de módulos `std.*`."],
+              ["**Go-to-Definition**", "`textDocument/definition`", "Salta a definiciones locales y directamente a archivos anidados de la stdlib (`std/<dominio>/<mod>.dm`)."]
+            ]
+          },
+          {
+            type: "p",
+            text: "La carpeta `editors/demantoid-vscode/` incluye el paquete VSIX listo para instalar en **Antigravity IDE** y **VS Code**, con gramática TextMate (resaltado diferenciado para cláusulas de verificación y FFI), 12 snippets (`def`, `vdef`, `struct`, `vstruct`, `trait`, `impl`, `implvia`, `extern`, `region`, `tscope`, `match`, `main`) y 4 comandos integrados (`Run Current File`, `Verify Contracts`, `Audit TCB`, `Restart Language Server`):"
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Instalar la extensión en Antigravity IDE / VS Code y reconstruir el VSIX",
+            code: "# Instalar el VSIX preconstruido en Antigravity IDE o VS Code\nantigravity --install-extension editors/demantoid-vscode/demantoid-lang-0.1.0.vsix\ncode        --install-extension editors/demantoid-vscode/demantoid-lang-0.1.0.vsix\n\n# (Opcional) Reempaquetar el VSIX tras editar la extensión (solo requiere python3, 0 npm)\ncd editors/demantoid-vscode && ./package_vsix.sh"
+          },
+          {
+            type: "code",
+            lang: "json",
+            title: "Configuración opcional en `.vscode/settings.json`",
+            code: "{\n  \"demantoid.compilerPath\": \"${workspaceFolder}/target/release/dm\",\n  \"demantoid.enableLsp\": true\n}"
+          }
+        ]
+      },
+      {
+        id: "benchmarks-y-perfilado",
+        title: "Benchmarks Multi-Nivel con `dm bench` y `--opt-report`",
+        blocks: [
+          {
+            type: "p",
+            text: "Usa `BenchTimer` dentro de tus tests cuando necesites comprobar una regresión rápida en una función concreta, y **`dm bench`** cuando quieras comparar de forma justa el efecto de distintos niveles de optimización LLVM 23 (`O0,O1,O2,O3,Ofast`), `--verified` y `--cpu`:"
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Benchmark multi-tier con compilación paralela y medición secuencial",
+            code: "# Comparar O0, O1, O2, O3 y Ofast con 5 corridas cada uno + reporte de pases\ndm bench --verified --levels O0,O1,O2,O3,Ofast --runs 5 --opt-report \\\n  programs/17_stdlib_benchmarks.dm\n\n# Medir SIMD y auto-paralelización en CPU local con umbral personalizado\ndm bench --levels O2,O3,Ofast --runs 5 --par-threshold 2048 \\\n  programs/20_optimizer_simd_parallel_bench.dm"
+          }
+        ]
+      },
+      {
+        id: "pipeline-cicd",
+        title: "Pipeline CI/CD Completo de Producción",
+        blocks: [
+          {
+            type: "p",
+            text: "Un pipeline profesional en Demantoid encadena las garantías de menor a mayor coste (*fail-fast*): estilo (`dm fmt --check`) → tipos/MVS (`dm check`) → pruebas matemáticas y candado anti-*spec-gaming* (`dm verify --check-lock`) → política TCB (`dm audit --json`) → pruebas nativas (`dm test`) → binario final verificado (`dm build --verified -O3 --opt-report`)."
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "scripts/ci_gate.sh — Pipeline listo para producción (local o GitHub Actions)",
+            code: "#!/usr/bin/env bash\nset -euo pipefail\n\nmkdir -p artifacts/certs dist\n\n# 1. Estilo canónico de 2 espacios\ndm fmt --check src/*.dm tests/*_test.dm\n\n# 2. Chequeo de tipos, MVS, vistas, traits y reglas `no_alloc`\ndm check src/*.dm\n\n# 3. Verificación formal + bloqueo anti-spec-gaming `specs.lock` + certificados VIR\ndm verify src/core_ledger.dm \\\n  --check-lock specs/core_ledger.lock \\\n  --emit-cert artifacts/certs\n\n# 4. Auditoría TCB en JSON: prohíbe `trusted` sin `reason:` (<unspecified>)\ndm audit src/main.dm --json > artifacts/tcb.json\njq -e '[.tcb_entries[] | select(.reason == \"<unspecified>\")] | length == 0' artifacts/tcb.json\n\n# 5. Suite nativa de tests (`*_test.dm`)\ndm test tests/ -O2\n\n# 6. Binario de producción: pruebas formales + LLVM -O3 + LTO completo + reporte\ndm build --verified -O3 --lto full --opt-report src/main.dm -o dist/app"
+          },
+          {
+            type: "callout",
+            kind: "verified",
+            title: "Generar o actualizar `specs.lock` conscientemente",
+            text: "Cuando cambies deliberadamente un contrato o añadas una entrada `extern_spec`/`trusted` aprobada en revisión de código, regenera el candado con `dm verify src/core_ledger.dm --lock-specs specs/core_ledger.lock` y commitea el nuevo archivo junto con el cambio."
+          }
+        ]
+      },
+      {
+        id: "checklist-buenas-practicas",
+        title: "Guía de Decisiones y Checklist de Buenas Prácticas",
+        blocks: [
+          {
+            type: "p",
+            text: "Usa esta matriz de decisiones para diseñar sistemas Demantoid limpios, rápidos y fáciles de verificar:"
+          },
+          {
+            type: "table",
+            caption: "Cuándo elegir cada mecanismo en Demantoid",
+            headers: ["Decisión de diseño", "Recomendación", "Por qué"],
+            rows: [
+              ["`verified total def` vs `def` normal", "Pon núcleos de aritmética, índices, máscaras, parsers y finanzas en `verified total def`; deja I/O, red, strings dinámicos y flotantes en `def`.", "El verificador nativo resuelve LIA/GMI, arrays y bitwise en milisegundos y alimenta `@llvm.assume` + `willreturn`."],
+              ["Activar `no_alloc`", "Firmware, kernels, rutinas IRQ, parsers de paquetes y *hot paths* de latencia estricta.", "Rechaza heap en compilación, emite `nofree` en LLVM y combina directamente con `std.core.*` y `std.math.decimal`."],
+              ["Genéricos vs `enum via variants` vs `any Trait`", "1) Genéricos `[T: Trait]` por defecto; 2) `enum ... via variants` para conjuntos cerrados; 3) `any Trait` solo para plugins abiertos.", "Genéricos y `enum` tienen 0 vtable y 0 boxing; `any Trait` paga despacho dinámico solo donde realmente se necesita."],
+              ["Mantener la TCB mínima", "Envuelve cada handle C en un struct RAII con `impl Drop` y bloques `trusted(reason: \"...\")` de 1–3 líneas.", "Reduce el código revisable por humanos y mantiene estable la huella `specs.lock`."],
+              ["Depurar contraejemplos de `dm verify`", "Lee `goal:` y `counterexample:`, revisa casos límite (`Int64::MIN / -1`, `0...i` vs `0..i`), evita `%` no lineal e inspecciona `--emit-cert`.", "Los contraejemplos concretos señalan la entrada exacta que rompe la propiedad matemática."]
+            ]
+          },
+          {
+            type: "list",
+            ordered: true,
+            items: [
+              "**Prefiere `Str` y `Bytes` en parámetros de solo lectura:** evita clonar `String` sin necesidad; usa `String` solo en structs dueños del dato.",
+              "**Usa llamadas calificadas con `std/`:** `json.parse(...)`, `math.gcd(...)`, `decimal.parse(...)`, `ffi.from_cstr(...)` mantienen explícito el origen de cada símbolo.",
+              "**Recuerda los rangos estilo Ruby en todo el lenguaje:** `0...n` es semiabierto `[0, n)` (obligatorio en `forall k in 0...i:`), mientras que `1..n` y `1..=n` son inclusivos `[1, n]`.",
+              "**Invierte bits con máscaras XOR, nunca con `~`:** escribe `x ^ 0xFFFFFFFF_u32` o usa `std.core.bits`.",
+              "**Aplica «Parse, Don't Validate» en las fronteras:** convierte entrada sucia en tipos refinados (`PositiveU64`, `BasisPoints`) una sola vez al entrar al sistema.",
+              "**Usa `Pool[T]` + `Handle[T]` para grafos y árboles con padre:** cero ciclos, cero `<'a>` y borrado O(1) con detección generacional.",
+              "**Automatiza el flujo completo en CI:** `dm fmt --check` → `dm check` → `dm verify --check-lock` → `dm audit --json` → `dm test` → `dm build --verified -O3 --opt-report`."
+            ]
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Siguiente paso: explora la Librería Estándar y la Referencia CLI",
+            text: "Ahora que dominas todo el lenguaje desde la sintaxis hasta la verificación formal, C FFI y CI/CD, consulta el explorador interactivo de los [**62 módulos de `std/`**](#stdlib) y la [**Referencia CLI y Optimizador LLVM**](#cli)."
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "¿Qué patrón de archivos descubre automáticamente `dm test` y con qué nivel de optimización compila por defecto?",
+        options: [
+          "`test_*.dm` en `-O3`",
+          "`*_test.dm` en `-O1` (configurable con `-O0..-O3`, `-Os`, `-Oz`, `-Ofast`)",
+          "`*.spec.dm` en `-O0`",
+          "Cualquier `.dm` dentro de `src/` en `-O2`"
+        ],
+        answerIndex: 1,
+        explanation:
+          "`dm test` busca recursivamente archivos terminados en `_test.dm` (priorizando `tests/`) y los compila nativamente vía LLVM en `-O1` por defecto."
+      },
+      {
+        question: "¿Qué condición adicional detecta `test.approx!(actual, expected, eps)` aparte de `|actual - expected| > eps`?",
+        options: [
+          "Rechaza números negativos",
+          "Detecta y hace fallar automáticamente valores `NaN` (`actual.nan?`)",
+          "Convierte ambos valores a `Int64`",
+          "Solo acepta `eps == 0.0`"
+        ],
+        answerIndex: 1,
+        explanation:
+          "En IEEE 754, `NaN > eps` evalúa a `false`; por eso `std/test.dm` comprueba explícitamente `if diff > eps || actual.nan?` para evitar falsos positivos."
+      },
+      {
+        question: "¿Por qué `dm lsp` traduce los offsets internos UTF-8 a posiciones UTF-16 (`LineIndex`)?",
+        options: [
+          "Porque Demantoid almacena todos los archivos `.dm` en UTF-16",
+          "Porque el protocolo LSP define las columnas (`character`) en unidades de código UTF-16, garantizando precisión con acentos y emojis",
+          "Para ahorrar memoria en `no_alloc`",
+          "Solo se usa en Windows"
+        ],
+        answerIndex: 1,
+        explanation:
+          "El protocolo JSON-RPC 2.0 de LSP mide posiciones de columna en unidades UTF-16; `demantoid-lsp` realiza la conversión exacta para que los subrayados y hover coincidan en cualquier editor."
+      },
+      {
+        question: "¿Cuál es la secuencia recomendada *fail-fast* en un pipeline de CI/CD profesional para Demantoid?",
+        options: [
+          "`dm build -O0` → `dm fmt`",
+          "`dm fmt --check` → `dm check` → `dm verify --check-lock` → `dm audit --json` → `dm test` → `dm build --verified -O3`",
+          "Solo `dm run src/main.dm`",
+          "`dm parse` → `dm lsp`"
+        ],
+        answerIndex: 1,
+        explanation:
+          "Ese orden valida primero formato y tipos en milisegundos, asegura pruebas matemáticas e integridad de `specs.lock`, audita la frontera TCB, ejecuta los tests nativos y emite el binario optimizado."
+      }
+    ]
+  }
+];
