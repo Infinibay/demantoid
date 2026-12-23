@@ -7,7 +7,7 @@ module StdTextUnicode
 import std.error
 
 # ============================================================
-# Verified RFC 3629 UTF-8 Length & Bounds Kernels (Lean 4)
+# Verified RFC 3629 UTF-8 Length & Bounds Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def utf8_lead_len(b: UInt8) -> res: Int64

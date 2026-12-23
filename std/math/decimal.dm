@@ -1,12 +1,12 @@
 # Demantoid Standard Library — Exact Base-10 Financial Decimal Arithmetic (Zero-Heap)
 # 100% `no_alloc`: exact fixed-scale decimal values (up to 9 decimal places) with
-# Lean-4 verified scaling, rounding, and financial conservation kernels.
+# formally verified scaling, rounding, and financial conservation kernels.
 
 module StdMathDecimal
 no_alloc
 
 # ============================================================
-# Verified Scaling, Rounding & Conservation Kernels (Lean 4)
+# Verified Scaling, Rounding & Conservation Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def clamp_scale(scale: Int64) -> res: Int64

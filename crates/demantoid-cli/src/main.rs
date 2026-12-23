@@ -144,15 +144,15 @@ fn cmd_check(args: &[String], std_root: Option<&Path>) -> ExitCode {
 
 fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
-    let mut emit_lean_dir: Option<PathBuf> = None;
+    let mut emit_cert_dir: Option<PathBuf> = None;
     let mut lock_specs: Option<PathBuf> = None;
     let mut check_lock: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--emit-lean" if i + 1 < args.len() => {
-                emit_lean_dir = Some(PathBuf::from(&args[i + 1]));
+            "--emit-cert" if i + 1 < args.len() => {
+                emit_cert_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--lock-specs" if i + 1 < args.len() => {
@@ -187,7 +187,7 @@ fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
     };
 
-    // Check specs.lock upfront before running Lean 4 so tampering is caught immediately!
+    // Check specs.lock upfront before running the native verifier so tampering is caught immediately!
     if let Some(ref lock_path) = check_lock {
         let actual_hash = audit_program(&checked).specs_hash;
         let expected = match fs::read_to_string(lock_path) {
@@ -207,9 +207,8 @@ fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     }
 
     let opts = VerifyOptions {
-        emit_lean_dir,
-        run_lean: true,
-        lean_bin: None,
+        emit_cert_dir,
+        run_verifier: true,
     };
 
     match verify_program(&checked, &opts) {
@@ -222,12 +221,12 @@ fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
                 println!("LOCKED specs.lock -> {} ({})", lock_path.display(), outcome.audit.specs_hash);
             }
             println!(
-                "VERIFIED {} (module={}, theorems={}/{}, lean_kernel={}, tcb_entries={})",
+                "VERIFIED {} (module={}, theorems={}/{}, verifier={}, tcb_entries={})",
                 path,
                 outcome.module,
                 outcome.theorems_proved,
                 outcome.theorems_generated,
-                if outcome.lean_checked { "PASS" } else { "NONE" },
+                if outcome.verified { "PASS" } else { "NONE" },
                 outcome.audit.entries.len()
             );
             ExitCode::SUCCESS
@@ -597,12 +596,12 @@ fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
         }
     };
 
-    // Rattle's Iron Rule: if `--verified`, Lean 4 MUST prove all obligations before emitting a binary!
+    // Iron Rule: if `--verified`, the native verifier MUST prove all obligations before emitting a binary!
     if verified_gate {
         match verify_program(&checked, &VerifyOptions::default()) {
             Ok(outcome) => {
                 println!(
-                    "VERIFIED {path} ({}/{} theorems proved in Lean 4)",
+                    "VERIFIED {path} ({}/{} theorems proved by native Demantoid verifier)",
                     outcome.theorems_proved, outcome.theorems_generated
                 );
             }
@@ -987,7 +986,7 @@ fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
         match verify_program(&checked, &VerifyOptions::default()) {
             Ok(outcome) => {
                 println!(
-                    "VERIFIED {path} ({}/{} theorems proved in Lean 4)",
+                    "VERIFIED {path} ({}/{} theorems proved by native Demantoid verifier)",
                     outcome.theorems_proved, outcome.theorems_generated
                 );
             }
@@ -1818,7 +1817,7 @@ fn cmd_init(args: &[String]) -> ExitCode {
     }
 
     let toml_content = format!(
-        "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[verify]\nlean_gate = true\nspecs_lock = \"specs/specs.lock\"\n"
+        "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[verify]\nverify_gate = true\nspecs_lock = \"specs/specs.lock\"\n"
     );
     let main_dm = format!(
         "# {mod_name} — Demantoid Application\nmodule {mod_name}\nimport std.math\n\nverified total def clamp_score(x: Int64) -> res: Int64\n  ensures res >= 0 && res <= 100\n\n  clamp_i64(x, 0, 100)\nend\n\ndef main -> Int64\n  score = clamp_score(120)\n  puts \"Hello from {pkg_name}! score=#{{score}}\"\n  0\nend\n"
@@ -2062,13 +2061,13 @@ fn is_test_dm_file(path: &Path) -> bool {
 }
 
 fn print_usage() {
-    println!("Demantoid compiler (dm) v0.2.0 — Ruby ergonomics · MVS zero-GC · LLVM · Lean 4");
+    println!("Demantoid compiler (dm) v0.2.0 — Ruby ergonomics · MVS zero-GC · LLVM · Native Formal Verifier");
     println!();
     println!("Usage:");
     println!("  dm parse  <file.dm>...                      Lex & parse and report AST summary");
     println!("  dm check  <file.dm>...                      Typecheck + MVS/View/Trait/no_alloc checks");
-    println!("  dm verify <file.dm> [--emit-lean <dir>] [--lock-specs <f>] [--check-lock <f>]");
-    println!("                                              Prove verified/total contracts via Lean 4");
+    println!("  dm verify <file.dm> [--emit-cert <dir>] [--lock-specs <f>] [--check-lock <f>]");
+    println!("                                              Prove verified/total contracts via native Demantoid verifier");
     println!("  dm build  <file.dm> [-o <out>] [--target x86_64|x86|arm64|arm32|riscv64|wasm32]");
     println!("                      [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified]");
     println!("                      [--cpu <cpu>] [--features <+f1,+f2,...>] [--lto none|thin|full]");

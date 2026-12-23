@@ -2608,7 +2608,7 @@ declare void @llvm.assume(i1)"#
         }
 
         // Emit runtime `requires` checks & capture `old(...)` snapshots, or emit
-        // `llvm.assume` hints from Lean-4 verified `requires` contracts when unchecked!
+        // `llvm.assume` hints from formally verified `requires` contracts when unchecked!
         if self.opts.runtime_contracts && !f.contracts.is_empty() {
             for c in &f.contracts {
                 if matches!(c.kind, ContractKind::Requires) {
@@ -7800,8 +7800,24 @@ declare void @llvm.assume(i1)"#
                 {
                     return self.emit_extern_call(&emeta, args, fctx);
                 }
-                // Qualified module function call: e.g. `json.parse(s)`, `fs.read_string(p)`
+                // Qualified module function call: e.g. `json.parse(s)`, `fs.read_string(p)`, `map.group_by(...) { ... }`
                 if let Some(target_mod) = self.import_aliases.get(bname).cloned() {
+                    if let Some(bfdecl) = self
+                        .module_block_fns
+                        .get(&(target_mod.clone(), field.clone()))
+                        .cloned()
+                    {
+                        return self.emit_inline_yield_call(
+                            &bfdecl,
+                            None,
+                            type_args,
+                            args,
+                            block,
+                            &HashMap::new(),
+                            &target_mod,
+                            fctx,
+                        );
+                    }
                     if let Some(meta) = self
                         .module_fn_metas
                         .get(&(target_mod.clone(), field.clone()))
@@ -8912,11 +8928,62 @@ declare void @llvm.assume(i1)"#
                             ty: CgTy::U8,
                         });
                     fctx.expected_ty = prev_exp;
-                    let ty = match &fctx.expected_ty {
-                        Some(CgTy::FixedArray(e, n)) => CgTy::FixedArray(e.clone(), *n),
-                        _ => CgTy::FixedArray(Box::new(fill_val.ty.clone()), 256),
+                    let (elem_ty, n) = match &fctx.expected_ty {
+                        Some(CgTy::FixedArray(e, n)) => ((**e).clone(), *n),
+                        _ => (fill_val.ty.clone(), 256),
                     };
-                    let out = self.zero_val(&ty);
+                    let ty = CgTy::FixedArray(Box::new(elem_ty.clone()), n);
+                    let is_trivial_zero = args.is_empty()
+                        || (!elem_ty.is_aggregate()
+                            && matches!(fill_val.reg.as_str(), "0" | "0.0" | "false" | "null"));
+                    if is_trivial_zero || n == 0 {
+                        return Some(self.zero_val(&ty));
+                    }
+                    let out = self.alloc_agg(&ty);
+                    let coerced = self.coerce_val(fill_val, &elem_ty);
+                    let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                    let idx_slot = self.store_to_slot(&Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::I64,
+                    });
+                    let cond_l = self.fresh_lbl("fa_fill_cond");
+                    let body_l = self.fresh_lbl("fa_fill_body");
+                    let end_l = self.fresh_lbl("fa_fill_end");
+                    writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                    writeln!(self.body_ir, "{cond_l}:").unwrap();
+                    let cur = self.load_slot(&idx_slot);
+                    let cmp = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {n}", cur.reg).unwrap();
+                    writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}")
+                        .unwrap();
+                    writeln!(self.body_ir, "{body_l}:").unwrap();
+                    let eptr = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {eptr} = getelementptr inbounds [{n} x {elem_ll}], ptr {}, i64 0, i64 {}",
+                        out.reg, cur.reg
+                    )
+                    .unwrap();
+                    if elem_ty.is_aggregate() {
+                        let esz = elem_ty
+                            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                            .max(1);
+                        let sz_ty = self.opts.target.size_ty();
+                        writeln!(
+                            self.body_ir,
+                            "  call void @llvm.memcpy.p0.p0.{sz_ty}(ptr {eptr}, ptr {}, {sz_ty} {esz}, i1 false)",
+                            coerced.reg
+                        )
+                        .unwrap();
+                    } else if !matches!(elem_ty, CgTy::Void) {
+                        writeln!(self.body_ir, "  store {elem_ll} {}, ptr {eptr}", coerced.reg)
+                            .unwrap();
+                    }
+                    let next_i = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {next_i} = add i64 {}, 1", cur.reg).unwrap();
+                    writeln!(self.body_ir, "  store i64 {next_i}, ptr {}", idx_slot.ptr).unwrap();
+                    writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                    writeln!(self.body_ir, "{end_l}:").unwrap();
                     return Some(out);
                 }
                 None
@@ -14903,7 +14970,7 @@ end
         assert!(ir.contains("fcmp une double"));
         assert!(stats.intrinsics_lowered >= 12);
 
-        // 4. `llvm.assume` from Lean-4 verified requires
+        // 4. `llvm.assume` from formally verified requires
         assert!(ir.contains("call void @llvm.assume(i1 "));
         assert!(stats.assumes_emitted >= 1);
 

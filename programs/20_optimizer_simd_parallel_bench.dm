@@ -4,7 +4,7 @@
 #   2. Hardware bit intrinsics (POPCNT / LZCNT / TZCNT / BSWAP)
 #   3. Dense Float64 SIMD vectorization & FMA contraction (dot product + matmul)
 #   4. Auto-parallelized large counted Int64 & Float64 reduction loops
-#   5. Lean-4 verified total def kernels (`llvm.assume` contract optimization)
+#   5. Formally verified total def kernels (`llvm.assume` contract optimization)
 #   6. Tail-call optimized (TCO) deep recursion (200,000 depth, zero stack overflow)
 #   7. SIMD-accelerated runtime string transforms (`upcase` / `downcase` / int formatting)
 

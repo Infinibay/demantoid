@@ -5,7 +5,7 @@ module StdCoreEndian
 no_alloc
 
 # ============================================================
-# Verified Byte-Packing & Unpacking Theorems (Lean 4)
+# Verified Byte-Packing & Unpacking Theorems (Formally Verified)
 # ============================================================
 
 pub verified total def pack_be_u16(b0: UInt64, b1: UInt64) -> res: UInt64

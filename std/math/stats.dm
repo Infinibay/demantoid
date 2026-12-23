@@ -7,7 +7,7 @@ import std.math
 import std.col.algo
 
 # ============================================================
-# Verified Bucket & Index Kernels (Lean 4)
+# Verified Bucket & Index Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def histogram_bucket(scaled_pos: Int64, span: Int64, num_buckets: Int64) -> res: Int64

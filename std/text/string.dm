@@ -3,7 +3,7 @@
 module StdTextString
 
 # ============================================================
-# ASCII Predicates & Verified Case Conversions (Lean 4)
+# ASCII Predicates & Verified Case Conversions (Formally Verified)
 # ============================================================
 
 pub def ascii_digit?(b: UInt8) -> Bool

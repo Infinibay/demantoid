@@ -1,5 +1,5 @@
 # Programa 06 (MUY BAJO NIVEL): Módulo `no_alloc` con FixedRingBuf + `view struct` Zero-Copy
-# CERO alocaciones en heap, CERO `<'a>`, verificable con Lean 4 y cross-compilable a ARM32/ARM64/x86!
+# CERO alocaciones en heap, CERO `<'a>`, verificable nativamente y cross-compilable a ARM32/ARM64/x86!
 module LowLevelNoAlloc
   no_alloc
 

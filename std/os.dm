@@ -26,7 +26,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================
-# Verified OS Boundary Kernels (Lean 4)
+# Verified OS Boundary Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def clamp_exit_code(code: Int64) -> res: Int64

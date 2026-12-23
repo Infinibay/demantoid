@@ -40,7 +40,7 @@ def test_generic_collections
   m = Map[String, String].new
   m.set!("lang".to_string, "demantoid".to_string)
   m.set!("gc".to_string, "zero".to_string)
-  m.set!("verifier".to_string, "lean4".to_string)
+  m.set!("verifier".to_string, "native".to_string)
   assert m.size == 3 && m.has?("lang".to_string)
   assert m.get("lang".to_string).unwrap == "demantoid"
   assert m.get_or("missing".to_string, "default".to_string) == "default"

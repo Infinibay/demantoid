@@ -18,7 +18,7 @@
       "  $0",
       "end"
     ],
-    "description": "Define a Lean 4 verified total function with requires/ensures contracts"
+    "description": "Define a formally verified total function with requires/ensures contracts"
   },
   "Struct Definition": {
     "prefix": "struct",

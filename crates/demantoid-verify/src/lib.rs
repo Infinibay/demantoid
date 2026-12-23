@@ -59,17 +59,15 @@ impl AuditReport {
 
 #[derive(Debug, Clone)]
 pub struct VerifyOptions {
-    pub emit_lean_dir: Option<PathBuf>,
-    pub run_lean: bool,
-    pub lean_bin: Option<PathBuf>,
+    pub emit_cert_dir: Option<PathBuf>,
+    pub run_verifier: bool,
 }
 
 impl Default for VerifyOptions {
     fn default() -> Self {
         Self {
-            emit_lean_dir: None,
-            run_lean: true,
-            lean_bin: None,
+            emit_cert_dir: None,
+            run_verifier: true,
         }
     }
 }
@@ -79,20 +77,18 @@ pub struct VerifyOutcome {
     pub module: String,
     pub theorems_generated: usize,
     pub theorems_proved: usize,
-    pub lean_source: String,
-    pub lean_checked: bool,
+    pub certificate: String,
+    pub verified: bool,
     pub audit: AuditReport,
 }
 
 impl VerifyOutcome {
     pub fn is_verified(&self) -> bool {
-        let Self { lean_checked, .. } = self;
-        *lean_checked
+        self.verified
     }
 
     pub fn certificate(&self) -> &str {
-        let Self { lean_source, .. } = self;
-        lean_source
+        &self.certificate
     }
 }
 
@@ -586,32 +582,32 @@ pub fn verify_program(
     writeln!(cert).unwrap();
 
     if theorems_generated == 0 {
-        if let Some(dir) = &opts.emit_lean_dir {
+        if let Some(dir) = &opts.emit_cert_dir {
             write_certificate_file(dir, &module, &cert)?;
         }
         return Ok(VerifyOutcome {
             module,
             theorems_generated: 0,
             theorems_proved: 0,
-            lean_source: cert,
-            lean_checked: false,
+            certificate: cert,
+            verified: false,
             audit,
         });
     }
 
-    if !opts.run_lean {
+    if !opts.run_verifier {
         for ob in &vir_mod.obligations {
             writeln!(cert, "[PENDING] {} ({}): {}", ob.name, ob.fn_name, ob.goal).unwrap();
         }
-        if let Some(dir) = &opts.emit_lean_dir {
+        if let Some(dir) = &opts.emit_cert_dir {
             write_certificate_file(dir, &module, &cert)?;
         }
         return Ok(VerifyOutcome {
             module,
             theorems_generated,
             theorems_proved: 0,
-            lean_source: cert,
-            lean_checked: false,
+            certificate: cert,
+            verified: false,
             audit,
         });
     }
@@ -669,7 +665,7 @@ pub fn verify_program(
     )
     .unwrap();
 
-    if let Some(dir) = &opts.emit_lean_dir {
+    if let Some(dir) = &opts.emit_cert_dir {
         write_certificate_file(dir, &module, &cert)?;
     }
 
@@ -681,8 +677,8 @@ pub fn verify_program(
         module,
         theorems_generated,
         theorems_proved: proved,
-        lean_source: cert,
-        lean_checked: true,
+        certificate: cert,
+        verified: true,
         audit,
     })
 }
@@ -780,7 +776,7 @@ mod tests {
     use demantoid_typeck::check_str;
 
     #[test]
-    fn lean4_proves_valid_contracts_and_safe_div() {
+    fn verifier_proves_valid_contracts_and_safe_div() {
         let src = r#"
 module VerifiedMath
 
@@ -815,13 +811,13 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 kernel should mathematically prove all theorems");
+            .expect("native verifier should mathematically prove all theorems");
         assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 5); // 2 ensures max + 1 ensures clamp + 1 div_safe + 1 ensures safe_div
     }
 
     #[test]
-    fn lean4_proves_mvs_financial_conservation() {
+    fn verifier_proves_mvs_financial_conservation() {
         let src = r#"
 module BankVerify
 
@@ -842,13 +838,13 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 should prove financial conservation without Separation Logic!");
+            .expect("native verifier should prove financial conservation without Separation Logic!");
         assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 3);
     }
 
     #[test]
-    fn lean4_rejects_unsafe_signed_division_missing_min_overflow_guard() {
+    fn verifier_rejects_unsafe_signed_division_missing_min_overflow_guard() {
         let src = r#"
 module UnsafeDiv
 
@@ -866,7 +862,7 @@ end
     }
 
     #[test]
-    fn lean4_rejects_false_postcondition() {
+    fn verifier_rejects_false_postcondition() {
         let src = r#"
 module BadPost
 
@@ -1021,7 +1017,7 @@ end
     }
 
     #[test]
-    fn lean4_proves_elsif_chains_and_guarded_div() {
+    fn verifier_proves_elsif_chains_and_guarded_div() {
         let src = r#"
 module ElsifVerify
 
@@ -1061,13 +1057,13 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 kernel should prove elsif chains and guarded divisions");
+            .expect("native verifier should prove elsif chains and guarded divisions");
         assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 9); // 5 ensures classify + 2 div_safe + 2 ensures guarded_div
     }
 
     #[test]
-    fn lean4_proves_match_literals_wildcard_ident_and_guarded_div() {
+    fn verifier_proves_match_literals_wildcard_ident_and_guarded_div() {
         let src = r#"
 module MatchVerify
 
@@ -1147,7 +1143,7 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 kernel should prove match expressions and guarded divisions");
+            .expect("native verifier should prove match expressions and guarded divisions");
         assert!(outcome.is_verified());
         assert!(!outcome.certificate().contains("sorry"));
         // 5 ensures http_class + 1 div_safe + 2 ensures match_div_wildcard
@@ -1157,9 +1153,9 @@ end
     }
 
     #[test]
-    fn lean4_proves_match_with_negative_literal_pattern_ast() {
+    fn verifier_proves_match_with_negative_literal_pattern_ast() {
         // Directly construct a `Pattern::Literal(UnaryOp::Neg(1))` arm to verify
-        // Lean 4 lowering and division-safety guards for negative literal patterns.
+        // VIR lowering and division-safety guards for negative literal patterns.
         let src = r#"
 module MatchNegLit
 
@@ -1200,13 +1196,13 @@ end
             }
         }
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 should prove division safety when `when 0` and `when -1` exclude traps");
+            .expect("native verifier should prove division safety when `when 0` and `when -1` exclude traps");
         assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 3); // 1 div_safe + 2 ensures
     }
 
     #[test]
-    fn lean4_proves_guarded_returns_if_and_unless_with_div_safety() {
+    fn verifier_proves_guarded_returns_if_and_unless_with_div_safety() {
         let src = r#"
 module GuardedReturnVerify
 
@@ -1287,7 +1283,7 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 kernel should prove all guarded return contracts and div safety");
+            .expect("native verifier should prove all guarded return contracts and div safety");
         assert!(outcome.is_verified());
         assert!(!outcome.certificate().contains("sorry"));
         // safe_ratio_if: 1 div + 2 ensures = 3
@@ -1301,7 +1297,7 @@ end
     }
 
     #[test]
-    fn lean4_proves_bool_not_and_compound_refinement_edge_cases() {
+    fn verifier_proves_bool_not_and_compound_refinement_edge_cases() {
         let src = r#"
 module BoolEdgeCases
 
@@ -1339,13 +1335,13 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 should prove Bool, UnaryOp::Not, and compound refinement predicates");
+            .expect("native verifier should prove Bool, UnaryOp::Not, and compound refinement predicates");
         assert!(outcome.is_verified());
         assert_eq!(outcome.theorems_proved, 8);
     }
 
     #[test]
-    fn lean4_rejects_unguarded_div_after_wrong_return_guard() {
+    fn verifier_rejects_unguarded_div_after_wrong_return_guard() {
         let src = r#"
 module BadGuardDiv
 
@@ -1364,7 +1360,7 @@ end
     }
 
     #[test]
-    fn lean4_rejects_unguarded_div_in_match_arm() {
+    fn verifier_rejects_unguarded_div_in_match_arm() {
         let src = r#"
 module BadMatchDiv
 
@@ -1387,7 +1383,7 @@ end
     }
 
     #[test]
-    fn lean4_proves_match_or_and_range_patterns_with_div_safety() {
+    fn verifier_proves_match_or_and_range_patterns_with_div_safety() {
         let src = r#"
 module MatchOrRangeVerify
 
@@ -1449,7 +1445,7 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 kernel should prove Pattern::Or and Pattern::Range contracts & div safety");
+            .expect("native verifier should prove Pattern::Or and Pattern::Range contracts & div safety");
         assert!(outcome.is_verified());
         assert!(!outcome.certificate().contains("sorry"));
         // days_in_month: 3 ensures
@@ -1460,7 +1456,7 @@ end
     }
 
     #[test]
-    fn lean4_proves_in_operator_not_in_and_div_guards() {
+    fn verifier_proves_in_operator_not_in_and_div_guards() {
         let src = r#"
 module InOpVerify
 
@@ -1495,7 +1491,7 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 kernel should prove `in` / `not in` / `!in` expressions and div guards");
+            .expect("native verifier should prove `in` / `not in` / `!in` expressions and div guards");
         assert!(outcome.is_verified());
         assert!(!outcome.certificate().contains("sorry"));
         // is_digit: 2 ensures
@@ -1506,7 +1502,7 @@ end
     }
 
     #[test]
-    fn lean4_proves_struct_update_ternary_chained_cmp_and_inline_where() {
+    fn verifier_proves_struct_update_ternary_chained_cmp_and_inline_where() {
         let src = r#"
 module SugarVerify
 
@@ -1544,7 +1540,7 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 kernel should prove StructUpdate, ternary, chained comparisons, and inline where");
+            .expect("native verifier should prove StructUpdate, ternary, chained comparisons, and inline where");
         assert!(outcome.is_verified());
         assert!(!outcome.certificate().contains("sorry"));
         // enable_https: 3 ensures
@@ -1555,7 +1551,7 @@ end
     }
 
     #[test]
-    fn lean4_rejects_unguarded_div_after_non_covering_range_pattern() {
+    fn verifier_rejects_unguarded_div_after_non_covering_range_pattern() {
         let src = r#"
 module BadRangeMatchDiv
 
@@ -1630,7 +1626,7 @@ end
     }
 
     #[test]
-    fn lean4_proves_struct_destructuring_and_audits_spread() {
+    fn verifier_proves_struct_destructuring_and_audits_spread() {
         let src = r#"
 module StructDestructVerify
 
@@ -1670,7 +1666,7 @@ end
 "#;
         let checked = check_str(src).expect("typecheck ok");
         let outcome = verify_program(&checked, &VerifyOptions::default())
-            .expect("Lean 4 kernel should prove struct field destructuring contracts & div safety");
+            .expect("native verifier should prove struct field destructuring contracts & div safety");
         assert!(outcome.is_verified());
         assert!(!outcome.certificate().contains("sorry"));
         // sum_pair: 1 ensures

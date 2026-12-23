@@ -4,7 +4,7 @@
 #   - Generic `write_frame![W: Writer]` and `read_frame![R: Reader]` work over `TcpStream` (`ws://`),
 #     `TlsStream` (`wss://`), and `Cursor` seamlessly
 #   - Unified `Result[T, IoError]` from `std.error`
-#   - Non-trivial Lean 4 verified RFC 6455 frame header length kernel
+#   - Non-trivial formally verified RFC 6455 frame header length kernel
 
 module StdNetWs
 
@@ -30,7 +30,7 @@ pub const CLOSE_GOING_AWAY: UInt16 = 1001_u16
 pub const CLOSE_PROTOCOL_ERROR: UInt16 = 1002_u16
 
 # ============================================================
-# 2. Verified RFC 6455 Frame Header Length Kernel (Lean 4)
+# 2. Verified RFC 6455 Frame Header Length Kernel (Formally Verified)
 # ============================================================
 
 pub verified total def header_len(payload_len: Int64, masked: Bool) -> res: Int64

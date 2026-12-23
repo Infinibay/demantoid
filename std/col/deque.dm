@@ -6,7 +6,7 @@ import std.prelude
 import std.col.iter
 
 # ============================================================
-# Verified Circular Buffer, Heap & BitVec Index Kernels (Lean 4)
+# Verified Circular Buffer, Heap & BitVec Index Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def ring_next(idx: Int64, cap: Int64) -> res: Int64

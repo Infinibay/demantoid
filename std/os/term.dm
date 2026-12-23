@@ -15,7 +15,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================
-# 1. Verified Geometry, Color & Progress Bar Kernels (Lean 4)
+# 1. Verified Geometry, Color & Progress Bar Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def clamp_coord(pos: Int64) -> res: Int64

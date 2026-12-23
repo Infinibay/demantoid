@@ -1,4 +1,4 @@
-# Programa 02: Verificación Matemática Real (Lean 4) + Ejecución Nativa (LLVM)
+# Programa 02: Verificación Matemática Real (Verificador Nativo) + Ejecución Nativa (LLVM)
 # Probá:
 #   dm verify programs/02_verified_bank_and_math.dm
 #   dm run --verified programs/02_verified_bank_and_math.dm
@@ -12,7 +12,7 @@ struct Account
   balance: UInt64
 end
 
-# Lean 4 prueba matemáticamente que la suma total de dinero SE CONSERVA
+# El verificador formal nativo prueba matemáticamente que la suma total de dinero SE CONSERVA
 # y gracias a MVS no existe aliasing mutable entre `from` y `to`!
 verified total def transfer!(mut from: Account, mut to: Account, amount: PositiveU64)
   requires from.balance >= amount
@@ -33,7 +33,7 @@ verified total def apply_discount(price: Int64, discount: Int64) -> res: Int64
 end
 
 def main -> Int64
-  puts "=== VERIFICACION FORMAL (LEAN 4) + EJECUCION NATIVA ==="
+  puts "=== VERIFICACION FORMAL NATIVA + EJECUCION NATIVA ==="
 
   alice = Account.new(id: 1, balance: 1_000)
   bob   = Account.new(id: 2, balance: 250)

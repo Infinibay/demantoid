@@ -8,7 +8,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================================
-# Lean 4 Verified Chunk Partitioning Kernels
+# Formally Verified Chunk Partitioning Kernels
 # ============================================================================
 
 pub verified total def chunk_bounds(total: Int64, start: Int64, chunk_size: Int64) -> res: Int64

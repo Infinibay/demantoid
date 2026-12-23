@@ -42,7 +42,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================
-# Verified Process Timeout Kernel (Lean 4)
+# Verified Process Timeout Kernel (Formally Verified)
 # ============================================================
 
 pub verified total def clamp_timeout_ms(ms: Int64) -> res: Int64

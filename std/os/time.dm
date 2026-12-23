@@ -18,7 +18,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================
-# 1. Verified Calendar & Unit Conversion Kernels (Lean 4)
+# 1. Verified Calendar & Unit Conversion Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def is_leap_year?(y: Int64) -> res: Bool

@@ -6,7 +6,7 @@ module StdCoreMem
 no_alloc
 
 # ============================================================
-# Verified Alignment & Memory Budget Kernels (Lean 4)
+# Verified Alignment & Memory Budget Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def align_down(addr: UInt64, align: UInt64) -> res: UInt64
@@ -116,7 +116,7 @@ pub def bump_can_alloc?(offset: UInt64, req_size: UInt64, cap: UInt64) -> Bool
 end
 
 # ============================================================
-# Verified Generational Pool & Ring Buffer Index Kernels (Lean 4)
+# Verified Generational Pool & Ring Buffer Index Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def pool_next_gen(gen: UInt64) -> res: UInt64

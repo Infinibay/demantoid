@@ -61,7 +61,7 @@ extern_spec("libc")
 end
 
 # ============================================================
-# Verified Page Alignment & Protection Bitflag Kernels (Lean 4)
+# Verified Page Alignment & Protection Bitflag Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def page_align_up(size: UInt64, page_size: UInt64) -> res: UInt64

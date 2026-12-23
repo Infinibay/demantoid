@@ -1,14 +1,14 @@
 # Plan Maestro de Expansión de la Librería Estándar de Demantoid (`std/` v0.3 → v1.0)
 
-> **Estado:** **COMPLETADO y VERIFICADO (v0.3 → v1.0)** — Fase 0 de compilador/runtime + los 9 dominios (8 equipos en paralelo) implementados, verificados en Lean 4 (`0 sorry`) y probados E2E en `-O2` y `-O3` con 100% de compatibilidad hacia atrás sobre `programs/01..20`.  
-> **Baseline auditado (antes):** 38 módulos en `std/` (**11,316 líneas**), **104 `pub verified total def`** probadas en Lean 4, 4 módulos `no_alloc` (`bits`, `endian`, `checksum`, `ringbuf`), `runtime/demantoid_rt.c` (**1,913 líneas**), 20 programas E2E (`programs/01..20`).  
-> **Resultado final verificado (ahora):** **76 módulos en `std/`** (**38,675 líneas**; **38 nuevos** + **32 actualizados** + 6 existentes intactos), **64 módulos verificados en Lean 4** (**281 `verified total def`**, **392 teoremas probados**, `0 sorry`, `lean_kernel=PASS`), **9 módulos `no_alloc`** (`bits`, `checksum`, `complex`, `decimal`, `endian`, `mem`, `mmio`, `ringbuf`, `simd` — cross-compilando a `arm64` y `x86`), `runtime/demantoid_rt.c` (**5,148 líneas**, +133 shims C11/POSIX/OS/net/sync), y **28 programas E2E** (`programs/01..28`).
+> **Estado:** **COMPLETADO y VERIFICADO (v0.3 → v1.0)** — Fase 0 de compilador/runtime + los 9 dominios (8 equipos en paralelo) implementados, verificados formalmente por el verificador nativo en Rust puro y probados E2E en `-O2` y `-O3` con 100% de compatibilidad hacia atrás sobre `programs/01..20`.  
+> **Baseline auditado (antes):** 38 módulos en `std/` (**11,316 líneas**), **104 `pub verified total def`** probadas formalmente, 4 módulos `no_alloc` (`bits`, `endian`, `checksum`, `ringbuf`), `runtime/demantoid_rt.c` (**1,913 líneas**), 20 programas E2E (`programs/01..20`).  
+> **Resultado final verificado (ahora):** **76 módulos en `std/`** (**38,675 líneas**; **38 nuevos** + **32 actualizados** + 6 existentes intactos), **64 módulos verificados formalmente** (**281 `verified total def`**, **392 teoremas probados**, `verifier=PASS`), **9 módulos `no_alloc`** (`bits`, `checksum`, `complex`, `decimal`, `endian`, `mem`, `mmio`, `ringbuf`, `simd` — cross-compilando a `arm64` y `x86`), `runtime/demantoid_rt.c` (**5,148 líneas**, +133 shims C11/POSIX/OS/net/sync), y **28 programas E2E** (`programs/01..28`).
 
 ---
 
 ## 1. Diagnóstico Honesto del Estado Actual
 
-La librería estándar actual (`std/`) tiene una base excelente en utilidades puras en memoria y kernels verificados en Lean 4, pero **carece casi por completo de interacción real con el sistema operativo, el kernel, la red, procesos/shells, concurrencia sincronizada y colecciones genéricas**:
+La librería estándar actual (`std/`) tiene una base excelente en utilidades puras en memoria y kernels verificados formalmente, pero **carece casi por completo de interacción real con el sistema operativo, el kernel, la red, procesos/shells, concurrencia sincronizada y colecciones genéricas**:
 
 | Área | Lo que existe hoy | El problema real |
 | :--- | :--- | :--- |
@@ -22,7 +22,7 @@ La librería estándar actual (`std/`) tiene una base excelente en utilidades pu
 
 ---
 
-## 2. Arquitectura de 3 Capas (Preservando MVS, `no_alloc`, Lean 4 y TCB Mínimo)
+## 2. Arquitectura de 3 Capas (Preservando MVS, `no_alloc`, Verificación Formal Nativa y TCB Mínimo)
 
 Para escalar `std/` sin romper el diseño de Demantoid (ergonomía Ruby, zero-GC, verificación formal, cross-compilación `x86_64`/`x86`/`arm64`/`arm32`/`riscv64`/`wasm32`), cada módulo nuevo se diseña en 3 capas estrictas:
 
@@ -30,13 +30,13 @@ Para escalar `std/` sin romper el diseño de Demantoid (ergonomía Ruby, zero-GC
 flowchart TD
     A["Tier C: API Ergonómica Ruby + MVS + RAII<br/>(std.fs, std.net, std.http, std.process, std.shell, std.sync, std.cli v2, std.map[K,V])<br/>Handles con impl Drop · Result[T, E] · Option[T] · 0 leaks"]
     B["Tier B: Capa Delgada de Syscalls / OS ABI<br/>(std.sys.* + shims C11/POSIX/Win32 mínimos en demantoid_rt.c / extern_spec)<br/>Todo trusted(...) y extern_spec auditado transitivamente por dm audit"]
-    C["Tier A: Núcleos Puros no_alloc + Verificados en Lean 4<br/>(Parsers HTTP/URL/JSON/DNS/CLI, sanitizadores, codecs binarios, framing, ring buffers)<br/>0 TCB · 0 heap · Cross-target puro · specs.lock"]
+    C["Tier A: Núcleos Puros no_alloc + Verificados Formalmente<br/>(Parsers HTTP/URL/JSON/DNS/CLI, sanitizadores, codecs binarios, framing, ring buffers)<br/>0 TCB · 0 heap · Cross-target puro · specs.lock"]
 
     A --> B
     A --> C
 ```
 
-1. **Tier A (`no_alloc` + Lean 4):** Toda la lógica compleja y propensa a vulnerabilidades (parsers de protocolos HTTP/1.1/WebSocket/DNS/URL/JSON/CLI, state machines, aritmética de buffers, sanitización de argumentos/rutas/headers, criptografía pura) vive en Demantoid puro, preferentemente `no_alloc` y con invariantes probadas en Lean 4 (`0 sorry`).
+1. **Tier A (`no_alloc` + Verificación Formal Nativa):** Toda la lógica compleja y propensa a vulnerabilidades (parsers de protocolos HTTP/1.1/WebSocket/DNS/URL/JSON/CLI, state machines, aritmética de buffers, sanitización de argumentos/rutas/headers, criptografía pura) vive en Demantoid puro, preferentemente `no_alloc` y con invariantes probadas por el verificador formal nativo.
 2. **Tier B (Syscalls y Runtime Mínimo):** Solo las fronteras inevitables con el kernel/SO viven en shims delgados (`demantoid_rt.c` o `extern_spec` con `trusted(reason: "...")`): syscalls variádicas (`open`, `fcntl`, `ioctl`), captura segura de `errno`, `sockaddr`, `posix_spawn`/`CreateProcess`, `epoll`/`kqueue`, `getrandom`, `pthread_mutex`/`condvar`/atómicos.
 3. **Tier C (Handles Seguros con RAII):** Ningún usuario toca `fd` ni `RawPtr` crudos. `File`, `Dir`, `TcpStream`, `TcpListener`, `UdpSocket`, `Child`, `Mmap`, `Mutex[T]` y `Channel[T]` implementan `impl Drop` (cierre idempotente) y devuelven `Result[T, Error]` / `Option[T]` componibles con `?`, `or return`, `?.` y `??`.
 
@@ -91,7 +91,7 @@ La auditoría del compilador detectó **9 brechas exactas** que bloquean o limit
   - **Entrada estándar real:** `stdin_read_line -> Result[String, IoError]`, `stdin_read_all`, `stdin_read_bytes(n)`, `eprint`, `stdout_flush!`, `stderr_flush!`.
   - Lectura/escritura binaria one-shot (`read_bytes`, `write_bytes`) y variantes `*_result` con `Result` real (manteniendo backwards-compatibility de `read_text`/`write_text`).
 - **`std.path` (UPGRADE):**
-  - Soporte cross-platform (`/` y `\`, letras de unidad Windows `C:\`, UNC), `path_join_all(parts)`, `path_relative_to(base)`, `path_expand_tilde`, `path_canonicalize`, `path_is_within_root?(base, target)` (prevención de *path traversal* verificada en Lean 4).
+  - Soporte cross-platform (`/` y `\`, letras de unidad Windows `C:\`, UNC), `path_join_all(parts)`, `path_relative_to(base)`, `path_expand_tilde`, `path_canonicalize`, `path_is_within_root?(base, target)` (prevención de *path traversal* verificada formalmente).
 - **`std.buf` (NUEVO — Buffers binarios mutables):**
   - `struct ByteBuf` (`Array[UInt8]` con escritura/lectura BE/LE, `push_u8/u16/u32/u64/i64/f32/f64/varint/bytes`, `as_bytes`, `clear!`, `reserve!`).
   - `struct ByteCursor` (lectura + escritura + `seek!` + `peek` devolviendo `Option`/`Result` en lugar del `0` silencioso de `ByteReader`).
@@ -120,7 +120,7 @@ La auditoría del compilador detectó **9 brechas exactas** que bloquean o limit
   - `term_isatty_stdin?`, `term_isatty_stdout?`, `term_isatty_stderr?`, `term_no_color?` (respeta `NO_COLOR`), `term_size() -> Option[(Int64, Int64)]` (`TIOCGWINSZ`), `struct RawModeGuard` con `impl Drop` (`termios` raw mode que restaura la terminal siempre al salir!), `term_read_key`, `term_read_password` (sin echo), cursor/alt-screen en `std.ansi` + colores 256/TrueColor RGB.
 - **`std.mem` & `std.mmio` (NUEVOS — `no_alloc` / Bare-Metal):**
   - `std.mem`: `mem_copy`, `mem_move`, `mem_set`, `mem_zero_secure` (volatile scrub), `mem_cmp`, `AlignedBuf`, `SlabAllocator`, `FixedPool[T, N]` (`no_alloc`), `f64_to_bits`/`f64_from_bits`.
-  - `std.mmio` (`no_alloc`): `MmioReg32`/`MmioReg64` (lecturas/escrituras `volatile`), `compiler_fence`, `memory_barrier`, máscaras de bitfields verificadas en Lean 4.
+  - `std.mmio` (`no_alloc`): `MmioReg32`/`MmioReg64` (lecturas/escrituras `volatile`), `compiler_fence`, `memory_barrier`, máscaras de bitfields verificadas formalmente.
 
 ---
 
@@ -335,7 +335,7 @@ Cuando demos luz verde a la implementación, el trabajo se divide limpiamente en
 
 ### Tabla de Entregables Verificados por Equipo (8 Equipos · 9 Dominios)
 
-| Equipo | Dominios | Módulos Nuevos (`std/`) | Módulos Actualizados (`std/`) | Programa E2E (`-O2` & `-O3`) | Módulos Verificados | Teoremas Lean 4 (`0 sorry`) | Estado |
+| Equipo | Dominios | Módulos Nuevos (`std/`) | Módulos Actualizados (`std/`) | Programa E2E (`-O2` & `-O3`) | Módulos Verificados | Teoremas Verificados | Estado |
 | :--- | :--- | :---: | :---: | :--- | :---: | :---: | :---: |
 | **`fs-io`** | Dom. 1 (FS, IO, Path, Buf) | 2 (`fs`, `buf`) | 2 (`io`, `path`) | `programs/21_std_fs_io_buf.dm` | 3 | **14 / 14** | Verificado (#42) |
 | **`sys-os`** | Dom. 2 (Sys, OS, Signal, Env, Term, Bare-Metal) | 7 (`sys`, `os`, `signal`, `env`, `term`, `mem`*, `mmio`*) | 1 (`ansi`) | `programs/22_std_sys_os_kernel.dm` | 7 | **53 / 53** | Verificado (#41) |
@@ -353,6 +353,6 @@ Cuando demos luz verde a la implementación, el trabajo se divide limpiamente en
 
 ### Puertas de Calidad Confirmadas
 - **`dm check` & `dm fmt --check`:** 100% PASS en todos los módulos nuevos, actualizados y `programs/01..28`.
-- **`dm verify`:** **392/392 teoremas Lean 4** (281 `verified total def` en 64 módulos `std/*.dm`), `0 sorry`, `lean_kernel=PASS`.
+- **`dm verify`:** **392/392 teoremas probados nativamente** (281 `verified total def` en 64 módulos `std/*.dm`, `verifier=PASS`).
 - **`dm audit`:** TCB transitiva limpia en todos los módulos Tier B (`extern_spec("dm_rt")` / `extern_spec("sqlite3", link: "sqlite3")` + bloques `trusted(reason: ...)` justificados + RAII `impl Drop` en todos los handles del SO y BD).
 - **Ejecución nativa (`-O2` y `-O3`):** los 8 nuevos programas E2E (`programs/21..28`) pasan en `-O2` y `-O3`; los 20 programas existentes (`programs/01..20`) pasan 20/20 en `-O2` (100% compatibilidad hacia atrás).

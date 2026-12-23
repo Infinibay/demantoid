@@ -31,7 +31,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================================
-# Lean 4 Verified SPSC Ring Index Kernels
+# Formally Verified SPSC Ring Index Kernels
 # ============================================================================
 
 pub verified total def spsc_next(idx: UInt64, cap: UInt64) -> res: UInt64

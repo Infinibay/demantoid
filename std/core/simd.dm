@@ -6,7 +6,7 @@ module StdCoreSimd
 no_alloc
 
 # ============================================================
-# Verified Lane & Vectorization Chunk Theorems (Lean 4)
+# Verified Lane & Vectorization Chunk Theorems (Formally Verified)
 # ============================================================
 
 pub verified total def lane_clamp(lane: UInt64, width: UInt64) -> res: UInt64

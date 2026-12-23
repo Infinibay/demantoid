@@ -5,7 +5,7 @@ module StdCoreMmio
 no_alloc
 
 # ============================================================
-# Verified Register Alignment & Offset Theorems (Lean 4)
+# Verified Register Alignment & Offset Theorems (Formally Verified)
 # ============================================================
 
 pub verified total def align_reg32_up(addr: UInt64) -> res: UInt64

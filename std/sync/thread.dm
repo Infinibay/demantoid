@@ -10,7 +10,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================================
-# Lean 4 Verified Sleep & Deadline Arithmetic
+# Formally Verified Sleep & Deadline Arithmetic
 # ============================================================================
 
 pub verified total def ms_to_ns_safe(ms: Int64) -> res: Int64

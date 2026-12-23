@@ -1,4 +1,4 @@
-# Ejemplo 02: Motor Financiero Verificado — Contratos estilo Rattle + Lean 4 + MVS
+# Ejemplo 02: Motor Financiero Verificado — Contratos Formales Nativos + MVS
 # Demuestra:
 # - Tipos de refinamiento (`type PositiveU64`, `type BasisPoints`)
 # - `verified total def` con `requires` / `ensures` / `old(...)` sin sintaxis `do` extra
@@ -59,8 +59,8 @@ verified total def transfer!(
 end
 
 # Cálculo de comisión sin overflow intermedio (en `UInt128`) y probado <= amount.
-# Aquí `amount * bps / 10_000` usa aritmética no lineal: Nivel 1 (Z3) puede derivarlo
-# a Nivel 2 (Lean 4 `specs/Ledger.lean` + `proofs/Ledger.lean` con táctica `omega`/`nlinarith`).
+# Aquí `amount * bps / 10_000` usa aritmética no lineal, resuelta por el verificador formal nativo
+# de Demantoid (`demantoid-verify` en Rust puro, sin dependencias externas).
 verified total def compute_fee(amount: UInt64, bps: BasisPoints) -> fee: UInt64
   ensures fee <= amount
   ensures fee.to_int == (amount.to_int * bps.to_int) / 10_000
@@ -82,7 +82,7 @@ impl Ledger
   end
 
   # Aquí los índices `i` y `j` SÍ pueden coincidir, así que el contrato exige `i != j`.
-  # El bloque `proof { ... }` invoca un lema inductivo (probado en Lean 4) sin ensuciar el código.
+  # El bloque `proof { ... }` invoca un lema inductivo (verificado nativamente) sin ensuciar el código.
   verified total def transfer_by_index!(
     i: Size,
     j: Size,

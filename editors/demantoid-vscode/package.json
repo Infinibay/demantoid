@@ -1,7 +1,7 @@
 {
   "name": "demantoid-lang",
   "displayName": "Demantoid Language",
-  "description": "Language support for Demantoid (.dm): Ruby ergonomics, Mutable Value Semantics (zero-GC), LLVM native compilation, and Lean 4 formal verification.",
+  "description": "Language support for Demantoid (.dm): Ruby + TypeScript ergonomics, Mutable Value Semantics (zero-GC), LLVM native compilation, and native formal verification.",
   "version": "0.1.0",
   "publisher": "demantoid",
   "license": "MIT",
@@ -20,7 +20,7 @@
     "ruby",
     "mvs",
     "llvm",
-    "lean4",
+    "formal-verification",
     "formal-verification",
     "systems"
   ],
@@ -71,7 +71,7 @@
       },
       {
         "command": "demantoid.verifyFile",
-        "title": "Demantoid: Verify with Lean 4",
+        "title": "Demantoid: Verify Contracts",
         "icon": "$(verified)"
       },
       {

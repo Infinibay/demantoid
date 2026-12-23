@@ -3,7 +3,7 @@
 #   - Real encrypted client & server transport via system OpenSSL (`libssl` + `libcrypto`)
 #   - `TlsStream` implements `Reader`, `Writer` (`std.io`), and deterministic RAII `Drop`
 #   - Peer certificate verification (default trust store, custom CA file/dir, SNI, hostname check)
-#   - Pure RFC 8446 TLS record header codec & SNI extension encoder + Lean 4 verified record size kernel
+#   - Pure RFC 8446 TLS record header codec & SNI extension encoder + formally verified record size kernel
 
 module StdNetTls
 
@@ -81,7 +81,7 @@ const SSL_ERROR_SYSCALL: Int32 = 5_i32
 const SSL_ERROR_ZERO_RETURN: Int32 = 6_i32
 
 # ============================================================
-# 3. Verified RFC 8446 Record Size Kernel (Lean 4)
+# 3. Verified RFC 8446 Record Size Kernel (Formally Verified)
 # ============================================================
 
 pub verified total def record_total_size(payload_len: Int64) -> res: Int64

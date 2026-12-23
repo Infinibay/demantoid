@@ -5,7 +5,7 @@ module StdColRange
 import std.col.iter
 
 # ============================================================
-# Verified Range Arithmetic & O(1) Gauss Sum Kernels (Lean 4)
+# Verified Range Arithmetic & O(1) Gauss Sum Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def range_len_excl(lo: Int64, hi: Int64) -> res: Int64

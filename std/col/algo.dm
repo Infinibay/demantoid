@@ -5,7 +5,7 @@ module StdColAlgo
 import std.prelude
 
 # ============================================================
-# Verified Search, Partition & DP Kernels (Lean 4)
+# Verified Search, Partition & DP Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def bsearch_midpoint(lo: Int64, hi: Int64) -> res: Int64

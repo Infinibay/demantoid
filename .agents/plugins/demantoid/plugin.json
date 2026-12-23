@@ -1,7 +1,7 @@
 {
   "name": "demantoid",
   "displayName": "Demantoid",
-  "description": "Development skill and workspace rules for the Demantoid language: Ruby-style syntax, MVS memory safety without lifetimes, 38 stdlib modules, Lean 4 formal verification, C FFI bindings, and the dm CLI.",
+  "description": "Development skill and workspace rules for the Demantoid language: Ruby + TypeScript ergonomics, MVS memory safety without lifetimes, 62 hierarchical stdlib modules with Enumerable[T], native pure-Rust formal verification, C FFI bindings, and the dm CLI.",
   "version": "0.1.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

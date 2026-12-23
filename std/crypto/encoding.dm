@@ -1,11 +1,11 @@
-# Demantoid Standard Library — Hex, Base64, Base64URL & Base32 Codecs (RFC 4648 + Lean 4 Verified Kernels)
+# Demantoid Standard Library — Hex, Base64, Base64URL & Base32 Codecs (RFC 4648 + Formally Verified Kernels)
 
 module StdCryptoEncoding
 
 import std.error
 
 # ============================================================================
-# Lean 4 Verified Encoding / Decoding Length & Nibble Kernels
+# Formally Verified Encoding / Decoding Length & Nibble Kernels
 # ============================================================================
 
 pub verified total def hex_nibble_to_ascii(n: Int64) -> res: Int64

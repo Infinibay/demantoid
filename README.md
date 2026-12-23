@@ -1,14 +1,14 @@
-# **Demantoid** (Pre-v1.0 · Jerarquía `std/` · Genéricos · Traits · RAII · OpenSSL TLS · Lean 4 · LSP)
+# **Demantoid** (Pre-v1.0 · Jerarquía `std/` · Sugar Ruby+TS · `Enumerable[T]` · MVS/RAII · OpenSSL TLS · Verificador Formal Nativo · LSP)
 
 Lenguaje de programación compilado nativo (**x86, x86-64, ARM32, ARM64, RISC-V 64, Wasm32** vía **LLVM 23**) que combina:
-- **Ergonomía y claridad de Ruby** (`def ... end`, `@campo`, interpolación `"#{x}"`, predicados `?`, mutación `!`, bloques inlined `do |x| ... end` / `{ |x| ... }`, llamadas calificadas por módulo `json.parse(...)`, `fs.read_string(...)`, `import std.data.json as j`).
+- **Ergonomía Ruby + TypeScript**: `def ... end`, `@campo`, interpolación `"#{x}"`, raw strings `r"..."`/`r#"..."#`, ternario `a < b ? a : b`, comparaciones encadenadas `0 <= x <= 8`, `case`/`match` con multi-patrones (`when 4, 6, 9, 11`) y rangos (`when 0..9`), `in`/`not in`, `??=`, `if`/`unless` postfijo, `or do ... end`, swap paralelo `a, b = b, a`, struct update `cfg with { port: 443 }`, desestructuración de campos `{ host, port } = cfg`, parámetros con valores por defecto `def connect(host: Str, port: Int64 = 8080)`, spread de arrays `[...a, 99, ...b]`, narrowing por flujo de control de `Option[T]`, literales de mapa `{ "a" => 1 }`, pipeline `|>`, bloques inlined `do |x| ... end` / `{ it * 2 }` / `&:size`, `for ... in`, y `extend` con unidades (`5.seconds`, `64.kb`).
 - **Memoria determinista sin GC y sin `<'a>`** (*Mutable Value Semantics* en 5 capas + **RAII automático por alcance léxico** con `impl Drop` en orden LIFO: `struct` dueño de sus campos, vistas de 2ª clase `Str` / `Bytes` / `Array[UInt8].as_bytes` zero-copy / `view struct`, regiones léxicas `region do |arena|`, `Pool[T]` + `Handle[T]` generacionales y `no_alloc` para bare-metal).
 - **Sistema de tipos con genéricos y traits sobre primitivos**: **genéricos monomorfizados** con bounds compuestos (`Map[K: Hashable + Equatable, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T: Comparable]`, `Channel[T]`, `BufReader[R: Reader]`, `sort![T: Comparable]`), traits implementados en tipos primitivos/builtins (`Int64`, `Float64`, `String`, `Str`, `Bytes`), **`Option[T]` / `T?`** y **`Result[T, E]`** estructurados (`IoError`, `ParseError`, `CryptoError`, `TlsError`, `DbError`), y **payload enums** con `match` exhaustivo.
 - **Concurrencia estructurada paralela (`task_scope`)**: hilos reales del sistema operativo (`pthreads`) con `task_scope do |s| ... s.spawn { ... } ... h.join ... end`, `Channel[T]`, `Locked[T]`, `OnceCell[T]` y `PollSet` multi-fd + `TimerQueue` O(log N).
 - **Strings y buffers unificados de alto rendimiento**: `String` (ABI de 24B en 64-bit / 12B en 32-bit con `.rodata`, SSO 23B/11B, terminador `\0` gratis para C FFI) + `Str` / `Bytes` zero-copy + `Array[UInt8].as_bytes` O(1) + `StringBuf` con *freeze* zero-copy O(1).
 - **Composición pura sin herencia**: `trait` + `impl`, monomorfización estática por defecto, `impl Trait via @campo`, `delegate :m to: @campo`, `enum ... via variants` y `extend` léxico.
 - **FFI C nativo de primera clase**: `extern_spec("ssl", link: "ssl")`, alias idiomáticos `def c_hypot(...) -> Float64 as "hypot"`, `#[repr(C)]`, bloques auditables `trusted(reason: ...)`, `defer` determinista y auto-link aislado por módulo importado.
-- **Verificación formal matemática estilo Rattle + Lean 4**: contratos `requires`/`ensures`/`invariant`, `verified total def`, VIR funcional puro probado por el **kernel real de Lean 4** (**319 teoremas no triviales en 44 módulos de `std/`, 0 `sorry`, 0 tautologías**), bloqueo `specs.lock` contra *spec gaming* y auditoría TCB `dm audit`.
+- **Verificación formal matemática nativa en Rust puro (0 dependencias externas)**: contratos `requires`/`ensures`/`invariant` y `where` inline, `verified total def`, VIR funcional puro probado por el **verificador formal nativo de Demantoid** (aritmética lineal exacta LIA + cortes GMI + bitwise `&`/`|`/`^`/`<<`/`>>` + `requires` en call-sites + `match` Or/Range + `elsif` + retornos con guarda + `in` + `with` + `{ a, b } = s` + contraejemplos concretos; **319+ teoremas no triviales en 44 módulos de `std/`**), bloqueo `specs.lock` contra *spec gaming* y auditoría TCB `dm audit`.
 - **Ecosistema IDE y Tooling integrado**: Language Server zero-dependency (`dm lsp`), formateador canónico (`dm fmt`), scaffolder (`dm init`), test runner nativo (`dm test` + `std.test`), extensión VSIX para Antigravity IDE / VS Code y Antigravity Agent Plugin.
 
 ---
@@ -16,15 +16,15 @@ Lenguaje de programación compilado nativo (**x86, x86-64, ARM32, ARM64, RISC-V 
 ## Compilador (`dm`) — 10 Comandos
 
 ```bash
-# Compilar y ejecutar toda la suite (unitarios + LSP + 38 std checks + 152 teoremas Lean 4 + 19 programas + fmt/init/test/lsp E2E + cross-compile)
-cargo test
+# Compilar y ejecutar toda la suite (unitarios + LSP + 62 std checks + 319+ teoremas nativos + 29 programas + sugar/Enumerable/verifier + fmt/init/test/lsp E2E + cross-compile)
+cargo test --workspace
 cargo build --release --bin dm
 
 # Comandos principales de `dm`
 dm parse  <archivo.dm>...                                       # Lexing + Parsing + resumen AST
 dm check  <archivo.dm>...                                       # Tipos + MVS + View + Traits + no_alloc
-dm verify <archivo.dm> [--emit-lean dir] [--lock-specs f] [--check-lock f]
-                                                                # Pruebas matemáticas reales en Lean 4
+dm verify <archivo.dm> [--emit-cert dir] [--lock-specs f] [--check-lock f]
+                                                                # Pruebas matemáticas con verificador formal nativo (Rust puro)
 dm build  <archivo.dm> [-o out] [--target x86_64|x86|arm64|arm32] [--verified] [-O0..-O3]
                        [--emit-llvm f.ll] [--emit-asm f.s] [-l <lib>] [-L <dir>] [--c-src <file.c>]
                                                                 # Compila binario/objeto nativo vía LLVM 23
@@ -57,7 +57,7 @@ dm lsp                                                          # Language Serve
   # Instalar en Antigravity IDE / VS Code (o regenerar con ./editors/demantoid-vscode/package_vsix.sh)
   code --install-extension editors/demantoid-vscode/demantoid-lang-0.1.0.vsix
   ```
-- **Antigravity Agent Plugin**: instalado y sincronizado tanto a nivel de workspace (`.agents/plugins/demantoid/`) como global (`~/.gemini/config/plugins/demantoid/`), con `plugin.json`, skill `demantoid-dev` (guía de sintaxis v0.2, índice de los 38 módulos `std/` y recetas Lean 4 / C FFI) y reglas siempre activas (`rules/AGENTS.md`).
+- **Antigravity Agent Plugin**: instalado en `.agents/plugins/demantoid/`, con `plugin.json`, skill `demantoid-dev` (guía de sintaxis Ruby+TS, `Enumerable[T]`, índice de los 62 módulos `std/` y recetas del verificador formal nativo / C FFI) y reglas siempre activas (`rules/AGENTS.md`).
 
 ---
 
@@ -120,13 +120,13 @@ dm audit programs/16_c_ffi_library.dm
 
 ---
 
-## Librería Estándar Jerárquica (`std/` — 62 módulos en 10 dominios + raíz · 319 teoremas Lean 4 no triviales · 0 `sorry`)
+## Librería Estándar Jerárquica (`std/` — 62 módulos en 10 dominios + raíz · 319+ teoremas verificados nativamente)
 
 | Dominio | Módulos | Destacados |
 | :--- | :--- | :--- |
 | **Raíz (3)** | `std.prelude`, `std.error`, `std.test` | Traits base (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) + impls en primitivos; `IoError` portable, `ParseError` con línea/columna, `CryptoError`, `TlsError`, `DbError`; framework `std.test` + `BenchTimer`. |
-| **`std.core.*` (6 · `no_alloc`)** | `bits`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc` (cross-compile `arm64`/`x86`/`arm32`/`riscv64`/`wasm32`); **84 teoremas Lean 4**; `RingBuf`, `PoolStats`, `MmioReg32/64`, CRC32 4× unrolled, y **vectores SIMD LLVM reales (`<4 x double>`, `<4 x float>`, `<4 x i32>`, `<16 x i8>`)**. |
-| **`std.col.*` (7 · genéricos)** | `iter`, `map`, `set`, `deque`, `array`, `algo`, `range` | 100% genéricos monomorfizados: `Iterator[T]`, `Map[K: Hashable + Equatable, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T: Comparable]`, `LruCache[K, V]`, `algo.sort![T]`, `algo.binary_search[T]`, `array.uniq`/`join`/`zip`, `IntRange`. |
+| **`std.core.*` (6 · `no_alloc`)** | `bits`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc` (cross-compile `arm64`/`x86`/`arm32`/`riscv64`/`wasm32`); **84 teoremas verificados nativamente**; `RingBuf`, `PoolStats`, `MmioReg32/64`, `extend Int64`/`UInt64` (`.kb`/`.mb`/`.gb`), CRC32 4× unrolled, y **vectores SIMD LLVM reales (`<4 x double>`, `<4 x float>`, `<4 x i32>`, `<16 x i8>`)**. |
+| **`std.col.*` (7 · genéricos)** | `iter`, `map`, `set`, `deque`, `array`, `algo`, `range` | 100% genéricos monomorfizados: `Iterator[T]`, **`Enumerable[T]`** (métodos por defecto zero-GC + iteradores lazy `TakeIter`/`DropIter`/`StepByIter`/`ZipIter`/`EnumerateIter`), `Map[K, V]` (`for (k, v) in map`, `tally`, `group_by`), `Set[T]`, `Deque[T]`, `BinaryHeap[T: Comparable]`, `LruCache[K, V]`, `algo.sort![T]`, `algo.binary_search[T]`, `array.chunks`/`windows`/`flatten`/`uniq`/`join`/`zip`, `IntRange`. |
 | **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | API Ruby limpia sin prefijos C; Unicode RFC 3629 con **case folding real (Latin/Griego/Cirílico), normalización NFC/NFD y grapheme clusters**; `fmt` consciente del ancho Unicode; motor **Regex Thompson NFA O(N·M)** con `ParseError`. |
 | **`std.io` / `std.io.*` (5)** | `std.io`, `bytes`, `fs`, `path`, `compress` | Traits componibles `Reader`/`Writer`/`Seeker` + `BufReader[R]`/`BufWriter[W]`/`Cursor`; `File` RAII con `IoError` portable; `ByteBuf.as_bytes` zero-copy; **DEFLATE con Dynamic Huffman (`btype=2`) + Gzip/Zlib/LZ4/TAR.GZ** interoperable byte a byte con `gzip -9`. |
 | **`std.os` / `std.os.*` (8)** | `std.os`, `sys`, `process`, `time`, `cli`, `term`, `log`, `ffi` | `os.env`/`args`/`cwd`/`pid` unificados; `OwnedFd`/`Pipe`/`Mmap`/señales; `Command`/`Child` RAII + `quote_arg`; `Duration` ns + `Instant` + **`DateTime` UTC/local + parser binario TZif (`/usr/share/zoneinfo`)**; `CliSpec`; `TableBuilder` UTF-8; `Logger` sobre `Writer`. |
@@ -143,7 +143,7 @@ dm audit programs/16_c_ffi_library.dm
 | Archivo | Qué demuestra | Comando sugerido |
 | :--- | :--- | :--- |
 | [01_hello_ruby_style.dm](programs/01_hello_ruby_style.dm) | Ergonomía Ruby: `String`/`Str`, interpolación, UTF-8 `take_chars`, `10.times`, `defer` | `dm run programs/01_hello_ruby_style.dm` |
-| [02_verified_bank_and_math.dm](programs/02_verified_bank_and_math.dm) | Conservación bancaria MVS y `std.math` **probados en Lean 4** + ejecución nativa | `dm run --verified programs/02_verified_bank_and_math.dm` |
+| [02_verified_bank_and_math.dm](programs/02_verified_bank_and_math.dm) | Conservación bancaria MVS y `std.math` **probados por el verificador formal nativo** + ejecución nativa | `dm run --verified programs/02_verified_bank_and_math.dm` |
 | [03_traits_and_delegation.dm](programs/03_traits_and_delegation.dm) | `trait`/`impl`, `impl ... via @audit`, `delegate`, monomorfización de `Printable` | `dm run programs/03_traits_and_delegation.dm` |
 | [04_collections_and_stats.dm](programs/04_collections_and_stats.dm) | `Array` + bloques inlined (`select`, `map`, `count`, `any?`, `all?`, `sum`) + `StringBuf <<` | `dm run programs/04_collections_and_stats.dm` |
 | [05_graph_pool_handles.dm](programs/05_graph_pool_handles.dm) | Árbol/grafo con puntero al padre vía `Pool[T]` + `Handle[T]` generacional (0 `<'a>`, 0 ciclos) | `dm run programs/05_graph_pool_handles.dm` |
@@ -191,13 +191,13 @@ Mediana de 3 ejecuciones de [programs/17_stdlib_benchmarks.dm](programs/17_stdli
 │   ├── spec.md                      # Especificación formal EBNF, reglas MVS, ABI y verificación
 │   └── stdlib_design.md             # Arquitectura y especificación de Stdlib v1.0
 ├── runtime/demantoid_rt.c           # Runtime C11 portable (String 24B/12B, StringBuf zero-copy, Array, Pool, Region, pthreads Task, IO, Math, FFI)
-├── std/                             # Librería estándar Ruby-style (38 módulos · 24 verificados en Lean 4)
+├── std/                             # Librería estándar Ruby-style (62 módulos · 44 verificados nativamente)
 ├── crates/
 │   ├── demantoid-ast/               # AST, Spans y diagnósticos con línea/columna
-│   ├── demantoid-lexer/             # Lexer con interpolación `#{...}`, `?`/`!`, `@campo`, `\xNN`
+│   ├── demantoid-lexer/             # Lexer con interpolación `#{...}`, raw strings, `?`/`!`, `@campo`, `\xNN`
 │   ├── demantoid-parser/            # Parser descendiente recursivo + Pratt
-│   ├── demantoid-typeck/            # Type checker + MVS/View/Aliasing/Move/Trait/no_alloc checker
-│   ├── demantoid-verify/            # VIR funcional puro -> Lean 4 + specs.lock (SHA-256) + audit TCB
+│   ├── demantoid-typeck/            # Type checker + MVS/View/Aliasing/Move/Trait/no_alloc + Option narrowing
+│   ├── demantoid-verify/            # Verificador formal nativo en Rust puro (VIR + LIA/GMI/Bitwise/MVS) + specs.lock (SHA-256) + audit TCB
 │   ├── demantoid-codegen-llvm/      # Emisor LLVM 23 IR (genéricos, Option/Result, RAII drop, task_scope, C FFI, cross-compile)
 │   ├── demantoid-lsp/               # Language Server stdio JSON-RPC 2.0 (zero-dependency, hover/completion/definition/diagnostics)
 │   └── demantoid-cli/               # Binario `dm` (10 subcomandos) + tests E2E completos

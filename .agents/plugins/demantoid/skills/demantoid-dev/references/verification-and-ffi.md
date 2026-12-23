@@ -1,9 +1,11 @@
-# Lean 4 Verification & C FFI Patterns
+# Native Formal Verification & C FFI Patterns
 
-## 1. Lean 4 Verification Recipes (`dm verify`)
+## 1. Native Pure-Rust Formal Verification Recipes (`dm verify`)
+
+Demantoid's built-in verifier (`demantoid-verify`) proves contracts natively in pure Rust with **zero external dependencies**, using exact arbitrary-precision linear integer arithmetic (Simplex + Gomory Mixed-Integer cuts), bitwise reasoning, branch/match splitting, call-site `requires` verification, and concrete counterexample generation.
 
 ### Pattern A: MVS `mut` Struct Conservation Proof (`old(...)`)
-Because MVS statically forbids mutable aliasing between `mut from` and `mut to`, Lean 4 models the mutation as a pure state transform:
+Because MVS statically forbids mutable aliasing between `mut from` and `mut to`, the native verifier models the mutation as a pure state transform without separation logic:
 
 ```ruby
 type PositiveU64 = UInt64 where self > 0
@@ -25,50 +27,71 @@ verified total def transfer!(mut from: Account, mut to: Account, amount: Positiv
 end
 ```
 
-### Pattern B: Branching with `elsif` (Lowered to Lean 4 VIR)
-`if ... elsif ... else ... end` is lowered directly to nested `if/then/else` terms in Lean 4 VIR, including division-safety path guards:
+### Pattern B: `match`/`case` Or & Range Patterns, `elsif`, Ternary & Inline `where`
+The native verifier lowers `if`/`elsif`/`else`, `match`/`case` (including Or `when 4, 6, 9, 11` and Range `when 0..9` / `10..=19` / `20...30`), ternary `a < b ? a : b`, chained comparisons `0 <= x <= 8`, `in`/`not in`, `cfg with { ... }`, `{ a, b } = pair`, and inline `where` refinements directly into exact path-guarded VIR:
 
 ```ruby
-verified total def clamp_i64(x: Int64, lo: Int64, hi: Int64) -> res: Int64
-  requires lo <= hi
-  ensures  res >= lo && res <= hi
+verified total def days_in_month(m: Int64 where 1 <= m <= 12) -> res: Int64 where 28 <= res <= 31
+  ensures (m in (4, 6, 9, 11) ==> res == 30)
+  ensures (m == 2 ==> res == 28)
 
-  if x < lo
-    lo
-  elsif x > hi
-    hi
-  else
-    x
+  case m
+  when 4, 6, 9, 11 then 30
+  when 2           then 28
+  when _           then 31
   end
 end
 ```
 
-### Pattern C: Division Safety & Overflow Guards
-Every `/` or `%` triggers an automatic `_div_safe` theorem (`rhs != 0 && !(lhs == Int64::MIN && rhs == -1)`). Add explicit `requires` bounds for overflow-free `omega` proofs:
+### Pattern C: Bitwise Masks, Shifts & Guarded Returns
+Bitwise `&`, `|`, `^`, `<<`, `>>` and guarded returns (`return ... if` / `unless`) are natively verified:
 
 ```ruby
-verified total def div_ceil_i64(a: Int64, b: Int64) -> res: Int64
-  requires a >= 0 && b > 0 && a <= Int64::MAX - b
-  ensures  res >= 0 && res * b >= a && (res == 0 || (res - 1) * b < a)
+verified total def page_aligned?(addr: UInt64) -> res: Bool
+  ensures res == ((addr % 4096) == 0)
 
-  if a == 0
-    0
-  else
-    (a + b - 1) / b
-  end
+  (addr & 4095) == 0
+end
+
+verified total def safe_ratio(a: Int64, b: Int64) -> res: Int64
+  requires !(a == Int64::MIN && b == -1)
+  ensures  (b == 0 ==> res == 0)
+  ensures  (b != 0 ==> res == a / b)
+
+  return 0 if b == 0
+  a / b
 end
 ```
 
-### Pattern D: Separating Loops from Verified Kernels
-Keep loops, bitwise ops, `Float64`, and `Bytes`/`Array` indexing in normal functions, and extract pure arithmetic/index invariants into `verified total def` helpers (just like `std/ringbuf.dm`, `std/checksum.dm`, and `std/linalg.dm`).
+### Pattern D: Call-Site `requires` Verification & Separating Loops
+Calling a `verified total def` from another `verified total def` automatically proves the callee's `requires` at the call site:
 
-### Debugging Lean 4 Proof Failures
-1. Run `dm verify file.dm --emit-lean /tmp/dm_lean` and inspect the generated `.lean` theorem that failed.
-2. Common causes:
-   - Missing `requires` overflow guard (e.g., `a <= Int64::MAX - b`, `b > 0`, `!(a == Int64::MIN && b == -1)`).
-   - Narrow integer (`UInt8`/`UInt16`/`UInt32`) missing explicit `requires x <= 255` bound.
-   - Using bitwise operators, `while`, or calling a `verified total def` without an `ensures` clause.
-3. Lock contracts in CI:
+```ruby
+verified total def checked_half(x: Int64) -> res: Int64
+  requires 0 <= x <= 1000
+  ensures  0 <= res <= 500 && res * 2 <= x
+
+  x / 2
+end
+
+verified total def caller_ok(n: Int64) -> res: Int64
+  requires 0 <= n <= 500
+  ensures  0 <= res <= 500
+
+  checked_half(n * 2)
+end
+```
+
+Keep `while`/`for` loops, `Float64`, and `Bytes`/`Array` indexing in normal functions, and extract pure arithmetic/index/mask invariants into `verified total def` helpers.
+
+### Debugging Verification Failures
+1. Read the concrete **counterexample** printed directly by `dm verify file.dm` (e.g., `counterexample: b = 0` or `a = -9223372036854775808, b = -1`).
+2. Run `dm verify file.dm --emit-cert /tmp/dm_certs` to inspect the `.vir.txt` verification certificate with `[PROVED]`/`[FAILED]` obligations.
+3. Common causes:
+   - Missing `requires` overflow or division guard (`a <= Int64::MAX - b`, `b > 0`, `!(a == Int64::MIN && b == -1)`).
+   - Narrow integer (`UInt8`/`UInt16`/`UInt32`) missing explicit range bounds when arithmetic relies on them.
+   - Violated callee `requires` at a call site inside a `verified total def`.
+4. Lock contracts in CI:
    ```bash
    dm verify src/core.dm --lock-specs specs.lock
    dm verify src/core.dm --check-lock specs.lock
@@ -83,7 +106,7 @@ Wrap any C11 library (`.c` source or system `-l<lib>`) cleanly while keeping the
 
 ```ruby
 module MyLibWrapper
-import std.ffi
+import std.os.ffi
 
 # 1. Exact C ABI layout
 #[repr(C)]
@@ -119,21 +142,21 @@ impl Counter
     Counter.new(raw: ptr)
   end
 
-  pub def open? -> Bool = !ffi_null?(@raw)
+  pub def open? -> Bool = !ffi.null?(@raw)
 
   pub def inc! -> Int64
-    return 0 if ffi_null?(@raw)
+    return 0 if ffi.null?(@raw)
     trusted(reason: "@raw verified non-null before calling mylib_counter_inc") do
       mylib.inc!(@raw)
     end
   end
 
   pub def close!
-    if !ffi_null?(@raw)
+    if !ffi.null?(@raw)
       trusted(reason: "Releases opaque C handle at most once and zeroes @raw") do
         mylib.destroy!(@raw)
       end
-      @raw = ffi_null
+      @raw = ffi.null
     end
   end
 end

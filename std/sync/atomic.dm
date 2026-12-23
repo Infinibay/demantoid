@@ -25,7 +25,7 @@ pub const ORDER_ACQ_REL: Int32 = 3_i32
 pub const ORDER_SEQ_CST: Int32 = 4_i32
 
 # ============================================================================
-# Lean 4 Verified Memory Ordering Clamping
+# Formally Verified Memory Ordering Clamping
 # ============================================================================
 
 pub verified total def clamp_order(order: Int64) -> res: Int64

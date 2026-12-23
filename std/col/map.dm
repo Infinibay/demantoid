@@ -1,4 +1,4 @@
-# Demantoid Standard Library — Generic Hash Map (Open Addressing + Tombstones + Lean 4 Kernels)
+# Demantoid Standard Library — Generic Hash Map (Open Addressing + Tombstones + Formally Verified Kernels)
 
 module StdColMap
 
@@ -6,7 +6,7 @@ import std.prelude
 import std.col.iter
 
 # ============================================================
-# Verified Open-Addressing Capacity & Probe Kernels (Lean 4)
+# Verified Open-Addressing Capacity & Probe Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def map_next_cap(cap: Int64) -> res: Int64

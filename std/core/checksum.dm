@@ -6,7 +6,7 @@ module StdCoreChecksum
 no_alloc
 
 # ============================================================
-# Verified Modular Accumulator & Packing Theorems (Lean 4)
+# Verified Modular Accumulator & Packing Theorems (Formally Verified)
 # ============================================================
 
 pub verified total def adler_step(acc: UInt64, byte: UInt64) -> res: UInt64

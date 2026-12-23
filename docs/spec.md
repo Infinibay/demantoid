@@ -1,6 +1,6 @@
 # Especificación Formal del Lenguaje **Demantoid** (v0.1)
 
-> **Estado:** Congelado para el prototipo del compilador v0.1 (Frontend en Rust + Backend LLVM + Verificación SMT/Lean 4).
+> **Estado:** Especificación del compilador Demantoid (Frontend en Rust + Backend LLVM 23 + Verificador Formal Nativo en Rust puro).
 > **Targets previstos:** `x86` (i686), `x86-64`, `ARM32` (Cortex/ARMv7), `ARM64` (AArch64).
 
 ---
@@ -16,7 +16,7 @@
    - Capa 5: concurrencia estructurada (`task_scope`) y tareas desacopladas (`spawn_detached` con frontera `Isolated`).
 3. **Texto ergonómico de alto rendimiento:** separación entre `String` (propio, 24B/12B, `.rodata` + SSO 23B/11B + `\0` gratis + sin subslices compartidos), `Str` (vista 16B/8B con coerción automática desde `String`/`StringBuf`), `StringBuf` (mutable con fusión de interpolación), `Path` y `CStr`.
 4. **Composición sin herencia:** `trait` + `impl`, polimorfismo estático por defecto (`x: Drawable`), dinámico explícito (`any Drawable`), suma cerrada (`enum ... via variants`), delegación (`impl T for S via @campo`, `delegate :m to: @campo`) y extensiones léxicas (`extend` + `using`).
-5. **Verificación formal estilo Rattle + Lean 4:** contratos `requires` / `ensures` / `invariant` / `decreases`, modificadores `verified` / `total` / `pure`, funciones matemáticas `spec def`, bloques `proof { ... }`, frontera `trusted(reason: "...")` y `extern_spec`, sobre un único **VIR funcional puro** (Nivel 1 SMT + Nivel 2 Lean 4 + `specs.lock`).
+5. **Verificación formal nativa en Rust puro (0 dependencias externas):** contratos `requires` / `ensures` / `invariant` / `decreases` y `where` inline, modificadores `verified` / `total` / `pure`, funciones matemáticas `spec def`, bloques `proof { ... }`, frontera `trusted(reason: "...")` y `extern_spec`, sobre un único **VIR funcional puro** (motor exacto LIA + GMI + bitwise + MVS + contraejemplos concretos + `specs.lock`).
 
 ---
 
@@ -184,8 +184,8 @@ TypeArg        ::= Expr | Type  (* soporta `FixedArray[UInt8, BLOCK_SIZE * CAPAC
 
 ### 4.3 Verificación Formal (3 Perfiles)
 - **Dev (`dm run` / `dm build`):** contratos compilados como aserciones en runtime (< 200 ms).
-- **Verify (`dm check --verify`):** Nivel 1 SMT (`QF_LIA`/`QF_BV`, `rlimit` determinista, cache por función) + stubs `.lean`.
-- **Release Verified (`dm build --release --verified`):** Nivel 1 + Nivel 2 Lean 4 (`specs/` y `proofs/`), 0 `sorry`, verificación de `specs.lock` y reporte `audit.json` de funciones `trusted` y `extern_spec`.
+- **Verify (`dm verify`):** Verificador formal nativo en Rust puro (`demantoid-verify`: LIA + GMI + bitwise + call-site `requires` + contraejemplos concretos) y certificados opcionales `.vir.txt` (`--emit-cert`).
+- **Release Verified (`dm build --verified`):** Verificación formal nativa completa, verificación de `specs.lock` y reporte `dm audit --json` de funciones `trusted` y `extern_spec`.
 
 ---
 
@@ -199,6 +199,6 @@ crates/
 ├── demantoid-cli/      # Binario `dm` (`dm parse`, `dm check`, futuro `dm build`/`dm verify`)
 └── (próximas fases)
     ├── demantoid-typeck/       # Tipos, traits, MVS & view checker
-    ├── demantoid-verify/       # VIR funcional puro -> SMT (Z3) + Lean 4
+    ├── demantoid-verify/       # VIR funcional puro -> verificador formal nativo (LIA + GMI + bitwise + MVS)
     └── demantoid-codegen-llvm/ # Generación de IR LLVM (x86 / x86-64 / ARM32 / ARM64)
 ```

@@ -456,7 +456,7 @@ fn format_fn_hover_markdown(f: &FnDecl, source: &str, owner: Option<&str>) -> St
     if f.modifiers.is_verified || f.modifiers.is_total {
         let mut badges = Vec::new();
         if f.modifiers.is_verified {
-            badges.push("Lean 4 `verified`");
+            badges.push("Formally `verified`");
         }
         if f.modifiers.is_total {
             badges.push("`total`");

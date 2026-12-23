@@ -8,7 +8,7 @@ import std.prelude
 import std.error
 
 # ============================================================
-# Verified Search Forward-Progress Kernel (Lean 4)
+# Verified Search Forward-Progress Kernel (Formally Verified)
 # ============================================================
 
 pub verified total def next_search_pos(pos: Int64, match_start: Int64, match_end: Int64) -> res: Int64

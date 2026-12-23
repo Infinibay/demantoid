@@ -22,7 +22,7 @@ pub const POLL_HUP: Int16 = 16_i16
 pub const POLL_NVAL: Int16 = 32_i16
 
 # ============================================================================
-# Lean 4 Verified Poll Timeout Clamping & Coalescing Kernels
+# Formally Verified Poll Timeout Clamping & Coalescing Kernels
 # ============================================================================
 
 pub verified total def clamp_timeout_ms(ms: Int64) -> res: Int64

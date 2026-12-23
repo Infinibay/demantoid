@@ -8,7 +8,7 @@ pub type NonZeroI64 = Int64 where self != 0
 pub type NonNegI64  = Int64 where self >= 0
 
 # ============================================================
-# Verified Integer Kernels (Lean 4 Proved)
+# Verified Integer Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def abs_i64(x: Int64) -> res: Int64

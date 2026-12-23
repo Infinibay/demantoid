@@ -5,7 +5,7 @@
 #   - RFC 1951 DEFLATE: stored blocks (btype=0), fixed Huffman (btype=1), AND full canonical Dynamic Huffman (btype=2)
 #   - RFC 1952 Gzip framing with zero-copy CRC32 (`checksum.crc32_ieee(data.as_bytes)`)
 #   - RFC 1950 Zlib framing with zero-copy Adler32 (`checksum.adler32(data.as_bytes)`)
-#   - POSIX ustar TAR & TAR.GZ archives (zip-slip hardened + Lean 4 verified alignment)
+#   - POSIX ustar TAR & TAR.GZ archives (zip-slip hardened + formally verified alignment)
 
 module StdIoCompress
 
@@ -13,7 +13,7 @@ import std.error
 import std.core.checksum
 
 # ============================================================
-# 1. Lean 4 Verified Compression Bounds & TAR Alignment Kernels
+# 1. Formally Verified Compression Bounds & TAR Alignment Kernels
 # ============================================================
 
 pub verified total def lz4_compress_bound(n: Int64) -> res: Int64

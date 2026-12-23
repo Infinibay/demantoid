@@ -1,5 +1,5 @@
 # Demantoid Standard Library — Arbitrary-Precision Signed Integers (BigInt)
-# Base-10^9 little-endian limbs in `Array[UInt32]` + sign, with Lean-4 verified
+# Base-10^9 little-endian limbs in `Array[UInt32]` + sign, with formally verified
 # limb carry/borrow/multiply kernels.
 
 module StdMathBigInt
@@ -10,7 +10,7 @@ import std.error
 const BIGINT_BASE_U64: UInt64 = 1000000000_u64
 
 # ============================================================
-# Verified Limb Carry / Borrow / Multiply Kernels (Lean 4)
+# Verified Limb Carry / Borrow / Multiply Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def limb_add_digit(a: UInt64, b: UInt64, carry: UInt64) -> res: UInt64

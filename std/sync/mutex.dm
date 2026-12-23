@@ -30,7 +30,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================================
-# Lean 4 Verified Synchronization Arithmetic Kernels
+# Formally Verified Synchronization Arithmetic Kernels
 # ============================================================================
 
 # Overflow-safe barrier generation advance: strictly changes generation and wraps cleanly at 2^32-1

@@ -13,7 +13,7 @@ import std.io
 import std.io.path
 
 # ============================================================
-# 1. Lean-4 Verified Permission Mode Kernel
+# 1. Formally Verified Permission Mode Kernel
 # ============================================================
 
 pub verified total def clamp_mode(mode: Int64) -> res: Int64

@@ -7,7 +7,7 @@ import std.prelude
 import std.error
 
 # ============================================================
-# 1. Verified Bounds & LEB128 Length Kernels (Lean 4)
+# 1. Verified Bounds & LEB128 Length Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def slice_len(len: UInt64, start: UInt64, end_pos: UInt64) -> res: UInt64

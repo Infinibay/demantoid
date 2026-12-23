@@ -8,7 +8,7 @@ import std.prelude
 import std.text.unicode
 
 # ============================================================
-# Verified Formatting Bound Kernels (Lean 4)
+# Verified Formatting Bound Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def pad_needed(cur_width: Int64, target_width: Int64) -> res: Int64

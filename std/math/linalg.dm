@@ -10,7 +10,7 @@ import std.math
 import std.core.simd
 
 # ============================================================
-# Verified Matrix Index & SIMD Loop Bound Kernels (Lean 4)
+# Verified Matrix Index & SIMD Loop Bound Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def mat_index(r: Int64, c: Int64, rows: Int64, cols: Int64) -> res: Int64

@@ -8,7 +8,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================================
-# Lean 4 Verified Range & Bounds Kernels
+# Formally Verified Range & Bounds Kernels
 # ============================================================================
 
 pub verified total def range_span(lo: Int64, hi: Int64) -> res: Int64

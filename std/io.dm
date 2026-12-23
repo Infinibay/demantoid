@@ -26,7 +26,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================
-# 2. Verified Buffer Capacity & Seek Target Kernels (Lean 4)
+# 2. Verified Buffer Capacity & Seek Target Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def buf_cap_clamp(cap: Int64) -> res: Int64

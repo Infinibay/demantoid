@@ -937,7 +937,7 @@ async function activate(context) {
   // Commands
   context.subscriptions.push(
     vscode.commands.registerCommand('demantoid.runFile', () => cmdRunFile()),
-    vscode.commands.registerCommand('demantoid.verifyFile', () => runOutputCommand('verify', 'Verify with Lean 4')),
+    vscode.commands.registerCommand('demantoid.verifyFile', () => runOutputCommand('verify', 'Verify Contracts')),
     vscode.commands.registerCommand('demantoid.auditFile', () => runOutputCommand('audit', 'Audit TCB')),
     vscode.commands.registerCommand('demantoid.restartLsp', () => startOrRestartLsp())
   );

@@ -1,8 +1,8 @@
 # Demantoid Standard Library Master Plan (`std/`)
 
 > **Status:** Phase 1 Master Blueprint — Ready for Phase 2 Implementation  
-> **Scope:** Compiler/Runtime Primitives + 37 Standard Library Modules (14 Upgraded + 23 New) + Rattle/Lean 4 Formal Verification + Phase 3 Optimization  
-> **Compiler Reality Baseline:** `demantoid-typeck`, `demantoid-verify` (Lean 4.37.1), `demantoid-codegen-llvm` (LLVM 23, `x86_64`/`x86`/`arm64`/`arm32`), `runtime/demantoid_rt.c` (C11)
+> **Scope:** Compiler/Runtime Primitives + Standard Library Modules + Native Pure-Rust Formal Verification + Phase 3 Optimization  
+> **Compiler Reality Baseline:** `demantoid-typeck`, `demantoid-verify` (native pure-Rust exact LIA + GMI + Bitwise + MVS), `demantoid-codegen-llvm` (LLVM 23, `x86_64`/`x86`/`arm64`/`arm32`/`riscv64`/`wasm32`), `runtime/demantoid_rt.c` (C11)
 
 ---
 
@@ -15,15 +15,14 @@ Every Phase 2 author MUST follow these exact facts verified directly against the
 3. **Global Symbol Namespace:** All top-level `def` (both `pub` and private!) across imported modules flatten into `@dm_fn_<name>`. **Every new top-level `def` (public AND private) MUST be module-prefixed** (e.g., `bits_*`, `endian_*`, `path_*`, `stat_*`, `vec_*`, `mat_*`) to guarantee zero symbol collisions. All existing `pub def` signatures from the original 14 `std/*.dm` files MUST remain 100% backwards-compatible with `programs/01..10`.
 4. **No Unary Bitwise NOT (`~`):** `UnaryOp` has `!`, `-`, `try`, `take`, `mut` — NOT `~`. Use XOR masks (`x ^ 0xFFFFFFFF_u32`, `x ^ 255_u8`, `x ^ 0xFFFFFFFFFFFFFFFF_u64`). Binary `&`, `|`, `^`, `<<`, `>>` work natively on all integer widths.
 5. **Array Block Semantics:** `arr.map { |x| ... }` preserves `elem_ty` (same output element type as input). `arr[i] = v` mutates in place; `Array[T].with_capacity(n)` pre-allocates; `FixedArray[T, N]` fields in a struct are automatically zero-initialized by `Struct.new(...)` even if omitted.
-6. **Lean 4 Verifier (`demantoid-verify`) Exact Rules:**
-   - Only **top-level `verified total def`** (not `impl` methods) are emitted to Lean 4.
-   - Supported types in Lean 4: `Int`/`Int64`/`Int32`/`Int16`/`Int8`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`Size`/`USize` (mapped to Lean `Int`), `Bool`, `Unit`, refined `type Alias = Int64/UInt64 where ...`, and non-generic scalar-only `struct`s.
+6. **Native Formal Verifier (`demantoid-verify`) Exact Rules:**
+   - Only **top-level `verified total def`** (not `impl` methods) are verified by the native pure-Rust contract prover.
+   - Supported types: `Int`/`Int64`/`Int32`/`Int16`/`Int8`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`Size`/`USize`, `Bool`, `Unit`, refined `type Alias = Int64/UInt64 where ...`, inline `where` refinements, and non-generic scalar-only `struct`s.
    - Machine bounds are auto-emitted for `Int`/`Int64` and `UInt`/`UInt64`/`Size`/`USize`. Narrower types (`UInt8`, `UInt16`, `UInt32`) need explicit `requires` bounds if arithmetic depends on them.
-   - Supported body constructs: pure expressions, `let`, local/field assignments (`=`, `+=`, `-=`, `*=`, `/=`) including MVS `mut` struct transforms with `old(...)`, `return` (unguarded), arithmetic (`+`, `-`, `*`, `/`, `%`), comparisons, boolean ops (`&&`, `||`, `!`, `==>`), and **`if ... else ... end`**.
-   - **FORBIDDEN inside `verified total def`:** bitwise operators (`&`, `|`, `^`, `<<`, `>>`), `while` loops, `Float64`, `Str`/`String`/`Array`. (`if ... elsif ... else ... end` is supported!)
-   - Every `/` or `%` automatically generates a `_div_safe` theorem proved by `omega` (`rhs != 0 && !(lhs == I64_MIN && rhs == -1)`).
-   - Every `ensures` theorem is discharged by `first | trivial | omega | (repeat split) <;> omega | decide | grind`.
-   - Calling another `verified total def` inside a `verified total def` requires the callee to have at least one `ensures` clause (so `<callee>_vir` is emitted).
+   - Supported body constructs: pure expressions, `let`, local/field assignments (`=`, `+=`, `-=`, `*=`, `/=`) including MVS `mut` struct transforms with `old(...)`, guarded & unguarded `return`, arithmetic (`+`, `-`, `*`, `/`, `%`), **bitwise ops (`&`, `|`, `^`, `<<`, `>>`)**, comparisons, chained comparisons, boolean ops (`&&`, `||`, `!`, `==>`), ternary, `in`/`not in`, `cfg with { ... }`, `{ a, b } = pair`, `if ... elsif ... else ... end`, and `match`/`case` (including Or & Range patterns).
+   - **Outside `verified total def`:** `while`/`for` loops, `Float64`, `Str`/`String`/`Array`.
+   - Every `/` or `%` automatically generates a division-safety obligation (`rhs != 0 && !(lhs == I64_MIN && rhs == -1)`).
+   - Every `ensures` and call-site `requires` obligation is discharged natively in pure Rust (exact LIA + GMI + bitwise reasoning) with concrete counterexamples on failure.
 
 ---
 
@@ -33,16 +32,16 @@ Every Phase 2 author MUST follow these exact facts verified directly against the
 
 | Domain | Concrete Developer Pain Points | Demantoid Stdlib Solution | Memory / Safety Profile |
 | :--- | :--- | :--- | :--- |
-| **Low-Level / Embedded / OS / Binary Protocols** | No bit manipulation (`popcount`, `clz`/`ctz`, rotations, power-of-2, bitsets); no endianness pack/unpack or zero-copy binary cursors; no CRC/checksums; `RingBuf` copy-pasted in user code; no `Bytes` search/hexdump; no alignment/saturating math; `pool.dm`/`region.dm` are minimal stubs. | `std/bits.dm`, `std/endian.dm`, `std/checksum.dm`, `std/ringbuf.dm`, `std/bytes.dm`, upgraded `std/prelude.dm`, `std/region.dm`, `std/pool.dm`. | **`no_alloc` first**, stack `FixedArray`, 2nd-class `view struct ByteReader` (0 heap, 0 `<'a>`), Lean 4 verified bounds/alignment/pack/ring-index math. |
-| **Mid-Level / Backend / CLI / Security / DevOps** | Manual `'/'` path string slicing; no CLI flag/arg/env parsing; no leveled structured logger; no Hex/Base64 encoding (hex duplicated inside `url.dm`); no FNV-1a/SHA-256/HMAC-SHA256/constant-time compare; no seedable PRNG or UUID v4; no wall/monotonic clock, `Duration`, `Stopwatch`, or UTC ISO-8601 date math; no `SemVer` or ReDoS-free `glob`; missing `File.append`/`remove`/`size`; config parser bugs (`.env export`, TOML escaping, YAML/CONF `.downcase` allocs). | `std/path.dm`, `std/encoding.dm`, `std/crypto.dm`, `std/rand.dm`, `std/time.dm`, `std/cli.dm`, `std/log.dm`, `std/semver.dm`, `std/glob.dm`, upgraded `std/io.dm`, `std/conf.dm`, `std/toml.dm`, `std/yaml.dm`. | Zero-copy `Str` path/config views, constant-time `ct_eq?`, iterative ReDoS-free `glob_match?`, O(1) Howard Hinnant civil calendar, Lean 4 verified duration/hex/base64/semver math. |
-| **High-Level / Web / Desktop / Ruby-Core** | **#1 Ruby gap:** no `HashMap` or `Set`; missing Ruby `String` staples (`split`, `lines`, `words`, `replace`, `ljust`/`rjust`/`center`, `chomp`, `truncate`, `snake_case`/`camel_case`, `rindex_of`, `casecmp?`); no `Range` type; no HTTP status/headers/cookies/MIME; no XSS-safe HTML escaping/builder; no ANSI terminal colors/tables/progress bars; `json_valid?` accepts garbage; `md.dm` XSS bugs; `url_host` `#` bug. | `std/map.dm`, `std/set.dm`, `std/range.dm`, `std/http.dm`, `std/html.dm`, `std/ansi.dm`, upgraded `std/string.dm`, `std/json.dm`, `std/md.dm`, `std/url.dm`. | Pure-Demantoid open-addressing `StrMap`/`IntMap`/`StrSet`/`IntSet`, zero-copy `view struct UrlParts` & `HttpReqLine`, XSS-safe `HtmlBuilder`/`md_to_html`, Lean 4 verified HTTP/Range/ASCII/Progress math. |
-| **Data Science / Numeric / ML / Algorithms** | Zero `Float64` math (`sqrt`, `sin`/`cos`, `exp`/`ln`, `pow`, `floor`/`ceil`/`round`, `str.to_f64`); `sum_range` is O(N) loop; no sorting or binary search; no descriptive/streaming stats (Welford variance/stddev, quantiles, correlation, linear regression, moving averages, histograms); no `Vec`/`Matrix` linear algebra (dot, norms, cosine similarity, softmax/sigmoid/relu, matmul, transpose, det); `csv_cell`/`csv_get_by_header` allocate every row of the entire file and break on quoted newlines. | `std/algo.dm`, `std/stats.dm`, `std/linalg.dm`, upgraded `std/math.dm`, `std/array.dm`, `std/csv.dm`. | Single-pass Welford stats, flat contiguous row-major `Matrix` (`Array[Float64]`), zero-copy CSV row scanning + typed column extraction, Lean 4 verified indexing/midpoint/bucket bounds. |
+| **Low-Level / Embedded / OS / Binary Protocols** | No bit manipulation (`popcount`, `clz`/`ctz`, rotations, power-of-2, bitsets); no endianness pack/unpack or zero-copy binary cursors; no CRC/checksums; `RingBuf` copy-pasted in user code; no `Bytes` search/hexdump; no alignment/saturating math; `pool.dm`/`region.dm` are minimal stubs. | `std/bits.dm`, `std/endian.dm`, `std/checksum.dm`, `std/ringbuf.dm`, `std/bytes.dm`, upgraded `std/prelude.dm`, `std/region.dm`, `std/pool.dm`. | **`no_alloc` first**, stack `FixedArray`, 2nd-class `view struct ByteReader` (0 heap, 0 `<'a>`), formally verified bounds/alignment/pack/ring-index math. |
+| **Mid-Level / Backend / CLI / Security / DevOps** | Manual `'/'` path string slicing; no CLI flag/arg/env parsing; no leveled structured logger; no Hex/Base64 encoding (hex duplicated inside `url.dm`); no FNV-1a/SHA-256/HMAC-SHA256/constant-time compare; no seedable PRNG or UUID v4; no wall/monotonic clock, `Duration`, `Stopwatch`, or UTC ISO-8601 date math; no `SemVer` or ReDoS-free `glob`; missing `File.append`/`remove`/`size`; config parser bugs (`.env export`, TOML escaping, YAML/CONF `.downcase` allocs). | `std/path.dm`, `std/encoding.dm`, `std/crypto.dm`, `std/rand.dm`, `std/time.dm`, `std/cli.dm`, `std/log.dm`, `std/semver.dm`, `std/glob.dm`, upgraded `std/io.dm`, `std/conf.dm`, `std/toml.dm`, `std/yaml.dm`. | Zero-copy `Str` path/config views, constant-time `ct_eq?`, iterative ReDoS-free `glob_match?`, O(1) Howard Hinnant civil calendar, formally verified duration/hex/base64/semver math. |
+| **High-Level / Web / Desktop / Ruby-Core** | **#1 Ruby gap:** no `HashMap` or `Set`; missing Ruby `String` staples (`split`, `lines`, `words`, `replace`, `ljust`/`rjust`/`center`, `chomp`, `truncate`, `snake_case`/`camel_case`, `rindex_of`, `casecmp?`); no `Range` type; no HTTP status/headers/cookies/MIME; no XSS-safe HTML escaping/builder; no ANSI terminal colors/tables/progress bars; `json_valid?` accepts garbage; `md.dm` XSS bugs; `url_host` `#` bug. | `std/map.dm`, `std/set.dm`, `std/range.dm`, `std/http.dm`, `std/html.dm`, `std/ansi.dm`, upgraded `std/string.dm`, `std/json.dm`, `std/md.dm`, `std/url.dm`. | Pure-Demantoid open-addressing `StrMap`/`IntMap`/`StrSet`/`IntSet`, zero-copy `view struct UrlParts` & `HttpReqLine`, XSS-safe `HtmlBuilder`/`md_to_html`, formally verified HTTP/Range/ASCII/Progress math. |
+| **Data Science / Numeric / ML / Algorithms** | Zero `Float64` math (`sqrt`, `sin`/`cos`, `exp`/`ln`, `pow`, `floor`/`ceil`/`round`, `str.to_f64`); `sum_range` is O(N) loop; no sorting or binary search; no descriptive/streaming stats (Welford variance/stddev, quantiles, correlation, linear regression, moving averages, histograms); no `Vec`/`Matrix` linear algebra (dot, norms, cosine similarity, softmax/sigmoid/relu, matmul, transpose, det); `csv_cell`/`csv_get_by_header` allocate every row of the entire file and break on quoted newlines. | `std/algo.dm`, `std/stats.dm`, `std/linalg.dm`, upgraded `std/math.dm`, `std/array.dm`, `std/csv.dm`. | Single-pass Welford stats, flat contiguous row-major `Matrix` (`Array[Float64]`), zero-copy CSV row scanning + typed column extraction, formally verified indexing/midpoint/bucket bounds. |
 
 ### 1.2 Audit & Remediation Plan for Existing 14 `std/*.dm` Modules
 
 | Module | Owner | Critical Bugs / Perf Flaws Fixed | Key Ergonomic Upgrades |
 | :--- | :--- | :--- | :--- |
-| `std/prelude.dm` | `std-lowlevel` | Predicates lack `ensures` theorems for Lean 4. | Add `Comparable`, `Hashable`, `Default` traits; verified `in_range?`, `nonzero?`, `divisible_by?` + `ensures` on existing predicates. |
+| `std/prelude.dm` | `std-lowlevel` | Predicates lack `ensures` theorems for formal verification. | Add `Comparable`, `Hashable`, `Default` traits; verified `in_range?`, `nonzero?`, `divisible_by?` + `ensures` on existing predicates. |
 | `std/region.dm` | `std-lowlevel` | 1-function stub. | Verified `region_align_up`, `region_align_down`, `region_pad_bytes`, `kb_bytes`, `mb_bytes`, `region_format_bytes`. |
 | `std/pool.dm` | `std-lowlevel` | Minimal stub (`GraphNode` only). | Keep `GraphNode` intact; add verified `pool_slot_valid?`, `pool_next_gen`, `pool_next_cap`, `PoolStats`. |
 | `std/io.dm` | `std-systems` | `print_divider(width <= 0)` underflows `size_t` and heap-allocates; missing basic FS ops. | Guard `width <= 0` & print fixed 64-byte static dash chunks (0 heap allocs); add `append_text`, `remove_file`, `file_size`, `read_lines`, `write_lines`, `warn_msg`, `error_msg`. |
@@ -232,7 +231,7 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
 8. **`std/url.dm`** *(upgrade)*
    - Preserve all existing `url_*` and `query_*` APIs (rename private `hex_digit`/`from_hex` to `url_hex_digit`/`url_from_hex` to avoid collision with `std/encoding.dm`).
    - Fix `url_host` `#` bug; add single-pass zero-copy `view struct UrlParts { scheme: Str, host: Str, path: Str, query: Str, fragment: Str }` + `url_parse(u: Str) -> UrlParts`, `url_hostname(u: Str) -> Str`, `url_port(u: Str) -> Int64`, `query_get_decoded(qs: Str, key: Str) -> String`, `url_join(base: Str, rel: Str) -> String`, `struct QueryBuilder` (`.new`, `.add!`, `.add_i64!`, `.build!`).
-   - Verify `url_is_unreserved?(b: UInt8) -> Bool` in Lean 4!
+   - Verify `url_is_unreserved?(b: UInt8) -> Bool` via the native verifier!
 9. **`std/http.dm`** *(new)*
    - Verified status classifiers: `http_status_class(code: Int64) -> Int64`, `http_status_info?`, `http_status_ok?`, `http_status_redirect?`, `http_status_client_error?`, `http_status_server_error?`.
    - Status & MIME tables: `http_status_text(code: Int64) -> Str`, `mime_from_ext(ext: Str) -> Str`.
@@ -280,10 +279,10 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
 
 ---
 
-## Section 4: Rattle / Lean 4 Formal Verification Plan (`dm verify`)
+## Section 4: Native Formal Verification Plan (`dm verify`)
 
-Every function below **MUST** carry `pub verified total def` + `requires`/`ensures` and pass `dm verify std/<file>.dm` in Lean 4.37.1 with **0 `sorry`** and **`lean_kernel=PASS`**.  
-*(Reminder: NO bitwise ops, NO `while`, NO `Float64`/`Str` inside `verified total def` bodies!)*
+Every function below **MUST** carry `pub verified total def` + `requires`/`ensures` and pass `dm verify std/<file>.dm` with **`verifier=PASS`**.  
+*(Reminder: keep `while` loops, `Float64`, and `Str`/`String`/`Array` outside `verified total def` bodies; bitwise ops, `match`, `elsif`, guarded returns, `in`, `with`, and destructuring are supported natively!)*
 
 ### 4.1 `std-lowlevel` Verified Functions (~26 functions, ~40+ theorems)
 
@@ -386,7 +385,7 @@ Every function below **MUST** carry `pub verified total def` + `requires`/`ensur
 | `std/linalg.dm` | `mat_total_elems(rows, cols)` | `requires rows >= 0 && cols >= 0`; `ensures res >= 0 && res == rows * cols` |
 | `std/linalg.dm` | `mat_can_mul?(a_cols, b_rows)` | `ensures res == (a_cols == b_rows && a_cols > 0)` |
 
-**Target Total:** **~80+ `verified total def` functions** and **~130+ Lean 4 proved theorems** across the entire Demantoid Standard Library (`0 sorry`)!
+**Target Total:** **~80+ `verified total def` functions** and **~130+ natively proved theorems** across the entire Demantoid Standard Library!
 
 ---
 

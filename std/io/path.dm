@@ -1,5 +1,5 @@
 # Demantoid Standard Library — Path Manipulation & `FilePath`
-# Zero-copy `Str` views (`dirname`, `basename`, `extname`, `stem`), Lean 4 verified traversal guards,
+# Zero-copy `Str` views (`dirname`, `basename`, `extname`, `stem`), formally verified traversal guards,
 # and ergonomic owned `FilePath` struct implementing `Printable`, `Equatable`, `Hashable`.
 
 module StdIoPath
@@ -7,7 +7,7 @@ module StdIoPath
 import std.prelude
 
 # ============================================================
-# 1. Lean-4 Verified Path-Traversal & Depth Kernels
+# 1. Formally Verified Path-Traversal & Depth Kernels
 # ============================================================
 
 # Tracks directory depth during relative traversal:

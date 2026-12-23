@@ -500,7 +500,7 @@ pub def in_range?(x: Int64, lo: Int64, hi: Int64) -> Bool
   x >= lo && x < hi
 end
 
-# Verified safe divisibility check (proves division-by-zero & INT64_MIN/-1 safety in Lean 4)
+# Verified safe divisibility check (proves division-by-zero & INT64_MIN/-1 safety by native verifier)
 pub verified total def divisible_by?(n: Int64, d: Int64) -> res: Bool
   requires d != 0
   requires !(n == Int64::MIN && d == -1)

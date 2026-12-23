@@ -237,7 +237,7 @@ impl BitSet256
 end
 
 # ============================================================
-# Verified Arithmetic & Alignment Kernels (Lean 4)
+# Verified Arithmetic & Alignment Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def align_down(addr: UInt64, align: UInt64) -> res: UInt64

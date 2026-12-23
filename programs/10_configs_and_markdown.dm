@@ -118,7 +118,7 @@ def main -> Int64
   arena.object_set!(root, "version", arena.add_int!(1))
   arr_id = arena.add_array!
   arena.array_push!(arr_id, arena.add_str!("llvm"))
-  arena.array_push!(arr_id, arena.add_str!("lean4"))
+  arena.array_push!(arr_id, arena.add_str!("verifier"))
   arena.object_set!(root, "stack", arr_id)
 
   built_json = json.stringify(arena)

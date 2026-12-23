@@ -9,7 +9,7 @@ import std.error
 import std.os
 
 # ============================================================
-# 1. Verified CLI Suggestion Kernels (Lean 4)
+# 1. Verified CLI Suggestion Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def min3(a: Int64, b: Int64, c: Int64) -> res: Int64

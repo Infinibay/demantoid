@@ -19,7 +19,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================================
-# Lean 4 Verified Cryptographic Padding & Framing Kernels
+# Formally Verified Cryptographic Padding & Framing Kernels
 # ============================================================================
 
 pub verified total def sha256_padded_len(msg_len: UInt64) -> res: UInt64

@@ -4,7 +4,7 @@
 #   - `Ipv4Addr`, `Ipv6Addr` (full + `::` compression, RFC 5952 formatting), `IpAddr`, `SocketAddr`
 #   - `TcpStream` and `UnixStream` implement `Reader`, `Writer` (`std.io`), and RAII `Drop`
 #   - `TcpListener`, `UdpSocket`, and `UnixListener` implement deterministic RAII `Drop`
-#   - Lean 4 verified non-trivial CIDR prefix mask kernels
+#   - formally verified non-trivial CIDR prefix mask kernels
 
 module StdNet
 
@@ -36,7 +36,7 @@ extern_spec("dm_rt")
 end
 
 # ============================================================
-# 2. Verified CIDR Prefix Mask Kernels (Lean 4)
+# 2. Verified CIDR Prefix Mask Kernels (Formally Verified)
 # ============================================================
 
 pub def valid_port?(port: Int64) -> Bool

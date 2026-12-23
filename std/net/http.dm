@@ -5,7 +5,7 @@
 #   - Case-insensitive O(1) indexed `HttpHeaders` (`std.col.map.Map`) with multi-value support & CRLF guard
 #   - RFC 9112 §6.3 smuggling guard, `Transfer-Encoding: chunked` codec, automatic `gzip`/`deflate` decompression
 #   - Redirect handling (stripping `Authorization` cross-host), `HttpRouter` (`:param`, `*wild`), `HttpServer`
-#   - Non-trivial Lean 4 verified status class & redirect clamping kernels
+#   - Non-trivial formally verified status class & redirect clamping kernels
 
 module StdNetHttp
 
@@ -20,7 +20,7 @@ import std.net.tls
 import std.net.url
 
 # ============================================================
-# 1. Verified HTTP Status Class & Redirect Clamping Kernels (Lean 4)
+# 1. Verified HTTP Status Class & Redirect Clamping Kernels (Formally Verified)
 # ============================================================
 
 pub verified total def status_class(code: Int64) -> res: Int64

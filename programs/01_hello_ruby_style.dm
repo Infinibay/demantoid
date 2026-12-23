@@ -14,7 +14,7 @@ def main -> Int64
     puts "[defer] Limpieza determinista ejecutada al salir de main (0 GC)"
   }
 
-  puts "=== DEMANTOID — RUBY MEETS RUST + LEAN 4 ==="
+  puts "=== DEMANTOID — RUBY MEETS RUST + NATIVE FORMAL VERIFIER ==="
 
   # Literales `.rodata` + SSO 23B con terminador '\0' gratis
   user = "  Andres Dev  "
