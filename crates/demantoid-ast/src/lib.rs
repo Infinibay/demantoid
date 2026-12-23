@@ -377,6 +377,11 @@ pub enum StmtKind {
         contracts: Vec<ContractClause>,
         body: Vec<Stmt>,
     },
+    For {
+        pattern: Pattern,
+        iter: Expr,
+        body: Vec<Stmt>,
+    },
     Defer(Vec<Stmt>),
     Proof(Vec<Stmt>),
 }
@@ -385,6 +390,7 @@ pub enum StmtKind {
 pub enum AssignTarget {
     Expr(Expr),
     Tuple(Vec<String>),
+    Multi(Vec<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +400,7 @@ pub enum AssignOp {
     SubAssign,
     MulAssign,
     DivAssign,
+    CoalesceAssign,
 }
 
 #[derive(Debug, Clone)]
@@ -482,6 +489,12 @@ pub enum ExprKind {
         domain: Box<Expr>,
         body: Box<Expr>,
     },
+    StructUpdate {
+        base: Box<Expr>,
+        updates: Vec<(String, Expr)>,
+    },
+    MapLit(Vec<(Expr, Expr)>),
+    Yield(Vec<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -527,6 +540,12 @@ pub enum Pattern {
         args: Vec<Pattern>,
     },
     Literal(Expr),
+    Or(Vec<Pattern>),
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -535,6 +554,7 @@ pub enum OrFallback {
     Next,
     Break,
     Expr(Box<Expr>),
+    Block(Vec<Stmt>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,6 +578,7 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    In,
     BitOr,
     BitXor,
     BitAnd,

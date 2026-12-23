@@ -1167,6 +1167,12 @@ impl Checker {
                             }
                         }
                     }
+                    AssignTarget::Multi(targets) => {
+                        // TODO(swarm-sugar): full typechecking for multi-assign / parallel swap
+                        for t in targets {
+                            self.check_expr(t, env, ctx);
+                        }
+                    }
                 }
             }
             StmtKind::Return { value, guard } => {
@@ -1194,6 +1200,19 @@ impl Checker {
             StmtKind::While { cond, body, .. } => {
                 self.check_expr(cond, env, ctx);
                 let mut inner = env.clone();
+                for s in body {
+                    self.check_stmt(s, &mut inner, ctx, false);
+                }
+            }
+            StmtKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                // TODO(swarm-sugar): full element-type inference for `for pat in iter`
+                self.check_expr(iter, env, ctx);
+                let mut inner = env.clone();
+                self.bind_pattern(pattern, &Ty::Unknown, Origin::LocalOwned, &mut inner);
                 for s in body {
                     self.check_stmt(s, &mut inner, ctx, false);
                 }
@@ -1988,6 +2007,13 @@ impl Checker {
                     OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
                         self.check_expr(e, env, ctx);
                     }
+                    OrFallback::Block(stmts) => {
+                        // TODO(swarm-sugar): check `or do ... end` fallback block result type
+                        let mut inner = env.clone();
+                        for s in stmts {
+                            self.check_stmt(s, &mut inner, ctx, false);
+                        }
+                    }
                     OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
                 }
                 let unwrapped = match ty {
@@ -2042,6 +2068,29 @@ impl Checker {
                 self.check_expr(body, &mut inner, ctx);
                 (Ty::Bool, Origin::StaticLit)
             }
+            ExprKind::StructUpdate { base, updates } => {
+                // TODO(swarm-sugar): full field-type validation for `cfg with { ... }`
+                let (bty, borig) = self.check_expr(base, env, ctx);
+                for (_, v) in updates {
+                    self.check_expr(v, env, ctx);
+                }
+                (bty, borig)
+            }
+            ExprKind::MapLit(entries) => {
+                // TODO(swarm-sugar): infer `Map[K, V]` type for map literals
+                for (k, v) in entries {
+                    self.check_expr(k, env, ctx);
+                    self.check_expr(v, env, ctx);
+                }
+                (Ty::Unknown, Origin::LocalOwned)
+            }
+            ExprKind::Yield(args) => {
+                // TODO(swarm-sugar): full block-yield signature checking
+                for a in args {
+                    self.check_expr(a, env, ctx);
+                }
+                (Ty::Unknown, Origin::LocalOwned)
+            }
         }
     }
 
@@ -2053,7 +2102,13 @@ impl Checker {
         env: &mut HashMap<String, VarInfo>,
     ) {
         match pattern {
-            Pattern::Wildcard | Pattern::Literal(_) => {}
+            Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
+            Pattern::Or(pats) => {
+                // TODO(swarm-sugar): validate consistent bindings across `Pattern::Or`
+                for p in pats {
+                    self.bind_pattern(p, ty, origin, env);
+                }
+            }
             Pattern::Ident(name) => {
                 let inner = match ty {
                     Ty::Option(v) => v.as_ref().clone(),

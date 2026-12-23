@@ -1204,6 +1204,13 @@ impl<'a> FnWalker<'a> {
                                 self.local_types.entry(n.clone()).or_insert(Ty::Unknown);
                             }
                         }
+                        AssignTarget::Multi(targets) => {
+                            // TODO(swarm-sugar): precise mutation/purity tracking for multi-assign
+                            self.purity = Purity::Impure;
+                            for t in targets {
+                                self.walk_expr(t);
+                            }
+                        }
                     }
                 }
                 StmtKind::Return { value, guard } => {
@@ -1237,6 +1244,17 @@ impl<'a> FnWalker<'a> {
                     self.has_defer = true;
                     self.purity = Purity::Impure;
                     self.walk_stmts(body, false);
+                }
+                StmtKind::For { iter, body, .. } => {
+                    // TODO(swarm-sugar): full loop analysis for `for pat in iter`
+                    self.has_loops = true;
+                    if self.loop_depth > 0 {
+                        self.has_nested_loops = true;
+                    }
+                    self.walk_expr(iter);
+                    self.loop_depth += 1;
+                    self.walk_stmts(body, false);
+                    self.loop_depth -= 1;
                 }
                 StmtKind::Proof(_) => {}
             }
@@ -1472,6 +1490,10 @@ impl<'a> FnWalker<'a> {
                 self.walk_expr(expr);
                 match fallback {
                     OrFallback::Return(Some(e)) | OrFallback::Expr(e) => self.walk_expr(e),
+                    OrFallback::Block(stmts) => {
+                        // TODO(swarm-sugar): analyze `or do ... end` fallback block
+                        self.walk_stmts(stmts, false);
+                    }
                     OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
                 }
             }
@@ -1486,6 +1508,28 @@ impl<'a> FnWalker<'a> {
             ExprKind::Forall { domain, body, .. } => {
                 self.walk_expr(domain);
                 self.walk_expr(body);
+            }
+            ExprKind::StructUpdate { base, updates } => {
+                // TODO(swarm-sugar): analyze struct update expressions
+                self.walk_expr(base);
+                for (_, v) in updates {
+                    self.walk_expr(v);
+                }
+            }
+            ExprKind::MapLit(entries) => {
+                // TODO(swarm-sugar): analyze map literals
+                self.purity = Purity::Impure;
+                for (k, v) in entries {
+                    self.walk_expr(k);
+                    self.walk_expr(v);
+                }
+            }
+            ExprKind::Yield(args) => {
+                // TODO(swarm-sugar): analyze yield expressions
+                self.purity = Purity::Impure;
+                for a in args {
+                    self.walk_expr(a);
+                }
             }
         }
     }
@@ -1805,6 +1849,10 @@ impl<'a> FnWalker<'a> {
                         }
                     }
                 }
+                StmtKind::For { .. } => {
+                    // TODO(swarm-sugar): vectorizability analysis for `for` loops
+                    return false;
+                }
             }
         }
         true
@@ -1923,7 +1971,11 @@ impl<'a> FnWalker<'a> {
             | ExprKind::Lambda { .. }
             | ExprKind::Range { .. }
             | ExprKind::Path { .. }
-            | ExprKind::Forall { .. } => false,
+            | ExprKind::Forall { .. }
+            // TODO(swarm-sugar): loop-purity analysis for new syntax expressions
+            | ExprKind::StructUpdate { .. }
+            | ExprKind::MapLit(_)
+            | ExprKind::Yield(_) => false,
         }
     }
 
@@ -2233,6 +2285,11 @@ fn count_self_calls_stmts(
             StmtKind::Defer(body) => {
                 count_self_calls_stmts(body, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
+            StmtKind::For { iter, body, .. } => {
+                // TODO(swarm-sugar): tail-call accounting for `for` loops
+                count_self_calls_expr(iter, fn_name, is_method, false, tail_calls, non_tail_calls);
+                count_self_calls_stmts(body, fn_name, is_method, false, tail_calls, non_tail_calls);
+            }
             StmtKind::Proof(_) => {}
         }
     }
@@ -2358,6 +2415,26 @@ fn count_self_calls_expr(
         | ExprKind::Symbol(_)
         | ExprKind::Ident(_)
         | ExprKind::FieldRef(_) => {}
+        ExprKind::StructUpdate { base, updates } => {
+            // TODO(swarm-sugar): self-call counting for `StructUpdate`
+            count_self_calls_expr(base, fn_name, is_method, false, tail_calls, non_tail_calls);
+            for (_, v) in updates {
+                count_self_calls_expr(v, fn_name, is_method, false, tail_calls, non_tail_calls);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            // TODO(swarm-sugar): self-call counting for `MapLit`
+            for (k, v) in entries {
+                count_self_calls_expr(k, fn_name, is_method, false, tail_calls, non_tail_calls);
+                count_self_calls_expr(v, fn_name, is_method, false, tail_calls, non_tail_calls);
+            }
+        }
+        ExprKind::Yield(args) => {
+            // TODO(swarm-sugar): self-call counting for `Yield`
+            for a in args {
+                count_self_calls_expr(a, fn_name, is_method, false, tail_calls, non_tail_calls);
+            }
+        }
     }
 }
 
@@ -2480,6 +2557,10 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
         StmtKind::While { cond, body, .. } => {
             expr_mentions_ident(cond, name) || body.iter().any(|s| stmt_mentions_ident(s, name))
         }
+        StmtKind::For { iter, body, .. } => {
+            // TODO(swarm-sugar): check pattern shadowing in `stmt_mentions_ident`
+            expr_mentions_ident(iter, name) || body.iter().any(|s| stmt_mentions_ident(s, name))
+        }
         StmtKind::Defer(body) | StmtKind::Proof(body) => {
             body.iter().any(|s| stmt_mentions_ident(s, name))
         }
@@ -2540,6 +2621,14 @@ fn collect_modified_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
                 AssignTarget::Tuple(names) => {
                     for n in names {
                         out.insert(n.clone());
+                    }
+                }
+                AssignTarget::Multi(targets) => {
+                    // TODO(swarm-sugar): collect modified vars for multi-assign
+                    for t in targets {
+                        if let Some(root) = expr_root_ident(t) {
+                            out.insert(root.to_string());
+                        }
                     }
                 }
             },

@@ -3234,6 +3234,10 @@ declare void @llvm.assume(i1)"#
                                             AssignOp::SubAssign => BinOp::Sub,
                                             AssignOp::MulAssign => BinOp::Mul,
                                             AssignOp::DivAssign => BinOp::Div,
+                                            AssignOp::CoalesceAssign => {
+                                                // TODO(swarm-sugar): implement `??=` codegen
+                                                BinOp::Coalesce
+                                            }
                                             AssignOp::Assign => unreachable!(),
                                         };
                                         self.emit_binop(bin, cur, rhs)
@@ -3243,6 +3247,9 @@ declare void @llvm.assume(i1)"#
                                 }
                             }
                         }
+                    }
+                    AssignTarget::Multi(_targets) => {
+                        // TODO(swarm-sugar): implement parallel multi-assign / swap codegen
                     }
                 }
             }
@@ -3312,6 +3319,9 @@ declare void @llvm.assume(i1)"#
             }
             StmtKind::Defer(body) => {
                 fctx.defers.push(body.clone());
+            }
+            StmtKind::For { .. } => {
+                // TODO(swarm-sugar): implement `for pat in iter ... end` codegen
             }
             StmtKind::Proof(_) => {
                 // Ghost proof code: erased completely at runtime (0 overhead!)
@@ -8491,6 +8501,15 @@ declare void @llvm.assume(i1)"#
                     writeln!(self.body_ir, "  br label %{ok_lbl}").unwrap();
                 }
             }
+            OrFallback::Block(stmts) => {
+                // TODO(swarm-sugar): implement `or do ... end` fallback block codegen
+                for s in stmts {
+                    self.emit_stmt(s, fctx);
+                }
+                if !fctx.terminated {
+                    writeln!(self.body_ir, "  br label %{ok_lbl}").unwrap();
+                }
+            }
         }
 
         writeln!(self.body_ir, "{ok_lbl}:").unwrap();
@@ -8528,6 +8547,9 @@ declare void @llvm.assume(i1)"#
                 }
             }
             Pattern::Variant { .. } => {}
+            Pattern::Or(_) | Pattern::Range { .. } => {
+                // TODO(swarm-sugar): implement `Pattern::Or` and `Pattern::Range` bindings
+            }
         }
     }
 
@@ -9018,6 +9040,13 @@ declare void @llvm.assume(i1)"#
                     Self::collect_stmt_idents(s, out);
                 }
             }
+            StmtKind::For { iter, body, .. } => {
+                // TODO(swarm-sugar): collect captured idents inside `for` loops
+                Self::collect_expr_idents(iter, out);
+                for s in body {
+                    Self::collect_stmt_idents(s, out);
+                }
+            }
         }
     }
 
@@ -9298,6 +9327,10 @@ declare void @llvm.assume(i1)"#
                 Pattern::Tuple(_) => {
                     arm_payload_binds.push((arm.pattern.clone(), sv.clone()));
                     writeln!(self.body_ir, "  br label %{arm_lbl}").unwrap();
+                }
+                Pattern::Or(_) | Pattern::Range { .. } => {
+                    // TODO(swarm-sugar): implement `Pattern::Or` and `Pattern::Range` match codegen
+                    writeln!(self.body_ir, "  br label %{next_lbl}").unwrap();
                 }
             }
 

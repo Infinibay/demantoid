@@ -866,6 +866,15 @@ impl AssignScan {
                                 self.disqualified.insert(n.clone());
                             }
                         }
+                        AssignTarget::Multi(targets) => {
+                            // TODO(swarm-sugar): assign-scan for multi-assign
+                            for t in targets {
+                                if let Some(root) = expr_root_name(t) {
+                                    self.disqualified.insert(root.to_string());
+                                }
+                                self.scan_expr(t);
+                            }
+                        }
                     }
                 }
                 StmtKind::Expr(e) => self.scan_expr(e),
@@ -884,6 +893,16 @@ impl AssignScan {
                 }
                 StmtKind::While { cond, body, .. } => {
                     self.scan_expr(cond);
+                    self.scan_stmts(body, true);
+                }
+                StmtKind::For {
+                    pattern,
+                    iter,
+                    body,
+                } => {
+                    // TODO(swarm-sugar): assign-scan for `for` loops
+                    self.scan_pattern(pattern);
+                    self.scan_expr(iter);
                     self.scan_stmts(body, true);
                 }
                 StmtKind::Defer(body) => self.scan_stmts(body, true),
@@ -913,7 +932,13 @@ impl AssignScan {
                     self.scan_pattern(p);
                 }
             }
-            Pattern::Wildcard | Pattern::Literal(_) => {}
+            Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
+            Pattern::Or(ps) => {
+                // TODO(swarm-sugar): scan bindings in `Pattern::Or`
+                for p in ps {
+                    self.scan_pattern(p);
+                }
+            }
         }
     }
 
@@ -1157,6 +1182,13 @@ fn subst_consts_in_stmt(stmt: &mut Stmt, env: &HashMap<String, Expr>, stats: &mu
         }
         StmtKind::While { cond, body, .. } => {
             subst_consts_in_expr(cond, env, stats);
+            for s in body {
+                subst_consts_in_stmt(s, env, stats);
+            }
+        }
+        StmtKind::For { iter, body, .. } => {
+            // TODO(swarm-sugar): const-prop inside `for` loops respecting pattern shadowing
+            subst_consts_in_expr(iter, env, stats);
             for s in body {
                 subst_consts_in_stmt(s, env, stats);
             }
@@ -1409,6 +1441,11 @@ fn optimize_stmts(
                 optimize_stmts(body, const_env, shadowed, local_types, true, stats);
             }
             StmtKind::Defer(body) => {
+                optimize_stmts(body, const_env, shadowed, local_types, true, stats);
+            }
+            StmtKind::For { iter, body, .. } => {
+                // TODO(swarm-sugar): const-fold inside `for` loops
+                fold_expr(iter, const_env, shadowed, local_types, stats);
                 optimize_stmts(body, const_env, shadowed, local_types, true, stats);
             }
         }
@@ -2233,6 +2270,16 @@ impl ReachState {
                     self.visit_stmts(body);
                 }
                 StmtKind::Defer(body) => self.visit_stmts(body),
+                StmtKind::For {
+                    pattern,
+                    iter,
+                    body,
+                } => {
+                    // TODO(swarm-sugar): DCE reachability visit for `for` loops
+                    self.visit_pattern(pattern);
+                    self.visit_expr(iter);
+                    self.visit_stmts(body);
+                }
                 StmtKind::Proof(_) => {}
             }
         }
@@ -2254,6 +2301,17 @@ impl ReachState {
                 }
             }
             Pattern::Literal(e) => self.visit_expr(e),
+            Pattern::Or(ps) => {
+                // TODO(swarm-sugar): DCE reachability visit for `Pattern::Or`
+                for p in ps {
+                    self.visit_pattern(p);
+                }
+            }
+            Pattern::Range { start, end, .. } => {
+                // TODO(swarm-sugar): DCE reachability visit for `Pattern::Range`
+                self.visit_expr(start);
+                self.visit_expr(end);
+            }
             Pattern::Wildcard | Pattern::Ident(_) => {}
         }
     }

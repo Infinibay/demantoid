@@ -1377,6 +1377,7 @@ fn collect_ast_fmt_hints(src: &str) -> AstFmtHints {
 struct ScannedLine {
     words: Vec<String>,
     has_standalone_eq: bool,
+    eq_followed_by: Option<String>,
     open_delims: usize,
     close_delims: usize,
     starts_with_close_delim: bool,
@@ -1388,6 +1389,8 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
     let mut i = 0usize;
     let mut words: Vec<String> = Vec::new();
     let mut has_standalone_eq = false;
+    let mut just_saw_standalone_eq = false;
+    let mut eq_followed_by: Option<String> = None;
     let mut open_delims = 0usize;
     let mut close_delims = 0usize;
     let mut starts_with_close_delim = false;
@@ -1414,6 +1417,7 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
         // Double-quoted string literal (with escapes and nested `#{...}` interpolation)
         if b == b'"' {
             saw_any_code = true;
+            just_saw_standalone_eq = false;
             i += 1;
             let mut interp_depth = 0usize;
             while i < bytes.len() {
@@ -1460,6 +1464,7 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
         // Char literal `'...'`
         if b == b'\'' {
             saw_any_code = true;
+            just_saw_standalone_eq = false;
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
@@ -1480,6 +1485,7 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
         // Delimiters
         if matches!(b, b'(' | b'[' | b'{') {
             saw_any_code = true;
+            just_saw_standalone_eq = false;
             open_delims += 1;
             i += 1;
             continue;
@@ -1489,6 +1495,7 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
                 starts_with_close_delim = true;
             }
             saw_any_code = true;
+            just_saw_standalone_eq = false;
             if open_delims > 0 {
                 open_delims -= 1;
             } else {
@@ -1502,10 +1509,14 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
             saw_any_code = true;
             let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
             let next = bytes.get(i + 1).copied();
-            let compound = matches!(prev, Some(b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'='))
-                || matches!(next, Some(b'=' | b'>'));
+            let compound =
+                matches!(prev, Some(b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'=' | b'?'))
+                    || matches!(next, Some(b'=' | b'>'));
             if !compound && open_delims == 0 {
                 has_standalone_eq = true;
+                just_saw_standalone_eq = true;
+            } else {
+                just_saw_standalone_eq = false;
             }
             i += 1;
             continue;
@@ -1520,16 +1531,23 @@ fn scan_code_line(trimmed: &str) -> ScannedLine {
             {
                 i += 1;
             }
-            words.push(trimmed[start..i].to_string());
+            let word = trimmed[start..i].to_string();
+            if just_saw_standalone_eq && eq_followed_by.is_none() {
+                eq_followed_by = Some(word.clone());
+            }
+            just_saw_standalone_eq = false;
+            words.push(word);
             continue;
         }
         saw_any_code = true;
+        just_saw_standalone_eq = false;
         i += 1;
     }
 
     ScannedLine {
         words,
         has_standalone_eq,
+        eq_followed_by,
         open_delims,
         close_delims,
         starts_with_close_delim,
@@ -1709,8 +1727,8 @@ fn detect_opened_block(
             }
             return Some(FmtBlock::Normal);
         }
-        "while" => return Some(FmtBlock::Normal),
-        "match" => return Some(FmtBlock::Match),
+        "while" | "for" => return Some(FmtBlock::Normal),
+        "match" | "case" => return Some(FmtBlock::Match),
         "when" => {
             // `when Some(v) then expr` is single-line; `when Err(e)` opens a multi-line arm body
             if words.iter().any(|w| w == "then") {
@@ -1722,12 +1740,12 @@ fn detect_opened_block(
         _ => {}
     }
 
-    // Check for RHS `= if ...` or `= match ...` (ignoring postfix `return 0 if ...`)
+    // Check for RHS `= if ...` or `= match ...` / `= case ...` (ignoring postfix `x = 1 if ok`)
     if scan.has_standalone_eq {
-        if words.iter().any(|w| w == "match") {
+        if matches!(scan.eq_followed_by.as_deref(), Some("match" | "case")) {
             return Some(FmtBlock::Match);
         }
-        if words.iter().any(|w| w == "if") && !words.iter().any(|w| w == "then") {
+        if scan.eq_followed_by.as_deref() == Some("if") && !words.iter().any(|w| w == "then") {
             return Some(FmtBlock::Normal);
         }
     }
