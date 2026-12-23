@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Demantoid — Tutorial Oficial y Documentación</title>
+  <meta name="description" content="Tutorial interactivo, guía de referencia y catálogo completo de la librería estándar de Demantoid: memoria segura sin GC, verificación formal nativa y LLVM 23.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2334d399'/%3E%3Cstop offset='55%25' stop-color='%2310b981'/%3E%3Cstop offset='100%25' stop-color='%23047857'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpolygon points='32,4 56,22 47,58 17,58 8,22' fill='url(%23g)' stroke='%23a7f3d0' stroke-width='2.5'/%3E%3Cpolygon points='32,4 44,24 32,58 20,24' fill='%23ffffff' fill-opacity='0.18'/%3E%3Cpolygon points='8,22 20,24 32,4' fill='%23ffffff' fill-opacity='0.26'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("demantoid_docs_theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Abrir navegación" aria-expanded="false">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="4" y1="6" x2="20" y2="6"></line>
+          <line x1="4" y1="12" x2="20" y2="12"></line>
+          <line x1="4" y1="18" x2="20" y2="18"></line>
+        </svg>
+      </button>
+
+      <a href="#home" class="brand-link" aria-label="Inicio de Demantoid">
+        <svg class="brand-logo" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <defs>
+            <linearGradient id="dmGemGrad" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#6ee7b7"/>
+              <stop offset="48%" stop-color="#10b981"/>
+              <stop offset="100%" stop-color="#047857"/>
+            </linearGradient>
+          </defs>
+          <polygon points="32,4 56,22 47,58 17,58 8,22" fill="url(#dmGemGrad)" stroke="#a7f3d0" stroke-width="2"/>
+          <polygon points="32,4 44,24 32,58 20,24" fill="#ffffff" fill-opacity="0.16"/>
+          <polygon points="8,22 20,24 32,4" fill="#ffffff" fill-opacity="0.26"/>
+          <polygon points="56,22 44,24 32,4" fill="#38bdf8" fill-opacity="0.22"/>
+          <polyline points="8,22 20,24 44,24 56,22" stroke="#d1fae5" stroke-opacity="0.65" stroke-width="1.4"/>
+        </svg>
+        <span>Demantoid</span>
+        <span class="brand-version" id="header-version">v0.2</span>
+      </a>
+
+      <nav class="top-nav" aria-label="Navegación principal">
+        <a href="#home" class="top-nav-link" data-nav="home">Inicio</a>
+        <a href="#guide" class="top-nav-link" data-nav="guide">Tutorial</a>
+        <a href="#stdlib" class="top-nav-link" data-nav="stdlib">Librería Std</a>
+        <a href="#cli" class="top-nav-link" data-nav="cli">CLI y Optimizador</a>
+      </nav>
+
+      <div class="header-spacer"></div>
+
+      <button type="button" class="search-trigger" id="search-trigger" aria-label="Buscar en la documentación">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <span class="search-trigger-label">Buscar guías, std/, CLI...</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+
+      <a href="#guide" class="progress-pill" id="header-progress-pill" title="Progreso del tutorial">
+        <span class="progress-dot"></span>
+        <span id="header-progress-text">0/0 lecciones</span>
+      </a>
+
+      <button type="button" class="icon-btn" id="theme-toggle" aria-label="Cambiar tema claro u oscuro" title="Cambiar tema">
+        <svg id="theme-icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="display:none">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+        </svg>
+        <svg id="theme-icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+
+  <main class="app-shell" id="app-shell">
+    <noscript>
+      <div class="wide-layout">
+        <h1>Demantoid — Documentación</h1>
+        <p>Esta aplicación interactiva requiere JavaScript habilitado para cargar el tutorial y el explorador de la librería estándar.</p>
+      </div>
+    </noscript>
+  </main>
+
+  <footer class="site-footer">
+    <span><strong>Demantoid</strong> · Memoria segura en 5 capas · Verificación formal nativa · Compilación LLVM 23 · Cero dependencias web</span>
+  </footer>
+
+  <!-- Instant Search Modal (Ctrl+K / Cmd+K / /) -->
+  <div class="modal-backdrop" id="search-modal" role="dialog" aria-modal="true" aria-label="Buscador instantáneo">
+    <div class="search-dialog">
+      <div class="search-input-wrap">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="color:var(--emerald-400);flex-shrink:0">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <input type="text" id="search-modal-input" class="search-modal-input" placeholder="Buscar capítulos, secciones, comandos dm o módulos std.*..." autocomplete="off" spellcheck="false">
+        <button type="button" class="btn btn-secondary btn-sm" id="search-close-btn">Esc</button>
+      </div>
+      <div class="search-results" id="search-results"></div>
+      <div class="search-footer">
+        <div class="search-hints">
+          <span><kbd>↑</kbd> <kbd>↓</kbd> navegar</span>
+          <span><kbd>Enter</kbd> abrir</span>
+          <span><kbd>Esc</kbd> cerrar</span>
+        </div>
+        <span id="search-count-label"></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <!-- Zero-build-step scripts: compatible with ./serve.sh and direct file:// -->
+  <script src="highlighter.js"></script>
+  <script src="data/guide.js" onerror="window.__DM_GUIDE_MISSING = true"></script>
+  <script src="data/stdlib.js" onerror="window.__DM_STDLIB_MISSING = true"></script>
+  <script src="app.js"></script>
+</body>
+</html>
