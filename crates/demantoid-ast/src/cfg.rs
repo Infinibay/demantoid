@@ -143,6 +143,8 @@ pub struct CfgContext {
     pub arch: String,
     pub no_alloc: bool,
     pub test: bool,
+    pub bench: bool,
+    pub bench_name: Option<String>,
 }
 
 impl Default for CfgContext {
@@ -158,6 +160,8 @@ impl CfgContext {
             arch: host_arch_str().to_string(),
             no_alloc: false,
             test: false,
+            bench: false,
+            bench_name: None,
         }
     }
 
@@ -167,6 +171,8 @@ impl CfgContext {
             arch: normalize_arch(arch),
             no_alloc,
             test: false,
+            bench: false,
+            bench_name: None,
         }
     }
 
@@ -176,6 +182,8 @@ impl CfgContext {
             arch: self.arch.clone(),
             no_alloc,
             test: self.test,
+            bench: self.bench,
+            bench_name: self.bench_name.clone(),
         }
     }
 
@@ -185,6 +193,33 @@ impl CfgContext {
             arch: self.arch.clone(),
             no_alloc: self.no_alloc,
             test,
+            bench: self.bench,
+            bench_name: self.bench_name.clone(),
+        }
+    }
+
+    pub fn with_bench(&self, bench: bool) -> Self {
+        Self {
+            os: self.os,
+            arch: self.arch.clone(),
+            no_alloc: self.no_alloc,
+            test: self.test,
+            bench,
+            bench_name: if bench { self.bench_name.clone() } else { None },
+        }
+    }
+
+    pub fn with_bench_name(&self, bench_name: Option<String>) -> Self {
+        let normalized = bench_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            os: self.os,
+            arch: self.arch.clone(),
+            no_alloc: self.no_alloc,
+            test: self.test,
+            bench: self.bench || normalized.is_some(),
+            bench_name: normalized,
         }
     }
 
@@ -222,6 +257,7 @@ impl CfgContext {
                 "wasm" => self.is_wasm(),
                 "no_alloc" => self.no_alloc,
                 "test" => self.test,
+                "bench" => self.bench,
                 _ => false,
             },
             CfgPredicate::KeyValue { key, value } => {
@@ -229,6 +265,13 @@ impl CfgContext {
                     "os" | "target_os" => TargetOs::from_str(value).is_some_and(|o| o == self.os),
                     "family" | "target_family" => value.trim().eq_ignore_ascii_case(self.family()),
                     "arch" | "target_arch" => normalize_arch(value) == normalize_arch(&self.arch),
+                    "bench" => {
+                        self.bench
+                            && self
+                                .bench_name
+                                .as_deref()
+                                .is_none_or(|sel| sel.trim().eq_ignore_ascii_case(value.trim()))
+                    }
                     _ => false,
                 }
             }
@@ -730,6 +773,33 @@ mod tests {
         let linux_test = linux_x64.with_test(true);
         assert!(linux_test.eval(&p_test));
         assert!(!linux_test.eval(&p_not_test));
+
+        let p_bench = CfgPredicate::Flag("bench".into());
+        let p_not_bench = CfgPredicate::Not(Box::new(p_bench.clone()));
+        assert!(!linux_x64.eval(&p_bench));
+        assert!(linux_x64.eval(&p_not_bench));
+        assert!(!linux_test.eval(&p_bench));
+        let linux_bench = linux_x64.with_bench(true);
+        assert!(linux_bench.eval(&p_bench));
+        assert!(!linux_bench.eval(&p_not_bench));
+        assert!(!linux_bench.eval(&p_test));
+        assert!(linux_bench.with_test(true).eval(&p_bench));
+
+        let p_bench_sort = CfgPredicate::KeyValue {
+            key: "bench".into(),
+            value: "sort".into(),
+        };
+        let p_bench_hash = CfgPredicate::KeyValue {
+            key: "bench".into(),
+            value: "hash".into(),
+        };
+        assert!(!linux_x64.eval(&p_bench_sort));
+        assert!(linux_bench.eval(&p_bench_sort));
+        assert!(linux_bench.eval(&p_bench_hash));
+        let linux_bench_sort = linux_x64.with_bench_name(Some("sort".into()));
+        assert!(linux_bench_sort.eval(&p_bench));
+        assert!(linux_bench_sort.eval(&p_bench_sort));
+        assert!(!linux_bench_sort.eval(&p_bench_hash));
 
         // nested all / any / not
         let p_complex = CfgPredicate::All(vec![

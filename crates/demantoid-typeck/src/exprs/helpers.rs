@@ -1,0 +1,505 @@
+use std::collections::{HashMap, HashSet};
+
+use demantoid_ast::*;
+
+use crate::{Checker, FnCtx, Ty, VarInfo};
+
+impl Checker {
+    pub(crate) fn resolve_constructor_type(&self, base: &Expr, field: &str) -> Option<Ty> {
+        if !matches!(field, "new" | "with_capacity" | "filled") {
+            return None;
+        }
+        let (root, type_args): (&str, &[TypeArg]) = match &base.kind {
+            ExprKind::Ident(name) => (name.as_str(), &[]),
+            ExprKind::FieldAccess { field: name, .. } => (name.as_str(), &[]),
+            ExprKind::Path { member: name, .. } => (name.as_str(), &[]),
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+                block,
+            } if !type_args.is_empty() && args.is_empty() && block.is_none() => {
+                (Self::extract_type_expr_ident(callee)?, type_args.as_slice())
+            }
+            _ => return None,
+        };
+        let first_ty = type_args
+            .first()
+            .and_then(|a| match a {
+                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                _ => None,
+            })
+            .unwrap_or(Ty::Unknown);
+        match root {
+            "String" => Some(Ty::String),
+            "Array" => Some(Ty::Array(Box::new(first_ty))),
+            "Map" => {
+                let second_ty = type_args
+                    .get(1)
+                    .and_then(|a| match a {
+                        TypeArg::Type(t) => Some(self.resolve_type(t)),
+                        _ => None,
+                    })
+                    .unwrap_or(Ty::Unknown);
+                Some(Ty::Map(Box::new(first_ty), Box::new(second_ty)))
+            }
+            "Pool" => Some(Ty::Pool(Box::new(first_ty))),
+            "FixedArray" => {
+                let len = type_args.get(1).and_then(|a| match a {
+                    TypeArg::ConstExpr(Expr {
+                        kind: ExprKind::IntLit(s),
+                        ..
+                    }) => Self::parse_usize_lit(s),
+                    _ => None,
+                });
+                Some(Ty::FixedArray(Box::new(first_ty), len))
+            }
+            "Vec" => {
+                let len = type_args
+                    .get(1)
+                    .and_then(|a| match a {
+                        TypeArg::ConstExpr(Expr {
+                            kind: ExprKind::IntLit(s),
+                            ..
+                        }) => Self::parse_usize_lit(s),
+                        _ => None,
+                    })
+                    .unwrap_or(16);
+                Some(Ty::SimdVec(Box::new(first_ty), len))
+            }
+            _ => self.structs.get(root).map(|st| Ty::Struct {
+                name: st.name.clone(),
+                is_view: st.is_view,
+            }),
+        }
+    }
+
+    pub(crate) fn contains_custom_drop(&self, ty: &Ty) -> bool {
+        let mut visiting = HashSet::new();
+        self.contains_custom_drop_inner(ty, &mut visiting)
+    }
+
+    pub(crate) fn contains_custom_drop_inner(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
+        match ty.base_ty() {
+            Ty::Struct { name, .. } => {
+                if self
+                    .trait_impls
+                    .get(name)
+                    .is_some_and(|ts| ts.contains("Drop"))
+                {
+                    return true;
+                }
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                let res = self
+                    .structs
+                    .get(name)
+                    .map(|st| {
+                        st.fields
+                            .iter()
+                            .any(|(_, ft, _)| self.contains_custom_drop_inner(ft, visiting))
+                    })
+                    .unwrap_or(false);
+                visiting.remove(name);
+                res
+            }
+            Ty::Option(inner) | Ty::Array(inner) | Ty::FixedArray(inner, _) | Ty::Pool(inner) => {
+                self.contains_custom_drop_inner(inner, visiting)
+            }
+            Ty::Result(ok, err) => {
+                self.contains_custom_drop_inner(ok, visiting)
+                    || self.contains_custom_drop_inner(err, visiting)
+            }
+            Ty::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.contains_custom_drop_inner(e, visiting)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn check_bool_cond(&mut self, ty: &Ty, span: Span, context: &str) {
+        if !matches!(ty.base_ty(), Ty::Bool) && !ty.is_unresolved() {
+            self.errors.push(Diagnostic::new(
+                format!("{context} must be `Bool`, found `{ty:?}`"),
+                span,
+            ));
+        }
+    }
+
+    pub(crate) fn tys_comparable(lt: &Ty, rt: &Ty) -> bool {
+        let lb = lt.base_ty();
+        let rb = rt.base_ty();
+        if lb.is_unresolved() || rb.is_unresolved() {
+            return true;
+        }
+        if (lb.is_int() && rb.is_float()) || (lb.is_float() && rb.is_int()) {
+            return false;
+        }
+        if let (Ty::SimdVec(e1, n1), Ty::SimdVec(e2, n2)) = (lb, rb) {
+            return n1 == n2
+                && (e1.base_ty() == e2.base_ty() || e1.is_unresolved() || e2.is_unresolved());
+        }
+        if let Ty::SimdVec(elem, _) = lb {
+            let eb = elem.base_ty();
+            return (eb.is_int() && rb.is_int()) || (eb.is_float() && rb.is_float());
+        }
+        if let Ty::SimdVec(elem, _) = rb {
+            let eb = elem.base_ty();
+            return (eb.is_int() && lb.is_int()) || (eb.is_float() && lb.is_float());
+        }
+        lb.can_coerce_to(rb) || rb.can_coerce_to(lb) || (lb.is_str_like() && rb.is_str_like())
+    }
+
+    pub(crate) fn check_arith_binop(&mut self, op: BinOp, lt: &Ty, rt: &Ty, span: Span) -> Ty {
+        let lb = lt.base_ty();
+        let rb = rt.base_ty();
+        if lb.is_unresolved() || rb.is_unresolved() {
+            return if lb.is_unresolved() {
+                rt.clone()
+            } else {
+                lt.clone()
+            };
+        }
+        if op == BinOp::Add
+            && matches!(lb, Ty::String | Ty::Str)
+            && matches!(rb, Ty::String | Ty::Str)
+        {
+            return Ty::String;
+        }
+        if lb.is_int() && rb.is_int() {
+            return lt.clone();
+        }
+        if lb.is_float() && rb.is_float() {
+            return lt.clone();
+        }
+        if let (Ty::SimdVec(e1, n1), Ty::SimdVec(e2, n2)) = (lb, rb) {
+            if n1 == n2
+                && (e1.base_ty() == e2.base_ty() || e1.is_unresolved() || e2.is_unresolved())
+            {
+                return lt.clone();
+            }
+        } else if let Ty::SimdVec(elem, _) = lb {
+            if (elem.is_int() && rb.is_int()) || (elem.is_float() && rb.is_float()) {
+                return lt.clone();
+            }
+        } else if let Ty::SimdVec(elem, _) = rb {
+            if (elem.is_int() && lb.is_int()) || (elem.is_float() && lb.is_float()) {
+                return rt.clone();
+            }
+        }
+        let op_str = match op {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            _ => "+",
+        };
+        self.errors.push(Diagnostic::new(
+            format!("cannot apply `{op_str}` to incompatible types `{lt:?}` and `{rt:?}`"),
+            span,
+        ));
+        lt.clone()
+    }
+
+    pub(crate) fn extract_mut_target_ident(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::Ident(s) => Some(s.as_str()),
+            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+                Self::extract_mut_target_ident(base)
+            }
+            ExprKind::Binary {
+                op: BinOp::Shl,
+                left,
+                ..
+            } => Self::extract_mut_target_ident(left),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn check_string_receiver_mutable(
+        &mut self,
+        receiver: &Expr,
+        op_desc: &str,
+        span: Span,
+        env: &HashMap<String, VarInfo>,
+        ctx: &FnCtx,
+    ) {
+        if let Some(root_field) = Self::extract_root_field_ref(receiver) {
+            self.check_field_access_uses(root_field, true, span, ctx);
+        }
+        if let Some(root) = Self::extract_mut_target_ident(receiver) {
+            if let Some(info) = env.get(root) {
+                if info.is_immutable_param {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "cannot mutate immutable parameter `{root}` via {op_desc} (MVS rule: declare parameter as `mut {root}: String` or `take {root}: String`)"
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn check_array_receiver_mutable(
+        &mut self,
+        receiver: &Expr,
+        op_desc: &str,
+        span: Span,
+        env: &HashMap<String, VarInfo>,
+        ctx: &FnCtx,
+    ) {
+        if let Some(root_field) = Self::extract_root_field_ref(receiver) {
+            self.check_field_access_uses(root_field, true, span, ctx);
+        }
+        if let Some(root) = Self::extract_mut_target_ident(receiver) {
+            if let Some(info) = env.get(root) {
+                if info.is_immutable_param {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "cannot mutate immutable parameter `{root}` via {op_desc} (MVS rule: declare parameter as `mut {root}: Array[...]` or `take {root}: Array[...]`)"
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_droppable_ty(&self, ty: &Ty) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_droppable_ty_inner(ty, &mut visiting)
+    }
+
+    pub(crate) fn is_droppable_ty_inner(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
+        if self.contains_custom_drop(ty) {
+            return true;
+        }
+        match ty.base_ty() {
+            Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) => true,
+            Ty::Option(inner) => self.is_droppable_ty_inner(inner, visiting),
+            Ty::Result(ok, err) => {
+                self.is_droppable_ty_inner(ok, visiting)
+                    || self.is_droppable_ty_inner(err, visiting)
+            }
+            Ty::Tuple(elems) => elems.iter().any(|e| self.is_droppable_ty_inner(e, visiting)),
+            Ty::FixedArray(inner, _) => self.is_droppable_ty_inner(inner, visiting),
+            Ty::Struct { name, .. } => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                self.structs.get(name).is_some_and(|st| {
+                    st.fields
+                        .iter()
+                        .any(|(_, ft, _)| self.is_droppable_ty_inner(ft, visiting))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn check_bitwise_binop(&mut self, op: BinOp, lt: &Ty, rt: &Ty, span: Span) -> Ty {
+        let lb = lt.base_ty();
+        let rb = rt.base_ty();
+        if op == BinOp::Shl && matches!(lb, Ty::String) {
+            return lb.clone();
+        }
+        if lb.is_unresolved() || rb.is_unresolved() {
+            return if lb.is_unresolved() {
+                rt.clone()
+            } else {
+                lt.clone()
+            };
+        }
+        if lb.is_int() && rb.is_int() {
+            return lt.clone();
+        }
+        let allow_bool_mask = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+        let vec_elem_ok = |e: &Ty| {
+            e.is_int() || e.is_unresolved() || (allow_bool_mask && matches!(e.base_ty(), Ty::Bool))
+        };
+        if let (Ty::SimdVec(e1, n1), Ty::SimdVec(e2, n2)) = (lb, rb) {
+            if n1 == n2
+                && vec_elem_ok(e1)
+                && vec_elem_ok(e2)
+                && (e1.base_ty() == e2.base_ty() || e1.is_unresolved() || e2.is_unresolved())
+            {
+                return lt.clone();
+            }
+        } else if let Ty::SimdVec(elem, _) = lb {
+            if elem.is_int() && rb.is_int() {
+                return lt.clone();
+            }
+        } else if let Ty::SimdVec(elem, _) = rb {
+            if elem.is_int() && lb.is_int() {
+                return rt.clone();
+            }
+        }
+        let op_str = match op {
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+            _ => "&",
+        };
+        self.errors.push(Diagnostic::new(
+            format!(
+                "bitwise/shift operator `{op_str}` requires integer operands, found `{lt:?}` and `{rt:?}`"
+            ),
+            span,
+        ));
+        lt.clone()
+    }
+
+    pub(crate) fn check_compound_assign_op(&mut self, op: AssignOp, lhs_ty: &Ty, val_ty: &Ty, span: Span) {
+        if lhs_ty.is_unresolved() || val_ty.is_unresolved() {
+            return;
+        }
+        let bin_op = match op {
+            AssignOp::AddAssign => BinOp::Add,
+            AssignOp::SubAssign => BinOp::Sub,
+            AssignOp::MulAssign => BinOp::Mul,
+            AssignOp::DivAssign => BinOp::Div,
+            _ => return,
+        };
+        let prev_errs = self.errors.len();
+        let _ = self.check_arith_binop(bin_op, lhs_ty, val_ty, span);
+        if self.errors.len() > prev_errs {
+            if let Some(last) = self.errors.last_mut() {
+                last.message = format!("type mismatch in compound assignment: {}", last.message);
+            }
+        } else if !val_ty.can_coerce_to(lhs_ty) {
+            self.errors.push(Diagnostic::new(
+                format!(
+                    "type mismatch in compound assignment: left side has `{lhs_ty:?}`, right side has `{val_ty:?}`"
+                ),
+                span,
+            ));
+        }
+    }
+
+    pub(crate) fn extract_type_expr_ident(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::Ident(s) => Some(s.as_str()),
+            ExprKind::FieldAccess { field, .. } => Some(field.as_str()),
+            ExprKind::Path { member, .. } => Some(member.as_str()),
+            ExprKind::Call { callee, .. } => Self::extract_type_expr_ident(callee),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn extract_root_ident(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::Ident(s) => Some(s.as_str()),
+            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+                Self::extract_root_ident(base)
+            }
+            ExprKind::Call { callee, .. } => Self::extract_root_ident(callee),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn extract_root_field_ref(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::FieldRef(f) => Some(f.as_str()),
+            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+                Self::extract_root_field_ref(base)
+            }
+            ExprKind::Call { callee, .. } => Self::extract_root_field_ref(callee),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn extract_root_key(expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Ident(s) => Some(s.clone()),
+            ExprKind::FieldRef(f) => Some(format!("@{f}")),
+            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+                Self::extract_root_key(base)
+            }
+            ExprKind::Call { callee, .. } => Self::extract_root_key(callee),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn parse_int_lit_ty(raw: &str) -> Ty {
+        if raw.ends_with("_u128") {
+            Ty::UInt128
+        } else if raw.ends_with("_i128") {
+            Ty::Int128
+        } else if raw.ends_with("_bf16") {
+            Ty::BFloat16
+        } else if raw.ends_with("_f8e5m2") {
+            Ty::Float8E5M2
+        } else if raw.ends_with("_f8e4m3") || raw.ends_with("_f8") {
+            Ty::Float8E4M3
+        } else if raw.ends_with("_f4e2m1") || raw.ends_with("_f4") {
+            Ty::Float4E2M1
+        } else if raw.ends_with("_f16") {
+            Ty::Float16
+        } else if raw.ends_with("_f32") {
+            Ty::Float32
+        } else if raw.ends_with("_f64") {
+            Ty::Float64
+        } else if raw.ends_with("_u8") {
+            Ty::UInt8
+        } else if raw.ends_with("_u16") {
+            Ty::UInt16
+        } else if raw.ends_with("_u32") {
+            Ty::UInt32
+        } else if raw.ends_with("_u64") || raw.ends_with("_usize") || raw.ends_with("_size") {
+            Ty::UInt64
+        } else if raw.ends_with("_i8") {
+            Ty::Int8
+        } else if raw.ends_with("_i16") {
+            Ty::Int16
+        } else if raw.ends_with("_i32") {
+            Ty::Int32
+        } else {
+            Ty::Int64
+        }
+    }
+
+    pub(crate) fn parse_float_lit_ty(raw: &str) -> Ty {
+        if raw.ends_with("_bf16") {
+            Ty::BFloat16
+        } else if raw.ends_with("_f8e5m2") {
+            Ty::Float8E5M2
+        } else if raw.ends_with("_f8e4m3") || raw.ends_with("_f8") {
+            Ty::Float8E4M3
+        } else if raw.ends_with("_f4e2m1") || raw.ends_with("_f4") {
+            Ty::Float4E2M1
+        } else if raw.ends_with("_f16") {
+            Ty::Float16
+        } else if raw.ends_with("_f32") {
+            Ty::Float32
+        } else {
+            Ty::Float64
+        }
+    }
+
+    pub(crate) fn parse_usize_lit(raw: &str) -> Option<usize> {
+        let mut s = raw;
+        for suf in [
+            "_u8", "_u16", "_u32", "_u64", "_i8", "_i16", "_i32", "_i64", "_usize", "_size",
+        ] {
+            if let Some(stripped) = s.strip_suffix(suf) {
+                s = stripped;
+                break;
+            }
+        }
+        let clean = s.replace('_', "");
+        if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+            usize::from_str_radix(hex, 16).ok()
+        } else if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+            usize::from_str_radix(bin, 2).ok()
+        } else if let Some(oct) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+            usize::from_str_radix(oct, 8).ok()
+        } else {
+            clean.parse::<usize>().ok()
+        }
+    }
+}

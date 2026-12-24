@@ -779,17 +779,33 @@ window.DEMANTOID_CHAPTERS_P4_ES = [
       },
       {
         id: "benchmarks-y-perfilado",
-        title: "Benchmarks Multi-Nivel con `dm bench` y `--opt-report`",
+        title: "Benchmarks Multi-Nivel con `dm bench`, `#[cfg(bench)]` y `--opt-report`",
         blocks: [
           {
             type: "p",
-            text: "Usa `BenchTimer` dentro de tus tests cuando necesites comprobar una regresión rápida en una función concreta, y **`dm bench`** cuando quieras comparar de forma justa el efecto de distintos niveles de optimización LLVM 23 (`O0,O1,O2,O3,Ofast`), `--verified` y `--cpu`:"
+            text: "Usa `BenchTimer` dentro de tus tests cuando necesites comprobar una regresión rápida en una función concreta, y **`dm bench`** cuando quieras comparar de forma justa el efecto de distintos niveles de optimización LLVM 23 (`O0,O1,O2,O3,Ofast`), `--verified` y `--cpu`. Además, **`dm bench` activa automáticamente `#[cfg(bench)]`** para mantener tu código de benchmark aislado de producción con **cero sobrecoste** en el binario final (las funciones y sentencias desactivadas se podan en el AST antes del chequeo de tipos y la generación de IR LLVM)."
+          },
+          {
+            type: "p",
+            text: "Cuando un archivo reúne múltiples benchmarks, etiqueta cada caso con **`#[cfg(bench = \"nombre\")]`** y coloca utilidades compartidas bajo **`#[cfg(bench)]`**: al ejecutar `dm bench archivo.dm` sin filtro corren todos, y al pasar **`--name <nombre>`** (o `--filter <nombre>` / `--bench=<nombre>`) solo se compila y mide ese benchmark específico. También puedes activar el modo benchmark en `dm check`, `dm build`, `dm run`, `dm verify` y `dm audit` mediante `--bench` o `--bench=<nombre>`, y el LSP (`dm lsp`) activa automáticamente `#[cfg(bench)]` en archivos `*_bench.dm`."
+          },
+          {
+            type: "code",
+            lang: "demantoid",
+            title: "Aislar y seleccionar benchmarks con `#[cfg(bench)]` y `#[cfg(bench = \"nombre\")]`",
+            code: "module SortBench\n\n#[cfg(bench)]\ndef generar_datos(n: Int64) -> Int64 = n * 2\n\n#[cfg(bench = \"sort\")]\ndef bench_sort -> Int64\n  generar_datos(1000) + 1\nend\n\n#[cfg(bench = \"hash\")]\ndef bench_hash -> Int64\n  generar_datos(1000) + 99\nend\n\n#[cfg(not(bench))]\ndef modo_prod -> Int64 = 0\n\ndef main -> Int64\n  #[cfg(not(bench))]\n  return modo_prod\n  #[cfg(bench = \"sort\")]\n  _s = bench_sort\n  #[cfg(bench = \"hash\")]\n  _h = bench_hash\n  0\nend"
           },
           {
             type: "code",
             lang: "bash",
-            title: "Benchmark multi-tier con compilación paralela y medición secuencial",
-            code: "# Comparar O0, O1, O2, O3 y Ofast con 5 corridas cada uno + reporte de pases\ndm bench --verified --levels O0,O1,O2,O3,Ofast --runs 5 --opt-report \\\n  programs/17_stdlib_benchmarks.dm\n\n# Medir SIMD y auto-paralelización en CPU local con umbral personalizado\ndm bench --levels O2,O3,Ofast --runs 5 --par-threshold 2048 \\\n  programs/20_optimizer_simd_parallel_bench.dm"
+            title: "Benchmark multi-tier y selección por nombre con `dm bench`",
+            code: "# Comparar O0, O1, O2, O3 y Ofast con 5 corridas cada uno + reporte de pases\ndm bench --verified --levels O0,O1,O2,O3,Ofast --runs 5 --opt-report \\\n  programs/17_stdlib_benchmarks.dm\n\n# Ejecutar solo el benchmark `sort` (poda `hash` antes de LLVM)\ndm bench sort_bench.dm --name sort --levels O2,O3,Ofast --runs 5\n\n# Chequear o ejecutar un benchmark puntual con `dm check` / `dm run`\ndm check --bench=sort sort_bench.dm\ndm run --bench=sort sort_bench.dm\n\n# Medir SIMD y auto-paralelización en CPU local con umbral personalizado\ndm bench --levels O2,O3,Ofast --runs 5 --par-threshold 2048 \\\n  programs/20_optimizer_simd_parallel_bench.dm"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Cero overhead en producción y predicados compuestos",
+            text: "`#[cfg(bench)]` y `#[cfg(bench = \"nombre\")]` admiten composición booleana completa (`not(bench)`, `any(bench = \"sort\", bench = \"hash\")`, `all(bench, target_arch = \"x86_64\")`). En compilaciones normales (`dm build` / `dm run` sin `--bench`), ningún símbolo, rama ni biblioteca `extern_spec` marcada con `#[cfg(bench)]` llega al IR de LLVM."
           }
         ]
       },

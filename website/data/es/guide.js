@@ -9,7 +9,7 @@ window.DEMANTOID_I18N.es.guide = {
     version: "0.2.0",
     title: "Demantoid",
     tagline:
-      "Ergonomía Ruby + TypeScript, memoria determinista MVS sin GC ni <'a>, compilación nativa LLVM 23 y verificador formal matemático integrado en Rust puro.",
+      "Seguridad de memoria determinista MVS sin GC ni <'a>, compilación nativa LLVM 23 y verificador formal matemático integrado.",
     stats: [
       { value: "65", label: "Módulos std/" },
       { value: "350+", label: "Teoremas nativos" },
@@ -69,11 +69,11 @@ window.DEMANTOID_I18N.es.guide = {
     },
     {
       cmd: "dm bench",
-      usage: "dm bench <archivo.dm> [--levels O0,O1,O2,O3,Ofast] [--runs <k>] [--verified] [--opt-report]",
-      example: "dm bench --verified --levels O0,O2,O3,Ofast --runs 5 programs/17_stdlib_benchmarks.dm",
+      usage: "dm bench <archivo.dm> [--name <bench> | --filter <bench>] [--levels O0,O1,O2,O3,Ofast] [--runs <k>] [--verified] [--opt-report]",
+      example: "dm bench --name sort --verified --levels O0,O2,O3,Ofast --runs 5 programs/17_stdlib_benchmarks.dm",
       summary:
-        "Compila los niveles de optimización en paralelo, promedia `--runs k` ejecuciones e imprime tabla de speedup, tamaño de binario y líneas de IR.",
-      chapterSlug: "optimizacion-llvm"
+        "Activa `#[cfg(bench)]` (y opcionalmente `#[cfg(bench = \"nombre\")]`), compila los niveles de optimización en paralelo, promedia `--runs k` ejecuciones e imprime speedup, tamaño y líneas de IR.",
+      chapterSlug: "tooling-testing-lsp"
     },
     {
       cmd: "dm audit",

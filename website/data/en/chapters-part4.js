@@ -779,17 +779,33 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
       },
       {
         id: "benchmarks-y-perfilado",
-        title: "Multi-Tier Benchmarks with `dm bench` and `--opt-report`",
+        title: "Multi-Tier Benchmarks with `dm bench`, `#[cfg(bench)]`, and `--opt-report`",
         blocks: [
           {
             type: "p",
-            text: "Use `BenchTimer` inside your tests when you want a quick regression check on a specific function, and **`dm bench`** when you want an apples-to-apples comparison across LLVM 23 optimization levels (`O0,O1,O2,O3,Ofast`), `--verified`, and `--cpu`:"
+            text: "Use `BenchTimer` inside your tests when you want a quick regression check on a specific function, and **`dm bench`** when you want an apples-to-apples comparison across LLVM 23 optimization levels (`O0,O1,O2,O3,Ofast`), `--verified`, and `--cpu`. **`dm bench` automatically enables `#[cfg(bench)]`** so benchmark harnesses stay isolated from production binaries with **zero overhead** (disabled items and statements are pruned from the AST before type checking and LLVM IR generation)."
+          },
+          {
+            type: "p",
+            text: "When a file contains multiple benchmarks, tag each case with **`#[cfg(bench = \"name\")]`** and keep shared setup helpers under **`#[cfg(bench)]`**: running `dm bench file.dm` without a filter executes all benchmarks, while passing **`--name <name>`** (or `--filter <name>` / `--bench=<name>`) compiles and measures only that benchmark. You can also toggle benchmark mode in `dm check`, `dm build`, `dm run`, `dm verify`, and `dm audit` via `--bench` or `--bench=<name>`, and `dm lsp` automatically enables `#[cfg(bench)]` for `*_bench.dm` files."
+          },
+          {
+            type: "code",
+            lang: "demantoid",
+            title: "Isolating and filtering benchmarks with `#[cfg(bench)]` and `#[cfg(bench = \"name\")]`",
+            code: "module SortBench\n\n#[cfg(bench)]\ndef generate_data(n: Int64) -> Int64 = n * 2\n\n#[cfg(bench = \"sort\")]\ndef bench_sort -> Int64\n  generate_data(1000) + 1\nend\n\n#[cfg(bench = \"hash\")]\ndef bench_hash -> Int64\n  generate_data(1000) + 99\nend\n\n#[cfg(not(bench))]\ndef prod_mode -> Int64 = 0\n\ndef main -> Int64\n  #[cfg(not(bench))]\n  return prod_mode\n  #[cfg(bench = \"sort\")]\n  _s = bench_sort\n  #[cfg(bench = \"hash\")]\n  _h = bench_hash\n  0\nend"
           },
           {
             type: "code",
             lang: "bash",
-            title: "Multi-tier benchmark with parallel compilation and sequential measurement",
-            code: "# Compare O0, O1, O2, O3, and Ofast with 5 runs each + pass report\ndm bench --verified --levels O0,O1,O2,O3,Ofast --runs 5 --opt-report \\\n  programs/17_stdlib_benchmarks.dm\n\n# Measure SIMD and auto-parallelization on the local CPU with a custom threshold\ndm bench --levels O2,O3,Ofast --runs 5 --par-threshold 2048 \\\n  programs/20_optimizer_simd_parallel_bench.dm"
+            title: "Multi-tier benchmarking and named selection with `dm bench`",
+            code: "# Compare O0, O1, O2, O3, and Ofast with 5 runs each + pass report\ndm bench --verified --levels O0,O1,O2,O3,Ofast --runs 5 --opt-report \\\n  programs/17_stdlib_benchmarks.dm\n\n# Run only the `sort` benchmark (`hash` is pruned before LLVM codegen)\ndm bench sort_bench.dm --name sort --levels O2,O3,Ofast --runs 5\n\n# Check or run a single named benchmark with `dm check` / `dm run`\ndm check --bench=sort sort_bench.dm\ndm run --bench=sort sort_bench.dm\n\n# Measure SIMD and auto-parallelization on the local CPU with a custom threshold\ndm bench --levels O2,O3,Ofast --runs 5 --par-threshold 2048 \\\n  programs/20_optimizer_simd_parallel_bench.dm"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Zero production overhead and boolean composition",
+            text: "`#[cfg(bench)]` and `#[cfg(bench = \"name\")]` support full boolean predicates (`not(bench)`, `any(bench = \"sort\", bench = \"hash\")`, `all(bench, target_arch = \"x86_64\")`). In normal builds (`dm build` / `dm run` without `--bench`), zero benchmark symbols, branches, or `extern_spec` link libraries reach LLVM IR."
           }
         ]
       },

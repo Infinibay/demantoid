@@ -1,0 +1,475 @@
+mod analysis;
+mod checks_block;
+mod checks_expr;
+mod havoc;
+mod ir;
+mod lower_ctrl;
+mod lower_expr;
+mod lower_stmt;
+mod obligations;
+mod types;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+
+use demantoid_ast::*;
+use demantoid_typeck::{CheckedProgram, Ty};
+
+use crate::bigint::BigInt;
+
+use analysis::*;
+pub use analysis::parse_int_lit;
+pub use ir::*;
+
+#[derive(Debug, Clone)]
+struct DivCheck {
+    lhs: VirExpr,
+    rhs: VirExpr,
+    signed_min: Option<BigInt>,
+    guards: Vec<VirExpr>,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct CallCheck {
+    callee: String,
+    args: Vec<VirExpr>,
+    guards: Vec<VirExpr>,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct CastCheck {
+    expr: VirExpr,
+    min: BigInt,
+    max: BigInt,
+    guards: Vec<VirExpr>,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct ExtraCheck {
+    name_suffix: String,
+    kind: ObligationKind,
+    extra_params: Vec<(String, VirType)>,
+    guards: Vec<VirExpr>,
+    goal: VirExpr,
+    span: Span,
+}
+
+#[derive(Default)]
+struct CheckCollector {
+    divs: Vec<DivCheck>,
+    calls: Vec<CallCheck>,
+    casts: Vec<CastCheck>,
+    extra: Vec<ExtraCheck>,
+    callees_seen: Vec<(String, Span)>,
+}
+
+type CpsCont<'c> =
+    dyn Fn(VirExpr, Option<&Expr>, &HashMap<String, VirExpr>, &HashMap<String, Ty>) -> VirExpr + 'c;
+type EnvCont<'c> = dyn Fn(&HashMap<String, VirExpr>) -> VirExpr + 'c;
+
+struct LoopKont<'c> {
+    on_break: &'c CpsCont<'c>,
+    on_next: &'c CpsCont<'c>,
+}
+
+struct StructInvTarget<'a> {
+    field_path: Vec<String>,
+    struct_name: String,
+    struct_ty: TypeExpr,
+    outer_const_env: HashMap<String, VirExpr>,
+    const_env: HashMap<String, VirExpr>,
+    const_types: HashMap<String, Ty>,
+    inv_expr: &'a Expr,
+    is_view: bool,
+}
+
+struct FnEntry<'a> {
+    decl: &'a FnDecl,
+    full_name: String,
+    bare_name: Option<String>,
+    owner_ty: Option<&'a TypeExpr>,
+    impl_generics: &'a [GenericParam],
+}
+
+pub struct VirLowerer<'a> {
+    checked: &'a CheckedProgram,
+    refinements: HashMap<String, Expr>,
+    structs: HashMap<String, StructDecl>,
+    enums: HashMap<String, EnumDecl>,
+    consts: HashMap<String, (TypeExpr, Expr)>,
+    module_consts: HashMap<(String, String), (TypeExpr, Expr)>,
+    known_modules: HashSet<String>,
+    fn_summaries: HashMap<String, VirFnSummary>,
+    fn_param_info: HashMap<String, Vec<(String, ParamMode, Option<Expr>)>>,
+    fn_decreases: HashMap<String, Vec<VirExpr>>,
+    verified_fns: HashSet<String>,
+    mutating_self_fns: HashSet<String>,
+    current_var_type_exprs: RefCell<HashMap<String, TypeExpr>>,
+    current_const_env: RefCell<HashMap<String, VirExpr>>,
+    in_bool_obligation_cps: Cell<bool>,
+    in_spec_fn: Cell<bool>,
+    tmp_counter: Cell<usize>,
+}
+
+impl<'a> VirLowerer<'a> {
+    pub fn new(checked: &'a CheckedProgram) -> Self {
+        let mut refinements = HashMap::new();
+        let mut structs = HashMap::new();
+        let mut enums = HashMap::new();
+        let mut consts = HashMap::new();
+        let mut module_consts = HashMap::new();
+        let mut known_modules = HashSet::new();
+
+        if let Some(m) = &checked.program.module {
+            known_modules.insert(m.clone());
+        }
+        for p in &checked.imported_programs {
+            if let Some(m) = &p.module {
+                known_modules.insert(m.clone());
+            }
+        }
+        for alias in checked.import_aliases.keys() {
+            known_modules.insert(alias.clone());
+        }
+        for target in checked.import_aliases.values() {
+            known_modules.insert(target.clone());
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn collect_decls(
+            items: &[Item],
+            mod_name: Option<&str>,
+            refinements: &mut HashMap<String, Expr>,
+            structs: &mut HashMap<String, StructDecl>,
+            enums: &mut HashMap<String, EnumDecl>,
+            consts: &mut HashMap<String, (TypeExpr, Expr)>,
+            module_consts: &mut HashMap<(String, String), (TypeExpr, Expr)>,
+            known_modules: &mut HashSet<String>,
+        ) {
+            for item in items {
+                match &item.kind {
+                    ItemKind::Module(m) => {
+                        known_modules.insert(m.name.clone());
+                        collect_decls(
+                            &m.items,
+                            Some(&m.name),
+                            refinements,
+                            structs,
+                            enums,
+                            consts,
+                            module_consts,
+                            known_modules,
+                        );
+                    }
+                    ItemKind::TypeAlias(ta) => {
+                        if let Some(pred) = &ta.refinement {
+                            refinements.insert(ta.name.clone(), pred.clone());
+                        }
+                    }
+                    ItemKind::Struct(st) => {
+                        structs.insert(st.name.clone(), st.clone());
+                    }
+                    ItemKind::Enum(en) => {
+                        enums.insert(en.name.clone(), en.clone());
+                    }
+                    ItemKind::Const(c) => {
+                        consts.insert(c.name.clone(), (c.ty.clone(), c.value.clone()));
+                        if let Some(m) = mod_name {
+                            module_consts.insert(
+                                (m.to_string(), c.name.clone()),
+                                (c.ty.clone(), c.value.clone()),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for p in &checked.imported_programs {
+            collect_decls(
+                &p.items,
+                p.module.as_deref(),
+                &mut refinements,
+                &mut structs,
+                &mut enums,
+                &mut consts,
+                &mut module_consts,
+                &mut known_modules,
+            );
+        }
+        collect_decls(
+            &checked.program.items,
+            checked.program.module.as_deref(),
+            &mut refinements,
+            &mut structs,
+            &mut enums,
+            &mut consts,
+            &mut module_consts,
+            &mut known_modules,
+        );
+
+        Self {
+            checked,
+            refinements,
+            structs,
+            enums,
+            consts,
+            module_consts,
+            known_modules,
+            fn_summaries: HashMap::new(),
+            fn_param_info: HashMap::new(),
+            fn_decreases: HashMap::new(),
+            verified_fns: HashSet::new(),
+            mutating_self_fns: HashSet::new(),
+            current_var_type_exprs: RefCell::new(HashMap::new()),
+            current_const_env: RefCell::new(HashMap::new()),
+            in_bool_obligation_cps: Cell::new(false),
+            in_spec_fn: Cell::new(false),
+            tmp_counter: Cell::new(0),
+        }
+    }
+
+    fn collect_fn_entries<'b>(
+        items: &'b [Item],
+        mod_prefix: Option<&str>,
+        out: &mut Vec<FnEntry<'b>>,
+    ) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Module(m) => {
+                    let nested = match mod_prefix {
+                        Some(p) => format!("{p}.{}", m.name),
+                        None => m.name.clone(),
+                    };
+                    Self::collect_fn_entries(&m.items, Some(&nested), out);
+                }
+                ItemKind::Fn(f) => {
+                    let full_name = match mod_prefix {
+                        Some(p) => format!("{p}::{}", f.name),
+                        None => f.name.clone(),
+                    };
+                    let bare_name = mod_prefix.map(|_| f.name.clone());
+                    out.push(FnEntry {
+                        decl: f,
+                        full_name,
+                        bare_name,
+                        owner_ty: None,
+                        impl_generics: &[],
+                    });
+                }
+                ItemKind::Impl(im) => {
+                    let target = format_type_owner(&im.target_ty);
+                    for m in &im.methods {
+                        out.push(FnEntry {
+                            decl: m,
+                            full_name: format!("{target}.{}", m.name),
+                            bare_name: None,
+                            owner_ty: Some(&im.target_ty),
+                            impl_generics: &im.generics,
+                        });
+                    }
+                }
+                ItemKind::Extend(ex) => {
+                    let target = format_type_owner(&ex.target_ty);
+                    for m in &ex.methods {
+                        out.push(FnEntry {
+                            decl: m,
+                            full_name: format!("{target}.{}", m.name),
+                            bare_name: None,
+                            owner_ty: Some(&ex.target_ty),
+                            impl_generics: &[],
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn lower_module(&mut self, module: &str) -> Result<VirModule, Vec<Diagnostic>> {
+        let mut all_entries: Vec<FnEntry<'a>> = Vec::new();
+        for p in &self.checked.imported_programs {
+            Self::collect_fn_entries(&p.items, p.module.as_deref(), &mut all_entries);
+        }
+        let local_start = all_entries.len();
+        Self::collect_fn_entries(&self.checked.program.items, None, &mut all_entries);
+
+        // Pass 0: compute the transitive fixed-point closure of methods that mutate `self`
+        // (either directly via `@field = ...` / `!` methods, or transitively by calling
+        // another mutating method on `self` or a field of `self`, even without `!` suffix).
+        for entry in &all_entries {
+            let f = entry.decl;
+            if entry.owner_ty.is_some()
+                && (f.name.ends_with('!') || body_mutates_field_ref(f.body.as_ref()))
+            {
+                self.mutating_self_fns.insert(entry.full_name.clone());
+                self.mutating_self_fns.insert(f.name.clone());
+            }
+        }
+        loop {
+            let mut changed = false;
+            for entry in &all_entries {
+                if entry.owner_ty.is_none() || self.mutating_self_fns.contains(&entry.full_name) {
+                    continue;
+                }
+                if let Some(body) = entry.decl.body.as_ref() {
+                    if body_calls_mutating_self_fn(body, &self.mutating_self_fns) {
+                        self.mutating_self_fns.insert(entry.full_name.clone());
+                        self.mutating_self_fns.insert(entry.decl.name.clone());
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Pass 1: build summaries for all verified/total/spec functions (and contracted/trusted fns for call-site requires)
+        let mut bare_seen: HashSet<String> = HashSet::new();
+        let mut bare_collided: HashSet<String> = HashSet::new();
+        for entry in &all_entries[local_start..] {
+            if entry.bare_name.is_none() {
+                bare_seen.insert(entry.full_name.clone());
+            }
+        }
+        for entry in &all_entries {
+            let f = entry.decl;
+            let is_spec = f.modifiers.is_spec;
+            let is_verifiable = (f.modifiers.is_verified || f.modifiers.is_total)
+                && f.modifiers.trusted_reason.is_none();
+            if (is_verifiable || is_spec) && f.body.is_some() {
+                self.verified_fns.insert(entry.full_name.clone());
+            }
+            let is_trusted_contracted = f.modifiers.trusted_reason.is_some()
+                && (!f.contracts.is_empty() || self.has_refined_params(f));
+            let has_requires = f
+                .contracts
+                .iter()
+                .any(|c| matches!(c.kind, ContractKind::Requires))
+                || self.has_refined_params(f);
+
+            if is_verifiable || is_spec || is_trusted_contracted || has_requires {
+                let (summary, param_info, decreases) = self.build_fn_summary(
+                    entry,
+                    is_verifiable || is_spec,
+                    is_verifiable || is_spec || is_trusted_contracted,
+                );
+                self.fn_summaries
+                    .insert(entry.full_name.clone(), summary.clone());
+                self.fn_param_info
+                    .insert(entry.full_name.clone(), param_info.clone());
+                if !decreases.is_empty() {
+                    self.fn_decreases
+                        .insert(entry.full_name.clone(), decreases.clone());
+                }
+                // Register unambiguous bare alias for imported/nested free functions so unqualified
+                // calls still resolve, while removing bare aliases on cross-module collisions!
+                if let Some(bare) = &entry.bare_name {
+                    if bare_seen.contains(bare) {
+                        bare_collided.insert(bare.clone());
+                        if !all_entries[local_start..]
+                            .iter()
+                            .any(|e| e.bare_name.is_none() && e.full_name == *bare)
+                        {
+                            self.fn_summaries.remove(bare);
+                            self.fn_param_info.remove(bare);
+                            self.fn_decreases.remove(bare);
+                        }
+                    } else if !bare_collided.contains(bare) {
+                        bare_seen.insert(bare.clone());
+                        self.fn_summaries.insert(bare.clone(), summary);
+                        self.fn_param_info.insert(bare.clone(), param_info);
+                        if !decreases.is_empty() {
+                            self.fn_decreases.insert(bare.clone(), decreases);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: collect all proof obligations for local verified/total/spec functions with bodies
+        let mut obligations = Vec::new();
+        let mut call_graph: HashMap<String, Vec<(String, Span)>> = HashMap::new();
+        let mut checked_in_graph: HashSet<String> = HashSet::new();
+        let mut diagnostics = Vec::new();
+
+        for entry in &all_entries[local_start..] {
+            let f = entry.decl;
+            let is_checked_fn =
+                (f.modifiers.is_verified || f.modifiers.is_total || f.modifiers.is_spec)
+                    && f.modifiers.trusted_reason.is_none();
+            if is_checked_fn && f.body.is_some() {
+                let prev_spec = self.in_spec_fn.replace(f.modifiers.is_spec);
+                let callees_res = self.collect_fn_obligations(entry, &mut obligations);
+                self.in_spec_fn.set(prev_spec);
+                let mut callees = callees_res?;
+                // Also record calls to unverified local helpers so mutual recursion
+                // `verified f -> unverified g -> verified f` is caught even with `ensures true`!
+                if let Some(body) = &f.body {
+                    let mut all_body_callees = Vec::new();
+                    self.collect_all_callees_in_body(body, entry.owner_ty, &mut all_body_callees);
+                    for (c, sp) in all_body_callees {
+                        if !callees.iter().any(|(existing, _)| existing == &c) {
+                            callees.push((c, sp));
+                        }
+                    }
+                }
+                checked_in_graph.insert(entry.full_name.clone());
+                call_graph.insert(entry.full_name.clone(), callees);
+            } else if let Some(body) = &f.body {
+                // Record call edges through unverified local helpers so mutual recursion
+                // `verified f -> unverified g -> verified f` is caught!
+                let mut helper_callees = Vec::new();
+                self.collect_all_callees_in_body(body, entry.owner_ty, &mut helper_callees);
+                call_graph.insert(entry.full_name.clone(), helper_callees);
+            }
+        }
+
+        // Check for unguarded recursion / mutual recursion cycles among verified/total/spec functions
+        for (fn_name, callees) in &call_graph {
+            if !checked_in_graph.contains(fn_name) {
+                continue;
+            }
+            let has_decreases = self
+                .fn_decreases
+                .get(fn_name)
+                .map(|d| !d.is_empty())
+                .unwrap_or(false);
+            for (callee, span) in callees {
+                if callee == fn_name {
+                    if !has_decreases {
+                        diagnostics.push(Diagnostic::new(
+                            format!(
+                                "recursive verified/total/spec function `{fn_name}` requires a `decreases` termination measure"
+                            ),
+                            *span,
+                        ));
+                    }
+                } else if can_reach(&call_graph, callee, fn_name, &mut HashSet::new()) {
+                    diagnostics.push(Diagnostic::new(
+                        format!(
+                            "mutually recursive verified/total/spec cycle between `{fn_name}` and `{callee}` lacks a termination proof"
+                        ),
+                        *span,
+                    ));
+                }
+            }
+        }
+
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+
+        Ok(VirModule {
+            name: module.to_string(),
+            functions: self.fn_summaries.clone(),
+            obligations,
+        })
+    }
+
+}

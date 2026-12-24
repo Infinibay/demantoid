@@ -1,0 +1,854 @@
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use demantoid_ast::*;
+use demantoid_opt::{
+    split_conjunctions, FnOptInfo,
+    OptLevel, TargetArch,
+};
+
+use crate::*;
+
+impl LlvmCodegen {
+    pub(crate) fn write_attribute_groups(&self, out: &mut String) {
+        let mut attr0 = vec!["nounwind"];
+        if self.opts.opt_level.is_minsize() {
+            attr0.push("minsize");
+            attr0.push("optsize");
+        } else if self.opts.opt_level.is_size() {
+            attr0.push("optsize");
+        }
+        if self.opts.opt_level.llvm_numeric() >= 2 {
+            attr0.push("\"no-trapping-math\"=\"true\"");
+        }
+        writeln!(out, "attributes #0 = {{ {} }}", attr0.join(" ")).unwrap();
+        writeln!(
+            out,
+            "attributes #1 = {{ nounwind nofree nosync willreturn memory(none) }}"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "attributes #2 = {{ nounwind nofree nosync willreturn memory(argmem: read) }}"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "attributes #3 = {{ nounwind nofree nosync willreturn memory(argmem: write) }}"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "attributes #4 = {{ nounwind nofree nosync willreturn memory(argmem: readwrite) }}"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "attributes #5 = {{ nounwind nofree nosync willreturn memory(read) }}"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "attributes #6 = {{ nounwind nofree nosync willreturn memory(read, argmem: readwrite) }}"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "attributes #7 = {{ nounwind nofree nosync willreturn memory(readwrite) }}"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "attributes #8 = {{ nounwind nofree willreturn memory(readwrite) }}"
+        )
+        .unwrap();
+        writeln!(out, "attributes #9 = {{ nounwind willreturn }}").unwrap();
+        writeln!(out, "attributes #10 = {{ nounwind nofree }}").unwrap();
+        writeln!(out, "attributes #11 = {{ cold noreturn nounwind }}").unwrap();
+        writeln!(
+            out,
+            "attributes #12 = {{ nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }}"
+        )
+        .unwrap();
+        for (idx, body) in self.extra_attr_groups.iter().enumerate() {
+            writeln!(out, "attributes #{} = {{ {body} }}", 20 + idx).unwrap();
+        }
+    }
+
+    pub(crate) fn declare_intrinsic(&mut self, decl: &str) {
+        self.extra_decls.insert(decl.to_string());
+    }
+
+    pub(crate) fn nontemporal_md(&mut self) -> usize {
+        if let Some(id) = self.nontemporal_md_id {
+            return id;
+        }
+        let id = self.next_md_id;
+        self.next_md_id += 1;
+        self.loop_md_nodes.push(format!("!{id} = !{{i32 1}}"));
+        self.nontemporal_md_id = Some(id);
+        id
+    }
+
+    pub(crate) fn likely_branch_md(&mut self) -> usize {
+        if let Some(id) = self.likely_branch_md_id {
+            return id;
+        }
+        let id = self.next_md_id;
+        self.next_md_id += 1;
+        self.loop_md_nodes
+            .push(format!("!{id} = !{{!\"branch_weights\", i32 2000, i32 1}}"));
+        self.likely_branch_md_id = Some(id);
+        id
+    }
+
+    pub(crate) fn ensure_tbaa_mds(&mut self) -> (usize, usize) {
+        if let Some(ids) = self.tbaa_md_ids {
+            return ids;
+        }
+        let root = self.next_md_id;
+        let any = root + 1;
+        let hdr_ty = root + 2;
+        let hdr_tag = root + 3;
+        let scalar_ty = root + 4;
+        let scalar_tag = root + 5;
+        self.next_md_id += 6;
+        self.loop_md_nodes
+            .push(format!("!{root} = !{{!\"Demantoid TBAA\"}}"));
+        self.loop_md_nodes
+            .push(format!("!{any} = !{{!\"dm_any\", !{root}, i64 0}}"));
+        self.loop_md_nodes
+            .push(format!("!{hdr_ty} = !{{!\"dm_array_hdr\", !{any}, i64 0}}"));
+        self.loop_md_nodes
+            .push(format!("!{hdr_tag} = !{{!{hdr_ty}, !{hdr_ty}, i64 0}}"));
+        self.loop_md_nodes
+            .push(format!("!{scalar_ty} = !{{!\"dm_scalar\", !{any}, i64 0}}"));
+        self.loop_md_nodes.push(format!(
+            "!{scalar_tag} = !{{!{scalar_ty}, !{scalar_ty}, i64 0}}"
+        ));
+        self.tbaa_md_ids = Some((hdr_tag, scalar_tag));
+        (hdr_tag, scalar_tag)
+    }
+
+    pub(crate) fn tbaa_dm_array_hdr_md(&mut self) -> usize {
+        self.ensure_tbaa_mds().0
+    }
+
+    pub(crate) fn tbaa_scalar_md(&mut self) -> usize {
+        self.ensure_tbaa_mds().1
+    }
+
+    pub(crate) fn nonneg_size_range_md(&mut self) -> usize {
+        if let Some(id) = self.nonneg_size_range_md_id {
+            return id;
+        }
+        let id = self.next_md_id;
+        self.next_md_id += 1;
+        let (sz, min_signed) = if self.opts.target.ptr_bytes() == 4 {
+            ("i32", "-2147483648")
+        } else {
+            ("i64", "-9223372036854775808")
+        };
+        // `[0, isize::MAX]` — sound for `DmArray.len` because allocations cannot exceed `isize::MAX` bytes
+        // and `elem_size >= 1`.
+        self.loop_md_nodes
+            .push(format!("!{id} = !{{{sz} 0, {sz} {min_signed}}}"));
+        self.nonneg_size_range_md_id = Some(id);
+        id
+    }
+
+    /// Intern an LLVM `!range !{i<bits> lo, i<bits> hi}` metadata node for integer loads.
+    pub(crate) fn int_range_md(&mut self, bits: u32, lo: i128, hi: i128) -> usize {
+        if let Some(&id) = self.int_range_md_cache.get(&(bits, lo, hi)) {
+            return id;
+        }
+        let id = self.next_md_id;
+        self.next_md_id += 1;
+        self.loop_md_nodes
+            .push(format!("!{id} = !{{i{bits} {lo}, i{bits} {hi}}}"));
+        self.int_range_md_cache.insert((bits, lo, hi), id);
+        id
+    }
+
+    /// Emit an LLVM 23 assume with operand bundles (`"nonnull"`, `"align"`, `"dereferenceable"`)
+    /// instead of ephemeral `icmp`/`ptrtoint` chains.
+    pub(crate) fn emit_assume_ptr_bundles(&mut self, ptr: &str, align: usize, deref_bytes: Option<usize>) {
+        if self.opts.opt_level == OptLevel::O0 {
+            return;
+        }
+        let mut bundles: Vec<String> = Vec::with_capacity(3);
+        if align > 1 {
+            bundles.push(format!("\"align\"(ptr {ptr}, i64 {align})"));
+        }
+        bundles.push(format!("\"nonnull\"(ptr {ptr})"));
+        if let Some(sz) = deref_bytes.filter(|&n| n > 0) {
+            bundles.push(format!("\"dereferenceable\"(ptr {ptr}, i64 {sz})"));
+        }
+        writeln!(
+            self.body_ir,
+            "  call void @llvm.assume(i1 true) [{}]",
+            bundles.join(", ")
+        )
+        .unwrap();
+        self.stats.assumes_emitted += 1;
+    }
+
+    /// Returns an interned `!range` metadata ID for a verified struct field integer load
+    /// when `allow_verified_opts` is active and the struct has a verified `invariant` or
+    /// refined field type giving constant bounds.
+    pub(crate) fn struct_field_range_md(
+        &mut self,
+        sname: &str,
+        field: &str,
+        fty: &CgTy,
+        fctx: &FnEmitCtx,
+    ) -> Option<usize> {
+        if !fctx.allow_verified_opts || fctx.in_trusted_block || !fty.is_int() {
+            return None;
+        }
+        let (bits, lo, hi) = self
+            .analysis
+            .struct_field_bounds
+            .get(&(sname.to_string(), field.to_string()))
+            .and_then(|b| b.to_llvm_range())?;
+        if bits != fty.int_bits() {
+            return None;
+        }
+        self.stats.range_attrs_emitted += 1;
+        Some(self.int_range_md(bits, i128::from(lo), i128::from(hi)))
+    }
+
+    /// Attempt to promote a small non-escaping constant-capacity `Array[T]` local onto the
+    /// stack (`alloca [K x elem_ll]`), initializing the `%DmArray` header inline and skipping
+    /// `@dm_rt_array_with_capacity` and `@dm_array_free`.
+    pub(crate) fn try_emit_stack_promoted_array(
+        &mut self,
+        name: &str,
+        value: &Expr,
+        expected_arr_ty: Option<&CgTy>,
+        fctx: &mut FnEmitCtx,
+    ) -> Option<LocalSlot> {
+        if self.opts.opt_level == OptLevel::O0 {
+            return None;
+        }
+        let &cap = fctx.stack_promoted_arrays.get(name)?;
+        if cap == 0 {
+            return None;
+        }
+
+        // Case A: `Array[T].with_capacity(K)`
+        if let ExprKind::Call { callee, args, .. } = &value.kind {
+            if args.len() == 1 {
+                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if field == "with_capacity" {
+                        let elem_ty = match &base.kind {
+                            ExprKind::Call {
+                                callee: inner,
+                                type_args,
+                                ..
+                            } if self
+                                .resolve_type_expr_ident(inner, Some(fctx))
+                                .as_deref()
+                                == Some("Array") =>
+                            {
+                                type_args
+                                    .first()
+                                    .and_then(|a| match a {
+                                        TypeArg::Type(t) => Some(self.lower_type(t, &fctx.subst)),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(CgTy::I64)
+                            }
+                            ExprKind::Ident(n) if n == "Array" => match expected_arr_ty {
+                                Some(CgTy::DmArray(t)) => (**t).clone(),
+                                _ => CgTy::I64,
+                            },
+                            _ => return None,
+                        };
+                        if self.is_droppable(&elem_ty)
+                            || !self.can_direct_gep_array_elem_checked(&elem_ty)
+                        {
+                            return None;
+                        }
+                        let esz = elem_ty
+                            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                            .max(1);
+                        let total_bytes = cap.checked_mul(esz)?;
+                        if total_bytes > 4096 {
+                            return None;
+                        }
+                        let al = elem_ty
+                            .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                            .max(1);
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let sz = self.opts.target.size_ty();
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+
+                        let buf = self.fresh_tmp();
+                        let arr = self.fresh_tmp();
+                        writeln!(
+                            self.entry_allocas,
+                            "  {buf} = alloca [{cap} x {elem_ll}], align {al}"
+                        )
+                        .unwrap();
+                        writeln!(self.entry_allocas, "  {arr} = alloca %DmArray").unwrap();
+
+                        let len_gep = self.fresh_tmp();
+                        let cap_gep = self.fresh_tmp();
+                        let esz_gep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  store ptr {buf}, ptr {arr}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 1"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} 0, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {cap_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 2"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {cap}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {esz_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 3"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {esz}, ptr {esz_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        self.emit_array_init_assumes(&arr, Some(&cap.to_string()));
+                        self.emit_assume_ptr_bundles(&buf, al, Some(total_bytes));
+                        fctx.active_stack_promoted_arrays.insert(name.to_string());
+                        return Some(LocalSlot {
+                            ptr: arr,
+                            ty: CgTy::DmArray(Box::new(elem_ty)),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Case B: Array literal `[e0, e1, ..., e_{K-1}]`
+        if let ExprKind::ArrayLit(elems) = &value.kind {
+            if elems.len() == cap && !elems.iter().any(|e| matches!(e.kind, ExprKind::Spread(_))) {
+                let mut eval_vals = Vec::with_capacity(elems.len());
+                let exp_elem = match expected_arr_ty {
+                    Some(CgTy::DmArray(t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                for e in elems {
+                    let prev = fctx.expected_ty.take();
+                    fctx.expected_ty = exp_elem.clone();
+                    let v = self.emit_expr(e, fctx);
+                    fctx.expected_ty = prev;
+                    eval_vals.push(v);
+                }
+                let elem_ty = exp_elem
+                    .or_else(|| eval_vals.first().map(|v| v.ty.clone()))
+                    .unwrap_or(CgTy::I64);
+                if self.is_droppable(&elem_ty) || !self.can_direct_gep_array_elem_checked(&elem_ty)
+                {
+                    return None;
+                }
+                let esz = elem_ty
+                    .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                let total_bytes = cap.checked_mul(esz)?;
+                if total_bytes > 4096 {
+                    return None;
+                }
+                let al = elem_ty
+                    .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                let sz = self.opts.target.size_ty();
+                let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+
+                let buf = self.fresh_tmp();
+                let arr = self.fresh_tmp();
+                writeln!(
+                    self.entry_allocas,
+                    "  {buf} = alloca [{cap} x {elem_ll}], align {al}"
+                )
+                .unwrap();
+                writeln!(self.entry_allocas, "  {arr} = alloca %DmArray").unwrap();
+
+                for (i, v) in eval_vals.into_iter().enumerate() {
+                    let cv = self.coerce_val(v, &elem_ty);
+                    let egep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {egep} = getelementptr inbounds nuw [{cap} x {elem_ll}], ptr {buf}, i64 0, i64 {i}"
+                    )
+                    .unwrap();
+                    self.store_into_ptr(&egep, &cv);
+                }
+
+                let len_gep = self.fresh_tmp();
+                let cap_gep = self.fresh_tmp();
+                let esz_gep = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  store ptr {buf}, ptr {arr}, !tbaa !{hdr_tbaa}"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 1"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  store {sz} {cap}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {cap_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 2"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  store {sz} {cap}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {esz_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 3"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  store {sz} {esz}, ptr {esz_gep}, !tbaa !{hdr_tbaa}"
+                )
+                .unwrap();
+                self.emit_assume_ptr_bundles(&buf, al, Some(total_bytes));
+                fctx.active_stack_promoted_arrays.insert(name.to_string());
+                return Some(LocalSlot {
+                    ptr: arr,
+                    ty: CgTy::DmArray(Box::new(elem_ty)),
+                });
+            }
+        }
+        None
+    }
+
+    /// Recognize simple `arr.len` field access expression and return `arr` ident name.
+    pub(crate) fn match_arr_len_ident(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::FieldAccess { base, field, .. } if field == "len" => match &base.kind {
+                ExprKind::Ident(n) => Some(n.as_str()),
+                _ => None,
+            },
+            ExprKind::Call { callee, args, .. } if args.is_empty() => {
+                Self::match_arr_len_ident(callee)
+            }
+            _ => None,
+        }
+    }
+
+    /// Extract verified `(arr_name, idx_name)` pairs proven `0 <= idx < arr.len` from
+    /// `requires` contracts on a verified function (`allow_verified_opts`).
+    pub(crate) fn extract_verified_in_bounds(
+        &self,
+        contracts: &[ContractClause],
+        meta: &FnMeta,
+        opt_info: Option<&FnOptInfo>,
+    ) -> HashSet<(String, String)> {
+        let mut nonneg_vars: HashSet<String> = HashSet::new();
+        let mut upper_pairs: Vec<(String, String)> = Vec::new();
+        let mutated = opt_info.map(|i| &i.mutated_params);
+        let param_bounds = opt_info.map(|i| &i.param_bounds);
+
+        for (mode, pname, pty) in &meta.params {
+            if *mode == ParamMode::Mut || mutated.is_some_and(|m| m.contains(pname)) {
+                continue;
+            }
+            if pty.is_unsigned() {
+                nonneg_vars.insert(pname.clone());
+            } else if let Some(b) = param_bounds.and_then(|m| m.get(pname)) {
+                if b.min >= 0 {
+                    nonneg_vars.insert(pname.clone());
+                }
+            }
+        }
+
+        for c in contracts {
+            if !matches!(c.kind, ContractKind::Requires) {
+                continue;
+            }
+            for part in split_conjunctions(&c.expr) {
+                if let ExprKind::Binary { op, left, right } = &part.kind {
+                    match op {
+                        BinOp::Ge => {
+                            if let ExprKind::Ident(v) = &left.kind {
+                                if self.eval_const_i64(right).is_some_and(|k| k >= 0) {
+                                    nonneg_vars.insert(v.clone());
+                                }
+                            }
+                        }
+                        BinOp::Gt => {
+                            if let ExprKind::Ident(v) = &left.kind {
+                                if self.eval_const_i64(right).is_some_and(|k| k >= -1) {
+                                    nonneg_vars.insert(v.clone());
+                                }
+                            } else if let (Some(arr), ExprKind::Ident(idx)) =
+                                (Self::match_arr_len_ident(left), &right.kind)
+                            {
+                                upper_pairs.push((arr.to_string(), idx.clone()));
+                            }
+                        }
+                        BinOp::Le => {
+                            if let ExprKind::Ident(v) = &right.kind {
+                                if self.eval_const_i64(left).is_some_and(|k| k >= 0) {
+                                    nonneg_vars.insert(v.clone());
+                                }
+                            }
+                        }
+                        BinOp::Lt => {
+                            if let ExprKind::Ident(v) = &right.kind {
+                                if self.eval_const_i64(left).is_some_and(|k| k >= -1) {
+                                    nonneg_vars.insert(v.clone());
+                                }
+                            }
+                            if let (ExprKind::Ident(idx), Some(arr)) =
+                                (&left.kind, Self::match_arr_len_ident(right))
+                            {
+                                upper_pairs.push((arr.to_string(), idx.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut out = HashSet::new();
+        for (arr, idx) in upper_pairs {
+            if !nonneg_vars.contains(&idx) {
+                continue;
+            }
+            let idx_immutable = meta.params.iter().any(|(m, n, t)| {
+                n == &idx
+                    && *m != ParamMode::Mut
+                    && t.is_int()
+                    && !mutated.is_some_and(|mp| mp.contains(n))
+            });
+            let arr_borrowed = meta
+                .params
+                .iter()
+                .any(|(m, n, t)| n == &arr && *m == ParamMode::Borrow && matches!(t, CgTy::DmArray(_)));
+            if idx_immutable && arr_borrowed {
+                out.insert((arr, idx));
+            }
+        }
+        out
+    }
+
+    /// Check if a verified `requires` clause proves `arr.len > 0` or `arr.len >= K` (K >= 1)
+    /// and emit assume operand bundles (`"align"`, `"nonnull"`, `"dereferenceable"`) on `arr`'s
+    /// data pointer instead of an ephemeral `icmp` chain.
+    pub(crate) fn try_emit_verified_ptr_bundle_assume(
+        &mut self,
+        part: &Expr,
+        meta: &FnMeta,
+        fctx: &FnEmitCtx,
+    ) -> bool {
+        let ExprKind::Binary { op, left, right } = &part.kind else {
+            return false;
+        };
+        // 1. `p != nil` / `nil != p` on a RawPtr parameter -> `["nonnull"(ptr %p)]`
+        if *op == BinOp::Ne {
+            let raw_ptr_param = match (&left.kind, &right.kind) {
+                (ExprKind::Ident(n), ExprKind::Nil) | (ExprKind::Nil, ExprKind::Ident(n)) => {
+                    meta.params
+                        .iter()
+                        .find(|(_, pn, pt)| pn == n && matches!(pt, CgTy::RawPtr))
+                        .map(|(_, pn, _)| pn.clone())
+                }
+                _ => None,
+            };
+            if let Some(pname) = raw_ptr_param {
+                if let Some(slot) = fctx.locals.get(&pname) {
+                    let pval = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {pval} = load ptr, ptr {}", slot.ptr).unwrap();
+                    self.emit_assume_ptr_bundles(&pval, 1, None);
+                    return true;
+                }
+            }
+        }
+        // 2. `arr.len > 0` or `arr.len >= K` (K >= 1) on a `DmArray[T]` parameter
+        let arr_min_elems: Option<(&str, usize)> = match op {
+            BinOp::Gt => {
+                if let (Some(arr), Some(k)) =
+                    (Self::match_arr_len_ident(left), self.eval_const_i64(right))
+                {
+                    if k >= 0 {
+                        Some((arr, (k + 1) as usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            BinOp::Ge => {
+                if let (Some(arr), Some(k)) =
+                    (Self::match_arr_len_ident(left), self.eval_const_i64(right))
+                {
+                    if k >= 1 {
+                        Some((arr, k as usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            BinOp::Lt => {
+                if let (Some(k), Some(arr)) =
+                    (self.eval_const_i64(left), Self::match_arr_len_ident(right))
+                {
+                    if k >= 0 {
+                        Some((arr, (k + 1) as usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            BinOp::Le => {
+                if let (Some(k), Some(arr)) =
+                    (self.eval_const_i64(left), Self::match_arr_len_ident(right))
+                {
+                    if k >= 1 {
+                        Some((arr, k as usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((arr_name, min_elems)) = arr_min_elems {
+            if let Some(slot) = fctx.locals.get(arr_name) {
+                if let CgTy::DmArray(elem_ty) = &slot.ty {
+                    let esz = elem_ty
+                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        .max(1);
+                    let al = elem_ty
+                        .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                        .max(1);
+                    let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                    let data_ptr = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                        slot.ptr
+                    )
+                    .unwrap();
+                    let deref_bytes = min_elems.checked_mul(esz);
+                    self.emit_assume_ptr_bundles(&data_ptr, al, deref_bytes);
+                    // Also keep the scalar `len >= min_elems` assume for SCEV/BCE!
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    /// Allocate a fresh pair of disjoint LLVM alias-scope list metadata IDs
+    /// `(list_a, list_b)` backed by a unique `distinct` domain, for runtime-verified
+    /// non-overlapping array buffers in versioned fast loops.
+    pub(crate) fn alloc_noalias_pair_mds(&mut self) -> (usize, usize) {
+        let dom = self.next_md_id;
+        let scope_a = dom + 1;
+        let scope_b = dom + 2;
+        let list_a = dom + 3;
+        let list_b = dom + 4;
+        self.next_md_id += 5;
+        self.loop_md_nodes
+            .push(format!("!{dom} = distinct !{{!{dom}}}"));
+        self.loop_md_nodes
+            .push(format!("!{scope_a} = distinct !{{!{scope_a}, !{dom}}}"));
+        self.loop_md_nodes
+            .push(format!("!{scope_b} = distinct !{{!{scope_b}, !{dom}}}"));
+        self.loop_md_nodes
+            .push(format!("!{list_a} = !{{!{scope_a}}}"));
+        self.loop_md_nodes
+            .push(format!("!{list_b} = !{{!{scope_b}}}"));
+        (list_a, list_b)
+    }
+
+    /// Emit `@llvm.assume` postconditions immediately after `dm_rt_array_with_capacity`
+    /// or `dm_rt_array_new` so LLVM knows `arr.len == 0` and (for `with_capacity`)
+    /// `arr.cap >= req_cap` at `opt_level >= O2`.
+    pub(crate) fn emit_array_init_assumes(&mut self, arr_ptr: &str, min_cap: Option<&str>) {
+        if self.opts.opt_level.llvm_numeric() < 2 {
+            return;
+        }
+        let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let len_gep = self.fresh_tmp();
+        let len_val = self.fresh_tmp();
+        let len_zero = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 1"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  {len_zero} = icmp eq {sz} {len_val}, 0").unwrap();
+        writeln!(self.body_ir, "  call void @llvm.assume(i1 {len_zero})").unwrap();
+
+        if let Some(req_cap) = min_cap {
+            let cap_gep = self.fresh_tmp();
+            let cap_val = self.fresh_tmp();
+            let cap_ok = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {cap_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 2"
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {cap_val} = load {sz}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {cap_ok} = icmp uge {sz} {cap_val}, {req_cap}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  call void @llvm.assume(i1 {cap_ok})").unwrap();
+        }
+    }
+
+    /// Emit `@llvm.assume` postconditions immediately after `Array[T].filled(n, val)`
+    /// so LLVM knows `arr.len == n` and `arr.cap >= n` at `opt_level >= O2`.
+    pub(crate) fn emit_array_filled_assumes(&mut self, arr_ptr: &str, expected_len: &str) {
+        if self.opts.opt_level.llvm_numeric() < 2 {
+            return;
+        }
+        let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let len_gep = self.fresh_tmp();
+        let len_val = self.fresh_tmp();
+        let len_ok = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 1"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {len_ok} = icmp eq {sz} {len_val}, {expected_len}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  call void @llvm.assume(i1 {len_ok})").unwrap();
+
+        let cap_gep = self.fresh_tmp();
+        let cap_val = self.fresh_tmp();
+        let cap_ok = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {cap_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 2"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {cap_val} = load {sz}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {cap_ok} = icmp uge {sz} {cap_val}, {expected_len}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  call void @llvm.assume(i1 {cap_ok})").unwrap();
+    }
+
+    pub(crate) fn intern_target_feature_attr(&mut self, llvm_features: &str) -> String {
+        let mut parts = vec!["nounwind".to_string()];
+        if self.opts.opt_level.is_minsize() {
+            parts.push("minsize".to_string());
+            parts.push("optsize".to_string());
+        } else if self.opts.opt_level.is_size() {
+            parts.push("optsize".to_string());
+        }
+        if self.opts.opt_level.llvm_numeric() >= 2 {
+            parts.push("\"no-trapping-math\"=\"true\"".to_string());
+        }
+        if !llvm_features.is_empty() {
+            // x86_64 SHA-NI instructions (`sha256rnds2`, `sha256msg1/2`) have no VEX encoding;
+            // mixing them with 256-bit AVX/YMM instructions (e.g. under `-O3 -mcpu=native`)
+            // triggers severe ~70-cycle AVX<->SSE transition stalls on every round.
+            // Disable AVX inside `+sha`-only functions unless AVX was explicitly requested.
+            let has_sha = llvm_features.split(',').any(|t| t == "+sha");
+            let wants_avx = llvm_features
+                .split(',')
+                .any(|t| t == "+avx" || t == "+avx2" || t.starts_with("+avx512"));
+            if self.opts.target == TargetArch::X86_64 && has_sha && !wants_avx {
+                // Keep all vector instructions 128-bit (`%xmm`) inside SHA-NI functions so
+                // 256-bit `%ymm` ops never dirty the upper YMM half before legacy non-VEX
+                // `sha256rnds2` instructions (which causes ~12x slowdown under `-O3 -mcpu=native`).
+                parts.push("\"prefer-vector-width\"=\"128\"".to_string());
+                parts.push("\"min-legal-vector-width\"=\"128\"".to_string());
+            }
+            parts.push(format!("\"target-features\"=\"{llvm_features}\""));
+        }
+        let key = parts.join(" ");
+        if let Some(&id) = self.extra_attr_map.get(&key) {
+            return format!("#{id}");
+        }
+        let id = 20 + self.extra_attr_groups.len();
+        self.extra_attr_groups.push(key.clone());
+        self.extra_attr_map.insert(key, id);
+        format!("#{id}")
+    }
+
+    pub(crate) fn has_active_cpu_feature(&self, fctx: &FnEmitCtx, feat: &str) -> bool {
+        let f_low = feat.to_ascii_lowercase();
+        if fctx
+            .active_cpu_features
+            .iter()
+            .any(|af| af.eq_ignore_ascii_case(&f_low))
+        {
+            return true;
+        }
+        // Check static CLI `--features` or `--cpu` presets
+        let tok = format!("+{f_low}");
+        self.opts
+            .features
+            .iter()
+            .any(|ft| ft.eq_ignore_ascii_case(&tok) || ft.eq_ignore_ascii_case(&f_low))
+    }
+
+}

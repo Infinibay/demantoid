@@ -1193,6 +1193,34 @@ def main -> Int64 = 0
 }
 
 #[test]
+fn sync_cfg_bench_active_only_in_bench_dm_files() {
+    let src = r###"
+module CfgBenchDemo
+
+#[cfg(bench)]
+struct OnlyInBenchBad
+  s: StrView
+end
+
+def main -> Int64 = 0
+"###;
+    let replies = run_session(vec![
+        req_initialize(1i64.into(), JsonValue::obj(vec![])),
+        notif_did_open("file:///tmp/normal.dm", src),
+        notif_did_open("file:///tmp/normal_bench.dm", src),
+    ]);
+    assert!(
+        diag_array(&replies[1]).is_empty(),
+        "#[cfg(bench)] item should be filtered out in normal.dm: {:?}",
+        replies[1]
+    );
+    assert!(
+        !diag_array(&replies[2]).is_empty(),
+        "#[cfg(bench)] item MUST be checked in *_bench.dm"
+    );
+}
+
+#[test]
 fn sync_diagnostics_utf16_column_accuracy_after_emoji() {
     let uri = "file:///tmp/utf16_diag.dm";
     // Line 2 has a 4-byte emoji (2 UTF-16 code units) in a comment or string before error token

@@ -1,0 +1,463 @@
+use demantoid_ast::*;
+use demantoid_lexer::{Token, TokenKind};
+
+use crate::parser::Parser;
+
+impl Parser {
+    pub(crate) fn parse_struct(&mut self, is_pub: bool, is_view: bool) -> Result<StructDecl, ()> {
+        self.expect(TokenKind::KwStruct, "`struct`")?;
+        let (name, _) = self.expect_ident("struct name")?;
+        let generics = self.parse_opt_generic_params()?;
+        self.skip_newlines();
+
+        let mut fields = Vec::new();
+        let mut invariants = Vec::new();
+
+        while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            let fattrs = self.parse_attributes()?;
+            if fattrs.is_empty()
+                && self.at_ident("invariant")
+                && !matches!(self.peek_at(1).kind, TokenKind::Colon)
+            {
+                self.bump();
+                invariants.push(self.parse_expr()?);
+            } else {
+                let (fname, fstart) = self.expect_ident("field name")?;
+                self.expect(TokenKind::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                let span = fattrs
+                    .first()
+                    .map_or(fstart, |a| a.span)
+                    .merge(ty.span);
+                fields.push(FieldDecl {
+                    attrs: fattrs,
+                    name: fname,
+                    ty,
+                    span,
+                });
+            }
+            self.skip_newlines();
+        }
+        self.expect(TokenKind::KwEnd, "`end` for struct")?;
+
+        Ok(StructDecl {
+            is_pub,
+            is_view,
+            name,
+            generics,
+            fields,
+            invariants,
+        })
+    }
+
+    pub(crate) fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, ()> {
+        self.expect(TokenKind::KwEnum, "`enum`")?;
+        let (name, _) = self.expect_ident("enum name")?;
+        let generics = self.parse_opt_generic_params()?;
+        self.expect(TokenKind::Eq, "`=`")?;
+        self.skip_only_newlines();
+
+        let mut variants = Vec::new();
+        loop {
+            let vattrs = self.parse_attributes()?;
+            let (vname, vstart) = self.expect_ident("enum variant name")?;
+            let mut fields = Vec::new();
+            let mut vend = vstart;
+            if matches!(self.peek_kind(), TokenKind::LParen) {
+                self.bump();
+                while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    fields.push(self.parse_type()?);
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                vend = self.expect(TokenKind::RParen, "`)`")?.span;
+            }
+            let span = vattrs.first().map_or(vstart, |a| a.span).merge(vend);
+            variants.push(EnumVariant {
+                attrs: vattrs,
+                name: vname,
+                fields,
+                span,
+            });
+            if matches!(self.peek_kind(), TokenKind::Pipe) {
+                self.bump();
+                self.skip_only_newlines();
+            } else {
+                break;
+            }
+        }
+
+        Ok(EnumDecl {
+            is_pub,
+            name,
+            generics,
+            variants,
+        })
+    }
+
+    pub(crate) fn parse_trait(&mut self, is_pub: bool) -> Result<TraitDecl, ()> {
+        self.expect(TokenKind::KwTrait, "`trait`")?;
+        let (name, _) = self.expect_ident("trait name")?;
+        let generics = self.parse_opt_generic_params()?;
+
+        if matches!(self.peek_kind(), TokenKind::Eq) {
+            self.bump();
+            let alias_target = self.parse_type()?;
+            return Ok(TraitDecl {
+                is_pub,
+                name,
+                generics,
+                alias_target: Some(alias_target),
+                methods: Vec::new(),
+            });
+        }
+
+        self.skip_newlines();
+        let mut methods = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            let mattrs = self.parse_attributes()?;
+            methods.push(self.parse_fn_with_attrs(true, mattrs)?);
+            self.skip_newlines();
+        }
+        self.expect(TokenKind::KwEnd, "`end` for trait")?;
+
+        Ok(TraitDecl {
+            is_pub,
+            name,
+            generics,
+            alias_target: None,
+            methods,
+        })
+    }
+
+    pub(crate) fn parse_impl(&mut self) -> Result<ImplDecl, ()> {
+        self.expect(TokenKind::KwImpl, "`impl`")?;
+        let generics = self.parse_opt_generic_params()?;
+        let first_ty = self.parse_type()?;
+
+        let (trait_ty, target_ty) = if matches!(self.peek_kind(), TokenKind::KwFor) {
+            self.bump();
+            let target = self.parse_type()?;
+            (Some(first_ty), target)
+        } else {
+            (None, first_ty)
+        };
+
+        if self.at_ident("via") {
+            self.bump();
+            let via = if self.at_ident("variants") {
+                self.bump();
+                ImplVia::Variants
+            } else {
+                let (field, _) = self.expect_field_ref()?;
+                ImplVia::Field(field)
+            };
+            return Ok(ImplDecl {
+                generics,
+                trait_ty,
+                target_ty,
+                via: Some(via),
+                delegates: Vec::new(),
+                methods: Vec::new(),
+            });
+        }
+
+        self.skip_newlines();
+        let mut delegates = Vec::new();
+        let mut methods = Vec::new();
+
+        while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            let mattrs = self.parse_attributes()?;
+            if self.at_ident("delegate") {
+                delegates.push(self.parse_delegate(mattrs)?);
+            } else {
+                methods.push(self.parse_fn_with_attrs(false, mattrs)?);
+            }
+            self.skip_newlines();
+        }
+        self.expect(TokenKind::KwEnd, "`end` for impl")?;
+
+        Ok(ImplDecl {
+            generics,
+            trait_ty,
+            target_ty,
+            via: None,
+            delegates,
+            methods,
+        })
+    }
+
+    pub(crate) fn parse_delegate(&mut self, attrs: Vec<Attribute>) -> Result<DelegateDecl, ()> {
+        let start = attrs
+            .first()
+            .map(|a| a.span)
+            .unwrap_or_else(|| self.peek().span);
+        self.bump(); // `delegate`
+        let mut methods = Vec::new();
+        loop {
+            self.expect(TokenKind::Colon, "`:` before delegated method symbol")?;
+            let (sym, _) = self.expect_ident_like("delegated method name")?;
+            methods.push(sym);
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if !self.at_ident("to") {
+            self.error_here("expected `to:` in `delegate` declaration");
+            return Err(());
+        }
+        self.bump();
+        self.expect(TokenKind::Colon, "`:` after `to`")?;
+        let (target_field, end) = self.expect_field_ref()?;
+        Ok(DelegateDecl {
+            attrs,
+            methods,
+            target_field,
+            span: start.merge(end),
+        })
+    }
+
+    pub(crate) fn parse_extend(&mut self) -> Result<ExtendDecl, ()> {
+        self.bump(); // `extend`
+        let target_ty = self.parse_type()?;
+        self.skip_newlines();
+        let mut methods = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            let mattrs = self.parse_attributes()?;
+            methods.push(self.parse_fn_with_attrs(false, mattrs)?);
+            self.skip_newlines();
+        }
+        self.expect(TokenKind::KwEnd, "`end` for extend")?;
+        Ok(ExtendDecl { target_ty, methods })
+    }
+
+    pub(crate) fn parse_extern_spec(&mut self) -> Result<ExternSpecDecl, ()> {
+        self.bump(); // `extern_spec`
+        self.expect(TokenKind::LParen, "`(`")?;
+        let lib_name = match self.peek().clone() {
+            Token {
+                kind: TokenKind::StringLit(s),
+                ..
+            } => {
+                self.bump();
+                s
+            }
+            other => {
+                self.error(
+                    format!("expected library name string, found {:?}", other.kind),
+                    other.span,
+                );
+                return Err(());
+            }
+        };
+        let mut link_lib = None;
+        if matches!(self.peek_kind(), TokenKind::Comma) {
+            self.bump();
+            self.skip_only_newlines();
+            if self.at_ident("link") {
+                self.bump();
+                self.expect(TokenKind::Colon, "`:` after `link`")?;
+                match self.peek().clone() {
+                    Token {
+                        kind: TokenKind::StringLit(s),
+                        ..
+                    } => {
+                        self.bump();
+                        link_lib = Some(s);
+                    }
+                    other => {
+                        self.error(
+                            format!("expected link library string, found {:?}", other.kind),
+                            other.span,
+                        );
+                        return Err(());
+                    }
+                }
+            }
+        }
+        self.expect(TokenKind::RParen, "`)`")?;
+        self.skip_newlines();
+
+        let mut methods = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            let mattrs = self.parse_attributes()?;
+            methods.push(self.parse_fn_with_attrs(true, mattrs)?);
+            self.skip_newlines();
+        }
+        self.expect(TokenKind::KwEnd, "`end` for extern_spec")?;
+        Ok(ExternSpecDecl {
+            lib_name,
+            link_lib,
+            methods,
+        })
+    }
+
+    pub(crate) fn parse_factory(&mut self, is_pub: bool) -> Result<FactoryDecl, ()> {
+        let start = self.bump().span; // `factory`
+        let (name, is_alias, target_struct) = if matches!(self.peek_kind(), TokenKind::Colon) {
+            self.bump();
+            let (alias_name, _) = self.expect_ident_like("factory alias name after `:`")?;
+            self.expect(TokenKind::Comma, "`,` after factory alias")?;
+            let (target, _) = self.expect_ident("target struct name")?;
+            (alias_name, true, target)
+        } else {
+            let (target, _) = self.expect_ident("struct name in `factory`")?;
+            (target.clone(), false, target)
+        };
+
+        let mut parent = None;
+        if matches!(self.peek_kind(), TokenKind::Comma) {
+            self.bump();
+            self.skip_only_newlines();
+            if self.at_ident("parent") {
+                self.bump();
+                self.expect(TokenKind::Colon, "`:` after `parent`")?;
+                if matches!(self.peek_kind(), TokenKind::Colon) {
+                    self.bump();
+                    let (pname, _) = self.expect_ident_like("parent factory alias")?;
+                    parent = Some(pname);
+                } else {
+                    let (pname, _) = self.expect_ident("parent factory name")?;
+                    parent = Some(pname);
+                }
+            } else {
+                self.error_here("expected `parent:` option in `factory` declaration");
+                return Err(());
+            }
+        }
+
+        self.expect(TokenKind::KwDo, "`do` for factory body")?;
+        self.skip_newlines();
+
+        let mut fields = Vec::new();
+        let mut transients = Vec::new();
+        let mut traits = Vec::new();
+        let mut after_build = Vec::new();
+
+        self.parse_factory_members(&mut fields, &mut transients, Some(&mut traits), &mut after_build)?;
+
+        let end = self.expect(TokenKind::KwEnd, "`end` for factory")?.span;
+        Ok(FactoryDecl {
+            is_pub,
+            name,
+            is_alias,
+            target_struct,
+            parent,
+            fields,
+            transients,
+            traits,
+            after_build,
+            span: start.merge(end),
+        })
+    }
+
+    pub(crate) fn parse_factory_members(
+        &mut self,
+        fields: &mut Vec<FactoryFieldDecl>,
+        transients: &mut Vec<FactoryTransientDecl>,
+        mut traits_out: Option<&mut Vec<FactoryTraitDecl>>,
+        after_build: &mut Vec<Block>,
+    ) -> Result<(), ()> {
+        while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            self.skip_newlines();
+            if matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+                break;
+            }
+            if matches!(self.peek_kind(), TokenKind::KwTrait) {
+                let tstart = self.bump().span;
+                self.expect(TokenKind::Colon, "`:` before factory trait name")?;
+                let (tname, _) = self.expect_ident_like("factory trait name")?;
+                self.expect(TokenKind::KwDo, "`do` for factory trait body")?;
+                self.skip_newlines();
+                let mut tfields = Vec::new();
+                let mut ttransients = Vec::new();
+                let mut tafter = Vec::new();
+                self.parse_factory_members(&mut tfields, &mut ttransients, None, &mut tafter)?;
+                let tend = self.expect(TokenKind::KwEnd, "`end` for factory trait")?.span;
+                if let Some(ref mut tout) = traits_out {
+                    tout.push(FactoryTraitDecl {
+                        name: tname,
+                        fields: tfields,
+                        transients: ttransients,
+                        after_build: tafter,
+                        span: tstart.merge(tend),
+                    });
+                } else {
+                    self.error("nested `trait` inside a factory trait is not allowed", tstart.merge(tend));
+                }
+            } else if self.at_ident("transient") && matches!(self.peek_at(1).kind, TokenKind::KwDo) {
+                self.bump(); // `transient`
+                self.bump(); // `do`
+                self.skip_newlines();
+                while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+                    let (tname, tspan) = self.expect_ident_like("transient parameter name")?;
+                    if matches!(self.peek_kind(), TokenKind::Eq) {
+                        self.bump();
+                    }
+                    let default = self.parse_expr()?;
+                    let sp = tspan.merge(default.span);
+                    transients.push(FactoryTransientDecl {
+                        name: tname,
+                        default,
+                        span: sp,
+                    });
+                    self.skip_newlines();
+                }
+                self.expect(TokenKind::KwEnd, "`end` for transient block")?;
+            } else if self.at_ident("sequence") && matches!(self.peek_at(1).kind, TokenKind::LParen) {
+                let sstart = self.bump().span; // `sequence`
+                self.bump(); // `(`
+                if matches!(self.peek_kind(), TokenKind::Colon) {
+                    self.bump();
+                }
+                let (fname, _) = self.expect_ident_like("sequence field name")?;
+                self.expect(TokenKind::RParen, "`)` after sequence field name")?;
+                let blk = self.parse_trailing_block()?;
+                let sp = sstart.merge(blk.span);
+                fields.push(FactoryFieldDecl {
+                    name: fname,
+                    kind: FactoryFieldKind::Sequence(blk),
+                    span: sp,
+                });
+            } else if self.at_ident("after_build")
+                && matches!(self.peek_at(1).kind, TokenKind::KwDo | TokenKind::LBrace)
+            {
+                self.bump(); // `after_build`
+                let blk = self.parse_trailing_block()?;
+                after_build.push(blk);
+            } else {
+                let (fname, fspan) = self.expect_ident_like("factory field name")?;
+                if matches!(self.peek_kind(), TokenKind::KwDo)
+                    || (matches!(self.peek_kind(), TokenKind::LBrace)
+                        && !self.looks_like_map_literal())
+                {
+                    let blk = self.parse_trailing_block()?;
+                    let sp = fspan.merge(blk.span);
+                    fields.push(FactoryFieldDecl {
+                        name: fname,
+                        kind: FactoryFieldKind::LazyBlock(blk),
+                        span: sp,
+                    });
+                } else {
+                    if matches!(self.peek_kind(), TokenKind::Eq) {
+                        self.bump();
+                    }
+                    let val = self.parse_expr()?;
+                    let sp = fspan.merge(val.span);
+                    fields.push(FactoryFieldDecl {
+                        name: fname,
+                        kind: FactoryFieldKind::Expr(val),
+                        span: sp,
+                    });
+                }
+            }
+            self.skip_newlines();
+        }
+        Ok(())
+    }
+}

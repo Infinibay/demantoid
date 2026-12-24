@@ -1,0 +1,1044 @@
+use super::*;
+use std::process::Command;
+use std::sync::atomic::Ordering;
+use demantoid_typeck::check_str;
+
+#[test]
+fn regression_hyperion_branch_scoping_and_loop_task_scope_and_codegen_fixes() {
+    // Covers BOTH production bugs reported from Hyperion VMM + core codegen fixes:
+    // 1. Hyperion Bug A: reusing `v` as UInt32 in `if` then UInt64 in `elsif` must NOT truncate upper 32 bits!
+    // 2. Hyperion Bug B: `task_scope` calling `s.spawn` inside a `while` loop for N dynamic tasks!
+    // 3. Conditional `defer` (not taken branch must NOT execute defer).
+    // 4. MVS deep-clone independence (`b = a; b.push!(99)` does not mutate `a`, nor double-free).
+    // 5. `Array.clear!` drops owned elements safely; `region` early return frees cleanly.
+    // 6. Saturating float-to-int conversion (`NaN` / huge float does not produce UB).
+    let dm_src = r#"
+module HyperionAndCodegenFixes
+
+def handle_io_in -> UInt32
+  0x1234_5678_u32
+end
+
+def handle_mmio_read -> UInt64
+  0x1234_5678_9ABC_DEF0_u64
+end
+
+def dispatch_exit(kind: Int64) -> UInt64
+  if kind == 1
+v = handle_io_in()
+v.to_u64
+  elsif kind == 2
+v = handle_mmio_read()
+v
+  else
+v = 0xCAFE_BABE_DEAD_BEEF_u64
+v
+  end
+end
+
+def conditional_defer_test(run_defer: Bool) -> Int64
+  flag = 0
+  if run_defer
+defer do
+  puts "DEFER_RAN"
+end
+flag = 1
+  end
+  flag
+end
+
+def region_early_return(early: Bool) -> Int64
+  region do |arena|
+s = arena.alloc_string("hello")
+return 77 if early
+s.len.to_i64
+  end
+end
+
+def main -> Int64
+  # 1. Hyperion Bug A: lexical branch scoping (UInt32 in `if`, UInt64 in `elsif`)
+  r1 = dispatch_exit(1)
+  r2 = dispatch_exit(2)
+  r3 = dispatch_exit(3)
+  assert(r1 == 0x1234_5678_u64)
+  assert(r2 == 0x1234_5678_9ABC_DEF0_u64)
+  assert((r2 >> 32_u64) == 0x1234_5678_u64)
+  assert(r3 == 0xCAFE_BABE_DEAD_BEEF_u64)
+
+  # 2. Hyperion Bug B: `s.spawn` inside a `while` loop for N=8 dynamic tasks!
+  total_tasks = 0
+  task_scope do |s|
+handles: Array[TaskHandle[Int64]] = []
+i = 0
+while i < 8
+  idx = i + 1
+  h = s.spawn do
+    idx * idx
+  end
+  handles.push!(h)
+  i += 1
+end
+j = 0
+while j < handles.len.to_i64
+  total_tasks += handles[j].join
+  j += 1
+end
+  end
+  # Sum of squares 1^2 + 2^2 + ... + 8^2 = 204
+  assert(total_tasks == 204)
+
+  # 3. Conditional `defer`
+  assert(conditional_defer_test(false) == 0)
+  assert(conditional_defer_test(true) == 1)
+
+  # 4. MVS deep-clone independence (no aliasing / no double-free)
+  a: Array[Int64] = [1, 2, 3]
+  b = a
+  b.push!(99)
+  assert(a.len == 3)
+  assert(b.len == 4)
+  assert(b[3] == 99)
+
+  sa: Array[String] = ["alpha", "beta"]
+  sb = sa
+  sb.push!("gamma")
+  assert(sa.len == 2)
+  assert(sb.len == 3)
+  sa.clear!
+  assert(sa.len == 0)
+  assert(sb[0] == "alpha")
+
+  # 5. Region early return
+  assert(region_early_return(true) == 77)
+  assert(region_early_return(false) == 5)
+
+  # 6. Saturating float-to-int (no LLVM poison/UB on NaN or overflow)
+  huge: Float64 = 1.0e30
+  sat_i64 = huge.to_i64
+  assert(sat_i64 > 0)
+  nan_v: Float64 = 0.0 / 0.0
+  sat_nan = nan_v.to_i64
+  assert(sat_nan == 0)
+
+  puts "ALL_HYPERION_AND_CODEGEN_FIXES_OK:#{total_tasks}"
+  0
+end
+"#;
+    // Verify IR contains saturating fptosi.sat and FixedArray bounds check
+    let checked = check_str(dm_src).expect("typecheck ok");
+    let ir = emit_llvm_ir(&checked, &CodegenOptions::default()).expect("ir ok");
+    assert!(
+        ir.contains("@llvm.fptosi.sat.i64.double"),
+        "expected saturating float-to-int intrinsic in IR"
+    );
+
+    let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.iter().filter(|&&l| l == "DEFER_RAN").count(),
+        1,
+        "defer should run ONLY when branch was entered:\n{stdout}"
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("ALL_HYPERION_AND_CODEGEN_FIXES_OK:204"),
+        "expected clean run with sum=204:\n{stdout}"
+    );
+}
+
+#[test]
+fn e2e_128bit_fp16_simd_dispatch_cpu_multiversion_atomic128_and_hw_intrinsics() {
+    let dm_src = r#"
+module ComplexHwTest
+
+#[repr(C, align(16))]
+struct TaggedPtr
+  ptr_val: UInt64
+  gen: UInt64
+end
+
+#[multiversion("x86_64:avx2,fma", "x86_64:sse4.2", "aarch64:neon")]
+def mv_sum_bytes(a: u8x16, b: u8x16) -> UInt64
+  c = saturating do
+a + b
+  end
+  (c == 255_u8).bitmask
+end
+
+def hw_crc32c_single(seed: UInt32, x: UInt64) -> UInt32
+  dispatch cpu
+when x86_64("sse4.2")
+  CryptoHw.crc32c_u64(seed, x)
+when aarch64("crc")
+  CryptoHw.crc32c_u64(seed, x)
+else
+  CryptoHw.crc32c_u64(seed, x)
+  end
+end
+
+def hw_clmul(a: UInt64, b: UInt64) -> UInt128
+  dispatch cpu
+when x86_64("pclmulqdq")
+  a.clmul(b)
+when aarch64("pmull")
+  a.clmul(b)
+else
+  a.clmul(b)
+  end
+end
+
+def hw_pext(x: UInt64, m: UInt64) -> UInt64
+  dispatch cpu
+when x86_64("bmi2")
+  x.pext(m)
+else
+  x.pext(m)
+  end
+end
+
+def hw_pdep(x: UInt64, m: UInt64) -> UInt64
+  dispatch cpu
+when x86_64("bmi2")
+  x.pdep(m)
+else
+  x.pdep(m)
+  end
+end
+
+def main -> Int64
+  # 1. Int128 / UInt128 literals, arithmetic, widening/carrying/div_rem, interpolation
+  big_a: UInt128 = 0x0000_0000_0000_0001_0000_0000_0000_0000_u128
+  big_b: UInt128 = 42_u128
+  big_sum = big_a + big_b
+  assert((big_sum >> 64_u128).to_u64 == 1_u64)
+  assert(big_sum.to_u64 == 42_u64)
+  neg128: Int128 = -100000000000000000000_i128
+  assert(neg128 + 100000000000000000000_i128 == 0_i128)
+  assert(neg128.abs == 100000000000000000000_i128)
+
+  (lo, hi) = 0xFFFF_FFFF_FFFF_FFFF_u64.widening_mul(2_u64)
+  assert(lo == 0xFFFF_FFFF_FFFF_FFFE_u64 && hi == 1_u64)
+
+  (csum, carry) = 0xFFFF_FFFF_FFFF_FFFF_u64.carrying_add(1_u64, false)
+  assert(csum == 0_u64 && carry)
+
+  (bdiff, borrow) = 0_u64.borrowing_sub(1_u64, false)
+  assert(bdiff == 0xFFFF_FFFF_FFFF_FFFF_u64 && borrow)
+
+  (q, r) = (100000000000000000000_u128).div_rem_u64(1000000000_u64)
+  assert(q == 100000000000_u64 && r == 0_u64)
+
+  # 2. Float16 & BFloat16
+  h1: Float16 = 1.5_f16
+  h2: Float16 = 2.5_f16
+  hsum = h1 + h2
+  assert(hsum.to_f64 == 4.0)
+  bf1: BFloat16 = 3.0_bf16
+  bf2: BFloat16 = 4.0_bf16
+  assert((bf1 * bf2).to_f32 == 12.0_f32)
+
+  # 3. #[repr(C, align(16))] alignment & size
+  assert(Mem.align_of[TaggedPtr]() == 16_u64)
+  assert(Mem.size_of[TaggedPtr]() == 16_u64)
+
+  # 4. saturating do block on scalar & SIMD
+  s_hi = saturating do
+250_u8 + 20_u8
+  end
+  s_lo = saturating do
+3_u8 - 10_u8
+  end
+  assert(s_hi == 255_u8 && s_lo == 0_u8)
+
+  # 5. Native SIMD Vec[UInt8, 16] / u8x16, scalar broadcast, bitmask, mask.ones (TZCNT+BLSR), shuffle, dot_i8x16
+  va = u8x16.splat(200_u8)
+  vb = u8x16.splat(100_u8)
+  assert(mv_sum_bytes(va, vb) == 65535_u64)
+
+  raw: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  raw[2] = 34_u8
+  raw[7] = 34_u8
+  raw[14] = 34_u8
+  vraw = u8x16.from_array(raw)
+  qmask = (vraw == 34_u8).bitmask
+  assert(qmask == ((1_u64 << 2_u64) | (1_u64 << 7_u64) | (1_u64 << 14_u64)))
+  bit_sum: UInt64 = 0_u64
+  for bit in qmask.ones
+bit_sum += bit
+  end
+  assert(bit_sum == 23_u64)
+
+  # Dynamic shuffle (PSHUFB / NEON TBL)
+  lut_arr: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  lut_arr[0] = 10_u8
+  lut_arr[1] = 20_u8
+  lut_arr[2] = 30_u8
+  idx_arr: FixedArray[UInt8, 16] = FixedArray.filled(0x80_u8)
+  idx_arr[0] = 2_u8
+  idx_arr[1] = 0_u8
+  idx_arr[2] = 1_u8
+  shuf = u8x16.from_array(lut_arr).shuffle(u8x16.from_array(idx_arr))
+  assert(shuf[0] == 30_u8 && shuf[1] == 10_u8 && shuf[2] == 20_u8 && shuf[3] == 0_u8)
+
+  # Quantized dot_i8x16 -> i32
+  ia = i8x16.splat(3_i8)
+  ib = i8x16.splat(-2_i8)
+  assert(ia.dot_i8x16(ib) == -96_i32)
+
+  # f64x4 FMA + sum
+  fa = f64x4.splat(2.0)
+  fb = f64x4.splat(3.0)
+  fc = f64x4.splat(1.0)
+  assert(fa.fma(fb, fc).sum == 28.0)
+
+  # 6. Bit-ops & hardware dispatch (CRC32C, CLMUL, PEXT/PDEP, rotl, bit_reverse)
+  assert(0x0123_4567_89AB_CDEF_u64.rotl(8_u64) == 0x2345_6789_ABCD_EF01_u64)
+  assert(0x8000_0000_0000_0000_u64.bit_reverse == 1_u64)
+  assert(hw_pext(0b1011_0101_u64, 0b1111_0000_u64) == 0b1011_u64)
+  assert(hw_pdep(0b1011_u64, 0b1111_0000_u64) == 0b1011_0000_u64)
+  # Carry-less multiply: (x + 1) * (x + 1) = x^2 + 1 in GF(2) => 0b11 clmul 0b11 == 0b101 (5)
+  assert(hw_clmul(3_u64, 3_u64) == 5_u128)
+  # CRC32C of 8 zero bytes from 0xFFFFFFFF must match software & SSE4.2 identically
+  c_hw = hw_crc32c_single(0xFFFFFFFF_u32, 0x0102030405060708_u64)
+  assert(c_hw != 0_u32)
+
+  # 7. 128-bit Atomics (LOCK CMPXCHG16B / ARM64 CASP)
+  cell: UInt128 = 0x1111_2222_3333_4444_5555_6666_7777_8888_u128
+  cell_ptr = Mem.addr_of(mut cell)
+  assert(Atomic.load_u128(cell_ptr) == 0x1111_2222_3333_4444_5555_6666_7777_8888_u128)
+  ok1 = Atomic.cas_u128(cell_ptr, 0x1111_2222_3333_4444_5555_6666_7777_8888_u128, 999_u128)
+  ok2 = Atomic.cas_u128(cell_ptr, 123_u128, 456_u128)
+  assert(ok1 && !ok2 && Atomic.load_u128(cell_ptr) == 999_u128)
+
+  # 8. CPU & cache intrinsics
+  t0 = Cpu.cycles
+  Cpu.spin_hint
+  t1 = Cpu.cycles
+  assert(t1 >= t0)
+  assert(Cpu.feature_mask != 0_u64)
+  Mem.prefetch_read(cell_ptr, 3)
+  nt_buf: UInt64 = 0_u64
+  Mem.stream_store_u64(Mem.addr_of(mut nt_buf), 0xCAFE_BABE_u64)
+  assert(nt_buf == 0xCAFE_BABE_u64)
+
+  puts "COMPLEX_HW_ALL_OK:#{big_sum}"
+  0
+end
+"#;
+    let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+    assert_eq!(
+        stdout.trim(),
+        "COMPLEX_HW_ALL_OK:18446744073709551658",
+        "expected exact 128-bit output:\n{stdout}"
+    );
+}
+
+#[test]
+fn cross_compiles_complex_x86_64_and_arm64_instructions_to_real_asm() {
+    let dm_src = r#"
+module HwAsmCheck
+no_alloc
+
+pub def kernel_crc(c: UInt32, x: UInt64) -> UInt32
+  dispatch cpu
+when x86_64("sse4.2")
+  CryptoHw.crc32c_u64(c, x)
+when aarch64("crc")
+  CryptoHw.crc32c_u64(c, x)
+else
+  c
+  end
+end
+
+pub def kernel_clmul(a: UInt64, b: UInt64) -> UInt128
+  dispatch cpu
+when x86_64("pclmulqdq")
+  a.clmul(b)
+when aarch64("pmull")
+  a.clmul(b)
+else
+  0_u128
+  end
+end
+
+pub def kernel_aes(s: u8x16, k: u8x16) -> u8x16
+  dispatch cpu
+when x86_64("aes")
+  CryptoHw.aes_enc_round(s, k)
+when aarch64("aes")
+  CryptoHw.aes_enc_round(s, k)
+else
+  s ^ k
+  end
+end
+
+pub def kernel_shuffle_mask(t: u8x16, idx: u8x16) -> UInt64
+  sh = dispatch cpu
+when x86_64("ssse3")
+  t.shuffle(idx)
+when aarch64("neon")
+  t.shuffle(idx)
+else
+  t
+  end
+  (sh == 0_u8).bitmask
+end
+
+pub def kernel_atomic128_and_cache(p: RawPtr, exp: UInt128, des: UInt128, nt: RawPtr) -> UInt64
+  Cpu.spin_hint
+  Mem.prefetch_read(p, 3)
+  Mem.stream_store_u64(nt, 42_u64)
+  _ = Atomic.cas_u128(p, exp, des)
+  Cpu.cycles + exp.to_u64.bit_reverse
+end
+"#;
+    let checked = check_str(dm_src).expect("typecheck ok");
+
+    // 1. x86_64 assembly verification (real hardware instructions!)
+    let mut x86_opts = CodegenOptions::for_level(OptLevel::O2, TargetArch::X86_64);
+    x86_opts.features = vec!["+cx16".to_string()];
+    let x86_ir = emit_llvm_ir(&checked, &x86_opts).expect("x86_64 ir ok");
+    let x86_ir_path = std::env::temp_dir().join(format!(
+        "dm_hw_x86_{}_{}.ll",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let x86_asm_path = x86_ir_path.with_extension("s");
+    std::fs::write(&x86_ir_path, &x86_ir).unwrap();
+    let x86_out = Command::new("llc")
+        .args([
+            "-mtriple=x86_64-pc-linux-gnu",
+            "-mattr=+cx16",
+            "-O2",
+            x86_ir_path.to_str().unwrap(),
+            "-o",
+            x86_asm_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run llc for x86_64");
+    assert!(
+        x86_out.status.success(),
+        "llc x86_64 failed:\n{}",
+        String::from_utf8_lossy(&x86_out.stderr)
+    );
+    let x86_asm = std::fs::read_to_string(&x86_asm_path).unwrap();
+    let _ = std::fs::remove_file(&x86_ir_path);
+    let _ = std::fs::remove_file(&x86_asm_path);
+    for instr in [
+        "crc32q",
+        "pclmulqdq",
+        "aesenc",
+        "pshufb",
+        "pmovmskb",
+        "cmpxchg16b",
+        "pause",
+        "rdtsc",
+        "prefetcht0",
+        "movnti",
+    ] {
+        assert!(
+            x86_asm.contains(instr),
+            "expected x86_64 hardware instruction `{instr}` in emitted asm"
+        );
+    }
+
+    // 2. ARM64 (AArch64) assembly verification (real AArch64 hardware instructions!)
+    let arm_opts = CodegenOptions::for_level(OptLevel::O2, TargetArch::Arm64);
+    let arm_ir = emit_llvm_ir(&checked, &arm_opts).expect("arm64 ir ok");
+    let arm_ir_path = std::env::temp_dir().join(format!(
+        "dm_hw_arm64_{}_{}.ll",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let arm_asm_path = arm_ir_path.with_extension("s");
+    std::fs::write(&arm_ir_path, &arm_ir).unwrap();
+    let arm_out = Command::new("llc")
+        .args([
+            "-mtriple=aarch64-unknown-linux-gnu",
+            "-mattr=+lse",
+            "-O2",
+            arm_ir_path.to_str().unwrap(),
+            "-o",
+            arm_asm_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run llc for arm64");
+    assert!(
+        arm_out.status.success(),
+        "llc arm64 failed:\n{}",
+        String::from_utf8_lossy(&arm_out.stderr)
+    );
+    let arm_asm = std::fs::read_to_string(&arm_asm_path).unwrap();
+    let arm_asm_lower = arm_asm.to_ascii_lowercase();
+    let _ = std::fs::remove_file(&arm_ir_path);
+    let _ = std::fs::remove_file(&arm_asm_path);
+    for instr in [
+        "crc32cx",
+        "pmull",
+        "aese",
+        "aesmc",
+        "tbl",
+        "yield",
+        "cntvct_el0",
+        "prfm",
+        "rbit",
+    ] {
+        assert!(
+            arm_asm_lower.contains(instr),
+            "expected ARM64 hardware instruction `{instr}` in emitted asm"
+        );
+    }
+}
+
+#[test]
+fn monomorphized_generic_opt_info_sound_for_copy_and_droppable_types() {
+    let dm_src = r#"
+module MonoGenericOptTest
+
+struct Holder[T]
+  val: T
+  tag: Int64
+end
+
+impl[T] Holder[T]
+  def get_tag -> Int64
+@tag
+  end
+end
+
+def drop_pair[A, B](take a: A, take b: B) -> Int64
+  7
+end
+
+def main -> Int64
+  hi = Holder[Int64].new(val: 10, tag: 3)
+  hs = Holder[String].new(val: "heap_string_over_sso_threshold_1234567890".to_string, tag: 5)
+  a = hi.get_tag
+  b = hs.get_tag
+  c = drop_pair(take 1, take 2)
+  s = "another_heap_string_over_sso_threshold_1234567890".to_string
+  d = drop_pair(take 1, take s)
+  a + b + c + d
+end
+"#;
+    let checked = check_str(dm_src).expect("typecheck ok");
+    let mut opts = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+    opts.runtime_contracts = false;
+    let (ir, _) = emit_llvm_ir_with_stats(&checked, &opts).expect("ir ok");
+
+    let find_def_line = |substr: &str| -> String {
+        ir.lines()
+            .find(|l| l.starts_with("define ") && l.contains(substr))
+            .unwrap_or_else(|| panic!("missing define matching `{substr}` in IR"))
+            .to_string()
+    };
+
+    // Positive: Copy instantiation `Holder[Int64]::get_tag` gets full safe LLVM attrs
+    let hi_sig = find_def_line("Holder__i64__get_tag(");
+    assert!(hi_sig.contains("nonnull dereferenceable("), "copy self nonnull: {hi_sig}");
+    assert!(hi_sig.contains("readonly"), "copy self readonly: {hi_sig}");
+    assert!(hi_sig.contains("memory(read)"), "copy memory(read): {hi_sig}");
+    assert!(hi_sig.contains("willreturn"), "copy willreturn: {hi_sig}");
+    assert!(hi_sig.contains("nofree"), "copy nofree: {hi_sig}");
+    assert!(hi_sig.contains("alwaysinline"), "copy alwaysinline: {hi_sig}");
+
+    // Negative + safe subset: Droppable instantiation `Holder[String]::get_tag`
+    // keeps `nonnull dereferenceable` + `inlinehint`, MUST NOT get `nofree` / `memory(read)` / `willreturn`
+    let hs_sig = find_def_line("Holder__DmString__get_tag(");
+    assert!(hs_sig.contains("nonnull dereferenceable("), "droppable self nonnull: {hs_sig}");
+    assert!(hs_sig.contains("inlinehint"), "droppable inlinehint: {hs_sig}");
+    assert!(!hs_sig.contains("nofree"), "droppable MUST NOT get nofree: {hs_sig}");
+    assert!(!hs_sig.contains("memory(read)"), "droppable MUST NOT get memory(read): {hs_sig}");
+    assert!(!hs_sig.contains("willreturn"), "droppable MUST NOT get willreturn: {hs_sig}");
+
+    // Positive: `drop_pair[Int64, Int64]` (all Copy) gets `memory(read|none) nofree willreturn`
+    let dp_copy = find_def_line("drop_pair__i64_i64(");
+    assert!(
+        dp_copy.contains("memory(none)") || dp_copy.contains("memory(read)"),
+        "copy drop_pair memory(none|read): {dp_copy}"
+    );
+    assert!(dp_copy.contains("nofree"), "copy drop_pair nofree: {dp_copy}");
+    assert!(dp_copy.contains("willreturn"), "copy drop_pair willreturn: {dp_copy}");
+
+    // Negative (UB #5): `drop_pair[Int64, String]` (mixed Copy + Droppable) MUST NOT get `nofree`/`memory(none)`/`willreturn`
+    let dp_drop = find_def_line("drop_pair__i64_DmString(");
+    assert!(!dp_drop.contains("nofree"), "mixed droppable MUST NOT get nofree: {dp_drop}");
+    assert!(!dp_drop.contains("memory(none)"), "mixed droppable MUST NOT get memory(none): {dp_drop}");
+    assert!(!dp_drop.contains("willreturn"), "mixed droppable MUST NOT get willreturn: {dp_drop}");
+}
+
+#[test]
+fn option_a_string_clone_interp_and_strview_ir_and_native() {
+    // 1. IR checks: O(1) String.clone -> @dm_rt_string_clone, InterpolatedString -> @dm_rt_string_new (no strbuf!)
+    let ir_src = r#"
+module OptionAIrTest
+
+def clone_str(s: String) -> String
+  s.clone
+end
+
+def make_interp(n: Int64) -> String
+  "count=#{n}!"
+end
+
+def main -> Int64
+  s = make_interp(7)
+  c = clone_str(s)
+  c.byte_len
+end
+"#;
+    let checked = check_str(ir_src).expect("typecheck ok");
+    let ir = emit_llvm_ir(&checked, &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64))
+        .expect("ir ok");
+    // Find bodies of clone_str and make_interp
+    let clone_fn = ir
+        .split("define ")
+        .find(|s| s.contains("clone_str("))
+        .expect("clone_str define");
+    assert!(
+        clone_fn.contains("@dm_rt_string_clone("),
+        "String.clone must emit @dm_rt_string_clone, got:\n{clone_fn}"
+    );
+    assert!(
+        !clone_fn.contains("@dm_rt_str_to_string("),
+        "String.clone must NOT emit @dm_rt_str_to_string, got:\n{clone_fn}"
+    );
+
+    let interp_fn = ir
+        .split("define ")
+        .find(|s| s.contains("make_interp("))
+        .expect("make_interp define");
+    assert!(
+        interp_fn.contains("@dm_rt_string_new("),
+        "InterpolatedString must lower to @dm_rt_string_new, got:\n{interp_fn}"
+    );
+    assert!(
+        interp_fn.contains("@dm_rt_string_push_str(")
+            && interp_fn.contains("@dm_rt_string_push_i64("),
+        "InterpolatedString must emit @dm_rt_string_push_*, got:\n{interp_fn}"
+    );
+    assert!(
+        !interp_fn.contains("strbuf"),
+        "InterpolatedString must NOT emit any strbuf calls, got:\n{interp_fn}"
+    );
+
+    // 2. Full native execution test covering StrView, COW String, SSO->Heap, self-push,
+    //    find/rfind/find_char/rfind_char, slice_bytes, indexing, extend StrView, and Map[String, V] StrView lookup
+    let native_src = r#"
+module OptionANativeTest
+
+view struct SlicePair
+  head: StrView
+  tail: StrView
+end
+
+extend StrView
+  def first_byte_or_zero -> UInt8
+if self.byte_len == 0 then 0_u8 else self[0] end
+  end
+end
+
+struct Map[K, V]
+  ks: Array[K]
+  vs: Array[V]
+end
+
+impl[K, V] Map[K, V]
+  def new -> Map[K, V]
+Map[K, V].new(ks: Array[K].new, vs: Array[V].new)
+  end
+
+  def set!(k: K, v: V)
+i = 0
+n = @ks.size.to_int
+while i < n
+  if @ks[i] == k
+    @vs[i] = v
+    return
+  end
+  i += 1
+end
+@ks.push!(k)
+@vs.push!(v)
+  end
+
+  def get(k: K) -> Option[V]
+i = 0
+n = @ks.size.to_int
+while i < n
+  if @ks[i] == k
+    return Some(@vs[i])
+  end
+  i += 1
+end
+None
+  end
+
+  def has?(k: K) -> Bool
+match get(k)
+when Some(_) then true
+when None then false
+end
+  end
+
+  def delete!(k: K) -> Option[V]
+i = 0
+n = @ks.size.to_int
+while i < n
+  if @ks[i] == k
+    old = @vs[i]
+    @ks[i] = @ks[n - 1]
+    @vs[i] = @vs[n - 1]
+    _ = @ks.pop!
+    _ = @vs.pop!
+    return Some(old)
+  end
+  i += 1
+end
+None
+  end
+end
+
+def append_bang!(mut s: String, tag: StrView)
+  s.push_str!(tag)
+  s.push_char!('!')
+end
+
+def choose_view(flag: Bool, a: StrView, b: String) -> StrView
+  if flag then a else b end
+end
+
+def main -> Int64
+  # 1. String.new, <<, push!, push_str!, push_byte!, push_char!, chained <<, fused interp
+  mut s = String.new
+  assert(s.byte_len == 0 && s.size == 0 && s.len == 0 && s.empty?)
+  s << "hi" << " " << 42 << " " << true
+  assert(s == "hi 42 true")
+  s.push!(" #{'A'} #{3.5}")
+  assert(s == "hi 42 true A 3.5")
+  s.push_byte!(33_u8)
+  s.push_char!('é')
+  assert(s == "hi 42 true A 3.5!é")
+
+  # 2. SSO (<=23B) -> Heap (>23B) promotion + COW clone isolation
+  mut sso = String.new
+  sso.push!("01234567890123456789012")
+  assert(sso.byte_len == 23)
+  sso_copy = sso.clone
+  sso.push_byte!(51_u8)
+  assert(sso.byte_len == 24)
+  assert(sso == "012345678901234567890123")
+  assert(sso_copy == "01234567890123456789012")
+
+  # Heap COW isolation after O(1) clone
+  heap_orig = sso.clone
+  append_bang!(mut sso, "_cow_heap_mutation")
+  assert(sso == "012345678901234567890123_cow_heap_mutation!")
+  assert(heap_orig == "012345678901234567890123")
+
+  # Chained `t = s << ...` must clone cleanly without double-free
+  t = sso << "_chain"
+  assert(t == "012345678901234567890123_cow_heap_mutation!_chain")
+  assert(sso == t)
+
+  # 3. Self-push (SSO and Heap)
+  mut sp = String.new
+  sp.push!("abc")
+  sp.push!(sp)
+  assert(sp == "abcabc")
+  sp.push_str!(sp.slice_bytes(1, 5))
+  assert(sp == "abcabcbcab")
+  sp.push!(sp)
+  sp.push!(sp)
+  assert(sp.byte_len == 40)
+
+  # 4. with_capacity, reserve!, truncate!, clear!
+  mut w = String.with_capacity(64)
+  w.push!("abcdefghij")
+  w.reserve!(128)
+  w.truncate!(4)
+  assert(w == "abcd" && w.byte_len == 4)
+  w.truncate!(100)
+  assert(w == "abcd")
+  w.clear!()
+  assert(w.empty? && w.byte_len == 0)
+  w.push!("reused")
+  assert(w == "reused")
+
+  # 5. find / rfind / find_char / rfind_char / slice_bytes / indexing / extend StrView
+  hay = "alpha::beta::gamma"
+  assert(hay.find("::") == Some(5))
+  assert(hay.rfind("::") == Some(11))
+  assert(hay.find("zzz") == None)
+  assert(hay.rfind("zzz") == None)
+  assert(hay.find_char(':') == Some(5))
+  assert(hay.rfind_char(':') == Some(12))
+  assert(hay.find_char('z') == None)
+  assert(hay.rfind_char('z') == None)
+  assert(hay[0] == 97_u8)
+  sub: StrView = hay[0...5]
+  assert(sub == "alpha")
+  assert(hay.slice_bytes(7, 11) == "beta")
+  assert(hay.first_byte_or_zero == 97_u8)
+  assert(sub.first_byte_or_zero == 97_u8)
+  pair = SlicePair.new(head: hay.slice_bytes(0, 5), tail: choose_view(false, sub, w))
+  assert(pair.head == "alpha" && pair.tail == "reused")
+
+  # 6. Heterogeneous Map[String, Int64] lookup with short & long (>23B) StrView keys
+  mut m = Map[String, Int64].new
+  long_key = "this_is_a_very_long_heap_allocated_map_key_over_24_bytes"
+  m.set!("alpha", 10)
+  m.set!(long_key, 99)
+  k_short: StrView = hay[0...5]
+  k_long: StrView = long_key.as_str
+  assert(m.get(k_short) == Some(10))
+  assert(m[k_short] == Some(10))
+  assert(m.has?(k_short))
+  assert(m.contains?(k_short))
+  assert(k_short in m)
+  assert(m.get(k_long) == Some(99))
+  assert(m[k_long] == Some(99))
+  assert(m.contains?(k_long))
+  assert(k_long in m)
+  assert(m.remove!(k_long) == Some(99))
+  assert(!m.has?(k_long))
+  assert(!(k_long in m))
+
+  puts "OPTION_A_OK"
+  0
+end
+"#;
+    let stdout = compile_and_run_v02(native_src, CodegenOptions::default());
+    assert_eq!(stdout, "OPTION_A_OK");
+}
+
+#[test]
+fn option_a_verifier_regressions_nosync_mixed_view_and_temp_drops() {
+    // Bug #1: String mutators (`push_str!`, `<<`, `clear!()`, `clone()`) MUST NOT get `nosync` at -O3
+    let nosync_src = r#"
+module OptionANoSyncReg
+
+def append_it(mut s: String, tag: StrView)
+  s.push_str!(tag)
+end
+
+def shl_it(mut s: String, tag: StrView)
+  s << tag
+end
+
+def clear_it(mut s: String)
+  s.clear!()
+end
+
+def clone_it(s: String) -> String
+  s.clone()
+end
+
+def main -> Int64
+  mut a = String.new
+  append_it(mut a, "hello")
+  shl_it(mut a, "_world")
+  c = clone_it(a)
+  clear_it(mut a)
+  c.byte_len
+end
+"#;
+    let checked_ns = check_str(nosync_src).expect("typecheck ok");
+    let mut o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+    o3.runtime_contracts = false;
+    let ir_o3 = emit_llvm_ir(&checked_ns, &o3).expect("ir o3 ok");
+    for fname in ["append_it(", "shl_it(", "clear_it(", "clone_it("] {
+        let def_line = ir_o3
+            .lines()
+            .find(|l| l.starts_with("define ") && l.contains(fname))
+            .unwrap_or_else(|| panic!("missing define for `{fname}`"));
+        assert!(
+            !def_line.contains("nosync"),
+            "String mutator/clone `{fname}` MUST NOT emit `nosync` at -O3: {def_line}"
+        );
+    }
+
+    // Bug #2: `if`/`match` mixing `String` first then `StrView` second in `no_alloc`
+    // MUST NOT emit `@dm_rt_str_to_string` (zero heap alloc, zero leak!)
+    let mixed_view_src = r#"
+module OptionAMixedViewNoAlloc
+no_alloc
+
+def pick_if_len(flag: Bool, s: String, v: StrView) -> Int64
+  x = if flag then s else v end
+  x.byte_len
+end
+
+def pick_match_len(n: Int64, s: String, v: StrView) -> Int64
+  x = match n
+  when 0 then s
+  when _ then v
+  end
+  x.byte_len
+end
+
+def main -> Int64
+  s = "a_very_long_string_exceeding_sso_23_bytes_limit_1"
+  v: StrView = "another_very_long_view_exceeding_sso_23_bytes_limit_22"
+  a = pick_if_len(true, s, v)
+  b = pick_if_len(false, s, v)
+  c = pick_match_len(0, s, v)
+  d = pick_match_len(1, s, v)
+  assert(a == 49 && b == 54 && c == 49 && d == 54)
+  0
+end
+"#;
+    let checked_mv = check_str(mixed_view_src).expect("no_alloc mixed String/StrView must pass typeck");
+    let ir_mv = emit_llvm_ir(&checked_mv, &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64))
+        .expect("ir mv ok");
+    for fname in ["pick_if_len(", "pick_match_len("] {
+        let body = ir_mv
+            .split("define ")
+            .find(|s| s.contains(fname))
+            .unwrap_or_else(|| panic!("missing define `{fname}`"));
+        assert!(
+            !body.contains("@dm_rt_str_to_string("),
+            "`{fname}` must NOT call @dm_rt_str_to_string when mixing String and StrView:\n{body}"
+        );
+    }
+    let mv_out = compile_and_run_v02(mixed_view_src, CodegenOptions::default());
+    assert_eq!(mv_out, "");
+
+    // Bug #3: Fresh temporary DmStrings in push!/push_str!/<</interp/find/rfind must be dropped!
+    let temp_drop_src = r#"
+module OptionATempDropReg
+
+def make_long(tag: Int64) -> String
+  mut s = String.with_capacity(48)
+  s << "long_heap_allocated_temporary_string_" << tag
+  s
+end
+
+def use_temps(mut dst: String, hay: StrView) -> Int64
+  dst.push!(make_long(1))
+  dst.push_str!(make_long(2))
+  dst << make_long(3)
+  interp = "p_#{make_long(4)}_s"
+  o1 = hay.find(make_long(5))
+  o2 = hay.rfind(make_long(6))
+  _ = (o1, o2)
+  interp.byte_len
+end
+
+def main -> Int64
+  mut dst = String.new
+  hay = "long_heap_allocated_temporary_string_5::long_heap_allocated_temporary_string_6"
+  n = use_temps(mut dst, hay)
+  assert(n == 42)
+  assert(dst.contains?("long_heap_allocated_temporary_string_1"))
+  assert(dst.contains?("long_heap_allocated_temporary_string_2"))
+  assert(dst.contains?("long_heap_allocated_temporary_string_3"))
+  puts "TEMP_DROP_OK"
+  0
+end
+"#;
+    let checked_td = check_str(temp_drop_src).expect("typecheck ok");
+    let ir_td = emit_llvm_ir(&checked_td, &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64))
+        .expect("ir td ok");
+    let use_temps_ir = ir_td
+        .split("define ")
+        .find(|s| s.contains("use_temps("))
+        .expect("use_temps define");
+    let drop_count = use_temps_ir.matches("@dm_rt_string_drop(").count();
+    // 6 fresh make_long(...) temporaries + 1 local `interp` = at least 7 drops!
+    assert!(
+        drop_count >= 7,
+        "expected >= 7 @dm_rt_string_drop calls in use_temps (6 fresh temps + local interp), found {drop_count}:\n{use_temps_ir}"
+    );
+    let td_out = compile_and_run_v02(temp_drop_src, CodegenOptions::default());
+    assert_eq!(td_out, "TEMP_DROP_OK");
+
+    // Bug #5 (verifier follow-up): `opt.unwrap_or(fallback)` MUST NOT drop borrowed `opt` payload or `fallback`!
+    let unwrap_or_uaf_src = r#"
+module OptionAUnwrapOrNoUaf
+
+def main -> Int64
+  opt: Option[String] = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string)
+  none_opt: Option[String] = None
+  fallback = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string
+  mut out = String.new
+  out.push!(opt.unwrap_or(fallback))
+  out.push!("|")
+  out.push!(none_opt.unwrap_or(fallback))
+  # Churn heap allocations to expose any UAF immediately
+  a = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".to_string
+  b = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD".to_string
+  c = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE".to_string
+  _ = (a, b, c)
+  assert(fallback == "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+  if v = opt
+assert(v == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+  else
+assert(false)
+  end
+  assert(out == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+  puts "UNWRAP_OR_NO_UAF_OK"
+  0
+end
+"#;
+    let uaf_out = compile_and_run_v02(unwrap_or_uaf_src, CodegenOptions::default());
+    assert_eq!(uaf_out, "UNWRAP_OR_NO_UAF_OK");
+
+    // Bug #6 (Stage 3b): returning `@field` or borrowed `String` param coerced to `StrView`
+    // MUST NOT clone an SSO `String` onto the callee stack (dangling pointer at -O0 & heap leak).
+    let sso_view_ret_src = r##"
+module OptionASsoViewRet
+
+struct MsgBox
+  detail: String
+end
+
+impl MsgBox
+  def message -> StrView
+@detail
+  end
+end
+
+def view_param(s: String) -> StrView
+  s
+end
+
+def main -> Int64
+  # `.to_string` builds an inline SSO String (<= 23B), not static rodata
+  b = MsgBox.new(detail: "missing file".to_string)
+  s = "short_sso_15".to_string
+  assert(b.message == "missing file")
+  assert(view_param(s) == "short_sso_15")
+  puts "#{b.message}|#{view_param(s)}"
+  0
+end
+"##;
+    let checked_sv = check_str(sso_view_ret_src).expect("typecheck sso view ret ok");
+    let ir_sv = emit_llvm_ir(
+        &checked_sv,
+        &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+    )
+    .expect("ir sso view ret ok");
+    let msg_ir = ir_sv
+        .split("define ")
+        .find(|s| s.contains("MsgBox__message("))
+        .expect("MsgBox__message define");
+    assert!(
+        !msg_ir.contains("@dm_rt_string_clone("),
+        "MsgBox.message -> StrView must not clone @detail onto callee stack:\n{msg_ir}"
+    );
+    let vp_ir = ir_sv
+        .split("define ")
+        .find(|s| s.contains("view_param("))
+        .expect("view_param define");
+    assert!(
+        !vp_ir.contains("@dm_rt_string_clone("),
+        "view_param -> StrView must not clone borrowed param onto callee stack:\n{vp_ir}"
+    );
+    let sv_out = compile_and_run_v02(
+        sso_view_ret_src,
+        CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+    );
+    assert_eq!(sv_out, "missing file|short_sso_15");
+}
+

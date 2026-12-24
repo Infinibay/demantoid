@@ -1,0 +1,2194 @@
+use std::fmt::Write as _;
+
+use demantoid_ast::*;
+
+use crate::*;
+
+impl LlvmCodegen {
+    pub(crate) fn emit_field_or_method(
+        &mut self,
+        bval: Val,
+        field: &str,
+        args: &[Arg],
+        block: Option<&Block>,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        // 0. Native test mock handles & unified RSpec expectations
+        if let CgTy::MockHandle(info) = bval.ty.clone() {
+            return self.emit_mock_handle_method(bval, *info, field, args, block, fctx);
+        }
+        if let CgTy::Expectation(inner) = bval.ty.clone() {
+            return self.emit_expectation_method(bval, *inner, field, args, block, fctx);
+        }
+
+        // 1. Ruby `n.times do |i| ... end`
+        if field == "times" && bval.ty.is_int() {
+            if let Some(blk) = block {
+                return self.emit_times_loop(bval, blk, fctx);
+            }
+        }
+
+        // 1b. Native SIMD vector methods (`u8x16`, `f32x8`, `f64x4`, `Vec[T, N]`, `<N x i1>`)
+        if let CgTy::SimdVec(elem, n) = bval.ty.clone() {
+            return self.emit_simd_vec_method(bval, *elem, n, field, args, fctx);
+        }
+
+        // 2. Integer numeric conversions, bit-ops & widening/carrying arithmetic
+        if bval.ty.is_int() {
+            match field {
+                "to_i8" => return self.coerce_val(bval, &CgTy::I8),
+                "to_i16" => return self.coerce_val(bval, &CgTy::I16),
+                "to_i32" => return self.coerce_val(bval, &CgTy::I32),
+                "to_i64" | "to_int" => return self.coerce_val(bval, &CgTy::I64),
+                "to_i64_exact" => return self.emit_exact_int_cast(bval, &CgTy::I64, fctx),
+                "to_i128" => return self.coerce_val(bval, &CgTy::I128),
+                "to_u8" => return self.coerce_val(bval, &CgTy::U8),
+                "to_u16" => return self.coerce_val(bval, &CgTy::U16),
+                "to_u32" => return self.coerce_val(bval, &CgTy::U32),
+                "to_u64" | "to_size" => return self.coerce_val(bval, &CgTy::U64),
+                "to_u64_exact" => return self.emit_exact_int_cast(bval, &CgTy::U64, fctx),
+                "to_u128" => return self.coerce_val(bval, &CgTy::U128),
+                "to_f16" => return self.coerce_val(bval, &CgTy::F16),
+                "to_bf16" => return self.coerce_val(bval, &CgTy::BF16),
+                "to_f8e4m3" | "to_f8" => return self.coerce_val(bval, &CgTy::F8E4M3),
+                "to_f8e5m2" => return self.coerce_val(bval, &CgTy::F8E5M2),
+                "to_f4" | "to_f4e2m1" => return self.coerce_val(bval, &CgTy::F4E2M1),
+                "to_f32" => return self.coerce_val(bval, &CgTy::F32),
+                "to_f64" => return self.coerce_val(bval, &CgTy::F64),
+                "ones" => {
+                    let uv = self.coerce_val(bval, &CgTy::U64);
+                    return Val {
+                        reg: uv.reg,
+                        ty: CgTy::BitOnesIter,
+                    };
+                }
+                "rotl" | "rotr" if !args.is_empty() => {
+                    let n = self.emit_expr(&args[0].value, fctx);
+                    let ty = bval.ty.clone();
+                    return self.emit_int_rotate(bval, n, ty, field == "rotl");
+                }
+                "bit_reverse" => {
+                    let ty = bval.ty.clone();
+                    return self.emit_bit_reverse(bval, ty);
+                }
+                "bswap" => {
+                    let bits = bval.ty.int_bits();
+                    if matches!(bits, 16 | 32 | 64 | 128) {
+                        let lt = bval.ty.llvm_name(self.opts.target);
+                        let intr = format!("llvm.bswap.i{bits}");
+                        self.declare_intrinsic(&format!("declare {lt} @{intr}({lt})"));
+                        let t = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {t} = call {lt} @{intr}({lt} {})", bval.reg)
+                            .unwrap();
+                        self.stats.intrinsics_lowered += 1;
+                        return Val {
+                            reg: t,
+                            ty: bval.ty,
+                        };
+                    }
+                    return bval;
+                }
+                "popcount" | "clz" | "ctz" => {
+                    let bits = bval.ty.int_bits();
+                    let lt = bval.ty.llvm_name(self.opts.target);
+                    let t = self.fresh_tmp();
+                    match field {
+                        "popcount" => {
+                            let intr = format!("llvm.ctpop.i{bits}");
+                            self.declare_intrinsic(&format!("declare {lt} @{intr}({lt})"));
+                            writeln!(self.body_ir, "  {t} = call {lt} @{intr}({lt} {})", bval.reg)
+                                .unwrap();
+                        }
+                        "clz" => {
+                            let intr = format!("llvm.ctlz.i{bits}");
+                            self.declare_intrinsic(&format!(
+                                "declare {lt} @{intr}({lt}, i1 immarg)"
+                            ));
+                            writeln!(
+                                self.body_ir,
+                                "  {t} = call {lt} @{intr}({lt} {}, i1 false)",
+                                bval.reg
+                            )
+                            .unwrap();
+                        }
+                        _ => {
+                            let intr = format!("llvm.cttz.i{bits}");
+                            self.declare_intrinsic(&format!(
+                                "declare {lt} @{intr}({lt}, i1 immarg)"
+                            ));
+                            writeln!(
+                                self.body_ir,
+                                "  {t} = call {lt} @{intr}({lt} {}, i1 false)",
+                                bval.reg
+                            )
+                            .unwrap();
+                        }
+                    }
+                    self.stats.intrinsics_lowered += 1;
+                    return self.coerce_val(Val { reg: t, ty: bval.ty }, &CgTy::U64);
+                }
+                "sat_add" | "sat_sub" if !args.is_empty() => {
+                    let rv = self.emit_expr(&args[0].value, fctx);
+                    let op = if field == "sat_add" {
+                        BinOp::Add
+                    } else {
+                        BinOp::Sub
+                    };
+                    if let Some(sv) = self.try_emit_saturating_binop(op, &bval, &rv) {
+                        return sv;
+                    }
+                }
+                "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+                    if !args.is_empty() =>
+                {
+                    let ty = bval.ty.clone();
+                    let prev_exp = fctx.expected_ty.take();
+                    fctx.expected_ty = Some(ty.clone());
+                    let rv_raw = self.emit_expr(&args[0].value, fctx);
+                    fctx.expected_ty = prev_exp;
+                    let rv = self.coerce_val(rv_raw, &ty);
+                    let bits = ty.int_bits();
+                    let lt = ty.llvm_name(self.opts.target);
+                    let opt_ty = CgTy::Option(Box::new(ty.clone()));
+                    let opt_ll = opt_ty.llvm_name(self.opts.target);
+                    let out = self.zero_val(&opt_ty);
+                    if field == "checked_div" {
+                        let ok_lbl = self.fresh_lbl("cdiv_ok");
+                        let done_lbl = self.fresh_lbl("cdiv_done");
+                        let is_zero = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {is_zero} = icmp eq {lt} {}, 0", rv.reg)
+                            .unwrap();
+                        let bad = if ty.is_unsigned() {
+                            is_zero
+                        } else {
+                            let min_str = match bits {
+                                8 => i8::MIN.to_string(),
+                                16 => i16::MIN.to_string(),
+                                32 => i32::MIN.to_string(),
+                                128 => i128::MIN.to_string(),
+                                _ => i64::MIN.to_string(),
+                            };
+                            let is_min = self.fresh_tmp();
+                            let is_neg1 = self.fresh_tmp();
+                            let is_ovf = self.fresh_tmp();
+                            let is_bad = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {is_min} = icmp eq {lt} {}, {min_str}",
+                                bval.reg
+                            )
+                            .unwrap();
+                            writeln!(self.body_ir, "  {is_neg1} = icmp eq {lt} {}, -1", rv.reg)
+                                .unwrap();
+                            writeln!(self.body_ir, "  {is_ovf} = and i1 {is_min}, {is_neg1}")
+                                .unwrap();
+                            writeln!(self.body_ir, "  {is_bad} = or i1 {is_zero}, {is_ovf}")
+                                .unwrap();
+                            is_bad
+                        };
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {bad}, label %{done_lbl}, label %{ok_lbl}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                        let div_op = if ty.is_unsigned() { "udiv" } else { "sdiv" };
+                        let q = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {q} = {div_op} {lt} {}, {}",
+                            bval.reg, rv.reg
+                        )
+                        .unwrap();
+                        let tgep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {tgep} = getelementptr inbounds {opt_ll}, ptr {}, i32 0, i32 0",
+                            out.reg
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  store i8 1, ptr {tgep}").unwrap();
+                        let vgep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {vgep} = getelementptr inbounds {opt_ll}, ptr {}, i32 0, i32 1",
+                            out.reg
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  store {lt} {q}, ptr {vgep}").unwrap();
+                        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                        return out;
+                    } else {
+                        let prefix = if ty.is_unsigned() { "u" } else { "s" };
+                        let op_name = match field {
+                            "checked_add" => "add",
+                            "checked_sub" => "sub",
+                            _ => "mul",
+                        };
+                        let intr = format!("llvm.{prefix}{op_name}.with.overflow.i{bits}");
+                        self.declare_intrinsic(&format!(
+                            "declare {{ {lt}, i1 }} @{intr}({lt}, {lt})"
+                        ));
+                        let pair = self.fresh_tmp();
+                        let val_r = self.fresh_tmp();
+                        let ovf_r = self.fresh_tmp();
+                        let ok_r = self.fresh_tmp();
+                        let tag_r = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {pair} = call {{ {lt}, i1 }} @{intr}({lt} {}, {lt} {})",
+                            bval.reg, rv.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {val_r} = extractvalue {{ {lt}, i1 }} {pair}, 0"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {ovf_r} = extractvalue {{ {lt}, i1 }} {pair}, 1"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  {ok_r} = xor i1 {ovf_r}, true").unwrap();
+                        writeln!(self.body_ir, "  {tag_r} = zext i1 {ok_r} to i8").unwrap();
+                        let tgep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {tgep} = getelementptr inbounds {opt_ll}, ptr {}, i32 0, i32 0",
+                            out.reg
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  store i8 {tag_r}, ptr {tgep}").unwrap();
+                        let vgep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {vgep} = getelementptr inbounds {opt_ll}, ptr {}, i32 0, i32 1",
+                            out.reg
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  store {lt} {val_r}, ptr {vgep}").unwrap();
+                        self.stats.intrinsics_lowered += 1;
+                        return out;
+                    }
+                }
+                "pext" | "pdep" if !args.is_empty() => {
+                    let mv = self.emit_expr(&args[0].value, fctx);
+                    let ty = bval.ty.clone();
+                    return self.emit_bmi2_pext_pdep(bval, mv, ty, field == "pext", fctx);
+                }
+                "clmul" if !args.is_empty() => {
+                    let rv = self.emit_expr(&args[0].value, fctx);
+                    return self.emit_clmul64(bval, rv, fctx);
+                }
+                "widening_mul" if !args.is_empty() => {
+                    // `(lo, hi) = a.widening_mul(b)` -> single MULQ/MULX on x86_64, MUL+UMULH on ARM64!
+                    let bv = self.emit_expr(&args[0].value, fctx);
+                    let a64 = self.coerce_val(bval, &CgTy::U64);
+                    let a128 = self.coerce_val(a64, &CgTy::U128);
+                    let b64 = self.coerce_val(bv, &CgTy::U64);
+                    let b128 = self.coerce_val(b64, &CgTy::U128);
+                    let prod = self.fresh_tmp();
+                    let lo = self.fresh_tmp();
+                    let shr = self.fresh_tmp();
+                    let hi = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {prod} = mul i128 {}, {}", a128.reg, b128.reg)
+                        .unwrap();
+                    writeln!(self.body_ir, "  {lo} = trunc i128 {prod} to i64").unwrap();
+                    writeln!(self.body_ir, "  {shr} = lshr i128 {prod}, 64").unwrap();
+                    writeln!(self.body_ir, "  {hi} = trunc i128 {shr} to i64").unwrap();
+                    let tup_ty = CgTy::Tuple(vec![CgTy::U64, CgTy::U64]);
+                    let out = self.alloc_agg(&tup_ty);
+                    let tll = tup_ty.llvm_name(self.opts.target);
+                    let g0 = self.fresh_tmp();
+                    let g1 = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {g0} = getelementptr inbounds {tll}, ptr {}, i32 0, i32 0",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store i64 {lo}, ptr {g0}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {g1} = getelementptr inbounds {tll}, ptr {}, i32 0, i32 1",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store i64 {hi}, ptr {g1}").unwrap();
+                    return out;
+                }
+                "carrying_add" | "borrowing_sub" if args.len() >= 2 => {
+                    let bv = self.emit_expr(&args[0].value, fctx);
+                    let cv = self.emit_expr(&args[1].value, fctx);
+                    let a64 = self.coerce_val(bval, &CgTy::U64);
+                    let a128 = self.coerce_val(a64, &CgTy::U128);
+                    let b64 = self.coerce_val(bv, &CgTy::U64);
+                    let b128 = self.coerce_val(b64, &CgTy::U128);
+                    let c1 = self.coerce_to_i1(&cv);
+                    let c128 = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {c128} = zext i1 {} to i128", c1.reg).unwrap();
+                    let s1 = self.fresh_tmp();
+                    let s2 = self.fresh_tmp();
+                    let lo = self.fresh_tmp();
+                    let shr = self.fresh_tmp();
+                    let flag = self.fresh_tmp();
+                    if field == "carrying_add" {
+                        writeln!(self.body_ir, "  {s1} = add i128 {}, {}", a128.reg, b128.reg)
+                            .unwrap();
+                        writeln!(self.body_ir, "  {s2} = add i128 {s1}, {c128}").unwrap();
+                    } else {
+                        writeln!(self.body_ir, "  {s1} = sub i128 {}, {}", a128.reg, b128.reg)
+                            .unwrap();
+                        writeln!(self.body_ir, "  {s2} = sub i128 {s1}, {c128}").unwrap();
+                    }
+                    writeln!(self.body_ir, "  {lo} = trunc i128 {s2} to i64").unwrap();
+                    writeln!(self.body_ir, "  {shr} = lshr i128 {s2}, 64").unwrap();
+                    writeln!(self.body_ir, "  {flag} = icmp ne i128 {shr}, 0").unwrap();
+                    let tup_ty = CgTy::Tuple(vec![CgTy::U64, CgTy::I1]);
+                    let out = self.alloc_agg(&tup_ty);
+                    let tll = tup_ty.llvm_name(self.opts.target);
+                    let g0 = self.fresh_tmp();
+                    let g1 = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {g0} = getelementptr inbounds {tll}, ptr {}, i32 0, i32 0",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store i64 {lo}, ptr {g0}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {g1} = getelementptr inbounds {tll}, ptr {}, i32 0, i32 1",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store i1 {flag}, ptr {g1}").unwrap();
+                    return out;
+                }
+                "div_rem_u64" if !args.is_empty() => {
+                    let dv = self.emit_expr(&args[0].value, fctx);
+                    let num = self.coerce_val(bval, &CgTy::U128);
+                    let d64 = self.coerce_val(dv, &CgTy::U64);
+                    let den = self.coerce_val(d64, &CgTy::U128);
+                    let q128 = self.fresh_tmp();
+                    let r128 = self.fresh_tmp();
+                    let q64 = self.fresh_tmp();
+                    let r64 = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {q128} = udiv i128 {}, {}", num.reg, den.reg)
+                        .unwrap();
+                    writeln!(self.body_ir, "  {r128} = urem i128 {}, {}", num.reg, den.reg)
+                        .unwrap();
+                    writeln!(self.body_ir, "  {q64} = trunc i128 {q128} to i64").unwrap();
+                    writeln!(self.body_ir, "  {r64} = trunc i128 {r128} to i64").unwrap();
+                    let tup_ty = CgTy::Tuple(vec![CgTy::U64, CgTy::U64]);
+                    let out = self.alloc_agg(&tup_ty);
+                    let tll = tup_ty.llvm_name(self.opts.target);
+                    let g0 = self.fresh_tmp();
+                    let g1 = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {g0} = getelementptr inbounds {tll}, ptr {}, i32 0, i32 0",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store i64 {q64}, ptr {g0}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {g1} = getelementptr inbounds {tll}, ptr {}, i32 0, i32 1",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store i64 {r64}, ptr {g1}").unwrap();
+                    return out;
+                }
+                "abs" => {
+                    if bval.ty.is_unsigned() {
+                        return bval;
+                    }
+                    let target_ty = match bval.ty {
+                        CgTy::I8 | CgTy::I16 | CgTy::I32 | CgTy::I64 | CgTy::I128 => {
+                            bval.ty.clone()
+                        }
+                        _ => CgTy::I64,
+                    };
+                    let iv = self.coerce_val(bval, &target_ty);
+                    let lt = target_ty.llvm_name(self.opts.target);
+                    let is_neg = self.fresh_tmp();
+                    let neg = self.fresh_tmp();
+                    let res = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {is_neg} = icmp slt {lt} {}, 0", iv.reg).unwrap();
+                    writeln!(self.body_ir, "  {neg} = sub {lt} 0, {}", iv.reg).unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {res} = select i1 {is_neg}, {lt} {neg}, {lt} {}",
+                        iv.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: res,
+                        ty: target_ty,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        // 2b. Float64/Float32 methods (`.abs`, `.floor`, `.ceil`, `.round`, `.sqrt`, `.to_i64`, etc.)
+        if bval.ty.is_float() {
+            let fv = self.coerce_val(bval.clone(), &CgTy::F64);
+            match field {
+                "sqrt" => {
+                    let t = self.fresh_tmp();
+                    let fmf = self.fmf();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call {fmf}double @llvm.sqrt.f64(double {})",
+                        fv.reg
+                    )
+                    .unwrap();
+                    self.stats.intrinsics_lowered += 1;
+                    return Val {
+                        reg: t,
+                        ty: CgTy::F64,
+                    };
+                }
+                "abs" => {
+                    let t = self.fresh_tmp();
+                    let fmf = self.fmf();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call {fmf}double @llvm.fabs.f64(double {})",
+                        fv.reg
+                    )
+                    .unwrap();
+                    self.stats.intrinsics_lowered += 1;
+                    return Val {
+                        reg: t,
+                        ty: CgTy::F64,
+                    };
+                }
+                "floor" | "ceil" | "round" => {
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call double @llvm.{field}.f64(double {})",
+                        fv.reg
+                    )
+                    .unwrap();
+                    self.stats.intrinsics_lowered += 1;
+                    return Val {
+                        reg: t,
+                        ty: CgTy::F64,
+                    };
+                }
+                "cbrt" => {
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call double @dm_f64_cbrt(double {})",
+                        fv.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: t,
+                        ty: CgTy::F64,
+                    };
+                }
+                "nan?" | "is_nan?" => {
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = fcmp uno double {}, {}",
+                        fv.reg, fv.reg
+                    )
+                    .unwrap();
+                    self.stats.intrinsics_lowered += 1;
+                    return Val {
+                        reg: t,
+                        ty: CgTy::I1,
+                    };
+                }
+                "finite?" | "is_finite?" => {
+                    let a = self.fresh_tmp();
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {a} = call double @llvm.fabs.f64(double {})",
+                        fv.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = fcmp olt double {a}, 0x7FF0000000000000"
+                    )
+                    .unwrap();
+                    self.stats.intrinsics_lowered += 1;
+                    return Val {
+                        reg: t,
+                        ty: CgTy::I1,
+                    };
+                }
+                "to_i8" => return self.coerce_val(fv, &CgTy::I8),
+                "to_i16" => return self.coerce_val(fv, &CgTy::I16),
+                "to_i32" => return self.coerce_val(fv, &CgTy::I32),
+                "to_i64" | "to_int" => return self.coerce_val(fv, &CgTy::I64),
+                "to_i128" => return self.coerce_val(fv, &CgTy::I128),
+                "to_u8" => return self.coerce_val(fv, &CgTy::U8),
+                "to_u16" => return self.coerce_val(fv, &CgTy::U16),
+                "to_u32" => return self.coerce_val(fv, &CgTy::U32),
+                "to_u64" | "to_size" => return self.coerce_val(fv, &CgTy::U64),
+                "to_u128" => return self.coerce_val(fv, &CgTy::U128),
+                "to_f16" => return self.coerce_val(fv, &CgTy::F16),
+                "to_bf16" => return self.coerce_val(fv, &CgTy::BF16),
+                "to_f8e4m3" | "to_f8" => return self.coerce_val(fv, &CgTy::F8E4M3),
+                "to_f8e5m2" => return self.coerce_val(fv, &CgTy::F8E5M2),
+                "to_f4" | "to_f4e2m1" => return self.coerce_val(fv, &CgTy::F4E2M1),
+                "to_f32" => return self.coerce_val(fv, &CgTy::F32),
+                "to_f64" => return fv,
+                "exp" | "ln" | "log2" | "sin" | "cos" | "rsqrt" | "tanh" | "min" | "max"
+                | "fma" | "powf" => {
+                    let keep_f32 = matches!(bval.ty, CgTy::F32);
+                    let fmf = self.fmf();
+                    let res64 = match field {
+                        "exp" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_exp(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "ln" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_ln(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "log2" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_log2(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "sin" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_sin(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "cos" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_cos(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "rsqrt" => {
+                            let s = self.fresh_tmp();
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {s} = call {fmf}double @llvm.sqrt.f64(double {})", fv.reg).unwrap();
+                            writeln!(self.body_ir, "  {t} = fdiv {fmf}double 1.0, {s}").unwrap();
+                            t
+                        }
+                        "tanh" => {
+                            let abs_v = self.fresh_tmp();
+                            let neg2 = self.fresh_tmp();
+                            let e = self.fresh_tmp();
+                            let num = self.fresh_tmp();
+                            let den = self.fresh_tmp();
+                            let mag = self.fresh_tmp();
+                            let is_neg = self.fresh_tmp();
+                            let neg_mag = self.fresh_tmp();
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {abs_v} = call double @llvm.fabs.f64(double {})", fv.reg).unwrap();
+                            writeln!(self.body_ir, "  {neg2} = fmul {fmf}double {abs_v}, -2.0").unwrap();
+                            writeln!(self.body_ir, "  {e} = call double @dm_f64_exp(double {neg2})").unwrap();
+                            writeln!(self.body_ir, "  {num} = fsub {fmf}double 1.0, {e}").unwrap();
+                            writeln!(self.body_ir, "  {den} = fadd {fmf}double 1.0, {e}").unwrap();
+                            writeln!(self.body_ir, "  {mag} = fdiv {fmf}double {num}, {den}").unwrap();
+                            writeln!(self.body_ir, "  {is_neg} = fcmp olt double {}, 0.0", fv.reg).unwrap();
+                            writeln!(self.body_ir, "  {neg_mag} = fneg double {mag}").unwrap();
+                            writeln!(self.body_ir, "  {t} = select i1 {is_neg}, double {neg_mag}, double {mag}").unwrap();
+                            t
+                        }
+                        "min" | "max" if !args.is_empty() => {
+                            let av = self.emit_expr(&args[0].value, fctx);
+                            let av64 = self.coerce_val(av, &CgTy::F64);
+                            let cmp = self.fresh_tmp();
+                            let t = self.fresh_tmp();
+                            let pred = if field == "min" { "olt" } else { "ogt" };
+                            writeln!(self.body_ir, "  {cmp} = fcmp {pred} double {}, {}", fv.reg, av64.reg).unwrap();
+                            writeln!(self.body_ir, "  {t} = select i1 {cmp}, double {}, double {}", fv.reg, av64.reg).unwrap();
+                            t
+                        }
+                        "fma" if args.len() >= 2 => {
+                            let bv = self.emit_expr(&args[0].value, fctx);
+                            let cv = self.emit_expr(&args[1].value, fctx);
+                            let bv64 = self.coerce_val(bv, &CgTy::F64);
+                            let cv64 = self.coerce_val(cv, &CgTy::F64);
+                            let p = self.fresh_tmp();
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {p} = fmul {fmf}double {}, {}", fv.reg, bv64.reg).unwrap();
+                            writeln!(self.body_ir, "  {t} = fadd {fmf}double {p}, {}", cv64.reg).unwrap();
+                            t
+                        }
+                        "powf" if !args.is_empty() => {
+                            let ev = self.emit_expr(&args[0].value, fctx);
+                            let ev64 = self.coerce_val(ev, &CgTy::F64);
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_pow(double {}, double {})", fv.reg, ev64.reg).unwrap();
+                            t
+                        }
+                        _ => fv.reg.clone(),
+                    };
+                    let out64 = Val { reg: res64, ty: CgTy::F64 };
+                    return if keep_f32 {
+                        self.coerce_val(out64, &CgTy::F32)
+                    } else {
+                        out64
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        // 2b. Packed Float4x2 methods (`.lo`, `.hi`, `.to_u8`)
+        if matches!(bval.ty, CgTy::F4x2) {
+            match field {
+                "lo" => {
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = call i8 @dm_fp4x2_lo(i8 {})", bval.reg).unwrap();
+                    return Val { reg: t, ty: CgTy::F4E2M1 };
+                }
+                "hi" => {
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = call i8 @dm_fp4x2_hi(i8 {})", bval.reg).unwrap();
+                    return Val { reg: t, ty: CgTy::F4E2M1 };
+                }
+                "to_u8" | "bits" => {
+                    return Val { reg: bval.reg, ty: CgTy::U8 };
+                }
+                _ => {}
+            }
+        }
+
+        // 2c. RawPtr methods (`.null?`)
+        if matches!(bval.ty, CgTy::RawPtr) && matches!(field, "null?" | "is_null?") {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = icmp eq ptr {}, null", bval.reg).unwrap();
+            return Val {
+                reg: t,
+                ty: CgTy::I1,
+            };
+        }
+
+        // 3. String / StrView / Bytes methods (Ruby-style + COW MVS mutators on String!)
+        if matches!(bval.ty, CgTy::DmString) {
+            match field {
+                "clone" => {
+                    let out = self.alloc_agg(&CgTy::DmString);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_clone(ptr {}, ptr {})",
+                        out.reg, bval.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "push!" if !args.is_empty() => {
+                    if let ExprKind::InterpolatedString(parts) = &args[0].value.kind {
+                        self.emit_string_push_interp_parts(&bval.reg, parts, fctx);
+                    } else {
+                        let v = self.emit_expr(&args[0].value, fctx);
+                        self.emit_string_push_val(&bval.reg, v.clone());
+                        self.drop_if_fresh_temp_string(&args[0].value, &v, fctx);
+                    }
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "push_str!" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_push_str(ptr {}, ptr {})",
+                        bval.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "push_byte!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    let b = self.coerce_val(v, &CgTy::U8);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_push_byte(ptr {}, i8 {})",
+                        bval.reg, b.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "push_char!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    let ch = self.coerce_val(v, &CgTy::I32);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_push_char(ptr {}, i32 {})",
+                        bval.reg, ch.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "clear!" => {
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_clear(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "reserve!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    let n = self.coerce_val(v, &CgTy::I64);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_reserve(ptr {}, i64 {})",
+                        bval.reg, n.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "truncate!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    let n = self.coerce_val(v, &CgTy::I64);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_truncate(ptr {}, i64 {})",
+                        bval.reg, n.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                _ => {}
+            }
+        }
+        if matches!(bval.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes) {
+            let sv = self.string_to_str(&bval);
+            let sz = self.opts.target.size_ty();
+            match field {
+                "size" | "len" | "byte_len" | "bytesize" => {
+                    let gep = self.fresh_tmp();
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 1",
+                        sv.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {t} = load {sz}, ptr {gep}").unwrap();
+                    if matches!(bval.ty, CgTy::DmBytes) {
+                        return self.from_size_val(t);
+                    } else {
+                        return self.size_val_as_i64(t);
+                    }
+                }
+                "empty?" => {
+                    let gep = self.fresh_tmp();
+                    let l = self.fresh_tmp();
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 1",
+                        sv.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {l} = load {sz}, ptr {gep}").unwrap();
+                    writeln!(self.body_ir, "  {t} = icmp eq {sz} {l}, 0").unwrap();
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                "blank?" => {
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i1 @dm_rt_str_is_blank(ptr {})",
+                        sv.reg
+                    )
+                    .unwrap();
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                "as_str" => return sv,
+                "bytes" | "as_bytes" => {
+                    return Val {
+                        reg: sv.reg,
+                        ty: CgTy::DmBytes,
+                    };
+                }
+                "to_array" => {
+                    let out = self.alloc_agg(&CgTy::DmArray(Box::new(CgTy::U8)));
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_bytes_to_array(ptr {}, ptr {})",
+                        out.reg, sv.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "as_cstr" if matches!(bval.ty, CgTy::DmString) => {
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call ptr @dm_string_as_cstr(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: t,
+                        ty: CgTy::RawPtr,
+                    };
+                }
+                "as_ptr" => {
+                    let t = self.fresh_tmp();
+                    if matches!(bval.ty, CgTy::DmString) {
+                        writeln!(
+                            self.body_ir,
+                            "  {t} = call ptr @dm_string_as_cstr(ptr {})",
+                            bval.reg
+                        )
+                        .unwrap();
+                    } else {
+                        let gep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {gep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 0",
+                            sv.reg
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  {t} = load ptr, ptr {gep}").unwrap();
+                    }
+                    return Val {
+                        reg: t,
+                        ty: CgTy::RawPtr,
+                    };
+                }
+                "trim" => {
+                    let out = self.alloc_agg(&CgTy::DmStr);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_str_trim(ptr {}, ptr {})",
+                        out.reg, sv.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "upcase" => {
+                    let out = self.alloc_agg(&CgTy::DmString);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_str_upcase(ptr {}, ptr {})",
+                        out.reg, sv.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "downcase" => {
+                    let out = self.alloc_agg(&CgTy::DmString);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_str_downcase(ptr {}, ptr {})",
+                        out.reg, sv.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "to_string" | "clone" => {
+                    let out = self.alloc_agg(&CgTy::DmString);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_str_to_string(ptr {}, ptr {})",
+                        out.reg, sv.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "to_i64" | "to_int" | "parse_i64" => {
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_parse_i64(ptr {})",
+                        sv.reg
+                    )
+                    .unwrap();
+                    return Val { reg: t, ty: CgTy::I64 };
+                }
+                "to_f64" | "parse_f64" => {
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call double @dm_rt_str_parse_f64(ptr {})",
+                        sv.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: t,
+                        ty: CgTy::F64,
+                    };
+                }
+                "casecmp?" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i1 @dm_rt_str_eq_ci(ptr {}, ptr {})",
+                        sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                "starts_with?" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i1 @dm_rt_str_starts_with(ptr {}, ptr {})",
+                        sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                "ends_with?" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i1 @dm_rt_str_ends_with(ptr {}, ptr {})",
+                        sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                "contains?" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i1 @dm_rt_str_contains(ptr {}, ptr {})",
+                        sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                "find" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_index_of_str(ptr {}, ptr {})",
+                        sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return self.wrap_i64_index_option(&t);
+                }
+                "rfind" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_rindex_of_str(ptr {}, ptr {})",
+                        sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return self.wrap_i64_index_option(&t);
+                }
+                "find_char" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let ch = self.coerce_val(av, &CgTy::I32);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_index_of_char(ptr {}, i32 {})",
+                        sv.reg, ch.reg
+                    )
+                    .unwrap();
+                    return self.wrap_i64_index_option(&t);
+                }
+                "rfind_char" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let ch = self.coerce_val(av, &CgTy::I32);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_rindex_of_char(ptr {}, i32 {})",
+                        sv.reg, ch.reg
+                    )
+                    .unwrap();
+                    return self.wrap_i64_index_option(&t);
+                }
+                "index_of" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    if matches!(av.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes) {
+                        let as_ = self.string_to_str(&av);
+                        let t = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {t} = call i64 @dm_rt_str_index_of_str(ptr {}, ptr {})",
+                            sv.reg, as_.reg
+                        )
+                        .unwrap();
+                        self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                        return Val { reg: t, ty: CgTy::I64 };
+                    }
+                    let ch = self.coerce_val(av, &CgTy::I32);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_index_of_char(ptr {}, i32 {})",
+                        sv.reg, ch.reg
+                    )
+                    .unwrap();
+                    return Val { reg: t, ty: CgTy::I64 };
+                }
+                "index_of_str" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_index_of_str(ptr {}, ptr {})",
+                        sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return Val { reg: t, ty: CgTy::I64 };
+                }
+                "rindex_of" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    if matches!(av.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes) {
+                        let as_ = self.string_to_str(&av);
+                        let t = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {t} = call i64 @dm_rt_str_rindex_of_str(ptr {}, ptr {})",
+                            sv.reg, as_.reg
+                        )
+                        .unwrap();
+                        self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                        return Val { reg: t, ty: CgTy::I64 };
+                    }
+                    let ch = self.coerce_val(av, &CgTy::I32);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_rindex_of_char(ptr {}, i32 {})",
+                        sv.reg, ch.reg
+                    )
+                    .unwrap();
+                    return Val { reg: t, ty: CgTy::I64 };
+                }
+                "strip_prefix" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let out = self.alloc_agg(&CgTy::DmStr);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_str_strip_prefix(ptr {}, ptr {}, ptr {})",
+                        out.reg, sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return out;
+                }
+                "strip_suffix" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let out = self.alloc_agg(&CgTy::DmStr);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_str_strip_suffix(ptr {}, ptr {}, ptr {})",
+                        out.reg, sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return out;
+                }
+                "slice" | "slice_bytes" if args.len() >= 2 => {
+                    let s0 = self.emit_expr(&args[0].value, fctx);
+                    let s1 = self.emit_expr(&args[1].value, fctx);
+                    let a = self.coerce_size(s0);
+                    let b = self.coerce_size(s1);
+                    let out = self.alloc_agg(&CgTy::DmStr);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_str_slice(ptr {}, ptr {}, {sz} {}, {sz} {})",
+                        out.reg, sv.reg, a.reg, b.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "take_chars" if !args.is_empty() => {
+                    let n = self.emit_expr(&args[0].value, fctx);
+                    let ns = self.coerce_size(n);
+                    let out = self.alloc_agg(&CgTy::DmStr);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_str_take_chars(ptr {}, ptr {}, {sz} {})",
+                        out.reg, sv.reg, ns.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "byte_at" if !args.is_empty() => {
+                    let i = self.emit_expr(&args[0].value, fctx);
+                    let is = self.coerce_size(i);
+                    return self.emit_str_checked_byte_at(&sv.reg, &is.reg);
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Array[T] methods & Ruby-style inlined blocks!
+        if let CgTy::DmArray(elem_ty) = bval.ty.clone() {
+            let sz = self.opts.target.size_ty();
+            match field {
+                "size" | "len" => {
+                    let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                    let len_range = self.nonneg_size_range_md();
+                    let gep = self.fresh_tmp();
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = load {sz}, ptr {gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                    )
+                    .unwrap();
+                    return self.from_size_val(t);
+                }
+                "empty?" => {
+                    let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                    let len_range = self.nonneg_size_range_md();
+                    let gep = self.fresh_tmp();
+                    let l = self.fresh_tmp();
+                    let b = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {l} = load {sz}, ptr {gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {b} = icmp eq {sz} {l}, 0").unwrap();
+                    return Val { reg: b, ty: CgTy::I1 };
+                }
+                "push!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    let cv = self.coerce_val(v, &elem_ty);
+                    let cv = self.materialize_owned_sink(&args[0].value, cv, fctx);
+                    let is_stack_promoted = fctx.active_stack_promoted_arrays.iter().any(|n| {
+                        fctx.locals
+                            .get(n)
+                            .is_some_and(|s| s.ptr == bval.reg)
+                    });
+                    if is_stack_promoted && self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        // Stack-promoted array with statically proven `len < cap`: emit direct
+                        // inline store with ZERO `@dm_array_push` call so LLVM can SROA the buffer!
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let len_range = self.nonneg_size_range_md();
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let len_gep = self.fresh_tmp();
+                        let len_val = self.fresh_tmp();
+                        let data_ptr = self.fresh_tmp();
+                        let eptr = self.fresh_tmp();
+                        let next_len = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {eptr} = getelementptr inbounds nuw {elem_ll}, ptr {data_ptr}, {sz} {len_val}"
+                        )
+                        .unwrap();
+                        let esz = elem_ty.byte_size(
+                            self.opts.target,
+                            &self.structs,
+                            &self.payload_enums,
+                        );
+                        if elem_ty.is_aggregate() && esz > 0 && esz <= 16 {
+                            let lv = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {lv} = load {elem_ll}, ptr {}", cv.reg)
+                                .unwrap();
+                            writeln!(self.body_ir, "  store {elem_ll} {lv}, ptr {eptr}").unwrap();
+                        } else {
+                            self.store_into_ptr(&eptr, &cv);
+                        }
+                        writeln!(
+                            self.body_ir,
+                            "  {next_len} = add nuw nsw {sz} {len_val}, 1"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {next_len}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        return Val {
+                            reg: "0".to_string(),
+                            ty: CgTy::Void,
+                        };
+                    }
+                    if self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let len_range = self.nonneg_size_range_md();
+                        let likely_md = self.likely_branch_md();
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let len_gep = self.fresh_tmp();
+                        let len_val = self.fresh_tmp();
+                        let cap_gep = self.fresh_tmp();
+                        let cap_val = self.fresh_tmp();
+                        let has_cap = self.fresh_tmp();
+                        let fast_lbl = self.fresh_lbl("arr_push_fast");
+                        let slow_lbl = self.fresh_lbl("arr_push_slow");
+                        let done_lbl = self.fresh_lbl("arr_push_done");
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {cap_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 2",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {cap_val} = load {sz}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {has_cap} = icmp ult {sz} {len_val}, {cap_val}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {has_cap}, label %{fast_lbl}, label %{slow_lbl}, !prof !{likely_md}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "{fast_lbl}:").unwrap();
+                        let data_ptr = self.fresh_tmp();
+                        let eptr = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {eptr} = getelementptr inbounds {elem_ll}, ptr {data_ptr}, {sz} {len_val}"
+                        )
+                        .unwrap();
+                        // Direct-store fast path for small register-sized structs (<= 16 bytes):
+                        // typed load+store lets LLVM SROA/GVN forward constructor fields directly
+                        // into `data[len]` instead of staging through `llvm.memcpy`.
+                        let small_struct_bytes = if matches!(cv.ty, CgTy::Struct(_)) {
+                            cv.ty.byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        } else {
+                            usize::MAX
+                        };
+                        if small_struct_bytes > 0 && small_struct_bytes <= 16 && eptr != cv.reg {
+                            let lt = cv.ty.llvm_name(self.opts.target);
+                            let al = cv
+                                .ty
+                                .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                                .clamp(1, self.opts.target.ptr_bytes());
+                            let loaded = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {loaded} = load {lt}, ptr {}, align {al}",
+                                cv.reg
+                            )
+                            .unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  store {lt} {loaded}, ptr {eptr}, align {al}"
+                            )
+                            .unwrap();
+                        } else {
+                            self.store_into_ptr(&eptr, &cv);
+                        }
+                        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                        writeln!(self.body_ir, "{slow_lbl}:").unwrap();
+                        let s = self.store_to_slot(&cv);
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_array_push(ptr {}, ptr {})",
+                            bval.reg, s.ptr
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                        // `dm_array_push` always sets `arr.len = len + 1` (or aborts on OOM),
+                        // so writing `len + 1` in the merge block lets LLVM track `arr.len` as an
+                        // SSA induction variable across `with_capacity` + `push!` loops.
+                        let next_len = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {next_len} = add nuw nsw {sz} {len_val}, 1"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {next_len}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                    } else {
+                        let s = self.store_to_slot(&cv);
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_array_push(ptr {}, ptr {})",
+                            bval.reg, s.ptr
+                        )
+                        .unwrap();
+                    }
+                    return Val { reg: "0".to_string(), ty: CgTy::Void };
+                }
+                "as_mut_ptr" | "as_ptr" => {
+                    let gep = self.fresh_tmp();
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 0",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {t} = load ptr, ptr {gep}").unwrap();
+                    return Val {
+                        reg: t,
+                        ty: CgTy::RawPtr,
+                    };
+                }
+                "as_bytes" => {
+                    let out = self.alloc_agg(&CgTy::DmBytes);
+                    let d_gep = self.fresh_tmp();
+                    let d_ptr = self.fresh_tmp();
+                    let l_gep = self.fresh_tmp();
+                    let l_val = self.fresh_tmp();
+                    let out_p = self.fresh_tmp();
+                    let out_l = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {d_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 0",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {d_ptr} = load ptr, ptr {d_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {l_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {l_val} = load {sz}, ptr {l_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {out_p} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 0",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store ptr {d_ptr}, ptr {out_p}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {out_l} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 1",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store {sz} {l_val}, ptr {out_l}").unwrap();
+                    return out;
+                }
+                "resize!" if !args.is_empty() => {
+                    let n = self.emit_expr(&args[0].value, fctx);
+                    let ns = self.coerce_size(n);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_array_resize_u8(ptr {}, {sz} {})",
+                        bval.reg, ns.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "extend_bytes!" if !args.is_empty() => {
+                    let src = self.emit_expr(&args[0].value, fctx);
+                    let sv = self.string_to_str(&src);
+                    let ptr_gep = self.fresh_tmp();
+                    let src_ptr = self.fresh_tmp();
+                    let len_gep = self.fresh_tmp();
+                    let src_len = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {ptr_gep} = getelementptr inbounds nuw %DmStr, ptr {}, i32 0, i32 0",
+                        sv.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {src_ptr} = load ptr, ptr {ptr_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {len_gep} = getelementptr inbounds nuw %DmStr, ptr {}, i32 0, i32 1",
+                        sv.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {src_len} = load {sz}, ptr {len_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_array_extend_bytes(ptr {}, ptr {src_ptr}, {sz} {src_len})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "pop!" => {
+                    if self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let len_range = self.nonneg_size_range_md();
+                        let likely_md = self.likely_branch_md();
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let len_gep = self.fresh_tmp();
+                        let len_val = self.fresh_tmp();
+                        let non_empty = self.fresh_tmp();
+                        let ok_lbl = self.fresh_lbl("pop_ok");
+                        let empty_lbl = self.fresh_lbl("pop_empty");
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  {non_empty} = icmp ne {sz} {len_val}, 0")
+                            .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {non_empty}, label %{ok_lbl}, label %{empty_lbl}, !prof !{likely_md}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "{empty_lbl}:").unwrap();
+                        let (k_sym, _) = self.intern_cstring("bounds");
+                        let (f_sym, _) = self.intern_cstring("Array.pop!");
+                        let (m_sym, _) = self.intern_cstring("pop! called on empty array");
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_contract_fail(ptr {k_sym}, ptr {f_sym}, ptr {m_sym})"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  unreachable").unwrap();
+                        writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                        let new_len = self.fresh_tmp();
+                        let data_ptr = self.fresh_tmp();
+                        let eptr = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {new_len} = sub nuw nsw {sz} {len_val}, 1")
+                            .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {new_len}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {eptr} = getelementptr inbounds {elem_ll}, ptr {data_ptr}, {sz} {new_len}"
+                        )
+                        .unwrap();
+                        if elem_ty.is_aggregate() {
+                            let out = self.alloc_agg(&elem_ty);
+                            self.emit_memcpy(&out.reg, &eptr, &elem_ty);
+                            return out;
+                        }
+                        return self.load_slot(&LocalSlot {
+                            ptr: eptr,
+                            ty: *elem_ty,
+                        });
+                    }
+                    let out = self.alloc_agg(&elem_ty);
+                    let elem_ll = elem_ty.llvm_name(self.opts.target);
+                    writeln!(
+                        self.body_ir,
+                        "  store {elem_ll} zeroinitializer, ptr {}",
+                        out.reg
+                    )
+                    .unwrap();
+                    let pop_ok = self.fresh_tmp();
+                    let ok_lbl = self.fresh_lbl("pop_ok");
+                    let empty_lbl = self.fresh_lbl("pop_empty");
+                    writeln!(
+                        self.body_ir,
+                        "  {pop_ok} = call i1 @dm_array_pop(ptr {}, ptr {})",
+                        bval.reg, out.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {pop_ok}, label %{ok_lbl}, label %{empty_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{empty_lbl}:").unwrap();
+                    let (k_sym, _) = self.intern_cstring("bounds");
+                    let (f_sym, _) = self.intern_cstring("Array.pop!");
+                    let (m_sym, _) = self.intern_cstring("pop! called on empty array");
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_contract_fail(ptr {k_sym}, ptr {f_sym}, ptr {m_sym})"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  unreachable").unwrap();
+                    writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                    return self.load_slot(&LocalSlot {
+                        ptr: out.reg,
+                        ty: *elem_ty,
+                    });
+                }
+                "reverse!" => {
+                    writeln!(self.body_ir, "  call void @dm_array_reverse(ptr {})", bval.reg)
+                        .unwrap();
+                    return Val { reg: "0".to_string(), ty: CgTy::Void };
+                }
+                "clear!" => {
+                    if self.is_droppable(&elem_ty) {
+                        let (data_ptr, len_val) = self.hoist_array_data_and_len(&bval.reg);
+                        let elem_slot_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let idx_ptr = self.fresh_tmp();
+                        writeln!(self.entry_allocas, "  {idx_ptr} = alloca {sz}").unwrap();
+                        writeln!(self.body_ir, "  store {sz} 0, ptr {idx_ptr}").unwrap();
+                        let cond_lbl = self.fresh_lbl("arr_clr_c");
+                        let body_lbl = self.fresh_lbl("arr_clr_b");
+                        let done_lbl = self.fresh_lbl("arr_clr_d");
+                        writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                        writeln!(self.body_ir, "{cond_lbl}:").unwrap();
+                        let iv = self.fresh_tmp();
+                        let cmp = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {iv} = load {sz}, ptr {idx_ptr}").unwrap();
+                        writeln!(self.body_ir, "  {cmp} = icmp ult {sz} {iv}, {len_val}").unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {cmp}, label %{body_lbl}, label %{done_lbl}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "{body_lbl}:").unwrap();
+                        let egep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {egep} = getelementptr inbounds {elem_slot_ll}, ptr {data_ptr}, {sz} {iv}"
+                        )
+                        .unwrap();
+                        self.emit_drop_call(&egep, &elem_ty);
+                        let next = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {next} = add {sz} {iv}, 1").unwrap();
+                        writeln!(self.body_ir, "  store {sz} {next}, ptr {idx_ptr}").unwrap();
+                        writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                    }
+                    writeln!(self.body_ir, "  call void @dm_array_clear(ptr {})", bval.reg)
+                        .unwrap();
+                    return Val { reg: "0".to_string(), ty: CgTy::Void };
+                }
+                "first" => {
+                    let ptr = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {ptr} = call ptr @dm_array_get_ptr(ptr {}, {sz} 0)",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return self.load_slot(&LocalSlot {
+                        ptr,
+                        ty: *elem_ty,
+                    });
+                }
+                "last" => {
+                    let len_gep = self.fresh_tmp();
+                    let len = self.fresh_tmp();
+                    let idx = self.fresh_tmp();
+                    let ptr = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {len_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {len} = load {sz}, ptr {len_gep}").unwrap();
+                    writeln!(self.body_ir, "  {idx} = sub {sz} {len}, 1").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {ptr} = call ptr @dm_array_get_ptr(ptr {}, {sz} {idx})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return self.load_slot(&LocalSlot {
+                        ptr,
+                        ty: *elem_ty,
+                    });
+                }
+                "sum" => {
+                    return self.emit_array_sum(&bval.reg, &elem_ty);
+                }
+                "each" | "each_with_index" | "each_mut" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_each(&bval.reg, &elem_ty, field, blk, fctx);
+                    }
+                }
+                "map" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_map(&bval.reg, &elem_ty, blk, fctx);
+                    }
+                }
+                "flat_map" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_flat_map(&bval.reg, &elem_ty, blk, fctx);
+                    }
+                }
+                "select" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_filter(&bval.reg, &elem_ty, true, blk, fctx);
+                    }
+                }
+                "reject" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_filter(&bval.reg, &elem_ty, false, blk, fctx);
+                    }
+                }
+                "count" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_pred(&bval.reg, &elem_ty, "count", blk, fctx);
+                    } else {
+                        let len_gep = self.fresh_tmp();
+                        let len = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  {len} = load {sz}, ptr {len_gep}").unwrap();
+                        let u64v = self.from_size_val(len);
+                        return self.coerce_val(u64v, &CgTy::I64);
+                    }
+                }
+                "any?" | "all?" | "none?" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_pred(&bval.reg, &elem_ty, field, blk, fctx);
+                    }
+                }
+                "find" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_find(&bval.reg, &elem_ty, blk, fctx);
+                    }
+                }
+                "reduce" | "inject" => {
+                    if let Some(blk) = block {
+                        return self.emit_array_reduce(&bval.reg, &elem_ty, args, blk, fctx);
+                    }
+                }
+                "take" if !args.is_empty() => {
+                    let n = self.emit_expr(&args[0].value, fctx);
+                    return self.emit_array_take_drop(&bval.reg, &elem_ty, n, true);
+                }
+                "drop" if !args.is_empty() => {
+                    let n = self.emit_expr(&args[0].value, fctx);
+                    return self.emit_array_take_drop(&bval.reg, &elem_ty, n, false);
+                }
+                "to_a" => {
+                    return self.emit_array_take_drop(
+                        &bval.reg,
+                        &elem_ty,
+                        Val {
+                            reg: "0".to_string(),
+                            ty: CgTy::I64,
+                        },
+                        false,
+                    );
+                }
+                "contains?" if !args.is_empty() => {
+                    let needle = self.emit_expr(&args[0].value, fctx);
+                    return self.emit_array_contains(&bval.reg, &elem_ty, needle, fctx);
+                }
+                _ => {}
+            }
+        }
+
+        // 5b. FixedArray[T, N] methods (`as_mut_ptr`, `as_ptr`, `size`, `len`)
+        if let CgTy::FixedArray(_, n) = bval.ty.clone() {
+            match field {
+                "as_mut_ptr" | "as_ptr" => {
+                    return Val {
+                        reg: bval.reg,
+                        ty: CgTy::RawPtr,
+                    };
+                }
+                "size" | "len" => {
+                    return Val {
+                        reg: n.to_string(),
+                        ty: CgTy::U64,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        // 6. Pool[T] methods
+        if let CgTy::DmPool(elem_ty) = bval.ty.clone() {
+            let sz = self.opts.target.size_ty();
+            match field {
+                "size" | "len" => {
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call {sz} @dm_pool_len(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return self.from_size_val(t);
+                }
+                "insert!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    if self.is_droppable(&elem_ty) {
+                        self.mark_expr_escaped(&args[0].value, fctx);
+                    }
+                    let cv = self.coerce_val(v, &elem_ty);
+                    let s = self.store_to_slot(&cv);
+                    let h = self.alloc_agg(&CgTy::DmHandle(elem_ty));
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_pool_insert(ptr {}, ptr {}, ptr {})",
+                        h.reg, bval.reg, s.ptr
+                    )
+                    .unwrap();
+                    return h;
+                }
+                "contains?" if !args.is_empty() => {
+                    let h = self.emit_expr(&args[0].value, fctx);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i1 @dm_rt_pool_contains(ptr {}, ptr {})",
+                        bval.reg, h.reg
+                    )
+                    .unwrap();
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                "remove!" if !args.is_empty() => {
+                    let h = self.emit_expr(&args[0].value, fctx);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i1 @dm_rt_pool_remove(ptr {}, ptr {})",
+                        bval.reg, h.reg
+                    )
+                    .unwrap();
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                _ => {}
+            }
+        }
+
+        // 7. Handle[T] fields `.idx` / `.gen`
+        if matches!(bval.ty, CgTy::DmHandle(_)) && (field == "idx" || field == "gen") {
+            let idx = if field == "idx" { 0 } else { 1 };
+            let gep = self.fresh_tmp();
+            let t = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {gep} = getelementptr inbounds %DmHandle, ptr {}, i32 0, i32 {idx}",
+                bval.reg
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {t} = load i32, ptr {gep}").unwrap();
+            return Val { reg: t, ty: CgTy::U32 };
+        }
+
+        // 8. Region methods (`arena.alloc_string(s)`, `arena.used`)
+        if matches!(bval.ty, CgTy::DmRegion) {
+            let sz = self.opts.target.size_ty();
+            match field {
+                "alloc_string" if !args.is_empty() => {
+                    let sv_raw = self.emit_expr(&args[0].value, fctx);
+                    let sv = self.string_to_str(&sv_raw);
+                    let out = self.alloc_agg(&CgTy::DmString);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_region_alloc_string(ptr {}, ptr {}, ptr {})",
+                        out.reg, bval.reg, sv.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "used" => {
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call {sz} @dm_region_used(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return self.from_size_val(t);
+                }
+                _ => {}
+            }
+        }
+
+        // 8b. Option[T] methods: .some?, .none?, .unwrap, .unwrap_or
+        if let CgTy::Option(inner) = bval.ty.clone() {
+            match field {
+                "some?" | "is_some?" => {
+                    return self.emit_option_is_some(&bval);
+                }
+                "none?" | "is_none?" => {
+                    return self.emit_option_is_none(&bval);
+                }
+                "unwrap" => {
+                    let is_some = self.emit_option_is_some(&bval);
+                    let fname = fctx.fn_name.clone();
+                    self.emit_contract_assert("unwrap", &fname, &is_some);
+                    let inner_val = self.emit_option_payload(&bval, &inner);
+                    if inner.is_aggregate() {
+                        let out = self.alloc_agg(&inner);
+                        self.emit_memcpy(&out.reg, &inner_val.reg, &inner);
+                        return out;
+                    }
+                    return inner_val;
+                }
+                "unwrap_or" if !args.is_empty() => {
+                    return self.emit_option_or_result_unwrap_or(bval, &inner, &args[0].value, fctx);
+                }
+                _ => {}
+            }
+        }
+
+        // 8c. Result[T, E] methods: .ok?, .err?, .unwrap, .unwrap_or, .unwrap_err
+        if let CgTy::Result(ok, err) = bval.ty.clone() {
+            let res_ll = bval.ty.llvm_name(self.opts.target);
+            match field {
+                "ok?" | "is_ok?" => {
+                    let tag = self.load_tag_i8(&res_ll, &bval.reg);
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = icmp ne i8 {tag}, 0").unwrap();
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                "err?" | "is_err?" => {
+                    let tag = self.load_tag_i8(&res_ll, &bval.reg);
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = icmp eq i8 {tag}, 0").unwrap();
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                "unwrap" => {
+                    let tag = self.load_tag_i8(&res_ll, &bval.reg);
+                    let is_ok = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {is_ok} = icmp ne i8 {tag}, 0").unwrap();
+                    let fname = fctx.fn_name.clone();
+                    self.emit_contract_assert(
+                        "unwrap",
+                        &fname,
+                        &Val {
+                            reg: is_ok,
+                            ty: CgTy::I1,
+                        },
+                    );
+                    let ok_val = self.load_agg_field(&res_ll, &bval.reg, 1, &ok);
+                    if ok.is_aggregate() {
+                        let out = self.alloc_agg(&ok);
+                        self.emit_memcpy(&out.reg, &ok_val.reg, &ok);
+                        return out;
+                    }
+                    return ok_val;
+                }
+                "unwrap_err" => {
+                    let tag = self.load_tag_i8(&res_ll, &bval.reg);
+                    let is_err = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {is_err} = icmp eq i8 {tag}, 0").unwrap();
+                    let fname = fctx.fn_name.clone();
+                    self.emit_contract_assert(
+                        "unwrap_err",
+                        &fname,
+                        &Val {
+                            reg: is_err,
+                            ty: CgTy::I1,
+                        },
+                    );
+                    let err_val = self.load_agg_field(&res_ll, &bval.reg, 1, &err);
+                    if err.is_aggregate() {
+                        let out = self.alloc_agg(&err);
+                        self.emit_memcpy(&out.reg, &err_val.reg, &err);
+                        return out;
+                    }
+                    return err_val;
+                }
+                "unwrap_or" if !args.is_empty() => {
+                    return self.emit_option_or_result_unwrap_or(bval, &ok, &args[0].value, fctx);
+                }
+                _ => {}
+            }
+        }
+
+        // 8d. Structured concurrency: TaskScope.spawn { ... } and TaskHandle.join
+        if matches!(bval.ty, CgTy::TaskScope) && field == "spawn" {
+            if let Some(blk) = block {
+                return self.emit_task_spawn(blk, fctx);
+            }
+        }
+        if let CgTy::TaskHandle(res_ty) = bval.ty.clone() {
+            if field == "join" {
+                let g0 = self.fresh_tmp();
+                let tptr_slot = self.fresh_tmp();
+                let g1 = self.fresh_tmp();
+                let env_ptr = self.fresh_tmp();
+                let t = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {g0} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 0",
+                    bval.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "  {tptr_slot} = load ptr, ptr {g0}").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {g1} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 1",
+                    bval.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "  {env_ptr} = load ptr, ptr {g1}").unwrap();
+                writeln!(self.body_ir, "  {t} = load ptr, ptr {tptr_slot}").unwrap();
+                writeln!(self.body_ir, "  call void @dm_task_join(ptr {t})").unwrap();
+                writeln!(self.body_ir, "  store ptr null, ptr {tptr_slot}").unwrap();
+                if matches!(res_ty.as_ref(), CgTy::Void) {
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                if res_ty.is_aggregate() {
+                    let out = self.alloc_agg(&res_ty);
+                    self.emit_memcpy(&out.reg, &env_ptr, &res_ty);
+                    return out;
+                } else {
+                    let r = self.fresh_tmp();
+                    let lt = res_ty.llvm_name(self.opts.target);
+                    writeln!(self.body_ir, "  {r} = load {lt}, ptr {env_ptr}").unwrap();
+                    return Val {
+                        reg: r,
+                        ty: *res_ty,
+                    };
+                }
+            }
+        }
+
+        // 9. Struct field read OR method call on struct
+        if let CgTy::Struct(sname) = bval.ty.clone() {
+            if let Some((bmod, bmdecl, bsubst)) = self.find_block_method(&sname, field) {
+                return self.emit_inline_yield_call(
+                    &bmdecl,
+                    Some((bval.reg, CgTy::Struct(sname))),
+                    &[],
+                    args,
+                    block,
+                    &bsubst,
+                    &bmod,
+                    fctx,
+                );
+            }
+            if let Some(meta) = self
+                .method_metas
+                .get(&(sname.clone(), field.to_string()))
+                .cloned()
+                .or_else(|| self.ensure_generic_method(&sname, field))
+                .or_else(|| {
+                    let is_map = sname == "Map"
+                        || self
+                            .struct_generics_origin
+                            .get(&sname)
+                            .is_some_and(|(orig, _)| orig == "Map");
+                    if is_map {
+                        let alias = match field {
+                            "contains?" => Some("has?"),
+                            "remove!" => Some("delete!"),
+                            _ => None,
+                        };
+                        alias.and_then(|a| {
+                            self.method_metas
+                                .get(&(sname.clone(), a.to_string()))
+                                .cloned()
+                                .or_else(|| self.ensure_generic_method(&sname, a))
+                        })
+                    } else {
+                        None
+                    }
+                })
+            {
+                return self.emit_direct_call_with_block(&meta, Some(&bval.reg), args, block, fctx);
+            }
+            if let Some(layout) = self.structs.get(&sname).cloned() {
+                if let Some((idx, (_, fty))) = layout
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _))| n == field)
+                {
+                    let lidx = layout.llvm_field_idx(idx);
+                    let gep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep} = getelementptr inbounds nuw %struct.{sname}, ptr {}, i32 0, i32 {lidx}",
+                        bval.reg
+                    )
+                    .unwrap();
+                    let range_md = self.struct_field_range_md(&sname, field, fty, fctx);
+                    return self.load_slot_with_range(
+                        &LocalSlot {
+                            ptr: gep,
+                            ty: fty.clone(),
+                        },
+                        range_md,
+                    );
+                }
+            }
+        }
+
+        // 9b. Methods defined on Enum / PayloadEnum types
+        if let CgTy::Enum(ename) | CgTy::PayloadEnum(ename) = &bval.ty {
+            if let Some(meta) = self
+                .method_metas
+                .get(&(ename.clone(), field.to_string()))
+                .cloned()
+            {
+                let self_ptr = if bval.ty.is_aggregate() {
+                    bval.reg.clone()
+                } else {
+                    self.store_to_slot(&bval).ptr
+                };
+                return self.emit_direct_call_with_block(&meta, Some(&self_ptr), args, block, fctx);
+            }
+        }
+
+        // 10. Trait / impl / extend methods defined on primitive or builtin types
+        if let Some(prim_name) = Self::cgty_builtin_name(&bval.ty) {
+            if let Some((bmod, bmdecl, bsubst)) = self.find_block_method(prim_name, field) {
+                let self_ptr = if bval.ty.is_aggregate() {
+                    bval.reg.clone()
+                } else {
+                    self.store_to_slot(&bval).ptr
+                };
+                return self.emit_inline_yield_call(
+                    &bmdecl,
+                    Some((self_ptr, bval.ty)),
+                    &[],
+                    args,
+                    block,
+                    &bsubst,
+                    &bmod,
+                    fctx,
+                );
+            }
+            let found = self
+                .method_metas
+                .get(&(prim_name.to_string(), field.to_string()))
+                .cloned()
+                .or_else(|| {
+                    if prim_name == "String" {
+                        self.method_metas
+                            .get(&("StrView".to_string(), field.to_string()))
+                            .cloned()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(meta) = found {
+                let self_ptr = if bval.ty.is_aggregate() {
+                    if meta.is_method_of.as_deref() == Some("StrView")
+                        && matches!(bval.ty, CgTy::DmString)
+                    {
+                        self.string_to_str(&bval).reg
+                    } else {
+                        bval.reg.clone()
+                    }
+                } else {
+                    self.store_to_slot(&bval).ptr
+                };
+                return self.emit_direct_call_with_block(&meta, Some(&self_ptr), args, block, fctx);
+            }
+        }
+
+        Val {
+            reg: "0".to_string(),
+            ty: CgTy::I64,
+        }
+    }
+
+}

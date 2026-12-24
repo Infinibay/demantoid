@@ -9,7 +9,7 @@ window.DEMANTOID_I18N.en.guide = {
     version: "0.2.0",
     title: "Demantoid",
     tagline:
-      "Ruby + TypeScript ergonomics, deterministic MVS memory safety without GC or <'a>, native LLVM 23 compilation, and a built-in pure-Rust mathematical contract verifier.",
+      "Deterministic MVS memory safety without GC or <'a>, native LLVM 23 compilation, and a built-in mathematical contract verifier.",
     stats: [
       { value: "65", label: "std/ Modules" },
       { value: "350+", label: "Native Theorems" },
@@ -69,11 +69,11 @@ window.DEMANTOID_I18N.en.guide = {
     },
     {
       cmd: "dm bench",
-      usage: "dm bench <file.dm> [--levels O0,O1,O2,O3,Ofast] [--runs <k>] [--verified] [--opt-report]",
-      example: "dm bench --verified --levels O0,O2,O3,Ofast --runs 5 programs/17_stdlib_benchmarks.dm",
+      usage: "dm bench <file.dm> [--name <bench> | --filter <bench>] [--levels O0,O1,O2,O3,Ofast] [--runs <k>] [--verified] [--opt-report]",
+      example: "dm bench --name sort --verified --levels O0,O2,O3,Ofast --runs 5 programs/17_stdlib_benchmarks.dm",
       summary:
-        "Compiles optimization tiers in parallel, averages execution over `--runs k`, and prints a speedup, binary size, and IR line-count table.",
-      chapterSlug: "optimizacion-llvm"
+        "Enables `#[cfg(bench)]` (and optionally `#[cfg(bench = \"name\")]`), compiles optimization tiers in parallel, averages `--runs k` executions, and prints speedup, binary size, and IR line counts.",
+      chapterSlug: "tooling-testing-lsp"
     },
     {
       cmd: "dm audit",

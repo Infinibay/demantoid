@@ -1,0 +1,940 @@
+use std::collections::{HashMap, HashSet};
+
+use demantoid_ast::*;
+
+use crate::{Checker, FnCtx, FnSig, Origin, StructInfo, Ty, VarInfo};
+
+impl Checker {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_call_expr(
+        &mut self,
+        callee: &Expr,
+        type_args: &[TypeArg],
+        args: &[Arg],
+        block: &Option<Block>,
+        span: Span,
+        env: &mut HashMap<String, VarInfo>,
+        ctx: &FnCtx,
+    ) -> (Ty, Origin) {
+        if let Some(res) = self.try_check_factory_call(callee, args, span, env, ctx) {
+            return res;
+        }
+        if let Some(res) =
+            self.try_check_testing_call(callee, args, block, span, env, ctx)
+        {
+            return res;
+        }
+        // MVS Rule 3: Exclusive mutability — check no two `mut` args alias the same root
+        // (variable or `@field`), no root is both `mut` and borrowed/taken in the same call,
+        // and no method receiver aliases a `mut`/`take` argument.
+        let mut mut_roots: HashMap<String, Span> = HashMap::new();
+        let mut borrow_roots: HashMap<String, Span> = HashMap::new();
+        let mut take_roots: HashMap<String, Span> = HashMap::new();
+
+        if let ExprKind::FieldAccess { base, .. } = &callee.kind {
+            if let Some(root) = Self::extract_root_key(base) {
+                let is_value_receiver =
+                    root.starts_with('@') || env.contains_key(&root);
+                if is_value_receiver {
+                    borrow_roots.insert(root, base.span);
+                }
+            }
+        }
+
+        for arg in args {
+            match &arg.value.kind {
+                ExprKind::Unary {
+                    op: UnaryOp::Mut,
+                    expr: inner,
+                } => {
+                    if let Some(root) = Self::extract_root_key(inner) {
+                        if mut_roots.contains_key(&root) {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "cannot pass `mut {root}` more than once in the same call (mutable aliasing violates MVS exclusive mutability)"
+                                ),
+                                arg.span,
+                            ));
+                        } else if borrow_roots.contains_key(&root) {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "cannot pass `mut {root}` while `{root}` is also borrowed in the same call (MVS rule)"
+                                ),
+                                arg.span,
+                            ));
+                        } else if take_roots.contains_key(&root) {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "cannot pass `mut {root}` while `{root}` is also moved via `take` in the same call (MVS rule)"
+                                ),
+                                arg.span,
+                            ));
+                        }
+                        mut_roots.insert(root, arg.span);
+                    }
+                }
+                ExprKind::Unary {
+                    op: UnaryOp::Take,
+                    expr: inner,
+                } => {
+                    if let Some(root) = Self::extract_root_key(inner) {
+                        let is_copy = !root.starts_with('@')
+                            && env.get(&root).is_some_and(|v| v.ty.is_copy());
+                        if !is_copy {
+                            if mut_roots.contains_key(&root) {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "cannot move `take {root}` while `{root}` is also passed as `mut` in the same call (MVS rule)"
+                                    ),
+                                    arg.span,
+                                ));
+                            } else if borrow_roots.contains_key(&root) {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "cannot move `take {root}` while `{root}` is also borrowed in the same call (MVS rule)"
+                                    ),
+                                    arg.span,
+                                ));
+                            }
+                            take_roots.insert(root, arg.span);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(root) = Self::extract_root_key(&arg.value) {
+                        if mut_roots.contains_key(&root) {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "cannot borrow `{root}` while it is also passed as `mut {root}` in the same call (MVS rule)"
+                                ),
+                                arg.span,
+                            ));
+                        } else if take_roots.contains_key(&root) {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "cannot borrow `{root}` while it is also moved via `take {root}` in the same call (MVS rule)"
+                                ),
+                                arg.span,
+                            ));
+                        }
+                        borrow_roots.insert(root, arg.span);
+                    }
+                }
+            }
+        }
+
+        let mut call_generics: Option<Vec<GenericParam>> = None;
+        let (callee_ty, callee_origin, mut call_sig) = match &callee.kind {
+            ExprKind::FieldAccess {
+                base,
+                field,
+                safe_nav,
+            } => {
+                if let ExprKind::Ident(bname) = &base.kind {
+                    if !env.contains_key(bname) {
+                        if let Some(mname) = self.import_aliases.get(bname) {
+                            call_generics = self
+                                .module_fn_generics
+                                .get(&(mname.clone(), field.clone()))
+                                .cloned();
+                        } else {
+                            call_generics = self
+                                .method_generics
+                                .get(&(bname.clone(), field.clone()))
+                                .cloned();
+                        }
+                    }
+                }
+                self.check_field_access(base, field, *safe_nav, callee.span, env, ctx)
+            }
+            _ => {
+                let (t, o) = self.check_expr(callee, env, ctx);
+                (t, o, None)
+            }
+        };
+        if call_sig.is_none() {
+            if let ExprKind::Ident(name) = &callee.kind {
+                if !env.contains_key(name) {
+                    let method_sig = ctx
+                        .self_struct
+                        .as_ref()
+                        .and_then(|s| self.methods.get(&(s.clone(), name.clone())).cloned());
+                    let fn_sig = self.functions.get(name).cloned();
+                    call_sig = match (method_sig, fn_sig) {
+                        (Some(ms), Some(fs)) => {
+                            if args.len() > ms.params.len() && args.len() <= fs.params.len() {
+                                call_generics = self.fn_generics.get(name).cloned();
+                                Some(fs)
+                            } else {
+                                if let Some(s) = &ctx.self_struct {
+                                    call_generics = self
+                                        .method_generics
+                                        .get(&(s.clone(), name.clone()))
+                                        .cloned();
+                                }
+                                Some(ms)
+                            }
+                        }
+                        (Some(ms), None) => {
+                            if let Some(s) = &ctx.self_struct {
+                                call_generics = self
+                                    .method_generics
+                                    .get(&(s.clone(), name.clone()))
+                                    .cloned();
+                            }
+                            Some(ms)
+                        }
+                        (None, Some(fs)) => {
+                            call_generics = self.fn_generics.get(name).cloned();
+                            Some(fs)
+                        }
+                        (None, None) => None,
+                    };
+                }
+            }
+        }
+        if call_generics.is_none() {
+            if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                if let Some(sname) = match &base.kind {
+                    ExprKind::Ident(v) => env.get(v).and_then(|vi| match vi.ty.base_ty() {
+                        Ty::Struct { name, .. } => Some(name.clone()),
+                        _ => None,
+                    }),
+                    _ => None,
+                } {
+                    call_generics = self.method_generics.get(&(sname, field.clone())).cloned();
+                }
+            }
+        }
+
+        if call_sig.is_none() {
+            if let Ty::Fn { params, ret } = callee_ty.base_ty().clone() {
+                let n = params.len();
+                call_sig = Some(FnSig {
+                    name: "<fn>".to_string(),
+                    params: params
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, t)| (ParamMode::Borrow, format!("arg{idx}"), t))
+                        .collect(),
+                    param_defaults: vec![None; n],
+                    ret: *ret,
+                    is_verified: false,
+                    is_total: false,
+                    is_view: false,
+                    is_trusted: false,
+                    is_delegate_stub: false,
+                });
+            }
+        }
+
+        // Resolve expected struct field types for `Struct.new(field: |x| ...)` / `Struct(field: |x| ...)`
+        let ctor_struct_info: Option<StructInfo> = match &callee.kind {
+            ExprKind::Ident(name) => self.structs.get(name).cloned(),
+            ExprKind::FieldAccess { base, field, .. } if field == "new" => {
+                Self::extract_type_expr_ident(base)
+                    .and_then(|n| self.structs.get(n).cloned())
+            }
+            _ => None,
+        };
+
+        let mut arg_origin = callee_origin;
+        let mut arg_tys = Vec::with_capacity(args.len() + usize::from(block.is_some()));
+        for (arg_idx, arg) in args.iter().enumerate() {
+            let expected_arg_ty: Option<Ty> = if let Some(ref aname) = arg.name {
+                ctor_struct_info
+                    .as_ref()
+                    .and_then(|st| st.field_map.get(aname).cloned())
+                    .or_else(|| {
+                        call_sig.as_ref().and_then(|sig| {
+                            sig.params
+                                .iter()
+                                .find(|(_, pn, _)| pn == aname)
+                                .map(|(_, _, t)| t.clone())
+                        })
+                    })
+            } else {
+                call_sig
+                    .as_ref()
+                    .and_then(|sig| sig.params.get(arg_idx).map(|(_, _, t)| t.clone()))
+            };
+            let (t, o) =
+                self.check_expr_with_expected(&arg.value, expected_arg_ty.as_ref(), env, ctx);
+            arg_tys.push(t);
+            if o == Origin::LocalOwned {
+                arg_origin = Origin::LocalOwned;
+            } else if o == Origin::Param && arg_origin == Origin::StaticLit {
+                arg_origin = Origin::Param;
+            }
+        }
+
+        // Enforce MVS linear ownership for custom-`Drop` structs placed into struct
+        // literals (`Holder.new(a: a)`) or `Some`/`Ok`/`Err`:
+        // moving a local marks it moved (so subsequent use is a compile error), while
+        // moving out of a borrowed parameter or `@field` is rejected outright!
+        let is_builtin_wrapper_ctor = match &callee.kind {
+            ExprKind::Ident(n) => matches!(n.as_str(), "Some" | "Ok" | "Err"),
+            ExprKind::Path { base, member } => matches!(
+                (&base.kind, member.as_str()),
+                (ExprKind::Ident(b), "Some") if b == "Option"
+            ) || matches!(
+                (&base.kind, member.as_str()),
+                (ExprKind::Ident(b), "Ok" | "Err") if b == "Result"
+            ),
+            _ => false,
+        };
+        let is_struct_ctor_call = ctor_struct_info.is_some()
+            && (call_sig.is_none() || args.iter().any(|a| a.name.is_some()));
+        if is_struct_ctor_call || is_builtin_wrapper_ctor {
+            for (arg, arg_ty) in args.iter().zip(arg_tys.iter()) {
+                if !matches!(
+                    arg.value.kind,
+                    ExprKind::Unary {
+                        op: UnaryOp::Take,
+                        ..
+                    }
+                ) && self.contains_custom_drop(arg_ty)
+                {
+                    if let ExprKind::Ident(vname) = &arg.value.kind {
+                        if let Some(info) = env.get_mut(vname) {
+                            if info.origin == Origin::Param {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "cannot move non-Copy `Drop` value `{vname}` out of borrowed parameter"
+                                    ),
+                                    arg.span,
+                                ));
+                            } else {
+                                info.moved = true;
+                                info.moved_span = Some(arg.span);
+                            }
+                        }
+                    } else if matches!(arg.value.kind, ExprKind::FieldRef(_)) {
+                        self.errors.push(Diagnostic::new(
+                            "cannot move non-Copy `Drop` value out of struct field",
+                            arg.span,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Trailing `do ... end` block passed as the final `Fn(...)` parameter
+        // (e.g. RSpec `describe("math") do ... end`, `before_each do ... end`, `router.get("/hi") do |req| ... end`).
+        let mut block_used_as_fn_arg = false;
+        let mut synthetic_args_owned: Option<Vec<Arg>> = None;
+        if let (Some(blk), Some(sig)) = (block.as_ref(), call_sig.as_ref()) {
+            if args.len() < sig.params.len() {
+                if let Some((_, _, last_pty)) = sig.params.get(args.len()) {
+                    if matches!(last_pty.base_ty(), Ty::Fn { .. }) {
+                        let ptypes = vec![None; blk.params.len()];
+                        let dummy = Expr {
+                            kind: ExprKind::Nil,
+                            span: blk.span,
+                        };
+                        let (bt, _) = self.check_lambda(
+                            &blk.params,
+                            &ptypes,
+                            None,
+                            &dummy,
+                            Some(&blk.body),
+                            Some(last_pty),
+                            env,
+                            ctx,
+                        );
+                        arg_tys.push(bt);
+                        let mut all_args = args.to_vec();
+                        all_args.push(Arg {
+                            name: None,
+                            value: dummy,
+                            span: blk.span,
+                        });
+                        synthetic_args_owned = Some(all_args);
+                        block_used_as_fn_arg = true;
+                    }
+                }
+            }
+        }
+        let eff_args: &[Arg] = synthetic_args_owned.as_deref().unwrap_or(args);
+        let first_arg_ty = arg_tys.first().cloned().unwrap_or(Ty::Unknown);
+
+        // MVS immutability check: reject passing an immutable parameter (or a `String`
+        // field of one, e.g. `mut h.name` or implicit `h.name`) to a `mut` argument.
+        {
+            let mut m_pos = 0usize;
+            let mut m_used = vec![false; call_sig.as_ref().map_or(0, |s| s.params.len())];
+            for (arg, arg_ty) in eff_args.iter().zip(arg_tys.iter()) {
+                let is_explicit_mut = matches!(
+                    arg.value.kind,
+                    ExprKind::Unary {
+                        op: UnaryOp::Mut,
+                        ..
+                    }
+                );
+                let is_sig_mut = if let Some(sig) = &call_sig {
+                    let pidx = if let Some(ref aname) = arg.name {
+                        sig.params.iter().position(|(_, p, _)| p == aname)
+                    } else {
+                        while m_pos < sig.params.len() && m_used[m_pos] {
+                            m_pos += 1;
+                        }
+                        if m_pos < sig.params.len() {
+                            let i = m_pos;
+                            m_pos += 1;
+                            Some(i)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(i) = pidx {
+                        m_used[i] = true;
+                        sig.params[i].0 == ParamMode::Mut
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if is_explicit_mut || is_sig_mut {
+                    let inner_expr = match &arg.value.kind {
+                        ExprKind::Unary {
+                            op: UnaryOp::Mut,
+                            expr,
+                        } => expr.as_ref(),
+                        _ => &arg.value,
+                    };
+                    if let Some(root) = Self::extract_root_key(inner_expr) {
+                        if !root.starts_with('@') {
+                            if let Some(info) = env.get(&root) {
+                                if info.is_immutable_param
+                                    && (matches!(info.ty.base_ty(), Ty::String)
+                                        || matches!(arg_ty.base_ty(), Ty::String))
+                                {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "cannot pass immutable parameter `{root}` as `mut` (MVS rule: declare parameter as `mut {root}`)"
+                                        ),
+                                        arg.span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut generic_subst: HashMap<String, Ty> = HashMap::new();
+        if let Some(sig) = &call_sig {
+            // Enforce MVS Rule 3 aliasing & move-marking even when the caller omits
+            // explicit `mut`/`take` keywords at the call site.
+            let mut sig_mut_roots: HashMap<String, Span> = HashMap::new();
+            let mut sig_borrow_roots: HashMap<String, Span> = HashMap::new();
+            let mut sig_pos = 0usize;
+            let mut sig_used = vec![false; sig.params.len()];
+            for arg in eff_args {
+                let pidx = if let Some(ref aname) = arg.name {
+                    sig.params.iter().position(|(_, p, _)| p == aname)
+                } else {
+                    while sig_pos < sig.params.len() && sig_used[sig_pos] {
+                        sig_pos += 1;
+                    }
+                    if sig_pos < sig.params.len() {
+                        let i = sig_pos;
+                        sig_pos += 1;
+                        Some(i)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(i) = pidx {
+                    sig_used[i] = true;
+                    let pmode = sig.params[i].0;
+                    let already_explicit = matches!(
+                        arg.value.kind,
+                        ExprKind::Unary {
+                            op: UnaryOp::Mut | UnaryOp::Take,
+                            ..
+                        }
+                    );
+                    if !already_explicit {
+                        if let Some(root) = Self::extract_root_key(&arg.value) {
+                            match pmode {
+                                ParamMode::Mut => {
+                                    if sig_mut_roots.contains_key(&root)
+                                        || mut_roots.contains_key(&root)
+                                    {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "cannot pass `{root}` to multiple `mut` parameters in the same call (MVS exclusive mutability)"
+                                            ),
+                                            arg.span,
+                                        ));
+                                    } else if sig_borrow_roots.contains_key(&root) {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "cannot pass `{root}` as `mut` while `{root}` is also borrowed in the same call (MVS rule)"
+                                            ),
+                                            arg.span,
+                                        ));
+                                    }
+                                    sig_mut_roots.insert(root, arg.span);
+                                }
+                                ParamMode::Take => {
+                                    if !root.starts_with('@') {
+                                        if let Some(info) = env.get_mut(&root) {
+                                            if !info.ty.is_copy() {
+                                                info.moved = true;
+                                                info.moved_span = Some(arg.span);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    if sig_mut_roots.contains_key(&root) {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "cannot borrow `{root}` while it is also passed to a `mut` parameter in the same call (MVS rule)"
+                                            ),
+                                            arg.span,
+                                        ));
+                                    }
+                                    sig_borrow_roots.insert(root, arg.span);
+                                }
+                            }
+                        }
+                    } else if pmode == ParamMode::Mut {
+                        if let ExprKind::Unary { expr: inner, .. } = &arg.value.kind {
+                            if let Some(root) = Self::extract_root_key(inner) {
+                                sig_mut_roots.insert(root, arg.span);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(generics) = &call_generics {
+                let type_param_names: Vec<String> = generics
+                    .iter()
+                    .filter_map(|g| match g {
+                        GenericParam::Type { name, .. } => Some(name.clone()),
+                        GenericParam::Const { .. } => None,
+                    })
+                    .collect();
+                let explicit_tys: Vec<Ty> = type_args
+                    .iter()
+                    .filter_map(|a| match a {
+                        TypeArg::Type(t) => Some(self.resolve_type(t)),
+                        TypeArg::ConstExpr(_) => None,
+                    })
+                    .collect();
+                for (tp_name, ety) in type_param_names.iter().zip(explicit_tys.iter()) {
+                    generic_subst.insert(tp_name.clone(), ety.clone());
+                }
+                self.infer_generic_subst(sig, eff_args, &arg_tys, &mut generic_subst, span);
+                self.check_generic_bounds(generics, &generic_subst, &sig.name, span);
+            }
+
+            // Struct literal constructor `MyStruct.new(field1: v1, ...)` coexists with
+            // user-defined `def new(...)` convenience methods (e.g. `Deque[T].new(buf: ...)`).
+            let is_struct_field_ctor = match &callee.kind {
+                ExprKind::FieldAccess { base, field, .. } if field == "new" => {
+                    let sname = Self::extract_type_expr_ident(base);
+                    sname.and_then(|n| self.structs.get(n)).is_some_and(|st| {
+                        !eff_args.is_empty()
+                            && eff_args.iter().all(|a| {
+                                a.name
+                                    .as_deref()
+                                    .is_some_and(|fnm| st.field_map.contains_key(fnm))
+                            })
+                    })
+                }
+                _ => false,
+            };
+            if is_struct_field_ctor {
+                if let Some(st) = &ctor_struct_info {
+                    self.check_struct_ctor_args(st, eff_args, &arg_tys, span);
+                }
+            } else if generic_subst.is_empty() {
+                self.check_call_args(sig, eff_args, &arg_tys, span);
+            } else {
+                let mut inst_sig = sig.clone();
+                for (_, _, pty) in &mut inst_sig.params {
+                    *pty = pty.subst(&generic_subst);
+                }
+                inst_sig.ret = inst_sig.ret.subst(&generic_subst);
+                self.check_call_args(&inst_sig, eff_args, &arg_tys, span);
+            }
+        } else if let Some(st) = &ctor_struct_info {
+            if !eff_args.is_empty() && eff_args.iter().any(|a| a.name.is_some()) {
+                self.check_struct_ctor_args(st, eff_args, &arg_tys, span);
+            }
+        }
+
+        if !block_used_as_fn_arg {
+            if let Some(blk) = block {
+                let mut inner = env.clone();
+                for p in &blk.params {
+                    inner.insert(p.clone(), VarInfo::new(Ty::Unknown, Origin::Param));
+                }
+                let blk_ctx = FnCtx {
+                    in_loop: true,
+                    ..ctx.clone()
+                };
+                for s in &blk.body {
+                    self.check_stmt(s, &mut inner, &blk_ctx, false);
+                }
+                self.check_loop_moved_outer_vars(env, &inner, &blk.body);
+                Self::propagate_moves(env, &inner);
+                Self::propagate_unnarrowings(env, &inner);
+            }
+        }
+
+        let ret_ty = match &callee.kind {
+            ExprKind::Ident(name) => {
+                if let Some(sig) = &call_sig {
+                    if generic_subst.is_empty() {
+                        sig.ret.clone()
+                    } else {
+                        sig.ret.subst(&generic_subst)
+                    }
+                } else if let Some(st) = self.structs.get(name) {
+                    Ty::Struct {
+                        name: st.name.clone(),
+                        is_view: st.is_view,
+                    }
+                } else if matches!(
+                    name.as_str(),
+                    "puts" | "print" | "eputs" | "eprint" | "assert"
+                ) {
+                    if name == "assert"
+                        && matches!(first_arg_ty.base_ty(), Ty::SimdVec(_, _))
+                    {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "`assert` condition must be `Bool`, found `{first_arg_ty:?}`"
+                            ),
+                            args.first().map(|a| a.span).unwrap_or(span),
+                        ));
+                    }
+                    Ty::Unit
+                } else if name == "Ok" {
+                    Ty::Result(Box::new(first_arg_ty), Box::new(Ty::Unknown))
+                } else if name == "Err" {
+                    Ty::Result(Box::new(Ty::Unknown), Box::new(first_arg_ty))
+                } else if name == "Some" {
+                    Ty::Option(Box::new(first_arg_ty))
+                } else {
+                    Ty::Unknown
+                }
+            }
+            ExprKind::Path { base, member }
+                if matches!(
+                    (&base.kind, member.as_str()),
+                    (ExprKind::Ident(b), "Some") if b == "Option"
+                ) =>
+            {
+                Ty::Option(Box::new(first_arg_ty))
+            }
+            ExprKind::Path { base, member }
+                if matches!(
+                    (&base.kind, member.as_str()),
+                    (ExprKind::Ident(b), "Ok") if b == "Result"
+                ) =>
+            {
+                Ty::Result(Box::new(first_arg_ty), Box::new(Ty::Unknown))
+            }
+            ExprKind::Path { base, member }
+                if matches!(
+                    (&base.kind, member.as_str()),
+                    (ExprKind::Ident(b), "Err") if b == "Result"
+                ) =>
+            {
+                Ty::Result(Box::new(Ty::Unknown), Box::new(first_arg_ty))
+            }
+            ExprKind::FieldAccess { base, field, .. }
+                if matches!(field.as_str(), "new" | "with_capacity" | "filled") =>
+            {
+                let ctor_ty = if !matches!(callee_ty, Ty::Unknown) {
+                    if generic_subst.is_empty() {
+                        callee_ty
+                    } else {
+                        callee_ty.subst(&generic_subst)
+                    }
+                } else {
+                    self.resolve_constructor_type(base, field)
+                        .unwrap_or(callee_ty)
+                };
+                if field == "filled" {
+                    if let Ty::Array(elem_ty) = ctor_ty.base_ty() {
+                        if args.len() != 2 {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "`Array.filled` expects 2 arguments `(n, val)`, found {}",
+                                    args.len()
+                                ),
+                                span,
+                            ));
+                            ctor_ty
+                        } else {
+                            let n_ty = &arg_tys[0];
+                            if !matches!(n_ty.base_ty(), Ty::Int64 | Ty::UInt64)
+                                && !n_ty.is_unresolved()
+                            {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "`Array.filled` length must be `Int64` or `UInt64`, found `{n_ty:?}`"
+                                    ),
+                                    args[0].span,
+                                ));
+                            }
+                            let val_ty = &arg_tys[1];
+                            let effective_elem = if elem_ty.is_unresolved() {
+                                val_ty.clone()
+                            } else {
+                                if !val_ty.can_coerce_to(elem_ty) {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "`Array.filled` value type mismatch: expected `{elem_ty:?}`, found `{val_ty:?}`"
+                                        ),
+                                        args[1].span,
+                                    ));
+                                }
+                                (**elem_ty).clone()
+                            };
+                            if !effective_elem.is_unresolved()
+                                && self.is_droppable_ty(&effective_elem)
+                            {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "`Array.filled` requires a copyable (non-droppable) element type, found `{effective_elem:?}`"
+                                    ),
+                                    args[1].span,
+                                ));
+                            }
+                            if elem_ty.is_unresolved() && !effective_elem.is_unresolved() {
+                                Ty::Array(Box::new(effective_elem))
+                            } else {
+                                ctor_ty
+                            }
+                        }
+                    } else {
+                        ctor_ty
+                    }
+                } else {
+                    ctor_ty
+                }
+            }
+            ExprKind::FieldAccess { field, .. } if field == "extend_bytes!" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "`Array[UInt8].extend_bytes!` expects 1 argument, found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                } else {
+                    let src_ty = &arg_tys[0];
+                    if !matches!(src_ty.base_ty(), Ty::Str | Ty::String | Ty::Bytes)
+                        && !src_ty.is_unresolved()
+                    {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "`Array[UInt8].extend_bytes!` expects `StrView`, `String`, or `Bytes`, found `{src_ty:?}`"
+                            ),
+                            args[0].span,
+                        ));
+                    }
+                }
+                Ty::Unit
+            }
+            ExprKind::FieldAccess { field, .. }
+                if matches!(field.as_str(), "reduce" | "inject")
+                    && matches!(callee_ty, Ty::Unknown)
+                    && !arg_tys.is_empty() =>
+            {
+                first_arg_ty
+            }
+            _ => {
+                if let Ty::Fn { ret, .. } = callee_ty.base_ty() {
+                    if generic_subst.is_empty() {
+                        (**ret).clone()
+                    } else {
+                        ret.subst(&generic_subst)
+                    }
+                } else if generic_subst.is_empty() {
+                    callee_ty
+                } else {
+                    callee_ty.subst(&generic_subst)
+                }
+            }
+        };
+
+        let res_origin = if ret_ty.is_copy() && !ret_ty.is_view() {
+            Origin::StaticLit
+        } else if ret_ty.is_view() || matches!(ret_ty, Ty::Unknown) {
+            arg_origin
+        } else {
+            Origin::LocalOwned
+        };
+        (ret_ty, res_origin)
+    }
+
+    pub(crate) fn check_struct_ctor_args(
+        &mut self,
+        st: &StructInfo,
+        args: &[Arg],
+        arg_tys: &[Ty],
+        _call_span: Span,
+    ) {
+        let mut seen = HashSet::new();
+        for (arg, arg_ty) in args.iter().zip(arg_tys.iter()) {
+            let Some(ref fname) = arg.name else {
+                continue;
+            };
+            if !seen.insert(fname.clone()) {
+                self.errors.push(Diagnostic::new(
+                    format!("duplicate field `{fname}` in constructor for `{}`", st.name),
+                    arg.span,
+                ));
+            }
+            if let Some(expected) = st.field_map.get(fname) {
+                if !arg_ty.can_coerce_to(expected) {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "type mismatch for field `{fname}` in `{}`: expected `{expected:?}`, found `{arg_ty:?}`",
+                            st.name
+                        ),
+                        arg.span,
+                    ));
+                }
+            } else {
+                self.errors.push(Diagnostic::new(
+                    format!("unknown field `{fname}` in constructor for `{}`", st.name),
+                    arg.span,
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn check_call_args(&mut self, sig: &FnSig, args: &[Arg], arg_tys: &[Ty], call_span: Span) {
+        if sig.is_delegate_stub {
+            return;
+        }
+        let n_params = sig.params.len();
+        let mut provided = vec![false; n_params];
+        let mut pos_idx = 0usize;
+
+        for (arg, arg_ty) in args.iter().zip(arg_tys.iter()) {
+            if let Some(aname) = &arg.name {
+                let matched_idx = sig
+                    .params
+                    .iter()
+                    .position(|(_, p, _)| p == aname)
+                    .or_else(|| {
+                        if aname == "using" {
+                            sig.params
+                                .iter()
+                                .enumerate()
+                                .position(|(i, (m, _, _))| *m == ParamMode::Using && !provided[i])
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(idx) = matched_idx {
+                    if provided[idx] {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "duplicate argument `{aname}` in call to `{}`",
+                                sig.name
+                            ),
+                            arg.span,
+                        ));
+                    }
+                    provided[idx] = true;
+                    let expected = &sig.params[idx].2;
+                    if !arg_ty.can_coerce_to(expected) {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "type mismatch for argument `{aname}` in call to `{}`: expected `{expected:?}`, found `{arg_ty:?}`",
+                                sig.name
+                            ),
+                            arg.span,
+                        ));
+                    }
+                } else {
+                    self.errors.push(Diagnostic::new(
+                        format!("unknown named argument `{aname}` in call to `{}`", sig.name),
+                        arg.span,
+                    ));
+                }
+            } else {
+                while pos_idx < n_params && provided[pos_idx] {
+                    pos_idx += 1;
+                }
+                if pos_idx < n_params {
+                    provided[pos_idx] = true;
+                    let expected = &sig.params[pos_idx].2;
+                    if !arg_ty.can_coerce_to(expected) {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "type mismatch for argument `{}` in call to `{}`: expected `{expected:?}`, found `{arg_ty:?}`",
+                                sig.params[pos_idx].1, sig.name
+                            ),
+                            arg.span,
+                        ));
+                    }
+                    pos_idx += 1;
+                } else {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "too many arguments in call to `{}`: expected at most {n_params}, got {}",
+                            sig.name,
+                            args.len()
+                        ),
+                        arg.span,
+                    ));
+                    break;
+                }
+            }
+        }
+
+        for (i, (mode, pname, _)) in sig.params.iter().enumerate() {
+            if !provided[i] {
+                let has_default = sig
+                    .param_defaults
+                    .get(i)
+                    .is_some_and(|d| d.is_some());
+                let is_optional = *mode == ParamMode::Using || has_default;
+                if !is_optional {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "missing required argument `{pname}` in call to `{}`",
+                            sig.name
+                        ),
+                        call_span,
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn builtin_sig(name: &str, params: Vec<(&str, Ty)>, ret: Ty) -> FnSig {
+        let n = params.len();
+        FnSig {
+            name: name.to_string(),
+            params: params
+                .into_iter()
+                .map(|(p, t)| (ParamMode::Borrow, p.to_string(), t))
+                .collect(),
+            param_defaults: vec![None; n],
+            ret,
+            is_verified: false,
+            is_total: false,
+            is_view: false,
+            is_trusted: false,
+            is_delegate_stub: false,
+        }
+    }
+}

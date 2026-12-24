@@ -33,21 +33,15 @@ def main
   mut buf = Array[UInt8].with_capacity(total_len.to_u64)
   pos = 0
   block = 0
-  while pos < total_len
-    copy_len = total_len - pos
-    if copy_len > snip_len
-      copy_len = snip_len
-    end
-    j = 0
-    while j < copy_len
-      buf.push!(snippet[j])
-      j += 1
-    end
-    if copy_len == snip_len
-      buf[pos + 110] = (48 + (block % 10)).to_u8
-    end
-    pos += copy_len
+  while pos + snip_len <= total_len
+    buf.extend_bytes!(snippet)
+    buf[pos + 110] = (48 + (block % 10)).to_u8
+    pos += snip_len
     block += 1
+  end
+  rem = total_len - pos
+  if rem > 0
+    buf.extend_bytes!(snippet[0...rem])
   end
 
   tok_count: UInt64 = 0_u64

@@ -1,0 +1,1036 @@
+use std::collections::HashMap;
+
+use demantoid_ast::*;
+
+use crate::{Checker, FnCtx, FnSig, Origin, Ty, VarInfo};
+
+impl Checker {
+    pub(crate) fn check_field_access(
+        &mut self,
+        base: &Expr,
+        field: &str,
+        safe_nav: bool,
+        span: Span,
+        env: &mut HashMap<String, VarInfo>,
+        ctx: &FnCtx,
+    ) -> (Ty, Origin, Option<FnSig>) {
+        if let Some(res) = self.try_check_factory_field_access(base, field, span) {
+            return res;
+        }
+        if let ExprKind::Ident(bname) = &base.kind {
+            if !env.contains_key(bname) {
+                if bname == "StringBuf" {
+                    self.errors.push(Diagnostic::new(
+                        "StringBuf has been removed; use mutable String (`mut s = String.new` or `String.with_capacity(...)`)",
+                        span,
+                    ));
+                    return (Ty::String, Origin::LocalOwned, None);
+                }
+                if self.no_alloc {
+                    if matches!(
+                        bname.as_str(),
+                        "Array" | "String" | "Map" | "Hash" | "Pool" | "Shared"
+                    ) && matches!(field, "new" | "with_capacity" | "filled")
+                    {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "`{bname}.{field}` allocates on the heap, which is forbidden in a `no_alloc` module"
+                            ),
+                            span,
+                        ));
+                    } else if (bname == "Math" && field == "fmt_f64")
+                        || (bname == "Env" && matches!(field, "arg" | "get"))
+                        || (bname == "Ffi"
+                            && matches!(field, "from_cstr" | "string_from_ptr" | "alloc"))
+                        || (bname == "Gpu" && matches!(field, "device_name" | "backend_name"))
+                        || (bname == "File"
+                            && matches!(
+                                field,
+                                "read" | "write" | "exists?" | "append" | "remove" | "size"
+                            ))
+                    {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "`{bname}.{field}` may allocate on the heap, which is forbidden in a `no_alloc` module"
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                let static_builtin_ty: Option<(Ty, Option<FnSig>)> = match (bname.as_str(), field) {
+                    (
+                        "Math",
+                        "sqrt" | "cbrt" | "sin" | "cos" | "tan" | "atan2" | "exp" | "ln"
+                        | "log2" | "log10" | "pow" | "floor" | "ceil" | "round" | "abs"
+                        | "fmod",
+                    ) => Some((Ty::Float64, None)),
+                    ("Math", "nan?" | "is_nan?" | "finite?" | "is_finite?") => {
+                        Some((Ty::Bool, None))
+                    }
+                    ("Math", "fmt_f64") => Some((Ty::String, None)),
+                    ("Bits", "popcount" | "clz" | "ctz" | "bswap64" | "rotl64" | "rotr64" | "bit_reverse64" | "pext64" | "pdep64") => {
+                        Some((Ty::UInt64, None))
+                    }
+                    ("Bits", "bswap32" | "rotl32" | "rotr32" | "bit_reverse32" | "pext32" | "pdep32") => {
+                        Some((Ty::UInt32, None))
+                    }
+                    ("Bits", "clmul64") => Some((Ty::UInt128, None)),
+                    ("Cpu", "has_feature?" | "mask_matches?") => Some((Ty::Bool, None)),
+                    ("Cpu", "feature_mask" | "cycles") => Some((Ty::UInt64, None)),
+                    ("Cpu", "spin_hint") => Some((Ty::Unit, None)),
+                    (
+                        "gpu",
+                        "id" | "global_id" | "global_id_x" | "global_id_y" | "global_id_z"
+                        | "block_id" | "block_id_x" | "block_id_y" | "block_id_z"
+                        | "thread_id" | "thread_id_x" | "thread_id_y" | "thread_id_z"
+                        | "block_dim" | "block_dim_x" | "block_dim_y" | "block_dim_z"
+                        | "grid_dim" | "grid_dim_x" | "grid_dim_y" | "grid_dim_z"
+                        | "subgroup_size" | "lane_id",
+                    ) => Some((Ty::Int64, None)),
+                    ("gpu", "barrier!") => Some((Ty::Unit, None)),
+                    ("gpu", "subgroup_reduce_sum" | "subgroup_reduce_max" | "subgroup_shuffle_xor") => {
+                        Some((Ty::Float32, None))
+                    }
+                    ("gpu", "atomic_add_f32!") => Some((Ty::Float32, None)),
+                    ("gpu", "atomic_add_u32!") => Some((Ty::UInt32, None)),
+                    ("Gpu", "available?" | "has_capability?") => Some((Ty::Bool, None)),
+                    ("Gpu", "device_count" | "subgroup_size" | "backend_kind") => {
+                        Some((Ty::Int64, None))
+                    }
+                    ("Gpu", "capability_mask" | "vram_bytes") => Some((Ty::UInt64, None)),
+                    ("Gpu", "device_name" | "backend_name") => Some((Ty::String, None)),
+                    ("Gpu", "alloc_bytes" | "graph_begin") => Some((Ty::RawPtr, None)),
+                    (
+                        "Gpu",
+                        "free!" | "sync!" | "copy_h2d!" | "copy_d2h!" | "copy_d2d!"
+                        | "memset_zero!" | "launch" | "launch_grid" | "graph_end"
+                        | "graph_replay!" | "graph_destroy!",
+                    ) => Some((Ty::Unit, None)),
+                    ("Gpu", "fp8_e4m3_from_f32") => Some((Ty::Float8E4M3, None)),
+                    ("Gpu", "fp8_e4m3_to_f32" | "fp8_e5m2_to_f32" | "fp4_to_f32") => {
+                        Some((Ty::Float32, None))
+                    }
+                    ("Gpu", "fp8_e5m2_from_f32") => Some((Ty::Float8E5M2, None)),
+                    ("Gpu", "fp4_from_f32") => Some((Ty::Float4E2M1, None)),
+                    ("Gpu", "fp4x2_pack") | ("Float4x2" | "FP4x2", "pack") => {
+                        Some((Ty::Float4x2, None))
+                    }
+                    ("Gpu", "fp4x2_lo" | "fp4x2_hi") => Some((Ty::Float4E2M1, None)),
+                    ("CryptoHw", "crc32c_u8" | "crc32c_u32" | "crc32c_u64") => {
+                        Some((Ty::UInt32, None))
+                    }
+                    ("CryptoHw", "clmul64") => Some((Ty::UInt128, None)),
+                    ("CryptoHw", "aes_enc_round" | "aes_enc_last" | "aes_dec_round" | "aes_dec_last") => {
+                        Some((Ty::SimdVec(Box::new(Ty::UInt8), 16), None))
+                    }
+                    ("CryptoHw", "sha256_rnds2" | "sha256_msg1" | "sha256_msg2") => {
+                        Some((Ty::SimdVec(Box::new(Ty::UInt32), 4), None))
+                    }
+                    (
+                        "u8x16",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::UInt8), 16), None)),
+                    (
+                        "u8x32",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::UInt8), 32), None)),
+                    (
+                        "i8x16",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::Int8), 16), None)),
+                    (
+                        "i32x4",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::Int32), 4), None)),
+                    (
+                        "i32x8",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::Int32), 8), None)),
+                    (
+                        "u32x4",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::UInt32), 4), None)),
+                    (
+                        "u64x2",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::UInt64), 2), None)),
+                    (
+                        "u64x4",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::UInt64), 4), None)),
+                    (
+                        "f16x8",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::Float16), 8), None)),
+                    (
+                        "bf16x8",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::BFloat16), 8), None)),
+                    (
+                        "f32x4",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::Float32), 4), None)),
+                    (
+                        "f32x8",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::Float32), 8), None)),
+                    (
+                        "f64x2",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::Float64), 2), None)),
+                    (
+                        "f64x4",
+                        "zero" | "splat" | "load" | "load_aligned" | "from_array",
+                    ) => Some((Ty::SimdVec(Box::new(Ty::Float64), 4), None)),
+                    (
+                        "Simd",
+                        "add_f64x4" | "sub_f64x4" | "mul_f64x4" | "fma_f64x4" | "min_f64x4"
+                        | "max_f64x4",
+                    ) => Some((Ty::FixedArray(Box::new(Ty::Float64), Some(4)), None)),
+                    ("Simd", "dot_f64x4" | "hsum_f64x4") => Some((Ty::Float64, None)),
+                    ("Simd", "add_f32x4" | "sub_f32x4" | "mul_f32x4" | "fma_f32x4") => {
+                        Some((Ty::FixedArray(Box::new(Ty::Float32), Some(4)), None))
+                    }
+                    ("Simd", "dot_f32x4" | "hsum_f32x4") => Some((Ty::Float32, None)),
+                    ("Simd", "add_i32x4" | "sub_i32x4" | "mul_i32x4") => {
+                        Some((Ty::FixedArray(Box::new(Ty::Int32), Some(4)), None))
+                    }
+                    ("Simd", "hsum_i32x4") => Some((Ty::Int32, None)),
+                    ("Simd", "add_u8x16" | "xor_u8x16" | "min_u8x16" | "max_u8x16") => {
+                        Some((Ty::FixedArray(Box::new(Ty::UInt8), Some(16)), None))
+                    }
+                    ("Clock", "now_ms" | "monotonic_ns") => Some((Ty::Int64, None)),
+                    ("Clock", "sleep_ms" | "sleep_ns") => Some((Ty::Unit, None)),
+                    ("Env", "args_count") => Some((Ty::Int64, None)),
+                    ("Env", "arg" | "get") => Some((Ty::String, None)),
+                    ("Env", "has?") => Some((Ty::Bool, None)),
+                    ("File", "read") => Some((Ty::String, None)),
+                    ("File", "write" | "exists?" | "append" | "remove") => Some((Ty::Bool, None)),
+                    ("File", "size") => Some((Ty::Int64, None)),
+                    ("Ffi", "null" | "alloc" | "ptr_add") => Some((Ty::RawPtr, None)),
+                    ("Ffi", "null?") => Some((Ty::Bool, None)),
+                    ("Ffi", "from_cstr" | "string_from_ptr") => Some((Ty::String, None)),
+                    ("Ffi", "bytes_from_ptr") => Some((Ty::Bytes, None)),
+                    ("Ffi", "cstr_len") => Some((Ty::UInt64, None)),
+                    ("Ffi", "free") => Some((Ty::Unit, None)),
+                    ("Target", "os" | "arch" | "family") => Some((Ty::Str, None)),
+                    ("Target", "is_unix?" | "is_windows?" | "is_wasm?") => Some((Ty::Bool, None)),
+                    ("Mem", "volatile_read_u8") => Some((Ty::UInt8, None)),
+                    ("Mem", "volatile_read_u16") => Some((Ty::UInt16, None)),
+                    ("Mem", "volatile_read_u32") => Some((Ty::UInt32, None)),
+                    ("Mem", "volatile_read_u64") => Some((Ty::UInt64, None)),
+                    ("Mem", "read_f64") => Some((Ty::Float64, None)),
+                    (
+                        "Mem",
+                        "volatile_write_u8"
+                        | "volatile_write_u16"
+                        | "volatile_write_u32"
+                        | "volatile_write_u64"
+                        | "write_f64"
+                        | "volatile_zero"
+                        | "compiler_fence"
+                        | "memory_fence"
+                        | "prefetch_read"
+                        | "prefetch_write"
+                        | "stream_store_u64"
+                        | "stream_store_u128"
+                        | "stream_copy!",
+                    ) => Some((Ty::Unit, None)),
+                    ("Mem", "size_of" | "align_of") => Some((Ty::UInt64, None)),
+                    ("Mem", "addr_of") => Some((Ty::RawPtr, None)),
+                    (
+                        "Atomic",
+                        "load_u128"
+                        | "load_u128_acquire"
+                        | "load_u128_relaxed"
+                        | "exchange_u128",
+                    ) => Some((Ty::UInt128, None)),
+                    ("Atomic", "cas_u128") => Some((Ty::Bool, None)),
+                    (
+                        "Atomic",
+                        "store_u128" | "store_u128_release" | "store_u128_relaxed",
+                    ) => Some((Ty::Unit, None)),
+                    (
+                        "Atomic",
+                        "load_i64"
+                        | "load_i64_acquire"
+                        | "load_i64_relaxed"
+                        | "fetch_add_i64"
+                        | "fetch_sub_i64"
+                        | "exchange_i64",
+                    ) => Some((Ty::Int64, None)),
+                    (
+                        "Atomic",
+                        "load_u64"
+                        | "load_u64_acquire"
+                        | "load_u64_relaxed"
+                        | "fetch_add_u64"
+                        | "fetch_sub_u64"
+                        | "exchange_u64",
+                    ) => Some((Ty::UInt64, None)),
+                    (
+                        "Atomic",
+                        "load_i32"
+                        | "load_i32_acquire"
+                        | "load_i32_relaxed"
+                        | "fetch_add_i32"
+                        | "fetch_sub_i32"
+                        | "exchange_i32",
+                    ) => Some((Ty::Int32, None)),
+                    ("Atomic", "cas_i64" | "cas_u64" | "cas_i32") => Some((Ty::Bool, None)),
+                    (
+                        "Atomic",
+                        "store_i64"
+                        | "store_i64_release"
+                        | "store_i64_relaxed"
+                        | "store_u64"
+                        | "store_u64_release"
+                        | "store_u64_relaxed"
+                        | "store_i32"
+                        | "store_i32_release"
+                        | "store_i32_relaxed"
+                        | "fence_acquire"
+                        | "fence_release"
+                        | "fence_seq_cst",
+                    ) => Some((Ty::Unit, None)),
+                    _ => {
+                        let resolved_mod = self.import_aliases.get(bname).cloned().or_else(|| {
+                            let k = (bname.clone(), field.to_string());
+                            if self.module_pub_fns.contains_key(&k)
+                                || self.module_pub_consts.contains_key(&k)
+                            {
+                                Some(bname.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        resolved_mod
+                            .and_then(|m| {
+                                self.module_pub_fns
+                                    .get(&(m.clone(), field.to_string()))
+                                    .map(|sig| (sig.ret.clone(), Some(sig.clone())))
+                                    .or_else(|| {
+                                        self.module_pub_consts
+                                            .get(&(m, field.to_string()))
+                                            .map(|ty| (ty.clone(), None))
+                                    })
+                                    .or_else(|| {
+                                        if self.enums.contains_key(field) {
+                                            Some((Ty::Enum(field.to_string()), None))
+                                        } else {
+                                            self.structs.get(field).map(|st| {
+                                                (
+                                                    Ty::Struct {
+                                                        name: st.name.clone(),
+                                                        is_view: st.is_view,
+                                                    },
+                                                    None,
+                                                )
+                                            })
+                                        }
+                                    })
+                            })
+                            .or_else(|| {
+                                self.methods
+                                    .get(&(bname.clone(), field.to_string()))
+                                    .map(|sig| (sig.ret.clone(), Some(sig.clone())))
+                            })
+                            .or_else(|| self.resolve_constructor_type(base, field).map(|t| (t, None)))
+                    }
+                };
+                if let Some((ty, sig)) = static_builtin_ty {
+                    let origin = if ty.is_copy() || ty.is_view() {
+                        Origin::StaticLit
+                    } else {
+                        Origin::LocalOwned
+                    };
+                    return (ty, origin, sig);
+                }
+            }
+        } else {
+            if let Some(dotted) = Self::extract_dotted_ident(base) {
+                let root = dotted.split('.').next().unwrap_or("");
+                if !env.contains_key(root) {
+                    if let Some(m) = self.import_aliases.get(&dotted).cloned() {
+                        if let Some(sig) = self.module_pub_fns.get(&(m.clone(), field.to_string())) {
+                            let ty = sig.ret.clone();
+                            let origin = if ty.is_copy() || ty.is_view() {
+                                Origin::StaticLit
+                            } else {
+                                Origin::LocalOwned
+                            };
+                            return (ty, origin, Some(sig.clone()));
+                        }
+                        if let Some(ty) = self.module_pub_consts.get(&(m, field.to_string())) {
+                            let origin = if ty.is_copy() || ty.is_view() {
+                                Origin::StaticLit
+                            } else {
+                                Origin::LocalOwned
+                            };
+                            return (ty.clone(), origin, None);
+                        }
+                    }
+                }
+            }
+            if self.no_alloc {
+                if let Some(root) = Self::extract_root_ident(base) {
+                    if matches!(
+                        root,
+                        "Array" | "String" | "Map" | "Hash" | "Pool" | "Shared"
+                    ) && matches!(field, "new" | "with_capacity" | "filled")
+                    {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "`{root}.{field}` allocates on the heap, which is forbidden in a `no_alloc` module"
+                            ),
+                            span,
+                        ));
+                    }
+                }
+            }
+            if let ExprKind::Call {
+                callee,
+                type_args,
+                args,
+                block,
+            } = &base.kind
+            {
+                if !type_args.is_empty() && args.is_empty() && block.is_none() {
+                    if let Some(bname) = Self::extract_type_expr_ident(callee) {
+                        let static_ty = self
+                            .methods
+                            .get(&(bname.to_string(), field.to_string()))
+                            .map(|sig| (sig.ret.clone(), Some(sig.clone())))
+                            .or_else(|| {
+                                self.resolve_constructor_type(base, field).map(|t| (t, None))
+                            });
+                        if let Some((ty, sig)) = static_ty {
+                            let origin = if ty.is_copy() || ty.is_view() {
+                                Origin::StaticLit
+                            } else {
+                                Origin::LocalOwned
+                            };
+                            return (ty, origin, sig);
+                        }
+                    }
+                }
+            }
+            if matches!(base.kind, ExprKind::FieldAccess { .. } | ExprKind::Path { .. })
+                && !Self::extract_root_ident(base).is_some_and(|r| env.contains_key(r))
+            {
+                if let Some(bname) = Self::extract_type_expr_ident(base) {
+                    if self.structs.contains_key(bname) {
+                        let static_ty = self
+                            .methods
+                            .get(&(bname.to_string(), field.to_string()))
+                            .map(|sig| (sig.ret.clone(), Some(sig.clone())))
+                            .or_else(|| {
+                                self.resolve_constructor_type(base, field).map(|t| (t, None))
+                            });
+                        if let Some((ty, sig)) = static_ty {
+                            let origin = if ty.is_copy() || ty.is_view() {
+                                Origin::StaticLit
+                            } else {
+                                Origin::LocalOwned
+                            };
+                            return (ty, origin, sig);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (bty, borigin) = self.check_expr(base, env, ctx);
+        if let Some(res) = self.try_check_mock_or_expect_field_access(&bty, field, span) {
+            return res;
+        }
+        if self.no_alloc {
+            let allocates = match bty.base_ty() {
+                Ty::Str => {
+                    matches!(field, "to_string" | "clone" | "upcase" | "downcase" | "to_array")
+                }
+                Ty::String => matches!(
+                    field,
+                    "to_string"
+                        | "clone"
+                        | "upcase"
+                        | "downcase"
+                        | "to_array"
+                        | "push!"
+                        | "push_str!"
+                        | "push_byte!"
+                        | "push_char!"
+                        | "clear!"
+                        | "reserve!"
+                        | "truncate!"
+                ),
+                Ty::Bytes => matches!(field, "to_array" | "to_string" | "clone"),
+                Ty::Array(_) => matches!(
+                    field,
+                    "to_string"
+                        | "clone"
+                        | "push!"
+                        | "append!"
+                        | "insert!"
+                        | "concat"
+                        | "resize!"
+                        | "extend_bytes!"
+                        | "map"
+                        | "flat_map"
+                        | "select"
+                        | "reject"
+                        | "take"
+                        | "drop"
+                        | "to_a"
+                ),
+                Ty::Pool(_) => matches!(field, "insert!" | "new" | "clone"),
+                Ty::Map(_, _) => matches!(field, "set!" | "keys" | "values" | "entries" | "clone"),
+                _ => false,
+            };
+            if allocates {
+                self.errors.push(Diagnostic::new(
+                    format!("method `.{field}` may allocate on the heap, which is forbidden in a `no_alloc` module"),
+                    span,
+                ));
+            }
+        }
+        let mut resolved_sig: Option<FnSig> = None;
+        let mut inner_ty = match bty.base_ty() {
+            Ty::Struct { name, .. } => self
+                .structs
+                .get(name)
+                .and_then(|st| st.field_map.get(field))
+                .cloned()
+                .or_else(|| {
+                    self.methods.get(&(name.clone(), field.to_string())).map(|s| {
+                        resolved_sig = Some(s.clone());
+                        s.ret.clone()
+                    })
+                })
+                .unwrap_or(Ty::Unknown),
+            Ty::Map(k, v) => {
+                // Heterogeneous lookup: Map[String, V] accepts `StrView` (`Ty::Str`) as well as `String`!
+                let lookup_k = if matches!(k.base_ty(), Ty::String) {
+                    Ty::Str
+                } else {
+                    (**k).clone()
+                };
+                match field {
+                    "get" | "remove!" | "delete!" => {
+                        let ret = Ty::Option(v.clone());
+                        resolved_sig = Some(Self::builtin_sig(
+                            field,
+                            vec![("key", lookup_k)],
+                            ret.clone(),
+                        ));
+                        ret
+                    }
+                    "get_or" => {
+                        let ret = (**v).clone();
+                        resolved_sig = Some(Self::builtin_sig(
+                            field,
+                            vec![("key", lookup_k), ("fallback", ret.clone())],
+                            ret.clone(),
+                        ));
+                        ret
+                    }
+                    "has?" | "contains?" => {
+                        resolved_sig = Some(Self::builtin_sig(
+                            field,
+                            vec![("key", lookup_k)],
+                            Ty::Bool,
+                        ));
+                        Ty::Bool
+                    }
+                    "empty?" | "is_empty?" => Ty::Bool,
+                    "len" | "size" => Ty::Int64,
+                    "set!" | "clear!" => Ty::Unit,
+                    "keys" => Ty::Array(k.clone()),
+                    "values" => Ty::Array(v.clone()),
+                    "entries" => Ty::Array(Box::new(Ty::Tuple(vec![(**k).clone(), (**v).clone()]))),
+                    _ => self
+                        .methods
+                        .get(&("Map".to_string(), field.to_string()))
+                        .map(|s| {
+                            resolved_sig = Some(s.clone());
+                            s.ret.clone()
+                        })
+                        .unwrap_or(Ty::Unknown),
+                }
+            }
+            Ty::Option(inner) if safe_nav => match inner.base_ty() {
+                Ty::Struct { name, .. } => self
+                    .structs
+                    .get(name)
+                    .and_then(|st| st.field_map.get(field))
+                    .cloned()
+                    .or_else(|| {
+                        self.methods.get(&(name.clone(), field.to_string())).map(|s| {
+                            resolved_sig = Some(s.clone());
+                            s.ret.clone()
+                        })
+                    })
+                    .unwrap_or(Ty::Unknown),
+                Ty::String | Ty::Str => match field {
+                    "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
+                    "empty?" | "blank?" => Ty::Bool,
+                    "trim" | "as_str" | "slice" | "slice_bytes" => Ty::Str,
+                    _ => Ty::Unknown,
+                },
+                _ => Ty::Unknown,
+            },
+            Ty::Option(inner) => match field {
+                "some?" | "is_some?" | "none?" | "is_none?" => Ty::Bool,
+                "unwrap" | "unwrap_or" => inner.as_ref().clone(),
+                _ => Ty::Unknown,
+            },
+            Ty::Result(ok, err) => match field {
+                "ok?" | "is_ok?" | "err?" | "is_err?" => Ty::Bool,
+                "unwrap" | "unwrap_or" => ok.as_ref().clone(),
+                "unwrap_err" => err.as_ref().clone(),
+                _ => Ty::Unknown,
+            },
+            Ty::Float64
+            | Ty::Float32
+            | Ty::Float16
+            | Ty::BFloat16
+            | Ty::Float8E4M3
+            | Ty::Float8E5M2
+            | Ty::Float4E2M1 => match field {
+                "abs" | "floor" | "ceil" | "round" | "sqrt" | "rsqrt" | "cbrt" | "exp" | "ln"
+                | "log2" | "sin" | "cos" | "tanh" | "erf" | "min" | "max" | "fma" | "powf" => {
+                    if matches!(bty.base_ty(), Ty::Float32) {
+                        Ty::Float32
+                    } else {
+                        Ty::Float64
+                    }
+                }
+                "to_f64" => Ty::Float64,
+                "to_f32" => Ty::Float32,
+                "to_f16" => Ty::Float16,
+                "to_bf16" => Ty::BFloat16,
+                "to_f8e4m3" | "to_f8" => Ty::Float8E4M3,
+                "to_f8e5m2" => Ty::Float8E5M2,
+                "to_f4" | "to_f4e2m1" => Ty::Float4E2M1,
+                "to_i8" => Ty::Int8,
+                "to_i16" => Ty::Int16,
+                "to_i32" => Ty::Int32,
+                "to_i64" | "to_int" => Ty::Int64,
+                "to_i128" => Ty::Int128,
+                "to_u8" => Ty::UInt8,
+                "to_u16" => Ty::UInt16,
+                "to_u32" => Ty::UInt32,
+                "to_u64" | "to_size" => Ty::UInt64,
+                "to_u128" => Ty::UInt128,
+                "nan?" | "is_nan?" | "finite?" | "is_finite?" => Ty::Bool,
+                _ => {
+                    let tn = match bty.base_ty() {
+                        Ty::Float32 => "Float32",
+                        Ty::Float16 => "Float16",
+                        Ty::BFloat16 => "BFloat16",
+                        Ty::Float8E4M3 => "Float8E4M3",
+                        Ty::Float8E5M2 => "Float8E5M2",
+                        Ty::Float4E2M1 => "Float4E2M1",
+                        _ => "Float64",
+                    };
+                    self.methods
+                        .get(&(tn.to_string(), field.to_string()))
+                        .map(|s| {
+                            resolved_sig = Some(s.clone());
+                            s.ret.clone()
+                        })
+                        .unwrap_or(Ty::Unknown)
+                }
+            },
+            Ty::Float4x2 => match field {
+                "lo" | "hi" => Ty::Float4E2M1,
+                "to_u8" | "bits" => Ty::UInt8,
+                _ => Ty::Unknown,
+            },
+            Ty::GpuSlice(_) => match field {
+                "len" | "size" => Ty::Int64,
+                "empty?" => Ty::Bool,
+                "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
+                _ => Ty::Unknown,
+            },
+            Ty::SimdVec(elem, n) => match field {
+                "len" | "lanes" => Ty::UInt64,
+                "bitmask" => Ty::UInt64,
+                "sum" | "hsum" | "dot" => elem.as_ref().clone(),
+                "dot_i8x16" => Ty::Int32,
+                "min" | "max" | "fma" | "shuffle" | "sat_add" | "sat_sub" => {
+                    Ty::SimdVec(elem.clone(), *n)
+                }
+                "store" | "store_aligned" | "stream_store" => Ty::Unit,
+                "to_array" => Ty::FixedArray(elem.clone(), Some(*n)),
+                "get" => elem.as_ref().clone(),
+                _ => Ty::Unknown,
+            },
+            Ty::Int128
+            | Ty::Int64
+            | Ty::Int32
+            | Ty::Int16
+            | Ty::Int8
+            | Ty::UInt128
+            | Ty::UInt64
+            | Ty::UInt32
+            | Ty::UInt16
+            | Ty::UInt8 => match field {
+                "to_i8" => Ty::Int8,
+                "to_i16" => Ty::Int16,
+                "to_i32" => Ty::Int32,
+                "to_i64" | "to_i64_exact" | "to_int" | "abs" => {
+                    if field == "abs" && matches!(bty.base_ty(), Ty::Int128) {
+                        Ty::Int128
+                    } else {
+                        Ty::Int64
+                    }
+                }
+                "to_i128" => Ty::Int128,
+                "to_u8" => Ty::UInt8,
+                "to_u16" => Ty::UInt16,
+                "to_u32" => Ty::UInt32,
+                "to_u64" | "to_u64_exact" | "to_size" => Ty::UInt64,
+                "to_u128" => Ty::UInt128,
+                "to_f16" => Ty::Float16,
+                "to_bf16" => Ty::BFloat16,
+                "to_f8e4m3" | "to_f8" => Ty::Float8E4M3,
+                "to_f8e5m2" => Ty::Float8E5M2,
+                "to_f4" | "to_f4e2m1" => Ty::Float4E2M1,
+                "to_f32" => Ty::Float32,
+                "to_f64" => Ty::Float64,
+                "rotl" | "rotr" | "bit_reverse" | "pext" | "pdep" | "sat_add" | "sat_sub"
+                | "bswap" => bty.base_ty().clone(),
+                "checked_add" | "checked_sub" | "checked_mul" | "checked_div" => {
+                    Ty::Option(Box::new(bty.base_ty().clone()))
+                }
+                "popcount" | "clz" | "ctz" => Ty::UInt64,
+                "clmul" => Ty::UInt128,
+                "widening_mul" => Ty::Tuple(vec![Ty::UInt64, Ty::UInt64]),
+                "carrying_add" | "borrowing_sub" => Ty::Tuple(vec![Ty::UInt64, Ty::Bool]),
+                "div_rem_u64" => Ty::Tuple(vec![Ty::UInt64, Ty::UInt64]),
+                "ones" => Ty::BitOnesIter,
+                _ => {
+                    let tn = match bty.base_ty() {
+                        Ty::Int128 => "Int128",
+                        Ty::Int64 => "Int64",
+                        Ty::Int32 => "Int32",
+                        Ty::Int16 => "Int16",
+                        Ty::Int8 => "Int8",
+                        Ty::UInt128 => "UInt128",
+                        Ty::UInt64 => "UInt64",
+                        Ty::UInt32 => "UInt32",
+                        Ty::UInt16 => "UInt16",
+                        Ty::UInt8 => "UInt8",
+                        _ => "Int64",
+                    };
+                    self.methods
+                        .get(&(tn.to_string(), field.to_string()))
+                        .map(|s| {
+                            resolved_sig = Some(s.clone());
+                            s.ret.clone()
+                        })
+                        .unwrap_or(Ty::Unknown)
+                }
+            },
+            Ty::Bool => self
+                .methods
+                .get(&("Bool".to_string(), field.to_string()))
+                .map(|s| {
+                    resolved_sig = Some(s.clone());
+                    s.ret.clone()
+                })
+                .unwrap_or(Ty::Unknown),
+            Ty::Char => self
+                .methods
+                .get(&("Char".to_string(), field.to_string()))
+                .map(|s| {
+                    resolved_sig = Some(s.clone());
+                    s.ret.clone()
+                })
+                .unwrap_or(Ty::Unknown),
+            Ty::String | Ty::Str => match field {
+                "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
+                "empty?" | "blank?" | "casecmp?" | "starts_with?" | "ends_with?" | "contains?" => {
+                    Ty::Bool
+                }
+                "trim" | "as_str" | "take_chars" | "strip_prefix"
+                | "strip_suffix" | "slice" | "slice_bytes" => Ty::Str,
+                "take_graphemes" => {
+                    self.errors.push(Diagnostic::new(
+                        "built-in `.take_graphemes` has been removed; use `std.text.unicode` `.graphemes` for UAX #29 graphemes or `.take_chars` for UTF-8 scalars",
+                        span,
+                    ));
+                    Ty::Str
+                }
+                "to_string" | "clone" | "upcase" | "downcase" => Ty::String,
+                "bytes" | "as_bytes" => Ty::Bytes,
+                "to_array" => Ty::Array(Box::new(Ty::UInt8)),
+                "as_cstr" => {
+                    if matches!(bty.base_ty(), Ty::Str) {
+                        self.errors.push(Diagnostic::new(
+                            "cannot call `.as_cstr` on a `StrView` slice (not guaranteed NUL-terminated); use `.to_string.as_cstr` or an owned `String`",
+                            span,
+                        ));
+                    }
+                    Ty::CStr
+                }
+                "as_ptr" => Ty::RawPtr,
+                "find" | "rfind" => {
+                    let ret = Ty::Option(Box::new(Ty::Int64));
+                    resolved_sig = Some(Self::builtin_sig(
+                        field,
+                        vec![("needle", Ty::Str)],
+                        ret.clone(),
+                    ));
+                    ret
+                }
+                "find_char" | "rfind_char" => {
+                    let ret = Ty::Option(Box::new(Ty::Int64));
+                    resolved_sig = Some(Self::builtin_sig(
+                        field,
+                        vec![("ch", Ty::Char)],
+                        ret.clone(),
+                    ));
+                    ret
+                }
+                "index_of" | "index_of_str" | "rindex_of" | "to_i64" | "to_int" | "parse_i64" => {
+                    Ty::Int64
+                }
+                "to_f64" | "parse_f64" => Ty::Float64,
+                "byte_at" => Ty::UInt8,
+                "push!" | "push_str!" | "push_byte!" | "push_char!" | "clear!" | "reserve!"
+                | "truncate!" => {
+                    if matches!(bty.base_ty(), Ty::Str) {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "cannot mutate borrowed `StrView` via `.{field}` (convert to owned `String` first)"
+                            ),
+                            span,
+                        ));
+                    } else {
+                        self.check_string_receiver_mutable(
+                            base,
+                            &format!("`.{field}`"),
+                            span,
+                            env,
+                            ctx,
+                        );
+                    }
+                    match field {
+                        "push_str!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("v", Ty::Str)],
+                                Ty::Unit,
+                            ));
+                        }
+                        "push_byte!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("b", Ty::UInt8)],
+                                Ty::Unit,
+                            ));
+                        }
+                        "push_char!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("c", Ty::Char)],
+                                Ty::Unit,
+                            ));
+                        }
+                        "reserve!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("extra", Ty::Int64)],
+                                Ty::Unit,
+                            ));
+                        }
+                        "truncate!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("new_len", Ty::Int64)],
+                                Ty::Unit,
+                            ));
+                        }
+                        _ => {}
+                    }
+                    Ty::Unit
+                }
+                _ => {
+                    let tn = if matches!(bty.base_ty(), Ty::String) {
+                        "String"
+                    } else {
+                        "Str"
+                    };
+                    self.methods
+                        .get(&(tn.to_string(), field.to_string()))
+                        .or_else(|| self.methods.get(&("Str".to_string(), field.to_string())))
+                        .map(|s| {
+                            resolved_sig = Some(s.clone());
+                            s.ret.clone()
+                        })
+                        .unwrap_or(Ty::Unknown)
+                }
+            },
+            Ty::Bytes => match field {
+                "size" | "len" => Ty::UInt64,
+                "empty?" => Ty::Bool,
+                "byte_at" => Ty::UInt8,
+                "slice" | "as_bytes" => Ty::Bytes,
+                "to_array" => Ty::Array(Box::new(Ty::UInt8)),
+                "as_ptr" => Ty::RawPtr,
+                "as_cstr" => {
+                    self.errors.push(Diagnostic::new(
+                        "cannot call `.as_cstr` on a `Bytes` slice (not guaranteed NUL-terminated); use an owned `String`",
+                        span,
+                    ));
+                    Ty::CStr
+                }
+                _ => self
+                    .methods
+                    .get(&("Bytes".to_string(), field.to_string()))
+                    .map(|s| {
+                        resolved_sig = Some(s.clone());
+                        s.ret.clone()
+                    })
+                    .unwrap_or(Ty::Unknown),
+            },
+            Ty::RawPtr | Ty::CStr => match field {
+                "null?" | "is_null?" => Ty::Bool,
+                _ => Ty::Unknown,
+            },
+            Ty::Array(elem) => match field {
+                "size" | "len" => Ty::UInt64,
+                "empty?" | "any?" | "all?" | "none?" | "contains?" => Ty::Bool,
+                "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
+                "as_bytes" => Ty::Bytes,
+                "clear!" | "push!" | "reverse!" | "resize!" | "each" | "each_with_index" => {
+                    Ty::Unit
+                }
+                "extend_bytes!" => {
+                    self.check_array_receiver_mutable(base, "`.extend_bytes!`", span, env, ctx);
+                    if !matches!(elem.base_ty(), Ty::UInt8) && !elem.is_unresolved() {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "`.extend_bytes!` is only supported on `Array[UInt8]`, found `Array[{elem:?}]`"
+                            ),
+                            span,
+                        ));
+                    }
+                    Ty::Unit
+                }
+                "first" | "last" | "pop!" | "sum" => elem.as_ref().clone(),
+                "map" | "flat_map" => Ty::Array(Box::new(Ty::Unknown)),
+                "select" | "reject" | "take" | "drop" | "to_a" => Ty::Array(elem.clone()),
+                "count" => Ty::Int64,
+                "find" => Ty::Option(elem.clone()),
+                "reduce" | "inject" => Ty::Unknown,
+                _ => self
+                    .methods
+                    .get(&("Array".to_string(), field.to_string()))
+                    .map(|s| {
+                        resolved_sig = Some(s.clone());
+                        s.ret.clone()
+                    })
+                    .unwrap_or(Ty::Unknown),
+            },
+            Ty::FixedArray(_, _) => match field {
+                "size" | "len" => Ty::UInt64,
+                "empty?" => Ty::Bool,
+                "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
+                _ => Ty::Unknown,
+            },
+            _ => Ty::Unknown,
+        };
+        if matches!(inner_ty, Ty::Unknown) && resolved_sig.is_none() {
+            let narrowed_option_inner = if !safe_nav {
+                if let ExprKind::Ident(name) = &base.kind {
+                    env.get(name)
+                        .and_then(|v| v.original_option_ty.as_ref())
+                        .and_then(|orig| match orig.base_ty() {
+                            Ty::Option(inner) => Some(inner.as_ref().clone()),
+                            _ => None,
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(opt_inner) = narrowed_option_inner {
+                match field {
+                    "some?" | "is_some?" | "none?" | "is_none?" => {
+                        inner_ty = Ty::Bool;
+                    }
+                    "unwrap" | "unwrap_or" => {
+                        inner_ty = opt_inner;
+                    }
+                    "ok?" | "is_ok?" | "err?" | "is_err?" | "unwrap_err" => {
+                        self.errors.push(Diagnostic::new(
+                            format!("cannot call `.{field}` on non-Result type `Option({opt_inner:?})`"),
+                            span,
+                        ));
+                    }
+                    _ => {}
+                }
+            } else {
+                let recv_ty = match bty.base_ty() {
+                    Ty::Option(inner) if safe_nav => inner.base_ty(),
+                    other => other,
+                };
+                let is_known_struct_field = matches!(
+                    recv_ty,
+                    Ty::Struct { name, .. }
+                        if self
+                            .structs
+                            .get(name)
+                            .is_some_and(|st| st.field_map.contains_key(field))
+                );
+                let is_known_trait_method = matches!(
+                    recv_ty,
+                    Ty::Trait(name) | Ty::AnyTrait(name)
+                        if self
+                            .traits
+                            .get(name)
+                            .is_some_and(|t| t.all_methods.contains(field))
+                );
+                if !recv_ty.is_unresolved() && !is_known_struct_field && !is_known_trait_method {
+                    match field {
+                        "unwrap" | "unwrap_or"
+                            if !matches!(recv_ty, Ty::Option(_) | Ty::Result(_, _)) =>
+                        {
+                            self.errors.push(Diagnostic::new(
+                                format!("cannot call `.{field}` on non-Option/Result type `{recv_ty:?}`"),
+                                span,
+                            ));
+                        }
+                        "some?" | "is_some?" | "none?" | "is_none?"
+                            if !matches!(recv_ty, Ty::Option(_)) =>
+                        {
+                            self.errors.push(Diagnostic::new(
+                                format!("cannot call `.{field}` on non-Option type `{recv_ty:?}`"),
+                                span,
+                            ));
+                        }
+                        "ok?" | "is_ok?" | "err?" | "is_err?" | "unwrap_err"
+                            if !matches!(recv_ty, Ty::Result(_, _)) =>
+                        {
+                            self.errors.push(Diagnostic::new(
+                                format!("cannot call `.{field}` on non-Result type `{recv_ty:?}`"),
+                                span,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let res_ty = if safe_nav {
+            Ty::Option(Box::new(inner_ty))
+        } else {
+            inner_ty
+        };
+        (res_ty, borigin, resolved_sig)
+    }
+}

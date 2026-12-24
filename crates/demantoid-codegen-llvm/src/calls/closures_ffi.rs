@@ -1,0 +1,1041 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use demantoid_ast::*;
+use demantoid_opt::OptLevel;
+
+use crate::*;
+
+impl LlvmCodegen {
+    pub(crate) fn emit_lambda(
+        &mut self,
+        params: &[String],
+        param_types: &[Option<TypeExpr>],
+        ret_ty_ast: Option<&TypeExpr>,
+        body: &Expr,
+        block_body: Option<&[Stmt]>,
+        outer_fctx: &FnEmitCtx,
+    ) -> Val {
+        let (exp_params, exp_ret): (Option<Vec<CgTy>>, Option<CgTy>) =
+            match &outer_fctx.expected_ty {
+                Some(CgTy::Fn {
+                    params: ep,
+                    ret: er,
+                }) => (Some(ep.clone()), Some(er.as_ref().clone())),
+                _ => (None, None),
+            };
+
+        let mut param_cgtys = Vec::with_capacity(params.len());
+        for i in 0..params.len() {
+            let pty = param_types
+                .get(i)
+                .and_then(|o| o.as_ref())
+                .map(|te| self.lower_type(te, &outer_fctx.subst))
+                .or_else(|| exp_params.as_ref().and_then(|ep| ep.get(i).cloned()))
+                .unwrap_or(CgTy::I64);
+            param_cgtys.push(pty);
+        }
+
+        let explicit_or_exp_ret: Option<CgTy> = ret_ty_ast
+            .map(|te| self.lower_type(te, &outer_fctx.subst))
+            .or(exp_ret);
+
+        let lambda_id = self.lambda_counter;
+        self.lambda_counter += 1;
+        let llvm_name = format!("__dm_lambda_{lambda_id}");
+
+        let saved_body = std::mem::take(&mut self.body_ir);
+        let saved_allocas = std::mem::take(&mut self.entry_allocas);
+        let saved_tmp = self.tmp_counter;
+        let saved_lbl = self.lbl_counter;
+        self.tmp_counter = 0;
+        self.lbl_counter = 0;
+
+        let initial_ret = explicit_or_exp_ret.clone().unwrap_or(CgTy::I64);
+        let mut lctx = FnEmitCtx {
+            fn_name: llvm_name.clone(),
+            llvm_name: llvm_name.clone(),
+            is_tail_recursive: false,
+            is_verified: false,
+            in_trusted_block: outer_fctx.in_trusted_block,
+            saturating_mode: outer_fctx.saturating_mode,
+            active_cpu_features: outer_fctx.active_cpu_features.clone(),
+            task_env_ty: None,
+            immutable_param_bounds: HashMap::new(),
+            owner: None,
+            ret_ty: initial_ret.clone(),
+            ret_binding: "result".to_string(),
+            locals: HashMap::new(),
+            old_snapshots: HashMap::new(),
+            contracts: Vec::new(),
+            defers: Vec::new(),
+            drop_scopes: vec![Vec::new()],
+            task_scopes: Vec::new(),
+            loop_stack: Vec::new(),
+            yield_stack: Vec::new(),
+            inline_ret_stack: Vec::new(),
+            narrowed_option_origins: HashMap::new(),
+            terminated: false,
+            subst: outer_fctx.subst.clone(),
+            expected_ty: None,
+            mock_builders: HashMap::new(),
+            coalesced_array_bounds: HashMap::new(),
+            unchecked_arrays: HashMap::new(),
+            in_versioned_loop: false,
+            ret_by_val: false,
+            rvo_dest: None,
+            allow_verified_opts: false,
+            verified_in_bounds: HashSet::new(),
+            stack_promoted_arrays: HashMap::new(),
+            active_stack_promoted_arrays: HashSet::new(),
+        };
+
+        for (pname, pty) in params.iter().zip(param_cgtys.iter()) {
+            if pty.is_aggregate() {
+                lctx.locals.insert(
+                    pname.clone(),
+                    LocalSlot {
+                        ptr: format!("%arg_{pname}"),
+                        ty: pty.clone(),
+                    },
+                );
+            } else {
+                let slot = self.fresh_tmp();
+                let lt = pty.llvm_name(self.opts.target);
+                writeln!(self.entry_allocas, "  {slot} = alloca {lt}").unwrap();
+                writeln!(self.body_ir, "  store {lt} %arg_{pname}, ptr {slot}").unwrap();
+                lctx.locals.insert(
+                    pname.clone(),
+                    LocalSlot {
+                        ptr: slot,
+                        ty: pty.clone(),
+                    },
+                );
+            }
+        }
+
+        let final_ret_ty: CgTy;
+        if let Some(stmts) = block_body {
+            let inferred_ret = explicit_or_exp_ret.unwrap_or_else(|| {
+                if stmts
+                    .last()
+                    .is_some_and(|s| matches!(s.kind, StmtKind::Expr(_) | StmtKind::Return { value: Some(_), .. }))
+                {
+                    CgTy::I64
+                } else {
+                    CgTy::Void
+                }
+            });
+            lctx.ret_ty = inferred_ret.clone();
+            let len = stmts.len();
+            for (idx, stmt) in stmts.iter().enumerate() {
+                if lctx.terminated {
+                    break;
+                }
+                let is_tail = idx + 1 == len;
+                if is_tail && !matches!(lctx.ret_ty, CgTy::Void) {
+                    if let StmtKind::Expr(e) = &stmt.kind {
+                        lctx.expected_ty = Some(lctx.ret_ty.clone());
+                        let v = self.emit_expr(e, &mut lctx);
+                        lctx.expected_ty = None;
+                        self.mark_expr_escaped(e, &mut lctx);
+                        self.emit_return_val(Some(v), &mut lctx);
+                        continue;
+                    }
+                }
+                self.emit_stmt(stmt, &mut lctx);
+            }
+            if !lctx.terminated {
+                if matches!(lctx.ret_ty, CgTy::Void) {
+                    self.emit_return_val(None, &mut lctx);
+                } else {
+                    let def = self.zero_val(&lctx.ret_ty);
+                    self.emit_return_val(Some(def), &mut lctx);
+                }
+            }
+            final_ret_ty = lctx.ret_ty.clone();
+        } else {
+            lctx.expected_ty = explicit_or_exp_ret.clone();
+            let v = self.emit_expr(body, &mut lctx);
+            lctx.expected_ty = None;
+            final_ret_ty = explicit_or_exp_ret.unwrap_or_else(|| v.ty.clone());
+            lctx.ret_ty = final_ret_ty.clone();
+            self.mark_expr_escaped(body, &mut lctx);
+            if matches!(final_ret_ty, CgTy::Void) {
+                self.emit_return_val(None, &mut lctx);
+            } else {
+                self.emit_return_val(Some(v), &mut lctx);
+            }
+        }
+
+        let ret_is_agg = final_ret_ty.is_aggregate();
+        let ret_ll = if ret_is_agg || matches!(final_ret_ty, CgTy::Void) {
+            "void".to_string()
+        } else {
+            final_ret_ty.llvm_name(self.opts.target)
+        };
+        let mut sig_parts = Vec::new();
+        if ret_is_agg {
+            sig_parts.push("ptr %_ret".to_string());
+        }
+        for (pname, pty) in params.iter().zip(param_cgtys.iter()) {
+            if pty.is_aggregate() {
+                sig_parts.push(format!("ptr %arg_{pname}"));
+            } else {
+                sig_parts.push(format!("{} %arg_{pname}", pty.llvm_name(self.opts.target)));
+            }
+        }
+
+        let lambda_body = std::mem::replace(&mut self.body_ir, saved_body);
+        let lambda_allocas = std::mem::replace(&mut self.entry_allocas, saved_allocas);
+        self.tmp_counter = saved_tmp;
+        self.lbl_counter = saved_lbl;
+
+        writeln!(
+            self.outlined_fns,
+            "define internal {ret_ll} @{llvm_name}({}) #0 {{",
+            sig_parts.join(", ")
+        )
+        .unwrap();
+        writeln!(self.outlined_fns, "entry:").unwrap();
+        self.outlined_fns.push_str(&lambda_allocas);
+        self.outlined_fns.push_str(&lambda_body);
+        writeln!(self.outlined_fns, "}}\n").unwrap();
+
+        Val {
+            reg: format!("@{llvm_name}"),
+            ty: CgTy::Fn {
+                params: param_cgtys,
+                ret: Box::new(final_ret_ty),
+            },
+        }
+    }
+
+    pub(crate) fn emit_indirect_call(
+        &mut self,
+        fn_val: Val,
+        params: &[CgTy],
+        ret: &CgTy,
+        args: &[Arg],
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let mut call_parts = Vec::new();
+        let ret_slot = if ret.is_aggregate() {
+            let s = self.alloc_agg(ret);
+            call_parts.push(format!("ptr {}", s.reg));
+            Some(s)
+        } else {
+            None
+        };
+        for (i, pty) in params.iter().enumerate() {
+            let aval = if let Some(a) = args.get(i) {
+                let prev = fctx.expected_ty.replace(pty.clone());
+                let v = self.emit_expr(&a.value, fctx);
+                fctx.expected_ty = prev;
+                v
+            } else {
+                self.zero_val(pty)
+            };
+            let cv = self.coerce_val(aval, pty);
+            if pty.is_aggregate() {
+                call_parts.push(format!("ptr {}", cv.reg));
+            } else {
+                call_parts.push(format!("{} {}", pty.llvm_name(self.opts.target), cv.reg));
+            }
+        }
+
+        if let Some(rs) = ret_slot {
+            writeln!(
+                self.body_ir,
+                "  call void {}({})",
+                fn_val.reg,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            rs
+        } else if matches!(ret, CgTy::Void) {
+            writeln!(
+                self.body_ir,
+                "  call void {}({})",
+                fn_val.reg,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            }
+        } else {
+            let t = self.fresh_tmp();
+            let rll = ret.llvm_name(self.opts.target);
+            writeln!(
+                self.body_ir,
+                "  {t} = call {rll} {}({})",
+                fn_val.reg,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            Val {
+                reg: t,
+                ty: ret.clone(),
+            }
+        }
+    }
+
+    pub(crate) fn emit_env_call(&mut self, method: &str, args: &[Arg], fctx: &mut FnEmitCtx) -> Val {
+        match method {
+            "args_count" => {
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i64 @dm_rt_args_count()").unwrap();
+                Val {
+                    reg: t,
+                    ty: CgTy::I64,
+                }
+            }
+            "arg" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let iv = self.coerce_val(v, &CgTy::I64);
+                let out = self.alloc_agg(&CgTy::DmString);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_args_get(ptr {}, i64 {})",
+                    out.reg, iv.reg
+                )
+                .unwrap();
+                out
+            }
+            "get" if !args.is_empty() => {
+                let nv = self.emit_expr(&args[0].value, fctx);
+                let ns = self.string_to_str(&nv);
+                let out = self.alloc_agg(&CgTy::DmString);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_env_get(ptr {}, ptr {})",
+                    out.reg, ns.reg
+                )
+                .unwrap();
+                out
+            }
+            "has?" if !args.is_empty() => {
+                let nv = self.emit_expr(&args[0].value, fctx);
+                let ns = self.string_to_str(&nv);
+                let t = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {t} = call i1 @dm_rt_env_has(ptr {})",
+                    ns.reg
+                )
+                .unwrap();
+                Val {
+                    reg: t,
+                    ty: CgTy::I1,
+                }
+            }
+            _ => Val {
+                reg: "0".to_string(),
+                ty: CgTy::I64,
+            },
+        }
+    }
+
+    pub(crate) fn emit_ffi_call(&mut self, method: &str, args: &[Arg], fctx: &mut FnEmitCtx) -> Val {
+        let sz = self.opts.target.size_ty();
+        match method {
+            "null" => Val {
+                reg: "null".to_string(),
+                ty: CgTy::RawPtr,
+            },
+            "ptr_add" if args.len() >= 2 => {
+                let pv = self.emit_expr(&args[0].value, fctx);
+                let ov = self.emit_expr(&args[1].value, fctx);
+                let p = self.coerce_val(pv, &CgTy::RawPtr);
+                let off = self.coerce_val(ov, &CgTy::I64);
+                let t = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {t} = getelementptr i8, ptr {}, i64 {}",
+                    p.reg, off.reg
+                )
+                .unwrap();
+                Val {
+                    reg: t,
+                    ty: CgTy::RawPtr,
+                }
+            }
+            "null?" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let p = self.coerce_val(v, &CgTy::RawPtr);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = icmp eq ptr {}, null", p.reg).unwrap();
+                Val {
+                    reg: t,
+                    ty: CgTy::I1,
+                }
+            }
+            "from_cstr" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let p = self.coerce_val(v, &CgTy::RawPtr);
+                let out = self.alloc_agg(&CgTy::DmString);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_ffi_from_cstr(ptr {}, ptr {})",
+                    out.reg, p.reg
+                )
+                .unwrap();
+                out
+            }
+            "bytes_from_ptr" if args.len() >= 2 => {
+                let pv = self.emit_expr(&args[0].value, fctx);
+                let lv = self.emit_expr(&args[1].value, fctx);
+                let p = self.coerce_val(pv, &CgTy::RawPtr);
+                let n = self.coerce_size(lv);
+                let out = self.alloc_agg(&CgTy::DmBytes);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_ffi_bytes_from_ptr(ptr {}, ptr {}, {sz} {})",
+                    out.reg, p.reg, n.reg
+                )
+                .unwrap();
+                out
+            }
+            "string_from_ptr" if args.len() >= 2 => {
+                let pv = self.emit_expr(&args[0].value, fctx);
+                let lv = self.emit_expr(&args[1].value, fctx);
+                let p = self.coerce_val(pv, &CgTy::RawPtr);
+                let n = self.coerce_size(lv);
+                let out = self.alloc_agg(&CgTy::DmString);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_ffi_string_from_ptr(ptr {}, ptr {}, {sz} {})",
+                    out.reg, p.reg, n.reg
+                )
+                .unwrap();
+                out
+            }
+            "cstr_len" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let p = self.coerce_val(v, &CgTy::RawPtr);
+                let t = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {t} = call {sz} @dm_rt_ffi_cstr_len(ptr {})",
+                    p.reg
+                )
+                .unwrap();
+                self.from_size_val(t)
+            }
+            "alloc" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let n = self.coerce_size(v);
+                let t = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {t} = call ptr @dm_rt_ffi_alloc({sz} {})",
+                    n.reg
+                )
+                .unwrap();
+                Val {
+                    reg: t,
+                    ty: CgTy::RawPtr,
+                }
+            }
+            "free" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let p = self.coerce_val(v, &CgTy::RawPtr);
+                writeln!(self.body_ir, "  call void @dm_rt_ffi_free(ptr {})", p.reg).unwrap();
+                Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::Void,
+                }
+            }
+            _ => Val {
+                reg: "null".to_string(),
+                ty: CgTy::RawPtr,
+            },
+        }
+    }
+
+    pub(crate) fn emit_extern_call(
+        &mut self,
+        emeta: &ExternFnMeta,
+        args: &[Arg],
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        if let Some(v) = self.try_emit_mocked_extern_call(emeta, args, fctx) {
+            return v;
+        }
+        let mut arg_vals: Vec<(Val, bool)> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let is_mut = emeta
+                .params
+                .get(i)
+                .is_some_and(|(m, _, _)| *m == ParamMode::Mut);
+            if is_mut {
+                let inner = match &a.value.kind {
+                    ExprKind::Unary {
+                        op: UnaryOp::Mut,
+                        expr,
+                    } => expr.as_ref(),
+                    _ => &a.value,
+                };
+                if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
+                    arg_vals.push((Val { reg: ptr, ty }, true));
+                    continue;
+                }
+            }
+            let v = self.emit_expr(&a.value, fctx);
+            if emeta
+                .params
+                .get(i)
+                .is_some_and(|(m, _, _)| *m == ParamMode::Take)
+            {
+                self.mark_expr_escaped(&a.value, fctx);
+            }
+            arg_vals.push((v, false));
+        }
+        self.emit_extern_call_with_eval_vals(emeta, &arg_vals, fctx)
+    }
+
+    pub(crate) fn emit_extern_call_with_eval_vals(
+        &mut self,
+        emeta: &ExternFnMeta,
+        arg_vals: &[(Val, bool)],
+        _fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let arg_vals = arg_vals.to_vec();
+
+        let is_dm_rt = emeta.lib_name == "dm_rt";
+        let use_sret = self.extern_uses_sret(&emeta.ret);
+        let mut call_parts = Vec::new();
+        let sret_slot = if use_sret {
+            let s = self.alloc_agg(&emeta.ret);
+            call_parts.push(format!(
+                "ptr sret({}) {}",
+                emeta.ret.llvm_name(self.opts.target),
+                s.reg
+            ));
+            Some(s)
+        } else {
+            None
+        };
+
+        let mut eval_param_vals: Vec<(ParamMode, String, Val)> = Vec::new();
+        for ((mode, pname, pty), (aval, is_lvalue)) in emeta.params.iter().zip(arg_vals) {
+            if *mode == ParamMode::Mut {
+                if (!is_dm_rt
+                    && matches!(aval.ty, CgTy::DmBytes | CgTy::DmStr)
+                    && matches!(pty, CgTy::RawPtr | CgTy::DmBytes))
+                    || (is_dm_rt
+                        && matches!(pty, CgTy::RawPtr)
+                        && matches!(aval.ty, CgTy::DmBytes | CgTy::DmStr))
+                {
+                    let p = self.coerce_val(aval, &CgTy::RawPtr);
+                    call_parts.push(format!("ptr {}", p.reg));
+                } else if is_lvalue || aval.ty.is_aggregate() {
+                    call_parts.push(format!("ptr {}", aval.reg));
+                } else {
+                    let cv = self.coerce_val(aval, pty);
+                    let s = self.store_to_slot(&cv);
+                    call_parts.push(format!("ptr {}", s.ptr));
+                }
+            } else if matches!(pty, CgTy::RawPtr)
+                || (!is_dm_rt && matches!(pty, CgTy::DmBytes | CgTy::DmStr))
+            {
+                let cv = self.coerce_val(aval, &CgTy::RawPtr);
+                call_parts.push(format!("ptr {}", cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
+            } else if pty.is_aggregate() {
+                let cv = self.coerce_val(aval, pty);
+                call_parts.push(format!("ptr {}", cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
+            } else if matches!(pty, CgTy::I1) {
+                let cv = self.coerce_val(aval, pty);
+                call_parts.push(format!("i1 zeroext {}", cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
+            } else {
+                let cv = self.coerce_val(aval, pty);
+                call_parts.push(format!("{} {}", pty.llvm_name(self.opts.target), cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
+            }
+        }
+
+        let ret_val = if let Some(rs) = sret_slot {
+            writeln!(
+                self.body_ir,
+                "  call void @{}({})",
+                emeta.c_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            rs
+        } else if matches!(emeta.ret, CgTy::Void) {
+            writeln!(
+                self.body_ir,
+                "  call void @{}({})",
+                emeta.c_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            }
+        } else if matches!(emeta.ret, CgTy::Struct(_)) {
+            let tmp = self.fresh_tmp();
+            let lt = emeta.ret.llvm_name(self.opts.target);
+            writeln!(
+                self.body_ir,
+                "  {tmp} = call {lt} @{}({})",
+                emeta.c_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            let out = self.alloc_agg(&emeta.ret);
+            writeln!(self.body_ir, "  store {lt} {tmp}, ptr {}", out.reg).unwrap();
+            out
+        } else {
+            let t = self.fresh_tmp();
+            let rll = if emeta.ret.is_aggregate() {
+                "ptr".to_string()
+            } else if matches!(emeta.ret, CgTy::I1) {
+                "zeroext i1".to_string()
+            } else {
+                emeta.ret.llvm_name(self.opts.target)
+            };
+            writeln!(
+                self.body_ir,
+                "  {t} = call {rll} @{}({})",
+                emeta.c_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            Val {
+                reg: t,
+                ty: emeta.ret.clone(),
+            }
+        };
+
+        if let Some(fact) = self
+            .analysis
+            .extern_ensures
+            .get(&(emeta.lib_name.clone(), emeta.method_name.clone()))
+            .cloned()
+        {
+            self.emit_callee_ensures_assumes(&fact, &ret_val, &eval_param_vals);
+        }
+        ret_val
+    }
+
+
+    pub(crate) fn emit_direct_call_with_block(
+        &mut self,
+        meta: &FnMeta,
+        self_ptr: Option<&str>,
+        args: &[Arg],
+        block: Option<&Block>,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        if let Some(blk) = block {
+            if args.len() < meta.params.len()
+                && matches!(meta.params[args.len()].2, CgTy::Fn { .. })
+            {
+                let mut extended = args.to_vec();
+                extended.push(Arg {
+                    name: None,
+                    value: Expr {
+                        kind: ExprKind::Lambda {
+                            params: blk.params.clone(),
+                            param_types: vec![None; blk.params.len()],
+                            ret_ty: None,
+                            body: Box::new(Expr {
+                                kind: ExprKind::Nil,
+                                span: blk.span,
+                            }),
+                            block_body: Some(blk.body.clone()),
+                        },
+                        span: blk.span,
+                    },
+                    span: blk.span,
+                });
+                return self.emit_direct_call(meta, self_ptr, &extended, fctx);
+            }
+        }
+        self.emit_direct_call(meta, self_ptr, args, fctx)
+    }
+
+    pub(crate) fn emit_direct_call(
+        &mut self,
+        meta: &FnMeta,
+        self_ptr: Option<&str>,
+        args: &[Arg],
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        // Order positional & named arguments, filling omitted params from `param_defaults`!
+        let mut ordered: Vec<Option<&Arg>> = vec![None; meta.params.len()];
+        let mut pos_idx = 0usize;
+        for a in args {
+            if let Some(ref aname) = a.name {
+                if let Some(idx) = meta.params.iter().position(|(_, n, _)| n == aname) {
+                    ordered[idx] = Some(a);
+                }
+            } else {
+                while pos_idx < ordered.len() && ordered[pos_idx].is_some() {
+                    pos_idx += 1;
+                }
+                if pos_idx < ordered.len() {
+                    ordered[pos_idx] = Some(a);
+                    pos_idx += 1;
+                }
+            }
+        }
+        let mut arg_vals: Vec<(Val, bool)> = Vec::with_capacity(meta.params.len());
+        for (i, (mode, _, pty)) in meta.params.iter().enumerate() {
+            if let Some(a) = ordered.get(i).copied().flatten() {
+                if *mode == ParamMode::Mut {
+                    let inner = match &a.value.kind {
+                        ExprKind::Unary {
+                            op: UnaryOp::Mut,
+                            expr,
+                        } => expr.as_ref(),
+                        _ => &a.value,
+                    };
+                    if let Some((ptr, ty)) = self.emit_lvalue_ptr(inner, fctx) {
+                        arg_vals.push((Val { reg: ptr, ty }, true));
+                        continue;
+                    }
+                    let prev = fctx.expected_ty.replace(pty.clone());
+                    let v = self.emit_expr(&a.value, fctx);
+                    fctx.expected_ty = prev;
+                    let cv = self.coerce_val(v, pty);
+                    let slot = self.store_to_slot(&cv);
+                    arg_vals.push((
+                        Val {
+                            reg: slot.ptr,
+                            ty: slot.ty,
+                        },
+                        true,
+                    ));
+                    continue;
+                }
+                let prev = fctx.expected_ty.replace(pty.clone());
+                let v = self.emit_expr(&a.value, fctx);
+                fctx.expected_ty = prev;
+                if *mode == ParamMode::Take {
+                    self.mark_expr_escaped(&a.value, fctx);
+                }
+                arg_vals.push((v, false));
+            } else if let Some(def_expr) = meta.param_defaults.get(i).and_then(|d| d.as_ref()) {
+                let prev = fctx.expected_ty.replace(pty.clone());
+                let v = self.emit_expr(def_expr, fctx);
+                fctx.expected_ty = prev;
+                if *mode == ParamMode::Take {
+                    self.mark_expr_escaped(def_expr, fctx);
+                }
+                arg_vals.push((v, false));
+            } else {
+                arg_vals.push((self.zero_val(pty), false));
+            }
+        }
+        self.emit_direct_call_with_lvalue_vals(meta, self_ptr, arg_vals, fctx)
+    }
+
+    pub(crate) fn emit_direct_call_with_vals(
+        &mut self,
+        meta: &FnMeta,
+        self_ptr: Option<&str>,
+        arg_vals: Vec<Val>,
+        fctx: &FnEmitCtx,
+    ) -> Val {
+        let tagged = arg_vals.into_iter().map(|v| (v, false)).collect();
+        self.emit_direct_call_with_lvalue_vals(meta, self_ptr, tagged, fctx)
+    }
+
+    pub(crate) fn emit_direct_call_with_lvalue_vals(
+        &mut self,
+        meta: &FnMeta,
+        self_ptr: Option<&str>,
+        arg_vals: Vec<(Val, bool)>,
+        fctx: &FnEmitCtx,
+    ) -> Val {
+        let use_direct_reg = self.fn_uses_direct_reg(meta);
+        let cc = self.fn_cc_prefix(meta);
+        let ret_by_val = use_direct_reg && self.is_direct_reg_struct(&meta.ret);
+        let ret_uses_sret = meta.ret.is_aggregate() && !ret_by_val;
+        let mut call_parts = Vec::new();
+        let ret_slot = if ret_uses_sret {
+            let s = self.alloc_agg(&meta.ret);
+            call_parts.push(format!("ptr {}", s.reg));
+            Some(s)
+        } else {
+            None
+        };
+        if let Some(sp) = self_ptr {
+            call_parts.push(format!("ptr {sp}"));
+        }
+        let mut eval_param_vals: Vec<(ParamMode, String, Val)> = Vec::new();
+        let mut post_call_string_drops: Vec<String> = Vec::new();
+        for ((mode, pname, pty), (aval, is_lvalue)) in meta.params.iter().zip(arg_vals) {
+            let param_by_val =
+                use_direct_reg && *mode != ParamMode::Mut && self.is_direct_reg_struct(pty);
+            if *mode == ParamMode::Mut {
+                if is_lvalue || aval.ty.is_aggregate() {
+                    call_parts.push(format!("ptr {}", aval.reg));
+                } else {
+                    let cv = self.coerce_val(aval, pty);
+                    let s = self.store_to_slot(&cv);
+                    call_parts.push(format!("ptr {}", s.ptr));
+                }
+            } else if param_by_val {
+                let cv = self.coerce_val(aval, pty);
+                let pll = pty.llvm_name(self.opts.target);
+                let pv = self.fresh_tmp();
+                writeln!(self.body_ir, "  {pv} = load {pll}, ptr {}", cv.reg).unwrap();
+                call_parts.push(format!("{pll} {pv}"));
+                eval_param_vals.push((*mode, pname.clone(), cv));
+            } else if pty.is_aggregate() {
+                let needs_temp_drop = *mode != ParamMode::Take
+                    && matches!(pty, CgTy::DmString)
+                    && matches!(aval.ty, CgTy::DmStr | CgTy::DmBytes);
+                let cv = self.coerce_val(aval, pty);
+                if needs_temp_drop {
+                    post_call_string_drops.push(cv.reg.clone());
+                }
+                call_parts.push(format!("ptr {}", cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
+            } else {
+                let cv = self.coerce_val(aval, pty);
+                call_parts.push(format!("{} {}", pty.llvm_name(self.opts.target), cv.reg));
+                eval_param_vals.push((*mode, pname.clone(), cv));
+            }
+        }
+
+        let is_tail = fctx.is_tail_recursive
+            && meta.llvm_name == fctx.llvm_name
+            && ret_slot.is_none()
+            && self_ptr.is_none()
+            && post_call_string_drops.is_empty()
+            && meta.params.iter().all(|(m, _, t)| {
+                *m != ParamMode::Mut && (!t.is_aggregate() || (use_direct_reg && self.is_direct_reg_struct(t)))
+            });
+        let call_kw = if is_tail { "tail call" } else { "call" };
+
+        let ret_val = if let Some(rs) = ret_slot {
+            writeln!(
+                self.body_ir,
+                "  call {cc}void @{}({})",
+                meta.llvm_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            rs
+        } else if ret_by_val {
+            let rv = self.fresh_tmp();
+            let rll = meta.ret.llvm_name(self.opts.target);
+            writeln!(
+                self.body_ir,
+                "  {rv} = {call_kw} {cc}{rll} @{}({})",
+                meta.llvm_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            let rs = self.alloc_agg(&meta.ret);
+            writeln!(self.body_ir, "  store {rll} {rv}, ptr {}", rs.reg).unwrap();
+            rs
+        } else if matches!(meta.ret, CgTy::Void) {
+            writeln!(
+                self.body_ir,
+                "  {call_kw} {cc}void @{}({})",
+                meta.llvm_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            }
+        } else {
+            let t = self.fresh_tmp();
+            let rll = meta.ret.llvm_name(self.opts.target);
+            writeln!(
+                self.body_ir,
+                "  {t} = {call_kw} {cc}{rll} @{}({})",
+                meta.llvm_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            Val {
+                reg: t,
+                ty: meta.ret.clone(),
+            }
+        };
+
+        for tmp_str in post_call_string_drops {
+            writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {tmp_str})").unwrap();
+        }
+
+        if !is_tail {
+            if let Some(fact) = self.analysis.callee_ensures.get(&meta.analysis_key).cloned() {
+                self.emit_callee_ensures_assumes(&fact, &ret_val, &eval_param_vals);
+            }
+        }
+        ret_val
+    }
+
+    pub(crate) fn emit_io_print(&mut self, func: &str, v: Val) {
+        match v.ty {
+            CgTy::DmString | CgTy::DmStr | CgTy::DmBytes => {
+                let sv = self.string_to_str(&v);
+                let rt = match func {
+                    "print" => "@dm_rt_print_str",
+                    "eputs" => "@dm_rt_eputs_str",
+                    "eprint" => "@dm_rt_eprint_str",
+                    _ => "@dm_rt_puts_str",
+                };
+                writeln!(self.body_ir, "  call void {rt}(ptr {})", sv.reg).unwrap();
+            }
+            CgTy::Char => {
+                let buf = self.alloc_agg(&CgTy::DmString);
+                writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {})", buf.reg).unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_string_push_char(ptr {}, i32 {})",
+                    buf.reg, v.reg
+                )
+                .unwrap();
+                let sv = self.string_to_str(&buf);
+                let rt = match func {
+                    "print" => "@dm_rt_print_str",
+                    "eputs" => "@dm_rt_eputs_str",
+                    "eprint" => "@dm_rt_eprint_str",
+                    _ => "@dm_rt_puts_str",
+                };
+                writeln!(self.body_ir, "  call void {rt}(ptr {})", sv.reg).unwrap();
+                writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {})", buf.reg).unwrap();
+            }
+            CgTy::I1 => {
+                let z = self.fresh_tmp();
+                writeln!(self.body_ir, "  {z} = zext i1 {} to i32", v.reg).unwrap();
+                writeln!(self.body_ir, "  call void @dm_puts_bool(i32 {z})").unwrap();
+            }
+            CgTy::F16
+            | CgTy::BF16
+            | CgTy::F8E4M3
+            | CgTy::F8E5M2
+            | CgTy::F4E2M1
+            | CgTy::F32
+            | CgTy::F64 => {
+                let f = self.coerce_val(v, &CgTy::F64);
+                writeln!(self.body_ir, "  call void @dm_puts_f64(double {})", f.reg).unwrap();
+            }
+            CgTy::U128 => {
+                let lo = self.fresh_tmp();
+                let shr = self.fresh_tmp();
+                let hi = self.fresh_tmp();
+                writeln!(self.body_ir, "  {lo} = trunc i128 {} to i64", v.reg).unwrap();
+                writeln!(self.body_ir, "  {shr} = lshr i128 {}, 64", v.reg).unwrap();
+                writeln!(self.body_ir, "  {hi} = trunc i128 {shr} to i64").unwrap();
+                writeln!(self.body_ir, "  call void @dm_puts_u128(i64 {lo}, i64 {hi})").unwrap();
+            }
+            CgTy::I128 => {
+                let lo = self.fresh_tmp();
+                let shr = self.fresh_tmp();
+                let hi = self.fresh_tmp();
+                writeln!(self.body_ir, "  {lo} = trunc i128 {} to i64", v.reg).unwrap();
+                writeln!(self.body_ir, "  {shr} = lshr i128 {}, 64", v.reg).unwrap();
+                writeln!(self.body_ir, "  {hi} = trunc i128 {shr} to i64").unwrap();
+                writeln!(self.body_ir, "  call void @dm_puts_i128(i64 {lo}, i64 {hi})").unwrap();
+            }
+            _ if v.ty.is_unsigned() => {
+                let u = self.coerce_val(v, &CgTy::U64);
+                writeln!(self.body_ir, "  call void @dm_puts_u64(i64 {})", u.reg).unwrap();
+            }
+            _ => {
+                let i = self.coerce_val(v, &CgTy::I64);
+                writeln!(self.body_ir, "  call void @dm_puts_i64(i64 {})", i.reg).unwrap();
+            }
+        }
+    }
+
+    // ==================== Inlined Ruby Loops ====================
+
+    pub(crate) fn emit_times_loop(&mut self, count: Val, blk: &Block, fctx: &mut FnEmitCtx) -> Val {
+        let n = self.coerce_val(count, &CgTy::I64);
+        let idx_slot = self.alloc_and_init_slot(&Val {
+            reg: "0".to_string(),
+            ty: CgTy::I64,
+        });
+        let cond_lbl = self.fresh_lbl("times_cond");
+        let body_lbl = self.fresh_lbl("times_body");
+        let step_lbl = self.fresh_lbl("times_step");
+        let end_lbl = self.fresh_lbl("times_end");
+
+        writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+        writeln!(self.body_ir, "{cond_lbl}:").unwrap();
+        let cur = self.load_slot(&idx_slot);
+        let cmp = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {cmp} = icmp slt i64 {}, {}",
+            cur.reg, n.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {cmp}, label %{body_lbl}, label %{end_lbl}"
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{body_lbl}:").unwrap();
+        let saved_param = blk
+            .params
+            .first()
+            .and_then(|p| fctx.locals.get(p).cloned().map(|s| (p.clone(), s)));
+        if let Some(p) = blk.params.first() {
+            fctx.locals.insert(p.clone(), idx_slot.clone());
+        }
+        let drop_depth = fctx.drop_scopes.len();
+        fctx.drop_scopes.push(Vec::new());
+        fctx.loop_stack
+            .push((end_lbl.clone(), drop_depth, step_lbl.clone(), drop_depth));
+        for s in &blk.body {
+            self.emit_stmt(s, fctx);
+        }
+        fctx.loop_stack.pop();
+        let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
+        if let Some(p) = blk.params.first() {
+            fctx.locals.remove(p);
+        }
+        if let Some((p, s)) = saved_param {
+            fctx.locals.insert(p, s);
+        }
+        if !fctx.terminated {
+            self.emit_drop_scope_vars(&iter_drops);
+            writeln!(self.body_ir, "  br label %{step_lbl}").unwrap();
+        }
+        fctx.terminated = false;
+
+        writeln!(self.body_ir, "{step_lbl}:").unwrap();
+        let cur2 = self.load_slot(&idx_slot);
+        let next = self.fresh_tmp();
+        let loop_md = self.alloc_loop_vectorize_md();
+        if !loop_md.is_empty() {
+            self.stats.vector_loops_annotated += 1;
+        }
+        let step_flags = if self.opts.opt_level != OptLevel::O0 {
+            self.stats.nsw_nuw_ops += 1;
+            " nsw nuw"
+        } else {
+            ""
+        };
+        writeln!(self.body_ir, "  {next} = add{step_flags} i64 {}, 1", cur2.reg).unwrap();
+        writeln!(self.body_ir, "  store i64 {next}, ptr {}", idx_slot.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{cond_lbl}{loop_md}").unwrap();
+
+        writeln!(self.body_ir, "{end_lbl}:").unwrap();
+        Val {
+            reg: "0".to_string(),
+            ty: CgTy::Void,
+        }
+    }
+
+}

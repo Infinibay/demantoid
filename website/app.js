@@ -92,7 +92,7 @@
       sidebarCliLabel: "CLI & LLVM Optimizer",
       sidebarMoreChapters: "More Chapters",
       heroEyebrow: "Native LLVM 23 Compilation · Zero-Dependency Formal Verification",
-      heroTitleHtml: 'Write like Ruby.<br><span class="gradient-text">Prove and run like bare metal.</span>',
+      heroTitleHtml: 'Fast as C.<br>Safe as Rust.<br><span class="gradient-text">Clear as Ruby.</span>',
       heroCtaStart: "Start Tutorial →",
       heroCtaContinue: function (num) { return "Continue Ch. " + num + " →"; },
       heroCtaStdlib: function (n) { return "Explore " + n + " std/ modules"; },
@@ -222,7 +222,7 @@
       sidebarCliLabel: "CLI y Optimizador LLVM",
       sidebarMoreChapters: "Más capítulos",
       heroEyebrow: "Compilado Nativo LLVM 23 · Verificación Formal Sin Dependencias",
-      heroTitleHtml: 'Escribe como Ruby.<br><span class="gradient-text">Demuestra y corre como metal.</span>',
+      heroTitleHtml: 'Rápido como C.<br>Seguro como Rust.<br><span class="gradient-text">Claro como Ruby.</span>',
       heroCtaStart: "Empezar Tutorial →",
       heroCtaContinue: function (num) { return "Continuar Cap. " + num + " →"; },
       heroCtaStdlib: function (n) { return "Explorar " + n + " módulos std/"; },
@@ -518,7 +518,7 @@
       version: "0.2.0",
       title: "Demantoid",
       tagline:
-        "Ruby + TypeScript ergonomics, deterministic MVS memory safety without GC, native formal verification, and LLVM 23 performance.",
+        "Deterministic MVS memory safety without GC or <'a>, native LLVM 23 compilation, and a built-in mathematical contract verifier.",
       stats: [
         { value: "65", label: "std/ Modules" },
         { value: "319+", label: "Native Theorems" },

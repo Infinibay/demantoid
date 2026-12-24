@@ -1,0 +1,558 @@
+use std::collections::{HashMap, HashSet};
+
+use demantoid_ast::*;
+
+use crate::{Checker, FnSig, StructInfo, TraitInfo, Ty};
+
+impl Checker {
+    pub(crate) fn collect_type_names(&mut self, items: &[Item]) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Module(m) => self.collect_type_names(&m.items),
+                ItemKind::Struct(st) => {
+                    self.structs.insert(
+                        st.name.clone(),
+                        StructInfo {
+                            name: st.name.clone(),
+                            is_view: st.is_view,
+                            fields: Vec::new(),
+                            field_map: HashMap::new(),
+                        },
+                    );
+                }
+                ItemKind::Enum(en) => {
+                    let variants = en.variants.iter().map(|v| v.name.clone()).collect();
+                    self.enums.insert(en.name.clone(), variants);
+                }
+                ItemKind::Trait(tr) => {
+                    let generics: Vec<String> = tr
+                        .generics
+                        .iter()
+                        .filter_map(|g| match g {
+                            GenericParam::Type { name, .. } => Some(name.clone()),
+                            GenericParam::Const { .. } => None,
+                        })
+                        .collect();
+                    let mut req = Vec::new();
+                    let mut all = HashSet::new();
+                    let mut default_methods = Vec::new();
+                    for m in &tr.methods {
+                        all.insert(m.name.clone());
+                        if m.body.is_none() {
+                            req.push(m.name.clone());
+                        } else {
+                            default_methods.push(m.clone());
+                        }
+                    }
+                    self.traits.insert(
+                        tr.name.clone(),
+                        TraitInfo {
+                            name: tr.name.clone(),
+                            generics,
+                            required_methods: req,
+                            all_methods: all,
+                            default_methods,
+                            method_decls: tr.methods.clone(),
+                            method_sigs: HashMap::new(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn collect_definitions_in(&mut self, items: &[Item], mod_name: Option<&str>, is_imported: bool) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Module(m) => {
+                    let next_mod = Some(m.name.as_str());
+                    self.collect_definitions_in(&m.items, next_mod, is_imported);
+                }
+                ItemKind::TypeAlias(ta) => {
+                    let base = self.resolve_type(&ta.target);
+                    let ty = if ta.refinement.is_some() {
+                        Ty::Refined {
+                            name: ta.name.clone(),
+                            base: Box::new(base),
+                        }
+                    } else {
+                        base
+                    };
+                    self.type_aliases.insert(ta.name.clone(), ty);
+                }
+                ItemKind::Struct(st) => {
+                    let prev_tp = self.push_generic_params(&st.generics);
+                    let mut fields = Vec::new();
+                    let mut field_map = HashMap::new();
+                    for f in &st.fields {
+                        let ty = self.resolve_type(&f.ty);
+                        fields.push((f.name.clone(), ty.clone(), f.span));
+                        field_map.insert(f.name.clone(), ty);
+                    }
+                    self.active_type_params = prev_tp;
+                    self.structs.insert(
+                        st.name.clone(),
+                        StructInfo {
+                            name: st.name.clone(),
+                            is_view: st.is_view,
+                            fields,
+                            field_map,
+                        },
+                    );
+                }
+                ItemKind::Enum(en) => {
+                    let prev_tp = self.push_generic_params(&en.generics);
+                    for v in &en.variants {
+                        let ftys: Vec<Ty> = v.fields.iter().map(|t| self.resolve_type(t)).collect();
+                        self.enum_variants
+                            .insert((en.name.clone(), v.name.clone()), ftys);
+                    }
+                    self.active_type_params = prev_tp;
+                }
+                ItemKind::Const(c) => {
+                    let ty = self.resolve_type(&c.ty);
+                    if let Some(m) = mod_name {
+                        if !is_imported || c.is_pub {
+                            self.module_pub_consts
+                                .insert((m.to_string(), c.name.clone()), ty.clone());
+                        }
+                    }
+                    if !is_imported || c.is_pub {
+                        self.consts.insert(c.name.clone(), ty);
+                    }
+                }
+                ItemKind::Fn(f) => {
+                    let prev_tp = self.push_generic_params(&f.generics);
+                    let sig = self.fn_to_sig(f);
+                    self.active_type_params = prev_tp;
+                    if let Some(m) = mod_name {
+                        if !is_imported || f.modifiers.is_pub {
+                            self.module_pub_fns
+                                .insert((m.to_string(), f.name.clone()), sig.clone());
+                            if !f.generics.is_empty() {
+                                self.module_fn_generics
+                                    .insert((m.to_string(), f.name.clone()), f.generics.clone());
+                            }
+                        }
+                    }
+                    if !is_imported || f.modifiers.is_pub {
+                        self.functions.insert(f.name.clone(), sig);
+                        if !f.generics.is_empty() {
+                            self.fn_generics.insert(f.name.clone(), f.generics.clone());
+                        }
+                    }
+                }
+                ItemKind::Impl(im) => {
+                    let prev_tp = self.push_generic_params(&im.generics);
+                    self.active_type_params.insert("Self".to_string());
+                    let target_name = Self::canonical_builtin_type_name(&self.type_name(&im.target_ty));
+                    let target_ty = self.resolve_type(&im.target_ty);
+                    let mut self_subst = HashMap::new();
+                    self_subst.insert("Self".to_string(), target_ty.clone());
+
+                    let trait_info_and_args = if let Some(tr_ty) = &im.trait_ty {
+                        let tr_name = self.type_name(tr_ty);
+                        self.trait_impls
+                            .entry(target_name.clone())
+                            .or_default()
+                            .insert(tr_name.clone());
+                        let tr_args: Vec<Ty> = match &tr_ty.kind {
+                            TypeKind::Named { args, .. } => args
+                                .iter()
+                                .filter_map(|a| match a {
+                                    TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                    TypeArg::ConstExpr(_) => None,
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        self.trait_impl_args
+                            .insert((target_name.clone(), tr_name.clone()), tr_args.clone());
+                        Some((tr_name, tr_args))
+                    } else {
+                        None
+                    };
+
+                    for m in &im.methods {
+                        let m_prev = self.push_generic_params(&m.generics);
+                        let mut sig = self.fn_to_sig(m);
+                        self.active_type_params = m_prev;
+                        for (_, _, pty) in &mut sig.params {
+                            *pty = pty.subst(&self_subst);
+                        }
+                        sig.ret = sig.ret.subst(&self_subst);
+                        self.methods
+                            .insert((target_name.clone(), m.name.clone()), sig);
+                        if !m.generics.is_empty() {
+                            self.method_generics
+                                .insert((target_name.clone(), m.name.clone()), m.generics.clone());
+                        }
+                    }
+
+                    // Inherit non-overridden default methods from implemented trait
+                    if im.via.is_none() {
+                        if let Some((tr_name, tr_args)) = trait_info_and_args {
+                            if let Some(tr_info) = self.traits.get(&tr_name).cloned() {
+                                let mut subst_map = HashMap::new();
+                                subst_map.insert("Self".to_string(), target_ty.clone());
+                                for (gname, arg_ty) in tr_info.generics.iter().zip(tr_args.iter()) {
+                                    subst_map.insert(gname.clone(), arg_ty.clone());
+                                }
+                                for dm in &tr_info.default_methods {
+                                    if !self
+                                        .methods
+                                        .contains_key(&(target_name.clone(), dm.name.clone()))
+                                    {
+                                        let dm_prev = self.active_type_params.clone();
+                                        for g in &tr_info.generics {
+                                            self.active_type_params.insert(g.clone());
+                                        }
+                                        self.active_type_params.insert("Self".to_string());
+                                        let _ = self.push_generic_params(&dm.generics);
+                                        let mut sig = self.fn_to_sig(dm);
+                                        self.active_type_params = dm_prev;
+                                        for (_, _, pty) in &mut sig.params {
+                                            *pty = pty.subst(&subst_map);
+                                        }
+                                        sig.ret = sig.ret.subst(&subst_map);
+                                        self.methods
+                                            .insert((target_name.clone(), dm.name.clone()), sig);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    self.active_type_params = prev_tp;
+                    for d in &im.delegates {
+                        for mname in &d.methods {
+                            self.methods.insert(
+                                (target_name.clone(), mname.clone()),
+                                FnSig {
+                                    name: mname.clone(),
+                                    params: Vec::new(),
+                                    param_defaults: Vec::new(),
+                                    ret: Ty::Unknown,
+                                    is_verified: false,
+                                    is_total: false,
+                                    is_view: false,
+                                    is_trusted: false,
+                                    is_delegate_stub: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                ItemKind::Extend(ex) => {
+                    let target_name = Self::canonical_builtin_type_name(&self.type_name(&ex.target_ty));
+                    for m in &ex.methods {
+                        let sig = self.fn_to_sig(m);
+                        self.methods
+                            .insert((target_name.clone(), m.name.clone()), sig);
+                    }
+                }
+                ItemKind::Trait(tr) => {
+                    let prev_tp = self.push_generic_params(&tr.generics);
+                    let mut sigs = HashMap::new();
+                    for m in &tr.methods {
+                        sigs.insert(m.name.clone(), self.fn_to_sig(m));
+                    }
+                    self.active_type_params = prev_tp;
+                    if let Some(tinfo) = self.traits.get_mut(&tr.name) {
+                        tinfo.method_sigs = sigs;
+                    }
+                }
+                ItemKind::ExternSpec(es) => {
+                    self.extern_libs.insert(es.lib_name.clone());
+                    for m in &es.methods {
+                        let sig = self.fn_to_sig(m);
+                        self.methods
+                            .insert((es.lib_name.clone(), m.name.clone()), sig);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn push_generic_params(&mut self, generics: &[GenericParam]) -> HashSet<String> {
+        let prev = self.active_type_params.clone();
+        for g in generics {
+            if let GenericParam::Type { name, .. } = g {
+                self.active_type_params.insert(name.clone());
+            }
+        }
+        prev
+    }
+
+    pub(crate) fn fn_to_sig(&self, f: &FnDecl) -> FnSig {
+        let mut params = Vec::new();
+        let mut param_defaults = Vec::new();
+        for p in &f.params {
+            if let Param::Regular {
+                mode,
+                name,
+                ty,
+                default,
+                ..
+            } = p
+            {
+                params.push((*mode, name.clone(), self.resolve_type(ty)));
+                param_defaults.push(default.clone());
+            }
+        }
+        let ret = f
+            .ret
+            .as_ref()
+            .map(|r| self.resolve_type(&r.ty))
+            .unwrap_or(Ty::Unit);
+        FnSig {
+            name: f.name.clone(),
+            params,
+            param_defaults,
+            ret,
+            is_verified: f.modifiers.is_verified,
+            is_total: f.modifiers.is_total,
+            is_view: f.modifiers.is_view,
+            is_trusted: f.modifiers.trusted_reason.is_some(),
+            is_delegate_stub: false,
+        }
+    }
+
+    pub(crate) fn canonical_builtin_type_name(name: &str) -> String {
+        match name {
+            "StrView" => "Str".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    pub(crate) fn type_name(&self, ty: &TypeExpr) -> String {
+        match &ty.kind {
+            TypeKind::Named { path, .. } => path.last().cloned().unwrap_or_default(),
+            TypeKind::Any(inner) | TypeKind::Mut(inner) | TypeKind::Optional(inner) => {
+                self.type_name(inner)
+            }
+            _ => String::new(),
+        }
+    }
+
+    pub fn resolve_type(&self, ty: &TypeExpr) -> Ty {
+        match &ty.kind {
+            TypeKind::Named { path, args } => {
+                let name = path.last().map(|s| s.as_str()).unwrap_or("");
+                match name {
+                    "Int128" => Ty::Int128,
+                    "I128" if !self.structs.contains_key("I128") => Ty::Int128,
+                    "Int" | "Int64" | "I64" => Ty::Int64,
+                    "Int32" | "I32" => Ty::Int32,
+                    "Int16" | "I16" => Ty::Int16,
+                    "Int8" | "I8" => Ty::Int8,
+                    "UInt128" => Ty::UInt128,
+                    "U128" if !self.structs.contains_key("U128") => Ty::UInt128,
+                    "UInt" | "UInt64" | "U64" | "Size" | "USize" => Ty::UInt64,
+                    "UInt32" | "U32" => Ty::UInt32,
+                    "UInt16" | "U16" => Ty::UInt16,
+                    "UInt8" | "U8" | "Byte" => Ty::UInt8,
+                    "Float" | "Float64" | "F64" => Ty::Float64,
+                    "Float32" | "F32" => Ty::Float32,
+                    "Float16" | "F16" => Ty::Float16,
+                    "BFloat16" | "BF16" => Ty::BFloat16,
+                    "Float8E4M3" | "F8E4M3" | "FP8" => Ty::Float8E4M3,
+                    "Float8E5M2" | "F8E5M2" => Ty::Float8E5M2,
+                    "Float4E2M1" | "F4E2M1" | "FP4" => Ty::Float4E2M1,
+                    "Float4x2" | "FP4x2" => Ty::Float4x2,
+                    "GpuSlice" | "DeviceSlice" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Float32);
+                        Ty::GpuSlice(Box::new(inner))
+                    }
+                    "u8x16" => Ty::SimdVec(Box::new(Ty::UInt8), 16),
+                    "u8x32" => Ty::SimdVec(Box::new(Ty::UInt8), 32),
+                    "i8x16" => Ty::SimdVec(Box::new(Ty::Int8), 16),
+                    "i8x32" => Ty::SimdVec(Box::new(Ty::Int8), 32),
+                    "i32x4" => Ty::SimdVec(Box::new(Ty::Int32), 4),
+                    "i32x8" => Ty::SimdVec(Box::new(Ty::Int32), 8),
+                    "u32x4" => Ty::SimdVec(Box::new(Ty::UInt32), 4),
+                    "u32x8" => Ty::SimdVec(Box::new(Ty::UInt32), 8),
+                    "i64x2" => Ty::SimdVec(Box::new(Ty::Int64), 2),
+                    "i64x4" => Ty::SimdVec(Box::new(Ty::Int64), 4),
+                    "u64x2" => Ty::SimdVec(Box::new(Ty::UInt64), 2),
+                    "u64x4" => Ty::SimdVec(Box::new(Ty::UInt64), 4),
+                    "f16x8" => Ty::SimdVec(Box::new(Ty::Float16), 8),
+                    "bf16x8" => Ty::SimdVec(Box::new(Ty::BFloat16), 8),
+                    "f32x4" => Ty::SimdVec(Box::new(Ty::Float32), 4),
+                    "f32x8" => Ty::SimdVec(Box::new(Ty::Float32), 8),
+                    "f64x2" => Ty::SimdVec(Box::new(Ty::Float64), 2),
+                    "f64x4" => Ty::SimdVec(Box::new(Ty::Float64), 4),
+                    "Vec" if !self.structs.contains_key("Vec") && args.len() == 2 => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::UInt8);
+                        let len = args
+                            .get(1)
+                            .and_then(|a| match a {
+                                TypeArg::ConstExpr(Expr {
+                                    kind: ExprKind::IntLit(s),
+                                    ..
+                                }) => Self::parse_usize_lit(s),
+                                _ => None,
+                            })
+                            .unwrap_or(16);
+                        Ty::SimdVec(Box::new(inner), len)
+                    }
+                    "Bool" => Ty::Bool,
+                    "Char" => Ty::Char,
+                    "Unit" | "Void" => Ty::Unit,
+                    "String" => Ty::String,
+                    "StrView" => Ty::Str,
+                    "Bytes" => Ty::Bytes,
+                    "Path" => Ty::Path,
+                    "CStr" => Ty::CStr,
+                    "RawPtr" | "Ptr" => Ty::RawPtr,
+                    "Region" | "Arena" => Ty::Region,
+                    "Slice" => Ty::Bytes,
+                    "Array" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Ty::Array(Box::new(inner))
+                    }
+                    "FixedArray" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        let len = args.get(1).and_then(|a| match a {
+                            TypeArg::ConstExpr(Expr {
+                                kind: ExprKind::IntLit(s),
+                                ..
+                            }) => Self::parse_usize_lit(s),
+                            _ => None,
+                        });
+                        Ty::FixedArray(Box::new(inner), len)
+                    }
+                    "Map" => {
+                        let k = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        let v = args
+                            .get(1)
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Ty::Map(Box::new(k), Box::new(v))
+                    }
+                    "Pool" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Ty::Pool(Box::new(inner))
+                    }
+                    "Handle" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Ty::Handle(Box::new(inner))
+                    }
+                    "Option" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Ty::Option(Box::new(inner))
+                    }
+                    "Result" => {
+                        let ok = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        let err = args
+                            .get(1)
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Ty::Result(Box::new(ok), Box::new(err))
+                    }
+                    _ => {
+                        if self.active_type_params.contains(name) {
+                            Ty::TypeParam(name.to_string())
+                        } else if let Some(alias) = self.type_aliases.get(name) {
+                            alias.clone()
+                        } else if let Some(st) = self.structs.get(name) {
+                            Ty::Struct {
+                                name: st.name.clone(),
+                                is_view: st.is_view,
+                            }
+                        } else if self.enums.contains_key(name) {
+                            Ty::Enum(name.to_string())
+                        } else if self.traits.contains_key(name) {
+                            Ty::Trait(name.to_string())
+                        } else if name.len() == 1
+                            && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        {
+                            Ty::TypeParam(name.to_string())
+                        } else {
+                            Ty::Unknown
+                        }
+                    }
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                Ty::Tuple(elems.iter().map(|t| self.resolve_type(t)).collect())
+            }
+            TypeKind::Optional(inner) => Ty::Option(Box::new(self.resolve_type(inner))),
+            TypeKind::Any(inner) => Ty::AnyTrait(self.type_name(inner)),
+            TypeKind::Mut(inner) => self.resolve_type(inner),
+            TypeKind::Sum(parts) => Ty::Trait(
+                parts
+                    .iter()
+                    .map(|p| self.type_name(p))
+                    .collect::<Vec<_>>()
+                    .join("+"),
+            ),
+            TypeKind::Fn { params, ret } => Ty::Fn {
+                params: params.iter().map(|t| self.resolve_type(t)).collect(),
+                ret: Box::new(self.resolve_type(ret)),
+            },
+        }
+    }
+}

@@ -1,0 +1,173 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use demantoid_codegen_llvm::pipeline;
+use demantoid_codegen_llvm::{compile_to_native_full, OptLevel, TargetSpec};
+use demantoid_typeck::load_and_check_with_cfg;
+use demantoid_verify::{verify_program, VerifyOptions};
+
+use crate::args::{try_parse_bench_flag, OptOverrides};
+use crate::util::{make_unique_temp_bin, nonzero_exit_code, render_errors, CliTempFile};
+
+pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut verified_gate = false;
+    let mut cfg_test = false;
+    let mut cfg_bench = false;
+    let mut cfg_bench_name: Option<String> = None;
+    let mut opt_overrides = OptOverrides::default();
+    let mut link_libs: Vec<String> = Vec::new();
+    let mut link_dirs: Vec<String> = Vec::new();
+    let mut c_sources: Vec<PathBuf> = Vec::new();
+    let mut pass_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            pass_args.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+
+        match opt_overrides.try_parse_arg(args, &mut i, true) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match args[i].as_str() {
+            "--verified" => {
+                verified_gate = true;
+                i += 1;
+            }
+            "--test" => {
+                cfg_test = true;
+                i += 1;
+            }
+            other if other == "--bench" || other.starts_with("--bench=") => {
+                if let Err(msg) =
+                    try_parse_bench_flag(other, &mut cfg_bench, &mut cfg_bench_name)
+                {
+                    eprintln!("error: {msg}");
+                    return ExitCode::FAILURE;
+                }
+                i += 1;
+            }
+            "-l" if i + 1 < args.len() => {
+                link_libs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-l" => {
+                eprintln!("error: option `-l` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "-L" if i + 1 < args.len() => {
+                link_dirs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-L" => {
+                eprintln!("error: option `-L` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "--c-src" if i + 1 < args.len() => {
+                c_sources.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--c-src" => {
+                eprintln!("error: option `--c-src` requires a value");
+                return ExitCode::FAILURE;
+            }
+            other if other.starts_with("-l") && other.len() > 2 => {
+                link_libs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("-L") && other.len() > 2 => {
+                link_dirs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                if file.is_some() {
+                    eprintln!("error: `dm run` accepts only one `.dm` file (unexpected `{other}`; pass program arguments after `--`)");
+                    return ExitCode::FAILURE;
+                }
+                file = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Some(path) = file else {
+        eprintln!("error: `dm run` requires a `.dm` file");
+        return ExitCode::FAILURE;
+    };
+    let Some(rt) = rt_path else {
+        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
+        return ExitCode::FAILURE;
+    };
+
+    let host_target = TargetSpec::host();
+    let checked = match load_and_check_with_cfg(
+        Path::new(&path),
+        std_root,
+        &host_target
+            .cfg_context(false)
+            .with_test(cfg_test)
+            .with_bench(cfg_bench)
+            .with_bench_name(cfg_bench_name),
+    ) {
+        Ok(c) => c,
+        Err(diags) => {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if verified_gate {
+        if let Err(diags) = verify_program(&checked, &VerifyOptions::default()) {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let tmp_guard = CliTempFile(make_unique_temp_bin("dm_run"));
+    let tmp_bin = tmp_guard.0.clone();
+    let opts = opt_overrides.to_codegen_options(
+        OptLevel::O1,
+        host_target,
+        verified_gate,
+        link_libs,
+        link_dirs,
+        c_sources,
+    );
+    let emit = opt_overrides.emit_targets(&tmp_bin);
+    let pipeline_opts = opt_overrides.to_pipeline_options();
+
+    let stats = match pipeline::with_pipeline_options(pipeline_opts, || {
+        compile_to_native_full(&checked, &opts, rt, &emit)
+    }) {
+        Ok(s) => s,
+        Err(diags) => {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
+    if opts.emit_opt_report {
+        print!("{}", stats.format_report(&opts.to_opt_config()));
+    }
+
+    let status = Command::new(&tmp_bin).args(&pass_args).status();
+    drop(tmp_guard);
+    match status {
+        Ok(st) if st.success() => ExitCode::SUCCESS,
+        Ok(st) => nonzero_exit_code(st.code()),
+        Err(e) => {
+            eprintln!("error: failed to run compiled binary: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

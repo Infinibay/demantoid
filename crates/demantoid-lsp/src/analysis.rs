@@ -177,7 +177,15 @@ impl DocState {
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .is_some_and(|n| n.ends_with("_test.dm") || n.ends_with("_spec.dm"));
-        let cfg = CfgContext::host().with_test(is_test_file);
+        let is_bench_file = self
+            .path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with("_bench.dm"));
+        let cfg = CfgContext::host()
+            .with_test(is_test_file)
+            .with_bench(is_bench_file);
 
         let mut filtered_program = program.clone();
         filter_cfg(&mut filtered_program, &cfg);
@@ -324,25 +332,7 @@ pub fn resolve_import_path(
     base_dir: &Path,
     std_root: Option<&Path>,
 ) -> Option<PathBuf> {
-    if segments.first().map(|s| s.as_str()) == Some("std") && segments.len() >= 2 {
-        let mut p = std_root?.to_path_buf();
-        for seg in &segments[1..] {
-            p.push(seg);
-        }
-        p.set_extension("dm");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let mut rel = base_dir.to_path_buf();
-    for seg in segments {
-        rel.push(seg);
-    }
-    rel.set_extension("dm");
-    if rel.exists() {
-        return Some(rel);
-    }
-    None
+    demantoid_typeck::resolve_import_path(segments, base_dir, std_root)
 }
 
 // ============================================================================

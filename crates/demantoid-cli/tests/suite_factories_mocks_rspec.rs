@@ -835,4 +835,93 @@ end
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn e2e_package_root_import_resolution_from_tests_spec_and_specs_dirs() {
+    let dir = make_temp_dir("pkg_root_imports");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::create_dir_all(dir.join("spec")).unwrap();
+    fs::create_dir_all(dir.join("specs")).unwrap();
+
+    fs::write(
+        dir.join("demantoid.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/memory.dm"),
+        "module Memory\npub def page_size -> UInt64 = 4096_u64\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tests/spec_helpers.dm"),
+        "module SpecHelpers\npub def expected_pages -> UInt64 = 4096_u64\n",
+    )
+    .unwrap();
+    // 1. From `tests/`: `import src.memory` + `import tests.spec_helpers`
+    fs::write(
+        dir.join("tests/mem_test.dm"),
+        r#"module MemTest
+import std.test
+import src.memory
+import tests.spec_helpers
+
+describe "tests/ package-root imports" do
+  it "resolves src.memory and tests.spec_helpers" do
+    expect(memory.page_size()).to_eq(spec_helpers.expected_pages())
+  end
+end
+"#,
+    )
+    .unwrap();
+    // 2. From `spec/`: direct `import memory` (resolves via `<pkg_root>/src/memory.dm`)
+    fs::write(
+        dir.join("spec/mem_spec.dm"),
+        r#"module MemSpec
+import std.test
+import memory
+
+describe "spec/ src fallback import" do
+  it "resolves memory directly from src/" do
+    expect(memory.page_size()).to_eq(4096_u64)
+  end
+end
+"#,
+    )
+    .unwrap();
+    // 3. From `specs/` (plural): `import src.memory`
+    fs::write(
+        dir.join("specs/extra_spec.dm"),
+        r#"module ExtraSpec
+import std.test
+import src.memory
+
+describe "specs/ plural discovery" do
+  it "discovers specs/*_spec.dm and resolves src.memory" do
+    expect(memory.page_size()).to_eq(4096_u64)
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // Run `dm test .` with cwd = project root
+    let out = Command::new(dm_bin())
+        .current_dir(&dir)
+        .args(["test", "."])
+        .output()
+        .expect("run dm test .");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "dm test . failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("3 passed; 0 failed"),
+        "expected all 3 test files (tests/, spec/, specs/) to run and pass:\n{stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 

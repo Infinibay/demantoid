@@ -1,0 +1,212 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use demantoid_codegen_llvm::pipeline;
+use demantoid_codegen_llvm::{compile_to_native_full, OptLevel, TargetOs, TargetSpec};
+use demantoid_typeck::load_and_check_with_cfg;
+use demantoid_verify::{verify_program, VerifyOptions};
+
+use crate::args::{resolve_target_spec, try_parse_bench_flag, try_parse_target_arg, OptOverrides};
+use crate::util::render_errors;
+
+pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
+    let mut file: Option<String> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut target_spec = TargetSpec::host();
+    let mut os_override: Option<TargetOs> = None;
+    let mut cfg_test = false;
+    let mut cfg_bench = false;
+    let mut cfg_bench_name: Option<String> = None;
+    let mut verified_gate = false;
+    let mut opt_overrides = OptOverrides::default();
+    let mut link_libs: Vec<String> = Vec::new();
+    let mut link_dirs: Vec<String> = Vec::new();
+    let mut c_sources: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match opt_overrides.try_parse_arg(args, &mut i, true) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match try_parse_target_arg(args, &mut i, &mut target_spec, &mut os_override) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+
+        match args[i].as_str() {
+            "-o" if i + 1 < args.len() => {
+                output = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "-o" => {
+                eprintln!("error: option `-o` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "-l" if i + 1 < args.len() => {
+                link_libs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-l" => {
+                eprintln!("error: option `-l` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "-L" if i + 1 < args.len() => {
+                link_dirs.push(args[i + 1].clone());
+                i += 2;
+            }
+            "-L" => {
+                eprintln!("error: option `-L` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "--c-src" if i + 1 < args.len() => {
+                c_sources.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--c-src" => {
+                eprintln!("error: option `--c-src` requires a value");
+                return ExitCode::FAILURE;
+            }
+            "--verified" => {
+                verified_gate = true;
+                i += 1;
+            }
+            "--test" => {
+                cfg_test = true;
+                i += 1;
+            }
+            other if other == "--bench" || other.starts_with("--bench=") => {
+                if let Err(msg) =
+                    try_parse_bench_flag(other, &mut cfg_bench, &mut cfg_bench_name)
+                {
+                    eprintln!("error: {msg}");
+                    return ExitCode::FAILURE;
+                }
+                i += 1;
+            }
+            other if other.starts_with("-l") && other.len() > 2 => {
+                link_libs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if other.starts_with("-L") && other.len() > 2 => {
+                link_dirs.push(other[2..].to_string());
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                if file.is_some() {
+                    eprintln!("error: `dm build` accepts only one `.dm` file (unexpected `{other}`)");
+                    return ExitCode::FAILURE;
+                }
+                file = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(path) = file else {
+        eprintln!("error: `dm build` requires a `.dm` file");
+        return ExitCode::FAILURE;
+    };
+    let Some(rt) = rt_path else {
+        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
+        return ExitCode::FAILURE;
+    };
+
+    let target = resolve_target_spec(target_spec, os_override);
+    let cfg = target
+        .cfg_context(false)
+        .with_test(cfg_test)
+        .with_bench(cfg_bench)
+        .with_bench_name(cfg_bench_name);
+
+    let checked = match load_and_check_with_cfg(Path::new(&path), std_root, &cfg) {
+        Ok(c) => c,
+        Err(diags) => {
+            render_errors(&path, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Iron Rule: if `--verified`, the native verifier MUST prove all obligations before emitting a binary!
+    if verified_gate {
+        match verify_program(&checked, &VerifyOptions::default()) {
+            Ok(outcome) => {
+                println!(
+                    "VERIFIED {path} ({}/{} theorems proved by native Demantoid verifier)",
+                    outcome.theorems_proved, outcome.theorems_generated
+                );
+            }
+            Err(diags) => {
+                render_errors(&path, &diags);
+                eprintln!("BUILD ABORTED (--verified gate rejected unproved obligations)");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let out_path = output.unwrap_or_else(|| {
+        if let Some(ref asm) = opt_overrides.emit_asm {
+            return asm.clone();
+        }
+        let stem = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("a.out");
+        if target.supports_native_host_link() {
+            if target.os == TargetOs::Windows {
+                PathBuf::from(format!("{stem}.exe"))
+            } else {
+                PathBuf::from(stem)
+            }
+        } else {
+            PathBuf::from(format!("{stem}.o"))
+        }
+    });
+
+    let opts = opt_overrides.to_codegen_options(
+        OptLevel::O2,
+        target,
+        verified_gate,
+        link_libs,
+        link_dirs,
+        c_sources,
+    );
+    let emit = opt_overrides.emit_targets(&out_path);
+    let pipeline_opts = opt_overrides.to_pipeline_options();
+
+    match pipeline::with_pipeline_options(pipeline_opts, || {
+        compile_to_native_full(&checked, &opts, rt, &emit)
+    }) {
+        Ok(stats) => {
+            println!(
+                "BUILT {} -> {} (target={}, opt={}, lto={})",
+                path,
+                out_path.display(),
+                target.triple(),
+                opts.opt_level.as_flag(),
+                opts.lto.as_str(),
+            );
+            if opts.emit_opt_report {
+                print!("{}", stats.format_report(&opts.to_opt_config()));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(diags) => {
+            render_errors(&path, &diags);
+            ExitCode::FAILURE
+        }
+    }
+}

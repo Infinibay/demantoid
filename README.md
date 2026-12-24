@@ -2,7 +2,7 @@
 
 # Demantoid
 
-**Write like Ruby. Prove and run like bare metal.**
+**Fast as C. Safe as Rust. Clear as Ruby.**
 
 A natively compiled systems & application programming language combining **Ruby + TypeScript ergonomics**, **deterministic 5-layer Mutable Value Semantics (zero GC, zero `<'a>`)**, **first-class auditable C FFI**, **LLVM 23 code generation**, and a **native pure-Rust formal contract verifier** with zero external solver dependencies.
 

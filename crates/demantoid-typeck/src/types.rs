@@ -1,0 +1,417 @@
+use std::collections::{HashMap, HashSet};
+
+use demantoid_ast::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ty {
+    Int128,
+    Int64,
+    Int32,
+    Int16,
+    Int8,
+    UInt128,
+    UInt64,
+    UInt32,
+    UInt16,
+    UInt8,
+    Float64,
+    Float32,
+    Float16,
+    BFloat16,
+    Float8E4M3,
+    Float8E5M2,
+    Float4E2M1,
+    Float4x2,
+    GpuSlice(Box<Ty>),
+    SimdVec(Box<Ty>, usize),
+    BitOnesIter,
+    Bool,
+    Char,
+    Unit,
+    String,
+    Str,
+    Bytes,
+    Path,
+    CStr,
+    RawPtr,
+    Region,
+    Array(Box<Ty>),
+    FixedArray(Box<Ty>, Option<usize>),
+    Map(Box<Ty>, Box<Ty>),
+    Pool(Box<Ty>),
+    Handle(Box<Ty>),
+    Option(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
+    Tuple(Vec<Ty>),
+    Struct {
+        name: String,
+        is_view: bool,
+    },
+    Enum(String),
+    Trait(String),
+    AnyTrait(String),
+    Refined {
+        name: String,
+        base: Box<Ty>,
+    },
+    Fn {
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+    },
+    MockHandle {
+        target_key: String,
+        self_ty: Option<Box<Ty>>,
+        param_tys: Vec<Ty>,
+        ret_ty: Box<Ty>,
+        is_expectation: bool,
+    },
+    TraitMockBuilder(String),
+    Expectation(Box<Ty>),
+    TypeParam(String),
+    Unknown,
+}
+
+impl Ty {
+    pub fn is_view(&self) -> bool {
+        match self {
+            Ty::Str | Ty::Bytes | Ty::GpuSlice(_) => true,
+            Ty::Struct { is_view, .. } => *is_view,
+            Ty::Option(inner) => inner.is_view(),
+            Ty::Result(ok, err) => ok.is_view() || err.is_view(),
+            Ty::Tuple(elems) => elems.iter().any(|t| t.is_view()),
+            Ty::Refined { base, .. } => base.is_view(),
+            _ => false,
+        }
+    }
+
+    pub fn contains_view(&self) -> bool {
+        match self {
+            Ty::Str | Ty::Bytes | Ty::GpuSlice(_) => true,
+            Ty::Struct { is_view, .. } => *is_view,
+            Ty::Array(inner)
+            | Ty::FixedArray(inner, _)
+            | Ty::Pool(inner)
+            | Ty::Option(inner) => inner.contains_view(),
+            Ty::Map(k, v) => k.contains_view() || v.contains_view(),
+            Ty::Result(ok, err) => ok.contains_view() || err.contains_view(),
+            Ty::Tuple(elems) => elems.iter().any(|t| t.contains_view()),
+            Ty::Refined { base, .. } => base.contains_view(),
+            _ => false,
+        }
+    }
+
+    pub fn is_copy(&self) -> bool {
+        match self {
+            Ty::Int128
+            | Ty::Int64
+            | Ty::Int32
+            | Ty::Int16
+            | Ty::Int8
+            | Ty::UInt128
+            | Ty::UInt64
+            | Ty::UInt32
+            | Ty::UInt16
+            | Ty::UInt8
+            | Ty::Float64
+            | Ty::Float32
+            | Ty::Float16
+            | Ty::BFloat16
+            | Ty::Float8E4M3
+            | Ty::Float8E5M2
+            | Ty::Float4E2M1
+            | Ty::Float4x2
+            | Ty::GpuSlice(_)
+            | Ty::SimdVec(_, _)
+            | Ty::BitOnesIter
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Unit
+            | Ty::Str
+            | Ty::Bytes
+            | Ty::CStr
+            | Ty::RawPtr
+            | Ty::Handle(_)
+            | Ty::Enum(_)
+            | Ty::Fn { .. } => true,
+            Ty::Refined { base, .. } => base.is_copy(),
+            Ty::Option(inner) => inner.is_copy(),
+            Ty::Tuple(elems) => elems.iter().all(|t| t.is_copy()),
+            _ => false,
+        }
+    }
+
+    pub fn base_ty(&self) -> &Ty {
+        match self {
+            Ty::Refined { base, .. } => base.base_ty(),
+            other => other,
+        }
+    }
+
+    pub fn is_int(&self) -> bool {
+        matches!(
+            self.base_ty(),
+            Ty::Int128
+                | Ty::Int64
+                | Ty::Int32
+                | Ty::Int16
+                | Ty::Int8
+                | Ty::UInt128
+                | Ty::UInt64
+                | Ty::UInt32
+                | Ty::UInt16
+                | Ty::UInt8
+        )
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(
+            self.base_ty(),
+            Ty::Float64
+                | Ty::Float32
+                | Ty::Float16
+                | Ty::BFloat16
+                | Ty::Float8E4M3
+                | Ty::Float8E5M2
+                | Ty::Float4E2M1
+        )
+    }
+
+    pub fn is_str_like(&self) -> bool {
+        matches!(self.base_ty(), Ty::String | Ty::Str | Ty::Bytes)
+    }
+
+    pub fn is_unresolved(&self) -> bool {
+        matches!(self.base_ty(), Ty::Unknown | Ty::TypeParam(_))
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(
+            self.base_ty(),
+            Ty::Int128
+                | Ty::Int64
+                | Ty::Int32
+                | Ty::Int16
+                | Ty::Int8
+                | Ty::UInt128
+                | Ty::UInt64
+                | Ty::UInt32
+                | Ty::UInt16
+                | Ty::UInt8
+                | Ty::Float64
+                | Ty::Float32
+                | Ty::Float16
+                | Ty::BFloat16
+                | Ty::Float8E4M3
+                | Ty::Float8E5M2
+                | Ty::Float4E2M1
+                | Ty::SimdVec(_, _)
+        )
+    }
+
+    pub fn can_coerce_to(&self, target: &Ty) -> bool {
+        if self == target || matches!(self, Ty::Unknown) || matches!(target, Ty::Unknown) {
+            return true;
+        }
+        if matches!(target, Ty::TypeParam(_) | Ty::Trait(_) | Ty::AnyTrait(_)) {
+            return true;
+        }
+        if matches!(self, Ty::TypeParam(_)) {
+            return true;
+        }
+        // Refined type coerces to its base type
+        if let Ty::Refined { base, .. } = self {
+            if base.can_coerce_to(target) {
+                return true;
+            }
+        }
+        // Automatic String -> StrView coercion (ergonomics!)
+        if matches!(self, Ty::String) && matches!(target, Ty::Str) {
+            return true;
+        }
+        // C FFI pointer coercions: CStr <-> RawPtr, Bytes -> RawPtr
+        if matches!(self, Ty::CStr | Ty::RawPtr) && matches!(target, Ty::CStr | Ty::RawPtr) {
+            return true;
+        }
+        if matches!(self, Ty::Bytes) && matches!(target, Ty::RawPtr) {
+            return true;
+        }
+        // First-class function pointer -> C FFI RawPtr callback coercion
+        if matches!(self, Ty::Fn { .. }) && matches!(target, Ty::RawPtr) {
+            return true;
+        }
+        // Automatic Int64 literal / Size compatibility
+        if self.is_numeric() && target.is_numeric() {
+            return true;
+        }
+        // T coerces to T?
+        if let Ty::Option(inner) = target {
+            if self.can_coerce_to(inner) {
+                return true;
+            }
+        }
+        match (self, target) {
+            (Ty::Array(a), Ty::Array(b)) => a.can_coerce_to(b),
+            (Ty::GpuSlice(a), Ty::GpuSlice(b)) => a.can_coerce_to(b),
+            (Ty::Array(a), Ty::GpuSlice(b)) => a.can_coerce_to(b),
+            (Ty::FixedArray(a, n1), Ty::FixedArray(b, n2)) => {
+                a.can_coerce_to(b) && (n1.is_none() || n2.is_none() || n1 == n2)
+            }
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => k1.can_coerce_to(k2) && v1.can_coerce_to(v2),
+            (Ty::Map(_, _), Ty::Struct { name, .. }) if name == "Map" => true,
+            (Ty::Struct { name, .. }, Ty::Map(_, _)) if name == "Map" => true,
+            (Ty::Pool(a), Ty::Pool(b)) => a.can_coerce_to(b),
+            (Ty::Handle(a), Ty::Handle(b)) => a.can_coerce_to(b),
+            (Ty::Option(a), Ty::Option(b)) => a.can_coerce_to(b),
+            (Ty::Result(ok1, e1), Ty::Result(ok2, e2)) => {
+                ok1.can_coerce_to(ok2) && e1.can_coerce_to(e2)
+            }
+            (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
+                a.iter().zip(b.iter()).all(|(x, y)| x.can_coerce_to(y))
+            }
+            (
+                Ty::Fn {
+                    params: p1,
+                    ret: r1,
+                },
+                Ty::Fn {
+                    params: p2,
+                    ret: r2,
+                },
+            ) if p1.len() == p2.len() => {
+                p1.iter()
+                    .zip(p2.iter())
+                    .all(|(a, b)| a.can_coerce_to(b) || b.can_coerce_to(a))
+                    && r1.can_coerce_to(r2)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn subst(&self, map: &HashMap<String, Ty>) -> Ty {
+        match self {
+            Ty::TypeParam(n) => map.get(n).cloned().unwrap_or_else(|| Ty::TypeParam(n.clone())),
+            Ty::Array(inner) => Ty::Array(Box::new(inner.subst(map))),
+            Ty::GpuSlice(inner) => Ty::GpuSlice(Box::new(inner.subst(map))),
+            Ty::FixedArray(inner, len) => Ty::FixedArray(Box::new(inner.subst(map)), *len),
+            Ty::Map(k, v) => Ty::Map(Box::new(k.subst(map)), Box::new(v.subst(map))),
+            Ty::Pool(inner) => Ty::Pool(Box::new(inner.subst(map))),
+            Ty::Handle(inner) => Ty::Handle(Box::new(inner.subst(map))),
+            Ty::Option(inner) => Ty::Option(Box::new(inner.subst(map))),
+            Ty::Result(ok, err) => Ty::Result(Box::new(ok.subst(map)), Box::new(err.subst(map))),
+            Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(|t| t.subst(map)).collect()),
+            Ty::Refined { name, base } => Ty::Refined {
+                name: name.clone(),
+                base: Box::new(base.subst(map)),
+            },
+            Ty::Fn { params, ret } => Ty::Fn {
+                params: params.iter().map(|t| t.subst(map)).collect(),
+                ret: Box::new(ret.subst(map)),
+            },
+            other => other.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StructInfo {
+    pub name: String,
+    pub is_view: bool,
+    pub fields: Vec<(String, Ty, Span)>,
+    pub field_map: HashMap<String, Ty>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraitInfo {
+    pub name: String,
+    pub generics: Vec<String>,
+    pub required_methods: Vec<String>,
+    pub all_methods: HashSet<String>,
+    pub default_methods: Vec<FnDecl>,
+    pub method_decls: Vec<FnDecl>,
+    pub method_sigs: HashMap<String, FnSig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnSig {
+    pub name: String,
+    pub params: Vec<(ParamMode, String, Ty)>,
+    pub param_defaults: Vec<Option<Expr>>,
+    pub ret: Ty,
+    pub is_verified: bool,
+    pub is_total: bool,
+    pub is_view: bool,
+    pub is_trusted: bool,
+    pub is_delegate_stub: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedProgram {
+    pub program: Program,
+    pub imported_programs: Vec<Program>,
+    pub import_aliases: HashMap<String, String>, // alias -> target module name
+    pub module_pub_fns: HashMap<(String, String), FnSig>, // (module_name, fn_name) -> pub sig
+    pub structs: HashMap<String, StructInfo>,
+    pub enums: HashMap<String, Vec<String>>,
+    pub traits: HashMap<String, TraitInfo>,
+    pub trait_impls: HashMap<String, HashSet<String>>, // type_name -> implemented traits
+    pub methods: HashMap<(String, String), FnSig>,     // (type_name, method_name) -> sig
+    pub functions: HashMap<String, FnSig>,
+    pub type_aliases: HashMap<String, Ty>,
+    pub no_alloc: bool,
+    pub is_test: bool,
+    pub cfg: CfgContext,
+    pub factories: HashMap<String, FactoryDecl>,
+    pub mocked_targets: HashSet<String>,
+    pub instance_mocked_structs: HashSet<String>,
+    pub mocked_traits: HashSet<String>,
+    pub local_user_fns: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Param,
+    LocalOwned,
+    StaticLit,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VarInfo {
+    pub(crate) ty: Ty,
+    pub(crate) original_option_ty: Option<Ty>,
+    pub(crate) origin: Origin,
+    pub(crate) moved: bool,
+    pub(crate) moved_span: Option<Span>,
+    pub(crate) is_immutable_param: bool,
+}
+
+impl VarInfo {
+    pub(crate) fn new(ty: Ty, origin: Origin) -> Self {
+        Self {
+            ty,
+            original_option_ty: None,
+            origin,
+            moved: false,
+            moved_span: None,
+            is_immutable_param: false,
+        }
+    }
+
+    pub(crate) fn new_param(ty: Ty, is_immutable: bool) -> Self {
+        Self {
+            ty,
+            original_option_ty: None,
+            origin: Origin::Param,
+            moved: false,
+            moved_span: None,
+            is_immutable_param: is_immutable,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FnCtx {
+    pub(crate) self_struct: Option<String>,
+    pub(crate) ret_ty: Ty,
+    pub(crate) uses_clause: Option<HashMap<String, bool>>,
+    pub(crate) in_loop: bool,
+}

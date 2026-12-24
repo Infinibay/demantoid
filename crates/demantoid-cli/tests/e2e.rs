@@ -3059,6 +3059,247 @@ end
 }
 
 #[test]
+fn e2e_cfg_bench_flag_and_dm_bench_activation() {
+    let dm = dm_bin();
+    let root = repo_root();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("dm_cfg_bench_e2e_{unique}"));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let bad_bench = dir.join("bad_bench.dm");
+    let dual_bench = dir.join("dual_bench.dm");
+
+    std::fs::write(
+        &bad_bench,
+        r#"module BadBench
+#[cfg(bench)]
+def bench_only_broken -> Int64
+  bad: Int64 = "only_fails_with_bench_flag"
+  bad
+end
+
+def main -> Int64 = 0
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &dual_bench,
+        r#"module DualBench
+#[cfg(bench)]
+def mode_tag -> StrView = "bench-mode"
+
+#[cfg(not(bench))]
+def mode_tag -> StrView = "prod-mode"
+
+def main -> Int64
+  puts mode_tag
+  0
+end
+"#,
+    )
+    .unwrap();
+
+    // 1. Production check ignores #[cfg(bench)], while `dm check --bench` catches errors inside it.
+    let prod_chk = Command::new(&dm)
+        .current_dir(&root)
+        .args(["check", bad_bench.to_str().unwrap()])
+        .output()
+        .expect("dm check prod");
+    assert!(
+        prod_chk.status.success(),
+        "prod check should ignore #[cfg(bench)]:\n{}",
+        String::from_utf8_lossy(&prod_chk.stderr)
+    );
+
+    let bench_chk = Command::new(&dm)
+        .current_dir(&root)
+        .args(["check", "--bench", bad_bench.to_str().unwrap()])
+        .output()
+        .expect("dm check --bench");
+    assert!(
+        !bench_chk.status.success(),
+        "dm check --bench must activate #[cfg(bench)] and catch error"
+    );
+
+    // 2. `dm run` vs `dm run --bench` selects #[cfg(not(bench))] vs #[cfg(bench)].
+    let run_prod = Command::new(&dm)
+        .current_dir(&root)
+        .args(["run", dual_bench.to_str().unwrap()])
+        .output()
+        .expect("dm run prod");
+    assert!(
+        run_prod.status.success(),
+        "dm run prod failed:\n{}",
+        String::from_utf8_lossy(&run_prod.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_prod.stdout).trim(), "prod-mode");
+
+    let run_bench = Command::new(&dm)
+        .current_dir(&root)
+        .args(["run", "--bench", dual_bench.to_str().unwrap()])
+        .output()
+        .expect("dm run --bench");
+    assert!(
+        run_bench.status.success(),
+        "dm run --bench failed:\n{}",
+        String::from_utf8_lossy(&run_bench.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_bench.stdout).trim(), "bench-mode");
+
+    // 3. `dm bench` automatically activates #[cfg(bench)]!
+    let dm_bench_bad = Command::new(&dm)
+        .current_dir(&root)
+        .args(["bench", bad_bench.to_str().unwrap(), "--levels", "O0", "--runs", "1"])
+        .output()
+        .expect("dm bench bad");
+    assert!(
+        !dm_bench_bad.status.success(),
+        "dm bench must activate #[cfg(bench)] and reject broken bench-only code"
+    );
+
+    let dm_bench_ok = Command::new(&dm)
+        .current_dir(&root)
+        .args(["bench", dual_bench.to_str().unwrap(), "--levels", "O0", "--runs", "1"])
+        .output()
+        .expect("dm bench dual");
+    assert!(
+        dm_bench_ok.status.success(),
+        "dm bench dual failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&dm_bench_ok.stdout),
+        String::from_utf8_lossy(&dm_bench_ok.stderr)
+    );
+
+    // 4. Named benchmark selection: #[cfg(bench = "sort")] vs #[cfg(bench = "hash")]
+    let named_bench = dir.join("named_bench.dm");
+    std::fs::write(
+        &named_bench,
+        r##"module NamedBench
+#[cfg(bench)]
+def shared_prefix -> StrView = "bench:"
+
+#[cfg(bench = "sort")]
+def run_sort -> Int64
+  puts "#{shared_prefix}sort"
+  1
+end
+
+#[cfg(bench = "hash")]
+def run_hash -> Int64
+  puts "#{shared_prefix}hash"
+  2
+end
+
+def main -> Int64
+  #[cfg(bench = "sort")]
+  run_sort
+  #[cfg(bench = "hash")]
+  run_hash
+  0
+end
+"##,
+    )
+    .unwrap();
+
+    // `dm run --bench` activates all named benchmarks
+    let run_all = Command::new(&dm)
+        .current_dir(&root)
+        .args(["run", "--bench", named_bench.to_str().unwrap()])
+        .output()
+        .expect("dm run --bench all");
+    assert!(
+        run_all.status.success(),
+        "dm run --bench all failed:\n{}",
+        String::from_utf8_lossy(&run_all.stderr)
+    );
+    let out_all = String::from_utf8_lossy(&run_all.stdout);
+    assert!(out_all.contains("bench:sort"), "expected sort:\n{out_all}");
+    assert!(out_all.contains("bench:hash"), "expected hash:\n{out_all}");
+
+    // `dm run --bench=sort` runs ONLY sort (and keeps shared #[cfg(bench)] helpers)
+    let run_sort = Command::new(&dm)
+        .current_dir(&root)
+        .args(["run", "--bench=sort", named_bench.to_str().unwrap()])
+        .output()
+        .expect("dm run --bench=sort");
+    assert!(
+        run_sort.status.success(),
+        "dm run --bench=sort failed:\n{}",
+        String::from_utf8_lossy(&run_sort.stderr)
+    );
+    let out_sort = String::from_utf8_lossy(&run_sort.stdout);
+    assert_eq!(out_sort.trim(), "bench:sort");
+
+    // `dm bench <file> --name sort` skips broken code inside #[cfg(bench = "hash")]
+    let named_broken = dir.join("named_broken_bench.dm");
+    std::fs::write(
+        &named_broken,
+        r#"module NamedBrokenBench
+#[cfg(bench = "sort")]
+def active_bench -> Int64 = 1
+
+#[cfg(bench = "hash")]
+def broken_hash_bench -> Int64
+  bad: Int64 = "must_be_filtered_when_name_is_sort"
+  bad
+end
+
+def main -> Int64
+  #[cfg(bench = "sort")]
+  _x = active_bench
+  0
+end
+"#,
+    )
+    .unwrap();
+
+    let dm_bench_sort = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "bench",
+            named_broken.to_str().unwrap(),
+            "--name",
+            "sort",
+            "--levels",
+            "O0",
+            "--runs",
+            "1",
+        ])
+        .output()
+        .expect("dm bench --name sort");
+    assert!(
+        dm_bench_sort.status.success(),
+        "dm bench --name sort should skip #[cfg(bench = \"hash\")]:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&dm_bench_sort.stdout),
+        String::from_utf8_lossy(&dm_bench_sort.stderr)
+    );
+
+    let dm_bench_hash = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "bench",
+            named_broken.to_str().unwrap(),
+            "--filter",
+            "hash",
+            "--levels",
+            "O0",
+            "--runs",
+            "1",
+        ])
+        .output()
+        .expect("dm bench --filter hash");
+    assert!(
+        !dm_bench_hash.status.success(),
+        "dm bench --filter hash must activate #[cfg(bench = \"hash\")] and fail"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn e2e_regression_module_qualified_array_generic_instantiation() {
     // Regression for Infinibay/Hyperion bug:
     // `Array[mod_abi.Entry].new` and `arr[0]` on an array of a module-qualified struct
