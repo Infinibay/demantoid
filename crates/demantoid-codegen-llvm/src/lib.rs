@@ -7446,17 +7446,7 @@ declare void @llvm.assume(i1)"#
 
                 writeln!(self.body_ir, "{body_l}:").unwrap();
                 let isz = self.coerce_size(i);
-                let b = self.fresh_tmp();
-                writeln!(
-                    self.body_ir,
-                    "  {b} = call i8 @dm_rt_str_byte_at(ptr {}, {sz} {})",
-                    sv.reg, isz.reg
-                )
-                .unwrap();
-                let bval = Val {
-                    reg: b,
-                    ty: CgTy::U8,
-                };
+                let bval = self.emit_str_checked_byte_at(&sv.reg, &isz.reg);
                 let pre_locals = fctx.locals.clone();
                 let saved_narrowed = fctx.narrowed_option_origins.clone();
                 let mut saved_binds = Vec::new();
@@ -9518,18 +9508,7 @@ declare void @llvm.assume(i1)"#
                         let sv = self.string_to_str(&bval);
                         let idx = self.emit_expr(index, fctx);
                         let iv = self.coerce_size(idx);
-                        let sz = self.opts.target.size_ty();
-                        let t = self.fresh_tmp();
-                        writeln!(
-                            self.body_ir,
-                            "  {t} = call i8 @dm_rt_str_byte_at(ptr {}, {sz} {})",
-                            sv.reg, iv.reg
-                        )
-                        .unwrap();
-                        Val {
-                            reg: t,
-                            ty: CgTy::U8,
-                        }
+                        self.emit_str_checked_byte_at(&sv.reg, &iv.reg)
                     }
                     (CgTy::Struct(sname), _) => {
                         if let Some(meta) = self
@@ -17948,14 +17927,7 @@ declare void @llvm.assume(i1)"#
                 "byte_at" if !args.is_empty() => {
                     let i = self.emit_expr(&args[0].value, fctx);
                     let is = self.coerce_size(i);
-                    let t = self.fresh_tmp();
-                    writeln!(
-                        self.body_ir,
-                        "  {t} = call i8 @dm_rt_str_byte_at(ptr {}, {sz} {})",
-                        sv.reg, is.reg
-                    )
-                    .unwrap();
-                    return Val { reg: t, ty: CgTy::U8 };
+                    return self.emit_str_checked_byte_at(&sv.reg, &is.reg);
                 }
                 _ => {}
             }
@@ -18199,6 +18171,76 @@ declare void @llvm.assume(i1)"#
                     };
                 }
                 "pop!" => {
+                    if self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let len_range = self.nonneg_size_range_md();
+                        let likely_md = self.likely_branch_md();
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let len_gep = self.fresh_tmp();
+                        let len_val = self.fresh_tmp();
+                        let non_empty = self.fresh_tmp();
+                        let ok_lbl = self.fresh_lbl("pop_ok");
+                        let empty_lbl = self.fresh_lbl("pop_empty");
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  {non_empty} = icmp ne {sz} {len_val}, 0")
+                            .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {non_empty}, label %{ok_lbl}, label %{empty_lbl}, !prof !{likely_md}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "{empty_lbl}:").unwrap();
+                        let (k_sym, _) = self.intern_cstring("bounds");
+                        let (f_sym, _) = self.intern_cstring("Array.pop!");
+                        let (m_sym, _) = self.intern_cstring("pop! called on empty array");
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_contract_fail(ptr {k_sym}, ptr {f_sym}, ptr {m_sym})"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  unreachable").unwrap();
+                        writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                        let new_len = self.fresh_tmp();
+                        let data_ptr = self.fresh_tmp();
+                        let eptr = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {new_len} = sub nuw nsw {sz} {len_val}, 1")
+                            .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {new_len}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {eptr} = getelementptr inbounds {elem_ll}, ptr {data_ptr}, {sz} {new_len}"
+                        )
+                        .unwrap();
+                        if elem_ty.is_aggregate() {
+                            let out = self.alloc_agg(&elem_ty);
+                            self.emit_memcpy(&out.reg, &eptr, &elem_ty);
+                            return out;
+                        }
+                        return self.load_slot(&LocalSlot {
+                            ptr: eptr,
+                            ty: *elem_ty,
+                        });
+                    }
                     let out = self.alloc_agg(&elem_ty);
                     let elem_ll = elem_ty.llvm_name(self.opts.target);
                     writeln!(
@@ -19247,7 +19289,13 @@ declare void @llvm.assume(i1)"#
             || elem_ty.is_float()
             || matches!(
                 elem_ty,
-                CgTy::RawPtr | CgTy::DmString | CgTy::DmStr | CgTy::DmBytes | CgTy::Struct(_)
+                CgTy::RawPtr
+                    | CgTy::DmString
+                    | CgTy::DmStr
+                    | CgTy::DmBytes
+                    | CgTy::Struct(_)
+                    | CgTy::Enum(_)
+                    | CgTy::PayloadEnum(_)
             )
     }
 
@@ -19258,7 +19306,76 @@ declare void @llvm.assume(i1)"#
         if let CgTy::Struct(sname) = elem_ty {
             return self.structs.contains_key(sname);
         }
+        if let CgTy::PayloadEnum(ename) = elem_ty {
+            return self.payload_enums.get(ename).is_some_and(|e| {
+                let llvm_sz = ((4 + e.payload_bytes) + 3) & !3;
+                e.total_size == llvm_sz && e.total_align == 4
+            });
+        }
         true
+    }
+
+    fn emit_str_checked_byte_at(&mut self, sv_ptr: &str, iv_reg: &str) -> Val {
+        let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let len_range = self.nonneg_size_range_md();
+        let scalar_tbaa = self.tbaa_scalar_md();
+        let likely_md = self.likely_branch_md();
+        let len_gep = self.fresh_tmp();
+        let len_val = self.fresh_tmp();
+        let in_bounds = self.fresh_tmp();
+        let ok_lbl = self.fresh_lbl("str_ok");
+        let oob_lbl = self.fresh_lbl("str_oob");
+        writeln!(
+            self.body_ir,
+            "  {len_gep} = getelementptr inbounds %DmStr, ptr {sv_ptr}, i32 0, i32 1"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {in_bounds} = icmp ult {sz} {iv_reg}, {len_val}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {in_bounds}, label %{ok_lbl}, label %{oob_lbl}, !prof !{likely_md}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "{oob_lbl}:").unwrap();
+        writeln!(
+            self.body_ir,
+            "  call void @dm_rt_array_oob_abort({sz} {iv_reg}, {sz} {len_val})"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  unreachable").unwrap();
+        writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+        let data_ptr = self.fresh_tmp();
+        let bptr = self.fresh_tmp();
+        let bval = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {data_ptr} = load ptr, ptr {sv_ptr}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {bptr} = getelementptr inbounds i8, ptr {data_ptr}, {sz} {iv_reg}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {bval} = load i8, ptr {bptr}, !tbaa !{scalar_tbaa}"
+        )
+        .unwrap();
+        Val {
+            reg: bval,
+            ty: CgTy::U8,
+        }
     }
 
     fn emit_array_checked_gep(&mut self, arr_ptr: &str, iv_reg: &str, elem: &CgTy) -> String {
@@ -28259,6 +28376,154 @@ end
         assert!(
             !oob_run.status.success(),
             "Real OOB access (idx=10, len=10, cap=64) MUST abort at -O3!"
+        );
+    }
+
+    #[test]
+    fn perf_wave3_inline_str_index_array_enum_and_pop() {
+        let src = r##"
+module PerfWave3Inline
+
+enum Color = Red | Green | Blue
+
+enum ExprNode = Lit(Int64) | Add(Int32, Int32)
+
+struct Entry
+  dist: Int64
+  node: Int64
+end
+
+def sum_str_bytes(s: StrView) -> Int64
+  mut acc = 0
+  mut i = 0
+  while i < s.bytesize
+    acc += s[i].to_i64
+    i += 1
+  end
+  acc
+end
+
+def eval_node(arena: Array[ExprNode], idx: Int32) -> Int64
+  match arena[idx.to_i64]
+    when ExprNode::Lit(v) then v
+    when ExprNode::Add(l, r) then eval_node(arena, l) + eval_node(arena, r)
+  end
+end
+
+def main -> Int64
+  # 1. Inline StrView[i]
+  sv_sum = sum_str_bytes("ABCD")
+
+  # 2. Inline Array[Enum] + Array[PayloadEnum] checked GEP
+  mut colors = Array[Color].with_capacity(3_u64)
+  colors.push!(Color::Red)
+  colors.push!(Color::Green)
+  colors.push!(Color::Blue)
+  c_val = match colors[2]
+    when Color::Red then 1
+    when Color::Green then 2
+    when Color::Blue then 3
+  end
+
+  mut arena = Array[ExprNode].with_capacity(4_u64)
+  arena.push!(ExprNode::Lit(10))
+  arena.push!(ExprNode::Lit(32))
+  arena.push!(ExprNode::Add(0_i32, 1_i32))
+  e_val = eval_node(arena, 2_i32)
+
+  # 3. Inline Array.pop! on both scalar and aggregate (with immediate push! after pop!)
+  mut nums = Array[Int64].with_capacity(4_u64)
+  nums.push!(7)
+  nums.push!(13)
+  p1 = nums.pop!
+  nums.push!(99)
+  p2 = nums.pop!
+
+  mut heap = Array[Entry].with_capacity(4_u64)
+  heap.push!(Entry.new(dist: 5, node: 1))
+  heap.push!(Entry.new(dist: 20, node: 2))
+  top = heap.pop!
+  heap.push!(Entry.new(dist: 100, node: 9))
+  # `top` must still hold (20, 2) even after `heap.push!` overwrote slot 1!
+  h_sum = top.dist + top.node + heap[1].dist
+
+  puts "#{sv_sum}|#{c_val}|#{e_val}|#{p1}|#{p2}|#{h_sum}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave3 ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir wave3 ok");
+
+        // 1. Inline StrView[i]: no call to @dm_rt_str_byte_at
+        assert!(
+            !ir.contains("call i8 @dm_rt_str_byte_at("),
+            "StrView[i] should be inlined instead of calling @dm_rt_str_byte_at"
+        );
+        assert!(ir.contains("str_ok") && ir.contains("str_oob"));
+
+        // 2. Inline Array[Enum] & Array[PayloadEnum]: no call to @dm_array_get_ptr
+        assert!(
+            !ir.contains("call ptr @dm_array_get_ptr("),
+            "Array[Enum]/Array[PayloadEnum] should use inline checked GEP"
+        );
+        assert!(ir.contains("getelementptr inbounds %enum.ExprNode, ptr "));
+
+        // 3. Inline Array.pop!: no call to @dm_array_pop
+        assert!(
+            !ir.contains("call i1 @dm_array_pop("),
+            "Array.pop! should be inlined for direct-GEP element types"
+        );
+        assert!(ir.contains("pop_ok") && ir.contains("pop_empty"));
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        // "ABCD" = 65+66+67+68 = 266; c_val=3; e_val=42; p1=13; p2=99; h_sum=20+2+100=122
+        assert_eq!(out_o0, "266|3|42|13|99|122");
+        assert_eq!(out_o3, "266|3|42|13|99|122");
+
+        // 4. Empty Array.pop! MUST still trap at -O3!
+        let empty_pop_src = r##"
+module PerfWave3EmptyPop
+def main -> Int64
+  mut a = Array[Int64].with_capacity(4_u64)
+  v = a.pop!
+  puts "#{v}"
+  0
+end
+"##;
+        let checked_ep = check_str(empty_pop_src).expect("typecheck empty pop ok");
+        let pid = std::process::id();
+        let ep_bin = std::env::temp_dir().join(format!("dm_wave3_empty_pop_{pid}"));
+        let rt_path = resolve_rust_runtime_lib(Some(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        ))
+        .expect("rt lib");
+        compile_to_native(
+            &checked_ep,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+            &rt_path,
+            &ep_bin,
+            None,
+            None,
+        )
+        .expect("compile empty pop ok");
+        let ep_run = std::process::Command::new(&ep_bin)
+            .output()
+            .expect("run empty pop bin");
+        let _ = std::fs::remove_file(&ep_bin);
+        assert!(
+            !ep_run.status.success(),
+            "pop! on empty array MUST trap at -O3!"
         );
     }
 }
