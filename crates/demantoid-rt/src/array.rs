@@ -4,8 +4,8 @@ use core::ffi::c_void;
 use core::ptr;
 
 use crate::mem::{
-    dm_array_oob_abort, dm_checked_add_size, dm_checked_mul_size, dm_grow_cap, dm_oom_abort, free,
-    malloc, realloc,
+    calloc, dm_array_oob_abort, dm_checked_add_size, dm_checked_mul_size, dm_grow_cap,
+    dm_oom_abort, free, malloc, realloc,
 };
 use crate::string::DmStr;
 
@@ -243,4 +243,89 @@ pub unsafe extern "C" fn dm_rt_bytes_to_array(out: *mut DmArray, b: *const DmStr
         ptr::copy_nonoverlapping((*b).ptr, (*out).data, len);
         (*out).len = len;
     }
+}
+
+/// Allocate a zero-initialized `DmArray` of `len` elements of size `elem_size` using `calloc`
+/// (OS zero-pages for large buffers). Aborts on size overflow or OOM.
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_array_filled_zero(
+    out: *mut DmArray,
+    elem_size: usize,
+    len: usize,
+) {
+    if out.is_null() {
+        return;
+    }
+    let es = if elem_size != 0 { elem_size } else { 1 };
+    let _bytes = dm_checked_mul_size(len, es, "dm_rt_array_filled_zero");
+    if len == 0 {
+        *out = DmArray {
+            data: ptr::null_mut(),
+            len: 0,
+            cap: 0,
+            elem_size: es,
+        };
+        return;
+    }
+    let p = calloc(len, es) as *mut u8;
+    if p.is_null() {
+        dm_oom_abort("dm_rt_array_filled_zero");
+    }
+    *out = DmArray {
+        data: p,
+        len,
+        cap: len,
+        elem_size: es,
+    };
+}
+
+/// Append `src_len` bytes from `src_ptr` onto an `Array[UInt8]` using a single capacity growth
+/// and bulk `memcpy`, safely handling self-aliasing (e.g. `arr.extend_bytes!(arr.as_bytes)`).
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_array_extend_bytes(
+    arr: *mut DmArray,
+    src_ptr: *const u8,
+    src_len: usize,
+) {
+    if arr.is_null() || src_len == 0 || src_ptr.is_null() {
+        return;
+    }
+    let a = &mut *arr;
+    if a.elem_size == 0 {
+        a.elem_size = 1;
+    }
+    let old_len = a.len;
+    let new_len = dm_checked_add_size(old_len, src_len, "dm_rt_array_extend_bytes");
+    let mut src = src_ptr;
+    let self_offset = if !a.data.is_null() && a.cap > 0 {
+        let start = a.data as usize;
+        let end = start.saturating_add(a.cap);
+        let s = src as usize;
+        if s >= start && s < end {
+            Some(s - start)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if new_len > a.cap {
+        let new_cap = dm_grow_cap(a.cap, new_len, 16, "dm_rt_array_extend_bytes");
+        let nd = realloc(a.data as *mut c_void, new_cap) as *mut u8;
+        if nd.is_null() {
+            dm_oom_abort("dm_rt_array_extend_bytes");
+        }
+        a.data = nd;
+        a.cap = new_cap;
+        if let Some(off) = self_offset {
+            src = a.data.add(off);
+        }
+    }
+    let dst = a.data.add(old_len);
+    if self_offset.is_some() {
+        ptr::copy(src, dst, src_len);
+    } else {
+        ptr::copy_nonoverlapping(src, dst, src_len);
+    }
+    a.len = new_len;
 }

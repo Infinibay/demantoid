@@ -1288,6 +1288,29 @@ impl LlvmCodegen {
         id
     }
 
+    /// Allocate a fresh pair of disjoint LLVM alias-scope list metadata IDs
+    /// `(list_a, list_b)` backed by a unique `distinct` domain, for runtime-verified
+    /// non-overlapping array buffers in versioned fast loops.
+    fn alloc_noalias_pair_mds(&mut self) -> (usize, usize) {
+        let dom = self.next_md_id;
+        let scope_a = dom + 1;
+        let scope_b = dom + 2;
+        let list_a = dom + 3;
+        let list_b = dom + 4;
+        self.next_md_id += 5;
+        self.loop_md_nodes
+            .push(format!("!{dom} = distinct !{{!{dom}}}"));
+        self.loop_md_nodes
+            .push(format!("!{scope_a} = distinct !{{!{scope_a}, !{dom}}}"));
+        self.loop_md_nodes
+            .push(format!("!{scope_b} = distinct !{{!{scope_b}, !{dom}}}"));
+        self.loop_md_nodes
+            .push(format!("!{list_a} = !{{!{scope_a}}}"));
+        self.loop_md_nodes
+            .push(format!("!{list_b} = !{{!{scope_b}}}"));
+        (list_a, list_b)
+    }
+
     /// Emit `@llvm.assume` postconditions immediately after `dm_rt_array_with_capacity`
     /// or `dm_rt_array_new` so LLVM knows `arr.len == 0` and (for `with_capacity`)
     /// `arr.cap >= req_cap` at `opt_level >= O2`.
@@ -1334,6 +1357,55 @@ impl LlvmCodegen {
             .unwrap();
             writeln!(self.body_ir, "  call void @llvm.assume(i1 {cap_ok})").unwrap();
         }
+    }
+
+    /// Emit `@llvm.assume` postconditions immediately after `Array[T].filled(n, val)`
+    /// so LLVM knows `arr.len == n` and `arr.cap >= n` at `opt_level >= O2`.
+    fn emit_array_filled_assumes(&mut self, arr_ptr: &str, expected_len: &str) {
+        if self.opts.opt_level.llvm_numeric() < 2 {
+            return;
+        }
+        let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let len_gep = self.fresh_tmp();
+        let len_val = self.fresh_tmp();
+        let len_ok = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 1"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {len_ok} = icmp eq {sz} {len_val}, {expected_len}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  call void @llvm.assume(i1 {len_ok})").unwrap();
+
+        let cap_gep = self.fresh_tmp();
+        let cap_val = self.fresh_tmp();
+        let cap_ok = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {cap_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 2"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {cap_val} = load {sz}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {cap_ok} = icmp uge {sz} {cap_val}, {expected_len}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  call void @llvm.assume(i1 {cap_ok})").unwrap();
     }
 
     fn intern_target_feature_attr(&mut self, llvm_features: &str) -> String {
@@ -1436,6 +1508,8 @@ declare i64 @dm_rt_str_parse_i64(ptr) #5
 declare void @dm_rt_str_concat(ptr, ptr, ptr) #10
 declare void @dm_rt_array_new(ptr captures(none), {sz}) #3
 declare void @dm_rt_array_with_capacity(ptr captures(none), {sz}, {sz}) #10
+declare void @dm_rt_array_filled_zero(ptr captures(none), {sz}, {sz}) #12
+declare void @dm_rt_array_extend_bytes(ptr captures(none), ptr readonly captures(none), {sz}) #12
 declare void @dm_array_push(ptr captures(none), ptr readonly captures(none)) #12
 declare i1 @dm_array_pop(ptr captures(none), ptr captures(none)) #7
 declare ptr @dm_array_get_ptr(ptr captures(none), {sz}) #10
@@ -3533,6 +3607,8 @@ declare void @llvm.assume(i1)"#
             expected_ty: None,
             mock_builders: HashMap::new(),
             coalesced_array_bounds: HashMap::new(),
+            unchecked_arrays: HashMap::new(),
+            in_versioned_loop: false,
         };
 
         if !matches!(ret_val.ty, CgTy::Void) {
@@ -4112,6 +4188,8 @@ declare void @llvm.assume(i1)"#
             expected_ty: None,
             mock_builders: HashMap::new(),
             coalesced_array_bounds: HashMap::new(),
+            unchecked_arrays: HashMap::new(),
+            in_versioned_loop: false,
         };
 
         // Bind `self` inside impl methods (works for both structs AND primitive/builtin trait impls!)
@@ -6092,6 +6170,14 @@ declare void @llvm.assume(i1)"#
     }
 
     fn load_slot(&mut self, slot: &LocalSlot) -> Val {
+        self.load_slot_with_alias(slot, None)
+    }
+
+    fn load_slot_with_alias(
+        &mut self,
+        slot: &LocalSlot,
+        alias_mds: Option<(usize, usize)>,
+    ) -> Val {
         if slot.ty.is_aggregate() {
             Val {
                 reg: slot.ptr.clone(),
@@ -6100,16 +6186,25 @@ declare void @llvm.assume(i1)"#
         } else {
             let t = self.fresh_tmp();
             let lt = slot.ty.llvm_name(self.opts.target);
+            let alias_suffix = match alias_mds {
+                Some((scope, noalias)) => format!(", !alias.scope !{scope}, !noalias !{noalias}"),
+                None => String::new(),
+            };
             if slot.ty.is_int() || slot.ty.is_float() {
                 let tbaa = self.tbaa_scalar_md();
                 writeln!(
                     self.body_ir,
-                    "  {t} = load {lt}, ptr {}, !tbaa !{tbaa}",
+                    "  {t} = load {lt}, ptr {}, !tbaa !{tbaa}{alias_suffix}",
                     slot.ptr
                 )
                 .unwrap();
             } else {
-                writeln!(self.body_ir, "  {t} = load {lt}, ptr {}", slot.ptr).unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {t} = load {lt}, ptr {}{alias_suffix}",
+                    slot.ptr
+                )
+                .unwrap();
             }
             Val {
                 reg: t,
@@ -6646,7 +6741,18 @@ declare void @llvm.assume(i1)"#
                                     {
                                         self.emit_drop_call(&lptr, &lty);
                                     }
-                                    self.store_into_ptr(&lptr, &owned_c);
+                                    let alias_mds = if let ExprKind::Index { base, .. } = &lhs.kind {
+                                        if let ExprKind::Ident(arr_name) = &base.kind {
+                                            fctx.unchecked_arrays
+                                                .get(arr_name)
+                                                .and_then(|u| u.alias_mds)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    self.store_into_ptr_with_alias(&lptr, &owned_c, alias_mds);
                                 } else if *op == AssignOp::Assign {
                                     // Map index assignment `m[k] = v` -> `m.set!(k, v)`
                                     if let ExprKind::Index { base, index } = &lhs.kind {
@@ -7677,6 +7783,25 @@ declare void @llvm.assume(i1)"#
         vectorize: bool,
         fctx: &mut FnEmitCtx,
     ) {
+        if self.opts.opt_level.llvm_numeric() >= 2
+            && !fctx.in_trusted_block
+            && !fctx.in_versioned_loop
+            && !(self.opts.runtime_contracts && !contracts.is_empty())
+            && self.try_emit_versioned_while(cond, contracts, body, vectorize, fctx)
+        {
+            return;
+        }
+        self.emit_sequential_while_raw(cond, contracts, body, vectorize, fctx);
+    }
+
+    fn emit_sequential_while_raw(
+        &mut self,
+        cond: &Expr,
+        contracts: &[ContractClause],
+        body: &[Stmt],
+        vectorize: bool,
+        fctx: &mut FnEmitCtx,
+    ) {
         let cond_lbl = self.fresh_lbl("while_cond");
         let body_lbl = self.fresh_lbl("while_body");
         let end_lbl = self.fresh_lbl("while_end");
@@ -7747,6 +7872,1396 @@ declare void @llvm.assume(i1)"#
         }
         fctx.terminated = false;
         writeln!(self.body_ir, "{end_lbl}:").unwrap();
+    }
+
+    // ==================== Pre-Loop Bounds-Check Versioning (AOT BCE) ====================
+
+    fn count_stmts_and_check_versionable(stmts: &[Stmt]) -> Option<usize> {
+        let mut count = 0usize;
+        for s in stmts {
+            count += 1;
+            if count > 40 {
+                return None;
+            }
+            match &s.kind {
+                StmtKind::While { .. }
+                | StmtKind::For { .. }
+                | StmtKind::Next { .. }
+                | StmtKind::Defer(_) => return None,
+                StmtKind::Assign { value, .. } | StmtKind::TypedLet { value, .. } => {
+                    count += Self::count_expr_nested_stmts_and_check(value)?;
+                }
+                StmtKind::Expr(e) => {
+                    count += Self::count_expr_nested_stmts_and_check(e)?;
+                }
+                StmtKind::Return { value, guard } => {
+                    if let Some(e) = value {
+                        count += Self::count_expr_nested_stmts_and_check(e)?;
+                    }
+                    if let Some(PostfixGuard::If(g) | PostfixGuard::Unless(g)) = guard {
+                        count += Self::count_expr_nested_stmts_and_check(g)?;
+                    }
+                }
+                StmtKind::Break { guard } => {
+                    if let Some(PostfixGuard::If(g) | PostfixGuard::Unless(g)) = guard {
+                        count += Self::count_expr_nested_stmts_and_check(g)?;
+                    }
+                }
+                StmtKind::Proof(_) => {}
+            }
+            if count > 40 {
+                return None;
+            }
+        }
+        Some(count)
+    }
+
+    fn count_expr_nested_stmts_and_check(expr: &Expr) -> Option<usize> {
+        match &expr.kind {
+            ExprKind::TrustedBlock { .. }
+            | ExprKind::Lambda { .. }
+            | ExprKind::DispatchCpu { .. }
+            | ExprKind::DispatchGpu { .. }
+            | ExprKind::SaturatingBlock { .. }
+            | ExprKind::FastMathBlock { .. } => None,
+            ExprKind::If {
+                cond,
+                then_branch,
+                elsifs,
+                else_branch,
+            } => {
+                let mut n = match cond.as_ref() {
+                    IfCond::Expr(e) => Self::count_expr_nested_stmts_and_check(e)?,
+                    IfCond::Binding { value, .. } => {
+                        Self::count_expr_nested_stmts_and_check(value)?
+                    }
+                };
+                n += Self::count_stmts_and_check_versionable(then_branch)?;
+                for (ec, eb) in elsifs {
+                    n += match ec {
+                        IfCond::Expr(e) => Self::count_expr_nested_stmts_and_check(e)?,
+                        IfCond::Binding { value, .. } => {
+                            Self::count_expr_nested_stmts_and_check(value)?
+                        }
+                    };
+                    n += Self::count_stmts_and_check_versionable(eb)?;
+                }
+                if let Some(eb) = else_branch {
+                    n += Self::count_stmts_and_check_versionable(eb)?;
+                }
+                Some(n)
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let mut n = Self::count_expr_nested_stmts_and_check(scrutinee)?;
+                for arm in arms {
+                    n += Self::count_stmts_and_check_versionable(&arm.body)?;
+                }
+                Some(n)
+            }
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Index {
+                base: left,
+                index: right,
+            } => Some(
+                Self::count_expr_nested_stmts_and_check(left)?
+                    + Self::count_expr_nested_stmts_and_check(right)?,
+            ),
+            ExprKind::Unary { expr, .. }
+            | ExprKind::Spread(expr)
+            | ExprKind::FieldAccess { base: expr, .. } => {
+                Self::count_expr_nested_stmts_and_check(expr)
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                block,
+                ..
+            } => {
+                if block.is_some() {
+                    return None;
+                }
+                let mut n = Self::count_expr_nested_stmts_and_check(callee)?;
+                for a in args {
+                    n += Self::count_expr_nested_stmts_and_check(&a.value)?;
+                }
+                Some(n)
+            }
+            ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
+                let mut n = 0usize;
+                for e in es {
+                    n += Self::count_expr_nested_stmts_and_check(e)?;
+                }
+                Some(n)
+            }
+            _ => Some(0),
+        }
+    }
+
+    fn collect_loop_array_uses<'a>(
+        stmts: &'a [Stmt],
+        reads: &mut Vec<(String, &'a Expr)>,
+        writes: &mut Vec<(String, &'a Expr)>,
+        disqualified: &mut HashSet<String>,
+        assign_counts: &mut HashMap<String, usize>,
+    ) {
+        fn visit_expr<'a>(
+            expr: &'a Expr,
+            reads: &mut Vec<(String, &'a Expr)>,
+            writes: &mut Vec<(String, &'a Expr)>,
+            disqualified: &mut HashSet<String>,
+            assign_counts: &mut HashMap<String, usize>,
+        ) {
+            match &expr.kind {
+                ExprKind::Index { base, index } => {
+                    if let ExprKind::Ident(arr) = &base.kind {
+                        reads.push((arr.clone(), index));
+                    } else {
+                        visit_expr(base, reads, writes, disqualified, assign_counts);
+                    }
+                    visit_expr(index, reads, writes, disqualified, assign_counts);
+                }
+                ExprKind::Call { callee, args, .. } => {
+                    if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                        if let ExprKind::Ident(arr) = &base.kind {
+                            if !matches!(field.as_str(), "len" | "size" | "empty?") {
+                                disqualified.insert(arr.clone());
+                            }
+                        } else {
+                            visit_expr(base, reads, writes, disqualified, assign_counts);
+                        }
+                    } else {
+                        visit_expr(callee, reads, writes, disqualified, assign_counts);
+                    }
+                    for a in args {
+                        match &a.value.kind {
+                            ExprKind::Ident(n) => {
+                                disqualified.insert(n.clone());
+                            }
+                            ExprKind::Unary { expr: inner, .. } => {
+                                if let ExprKind::Ident(n) = &inner.kind {
+                                    disqualified.insert(n.clone());
+                                }
+                                visit_expr(inner, reads, writes, disqualified, assign_counts);
+                            }
+                            _ => visit_expr(&a.value, reads, writes, disqualified, assign_counts),
+                        }
+                    }
+                }
+                ExprKind::If {
+                    cond,
+                    then_branch,
+                    elsifs,
+                    else_branch,
+                } => {
+                    match cond.as_ref() {
+                        IfCond::Expr(e) => visit_expr(e, reads, writes, disqualified, assign_counts),
+                        IfCond::Binding { value, .. } => {
+                            visit_expr(value, reads, writes, disqualified, assign_counts)
+                        }
+                    }
+                    LlvmCodegen::collect_loop_array_uses(
+                        then_branch,
+                        reads,
+                        writes,
+                        disqualified,
+                        assign_counts,
+                    );
+                    for (ec, eb) in elsifs {
+                        match ec {
+                            IfCond::Expr(e) => {
+                                visit_expr(e, reads, writes, disqualified, assign_counts)
+                            }
+                            IfCond::Binding { value, .. } => {
+                                visit_expr(value, reads, writes, disqualified, assign_counts)
+                            }
+                        }
+                        LlvmCodegen::collect_loop_array_uses(
+                            eb,
+                            reads,
+                            writes,
+                            disqualified,
+                            assign_counts,
+                        );
+                    }
+                    if let Some(eb) = else_branch {
+                        LlvmCodegen::collect_loop_array_uses(
+                            eb,
+                            reads,
+                            writes,
+                            disqualified,
+                            assign_counts,
+                        );
+                    }
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    visit_expr(scrutinee, reads, writes, disqualified, assign_counts);
+                    for arm in arms {
+                        LlvmCodegen::collect_loop_array_uses(
+                            &arm.body,
+                            reads,
+                            writes,
+                            disqualified,
+                            assign_counts,
+                        );
+                    }
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    visit_expr(left, reads, writes, disqualified, assign_counts);
+                    visit_expr(right, reads, writes, disqualified, assign_counts);
+                }
+                ExprKind::Unary { expr, .. }
+                | ExprKind::Spread(expr)
+                | ExprKind::FieldAccess { base: expr, .. } => {
+                    visit_expr(expr, reads, writes, disqualified, assign_counts);
+                }
+                ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
+                    for e in es {
+                        visit_expr(e, reads, writes, disqualified, assign_counts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for s in stmts {
+            match &s.kind {
+                StmtKind::TypedLet { name, value, .. } => {
+                    *assign_counts.entry(name.clone()).or_insert(0) += 1;
+                    disqualified.insert(name.clone());
+                    visit_expr(value, reads, writes, disqualified, assign_counts);
+                }
+                StmtKind::Assign { target, op, value } => {
+                    visit_expr(value, reads, writes, disqualified, assign_counts);
+                    match target {
+                        AssignTarget::Expr(lhs) => match &lhs.kind {
+                            ExprKind::Ident(n) => {
+                                *assign_counts.entry(n.clone()).or_insert(0) += 1;
+                                disqualified.insert(n.clone());
+                            }
+                            ExprKind::Index { base, index } => {
+                                if let ExprKind::Ident(arr) = &base.kind {
+                                    writes.push((arr.clone(), index));
+                                    if *op != AssignOp::Assign {
+                                        reads.push((arr.clone(), index));
+                                    }
+                                } else {
+                                    visit_expr(base, reads, writes, disqualified, assign_counts);
+                                }
+                                visit_expr(index, reads, writes, disqualified, assign_counts);
+                            }
+                            _ => visit_expr(lhs, reads, writes, disqualified, assign_counts),
+                        },
+                        AssignTarget::Tuple(names) => {
+                            for n in names {
+                                *assign_counts.entry(n.clone()).or_insert(0) += 1;
+                                disqualified.insert(n.clone());
+                            }
+                        }
+                        AssignTarget::Multi(targets) => {
+                            for t in targets {
+                                if let ExprKind::Ident(n) = &t.kind {
+                                    *assign_counts.entry(n.clone()).or_insert(0) += 1;
+                                    disqualified.insert(n.clone());
+                                } else {
+                                    visit_expr(t, reads, writes, disqualified, assign_counts);
+                                }
+                            }
+                        }
+                        AssignTarget::StructFields(fields) => {
+                            for (_, n) in fields {
+                                *assign_counts.entry(n.clone()).or_insert(0) += 1;
+                                disqualified.insert(n.clone());
+                            }
+                        }
+                    }
+                }
+                StmtKind::Expr(e) => {
+                    visit_expr(e, reads, writes, disqualified, assign_counts);
+                }
+                StmtKind::Return { value, guard } => {
+                    if let Some(e) = value {
+                        visit_expr(e, reads, writes, disqualified, assign_counts);
+                    }
+                    if let Some(PostfixGuard::If(g) | PostfixGuard::Unless(g)) = guard {
+                        visit_expr(g, reads, writes, disqualified, assign_counts);
+                    }
+                }
+                StmtKind::Break { guard } | StmtKind::Next { guard } => {
+                    if let Some(PostfixGuard::If(g) | PostfixGuard::Unless(g)) = guard {
+                        visit_expr(g, reads, writes, disqualified, assign_counts);
+                    }
+                }
+                StmtKind::While { .. }
+                | StmtKind::For { .. }
+                | StmtKind::Defer(_)
+                | StmtKind::Proof(_) => {}
+            }
+        }
+    }
+
+    fn is_pos_unit_inc_stmt(stmt: &Stmt, var: &str) -> bool {
+        match &stmt.kind {
+            StmtKind::Assign {
+                target:
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::Ident(lhs),
+                        ..
+                    }),
+                op: AssignOp::AddAssign,
+                value,
+            } if lhs == var => {
+                matches!(&value.kind, ExprKind::IntLit(s) if parse_int_literal(s) == Some(1))
+            }
+            StmtKind::Assign {
+                target:
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::Ident(lhs),
+                        ..
+                    }),
+                op: AssignOp::Assign,
+                value:
+                    Expr {
+                        kind:
+                            ExprKind::Binary {
+                                op: BinOp::Add,
+                                left,
+                                right,
+                            },
+                        ..
+                    },
+            } if lhs == var => {
+                (matches!(&left.kind, ExprKind::Ident(l) if l == var)
+                    && matches!(&right.kind, ExprKind::IntLit(s) if parse_int_literal(s) == Some(1)))
+                    || (matches!(&right.kind, ExprKind::Ident(r) if r == var)
+                        && matches!(&left.kind, ExprKind::IntLit(s) if parse_int_literal(s) == Some(1)))
+            }
+            _ => false,
+        }
+    }
+
+    fn extract_iv_step_stmt<'a>(stmt: &'a Stmt, var: &str) -> Option<&'a Expr> {
+        match &stmt.kind {
+            StmtKind::Assign {
+                target:
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::Ident(lhs),
+                        ..
+                    }),
+                op: AssignOp::AddAssign,
+                value,
+            } if lhs == var => Some(value),
+            StmtKind::Assign {
+                target:
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::Ident(lhs),
+                        ..
+                    }),
+                op: AssignOp::Assign,
+                value:
+                    Expr {
+                        kind:
+                            ExprKind::Binary {
+                                op: BinOp::Add,
+                                left,
+                                right,
+                            },
+                        ..
+                    },
+            } if lhs == var => {
+                if matches!(&left.kind, ExprKind::Ident(l) if l == var) {
+                    Some(right)
+                } else if matches!(&right.kind, ExprKind::Ident(r) if r == var) {
+                    Some(left)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn is_loop_invariant_int_expr(
+        expr: &Expr,
+        assigned_vars: &HashSet<String>,
+        fctx: &FnEmitCtx,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::IntLit(_) => true,
+            ExprKind::Ident(v) => {
+                !assigned_vars.contains(v)
+                    && fctx
+                        .locals
+                        .get(v)
+                        .is_some_and(|s| matches!(s.ty, CgTy::I64 | CgTy::U64))
+            }
+            ExprKind::Binary {
+                op: BinOp::Add | BinOp::Sub,
+                left,
+                right,
+            } => {
+                Self::is_loop_invariant_int_expr(left, assigned_vars, fctx)
+                    && Self::is_loop_invariant_int_expr(right, assigned_vars, fctx)
+            }
+            _ => false,
+        }
+    }
+
+    fn try_emit_versioned_while(
+        &mut self,
+        cond: &Expr,
+        contracts: &[ContractClause],
+        body: &[Stmt],
+        vectorize: bool,
+        fctx: &mut FnEmitCtx,
+    ) -> bool {
+        if Self::count_stmts_and_check_versionable(body).is_none() {
+            return false;
+        }
+        let mut reads: Vec<(String, &Expr)> = Vec::new();
+        let mut writes: Vec<(String, &Expr)> = Vec::new();
+        let mut disqualified: HashSet<String> = HashSet::new();
+        let mut assign_counts: HashMap<String, usize> = HashMap::new();
+        Self::collect_loop_array_uses(
+            body,
+            &mut reads,
+            &mut writes,
+            &mut disqualified,
+            &mut assign_counts,
+        );
+        if reads.is_empty() && writes.is_empty() {
+            return false;
+        }
+        let assigned_vars: HashSet<String> = assign_counts.keys().cloned().collect();
+
+        // Collect single-assignment top-level local aliases (e.g. `tw_idx = j * step`).
+        let mut local_aliases: HashMap<String, &Expr> = HashMap::new();
+        for s in body {
+            if let StmtKind::Assign {
+                target:
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::Ident(lhs),
+                        ..
+                    }),
+                op: AssignOp::Assign,
+                value,
+            } = &s.kind
+            {
+                if assign_counts.get(lhs).copied() == Some(1) {
+                    local_aliases.insert(lhs.clone(), value);
+                }
+            }
+        }
+
+        // Candidate arrays: DmArray locals with direct checked GEP support, not disqualified.
+        let mut read_set: HashSet<String> = HashSet::new();
+        let mut write_set: HashSet<String> = HashSet::new();
+        let mut all_arr_uses: HashMap<String, Vec<&Expr>> = HashMap::new();
+        for (a, idx) in &reads {
+            read_set.insert(a.clone());
+            all_arr_uses.entry(a.clone()).or_default().push(*idx);
+        }
+        for (a, idx) in &writes {
+            write_set.insert(a.clone());
+            all_arr_uses.entry(a.clone()).or_default().push(*idx);
+        }
+
+        // Try Pattern B (2-way merge: `while i < mid && j < right`) first, then Pattern A.
+        if self.try_emit_versioned_merge_while(
+            cond,
+            contracts,
+            body,
+            vectorize,
+            &all_arr_uses,
+            &read_set,
+            &write_set,
+            &disqualified,
+            &assign_counts,
+            &assigned_vars,
+            fctx,
+        ) {
+            return true;
+        }
+
+        self.try_emit_versioned_counted_while(
+            cond,
+            contracts,
+            body,
+            vectorize,
+            &all_arr_uses,
+            &read_set,
+            &write_set,
+            &disqualified,
+            &assign_counts,
+            &assigned_vars,
+            &local_aliases,
+            fctx,
+        )
+    }
+
+    /// Emit non-overlap check for `(r_arr, w_arr)` data buffers and return `i1` reg.
+    fn emit_non_overlap_check(
+        &mut self,
+        r_data: &str,
+        r_len: &str,
+        r_esz: usize,
+        w_data: &str,
+        w_len: &str,
+        w_esz: usize,
+    ) -> String {
+        let sz = self.opts.target.size_ty();
+        let r_start = self.fresh_tmp();
+        let w_start = self.fresh_tmp();
+        let r_bytes = self.fresh_tmp();
+        let w_bytes = self.fresh_tmp();
+        let r_end = self.fresh_tmp();
+        let w_end = self.fresh_tmp();
+        let r_no_wrap = self.fresh_tmp();
+        let w_no_wrap = self.fresh_tmp();
+        let r_before_w = self.fresh_tmp();
+        let w_before_r = self.fresh_tmp();
+        let disj = self.fresh_tmp();
+        let no_wrap = self.fresh_tmp();
+        let ok = self.fresh_tmp();
+        writeln!(self.body_ir, "  {r_start} = ptrtoint ptr {r_data} to {sz}").unwrap();
+        writeln!(self.body_ir, "  {w_start} = ptrtoint ptr {w_data} to {sz}").unwrap();
+        writeln!(self.body_ir, "  {r_bytes} = mul {sz} {r_len}, {r_esz}").unwrap();
+        writeln!(self.body_ir, "  {w_bytes} = mul {sz} {w_len}, {w_esz}").unwrap();
+        writeln!(self.body_ir, "  {r_end} = add {sz} {r_start}, {r_bytes}").unwrap();
+        writeln!(self.body_ir, "  {w_end} = add {sz} {w_start}, {w_bytes}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {r_no_wrap} = icmp uge {sz} {r_end}, {r_start}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {w_no_wrap} = icmp uge {sz} {w_end}, {w_start}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {r_before_w} = icmp ule {sz} {r_end}, {w_start}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {w_before_r} = icmp ule {sz} {w_end}, {r_start}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  {disj} = or i1 {r_before_w}, {w_before_r}").unwrap();
+        writeln!(self.body_ir, "  {no_wrap} = and i1 {r_no_wrap}, {w_no_wrap}").unwrap();
+        writeln!(self.body_ir, "  {ok} = and i1 {no_wrap}, {disj}").unwrap();
+        ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_versioned_fast_slow(
+        &mut self,
+        guard_reg: &str,
+        unchecked_map: HashMap<String, UncheckedArrayInfo>,
+        cond: &Expr,
+        contracts: &[ContractClause],
+        body: &[Stmt],
+        vectorize: bool,
+        fctx: &mut FnEmitCtx,
+    ) {
+        let likely_md = self.likely_branch_md();
+        let fast_lbl = self.fresh_lbl("while_fast");
+        let slow_lbl = self.fresh_lbl("while_slow");
+        let done_lbl = self.fresh_lbl("while_ver_done");
+        writeln!(
+            self.body_ir,
+            "  br i1 {guard_reg}, label %{fast_lbl}, label %{slow_lbl}, !prof !{likely_md}"
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{fast_lbl}:").unwrap();
+        let prev_in_ver = fctx.in_versioned_loop;
+        let prev_unchecked = std::mem::replace(&mut fctx.unchecked_arrays, unchecked_map);
+        fctx.in_versioned_loop = true;
+        self.emit_sequential_while_raw(cond, contracts, body, vectorize, fctx);
+        fctx.unchecked_arrays = prev_unchecked;
+        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+
+        writeln!(self.body_ir, "{slow_lbl}:").unwrap();
+        self.emit_sequential_while_raw(cond, contracts, body, vectorize, fctx);
+        fctx.in_versioned_loop = prev_in_ver;
+        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+
+        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_versioned_merge_while(
+        &mut self,
+        cond: &Expr,
+        contracts: &[ContractClause],
+        body: &[Stmt],
+        vectorize: bool,
+        all_arr_uses: &HashMap<String, Vec<&Expr>>,
+        read_set: &HashSet<String>,
+        write_set: &HashSet<String>,
+        disqualified: &HashSet<String>,
+        assign_counts: &HashMap<String, usize>,
+        assigned_vars: &HashSet<String>,
+        fctx: &mut FnEmitCtx,
+    ) -> bool {
+        // Match `while i < mid && j < right`
+        let ExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } = &cond.kind
+        else {
+            return false;
+        };
+        let (
+            ExprKind::Binary {
+                op: BinOp::Lt,
+                left: l1,
+                right: mid_expr,
+            },
+            ExprKind::Binary {
+                op: BinOp::Lt,
+                left: l2,
+                right: right_expr,
+            },
+        ) = (&left.kind, &right.kind)
+        else {
+            return false;
+        };
+        let (ExprKind::Ident(iv_i), ExprKind::Ident(iv_j)) = (&l1.kind, &l2.kind) else {
+            return false;
+        };
+        if iv_i == iv_j {
+            return false;
+        }
+        let (Some(slot_i), Some(slot_j)) = (
+            fctx.locals.get(iv_i).cloned(),
+            fctx.locals.get(iv_j).cloned(),
+        ) else {
+            return false;
+        };
+        if !matches!(slot_i.ty, CgTy::I64) || !matches!(slot_j.ty, CgTy::I64) {
+            return false;
+        }
+        if !Self::is_loop_invariant_int_expr(mid_expr, assigned_vars, fctx)
+            || !Self::is_loop_invariant_int_expr(right_expr, assigned_vars, fctx)
+        {
+            return false;
+        }
+        // Verify `iv_i` and `iv_j` are each assigned exactly once (inside the if/else branches)
+        // as `+= 1`, and check optional `k += 1` top-level counter.
+        if assign_counts.get(iv_i).copied() != Some(1)
+            || assign_counts.get(iv_j).copied() != Some(1)
+        {
+            return false;
+        }
+        let mut found_if_inc = false;
+        let mut k_var: Option<String> = None;
+        for s in body {
+            if let StmtKind::Expr(Expr {
+                kind:
+                    ExprKind::If {
+                        then_branch,
+                        elsifs,
+                        else_branch: Some(else_body),
+                        ..
+                    },
+                ..
+            }) = &s.kind
+            {
+                if elsifs.is_empty() {
+                    let then_i = then_branch
+                        .iter()
+                        .any(|st| Self::is_pos_unit_inc_stmt(st, iv_i));
+                    let else_j = else_body
+                        .iter()
+                        .any(|st| Self::is_pos_unit_inc_stmt(st, iv_j));
+                    let then_j = then_branch
+                        .iter()
+                        .any(|st| Self::is_pos_unit_inc_stmt(st, iv_j));
+                    let else_i = else_body
+                        .iter()
+                        .any(|st| Self::is_pos_unit_inc_stmt(st, iv_i));
+                    if (then_i && else_j && !then_j && !else_i)
+                        || (then_j && else_i && !then_i && !else_j)
+                    {
+                        found_if_inc = true;
+                    }
+                }
+            } else if let StmtKind::Assign {
+                target:
+                    AssignTarget::Expr(Expr {
+                        kind: ExprKind::Ident(lhs),
+                        ..
+                    }),
+                ..
+            } = &s.kind
+            {
+                if lhs != iv_i
+                    && lhs != iv_j
+                    && assign_counts.get(lhs).copied() == Some(1)
+                    && Self::is_pos_unit_inc_stmt(s, lhs)
+                    && fctx
+                        .locals
+                        .get(lhs)
+                        .is_some_and(|sl| matches!(sl.ty, CgTy::I64))
+                {
+                    k_var = Some(lhs.clone());
+                }
+            }
+        }
+        if !found_if_inc {
+            return false;
+        }
+
+        // Classify each candidate array's index uses (`i`, `j`, or `k`).
+        #[derive(Clone, Copy)]
+        enum MergeIdxKind {
+            I,
+            J,
+            K,
+        }
+        let mut guarded_arrs: Vec<(String, LocalSlot, CgTy, Vec<MergeIdxKind>)> = Vec::new();
+        let mut arr_names: Vec<&String> = all_arr_uses.keys().collect();
+        arr_names.sort();
+        for arr_name in arr_names {
+            if disqualified.contains(arr_name) {
+                continue;
+            }
+            let Some(slot) = fctx.locals.get(arr_name).cloned() else {
+                continue;
+            };
+            let CgTy::DmArray(elem) = slot.ty.clone() else {
+                continue;
+            };
+            if !self.can_direct_gep_array_elem_checked(&elem) {
+                continue;
+            }
+            let uses = &all_arr_uses[arr_name];
+            let mut kinds = Vec::new();
+            let mut all_ok = true;
+            for idx_e in uses {
+                if let ExprKind::Ident(v) = &idx_e.kind {
+                    if v == iv_i {
+                        kinds.push(MergeIdxKind::I);
+                    } else if v == iv_j {
+                        kinds.push(MergeIdxKind::J);
+                    } else if k_var.as_deref() == Some(v.as_str()) {
+                        kinds.push(MergeIdxKind::K);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && !kinds.is_empty() {
+                guarded_arrs.push((arr_name.clone(), slot, *elem, kinds));
+            }
+        }
+        if guarded_arrs.is_empty() {
+            return false;
+        }
+
+        // Emit pre-loop guard!
+        let sz = self.opts.target.size_ty();
+        let i_init = self.load_slot(&slot_i);
+        let j_init = self.load_slot(&slot_j);
+        let mid_v = self.emit_expr(mid_expr, fctx);
+        let mid_i64 = self.coerce_val(mid_v, &CgTy::I64);
+        let right_v = self.emit_expr(right_expr, fctx);
+        let right_i64 = self.coerce_val(right_v, &CgTy::I64);
+
+        let mut conds: Vec<String> = Vec::new();
+        let mut push_icmp = |this: &mut Self, pred: &str, ty: &str, a: &str, b: &str| {
+            let t = this.fresh_tmp();
+            writeln!(this.body_ir, "  {t} = icmp {pred} {ty} {a}, {b}").unwrap();
+            conds.push(t);
+        };
+        push_icmp(self, "sge", "i64", &i_init.reg, "0");
+        push_icmp(self, "sge", "i64", &j_init.reg, "0");
+        push_icmp(self, "sle", "i64", &i_init.reg, &mid_i64.reg);
+        push_icmp(self, "sle", "i64", &j_init.reg, &right_i64.reg);
+        push_icmp(self, "sle", "i64", &mid_i64.reg, "9223372036854775806");
+        push_icmp(self, "sle", "i64", &right_i64.reg, "9223372036854775806");
+
+        let k_end_128: Option<String> = if let Some(ref kv) = k_var {
+            let slot_k = fctx.locals[kv].clone();
+            let k_init = self.load_slot(&slot_k);
+            push_icmp(self, "sge", "i64", &k_init.reg, "0");
+            let rem_i = self.fresh_tmp();
+            let rem_j = self.fresh_tmp();
+            let k128 = self.fresh_tmp();
+            let ri128 = self.fresh_tmp();
+            let rj128 = self.fresh_tmp();
+            let s1 = self.fresh_tmp();
+            let k_end = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {rem_i} = sub i64 {}, {}",
+                mid_i64.reg, i_init.reg
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {rem_j} = sub i64 {}, {}",
+                right_i64.reg, j_init.reg
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {k128} = zext i64 {} to i128", k_init.reg).unwrap();
+            writeln!(self.body_ir, "  {ri128} = zext i64 {rem_i} to i128").unwrap();
+            writeln!(self.body_ir, "  {rj128} = zext i64 {rem_j} to i128").unwrap();
+            writeln!(self.body_ir, "  {s1} = add i128 {k128}, {ri128}").unwrap();
+            writeln!(self.body_ir, "  {k_end} = add i128 {s1}, {rj128}").unwrap();
+            push_icmp(self, "ule", "i128", &k_end, "9223372036854775806");
+            Some(k_end)
+        } else {
+            None
+        };
+
+        let mid_sz = self.coerce_size(mid_i64.clone());
+        let right_sz = self.coerce_size(right_i64.clone());
+
+        let mut hoisted: Vec<(String, String, String, usize)> = Vec::new();
+        for (arr_name, slot, elem, kinds) in &guarded_arrs {
+            let (data_ptr, len_val) = self.hoist_array_data_and_len(&slot.ptr);
+            let mut need_i = false;
+            let mut need_j = false;
+            let mut need_k = false;
+            for k in kinds {
+                match k {
+                    MergeIdxKind::I => need_i = true,
+                    MergeIdxKind::J => need_j = true,
+                    MergeIdxKind::K => need_k = true,
+                }
+            }
+            if need_i {
+                push_icmp(self, "ule", sz, &mid_sz.reg, &len_val);
+            }
+            if need_j {
+                push_icmp(self, "ule", sz, &right_sz.reg, &len_val);
+            }
+            if need_k {
+                if let Some(ref ke128) = k_end_128 {
+                    let len128 = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {len128} = zext {sz} {len_val} to i128").unwrap();
+                    push_icmp(self, "ule", "i128", ke128, &len128);
+                }
+            }
+            let esz = elem
+                .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                .max(1);
+            hoisted.push((arr_name.clone(), data_ptr, len_val, esz));
+        }
+
+        // If there is a single read-only array and a single write-only array (e.g. `src` and `dst`),
+        // emit a runtime non-overlap check and attach disjoint `!alias.scope`/`!noalias` metadata!
+        let mut alias_map: HashMap<String, (usize, usize)> = HashMap::new();
+        let ro_arrs: Vec<_> = hoisted
+            .iter()
+            .filter(|(n, _, _, _)| read_set.contains(n) && !write_set.contains(n))
+            .collect();
+        let wo_arrs: Vec<_> = hoisted
+            .iter()
+            .filter(|(n, _, _, _)| write_set.contains(n) && !read_set.contains(n))
+            .collect();
+        if ro_arrs.len() == 1 && wo_arrs.len() == 1 {
+            let (r_name, r_data, r_len, r_esz) = ro_arrs[0];
+            let (w_name, w_data, w_len, w_esz) = wo_arrs[0];
+            let disj = self.emit_non_overlap_check(r_data, r_len, *r_esz, w_data, w_len, *w_esz);
+            conds.push(disj);
+            let (list_r, list_w) = self.alloc_noalias_pair_mds();
+            alias_map.insert(r_name.clone(), (list_r, list_w));
+            alias_map.insert(w_name.clone(), (list_w, list_r));
+        }
+
+        let mut guard = conds[0].clone();
+        for c in &conds[1..] {
+            let next = self.fresh_tmp();
+            writeln!(self.body_ir, "  {next} = and i1 {guard}, {c}").unwrap();
+            guard = next;
+        }
+
+        let mut unchecked_map = HashMap::new();
+        for (arr_name, data_ptr, _, _) in hoisted {
+            let alias_mds = alias_map.get(&arr_name).copied();
+            unchecked_map.insert(
+                arr_name,
+                UncheckedArrayInfo {
+                    data_ptr,
+                    alias_mds,
+                },
+            );
+        }
+
+        self.emit_versioned_fast_slow(&guard, unchecked_map, cond, contracts, body, vectorize, fctx);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_versioned_counted_while<'a>(
+        &mut self,
+        cond: &'a Expr,
+        contracts: &[ContractClause],
+        body: &'a [Stmt],
+        vectorize: bool,
+        all_arr_uses: &HashMap<String, Vec<&'a Expr>>,
+        read_set: &HashSet<String>,
+        write_set: &HashSet<String>,
+        disqualified: &HashSet<String>,
+        assign_counts: &HashMap<String, usize>,
+        assigned_vars: &HashSet<String>,
+        local_aliases: &HashMap<String, &'a Expr>,
+        fctx: &mut FnEmitCtx,
+    ) -> bool {
+        // Match `while iv < end` or `while iv <= end`
+        let ExprKind::Binary {
+            op: cmp_op @ (BinOp::Lt | BinOp::Le),
+            left,
+            right: end_expr,
+        } = &cond.kind
+        else {
+            return false;
+        };
+        let ExprKind::Ident(iv_name) = &left.kind else {
+            return false;
+        };
+        let Some(iv_slot) = fctx.locals.get(iv_name).cloned() else {
+            return false;
+        };
+        if !matches!(iv_slot.ty, CgTy::I64 | CgTy::U64) {
+            return false;
+        }
+        let is_signed = matches!(iv_slot.ty, CgTy::I64);
+        if !Self::is_loop_invariant_int_expr(end_expr, assigned_vars, fctx) {
+            return false;
+        }
+        // `iv_name` must be assigned exactly once in the body, as `iv += step` where `step` is invariant.
+        if assign_counts.get(iv_name).copied() != Some(1) {
+            return false;
+        }
+        let mut step_expr: Option<&Expr> = None;
+        for s in body {
+            if let Some(st) = Self::extract_iv_step_stmt(s, iv_name) {
+                step_expr = Some(st);
+                break;
+            }
+        }
+        let Some(step_expr) = step_expr else {
+            return false;
+        };
+        let const_step: Option<i64> = match &step_expr.kind {
+            ExprKind::IntLit(raw) => {
+                let Some(v) = parse_int_literal(raw) else {
+                    return false;
+                };
+                if v <= 0 {
+                    return false;
+                }
+                Some(v)
+            }
+            _ => {
+                if !Self::is_loop_invariant_int_expr(step_expr, assigned_vars, fctx) {
+                    return false;
+                }
+                None
+            }
+        };
+
+        // Detect secondary unit-incremented top-level counters (e.g. `k += 1` when `iv += 1`).
+        let mut sec_counters: HashSet<String> = HashSet::new();
+        if const_step == Some(1) && is_signed {
+            for s in body {
+                if let StmtKind::Assign {
+                    target:
+                        AssignTarget::Expr(Expr {
+                            kind: ExprKind::Ident(lhs),
+                            ..
+                        }),
+                    ..
+                } = &s.kind
+                {
+                    if lhs != iv_name
+                        && assign_counts.get(lhs).copied() == Some(1)
+                        && Self::is_pos_unit_inc_stmt(s, lhs)
+                        && fctx
+                            .locals
+                            .get(lhs)
+                            .is_some_and(|sl| matches!(sl.ty, CgTy::I64))
+                    {
+                        sec_counters.insert(lhs.clone());
+                    }
+                }
+            }
+        }
+
+        // Classify index expressions on each candidate array.
+        #[derive(Clone)]
+        enum CountedIdxBound<'a> {
+            /// `iv + c` (`c >= 0`)
+            PrimaryPlusConst(u64),
+            /// `iv + inv1` or `iv + inv1 + inv2`
+            PrimaryPlusInv(&'a Expr, Option<&'a Expr>),
+            /// `iv * stride`
+            PrimaryMulInv(&'a Expr),
+            /// Secondary unit-incremented counter `k`
+            SecondaryIv(String),
+        }
+
+        let classify_idx = |raw_idx: &'a Expr| -> Option<CountedIdxBound<'a>> {
+            let idx = if let ExprKind::Ident(v) = &raw_idx.kind {
+                if let Some(&aliased) = local_aliases.get(v) {
+                    aliased
+                } else {
+                    raw_idx
+                }
+            } else {
+                raw_idx
+            };
+            match &idx.kind {
+                ExprKind::Ident(v) if v == iv_name => Some(CountedIdxBound::PrimaryPlusConst(0)),
+                ExprKind::Ident(v) if sec_counters.contains(v) => {
+                    Some(CountedIdxBound::SecondaryIv(v.clone()))
+                }
+                ExprKind::Binary {
+                    op: BinOp::Add,
+                    left,
+                    right,
+                } => {
+                    // `iv + c` or `c + iv`
+                    if matches!(&left.kind, ExprKind::Ident(v) if v == iv_name) {
+                        if let ExprKind::IntLit(raw) = &right.kind {
+                            let c = parse_int_literal(raw)?;
+                            if c >= 0 {
+                                return Some(CountedIdxBound::PrimaryPlusConst(c as u64));
+                            }
+                            return None;
+                        }
+                        if Self::is_loop_invariant_int_expr(right, assigned_vars, fctx) {
+                            return Some(CountedIdxBound::PrimaryPlusInv(right.as_ref(), None));
+                        }
+                    }
+                    if matches!(&right.kind, ExprKind::Ident(v) if v == iv_name) {
+                        if let ExprKind::IntLit(raw) = &left.kind {
+                            let c = parse_int_literal(raw)?;
+                            if c >= 0 {
+                                return Some(CountedIdxBound::PrimaryPlusConst(c as u64));
+                            }
+                            return None;
+                        }
+                        if Self::is_loop_invariant_int_expr(left, assigned_vars, fctx) {
+                            return Some(CountedIdxBound::PrimaryPlusInv(left.as_ref(), None));
+                        }
+                    }
+                    // `(inv1 + iv) + inv2` or `(iv + inv1) + inv2` (e.g. `i + j + half`)
+                    if let ExprKind::Binary {
+                        op: BinOp::Add,
+                        left: ll,
+                        right: lr,
+                    } = &left.kind
+                    {
+                        if Self::is_loop_invariant_int_expr(right, assigned_vars, fctx) {
+                            if matches!(&ll.kind, ExprKind::Ident(v) if v == iv_name)
+                                && Self::is_loop_invariant_int_expr(lr, assigned_vars, fctx)
+                            {
+                                return Some(CountedIdxBound::PrimaryPlusInv(
+                                    lr.as_ref(),
+                                    Some(right.as_ref()),
+                                ));
+                            }
+                            if matches!(&lr.kind, ExprKind::Ident(v) if v == iv_name)
+                                && Self::is_loop_invariant_int_expr(ll, assigned_vars, fctx)
+                            {
+                                return Some(CountedIdxBound::PrimaryPlusInv(
+                                    ll.as_ref(),
+                                    Some(right.as_ref()),
+                                ));
+                            }
+                        }
+                    }
+                    None
+                }
+                ExprKind::Binary {
+                    op: BinOp::Mul,
+                    left,
+                    right,
+                } => {
+                    if matches!(&left.kind, ExprKind::Ident(v) if v == iv_name)
+                        && Self::is_loop_invariant_int_expr(right, assigned_vars, fctx)
+                    {
+                        Some(CountedIdxBound::PrimaryMulInv(right.as_ref()))
+                    } else if matches!(&right.kind, ExprKind::Ident(v) if v == iv_name)
+                        && Self::is_loop_invariant_int_expr(left, assigned_vars, fctx)
+                    {
+                        Some(CountedIdxBound::PrimaryMulInv(left.as_ref()))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let mut guarded_arrs: Vec<(String, LocalSlot, CgTy, Vec<CountedIdxBound<'_>>)> = Vec::new();
+        let mut arr_names: Vec<&String> = all_arr_uses.keys().collect();
+        arr_names.sort();
+        for arr_name in arr_names {
+            if disqualified.contains(arr_name) {
+                continue;
+            }
+            let Some(slot) = fctx.locals.get(arr_name).cloned() else {
+                continue;
+            };
+            let CgTy::DmArray(elem) = slot.ty.clone() else {
+                continue;
+            };
+            if !self.can_direct_gep_array_elem_checked(&elem) {
+                continue;
+            }
+            let uses = &all_arr_uses[arr_name];
+            let mut bounds = Vec::new();
+            let mut all_ok = true;
+            for idx_e in uses {
+                if let Some(b) = classify_idx(idx_e) {
+                    bounds.push(b);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && !bounds.is_empty() {
+                guarded_arrs.push((arr_name.clone(), slot, *elem, bounds));
+            }
+        }
+        if guarded_arrs.is_empty() {
+            return false;
+        }
+
+        // Emit pre-loop guard!
+        let sz = self.opts.target.size_ty();
+        let iv_init = self.load_slot(&iv_slot);
+        let end_v = self.emit_expr(end_expr, fctx);
+        let end_ty_v = self.coerce_val(end_v, &iv_slot.ty);
+        let step_ty_v = if let Some(c) = const_step {
+            Val {
+                reg: c.to_string(),
+                ty: iv_slot.ty.clone(),
+            }
+        } else {
+            let sv = self.emit_expr(step_expr, fctx);
+            self.coerce_val(sv, &iv_slot.ty)
+        };
+
+        let mut conds: Vec<String> = Vec::new();
+        let mut push_icmp = |this: &mut Self, pred: &str, ty: &str, a: &str, b: &str| {
+            let t = this.fresh_tmp();
+            writeln!(this.body_ir, "  {t} = icmp {pred} {ty} {a}, {b}").unwrap();
+            conds.push(t);
+        };
+
+        if is_signed {
+            push_icmp(self, "sge", "i64", &iv_init.reg, "0");
+            if const_step.is_none() {
+                push_icmp(self, "sgt", "i64", &step_ty_v.reg, "0");
+            }
+            let max_end = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {max_end} = sub i64 9223372036854775807, {}",
+                step_ty_v.reg
+            )
+            .unwrap();
+            push_icmp(self, "sle", "i64", &end_ty_v.reg, &max_end);
+            push_icmp(self, "sge", "i64", &end_ty_v.reg, "0");
+        } else {
+            if const_step.is_none() {
+                push_icmp(self, "ugt", "i64", &step_ty_v.reg, "0");
+            }
+            let max_end = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {max_end} = sub i64 -1, {}",
+                step_ty_v.reg
+            )
+            .unwrap();
+            push_icmp(self, "ule", "i64", &end_ty_v.reg, &max_end);
+        }
+
+        // `end_excl_128` = `end` (for `<`) or `end + 1` (for `<=`), in `i128` (zero overflow!).
+        let end_128 = self.fresh_tmp();
+        writeln!(self.body_ir, "  {end_128} = zext i64 {} to i128", end_ty_v.reg).unwrap();
+        let end_excl_128 = if *cmp_op == BinOp::Le {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = add i128 {end_128}, 1").unwrap();
+            t
+        } else {
+            end_128.clone()
+        };
+
+        // Precompute `iters_128` if any secondary counter is used.
+        let need_sec = guarded_arrs.iter().any(|(_, _, _, bs)| {
+            bs.iter()
+                .any(|b| matches!(b, CountedIdxBound::SecondaryIv(_)))
+        });
+        let iters_128 = if need_sec {
+            push_icmp(self, "sle", "i64", &iv_init.reg, &end_ty_v.reg);
+            let iv_128 = self.fresh_tmp();
+            let it = self.fresh_tmp();
+            writeln!(self.body_ir, "  {iv_128} = zext i64 {} to i128", iv_init.reg).unwrap();
+            writeln!(self.body_ir, "  {it} = sub i128 {end_excl_128}, {iv_128}").unwrap();
+            Some(it)
+        } else {
+            None
+        };
+
+        let mut hoisted: Vec<(String, String, String, usize)> = Vec::new();
+        for (arr_name, slot, elem, bounds) in &guarded_arrs {
+            let (data_ptr, len_val) = self.hoist_array_data_and_len(&slot.ptr);
+            let len_128 = self.fresh_tmp();
+            writeln!(self.body_ir, "  {len_128} = zext {sz} {len_val} to i128").unwrap();
+            let mut max_const_off: Option<u64> = None;
+            for b in bounds {
+                match b {
+                    CountedIdxBound::PrimaryPlusConst(c) => {
+                        max_const_off = Some(max_const_off.map_or(*c, |m| m.max(*c)));
+                    }
+                    CountedIdxBound::PrimaryPlusInv(inv1, inv2) => {
+                        let v1 = self.emit_expr(inv1, fctx);
+                        let v1_i64 = self.coerce_val(v1, &CgTy::I64);
+                        push_icmp(self, "sge", "i64", &v1_i64.reg, "0");
+                        let v1_128 = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {v1_128} = zext i64 {} to i128", v1_i64.reg)
+                            .unwrap();
+                        let s1 = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {s1} = add i128 {v1_128}, {end_excl_128}")
+                            .unwrap();
+                        let total = if let Some(i2) = inv2 {
+                            let v2 = self.emit_expr(i2, fctx);
+                            let v2_i64 = self.coerce_val(v2, &CgTy::I64);
+                            push_icmp(self, "sge", "i64", &v2_i64.reg, "0");
+                            let v2_128 = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {v2_128} = zext i64 {} to i128",
+                                v2_i64.reg
+                            )
+                            .unwrap();
+                            let s2 = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {s2} = add i128 {s1}, {v2_128}").unwrap();
+                            s2
+                        } else {
+                            s1
+                        };
+                        push_icmp(self, "ule", "i128", &total, &len_128);
+                    }
+                    CountedIdxBound::PrimaryMulInv(stride_e) => {
+                        let sv = self.emit_expr(stride_e, fctx);
+                        let sv_i64 = self.coerce_val(sv, &CgTy::I64);
+                        push_icmp(self, "sge", "i64", &sv_i64.reg, "0");
+                        if *cmp_op == BinOp::Lt {
+                            push_icmp(self, "sgt", "i64", &end_ty_v.reg, "0");
+                        }
+                        let max_iv_128 = if *cmp_op == BinOp::Lt {
+                            let m = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {m} = sub i128 {end_128}, 1").unwrap();
+                            m
+                        } else {
+                            end_128.clone()
+                        };
+                        let sv_128 = self.fresh_tmp();
+                        let prod = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {sv_128} = zext i64 {} to i128",
+                            sv_i64.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {prod} = mul i128 {max_iv_128}, {sv_128}"
+                        )
+                        .unwrap();
+                        push_icmp(self, "ult", "i128", &prod, &len_128);
+                    }
+                    CountedIdxBound::SecondaryIv(kv) => {
+                        let k_slot = fctx.locals[kv].clone();
+                        let k_init = self.load_slot(&k_slot);
+                        push_icmp(self, "sge", "i64", &k_init.reg, "0");
+                        let k_128 = self.fresh_tmp();
+                        let k_end = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {k_128} = zext i64 {} to i128", k_init.reg)
+                            .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {k_end} = add i128 {k_128}, {}",
+                            iters_128.as_ref().unwrap()
+                        )
+                        .unwrap();
+                        push_icmp(self, "ule", "i128", &k_end, &len_128);
+                        push_icmp(self, "ule", "i128", &k_end, "9223372036854775806");
+                    }
+                }
+            }
+            if let Some(max_c) = max_const_off {
+                if max_c == 0 {
+                    push_icmp(self, "ule", "i128", &end_excl_128, &len_128);
+                } else {
+                    let sum = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {sum} = add i128 {end_excl_128}, {max_c}").unwrap();
+                    push_icmp(self, "ule", "i128", &sum, &len_128);
+                }
+            }
+            let esz = elem
+                .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                .max(1);
+            hoisted.push((arr_name.clone(), data_ptr, len_val, esz));
+        }
+
+        // Optional non-overlap check when there is a single read-only array and a single write-only array.
+        let mut alias_map: HashMap<String, (usize, usize)> = HashMap::new();
+        let ro_arrs: Vec<_> = hoisted
+            .iter()
+            .filter(|(n, _, _, _)| read_set.contains(n) && !write_set.contains(n))
+            .collect();
+        let wo_arrs: Vec<_> = hoisted
+            .iter()
+            .filter(|(n, _, _, _)| write_set.contains(n) && !read_set.contains(n))
+            .collect();
+        if ro_arrs.len() == 1 && wo_arrs.len() == 1 {
+            let (r_name, r_data, r_len, r_esz) = ro_arrs[0];
+            let (w_name, w_data, w_len, w_esz) = wo_arrs[0];
+            let disj = self.emit_non_overlap_check(r_data, r_len, *r_esz, w_data, w_len, *w_esz);
+            conds.push(disj);
+            let (list_r, list_w) = self.alloc_noalias_pair_mds();
+            alias_map.insert(r_name.clone(), (list_r, list_w));
+            alias_map.insert(w_name.clone(), (list_w, list_r));
+        }
+
+        let mut guard = conds[0].clone();
+        for c in &conds[1..] {
+            let next = self.fresh_tmp();
+            writeln!(self.body_ir, "  {next} = and i1 {guard}, {c}").unwrap();
+            guard = next;
+        }
+
+        let mut unchecked_map = HashMap::new();
+        for (arr_name, data_ptr, _, _) in hoisted {
+            let alias_mds = alias_map.get(&arr_name).copied();
+            unchecked_map.insert(
+                arr_name,
+                UncheckedArrayInfo {
+                    data_ptr,
+                    alias_mds,
+                },
+            );
+        }
+
+        self.emit_versioned_fast_slow(&guard, unchecked_map, cond, contracts, body, vectorize, fctx);
+        true
     }
 
     fn collect_body_assigned_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
@@ -7970,6 +9485,8 @@ declare void @llvm.assume(i1)"#
             expected_ty: None,
             mock_builders: HashMap::new(),
             coalesced_array_bounds: HashMap::new(),
+            unchecked_arrays: HashMap::new(),
+            in_versioned_loop: false,
         };
 
         let local_idx_ptr = self.fresh_tmp();
@@ -8259,22 +9776,40 @@ declare void @llvm.assume(i1)"#
     }
 
     fn store_into_ptr(&mut self, dst: &str, v: &Val) {
+        self.store_into_ptr_with_alias(dst, v, None);
+    }
+
+    fn store_into_ptr_with_alias(
+        &mut self,
+        dst: &str,
+        v: &Val,
+        alias_mds: Option<(usize, usize)>,
+    ) {
         if v.ty.is_aggregate() {
             if dst != v.reg {
                 self.emit_memcpy(dst, &v.reg, &v.ty);
             }
         } else if !matches!(v.ty, CgTy::Void) {
             let lt = v.ty.llvm_name(self.opts.target);
+            let alias_suffix = match alias_mds {
+                Some((scope, noalias)) => format!(", !alias.scope !{scope}, !noalias !{noalias}"),
+                None => String::new(),
+            };
             if v.ty.is_int() || v.ty.is_float() {
                 let tbaa = self.tbaa_scalar_md();
                 writeln!(
                     self.body_ir,
-                    "  store {lt} {}, ptr {dst}, !tbaa !{tbaa}",
+                    "  store {lt} {}, ptr {dst}, !tbaa !{tbaa}{alias_suffix}",
                     v.reg
                 )
                 .unwrap();
             } else {
-                writeln!(self.body_ir, "  store {lt} {}, ptr {dst}", v.reg).unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  store {lt} {}, ptr {dst}{alias_suffix}",
+                    v.reg
+                )
+                .unwrap();
             }
         }
     }
@@ -8409,6 +9944,20 @@ declare void @llvm.assume(i1)"#
                     CgTy::DmArray(elem) => {
                         let iv = self.coerce_size(idx_val);
                         if self.can_direct_gep_array_elem_checked(&elem) {
+                            if let ExprKind::Ident(arr_name) = &base.kind {
+                                if let Some(info) = fctx.unchecked_arrays.get(arr_name) {
+                                    let sz = self.opts.target.size_ty();
+                                    let eptr = self.fresh_tmp();
+                                    let elem_ll = elem.llvm_slot_name(self.opts.target);
+                                    writeln!(
+                                        self.body_ir,
+                                        "  {eptr} = getelementptr inbounds nuw {elem_ll}, ptr {}, {sz} {}",
+                                        info.data_ptr, iv.reg
+                                    )
+                                    .unwrap();
+                                    return Some((eptr, *elem));
+                                }
+                            }
                             let eptr = self.emit_array_checked_gep(&bptr, &iv.reg, &elem);
                             Some((eptr, *elem))
                         } else {
@@ -9558,7 +11107,7 @@ declare void @llvm.assume(i1)"#
                 }
                 // Check static constructor `String.new`, `Array[T].new`, `Pool[T].new`
                 if field == "new" {
-                    if let Some(v) = self.try_emit_type_constructor(base, &[], fctx) {
+                    if let Some(v) = self.try_emit_type_constructor(base, field, &[], fctx) {
                         return v;
                     }
                 }
@@ -9577,7 +11126,14 @@ declare void @llvm.assume(i1)"#
             } => self.emit_call(callee, type_args, args, block.as_ref(), fctx),
             ExprKind::Index { base, index } => {
                 if let Some((ptr, ty)) = self.emit_lvalue_ptr(expr, fctx) {
-                    return self.load_slot(&LocalSlot { ptr, ty });
+                    let alias_mds = if let ExprKind::Ident(arr_name) = &base.kind {
+                        fctx.unchecked_arrays
+                            .get(arr_name)
+                            .and_then(|u| u.alias_mds)
+                    } else {
+                        None
+                    };
+                    return self.load_slot_with_alias(&LocalSlot { ptr, ty }, alias_mds);
                 }
                 let bval = self.emit_expr(base, fctx);
                 match (&bval.ty, &index.kind) {
@@ -12343,7 +13899,7 @@ declare void @llvm.assume(i1)"#
             }
             // Constructors: `Struct.new(...)`, `Box.new(...)`, `String.with_capacity(...)`, `Array[T].new`, `Pool[T].new`, `FixedArray.filled(v)`
             if matches!(field.as_str(), "new" | "with_capacity" | "filled") {
-                if let Some(v) = self.try_emit_type_constructor(base, args, fctx) {
+                if let Some(v) = self.try_emit_type_constructor(base, field, args, fctx) {
                     return v;
                 }
             }
@@ -14657,6 +16213,8 @@ declare void @llvm.assume(i1)"#
                     expected_ty: if has_res { Some(res_ty.clone()) } else { None },
                     mock_builders: HashMap::new(),
             coalesced_array_bounds: HashMap::new(),
+            unchecked_arrays: HashMap::new(),
+            in_versioned_loop: false,
                 };
                 let mut arm_val = Val {
                     reg: "0".to_string(),
@@ -16000,6 +17558,8 @@ declare void @llvm.assume(i1)"#
             expected_ty: None,
             mock_builders: HashMap::new(),
             coalesced_array_bounds: HashMap::new(),
+            unchecked_arrays: HashMap::new(),
+            in_versioned_loop: false,
         };
 
         for (pname, pty) in params.iter().zip(param_cgtys.iter()) {
@@ -16677,13 +18237,217 @@ declare void @llvm.assume(i1)"#
         }
     }
 
+    fn is_compile_time_zero_lit(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::IntLit(raw) => parse_int_literal_u128(raw) == Some(0),
+            ExprKind::FloatLit(raw) => {
+                let trimmed = raw
+                    .trim_end_matches(|c: char| {
+                        !c.is_ascii_digit() && c != '.' && c != 'e' && c != 'E' && c != '+' && c != '-'
+                    })
+                    .replace('_', "");
+                trimmed
+                    .parse::<f64>()
+                    .is_ok_and(|f| f == 0.0 && f.is_sign_positive())
+            }
+            ExprKind::BoolLit(false) => true,
+            ExprKind::CharLit('\0') => true,
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => matches!(&inner.kind, ExprKind::IntLit(raw) if parse_int_literal_u128(raw) == Some(0)),
+            _ => false,
+        }
+    }
+
+    fn emit_array_filled(
+        &mut self,
+        explicit_elem_ty: Option<CgTy>,
+        args: &[Arg],
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let n_raw = self.emit_expr(&args[0].value, fctx);
+        let n_sz = self.coerce_size(n_raw);
+
+        let is_zero_lit = Self::is_compile_time_zero_lit(&args[1].value);
+        if is_zero_lit {
+            if let Some(ref elem_ty) = explicit_elem_ty {
+                if !self.is_droppable(elem_ty) {
+                    let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
+                    let out = self.alloc_agg(&arr_ty);
+                    let esz = elem_ty
+                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        .max(1);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_array_filled_zero(ptr {}, {sz} {esz}, {sz} {})",
+                        out.reg, n_sz.reg
+                    )
+                    .unwrap();
+                    self.emit_array_filled_assumes(&out.reg, &n_sz.reg);
+                    return out;
+                }
+            }
+        }
+
+        let prev_exp = fctx.expected_ty.take();
+        if let Some(ref et) = explicit_elem_ty {
+            fctx.expected_ty = Some(et.clone());
+        }
+        let fill_val = self.emit_expr(&args[1].value, fctx);
+        fctx.expected_ty = prev_exp;
+        let elem_ty = explicit_elem_ty.unwrap_or_else(|| fill_val.ty.clone());
+        let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
+        let out = self.alloc_agg(&arr_ty);
+        let esz = elem_ty
+            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .max(1);
+
+        if is_zero_lit && !self.is_droppable(&elem_ty) {
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_array_filled_zero(ptr {}, {sz} {esz}, {sz} {})",
+                out.reg, n_sz.reg
+            )
+            .unwrap();
+            self.emit_array_filled_assumes(&out.reg, &n_sz.reg);
+            return out;
+        }
+
+        let coerced = self.coerce_val(fill_val, &elem_ty);
+        writeln!(
+            self.body_ir,
+            "  call void @dm_rt_array_with_capacity(ptr {}, {sz} {esz}, {sz} {})",
+            out.reg, n_sz.reg
+        )
+        .unwrap();
+
+        if matches!(elem_ty, CgTy::U8 | CgTy::I8 | CgTy::I1) {
+            let byte_reg = if matches!(elem_ty, CgTy::I1) {
+                let z = self.fresh_tmp();
+                writeln!(self.body_ir, "  {z} = zext i1 {} to i8", coerced.reg).unwrap();
+                z
+            } else {
+                coerced.reg.clone()
+            };
+            let nz = self.fresh_tmp();
+            let set_lbl = self.fresh_lbl("arr_fill_memset");
+            let done_lbl = self.fresh_lbl("arr_fill_done");
+            writeln!(self.body_ir, "  {nz} = icmp ne {sz} {}, 0", n_sz.reg).unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {nz}, label %{set_lbl}, label %{done_lbl}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "{set_lbl}:").unwrap();
+            let data_ptr = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                out.reg
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  call void @llvm.memset.p0.{sz}(ptr {data_ptr}, i8 {byte_reg}, {sz} {}, i1 false)",
+                n_sz.reg
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+            writeln!(self.body_ir, "{done_lbl}:").unwrap();
+        } else if !matches!(elem_ty, CgTy::Void) {
+            let data_ptr = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                out.reg
+            )
+            .unwrap();
+            let pre_lbl = self.fresh_lbl("arr_fill_pre");
+            let cond_lbl = self.fresh_lbl("arr_fill_cond");
+            let body_lbl = self.fresh_lbl("arr_fill_body");
+            let end_lbl = self.fresh_lbl("arr_fill_end");
+            writeln!(self.body_ir, "  br label %{pre_lbl}").unwrap();
+            writeln!(self.body_ir, "{pre_lbl}:").unwrap();
+            writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+            writeln!(self.body_ir, "{cond_lbl}:").unwrap();
+            let idx = self.fresh_tmp();
+            let next_idx = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {idx} = phi {sz} [ 0, %{pre_lbl} ], [ {next_idx}, %{body_lbl} ]"
+            )
+            .unwrap();
+            let cmp = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {cmp} = icmp ult {sz} {idx}, {}",
+                n_sz.reg
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {cmp}, label %{body_lbl}, label %{end_lbl}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "{body_lbl}:").unwrap();
+            let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+            let eptr = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {eptr} = getelementptr inbounds nuw {elem_ll}, ptr {data_ptr}, {sz} {idx}"
+            )
+            .unwrap();
+            if elem_ty.is_aggregate() {
+                writeln!(
+                    self.body_ir,
+                    "  call void @llvm.memcpy.p0.p0.{sz}(ptr {eptr}, ptr {}, {sz} {esz}, i1 false)",
+                    coerced.reg
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    self.body_ir,
+                    "  store {elem_ll} {}, ptr {eptr}",
+                    coerced.reg
+                )
+                .unwrap();
+            }
+            writeln!(self.body_ir, "  {next_idx} = add nuw {sz} {idx}, 1").unwrap();
+            writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+            writeln!(self.body_ir, "{end_lbl}:").unwrap();
+        }
+
+        let len_gep = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 1",
+            out.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  store {sz} {}, ptr {len_gep}, !tbaa !{hdr_tbaa}",
+            n_sz.reg
+        )
+        .unwrap();
+        self.emit_array_filled_assumes(&out.reg, &n_sz.reg);
+        out
+    }
+
     fn try_emit_type_constructor(
         &mut self,
         base: &Expr,
+        field: &str,
         args: &[Arg],
         fctx: &mut FnEmitCtx,
     ) -> Option<Val> {
         if let Some(name) = self.resolve_type_expr_ident(base, Some(fctx)) {
+            if name == "Array" && field == "filled" && args.len() >= 2 {
+                return Some(self.emit_array_filled(None, args, fctx));
+            }
             if self.structs.contains_key(&name) {
                 return Some(self.emit_struct_init(&name, args, fctx));
             }
@@ -16788,6 +18552,9 @@ declare void @llvm.assume(i1)"#
                                 _ => None,
                             })
                             .unwrap_or(CgTy::I64);
+                        if field == "filled" && args.len() >= 2 {
+                            return Some(self.emit_array_filled(Some(elem_ty), args, fctx));
+                        }
                         let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
                         let out = self.alloc_agg(&arr_ty);
                         let esz = elem_ty
@@ -18374,6 +20141,38 @@ declare void @llvm.assume(i1)"#
                         ty: CgTy::Void,
                     };
                 }
+                "extend_bytes!" if !args.is_empty() => {
+                    let src = self.emit_expr(&args[0].value, fctx);
+                    let sv = self.string_to_str(&src);
+                    let ptr_gep = self.fresh_tmp();
+                    let src_ptr = self.fresh_tmp();
+                    let len_gep = self.fresh_tmp();
+                    let src_len = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {ptr_gep} = getelementptr inbounds nuw %DmStr, ptr {}, i32 0, i32 0",
+                        sv.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {src_ptr} = load ptr, ptr {ptr_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {len_gep} = getelementptr inbounds nuw %DmStr, ptr {}, i32 0, i32 1",
+                        sv.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {src_len} = load {sz}, ptr {len_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_array_extend_bytes(ptr {}, ptr {src_ptr}, {sz} {src_len})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
                 "pop!" => {
                     if self.can_direct_gep_array_elem_checked(&elem_ty) {
                         let hdr_tbaa = self.tbaa_dm_array_hdr_md();
@@ -19464,13 +21263,13 @@ declare void @llvm.assume(i1)"#
         match &expr.kind {
             ExprKind::ArrayLit(_) => true,
             ExprKind::FieldAccess { base, field, .. }
-                if matches!(field.as_str(), "new" | "with_capacity") =>
+                if matches!(field.as_str(), "new" | "with_capacity" | "filled") =>
             {
                 Self::is_array_type_expr(base)
             }
             ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::FieldAccess { base, field, .. }
-                    if matches!(field.as_str(), "new" | "with_capacity") =>
+                    if matches!(field.as_str(), "new" | "with_capacity" | "filled") =>
                 {
                     Self::is_array_type_expr(base)
                 }
@@ -19877,6 +21676,9 @@ declare void @llvm.assume(i1)"#
         let likely_md = self.likely_branch_md();
         let mut inserted = false;
         for (arr_name, base_var, max_k) in candidates {
+            if fctx.unchecked_arrays.contains_key(&arr_name) {
+                continue;
+            }
             let Some(arr_slot) = fctx.locals.get(&arr_name).cloned() else {
                 continue;
             };
@@ -22228,6 +24030,8 @@ declare void @llvm.assume(i1)"#
             expected_ty: None,
             mock_builders: HashMap::new(),
             coalesced_array_bounds: HashMap::new(),
+            unchecked_arrays: HashMap::new(),
+            in_versioned_loop: false,
         };
 
         for (i, (cname, slot)) in captures.iter().enumerate() {
@@ -24222,6 +26026,14 @@ struct FnEmitCtx {
     expected_ty: Option<CgTy>,
     mock_builders: HashMap<String, (String, String)>,
     coalesced_array_bounds: HashMap<(String, String), CoalescedArrayBounds>,
+    unchecked_arrays: HashMap<String, UncheckedArrayInfo>,
+    in_versioned_loop: bool,
+}
+
+#[derive(Clone)]
+struct UncheckedArrayInfo {
+    data_ptr: String,
+    alias_mds: Option<(usize, usize)>,
 }
 
 fn sanitize_sym(name: &str) -> String {
@@ -30050,6 +31862,238 @@ end
         assert!(
             !status.status.success(),
             "coalesced OOB access at buf[len - 1 + 1] MUST abort!"
+        );
+    }
+
+    #[test]
+    fn wave6_array_filled_and_extend_bytes() {
+        let src = r##"
+module Wave6ArrayFilledExtendTest
+
+struct Pt
+  x: Int64
+  y: Int64
+end
+
+def main -> Int64
+  # 1. Zero-initialized via calloc fast path
+  z = Array[Int64].filled(8, 0)
+  zf = Array[Float64].filled(4, 0.0)
+  zb = Array[Bool].filled(4, false)
+
+  # 2. 1-byte non-zero fill via llvm.memset
+  ones = Array[UInt8].filled(5, 7_u8)
+
+  # 3. General float + POD struct fill loops
+  fs = Array[Float64].filled(3, 2.5)
+  pts = Array[Pt].filled(3, Pt.new(x: 10, y: 20))
+
+  # 4. extend_bytes! with StrView, String, empty, growth, and self-aliasing
+  mut buf = Array[UInt8].with_capacity(2_u64)
+  buf.extend_bytes!("")
+  buf.extend_bytes!("AB")
+  mut owned = String.new
+  owned.push_str!("CD")
+  buf.extend_bytes!(owned)
+  buf.extend_bytes!(buf.as_bytes)
+
+  z_sum = z[0] + z[7] + (if zb[3] then 1 else 0 end) + zf[0].to_i64
+  b_sum = ones[0].to_i64 + ones[4].to_i64
+  f_sum = (fs[0] + fs[2]).to_i64
+  p_sum = pts[0].x + pts[2].y
+  e_sum = buf.len.to_i64 * 1000 + buf[0].to_i64 + buf[3].to_i64 + buf[4].to_i64 + buf[7].to_i64
+  puts "#{z_sum}|#{b_sum}|#{f_sum}|#{p_sum}|#{e_sum}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave6 filled/extend ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir wave6 filled/extend ok");
+
+        assert!(
+            ir.contains("declare void @dm_rt_array_filled_zero(ptr captures(none), i64, i64) #12"),
+            "dm_rt_array_filled_zero decl with captures(none) and #12 missing"
+        );
+        assert!(
+            ir.contains("declare void @dm_rt_array_extend_bytes(ptr captures(none), ptr readonly captures(none), i64) #12"),
+            "dm_rt_array_extend_bytes decl with captures(none) and #12 missing"
+        );
+        assert!(ir.contains("call void @dm_rt_array_filled_zero("));
+        assert!(ir.contains("call void @llvm.memset.p0.i64("));
+        assert!(ir.contains("call void @dm_rt_array_extend_bytes("));
+        assert!(ir.contains("call void @llvm.assume("));
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        // buf = "ABCDABCD" (len=8): buf[0]='A'(65), buf[3]='D'(68), buf[4]='A'(65), buf[7]='D'(68) -> 8000 + 266 = 8266
+        assert_eq!(out_o0, "0|14|5|30|8266");
+        assert_eq!(out_o3, "0|14|5|30|8266");
+    }
+
+    #[test]
+    fn wave6_preloop_bce_versioning_and_cmov() {
+        let src = r##"
+module Wave6PreloopBceTest
+
+def mark_stride!(mut arr: Array[UInt8], start: Int64, limit: Int64, step: Int64)
+  m = start
+  while m <= limit
+    arr[m] = 0_u8
+    m += step
+  end
+end
+
+def merge_two!(src: Array[Int64], mut dst: Array[Int64], mid: Int64, right: Int64)
+  i = 0
+  j = mid
+  k = 0
+  while i < mid && j < right
+    if src[i] <= src[j]
+      dst[k] = src[i]
+      i += 1
+    else
+      dst[k] = src[j]
+      j += 1
+    end
+    k += 1
+  end
+  while i < mid
+    dst[k] = src[i]
+    i += 1
+    k += 1
+  end
+  while j < right
+    dst[k] = src[j]
+    j += 1
+    k += 1
+  end
+end
+
+def main -> Int64
+  mut sieve = Array[UInt8].filled(20, 1_u8)
+  mark_stride!(mut sieve, 4, 19, 2)
+  mut cnt = 0
+  i = 0
+  while i < 20
+    cnt += sieve[i].to_i64
+    i += 1
+  end
+
+  mut src = Array[Int64].with_capacity(6_u64)
+  src.push!(1)
+  src.push!(4)
+  src.push!(9)
+  src.push!(2)
+  src.push!(3)
+  src.push!(8)
+  mut dst = Array[Int64].filled(6, 0)
+  merge_two!(src, mut dst, 3, 6)
+
+  puts "#{cnt}|#{dst[0]},#{dst[1]},#{dst[2]},#{dst[3]},#{dst[4]},#{dst[5]}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave6 bce ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir wave6 bce ok");
+
+        // Verify `mark_stride!` fast path has 0 OOB abort calls between `while_fast` and `while_slow`
+        let ms_start = ir.find("@dm_fn_mark_stride_bang(").expect("mark_stride present");
+        let ms_end = ir[ms_start..].find("\n}\n").expect("fn end") + ms_start;
+        let ms_ir = &ir[ms_start..ms_end];
+        let fast_pos = ms_ir
+            .find("\nwhile_fast")
+            .expect("mark_stride versioned fast path");
+        let slow_pos = ms_ir
+            .find("\nwhile_slow")
+            .expect("mark_stride versioned slow path");
+        let fast_section = &ms_ir[fast_pos..slow_pos];
+        assert!(
+            !fast_section.contains("@dm_rt_array_oob_abort("),
+            "versioned fast loop in mark_stride! must have 0 OOB abort calls:\n{fast_section}"
+        );
+
+        // Verify `merge_two!` fast path has 0 OOB abort calls and emits !alias.scope / !noalias
+        let mg_start = ir.find("@dm_fn_merge_two_bang(").expect("merge_two present");
+        let mg_end = ir[mg_start..].find("\n}\n").expect("fn end") + mg_start;
+        let mg_ir = &ir[mg_start..mg_end];
+        let mg_fast = mg_ir
+            .find("\nwhile_fast")
+            .expect("merge_two versioned fast path");
+        let mg_slow = mg_ir
+            .find("\nwhile_slow")
+            .expect("merge_two versioned slow path");
+        let mg_fast_section = &mg_ir[mg_fast..mg_slow];
+        assert!(
+            !mg_fast_section.contains("@dm_rt_array_oob_abort("),
+            "versioned fast merge loop must have 0 OOB abort calls:\n{mg_fast_section}"
+        );
+        assert!(
+            mg_fast_section.contains("!alias.scope") && mg_fast_section.contains("!noalias"),
+            "versioned fast merge loop should emit !alias.scope / !noalias:\n{mg_fast_section}"
+        );
+
+        // O0 == O3 correctness
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        assert_eq!(out_o0, "12|1,2,3,4,8,9");
+        assert_eq!(out_o3, "12|1,2,3,4,8,9");
+
+        // Soundness: real OOB triggers slow fallback and STILL ABORTS at -O3!
+        let oob_src = r##"
+module Wave6VersionedOobTest
+
+def mark_stride!(mut arr: Array[UInt8], start: Int64, limit: Int64, step: Int64)
+  m = start
+  while m <= limit
+    arr[m] = 0_u8
+    m += step
+  end
+end
+
+def main -> Int64
+  mut a = Array[UInt8].filled(10, 1_u8)
+  # limit == 10 is out of bounds for len == 10!
+  mark_stride!(mut a, 2, 10, 2)
+  puts "#{a[0]}"
+  0
+end
+"##;
+        let checked_oob = check_str(oob_src).expect("typecheck versioned oob ok");
+        let oob_bin =
+            std::env::temp_dir().join(format!("dm_wave6_ver_oob_{}", std::process::id()));
+        let rt_path = resolve_rust_runtime_lib(Some(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        ))
+        .expect("rt lib");
+        let oob_opts = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        compile_to_native(&checked_oob, &oob_opts, &rt_path, &oob_bin, None, None)
+            .expect("compile versioned oob ok");
+        let status = std::process::Command::new(&oob_bin)
+            .output()
+            .expect("run versioned oob bin");
+        let _ = std::fs::remove_file(&oob_bin);
+        assert!(
+            !status.status.success(),
+            "versioned loop OOB at limit == len MUST take slow path and abort!"
         );
     }
 }

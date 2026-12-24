@@ -331,6 +331,8 @@ declare void @free(ptr) #0
             expected_ty: None,
             mock_builders: HashMap::new(),
             coalesced_array_bounds: HashMap::new(),
+            unchecked_arrays: HashMap::new(),
+            in_versioned_loop: false,
         }
     }
 

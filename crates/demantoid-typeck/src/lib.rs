@@ -4922,7 +4922,7 @@ impl Checker {
                     ExprKind::FieldAccess { base, field, .. }
                         if matches!(field.as_str(), "new" | "with_capacity" | "filled") =>
                     {
-                        if !matches!(callee_ty, Ty::Unknown) {
+                        let ctor_ty = if !matches!(callee_ty, Ty::Unknown) {
                             if generic_subst.is_empty() {
                                 callee_ty
                             } else {
@@ -4931,7 +4931,90 @@ impl Checker {
                         } else {
                             self.resolve_constructor_type(base, field)
                                 .unwrap_or(callee_ty)
+                        };
+                        if field == "filled" {
+                            if let Ty::Array(elem_ty) = ctor_ty.base_ty() {
+                                if args.len() != 2 {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "`Array.filled` expects 2 arguments `(n, val)`, found {}",
+                                            args.len()
+                                        ),
+                                        expr.span,
+                                    ));
+                                    ctor_ty
+                                } else {
+                                    let n_ty = &arg_tys[0];
+                                    if !matches!(n_ty.base_ty(), Ty::Int64 | Ty::UInt64)
+                                        && !n_ty.is_unresolved()
+                                    {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "`Array.filled` length must be `Int64` or `UInt64`, found `{n_ty:?}`"
+                                            ),
+                                            args[0].span,
+                                        ));
+                                    }
+                                    let val_ty = &arg_tys[1];
+                                    let effective_elem = if elem_ty.is_unresolved() {
+                                        val_ty.clone()
+                                    } else {
+                                        if !val_ty.can_coerce_to(elem_ty) {
+                                            self.errors.push(Diagnostic::new(
+                                                format!(
+                                                    "`Array.filled` value type mismatch: expected `{elem_ty:?}`, found `{val_ty:?}`"
+                                                ),
+                                                args[1].span,
+                                            ));
+                                        }
+                                        (**elem_ty).clone()
+                                    };
+                                    if !effective_elem.is_unresolved()
+                                        && self.is_droppable_ty(&effective_elem)
+                                    {
+                                        self.errors.push(Diagnostic::new(
+                                            format!(
+                                                "`Array.filled` requires a copyable (non-droppable) element type, found `{effective_elem:?}`"
+                                            ),
+                                            args[1].span,
+                                        ));
+                                    }
+                                    if elem_ty.is_unresolved() && !effective_elem.is_unresolved() {
+                                        Ty::Array(Box::new(effective_elem))
+                                    } else {
+                                        ctor_ty
+                                    }
+                                }
+                            } else {
+                                ctor_ty
+                            }
+                        } else {
+                            ctor_ty
                         }
+                    }
+                    ExprKind::FieldAccess { field, .. } if field == "extend_bytes!" => {
+                        if args.len() != 1 {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "`Array[UInt8].extend_bytes!` expects 1 argument, found {}",
+                                    args.len()
+                                ),
+                                expr.span,
+                            ));
+                        } else {
+                            let src_ty = &arg_tys[0];
+                            if !matches!(src_ty.base_ty(), Ty::Str | Ty::String | Ty::Bytes)
+                                && !src_ty.is_unresolved()
+                            {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "`Array[UInt8].extend_bytes!` expects `StrView`, `String`, or `Bytes`, found `{src_ty:?}`"
+                                    ),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                        Ty::Unit
                     }
                     ExprKind::FieldAccess { field, .. }
                         if matches!(field.as_str(), "reduce" | "inject")
@@ -6083,6 +6166,7 @@ impl Checker {
                         | "insert!"
                         | "concat"
                         | "resize!"
+                        | "extend_bytes!"
                         | "map"
                         | "flat_map"
                         | "select"
@@ -6514,6 +6598,18 @@ impl Checker {
                 "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
                 "as_bytes" => Ty::Bytes,
                 "clear!" | "push!" | "reverse!" | "resize!" | "each" | "each_with_index" => {
+                    Ty::Unit
+                }
+                "extend_bytes!" => {
+                    self.check_array_receiver_mutable(base, "`.extend_bytes!`", span, env, ctx);
+                    if !matches!(elem.base_ty(), Ty::UInt8) && !elem.is_unresolved() {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "`.extend_bytes!` is only supported on `Array[UInt8]`, found `Array[{elem:?}]`"
+                            ),
+                            span,
+                        ));
+                    }
                     Ty::Unit
                 }
                 "first" | "last" | "pop!" | "sum" => elem.as_ref().clone(),
@@ -7363,6 +7459,63 @@ impl Checker {
                     ));
                 }
             }
+        }
+    }
+
+    fn check_array_receiver_mutable(
+        &mut self,
+        receiver: &Expr,
+        op_desc: &str,
+        span: Span,
+        env: &HashMap<String, VarInfo>,
+        ctx: &FnCtx,
+    ) {
+        if let Some(root_field) = Self::extract_root_field_ref(receiver) {
+            self.check_field_access_uses(root_field, true, span, ctx);
+        }
+        if let Some(root) = Self::extract_mut_target_ident(receiver) {
+            if let Some(info) = env.get(root) {
+                if info.is_immutable_param {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "cannot mutate immutable parameter `{root}` via {op_desc} (MVS rule: declare parameter as `mut {root}: Array[...]` or `take {root}: Array[...]`)"
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn is_droppable_ty(&self, ty: &Ty) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_droppable_ty_inner(ty, &mut visiting)
+    }
+
+    fn is_droppable_ty_inner(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
+        if self.contains_custom_drop(ty) {
+            return true;
+        }
+        match ty.base_ty() {
+            Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) => true,
+            Ty::Option(inner) => self.is_droppable_ty_inner(inner, visiting),
+            Ty::Result(ok, err) => {
+                self.is_droppable_ty_inner(ok, visiting)
+                    || self.is_droppable_ty_inner(err, visiting)
+            }
+            Ty::Tuple(elems) => elems.iter().any(|e| self.is_droppable_ty_inner(e, visiting)),
+            Ty::FixedArray(inner, _) => self.is_droppable_ty_inner(inner, visiting),
+            Ty::Struct { name, .. } => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                self.structs.get(name).is_some_and(|st| {
+                    st.fields
+                        .iter()
+                        .any(|(_, ft, _)| self.is_droppable_ty_inner(ft, visiting))
+                })
+            }
+            _ => false,
         }
     }
 
@@ -10147,5 +10300,59 @@ def ok_array_pop_and_none(mut xs: Array[Int64]) -> Int64
 end
 "#;
         check_str(ok_code).expect("valid Option, Result, and Array.pop!/none? usage must pass");
+    }
+
+    #[test]
+    fn test_wave6_array_filled_and_extend_bytes() {
+        let ok = r#"
+struct Pair
+  a: Int64
+  b: Int64
+end
+
+def ok_filled_and_extend(mut buf: Array[UInt8], sv: StrView, own: String) -> Int64
+  z = Array[Int64].filled(16, 0)
+  b = Array[UInt8].filled(8_u64, 1_u8)
+  f = Array[Float64].filled(4, 0.0)
+  p = Array[Pair].filled(3, Pair.new(a: 1, b: 2))
+  buf.extend_bytes!(sv)
+  buf.extend_bytes!(own)
+  buf.extend_bytes!(buf.as_bytes)
+  z.len.to_i64 + b.len.to_i64 + f.len.to_i64 + p.len.to_i64
+end
+"#;
+        check_str(ok).expect("valid Array.filled and extend_bytes! must pass");
+
+        // Wrong arg count
+        let bad_argc = "def f\n  _a = Array[Int64].filled(10)\nend\n";
+        assert!(check_str(bad_argc).is_err(), "filled with 1 arg must fail");
+
+        // Non-integer length
+        let bad_len = "def f\n  _a = Array[Int64].filled(\"bad\", 0)\nend\n";
+        assert!(check_str(bad_len).is_err(), "filled with Str length must fail");
+
+        // Value type mismatch
+        let bad_val = "def f\n  _a = Array[Int64].filled(4, \"nope\")\nend\n";
+        assert!(check_str(bad_val).is_err(), "filled with mismatched value must fail");
+
+        // Droppable element type rejected
+        let bad_drop = "def f\n  _a = Array[String].filled(4, String.new)\nend\n";
+        assert!(check_str(bad_drop).is_err(), "filled with droppable String must fail");
+
+        // extend_bytes! on non-UInt8 array
+        let bad_elem = "def f(mut xs: Array[Int64])\n  xs.extend_bytes!(\"hi\")\nend\n";
+        assert!(check_str(bad_elem).is_err(), "extend_bytes! on Array[Int64] must fail");
+
+        // extend_bytes! on immutable param
+        let bad_mut = "def f(xs: Array[UInt8])\n  xs.extend_bytes!(\"hi\")\nend\n";
+        assert!(check_str(bad_mut).is_err(), "extend_bytes! on immutable Array[UInt8] must fail");
+
+        // extend_bytes! with wrong argument type
+        let bad_src = "def f(mut xs: Array[UInt8])\n  xs.extend_bytes!(123)\nend\n";
+        assert!(check_str(bad_src).is_err(), "extend_bytes! with Int64 arg must fail");
+
+        // extend_bytes! in no_alloc module
+        let bad_noalloc = "no_alloc\ndef f(mut xs: Array[UInt8])\n  xs.extend_bytes!(\"hi\")\nend\n";
+        assert!(check_str(bad_noalloc).is_err(), "extend_bytes! in no_alloc must fail");
     }
 }

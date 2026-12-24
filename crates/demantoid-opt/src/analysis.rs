@@ -6589,6 +6589,7 @@ fn is_safe_non_capturing_container_mut_method(bty: &Ty, field: &str) -> bool {
                 | "swap!"
                 | "reverse!"
                 | "sort!"
+                | "extend_bytes!"
                 | "push_byte!"
                 | "push_str!"
                 | "push_char!"
