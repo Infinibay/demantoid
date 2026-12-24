@@ -6103,7 +6103,7 @@ impl Checker {
             }
         }
         let mut resolved_sig: Option<FnSig> = None;
-        let inner_ty = match bty.base_ty() {
+        let mut inner_ty = match bty.base_ty() {
             Ty::Struct { name, .. } => self
                 .structs
                 .get(name)
@@ -6516,7 +6516,7 @@ impl Checker {
                 "clear!" | "push!" | "reverse!" | "resize!" | "each" | "each_with_index" => {
                     Ty::Unit
                 }
-                "first" | "last" | "sum" => elem.as_ref().clone(),
+                "first" | "last" | "pop!" | "sum" => elem.as_ref().clone(),
                 "map" | "flat_map" => Ty::Array(Box::new(Ty::Unknown)),
                 "select" | "reject" | "take" | "drop" | "to_a" => Ty::Array(elem.clone()),
                 "count" => Ty::Int64,
@@ -6539,6 +6539,89 @@ impl Checker {
             },
             _ => Ty::Unknown,
         };
+        if matches!(inner_ty, Ty::Unknown) && resolved_sig.is_none() {
+            let narrowed_option_inner = if !safe_nav {
+                if let ExprKind::Ident(name) = &base.kind {
+                    env.get(name)
+                        .and_then(|v| v.original_option_ty.as_ref())
+                        .and_then(|orig| match orig.base_ty() {
+                            Ty::Option(inner) => Some(inner.as_ref().clone()),
+                            _ => None,
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(opt_inner) = narrowed_option_inner {
+                match field {
+                    "some?" | "is_some?" | "none?" | "is_none?" => {
+                        inner_ty = Ty::Bool;
+                    }
+                    "unwrap" | "unwrap_or" => {
+                        inner_ty = opt_inner;
+                    }
+                    "ok?" | "is_ok?" | "err?" | "is_err?" | "unwrap_err" => {
+                        self.errors.push(Diagnostic::new(
+                            format!("cannot call `.{field}` on non-Result type `Option({opt_inner:?})`"),
+                            span,
+                        ));
+                    }
+                    _ => {}
+                }
+            } else {
+                let recv_ty = match bty.base_ty() {
+                    Ty::Option(inner) if safe_nav => inner.base_ty(),
+                    other => other,
+                };
+                let is_known_struct_field = matches!(
+                    recv_ty,
+                    Ty::Struct { name, .. }
+                        if self
+                            .structs
+                            .get(name)
+                            .is_some_and(|st| st.field_map.contains_key(field))
+                );
+                let is_known_trait_method = matches!(
+                    recv_ty,
+                    Ty::Trait(name) | Ty::AnyTrait(name)
+                        if self
+                            .traits
+                            .get(name)
+                            .is_some_and(|t| t.all_methods.contains(field))
+                );
+                if !recv_ty.is_unresolved() && !is_known_struct_field && !is_known_trait_method {
+                    match field {
+                        "unwrap" | "unwrap_or"
+                            if !matches!(recv_ty, Ty::Option(_) | Ty::Result(_, _)) =>
+                        {
+                            self.errors.push(Diagnostic::new(
+                                format!("cannot call `.{field}` on non-Option/Result type `{recv_ty:?}`"),
+                                span,
+                            ));
+                        }
+                        "some?" | "is_some?" | "none?" | "is_none?"
+                            if !matches!(recv_ty, Ty::Option(_)) =>
+                        {
+                            self.errors.push(Diagnostic::new(
+                                format!("cannot call `.{field}` on non-Option type `{recv_ty:?}`"),
+                                span,
+                            ));
+                        }
+                        "ok?" | "is_ok?" | "err?" | "is_err?" | "unwrap_err"
+                            if !matches!(recv_ty, Ty::Result(_, _)) =>
+                        {
+                            self.errors.push(Diagnostic::new(
+                                format!("cannot call `.{field}` on non-Result type `{recv_ty:?}`"),
+                                span,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let res_ty = if safe_nav {
             Ty::Option(Box::new(inner_ty))
         } else {
@@ -9882,5 +9965,187 @@ end
             errs_tg.iter().any(|e| e.message.contains("take_graphemes")),
             "expected take_graphemes removal diagnostic, got: {errs_tg:?}"
         );
+    }
+
+    #[test]
+    fn option_result_methods_rejected_on_non_option_result_types() {
+        // Negative: .unwrap / .unwrap_or on Int64 and Array[Int64].pop!
+        let bad_int_unwrap = r#"
+def bad(x: Int64) -> Int64
+  x.unwrap
+end
+"#;
+        let errs = check_str(bad_int_unwrap).expect_err("Int64.unwrap must fail typecheck");
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("cannot call `.unwrap` on non-Option/Result type")),
+            "expected non-Option/Result diagnostic for Int64.unwrap, got: {errs:?}"
+        );
+
+        let bad_int_unwrap_or = r#"
+def bad(x: Int64) -> Int64
+  x.unwrap_or(0)
+end
+"#;
+        let errs = check_str(bad_int_unwrap_or).expect_err("Int64.unwrap_or must fail typecheck");
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("cannot call `.unwrap_or` on non-Option/Result type")),
+            "expected non-Option/Result diagnostic for Int64.unwrap_or, got: {errs:?}"
+        );
+
+        let bad_pop_unwrap = r#"
+def bad(mut stack: Array[Int64]) -> Int64
+  stack.pop!.unwrap
+end
+"#;
+        let errs =
+            check_str(bad_pop_unwrap).expect_err("Array[Int64].pop!.unwrap must fail typecheck");
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("cannot call `.unwrap` on non-Option/Result type")),
+            "expected non-Option/Result diagnostic for stack.pop!.unwrap, got: {errs:?}"
+        );
+
+        // Negative: Option-only predicates on Int64 and Result
+        for (label, code, expected_method) in [
+            (
+                "Int64.some?",
+                "def bad(x: Int64) -> Bool = x.some?\n",
+                ".some?",
+            ),
+            (
+                "Int64.is_some?",
+                "def bad(x: Int64) -> Bool = x.is_some?\n",
+                ".is_some?",
+            ),
+            (
+                "Int64.none?",
+                "def bad(x: Int64) -> Bool = x.none?\n",
+                ".none?",
+            ),
+            (
+                "Int64.is_none?",
+                "def bad(x: Int64) -> Bool = x.is_none?\n",
+                ".is_none?",
+            ),
+            (
+                "Result.some?",
+                "def bad(r: Result[Int64, String]) -> Bool = r.some?\n",
+                ".some?",
+            ),
+            (
+                "Result.none?",
+                "def bad(r: Result[Int64, String]) -> Bool = r.none?\n",
+                ".none?",
+            ),
+        ] {
+            let errs = check_str(code).expect_err(&format!("{label} must fail typecheck"));
+            assert!(
+                errs.iter().any(|e| e.message.contains(expected_method)
+                    && e.message.contains("non-Option type")),
+                "expected non-Option diagnostic for {label}, got: {errs:?}"
+            );
+        }
+
+        // Negative: Result-only methods on Int64 and Option
+        for (label, code, expected_method) in [
+            ("Int64.ok?", "def bad(x: Int64) -> Bool = x.ok?\n", ".ok?"),
+            (
+                "Int64.is_ok?",
+                "def bad(x: Int64) -> Bool = x.is_ok?\n",
+                ".is_ok?",
+            ),
+            (
+                "Int64.err?",
+                "def bad(x: Int64) -> Bool = x.err?\n",
+                ".err?",
+            ),
+            (
+                "Int64.is_err?",
+                "def bad(x: Int64) -> Bool = x.is_err?\n",
+                ".is_err?",
+            ),
+            (
+                "Int64.unwrap_err",
+                "def bad(x: Int64) -> Int64 = x.unwrap_err\n",
+                ".unwrap_err",
+            ),
+            (
+                "Option.ok?",
+                "def bad(o: Option[Int64]) -> Bool = o.ok?\n",
+                ".ok?",
+            ),
+            (
+                "Option.err?",
+                "def bad(o: Option[Int64]) -> Bool = o.err?\n",
+                ".err?",
+            ),
+            (
+                "Option.unwrap_err",
+                "def bad(o: Option[Int64]) -> Int64 = o.unwrap_err\n",
+                ".unwrap_err",
+            ),
+        ] {
+            let errs = check_str(code).expect_err(&format!("{label} must fail typecheck"));
+            assert!(
+                errs.iter().any(|e| e.message.contains(expected_method)
+                    && e.message.contains("non-Result type")),
+                "expected non-Result diagnostic for {label}, got: {errs:?}"
+            );
+        }
+
+        // Negative: safe navigation unwrapping Option[Int64] then calling .unwrap on Int64
+        let bad_safe_nav_unwrap = r#"
+def bad(o: Option[Int64]) -> Option[Int64]
+  o&.unwrap
+end
+"#;
+        let errs =
+            check_str(bad_safe_nav_unwrap).expect_err("Option[Int64]&.unwrap must fail typecheck");
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("cannot call `.unwrap` on non-Option/Result type")),
+            "expected non-Option/Result diagnostic for o&.unwrap, got: {errs:?}"
+        );
+
+        // Positive: Option[T], narrowed Option[T], Result[T, E], Array[T].pop!, Array[T].none?
+        let ok_code = r#"
+def ok_option(o: Option[Int64]) -> Int64
+  a: Bool = o.some?
+  b: Bool = o.is_some?
+  c: Bool = o.none?
+  d: Bool = o.is_none?
+  v1: Int64 = o.unwrap_or(0)
+  v2: Int64 = if o.some? then o.unwrap else 0 end
+  _ = (a, b, c, d)
+  v1 + v2
+end
+
+def ok_option_guard(o: Option[Int64]) -> Int64
+  return 0 if o.none?
+  o.unwrap
+end
+
+def ok_result(r: Result[Int64, String]) -> Int64
+  a: Bool = r.ok?
+  b: Bool = r.is_ok?
+  c: Bool = r.err?
+  d: Bool = r.is_err?
+  _ = (a, b, c, d)
+  if r.err?
+    _e: String = r.unwrap_err
+    return r.unwrap_or(0)
+  end
+  r.unwrap
+end
+
+def ok_array_pop_and_none(mut xs: Array[Int64]) -> Int64
+  no_neg: Bool = xs.none? { |x| x < 0 }
+  top: Int64 = xs.pop!
+  if no_neg then top else 0 end
+end
+"#;
+        check_str(ok_code).expect("valid Option, Result, and Array.pop!/none? usage must pass");
     }
 }
