@@ -1703,4 +1703,522 @@ end
         assert!(!analysis.fn_info["mutate_inner"].readonly_params.contains("a"));
         assert!(!analysis.fn_info["forward_to_mutator"].readonly_params.contains("a"));
     }
+
+    fn count_nsw_incs_in_fn(prog: &Program, fn_name: &str, spans: &std::collections::HashSet<Span>) -> usize {
+        fn count_stmts(stmts: &[Stmt], spans: &std::collections::HashSet<Span>) -> usize {
+            let mut n = 0usize;
+            for s in stmts {
+                if spans.contains(&s.span) {
+                    n += 1;
+                }
+                match &s.kind {
+                    StmtKind::While { body, .. } | StmtKind::For { body, .. } | StmtKind::Defer(body) => {
+                        n += count_stmts(body, spans);
+                    }
+                    StmtKind::Expr(e) => n += count_expr(e, spans),
+                    _ => {}
+                }
+            }
+            n
+        }
+        fn count_expr(e: &Expr, spans: &std::collections::HashSet<Span>) -> usize {
+            match &e.kind {
+                ExprKind::If {
+                    then_branch,
+                    elsifs,
+                    else_branch,
+                    ..
+                } => {
+                    let mut n = count_stmts(then_branch, spans);
+                    for (_, b) in elsifs {
+                        n += count_stmts(b, spans);
+                    }
+                    if let Some(eb) = else_branch {
+                        n += count_stmts(eb, spans);
+                    }
+                    n
+                }
+                ExprKind::Match { arms, .. } => {
+                    arms.iter().map(|a| count_stmts(&a.body, spans)).sum()
+                }
+                _ => 0,
+            }
+        }
+        let f = find_fn(prog, fn_name).unwrap_or_else(|| panic!("missing fn {fn_name}"));
+        count_stmts(fn_body_stmts(f), spans)
+    }
+
+    #[test]
+    fn generalized_non_wrapping_inc_spans_positive_and_negative_soundness() {
+        let src = r#"
+module Wave5NswTest
+
+# --- POSITIVE CASES ---
+
+# 1. `<=` loop with constant local bound (sieve main pattern)
+def le_const_bound -> Int64
+  limit = 10_000
+  acc = 0
+  i = 0
+  while i <= limit
+    acc += i
+    i += 1
+  end
+  acc
+end
+
+# 2. `<=` loop with verified contract bound
+verified def le_verified_bound(limit: Int64) -> Int64
+  requires limit >= 0 && limit < 1_000_000
+  acc = 0
+  i = 0
+  while i <= limit
+    acc += i
+    i += 1
+  end
+  acc
+end
+
+# 3. `<=` loop with arbitrary limit, proven safe by unconditional `arr[i]` before `i += 1` (sieve pattern)
+def le_array_indexed(limit: Int64, mut arr: Array[UInt8]) -> Int64
+  i = 0
+  while i <= limit
+    arr[i] = 1_u8
+    i += 1
+  end
+  i
+end
+
+# 4. Constant non-unit stride `i += 8` with constant local bound (crc32_bitops pattern)
+def stride8_const_bound(buf: Array[UInt8]) -> Int64
+  buf_len = 1024
+  acc = 0
+  i = 0
+  while i < buf_len
+    acc += buf[i].to_i64
+    i += 8
+  end
+  acc
+end
+
+# 5. Base64 pattern: `while i + 3 <= len` with `i += 3` and `o += 4` proven by `src[i..i+2]` & `dst[o..o+3]`
+def base64_strides(src: Array[UInt8], mut dst: Array[UInt8]) -> Int64
+  len = src.len
+  i = 0
+  o = 0
+  while i + 3 <= len
+    v = src[i].to_i64 + src[i + 1].to_i64 + src[i + 2].to_i64
+    dst[o] = (v & 255).to_u8
+    dst[o + 1] = 0_u8
+    dst[o + 2] = 0_u8
+    dst[o + 3] = 0_u8
+    i += 3
+    o += 4
+  end
+  o
+end
+
+# 6. `while i + 4 <= limit` with bounded constant limit (no array indexing needed)
+def plus_const_le_bounded -> Int64
+  limit = 4096
+  acc = 0
+  i = 0
+  while i + 4 <= limit
+    acc += i
+    i += 4
+  end
+  acc
+end
+
+# 7. Multi-latch / conditional increments (mergesort + state_machine patterns)
+def mergesort_multi_latch(src: Array[Int64], mut dst: Array[Int64], mid: Int64, right: Int64) -> Int64
+  i = 0
+  j = mid
+  k = 0
+  while i < mid && j < right
+    if src[i] <= src[j]
+      dst[k] = src[i]
+      i += 1
+    else
+      dst[k] = src[j]
+      j += 1
+    end
+    k += 1
+  end
+  k
+end
+
+def state_machine_multi_latch(buf: Array[UInt8]) -> Int64
+  total_len = 1024
+  count = 0
+  i = 0
+  while i < total_len
+    c = buf[i]
+    if c == 32_u8
+      i += 1
+      next
+    end
+    if c == 92_u8 && i + 1 < total_len
+      i += 2
+    elsif c == 47_u8
+      i += 1
+      while i < total_len && buf[i] != 10_u8
+        i += 1
+      end
+    else
+      i += 1
+    end
+    count += 1
+  end
+  count
+end
+
+# --- NEGATIVE SOUNDNESS CASES (MUST NOT BE MARKED `nsw`!) ---
+
+# N1. Unbounded `while i <= limit` with NO array index: if `limit == Int64::MAX`, `i += 1` wraps!
+def neg_le_unbounded(limit: Int64) -> Int64
+  acc = 0
+  i = 0
+  while i <= limit
+    acc += i
+    i += 1
+  end
+  acc
+end
+
+# N2. Unbounded `while i < n` with stride 8 and NO array index: if `n == Int64::MAX`, `i += 8` wraps!
+def neg_stride8_unbounded(n: Int64) -> Int64
+  acc = 0
+  i = 0
+  while i < n
+    acc += i
+    i += 8
+  end
+  acc
+end
+
+# N3. Double increment in unbounded `while i < n`: 1st `i += 1` is safe, 2nd `i += 1` can wrap!
+def neg_double_inc_unbounded(n: Int64) -> Int64
+  i = 0
+  while i < n
+    i += 1
+    i += 1
+  end
+  i
+end
+
+# N4. Arbitrary reassignment before `i += 1`: `i` may be `Int64::MAX`!
+def neg_reassigned_before_inc(n: Int64, other: Int64) -> Int64
+  i = 0
+  while i < n
+    i = other
+    i += 1
+  end
+  i
+end
+
+# N5. Runtime variable step: `i += step` can overflow!
+def neg_runtime_step(n: Int64, step: Int64) -> Int64
+  i = 0
+  while i < n
+    i += step
+  end
+  i
+end
+
+# N6. Unbounded `while i + 3 <= n` with NO array index: if `n == Int64::MAX`, `i + 3` wraps!
+def neg_plus_const_unbounded(n: Int64) -> Int64
+  acc = 0
+  i = 0
+  while i + 3 <= n
+    acc += i
+    i += 3
+  end
+  acc
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let mut cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        cfg.runtime_contracts = false;
+        let (opt, analysis, _) = optimize_program(&checked, &cfg);
+        let spans = &analysis.non_wrapping_inc_spans;
+
+        // Positive assertions
+        assert_eq!(count_nsw_incs_in_fn(&opt.program, "le_const_bound", spans), 1);
+        assert_eq!(count_nsw_incs_in_fn(&opt.program, "le_verified_bound", spans), 1);
+        assert_eq!(count_nsw_incs_in_fn(&opt.program, "le_array_indexed", spans), 1);
+        assert_eq!(count_nsw_incs_in_fn(&opt.program, "stride8_const_bound", spans), 1);
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "base64_strides", spans),
+            2,
+            "both `i += 3` and `o += 4` should be proven non-wrapping"
+        );
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "plus_const_le_bounded", spans),
+            1
+        );
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "mergesort_multi_latch", spans),
+            3,
+            "all 3 increments (`i += 1`, `j += 1`, `k += 1`) should be proven non-wrapping"
+        );
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "state_machine_multi_latch", spans),
+            5,
+            "all 5 `i` increments (including nested `while` and `i += 2`) should be proven non-wrapping"
+        );
+
+        // Negative soundness assertions
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "neg_le_unbounded", spans),
+            0,
+            "unbounded `while i <= limit` MUST NOT mark `i += 1` nsw"
+        );
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "neg_stride8_unbounded", spans),
+            0,
+            "unbounded `while i < n` with `i += 8` MUST NOT mark nsw"
+        );
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "neg_double_inc_unbounded", spans),
+            1,
+            "only the 1st `i += 1` is safe; the 2nd `i += 1` MUST NOT be marked nsw"
+        );
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "neg_reassigned_before_inc", spans),
+            0,
+            "reassigned `i = other; i += 1` MUST NOT be marked nsw"
+        );
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "neg_runtime_step", spans),
+            0,
+            "runtime `i += step` MUST NOT be marked nsw"
+        );
+        assert_eq!(
+            count_nsw_incs_in_fn(&opt.program, "neg_plus_const_unbounded", spans),
+            0,
+            "unbounded `while i + 3 <= n` without array index MUST NOT mark `i += 3` nsw"
+        );
+    }
+
+    #[test]
+    fn noalias_self_copy_mono_and_non_capturing_params_soundness() {
+        let src = r#"
+module Wave5AliasCaptureTest
+
+extern_spec("c_ext")
+  def c_sink(p: Array[Int64]) -> Int64
+end
+
+struct Vec2
+  x: Int64
+  y: Int64
+end
+
+impl Vec2
+  def make(x: Int64, y: Int64) -> Vec2
+    Vec2.new(x: x, y: y)
+  end
+
+  def norm2 -> Int64
+    @x * @x + @y * @y
+  end
+
+  def scale!(k: Int64)
+    @x *= k
+    @y *= k
+  end
+
+  def add_disjoint!(other: Vec2)
+    @x += other.x
+    @y += other.y
+  end
+
+  def add_aliased!(other: Vec2)
+    @x += other.x
+    @y += other.y
+  end
+
+  def outer_aliased!(other: Vec2)
+    self.inner_aliased!(other)
+  end
+
+  def inner_aliased!(other: Vec2)
+    @x += other.x
+  end
+
+  def leak_self_addr -> RawPtr
+    Mem.addr_of(self)
+  end
+
+  def call_clean_helper -> Int64
+    self.norm2
+  end
+
+  def call_leaking_helper -> RawPtr
+    self.leak_self_addr
+  end
+end
+
+def sum_arr(a: Array[Int64]) -> Int64
+  acc = 0
+  i = 0
+  while i < a.len
+    acc += a[i]
+    i += 1
+  end
+  acc
+end
+
+def push_val!(mut a: Array[Int64], v: Int64)
+  a.push!(v)
+end
+
+def forward_clean(a: Array[Int64]) -> Int64
+  sum_arr(a)
+end
+
+def capture_via_addr_of(mut x: Int64) -> RawPtr
+  Mem.addr_of(mut x)
+end
+
+def capture_via_as_ptr(a: Array[Int64]) -> RawPtr
+  a.as_ptr
+end
+
+def capture_via_ffi(a: Array[Int64]) -> Int64
+  c_ext.c_sink(a)
+end
+
+def forward_to_ffi(a: Array[Int64]) -> Int64
+  capture_via_ffi(a)
+end
+
+def raw_ptr_param(p: RawPtr) -> RawPtr
+  p
+end
+
+trusted(reason: "unsafe") def trusted_fn(mut a: Array[Int64]) -> Int64
+  a.len
+end
+
+def generic_swap[T](mut a: T, mut b: T)
+  tmp = a
+  a = b
+  b = tmp
+end
+
+def main -> Int64
+  mut v1 = Vec2.make(1, 2)
+  mut v2 = Vec2.make(3, 4)
+  _n = v1.norm2
+  v1.scale!(2)
+  v1.add_disjoint!(v2)
+  v1.add_aliased!(v1)
+  v1.outer_aliased!(v1)
+  _c = v1.call_clean_helper
+  _l = v1.call_leaking_helper
+
+  mut arr = [1, 2, 3]
+  _s = forward_clean(arr)
+  push_val!(mut arr, 4)
+  _p1 = capture_via_as_ptr(arr)
+  _f = forward_to_ffi(arr)
+  _t = trusted_fn(mut arr)
+
+  mut x = 10
+  mut y = 20
+  generic_swap(mut x, mut y)
+  _p2 = capture_via_addr_of(mut x)
+  _p3 = raw_ptr_param(_p2)
+  0
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let (_, analysis, _) = optimize_program(&checked, &cfg);
+
+        // 1. Static constructor: `self_nonnull`, `self_noalias`, `self_non_capturing` all false!
+        let make_info = &analysis.fn_info["Vec2::make"];
+        assert!(!make_info.self_nonnull);
+        assert!(!make_info.self_noalias);
+        assert!(!make_info.self_non_capturing);
+
+        // 2. Clean instance methods: `self_noalias` and `self_non_capturing` true!
+        let norm2 = &analysis.fn_info["Vec2::norm2"];
+        assert!(norm2.self_nonnull);
+        assert!(norm2.self_noalias);
+        assert!(norm2.self_non_capturing);
+
+        let scale = &analysis.fn_info["Vec2::scale!"];
+        assert!(scale.self_noalias);
+        assert!(scale.self_non_capturing);
+
+        let add_disjoint = &analysis.fn_info["Vec2::add_disjoint!"];
+        assert!(add_disjoint.self_noalias);
+        assert!(add_disjoint.self_non_capturing);
+        assert!(add_disjoint.is_param_non_capturing("other"));
+
+        let clean_helper = &analysis.fn_info["Vec2::call_clean_helper"];
+        assert!(clean_helper.self_noalias);
+        assert!(clean_helper.self_non_capturing);
+
+        // 3. Aliased mutating methods (direct + transitive): `self_noalias` MUST be false!
+        assert!(!analysis.fn_info["Vec2::add_aliased!"].self_noalias);
+        assert!(!analysis.fn_info["Vec2::outer_aliased!"].self_noalias);
+        assert!(!analysis.fn_info["Vec2::inner_aliased!"].self_noalias);
+
+        // 4. `Mem.addr_of(self)` (direct + interprocedural): `self_non_capturing` & `self_noalias` MUST be false!
+        let leak_self = &analysis.fn_info["Vec2::leak_self_addr"];
+        assert!(!leak_self.self_non_capturing);
+        assert!(!leak_self.self_noalias);
+        assert!(!analysis.fn_info["Vec2::call_leaking_helper"].self_non_capturing);
+
+        // 5. Non-capturing params (positive): Borrow, Mut (with safe container `push!`), interprocedural clean forward.
+        assert!(analysis.fn_info["sum_arr"].is_param_non_capturing("a"));
+        assert!(analysis.fn_info["forward_clean"].is_param_non_capturing("a"));
+        assert!(analysis.fn_info["push_val!"].is_param_non_capturing("a"));
+        assert!(analysis.fn_info["push_val!"].is_mut_param_noalias("a"));
+
+        // 6. Capturing params (negative): `Mem.addr_of`, `as_ptr`, `extern_spec`/FFI (direct + forwarded), `RawPtr`, `trusted`.
+        assert!(!analysis.fn_info["capture_via_addr_of"].is_param_non_capturing("x"));
+        assert!(!analysis.fn_info["capture_via_as_ptr"].is_param_non_capturing("a"));
+        assert!(!analysis.fn_info["capture_via_ffi"].is_param_non_capturing("a"));
+        assert!(!analysis.fn_info["forward_to_ffi"].is_param_non_capturing("a"));
+        assert!(!analysis.fn_info["raw_ptr_param"].is_param_non_capturing("p"));
+        assert!(!analysis.fn_info["trusted_fn"].is_param_non_capturing("a"));
+
+        // 7. Generic `Copy`-monomorphized function: preserves `noalias_mut_params` and `non_capturing_params`!
+        let swap_cm = analysis
+            .copy_mono_fn_info
+            .get("generic_swap")
+            .expect("generic_swap copy_mono_fn_info");
+        assert!(swap_cm.is_mut_param_noalias("a"));
+        assert!(swap_cm.is_mut_param_noalias("b"));
+        assert!(swap_cm.is_param_non_capturing("a"));
+        assert!(swap_cm.is_param_non_capturing("b"));
+
+        // 8. Defense-in-depth: aliased generic call strips `noalias_mut_params` in BOTH `fn_info` and `copy_mono_fn_info`!
+        let mut aliased = checked.clone();
+        aliased.program = demantoid_parser::parse_str(
+            r#"
+module GenericAlias
+def generic_swap[T](mut a: T, mut b: T)
+  tmp = a
+  a = b
+  b = tmp
+end
+def bad -> Unit
+  mut x = 1
+  generic_swap(mut x, mut x)
+end
+"#,
+        )
+        .expect("parse generic aliased");
+        let (_, aliased_an, _) = optimize_program(&aliased, &cfg);
+        assert!(aliased_an.fn_info["generic_swap"].noalias_mut_params.is_empty());
+        assert!(aliased_an.copy_mono_fn_info["generic_swap"]
+            .noalias_mut_params
+            .is_empty());
+    }
 }
