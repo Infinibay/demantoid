@@ -3820,6 +3820,9 @@ declare void @llvm.assume(i1)"#
                     info.is_nofree = false;
                     info.is_nosync = false;
                     info.readonly_params.clear();
+                    info.self_noalias = false;
+                    info.self_non_capturing = false;
+                    info.non_capturing_params.clear();
                     if info.inline_hint == InlineHint::AlwaysInline {
                         info.inline_hint = InlineHint::InlineHint;
                     }
@@ -3885,16 +3888,27 @@ declare void @llvm.assume(i1)"#
                 if self_nonnull {
                     let sty = self.owner_cgty(o);
                     let da = self.ptr_deref_align_attrs(&sty);
-                    let rw = if !has_rt_contracts
+                    let mut attrs = Vec::new();
+                    if !has_rt_contracts && opt_info.as_ref().is_some_and(|i| i.self_noalias) {
+                        attrs.push("noalias".to_string());
+                    }
+                    if !has_rt_contracts
                         && opt_info
                             .as_ref()
                             .is_some_and(|i| i.purity == Purity::ReadOnly)
                     {
-                        " readonly"
+                        attrs.push("readonly".to_string());
                     } else {
-                        " writable"
-                    };
-                    sig_parts.push(format!("ptr{rw} noundef {da} %self"));
+                        attrs.push("writable".to_string());
+                    }
+                    if !has_rt_contracts
+                        && opt_info.as_ref().is_some_and(|i| i.self_non_capturing)
+                    {
+                        attrs.push("captures(none)".to_string());
+                    }
+                    attrs.push("noundef".to_string());
+                    attrs.push(da);
+                    sig_parts.push(format!("ptr {} %self", attrs.join(" ")));
                     self.stats.deref_nonnull_params += 1;
                 } else {
                     sig_parts.push("ptr noundef %self".to_string());
@@ -3930,6 +3944,13 @@ declare void @llvm.assume(i1)"#
                             attrs.push("noalias".to_string());
                         }
                         attrs.push("readonly".to_string());
+                    }
+                    if !has_rt_contracts
+                        && opt_info
+                            .as_ref()
+                            .is_some_and(|i| i.is_param_non_capturing(pname))
+                    {
+                        attrs.push("captures(none)".to_string());
                     }
                     attrs.push("noundef".to_string());
                     attrs.push(self.ptr_deref_align_attrs(pty));
@@ -25438,11 +25459,11 @@ end
         assert!(ir.contains("nofree"));
         assert!(ir.contains("nosync"));
         assert!(ir.contains(
-            "define internal noundef double @dm_fn_norm2_vec(ptr noalias readonly noundef nonnull dereferenceable(16) align 8 %arg_v)"
+            "define internal noundef double @dm_fn_norm2_vec(ptr noalias readonly captures(none) noundef nonnull dereferenceable(16) align 8 %arg_v)"
         ));
         assert!(ir.contains("memory(read)"));
         assert!(ir.contains(
-            "define internal void @dm_fn_bump_both(ptr noalias writable noundef nonnull dereferenceable(8) align 8 %arg_a, ptr noalias writable noundef nonnull dereferenceable(8) align 8 %arg_b)"
+            "define internal void @dm_fn_bump_both(ptr noalias writable captures(none) noundef nonnull dereferenceable(8) align 8 %arg_a, ptr noalias writable captures(none) noundef nonnull dereferenceable(8) align 8 %arg_b)"
         ));
         assert!(ir.contains(
             "define internal void @dm_fn_make_vec(ptr noalias noundef writable captures(none) initializes((0, 16)) nonnull dereferenceable(16) align 8 %_ret,"
@@ -29756,10 +29777,10 @@ end
         );
         assert!(ir.contains("str_sso") && ir.contains("str_ext"));
 
-        // 2. Recursive readonly function gets `noalias readonly` on borrowed Array param
+        // 2. Recursive readonly function gets `noalias readonly captures(none)` on borrowed Array param
         assert!(
-            ir.contains("define internal noundef i64 @dm_fn_eval_expr(ptr noalias readonly noundef nonnull dereferenceable(32) align 8 %arg_arena,"),
-            "recursive readonly fn should get `noalias readonly` on borrowed Array param"
+            ir.contains("define internal noundef i64 @dm_fn_eval_expr(ptr noalias readonly captures(none) noundef nonnull dereferenceable(32) align 8 %arg_arena,"),
+            "recursive readonly fn should get `noalias readonly captures(none)` on borrowed Array param"
         );
 
         let out_o0 = compile_and_run_v02(
@@ -29868,6 +29889,12 @@ struct Pair
   b: Int64
 end
 
+impl Pair
+  def sum -> Int64
+    self.a + self.b
+  end
+end
+
 def make_pair(x: Int64, y: Int64) -> Pair
   Pair.new(a: x, b: y)
 end
@@ -29884,12 +29911,13 @@ end
 def main -> Int64
   mut p = make_pair(10, 20)
   bump_pair!(mut p)
+  s = p.sum
   packed = pack_hi_lo(5, 42)
   mut arr = Array[Int64].with_capacity(4_u64)
   arr.push!(p.a)
   arr.push!(p.b)
   n = arr.len
-  puts "#{arr[0]}|#{arr[1]}|#{packed}|#{n}"
+  puts "#{arr[0]}|#{arr[1]}|#{s}|#{packed}|#{n}"
   0
 end
 "##;
@@ -29901,7 +29929,8 @@ end
         .expect("ir wave5 attrs ok");
 
         assert!(ir.contains("writable captures(none) initializes((0, 16))"));
-        assert!(ir.contains("ptr noalias writable noundef nonnull dereferenceable(16) align 8 %arg_p"));
+        assert!(ir.contains("ptr noalias readonly captures(none) noundef nonnull dereferenceable(16) align 8 %self"));
+        assert!(ir.contains("ptr noalias writable captures(none) noundef nonnull dereferenceable(16) align 8 %arg_p"));
         assert!(ir.contains("attributes #12 = { nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }"));
         assert!(ir.contains("declare void @dm_array_push(ptr captures(none), ptr readonly captures(none)) #12"));
         assert!(ir.contains("getelementptr inbounds nuw %struct.Pair,"));
@@ -29924,8 +29953,8 @@ end
             src,
             CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
         );
-        assert_eq!(out_o0, "11|22|327722|2");
-        assert_eq!(out_o3, "11|22|327722|2");
+        assert_eq!(out_o0, "11|22|33|327722|2");
+        assert_eq!(out_o3, "11|22|33|327722|2");
     }
 
     #[test]
