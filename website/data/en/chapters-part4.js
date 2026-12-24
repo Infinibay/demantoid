@@ -13,34 +13,44 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
     title: "First-Class Safe C FFI and TCB Audit (`dm audit`)",
     shortTitle: "C FFI & TCB Audit",
     level: "Advanced",
-    readMinutes: 14,
+    readMinutes: 15,
+    cardSummary:
+      "Call C11 libraries at zero overhead with exact C ABI layouts, zero-allocation C strings, deterministic RAII handle wrappers, and machine-auditable TCB reports.",
     summary:
-      "Native interoperability with C11 libraries at zero overhead: auditable TCB boundary, `#[repr(C)]` ABI, zero-allocation `ffi.CStr`, `extern_spec` with `as` aliases and `ensures` contracts, RAII wrappers (`impl Drop`/`defer`), real `dm check` diagnostics, and `dm audit --json` reporting.",
+      "Native interoperability with C11 libraries at zero overhead: auditable TCB boundary, `#[repr(C)]` ABI, zero-allocation `String.as_cstr`, `extern_spec` with `as` aliases and `ensures` contracts, RAII wrappers (`impl Drop`/`defer`), real `dm check` diagnostics, and `dm audit --json` CI gates.",
     badges: ["C FFI", "#[repr(C)]", "trusted", "dm audit"],
     sections: [
       {
         id: "frontera-tcb",
-        title: "The TCB (*Trusted Computing Base*) Boundary Model",
+        title: "The TCB Boundary Model (`extern_spec` + `trusted`)",
         blocks: [
           {
-            type: "p",
-            text: "Every systems language needs to call existing C code (POSIX, OpenSSL, SQLite3, hardware drivers, or in-house C11 libraries). The classic problem is that a single C call outside the compiler's model can introduce *buffer overflows*, memory leaks, or *use-after-free* bugs buried deep inside thousands of lines of code."
+            type: "concept",
+            why: "C libraries live outside Demantoid's type, MVS, and formal verification guarantees—one unchecked call can hide buffer overflows, leaks, or use-after-free bugs.",
+            when: "Use `extern_spec` for every C symbol you bind and wrap only the narrowest call site crossing into C or MMIO inside `trusted(reason: \"...\")`.",
+            how: "`dm audit` walks the entire import graph, lists every `extern_spec` and `trusted` block with its `reason:`, and hashes the trust surface into `specs.lock`."
           },
           {
             type: "p",
-            text: "Demantoid solves this with an **explicit TCB (*Trusted Computing Base*) boundary model**: every surface the formal verifier cannot prove on its own is isolated behind **two and only two auditable mechanisms**:"
+            text: "Demantoid isolates every surface that the formal verifier cannot prove on its own behind **two and only two auditable mechanisms**:"
           },
           {
             type: "list",
             ordered: false,
             items: [
-              "**`extern_spec(\"lib\", link: \"...\")`:** declares the exact signature, real C symbol (`as \"c_sym\"`), library to link, and optional postconditions (`ensures`) that the C code promises to uphold.",
-              "**`trusted(reason: \"...\") do ... end` (or `trusted(reason: \"...\")` function):** encapsulates the exact call to external code or physical MMIO registers, requiring the author to document *why* C's preconditions hold at that call site."
+              "**`extern_spec(\"lib\", link: \"...\")`:** declares the exact C signature, real linker symbol (`as \"c_sym\"`), optional library to auto-link, and optional `ensures` postconditions.",
+              "**`trusted(reason: \"...\") do ... end` (or `trusted(reason: \"...\")` function):** marks the exact call into external code and requires a human-readable justification explaining *why* C's preconditions hold."
             ]
           },
           {
             type: "p",
-            text: "Unlike traditional `unsafe` blocks, **the TCB boundary is machine-auditable**: `dm audit` walks the entire imported module graph, enumerates every `extern_spec`, `trusted_block`, and `trusted_fn` along with its `reason:`, and computes a SHA-256 cryptographic fingerprint (`specs.lock`) so CI immediately catches any unapproved expansion of the trust surface."
+            text: "Start with the smallest possible FFI call: binding `hypot` from the standard math library `libm`. Notice how `link: \"m\"` automatically passes `-lm` to the linker without manual CLI flags:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Minimal first C call: `libm.hypot` with module-scoped auto-link",
+            code: "module FirstCInterop\n\n# 1. Declare the C function; `link: \"m\"` auto-links `-lm` for this module only\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\n# 2. Isolate the single C call inside a minimal, justified `trusted` block\npub def hypotenuse(a: Float64, b: Float64) -> Float64\n  trusted(reason: \"libm hypot is pure IEEE-754 math with no pointers or side effects\") do\n    libm.c_hypot(a, b)\n  end\nend\n\ndef main\n  puts \"hypot(3, 4) = #{hypotenuse(3.0, 4.0)}\"  # => 5.0\nend"
           },
           {
             type: "callout",
@@ -52,11 +62,17 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
       },
       {
         id: "abi-c-y-repr-c",
-        title: "C11 ABI, `#[repr(C)]` Layouts, and Zero-Allocation `ffi.CStr`",
+        title: "C11 ABI, `#[repr(C)]`, and Zero-Alloc `String.as_cstr`",
         blocks: [
           {
+            type: "concept",
+            why: "The compiler may reorder fields in normal structs, and borrowed `StrView` slices are not guaranteed to end with `\\0`—passing either blindly to C causes silent corruption.",
+            when: "Annotate every struct shared with C using `#[repr(C)]`, and call `.as_cstr` on an owned `String` (or convert `StrView` via `.to_string.as_cstr`) whenever C expects `const char *`.",
+            how: "`#[repr(C)]` fixes C11 field order and alignment (`Mem.size_of[T]()`), while every owned `String` keeps a native trailing `\\0` byte so `.as_cstr -> ffi.CStr` runs in O(1) with 0 allocations."
+          },
+          {
             type: "p",
-            text: "To exchange data with C with zero serialization and zero overhead, Demantoid guarantees exact binary correspondence with standard C11 types (`<stdint.h>` and `<stddef.h>`) and preserves field ordering and alignment on any struct annotated with `#[repr(C)]`:"
+            text: "Demantoid guarantees exact binary correspondence with standard C11 types (`<stdint.h>` and `<stddef.h>`) with zero serialization overhead:"
           },
           {
             type: "table",
@@ -78,8 +94,12 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             ]
           },
           {
+            type: "h3",
+            text: "1. Passing and Mutating `#[repr(C)]` Structs"
+          },
+          {
             type: "p",
-            text: "A key Demantoid design decision is that owned `String` values always maintain a **native trailing `\\0` byte** in their memory layout (inline SSO, `.rodata` Static, ARC Heap, and Region). Therefore, calling `owned.as_cstr -> ffi.CStr` passes a valid `const char *` to C in **O(1) with 0 allocations (`malloc`) and 0 copies**. Because `StrView` slices are not guaranteed NUL-terminated, `.as_cstr` is forbidden on `StrView` — convert to an owned `String` first (`owned = label.to_string; owned.as_cstr`)."
+            text: "Annotate structs with `#[repr(C)]` to share them directly by value or by mutable pointer (`mut v: Vec2C`) with zero copies:"
           },
           {
             type: "compare",
@@ -88,79 +108,133 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             leftCode: "#include <stdint.h>\n\ntypedef struct DmDemoVec2 {\n  double x;\n  double y;\n} DmDemoVec2;\n\ndouble vec2_dot(const DmDemoVec2 *a, const DmDemoVec2 *b) {\n  return a->x * b->x + a->y * b->y;\n}\n\nvoid vec2_scale(DmDemoVec2 *v, double factor) {\n  v->x *= factor;\n  v->y *= factor;\n}\n\nDmDemoVec2 vec2_add(const DmDemoVec2 *a, const DmDemoVec2 *b) {\n  DmDemoVec2 out = { a->x + b->x, a->y + b->y };\n  return out;\n}",
             rightTitle: "Equivalent Demantoid declaration (.dm)",
             rightLang: "dm",
-            rightCode: "#[repr(C)]\nstruct Vec2C\n  x: Float64\n  y: Float64\nend\n\nextern_spec(\"counter_c\")\n  def dot(a: Vec2C, b: Vec2C) -> Float64 as \"vec2_dot\"\n  def scale!(mut v: Vec2C, factor: Float64) as \"vec2_scale\"\n  def add_vec(a: Vec2C, b: Vec2C) -> Vec2C as \"vec2_add\"\nend\n\n# `scale!` mutates the struct in place via a C pointer with zero copies;\n# `add_vec` passes the 16-byte `Vec2C` by ABI value."
+            rightCode: "#[repr(C)]\nstruct Vec2C\n  x: Float64\n  y: Float64\nend\n\nextern_spec(\"counter_c\")\n  def dot(a: Vec2C, b: Vec2C) -> Float64 as \"vec2_dot\"\n  def scale!(mut v: Vec2C, factor: Float64) as \"vec2_scale\"\n  def add_vec(a: Vec2C, b: Vec2C) -> Vec2C as \"vec2_add\"\nend\n\n# `scale!` mutates `Vec2C` in place via a C pointer with zero copies;\n# `add_vec` returns the 16-byte `Vec2C` directly by ABI value."
+          },
+          {
+            type: "h3",
+            text: "2. Zero-Alloc `String.as_cstr` vs `StrView.to_string.as_cstr`"
+          },
+          {
+            type: "p",
+            text: "Every owned `String` (inline SSO, `.rodata` Static, ARC Heap, and Region) maintains a **native trailing `\\0` byte**. Because a `StrView` can be a sub-slice ending mid-buffer, calling `.as_cstr` on `StrView` is rejected at compile time—materialize an owned `String` first:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Passing owned `String` (0 alloc) vs borrowed `StrView` to C `const char *`",
+            code: "import std.os.ffi\n\nextern_spec(\"libc\")\n  def c_strlen(s: ffi.CStr) -> Size as \"strlen\"\nend\n\n# Case A: Owned `String` -> O(1), 0 allocations (already NUL-terminated)\npub def len_owned(name: String) -> Size\n  trusted(reason: \"owned String always carries a trailing NUL byte for this call\") do\n    libc.c_strlen(name.as_cstr)\n  end\nend\n\n# Case B: Borrowed `StrView` slice -> convert to owned `String` first\n# (`view.as_cstr` is a compile error because slices are not guaranteed NUL-terminated)\npub def len_view(view: StrView) -> Size\n  owned = view.to_string\n  trusted(reason: \"owned.as_cstr guarantees a NUL-terminated buffer for libc strlen\") do\n    libc.c_strlen(owned.as_cstr)\n  end\nend"
           }
         ]
       },
       {
         id: "extern-spec-contratos-autolink",
-        title: "`extern_spec`, `as \"c_sym\"` Aliases, FFI Contracts, and Auto-Link",
+        title: "`extern_spec` Aliases (`as \"c_sym\"`), FFI Contracts (`ensures`), and Auto-Link",
         blocks: [
           {
+            type: "concept",
+            why: "Raw C APIs have verbose prefixes, undocumented return ranges, and global linker flags that easily bloat unrelated binaries.",
+            when: "Use `as \"c_sym\"` to expose idiomatic `?`/`!` names, `ensures` to feed proven C postconditions into `verified` callers, and `link: \"lib\"` on library bindings.",
+            how: "`as` binds the exact C symbol name, `ensures` supplies verifier axioms and LLVM `range(...)` hints, and `link:` appends `-llib` only if the declaring module is imported."
+          },
+          {
+            type: "h3",
+            text: "1. Attaching `ensures` Contracts to POSIX Calls"
+          },
+          {
             type: "p",
-            text: "`extern_spec` blocks let you expose C APIs under idiomatic Demantoid names (including `?` and `!` suffixes) via `as \"c_symbol\"`, declare module-scoped automatic linking with `link: \"lib\"`, and attach `ensures` postconditions that both the formal verifier and the LLVM optimizer exploit:"
+            text: "When a verified function calls POSIX `open` or `read`, `ensures` clauses state what the OS guarantees so downstream proofs remain valid:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "`extern_spec` declarations with contracts and auto-link (from `examples/06` and `programs/16`)",
-            code: "# 1. FFI contracts on POSIX syscalls (`examples/06_slab_allocator_and_ffi.dm`)\nextern_spec(\"libc\")\n  def open(path: ffi.CStr, flags: Int32) -> Int32\n    ensures result >= -1\n  end\n\n  def read(fd: Int32, mut buf: Bytes) -> Int64\n    ensures result == -1 || (0 <= result && result.to_int <= buf.size.to_int)\n  end\n\n  def close(fd: Int32) -> Int32\nend\n\n# 2. Idiomatic aliases + isolated auto-link (`-lm` only if the module is imported)\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
+            title: "POSIX `extern_spec` with `ensures` contracts (`examples/06_slab_allocator_and_ffi.dm`)",
+            code: "extern_spec(\"libc\")\n  def open(path: ffi.CStr, flags: Int32) -> Int32\n    ensures result >= -1\n  end\n\n  def read(fd: Int32, mut buf: Bytes) -> Int64\n    ensures result == -1 || (0 <= result && result.to_int <= buf.size.to_int)\n  end\n\n  def close(fd: Int32) -> Int32\nend"
+          },
+          {
+            type: "h3",
+            text: "2. Idiomatic `as \"c_sym\"` Aliases and Module-Scoped `link:`"
+          },
+          {
+            type: "p",
+            text: "Combine `as \"c_sym\"` with `link: \"lib\"` to map C symbols cleanly to Demantoid naming conventions while keeping linker dependencies strictly scoped to modules you actually import:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Symbol aliasing and isolated auto-linking (`programs/16_c_ffi_library.dm`)",
+            code: "# Idiomatic `!` mutators mapped to real C11 symbols\nextern_spec(\"counter_c\")\n  def inc!(handle: RawPtr) -> Int64  as \"dm_demo_counter_inc\"\n  def free!(handle: RawPtr)          as \"dm_demo_counter_free\"\nend\n\n# Isolated auto-link: `-lm` is added ONLY when a program imports this module\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
           },
           {
             type: "list",
             ordered: false,
             items: [
-              "**`as \"c_sym\"` alias:** lets Demantoid code call `counter_c.inc!(@raw)` or `libm.c_hypot(3.0, 4.0)` while the linker resolves exact symbols `dm_demo_counter_inc` or `hypot`.",
-              "**`ensures` contracts on C:** the formal verifier (`dm verify`) assumes `result >= -1` and `result.to_int <= buf.size.to_int` as axioms in downstream proofs, and the LLVM 23 optimizer lowers them as `range(...)` metadata where the signature allows. For full transparency, every `extern_spec` symbol is listed in `dm audit` for human review.",
-              "**Module-isolated auto-link:** `extern_spec(\"ssl\", link: \"ssl\")` (in `std.net.tls`) or `extern_spec(\"sqlite3\", link: \"sqlite3\")` (in `std.data.sqlite`) only adds `-lssl` or `-lsqlite3` to the linker invocation if your program actually imports that module."
+              "**`as \"c_sym\"` alias:** lets Demantoid code call `counter_c.inc!(@raw)` or `libm.c_hypot(3.0, 4.0)` while the linker resolves exact symbols `dm_demo_counter_inc` and `hypot`.",
+              "**`ensures` contracts on C:** `dm verify` treats `result >= -1` and `result.to_int <= buf.size.to_int` as axioms in downstream proofs, and LLVM 23 lowers them to `range(...)` metadata where applicable. Every `extern_spec` symbol appears in `dm audit` for human review.",
+              "**Module-isolated auto-link:** `extern_spec(\"ssl\", link: \"ssl\")` (in `std.net.tls`) or `extern_spec(\"sqlite3\", link: \"sqlite3\")` (in `std.data.sqlite`) adds `-lssl` or `-lsqlite3` only if your program actually imports that module."
             ]
           }
         ]
       },
       {
         id: "raii-handles-y-std-os-ffi",
-        title: "Complete Recipe: RAII Wrapper for C Handles and `std.os.ffi`",
+        title: "Safe RAII Wrappers for Opaque C Handles (`RawPtr` + `impl Drop` + `defer`)",
         blocks: [
           {
+            type: "concept",
+            why: "Exposing raw `RawPtr` handles across an application invites resource leaks on early `return`/`try`, NULL dereferences, and catastrophic double-free bugs.",
+            when: "Wrap every heap- or OS-owned C handle (`FILE*`, `sqlite3*`, `SSL*`, custom C structs) in an owning struct with `impl Drop`, and use `defer` for short-lived local descriptors.",
+            how: "Store `raw: RawPtr` privately, check `ffi.null?(@raw)` before every C call, clear `@raw = ffi.null` inside an idempotent `close!`, and invoke `close!` from `impl Drop`."
+          },
+          {
             type: "p",
-            text: "The idiomatic pattern for wrapping any opaque C resource (`FILE*`, `sqlite3*`, `SSL*`, `DmDemoCounter*`) consists of **5 deterministic steps** that eliminate leaks and *double-free* without GC:"
+            text: "Follow this **5-step deterministic recipe** to wrap any opaque C handle with zero leaks and zero *double-free*:"
           },
           {
             type: "list",
             ordered: true,
             items: [
-              "**Encapsulate the `RawPtr` inside an owning `struct`** (never expose raw pointers in your public API).",
+              "**Encapsulate `RawPtr` inside an owning `struct`** (never leak raw pointers into your public API).",
               "**Check `ffi.null?(@raw)`** in every method before crossing the C boundary.",
               "**Isolate each C call** inside the smallest possible `trusted(reason: \"...\")` block.",
               "**Convert output strings/buffers NULL-safely** using `ffi.from_cstr`, `ffi.string_from_ptr`, or `ffi.bytes_from_ptr`.",
-              "**Guarantee idempotent cleanup via `impl Drop` (or `defer`)**, setting `@raw = ffi.null` after freeing the handle."
+              "**Guarantee idempotent cleanup via `impl Drop` (or `defer`)**, setting `@raw = ffi.null` immediately after freeing."
             ]
           },
           {
             type: "code",
             lang: "dm",
-            title: "Complete RAII wrapper around `DmDemoCounter*` (based on `programs/16_c_ffi_library.dm`)",
-            code: "module CounterWrapper\nimport std.os.ffi\n\nextern_spec(\"counter_c\")\n  def create(label: ffi.CStr, initial: Int64, step: Int64) -> RawPtr as \"dm_demo_counter_create\"\n  def inc!(handle: RawPtr) -> Int64                                  as \"dm_demo_counter_inc\"\n  def label(handle: RawPtr) -> ffi.CStr                              as \"dm_demo_counter_label\"\n  def free!(handle: RawPtr)                                          as \"dm_demo_counter_free\"\nend\n\npub struct Counter\n  raw: RawPtr\nend\n\n# Deterministic RAII: guarantees freeing the resource even on early `return` or `try`\nimpl Drop for Counter\n  def drop!\n    close!\n  end\nend\n\nimpl Counter\n  pub def open(label: StrView, initial: Int64, step: Int64) -> Counter\n    owned_label = label.to_string\n    ptr = trusted(reason: \"dm_demo_counter_create copies NUL-terminated label and returns owned handle\") do\n      counter_c.create(owned_label.as_cstr, initial, step)\n    end\n    Counter.new(raw: ptr)\n  end\n\n  pub def open? -> Bool = !ffi.null?(@raw)\n\n  pub def inc! -> Int64\n    return 0 if ffi.null?(@raw)\n    trusted(reason: \"@raw is checked non-null before calling dm_demo_counter_inc\") do\n      counter_c.inc!(@raw)\n    end\n  end\n\n  pub def label -> String\n    return \"\" if ffi.null?(@raw)\n    trusted(reason: \"dm_demo_counter_label returns a NUL-terminated buffer owned by DmDemoCounter\") do\n      ffi.from_cstr(counter_c.label(@raw))\n    end\n  end\n\n  # Idempotent: calling `close!` twice (or followed by `drop!`) never double-frees\n  pub def close!\n    if !ffi.null?(@raw)\n      trusted(reason: \"dm_demo_counter_free releases the opaque C handle at most once\") do\n        counter_c.free!(@raw)\n      end\n      @raw = ffi.null\n    end\n  end\nend"
+            title: "Safe RAII `Counter` wrapper around `DmDemoCounter*` (based on `programs/16_c_ffi_library.dm`)",
+            code: "module CounterWrapper\nimport std.os.ffi\n\nextern_spec(\"counter_c\")\n  def create(label: ffi.CStr, initial: Int64, step: Int64) -> RawPtr as \"dm_demo_counter_create\"\n  def inc!(handle: RawPtr) -> Int64                                  as \"dm_demo_counter_inc\"\n  def label(handle: RawPtr) -> ffi.CStr                              as \"dm_demo_counter_label\"\n  def free!(handle: RawPtr)                                          as \"dm_demo_counter_free\"\nend\n\npub struct Counter\n  raw: RawPtr\nend\n\n# Deterministic RAII: frees the handle even on early `return` or `try`\nimpl Drop for Counter\n  def drop!\n    close!\n  end\nend\n\nimpl Counter\n  pub def open(label: StrView, initial: Int64, step: Int64) -> Counter\n    owned_label = label.to_string\n    ptr = trusted(reason: \"dm_demo_counter_create copies NUL-terminated label and returns owned handle\") do\n      counter_c.create(owned_label.as_cstr, initial, step)\n    end\n    Counter.new(raw: ptr)\n  end\n\n  pub def open? -> Bool = !ffi.null?(@raw)\n\n  pub def inc! -> Int64\n    return 0 if ffi.null?(@raw)\n    trusted(reason: \"@raw is checked non-null before calling dm_demo_counter_inc\") do\n      counter_c.inc!(@raw)\n    end\n  end\n\n  pub def label -> String\n    return \"\" if ffi.null?(@raw)\n    trusted(reason: \"dm_demo_counter_label returns a NUL-terminated buffer owned by DmDemoCounter\") do\n      ffi.from_cstr(counter_c.label(@raw))\n    end\n  end\n\n  # Idempotent: calling `close!` manually (or via `defer`) followed by `drop!` never double-frees\n  pub def close!\n    if !ffi.null?(@raw)\n      trusted(reason: \"dm_demo_counter_free releases the opaque C handle at most once\") do\n        counter_c.free!(@raw)\n      end\n      @raw = ffi.null\n    end\n  end\nend"
+          },
+          {
+            type: "h3",
+            text: "Defensive Bounds Clamping Before `trusted` (`std.os.ffi`)"
           },
           {
             type: "p",
-            text: "The standard library applies this exact pattern in `std/os/ffi.dm` (importable via `import std.os.ffi`). Notice how `c_memcmp` defensively clamps the length to the minimum of both slices **before** entering the `trusted` block:"
+            text: "When wrapping C buffer functions like `memcmp`, enforce length invariants in safe Demantoid code **before** entering `trusted`. Here is the exact pattern used in `std/os/ffi.dm`:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "Real excerpt from `std/os/ffi.dm`",
-            code: "extern_spec(\"libc\")\n  def ffi_c_strlen(s: ffi.CStr) -> Size as \"strlen\"\n  def ffi_c_memcmp(a: RawPtr, b: RawPtr, n: Size) -> Int32 as \"memcmp\"\nend\n\npub def null -> RawPtr = Ffi.null\npub def null?(ptr: RawPtr) -> Bool = Ffi.null?(ptr)\npub def from_cstr(ptr: ffi.CStr) -> String = Ffi.from_cstr(ptr)\n\npub def c_strlen(s: StrView) -> Size\n  owned = s.to_string\n  trusted(reason: \"owned.as_cstr guarantees a NUL-terminated buffer valid for this call\") do\n    libc.ffi_c_strlen(owned.as_cstr)\n  end\nend\n\npub def c_memcmp(a: Bytes, b: Bytes, n: Size) -> Int32\n  max_a = a.size\n  max_b = b.size\n  limit = if max_a < max_b then max_a else max_b end\n  cmp_n = if n < limit then n else limit end\n  return 0_i32 if cmp_n == 0_u64\n  trusted(reason: \"cmp_n is bounded by min(a.size, b.size) before calling libc memcmp\") do\n    libc.ffi_c_memcmp(a.as_ptr, b.as_ptr, cmp_n)\n  end\nend"
+            title: "Defensive bounds clamping in `std/os/ffi.dm` (`c_memcmp`)",
+            code: "extern_spec(\"libc\")\n  def ffi_c_memcmp(a: RawPtr, b: RawPtr, n: Size) -> Int32 as \"memcmp\"\nend\n\npub def c_memcmp(a: Bytes, b: Bytes, n: Size) -> Int32\n  max_a = a.size\n  max_b = b.size\n  limit = if max_a < max_b then max_a else max_b end\n  cmp_n = if n < limit then n else limit end\n  return 0_i32 if cmp_n == 0_u64\n  trusted(reason: \"cmp_n is bounded by min(a.size, b.size) before calling libc memcmp\") do\n    libc.ffi_c_memcmp(a.as_ptr, b.as_ptr, cmp_n)\n  end\nend"
           }
         ]
       },
       {
         id: "errores-frontera-ffi",
-        title: "What Happens if You Violate FFI Types, MVS, or `trusted` Justification?",
+        title: "What Happens When You Break FFI Rules?",
         blocks: [
           {
+            type: "concept",
+            why: "Catching ABI mismatches and aliasing bugs before linking prevents silent memory corruption, while flagging unjustified `trusted` blocks stops undocumented escape hatches.",
+            when: "Run `dm check` on every edit (or via `dm lsp`) and run `dm audit` on every pull request that touches `extern_spec` or `trusted`.",
+            how: "`dm check` rejects type mismatches (`String` vs `CStr`) and duplicate `mut` aliases even inside `trusted`; `dm audit` tags any bare `trusted` block as `<unspecified>`."
+          },
+          {
             type: "p",
-            text: "Demantoid protects the C boundary in two complementary layers: **`dm check`** rejects ABI/type errors (such as passing a `String` instead of `ffi.CStr`, or calling `.as_cstr` on a non-NUL-terminated `StrView`) and mutable aliasing violations (`mut v, mut v`) even inside `trusted`; and **`dm audit`** immediately exposes any external symbol or `trusted` block missing a `reason:` (marking it explicitly as `<unspecified>` so CI can block it):"
+            text: "Here are three common FFI mistakes on the left and the exact diagnostics produced by `dm check` and `dm audit` on the right:"
           },
           {
             type: "compare",
@@ -181,16 +255,22 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
       },
       {
         id: "compilacion-y-auditoria-tcb",
-        title: "Compiling with C, Linking, and Real `dm audit` Output",
+        title: "Compiling with C (`--c-src`, `-L`, `-l`) and Automated CI Auditing (`dm audit --json`)",
         blocks: [
           {
+            type: "concept",
+            why: "Shipping a mixed Demantoid + C codebase shouldn't require fragile custom build scripts or manual grepping to audit security-critical FFI boundaries.",
+            when: "Use `--c-src`, `-L`, and `-l` whenever linking local C11 files or system libraries, and run `dm audit --json` in CI to enforce TCB budgets automatically.",
+            how: "`dm build`/`run`/`bench` compiles `.c` files with Clang and merges module `link:` flags; `dm audit --json` outputs structured TCB entries and a SHA-256 `specs_hash`."
+          },
+          {
             type: "p",
-            text: "`dm build`, `dm run`, and `dm bench` all accept additional C11 source files via `--c-src <file.c>`, library search paths via `-L <dir>`, and external libraries via `-l <lib>`, in addition to automatically applying any `link: \"...\"` declared in `extern_spec`:"
+            text: "`dm build`, `dm run`, and `dm bench` compile additional C11 sources with `--c-src <file.c>`, search library directories with `-L <dir>`, and link external libraries with `-l <lib>`, while automatically applying any `link: \"...\"` declared in `extern_spec`:"
           },
           {
             type: "code",
             lang: "bash",
-            title: "Compiling, running with C11, and auditing the TCB",
+            title: "Compiling and running with C11 sources and native libraries",
             code: "# 1. Compile and run `programs/16_c_ffi_library.dm` linking `counter_c.c` (`-lm` is automatic)\ndm run --c-src programs/c_lib_demo/counter_c.c programs/16_c_ffi_library.dm\n# === Program 16: Real C11 Library + std.os.ffi Aliasing & Auto-Link Demo ===\n#   [OK] std.os.ffi aliased libc & memory helpers (pid=1257402)\n#   [OK] Counter C handle wrapper (aliased symbols): requests_total = 150\n#   [defer] Counter deterministically freed (open?=false)\n#   [OK] Vec2 #[repr(C)] + libm auto-link (-lm): hypot(3,4)=5.0, hypot(5,12)=13, v3=(9.5, 9)\n# ALL C FFI LIBRARY TESTS PASSED!\n\n# 2. Link against native libraries in custom directories\ndm build -L /usr/local/lib -l mylib --c-src csrc/bridge.c src/app.dm -o bin/app"
           },
           {
@@ -278,6 +358,8 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
     shortTitle: "Real Projects",
     level: "Intermediate",
     readMinutes: 18,
+    cardSummary:
+      "Walk through 6 complete reference architectures proving 49 formal theorems—from zero-copy HTTP and bare-metal UART to a verified ledger—plus a map of all 29 runnable programs.",
     summary:
       "Guided architectural breakdown of the 6 official reference designs in `examples/` (49 proved theorems in total: zero-copy HTTP, financial ledger, UI/scene graph with `Pool`, bare-metal `no_alloc` UART, Ethernet/IPv4/UDP parser, and slab allocator + FFI) plus the complete categorized map of all 29 runnable programs in `programs/`.",
     badges: ["6 Examples", "29 Programs", "49 Theorems"],
@@ -474,7 +556,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
         blocks: [
           {
             type: "p",
-            text: "Alongside the 6 architectural designs in `examples/`, the repository includes **29 complete runnable programs** in `programs/` covering the entire language and all 62 standard library modules. You can run any of them directly with `dm run <file>`:"
+            text: "Alongside the 6 architectural designs in `examples/`, the repository includes **29 complete runnable programs** in `programs/` covering the entire language and all 65 standard library modules. You can run any of them directly with `dm run <file>`:"
           },
           {
             type: "table",
@@ -572,6 +654,8 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
     shortTitle: "Testing, LSP & CI",
     level: "Intermediate",
     readMinutes: 13,
+    cardSummary:
+      "Master the integrated developer toolchain: native unit tests and micro-benchmarks, canonical 2-space formatting, zero-dependency LSP support, and a fail-fast CI/CD pipeline.",
     summary:
       "Complete guide to the professional Demantoid toolchain: native testing with `dm test` and `std.test` (`eq!`, `ne!`, `approx!`, `ok!`, `err!`, `BenchTimer`), canonical `dm fmt` formatter, UTF-16 `dm lsp` server and IDE extension, full CI/CD pipeline, and best-practices checklist.",
     badges: ["dm test", "dm fmt", "dm lsp", "CI/CD"],
@@ -580,6 +664,12 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
         id: "testing-std-test",
         title: "Native Testing with `dm test` and `std.test`",
         blocks: [
+          {
+            type: "concept",
+            why: "Fragmented external test runners, formatters, and linters slow teams down and drift out of sync with compiler diagnostics and formal proofs.",
+            when: "Use `dm test`, `dm fmt`, and `dm lsp` throughout daily development, and chain them with `dm verify`, `dm audit`, and `dm bench` in CI.",
+            how: "A single `dm` binary runs AST-aware formatting, discovers `*_test.dm` files compiled natively via LLVM 23, serves zero-dependency UTF-16 LSP, and validates CI gates."
+          },
           {
             type: "p",
             text: "`dm test` automatically discovers all `*_test.dm` files (recursively inside `tests/` or the given path, ignoring `target/`, `.git`, and `node_modules`), automatically enables `#[cfg(test)]`, supports `--filter <pattern>` to run specific subsets (exposing `DM_TEST_FILTER`), checks types/MVS, compiles them natively via LLVM 23 (defaulting to `-O1`), and runs each suite reporting timings while capturing `stdout`/`stderr` on assertion failures. You can also enable `#[cfg(test)]` during type checking with `dm check --test` and compile platform-specific code with `#[cfg(target_os = \"linux\")]`, `#[cfg(target_arch = \"x86_64\")]`, `all(...)`, `any(...)`, and `not(...)`."
@@ -830,6 +920,8 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
     shortTitle: "GPU Compute & ML",
     level: "Advanced",
     readMinutes: 16,
+    cardSummary:
+      "Write single-source GPU kernels compiling directly to NVIDIA PTX, AMD AMDGCN, Intel SPIR-V, and CPU fallback with zero vendor SDKs, verified VRAM bounds, FP8/FP4, and LLM primitives.",
     summary:
       "First-class, 100% vendor-neutral GPU programming in Demantoid: single-source LLVM 23 compilation to NVIDIA PTX, AMD AMDGCN, Intel SPIR-V, and host CPU fallback with zero CUDA/ROCm/oneAPI SDKs required at compile time; formally verified VRAM bounds (`verified gpu kernel def`); capability-based `dispatch gpu`; OCP sub-byte floats (`Float8E4M3`, `Float8E5M2`, `Float4E2M1`, `Float4x2`); and high-level LLM blocks in `std.ml`.",
     badges: ["GPU", "PTX / AMDGCN / SPIR-V", "FP8 / FP4", "std.ml"],
@@ -838,6 +930,12 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
         id: "gpu-arquitectura-neutral",
         title: "Single-Source, Zero-SDK, 100% Vendor-Neutral GPU Compilation",
         blocks: [
+          {
+            type: "concept",
+            why: "Traditional GPU code locks teams into vendor-specific dialects (CUDA, HIP, SYCL), gigabytes of compile-time SDKs, and silent out-of-bounds VRAM corruption.",
+            when: "Write `verified gpu kernel def` for custom parallel kernels, or call `std.ml` directly for verified transformer activations, norms, matmul, and FP8/FP4 quantization.",
+            how: "LLVM 23 compiles one `.dm` kernel directly to PTX, AMDGCN, SPIR-V, and a host CPU fallback while `dm verify` proves `GpuBoundsSafe` and `demantoid-rt` loads drivers via `dlopen`."
+          },
           {
             type: "p",
             text: "Traditionally, GPU programming locks your codebase into a single vendor's language and gigabytes of proprietary toolchains: CUDA (`nvcc`) for NVIDIA, HIP (`hipcc`) for AMD, or SYCL (`icpx`) for Intel. Demantoid eliminates vendor lock-in at the language and compiler level."

@@ -122,21 +122,38 @@
       tocTitle: "On this page",
       tocQuiz: function (n) { return "✦ Challenges (" + n + ")"; },
       stdlibPageTitle: "Standard Library — Demantoid",
-      stdlibHeading: "Standard Library Explorer",
-      stdlibSubtitleHtml: function (n) {
-        return "Interactive catalog of all <strong>" + n + " official modules</strong> in <code>std/</code> organized across 12 domains.";
+      stdlibHeading: "Standard Library Reference",
+      stdlibSubtitleHtml: function (n, types, fns) {
+        return "Complete reference for all <strong>" + n + " official modules</strong> in <code>std/</code> (" + types + " types &amp; traits · " + fns + " public functions &amp; methods).";
       },
       stdlibShowing: function (shown, total) { return "Showing " + shown + " of " + total; },
-      stdlibSearchPlaceholder: "Filter by module, type, or function (e.g. Channel, sha256, checked_add, http, json)...",
-      stdlibOnlyNoAlloc: "◆ no_alloc only",
-      stdlibOnlyVerified: "✓ verified only",
+      stdlibSearchPlaceholder: "Filter modules, types, functions...",
+      stdlibModuleFilterPlaceholder: "Filter types & functions in this module...",
+      stdlibOnlyNoAlloc: "◆ no_alloc",
+      stdlibOnlyVerified: "✓ verified",
       stdlibAllDomains: "All",
       stdlibEmptyTitle: "No results",
       stdlibEmptyBody: "No module matches the current filters. Try clearing the search query or switching domains.",
-      stdlibSourceFile: "Source file:",
+      stdlibSourceFile: "Source:",
+      stdlibOverviewTitle: "Overview",
+      stdlibExamplesTitle: "Practical Examples",
+      stdlibConstantsTitle: "Constants",
+      stdlibTypesTitle: "Types, Structs, Enums & Traits",
+      stdlibExtensionsTitle: "Type Extensions (extend)",
+      stdlibFunctionsTitle: "Functions",
+      stdlibImplementsLabel: "Implements:",
+      stdlibFieldsLabel: "Fields",
+      stdlibVariantsLabel: "Variants",
+      stdlibInvariantsLabel: "Struct Invariants",
+      stdlibMethodsCount: function (n) { return n + (n === 1 ? " method" : " methods"); },
+      stdlibReferenceLink: "Reference →",
+      stdlibAllModulesLink: "← All 65 modules",
+      conceptWhy: "Why it exists",
+      conceptWhen: "When to use it",
+      conceptHow: "How it works",
       stdlibTypesLabel: "Key Types & Traits",
       stdlibFunctionsLabel: "Functions & Methods",
-      stdlibUsageExample: " — usage example",
+      stdlibUsageExample: " — example",
       cliPageTitle: "CLI & LLVM 23 Optimizer — Demantoid",
       cliHeadingHtml: "Demantoid CLI (<code>dm</code>) &amp; LLVM 23 Optimizer",
       cliSubtitle: "Every compiler subcommand, formal verifier flag, TCB auditor, and proof-guided optimization stage.",
@@ -235,21 +252,38 @@
       tocTitle: "En esta página",
       tocQuiz: function (n) { return "✦ Mini-retos (" + n + ")"; },
       stdlibPageTitle: "Librería Estándar — Demantoid",
-      stdlibHeading: "Explorador de la Librería Estándar",
-      stdlibSubtitleHtml: function (n) {
-        return "Catálogo interactivo de los <strong>" + n + " módulos oficiales</strong> de <code>std/</code> organizados en 12 dominios.";
+      stdlibHeading: "Referencia de la Librería Estándar",
+      stdlibSubtitleHtml: function (n, types, fns) {
+        return "Referencia completa de los <strong>" + n + " módulos oficiales</strong> de <code>std/</code> (" + types + " tipos y traits · " + fns + " funciones y métodos públicos).";
       },
       stdlibShowing: function (shown, total) { return "Mostrando " + shown + " de " + total; },
-      stdlibSearchPlaceholder: "Filtrar por módulo, tipo o función (ej. Channel, sha256, checked_add, http, json)...",
-      stdlibOnlyNoAlloc: "◆ Solo no_alloc",
-      stdlibOnlyVerified: "✓ Solo verified",
+      stdlibSearchPlaceholder: "Filtrar módulos, tipos, funciones...",
+      stdlibModuleFilterPlaceholder: "Filtrar tipos y funciones de este módulo...",
+      stdlibOnlyNoAlloc: "◆ no_alloc",
+      stdlibOnlyVerified: "✓ verified",
       stdlibAllDomains: "Todos",
       stdlibEmptyTitle: "Sin resultados",
       stdlibEmptyBody: "Ningún módulo coincide con los filtros actuales. Prueba limpiando la búsqueda o cambiando de dominio.",
-      stdlibSourceFile: "Archivo fuente:",
+      stdlibSourceFile: "Fuente:",
+      stdlibOverviewTitle: "Resumen",
+      stdlibExamplesTitle: "Ejemplos prácticos",
+      stdlibConstantsTitle: "Constantes",
+      stdlibTypesTitle: "Tipos, Structs, Enums y Traits",
+      stdlibExtensionsTitle: "Extensiones de tipo (extend)",
+      stdlibFunctionsTitle: "Funciones",
+      stdlibImplementsLabel: "Implementa:",
+      stdlibFieldsLabel: "Campos",
+      stdlibVariantsLabel: "Variantes",
+      stdlibInvariantsLabel: "Invariantes del struct",
+      stdlibMethodsCount: function (n) { return n + (n === 1 ? " método" : " métodos"); },
+      stdlibReferenceLink: "Referencia →",
+      stdlibAllModulesLink: "← Todos los módulos",
+      conceptWhy: "Por qué existe",
+      conceptWhen: "Cuándo usarlo",
+      conceptHow: "Cómo funciona",
       stdlibTypesLabel: "Tipos y Traits clave",
       stdlibFunctionsLabel: "Funciones y métodos",
-      stdlibUsageExample: " — ejemplo de uso",
+      stdlibUsageExample: " — ejemplo",
       cliPageTitle: "CLI y Optimizador LLVM 23 — Demantoid",
       cliHeadingHtml: "CLI de Demantoid (<code>dm</code>) y Optimizador LLVM 23",
       cliSubtitle: "Todos los subcomandos del compilador, verificador formal, auditor TCB y pipeline de optimización guiada por pruebas.",
@@ -530,10 +564,10 @@
     progress: loadProgress(),
     stdlibFilter: {
       query: "",
+      moduleQuery: "",
       domain: "all",
       onlyNoAlloc: false,
-      onlyVerified: false,
-      expanded: new Set()
+      onlyVerified: false
     },
     pipeline: {
       preset: "all",
@@ -845,10 +879,32 @@
     );
   }
 
+  function getStdlibApi(modName) {
+    var root = global.DEMANTOID_STDLIB_API || {};
+    return modName ? (root[modName] || null) : root;
+  }
+
+  function renderConceptCards(block) {
+    var t = ui();
+    var html = '<div class="concept-grid">';
+    if (block.why) {
+      html += '<div class="concept-card concept-why"><div class="concept-label"><span>◆</span><span>' + escapeHtml(block.whyTitle || t.conceptWhy) + '</span></div><p class="concept-text">' + renderInlineMarkdown(block.why) + "</p></div>";
+    }
+    if (block.when) {
+      html += '<div class="concept-card concept-when"><div class="concept-label"><span>◎</span><span>' + escapeHtml(block.whenTitle || t.conceptWhen) + '</span></div><p class="concept-text">' + renderInlineMarkdown(block.when) + "</p></div>";
+    }
+    if (block.how) {
+      html += '<div class="concept-card concept-how"><div class="concept-label"><span>⚙</span><span>' + escapeHtml(block.howTitle || t.conceptHow) + '</span></div><p class="concept-text">' + renderInlineMarkdown(block.how) + "</p></div>";
+    }
+    html += "</div>";
+    return html;
+  }
+
   function renderTable(block) {
     var headers = Array.isArray(block.headers) ? block.headers : [];
     var rows = Array.isArray(block.rows) ? block.rows : [];
-    var html = '<div class="table-wrap">';
+    var labelAttr = block.caption ? ' aria-label="' + escapeHtml(stripInlineMarkdown(block.caption)) + '"' : "";
+    var html = '<div class="table-wrap" tabindex="0" role="region"' + labelAttr + ">";
     if (block.caption) {
       html += '<div class="table-caption">' + renderInlineMarkdown(block.caption) + "</div>";
     }
@@ -944,6 +1000,8 @@
         );
       case "pipeline":
         return renderPipelineWidget(block.title);
+      case "concept":
+        return renderConceptCards(block);
       default:
         return block.text ? "<p>" + renderInlineMarkdown(block.text) + "</p>" : "";
     }
@@ -1158,22 +1216,34 @@
     html += '<span class="badge badge-emerald">' + escapeHtml(t.roadmapBadge(prog.done, prog.total, prog.pct)) + "</span>";
     html += "</div>";
 
-    html += '<section class="chapters-grid">';
-    (guide.chapters || []).forEach(function (ch) {
-      var done = isChapterCompleted(ch.slug);
-      html += '<a href="#guide/' + encodeURIComponent(ch.slug) + '" class="chapter-card' + (done ? " is-done" : "") + '">';
-      html += '<div class="chapter-card-top">';
-      html += '<span class="chapter-card-num">' + escapeHtml(t.chapterCardNum(ch.number)) + "</span>";
-      html += '<span class="badge' + (done ? " badge-emerald" : "") + '">' + (done ? escapeHtml(t.chapterDoneBadge) : escapeHtml(ch.level || t.chapterDefaultLevel)) + "</span>";
-      html += "</div>";
-      html += "<h3>" + renderInlineMarkdown(ch.title, { noLinks: true }) + "</h3>";
-      html += "<p>" + renderInlineMarkdown(ch.summary || "", { noLinks: true }) + "</p>";
-      html += '<div class="chapter-card-foot">';
-      html += "<span>" + escapeHtml(t.readMinutes(ch.readMinutes || 5)) + "</span>";
-      html += "<span>" + escapeHtml((ch.quiz && ch.quiz.length) ? t.challengesLink(ch.quiz.length) : t.readLink) + "</span>";
-      html += "</div></a>";
+    var parts = Array.isArray(guide.parts) && guide.parts.length
+      ? guide.parts
+      : [{ id: "__all__", title: t.navGuide }];
+    var chapters = guide.chapters || [];
+    parts.forEach(function (part) {
+      var list = chapters.filter(function (c) {
+        return part.id === "__all__" || c.part === part.id;
+      });
+      if (!list.length) return;
+      html += '<div class="roadmap-part">';
+      html += '<h3 class="roadmap-part-title">' + renderInlineMarkdown(part.title, { noLinks: true }) + "</h3>";
+      html += '<section class="chapters-grid">';
+      list.forEach(function (ch) {
+        var done = isChapterCompleted(ch.slug);
+        html += '<a href="#guide/' + encodeURIComponent(ch.slug) + '" class="chapter-card' + (done ? " is-done" : "") + '">';
+        html += '<div class="chapter-card-top">';
+        html += '<span class="chapter-card-num">' + escapeHtml(t.chapterCardNum(ch.number)) + "</span>";
+        html += '<span class="badge' + (done ? " badge-emerald" : "") + '">' + (done ? escapeHtml(t.chapterDoneBadge) : escapeHtml(ch.level || t.chapterDefaultLevel)) + "</span>";
+        html += "</div>";
+        html += "<h3>" + renderInlineMarkdown(ch.title, { noLinks: true }) + "</h3>";
+        html += "<p>" + escapeHtml(stripInlineMarkdown(ch.cardSummary || ch.summary || "")) + "</p>";
+        html += '<div class="chapter-card-foot">';
+        html += "<span>" + escapeHtml(t.readMinutes(ch.readMinutes || 5)) + "</span>";
+        html += "<span>" + escapeHtml((ch.quiz && ch.quiz.length) ? t.challengesLink(ch.quiz.length) : t.readLink) + "</span>";
+        html += "</div></a>";
+      });
+      html += "</section></div>";
     });
-    html += "</section>";
 
     html += "</div>";
     html += '<div class="mobile-only-sidebar">' + renderSidebarHtml("") + "</div>";
@@ -1266,122 +1336,548 @@
     return html;
   }
 
-  function getFilteredModules() {
+  function getFilteredModules(ignoreDomain) {
     var modules = getStdlib().modules || [];
     var q = normalizeText(state.stdlibFilter.query.trim());
     return modules.filter(function (mod) {
-      if (state.stdlibFilter.domain !== "all" && mod.domain !== state.stdlibFilter.domain) return false;
+      if (!ignoreDomain && state.stdlibFilter.domain !== "all" && mod.domain !== state.stdlibFilter.domain) return false;
       if (state.stdlibFilter.onlyNoAlloc && !mod.noAlloc) return false;
       if (state.stdlibFilter.onlyVerified && !mod.verified) return false;
       if (!q) return true;
+      var api = getStdlibApi(mod.name);
+      var apiNames = [];
+      if (api) {
+        (api.types || []).forEach(function (ty) {
+          apiNames.push(ty.name);
+          (ty.methods || []).forEach(function (m) { apiNames.push(m.name); });
+        });
+        (api.extensions || []).forEach(function (ex) {
+          apiNames.push(ex.target);
+          (ex.methods || []).forEach(function (m) { apiNames.push(m.name); });
+        });
+        (api.fnGroups || []).forEach(function (g) {
+          (g.functions || []).forEach(function (f) { apiNames.push(f.name); });
+        });
+        (api.consts || []).forEach(function (c) { apiNames.push(c.name); });
+      }
       var haystack = normalizeText([
         mod.name,
         mod.domain,
         mod.sourceFile,
-        mod.summary,
+        mod.shortDesc || "",
+        mod.summary || "",
         (mod.types || []).join(" "),
-        (mod.functions || []).join(" ")
+        (mod.functions || []).join(" "),
+        apiNames.join(" ")
       ].join(" "));
       return haystack.indexOf(q) !== -1;
     });
   }
 
-  function renderStdlibGridHtml() {
+  function getStdlibTotals() {
+    var apiRoot = getStdlibApi();
+    var types = 0;
+    var callables = 0;
+    Object.keys(apiRoot).forEach(function (k) {
+      var c = apiRoot[k] && apiRoot[k].counts;
+      if (c) {
+        types += c.types || 0;
+        callables += c.totalCallables || 0;
+      }
+    });
+    return { types: types, callables: callables };
+  }
+
+  function getShortDesc(mod) {
+    if (mod.shortDesc) return mod.shortDesc;
+    var raw = stripInlineMarkdown(mod.summary || "");
+    var dot = raw.indexOf(". ");
+    if (dot !== -1 && dot < 170) return raw.slice(0, dot + 1);
+    return raw.length > 165 ? raw.slice(0, 162) + "…" : raw;
+  }
+
+  function slugId(prefix, name) {
+    return prefix + "-" + String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  }
+
+  function describeCallable(fn, mod, ownerName) {
+    var fnDocs = (mod && mod.fnDocs) || {};
+    var qualified = ownerName ? (ownerName + "#" + fn.name) : fn.name;
+    var dotQualified = ownerName ? (ownerName + "." + fn.name) : fn.name;
+    if (fnDocs[qualified]) return fnDocs[qualified];
+    if (fnDocs[dotQualified]) return fnDocs[dotQualified];
+    if (fnDocs[fn.name]) return fnDocs[fn.name];
+    if (fn.doc) return fn.doc;
+
+    var isEs = state.lang === "es";
+    var name = fn.name || "";
+    var sig = fn.sig || "";
+    var retMatch = sig.match(/->\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?(.+)$/);
+    var retType = retMatch ? retMatch[1].trim() : "";
+    var isMut = name.endsWith("!");
+    var isPred = name.endsWith("?");
+
+    if (fn.gpu) {
+      return isEs
+        ? "Kernel GPU verificado (" + name + ") compilado vía LLVM 23 a PTX/AMDGCN/SPIR-V con respaldo CPU automático."
+        : "Verified GPU kernel (" + name + ") compiled via LLVM 23 to PTX/AMDGCN/SPIR-V with automatic CPU fallback.";
+    }
+    if (name === "new" || name === "default" || name === "empty" || name === "zero" || name === "zeros") {
+      return isEs
+        ? "Construye una nueva instancia inicializada de `" + (ownerName || retType || "Self") + "`."
+        : "Constructs a new initialized `" + (ownerName || retType || "Self") + "` instance.";
+    }
+    if (name.startsWith("with_")) {
+      var prop = name.slice(5).replace(/_/g, " ");
+      return isEs
+        ? "Crea o devuelve una instancia configurada con `" + prop + "`."
+        : "Creates or returns an instance configured with `" + prop + "`.";
+    }
+    if (name.startsWith("from_")) {
+      var src = name.slice(5).replace(/_/g, " ");
+      return isEs
+        ? "Construye `" + (ownerName || retType || "el valor") + "` a partir de `" + src + "`."
+        : "Constructs `" + (ownerName || retType || "the value") + "` from `" + src + "`.";
+    }
+    if (name.startsWith("to_") || name.startsWith("as_")) {
+      var tgt = retType || name.slice(3);
+      return isEs
+        ? "Convierte o expone el valor como `" + tgt + "`."
+        : "Converts or views the value as `" + tgt + "`.";
+    }
+    if (name === "drop!") {
+      return isEs
+        ? "Destructor RAII ejecutado automáticamente al salir del ámbito léxico."
+        : "RAII destructor executed automatically on lexical scope exit.";
+    }
+    if (isPred) {
+      return isEs
+        ? "Predicado que evalúa la condición `" + name + "` y devuelve `Bool`."
+        : "Predicate evaluating `" + name + "` and returning `Bool`.";
+    }
+    if (isMut && ownerName) {
+      return isEs
+        ? "Muta `" + ownerName + "` en sitio" + (retType ? " y devuelve `" + retType + "`." : ".")
+        : "Mutates `" + ownerName + "` in place" + (retType ? " and returns `" + retType + "`." : ".");
+    }
+    if (fn.verified) {
+      return isEs
+        ? "Operación verificada formalmente" + (retType ? " que devuelve `" + retType + "`." : ".")
+        : "Formally verified operation" + (retType ? " returning `" + retType + "`." : ".");
+    }
+    if (retType) {
+      if (retType.indexOf("Result[") === 0) {
+        return isEs
+          ? "Ejecuta `" + name + "` y devuelve `" + retType + "` con error tipado en caso de fallo."
+          : "Runs `" + name + "` and returns `" + retType + "` with a typed error on failure.";
+      }
+      if (retType.indexOf("Option[") === 0 || retType.endsWith("?")) {
+        return isEs
+          ? "Consulta o calcula `" + name + "`, devolviendo `None` si no existe valor."
+          : "Looks up or computes `" + name + "`, returning `None` when absent.";
+      }
+      return isEs
+        ? "Calcula y devuelve `" + retType + "`" + (ownerName ? " sobre `" + ownerName + "`." : ".")
+        : "Computes and returns `" + retType + "`" + (ownerName ? " on `" + ownerName + "`." : ".");
+    }
+    return isEs
+      ? "Ejecuta `" + name + "`" + (ownerName ? " sobre `" + ownerName + "`." : ".")
+      : "Executes `" + name + "`" + (ownerName ? " on `" + ownerName + "`." : ".");
+  }
+
+  function describeType(ty, mod) {
+    var typeDocs = (mod && mod.typeDocs) || {};
+    if (typeDocs[ty.name]) return typeDocs[ty.name];
+    if (ty.doc) return ty.doc;
+    var isEs = state.lang === "es";
+    if (ty.kind === "trait") {
+      return isEs
+        ? "Trait que define el contrato polimórfico `" + ty.name + "` (" + (ty.methods || []).length + " método(s))."
+        : "Trait defining the `" + ty.name + "` polymorphic contract (" + (ty.methods || []).length + " method(s)).";
+    }
+    if (ty.kind === "enum") {
+      return isEs
+        ? "Enumeración algebraica con " + (ty.variants || []).length + " variante(s)."
+        : "Algebraic enum with " + (ty.variants || []).length + " variant(s).";
+    }
+    if (ty.kind === "view struct") {
+      return isEs
+        ? "Vista de segunda clase sin copias (vive en pila/registros, cero `<'a>`)."
+        : "Zero-copy second-class view struct (stack/register-bound, zero `<'a>`).";
+    }
+    if (ty.kind === "type") {
+      return isEs
+        ? "Alias de tipo público definido en `" + mod.name + "`."
+        : "Public type alias defined in `" + mod.name + "`.";
+    }
+    var mCnt = (ty.methods || []).length;
+    return isEs
+      ? "Estructura de datos de `" + mod.name + "` con " + (ty.fields || []).length + " campo(s) y " + mCnt + " método(s) público(s)."
+      : "Data structure in `" + mod.name + "` with " + (ty.fields || []).length + " field(s) and " + mCnt + " public method(s).";
+  }
+
+  function renderStdlibSidebarHtml(activeModName) {
     var t = ui();
-    var filtered = getFilteredModules();
+    var stdlib = getStdlib();
+    var domains = stdlib.domains || [];
+    var filtered = getFilteredModules(true);
+    var hasQuery = Boolean(state.stdlibFilter.query.trim() || state.stdlibFilter.onlyNoAlloc || state.stdlibFilter.onlyVerified);
+
+    var html = '<aside class="sidebar stdlib-sidebar' + (state.drawerOpen ? " open" : "") + '" id="site-sidebar" aria-label="' + escapeHtml(t.sidebarStdlibLabel) + '">';
+    html += '<div class="std-sidebar-controls">';
+    html += '<a href="#stdlib" class="sidebar-item' + (!activeModName ? " active" : "") + '" style="margin-bottom:4px"><span class="sidebar-num">65</span><span class="sidebar-label">' + escapeHtml(t.stdlibHeading) + "</span></a>";
+    html += '<input type="search" id="stdlib-sidebar-search" class="std-sidebar-search" value="' + escapeHtml(state.stdlibFilter.query) + '" placeholder="' + escapeHtml(t.stdlibSearchPlaceholder) + '">';
+    html += '<div class="std-sidebar-toggles">';
+    html += '<button type="button" class="std-mini-toggle' + (state.stdlibFilter.onlyNoAlloc ? " active" : "") + '" data-std-toggle="noalloc">' + escapeHtml(t.stdlibOnlyNoAlloc) + "</button>";
+    html += '<button type="button" class="std-mini-toggle' + (state.stdlibFilter.onlyVerified ? " active" : "") + '" data-std-toggle="verified">' + escapeHtml(t.stdlibOnlyVerified) + "</button>";
+    html += "</div></div>";
+
+    html += '<div id="stdlib-sidebar-groups">';
+    domains.forEach(function (dom) {
+      var list = filtered.filter(function (m) { return m.domain === dom.id; });
+      if (!list.length) return;
+      var containsActive = list.some(function (m) { return m.name === activeModName; });
+      var isOpen = !activeModName || containsActive || hasQuery || dom.id === "root" || dom.id === "core";
+      html += '<details class="std-nav-group"' + (isOpen ? " open" : "") + ">";
+      html += '<summary><span class="std-nav-group-left"><span class="std-nav-chevron">▸</span><span>' + escapeHtml(dom.label) + '</span></span><span class="std-nav-count">' + list.length + "</span></summary>";
+      html += '<ul class="std-nav-list">';
+      list.forEach(function (m) {
+        var act = m.name === activeModName ? " active" : "";
+        html += '<li><a href="#stdlib/' + encodeURIComponent(m.name) + '" class="std-nav-item' + act + '">';
+        html += '<span class="std-nav-item-name">' + escapeHtml(m.name) + "</span>";
+        html += '<span class="std-nav-dots">';
+        if (m.noAlloc) html += '<span class="std-dot std-dot-noalloc" title="no_alloc"></span>';
+        if (m.verified) html += '<span class="std-dot std-dot-verified" title="verified"></span>';
+        html += "</span></a></li>";
+      });
+      html += "</ul></details>";
+    });
+    html += "</div></aside>";
+    return html;
+  }
+
+  function renderStdlibDirectoryHtml() {
+    var t = ui();
+    var stdlib = getStdlib();
+    var domains = stdlib.domains || [];
+    var filtered = getFilteredModules(false);
     if (!filtered.length) {
       return '<div class="callout callout-info"><div class="callout-header">' + escapeHtml(t.stdlibEmptyTitle) + '</div><div class="callout-body">' + escapeHtml(t.stdlibEmptyBody) + "</div></div>";
     }
-    var html = '<div class="stdlib-grid">';
-    filtered.forEach(function (mod) {
-      var isExp = state.stdlibFilter.expanded.has(mod.name);
-      html += '<article class="module-card' + (isExp ? " expanded" : "") + '" id="mod-' + escapeHtml(mod.name.replace(/[^a-zA-Z0-9_-]/g, "-")) + '">';
-      html += '<button type="button" class="module-card-head" data-toggle-mod="' + escapeHtml(mod.name) + '" aria-expanded="' + (isExp ? "true" : "false") + '">';
-      html += '<div class="module-head-top">';
-      html += '<span class="module-name">' + escapeHtml(mod.name) + "</span>";
-      html += '<div class="module-badges">';
-      if (mod.noAlloc) html += '<span class="badge badge-gold">no_alloc</span>';
-      if (mod.verified) html += '<span class="badge badge-emerald">✓ verified</span>';
-      html += '<span class="badge">' + (isExp ? "−" : "+") + "</span>";
-      html += "</div></div>";
-      html += '<div class="module-summary">' + renderInlineMarkdown(mod.summary || "", { noLinks: true }) + "</div>";
-      html += "</button>";
+    var html = "";
+    domains.forEach(function (dom) {
+      if (state.stdlibFilter.domain !== "all" && state.stdlibFilter.domain !== dom.id) return;
+      var mods = filtered.filter(function (m) { return m.domain === dom.id; });
+      if (!mods.length) return;
 
-      if (isExp) {
-        html += '<div class="module-body">';
-        html += '<div class="module-meta-bar">';
-        html += "<span>" + escapeHtml(t.stdlibSourceFile) + ' <code class="inline-code">' + escapeHtml(mod.sourceFile || "") + "</code></span>";
-        html += '<button type="button" class="copy-btn" data-copy="' + encodeCopyPayload("import " + mod.name) + '">' + escapeHtml(t.copyImport) + "</button>";
-        html += "</div>";
+      html += '<section class="std-domain-section" id="dom-' + escapeHtml(dom.id) + '">';
+      html += '<div class="std-domain-head">';
+      html += '<h2><span>' + escapeHtml(dom.label) + '</span><span class="badge">' + mods.length + "</span>";
+      if (dom.noAlloc) html += '<span class="badge badge-gold">no_alloc</span>';
+      html += "</h2></div>";
+      html += '<p class="std-domain-desc">' + escapeHtml(stripInlineMarkdown(dom.description || "")) + "</p>";
 
-        if (mod.types && mod.types.length) {
-          html += '<div class="api-chips-group"><div class="api-chips-label">' + escapeHtml(t.stdlibTypesLabel) + '</div><div class="api-chips">';
-          mod.types.forEach(function (ty) { html += '<span class="api-chip">' + escapeHtml(ty) + "</span>"; });
-          html += "</div></div>";
-        }
-
-        if (mod.functions && mod.functions.length) {
-          html += '<div class="api-chips-group"><div class="api-chips-label">' + escapeHtml(t.stdlibFunctionsLabel) + '</div><div class="api-chips">';
-          mod.functions.forEach(function (fn) { html += '<span class="api-chip fn-chip">' + escapeHtml(fn) + "</span>"; });
-          html += "</div></div>";
-        }
-
-        if (mod.snippet) {
-          html += renderCodeBlock({
-            lang: "dm",
-            title: mod.name + t.stdlibUsageExample,
-            code: mod.snippet
-          });
-        }
-        html += "</div>";
-      }
-      html += "</article>";
+      html += '<div class="std-dir-grid">';
+      mods.forEach(function (mod) {
+        var api = getStdlibApi(mod.name);
+        var c = (api && api.counts) || {};
+        var tCount = c.types != null ? c.types : (mod.types || []).length;
+        var fCount = c.totalCallables != null ? c.totalCallables : (mod.functions || []).length;
+        html += '<a href="#stdlib/' + encodeURIComponent(mod.name) + '" class="std-dir-card">';
+        html += '<div class="std-dir-card-top">';
+        html += '<span class="std-dir-name">' + escapeHtml(mod.name) + "</span>";
+        html += '<span class="std-dir-badges">';
+        if (mod.noAlloc) html += '<span class="badge badge-gold">no_alloc</span>';
+        if (mod.verified) html += '<span class="badge badge-emerald">✓ verified</span>';
+        html += "</span></div>";
+        html += '<p class="std-dir-desc">' + escapeHtml(getShortDesc(mod)) + "</p>";
+        html += '<div class="std-dir-foot">';
+        html += "<span>" + tCount + " types · " + fCount + " fns</span>";
+        html += '<span style="color:var(--accent-400)">' + escapeHtml(t.stdlibReferenceLink) + "</span>";
+        html += "</div></a>";
+      });
+      html += "</div></section>";
     });
+    return html;
+  }
+
+  function renderApiEntryHtml(fn, mod, ownerName) {
+    var html = '<div class="api-entry" data-api-item="' + escapeHtml(normalizeText((ownerName || "") + " " + fn.name + " " + fn.sig)) + '">';
+    html += '<div class="api-entry-top">';
+    html += '<div class="api-sig">' + HL.highlight(fn.sig || fn.name, "dm") + "</div>";
+    html += '<div class="api-entry-badges">';
+    if (fn.gpu) html += '<span class="badge badge-cyan">gpu kernel</span>';
+    if (fn.verified) html += '<span class="badge badge-emerald">✓ verified</span>';
+    if (fn.trait) html += '<span class="badge">' + escapeHtml(fn.trait) + "</span>";
+    if (fn.line) html += '<span class="api-line-ref">L' + fn.line + "</span>";
+    html += "</div></div>";
+    if (fn.contracts && fn.contracts.length) {
+      html += '<div class="api-contracts">' + fn.contracts.map(function (c) {
+        return "<div>" + HL.highlight(c, "dm") + "</div>";
+      }).join("") + "</div>";
+    }
+    html += '<p class="api-desc">' + renderInlineMarkdown(describeCallable(fn, mod, ownerName)) + "</p>";
     html += "</div>";
     return html;
   }
 
-  function renderStdlibView() {
+  function renderStdlibModulePage(modName) {
+    var t = ui();
+    var stdlib = getStdlib();
+    var modules = stdlib.modules || [];
+    var idx = modules.findIndex(function (m) { return m.name === modName; });
+    if (idx === -1) return renderStdlibOverviewView();
+    var mod = modules[idx];
+    var api = getStdlibApi(mod.name) || { consts: [], types: [], extensions: [], fnGroups: [], counts: {} };
+    var domObj = (stdlib.domains || []).find(function (d) { return d.id === mod.domain; });
+    var prev = idx > 0 ? modules[idx - 1] : null;
+    var next = idx < modules.length - 1 ? modules[idx + 1] : null;
+    var tocItems = [];
+
+    var html = '<div class="guide-layout">';
+    html += renderStdlibSidebarHtml(mod.name);
+
+    html += '<article class="article-wrap">';
+    if (!hasRealDataForLang(state.lang)) {
+      html += '<div class="fallback-banner">' + t.fallbackBannerHtml + "</div>";
+    }
+
+    html += '<div class="breadcrumbs"><a href="#stdlib">' + escapeHtml(t.navStdlib) + "</a><span>/</span><span>" + escapeHtml(domObj ? domObj.label : mod.domain) + "</span><span>/</span><span>" + escapeHtml(mod.name) + "</span></div>";
+
+    html += '<header class="chapter-header">';
+    html += '<div class="chapter-meta-row">';
+    if (mod.noAlloc) html += '<span class="badge badge-gold">no_alloc</span>';
+    if (mod.verified) html += '<span class="badge badge-emerald">✓ verified' + (api.verifiedCount ? " (" + api.verifiedCount + ")" : "") + "</span>";
+    if (api.counts) {
+      if (api.counts.types) html += '<span class="badge">' + api.counts.types + " types</span>";
+      if (api.counts.totalCallables) html += '<span class="badge">' + api.counts.totalCallables + " fns &amp; methods</span>";
+    }
+    html += '<span class="badge">' + escapeHtml(mod.sourceFile || api.sourceFile || "") + (api.lineCount ? " · " + api.lineCount + "L" : "") + "</span>";
+    html += "</div>";
+
+    html += '<h1 class="chapter-title" style="font-family:var(--font-mono)">' + escapeHtml(mod.name) + "</h1>";
+    html += '<p class="chapter-summary">' + renderInlineMarkdown(mod.summary || mod.shortDesc || "") + "</p>";
+
+    html += '<div class="std-import-bar">';
+    html += '<code class="std-import-code">' + HL.highlight("import " + mod.name, "dm") + "</code>";
+    html += '<button type="button" class="copy-btn" data-copy="' + encodeCopyPayload("import " + mod.name) + '">' + escapeHtml(t.copyImport) + "</button>";
+    html += "</div>";
+    html += "</header>";
+
+    // Overview (Why / When / How)
+    if (mod.why || mod.when || mod.how) {
+      tocItems.push({ id: "std-overview", label: t.stdlibOverviewTitle });
+      html += '<section class="doc-section" id="std-overview">';
+      html += "<h2>" + escapeHtml(t.stdlibOverviewTitle) + "</h2>";
+      html += renderConceptCards({ why: mod.why, when: mod.when, how: mod.how });
+      html += "</section>";
+    }
+
+    // Practical Examples (multi-example or fallback single snippet)
+    var examples = Array.isArray(mod.examples) && mod.examples.length
+      ? mod.examples
+      : (mod.snippet ? [{ title: mod.name + t.stdlibUsageExample, code: mod.snippet }] : []);
+    if (examples.length) {
+      tocItems.push({ id: "std-examples", label: t.stdlibExamplesTitle });
+      html += '<section class="doc-section" id="std-examples">';
+      html += "<h2>" + escapeHtml(t.stdlibExamplesTitle) + "</h2>";
+      examples.forEach(function (ex) {
+        html += renderCodeBlock({
+          lang: "dm",
+          title: ex.title || (mod.name + t.stdlibUsageExample),
+          code: ex.code || "",
+          caption: ex.caption || ""
+        });
+      });
+      html += "</section>";
+    }
+
+    // In-module live API filter
+    var hasApiItems = (api.consts && api.consts.length) || (api.types && api.types.length) || (api.extensions && api.extensions.length) || (api.fnGroups && api.fnGroups.length);
+    if (hasApiItems) {
+      html += '<div class="std-module-filter">';
+      html += '<input type="search" id="stdlib-module-filter" value="' + escapeHtml(state.stdlibFilter.moduleQuery) + '" placeholder="' + escapeHtml(t.stdlibModuleFilterPlaceholder) + '">';
+      html += "</div>";
+    }
+
+    // Constants
+    if (api.consts && api.consts.length) {
+      tocItems.push({ id: "std-constants", label: t.stdlibConstantsTitle + " (" + api.consts.length + ")" });
+      html += '<section class="doc-section" id="std-constants" data-api-section="true">';
+      html += "<h2>" + escapeHtml(t.stdlibConstantsTitle) + "</h2>";
+      html += '<div class="api-list">';
+      api.consts.forEach(function (c) {
+        html += '<div class="api-entry" data-api-item="' + escapeHtml(normalizeText(c.name + " " + c.sig)) + '">';
+        html += '<div class="api-entry-top"><div class="api-sig">' + HL.highlight(c.sig, "dm") + '</div><span class="api-line-ref">L' + c.line + "</span></div>";
+        if (c.doc) html += '<p class="api-desc">' + renderInlineMarkdown(c.doc) + "</p>";
+        html += "</div>";
+      });
+      html += "</div></section>";
+    }
+
+    // Types, Structs, Enums, Traits
+    if (api.types && api.types.length) {
+      tocItems.push({ id: "std-types", label: t.stdlibTypesTitle + " (" + api.types.length + ")" });
+      html += '<section class="doc-section" id="std-types" data-api-section="true">';
+      html += "<h2>" + escapeHtml(t.stdlibTypesTitle) + "</h2>";
+      api.types.forEach(function (ty) {
+        var tid = slugId("type", ty.name);
+        tocItems.push({ id: tid, label: "  · " + ty.name });
+        html += '<div class="api-type-card" id="' + escapeHtml(tid) + '" data-api-block="' + escapeHtml(normalizeText(ty.name + " " + ty.sig + " " + (ty.methods || []).map(function (m) { return m.name; }).join(" "))) + '">';
+        html += '<div class="api-type-head">';
+        html += '<div class="api-type-title-row">';
+        html += '<span class="api-type-sig">' + HL.highlight(ty.sig, "dm") + "</span>";
+        html += '<span class="api-entry-badges"><span class="api-kind-badge">' + escapeHtml(ty.kind) + '</span><span class="api-line-ref">L' + ty.line + "</span></span>";
+        html += "</div></div>";
+
+        html += '<div class="api-type-body">';
+        html += '<p class="api-type-desc">' + renderInlineMarkdown(describeType(ty, mod)) + "</p>";
+
+        if (ty.traits && ty.traits.length) {
+          html += '<div class="api-traits-row"><span>' + escapeHtml(t.stdlibImplementsLabel) + "</span>";
+          ty.traits.forEach(function (tr) { html += '<span class="badge">' + escapeHtml(tr) + "</span>"; });
+          html += "</div>";
+        }
+
+        if (ty.fields && ty.fields.length) {
+          html += '<div class="api-fields-box">' + HL.highlight(ty.fields.join("\n"), "dm") + "</div>";
+        }
+        if (ty.variants && ty.variants.length) {
+          html += '<div class="api-fields-box">' + HL.highlight(ty.variants.join("\n"), "dm") + "</div>";
+        }
+        if (ty.invariants && ty.invariants.length) {
+          html += '<div class="api-contracts" style="margin-bottom:12px">' + ty.invariants.map(function (inv) {
+            return "<div>" + HL.highlight(inv, "dm") + "</div>";
+          }).join("") + "</div>";
+        }
+
+        if (ty.methods && ty.methods.length) {
+          var openByDefault = ty.methods.length <= 12;
+          html += '<details class="api-methods-details"' + (openByDefault ? " open" : "") + ">";
+          html += "<summary>" + escapeHtml(t.stdlibMethodsCount(ty.methods.length)) + "</summary>";
+          html += '<div class="api-list">';
+          ty.methods.forEach(function (m) {
+            html += renderApiEntryHtml(m, mod, ty.name);
+          });
+          html += "</div></details>";
+        }
+
+        html += "</div></div>";
+      });
+      html += "</section>";
+    }
+
+    // Extensions (`extend Type`)
+    if (api.extensions && api.extensions.length) {
+      tocItems.push({ id: "std-extensions", label: t.stdlibExtensionsTitle });
+      html += '<section class="doc-section" id="std-extensions" data-api-section="true">';
+      html += "<h2>" + escapeHtml(t.stdlibExtensionsTitle) + "</h2>";
+      api.extensions.forEach(function (ex) {
+        var eid = slugId("ext", ex.target);
+        html += '<div class="api-type-card" id="' + escapeHtml(eid) + '" data-api-block="' + escapeHtml(normalizeText("extend " + ex.target + " " + (ex.methods || []).map(function (m) { return m.name; }).join(" "))) + '">';
+        html += '<div class="api-type-head"><div class="api-type-title-row">';
+        html += '<span class="api-type-sig">' + HL.highlight("extend " + ex.target, "dm") + "</span>";
+        html += '<span class="api-kind-badge">extend</span></div></div>';
+        html += '<div class="api-type-body">';
+        if (ex.doc) html += '<p class="api-type-desc">' + renderInlineMarkdown(ex.doc) + "</p>";
+        html += '<div class="api-list">';
+        (ex.methods || []).forEach(function (m) {
+          html += renderApiEntryHtml(m, mod, ex.target);
+        });
+        html += "</div></div></div>";
+      });
+      html += "</section>";
+    }
+
+    // Top-level Function Groups
+    if (api.fnGroups && api.fnGroups.length) {
+      api.fnGroups.forEach(function (grp, gIdx) {
+        if (!grp.functions || !grp.functions.length) return;
+        var gid = slugId("fns", grp.title + "-" + gIdx);
+        tocItems.push({ id: gid, label: stripInlineMarkdown(grp.title) + " (" + grp.functions.length + ")" });
+        html += '<section class="doc-section" id="' + escapeHtml(gid) + '" data-api-section="true">';
+        html += "<h2>" + renderInlineMarkdown(grp.title, { noLinks: true }) + ' <span class="badge">' + grp.functions.length + "</span></h2>";
+        html += '<div class="api-list">';
+        grp.functions.forEach(function (fn) {
+          html += renderApiEntryHtml(fn, mod, "");
+        });
+        html += "</div></section>";
+      });
+    }
+
+    // Prev / Next Module Pager
+    html += '<nav class="chapter-pager" aria-label="' + escapeHtml(t.pagerAria) + '">';
+    if (prev) {
+      html += '<a href="#stdlib/' + encodeURIComponent(prev.name) + '" class="pager-card prev">';
+      html += '<span class="pager-dir">' + escapeHtml(t.pagerPrev) + "</span>";
+      html += '<span class="pager-title" style="font-family:var(--font-mono)">' + escapeHtml(prev.name) + "</span></a>";
+    }
+    if (next) {
+      html += '<a href="#stdlib/' + encodeURIComponent(next.name) + '" class="pager-card next">';
+      html += '<span class="pager-dir">' + escapeHtml(t.pagerNext) + "</span>";
+      html += '<span class="pager-title" style="font-family:var(--font-mono)">' + escapeHtml(next.name) + "</span></a>";
+    }
+    html += "</nav>";
+    html += "</article>";
+
+    // Right TOC
+    html += '<aside class="toc-aside" aria-label="' + escapeHtml(t.tocAria) + '">';
+    html += '<h2 class="toc-title">' + escapeHtml(t.tocTitle) + "</h2>";
+    html += '<ul class="toc-list" id="toc-list">';
+    tocItems.forEach(function (item, tIdx) {
+      html += '<li><a href="#stdlib/' + encodeURIComponent(mod.name) + "/" + encodeURIComponent(item.id) + '" class="toc-link' + (tIdx === 0 ? " active" : "") + '" data-toc-target="' + escapeHtml(item.id) + '">' + escapeHtml(item.label) + "</a></li>";
+    });
+    html += "</ul></aside>";
+
+    html += "</div>";
+    return html;
+  }
+
+  function renderStdlibOverviewView() {
     var t = ui();
     var stdlib = getStdlib();
     var modules = stdlib.modules || [];
     var domains = stdlib.domains || [];
-    var filtered = getFilteredModules();
+    var filtered = getFilteredModules(false);
+    var totals = getStdlibTotals();
 
     var countsByDomain = {};
     modules.forEach(function (m) {
       countsByDomain[m.domain] = (countsByDomain[m.domain] || 0) + 1;
     });
 
-    var html = '<div class="wide-layout">';
+    var html = '<div class="guide-layout" style="grid-template-columns:var(--sidebar-w) minmax(0, 1fr)">';
+    html += renderStdlibSidebarHtml("");
+
+    html += '<div class="std-overview-wrap">';
     if (!hasRealDataForLang(state.lang)) {
       html += '<div class="fallback-banner">' + t.fallbackBannerHtml + "</div>";
     }
 
-    html += '<div class="section-heading" style="margin-top:0">';
-    html += '<div><h1 class="chapter-title" style="margin-bottom:6px">' + escapeHtml(t.stdlibHeading) + "</h1><p>" + t.stdlibSubtitleHtml(modules.length) + "</p></div>";
+    html += '<header class="std-overview-header">';
+    html += '<div style="display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:12px">';
+    html += '<h1 class="chapter-title" style="margin-bottom:4px">' + escapeHtml(t.stdlibHeading) + "</h1>";
     html += '<span class="badge badge-emerald" id="stdlib-result-count">' + escapeHtml(t.stdlibShowing(filtered.length, modules.length)) + "</span>";
     html += "</div>";
+    html += '<p class="chapter-summary" style="margin-bottom:0">' + t.stdlibSubtitleHtml(modules.length, totals.types, totals.callables) + "</p>";
+    html += "</header>";
 
-    html += '<div class="stdlib-controls">';
-    html += '<div class="stdlib-search-row">';
-    html += '<input type="search" id="stdlib-search-input" class="input-search" value="' + escapeHtml(state.stdlibFilter.query) + '" placeholder="' + escapeHtml(t.stdlibSearchPlaceholder) + '">';
-    html += '<button type="button" class="filter-toggle' + (state.stdlibFilter.onlyNoAlloc ? " active" : "") + '" id="filter-noalloc">' + escapeHtml(t.stdlibOnlyNoAlloc) + "</button>";
-    html += '<button type="button" class="filter-toggle' + (state.stdlibFilter.onlyVerified ? " active" : "") + '" id="filter-verified">' + escapeHtml(t.stdlibOnlyVerified) + "</button>";
-    html += "</div>";
-
-    html += '<div class="domain-pills">';
+    html += '<div class="std-domain-pills">';
     html += '<button type="button" class="domain-pill' + (state.stdlibFilter.domain === "all" ? " active" : "") + '" data-domain="all">' + escapeHtml(t.stdlibAllDomains) + ' <span class="domain-count">' + modules.length + "</span></button>";
     domains.forEach(function (dom) {
       var cnt = countsByDomain[dom.id] || 0;
       html += '<button type="button" class="domain-pill' + (state.stdlibFilter.domain === dom.id ? " active" : "") + '" data-domain="' + escapeHtml(dom.id) + '">' + escapeHtml(dom.label) + ' <span class="domain-count">' + cnt + "</span></button>";
     });
-    html += "</div></div>";
-
-    html += '<div id="stdlib-grid-host">' + renderStdlibGridHtml() + "</div>";
     html += "</div>";
-    html += '<div class="mobile-only-sidebar">' + renderSidebarHtml("") + "</div>";
+
+    html += '<div id="stdlib-grid-host">' + renderStdlibDirectoryHtml() + "</div>";
+    html += "</div></div>";
     return html;
+  }
+
+  function renderStdlibView(modName) {
+    if (modName) return renderStdlibModulePage(modName);
+    return renderStdlibOverviewView();
   }
 
   function renderCliView() {
@@ -1400,10 +1896,13 @@
       html += '<div class="cli-card">';
       html += '<div class="cli-card-top">';
       html += '<span class="cli-cmd-name">' + escapeHtml(item.cmd) + "</span>";
-      html += '<button type="button" class="copy-btn" data-copy="' + encodeCopyPayload(item.usage) + '">' + escapeHtml(t.copy) + "</button>";
+      html += '<button type="button" class="copy-btn" data-copy="' + encodeCopyPayload(item.example || item.usage) + '">' + escapeHtml(t.copy) + "</button>";
       html += "</div>";
       html += '<div class="cli-usage">' + escapeHtml(item.usage) + "</div>";
-      html += '<p style="margin:0;font-size:0.88rem;color:var(--text-secondary)">' + renderInlineMarkdown(item.summary) + "</p>";
+      html += '<p class="cli-summary">' + renderInlineMarkdown(item.summary) + "</p>";
+      if (item.example && item.example !== item.usage) {
+        html += '<div class="cli-usage" style="color:var(--emerald-400)">$ ' + escapeHtml(item.example) + "</div>";
+      }
       if (item.chapterSlug) {
         var exists = (guide.chapters || []).some(function (c) { return c.slug === item.chapterSlug; });
         if (exists) {
@@ -1436,7 +1935,7 @@
       searchIndex.push({
         kind: t.searchKindChapter,
         title: t.chapterAbbrev + " " + (ch.number || "") + ": " + ch.title,
-        subtitle: ch.summary || "",
+        subtitle: stripInlineMarkdown(ch.summary || ""),
         href: "#guide/" + encodeURIComponent(ch.slug),
         haystack: normalizeText(stripInlineMarkdown([ch.title, ch.shortTitle, ch.summary, (ch.badges || []).join(" ")].join(" ")))
       });
@@ -1455,26 +1954,46 @@
       searchIndex.push({
         kind: "CLI",
         title: c.cmd,
-        subtitle: c.summary + " — " + c.usage,
+        subtitle: stripInlineMarkdown(c.summary),
         href: "#cli",
         haystack: normalizeText(c.cmd + " " + c.usage + " " + c.summary)
       });
     });
 
     (stdlib.modules || []).forEach(function (mod) {
+      var api = getStdlibApi(mod.name);
+      var allFnNames = [];
+      if (api) {
+        (api.fnGroups || []).forEach(function (g) {
+          (g.functions || []).forEach(function (fn) { allFnNames.push(fn.name); });
+        });
+        (api.types || []).forEach(function (ty) {
+          allFnNames.push(ty.name);
+          (ty.methods || []).forEach(function (m) { allFnNames.push(m.name); });
+          searchIndex.push({
+            kind: ty.kind,
+            title: ty.name + " (" + mod.name + ")",
+            subtitle: stripInlineMarkdown(describeType(ty, mod)),
+            href: "#stdlib/" + encodeURIComponent(mod.name) + "/" + encodeURIComponent(slugId("type", ty.name)),
+            haystack: normalizeText([ty.name, ty.sig, mod.name, (ty.methods || []).map(function (m) { return m.name; }).join(" ")].join(" "))
+          });
+        });
+      }
       searchIndex.push({
         kind: "std/",
         title: mod.name,
-        subtitle: mod.summary || "",
+        subtitle: getShortDesc(mod),
         href: "#stdlib/" + encodeURIComponent(mod.name),
         haystack: normalizeText([
           mod.name,
           mod.domain,
-          mod.summary,
+          mod.shortDesc || "",
+          mod.summary || "",
           mod.noAlloc ? "no_alloc bare-metal" : "",
           mod.verified ? "verified formal" : "",
           (mod.types || []).join(" "),
-          (mod.functions || []).join(" ")
+          (mod.functions || []).join(" "),
+          allFnNames.join(" ")
         ].join(" "))
       });
     });
@@ -1635,7 +2154,7 @@
       return { view: "guide", param: parts[1] || "", anchor: parts[2] || "" };
     }
     if (parts[0] === "stdlib") {
-      return { view: "stdlib", param: parts.slice(1).join("/"), anchor: "" };
+      return { view: "stdlib", param: parts[1] || "", anchor: parts[2] || "" };
     }
     if (parts[0] === "cli") {
       return { view: "cli", param: "", anchor: "" };
@@ -1700,22 +2219,17 @@
         global.scrollTo({ top: 0, behavior: "auto" });
       }
     } else if (route.view === "stdlib") {
-      if (route.param && !preserveScroll) {
-        state.stdlibFilter.domain = "all";
-        state.stdlibFilter.query = "";
-        state.stdlibFilter.onlyNoAlloc = false;
-        state.stdlibFilter.onlyVerified = false;
-        state.stdlibFilter.expanded.add(route.param);
-      }
-      shell.innerHTML = renderStdlibView();
+      state.stdlibFilter.moduleQuery = "";
+      shell.innerHTML = renderStdlibView(route.param);
       document.title = (route.param ? stripInlineMarkdown(route.param) + " · " : "") + t.stdlibPageTitle;
       bindStdlibInput();
+      if (route.param) setupTocScrollSpy();
       if (preserveScroll) {
         global.scrollTo({ top: savedY, behavior: "auto" });
-      } else if (route.param) {
-        var modEl = document.getElementById("mod-" + route.param.replace(/[^a-zA-Z0-9_-]/g, "-"));
-        if (modEl) {
-          setTimeout(function () { modEl.scrollIntoView({ behavior: "smooth", block: "center" }); }, 40);
+      } else if (route.anchor) {
+        var stdAnchor = document.getElementById(route.anchor);
+        if (stdAnchor) {
+          setTimeout(function () { stdAnchor.scrollIntoView({ behavior: "smooth", block: "start" }); }, 30);
         }
       } else {
         global.scrollTo({ top: 0, behavior: "auto" });
@@ -1733,22 +2247,67 @@
     updateProgressUI();
   }
 
-  function refreshStdlibGridOnly() {
+  function refreshStdlibViews() {
+    var activeMod = state.route.view === "stdlib" ? state.route.param : "";
+    var sidebarGroups = document.getElementById("stdlib-sidebar-groups");
+    if (sidebarGroups) {
+      var temp = document.createElement("div");
+      temp.innerHTML = renderStdlibSidebarHtml(activeMod);
+      var nextGroups = temp.querySelector("#stdlib-sidebar-groups");
+      if (nextGroups) sidebarGroups.innerHTML = nextGroups.innerHTML;
+    }
     var host = document.getElementById("stdlib-grid-host");
     var count = document.getElementById("stdlib-result-count");
-    if (host) host.innerHTML = renderStdlibGridHtml();
+    if (host) host.innerHTML = renderStdlibDirectoryHtml();
     if (count) {
       var total = (getStdlib().modules || []).length;
-      count.textContent = ui().stdlibShowing(getFilteredModules().length, total);
+      count.textContent = ui().stdlibShowing(getFilteredModules(false).length, total);
     }
   }
 
+  function applyInModuleFilter() {
+    var q = normalizeText(state.stdlibFilter.moduleQuery.trim());
+    document.querySelectorAll("[data-api-item]").forEach(function (el) {
+      var hay = el.getAttribute("data-api-item") || "";
+      el.style.display = (!q || hay.indexOf(q) !== -1) ? "" : "none";
+    });
+    document.querySelectorAll("[data-api-block]").forEach(function (card) {
+      var items = card.querySelectorAll("[data-api-item]");
+      if (!q) {
+        card.style.display = "";
+        return;
+      }
+      var hay = card.getAttribute("data-api-block") || "";
+      var anyVisible = hay.indexOf(q) !== -1;
+      items.forEach(function (it) { if (it.style.display !== "none") anyVisible = true; });
+      card.style.display = anyVisible ? "" : "none";
+      if (anyVisible) {
+        var det = card.querySelector("details");
+        if (det) det.open = true;
+      }
+    });
+    document.querySelectorAll("[data-api-section]").forEach(function (sec) {
+      var anyVis = false;
+      sec.querySelectorAll("[data-api-item], [data-api-block]").forEach(function (it) {
+        if (it.style.display !== "none") anyVis = true;
+      });
+      sec.style.display = (!q || anyVis) ? "" : "none";
+    });
+  }
+
   function bindStdlibInput() {
-    var input = document.getElementById("stdlib-search-input");
-    if (input) {
-      input.addEventListener("input", function () {
-        state.stdlibFilter.query = input.value;
-        refreshStdlibGridOnly();
+    var sbInput = document.getElementById("stdlib-sidebar-search");
+    if (sbInput) {
+      sbInput.addEventListener("input", function () {
+        state.stdlibFilter.query = sbInput.value;
+        refreshStdlibViews();
+      });
+    }
+    var modInput = document.getElementById("stdlib-module-filter");
+    if (modInput) {
+      modInput.addEventListener("input", function () {
+        state.stdlibFilter.moduleQuery = modInput.value;
+        applyInModuleFilter();
       });
     }
   }
@@ -1857,29 +2416,21 @@
         document.querySelectorAll(".domain-pill[data-domain]").forEach(function (el) {
           el.classList.toggle("active", el.getAttribute("data-domain") === state.stdlibFilter.domain);
         });
-        refreshStdlibGridOnly();
+        refreshStdlibViews();
         return;
       }
 
-      if (target.closest("#filter-noalloc")) {
-        state.stdlibFilter.onlyNoAlloc = !state.stdlibFilter.onlyNoAlloc;
-        document.getElementById("filter-noalloc").classList.toggle("active", state.stdlibFilter.onlyNoAlloc);
-        refreshStdlibGridOnly();
-        return;
-      }
-      if (target.closest("#filter-verified")) {
-        state.stdlibFilter.onlyVerified = !state.stdlibFilter.onlyVerified;
-        document.getElementById("filter-verified").classList.toggle("active", state.stdlibFilter.onlyVerified);
-        refreshStdlibGridOnly();
-        return;
-      }
-
-      var modHead = target.closest("[data-toggle-mod]");
-      if (modHead) {
-        var modName = modHead.getAttribute("data-toggle-mod");
-        if (state.stdlibFilter.expanded.has(modName)) state.stdlibFilter.expanded.delete(modName);
-        else state.stdlibFilter.expanded.add(modName);
-        refreshStdlibGridOnly();
+      var stdToggle = target.closest("[data-std-toggle]");
+      if (stdToggle) {
+        var which = stdToggle.getAttribute("data-std-toggle");
+        if (which === "noalloc") {
+          state.stdlibFilter.onlyNoAlloc = !state.stdlibFilter.onlyNoAlloc;
+          stdToggle.classList.toggle("active", state.stdlibFilter.onlyNoAlloc);
+        } else if (which === "verified") {
+          state.stdlibFilter.onlyVerified = !state.stdlibFilter.onlyVerified;
+          stdToggle.classList.toggle("active", state.stdlibFilter.onlyVerified);
+        }
+        refreshStdlibViews();
         return;
       }
 

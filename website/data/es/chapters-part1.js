@@ -13,6 +13,8 @@ window.DEMANTOID_CHAPTERS_P1_ES = [
     shortTitle: "Introducción y CLI",
     level: "Básico",
     readMinutes: 14,
+    cardSummary:
+      "Pilares de diseño, instalación del compilador, estructura de proyectos, módulos y los 11 comandos del CLI dm.",
     summary:
       "Filosofía y los cinco pilares de Demantoid, compilación e instalación del compilador `dm`, anatomía de un proyecto, sistema de módulos (`module`, `import`, `as`, `pub`), y referencia exhaustiva de los 11 comandos del CLI con salidas reales.",
     badges: ["LLVM 23", "MVS", "Módulos", "CLI dm"],
@@ -271,6 +273,8 @@ window.DEMANTOID_CHAPTERS_P1_ES = [
     shortTitle: "Sintaxis y Bloques",
     level: "Básico",
     readMinutes: 18,
+    cardSummary:
+      "Variables, literales, precedencia de operadores, rangos estilo Ruby, control de flujo y bloques zero-GC inline.",
     summary:
       "Referencia completa de variables, `const`, todos los literales (decimales, hex, binario, octal, científica, raw strings, interpolación, caracteres, símbolos, tuplas, arrays y mapas), tabla completa de precedencia de operadores, rangos estilo Ruby (`..`/`..=`/`...`), control de flujo, azúcar Ruby+TS y bloques zero-GC inline.",
     badges: ["Ruby + TS", "Operadores", "Rangos", "Bloques"],
@@ -544,6 +548,8 @@ window.DEMANTOID_CHAPTERS_P1_ES = [
     shortTitle: "Tipos, Option y Result",
     level: "Básico",
     readMinutes: 20,
+    cardSummary:
+      "Tipos primitivos y compuestos, structs con invariantes, narrowing de Option, Result con try, enums exhaustivos y refinamientos where.",
     summary:
       "Enciclopedia completa de TODOS los tipos de Demantoid (tamaño, rango y semántica), ejemplo práctico con todos los tipos y conversiones exactas, `struct` con `@campo`/`invariant`/`with`, `Option[T]`/`T?` con narrowing y widening, `Result[T, E]` con `try`/RAII, Payload Enums con `match` exhaustivo y refinamientos `where`.",
     badges: ["Tipos", "Option", "Result", "Refinamientos"],

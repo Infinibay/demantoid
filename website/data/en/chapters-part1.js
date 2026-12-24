@@ -13,6 +13,8 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
     shortTitle: "Introduction & CLI",
     level: "Beginner",
     readMinutes: 14,
+    cardSummary:
+      "Core design pillars, compiler setup, project layout, module imports, and all 11 dm CLI commands.",
     summary:
       "Philosophy and the five pillars of Demantoid, building and installing the `dm` compiler, project anatomy, the module system (`module`, `import`, `as`, `pub`), and a comprehensive reference of all 11 CLI commands with real outputs.",
     badges: ["LLVM 23", "MVS", "Modules", "CLI dm"],
@@ -271,6 +273,8 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
     shortTitle: "Syntax & Blocks",
     level: "Beginner",
     readMinutes: 18,
+    cardSummary:
+      "Variables, literals, operator precedence, Ruby-style inclusive and exclusive ranges, control flow, and zero-GC blocks.",
     summary:
       "Complete reference for variables, `const`, all literals (decimal, hex, binary, octal, scientific, raw strings, interpolation, chars, symbols, tuples, arrays, and maps), full operator precedence table, Ruby-style ranges (`..`/`..=`/`...`), control flow, Ruby+TS sugar, and zero-GC inlined blocks.",
     badges: ["Ruby + TS", "Operators", "Ranges", "Blocks"],
@@ -544,6 +548,8 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
     shortTitle: "Types, Option & Result",
     level: "Beginner",
     readMinutes: 20,
+    cardSummary:
+      "Every primitive and composite type, structs with invariants, Option narrowing, Result with try, exhaustive enums, and where refinements.",
     summary:
       "Complete encyclopedia of EVERY Demantoid type (size, range, and semantics), practical showcase covering all types and exact conversions, `struct` with `@field`/`invariant`/`with`, `Option[T]`/`T?` with narrowing and widening, `Result[T, E]` with `try`/RAII, Payload Enums with exhaustive `match`, and `where` refinements.",
     badges: ["Types", "Option", "Result", "Refinements"],

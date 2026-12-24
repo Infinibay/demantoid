@@ -1,155 +1,147 @@
 // Demantoid Interactive Documentation — Part II: Tipos, Traits, Genéricos y Memoria MVS
 // Chapters 4 & 5:
-//   - Cap. 4 (`genericos-traits-extend`): Genéricos, los 14 Traits, Enumerable[T], Composición y extend
+//   - Cap. 4 (`genericos-traits-extend`): Genéricos, Traits, Enumerable[T], Composición y extend
 //   - Cap. 5 (`memoria-mvs-no-alloc`): Seguridad de Memoria en 5 Capas (MVS + RAII + Concurrencia + no_alloc)
-// Auto-loaded via <script src="data/chapters-part2.js"></script>
+// Loaded before website/data/es/guide.js
 
 window.DEMANTOID_CHAPTERS_P2_ES = [
   // ===========================================================================
-  // CAPÍTULO 4: GENÉRICOS, TODOS LOS TRAITS, ENUMERABLE[T], COMPOSICIÓN Y EXTEND
+  // CAPÍTULO 4: GENÉRICOS, TRAITS, ENUMERABLE[T], COMPOSICIÓN Y EXTEND
   // ===========================================================================
   {
     slug: "genericos-traits-extend",
     part: "tipos-memoria",
     number: 4,
-    title: "Genéricos, Todos los Traits, Enumerable[T], Composición y extend",
+    title: "Genéricos, Traits, Enumerable[T], Composición y `extend`",
     shortTitle: "Genéricos y Traits",
     level: "Intermedio",
     readMinutes: 18,
+    cardSummary:
+      "Domina el polimorfismo a costo cero sin herencia de clases: los 14 traits integrados, genéricos monomorfizados y const generics, pipelines Enumerable sin GC, composición por delegación y extensiones léxicas.",
     summary:
-      "Enciclopedia completa del sistema de traits y polimorfismo en Demantoid: los 14 traits del lenguaje y `std/`, matriz exacta de implementaciones por tipo, genéricos monomorfizados y `const` generics, `Iterator[T]`/`Enumerable[T]` con `yield` zero-GC, composición sin herencia (`via`, `delegate`, `any`) y extensiones léxicas `extend`.",
+      "Guía clara y práctica del polimorfismo y la reutilización en Demantoid: por qué los traits reemplazan a la herencia, recetas enfocadas para los 14 traits core y de std/, genéricos monomorfizados y const generics, pipelines Iterator/Enumerable zero-GC, composición frente a despacho dinámico y extend con alcance léxico.",
     badges: ["14 Traits", "Genéricos", "const Generics", "Enumerable[T]", "extend"],
     sections: [
+      // -----------------------------------------------------------------------
+      // 4.1 Por Qué Traits en Vez de Herencia
+      // -----------------------------------------------------------------------
       {
         id: "catalogo-todos-los-traits",
-        title: "Catálogo Exhaustivo de los 14 Traits del Lenguaje y `std/`",
+        title: "¿Por Qué Traits en Vez de Herencia?",
         blocks: [
           {
+            type: "concept",
+            why: "La herencia de clases acopla el layout de memoria con el comportamiento, crea jerarquías frágiles y obliga silenciosamente a usar tablas virtuales (vtables) e indirección en heap en llamadas ordinarias.",
+            when: "Siempre que quieras que tipos distintos (números, cadenas, structs, sockets o archivos) compartan una capacidad común como hashing, ordenamiento, formato, iteración o lectura de bytes.",
+            how: "Declaras un `trait` que define solo las firmas requeridas y añades bloques explícitos `impl Trait for MiTipo`. El compilador resuelve las llamadas estáticamente en compilación con cero sobrecoste."
+          },
+          {
             type: "p",
-            text: "A diferencia de los lenguajes orientados a objetos tradicionales con herencia de clases, en Demantoid **todo comportamiento polimórfico se expresa mediante traits**. Además de poder definir tus propios traits, el compilador y la librería estándar proveen **14 traits fundamentales** repartidos en cuatro familias: **7 traits de núcleo en `std.prelude`**, **2 traits intrínsecos del compilador (`Copy` y `Drop`)**, **2 traits de iteración en `std.col.iter`** y **3 traits de I/O componible en `std.io`**."
+            text: "En Demantoid, **todo comportamiento polimórfico se expresa mediante traits**. Además de los que definas tú mismo, el compilador y la librería estándar incluyen **14 traits fundamentales** organizados en cuatro familias: **7 traits de núcleo en `std.prelude`**, **2 intrínsecos del compilador (`Copy`, `Drop`)**, **2 traits de iteración en `std.col.iter`** y **3 traits de I/O componible en `std.io`**."
           },
           {
             type: "table",
-            caption: "Catálogo maestro de todos los traits integrados y de la librería estándar",
-            headers: ["Trait", "Módulo", "Métodos / Firmas exactas", "Tipos integrados / `std/` que lo implementan", "Para qué se requiere"],
+            caption: "Las 4 familias de traits integrados y de `std/` (14 en total)",
+            headers: ["Familia", "Trait", "Método(s) clave", "Qué exige o habilita"],
             rows: [
               [
+                "**Núcleo (`std.prelude`)**",
                 "`Equatable`",
-                "`std.prelude`",
-                "`def equals?(other: Self) -> Bool` (junto a `==`, `!=` nativos en escalares y texto)",
-                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `StrView`, `Bytes`, `Uuid`, `BigInt`, `Duration`, `Instant`, `DateTime`, `FilePath`, `ByteBuf`, `Complex`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `ValueKind`, `RegexMatch`",
-                "Igualdad estructural genérica; requerido junto con `Hashable` por `Map[K, V]`, `Set[T]` y `LruCache[K, V]`."
+                "`def equals?(other: Self) -> Bool`",
+                "Igualdad estructural; requerido junto a `Hashable` por `Map[K, V]`, `Set[T]` y `LruCache[K, V]`."
               ],
               [
-                "`Comparable`",
-                "`std.prelude`",
-                "`def compare(other: Self) -> Int64` (`< 0`, `0`, `> 0`; junto a `<`, `<=`, `>`, `>=` en escalares)",
-                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `StrView`, `Uuid`, `BigInt`, `Duration`, `Instant`, `DateTime`, `TimerEntry`",
-                "Orden total: requerido por `algo.sort![T]`, `algo.binary_search[T]`, `BinaryHeap[T]`, `Enumerable.min_by[K]` y `Enumerable.max_by[K]`."
-              ],
-              [
+                "**Núcleo (`std.prelude`)**",
                 "`Hashable`",
-                "`std.prelude`",
                 "`def hash64 -> UInt64`",
-                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Bool`, `String`, `StrView`, `Bytes`, `Uuid`, `FilePath` *(no `Float64`)*",
-                "Hashing determinista de 64 bits (SplitMix64 / FNV-1a): requerido junto con `Equatable` por `Map[K, V]`, `Set[T]` y `LruCache[K, V]`."
+                "Hashing determinista de 64 bits; requerido junto a `Equatable` por colecciones hash."
               ],
               [
+                "**Núcleo (`std.prelude`)**",
+                "`Comparable`",
+                "`def compare(other: Self) -> Int64`",
+                "Orden total (`< 0`, `0`, `> 0`); requerido por `algo.sort!`, `algo.binary_search`, `BinaryHeap`, `min_by`/`max_by`."
+              ],
+              [
+                "**Núcleo (`std.prelude`)**",
                 "`Printable`",
-                "`std.prelude`",
                 "`def to_s -> String`",
-                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `StrView`, `Uuid`, `BigInt`, `Duration`, `DateTime`, `FilePath`, `Complex`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `ValueKind`, `RegexMatch` y los 5 tipos de `std.error`",
-                "Representación legible para `print_printable(item: Printable)`, logs, depuración e interpolación explícita `\"#{x.to_s}\"`."
+                "Formato legible para logs, `print_printable` e interpolación explícita `\"#{x.to_s}\"`."
               ],
               [
+                "**Núcleo (`std.prelude`)**",
                 "`Default`",
-                "`std.prelude`",
                 "`def default -> Self`",
-                "`Int64` (`0`), `Int32` (`0_i32`), `UInt64` (`0_u64`), `UInt32` (`0_u32`), `UInt8` (`0_u8`), `Float64` (`0.0`), `Bool` (`false`), `String` (`\"\"`), `Uuid`, `BigInt`",
-                "Construcción de valores iniciales neutros en algoritmos y estructuras genéricas."
+                "Valor inicial neutro en contenedores y algoritmos genéricos."
               ],
               [
+                "**Núcleo (`std.prelude`)**",
                 "`Clone`",
-                "`std.prelude`",
                 "`def clone -> Self`",
-                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `Uuid`, `BigInt`",
-                "Copia profunda explícita de valores con propiedad; requerido por `Locked[T: Clone]` y `OnceCell[T: Clone]` en `std.sync.mutex`."
+                "Copia profunda explícita de valores owned; requerido por `Locked[T: Clone]` y `OnceCell[T: Clone]`."
               ],
               [
-                "`Copy`",
-                "Compilador *(marker)*",
-                "*(sin métodos; verificado por `Ty::is_copy()`)*",
-                "`Int8..64`, `UInt8..64`, `Size`, `USize`, `Float32`, `Float64`, `Bool`, `Char`, `Unit`, `StrView`, `Bytes`, `ffi.CStr`, `RawPtr`, `Handle[T]`, `Enum`, tipos refinados, `Option[T]` si `T: Copy`, tuplas de campos `Copy`",
-                "Copia bit a bit trivial sin heap ni destructor: evita *moves* tras `take` y habilita buffers estáticos como `FixedRingBuf[T: Copy, const N: Size]`."
-              ],
-              [
-                "`Drop`",
-                "Compilador *(RAII)*",
-                "`def drop!`",
-                "`File`, `TempFile`, `TempDir`, `BufWriter[W]`, `TcpStream`, `TcpListener`, `UdpSocket`, `UnixStream`, `UnixListener`, `HttpServer`, `TlsStream`, `SqliteDb`, `PreparedStmt`, `Child`, `OwnedFd`, `Mmap`, `Mutex`, `RwLock`, `Condvar`, `Barrier`, `Semaphore`, `Locked[T]`, `OnceCell[T]`, `AtomicI64`, `AtomicBool`, `Channel[T]`, `CancelToken`",
-                "Destructor determinista en orden LIFO al salir de cualquier ámbito léxico (incluyendo `return` temprano y `try`)."
-              ],
-              [
+                "**Núcleo (`std.prelude`)**",
                 "`Error`",
-                "`std.prelude`",
-                "`def message -> StrView` y `def code -> Int64`",
-                "`IoError`, `ParseError`, `CryptoError`, `TlsError`, `DbError` (en `std.error`)",
-                "Jerarquía uniforme de errores tipados en `Result[T, E]` con mensaje zero-copy y código numérico de diagnóstico."
+                "`def message -> StrView`, `def code -> Int64`",
+                "Interfaz uniforme de errores tipados (`IoError`, `ParseError`, `CryptoError`, `TlsError`, `DbError`)."
               ],
               [
+                "**Intrínseco del compilador**",
+                "`Copy`",
+                "*(marcador — comprobado por el compilador)*",
+                "Copia bit a bit trivial sin heap ni destructor; evita moves y habilita `FixedRingBuf[T: Copy, const N: Size]`."
+              ],
+              [
+                "**Intrínseco del compilador**",
+                "`Drop`",
+                "`def drop!`",
+                "Destructor determinista LIFO ejecutado al salir de cualquier bloque (incluidos `return` y `try`)."
+              ],
+              [
+                "**Iteración (`std.col.iter`)**",
                 "`Iterator[T]`",
-                "`std.col.iter`",
                 "`def next! -> Option[T]`",
-                "`RangeIter`, `ArrayIter[T]`, `DequeIter[T]`, `MapIter[K, V]`, `SetIter[T]`, `TakeIter`, `DropIter`, `StepByIter`, `ZipIter`, `EnumerateIter`",
-                "Iteración *pull* paso a paso y composición de adaptadores perezosos sin asignaciones intermedias."
+                "Iteración *pull* paso a paso y adaptadores perezosos sin heap (`take_iter`, `drop_iter`, `step_by`, `zip_iter`)."
               ],
               [
+                "**Iteración (`std.col.iter`)**",
                 "`Enumerable[T]`",
-                "`std.col.iter`",
-                "`def each` *(con `yield`)* + **19 métodos por defecto** (`map`, `select`, `reduce`, `min_by`, etc.)",
-                "`IntRange`, `RangeIter`, `ArrayIter[T]`, `Deque[T]`, `DequeIter[T]`, `Map[K, V]`, `MapIter[K, V]`, `Set[T]`, `SetIter[T]` y todos los adaptadores perezosos",
-                "API funcional completa estilo Ruby sobre cualquier secuencia con bloques *inlined* 0-GC."
+                "`def each` *(con `yield`)*",
+                "Desbloquea automáticamente 19 métodos estilo Ruby (`map`, `select`, `reduce`, `min_by`, etc.) con *inlining* zero-GC."
               ],
               [
+                "**I/O (`std.io`)**",
                 "`Reader`",
-                "`std.io`",
                 "`def read!(mut buf: Array[UInt8], max_len: Int64) -> Result[Int64, IoError]`",
-                "`File`, `Cursor`, `Stdin`, `BufReader[R]`, `TcpStream`, `UnixStream`, `TlsStream`, `OwnedFd`",
-                "Lectura polimórfica de bytes: requerido por `BufReader[R: Reader]`, `io.read_all!`, `io.read_exact!`, `io.read_to_string!` e `io.copy!`."
+                "Lectura polimórfica (`File`, `Cursor`, `TcpStream`, `TlsStream`, `BufReader[R]`, `io.copy!`)."
               ],
               [
+                "**I/O (`std.io`)**",
                 "`Writer`",
-                "`std.io`",
-                "`def write!(data: Bytes) -> Result[Int64, IoError]` y `def flush! -> Result[Unit, IoError]`",
-                "`File`, `Cursor`, `Stdout`, `Stderr`, `BufWriter[W]`, `TcpStream`, `UnixStream`, `TlsStream`, `OwnedFd`",
-                "Escritura polimórfica de bytes: requerido por `BufWriter[W: Writer]` (con flush RAII en `Drop`), `io.write_all!` e `io.copy!`."
+                "`def write!(data: Bytes) -> Result[Int64, IoError]`, `def flush! -> Result[Unit, IoError]`",
+                "Escritura polimórfica (`File`, `Cursor`, `Stdout`, `TcpStream`, `TlsStream`, `BufWriter[W]`)."
               ],
               [
+                "**I/O (`std.io`)**",
                 "`Seeker`",
-                "`std.io`",
-                "`def seek!(pos: SeekFrom) -> Result[Int64, IoError]` (`SeekFrom = Start | Current | End`)",
-                "`File`, `Cursor`",
-                "Posicionamiento aleatorio en flujos buscables (archivos y buffers en memoria)."
+                "`def seek!(pos: SeekFrom) -> Result[Int64, IoError]`",
+                "Posicionamiento aleatorio (`SeekFrom::Start | Current | End`) en `File` y `Cursor`."
               ]
             ]
           },
           {
-            type: "p",
-            text: "La siguiente matriz detalla exactamente qué traits de `std.prelude` y del compilador implementa cada tipo primitivo y builtin:"
-          },
-          {
             type: "table",
-            caption: "Matriz de traits por tipo primitivo y builtin (al importar `std.prelude`)",
+            caption: "Qué traits core ya implementan los tipos integrados (al importar `std.prelude`)",
             headers: ["Tipo", "`Copy`", "`Equatable`", "`Comparable`", "`Hashable`", "`Printable`", "`Default`", "`Clone`"],
             rows: [
               ["`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`", "Sí", "Sí", "Sí", "Sí", "Sí", "Sí (`0`)", "Sí"],
               ["`Bool`", "Sí", "Sí", "Sí (`false < true`)", "Sí", "Sí", "Sí (`false`)", "Sí"],
               ["`Float64`", "Sí", "Sí", "Sí", "No *(IEEE NaN)*", "Sí", "Sí (`0.0`)", "Sí"],
-              ["`Int8`, `Int16`, `UInt16`, `Float32`, `Char`, `Size`, `USize`", "Sí", "Op. `==`/`!=` *", "Op. `<`/`>` *", "*(via `.to_i64`/`.to_u64`)*", "Interpolación `#{x}`", "—", "Copy trivial"],
-              ["`String` *(owned)*", "No *(RAII)*", "Sí", "Sí *(lexicográfico)*", "Sí *(FNV-1a)*", "Sí", "Sí (`\"\"`)", "Sí *(deep copy)*"],
+              ["`String` *(owned)*", "No *(RAII)*", "Sí", "Sí *(lexicográfico)*", "Sí *(FNV-1a)*", "Sí", "Sí (`\"\"`)", "Sí *(copia profunda)*"],
               ["`StrView` *(vista 2ª clase)*", "Sí", "Sí", "Sí *(lexicográfico)*", "Sí *(FNV-1a)*", "Sí", "No *(vista)*", "No *(vista)*"],
               ["`Bytes` *(vista 2ª clase)*", "Sí", "Sí", "—", "Sí *(FNV-1a)*", "—", "No *(vista)*", "No *(vista)*"],
-              ["`Handle[T]`, `RawPtr`, `ffi.CStr`, `Unit`", "Sí", "Op. `==`/`!=`", "—", "—", "—", "—", "Copy trivial"],
+              ["`Int8/16`, `UInt16`, `Float32`, `Char`, `Size`", "Sí", "Ops `==`/`!=`", "Ops `<`/`>`", "*(cast `.to_i64`)*", "`#{x}`", "—", "Copia trivial"],
               ["`Array[T]`, `FixedArray[T, N]`, `Pool[T]`", "No", "—", "—", "—", "—", "—", "—"]
             ]
           },
@@ -157,90 +149,161 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             type: "callout",
             kind: "info",
             title: "¿Por qué `Float64` no implementa `Hashable` ni `StrView`/`Bytes` implementan `Default`/`Clone`?",
-            text: "Son decisiones deliberadas de corrección: en IEEE 754, `NaN != NaN` y `+0.0 == -0.0` tienen patrones de bits distintos, lo que rompería la invariante `a.equals?(b) ==> a.hash64 == b.hash64` en `Map`/`Set`. Por su parte, `StrView` y `Bytes` son vistas de segunda clase (no son dueños de memoria), por lo que no necesitan `Clone` ni pueden fabricar un buffer owned en `Default`. Para anchos como `Int8`, `Int16`, `UInt16` o `Char`, todos los operadores nativos (`==`, `<`, `<=`, `>`, `>=`) funcionan directamente y puedes escribir tu propio `impl` o convertir a `Int64`/`UInt64` si los usas como claves de `Map`."
+            text: "En IEEE 754, `NaN != NaN` y `+0.0 == -0.0` tienen patrones de bits distintos, lo que rompería la invariante `a.equals?(b) ==> a.hash64 == b.hash64` de toda tabla hash. Por su parte, `StrView` y `Bytes` son vistas sin propiedad: ya son `Copy` (no necesitan `Clone`) y no pueden fabricar un buffer propio en `Default`."
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 4.2 Implementando Traits Core (Recetas Enfocadas)
+      // -----------------------------------------------------------------------
       {
         id: "implementar-multiples-traits",
-        title: "Implementando Múltiples Traits en Structs Propios (`Equatable`..`Drop`, `Error`, `std.io`)",
+        title: "Implementando Traits Core (`Equatable`..`Drop`, `Error`, `std.io`)",
         blocks: [
           {
+            type: "concept",
+            why: "Las colecciones genéricas (`Map`, `Set`, `BinaryHeap`), algoritmos de ordenamiento (`algo.sort!`) y adaptadores I/O (`BufReader`, `io.copy!`) solo funcionan con tus structs cuando les enseñas a comparar, hashear, formatear o leer tu tipo.",
+            when: "Implementa únicamente los traits que tu struct necesita: `Equatable + Hashable` para claves de mapa/conjunto, `Comparable` para ordenar o priorizar, `Printable` para logs, `Clone`/`Default` para contenedores, `Drop` para limpieza o `Error`/`Reader`/`Writer` para errores y flujos.",
+            how: "Añade un bloque enfocado `impl Trait for MiStruct ... end` por cada capacidad. El compilador verifica en compilación que existan todos los métodos con sus firmas exactas."
+          },
+          {
+            type: "h3",
+            text: "Receta 1: Hacer que un Struct Sea Clave de `Map` o `Set` (`Equatable` + `Hashable`)"
+          },
+          {
             type: "p",
-            text: "En Demantoid, añadir soporte completo para colecciones genéricas (`Map`, `Set`, `algo.sort!`, `BinaryHeap`), valores por defecto, clonación explícita, formato e incluso limpieza RAII a tus propios tipos consiste en declarar bloques `impl Trait for MiTipo` claros y explícitos:"
+            text: "Para usar un struct propio como clave en `Map[K, V]`, `Set[K]` o `LruCache[K, V]`, implementa `Equatable` y `Hashable`. Hashea siempre los **mismos campos exactos** que comparas en `equals?`:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "punto_todos_los_traits.dm",
-            code: "module PuntoTraitsDemo\nimport std.prelude\nimport std.col.map\nimport std.col.set\nimport std.col.algo\nimport std.col.deque\n\nstruct Punto\n  x: Int64\n  y: Int64\n  etiqueta: String\nend\n\nimpl Equatable for Punto\n  pub def equals?(other: Self) -> Bool\n    @x == other.x && @y == other.y\n  end\nend\n\nimpl Comparable for Punto\n  pub def compare(other: Self) -> Int64\n    if @x < other.x\n      -1\n    elsif @x > other.x\n      1\n    elsif @y < other.y\n      -1\n    elsif @y > other.y\n      1\n    else\n      0\n    end\n  end\nend\n\nimpl Hashable for Punto\n  pub def hash64 -> UInt64\n    # Invariante obligatoria: usa solo los mismos campos que `equals?` (`@x`, `@y`)\n    h1 = @x.hash64\n    h2 = @y.hash64\n    h1 ^ (h2 * 0x9e3779b97f4a7c15_u64)\n  end\nend\n\nimpl Printable for Punto\n  pub def to_s -> String\n    \"#{@etiqueta}(#{@x}, #{@y})\"\n  end\nend\n\nimpl Default for Punto\n  pub def default -> Self\n    Punto.new(x: 0, y: 0, etiqueta: \"origen\".to_string)\n  end\nend\n\nimpl Clone for Punto\n  pub def clone -> Self\n    Punto.new(x: @x, y: @y, etiqueta: @etiqueta.clone)\n  end\nend\n\nimpl Drop for Punto\n  def drop!\n    # Destructor RAII determinista al salir del alcance léxico\n  end\nend\n\ndef main\n  p1 = Punto.new(x: 3, y: 4, etiqueta: \"A\".to_string)\n  p2 = Punto.new(x: 1, y: 2, etiqueta: \"B\".to_string)\n  p0 = p1.default\n\n  # 1. `Map[K: Hashable + Equatable, V]` y `Set[T: Hashable + Equatable]`\n  sensores = Map[Punto, String].new\n  sensores.set!(p1.clone, \"sensor-norte\".to_string)\n  sensores.set!(p2.clone, \"sensor-sur\".to_string)\n\n  unicos = Set[Punto].new\n  unicos.add!(p1.clone)\n  unicos.add!(p2.clone)\n\n  # 2. `algo.sort![T: Comparable]` y `BinaryHeap[T: Comparable]`\n  lista = [p1.clone, p2.clone, p0.clone]\n  algo.sort!(mut lista)\n\n  heap = BinaryHeap[Punto].new\n  heap.push!(p1.clone)\n  heap.push!(p2.clone)\n\n  # 3. `Printable` con `to_s` y `print_printable`\n  puts \"Menor=#{lista[0].to_s}, unicos=#{unicos.size}, heap=#{heap.size}\"\nend"
+            title: "receta_clave_mapa.dm",
+            code: "module ClavesGrilla\nimport std.prelude\nimport std.col.map\nimport std.col.set\n\nstruct Celda\n  fila: Int64\n  col: Int64\nend\n\nimpl Equatable for Celda\n  pub def equals?(other: Self) -> Bool\n    @fila == other.fila && @col == other.col\n  end\nend\n\nimpl Hashable for Celda\n  pub def hash64 -> UInt64\n    # Invariante: hashear exactamente los mismos campos que compara `equals?`\n    @fila.hash64 ^ (@col.hash64 * 0x9e3779b97f4a7c15_u64)\n  end\nend\n\ndef main\n  visitadas = Set[Celda].new\n  etiquetas = Map[Celda, String].new\n\n  inicio = Celda.new(fila: 0, col: 0)\n  meta   = Celda.new(fila: 3, col: 5)\n  visitadas.add!(inicio)\n  etiquetas.set!(meta, \"salida\".to_string)\n\n  puts \"visitadas=#{visitadas.size}, meta=#{etiquetas.get(meta) ?? \"ninguna\"}\"\nend"
+          },
+          {
+            type: "h3",
+            text: "Receta 2: Ordenamiento, Colas de Prioridad, Formato y Ciclo de Vida (`Comparable`, `Printable`, `Clone`, `Default`, `Drop`)"
           },
           {
             type: "p",
-            text: "Exactamente el mismo principio aplica a los traits de I/O de `std.io` (`Reader`, `Writer`, `Seeker`) y al trait `Error` de `std.prelude`/`std.error`. Cualquier flujo —sea un `File` en disco, un `TcpStream`, un `TlsStream` cifrado o un `Cursor` en memoria— funciona sin cambios con `BufReader[R: Reader]`, `BufWriter[W: Writer]` e `io.copy![R: Reader, W: Writer]`:"
+            text: "Añade `Comparable` para ordenar structs con `algo.sort!` o priorizarlos en un `BinaryHeap`. Combínalo con `Printable`, `Default`, `Clone` o `Drop` cuando tu tipo posea recursos o requiera formato legible:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "io_traits_y_error.dm",
-            code: "module IoTraitsDemo\nimport std.prelude\nimport std.io\nimport std.error\n\n# Error de dominio propio implementando `Error` + `Printable`\nstruct ProtocolError\n  codigo: Int64\n  detalle: String\nend\n\nimpl Error for ProtocolError\n  pub def message -> StrView = @detalle\n  pub def code -> Int64 = @codigo\nend\n\nimpl Printable for ProtocolError\n  pub def to_s -> String = \"ProtocolError(#{@codigo}): #{@detalle}\"\nend\n\ndef copiar_y_leer -> Result[String, IoError]\n  origen = Cursor.from_str(\"linea 1\\nlinea 2\\nlinea 3\\n\")\n  destino = Cursor.new\n\n  # Algoritmo genérico `io.copy![R: Reader, W: Writer]` (monomorfizado, 0 vtable)\n  _ = try io.copy!(mut origen, mut destino)\n\n  # Trait `Seeker`: rebobinar el cursor al byte 0\n  _ = try destino.seek!(SeekFrom::Start(0))\n\n  # Adaptador genérico `BufReader[Cursor]` (exige `R: Reader`)\n  lector = BufReader[Cursor].new(take destino)\n  primera = try lector.read_line!\n  Ok(primera ?? \"<vacío>\".to_string)\nend\n\ndef main\n  match copiar_y_leer\n  when Ok(linea) then puts \"Primera línea: #{linea}\"\n  when Err(err)  then puts \"Fallo [#{err.code}]: #{err.message} (#{err.to_s})\"\n  end\nend"
+            title: "receta_tarea_ordenable.dm",
+            code: "module TareasOrdenables\nimport std.prelude\nimport std.col.algo\nimport std.col.deque\n\nstruct Trabajo\n  prioridad: Int64\n  nombre: String\nend\n\nimpl Comparable for Trabajo\n  pub def compare(other: Self) -> Int64\n    if @prioridad < other.prioridad\n      -1\n    elsif @prioridad > other.prioridad\n      1\n    else\n      @nombre.compare(other.nombre)\n    end\n  end\nend\n\nimpl Printable for Trabajo\n  pub def to_s -> String = \"[P#{@prioridad}] #{@nombre}\"\nend\n\nimpl Default for Trabajo\n  pub def default -> Self = Trabajo.new(prioridad: 5, nombre: \"inactivo\".to_string)\nend\n\nimpl Clone for Trabajo\n  pub def clone -> Self = Trabajo.new(prioridad: @prioridad, nombre: @nombre.clone)\nend\n\nimpl Drop for Trabajo\n  def drop!\n    # Corre de forma determinista en orden LIFO al salir cada `Trabajo` del alcance\n  end\nend\n\ndef main\n  t1 = Trabajo.new(prioridad: 3, nombre: \"compactar\".to_string)\n  t2 = Trabajo.new(prioridad: 1, nombre: \"vaciar-wal\".to_string)\n  t0 = t1.default\n\n  cola = [t1.clone, t2.clone, t0]\n  algo.sort!(mut cola)            # Usa `Comparable`\n\n  heap = BinaryHeap[Trabajo].new  # También exige `Comparable`\n  heap.push!(t1)\n  heap.push!(t2)\n\n  puts \"Primero ordenado: #{cola[0].to_s} (heap=#{heap.size})\"\nend"
+          },
+          {
+            type: "h3",
+            text: "Receta 3: Errores de Dominio (`Error`) y Flujos Componibles (`Reader`, `Writer`, `Seeker`)"
+          },
+          {
+            type: "p",
+            text: "Cualquier flujo que implemente `Reader`/`Writer`/`Seeker` —`File`, `TcpStream`, `TlsStream` o un `Cursor` en memoria— encaja directamente en `io.copy!`, `BufReader[R]` y `BufWriter[W]`. Tus errores de dominio se integran en `Result[T, E]` implementando `Error` + `Printable`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "receta_io_y_error.dm",
+            code: "module IoTraitsDemo\nimport std.prelude\nimport std.io\nimport std.error\n\n# Error de dominio propio con mensaje zero-copy y código numérico\nstruct ProtocolError\n  codigo: Int64\n  detalle: String\nend\n\nimpl Error for ProtocolError\n  pub def message -> StrView = @detalle\n  pub def code -> Int64 = @codigo\nend\n\nimpl Printable for ProtocolError\n  pub def to_s -> String = \"ProtocolError(#{@codigo}): #{@detalle}\"\nend\n\ndef copiar_primera_linea -> Result[String, IoError]\n  origen  = Cursor.from_str(\"cabecera\\ncarga\\npie\\n\")\n  destino = Cursor.new\n\n  # `io.copy![R: Reader, W: Writer]` se monomorfiza con 0 vtable\n  _ = try io.copy!(mut origen, mut destino)\n\n  # `Seeker` rebobina `destino` al byte 0\n  _ = try destino.seek!(SeekFrom::Start(0))\n\n  # `BufReader[R: Reader]` envuelve cualquier `Reader`\n  lector = BufReader[Cursor].new(take destino)\n  linea  = try lector.read_line!\n  Ok(linea ?? \"<vacío>\".to_string)\nend\n\ndef main\n  match copiar_primera_linea\n  when Ok(linea) then puts \"Primera línea: #{linea}\"\n  when Err(err)  then puts \"Error [#{err.code}]: #{err.message}\"\n  end\nend"
           },
           {
             type: "callout",
             kind: "tip",
             title: "Vaciado automático RAII en `BufWriter[W: Writer]`",
-            text: "`BufWriter[W]` implementa tanto `Writer` como `impl[W: Writer] Drop for BufWriter[W]`: si sales de una función temprano por `return` o `try`, su destructor `drop!` escribe y vacía los bytes pendientes antes de liberar el buffer."
+            text: "`BufWriter[W]` implementa tanto `Writer` como `impl[W: Writer] Drop for BufWriter[W]`: incluso si sales temprano de una función por `return` o `try`, `drop!` vacía todos los bytes pendientes antes de liberar la memoria."
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 4.3 Genéricos Monomorfizados y Bounds Compuestos
+      // -----------------------------------------------------------------------
       {
         id: "genericos-monomorfizados",
-        title: "Genéricos en Profundidad, Bounds Compuestos y `const` Generics",
+        title: "Genéricos Monomorfizados y Bounds Compuestos (`[T: Comparable]`, `[K: Hashable + Equatable]`)",
         blocks: [
           {
-            type: "p",
-            text: "Funciones, structs, enums, traits y bloques `impl` aceptan parámetros de tipo entre corchetes (`[T]`, `[A, B]`). Al compilar a LLVM IR, Demantoid **monomorfiza** cada instanciación concreta bajo demanda: el código generado es idéntico a escribir una versión especializada a mano, con **cero indirección y cero boxing**, permitiendo inlining completo y vectorización."
+            type: "concept",
+            why: "Escribir versiones separadas de cada algoritmo o estructura para `Int64`, `Float64` y `String` duplica código, mientras que borrar tipos en runtime exige *boxing* en heap e impide el *inlining*.",
+            when: "Usa parámetros de tipo `[T]` cuando un algoritmo o contenedor funcione igual para cualquier tipo que cumpla un contrato de traits (por ejemplo `[T: Comparable]` o `[K: Hashable + Equatable]`).",
+            how: "Demantoid monomorfiza cada instanciación concreta bajo demanda hacia LLVM IR especializado: idéntico a código escrito a mano, sin boxing, sin vtables y con *inlining* y SIMD completos."
           },
           {
-            type: "list",
-            ordered: false,
-            items: [
-              "**Bounds simples y compuestos:** restringe un parámetro de tipo con uno o varios traits separados por `+`, como `[T: Comparable]` o `[K: Hashable + Equatable + Printable]`.",
-              "**Inferencia e instanciación explícita:** normalmente los tipos se infieren a partir de los argumentos (`clamp_val(10, 0, 5)`), pero cuando deseas fijar el tipo explícitamente (o el tipo solo aparece en el retorno) usa la sintaxis `identidad[Int64](42)` o `m.id[UInt8](x)`.",
-              "**Bloques `impl[...]` genéricos:** los parámetros y sus bounds se declaran tras `impl`, por ejemplo `impl[K: Hashable + Equatable, V] Cache[K, V]`."
-            ]
+            type: "h3",
+            text: "Funciones Genéricas: Inferencia, Bounds e Instanciación Explícita `[Tipo]`"
+          },
+          {
+            type: "p",
+            text: "Normalmente los tipos se infieren a partir de los argumentos (`clamp_val(150, 0, 100)`). Cuando quieras fijar el tipo explícitamente (o el parámetro solo aparezca en el retorno), indícalo entre corchetes como `identidad[UInt8](7_u8)`:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "genericos_profundo.dm",
-            code: "import std.prelude\nimport std.col.map\n\n# 1. Función genérica sin bounds (inferida o instanciada explícitamente)\ndef identidad[T](x: T) -> T = x\n\n# 2. Función genérica con bound `Comparable`\ndef clamp_val[T: Comparable](val: T, lo: T, hi: T) -> T\n  if val.compare(lo) < 0\n    lo\n  elsif val.compare(hi) > 0\n    hi\n  else\n    val\n  end\nend\n\n# 3. Intercambio genérico in-place respetando exclusividad MVS `mut`\ndef swap![T](mut a: T, mut b: T)\n  a, b = b, a\nend\n\n# 4. Struct genérico con bounds compuestos y bloque `impl[...]`\nstruct Pair[A, B]\n  first: A\n  second: B\nend\n\nimpl[A, B] Pair[A, B]\n  pub def of(take a: A, take b: B) -> Pair[A, B]\n    Pair[A, B].new(first: take a, second: take b)\n  end\nend\n\nstruct Cache[K: Hashable + Equatable, V]\n  datos: Map[K, V]\n  max_items: Int64\nend\n\nimpl[K: Hashable + Equatable, V] Cache[K, V]\n  pub def with_limit(limit: Int64) -> Cache[K, V]\n    Cache[K, V].new(datos: Map[K, V].with_capacity(limit), max_items: limit)\n  end\n\n  pub def put!(k: K, v: V) -> Bool\n    return false if @datos.size >= @max_items && !@datos.has?(k)\n    @datos.set!(k, v)\n    true\n  end\nend\n\ndef demo_genericos\n  # Instanciación explícita con `[Tipo]`\n  n = identidad[Int64](42)\n  b = identidad[UInt8](7_u8)\n  c = clamp_val(150, 0, 100)\n\n  x = 10\n  y = 20\n  swap!(mut x, mut y)  # x == 20, y == 10\n\n  par = Pair[String, Int64].of(take \"puerto\".to_string, take 8080)\n  cache = Cache[String, Int64].with_limit(64)\n  _ = cache.put!(par.first.clone, par.second)\n  puts \"n=#{n} b=#{b} c=#{c} x=#{x} y=#{y}\"\nend"
+            title: "funciones_genericas.dm",
+            code: "module FuncionesGenericas\nimport std.prelude\n\n# 1. Función genérica sin bounds\ndef identidad[T](x: T) -> T = x\n\n# 2. Bound simple (`Comparable`)\ndef clamp_val[T: Comparable](val: T, lo: T, hi: T) -> T\n  if val.compare(lo) < 0\n    lo\n  elsif val.compare(hi) > 0\n    hi\n  else\n    val\n  end\nend\n\n# 3. Intercambio in-place respetando exclusividad `mut` de MVS\ndef swap![T](mut a: T, mut b: T)\n  a, b = b, a\nend\n\ndef main\n  n = identidad[Int64](42)        # Instanciación explícita\n  b = identidad[UInt8](7_u8)\n  c = clamp_val(150, 0, 100)      # Infiere `T = Int64` -> 100\n\n  x = 10\n  y = 20\n  swap!(mut x, mut y)             # x == 20, y == 10\n  puts \"n=#{n} b=#{b} c=#{c} x=#{x} y=#{y}\"\nend"
+          },
+          {
+            type: "h3",
+            text: "Structs Genéricos y Bounds Compuestos (`+`)"
           },
           {
             type: "p",
-            text: "Además de tipos, Demantoid soporta **`const` generics** (`const N: Size`) para parametrizar tamaños directamente en el tipo, realizar aritmética constante en tipos (`FixedArray[UInt8, BLOCK_SIZE * CAPACITY]`) y combinar esos parámetros con cláusulas `invariant` verificadas por `dm verify` (ver [Cap. 6](#guide/verificacion-formal)):"
+            text: "Combina varios requisitos de trait con `+` (como `K: Hashable + Equatable`) y repite los parámetros de tipo inmediatamente después de `impl[...]` al definir métodos:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "cache_acotada.dm",
+            code: "module CacheAcotadaDemo\nimport std.prelude\nimport std.col.map\n\nstruct CacheAcotada[K: Hashable + Equatable, V]\n  datos: Map[K, V]\n  max_items: Int64\nend\n\nimpl[K: Hashable + Equatable, V] CacheAcotada[K, V]\n  pub def con_limite(limite: Int64) -> CacheAcotada[K, V]\n    CacheAcotada[K, V].new(\n      datos: Map[K, V].with_capacity(limite),\n      max_items: limite\n    )\n  end\n\n  pub def guardar!(k: K, v: V) -> Bool\n    return false if @datos.size >= @max_items && !@datos.has?(k)\n    @datos.set!(k, v)\n    true\n  end\n\n  pub def size -> Int64 = @datos.size\nend\n\ndef main\n  cache = CacheAcotada[String, Int64].con_limite(2)\n  _ = cache.guardar!(\"http\".to_string, 80)\n  _ = cache.guardar!(\"https\".to_string, 443)\n  aceptado = cache.guardar!(\"ssh\".to_string, 22)  # false (llena)\n  puts \"size=#{cache.size} tercero_aceptado=#{aceptado}\"\nend"
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 4.4 const Generics
+      // -----------------------------------------------------------------------
+      {
+        id: "const-generics",
+        title: "`const` Generics (`FixedRingBuf[T: Copy, const N: Size]`)",
+        blocks: [
+          {
+            type: "concept",
+            why: "Los arreglos en heap no pueden correr en firmware `no_alloc`, interrupciones ni bucles de tiempo real deterministas — pero duplicar un struct por cada tamaño (64, 256, 1024 bytes) multiplica errores en código crítico.",
+            when: "Usa `const N: Size` siempre que un buffer, slab, matriz o tabla de búsqueda tenga capacidad fija conocida en compilación y deba vivir en stack o BSS estático sin heap.",
+            how: "Los parámetros `const` participan directamente en el layout (`FixedArray[T, N]`, `FixedArray[UInt8, BLOCK_SIZE * CAPACITY]`) y actúan como constantes simbólicas dentro de las pruebas `invariant` verificadas por `dm verify`."
+          },
+          {
+            type: "p",
+            text: "Combinar `T: Copy` con `const N: Size` permite escribir un único buffer circular reutilizable y libre de heap cuya capacidad es garantizada por el sistema de tipos y demostrada matemáticamente para cualquier `N` válido:"
           },
           {
             type: "code",
             lang: "dm",
             title: "const_generics_ringbuf.dm",
-            code: "# Buffer circular estático en stack/BSS: 0 heap, `T: Copy` + `const N: Size`\nstruct FixedRingBuf[T: Copy, const N: Size]\n  data: FixedArray[T, N]\n  head: Size\n  len: Size\n\n  # El verificador formal usa `N` como constante simbólica en cada método\n  invariant N > 0 && N <= 65_536\n  invariant @head < N\n  invariant @len <= N\nend\n\n# Aritmética sobre `const` generics en el propio layout de memoria\nstruct FixedSlab[const BLOCK_SIZE: Size, const CAPACITY: Size]\n  storage: FixedArray[UInt8, BLOCK_SIZE * CAPACITY]\n  used: FixedArray[Bool, CAPACITY]\n  free_count: Size\n\n  invariant BLOCK_SIZE > 0 && CAPACITY > 0\n  invariant @free_count <= CAPACITY\nend"
+            code: "module BuffersFijos\n  no_alloc\n\nstruct FixedRingBuf[T: Copy, const N: Size]\n  data: FixedArray[T, N]\n  head: Size\n  len: Size\n\n  # `N` actúa como constante simbólica en cada método verificado\n  invariant N > 0 && N <= 65_536\n  invariant @head < N\n  invariant @len <= N\nend\n\nimpl[T: Copy, const N: Size] FixedRingBuf[T, N]\n  pub def new(zero: T) -> FixedRingBuf[T, N]\n    FixedRingBuf(data: FixedArray.filled(zero), head: 0, len: 0)\n  end\n\n  pub verified total def push!(item: T) -> pushed: Bool\n    ensures pushed  ==> (@len == old(@len) + 1)\n    ensures !pushed ==> (@len == old(@len))\n\n    return false if @len == N\n    dist = N - @head\n    tail = if @len < dist then @head + @len else @len - dist end\n    @data[tail] = item\n    @len += 1\n    true\n  end\n\n  pub verified total def pop! -> res: T?\n    ensures old(@len) == 0 ==> (res == nil && @len == 0)\n    ensures old(@len) > 0  ==> (res != nil && @len == old(@len) - 1)\n\n    return nil if @len == 0\n    val = @data[@head]\n    @head = if @head + 1 == N then 0 else @head + 1 end\n    @len -= 1\n    val\n  end\nend\n\n# Aritmética constante sobre `const` generics directamente en el layout\nstruct FixedSlab[const BLOCK_SIZE: Size, const CAPACITY: Size]\n  storage: FixedArray[UInt8, BLOCK_SIZE * CAPACITY]\n  used: FixedArray[Bool, CAPACITY]\n  free_count: Size\n\n  invariant BLOCK_SIZE > 0 && CAPACITY > 0\n  invariant @free_count <= CAPACITY\nend"
           },
           {
             type: "callout",
             kind: "verified",
             title: "`const` generics + `invariant` = cero bounds-checks en bare-metal",
-            text: "En `examples/04_baremetal_uart_ringbuf.dm`, `FixedRingBuf[UInt8, 256]` demuestra 16/16 teoremas formalmente (`@head < N`, `tail < N`, `@len <= N`), permitiendo que LLVM elimine las comprobaciones de límites en el acceso `@data[tail]` con cero heap (`no_alloc`)."
+            text: "En `examples/04_baremetal_uart_ringbuf.dm`, `FixedRingBuf[UInt8, 256]` demuestra 16/16 teoremas (`@head < N`, `tail < N`, `@len <= N`), permitiendo que LLVM elimine la comprobación de límites en `@data[tail]` con cero heap (`no_alloc`). Consulta [Cap. 6](#guide/verificacion-formal) para ver la verificación paso a paso."
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 4.5 Errores del Compilador en Bounds y Conflictos de Tipo
+      // -----------------------------------------------------------------------
       {
         id: "errores-traits-genericos",
-        title: "¿Qué Pasa Si Falta un Trait Bound, un Método o Hay Conflicto de Tipos?",
+        title: "Errores del Compilador en Bounds de Traits y Conflictos de Tipo",
         blocks: [
           {
             type: "p",
-            text: "Todas las restricciones genéricas y obligaciones de traits se comprueban estáticamente en `dm check` **antes** de generar LLVM IR. Si pasas argumentos incompatibles para el mismo parámetro `T`, si un struct no implementa el trait exigido (`Comparable`, `Hashable`, `Equatable`) o si olvidas definir un método obligatorio de un trait, el compilador señala la línea y columna exactas:"
+            text: "Porque las obligaciones de traits y la unificación genérica se comprueban estáticamente en `dm check` **antes** de monomorfizar, nunca verás trazas crípticas de plantillas. Métodos faltantes, tipos incompatibles para `T` y bounds insatisfechos señalan archivo, línea y columna exactos:"
           },
           {
             type: "compare",
@@ -255,136 +318,183 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             type: "callout",
             kind: "warning",
             title: "Contrato semántico entre `Equatable`, `Hashable` y `Comparable`",
-            text: "El compilador exige que existan las implementaciones de los traits, pero tú eres responsable de la consistencia matemática: si `a.equals?(b)` es `true`, entonces `a.hash64 == b.hash64` **debe** cumplirse (si usas campos distintos en `hash64` y `equals?`, `Map`/`Set` perderán claves). Asimismo, `compare` debe ser antisimétrico y transitivo para `algo.sort!` y `BinaryHeap`."
+            text: "El compilador verifica que los métodos del trait existan, pero tú garantizas su consistencia matemática: siempre que `a.equals?(b)` sea `true`, **debe** cumplirse `a.hash64 == b.hash64` (de lo contrario `Map`/`Set` perderán claves). Asimismo, `compare` debe definir un orden estricto coherente para `algo.sort!` y `BinaryHeap`."
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 4.6 Iteración Zero-GC: Iterator[T], Enumerable[T] y Adaptadores Perezosos
+      // -----------------------------------------------------------------------
       {
         id: "iterator-y-enumerable",
-        title: "`Iterator[T]` y `Enumerable[T]`: `yield` Inlined Zero-GC y Adaptadores Perezosos",
+        title: "Iteración Zero-GC: `Iterator[T]`, `Enumerable[T]` y Adaptadores Perezosos",
         blocks: [
           {
-            type: "p",
-            text: "Inspirado directamente en Ruby pero diseñado para compilación nativa sin GC, `std.col.iter` separa la iteración en dos traits complementarios: **`Iterator[T]`** (modelo *pull* mediante `def next! -> Option[T]`) y **`Enumerable[T]`** (modelo *push* mediante `def each` con `yield`). El compilador expande `yield` **inline en tiempo de compilación**: no existen closures en el heap, puedes mutar variables locales externas y `break`, `next`, `return` y `try` dentro del bloque funcionan respetando `defer` y `Drop`."
+            type: "concept",
+            why: "Los pipelines funcionales (`select`, `map`, `reduce`) son muy legibles en Ruby, pero en lenguajes con GC asignan closures y arreglos temporales en heap a cada paso.",
+            when: "Implementa `Enumerable[T]` (`def each`) para dotar a cualquier secuencia propia de 19 métodos funcionales al instante; combínalo con `Iterator[T]` (`def next!`) y adaptadores perezosos cuando quieras encadenar etapas sin arreglos intermedios.",
+            how: "El compilador expande los bloques `yield` **inline en compilación**: cero closures en heap, mutación libre de variables locales externas y ejecución exacta de `defer`/`Drop` ante `break`, `next`, `return` y `try`."
           },
           {
-            type: "p",
-            text: "Con solo implementar `def each`, tu tipo hereda automáticamente los **19 métodos por defecto** de `Enumerable[T]`:"
-          },
-          {
-            type: "table",
-            caption: "Los 19 métodos por defecto de `Enumerable[T]` en `std/col/iter.dm`",
-            headers: ["Método", "Firma exacta", "Qué hace"],
-            rows: [
-              ["`each_with_index`", "`def each_with_index` (`yield(x, i)`)", "Itera entregando cada elemento junto con su índice `Int64` base 0."],
-              ["`to_a`", "`def to_a -> Array[T]`", "Materializa toda la secuencia en un `Array[T]`."],
-              ["`first`", "`def first -> Option[T]`", "Devuelve `Some(x)` del primer elemento (cortocircuita en el paso 1) o `None`."],
-              ["`map[U]`", "`def map[U] -> Array[U]`", "Transforma cada elemento con `yield(x)` en un nuevo `Array[U]`."],
-              ["`select`", "`def select -> Array[T]`", "Filtra conservando los elementos donde `yield(x)` es `true`."],
-              ["`reject`", "`def reject -> Array[T]`", "Inverso de `select`: descarta los elementos donde `yield(x)` es `true`."],
-              ["`reduce[A]`", "`def reduce[A](init: A) -> A`", "Pliega la secuencia acumulando `acc = yield(acc, x)` desde `init`."],
-              ["`inject[A]`", "`def inject[A](init: A) -> A`", "Alias idiomático estilo Ruby de `reduce[A](init)`."],
-              ["`find`", "`def find -> Option[T]`", "Devuelve el primer elemento cuyo `yield(x)` es `true`, con salida temprana."],
-              ["`any?`", "`def any? -> Bool`", "Devuelve `true` en cuanto algún elemento cumple `yield(x)` (cortocircuito)."],
-              ["`all?`", "`def all? -> Bool`", "Devuelve `true` solo si todos los elementos cumplen `yield(x)`."],
-              ["`none?`", "`def none? -> Bool`", "Devuelve `true` si ningún elemento cumple `yield(x)`."],
-              ["`count`", "`def count -> Int64`", "Cuenta el número total de elementos recorridos."],
-              ["`count_if`", "`def count_if -> Int64`", "Cuenta cuántos elementos cumplen el predicado `yield(x)`."],
-              ["`take`", "`def take(n: Int64) -> Array[T]`", "Recoge como máximo los primeros `n` elementos (corta con `break`)."],
-              ["`drop`", "`def drop(n: Int64) -> Array[T]`", "Omite los primeros `n` elementos y devuelve el resto."],
-              ["`flat_map[U]`", "`def flat_map[U] -> Array[U]`", "Aplica `yield(x)` (secuencia) y aplana todos los resultados en `Array[U]`."],
-              ["`min_by[K: Comparable]`", "`def min_by[K: Comparable] -> Option[T]`", "Devuelve el elemento con menor clave `k = yield(x)` según `Comparable`."],
-              ["`max_by[K: Comparable]`", "`def max_by[K: Comparable] -> Option[T]`", "Devuelve el elemento con mayor clave `k = yield(x)` según `Comparable`."]
-            ]
-          },
-          {
-            type: "p",
-            text: "Cuando quieres encadenar pasos **sin crear `Array` intermedios**, `std.col.iter` incluye adaptadores perezosos (*lazy*, 0 alocaciones en heap) que a su vez implementan tanto `Iterator` como `Enumerable`:"
-          },
-          {
-            type: "table",
-            caption: "Iteradores base y adaptadores perezosos zero-alloc en `std.col.iter`",
-            headers: ["Tipo", "Constructor / Método", "Descripción"],
-            rows: [
-              ["`RangeIter`", "`iter.range_iter(a, b)` / `range_iter_step(a, b, s)`", "Rango entero semiabierto `[a, b)` con paso positivo o negativo."],
-              ["`ArrayIter[T]`", "`iter.array_iter(arr)`", "Iterador con `next!`, `peek`, `remaining`, `reset!`."],
-              ["`TakeIter[I, T]`", "`it.take_iter(n)` / `iter.take_iter(it, n)`", "Emite como máximo `n` elementos sin copiar el resto."],
-              ["`DropIter[I, T]`", "`it.drop_iter(n)` / `iter.drop_iter(it, n)`", "Salta los primeros `n` elementos perezosamente."],
-              ["`StepByIter[I, T]`", "`it.step_by(s)` / `iter.step_by_iter(it, s)`", "Toma 1 de cada `s` elementos."],
-              ["`ZipIter[A, B, IA, IB]`", "`iter.zip_iter(ia, ib)`", "Empareja dos iteradores en tuplas `(A, B)` hasta que uno se agote."],
-              ["`EnumerateIter[I, T]`", "`it.enumerate` / `iter.enumerate_iter(it)`", "Emite pares `(índice, valor)` de tipo `(Int64, T)`."]
-            ]
+            type: "h3",
+            text: "Secuencia Propia: Implementa `each` Una Vez y Obtén 19 Métodos Gratis"
           },
           {
             type: "code",
             lang: "dm",
             title: "fibonacci_enumerable.dm",
-            code: "module CustomIterDemo\nimport std.prelude\nimport std.col.iter\n\nstruct FibonacciIter\n  a: Int64\n  b: Int64\n  restantes: Int64\nend\n\nimpl FibonacciIter\n  pub def take_n(n: Int64) -> FibonacciIter\n    FibonacciIter.new(a: 0, b: 1, restantes: n)\n  end\n\n  pub def next! -> Option[Int64]\n    return None if @restantes <= 0\n    val = @a\n    nxt = @a + @b\n    @a = @b\n    @b = nxt\n    @restantes -= 1\n    Some(val)\n  end\nend\n\nimpl Iterator[Int64] for FibonacciIter\nend\n\nimpl Enumerable[Int64] for FibonacciIter\n  pub def each\n    while true\n      if v = next!\n        yield v\n      else\n        break\n      end\n    end\n  end\nend\n\ndef main\n  # 1. Nuestro iterador hereda los 19 métodos de `Enumerable[Int64]`\n  pares = FibonacciIter.take_n(12).select { |x| x % 2 == 0 }\n  suma  = FibonacciIter.take_n(10).reduce(0) { |acc, x| acc + x }\n  mayor = FibonacciIter.take_n(8).max_by { |x| x }\n\n  # 2. Encadenamiento lazy zero-alloc con adaptadores de `std.col.iter`\n  r = iter.range_iter(1, 100)\n  muestra = r.drop_iter(10).step_by(3).take_iter(5)\n  cuadrados = muestra.map { it * it }\n\n  puts \"pares=#{pares.size} suma=#{suma} mayor=#{mayor ?? 0} cuadrados=#{cuadrados.size}\"\nend"
-          }
-        ]
-      },
-      {
-        id: "composicion-sin-herencia",
-        title: "Composición Pura (Cero Herencia) y Despacho Dinámico (`via`, `delegate`, `any`)",
-        blocks: [
+            code: "module FibIterDemo\nimport std.prelude\nimport std.col.iter\n\nstruct FibonacciIter\n  a: Int64\n  b: Int64\n  restantes: Int64\nend\n\nimpl FibonacciIter\n  pub def take_n(n: Int64) -> FibonacciIter\n    FibonacciIter.new(a: 0, b: 1, restantes: n)\n  end\n\n  pub def next! -> Option[Int64]\n    return None if @restantes <= 0\n    val = @a\n    nxt = @a + @b\n    @a = @b\n    @b = nxt\n    @restantes -= 1\n    Some(val)\n  end\nend\n\nimpl Iterator[Int64] for FibonacciIter\nend\n\nimpl Enumerable[Int64] for FibonacciIter\n  pub def each\n    while true\n      if v = next!\n        yield v\n      else\n        break\n      end\n    end\n  end\nend\n\ndef main\n  # Los 19 métodos de `Enumerable[Int64]` están listos con bloques inline 0-GC\n  pares = FibonacciIter.take_n(12).select { |x| x % 2 == 0 }\n  suma  = FibonacciIter.take_n(10).reduce(0) { |acc, x| acc + x }\n  mayor = FibonacciIter.take_n(8).max_by { |x| x }\n  puts \"pares=#{pares.size} suma=#{suma} mayor=#{mayor ?? 0}\"\nend"
+          },
+          {
+            type: "h3",
+            text: "Pipelines Perezosos Sin Alocaciones (`std.col.iter`)"
+          },
           {
             type: "p",
-            text: "Demantoid **prohíbe la herencia de clases** para evitar jerarquías frágiles, el problema del diamante y el coste oculto de tablas virtuales en todas las llamadas. En su lugar, ofrece cuatro mecanismos ortogonales de composición —tres con **costo cero** y uno dinámico explícito (`any Trait`):"
+            text: "Encadena `drop_iter`, `step_by`, `take_iter`, `zip_iter` y `enumerate` para transformar flujos en memoria constante de stack, alocando solo si decides materializar al final:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "composicion_y_dispatch.dm",
-            code: "trait Drawable\n  def draw(mut canvas: Canvas)\n  # Un método que retorna `Self` es solo-estático, pero NO bloquea usar `any Drawable` para `draw`!\n  def clone_self -> Self\nend\n\ntrait Clickable\n  def hit_test?(x: Int32, y: Int32) -> Bool\n  def on_click!\nend\n\n# Alias de trait compuesto\ntrait InteractiveWidget = Drawable + Clickable\n\ntrait Timestamped\n  def created_at -> Timestamp\n  def touch!\nend\n\nstruct AuditInfo\n  created_at: Timestamp\n  updated_at: Timestamp\nend\n\nimpl Timestamped for AuditInfo\n  def created_at -> Timestamp = @created_at\n  def touch! = (@updated_at = Clock.now)\nend\n\nstruct Button\n  label: String\n  x: Int32\n  y: Int32\n  audit: AuditInfo\n  logger: Logger\nend\n\n# 1. Delega un trait entero a un campo interno en 1 línea (sin herencia)\nimpl Timestamped for Button via @audit\n\nimpl Button\n  # 2. Delega métodos concretos al campo `@logger`\n  delegate :info, :warn to: @logger\nend\n\n# 3. Suma cerrada sin vtable ni heap: el compilador genera el `match` estático\nenum UiElement = Button | Label\nimpl Drawable for UiElement via variants\n\n# 4. Polimorfismo estático por defecto (monomorfizado)\ndef render_one(item: Drawable, mut canvas: Canvas)\n  item.draw(mut canvas)\nend\n\n# 5. Polimorfismo dinámico explícito (`any Trait`) para colecciones abiertas heterogéneas\ndef build_plugins(btn: Button, lbl: Label) -> Array[any Drawable]\n  [take btn, take lbl]\nend"
+            title: "pipeline_perezoso.dm",
+            code: "module PipelinePerezosoDemo\nimport std.prelude\nimport std.col.iter\n\ndef main\n  # Cero `Array` intermedios entre drop -> step -> take\n  pipeline = iter.range_iter(1, 100)\n    .drop_iter(10)\n    .step_by(3)\n    .take_iter(5)\n\n  # Pliega de forma perezosa en O(1) de memoria\n  suma_cuadrados = pipeline.reduce(0) { |acc, x| acc + x * x }\n  puts \"suma_cuadrados=#{suma_cuadrados}\"\nend"
           },
           {
             type: "table",
-            caption: "Guía de decisión: ¿qué forma de polimorfismo elegir?",
-            headers: ["Mecanismo", "Coste runtime", "Ventaja principal", "Cuándo elegirlo"],
-            rows: [
-              ["`def f[T: Trait](x: T)` / `x: Trait`", "**0** (monomorfizado + inline)", "Máxima velocidad y optimización LLVM.", "Caso por defecto en el 90% del código."],
-              ["`impl Trait for S via @campo`", "**0** (reenvío estático)", "Reutiliza estado e implementación sin herencia.", "Componer auditoría, métricas, lectores/escritores."],
-              ["`delegate :m1, :m2 to: @campo`", "**0** (reenvío estático)", "Expone métodos puntuales de un componente interno.", "Fachadas, wrappers de logging o configuración."],
-              ["`enum E = A | B` + `impl T for E via variants`", "**0 heap, 0 vtable**", "Tamaño conocido en stack, `match` exhaustivo, optimizable.", "Conjunto cerrado de variantes (AST, nodos UI, paquetes)."],
-              ["`any Trait` / `Array[any Trait]`", "Despacho dinámico", "Colecciones abiertas e independientes de compilación.", "Plugins externos o registros extensibles en runtime."]
-            ]
-          }
-        ]
-      },
-      {
-        id: "extend-lexico",
-        title: "Extensiones Léxicas con `extend` y `using` (Unidades Expresivas a Costo Cero)",
-        blocks: [
-          {
-            type: "p",
-            text: "A diferencia del *monkey-patching* global de Ruby (que contamina todo el programa y genera colisiones impredecibles), `extend Tipo` en Demantoid es **100% estático y léxico**: los métodos extendidos solo existen en el módulo que los define o donde se activan explícitamente mediante `import` o `using`. La librería estándar lo utiliza para expresar duraciones y tamaños de memoria de forma cristalina:"
-          },
-          {
-            type: "table",
-            caption: "Extensiones léxicas incluidas en la librería estándar",
-            headers: ["Módulo", "Tipo extendido", "Métodos disponibles", "Tipo de retorno", "`no_alloc`"],
+            caption: "Los 19 métodos por defecto heredados de `Enumerable[T]` (`std/col/iter.dm`)",
+            headers: ["Categoría", "Métodos y firmas", "Comportamiento"],
             rows: [
               [
-                "`std.os.time`",
-                "`Int64`",
-                "`.ns`, `.us`, `.ms`, `.sec`, `.seconds`, `.min`, `.minutes`, `.hour`, `.hours`, `.day`, `.days`",
-                "`Duration`",
-                "No *(usa reloj/formato)*"
+                "**Transformar y filtrar**",
+                "`map[U] -> Array[U]`, `flat_map[U] -> Array[U]`, `select -> Array[T]`, `reject -> Array[T]`",
+                "Transforma, aplana, conserva o descarta elementos usando un bloque `yield(x)` inlined."
               ],
               [
-                "`std.core.mem`",
-                "`Int64` y `UInt64`",
-                "`.kb`, `.mb`, `.gb`",
-                "`Int64` / `UInt64` *(bytes)*",
-                "**Sí (100% `no_alloc`)**"
+                "**Plegar y agregar**",
+                "`reduce[A](init: A) -> A`, `inject[A](init: A) -> A`, `count -> Int64`, `count_if -> Int64`",
+                "Acumula valores o cuenta elementos totales / coincidentes sin arreglos intermedios."
+              ],
+              [
+                "**Búsqueda y predicados**",
+                "`first -> Option[T]`, `find -> Option[T]`, `any? -> Bool`, `all? -> Bool`, `none? -> Bool`",
+                "Cortocircuitan en cuanto la respuesta queda determinada."
+              ],
+              [
+                "**Extremos**",
+                "`min_by[K: Comparable] -> Option[T]`, `max_by[K: Comparable] -> Option[T]`",
+                "Encuentra el elemento con la clave mínima o máxima según `Comparable`."
+              ],
+              [
+                "**Recorte e indexado**",
+                "`take(n: Int64) -> Array[T]`, `drop(n: Int64) -> Array[T]`, `each_with_index`, `to_a -> Array[T]`",
+                "Toma u omite cantidades, itera con índice `Int64` base 0 o materializa en `Array[T]`."
               ]
             ]
           },
           {
+            type: "table",
+            caption: "Iteradores base y adaptadores perezosos zero-alloc en `std.col.iter`",
+            headers: ["Adaptador", "Constructor / Método encadenable", "Qué emite"],
+            rows: [
+              ["`RangeIter`", "`iter.range_iter(a, b)` / `range_iter_step(a, b, s)`", "Enteros en rango semiabierto `[a, b)` con paso positivo o negativo."],
+              ["`ArrayIter[T]`", "`iter.array_iter(arr)`", "Elementos con `next!`, `peek`, `remaining` y `reset!`."],
+              ["`TakeIter` / `DropIter`", "`it.take_iter(n)` / `it.drop_iter(n)`", "Se detiene tras `n` elementos o salta los primeros `n` perezosamente."],
+              ["`StepByIter`", "`it.step_by(s)`", "Emite 1 de cada `s` elementos."],
+              ["`ZipIter`", "`iter.zip_iter(ia, ib)`", "Empareja `(A, B)` hasta que uno de los iteradores se agote."],
+              ["`EnumerateIter`", "`it.enumerate`", "Emite pares `(índice: Int64, valor: T)`."]
+            ]
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 4.7 Composición y Despacho
+      // -----------------------------------------------------------------------
+      {
+        id: "composicion-sin-herencia",
+        title: "Composición y Despacho (`via @field`, `delegate`, `enum via variants`, `any Trait`)",
+        blocks: [
+          {
+            type: "concept",
+            why: "Heredar de una clase base solo para reutilizar dos campos o guardar elementos mezclados introduce vtables ocultas, boxing en heap y acoplamiento rígido.",
+            when: "Elige `via @field` / `delegate` para reutilizar comportamiento de un campo interno; elige `enum ... via variants` para un conjunto cerrado de tipos (AST, nodos UI, paquetes); reserva `any Trait` únicamente para plugins abiertos y extensibles en runtime.",
+            how: "Los primeros tres mecanismos generan reenvío estático o un `match` exhaustivo con cero heap y cero vtable; `any Trait` opta explícitamente por despacho dinámico solo donde lo pides."
+          },
+          {
+            type: "h3",
+            text: "1. Reutilización Sin Herencia: `via @field` y `delegate`"
+          },
+          {
             type: "code",
             lang: "dm",
-            title: "extend_propio.dm",
-            code: "module ExtendDemo\nimport std.os.time\nimport std.core.mem\n\n# Define tus propias extensiones seguras y aisladas en un módulo\nmodule UnidadesExtra\n  extend Int64\n    pub def porciento_de(total: Int64) -> Int64 = (total * self) / 100\n    pub def clamped(lo: Int64, hi: Int64) -> Int64\n      if self < lo then lo elsif self > hi then hi else self end\n    end\n  end\n\n  extend StrView\n    pub def blank? -> Bool = self.trim.empty?\n  end\nend\n\n# Activa las extensiones únicamente en este ámbito léxico\nusing UnidadesExtra\n\ndef main\n  # De `std.os.time` (`extend Int64 -> Duration`)\n  latencia = 500.ns\n  jitter   = 25.us\n  backoff  = 250.ms\n  timeout  = 5.seconds\n  ventana  = 10.minutes\n  sesion   = 2.hours\n  reten    = 7.days\n\n  # De `std.core.mem` (100% `no_alloc`)\n  stack_buf = 64.kb\n  max_body  = 16.mb\n  quota     = 2_u64.gb\n\n  # Extensiones propias de `UnidadesExtra`\n  iva   = 21.porciento_de(1_000)   # => 210\n  nivel = 150.clamped(0, 100)      # => 100\n  vacio = (\"   \").blank?           # => true\n\n  puts \"timeout=#{timeout.humanize} (#{latencia.as_ns}ns/#{jitter.as_us}us/#{backoff.as_ms}ms)\"\n  puts \"ventana=#{ventana.as_secs}s sesion=#{sesion.as_secs}s reten=#{reten.as_secs}s\"\n  puts \"mem=#{stack_buf}/#{max_body}/#{quota} iva=#{iva} nivel=#{nivel} vacio=#{vacio}\"\nend"
+            title: "composicion_via_delegate.dm",
+            code: "trait Timestamped\n  def created_at -> Int64\n  def touch!(now: Int64)\nend\n\nstruct AuditInfo\n  created_at: Int64\n  updated_at: Int64\nend\n\nimpl Timestamped for AuditInfo\n  pub def created_at -> Int64 = @created_at\n  pub def touch!(now: Int64) = (@updated_at = now)\nend\n\nstruct Button\n  label: String\n  audit: AuditInfo\n  logger: Logger\nend\n\n# Delega un trait entero a `@audit` en 1 línea (0 herencia, 0 sobrecoste)\nimpl Timestamped for Button via @audit\n\nimpl Button\n  # Delega métodos puntuales a `@logger`\n  delegate :info, :warn to: @logger\nend"
+          },
+          {
+            type: "h3",
+            text: "2. Conjuntos Cerrados Heterogéneos: `enum ... via variants` (Cero Heap, Cero Vtable)"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "suma_cerrada_variants.dm",
+            code: "trait Drawable\n  def draw(mut canvas: Canvas)\nend\n\n# Conjunto cerrado de widgets: tamaño conocido en stack y `match` exhaustivo automático\nenum UiElement = Button | Label | Divider\nimpl Drawable for UiElement via variants\n\ndef render_panel(items: Array[UiElement], mut canvas: Canvas)\n  for el in items\n    el.draw(mut canvas)  # Despacho estático por variante: 0 boxing, 0 vtable\n  end\nend"
+          },
+          {
+            type: "h3",
+            text: "3. Colecciones Abiertas y Extensibles: `any Trait` Explícito"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "dinamico_abierto_any.dm",
+            code: "trait Plugin\n  def name -> StrView\n  def run!(mut ctx: Context)\n  # Un método estático que devuelve `Self` NO bloquea usar `any Plugin` para `name` y `run!`\n  def clone_self -> Self\nend\n\n# Usa `any Trait` solo cuando módulos externos puedan añadir implementaciones nuevas\ndef ejecutar_plugins(plugins: Array[any Plugin], mut ctx: Context)\n  for p in plugins\n    p.run!(mut ctx)\n  end\nend"
+          },
+          {
+            type: "table",
+            caption: "Guía de decisión: ¿qué mecanismo de polimorfismo elegir?",
+            headers: ["Mecanismo", "Coste runtime", "Cuándo elegirlo"],
+            rows: [
+              ["`def f[T: Trait](x: T)` / `x: Trait`", "**0** *(monomorfizado + inline)*", "Opción por defecto (90% del código): máxima velocidad y optimización LLVM."],
+              ["`impl Trait for S via @campo`", "**0** *(reenvío estático)*", "Reutilizar un trait ya implementado en un campo interno (auditoría, métricas, flujos)."],
+              ["`delegate :m1, :m2 to: @campo`", "**0** *(reenvío estático)*", "Exponer métodos concretos de un componente interno (fachadas, loggers)."],
+              ["`enum E = A | B` + `impl T for E via variants`", "**0 heap, 0 vtable**", "Conjunto cerrado conocido en compilación (AST, nodos UI, tramas de protocolo)."],
+              ["`any Trait` / `Array[any Trait]`", "Despacho dinámico", "Registros de plugins abiertos o colecciones heterogéneas compiladas por separado."]
+            ]
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 4.8 Extensiones Léxicas (extend y using)
+      // -----------------------------------------------------------------------
+      {
+        id: "extend-lexico",
+        title: "Extensiones Léxicas (`extend` y `using`)",
+        blocks: [
+          {
+            type: "concept",
+            why: "Funciones auxiliares como `duration_from_ms(250)` o `megabytes(16)` recargan la lectura, mientras que el *monkey-patching* global (como en Ruby clásico) provoca colisiones silenciosas entre librerías.",
+            when: "Usa `extend Tipo` para unidades de dominio legibles (`.ms`, `.seconds`, `.kb`, `.porciento_de`) o predicados fluidos sobre texto (`extend StrView`, que también se despacha automáticamente en `String`).",
+            how: "Las extensiones son **100% estáticas y léxicas**: solo existen dentro de su módulo o donde se activan explícitamente con `import` o `using`, compilándose como llamadas directas sin coste."
+          },
+          {
+            type: "table",
+            caption: "Extensiones léxicas incluidas en la librería estándar",
+            headers: ["Módulo", "Tipo extendido", "Métodos clave", "`no_alloc`"],
+            rows: [
+              ["`std.os.time`", "`Int64`", "`.ns`, `.us`, `.ms`, `.sec`/`.seconds`, `.min`/`.minutes`, `.hour`/`.hours`, `.day`/`.days` → `Duration`", "No *(reloj/formato)*"],
+              ["`std.core.mem`", "`Int64`, `UInt64`", "`.kb`, `.mb`, `.gb` → bytes (`Int64` / `UInt64`)", "**Sí (100% `no_alloc`)**"],
+              ["`std.text.string`", "`StrView` *(+ `String`)*", "29 utilidades de texto (`.trim`, `.starts_with?`, `.split_once`, `.to_i64`, etc.)", "No"],
+              ["`std.text.unicode`", "`StrView` *(+ `String`)*", "8 utilidades Unicode (escalares UTF-8, case folding, NFC/NFD, grafemas UAX #29)", "No"]
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "extend_lexico.dm",
+            code: "module ExtendDemo\nimport std.os.time\nimport std.core.mem\n\n# Extensiones aisladas en un módulo: invisibles fuera salvo que se active `using`\nmodule UnidadesDominio\n  extend Int64\n    pub def porciento_de(total: Int64) -> Int64 = (total * self) / 100\n    pub def clamped(lo: Int64, hi: Int64) -> Int64\n      if self < lo then lo elsif self > hi then hi else self end\n    end\n  end\n\n  # Extender `StrView` funciona automáticamente también sobre `String` owned\n  extend StrView\n    pub def blank? -> Bool = self.trim.empty?\n  end\nend\n\nusing UnidadesDominio\n\ndef main\n  timeout  = 5.seconds             # De `std.os.time`\n  backoff  = 250.ms\n  buf_size = 64.kb                 # De `std.core.mem` (no_alloc)\n  quota    = 2_u64.gb\n\n  iva      = 21.porciento_de(1_000) # => 210 (de `UnidadesDominio`)\n  nivel    = 150.clamped(0, 100)    # => 100\n  vacio    = (\"   \").blank?         # => true\n\n  puts \"timeout=#{timeout.humanize} backoff=#{backoff.as_ms}ms buf=#{buf_size} quota=#{quota}\"\n  puts \"iva=#{iva} nivel=#{nivel} vacio=#{vacio}\"\nend"
           }
         ]
       }
@@ -448,29 +558,32 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
     slug: "memoria-mvs-no-alloc",
     part: "tipos-memoria",
     number: 5,
-    title: "Seguridad de Memoria en 5 Capas: MVS, RAII, Vistas, Regiones, Pools, Concurrencia y no_alloc",
+    title: "Seguridad de Memoria en 5 Capas: MVS, RAII, Vistas, Regiones, Pools, Concurrencia y `no_alloc`",
     shortTitle: "Memoria MVS y no_alloc",
     level: "Intermedio",
     readMinutes: 20,
+    cardSummary:
+      "Logra seguridad total de memoria y ausencia de data races sin recolector de basura ni anotaciones de lifetime mediante cinco capas componibles: propiedad por valor, vistas de segunda clase, regiones léxicas, pools generacionales, concurrencia estructurada y no_alloc.",
     summary:
       "Cómo Demantoid garantiza seguridad total de memoria y ausencia de data races sin Garbage Collector y sin anotaciones de lifetime `<'a>`: las 5 capas de Mutable Value Semantics (propiedad/RAII, vistas de 2ª clase, regiones léxicas, pools generacionales y concurrencia estructurada), más modo bare-metal `no_alloc` y las 6 arquitecturas soportadas.",
     badges: ["MVS 5 Capas", "RAII Drop", "Vistas 2ª Clase", "task_scope", "no_alloc"],
     sections: [
+      // -----------------------------------------------------------------------
+      // 5.1 Por Qué MVS
+      // -----------------------------------------------------------------------
       {
         id: "por-que-mvs",
-        title: "Por Qué Demantoid Evita Tanto el GC como los Lifetimes `<'a>`",
+        title: "¿Por Qué MVS? Seguridad de Memoria Sin GC ni Lifetimes `<'a>`",
         blocks: [
           {
-            type: "p",
-            text: "Históricamente, los lenguajes de sistemas obligaban a elegir entre tres compromisos incómodos: gestión manual propensa a *use-after-free* (C/C++), un Garbage Collector con pausas y sobrecarga de RAM (Go/Java/Ruby), o un sistema de préstamos con anotaciones de lifetime `<'a>` que se propagan por structs, traits y firmas genéricas (Rust). Demantoid adopta una cuarta vía probada en teoría de tipos moderna: ***Mutable Value Semantics* (MVS) en 5 capas**."
-          },
-          {
-            type: "p",
-            text: "La idea central es radicalmente simple: **los valores persistentes (`struct`, `Array`, `Map`, `Pool`) siempre son dueños de sus datos**, **las mutaciones son exclusivas (`mut`) sin aliasing** y **las vistas prestadas (`StrView`, `Bytes`, `view struct`) son de segunda clase** (nunca pueden guardarse dentro de un `struct` persistente ni escapar del alcance donde vive su fuente). Con esas tres reglas locales desaparece por completo la necesidad de escribir `<'a>` y, al mismo tiempo, cada recurso se libera de forma determinista al salir de su bloque."
+            type: "concept",
+            why: "Los lenguajes de sistemas tradicionalmente obligan a elegir entre tres compromisos: punteros manuales en C/C++ propensos a *use-after-free*, un Garbage Collector con pausas y sobrecarga de RAM, o anotaciones de lifetime `<'a>` que se propagan por structs y traits.",
+            when: "MVS está siempre activo en todo programa Demantoid: empieza con la Capa 1 por defecto y sube a las Capas 2–5 o `no_alloc` solo cuando tu patrón concreto (parseo zero-copy, arenas por fase, grafos cíclicos, hilos OS o bare-metal) lo requiera.",
+            how: "Tres reglas locales eliminan `<'a>` por completo: los structs persistentes siempre son dueños de sus campos, las mutaciones (`mut`) jamás hacen aliasing y las vistas prestadas (`StrView`, `Bytes`, `view struct`) son de segunda clase y nunca pueden escapar."
           },
           {
             type: "table",
-            caption: "Arquitectura de seguridad de memoria en 5 capas + `no_alloc`",
+            caption: "Arquitectura de seguridad de memoria en 5 capas + bare-metal `no_alloc`",
             headers: ["Capa", "Primitivas", "Qué problema resuelve", "Coste runtime", "Qué elimina"],
             rows: [
               [
@@ -483,22 +596,22 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
               [
                 "**Capa 2 · Vistas de 2ª Clase**",
                 "`StrView`, `Bytes`, `view struct`, `view def`",
-                "Parseo y slicing *zero-copy* sobre buffers y textos sin clonar.",
+                "Parseo y slicing *zero-copy* sobre buffers y cadenas.",
                 "**0** *(16B/8B en registros)*",
                 "*Dangling pointers* y anotaciones `<'a>` en structs/firmas."
               ],
               [
                 "**Capa 3 · Regiones Léxicas**",
                 "`region do |arena| ... end`",
-                "Alocaciones temporales de una fase (request HTTP, render, AST).",
+                "Alocaciones temporales por fase (request HTTP, fotograma, AST).",
                 "Bump O(1) + liberación O(1)",
                 "Fragmentación del heap y miles de `free()` individuales."
               ],
               [
                 "**Capa 4 · Pools Generacionales**",
                 "`Pool[T]` + `Handle[T]` *(8B, `Copy`)*",
-                "Grafos cíclicos, árboles con puntero al padre y escenas UI.",
-                "Contiguo en caché + chequeo de generación",
+                "Grafos cíclicos, árboles con enlace al padre y escenas UI.",
+                "Contiguo en caché + chequeo gen",
                 "`Rc<RefCell<T>>`, ciclos de referencias y fallos ABA."
               ],
               [
@@ -510,7 +623,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
               ],
               [
                 "**Modo Bare-Metal**",
-                "`no_alloc`, `FixedArray[T, N]`, `std.core.*`",
+                "`no_alloc`, `FixedArray[T, N]`, `std.core.*` (7 módulos)",
                 "Kernels, drivers MMIO, firmware embebido, IRQs y Wasm32.",
                 "**0 heap** *(100% stack/estático)*",
                 "Cualquier llamada oculta a `malloc`/`free` en compilación."
@@ -525,13 +638,19 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 5.2 Capa 1: Propiedad, mut, take, uses y RAII
+      // -----------------------------------------------------------------------
       {
         id: "capa1-propiedad-raii",
         title: "Capa 1: Propiedad por Valor, Exclusividad `mut`, `take`, `uses` y RAII",
         blocks: [
           {
-            type: "p",
-            text: "Cada valor no-`Copy` (`String`, `Array[T]`, `Map[K, V]`, `Pool[T]`, `File` o tu propio `struct`) tiene exactamente un dueño. Cuando lo pasas a una función o método, el modo de parámetro deja explícita la intención en la firma y en el sitio de llamada:"
+            type: "concept",
+            why: "El aliasing oculto entre dos referencias mutables causa invalidación de iteradores, invariantes rotas e impide optimizaciones; liberar recursos manualmente con `free()`/`close()` produce fugas en retornos tempranos.",
+            when: "Cada firma de función y recurso local usa la Capa 1: lectura por defecto (`x: T`), mutación exclusiva (`mut x: T`), transferencia de propiedad (`take x: T`), acceso parcial a campos (`uses(...)`) y limpieza determinista con `impl Drop` o `defer`.",
+            how: "Cada valor no-`Copy` tiene exactamente un dueño. `dm check` impide el aliasing en argumentos `mut`, rechaza el uso tras `take` e inserta llamadas deterministas `drop!` en orden LIFO al salir de cada bloque — incluidos `return` y `try`."
           },
           {
             type: "table",
@@ -540,23 +659,37 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             rows: [
               ["**Préstamo inmutable** *(defecto)*", "`def leer(x: T)`", "Acceso solo lectura durante la llamada; **0 copias, 0 moves**.", "No puedes mutar `x` ni transferirlo con `take`."],
               ["**Préstamo mutable exclusivo**", "`def editar!(mut x: T)`", "Modifica `x` *in-place*; exige escribir `mut` también al llamar.", "**Regla 3 MVS:** prohíbe pasar `mut a` dos veces o mezclar `mut a` con otra referencia a `a`."],
-              ["**Transferencia de propiedad**", "`def consumir(take x: T)`", "Transfiere el dueño al llamado; exige `take` explícito al llamar.", "Impide usar `x` después en el llamador (*0 use-after-move*) y garantiza 1 solo `drop!`."],
-              ["**Préstamo parcial de campos**", "`def aplicar(uses(@cfg, mut @out))`", "Declara qué campos del receptor lee o muta un método.", "Permite llamar al método mientras iteras mutablemente otro campo disjunto (`@nodes.each_mut`)."]
+              ["**Transferencia de propiedad**", "`def consumir(take x: T)`", "Transfiere el dueño al llamado; exige `take` explícito al llamar.", "Impide usar `x` después (*0 use-after-move*) y garantiza exactamente 1 `drop!`."],
+              ["**Préstamo parcial de campos**", "`def aplicar(uses(@cfg, mut @out))`", "Declara qué campos del receptor lee o muta un método.", "Permite llamar al método mientras mutas un campo disjunto de `self`."]
             ]
           },
           {
-            type: "p",
-            text: "Al cerrarse cualquier bloque (`if`, `while`, función), todos los recursos owned —tanto builtins (`String`, `Array`, `Pool`) como structs con `impl Drop`— ejecutan su destructor en **orden inverso de declaración (LIFO)**. Si necesitas una acción puntual de limpieza sin crear un tipo envoltorio, usa `defer { ... }`: también corre en orden LIFO incluso ante un `return` temprano o una propagación `try`."
+            type: "h3",
+            text: "RAII Determinista (`Drop`), `defer` y `take` Explícito"
           },
           {
             type: "code",
             lang: "dm",
-            title: "capa1_raii_mvs_uses.dm",
-            code: "struct Recurso\n  id: Int64\n  nombre: String\nend\n\nimpl Drop for Recurso\n  def drop!\n    puts \"  [drop!] liberando ##{@id} (#{@nombre})\"\n  end\nend\n\ndef consumir(take r: Recurso) -> Int64\n  puts \"  [consume] dueño exclusivo de ##{r.id}\"\n  r.id\n  # `r.drop!` se ejecuta aquí exactamente una vez (cero double-drop)\nend\n\n# Préstamo parcial de campos (`uses(@escala)`): evita conflictos al iterar otro campo\nstruct Escena\n  escala: Float64\n  valores: Array[Float64]\nend\n\nimpl Escena\n  pub def escalar_uno(uses(@escala), mut v: Float64)\n    v = v * @escala\n  end\n\n  pub def escalar_todos!\n    i = 0\n    while i < @valores.size.to_i64\n      val = @valores[i]\n      escalar_uno(mut val) # disjunto de `@escala`\n      @valores[i] = val\n      i += 1\n    end\n  end\nend\n\ndef demo_capa1\n  r1 = Recurso.new(id: 1, nombre: \"externo\".to_string)\n  r2 = Recurso.new(id: 2, nombre: \"movido\".to_string)\n  defer { puts \"  [defer] limpieza final LIFO\" }\n\n  if true\n    _a = Recurso.new(id: 3, nombre: \"interno_a\".to_string)\n    _b = Recurso.new(id: 4, nombre: \"interno_b\".to_string)\n    # Al salir del `if`: primero `drop!` #4, luego `drop!` #3\n  end\n\n  _ = consumir(take r2) # #2 ya fue destruido dentro de `consumir`\n  puts \"r1 sigue vivo: ##{r1.id}\"\n  # Al salir de `demo_capa1`: corre `defer` y luego `drop!` de `r1`\nend"
+            title: "capa1_raii_take.dm",
+            code: "struct Recurso\n  id: Int64\n  nombre: String\nend\n\nimpl Drop for Recurso\n  def drop!\n    puts \"  [drop!] liberando ##{@id} (#{@nombre})\"\n  end\nend\n\ndef consumir(take r: Recurso) -> Int64\n  puts \"  [consumir] dueño exclusivo de ##{r.id}\"\n  r.id\n  # `r.drop!` corre aquí exactamente una vez (cero double-drop)\nend\n\ndef demo_raii\n  r1 = Recurso.new(id: 1, nombre: \"externo\".to_string)\n  r2 = Recurso.new(id: 2, nombre: \"movido\".to_string)\n  defer { puts \"  [defer] corre en orden LIFO antes del drop de r1\" }\n\n  if true\n    _a = Recurso.new(id: 3, nombre: \"interno_a\".to_string)\n    _b = Recurso.new(id: 4, nombre: \"interno_b\".to_string)\n    # Al salir del `if`: primero cae #4 y luego #3\n  end\n\n  _ = consumir(take r2)  # Propiedad movida; #2 ya fue destruido en `consumir`\n  puts \"r1 sigue vivo: ##{r1.id}\"\n  # Al salir de `demo_raii`: corre `defer` y luego `r1.drop!`\nend"
+          },
+          {
+            type: "h3",
+            text: "Préstamo Parcial de Campos con `uses(...)`"
           },
           {
             type: "p",
-            text: "**¿Qué ocurre si violas la exclusividad `mut`, usas un valor tras `take` o intentas mutar un campo declarado solo-lectura en `uses(...)`?** `dm check` lo rechaza de inmediato:"
+            text: "Cuando un método solo lee `@escala` mientras un bucle actualiza elementos de `@valores`, anotar `uses(@escala)` demuestra al compilador que ambos campos son disjuntos:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "capa1_uses_campos.dm",
+            code: "struct Escena\n  escala: Float64\n  valores: Array[Float64]\nend\n\nimpl Escena\n  pub def aplicar_escala(uses(@escala), mut v: Float64)\n    v = v * @escala\n  end\n\n  pub def escalar_todos!\n    n = @valores.size.to_i64\n    for i in 0...n\n      val = @valores[i]\n      aplicar_escala(mut val)  # Seguro: `@escala` es disjunto de `@valores`\n      @valores[i] = val\n    end\n  end\nend"
+          },
+          {
+            type: "p",
+            text: "Si violas la exclusividad `mut`, usas un valor tras `take` o intentas mutar un campo declarado solo lectura en `uses(...)`, `dm check` lo rechaza de inmediato:"
           },
           {
             type: "compare",
@@ -569,13 +702,19 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 5.3 Capa 2: Vistas de Segunda Clase y ABI de Texto
+      // -----------------------------------------------------------------------
       {
         id: "capa2-vistas-segunda-clase",
-        title: "Capa 2: Vistas de Segunda Clase (`StrView`, `Bytes`, `view struct`, `view def`) y ABI de Texto",
+        title: "Capa 2: Vistas de Segunda Clase (`StrView`, `Bytes`, `view struct`) y ABI de Texto",
         blocks: [
           {
-            type: "p",
-            text: "Demantoid usa **2 tipos principales de cadena**: **`String`** dueño (mutable bajo `mut` mediante COW + SSO inline) y **`StrView`** prestado de segunda clase (junto a **`Bytes`** y **`ffi.CStr`** exclusivo para FFI). Entender su layout ABI explica cómo el lenguaje logra ergonomía de alto nivel y rendimiento *zero-copy* incluso para C FFI:"
+            type: "concept",
+            why: "Clonar cadenas o arreglos de bytes solo para parsear una cabecera o cortar una línea de log desperdicia alocaciones, pero guardar punteros prestados en structs persistentes causa *dangling pointers* salvo que llenes el código de `<'a>`.",
+            when: "Recibe `StrView` o `Bytes` en parámetros de solo lectura, agrupa campos parseados *zero-copy* en un `view struct` y usa `mut String` (con SSO inline + COW) para construir o persistir texto.",
+            how: "Las vistas son **de segunda clase**: `dm check` prohíbe guardarlas en structs persistentes (Regla 1) y prohíbe devolver una vista que apunte a un local destruido al retornar (Regla 2), ofreciendo *zero-copy* seguro sin `<'a>`."
           },
           {
             type: "table",
@@ -586,145 +725,152 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
                 "`String`",
                 "**24 B / 12 B**",
                 "Dueño exclusivo (RAII `Drop`, mutable con `mut`)",
-                "4 estados etiquetados: **SSO inline** hasta **23 B** (64-bit) / **11 B** (32-bit) con 0 `malloc` (incluso para interpolaciones `<= 23B`); `.rodata` Static; ARC Heap (`.clone` O(1)); Region; mutadores COW+SSO (`String.new`, `String.with_capacity`, `<<`, `push!`, `push_str!`, `push_byte!`, `push_char!`, `clear!`, `reserve!`, `truncate!`); terminador `\\0` gratuito (`String.as_cstr -> ffi.CStr`); coacciona automáticamente a `StrView`."
+                "4 estados COW + **SSO inline** hasta **23 B** (64-bit) / **11 B** (32-bit) con 0 `malloc`; `.rodata` Static; ARC Heap (`.clone` O(1)); Region; mutadores (`String.new`, `String.with_capacity`, `<<`, `push!`, `clear!`, `reserve!`, `truncate!`); `\\0` gratuito (`String.as_cstr -> ffi.CStr`); coacciona a `StrView`."
               ],
               [
                 "`StrView`",
                 "**16 B / 8 B** `(ptr, len)`",
                 "Vista 2ª clase (`Copy`)",
-                "Slice UTF-8 inmutable con 0 asignaciones; `.byte_len`/`.len`/`.size -> Int64`; `s[i] -> UInt8`; `s[a...b]`/`.slice_bytes(a, b) -> StrView`; `.find`/`.rfind`/`.find_char`/`.rfind_char -> Option[Int64]`; los métodos `extend StrView` se despachan también en `String`; búsqueda heterogénea en `Map[String, V]`."
+                "Slice UTF-8 inmutable (0 alocaciones); `s[a...b]` / `.slice_bytes(a, b)`; `.find`/`.rfind`; `extend StrView` se despacha también sobre `String`; búsqueda heterogénea en `Map[String, V]`."
               ],
               [
                 "`Bytes`",
                 "**16 B / 8 B** `(ptr, len)`",
                 "Vista 2ª clase (`Copy`)",
-                "Slice inmutable de bytes crudos (`UInt8`); ideal para parsers de red, criptografía y protocolos binarios `no_alloc`."
+                "Slice inmutable de bytes crudos `UInt8`; ideal para parsers de red, criptografía y protocolos binarios `no_alloc`."
               ],
               [
                 "`ffi.CStr`",
                 "**8 B / 4 B** `const char *`",
                 "Puntero FFI (`Copy`)",
-                "Estrictamente para C FFI (`std.os.ffi`). Solo existe `String.as_cstr -> ffi.CStr` (O(1), zero-alloc, `\\0` garantizado); convierte `StrView` con `.to_string.as_cstr`."
+                "Estrictamente para C FFI (`std.os.ffi`). Usa `String.as_cstr` (O(1), `\\0` garantizado); convierte `StrView` con `.to_string.as_cstr`."
               ]
             ]
-          },
-          {
-            type: "p",
-            text: "Para eliminar por completo las anotaciones `<'a>`, el compilador aplica dos reglas estrictas sobre todas las vistas (`StrView`, `Bytes`, `view struct`):"
           },
           {
             type: "list",
             ordered: true,
             items: [
-              "**Regla 1 de MVS (sin vistas persistentes):** un `struct` normal (persistente) **nunca** puede tener un campo de tipo `StrView`, `Bytes` o `view struct`, ni contener un `Array[StrView]` o `Pool[Vista]`. Si necesitas almacenar datos con vistas efímeras en el stack (como un resultado de parseo), decláralo como **`view struct`**; si debe persistir, almacena `String`, índices `Range[Size]` o `Handle[T]`.",
-              "**Regla 2 de MVS (prohibición de escape de vistas locales):** una función o `view def` **puede** devolver una vista derivada de uno de sus parámetros (ej. `raw.trim`), pero **nunca** puede devolver una vista que apunte a una variable local que se destruirá al terminar la función."
+              "**Regla 1 de MVS (sin vistas persistentes):** un `struct` normal nunca puede contener campos `StrView`, `Bytes` ni `view struct`. Usa `view struct` para resultados de parseo en stack, o guarda `String`, offsets `Range[Size]` o `Handle[T]` en structs persistentes.",
+              "**Regla 2 de MVS (prohibición de escape de vistas locales):** una función puede devolver una vista derivada de uno de sus parámetros (`raw.trim`), pero nunca una vista que apunte a una variable local destruida al salir."
             ]
           },
           {
             type: "code",
             lang: "dm",
             title: "capa2_vistas_zero_copy.dm",
-            code: "# `view struct`: vive solo en stack/registros; puede contener `StrView` y `Bytes` SIN `<'a>`\nview struct LineaLog\n  nivel: StrView\n  mensaje: StrView\nend\n\n# Válido (Regla 2): la vista retornada se deriva del parámetro `raw`, no de un local\ndef parsear_linea(raw: StrView) -> LineaLog?\n  nivel, msg = raw.split_once(':') or return nil\n  Some(LineaLog.new(nivel: nivel.trim, mensaje: msg.trim))\nend\n\n# `String` mutable: construye in-place con SSO inline / COW y se devuelve directo (sin builder separado)\ndef formatear_evento(nivel: StrView, detalle: StrView) -> String\n  mut out = String.with_capacity(64)\n  out << \"[\" << nivel << \"] \" << detalle\n  out\nend\n\ndef demo_vistas\n  linea_owned = \"WARN: latencia elevada en nodo-3\".to_string\n  # Coerción automática `String -> StrView` (0 copias)\n  if parsed = parsear_linea(linea_owned)\n    out = formatear_evento(parsed.nivel, parsed.mensaje)\n    puts out\n  end\nend"
+            code: "# `view struct`: agregado de vistas zero-copy acotado al stack (cero `<'a>`)\nview struct LineaLog\n  nivel: StrView\n  mensaje: StrView\nend\n\n# Válido (Regla 2): las vistas devueltas derivan directamente del parámetro `raw`\ndef parsear_linea(raw: StrView) -> LineaLog?\n  nivel, msg = raw.split_once(':') or return nil\n  Some(LineaLog.new(nivel: nivel.trim, mensaje: msg.trim))\nend\n\n# `mut String` owned: construye in-place con SSO/COW y se devuelve directo\ndef formatear_evento(nivel: StrView, detalle: StrView) -> String\n  mut out = String.with_capacity(64)\n  out << \"[\" << nivel << \"] \" << detalle\n  out\nend\n\ndef demo_vistas\n  linea_owned = \"WARN: latencia elevada en nodo-3\".to_string\n  # Coerción automática `String -> StrView` (0 copias)\n  if parsed = parsear_linea(linea_owned)\n    puts formatear_evento(parsed.nivel, parsed.mensaje)\n  end\nend"
           },
           {
             type: "compare",
             leftTitle: "vistas_violadas.dm (inválido)",
             leftLang: "dm",
-            leftCode: "# Violación Regla 1: `struct` persistente guardando `StrView`\nstruct UsuarioInvalido\n  nombre: StrView\n  edad: Int64\nend\n\n# Violación Regla 2: escapar vista de una variable local\ndef escapar_vista -> StrView\n  mut local = String.new\n  local.push!(\"temporal\")\n  local[0...4]  # `local` se libera aquí al salir -> dangling view!\nend",
+            leftCode: "# Violación Regla 1: `struct` persistente guardando `StrView`\nstruct UsuarioInvalido\n  nombre: StrView\n  edad: Int64\nend\n\n# Violación Regla 2: escapar vista de una variable local\ndef escapar_vista -> StrView\n  mut local = String.new\n  local.push!(\"temporal\")\n  local[0...4]  # `local` se libera al salir -> dangling view!\nend",
             rightTitle: "Salida real de `dm check`",
             rightLang: "text",
             rightCode: "$ dm check vistas_violadas.dm\nerror: persistent struct `UsuarioInvalido` cannot store second-class view field `nombre` (MVS rule: structs own their fields, zero <'a>); use owned `String`, `Range[Size]`, `Handle[T]`, or mark `UsuarioInvalido` as `view struct`\n  --> vistas_violadas.dm:3:3\n   |\n  3|   nombre: StrView\n   |   ^^^^^^^^^^^^^^^\nerror: cannot return second-class view derived from a local variable dropped at end of scope (MVS view escape rule); return owned `String`/struct or borrow from a parameter\n  --> vistas_violadas.dm:11:3\n   |\n 11|   local[0...4]\n   |   ^^^^^^^^^^^^"
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 5.4 Capa 3: Regiones Léxicas
+      // -----------------------------------------------------------------------
       {
         id: "capa3-regiones",
         title: "Capa 3: Regiones Léxicas (`region do |arena| ... end`)",
         blocks: [
           {
-            type: "p",
-            text: "Muchos programas trabajan por **fases bien delimitadas**: atender un request HTTP, renderizar un fotograma, compilar un módulo o parsear un lote de mensajes. Asignar y liberar cientos de objetos pequeños uno por uno en el allocator general del sistema fragmenta la memoria y desperdicia ciclos. La **Capa 3** ofrece arenas *bump* léxicas con `region do |arena| ... end`:"
+            type: "concept",
+            why: "Los programas organizados en fases (atender un request HTTP, renderizar un fotograma, compilar un archivo) desperdician ciclos y fragmentan el heap si reservan y liberan cientos de cadenas efímeras una por una.",
+            when: "Envuelve una fase bien delimitada en `region do |arena| ... end` cuando múltiples cadenas temporales compartan exactamente la misma vida útil y puedan descartarse en bloque.",
+            how: "`arena.alloc_string(...)` avanza un puntero lineal contiguo en O(1) con excelente localidad de caché L1/L2; al salir del bloque (incluso por `return` o `try`), toda la arena se libera en un único paso O(1)."
           },
           {
             type: "list",
             ordered: false,
             items: [
-              "**Alocación en O(1):** `arena.alloc_string(...)` avanza un puntero lineal contiguo (excelente localidad de caché L1/L2).",
-              "**Telemetría inmediata:** `arena.used` informa en todo momento cuántos bytes lleva consumidos la región.",
-              "**Liberación masiva en O(1):** al llegar al `end` del bloque `region` (o al salir por `return`/`try`), toda la arena se reclama de un solo golpe sin recorrer nodos individuales ni pausar ningún hilo."
+              "**Alocación *bump* O(1):** `arena.alloc_string(...)` avanza un cursor lineal sin contención del allocator general.",
+              "**Telemetría en vivo:** `arena.used` informa los bytes consumidos dentro de la región activa.",
+              "**Liberación masiva determinista O(1):** al llegar a `end` toda la memoria temporal se recupera de golpe sin pausas de GC."
             ]
           },
           {
             type: "code",
             lang: "dm",
             title: "capa3_region_fase.dm",
-            code: "def procesar_peticion(id: Int64, ruta: StrView) -> Int64\n  bytes_fase: UInt64 = 0_u64\n\n  region do |arena|\n    # Memoria de trabajo agrupada para toda la duración del request\n    tag = arena.alloc_string(\"req-#{id}:#{ruta}\")\n    cabecera = arena.alloc_string(\"X-Trace: #{tag}\")\n    bytes_fase = arena.used\n    puts \"[region] #{cabecera} (arena.used=#{bytes_fase}B)\"\n  end # <- Toda la arena se libera deterministamente aquí en O(1)\n\n  bytes_fase.to_i64\nend"
+            code: "def procesar_peticion(id: Int64, ruta: StrView) -> Int64\n  bytes_fase: UInt64 = 0_u64\n\n  region do |arena|\n    # Todas las cadenas temporales comparten la fase léxica del request\n    tag      = arena.alloc_string(\"req-#{id}:#{ruta}\")\n    cabecera = arena.alloc_string(\"X-Trace: #{tag}\")\n    bytes_fase = arena.used\n    puts \"[region] #{cabecera} (used=#{bytes_fase}B)\"\n  end  # Toda la arena se libera deterministamente aquí en O(1)\n\n  bytes_fase.to_i64\nend"
           },
           {
             type: "callout",
             kind: "tip",
             title: "¿Necesitas una arena *bump* sin heap en modo `no_alloc`?",
-            text: "Para código bare-metal donde incluso `region` está prohibido, `std.core.mem` provee `BumpArena256` (respaldada por `FixedArray[UInt8, 256]` en el stack) con alineación verificada `alloc_aligned!` y borrado criptográfico `reset_secure!`."
+            text: "Para código bare-metal donde incluso `region` está prohibido, `std.core.mem` provee `BumpArena256` (respaldada por `FixedArray[UInt8, 256]` en stack) con alineación verificada `alloc_aligned!` y borrado seguro `reset_secure!`."
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 5.5 Capa 4: Pools Generacionales
+      // -----------------------------------------------------------------------
       {
         id: "capa4-pools-generacionales",
-        title: "Capa 4: Pools Generacionales (`Pool[T]` + `Handle[T]`) para Grafos y Árboles",
+        title: "Capa 4: Pools Generacionales (`Pool[T]` + `Handle[T]`)",
         blocks: [
           {
-            type: "p",
-            text: "La propiedad en árbol de la Capa 1 cubre la gran mayoría de las estructuras de datos, pero **no** sirve por sí sola para grafos dirigidos con ciclos, listas doblemente enlazadas o árboles de interfaz gráfica donde cada hijo necesita conocer a su padre. En vez de introducir `Rc<RefCell<T>>` (lento y propenso a fugas por ciclos) o un GC, Demantoid integra **`Pool[T]` y `Handle[T]`** en el propio lenguaje:"
-          },
-          {
-            type: "list",
-            ordered: false,
-            items: [
-              "**Almacenamiento contiguo:** `Pool[T]` guarda todos los nodos en un arreglo contiguo con lista libre de huecos y destrucción RAII automática al salir del alcance.",
-              "**Handles generacionales de 8 bytes (`Copy`):** cada `Handle[T]` empaqueta `(índice: UInt32, generación: UInt32)`. Al eliminar un nodo con `pool.remove!(h)`, la generación del slot se incrementa.",
-              "**Detección segura de handles obsoletos (cero ABA):** si algún otro nodo conserva un `Handle[T]` antiguo a un nodo borrado, `pool.contains?(h)` devuelve `false` al instante incluso aunque ese slot ya haya sido reutilizado por un nuevo nodo."
-            ]
+            type: "concept",
+            why: "La propiedad en árbol (Capa 1) no puede expresar grafos dirigidos con ciclos, estructuras doblemente enlazadas ni árboles UI con enlace al padre — mientras que `Rc<RefCell<T>>` fuga ciclos y dispersa nodos por el heap.",
+            when: "Usa `Pool[T]` + `Handle[T]` para grafos, ASTs con referencias cruzadas, entidades de juegos o árboles de escena donde varios nodos necesiten referenciarse sin ser dueños entre sí.",
+            how: "`Pool[T]` guarda todos los nodos en un arreglo contiguo con limpieza RAII. Cada `Handle[T]` es un par `Copy` de 8 bytes `(índice: UInt32, generación: UInt32)`: borrar un nodo incrementa la generación del slot para que `pool.contains?(h)` detecte handles obsoletos en O(1) sin fallos ABA."
           },
           {
             type: "code",
             lang: "dm",
             title: "capa4_grafo_pool.dm",
-            code: "struct NodoGrafo\n  etiqueta: String\n  vecinos: Array[Handle[NodoGrafo]]\nend\n\ndef demo_grafo_con_ciclos\n  grafo = Pool[NodoGrafo].new\n\n  # Inserta nodos en O(1) y recibe handles `Copy` de 8 bytes\n  api  = grafo.insert!(NodoGrafo.new(etiqueta: \"API\".to_string, vecinos: []))\n  auth = grafo.insert!(NodoGrafo.new(etiqueta: \"Auth\".to_string, vecinos: []))\n  db   = grafo.insert!(NodoGrafo.new(etiqueta: \"DB\".to_string, vecinos: []))\n\n  # Grafo cíclico: API -> Auth -> DB -> API (0 ciclos de memoria, 0 `<'a>`)\n  grafo[api].vecinos.push!(auth)\n  grafo[auth].vecinos.push!(db)\n  grafo[db].vecinos.push!(api)\n\n  # Borrado O(1) de `auth`: su generación se invalida inmediatamente\n  grafo.remove!(auth)\n\n  # Recorrer aristas salientes de `api` filtrando handles obsoletos con total seguridad\n  for h in grafo[api].vecinos\n    if grafo.contains?(h)\n      puts \"Vecino vivo: #{grafo[h].etiqueta}\"\n    else\n      puts \"Arista obsoleta detectada con seguridad (handle invalidado)\"\n    end\n  end\n  # Al salir de `demo_grafo_con_ciclos`, `grafo` libera todos los nodos y sus Strings en RAII\nend"
+            code: "struct NodoGrafo\n  etiqueta: String\n  vecinos: Array[Handle[NodoGrafo]]\nend\n\ndef demo_grafo_con_ciclos\n  grafo = Pool[NodoGrafo].new\n\n  # Inserciones O(1) que devuelven handles generacionales `Copy` de 8 bytes\n  api  = grafo.insert!(NodoGrafo.new(etiqueta: \"API\".to_string, vecinos: []))\n  auth = grafo.insert!(NodoGrafo.new(etiqueta: \"Auth\".to_string, vecinos: []))\n  db   = grafo.insert!(NodoGrafo.new(etiqueta: \"DB\".to_string, vecinos: []))\n\n  # Aristas cíclicas: API -> Auth -> DB -> API (0 ciclos de memoria, 0 `<'a>`)\n  grafo[api].vecinos.push!(auth)\n  grafo[auth].vecinos.push!(db)\n  grafo[db].vecinos.push!(api)\n\n  # Borrado O(1): incrementa de inmediato la generación del slot\n  grafo.remove!(auth)\n\n  for h in grafo[api].vecinos\n    if grafo.contains?(h)\n      puts \"Vecino vivo: #{grafo[h].etiqueta}\"\n    else\n      puts \"Handle obsoleto detectado con seguridad (generación distinta)\"\n    end\n  end\n  # Al salir del alcance, `grafo` libera todos los nodos y sus Strings vía RAII\nend"
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 5.6 Capa 5: Concurrencia Estructurada y std.sync.*
+      // -----------------------------------------------------------------------
       {
         id: "capa5-concurrencia-sincronizacion",
-        title: "Capa 5: Concurrencia Estructurada (`task_scope`) y Primitivas `std.sync.*`",
+        title: "Capa 5: Concurrencia Estructurada (`task_scope`) y `std.sync.*`",
         blocks: [
           {
-            type: "p",
-            text: "La **Capa 5** lleva la seguridad léxica de Demantoid a múltiples núcleos reales del procesador mediante **`task_scope do |s| ... end`** (respaldado por hilos OS `pthreads`). Cada tarea lanzada con `s.spawn { ... }` queda ligada al alcance léxico del bloque: puedes recolectar su resultado tipado con `h.join`, y cualquier tarea que no hayas unido explícitamente se espera de forma automática antes de abandonar `task_scope`. Así ningún hilo puede escapar ni sobrevivir a las variables locales de solo lectura que captura."
+            type: "concept",
+            why: "Los hilos desacoplados en segundo plano pueden sobrevivir a las variables locales que capturan, quedar huérfanos tras retornos tempranos y provocar *data races* silenciosos sobre estado compartido.",
+            when: "Usa `task_scope do |s| ... end` para paralelismo CPU fork-join, `Channel[T]` para paso de mensajes, `AtomicI64`/`Locked[T]`/`OnceCell[T]` para estado compartido y `std.sync.reactor` (`PollSet`, `TimerQueue`, `CancelToken`) para bucles de eventos I/O.",
+            how: "Cada `s.spawn { ... }` corre en un hilo nativo del SO (`pthreads`) acotado al `task_scope` léxico: cualquier tarea no unida explícitamente se espera de forma automática antes de abandonar el bloque, y todas las primitivas se liberan con RAII `Drop`."
           },
           {
             type: "table",
             caption: "Primitivas de concurrencia y sincronización en `std.sync.*`",
-            headers: ["Primitiva", "Módulo", "Qué ofrece y cuándo usarla"],
+            headers: ["Primitiva", "Módulo", "Cuándo usarla"],
             rows: [
               ["`task_scope` + `s.spawn` / `.join`", "Lenguaje *(pthreads)*", "Paralelismo estructurado fork-join con auto-join garantizado al salir del bloque."],
-              ["`Channel[T]` / `ChannelI64` / `ChannelStr`", "`std.sync.channel`", "Colas MPMC thread-safe acotadas (`bounded`) o no acotadas (`unbounded`) con `send!`, `try_send!`, `recv!`, `close!` y RAII `Drop`."],
-              ["`Mutex` / `MutexI64` / `RwLock`", "`std.sync.mutex`", "Exclusión mutua POSIX (`lock!`, `try_lock!`, `unlock!`) y múltiples lectores / escritor único (`read_lock!`, `write_lock!`)."],
-              ["`Locked[T: Clone]`", "`std.sync.mutex`", "Valor genérico protegido por `Mutex` seguro a través de `task_scope` (`get_copy`, `set!`, `swap!`)."],
-              ["`OnceCell[T: Clone]`", "`std.sync.mutex`", "Inicialización perezosa única thread-safe (`set!`, `get`, `get_or_init!`, `take_value!`)."],
-              ["`Condvar` / `Barrier` / `Semaphore`", "`std.sync.mutex`", "Sincronización avanzada entre hilos (espera con timeout, barreras generacionales y permisos acotados)."],
-              ["`AtomicI64` / `AtomicBool` / `fence!`", "`std.sync.atomic`", "Atómicos hardware C11 con órdenes `ORDER_RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST` (`load`, `store!`, `fetch_add!`, `compare_exchange!`)."],
-              ["`PollSet` + `TimerQueue` + `CancelToken`", "`std.sync.reactor`", "Reactor de eventos multi-FD (`poll(2)`), cola de temporizadores min-heap O(log N) con poda automática y cancelación cooperativa atómica."]
+              ["`Channel[T]` / `ChannelI64` / `ChannelStr`", "`std.sync.channel`", "Colas MPMC thread-safe acotadas o no acotadas con RAII `Drop`."],
+              ["`Mutex` / `RwLock` / `Condvar` / `Barrier` / `Semaphore`", "`std.sync.mutex`", "Locks POSIX, múltiples lectores, esperas con timeout, barreras generacionales y permisos."],
+              ["`Locked[T: Clone]` / `OnceCell[T: Clone]`", "`std.sync.mutex`", "Valores compartidos bajo mutex (`get_copy`, `set!`, `swap!`) e inicialización única segura."],
+              ["`AtomicI64` / `AtomicBool` / `fence!`", "`std.sync.atomic`", "Atómicos hardware C11 sin locks (`RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST`)."],
+              ["`PollSet` + `TimerQueue` + `CancelToken`", "`std.sync.reactor`", "Reactor `poll(2)` multi-FD, temporizadores min-heap O(log N) y cancelación cooperativa atómica."]
             ]
+          },
+          {
+            type: "h3",
+            text: "Ejemplo 1: Productor-Consumidor con `task_scope`, `Channel[T]`, `AtomicI64` y `Locked[T]`"
           },
           {
             type: "code",
             lang: "dm",
             title: "capa5_productor_consumidor.dm",
-            code: "module ConcurrenciaDemo\nimport std.prelude\nimport std.sync.channel\nimport std.sync.mutex\nimport std.sync.atomic\nimport std.sync.reactor\n\ndef demo_productor_consumidor\n  ch = Channel[Int64].bounded(8)\n  procesados = AtomicI64.new(0)\n  ultimo = Locked[String].new(take \"ninguno\".to_string)\n  config = OnceCell[String].new\n  cancel = CancelToken.new\n\n  suma_total = task_scope do |s|\n    prod = s.spawn do\n      _ = config.get_or_init!(take \"v1-prod\".to_string)\n      i = 1\n      while i <= 5\n        break if cancel.cancelled?\n        _ = ch.send!(take i)\n        i += 1\n      end\n      ch.close!\n      5\n    end\n\n    cons = s.spawn do\n      acc = 0\n      while true\n        if v = ch.recv!\n          acc += v\n          procesados.fetch_add!(1)\n          ultimo.set!(take \"item-#{v}\")\n        else\n          break\n        end\n      end\n      acc\n    end\n\n    _ = prod.join\n    cons.join\n  end # Todos los recursos (`ch`, `procesados`, `ultimo`, `config`, `cancel`) se liberan vía `Drop`\n\n  cfg_val = config.get ?? \"n/a\".to_string\n  puts \"suma=#{suma_total}, procesados=#{procesados.load}, ultimo=#{ultimo.get_copy}, cfg=#{cfg_val}\"\nend"
+            code: "module ConcurrenciaDemo\nimport std.prelude\nimport std.sync.channel\nimport std.sync.mutex\nimport std.sync.atomic\nimport std.sync.reactor\n\ndef demo_productor_consumidor\n  ch         = Channel[Int64].bounded(8)\n  procesados = AtomicI64.new(0)\n  ultimo     = Locked[String].new(take \"ninguno\".to_string)\n  config     = OnceCell[String].new\n  cancel     = CancelToken.new\n\n  suma_total = task_scope do |s|\n    prod = s.spawn do\n      _ = config.get_or_init!(take \"v1-prod\".to_string)\n      for i in 1..5\n        break if cancel.cancelled?\n        _ = ch.send!(take i)\n      end\n      ch.close!\n      5\n    end\n\n    cons = s.spawn do\n      acc = 0\n      while true\n        if v = ch.recv!\n          acc += v\n          procesados.fetch_add!(1)\n          ultimo.set!(take \"item-#{v}\")\n        else\n          break\n        end\n      end\n      acc\n    end\n\n    _ = prod.join\n    cons.join\n  end  # Todos los hilos unidos; `ch`, `procesados`, `ultimo`, `config`, `cancel` se liberan vía RAII\n\n  cfg_val = config.get ?? \"n/a\".to_string\n  puts \"suma=#{suma_total} procesados=#{procesados.load} ultimo=#{ultimo.get_copy} cfg=#{cfg_val}\"\nend"
           },
           {
-            type: "p",
-            text: "Para servidores I/O orientados a eventos que multiplexan múltiples descriptores junto con temporizadores y cancelación, `std.sync.reactor` combina `PollSet`, `TimerQueue` (construido sobre `BinaryHeap[TimerEntry]`) y `CancelToken`:"
+            type: "h3",
+            text: "Ejemplo 2: Reactor I/O Orientado a Eventos (`PollSet` + `TimerQueue` + `CancelToken`)"
           },
           {
             type: "code",
@@ -734,25 +880,41 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 5.7 Modo Bare-Metal no_alloc y 6 Arquitecturas
+      // -----------------------------------------------------------------------
       {
         id: "modo-no-alloc-y-targets",
-        title: "Modo Bare-Metal `no_alloc` y Compilación Cruzada (6 Arquitecturas)",
+        title: "Modo Bare-Metal `no_alloc` y 6 Arquitecturas Objetivo",
         blocks: [
           {
-            type: "p",
-            text: "Cuando desarrollas kernels, drivers MMIO, firmware embebido, rutinas de interrupción (IRQ), audio en tiempo real o módulos WebAssembly sin allocator, necesitas una **garantía estática** de que ni tú ni una operación implícita (como interpolar un string) invocará `malloc`. En Demantoid basta añadir `no_alloc` debajo de la declaración `module`:"
+            type: "concept",
+            why: "En kernels de SO, rutinas de interrupción (IRQ), audio DSP, microcontroladores y Wasm32 sin allocator, una sola llamada oculta a `malloc` —como una interpolación accidental— puede colgar el sistema o romper la latencia en tiempo real.",
+            when: "Añade `no_alloc` justo debajo de `module MiDriver` siempre que un módulo deba ejecutarse 100% en stack o memoria estática con cero alocación dinámica.",
+            how: "`dm check` rechaza estáticamente todo constructor, mutador, interpolación o función que aloque en heap, y propaga `nofree`/`nosync` hacia LLVM 23 en las 6 arquitecturas de compilación cruzada."
           },
           {
             type: "table",
             caption: "Qué está permitido y qué está prohibido en un módulo `no_alloc`",
             headers: ["Permitido en `no_alloc` (0 heap)", "Prohibido en `no_alloc` (rechazado por `dm check`)"],
             rows: [
-              ["Todos los escalares (`Int8..64`, `UInt8..64`, `Size`, `USize`, `Float32/64`, `Bool`, `Char`)", "`Array[T].new`, `.push!`, `.resize!`, `.map`, `.select`"],
+              ["Todos los escalares (`Int8..128`, `UInt8..128`, `Size`, `USize`, `Float16/32/64`, `Bool`, `Char`)", "`Array[T].new`, `.push!`, `.resize!`, `.map`, `.select`"],
               ["`FixedArray[T, N]`, `struct`, `enum`, `Option[T]`, `Result[T, E]`, tuplas", "`String.new`/mutadores/`clone`, concatenación dinámica e interpolación `\"#{expr}\"`"],
-              ["Vistas de 2ª clase: `StrView`, `Bytes`, `ffi.CStr`, `view struct`, `view def` y literales en `.rodata`", "`Map[K, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T]`, `Pool[T]`, literales `{ k => v }`"],
-              ["Los 6 módulos de `std.core.*` (`bits`, `checksum`, `endian`, `mem`, `mmio`, `simd`) y `std.math.decimal`", "`region do |arena|`, `Math.fmt_f64`, `Env.get`, `Ffi.string_from_ptr`"],
-              ["Estructuras estáticas de `std.core.mem`: `RingBuf64/256/I64`, `FixedPool64`, `BumpArena256` y `64.kb`", "Cualquier función o método marcado o inferido con alocación en heap"]
+              ["Vistas de 2ª clase: `StrView`, `Bytes`, `ffi.CStr`, `view struct`, `view def`, literales `.rodata`", "`Map[K, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T]`, `Pool[T]`, literales `{ k => v }`"],
+              ["Los **7 módulos de `std.core.*`** (`bits`, `checksum`, `cpu`, `endian`, `mem`, `mmio`, `simd`) y `std.math.decimal`", "`region do |arena|`, `Math.fmt_f64`, `Env.get`, `Ffi.string_from_ptr`"],
+              ["Estructuras estáticas en `std.core.mem` (`RingBuf64/256`, `FixedPool64`, `BumpArena256`, `64.kb`) y `std.core.cpu` (`spin_hint`, `cycles`, `backoff_next`)", "Cualquier función o método inferido con alocación en heap"]
             ]
+          },
+          {
+            type: "h3",
+            text: "Ejemplo Válido `no_alloc` frente a Alocaciones Rechazadas"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "no_alloc_backoff_crc.dm",
+            code: "module SensorDriver\n  no_alloc\n\nimport std.core.cpu\nimport std.core.checksum\nimport std.core.mem\n\npub def esperar_listo(max_spins: UInt64) -> UInt64\n  spins: UInt64 = 1_u64\n  t0 = cpu.cycles\n  while spins < max_spins\n    cpu.spin_pause(spins)\n    spins = cpu.backoff_next(spins, max_spins)\n  end\n  cpu.cycles - t0\nend\n\npub def crc_trama(trama: Bytes) -> UInt32\n  # Usa CRC32C hardware SSE4.2/ARMv8 vía `dispatch cpu` — 0 heap\n  checksum.crc32c(trama)\nend"
           },
           {
             type: "compare",
@@ -764,12 +926,8 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             rightCode: "$ dm check alocacion_en_no_alloc.dm\nerror: `String.new` allocates on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:5:13\n   |\n  5|   mut buf = String.new\n   |             ^^^^^^^^^^\nerror: method `.push!` may allocate on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:6:3\n   |\n  6|   buf.push!(\"boom\")\n   |   ^^^^^^^^^\nerror: `Array.new` allocates on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:7:9\n   |\n  7|   arr = Array[Int64].new\n   |         ^^^^^^^^^^^^^^^^\nerror: method `.push!` may allocate on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:8:3\n   |\n  8|   arr.push!(n)\n   |   ^^^^^^^^^\nerror: string interpolation allocates dynamic memory, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:9:9\n   |\n  9|   msg = \"valor=#{n}\"\n   |         ^^^^^^^^^^^^"
           },
           {
-            type: "p",
-            text: "Además de proteger contra alocaciones accidentales, el atributo `no_alloc` se propaga al backend LLVM 23 como `nofree` y `nosync` (ver [Cap. 7](#guide/optimizacion-llvm)) y compila directamente para **6 arquitecturas objetivo** mediante `dm build --target <arch>`:"
-          },
-          {
             type: "table",
-            caption: "Los 6 targets de compilación cruzada en LLVM 23 (`crates/demantoid-opt/src/arch.rs`)",
+            caption: "Los 6 targets de compilación cruzada en LLVM 23 (`dm build --target <arch>`)",
             headers: ["`--target`", "Triple LLVM", "Puntero / `Size`", "`String` / `StrView`", "CPU y SIMD por defecto (`-O2`)", "`pthreads`"],
             rows: [
               ["`x86_64` *(alias: `amd64`)*", "`x86_64-pc-linux-gnu`", "64-bit (`i64`, 8B)", "24 B / 16 B", "`x86-64-v2` (`+sse4.2`, `+popcnt`; `native` en `-O3`)", "Sí"],
@@ -784,7 +942,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             type: "code",
             lang: "bash",
             title: "Compilación cruzada bare-metal con verificación formal",
-            code: "# Verificar contratos y compilar driver UART `no_alloc` para ARM32 y RISC-V 64\ndm verify examples/04_baremetal_uart_ringbuf.dm\ndm build examples/04_baremetal_uart_ringbuf.dm --verified --target arm32  -O2 --emit-obj -o uart_arm32.o\ndm build examples/04_baremetal_uart_ringbuf.dm --verified --target riscv64 -O2 --emit-obj -o uart_rv64.o\ndm build examples/04_baremetal_uart_ringbuf.dm --verified --target wasm32  -O2 --emit-obj -o uart.wasm.o"
+            code: "# Verificar contratos y compilar driver UART `no_alloc` para ARM32, RISC-V 64 y Wasm32\ndm verify examples/04_baremetal_uart_ringbuf.dm\ndm build examples/04_baremetal_uart_ringbuf.dm --verified --target arm32   -O2 --emit-obj -o uart_arm32.o\ndm build examples/04_baremetal_uart_ringbuf.dm --verified --target riscv64 -O2 --emit-obj -o uart_rv64.o\ndm build examples/04_baremetal_uart_ringbuf.dm --verified --target wasm32  -O2 --emit-obj -o uart.wasm.o"
           },
           {
             type: "callout",
@@ -837,12 +995,12 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
         options: [
           "`msg = \"valor=#{n}\"` (interpolación de strings)",
           "`mut buf = String.new` y `arr = Array[Int64].new`",
-          "`FixedArray[UInt8, 256]`, `StrView`, `Bytes`, `view struct` y los módulos `std.core.*` (como `64.kb` o `BumpArena256`)",
+          "`FixedArray[UInt8, 256]`, `StrView`, `Bytes`, `view struct` y los 7 módulos `std.core.*` (incluyendo `std.core.cpu` y `std.core.mem`)",
           "`m = Map[String, Int64].new`"
         ],
         answerIndex: 2,
         explanation:
-          "En `no_alloc`, cualquier construcción o operación que aloque en heap (`String.new`/mutadores/`clone`, `Array`, `Map`, interpolación dinámica) es rechazada por `dm check`. En cambio, `FixedArray`, vistas `StrView`/`Bytes`, `view struct`, `std.core.*` y `std.math.decimal` son 100% libres de heap."
+          "En `no_alloc`, cualquier construcción o operación que aloque en heap (`String.new`/mutadores/`clone`, `Array`, `Map`, interpolación dinámica) es rechazada por `dm check`. En cambio, `FixedArray`, vistas `StrView`/`Bytes`, `view struct`, los 7 módulos `std.core.*` y `std.math.decimal` son 100% libres de heap."
       }
     ]
   }

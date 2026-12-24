@@ -10,204 +10,332 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
     slug: "verificacion-formal",
     part: "verificacion-rendimiento",
     number: 6,
-    title: "Encyclopedia of Native Formal Verification (dm verify)",
+    title: "Native Formal Verification (dm verify)",
     shortTitle: "Formal Verification",
     level: "Advanced",
-    readMinutes: 22,
+    readMinutes: 24,
+    cardSummary:
+      "Prove mathematically that critical functions never divide by zero, overflow, or violate invariants using the zero-dependency native verifier. Learn requires, ensures, where refinements, struct invariants, verified loops, and specs.lock step by step.",
     summary:
-      "Exhaustive reference for the native pure-Rust mathematical verifier (0 external dependencies): AST → VIR pipeline → rational Simplex with BigInt + GMI cuts + bitwise + ADTs + McCarthy ROW arrays + EUF, all contract clauses, division safety and exact casts, struct invariants and while loops with forall, spec def + proof, real counterexamples, .vir.txt certificates, and specs.lock.",
+      "A practical, progressive guide to Demantoid's zero-dependency native verifier: from your first verified contract and concrete counterexamples to where refinements, division safety, bitwise proofs, struct invariants, McCarthy ROW arrays, verified while loops, ghost spec def + proof blocks, and anti-spec-gaming specs.lock.",
     badges: ["dm verify", "Pure Rust (0 deps)", "LIA + GMI", "McCarthy ROW", "specs.lock"],
     sections: [
       // -----------------------------------------------------------------------
-      // 6.1 ARCHITECTURE OF THE NATIVE VERIFIER
+      // 6.1 WHY FORMAL VERIFICATION?
       // -----------------------------------------------------------------------
       {
-        id: "arquitectura-verificador",
-        title: "Architecture of the Native Pure-Rust Verifier (0 Dependencies)",
+        id: "por-que-verificar",
+        title: "Why Formal Verification? (Unit Tests vs. Mathematical Proofs)",
         blocks: [
           {
-            type: "p",
-            text: "Unlike verification systems that shell out to external processes like Z3 or CVC5, **`demantoid-verify`** is implemented entirely in **pure Rust with zero external dependencies**. When you run `dm verify` (or `dm build --verified`), the program already validated by `demantoid-typeck` (types, MVS, views, and `no_alloc`) passes through a deterministic four-stage pipeline:"
-          },
-          {
-            type: "list",
-            ordered: true,
-            items: [
-              "**AST → pure functional VIR lowering (`crates/demantoid-verify/src/vir.rs`):** because **MVS** ([Ch. 5](#guide/memoria-mvs-no-alloc)) guarantees at compile time that two `mut` parameters can never alias, imperative mutations (`from.balance -= amount`, `@data[tail] = byte`) lower without *separation logic* or *heap frames* into pure functional `VirExpr` expressions (`Let`, `Ite`, `StructUpdate`, `Ctor`/`IsVariant`/`CtorArg`, `Select`/`Store`, `ForallRange`, `CountBool`, `SeqSum`).",
-              "**Obligation generation (`VirObligation`):** every function or method marked `verified` or `total` produces an explicit set of theorems (`assumptions ⊢ goal`) classified into the 10 variants of `ObligationKind`.",
-              "**Native multi-theory SMT solver (`solver.rs` + `simplex.rs` + `bigint.rs`):** negates each goal (`assumptions ∧ ¬goal`) and searches for unsatisfiability via symbolic *case splitting* combined with **exact LIA** (Dutertre–de Moura rational Simplex with arbitrary-precision `BigInt`/`BigRat` + exact GCD tightening + **Gomory Mixed-Integer (GMI) cuts** + *Branch-and-Bound*), **bitwise theory** (`&`, `|`, `^`, `<<`, `>>`), **ADTs** (`Option`/`Result`/enums), **McCarthy ROW array theory** (`select`/`store`), **EUF congruence**, and **bounded `forall` quantifiers**.",
-              "**Counterexample extraction and certificates:** if all branches are `UNSAT`, the obligation is `[PROVED]`; if any branch is `SAT`, the solver evaluates the integer model it found and reports a **concrete counterexample** (e.g., `a = -9223372036854775808, b = -1`) pointing to the exact source *span*."
-            ]
-          },
-          {
-            type: "table",
-            caption: "The 10 obligation classes (`ObligationKind`) emitted by `demantoid-verify`",
-            headers: ["ObligationKind", "Diagnostic label", "What it proves mathematically"],
-            rows: [
-              ["`DivSafe`", "`division safety`", "That every `/` and `%` avoids division by zero and, for signed integers, `IntN::MIN / -1` overflow."],
-              ["`CallRequires`", "`call precondition for <fn>`", "That every call site satisfies all `requires` clauses and `where` refinements of the callee."],
-              ["`Decreases`", "`termination (decreases) for <fn>`", "That every recursive call strictly decreases the termination measure (`0 <= m_rec < m_caller`)."],
-              ["`ExactCast`", "`exact integer cast bounds`", "That `.to_u64_exact` / `.to_i64_exact` / narrowing conversions fit in the target type without truncation."],
-              ["`Ensures`", "`postcondition (ensures)`", "That every return path satisfies each `ensures` clause and the return type's `where` refinements."],
-              ["`StructInvariant`", "`struct invariant for <S>`", "That verified methods preserve all `invariant` clauses of the struct (both direct and nested structs)."],
-              ["`LoopInvariantInit`", "`loop invariant initiation`", "That each `invariant` of a `while` loop holds upon entering the loop for the first time."],
-              ["`LoopInvariantPreserve`", "`loop invariant preservation`", "That assuming `invariant && cond`, one iteration (and every `next`) preserves the `invariant`."],
-              ["`LoopDecreases`", "`loop termination (decreases)`", "That the `decreases` measure of a `while` loop strictly decreases and stays `>= 0`."],
-              ["`ProofLemma`", "`proof lemma <name>`", "That the arguments to a lemma inside `proof { ... }` (e.g., `Seq.lemma_sum_two_updates`) satisfy its hypotheses."]
-            ]
-          },
-          {
-            type: "callout",
-            kind: "verified",
-            title: "Real verification in production: 319+ theorems in `std/` and 49 in `examples/`",
-            text: "The native verifier currently proves over **319 theorems** across **44 modules** of the standard library and verifies the repository's reference examples end-to-end: `examples/02_verified_ledger.dm` (**9/9** in ~26 ms), `examples/04_baremetal_uart_ringbuf.dm` (**16/16**), `examples/05_zero_copy_packet_parser.dm` (**7/7**), and `examples/06_slab_allocator_and_ffi.dm` (**17/17**)."
-          }
-        ]
-      },
-
-      // -----------------------------------------------------------------------
-      // 6.2 EXHAUSTIVE TABLE OF CLAUSES AND MODIFIERS
-      // -----------------------------------------------------------------------
-      {
-        id: "clausulas-y-modificadores",
-        title: "Exhaustive Table of Verification Clauses and Modifiers",
-        blocks: [
-          {
-            type: "p",
-            text: "All specification primitives are native language syntax (no external macros or magic comments). Specifications are checked with `dm verify`, frozen with `specs.lock`, and—once proven—feed directly into the LLVM 23 optimizer ([Ch. 7](#guide/optimizacion-llvm))."
-          },
-          {
-            type: "table",
-            caption: "Complete reference of verification modifiers and clauses in Demantoid",
-            headers: ["Clause / Modifier", "Scope", "What it guarantees / checks", "Quick example"],
-            rows: [
-              ["`verified def`", "Function or `impl` method", "Proves `DivSafe`, `ExactCast`, `CallRequires`, `Ensures`, and `StructInvariant`.", "`verified def parse_positive_amount(s: StrView) -> Result[PositiveU64, StrView]`"],
-              ["`total def`", "Function or `impl` method", "Requires guaranteed termination: loops with `decreases`, bounded recursion, and no traps.", "`total def fib_step(a: UInt64, b: UInt64) -> UInt64`"],
-              ["`verified total def`", "Function or `impl` method", "Combines full functional correctness + finite termination; enables `willreturn` in LLVM.", "`verified total def transfer!(mut from: Account, mut to: Account, amount: PositiveU64)`"],
-              ["`requires <pred>`", "Function/method header", "Precondition assumed in the body and obligatorily proved at every *call-site*.", "`requires from.balance >= amount`"],
-              ["`ensures <pred>`", "Function/method header", "Postcondition proved at every exit and imported by callers after the call.", "`ensures res >= 0 && res <= price`"],
-              ["`old(<expr>)`", "Inside `ensures`", "Captures the value of a `mut` parameter or `@field` prior to executing the body.", "`ensures @free_count == old(@free_count) - 1`"],
-              ["`-> res: T`", "Return signature", "Names the return value (`res`, `fee`, `pushed`, etc.) to reference it in `ensures` or `where`.", "`-> fee: UInt64` / `-> res: Result[Unit, TransferError]`"],
-              ["`where` (alias and inline)", "`type` aliases and signatures", "Refinement type: predicate injected as `requires` on parameters and `ensures` on return.", "`type PositiveU64 = UInt64 where self > 0` / `m: Int64 where 1 <= m <= 12`"],
-              ["`invariant <pred>` (struct)", "`struct` body", "Data invariant assumed on entry to verified methods and proved on exit.", "`invariant @head < N` / `invariant @len <= N`"],
-              ["`invariant <pred>` (while)", "`while` header", "Inductive invariant proved on entry (`Init`) and after every iteration (`Preserve`).", "`invariant i <= CAPACITY`"],
-              ["`decreases <expr>`", "`while` or `def` header", "Non-negative integer measure that strictly decreases (`0 <= m_after < m_before`).", "`decreases CAPACITY - i` / `decreases n`"],
-              ["`forall k in a...b: <p>`", "Invariants and `ensures`", "Universal quantifier over a bounded range (`a...b` = `[a, b)`, `a..b` = `[a, b]`).", "`invariant forall k in 0...i: @used[k]`"],
-              ["`spec def`", "Top-level or `impl`", "Pure mathematical specification function; 100% erased at compile time (0 runtime cost).", "`spec def total_supply -> Int`"],
-              ["`proof { ... }`", "Verified function body", "Invokes verified inductive lemmas (`ProofLemma`) to close proofs; erased at runtime.", "`proof { Seq.lemma_sum_two_updates(@accounts.view, i, -d, j, d) }`"],
-              ["`extern_spec`", "C FFI declaration", "Declares `requires`/`ensures` contracts at the C boundary (audited in `dm audit` as TCB).", "`def open(p: ffi.CStr, f: Int32) -> Int32` + `ensures result >= -1`"]
-            ]
+            type: "concept",
+            why: "Unit tests only check the handful of inputs you think to write (say 5 or 50 cases). A single `Int64` has over 18 quintillion (`2^64`) values—leaving edge cases like `Int64::MIN / -1`, off-by-one slices, or missed upper bounds hidden until production.",
+            when: "Mark high-stakes logic `verified total def`: money/fee math, bounds and index calculations, binary protocol parsers, ring buffers, schedulers, and access checks. Leave I/O, JSON formatting, and UI glue in regular `def` functions.",
+            how: "Declare what a function guarantees using `ensures` and run `dm verify`. Demantoid's built-in pure-Rust solver checks **every reachable execution path and every possible input** simultaneously—and if a bug exists, it hands you an exact failing input (counterexample)."
           },
           {
             type: "p",
-            text: "The synergy between **MVS** and `verified total def` is clear in `examples/02_verified_ledger.dm`: because the compiler forbids passing the same value to two `mut` parameters (`transfer!(mut a, mut a, 10)` fails `dm check`), you do not need to clutter contracts with `requires from != to`. Furthermore, at the input boundary (network/CLI), the *“Parse, Don't Validate”* pattern constructs refined types without using `trusted`:"
+            text: "Start with a 10-line function that clamps any signed 64-bit integer into the range `[0, 100]`. Instead of guessing a few unit tests, we attach a single `ensures` postcondition and ask `dm verify` to prove it across all `2^64` inputs:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "Real excerpt from `examples/02_verified_ledger.dm` — MVS + `ensures match` + refined boundary",
-            code: "type PositiveU64 = UInt64 where self > 0\n\nstruct Account\n  id: UInt64\n  balance: UInt64\n  frozen: Bool\nend\n\nenum TransferError = AccountFrozen | InsufficientFunds | BalanceOverflow\n\n# MVS guarantees disjointness between `mut from` and `mut to` -> no `requires from != to`\nverified total def transfer!(\n  mut from: Account,\n  mut to: Account,\n  amount: PositiveU64\n) -> res: Result[Unit, TransferError]\n  ensures match res\n    when Ok(_)\n      !old(from.frozen) && !old(to.frozen) &&\n      from.balance == old(from.balance) - amount &&\n      to.balance   == old(to.balance) + amount &&\n      from.balance.to_int + to.balance.to_int ==\n        old(from.balance).to_int + old(to.balance).to_int\n    when Err(_)\n      from == old(from) && to == old(to)\n  end\n\n  return Err(TransferError::AccountFrozen) if from.frozen || to.frozen\n  return Err(TransferError::InsufficientFunds) if from.balance < amount\n\n  new_to = to.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\n\n  from.balance -= amount\n  to.balance    = new_to\n  Ok(Unit)\nend\n\n# \"Parse, Don't Validate\" boundary: promotes to `PositiveU64` without `trusted`\nverified def parse_positive_amount(raw_text: StrView) -> Result[PositiveU64, StrView]\n  val = try raw_text.trim.parse_u64.map_err(|_| \"not a valid integer\")\n  if val > 0\n    Ok(PositiveU64.from(val)) # The verifier sees the `val > 0` guard\n  else\n    Err(\"amount must be greater than zero\")\n  end\nend"
-          }
-        ]
-      },
-
-      // -----------------------------------------------------------------------
-      // 6.3 AUTOMATIC DIVISION SAFETY, INTEGER WIDTHS, AND EXACT CASTS
-      // -----------------------------------------------------------------------
-      {
-        id: "division-anchos-casts",
-        title: "Automatic Division Safety, Integer Widths, and Exact Casts",
-        blocks: [
-          {
-            type: "p",
-            text: "Inside any verified function, **every `/` or `%` operator automatically emits a width-aware `DivSafe` obligation**:"
+            title: "clamp_ok.dm — Your first mathematically verified function",
+            code: "verified total def clamp_percentage(v: Int64) -> res: Int64\n  ensures res >= 0 && res <= 100\n\n  if v < 0\n    0\n  elsif v > 100\n    100\n  else\n    v\n  end\nend\n# $ dm verify clamp_ok.dm\n# VERIFIED clamp_ok.dm (module=Main, theorems=1/1, verifier=PASS, tcb_entries=0)",
+            caption: "`verified` proves the postcondition across all 2^64 values of `v`; `total` also guarantees the function always terminates without trapping."
           },
           {
-            type: "list",
-            ordered: false,
-            items: [
-              "**Signed integers (`Int8`, `Int16`, `Int32`, `Int64`, `Int128`):** requires proving `rhs != 0 && !(lhs == IntN::MIN && rhs == -1)`. In two's complement, `-IntN::MIN` does not fit in `IntN` and division triggers a hardware trap (`#DE` / `SIGFPE`) on x86-64.",
-              "**Unsigned integers (`UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128`, `Size`, `USize`):** requires proving `rhs != 0`.",
-              "**Lossless casts and verified exact casts:** to prevent intermediate overflows (for example when computing fees in basis points `amount * bps / 10_000`), widen first with `.to_u128` / `.to_i128` and narrow back to the target width with `.to_u64_exact` / `.to_i64_exact`. This automatically emits an `ExactCast` obligation requiring proof that `0 <= expr <= UInt64::MAX` (or `Int64::MIN <= expr <= Int64::MAX`)."
-            ]
-          },
-          {
-            type: "code",
-            lang: "dm",
-            title: "Verified `safe_div` and `compute_fee` (`examples/02_verified_ledger.dm`)",
-            code: "type BasisPoints = UInt64 where self <= 10_000\ntype NonZeroI64  = Int64  where self != 0\n\n# Rules out both b == 0 (via `NonZeroI64`) and the `Int64::MIN / -1` hardware trap\nverified total def safe_div(a: Int64, b: NonZeroI64) -> res: Int64\n  requires !(a == Int64::MIN && b == -1)\n  ensures  res.to_int == a.to_int.trunc_div(b.to_int)\n\n  a / b\nend\n\n# Intermediate UInt128 arithmetic + `.to_u64_exact` proved free of truncation\nverified total def compute_fee(amount: UInt64, bps: BasisPoints) -> fee: UInt64\n  ensures fee <= amount\n  ensures fee.to_int == (amount.to_int * bps.to_int) / 10_000\n\n  wide = (amount.to_u128 * bps.to_u128) / 10_000_u128\n  wide.to_u64_exact # `ExactCast` obligation: bps <= 10_000 ==> wide <= amount <= UInt64::MAX\nend"
+            type: "h3",
+            text: "What happens when a subtle bug slips in?"
           },
           {
             type: "p",
-            text: "**What happens if you forget to rule out `Int64::MIN / -1`?** Even though `b: NonZeroI64` already prevents division by zero, the verifier pinpoints the exact single pair of 64-bit values that would trigger a CPU trap:"
+            text: "Imagine a tiny typo: `elsif v > 1000` instead of `elsif v > 100`. A unit test suite checking `-5`, `0`, `50`, `100`, and `5000` would pass 100% green—yet `dm verify` catches the bug immediately and prints the exact failing value `v = 101`:"
           },
           {
             type: "compare",
-            leftTitle: "safe_div_bug.dm (missing MIN / -1 guard)",
+            leftTitle: "clamp_bug.dm (typo: `v > 1000`)",
+            leftLang: "dm",
+            leftCode: "verified total def clamp_percentage(v: Int64) -> res: Int64\n  ensures res >= 0 && res <= 100\n\n  if v < 0\n    0\n  elsif v > 1000   # BUG: should be 100\n    100\n  else\n    v\n  end\nend",
+            rightTitle: "Real output of `dm verify clamp_bug.dm`",
+            rightLang: "text",
+            rightCode: "error: formal verification failed in Demantoid native verifier\n  (module `Main`, fn `clamp_percentage`,\n   obligation `clamp_percentage_ensures_0`\n   [postcondition (`ensures`)]):\n  postcondition or safety obligation is not entailed on a reachable branch\n  goal: (if (v < 0) then ((0 >= 0) && (0 <= 100))\n         else (if (v > 1000) then ((100 >= 0) && (100 <= 100))\n               else ((v >= 0) && (v <= 100))))\n  counterexample: v = 101\n  --> clamp_bug.dm:2:3\n   |\n 2 |   ensures res >= 0 && res <= 100\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Use formal contracts for real invariants, not tautologies",
+            text: "Every `verified` function should prove something genuinely useful—bounds, overflow/division safety, alignment, conservation, or protocol framing. Avoid trivial 1-line wrappers whose `ensures` just repeats the body."
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 6.2 PRECONDITIONS (`requires`), POSTCONDITIONS (`ensures`), AND `old(...)`
+      // -----------------------------------------------------------------------
+      {
+        id: "contratos-requires-ensures",
+        title: "Preconditions (`requires`), Postconditions (`ensures`), and `old(...)`",
+        blocks: [
+          {
+            type: "concept",
+            why: "Functions always carry implicit rules (\"discount cannot exceed 100%\", \"balance never disappears on failure\"). Comments go stale and runtime assertions fire too late—in production. Contracts make the compiler enforce both sides of the bargain.",
+            when: "Add `requires` when the **caller** must establish a condition before calling; add `ensures` to promise what the **callee** returns or updates; use `old(...)` whenever a `mut` parameter or `@field` changes state.",
+            how: "Name the return value (`-> res: T`) so `ensures` can refer to it. Inside `ensures`, `old(expr)` captures the value before the body ran, letting you prove exact state transitions (and even branch per `Result` variant with `ensures match res`)."
+          },
+          {
+            type: "h3",
+            text: "1. Pure function contract with named return (`-> res: T`)"
+          },
+          {
+            type: "p",
+            text: "In `apply_discount`, `requires` states what every caller must prove (percentage is at most 100 and price won't overflow multiplication), and `ensures res <= price` proves the discounted price can never exceed the original:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "apply_discount.dm — Caller obligation (`requires`) + callee promise (`ensures`)",
+            code: "verified total def apply_discount(price: UInt64, pct: UInt64) -> res: UInt64\n  requires pct <= 100\n  requires price <= 1_000_000_000\n  ensures  res <= price\n\n  discount = (price * pct) / 100\n  price - discount\nend\n# $ dm verify apply_discount.dm\n# VERIFIED apply_discount.dm (module=Main, theorems=4/4, verifier=PASS, tcb_entries=0)"
+          },
+          {
+            type: "h3",
+            text: "2. State mutations with MVS `mut`, `old(...)`, and `ensures match`"
+          },
+          {
+            type: "p",
+            text: "When a function mutates parameters, `old(...)` lets you compare the state *before* and *after*. Notice the synergy with **MVS** ([Ch. 5](#guide/memoria-mvs-no-alloc)): because the compiler already forbids aliasing two `mut` arguments (`transfer!(mut a, mut a, 10)` fails `dm check`), you never need to write `requires from != to`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Real excerpt from `examples/02_verified_ledger.dm` — MVS `mut` + `old(...)` + `ensures match`",
+            code: "type PositiveU64 = UInt64 where self > 0\n\nstruct Account\n  id: UInt64\n  balance: UInt64\n  frozen: Bool\nend\n\nenum TransferError = AccountFrozen | InsufficientFunds | BalanceOverflow\n\n# MVS guarantees `mut from` and `mut to` never alias -> no `requires from != to`\nverified total def transfer!(\n  mut from: Account,\n  mut to: Account,\n  amount: PositiveU64\n) -> res: Result[Unit, TransferError]\n  ensures match res\n    when Ok(_)\n      !old(from.frozen) && !old(to.frozen) &&\n      from.balance == old(from.balance) - amount &&\n      to.balance   == old(to.balance) + amount &&\n      from.balance.to_int + to.balance.to_int ==\n        old(from.balance).to_int + old(to.balance).to_int\n    when Err(_)\n      from == old(from) && to == old(to)\n  end\n\n  return Err(TransferError::AccountFrozen) if from.frozen || to.frozen\n  return Err(TransferError::InsufficientFunds) if from.balance < amount\n  new_to = to.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\n\n  from.balance -= amount\n  to.balance    = new_to\n  Ok(Unit)\nend",
+            caption: "On `Ok(_)`, exact money conservation is proved mathematically; on `Err(_)`, both accounts are guaranteed completely untouched."
+          },
+          {
+            type: "h3",
+            text: "Quick reference: all verification clauses and modifiers"
+          },
+          {
+            type: "p",
+            text: "Every specification construct in Demantoid is first-class language syntax—no external macros or magic comments. Here is the complete toolbox we will walk through in this chapter:"
+          },
+          {
+            type: "table",
+            caption: "Summary of verification modifiers and contract clauses in Demantoid",
+            headers: ["Clause / Modifier", "Where used", "What it guarantees", "Quick example"],
+            rows: [
+              ["`verified def`", "Function / `impl` method", "Proves `DivSafe`, `ExactCast`, `CallRequires`, `Ensures`, and `StructInvariant`.", "`verified def parse_port(s: StrView) -> Result[Port, StrView]`"],
+              ["`total def`", "Function / `impl` method", "Proves guaranteed termination (bounded loops/recursion, no traps).", "`total def fib_step(a: UInt64, b: UInt64) -> UInt64`"],
+              ["`verified total def`", "Function / `impl` method", "Full functional proof + finite termination; unlocks `willreturn` in LLVM.", "`verified total def transfer!(mut from: Account, mut to: Account, ...)`"],
+              ["`requires <pred>`", "Function header", "Assumed inside the body; proved obligatorily at every call site.", "`requires from.balance >= amount`"],
+              ["`ensures <pred>`", "Function header", "Proved on every return path; imported as a fact by callers.", "`ensures res >= 0 && res <= price`"],
+              ["`old(<expr>)`", "Inside `ensures`", "Captures the pre-call value of a `mut` argument or `@field`.", "`ensures @free_count == old(@free_count) - 1`"],
+              ["`-> res: T`", "Return signature", "Names the return value so `ensures` or `where` can constrain it.", "`-> fee: UInt64`"],
+              ["`where`", "`type` alias or param/return", "Refinement type injected as `requires` on inputs and `ensures` on outputs.", "`type PositiveU64 = UInt64 where self > 0`"],
+              ["`invariant <pred>`", "`struct` or `while`", "Data invariant preserved by methods, or inductive loop invariant.", "`invariant @head < N` / `invariant i <= CAPACITY`"],
+              ["`decreases <expr>`", "`while` or recursive `def`", "Non-negative measure strictly dropping every step (`0 <= m' < m`).", "`decreases CAPACITY - i` / `decreases n`"],
+              ["`forall k in a...b: <p>`", "Invariants & `ensures`", "Universal quantifier over a bounded range (`a...b` = `[a, b)`).", "`invariant forall k in 0...i: @used[k]`"],
+              ["`spec def`", "Top-level / `impl`", "Pure mathematical ghost function over `Int`; 100% erased at compile time.", "`spec def total_supply -> Int`"],
+              ["`proof { ... }`", "Verified function body", "Invokes verified inductive lemmas (`ProofLemma`); erased at runtime.", "`proof { Seq.lemma_sum_two_updates(...) }`"],
+              ["`extern_spec`", "C FFI declaration", "Contracts at the C boundary (audited by `dm audit` as TCB).", "`ensures result >= -1`"]
+            ]
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 6.3 REFINEMENT TYPES (`where`) AND "PARSE, DON'T VALIDATE"
+      // -----------------------------------------------------------------------
+      {
+        id: "tipos-refinados-where",
+        title: "Refinement Types (`where`) and \"Parse, Don't Validate\"",
+        blocks: [
+          {
+            type: "concept",
+            why: "Repeating `requires amount > 0` or `if port == 0` in ten functions clutters your codebase and invites forgetting one check. Refinement types bake the invariant directly into the type name.",
+            when: "Use `type Name = Base where <pred>` for domain values with universal rules (`Port`, `BasisPoints`, `PositiveU64`), and inline `where` for one-off bounds (like `m: Int64 where 1 <= m <= 12`).",
+            how: "Validate raw untrusted input **once** at the I/O boundary (CLI, HTTP, JSON) inside a `verified def`—no `trusted` block needed. Downstream, `dm verify` automatically treats parameter refinements as `requires` and return refinements as `ensures`, eliminating redundant runtime checks."
+          },
+          {
+            type: "p",
+            text: "Notice how `parse_port` validates raw text once under a plain `if val >= 1` guard. Because `dm verify` sees that guard, `Port.from(val)` is proved safe with **zero `trusted` code**, and every downstream function receiving `Port`, `PositiveU64`, or `BasisPoints` can rely on their bounds without re-checking:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "refinements_boundary.dm — Parse once at the boundary, trust mathematically everywhere",
+            code: "type Port        = UInt16 where self >= 1\ntype BasisPoints = UInt64 where self <= 10_000\ntype PositiveU64 = UInt64 where self > 0\n\n# 1. Validate ONCE at the I/O boundary (zero `trusted` needed)\nverified def parse_port(raw: StrView) -> Result[Port, StrView]\n  val = try raw.trim.parse_u16.map_err(|_| \"not a valid u16\")\n  if val >= 1\n    Ok(Port.from(val)) # The verifier sees the `val >= 1` guard!\n  else\n    Err(\"port must be >= 1\")\n  end\nend\n\n# 2. Downstream functions rely on `PositiveU64` and `BasisPoints`\n#    without repeating `if amount == 0` or `if bps > 10_000`\nverified total def calculate_fee(\n  amount: PositiveU64,\n  bps: BasisPoints\n) -> fee: UInt64\n  ensures fee <= amount\n\n  ((amount.to_u128 * bps.to_u128) / 10_000_u128).to_u64_exact\nend\n# $ dm verify refinements_boundary.dm\n# VERIFIED refinements_boundary.dm (module=Main, theorems=4/4, verifier=PASS, tcb_entries=0)",
+            caption: "Under `dm build --verified -O3`, those same `where` predicates are handed to LLVM 23 as `range(iN lo, hi)` attributes (Ch. 7)."
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 6.4 AUTOMATIC DIVISION SAFETY & EXACT INTEGER CASTS
+      // -----------------------------------------------------------------------
+      {
+        id: "division-anchos-casts",
+        title: "Automatic Division Safety & Exact Integer Casts",
+        blocks: [
+          {
+            type: "concept",
+            why: "Integer division hides two instant CPU crashes (`x / 0` and signed `Int64::MIN / -1`, which overflows two's complement and fires a hardware `SIGFPE` trap), while naive integer narrowing silently truncates high bits in financial or sizing formulas.",
+            when: "Division safety (`DivSafe`) activates automatically on **every `/` and `%`** inside verified code. Use widening (`.to_u128` / `.to_i128`) plus `.to_u64_exact` / `.to_i64_exact` whenever intermediate products could overflow 64 bits.",
+            how: "For unsigned `/` and `%`, `dm verify` requires proving `rhs != 0`. For signed integers (`Int8`..`Int128`), it requires `rhs != 0 && !(lhs == IntN::MIN && rhs == -1)`. Calling `.to_u64_exact` emits an `ExactCast` obligation proving `0 <= expr <= UInt64::MAX`."
+          },
+          {
+            type: "h3",
+            text: "1. Signed division safety and the `Int64::MIN / -1` trap"
+          },
+          {
+            type: "p",
+            text: "Even when `b: NonZeroI64` rules out division by zero, `-Int64::MIN` (`+9223372036854775808`) does not fit in a signed 64-bit integer (`Int64::MAX = 9223372036854775807`). Compare the verified version against what happens when you forget that single guard:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "safe_div.dm — Ruling out both `b == 0` and `Int64::MIN / -1`",
+            code: "type NonZeroI64 = Int64 where self != 0\n\nverified total def safe_div(a: Int64, b: NonZeroI64) -> res: Int64\n  requires !(a == Int64::MIN && b == -1)\n  ensures  res.to_int == a.to_int.trunc_div(b.to_int)\n\n  a / b\nend"
+          },
+          {
+            type: "compare",
+            leftTitle: "safe_div_bug.dm (missing `MIN / -1` guard)",
             leftLang: "dm",
             leftCode: "type NonZeroI64 = Int64 where self != 0\n\nverified total def safe_div_bug(\n  a: Int64,\n  b: NonZeroI64\n) -> res: Int64\n  ensures res.to_int == a.to_int.trunc_div(b.to_int)\n  a / b\nend",
             rightTitle: "Real output of `dm verify safe_div_bug.dm`",
             rightLang: "text",
             rightCode: "error: formal verification failed in Demantoid native verifier\n  (module `Main`, fn `safe_div_bug`,\n   obligation `safe_div_bug_div_safe_0` [division safety]):\n  postcondition or safety obligation is not entailed on a reachable branch\n  goal: ((b != 0) && !(((a == -9223372036854775808) && (b == -1))))\n  counterexample: a = -9223372036854775808, b = -1\n  --> safe_div_bug.dm:8:3\n   |\n 8 |   a / b\n   |   ^^^^^"
+          },
+          {
+            type: "h3",
+            text: "2. Widening to `UInt128` + narrowing with `.to_u64_exact`"
+          },
+          {
+            type: "p",
+            text: "In fee calculations like `amount * bps / 10_000`, multiplying two `UInt64` values directly can overflow 64 bits even though the final quotient always fits back in `UInt64`. Widen with `.to_u128`, divide safely, and let `.to_u64_exact` mathematically prove zero truncation:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "compute_fee.dm (`examples/02_verified_ledger.dm`) — Exact 128-to-64 narrowing",
+            code: "type BasisPoints = UInt64 where self <= 10_000\n\nverified total def compute_fee(amount: UInt64, bps: BasisPoints) -> fee: UInt64\n  ensures fee <= amount\n  ensures fee.to_int == (amount.to_int * bps.to_int) / 10_000\n\n  wide = (amount.to_u128 * bps.to_u128) / 10_000_u128\n  wide.to_u64_exact # `ExactCast`: bps <= 10_000 ==> wide <= amount <= UInt64::MAX\nend"
           }
         ]
       },
 
       // -----------------------------------------------------------------------
-      // 6.4 BITWISE, MATCH (OR/RANGE/ADT), AND CALL-SITE REQUIRES
+      // 6.5 BITWISE PROOFS, EXHAUSTIVE `match`, AND CALL-SITE `requires`
       // -----------------------------------------------------------------------
       {
         id: "bitwise-match-callsites",
-        title: "Bitwise Arithmetic, `match` (Or/Range/ADT), and Call-Site `requires`",
+        title: "Bitwise Proofs, Exhaustive `match`, and Call-Site `requires`",
         blocks: [
           {
+            type: "concept",
+            why: "Real systems code mixes bitmasks for page alignment and packet headers, pattern matching on ADTs/ranges, and layered helper functions. If a verifier couldn't reason through those, you would be forced to drop verification right where bugs are costliest.",
+            when: "Use bitwise contracts for alignment, bitfields, and headers; use `case`/`match` for total domain dispatch; and structure parsers as small verified helpers whose `requires` propagate cleanly to callers.",
+            how: "The solver natively models `&`, `|`, `^`, `<<`, `>>` (such as `(addr & (2^k - 1)) == addr % 2^k` and `(x & mask) <= mask`), tracks branch facts across `case`/`match` (Or-patterns, ranges, `Option`/`Result`/enums), and emits a `CallRequires` proof obligation at every call site."
+          },
+          {
+            type: "h3",
+            text: "1. Bitwise ↔ modulo alignment and mask upper bounds"
+          },
+          {
             type: "p",
-            text: "The solver natively models bitwise identities (`&`, `|`, `^`, `<<`, `>>`)—such as the equivalence between power-of-two masks and modulo `(addr & (2^k - 1)) == (addr % 2^k)`, mask bounds `(x & mask) <= mask`, and arithmetic/logical shifts—as well as `match`/`case` patterns with **Or** alternatives, **ranges**, and **ADTs** (`Option`/`Result`/`nil`). In addition, every call to a verified function or `impl` method automatically propagates its `requires` as a `CallRequires` obligation at the call site:"
+            text: "Low-level code replaces expensive `% 4096` with `& 4095` and extracts header fields with masks and shifts. `dm verify` proves these bit-level identities directly (remember: Demantoid uses XOR `^` for bit inversion, not `~`):"
           },
           {
             type: "code",
             lang: "dm",
-            title: "bitwise_match_callsites.dm — 100% verified by `dm verify`",
-            code: "# 1. Bitwise <-> modulo equivalence for page alignment (4 KiB)\nverified total def page_aligned?(addr: UInt64) -> res: Bool\n  ensures res == ((addr % 4096) == 0)\n  (addr & 4095) == 0\nend\n\n# 2. Mask bounds, XOR (reminder: Demantoid uses `^`, NOT `~`), and shifts\nverified total def mask_low_nibble(b: UInt8) -> res: UInt8\n  ensures res <= 15_u8\n  b & 0x0F_u8\nend\n\nverified total def clear_self_xor(x: UInt32) -> res: UInt32\n  ensures res == 0_u32\n  x ^ x\nend\n\nverified total def ipv4_header_bytes(ver_ihl: UInt64) -> res: UInt64\n  ensures res <= 60_u64\n  (ver_ihl & 15_u64) << 2\nend\n\n# 3. `case` with Or multi-patterns, `in`, and inline refinements\nverified total def days_in_month(\n  m: Int64 where 1 <= m <= 12\n) -> res: Int64 where 28 <= res <= 31\n  ensures (m in (4, 6, 9, 11) ==> res == 30)\n  ensures (m == 2 ==> res == 28)\n\n  case m\n  when 4, 6, 9, 11 then 30\n  when 2           then 28\n  when _           then 31\n  end\nend\n\n# 4. `match` over ADTs (`Option[T]` / `Result[T, E]`)\nverified total def unwrap_or_zero(opt: Option[Int64]) -> res: Int64\n  ensures match opt\n    when Some(v) then res == v\n    when None    then res == 0\n  end\n\n  match opt\n  when Some(v) then v\n  when None    then 0\n  end\nend\n\n# 5. `requires` propagation across functions (as in `05_zero_copy_packet_parser.dm`)\nverified total def read_be_u16(buf: Bytes, offset: Size) -> UInt16\n  requires offset + 2 <= buf.size\n\n  hi = buf[offset].to_u16 << 8\n  lo = buf[offset + 1].to_u16\n  hi | lo\nend\n\nverified total def parse_port(pkt: Bytes) -> Option[UInt16]\n  return nil if pkt.size < 4\n  # Here `pkt.size >= 4` automatically proves `2 + 2 <= pkt.size` (`CallRequires`)!\n  Some(read_be_u16(pkt, 2))\nend"
+            title: "bitwise_proofs.dm — Page alignment, masks, XOR, and IPv4 header sizing",
+            code: "# Bitwise <-> modulo equivalence for 4 KiB page alignment\nverified total def page_aligned?(addr: UInt64) -> res: Bool\n  ensures res == ((addr % 4096) == 0)\n  (addr & 4095) == 0\nend\n\n# Mask bounds & left shifts: IPv4 IHL (4 bits) * 4 bytes <= 60 bytes\nverified total def ipv4_header_bytes(ver_ihl: UInt64) -> res: UInt64\n  ensures res <= 60_u64\n  (ver_ihl & 15_u64) << 2\nend\n\n# Self-XOR identity (Demantoid uses `^`, NOT `~`)\nverified total def clear_self_xor(x: UInt32) -> res: UInt32\n  ensures res == 0_u32\n  x ^ x\nend"
+          },
+          {
+            type: "h3",
+            text: "2. Exhaustive `case`/`match` over ranges, Or-patterns, and ADTs"
+          },
+          {
+            type: "p",
+            text: "Each branch of `case` or `match` injects its pattern condition into the solver context, supporting multi-value Or-patterns (`4, 6, 9, 11`), `in` membership, inline `where` refinements, and `Option`/`Result` ADTs:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "match_proofs.dm — Inline `where` + Or-patterns + `Option[T]` ADT matching",
+            code: "verified total def days_in_month(\n  m: Int64 where 1 <= m <= 12\n) -> res: Int64 where 28 <= res <= 31\n  ensures (m in (4, 6, 9, 11) ==> res == 30)\n  ensures (m == 2 ==> res == 28)\n\n  case m\n  when 4, 6, 9, 11 then 30\n  when 2           then 28\n  when _           then 31\n  end\nend\n\nverified total def unwrap_or_zero(opt: Option[Int64]) -> res: Int64\n  ensures match opt\n    when Some(v) then res == v\n    when None    then res == 0\n  end\n\n  match opt\n  when Some(v) then v\n  when None    then 0\n  end\nend"
+          },
+          {
+            type: "h3",
+            text: "3. Zero-copy packet parsing and call-site `requires` propagation"
+          },
+          {
+            type: "p",
+            text: "When `parse_port` calls `read_be_u16(pkt, 2)`, the verifier checks `read_be_u16`'s precondition (`offset + 2 <= buf.size`) using the earlier guard `return nil if pkt.size < 4`. If you forget that guard, `dm verify` rejects the call site before compilation:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "packet_callsite.dm — Proving slice bounds across helper calls",
+            code: "verified total def read_be_u16(buf: Bytes, offset: Size) -> UInt16\n  requires offset + 2 <= buf.size\n\n  hi = buf[offset].to_u16 << 8\n  lo = buf[offset + 1].to_u16\n  hi | lo\nend\n\nverified total def parse_port(pkt: Bytes) -> Option[UInt16]\n  return nil if pkt.size < 4\n  # Guard `pkt.size >= 4` automatically proves `2 + 2 <= pkt.size` (`CallRequires`)!\n  Some(read_be_u16(pkt, 2))\nend"
           },
           {
             type: "callout",
             kind: "tip",
-            title: "Linear arithmetic in parsers and ring buffers",
-            text: "In `examples/05_zero_copy_packet_parser.dm`, chaining simple guards (`return Err(...) if pkt.size < 20` and `if total_len < ihl || total_len > pkt.size`) lets `dm verify` prove **7/7 theorems** across `parse_ethernet` → `parse_ipv4` → `parse_udp` → `inspect_dns_query`, eliminating *Heartbleed*-style out-of-bounds reads at the root."
+            title: "Scaling up to full protocol parsers",
+            text: "In `examples/05_zero_copy_packet_parser.dm`, chaining simple guards (`return Err(...) if pkt.size < 20` and `if total_len < ihl || total_len > pkt.size`) lets `dm verify` prove **7/7 theorems** across `parse_ethernet` → `parse_ipv4` → `parse_udp` → `inspect_dns_query`, eliminating *Heartbleed*-style over-reads at compile time."
           }
         ]
       },
 
       // -----------------------------------------------------------------------
-      // 6.5 STRUCT INVARIANTS AND ARRAY THEORY (MCCARTHY ROW)
+      // 6.6 STRUCT INVARIANTS AND ARRAY THEORY (MCCARTHY ROW)
       // -----------------------------------------------------------------------
       {
         id: "invariantes-struct-arrays",
-        title: "`struct` Invariants (Direct and Nested) and Array Theory (`Select`/`Store`)",
+        title: "Struct Invariants and Array Theory (McCarthy ROW)",
         blocks: [
           {
-            type: "p",
-            text: "A `struct` can declare one or more `invariant` clauses over its fields (`@field`) and generic `const` parameters (`N`, `CAPACITY`). The verifier enforces the standard inductive discipline:"
+            type: "concept",
+            why: "Stateful containers like ring buffers, bounded counters, and slabs stay safe only when relationships between fields (`@head < N`, `@len <= N`) hold across every method—and writing to `arr[i]` must not silently overwrite `arr[j]`.",
+            when: "Declare `invariant` inside any `struct` whose fields must obey persistent rules (including structs nested inside larger drivers). Use array contracts whenever indexed mutations must preserve untouched slots.",
+            how: "On entry to every verified method, `dm verify` **assumes** the struct's invariants (and nested structs' invariants); on every return path, it **proves** `StructInvariant`. Array accesses use McCarthy's Read-Over-Write (ROW) axiom: `select(store(arr, i, v), j)` equals `v` when `i == j` and `select(arr, j)` when `i != j`."
           },
           {
-            type: "list",
-            ordered: false,
-            items: [
-              "**On entry** to any verified method on the struct (or receiving the struct as a parameter), its `invariant` clauses are assumed true—including the invariants of **nested structs** (for example, when `UartDriver` holds `rx_buf: FixedRingBuf[UInt8, 256]` and `tx_buf: FixedRingBuf[UInt8, 256]` in `examples/04_baremetal_uart_ringbuf.dm`).",
-              "**On exit** from each verified method (along every return path), the verifier emits a `StructInvariant` obligation requiring proof that every `invariant` still holds after the mutations.",
-              "**McCarthy ROW (*Read-Over-Write*) Array Theory:** reads `a[j]` and field-granular writes `@data[i] = v` or `@accounts[i].balance = ...` are modeled in VIR with `select(a, j)` and `store(a, i, v)`, governed by the exact axiom `select(store(a, i, v), j) == ite(i == j, v, select(a, j))`. If you modify `arr[i]` and want to prove that `arr[j]` did not change, the solver requires proving `i != j`."
-            ]
+            type: "h3",
+            text: "1. Struct invariants in action: `FixedRingBuf[T, const N]`"
+          },
+          {
+            type: "p",
+            text: "Inside `FixedRingBuf` (from `examples/04_baremetal_uart_ringbuf.dm`), the three `invariant` clauses are assumed true when `push!` starts and must be re-proved before it returns. Notice how linear wraparound (`if @len < dist`) avoids `%` while keeping the proof instant—and if a larger `UartDriver` embeds two `FixedRingBuf` fields, `dm verify` automatically assumes and preserves those nested invariants too:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "Verified `FixedRingBuf[T, const N]` (`examples/04_baremetal_uart_ringbuf.dm`) + disjoint ROW",
-            code: "struct FixedRingBuf[T: Copy, const N: Size]\n  data: FixedArray[T, N]\n  head: Size\n  len: Size\n\n  invariant N > 0 && N <= 65_536\n  invariant @head < N\n  invariant @len <= N\nend\n\nimpl[T: Copy, const N: Size] FixedRingBuf[T, N]\n  verified total def push!(byte: T) -> pushed: Bool\n    ensures pushed  ==> (@len == old(@len) + 1)\n    ensures !pushed ==> (@len == old(@len))\n\n    return false if @len == N\n\n    # Linear arithmetic (no `%`): solver proves `0 <= tail < N` and `@len + 1 <= N`\n    dist = N - @head\n    tail = if @len < dist then @head + @len else @len - dist end\n\n    @data[tail] = byte\n    @len += 1\n    true\n  end\nend\n\n# McCarthy ROW axiom: with `i != j`, `select(store(arr, i, v), j) == select(arr, j)`\nverified total def write_preserves_other(\n  mut arr: FixedArray[Int64, 4],\n  i: Size,\n  j: Size,\n  v: Int64\n) -> res: Int64\n  requires i < 4 && j < 4 && i != j\n  ensures  res == old(arr[j])\n\n  arr[i] = v\n  arr[j]\nend"
+            title: "ringbuf_invariant.dm — Verified `FixedRingBuf[T, const N]` (`examples/04_baremetal_uart_ringbuf.dm`)",
+            code: "struct FixedRingBuf[T: Copy, const N: Size]\n  data: FixedArray[T, N]\n  head: Size\n  len: Size\n\n  invariant N > 0 && N <= 65_536\n  invariant @head < N\n  invariant @len <= N\nend\n\nimpl[T: Copy, const N: Size] FixedRingBuf[T, N]\n  verified total def push!(byte: T) -> pushed: Bool\n    ensures pushed  ==> (@len == old(@len) + 1)\n    ensures !pushed ==> (@len == old(@len))\n\n    return false if @len == N\n\n    # Linear wraparound (no `%`): solver proves `0 <= tail < N` and `@len + 1 <= N`\n    dist = N - @head\n    tail = if @len < dist then @head + @len else @len - dist end\n\n    @data[tail] = byte\n    @len += 1\n    true\n  end\nend"
+          },
+          {
+            type: "h3",
+            text: "2. Array Theory (McCarthy ROW): why `i != j` is required"
           },
           {
             type: "p",
-            text: "**What happens if a method violates a struct `invariant` or reads a potentially aliased index `arr[j]` without `i != j`?** `dm verify` catches both errors immediately and constructs concrete counterexamples:"
+            text: "MVS guarantees that two different `mut` array parameters never alias, **but two integer indices `i` and `j` into the same array can still be equal**. By McCarthy's Read-Over-Write axiom, reading `arr[j]` after writing `arr[i] = v` only returns `old(arr[j])` if you explicitly prove `i != j`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "row_disjoint.dm — Proving a write to `arr[i]` leaves `arr[j]` untouched",
+            code: "# McCarthy ROW axiom: select(store(arr, i, v), j) == ite(i == j, v, select(arr, j))\nverified total def write_preserves_other(\n  mut arr: FixedArray[Int64, 4],\n  i: Size,\n  j: Size,\n  v: Int64\n) -> res: Int64\n  requires i < 4 && j < 4 && i != j\n  ensures  res == old(arr[j])\n\n  arr[i] = v\n  arr[j]\nend"
+          },
+          {
+            type: "h3",
+            text: "Counterexamples: violated invariant & aliased index"
+          },
+          {
+            type: "p",
+            text: "Forget a guard before mutating a bounded counter, or omit `i != j` on an array write, and `dm verify` catches both immediately with concrete counterexamples:"
           },
           {
             type: "compare",
@@ -222,40 +350,72 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
       },
 
       // -----------------------------------------------------------------------
-      // 6.6 VERIFIED WHILE LOOPS AND BOUNDED RECURSION
+      // 6.7 VERIFIED `while` LOOPS AND BOUNDED RECURSION
       // -----------------------------------------------------------------------
       {
         id: "bucles-while-recursion",
-        title: "Verified `while` Loops (`invariant`, `decreases`, `forall`) and Bounded Recursion",
+        title: "Verified `while` Loops (`invariant`, `decreases`, `forall`) and Recursion",
         blocks: [
           {
+            type: "concept",
+            why: "Loops and recursion can execute millions of times—or hang forever. Testing 10 iterations cannot prove a loop stays in bounds at 10 million iterations or terminates on every input.",
+            when: "Required whenever a `verified total def` contains a `while` loop or calls itself recursively. (Loops that only perform I/O or logging belong in regular `def` functions outside `verified`.)",
+            how: "Instead of unrolling loops, `dm verify` uses **mathematical induction** via three proof obligations: Initiation (true before iteration 1), Preservation (true after one step), and Termination (`decreases` stays `>= 0` and strictly drops). Recursive verified functions also require a `decreases` measure."
+          },
+          {
             type: "p",
-            text: "`while` loops inside `verified total def` are not heuristically unrolled or *bounded model checked*: they are proved by **complete mathematical induction** for any number of iterations via exactly three obligations:"
+            text: "Every verified `while` loop is proved for **all possible iteration counts** by checking exactly three obligations:"
           },
           {
             type: "list",
             ordered: true,
             items: [
-              "**Initiation (`LoopInvariantInit`):** the state prior to the loop must entail every `invariant` before the first iteration.",
-              "**Inductive preservation (`LoopInvariantPreserve`):** starting from fresh symbolic variables (`__while_i`, `__while_acc`) satisfying `invariant && cond`, the loop body (and every `next` jump) must re-establish `invariant`. If a `return` occurs inside the loop, that branch directly proves `ensures` and struct invariants; a `break` exits to the code following the loop while retaining all facts accumulated along that branch.",
-              "**Termination (`LoopDecreases`):** the `decreases m` expression must satisfy `0 <= m_after < m_before` on every iteration that continues looping. Likewise, **every recursive `verified`/`total` function requires a `decreases` clause** in its header."
+              "**Initiation (`LoopInvariantInit`):** the state right before the `while` must entail every `invariant` prior to the first iteration.",
+              "**Preservation (`LoopInvariantPreserve`):** assuming an arbitrary state satisfying `invariant && cond`, running one iteration (including any `next` jump) must re-establish `invariant`. An early `return` inside the loop proves `ensures` and struct invariants directly; a `break` carries its branch facts to the code after the loop.",
+              "**Termination (`LoopDecreases`):** the `decreases m` integer measure must satisfy `0 <= m_after < m_before` on every continuing iteration—proving the loop can never hang. Recursive `verified`/`total` functions enforce the exact same rule via `decreases` in the function header."
             ]
           },
           {
             type: "callout",
             kind: "warning",
             title: "Critical range rule in `forall`: `0...i` (exclusive) vs `0..i` (inclusive)",
-            text: "In Demantoid, `a...b` is half-open `[a, b)` and `a..b` is inclusive `[a, b]` ([Ch. 2](#guide/sintaxis-ergonomia)). In a loop scanning `i = 0, 1, ..., CAPACITY - 1`, before inspecting position `i` you have only checked indices `0, 1, ..., i - 1`—that is, **`invariant forall k in 0...i: @used[k]`**. Upon entry with `i = 0`, `0...0` is the empty range (vacuously true). If you accidentally write `0..i`, on entry with `i = 0` the range `0..0` contains `k = 0` and requires proving `@used[0]` before checking it, immediately failing `LoopInvariantInit`."
+            text: "In Demantoid, `a...b` is half-open `[a, b)` and `a..b` is inclusive `[a, b]` ([Ch. 2](#guide/sintaxis-ergonomia)). In a loop scanning `i = 0, 1, ..., CAPACITY - 1`, before checking slot `i` you have only inspected `0, 1, ..., i - 1`—so write **`invariant forall k in 0...i: @used[k]`**. At entry (`i = 0`), `0...0` is empty (vacuously true). Writing `0..i` makes `0..0` include `k = 0`, demanding proof of `@used[0]` before inspecting it and immediately failing `LoopInvariantInit`."
+          },
+          {
+            type: "h3",
+            text: "1. Verified `while` loop with `forall k in 0...i`: `FixedSlab.alloc!`"
+          },
+          {
+            type: "p",
+            text: "In this real slab allocator from `examples/06_slab_allocator_and_ffi.dm`, notice how `forall k in 0...i: @used[k]` proves the fallback `nil` after the loop is mathematically unreachable whenever `@free_count > 0`:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "`while` loop with `forall k in 0...i` (`examples/06_slab_allocator_and_ffi.dm`) + recursion with `decreases`",
-            code: "struct FixedSlab[const BLOCK_SIZE: Size, const CAPACITY: Size]\n  memory: FixedArray[UInt8, BLOCK_SIZE * CAPACITY]\n  used: FixedArray[Bool, CAPACITY]\n  free_count: Size\n\n  invariant BLOCK_SIZE >= 8 && CAPACITY > 0\n  invariant @free_count <= CAPACITY\n  invariant @free_count == @used.view.count(|u| !u)\nend\n\nimpl[const BLOCK_SIZE: Size, const CAPACITY: Size] FixedSlab[BLOCK_SIZE, CAPACITY]\n  verified total def alloc! -> res: BlockToken?\n    ensures match res\n      when Some(tok) then tok.index < CAPACITY && @used[tok.index] && @free_count == old(@free_count) - 1\n      when None      then @free_count == 0\n    end\n\n    return nil if @free_count == 0\n\n    i: Size = 0\n    while i < CAPACITY\n      invariant i <= CAPACITY\n      invariant forall k in 0...i: @used[k]\n      decreases CAPACITY - i\n\n      if !@used[i]\n        @used[i] = true\n        @free_count -= 1\n        return BlockToken.new(index: i)\n      end\n      i += 1\n    end\n    nil # Unreachable: `@free_count > 0` and `forall k in 0...CAPACITY: @used[k]` contradict each other!\n  end\nend\n\n# Verified recursion: mandatory `decreases n` proves 0 <= n - 1 < n\nverified total def sum_up_to(n: UInt64) -> res: UInt64\n  requires n <= 1_000\n  ensures  res >= n\n  decreases n\n\n  if n == 0 then 0 else n + sum_up_to(n - 1) end\nend"
+            title: "slab_alloc_loop.dm (`examples/06_slab_allocator_and_ffi.dm`) — Inductive `while` loop",
+            code: "struct FixedSlab[const BLOCK_SIZE: Size, const CAPACITY: Size]\n  memory: FixedArray[UInt8, BLOCK_SIZE * CAPACITY]\n  used: FixedArray[Bool, CAPACITY]\n  free_count: Size\n\n  invariant BLOCK_SIZE >= 8 && CAPACITY > 0\n  invariant @free_count <= CAPACITY\n  invariant @free_count == @used.view.count(|u| !u)\nend\n\nimpl[const BLOCK_SIZE: Size, const CAPACITY: Size] FixedSlab[BLOCK_SIZE, CAPACITY]\n  verified total def alloc! -> res: BlockToken?\n    ensures match res\n      when Some(tok) then tok.index < CAPACITY && @used[tok.index] && @free_count == old(@free_count) - 1\n      when None      then @free_count == 0\n    end\n\n    return nil if @free_count == 0\n\n    i: Size = 0\n    while i < CAPACITY\n      invariant i <= CAPACITY\n      invariant forall k in 0...i: @used[k]\n      decreases CAPACITY - i\n\n      if !@used[i]\n        @used[i] = true\n        @free_count -= 1\n        return BlockToken.new(index: i)\n      end\n      i += 1\n    end\n    nil # Unreachable: `@free_count > 0` and `forall k in 0...CAPACITY: @used[k]` contradict!\n  end\nend"
+          },
+          {
+            type: "h3",
+            text: "2. Verified recursion with `decreases`"
           },
           {
             type: "p",
-            text: "Let's look at the real `dm verify` diagnostics for the three classic loop and recursion mistakes: (1) using `0..i` instead of `0...i`, (2) writing a non-inductive invariant (`acc += 2` with `invariant acc == i`), and (3) forgetting `decreases` on a recursive function:"
+            text: "For recursive verified functions, attach `decreases` to the header so `dm verify` proves every recursive call strictly approaches zero:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "sum_up_to.dm — Proved terminating recursion with `decreases n`",
+            code: "# Mandatory `decreases n` proves 0 <= n - 1 < n on every recursive call\nverified total def sum_up_to(n: UInt64) -> res: UInt64\n  requires n <= 1_000\n  ensures  res >= n\n  decreases n\n\n  if n == 0 then 0 else n + sum_up_to(n - 1) end\nend"
+          },
+          {
+            type: "h3",
+            text: "Counterexamples: the 3 classic loop & recursion mistakes"
+          },
+          {
+            type: "p",
+            text: "Here are the real `dm verify` diagnostics for (1) writing inclusive `0..i` instead of `0...i`, (2) writing a non-inductive invariant (`acc += 2` with `invariant acc == i`), and (3) omitting `decreases` on a recursive function:"
           },
           {
             type: "compare",
@@ -270,39 +430,37 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
       },
 
       // -----------------------------------------------------------------------
-      // 6.7 SPEC DEF MATHEMATICAL MODELS AND PROOF BLOCKS
+      // 6.8 GHOST MODELS (`spec def`) AND INDUCTIVE `proof { ... }` BLOCKS
       // -----------------------------------------------------------------------
       {
         id: "spec-def-y-proof",
-        title: "`spec def` Mathematical Models and `proof { ... }` Blocks",
+        title: "Ghost Models (`spec def`) and Inductive `proof { ... }` Blocks",
         blocks: [
           {
-            type: "p",
-            text: "To express global properties over entire collections—such as conservation of total monetary supply in a ledger or the exact count of free slots in a slab—Demantoid provides two *ghost* tools that are completely erased before machine code generation:"
-          },
-          {
-            type: "list",
-            ordered: false,
-            items: [
-              "**`spec def`:** pure mathematical functions over arbitrary-precision integers `Int` and functional views (`.view.map(|a| a.balance.to_int).sum` lowered to `SeqSum`, or `.view.count(|u| !u)` lowered to `CountBool`). Never emitted into LLVM IR and never consumes runtime cycles.",
-              "**`proof { ... }`:** proof-assistance blocks (also erased at runtime) that invoke core inductive lemmas, such as `Seq.lemma_sum_two_updates(@accounts.view, i, -amount.to_int, j, amount.to_int)`."
-            ]
+            type: "concept",
+            why: "Global properties—like \"the sum of every account balance in a ledger never changes during a transfer\"—span an entire collection. Recomputing that sum at runtime on every transaction would cost O(n) CPU time.",
+            when: "Write a `spec def` to define a mathematical model over a collection (`.sum`, `.count`), and add a `proof { ... }` block when the solver needs an explicit inductive lemma connecting individual element updates to that global total.",
+            how: "Both `spec def` (using unbounded mathematical `Int`) and `proof { ... }` are **ghost code**: completely erased before LLVM IR emission (0 bytes, 0 runtime cycles). Crucially, `proof { ... }` is mathematically checked—it is never an unchecked `trusted` bypass."
           },
           {
             type: "callout",
             kind: "verified",
             title: "`proof { ... }` is NOT `trusted` in disguise",
-            text: "A `proof` block **never** introduces unchecked axioms or bypasses the verifier. When lowering `Seq.lemma_sum_two_updates(seq, i, d1, j, d2)` to VIR, `demantoid-verify` emits a `ProofLemma` obligation requiring proof that: (1) `0 <= i < seq.size`, (2) `0 <= j < seq.size`, (3) `i != j`, and (4) the actual mutations applied to both positions match `d1` and `d2` exactly. Only then does it supply the fact `sum(seq_after) == sum(seq_before) + d1 + d2` to the solver."
+            text: "A `proof` block **never** introduces unchecked axioms. When lowering `Seq.lemma_sum_two_updates(seq, i, d1, j, d2)` to VIR, `demantoid-verify` emits a `ProofLemma` obligation requiring proof that: (1) `0 <= i < seq.size`, (2) `0 <= j < seq.size`, (3) `i != j`, and (4) the real mutations applied to both indices match `d1` and `d2` exactly. Only after proving all four does the solver receive `sum(seq_after) == sum(seq_before) + d1 + d2`."
           },
           {
             type: "code",
             lang: "dm",
             title: "Verified global conservation (`examples/02_verified_ledger.dm`)",
-            code: "struct Ledger\n  accounts: Array[Account]\nend\n\nimpl Ledger\n  # Ghost mathematical model: 0 bytes and 0 instructions at runtime\n  spec def total_supply -> Int\n    @accounts.view.map(|a| a.balance.to_int).sum\n  end\n\n  verified total def transfer_by_index!(\n    i: Size,\n    j: Size,\n    amount: PositiveU64\n  ) -> res: Result[Unit, TransferError]\n    requires i < @accounts.size && j < @accounts.size\n    requires i != j\n    ensures  total_supply == old(total_supply)\n\n    from_acc = @accounts[i]\n    to_acc   = @accounts[j]\n\n    return Err(TransferError::AccountFrozen) if from_acc.frozen || to_acc.frozen\n    return Err(TransferError::InsufficientFunds) if from_acc.balance < amount\n    new_to = to_acc.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\n\n    @accounts[i].balance = from_acc.balance - amount\n    @accounts[j].balance = new_to\n\n    proof {\n      # Emits `ProofLemma` checking bounds, `i != j`, and deltas (-amount, +amount)\n      Seq.lemma_sum_two_updates(@accounts.view, i, -amount.to_int, j, amount.to_int)\n    }\n\n    Ok(Unit)\n  end\nend"
+            code: "struct Ledger\n  accounts: Array[Account]\nend\n\nimpl Ledger\n  # Ghost mathematical model: 0 bytes and 0 instructions at runtime\n  spec def total_supply -> Int\n    @accounts.view.map(|a| a.balance.to_int).sum\n  end\n\n  verified total def transfer_by_index!(\n    i: Size,\n    j: Size,\n    amount: PositiveU64\n  ) -> res: Result[Unit, TransferError]\n    requires i < @accounts.size && j < @accounts.size\n    requires i != j\n    ensures  total_supply == old(total_supply)\n\n    from_acc = @accounts[i]\n    to_acc   = @accounts[j]\n\n    return Err(TransferError::AccountFrozen) if from_acc.frozen || to_acc.frozen\n    return Err(TransferError::InsufficientFunds) if from_acc.balance < amount\n    new_to = to_acc.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\n\n    @accounts[i].balance = from_acc.balance - amount\n    @accounts[j].balance = new_to\n\n    proof {\n      # Emits `ProofLemma` checking bounds, `i != j`, and exact deltas (-amount, +amount)\n      Seq.lemma_sum_two_updates(@accounts.view, i, -amount.to_int, j, amount.to_int)\n    }\n\n    Ok(Unit)\n  end\nend"
+          },
+          {
+            type: "h3",
+            text: "Proof that `proof { ... }` cannot be fooled"
           },
           {
             type: "p",
-            text: "Let's verify with `dm verify` that `proof { ... }` cannot be fooled: if you remove `requires i != j` or add `amount` to both accounts (breaking conservation of money), the verifier rejects both functions with exact counterexamples:"
+            text: "Remove `requires i != j` or accidentally add `+amount` to both accounts instead of subtracting from one, and `dm verify` rejects both with exact counterexamples:"
           },
           {
             type: "compare",
@@ -317,23 +475,66 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
       },
 
       // -----------------------------------------------------------------------
-      // 6.8 CERTIFICATES, SPECS.LOCK, AND BOUNDARIES
+      // 6.9 UNDER THE HOOD: PURE-RUST SOLVER, `--emit-cert`, `specs.lock`, AND BOUNDARIES
       // -----------------------------------------------------------------------
       {
-        id: "certificados-specslock-fronteras",
-        title: "`--emit-cert` Certificates, Anti-*Spec-Gaming* `specs.lock`, and Boundaries",
+        id: "arquitectura-certificados-fronteras",
+        title: "Under the Hood: Pure-Rust Solver, `--emit-cert`, `specs.lock`, and Honest Boundaries",
         blocks: [
           {
+            type: "concept",
+            why: "External SMT solvers (like Z3 or CVC5) pull in heavy C++ dependencies and version drift, while large teams—and AI coding agents—face ***spec gaming***: \"fixing\" a failing proof by silently weakening an `ensures` or wrapping a function in `trusted`.",
+            when: "Emit `.vir.txt` certificates (`--emit-cert`) for audits and compliance reviews, and enforce `--check-lock specs.lock` in CI on every PR touching verified modules.",
+            how: "`demantoid-verify` compiles AST → pure functional VIR and solves all 10 `ObligationKind` classes in pure Rust (0 external deps) with deterministic rational Simplex + GMI cuts + bitwise + ROW + ADTs. `specs.lock` checks a canonical SHA-256 over every contract and TCB boundary before the solver runs."
+          },
+          {
+            type: "h3",
+            text: "1. The 4-stage pure-Rust verification pipeline (0 external dependencies)"
+          },
+          {
             type: "p",
-            text: "A real risk in verified codebases (especially across large teams or with coding agents) is ***spec gaming***: “fixing” a failing proof by silently weakening an `ensures` clause, dropping an `invariant`, or wrapping the function in `trusted`. Demantoid defends against this with two CI-auditable mechanisms:"
+            text: "When you run `dm verify` (or `dm build --verified`), code already type-, MVS-, view-, and `no_alloc`-checked by `demantoid-typeck` passes through four deterministic stages inside `crates/demantoid-verify`:"
           },
           {
             type: "list",
-            ordered: false,
+            ordered: true,
             items: [
-              "**Human-readable certificates `--emit-cert <dir>`:** writes `<Module>.vir.txt` containing every generated VIR obligation, its `[PROVED]`/`[FAILED]` status, the number of branches explored, and exact elapsed milliseconds.",
-              "**Cryptographic `specs.lock` fingerprint (`--lock-specs` / `--check-lock`):** computes a canonical SHA-256 over all contracts (`requires`, `ensures`, `invariant`, `where`, `const`, `verified`/`total`/`trusted` signatures, and `extern_spec`). In CI, `--check-lock` runs **before** the solver and fails instantly if any contract or TCB boundary drifted from the approved lockfile."
+              "**AST → pure functional VIR (`vir.rs`):** because **MVS** guarantees disjoint `mut` parameters at compile time, imperative mutations (`from.balance -= amount`, `@data[tail] = byte`) lower without *separation logic* or *heap frames* into pure `VirExpr` terms (`Let`, `Ite`, `StructUpdate`, `Ctor`/`IsVariant`/`CtorArg`, `Select`/`Store`, `ForallRange`, `CountBool`, `SeqSum`).",
+              "**Obligation generation (`VirObligation`):** each verified function emits explicit theorems (`assumptions ⊢ goal`) across the 10 `ObligationKind` classes below.",
+              "**Multi-theory native solver (`solver.rs` + `simplex.rs` + `bigint.rs`):** checks `assumptions ∧ ¬goal` for unsatisfiability using symbolic case splitting, exact **LIA** (Dutertre–de Moura rational Simplex over arbitrary-precision `BigInt`/`BigRat` + GCD tightening + **Gomory Mixed-Integer (GMI) cuts** + *Branch-and-Bound*), **bitwise**, **ADTs**, **McCarthy ROW arrays**, **EUF congruence**, and bounded `forall`.",
+              "**Counterexamples & certificates:** if every branch is `UNSAT`, the theorem is `[PROVED]`; if any branch is `SAT`, the solver evaluates its model into a concrete source-located counterexample."
             ]
+          },
+          {
+            type: "table",
+            caption: "The 10 obligation classes (`ObligationKind`) checked by `demantoid-verify`",
+            headers: ["ObligationKind", "Diagnostic label", "What it proves mathematically"],
+            rows: [
+              ["`DivSafe`", "`division safety`", "Every `/` and `%` avoids zero divisors and signed `IntN::MIN / -1` overflow."],
+              ["`CallRequires`", "`call precondition for <fn>`", "Every call site satisfies all `requires` and `where` refinements of the callee."],
+              ["`Decreases`", "`termination (decreases) for <fn>`", "Every recursive call strictly decreases its termination measure (`0 <= m_rec < m_caller`)."],
+              ["`ExactCast`", "`exact integer cast bounds`", "Narrowing casts (`.to_u64_exact` / `.to_i64_exact`) fit in the target type without truncation."],
+              ["`Ensures`", "`postcondition (ensures)`", "Every return path satisfies each `ensures` clause and return `where` refinement."],
+              ["`StructInvariant`", "`struct invariant for <S>`", "Verified methods preserve every direct and nested struct `invariant`."],
+              ["`LoopInvariantInit`", "`loop invariant initiation`", "Each `while` `invariant` holds upon entering the loop."],
+              ["`LoopInvariantPreserve`", "`loop invariant preservation`", "Assuming `invariant && cond`, one iteration (and every `next`) preserves `invariant`."],
+              ["`LoopDecreases`", "`loop termination (decreases)`", "The loop `decreases` measure strictly decreases and stays `>= 0`."],
+              ["`ProofLemma`", "`proof lemma <name>`", "Arguments to a lemma inside `proof { ... }` satisfy all its hypotheses."]
+            ]
+          },
+          {
+            type: "callout",
+            kind: "verified",
+            title: "Proven at scale: 319+ theorems in `std/` and 49 in `examples/`",
+            text: "The native pure-Rust verifier proves over **319 theorems** across **44 `std/` modules** and verifies the repository's flagship examples end-to-end: `examples/02_verified_ledger.dm` (**9/9** in ~26 ms), `examples/04_baremetal_uart_ringbuf.dm` (**16/16**), `examples/05_zero_copy_packet_parser.dm` (**7/7**), and `examples/06_slab_allocator_and_ffi.dm` (**17/17**)."
+          },
+          {
+            type: "h3",
+            text: "2. Audit certificates (`--emit-cert`) and anti-spec-gaming (`specs.lock`)"
+          },
+          {
+            type: "p",
+            text: "Use `--emit-cert <dir>` to archive human-readable `<Module>.vir.txt` proof reports, and `--lock-specs` / `--check-lock` to freeze the SHA-256 fingerprint of every contract, invariant, and `trusted`/`extern_spec` boundary in CI:"
           },
           {
             type: "compare",
@@ -345,8 +546,12 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
             rightCode: "# 1. Generate specs.lock after human review of contracts:\n$ dm verify clamp.dm --lock-specs specs/clamp.lock\nLOCKED specs.lock -> specs/clamp.lock\n  (972f56bb387f9ffec9c00866ec552e0e4fd40fcd81edab809970592bcd336567)\nVERIFIED clamp.dm (module=Main, theorems=1/1, verifier=PASS, tcb_entries=0)\n\n# 2. Someone weakens `ensures res >= 0 && res <= 100` to `ensures res >= 0`\n# 3. In CI, `--check-lock` aborts before compilation:\n$ dm verify clamp.dm --check-lock specs/clamp.lock\nerror: specs.lock mismatch! Contracts or trusted boundaries changed.\n  expected: 972f56bb387f9ffec9c00866ec552e0e4fd40fcd81edab809970592bcd336567\n  actual:   98143cd56c5404c0c90b5cfae6794c103f5582ae086f3d76772b40ff422f97ef"
           },
           {
+            type: "h3",
+            text: "3. Honest boundaries: what belongs in `verified` vs. regular code"
+          },
+          {
             type: "table",
-            caption: "Honest boundaries: what `demantoid-verify` proves natively vs. what should stay outside",
+            caption: "What `demantoid-verify` proves natively vs. what should stay outside `verified`",
             headers: ["Domain / Construct", "Support in `dm verify`", "Design recommendation"],
             rows: [
               ["Exact integer arithmetic (`Int8..64`, `UInt8..64`, `Size`, `Int` in `spec`), LIA, GMI, `/` and `%`", "**Full native**", "Ideal core for accounting, indices, protocols, calendars, and bounds."],
@@ -355,7 +560,7 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
               ["ADTs (`Option`/`Result`/enums), Or/Range `match`, `while` with `invariant`/`decreases`/`forall`, recursion with `decreases`", "**Full native**", "Use `0...i` (exclusive) in `forall` and always bound `decreases`."],
               ["`spec def` (`.sum`, `.count`) and `proof { Seq.lemma_sum_two_updates }`", "**Full native**", "Global conservation and free-slot counting at zero runtime cost."],
               ["IEEE 754 floating point (`Float32`/`Float64`)", "**Outside SMT core**", "Keep floating-point math in regular functions; verify indices/sizes in `verified total def` helpers (like `std.core.simd`)."],
-              ["Heap `String`/`StrView` operations (regex, formatting, JSON) and I/O / sockets", "**Opaque (outside `verified`)**", "Separate the I/O and text layer from mathematical logic; validate at the boundary with “Parse, Don't Validate”."],
+              ["Heap `String`/`StrView` operations (regex, formatting, JSON) and I/O / sockets", "**Opaque (outside `verified`)**", "Separate I/O and text parsing from mathematical logic; validate once at the boundary with \"Parse, Don't Validate\"."],
               ["Unannotated `while` loops without `invariant`/`decreases` or unbounded recursion", "**Rejected in `verified total`**", "Add an invariant and `decreases` measure, or keep the loop in a regular function outside `verified`."],
               ["Direct C FFI calls", "**Via `extern_spec`**", "Isolate inside RAII wrappers with `trusted(reason: ...)` and audit with `dm audit` ([Ch. 8](#guide/c-ffi-auditoria))."]
             ]
@@ -437,9 +642,11 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
     title: "Verification-Driven Optimizations and Maximum Performance in LLVM 23",
     shortTitle: "LLVM 23 Optimization",
     level: "Advanced",
-    readMinutes: 18,
+    readMinutes: 19,
+    cardSummary:
+      "See how formal proofs, where refinements, MVS exclusivity, and no_alloc translate into faster LLVM 23 machine code via @llvm.assume, range attributes, nsw/nuw, portable Vec SIMD, dispatch cpu, and dm bench.",
     summary:
-      "How every contract proved by demantoid-verify, every where refinement, MVS rules, and no_alloc translate inside demantoid-opt and LLVM 23 into @llvm.assume, range(iN lo, hi), nsw/nuw, noalias, willreturn, nofree, nosync, portable SIMD (std.core.simd), auto-parallelism, and multi-tier benchmarking with dm bench.",
+      "How every contract proved by demantoid-verify, every where refinement, MVS rules, and no_alloc translate inside demantoid-opt and LLVM 23 into @llvm.assume, range(iN lo, hi), nsw/nuw, noalias, willreturn, nofree, nosync, portable SIMD (std.core.simd & Vec[T, N]), dispatch cpu, auto-parallelism, and multi-tier benchmarking with dm bench.",
     badges: ["LLVM 23", "@llvm.assume", "range(iN)", "SIMD", "dm bench"],
     sections: [
       // -----------------------------------------------------------------------
@@ -450,8 +657,10 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
         title: "From the Formal Verifier to the LLVM 23 Optimizer",
         blocks: [
           {
-            type: "p",
-            text: "In most languages, adding contracts, domain checks, or invariants hurts runtime performance. In Demantoid the relationship is the exact inverse: **the more you prove statically, the more mathematical information LLVM 23 receives and the faster your binary compiles and runs**."
+            type: "concept",
+            why: "In most languages, adding contracts, domain checks, or safety invariants slows programs down. In Demantoid the relationship flips: **the more you prove statically, the more mathematical facts LLVM 23 receives—making your binary smaller and faster**.",
+            when: "Use `dm run` (`-O1`, runtime contracts active) while iterating locally, then build releases with `dm build --verified -O2` or `-O3` so proven contracts strip runtime checks and unlock full IR optimization.",
+            how: "`demantoid-opt` folds proven comparisons and computes call-graph purity (`memory(none)`, `willreturn`, `nofree`, `nosync`), then `demantoid-codegen-llvm` emits sound `@llvm.assume`, `range(iN lo, hi)`, `noalias`, and `nsw`/`nuw` hints for LLVM 23 + LTO."
           },
           {
             type: "pipeline",
@@ -520,7 +729,7 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
         blocks: [
           {
             type: "p",
-            text: "Below is a real `no_alloc` module with refinements (`PositiveU64`, `BasisPoints`, inline `where`), `requires`, MVS `mut`, and `verified total def`, compared side by side with the **actual LLVM 23 IR** produced by `./target/debug/dm build --verified -O3 --emit-llvm`:"
+            text: "Below is a real `no_alloc` module with refinements (`PositiveU64`, `BasisPoints`, inline `where`), `requires`, MVS `mut`, and `verified total def`, compared side by side with the **actual LLVM 23 IR** produced by `dm build --verified -O3 --emit-llvm`:"
           },
           {
             type: "compare",
@@ -552,15 +761,17 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
         title: "Optimization Levels, CLI Flags, and Reading `--opt-report`",
         blocks: [
           {
-            type: "p",
-            text: "Demantoid exposes 7 optimization levels (`OptLevel` in `crates/demantoid-opt/src/config.rs`), plus fine-grained flags on `dm build`, `dm run`, and `dm bench` to control LTO, runtime contracts, target architecture, and parallelism:"
+            type: "concept",
+            why: "Optimizations should never be a black box. Without visibility into which contracts became `@llvm.assume`, which loops vectorized, or whether runtime checks were actually stripped, tuning performance is guesswork.",
+            when: "Use `-O1` (default in `dm run`) for instant dev loops, `-O2` for fast production builds, `-O3 --verified` for peak throughput, `-Os`/`-Oz` for firmware/Wasm, and `--opt-report` whenever auditing hot paths.",
+            how: "`--verified` runs `demantoid-verify` first and automatically flips `contracts=false` at `-O2`+, unlocking all proof-driven attributes. Adding `--opt-report` prints exact pass counts, emitted assumes/ranges, and IR line reduction."
           },
           {
             type: "table",
             caption: "The 7 optimization levels of `dm build` and their defaults",
             headers: ["Level", "LLVM", "Default LTO", "Auto-parallel", "Fast-math", "When to use it"],
             rows: [
-              ["`-O0`", "0", "`none`", "`false`", "`false`", "Fast debugging; disables `demantoid-opt` and preserves the literal control flow."],
+              ["`-O0`", "0", "`none`", "`false`", "`false`", "Fast debugging; disables `demantoid-opt` and preserves literal control flow."],
               ["`-O1`", "1", "`none`", "`false`", "`false`", "Default for `dm run`: 1 fast AST folding round + light optimization."],
               ["`-O2`", "2", "`thin`", "`false`", "`false`", "Default for `dm build`: 3 AST rounds + full analysis + verification→LLVM."],
               ["`-O3`", "3", "`full`", "`true`* (POSIX)", "`false`", "Maximum performance: full LTO, aggressive vectorization, and auto-parallelization."],
@@ -574,7 +785,7 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
             caption: "Key optimization and inspection flags in `dm build` (`crates/demantoid-cli/src/main.rs`)",
             headers: ["CLI flag", "Exact behavior"],
             rows: [
-              ["`--verified`", "Runs `demantoid-verify` before compiling (fails if any theorem fails). Additionally, at `-O2`/`-O3`/`-Os`/`-Oz`/`-Ofast` it **automatically disables redundant runtime checks** and unlocks all proof-driven optimizations (`@llvm.assume`, `range`, `willreturn`, `nofree`, `nsw`/`nuw`)."],
+              ["`--verified`", "Runs `demantoid-verify` before compiling (fails if any theorem fails). At `-O2`/`-O3`/`-Os`/`-Oz`/`-Ofast` it **automatically disables redundant runtime checks** and unlocks `@llvm.assume`, `range`, `willreturn`, `nofree`, and `nsw`/`nuw`."],
               ["`--runtime-contracts` / `--no-runtime-contracts`", "Explicitly forces keeping or removing runtime contract checks (overrides the automatic behavior of `--verified`)."],
               ["`--lto none|thin|full`", "Overrides the default LTO (*Link-Time Optimization*) mode for the selected level."],
               ["`--cpu <arch>` / `--features <f1,f2>`", "Sets the target microarchitecture (e.g., `native`, `x86-64-v3`, `apple-m2`) and ISA extensions (e.g., `+avx2,+fma`)."],
@@ -585,6 +796,10 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
               ["`--emit-llvm <f.ll>` / `--emit-llvm-unopt <f.ll>`", "Saves optimized LLVM IR (after `opt`) or pre-`opt` IR emitted by `demantoid-codegen-llvm`."],
               ["`--emit-bc <f.bc>` / `--emit-asm <f.s>`", "Emits LLVM bitcode or native assembly for the selected target."]
             ]
+          },
+          {
+            type: "h3",
+            text: "Reading a real `--opt-report`"
           },
           {
             type: "p",
@@ -618,29 +833,44 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
         title: "Portable SIMD (`std.core.simd`), Auto-Parallelism, and `dm bench`",
         blocks: [
           {
-            type: "p",
-            text: "When you need to squeeze maximum throughput out of vector units and multi-core CPUs without writing assembly or sacrificing safety, Demantoid combines three tools:"
+            type: "concept",
+            why: "Scalar loops leave 4×–16× of your CPU's vector ALU width—and all your extra cores—sitting idle, while writing raw assembly breaks portability between x86-64, ARM64, and Wasm.",
+            when: "Use `std.core.simd` for portable vector kernels (dot products, matrix math, image filters), `--auto-parallel` for large pure numeric reductions (`>= 262k` iterations), and `dm bench` to verify every speedup empirically.",
+            how: "`Vec4f64`/`Vec4f32`/`Vec4i32`/`Vec16u8` lower straight to LLVM vector IR with formally verified alignment helpers (`simd.align4_down`); `--auto-parallel` splits pure `while` reductions across pthreads; `dm bench` compiles and times multiple `-O` tiers side by side."
           },
           {
-            type: "list",
-            ordered: false,
-            items: [
-              "**`std.core.simd` (100% `no_alloc`):** exposes four portable vector types that lower directly to LLVM vector types (`Vec4f64` → `<4 x double>`, `Vec4f32` → `<4 x float>`, `Vec4i32` → `<4 x i32>`, `Vec16u8` → `<16 x i8>`) with `add`, `sub`, `mul`, `fma`, `min`, `max`, `dot`, `hsum`, `clamp`, and `xor` on x86-64 (SSE/AVX2/FMA), ARM64 (NEON), and Wasm SIMD, plus 5 **formally verified** index helpers (`lane_clamp`, `align4_down`, `align16_down`, `chunks4`, `chunks16`).",
-              "**Auto-parallelization of reduction loops (`--auto-parallel`):** at `-O3`/`-Ofast`, `demantoid-opt` detects `while i < n` loops with `+1`-strided `Int64` induction and a pure reduction (`+=` or `*=` over `Int64` or `Float64`, with no loop-carried dependencies) and generates multi-threaded *pthreads* code when `n >= --par-threshold` (default `262144`).",
-              "**`dm bench`:** compiles multiple tiers in parallel (`--levels O0,O1,O2,O3,Ofast`), measuring compile time, binary size, and average sequential runtime across `--runs k` executions."
-            ]
+            type: "h3",
+            text: "1. Portable SIMD dot product with verified alignment (`std.core.simd`)"
+          },
+          {
+            type: "p",
+            text: "`std.core.simd` is 100% `no_alloc` and pairs portable vector types (`Vec4f64`, `Vec4f32`, `Vec4i32`, `Vec16u8`) with 5 formally verified index helpers (`lane_clamp`, `align4_down`, `align16_down`, `chunks4`, `chunks16`) so the vector loop and scalar tail never go out of bounds:"
           },
           {
             type: "code",
             lang: "dm",
-            title: "simd_and_parallel.dm — `Vec4f64`/`Vec4f32`/`Vec4i32`/`Vec16u8` + auto-parallel reduction",
-            code: "module SimdDemo\nimport std.core.simd\n\n# 1. AVX2/NEON dot product using `Vec4f64` and aligned scalar tail via `simd.align4_down`\ndef dot_f64_simd(xs: Array[Float64], ys: Array[Float64]) -> Float64\n  n = if xs.size < ys.size then xs.size else ys.size end\n  limit = simd.align4_down(n) # Verified helper: limit <= n && (limit % 4) == 0\n  acc = Vec4f64.zero\n  i: Size = 0\n  while i < limit\n    vx = Vec4f64.from4(xs[i], xs[i + 1], xs[i + 2], xs[i + 3])\n    vy = Vec4f64.from4(ys[i], ys[i + 1], ys[i + 2], ys[i + 3])\n    acc = vx.fma(vy, acc)     # Emits native vector FMA\n    i += 4\n  end\n  total = acc.hsum\n  while i < n\n    total += xs[i] * ys[i]\n    i += 1\n  end\n  total\nend\n\n# 2. Other portable widths: `Vec4f32`, `Vec4i32`, and `Vec16u8`\ndef demo_vectors\n  dot32 = Vec4f32.from4(1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32).dot(Vec4f32.splat(2.0_f32))\n  sum32 = Vec4i32.from4(10_i32, 20_i32, 30_i32, 40_i32).mul(Vec4i32.splat(3_i32)).hsum\n  u8sum = Vec16u8.splat(100_u8).add(Vec16u8.splat(55_u8)).clamp(0_u8, 128_u8).hsum\n  puts \"dot32=#{dot32}, sum32=#{sum32}, u8_hsum=#{u8sum}\"\nend\n\n# 3. Pure reduction detected as `Parallel reduction loops: 1` with `--auto-parallel`\ndef sum_squares_par(n: Int64) -> Int64\n  acc: Int64 = 0\n  i: Int64 = 0\n  while i < n\n    acc += i * i\n    i += 1\n  end\n  acc\nend"
+            title: "dot_simd.dm — AVX2/NEON FMA dot product + verified scalar tail",
+            code: "module SimdDemo\nimport std.core.simd\n\ndef dot_f64_simd(xs: Array[Float64], ys: Array[Float64]) -> Float64\n  n = if xs.size < ys.size then xs.size else ys.size end\n  limit = simd.align4_down(n) # Verified helper: limit <= n && (limit % 4) == 0\n  acc = Vec4f64.zero\n  i: Size = 0\n  while i < limit\n    vx = Vec4f64.from4(xs[i], xs[i + 1], xs[i + 2], xs[i + 3])\n    vy = Vec4f64.from4(ys[i], ys[i + 1], ys[i + 2], ys[i + 3])\n    acc = vx.fma(vy, acc)     # Emits native vector FMA\n    i += 4\n  end\n  total = acc.hsum\n  while i < n\n    total += xs[i] * ys[i]\n    i += 1\n  end\n  total\nend"
+          },
+          {
+            type: "h3",
+            text: "2. Pure auto-parallel reductions (`--auto-parallel`) and `dm bench`"
+          },
+          {
+            type: "p",
+            text: "At `-O3`/`-Ofast`, `demantoid-opt` automatically detects `+1`-strided `Int64` loops performing pure `+=` or `*=` reductions and parallelizes them across pthreads whenever `n >= --par-threshold` (default `262144`):"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "parallel_reduction.dm — Detected as `Parallel reduction loops: 1`",
+            code: "def sum_squares_par(n: Int64) -> Int64\n  acc: Int64 = 0\n  i: Int64 = 0\n  while i < n\n    acc += i * i\n    i += 1\n  end\n  acc\nend"
           },
           {
             type: "code",
             lang: "bash",
             title: "Compiling with auto-parallelism and multi-tier benchmarking via `dm bench`",
-            code: "# Compile with SIMD + auto-parallelization (100k iteration threshold) and inspect report:\ndm build -O3 --auto-parallel --par-threshold 100000 --opt-report simd_and_parallel.dm -o bin/simd_par\n# => Vectorizable loops: 9 | Parallel reduction loops: 1 | Intrinsics lowered: 30\n\n# Multi-tier benchmark comparing O0, O2, O3, and Ofast (5 runs per level):\ndm bench --verified --levels O0,O2,O3,Ofast --runs 5 programs/17_stdlib_benchmarks.dm"
+            code: "# Compile with SIMD + auto-parallelization (100k iteration threshold) and inspect report:\ndm build -O3 --auto-parallel --par-threshold 100000 --opt-report parallel_reduction.dm -o bin/simd_par\n# => Parallel reduction loops: 1\n\n# Multi-tier benchmark comparing O0, O2, O3, and Ofast (5 runs per level):\ndm bench --verified --levels O0,O2,O3,Ofast --runs 5 programs/17_stdlib_benchmarks.dm"
           },
           {
             type: "table",
@@ -663,14 +893,19 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
           }
         ]
       },
+
+      // -----------------------------------------------------------------------
+      // 7.6 NATIVE `Vec[T, N]` SIMD, `dispatch cpu`, `saturating do`, AND 128-BIT
       // -----------------------------------------------------------------------
       {
         id: "hardware-x86-arm64-simd-cpu",
         title: "Complex x86_64 & ARM64 Instructions: `Vec[T, N]` SIMD, `dispatch cpu`, `saturating do`, and 128-Bit",
         blocks: [
           {
-            type: "p",
-            text: "Beyond LLVM's automatic optimizations, Demantoid provides **first-class, ergonomic, safe syntax** to exploit complex **x86_64** and **ARM64 (AArch64)** instructions without dropping into unreadable inline assembly or losing portability:"
+            type: "concept",
+            why: "Auto-vectorization can't express specialized CPU instructions—like `pshufb`/`tbl` byte shuffles, `pmovmskb` quote scanning, saturating pixel addition (`paddusb`/`uqadd`), hardware CRC32C/AES-NI, or 128-bit `cmpxchg16b`—and compiling with `-C target-cpu=native` crashes with `SIGILL` on older machines.",
+            when: "Use native `Vec[T, N]` (`u8x16`..`f64x4`), `saturating do`, `Int128`/`UInt128`, `Float16`/`BFloat16`, and `dispatch cpu` / `#[multiversion]` when writing ultra-fast parsers, codecs, audio/image pipelines, crypto, or lock-free data structures.",
+            how: "Demantoid provides safe, portable syntax that lowers straight to x86_64 and ARM64 hardware instructions. Each `dispatch cpu` branch and `#[multiversion]` variant is outlined into a `noinline` helper with its exact LLVM `target-features`, using cached runtime `CPUID`/`AT_HWCAP` detection so one binary runs safely everywhere."
           },
           {
             type: "table",
@@ -690,10 +925,24 @@ window.DEMANTOID_CHAPTERS_P3_EN = [
             ]
           },
           {
+            type: "h3",
+            text: "1. Runtime CPU dispatch: `#[multiversion]`, `saturating do`, and `dispatch cpu`"
+          },
+          {
             type: "code",
             lang: "dm",
-            title: "hardware_x86_arm64.dm — Native SIMD, `saturating do`, `dispatch cpu`, `#[multiversion]`, `AtomicU128`, and cache control",
-            code: "module HardwareShowcase\nimport std.core.cpu\nimport std.core.mem\nimport std.sync.atomic\n\n# 1. Explicit C ABI alignment to avoid false-sharing or use CMPXCHG16B\n#[repr(C, align(16))]\nstruct TaggedHead\n  ptr_addr: UInt64\n  gen: UInt64\nend\n\n# 2. Automatic multiversioning: the compiler clones variants and dispatches by CPU at runtime\n#[multiversion(\"x86_64:avx2,fma\", \"x86_64:sse4.2\", \"aarch64:neon\")]\ndef count_saturated(a: u8x16, b: u8x16) -> UInt64\n  c = saturating do\n    a + b                      # PADDUSB on x86_64 / UQADD on ARM64\n  end\n  (c == 255_u8).bitmask.popcount\nend\n\n# 3. Explicit CPU dispatch with target-feature isolation\ndef crc32c_word(seed: UInt32, x: UInt64) -> UInt32\n  dispatch cpu\n    when x86_64(\"sse4.2\")\n      CryptoHw.crc32c_u64(seed, x)     # Emits `crc32q` isolated with +sse4.2,+crc32\n    when aarch64(\"crc\")\n      CryptoHw.crc32c_u64(seed, x)     # Emits `crc32cx` isolated with +crc\n    else\n      CryptoHw.crc32c_u64(seed, x)     # Portable fallback\n  end\nend\n\ndef demo_hardware -> Int64\n  # 128-bit and double-width arithmetic with `(lo, hi)` destructuring\n  (lo, hi) = 0xFFFF_FFFF_FFFF_FFFF_u64.widening_mul(2_u64)\n  (q, r)   = (100_000_000_000_000_000_000_u128).div_rem_u64(1_000_000_000_u64)\n\n  # Half precision Float16 / BFloat16\n  h: Float16   = 1.5_f16 + 2.5_f16\n  bf: BFloat16 = 3.0_bf16 * 4.0_bf16\n\n  # SIMD quote scan + `mask.ones` loop (TZCNT + BLSR, 0 heap)\n  buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)\n  buf[2] = 34_u8; buf[11] = 34_u8\n  mask = (u8x16.from_array(buf) == 34_u8).bitmask\n  pos_sum: UInt64 = 0_u64\n  for bit in mask.ones\n    pos_sum += bit\n  end\n\n  # 128-bit atomic (LOCK CMPXCHG16B / ARM64 CASP) + cycle telemetry and spin_hint\n  atom = AtomicU128.new(1_u128)\n  _ = atom.compare_exchange!(1_u128, 2_u128)\n  t0 = Cpu.cycles\n  Cpu.spin_hint\n  t1 = Cpu.cycles\n\n  puts \"lo=#{lo} hi=#{hi} q=#{q} r=#{r} h=#{h.to_f64} bf=#{bf.to_f32} pos=#{pos_sum} dt=#{t1 - t0} align=#{Mem.align_of[TaggedHead]()}\"\n  0\nend"
+            title: "cpu_dispatch_simd.dm — Portable saturating SIMD and hardware CRC32C",
+            code: "# Automatic multiversioning: clones variants and dispatches by CPU at runtime\n#[multiversion(\"x86_64:avx2,fma\", \"x86_64:sse4.2\", \"aarch64:neon\")]\ndef count_saturated(a: u8x16, b: u8x16) -> UInt64\n  c = saturating do\n    a + b                      # PADDUSB on x86_64 / UQADD on ARM64\n  end\n  (c == 255_u8).bitmask.popcount\nend\n\n# Explicit CPU dispatch with target-feature isolation\ndef crc32c_word(seed: UInt32, x: UInt64) -> UInt32\n  dispatch cpu\n    when x86_64(\"sse4.2\")\n      CryptoHw.crc32c_u64(seed, x)     # Emits `crc32q` isolated with +sse4.2,+crc32\n    when aarch64(\"crc\")\n      CryptoHw.crc32c_u64(seed, x)     # Emits `crc32cx` isolated with +crc\n    else\n      CryptoHw.crc32c_u64(seed, x)     # Portable fallback\n  end\nend"
+          },
+          {
+            type: "h3",
+            text: "2. 128-bit arithmetic, `Float16`/`BFloat16`, `.bitmask` + `mask.ones`, and `AtomicU128`"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "hardware_primitives.dm — Double-width math, SIMD byte scan, and 128-bit atomics",
+            code: "import std.core.cpu\nimport std.core.mem\nimport std.sync.atomic\n\n#[repr(C, align(16))]\nstruct TaggedHead\n  ptr_addr: UInt64\n  gen: UInt64\nend\n\ndef demo_hardware -> Int64\n  # 128-bit and double-width arithmetic with `(lo, hi)` destructuring\n  (lo, hi) = 0xFFFF_FFFF_FFFF_FFFF_u64.widening_mul(2_u64)\n  (q, r)   = (100_000_000_000_000_000_000_u128).div_rem_u64(1_000_000_000_u64)\n\n  # Half precision Float16 / BFloat16\n  h: Float16   = 1.5_f16 + 2.5_f16\n  bf: BFloat16 = 3.0_bf16 * 4.0_bf16\n\n  # SIMD quote scan + `mask.ones` loop (TZCNT + BLSR, 0 heap)\n  buf: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)\n  buf[2] = 34_u8; buf[11] = 34_u8\n  mask = (u8x16.from_array(buf) == 34_u8).bitmask\n  pos_sum: UInt64 = 0_u64\n  for bit in mask.ones\n    pos_sum += bit\n  end\n\n  # 128-bit atomic (LOCK CMPXCHG16B / ARM64 CASP) + cycle telemetry\n  atom = AtomicU128.new(1_u128)\n  _ = atom.compare_exchange!(1_u128, 2_u128)\n  t0 = Cpu.cycles\n  Cpu.spin_hint\n  t1 = Cpu.cycles\n\n  puts \"lo=#{lo} hi=#{hi} q=#{q} r=#{r} h=#{h.to_f64} bf=#{bf.to_f32} pos=#{pos_sum} dt=#{t1 - t0} align=#{Mem.align_of[TaggedHead]()}\"\n  0\nend"
           },
           {
             type: "callout",
