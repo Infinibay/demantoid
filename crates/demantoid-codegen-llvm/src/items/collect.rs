@@ -27,10 +27,13 @@ impl LlvmCodegen {
                             en.name.clone(),
                             EnumLayout {
                                 variants: HashMap::new(),
-                                payload_bytes: 1,
-                                payload_align: 1,
-                                total_size: 8,
-                                total_align: 4,
+                                tag_bytes: 1,
+                                unit_ty: "i8",
+                                unit_bytes: 1,
+                                unit_count: 1,
+                                llvm_align: 1,
+                                total_size: 1,
+                                total_align: 1,
                             },
                         );
                     } else {
@@ -184,48 +187,17 @@ impl LlvmCodegen {
                 if !has_payload {
                     continue;
                 }
-                let mut variants = HashMap::new();
-                let mut max_payload_bytes = 1usize;
-                let mut max_payload_align = 1usize;
-                let max_ptr_align = self.opts.target.ptr_bytes();
+                let mut variant_defs = Vec::with_capacity(en.variants.len());
                 for (idx, v) in en.variants.iter().enumerate() {
                     let ftys: Vec<CgTy> = v
                         .fields
                         .iter()
                         .map(|t| self.lower_type(t, &HashMap::new()))
                         .collect();
-                    if !ftys.is_empty() {
-                        let tup = CgTy::Tuple(ftys.clone());
-                        let sz = tup.byte_size(self.opts.target, &self.structs, &self.payload_enums);
-                        let al = tup
-                            .align_of(self.opts.target, &self.structs, &self.payload_enums)
-                            .clamp(1, max_ptr_align);
-                        max_payload_bytes = max_payload_bytes.max(sz);
-                        max_payload_align = max_payload_align.max(al);
-                    }
-                    variants.insert(v.name.clone(), (idx as i32, ftys));
+                    variant_defs.push((v.name.clone(), idx as i32, ftys));
                 }
-                let total_align = if max_payload_align > 4 {
-                    max_payload_align
-                } else {
-                    4usize
-                };
-                let total_size = if total_align > 4 {
-                    let words = max_payload_bytes.div_ceil(8).max(1);
-                    8 + words * 8
-                } else {
-                    ((4 + max_payload_bytes) + 3) & !3
-                };
-                self.payload_enums.insert(
-                    en.name.clone(),
-                    EnumLayout {
-                        variants,
-                        payload_bytes: max_payload_bytes,
-                        payload_align: max_payload_align,
-                        total_size,
-                        total_align,
-                    },
-                );
+                let layout = self.compute_enum_layout(&variant_defs);
+                self.payload_enums.insert(en.name.clone(), layout);
             }
         }
         // Pass 2c: fixed-point layout recomputation across all structs (including instantiated
@@ -250,48 +222,16 @@ impl LlvmCodegen {
                 }
             }
             let enum_names: Vec<String> = self.payload_enums.keys().cloned().collect();
-            let max_ptr_align = self.opts.target.ptr_bytes();
             for ename in enum_names {
                 let old = self.payload_enums[&ename].clone();
-                let mut max_payload_bytes = 1usize;
-                let mut max_payload_align = 1usize;
-                for (_, ftys) in old.variants.values() {
-                    if !ftys.is_empty() {
-                        let tup = CgTy::Tuple(ftys.clone());
-                        let sz = tup.byte_size(self.opts.target, &self.structs, &self.payload_enums);
-                        let al = tup
-                            .align_of(self.opts.target, &self.structs, &self.payload_enums)
-                            .clamp(1, max_ptr_align);
-                        max_payload_bytes = max_payload_bytes.max(sz);
-                        max_payload_align = max_payload_align.max(al);
-                    }
-                }
-                let total_align = if max_payload_align > 4 {
-                    max_payload_align
-                } else {
-                    4usize
-                };
-                let total_size = if total_align > 4 {
-                    let words = max_payload_bytes.div_ceil(8).max(1);
-                    8 + words * 8
-                } else {
-                    ((4 + max_payload_bytes) + 3) & !3
-                };
-                if max_payload_bytes != old.payload_bytes
-                    || max_payload_align != old.payload_align
-                    || total_size != old.total_size
-                    || total_align != old.total_align
-                {
-                    self.payload_enums.insert(
-                        ename,
-                        EnumLayout {
-                            variants: old.variants,
-                            payload_bytes: max_payload_bytes,
-                            payload_align: max_payload_align,
-                            total_size,
-                            total_align,
-                        },
-                    );
+                let variant_defs: Vec<(String, i32, Vec<CgTy>)> = old
+                    .variants
+                    .iter()
+                    .map(|(vname, vl)| (vname.clone(), vl.tag, vl.field_tys.clone()))
+                    .collect();
+                let recomputed = self.compute_enum_layout(&variant_defs);
+                if recomputed != old {
+                    self.payload_enums.insert(ename, recomputed);
                     changed = true;
                 }
             }

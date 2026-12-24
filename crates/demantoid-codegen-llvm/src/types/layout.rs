@@ -116,6 +116,94 @@ impl LlvmCodegen {
         }
     }
 
+    pub(crate) fn compute_enum_layout(
+        &self,
+        variant_defs: &[(String, i32, Vec<CgTy>)],
+    ) -> EnumLayout {
+        let num_variants = variant_defs.len();
+        let tag_bytes = if num_variants <= 255 {
+            1usize
+        } else if num_variants <= 65535 {
+            2usize
+        } else {
+            4usize
+        };
+        let mut variants = HashMap::with_capacity(num_variants);
+        let mut max_end = tag_bytes;
+        let mut max_align = tag_bytes;
+        for (vname, tag, ftys) in variant_defs {
+            if ftys.is_empty() {
+                variants.insert(
+                    vname.clone(),
+                    EnumVariantLayout {
+                        tag: *tag,
+                        field_tys: Vec::new(),
+                        payload_offset: tag_bytes,
+                        field_offsets: Vec::new(),
+                        end_offset: tag_bytes,
+                    },
+                );
+                continue;
+            }
+            let mut variant_align = 1usize;
+            for fty in ftys {
+                let fa = fty
+                    .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                variant_align = variant_align.max(fa);
+            }
+            let payload_offset = (tag_bytes + variant_align - 1) & !(variant_align - 1);
+            let mut off = payload_offset;
+            let mut field_offsets = Vec::with_capacity(ftys.len());
+            for fty in ftys {
+                let fa = fty
+                    .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                let fs = fty.slot_size(self.opts.target, &self.structs, &self.payload_enums);
+                off = (off + fa - 1) & !(fa - 1);
+                field_offsets.push(off);
+                off += fs;
+            }
+            let end_offset = off;
+            max_end = max_end.max(end_offset);
+            max_align = max_align.max(variant_align);
+            variants.insert(
+                vname.clone(),
+                EnumVariantLayout {
+                    tag: *tag,
+                    field_tys: ftys.clone(),
+                    payload_offset,
+                    field_offsets,
+                    end_offset,
+                },
+            );
+        }
+        let total_align = max_align.max(1);
+        let total_size = ((max_end + total_align - 1) & !(total_align - 1)).max(total_align);
+        let (unit_ty, unit_bytes, llvm_align) = if total_align >= 16 {
+            ("i128", 16usize, 16usize)
+        } else if total_align >= 8 && self.opts.target != TargetArch::X86 {
+            ("i64", 8usize, 8usize)
+        } else if total_align >= 4 {
+            ("i32", 4usize, 4usize)
+        } else if total_align >= 2 {
+            ("i16", 2usize, 2usize)
+        } else {
+            ("i8", 1usize, 1usize)
+        };
+        let unit_count = (total_size / unit_bytes).max(1);
+        EnumLayout {
+            variants,
+            tag_bytes,
+            unit_ty,
+            unit_bytes,
+            unit_count,
+            llvm_align,
+            total_size,
+            total_align,
+        }
+    }
+
     pub(crate) fn instantiate_struct(&mut self, base_name: &str, type_args: &[CgTy]) -> String {
         let suffix: Vec<String> = type_args.iter().map(|t| t.mangle()).collect();
         let mangled = format!("{base_name}__{}", suffix.join("_"));

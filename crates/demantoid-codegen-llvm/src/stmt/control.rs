@@ -69,35 +69,29 @@ impl LlvmCodegen {
                         }
                     }
                     CgTy::PayloadEnum(ename) if !args.is_empty() => {
-                        if let Some((_, ftys)) = self
+                        if let Some(vlayout) = self
                             .payload_enums
                             .get(&ename)
                             .and_then(|l| l.variants.get(vname))
                             .cloned()
                         {
-                            if !ftys.is_empty() {
-                                let tup_ty = CgTy::Tuple(ftys.clone());
-                                let tup_slot = self.alloc_agg(&tup_ty);
-                                let pgep = self.fresh_tmp();
-                                writeln!(
-                                    self.body_ir,
-                                    "  {pgep} = getelementptr inbounds %enum.{ename}, ptr {}, i32 0, i32 1",
-                                    val.reg
-                                )
-                                .unwrap();
-                                self.emit_memcpy(&tup_slot.reg, &pgep, &tup_ty);
-                                let tup_ll = tup_ty.llvm_name(self.opts.target);
-                                for (idx, (p, fty)) in args.iter().zip(ftys.iter()).enumerate() {
-                                    let fv =
-                                        self.load_agg_field(&tup_ll, &tup_slot.reg, idx, fty);
-                                    self.bind_runtime_pattern_inner(
-                                        p,
-                                        fv,
-                                        fctx,
-                                        saved,
-                                        skip_consts,
-                                    );
+                            for (p, (fty, &foff)) in args.iter().zip(
+                                vlayout
+                                    .field_tys
+                                    .iter()
+                                    .zip(vlayout.field_offsets.iter()),
+                            ) {
+                                if matches!(p, Pattern::Wildcard | Pattern::Literal(_)) {
+                                    continue;
                                 }
+                                let fv = self.load_payload_enum_field(&val.reg, foff, fty);
+                                self.bind_runtime_pattern_inner(
+                                    p,
+                                    fv,
+                                    fctx,
+                                    saved,
+                                    skip_consts,
+                                );
                             }
                         }
                     }

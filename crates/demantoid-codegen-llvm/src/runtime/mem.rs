@@ -196,6 +196,44 @@ impl LlvmCodegen {
         self.store_into_ptr_with_alias(dst, v, None);
     }
 
+    pub(crate) fn emit_byte_offset_gep(&mut self, base_ptr: &str, byte_offset: usize) -> String {
+        if byte_offset == 0 {
+            return base_ptr.to_string();
+        }
+        let gep = self.fresh_tmp();
+        let nuw = if self.opts.opt_level != OptLevel::O0 {
+            " nuw"
+        } else {
+            ""
+        };
+        let sz = self.opts.target.size_ty();
+        writeln!(
+            self.body_ir,
+            "  {gep} = getelementptr inbounds{nuw} i8, ptr {base_ptr}, {sz} {byte_offset}"
+        )
+        .unwrap();
+        gep
+    }
+
+    pub(crate) fn load_payload_enum_field(
+        &mut self,
+        base_ptr: &str,
+        byte_offset: usize,
+        fty: &CgTy,
+    ) -> Val {
+        if matches!(fty, CgTy::Void) {
+            return Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            };
+        }
+        let ptr = self.emit_byte_offset_gep(base_ptr, byte_offset);
+        self.load_slot(&LocalSlot {
+            ptr,
+            ty: fty.clone(),
+        })
+    }
+
     pub(crate) fn store_into_ptr_with_alias(
         &mut self,
         dst: &str,

@@ -63,12 +63,7 @@ impl LlvmCodegen {
         }
         if let CgTy::PayloadEnum(ename) = elem_ty {
             return self.payload_enums.get(ename).is_some_and(|e| {
-                let llvm_sz = if e.total_align > 4 {
-                    8 + e.payload_bytes.div_ceil(8).max(1) * 8
-                } else {
-                    ((4 + e.payload_bytes) + 3) & !3
-                };
-                e.total_size == llvm_sz && (e.total_align == 4 || e.total_align == 8)
+                e.total_size == e.unit_count * e.unit_bytes && e.total_align == e.llvm_align
             });
         }
         true

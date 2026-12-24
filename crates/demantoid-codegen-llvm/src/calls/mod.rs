@@ -430,44 +430,27 @@ impl LlvmCodegen {
                     return self.emit_call(&ctor_expr, type_args, args, block, fctx);
                 }
                 if let Some(elayout) = self.payload_enums.get(&ename).cloned() {
-                    if let Some((tag, field_tys)) = elayout.variants.get(member).cloned() {
+                    if let Some(vlayout) = elayout.variants.get(member).cloned() {
                         let pty = CgTy::PayloadEnum(ename.clone());
                         let out = self.zero_val(&pty);
-                        let tgep = self.fresh_tmp();
+                        let tag_ty = elayout.tag_llvm_ty();
                         writeln!(
                             self.body_ir,
-                            "  {tgep} = getelementptr inbounds %enum.{ename}, ptr {}, i32 0, i32 0",
-                            out.reg
+                            "  store {tag_ty} {}, ptr {}",
+                            vlayout.tag, out.reg
                         )
                         .unwrap();
-                        writeln!(self.body_ir, "  store i32 {tag}, ptr {tgep}").unwrap();
-                        if !field_tys.is_empty() {
-                            let tup_ty = CgTy::Tuple(field_tys.clone());
-                            let tup_slot = self.zero_val(&tup_ty);
-                            let tup_ll = tup_ty.llvm_name(self.opts.target);
-                            for (i, (a, fty)) in args.iter().zip(field_tys.iter()).enumerate() {
-                                let prev_exp = fctx.expected_ty.replace(fty.clone());
-                                let av = self.emit_expr(&a.value, fctx);
-                                fctx.expected_ty = prev_exp;
-                                let cv = self.coerce_val(av, fty);
-                                let cv = self.materialize_owned_sink(&a.value, cv, fctx);
-                                let fgep = self.fresh_tmp();
-                                writeln!(
-                                    self.body_ir,
-                                    "  {fgep} = getelementptr inbounds {tup_ll}, ptr {}, i32 0, i32 {i}",
-                                    tup_slot.reg
-                                )
-                                .unwrap();
-                                self.store_into_ptr(&fgep, &cv);
-                            }
-                            let pgep = self.fresh_tmp();
-                            writeln!(
-                                self.body_ir,
-                                "  {pgep} = getelementptr inbounds %enum.{ename}, ptr {}, i32 0, i32 1",
-                                out.reg
-                            )
-                            .unwrap();
-                            self.emit_memcpy(&pgep, &tup_slot.reg, &tup_ty);
+                        for (a, (fty, &foff)) in args
+                            .iter()
+                            .zip(vlayout.field_tys.iter().zip(vlayout.field_offsets.iter()))
+                        {
+                            let prev_exp = fctx.expected_ty.replace(fty.clone());
+                            let av = self.emit_expr(&a.value, fctx);
+                            fctx.expected_ty = prev_exp;
+                            let cv = self.coerce_val(av, fty);
+                            let cv = self.materialize_owned_sink(&a.value, cv, fctx);
+                            let fptr = self.emit_byte_offset_gep(&out.reg, foff);
+                            self.store_into_ptr(&fptr, &cv);
                         }
                         return out;
                     }

@@ -1729,8 +1729,8 @@ end
     );
     assert_eq!(art.stdout.trim(), "PAT32_OK");
     assert!(
-        art.unopt_ir.contains("%enum.Geom = type { i32, ["),
-        "expected tagged payload enum %enum.Geom in unopt IR"
+        art.unopt_ir.contains("%enum.Geom = type { ["),
+        "expected compact tagged payload enum %enum.Geom in unopt IR"
     );
 }
 
@@ -2065,12 +2065,10 @@ end
     );
     assert_eq!(art.stdout.trim(), "PAT41_OK");
     let fn_ir = extract_ir_fn(&art.unopt_ir, "handle_event");
-    let tag_gep_count = fn_ir
-        .matches("getelementptr inbounds %enum.Event, ptr %arg_ev, i32 0, i32 0")
-        .count();
+    let tag_load_count = fn_ir.matches("= load i8, ptr %arg_ev").count();
     assert_eq!(
-        tag_gep_count, 1,
-        "expected hoisted tag load (1 GEP to tag field 0 across 4 arms), got {tag_gep_count}:\n{fn_ir}"
+        tag_load_count, 1,
+        "expected hoisted i8 tag load (1 load from %arg_ev across 4 arms), got {tag_load_count}:\n{fn_ir}"
     );
 }
 
@@ -2922,8 +2920,8 @@ end
     assert_eq!(art.stdout.trim(), "LAYOUT56_OK");
     assert!(
         art.unopt_ir
-            .contains("%enum.Msg = type { i32, [2 x i64] }"),
-        "expected `%enum.Msg = type {{ i32, [2 x i64] }}` in unopt IR"
+            .contains("%enum.Msg = type { [3 x i64] }"),
+        "expected `%enum.Msg = type {{ [3 x i64] }}` in unopt IR"
     );
 }
 

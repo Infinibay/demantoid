@@ -541,17 +541,16 @@ impl LlvmCodegen {
                         }
                     }
                     if let Some(elayout) = self.payload_enums.get(&b).cloned() {
-                        if let Some(&(tag, _)) = elayout.variants.get(member) {
+                        if let Some(vlayout) = elayout.variants.get(member) {
                             let pty = CgTy::PayloadEnum(b.clone());
                             let out = self.zero_val(&pty);
-                            let tgep = self.fresh_tmp();
+                            let tag_ty = elayout.tag_llvm_ty();
                             writeln!(
                                 self.body_ir,
-                                "  {tgep} = getelementptr inbounds %enum.{b}, ptr {}, i32 0, i32 0",
-                                out.reg
+                                "  store {tag_ty} {}, ptr {}",
+                                vlayout.tag, out.reg
                             )
                             .unwrap();
-                            writeln!(self.body_ir, "  store i32 {tag}, ptr {tgep}").unwrap();
                             return out;
                         }
                     }

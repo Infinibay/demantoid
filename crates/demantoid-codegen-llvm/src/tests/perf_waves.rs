@@ -280,7 +280,7 @@ end
         !ir.contains("call ptr @dm_array_get_ptr("),
         "Array[Enum]/Array[PayloadEnum] should use inline checked GEP"
     );
-    assert!(ir.contains("getelementptr inbounds %enum.ExprNode, ptr "));
+    assert!(ir.contains("getelementptr inbounds nuw %enum.ExprNode, ptr "));
 
     // 3. Inline Array.pop!: no call to @dm_array_pop
     assert!(
@@ -1274,11 +1274,11 @@ end
     let checked = check_str(src).expect("typecheck wave8 ok");
     let (ir, _) = emit_llvm_ir_with_stats(&checked, &opts_o3).expect("ir ok");
     assert!(
-        ir.contains("%enum.Expr = type { i32, [2 x i64] }"),
-        "expected aligned PayloadEnum `%enum.Expr = type {{ i32, [2 x i64] }}` in IR"
+        ir.contains("%enum.Expr = type { [3 x i64] }"),
+        "expected compact aligned PayloadEnum `%enum.Expr = type {{ [3 x i64] }}` in IR"
     );
     assert!(
-        ir.contains("getelementptr inbounds %enum.Expr, ptr "),
+        ir.contains("getelementptr inbounds nuw %enum.Expr, ptr "),
         "expected Array[Expr] to still use direct checked GEP on aligned PayloadEnum"
     );
     let out_o0 = compile_and_run_v02(
@@ -1288,6 +1288,64 @@ end
     let out_o3 = compile_and_run_v02(src, opts_o3);
     assert_eq!(out_o0, out_o3);
     assert_eq!(out_o3, "130|24|8");
+}
+
+#[test]
+fn wave8_compact_payload_enum_16b_ast_eval_layout() {
+    let src = r##"module Wave8CompactEnum16B
+enum Expr = Lit(Int64) | Neg(Int32) | Add(Int32, Int32) | IfZero(Int32, Int32, Int32)
+
+def eval_expr(arena: Array[Expr], idx: Int32) -> Int64
+  match arena[idx.to_i64]
+  when Expr::Lit(v) then v
+  when Expr::Neg(a) then -eval_expr(arena, a)
+  when Expr::Add(a, b) then eval_expr(arena, a) + eval_expr(arena, b)
+  when Expr::IfZero(a, b, c)
+    if eval_expr(arena, a) == 0
+      eval_expr(arena, b)
+    else
+      eval_expr(arena, c)
+    end
+  end
+end
+
+def main -> Int64
+  assert Mem.align_of[Expr]() == 8_u64
+  assert Mem.size_of[Expr]() == 16_u64
+  mut arena = Array[Expr].with_capacity(6_u64)
+  arena.push!(Expr::Lit(0))
+  arena.push!(Expr::Lit(40))
+  arena.push!(Expr::Lit(2))
+  arena.push!(Expr::Add(1_i32, 2_i32))
+  arena.push!(Expr::Neg(1_i32))
+  arena.push!(Expr::IfZero(0_i32, 3_i32, 4_i32))
+  res = eval_expr(arena, 5_i32)
+  puts "#{res}|#{Mem.size_of[Expr]()}|#{Mem.align_of[Expr]()}"
+  0
+end
+"##;
+    let opts_o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+    let checked = check_str(src).expect("typecheck compact 16B enum ok");
+    let (ir, _) = emit_llvm_ir_with_stats(&checked, &opts_o3).expect("ir ok");
+    assert!(
+        ir.contains("%enum.Expr = type { [2 x i64] }"),
+        "expected 16B compact aligned PayloadEnum `%enum.Expr = type {{ [2 x i64] }}` in IR"
+    );
+    assert!(
+        ir.contains("getelementptr inbounds nuw %enum.Expr, ptr "),
+        "expected Array[Expr] to use direct checked GEP on 16B compact PayloadEnum"
+    );
+    assert!(
+        ir.contains("getelementptr inbounds nuw i8, ptr "),
+        "expected direct byte-offset GEP for compact PayloadEnum fields"
+    );
+    let out_o0 = compile_and_run_v02(
+        src,
+        CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+    );
+    let out_o3 = compile_and_run_v02(src, opts_o3);
+    assert_eq!(out_o0, out_o3);
+    assert_eq!(out_o3, "42|16|8");
 }
 
 #[test]

@@ -645,17 +645,12 @@ impl LlvmCodegen {
         penum_names.sort();
         for name in penum_names {
             let layout = &self.payload_enums[&name];
-            if layout.total_align > 4 {
-                let words = layout.payload_bytes.div_ceil(8).max(1);
-                writeln!(full, "%enum.{name} = type {{ i32, [{words} x i64] }}").unwrap();
-            } else {
-                writeln!(
-                    full,
-                    "%enum.{name} = type {{ i32, [{} x i8] }}",
-                    layout.payload_bytes
-                )
-                .unwrap();
-            }
+            writeln!(
+                full,
+                "%enum.{name} = type {{ [{} x {}] }}",
+                layout.unit_count, layout.unit_ty
+            )
+            .unwrap();
         }
         // Result[T, E] overlapping tagged-union type declarations
         let mut all_tys_to_scan: Vec<CgTy> = Vec::new();
@@ -665,8 +660,8 @@ impl LlvmCodegen {
             }
         }
         for elayout in self.payload_enums.values() {
-            for (_, ftys) in elayout.variants.values() {
-                all_tys_to_scan.extend(ftys.iter().cloned());
+            for vl in elayout.variants.values() {
+                all_tys_to_scan.extend(vl.field_tys.iter().cloned());
             }
         }
         for m in self

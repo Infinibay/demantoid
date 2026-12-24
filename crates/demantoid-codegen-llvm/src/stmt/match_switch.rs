@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use demantoid_ast::*;
-use demantoid_opt::OptLevel;
 
 use crate::*;
 
@@ -57,22 +56,15 @@ impl LlvmCodegen {
             }
             _ => None,
         };
-        let hoisted_tag_i32: Option<String> = match &sv.ty {
+        let hoisted_tag_pe: Option<String> = match &sv.ty {
             CgTy::PayloadEnum(ename) => {
-                let tgep = self.fresh_tmp();
+                let tag_ty = self
+                    .payload_enums
+                    .get(ename)
+                    .map(|e| e.tag_llvm_ty())
+                    .unwrap_or("i32");
                 let tag = self.fresh_tmp();
-                let nuw = if self.opts.opt_level != OptLevel::O0 {
-                    " nuw"
-                } else {
-                    ""
-                };
-                writeln!(
-                    self.body_ir,
-                    "  {tgep} = getelementptr inbounds{nuw} %enum.{ename}, ptr {}, i32 0, i32 0",
-                    sv.reg
-                )
-                .unwrap();
-                writeln!(self.body_ir, "  {tag} = load i32, ptr {tgep}").unwrap();
+                writeln!(self.body_ir, "  {tag} = load {tag_ty}, ptr {}", sv.reg).unwrap();
                 Some(tag)
             }
             _ => None,
@@ -80,7 +72,7 @@ impl LlvmCodegen {
 
         if let Some(sw_val) = self.try_emit_match_switch(
             &sv,
-            hoisted_tag_i32.as_deref(),
+            hoisted_tag_pe.as_deref(),
             arms,
             saved_exp_for_view.clone(),
             fctx,
@@ -96,7 +88,7 @@ impl LlvmCodegen {
                 &arm.pattern,
                 &sv,
                 hoisted_tag_i8.as_deref(),
-                hoisted_tag_i32.as_deref(),
+                hoisted_tag_pe.as_deref(),
                 &next_lbl,
                 fctx,
             );
@@ -246,9 +238,12 @@ impl LlvmCodegen {
         match ty {
             CgTy::I8 | CgTy::U8 => Some((8, "i8")),
             CgTy::I16 | CgTy::U16 => Some((16, "i16")),
-            CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::Enum(_) | CgTy::PayloadEnum(_) => {
-                Some((32, "i32"))
-            }
+            CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::Enum(_) => Some((32, "i32")),
+            CgTy::PayloadEnum(ename) => self
+                .payload_enums
+                .get(ename)
+                .map(|e| (e.tag_bits(), e.tag_llvm_ty()))
+                .or(Some((32, "i32"))),
             CgTy::I64 | CgTy::U64 => Some((64, "i64")),
             _ => None,
         }
@@ -330,10 +325,11 @@ impl LlvmCodegen {
                         if args.iter().any(|p| self.pattern_needs_match_check(p)) {
                             return Err(());
                         }
-                        let &(vtag, _) = self
+                        let vtag = self
                             .payload_enums
                             .get(ename)
                             .and_then(|l| l.variants.get(vname))
+                            .map(|vl| vl.tag)
                             .ok_or(())?;
                         out.push(vtag as i128);
                         Ok(false)
@@ -1007,29 +1003,24 @@ impl LlvmCodegen {
                         }
                     }
                     CgTy::PayloadEnum(ename) => {
-                        let (vtag, ftys) = self
+                        let (tag_ty, vlayout) = self
                             .payload_enums
                             .get(&ename)
-                            .and_then(|l| l.variants.get(vname))
-                            .cloned()
-                            .unwrap_or((0, Vec::new()));
+                            .map(|l| (l.tag_llvm_ty(), l.variants.get(vname).cloned()))
+                            .unwrap_or(("i32", None));
+                        let vtag = vlayout.as_ref().map(|v| v.tag).unwrap_or(0);
                         let tag = if let Some(t) = hoisted_tag_i32 {
                             t.to_string()
                         } else {
-                            let tgep = self.fresh_tmp();
                             let t = self.fresh_tmp();
-                            writeln!(
-                                self.body_ir,
-                                "  {tgep} = getelementptr inbounds %enum.{ename}, ptr {}, i32 0, i32 0",
-                                val.reg
-                            )
-                            .unwrap();
-                            writeln!(self.body_ir, "  {t} = load i32, ptr {tgep}").unwrap();
+                            writeln!(self.body_ir, "  {t} = load {tag_ty}, ptr {}", val.reg)
+                                .unwrap();
                             t
                         };
                         let ok_lbl = self.fresh_lbl("pat_pe_ok");
                         let cmp = self.fresh_tmp();
-                        writeln!(self.body_ir, "  {cmp} = icmp eq i32 {tag}, {vtag}").unwrap();
+                        writeln!(self.body_ir, "  {cmp} = icmp eq {tag_ty} {tag}, {vtag}")
+                            .unwrap();
                         writeln!(
                             self.body_ir,
                             "  br i1 {cmp}, label %{ok_lbl}, label %{fail_lbl}"
@@ -1039,24 +1030,19 @@ impl LlvmCodegen {
                         let needs_nested = args
                             .iter()
                             .any(|p| self.pattern_needs_match_check(p));
-                        if needs_nested && !ftys.is_empty() {
-                            let tup_ty = CgTy::Tuple(ftys.clone());
-                            let tup_slot = self.alloc_agg(&tup_ty);
-                            let pgep = self.fresh_tmp();
-                            writeln!(
-                                self.body_ir,
-                                "  {pgep} = getelementptr inbounds %enum.{ename}, ptr {}, i32 0, i32 1",
-                                val.reg
-                            )
-                            .unwrap();
-                            self.emit_memcpy(&tup_slot.reg, &pgep, &tup_ty);
-                            let tup_ll = tup_ty.llvm_name(self.opts.target);
-                            for (idx, (sp, fty)) in args.iter().zip(ftys.iter()).enumerate() {
-                                if !self.pattern_needs_match_check(sp) {
-                                    continue;
+                        if needs_nested {
+                            if let Some(vl) = vlayout {
+                                for (sp, (fty, &foff)) in args.iter().zip(
+                                    vl.field_tys.iter().zip(vl.field_offsets.iter()),
+                                ) {
+                                    if !self.pattern_needs_match_check(sp) {
+                                        continue;
+                                    }
+                                    let fv = self.load_payload_enum_field(&val.reg, foff, fty);
+                                    self.emit_pattern_match_check(
+                                        sp, &fv, None, None, fail_lbl, fctx,
+                                    );
                                 }
-                                let fv = self.load_agg_field(&tup_ll, &tup_slot.reg, idx, fty);
-                                self.emit_pattern_match_check(sp, &fv, None, None, fail_lbl, fctx);
                             }
                         }
                     }

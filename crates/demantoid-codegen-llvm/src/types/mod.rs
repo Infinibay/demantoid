@@ -305,6 +305,7 @@ impl CgTy {
         match self {
             CgTy::FixedArray(elem, _) => elem.llvm_align_of(arch, structs, payload_enums),
             CgTy::Struct(name) => structs.get(name).map(|s| s.llvm_align).unwrap_or(1),
+            CgTy::PayloadEnum(name) => payload_enums.get(name).map(|e| e.llvm_align).unwrap_or(1),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => 4,
             CgTy::Option(inner) => inner.llvm_align_of(arch, structs, payload_enums).max(1),
@@ -471,13 +472,39 @@ impl StructLayout {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnumVariantLayout {
+    pub(crate) tag: i32,
+    pub(crate) field_tys: Vec<CgTy>,
+    pub(crate) payload_offset: usize,
+    pub(crate) field_offsets: Vec<usize>,
+    pub(crate) end_offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EnumLayout {
-    pub(crate) variants: HashMap<String, (i32, Vec<CgTy>)>,
-    pub(crate) payload_bytes: usize,
-    pub(crate) payload_align: usize,
+    pub(crate) variants: HashMap<String, EnumVariantLayout>,
+    pub(crate) tag_bytes: usize,
+    pub(crate) unit_ty: &'static str,
+    pub(crate) unit_bytes: usize,
+    pub(crate) unit_count: usize,
+    pub(crate) llvm_align: usize,
     pub(crate) total_size: usize,
     pub(crate) total_align: usize,
+}
+
+impl EnumLayout {
+    pub(crate) fn tag_llvm_ty(&self) -> &'static str {
+        match self.tag_bytes {
+            1 => "i8",
+            2 => "i16",
+            _ => "i32",
+        }
+    }
+
+    pub(crate) fn tag_bits(&self) -> u32 {
+        (self.tag_bytes * 8) as u32
+    }
 }
 
 #[derive(Debug, Clone)]

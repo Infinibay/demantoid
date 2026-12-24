@@ -29,4 +29,6 @@ pub(crate) use emit::ctx::{
     CoalescedArrayBounds, DropVar, FnEmitCtx, InlineRetFrame, UncheckedArrayInfo, YieldTarget,
 };
 pub(crate) use emit::LlvmCodegen;
-pub(crate) use types::{CgTy, EnumLayout, ExternFnMeta, FnMeta, LocalSlot, StructLayout, Val};
+pub(crate) use types::{
+    CgTy, EnumLayout, EnumVariantLayout, ExternFnMeta, FnMeta, LocalSlot, StructLayout, Val,
+};

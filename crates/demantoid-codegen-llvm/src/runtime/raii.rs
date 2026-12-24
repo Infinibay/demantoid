@@ -63,8 +63,8 @@ impl LlvmCodegen {
                 }
                 let any = if let Some(elayout) = self.payload_enums.get(name).cloned() {
                     let mut found = false;
-                    for (_, ftys) in elayout.variants.values() {
-                        for ft in ftys {
+                    for vl in elayout.variants.values() {
+                        for ft in &vl.field_tys {
                             if self.is_droppable_inner(ft, visiting) {
                                 found = true;
                             }
@@ -260,54 +260,44 @@ impl LlvmCodegen {
                     return;
                 }
                 if let Some(elayout) = self.payload_enums.get(name).cloned() {
-                    let mut droppable_variants: Vec<(i32, Vec<CgTy>)> = Vec::new();
-                    for (vtag, ftys) in elayout.variants.values() {
-                        if ftys.iter().any(|ft| self.is_droppable_inner(ft, visiting)) {
-                            droppable_variants.push((*vtag, ftys.clone()));
+                    let tag_ty = elayout.tag_llvm_ty();
+                    let mut droppable_variants: Vec<EnumVariantLayout> = Vec::new();
+                    for vl in elayout.variants.values() {
+                        if vl
+                            .field_tys
+                            .iter()
+                            .any(|ft| self.is_droppable_inner(ft, visiting))
+                        {
+                            droppable_variants.push(vl.clone());
                         }
                     }
-                    droppable_variants.sort_by_key(|(tag, _)| *tag);
+                    droppable_variants.sort_by_key(|vl| vl.tag);
                     if !droppable_variants.is_empty() {
-                        let tgep = self.fresh_tmp();
                         let tag = self.fresh_tmp();
-                        writeln!(
-                            self.body_ir,
-                            "  {tgep} = getelementptr inbounds %enum.{name}, ptr {ptr}, i32 0, i32 0"
-                        )
-                        .unwrap();
-                        writeln!(self.body_ir, "  {tag} = load i32, ptr {tgep}").unwrap();
+                        writeln!(self.body_ir, "  {tag} = load {tag_ty}, ptr {ptr}").unwrap();
                         let done_lbl = self.fresh_lbl("penum_drop_done");
-                        for (vtag, ftys) in droppable_variants {
+                        for vl in droppable_variants {
                             let match_lbl = self.fresh_lbl("penum_drop_arm");
                             let next_lbl = self.fresh_lbl("penum_drop_next");
                             let cmp = self.fresh_tmp();
-                            writeln!(self.body_ir, "  {cmp} = icmp eq i32 {tag}, {vtag}").unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  {cmp} = icmp eq {tag_ty} {tag}, {}",
+                                vl.tag
+                            )
+                            .unwrap();
                             writeln!(
                                 self.body_ir,
                                 "  br i1 {cmp}, label %{match_lbl}, label %{next_lbl}"
                             )
                             .unwrap();
                             writeln!(self.body_ir, "{match_lbl}:").unwrap();
-                            let tup_ty = CgTy::Tuple(ftys.clone());
-                            let tup_slot = self.alloc_agg(&tup_ty);
-                            let pgep = self.fresh_tmp();
-                            writeln!(
-                                self.body_ir,
-                                "  {pgep} = getelementptr inbounds %enum.{name}, ptr {ptr}, i32 0, i32 1"
-                            )
-                            .unwrap();
-                            self.emit_memcpy(&tup_slot.reg, &pgep, &tup_ty);
-                            let tup_ll = tup_ty.llvm_name(self.opts.target);
-                            for (idx, fty) in ftys.iter().enumerate().rev() {
+                            for (fty, &foff) in
+                                vl.field_tys.iter().zip(vl.field_offsets.iter()).rev()
+                            {
                                 if self.is_droppable_inner(fty, visiting) {
-                                    let fgep = self.fresh_tmp();
-                                    writeln!(
-                                        self.body_ir,
-                                        "  {fgep} = getelementptr inbounds {tup_ll}, ptr {}, i32 0, i32 {idx}",
-                                        tup_slot.reg
-                                    )
-                                    .unwrap();
-                                    self.emit_drop_call_inner(&fgep, fty, visiting);
+                                    let fptr = self.emit_byte_offset_gep(ptr, foff);
+                                    self.emit_drop_call_inner(&fptr, fty, visiting);
                                 }
                             }
                             writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
@@ -449,8 +439,9 @@ impl LlvmCodegen {
                     return false;
                 }
                 let hit = self.payload_enums.get(name).cloned().is_some_and(|el| {
-                    el.variants.values().any(|(_, ftys)| {
-                        ftys.iter()
+                    el.variants.values().any(|vl| {
+                        vl.field_tys
+                            .iter()
                             .any(|ft| self.contains_custom_drop_inner(ft, visiting))
                     })
                 });
@@ -691,72 +682,43 @@ impl LlvmCodegen {
                     return;
                 }
                 if let Some(elayout) = self.payload_enums.get(name).cloned() {
-                    let mut droppable_variants: Vec<(i32, Vec<CgTy>)> = Vec::new();
-                    for (vtag, ftys) in elayout.variants.values() {
-                        if ftys.iter().any(|ft| self.is_droppable(ft)) {
-                            droppable_variants.push((*vtag, ftys.clone()));
+                    let tag_ty = elayout.tag_llvm_ty();
+                    let mut droppable_variants: Vec<EnumVariantLayout> = Vec::new();
+                    for vl in elayout.variants.values() {
+                        if vl.field_tys.iter().any(|ft| self.is_droppable(ft)) {
+                            droppable_variants.push(vl.clone());
                         }
                     }
-                    droppable_variants.sort_by_key(|(tag, _)| *tag);
+                    droppable_variants.sort_by_key(|vl| vl.tag);
                     if !droppable_variants.is_empty() {
-                        let tgep = self.fresh_tmp();
                         let tag = self.fresh_tmp();
-                        writeln!(
-                            self.body_ir,
-                            "  {tgep} = getelementptr inbounds %enum.{name}, ptr {src}, i32 0, i32 0"
-                        )
-                        .unwrap();
-                        writeln!(self.body_ir, "  {tag} = load i32, ptr {tgep}").unwrap();
+                        writeln!(self.body_ir, "  {tag} = load {tag_ty}, ptr {src}").unwrap();
                         let done_lbl = self.fresh_lbl("penum_cl_done");
-                        for (vtag, ftys) in droppable_variants {
+                        for vl in droppable_variants {
                             let match_lbl = self.fresh_lbl("penum_cl_arm");
                             let next_lbl = self.fresh_lbl("penum_cl_next");
                             let cmp = self.fresh_tmp();
-                            writeln!(self.body_ir, "  {cmp} = icmp eq i32 {tag}, {vtag}").unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  {cmp} = icmp eq {tag_ty} {tag}, {}",
+                                vl.tag
+                            )
+                            .unwrap();
                             writeln!(
                                 self.body_ir,
                                 "  br i1 {cmp}, label %{match_lbl}, label %{next_lbl}"
                             )
                             .unwrap();
                             writeln!(self.body_ir, "{match_lbl}:").unwrap();
-                            let tup_ty = CgTy::Tuple(ftys.clone());
-                            let src_tup = self.alloc_agg(&tup_ty);
-                            let dst_tup = self.alloc_agg(&tup_ty);
-                            let src_pgep = self.fresh_tmp();
-                            let dst_pgep = self.fresh_tmp();
-                            writeln!(
-                                self.body_ir,
-                                "  {src_pgep} = getelementptr inbounds %enum.{name}, ptr {src}, i32 0, i32 1"
-                            )
-                            .unwrap();
-                            writeln!(
-                                self.body_ir,
-                                "  {dst_pgep} = getelementptr inbounds %enum.{name}, ptr {dst}, i32 0, i32 1"
-                            )
-                            .unwrap();
-                            self.emit_memcpy(&src_tup.reg, &src_pgep, &tup_ty);
-                            self.emit_memcpy(&dst_tup.reg, &src_tup.reg, &tup_ty);
-                            let tup_ll = tup_ty.llvm_name(self.opts.target);
-                            for (idx, fty) in ftys.iter().enumerate() {
+                            for (fty, &foff) in
+                                vl.field_tys.iter().zip(vl.field_offsets.iter())
+                            {
                                 if self.is_droppable(fty) {
-                                    let sp = self.fresh_tmp();
-                                    let dp = self.fresh_tmp();
-                                    writeln!(
-                                        self.body_ir,
-                                        "  {sp} = getelementptr inbounds {tup_ll}, ptr {}, i32 0, i32 {idx}",
-                                        src_tup.reg
-                                    )
-                                    .unwrap();
-                                    writeln!(
-                                        self.body_ir,
-                                        "  {dp} = getelementptr inbounds {tup_ll}, ptr {}, i32 0, i32 {idx}",
-                                        dst_tup.reg
-                                    )
-                                    .unwrap();
+                                    let sp = self.emit_byte_offset_gep(src, foff);
+                                    let dp = self.emit_byte_offset_gep(dst, foff);
                                     self.emit_clone_into_ptr_inner(&dp, &sp, fty, visiting);
                                 }
                             }
-                            self.emit_memcpy(&dst_pgep, &dst_tup.reg, &tup_ty);
                             writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
                             writeln!(self.body_ir, "{next_lbl}:").unwrap();
                         }
