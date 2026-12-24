@@ -705,6 +705,7 @@ struct LlvmCodegen {
     nontemporal_md_id: Option<usize>,
     likely_branch_md_id: Option<usize>,
     tbaa_md_ids: Option<(usize, usize)>,
+    nonneg_size_range_md_id: Option<usize>,
     outlined_fns: String,
     globals: String,
     body_ir: String,
@@ -857,6 +858,7 @@ impl LlvmCodegen {
             nontemporal_md_id: None,
             likely_branch_md_id: None,
             tbaa_md_ids: None,
+            nonneg_size_range_md_id: None,
             outlined_fns: String::new(),
             globals: String::new(),
             body_ir: String::new(),
@@ -1265,6 +1267,73 @@ impl LlvmCodegen {
 
     fn tbaa_scalar_md(&mut self) -> usize {
         self.ensure_tbaa_mds().1
+    }
+
+    fn nonneg_size_range_md(&mut self) -> usize {
+        if let Some(id) = self.nonneg_size_range_md_id {
+            return id;
+        }
+        let id = self.next_md_id;
+        self.next_md_id += 1;
+        let (sz, min_signed) = if self.opts.target.ptr_bytes() == 4 {
+            ("i32", "-2147483648")
+        } else {
+            ("i64", "-9223372036854775808")
+        };
+        // `[0, isize::MAX]` — sound for `DmArray.len` because allocations cannot exceed `isize::MAX` bytes
+        // and `elem_size >= 1`.
+        self.loop_md_nodes
+            .push(format!("!{id} = !{{{sz} 0, {sz} {min_signed}}}"));
+        self.nonneg_size_range_md_id = Some(id);
+        id
+    }
+
+    /// Emit `@llvm.assume` postconditions immediately after `dm_rt_array_with_capacity`
+    /// or `dm_rt_array_new` so LLVM knows `arr.len == 0` and (for `with_capacity`)
+    /// `arr.cap >= req_cap` at `opt_level >= O2`.
+    fn emit_array_init_assumes(&mut self, arr_ptr: &str, min_cap: Option<&str>) {
+        if self.opts.opt_level.llvm_numeric() < 2 {
+            return;
+        }
+        let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let len_gep = self.fresh_tmp();
+        let len_val = self.fresh_tmp();
+        let len_zero = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {len_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 1"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  {len_zero} = icmp eq {sz} {len_val}, 0").unwrap();
+        writeln!(self.body_ir, "  call void @llvm.assume(i1 {len_zero})").unwrap();
+
+        if let Some(req_cap) = min_cap {
+            let cap_gep = self.fresh_tmp();
+            let cap_val = self.fresh_tmp();
+            let cap_ok = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {cap_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 2"
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {cap_val} = load {sz}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {cap_ok} = icmp uge {sz} {cap_val}, {req_cap}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  call void @llvm.assume(i1 {cap_ok})").unwrap();
+        }
     }
 
     fn intern_target_feature_attr(&mut self, llvm_features: &str) -> String {
@@ -6082,7 +6151,17 @@ declare void @llvm.assume(i1)"#
                     owned = true;
                 }
                 let coerced = self.coerce_val(val, &target_ty);
-                let slot = self.alloc_and_init_slot(&coerced);
+                let slot = if matches!(coerced.ty, CgTy::DmArray(_))
+                    && Self::is_fresh_array_ctor(value)
+                    && coerced.reg.starts_with('%')
+                {
+                    LocalSlot {
+                        ptr: coerced.reg.clone(),
+                        ty: coerced.ty.clone(),
+                    }
+                } else {
+                    self.alloc_and_init_slot(&coerced)
+                };
                 if owned {
                     self.register_owned_local(name, &slot, fctx);
                 }
@@ -6447,7 +6526,17 @@ declare void @llvm.assume(i1)"#
                                         } else if fresh && self.is_droppable(&rhs_val.ty) {
                                             self.mark_expr_escaped(value, fctx);
                                         }
-                                        let slot = self.alloc_and_init_slot(&rhs_val);
+                                        let slot = if matches!(rhs_val.ty, CgTy::DmArray(_))
+                                            && Self::is_fresh_array_ctor(value)
+                                            && rhs_val.reg.starts_with('%')
+                                        {
+                                            LocalSlot {
+                                                ptr: rhs_val.reg.clone(),
+                                                ty: rhs_val.ty.clone(),
+                                            }
+                                        } else {
+                                            self.alloc_and_init_slot(&rhs_val)
+                                        };
                                         if owned {
                                             self.register_owned_local(name, &slot, fctx);
                                         }
@@ -16531,6 +16620,7 @@ declare void @llvm.assume(i1)"#
                                 out.reg, c.reg
                             )
                             .unwrap();
+                            self.emit_array_init_assumes(&out.reg, Some(&c.reg));
                         } else {
                             writeln!(
                                 self.body_ir,
@@ -16538,6 +16628,7 @@ declare void @llvm.assume(i1)"#
                                 out.reg
                             )
                             .unwrap();
+                            self.emit_array_init_assumes(&out.reg, None);
                         }
                         return Some(out);
                     }
@@ -17875,6 +17966,8 @@ declare void @llvm.assume(i1)"#
             let sz = self.opts.target.size_ty();
             match field {
                 "size" | "len" => {
+                    let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                    let len_range = self.nonneg_size_range_md();
                     let gep = self.fresh_tmp();
                     let t = self.fresh_tmp();
                     writeln!(
@@ -17883,10 +17976,16 @@ declare void @llvm.assume(i1)"#
                         bval.reg
                     )
                     .unwrap();
-                    writeln!(self.body_ir, "  {t} = load {sz}, ptr {gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = load {sz}, ptr {gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                    )
+                    .unwrap();
                     return self.from_size_val(t);
                 }
                 "empty?" => {
+                    let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                    let len_range = self.nonneg_size_range_md();
                     let gep = self.fresh_tmp();
                     let l = self.fresh_tmp();
                     let b = self.fresh_tmp();
@@ -17896,7 +17995,11 @@ declare void @llvm.assume(i1)"#
                         bval.reg
                     )
                     .unwrap();
-                    writeln!(self.body_ir, "  {l} = load {sz}, ptr {gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {l} = load {sz}, ptr {gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                    )
+                    .unwrap();
                     writeln!(self.body_ir, "  {b} = icmp eq {sz} {l}, 0").unwrap();
                     return Val { reg: b, ty: CgTy::I1 };
                 }
@@ -17906,6 +18009,7 @@ declare void @llvm.assume(i1)"#
                     let cv = self.materialize_owned_sink(&args[0].value, cv, fctx);
                     if self.can_direct_gep_array_elem_checked(&elem_ty) {
                         let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let len_range = self.nonneg_size_range_md();
                         let likely_md = self.likely_branch_md();
                         let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
                         let len_gep = self.fresh_tmp();
@@ -17924,7 +18028,7 @@ declare void @llvm.assume(i1)"#
                         .unwrap();
                         writeln!(
                             self.body_ir,
-                            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
                         )
                         .unwrap();
                         writeln!(
@@ -17951,7 +18055,6 @@ declare void @llvm.assume(i1)"#
                         writeln!(self.body_ir, "{fast_lbl}:").unwrap();
                         let data_ptr = self.fresh_tmp();
                         let eptr = self.fresh_tmp();
-                        let next_len = self.fresh_tmp();
                         writeln!(
                             self.body_ir,
                             "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
@@ -17963,14 +18066,35 @@ declare void @llvm.assume(i1)"#
                             "  {eptr} = getelementptr inbounds {elem_ll}, ptr {data_ptr}, {sz} {len_val}"
                         )
                         .unwrap();
-                        self.store_into_ptr(&eptr, &cv);
-                        writeln!(self.body_ir, "  {next_len} = add nuw {sz} {len_val}, 1")
+                        // Direct-store fast path for small register-sized structs (<= 16 bytes):
+                        // typed load+store lets LLVM SROA/GVN forward constructor fields directly
+                        // into `data[len]` instead of staging through `llvm.memcpy`.
+                        let small_struct_bytes = if matches!(cv.ty, CgTy::Struct(_)) {
+                            cv.ty.byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        } else {
+                            usize::MAX
+                        };
+                        if small_struct_bytes > 0 && small_struct_bytes <= 16 && eptr != cv.reg {
+                            let lt = cv.ty.llvm_name(self.opts.target);
+                            let al = cv
+                                .ty
+                                .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                                .clamp(1, self.opts.target.ptr_bytes());
+                            let loaded = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {loaded} = load {lt}, ptr {}, align {al}",
+                                cv.reg
+                            )
                             .unwrap();
-                        writeln!(
-                            self.body_ir,
-                            "  store {sz} {next_len}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
-                        )
-                        .unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  store {lt} {loaded}, ptr {eptr}, align {al}"
+                            )
+                            .unwrap();
+                        } else {
+                            self.store_into_ptr(&eptr, &cv);
+                        }
                         writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
                         writeln!(self.body_ir, "{slow_lbl}:").unwrap();
                         let s = self.store_to_slot(&cv);
@@ -17982,6 +18106,20 @@ declare void @llvm.assume(i1)"#
                         .unwrap();
                         writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
                         writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                        // `dm_array_push` always sets `arr.len = len + 1` (or aborts on OOM),
+                        // so writing `len + 1` in the merge block lets LLVM track `arr.len` as an
+                        // SSA induction variable across `with_capacity` + `push!` loops.
+                        let next_len = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {next_len} = add nuw nsw {sz} {len_val}, 1"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {next_len}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
                     } else {
                         let s = self.store_to_slot(&cv);
                         writeln!(
@@ -19071,6 +19209,39 @@ declare void @llvm.assume(i1)"#
         }
     }
 
+    /// Returns true when `expr` directly constructs a fresh `DmArray` into a newly
+    /// allocated `alloca %DmArray` (via `Array[T].with_capacity(...)`, `Array[T].new`,
+    /// or an array literal `[...]`), so a brand-new local binding can reuse that `alloca`
+    /// directly without an intermediate `llvm.memcpy` (which preserves `@llvm.assume`
+    /// facts on `len`/`cap`).
+    fn is_fresh_array_ctor(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::ArrayLit(_) => true,
+            ExprKind::FieldAccess { base, field, .. }
+                if matches!(field.as_str(), "new" | "with_capacity") =>
+            {
+                Self::is_array_type_expr(base)
+            }
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::FieldAccess { base, field, .. }
+                    if matches!(field.as_str(), "new" | "with_capacity") =>
+                {
+                    Self::is_array_type_expr(base)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_array_type_expr(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(n) => n == "Array",
+            ExprKind::Call { callee, .. } => matches!(&callee.kind, ExprKind::Ident(n) if n == "Array"),
+            _ => false,
+        }
+    }
+
     fn can_direct_gep_array_elem(elem_ty: &CgTy) -> bool {
         elem_ty.is_int()
             || elem_ty.is_float()
@@ -19093,6 +19264,7 @@ declare void @llvm.assume(i1)"#
     fn emit_array_checked_gep(&mut self, arr_ptr: &str, iv_reg: &str, elem: &CgTy) -> String {
         let sz = self.opts.target.size_ty();
         let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let len_range = self.nonneg_size_range_md();
         let likely_md = self.likely_branch_md();
         let len_gep = self.fresh_tmp();
         let len_val = self.fresh_tmp();
@@ -19106,7 +19278,7 @@ declare void @llvm.assume(i1)"#
         .unwrap();
         writeln!(
             self.body_ir,
-            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
         )
         .unwrap();
         writeln!(
@@ -19146,6 +19318,7 @@ declare void @llvm.assume(i1)"#
     fn hoist_array_data_and_len(&mut self, arr_ptr: &str) -> (String, String) {
         let sz = self.opts.target.size_ty();
         let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let len_range = self.nonneg_size_range_md();
         let data_gep = self.fresh_tmp();
         let data_ptr = self.fresh_tmp();
         let len_gep = self.fresh_tmp();
@@ -19167,7 +19340,7 @@ declare void @llvm.assume(i1)"#
         .unwrap();
         writeln!(
             self.body_ir,
-            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
         )
         .unwrap();
         (data_ptr, len_val)
@@ -27957,5 +28130,135 @@ end
         );
         assert_eq!(out_o0, "1|40|7|10");
         assert_eq!(out_o3, "1|40|7|10");
+    }
+
+    #[test]
+    fn perf_wave2_array_with_capacity_assumes_bounds_elim_and_oob_abort() {
+        let src = r##"
+module PerfWave2ArrayAssumes
+
+struct Pair
+  a: Int32
+  b: Int32
+end
+
+def sum_masked(tbl: Array[UInt8], n: Int64) -> Int64
+  mut acc = 0
+  mut i = 0
+  while i < n
+    acc += tbl[i & 63].to_i64
+    i += 1
+  end
+  acc
+end
+
+def main -> Int64
+  # 1. Pre-sized table: with_capacity(64) + 64 push! -> constant len 64 -> 0 bounds checks in sum_masked!
+  mut tbl = Array[UInt8].with_capacity(64_u64)
+  mut i = 0
+  while i < 64
+    tbl.push!(i.to_u8)
+    i += 1
+  end
+  s = sum_masked(tbl, 128)
+
+  # 2. Array.new + Array.with_capacity(0) edge cases still grow cleanly
+  mut empty_new = Array[Int64].new
+  empty_new.push!(42)
+  mut zero_cap = Array[Int64].with_capacity(0_u64)
+  zero_cap.push!(99)
+
+  # 3. Small struct (8B) direct-store push! fast path
+  mut pairs = Array[Pair].with_capacity(4_u64)
+  pairs.push!(Pair.new(a: 3_i32, b: 7_i32))
+  pairs.push!(Pair.new(a: 11_i32, b: 19_i32))
+  p_sum = pairs[0].a.to_i64 + pairs[0].b.to_i64 + pairs[1].a.to_i64 + pairs[1].b.to_i64
+
+  puts "#{s}|#{empty_new[0]}|#{zero_cap[0]}|#{p_sum}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir ok");
+        // Postcondition assumes emitted for with_capacity & new at O3
+        assert!(ir.contains("call void @llvm.assume(i1 "));
+        assert!(ir.contains("icmp uge i64 "));
+        // Non-negative range metadata on DmArray.len loads
+        assert!(ir.contains("!{i64 0, i64 -9223372036854775808}"));
+        // Small struct direct-store fast path (load/store %struct.Pair instead of memcpy)
+        assert!(ir.contains("load %struct.Pair, ptr "));
+        assert!(ir.contains("store %struct.Pair "));
+
+        // Verify LLVM -O3 eliminates all bounds checks in main/sum_masked for `tbl[i & 63]`
+        let pid = std::process::id();
+        let ll_in = std::env::temp_dir().join(format!("dm_wave2_in_{pid}.ll"));
+        let ll_opt = std::env::temp_dir().join(format!("dm_wave2_opt_{pid}.ll"));
+        std::fs::write(&ll_in, &ir).expect("write ll_in");
+        let opt_status = std::process::Command::new("opt")
+            .args(["-O3", "-S", ll_in.to_str().unwrap(), "-o", ll_opt.to_str().unwrap()])
+            .status()
+            .expect("run opt");
+        assert!(opt_status.success(), "opt -O3 failed");
+        let opt_ir = std::fs::read_to_string(&ll_opt).expect("read opt_ir");
+        let _ = std::fs::remove_file(&ll_in);
+        let _ = std::fs::remove_file(&ll_opt);
+        let main_ir = opt_ir
+            .split("define ")
+            .find(|s| s.contains("@main("))
+            .expect("main define in opt_ir");
+        assert!(
+            !main_ir.contains("call void @dm_rt_array_oob_abort("),
+            "O3 should eliminate all bounds checks in main for pre-sized arrays:\n{main_ir}"
+        );
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        // sum(0..64) * 2 = 2016 * 2 = 4032; 3+7+11+19 = 40
+        assert_eq!(out_o0, "4032|42|99|40");
+        assert_eq!(out_o3, "4032|42|99|40");
+
+        // Real OOB on pre-sized array MUST still abort at -O3!
+        let oob_src = r##"
+module PerfWave2Oob
+def main -> Int64
+  mut arr = Array[Int64].with_capacity(64_u64)
+  mut i = 0
+  while i < 10
+    arr.push!(i)
+    i += 1
+  end
+  # len is 10, cap is 64: index 10 MUST abort even though cap == 64!
+  v = arr[10]
+  puts "#{v}"
+  0
+end
+"##;
+        let checked_oob = check_str(oob_src).expect("typecheck oob ok");
+        let oob_bin = std::env::temp_dir().join(format!("dm_wave2_oob_{pid}"));
+        let rt_path = resolve_rust_runtime_lib(Some(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        ))
+        .expect("rt lib");
+        let oob_opts = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        compile_to_native(&checked_oob, &oob_opts, &rt_path, &oob_bin, None, None)
+            .expect("compile oob ok");
+        let oob_run = std::process::Command::new(&oob_bin)
+            .output()
+            .expect("run oob bin");
+        let _ = std::fs::remove_file(&oob_bin);
+        assert!(
+            !oob_run.status.success(),
+            "Real OOB access (idx=10, len=10, cap=64) MUST abort at -O3!"
+        );
     }
 }
