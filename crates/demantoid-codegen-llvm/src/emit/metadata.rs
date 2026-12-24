@@ -218,6 +218,118 @@ impl LlvmCodegen {
         Some(self.int_range_md(bits, i128::from(lo), i128::from(hi)))
     }
 
+    /// Attempt to pre-reserve an `Array` or `String` local that `demantoid-opt` proved is
+    /// grown inside a loop (`ContainerAllocHint`), eliminating repeated intermediate `realloc`s.
+    pub(crate) fn try_emit_pre_reserved_container(
+        &mut self,
+        name: &str,
+        value: &Expr,
+        expected_ty: Option<&CgTy>,
+        fctx: &mut FnEmitCtx,
+    ) -> Option<LocalSlot> {
+        if self.opts.opt_level == OptLevel::O0 {
+            return None;
+        }
+        let hint = *fctx.container_alloc_hints.get(name)?;
+        match hint {
+            demantoid_opt::ContainerAllocHint::ArrayPreReserve(cap) if cap > 0 => {
+                let is_empty_lit = matches!(&value.kind, ExprKind::ArrayLit(es) if es.is_empty());
+                let elem_ty = if let ExprKind::Call { callee, args, .. } = &value.kind {
+                    if !args.is_empty() {
+                        return None;
+                    }
+                    let ExprKind::FieldAccess { base, field, .. } = &callee.kind else {
+                        return None;
+                    };
+                    if field != "new" {
+                        return None;
+                    }
+                    match &base.kind {
+                        ExprKind::Call {
+                            callee: inner,
+                            type_args,
+                            ..
+                        } if self
+                            .resolve_type_expr_ident(inner, Some(fctx))
+                            .as_deref()
+                            == Some("Array") =>
+                        {
+                            type_args.first().and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.lower_type(t, &fctx.subst)),
+                                _ => None,
+                            })
+                        }
+                        _ => match expected_ty {
+                            Some(CgTy::DmArray(inner)) => Some((**inner).clone()),
+                            _ => None,
+                        },
+                    }
+                } else if is_empty_lit {
+                    match expected_ty {
+                        Some(CgTy::DmArray(inner)) => Some((**inner).clone()),
+                        _ => None,
+                    }
+                } else {
+                    return None;
+                }?;
+
+                let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
+                let elem_sz = elem_ty
+                    .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                let sz = self.opts.target.size_ty();
+                let slot_val = self.alloc_agg(&arr_ty);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_array_with_capacity(ptr {}, {sz} {elem_sz}, {sz} {cap})",
+                    slot_val.reg
+                )
+                .unwrap();
+                let slot = LocalSlot {
+                    ptr: slot_val.reg,
+                    ty: arr_ty,
+                };
+                self.register_owned_local(name, &slot, fctx);
+                Some(slot)
+            }
+            demantoid_opt::ContainerAllocHint::StringPreReserve(cap) if cap > 0 => {
+                let is_empty_str = match &value.kind {
+                    ExprKind::StringLit(s) => s.is_empty(),
+                    ExprKind::Call { callee, args, .. } if args.is_empty() => {
+                        matches!(
+                            &callee.kind,
+                            ExprKind::FieldAccess { base, field, .. }
+                                if field == "new" && matches!(&base.kind, ExprKind::Ident(n) if n == "String")
+                        )
+                    }
+                    _ => false,
+                };
+                if !is_empty_str {
+                    return None;
+                }
+                if let Some(exp) = expected_ty {
+                    if *exp != CgTy::DmString {
+                        return None;
+                    }
+                }
+                let slot_val = self.alloc_agg(&CgTy::DmString);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_string_with_capacity(ptr {}, i64 {cap})",
+                    slot_val.reg
+                )
+                .unwrap();
+                let slot = LocalSlot {
+                    ptr: slot_val.reg,
+                    ty: CgTy::DmString,
+                };
+                self.register_owned_local(name, &slot, fctx);
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
     /// Attempt to promote a small non-escaping constant-capacity `Array[T]` local onto the
     /// stack (`alloca [K x elem_ll]`), initializing the `%DmArray` header inline and skipping
     /// `@dm_rt_array_with_capacity` and `@dm_array_free`.

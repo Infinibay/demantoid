@@ -1,3 +1,4 @@
+mod alloc_hints;
 mod ast_helpers;
 mod classify;
 mod facts;
@@ -20,12 +21,13 @@ pub use facts::{
     subst_ident_in_expr,
 };
 pub use types::{
-    AssumeBaseTy, CalleeEnsuresFact, FnOptInfo, InlineHint, IntRangeBound, ParallelLoopInfo,
-    ProgramAnalysis, Purity, ReductionOp,
+    AssumeBaseTy, CalleeEnsuresFact, ContainerAllocHint, FnOptInfo, InlineHint, IntRangeBound,
+    ParallelLoopInfo, ProgramAnalysis, Purity, ReductionOp,
 };
 
 use classify::{resolve_simple_ty, type_expr_mentions_trait};
 use facts::{extract_callee_ensures_fact, resolve_ty_with_aliases};
+use alloc_hints::compute_container_alloc_hints;
 use stack_promo::compute_stack_promoted_arrays;
 use tail_rec::check_strict_tail_recursion;
 use types::{
@@ -751,6 +753,7 @@ pub fn analyze_program(
                 param_refinements: Vec::new(),
                 can_internalize: allow_internalize && !l.is_main,
                 stack_promoted_arrays: HashMap::new(),
+                container_alloc_hints: HashMap::new(),
             })
         } else {
             None
@@ -783,12 +786,14 @@ pub fn analyze_program(
                 param_refinements: l.param_refinements,
                 can_internalize: allow_internalize && !l.is_main,
                 stack_promoted_arrays: HashMap::new(),
+                container_alloc_hints: HashMap::new(),
             },
         );
     }
 
     if cfg.level != OptLevel::O0 {
         compute_stack_promoted_arrays(&collected, &index, &recursive_fns, &mut analysis);
+        compute_container_alloc_hints(&collected, &index, &mut analysis);
     }
 
     analysis

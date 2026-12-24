@@ -3,9 +3,9 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use crate::alloc::{dme_alloc, dme_alloc_zeroed, dme_free, dme_realloc, AllocHint};
 use crate::mem::{
-    calloc, dm_array_oob_abort, dm_checked_add_size, dm_checked_mul_size, dm_grow_cap,
-    dm_oom_abort, free, malloc, realloc,
+    dm_array_oob_abort, dm_checked_add_size, dm_checked_mul_size, dm_grow_cap, dm_oom_abort,
 };
 use crate::string::DmStr;
 
@@ -33,7 +33,7 @@ pub unsafe extern "C" fn dm_array_with_capacity(elem_size: usize, cap: usize) ->
     let es = if elem_size != 0 { elem_size } else { 1 };
     let bytes = dm_checked_mul_size(cap, es, "dm_array_with_capacity");
     let data = if cap != 0 {
-        let p = malloc(bytes) as *mut u8;
+        let p = dme_alloc(bytes, AllocHint::Growable);
         if p.is_null() {
             dm_oom_abort("dm_array_with_capacity");
         }
@@ -55,7 +55,7 @@ unsafe fn dm_array_grow(arr: &mut DmArray) {
     let min_cap = dm_checked_add_size(arr.cap, 1, "dm_array_grow");
     let new_cap = dm_grow_cap(arr.cap, min_cap, 8, "dm_array_grow");
     let bytes = dm_checked_mul_size(new_cap, arr.elem_size, "dm_array_grow");
-    let nd = realloc(arr.data as *mut c_void, bytes) as *mut u8;
+    let nd = dme_realloc(arr.data, bytes, AllocHint::Growable);
     if nd.is_null() {
         dm_oom_abort("dm_array_grow");
     }
@@ -153,7 +153,7 @@ pub unsafe extern "C" fn dm_array_reverse(a: *mut DmArray) {
         }
         return;
     }
-    let tmp = malloc(es) as *mut u8;
+    let tmp = dme_alloc(es, AllocHint::Scratch);
     if tmp.is_null() {
         std::process::abort();
     }
@@ -164,13 +164,13 @@ pub unsafe extern "C" fn dm_array_reverse(a: *mut DmArray) {
         ptr::copy_nonoverlapping(pj, pi, es);
         ptr::copy_nonoverlapping(tmp, pj, es);
     }
-    free(tmp as *mut c_void);
+    dme_free(tmp);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_array_free(a: *mut DmArray) {
     let arr = &mut *a;
-    free(arr.data as *mut c_void);
+    dme_free(arr.data);
     arr.data = ptr::null_mut();
     arr.len = 0;
     arr.cap = 0;
@@ -211,7 +211,7 @@ pub unsafe extern "C" fn dm_rt_array_resize_u8(a: *mut DmArray, new_len: usize) 
     if new_len > arr.cap {
         let new_cap = dm_grow_cap(arr.cap, new_len, 16, "dm_rt_array_resize_u8");
         let bytes = dm_checked_mul_size(new_cap, arr.elem_size, "dm_rt_array_resize_u8");
-        let nd = realloc(arr.data as *mut c_void, bytes) as *mut u8;
+        let nd = dme_realloc(arr.data, bytes, AllocHint::Growable);
         if nd.is_null() {
             dm_oom_abort("dm_rt_array_resize_u8");
         }
@@ -257,7 +257,7 @@ pub unsafe extern "C" fn dm_rt_array_filled_zero(
         return;
     }
     let es = if elem_size != 0 { elem_size } else { 1 };
-    let _bytes = dm_checked_mul_size(len, es, "dm_rt_array_filled_zero");
+    let bytes = dm_checked_mul_size(len, es, "dm_rt_array_filled_zero");
     if len == 0 {
         *out = DmArray {
             data: ptr::null_mut(),
@@ -267,7 +267,7 @@ pub unsafe extern "C" fn dm_rt_array_filled_zero(
         };
         return;
     }
-    let p = calloc(len, es) as *mut u8;
+    let p = dme_alloc_zeroed(bytes, AllocHint::Growable);
     if p.is_null() {
         dm_oom_abort("dm_rt_array_filled_zero");
     }
@@ -311,7 +311,7 @@ pub unsafe extern "C" fn dm_rt_array_extend_bytes(
     };
     if new_len > a.cap {
         let new_cap = dm_grow_cap(a.cap, new_len, 16, "dm_rt_array_extend_bytes");
-        let nd = realloc(a.data as *mut c_void, new_cap) as *mut u8;
+        let nd = dme_realloc(a.data, new_cap, AllocHint::Growable);
         if nd.is_null() {
             dm_oom_abort("dm_rt_array_extend_bytes");
         }

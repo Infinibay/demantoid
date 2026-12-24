@@ -1775,3 +1775,49 @@ end
     assert_eq!(out_o0, out_o3);
     assert_eq!(out_o3, "abc|22|24|45|52|v=42|42|92");
 }
+
+#[test]
+fn dme_compiler_prereserve_and_alloc_profile_codegen_e2e() {
+    let src = r##"
+def build_loop_containers(n: Int64) -> Int64
+  mut arr = Array[Int64].new()
+  for i in 0...250
+    arr.push!(i)
+  end
+  mut s = String.new()
+  for i in 0...60
+    s << "xy"
+  end
+  mut dyn_arr = Array[Int64].new()
+  for i in 0...n
+    dyn_arr.push!(i)
+  end
+  arr.len + s.len + dyn_arr.len
+end
+
+def main() -> Int64
+  puts "#{build_loop_containers(10)}"
+  0
+end
+"##;
+    let mut opts = CodegenOptions::for_level(OptLevel::O2, TargetArch::X86_64);
+    opts.alloc_profile = AllocProfile::LowFootprint;
+    let checked = demantoid_typeck::check_str(src).expect("typecheck dme e2e ok");
+    let ir = emit_llvm_ir(&checked, &opts).expect("emit_llvm_ir dme e2e ok");
+
+    assert!(
+        ir.contains("call void @dm_rt_array_with_capacity(") && ir.contains(", i64 250)"),
+        "expected loop-inferred array pre-reserve of 250 in IR:\n{ir}"
+    );
+    assert!(
+        ir.contains("call void @dm_rt_string_with_capacity(") && ir.contains(", i64 120)"),
+        "expected loop-inferred string pre-reserve of 120 in IR:\n{ir}"
+    );
+    assert!(
+        ir.contains("call void @dm_rt_alloc_set_profile(i8 1)"),
+        "expected LowFootprint profile init call in main:\n{ir}"
+    );
+
+    let out = compile_and_run_v02(src, opts);
+    assert_eq!(out, "380");
+}

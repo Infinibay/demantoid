@@ -1004,3 +1004,40 @@ end
         .expect("BoundedBox.count bound");
     assert_eq!(count_b.to_llvm_range(), Some((64, 0, 256)));
 }
+
+#[test]
+fn dme_phase2_container_loop_capacity_inference() {
+    let src = r#"
+def build_const(n: Int64) -> Int64
+  mut arr = Array[Int64].new()
+  for i in 0...500
+    arr.push!(i)
+  end
+  mut s = String.new()
+  for i in 0...100
+    s << "abcd"
+  end
+  mut dyn_arr = Array[Int64].new()
+  for i in 0...n
+    dyn_arr.push!(i)
+  end
+  arr.len + s.len + dyn_arr.len
+end
+"#;
+    let checked = demantoid_typeck::check_str(src).expect("typecheck dme phase2 ok");
+    let cfg = OptConfig::for_level(OptLevel::O2, TargetArch::X86_64);
+    let (_prog, an, _stats) = optimize_program(&checked, &cfg);
+    let info = &an.fn_info["build_const"];
+    assert_eq!(
+        info.container_alloc_hints.get("arr"),
+        Some(&crate::ContainerAllocHint::ArrayPreReserve(500))
+    );
+    assert_eq!(
+        info.container_alloc_hints.get("s"),
+        Some(&crate::ContainerAllocHint::StringPreReserve(400))
+    );
+    assert_eq!(
+        info.container_alloc_hints.get("dyn_arr"),
+        Some(&crate::ContainerAllocHint::ArrayPreReserve(64))
+    );
+}

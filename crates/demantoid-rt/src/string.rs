@@ -1,15 +1,14 @@
 //! `DmString` (24B on 64-bit / 12B on 32-bit COW + inline SSO + Static + Arc Heap + Region)
 //! and `DmStr` (`StrView`, borrowed 2-word slice).
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int};
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{fence, AtomicUsize, Ordering};
 
+use crate::alloc::{dme_alloc, dme_free, dme_realloc, AllocHint};
 use crate::math::format_f64_g6;
-use crate::mem::{
-    dm_checked_add_size, dm_grow_cap, dm_oom_abort, dm_str_oob_abort, free, malloc, realloc,
-};
+use crate::mem::{dm_checked_add_size, dm_grow_cap, dm_oom_abort, dm_str_oob_abort};
 
 pub const DM_STR_SIZE: usize = size_of::<*const u8>() * 3;
 pub const DM_SSO_MAX: usize = DM_STR_SIZE - 1;
@@ -230,7 +229,7 @@ pub unsafe extern "C" fn dm_string_from_bytes(ptr_val: *const c_char, len: usize
         dm_checked_add_size(len, 1, "dm_string_from_bytes"),
         "dm_string_from_bytes",
     );
-    let hdr = malloc(total) as *mut DmHeapStrHeader;
+    let hdr = dme_alloc(total, AllocHint::Immutable) as *mut DmHeapStrHeader;
     if hdr.is_null() {
         eprintln!("demantoid: out of memory allocating String ({len} bytes)");
         std::process::abort();
@@ -294,10 +293,10 @@ pub unsafe extern "C" fn dm_string_drop(s: *mut DmString) {
         let (ptr_val, _len) = dm_str_read_ptr_len(sr);
         let hdr = (ptr_val as *mut DmHeapStrHeader).sub(1);
         if (*hdr).rc.load(Ordering::Acquire) == 1 {
-            free(hdr as *mut c_void);
+            dme_free(hdr as *mut u8);
         } else if (*hdr).rc.fetch_sub(1, Ordering::Release) == 1 {
             fence(Ordering::Acquire);
-            free(hdr as *mut c_void);
+            dme_free(hdr as *mut u8);
         }
         sr.raw = [0u8; DM_STR_SIZE];
         sr.raw[DM_SSO_MAX] = DM_SSO_MAX as u8;
@@ -581,7 +580,7 @@ pub unsafe extern "C" fn dm_str_concat(a: DmStr, b: DmStr) -> DmString {
         dm_checked_add_size(total, 1, "dm_str_concat"),
         "dm_str_concat",
     );
-    let hdr = malloc(alloc_bytes) as *mut DmHeapStrHeader;
+    let hdr = dme_alloc(alloc_bytes, AllocHint::Immutable) as *mut DmHeapStrHeader;
     if hdr.is_null() {
         dm_oom_abort("dm_str_concat");
     }
@@ -708,7 +707,7 @@ unsafe fn dm_heap_str_alloc(cap: usize, what: &str) -> *mut u8 {
         dm_checked_add_size(cap, 1, what),
         what,
     );
-    let hdr = malloc(total) as *mut DmHeapStrHeader;
+    let hdr = dme_alloc(total, AllocHint::Growable) as *mut DmHeapStrHeader;
     if hdr.is_null() {
         dm_oom_abort(what);
     }
@@ -726,7 +725,7 @@ unsafe fn dm_heap_str_alloc(cap: usize, what: &str) -> *mut u8 {
 unsafe fn dm_heap_hdr_release(hdr: *mut DmHeapStrHeader) {
     if (*hdr).rc.fetch_sub(1, Ordering::Release) == 1 {
         fence(Ordering::Acquire);
-        free(hdr as *mut c_void);
+        dme_free(hdr as *mut u8);
     }
 }
 
@@ -789,7 +788,8 @@ unsafe fn dm_string_push_bytes(s: *mut DmString, add_ptr: *const u8, add_len: us
                 dm_checked_add_size(new_cap, 1, "dm_rt_string_push_str"),
                 "dm_rt_string_push_str",
             );
-            let new_hdr = realloc(hdr as *mut c_void, alloc_bytes) as *mut DmHeapStrHeader;
+            let new_hdr =
+                dme_realloc(hdr as *mut u8, alloc_bytes, AllocHint::Growable) as *mut DmHeapStrHeader;
             if new_hdr.is_null() {
                 dm_oom_abort("dm_rt_string_push_str");
             }
@@ -1079,7 +1079,8 @@ pub unsafe extern "C" fn dm_rt_string_reserve(s: *mut DmString, extra: i64) {
                 dm_checked_add_size(new_cap, 1, "dm_rt_string_reserve"),
                 "dm_rt_string_reserve",
             );
-            let new_hdr = realloc(hdr as *mut c_void, alloc_bytes) as *mut DmHeapStrHeader;
+            let new_hdr =
+                dme_realloc(hdr as *mut u8, alloc_bytes, AllocHint::Growable) as *mut DmHeapStrHeader;
             if new_hdr.is_null() {
                 dm_oom_abort("dm_rt_string_reserve");
             }
@@ -1376,6 +1377,7 @@ pub unsafe extern "C" fn dm_rt_str_eq_ci(a: *const DmStr, b: *const DmStr) -> bo
 #[cfg(test)]
 mod cow_tests {
     use super::*;
+    use core::ffi::c_void;
     use crate::mem::{dm_region_alloc_string, dm_region_free, dm_region_new};
     use std::thread;
 

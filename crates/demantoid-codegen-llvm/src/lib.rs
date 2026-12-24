@@ -16,7 +16,8 @@ mod types;
 mod tests;
 
 pub use demantoid_opt::{
-    LtoMode, OptConfig, OptLevel, OptStats, TargetAbi, TargetArch, TargetOs, TargetSpec,
+    AllocProfile, LtoMode, OptConfig, OptLevel, OptStats, TargetAbi, TargetArch, TargetOs,
+    TargetSpec,
 };
 pub use emit::{
     compile_to_native, compile_to_native_full, emit_llvm_ir, emit_llvm_ir_with_stats,

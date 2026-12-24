@@ -13,6 +13,7 @@ impl LlvmCodegen {
 declare void @dm_rt_string_from_bytes(ptr captures(none), ptr readonly captures(none), {sz}) #12
 declare void @dm_rt_string_new(ptr captures(none)) #3
 declare void @dm_rt_string_with_capacity(ptr captures(none), i64) #12
+declare void @dm_rt_alloc_set_profile(i8) #0
 declare void @dm_rt_string_push_str(ptr captures(none), ptr readonly captures(none)) #0
 declare void @dm_rt_string_push_byte(ptr captures(none), i8) #12
 declare void @dm_rt_string_push_char(ptr captures(none), i32) #12

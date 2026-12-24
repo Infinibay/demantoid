@@ -11,6 +11,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+pub mod alloc;
 pub mod array;
 pub mod cpu;
 pub mod crypto;

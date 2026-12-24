@@ -418,6 +418,14 @@ pub struct CalleeEnsuresFact {
     pub is_extern_spec: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerAllocHint {
+    /// Pre-reserve an `Array` grown inside a loop with an inferred initial element capacity.
+    ArrayPreReserve(usize),
+    /// Pre-reserve a `String` grown inside a loop with an inferred initial byte capacity.
+    StringPreReserve(usize),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FnOptInfo {
     pub purity: Purity,
@@ -440,6 +448,7 @@ pub struct FnOptInfo {
     pub param_refinements: Vec<(String, Expr)>,
     pub can_internalize: bool,
     pub stack_promoted_arrays: HashMap<String, usize>,
+    pub container_alloc_hints: HashMap<String, ContainerAllocHint>,
 }
 
 impl FnOptInfo {

@@ -88,6 +88,7 @@ impl LlvmCodegen {
             verified_in_bounds: HashSet::new(),
             stack_promoted_arrays: HashMap::new(),
             active_stack_promoted_arrays: HashSet::new(),
+            container_alloc_hints: HashMap::new(),
         };
 
         for (pname, pty) in params.iter().zip(param_cgtys.iter()) {

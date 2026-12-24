@@ -4,12 +4,12 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use crate::alloc::{dme_alloc, dme_free, dme_realloc, AllocHint};
 use crate::string::{dm_str_write_ptr_len, DmStr, DmString, DM_TAG_REGION};
 
+// Retained solely for C FFI interop (`crate::ffi`), never used for Demantoid objects.
 extern "C" {
-    pub(crate) fn malloc(size: usize) -> *mut c_void;
     pub(crate) fn calloc(nmemb: usize, size: usize) -> *mut c_void;
-    pub(crate) fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
     pub(crate) fn free(ptr: *mut c_void);
 }
 
@@ -94,6 +94,22 @@ pub struct DmPool {
 }
 
 const DM_POOL_HEADER_SIZE: usize = 16;
+const DM_POOL_BUF_HEADER_SIZE: usize = 16;
+const DM_POOL_FREE_NONE: u32 = u32::MAX;
+
+/// 16-byte header stored at the start of `DmPool::slots` for O(1) intrusive free-list + bump.
+#[repr(C)]
+struct DmPoolBufHeader {
+    free_head: u32,
+    high_water: u32,
+    _pad: u64,
+}
+
+#[inline]
+unsafe fn dm_pool_slot_ptr(pool: &DmPool, idx: usize) -> *mut u8 {
+    pool.slots
+        .add(DM_POOL_BUF_HEADER_SIZE + idx * pool.slot_stride)
+}
 
 #[inline(never)]
 #[cold]
@@ -122,9 +138,13 @@ pub extern "C" fn dm_pool_new(elem_size: usize) -> DmPool {
 #[no_mangle]
 pub unsafe extern "C" fn dm_pool_insert(p: *mut DmPool, elem: *const c_void) -> DmHandle {
     let pool = &mut *p;
-    for i in 0..pool.cap {
-        let slot = pool.slots.add(i * pool.slot_stride);
-        if *slot.add(4) == 0 {
+    if !pool.slots.is_null() {
+        let hdr = &mut *(pool.slots as *mut DmPoolBufHeader);
+        // 1. O(1) reuse from intrusive free-list.
+        if hdr.free_head != DM_POOL_FREE_NONE {
+            let idx = hdr.free_head;
+            let slot = dm_pool_slot_ptr(pool, idx as usize);
+            hdr.free_head = ptr::read_unaligned(slot.add(8) as *const u32);
             let mut gen = ptr::read_unaligned(slot as *const u32);
             if gen == 0 {
                 gen = 1;
@@ -137,35 +157,58 @@ pub unsafe extern "C" fn dm_pool_insert(p: *mut DmPool, elem: *const c_void) -> 
                 pool.elem_size,
             );
             pool.len += 1;
-            return DmHandle {
-                idx: i as u32,
-                gen,
-            };
+            return DmHandle { idx, gen };
+        }
+        // 2. O(1) bump from never-used capacity.
+        if (hdr.high_water as usize) < pool.cap {
+            let idx = hdr.high_water;
+            hdr.high_water = idx + 1;
+            let slot = dm_pool_slot_ptr(pool, idx as usize);
+            let gen: u32 = 1;
+            ptr::write_unaligned(slot as *mut u32, gen);
+            *slot.add(4) = 1;
+            ptr::copy_nonoverlapping(
+                elem as *const u8,
+                slot.add(DM_POOL_HEADER_SIZE),
+                pool.elem_size,
+            );
+            pool.len += 1;
+            return DmHandle { idx, gen };
         }
     }
 
+    // 3. Grow backing buffer via DME Pool tier.
     let old_cap = pool.cap;
-    if old_cap >= u32::MAX as usize {
+    if old_cap >= (u32::MAX as usize) - 1 {
         dm_oom_abort("dm_pool_insert");
     }
     let mut new_cap = dm_grow_cap(old_cap, old_cap + 1, 16, "dm_pool_insert");
-    if new_cap > u32::MAX as usize {
-        new_cap = u32::MAX as usize;
+    if new_cap > (u32::MAX as usize) - 1 {
+        new_cap = (u32::MAX as usize) - 1;
     }
-    let bytes = dm_checked_mul_size(new_cap, pool.slot_stride, "dm_pool_insert");
-    let nslots = realloc(pool.slots as *mut c_void, bytes) as *mut u8;
+    let slots_bytes = dm_checked_mul_size(new_cap, pool.slot_stride, "dm_pool_insert");
+    let total_bytes = dm_checked_add_size(DM_POOL_BUF_HEADER_SIZE, slots_bytes, "dm_pool_insert");
+    let nslots = dme_realloc(pool.slots, total_bytes, AllocHint::Pool);
     if nslots.is_null() {
         dm_oom_abort("dm_pool_insert");
     }
     pool.slots = nslots;
-    ptr::write_bytes(
-        pool.slots.add(old_cap * pool.slot_stride),
-        0,
-        (new_cap - old_cap) * pool.slot_stride,
-    );
+    if old_cap == 0 {
+        ptr::write(
+            pool.slots as *mut DmPoolBufHeader,
+            DmPoolBufHeader {
+                free_head: DM_POOL_FREE_NONE,
+                high_water: 0,
+                _pad: 0,
+            },
+        );
+    }
     pool.cap = new_cap;
 
-    let slot = pool.slots.add(old_cap * pool.slot_stride);
+    let hdr = &mut *(pool.slots as *mut DmPoolBufHeader);
+    let idx = hdr.high_water;
+    hdr.high_water = idx + 1;
+    let slot = dm_pool_slot_ptr(pool, idx as usize);
     let gen: u32 = 1;
     ptr::write_unaligned(slot as *mut u32, gen);
     *slot.add(4) = 1;
@@ -175,19 +218,20 @@ pub unsafe extern "C" fn dm_pool_insert(p: *mut DmPool, elem: *const c_void) -> 
         pool.elem_size,
     );
     pool.len += 1;
-    DmHandle {
-        idx: old_cap as u32,
-        gen,
-    }
+    DmHandle { idx, gen }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_pool_contains(p: *const DmPool, h: DmHandle) -> bool {
     let pool = &*p;
-    if (h.idx as usize) >= pool.cap {
+    if pool.slots.is_null() {
         return false;
     }
-    let slot = pool.slots.add((h.idx as usize) * pool.slot_stride);
+    let hdr = &*(pool.slots as *const DmPoolBufHeader);
+    if h.idx >= hdr.high_water {
+        return false;
+    }
+    let slot = dm_pool_slot_ptr(pool, h.idx as usize);
     if *slot.add(4) == 0 {
         return false;
     }
@@ -201,8 +245,7 @@ pub unsafe extern "C" fn dm_pool_get_ptr(p: *const DmPool, h: DmHandle) -> *mut 
         dm_pool_invalid_abort(h);
     }
     let pool = &*p;
-    pool.slots
-        .add((h.idx as usize) * pool.slot_stride + DM_POOL_HEADER_SIZE) as *mut c_void
+    dm_pool_slot_ptr(pool, h.idx as usize).add(DM_POOL_HEADER_SIZE) as *mut c_void
 }
 
 #[no_mangle]
@@ -211,7 +254,7 @@ pub unsafe extern "C" fn dm_pool_remove(p: *mut DmPool, h: DmHandle) -> bool {
         return false;
     }
     let pool = &mut *p;
-    let slot = pool.slots.add((h.idx as usize) * pool.slot_stride);
+    let slot = dm_pool_slot_ptr(pool, h.idx as usize);
     let mut gen = ptr::read_unaligned(slot as *const u32);
     gen = gen.wrapping_add(1);
     if gen == 0 {
@@ -219,6 +262,9 @@ pub unsafe extern "C" fn dm_pool_remove(p: *mut DmPool, h: DmHandle) -> bool {
     }
     ptr::write_unaligned(slot as *mut u32, gen);
     *slot.add(4) = 0;
+    let hdr = &mut *(pool.slots as *mut DmPoolBufHeader);
+    ptr::write_unaligned(slot.add(8) as *mut u32, hdr.free_head);
+    hdr.free_head = h.idx;
     pool.len -= 1;
     true
 }
@@ -231,7 +277,7 @@ pub unsafe extern "C" fn dm_pool_len(p: *const DmPool) -> usize {
 #[no_mangle]
 pub unsafe extern "C" fn dm_pool_free(p: *mut DmPool) {
     let pool = &mut *p;
-    free(pool.slots as *mut c_void);
+    dme_free(pool.slots);
     pool.slots = ptr::null_mut();
     pool.len = 0;
     pool.cap = 0;
@@ -296,7 +342,7 @@ unsafe fn dm_region_chunk_new(cap: usize) -> *mut DmRegionChunk {
         cap,
         "dm_region_chunk_new",
     );
-    let c = malloc(total) as *mut DmRegionChunk;
+    let c = dme_alloc(total, AllocHint::Scratch) as *mut DmRegionChunk;
     if c.is_null() {
         dm_oom_abort("dm_region_chunk_new");
     }
@@ -327,7 +373,7 @@ fn dm_sanitize_align(align: usize) -> usize {
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_region_new(initial_cap: usize) -> *mut DmRegion {
-    let r = malloc(core::mem::size_of::<DmRegion>()) as *mut DmRegion;
+    let r = dme_alloc(core::mem::size_of::<DmRegion>(), AllocHint::Scratch) as *mut DmRegion;
     if r.is_null() {
         dm_oom_abort("dm_region_new");
     }
@@ -428,8 +474,8 @@ pub unsafe extern "C" fn dm_region_free(r: *mut DmRegion) {
     let mut c = (*r).head;
     while !c.is_null() {
         let next = (*c).next;
-        free(c as *mut c_void);
+        dme_free(c as *mut u8);
         c = next;
     }
-    free(r as *mut c_void);
+    dme_free(r as *mut u8);
 }

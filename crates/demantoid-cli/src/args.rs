@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use demantoid_codegen_llvm::pipeline::{PgoMode, PipelineOptions};
-use demantoid_codegen_llvm::{CodegenOptions, EmitTargets, LtoMode, OptLevel, TargetOs, TargetSpec};
+use demantoid_codegen_llvm::{
+    AllocProfile, CodegenOptions, EmitTargets, LtoMode, OptLevel, TargetOs, TargetSpec,
+};
 
 pub(crate) fn try_parse_bench_flag(
     arg: &str,
@@ -89,6 +91,7 @@ pub(crate) struct OptOverrides {
     auto_parallel: Option<bool>,
     parallel_threshold: Option<i64>,
     runtime_contracts: Option<bool>,
+    alloc_profile: Option<AllocProfile>,
     emit_opt_report: bool,
     emit_llvm: Option<PathBuf>,
     emit_llvm_unopt: Option<PathBuf>,
@@ -206,6 +209,16 @@ impl OptOverrides {
             return Ok(true);
         }
 
+        if let Some(val) = parse_flag_value(args, i, "--alloc-profile")? {
+            let Some(profile) = AllocProfile::from_str(val) else {
+                return Err(format!(
+                    "unsupported `--alloc-profile` value `{val}` (use balanced, low-footprint, throughput, realtime)"
+                ));
+            };
+            self.alloc_profile = Some(profile);
+            return Ok(true);
+        }
+
         if let Some(val) = parse_flag_value(args, i, "--par-threshold")? {
             let parsed = val.parse::<i64>().map_err(|_| {
                 format!("invalid `--par-threshold` value `{val}` (expected non-negative integer)")
@@ -287,6 +300,9 @@ impl OptOverrides {
         }
         if let Some(th) = self.parallel_threshold {
             opts.parallel_threshold = th;
+        }
+        if let Some(ap) = self.alloc_profile {
+            opts.alloc_profile = ap;
         }
         opts.emit_opt_report = self.emit_opt_report;
         opts.link_libs = link_libs;

@@ -467,6 +467,7 @@ impl LlvmCodegen {
             verified_in_bounds: HashSet::new(),
             stack_promoted_arrays: HashMap::new(),
             active_stack_promoted_arrays: HashSet::new(),
+            container_alloc_hints: HashMap::new(),
         };
 
         if !matches!(ret_val.ty, CgTy::Void) {
@@ -1031,6 +1032,10 @@ impl LlvmCodegen {
             .as_ref()
             .map(|i| i.stack_promoted_arrays.clone())
             .unwrap_or_default();
+        let container_alloc_hints = opt_info
+            .as_ref()
+            .map(|i| i.container_alloc_hints.clone())
+            .unwrap_or_default();
 
         let mut fctx = FnEmitCtx {
             fn_name: f.name.clone(),
@@ -1079,7 +1084,22 @@ impl LlvmCodegen {
             verified_in_bounds,
             stack_promoted_arrays,
             active_stack_promoted_arrays: HashSet::new(),
+            container_alloc_hints,
         };
+
+        // Configure DME runtime allocator profile at `main` entry when a non-default profile is chosen.
+        if f.name == "main"
+            && owner.is_none()
+            && self.opts.alloc_profile != AllocProfile::Balanced
+            && !opt_info.as_ref().is_some_and(|i| i.is_no_alloc)
+        {
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_alloc_set_profile(i8 {})",
+                self.opts.alloc_profile.as_u8()
+            )
+            .unwrap();
+        }
 
         // Bind `self` inside impl methods (works for both structs AND primitive/builtin trait impls!)
         if let Some(o) = owner {

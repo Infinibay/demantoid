@@ -13,7 +13,8 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::array::{dm_array_clear, dm_array_push, DmArray};
-use crate::mem::{dm_checked_add_size, dm_grow_cap, dm_oom_abort, realloc};
+use crate::alloc::{dme_realloc, AllocHint};
+use crate::mem::{dm_checked_add_size, dm_grow_cap, dm_oom_abort};
 use crate::os::{errnos, io_err_to_neg_errno};
 use crate::string::{
     dm_str_to_rust_string, dm_string_from_bytes, dm_string_from_rust_str, dm_string_from_static,
@@ -1082,7 +1083,7 @@ pub unsafe extern "C" fn dm_fs_read_bytes(out_u8: *mut DmArray, path: *const DmS
         if data.len() > arr.cap {
             let min_cap = dm_checked_add_size(data.len(), 0, "dm_fs_read_bytes");
             let new_cap = dm_grow_cap(arr.cap, min_cap, data.len(), "dm_fs_read_bytes");
-            let nd = realloc(arr.data as *mut c_void, new_cap) as *mut u8;
+            let nd = dme_realloc(arr.data, new_cap, AllocHint::Growable);
             if nd.is_null() {
                 dm_oom_abort("dm_fs_read_bytes");
             }

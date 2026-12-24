@@ -23,8 +23,11 @@ impl LlvmCodegen {
             }
             StmtKind::TypedLet { name, ty, value } => {
                 let target_ty = self.lower_type(ty, &fctx.subst);
-                if let Some(slot) =
-                    self.try_emit_stack_promoted_array(name, value, Some(&target_ty), fctx)
+                if let Some(slot) = self
+                    .try_emit_stack_promoted_array(name, value, Some(&target_ty), fctx)
+                    .or_else(|| {
+                        self.try_emit_pre_reserved_container(name, value, Some(&target_ty), fctx)
+                    })
                 {
                     fctx.locals.insert(name.clone(), slot);
                     return;
@@ -125,8 +128,13 @@ impl LlvmCodegen {
                         };
                         if let Some(name) = lhs_ident {
                             if !fctx.locals.contains_key(name) {
-                                if let Some(slot) =
-                                    self.try_emit_stack_promoted_array(name, value, None, fctx)
+                                if let Some(slot) = self
+                                    .try_emit_stack_promoted_array(name, value, None, fctx)
+                                    .or_else(|| {
+                                        self.try_emit_pre_reserved_container(
+                                            name, value, None, fctx,
+                                        )
+                                    })
                                 {
                                     fctx.locals.insert(name.to_string(), slot);
                                     return;

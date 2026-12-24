@@ -76,6 +76,7 @@ pub(crate) struct FnEmitCtx {
     pub(crate) verified_in_bounds: HashSet<(String, String)>,
     pub(crate) stack_promoted_arrays: HashMap<String, usize>,
     pub(crate) active_stack_promoted_arrays: HashSet<String>,
+    pub(crate) container_alloc_hints: HashMap<String, demantoid_opt::ContainerAllocHint>,
 }
 
 #[derive(Clone)]

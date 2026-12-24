@@ -119,6 +119,52 @@ impl LtoMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AllocProfile {
+    #[default]
+    Balanced,
+    LowFootprint,
+    Throughput,
+    Realtime,
+}
+
+impl fmt::Display for AllocProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AllocProfile {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "balanced" | "default" => Some(Self::Balanced),
+            "low-footprint" | "low_footprint" | "low" | "compact" => Some(Self::LowFootprint),
+            "throughput" | "high" | "fast" => Some(Self::Throughput),
+            "realtime" | "real-time" | "rt" | "low-latency" => Some(Self::Realtime),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::LowFootprint => "low-footprint",
+            Self::Throughput => "throughput",
+            Self::Realtime => "realtime",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Balanced => 0,
+            Self::LowFootprint => 1,
+            Self::Throughput => 2,
+            Self::Realtime => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OptConfig {
     pub level: OptLevel,
@@ -133,6 +179,7 @@ pub struct OptConfig {
     pub parallel_threshold: i64,
     pub runtime_contracts: bool,
     pub emit_opt_report: bool,
+    pub alloc_profile: AllocProfile,
 }
 
 impl Default for OptConfig {
@@ -167,6 +214,7 @@ impl OptConfig {
             parallel_threshold: 262_144,
             runtime_contracts: true,
             emit_opt_report: false,
+            alloc_profile: AllocProfile::Balanced,
         }
     }
 

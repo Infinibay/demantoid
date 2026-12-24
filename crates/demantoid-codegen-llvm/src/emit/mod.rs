@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use demantoid_ast::*;
 use demantoid_opt::{
-    LtoMode, OptConfig, OptLevel, OptStats, ProgramAnalysis, TargetAbi, TargetArch, TargetOs,
-    TargetSpec,
+    AllocProfile, LtoMode, OptConfig, OptLevel, OptStats, ProgramAnalysis, TargetAbi, TargetArch,
+    TargetOs, TargetSpec,
 };
 use demantoid_typeck::CheckedProgram;
 
@@ -29,6 +29,7 @@ pub struct CodegenOptions {
     pub auto_parallel: bool,
     pub parallel_threshold: i64,
     pub emit_opt_report: bool,
+    pub alloc_profile: AllocProfile,
     pub link_libs: Vec<String>,
     pub link_dirs: Vec<String>,
     pub c_sources: Vec<PathBuf>,
@@ -54,6 +55,7 @@ impl CodegenOptions {
             auto_parallel: cfg.auto_parallel,
             parallel_threshold: cfg.parallel_threshold,
             emit_opt_report: cfg.emit_opt_report,
+            alloc_profile: cfg.alloc_profile,
             link_libs: Vec::new(),
             link_dirs: Vec::new(),
             c_sources: Vec::new(),
@@ -83,6 +85,7 @@ impl CodegenOptions {
             parallel_threshold: self.parallel_threshold,
             runtime_contracts: self.runtime_contracts,
             emit_opt_report: self.emit_opt_report,
+            alloc_profile: self.alloc_profile,
         }
     }
 }
