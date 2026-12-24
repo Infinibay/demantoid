@@ -270,7 +270,7 @@ impl LlvmCodegen {
     pub(crate) fn emit_format_arg_list(&mut self, args: &[(String, CgTy)], fctx: &mut FnEmitCtx) -> Val {
         let buf = self.fresh_tmp();
         writeln!(self.entry_allocas, "  {buf} = alloca %DmString").unwrap();
-        writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {buf})").unwrap();
+        self.emit_string_new(&buf);
         for (idx, (pptr, ty)) in args.iter().enumerate() {
             if idx > 0 {
                 let sep = self.emit_const_dmstr(", ");

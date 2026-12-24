@@ -681,12 +681,7 @@ impl LlvmCodegen {
             match field {
                 "clone" => {
                     let out = self.alloc_agg(&CgTy::DmString);
-                    writeln!(
-                        self.body_ir,
-                        "  call void @dm_rt_string_clone(ptr {}, ptr {})",
-                        out.reg, bval.reg
-                    )
-                    .unwrap();
+                    self.emit_string_clone(&out.reg, &bval.reg);
                     return out;
                 }
                 "push!" if !args.is_empty() => {

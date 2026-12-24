@@ -316,12 +316,7 @@ impl LlvmCodegen {
                                         let (fval, owns_field) =
                                             if matches!(fty, CgTy::DmString) && is_borrowed_lvalue {
                                                 let cloned = self.alloc_agg(&CgTy::DmString);
-                                                writeln!(
-                                                    self.body_ir,
-                                                    "  call void @dm_rt_string_clone(ptr {}, ptr {gep})",
-                                                    cloned.reg
-                                                )
-                                                .unwrap();
+                                                self.emit_string_clone(&cloned.reg, &gep);
                                                 (cloned, true)
                                             } else {
                                                 let v = self.load_slot(&LocalSlot {

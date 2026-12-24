@@ -86,7 +86,7 @@ impl LlvmCodegen {
 
     pub(crate) fn drop_if_fresh_temp_string(&mut self, expr: &Expr, val: &Val, fctx: &FnEmitCtx) {
         if matches!(val.ty, CgTy::DmString) && self.is_fresh_unowned_string_expr(expr, fctx) {
-            writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {})", val.reg).unwrap();
+            self.emit_string_drop(&val.reg);
         }
     }
 

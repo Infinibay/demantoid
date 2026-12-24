@@ -374,8 +374,7 @@ impl LlvmCodegen {
                     )
                     .unwrap();
                 } else {
-                    writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {})", out.reg)
-                        .unwrap();
+                    self.emit_string_new(&out.reg);
                 }
                 return Some(out);
             }

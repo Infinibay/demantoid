@@ -1124,12 +1124,7 @@ impl LlvmCodegen {
         writeln!(self.body_ir, "{keep_l}:").unwrap();
         if matches!(elem_ty, CgTy::DmString) {
             let cloned = self.alloc_agg(&CgTy::DmString);
-            writeln!(
-                self.body_ir,
-                "  call void @dm_rt_string_clone(ptr {}, ptr {eptr})",
-                cloned.reg
-            )
-            .unwrap();
+            self.emit_string_clone(&cloned.reg, &eptr);
             writeln!(
                 self.body_ir,
                 "  call void @dm_array_push(ptr {}, ptr {})",
@@ -1409,12 +1404,7 @@ impl LlvmCodegen {
         writeln!(self.body_ir, "{hit_l}:").unwrap();
         let found_val = if matches!(elem_ty, CgTy::DmString) {
             let cloned = self.alloc_agg(&CgTy::DmString);
-            writeln!(
-                self.body_ir,
-                "  call void @dm_rt_string_clone(ptr {}, ptr {eptr})",
-                cloned.reg
-            )
-            .unwrap();
+            self.emit_string_clone(&cloned.reg, &eptr);
             cloned
         } else {
             self.load_slot(&LocalSlot {
@@ -1680,12 +1670,7 @@ impl LlvmCodegen {
         }
         if matches!(elem_ty, CgTy::DmString) {
             let cloned = self.alloc_agg(&CgTy::DmString);
-            writeln!(
-                self.body_ir,
-                "  call void @dm_rt_string_clone(ptr {}, ptr {eptr})",
-                cloned.reg
-            )
-            .unwrap();
+            self.emit_string_clone(&cloned.reg, &eptr);
             writeln!(
                 self.body_ir,
                 "  call void @dm_array_push(ptr {}, ptr {})",

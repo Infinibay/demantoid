@@ -870,7 +870,7 @@ impl LlvmCodegen {
         };
 
         for tmp_str in post_call_string_drops {
-            writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {tmp_str})").unwrap();
+            self.emit_string_drop(&tmp_str);
         }
 
         if !is_tail {
@@ -895,7 +895,7 @@ impl LlvmCodegen {
             }
             CgTy::Char => {
                 let buf = self.alloc_agg(&CgTy::DmString);
-                writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {})", buf.reg).unwrap();
+                self.emit_string_new(&buf.reg);
                 writeln!(
                     self.body_ir,
                     "  call void @dm_rt_string_push_char(ptr {}, i32 {})",
@@ -910,7 +910,7 @@ impl LlvmCodegen {
                     _ => "@dm_rt_puts_str",
                 };
                 writeln!(self.body_ir, "  call void {rt}(ptr {})", sv.reg).unwrap();
-                writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {})", buf.reg).unwrap();
+                self.emit_string_drop(&buf.reg);
             }
             CgTy::I1 => {
                 let z = self.fresh_tmp();

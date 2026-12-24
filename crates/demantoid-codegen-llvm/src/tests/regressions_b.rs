@@ -609,8 +609,9 @@ end
         .find(|s| s.contains("make_interp("))
         .expect("make_interp define");
     assert!(
-        interp_fn.contains("@dm_rt_string_new("),
-        "InterpolatedString must lower to @dm_rt_string_new, got:\n{interp_fn}"
+        interp_fn.contains("store %DmString zeroinitializer,")
+            && !interp_fn.contains("@dm_rt_string_new("),
+        "short InterpolatedString must inline DmString empty init instead of calling @dm_rt_string_new, got:\n{interp_fn}"
     );
     assert!(
         interp_fn.contains("@dm_rt_string_push_str(")

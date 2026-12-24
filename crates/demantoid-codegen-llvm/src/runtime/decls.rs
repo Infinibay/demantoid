@@ -9,25 +9,25 @@ impl LlvmCodegen {
     pub(crate) fn write_runtime_decls(&self, out: &mut String) -> HashSet<String> {
         let sz = self.opts.target.size_ty();
         let decls = format!(
-            r#"declare void @dm_rt_string_from_static(ptr, ptr, {sz}) #4
-declare void @dm_rt_string_from_bytes(ptr, ptr, {sz}) #10
-declare void @dm_rt_string_new(ptr) #3
-declare void @dm_rt_string_with_capacity(ptr, i64) #10
-declare void @dm_rt_string_push_str(ptr, ptr) #0
-declare void @dm_rt_string_push_byte(ptr, i8) #0
-declare void @dm_rt_string_push_char(ptr, i32) #0
-declare void @dm_rt_string_push_i64(ptr, i64) #0
-declare void @dm_rt_string_push_u64(ptr, i64) #0
-declare void @dm_rt_string_push_i128(ptr, i64, i64) #0
-declare void @dm_rt_string_push_u128(ptr, i64, i64) #0
-declare void @dm_rt_string_push_f64(ptr, double) #0
-declare void @dm_rt_string_push_bool(ptr, i32) #0
-declare void @dm_rt_string_clear(ptr) #9
-declare void @dm_rt_string_reserve(ptr, i64) #0
-declare void @dm_rt_string_truncate(ptr, i64) #0
-declare void @dm_rt_string_as_str(ptr, ptr) #4
-declare void @dm_rt_string_clone(ptr, ptr) #10
-declare void @dm_rt_string_drop(ptr) #9
+            r#"declare void @dm_rt_string_from_static(ptr captures(none), ptr readonly, {sz}) #4
+declare void @dm_rt_string_from_bytes(ptr captures(none), ptr readonly captures(none), {sz}) #12
+declare void @dm_rt_string_new(ptr captures(none)) #3
+declare void @dm_rt_string_with_capacity(ptr captures(none), i64) #12
+declare void @dm_rt_string_push_str(ptr captures(none), ptr readonly captures(none)) #0
+declare void @dm_rt_string_push_byte(ptr captures(none), i8) #12
+declare void @dm_rt_string_push_char(ptr captures(none), i32) #12
+declare void @dm_rt_string_push_i64(ptr captures(none), i64) #12
+declare void @dm_rt_string_push_u64(ptr captures(none), i64) #12
+declare void @dm_rt_string_push_i128(ptr captures(none), i64, i64) #12
+declare void @dm_rt_string_push_u128(ptr captures(none), i64, i64) #12
+declare void @dm_rt_string_push_f64(ptr captures(none), double) #12
+declare void @dm_rt_string_push_bool(ptr captures(none), i32) #12
+declare void @dm_rt_string_clear(ptr captures(none)) #12
+declare void @dm_rt_string_reserve(ptr captures(none), i64) #12
+declare void @dm_rt_string_truncate(ptr captures(none), i64) #12
+declare void @dm_rt_string_as_str(ptr captures(none), ptr readonly) #4
+declare void @dm_rt_string_clone(ptr captures(none), ptr readonly captures(none)) #12
+declare void @dm_rt_string_drop(ptr captures(none)) #12
 declare {sz} @dm_rt_str_len(ptr) #2
 declare i1 @dm_rt_str_is_empty(ptr) #2
 declare i1 @dm_rt_str_is_blank(ptr) #5

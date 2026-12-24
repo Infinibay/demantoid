@@ -847,7 +847,7 @@ impl LlvmCodegen {
 
         let desc_buf = self.fresh_tmp();
         writeln!(self.entry_allocas, "  {desc_buf} = alloca %DmString").unwrap();
-        writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {desc_buf})").unwrap();
+        self.emit_string_new(&desc_buf);
         self.emit_push_formatted_val(&desc_buf, &owned, fctx);
         let desc_dmstr = self.emit_dmstring_as_dmstr(&Val {
             reg: desc_buf.clone(),
@@ -1380,7 +1380,7 @@ impl LlvmCodegen {
                 writeln!(self.body_ir, "{lbl_fail}:").unwrap();
                 let buf = self.fresh_tmp();
                 writeln!(self.entry_allocas, "  {buf} = alloca %DmString").unwrap();
-                writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {buf})").unwrap();
+                self.emit_string_new(&buf);
                 let pfx = self.emit_const_dmstr("expected ");
                 writeln!(self.body_ir, "  call void @dm_rt_string_push_str(ptr {buf}, ptr {})", pfx.reg).unwrap();
                 self.emit_push_formatted_val(&buf, &actual, fctx);

@@ -1599,3 +1599,179 @@ end
     assert_eq!(out_o0, out_o3);
     assert_eq!(out_o3, "16|24|40|123456790|77|501");
 }
+
+#[test]
+fn dmstring_sso_static_fast_paths_and_cow_soundness() {
+    let src = r##"
+module DmStringFastPathTest
+
+def make_empty -> String
+  String.new
+end
+
+def clone_any(s: String) -> String
+  s.clone
+end
+
+def interp_short(n: Int64) -> String
+  "v=#{n}"
+end
+
+def interp_long(n: Int64) -> String
+  "prefix_exceeding_sso_23_bytes_value=#{n}_end"
+end
+
+def test_region -> Int64
+  region do |arena|
+    r1 = arena.alloc_string("region_allocated_string_longer_than_23_bytes")
+    mut r2 = r1.clone
+    r2.push!("_mut")
+    assert r1 == "region_allocated_string_longer_than_23_bytes"
+    assert r2 == "region_allocated_string_longer_than_23_bytes_mut"
+    (r1.len + r2.len).to_i64
+  end
+end
+
+def main -> Int64
+  # 1. Inline String.new (empty SSO: len=0, tag=23)
+  mut e = make_empty()
+  assert e.len == 0_u64
+  assert e == ""
+  e.push!("abc")
+  assert e == "abc" && e.len == 3_u64
+
+  # 2. Static literal clone + drop + COW mutation
+  st = "static_literal_value"
+  mut st_c = clone_any(st)
+  st_c.push!("_x")
+  assert st == "static_literal_value"
+  assert st_c == "static_literal_value_x"
+
+  # 3. SSO boundary (23B -> 24B heap promotion) + clone + drop
+  mut sso = String.new
+  sso.push!("12345678901234567890123")
+  assert sso.len == 23_u64
+  sso_c = sso.clone
+  assert sso_c == "12345678901234567890123"
+  sso.push!("4")
+  assert sso.len == 24_u64
+  assert sso == "123456789012345678901234"
+  assert sso_c == "12345678901234567890123"
+
+  # 4. ARC shared Heap clone + mutate COW (both sides remain valid)
+  mut h1 = String.new
+  h1.push!("heap_shared_payload_0123456789abcdef")
+  mut h2 = h1.clone
+  h3 = h1.clone
+  h2.push!("_diverged")
+  assert h1 == "heap_shared_payload_0123456789abcdef"
+  assert h3 == "heap_shared_payload_0123456789abcdef"
+  assert h2 == "heap_shared_payload_0123456789abcdef_diverged"
+
+  # 5. Self-aliasing push (SSO and Heap)
+  mut self_sso = String.new
+  self_sso.push!("ab")
+  self_sso.push!(self_sso)
+  assert self_sso == "abab"
+  mut self_heap = String.new
+  self_heap.push!("01234567890123456789012345")
+  self_heap.push!(self_heap)
+  assert self_heap == "0123456789012345678901234501234567890123456789012345"
+
+  # 6. Short (<=23B) and Long (>23B) string interpolation
+  s_short = interp_short(42)
+  s_long = interp_long(99)
+  assert s_short == "v=42"
+  assert s_long == "prefix_exceeding_sso_23_bytes_value=99_end"
+
+  # 7. Region string clone, COW mutation, and no-op drop
+  reg_sum = test_region()
+  assert reg_sum == 92
+
+  puts "#{e}|#{st_c.len}|#{sso.len}|#{h2.len}|#{self_heap.len}|#{s_short}|#{s_long.len}|#{reg_sum}"
+  0
+end
+"##;
+
+    let checked = check_str(src).expect("typecheck dmstring fast path ok");
+    let ir_o0 = emit_llvm_ir(
+        &checked,
+        &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+    )
+    .expect("ir o0 ok");
+
+    // 1. String.new emits inline zeroinitializer + tag byte 23, with 0 calls to @dm_rt_string_new
+    assert!(
+        !ir_o0.contains("call void @dm_rt_string_new("),
+        "must not emit any call to @dm_rt_string_new"
+    );
+    let make_empty_ir = ir_o0
+        .split("define ")
+        .find(|s| s.contains("make_empty("))
+        .expect("make_empty define");
+    assert!(
+        make_empty_ir.contains("store %DmString zeroinitializer,")
+            && make_empty_ir.contains("store i8 23,"),
+        "String.new must inline zeroinitializer + SSO empty tag 23, got:\n{make_empty_ir}"
+    );
+
+    // 2. Inline tag check (DM_TAG_HEAP == 129) for clone (memcpy fast path) and drop
+    let clone_any_ir = ir_o0
+        .split("define ")
+        .find(|s| s.contains("clone_any("))
+        .expect("clone_any define");
+    assert!(
+        clone_any_ir.contains("icmp eq i8")
+            && clone_any_ir.contains(", 129")
+            && clone_any_ir.contains("call void @llvm.memcpy.p0.p0.i64(")
+            && clone_any_ir.contains("call void @dm_rt_string_clone("),
+        "String.clone must inline DM_TAG_HEAP (129) check with memcpy fast path, got:\n{clone_any_ir}"
+    );
+    assert!(
+        ir_o0.contains("str_drop_heap") && ir_o0.contains("str_drop_done"),
+        "DmString drop must emit inline DM_TAG_HEAP fast-path branch"
+    );
+
+    // 3. Short vs long interpolation capacity selection
+    let short_ir = ir_o0
+        .split("define ")
+        .find(|s| s.contains("interp_short("))
+        .expect("interp_short define");
+    assert!(
+        short_ir.contains("store %DmString zeroinitializer,")
+            && !short_ir.contains("@dm_rt_string_with_capacity("),
+        "short interpolation must use inline empty SSO init, got:\n{short_ir}"
+    );
+    let long_ir = ir_o0
+        .split("define ")
+        .find(|s| s.contains("interp_long("))
+        .expect("interp_long define");
+    assert!(
+        long_ir.contains("call void @dm_rt_string_with_capacity("),
+        "long interpolation (>23B static literals) must pre-allocate via @dm_rt_string_with_capacity, got:\n{long_ir}"
+    );
+
+    // 4. LLVM 23 captures(none) + #12 memory attributes on dm_rt_string_* decls
+    assert!(ir_o0.contains(
+        "declare void @dm_rt_string_with_capacity(ptr captures(none), i64) #12"
+    ));
+    assert!(ir_o0.contains(
+        "declare void @dm_rt_string_push_str(ptr captures(none), ptr readonly captures(none)) #0"
+    ));
+    assert!(ir_o0.contains(
+        "declare void @dm_rt_string_clone(ptr captures(none), ptr readonly captures(none)) #12"
+    ));
+    assert!(ir_o0.contains("declare void @dm_rt_string_drop(ptr captures(none)) #12"));
+
+    // 5. Identical native execution at -O0 and -O3
+    let out_o0 = compile_and_run_v02(
+        src,
+        CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+    );
+    let out_o3 = compile_and_run_v02(
+        src,
+        CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+    );
+    assert_eq!(out_o0, out_o3);
+    assert_eq!(out_o3, "abc|22|24|45|52|v=42|42|92");
+}

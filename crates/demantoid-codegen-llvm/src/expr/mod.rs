@@ -251,7 +251,29 @@ impl LlvmCodegen {
             }
             ExprKind::InterpolatedString(parts) => {
                 let out = self.alloc_agg(&CgTy::DmString);
-                writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {})", out.reg).unwrap();
+                let mut lit_bytes: usize = 0;
+                let mut dyn_parts: usize = 0;
+                for part in parts {
+                    match part {
+                        StringPart::Literal(lit) => lit_bytes = lit_bytes.saturating_add(lit.len()),
+                        StringPart::Expr(_) => dyn_parts = dyn_parts.saturating_add(1),
+                    }
+                }
+                let sso_max = self.opts.target.ptr_bytes() * 3 - 1;
+                if lit_bytes > sso_max {
+                    let est_cap = i64::try_from(
+                        lit_bytes.saturating_add(dyn_parts.saturating_mul(16)),
+                    )
+                    .unwrap_or(i64::MAX);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_with_capacity(ptr {}, i64 {est_cap})",
+                        out.reg
+                    )
+                    .unwrap();
+                } else {
+                    self.emit_string_new(&out.reg);
+                }
                 self.emit_string_push_interp_parts(&out.reg, parts, fctx);
                 out
             }

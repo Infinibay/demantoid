@@ -82,6 +82,93 @@ impl LlvmCodegen {
         }
     }
 
+    /// Inline `DmString::empty()` initialization (0 runtime calls).
+    /// Layout: 24B (64-bit) / 12B (32-bit) zeroed, with `raw[DM_SSO_MAX] = DM_SSO_MAX`
+    /// (`len = DM_SSO_MAX - tag = 0`, and `raw[0] = 0` NUL terminator).
+    pub(crate) fn emit_string_new(&mut self, out_ptr: &str) {
+        let sz = self.opts.target.size_ty();
+        let sso_max = self.opts.target.ptr_bytes() * 3 - 1;
+        let tag_p = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  store %DmString zeroinitializer, ptr {out_ptr}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {tag_p} = getelementptr inbounds i8, ptr {out_ptr}, {sz} {sso_max}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  store i8 {sso_max}, ptr {tag_p}").unwrap();
+    }
+
+    /// Inline SSO/Static/Region fast-path for `DmString` drop.
+    /// Only `DM_TAG_HEAP` (0x81 = 129) owns a heap allocation requiring `@dm_rt_string_drop`.
+    /// SSO (`<= DM_SSO_MAX`), Static (`0x80`), and Region (`0x82`) are no-ops.
+    pub(crate) fn emit_string_drop(&mut self, ptr: &str) {
+        let sz = self.opts.target.size_ty();
+        let sso_max = self.opts.target.ptr_bytes() * 3 - 1;
+        let tag_p = self.fresh_tmp();
+        let tag = self.fresh_tmp();
+        let is_heap = self.fresh_tmp();
+        let heap_lbl = self.fresh_lbl("str_drop_heap");
+        let done_lbl = self.fresh_lbl("str_drop_done");
+        writeln!(
+            self.body_ir,
+            "  {tag_p} = getelementptr inbounds i8, ptr {ptr}, {sz} {sso_max}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  {tag} = load i8, ptr {tag_p}").unwrap();
+        writeln!(self.body_ir, "  {is_heap} = icmp eq i8 {tag}, 129").unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {is_heap}, label %{heap_lbl}, label %{done_lbl}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "{heap_lbl}:").unwrap();
+        writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {ptr})").unwrap();
+        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+    }
+
+    /// Inline SSO/Static/Region fast-path for `DmString` clone.
+    /// For non-Heap tags (`tag != DM_TAG_HEAP` / 129: SSO, Static, Region), clone is a
+    /// plain bitwise `DmString` copy (24B on 64-bit, 12B on 32-bit) with no atomics or runtime call.
+    /// Only `DM_TAG_HEAP` (129) calls `@dm_rt_string_clone` to increment the ARC refcount.
+    pub(crate) fn emit_string_clone(&mut self, dst: &str, src: &str) {
+        let sz = self.opts.target.size_ty();
+        let sso_max = self.opts.target.ptr_bytes() * 3 - 1;
+        let tag_p = self.fresh_tmp();
+        let tag = self.fresh_tmp();
+        let is_heap = self.fresh_tmp();
+        let heap_lbl = self.fresh_lbl("str_clone_heap");
+        let fast_lbl = self.fresh_lbl("str_clone_fast");
+        let done_lbl = self.fresh_lbl("str_clone_done");
+        writeln!(
+            self.body_ir,
+            "  {tag_p} = getelementptr inbounds i8, ptr {src}, {sz} {sso_max}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  {tag} = load i8, ptr {tag_p}").unwrap();
+        writeln!(self.body_ir, "  {is_heap} = icmp eq i8 {tag}, 129").unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {is_heap}, label %{heap_lbl}, label %{fast_lbl}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "{heap_lbl}:").unwrap();
+        writeln!(
+            self.body_ir,
+            "  call void @dm_rt_string_clone(ptr {dst}, ptr {src})"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+        writeln!(self.body_ir, "{fast_lbl}:").unwrap();
+        self.emit_memcpy(dst, src, &CgTy::DmString);
+        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+    }
+
     pub(crate) fn emit_drop_call(&mut self, ptr: &str, ty: &CgTy) {
         let mut visiting = HashSet::new();
         self.emit_drop_call_inner(ptr, ty, &mut visiting);
@@ -90,7 +177,7 @@ impl LlvmCodegen {
     pub(crate) fn emit_drop_call_inner(&mut self, ptr: &str, ty: &CgTy, visiting: &mut HashSet<String>) {
         match ty {
             CgTy::DmString => {
-                writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {ptr})").unwrap();
+                self.emit_string_drop(ptr);
             }
             CgTy::DmArray(elem) => {
                 if self.is_droppable_inner(elem, visiting) {
@@ -478,11 +565,7 @@ impl LlvmCodegen {
         let sz = self.opts.target.size_ty();
         match ty {
             CgTy::DmString => {
-                writeln!(
-                    self.body_ir,
-                    "  call void @dm_rt_string_clone(ptr {dst}, ptr {src})"
-                )
-                .unwrap();
+                self.emit_string_clone(dst, src);
             }
             CgTy::DmArray(elem_ty) => {
                 let len = self.fresh_tmp();
