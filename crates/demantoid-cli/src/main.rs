@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use demantoid_ast::{Diagnostic, FnBody, Item, ItemKind};
+use demantoid_codegen_llvm::pipeline::{self, PgoMode, PipelineOptions};
 use demantoid_codegen_llvm::{
     compile_to_native_full, resolve_rust_runtime_lib, CodegenOptions, EmitTargets, LtoMode,
     OptLevel, OptStats, TargetOs, TargetSpec,
@@ -530,6 +531,10 @@ struct OptOverrides {
     emit_llvm_unopt: Option<PathBuf>,
     emit_bc: Option<PathBuf>,
     emit_asm: Option<PathBuf>,
+    pgo_gen: bool,
+    pgo_use: Option<PathBuf>,
+    emit_relocs: bool,
+    rt_lto: bool,
 }
 
 impl OptOverrides {
@@ -573,6 +578,24 @@ impl OptOverrides {
             }
             "--opt-report" => {
                 self.emit_opt_report = true;
+                *i += 1;
+                return Ok(true);
+            }
+            "--pgo-gen" => {
+                if self.pgo_use.is_some() {
+                    return Err("cannot combine `--pgo-gen` and `--pgo-use`".to_string());
+                }
+                self.pgo_gen = true;
+                *i += 1;
+                return Ok(true);
+            }
+            "--emit-relocs" => {
+                self.emit_relocs = true;
+                *i += 1;
+                return Ok(true);
+            }
+            "--rt-lto" => {
+                self.rt_lto = true;
                 *i += 1;
                 return Ok(true);
             }
@@ -630,6 +653,17 @@ impl OptOverrides {
                 ));
             }
             self.parallel_threshold = Some(parsed);
+            return Ok(true);
+        }
+
+        if let Some(val) = parse_flag_value(args, i, "--pgo-use")? {
+            if self.pgo_gen {
+                return Err("cannot combine `--pgo-gen` and `--pgo-use`".to_string());
+            }
+            if val.trim().is_empty() {
+                return Err("option `--pgo-use` requires a profile path".to_string());
+            }
+            self.pgo_use = Some(PathBuf::from(val));
             return Ok(true);
         }
 
@@ -705,6 +739,22 @@ impl OptOverrides {
             emit_llvm_unopt: self.emit_llvm_unopt.as_deref(),
             emit_bc: self.emit_bc.as_deref(),
             emit_asm: self.emit_asm.as_deref(),
+        }
+    }
+
+    fn to_pipeline_options(&self) -> PipelineOptions {
+        let env_opts = PipelineOptions::from_env();
+        let pgo_mode = if self.pgo_gen {
+            PgoMode::Generate
+        } else if let Some(ref path) = self.pgo_use {
+            PgoMode::Use(path.clone())
+        } else {
+            PgoMode::None
+        };
+        PipelineOptions {
+            pgo_mode,
+            emit_relocs: self.emit_relocs,
+            rt_bitcode_lto: self.rt_lto || env_opts.rt_bitcode_lto,
         }
     }
 }
@@ -870,8 +920,11 @@ fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -
         c_sources,
     );
     let emit = opt_overrides.emit_targets(&out_path);
+    let pipeline_opts = opt_overrides.to_pipeline_options();
 
-    match compile_to_native_full(&checked, &opts, rt, &emit) {
+    match pipeline::with_pipeline_options(pipeline_opts, || {
+        compile_to_native_full(&checked, &opts, rt, &emit)
+    }) {
         Ok(stats) => {
             println!(
                 "BUILT {} -> {} (target={}, opt={}, lto={})",
@@ -1014,8 +1067,11 @@ fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> 
         c_sources,
     );
     let emit = opt_overrides.emit_targets(&tmp_bin);
+    let pipeline_opts = opt_overrides.to_pipeline_options();
 
-    let stats = match compile_to_native_full(&checked, &opts, rt, &emit) {
+    let stats = match pipeline::with_pipeline_options(pipeline_opts, || {
+        compile_to_native_full(&checked, &opts, rt, &emit)
+    }) {
         Ok(s) => s,
         Err(diags) => {
             render_errors(&path, &diags);
@@ -2564,13 +2620,14 @@ fn print_usage() {
     println!("  dm verify <file.dm> [--target <triple|arch|os>] [--os <os>] [--test] [--emit-cert <dir>]");
     println!("                      [--lock-specs <f>] [--check-lock <f>]");
     println!("                                              Prove verified/total contracts via native Demantoid verifier");
-    println!("  dm build  <file.dm> [-o <out>] [--target <triple|arch|os>] [--os <linux|macos|windows|freebsd|wasi>] [--test]");
+    println!("  dm build  <file.dm> [-o <out>] [--target <triple|arch|os>] [--os <linux|macos|windows|freebsd|wasi>] [--test] [--bench[=<name>]]");
     println!("                      [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified]");
     println!("                      [--cpu <cpu>] [--features <+f1,+f2,...>] [--lto none|thin|full]");
     println!("                      [--fast-math] [--auto-parallel | --no-auto-parallel]");
     println!("                      [--par-threshold <n>] [--runtime-contracts | --no-runtime-contracts] [--opt-report]");
     println!("                      [--emit-llvm <f.ll>] [--emit-llvm-unopt <f.ll>]");
     println!("                      [--emit-bc <f.bc>] [--emit-asm <f.s>]");
+    println!("                      [--pgo-gen | --pgo-use <profile>] [--emit-relocs] [--rt-lto]");
     println!("                      [-l <lib>] [-L <dir>] [--c-src <file.c>]");
     println!("                                              Compile to native binary/object via LLVM 23 (default -O2)");
     println!("  dm run    <file.dm> [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified]");
@@ -2811,5 +2868,50 @@ mod tests {
             "multiline raw string was corrupted:\n{out}"
         );
         assert!(out.ends_with("  s\nend\n"), "indent drifted after multiline strings:\n{out}");
+    }
+
+    #[test]
+    fn parse_pgo_bolt_and_rt_lto_flags() {
+        // --pgo-gen + --emit-relocs + --rt-lto
+        let args = to_strings(&["-O3", "--pgo-gen", "--emit-relocs", "--rt-lto"]);
+        let mut ov = OptOverrides::default();
+        let mut i = 0;
+        while i < args.len() {
+            assert!(ov.try_parse_arg(&args, &mut i, true).unwrap());
+        }
+        let p = ov.to_pipeline_options();
+        assert_eq!(p.pgo_mode, PgoMode::Generate);
+        assert!(p.emit_relocs);
+        assert!(p.rt_bitcode_lto);
+
+        // --pgo-use=<path>
+        let args_use = to_strings(&["--pgo-use=bench.profdata", "--emit-relocs"]);
+        let mut ov_use = OptOverrides::default();
+        let mut j = 0;
+        while j < args_use.len() {
+            assert!(ov_use.try_parse_arg(&args_use, &mut j, true).unwrap());
+        }
+        let p_use = ov_use.to_pipeline_options();
+        assert_eq!(p_use.pgo_mode, PgoMode::Use(PathBuf::from("bench.profdata")));
+        assert!(p_use.emit_relocs);
+
+        // --pgo-use <path> (space-separated)
+        let args_use2 = to_strings(&["--pgo-use", "raw.profraw"]);
+        let mut ov_use2 = OptOverrides::default();
+        let mut k = 0;
+        while k < args_use2.len() {
+            assert!(ov_use2.try_parse_arg(&args_use2, &mut k, true).unwrap());
+        }
+        assert_eq!(
+            ov_use2.to_pipeline_options().pgo_mode,
+            PgoMode::Use(PathBuf::from("raw.profraw"))
+        );
+
+        // Combining --pgo-gen and --pgo-use must be rejected
+        let conflict = to_strings(&["--pgo-gen", "--pgo-use=a.profdata"]);
+        let mut ov_conflict = OptOverrides::default();
+        let mut m = 0;
+        assert!(ov_conflict.try_parse_arg(&conflict, &mut m, true).unwrap());
+        assert!(ov_conflict.try_parse_arg(&conflict, &mut m, true).is_err());
     }
 }

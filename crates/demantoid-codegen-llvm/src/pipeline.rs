@@ -8,6 +8,7 @@
 //! 4. Middle-end IR optimization via LLVM 23 `opt` across all 6 supported architectures.
 //! 5. Target machine codegen via `llc` (assembly or object file) and native linking via `clang`.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,7 +20,73 @@ use demantoid_opt::{LtoMode, OptConfig, OptLevel, OptStats, TargetArch, TargetOs
 
 static PIPELINE_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 static HAS_LLD: OnceLock<bool> = OnceLock::new();
+static HAS_BOLT: OnceLock<bool> = OnceLock::new();
+static HAS_PGO_RUNTIME: OnceLock<bool> = OnceLock::new();
+static SYSTEM_LLVM_MAJOR: OnceLock<Option<u32>> = OnceLock::new();
+static RUSTC_LLVM_MAJOR: OnceLock<Option<u32>> = OnceLock::new();
 static RT_BUILD_MU: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static ACTIVE_PIPELINE_OPTIONS: RefCell<Option<PipelineOptions>> = const { RefCell::new(None) };
+}
+
+/// Profile-Guided Optimization (PGO) mode for LLVM 23 middle-end optimization.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PgoMode {
+    /// Standard compilation without PGO instrumentation or profile consumption.
+    #[default]
+    None,
+    /// Instrument IR with `pgo-instr-gen-pipeline` and link the Clang profile runtime.
+    Generate,
+    /// Optimize IR with `pgo-instr-use-pipeline` using a `.profdata` or `.profraw` profile.
+    Use(PathBuf),
+}
+
+/// Pipeline-level PGO, BOLT relocation emission, and cross-language runtime bitcode LTO options.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PipelineOptions {
+    pub pgo_mode: PgoMode,
+    /// Pass `-Wl,--emit-relocs` at link time for post-link `llvm-bolt` optimization.
+    pub emit_relocs: bool,
+    /// Enable cross-language bitcode LTO with `libdemantoid_rt.bc` when LLVM versions match.
+    pub rt_bitcode_lto: bool,
+}
+
+impl PipelineOptions {
+    /// Constructs default pipeline options, reading `DEMANTOID_RT_LTO` from the environment.
+    pub fn from_env() -> Self {
+        let rt_bitcode_lto = std::env::var("DEMANTOID_RT_LTO")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        Self {
+            pgo_mode: PgoMode::None,
+            emit_relocs: false,
+            rt_bitcode_lto,
+        }
+    }
+}
+
+/// Executes `f` with `opts` active for any [`run_llvm_pipeline`] calls on the current thread.
+pub fn with_pipeline_options<T>(opts: PipelineOptions, f: impl FnOnce() -> T) -> T {
+    struct ResetGuard(Option<PipelineOptions>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            ACTIVE_PIPELINE_OPTIONS.with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
+
+    let prev = ACTIVE_PIPELINE_OPTIONS.with(|cell| cell.borrow_mut().replace(opts));
+    let _guard = ResetGuard(prev);
+    f()
+}
 
 fn rt_lib_filename() -> &'static str {
     if cfg!(all(windows, target_env = "msvc")) {
@@ -181,6 +248,140 @@ pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf
     None
 }
 
+/// Parses the LLVM major version number from `opt --version` or `rustc --version --verbose` output.
+pub fn parse_llvm_major_version(version_output: &str) -> Option<u32> {
+    for line in version_output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find("llvm version") {
+            let rest = &line[pos + "llvm version".len()..];
+            let trimmed = rest.trim_start_matches([':', ' ', '\t']);
+            let major_str: String = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(major) = major_str.parse::<u32>() {
+                return Some(major);
+            }
+        }
+    }
+    None
+}
+
+/// Returns the major LLVM version of the system `opt` binary, if available.
+pub fn system_llvm_major_version() -> Option<u32> {
+    *SYSTEM_LLVM_MAJOR.get_or_init(|| {
+        let out = Command::new("opt").arg("--version").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_llvm_major_version(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+/// Returns the major LLVM version backing the installed `rustc`, if available.
+pub fn rustc_llvm_major_version() -> Option<u32> {
+    *RUSTC_LLVM_MAJOR.get_or_init(|| {
+        let out = Command::new("rustc")
+            .args(["--version", "--verbose"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_llvm_major_version(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+/// Returns `true` when system `opt` and `rustc` share the same LLVM major version,
+/// making cross-language Rust/Demantoid bitcode LTO safe to attempt.
+pub fn llvm_versions_compatible_for_rt_lto() -> bool {
+    matches!(
+        (system_llvm_major_version(), rustc_llvm_major_version()),
+        (Some(sys), Some(rc)) if sys == rc
+    )
+}
+
+/// Locates a fresh, LLVM-version-compatible `libdemantoid_rt.bc` bitcode archive for
+/// cross-language LTO, returning `None` to trigger seamless fallback to native `libdemantoid_rt.a`.
+pub fn resolve_rust_runtime_bitcode(workspace_hint: Option<&Path>) -> Option<PathBuf> {
+    if !llvm_versions_compatible_for_rt_lto() {
+        return None;
+    }
+
+    if let Ok(override_path) = std::env::var("DM_RT_BC") {
+        let p = PathBuf::from(override_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    const BC_NAME: &str = "libdemantoid_rt.bc";
+
+    if let Some(root) = find_workspace_root(workspace_hint) {
+        let src_mtime = newest_rt_source_mtime(&root);
+        let candidates = [
+            root.join("target").join("release").join(BC_NAME),
+            root.join("target")
+                .join("dm-rt-cache")
+                .join("release")
+                .join(BC_NAME),
+            root.join("target")
+                .join("release")
+                .join("deps")
+                .join("demantoid_rt.bc"),
+        ];
+        let mut best: Option<(SystemTime, PathBuf)> = None;
+        for cand in candidates {
+            if cand.is_file() {
+                let mtime = std::fs::metadata(&cand)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                if mtime < src_mtime {
+                    continue;
+                }
+                let replace = match &best {
+                    None => true,
+                    Some((best_t, _)) => mtime > *best_t,
+                };
+                if replace {
+                    best = Some((mtime, cand));
+                }
+            }
+        }
+        if let Some((_, path)) = best {
+            return Some(path);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join(BC_NAME);
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_rust_runtime_bitcode_for_runtime(runtime_lib_path: &Path) -> Option<PathBuf> {
+    if !llvm_versions_compatible_for_rt_lto() {
+        return None;
+    }
+    if let Ok(override_path) = std::env::var("DM_RT_BC") {
+        let p = PathBuf::from(override_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let sibling = runtime_lib_path.with_file_name("libdemantoid_rt.bc");
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    resolve_rust_runtime_bitcode(runtime_lib_path.parent())
+}
+
 /// Link-time inputs: Demantoid C runtime, additional C/object inputs, and libraries.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
@@ -335,6 +536,97 @@ fn has_lld() -> bool {
             .output()
             .is_ok_and(|o| o.status.success())
     })
+}
+
+/// Returns `true` if `llvm-bolt` is installed and executable on the host.
+pub fn has_bolt() -> bool {
+    *HAS_BOLT.get_or_init(|| {
+        Command::new("llvm-bolt")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+/// Returns `true` if the Clang PGO profile runtime (`libclang_rt.profile.a`) is installed.
+pub fn has_pgo_runtime() -> bool {
+    *HAS_PGO_RUNTIME.get_or_init(|| {
+        let Ok(out) = Command::new("clang")
+            .arg("--print-file-name=libclang_rt.profile.a")
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let path_str = String::from_utf8_lossy(&out.stdout);
+        let trimmed = path_str.trim();
+        !trimmed.is_empty() && Path::new(trimmed).is_file()
+    })
+}
+
+/// Builds the LLVM 23 `opt` CLI flags for Profile-Guided Optimization.
+pub fn pgo_opt_args(pgo_mode: &PgoMode, resolved_profile: Option<&Path>) -> Vec<String> {
+    match pgo_mode {
+        PgoMode::None => Vec::new(),
+        PgoMode::Generate => vec!["--pgo-kind=pgo-instr-gen-pipeline".to_string()],
+        PgoMode::Use(path) => {
+            let prof = resolved_profile.unwrap_or(path.as_path());
+            vec![
+                "--pgo-kind=pgo-instr-use-pipeline".to_string(),
+                format!("--profile-file={}", prof.display()),
+            ]
+        }
+    }
+}
+
+/// Builds the `clang` link-time flags for PGO runtime linking and BOLT relocation emission.
+pub fn pgo_and_bolt_link_args(
+    pgo_mode: &PgoMode,
+    emit_relocs: bool,
+    target_os: TargetOs,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if matches!(pgo_mode, PgoMode::Generate) {
+        args.push("-fprofile-instr-generate".to_string());
+    }
+    if emit_relocs && matches!(target_os, TargetOs::Linux | TargetOs::Freebsd) {
+        args.push("-Wl,--emit-relocs".to_string());
+    }
+    args
+}
+
+fn resolve_pgo_profile_file(
+    path: &Path,
+    temps: &mut TempFileGuard,
+) -> Result<PathBuf, Vec<Diagnostic>> {
+    if !path.is_file() {
+        return Err(diag(format!(
+            "PGO profile file `{}` does not exist",
+            path.display()
+        )));
+    }
+    let is_profraw = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("profraw"));
+    if is_profraw {
+        let merged = temps.make_temp("dm_pgo", "profdata");
+        let mut merge_cmd = Command::new("llvm-profdata");
+        merge_cmd
+            .arg("merge")
+            .arg(format!("-output={}", merged.display()))
+            .arg(path);
+        run_tool(
+            "llvm-profdata",
+            &mut merge_cmd,
+            &format!("merge raw PGO profile `{}`", path.display()),
+        )?;
+        Ok(merged)
+    } else {
+        Ok(path.to_path_buf())
+    }
 }
 
 fn is_generic_cpu(cpu: &str) -> bool {
@@ -593,6 +885,22 @@ pub fn run_llvm_pipeline(
     emit: &EmitTargets<'_>,
     stats: &mut OptStats,
 ) -> Result<(), Vec<Diagnostic>> {
+    let pipeline_opts = ACTIVE_PIPELINE_OPTIONS
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(PipelineOptions::from_env);
+    run_llvm_pipeline_with_options(raw_ir, opt_cfg, link_cfg, emit, &pipeline_opts, stats)
+}
+
+/// Runs the complete LLVM 23 optimization, PGO, BOLT relocs, cross-language bitcode LTO,
+/// codegen, and linking pipeline with explicit [`PipelineOptions`].
+pub fn run_llvm_pipeline_with_options(
+    raw_ir: &str,
+    opt_cfg: &OptConfig,
+    link_cfg: &LinkConfig,
+    emit: &EmitTargets<'_>,
+    pipeline_opts: &PipelineOptions,
+    stats: &mut OptStats,
+) -> Result<(), Vec<Diagnostic>> {
     validate_link_inputs(link_cfg)?;
     let mut temps = TempFileGuard::new();
 
@@ -638,7 +946,7 @@ pub fn run_llvm_pipeline(
     let use_fast_math = opt_cfg.fast_math || opt_cfg.level.is_fast_math();
 
     // -------------------------------------------------------------------------
-    // Stage 3: Full-LTO User C Source Bitcode Linking (Rust runtime is linked as staticlib)
+    // Stage 3: Full-LTO User C Source Bitcode Linking + Optional Rust Runtime Bitcode LTO
     // -------------------------------------------------------------------------
     let mut c_sources_linked_in_ir = vec![false; link_cfg.c_sources.len()];
     let mut opt_input_path = raw_ll_path.clone();
@@ -678,9 +986,41 @@ pub fn run_llvm_pipeline(
         }
     }
 
+    // Optional cross-language bitcode LTO with `libdemantoid_rt.bc` when enabled and
+    // LLVM major versions match; automatically falls back to native `libdemantoid_rt.a`.
+    if pipeline_opts.rt_bitcode_lto
+        && opt_cfg.target_spec().supports_native_host_link()
+        && opt_cfg.lto != LtoMode::None
+        && opt_cfg.level != OptLevel::O0
+    {
+        if let Some(rt_bc) = resolve_rust_runtime_bitcode_for_runtime(&link_cfg.runtime_c_path) {
+            let merged_rt_bc = temps.make_temp("dm_rt_lto", "bc");
+            let mut rt_link_cmd = Command::new("llvm-link");
+            rt_link_cmd
+                .arg(&opt_input_path)
+                .arg(&rt_bc)
+                .arg("-o")
+                .arg(&merged_rt_bc);
+            if run_tool(
+                "llvm-link",
+                &mut rt_link_cmd,
+                "merge Demantoid IR with demantoid-rt bitcode",
+            )
+            .is_ok()
+            {
+                opt_input_path = merged_rt_bc;
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Stage 4: LLVM 23 Middle-End IR Optimizer (`opt`) — All 6 Architectures
     // -------------------------------------------------------------------------
+    let resolved_pgo_profile = match &pipeline_opts.pgo_mode {
+        PgoMode::Use(path) => Some(resolve_pgo_profile_file(path, &mut temps)?),
+        PgoMode::None | PgoMode::Generate => None,
+    };
+
     let has_main = ir_defines_main(raw_ir);
     let has_unlinked_c_sources = c_sources_linked_in_ir.iter().any(|&linked| !linked);
     let can_internalize = opt_cfg.target_spec().supports_native_host_link()
@@ -689,9 +1029,15 @@ pub fn run_llvm_pipeline(
         && has_main
         && !has_unlinked_c_sources;
 
-    let codegen_input_path: PathBuf = if let Some(pass_pipeline) =
-        build_opt_pipeline(opt_cfg.level, can_internalize)
-    {
+    let selected_pipeline = build_opt_pipeline(opt_cfg.level, can_internalize).or_else(|| {
+        if pipeline_opts.pgo_mode != PgoMode::None {
+            Some("default<O1>")
+        } else {
+            None
+        }
+    });
+
+    let codegen_input_path: PathBuf = if let Some(pass_pipeline) = selected_pipeline {
         let opt_bc = temps.make_temp("dm_opt", "bc");
         let opt_start = Instant::now();
 
@@ -703,6 +1049,9 @@ pub fn run_llvm_pipeline(
         }
         if can_internalize && pass_pipeline.starts_with("internalize") {
             opt_cmd.arg("-internalize-public-api-list=main");
+        }
+        for pgo_arg in pgo_opt_args(&pipeline_opts.pgo_mode, resolved_pgo_profile.as_deref()) {
+            opt_cmd.arg(pgo_arg);
         }
         opt_cmd.arg(format!("-mtriple={}", opt_cfg.target_spec().triple()));
         if !is_generic_cpu(&cpu) {
@@ -820,6 +1169,13 @@ pub fn run_llvm_pipeline(
         link_cmd.arg(format!("--target={}", spec.triple()));
         if matches!(spec.os, TargetOs::Linux | TargetOs::Freebsd) && has_lld() {
             link_cmd.arg("-fuse-ld=lld");
+        }
+        for flag in pgo_and_bolt_link_args(
+            &pipeline_opts.pgo_mode,
+            pipeline_opts.emit_relocs,
+            spec.os,
+        ) {
+            link_cmd.arg(flag);
         }
         link_cmd.arg(&obj_path);
 
@@ -1137,5 +1493,236 @@ entry:
         let run = Command::new(&bin).output().expect("execute binary");
         assert!(run.status.success());
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "45");
+    }
+
+    #[test]
+    fn pgo_opt_args_and_bolt_link_args() {
+        assert!(pgo_opt_args(&PgoMode::None, None).is_empty());
+        assert_eq!(
+            pgo_opt_args(&PgoMode::Generate, None),
+            vec!["--pgo-kind=pgo-instr-gen-pipeline"]
+        );
+        let prof = PathBuf::from("/tmp/example.profdata");
+        assert_eq!(
+            pgo_opt_args(&PgoMode::Use(prof.clone()), Some(&prof)),
+            vec![
+                "--pgo-kind=pgo-instr-use-pipeline",
+                "--profile-file=/tmp/example.profdata",
+            ]
+        );
+
+        assert!(pgo_and_bolt_link_args(&PgoMode::None, false, TargetOs::Linux).is_empty());
+        assert_eq!(
+            pgo_and_bolt_link_args(&PgoMode::Generate, false, TargetOs::Linux),
+            vec!["-fprofile-instr-generate"]
+        );
+        assert_eq!(
+            pgo_and_bolt_link_args(&PgoMode::None, true, TargetOs::Linux),
+            vec!["-Wl,--emit-relocs"]
+        );
+        assert_eq!(
+            pgo_and_bolt_link_args(&PgoMode::Generate, true, TargetOs::Freebsd),
+            vec!["-fprofile-instr-generate", "-Wl,--emit-relocs"]
+        );
+        // Non-ELF targets do not emit GNU/ELF `--emit-relocs`
+        assert!(pgo_and_bolt_link_args(&PgoMode::None, true, TargetOs::Macos).is_empty());
+        assert!(pgo_and_bolt_link_args(&PgoMode::None, true, TargetOs::Windows).is_empty());
+
+        // `has_bolt()` must never panic regardless of whether llvm-bolt is installed
+        let _ = has_bolt();
+    }
+
+    #[test]
+    fn llvm_major_version_parsing_and_rt_bitcode_fallback() {
+        assert_eq!(
+            parse_llvm_major_version("LLVM (http://llvm.org/):\n  LLVM version 23.1.7\n"),
+            Some(23)
+        );
+        assert_eq!(
+            parse_llvm_major_version("rustc 1.100.1\nLLVM version: 23.1.5\n"),
+            Some(23)
+        );
+        assert_eq!(parse_llvm_major_version("no version here"), None);
+        assert!(system_llvm_major_version().is_some());
+
+        // Even with rt_bitcode_lto enabled and no libdemantoid_rt.bc present, pipeline falls back
+        // seamlessly to native libdemantoid_rt.a.
+        let ir = r#"target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @dm_puts_i64(i64)
+
+define i32 @main() {
+entry:
+  call void @dm_puts_i64(i64 123)
+  ret i32 0
+}
+"#;
+        let mut guard = TempFileGuard::new();
+        let bin = guard.make_temp("dm_rt_lto_fallback", "out");
+        let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let pipe_opts = PipelineOptions {
+            pgo_mode: PgoMode::None,
+            emit_relocs: false,
+            rt_bitcode_lto: true,
+        };
+        let emit = EmitTargets {
+            output_path: &bin,
+            ..Default::default()
+        };
+        let mut stats = OptStats::default();
+        run_llvm_pipeline_with_options(ir, &cfg, &empty_link_cfg(), &emit, &pipe_opts, &mut stats)
+            .expect("rt_bitcode_lto should fall back cleanly to native staticlib");
+
+        let run = Command::new(&bin).output().expect("execute binary");
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "123");
+    }
+
+    #[test]
+    fn end_to_end_pgo_generate_merge_use_and_emit_relocs() {
+        if !has_pgo_runtime() {
+            // Gracefully skip on hosts without compiler-rt profile library installed.
+            return;
+        }
+
+        let ir = r#"target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @dm_puts_i64(i64)
+
+define i64 @branchy(i64 %x) {
+entry:
+  %c = icmp sgt i64 %x, 0
+  br i1 %c, label %pos, label %neg
+pos:
+  %a = add i64 %x, 1
+  ret i64 %a
+neg:
+  %b = sub i64 0, %x
+  ret i64 %b
+}
+
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %loop ]
+  %v = call i64 @branchy(i64 %i)
+  %acc2 = add i64 %acc, %v
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, 100
+  br i1 %done, label %exit, label %loop
+exit:
+  call void @dm_puts_i64(i64 %acc2)
+  ret i32 0
+}
+"#;
+        let mut guard = TempFileGuard::new();
+        let gen_bin = guard.make_temp("dm_pgo_gen", "out");
+        let profraw = guard.make_temp("dm_pgo", "profraw");
+        let profdata = guard.make_temp("dm_pgo_explicit", "profdata");
+        let use_bin_raw = guard.make_temp("dm_pgo_use_raw", "out");
+        let use_bin_data = guard.make_temp("dm_pgo_use_data", "out");
+        let use_ll = guard.make_temp("dm_pgo_use", "ll");
+
+        let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+
+        // 1. Build instrumented binary (`PgoMode::Generate`)
+        let gen_opts = PipelineOptions {
+            pgo_mode: PgoMode::Generate,
+            emit_relocs: false,
+            rt_bitcode_lto: false,
+        };
+        let mut stats = OptStats::default();
+        run_llvm_pipeline_with_options(
+            ir,
+            &cfg,
+            &empty_link_cfg(),
+            &EmitTargets {
+                output_path: &gen_bin,
+                ..Default::default()
+            },
+            &gen_opts,
+            &mut stats,
+        )
+        .expect("PGO generate build should succeed");
+
+        // 2. Run instrumented binary to produce `.profraw`
+        let run_gen = Command::new(&gen_bin)
+            .env("LLVM_PROFILE_FILE", &profraw)
+            .output()
+            .expect("execute PGO instrumented binary");
+        assert!(run_gen.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_gen.stdout).trim(), "5049");
+        assert!(profraw.is_file(), "expected .profraw to be written");
+
+        // 3. Recompile directly from `.profraw` (auto-merged via llvm-profdata) + `--emit-relocs`
+        let use_raw_opts = PipelineOptions {
+            pgo_mode: PgoMode::Use(profraw.clone()),
+            emit_relocs: true,
+            rt_bitcode_lto: false,
+        };
+        let mut use_raw_stats = OptStats::default();
+        run_llvm_pipeline_with_options(
+            ir,
+            &cfg,
+            &empty_link_cfg(),
+            &EmitTargets {
+                output_path: &use_bin_raw,
+                emit_llvm: Some(&use_ll),
+                ..Default::default()
+            },
+            &use_raw_opts,
+            &mut use_raw_stats,
+        )
+        .expect("PGO use from .profraw with --emit-relocs should succeed");
+
+        let opt_ir = std::fs::read_to_string(&use_ll).expect("read PGO-optimized IR");
+        assert!(
+            opt_ir.contains("!prof") && opt_ir.contains("function_entry_count"),
+            "expected PGO profile metadata in optimized IR"
+        );
+
+        let run_use_raw = Command::new(&use_bin_raw)
+            .output()
+            .expect("execute PGO-optimized binary");
+        assert!(run_use_raw.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_use_raw.stdout).trim(), "5049");
+
+        // 4. Also verify explicit `llvm-profdata merge` -> `.profdata` -> `PgoMode::Use`
+        let merge_out = Command::new("llvm-profdata")
+            .arg("merge")
+            .arg(format!("-output={}", profdata.display()))
+            .arg(&profraw)
+            .output()
+            .expect("run llvm-profdata merge");
+        assert!(merge_out.status.success());
+
+        let use_data_opts = PipelineOptions {
+            pgo_mode: PgoMode::Use(profdata),
+            emit_relocs: true,
+            rt_bitcode_lto: false,
+        };
+        let mut use_data_stats = OptStats::default();
+        run_llvm_pipeline_with_options(
+            ir,
+            &cfg,
+            &empty_link_cfg(),
+            &EmitTargets {
+                output_path: &use_bin_data,
+                ..Default::default()
+            },
+            &use_data_opts,
+            &mut use_data_stats,
+        )
+        .expect("PGO use from .profdata should succeed");
+
+        let run_use_data = Command::new(&use_bin_data)
+            .output()
+            .expect("execute PGO-optimized binary from .profdata");
+        assert!(run_use_data.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_use_data.stdout).trim(), "5049");
     }
 }
