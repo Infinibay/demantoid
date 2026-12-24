@@ -1,8 +1,8 @@
-# Demantoid Standard Library Reference (`std/` — 63 Hierarchical Modules)
+# Demantoid Standard Library Reference (`std/` — 65 Hierarchical Modules)
 
 Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> as alias`). Prefer module-qualified calls (e.g. `json.parse(...)`, `array.chunks(...)`, `iter.range_iter(...)`). Builtins available without import include `String` (owned, 24B/12B COW+SSO, mutable under `mut` via `String.new`/`String.with_capacity(n)`/`<<`/`push!`/`push_str!`/`push_byte!`/`push_char!`/`clear!`/`reserve!`/`truncate!`), `StrView` (16B/8B `Copy` 2nd-class borrowed view), `Bytes`, `Array[T]`, `FixedArray[T, N]`, `Vec[T, N]` (`u8x16`..`f64x4`), `Int128`/`UInt128`, `Float16`/`BFloat16`, `Pool[T]`, `Handle[T]`, `Option[T]`, `Result[T, E]`, `File.*`, `Env.*`, `Clock.*`, `Math.*`, `Bits.*`, `Cpu.*`, `Mem.*`, `Atomic.*`, `CryptoHw.*`, `Ffi.*`, `puts`, and `assert`.
 
-45 of the 63 `std/` modules carry formally verified kernels proved by the native pure-Rust Demantoid verifier (**319+ non-trivial theorems**).
+47 of the 65 `std/` modules carry formally verified kernels proved by the native pure-Rust Demantoid verifier (**350+ non-trivial theorems**).
 
 ---
 

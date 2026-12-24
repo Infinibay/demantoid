@@ -5,7 +5,7 @@ description: >-
   Use when writing Demantoid syntax (Ruby + TypeScript ergonomics, Enumerable[T],
   lazy iterators, for-in, extend units, Int128/UInt128, Float16/BFloat16, native
   Vec[T, N] SIMD, dispatch cpu, #[multiversion], saturating do, #[repr(C, align(N))],
-  #[cfg]), using any of the 63 hierarchical std/ modules, proving verified total
+  #[cfg]), using any of the 65 hierarchical std/ modules, proving verified total
   def contracts with the native pure-Rust verifier, wrapping C libraries with
   extern_spec and std.ffi, building no_alloc/MVS/task_scope code, or running dm
   CLI commands.
@@ -18,6 +18,22 @@ Demantoid is a native LLVM-compiled systems & application language (**x86, x86-6
 For exhaustive API signatures and copy-paste patterns, load the progressive-disclosure references only when needed:
 - **Standard library reference (`std/`)**: [references/stdlib.md](./references/stdlib.md)
 - **Native verifier proof recipes & C FFI wrapper guide**: [references/verification-and-ffi.md](./references/verification-and-ffi.md)
+
+---
+
+## 0. Zero-Error Coding & Documentation Lookup Protocol
+
+Follow this strict order whenever writing, editing, or debugging `.dm` programs so every file compiles cleanly with exact Demantoid types and idioms:
+
+1. **Use exact Demantoid types (never invent syntax from Ruby/Rust/TS)**:
+   - **Strings**: 2 core types only — `String` (owned, storable in `struct`s, mutable under `mut` via COW+SSO: `String.new`, `String.with_capacity`, `<<`, `push!`, `push_byte!`, `clear!`, `reserve!`, `truncate!`) and `StrView` (2nd-class `Copy` view, stack/params/`view struct` ONLY, never in regular `struct`s). Never use removed `StringBuf`/`.freeze` or bare `Str`. For C FFI, use `std.os.ffi`'s `ffi.CStr` via `String.as_cstr` only (convert `StrView` with `.to_string.as_cstr`).
+   - **String metrics & search**: `.byte_len`/`.len`/`.size` return `Int64`; `s[i]` returns `UInt8`; `s[a...b]`/`.slice_bytes(a, b)` return `StrView`; `.find`/`.rfind`/`.find_char`/`.rfind_char` return `Option[Int64]`.
+   - **Ranges & operators**: `a..b` / `a..=b` are **inclusive** `[a, b]`; `a...b` is **exclusive** `[a, b)`. Error propagation uses prefix `try` (never postfix `?`, which is strictly for boolean predicates like `empty?`). No unary `~` (use XOR masks).
+2. **3-Tier Documentation Lookup Fallback** (never guess an API or signature):
+   - **Tier 1 — Skill references**: Read [references/stdlib.md](./references/stdlib.md) or [references/verification-and-ffi.md](./references/verification-and-ffi.md).
+   - **Tier 2 — Current workspace documentation**: If a detail is missing, inspect local docs and source files in the current directory (`docs/spec.md`, `docs/gpu.md`, `docs/stdlib_design.md`, `README.md`, `std/<domain>/<module>.dm`, `examples/`, `programs/`).
+   - **Tier 3 — Official online docs & repository**: If local docs are absent (e.g. working in an external Demantoid project) or incomplete, consult the official interactive documentation site at **`https://infinibay.github.io/demantoid/`** (EN/ES guide & stdlib reference) or the official repository at **`https://github.com/Infinibay/demantoid`** (`docs/spec.md`, `docs/gpu.md`, `std/`).
+3. **Mandatory compiler verification**: Always run `dm check <file.dm>` (plus `dm verify <file.dm>` when contracts/invariants exist, and `dm test` or `dm run` when executable) and fix every diagnostic before finishing.
 
 ---
 
