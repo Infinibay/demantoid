@@ -2257,7 +2257,7 @@ fn cmd_init(args: &[String]) -> ExitCode {
         "# {mod_name} — Demantoid Application\nmodule {mod_name}\nimport std.math\n\nverified total def clamp_score(x: Int64) -> res: Int64\n  ensures res >= 0 && res <= 100\n\n  clamp_i64(x, 0, 100)\nend\n\ndef main -> Int64\n  score = clamp_score(120)\n  puts \"Hello from {pkg_escaped}! score=#{{score}}\"\n  0\nend\n"
     );
     let test_dm = format!(
-        "# Tests for {mod_name}\nmodule {mod_name}Test\nimport std.math\n\ndef test_math_kernels\n  assert abs_i64(-42) == 42\n  assert clamp_i64(150, 0, 100) == 100\n  assert min_i64(7, 3) == 3\n  assert max_i64(7, 3) == 7\nend\n\ndef main -> Int64\n  test_math_kernels\n  puts \"OK {pkg_escaped} tests passed\"\n  0\nend\n"
+        "# Specs for {mod_name}\nmodule {mod_name}Test\nimport std.math\nimport std.test\n\ndescribe \"{mod_name}\" do\n  it \"clamps and compares integers cleanly\" do\n    expect(abs_i64(-42)).to_eq(42)\n    expect(clamp_i64(150, 0, 100)).to_eq(100)\n    expect(min_i64(7, 3)).to_eq(3)\n    expect(max_i64(7, 3)).to_eq(7)\n  end\nend\n"
     );
 
     let files = [
@@ -2384,7 +2384,7 @@ fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) ->
 
     if test_files.is_empty() {
         eprintln!(
-            "error: no `*_test.dm` files found under `{}`{}",
+            "error: no `*_test.dm` or `*_spec.dm` files found under `{}`{}",
             target.display(),
             filter
                 .as_deref()
@@ -2503,11 +2503,16 @@ fn discover_test_files(path: &Path, out: &mut Vec<PathBuf>) {
         return;
     }
     let tests_subdir = path.join("tests");
+    let spec_subdir = path.join("spec");
+    let has_test_dir = tests_subdir.is_dir() || spec_subdir.is_dir();
     if tests_subdir.is_dir() {
         walk_test_dir(&tests_subdir, out);
     }
-    // Also check direct `*_test.dm` files in `path` (or recursively if no `tests/` subdir)
-    if tests_subdir.is_dir() {
+    if spec_subdir.is_dir() {
+        walk_test_dir(&spec_subdir, out);
+    }
+    // Also check direct `*_test.dm` / `*_spec.dm` files in `path` (or recursively if no `tests/` or `spec/` subdir)
+    if has_test_dir {
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -2543,7 +2548,7 @@ fn walk_test_dir(dir: &Path, out: &mut Vec<PathBuf>) {
 fn is_test_dm_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|n| n.ends_with("_test.dm"))
+        .is_some_and(|n| n.ends_with("_test.dm") || n.ends_with("_spec.dm"))
 }
 
 fn print_usage() {
@@ -2585,7 +2590,7 @@ fn print_usage() {
     println!("  dm fmt    <file.dm>... [--check]            Format `.dm` files (canonical 2-space style)");
     println!("  dm init   <dir>                             Scaffold a new Demantoid project");
     println!("  dm test   [path] [--filter <substr>] [-O0..-O3|-Os|-Oz|-Ofast]");
-    println!("                                              Discover & run `*_test.dm` tests natively with #[cfg(test)] (default -O1)");
+    println!("                                              Discover & run `*_test.dm` / `*_spec.dm` suites natively with #[cfg(test)] (default -O1)");
     println!("  dm lsp                                      Start the stdio JSON-RPC 2.0 Language Server");
     println!("  dm --version | -V                           Print compiler version");
 }

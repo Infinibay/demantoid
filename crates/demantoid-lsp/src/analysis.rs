@@ -176,7 +176,7 @@ impl DocState {
             .as_deref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .is_some_and(|n| n.ends_with("_test.dm"));
+            .is_some_and(|n| n.ends_with("_test.dm") || n.ends_with("_spec.dm"));
         let cfg = CfgContext::host().with_test(is_test_file);
 
         let mut filtered_program = program.clone();

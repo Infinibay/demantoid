@@ -21,6 +21,7 @@ pub mod gpu;
 pub mod io;
 pub mod math;
 pub mod mem;
+pub mod mock;
 pub mod net;
 pub mod os;
 pub mod proc;

@@ -1,15 +1,25 @@
-# Demantoid Standard Library — Testing, RSpec-Style Spec DSL & Micro-Benchmarking Harness
+# Demantoid Standard Library — Testing, RSpec-Style Spec DSL, Factories, Mocks & Micro-Benchmarking
 # Features:
 #   - Classic assertion helpers (`eq!`, `ne!`, `approx!`, `true!`, `false!`, `ok!`, `err!`, `some!`, `none!`)
-#   - RSpec-style BDD DSL (`SpecSuite`, `run_specs!`, `describe`, `context`, `it`, `xit`, `pending`,
-#     `before_all`, `after_all`, `before_each`, `after_each`, `DM_TEST_FILTER` support)
-#   - Chainable fluent expectations (`expect`, `expect_bool`, `expect_f64`, `expect_str`, `expect_opt`, `expect_res`)
+#   - Ambient Ruby RSpec DSL (`describe "..." do`, `context "..." do`, `it "..." do`, `xit`, `pending`,
+#     `before_all`, `after_all`, `before_each`, `after_each`, unified `expect(val)`)
+#   - Explicit `SpecSuite` BDD DSL (`SpecSuite`, `run_specs!`, `describe!`, `context!`, `it!`, `DM_TEST_FILTER`)
+#   - Native `#[cfg(test)]` Factories (`factory T do ... end`, `Factory.build`, `build_list`, `build_pair`, `T.factory`)
+#   - Native `#[cfg(test)]` Stubs, Mocks, Spies & Trait Doubles (`allow`, `expect_call`, `expect_no_call`, `spy`, `mock(Trait)`, `with_mocks`, `in_order`)
 #   - Extensible `trait Matcher[T]` with `expect_to_match` / `expect_not_to_match` and `to_satisfy`
 
 module StdTest
 
 import std.prelude
 import std.os
+
+#[cfg(test)]
+extern_spec("dm_rt")
+  def dm_mock_scope_enter -> UInt64
+  def dm_mock_scope_exit(scope_id: UInt64) -> Int32
+  def dm_spec_is_active -> Int32
+  def dm_spec_fail(msg: StrView)
+end
 
 # ============================================================
 # Formally Verified Range & Assertion Bound Helpers
@@ -121,6 +131,11 @@ pub def fail_expectation!(msg: StrView)
     next_val = if prev.empty? then msg.to_string else "#{prev}\n#{msg}" end
     _ = os.set_env!(SPEC_FAILS_KEY, next_val)
   else
+    #[cfg(test)]
+    if dm_rt.dm_spec_is_active() != 0
+      dm_rt.dm_spec_fail(msg)
+      return
+    end
     eputs "FAIL expectation: #{msg}"
     assert(false)
   end
@@ -774,9 +789,15 @@ impl SpecSuite
     _ = os.set_env!(SPEC_ACTIVE_KEY, "1")
     _ = os.remove_env!(SPEC_FAILS_KEY)
 
+    #[cfg(test)]
+    mock_scope = dm_rt.dm_mock_scope_enter()
+
     run_before_each!()
     body()
     run_after_each!()
+
+    #[cfg(test)]
+    _ = dm_rt.dm_mock_scope_exit(mock_scope)
 
     fail_msg = if Env.has?(SPEC_FAILS_KEY) then Env.get(SPEC_FAILS_KEY) else "" end
     _ = os.remove_env!(SPEC_ACTIVE_KEY)

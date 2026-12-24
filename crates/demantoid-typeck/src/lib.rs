@@ -1,3 +1,6 @@
+pub mod testing;
+pub use testing::{factory_seq_hash, mock_target_hash};
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -62,6 +65,15 @@ pub enum Ty {
         params: Vec<Ty>,
         ret: Box<Ty>,
     },
+    MockHandle {
+        target_key: String,
+        self_ty: Option<Box<Ty>>,
+        param_tys: Vec<Ty>,
+        ret_ty: Box<Ty>,
+        is_expectation: bool,
+    },
+    TraitMockBuilder(String),
+    Expectation(Box<Ty>),
     TypeParam(String),
     Unknown,
 }
@@ -322,6 +334,8 @@ pub struct TraitInfo {
     pub required_methods: Vec<String>,
     pub all_methods: HashSet<String>,
     pub default_methods: Vec<FnDecl>,
+    pub method_decls: Vec<FnDecl>,
+    pub method_sigs: HashMap<String, FnSig>,
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +365,12 @@ pub struct CheckedProgram {
     pub functions: HashMap<String, FnSig>,
     pub type_aliases: HashMap<String, Ty>,
     pub no_alloc: bool,
+    pub is_test: bool,
+    pub factories: HashMap<String, FactoryDecl>,
+    pub mocked_targets: HashSet<String>,
+    pub instance_mocked_structs: HashSet<String>,
+    pub mocked_traits: HashSet<String>,
+    pub local_user_fns: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,37 +652,50 @@ fn check_with_imports_paths_and_cfg(
     for imp in &mut imported_programs {
         filter_cfg(imp, cfg);
     }
-    let checker = Checker::new(program, imported_programs, imported_paths, import_aliases);
+    let checker = Checker::new(
+        program,
+        imported_programs,
+        imported_paths,
+        import_aliases,
+        cfg.test,
+    );
     checker.run()
 }
 
 const MAX_TYPECK_DEPTH: usize = 64;
 
-struct Checker {
-    program: Program,
-    imported_programs: Vec<Program>,
-    imported_paths: Vec<Option<PathBuf>>,
-    import_aliases: HashMap<String, String>,
-    module_pub_fns: HashMap<(String, String), FnSig>,
-    module_pub_consts: HashMap<(String, String), Ty>,
-    structs: HashMap<String, StructInfo>,
-    enums: HashMap<String, Vec<String>>,
-    enum_variants: HashMap<(String, String), Vec<Ty>>,
-    traits: HashMap<String, TraitInfo>,
-    trait_impls: HashMap<String, HashSet<String>>,
-    trait_impl_args: HashMap<(String, String), Vec<Ty>>,
-    methods: HashMap<(String, String), FnSig>,
-    functions: HashMap<String, FnSig>,
-    consts: HashMap<String, Ty>,
-    fn_generics: HashMap<String, Vec<GenericParam>>,
-    module_fn_generics: HashMap<(String, String), Vec<GenericParam>>,
-    method_generics: HashMap<(String, String), Vec<GenericParam>>,
-    type_aliases: HashMap<String, Ty>,
-    active_type_params: HashSet<String>,
-    no_alloc: bool,
-    depth: usize,
-    depth_exceeded: bool,
-    errors: Vec<Diagnostic>,
+pub(crate) struct Checker {
+    pub(crate) program: Program,
+    pub(crate) imported_programs: Vec<Program>,
+    pub(crate) imported_paths: Vec<Option<PathBuf>>,
+    pub(crate) import_aliases: HashMap<String, String>,
+    pub(crate) module_pub_fns: HashMap<(String, String), FnSig>,
+    pub(crate) module_pub_consts: HashMap<(String, String), Ty>,
+    pub(crate) structs: HashMap<String, StructInfo>,
+    pub(crate) enums: HashMap<String, Vec<String>>,
+    pub(crate) enum_variants: HashMap<(String, String), Vec<Ty>>,
+    pub(crate) traits: HashMap<String, TraitInfo>,
+    pub(crate) trait_impls: HashMap<String, HashSet<String>>,
+    pub(crate) trait_impl_args: HashMap<(String, String), Vec<Ty>>,
+    pub(crate) methods: HashMap<(String, String), FnSig>,
+    pub(crate) functions: HashMap<String, FnSig>,
+    pub(crate) consts: HashMap<String, Ty>,
+    pub(crate) extern_libs: HashSet<String>,
+    pub(crate) fn_generics: HashMap<String, Vec<GenericParam>>,
+    pub(crate) module_fn_generics: HashMap<(String, String), Vec<GenericParam>>,
+    pub(crate) method_generics: HashMap<(String, String), Vec<GenericParam>>,
+    pub(crate) type_aliases: HashMap<String, Ty>,
+    pub(crate) active_type_params: HashSet<String>,
+    pub(crate) no_alloc: bool,
+    pub(crate) is_test: bool,
+    pub(crate) factories: HashMap<String, FactoryDecl>,
+    pub(crate) mocked_targets: HashSet<String>,
+    pub(crate) instance_mocked_structs: HashSet<String>,
+    pub(crate) mocked_traits: HashSet<String>,
+    pub(crate) local_user_fns: HashSet<String>,
+    pub(crate) depth: usize,
+    pub(crate) depth_exceeded: bool,
+    pub(crate) errors: Vec<Diagnostic>,
 }
 
 impl Checker {
@@ -671,6 +704,7 @@ impl Checker {
         imported_programs: Vec<Program>,
         imported_paths: Vec<Option<PathBuf>>,
         import_aliases: HashMap<String, String>,
+        is_test: bool,
     ) -> Self {
         let no_alloc = program
             .directives
@@ -692,12 +726,19 @@ impl Checker {
             methods: HashMap::new(),
             functions: HashMap::new(),
             consts: HashMap::new(),
+            extern_libs: HashSet::new(),
             fn_generics: HashMap::new(),
             module_fn_generics: HashMap::new(),
             method_generics: HashMap::new(),
             type_aliases: HashMap::new(),
             active_type_params: HashSet::new(),
             no_alloc,
+            is_test,
+            factories: HashMap::new(),
+            mocked_targets: HashSet::new(),
+            instance_mocked_structs: HashSet::new(),
+            mocked_traits: HashSet::new(),
+            local_user_fns: HashSet::new(),
             depth: 0,
             depth_exceeded: false,
             errors: Vec::new(),
@@ -721,6 +762,11 @@ impl Checker {
         }
         let main_mname = self.program.module.clone();
         let main_items_def = self.program.items.clone();
+        for it in &main_items_def {
+            if let ItemKind::Fn(f) = &it.kind {
+                self.local_user_fns.insert(f.name.clone());
+            }
+        }
         self.collect_definitions_in(&main_items_def, main_mname.as_deref(), false);
 
         // Pass 1b: reject removed legacy string types (`Str`, `StringBuf`) with helpful diagnostics
@@ -729,8 +775,10 @@ impl Checker {
         // Pass 2: check MVS Rule 1 (no view fields inside persistent structs)
         self.check_struct_view_rules(&all_items);
 
-        // Pass 3: check traits, impls, `via`, `delegate`
+        // Pass 3: check traits, impls, `via`, `delegate`, and `factory` declarations
         self.check_impl_rules(&all_items);
+        self.collect_factories_in(&all_items);
+        self.check_all_factories();
 
         // Pass 4: check function bodies (MVS ownership, mut aliasing, view escape, `uses`, `no_alloc`)
         // Check imported modules first so type/ownership errors in imported modules are reported
@@ -782,6 +830,12 @@ impl Checker {
                 functions: self.functions,
                 type_aliases: self.type_aliases,
                 no_alloc: self.no_alloc,
+                is_test: self.is_test,
+                factories: self.factories,
+                mocked_targets: self.mocked_targets,
+                instance_mocked_structs: self.instance_mocked_structs,
+                mocked_traits: self.mocked_traits,
+                local_user_fns: self.local_user_fns,
             })
         } else {
             Err(self.errors)
@@ -835,6 +889,8 @@ impl Checker {
                             required_methods: req,
                             all_methods: all,
                             default_methods,
+                            method_decls: tr.methods.clone(),
+                            method_sigs: HashMap::new(),
                         },
                     );
                 }
@@ -1033,7 +1089,19 @@ impl Checker {
                             .insert((target_name.clone(), m.name.clone()), sig);
                     }
                 }
+                ItemKind::Trait(tr) => {
+                    let prev_tp = self.push_generic_params(&tr.generics);
+                    let mut sigs = HashMap::new();
+                    for m in &tr.methods {
+                        sigs.insert(m.name.clone(), self.fn_to_sig(m));
+                    }
+                    self.active_type_params = prev_tp;
+                    if let Some(tinfo) = self.traits.get_mut(&tr.name) {
+                        tinfo.method_sigs = sigs;
+                    }
+                }
                 ItemKind::ExternSpec(es) => {
+                    self.extern_libs.insert(es.lib_name.clone());
                     for m in &es.methods {
                         let sig = self.fn_to_sig(m);
                         self.methods
@@ -1387,6 +1455,7 @@ impl Checker {
                 ItemKind::Module(mb) => {
                     self.check_removed_string_types_in_items(&mb.items);
                 }
+                ItemKind::Factory(_) => {}
             }
         }
     }
@@ -1623,6 +1692,9 @@ impl Checker {
             | ExprKind::Symbol(_)
             | ExprKind::Ident(_)
             | ExprKind::FieldRef(_) => {}
+            ExprKind::MethodRef { receiver, .. } => {
+                self.check_removed_string_types_in_expr(receiver);
+            }
         }
     }
 
@@ -3643,6 +3715,9 @@ impl Checker {
             | ExprKind::Nil
             | ExprKind::StringLit(_)
             | ExprKind::Symbol(_) => {}
+            ExprKind::MethodRef { receiver, .. } => {
+                Self::find_captured_in_expr(receiver, bound, outer_env, out);
+            }
         }
     }
 
@@ -4208,6 +4283,14 @@ impl Checker {
                 args,
                 block,
             } => {
+                if let Some(res) = self.try_check_factory_call(callee, args, expr.span, env, ctx) {
+                    return res;
+                }
+                if let Some(res) =
+                    self.try_check_testing_call(callee, args, block, expr.span, env, ctx)
+                {
+                    return res;
+                }
                 // MVS Rule 3: Exclusive mutability — check no two `mut` args alias the same root
                 // (variable or `@field`), no root is both `mut` and borrowed/taken in the same call,
                 // and no method receiver aliases a `mut`/`take` argument.
@@ -5521,6 +5604,13 @@ impl Checker {
                 };
                 (elem, Origin::LocalOwned)
             }
+            ExprKind::MethodRef { .. } => {
+                self.errors.push(Diagnostic::new(
+                    "`Type#method` method references can only be used as targets in `allow(...)`, `expect_call(...)`, `expect_no_call(...)`, or `spy(...)`",
+                    expr.span,
+                ));
+                (Ty::Unknown, Origin::StaticLit)
+            }
         }
     }
 
@@ -5533,6 +5623,9 @@ impl Checker {
         env: &mut HashMap<String, VarInfo>,
         ctx: &FnCtx,
     ) -> (Ty, Origin, Option<FnSig>) {
+        if let Some(res) = self.try_check_factory_field_access(base, field, span) {
+            return res;
+        }
         if let ExprKind::Ident(bname) = &base.kind {
             if !env.contains_key(bname) {
                 if bname == "StringBuf" {
@@ -5957,6 +6050,9 @@ impl Checker {
         }
 
         let (bty, borigin) = self.check_expr(base, env, ctx);
+        if let Some(res) = self.try_check_mock_or_expect_field_access(&bty, field, span) {
+            return res;
+        }
         if self.no_alloc {
             let allocates = match bty.base_ty() {
                 Ty::Str => {

@@ -260,9 +260,47 @@ dm build --target arm64 -O3 ../programs/06_lowlevel_ringbuf_packet.dm -o /tmp/ri
 | **`dm run`** | `dm run <file.dm> [--verified] [-l lib] [-L dir] [--c-src f.c] [-- <args>...]` | Compiles natively via LLVM 23 and executes immediately. |
 | **`dm bench`** | `dm bench <file.dm> [--levels O0,O2,O3,Ofast] [--runs k]` | Compiles optimization tiers in parallel and benchmarks sequential runtime speedups. |
 | **`dm audit`** | `dm audit <file.dm> [--json]` | Generates a TCB report covering `trusted` blocks, `extern_spec` symbols, linked libraries, and specification SHA-256 hashes. |
-| **`dm test`** | `dm test [path] [--filter pattern]` | Recursively discovers and natively executes `*_test.dm` suites (enables `#[cfg(test)]`). |
+| **`dm test`** | `dm test [path] [--filter pattern]` | Recursively discovers and natively executes `*_test.dm` / `*_spec.dm` suites under `tests/` and `spec/` (enables `#[cfg(test)]`). |
 | **`dm fmt`** | `dm fmt <file.dm>... [--check]` | Formats `.dm` source to canonical 2-space Ruby style (`--check` for CI). |
 | **`dm lsp`** | `dm lsp` | Starts the zero-dependency stdio JSON-RPC 2.0 Language Server (live diagnostics, hover with contracts, completion, go-to-definition). |
+
+---
+
+## Native Testing: RSpec BDD, Typed Factories & Zero-Overhead Mocks (`dm test`)
+
+Demantoid ships a Ruby RSpec-style BDD DSL, FactoryBot-style typed factories, and compile-time checked stubs/mocks/spies/trait doubles directly in `dm test` (`*_test.dm` and `*_spec.dm` under `tests/` and `spec/`):
+
+```ruby
+import std.test
+
+factory User do
+  sequence(:id) { |n| n }
+  sequence(:email) { |n, ctx| "user#{n}@#{ctx.domain}" }
+  name "Alice"
+  transient do
+    domain "example.com"
+  end
+  trait :admin do name "Admin" end
+end
+
+describe "Billing" do
+  it "mocks Clock, instance methods (MVS-safe), and trait doubles with automatic cleanup" do
+    u = Factory.build(User, :admin, domain: "demantoid.dev")
+    allow(Clock.monotonic_ns).to_return_sequence([1000, 2000, 5000])
+    allow(bus_a.ecam_read).to_return(0x1234_5678_u64)
+
+    store = mock(BlockStore) do |m|
+      m.allow(:sector_size).to_return(512_u64)
+      m.expect(:read_sector).with(0_u64).once.and_return(Ok(0xAA55))
+      m.expect(:flush!).never
+    end
+    expect(boot_sector(store)).to_be_ok_eq(0xAA55)
+  end
+end
+```
+
+- **Zero production overhead:** mock/stub instrumentation and test-only instance IDs (`__dm_mock_id`) are emitted **strictly** under `dm test` / `#[cfg(test)]` (0 bytes, 0 branches in `dm build`, `#[repr(C)]` layouts untouched, `dm verify` VIR unaffected).
+- See [examples/07_rspec_factories_and_mocks_spec.dm](examples/07_rspec_factories_and_mocks_spec.dm) for a complete runnable spec (`dm test examples/07_rspec_factories_and_mocks_spec.dm`).
 
 ---
 
@@ -282,7 +320,7 @@ dm build --target arm64 -O3 ../programs/06_lowlevel_ringbuf_packet.dm -o /tmp/ri
 
 | Domain | Modules | Highlights |
 | :--- | :--- | :--- |
-| **Root (3)** | `std.prelude`, `std.error`, `std.test` | Core traits (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) + primitive impls; `IoError`, `ParseError` (line/column), `CryptoError`, `TlsError`, `DbError`; `std.test` assertions + `BenchTimer`. |
+| **Root (3)** | `std.prelude`, `std.error`, `std.test` | Core traits (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) + primitive impls; `IoError`, `ParseError` (line/column), `CryptoError`, `TlsError`, `DbError`; `std.test` RSpec BDD DSL (`describe`/`context`/`it`/`expect`), typed `factory` builders, `#[cfg(test)]` mocks/stubs/spies/trait doubles, assertions & `BenchTimer`. |
 | **`std.core.*` (7 · `no_alloc`)** | `bits`, `cpu`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc` across all 6 targets; **85+ proved theorems**; `bits` (`rotl`/`rotr`, `bit_reverse`, BMI2 `pext`/`pdep`, `clmul64`, 128-bit widening/carrying ops), `cpu` (`has_feature?`, `spin_hint`, `cycles`), hardware CRC32C (`dispatch cpu`), `mem` (`.kb`/`.mb`/`.gb`, `prefetch_*`, `stream_store_*`), `MmioReg32/64`, and native SIMD `Vec[T, N]` (`saturating do`, `.bitmask`, `.shuffle`, `.dot_i8x16`). |
 | **`std.col.*` (7 · generic)** | `iter`, `map`, `set`, `deque`, `array`, `algo`, `range` | Monomorphized generics: `Iterator[T]`, **`Enumerable[T]`** (zero-GC default methods + lazy `TakeIter`/`DropIter`/`StepByIter`/`ZipIter`/`EnumerateIter`), `Map[K, V]` (`for (k, v) in map`, `tally`, `group_by`), `Set[T]`, `Deque[T]`, `BinaryHeap[T: Comparable]`, `LruCache[K, V]`, `BitVec`, `UnionFind`, `algo.sort![T]`, `binary_search[T]`, `IntRange`. |
 | **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | Clean Ruby string API (29 methods via `extend StrView`, auto-dispatched on `String` too); UTF-8 RFC 3629 with 8 `extend StrView` methods (case folding, NFC/NFD normalization, UAX #29 grapheme clusters); Unicode-width-aware `fmt`; Thompson NFA O(N·M) `regex`; ReDoS-free iterative `glob`. |

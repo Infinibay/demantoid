@@ -1,8 +1,8 @@
 use std::fmt;
 
 use crate::{
-    Attribute, Block, Directive, Expr, ExprKind, FnBody, FnDecl, IfCond, Item, ItemKind, Param,
-    Program, Stmt, StmtKind, TypeArg,
+    Attribute, Block, Directive, Expr, ExprKind, FactoryFieldKind, FnBody, FnDecl, IfCond, Item,
+    ItemKind, Param, Program, Stmt, StmtKind, TypeArg,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -356,6 +356,38 @@ fn filter_items(items: &mut Vec<Item>, ctx: &CfgContext) {
                     filter_fn(m, ctx);
                 }
             }
+            ItemKind::Factory(fac) => {
+                for f in &mut fac.fields {
+                    match &mut f.kind {
+                        FactoryFieldKind::Expr(e) => filter_expr(e, ctx),
+                        FactoryFieldKind::LazyBlock(b) | FactoryFieldKind::Sequence(b) => {
+                            filter_block(b, ctx);
+                        }
+                    }
+                }
+                for t in &mut fac.transients {
+                    filter_expr(&mut t.default, ctx);
+                }
+                for tr in &mut fac.traits {
+                    for f in &mut tr.fields {
+                        match &mut f.kind {
+                            FactoryFieldKind::Expr(e) => filter_expr(e, ctx),
+                            FactoryFieldKind::LazyBlock(b) | FactoryFieldKind::Sequence(b) => {
+                                filter_block(b, ctx);
+                            }
+                        }
+                    }
+                    for t in &mut tr.transients {
+                        filter_expr(&mut t.default, ctx);
+                    }
+                    for b in &mut tr.after_build {
+                        filter_block(b, ctx);
+                    }
+                }
+                for b in &mut fac.after_build {
+                    filter_block(b, ctx);
+                }
+            }
             ItemKind::Fn(f) => {
                 filter_fn(f, ctx);
             }
@@ -491,7 +523,9 @@ fn filter_expr(expr: &mut Expr, ctx: &CfgContext) {
                 filter_expr(e, ctx);
             }
         }
-        ExprKind::Path { base, .. } | ExprKind::FieldAccess { base, .. } => {
+        ExprKind::Path { base, .. }
+        | ExprKind::FieldAccess { base, .. }
+        | ExprKind::MethodRef { receiver: base, .. } => {
             filter_expr(base, ctx);
         }
         ExprKind::Call {

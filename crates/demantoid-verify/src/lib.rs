@@ -242,7 +242,7 @@ fn collect_audit_items(
                     collect_trusted_expr(pred, &ta_name, imported_from, false, entries);
                 }
             }
-            ItemKind::Enum(_) => {}
+            ItemKind::Enum(_) | ItemKind::Factory(_) => {}
         }
     }
 }
@@ -627,6 +627,9 @@ fn collect_trusted_expr(
         ExprKind::Spread(inner) => {
             collect_trusted_expr(inner, fn_name, imported_from, in_trusted, entries);
         }
+        ExprKind::MethodRef { receiver, .. } => {
+            collect_trusted_expr(receiver, fn_name, imported_from, in_trusted, entries);
+        }
     }
 }
 
@@ -816,6 +819,7 @@ fn write_canonical_items(items: &[Item], prefix: &str, out: &mut String) {
                 }
                 writeln!(out, "}}").unwrap();
             }
+            ItemKind::Factory(_) => {}
         }
     }
 }
@@ -1536,6 +1540,10 @@ fn write_canonical_expr(expr: &Expr, out: &mut String) {
         ExprKind::Spread(inner) => {
             write!(out, "...").unwrap();
             write_canonical_expr(inner, out);
+        }
+        ExprKind::MethodRef { receiver, method } => {
+            write_canonical_expr(receiver, out);
+            write!(out, "#{method}").unwrap();
         }
     }
 }

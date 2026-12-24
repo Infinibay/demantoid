@@ -190,6 +190,7 @@ impl Parser {
 
         let mut directives = Vec::new();
         let mut items = Vec::new();
+        let mut top_level_specs: Vec<Stmt> = Vec::new();
 
         while !self.at_eof() && !self.depth_exceeded {
             self.skip_newlines();
@@ -213,6 +214,16 @@ impl Parser {
                     }
                     self.sync_to_newline();
                 }
+            } else if self.looks_like_top_level_spec() {
+                if let Ok(mut stmt) = self.parse_stmt() {
+                    stmt.attrs = attrs;
+                    top_level_specs.push(stmt);
+                } else {
+                    if self.depth_exceeded {
+                        break;
+                    }
+                    self.sync_to_newline();
+                }
             } else if let Ok(item) = self.parse_item_with_attrs(attrs) {
                 items.push(item);
             } else {
@@ -224,11 +235,77 @@ impl Parser {
             self.skip_newlines();
         }
 
+        if !top_level_specs.is_empty() {
+            let has_main = items.iter().any(|it| {
+                matches!(&it.kind, ItemKind::Fn(f) if f.name == "main")
+            });
+            if has_main {
+                let sp = top_level_specs[0].span;
+                self.error(
+                    "cannot mix top-level `describe` spec blocks with an explicit `def main`",
+                    sp,
+                );
+            } else {
+                let first_span = top_level_specs.first().unwrap().span;
+                let last_span = top_level_specs.last().unwrap().span;
+                let span = first_span.merge(last_span);
+                let mut body = top_level_specs;
+                body.push(Stmt {
+                    attrs: Vec::new(),
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::IntLit("0".to_string()),
+                        span: last_span,
+                    }),
+                    span: last_span,
+                });
+                items.push(Item {
+                    attrs: Vec::new(),
+                    kind: ItemKind::Fn(FnDecl {
+                        attrs: Vec::new(),
+                        modifiers: FnModifiers::default(),
+                        name: "main".to_string(),
+                        generics: Vec::new(),
+                        params: Vec::new(),
+                        ret: Some(ReturnSpec {
+                            binding: None,
+                            ty: TypeExpr {
+                                kind: TypeKind::Named {
+                                    path: vec!["Int64".to_string()],
+                                    args: Vec::new(),
+                                },
+                                span,
+                            },
+                        }),
+                        extern_alias: None,
+                        contracts: Vec::new(),
+                        body: Some(FnBody::Block(body)),
+                        span,
+                    }),
+                    span,
+                });
+            }
+        }
+
         Program {
             module,
             directives,
             items,
         }
+    }
+
+    fn looks_like_top_level_spec(&self) -> bool {
+        if let TokenKind::Ident(s) = self.peek_kind() {
+            if matches!(s.as_str(), "describe" | "context" | "run_specs!") {
+                return matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::StringLit(_)
+                        | TokenKind::StringStart(_)
+                        | TokenKind::LParen
+                        | TokenKind::KwDo
+                );
+            }
+        }
+        false
     }
 
     fn parse_directive(&mut self, attrs: Vec<Attribute>) -> Result<Directive, ()> {
@@ -465,6 +542,7 @@ impl Parser {
             TokenKind::Ident(s) if s == "extern_spec" => {
                 ItemKind::ExternSpec(self.parse_extern_spec()?)
             }
+            TokenKind::Ident(s) if s == "factory" => ItemKind::Factory(self.parse_factory(false)?),
             TokenKind::Ident(s) if s == "view" && matches!(self.peek_at(1).kind, TokenKind::KwStruct) => {
                 self.bump();
                 ItemKind::Struct(self.parse_struct(false, true)?)
@@ -497,6 +575,10 @@ impl Parser {
                     TokenKind::KwTrait => {
                         self.bump();
                         ItemKind::Trait(self.parse_trait(true)?)
+                    }
+                    TokenKind::Ident(s) if s == "factory" => {
+                        self.bump();
+                        ItemKind::Factory(self.parse_factory(true)?)
                     }
                     _ => ItemKind::Fn(self.parse_fn(false)?),
                 }
@@ -932,6 +1014,170 @@ impl Parser {
             link_lib,
             methods,
         })
+    }
+
+    fn parse_factory(&mut self, is_pub: bool) -> Result<FactoryDecl, ()> {
+        let start = self.bump().span; // `factory`
+        let (name, is_alias, target_struct) = if matches!(self.peek_kind(), TokenKind::Colon) {
+            self.bump();
+            let (alias_name, _) = self.expect_ident_like("factory alias name after `:`")?;
+            self.expect(TokenKind::Comma, "`,` after factory alias")?;
+            let (target, _) = self.expect_ident("target struct name")?;
+            (alias_name, true, target)
+        } else {
+            let (target, _) = self.expect_ident("struct name in `factory`")?;
+            (target.clone(), false, target)
+        };
+
+        let mut parent = None;
+        if matches!(self.peek_kind(), TokenKind::Comma) {
+            self.bump();
+            self.skip_only_newlines();
+            if self.at_ident("parent") {
+                self.bump();
+                self.expect(TokenKind::Colon, "`:` after `parent`")?;
+                if matches!(self.peek_kind(), TokenKind::Colon) {
+                    self.bump();
+                    let (pname, _) = self.expect_ident_like("parent factory alias")?;
+                    parent = Some(pname);
+                } else {
+                    let (pname, _) = self.expect_ident("parent factory name")?;
+                    parent = Some(pname);
+                }
+            } else {
+                self.error_here("expected `parent:` option in `factory` declaration");
+                return Err(());
+            }
+        }
+
+        self.expect(TokenKind::KwDo, "`do` for factory body")?;
+        self.skip_newlines();
+
+        let mut fields = Vec::new();
+        let mut transients = Vec::new();
+        let mut traits = Vec::new();
+        let mut after_build = Vec::new();
+
+        self.parse_factory_members(&mut fields, &mut transients, Some(&mut traits), &mut after_build)?;
+
+        let end = self.expect(TokenKind::KwEnd, "`end` for factory")?.span;
+        Ok(FactoryDecl {
+            is_pub,
+            name,
+            is_alias,
+            target_struct,
+            parent,
+            fields,
+            transients,
+            traits,
+            after_build,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_factory_members(
+        &mut self,
+        fields: &mut Vec<FactoryFieldDecl>,
+        transients: &mut Vec<FactoryTransientDecl>,
+        mut traits_out: Option<&mut Vec<FactoryTraitDecl>>,
+        after_build: &mut Vec<Block>,
+    ) -> Result<(), ()> {
+        while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            self.skip_newlines();
+            if matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+                break;
+            }
+            if matches!(self.peek_kind(), TokenKind::KwTrait) {
+                let tstart = self.bump().span;
+                self.expect(TokenKind::Colon, "`:` before factory trait name")?;
+                let (tname, _) = self.expect_ident_like("factory trait name")?;
+                self.expect(TokenKind::KwDo, "`do` for factory trait body")?;
+                self.skip_newlines();
+                let mut tfields = Vec::new();
+                let mut ttransients = Vec::new();
+                let mut tafter = Vec::new();
+                self.parse_factory_members(&mut tfields, &mut ttransients, None, &mut tafter)?;
+                let tend = self.expect(TokenKind::KwEnd, "`end` for factory trait")?.span;
+                if let Some(ref mut tout) = traits_out {
+                    tout.push(FactoryTraitDecl {
+                        name: tname,
+                        fields: tfields,
+                        transients: ttransients,
+                        after_build: tafter,
+                        span: tstart.merge(tend),
+                    });
+                } else {
+                    self.error("nested `trait` inside a factory trait is not allowed", tstart.merge(tend));
+                }
+            } else if self.at_ident("transient") && matches!(self.peek_at(1).kind, TokenKind::KwDo) {
+                self.bump(); // `transient`
+                self.bump(); // `do`
+                self.skip_newlines();
+                while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+                    let (tname, tspan) = self.expect_ident_like("transient parameter name")?;
+                    if matches!(self.peek_kind(), TokenKind::Eq) {
+                        self.bump();
+                    }
+                    let default = self.parse_expr()?;
+                    let sp = tspan.merge(default.span);
+                    transients.push(FactoryTransientDecl {
+                        name: tname,
+                        default,
+                        span: sp,
+                    });
+                    self.skip_newlines();
+                }
+                self.expect(TokenKind::KwEnd, "`end` for transient block")?;
+            } else if self.at_ident("sequence") && matches!(self.peek_at(1).kind, TokenKind::LParen) {
+                let sstart = self.bump().span; // `sequence`
+                self.bump(); // `(`
+                if matches!(self.peek_kind(), TokenKind::Colon) {
+                    self.bump();
+                }
+                let (fname, _) = self.expect_ident_like("sequence field name")?;
+                self.expect(TokenKind::RParen, "`)` after sequence field name")?;
+                let blk = self.parse_trailing_block()?;
+                let sp = sstart.merge(blk.span);
+                fields.push(FactoryFieldDecl {
+                    name: fname,
+                    kind: FactoryFieldKind::Sequence(blk),
+                    span: sp,
+                });
+            } else if self.at_ident("after_build")
+                && matches!(self.peek_at(1).kind, TokenKind::KwDo | TokenKind::LBrace)
+            {
+                self.bump(); // `after_build`
+                let blk = self.parse_trailing_block()?;
+                after_build.push(blk);
+            } else {
+                let (fname, fspan) = self.expect_ident_like("factory field name")?;
+                if matches!(self.peek_kind(), TokenKind::KwDo)
+                    || (matches!(self.peek_kind(), TokenKind::LBrace)
+                        && !self.looks_like_map_literal())
+                {
+                    let blk = self.parse_trailing_block()?;
+                    let sp = fspan.merge(blk.span);
+                    fields.push(FactoryFieldDecl {
+                        name: fname,
+                        kind: FactoryFieldKind::LazyBlock(blk),
+                        span: sp,
+                    });
+                } else {
+                    if matches!(self.peek_kind(), TokenKind::Eq) {
+                        self.bump();
+                    }
+                    let val = self.parse_expr()?;
+                    let sp = fspan.merge(val.span);
+                    fields.push(FactoryFieldDecl {
+                        name: fname,
+                        kind: FactoryFieldKind::Expr(val),
+                        span: sp,
+                    });
+                }
+            }
+            self.skip_newlines();
+        }
+        Ok(())
     }
 
     // ==================== Functions & Contracts ====================
@@ -1957,6 +2203,36 @@ impl Parser {
             return self.maybe_wrap_postfix_guard(stmt);
         }
 
+        // Ruby-style parenless RSpec DSL calls: `describe "VmLifecycle" do ... end`,
+        // `context "when..." do ... end`, `it "handles..." do ... end`, `xit "..." do ... end`, `pending "..."`
+        if let ExprKind::Ident(ref name) = expr.kind {
+            if matches!(name.as_str(), "describe" | "context" | "it" | "xit" | "pending")
+                && (matches!(
+                    self.peek_kind(),
+                    TokenKind::StringLit(_) | TokenKind::StringStart(_)
+                ) || (matches!(self.peek_kind(), TokenKind::Ident(_))
+                    && matches!(self.peek_at(1).kind, TokenKind::KwDo | TokenKind::LBrace)))
+            {
+                let arg = self.parse_primary()?;
+                let block = self.parse_opt_trailing_block()?;
+                let span_end = block.as_ref().map(|b| b.span).unwrap_or(arg.span);
+                let span = expr.span.merge(span_end);
+                expr = Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(expr),
+                        type_args: Vec::new(),
+                        args: vec![Arg {
+                            name: None,
+                            span: arg.span,
+                            value: arg,
+                        }],
+                        block,
+                    },
+                    span,
+                };
+            }
+        }
+
         // Ruby-style command call without parens at statement level: `puts "Hello"` / `print x`
         if let ExprKind::Ident(ref name) = expr.kind {
             if matches!(name.as_str(), "puts" | "print" | "eputs" | "assert")
@@ -2904,6 +3180,7 @@ impl Parser {
             TokenKind::Dot
                 | TokenKind::AmpDot
                 | TokenKind::QuestionDot
+                | TokenKind::Hash
                 | TokenKind::ColonColon
                 | TokenKind::LParen
                 | TokenKind::LBracket
@@ -2930,6 +3207,18 @@ impl Parser {
                             base: Box::new(expr),
                             field,
                             safe_nav,
+                        },
+                        span,
+                    };
+                }
+                TokenKind::Hash => {
+                    self.bump();
+                    let (method, mspan) = self.expect_ident_like("instance method name after `#`")?;
+                    let span = expr.span.merge(mspan);
+                    expr = Expr {
+                        kind: ExprKind::MethodRef {
+                            receiver: Box::new(expr),
+                            method,
                         },
                         span,
                     };
@@ -4502,7 +4791,9 @@ fn expr_references_unbound_it(expr: &Expr) -> bool {
             start.as_deref().is_some_and(expr_references_unbound_it)
                 || end.as_deref().is_some_and(expr_references_unbound_it)
         }
-        ExprKind::Path { base, .. } | ExprKind::FieldAccess { base, .. } => {
+        ExprKind::Path { base, .. }
+        | ExprKind::FieldAccess { base, .. }
+        | ExprKind::MethodRef { receiver: base, .. } => {
             expr_references_unbound_it(base)
         }
         ExprKind::Index { base, index } => {
@@ -6281,5 +6572,74 @@ end
                 )
             )
         ));
+    }
+
+    #[test]
+    fn parses_factory_dsl_method_refs_and_rspec_specs() {
+        let src = r#"
+module FactoryMockParseSpec
+
+factory User do
+  sequence(:id) { |n| n }
+  sequence(:email) { |n| "user#{n}@example.com" }
+  name   "Alice"
+  role   Role::Member
+  active true
+  tags   []
+
+  transient do
+    domain "example.com"
+    tag_count 0
+  end
+
+  trait :admin do
+    role Role::Admin
+    name "Admin"
+  end
+
+  trait :with_tags do
+    after_build do |mut u, ctx|
+      i = 0
+      while i < ctx.tag_count
+        u.tags.push!("tag-#{i}")
+        i += 1
+      end
+    end
+  end
+
+  org { Factory.build(Org) }
+  after_build { |mut u| u.normalize! }
+end
+
+factory :super_admin, User, parent: User do
+  role Role::SuperAdmin
+  active true
+end
+
+describe "VmLifecycle" do
+  it "handles mocks and factories" do
+    allow(kvm_abi.open_rw).with("/dev/kvm").to_return(-13_i32)
+    allow(VirtioBlk#process_queue!).to_return(1_u32)
+    allow(PciBus#ecam_read).to_call { |self_bus, addr, len|
+      addr == 0xE000_0000_u64 ? 1_u64 : 2_u64
+    }
+    spy(AhciController#mmio_write!)
+    expect_call(AhciController#mmio_write!).with(0xC002_0004_u64, 4_u32, any_arg).once
+    expect_no_call(kvm_abi.unlink_path)
+    store = mock(BlockStore) do |m|
+      m.allow(:sector_size).to_return(512_u64)
+      m.expect(:read_sector).with(0_u64).once.and_return(Ok(fake_bytes))
+      m.expect(:flush!).never
+    end
+    u2 = Factory.build(User, :admin, name: "Andres", domain: "infinibay.io")
+    u3 = User.factory(:admin, name: "Andres")
+    expect(u2.name).to_eq("Andres")
+  end
+end
+"#;
+        let prog = parse_str(src).expect("full Factory + Mock + RSpec syntax must parse");
+        assert!(matches!(&prog.items[0].kind, ItemKind::Factory(f) if f.name == "User" && f.traits.len() == 2 && f.transients.len() == 2 && f.after_build.len() == 1));
+        assert!(matches!(&prog.items[1].kind, ItemKind::Factory(f) if f.name == "super_admin" && f.is_alias && f.target_struct == "User" && f.parent.as_deref() == Some("User")));
+        assert!(matches!(&prog.items[2].kind, ItemKind::Fn(f) if f.name == "main"));
     }
 }

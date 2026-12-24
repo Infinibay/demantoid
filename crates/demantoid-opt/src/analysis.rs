@@ -3477,6 +3477,9 @@ impl<'a> FnWalker<'a> {
                 self.purity = self.purity.meet(Purity::ReadOnly);
                 self.walk_expr(inner);
             }
+            ExprKind::MethodRef { receiver, .. } => {
+                self.walk_expr(receiver);
+            }
         }
     }
 
@@ -4190,7 +4193,8 @@ impl<'a> FnWalker<'a> {
             | ExprKind::StructUpdate { .. }
             | ExprKind::MapLit(_)
             | ExprKind::Yield(_)
-            | ExprKind::Spread(_) => false,
+            | ExprKind::Spread(_)
+            | ExprKind::MethodRef { .. } => false,
         }
     }
 
@@ -4853,6 +4857,9 @@ fn count_self_calls_expr(
         }
         ExprKind::Spread(inner) => {
             count_self_calls_expr(inner, fn_name, is_method, false, tail_calls, non_tail_calls);
+        }
+        ExprKind::MethodRef { receiver, .. } => {
+            count_self_calls_expr(receiver, fn_name, is_method, false, tail_calls, non_tail_calls);
         }
     }
 }

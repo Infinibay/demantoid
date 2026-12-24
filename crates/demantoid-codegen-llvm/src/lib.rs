@@ -12,6 +12,8 @@ use demantoid_typeck::CheckedProgram;
 
 pub mod gpu_codegen;
 pub mod pipeline;
+mod testing;
+use testing::MockHandleCgInfo;
 pub use demantoid_opt::{
     LtoMode, OptConfig, OptLevel, OptStats, TargetAbi, TargetArch, TargetOs, TargetSpec,
 };
@@ -142,27 +144,30 @@ enum CgTy {
     },
     TaskScope,
     TaskHandle(Box<CgTy>),
+    MockHandle(Box<MockHandleCgInfo>),
+    Expectation(Box<CgTy>),
 }
 
 impl CgTy {
     fn is_aggregate(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            CgTy::Expectation(inner) => inner.is_aggregate(),
             CgTy::DmString
-                | CgTy::DmStr
-                | CgTy::DmBytes
-                | CgTy::GpuSlice(_)
-                | CgTy::DmArray(_)
-                | CgTy::DmPool(_)
-                | CgTy::DmHandle(_)
-                | CgTy::FixedArray(_, _)
-                | CgTy::Struct(_)
-                | CgTy::PayloadEnum(_)
-                | CgTy::Option(_)
-                | CgTy::Result(_, _)
-                | CgTy::Tuple(_)
-                | CgTy::TaskHandle(_)
-        )
+            | CgTy::DmStr
+            | CgTy::DmBytes
+            | CgTy::GpuSlice(_)
+            | CgTy::DmArray(_)
+            | CgTy::DmPool(_)
+            | CgTy::DmHandle(_)
+            | CgTy::FixedArray(_, _)
+            | CgTy::Struct(_)
+            | CgTy::PayloadEnum(_)
+            | CgTy::Option(_)
+            | CgTy::Result(_, _)
+            | CgTy::Tuple(_)
+            | CgTy::TaskHandle(_) => true,
+            _ => false,
+        }
     }
 
     fn is_unsigned(&self) -> bool {
@@ -280,6 +285,8 @@ impl CgTy {
                 }
             }
             CgTy::TaskHandle(_) => "{ ptr, ptr }".to_string(),
+            CgTy::MockHandle(_) => "i64".to_string(),
+            CgTy::Expectation(inner) => inner.llvm_name(arch),
         }
     }
 
@@ -295,7 +302,7 @@ impl CgTy {
             CgTy::I1 | CgTy::I8 | CgTy::U8 | CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 | CgTy::F4x2 => 1,
             CgTy::I16 | CgTy::U16 | CgTy::F16 | CgTy::BF16 => 2,
             CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::F32 | CgTy::Enum(_) => 4,
-            CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter => {
+            CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter | CgTy::MockHandle(_) => {
                 if arch == TargetArch::X86 {
                     4
                 } else {
@@ -332,6 +339,7 @@ impl CgTy {
                 .map(|e| e.align_of(arch, structs, payload_enums))
                 .max()
                 .unwrap_or(1),
+            CgTy::Expectation(inner) => inner.align_of(arch, structs, payload_enums),
         }
     }
 
@@ -383,7 +391,7 @@ impl CgTy {
             CgTy::I1 | CgTy::I8 | CgTy::U8 | CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 | CgTy::F4x2 => 1,
             CgTy::I16 | CgTy::U16 | CgTy::F16 | CgTy::BF16 => 2,
             CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::F32 | CgTy::Enum(_) => 4,
-            CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter => 8,
+            CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter | CgTy::MockHandle(_) => 8,
             CgTy::I128 | CgTy::U128 => 16,
             CgTy::SimdVec(elem, n) => {
                 if matches!(elem.as_ref(), CgTy::I1) {
@@ -434,6 +442,7 @@ impl CgTy {
                     (offset + max_align - 1) & !(max_align - 1)
                 }
             }
+            CgTy::Expectation(inner) => inner.byte_size(arch, structs, payload_enums),
         }
     }
 
@@ -486,6 +495,8 @@ impl CgTy {
             }
             CgTy::TaskScope => "TaskScope".to_string(),
             CgTy::TaskHandle(t) => format!("Task_{}", t.mangle()),
+            CgTy::MockHandle(_) => "MockHandle".to_string(),
+            CgTy::Expectation(t) => format!("Exp_{}", t.mangle()),
         }
     }
 }
@@ -707,6 +718,16 @@ struct LlvmCodegen {
     lambda_counter: usize,
     in_fast_math: bool,
     gpu_kernels: HashMap<String, gpu_codegen::CompiledGpuKernel>,
+    is_test: bool,
+    factories: HashMap<String, FactoryDecl>,
+    mocked_targets: HashSet<String>,
+    instance_mocked_structs: HashSet<String>,
+    mocked_traits: HashSet<String>,
+    local_user_fns: HashSet<String>,
+    mock_helper_counter: usize,
+    mock_clone_fns: HashMap<String, String>,
+    mock_drop_fns: HashMap<String, String>,
+    mock_eq_fns: HashMap<String, String>,
     errors: Vec<Diagnostic>,
 }
 
@@ -847,6 +868,16 @@ impl LlvmCodegen {
             lambda_counter: 0,
             in_fast_math: false,
             gpu_kernels: HashMap::new(),
+            is_test: checked.is_test,
+            factories: checked.factories.clone(),
+            mocked_targets: checked.mocked_targets.clone(),
+            instance_mocked_structs: checked.instance_mocked_structs.clone(),
+            mocked_traits: checked.mocked_traits.clone(),
+            local_user_fns: checked.local_user_fns.clone(),
+            mock_helper_counter: 0,
+            mock_clone_fns: HashMap::new(),
+            mock_drop_fns: HashMap::new(),
+            mock_eq_fns: HashMap::new(),
             errors: Vec::new(),
         }
     }
@@ -935,6 +966,9 @@ impl LlvmCodegen {
                 self.emit_item_in_module(item, mod_name, *is_imported)?;
             }
         }
+
+        // Emit synthesized trait double methods (`mock(Trait)`) in test mode
+        self.emit_trait_mock_methods();
 
         // Emit any generic or trait-polymorphic monomorphized functions/methods requested by call sites
         while let Some((mono_name, fdecl, owner, subst, mod_ctx)) = self.pending_monos.pop() {
@@ -1076,7 +1110,8 @@ impl LlvmCodegen {
         writeln!(full).unwrap();
 
         // Runtime & extern_spec C FFI declarations
-        let runtime_decls = self.write_runtime_decls(&mut full);
+        let mut runtime_decls = self.write_runtime_decls(&mut full);
+        self.write_testing_runtime_decls(&mut full, &mut runtime_decls);
         self.write_extern_decls(&mut full, &runtime_decls);
         for decl in &self.extra_decls {
             if let Some(sym) = decl.split('@').nth(1).and_then(|s| s.split('(').next()) {
@@ -1692,7 +1727,7 @@ declare void @llvm.assume(i1)"#
                 if !st.generics.is_empty() {
                     continue;
                 }
-                let fields: Vec<(String, CgTy)> = st
+                let mut fields: Vec<(String, CgTy)> = st
                     .fields
                     .iter()
                     .map(|f| (f.name.clone(), self.lower_type(&f.ty, &HashMap::new())))
@@ -1701,6 +1736,15 @@ declare void @llvm.assume(i1)"#
                     .attrs
                     .iter()
                     .any(|a| a.name == "repr" && a.args.iter().any(|arg| arg == "C"));
+                // Inject hidden `__dm_mock_id: UInt64` ONLY under `#[cfg(test)]` on non-`#[repr(C)]`,
+                // non-view structs that have instance-level mocks (`allow(inst.method)`).
+                if self.is_test
+                    && !repr_c
+                    && !st.is_view
+                    && self.instance_mocked_structs.contains(&st.name)
+                {
+                    fields.push(("__dm_mock_id".to_string(), CgTy::U64));
+                }
                 let explicit_align = attr_explicit_align(&item.attrs);
                 let mut layout = self.compute_struct_layout(fields, explicit_align);
                 layout.repr_c = repr_c;
@@ -2020,6 +2064,7 @@ declare void @llvm.assume(i1)"#
                 }
             }
         }
+        self.register_trait_mock_structs();
     }
 
     fn compute_struct_layout(
@@ -3214,7 +3259,7 @@ declare void @llvm.assume(i1)"#
             CgTy::I1 | CgTy::I8 | CgTy::U8 | CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 | CgTy::F4x2 => (1, 1),
             CgTy::I16 | CgTy::U16 | CgTy::F16 | CgTy::BF16 => (2, 2),
             CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::F32 | CgTy::Enum(_) => (4, 4),
-            CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter => {
+            CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter | CgTy::MockHandle(_) => {
                 let a = if self.opts.target == TargetArch::X86 { 4 } else { 8 };
                 (8, a)
             }
@@ -3302,6 +3347,7 @@ declare void @llvm.assume(i1)"#
                     ((offset + max_align - 1) & !(max_align - 1), max_align)
                 }
             }
+            CgTy::Expectation(inner) => self.exact_byte_size_and_align(inner)?,
         };
         if sz > 0 && al >= 1 && al.is_power_of_two() {
             Some((sz, al))
@@ -3363,6 +3409,7 @@ declare void @llvm.assume(i1)"#
             terminated: false,
             subst: HashMap::new(),
             expected_ty: None,
+            mock_builders: HashMap::new(),
         };
 
         if !matches!(ret_val.ty, CgTy::Void) {
@@ -3610,7 +3657,12 @@ declare void @llvm.assume(i1)"#
             || !f.generics.is_empty()
             || self.fn_has_trait_param(f)
             || owner_origin.is_some();
-        let opt_info: Option<FnOptInfo> = if !is_generic_or_mono {
+        let is_mocked_fn = self
+            .mocked_target_key_for_fn(f, owner, owner.is_some())
+            .is_some();
+        let opt_info: Option<FnOptInfo> = if is_mocked_fn {
+            None
+        } else if !is_generic_or_mono {
             self.analysis.fn_info.get(&fn_key).cloned()
         } else if self.fn_has_trait_param(f) {
             None
@@ -3895,6 +3947,7 @@ declare void @llvm.assume(i1)"#
                 s
             },
             expected_ty: None,
+            mock_builders: HashMap::new(),
         };
 
         // Bind `self` inside impl methods (works for both structs AND primitive/builtin trait impls!)
@@ -3934,6 +3987,9 @@ declare void @llvm.assume(i1)"#
                 );
             }
         }
+
+        // Emit test-only mock dispatch prologue when this function/method is mocked
+        self.maybe_emit_fn_mock_prologue(f, owner, &meta, &mut fctx);
 
         // Emit runtime `requires` checks & capture `old(...)` snapshots, OR emit
         // sound `@llvm.assume` hints from formally verified `requires`, named `where`
@@ -7701,6 +7757,7 @@ declare void @llvm.assume(i1)"#
             terminated: false,
             subst: fctx.subst.clone(),
             expected_ty: None,
+            mock_builders: HashMap::new(),
         };
 
         let local_idx_ptr = self.fresh_tmp();
@@ -9010,6 +9067,9 @@ declare void @llvm.assume(i1)"#
                     return self.emit_safe_nav(bval, field, &[], None, fctx);
                 }
                 // Static 0-arg namespace calls (e.g. `Clock.now_ms`, `Clock.monotonic_ns`, `Env.args_count`, `Ffi.null`)
+                if let Some(v) = self.try_emit_factory_field_access(base, field) {
+                    return v;
+                }
                 if let ExprKind::Ident(tname) = &base.kind {
                     if tname == "Clock" {
                         return self.emit_clock_call(field, &[], fctx);
@@ -11330,6 +11390,12 @@ declare void @llvm.assume(i1)"#
         block: Option<&Block>,
         fctx: &mut FnEmitCtx,
     ) -> Val {
+        if let Some(v) = self.try_emit_factory_call(callee, args, fctx) {
+            return v;
+        }
+        if let Some(v) = self.try_emit_testing_call(callee, args, block, fctx) {
+            return v;
+        }
         // 0. Payload enum variant constructor: `Shape::Circle(2.5)` / `mod.Shape::Rect(3.0, 4.0)`
         if let ExprKind::Path { base, member } = &callee.kind {
             if let Some(ename) = self.resolve_type_expr_ident(base, Some(fctx)) {
@@ -12682,6 +12748,9 @@ declare void @llvm.assume(i1)"#
     }
 
     fn emit_clock_call(&mut self, method: &str, args: &[Arg], fctx: &mut FnEmitCtx) -> Val {
+        if let Some(v) = self.try_emit_mocked_clock_call(method, fctx) {
+            return v;
+        }
         match method {
             "now_ms" => {
                 let t = self.fresh_tmp();
@@ -14148,6 +14217,7 @@ declare void @llvm.assume(i1)"#
                     terminated: false,
                     subst: fctx.subst.clone(),
                     expected_ty: if has_res { Some(res_ty.clone()) } else { None },
+                    mock_builders: HashMap::new(),
                 };
                 let mut arm_val = Val {
                     reg: "0".to_string(),
@@ -15489,6 +15559,7 @@ declare void @llvm.assume(i1)"#
             terminated: false,
             subst: outer_fctx.subst.clone(),
             expected_ty: None,
+            mock_builders: HashMap::new(),
         };
 
         for (pname, pty) in params.iter().zip(param_cgtys.iter()) {
@@ -15862,6 +15933,9 @@ declare void @llvm.assume(i1)"#
         args: &[Arg],
         fctx: &mut FnEmitCtx,
     ) -> Val {
+        if let Some(v) = self.try_emit_mocked_extern_call(emeta, args, fctx) {
+            return v;
+        }
         let mut arg_vals: Vec<(Val, bool)> = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let is_mut = emeta
@@ -15891,6 +15965,16 @@ declare void @llvm.assume(i1)"#
             }
             arg_vals.push((v, false));
         }
+        self.emit_extern_call_with_eval_vals(emeta, &arg_vals, fctx)
+    }
+
+    pub(crate) fn emit_extern_call_with_eval_vals(
+        &mut self,
+        emeta: &ExternFnMeta,
+        arg_vals: &[(Val, bool)],
+        _fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let arg_vals = arg_vals.to_vec();
 
         let is_dm_rt = emeta.lib_name == "dm_rt";
         let use_sret = self.extern_uses_sret(&emeta.ret);
@@ -16451,6 +16535,14 @@ declare void @llvm.assume(i1)"#
         block: Option<&Block>,
         fctx: &mut FnEmitCtx,
     ) -> Val {
+        // 0. Native test mock handles & unified RSpec expectations
+        if let CgTy::MockHandle(info) = bval.ty.clone() {
+            return self.emit_mock_handle_method(bval, *info, field, args, block, fctx);
+        }
+        if let CgTy::Expectation(inner) = bval.ty.clone() {
+            return self.emit_expectation_method(bval, *inner, field, args, block, fctx);
+        }
+
         // 1. Ruby `n.times do |i| ... end`
         if field == "times" && bval.ty.is_int() {
             if let Some(blk) = block {
@@ -20916,6 +21008,7 @@ declare void @llvm.assume(i1)"#
             terminated: false,
             subst: fctx.subst.clone(),
             expected_ty: None,
+            mock_builders: HashMap::new(),
         };
 
         for (i, (cname, slot)) in captures.iter().enumerate() {
@@ -22302,6 +22395,7 @@ struct FnEmitCtx {
     terminated: bool,
     subst: HashMap<String, CgTy>,
     expected_ty: Option<CgTy>,
+    mock_builders: HashMap<String, (String, String)>,
 }
 
 fn sanitize_sym(name: &str) -> String {

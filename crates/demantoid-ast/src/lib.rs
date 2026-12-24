@@ -157,6 +157,7 @@ pub enum ItemKind {
     Impl(ImplDecl),
     Extend(ExtendDecl),
     ExternSpec(ExternSpecDecl),
+    Factory(FactoryDecl),
     Fn(FnDecl),
 }
 
@@ -262,6 +263,50 @@ pub struct ExternSpecDecl {
     pub lib_name: String,
     pub link_lib: Option<String>,
     pub methods: Vec<FnDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FactoryDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub is_alias: bool,
+    pub target_struct: String,
+    pub parent: Option<String>,
+    pub fields: Vec<FactoryFieldDecl>,
+    pub transients: Vec<FactoryTransientDecl>,
+    pub traits: Vec<FactoryTraitDecl>,
+    pub after_build: Vec<Block>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FactoryFieldDecl {
+    pub name: String,
+    pub kind: FactoryFieldKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum FactoryFieldKind {
+    Expr(Expr),
+    LazyBlock(Block),
+    Sequence(Block),
+}
+
+#[derive(Debug, Clone)]
+pub struct FactoryTransientDecl {
+    pub name: String,
+    pub default: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FactoryTraitDecl {
+    pub name: String,
+    pub fields: Vec<FactoryFieldDecl>,
+    pub transients: Vec<FactoryTransientDecl>,
+    pub after_build: Vec<Block>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -502,6 +547,10 @@ pub enum ExprKind {
         base: Box<Expr>,
         field: String,
         safe_nav: bool,
+    },
+    MethodRef {
+        receiver: Box<Expr>,
+        method: String,
     },
     Call {
         callee: Box<Expr>,
@@ -764,7 +813,7 @@ impl Program {
                     }
                 }
                 ItemKind::Fn(f) => Self::count_fn(f, s),
-                ItemKind::Const(_) | ItemKind::TypeAlias(_) => {}
+                ItemKind::Factory(_) | ItemKind::Const(_) | ItemKind::TypeAlias(_) => {}
             }
         }
     }

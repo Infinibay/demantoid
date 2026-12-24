@@ -267,6 +267,15 @@ See [docs/gpu.md](gpu.md) for the complete GPU & ML guide.
 - **Verify (`dm verify`):** Native pure-Rust formal verifier (`demantoid-verify`: LIA + GMI + bitwise + 8..128-bit integers + `DivSafe` + `ExactCast` + `CallRequires` + `GpuBoundsSafe` + `while`/`forall`/`decreases` + `spec def`/`proof` + concrete counterexamples) and optional `.vir.txt` certificates (`--emit-cert`).
 - **Release Verified (`dm build --verified -O2|-O3`):** requires full verification, validates `specs.lock`, and reports TCB via `dm audit --json`; eliminates redundant runtime checks and injects `@llvm.assume`, `range(...)`, `nsw`/`nuw`, and `willreturn`.
 
+### 5.4 Native Testing: RSpec BDD DSL, Typed Factories, and Zero-Overhead Mocks (`dm test`)
+- **Discovery & RSpec DSL:** `dm test [path] [--filter <substr>]` discovers `*_test.dm` and `*_spec.dm` files under `tests/` and `spec/` with `#[cfg(test)]` active. Specs support Ruby-style `describe "..." do`, `context "..." do`, `it "..." do`, `xit`, `pending`, lifecycle hooks (`before_all`, `after_all`, `before_each`, `after_each`), unified fluent `expect(val)` matchers (`to_eq`, `not_to_eq`, `to_be_gt/ge/lt/le`, `to_be_between`, `to_be_true/false`, `to_approx`, `to_contain`, `to_start_with`, `to_end_with`, `to_be_empty`, `to_have_len`, `to_include`, `to_be_some/none/some_eq`, `to_be_ok/err/ok_eq`, `to_satisfy`), plus explicit `SpecSuite` and custom `trait Matcher[T]`.
+- **Typed Factories (`factory T do ... end`):** Compile-time checked FactoryBot-style builders supporting `sequence(:field) { |n| ... }`, `transient do ... end` parameters, composable `trait :name do ... end`, lazy association blocks (`org { Factory.build(Org) }`), `after_build` hooks, `parent:` inheritance aliases (`factory :alias, T, parent: T`), `Factory.build`, `Factory.build_list`, `Factory.build_pair`, `T.factory(...)`, and `Factory.reset_sequences!`.
+- **Zero-Overhead Stubs, Mocks, Spies & Trait Doubles (`#[cfg(test)]` only):**
+  - Strictly statically type-checked (`allow`, `expect_call`, `expect_no_call`, `spy`, `mock(Trait)`, `with_mocks`, `in_order`).
+  - Covers all 5 targets: global/module/`extern_spec` functions, static/associated struct methods & `Clock.*`, class-wide instance methods (`Type#method`), MVS-safe concrete instance methods (`var.method` via test-only hidden `__dm_mock_id: UInt64` — never injected on `#[repr(C)]` or `view struct`s), and compile-time `trait` doubles (`mock(Trait) do |m| ... end`).
+  - Typed argument matchers (`.with(val, any_arg, _, matching { |x| ... }, in_range(lo..hi))`), actions (`.to_return`, `.to_return_sequence`, `.to_call { ... }`, `.and_call_original`), cardinalities (`.once`, `.twice`, `.exactly(n)`, `.at_least(n)`, `.at_most(n)`, `.never`, `.between(lo..hi)`), order verification (`.ordered` / `in_order`), and automatic RAII scope cleanup & verification on `it` / `with_mocks` exit.
+  - **Zero production overhead:** in non-test builds (`!cfg(test)`), zero mock symbols, zero branches, and zero `__dm_mock_id` struct fields are emitted; `dm verify` VIR and `no_alloc` boundaries are completely unaffected.
+
 ---
 
 ## 6. Compiler Architecture (10 Rust Crates + LLVM 23)

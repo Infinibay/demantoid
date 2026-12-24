@@ -1,0 +1,638 @@
+//! Comprehensive E2E and negative regression suite for:
+//! - Part 1: Typed Factories (`factory`, `sequence`, `transient`, `trait`, `after_build`, `parent:`, `Factory.build`, `build_list`, `build_pair`, `T.factory`, `reset_sequences!`)
+//! - Part 2: Zero-overhead `#[cfg(test)]` Stubs, Mocks, Spies & Trait Doubles (all 5 target kinds, matchers, cardinalities, `.ordered`, `in_order`, `with_mocks`, MVS `take` preservation, `#[repr(C)]` ABI preservation)
+//! - Part 3: Ambient Ruby RSpec DSL (`describe`, `context`, `it`, `xit`, `pending`, hooks, unified `expect`), `*_spec.dm` discovery, and zero production LLVM IR overhead.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn dm_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dm"))
+}
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("dm_fac_mock_{tag}_{pid}_{n}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn e2e_factories_full_lifecycle_and_laziness() {
+    let dir = make_temp_dir("factories");
+    let spec_path = dir.join("spec").join("user_factory_spec.dm");
+    fs::create_dir_all(spec_path.parent().unwrap()).unwrap();
+    fs::write(
+        &spec_path,
+        r#"module UserFactorySpec
+
+import std.test
+
+enum Role = Member | Admin | SuperAdmin
+
+struct Org
+  id: Int64
+  name: String
+end
+
+struct User
+  id: Int64
+  email: String
+  name: String
+  role: Role
+  active: Bool
+  tags: Array[String]
+  org: Org
+end
+
+impl User
+  pub def normalize!
+    @name = @name.trim.to_string
+  end
+end
+
+factory Org do
+  sequence(:id) { |n| n * 10 }
+  name "Acme"
+end
+
+factory User do
+  sequence(:id) { |n| n }
+  sequence(:email) { |n, ctx| "user#{n}@#{ctx.domain}" }
+  name   "  Alice  "
+  role   Role::Member
+  active true
+  tags   []
+
+  transient do
+    domain "example.com"
+    tag_count 0
+  end
+
+  trait :admin do
+    role Role::Admin
+    name "  Admin  "
+  end
+
+  trait :inactive do
+    active false
+  end
+
+  trait :with_tags do
+    after_build do |mut u, ctx|
+      i = 0
+      while i < ctx.tag_count
+        u.tags.push!("tag-#{i}")
+        i += 1
+      end
+    end
+  end
+
+  org { Factory.build(Org) }
+
+  after_build { |mut u| u.normalize! }
+end
+
+factory :super_admin, User, parent: User do
+  role Role::SuperAdmin
+  active true
+end
+
+describe "Factory DSL" do
+  it "builds defaults, sequences, lazy associations, and after_build hooks" do
+    Factory.reset_sequences!
+    u1 = Factory.build(User)
+    expect(u1.id).to_eq(1)
+    expect(u1.email).to_eq("user1@example.com")
+    expect(u1.name).to_eq("Alice")
+    expect(u1.active).to_be_true
+    expect(u1.tags).to_be_empty
+    expect(u1.org.id).to_eq(10)
+    expect(u1.org.name).to_eq("Acme")
+
+    # Overriding `org` must NOT increment Org's sequence (proves lazy evaluation!)
+    custom_org = Org.new(id: 999, name: "Custom")
+    u2 = Factory.build(User, :admin, :inactive, name: "  Andres  ", domain: "infinibay.io", org: take custom_org)
+    expect(u2.id).to_eq(2)
+    expect(u2.email).to_eq("user2@infinibay.io")
+    expect(u2.name).to_eq("Andres")
+    expect(u2.active).to_be_false
+    expect(u2.org.id).to_eq(999)
+
+    # Next default Org gets id 20 (NOT 30!) proving lazy org block wasn't evaluated for u2
+    o_next = Factory.build(Org)
+    expect(o_next.id).to_eq(20)
+  end
+
+  it "supports shorthand User.factory, parent alias, build_list, build_pair, and traits with transients" do
+    Factory.reset_sequences!
+    u3 = User.factory(:admin, name: "  Andres  ")
+    expect(u3.name).to_eq("Andres")
+    expect(u3.id).to_eq(1)
+
+    sa = Factory.build(:super_admin)
+    expect(sa.active).to_be_true
+
+    users = Factory.build_list(User, 4, :with_tags, tag_count: 3)
+    expect(users).to_have_len(4)
+    expect(users[0].tags).to_have_len(3)
+    expect(users[0].tags).to_include("tag-2")
+    expect(users[3].tags).to_have_len(3)
+
+    (p1, p2) = Factory.build_pair(User)
+    expect(p2.id).to_be_gt(p1.id)
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(dm_bin())
+        .args(["test", dir.to_str().unwrap()])
+        .output()
+        .expect("run dm test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "dm test factories failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("1 passed; 0 failed"), "stdout:\n{stdout}");
+
+    // Also verify `-O3` optimization level never optimizes away mocked dispatch!
+    let out_o3 = Command::new(dm_bin())
+        .args(["test", dir.to_str().unwrap(), "-O3"])
+        .output()
+        .expect("run dm test -O3");
+    assert!(
+        out_o3.status.success(),
+        "dm test -O3 mocks failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_o3.stdout),
+        String::from_utf8_lossy(&out_o3.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_mocks_all_five_targets_run_natively() {
+    let dir = make_temp_dir("mocks_run");
+    let spec_path = dir.join("spec").join("vm_lifecycle_spec.dm");
+    fs::create_dir_all(spec_path.parent().unwrap()).unwrap();
+    fs::write(
+        &spec_path,
+        r#"module VmLifecycleSpec
+
+import std.test
+
+extern_spec("libc")
+  def abs(x: Int32) -> Int32
+end
+
+struct KvmSystem
+  fd: Int32
+end
+
+impl KvmSystem
+  pub def open -> Result[Int64, String]
+    Ok(7)
+  end
+end
+
+struct VirtioBlk
+  queue_id: UInt32
+end
+
+impl VirtioBlk
+  pub def process_queue! -> UInt32
+    @queue_id + 100_u32
+  end
+end
+
+struct PciBus
+  vendor: UInt64
+end
+
+impl PciBus
+  pub def new_q35 -> PciBus
+    PciBus.new(vendor: 0x29C0_8086_u64)
+  end
+
+  pub def ecam_read(addr: UInt64, len: UInt32) -> UInt64
+    if addr == 0xE000_0000_u64 && len == 4_u32
+      @vendor
+    else
+      0_u64
+    end
+  end
+end
+
+#[repr(C)]
+struct CAbiDev
+  reg: UInt64
+end
+
+impl CAbiDev
+  pub def read_reg -> UInt64
+    @reg
+  end
+end
+
+struct AhciController
+  writes: Int64
+end
+
+impl AhciController
+  pub def mmio_write!(addr: UInt64, width: UInt32, val: UInt64)
+    _ = addr
+    _ = width
+    _ = val
+    @writes += 1
+  end
+end
+
+trait BlockStore
+  def sector_size -> UInt64
+  def read_sector(lba: UInt64) -> Result[Int64, String]
+  def flush!
+end
+
+def disk_boot[S: BlockStore](store: S) -> Result[Int64, String]
+  sz = store.sector_size
+  if sz != 512_u64
+    return Err("bad sector size")
+  end
+  store.read_sector(0_u64)
+end
+
+def helper_add(a: Int64, b: Int64) -> Int64
+  a + b
+end
+
+def unused_unlink(path: StrView) -> Int32
+  _ = path
+  0_i32
+end
+
+def consume_bus_and_read(take bus: PciBus) -> UInt64
+  bus.ecam_read(0xE000_0000_u64, 4_u32)
+end
+
+describe "VmLifecycle" do
+  it "stubs global fns, extern_spec, static methods, Clock sequences, instance methods, spies, and matchers" do
+    # Case 1a: global fn + predicate matcher with local capture + in_range
+    threshold = 10
+    allow(helper_add).with(matching { |x| x > threshold }, in_range(1..5)).to_return(999)
+    expect(helper_add(20, 3)).to_eq(999)
+    expect(helper_add(5, 3)).to_eq(8)
+
+    # Case 1b: extern_spec C FFI stubbed + real fallback
+    allow(libc.abs).with(-13_i32).to_return(777_i32)
+    expect(libc.abs(-13_i32)).to_eq(777_i32)
+    expect(libc.abs(-5_i32)).to_eq(5_i32)
+
+    expect_call(helper_add).at_least(1).at_most(3)
+    expect_no_call(unused_unlink)
+    _ = helper_add(1, 2)
+    _ = helper_add(3, 4)
+
+    # Case 2a: static associated struct method
+    allow(KvmSystem.open).to_return(Err("permission denied"))
+    expect(KvmSystem.open).to_be_err
+
+    # Case 2b: Clock.monotonic_ns sequence (repeats last element)
+    allow(Clock.monotonic_ns).to_return_sequence([1000, 2000, 5000])
+    expect(Clock.monotonic_ns).to_eq(1000)
+    expect(Clock.monotonic_ns).to_eq(2000)
+    expect(Clock.monotonic_ns).to_eq(5000)
+    expect(Clock.monotonic_ns).to_eq(5000)
+
+    # Case 3a: Type#method (any instance)
+    allow(VirtioBlk#process_queue!).to_return(1_u32)
+    mut blk = VirtioBlk.new(queue_id: 9_u32)
+    expect(blk.process_queue!).to_eq(1_u32)
+
+    # Case 3b: dynamic to_call with self_bus + args
+    allow(PciBus#ecam_read).to_call { |self_bus, addr, len|
+      if addr == 0xE000_0000_u64 && len == 4_u32
+        self_bus.vendor + 1_u64
+      else
+        0xFFFF_FFFF_u64
+      end
+    }
+    bus = PciBus.new_q35
+    expect(bus.ecam_read(0xE000_0000_u64, 4_u32)).to_eq(0x29C0_8087_u64)
+    expect(bus.ecam_read(0x1000_u64, 4_u32)).to_eq(0xFFFF_FFFF_u64)
+
+    # Case 3c: spy executes original implementation AND verifies expectations
+    spy(AhciController#mmio_write!)
+    expect_call(AhciController#mmio_write!).with(0xC002_0004_u64, 4_u32, any_arg).once
+    mut ahci = AhciController.new(writes: 0)
+    ahci.mmio_write!(0xC002_0004_u64, 4_u32, 0xDEADBEEF_u64)
+    expect(ahci.writes).to_eq(1)
+  end
+
+  it "auto-cleans all stubs from previous `it` and supports MVS-safe concrete instance mocking" do
+    # Verify previous `it`'s stubs were completely cleaned up!
+    expect(helper_add(20, 3)).to_eq(23)
+    expect(KvmSystem.open).to_be_ok_eq(7)
+
+    # Case 4: Concrete instance mocking preserves __dm_mock_id even across `take`!
+    bus_a = PciBus.new_q35
+    bus_b = PciBus.new_q35
+    allow(bus_a.ecam_read).to_return(0x1234_5678_u64)
+
+    expect(bus_a.ecam_read(0xE000_0000_u64, 4_u32)).to_eq(0x1234_5678_u64)
+    expect(bus_b.ecam_read(0xE000_0000_u64, 4_u32)).to_eq(0x29C0_8086_u64)
+
+    # Move `bus_a` via `take` -> mock STILL applies because __dm_mock_id moved with the value!
+    expect(consume_bus_and_read(take bus_a)).to_eq(0x1234_5678_u64)
+
+    # #[repr(C)] struct preserves exact 8-byte C ABI size (never gets __dm_mock_id injected!)
+    expect(Mem.size_of[CAbiDev]()).to_eq(8_u64)
+    dev_a = CAbiDev.new(reg: 11_u64)
+    dev_b = CAbiDev.new(reg: 22_u64)
+    allow(dev_a.read_reg).to_return(77_u64)
+    expect(dev_a.read_reg).to_eq(77_u64)
+    expect(dev_b.read_reg).to_eq(22_u64)
+  end
+
+  it "supports compile-time trait doubles and in_order / with_mocks scopes" do
+    # Case 5: Compile-time trait double
+    boot_magic = 0xAA55
+    store = mock(BlockStore) do |m|
+      m.allow(:sector_size).to_return(512_u64)
+      m.expect(:read_sector).with(0_u64).once.and_return(Ok(boot_magic))
+      m.expect(:flush!).never
+    end
+    res = disk_boot(store)
+    expect(res).to_be_ok_eq(0xAA55)
+
+    # Scoped `with_mocks` + `in_order`
+    with_mocks do
+      in_order do
+        expect_call(helper_add).with(1, 2).once
+        expect_call(helper_add).with(3, 4).once
+      end
+      _ = helper_add(1, 2)
+      _ = helper_add(3, 4)
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(dm_bin())
+        .args(["test", dir.to_str().unwrap()])
+        .output()
+        .expect("run dm test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "dm test mocks failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("1 passed; 0 failed"), "stdout:\n{stdout}");
+
+    // Also verify `-O3` optimization level never optimizes away mocked dispatch!
+    let out_o3 = Command::new(dm_bin())
+        .args(["test", dir.to_str().unwrap(), "-O3"])
+        .output()
+        .expect("run dm test -O3");
+    assert!(
+        out_o3.status.success(),
+        "dm test -O3 mocks failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_o3.stdout),
+        String::from_utf8_lossy(&out_o3.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn negative_mock_expectations_fail_with_received_calls_diagnostic() {
+    let dir = make_temp_dir("mock_fail_diag");
+    let spec_path = dir.join("fail_spec.dm");
+    fs::write(
+        &spec_path,
+        r#"module FailDiagSpec
+
+import std.test
+
+def ping(host: StrView, port: Int64) -> Int64
+  _ = host
+  port
+end
+
+describe "MockFailureDiagnostics" do
+  it "fails cleanly and lists received calls when expectation mismatches" do
+    expect_call(ping).with("prod.local", 443).once
+    _ = ping("staging.local", 8080)
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(dm_bin())
+        .args(["test", spec_path.to_str().unwrap()])
+        .output()
+        .expect("run dm test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "expected mock expectation mismatch to fail!\nstdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Mock expectation failed for `ping`"),
+        "expected detailed mock error, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("received calls:") && stdout.contains("\"staging.local\", 8080"),
+        "expected formatted received call list, got:\n{stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn negative_compile_time_errors_for_factories_mocks_and_prod_gating() {
+    let dir = make_temp_dir("neg_typeck");
+
+    // 1. Typo in factory override field
+    let f1 = dir.join("bad_fac_override.dm");
+    fs::write(
+        &f1,
+        r#"module BadFac1
+struct User
+  name: String
+end
+factory User do
+  name "Alice"
+end
+def main -> Int64
+  _u = Factory.build(User, naem: "Bob")
+  0
+end
+"#,
+    )
+    .unwrap();
+    let o1 = Command::new(dm_bin())
+        .args(["check", "--test", f1.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o1.status.success(), "typo in factory override must fail typeck");
+    let e1 = String::from_utf8_lossy(&o1.stderr);
+    assert!(e1.contains("no field or transient parameter `naem`"), "stderr:\n{e1}");
+
+    // 2. Wrong return type in `.to_return(...)`
+    let f2 = dir.join("bad_mock_ret.dm");
+    fs::write(
+        &f2,
+        r#"module BadMockRet
+def answer -> Int64
+  42
+end
+def main -> Int64
+  allow(answer).to_return("not an int")
+  0
+end
+"#,
+    )
+    .unwrap();
+    let o2 = Command::new(dm_bin())
+        .args(["check", "--test", f2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o2.status.success(), "wrong return type in to_return must fail typeck");
+
+    // 3. Unknown method on `Type#method` and on `mock(Trait)`
+    let f3 = dir.join("bad_mock_method.dm");
+    fs::write(
+        &f3,
+        r#"module BadMockMethod
+trait Store
+  def read -> Int64
+end
+def main -> Int64
+  _s = mock(Store) do |m|
+    m.expect(:nonexistent).once
+  end
+  0
+end
+"#,
+    )
+    .unwrap();
+    let o3 = Command::new(dm_bin())
+        .args(["check", "--test", f3.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o3.status.success(), "unknown trait method in mock() must fail typeck");
+    let e3 = String::from_utf8_lossy(&o3.stderr);
+    assert!(e3.contains("has no method `nonexistent`"), "stderr:\n{e3}");
+
+    // 4. `allow(...)` forbidden in production build (`dm check` without `--test`)
+    let f4 = dir.join("prod_mock_forbidden.dm");
+    fs::write(
+        &f4,
+        r#"module ProdMockForbidden
+def answer -> Int64
+  42
+end
+def main -> Int64
+  allow(answer).to_return(1)
+  0
+end
+"#,
+    )
+    .unwrap();
+    let o4 = Command::new(dm_bin())
+        .args(["check", f4.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!o4.status.success(), "allow() outside --test must fail typeck");
+    let e4 = String::from_utf8_lossy(&o4.stderr);
+    assert!(e4.contains("only available in test builds"), "stderr:\n{e4}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_production_overhead_and_verify_invariance() {
+    let dir = make_temp_dir("zero_overhead");
+    let src_path = dir.join("prod_verified.dm");
+    let ll_path = dir.join("prod_verified.ll");
+    let bin_path = dir.join("prod_verified");
+
+    fs::write(
+        &src_path,
+        r#"module ProdVerified
+
+struct Account
+  balance: Int64
+end
+
+impl Account
+  pub verified total def deposit(amount: Int64) -> res: Int64
+    requires amount >= 0 && @balance >= 0 && @balance <= 1000000 && amount <= 1000000
+    ensures res == @balance + amount
+
+    @balance + amount
+  end
+end
+
+#[cfg(test)]
+factory Account do
+  balance 100
+end
+
+def main -> Int64
+  acc = Account.new(balance: 50)
+  acc.deposit(25) - 75
+end
+"#,
+    )
+    .unwrap();
+
+    // 1. `dm verify` passes cleanly with zero VIR alteration!
+    let ver = Command::new(dm_bin())
+        .args(["verify", src_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ver.status.success(),
+        "dm verify failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ver.stdout),
+        String::from_utf8_lossy(&ver.stderr)
+    );
+
+    // 2. Production `dm build` emits ZERO mock/spec/factory symbols and ZERO `__dm_mock_id`!
+    let bld = Command::new(dm_bin())
+        .args([
+            "build",
+            src_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+            "--emit-llvm-unopt",
+            ll_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bld.status.success(),
+        "dm build failed:\n{}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let ir = fs::read_to_string(&ll_path).expect("read prod LLVM IR");
+    assert!(!ir.contains("dm_mock_"), "prod IR must contain ZERO dm_mock_* symbols!\n{ir}");
+    assert!(!ir.contains("dm_spec_"), "prod IR must contain ZERO dm_spec_* symbols!\n{ir}");
+    assert!(!ir.contains("dm_factory_"), "prod IR must contain ZERO dm_factory_* symbols!\n{ir}");
+    assert!(!ir.contains("__dm_mock_id"), "prod IR must contain ZERO __dm_mock_id fields!\n{ir}");
+    assert!(ir.contains("%struct.Account = type { i64 }"), "Account layout must stay exact 1-field i64!\n{ir}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

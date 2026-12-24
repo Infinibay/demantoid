@@ -62,6 +62,7 @@ pub enum TokenKind {
     LBrace,
     RBrace,
     HashBracket, // #[
+    Hash,        // Type#method (only when immediately adjacent to ident/RBracket and ident)
 
     // Punctuation & operators
     Comma,
@@ -214,6 +215,25 @@ impl<'a> Lexer<'a> {
                         self.pos += 2;
                         tokens.push(Token {
                             kind: TokenKind::HashBracket,
+                            span: Span::new(start, self.pos),
+                        });
+                    } else if tokens.last().is_some_and(|prev| {
+                        prev.span.end == self.pos
+                            && match &prev.kind {
+                                TokenKind::Ident(s) => {
+                                    s.as_bytes().first().is_some_and(|c| c.is_ascii_uppercase())
+                                }
+                                TokenKind::RBracket => true,
+                                _ => false,
+                            }
+                    }) && self
+                        .peek_at(1)
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                    {
+                        let start = self.pos;
+                        self.pos += 1;
+                        tokens.push(Token {
+                            kind: TokenKind::Hash,
                             span: Span::new(start, self.pos),
                         });
                     } else {
