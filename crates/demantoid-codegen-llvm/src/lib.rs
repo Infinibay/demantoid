@@ -5839,7 +5839,12 @@ declare void @llvm.assume(i1)"#
         // Prepare return value BEFORE dropping scope locals
         let scalar_ret = if fctx.ret_ty.is_aggregate() {
             if let Some(v) = coerced_val {
-                self.emit_memcpy("%_ret", &v.reg, &fctx.ret_ty);
+                if v.ty.is_aggregate() && v.reg != "0" && v.reg != "null" {
+                    self.emit_memcpy("%_ret", &v.reg, &fctx.ret_ty);
+                } else {
+                    let rlt = fctx.ret_ty.llvm_name(self.opts.target);
+                    writeln!(self.body_ir, "  store {rlt} zeroinitializer, ptr %_ret").unwrap();
+                }
             }
             None
         } else if matches!(fctx.ret_ty, CgTy::Void) {
@@ -5867,6 +5872,14 @@ declare void @llvm.assume(i1)"#
     }
 
     fn emit_memcpy(&mut self, dst: &str, src: &str, ty: &CgTy) {
+        if dst == "0" || dst == "null" {
+            return;
+        }
+        if src == "0" || src == "null" {
+            let lt = ty.llvm_name(self.opts.target);
+            writeln!(self.body_ir, "  store {lt} zeroinitializer, ptr {dst}").unwrap();
+            return;
+        }
         let bytes = ty.byte_size(self.opts.target, &self.structs, &self.payload_enums);
         let sz = self.opts.target.size_ty();
         writeln!(
@@ -17314,7 +17327,7 @@ declare void @llvm.assume(i1)"#
             let sv = self.string_to_str(&bval);
             let sz = self.opts.target.size_ty();
             match field {
-                "size" | "len" | "byte_len" => {
+                "size" | "len" | "byte_len" | "bytesize" => {
                     let gep = self.fresh_tmp();
                     let t = self.fresh_tmp();
                     writeln!(
@@ -18168,7 +18181,13 @@ declare void @llvm.assume(i1)"#
                             ty: CgTy::I1,
                         },
                     );
-                    return self.load_agg_field(&opt_ll, &bval.reg, 1, &inner);
+                    let inner_val = self.load_agg_field(&opt_ll, &bval.reg, 1, &inner);
+                    if inner.is_aggregate() {
+                        let out = self.alloc_agg(&inner);
+                        self.emit_memcpy(&out.reg, &inner_val.reg, &inner);
+                        return out;
+                    }
+                    return inner_val;
                 }
                 "unwrap_or" if !args.is_empty() => {
                     return self.emit_option_or_result_unwrap_or(bval, &inner, &args[0].value, fctx);
@@ -18206,7 +18225,13 @@ declare void @llvm.assume(i1)"#
                             ty: CgTy::I1,
                         },
                     );
-                    return self.load_agg_field(&res_ll, &bval.reg, 1, &ok);
+                    let ok_val = self.load_agg_field(&res_ll, &bval.reg, 1, &ok);
+                    if ok.is_aggregate() {
+                        let out = self.alloc_agg(&ok);
+                        self.emit_memcpy(&out.reg, &ok_val.reg, &ok);
+                        return out;
+                    }
+                    return ok_val;
                 }
                 "unwrap_err" => {
                     let tag = self.load_tag_i8(&res_ll, &bval.reg);
@@ -18221,7 +18246,13 @@ declare void @llvm.assume(i1)"#
                             ty: CgTy::I1,
                         },
                     );
-                    return self.load_agg_field(&res_ll, &bval.reg, 2, &err);
+                    let err_val = self.load_agg_field(&res_ll, &bval.reg, 2, &err);
+                    if err.is_aggregate() {
+                        let out = self.alloc_agg(&err);
+                        self.emit_memcpy(&out.reg, &err_val.reg, &err);
+                        return out;
+                    }
+                    return err_val;
                 }
                 "unwrap_or" if !args.is_empty() => {
                     return self.emit_option_or_result_unwrap_or(bval, &ok, &args[0].value, fctx);
@@ -21420,6 +21451,10 @@ declare void @llvm.assume(i1)"#
         }
         let merge_lbl = self.fresh_lbl("match_end");
         let mut res_slot: Option<LocalSlot> = None;
+        let mut any_arm_fell_through = false;
+        let has_catch_all = arms
+            .iter()
+            .any(|a| matches!(a.pattern, Pattern::Wildcard | Pattern::Ident(_)));
         let mut untyped_none_flag: Option<String> = None;
         let mut view_downgrade: Option<(String, LocalSlot)> = None;
 
@@ -21538,6 +21573,7 @@ declare void @llvm.assume(i1)"#
                         }
                     }
                 }
+                any_arm_fell_through = true;
                 writeln!(self.body_ir, "  br label %{merge_lbl}").unwrap();
             }
             fctx.terminated = false;
@@ -21545,6 +21581,14 @@ declare void @llvm.assume(i1)"#
         }
 
         fctx.expected_ty = saved_exp_for_view;
+        if has_catch_all && !any_arm_fell_through {
+            writeln!(self.body_ir, "  unreachable").unwrap();
+            fctx.terminated = true;
+            return Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            };
+        }
         writeln!(self.body_ir, "  br label %{merge_lbl}").unwrap();
         writeln!(self.body_ir, "{merge_lbl}:").unwrap();
         if let (Some((vflag, vslot)), Some(ref rs)) = (view_downgrade, &res_slot) {

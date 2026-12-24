@@ -1700,6 +1700,8 @@ declare void @free(ptr) #0
 
                         if let Some(blk) = block {
                             let prev_builders = fctx.mock_builders.clone();
+                            let saved_locals = fctx.locals.clone();
+                            let saved_narrowed = fctx.narrowed_option_origins.clone();
                             if let Some(p0) = blk.params.first() {
                                 fctx.mock_builders
                                     .insert(p0.clone(), (trait_name.clone(), id_reg));
@@ -1714,6 +1716,8 @@ declare void @free(ptr) #0
                             if let Some(vars) = fctx.drop_scopes.pop() {
                                 self.emit_drop_scope_vars(&vars);
                             }
+                            fctx.locals = saved_locals;
+                            fctx.narrowed_option_origins = saved_narrowed;
                             fctx.mock_builders = prev_builders;
                         }
                         return Some(out);
@@ -1724,6 +1728,8 @@ declare void @free(ptr) #0
                         writeln!(self.body_ir, "  {sid} = call i64 @dm_mock_scope_enter()")
                             .unwrap();
                         if let Some(blk) = block {
+                            let saved_locals = fctx.locals.clone();
+                            let saved_narrowed = fctx.narrowed_option_origins.clone();
                             fctx.drop_scopes.push(Vec::new());
                             for s in &blk.body {
                                 if fctx.terminated {
@@ -1734,6 +1740,8 @@ declare void @free(ptr) #0
                             if let Some(vars) = fctx.drop_scopes.pop() {
                                 self.emit_drop_scope_vars(&vars);
                             }
+                            fctx.locals = saved_locals;
+                            fctx.narrowed_option_origins = saved_narrowed;
                         }
                         let _ok = self.fresh_tmp();
                         writeln!(
@@ -1751,6 +1759,8 @@ declare void @free(ptr) #0
                         writeln!(self.body_ir, "  call void @dm_mock_set_in_order(i32 1)")
                             .unwrap();
                         if let Some(blk) = block {
+                            let saved_locals = fctx.locals.clone();
+                            let saved_narrowed = fctx.narrowed_option_origins.clone();
                             fctx.drop_scopes.push(Vec::new());
                             for s in &blk.body {
                                 if fctx.terminated {
@@ -1761,6 +1771,8 @@ declare void @free(ptr) #0
                             if let Some(vars) = fctx.drop_scopes.pop() {
                                 self.emit_drop_scope_vars(&vars);
                             }
+                            fctx.locals = saved_locals;
+                            fctx.narrowed_option_origins = saved_narrowed;
                         }
                         writeln!(self.body_ir, "  call void @dm_mock_set_in_order(i32 0)")
                             .unwrap();
@@ -1785,6 +1797,8 @@ declare void @free(ptr) #0
                         )
                         .unwrap();
                         if let Some(blk) = block {
+                            let saved_locals = fctx.locals.clone();
+                            let saved_narrowed = fctx.narrowed_option_origins.clone();
                             fctx.drop_scopes.push(Vec::new());
                             for s in &blk.body {
                                 if fctx.terminated {
@@ -1795,6 +1809,8 @@ declare void @free(ptr) #0
                             if let Some(vars) = fctx.drop_scopes.pop() {
                                 self.emit_drop_scope_vars(&vars);
                             }
+                            fctx.locals = saved_locals;
+                            fctx.narrowed_option_origins = saved_narrowed;
                         }
                         let auto_fin = if fname == "describe" { 1 } else { 0 };
                         writeln!(
@@ -1829,6 +1845,8 @@ declare void @free(ptr) #0
                         .unwrap();
                         writeln!(self.body_ir, "{lbl_run}:").unwrap();
                         if let Some(blk) = block {
+                            let saved_locals = fctx.locals.clone();
+                            let saved_narrowed = fctx.narrowed_option_origins.clone();
                             fctx.drop_scopes.push(Vec::new());
                             for s in &blk.body {
                                 if fctx.terminated {
@@ -1839,6 +1857,8 @@ declare void @free(ptr) #0
                             if let Some(vars) = fctx.drop_scopes.pop() {
                                 self.emit_drop_scope_vars(&vars);
                             }
+                            fctx.locals = saved_locals;
+                            fctx.narrowed_option_origins = saved_narrowed;
                         }
                         writeln!(self.body_ir, "  call void @dm_spec_end_example()").unwrap();
                         writeln!(self.body_ir, "  br label %{lbl_end}").unwrap();

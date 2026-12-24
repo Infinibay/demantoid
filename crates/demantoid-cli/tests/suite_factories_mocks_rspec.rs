@@ -743,3 +743,96 @@ end
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn regression_hyperion_four_compiler_bugs_o1() {
+    let dir = make_temp_dir("hyperion_4bugs");
+    let spec_path = dir.join("spec").join("hyperion_regressions_spec.dm");
+    fs::create_dir_all(spec_path.parent().unwrap()).unwrap();
+    fs::write(
+        &spec_path,
+        r#"module HyperionRegressionsSpec
+
+import std.test
+
+struct Big96
+  f0: UInt64; f1: UInt64; f2: UInt64; f3: UInt64
+  f4: UInt64; f5: UInt64; f6: UInt64; f7: UInt64
+  f8: UInt64; f9: UInt64; f10: UInt64; f11: UInt64
+end
+
+struct VmTypeA
+  vcpus: Int64
+end
+
+struct VmTypeB
+  name: String
+  ram_mb: UInt64
+end
+
+# Bug #2: Exhaustive match where every arm returns a 96-byte struct must NOT emit `memcpy(..., ptr 0, ...)`
+def build_big_via_match_returns(k: Int64) -> Big96
+  match k
+    when 1
+      return Big96.new(f0: 11_u64, f1: 22_u64, f2: 33_u64, f3: 44_u64, f4: 55_u64, f5: 66_u64, f6: 77_u64, f7: 88_u64, f8: 99_u64, f9: 100_u64, f10: 111_u64, f11: 122_u64)
+    when _
+      return Big96.new(f0: 999_u64, f1: 0_u64, f2: 0_u64, f3: 0_u64, f4: 0_u64, f5: 0_u64, f6: 0_u64, f7: 0_u64, f8: 0_u64, f9: 0_u64, f10: 0_u64, f11: 888_u64)
+  end
+end
+
+def make_opt_big -> Option[Big96]
+  Some(build_big_via_match_returns(1))
+end
+
+def make_res_big -> Result[Big96, String]
+  Ok(build_big_via_match_returns(1))
+end
+
+# Bug #3: Reusing the same local name `vm` with DIFFERENT struct types in sibling `describe` blocks
+describe "Sibling A" do
+  it "uses vm as VmTypeA and checks Big96 Option.unwrap + test.ok! + String.bytesize" do
+    vm = VmTypeA.new(vcpus: 4)
+    expect(vm.vcpus).to_eq(4)
+
+    # Bug #1: Option[Big96].unwrap & test.ok! return intact struct fields at -O1
+    b1 = make_opt_big().unwrap
+    expect(b1.f0).to_eq(11_u64)
+    expect(b1.f11).to_eq(122_u64)
+
+    b2 = test.ok!(make_res_big())
+    expect(b2.f0).to_eq(11_u64)
+    expect(b2.f11).to_eq(122_u64)
+
+    # Bug #4: String.bytesize and StrView.bytesize return exact UTF-8 byte length
+    s = "héllo".to_string
+    expect(s.bytesize).to_eq(6)
+    expect("hyperion".bytesize).to_eq(8)
+  end
+end
+
+describe "Sibling B" do
+  it "reuses local name `vm` as VmTypeB without LLVM IR type conflict" do
+    vm = VmTypeB.new(name: "q35", ram_mb: 2048_u64)
+    expect(vm.name).to_eq("q35")
+    expect(vm.ram_mb).to_eq(2048_u64)
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let out = Command::new(dm_bin())
+            .args(["test", dir.to_str().unwrap(), opt])
+            .output()
+            .expect("run dm test hyperion_4bugs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "dm test {opt} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+

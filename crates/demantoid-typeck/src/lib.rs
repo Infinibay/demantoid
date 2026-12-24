@@ -6180,7 +6180,7 @@ impl Checker {
                     })
                     .unwrap_or(Ty::Unknown),
                 Ty::String | Ty::Str => match field {
-                    "size" | "len" | "byte_len" => Ty::Int64,
+                    "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
                     "empty?" | "blank?" => Ty::Bool,
                     "trim" | "as_str" | "slice" | "slice_bytes" => Ty::Str,
                     _ => Ty::Unknown,
@@ -6358,7 +6358,7 @@ impl Checker {
                 })
                 .unwrap_or(Ty::Unknown),
             Ty::String | Ty::Str => match field {
-                "size" | "len" | "byte_len" => Ty::Int64,
+                "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
                 "empty?" | "blank?" | "casecmp?" | "starts_with?" | "ends_with?" | "contains?" => {
                     Ty::Bool
                 }
