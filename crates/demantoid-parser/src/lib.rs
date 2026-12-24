@@ -20,6 +20,7 @@ struct Parser {
     errors: Vec<Diagnostic>,
     depth: usize,
     depth_exceeded: bool,
+    forbid_trailing_block: bool,
 }
 
 impl Parser {
@@ -30,6 +31,7 @@ impl Parser {
             errors: Vec::new(),
             depth: 0,
             depth_exceeded: false,
+            forbid_trailing_block: false,
         }
     }
 
@@ -1972,7 +1974,8 @@ impl Parser {
             ) {
             None
         } else {
-            Some(self.parse_expr()?)
+            let e = self.parse_expr()?;
+            Some(self.parse_command_call_if_applicable(e)?)
         };
         let guard = self.parse_opt_postfix_guard()?;
         let end = self.tokens[self.pos.saturating_sub(1)].span;
@@ -2090,7 +2093,8 @@ impl Parser {
             let ty = self.parse_type()?;
             self.expect(TokenKind::Eq, "`=`")?;
             self.skip_only_newlines();
-            let value = self.parse_expr()?;
+            let raw_val = self.parse_expr()?;
+            let value = self.parse_command_call_if_applicable(raw_val)?;
             let span = start.merge(value.span);
             let stmt = Stmt {
                 attrs: Vec::new(),
@@ -2203,76 +2207,10 @@ impl Parser {
             return self.maybe_wrap_postfix_guard(stmt);
         }
 
-        // Ruby-style parenless RSpec DSL calls: `describe "VmLifecycle" do ... end`,
-        // `context "when..." do ... end`, `it "handles..." do ... end`, `xit "..." do ... end`, `pending "..."`
-        if let ExprKind::Ident(ref name) = expr.kind {
-            if matches!(name.as_str(), "describe" | "context" | "it" | "xit" | "pending")
-                && (matches!(
-                    self.peek_kind(),
-                    TokenKind::StringLit(_) | TokenKind::StringStart(_)
-                ) || (matches!(self.peek_kind(), TokenKind::Ident(_))
-                    && matches!(self.peek_at(1).kind, TokenKind::KwDo | TokenKind::LBrace)))
-            {
-                let arg = self.parse_primary()?;
-                let block = self.parse_opt_trailing_block()?;
-                let span_end = block.as_ref().map(|b| b.span).unwrap_or(arg.span);
-                let span = expr.span.merge(span_end);
-                expr = Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(expr),
-                        type_args: Vec::new(),
-                        args: vec![Arg {
-                            name: None,
-                            span: arg.span,
-                            value: arg,
-                        }],
-                        block,
-                    },
-                    span,
-                };
-            }
-        }
-
-        // Ruby-style command call without parens at statement level: `puts "Hello"` / `print x`
-        if let ExprKind::Ident(ref name) = expr.kind {
-            if matches!(name.as_str(), "puts" | "print" | "eputs" | "assert")
-                && (matches!(
-                    self.peek_kind(),
-                    TokenKind::StringLit(_)
-                        | TokenKind::StringStart(_)
-                        | TokenKind::IntLit(_)
-                        | TokenKind::FloatLit(_)
-                        | TokenKind::CharLit(_)
-                        | TokenKind::KwTrue
-                        | TokenKind::KwFalse
-                        | TokenKind::KwNil
-                        | TokenKind::FieldRef(_)
-                        | TokenKind::Ident(_)
-                        | TokenKind::LParen
-                        | TokenKind::LBracket
-                        | TokenKind::Colon
-                        | TokenKind::Bang
-                        | TokenKind::Minus
-                ) || (matches!(self.peek_kind(), TokenKind::LBrace)
-                    && self.looks_like_map_literal()))
-            {
-                let arg = self.parse_expr()?;
-                let span = expr.span.merge(arg.span);
-                expr = Expr {
-                    kind: ExprKind::Call {
-                        callee: Box::new(expr),
-                        type_args: Vec::new(),
-                        args: vec![Arg {
-                            name: None,
-                            span: arg.span,
-                            value: arg,
-                        }],
-                        block: None,
-                    },
-                    span,
-                };
-            }
-        }
+        // General Ruby-style parenless command calls at statement level:
+        // e.g. `greet "Alice"`, `add 1, 2`, `obj.configure host: "localhost", port: 8080`,
+        // `router.get "/hi" do |req| ... end`, `describe "Suite" do ... end`, `puts "Hello"`.
+        expr = self.parse_command_call_if_applicable(expr)?;
 
         let assign_op = match self.peek_kind() {
             TokenKind::Eq => Some(AssignOp::Assign),
@@ -2287,7 +2225,8 @@ impl Parser {
         if let Some(op) = assign_op {
             self.bump();
             self.skip_only_newlines();
-            let value = self.parse_expr()?;
+            let raw_val = self.parse_expr()?;
+            let value = self.parse_command_call_if_applicable(raw_val)?;
             let span = start.merge(value.span);
             let target = if op == AssignOp::Assign {
                 match expr.kind {
@@ -2332,6 +2271,137 @@ impl Parser {
             span,
         };
         self.maybe_wrap_postfix_guard(stmt)
+    }
+
+    fn can_start_command_arg(&self) -> bool {
+        match self.peek_kind() {
+            TokenKind::StringLit(_)
+            | TokenKind::StringStart(_)
+            | TokenKind::IntLit(_)
+            | TokenKind::FloatLit(_)
+            | TokenKind::CharLit(_)
+            | TokenKind::KwTrue
+            | TokenKind::KwFalse
+            | TokenKind::KwNil
+            | TokenKind::FieldRef(_)
+            | TokenKind::Colon
+            | TokenKind::Bang
+            | TokenKind::KwMut
+            | TokenKind::KwTake
+            | TokenKind::Pipe
+            | TokenKind::PipePipe => true,
+            TokenKind::Ident(s) => {
+                !(s == "not" && matches!(self.peek_at(1).kind, TokenKind::KwIn))
+            }
+            TokenKind::LBrace => self.looks_like_map_literal(),
+            _ => false,
+        }
+    }
+
+    /// Parses general Ruby-style parenless function and method calls with 1+ arguments
+    /// (positional, named `k: v`, `mut`/`take`, lambdas, plus optional trailing `do ... end` / `{ ... }`).
+    fn parse_command_call_if_applicable(&mut self, expr: Expr) -> Result<Expr, ()> {
+        let is_callable_head = matches!(
+            &expr.kind,
+            ExprKind::Ident(_) | ExprKind::FieldAccess { .. }
+        ) || matches!(
+            &expr.kind,
+            ExprKind::Call {
+                type_args,
+                args,
+                block: None,
+                ..
+            } if !type_args.is_empty() && args.is_empty()
+        );
+        if !is_callable_head || !self.can_start_command_arg() {
+            return Ok(expr);
+        }
+
+        let prev_forbid = self.forbid_trailing_block;
+        self.forbid_trailing_block = true;
+        let mut args = Vec::new();
+        let parse_res: Result<(), ()> = (|| {
+            loop {
+                let arg_start = self.peek().span;
+                // Named argument `name: value` (only when identifier is followed by `:` and not `::`)
+                if let Some(ident) = self.peek().as_ident_like().map(str::to_string) {
+                    if matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                        self.bump(); // name
+                        self.bump(); // `:`
+                        let val = self.parse_expr()?;
+                        let sp = arg_start.merge(val.span);
+                        args.push(Arg {
+                            name: Some(ident),
+                            value: val,
+                            span: sp,
+                        });
+                    } else {
+                        let val = self.parse_expr()?;
+                        let sp = val.span;
+                        args.push(Arg {
+                            name: None,
+                            value: val,
+                            span: sp,
+                        });
+                    }
+                } else {
+                    let val = self.parse_expr()?;
+                    let sp = val.span;
+                    args.push(Arg {
+                        name: None,
+                        value: val,
+                        span: sp,
+                    });
+                }
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                    self.skip_only_newlines();
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        self.forbid_trailing_block = prev_forbid;
+        parse_res?;
+
+        let block = self.parse_opt_trailing_block()?;
+        let end_span = block
+            .as_ref()
+            .map(|b| b.span)
+            .or_else(|| args.last().map(|a| a.span))
+            .unwrap_or(expr.span);
+        let span = expr.span.merge(end_span);
+
+        let call_expr = match expr.kind {
+            ExprKind::Call {
+                callee,
+                type_args,
+                args: existing_args,
+                block: None,
+            } if !type_args.is_empty() && existing_args.is_empty() => Expr {
+                kind: ExprKind::Call {
+                    callee,
+                    type_args,
+                    args,
+                    block,
+                },
+                span,
+            },
+            kind => Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind,
+                        span: expr.span,
+                    }),
+                    type_args: Vec::new(),
+                    args,
+                    block,
+                },
+                span,
+            },
+        };
+        Ok(call_expr)
     }
 
     fn try_parse_struct_destructure(&mut self) -> Option<(Vec<(String, String)>, Span)> {
@@ -2521,7 +2591,7 @@ impl Parser {
                     self.bump();
                     OrFallback::Break
                 }
-                TokenKind::KwDo => {
+                TokenKind::KwDo if !self.forbid_trailing_block => {
                     self.bump();
                     let body = self.parse_block_until_end()?;
                     self.expect(TokenKind::KwEnd, "`end` for `or do` block")?;
@@ -3345,7 +3415,7 @@ impl Parser {
                         };
                     }
                 }
-                TokenKind::KwDo => {
+                TokenKind::KwDo if !self.forbid_trailing_block => {
                     let block = self.parse_trailing_block()?;
                     let span = expr.span.merge(block.span);
                     expr = match expr.kind {

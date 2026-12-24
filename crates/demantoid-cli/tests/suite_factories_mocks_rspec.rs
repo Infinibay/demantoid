@@ -636,3 +636,110 @@ end
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_general_ruby_parenless_calls_with_and_without_args() {
+    let dir = make_temp_dir("parenless_calls");
+    let src_path = dir.join("parenless_demo.dm");
+    fs::write(
+        &src_path,
+        r#"module ParenlessDemo
+
+struct Counter
+  val: Int64
+  label: String
+end
+
+impl Counter
+  pub def inc!
+    @val += 1
+  end
+
+  pub def add!(n: Int64)
+    @val += n
+  end
+
+  pub def configure!(label: String, delta: Int64)
+    @label = take label
+    @val += delta
+  end
+
+  pub def compute(a: Int64, b: Int64) -> Int64
+    @val + a * b
+  end
+
+  pub def map_with(offset: Int64, f: Fn(Int64) -> Int64) -> Int64
+    f(@val + offset)
+  end
+end
+
+def sum_three(a: Int64, b: Int64, c: Int64) -> Int64
+  return a + b + c
+end
+
+def double_via_return(x: Int64) -> Int64
+  return sum_three x, x, 0
+end
+
+def bump!(mut c: Counter, n: Int64)
+  c.add! n
+end
+
+def main -> Int64
+  mut c = Counter.new(val: 0, label: "init")
+
+  # 0-arg method without parens
+  c.inc!
+  assert c.val == 1
+
+  # 1-arg method without parens
+  c.add! 9
+  assert c.val == 10
+
+  # Multi-arg + named args without parens
+  c.configure! label: "ready", delta: 5
+  assert c.label == "ready"
+  assert c.val == 15
+
+  # Multi-arg free function with `mut` without parens
+  bump! mut c, 5
+  assert c.val == 20
+
+  # RHS of assignment and `return` without parens
+  total = c.compute 6, 7
+  assert total == 62
+  s: Int64 = sum_three 1, 2, 3
+  assert s == 6
+  assert double_via_return(21) == 42
+
+  # Method with arg + trailing `do ... end` block without parens
+  mapped = c.map_with 10 do |v|
+    v * 2
+  end
+  assert mapped == 60
+
+  # Ensure arithmetic `a - b` is still subtraction, not parenless call
+  diff = total - s
+  assert diff == 56
+
+  puts "PARENLESS_OK"
+  0
+end
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(dm_bin())
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .expect("run dm run parenless_demo");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "dm run parenless_demo failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("PARENLESS_OK"), "stdout:\n{stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
