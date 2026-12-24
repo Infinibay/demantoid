@@ -102,17 +102,18 @@ pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf
 
     if let Some(root) = find_workspace_root(workspace_hint) {
         let src_mtime = newest_rt_source_mtime(&root);
-        let candidates = [
+        let release_candidates = [
             root.join("target").join("release").join(lib_name),
-            root.join("target").join("debug").join(lib_name),
             root.join("target")
                 .join("dm-rt-cache")
                 .join("release")
                 .join(lib_name),
         ];
-        // Pick the most recently modified fresh prebuilt staticlib (not older than rt sources).
+        let debug_candidate = root.join("target").join("debug").join(lib_name);
+        // Prefer the most recently modified fresh release staticlib over debug so
+        // optimized builds never accidentally link an unoptimized debug runtime.
         let mut best: Option<(SystemTime, PathBuf)> = None;
-        for cand in candidates {
+        for cand in release_candidates {
             if cand.is_file() {
                 let mtime = std::fs::metadata(&cand)
                     .and_then(|m| m.modified())
@@ -131,6 +132,14 @@ pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf
         }
         if let Some((_, path)) = best {
             return Some(path);
+        }
+        if debug_candidate.is_file() {
+            let mtime = std::fs::metadata(&debug_candidate)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            if mtime >= src_mtime {
+                return Some(debug_candidate);
+            }
         }
 
         // Auto-build into an isolated cache dir so it never deadlocks with an outer `cargo` lock.

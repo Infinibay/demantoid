@@ -34,6 +34,13 @@ pub(crate) fn dm_array_oob_abort(idx: usize, len: usize) -> ! {
     std::process::abort();
 }
 
+#[no_mangle]
+#[inline(never)]
+#[cold]
+pub extern "C" fn dm_rt_array_oob_abort(idx: usize, len: usize) -> ! {
+    dm_array_oob_abort(idx, len)
+}
+
 #[inline]
 pub(crate) fn dm_checked_add_size(a: usize, b: usize, what: &str) -> usize {
     match a.checked_add(b) {

@@ -703,6 +703,8 @@ struct LlvmCodegen {
     extra_attr_groups: Vec<String>,
     extra_attr_map: HashMap<String, usize>,
     nontemporal_md_id: Option<usize>,
+    likely_branch_md_id: Option<usize>,
+    tbaa_md_ids: Option<(usize, usize)>,
     outlined_fns: String,
     globals: String,
     body_ir: String,
@@ -853,6 +855,8 @@ impl LlvmCodegen {
             extra_attr_groups: Vec::new(),
             extra_attr_map: HashMap::new(),
             nontemporal_md_id: None,
+            likely_branch_md_id: None,
+            tbaa_md_ids: None,
             outlined_fns: String::new(),
             globals: String::new(),
             body_ir: String::new(),
@@ -1215,6 +1219,54 @@ impl LlvmCodegen {
         id
     }
 
+    fn likely_branch_md(&mut self) -> usize {
+        if let Some(id) = self.likely_branch_md_id {
+            return id;
+        }
+        let id = self.next_md_id;
+        self.next_md_id += 1;
+        self.loop_md_nodes
+            .push(format!("!{id} = !{{!\"branch_weights\", i32 2000, i32 1}}"));
+        self.likely_branch_md_id = Some(id);
+        id
+    }
+
+    fn ensure_tbaa_mds(&mut self) -> (usize, usize) {
+        if let Some(ids) = self.tbaa_md_ids {
+            return ids;
+        }
+        let root = self.next_md_id;
+        let any = root + 1;
+        let hdr_ty = root + 2;
+        let hdr_tag = root + 3;
+        let scalar_ty = root + 4;
+        let scalar_tag = root + 5;
+        self.next_md_id += 6;
+        self.loop_md_nodes
+            .push(format!("!{root} = !{{!\"Demantoid TBAA\"}}"));
+        self.loop_md_nodes
+            .push(format!("!{any} = !{{!\"dm_any\", !{root}, i64 0}}"));
+        self.loop_md_nodes
+            .push(format!("!{hdr_ty} = !{{!\"dm_array_hdr\", !{any}, i64 0}}"));
+        self.loop_md_nodes
+            .push(format!("!{hdr_tag} = !{{!{hdr_ty}, !{hdr_ty}, i64 0}}"));
+        self.loop_md_nodes
+            .push(format!("!{scalar_ty} = !{{!\"dm_scalar\", !{any}, i64 0}}"));
+        self.loop_md_nodes.push(format!(
+            "!{scalar_tag} = !{{!{scalar_ty}, !{scalar_ty}, i64 0}}"
+        ));
+        self.tbaa_md_ids = Some((hdr_tag, scalar_tag));
+        (hdr_tag, scalar_tag)
+    }
+
+    fn tbaa_dm_array_hdr_md(&mut self) -> usize {
+        self.ensure_tbaa_mds().0
+    }
+
+    fn tbaa_scalar_md(&mut self) -> usize {
+        self.ensure_tbaa_mds().1
+    }
+
     fn intern_target_feature_attr(&mut self, llvm_features: &str) -> String {
         let mut parts = vec!["nounwind".to_string()];
         if self.opts.opt_level.is_minsize() {
@@ -1313,17 +1365,18 @@ declare void @dm_rt_str_upcase(ptr, ptr) #10
 declare void @dm_rt_str_downcase(ptr, ptr) #10
 declare i64 @dm_rt_str_parse_i64(ptr) #5
 declare void @dm_rt_str_concat(ptr, ptr, ptr) #10
-declare void @dm_rt_array_new(ptr, {sz}) #3
-declare void @dm_rt_array_with_capacity(ptr, {sz}, {sz}) #10
-declare void @dm_array_push(ptr, ptr) #0
-declare i1 @dm_array_pop(ptr, ptr) #7
-declare ptr @dm_array_get_ptr(ptr, {sz}) #10
-declare {sz} @dm_array_len(ptr) #2
-declare void @dm_array_reverse(ptr) #0
-declare void @dm_array_free(ptr) #9
-declare ptr @dm_rt_array_data_ptr(ptr) #2
-declare void @dm_rt_array_resize_u8(ptr, {sz}) #0
-declare void @dm_rt_bytes_to_array(ptr, ptr) #10
+declare void @dm_rt_array_new(ptr captures(none), {sz}) #3
+declare void @dm_rt_array_with_capacity(ptr captures(none), {sz}, {sz}) #10
+declare void @dm_array_push(ptr captures(none), ptr captures(none)) #0
+declare i1 @dm_array_pop(ptr captures(none), ptr captures(none)) #7
+declare ptr @dm_array_get_ptr(ptr captures(none), {sz}) #10
+declare void @dm_rt_array_oob_abort({sz}, {sz}) #11
+declare {sz} @dm_array_len(ptr captures(none)) #2
+declare void @dm_array_reverse(ptr captures(none)) #0
+declare void @dm_array_free(ptr captures(none)) #9
+declare ptr @dm_rt_array_data_ptr(ptr captures(none)) #2
+declare void @dm_rt_array_resize_u8(ptr captures(none), {sz}) #0
+declare void @dm_rt_bytes_to_array(ptr captures(none), ptr captures(none)) #10
 declare void @dm_rt_pool_new(ptr, {sz}) #3
 declare void @dm_rt_pool_insert(ptr, ptr, ptr) #0
 declare i1 @dm_rt_pool_contains(ptr, ptr) #5
@@ -1420,7 +1473,7 @@ declare i1 @dm_rt_env_has(ptr) #0
 declare i1 @dm_rt_str_eq_ci(ptr, ptr) #5
 declare i64 @dm_rt_str_rindex_of_char(ptr, i32) #5
 declare i64 @dm_rt_str_rindex_of_str(ptr, ptr) #5
-declare void @dm_array_clear(ptr) #4
+declare void @dm_array_clear(ptr captures(none)) #4
 declare ptr @dm_string_as_cstr(ptr) #5
 declare ptr @dm_rt_str_as_ptr(ptr) #2
 declare void @dm_rt_ffi_from_cstr(ptr, ptr) #10
@@ -5881,12 +5934,23 @@ declare void @llvm.assume(i1)"#
             return;
         }
         let bytes = ty.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+        let al = ty
+            .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+            .clamp(1, self.opts.target.ptr_bytes());
         let sz = self.opts.target.size_ty();
-        writeln!(
-            self.body_ir,
-            "  call void @llvm.memcpy.p0.p0.{sz}(ptr {dst}, ptr {src}, {sz} {bytes}, i1 false)"
-        )
-        .unwrap();
+        if al > 1 {
+            writeln!(
+                self.body_ir,
+                "  call void @llvm.memcpy.p0.p0.{sz}(ptr align {al} {dst}, ptr align {al} {src}, {sz} {bytes}, i1 false)"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  call void @llvm.memcpy.p0.p0.{sz}(ptr {dst}, ptr {src}, {sz} {bytes}, i1 false)"
+            )
+            .unwrap();
+        }
     }
 
     fn store_to_slot(&mut self, v: &Val) -> LocalSlot {
@@ -5922,7 +5986,17 @@ declare void @llvm.assume(i1)"#
         } else {
             let t = self.fresh_tmp();
             let lt = slot.ty.llvm_name(self.opts.target);
-            writeln!(self.body_ir, "  {t} = load {lt}, ptr {}", slot.ptr).unwrap();
+            if slot.ty.is_int() || slot.ty.is_float() {
+                let tbaa = self.tbaa_scalar_md();
+                writeln!(
+                    self.body_ir,
+                    "  {t} = load {lt}, ptr {}, !tbaa !{tbaa}",
+                    slot.ptr
+                )
+                .unwrap();
+            } else {
+                writeln!(self.body_ir, "  {t} = load {lt}, ptr {}", slot.ptr).unwrap();
+            }
             Val {
                 reg: t,
                 ty: slot.ty.clone(),
@@ -8066,7 +8140,17 @@ declare void @llvm.assume(i1)"#
             }
         } else if !matches!(v.ty, CgTy::Void) {
             let lt = v.ty.llvm_name(self.opts.target);
-            writeln!(self.body_ir, "  store {lt} {}, ptr {dst}", v.reg).unwrap();
+            if v.ty.is_int() || v.ty.is_float() {
+                let tbaa = self.tbaa_scalar_md();
+                writeln!(
+                    self.body_ir,
+                    "  store {lt} {}, ptr {dst}, !tbaa !{tbaa}",
+                    v.reg
+                )
+                .unwrap();
+            } else {
+                writeln!(self.body_ir, "  store {lt} {}, ptr {dst}", v.reg).unwrap();
+            }
         }
     }
 
@@ -8096,6 +8180,13 @@ declare void @llvm.assume(i1)"#
                 Some((gep, fty.clone()))
             }
             ExprKind::FieldAccess { base, field, .. } => {
+                if !matches!(
+                    self.infer_lvalue_cgty(base, fctx),
+                    Some(CgTy::Struct(ref sname))
+                        if self.structs.get(sname).is_some_and(|l| l.fields.iter().any(|(n, _)| n == field))
+                ) {
+                    return None;
+                }
                 let (bptr, bty) = self.emit_lvalue_ptr(base, fctx)?;
                 if let CgTy::Struct(sname) = bty {
                     let layout = self.structs.get(&sname)?.clone();
@@ -8116,6 +8207,12 @@ declare void @llvm.assume(i1)"#
                 None
             }
             ExprKind::Index { base, index } => {
+                if !matches!(
+                    self.infer_lvalue_cgty(base, fctx),
+                    Some(CgTy::FixedArray(_, _) | CgTy::DmArray(_) | CgTy::DmPool(_))
+                ) {
+                    return None;
+                }
                 let (bptr, bty) = self.emit_lvalue_ptr(base, fctx)?;
                 let idx_val = self.emit_expr(index, fctx);
                 match bty {
@@ -8156,15 +8253,20 @@ declare void @llvm.assume(i1)"#
                     }
                     CgTy::DmArray(elem) => {
                         let iv = self.coerce_size(idx_val);
-                        let sz = self.opts.target.size_ty();
-                        let ptr = self.fresh_tmp();
-                        writeln!(
-                            self.body_ir,
-                            "  {ptr} = call ptr @dm_array_get_ptr(ptr {bptr}, {sz} {})",
-                            iv.reg
-                        )
-                        .unwrap();
-                        Some((ptr, *elem))
+                        if self.can_direct_gep_array_elem_checked(&elem) {
+                            let eptr = self.emit_array_checked_gep(&bptr, &iv.reg, &elem);
+                            Some((eptr, *elem))
+                        } else {
+                            let sz = self.opts.target.size_ty();
+                            let ptr = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {ptr} = call ptr @dm_array_get_ptr(ptr {bptr}, {sz} {})",
+                                iv.reg
+                            )
+                            .unwrap();
+                            Some((ptr, *elem))
+                        }
                     }
                     CgTy::DmPool(elem) => {
                         let ptr = self.fresh_tmp();
@@ -8738,31 +8840,82 @@ declare void @llvm.assume(i1)"#
                     )
                     .unwrap();
                     let elem_droppable = self.is_droppable(&elem_ty);
-                    if let Some(fv) = first_val {
-                        if elem_droppable {
-                            self.mark_expr_escaped(&elems[0], fctx);
-                        }
-                        let s = self.store_to_slot(&fv);
+                    if !elems.is_empty() && self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let data_ptr = self.fresh_tmp();
                         writeln!(
                             self.body_ir,
-                            "  call void @dm_array_push(ptr {}, ptr {})",
-                            arr.reg, s.ptr
+                            "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                            arr.reg
                         )
                         .unwrap();
-                    }
-                    for e in elems.iter().skip(1) {
-                        let v = self.emit_expr(e, fctx);
-                        if elem_droppable {
-                            self.mark_expr_escaped(e, fctx);
+                        if let Some(fv) = first_val {
+                            if elem_droppable {
+                                self.mark_expr_escaped(&elems[0], fctx);
+                            }
+                            let eptr = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {eptr} = getelementptr inbounds {elem_ll}, ptr {data_ptr}, {sz} 0"
+                            )
+                            .unwrap();
+                            self.store_into_ptr(&eptr, &fv);
                         }
-                        let cv = self.coerce_val(v, &elem_ty);
-                        let s = self.store_to_slot(&cv);
+                        for (i, e) in elems.iter().enumerate().skip(1) {
+                            let v = self.emit_expr(e, fctx);
+                            if elem_droppable {
+                                self.mark_expr_escaped(e, fctx);
+                            }
+                            let cv = self.coerce_val(v, &elem_ty);
+                            let eptr = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {eptr} = getelementptr inbounds {elem_ll}, ptr {data_ptr}, {sz} {i}"
+                            )
+                            .unwrap();
+                            self.store_into_ptr(&eptr, &cv);
+                        }
+                        let len_gep = self.fresh_tmp();
                         writeln!(
                             self.body_ir,
-                            "  call void @dm_array_push(ptr {}, ptr {})",
-                            arr.reg, s.ptr
+                            "  {len_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                            arr.reg
                         )
                         .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {}, ptr {len_gep}, !tbaa !{hdr_tbaa}",
+                            elems.len()
+                        )
+                        .unwrap();
+                    } else {
+                        if let Some(fv) = first_val {
+                            if elem_droppable {
+                                self.mark_expr_escaped(&elems[0], fctx);
+                            }
+                            let s = self.store_to_slot(&fv);
+                            writeln!(
+                                self.body_ir,
+                                "  call void @dm_array_push(ptr {}, ptr {})",
+                                arr.reg, s.ptr
+                            )
+                            .unwrap();
+                        }
+                        for e in elems.iter().skip(1) {
+                            let v = self.emit_expr(e, fctx);
+                            if elem_droppable {
+                                self.mark_expr_escaped(e, fctx);
+                            }
+                            let cv = self.coerce_val(v, &elem_ty);
+                            let s = self.store_to_slot(&cv);
+                            writeln!(
+                                self.body_ir,
+                                "  call void @dm_array_push(ptr {}, ptr {})",
+                                arr.reg, s.ptr
+                            )
+                            .unwrap();
+                        }
                     }
                     arr
                 } else {
@@ -9012,18 +9165,20 @@ declare void @llvm.assume(i1)"#
                 }
                 // Fused `String << "<li>#{x}</li>"` (zero temp allocations, supports chaining!)
                 if *op == BinOp::Shl {
-                    if let Some((sptr, CgTy::DmString)) = self.emit_lvalue_ptr(left, fctx) {
-                        if let ExprKind::InterpolatedString(parts) = &right.kind {
-                            self.emit_string_push_interp_parts(&sptr, parts, fctx);
-                        } else {
-                            let rv = self.emit_expr(right, fctx);
-                            self.emit_string_push_val(&sptr, rv.clone());
-                            self.drop_if_fresh_temp_string(right, &rv, fctx);
+                    if matches!(self.infer_lvalue_cgty(left, fctx), Some(CgTy::DmString)) {
+                        if let Some((sptr, CgTy::DmString)) = self.emit_lvalue_ptr(left, fctx) {
+                            if let ExprKind::InterpolatedString(parts) = &right.kind {
+                                self.emit_string_push_interp_parts(&sptr, parts, fctx);
+                            } else {
+                                let rv = self.emit_expr(right, fctx);
+                                self.emit_string_push_val(&sptr, rv.clone());
+                                self.drop_if_fresh_temp_string(right, &rv, fctx);
+                            }
+                            return Val {
+                                reg: sptr,
+                                ty: CgTy::DmString,
+                            };
                         }
-                        return Val {
-                            reg: sptr,
-                            ty: CgTy::DmString,
-                        };
                     }
                     // Handle chained `s << a << b` where `left` is itself a `Shl` returning `DmString`
                     if matches!(left.kind, ExprKind::Binary { op: BinOp::Shl, .. }) {
@@ -17749,13 +17904,93 @@ declare void @llvm.assume(i1)"#
                     let v = self.emit_expr(&args[0].value, fctx);
                     let cv = self.coerce_val(v, &elem_ty);
                     let cv = self.materialize_owned_sink(&args[0].value, cv, fctx);
-                    let s = self.store_to_slot(&cv);
-                    writeln!(
-                        self.body_ir,
-                        "  call void @dm_array_push(ptr {}, ptr {})",
-                        bval.reg, s.ptr
-                    )
-                    .unwrap();
+                    if self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let likely_md = self.likely_branch_md();
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let len_gep = self.fresh_tmp();
+                        let len_val = self.fresh_tmp();
+                        let cap_gep = self.fresh_tmp();
+                        let cap_val = self.fresh_tmp();
+                        let has_cap = self.fresh_tmp();
+                        let fast_lbl = self.fresh_lbl("arr_push_fast");
+                        let slow_lbl = self.fresh_lbl("arr_push_slow");
+                        let done_lbl = self.fresh_lbl("arr_push_done");
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {cap_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 2",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {cap_val} = load {sz}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {has_cap} = icmp ult {sz} {len_val}, {cap_val}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {has_cap}, label %{fast_lbl}, label %{slow_lbl}, !prof !{likely_md}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "{fast_lbl}:").unwrap();
+                        let data_ptr = self.fresh_tmp();
+                        let eptr = self.fresh_tmp();
+                        let next_len = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {eptr} = getelementptr inbounds {elem_ll}, ptr {data_ptr}, {sz} {len_val}"
+                        )
+                        .unwrap();
+                        self.store_into_ptr(&eptr, &cv);
+                        writeln!(self.body_ir, "  {next_len} = add nuw {sz} {len_val}, 1")
+                            .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {next_len}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                        writeln!(self.body_ir, "{slow_lbl}:").unwrap();
+                        let s = self.store_to_slot(&cv);
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_array_push(ptr {}, ptr {})",
+                            bval.reg, s.ptr
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                    } else {
+                        let s = self.store_to_slot(&cv);
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_array_push(ptr {}, ptr {})",
+                            bval.reg, s.ptr
+                        )
+                        .unwrap();
+                    }
                     return Val { reg: "0".to_string(), ty: CgTy::Void };
                 }
                 "as_mut_ptr" | "as_ptr" => {
@@ -18845,8 +19080,72 @@ declare void @llvm.assume(i1)"#
             )
     }
 
+    fn can_direct_gep_array_elem_checked(&self, elem_ty: &CgTy) -> bool {
+        if !Self::can_direct_gep_array_elem(elem_ty) {
+            return false;
+        }
+        if let CgTy::Struct(sname) = elem_ty {
+            return self.structs.contains_key(sname);
+        }
+        true
+    }
+
+    fn emit_array_checked_gep(&mut self, arr_ptr: &str, iv_reg: &str, elem: &CgTy) -> String {
+        let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let likely_md = self.likely_branch_md();
+        let len_gep = self.fresh_tmp();
+        let len_val = self.fresh_tmp();
+        let in_bounds = self.fresh_tmp();
+        let ok_lbl = self.fresh_lbl("arr_ok");
+        let oob_lbl = self.fresh_lbl("arr_oob");
+        writeln!(
+            self.body_ir,
+            "  {len_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 1"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {in_bounds} = icmp ult {sz} {iv_reg}, {len_val}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {in_bounds}, label %{ok_lbl}, label %{oob_lbl}, !prof !{likely_md}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "{oob_lbl}:").unwrap();
+        writeln!(
+            self.body_ir,
+            "  call void @dm_rt_array_oob_abort({sz} {iv_reg}, {sz} {len_val})"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  unreachable").unwrap();
+        writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+        let data_ptr = self.fresh_tmp();
+        let eptr = self.fresh_tmp();
+        let elem_ll = elem.llvm_slot_name(self.opts.target);
+        writeln!(
+            self.body_ir,
+            "  {data_ptr} = load ptr, ptr {arr_ptr}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {eptr} = getelementptr inbounds {elem_ll}, ptr {data_ptr}, {sz} {iv_reg}"
+        )
+        .unwrap();
+        eptr
+    }
+
     fn hoist_array_data_and_len(&mut self, arr_ptr: &str) -> (String, String) {
         let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
         let data_gep = self.fresh_tmp();
         let data_ptr = self.fresh_tmp();
         let len_gep = self.fresh_tmp();
@@ -18856,13 +19155,21 @@ declare void @llvm.assume(i1)"#
             "  {data_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 0"
         )
         .unwrap();
-        writeln!(self.body_ir, "  {data_ptr} = load ptr, ptr {data_gep}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {data_ptr} = load ptr, ptr {data_gep}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
         writeln!(
             self.body_ir,
             "  {len_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 1"
         )
         .unwrap();
-        writeln!(self.body_ir, "  {len_val} = load {sz}, ptr {len_gep}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+        )
+        .unwrap();
         (data_ptr, len_val)
     }
 
@@ -23666,8 +23973,9 @@ end
         assert!(ir.contains("attributes #1 = { nounwind nofree nosync willreturn memory(none) }"));
         assert!(ir.contains("attributes #10 = { nounwind nofree }"));
         assert!(ir.contains("attributes #11 = { cold noreturn nounwind }"));
-        // OOB/trapping array get must stay #10 (never willreturn)
-        assert!(ir.contains("declare ptr @dm_array_get_ptr(ptr, i64) #10"));
+        // OOB/trapping array get must stay #10 (never willreturn), with captures(none)
+        assert!(ir.contains("declare ptr @dm_array_get_ptr(ptr captures(none), i64) #10"));
+        assert!(ir.contains("declare void @dm_rt_array_oob_abort(i64, i64) #11"));
 
         // 2. Internalization, purity, willreturn, nofree, nosync, MVS pointer & range attributes
         assert!(ir.contains("define internal noundef ") && ir.contains("@dm_fn_clamp_pos("));
@@ -27591,5 +27899,63 @@ end
             CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
         );
         assert_eq!(sv_out, "missing file|short_sso_15");
+    }
+
+    #[test]
+    fn perf_p0_to_p4_array_inline_gep_push_lit_and_shl_no_double_eval() {
+        let src = r##"
+module PerfP0P4
+
+def next_idx(mut counter: Int64) -> Int64
+  v = counter
+  counter += 1
+  v
+end
+
+def main -> Int64
+  arr = [10, 20, 30, 40]
+  arr.push!(50)
+  arr.push!(60)
+  # Ensure `<<` on non-String indexed expressions does not double-evaluate `next_idx`
+  mut c = 0
+  shifted = arr[next_idx(mut c)] << 2
+  assert(c == 1)
+  assert(shifted == 40)
+  # Self-aliasing push (triggers grow when cap is reached)
+  arr.push!(arr[0])
+  assert(arr.len == 7)
+  assert(arr[6] == 10)
+  puts "#{c}|#{shifted}|#{arr.len}|#{arr[6]}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir ok");
+        // P0: inline bounds-checked GEP + dm_rt_array_oob_abort + !prof
+        assert!(ir.contains("call void @dm_rt_array_oob_abort("));
+        assert!(ir.contains("!\"branch_weights\", i32 2000, i32 1"));
+        // P1: captures(none) on DmArray runtime decls + TBAA metadata
+        assert!(ir.contains("declare void @dm_rt_array_with_capacity(ptr captures(none), i64, i64) #10"));
+        assert!(ir.contains("declare void @dm_array_push(ptr captures(none), ptr captures(none)) #0"));
+        assert!(ir.contains("!\"dm_array_hdr\""));
+        assert!(ir.contains("!\"dm_scalar\""));
+        // P3: inline push! fast/slow path
+        assert!(ir.contains("arr_push_fast"));
+        assert!(ir.contains("arr_push_slow"));
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        assert_eq!(out_o0, "1|40|7|10");
+        assert_eq!(out_o3, "1|40|7|10");
     }
 }
