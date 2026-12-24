@@ -488,8 +488,9 @@ def main -> Int64
 
   gh = GenericHolder[CacheCell].new(tag: 0xAA_u8, item: CacheCell.new(val: 0x0102030405060708_u64))
   raw_gh = Ffi.bytes_from_ptr(Mem.addr_of(mut gh), 128_u64)
-  assert raw_gh[0] == 0xAA_u8
-  assert raw_gh[64] == 0x08_u8 && raw_gh[71] == 0x01_u8
+  # Non-repr(C) GenericHolder[CacheCell] reorders `item` (align 64) to offset 0 and `tag` (align 1) to offset 64
+  assert raw_gh[0] == 0x08_u8 && raw_gh[7] == 0x01_u8
+  assert raw_gh[64] == 0xAA_u8
 
   # FixedArray of 4 align(64) structs -> 256B, stride 64
   fa: FixedArray[CacheCell, 4] = FixedArray.filled(CacheCell.new(val: 0_u64))

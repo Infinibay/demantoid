@@ -2447,9 +2447,10 @@ enum BigChoice = Wide(UInt64, UInt64, UInt64) | Empty
 def main -> Int64
   assert Mem.size_of[NestedLeaf]() == 16_u64
   assert Mem.align_of[NestedLeaf]() == 8_u64
-  # BigChoice: 4-byte i32 tag + 24-byte payload = 28B, align 4
-  assert Mem.size_of[BigChoice]() == 28_u64
-  # ForwardOuter: id@0(1B), pad(7), leaf@8(16B), choice@24(28B), pad(4) => 56B, align 8
+  # BigChoice: 4-byte i32 tag + 4B pad + 24-byte aligned [3 x i64] payload = 32B, align 8
+  assert Mem.size_of[BigChoice]() == 32_u64
+  assert Mem.align_of[BigChoice]() == 8_u64
+  # ForwardOuter (auto-reordered): choice@0(32B), leaf@32(16B), id@48(1B), pad(7) => 56B, align 8
   assert Mem.size_of[ForwardOuter]() == 56_u64
   assert Mem.align_of[ForwardOuter]() == 8_u64
 
@@ -2851,8 +2852,8 @@ def main -> Int64
   assert Mem.size_of[Option[UInt8]]() == 2_u64
   assert Mem.align_of[Option[UInt8]]() == 1_u64
 
-  # Result[Int64, UInt8] = { i8, i64, i8 } => tag@0, ok@8(8B), err@16(1B), pad(7) => 24B, align 8
-  assert Mem.size_of[Result[Int64, UInt8]]() == 24_u64
+  # Result[Int64, UInt8] = { i8, [1 x i64] } => tag@0(1B), pad(7), union payload@8(8B) => 16B, align 8
+  assert Mem.size_of[Result[Int64, UInt8]]() == 16_u64
   assert Mem.align_of[Result[Int64, UInt8]]() == 8_u64
 
   assert wrap_opt(77).unwrap == 77
@@ -2869,10 +2870,15 @@ end
         opt_fn.contains("{ i8, i64 }"),
         "expected unboxed Option `{{ i8, i64 }}` in IR:\n{opt_fn}"
     );
+    assert!(
+        art.unopt_ir
+            .contains("%res.i64__u8 = type { i8, [1 x i64] }"),
+        "expected overlapping union Result `%res.i64__u8 = type {{ i8, [1 x i64] }}` in IR"
+    );
     let res_fn = extract_ir_fn(&art.unopt_ir, "wrap_res");
     assert!(
-        res_fn.contains("{ i8, i64, i8 }"),
-        "expected unboxed Result `{{ i8, i64, i8 }}` in IR:\n{res_fn}"
+        res_fn.contains("%res.i64__u8"),
+        "expected unboxed union Result `%res.i64__u8` in IR:\n{res_fn}"
     );
 }
 
@@ -2900,9 +2906,9 @@ def main -> Int64
   assert Mem.size_of[UnitKind]() == 4_u64
   assert Mem.align_of[UnitKind]() == 4_u64
 
-  # Payload enum Msg: i32 tag (4B) + [16 x i8] payload => 20B, align 4
-  assert Mem.size_of[Msg]() == 20_u64
-  assert Mem.align_of[Msg]() == 4_u64
+  # Payload enum Msg: i32 tag (4B) + 4B pad + [2 x i64] aligned payload (16B) => 24B, align 8
+  assert Mem.size_of[Msg]() == 24_u64
+  assert Mem.align_of[Msg]() == 8_u64
 
   assert msg_tag_val(Msg::Ping) == 0
   assert msg_tag_val(Msg::Small(5_u8)) == 5
@@ -2916,8 +2922,8 @@ end
     assert_eq!(art.stdout.trim(), "LAYOUT56_OK");
     assert!(
         art.unopt_ir
-            .contains("%enum.Msg = type { i32, [16 x i8] }"),
-        "expected `%enum.Msg = type {{ i32, [16 x i8] }}` in unopt IR"
+            .contains("%enum.Msg = type { i32, [2 x i64] }"),
+        "expected `%enum.Msg = type {{ i32, [2 x i64] }}` in unopt IR"
     );
 }
 
@@ -3346,7 +3352,7 @@ end
         "%struct.Box__i64 = type { i64 }",
         "%struct.Box__u8 = type { i8 }",
         "%struct.Box__DmString = type { %DmString }",
-        "%struct.Pair__i64_DmString = type { i64, %DmString }",
+        "%struct.Pair__i64_DmString = type { %DmString, i64 }",
         "%struct.Pair__f64_i1 = type { double, i1 }",
     ] {
         assert!(

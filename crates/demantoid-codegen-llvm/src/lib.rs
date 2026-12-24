@@ -162,12 +162,55 @@ impl CgTy {
             | CgTy::FixedArray(_, _)
             | CgTy::Struct(_)
             | CgTy::PayloadEnum(_)
-            | CgTy::Option(_)
             | CgTy::Result(_, _)
             | CgTy::Tuple(_)
             | CgTy::TaskHandle(_) => true,
+            CgTy::Option(inner) => !matches!(inner.as_ref(), CgTy::I1 | CgTy::Enum(_)),
             _ => false,
         }
+    }
+
+    fn is_niche_option_bool(&self) -> bool {
+        matches!(self, CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1))
+    }
+
+    fn is_niche_option_enum(&self) -> bool {
+        matches!(self, CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)))
+    }
+
+    fn is_niche_option(&self) -> bool {
+        self.is_niche_option_bool() || self.is_niche_option_enum()
+    }
+
+    fn result_union_layout(
+        ok: &CgTy,
+        err: &CgTy,
+        arch: TargetArch,
+        structs: &HashMap<String, StructLayout>,
+        payload_enums: &HashMap<String, EnumLayout>,
+    ) -> (usize, usize, &'static str, usize, usize, usize) {
+        let ok_s = ok.slot_size(arch, structs, payload_enums);
+        let ok_a = ok.align_of(arch, structs, payload_enums).max(1);
+        let err_s = err.slot_size(arch, structs, payload_enums);
+        let err_a = err.align_of(arch, structs, payload_enums).max(1);
+        let payload_bytes = ok_s.max(err_s).max(1);
+        let max_a = ok_a.max(err_a).max(1);
+        let (unit_ty, unit_bytes, unit_align) = if max_a >= 16 {
+            ("i128", 16usize, 16usize)
+        } else if max_a >= 8 && arch != TargetArch::X86 {
+            ("i64", 8usize, 8usize)
+        } else if max_a >= 4 {
+            ("i32", 4usize, 4usize)
+        } else if max_a >= 2 {
+            ("i16", 2usize, 2usize)
+        } else {
+            ("i8", 1usize, 1usize)
+        };
+        let unit_count = payload_bytes.div_ceil(unit_bytes).max(1);
+        let payload_off = (1 + unit_align - 1) & !(unit_align - 1);
+        let final_align = max_a.max(unit_align);
+        let total_size = ((payload_off + unit_count * unit_bytes) + final_align - 1) & !(final_align - 1);
+        (payload_bytes, final_align, unit_ty, unit_count, unit_align, total_size)
     }
 
     fn is_unsigned(&self) -> bool {
@@ -270,12 +313,10 @@ impl CgTy {
             CgTy::FixedArray(elem, n) => format!("[{n} x {}]", elem.llvm_slot_name(arch)),
             CgTy::Struct(name) => format!("%struct.{name}"),
             CgTy::PayloadEnum(name) => format!("%enum.{name}"),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => "i8".to_string(),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => "i32".to_string(),
             CgTy::Option(inner) => format!("{{ i8, {} }}", inner.llvm_slot_name(arch)),
-            CgTy::Result(ok, err) => format!(
-                "{{ i8, {}, {} }}",
-                ok.llvm_slot_name(arch),
-                err.llvm_slot_name(arch)
-            ),
+            CgTy::Result(ok, err) => format!("%res.{}__{}", ok.mangle(), err.mangle()),
             CgTy::Tuple(elems) => {
                 if elems.is_empty() {
                     "{ i8 }".to_string()
@@ -329,11 +370,12 @@ impl CgTy {
             CgTy::FixedArray(elem, _) => elem.align_of(arch, structs, payload_enums),
             CgTy::Struct(name) => structs.get(name).map(|s| s.align).unwrap_or(1),
             CgTy::PayloadEnum(name) => payload_enums.get(name).map(|e| e.total_align).unwrap_or(4),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => 4,
             CgTy::Option(inner) => inner.align_of(arch, structs, payload_enums).max(1),
-            CgTy::Result(ok, err) => ok
-                .align_of(arch, structs, payload_enums)
-                .max(err.align_of(arch, structs, payload_enums))
-                .max(1),
+            CgTy::Result(ok, err) => {
+                Self::result_union_layout(ok, err, arch, structs, payload_enums).1
+            }
             CgTy::Tuple(elems) => elems
                 .iter()
                 .map(|e| e.align_of(arch, structs, payload_enums))
@@ -352,11 +394,12 @@ impl CgTy {
         match self {
             CgTy::FixedArray(elem, _) => elem.llvm_align_of(arch, structs, payload_enums),
             CgTy::Struct(name) => structs.get(name).map(|s| s.llvm_align).unwrap_or(1),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => 4,
             CgTy::Option(inner) => inner.llvm_align_of(arch, structs, payload_enums).max(1),
-            CgTy::Result(ok, err) => ok
-                .llvm_align_of(arch, structs, payload_enums)
-                .max(err.llvm_align_of(arch, structs, payload_enums))
-                .max(1),
+            CgTy::Result(ok, err) => {
+                Self::result_union_layout(ok, err, arch, structs, payload_enums).4
+            }
             CgTy::Tuple(elems) => elems
                 .iter()
                 .map(|e| e.llvm_align_of(arch, structs, payload_enums))
@@ -410,6 +453,8 @@ impl CgTy {
             CgTy::FixedArray(elem, n) => elem.slot_size(arch, structs, payload_enums) * n,
             CgTy::Struct(name) => structs.get(name).map(|s| s.size).unwrap_or(8),
             CgTy::PayloadEnum(name) => payload_enums.get(name).map(|e| e.total_size).unwrap_or(8),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => 4,
             CgTy::Option(inner) => {
                 let s = inner.slot_size(arch, structs, payload_enums);
                 let a = inner.align_of(arch, structs, payload_enums).max(1);
@@ -417,14 +462,7 @@ impl CgTy {
                 ((off + s) + a - 1) & !(a - 1)
             }
             CgTy::Result(ok, err) => {
-                let ok_s = ok.slot_size(arch, structs, payload_enums);
-                let ok_a = ok.align_of(arch, structs, payload_enums).max(1);
-                let err_s = err.slot_size(arch, structs, payload_enums);
-                let err_a = err.align_of(arch, structs, payload_enums).max(1);
-                let max_a = ok_a.max(err_a).max(1);
-                let off1 = (1 + ok_a - 1) & !(ok_a - 1);
-                let off2 = (off1 + ok_s + err_a - 1) & !(err_a - 1);
-                ((off2 + err_s) + max_a - 1) & !(max_a - 1)
+                Self::result_union_layout(ok, err, arch, structs, payload_enums).5
             }
             CgTy::Tuple(elems) => {
                 let mut offset = 0usize;
@@ -526,6 +564,7 @@ impl StructLayout {
 struct EnumLayout {
     variants: HashMap<String, (i32, Vec<CgTy>)>,
     payload_bytes: usize,
+    payload_align: usize,
     total_size: usize,
     total_align: usize,
 }
@@ -677,9 +716,11 @@ struct LlvmCodegen {
     type_aliases: HashMap<String, CgTy>,
     structs: HashMap<String, StructLayout>,
     generic_structs: HashMap<String, StructDecl>,
+    generic_struct_repr_c: HashSet<String>,
     struct_generics_origin: HashMap<String, (String, HashMap<String, CgTy>)>,
     enums: HashMap<String, HashMap<String, i32>>,
     payload_enums: HashMap<String, EnumLayout>,
+    result_types: HashMap<String, (CgTy, CgTy)>,
     traits: HashMap<String, TraitDecl>,
     trait_modules: HashMap<String, String>,
     struct_trait_impls: HashMap<String, Vec<(String, TypeExpr, String)>>,
@@ -834,9 +875,11 @@ impl LlvmCodegen {
             type_aliases: HashMap::new(),
             structs: HashMap::new(),
             generic_structs: HashMap::new(),
+            generic_struct_repr_c: HashSet::new(),
             struct_generics_origin: HashMap::new(),
             enums: HashMap::new(),
             payload_enums: HashMap::new(),
+            result_types: HashMap::new(),
             traits: HashMap::new(),
             trait_modules: HashMap::new(),
             struct_trait_impls: HashMap::new(),
@@ -1103,10 +1146,58 @@ impl LlvmCodegen {
         penum_names.sort();
         for name in penum_names {
             let layout = &self.payload_enums[&name];
+            if layout.total_align > 4 {
+                let words = layout.payload_bytes.div_ceil(8).max(1);
+                writeln!(full, "%enum.{name} = type {{ i32, [{words} x i64] }}").unwrap();
+            } else {
+                writeln!(
+                    full,
+                    "%enum.{name} = type {{ i32, [{} x i8] }}",
+                    layout.payload_bytes
+                )
+                .unwrap();
+            }
+        }
+        // Result[T, E] overlapping tagged-union type declarations
+        let mut all_tys_to_scan: Vec<CgTy> = Vec::new();
+        for layout in self.structs.values() {
+            for (_, t) in &layout.fields {
+                all_tys_to_scan.push(t.clone());
+            }
+        }
+        for elayout in self.payload_enums.values() {
+            for (_, ftys) in elayout.variants.values() {
+                all_tys_to_scan.extend(ftys.iter().cloned());
+            }
+        }
+        for m in self
+            .fn_metas
+            .values()
+            .chain(self.module_fn_metas.values())
+            .chain(self.method_metas.values())
+        {
+            for (_, _, t) in &m.params {
+                all_tys_to_scan.push(t.clone());
+            }
+            all_tys_to_scan.push(m.ret.clone());
+        }
+        for t in all_tys_to_scan {
+            self.register_nested_result_types(&t);
+        }
+        let mut res_names: Vec<_> = self.result_types.keys().cloned().collect();
+        res_names.sort();
+        for key in res_names {
+            let (ok, err) = &self.result_types[&key];
+            let (_, _, unit_ty, unit_count, _, _) = CgTy::result_union_layout(
+                ok,
+                err,
+                self.opts.target,
+                &self.structs,
+                &self.payload_enums,
+            );
             writeln!(
                 full,
-                "%enum.{name} = type {{ i32, [{} x i8] }}",
-                layout.payload_bytes
+                "%res.{key} = type {{ i8, [{unit_count} x {unit_ty}] }}"
             )
             .unwrap();
         }
@@ -2326,6 +2417,7 @@ declare void @llvm.assume(i1)"#
                             EnumLayout {
                                 variants: HashMap::new(),
                                 payload_bytes: 1,
+                                payload_align: 1,
                                 total_size: 8,
                                 total_align: 4,
                             },
@@ -2342,7 +2434,14 @@ declare void @llvm.assume(i1)"#
                     self.traits.insert(tr.name.clone(), tr.clone());
                 }
                 ItemKind::Struct(st) => {
+                    let is_repr_c = item
+                        .attrs
+                        .iter()
+                        .any(|a| a.name == "repr" && a.args.iter().any(|arg| arg == "C"));
                     if !st.generics.is_empty() {
+                        if is_repr_c {
+                            self.generic_struct_repr_c.insert(st.name.clone());
+                        }
                         self.generic_structs.insert(st.name.clone(), st.clone());
                     } else {
                         self.structs.insert(
@@ -2354,9 +2453,7 @@ declare void @llvm.assume(i1)"#
                                 llvm_align: 1,
                                 size: 1,
                                 align: attr_explicit_align(&item.attrs).unwrap_or(1),
-                                repr_c: item.attrs.iter().any(|a| {
-                                    a.name == "repr" && a.args.iter().any(|arg| arg == "C")
-                                }),
+                                repr_c: is_repr_c,
                                 explicit_align: attr_explicit_align(&item.attrs),
                             },
                         );
@@ -2466,8 +2563,7 @@ declare void @llvm.assume(i1)"#
                     fields.push(("__dm_mock_id".to_string(), CgTy::U64));
                 }
                 let explicit_align = attr_explicit_align(&item.attrs);
-                let mut layout = self.compute_struct_layout(fields, explicit_align);
-                layout.repr_c = repr_c;
+                let layout = self.compute_struct_layout(fields, explicit_align, repr_c);
                 self.structs.insert(st.name.clone(), layout);
             }
         }
@@ -2479,6 +2575,8 @@ declare void @llvm.assume(i1)"#
                 }
                 let mut variants = HashMap::new();
                 let mut max_payload_bytes = 1usize;
+                let mut max_payload_align = 1usize;
+                let max_ptr_align = self.opts.target.ptr_bytes();
                 for (idx, v) in en.variants.iter().enumerate() {
                     let ftys: Vec<CgTy> = v
                         .fields
@@ -2488,17 +2586,31 @@ declare void @llvm.assume(i1)"#
                     if !ftys.is_empty() {
                         let tup = CgTy::Tuple(ftys.clone());
                         let sz = tup.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+                        let al = tup
+                            .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                            .clamp(1, max_ptr_align);
                         max_payload_bytes = max_payload_bytes.max(sz);
+                        max_payload_align = max_payload_align.max(al);
                     }
                     variants.insert(v.name.clone(), (idx as i32, ftys));
                 }
-                let total_align = 4usize;
-                let total_size = ((4 + max_payload_bytes) + 3) & !3;
+                let total_align = if max_payload_align > 4 {
+                    max_payload_align
+                } else {
+                    4usize
+                };
+                let total_size = if total_align > 4 {
+                    let words = max_payload_bytes.div_ceil(8).max(1);
+                    8 + words * 8
+                } else {
+                    ((4 + max_payload_bytes) + 3) & !3
+                };
                 self.payload_enums.insert(
                     en.name.clone(),
                     EnumLayout {
                         variants,
                         payload_bytes: max_payload_bytes,
+                        payload_align: max_payload_align,
                         total_size,
                         total_align,
                     },
@@ -2514,9 +2626,8 @@ declare void @llvm.assume(i1)"#
             let struct_names: Vec<String> = self.structs.keys().cloned().collect();
             for sname in struct_names {
                 let old = self.structs[&sname].clone();
-                let mut recomputed =
-                    self.compute_struct_layout(old.fields.clone(), old.explicit_align);
-                recomputed.repr_c = old.repr_c;
+                let recomputed =
+                    self.compute_struct_layout(old.fields.clone(), old.explicit_align, old.repr_c);
                 if recomputed.size != old.size
                     || recomputed.align != old.align
                     || recomputed.llvm_align != old.llvm_align
@@ -2528,25 +2639,46 @@ declare void @llvm.assume(i1)"#
                 }
             }
             let enum_names: Vec<String> = self.payload_enums.keys().cloned().collect();
+            let max_ptr_align = self.opts.target.ptr_bytes();
             for ename in enum_names {
                 let old = self.payload_enums[&ename].clone();
                 let mut max_payload_bytes = 1usize;
+                let mut max_payload_align = 1usize;
                 for (_, ftys) in old.variants.values() {
                     if !ftys.is_empty() {
                         let tup = CgTy::Tuple(ftys.clone());
                         let sz = tup.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+                        let al = tup
+                            .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                            .clamp(1, max_ptr_align);
                         max_payload_bytes = max_payload_bytes.max(sz);
+                        max_payload_align = max_payload_align.max(al);
                     }
                 }
-                let total_size = ((4 + max_payload_bytes) + 3) & !3;
-                if max_payload_bytes != old.payload_bytes || total_size != old.total_size {
+                let total_align = if max_payload_align > 4 {
+                    max_payload_align
+                } else {
+                    4usize
+                };
+                let total_size = if total_align > 4 {
+                    let words = max_payload_bytes.div_ceil(8).max(1);
+                    8 + words * 8
+                } else {
+                    ((4 + max_payload_bytes) + 3) & !3
+                };
+                if max_payload_bytes != old.payload_bytes
+                    || max_payload_align != old.payload_align
+                    || total_size != old.total_size
+                    || total_align != old.total_align
+                {
                     self.payload_enums.insert(
                         ename,
                         EnumLayout {
                             variants: old.variants,
                             payload_bytes: max_payload_bytes,
+                            payload_align: max_payload_align,
                             total_size,
-                            total_align: 4,
+                            total_align,
                         },
                     );
                     changed = true;
@@ -3221,18 +3353,64 @@ declare void @llvm.assume(i1)"#
         }
     }
 
+    fn register_nested_result_types(&mut self, ty: &CgTy) {
+        match ty {
+            CgTy::Result(ok, err) => {
+                let key = format!("{}__{}", ok.mangle(), err.mangle());
+                self.result_types
+                    .entry(key)
+                    .or_insert_with(|| (ok.as_ref().clone(), err.as_ref().clone()));
+                self.register_nested_result_types(ok);
+                self.register_nested_result_types(err);
+            }
+            CgTy::Option(inner)
+            | CgTy::DmArray(inner)
+            | CgTy::DmPool(inner)
+            | CgTy::DmHandle(inner)
+            | CgTy::FixedArray(inner, _)
+            | CgTy::GpuSlice(inner)
+            | CgTy::TaskHandle(inner)
+            | CgTy::Expectation(inner) => self.register_nested_result_types(inner),
+            CgTy::Tuple(elems) => {
+                for e in elems {
+                    self.register_nested_result_types(e);
+                }
+            }
+            CgTy::Fn { params, ret } => {
+                for p in params {
+                    self.register_nested_result_types(p);
+                }
+                self.register_nested_result_types(ret);
+            }
+            _ => {}
+        }
+    }
+
     fn compute_struct_layout(
         &self,
         fields: Vec<(String, CgTy)>,
         explicit_align: Option<usize>,
+        repr_c: bool,
     ) -> StructLayout {
+        let mut order: Vec<usize> = (0..fields.len()).collect();
+        if !repr_c {
+            order.sort_by_key(|&idx| {
+                let t = &fields[idx].1;
+                let a = t
+                    .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                let s = t.slot_size(self.opts.target, &self.structs, &self.payload_enums);
+                (std::cmp::Reverse(a), std::cmp::Reverse(s), idx)
+            });
+        }
         let mut offset = 0usize;
         let mut max_align = explicit_align.unwrap_or(1).max(1);
         let mut llvm_fields = Vec::new();
-        let mut llvm_field_indices = Vec::with_capacity(fields.len());
+        let mut llvm_field_indices = vec![0usize; fields.len()];
         let mut llvm_offset = 0usize;
         let mut max_llvm_align = 1usize;
-        for (_, t) in &fields {
+        for &orig_idx in &order {
+            let (_, t) = &fields[orig_idx];
             let a = t
                 .align_of(self.opts.target, &self.structs, &self.payload_enums)
                 .max(1);
@@ -3249,7 +3427,7 @@ declare void @llvm.assume(i1)"#
             } else {
                 llvm_offset = natural_off;
             }
-            llvm_field_indices.push(llvm_fields.len());
+            llvm_field_indices[orig_idx] = llvm_fields.len();
             llvm_fields.push(t.llvm_slot_name(self.opts.target));
             llvm_offset += s;
             offset += s;
@@ -3281,7 +3459,7 @@ declare void @llvm.assume(i1)"#
             llvm_align: max_llvm_align,
             size,
             align: max_align,
-            repr_c: false,
+            repr_c,
             explicit_align,
         }
     }
@@ -3327,7 +3505,8 @@ declare void @llvm.assume(i1)"#
             .iter()
             .map(|f| (f.name.clone(), self.lower_type(&f.ty, &subst)))
             .collect();
-        let layout = self.compute_struct_layout(fields, None);
+        let repr_c = self.generic_struct_repr_c.contains(base_name);
+        let layout = self.compute_struct_layout(fields, None, repr_c);
         self.structs.insert(mangled.clone(), layout);
         mangled
     }
@@ -4106,7 +4285,9 @@ declare void @llvm.assume(i1)"#
                                 _ => None,
                             })
                             .unwrap_or(CgTy::I64);
-                        CgTy::Result(Box::new(ok), Box::new(err))
+                        let rty = CgTy::Result(Box::new(ok), Box::new(err));
+                        self.register_nested_result_types(&rty);
+                        rty
                     }
                     _ => {
                         if let Some(alias) = self.type_aliases.get(name) {
@@ -4464,6 +4645,8 @@ declare void @llvm.assume(i1)"#
                 };
                 (es.checked_mul(*n)?, ea)
             }
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => (1, 1),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => (4, 4),
             CgTy::Option(inner) => {
                 let (s, a) = if matches!(inner.as_ref(), CgTy::Void) {
                     (1, 1)
@@ -4484,10 +4667,25 @@ declare void @llvm.assume(i1)"#
                 } else {
                     self.exact_byte_size_and_align(err)?
                 };
+                let payload_bytes = ok_s.max(err_s).max(1);
                 let max_a = ok_a.max(err_a).max(1);
-                let off1 = (1 + ok_a - 1) & !(ok_a - 1);
-                let off2 = (off1 + ok_s + err_a - 1) & !(err_a - 1);
-                (((off2 + err_s) + max_a - 1) & !(max_a - 1), max_a)
+                let (unit_bytes, unit_align) = if max_a >= 16 {
+                    (16usize, 16usize)
+                } else if max_a >= 8 && self.opts.target != TargetArch::X86 {
+                    (8usize, 8usize)
+                } else if max_a >= 4 {
+                    (4usize, 4usize)
+                } else if max_a >= 2 {
+                    (2usize, 2usize)
+                } else {
+                    (1usize, 1usize)
+                };
+                let unit_count = payload_bytes.div_ceil(unit_bytes).max(1);
+                let payload_off = (1 + unit_align - 1) & !(unit_align - 1);
+                let final_align = max_a.max(unit_align);
+                let total_size =
+                    ((payload_off + unit_count * unit_bytes) + final_align - 1) & !(final_align - 1);
+                (total_size, final_align)
             }
             CgTy::Tuple(elems) => {
                 let mut offset = 0usize;
@@ -5861,7 +6059,7 @@ declare void @llvm.assume(i1)"#
                         let gep = self.fresh_tmp();
                         writeln!(
                             self.body_ir,
-                            "  {gep} = getelementptr inbounds {res_ll}, ptr {ptr}, i32 0, i32 2"
+                            "  {gep} = getelementptr inbounds {res_ll}, ptr {ptr}, i32 0, i32 1"
                         )
                         .unwrap();
                         self.emit_drop_call_inner(&gep, err, visiting);
@@ -6293,8 +6491,8 @@ declare void @llvm.assume(i1)"#
                     if err_d {
                         let sp = self.fresh_tmp();
                         let dp = self.fresh_tmp();
-                        writeln!(self.body_ir, "  {sp} = getelementptr inbounds {ll}, ptr {src}, i32 0, i32 2").unwrap();
-                        writeln!(self.body_ir, "  {dp} = getelementptr inbounds {ll}, ptr {dst}, i32 0, i32 2").unwrap();
+                        writeln!(self.body_ir, "  {sp} = getelementptr inbounds {ll}, ptr {src}, i32 0, i32 1").unwrap();
+                        writeln!(self.body_ir, "  {dp} = getelementptr inbounds {ll}, ptr {dst}, i32 0, i32 1").unwrap();
                         self.emit_clone_into_ptr_inner(&dp, &sp, err, visiting);
                     }
                     writeln!(self.body_ir, "  br label %{d_l}").unwrap();
@@ -7266,6 +7464,7 @@ declare void @llvm.assume(i1)"#
     }
 
     fn alloc_agg(&mut self, ty: &CgTy) -> Val {
+        self.register_nested_result_types(ty);
         let p = self.fresh_tmp();
         let lt = ty.llvm_name(self.opts.target);
         let al = ty.align_of(self.opts.target, &self.structs, &self.payload_enums);
@@ -7281,6 +7480,18 @@ declare void @llvm.assume(i1)"#
     }
 
     fn zero_val(&mut self, ty: &CgTy) -> Val {
+        if ty.is_niche_option_bool() {
+            return Val {
+                reg: "2".to_string(),
+                ty: ty.clone(),
+            };
+        }
+        if ty.is_niche_option_enum() {
+            return Val {
+                reg: "-1".to_string(),
+                ty: ty.clone(),
+            };
+        }
         if ty.is_aggregate() {
             let p = self.alloc_agg(ty);
             let lt = ty.llvm_name(self.opts.target);
@@ -7371,15 +7582,17 @@ declare void @llvm.assume(i1)"#
                     if let AssignTarget::Expr(lhs) = target {
                         if let Some((lptr, lty)) = self.emit_lvalue_ptr_for_option_assign(lhs, fctx) {
                             if let CgTy::Option(inner_ty) = lty.clone() {
-                                let opt_ll = lty.llvm_name(self.opts.target);
-                                let tag = self.load_tag_i8(&opt_ll, &lptr);
-                                let is_none = self.fresh_tmp();
+                                let cur_opt = self.load_slot(&LocalSlot {
+                                    ptr: lptr.clone(),
+                                    ty: lty.clone(),
+                                });
+                                let is_none_v = self.emit_option_is_none(&cur_opt);
                                 let set_lbl = self.fresh_lbl("ca_set");
                                 let done_lbl = self.fresh_lbl("ca_done");
-                                writeln!(self.body_ir, "  {is_none} = icmp eq i8 {tag}, 0").unwrap();
                                 writeln!(
                                     self.body_ir,
-                                    "  br i1 {is_none}, label %{set_lbl}, label %{done_lbl}"
+                                    "  br i1 {}, label %{set_lbl}, label %{done_lbl}",
+                                    is_none_v.reg
                                 )
                                 .unwrap();
                                 writeln!(self.body_ir, "{set_lbl}:").unwrap();
@@ -8078,24 +8291,28 @@ declare void @llvm.assume(i1)"#
             if matches!(inner.as_ref(), CgTy::Void) {
                 return None;
             }
-            let opt_ll = slot.ty.llvm_name(self.opts.target);
-            let gep = self.fresh_tmp();
-            writeln!(
-                self.body_ir,
-                "  {gep} = getelementptr inbounds {opt_ll}, ptr {}, i32 0, i32 1",
-                slot.ptr
-            )
-            .unwrap();
-            fctx.narrowed_option_origins
-                .entry(var_name.to_string())
-                .or_insert_with(|| slot.clone());
-            fctx.locals.insert(
-                var_name.to_string(),
+            let narrowed_slot = if slot.ty.is_niche_option() {
+                let opt_val = self.load_slot(&slot);
+                let payload = self.emit_option_payload(&opt_val, inner);
+                self.alloc_and_init_slot(&payload)
+            } else {
+                let opt_ll = slot.ty.llvm_name(self.opts.target);
+                let gep = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {gep} = getelementptr inbounds {opt_ll}, ptr {}, i32 0, i32 1",
+                    slot.ptr
+                )
+                .unwrap();
                 LocalSlot {
                     ptr: gep,
                     ty: (**inner).clone(),
-                },
-            );
+                }
+            };
+            fctx.narrowed_option_origins
+                .entry(var_name.to_string())
+                .or_insert_with(|| slot.clone());
+            fctx.locals.insert(var_name.to_string(), narrowed_slot);
             Some(slot)
         } else {
             None
@@ -8803,18 +9020,16 @@ declare void @llvm.assume(i1)"#
         writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
         writeln!(self.body_ir, "{cond_l}:").unwrap();
         let opt_val = self.emit_direct_call_with_vals(next_meta, Some(iter_ptr), Vec::new(), fctx);
-        let opt_ll = opt_val.ty.llvm_name(self.opts.target);
-        let tag = self.load_tag_i8(&opt_ll, &opt_val.reg);
-        let has_val = self.fresh_tmp();
-        writeln!(self.body_ir, "  {has_val} = icmp ne i8 {tag}, 0").unwrap();
+        let has_val = self.emit_option_is_some(&opt_val);
         writeln!(
             self.body_ir,
-            "  br i1 {has_val}, label %{body_l}, label %{end_l}"
+            "  br i1 {}, label %{body_l}, label %{end_l}",
+            has_val.reg
         )
         .unwrap();
 
         writeln!(self.body_ir, "{body_l}:").unwrap();
-        let eval = self.load_agg_field(&opt_ll, &opt_val.reg, 1, elem_ty);
+        let eval = self.emit_option_payload(&opt_val, elem_ty);
         let pre_locals = fctx.locals.clone();
         let saved_narrowed = fctx.narrowed_option_origins.clone();
         let mut saved_binds = Vec::new();
@@ -12095,48 +12310,46 @@ declare void @llvm.assume(i1)"#
                     if Self::is_nil_or_none_expr(right) {
                         if let ExprKind::Ident(name) = &left.kind {
                             if let Some(orig) = fctx.narrowed_option_origins.get(name).cloned() {
-                                let opt_ll = orig.ty.llvm_name(self.opts.target);
-                                let tag = self.load_tag_i8(&opt_ll, &orig.ptr);
-                                let t = self.fresh_tmp();
-                                let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
-                                writeln!(self.body_ir, "  {t} = icmp {pred} i8 {tag}, 0").unwrap();
-                                return Val { reg: t, ty: CgTy::I1 };
+                                let orig_val = self.load_slot(&orig);
+                                return if *op == BinOp::Eq {
+                                    self.emit_option_is_none(&orig_val)
+                                } else {
+                                    self.emit_option_is_some(&orig_val)
+                                };
                             }
                         }
                         let prev = fctx.expected_ty.take();
                         let lv = self.emit_expr(left, fctx);
                         fctx.expected_ty = prev;
                         if matches!(lv.ty, CgTy::Option(_)) {
-                            let opt_ll = lv.ty.llvm_name(self.opts.target);
-                            let tag = self.load_tag_i8(&opt_ll, &lv.reg);
-                            let t = self.fresh_tmp();
-                            let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
-                            writeln!(self.body_ir, "  {t} = icmp {pred} i8 {tag}, 0").unwrap();
-                            return Val { reg: t, ty: CgTy::I1 };
+                            return if *op == BinOp::Eq {
+                                self.emit_option_is_none(&lv)
+                            } else {
+                                self.emit_option_is_some(&lv)
+                            };
                         }
                         let rv = self.emit_expr(right, fctx);
                         return self.emit_binop(*op, lv, rv);
                     } else if Self::is_nil_or_none_expr(left) {
                         if let ExprKind::Ident(name) = &right.kind {
                             if let Some(orig) = fctx.narrowed_option_origins.get(name).cloned() {
-                                let opt_ll = orig.ty.llvm_name(self.opts.target);
-                                let tag = self.load_tag_i8(&opt_ll, &orig.ptr);
-                                let t = self.fresh_tmp();
-                                let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
-                                writeln!(self.body_ir, "  {t} = icmp {pred} i8 {tag}, 0").unwrap();
-                                return Val { reg: t, ty: CgTy::I1 };
+                                let orig_val = self.load_slot(&orig);
+                                return if *op == BinOp::Eq {
+                                    self.emit_option_is_none(&orig_val)
+                                } else {
+                                    self.emit_option_is_some(&orig_val)
+                                };
                             }
                         }
                         let prev = fctx.expected_ty.take();
                         let rv = self.emit_expr(right, fctx);
                         fctx.expected_ty = prev;
                         if matches!(rv.ty, CgTy::Option(_)) {
-                            let opt_ll = rv.ty.llvm_name(self.opts.target);
-                            let tag = self.load_tag_i8(&opt_ll, &rv.reg);
-                            let t = self.fresh_tmp();
-                            let pred = if *op == BinOp::Eq { "eq" } else { "ne" };
-                            writeln!(self.body_ir, "  {t} = icmp {pred} i8 {tag}, 0").unwrap();
-                            return Val { reg: t, ty: CgTy::I1 };
+                            return if *op == BinOp::Eq {
+                                self.emit_option_is_none(&rv)
+                            } else {
+                                self.emit_option_is_some(&rv)
+                            };
                         }
                         let lv = self.emit_expr(left, fctx);
                         return self.emit_binop(*op, lv, rv);
@@ -13138,12 +13351,27 @@ declare void @llvm.assume(i1)"#
         // Option == Option / Option != Option
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             if let (CgTy::Option(li), CgTy::Option(ri)) = (lv.ty.clone(), rv.ty.clone()) {
-                let l_ll = lv.ty.llvm_name(self.opts.target);
-                let r_ll = rv.ty.llvm_name(self.opts.target);
-                let ltag = self.load_tag_i8(&l_ll, &lv.reg);
-                let rtag = self.load_tag_i8(&r_ll, &rv.reg);
+                if lv.ty.is_niche_option() && lv.ty == rv.ty {
+                    let lt = lv.ty.llvm_name(self.opts.target);
+                    let pred = if op == BinOp::Eq { "eq" } else { "ne" };
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = icmp {pred} {lt} {}, {}",
+                        lv.reg, rv.reg
+                    )
+                    .unwrap();
+                    return Val { reg: t, ty: CgTy::I1 };
+                }
+                let l_some = self.emit_option_is_some(&lv);
+                let r_some = self.emit_option_is_some(&rv);
                 let tags_eq = self.fresh_tmp();
-                writeln!(self.body_ir, "  {tags_eq} = icmp eq i8 {ltag}, {rtag}").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {tags_eq} = icmp eq i1 {}, {}",
+                    l_some.reg, r_some.reg
+                )
+                .unwrap();
                 let res = self.alloc_and_init_slot(&Val {
                     reg: "false".to_string(),
                     ty: CgTy::I1,
@@ -13158,11 +13386,10 @@ declare void @llvm.assume(i1)"#
                 )
                 .unwrap();
                 writeln!(self.body_ir, "{same_tag_lbl}:").unwrap();
-                let is_some = self.fresh_tmp();
-                writeln!(self.body_ir, "  {is_some} = icmp ne i8 {ltag}, 0").unwrap();
                 writeln!(
                     self.body_ir,
-                    "  br i1 {is_some}, label %{both_some_lbl}, label %{both_none_lbl}"
+                    "  br i1 {}, label %{both_some_lbl}, label %{both_none_lbl}",
+                    l_some.reg
                 )
                 .unwrap();
                 writeln!(self.body_ir, "{both_none_lbl}:").unwrap();
@@ -13172,8 +13399,8 @@ declare void @llvm.assume(i1)"#
                 if matches!(li.as_ref(), CgTy::Void) || matches!(ri.as_ref(), CgTy::Void) {
                     writeln!(self.body_ir, "  store i1 true, ptr {}", res.ptr).unwrap();
                 } else {
-                    let lpay = self.load_agg_field(&l_ll, &lv.reg, 1, &li);
-                    let rpay = self.load_agg_field(&r_ll, &rv.reg, 1, &ri);
+                    let lpay = self.emit_option_payload(&lv, &li);
+                    let rpay = self.emit_option_payload(&rv, &ri);
                     let peq = self.emit_binop(BinOp::Eq, lpay, rpay);
                     self.store_into_ptr(&res.ptr, &peq);
                 }
@@ -21963,34 +22190,18 @@ declare void @llvm.assume(i1)"#
 
         // 8b. Option[T] methods: .some?, .none?, .unwrap, .unwrap_or
         if let CgTy::Option(inner) = bval.ty.clone() {
-            let opt_ll = bval.ty.llvm_name(self.opts.target);
             match field {
                 "some?" | "is_some?" => {
-                    let tag = self.load_tag_i8(&opt_ll, &bval.reg);
-                    let t = self.fresh_tmp();
-                    writeln!(self.body_ir, "  {t} = icmp ne i8 {tag}, 0").unwrap();
-                    return Val { reg: t, ty: CgTy::I1 };
+                    return self.emit_option_is_some(&bval);
                 }
                 "none?" | "is_none?" => {
-                    let tag = self.load_tag_i8(&opt_ll, &bval.reg);
-                    let t = self.fresh_tmp();
-                    writeln!(self.body_ir, "  {t} = icmp eq i8 {tag}, 0").unwrap();
-                    return Val { reg: t, ty: CgTy::I1 };
+                    return self.emit_option_is_none(&bval);
                 }
                 "unwrap" => {
-                    let tag = self.load_tag_i8(&opt_ll, &bval.reg);
-                    let is_some = self.fresh_tmp();
-                    writeln!(self.body_ir, "  {is_some} = icmp ne i8 {tag}, 0").unwrap();
+                    let is_some = self.emit_option_is_some(&bval);
                     let fname = fctx.fn_name.clone();
-                    self.emit_contract_assert(
-                        "unwrap",
-                        &fname,
-                        &Val {
-                            reg: is_some,
-                            ty: CgTy::I1,
-                        },
-                    );
-                    let inner_val = self.load_agg_field(&opt_ll, &bval.reg, 1, &inner);
+                    self.emit_contract_assert("unwrap", &fname, &is_some);
+                    let inner_val = self.emit_option_payload(&bval, &inner);
                     if inner.is_aggregate() {
                         let out = self.alloc_agg(&inner);
                         self.emit_memcpy(&out.reg, &inner_val.reg, &inner);
@@ -22055,7 +22266,7 @@ declare void @llvm.assume(i1)"#
                             ty: CgTy::I1,
                         },
                     );
-                    let err_val = self.load_agg_field(&res_ll, &bval.reg, 2, &err);
+                    let err_val = self.load_agg_field(&res_ll, &bval.reg, 1, &err);
                     if err.is_aggregate() {
                         let out = self.alloc_agg(&err);
                         self.emit_memcpy(&out.reg, &err_val.reg, &err);
@@ -22731,8 +22942,12 @@ declare void @llvm.assume(i1)"#
         }
         if let CgTy::PayloadEnum(ename) = elem_ty {
             return self.payload_enums.get(ename).is_some_and(|e| {
-                let llvm_sz = ((4 + e.payload_bytes) + 3) & !3;
-                e.total_size == llvm_sz && e.total_align == 4
+                let llvm_sz = if e.total_align > 4 {
+                    8 + e.payload_bytes.div_ceil(8).max(1) * 8
+                } else {
+                    ((4 + e.payload_bytes) + 3) & !3
+                };
+                e.total_size == llvm_sz && (e.total_align == 4 || e.total_align == 8)
             });
         }
         true
@@ -23995,7 +24210,8 @@ declare void @llvm.assume(i1)"#
         let direct_gep = Self::can_direct_gep_array_elem(elem_ty);
 
         let opt_ty = CgTy::Option(Box::new(elem_ty.clone()));
-        let res = self.zero_val(&opt_ty);
+        let init_none = self.zero_val(&opt_ty);
+        let res_slot = self.alloc_and_init_slot(&init_none);
         let idx = self.alloc_and_init_slot(&Val {
             reg: "0".to_string(),
             ty: CgTy::I64,
@@ -24091,7 +24307,7 @@ declare void @llvm.assume(i1)"#
             })
         };
         let some_v = self.make_some(found_val);
-        self.store_into_ptr(&res.reg, &some_v);
+        self.store_into_ptr(&res_slot.ptr, &some_v);
         writeln!(self.body_ir, "  br label %{end_l}").unwrap();
 
         writeln!(self.body_ir, "{step_l}:").unwrap();
@@ -24101,7 +24317,7 @@ declare void @llvm.assume(i1)"#
         writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
 
         writeln!(self.body_ir, "{end_l}:").unwrap();
-        res
+        self.load_slot(&res_slot)
     }
 
     fn emit_array_reduce(
@@ -24410,7 +24626,73 @@ declare void @llvm.assume(i1)"#
         })
     }
 
+    fn emit_option_is_some(&mut self, opt_val: &Val) -> Val {
+        if opt_val.ty.is_niche_option_bool() {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = icmp ne i8 {}, 2", opt_val.reg).unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
+        if opt_val.ty.is_niche_option_enum() {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = icmp ne i32 {}, -1", opt_val.reg).unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
+        let opt_ll = opt_val.ty.llvm_name(self.opts.target);
+        let tag = self.load_tag_i8(&opt_ll, &opt_val.reg);
+        let t = self.fresh_tmp();
+        writeln!(self.body_ir, "  {t} = icmp ne i8 {tag}, 0").unwrap();
+        Val { reg: t, ty: CgTy::I1 }
+    }
+
+    fn emit_option_is_none(&mut self, opt_val: &Val) -> Val {
+        if opt_val.ty.is_niche_option_bool() {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = icmp eq i8 {}, 2", opt_val.reg).unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
+        if opt_val.ty.is_niche_option_enum() {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = icmp eq i32 {}, -1", opt_val.reg).unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
+        let opt_ll = opt_val.ty.llvm_name(self.opts.target);
+        let tag = self.load_tag_i8(&opt_ll, &opt_val.reg);
+        let t = self.fresh_tmp();
+        writeln!(self.body_ir, "  {t} = icmp eq i8 {tag}, 0").unwrap();
+        Val { reg: t, ty: CgTy::I1 }
+    }
+
+    fn emit_option_payload(&mut self, opt_val: &Val, inner_ty: &CgTy) -> Val {
+        if opt_val.ty.is_niche_option_bool() {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = trunc i8 {} to i1", opt_val.reg).unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
+        if opt_val.ty.is_niche_option_enum() {
+            return Val {
+                reg: opt_val.reg.clone(),
+                ty: inner_ty.clone(),
+            };
+        }
+        let opt_ll = opt_val.ty.llvm_name(self.opts.target);
+        self.load_agg_field(&opt_ll, &opt_val.reg, 1, inner_ty)
+    }
+
     fn make_some(&mut self, val: Val) -> Val {
+        if matches!(val.ty, CgTy::I1) {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = zext i1 {} to i8", val.reg).unwrap();
+            return Val {
+                reg: t,
+                ty: CgTy::Option(Box::new(CgTy::I1)),
+            };
+        }
+        if matches!(val.ty, CgTy::Enum(_)) {
+            return Val {
+                reg: val.reg,
+                ty: CgTy::Option(Box::new(val.ty)),
+            };
+        }
         let opt_ty = CgTy::Option(Box::new(val.ty.clone()));
         let opt_ll = opt_ty.llvm_name(self.opts.target);
         let out = self.zero_val(&opt_ty);
@@ -24437,6 +24719,7 @@ declare void @llvm.assume(i1)"#
 
     fn make_result_ok(&mut self, ok_val: Val, err_ty: CgTy) -> Val {
         let res_ty = CgTy::Result(Box::new(ok_val.ty.clone()), Box::new(err_ty));
+        self.register_nested_result_types(&res_ty);
         let res_ll = res_ty.llvm_name(self.opts.target);
         let out = self.zero_val(&res_ty);
         let tgep = self.fresh_tmp();
@@ -24462,13 +24745,14 @@ declare void @llvm.assume(i1)"#
 
     fn make_result_err(&mut self, ok_ty: CgTy, err_val: Val) -> Val {
         let res_ty = CgTy::Result(Box::new(ok_ty), Box::new(err_val.ty.clone()));
+        self.register_nested_result_types(&res_ty);
         let res_ll = res_ty.llvm_name(self.opts.target);
         let out = self.zero_val(&res_ty);
         if !matches!(err_val.ty, CgTy::Void) {
             let egep = self.fresh_tmp();
             writeln!(
                 self.body_ir,
-                "  {egep} = getelementptr inbounds {res_ll}, ptr {}, i32 0, i32 2",
+                "  {egep} = getelementptr inbounds {res_ll}, ptr {}, i32 0, i32 1",
                 out.reg
             )
             .unwrap();
@@ -24487,10 +24771,15 @@ declare void @llvm.assume(i1)"#
         if matches!(payload_ty, CgTy::Void) {
             return self.emit_expr(fallback_expr, fctx);
         }
-        let agg_ll = bval.ty.llvm_name(self.opts.target);
-        let tag = self.load_tag_i8(&agg_ll, &bval.reg);
-        let is_ok = self.fresh_tmp();
-        writeln!(self.body_ir, "  {is_ok} = icmp ne i8 {tag}, 0").unwrap();
+        let is_ok = if matches!(bval.ty, CgTy::Option(_)) {
+            self.emit_option_is_some(&bval).reg
+        } else {
+            let agg_ll = bval.ty.llvm_name(self.opts.target);
+            let tag = self.load_tag_i8(&agg_ll, &bval.reg);
+            let cmp = self.fresh_tmp();
+            writeln!(self.body_ir, "  {cmp} = icmp ne i8 {tag}, 0").unwrap();
+            cmp
+        };
 
         let res_slot = self.alloc_agg(payload_ty);
         let ok_lbl = self.fresh_lbl("uor_ok");
@@ -24503,7 +24792,12 @@ declare void @llvm.assume(i1)"#
         .unwrap();
 
         writeln!(self.body_ir, "{ok_lbl}:").unwrap();
-        let pv = self.load_agg_field(&agg_ll, &bval.reg, 1, payload_ty);
+        let pv = if matches!(bval.ty, CgTy::Option(_)) {
+            self.emit_option_payload(&bval, payload_ty)
+        } else {
+            let agg_ll = bval.ty.llvm_name(self.opts.target);
+            self.load_agg_field(&agg_ll, &bval.reg, 1, payload_ty)
+        };
         self.store_into_ptr(&res_slot.reg, &pv);
         writeln!(self.body_ir, "  br label %{end_lbl}").unwrap();
 
@@ -24563,22 +24857,20 @@ declare void @llvm.assume(i1)"#
         if matches!(inner.as_ref(), CgTy::Void) {
             return self.zero_val(&CgTy::Option(Box::new(CgTy::Void)));
         }
-        let opt_ll = bval.ty.llvm_name(self.opts.target);
-        let tag = self.load_tag_i8(&opt_ll, &bval.reg);
-        let is_some = self.fresh_tmp();
-        writeln!(self.body_ir, "  {is_some} = icmp ne i8 {tag}, 0").unwrap();
+        let is_some = self.emit_option_is_some(&bval);
 
         let some_lbl = self.fresh_lbl("snav_some");
         let none_lbl = self.fresh_lbl("snav_none");
         let end_lbl = self.fresh_lbl("snav_end");
         writeln!(
             self.body_ir,
-            "  br i1 {is_some}, label %{some_lbl}, label %{none_lbl}"
+            "  br i1 {}, label %{some_lbl}, label %{none_lbl}",
+            is_some.reg
         )
         .unwrap();
 
         writeln!(self.body_ir, "{some_lbl}:").unwrap();
-        let inner_val = self.load_agg_field(&opt_ll, &bval.reg, 1, &inner);
+        let inner_val = self.emit_option_payload(&bval, &inner);
         let rval = self.emit_field_or_method(inner_val, field, args, block, fctx);
         let out_ty = if matches!(rval.ty, CgTy::Option(_)) {
             rval.ty.clone()
@@ -24598,17 +24890,15 @@ declare void @llvm.assume(i1)"#
         fctx.terminated = false;
 
         writeln!(self.body_ir, "{none_lbl}:").unwrap();
-        let lt = out_ty.llvm_name(self.opts.target);
-        writeln!(
-            self.body_ir,
-            "  store {lt} zeroinitializer, ptr {}",
-            out_slot.reg
-        )
-        .unwrap();
+        let none_v = self.zero_val(&out_ty);
+        self.store_into_ptr(&out_slot.reg, &none_v);
         writeln!(self.body_ir, "  br label %{end_lbl}").unwrap();
 
         writeln!(self.body_ir, "{end_lbl}:").unwrap();
-        out_slot
+        self.load_slot(&LocalSlot {
+            ptr: out_slot.reg,
+            ty: out_ty,
+        })
     }
 
     fn emit_try_expr(&mut self, inner: &Expr, fctx: &mut FnEmitCtx) -> Val {
@@ -24630,7 +24920,7 @@ declare void @llvm.assume(i1)"#
                 .unwrap();
 
                 writeln!(self.body_ir, "{err_lbl}:").unwrap();
-                let eval = self.load_agg_field(&res_ll, &v.reg, 2, &err);
+                let eval = self.load_agg_field(&res_ll, &v.reg, 1, &err);
                 let ret_err = if let CgTy::Result(ret_ok, ret_err_ty) = fctx.ret_ty.clone() {
                     let cev = self.coerce_val(eval, &ret_err_ty);
                     self.make_result_err(*ret_ok, cev)
@@ -24648,15 +24938,13 @@ declare void @llvm.assume(i1)"#
                 self.load_agg_field(&res_ll, &v.reg, 1, &ok)
             }
             CgTy::Option(inner_ty) => {
-                let opt_ll = v.ty.llvm_name(self.opts.target);
-                let tag = self.load_tag_i8(&opt_ll, &v.reg);
-                let is_some = self.fresh_tmp();
-                writeln!(self.body_ir, "  {is_some} = icmp ne i8 {tag}, 0").unwrap();
+                let is_some = self.emit_option_is_some(&v);
                 let ok_lbl = self.fresh_lbl("try_some");
                 let none_lbl = self.fresh_lbl("try_none");
                 writeln!(
                     self.body_ir,
-                    "  br i1 {is_some}, label %{ok_lbl}, label %{none_lbl}"
+                    "  br i1 {}, label %{ok_lbl}, label %{none_lbl}",
+                    is_some.reg
                 )
                 .unwrap();
 
@@ -24666,7 +24954,7 @@ declare void @llvm.assume(i1)"#
 
                 writeln!(self.body_ir, "{ok_lbl}:").unwrap();
                 fctx.terminated = false;
-                self.load_agg_field(&opt_ll, &v.reg, 1, &inner_ty)
+                self.emit_option_payload(&v, &inner_ty)
             }
             _ => v,
         }
@@ -24677,26 +24965,20 @@ declare void @llvm.assume(i1)"#
         let v = self.emit_expr(inner, fctx);
         fctx.expected_ty = prev_exp;
 
-        let (is_ok, payload_ty, agg_ll) = match v.ty.clone() {
-            CgTy::Option(t) => {
-                let ll = v.ty.llvm_name(self.opts.target);
-                let tag = self.load_tag_i8(&ll, &v.reg);
-                let cmp = self.fresh_tmp();
-                writeln!(self.body_ir, "  {cmp} = icmp ne i8 {tag}, 0").unwrap();
-                (Val { reg: cmp, ty: CgTy::I1 }, *t, Some(ll))
-            }
+        let (is_ok, payload_ty, is_wrapped) = match v.ty.clone() {
+            CgTy::Option(t) => (self.emit_option_is_some(&v), *t, true),
             CgTy::Result(ok, _) => {
                 let ll = v.ty.llvm_name(self.opts.target);
                 let tag = self.load_tag_i8(&ll, &v.reg);
                 let cmp = self.fresh_tmp();
                 writeln!(self.body_ir, "  {cmp} = icmp ne i8 {tag}, 0").unwrap();
-                (Val { reg: cmp, ty: CgTy::I1 }, *ok, Some(ll))
+                (Val { reg: cmp, ty: CgTy::I1 }, *ok, true)
             }
-            other => (self.coerce_to_i1(&v), other, None),
+            other => (self.coerce_to_i1(&v), other, false),
         };
 
         if let OrFallback::Expr(fb_expr) = fallback {
-            if agg_ll.is_some() {
+            if is_wrapped {
                 if matches!(payload_ty, CgTy::Void) {
                     return self.emit_expr(fb_expr, fctx);
                 }
@@ -24721,8 +25003,13 @@ declare void @llvm.assume(i1)"#
             .unwrap();
 
             writeln!(self.body_ir, "{ok_lbl}:").unwrap();
-            let ok_val = if let Some(ref ll) = agg_ll {
-                self.load_agg_field(ll, &v.reg, 1, &payload_ty)
+            let ok_val = if is_wrapped {
+                if matches!(v.ty, CgTy::Option(_)) {
+                    self.emit_option_payload(&v, &payload_ty)
+                } else {
+                    let ll = v.ty.llvm_name(self.opts.target);
+                    self.load_agg_field(&ll, &v.reg, 1, &payload_ty)
+                }
             } else {
                 v.clone()
             };
@@ -24818,8 +25105,13 @@ declare void @llvm.assume(i1)"#
 
         writeln!(self.body_ir, "{ok_lbl}:").unwrap();
         fctx.terminated = false;
-        if let Some(ll) = agg_ll {
-            self.load_agg_field(&ll, &v.reg, 1, &payload_ty)
+        if is_wrapped {
+            if matches!(v.ty, CgTy::Option(_)) {
+                self.emit_option_payload(&v, &payload_ty)
+            } else {
+                let ll = v.ty.llvm_name(self.opts.target);
+                self.load_agg_field(&ll, &v.reg, 1, &payload_ty)
+            }
         } else {
             v
         }
@@ -24870,8 +25162,7 @@ declare void @llvm.assume(i1)"#
                     CgTy::Option(inner) => {
                         if vname == "Some" {
                             if let Some(p0) = args.first() {
-                                let opt_ll = val.ty.llvm_name(self.opts.target);
-                                let pv = self.load_agg_field(&opt_ll, &val.reg, 1, &inner);
+                                let pv = self.emit_option_payload(&val, &inner);
                                 self.bind_runtime_pattern_inner(p0, pv, fctx, saved, skip_consts);
                             }
                         }
@@ -24883,7 +25174,7 @@ declare void @llvm.assume(i1)"#
                                 let pv = self.load_agg_field(&res_ll, &val.reg, 1, &ok);
                                 self.bind_runtime_pattern_inner(p0, pv, fctx, saved, skip_consts);
                             } else if vname == "Err" {
-                                let pv = self.load_agg_field(&res_ll, &val.reg, 2, &err);
+                                let pv = self.load_agg_field(&res_ll, &val.reg, 1, &err);
                                 self.bind_runtime_pattern_inner(p0, pv, fctx, saved, skip_consts);
                             }
                         }
@@ -25022,14 +25313,9 @@ declare void @llvm.assume(i1)"#
                 fctx.expected_ty = prev;
                 match cv.ty.clone() {
                     CgTy::Option(inner) => {
+                        let cmp = self.emit_option_is_some(&cv);
                         let ll = cv.ty.llvm_name(self.opts.target);
-                        let tag = self.load_tag_i8(&ll, &cv.reg);
-                        let cmp = self.fresh_tmp();
-                        writeln!(self.body_ir, "  {cmp} = icmp ne i8 {tag}, 0").unwrap();
-                        (
-                            Val { reg: cmp, ty: CgTy::I1 },
-                            Some((pattern.clone(), cv, Some((*inner, ll)))),
-                        )
+                        (cmp, Some((pattern.clone(), cv, Some((*inner, ll)))))
                     }
                     CgTy::Result(ok, _) => {
                         let ll = cv.ty.llvm_name(self.opts.target);
@@ -25071,7 +25357,11 @@ declare void @llvm.assume(i1)"#
         let mut saved_binds = Vec::new();
         if let Some((pat, cv, wrapped)) = binding_info {
             let payload = if let Some((inner_ty, ll)) = wrapped {
-                self.load_agg_field(&ll, &cv.reg, 1, &inner_ty)
+                if matches!(cv.ty, CgTy::Option(_)) {
+                    self.emit_option_payload(&cv, &inner_ty)
+                } else {
+                    self.load_agg_field(&ll, &cv.reg, 1, &inner_ty)
+                }
             } else {
                 cv
             };
@@ -25878,7 +26168,11 @@ declare void @llvm.assume(i1)"#
 
         // Hoist tag load ONCE before the arm loop for Option / Result / PayloadEnum
         let hoisted_tag_i8: Option<String> = match &sv.ty {
-            CgTy::Option(_) | CgTy::Result(_, _) => {
+            CgTy::Option(_) if !sv.ty.is_niche_option() => {
+                let ll = sv.ty.llvm_name(self.opts.target);
+                Some(self.load_tag_i8(&ll, &sv.reg))
+            }
+            CgTy::Result(_, _) => {
                 let ll = sv.ty.llvm_name(self.opts.target);
                 Some(self.load_tag_i8(&ll, &sv.reg))
             }
@@ -26676,14 +26970,19 @@ declare void @llvm.assume(i1)"#
                 let ok_lbl = self.fresh_lbl("pat_ok");
                 if matches!(le.kind, ExprKind::Nil) {
                     if let CgTy::Option(_) = &val.ty {
-                        let tag = if let Some(t) = hoisted_tag_i8 {
-                            t.to_string()
+                        let cmp = if val.ty.is_niche_option() {
+                            self.emit_option_is_none(val).reg
                         } else {
-                            let ll = val.ty.llvm_name(self.opts.target);
-                            self.load_tag_i8(&ll, &val.reg)
+                            let tag = if let Some(t) = hoisted_tag_i8 {
+                                t.to_string()
+                            } else {
+                                let ll = val.ty.llvm_name(self.opts.target);
+                                self.load_tag_i8(&ll, &val.reg)
+                            };
+                            let c = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {c} = icmp eq i8 {tag}, 0").unwrap();
+                            c
                         };
-                        let cmp = self.fresh_tmp();
-                        writeln!(self.body_ir, "  {cmp} = icmp eq i8 {tag}, 0").unwrap();
                         writeln!(
                             self.body_ir,
                             "  br i1 {cmp}, label %{ok_lbl}, label %{fail_lbl}"
@@ -26761,17 +27060,26 @@ declare void @llvm.assume(i1)"#
                 }
                 match val.ty.clone() {
                     CgTy::Option(inner) => {
-                        let tag = if let Some(t) = hoisted_tag_i8 {
-                            t.to_string()
+                        let cmp = if val.ty.is_niche_option() {
+                            if vname == "Some" {
+                                self.emit_option_is_some(val).reg
+                            } else {
+                                self.emit_option_is_none(val).reg
+                            }
                         } else {
-                            let ll = val.ty.llvm_name(self.opts.target);
-                            self.load_tag_i8(&ll, &val.reg)
+                            let tag = if let Some(t) = hoisted_tag_i8 {
+                                t.to_string()
+                            } else {
+                                let ll = val.ty.llvm_name(self.opts.target);
+                                self.load_tag_i8(&ll, &val.reg)
+                            };
+                            let expected_tag = if vname == "Some" { 1 } else { 0 };
+                            let c = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {c} = icmp eq i8 {tag}, {expected_tag}")
+                                .unwrap();
+                            c
                         };
-                        let expected_tag = if vname == "Some" { 1 } else { 0 };
                         let ok_lbl = self.fresh_lbl("pat_opt_ok");
-                        let cmp = self.fresh_tmp();
-                        writeln!(self.body_ir, "  {cmp} = icmp eq i8 {tag}, {expected_tag}")
-                            .unwrap();
                         writeln!(
                             self.body_ir,
                             "  br i1 {cmp}, label %{ok_lbl}, label %{fail_lbl}"
@@ -26781,8 +27089,7 @@ declare void @llvm.assume(i1)"#
                         if vname == "Some" {
                             if let Some(p0) = args.first() {
                                 if self.pattern_needs_match_check(p0) {
-                                    let opt_ll = val.ty.llvm_name(self.opts.target);
-                                    let pv = self.load_agg_field(&opt_ll, &val.reg, 1, &inner);
+                                    let pv = self.emit_option_payload(val, &inner);
                                     self.emit_pattern_match_check(
                                         p0, &pv, None, None, fail_lbl, fctx,
                                     );
@@ -26814,7 +27121,7 @@ declare void @llvm.assume(i1)"#
                                 let pv = if vname == "Ok" {
                                     self.load_agg_field(&res_ll, &val.reg, 1, &ok)
                                 } else {
-                                    self.load_agg_field(&res_ll, &val.reg, 2, &err)
+                                    self.load_agg_field(&res_ll, &val.reg, 1, &err)
                                 };
                                 self.emit_pattern_match_check(p0, &pv, None, None, fail_lbl, fctx);
                             }
@@ -26960,7 +27267,10 @@ declare void @llvm.assume(i1)"#
                 ty: CgTy::I1,
             };
         }
-        if matches!(v.ty, CgTy::Option(_) | CgTy::Result(_, _)) {
+        if matches!(v.ty, CgTy::Option(_)) {
+            return self.emit_option_is_some(v);
+        }
+        if matches!(v.ty, CgTy::Result(_, _)) {
             let ll = v.ty.llvm_name(self.opts.target);
             let tag = self.load_tag_i8(&ll, &v.reg);
             let t = self.fresh_tmp();
@@ -27035,46 +27345,28 @@ declare void @llvm.assume(i1)"#
         // Option coercions: Option(A) -> Option(B), and T -> Option(T)
         if let CgTy::Option(dst_inner) = target {
             if let CgTy::Option(src_inner) = v.ty.clone() {
-                let out = self.zero_val(target);
                 if matches!(src_inner.as_ref(), CgTy::Void) {
-                    return out;
+                    return self.zero_val(target);
                 }
-                let src_ll = v.ty.llvm_name(self.opts.target);
-                let dst_ll = target.llvm_name(self.opts.target);
-                let tag = self.load_tag_i8(&src_ll, &v.reg);
-                let is_some = self.fresh_tmp();
-                writeln!(self.body_ir, "  {is_some} = icmp ne i8 {tag}, 0").unwrap();
+                let out_init = self.zero_val(target);
+                let out_slot = self.alloc_and_init_slot(&out_init);
+                let is_some = self.emit_option_is_some(&v);
                 let s_lbl = self.fresh_lbl("opt_cast_some");
                 let e_lbl = self.fresh_lbl("opt_cast_end");
                 writeln!(
                     self.body_ir,
-                    "  br i1 {is_some}, label %{s_lbl}, label %{e_lbl}"
+                    "  br i1 {}, label %{s_lbl}, label %{e_lbl}",
+                    is_some.reg
                 )
                 .unwrap();
                 writeln!(self.body_ir, "{s_lbl}:").unwrap();
-                let tgep = self.fresh_tmp();
-                writeln!(
-                    self.body_ir,
-                    "  {tgep} = getelementptr inbounds {dst_ll}, ptr {}, i32 0, i32 0",
-                    out.reg
-                )
-                .unwrap();
-                writeln!(self.body_ir, "  store i8 1, ptr {tgep}").unwrap();
-                if !matches!(dst_inner.as_ref(), CgTy::Void) {
-                    let pv = self.load_agg_field(&src_ll, &v.reg, 1, &src_inner);
-                    let cpv = self.coerce_val(pv, dst_inner);
-                    let vgep = self.fresh_tmp();
-                    writeln!(
-                        self.body_ir,
-                        "  {vgep} = getelementptr inbounds {dst_ll}, ptr {}, i32 0, i32 1",
-                        out.reg
-                    )
-                    .unwrap();
-                    self.store_into_ptr(&vgep, &cpv);
-                }
+                let pv = self.emit_option_payload(&v, &src_inner);
+                let cpv = self.coerce_val(pv, dst_inner);
+                let some_v = self.make_some(cpv);
+                self.store_into_ptr(&out_slot.ptr, &some_v);
                 writeln!(self.body_ir, "  br label %{e_lbl}").unwrap();
                 writeln!(self.body_ir, "{e_lbl}:").unwrap();
-                return out;
+                return self.load_slot(&out_slot);
             } else {
                 let cv = self.coerce_val(v, dst_inner);
                 return self.make_some(cv);
@@ -27084,6 +27376,7 @@ declare void @llvm.assume(i1)"#
         if let (CgTy::Result(src_ok, src_err), CgTy::Result(dst_ok, dst_err)) =
             (v.ty.clone(), target)
         {
+            self.register_nested_result_types(target);
             let out = self.zero_val(target);
             let src_ll = v.ty.llvm_name(self.opts.target);
             let dst_ll = target.llvm_name(self.opts.target);
@@ -27124,12 +27417,12 @@ declare void @llvm.assume(i1)"#
 
             writeln!(self.body_ir, "{err_lbl}:").unwrap();
             if !matches!(src_err.as_ref(), CgTy::Void) && !matches!(dst_err.as_ref(), CgTy::Void) {
-                let ev = self.load_agg_field(&src_ll, &v.reg, 2, &src_err);
+                let ev = self.load_agg_field(&src_ll, &v.reg, 1, &src_err);
                 let cev = self.coerce_val(ev, dst_err);
                 let egep = self.fresh_tmp();
                 writeln!(
                     self.body_ir,
-                    "  {egep} = getelementptr inbounds {dst_ll}, ptr {}, i32 0, i32 2",
+                    "  {egep} = getelementptr inbounds {dst_ll}, ptr {}, i32 0, i32 1",
                     out.reg
                 )
                 .unwrap();
@@ -33861,5 +34154,304 @@ end
         let out_o3 = compile_and_run_v02(src, opts);
         assert_eq!(out_o0, out_o3);
         assert_eq!(out_o3, "33|350|22|350");
+    }
+
+    #[test]
+    fn wave8_aligned_payload_enum_and_direct_array_gep() {
+        let src = r##"module Wave8AlignedEnum
+enum Expr = Lit(Int64) | Pair(Int64, Float64) | Small(UInt8) | Empty
+
+def eval_at(arr: Array[Expr], i: Int64) -> Int64
+  match arr[i]
+  when Expr::Lit(v) then v
+  when Expr::Pair(a, b) then a + b.to_i64
+  when Expr::Small(b) then b.to_i64
+  when Expr::Empty then 0
+  end
+end
+
+def main -> Int64
+  assert Mem.align_of[Expr]() == 8_u64
+  assert Mem.size_of[Expr]() == 24_u64
+  arr = Array[Expr].with_capacity(4)
+  arr.push!(Expr::Lit(100))
+  arr.push!(Expr::Pair(20, 3.5))
+  arr.push!(Expr::Small(7_u8))
+  arr.push!(Expr::Empty)
+  total = eval_at(arr, 0) + eval_at(arr, 1) + eval_at(arr, 2) + eval_at(arr, 3)
+  puts "#{total}|#{Mem.size_of[Expr]()}|#{Mem.align_of[Expr]()}"
+  0
+end
+"##;
+        let opts_o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        let checked = check_str(src).expect("typecheck wave8 ok");
+        let (ir, _) = emit_llvm_ir_with_stats(&checked, &opts_o3).expect("ir ok");
+        assert!(
+            ir.contains("%enum.Expr = type { i32, [2 x i64] }"),
+            "expected aligned PayloadEnum `%enum.Expr = type {{ i32, [2 x i64] }}` in IR"
+        );
+        assert!(
+            ir.contains("getelementptr inbounds %enum.Expr, ptr "),
+            "expected Array[Expr] to still use direct checked GEP on aligned PayloadEnum"
+        );
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(src, opts_o3);
+        assert_eq!(out_o0, out_o3);
+        assert_eq!(out_o3, "130|24|8");
+    }
+
+    #[test]
+    fn wave8_result_overlapping_union_layout_try_and_drop() {
+        let src = r##"module Wave8ResultUnion
+struct BigOk
+  a: Int64
+  b: Int64
+  c: Int64
+  d: Int64
+end
+
+struct BigErr
+  x: Int64
+  y: Int64
+  z: Int64
+  w: Int64
+end
+
+def parse_pair(n: Int64) -> Result[String, String]
+  if n >= 0
+    Ok("ok_#{n}_owned_heap_string_value")
+  else
+    Err("err_#{n}_owned_heap_string_value")
+  end
+end
+
+def chain_try(n: Int64) -> Result[Int64, String]
+  s = try parse_pair(n)
+  Ok(s.size.to_i64)
+end
+
+def main -> Int64
+  # Overlapping union: BigOk (32B) and BigErr (32B) overlap => 8 + 32 = 40B (< 64B)!
+  assert Mem.size_of[Result[BigOk, BigErr]]() == 40_u64
+  assert Mem.align_of[Result[BigOk, BigErr]]() == 8_u64
+  assert Mem.size_of[Result[Int64, UInt8]]() == 16_u64
+  assert Mem.align_of[Result[Int64, UInt8]]() == 8_u64
+
+  r_ok = chain_try(42)
+  r_err = chain_try(-7)
+  assert r_ok.ok? && !r_ok.err?
+  assert !r_err.ok? && r_err.err?
+  v1 = r_ok.unwrap_or(-1)
+  v2 = r_err.unwrap_or(99)
+  e_msg = r_err.unwrap_err
+
+  m_ok = match parse_pair(5)
+  when Ok(s) then s.size.to_i64
+  when Err(_) then -1
+  end
+  m_err = match parse_pair(-3)
+  when Ok(_) then -1
+  when Err(e) then e.size.to_i64
+  end
+
+  puts "#{v1}|#{v2}|#{e_msg.size}|#{m_ok}|#{m_err}|#{Mem.size_of[Result[BigOk, BigErr]]()}"
+  0
+end
+"##;
+        let opts_o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        let checked = check_str(src).expect("typecheck wave8 ok");
+        let (ir, _) = emit_llvm_ir_with_stats(&checked, &opts_o3).expect("ir ok");
+        assert!(
+            ir.contains("%res.BigOk__BigErr = type { i8, [4 x i64] }"),
+            "expected overlapping union `%res.BigOk__BigErr = type {{ i8, [4 x i64] }}` in IR"
+        );
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(src, opts_o3);
+        assert_eq!(out_o0, out_o3);
+        assert_eq!(out_o3, "29|99|30|28|30|40");
+    }
+
+    #[test]
+    fn wave8_option_niche_bool_and_enum_roundtrip_o0_o3() {
+        let src = r##"module Wave8OptionNiche
+enum Color = Red | Green | Blue
+
+struct NicheHolder
+  flag: Option[Bool]
+  color: Option[Color]
+  id: Int64
+end
+
+def bool_code(o: Option[Bool]) -> Int64
+  match o
+  when Some(b) then if b then 10 else 20 end
+  when None then 30
+  end
+end
+
+def color_code(o: Option[Color]) -> Int64
+  match o
+  when Some(c)
+    match c
+    when Color::Red then 1
+    when Color::Green then 2
+    when Color::Blue then 3
+    end
+  when None then 0
+  end
+end
+
+def try_bool(o: Option[Bool]) -> Option[Bool]
+  b = try o
+  Some(!b)
+end
+
+def main -> Int64
+  assert Mem.size_of[Option[Bool]]() == 1_u64
+  assert Mem.align_of[Option[Bool]]() == 1_u64
+  assert Mem.size_of[Option[Color]]() == 4_u64
+  assert Mem.align_of[Option[Color]]() == 4_u64
+  # NicheHolder: id(8B@0), color(4B@8), flag(1B@12), pad(3) => 16B!
+  assert Mem.size_of[NicheHolder]() == 16_u64
+
+  b_t: Option[Bool] = Some(true)
+  b_f: Option[Bool] = Some(false)
+  b_n: Option[Bool] = None
+  assert b_t.some? && !b_t.none? && b_t.unwrap == true
+  assert b_f.some? && !b_f.none? && b_f.unwrap == false
+  assert !b_n.some? && b_n.none? && b_n.unwrap_or(true) == true
+  assert b_t == Some(true) && b_f == Some(false) && b_t != b_f && b_f != b_n && b_n == None
+  assert bool_code(b_t) == 10 && bool_code(b_f) == 20 && bool_code(b_n) == 30
+  assert try_bool(b_f).unwrap == true
+  assert try_bool(b_n).none?
+
+  ca: Option[Bool] = None
+  ca ??= false
+  assert ca.some? && ca.unwrap == false
+  ca ??= true
+  assert ca.unwrap == false
+
+  c_r: Option[Color] = Some(Color::Red)
+  c_b: Option[Color] = Some(Color::Blue)
+  c_n: Option[Color] = None
+  assert c_r.some? && !c_r.none? && c_r.unwrap == Color::Red
+  assert c_b.some? && c_b.unwrap == Color::Blue
+  assert c_n.none? && c_n.unwrap_or(Color::Green) == Color::Green
+  assert c_r == Some(Color::Red) && c_r != c_b && c_r != c_n && c_n == None
+  assert color_code(c_r) == 1 && color_code(c_b) == 3 && color_code(c_n) == 0
+
+  h = NicheHolder.new(flag: Some(false), color: Some(Color::Blue), id: 99)
+  sum = if f = h.flag
+    if f then 1 else 2 end
+  else
+    0
+  end
+  puts "#{sum}|#{color_code(h.color)}|#{h.id}|#{Mem.size_of[Option[Bool]]()}|#{Mem.size_of[Option[Color]]()}|#{Mem.size_of[NicheHolder]()}"
+  0
+end
+"##;
+        let opts_o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        let checked = check_str(src).expect("typecheck wave8 ok");
+        let (ir, _) = emit_llvm_ir_with_stats(&checked, &opts_o3).expect("ir ok");
+        assert!(
+            ir.contains("@dm_fn_bool_code(i8 "),
+            "expected Option[Bool] passed directly as scalar i8"
+        );
+        assert!(
+            ir.contains("@dm_fn_color_code(i32 "),
+            "expected Option[Color] passed directly as scalar i32"
+        );
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(src, opts_o3);
+        assert_eq!(out_o0, out_o3);
+        assert_eq!(out_o3, "2|3|99|1|4|16");
+    }
+
+    #[test]
+    fn wave8_struct_field_reordering_vs_repr_c_o0_o3() {
+        let src = r##"module Wave8StructReorder
+struct PackedAuto
+  flag: Bool
+  id: Int64
+  tag: UInt8
+end
+
+#[repr(C)]
+struct PaddedC
+  flag: Bool
+  id: Int64
+  tag: UInt8
+end
+
+struct OwnedMixed
+  active: Bool
+  label: String
+  code: UInt8
+  count: Int64
+end
+
+def main -> Int64
+  # Non-repr(C) reorders to { i64, i1, i8 } => 16B, align 8!
+  assert Mem.size_of[PackedAuto]() == 16_u64
+  assert Mem.align_of[PackedAuto]() == 8_u64
+  # #[repr(C)] preserves declaration order { i1, i64, i8 } => 24B, align 8!
+  assert Mem.size_of[PaddedC]() == 24_u64
+  assert Mem.align_of[PaddedC]() == 8_u64
+  # OwnedMixed: %DmString(24B,a8), i64(8B,a8), i1(1B,a1), i8(1B,a1), pad(6) => 40B (vs 48B unordered)
+  assert Mem.size_of[OwnedMixed]() == 40_u64
+
+  mut p = PackedAuto.new(flag: true, id: 123456789, tag: 42_u8)
+  assert p.flag && p.id == 123456789 && p.tag == 42_u8
+  p.tag = 77_u8
+  p.id = p.id + 1
+  p2 = p with { flag: false }
+  assert !p2.flag && p2.id == 123456790 && p2.tag == 77_u8
+  { flag, id, tag } = p2
+  assert !flag && id == 123456790 && tag == 77_u8
+
+  c = PaddedC.new(flag: true, id: 987654321, tag: 9_u8)
+  assert c.flag && c.id == 987654321 && c.tag == 9_u8
+
+  om = OwnedMixed.new(
+    active: true,
+    label: "reordered_owned_heap_string_value",
+    code: 13_u8,
+    count: 500,
+  )
+  om2 = om with { count: 501 }
+  assert om.active && om.code == 13_u8 && om.count == 500
+  assert om2.active && om2.code == 13_u8 && om2.count == 501 && om2.label.size == 33_u64
+
+  puts "#{Mem.size_of[PackedAuto]()}|#{Mem.size_of[PaddedC]()}|#{Mem.size_of[OwnedMixed]()}|#{id}|#{tag}|#{om2.count}"
+  0
+end
+"##;
+        let opts_o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        let checked = check_str(src).expect("typecheck wave8 ok");
+        let (ir, _) = emit_llvm_ir_with_stats(&checked, &opts_o3).expect("ir ok");
+        assert!(
+            ir.contains("%struct.PackedAuto = type { i64, i1, i8 }"),
+            "expected auto-reordered `%struct.PackedAuto = type {{ i64, i1, i8 }}` in IR"
+        );
+        assert!(
+            ir.contains("%struct.PaddedC = type { i1, i64, i8 }"),
+            "expected #[repr(C)] `%struct.PaddedC = type {{ i1, i64, i8 }}` to preserve declaration order"
+        );
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(src, opts_o3);
+        assert_eq!(out_o0, out_o3);
+        assert_eq!(out_o3, "16|24|40|123456790|77|501");
     }
 }

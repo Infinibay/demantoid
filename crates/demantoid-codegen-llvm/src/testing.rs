@@ -102,11 +102,11 @@ declare void @free(ptr) #0
                 continue;
             };
             let mock_struct = format!("__DmMock_{trait_name}");
-            let mut layout = self.compute_struct_layout(
+            let layout = self.compute_struct_layout(
                 vec![("__dm_mock_id".to_string(), CgTy::U64)],
                 None,
+                false,
             );
-            layout.repr_c = false;
             self.structs.insert(mock_struct.clone(), layout);
 
             for m in &tdecl.methods {
@@ -1488,7 +1488,7 @@ declare void @free(ptr) #0
             }
             let ctx_sname = format!("__DmFacCtx_{}_{}", factory_name, self.mock_helper_counter);
             self.mock_helper_counter += 1;
-            let ctx_layout = self.compute_struct_layout(ctx_fields, None);
+            let ctx_layout = self.compute_struct_layout(ctx_fields, None, false);
             self.structs.insert(ctx_sname.clone(), ctx_layout.clone());
             let ctx_ty = CgTy::Struct(ctx_sname.clone());
             let out_ctx = self.zero_val(&ctx_ty);
@@ -2746,7 +2746,7 @@ declare void @free(ptr) #0
         let id = self.mock_helper_counter;
         self.mock_helper_counter += 1;
         let env_sname = format!("__DmMockEnv_{id}");
-        let layout = self.compute_struct_layout(captures.to_vec(), None);
+        let layout = self.compute_struct_layout(captures.to_vec(), None, false);
         let env_sz = layout.size.max(8);
         self.structs.insert(env_sname.clone(), layout.clone());
 
@@ -3229,44 +3229,26 @@ declare void @free(ptr) #0
                 }
             }
             "to_be_some" | "to_be_none" => {
-                let ll = inner_ty.llvm_name(self.opts.target);
-                let g0 = self.fresh_tmp();
-                let tag = self.fresh_tmp();
-                let cmp = self.fresh_tmp();
-                writeln!(self.body_ir, "  {g0} = getelementptr inbounds {ll}, ptr {}, i32 0, i32 0", actual.reg).unwrap();
-                writeln!(self.body_ir, "  {tag} = load i8, ptr {g0}").unwrap();
-                let pred = if field == "to_be_some" { "ne" } else { "eq" };
-                writeln!(self.body_ir, "  {cmp} = icmp {pred} i8 {tag}, 0").unwrap();
+                let cmp = if field == "to_be_some" {
+                    self.emit_option_is_some(&actual)
+                } else {
+                    self.emit_option_is_none(&actual)
+                };
                 emit_fail_if_false(
                     self,
-                    Val { reg: cmp, ty: CgTy::I1 },
+                    cmp,
                     if field == "to_be_some" { "expected Some(...), got None" } else { "expected None, got Some(...)" },
                 );
             }
             "to_be_some_eq" => {
                 if let CgTy::Option(ref elem_ty) = inner_ty {
-                    let ll = inner_ty.llvm_name(self.opts.target);
-                    let g0 = self.fresh_tmp();
-                    let tag = self.fresh_tmp();
-                    let is_some = self.fresh_tmp();
+                    let is_some = self.emit_option_is_some(&actual);
                     let lbl_check = self.fresh_lbl("opt_eq_chk");
                     let lbl_fail = self.fresh_lbl("opt_eq_fail");
                     let lbl_ok = self.fresh_lbl("opt_eq_ok");
-                    writeln!(self.body_ir, "  {g0} = getelementptr inbounds {ll}, ptr {}, i32 0, i32 0", actual.reg).unwrap();
-                    writeln!(self.body_ir, "  {tag} = load i8, ptr {g0}").unwrap();
-                    writeln!(self.body_ir, "  {is_some} = icmp ne i8 {tag}, 0").unwrap();
-                    writeln!(self.body_ir, "  br i1 {is_some}, label %{lbl_check}, label %{lbl_fail}").unwrap();
+                    writeln!(self.body_ir, "  br i1 {}, label %{lbl_check}, label %{lbl_fail}", is_some.reg).unwrap();
                     writeln!(self.body_ir, "{lbl_check}:").unwrap();
-                    let g1 = self.fresh_tmp();
-                    writeln!(self.body_ir, "  {g1} = getelementptr inbounds {ll}, ptr {}, i32 0, i32 1", actual.reg).unwrap();
-                    let payload = if elem_ty.is_aggregate() {
-                        Val { reg: g1, ty: elem_ty.as_ref().clone() }
-                    } else {
-                        let elt = elem_ty.llvm_name(self.opts.target);
-                        let ld = self.fresh_tmp();
-                        writeln!(self.body_ir, "  {ld} = load {elt}, ptr {g1}").unwrap();
-                        Val { reg: ld, ty: elem_ty.as_ref().clone() }
-                    };
+                    let payload = self.emit_option_payload(&actual, elem_ty);
                     let prev = fctx.expected_ty.replace(elem_ty.as_ref().clone());
                     let exp_v = self.emit_expr(&args[0].value, fctx);
                     fctx.expected_ty = prev;
