@@ -969,6 +969,43 @@
     return html;
   }
 
+  var tabsBlockSeq = 0;
+
+  function renderCodeTabs(block) {
+    var tabs = Array.isArray(block.tabs) ? block.tabs : [];
+    if (!tabs.length) return "";
+    var groupId = "ctab-" + (++tabsBlockSeq);
+    var html = '<div class="code-tabs" data-code-tabs="' + groupId + '">';
+    html += '<div class="code-tabs-bar" role="tablist"' + (block.title ? ' aria-label="' + escapeHtml(stripInlineMarkdown(block.title)) + '"' : "") + ">";
+    if (block.title) {
+      html += '<span class="code-tabs-heading">' + renderInlineMarkdown(block.title, { noLinks: true }) + "</span>";
+    }
+    html += '<div class="code-tabs-buttons">';
+    tabs.forEach(function (tab, idx) {
+      var isAct = idx === 0;
+      html += '<button type="button" role="tab" class="code-tab-btn' + (isAct ? " active" : "") + '" aria-selected="' + (isAct ? "true" : "false") + '" data-tab-group="' + groupId + '" data-tab-idx="' + idx + '">' + escapeHtml(tab.label || ("Tab " + (idx + 1))) + "</button>";
+    });
+    html += "</div></div>";
+    tabs.forEach(function (tab, idx) {
+      var isAct = idx === 0;
+      html += '<div class="code-tab-panel' + (isAct ? " active" : "") + '" role="tabpanel" data-tab-panel="' + groupId + '" data-tab-idx="' + idx + '"' + (isAct ? "" : " hidden") + ">";
+      if (tab.intro) {
+        html += '<p class="code-tab-intro">' + renderInlineMarkdown(tab.intro) + "</p>";
+      }
+      if (tab.code != null) {
+        html += renderCodeBlock({
+          lang: tab.lang || "dm",
+          title: tab.title || tab.label || "",
+          code: tab.code,
+          caption: tab.caption
+        });
+      }
+      html += "</div>";
+    });
+    html += "</div>";
+    return html;
+  }
+
   function renderBlock(block) {
     if (!block || typeof block !== "object") return "";
     var t = ui();
@@ -987,6 +1024,8 @@
       }
       case "code":
         return renderCodeBlock(block);
+      case "tabs":
+        return renderCodeTabs(block);
       case "callout":
         return renderCallout(block);
       case "table":
@@ -1226,7 +1265,12 @@
       });
       if (!list.length) return;
       html += '<div class="roadmap-part">';
+      html += '<div class="roadmap-part-head">';
       html += '<h3 class="roadmap-part-title">' + renderInlineMarkdown(part.title, { noLinks: true }) + "</h3>";
+      if (part.subtitle) {
+        html += '<p class="roadmap-part-desc">' + renderInlineMarkdown(part.subtitle, { noLinks: true }) + "</p>";
+      }
+      html += "</div>";
       html += '<section class="chapters-grid">';
       list.forEach(function (ch) {
         var done = isChapterCompleted(ch.slug);
@@ -1250,11 +1294,31 @@
     return html;
   }
 
+  var LEGACY_SLUG_REDIRECTS = {
+    "introduccion": "why-demantoid",
+    "sintaxis-ergonomia": "syntax-and-primitives",
+    "tipos-option-result": "structs-and-invariants",
+    "genericos-traits-extend": "generics-traits-extend",
+    "memoria-mvs-no-alloc": "mvs-ownership-raii",
+    "verificacion-formal": "formal-verification-1",
+    "optimizacion-llvm": "llvm-proof-optimization",
+    "c-ffi-auditoria": "c-ffi-and-audit",
+    "proyectos-reales": "cookbook-and-examples",
+    "tooling-testing-lsp": "testing-bdd-factories-mocks",
+    "gpu-ml-computo": "gpu-compute-and-ml"
+  };
+
+  function resolveChapterSlug(slug) {
+    if (!slug) return "";
+    return LEGACY_SLUG_REDIRECTS[slug] || slug;
+  }
+
   function renderGuideView(slug) {
     var t = ui();
     var guide = getGuide();
     var chapters = guide.chapters || [];
-    var idx = chapters.findIndex(function (c) { return c.slug === slug; });
+    var resolved = resolveChapterSlug(slug);
+    var idx = chapters.findIndex(function (c) { return c.slug === resolved; });
     if (idx === -1) idx = 0;
     var ch = chapters[idx];
     if (!ch) return renderHomeView();
@@ -1937,15 +2001,31 @@
         title: t.chapterAbbrev + " " + (ch.number || "") + ": " + ch.title,
         subtitle: stripInlineMarkdown(ch.summary || ""),
         href: "#guide/" + encodeURIComponent(ch.slug),
-        haystack: normalizeText(stripInlineMarkdown([ch.title, ch.shortTitle, ch.summary, (ch.badges || []).join(" ")].join(" ")))
+        haystack: normalizeText(stripInlineMarkdown([
+          ch.title,
+          ch.shortTitle,
+          ch.summary,
+          ch.cardSummary || "",
+          (ch.badges || []).join(" "),
+          (ch.keywords || []).join(" ")
+        ].join(" ")))
       });
       (ch.sections || []).forEach(function (sec) {
+        var extraText = [];
+        (sec.blocks || []).forEach(function (b) {
+          if (!b) return;
+          if (b.type === "h3" || b.type === "subheading") extraText.push(b.text || b.title || "");
+          else if (b.type === "callout" && b.title) extraText.push(b.title);
+          else if (b.type === "tabs" && Array.isArray(b.tabs)) {
+            b.tabs.forEach(function (tb) { if (tb && tb.label) extraText.push(tb.label); });
+          }
+        });
         searchIndex.push({
           kind: t.searchKindSection,
           title: sec.title,
           subtitle: t.chapterAbbrev + " " + (ch.number || "") + " · " + ch.title,
           href: "#guide/" + encodeURIComponent(ch.slug) + "/" + encodeURIComponent(sec.id),
-          haystack: normalizeText(stripInlineMarkdown(sec.title + " " + ch.title))
+          haystack: normalizeText(stripInlineMarkdown([sec.title, ch.title, extraText.join(" "), (ch.badges || []).join(" ")].join(" ")))
         });
       });
     });
@@ -2197,7 +2277,7 @@
     }
 
     if (route.view === "guide") {
-      var targetSlug = route.param;
+      var targetSlug = resolveChapterSlug(route.param);
       if (!targetSlug) {
         var nextCh = getNextChapterForUser();
         targetSlug = nextCh ? nextCh.slug : "";
@@ -2356,6 +2436,27 @@
 
       if (target.closest(".sidebar a")) {
         setDrawerOpen(false);
+        return;
+      }
+
+      var tabBtn = target.closest(".code-tab-btn[data-tab-group]");
+      if (tabBtn) {
+        var grp = tabBtn.getAttribute("data-tab-group");
+        var tIdx = tabBtn.getAttribute("data-tab-idx");
+        var container = tabBtn.closest(".code-tabs");
+        if (container) {
+          container.querySelectorAll('.code-tab-btn[data-tab-group="' + grp + '"]').forEach(function (b) {
+            var act = b.getAttribute("data-tab-idx") === tIdx;
+            b.classList.toggle("active", act);
+            b.setAttribute("aria-selected", act ? "true" : "false");
+          });
+          container.querySelectorAll('.code-tab-panel[data-tab-panel="' + grp + '"]').forEach(function (p) {
+            var act = p.getAttribute("data-tab-idx") === tIdx;
+            p.classList.toggle("active", act);
+            if (act) p.removeAttribute("hidden");
+            else p.setAttribute("hidden", "");
+          });
+        }
         return;
       }
 

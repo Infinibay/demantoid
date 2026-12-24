@@ -2579,3 +2579,87 @@ button {
     text-align: left;
   }
 }
+
+/* ==========================================================================
+ * Code Tabs & 8-Block Roadmap Headers
+ * ========================================================================== */
+.code-tabs {
+  margin: 18px 0 22px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.code-tabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.code-tabs-heading {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.code-tabs-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.code-tab-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.code-tab-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--emerald-500);
+}
+
+.code-tab-btn.active {
+  background: rgba(16, 185, 129, 0.16);
+  color: var(--emerald-400);
+  border-color: var(--emerald-500);
+}
+
+.code-tab-panel {
+  padding: 12px 14px 14px;
+}
+
+.code-tab-panel .code-card {
+  margin: 0;
+}
+
+.code-tab-intro {
+  margin: 0 0 10px;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.roadmap-part-head {
+  margin-bottom: 14px;
+}
+
+.roadmap-part-desc {
+  margin: 4px 0 0;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+}

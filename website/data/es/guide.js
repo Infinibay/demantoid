@@ -1,6 +1,6 @@
-// Demantoid Language Tutorial & Reference Guide Data (Modular Loader)
-// Combines Parts I–IV (chapters-part1.js .. chapters-part4.js) into window.DEMANTOID_GUIDE.
-// Compatible with ./serve.sh and direct file:// loading without any build step.
+// Demantoid Language Tutorial & Reference Guide Data (Spanish Modular Loader)
+// Combina los Bloques 0-7 (block0.js .. block7.js, 34 capítulos) en window.DEMANTOID_I18N.es.guide.
+// Compatible con ./serve.sh y apertura directa vía file:// sin paso de compilación.
 
 window.DEMANTOID_I18N = window.DEMANTOID_I18N || {};
 window.DEMANTOID_I18N.es = window.DEMANTOID_I18N.es || {};
@@ -9,11 +9,11 @@ window.DEMANTOID_I18N.es.guide = {
     version: "0.2.0",
     title: "Demantoid",
     tagline:
-      "Seguridad de memoria determinista MVS sin GC ni <'a>, compilación nativa LLVM 23 y verificador formal matemático integrado.",
+      "Seguridad de memoria MVS en 5 capas sin GC ni <'a>, compilación nativa LLVM 23, verificación formal integrada y cómputo GPU agnóstico.",
     stats: [
+      { value: "34", label: "Capítulos (8 Bloques)" },
       { value: "65", label: "Módulos std/" },
       { value: "350+", label: "Teoremas nativos" },
-      { value: "0 GC", label: "MVS + RAII sin <'a>" },
       { value: "LLVM 23", label: "CPU + GPU (PTX/AMDGCN/SPIR-V)" }
     ]
   },
@@ -21,11 +21,11 @@ window.DEMANTOID_I18N.es.guide = {
   cliCommands: [
     {
       cmd: "dm init",
-      usage: "dm init <dir>",
+      usage: "dm init <dir> [--force]",
       example: "dm init mi_app && cd mi_app && dm run src/main.dm",
       summary:
         "Crea un proyecto nuevo con `demantoid.toml`, `src/main.dm`, `tests/main_test.dm` y `specs/`.",
-      chapterSlug: "introduccion"
+      chapterSlug: "install-and-tour"
     },
     {
       cmd: "dm parse",
@@ -33,15 +33,15 @@ window.DEMANTOID_I18N.es.guide = {
       example: "dm parse src/main.dm",
       summary:
         "Ejecuta lexer y parser e imprime un resumen limpio del AST (módulo, `no_alloc`, tipos, traits y conteo de contratos).",
-      chapterSlug: "introduccion"
+      chapterSlug: "install-and-tour"
     },
     {
       cmd: "dm check",
-      usage: "dm check <archivo.dm>... [--test] [--target <arch>] [--os <os>]",
+      usage: "dm check <archivo.dm>... [--test] [--bench[=<nombre>]] [--target <triple|arch>] [--os <os>]",
       example: "dm check src/main.dm --target arm64",
       summary:
-        "Resuelve imports y valida tipos, exclusividad MVS (`mut`/`take`/`uses`), vistas de 2ª clase, exhaustividad de `match`, traits y `no_alloc`.",
-      chapterSlug: "introduccion"
+        "Resuelve imports y valida tipos, exclusividad MVS (`mut`/`take`/`uses`), vistas de 2ª clase, exhaustividad de `match`, traits, `#[cfg]` y `no_alloc`.",
+      chapterSlug: "install-and-tour"
     },
     {
       cmd: "dm verify",
@@ -49,15 +49,15 @@ window.DEMANTOID_I18N.es.guide = {
       example: "dm verify src/ledger.dm --check-lock specs/specs.lock",
       summary:
         "Demuestra matemáticamente los contratos `verified`/`total` con el verificador nativo en Rust puro (0 deps externas), certificados VIR y bloqueo SHA-256 `specs.lock`.",
-      chapterSlug: "verificacion-formal"
+      chapterSlug: "formal-verification-1"
     },
     {
       cmd: "dm build",
-      usage: "dm build <archivo.dm> [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Ofast] [--verified] [--lto thin|full] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>]",
+      usage: "dm build <archivo.dm> [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Oz|-Ofast] [--verified] [--lto thin|full] [--alloc-profile <p>] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>]",
       example: "dm build --verified -O3 --lto full --opt-report src/main.dm -o bin/app",
       summary:
         "Compila nativamente vía LLVM 23 (`-O2` por defecto, 6 arquitecturas). Con `--verified` bloquea la compilación si falla alguna prueba e inyecta `@llvm.assume`, `range(...)` y `willreturn`.",
-      chapterSlug: "optimizacion-llvm"
+      chapterSlug: "llvm-proof-optimization"
     },
     {
       cmd: "dm run",
@@ -65,7 +65,7 @@ window.DEMANTOID_I18N.es.guide = {
       example: "dm run --verified src/main.dm -- --verbose",
       summary:
         "Compila nativamente (`-O1` por defecto para iteración rápida) y ejecuta el binario inmediatamente reenviando argumentos tras `--`.",
-      chapterSlug: "introduccion"
+      chapterSlug: "install-and-tour"
     },
     {
       cmd: "dm bench",
@@ -73,7 +73,7 @@ window.DEMANTOID_I18N.es.guide = {
       example: "dm bench --name sort --verified --levels O0,O2,O3,Ofast --runs 5 programs/17_stdlib_benchmarks.dm",
       summary:
         "Activa `#[cfg(bench)]` (y opcionalmente `#[cfg(bench = \"nombre\")]`), compila los niveles de optimización en paralelo, promedia `--runs k` ejecuciones e imprime speedup, tamaño y líneas de IR.",
-      chapterSlug: "tooling-testing-lsp"
+      chapterSlug: "tooling-bench-fmt-lsp"
     },
     {
       cmd: "dm audit",
@@ -81,15 +81,15 @@ window.DEMANTOID_I18N.es.guide = {
       example: "dm audit examples/06_slab_allocator_and_ffi.dm --json",
       summary:
         "Audita la Trusted Computing Base (TCB): enumera cada `trusted(reason: ...)`, símbolo `extern_spec`, biblioteca enlazada y hash SHA-256.",
-      chapterSlug: "c-ffi-auditoria"
+      chapterSlug: "c-ffi-and-audit"
     },
     {
       cmd: "dm test",
       usage: "dm test [ruta] [--filter <patron>] [-O0..-O3] [--opt-report]",
       example: "dm test tests/ --filter math -O2",
       summary:
-        "Descubre y ejecuta nativamente todas las suites `*_test.dm` con `#[cfg(test)]` habilitado y tiempos por archivo.",
-      chapterSlug: "tooling-testing-lsp"
+        "Descubre y ejecuta nativamente todas las suites `*_test.dm` y `*_spec.dm` (RSpec BDD, factories, mocks de costo cero) con `#[cfg(test)]` habilitado.",
+      chapterSlug: "testing-bdd-factories-mocks"
     },
     {
       cmd: "dm fmt",
@@ -97,7 +97,7 @@ window.DEMANTOID_I18N.es.guide = {
       example: "dm fmt --check src/main.dm",
       summary:
         "Formatea archivos `.dm` al estilo canónico de 2 espacios preservando comentarios y strings (`--check` falla en CI si hay diffs).",
-      chapterSlug: "tooling-testing-lsp"
+      chapterSlug: "tooling-bench-fmt-lsp"
     },
     {
       cmd: "dm lsp",
@@ -105,21 +105,61 @@ window.DEMANTOID_I18N.es.guide = {
       example: "dm lsp",
       summary:
         "Inicia el Language Server JSON-RPC 2.0 sin dependencias externas para Antigravity IDE y VS Code (diagnósticos MVS en vivo, hover con contratos y completado).",
-      chapterSlug: "tooling-testing-lsp"
+      chapterSlug: "tooling-bench-fmt-lsp"
     }
   ],
 
   parts: [
-    { id: "fundamentos", title: "Parte I · Fundamentos" },
-    { id: "tipos-memoria", title: "Parte II · Tipos y Memoria" },
-    { id: "verificacion-rendimiento", title: "Parte III · Verificación y Rendimiento" },
-    { id: "ecosistema", title: "Parte IV · FFI, Proyectos, Tooling y GPU/ML" }
+    {
+      id: "bloque-0",
+      title: "Bloque 0 · Puerta de Entrada y Tour",
+      subtitle: "Filosofía, instalación, tour de 15 minutos y guías puente desde Rust, Go, Ruby, TypeScript y C++."
+    },
+    {
+      id: "bloque-1",
+      title: "Bloque 1 · Fundamentos del Lenguaje",
+      subtitle: "Sintaxis, tipos numéricos, rangos estilo Ruby, pattern matching exhaustivo, bloques zero-GC y tu primer proyecto CLI."
+    },
+    {
+      id: "bloque-2",
+      title: "Bloque 2 · Datos, Errores y Abstracción",
+      subtitle: "Structs, ADTs, Option/Result/try, Strings COW+SSO vs StrView, genéricos, traits, extend, #[derive] y #[cfg]."
+    },
+    {
+      id: "bloque-3",
+      title: "Bloque 3 · Memoria MVS de 5 Capas",
+      subtitle: "Seguridad sin GC ni <'a>: mut/take/uses, vistas de 2ª clase, regiones léxicas, Pool[T]/Handle[T], RAII y no_alloc."
+    },
+    {
+      id: "bloque-4",
+      title: "Bloque 4 · Concurrencia, Sistemas, SIMD y FFI",
+      subtitle: "Concurrencia estructurada task_scope, std.sync.*, bits/MMIO, SIMD nativo + dispatch cpu, C FFI + dm audit y cross-compilation."
+    },
+    {
+      id: "bloque-5",
+      title: "Bloque 5 · Verificación, LLVM 23 y GPU/ML",
+      subtitle: "Verificación formal nativa (LIA/arrays/loops/proofs/specs.lock), optimización guiada por pruebas en LLVM 23 y GPU agnóstico + FP8/FP4."
+    },
+    {
+      id: "bloque-6",
+      title: "Bloque 6 · Dominando la Biblioteca Estándar",
+      subtitle: "Guías narrativas por dominio que muestran cómo combinar los 65 módulos de std/ en software real."
+    },
+    {
+      id: "bloque-7",
+      title: "Bloque 7 · Testing, Tooling y Cookbook",
+      subtitle: "RSpec BDD + factories + mocks de costo cero, dm bench/fmt/lsp/CI y recetas prácticas + proyectos de referencia."
+    }
   ],
 
   chapters: [].concat(
-    window.DEMANTOID_CHAPTERS_P1_ES || [],
-    window.DEMANTOID_CHAPTERS_P2_ES || [],
-    window.DEMANTOID_CHAPTERS_P3_ES || [],
-    window.DEMANTOID_CHAPTERS_P4_ES || []
+    window.DEMANTOID_BLOCK0_ES || [],
+    window.DEMANTOID_BLOCK1_ES || [],
+    window.DEMANTOID_BLOCK2_ES || [],
+    window.DEMANTOID_BLOCK3_ES || [],
+    window.DEMANTOID_BLOCK4_ES || [],
+    window.DEMANTOID_BLOCK5_ES || [],
+    window.DEMANTOID_BLOCK6_ES || [],
+    window.DEMANTOID_BLOCK7_ES || []
   )
 };

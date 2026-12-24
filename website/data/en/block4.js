@@ -1,0 +1,800 @@
+// Demantoid Language Tutorial & Reference Guide — Block 4 (English)
+// Concurrency, Systems, SIMD & FFI (Chapters 4.1 - 4.5)
+// Loaded before `data/en/guide.js` via <script src="data/en/block4.js"></script>
+
+window.DEMANTOID_BLOCK4_EN = [
+  // ===========================================================================
+  // CHAPTER 4.1: LAYER 5 — STRUCTURED CONCURRENCY (`task_scope`) & `std.sync.*`
+  // ===========================================================================
+  {
+    slug: "concurrency-task-scope",
+    part: "bloque-4",
+    number: "4.1",
+    title: "Layer 5: Structured Concurrency (`task_scope`) & `std.sync.*`",
+    shortTitle: "Concurrency & std.sync",
+    level: "Intermediate",
+    readMinutes: 18,
+    cardSummary:
+      "Write race-free multi-threaded systems with POSIX pthread `task_scope`, `spawn_detached`, hardware atomics (`AtomicU128` 128-bit CAS), typed `Locked[T]`/`Channel[T]`, multi-FD `PollSet` + `TimerQueue`, and compiler auto-parallelization.",
+    summary:
+      "Layer 5 of Demantoid's MVS memory model brings structured concurrency directly into the language: lexical `task_scope` blocks with guaranteed auto-join on POSIX pthreads, `spawn_detached` for fire-and-forget owned work, the complete `std.sync.*` suite (`atomic`, `mutex`, `channel`, `par`, `reactor`), and LLVM-backed loop auto-parallelization.",
+    badges: ["Layer 5", "task_scope", "AtomicU128", "Channel[T]", "PollSet", "--auto-parallel"],
+    sections: [
+      {
+        id: "structured-task-scope",
+        title: "Structured Concurrency with `task_scope` and `spawn_detached`",
+        blocks: [
+          {
+            type: "concept",
+            why: "Unstructured threads (`pthread_create` or detached goroutines) outlive stack frames, leak handles on early returns, and force either a tracing GC or heavy `Arc<Mutex<T>>` wrappers just to share read-only context across workers.",
+            when: "Use `task_scope do |scope| ... end` whenever work fans out into parallel OS threads that must complete before the enclosing function continues. Use `spawn_detached(take payload) do |p| ... end` only for genuinely independent background tasks (such as async audit logging) that take full ownership of their inputs.",
+            how: "`task_scope` spawns real POSIX pthreads, lets workers borrow outer read-only locals safely because the scope guarantees every spawned task finishes before the lexical frame exits, returns the block's final expression, and auto-joins any unjoined handles—even when used inside loops."
+          },
+          {
+            type: "p",
+            text: "In Layer 5 of Demantoid's [5-Layer MVS Memory Model](#guide/mvs-ownership-raii), thread lifetimes follow lexical scope just like RAII resources. Every `scope.spawn { ... }` returns a typed handle `h` whose `.join` awaits the OS thread and moves the computed result (`Int64`, `Float64`, `String`, structs) back to the caller. Any handle you do not explicitly `.join` is automatically joined before `task_scope` exits, preventing orphan threads and dangling stack references:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Structured fan-out on POSIX pthreads (`programs/19_raii_and_task_scope.dm`)",
+            code: "salt: UInt64 = 0xDEADBEEF_u64\ntag = \"pthread-worker\"\n\ncombined = task_scope do |scope|\n  t_fib_a = scope.spawn { fib(28) }\n  t_fib_b = scope.spawn { fib(29) }\n  t_chk_a = scope.spawn { range_checksum(0, 50000, salt) }\n  t_label = scope.spawn do\n    \"#{tag}:fib20=#{fib(20)}\"\n  end\n\n  # Unjoined background task: guaranteed to auto-join before `task_scope` exits\n  _bg = scope.spawn { range_checksum(50000, 100000, salt) }\n\n  fa = t_fib_a.join\n  fb = t_fib_b.join\n  _ca = t_chk_a.join\n  _lbl = t_label.join\n  fa + fb\nend",
+            caption: "Outer immutable bindings (`salt`, `tag`) are safely read by all workers without `Arc` cloning because `task_scope` never returns while a worker is still running."
+          },
+          {
+            type: "h3",
+            text: "Fire-and-Forget Ownership Transfer with `spawn_detached`"
+          },
+          {
+            type: "p",
+            text: "When a request handler needs to dispatch background work that outlives the current scope (for example, shipping an audit record after responding to an HTTP client), `spawn_detached` requires explicit ownership transfer via `take`. Because the spawned thread owns the moved value exclusively, it cannot hold a dangling borrow into the caller's stack or [lexical region](#guide/regions-and-pools):"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Detached background work with explicit `take` ownership (`examples/01_http_mini_server.dm`)",
+            code: "log_entry = \"[200 OK] GET /health\".to_string\nspawn_detached(take log_entry) do |msg|\n  # `msg` is exclusively owned by this detached OS thread and dropped when the block ends\n  write_audit_line(msg)\nend"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Safe inside loops",
+            text: "Because `task_scope` tracks and joins all handles created within its body on every iteration before exiting the scope, placing a `task_scope` inside a `while` or `for` loop (for example, per-batch or per-epoch parallel workers) cleanly reclaims pthread resources with zero leaks."
+          }
+        ]
+      },
+      {
+        id: "atomics-and-sync-primitives",
+        title: "Hardware Atomics (`std.sync.atomic`) & Synchronization (`std.sync.mutex`)",
+        blocks: [
+          {
+            type: "concept",
+            why: "Sharing mutable state across threads requires hardware memory ordering guarantees. Raw lock-free code is prone to ABA bugs on 64-bit pointers, while untyped locks invite forgetting to lock before reading protected data.",
+            when: "Use `AtomicI64` and `AtomicBool` for counters and flags, `AtomicU128` for ABA-free lock-free structures (pointer + 64-bit generation tag), `Locked[T]` to bind data directly to its mutex, `OnceCell[T]` for thread-safe lazy singletons, and `RwLock`/`Barrier`/`Semaphore` for multi-phase coordination.",
+            how: "`AtomicI64` and `AtomicBool` wrap C11 `<stdatomic.h>` cells with explicit `ORDER_RELAXED`/`ACQUIRE`/`RELEASE`/`ACQ_REL`/`SEQ_CST` orderings and `impl Drop`. `AtomicU128` is a `#[repr(C, align(16))]` inline cell that lowers directly to `LOCK CMPXCHG16B` on x86_64 and `CASP` on ARM64."
+          },
+          {
+            type: "table",
+            caption: "Core primitives in `std.sync.atomic` and `std.sync.mutex`",
+            headers: ["Type / Module", "Backing Mechanism", "Key Operations", "Primary Use Case"],
+            rows: [
+              ["`AtomicI64` (`std.sync.atomic`)", "C11 `_Atomic int64_t` (RAII `Drop`)", "`load`, `store!`, `fetch_add!`, `compare_exchange!`, `*_ord`", "Lock-free metrics, sequence numbers, work stealing."],
+              ["`AtomicBool` (`std.sync.atomic`)", "C11 `_Atomic bool` / 32-bit inline", "`load`, `store!`, `swap!`, `compare_exchange!`", "Shutdown flags, spinlocks, one-shot readiness."],
+              ["`AtomicU128` (`std.sync.atomic`)", "`#[repr(C, align(16))]` (`CMPXCHG16B`/`CASP`)", "`pack(lo, hi)`, `unpack_lo`, `unpack_hi`, `load`, `compare_exchange!`", "ABA-free lock-free stacks/queues (`ptr` + `gen`)."],
+              ["`Mutex` / `MutexI64` (`std.sync.mutex`)", "POSIX `pthread_mutex_t`", "`lock!`, `try_lock!`, `unlock!`; `MutexI64.add!`", "Low-level mutual exclusion and atomic integer boxes."],
+              ["`Locked[T]` (`std.sync.mutex`)", "Generic mutex-guarded value", "`get_copy`, `set!`, `swap!`", "Type-safe shared state where data cannot be accessed unlocked."],
+              ["`OnceCell[T]` (`std.sync.mutex`)", "Thread-safe single-assignment cell", "`set!`, `get`, `get_or_init!`, `is_init?`", "Race-free lazy initialization across worker threads."],
+              ["`RwLock` / `Barrier` / `Semaphore`", "POSIX reader-writer & condvar", "`read_lock!`, `write_lock!`, `wait!`, `acquire!`, `release!`", "Read-heavy tables, phased parallel steps, bounded concurrency."]
+            ]
+          },
+          {
+            type: "p",
+            text: "Notice how `AtomicU128.pack(lo, hi)` packs a 64-bit address or slot index together with a monotonic 64-bit generation counter so a concurrent pop/push cycle can never masquerade as the original state (eliminating the classic lock-free ABA race)."
+          }
+        ]
+      },
+      {
+        id: "channels-par-and-reactor",
+        title: "Channels (`std.sync.channel`), Parallel Reductions (`std.sync.par`) & Event Reactor (`std.sync.reactor`)",
+        blocks: [
+          {
+            type: "concept",
+            why: "Hand-rolling producer-consumer queues, parallel array reductions, or non-blocking I/O event loops over raw `poll(2)` and timers leads to subtle wake-up races and timer memory leaks.",
+            when: "Use `Channel[T]` for typed MPMC pipelines (bounded backpressure or unbounded), `SpscRingI64` for zero-allocation single-producer/single-consumer hot paths, `std.sync.par` for explicit multi-core array reductions, and `std.sync.reactor` (`PollSet`, `TimerQueue`, `CancelToken`) for event-driven services.",
+            how: "`Channel[T].bounded(cap)` applies backpressure on `send!` and yields `None` from `recv!` once closed and drained. `PollSet` multiplexes real POSIX file descriptors, `TimerQueue` schedules deadlines in an `O(log N)` binary heap with automatic cancelled-entry pruning, and `CancelToken` propagates cooperative cancellation atomically."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Complete runnable concurrency example: `task_scope`, `Channel[T]`, `AtomicI64`, `OnceCell[T]` & `AtomicU128`",
+            doctest: true,
+            code: "module ParallelPipelineDemo\n\nimport std.sync.atomic\nimport std.sync.channel\nimport std.sync.mutex\nimport std.sync.par\n\ndef main -> Int64\n  processed = AtomicI64.new(0)\n  ch = Channel[Int64].bounded(16)\n  config = OnceCell[String].new\n\n  total = task_scope do |scope|\n    producer = scope.spawn do\n      _ = config.set!(\"worker-v1\".to_string)\n      i = 1\n      while i <= 100\n        _ = ch.send!(i)\n        i += 1\n      end\n      ch.close!\n      0\n    end\n\n    worker = scope.spawn do\n      acc = 0\n      while true\n        item = ch.recv!\n        break if item.none?\n        processed.fetch_add!(1)\n        acc += item.unwrap\n      end\n      acc\n    end\n\n    _ = producer.join\n    worker.join\n  end\n\n  assert total == 5050\n  assert processed.load == 100\n  assert config.is_init?\n\n  # Lock-free 128-bit atomic CAS (tagged pointer + generation)\n  v0 = AtomicU128.pack(0x1000_u64, 1_u64)\n  v1 = AtomicU128.pack(0x2000_u64, 2_u64)\n  head = AtomicU128.new(v0)\n  assert head.compare_exchange!(v0, v1)\n  assert AtomicU128.unpack_hi(head.load) == 2_u64\n  0\nend",
+            caption: "Verified with `dm check`. Combines structured `task_scope`, bounded MPMC `Channel[Int64]`, `AtomicI64`, `OnceCell[String]`, and 128-bit `AtomicU128` CAS."
+          },
+          {
+            type: "p",
+            text: "For event-driven servers and I/O multiplexing, `std.sync.reactor` provides three composable building blocks (demonstrated end-to-end in `programs/25_std_sync_crypto_uuid.dm`):"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**`PollSet`:** registers multiple POSIX file descriptors (`POLL_IN` / `POLL_OUT`), waits via `poll!(timeout_ms)`, and returns ready events (`ev.fd`, `ev.readable?`).",
+              "**`TimerQueue`:** schedules timers via `schedule_after_ms!(ms)`, supports `O(1)` logical `cancel!(tid)` with automatic heap pruning so cancelling thousands of timers never leaks memory, and blocks until the next deadline via `wait_next!`.",
+              "**`CancelToken`:** atomic cooperative cancellation flag (`cancel!`, `cancelled?`) shared cleanly across `task_scope` workers alongside `Deadline.after_ms(ms)` from `std.sync.thread`."
+            ]
+          }
+        ]
+      },
+      {
+        id: "compiler-auto-parallelization",
+        title: "Compiler Auto-Parallelization (`-O3`, `--auto-parallel`, `--opt-report`)",
+        blocks: [
+          {
+            type: "concept",
+            why: "Pure numeric reduction loops over millions of iterations are embarrassingly parallel, yet manually chunking them into thread pools clutters hot kernels and risks off-by-one range bugs.",
+            when: "Enable `-O3` (which turns on auto-parallelization automatically) or pass `--auto-parallel` explicitly on compute-bound counted loops. Use `--par-threshold <n>` to tune the minimum trip count before spawning worker slices, and `--opt-report` to verify which loops were parallelized.",
+            how: "Because MVS guarantees non-aliasing and Demantoid tracks purity (`has_sync_or_io_call`), the optimizer proves when a counted `Int64` or `Float64` reduction loop has zero loop-carried side effects and outlines it into a multi-threaded work-sharing runtime call."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Pure counted reductions eligible for automatic parallelization (`programs/20_optimizer_simd_parallel_bench.dm`)",
+            code: "# Auto-parallelized at -O3 / --auto-parallel (no manual thread pool needed)\nsum_i = 0\ni = 0\nwhile i < 20_000_000\n  sum_i += (i * 3 + 1) ^ (i >> 2)\n  i += 1\nend\n\nsum_f = 0.0\nj = 0\nwhile j < 8_000_000\n  sum_f += 1.0 / (1.0 + j.to_f64 * 0.0001)\n  j += 1\nend"
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Inspecting and tuning auto-parallelization from the CLI",
+            code: "# Build at -O3 with optimization report and custom trip-count threshold\ndm build -O3 --auto-parallel --par-threshold 50000 --opt-report programs/20_optimizer_simd_parallel_bench.dm -o bench\n\n# Disable auto-parallelization explicitly when benchmarking single-core latency\ndm build -O3 --no-auto-parallel programs/20_optimizer_simd_parallel_bench.dm -o bench_1t"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Safe interaction with LLVM `nosync`",
+            text: "Any built-in mutator or operator performing cross-thread ARC atomics marks the function as synchronizing so LLVM `-O3` never emits unsound `nosync` attributes across thread boundaries. See [LLVM 23 Proof-Guided Optimization](#guide/llvm-proof-optimization) for the full optimization pipeline."
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "What happens if a thread spawned inside `task_scope do |scope| ... end` is not explicitly `.join`ed before the block finishes?",
+        options: [
+          "The thread is leaked and continues running after the function returns",
+          "`task_scope` automatically joins all unjoined handles before exiting the lexical scope",
+          "The compiler aborts the process with `SIGABRT`",
+          "The thread is converted into a `spawn_detached` task"
+        ],
+        answerIndex: 1,
+        explanation: "Structured concurrency guarantees that every task spawned inside a `task_scope` completes before the scope exits, which is why workers can safely read outer stack bindings without dangling pointers."
+      },
+      {
+        question: "Why does `std.sync.atomic` provide `AtomicU128` with `#[repr(C, align(16))]`?",
+        options: [
+          "To store 16-byte UTF-8 strings inside an atomic variable",
+          "To support hardware 128-bit atomic CAS (`LOCK CMPXCHG16B` on x86_64 / `CASP` on ARM64) for ABA-free lock-free structures packing a pointer and a 64-bit generation tag",
+          "Because `AtomicI64` is not supported on 64-bit CPUs",
+          "To bypass POSIX pthreads when using `Channel[T]`"
+        ],
+        answerIndex: 1,
+        explanation: "`AtomicU128` enforces 16-byte alignment required by `CMPXCHG16B`/`CASP`, allowing lock-free algorithms to atomically update `(pointer, generation)` together and eliminate ABA races."
+      },
+      {
+        question: "When should you use `spawn_detached` instead of `task_scope`, and what ownership rule does it enforce?",
+        options: [
+          "Use it for all parallel loops; it allows borrowing stack references freely",
+          "Use it for background work that outlives the current lexical scope; inputs must be explicitly moved via `take`",
+          "Use it only inside `no_alloc` modules; it runs on the main thread",
+          "Use it whenever you need a return value via `.join`"
+        ],
+        answerIndex: 1,
+        explanation: "Because a detached thread can outlive the spawning stack frame, `spawn_detached(take payload)` requires transferring full ownership via `take` so no borrowed reference can dangle."
+      },
+      {
+        question: "Which CLI flags let you tune the minimum iteration threshold for compiler auto-parallelization and verify which loops were parallelized?",
+        options: [
+          "`--target` and `--os`",
+          "`--par-threshold <n>` and `--opt-report`",
+          "`--verified` and `--lock-specs`",
+          "`--c-src` and `-l`"
+        ],
+        answerIndex: 1,
+        explanation: "`--par-threshold <n>` sets the minimum loop trip count for auto-parallelization (enabled at `-O3` or via `--auto-parallel`), and `--opt-report` prints which loops were vectorized or parallelized."
+      }
+    ]
+  },
+
+  // ===========================================================================
+  // CHAPTER 4.2: SYSTEMS PROGRAMMING — `#[repr(C)]`, BITS, ENDIANNESS, MMIO & 128-BIT
+  // ===========================================================================
+  {
+    slug: "systems-low-level",
+    part: "bloque-4",
+    number: "4.2",
+    title: "Systems Programming: `#[repr(C)]`, Bits, Endianness, MMIO & 128-bit",
+    shortTitle: "Low-Level Systems",
+    level: "Advanced",
+    readMinutes: 17,
+    cardSummary:
+      "Control exact memory layout and cache-line alignment with `#[repr(C, align(N))]`, `Mem.size_of[T]()`, hardware bit manipulation (`pext`/`pdep`/`clmul64`), double-width 128-bit math, zero-copy endian readers, MMIO registers, and cache prefetching.",
+    summary:
+      "Everything you need for kernels, drivers, allocators, binary protocols, and high-frequency engines—100% `no_alloc`: deterministic C ABI struct layout and alignment, `std.core.{bits, endian, mmio, mem, cpu, checksum}`, double-width 64x64->128 arithmetic, volatile MMIO registers, and non-temporal streaming stores.",
+    badges: ["no_alloc", "#[repr(C, align(N))]", "std.core.*", "MMIO", "128-bit", "Non-Temporal"],
+    sections: [
+      {
+        id: "layout-alignment-introspection",
+        title: "Deterministic Struct Layout (`#[repr(C)]`, `#[align(N)]`) & `Mem` Introspection",
+        blocks: [
+          {
+            type: "concept",
+            why: "By default, the compiler is free to reorder fields to minimize padding. When mapping structs onto wire protocols, DMA descriptors, C11 headers, or cache lines to prevent false sharing, you need exact, predictable field offsets and alignment.",
+            when: "Use `#[repr(C)]` for C ABI and wire-format structs, `#[align(N)]` or `#[repr(C, align(N))]` for cache-line isolation (`64`), SIMD alignment (`16`/`32`), or 128-bit atomics (`16`), and inspect layouts with `Mem.size_of[T]()` and `Mem.align_of[T]()`.",
+            how: "`#[repr(C)]` fixes field order and C11 padding rules; `align(N)` rounds the struct's alignment and stride up to a power-of-two boundary `N`. Both `Mem.size_of[T]()` and `Mem.align_of[T]()` fold to compile-time `UInt64` constants."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Cache-line isolated DMA descriptor with compile-time layout assertions",
+            code: "#[repr(C, align(64))]\nstruct DmaRingSlot\n  phys_addr: UInt64\n  length: UInt32\n  flags: UInt32\n  seq: UInt64\nend\n\n# Exact size is padded to 64 bytes so adjacent slots never share a cache line\nassert Mem.size_of[DmaRingSlot]() == 64_u64\nassert Mem.align_of[DmaRingSlot]() == 64_u64"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Zero-heap guarantee across `std.core.*`",
+            text: "Every module under `std.core.*` (`bits`, `endian`, `mmio`, `mem`, `cpu`, `checksum`, `simd`) declares `no_alloc`, meaning it compiles with zero heap allocations and is safe for firmware, kernels, and [DME bare-metal targets](#guide/no-alloc-and-dme)."
+          }
+        ]
+      },
+      {
+        id: "hardware-bits-and-128bit",
+        title: "Hardware Bit Manipulation & Double-Width 128-bit Arithmetic (`std.core.bits`)",
+        blocks: [
+          {
+            type: "concept",
+            why: "Cryptographic primitives, big-integer libraries, Morton curves, and bitboard engines rely on single-cycle hardware instructions (`ROR`/`ROL`, `RBIT`, BMI2 `PEXT`/`PDEP`, `PCLMULQDQ`/`PMULL`, `MULX`, `ADC`/`SBB`, `DIVQ`). Emulating them in scalar loops wastes 10x–50x cycles.",
+            when: "Import `std.core.bits` whenever you need rotations, bit reversal, parallel bit deposit/extract, carry-less GF(2) multiplication, or exact 128-bit intermediate arithmetic without overflow.",
+            how: "`std.core.bits` lowers directly to LLVM intrinsics and uses `dispatch cpu` where optional ISA extensions (BMI2, PCLMULQDQ, PMULL) apply, falling back transparently to exact portable implementations on other CPUs."
+          },
+          {
+            type: "table",
+            caption: "Hardware bit manipulation & double-width primitives in `std.core.bits`",
+            headers: ["Function / Method", "Signature", "Hardware Lowering", "Typical Use"],
+            rows: [
+              ["`bits.rotl64` / `rotr64`", "`(UInt64, UInt64) -> UInt64`", "`ROL` / `ROR` (`@llvm.fshl`/`fshr`)", "Hash functions, ChaCha20, SHA-2."],
+              ["`bits.bit_reverse64`", "`(UInt64) -> UInt64`", "`RBIT` (ARM64) / `@llvm.bitreverse`", "FFT bit-reversal, reflected CRCs."],
+              ["`bits.pext64` / `pdep64`", "`(UInt64, UInt64) -> UInt64`", "x86_64 BMI2 `PEXT` / `PDEP` (or portable)", "Morton Z-order curves, bitboards, compact bitmasks."],
+              ["`bits.clmul64`", "`(UInt64, UInt64) -> UInt128`", "`PCLMULQDQ` (x86_64) / `PMULL` (ARM64)", "GHASH (AES-GCM), hardware CRC folding."],
+              ["`bits.widening_mul64`", "`(UInt64, UInt64) -> (UInt64, UInt64)`", "`MULQ`/`MULX` (x86_64) / `MUL`+`UMULH`", "Exact 64x64->128 multiplication `(lo, hi)`."],
+              ["`bits.carrying_add64`", "`(UInt64, UInt64, Bool) -> (UInt64, Bool)`", "`ADC` (x86_64) / `ADCS` (ARM64)", "Multi-limb big-integer addition."],
+              ["`bits.borrowing_sub64`", "`(UInt64, UInt64, Bool) -> (UInt64, Bool)`", "`SBB` (x86_64) / `SBCS` (ARM64)", "Multi-limb big-integer subtraction."],
+              ["`bits.div_rem_u128_u64`", "`(UInt128, UInt64) -> (UInt64, UInt64)`", "`DIVQ` (when `hi < divisor`)", "Barrett reduction, decimal/bigint division."]
+            ]
+          },
+          {
+            type: "p",
+            text: "Remember that Demantoid intentionally omits unary `~` for bitwise inversion—use explicit XOR masks such as `x ^ 0xFFFFFFFF_u32` or `x ^ 0xFFFFFFFFFFFFFFFF_u64` so the bit width is always unambiguous."
+          }
+        ]
+      },
+      {
+        id: "endian-mmio-mem-cpu",
+        title: "Zero-Copy Endianness, Volatile MMIO, Cache Prefetch & Non-Temporal Stores",
+        blocks: [
+          {
+            type: "concept",
+            why: "Bare-metal drivers and high-throughput engines must parse network byte order without alignment faults, prevent the optimizer from eliding hardware register reads/writes, and stream bulk DMA buffers without thrashing L1/L2 caches.",
+            when: "Use `std.core.endian` for bounds-checked big/little-endian parsing, `std.core.mmio` (`MmioReg32`/`64` for verified/simulated models and `HwMmioReg32`/`64` for volatile hardware addresses), `std.core.mem` for cache prefetching and non-temporal stores, `std.core.cpu` for `cycles` and `spin_hint`, and `std.core.checksum` for hardware-accelerated CRC32C.",
+            how: "`HwMmioReg32`/`64` emit `Mem.volatile_read_u32/u64` and `Mem.volatile_write_u32/u64` with optional write-masks that preserve read-only hardware bits; `mem.prefetch_read`/`prefetch_write` emit `PREFETCHT0..NTA`/`PRFM`, and `mem.stream_store_u64!`/`stream_copy!` emit `MOVNTI`/`STNP` cache-bypassing stores."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Complete `no_alloc` low-level systems example: layout, bits, 128-bit math, MMIO & CPU cycles",
+            doctest: true,
+            code: "module LowLevelSystemsDemo\nno_alloc\n\nimport std.core.bits\nimport std.core.endian\nimport std.core.mmio\nimport std.core.cpu\n\n#[repr(C, align(64))]\nstruct CacheLineHeader\n  magic: UInt32\n  flags: UInt32\n  seq: UInt64\nend\n\ndef main -> Int64\n  assert Mem.size_of[CacheLineHeader]() == 64_u64\n  assert Mem.align_of[CacheLineHeader]() == 64_u64\n\n  # Hardware bit ops & double-width 128-bit arithmetic\n  rot = bits.rotl64(0x8000000000000001_u64, 1_u64)\n  assert rot == 3_u64\n  extracted = bits.pext64(0b10110100_u64, 0b11001100_u64)\n  assert extracted == 0b1001_u64\n  (lo, hi) = bits.widening_mul64(0x1_0000_0000_u64, 0x1_0000_0000_u64)\n  assert lo == 0_u64 && hi == 1_u64\n  (sum, carry) = bits.carrying_add64(UInt64::MAX, 1_u64, false)\n  assert sum == 0_u64 && carry\n\n  # Masked MMIO register (upper 8 bits read-only)\n  ctrl = MmioReg32.with_mask(0x40020000_u64, 0xA5000000_u32, 0x00FFFFFF_u32)\n  ctrl.write_field!(4_u32, 4_u32, 0x9_u32)\n  assert ctrl.read_field(4_u32, 4_u32) == 0x9_u32\n  assert (ctrl.read & 0xFF000000_u32) == 0xA5000000_u32\n\n  # Hardware cycle counter & spin-wait hint\n  t0 = cpu.cycles\n  cpu.spin_hint\n  assert cpu.cycles >= t0\n  0\nend",
+            caption: "100% `no_alloc` and verified with `dm check`. Exercises `#[repr(C, align(64))]`, `Mem.size_of`/`align_of`, `std.core.bits`, `MmioReg32`, and `std.core.cpu`."
+          },
+          {
+            type: "h3",
+            text: "Cache Prefetching, Non-Temporal Stores & Hardware CRC32C"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**`mem.prefetch_read(ptr, locality)` & `mem.prefetch_write(ptr, locality)`:** hint the memory controller (`PREFETCHT0..NTA` / `PREFETCHW` on x86_64, `PRFM` on ARM64) before touching the next hash bucket or ring slot.",
+              "**`mem.stream_store_u64!(ptr, val)`, `stream_store_u128!(ptr, val)` & `stream_copy!(dst, src, len)`:** bypass L1/L2 caches (`MOVNTI` / `STNP`) when writing large framebuffers, WAL segments, or DMA payloads you will not immediately re-read.",
+              "**`cpu.cycles` & `cpu.spin_hint`:** read hardware cycle counters (`RDTSC` / `CNTVCT_EL0`) for nanosecond micro-profiling and emit `PAUSE`/`YIELD` inside spin-wait loops (paired with formally verified `cpu.backoff_next`).",
+              "**`std.core.checksum`:** computes IEEE CRC-32, hardware-accelerated CRC-32C (SSE4.2 / ARMv8 CRC via `dispatch cpu`), xxHash64, and SipHash-2-4 with zero heap allocations."
+            ]
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "What does `#[repr(C, align(64))]` guarantee on a Demantoid struct?",
+        options: [
+          "The struct is allocated on the heap in 64-byte chunks",
+          "Field order matches C11 ABI rules and the struct's alignment and stride are rounded up to 64 bytes (ideal for preventing cache-line false sharing)",
+          "Every field inside the struct becomes a 64-bit integer",
+          "The struct can only be used inside `trusted` blocks"
+        ],
+        answerIndex: 1,
+        explanation: "`#[repr(C)]` fixes C11 field ordering and padding, while `align(64)` aligns instances to 64-byte cache-line boundaries—inspectable at compile time via `Mem.size_of[T]()` and `Mem.align_of[T]()`."
+      },
+      {
+        question: "How do you invert all bits of a `UInt32` value `x` in Demantoid?",
+        options: [
+          "`~x`",
+          "`!x`",
+          "`x ^ 0xFFFFFFFF_u32`",
+          "`Bits.not(x)`"
+        ],
+        answerIndex: 2,
+        explanation: "Demantoid omits unary `~` to avoid width ambiguity; bitwise inversion is written explicitly with XOR masks like `x ^ 0xFFFFFFFF_u32`."
+      },
+      {
+        question: "When should you prefer `mem.stream_store_u64!` / `mem.stream_copy!` over a normal memory store?",
+        options: [
+          "For small hot stack variables read on every loop iteration",
+          "When writing large DMA buffers, logs, or framebuffers that will not be read back soon, avoiding L1/L2 cache pollution",
+          "Only when compiling to Wasm32",
+          "Whenever you need atomic thread synchronization"
+        ],
+        answerIndex: 1,
+        explanation: "Non-temporal streaming stores (`MOVNTI` on x86_64, `STNP` on ARM64) bypass L1/L2 caches so bulk writes do not evict hot working sets."
+      },
+      {
+        question: "What is the role of the `write_mask` parameter in `MmioReg32.with_mask` and `HwMmioReg32.with_mask`?",
+        options: [
+          "It encrypts the register value before writing to hardware",
+          "It preserves read-only / reserved hardware bits by masking writes to only the writable bit positions",
+          "It disables volatile memory ordering",
+          "It automatically converts little-endian values to big-endian"
+        ],
+        answerIndex: 1,
+        explanation: "Hardware control registers frequently mix read-only status bits with writable configuration fields; `write_mask` guarantees read-modify-write operations (`write!`, `write_field!`, `set_bits!`) never clobber protected bits."
+      }
+    ]
+  },
+
+  // ===========================================================================
+  // CHAPTER 4.3: NATIVE SIMD, `dispatch cpu`, `#[multiversion]` & `saturating do`
+  // ===========================================================================
+  {
+    slug: "simd-and-cpu-dispatch",
+    part: "bloque-4",
+    number: "4.3",
+    title: "Native SIMD, `dispatch cpu`, `#[multiversion]` & `saturating do`",
+    shortTitle: "SIMD & CPU Dispatch",
+    level: "Advanced",
+    readMinutes: 17,
+    cardSummary:
+      "Write portable, zero-overhead SIMD using native `Vec[T, N]` (`u8x16`..`f64x4`), `for bit in mask.ones` (`TZCNT`+`BLSR`), hardware-saturating `saturating do` blocks, runtime `dispatch cpu`, and automatic `#[multiversion]` function cloning.",
+    summary:
+      "Demantoid treats SIMD and runtime ISA specialization as first-class language features: native LLVM vector types (`u8x16` through `f64x4`), `.shuffle`, `.bitmask`, `.dot_i8x16`, zero-alloc bit-iteration via `mask.ones`, `saturating do` blocks, `dispatch cpu`, `#[target_feature]`, and `#[multiversion]`.",
+    badges: ["Vec[T, N]", "saturating do", "dispatch cpu", "#[multiversion]", "TZCNT+BLSR"],
+    sections: [
+      {
+        id: "native-simd-vectors",
+        title: "Native `Vec[T, N]` Types (`u8x16`..`f64x4`) & `for bit in mask.ones`",
+        blocks: [
+          {
+            type: "concept",
+            why: "Auto-vectorizers are fragile on branchy parsers, byte scanners (like JSON/CSV/UTF-8), and quantized dot products, while raw vendor intrinsics (`_mm256_movemask_epi8`, `vqtbl1q_u8`) lock your code to a single CPU architecture.",
+            when: "Use Demantoid's native vector types (`u8x16`, `u8x32`, `i8x16`, `i32x4`, `f32x4`, `f64x4`, `u64x4`, or generic `Vec[T, N]`) whenever you want deterministic SIMD codegen across x86_64 (SSE/AVX2/AVX-512), ARM64 (NEON/dotprod), and Wasm SIMD.",
+            how: "Native vectors compile directly to LLVM `<N x T>` register values. Comparisons produce lane masks whose `.bitmask` extracts a scalar integer (`PMOVMSKB` / NEON mask), and `for bit in mask.ones` compiles to a zero-alloc `TZCNT` + `BLSR` (`mask &= mask - 1`) loop."
+          },
+          {
+            type: "table",
+            caption: "Core operations on native `Vec[T, N]` vectors",
+            headers: ["Operation", "Example", "Hardware Lowering"],
+            rows: [
+              ["Broadcast (`.splat`)", "`u8x16.splat(44_u8)` / `f64x4.splat(0.5)`", "`VPBROADCASTB` / `DUP`"],
+              ["Memory `.load` / `.store`", "`u8x32.load(ptr, off)` / `v.store(ptr, off)`", "Unaligned vector load/store (`VMOVDQU` / `LD1`)"],
+              ["Lane arithmetic & FMA", "`a + b`, `a * b`, `a.fma(b, c)`, `a.min(b)`", "`VFMADD213PD` / `FMLA`"],
+              ["Dynamic LUT `.shuffle`", "`table.shuffle(indices)` (`u8x16`)", "`PSHUFB` (x86_64 SSSE3/AVX2) / `TBL` (ARM64 NEON)"],
+              ["Compare & `.bitmask`", "`mask = (v == needle).bitmask`", "`PCMPEQB` + `PMOVMSKB` / `CMEQ` + NEON mask"],
+              ["Set-bit iteration", "`for bit in mask.ones ... end`", "`TZCNT` (`@llvm.cttz`) + `BLSR` (`m & (m - 1)`)"],
+              ["Quantized `.dot_i8x16`", "`a.dot_i8x16(b)` -> `Int32`", "`SDOT` (ARM64 dotprod) / `VPMADDUBSW` (x86_64)"]
+            ]
+          },
+          {
+            type: "p",
+            text: "Combining `.load`, lane comparison `(v == needle).bitmask`, and `for bit in mask.ones` gives you `simdjson`-style structural scanning in clean, readable Demantoid with zero raw intrinsics."
+          }
+        ]
+      },
+      {
+        id: "saturating-arithmetic-blocks",
+        title: "Hardware-Saturating Arithmetic (`saturating do ... end`)",
+        blocks: [
+          {
+            type: "concept",
+            why: "Image blending, audio mixing, and pixel SAD (Sum of Absolute Differences) require clamping overflows to `0` or `MAX` instead of wrapping or trapping. Writing per-lane `if` branches destroys SIMD throughput.",
+            when: "Wrap unsigned or signed integer/vector additions and subtractions in `saturating do ... end` whenever clamping semantics are desired.",
+            how: "Inside `saturating do`, `+` and `-` lower directly to LLVM's `@llvm.uadd.sat`, `@llvm.sadd.sat`, `@llvm.usub.sat`, and `@llvm.ssub.sat` intrinsics—compiling to single instructions like `PADDUSB` / `PSUBUSB` (x86_64) or `UQADD` / `UQSUB` (ARM64)."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Branchless 16-lane absolute difference using `saturating do` (`std/core/simd.dm`)",
+            code: "# Computes |a - b| across 16 UInt8 lanes in 3 instructions (PSUBUSB + PSUBUSB + POR)\ndiff = saturating do\n  (a - b) | (b - a)\nend"
+          }
+        ]
+      },
+      {
+        id: "runtime-cpu-dispatch-and-multiversion",
+        title: "Runtime CPU Dispatch (`dispatch cpu`), `#[target_feature]` & `#[multiversion]`",
+        blocks: [
+          {
+            type: "concept",
+            why: "Portable release binaries must run on baseline x86_64-v1 or ARMv8-A CPUs, yet leaving AVX2, FMA, AES-NI, or NEON dotprod unused sacrifices 2x–8x throughput on modern servers and laptops.",
+            when: "Use `#[multiversion(\"x86_64:avx2,fma\", \"aarch64:neon\")]` when the *same* algorithm simply benefits from wider target instructions/FMA; use `dispatch cpu` when different ISAs warrant *different* loop widths (e.g., 32-byte `u8x32` on AVX2 vs 16-byte `u8x16` on SSE2/NEON); use `#[target_feature(\"...\")]` on private helper kernels called behind a feature guard.",
+            how: "At startup, the runtime caches hardware CPUID / `AT_HWCAP` bits into a 64-bit mask. `dispatch cpu` tests that cached mask in ~1 cycle and jumps to the specialized arm compiled with the corresponding LLVM target features. `#[multiversion]` automatically clones the function per ISA variant and emits a single cached dispatch stub."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Complete `no_alloc` SIMD example: `#[multiversion]`, `dispatch cpu`, `mask.ones`, `saturating do` & `dot_i8x16`",
+            doctest: true,
+            code: "module SimdDispatchDemo\nno_alloc\n\nimport std.core.simd\n\n#[multiversion(\"x86_64:avx2,fma\", \"aarch64:neon\")]\npub def dot_f64x4_pair(a: f64x4, b: f64x4) -> Float64\n  prod = a * b\n  lanes = prod.to_array\n  lanes[0] + lanes[1] + lanes[2] + lanes[3]\nend\n\npub def count_byte_matches(buf: Bytes, needle: UInt8) -> Int64\n  p = buf.as_ptr\n  n = buf.size\n  hits = 0\n  i: Size = 0_u64\n  dispatch cpu\n    when x86_64(\"avx2\")\n      while i + 32_u64 <= n\n        v = u8x32.load(p, i.to_i64)\n        mask = (v == needle).bitmask\n        for _bit in mask.ones\n          hits += 1\n        end\n        i += 32_u64\n      end\n    when aarch64(\"neon\")\n      while i + 16_u64 <= n\n        v = u8x16.load(p, i.to_i64)\n        mask = (v == needle).bitmask\n        for _bit in mask.ones\n          hits += 1\n        end\n        i += 16_u64\n      end\n    else\n      while i + 16_u64 <= n\n        v = u8x16.load(p, i.to_i64)\n        mask = (v == needle).bitmask\n        for _bit in mask.ones\n          hits += 1\n        end\n        i += 16_u64\n      end\n  end\n  while i < n\n    hits += 1 if buf.byte_at(i) == needle\n    i += 1_u64\n  end\n  hits\nend\n\ndef main -> Int64\n  # Saturating vector arithmetic (@llvm.uadd.sat.v16i8 / usub.sat.v16i8)\n  a = u8x16.splat(250_u8)\n  b = u8x16.splat(30_u8)\n  clamped = saturating do\n    a + b\n  end\n  assert clamped.to_array[0] == 255_u8\n\n  # Quantized int8 dot product (SDOT / VPMADDUBSW)\n  assert simd.dot_i8x16(i8x16.splat(2_i8), i8x16.splat(3_i8)) == 96_i32\n\n  # SIMD byte match scan using bitmask + mask.ones\n  assert count_byte_matches(\"alpha,beta,gamma,delta\".as_bytes, 44_u8) == 3\n  0\nend",
+            caption: "100% `no_alloc` and verified with `dm check`. Demonstrates `#[multiversion]`, runtime `dispatch cpu` (AVX2 32-byte vs NEON 16-byte), `mask.ones`, `saturating do`, and `dot_i8x16`."
+          },
+          {
+            type: "compare",
+            leftTitle: "`#[multiversion]` (same source, multi-ISA clones)",
+            leftLang: "dm",
+            leftCode: "# Compiler clones the body for AVX2+FMA, NEON,\n# and baseline, dispatching once via CPUID/HWCAP\n#[multiversion(\"x86_64:avx2,fma\", \"aarch64:neon\")]\npub def axpy(a: Float64, x: Array[Float64], mut y: Array[Float64])\n  i: Size = 0_u64\n  while i < x.size\n    y[i] = a * x[i] + y[i]\n    i += 1_u64\n  end\nend",
+            rightTitle: "`#[target_feature]` + explicit `dispatch cpu`",
+            rightLang: "dm",
+            rightCode: "# Use when arms have different vector widths or algorithms\n#[target_feature(\"avx2\")]\ndef scan_avx2(p: RawPtr, n: Size, b: UInt8) -> Int64\n  # 32-byte u8x32 loop\n  0\nend\n\npub def scan(buf: Bytes, b: UInt8) -> Int64\n  dispatch cpu\n    when x86_64(\"avx2\") then scan_avx2(buf.as_ptr, buf.size, b)\n    else simd.find_byte(buf, b)\n  end\nend"
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "What LLVM/hardware loop does `for bit in mask.ones` compile to when iterating over a SIMD comparison `.bitmask`?",
+        options: [
+          "It allocates an `Array[UInt64]` on the heap with every set bit index",
+          "A zero-allocation loop using `TZCNT` (`@llvm.cttz`) to read the lowest set bit and `BLSR` (`mask & (mask - 1)`) to clear it",
+          "A fixed 64-iteration loop checking every bit position sequentially",
+          "A POSIX pthread parallel reduction"
+        ],
+        answerIndex: 1,
+        explanation: "`mask.ones` is a compiler-recognized zero-alloc bit iterator that executes only once per set bit using trailing-zero count (`TZCNT`/`CTZ`) and lowest-set-bit reset (`BLSR`)."
+      },
+      {
+        question: "What happens to `+` and `-` inside a `saturating do ... end` block?",
+        options: [
+          "They wrap modulo `2^N` silently",
+          "They trap and abort the program on overflow",
+          "They compile to hardware saturating intrinsics (`@llvm.uadd.sat`/`sadd.sat`/`usub.sat`/`ssub.sat`), clamping at `0`/`MIN`/`MAX`",
+          "They automatically widen integers to `UInt128`"
+        ],
+        answerIndex: 2,
+        explanation: "`saturating do` lowers integer and SIMD vector `+`/`-` directly to LLVM's saturating arithmetic intrinsics (e.g., `PADDUSB`/`UQADD`), enabling branchless clamping."
+      },
+      {
+        question: "When is `dispatch cpu` preferred over `#[multiversion(...)]`?",
+        options: [
+          "When you want the exact same scalar loop recompiled with different LLVM target flags",
+          "When different CPU ISAs should execute structurally different algorithms or vector widths (such as 32-byte `u8x32` on AVX2 vs 16-byte `u8x16` on NEON)",
+          "When targeting bare-metal `no_alloc` code (`#[multiversion]` is forbidden in `no_alloc`)",
+          "When calling C libraries over FFI"
+        ],
+        answerIndex: 1,
+        explanation: "`#[multiversion]` clones one identical function body per target feature set; `dispatch cpu` lets each `when` arm choose a distinct vector width (`u8x32` vs `u8x16`) or algorithm."
+      },
+      {
+        question: "What does `a.dot_i8x16(b)` compute and how does it lower on modern CPUs?",
+        options: [
+          "A 16-lane floating-point dot product returning `Float64`",
+          "A quantized 16-lane signed `Int8` dot product returning `Int32`, lowering to ARM64 `SDOT` or x86_64 `VPMADDUBSW`",
+          "A bitwise XOR reduction across 16 bytes",
+          "A string comparison returning `Bool`"
+        ],
+        answerIndex: 1,
+        explanation: "`dot_i8x16` accelerates INT8 quantized inference and signal processing by mapping directly to hardware 8-bit dot-product instructions."
+      }
+    ]
+  },
+
+  // ===========================================================================
+  // CHAPTER 4.4: FIRST-CLASS C FFI (`extern_spec`, `trusted`) & `dm audit`
+  // ===========================================================================
+  {
+    slug: "c-ffi-and-audit",
+    part: "bloque-4",
+    number: "4.4",
+    title: "First-Class C FFI (`extern_spec`, `trusted`) & `dm audit`",
+    shortTitle: "C FFI & dm audit",
+    level: "Advanced",
+    readMinutes: 16,
+    cardSummary:
+      "Call C11 libraries at zero overhead using `extern_spec(\"lib\", link: \"...\")` with `as \"c_symbol\"` aliasing, justified `trusted(reason: \"...\")` blocks, zero-alloc `String.as_cstr`, RAII `impl Drop`/`defer` handle wrappers, and `dm audit --json`.",
+    summary:
+      "Demantoid isolates every C FFI boundary behind two machine-auditable constructs—`extern_spec` and `trusted(reason: \"...\")`—while keeping C11 ABI interop zero-cost via `#[repr(C)]`, zero-alloc `String.as_cstr`, `std.os.ffi`, `--c-src`/`-L`/`-l` linking, and `dm audit` TCB reports.",
+    badges: ["extern_spec", "trusted", "std.os.ffi", "impl Drop", "dm audit --json"],
+    sections: [
+      {
+        id: "extern-spec-and-trusted-tcb",
+        title: "The Auditable TCB Boundary: `extern_spec` & `trusted(reason: \"...\")`",
+        blocks: [
+          {
+            type: "concept",
+            why: "External C libraries live outside Demantoid's MVS memory safety and formal verifier. Mixing unchecked raw C calls throughout an application makes security audits impossible.",
+            when: "Declare every C function inside an `extern_spec(\"namespace\", link: \"...\")` block, and wrap only the narrowest call site inside `trusted(reason: \"...\") do ... end` (or `trusted(reason: \"...\") def`) with a concrete safety justification.",
+            how: "`as \"c_symbol\"` maps Ruby-idiomatic `?`/`!` Demantoid names onto real C linker symbols; `link: \"m\"` auto-links `-lm` strictly when that module is imported; optional `ensures` clauses feed C postconditions into [formal verification](#guide/formal-verification-1)."
+          },
+          {
+            type: "p",
+            text: "Crucially, `trusted` **never disables type checking or MVS exclusivity**. Even inside a `trusted` block, `dm check` still rejects passing a `String` where `ffi.CStr` is expected and rejects passing `mut v` twice to C (`mutable aliasing violates MVS exclusive mutability`). `trusted` strictly marks the human-reviewed boundary where external code enters the Trusted Computing Base (TCB):"
+          },
+          {
+            type: "compare",
+            leftTitle: "C11 header (`programs/c_lib_demo/counter_c.c`)",
+            leftLang: "c",
+            leftCode: "typedef struct DmDemoVec2 {\n  double x;\n  double y;\n} DmDemoVec2;\n\ndouble vec2_dot(const DmDemoVec2 *a, const DmDemoVec2 *b);\nvoid   vec2_scale(DmDemoVec2 *v, double factor);\nDmDemoVec2 vec2_add(const DmDemoVec2 *a, const DmDemoVec2 *b);",
+            rightTitle: "Demantoid `extern_spec` with `as` aliasing & auto-link",
+            rightLang: "dm",
+            rightCode: "#[repr(C)]\nstruct Vec2C\n  x: Float64\n  y: Float64\nend\n\nextern_spec(\"counter_c\")\n  def dot(a: Vec2C, b: Vec2C) -> Float64 as \"vec2_dot\"\n  def scale!(mut v: Vec2C, factor: Float64) as \"vec2_scale\"\n  def add_vec(a: Vec2C, b: Vec2C) -> Vec2C as \"vec2_add\"\nend\n\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
+          }
+        ]
+      },
+      {
+        id: "std-os-ffi-and-raii-handles",
+        title: "`std.os.ffi`, Zero-Alloc `String.as_cstr` & Safe RAII Handle Wrappers",
+        blocks: [
+          {
+            type: "concept",
+            why: "Leaking `RawPtr` across public APIs causes null dereferences, memory leaks on early `return`/`try`, and double-free vulnerabilities. Meanwhile, passing non-NUL-terminated slices to C causes out-of-bounds reads.",
+            when: "Use `String.as_cstr` (O(1), 0 allocations) on owned `String` values, convert borrowed `StrView` via `.to_string.as_cstr`, check `ffi.null?(ptr)` before every C call, read C strings safely via `ffi.from_cstr`, and wrap every owned C handle in a struct with `impl Drop` (or `defer` for local handles).",
+            how: "Every owned `String` (inline SSO, static `.rodata`, COW heap, or region) stores a native trailing `\\0` byte. Wrapping `raw: RawPtr` in a struct with an idempotent `close!` (which sets `@raw = ffi.null` after freeing) called from `impl Drop` guarantees zero leaks and zero double-frees."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Complete safe C FFI example: `#[repr(C)]`, `extern_spec` auto-link, `trusted`, `impl Drop` & `defer`",
+            doctest: true,
+            code: "module SafeFfiAuditDemo\n\nimport std.os.ffi\n\n#[repr(C)]\nstruct Vec2C\n  x: Float64\n  y: Float64\nend\n\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\nstruct RawBuffer\n  ptr: RawPtr\n  len: Size\nend\n\nimpl Drop for RawBuffer\n  def drop!\n    close!\n  end\nend\n\nimpl RawBuffer\n  pub def alloc(len: Size) -> RawBuffer\n    RawBuffer.new(ptr: ffi.alloc(len), len: len)\n  end\n\n  pub def valid? -> Bool = !ffi.null?(@ptr)\n\n  pub def close!\n    if !ffi.null?(@ptr)\n      ffi.free(@ptr)\n      @ptr = ffi.null\n      @len = 0_u64\n    end\n  end\nend\n\npub def vec_length(v: Vec2C) -> Float64\n  trusted(reason: \"libm hypot is pure IEEE-754 arithmetic with no pointer dereferences\") do\n    libm.c_hypot(v.x, v.y)\n  end\nend\n\ndef main -> Int64\n  v = Vec2C.new(x: 3.0, y: 4.0)\n  assert vec_length(v) == 5.0\n\n  buf = RawBuffer.alloc(64_u64)\n  defer { buf.close! }\n  assert buf.valid?\n  assert ffi.c_strlen(\"Demantoid\") == 9_u64\n  0\nend",
+            caption: "Verified with `dm check`. Because `close!` sets `@ptr = ffi.null`, calling `close!` via `defer` followed by `impl Drop` is 100% idempotent."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Never call `.as_cstr` on a borrowed `StrView`",
+            text: "A `StrView` can be a sub-slice ending mid-buffer without a trailing `\\0` byte. `dm check` rejects `view.as_cstr` at compile time—always materialize an owned string via `view.to_string.as_cstr` (see [Strings & Views](#guide/strings-and-views))."
+          }
+        ]
+      },
+      {
+        id: "linking-c-and-dm-audit",
+        title: "Linking C Sources (`--c-src`, `-L`, `-l`) & Auditing the TCB (`dm audit`)",
+        blocks: [
+          {
+            type: "concept",
+            why: "Security-critical teams need a single, deterministic way to compile bundled C sources alongside Demantoid modules and verify in CI that no unreviewed `trusted` block or external C symbol crept into a release.",
+            when: "Pass `--c-src <file.c>` to compile and link C11 sources directly with `dm build` or `dm run`, `-L <dir>` and `-l <lib>` for prebuilt system/vendor libraries, and run `dm audit <file.dm> [--json]` in CI.",
+            how: "`dm audit` walks the entire transitive import graph, enumerates every `extern_spec` symbol, linked library, and `trusted` block (flagging missing justifications as `<unspecified>`), and outputs a deterministic SHA-256 `specs_hash` fingerprint."
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Compiling C11 sources and running a TCB audit",
+            code: "# Compile & run Demantoid together with a C11 source file\ndm run --c-src programs/c_lib_demo/counter_c.c programs/16_c_ffi_library.dm\n\n# Link against a prebuilt vendor library in /opt/vendor/lib\ndm build -O2 -L /opt/vendor/lib -l mycodec src/main.dm -o bin/app\n\n# Human-readable TCB audit report\ndm audit programs/16_c_ffi_library.dm\n\n# Machine-readable JSON report for CI security gates\ndm audit programs/16_c_ffi_library.dm --json"
+          },
+          {
+            type: "code",
+            lang: "text",
+            title: "Sample output of `dm audit programs/16_c_ffi_library.dm`",
+            code: "TCB Audit Report for programs/16_c_ffi_library.dm (module=CFfiLibraryDemo)\n  trusted/extern TCB: 19 entries\n    - [extern_spec] counter_c::create: external C/FFI contract from `counter_c` (alias `dm_demo_counter_create`)\n    - [extern_spec] libm::c_hypot: external C/FFI contract from `libm` (alias `hypot`), link: -lm\n    - [trusted_block] Counter::open: dm_demo_counter_create allocates a DmDemoCounter with a copied C string label\n    - [trusted_block] Vec2::length: pure libm hypot on finite IEEE-754 Float64 coordinates\n  specs_hash: sha256:..."
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "Why does `String.as_cstr` execute in O(1) with zero heap allocations, whereas `StrView.as_cstr` is a compile-time error?",
+        options: [
+          "`String` is always stored in global static memory",
+          "Every owned `String` maintains a native trailing `\\0` byte in its layout, whereas a `StrView` sub-slice is not guaranteed to be NUL-terminated",
+          "`StrView` is encoded in UTF-16",
+          "C functions only accept heap-allocated pointers"
+        ],
+        answerIndex: 1,
+        explanation: "Owned `String` values always terminate with `\\0`, exposing `ffi.CStr` in O(1). Borrowed `StrView` slices may point into the middle of a larger buffer and must be materialized via `.to_string.as_cstr`."
+      },
+      {
+        question: "Does a `trusted(reason: \"...\")` block disable `dm check` type checking or MVS mutable-aliasing checks?",
+        options: [
+          "Yes, everything inside `trusted` is unchecked like raw C",
+          "It disables MVS aliasing checks but keeps type checking",
+          "No—both strict types and MVS exclusive mutability remain enforced; `trusted` solely marks the audited boundary into external/low-level code",
+          "It only runs checks when `--verified` is passed"
+        ],
+        answerIndex: 2,
+        explanation: "Even inside `trusted`, `dm check` rejects passing `String` for `ffi.CStr` and rejects aliasing `mut v` twice in a single C call."
+      },
+      {
+        question: "How does `extern_spec(\"libm\", link: \"m\")` affect linking?",
+        options: [
+          "It unconditionally links `-lm` into every Demantoid program",
+          "It auto-links `-lm` only when the module declaring that `extern_spec` is present in the program's import graph",
+          "It only works when `--c-src` is also passed",
+          "It dynamically loads `libm.so` with `dlopen` at runtime"
+        ],
+        answerIndex: 1,
+        explanation: "Module-scoped auto-linking appends `-l<lib>` solely when your program directly or transitively imports that module."
+      },
+      {
+        question: "What does `dm audit <file.dm> --json` output for CI security reviews?",
+        options: [
+          "A list of all unit tests and their execution times",
+          "Every `extern_spec` symbol, linked library, and `trusted` block with its `reason:` (flagging missing reasons as `<unspecified>`), plus a deterministic SHA-256 `specs_hash`",
+          "The disassembled x86_64 machine code of the binary",
+          "Only `verified total def` functions with zero `trusted` calls"
+        ],
+        answerIndex: 1,
+        explanation: "`dm audit --json` gives CI pipelines a complete machine-readable inventory of the program's Trusted Computing Base so any unreviewed `trusted` block or missing `reason:` can fail the build."
+      }
+    ]
+  },
+
+  // ===========================================================================
+  // CHAPTER 4.5: CROSS-COMPILATION (6 ARCHITECTURES, WASM/WASI & BARE-METAL)
+  // ===========================================================================
+  {
+    slug: "cross-compilation",
+    part: "bloque-4",
+    number: "4.5",
+    title: "Cross-Compilation (6 Architectures, WASM/WASI & Bare-Metal)",
+    shortTitle: "Cross-Compilation",
+    level: "Advanced",
+    readMinutes: 14,
+    cardSummary:
+      "Target 6 CPU architectures (`x86_64`, `x86`, `arm64`, `arm32`, `riscv64`, `wasm32`) and 6 OS environments (`linux`, `macos`, `windows`, `freebsd`, `wasi`, `none`) with `--target`, `--os`, `--cpu`, `--features`, `#[cfg(...)]`, and `no_alloc`.",
+    summary:
+      "Because Demantoid compiles directly through LLVM 23 with a `no_alloc`-clean core library, cross-compiling for ARM64 servers, Cortex-M bare-metal firmware, RISC-V 64 boards, or WebAssembly/WASI sandboxes requires only CLI target flags and declarative `#[cfg(...)]` attributes.",
+    badges: ["6 Architectures", "Wasm32-WASI", "Bare-Metal", "RISC-V 64", "#[cfg(...)]"],
+    sections: [
+      {
+        id: "targets-and-triples",
+        title: "Supported Architectures, OS Targets & Full Target Triples",
+        blocks: [
+          {
+            type: "concept",
+            why: "Modern infrastructure spans x86_64 cloud instances, ARM64 Graviton/Apple Silicon nodes, RISC-V edge boards, bare-metal microcontrollers, and Wasm32-WASI plugin sandboxes. Maintaining separate toolchains or CMake scripts for each platform slows releases and causes target drift.",
+            when: "Pass `--target <arch|triple>` (and optionally `--os <os>`, `--cpu <cpu>`, `--features <+f1,+f2>`) to `dm check`, `dm verify`, `dm audit`, or `dm build` to validate and compile for any supported platform from a single host.",
+            how: "Demantoid resolves short architecture names, OS flags, or full LLVM triples (`wasm32-wasi`, `aarch64-apple-darwin`, `x86_64-pc-windows-gnu`), configures pointer widths (`Size`/`USize` = 64-bit or 32-bit), evaluates `#[cfg(...)]` predicates before typechecking, and emits target-specific LLVM IR and object/binary output."
+          },
+          {
+            type: "table",
+            caption: "Supported CPU architectures and OS environments in `dm`",
+            headers: ["Category", "Accepted Values", "Example Full Triples", "Notes"],
+            rows: [
+              ["64-bit CPUs", "`x86_64`, `arm64` (`aarch64`), `riscv64`", "`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `riscv64gc-unknown-linux-gnu`", "`Size`/`USize` = 8 bytes; native AVX2/NEON/RVV tuning via `--cpu`/`--features`."],
+              ["32-bit CPUs", "`x86`, `arm32` (`arm`), `wasm32`", "`i686-unknown-linux-gnu`, `armv7a-none-eabi`, `wasm32-wasi`", "`Size`/`USize` = 4 bytes; ideal for embedded MCU and Wasm sandboxes."],
+              ["OS Targets (`--os`)", "`linux`, `macos`, `windows`, `freebsd`, `wasi`, `none`", "`x86_64-pc-windows-gnu`, `wasm32-wasi`, `thumbv7em-none-eabihf`", "Use `--os none` with `no_alloc` for freestanding bare-metal targets."]
+            ]
+          }
+        ]
+      },
+      {
+        id: "cfg-and-no-alloc-portability",
+        title: "Combining `--target`, `--os`, `--cpu`, `--features` with `#[cfg(...)]` & `no_alloc`",
+        blocks: [
+          {
+            type: "concept",
+            why: "Platform-specific code (cache-line sizes, syscall wrappers, path separators, or bare-metal interrupt stubs) must be selected cleanly at compile time without `#ifdef` macro spaghetti or broken dead branches.",
+            when: "Annotate target-specific items with `#[cfg(target_arch = \"...\")]`, `#[cfg(os = \"...\")]`, `#[cfg(unix)]`, `#[cfg(windows)]`, or boolean combinators (`not(...)`, `any(...)`, `all(...)`), and pair freestanding firmware modules with `no_alloc`.",
+            how: "`#[cfg(...)]` filters AST declarations during compilation based on the active `--target` and `--os` flags, so `dm check --target wasm32 --os wasi` and `dm check --target arm64 --os linux` each verify the exact code active on that target."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Target-adaptive `no_alloc` module using `#[cfg(...)]`",
+            doctest: true,
+            code: "module CrossTargetDemo\nno_alloc\n\n#[cfg(target_arch = \"x86_64\")]\npub def cache_line_bytes -> UInt64 = 64_u64\n\n#[cfg(target_arch = \"aarch64\")]\npub def cache_line_bytes -> UInt64 = 128_u64\n\n#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\npub def cache_line_bytes -> UInt64 = 64_u64\n\n#[cfg(os = \"wasi\")]\npub def target_label -> StrView = \"wasm32-wasi\"\n\n#[cfg(not(os = \"wasi\"))]\npub def target_label -> StrView = \"native-host\"\n\ndef main -> Int64\n  assert cache_line_bytes >= 64_u64\n  assert target_label.size > 0_u64\n  0\nend",
+            caption: "Verified with `dm check`. Adapts constants and bindings cleanly across architectures and OS targets with zero heap allocations."
+          }
+        ]
+      },
+      {
+        id: "cross-build-recipes",
+        title: "Cross-Compilation Build Commands by Target",
+        blocks: [
+          {
+            type: "p",
+            text: "Use the tabs below to compare exact `dm check`, `dm verify`, and `dm build` invocations across Linux ARM64, Bare-Metal ARM32, RISC-V 64, and Wasm32-WASI:"
+          },
+          {
+            type: "tabs",
+            title: "Cross-Compilation Recipes (`dm check` & `dm build`)",
+            tabs: [
+              {
+                label: "Linux ARM64",
+                lang: "bash",
+                intro: "Cross-check and compile an ARM64 Linux server binary tuned for Neoverse/Graviton CPUs with NEON + hardware CRC32 and full LTO:",
+                code: "# 1. Typecheck & evaluate #[cfg(target_arch = \"aarch64\")]\ndm check --target arm64 --os linux src/main.dm\n\n# 2. Build verified ARM64 binary/object tuned for neoverse-n1\ndm build --target aarch64-unknown-linux-gnu \\\n  --cpu neoverse-n1 --features +neon,+crc,+dotprod \\\n  -O3 --lto full --verified src/main.dm -o dist/app-arm64"
+              },
+              {
+                label: "Bare-Metal ARM32",
+                lang: "bash",
+                intro: "Compile a `no_alloc` freestanding ARM32 firmware module (`--os none`) optimized for flash footprint (`-Oz`) and inspect generated assembly:",
+                code: "# 1. Verify no_alloc boundaries & contracts for 32-bit ARM bare-metal\ndm check --target arm32 --os none firmware/driver.dm\ndm verify --target arm32 --os none firmware/driver.dm\n\n# 2. Emit size-optimized freestanding object & assembly\ndm build --target arm32 --os none --cpu cortex-m4 \\\n  -Oz --lto none --emit-asm dist/driver.s \\\n  firmware/driver.dm -o dist/driver.o"
+              },
+              {
+                label: "RISC-V 64",
+                lang: "bash",
+                intro: "Cross-compile a 64-bit RISC-V binary/object targeting Linux or embedded boards with standard compressed/bitmanip extensions:",
+                code: "# 1. Validate types and #[cfg(target_arch = \"riscv64\")]\ndm check --target riscv64 --os linux src/main.dm\n\n# 2. Compile for RV64GC with bit-manipulation extensions\ndm build --target riscv64 --os linux \\\n  --features +m,+a,+f,+d,+c,+zba,+zbb \\\n  -O2 src/main.dm -o dist/app-riscv64.o"
+              },
+              {
+                label: "Wasm32-WASI",
+                lang: "bash",
+                intro: "Build a portable WebAssembly/WASI module (`Size` = 4 bytes) with Wasm SIMD128 enabled for edge workers or plugin sandboxes:",
+                code: "# 1. Check with #[cfg(os = \"wasi\")] and 32-bit Size/USize\ndm check --target wasm32-wasi src/plugin.dm\n\n# 2. Build size-optimized WASI module with SIMD128 enabled\ndm build --target wasm32-wasi --features +simd128 \\\n  -Os --lto none src/plugin.dm -o dist/plugin.wasm"
+              }
+            ]
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Cross-check in CI without target hardware",
+            text: "Even on an x86_64 CI runner without ARM64 or RISC-V sysroot linkers installed, running `dm check --target <arch> --os <os>` and `dm verify --target <arch> --os <os>` catches 32-bit vs 64-bit `Size` mismatches, broken `#[cfg]` arms, and `no_alloc` regressions in milliseconds."
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "How many CPU architectures does Demantoid support as first-class compilation targets?",
+        options: [
+          "2 (`x86_64` and `arm64`)",
+          "4 (`x86_64`, `arm64`, `riscv64`, `wasm32`)",
+          "6 (`x86_64`, `x86`, `arm64`, `arm32`, `riscv64`, `wasm32`)",
+          "Only the host architecture where `dm` was compiled"
+        ],
+        answerIndex: 2,
+        explanation: "Demantoid targets 6 CPU architectures (`x86_64`, `x86`, `arm64`, `arm32`, `riscv64`, `wasm32`) across 6 OS environments (`linux`, `macos`, `windows`, `freebsd`, `wasi`, `none`)."
+      },
+      {
+        question: "Which combination of CLI flags and module declaration is used for freestanding bare-metal firmware with zero heap allocations?",
+        options: [
+          "`--os none` together with a `no_alloc` module declaration",
+          "`--os wasi` with `#[multiversion]`",
+          "`--auto-parallel` with `task_scope`",
+          "`--fast-math` with `std.net.http`"
+        ],
+        answerIndex: 0,
+        explanation: "Declaring `no_alloc` enforces zero heap allocations at compile time, and `--os none` targets freestanding bare-metal environments without an OS runtime."
+      },
+      {
+        question: "What changes automatically when you pass `--target wasm32-wasi` or `--target arm32` to `dm check`?",
+        options: [
+          "All `Int64` variables are truncated to 32 bits",
+          "`Size` and `USize` become 4 bytes (32-bit) and `#[cfg(...)]` predicates evaluate against that target architecture and OS",
+          "Formal verification (`dm verify`) is disabled",
+          "All `#[repr(C)]` structs are converted to JSON"
+        ],
+        answerIndex: 1,
+        explanation: "Fixed-width types (`Int64`, `UInt32`) stay exact everywhere, while pointer-sized types (`Size`/`USize`) adjust to 32-bit on `x86`/`arm32`/`wasm32` and `#[cfg(...)]` activates the matching platform code."
+      },
+      {
+        question: "How do `--cpu` and `--features` interact with `--target` during `dm build`?",
+        options: [
+          "They replace `--target` so you cannot pass both",
+          "They pass microarchitecture tuning (`--cpu neoverse-n1`) and explicit ISA feature toggles (`--features +simd128` or `+neon,+dotprod`) to the LLVM 23 backend for the chosen target",
+          "They only affect `dm fmt` formatting",
+          "They disable runtime `dispatch cpu`"
+        ],
+        answerIndex: 1,
+        explanation: "`--target` selects the architecture/ABI triple, while `--cpu` and `--features` tune instruction scheduling and enable target-specific LLVM ISA extensions."
+      }
+    ]
+  }
+];
