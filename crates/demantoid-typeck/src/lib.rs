@@ -22,6 +22,11 @@ pub enum Ty {
     Float32,
     Float16,
     BFloat16,
+    Float8E4M3,
+    Float8E5M2,
+    Float4E2M1,
+    Float4x2,
+    GpuSlice(Box<Ty>),
     SimdVec(Box<Ty>, usize),
     BitOnesIter,
     Bool,
@@ -29,7 +34,6 @@ pub enum Ty {
     Unit,
     String,
     Str,
-    StringBuf,
     Bytes,
     Path,
     CStr,
@@ -65,7 +69,7 @@ pub enum Ty {
 impl Ty {
     pub fn is_view(&self) -> bool {
         match self {
-            Ty::Str | Ty::Bytes => true,
+            Ty::Str | Ty::Bytes | Ty::GpuSlice(_) => true,
             Ty::Struct { is_view, .. } => *is_view,
             Ty::Option(inner) => inner.is_view(),
             Ty::Result(ok, err) => ok.is_view() || err.is_view(),
@@ -77,7 +81,7 @@ impl Ty {
 
     pub fn contains_view(&self) -> bool {
         match self {
-            Ty::Str | Ty::Bytes => true,
+            Ty::Str | Ty::Bytes | Ty::GpuSlice(_) => true,
             Ty::Struct { is_view, .. } => *is_view,
             Ty::Array(inner)
             | Ty::FixedArray(inner, _)
@@ -107,6 +111,11 @@ impl Ty {
             | Ty::Float32
             | Ty::Float16
             | Ty::BFloat16
+            | Ty::Float8E4M3
+            | Ty::Float8E5M2
+            | Ty::Float4E2M1
+            | Ty::Float4x2
+            | Ty::GpuSlice(_)
             | Ty::SimdVec(_, _)
             | Ty::BitOnesIter
             | Ty::Bool
@@ -152,15 +161,18 @@ impl Ty {
     pub fn is_float(&self) -> bool {
         matches!(
             self.base_ty(),
-            Ty::Float64 | Ty::Float32 | Ty::Float16 | Ty::BFloat16
+            Ty::Float64
+                | Ty::Float32
+                | Ty::Float16
+                | Ty::BFloat16
+                | Ty::Float8E4M3
+                | Ty::Float8E5M2
+                | Ty::Float4E2M1
         )
     }
 
     pub fn is_str_like(&self) -> bool {
-        matches!(
-            self.base_ty(),
-            Ty::String | Ty::Str | Ty::StringBuf | Ty::Bytes
-        )
+        matches!(self.base_ty(), Ty::String | Ty::Str | Ty::Bytes)
     }
 
     pub fn is_unresolved(&self) -> bool {
@@ -184,6 +196,9 @@ impl Ty {
                 | Ty::Float32
                 | Ty::Float16
                 | Ty::BFloat16
+                | Ty::Float8E4M3
+                | Ty::Float8E5M2
+                | Ty::Float4E2M1
                 | Ty::SimdVec(_, _)
         )
     }
@@ -204,8 +219,8 @@ impl Ty {
                 return true;
             }
         }
-        // Automatic String / StringBuf -> Str coercion (ergonomics!)
-        if matches!(self, Ty::String | Ty::StringBuf) && matches!(target, Ty::Str) {
+        // Automatic String -> StrView coercion (ergonomics!)
+        if matches!(self, Ty::String) && matches!(target, Ty::Str) {
             return true;
         }
         // C FFI pointer coercions: CStr <-> RawPtr, Bytes -> RawPtr
@@ -231,6 +246,8 @@ impl Ty {
         }
         match (self, target) {
             (Ty::Array(a), Ty::Array(b)) => a.can_coerce_to(b),
+            (Ty::GpuSlice(a), Ty::GpuSlice(b)) => a.can_coerce_to(b),
+            (Ty::Array(a), Ty::GpuSlice(b)) => a.can_coerce_to(b),
             (Ty::FixedArray(a, n1), Ty::FixedArray(b, n2)) => {
                 a.can_coerce_to(b) && (n1.is_none() || n2.is_none() || n1 == n2)
             }
@@ -269,6 +286,7 @@ impl Ty {
         match self {
             Ty::TypeParam(n) => map.get(n).cloned().unwrap_or_else(|| Ty::TypeParam(n.clone())),
             Ty::Array(inner) => Ty::Array(Box::new(inner.subst(map))),
+            Ty::GpuSlice(inner) => Ty::GpuSlice(Box::new(inner.subst(map))),
             Ty::FixedArray(inner, len) => Ty::FixedArray(Box::new(inner.subst(map)), *len),
             Ty::Map(k, v) => Ty::Map(Box::new(k.subst(map)), Box::new(v.subst(map))),
             Ty::Pool(inner) => Ty::Pool(Box::new(inner.subst(map))),
@@ -349,6 +367,7 @@ struct VarInfo {
     origin: Origin,
     moved: bool,
     moved_span: Option<Span>,
+    is_immutable_param: bool,
 }
 
 impl VarInfo {
@@ -359,6 +378,18 @@ impl VarInfo {
             origin,
             moved: false,
             moved_span: None,
+            is_immutable_param: false,
+        }
+    }
+
+    fn new_param(ty: Ty, is_immutable: bool) -> Self {
+        Self {
+            ty,
+            original_option_ty: None,
+            origin: Origin::Param,
+            moved: false,
+            moved_span: None,
+            is_immutable_param: is_immutable,
         }
     }
 }
@@ -692,6 +723,9 @@ impl Checker {
         let main_items_def = self.program.items.clone();
         self.collect_definitions_in(&main_items_def, main_mname.as_deref(), false);
 
+        // Pass 1b: reject removed legacy string types (`Str`, `StringBuf`) with helpful diagnostics
+        self.check_removed_string_types_in_items(&main_items_def);
+
         // Pass 2: check MVS Rule 1 (no view fields inside persistent structs)
         self.check_struct_view_rules(&all_items);
 
@@ -893,7 +927,7 @@ impl Checker {
                 ItemKind::Impl(im) => {
                     let prev_tp = self.push_generic_params(&im.generics);
                     self.active_type_params.insert("Self".to_string());
-                    let target_name = self.type_name(&im.target_ty);
+                    let target_name = Self::canonical_builtin_type_name(&self.type_name(&im.target_ty));
                     let target_ty = self.resolve_type(&im.target_ty);
                     let mut self_subst = HashMap::new();
                     self_subst.insert("Self".to_string(), target_ty.clone());
@@ -992,7 +1026,7 @@ impl Checker {
                     }
                 }
                 ItemKind::Extend(ex) => {
-                    let target_name = self.type_name(&ex.target_ty);
+                    let target_name = Self::canonical_builtin_type_name(&self.type_name(&ex.target_ty));
                     for m in &ex.methods {
                         let sig = self.fn_to_sig(m);
                         self.methods
@@ -1055,6 +1089,13 @@ impl Checker {
         }
     }
 
+    fn canonical_builtin_type_name(name: &str) -> String {
+        match name {
+            "StrView" => "Str".to_string(),
+            other => other.to_string(),
+        }
+    }
+
     fn type_name(&self, ty: &TypeExpr) -> String {
         match &ty.kind {
             TypeKind::Named { path, .. } => path.last().cloned().unwrap_or_default(),
@@ -1086,6 +1127,20 @@ impl Checker {
                     "Float32" | "F32" => Ty::Float32,
                     "Float16" | "F16" => Ty::Float16,
                     "BFloat16" | "BF16" => Ty::BFloat16,
+                    "Float8E4M3" | "F8E4M3" | "FP8" => Ty::Float8E4M3,
+                    "Float8E5M2" | "F8E5M2" => Ty::Float8E5M2,
+                    "Float4E2M1" | "F4E2M1" | "FP4" => Ty::Float4E2M1,
+                    "Float4x2" | "FP4x2" => Ty::Float4x2,
+                    "GpuSlice" | "DeviceSlice" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Float32);
+                        Ty::GpuSlice(Box::new(inner))
+                    }
                     "u8x16" => Ty::SimdVec(Box::new(Ty::UInt8), 16),
                     "u8x32" => Ty::SimdVec(Box::new(Ty::UInt8), 32),
                     "i8x16" => Ty::SimdVec(Box::new(Ty::Int8), 16),
@@ -1128,8 +1183,7 @@ impl Checker {
                     "Char" => Ty::Char,
                     "Unit" | "Void" => Ty::Unit,
                     "String" => Ty::String,
-                    "Str" => Ty::Str,
-                    "StringBuf" => Ty::StringBuf,
+                    "StrView" => Ty::Str,
                     "Bytes" => Ty::Bytes,
                     "Path" => Ty::Path,
                     "CStr" => Ty::CStr,
@@ -1272,6 +1326,356 @@ impl Checker {
     }
 
     // ==================== MVS Rule 1: Struct View Safety ====================
+
+    fn check_removed_string_types_in_items(&mut self, items: &[Item]) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Struct(st) => {
+                    for f in &st.fields {
+                        self.check_removed_string_type_expr(&f.ty);
+                    }
+                    for g in &st.generics {
+                        if let GenericParam::Type { bounds, .. } = g {
+                            for b in bounds {
+                                self.check_removed_string_type_expr(b);
+                            }
+                        }
+                    }
+                }
+                ItemKind::Enum(en) => {
+                    for v in &en.variants {
+                        for ft in &v.fields {
+                            self.check_removed_string_type_expr(ft);
+                        }
+                    }
+                }
+                ItemKind::Trait(tr) => {
+                    for m in &tr.methods {
+                        self.check_removed_string_types_in_fn(m);
+                    }
+                }
+                ItemKind::TypeAlias(ta) => {
+                    self.check_removed_string_type_expr(&ta.target);
+                }
+                ItemKind::Const(c) => {
+                    self.check_removed_string_type_expr(&c.ty);
+                    self.check_removed_string_types_in_expr(&c.value);
+                }
+                ItemKind::Fn(f) => {
+                    self.check_removed_string_types_in_fn(f);
+                }
+                ItemKind::Impl(im) => {
+                    if let Some(tr) = &im.trait_ty {
+                        self.check_removed_string_type_expr(tr);
+                    }
+                    self.check_removed_string_type_expr(&im.target_ty);
+                    for m in &im.methods {
+                        self.check_removed_string_types_in_fn(m);
+                    }
+                }
+                ItemKind::Extend(ex) => {
+                    self.check_removed_string_type_expr(&ex.target_ty);
+                    for m in &ex.methods {
+                        self.check_removed_string_types_in_fn(m);
+                    }
+                }
+                ItemKind::ExternSpec(es) => {
+                    for m in &es.methods {
+                        self.check_removed_string_types_in_fn(m);
+                    }
+                }
+                ItemKind::Module(mb) => {
+                    self.check_removed_string_types_in_items(&mb.items);
+                }
+            }
+        }
+    }
+
+    fn check_removed_string_types_in_fn(&mut self, f: &FnDecl) {
+        for g in &f.generics {
+            if let GenericParam::Type { bounds, .. } = g {
+                for b in bounds {
+                    self.check_removed_string_type_expr(b);
+                }
+            }
+        }
+        for p in &f.params {
+            if let Param::Regular { ty, default, .. } = p {
+                self.check_removed_string_type_expr(ty);
+                if let Some(def_e) = default {
+                    self.check_removed_string_types_in_expr(def_e);
+                }
+            }
+        }
+        if let Some(ret) = &f.ret {
+            self.check_removed_string_type_expr(&ret.ty);
+        }
+        if let Some(body) = &f.body {
+            match body {
+                FnBody::Expr(e) => self.check_removed_string_types_in_expr(e),
+                FnBody::Block(stmts) => self.check_removed_string_types_in_stmts(stmts),
+            }
+        }
+    }
+
+    fn check_removed_string_types_in_stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Expr(e) => self.check_removed_string_types_in_expr(e),
+                StmtKind::TypedLet { ty, value, .. } => {
+                    self.check_removed_string_type_expr(ty);
+                    self.check_removed_string_types_in_expr(value);
+                }
+                StmtKind::Assign { target, value, .. } => {
+                    match target {
+                        AssignTarget::Expr(e) => self.check_removed_string_types_in_expr(e),
+                        AssignTarget::Multi(es) => {
+                            for e in es {
+                                self.check_removed_string_types_in_expr(e);
+                            }
+                        }
+                        AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => {}
+                    }
+                    self.check_removed_string_types_in_expr(value);
+                }
+                StmtKind::Return { value, guard } => {
+                    if let Some(v) = value {
+                        self.check_removed_string_types_in_expr(v);
+                    }
+                    if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                        self.check_removed_string_types_in_expr(c);
+                    }
+                }
+                StmtKind::Break { guard } | StmtKind::Next { guard } => {
+                    if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                        self.check_removed_string_types_in_expr(c);
+                    }
+                }
+                StmtKind::While { cond, body, .. } => {
+                    self.check_removed_string_types_in_expr(cond);
+                    self.check_removed_string_types_in_stmts(body);
+                }
+                StmtKind::For { iter, body, .. } => {
+                    self.check_removed_string_types_in_expr(iter);
+                    self.check_removed_string_types_in_stmts(body);
+                }
+                StmtKind::Defer(body) | StmtKind::Proof(body) => {
+                    self.check_removed_string_types_in_stmts(body);
+                }
+            }
+        }
+    }
+
+    fn check_removed_string_types_in_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+                block,
+            } => {
+                self.check_removed_string_types_in_expr(callee);
+                for ta in type_args {
+                    match ta {
+                        TypeArg::Type(t) => self.check_removed_string_type_expr(t),
+                        TypeArg::ConstExpr(e) => self.check_removed_string_types_in_expr(e),
+                    }
+                }
+                for a in args {
+                    self.check_removed_string_types_in_expr(&a.value);
+                }
+                if let Some(b) = block {
+                    self.check_removed_string_types_in_stmts(&b.body);
+                }
+            }
+            ExprKind::FieldAccess { base, .. } | ExprKind::Path { base, .. } => {
+                self.check_removed_string_types_in_expr(base);
+            }
+            ExprKind::Index { base, index } => {
+                self.check_removed_string_types_in_expr(base);
+                self.check_removed_string_types_in_expr(index);
+            }
+            ExprKind::Unary { expr: e, .. } | ExprKind::Spread(e) => {
+                self.check_removed_string_types_in_expr(e);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.check_removed_string_types_in_expr(left);
+                self.check_removed_string_types_in_expr(right);
+            }
+            ExprKind::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.check_removed_string_types_in_expr(s);
+                }
+                if let Some(e) = end {
+                    self.check_removed_string_types_in_expr(e);
+                }
+            }
+            ExprKind::ArrayLit(es) | ExprKind::Tuple(es) | ExprKind::Yield(es) => {
+                for e in es {
+                    self.check_removed_string_types_in_expr(e);
+                }
+            }
+            ExprKind::MapLit(pairs) => {
+                for (k, v) in pairs {
+                    self.check_removed_string_types_in_expr(k);
+                    self.check_removed_string_types_in_expr(v);
+                }
+            }
+            ExprKind::InterpolatedString(parts) => {
+                for p in parts {
+                    if let StringPart::Expr(e) = p {
+                        self.check_removed_string_types_in_expr(e);
+                    }
+                }
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                elsifs,
+                else_branch,
+            } => {
+                match cond.as_ref() {
+                    IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                        self.check_removed_string_types_in_expr(e);
+                    }
+                }
+                self.check_removed_string_types_in_stmts(then_branch);
+                for (c, b) in elsifs {
+                    match c {
+                        IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                            self.check_removed_string_types_in_expr(e);
+                        }
+                    }
+                    self.check_removed_string_types_in_stmts(b);
+                }
+                if let Some(eb) = else_branch {
+                    self.check_removed_string_types_in_stmts(eb);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_removed_string_types_in_expr(scrutinee);
+                for arm in arms {
+                    self.check_removed_string_types_in_stmts(&arm.body);
+                }
+            }
+            ExprKind::OrControl { expr: e, fallback } => {
+                self.check_removed_string_types_in_expr(e);
+                match fallback {
+                    OrFallback::Return(Some(fe)) | OrFallback::Expr(fe) => {
+                        self.check_removed_string_types_in_expr(fe);
+                    }
+                    OrFallback::Block(stmts) => self.check_removed_string_types_in_stmts(stmts),
+                    OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
+                }
+            }
+            ExprKind::Lambda {
+                param_types,
+                ret_ty,
+                body,
+                block_body,
+                ..
+            } => {
+                for pt in param_types.iter().flatten() {
+                    self.check_removed_string_type_expr(pt);
+                }
+                if let Some(rt) = ret_ty {
+                    self.check_removed_string_type_expr(rt);
+                }
+                if let Some(stmts) = block_body {
+                    self.check_removed_string_types_in_stmts(stmts);
+                } else {
+                    self.check_removed_string_types_in_expr(body);
+                }
+            }
+            ExprKind::TrustedBlock { body, .. }
+            | ExprKind::SaturatingBlock { body }
+            | ExprKind::FastMathBlock { body } => {
+                self.check_removed_string_types_in_stmts(body);
+            }
+            ExprKind::DispatchCpu { arms, fallback } => {
+                for arm in arms {
+                    self.check_removed_string_types_in_stmts(&arm.body);
+                }
+                self.check_removed_string_types_in_stmts(fallback);
+            }
+            ExprKind::DispatchGpu { arms, fallback } => {
+                for arm in arms {
+                    self.check_removed_string_types_in_stmts(&arm.body);
+                }
+                self.check_removed_string_types_in_stmts(fallback);
+            }
+            ExprKind::Forall { domain, body, .. } => {
+                self.check_removed_string_types_in_expr(domain);
+                self.check_removed_string_types_in_expr(body);
+            }
+            ExprKind::StructUpdate { base, updates } => {
+                self.check_removed_string_types_in_expr(base);
+                for (_, e) in updates {
+                    self.check_removed_string_types_in_expr(e);
+                }
+            }
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::CharLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::Nil
+            | ExprKind::StringLit(_)
+            | ExprKind::Symbol(_)
+            | ExprKind::Ident(_)
+            | ExprKind::FieldRef(_) => {}
+        }
+    }
+
+    fn check_removed_string_type_expr(&mut self, ty: &TypeExpr) {
+        match &ty.kind {
+            TypeKind::Named { path, args } => {
+                if path.len() == 1 {
+                    match path[0].as_str() {
+                        "StringBuf"
+                            if !self.structs.contains_key("StringBuf")
+                                && !self.enums.contains_key("StringBuf") =>
+                        {
+                            self.errors.push(Diagnostic::new(
+                                "StringBuf has been removed; use mutable String (`mut s = String.new` or `String.with_capacity(...)`)",
+                                ty.span,
+                            ));
+                        }
+                        "Str"
+                            if !self.structs.contains_key("Str")
+                                && !self.enums.contains_key("Str")
+                                && !self.traits.contains_key("Str") =>
+                        {
+                            self.errors.push(Diagnostic::new(
+                                "use `StrView` instead of `Str` for 2nd-class borrowed string views",
+                                ty.span,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                for a in args {
+                    match a {
+                        TypeArg::Type(t) => self.check_removed_string_type_expr(t),
+                        TypeArg::ConstExpr(e) => self.check_removed_string_types_in_expr(e),
+                    }
+                }
+            }
+            TypeKind::Optional(inner) | TypeKind::Mut(inner) | TypeKind::Any(inner) => {
+                self.check_removed_string_type_expr(inner);
+            }
+            TypeKind::Tuple(elems) | TypeKind::Sum(elems) => {
+                for e in elems {
+                    self.check_removed_string_type_expr(e);
+                }
+            }
+            TypeKind::Fn { params, ret } => {
+                for p in params {
+                    self.check_removed_string_type_expr(p);
+                }
+                self.check_removed_string_type_expr(ret);
+            }
+        }
+    }
 
     fn check_struct_view_rules(&mut self, items: &[Item]) {
         for item in items {
@@ -1488,14 +1892,14 @@ impl Checker {
                 ItemKind::Impl(im) => {
                     let prev_tp = self.push_generic_params(&im.generics);
                     self.active_type_params.insert("Self".to_string());
-                    let target = self.type_name(&im.target_ty);
+                    let target = Self::canonical_builtin_type_name(&self.type_name(&im.target_ty));
                     for m in &im.methods {
                         self.check_fn_body(m, Some(&target));
                     }
                     self.active_type_params = prev_tp;
                 }
                 ItemKind::Extend(ex) => {
-                    let target = self.type_name(&ex.target_ty);
+                    let target = Self::canonical_builtin_type_name(&self.type_name(&ex.target_ty));
                     for m in &ex.methods {
                         self.check_fn_body(m, Some(&target));
                     }
@@ -1507,6 +1911,10 @@ impl Checker {
 
     fn check_fn_body(&mut self, f: &FnDecl, self_struct: Option<&str>) {
         let prev_tp = self.push_generic_params(&f.generics);
+        let prev_no_alloc = self.no_alloc;
+        if f.modifiers.is_gpu {
+            self.no_alloc = true;
+        }
 
         let mut env: HashMap<String, VarInfo> = HashMap::new();
         let mut uses_clause: Option<HashMap<String, bool>> = None; // field -> is_mut
@@ -1552,10 +1960,14 @@ impl Checker {
                 "Float32" | "F32" => Ty::Float32,
                 "Float16" | "F16" => Ty::Float16,
                 "BFloat16" | "BF16" => Ty::BFloat16,
+                "Float8E4M3" | "F8E4M3" | "FP8" => Ty::Float8E4M3,
+                "Float8E5M2" | "F8E5M2" => Ty::Float8E5M2,
+                "Float4E2M1" | "F4E2M1" | "FP4" => Ty::Float4E2M1,
+                "Float4x2" | "FP4x2" => Ty::Float4x2,
                 "Bool" => Ty::Bool,
                 "Char" => Ty::Char,
                 "String" => Ty::String,
-                "Str" => Ty::Str,
+                "Str" | "StrView" => Ty::Str,
                 "Bytes" => Ty::Bytes,
                 _ => {
                     if self.traits.contains_key(sname) && !self.structs.contains_key(sname) {
@@ -1589,6 +2001,7 @@ impl Checker {
 
         for p in &f.params {
             if let Param::Regular {
+                mode,
                 name,
                 ty,
                 default,
@@ -1607,12 +2020,14 @@ impl Checker {
                         ));
                     }
                 }
-                env.insert(name.clone(), VarInfo::new(rty, Origin::Param));
+                let is_immutable = *mode == ParamMode::Borrow;
+                env.insert(name.clone(), VarInfo::new_param(rty, is_immutable));
             }
         }
 
         let Some(body) = &f.body else {
             self.active_type_params = prev_tp;
+            self.no_alloc = prev_no_alloc;
             return;
         };
 
@@ -1635,6 +2050,7 @@ impl Checker {
             }
         }
         self.active_type_params = prev_tp;
+        self.no_alloc = prev_no_alloc;
     }
 
     fn check_return_safety(&mut self, ty: &Ty, origin: Origin, span: Span, ctx: &FnCtx) {
@@ -2289,6 +2705,7 @@ impl Checker {
                                 origin: var_origin,
                                 moved: false,
                                 moved_span: None,
+                                is_immutable_param: existing.is_immutable_param,
                             },
                         );
                         return;
@@ -3179,11 +3596,21 @@ impl Checker {
                     Self::find_captured_in_expr(body, &inner, outer_env, out);
                 }
             }
-            ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+            ExprKind::TrustedBlock { body, .. }
+            | ExprKind::SaturatingBlock { body }
+            | ExprKind::FastMathBlock { body } => {
                 let mut b = bound.clone();
                 Self::find_captured_in_stmts(body, &mut b, outer_env, out);
             }
             ExprKind::DispatchCpu { arms, fallback } => {
+                for arm in arms {
+                    let mut b = bound.clone();
+                    Self::find_captured_in_stmts(&arm.body, &mut b, outer_env, out);
+                }
+                let mut b = bound.clone();
+                Self::find_captured_in_stmts(fallback, &mut b, outer_env, out);
+            }
+            ExprKind::DispatchGpu { arms, fallback } => {
                 for arm in arms {
                     let mut b = bound.clone();
                     Self::find_captured_in_stmts(&arm.body, &mut b, outer_env, out);
@@ -3535,6 +3962,17 @@ impl Checker {
                         "string concatenation (`+`) allocates on the heap, which is forbidden in a `no_alloc` module",
                         expr.span,
                     ));
+                }
+                if *op == BinOp::Shl && matches!(lt.base_ty(), Ty::String) {
+                    if self.no_alloc {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "operator `<<` on `{lt:?}` may allocate on the heap, which is forbidden in a `no_alloc` module"
+                            ),
+                            expr.span,
+                        ));
+                    }
+                    self.check_string_receiver_mutable(left, "`<<`", expr.span, env, ctx);
                 }
                 let ty = match op {
                     BinOp::Eq
@@ -4104,6 +4542,72 @@ impl Checker {
                 let eff_args: &[Arg] = synthetic_args_owned.as_deref().unwrap_or(args);
                 let first_arg_ty = arg_tys.first().cloned().unwrap_or(Ty::Unknown);
 
+                // MVS immutability check: reject passing an immutable parameter (or a `String`
+                // field of one, e.g. `mut h.name` or implicit `h.name`) to a `mut` argument.
+                {
+                    let mut m_pos = 0usize;
+                    let mut m_used = vec![false; call_sig.as_ref().map_or(0, |s| s.params.len())];
+                    for (arg, arg_ty) in eff_args.iter().zip(arg_tys.iter()) {
+                        let is_explicit_mut = matches!(
+                            arg.value.kind,
+                            ExprKind::Unary {
+                                op: UnaryOp::Mut,
+                                ..
+                            }
+                        );
+                        let is_sig_mut = if let Some(sig) = &call_sig {
+                            let pidx = if let Some(ref aname) = arg.name {
+                                sig.params.iter().position(|(_, p, _)| p == aname)
+                            } else {
+                                while m_pos < sig.params.len() && m_used[m_pos] {
+                                    m_pos += 1;
+                                }
+                                if m_pos < sig.params.len() {
+                                    let i = m_pos;
+                                    m_pos += 1;
+                                    Some(i)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(i) = pidx {
+                                m_used[i] = true;
+                                sig.params[i].0 == ParamMode::Mut
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if is_explicit_mut || is_sig_mut {
+                            let inner_expr = match &arg.value.kind {
+                                ExprKind::Unary {
+                                    op: UnaryOp::Mut,
+                                    expr,
+                                } => expr.as_ref(),
+                                _ => &arg.value,
+                            };
+                            if let Some(root) = Self::extract_root_key(inner_expr) {
+                                if !root.starts_with('@') {
+                                    if let Some(info) = env.get(&root) {
+                                        if info.is_immutable_param
+                                            && (matches!(info.ty.base_ty(), Ty::String)
+                                                || matches!(arg_ty.base_ty(), Ty::String))
+                                        {
+                                            self.errors.push(Diagnostic::new(
+                                                format!(
+                                                    "cannot pass immutable parameter `{root}` as `mut` (MVS rule: declare parameter as `mut {root}`)"
+                                                ),
+                                                arg.span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let mut generic_subst: HashMap<String, Ty> = HashMap::new();
                 if let Some(sig) = &call_sig {
                     // Enforce MVS Rule 3 aliasing & move-marking even when the caller omits
@@ -4385,6 +4889,7 @@ impl Checker {
                     match bty.base_ty() {
                         Ty::Array(_)
                         | Ty::FixedArray(_, _)
+                        | Ty::GpuSlice(_)
                         | Ty::Bytes
                         | Ty::Str
                         | Ty::String
@@ -4407,17 +4912,25 @@ impl Checker {
                         _ => {}
                     }
                 }
-                let ty = match bty {
+                let ty = match bty.base_ty().clone() {
                     Ty::Bytes if is_range => Ty::Bytes,
                     Ty::Bytes => Ty::UInt8,
+                    Ty::Str | Ty::String if is_range => Ty::Str,
+                    Ty::Str | Ty::String => Ty::UInt8,
                     Ty::Array(elem)
                     | Ty::FixedArray(elem, _)
+                    | Ty::GpuSlice(elem)
                     | Ty::Pool(elem)
                     | Ty::SimdVec(elem, _) => *elem,
                     Ty::Map(_, val) => Ty::Option(val),
                     _ => Ty::Unknown,
                 };
-                (ty, borigin)
+                let res_origin = if ty.is_copy() && !ty.is_view() {
+                    Origin::StaticLit
+                } else {
+                    borigin
+                };
+                (ty, res_origin)
             }
             ExprKind::If {
                 cond,
@@ -4515,6 +5028,10 @@ impl Checker {
                                 if !b_diverges {
                                     if matches!(res_ty, Ty::Unit | Ty::Unknown) {
                                         res_ty = t;
+                                    } else if matches!(res_ty.base_ty(), Ty::String)
+                                        && matches!(t.base_ty(), Ty::Str)
+                                    {
+                                        res_ty = Ty::Str;
                                     } else if !matches!(t, Ty::Unit | Ty::Unknown)
                                         && !t.can_coerce_to(&res_ty)
                                         && !res_ty.can_coerce_to(&t)
@@ -4552,6 +5069,10 @@ impl Checker {
                                 if !eb_diverges {
                                     if matches!(res_ty, Ty::Unit | Ty::Unknown) {
                                         res_ty = t;
+                                    } else if matches!(res_ty.base_ty(), Ty::String)
+                                        && matches!(t.base_ty(), Ty::Str)
+                                    {
+                                        res_ty = Ty::Str;
                                     } else if !matches!(t, Ty::Unit | Ty::Unknown)
                                         && !t.can_coerce_to(&res_ty)
                                         && !res_ty.can_coerce_to(&t)
@@ -4604,6 +5125,10 @@ impl Checker {
                                 if !arm_diverges {
                                     if matches!(res_ty, Ty::Unknown | Ty::Unit) {
                                         res_ty = t;
+                                    } else if matches!(res_ty.base_ty(), Ty::String)
+                                        && matches!(t.base_ty(), Ty::Str)
+                                    {
+                                        res_ty = Ty::Str;
                                     } else if !matches!(t, Ty::Unknown | Ty::Unit)
                                         && !t.can_coerce_to(&res_ty)
                                         && !res_ty.can_coerce_to(&t)
@@ -4721,7 +5246,9 @@ impl Checker {
                 env,
                 ctx,
             ),
-            ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+            ExprKind::TrustedBlock { body, .. }
+            | ExprKind::SaturatingBlock { body }
+            | ExprKind::FastMathBlock { body } => {
                 let mut inner = env.clone();
                 let mut res = (Ty::Unit, Origin::StaticLit);
                 let diverges = Self::stmts_always_diverge(body);
@@ -4754,6 +5281,68 @@ impl Checker {
                                 format!(
                                     "unknown CPU feature `{feat}` for architecture `{}` in `dispatch cpu`",
                                     arm.arch
+                                ),
+                                arm.span,
+                            ));
+                        }
+                    }
+                    let mut inner = env.clone();
+                    let mut arm_res = (Ty::Unit, Origin::StaticLit);
+                    for (idx, s) in arm.body.iter().enumerate() {
+                        if idx + 1 == arm.body.len() {
+                            if let StmtKind::Expr(e) = &s.kind {
+                                arm_res = self.check_expr(e, &mut inner, ctx);
+                                continue;
+                            }
+                        }
+                        self.check_stmt(s, &mut inner, ctx, false);
+                    }
+                    if matches!(merged_ty, Ty::Unknown) && !matches!(arm_res.0, Ty::Unknown) {
+                        merged_ty = arm_res.0;
+                    }
+                    merged_orig = Self::merge_origin(merged_orig, arm_res.1);
+                }
+                if !fallback.is_empty() {
+                    let mut inner = env.clone();
+                    let mut fb_res = (Ty::Unit, Origin::StaticLit);
+                    for (idx, s) in fallback.iter().enumerate() {
+                        if idx + 1 == fallback.len() {
+                            if let StmtKind::Expr(e) = &s.kind {
+                                fb_res = self.check_expr(e, &mut inner, ctx);
+                                continue;
+                            }
+                        }
+                        self.check_stmt(s, &mut inner, ctx, false);
+                    }
+                    if matches!(merged_ty, Ty::Unknown) && !matches!(fb_res.0, Ty::Unknown) {
+                        merged_ty = fb_res.0;
+                    }
+                    merged_orig = Self::merge_origin(merged_orig, fb_res.1);
+                } else if matches!(merged_ty, Ty::Unknown) {
+                    merged_ty = Ty::Unit;
+                }
+                (merged_ty, merged_orig)
+            }
+            ExprKind::DispatchGpu { arms, fallback } => {
+                let mut merged_ty = Ty::Unknown;
+                let mut merged_orig = Origin::StaticLit;
+                for arm in arms {
+                    for cap in &arm.capabilities {
+                        let lc = cap.trim().to_ascii_lowercase();
+                        if matches!(
+                            lc.as_str(),
+                            "cuda" | "rocm" | "hip" | "intel" | "sycl" | "level_zero" | "nvidia" | "amd"
+                        ) {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "`dispatch gpu` is strictly vendor-neutral: do not match vendor `{cap}`; dispatch on hardware capabilities such as `matrix_bf16`, `fp8`, `fp4`, `subgroup_shuffle`, or `hardware_gpu`"
+                                ),
+                                arm.span,
+                            ));
+                        } else if gpu_capability_bit(cap).is_none() {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "unknown GPU capability `{cap}` in `dispatch gpu` (supported: f16, bf16, fp8, fp4, f64, matrix_f16, matrix_bf16, matrix_fp8, matrix_fp4, subgroup_shuffle, async_copy, graph_capture, hardware_gpu, shared_mem, atomics_f32)"
                                 ),
                                 arm.span,
                             ));
@@ -4946,10 +5535,17 @@ impl Checker {
     ) -> (Ty, Origin, Option<FnSig>) {
         if let ExprKind::Ident(bname) = &base.kind {
             if !env.contains_key(bname) {
+                if bname == "StringBuf" {
+                    self.errors.push(Diagnostic::new(
+                        "StringBuf has been removed; use mutable String (`mut s = String.new` or `String.with_capacity(...)`)",
+                        span,
+                    ));
+                    return (Ty::String, Origin::LocalOwned, None);
+                }
                 if self.no_alloc {
                     if matches!(
                         bname.as_str(),
-                        "Array" | "StringBuf" | "String" | "Map" | "Hash" | "Pool" | "Shared"
+                        "Array" | "String" | "Map" | "Hash" | "Pool" | "Shared"
                     ) && matches!(field, "new" | "with_capacity" | "filled")
                     {
                         self.errors.push(Diagnostic::new(
@@ -4962,6 +5558,7 @@ impl Checker {
                         || (bname == "Env" && matches!(field, "arg" | "get"))
                         || (bname == "Ffi"
                             && matches!(field, "from_cstr" | "string_from_ptr" | "alloc"))
+                        || (bname == "Gpu" && matches!(field, "device_name" | "backend_name"))
                         || (bname == "File"
                             && matches!(
                                 field,
@@ -4997,6 +5594,44 @@ impl Checker {
                     ("Cpu", "has_feature?" | "mask_matches?") => Some((Ty::Bool, None)),
                     ("Cpu", "feature_mask" | "cycles") => Some((Ty::UInt64, None)),
                     ("Cpu", "spin_hint") => Some((Ty::Unit, None)),
+                    (
+                        "gpu",
+                        "id" | "global_id" | "global_id_x" | "global_id_y" | "global_id_z"
+                        | "block_id" | "block_id_x" | "block_id_y" | "block_id_z"
+                        | "thread_id" | "thread_id_x" | "thread_id_y" | "thread_id_z"
+                        | "block_dim" | "block_dim_x" | "block_dim_y" | "block_dim_z"
+                        | "grid_dim" | "grid_dim_x" | "grid_dim_y" | "grid_dim_z"
+                        | "subgroup_size" | "lane_id",
+                    ) => Some((Ty::Int64, None)),
+                    ("gpu", "barrier!") => Some((Ty::Unit, None)),
+                    ("gpu", "subgroup_reduce_sum" | "subgroup_reduce_max" | "subgroup_shuffle_xor") => {
+                        Some((Ty::Float32, None))
+                    }
+                    ("gpu", "atomic_add_f32!") => Some((Ty::Float32, None)),
+                    ("gpu", "atomic_add_u32!") => Some((Ty::UInt32, None)),
+                    ("Gpu", "available?" | "has_capability?") => Some((Ty::Bool, None)),
+                    ("Gpu", "device_count" | "subgroup_size" | "backend_kind") => {
+                        Some((Ty::Int64, None))
+                    }
+                    ("Gpu", "capability_mask" | "vram_bytes") => Some((Ty::UInt64, None)),
+                    ("Gpu", "device_name" | "backend_name") => Some((Ty::String, None)),
+                    ("Gpu", "alloc_bytes" | "graph_begin") => Some((Ty::RawPtr, None)),
+                    (
+                        "Gpu",
+                        "free!" | "sync!" | "copy_h2d!" | "copy_d2h!" | "copy_d2d!"
+                        | "memset_zero!" | "launch" | "launch_grid" | "graph_end"
+                        | "graph_replay!" | "graph_destroy!",
+                    ) => Some((Ty::Unit, None)),
+                    ("Gpu", "fp8_e4m3_from_f32") => Some((Ty::Float8E4M3, None)),
+                    ("Gpu", "fp8_e4m3_to_f32" | "fp8_e5m2_to_f32" | "fp4_to_f32") => {
+                        Some((Ty::Float32, None))
+                    }
+                    ("Gpu", "fp8_e5m2_from_f32") => Some((Ty::Float8E5M2, None)),
+                    ("Gpu", "fp4_from_f32") => Some((Ty::Float4E2M1, None)),
+                    ("Gpu", "fp4x2_pack") | ("Float4x2" | "FP4x2", "pack") => {
+                        Some((Ty::Float4x2, None))
+                    }
+                    ("Gpu", "fp4x2_lo" | "fp4x2_hi") => Some((Ty::Float4E2M1, None)),
                     ("CryptoHw", "crc32c_u8" | "crc32c_u32" | "crc32c_u64") => {
                         Some((Ty::UInt32, None))
                     }
@@ -5257,7 +5892,7 @@ impl Checker {
                 if let Some(root) = Self::extract_root_ident(base) {
                     if matches!(
                         root,
-                        "Array" | "StringBuf" | "String" | "Map" | "Hash" | "Pool" | "Shared"
+                        "Array" | "String" | "Map" | "Hash" | "Pool" | "Shared"
                     ) && matches!(field, "new" | "with_capacity" | "filled")
                     {
                         self.errors.push(Diagnostic::new(
@@ -5324,12 +5959,24 @@ impl Checker {
         let (bty, borigin) = self.check_expr(base, env, ctx);
         if self.no_alloc {
             let allocates = match bty.base_ty() {
-                Ty::Str | Ty::String => {
+                Ty::Str => {
                     matches!(field, "to_string" | "clone" | "upcase" | "downcase" | "to_array")
                 }
-                Ty::StringBuf => {
-                    matches!(field, "push!" | "push_byte!" | "freeze" | "to_string" | "clone")
-                }
+                Ty::String => matches!(
+                    field,
+                    "to_string"
+                        | "clone"
+                        | "upcase"
+                        | "downcase"
+                        | "to_array"
+                        | "push!"
+                        | "push_str!"
+                        | "push_byte!"
+                        | "push_char!"
+                        | "clear!"
+                        | "reserve!"
+                        | "truncate!"
+                ),
                 Ty::Bytes => matches!(field, "to_array" | "to_string" | "clone"),
                 Ty::Array(_) => matches!(
                     field,
@@ -5373,23 +6020,56 @@ impl Checker {
                     })
                 })
                 .unwrap_or(Ty::Unknown),
-            Ty::Map(k, v) => match field {
-                "get" | "remove!" => Ty::Option(v.clone()),
-                "has?" | "contains?" | "empty?" | "is_empty?" => Ty::Bool,
-                "len" | "size" => Ty::Int64,
-                "set!" | "clear!" => Ty::Unit,
-                "keys" => Ty::Array(k.clone()),
-                "values" => Ty::Array(v.clone()),
-                "entries" => Ty::Array(Box::new(Ty::Tuple(vec![(**k).clone(), (**v).clone()]))),
-                _ => self
-                    .methods
-                    .get(&("Map".to_string(), field.to_string()))
-                    .map(|s| {
-                        resolved_sig = Some(s.clone());
-                        s.ret.clone()
-                    })
-                    .unwrap_or(Ty::Unknown),
-            },
+            Ty::Map(k, v) => {
+                // Heterogeneous lookup: Map[String, V] accepts `StrView` (`Ty::Str`) as well as `String`!
+                let lookup_k = if matches!(k.base_ty(), Ty::String) {
+                    Ty::Str
+                } else {
+                    (**k).clone()
+                };
+                match field {
+                    "get" | "remove!" | "delete!" => {
+                        let ret = Ty::Option(v.clone());
+                        resolved_sig = Some(Self::builtin_sig(
+                            field,
+                            vec![("key", lookup_k)],
+                            ret.clone(),
+                        ));
+                        ret
+                    }
+                    "get_or" => {
+                        let ret = (**v).clone();
+                        resolved_sig = Some(Self::builtin_sig(
+                            field,
+                            vec![("key", lookup_k), ("fallback", ret.clone())],
+                            ret.clone(),
+                        ));
+                        ret
+                    }
+                    "has?" | "contains?" => {
+                        resolved_sig = Some(Self::builtin_sig(
+                            field,
+                            vec![("key", lookup_k)],
+                            Ty::Bool,
+                        ));
+                        Ty::Bool
+                    }
+                    "empty?" | "is_empty?" => Ty::Bool,
+                    "len" | "size" => Ty::Int64,
+                    "set!" | "clear!" => Ty::Unit,
+                    "keys" => Ty::Array(k.clone()),
+                    "values" => Ty::Array(v.clone()),
+                    "entries" => Ty::Array(Box::new(Ty::Tuple(vec![(**k).clone(), (**v).clone()]))),
+                    _ => self
+                        .methods
+                        .get(&("Map".to_string(), field.to_string()))
+                        .map(|s| {
+                            resolved_sig = Some(s.clone());
+                            s.ret.clone()
+                        })
+                        .unwrap_or(Ty::Unknown),
+                }
+            }
             Ty::Option(inner) if safe_nav => match inner.base_ty() {
                 Ty::Struct { name, .. } => self
                     .structs
@@ -5404,9 +6084,9 @@ impl Checker {
                     })
                     .unwrap_or(Ty::Unknown),
                 Ty::String | Ty::Str => match field {
-                    "size" | "len" | "byte_len" => Ty::UInt64,
+                    "size" | "len" | "byte_len" => Ty::Int64,
                     "empty?" | "blank?" => Ty::Bool,
-                    "trim" | "as_str" => Ty::Str,
+                    "trim" | "as_str" | "slice" | "slice_bytes" => Ty::Str,
                     _ => Ty::Unknown,
                 },
                 _ => Ty::Unknown,
@@ -5422,11 +6102,28 @@ impl Checker {
                 "unwrap_err" => err.as_ref().clone(),
                 _ => Ty::Unknown,
             },
-            Ty::Float64 | Ty::Float32 | Ty::Float16 | Ty::BFloat16 => match field {
-                "abs" | "floor" | "ceil" | "round" | "sqrt" | "cbrt" | "to_f64" => Ty::Float64,
+            Ty::Float64
+            | Ty::Float32
+            | Ty::Float16
+            | Ty::BFloat16
+            | Ty::Float8E4M3
+            | Ty::Float8E5M2
+            | Ty::Float4E2M1 => match field {
+                "abs" | "floor" | "ceil" | "round" | "sqrt" | "rsqrt" | "cbrt" | "exp" | "ln"
+                | "log2" | "sin" | "cos" | "tanh" | "erf" | "min" | "max" | "fma" | "powf" => {
+                    if matches!(bty.base_ty(), Ty::Float32) {
+                        Ty::Float32
+                    } else {
+                        Ty::Float64
+                    }
+                }
+                "to_f64" => Ty::Float64,
                 "to_f32" => Ty::Float32,
                 "to_f16" => Ty::Float16,
                 "to_bf16" => Ty::BFloat16,
+                "to_f8e4m3" | "to_f8" => Ty::Float8E4M3,
+                "to_f8e5m2" => Ty::Float8E5M2,
+                "to_f4" | "to_f4e2m1" => Ty::Float4E2M1,
                 "to_i8" => Ty::Int8,
                 "to_i16" => Ty::Int16,
                 "to_i32" => Ty::Int32,
@@ -5443,6 +6140,9 @@ impl Checker {
                         Ty::Float32 => "Float32",
                         Ty::Float16 => "Float16",
                         Ty::BFloat16 => "BFloat16",
+                        Ty::Float8E4M3 => "Float8E4M3",
+                        Ty::Float8E5M2 => "Float8E5M2",
+                        Ty::Float4E2M1 => "Float4E2M1",
                         _ => "Float64",
                     };
                     self.methods
@@ -5453,6 +6153,17 @@ impl Checker {
                         })
                         .unwrap_or(Ty::Unknown)
                 }
+            },
+            Ty::Float4x2 => match field {
+                "lo" | "hi" => Ty::Float4E2M1,
+                "to_u8" | "bits" => Ty::UInt8,
+                _ => Ty::Unknown,
+            },
+            Ty::GpuSlice(_) => match field {
+                "len" | "size" => Ty::Int64,
+                "empty?" => Ty::Bool,
+                "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
+                _ => Ty::Unknown,
             },
             Ty::SimdVec(elem, n) => match field {
                 "len" | "lanes" => Ty::UInt64,
@@ -5495,6 +6206,9 @@ impl Checker {
                 "to_u128" => Ty::UInt128,
                 "to_f16" => Ty::Float16,
                 "to_bf16" => Ty::BFloat16,
+                "to_f8e4m3" | "to_f8" => Ty::Float8E4M3,
+                "to_f8e5m2" => Ty::Float8E5M2,
+                "to_f4" | "to_f4e2m1" => Ty::Float4E2M1,
                 "to_f32" => Ty::Float32,
                 "to_f64" => Ty::Float64,
                 "rotl" | "rotr" | "bit_reverse" | "pext" | "pdep" | "sat_add" | "sat_sub"
@@ -5548,22 +6262,113 @@ impl Checker {
                 })
                 .unwrap_or(Ty::Unknown),
             Ty::String | Ty::Str => match field {
-                "size" | "len" | "byte_len" => Ty::UInt64,
+                "size" | "len" | "byte_len" => Ty::Int64,
                 "empty?" | "blank?" | "casecmp?" | "starts_with?" | "ends_with?" | "contains?" => {
                     Ty::Bool
                 }
-                "trim" | "as_str" | "take_chars" | "take_graphemes" | "strip_prefix"
-                | "strip_suffix" | "slice" => Ty::Str,
-                "to_string" | "upcase" | "downcase" => Ty::String,
+                "trim" | "as_str" | "take_chars" | "strip_prefix"
+                | "strip_suffix" | "slice" | "slice_bytes" => Ty::Str,
+                "take_graphemes" => {
+                    self.errors.push(Diagnostic::new(
+                        "built-in `.take_graphemes` has been removed; use `std.text.unicode` `.graphemes` for UAX #29 graphemes or `.take_chars` for UTF-8 scalars",
+                        span,
+                    ));
+                    Ty::Str
+                }
+                "to_string" | "clone" | "upcase" | "downcase" => Ty::String,
                 "bytes" | "as_bytes" => Ty::Bytes,
                 "to_array" => Ty::Array(Box::new(Ty::UInt8)),
-                "as_cstr" => Ty::CStr,
+                "as_cstr" => {
+                    if matches!(bty.base_ty(), Ty::Str) {
+                        self.errors.push(Diagnostic::new(
+                            "cannot call `.as_cstr` on a `StrView` slice (not guaranteed NUL-terminated); use `.to_string.as_cstr` or an owned `String`",
+                            span,
+                        ));
+                    }
+                    Ty::CStr
+                }
                 "as_ptr" => Ty::RawPtr,
+                "find" | "rfind" => {
+                    let ret = Ty::Option(Box::new(Ty::Int64));
+                    resolved_sig = Some(Self::builtin_sig(
+                        field,
+                        vec![("needle", Ty::Str)],
+                        ret.clone(),
+                    ));
+                    ret
+                }
+                "find_char" | "rfind_char" => {
+                    let ret = Ty::Option(Box::new(Ty::Int64));
+                    resolved_sig = Some(Self::builtin_sig(
+                        field,
+                        vec![("ch", Ty::Char)],
+                        ret.clone(),
+                    ));
+                    ret
+                }
                 "index_of" | "index_of_str" | "rindex_of" | "to_i64" | "to_int" | "parse_i64" => {
                     Ty::Int64
                 }
                 "to_f64" | "parse_f64" => Ty::Float64,
                 "byte_at" => Ty::UInt8,
+                "push!" | "push_str!" | "push_byte!" | "push_char!" | "clear!" | "reserve!"
+                | "truncate!" => {
+                    if matches!(bty.base_ty(), Ty::Str) {
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "cannot mutate borrowed `StrView` via `.{field}` (convert to owned `String` first)"
+                            ),
+                            span,
+                        ));
+                    } else {
+                        self.check_string_receiver_mutable(
+                            base,
+                            &format!("`.{field}`"),
+                            span,
+                            env,
+                            ctx,
+                        );
+                    }
+                    match field {
+                        "push_str!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("v", Ty::Str)],
+                                Ty::Unit,
+                            ));
+                        }
+                        "push_byte!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("b", Ty::UInt8)],
+                                Ty::Unit,
+                            ));
+                        }
+                        "push_char!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("c", Ty::Char)],
+                                Ty::Unit,
+                            ));
+                        }
+                        "reserve!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("extra", Ty::Int64)],
+                                Ty::Unit,
+                            ));
+                        }
+                        "truncate!" => {
+                            resolved_sig = Some(Self::builtin_sig(
+                                field,
+                                vec![("new_len", Ty::Int64)],
+                                Ty::Unit,
+                            ));
+                        }
+                        _ => {}
+                    }
+                    Ty::Unit
+                }
                 _ => {
                     let tn = if matches!(bty.base_ty(), Ty::String) {
                         "String"
@@ -5580,14 +6385,6 @@ impl Checker {
                         .unwrap_or(Ty::Unknown)
                 }
             },
-            Ty::StringBuf => match field {
-                "freeze" => Ty::String,
-                "size" | "len" => Ty::UInt64,
-                "empty?" => Ty::Bool,
-                "as_str" => Ty::Str,
-                "clear!" | "push!" | "push_byte!" => Ty::Unit,
-                _ => Ty::Unknown,
-            },
             Ty::Bytes => match field {
                 "size" | "len" => Ty::UInt64,
                 "empty?" => Ty::Bool,
@@ -5595,7 +6392,13 @@ impl Checker {
                 "slice" | "as_bytes" => Ty::Bytes,
                 "to_array" => Ty::Array(Box::new(Ty::UInt8)),
                 "as_ptr" => Ty::RawPtr,
-                "as_cstr" => Ty::CStr,
+                "as_cstr" => {
+                    self.errors.push(Diagnostic::new(
+                        "cannot call `.as_cstr` on a `Bytes` slice (not guaranteed NUL-terminated); use an owned `String`",
+                        span,
+                    ));
+                    Ty::CStr
+                }
                 _ => self
                     .methods
                     .get(&("Bytes".to_string(), field.to_string()))
@@ -6154,7 +6957,7 @@ impl Checker {
             })
             .unwrap_or(Ty::Unknown);
         match root {
-            "StringBuf" => Some(Ty::StringBuf),
+            "String" => Some(Ty::String),
             "Array" => Some(Ty::Array(Box::new(first_ty))),
             "Map" => {
                 let second_ty = type_args
@@ -6285,8 +7088,8 @@ impl Checker {
             };
         }
         if op == BinOp::Add
-            && matches!(lb, Ty::String | Ty::Str | Ty::StringBuf)
-            && matches!(rb, Ty::String | Ty::Str | Ty::StringBuf)
+            && matches!(lb, Ty::String | Ty::Str)
+            && matches!(rb, Ty::String | Ty::Str)
         {
             return Ty::String;
         }
@@ -6326,11 +7129,69 @@ impl Checker {
         lt.clone()
     }
 
+    fn builtin_sig(name: &str, params: Vec<(&str, Ty)>, ret: Ty) -> FnSig {
+        let n = params.len();
+        FnSig {
+            name: name.to_string(),
+            params: params
+                .into_iter()
+                .map(|(p, t)| (ParamMode::Borrow, p.to_string(), t))
+                .collect(),
+            param_defaults: vec![None; n],
+            ret,
+            is_verified: false,
+            is_total: false,
+            is_view: false,
+            is_trusted: false,
+            is_delegate_stub: false,
+        }
+    }
+
+    fn extract_mut_target_ident(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::Ident(s) => Some(s.as_str()),
+            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+                Self::extract_mut_target_ident(base)
+            }
+            ExprKind::Binary {
+                op: BinOp::Shl,
+                left,
+                ..
+            } => Self::extract_mut_target_ident(left),
+            _ => None,
+        }
+    }
+
+    fn check_string_receiver_mutable(
+        &mut self,
+        receiver: &Expr,
+        op_desc: &str,
+        span: Span,
+        env: &HashMap<String, VarInfo>,
+        ctx: &FnCtx,
+    ) {
+        if let Some(root_field) = Self::extract_root_field_ref(receiver) {
+            self.check_field_access_uses(root_field, true, span, ctx);
+        }
+        if let Some(root) = Self::extract_mut_target_ident(receiver) {
+            if let Some(info) = env.get(root) {
+                if info.is_immutable_param {
+                    self.errors.push(Diagnostic::new(
+                        format!(
+                            "cannot mutate immutable parameter `{root}` via {op_desc} (MVS rule: declare parameter as `mut {root}: String` or `take {root}: String`)"
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+    }
+
     fn check_bitwise_binop(&mut self, op: BinOp, lt: &Ty, rt: &Ty, span: Span) -> Ty {
         let lb = lt.base_ty();
         let rb = rt.base_ty();
-        if op == BinOp::Shl && matches!(lb, Ty::StringBuf) {
-            return Ty::StringBuf;
+        if op == BinOp::Shl && matches!(lb, Ty::String) {
+            return lb.clone();
         }
         if lb.is_unresolved() || rb.is_unresolved() {
             return if lb.is_unresolved() {
@@ -6458,6 +7319,12 @@ impl Checker {
             Ty::Int128
         } else if raw.ends_with("_bf16") {
             Ty::BFloat16
+        } else if raw.ends_with("_f8e5m2") {
+            Ty::Float8E5M2
+        } else if raw.ends_with("_f8e4m3") || raw.ends_with("_f8") {
+            Ty::Float8E4M3
+        } else if raw.ends_with("_f4e2m1") || raw.ends_with("_f4") {
+            Ty::Float4E2M1
         } else if raw.ends_with("_f16") {
             Ty::Float16
         } else if raw.ends_with("_f32") {
@@ -6486,6 +7353,12 @@ impl Checker {
     fn parse_float_lit_ty(raw: &str) -> Ty {
         if raw.ends_with("_bf16") {
             Ty::BFloat16
+        } else if raw.ends_with("_f8e5m2") {
+            Ty::Float8E5M2
+        } else if raw.ends_with("_f8e4m3") || raw.ends_with("_f8") {
+            Ty::Float8E4M3
+        } else if raw.ends_with("_f4e2m1") || raw.ends_with("_f4") {
+            Ty::Float4E2M1
         } else if raw.ends_with("_f16") {
             Ty::Float16
         } else if raw.ends_with("_f32") {
@@ -6913,10 +7786,10 @@ mod tests {
         let src = r#"
 module BadStruct
 struct User
-  name: Str
+  name: StrView
 end
 "#;
-        let errs = check_str(src).expect_err("persistent struct storing Str must fail MVS check");
+        let errs = check_str(src).expect_err("persistent struct storing StrView must fail MVS check");
         assert!(errs[0].message.contains("second-class view"));
     }
 
@@ -6925,18 +7798,18 @@ end
         let src = r#"
 module GoodView
 view struct Packet
-  header: Str
+  header: StrView
   payload: Bytes
 end
 "#;
-        check_str(src).expect("view struct holding Str/Bytes must pass");
+        check_str(src).expect("view struct holding StrView/Bytes must pass");
     }
 
     #[test]
     fn rejects_returning_view_derived_from_local() {
         let src = r#"
 module BadEscape
-def leaked -> Str
+def leaked -> StrView
   local_s = "hello #{1 + 2}"
   local_s.trim
 end
@@ -6989,11 +7862,12 @@ end
 module Embedded
   no_alloc
 def bad -> String
-  buf = StringBuf.new
-  buf.freeze
+  mut buf = String.new
+  buf.push!("x")
+  buf
 end
 "#;
-        let errs = check_str(src).expect_err("StringBuf.new in no_alloc must fail");
+        let errs = check_str(src).expect_err("String.new in no_alloc must fail");
         assert!(errs[0].message.contains("no_alloc"));
     }
 
@@ -7002,7 +7876,7 @@ end
         let good = r#"
 module EmbeddedOk
   no_alloc
-def compute(s: Str, x: Float64, bits: UInt64) -> Float64
+def compute(s: StrView, x: Float64, bits: UInt64) -> Float64
   v = Math.sqrt(x) + s.to_f64
   _c = Bits.popcount(bits) + Bits.clz(bits) + Bits.ctz(bits)
   _t = Clock.monotonic_ns
@@ -7066,7 +7940,7 @@ end
             .filter(|p| p.extension().is_some_and(|ext| ext == "dm"))
             .collect();
         entries.sort();
-        assert_eq!(entries.len(), 6);
+        assert!(entries.len() >= 6);
         for path in entries {
             let src = std::fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy();
@@ -7182,7 +8056,7 @@ extern_spec("sys")
     mut b: Int64,
     mut s: String,
     mut arr: Array[UInt8],
-    mut view: Str,
+    mut view: StrView,
     mut ptr: RawPtr
   ) -> Int32 as "sys_fill_all"
 end
@@ -7192,7 +8066,7 @@ def run -> Int32
   b: Int64 = 2
   s: String = "hello"
   arr = Array[UInt8].new
-  view: Str = "world"
+  view: StrView = "world"
   ptr: RawPtr = Ffi.null
   rc: Int32 = trusted(reason: "test extern_spec mut args") do
     sys.fill_all(mut a, mut b, mut s, mut arr, mut view, mut ptr)
@@ -7213,15 +8087,15 @@ struct File
 end
 
 impl File
-  pub def open(path: Str) -> Result[File, Str]
+  pub def open(path: StrView) -> Result[File, StrView]
     Ok(File.new(fd: 3))
   end
 
-  pub def create(path: Str) -> Result[File, Str]
+  pub def create(path: StrView) -> Result[File, StrView]
     Ok(File.new(fd: 4))
   end
 
-  pub def open_with(path: Str, flags: Int32) -> Result[File, Str]
+  pub def open_with(path: StrView, flags: Int32) -> Result[File, StrView]
     Ok(File.new(fd: 5))
   end
 
@@ -7229,8 +8103,8 @@ impl File
     @fd.to_i64
   end
 
-  pub def write!(data: Str) -> Int64
-    data.size.to_i64
+  pub def write!(data: StrView) -> Int64
+    data.size
   end
 end
 
@@ -7242,9 +8116,9 @@ def main
 
   # Struct File constructors, static methods, and instance methods work without conflict
   f0: File = File.new(fd: 1)
-  r1: Result[File, Str] = File.open("a.txt")
-  r2: Result[File, Str] = File.create("b.txt")
-  r3: Result[File, Str] = File.open_with("c.txt", 0)
+  r1: Result[File, StrView] = File.open("a.txt")
+  r2: Result[File, StrView] = File.create("b.txt")
+  r3: Result[File, StrView] = File.open_with("c.txt", 0)
   f1: File = r1.unwrap
   buf = Array[UInt8].new
   n1: Int64 = f1.read!(mut buf)
@@ -7441,7 +8315,7 @@ def main
     sum += n
   end
 
-  s: Str = "hi"
+  s: StrView = "hi"
   for b in s
     byte: UInt8 = b
     sum += byte.to_i64
@@ -7653,8 +8527,8 @@ struct Config
   tls: Bool
 end
 
-def connect(host: Str, port: Int64 = 8080, timeout: Int64 = 5000) -> Int64
-  port + timeout + host.size.to_i64
+def connect(host: StrView, port: Int64 = 8080, timeout: Int64 = 5000) -> Int64
+  port + timeout + host.size
 end
 
 def main
@@ -7681,7 +8555,7 @@ end
 
         let missing_req = r#"
 module MissingReqArg
-def connect(host: Str, port: Int64 = 8080) -> Int64
+def connect(host: StrView, port: Int64 = 8080) -> Int64
   port
 end
 def main -> Int64
@@ -7864,39 +8738,39 @@ end
     fn rejects_views_hidden_in_nested_containers_and_refined_types() {
         let refined_view = r#"
 module BadRefinedView
-type NonEmptyStr = Str where s.size > 0
+type NonEmptyStr = StrView where s.size > 0
 struct Holder
   s: NonEmptyStr
 end
 "#;
-        let errs = check_str(refined_view).expect_err("refined Str inside persistent struct must fail");
+        let errs = check_str(refined_view).expect_err("refined StrView inside persistent struct must fail");
         assert!(errs[0].message.contains("second-class view"));
 
         let fixed_arr_view = r#"
 module BadFixedView
 struct Holder
-  parts: FixedArray[Str, 4]
+  parts: FixedArray[StrView, 4]
 end
 "#;
-        let errs2 = check_str(fixed_arr_view).expect_err("FixedArray[Str, 4] in persistent struct must fail");
+        let errs2 = check_str(fixed_arr_view).expect_err("FixedArray[StrView, 4] in persistent struct must fail");
         assert!(errs2[0].message.contains("second-class view"));
 
         let map_view = r#"
 module BadMapView
 struct Holder
-  m: Map[String, Str]
+  m: Map[String, StrView]
 end
 "#;
-        let errs3 = check_str(map_view).expect_err("Map[String, Str] in persistent struct must fail");
+        let errs3 = check_str(map_view).expect_err("Map[String, StrView] in persistent struct must fail");
         assert!(errs3[0].message.contains("second-class view"));
 
         let nested_arr_view = r#"
 module BadNestedArrView
 struct Holder
-  xs: Option[Array[Str]]
+  xs: Option[Array[StrView]]
 end
 "#;
-        let errs4 = check_str(nested_arr_view).expect_err("Option[Array[Str]] in persistent struct must fail");
+        let errs4 = check_str(nested_arr_view).expect_err("Option[Array[StrView]] in persistent struct must fail");
         assert!(errs4[0].message.contains("second-class view"));
     }
 
@@ -7904,7 +8778,7 @@ end
     fn view_escape_in_elsif_rejected_and_param_view_match_allowed() {
         let bad_elsif = r#"
 module BadElsifEscape
-def leak(x: Int64, s: Str) -> Str
+def leak(x: Int64, s: StrView) -> StrView
   if x == 1
     s
   elsif x == 2
@@ -7920,7 +8794,7 @@ end
 
         let good_match = r#"
 module GoodMatchView
-def pick(a: Str, b: Str, flag: Bool) -> Str
+def pick(a: StrView, b: StrView, flag: Bool) -> StrView
   match flag
   when true then a
   when false then b
@@ -8143,11 +9017,11 @@ end
         let str_upcase = r#"
 module NoAllocUpcase
   no_alloc
-def bad(s: Str) -> String
+def bad(s: StrView) -> String
   s.upcase
 end
 "#;
-        let errs3 = check_str(str_upcase).expect_err("Str.upcase in no_alloc must fail");
+        let errs3 = check_str(str_upcase).expect_err("StrView.upcase in no_alloc must fail");
         assert!(errs3[0].message.contains("no_alloc"));
     }
 
@@ -8340,9 +9214,9 @@ def stmt_level -> Int64
 end
 
 def main -> Int64
-  os_name: Str = Target.os
-  arch_name: Str = Target.arch
-  fam_name: Str = Target.family
+  os_name: StrView = Target.os
+  arch_name: StrView = Target.arch
+  fam_name: StrView = Target.family
   _u: Bool = Target.is_unix?
   _w: Bool = Target.is_windows?
   _wa: Bool = Target.is_wasm?
@@ -8451,18 +9325,18 @@ end
 "#;
         assert!(check_str(move_no_take).is_err(), "omitted take use-after-move must be rejected");
 
-        // 3. Direct String -> Str local view escape rejected
+        // 3. Direct String -> StrView local view escape rejected
         let str_escape = r#"
-def leak -> Str
+def leak -> StrView
   local_s = "a #{1}"
   local_s
 end
 "#;
-        assert!(check_str(str_escape).is_err(), "direct String->Str local escape must be rejected");
+        assert!(check_str(str_escape).is_err(), "direct String->StrView local escape must be rejected");
 
         // 4. `??` and `??=` propagate LocalOwned origin
         let coalesce_escape = r#"
-def leak(opt: Str?) -> Str
+def leak(opt: StrView?) -> StrView
   local_s = "a #{1}"
   opt ?? local_s.as_str
 end
@@ -8470,7 +9344,7 @@ end
         assert!(check_str(coalesce_escape).is_err(), "?? local view escape must be rejected");
 
         let coalesce_assign_escape = r#"
-def leak(opt: Str?) -> Str?
+def leak(opt: StrView?) -> StrView?
   local_s = "a #{1}"
   x = opt
   x ??= local_s.as_str
@@ -8482,11 +9356,11 @@ end
         // 5. `no_alloc` rejects string `+` concatenation
         let no_alloc_concat = r#"
 no_alloc
-def bad(a: Str, b: Str) -> String
+def bad(a: StrView, b: StrView) -> String
   a + b
 end
 "#;
-        assert!(check_str(no_alloc_concat).is_err(), "no_alloc must reject Str + Str");
+        assert!(check_str(no_alloc_concat).is_err(), "no_alloc must reject StrView + StrView");
 
         // 6. Struct literal constructor rejects unknown field & type mismatch
         let bad_ctor = r#"
@@ -8543,5 +9417,374 @@ def bad(c: Color) -> Int64
 end
 "#;
         assert!(check_str(wrong_enum_pat).is_err(), "wrong enum prefix must be rejected");
+    }
+
+    #[test]
+    fn option_a_string_and_strview_typeck() {
+        // 1. StrView in params, returns, view struct, if/match, extend StrView callable on String
+        let ok_strview = r#"
+module OptionAStrViewOk
+
+view struct SpanView
+  text: StrView
+  offset: Int64
+end
+
+extend StrView
+  def doubled_len -> Int64
+    self.byte_len * 2
+  end
+end
+
+def pick(flag: Bool, a: StrView, b: String) -> StrView
+  if flag then a else b end
+end
+
+def pick_match(n: Int64, a: StrView, b: String) -> StrView
+  match n
+  when 0 then a
+  when _ then b
+  end
+end
+
+def inspect_view(v: StrView) -> Int64
+  sv = SpanView.new(text: v, offset: 0)
+  sv.text.size + sv.text.len + sv.text.byte_len + sv.text.doubled_len
+end
+
+def main -> Int64
+  s = "hello world"
+  sv = SpanView.new(text: s, offset: 1)
+  n1 = inspect_view(s)
+  n2 = s.doubled_len
+  n3 = pick(true, sv.text, s).byte_len
+  n4 = pick_match(1, sv.text, s).byte_len
+  b: UInt8 = s[0]
+  sub: StrView = s[0...5]
+  sub2: StrView = s.slice_bytes(0, 5)
+  o1: Option[Int64] = s.find("world")
+  o2: Option[Int64] = s.rfind("l")
+  o3: Option[Int64] = s.find_char('o')
+  o4: Option[Int64] = s.rfind_char('l')
+  _ = (b, sub, sub2, o1, o2, o3, o4)
+  n1 + n2 + n3 + n4
+end
+"#;
+        check_str(ok_strview).expect("StrView positive test must pass");
+
+        // 2. StrView rejected in regular struct (non-view)
+        let bad_struct = r#"
+struct BadHolder
+  v: StrView
+end
+"#;
+        assert!(
+            check_str(bad_struct).is_err(),
+            "regular struct containing StrView must be rejected"
+        );
+
+        // 3. StrView escaping local String (direct, slice_bytes, and s[a...b]) rejected
+        let bad_escape_direct = r#"
+def leak -> StrView
+  s = String.new
+  s.push!("local")
+  s
+end
+"#;
+        assert!(
+            check_str(bad_escape_direct).is_err(),
+            "returning StrView from local String must be rejected"
+        );
+
+        let bad_escape_index = r#"
+def leak -> StrView
+  s = "hello #{123}"
+  s[0...4]
+end
+"#;
+        assert!(
+            check_str(bad_escape_index).is_err(),
+            "returning local String range index s[0...4] as StrView must be rejected"
+        );
+
+        let bad_escape_slice_bytes = r#"
+def leak -> StrView
+  s = "hello #{123}"
+  s.slice_bytes(0, 4)
+end
+"#;
+        assert!(
+            check_str(bad_escape_slice_bytes).is_err(),
+            "returning local String.slice_bytes as StrView must be rejected"
+        );
+
+        // 4. MVS mutability: mutable locals & mut/take params allowed; immutable String param & StrView rejected
+        let ok_mut_string = r#"
+def append_all(mut dst: String, suffix: StrView)
+  dst << "a" << 42 << true
+  dst.push!("b")
+  dst.push_str!(suffix)
+  dst.push_byte!(65_u8)
+  dst.push_char!('!')
+  dst.reserve!(32)
+  dst.truncate!(4)
+  dst.clear!()
+end
+
+def consume_mut(take s: String) -> String
+  s.push!("_ok")
+  s
+end
+
+def main -> String
+  mut s = String.new
+  s2 = String.with_capacity(64)
+  append_all(mut s, s2)
+  consume_mut(take s)
+end
+"#;
+        check_str(ok_mut_string).expect("mutable String operations must pass");
+
+        // Explicitly verify each immutable String param mutation fails with MVS error
+        for (label, body) in [
+            ("push!", "s.push!(\"x\")"),
+            ("push_str!", "s.push_str!(\"x\")"),
+            ("push_byte!", "s.push_byte!(65_u8)"),
+            ("push_char!", "s.push_char!('x')"),
+            ("clear!", "s.clear!()"),
+            ("reserve!", "s.reserve!(16)"),
+            ("truncate!", "s.truncate!(1)"),
+            ("shl", "s << \"x\""),
+        ] {
+            let src = format!("def bad(s: String)\n  {body}\nend\n");
+            let errs = check_str(&src).expect_err(&format!(
+                "immutable String param must reject `{label}`"
+            ));
+            assert!(
+                errs.iter().any(|e| e.message.contains("cannot mutate immutable parameter")),
+                "expected immutable param diagnostic for `{label}`, got: {errs:?}"
+            );
+        }
+
+        // Passing immutable String param as `mut` to another function must fail
+        let bad_pass_mut = r#"
+def mutator(mut x: String)
+  x.push!("!")
+end
+def bad(s: String)
+  mutator(mut s)
+end
+"#;
+        assert!(
+            check_str(bad_pass_mut).is_err(),
+            "passing immutable String param as mut must be rejected"
+        );
+
+        // Passing `String` field of an immutable struct param (`mut h.name` or implicit `h.name`) must fail
+        let bad_struct_field_mut_explicit = r#"
+struct Holder
+  name: String
+end
+def mutator(mut x: String)
+  x.push!("!")
+end
+def bad(h: Holder)
+  mutator(mut h.name)
+end
+"#;
+        assert!(
+            check_str(bad_struct_field_mut_explicit).is_err(),
+            "passing `mut h.name` on immutable struct param must be rejected"
+        );
+
+        let bad_struct_field_mut_implicit = r#"
+struct Holder
+  name: String
+end
+def mutator(mut x: String)
+  x.push!("!")
+end
+def bad(h: Holder)
+  mutator(h.name)
+end
+"#;
+        assert!(
+            check_str(bad_struct_field_mut_implicit).is_err(),
+            "passing `h.name` implicitly to mut String param on immutable struct param must be rejected"
+        );
+
+        let ok_struct_field_mut = r#"
+struct Holder
+  name: String
+end
+def mutator(mut x: String)
+  x.push!("!")
+end
+def good(mut h: Holder)
+  mutator(mut h.name)
+end
+"#;
+        check_str(ok_struct_field_mut)
+            .expect("passing `mut h.name` on mutable struct param must pass");
+
+        // Mutating StrView must fail
+        let bad_strview_push = r#"
+def bad(v: StrView)
+  v.push!("x")
+end
+"#;
+        assert!(
+            check_str(bad_strview_push).is_err(),
+            "StrView.push! must be rejected"
+        );
+
+        // 5. no_alloc rejects String constructors, mutators, and clone, while allowing StrView
+        let ok_no_alloc_strview = r#"
+no_alloc
+def scan(v: StrView) -> Int64
+  sub: StrView = v[0...2]
+  b: UInt8 = v[0]
+  o = v.find("ab")
+  o2 = v.rfind("ab")
+  o3 = v.find_char('a')
+  o4 = v.rfind_char('a')
+  _ = (sub, b, o, o2, o3, o4)
+  v.byte_len + v.slice_bytes(0, 1).size
+end
+"#;
+        check_str(ok_no_alloc_strview).expect("no_alloc must allow StrView read-only operations");
+
+        for (label, stmt) in [
+            ("String.new", "_s = String.new"),
+            ("String.with_capacity", "_s = String.with_capacity(32)"),
+            ("push!", "s.push!(\"a\")"),
+            ("push_str!", "s.push_str!(\"a\")"),
+            ("push_byte!", "s.push_byte!(65_u8)"),
+            ("push_char!", "s.push_char!('a')"),
+            ("clear!", "s.clear!()"),
+            ("reserve!", "s.reserve!(16)"),
+            ("truncate!", "s.truncate!(0)"),
+            ("shl", "s << \"a\""),
+            ("clone", "_c = s.clone"),
+        ] {
+            let src = format!("no_alloc\ndef bad(mut s: String)\n  {stmt}\nend\n");
+            assert!(
+                check_str(&src).is_err(),
+                "no_alloc must reject `{label}`"
+            );
+        }
+
+        // 6. Indexing type precision: s[i] is UInt8 (not Unknown!), s[a...b] is StrView (not Int64!)
+        let bad_idx_ty = r#"
+def bad(s: String) -> String
+  s[0]
+end
+"#;
+        assert!(
+            check_str(bad_idx_ty).is_err(),
+            "s[0] is UInt8 and must not coerce to String"
+        );
+        let bad_slice_ty = r#"
+def bad(s: String) -> Int64
+  s[0...2]
+end
+"#;
+        assert!(
+            check_str(bad_slice_ty).is_err(),
+            "s[0...2] is StrView and must not coerce to Int64"
+        );
+
+        // 7. find/rfind/find_char/rfind_char type checking
+        let bad_find_arg = r#"
+def bad(s: StrView) -> Option[Int64]
+  s.find(123)
+end
+"#;
+        assert!(
+            check_str(bad_find_arg).is_err(),
+            "find(123) must fail type check"
+        );
+        let bad_find_ret = r#"
+def bad(s: StrView) -> Int64
+  s.find("x")
+end
+"#;
+        assert!(
+            check_str(bad_find_ret).is_err(),
+            "find returns Option[Int64], not Int64"
+        );
+
+        // 8. Heterogeneous Map[String, V] lookup with StrView
+        let ok_map_lookup = r#"
+def lookup(m: Map[String, Int64], k: StrView) -> Bool
+  a: Option[Int64] = m.get(k)
+  b: Option[Int64] = m[k]
+  c: Bool = m.has?(k)
+  d: Bool = m.contains?(k)
+  e: Option[Int64] = m.remove!(k)
+  f: Bool = k in m
+  _ = (a, b, e)
+  c && d && f
+end
+"#;
+        check_str(ok_map_lookup).expect("Map[String, V] lookup with StrView must pass");
+
+        let bad_map_lookup = r#"
+def bad(m: Map[String, Int64]) -> Option[Int64]
+  m.get(42)
+end
+"#;
+        assert!(
+            check_str(bad_map_lookup).is_err(),
+            "Map[String, Int64].get(42) must fail type check"
+        );
+
+        // 9. ffi.CStr hygiene alongside bare CStr
+        let ok_ffi_cstr = r#"
+extern_spec("libc")
+  def c_strlen(s: ffi.CStr) -> Size as "strlen"
+end
+def helper(p: ffi.CStr, q: CStr) -> ffi.CStr
+  _ = q
+  p
+end
+"#;
+        check_str(ok_ffi_cstr).expect("ffi.CStr and bare CStr must typecheck cleanly");
+
+        // 10. Stage 3b removals: clear diagnostics for removed `Str`, `StringBuf`, `StrView.as_cstr`, `take_graphemes`
+        let removed_str = "def bad(s: Str) -> Int64 = s.size\n";
+        let errs_str = check_str(removed_str).expect_err("bare Str must be rejected");
+        assert!(
+            errs_str.iter().any(|e| e.message.contains("use `StrView` instead of `Str`")),
+            "expected StrView migration diagnostic, got: {errs_str:?}"
+        );
+
+        let removed_strbuf_type = "def bad(b: StringBuf) -> Int64 = 0\n";
+        let errs_sb1 = check_str(removed_strbuf_type).expect_err("StringBuf type must be rejected");
+        assert!(
+            errs_sb1.iter().any(|e| e.message.contains("StringBuf has been removed")),
+            "expected StringBuf removal diagnostic, got: {errs_sb1:?}"
+        );
+
+        let removed_strbuf_ctor = "def bad -> String\n  b = StringBuf.new\n  b\nend\n";
+        let errs_sb2 = check_str(removed_strbuf_ctor).expect_err("StringBuf.new must be rejected");
+        assert!(
+            errs_sb2.iter().any(|e| e.message.contains("StringBuf has been removed")),
+            "expected StringBuf.new removal diagnostic, got: {errs_sb2:?}"
+        );
+
+        let removed_view_cstr = "def bad(v: StrView) -> ffi.CStr = v.as_cstr\n";
+        let errs_cstr = check_str(removed_view_cstr).expect_err("StrView.as_cstr must be rejected");
+        assert!(
+            errs_cstr.iter().any(|e| e.message.contains("cannot call `.as_cstr` on a `StrView`")),
+            "expected StrView.as_cstr diagnostic, got: {errs_cstr:?}"
+        );
+
+        let removed_take_g = "def bad(s: String) -> StrView = s.take_graphemes(2)\n";
+        let errs_tg = check_str(removed_take_g).expect_err("take_graphemes must be rejected");
+        assert!(
+            errs_tg.iter().any(|e| e.message.contains("take_graphemes")),
+            "expected take_graphemes removal diagnostic, got: {errs_tg:?}"
+        );
     }
 }

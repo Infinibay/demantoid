@@ -59,285 +59,13 @@ pub verified total def ascii_to_upper(b: UInt8) -> res: UInt8
 end
 
 # ============================================================
-# Substring Search & Zero-Copy Slicing
+# Internal Helpers
 # ============================================================
 
-pub def index_of(text: Str, needle: Str) -> Option[Int64]
-  return Some(0) if needle.empty?
-  idx = text.index_of_str(needle)
-  if idx < 0
-    None
-  else
-    Some(idx)
-  end
-end
-
-pub def rindex_of(text: Str, needle: Str) -> Option[Int64]
-  tlen = text.size.to_int
-  nlen = needle.size.to_int
-  return Some(tlen) if nlen == 0
-  return None if nlen > tlen
-  first = needle.byte_at(0)
-  i = tlen - nlen
-  while i >= 0
-    if text.byte_at(i) == first
-      matched = true
-      j = 1
-      while j < nlen
-        if text.byte_at(i + j) != needle.byte_at(j)
-          matched = false
-          break
-        end
-        j += 1
-      end
-      return Some(i) if matched
-    end
-    i -= 1
-  end
-  None
-end
-
-pub def first_word(text: Str) -> Str
-  t = text.trim
-  idx = t.index_of(' ')
-  if idx < 0
-    t
-  else
-    t.slice(0, idx)
-  end
-end
-
-pub def before_char(text: Str, sep: Char) -> Str
-  idx = text.index_of(sep)
-  if idx < 0
-    text
-  else
-    text.slice(0, idx)
-  end
-end
-
-pub def after_char(text: Str, sep: Char) -> Str
-  idx = text.index_of(sep)
-  if idx < 0
-    ""
-  else
-    text.slice(idx + 1, text.size)
-  end
-end
-
-pub def before_last(text: Str, sep: Char) -> Str
-  idx = text.rindex_of(sep)
-  if idx < 0
-    text
-  else
-    text.slice(0, idx)
-  end
-end
-
-pub def after_last(text: Str, sep: Char) -> Str
-  idx = text.rindex_of(sep)
-  if idx < 0
-    ""
-  else
-    text.slice(idx + 1, text.size)
-  end
-end
-
-pub def chomp(text: Str) -> Str
-  len = text.size.to_int
-  return text if len == 0
-  last = text.byte_at(len - 1)
-  if last == 10_u8
-    if len >= 2 && text.byte_at(len - 2) == 13_u8
-      return text.slice(0, len - 2)
-    end
-    return text.slice(0, len - 1)
-  elsif last == 13_u8
-    return text.slice(0, len - 1)
-  end
-  text
-end
-
-pub def lstrip(text: Str) -> Str
-  len = text.size.to_int
-  i = 0
-  while i < len && ascii_space?(text.byte_at(i))
-    i += 1
-  end
-  text.slice(i, len)
-end
-
-pub def rstrip(text: Str) -> Str
-  len = text.size.to_int
-  j = len
-  while j > 0 && ascii_space?(text.byte_at(j - 1))
-    j -= 1
-  end
-  text.slice(0, j)
-end
-
-# ============================================================
-# Splitting, Counting & Repeating
-# ============================================================
-
-pub def split(text: Str, sep: Str) -> Array[String]
-  out = Array[String].new
-  len = text.size.to_int
-  return out if len == 0
-  sep_len = sep.size.to_int
-  if sep_len == 0
-    i = 0
-    while i < len
-      out.push!(text.slice(i, i + 1).to_string)
-      i += 1
-    end
-    return out
-  end
-  pos = 0
-  while pos <= len
-    rest = text.slice(pos, len)
-    idx = rest.index_of_str(sep)
-    if idx < 0
-      out.push!(rest.to_string)
-      break
-    end
-    out.push!(rest.slice(0, idx).to_string)
-    pos = pos + idx + sep_len
-  end
-  out
-end
-
-pub def split_char(text: Str, sep: Char) -> Array[String]
-  out = Array[String].new
-  len = text.size.to_int
-  return out if len == 0
-  pos = 0
-  while pos <= len
-    rest = text.slice(pos, len)
-    idx = rest.index_of(sep)
-    if idx < 0
-      out.push!(rest.to_string)
-      break
-    end
-    out.push!(rest.slice(0, idx).to_string)
-    pos = pos + idx + 1
-  end
-  out
-end
-
-pub def lines(text: Str) -> Array[String]
-  out = Array[String].new
-  len = text.size.to_int
-  pos = 0
-  while pos < len
-    rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw = if nl < 0 then rest else rest.slice(0, nl) end
-    out.push!(raw.strip_suffix("\r").to_string)
-    break if nl < 0
-    pos = pos + nl + 1
-  end
-  out
-end
-
-pub def words(text: Str) -> Array[String]
-  out = Array[String].new
-  len = text.size.to_int
-  i = 0
-  while i < len
-    while i < len && ascii_space?(text.byte_at(i))
-      i += 1
-    end
-    break if i >= len
-    start = i
-    while i < len && !ascii_space?(text.byte_at(i))
-      i += 1
-    end
-    out.push!(text.slice(start, i).to_string)
-  end
-  out
-end
-
-pub def count_char(text: Str, target: Char) -> Int64
-  total = 0
-  i = 0
-  len = text.size.to_int
-  t_byte = target.to_i64
-  while i < len
-    if text.byte_at(i).to_i64 == t_byte
-      total += 1
-    end
-    i += 1
-  end
-  total
-end
-
-pub def count_substr(text: Str, sub: Str) -> Int64
-  sub_len = sub.size.to_int
-  len = text.size.to_int
-  return 0 if sub_len == 0 || sub_len > len
-  count = 0
-  pos = 0
-  while pos + sub_len <= len
-    rest = text.slice(pos, len)
-    idx = rest.index_of_str(sub)
-    break if idx < 0
-    count += 1
-    pos = pos + idx + sub_len
-  end
-  count
-end
-
-pub def repeat(text: Str, n: Int64) -> String
-  return "" if n <= 0 || text.empty?
-  buf = StringBuf.with_capacity(text.size * n.to_u64)
-  n.times do
-    buf << text
-  end
-  buf.freeze
-end
-
-# ============================================================
-# Replacing, Padding, Truncating & Reversing
-# ============================================================
-
-pub def replace(text: Str, from: Str, to: Str) -> String
-  from_len = from.size.to_int
-  return text.to_string if from_len == 0 || text.empty?
-  len = text.size.to_int
-  buf = StringBuf.with_capacity(text.size + 16)
-  pos = 0
-  while pos < len
-    rest = text.slice(pos, len)
-    idx = rest.index_of_str(from)
-    if idx < 0
-      buf << rest
-      break
-    end
-    buf << rest.slice(0, idx)
-    buf << to
-    pos = pos + idx + from_len
-  end
-  buf.freeze
-end
-
-pub def replace_first(text: Str, from: Str, to: Str) -> String
-  from_len = from.size.to_int
-  return text.to_string if from_len == 0 || text.empty?
-  idx = text.index_of_str(from)
-  return text.to_string if idx < 0
-  len = text.size.to_int
-  buf = StringBuf.with_capacity((len - from_len + to.size.to_int).to_u64)
-  buf << text.slice(0, idx)
-  buf << to
-  buf << text.slice(idx + from_len, len)
-  buf.freeze
-end
-
-def write_pad_bytes!(mut buf: StringBuf, count: Int64, pad: Str)
+def write_pad_bytes!(mut buf: String, count: Int64, pad: StrView)
   return if count <= 0
   p = if pad.empty? then " " else pad end
-  p_len = p.size.to_int
+  p_len = p.size
   written = 0
   while written < count
     rem = count - written
@@ -351,70 +79,9 @@ def write_pad_bytes!(mut buf: StringBuf, count: Int64, pad: Str)
   end
 end
 
-pub def ljust(text: Str, width: Int64, pad: Str) -> String
-  len = text.size.to_int
-  return text.to_string if len >= width
-  buf = StringBuf.with_capacity(width.to_u64)
-  buf << text
-  write_pad_bytes!(mut buf, width - len, pad)
-  buf.freeze
-end
-
-pub def rjust(text: Str, width: Int64, pad: Str) -> String
-  len = text.size.to_int
-  return text.to_string if len >= width
-  buf = StringBuf.with_capacity(width.to_u64)
-  write_pad_bytes!(mut buf, width - len, pad)
-  buf << text
-  buf.freeze
-end
-
-pub def center(text: Str, width: Int64, pad: Str) -> String
-  len = text.size.to_int
-  return text.to_string if len >= width
-  missing = width - len
-  left_pad = missing / 2
-  right_pad = missing - left_pad
-  buf = StringBuf.with_capacity(width.to_u64)
-  write_pad_bytes!(mut buf, left_pad, pad)
-  buf << text
-  write_pad_bytes!(mut buf, right_pad, pad)
-  buf.freeze
-end
-
-pub def truncate(text: Str, max_len: Int64, ellipsis: Str) -> String
-  return "" if max_len <= 0
-  len = text.size.to_int
-  return text.to_string if len <= max_len
-  el_len = ellipsis.size.to_int
-  if max_len <= el_len
-    return ellipsis.slice(0, max_len).to_string
-  end
-  keep = max_len - el_len
-  buf = StringBuf.with_capacity(max_len.to_u64)
-  buf << text.slice(0, keep)
-  buf << ellipsis
-  buf.freeze
-end
-
-pub def reverse(text: Str) -> String
-  len = text.size.to_int
-  buf = StringBuf.with_capacity(len.to_u64)
-  i = len - 1
-  while i >= 0
-    buf.push_byte!(text.byte_at(i))
-    i -= 1
-  end
-  buf.freeze
-end
-
-# ============================================================
-# Case Conversions & Indentation
-# ============================================================
-
-def case_convert(text: Str, sep_byte: UInt8) -> String
-  len = text.size.to_int
-  buf = StringBuf.with_capacity((len + 8).to_u64)
+def case_convert(text: StrView, sep_byte: UInt8) -> String
+  len = text.size
+  mut buf = String.with_capacity(len + 8)
   i = 0
   prev_was_sep = true
   prev_was_lower_or_digit = false
@@ -440,170 +107,512 @@ def case_convert(text: Str, sep_byte: UInt8) -> String
     end
     i += 1
   end
-  res = buf.freeze
-  rlen = res.size.to_int
-  if rlen > 0 && res.byte_at(rlen - 1) == sep_byte
-    return res.slice(0, rlen - 1).to_string
+  rlen = buf.size
+  if rlen > 0 && buf.byte_at(rlen - 1) == sep_byte
+    buf.truncate!(rlen - 1)
   end
-  res
+  buf
 end
 
-pub def snake_case(text: Str) -> String
-  case_convert(text, 95_u8)
-end
+# ============================================================
+# Unified Methods on StrView (auto-dispatched on both StrView and String)
+# ============================================================
 
-pub def kebab_case(text: Str) -> String
-  case_convert(text, 45_u8)
-end
+extend StrView
+  pub def first_word -> StrView
+    t = self.trim
+    match t.find_char(' ')
+      when Some(idx) then t.slice(0, idx)
+      when None then t
+    end
+  end
 
-pub def camel_case(text: Str) -> String
-  len = text.size.to_int
-  buf = StringBuf.with_capacity(len.to_u64)
-  i = 0
-  cap_next = false
-  started = false
-  while i < len
-    b = text.byte_at(i)
-    if ascii_alnum?(b)
-      if !started
-        buf.push_byte!(ascii_to_lower(b))
-        started = true
-        cap_next = false
-      elsif cap_next
-        buf.push_byte!(ascii_to_upper(b))
-        cap_next = false
-      else
-        buf.push_byte!(ascii_to_lower(b))
+  pub def before_char(sep: Char) -> StrView
+    match self.find_char(sep)
+      when Some(idx) then self.slice(0, idx)
+      when None then self
+    end
+  end
+
+  pub def after_char(sep: Char) -> StrView
+    match self.find_char(sep)
+      when Some(idx) then self.slice(idx + 1, self.size)
+      when None then ""
+    end
+  end
+
+  pub def before_last(sep: Char) -> StrView
+    match self.rfind_char(sep)
+      when Some(idx) then self.slice(0, idx)
+      when None then self
+    end
+  end
+
+  pub def after_last(sep: Char) -> StrView
+    match self.rfind_char(sep)
+      when Some(idx) then self.slice(idx + 1, self.size)
+      when None then ""
+    end
+  end
+
+  pub def chomp -> StrView
+    len = self.size
+    return self if len == 0
+    last = self.byte_at(len - 1)
+    if last == 10_u8
+      if len >= 2 && self.byte_at(len - 2) == 13_u8
+        return self.slice(0, len - 2)
       end
-    else
-      if started
+      return self.slice(0, len - 1)
+    elsif last == 13_u8
+      return self.slice(0, len - 1)
+    end
+    self
+  end
+
+  pub def lstrip -> StrView
+    len = self.size
+    i = 0
+    while i < len && ascii_space?(self.byte_at(i))
+      i += 1
+    end
+    self.slice(i, len)
+  end
+
+  pub def rstrip -> StrView
+    len = self.size
+    j = len
+    while j > 0 && ascii_space?(self.byte_at(j - 1))
+      j -= 1
+    end
+    self.slice(0, j)
+  end
+
+  pub def split(sep: StrView) -> Array[String]
+    out = Array[String].new
+    len = self.size
+    return out if len == 0
+    sep_len = sep.size
+    if sep_len == 0
+      i = 0
+      while i < len
+        out.push!(self.slice(i, i + 1).to_string)
+        i += 1
+      end
+      return out
+    end
+    pos = 0
+    while pos <= len
+      rest = self.slice(pos, len)
+      match rest.find(sep)
+        when Some(idx)
+          out.push!(rest.slice(0, idx).to_string)
+          pos = pos + idx + sep_len
+        when None
+          out.push!(rest.to_string)
+          break
+      end
+    end
+    out
+  end
+
+  pub def split_char(sep: Char) -> Array[String]
+    out = Array[String].new
+    len = self.size
+    return out if len == 0
+    pos = 0
+    while pos <= len
+      rest = self.slice(pos, len)
+      match rest.find_char(sep)
+        when Some(idx)
+          out.push!(rest.slice(0, idx).to_string)
+          pos = pos + idx + 1
+        when None
+          out.push!(rest.to_string)
+          break
+      end
+    end
+    out
+  end
+
+  pub def lines -> Array[String]
+    out = Array[String].new
+    len = self.size
+    pos = 0
+    while pos < len
+      rest = self.slice(pos, len)
+      match rest.find_char('\n')
+        when Some(nl)
+          out.push!(rest.slice(0, nl).strip_suffix("\r").to_string)
+          pos = pos + nl + 1
+        when None
+          out.push!(rest.strip_suffix("\r").to_string)
+          break
+      end
+    end
+    out
+  end
+
+  pub def words -> Array[String]
+    out = Array[String].new
+    len = self.size
+    i = 0
+    while i < len
+      while i < len && ascii_space?(self.byte_at(i))
+        i += 1
+      end
+      break if i >= len
+      start = i
+      while i < len && !ascii_space?(self.byte_at(i))
+        i += 1
+      end
+      out.push!(self.slice(start, i).to_string)
+    end
+    out
+  end
+
+  pub def count_char(target: Char) -> Int64
+    total = 0
+    i = 0
+    len = self.size
+    t_byte = target.to_i64
+    while i < len
+      if self.byte_at(i).to_i64 == t_byte
+        total += 1
+      end
+      i += 1
+    end
+    total
+  end
+
+  pub def count_substr(sub: StrView) -> Int64
+    sub_len = sub.size
+    len = self.size
+    return 0 if sub_len == 0 || sub_len > len
+    count = 0
+    pos = 0
+    while pos + sub_len <= len
+      rest = self.slice(pos, len)
+      match rest.find(sub)
+        when Some(idx)
+          count += 1
+          pos = pos + idx + sub_len
+        when None
+          break
+      end
+    end
+    count
+  end
+
+  pub def repeat(n: Int64) -> String
+    return "" if n <= 0 || self.empty?
+    mut buf = String.with_capacity(self.size * n)
+    n.times do
+      buf << self
+    end
+    buf
+  end
+
+  pub def replace(from: StrView, to: StrView) -> String
+    from_len = from.size
+    return self.to_string if from_len == 0 || self.empty?
+    len = self.size
+    mut buf = String.with_capacity(len + 16)
+    pos = 0
+    while pos < len
+      rest = self.slice(pos, len)
+      match rest.find(from)
+        when Some(idx)
+          buf << rest.slice(0, idx)
+          buf << to
+          pos = pos + idx + from_len
+        when None
+          buf << rest
+          break
+      end
+    end
+    buf
+  end
+
+  pub def replace_first(from: StrView, to: StrView) -> String
+    from_len = from.size
+    return self.to_string if from_len == 0 || self.empty?
+    match self.find(from)
+      when None then self.to_string
+      when Some(idx)
+        len = self.size
+        mut buf = String.with_capacity(len - from_len + to.size)
+        buf << self.slice(0, idx)
+        buf << to
+        buf << self.slice(idx + from_len, len)
+        buf
+    end
+  end
+
+  pub def ljust(width: Int64, pad: StrView) -> String
+    len = self.size
+    return self.to_string if len >= width
+    mut buf = String.with_capacity(width)
+    buf << self
+    write_pad_bytes!(mut buf, width - len, pad)
+    buf
+  end
+
+  pub def rjust(width: Int64, pad: StrView) -> String
+    len = self.size
+    return self.to_string if len >= width
+    mut buf = String.with_capacity(width)
+    write_pad_bytes!(mut buf, width - len, pad)
+    buf << self
+    buf
+  end
+
+  pub def center(width: Int64, pad: StrView) -> String
+    len = self.size
+    return self.to_string if len >= width
+    missing = width - len
+    left_pad = missing / 2
+    right_pad = missing - left_pad
+    mut buf = String.with_capacity(width)
+    write_pad_bytes!(mut buf, left_pad, pad)
+    buf << self
+    write_pad_bytes!(mut buf, right_pad, pad)
+    buf
+  end
+
+  pub def truncate(max_len: Int64, ellipsis: StrView) -> String
+    return "" if max_len <= 0
+    len = self.size
+    return self.to_string if len <= max_len
+    el_len = ellipsis.size
+    if max_len <= el_len
+      return ellipsis.slice(0, max_len).to_string
+    end
+    keep = max_len - el_len
+    mut buf = String.with_capacity(max_len)
+    buf << self.slice(0, keep)
+    buf << ellipsis
+    buf
+  end
+
+  pub def reverse -> String
+    len = self.size
+    mut buf = String.with_capacity(len)
+    i = len - 1
+    while i >= 0
+      buf.push_byte!(self.byte_at(i))
+      i -= 1
+    end
+    buf
+  end
+
+  pub def snake_case -> String
+    case_convert(self, 95_u8)
+  end
+
+  pub def kebab_case -> String
+    case_convert(self, 45_u8)
+  end
+
+  pub def camel_case -> String
+    len = self.size
+    mut buf = String.with_capacity(len)
+    i = 0
+    cap_next = false
+    started = false
+    while i < len
+      b = self.byte_at(i)
+      if ascii_alnum?(b)
+        if !started
+          buf.push_byte!(ascii_to_lower(b))
+          started = true
+          cap_next = false
+        elsif cap_next
+          buf.push_byte!(ascii_to_upper(b))
+          cap_next = false
+        else
+          buf.push_byte!(ascii_to_lower(b))
+        end
+      else
+        if started
+          cap_next = true
+        end
+      end
+      i += 1
+    end
+    buf
+  end
+
+  pub def pascal_case -> String
+    len = self.size
+    mut buf = String.with_capacity(len)
+    i = 0
+    cap_next = true
+    while i < len
+      b = self.byte_at(i)
+      if ascii_alnum?(b)
+        if cap_next
+          buf.push_byte!(ascii_to_upper(b))
+          cap_next = false
+        else
+          buf.push_byte!(ascii_to_lower(b))
+        end
+      else
         cap_next = true
       end
+      i += 1
     end
-    i += 1
+    buf
   end
-  buf.freeze
-end
 
-pub def pascal_case(text: Str) -> String
-  len = text.size.to_int
-  buf = StringBuf.with_capacity(len.to_u64)
-  i = 0
-  cap_next = true
-  while i < len
-    b = text.byte_at(i)
-    if ascii_alnum?(b)
-      if cap_next
-        buf.push_byte!(ascii_to_upper(b))
-        cap_next = false
+  pub def title_case -> String
+    len = self.size
+    mut buf = String.with_capacity(len)
+    i = 0
+    cap_next = true
+    while i < len
+      b = self.byte_at(i)
+      if ascii_alpha?(b)
+        if cap_next
+          buf.push_byte!(ascii_to_upper(b))
+          cap_next = false
+        else
+          buf.push_byte!(ascii_to_lower(b))
+        end
       else
-        buf.push_byte!(ascii_to_lower(b))
+        buf.push_byte!(b)
+        cap_next = !ascii_digit?(b)
       end
-    else
-      cap_next = true
+      i += 1
     end
-    i += 1
+    buf
   end
-  buf.freeze
-end
 
-pub def title_case(text: Str) -> String
-  len = text.size.to_int
-  buf = StringBuf.with_capacity(len.to_u64)
-  i = 0
-  cap_next = true
-  while i < len
-    b = text.byte_at(i)
-    if ascii_alpha?(b)
-      if cap_next
-        buf.push_byte!(ascii_to_upper(b))
-        cap_next = false
-      else
-        buf.push_byte!(ascii_to_lower(b))
-      end
-    else
-      buf.push_byte!(b)
-      cap_next = !ascii_digit?(b)
-    end
-    i += 1
-  end
-  buf.freeze
-end
-
-pub def indent(text: Str, spaces: Int64) -> String
-  return text.to_string if spaces <= 0 || text.empty?
-  len = text.size.to_int
-  buf = StringBuf.with_capacity((len + spaces * 4).to_u64)
-  pos = 0
-  while pos < len
-    rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    line = if nl < 0 then rest else rest.slice(0, nl) end
-    if !line.empty?
-      s = 0
-      while s < spaces
-        buf.push_byte!(32_u8)
-        s += 1
-      end
-      buf << line
-    end
-    if nl >= 0
-      buf.push_byte!(10_u8)
-      pos = pos + nl + 1
-    else
-      break
-    end
-  end
-  buf.freeze
-end
-
-pub def dedent(text: Str) -> String
-  len = text.size.to_int
-  return "" if len == 0
-
-  min_indent = -1
-  pos = 0
-  while pos < len
-    rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    line = if nl < 0 then rest else rest.slice(0, nl) end
-    llen = line.size.to_int
-    j = 0
-    while j < llen && (line.byte_at(j) == 32_u8 || line.byte_at(j) == 9_u8)
-      j += 1
-    end
-    if j < llen
-      if min_indent < 0 || j < min_indent
-        min_indent = j
+  pub def indent(spaces: Int64) -> String
+    return self.to_string if spaces <= 0 || self.empty?
+    len = self.size
+    mut buf = String.with_capacity(len + spaces * 4)
+    pos = 0
+    while pos < len
+      rest = self.slice(pos, len)
+      match rest.find_char('\n')
+        when Some(nl)
+          line = rest.slice(0, nl)
+          if !line.empty?
+            s = 0
+            while s < spaces
+              buf.push_byte!(32_u8)
+              s += 1
+            end
+            buf << line
+          end
+          buf.push_byte!(10_u8)
+          pos = pos + nl + 1
+        when None
+          if !rest.empty?
+            s = 0
+            while s < spaces
+              buf.push_byte!(32_u8)
+              s += 1
+            end
+            buf << rest
+          end
+          break
       end
     end
-    if nl >= 0
-      pos = pos + nl + 1
-    else
-      break
-    end
+    buf
   end
 
-  return text.to_string if min_indent <= 0
+  pub def dedent -> String
+    len = self.size
+    return "" if len == 0
 
-  buf = StringBuf.with_capacity(len.to_u64)
-  pos = 0
-  while pos < len
-    rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    line = if nl < 0 then rest else rest.slice(0, nl) end
-    llen = line.size.to_int
-    strip = 0
-    while strip < min_indent && strip < llen && (line.byte_at(strip) == 32_u8 || line.byte_at(strip) == 9_u8)
-      strip += 1
+    min_indent = -1
+    pos = 0
+    while pos < len
+      rest = self.slice(pos, len)
+      nl_opt = rest.find_char('\n')
+      line = match nl_opt
+        when Some(nl) then rest.slice(0, nl)
+        when None then rest
+      end
+      llen = line.size
+      j = 0
+      while j < llen && (line.byte_at(j) == 32_u8 || line.byte_at(j) == 9_u8)
+        j += 1
+      end
+      if j < llen
+        if min_indent < 0 || j < min_indent
+          min_indent = j
+        end
+      end
+      match nl_opt
+        when Some(nl) then pos = pos + nl + 1
+        when None then break
+      end
     end
-    buf << line.slice(strip, llen)
-    if nl >= 0
-      buf.push_byte!(10_u8)
-      pos = pos + nl + 1
-    else
-      break
+
+    return self.to_string if min_indent <= 0
+
+    mut buf = String.with_capacity(len)
+    pos = 0
+    while pos < len
+      rest = self.slice(pos, len)
+      nl_opt = rest.find_char('\n')
+      line = match nl_opt
+        when Some(nl) then rest.slice(0, nl)
+        when None then rest
+      end
+      llen = line.size
+      strip = 0
+      while strip < min_indent && strip < llen && (line.byte_at(strip) == 32_u8 || line.byte_at(strip) == 9_u8)
+        strip += 1
+      end
+      buf << line.slice(strip, llen)
+      match nl_opt
+        when Some(nl)
+          buf.push_byte!(10_u8)
+          pos = pos + nl + 1
+        when None
+          break
+      end
     end
+    buf
   end
-  buf.freeze
 end
+
+# ============================================================
+# Module-Scoped Wrappers (Backwards-Compatible `string.*` API)
+# ============================================================
+
+pub def index_of(text: StrView, needle: StrView) -> Option[Int64] = text.find(needle)
+pub def rindex_of(text: StrView, needle: StrView) -> Option[Int64] = text.rfind(needle)
+pub def first_word(text: StrView) -> StrView = text.first_word
+pub def before_char(text: StrView, sep: Char) -> StrView = text.before_char(sep)
+pub def after_char(text: StrView, sep: Char) -> StrView = text.after_char(sep)
+pub def before_last(text: StrView, sep: Char) -> StrView = text.before_last(sep)
+pub def after_last(text: StrView, sep: Char) -> StrView = text.after_last(sep)
+pub def chomp(text: StrView) -> StrView = text.chomp
+pub def lstrip(text: StrView) -> StrView = text.lstrip
+pub def rstrip(text: StrView) -> StrView = text.rstrip
+pub def split(text: StrView, sep: StrView) -> Array[String] = text.split(sep)
+pub def split_char(text: StrView, sep: Char) -> Array[String] = text.split_char(sep)
+pub def lines(text: StrView) -> Array[String] = text.lines
+pub def words(text: StrView) -> Array[String] = text.words
+pub def count_char(text: StrView, target: Char) -> Int64 = text.count_char(target)
+pub def count_substr(text: StrView, sub: StrView) -> Int64 = text.count_substr(sub)
+pub def repeat(text: StrView, n: Int64) -> String = text.repeat(n)
+pub def replace(text: StrView, from: StrView, to: StrView) -> String = text.replace(from, to)
+pub def replace_first(text: StrView, from: StrView, to: StrView) -> String = text.replace_first(from, to)
+pub def ljust(text: StrView, width: Int64, pad: StrView) -> String = text.ljust(width, pad)
+pub def rjust(text: StrView, width: Int64, pad: StrView) -> String = text.rjust(width, pad)
+pub def center(text: StrView, width: Int64, pad: StrView) -> String = text.center(width, pad)
+pub def truncate(text: StrView, max_len: Int64, ellipsis: StrView) -> String = text.truncate(max_len, ellipsis)
+pub def reverse(text: StrView) -> String = text.reverse
+pub def snake_case(text: StrView) -> String = text.snake_case
+pub def kebab_case(text: StrView) -> String = text.kebab_case
+pub def camel_case(text: StrView) -> String = text.camel_case
+pub def pascal_case(text: StrView) -> String = text.pascal_case
+pub def title_case(text: StrView) -> String = text.title_case
+pub def indent(text: StrView, spaces: Int64) -> String = text.indent(spaces)
+pub def dedent(text: StrView) -> String = text.dedent

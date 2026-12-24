@@ -18,17 +18,17 @@ def main -> Int64
   puts "  Bytes read: #{content.size}"
   puts "  Lines:      #{lines_n}"
 
-  # Zero-copy processing walking offsets over `content` (Str)
+  # Zero-copy processing walking offsets over `content` (StrView)
   errors = 0
   warns  = 0
   infos  = 0
   pos = 0
-  len = content.size.to_int
+  len = content.size
 
   while pos < len
     rest = content.slice(pos, len)
-    nl = rest.index_of('\n')
-    line = if nl < 0 then rest else rest.slice(0, nl) end
+    nl_opt = rest.find_char('\n')
+    line = if nl = nl_opt then rest.slice(0, nl) else rest end
     level = string.before_char(line, ':')
     detail = string.after_char(line, ':')
 
@@ -41,10 +41,11 @@ def main -> Int64
       infos += 1
     end
 
-    if nl < 0
+    if nl = nl_opt
+      pos = pos + nl + 1
+    else
       break
     end
-    pos = pos + nl + 1
   end
 
   puts "--------------------------------------------"

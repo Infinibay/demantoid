@@ -22,7 +22,7 @@ import std.math.stats
 import std.math.linalg
 import std.text.string
 
-def bench_print_row(name: Str, us: Int64, detail: Str)
+def bench_print_row(name: StrView, us: Int64, detail: StrView)
   label = string.ljust(name, 34, " ")
   ms_str = math.fmt_f64(us.to_f64 / 1000.0, 3)
   ms_pad = string.rjust(ms_str, 9, " ")
@@ -31,13 +31,13 @@ end
 
 def bench_make_64kb_buf -> String
   block64 = "Demantoid-64B-Payload-0123456789ABCDEF-BenchmarkBlock-LLVM23!!!\n"
-  buf = StringBuf.with_capacity(65536)
+  mut buf = String.with_capacity(65536)
   i = 0
   while i < 1024
     buf << block64
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 def bench_generic_map -> Int64
@@ -191,7 +191,7 @@ def bench_crypto_and_crc -> Int64
   sha_us = t1.elapsed.as_us
   sha_mbps = if sha_us > 0 then ((nbytes * 10).to_f64 / 1048576.0) / (sha_us.to_f64 / 1000000.0) else 0.0 end
 
-  if digest.size.to_int != 64 || crypto.sha256_hex("abc".bytes) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  if digest.size != 64 || crypto.sha256_hex("abc".bytes) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     puts "ERROR: crypto.sha256_hex benchmark verification failed!"
     return -1
   end
@@ -202,7 +202,7 @@ def bench_crypto_and_crc -> Int64
   b64 = encoding.base64_encode(data)
   hx = encoding.hex_encode(data)
   enc_us = t2.elapsed.as_us
-  if b64.size.to_int != encoding.base64_encoded_len(nbytes) || hx.size.to_int != nbytes * 2
+  if b64.size != encoding.base64_encoded_len(nbytes) || hx.size != nbytes * 2
     puts "ERROR: encoding benchmark verification failed!"
     return -1
   end
@@ -238,14 +238,13 @@ def bench_json -> Int64
 end
 
 def bench_csv -> Int64
-  buf = StringBuf.with_capacity(2048)
-  buf << "id,name,region,latency_ms,status,notes\n"
+  mut csv_doc = String.with_capacity(2048)
+  csv_doc << "id,name,region,latency_ms,status,notes\n"
   r = 0
   while r < 25
-    buf << "#{r},worker_#{r},us-east-#{r % 4},#{12 + r}.5,ok,\"batch,item #{r}\"\n"
+    csv_doc << "#{r},worker_#{r},us-east-#{r % 4},#{12 + r}.5,ok,\"batch,item #{r}\"\n"
     r += 1
   end
-  csv_doc = buf.freeze
 
   t0 = Instant.now
   ok_count = 0
@@ -271,13 +270,12 @@ end
 
 def bench_compress -> Int64
   # Repetitive 4 KiB payload for pure-Demantoid Gzip RFC 1952 compress + decompress
-  sb = StringBuf.with_capacity(4096)
+  mut raw_str = String.with_capacity(4096)
   r = 0
   while r < 64
-    sb << "Demantoid-ZeroGC-Verified-LLVM23-Gzip-Benchmark-Line-012345678!\n"
+    raw_str << "Demantoid-ZeroGC-Verified-LLVM23-Gzip-Benchmark-Line-012345678!\n"
     r += 1
   end
-  raw_str = sb.freeze
   raw_bytes = raw_str.bytes.to_array
 
   t0 = Instant.now

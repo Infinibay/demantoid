@@ -10,15 +10,46 @@ import std.prelude
 import std.error
 
 # ============================================================
+# Formally Verified RFC 3986 Port & Percent-Encoding Kernels
+# ============================================================
+
+pub verified total def url_port_valid?(port: Int64) -> res: Bool
+  ensures res == (port >= 1 && port <= 65535)
+
+  port >= 1 && port <= 65535
+end
+
+pub verified total def url_hex_digit(b: Int64) -> res: Int64
+  ensures res >= -1 && res <= 15
+
+  if b >= 48 && b <= 57
+    b - 48
+  elsif b >= 65 && b <= 70
+    b - 55
+  elsif b >= 97 && b <= 102
+    b - 87
+  else
+    -1
+  end
+end
+
+pub verified total def url_pct_byte(hi: Int64, lo: Int64) -> res: Int64
+  requires hi >= 0 && hi <= 15 && lo >= 0 && lo <= 15
+  ensures  res >= 0 && res <= 255 && (res / 16) == hi && (res % 16) == lo
+
+  hi * 16 + lo
+end
+
+# ============================================================
 # 1. Single-Pass Zero-Copy URL View Struct
 # ============================================================
 
 pub view struct UrlParts
-  scheme: Str
-  host: Str
-  path: Str
-  query: Str
-  fragment: Str
+  scheme: StrView
+  host: StrView
+  path: StrView
+  query: StrView
+  fragment: StrView
 end
 
 def is_unreserved?(b: UInt8) -> Bool
@@ -37,11 +68,11 @@ end
 
 # Parses a URL in a single pass with zero heap allocations.
 # Supports `scheme://[userinfo@]host[:port][/path][?query][#fragment]`.
-pub def parse(u: Str) -> UrlParts
-  len = u.size.to_int
-  s_idx = u.index_of_str("://")
-  scheme_end = if s_idx < 0 then 0 else s_idx end
-  auth_start = if s_idx < 0 then 0 else s_idx + 3 end
+pub def parse(u: StrView) -> UrlParts
+  len = u.size
+  s_opt = u.find("://")
+  scheme_end = if s = s_opt then s else 0 end
+  auth_start = if s = s_opt then s + 3 else 0 end
 
   i = auth_start
   at_pos = -1
@@ -90,8 +121,8 @@ pub def parse(u: Str) -> UrlParts
 end
 
 # Strictly parses and validates a URL with scheme, host, and optional numeric port (0..65535).
-pub def parse_strict(u: Str) -> Result[UrlParts, ParseError]
-  len = u.size.to_int
+pub def parse_strict(u: StrView) -> Result[UrlParts, ParseError]
+  len = u.size
   return Err(ParseError.at(0, "empty URL")) if len == 0
   # Reject ASCII control chars or spaces
   ci = 0
@@ -103,7 +134,7 @@ pub def parse_strict(u: Str) -> Result[UrlParts, ParseError]
     ci += 1
   end
 
-  s_idx = u.index_of_str("://")
+  s_idx = u.find("://").unwrap_or(-1)
   if s_idx <= 0
     return Err(ParseError.at(0, "URL missing scheme://"))
   end
@@ -117,14 +148,14 @@ pub def parse_strict(u: Str) -> Result[UrlParts, ParseError]
 
   parts = parse(u)
   h = parts.host
-  hlen = h.size.to_int
+  hlen = h.size
   if hlen == 0
     return Err(ParseError.at(s_idx + 3, "URL missing host"))
   end
 
   # Validate bracketed IPv6 host and optional explicit port
   if h.byte_at(0) == 91_u8
-    rb = h.index_of(']')
+    rb = h.find_char(']').unwrap_or(-1)
     if rb <= 1
       return Err(ParseError.at(s_idx + 3, "URL has malformed IPv6 host literal"))
     end
@@ -137,9 +168,8 @@ pub def parse_strict(u: Str) -> Result[UrlParts, ParseError]
       end
     end
   else
-    first_colon = h.index_of(':')
-    colon = h.rindex_of(':')
-    if first_colon >= 0
+    if first_colon = h.find_char(':')
+      colon = h.rfind_char(':').unwrap_or(first_colon)
       if first_colon == 0
         return Err(ParseError.at(s_idx + 3, "URL missing hostname before port"))
       end
@@ -156,18 +186,16 @@ pub def parse_strict(u: Str) -> Result[UrlParts, ParseError]
 end
 
 # ============================================================
-# 2. Component Extractors (Zero-Copy Str)
+# 2. Component Extractors (Zero-Copy StrView)
 # ============================================================
 
-pub def scheme(u: Str) -> Str
-  idx = u.index_of_str("://")
-  if idx < 0 then "" else u.slice(0, idx) end
+pub def scheme(u: StrView) -> StrView
+  if idx = u.find("://") then u.slice(0, idx) else "" end
 end
 
-pub def authority(u: Str) -> Str
-  idx = u.index_of_str("://")
-  start = if idx < 0 then 0 else idx + 3 end
-  len = u.size.to_int
+pub def authority(u: StrView) -> StrView
+  start = if idx = u.find("://") then idx + 3 else 0 end
+  len = u.size
   i = start
   while i < len
     b = u.byte_at(i)
@@ -177,68 +205,64 @@ pub def authority(u: Str) -> Str
   u.slice(start, i)
 end
 
-pub def userinfo(u: Str) -> Str
+pub def userinfo(u: StrView) -> StrView
   auth = authority(u)
-  at = auth.rindex_of('@')
-  if at < 0 then "" else auth.slice(0, at) end
+  if at = auth.rfind_char('@') then auth.slice(0, at) else "" end
 end
 
-pub def username(u: Str) -> Str
+pub def username(u: StrView) -> StrView
   ui = userinfo(u)
   return "" if ui.empty?
-  colon = ui.index_of(':')
-  if colon < 0 then ui else ui.slice(0, colon) end
+  if colon = ui.find_char(':') then ui.slice(0, colon) else ui end
 end
 
-pub def password(u: Str) -> Str
+pub def password(u: StrView) -> StrView
   ui = userinfo(u)
   return "" if ui.empty?
-  colon = ui.index_of(':')
-  if colon < 0 then "" else ui.slice(colon + 1, ui.size) end
+  if colon = ui.find_char(':') then ui.slice(colon + 1, ui.size) else "" end
 end
 
-pub def host(u: Str) -> Str
+pub def host(u: StrView) -> StrView
   auth = authority(u)
-  at = auth.rindex_of('@')
-  if at < 0 then auth else auth.slice(at + 1, auth.size) end
+  if at = auth.rfind_char('@') then auth.slice(at + 1, auth.size) else auth end
 end
 
 # Returns hostname without `:port` (preserves IPv6 brackets `[::1]`).
-pub def hostname(u: Str) -> Str
+pub def hostname(u: StrView) -> StrView
   h = host(u)
-  hlen = h.size.to_int
+  hlen = h.size
   return h if hlen == 0
   if h.byte_at(0) == 91_u8
-    rb = h.index_of(']')
-    if rb >= 0
+    if rb = h.find_char(']')
       return h.slice(0, rb + 1)
     end
     return h
   end
-  colon = h.rindex_of(':')
-  if colon < 0 then h else h.slice(0, colon) end
+  if colon = h.rfind_char(':') then h.slice(0, colon) else h end
 end
 
 # Returns explicit numeric port (0..65535), or -1 if absent or invalid.
-pub def port(u: Str) -> Int64
+pub def port(u: StrView) -> Int64
   h = host(u)
-  hlen = h.size.to_int
+  hlen = h.size
   return -1 if hlen == 0
   port_start = -1
   if h.byte_at(0) == 91_u8
-    rb = h.index_of(']')
-    if rb >= 0 && rb + 1 < hlen && h.byte_at(rb + 1) == 58_u8
-      port_start = rb + 2
+    if rb = h.find_char(']')
+      if rb + 1 < hlen && h.byte_at(rb + 1) == 58_u8
+        port_start = rb + 2
+      end
     end
   else
-    colon = h.rindex_of(':')
-    if colon >= 0 && colon + 1 < hlen
-      port_start = colon + 1
+    if colon = h.rfind_char(':')
+      if colon + 1 < hlen
+        port_start = colon + 1
+      end
     end
   end
   return -1 if port_start < 0 || port_start >= hlen
   p_str = h.slice(port_start, hlen)
-  plen = p_str.size.to_int
+  plen = p_str.size
   return -1 if plen == 0 || plen > 5
   acc = 0
   i = 0
@@ -251,7 +275,7 @@ pub def port(u: Str) -> Int64
   if acc >= 0 && acc <= 65535 then acc else -1 end
 end
 
-pub def default_port(s: Str) -> Int64
+pub def default_port(s: StrView) -> Int64
   if s.casecmp?("http") || s.casecmp?("ws")
     80
   elsif s.casecmp?("https") || s.casecmp?("wss")
@@ -263,30 +287,29 @@ pub def default_port(s: Str) -> Int64
   end
 end
 
-pub def effective_port(u: Str) -> Int64
+pub def effective_port(u: StrView) -> Int64
   p = port(u)
   if p >= 0 then p else default_port(scheme(u)) end
 end
 
-pub def path(u: Str) -> Str
+pub def path(u: StrView) -> StrView
   parse(u).path
 end
 
-pub def query(u: Str) -> Str
+pub def query(u: StrView) -> StrView
   parse(u).query
 end
 
-pub def fragment(u: Str) -> Str
-  h = u.index_of('#')
-  if h < 0 then "" else u.slice(h + 1, u.size) end
+pub def fragment(u: StrView) -> StrView
+  if h = u.find_char('#') then u.slice(h + 1, u.size) else "" end
 end
 
 # ============================================================
 # 3. Path Normalization, Safe Schemes & Relative URL Joining
 # ============================================================
 
-pub def normalize_path(p: Str) -> String
-  len = p.size.to_int
+pub def normalize_path(p: StrView) -> String
+  len = p.size
   return "/" if len == 0
   leading_slash = p.byte_at(0) == 47_u8
   trailing_slash = p.byte_at(len - 1) == 47_u8
@@ -317,7 +340,7 @@ pub def normalize_path(p: Str) -> String
     end
   end
 
-  buf = StringBuf.with_capacity(len.to_size + 4_u64)
+  mut buf = String.with_capacity(len + 4)
   if leading_slash
     buf.push_byte!(47_u8)
   end
@@ -340,13 +363,13 @@ pub def normalize_path(p: Str) -> String
       return ""
     end
   end
-  buf.freeze
+  buf
 end
 
 # Rejects javascript:, vbscript:, data: schemes (even obfuscated with control bytes).
-pub def safe_scheme?(u: Str) -> Bool
-  clean = StringBuf.with_capacity(u.size)
-  len = u.size.to_int
+pub def safe_scheme?(u: StrView) -> Bool
+  mut clean = String.with_capacity(u.size)
+  len = u.size
   i = 0
   while i < len
     b = u.byte_at(i)
@@ -355,19 +378,20 @@ pub def safe_scheme?(u: Str) -> Bool
     end
     i += 1
   end
-  s = clean.freeze
-  sv = s.as_str
-  return true if sv.empty?
-  return true if sv.starts_with?("/") || sv.starts_with?("#") || sv.starts_with?("?")
-  colon = sv.index_of(':')
-  slash = sv.index_of('/')
-  return true if colon < 0 || (slash >= 0 && slash < colon)
-  sc = sv.slice(0, colon)
+  return true if clean.empty?
+  return true if clean.starts_with?("/") || clean.starts_with?("#") || clean.starts_with?("?")
+  colon_opt = clean.find_char(':')
+  return true if colon_opt.none?
+  colon = colon_opt.unwrap
+  if slash = clean.find_char('/')
+    return true if slash < colon
+  end
+  sc = clean.slice(0, colon)
   sc.casecmp?("http") || sc.casecmp?("https") || sc.casecmp?("mailto")
 end
 
-def has_rfc3986_scheme?(s: Str) -> Bool
-  colon = s.index_of(':')
+def has_rfc3986_scheme?(s: StrView) -> Bool
+  colon = s.find_char(':').unwrap_or(-1)
   return false if colon <= 0
   i = 0
   while i < colon
@@ -377,14 +401,14 @@ def has_rfc3986_scheme?(s: Str) -> Bool
   true
 end
 
-pub def join(base: Str, rel: Str) -> String
+pub def join(base: StrView, rel: StrView) -> String
   return base.to_string if rel.empty?
-  return rel.to_string if rel.index_of_str("://") >= 0 || has_rfc3986_scheme?(rel)
+  return rel.to_string if rel.find("://").some? || has_rfc3986_scheme?(rel)
   parts = parse(base)
   if rel.starts_with?("//") && !parts.scheme.empty?
     return "#{parts.scheme}:#{rel}"
   end
-  buf = StringBuf.with_capacity(base.size + rel.size + 4)
+  mut buf = String.with_capacity(base.size + rel.size + 4)
   if !parts.scheme.empty?
     buf << parts.scheme
     buf << "://"
@@ -402,8 +426,7 @@ pub def join(base: Str, rel: Str) -> String
     if p.ends_with?("/")
       buf << p
     else
-      last_slash = p.rindex_of('/')
-      if last_slash >= 0
+      if last_slash = p.rfind_char('/')
         buf << p.slice(0, last_slash + 1)
       else
         buf << "/"
@@ -411,7 +434,7 @@ pub def join(base: Str, rel: Str) -> String
     end
     buf << rel
   end
-  buf.freeze
+  buf
 end
 
 # ============================================================
@@ -434,10 +457,10 @@ def from_hex(b: UInt8) -> Int64
   end
 end
 
-def write_encoded!(mut buf: StringBuf, text: Str)
+def write_encoded!(mut buf: String, text: StrView)
   i = 0
   chunk_start = 0
-  len = text.size.to_int
+  len = text.size
   while i < len
     b = text.byte_at(i)
     if is_unreserved?(b)
@@ -459,17 +482,17 @@ def write_encoded!(mut buf: StringBuf, text: Str)
 end
 
 # RFC 3986 percent-encoding.
-pub def encode(text: Str) -> String
-  buf = StringBuf.with_capacity(text.size + 16)
+pub def encode(text: StrView) -> String
+  mut buf = String.with_capacity(text.size + 16)
   write_encoded!(mut buf, text)
-  buf.freeze
+  buf
 end
 
 # `application/x-www-form-urlencoded` encoding (space -> `+`).
-pub def form_encode(text: Str) -> String
-  buf = StringBuf.with_capacity(text.size + 16)
+pub def form_encode(text: StrView) -> String
+  mut buf = String.with_capacity(text.size + 16)
   i = 0
-  len = text.size.to_int
+  len = text.size
   while i < len
     b = text.byte_at(i)
     if b == 32_u8
@@ -483,14 +506,14 @@ pub def form_encode(text: Str) -> String
     end
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 # Strict RFC 3986 percent-decoding (rejects malformed `%` escapes; does NOT convert `+`).
-pub def decode(text: Str) -> Result[String, ParseError]
-  buf = StringBuf.with_capacity(text.size)
+pub def decode(text: StrView) -> Result[String, ParseError]
+  mut buf = String.with_capacity(text.size)
   i = 0
-  len = text.size.to_int
+  len = text.size
   while i < len
     b = text.byte_at(i)
     if b == 37_u8
@@ -509,14 +532,14 @@ pub def decode(text: Str) -> Result[String, ParseError]
       i += 1
     end
   end
-  Ok(buf.freeze)
+  Ok(buf)
 end
 
 # Strict `application/x-www-form-urlencoded` decoding (`+` -> space, strict `%XX`).
-pub def form_decode(text: Str) -> Result[String, ParseError]
-  buf = StringBuf.with_capacity(text.size)
+pub def form_decode(text: StrView) -> Result[String, ParseError]
+  mut buf = String.with_capacity(text.size)
   i = 0
-  len = text.size.to_int
+  len = text.size
   while i < len
     b = text.byte_at(i)
     if b == 43_u8
@@ -538,14 +561,14 @@ pub def form_decode(text: Str) -> Result[String, ParseError]
       i += 1
     end
   end
-  Ok(buf.freeze)
+  Ok(buf)
 end
 
 # Forgiving form-decoding helper (leaves invalid `%` literals intact).
-pub def form_decode_lossy(text: Str) -> String
-  buf = StringBuf.with_capacity(text.size)
+pub def form_decode_lossy(text: StrView) -> String
+  mut buf = String.with_capacity(text.size)
   i = 0
-  len = text.size.to_int
+  len = text.size
   while i < len
     b = text.byte_at(i)
     if b == 43_u8
@@ -566,7 +589,7 @@ pub def form_decode_lossy(text: Str) -> String
       i += 1
     end
   end
-  buf.freeze
+  buf
 end
 
 # ============================================================
@@ -574,68 +597,75 @@ end
 # ============================================================
 
 # Looks up the first matching query parameter and returns its decoded value.
-pub def query_get(qs: Str, key: Str) -> Option[String]
+pub def query_get(qs: StrView, key: StrView) -> Option[String]
   pos = 0
-  len = qs.size.to_int
+  len = qs.size
   while pos < len
     rest = qs.slice(pos, len)
-    amp = rest.index_of('&')
-    pair = if amp < 0 then rest else rest.slice(0, amp) end
-    eq = pair.index_of('=')
+    amp = rest.find_char('&')
+    pair = if a = amp then rest.slice(0, a) else rest end
+    eq = pair.find_char('=').unwrap_or(-1)
     if eq > 0
       k = form_decode_lossy(pair.slice(0, eq))
-      if k.as_str == key
+      if k == key
         return Some(form_decode_lossy(pair.slice(eq + 1, pair.size)))
       end
     elsif !pair.empty?
       k = form_decode_lossy(pair)
-      if k.as_str == key
+      if k == key
         return Some("")
       end
     end
-    break if amp < 0
-    pos = pos + amp + 1
+    if a = amp
+      pos = pos + a + 1
+    else
+      break
+    end
   end
   None
 end
 
-pub def query_has?(qs: Str, key: Str) -> Bool
+pub def query_has?(qs: StrView, key: StrView) -> Bool
   query_get(qs, key).some?
 end
 
 # Returns all decoded values for a repeated query parameter (e.g. `tag=a&tag=b`).
-pub def query_get_all(qs: Str, key: Str) -> Array[String]
+pub def query_get_all(qs: StrView, key: StrView) -> Array[String]
   out = Array[String].new
   pos = 0
-  len = qs.size.to_int
+  len = qs.size
   while pos < len
     rest = qs.slice(pos, len)
-    amp = rest.index_of('&')
-    pair = if amp < 0 then rest else rest.slice(0, amp) end
-    eq = pair.index_of('=')
-    if eq > 0
-      k = form_decode_lossy(pair.slice(0, eq))
-      if k.as_str == key
-        out.push!(form_decode_lossy(pair.slice(eq + 1, pair.size)))
+    amp = rest.find_char('&')
+    pair = if a = amp then rest.slice(0, a) else rest end
+    if eq = pair.find_char('=')
+      if eq > 0
+        k = form_decode_lossy(pair.slice(0, eq))
+        if k == key
+          out.push!(form_decode_lossy(pair.slice(eq + 1, pair.size)))
+        end
       end
     end
-    break if amp < 0
-    pos = pos + amp + 1
+    if a = amp
+      pos = pos + a + 1
+    else
+      break
+    end
   end
   out
 end
 
 pub struct QueryBuilder
-  buf: StringBuf
+  buf: String
   count: Int64
 end
 
 impl QueryBuilder
   pub def new -> QueryBuilder
-    QueryBuilder.new(buf: StringBuf.with_capacity(64), count: 0)
+    QueryBuilder.new(buf: String.with_capacity(64), count: 0)
   end
 
-  pub def add!(key: Str, val: Str)
+  pub def add!(key: StrView, val: StrView)
     if @count > 0
       @buf.push_byte!(38_u8)
     end
@@ -645,7 +675,7 @@ impl QueryBuilder
     write_encoded!(mut @buf, val)
   end
 
-  pub def add_i64!(key: Str, val: Int64)
+  pub def add_i64!(key: StrView, val: Int64)
     if @count > 0
       @buf.push_byte!(38_u8)
     end
@@ -655,6 +685,6 @@ impl QueryBuilder
   end
 
   pub def build! -> String
-    @buf.freeze
+    @buf.clone
   end
 end

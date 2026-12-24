@@ -34,7 +34,7 @@ end
 
 # Checks whether the host CPU supports the given feature (or comma-separated list),
 # e.g. `cpu.has_feature?("avx2,fma")`, `cpu.has_feature?("aes")`, `cpu.has_feature?("crc")`.
-pub def has_feature?(name: Str) -> Bool
+pub def has_feature?(name: StrView) -> Bool
   Cpu.has_feature?(name)
 end
 

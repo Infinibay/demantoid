@@ -1,10 +1,13 @@
 # Demantoid Standard Library — Thread Sleep, Yield, Identity, Parallelism & Deadlines
 
 module StdSyncThread
+no_alloc
 
 extern_spec("dm_rt")
   def dm_rt_sleep_ns(ns: Int64) as "dm_rt_sleep_ns"
-  def dm_rt_par_num_threads -> Int64 as "dm_rt_par_num_threads"
+  def dm_rt_par_num_threads -> res: Int64 as "dm_rt_par_num_threads"
+    ensures res >= 1
+  end
   def dm_thread_yield as "dm_thread_yield"
   def dm_thread_current_id -> UInt64 as "dm_thread_current_id"
 end

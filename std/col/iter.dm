@@ -8,6 +8,32 @@ module StdColIter
 import std.prelude
 
 # ============================================================
+# Verified Iterator Remaining & Step Kernels (Formally Verified)
+# ============================================================
+
+pub verified total def iter_remaining(pos: Int64, len: Int64) -> res: Int64
+  requires pos >= 0 && len >= 0
+  ensures  res >= 0 && (pos >= len ==> res == 0) && (pos < len ==> pos + res == len)
+
+  if pos >= len
+    0
+  else
+    len - pos
+  end
+end
+
+pub verified total def iter_step_count(len: Int64, step: Int64) -> res: Int64
+  requires len >= 0 && step > 0 && len <= 1000000000 && step <= 1000000000
+  ensures  res >= 0 && (len == 0 ==> res == 0)
+
+  if len == 0
+    0
+  else
+    ((len - 1) / step) + 1
+  end
+end
+
+# ============================================================
 # Iterator Trait
 # ============================================================
 

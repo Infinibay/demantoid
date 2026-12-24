@@ -50,6 +50,7 @@ end
 # Vec4f64 (256-bit / <4 x double> via LLVM `Simd.*_f64x4`)
 # ============================================================
 
+#[align(32)]
 pub struct Vec4f64
   lanes: FixedArray[Float64, 4]
 end
@@ -132,14 +133,9 @@ impl Vec4f64
   end
 
   pub def abs -> Vec4f64
-    out = Vec4f64.new
-    i: Size = 0_u64
-    while i < 4_u64
-      v = @lanes[i]
-      out.lanes[i] = if v < 0.0 then -v else v end
-      i += 1_u64
-    end
-    out
+    v = f64x4.from_array(@lanes)
+    z = f64x4.splat(0.0)
+    Vec4f64.new(lanes: v.max(z - v).to_array)
   end
 end
 
@@ -147,6 +143,7 @@ end
 # Vec4f32 (128-bit / <4 x float> via LLVM `Simd.*_f32x4`)
 # ============================================================
 
+#[align(16)]
 pub struct Vec4f32
   lanes: FixedArray[Float32, 4]
 end
@@ -218,6 +215,7 @@ end
 # Vec4i32 (128-bit / <4 x i32> via LLVM `Simd.*_i32x4`)
 # ============================================================
 
+#[align(16)]
 pub struct Vec4i32
   lanes: FixedArray[Int32, 4]
 end
@@ -281,6 +279,7 @@ end
 # Vec16u8 (128-bit / <16 x i8> via LLVM `Simd.*_u8x16`)
 # ============================================================
 
+#[align(16)]
 pub struct Vec16u8
   lanes: FixedArray[UInt8, 16]
 end
@@ -291,18 +290,15 @@ impl Vec16u8
   end
 
   pub def splat(v: UInt8) -> Vec16u8
-    out = Vec16u8.new
-    i: Size = 0_u64
-    while i < 16_u64
-      out.lanes[i] = v
-      i += 1_u64
-    end
-    out
+    Vec16u8.new(lanes: u8x16.splat(v).to_array)
   end
 
   pub def from_bytes(data: Bytes, offset: Size) -> Vec16u8
-    out = Vec16u8.new
     n = data.size
+    if offset <= n && n - offset >= 16_u64
+      return Vec16u8.new(lanes: u8x16.load(data.as_ptr, offset.to_i64).to_array)
+    end
+    out = Vec16u8.new
     i: Size = 0_u64
     while i < 16_u64
       idx = offset + i
@@ -348,13 +344,9 @@ impl Vec16u8
   end
 
   pub def sub(other: Vec16u8) -> Vec16u8
-    out = Vec16u8.new
-    i: Size = 0_u64
-    while i < 16_u64
-      out.lanes[i] = (@lanes[i].to_u64 - other.lanes[i].to_u64).to_u8
-      i += 1_u64
-    end
-    out
+    a = u8x16.from_array(@lanes)
+    b = u8x16.from_array(other.lanes)
+    Vec16u8.new(lanes: (a - b).to_array)
   end
 
   pub def saturating_add(other: Vec16u8) -> Vec16u8
@@ -407,15 +399,16 @@ impl Vec16u8
   end
 
   pub def sad(other: Vec16u8) -> UInt64
-    acc: UInt64 = 0_u64
-    i: Size = 0_u64
-    while i < 16_u64
-      va = @lanes[i].to_u64
-      vb = other.lanes[i].to_u64
-      acc += if va >= vb then va - vb else vb - va end
-      i += 1_u64
+    a = u8x16.from_array(@lanes)
+    b = u8x16.from_array(other.lanes)
+    diff = saturating do
+      (a - b) | (b - a)
     end
-    acc
+    lanes = diff.to_array
+    lanes[0].to_u64 + lanes[1].to_u64 + lanes[2].to_u64 + lanes[3].to_u64 +
+      lanes[4].to_u64 + lanes[5].to_u64 + lanes[6].to_u64 + lanes[7].to_u64 +
+      lanes[8].to_u64 + lanes[9].to_u64 + lanes[10].to_u64 + lanes[11].to_u64 +
+      lanes[12].to_u64 + lanes[13].to_u64 + lanes[14].to_u64 + lanes[15].to_u64
   end
 end
 
@@ -429,26 +422,67 @@ pub def eq_byte_mask16(v: u8x16, needle: UInt8) -> UInt64
   (v == needle).bitmask
 end
 
-# 16-byte SIMD byte search (`memchr` style) using `PCMPEQB` + `PMOVMSKB` + `TZCNT`.
+# 32-byte AVX2 / 16-byte SSE/NEON SIMD byte search (`memchr` style) using `PCMPEQB` + `PMOVMSKB` + `TZCNT`.
 pub def find_byte(data: Bytes, needle: UInt8) -> Int64
   n = data.size
-  i: Size = 0_u64
   p = data.as_ptr
-  while i + 16_u64 <= n
-    v = u8x16.load(p, i.to_i64)
-    mask = (v == needle).bitmask
-    if mask != 0_u64
-      return (i + mask.ctz).to_i64
-    end
-    i += 16_u64
+  dispatch cpu
+    when x86_64("avx2")
+      found: Int64 = -1
+      i: Size = 0_u64
+      while i + 32_u64 <= n
+        v = u8x32.load(p, i.to_i64)
+        mask = (v == needle).bitmask
+        if mask != 0_u64
+          found = (i + mask.ctz).to_i64
+          break
+        end
+        i += 32_u64
+      end
+      if found < 0
+        while i + 16_u64 <= n
+          v = u8x16.load(p, i.to_i64)
+          mask = (v == needle).bitmask
+          if mask != 0_u64
+            found = (i + mask.ctz).to_i64
+            break
+          end
+          i += 16_u64
+        end
+      end
+      if found < 0
+        while i < n
+          if data.byte_at(i) == needle
+            found = i.to_i64
+            break
+          end
+          i += 1_u64
+        end
+      end
+      found
+    else
+      found: Int64 = -1
+      i: Size = 0_u64
+      while i + 16_u64 <= n
+        v = u8x16.load(p, i.to_i64)
+        mask = (v == needle).bitmask
+        if mask != 0_u64
+          found = (i + mask.ctz).to_i64
+          break
+        end
+        i += 16_u64
+      end
+      if found < 0
+        while i < n
+          if data.byte_at(i) == needle
+            found = i.to_i64
+            break
+          end
+          i += 1_u64
+        end
+      end
+      found
   end
-  while i < n
-    if data.byte_at(i) == needle
-      return i.to_i64
-    end
-    i += 1_u64
-  end
-  -1
 end
 
 # Quantized 16-lane signed int8 dot product -> Int32 (`SDOT` on ARM64 dotprod / `VPMADDUBSW` on x86_64).

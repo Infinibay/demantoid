@@ -12,7 +12,7 @@ module UiAndGraph
 
 # --- 1. Lexical extension in Ruby Refinements style (100% static, 0 cost, 0 global monkey-patching) ---
 module TextExt
-  extend Str
+  extend StrView
     def blank? -> Bool = self.trim.empty?
   end
 end

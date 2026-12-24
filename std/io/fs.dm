@@ -33,31 +33,39 @@ end
 # ============================================================
 
 extern_spec("dm_rt")
-  def fs_rt_open(path: Str, flags: Int32, mode: Int32) -> Int32 as "dm_fs_open"
+  def fs_rt_open(path: StrView, flags: Int32, mode: Int32) -> Int32 as "dm_fs_open"
   def fs_rt_close(fd: Int32) -> Int32 as "dm_fs_close"
-  def fs_rt_read(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_fs_read"
-  def fs_rt_write(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_fs_write"
-  def fs_rt_seek(fd: Int32, offset: Int64, whence: Int32) -> Int64 as "dm_fs_seek"
+  def fs_rt_read(fd: Int32, buf: RawPtr, len: Int64) -> res: Int64 as "dm_fs_read"
+    ensures res >= -1
+  end
+  def fs_rt_write(fd: Int32, buf: RawPtr, len: Int64) -> res: Int64 as "dm_fs_write"
+    ensures res >= -1
+  end
+  def fs_rt_seek(fd: Int32, offset: Int64, whence: Int32) -> res: Int64 as "dm_fs_seek"
+    ensures res >= -1
+  end
   def fs_rt_flush(fd: Int32) -> Int32 as "dm_fs_flush"
   def fs_rt_truncate(fd: Int32, size: Int64) -> Int32 as "dm_fs_truncate"
   def fs_rt_flock(fd: Int32, op: Int32) -> Int32 as "dm_fs_flock"
-  def fs_rt_stat(path: Str, follow_links: Int32, mut out_i64: Array[Int64]) -> Int32 as "dm_fs_stat"
+  def fs_rt_stat(path: StrView, follow_links: Int32, mut out_i64: Array[Int64]) -> Int32 as "dm_fs_stat"
   def fs_rt_fstat(fd: Int32, mut out_i64: Array[Int64]) -> Int32 as "dm_fs_fstat"
-  def fs_rt_mkdir(path: Str, mode: Int32) -> Int32 as "dm_fs_mkdir"
-  def fs_rt_rmdir(path: Str) -> Int32 as "dm_fs_rmdir"
-  def fs_rt_remove(path: Str) -> Int32 as "dm_rt_file_remove"
+  def fs_rt_mkdir(path: StrView, mode: Int32) -> Int32 as "dm_fs_mkdir"
+  def fs_rt_rmdir(path: StrView) -> Int32 as "dm_fs_rmdir"
+  def fs_rt_remove(path: StrView) -> Int32 as "dm_rt_file_remove"
   def fs_rt_errno -> Int32 as "dm_sys_errno"
-  def fs_rt_rename(src: Str, dst: Str) -> Int32 as "dm_fs_rename"
-  def fs_rt_symlink(target: Str, linkpath: Str) -> Int32 as "dm_fs_symlink"
-  def fs_rt_readlink(mut out: String, path: Str) -> Int32 as "dm_fs_readlink"
-  def fs_rt_chmod(path: Str, mode: Int32) -> Int32 as "dm_fs_chmod"
-  def fs_rt_realpath(mut out: String, path: Str) -> Int32 as "dm_fs_realpath"
-  def fs_rt_read_dir(mut out: Array[String], path: Str) -> Int32 as "dm_fs_read_dir"
-  def fs_rt_mkstemp(mut out_path: String, prefix: Str) -> Int32 as "dm_fs_mkstemp"
-  def fs_rt_mkdtemp(mut out_path: String, prefix: Str) -> Int32 as "dm_fs_mkdtemp"
-  def fs_rt_read_bytes(mut out_u8: Array[UInt8], path: Str) -> Int32 as "dm_fs_read_bytes"
-  def fs_rt_write_bytes(path: Str, bytes: Bytes) -> Int32 as "dm_fs_write_bytes"
-  def fs_rt_getpid -> Int64 as "dm_os_pid"
+  def fs_rt_rename(src: StrView, dst: StrView) -> Int32 as "dm_fs_rename"
+  def fs_rt_symlink(target: StrView, linkpath: StrView) -> Int32 as "dm_fs_symlink"
+  def fs_rt_readlink(mut out: String, path: StrView) -> Int32 as "dm_fs_readlink"
+  def fs_rt_chmod(path: StrView, mode: Int32) -> Int32 as "dm_fs_chmod"
+  def fs_rt_realpath(mut out: String, path: StrView) -> Int32 as "dm_fs_realpath"
+  def fs_rt_read_dir(mut out: Array[String], path: StrView) -> Int32 as "dm_fs_read_dir"
+  def fs_rt_mkstemp(mut out_path: String, prefix: StrView) -> Int32 as "dm_fs_mkstemp"
+  def fs_rt_mkdtemp(mut out_path: String, prefix: StrView) -> Int32 as "dm_fs_mkdtemp"
+  def fs_rt_read_bytes(mut out_u8: Array[UInt8], path: StrView) -> Int32 as "dm_fs_read_bytes"
+  def fs_rt_write_bytes(path: StrView, bytes: Bytes) -> Int32 as "dm_fs_write_bytes"
+  def fs_rt_getpid -> res: Int64 as "dm_os_pid"
+    ensures res > 0
+  end
   def fs_rt_mono_ns -> Int64 as "dm_rt_time_monotonic_ns"
 end
 
@@ -322,7 +330,7 @@ impl OpenOptions
     flags
   end
 
-  pub def open(p: Str) -> Result[File, IoError]
+  pub def open(p: StrView) -> Result[File, IoError]
     flags = to_flags
     if flags < 1 || flags > 63
       return Err(IoError.invalid("OpenOptions requires at least one access mode"))
@@ -446,21 +454,21 @@ impl Seeker for File
 end
 
 impl File
-  pub def open(p: Str) -> Result[File, IoError]
+  pub def open(p: StrView) -> Result[File, IoError]
     OpenOptions.new.read(true).open(p)
   end
 
-  pub def create(p: Str) -> Result[File, IoError]
+  pub def create(p: StrView) -> Result[File, IoError]
     OpenOptions.new.write(true).create(true).truncate(true).open(p)
   end
 
-  pub def open_options(p: Str, opts: OpenOptions) -> Result[File, IoError]
+  pub def open_options(p: StrView, opts: OpenOptions) -> Result[File, IoError]
     opts.open(p)
   end
 
   pub def fd -> Int32 = @fd
   pub def closed? -> Bool = @fd < 0_i32
-  pub def file_path -> Str = @path
+  pub def file_path -> StrView = @path
 
   pub def tell! -> Result[Int64, IoError]
     seek!(SeekFrom::Current(0))
@@ -561,7 +569,7 @@ impl File
     Ok(Unit)
   end
 
-  pub def write_str!(s: Str) -> Result[Int64, IoError]
+  pub def write_str!(s: StrView) -> Result[Int64, IoError]
     return Err(IoError.invalid("file is closed")) if @fd < 0_i32
     write_fd_all(@fd, s.as_bytes)
   end
@@ -586,13 +594,13 @@ impl File
     raw = try read_to_end!
     n = raw.size.to_i64
     return Ok("") if n == 0
-    sb = StringBuf.with_capacity(raw.size)
+    sb = String.with_capacity(n)
     i = 0
     while i < n
       sb.push_byte!(raw[i])
       i += 1
     end
-    Ok(sb.freeze)
+    Ok(sb)
   end
 
   pub def close! -> Result[Unit, IoError]
@@ -614,7 +622,7 @@ end
 # 6. One-Shot Filesystem Operations (Result[T, IoError])
 # ============================================================
 
-pub def read_bytes(p: Str) -> Result[Array[UInt8], IoError]
+pub def read_bytes(p: StrView) -> Result[Array[UInt8], IoError]
   out = Array[UInt8].new
   rc = trusted(reason: "dm_fs_read_bytes reads full file into owned Array[UInt8]") do
     dm_rt.fs_rt_read_bytes(mut out, p)
@@ -626,20 +634,20 @@ pub def read_bytes(p: Str) -> Result[Array[UInt8], IoError]
   end
 end
 
-pub def read_string(p: Str) -> Result[String, IoError]
+pub def read_string(p: StrView) -> Result[String, IoError]
   raw = try read_bytes(p)
   n = raw.size.to_i64
   return Ok("") if n == 0
-  sb = StringBuf.with_capacity(raw.size)
+  sb = String.with_capacity(n)
   i = 0
   while i < n
     sb.push_byte!(raw[i])
     i += 1
   end
-  Ok(sb.freeze)
+  Ok(sb)
 end
 
-pub def write_bytes(p: Str, data: Bytes) -> Result[Unit, IoError]
+pub def write_bytes(p: StrView, data: Bytes) -> Result[Unit, IoError]
   rc = trusted(reason: "dm_fs_write_bytes writes valid Bytes slice to path") do
     dm_rt.fs_rt_write_bytes(p, data)
   end
@@ -650,14 +658,14 @@ pub def write_bytes(p: Str, data: Bytes) -> Result[Unit, IoError]
   end
 end
 
-pub def write_string(p: Str, content: Str) -> Result[Unit, IoError]
+pub def write_string(p: StrView, content: StrView) -> Result[Unit, IoError]
   write_bytes(p, content.as_bytes)
 end
 
 # Crash-safe atomic write: creates a unique temporary file in the same directory
 # with `O_CREAT | O_EXCL`, writes all bytes, fsyncs, closes, and atomically renames
 # over `p`. On any failure prior to rename, the temporary file is removed.
-pub def write_atomic(p: Str, data: Bytes) -> Result[Unit, IoError]
+pub def write_atomic(p: StrView, data: Bytes) -> Result[Unit, IoError]
   return Err(IoError.invalid("write_atomic: empty path")) if p.empty?
   base = path.basename(p)
   if base.empty? || base == "." || base == ".." || base == "/" || base == "\\"
@@ -712,17 +720,17 @@ pub def write_atomic(p: Str, data: Bytes) -> Result[Unit, IoError]
   Err(IoError.new_kind(IoErrorKind::AlreadyExists, "write_atomic: exhausted temporary file attempts"))
 end
 
-pub def write_str_atomic(p: Str, text: Str) -> Result[Unit, IoError]
+pub def write_str_atomic(p: StrView, text: StrView) -> Result[Unit, IoError]
   write_atomic(p, text.as_bytes)
 end
 
-pub def append_string(p: Str, content: Str) -> Result[Unit, IoError]
+pub def append_string(p: StrView, content: StrView) -> Result[Unit, IoError]
   f = try OpenOptions.new.write(true).append(true).create(true).open(p)
   try f.write_all!(content.as_bytes)
   f.close!
 end
 
-pub def copy_file(src: Str, dst: Str) -> Result[Int64, IoError]
+pub def copy_file(src: StrView, dst: StrView) -> Result[Int64, IoError]
   reader = try File.open(src)
   writer = try File.create(dst)
   total = try io.copy!(mut reader, mut writer)
@@ -731,7 +739,7 @@ pub def copy_file(src: Str, dst: Str) -> Result[Int64, IoError]
   Ok(total)
 end
 
-pub def remove_file(p: Str) -> Result[Unit, IoError]
+pub def remove_file(p: StrView) -> Result[Unit, IoError]
   ok = trusted(reason: "dm_rt_file_remove unlinks path via libc remove") do
     dm_rt.fs_rt_remove(p)
   end
@@ -749,7 +757,7 @@ pub def remove_file(p: Str) -> Result[Unit, IoError]
   end
 end
 
-pub def rename(src: Str, dst: Str) -> Result[Unit, IoError]
+pub def rename(src: StrView, dst: StrView) -> Result[Unit, IoError]
   rc = trusted(reason: "dm_fs_rename performs atomic POSIX rename") do
     dm_rt.fs_rt_rename(src, dst)
   end
@@ -760,7 +768,7 @@ pub def rename(src: Str, dst: Str) -> Result[Unit, IoError]
   end
 end
 
-def stat_impl(p: Str, follow_links: Int32) -> Result[Metadata, IoError]
+def stat_impl(p: StrView, follow_links: Int32) -> Result[Metadata, IoError]
   vals = Array[Int64].with_capacity(8_u64)
   rc = trusted(reason: "dm_fs_stat populates owned Array[Int64] with 8 stat metadata fields") do
     dm_rt.fs_rt_stat(p, follow_links, mut vals)
@@ -783,40 +791,40 @@ def stat_impl(p: Str, follow_links: Int32) -> Result[Metadata, IoError]
   ))
 end
 
-pub def stat(p: Str) -> Result[Metadata, IoError]
+pub def stat(p: StrView) -> Result[Metadata, IoError]
   stat_impl(p, 1_i32)
 end
 
-pub def lstat(p: Str) -> Result[Metadata, IoError]
+pub def lstat(p: StrView) -> Result[Metadata, IoError]
   stat_impl(p, 0_i32)
 end
 
-pub def exists?(p: Str) -> Bool
+pub def exists?(p: StrView) -> Bool
   lstat(p).ok?
 end
 
-pub def is_file?(p: Str) -> Bool
+pub def is_file?(p: StrView) -> Bool
   match stat(p)
     when Ok(m) then m.is_file?
     when Err(_) then false
   end
 end
 
-pub def is_dir?(p: Str) -> Bool
+pub def is_dir?(p: StrView) -> Bool
   match stat(p)
     when Ok(m) then m.is_dir?
     when Err(_) then false
   end
 end
 
-pub def is_symlink?(p: Str) -> Bool
+pub def is_symlink?(p: StrView) -> Bool
   match lstat(p)
     when Ok(m) then m.is_symlink?
     when Err(_) then false
   end
 end
 
-pub def mkdir(p: Str, mode: Int32) -> Result[Unit, IoError]
+pub def mkdir(p: StrView, mode: Int32) -> Result[Unit, IoError]
   clamped: Int32 = clamp_mode(mode.to_i64)
   rc = trusted(reason: "dm_fs_mkdir creates directory with clamped POSIX mode") do
     dm_rt.fs_rt_mkdir(p, clamped)
@@ -828,7 +836,7 @@ pub def mkdir(p: Str, mode: Int32) -> Result[Unit, IoError]
   end
 end
 
-pub def mkdir_all(p: Str, mode: Int32) -> Result[Unit, IoError]
+pub def mkdir_all(p: StrView, mode: Int32) -> Result[Unit, IoError]
   return Err(IoError.invalid("empty path")) if p.empty?
   norm = path.normalize(p)
   return Ok(Unit) if norm == "/" || norm == "."
@@ -858,7 +866,7 @@ pub def mkdir_all(p: Str, mode: Int32) -> Result[Unit, IoError]
   Ok(Unit)
 end
 
-pub def rmdir(p: Str) -> Result[Unit, IoError]
+pub def rmdir(p: StrView) -> Result[Unit, IoError]
   rc = trusted(reason: "dm_fs_rmdir removes empty POSIX directory") do
     dm_rt.fs_rt_rmdir(p)
   end
@@ -869,7 +877,7 @@ pub def rmdir(p: Str) -> Result[Unit, IoError]
   end
 end
 
-pub def read_dir(p: Str) -> Result[Array[DirEntry], IoError]
+pub def read_dir(p: StrView) -> Result[Array[DirEntry], IoError]
   names = Array[String].new
   rc = trusted(reason: "dm_fs_read_dir populates owned Array[String] with directory entry names") do
     dm_rt.fs_rt_read_dir(mut names, p)
@@ -894,7 +902,7 @@ pub def read_dir(p: Str) -> Result[Array[DirEntry], IoError]
   Ok(entries)
 end
 
-pub def remove_dir_all(p: Str) -> Result[Unit, IoError]
+pub def remove_dir_all(p: StrView) -> Result[Unit, IoError]
   meta = try lstat(p)
   if !meta.is_dir?
     return remove_file(p)
@@ -913,7 +921,7 @@ pub def remove_dir_all(p: Str) -> Result[Unit, IoError]
   rmdir(p)
 end
 
-def walk_rec(dir_path: Str, depth: Int64, max_depth: Int64, mut out: Array[WalkEntry]) -> Result[Unit, IoError]
+def walk_rec(dir_path: StrView, depth: Int64, max_depth: Int64, mut out: Array[WalkEntry]) -> Result[Unit, IoError]
   return Ok(Unit) if max_depth >= 0 && depth > max_depth
   entries = try read_dir(dir_path)
   n = entries.size.to_i64
@@ -933,13 +941,13 @@ def walk_rec(dir_path: Str, depth: Int64, max_depth: Int64, mut out: Array[WalkE
   Ok(Unit)
 end
 
-pub def walk(root: Str, max_depth: Int64) -> Result[Array[WalkEntry], IoError]
+pub def walk(root: StrView, max_depth: Int64) -> Result[Array[WalkEntry], IoError]
   out = Array[WalkEntry].new
   try walk_rec(root, 0, max_depth, mut out)
   Ok(out)
 end
 
-pub def symlink(target: Str, linkpath: Str) -> Result[Unit, IoError]
+pub def symlink(target: StrView, linkpath: StrView) -> Result[Unit, IoError]
   rc = trusted(reason: "dm_fs_symlink creates POSIX symbolic link") do
     dm_rt.fs_rt_symlink(target, linkpath)
   end
@@ -950,7 +958,7 @@ pub def symlink(target: Str, linkpath: Str) -> Result[Unit, IoError]
   end
 end
 
-pub def read_link(p: Str) -> Result[String, IoError]
+pub def read_link(p: StrView) -> Result[String, IoError]
   out = ""
   rc = trusted(reason: "dm_fs_readlink reads symlink target into owned out String") do
     dm_rt.fs_rt_readlink(mut out, p)
@@ -962,7 +970,7 @@ pub def read_link(p: Str) -> Result[String, IoError]
   end
 end
 
-pub def realpath(p: Str) -> Result[String, IoError]
+pub def realpath(p: StrView) -> Result[String, IoError]
   out = ""
   rc = trusted(reason: "dm_fs_realpath resolves canonical absolute path via POSIX realpath") do
     dm_rt.fs_rt_realpath(mut out, p)
@@ -974,7 +982,7 @@ pub def realpath(p: Str) -> Result[String, IoError]
   end
 end
 
-pub def chmod(p: Str, mode: Int32) -> Result[Unit, IoError]
+pub def chmod(p: StrView, mode: Int32) -> Result[Unit, IoError]
   clamped: Int32 = clamp_mode(mode.to_i64)
   rc = trusted(reason: "dm_fs_chmod applies clamped POSIX permission bits") do
     dm_rt.fs_rt_chmod(p, clamped)
@@ -1011,7 +1019,7 @@ impl Drop for TempFile
 end
 
 impl TempFile
-  pub def create(prefix: Str) -> Result[TempFile, IoError]
+  pub def create(prefix: StrView) -> Result[TempFile, IoError]
     p = ""
     fd = trusted(reason: "dm_fs_mkstemp atomically creates unique temp file with O_CLOEXEC") do
       dm_rt.fs_rt_mkstemp(mut p, prefix)
@@ -1027,7 +1035,7 @@ impl TempFile
     TempFile.create("dm_tmp_")
   end
 
-  pub def file_path -> Str = @path
+  pub def file_path -> StrView = @path
   pub def fd -> Int32 = @fd
 
   pub def keep!
@@ -1040,7 +1048,7 @@ impl TempFile
     Ok(Unit)
   end
 
-  pub def write_str!(s: Str) -> Result[Unit, IoError]
+  pub def write_str!(s: StrView) -> Result[Unit, IoError]
     write_all!(s.as_bytes)
   end
 
@@ -1062,7 +1070,7 @@ impl TempFile
 
   pub def read_to_string! -> Result[String, IoError]
     return Err(IoError.invalid("temp file is closed")) if @fd < 0_i32
-    sb = StringBuf.new
+    sb = String.new
     chunk = Array[UInt8].new
     while true
       chunk.resize!(4096_u64)
@@ -1080,7 +1088,7 @@ impl TempFile
         i += 1
       end
     end
-    Ok(sb.freeze)
+    Ok(sb)
   end
 
   pub def close! -> Result[Unit, IoError]
@@ -1108,7 +1116,7 @@ impl Drop for TempDir
 end
 
 impl TempDir
-  pub def create(prefix: Str) -> Result[TempDir, IoError]
+  pub def create(prefix: StrView) -> Result[TempDir, IoError]
     p = ""
     rc = trusted(reason: "dm_fs_mkdtemp atomically creates unique temporary directory") do
       dm_rt.fs_rt_mkdtemp(mut p, prefix)
@@ -1124,9 +1132,9 @@ impl TempDir
     TempDir.create("dm_dir_")
   end
 
-  pub def dir_path -> Str = @path
+  pub def dir_path -> StrView = @path
 
-  pub def child_path(rel: Str) -> String
+  pub def child_path(rel: StrView) -> String
     path.join(@path, rel)
   end
 

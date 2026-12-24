@@ -31,7 +31,7 @@ pub trait Clone
 end
 
 pub trait Error
-  def message -> Str
+  def message -> StrView
   def code -> Int64
 end
 
@@ -331,7 +331,7 @@ end
 
 impl Printable for Bool
   pub def to_s -> String
-    if self then "true".to_string else "false".to_string end
+    if self then "true" else "false" end
   end
 end
 
@@ -356,8 +356,8 @@ end
 
 impl Comparable for String
   pub def compare(other: Self) -> Int64
-    na = self.size.to_int
-    nb = other.size.to_int
+    na = self.size
+    nb = other.size
     lim = if na < nb then na else nb end
     i = 0
     while i < lim
@@ -374,7 +374,7 @@ end
 impl Hashable for String
   pub def hash64 -> UInt64
     h = 0xcbf29ce484222325_u64
-    n = self.size.to_int
+    n = self.size
     i = 0
     while i < n
       h = (h ^ self.byte_at(i).to_u64) * 0x100000001b3_u64
@@ -386,33 +386,33 @@ end
 
 impl Printable for String
   pub def to_s -> String
-    self.to_string
+    self.clone
   end
 end
 
 impl Default for String
   pub def default -> Self
-    "".to_string
+    ""
   end
 end
 
 impl Clone for String
   pub def clone -> Self
-    self.to_string
+    self.clone
   end
 end
 
-# --- Str ---
-impl Equatable for Str
+# --- StrView ---
+impl Equatable for StrView
   pub def equals?(other: Self) -> Bool
     self == other
   end
 end
 
-impl Comparable for Str
+impl Comparable for StrView
   pub def compare(other: Self) -> Int64
-    na = self.size.to_int
-    nb = other.size.to_int
+    na = self.size
+    nb = other.size
     lim = if na < nb then na else nb end
     i = 0
     while i < lim
@@ -426,10 +426,10 @@ impl Comparable for Str
   end
 end
 
-impl Hashable for Str
+impl Hashable for StrView
   pub def hash64 -> UInt64
     h = 0xcbf29ce484222325_u64
-    n = self.size.to_int
+    n = self.size
     i = 0
     while i < n
       h = (h ^ self.byte_at(i).to_u64) * 0x100000001b3_u64
@@ -439,7 +439,7 @@ impl Hashable for Str
   end
 end
 
-impl Printable for Str
+impl Printable for StrView
   pub def to_s -> String
     self.to_string
   end

@@ -140,13 +140,13 @@ end
 def bytes_to_string_inner(data: Bytes) -> String
   n = data.size
   return "" if n == 0_u64
-  sb = StringBuf.with_capacity(n)
+  sb = String.with_capacity(n.to_i64)
   i: Size = 0_u64
   while i < n
     sb.push_byte!(data.byte_at(i))
     i += 1_u64
   end
-  sb.freeze
+  sb
 end
 
 pub def to_string(data: Bytes) -> String
@@ -162,7 +162,7 @@ pub def hexdump(data: Bytes, width: Int64) -> String
   n = data.size.to_i64
   return "" if n == 0
   rows = (n + w - 1) / w
-  buf = StringBuf.with_capacity((rows * (w * 4 + 16)).to_u64)
+  buf = String.with_capacity(rows * (w * 4 + 16))
   off = 0
   while off < n
     if off > 0
@@ -204,7 +204,7 @@ pub def hexdump(data: Bytes, width: Int64) -> String
 
     off += w
   end
-  buf.freeze
+  buf
 end
 
 # ZigZag encoding/decoding for signed 64-bit varints
@@ -255,7 +255,7 @@ impl ByteBuf
     ByteBuf.new(data: b.to_array, rpos: 0)
   end
 
-  pub def from_str(s: Str) -> ByteBuf
+  pub def from_str(s: StrView) -> ByteBuf
     ByteBuf.from_bytes(s.as_bytes)
   end
 
@@ -392,7 +392,7 @@ impl ByteBuf
     end
   end
 
-  pub def push_str!(s: Str)
+  pub def push_str!(s: StrView)
     push_bytes!(s.as_bytes)
   end
 

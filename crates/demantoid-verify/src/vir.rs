@@ -719,6 +719,7 @@ pub enum ObligationKind {
     LoopInvariantPreserve,
     LoopDecreases,
     ProofLemma { lemma: String },
+    GpuBoundsSafe,
 }
 
 #[derive(Debug, Clone)]
@@ -1258,8 +1259,24 @@ impl<'a> VirLowerer<'a> {
                     "Unit" => Some(Ty::Unit),
                     "Float64" => Some(Ty::Float64),
                     "Float32" => Some(Ty::Float32),
+                    "Float16" | "F16" => Some(Ty::Float16),
+                    "BFloat16" | "BF16" => Some(Ty::BFloat16),
+                    "Float8E4M3" | "F8E4M3" | "FP8" => Some(Ty::Float8E4M3),
+                    "Float8E5M2" | "F8E5M2" => Some(Ty::Float8E5M2),
+                    "Float4E2M1" | "F4E2M1" | "FP4" => Some(Ty::Float4E2M1),
+                    "Float4x2" | "FP4x2" => Some(Ty::Float4x2),
+                    "GpuSlice" | "DeviceSlice" => {
+                        let elem = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => self.resolve_type_expr_to_ty(t),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Some(Ty::GpuSlice(Box::new(elem)))
+                    }
                     "Bytes" => Some(Ty::Bytes),
-                    "Str" => Some(Ty::Str),
+                    "StrView" => Some(Ty::Str),
                     "String" => Some(Ty::String),
                     "Array" => {
                         let elem = args
@@ -1818,7 +1835,7 @@ impl<'a> VirLowerer<'a> {
                 ));
                 return;
             }
-            "Array" | "Bytes" | "Str" | "String" => {
+            "Array" | "GpuSlice" | "DeviceSlice" | "Bytes" | "StrView" | "String" => {
                 let sz = VirExpr::Field {
                     base: Box::new(var_expr.clone()),
                     field: "size".to_string(),
@@ -2046,6 +2063,36 @@ impl<'a> VirLowerer<'a> {
                 None
             }
             ExprKind::FieldAccess { base, field, .. } => {
+                if matches!(&base.kind, ExprKind::Ident(b) if b == "gpu")
+                    && !var_types.contains_key("gpu")
+                    && matches!(
+                        field.as_str(),
+                        "id" | "global_id"
+                            | "global_id_x"
+                            | "global_id_y"
+                            | "global_id_z"
+                            | "block_id"
+                            | "block_id_x"
+                            | "block_id_y"
+                            | "block_id_z"
+                            | "thread_id"
+                            | "thread_id_x"
+                            | "thread_id_y"
+                            | "thread_id_z"
+                            | "block_dim"
+                            | "block_dim_x"
+                            | "block_dim_y"
+                            | "block_dim_z"
+                            | "grid_dim"
+                            | "grid_dim_x"
+                            | "grid_dim_y"
+                            | "grid_dim_z"
+                            | "subgroup_size"
+                            | "lane_id"
+                    )
+                {
+                    return Some(Ty::Int64);
+                }
                 if let Some((_, (cty, _))) = self.resolve_module_const(base, field, None, Some(var_types)) {
                     return self.resolve_type_expr_to_ty(cty);
                 }
@@ -2118,7 +2165,9 @@ impl<'a> VirLowerer<'a> {
             ExprKind::Index { base, .. } => {
                 if let Some(bty) = self.infer_expr_ty(base, var_types) {
                     match bty.base_ty() {
-                        Ty::Array(elem) | Ty::FixedArray(elem, _) => return Some((**elem).clone()),
+                        Ty::Array(elem) | Ty::FixedArray(elem, _) | Ty::GpuSlice(elem) => {
+                            return Some((**elem).clone())
+                        }
                         Ty::Bytes | Ty::Str | Ty::String => return Some(Ty::UInt8),
                         _ => {}
                     }
@@ -2544,6 +2593,41 @@ impl<'a> VirLowerer<'a> {
                 var_types.insert(name.clone(), p_ty);
                 hyps.extend(self.type_bounds_for(&var_expr, ty, &fn_const_env, &var_types));
             }
+        }
+
+        if f.modifiers.is_gpu {
+            let gpu_coords = [
+                ("__gpu_id", true),
+                ("__gpu_block_id_x", true),
+                ("__gpu_thread_id_x", true),
+                ("__gpu_block_dim_x", false),
+                ("__gpu_grid_dim_x", false),
+                ("__gpu_block_id_y", true),
+                ("__gpu_thread_id_y", true),
+                ("__gpu_block_dim_y", false),
+                ("__gpu_grid_dim_y", false),
+                ("__gpu_subgroup_size", false),
+                ("__gpu_lane_id", true),
+            ];
+            for (cname, allow_zero) in gpu_coords {
+                params.push((cname.to_string(), VirType::Int));
+                let v = VirExpr::Var(cname.to_string());
+                let lo = if allow_zero { 0 } else { 1 };
+                hyps.push(VirExpr::ge(v.clone(), VirExpr::int(lo)));
+                hyps.push(VirExpr::le(v, VirExpr::Int(i64_max())));
+            }
+            hyps.push(VirExpr::lt(
+                VirExpr::Var("__gpu_thread_id_x".to_string()),
+                VirExpr::Var("__gpu_block_dim_x".to_string()),
+            ));
+            hyps.push(VirExpr::lt(
+                VirExpr::Var("__gpu_block_id_x".to_string()),
+                VirExpr::Var("__gpu_grid_dim_x".to_string()),
+            ));
+            hyps.push(VirExpr::lt(
+                VirExpr::Var("__gpu_lane_id".to_string()),
+                VirExpr::Var("__gpu_subgroup_size".to_string()),
+            ));
         }
 
         let prev_vte = std::mem::replace(
@@ -5092,10 +5176,18 @@ impl<'a> VirLowerer<'a> {
                     self.collect_all_callees_in_stmts(stmts, var_types, out);
                 }
             }
-            ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+            ExprKind::TrustedBlock { body, .. }
+            | ExprKind::SaturatingBlock { body }
+            | ExprKind::FastMathBlock { body } => {
                 self.collect_all_callees_in_stmts(body, var_types, out);
             }
             ExprKind::DispatchCpu { arms, fallback } => {
+                for arm in arms {
+                    self.collect_all_callees_in_stmts(&arm.body, var_types, out);
+                }
+                self.collect_all_callees_in_stmts(fallback, var_types, out);
+            }
+            ExprKind::DispatchGpu { arms, fallback } => {
                 for arm in arms {
                     self.collect_all_callees_in_stmts(&arm.body, var_types, out);
                 }
@@ -6451,17 +6543,22 @@ impl<'a> VirLowerer<'a> {
                         let lhs_ty = self
                             .infer_expr_ty(left, &pre_left_types)
                             .or_else(|| self.infer_expr_ty(right, &pre_right_types));
-                        let signed_min = match lhs_ty {
-                            Some(t) => Self::signed_min_for_ty(&t),
-                            None => Some(i64_min()),
-                        };
-                        out.divs.push(DivCheck {
-                            lhs: l,
-                            rhs: r,
-                            signed_min,
-                            guards: guards.clone(),
-                            span: expr.span,
-                        });
+                        let rhs_ty = self.infer_expr_ty(right, &pre_right_types);
+                        let is_float_div = lhs_ty.as_ref().is_some_and(|t| t.is_float())
+                            || rhs_ty.as_ref().is_some_and(|t| t.is_float());
+                        if !is_float_div {
+                            let signed_min = match lhs_ty {
+                                Some(t) => Self::signed_min_for_ty(&t),
+                                None => Some(i64_min()),
+                            };
+                            out.divs.push(DivCheck {
+                                lhs: l,
+                                rhs: r,
+                                signed_min,
+                                guards: guards.clone(),
+                                span: expr.span,
+                            });
+                        }
                     }
                     BinOp::Shl | BinOp::Shr => {
                         let pre_right_env = env.clone();
@@ -6795,8 +6892,37 @@ impl<'a> VirLowerer<'a> {
                 self.collect_body_checks(base, guards, env, var_types, out);
             }
             ExprKind::Index { base, index } => {
+                let pre_env = env.clone();
+                let pre_types = var_types.clone();
                 self.collect_body_checks(base, guards, env, var_types, out);
                 self.collect_body_checks(index, guards, env, var_types, out);
+                if matches!(
+                    self.infer_expr_ty(base, &pre_types)
+                        .as_ref()
+                        .map(|t| t.base_ty()),
+                    Some(Ty::GpuSlice(_))
+                ) {
+                    let b_vir =
+                        self.lower_expr_internal(base, None, &pre_env, &pre_types);
+                    let idx_vir =
+                        self.lower_expr_internal(index, None, &pre_env, &pre_types);
+                    let len_vir = VirExpr::Field {
+                        base: Box::new(b_vir),
+                        field: "size".to_string(),
+                    };
+                    let goal = VirExpr::and(
+                        VirExpr::ge(idx_vir.clone(), VirExpr::int(0)),
+                        VirExpr::lt(idx_vir, len_vir),
+                    );
+                    out.extra.push(ExtraCheck {
+                        name_suffix: format!("gpu_bounds_{}", out.extra.len()),
+                        kind: ObligationKind::GpuBoundsSafe,
+                        extra_params: Vec::new(),
+                        guards: guards.clone(),
+                        goal,
+                        span: expr.span,
+                    });
+                }
             }
             ExprKind::Range { start, end, .. } => {
                 if let Some(s) = start {
@@ -6924,6 +7050,31 @@ impl<'a> VirLowerer<'a> {
                 } else {
                     self.collect_body_checks(body, &mut empty_guards, &mut l_env, &mut l_types, out);
                 }
+            }
+            ExprKind::FastMathBlock { body } => {
+                let _ = self.collect_body_checks_block(body, guards, env, var_types, out);
+            }
+            ExprKind::DispatchGpu { arms, fallback } => {
+                for arm in arms {
+                    let mut a_env = env.clone();
+                    let mut a_types = var_types.clone();
+                    let _ = self.collect_body_checks_block(
+                        &arm.body,
+                        guards,
+                        &mut a_env,
+                        &mut a_types,
+                        out,
+                    );
+                }
+                let mut f_env = env.clone();
+                let mut f_types = var_types.clone();
+                let _ = self.collect_body_checks_block(
+                    fallback,
+                    guards,
+                    &mut f_env,
+                    &mut f_types,
+                    out,
+                );
             }
             ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
                 // Trusted/saturating block: havoc any variables it modifies soundly
@@ -8401,6 +8552,46 @@ impl<'a> VirLowerer<'a> {
                 }
             }
             ExprKind::FieldAccess { base, field, .. } => {
+                if matches!(&base.kind, ExprKind::Ident(b) if b == "gpu")
+                    && !env.contains_key("gpu")
+                {
+                    let gpu_var = match field.as_str() {
+                        "id" | "global_id" | "global_id_x" => Some("__gpu_id"),
+                        "block_id" | "block_id_x" => Some("__gpu_block_id_x"),
+                        "thread_id" | "thread_id_x" => Some("__gpu_thread_id_x"),
+                        "block_dim" | "block_dim_x" => Some("__gpu_block_dim_x"),
+                        "grid_dim" | "grid_dim_x" => Some("__gpu_grid_dim_x"),
+                        "block_id_y" => Some("__gpu_block_id_y"),
+                        "thread_id_y" => Some("__gpu_thread_id_y"),
+                        "block_dim_y" => Some("__gpu_block_dim_y"),
+                        "grid_dim_y" => Some("__gpu_grid_dim_y"),
+                        "subgroup_size" => Some("__gpu_subgroup_size"),
+                        "lane_id" => Some("__gpu_lane_id"),
+                        _ => None,
+                    };
+                    if let Some(gv) = gpu_var {
+                        return VirExpr::Var(gv.to_string());
+                    }
+                }
+                if field == "len"
+                    && matches!(
+                        self.infer_expr_ty(base, var_types)
+                            .as_ref()
+                            .map(|t| t.base_ty()),
+                        Some(Ty::GpuSlice(_) | Ty::Array(_))
+                    )
+                {
+                    return VirExpr::Field {
+                        base: Box::new(self.lower_expr_with_consts(
+                            base,
+                            self_replacement,
+                            env,
+                            var_types,
+                            active_consts,
+                        )),
+                        field: "size".to_string(),
+                    };
+                }
                 if let Some((const_key, (_, const_expr))) =
                     self.resolve_module_const(base, field, Some(env), Some(var_types))
                 {

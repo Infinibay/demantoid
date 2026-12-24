@@ -319,7 +319,7 @@
         },
         {
           "name": "support.type.primitive.demantoid",
-          "match": "\\b(Bool|Char|Int|Int8|Int16|Int32|Int64|Int128|UInt8|UInt16|UInt32|UInt64|UInt128|ISize|USize|Size|Float32|Float64|String|Str|StringBuf|Bytes|ByteSlice|Slice|Array|FixedArray|Hash|Pool|Handle|Shared|Ref|Arena|Channel|Path|CStr|RawPtr|Ptr|MmioReg|MmioReadReg|Seq|Drop|Copy|Ffi)\\b"
+          "match": "\\b(Bool|Char|Int|Int8|Int16|Int32|Int64|Int128|UInt8|UInt16|UInt32|UInt64|UInt128|ISize|USize|Size|Float16|BFloat16|Float32|Float64|String|StrView|Bytes|ByteSlice|Slice|Array|FixedArray|Hash|Pool|Handle|Shared|Ref|Arena|Channel|Path|CStr|RawPtr|Ptr|MmioReg|MmioReadReg|Seq|Drop|Copy|Ffi)\\b"
         },
         {
           "name": "constant.other.caps.demantoid",

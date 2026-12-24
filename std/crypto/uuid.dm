@@ -9,6 +9,24 @@ import std.crypto
 import std.crypto.rand
 
 # ============================================================================
+# Formally Verified RFC 9562 Version / Variant Bitmask & Hex Kernels
+# ============================================================================
+
+pub verified total def uuid_set_version_byte(b: UInt64, version: UInt64) -> res: UInt64
+  requires b <= 255_u64 && version <= 15_u64
+  ensures  res <= 255_u64 && (res / 16_u64) == version && (res % 16_u64) == (b % 16_u64)
+
+  version * 16_u64 + (b % 16_u64)
+end
+
+pub verified total def uuid_set_rfc4122_variant(b: UInt64) -> res: UInt64
+  requires b <= 255_u64
+  ensures  res >= 128_u64 && res <= 191_u64 && (res / 64_u64) == 2_u64 && (res % 64_u64) == (b % 64_u64)
+
+  128_u64 + (b % 64_u64)
+end
+
+# ============================================================================
 # Internal Hex Helpers
 # ============================================================================
 
@@ -22,7 +40,7 @@ def hex_nibble_upper(n: UInt32) -> UInt8
   if v < 10_u8 then 48_u8 + v else 55_u8 + v end
 end
 
-def push_hex_byte_upper!(mut buf: StringBuf, b: UInt8)
+def push_hex_byte_upper!(mut buf: String, b: UInt8)
   v = b.to_u32
   buf.push_byte!(hex_nibble_upper(v >> 4_u32))
   buf.push_byte!(hex_nibble_upper(v & 15_u32))
@@ -40,7 +58,7 @@ def hex_decode_nibble(ch: UInt8) -> Int64
   end
 end
 
-def push_hex_byte!(mut buf: StringBuf, b: UInt8)
+def push_hex_byte!(mut buf: String, b: UInt8)
   v = b.to_u32
   buf.push_byte!(hex_nibble(v >> 4_u32))
   buf.push_byte!(hex_nibble(v & 15_u32))
@@ -93,7 +111,7 @@ end
 
 impl Printable for Uuid
   pub def to_s -> String
-    buf = StringBuf.with_capacity(36)
+    mut buf = String.with_capacity(36)
     i = 0
     while i < 16
       if i == 4 || i == 6 || i == 8 || i == 10
@@ -102,7 +120,7 @@ impl Printable for Uuid
       push_hex_byte!(mut buf, @bytes[i])
       i += 1
     end
-    buf.freeze
+    buf
   end
 end
 
@@ -222,14 +240,14 @@ impl Uuid
   end
 
   # Deterministic RFC 9562 UUIDv5 (SHA-1(namespace || name))
-  pub def v5(ns: Uuid, name: Str) -> Uuid
-    payload = Array[UInt8].with_capacity((16 + name.size.to_int).to_u64)
+  pub def v5(ns: Uuid, name: StrView) -> Uuid
+    payload = Array[UInt8].with_capacity((16 + name.size).to_u64)
     i = 0
     while i < 16
       payload.push!(ns.bytes[i])
       i += 1
     end
-    n = name.size.to_int
+    n = name.size
     i = 0
     while i < n
       payload.push!(name.byte_at(i))
@@ -249,14 +267,14 @@ impl Uuid
   end
 
   # Strict parser: canonical 36-char, compact 32-char, or urn:uuid: prefix
-  pub def parse(s: Str) -> Result[Uuid, ParseError]
+  pub def parse(s: StrView) -> Result[Uuid, ParseError]
     work = s
     prefix_off = 0
     if work.starts_with?("urn:uuid:")
-      work = work.slice(9, work.size.to_int)
+      work = work.slice(9, work.size)
       prefix_off = 9
     end
-    n = work.size.to_int
+    n = work.size
     b: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
 
     if n == 36
@@ -329,7 +347,7 @@ impl Uuid
   end
 
   pub def to_urn -> String
-    buf = StringBuf.with_capacity(45)
+    mut buf = String.with_capacity(45)
     buf.push!("urn:uuid:")
     i = 0
     while i < 16
@@ -339,23 +357,23 @@ impl Uuid
       push_hex_byte!(mut buf, @bytes[i])
       i += 1
     end
-    buf.freeze
+    buf
   end
 
   # Compact 32-character lowercase hexadecimal representation without hyphens.
   pub def to_simple -> String
-    buf = StringBuf.with_capacity(32)
+    mut buf = String.with_capacity(32)
     i = 0
     while i < 16
       push_hex_byte!(mut buf, @bytes[i])
       i += 1
     end
-    buf.freeze
+    buf
   end
 
   # Canonical 36-character uppercase hyphenated representation.
   pub def to_upper -> String
-    buf = StringBuf.with_capacity(36)
+    mut buf = String.with_capacity(36)
     i = 0
     while i < 16
       if i == 4 || i == 6 || i == 8 || i == 10
@@ -364,7 +382,7 @@ impl Uuid
       push_hex_byte_upper!(mut buf, @bytes[i])
       i += 1
     end
-    buf.freeze
+    buf
   end
 
   # Extracts the 48-bit Unix millisecond timestamp from a UUIDv7 (returns None for non-v7 UUIDs).

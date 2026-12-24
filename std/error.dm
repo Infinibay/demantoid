@@ -6,8 +6,24 @@ module StdError
 import std.prelude
 
 extern_spec("dm_rt")
-  def rt_errno_to_kind(err: Int32) -> Int32 as "dm_os_errno_to_kind"
+  def rt_errno_to_kind(err: Int32) -> res: Int32 as "dm_os_errno_to_kind"
+    ensures res >= 0_i32 && res <= 16_i32
+  end
   def rt_strerror(mut out: String, err: Int32) as "dm_sys_strerror"
+end
+
+# ============================================================
+# Formally Verified Error Kind Code Bounds
+# ============================================================
+
+pub verified total def io_error_kind_code(kind_ord: Int64) -> res: Int64
+  ensures res >= 0 && res <= 16
+
+  if kind_ord < 0 || kind_ord > 16
+    0
+  else
+    kind_ord
+  end
 end
 
 # ============================================================
@@ -23,8 +39,8 @@ pub struct IoError
 end
 
 impl Error for IoError
-  pub def message -> Str
-    @detail.as_str
+  pub def message -> StrView
+    @detail
   end
 
   pub def code -> Int64
@@ -43,23 +59,23 @@ impl Printable for IoError
 end
 
 impl IoError
-  pub def new_kind(kind: IoErrorKind, detail: Str) -> IoError
+  pub def new_kind(kind: IoErrorKind, detail: StrView) -> IoError
     IoError.new(kind: kind, os_code: 0_i32, detail: detail.to_string)
   end
 
-  pub def invalid(detail: Str) -> IoError
+  pub def invalid(detail: StrView) -> IoError
     IoError.new(kind: IoErrorKind::InvalidInput, os_code: 0_i32, detail: detail.to_string)
   end
 
-  pub def unexpected_eof(detail: Str) -> IoError
+  pub def unexpected_eof(detail: StrView) -> IoError
     IoError.new(kind: IoErrorKind::UnexpectedEof, os_code: 0_i32, detail: detail.to_string)
   end
 
-  pub def unsupported(detail: Str) -> IoError
+  pub def unsupported(detail: StrView) -> IoError
     IoError.new(kind: IoErrorKind::Unsupported, os_code: 0_i32, detail: detail.to_string)
   end
 
-  pub def other(detail: Str) -> IoError
+  pub def other(detail: StrView) -> IoError
     IoError.new(kind: IoErrorKind::Other, os_code: 0_i32, detail: detail.to_string)
   end
 
@@ -81,7 +97,7 @@ impl IoError
     IoError.new(kind: kind_from_tag(ktag), os_code: pos, detail: msg)
   end
 
-  pub def from_errno_ctx(err: Int32, context: Str) -> IoError
+  pub def from_errno_ctx(err: Int32, context: StrView) -> IoError
     base = IoError.from_errno(err)
     IoError.new(kind: base.kind, os_code: base.os_code, detail: "#{context}: #{base.detail}")
   end
@@ -179,8 +195,8 @@ pub struct ParseError
 end
 
 impl Error for ParseError
-  pub def message -> Str
-    @detail.as_str
+  pub def message -> StrView
+    @detail
   end
 
   pub def code -> Int64
@@ -199,12 +215,12 @@ impl Printable for ParseError
 end
 
 impl ParseError
-  pub def at(offset: Int64, detail: Str) -> ParseError
+  pub def at(offset: Int64, detail: StrView) -> ParseError
     ParseError.new(offset: offset, line: 0, col: 0, detail: detail.to_string)
   end
 
-  pub def at_src(src: Str, offset: Int64, detail: Str) -> ParseError
-    n = src.size.to_int
+  pub def at_src(src: StrView, offset: Int64, detail: StrView) -> ParseError
+    n = src.size
     lim = if offset < 0 then 0 elsif offset > n then n else offset end
     line = 1
     col = 1
@@ -221,7 +237,7 @@ impl ParseError
     ParseError.new(offset: lim, line: line, col: col, detail: detail.to_string)
   end
 
-  pub def simple(detail: Str) -> ParseError
+  pub def simple(detail: StrView) -> ParseError
     ParseError.new(offset: 0, line: 0, col: 0, detail: detail.to_string)
   end
 end
@@ -239,8 +255,8 @@ pub struct NetError
 end
 
 impl Error for NetError
-  pub def message -> Str
-    @detail.as_str
+  pub def message -> StrView
+    @detail
   end
 
   pub def code -> Int64
@@ -259,15 +275,15 @@ impl Printable for NetError
 end
 
 impl NetError
-  pub def of(detail: Str) -> NetError
+  pub def of(detail: StrView) -> NetError
     NetError.new(kind: NetErrorKind::Other, os_code: 0_i32, detail: detail.to_string)
   end
 
-  pub def new_kind(kind: NetErrorKind, detail: Str) -> NetError
+  pub def new_kind(kind: NetErrorKind, detail: StrView) -> NetError
     NetError.new(kind: kind, os_code: 0_i32, detail: detail.to_string)
   end
 
-  pub def with_code(kind: NetErrorKind, code: Int32, detail: Str) -> NetError
+  pub def with_code(kind: NetErrorKind, code: Int32, detail: StrView) -> NetError
     NetError.new(kind: kind, os_code: code, detail: detail.to_string)
   end
 
@@ -282,7 +298,7 @@ impl NetError
       when IoErrorKind::InvalidInput then NetErrorKind::InvalidAddress
       when _ then NetErrorKind::Other
     end
-    NetError.new(kind: nk, os_code: err.os_code, detail: err.detail.to_string)
+    NetError.new(kind: nk, os_code: err.os_code, detail: err.detail.clone)
   end
 
   pub def timed_out? -> Bool
@@ -315,8 +331,8 @@ pub struct CryptoError
 end
 
 impl Error for CryptoError
-  pub def message -> Str
-    @detail.as_str
+  pub def message -> StrView
+    @detail
   end
 
   pub def code -> Int64
@@ -341,27 +357,27 @@ impl Printable for CryptoError
 end
 
 impl CryptoError
-  pub def of(detail: Str) -> CryptoError
+  pub def of(detail: StrView) -> CryptoError
     CryptoError.new(kind: CryptoErrorKind::Other, detail: detail.to_string)
   end
 
-  pub def new_kind(kind: CryptoErrorKind, detail: Str) -> CryptoError
+  pub def new_kind(kind: CryptoErrorKind, detail: StrView) -> CryptoError
     CryptoError.new(kind: kind, detail: detail.to_string)
   end
 
-  pub def auth_failed(detail: Str) -> CryptoError
+  pub def auth_failed(detail: StrView) -> CryptoError
     CryptoError.new(kind: CryptoErrorKind::AuthFailed, detail: detail.to_string)
   end
 
-  pub def invalid_input(detail: Str) -> CryptoError
+  pub def invalid_input(detail: StrView) -> CryptoError
     CryptoError.new(kind: CryptoErrorKind::InvalidInput, detail: detail.to_string)
   end
 
-  pub def weak_key(detail: Str) -> CryptoError
+  pub def weak_key(detail: StrView) -> CryptoError
     CryptoError.new(kind: CryptoErrorKind::WeakKey, detail: detail.to_string)
   end
 
-  pub def entropy_unavailable(detail: Str) -> CryptoError
+  pub def entropy_unavailable(detail: StrView) -> CryptoError
     CryptoError.new(kind: CryptoErrorKind::EntropyUnavailable, detail: detail.to_string)
   end
 
@@ -394,8 +410,8 @@ pub struct TlsError
 end
 
 impl Error for TlsError
-  pub def message -> Str
-    @detail.as_str
+  pub def message -> StrView
+    @detail
   end
 
   pub def code -> Int64
@@ -410,11 +426,11 @@ impl Printable for TlsError
 end
 
 impl TlsError
-  pub def of(detail: Str) -> TlsError
+  pub def of(detail: StrView) -> TlsError
     TlsError.new(os_code: -1, detail: detail.to_string)
   end
 
-  pub def with_code(code: Int64, detail: Str) -> TlsError
+  pub def with_code(code: Int64, detail: StrView) -> TlsError
     TlsError.new(os_code: code, detail: detail.to_string)
   end
 end
@@ -425,8 +441,8 @@ pub struct DbError
 end
 
 impl Error for DbError
-  pub def message -> Str
-    @detail.as_str
+  pub def message -> StrView
+    @detail
   end
 
   pub def code -> Int64
@@ -441,7 +457,7 @@ impl Printable for DbError
 end
 
 impl DbError
-  pub def of(code: Int64, detail: Str) -> DbError
+  pub def of(code: Int64, detail: StrView) -> DbError
     DbError.new(sqlite_code: code, detail: detail.to_string)
   end
 end

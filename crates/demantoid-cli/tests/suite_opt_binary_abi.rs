@@ -3394,18 +3394,18 @@ module NoAllocArrCap
 }
 
 #[test]
-fn no_alloc_78_rejects_stringbuf_new() {
+fn no_alloc_78_rejects_string_new_and_push() {
     let src = r#"
-module NoAllocStringBuf
+module NoAllocString
   no_alloc
 
   def bad -> Int64
-    sb = StringBuf.new
+    mut sb = String.new
     sb.push!("hi")
     0
   end
 "#;
-    let errs = check_str(src).expect_err("StringBuf.new must be rejected in no_alloc");
+    let errs = check_str(src).expect_err("String.new / push! must be rejected in no_alloc");
     assert!(errs.iter().any(|e| e.message.contains("no_alloc")));
 }
 
@@ -3429,7 +3429,7 @@ fn no_alloc_80_rejects_string_concatenation() {
 module NoAllocConcat
   no_alloc
 
-  def bad(a: Str, b: Str) -> String
+  def bad(a: StrView, b: StrView) -> String
     a + b
   end
 "#;
@@ -3456,7 +3456,7 @@ module NoAllocMapNew
   no_alloc
 
   def bad -> Int64
-    m = Map[Str, Int64].new
+    m = Map[String, Int64].new
     0
   end
 "#;

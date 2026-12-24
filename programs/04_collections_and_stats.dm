@@ -1,11 +1,11 @@
-# Program 04: Ruby-Style Collections (`Array`, `map`, `select`, `count`, `sum`) + `StringBuf`
+# Program 04: Ruby-Style Collections (`Array`, `map`, `select`, `count`, `sum`) + `mut String`
 module CollectionsAndStats
 import std.prelude
 import std.col.array
 import std.math
 
 def main -> Int64
-  puts "=== RUBY COLLECTIONS + FUSED STRINGBUF ==="
+  puts "=== RUBY COLLECTIONS + FUSED MUT STRING ==="
 
   scores = [45, 82, 91, 67, 100, 58, 76, 88]
   puts "Scores:    [#{array.join(scores, ", ")}]"
@@ -35,14 +35,14 @@ def main -> Int64
   assert high_n == 4
   assert passing.size == 5
 
-  # StringBuf with fused interpolation in a hot loop (0 temporary Strings)
-  html = StringBuf.with_capacity(256)
+  # mut String with fused interpolation in a hot loop (0 temporary Strings)
+  mut html = String.with_capacity(256)
   html << "<ul>"
   passing.each_with_index do |s, idx|
     html << "<li>##{idx + 1}: #{s} pts</li>"
   end
   html << "</ul>"
-  puts "Generated HTML: #{html.freeze}"
+  puts "Generated HTML: #{html}"
 
   0
 end

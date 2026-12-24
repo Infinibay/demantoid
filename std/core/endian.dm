@@ -58,13 +58,13 @@ end
 # Byte-Swap Operations (hardware-accelerated for 32/64-bit)
 # ============================================================
 
-pub def bswap16(x: UInt16) -> UInt16
+pub total def bswap16(x: UInt16) -> UInt16
   u = x.to_u64
   (((u & 0xFF_u64) << 8_u64) | ((u >> 8_u64) & 0xFF_u64)).to_u16
 end
 
-pub def bswap32(x: UInt32) -> UInt32 = Bits.bswap32(x)
-pub def bswap64(x: UInt64) -> UInt64 = Bits.bswap64(x)
+pub total def bswap32(x: UInt32) -> UInt32 = Bits.bswap32(x)
+pub total def bswap64(x: UInt64) -> UInt64 = Bits.bswap64(x)
 
 # ============================================================
 # Bounds-Checked Zero-Copy Slice Readers over `Bytes`
@@ -73,34 +73,32 @@ pub def bswap64(x: UInt64) -> UInt64 = Bits.bswap64(x)
 
 pub def try_read_be_u16(b: Bytes, off: Size) -> Option[UInt16]
   return None if off > b.size || b.size - off < 2_u64
-  b0 = b.byte_at(off).to_u64
-  b1 = b.byte_at(off + 1_u64).to_u64
-  Some(((b0 << 8_u64) | b1).to_u16)
+  Some(pack_be_u16(b.byte_at(off).to_u64, b.byte_at(off + 1_u64).to_u64).to_u16)
 end
 
 pub def try_read_le_u16(b: Bytes, off: Size) -> Option[UInt16]
   return None if off > b.size || b.size - off < 2_u64
-  b0 = b.byte_at(off).to_u64
-  b1 = b.byte_at(off + 1_u64).to_u64
-  Some(((b1 << 8_u64) | b0).to_u16)
+  Some(pack_le_u16(b.byte_at(off).to_u64, b.byte_at(off + 1_u64).to_u64).to_u16)
 end
 
 pub def try_read_be_u32(b: Bytes, off: Size) -> Option[UInt32]
   return None if off > b.size || b.size - off < 4_u64
-  b0 = b.byte_at(off).to_u64
-  b1 = b.byte_at(off + 1_u64).to_u64
-  b2 = b.byte_at(off + 2_u64).to_u64
-  b3 = b.byte_at(off + 3_u64).to_u64
-  Some(((b0 << 24_u64) | (b1 << 16_u64) | (b2 << 8_u64) | b3).to_u32)
+  Some(pack_be_u32(
+    b.byte_at(off).to_u64,
+    b.byte_at(off + 1_u64).to_u64,
+    b.byte_at(off + 2_u64).to_u64,
+    b.byte_at(off + 3_u64).to_u64
+  ).to_u32)
 end
 
 pub def try_read_le_u32(b: Bytes, off: Size) -> Option[UInt32]
   return None if off > b.size || b.size - off < 4_u64
-  b0 = b.byte_at(off).to_u64
-  b1 = b.byte_at(off + 1_u64).to_u64
-  b2 = b.byte_at(off + 2_u64).to_u64
-  b3 = b.byte_at(off + 3_u64).to_u64
-  Some(((b3 << 24_u64) | (b2 << 16_u64) | (b1 << 8_u64) | b0).to_u32)
+  Some(pack_le_u32(
+    b.byte_at(off).to_u64,
+    b.byte_at(off + 1_u64).to_u64,
+    b.byte_at(off + 2_u64).to_u64,
+    b.byte_at(off + 3_u64).to_u64
+  ).to_u32)
 end
 
 pub def try_read_be_u64(b: Bytes, off: Size) -> Option[UInt64]
@@ -145,34 +143,32 @@ end
 
 pub def read_be_u16(b: Bytes, off: Size) -> UInt16
   return 0_u16 if off > b.size || b.size - off < 2_u64
-  b0 = b.byte_at(off).to_u64
-  b1 = b.byte_at(off + 1_u64).to_u64
-  ((b0 << 8_u64) | b1).to_u16
+  pack_be_u16(b.byte_at(off).to_u64, b.byte_at(off + 1_u64).to_u64).to_u16
 end
 
 pub def read_le_u16(b: Bytes, off: Size) -> UInt16
   return 0_u16 if off > b.size || b.size - off < 2_u64
-  b0 = b.byte_at(off).to_u64
-  b1 = b.byte_at(off + 1_u64).to_u64
-  ((b1 << 8_u64) | b0).to_u16
+  pack_le_u16(b.byte_at(off).to_u64, b.byte_at(off + 1_u64).to_u64).to_u16
 end
 
 pub def read_be_u32(b: Bytes, off: Size) -> UInt32
   return 0_u32 if off > b.size || b.size - off < 4_u64
-  b0 = b.byte_at(off).to_u64
-  b1 = b.byte_at(off + 1_u64).to_u64
-  b2 = b.byte_at(off + 2_u64).to_u64
-  b3 = b.byte_at(off + 3_u64).to_u64
-  ((b0 << 24_u64) | (b1 << 16_u64) | (b2 << 8_u64) | b3).to_u32
+  pack_be_u32(
+    b.byte_at(off).to_u64,
+    b.byte_at(off + 1_u64).to_u64,
+    b.byte_at(off + 2_u64).to_u64,
+    b.byte_at(off + 3_u64).to_u64
+  ).to_u32
 end
 
 pub def read_le_u32(b: Bytes, off: Size) -> UInt32
   return 0_u32 if off > b.size || b.size - off < 4_u64
-  b0 = b.byte_at(off).to_u64
-  b1 = b.byte_at(off + 1_u64).to_u64
-  b2 = b.byte_at(off + 2_u64).to_u64
-  b3 = b.byte_at(off + 3_u64).to_u64
-  ((b3 << 24_u64) | (b2 << 16_u64) | (b1 << 8_u64) | b0).to_u32
+  pack_le_u32(
+    b.byte_at(off).to_u64,
+    b.byte_at(off + 1_u64).to_u64,
+    b.byte_at(off + 2_u64).to_u64,
+    b.byte_at(off + 3_u64).to_u64
+  ).to_u32
 end
 
 pub def read_be_u64(b: Bytes, off: Size) -> UInt64
@@ -213,23 +209,23 @@ end
 # Zero-Alloc Endian & LEB128 Varint Serializers
 # ============================================================
 
-pub def write_be_u16(v: UInt16) -> FixedArray[UInt8, 2]
+pub total def write_be_u16(v: UInt16) -> FixedArray[UInt8, 2]
   u = v.to_u64
   out: FixedArray[UInt8, 2] = FixedArray.filled(0_u8)
-  out[0] = ((u >> 8_u64) & 255_u64).to_u8
-  out[1] = (u & 255_u64).to_u8
+  out[0] = unpack_u16_hi(u).to_u8
+  out[1] = unpack_u16_lo(u).to_u8
   out
 end
 
-pub def write_le_u16(v: UInt16) -> FixedArray[UInt8, 2]
+pub total def write_le_u16(v: UInt16) -> FixedArray[UInt8, 2]
   u = v.to_u64
   out: FixedArray[UInt8, 2] = FixedArray.filled(0_u8)
-  out[0] = (u & 255_u64).to_u8
-  out[1] = ((u >> 8_u64) & 255_u64).to_u8
+  out[0] = unpack_u16_lo(u).to_u8
+  out[1] = unpack_u16_hi(u).to_u8
   out
 end
 
-pub def write_be_u32(v: UInt32) -> FixedArray[UInt8, 4]
+pub total def write_be_u32(v: UInt32) -> FixedArray[UInt8, 4]
   u = v.to_u64
   out: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
   out[0] = ((u >> 24_u64) & 255_u64).to_u8
@@ -239,7 +235,7 @@ pub def write_be_u32(v: UInt32) -> FixedArray[UInt8, 4]
   out
 end
 
-pub def write_le_u32(v: UInt32) -> FixedArray[UInt8, 4]
+pub total def write_le_u32(v: UInt32) -> FixedArray[UInt8, 4]
   u = v.to_u64
   out: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
   out[0] = (u & 255_u64).to_u8
@@ -249,7 +245,7 @@ pub def write_le_u32(v: UInt32) -> FixedArray[UInt8, 4]
   out
 end
 
-pub def write_be_u64(v: UInt64) -> FixedArray[UInt8, 8]
+pub total def write_be_u64(v: UInt64) -> FixedArray[UInt8, 8]
   out: FixedArray[UInt8, 8] = FixedArray.filled(0_u8)
   out[0] = ((v >> 56_u64) & 255_u64).to_u8
   out[1] = ((v >> 48_u64) & 255_u64).to_u8
@@ -262,7 +258,7 @@ pub def write_be_u64(v: UInt64) -> FixedArray[UInt8, 8]
   out
 end
 
-pub def write_le_u64(v: UInt64) -> FixedArray[UInt8, 8]
+pub total def write_le_u64(v: UInt64) -> FixedArray[UInt8, 8]
   out: FixedArray[UInt8, 8] = FixedArray.filled(0_u8)
   out[0] = (v & 255_u64).to_u8
   out[1] = ((v >> 8_u64) & 255_u64).to_u8

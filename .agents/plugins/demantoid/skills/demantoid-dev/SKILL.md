@@ -45,7 +45,7 @@ For exhaustive API signatures and copy-paste patterns, load the progressive-disc
   - Parallel multi-assignment & swap: `a, b = b, a`, `arr[i], arr[j] = arr[j], arr[i]`, `f0, f1 = f1, f0 + f1`.
   - Functional struct update: `cfg with { port: 443, tls: true }` (clones non-updated owned fields safely).
   - Named argument & field punning shorthand: `User.new(id:, name:)`, `cfg with { port:, tls: true }`.
-  - Map literals & indexing: `m = { "a" => 10, "b" => 20 }`, `m["a"]`, `m["c"] = 30`, `"a" in m`.
+  - Map literals & indexing: `m = { "a" => 10, "b" => 20 }`, `m["a"]`, `m["c"] = 30`, `"a" in m` (heterogeneous `Map[String, V]` lookup accepts `StrView` keys directly: `m[key_view]`, `m.get(key_view)`, `key_view in m`).
   - `for ... in` loops over ranges (`for i in 1..10`, `for i in 0...n`), arrays, strings, `Iterator[T]`, and `Enumerable[T]` (including tuple destructuring `for (k, v) in map`).
   - **Ruby-style range inclusivity** (applies everywhere — `for`, `in`, `forall`, slicing): `a..b` and `a..=b` are **inclusive** (`[a, b]`); `a...b` is **exclusive / half-open** (`[a, b)`). Always use `0...i` (not `0..i`) for half-open loop/quantifier invariants and slices.
 - Numeric literals & suffixes: `10_000`, `0xFF_u8`, `0b1010_u64`, `42_i32`, `100_i128`, `0x1_0000_0000_0000_0000_u128`, `1.5_f16`, `2.0_bf16`, `3.14`.
@@ -54,7 +54,8 @@ For exhaustive API signatures and copy-paste patterns, load the progressive-disc
 
 ### x86_64 & ARM64 Complex Types, SIMD, CPU Dispatch & Hardware Intrinsics
 - **128-bit integers & double-width ops**: `Int128` (`_i128`) and `UInt128` (`_u128`) with `MIN`/`MAX`, `#{x}` interpolation, `dm verify` support, plus `(lo, hi) = a.widening_mul(b)`, `(sum, carry) = a.carrying_add(b, cin)`, `(diff, borrow) = a.borrowing_sub(b, bin)`, and `(q, r) = x128.div_rem_u64(d)`.
-- **Half-precision floats**: `Float16` (`_f16`, LLVM `half`) and `BFloat16` (`_bf16`, LLVM `bfloat`) with `.to_f32` / `.to_f64`.
+- **Half-precision & OCP sub-byte floats**: `Float16` (`_f16`, LLVM `half`), `BFloat16` (`_bf16`, LLVM `bfloat`), `Float8E4M3` (`_f8`/`_f8e4m3`), `Float8E5M2` (`_f8e5m2`), `Float4E2M1` (`_f4`), and packed `Float4x2` (`Float4x2.pack(lo, hi)`, `.lo`, `.hi`) with full arithmetic and `.to_f32`/`.to_f64`/`.to_f8e4m3`/`.to_f8e5m2`/`.to_f4` conversions.
+- **First-class vendor-neutral GPU compute (`docs/gpu.md`)**: `verified gpu kernel def` / `gpu def` (implicit `no_alloc`), `GpuSlice[T]` (2nd-class view), `gpu.*` device coordinates & `gpu.barrier!`, `fast_math do ... end`, capability-only `dispatch gpu when cap("matrix_bf16", "subgroup_shuffle") ... else ... end` (never vendor names), `Gpu.launch(kernel, n, ...)`, and LLVM 23 multi-target codegen (NVIDIA PTX + AMD AMDGCN + Intel SPIR-V + host CPU fallback via `dlopen`, zero `nvcc`/`hipcc`/`icpx`). Set `DEMANTOID_GPU_BACKEND=cpu` to force CPU fallback in CI.
 - **Native SIMD (`Vec[T, N]` & aliases)**: `u8x16`, `u8x32`, `i8x16`, `i32x4`, `i32x8`, `u32x4`, `u64x2`, `u64x4`, `f16x8`, `bf16x8`, `f32x4`, `f32x8`, `f64x2`, `f64x4` with operators (`+ - * / & | ^ == != < <= > >=` + scalar broadcast), `.splat`, `.from_array`/`.to_array`, `.load`/`.load_aligned`/`.store`/`.store_aligned`/`.stream_store`, `.shuffle` (`PSHUFB`/`TBL`), `.bitmask` (`PMOVMSKB`), `.fma`, `.sum`, `.dot`, `.dot_i8x16`, `.min`/`.max`, `.sat_add`/`.sat_sub`, and `v[i]`.
 - **Saturating arithmetic block**: `saturating do ... end` compiles `+`/`-` on integer scalars & SIMD vectors to `@llvm.uadd.sat.*`/`@llvm.sadd.sat.*`/`@llvm.usub.sat.*`/`@llvm.ssub.sat.*`.
 - **Fast set-bit iteration**: `for bit in mask.ones ... end` lowers to a zero-alloc `TZCNT` + `BLSR` loop.
@@ -65,7 +66,7 @@ For exhaustive API signatures and copy-paste patterns, load the progressive-disc
 ### TypeScript-Style Ergonomics
 - **Default parameter values** (with positional or named overrides):
   ```ruby
-  def connect(host: Str, port: Int64 = 8080, retries: Int64 = 3) -> Int64
+  def connect(host: StrView, port: Int64 = 8080, retries: Int64 = 3) -> Int64
     ...
   end
   connect("localhost")
@@ -121,21 +122,23 @@ For exhaustive API signatures and copy-paste patterns, load the progressive-disc
 1. **Owned structs & exclusive mutability**:
    - Normal `struct` owns all fields (cannot store borrowed views).
    - Parameters: `x: T` (immutable borrow), `mut x: T` (exclusive mutable borrow, no aliasing), `take x: T` (ownership move), `uses(@field)` / `uses(mut @field)` (partial borrows).
-   - **Deterministic RAII (`Drop`)**: owned `String`, `StringBuf`, `Array`, `Pool`, and structs implementing `impl Drop for MyType` (`def drop!`) are deterministically dropped on scope exit unless moved via `take`/`return`. Use `defer { cleanup! }` for ad-hoc LIFO scope exit actions.
-2. **Second-class views (`Str`, `Bytes`, `view struct`, `view def`)**:
-   - Live on stack/registers only; lexically bounded to their source borrow without lifetime annotations.
-   - `String` (24B 64-bit / 12B 32-bit, SSO + `.rodata` + free `\0`) coerces to `Str` (16B/8B copy view) automatically. `StringBuf` builds strings and `.freeze`s O(1) zero-copy.
+   - **Deterministic RAII (`Drop`)**: owned `String`, `Array`, `Pool`, and structs implementing `impl Drop for MyType` (`def drop!`) are deterministically dropped on scope exit unless moved via `take`/`return`. Use `defer { cleanup! }` for ad-hoc LIFO scope exit actions.
+2. **Second-class views (`StrView`, `Bytes`, `view struct`, `view def`)**:
+   - Live on stack/registers only; lexically bounded to their source borrow without lifetime annotations (cannot live in regular `struct`s).
+   - **2 core string types**: **`String`** (owned, 24B 64-bit / 12B 32-bit, 4-state tagged: 23B/11B inline SSO + `.rodata` Static + ARC Heap + Region + free `\0` terminator; mutable under `mut` via COW + inline SSO with `String.new`, `String.with_capacity(n)`, `<<`, `push!`, `push_str!`, `push_byte!`, `push_char!`, `clear!`, `reserve!`, `truncate!`; O(1) ARC `.clone`; zero-alloc SSO for strings & interpolations `<= 23B`) and **`StrView`** (16B/8B `Copy` borrowed view; `String` and literals auto-coerce to `StrView`).
+   - **String ergonomics**: `.byte_len`/`.len`/`.size` return `Int64`; `s[i]` returns `UInt8`; `s[a...b]`/`s[a..b]` and `.slice_bytes(a, b)` return `StrView`; `.find`/`.rfind`/`.find_char`/`.rfind_char` return `Option[Int64]`; `extend StrView` methods (`std.text.string` + `std.text.unicode`) auto-dispatch on `String` too; use `take_chars` for UTF-8 scalars or `std.text.unicode`'s `.graphemes` for UAX #29 graphemes.
+   - **FFI `ffi.CStr` (`std.os.ffi`)**: only `String.as_cstr -> ffi.CStr` exists (O(1), zero-alloc, guaranteed `\0`). Convert `StrView` via `.to_string.as_cstr` (or bind an owned `String` first).
 3. **Lexical regions (`region do |arena| ... end`)**:
    - Phase-scoped bump arena (`arena.alloc_string(...)`, `arena.used`); freed deterministically at `end`.
 4. **Generational pools (`Pool[T]` + `Handle[T]`)**:
    - Safe graphs/trees/parent pointers with zero cycles and zero `<'a>`: `h = pool.insert!(node)`, `pool[h]`, `pool.remove!(h)`, `pool.contains?(h)`.
 5. **Structured concurrency (`task_scope`)**:
    - Spawns real OS threads (`pthreads`) that cannot outlive the lexical scope; unjoined handles auto-join on exit.
-- **Bare-metal `no_alloc`**: Declare `no_alloc` right under `module Name` to statically forbid all heap allocations.
+- **Bare-metal `no_alloc`**: Declare `no_alloc` right under `module Name` to statically forbid all heap allocations (`StrView` and `Bytes` remain 100% `no_alloc`; `String` constructors/mutators/`clone`/concat/interpolation are statically forbidden).
 
 ---
 
-## 2. Hierarchical Standard Library Index (`std/` — 63 Modules, 45 Verified Modules, 319+ Native Theorems)
+## 2. Hierarchical Standard Library Index (`std/` — 65 Modules, 47 Verified Modules, 350+ Native Theorems)
 
 Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as alias`). Prefer module-qualified calls (`json.parse(...)`, `array.chunks(...)`, `iter.range_iter(...)`). See [references/stdlib.md](./references/stdlib.md) for details.
 
@@ -144,7 +147,7 @@ Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as 
 | **Root (3)** | `std.prelude`, `std.error`, `std.test` | Core traits (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) + primitive impls; `IoError`, `ParseError`, `CryptoError`, `TlsError`, `DbError`; `std.test` assertions + `BenchTimer`. |
 | **`std.core.*` (7 · `no_alloc`)** | `bits`, `cpu`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc`; `bits` (`rotl`/`rotr`, `bit_reverse`, BMI2 `pext`/`pdep`, `clmul64`, `widening_mul64`/`carrying_add64`/`borrowing_sub64`/`div_rem_u128_u64`), `cpu` (`Cpu.has_feature?`/`spin_hint`/`cycles`, `backoff_next`), `ByteReader`, hardware CRC32C (`dispatch cpu`), `mem` (`.kb`/`.mb`/`.gb`, `prefetch_*`, `stream_store_*`, `stream_copy!`), `MmioReg32/64`, native SIMD `Vec[T, N]` (`saturating do`, `.bitmask`, `.shuffle`, `.dot_i8x16`). |
 | **`std.col.*` (7 · generic)** | `iter`, `map`, `set`, `deque`, `array`, `algo`, `range` | `Iterator[T]`, `Enumerable[T]` zero-GC default methods, lazy adapters (`TakeIter`, `DropIter`, `StepByIter`, `ZipIter`, `EnumerateIter`), `RangeIter`, `ArrayIter[T]`, `Map[K, V]` (`for (k, v) in map`, `tally`, `group_by`), `Set[T]`, `Deque[T]`, `BinaryHeap[T]`, `LruCache[K, V]`, `array.chunks`/`windows`/`flatten`, `algo.sort![T]`, `IntRange`. |
-| **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | Ruby string helpers, UTF-8/case folding/NFC/NFD/graphemes, Unicode-aware `fmt`, Thompson NFA `regex`, iterative ReDoS-free `glob`. |
+| **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | Ruby string helpers (29 `extend StrView` methods auto-dispatched on `String`), UTF-8/case folding/NFC/NFD/UAX #29 graphemes (8 `extend StrView` methods), Unicode-aware `fmt`, Thompson NFA `regex`, iterative ReDoS-free `glob`. |
 | **`std.io` / `std.io.*` (5)** | `std.io`, `bytes`, `fs`, `path`, `compress` | `Reader`/`Writer`/`Seeker`, `BufReader[R]`/`BufWriter[W]`/`Cursor`, `ByteBuf`, `File` RAII, path traversal guards, DEFLATE (Dynamic Huffman)/Gzip/Zlib/LZ4/TAR. |
 | **`std.os` / `std.os.*` (8)** | `std.os`, `sys`, `process`, `time`, `cli`, `term`, `log`, `ffi` | Env/args/cwd/pid, `OwnedFd`/`Pipe`/`Mmap`, `Command`/`Child`, `Duration` + `extend Int64` (`.ns`/`.us`/`.ms`/`.seconds`/`.minutes`/`.hours`/`.days`), `Instant`, `DateTime` + TZif, `CliSpec`, `TableBuilder`, `Logger`, `std.ffi`. |
 | **`std.sync.*` (6)** | `atomic`, `mutex`, `channel`, `thread`, `par`, `reactor` | `AtomicI64/Bool`, `AtomicU128` (`CMPXCHG16B`/`CASP`), `Mutex`/`RwLock`/`Locked[T]`/`OnceCell[T]`, `Channel[T]`, `PollSet` + `TimerQueue` + `CancelToken`. |
@@ -152,6 +155,7 @@ Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as 
 | **`std.net` / `std.net.*` (6)** | `std.net`, `dns`, `tls`, `url`, `http`, `ws` | IPv4/IPv6/TCP/UDP/Unix, DNS, OpenSSL TLS 1.2/1.3 `TlsStream`, `UrlParts`, HTTP/HTTPS client & server, WebSocket RFC 6455. |
 | **`std.data.*` (7)** | `value`, `json`, `toml`, `yaml`, `csv`, `envfile`, `sqlite` | Unified `ValueArena` DOM for JSON/TOML/YAML, streaming CSV, `.env`/`.ini`, SQLite3 (`SqlValue`, `PreparedStmt`). |
 | **`std.math` / `std.math.*` (5)** | `std.math`, `decimal`, `bigint`, `stats`, `linalg` | Verified integer kernels + `Float64` math + `Complex`, `no_alloc` `Decimal`, `BigInt`, `WelfordStats`/OLS, SIMD `Matrix`/LU/QR/Cholesky/FFT. |
+| **`std.gpu` / `std.ml` (2 · verified)** | `std.gpu`, `std.ml` | Vendor-neutral GPU HAL (`dlopen` CUDA/ROCm/Level Zero + CPU fallback), RAII `GpuBufF32`/`GpuBufI32`, verified grid sizing, OCP FP8/FP4x2 helpers, and verified GPU LLM primitives (`silu`, `gelu`, `relu`, `relu2`, `quick_gelu`, `swiglu`, `geglu`, `softcap`, `matmul`, `rms_norm`, `layer_norm`, `softmax`, `rope_apply!`, `argmax`, `adamw_step!`, `gqa_kv_head`). |
 
 ---
 
@@ -160,7 +164,7 @@ Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as 
 `demantoid-verify` compiles `verified total def` functions to pure functional VIR and proves every contract directly inside the **native pure-Rust Demantoid Formal Contract Verifier** — **zero external dependencies**, exact arbitrary-precision LIA + Gomory Mixed-Integer (GMI) cuts + bitwise semantics + MVS state transforms, emitting concrete counterexamples when a contract fails.
 
 ### What Proves Cleanly
-- **Placement**: Top-level `verified` / `total` `def`, `impl` / `extend` methods (with implicit `self`, `@field`, and `const` generics), and nested `module` items.
+- **Placement**: Top-level `verified` / `total` `def`, `verified gpu kernel def` (with automatic `GpuBoundsSafe` proofs on every `GpuSlice` access), `impl` / `extend` methods (with implicit `self`, `@field`, and `const` generics), and nested `module` items.
 - **Supported types**: `Int`/`Int64`/`Int32`/`Int16`/`Int8`/`Int128`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`UInt128`/`Size`/`USize`, `Bool`, `Unit`, `Option[T]` / `T?`, `Result[T, E]`, unit/payload enums, refined aliases (`type NonZeroI64 = Int64 where self != 0`), inline `where` refinements (`x: Int64 where 0 <= x <= 8 -> res: Int64 where res >= 0`), structs (including generic `const` structs with `invariant`s), `FixedArray`, and `Array`.
 - **Supported body & contract forms**:
   - Arithmetic (`+`, `-`, `*`, `/`, `%`), width-aware exact casts (`.to_u128`, `.to_i128`, `.to_u64_exact`, `.to_i64_exact`), and **bitwise operations (`&`, `|`, `^`, `<<`, `>>`)** including power-of-2 mask/shift identities.
@@ -178,7 +182,7 @@ Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as 
 - **Concrete counterexamples**: Failed obligations report concrete variable assignments showing why the contract or safety guard can fail.
 
 ### Outside `verified total def`
-- Keep `Float64`/`Float32`, `Str`/`String` heap operations, and unannotated loops (without `invariant`/`decreases`, which are soundly havoced) outside verified proofs.
+- Keep `Float64`/`Float32`, `StrView`/`String` heap operations, and unannotated loops (without `invariant`/`decreases`, which are soundly havoced) outside verified proofs.
 
 ### Contract-Driven LLVM Optimizations
 - Building verified code with `dm build --verified --no-runtime-contracts -O2` (or `-O3`/`-Ofast`) erases runtime contract checks and emits `@llvm.assume(i1 ...)` for verified `requires` clauses (without `forall`), alongside `willreturn` for `total` functions, `memory(none)`/`memory(read)` from purity analysis, and `noalias`/`readonly` from MVS.
@@ -198,7 +202,7 @@ dm build --verified app.dm -o app                 # Refuses to emit binary unles
 Follow this 4-step pattern (see [references/verification-and-ffi.md](./references/verification-and-ffi.md) for a full template):
 1. **Match C ABI structs** with `#[repr(C)]`.
 2. **Declare C symbols** with `extern_spec("lib", link: "libname")` and optional symbol aliasing `as "c_symbol"`.
-3. **Wrap `RawPtr`/`CStr` in safe Demantoid structs**: isolate calls inside minimal `trusted(reason: "...") do ... end` blocks, check `!ffi_null?(@raw)`, convert C strings with `label.as_cstr` and `ffi_from_cstr(ptr)`, and guarantee single release via `defer { handle.close! }` or `impl Drop`.
+3. **Wrap `RawPtr`/`ffi.CStr` in safe Demantoid structs**: isolate calls inside minimal `trusted(reason: "...") do ... end` blocks, check `!ffi.null?(@raw)`, convert owned `String` values to C strings with `owned.as_cstr` (convert `StrView` via `owned = label.to_string; owned.as_cstr`) and read back with `ffi.from_cstr(ptr)`, and guarantee single release via `defer { handle.close! }` or `impl Drop`.
 4. **Build & audit**:
    ```bash
    dm run --c-src path/to/lib.c app.dm

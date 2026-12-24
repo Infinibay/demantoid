@@ -202,8 +202,9 @@ pub def crc16_ccitt(data: Bytes) -> UInt16
   crc.to_u16
 end
 
-# RFC 1950 Adler-32 (deferred modulo per 5552-byte block)
+# RFC 1950 Adler-32 (deferred modulo per 5552-byte block, 4x unrolled + verified pack)
 # Check vector: adler32("Wikipedia".bytes) == 0x11E60398_u32
+#[multiversion("x86_64:avx2", "aarch64:neon")]
 pub def adler32(data: Bytes) -> UInt32
   s1: UInt64 = 1_u64
   s2: UInt64 = 0_u64
@@ -213,6 +214,17 @@ pub def adler32(data: Bytes) -> UInt32
     rem = n - i
     chunk = if rem > 5552_u64 then 5552_u64 else rem end
     end_i = i + chunk
+    while i + 4_u64 <= end_i
+      s1 += data.byte_at(i).to_u64
+      s2 += s1
+      s1 += data.byte_at(i + 1_u64).to_u64
+      s2 += s1
+      s1 += data.byte_at(i + 2_u64).to_u64
+      s2 += s1
+      s1 += data.byte_at(i + 3_u64).to_u64
+      s2 += s1
+      i += 4_u64
+    end
     while i < end_i
       s1 += data.byte_at(i).to_u64
       s2 += s1
@@ -221,11 +233,12 @@ pub def adler32(data: Bytes) -> UInt32
     s1 = s1 % 65521_u64
     s2 = s2 % 65521_u64
   end
-  ((s2 << 16_u64) | s1).to_u32
+  adler_pack(s1, s2).to_u32
 end
 
-# Fletcher-16 checksum (deferred modulo per 4096-byte block)
+# Fletcher-16 checksum (deferred modulo per 4096-byte block, 4x unrolled + verified pack)
 # Check vector: fletcher16("abcde".bytes) == 0xC8F0_u16
+#[multiversion("x86_64:avx2", "aarch64:neon")]
 pub def fletcher16(data: Bytes) -> UInt16
   s1: UInt64 = 0_u64
   s2: UInt64 = 0_u64
@@ -235,6 +248,17 @@ pub def fletcher16(data: Bytes) -> UInt16
     rem = n - i
     chunk = if rem > 4096_u64 then 4096_u64 else rem end
     end_i = i + chunk
+    while i + 4_u64 <= end_i
+      s1 += data.byte_at(i).to_u64
+      s2 += s1
+      s1 += data.byte_at(i + 1_u64).to_u64
+      s2 += s1
+      s1 += data.byte_at(i + 2_u64).to_u64
+      s2 += s1
+      s1 += data.byte_at(i + 3_u64).to_u64
+      s2 += s1
+      i += 4_u64
+    end
     while i < end_i
       s1 += data.byte_at(i).to_u64
       s2 += s1
@@ -243,14 +267,22 @@ pub def fletcher16(data: Bytes) -> UInt16
     s1 = s1 % 255_u64
     s2 = s2 % 255_u64
   end
-  ((s2 << 8_u64) | s1).to_u16
+  fletcher_pack(s1, s2).to_u16
 end
 
-# Simple 8-bit XOR checksum (longitudinal redundancy check)
+# Simple 8-bit XOR checksum (SIMD 16-byte / 32-byte accelerated via multiversion)
+#[multiversion("x86_64:avx2", "aarch64:neon")]
 pub def xor8(data: Bytes) -> UInt8
-  acc: UInt8 = 0_u8
   n = data.size
   i: Size = 0_u64
+  p = data.as_ptr
+  vacc = u8x16.splat(0_u8)
+  while i + 16_u64 <= n
+    vacc = vacc ^ u8x16.load(p, i.to_i64)
+    i += 16_u64
+  end
+  lanes = vacc.to_array
+  acc: UInt8 = lanes[0] ^ lanes[1] ^ lanes[2] ^ lanes[3] ^ lanes[4] ^ lanes[5] ^ lanes[6] ^ lanes[7] ^ lanes[8] ^ lanes[9] ^ lanes[10] ^ lanes[11] ^ lanes[12] ^ lanes[13] ^ lanes[14] ^ lanes[15]
   while i < n
     acc = acc ^ data.byte_at(i)
     i += 1_u64
@@ -262,9 +294,7 @@ end
 # CRC-32C (Castagnoli), CRC-64/ECMA, xxHash64, SipHash-2-4
 # ============================================================
 
-def rotl64_inner(x: UInt64, r: UInt64) -> UInt64
-  (x << r) | (x >> (64_u64 - r))
-end
+total def rotl64_inner(x: UInt64, r: UInt64) -> UInt64 = x.rotl(r)
 
 def read_le_u32_inner(data: Bytes, off: Size) -> UInt64
   b0 = data.byte_at(off).to_u64
@@ -286,10 +316,17 @@ end
 pub def crc32c(data: Bytes) -> UInt32
   n = data.size
   return 0_u32 if n == 0_u64
+  p = data.as_ptr
   dispatch cpu
     when x86_64("sse4.2")
       crc: UInt32 = 0xFFFFFFFF_u32
       i: Size = 0_u64
+      while i + 16_u64 <= n
+        v = u64x2.load(p, i.to_i64).to_array
+        crc = CryptoHw.crc32c_u64(crc, v[0])
+        crc = CryptoHw.crc32c_u64(crc, v[1])
+        i += 16_u64
+      end
       while i + 8_u64 <= n
         crc = CryptoHw.crc32c_u64(crc, read_le_u64_inner(data, i))
         i += 8_u64
@@ -302,6 +339,12 @@ pub def crc32c(data: Bytes) -> UInt32
     when aarch64("crc")
       crc: UInt32 = 0xFFFFFFFF_u32
       i: Size = 0_u64
+      while i + 16_u64 <= n
+        v = u64x2.load(p, i.to_i64).to_array
+        crc = CryptoHw.crc32c_u64(crc, v[0])
+        crc = CryptoHw.crc32c_u64(crc, v[1])
+        i += 16_u64
+      end
       while i + 8_u64 <= n
         crc = CryptoHw.crc32c_u64(crc, read_le_u64_inner(data, i))
         i += 8_u64
@@ -380,22 +423,34 @@ def crc32c_sw(data: Bytes) -> UInt32
 end
 
 # Check vector: crc64_ecma("123456789".bytes) == 0x6C40DF5F0B497347_u64
+# Nibble-table accelerated (2x4-bit steps/byte instead of 8-bit inner loop; zero heap).
 pub def crc64_ecma(data: Bytes) -> UInt64
   poly: UInt64 = 0x42F0E1EBA9EA3693_u64
+  nib: FixedArray[UInt64, 16] = FixedArray.filled(0_u64)
+  k: Size = 0_u64
+  while k < 16_u64
+    c: UInt64 = k << 60_u64
+    b = 0
+    while b < 4
+      if (c & 0x8000000000000000_u64) != 0_u64
+        c = (c << 1_u64) ^ poly
+      else
+        c = c << 1_u64
+      end
+      b += 1
+    end
+    nib[k] = c
+    k += 1_u64
+  end
   crc: UInt64 = 0_u64
   n = data.size
   i: Size = 0_u64
   while i < n
-    crc = crc ^ (data.byte_at(i).to_u64 << 56_u64)
-    bit = 0
-    while bit < 8
-      if (crc & 0x8000000000000000_u64) != 0_u64
-        crc = (crc << 1_u64) ^ poly
-      else
-        crc = crc << 1_u64
-      end
-      bit += 1
-    end
+    byte = data.byte_at(i).to_u64
+    idx1 = ((crc >> 60_u64) ^ (byte >> 4_u64)) & 15_u64
+    crc = (crc << 4_u64) ^ nib[idx1.to_size]
+    idx2 = ((crc >> 60_u64) ^ (byte & 15_u64)) & 15_u64
+    crc = (crc << 4_u64) ^ nib[idx2.to_size]
     i += 1_u64
   end
   crc

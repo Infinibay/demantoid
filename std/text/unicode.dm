@@ -60,8 +60,8 @@ pub def valid_codepoint?(cp: Int64) -> Bool
   cp >= 0 && cp <= 1114111 && !(cp >= 55296 && cp <= 57343)
 end
 
-def decode_raw(s: Str, pos: Int64) -> (Int64, Int64)
-  len = s.size.to_int
+def decode_raw(s: StrView, pos: Int64) -> (Int64, Int64)
+  len = s.size
   return (-1, 0) if pos < 0 || pos >= len
 
   b0 = s.byte_at(pos)
@@ -107,7 +107,7 @@ def decode_raw(s: Str, pos: Int64) -> (Int64, Int64)
   end
 end
 
-pub def decode_at(s: Str, pos: Int64) -> Option[(Int64, Int64)]
+pub def decode_at(s: StrView, pos: Int64) -> Option[(Int64, Int64)]
   cp, step = decode_raw(s, pos)
   if step == 0 || cp < 0
     None
@@ -116,51 +116,11 @@ pub def decode_at(s: Str, pos: Int64) -> Option[(Int64, Int64)]
   end
 end
 
-pub def valid?(s: Str) -> Bool
-  len = s.size.to_int
-  pos = 0
-  while pos < len
-    cp, step = decode_raw(s, pos)
-    return false if step == 0 || cp < 0
-    pos += step
-  end
-  true
-end
+pub def valid?(s: StrView) -> Bool = s.valid_utf8?
+pub def codepoints(s: StrView) -> Array[Int64] = s.codepoints
+pub def char_count(s: StrView) -> Int64 = s.char_count
 
-pub def codepoints(s: Str) -> Array[Int64]
-  len = s.size.to_int
-  out = Array[Int64].with_capacity(len.to_u64)
-  pos = 0
-  while pos < len
-    cp, step = decode_raw(s, pos)
-    if step == 0
-      out.push!(65533)
-      pos += 1
-    else
-      out.push!(cp)
-      pos += step
-    end
-  end
-  out
-end
-
-pub def char_count(s: Str) -> Int64
-  len = s.size.to_int
-  count = 0
-  pos = 0
-  while pos < len
-    cp, step = decode_raw(s, pos)
-    if step == 0
-      pos += 1
-    else
-      pos += step
-    end
-    count += 1
-  end
-  count
-end
-
-def push_encoded_cp!(mut buf: StringBuf, cp: Int64)
+def push_encoded_cp!(mut buf: String, cp: Int64)
   c = if encoded_len(cp) == 0 then 65533 else cp end
   n = encoded_len(c)
   if n == 1
@@ -185,21 +145,21 @@ pub def encode_char(cp: Int64) -> Result[String, ParseError]
   if n == 0
     return Err(ParseError.simple("invalid Unicode scalar value: #{cp}"))
   end
-  buf = StringBuf.with_capacity(n.to_u64)
+  mut buf = String.with_capacity(n)
   push_encoded_cp!(mut buf, cp)
-  Ok(buf.freeze)
+  Ok(buf)
 end
 
 pub def from_codepoints(cps: Array[Int64]) -> String
   n = cps.size.to_int
   return "" if n == 0
-  buf = StringBuf.with_capacity((n * 2).to_u64)
+  mut buf = String.with_capacity(n * 2)
   i = 0
   while i < n
     push_encoded_cp!(mut buf, cps[i])
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 # ============================================================
@@ -247,22 +207,7 @@ pub def char_width(cp: Int64) -> Int64
   1
 end
 
-pub def display_width(s: Str) -> Int64
-  len = s.size.to_int
-  width = 0
-  pos = 0
-  while pos < len
-    cp, step = decode_raw(s, pos)
-    if step == 0
-      width += 1
-      pos += 1
-    else
-      width += char_width(cp)
-      pos += step
-    end
-  end
-  width
-end
+pub def display_width(s: StrView) -> Int64 = s.display_width
 
 pub def is_whitespace?(cp: Int64) -> Bool
   return true if cp == 32 || (cp >= 9 && cp <= 13)
@@ -386,10 +331,10 @@ def case_fold_cp(cp: Int64) -> Int64
   to_lower_cp(cp)
 end
 
-pub def to_lower(s: Str) -> String
-  len = s.size.to_int
+pub def to_lower(s: StrView) -> String
+  len = s.size
   return "" if len == 0
-  buf = StringBuf.with_capacity(len.to_u64)
+  mut buf = String.with_capacity(len)
   pos = 0
   while pos < len
     cp, step = decode_raw(s, pos)
@@ -401,13 +346,13 @@ pub def to_lower(s: Str) -> String
       pos += step
     end
   end
-  buf.freeze
+  buf
 end
 
-pub def to_upper(s: Str) -> String
-  len = s.size.to_int
+pub def to_upper(s: StrView) -> String
+  len = s.size
   return "" if len == 0
-  buf = StringBuf.with_capacity(len.to_u64)
+  mut buf = String.with_capacity(len)
   pos = 0
   while pos < len
     cp, step = decode_raw(s, pos)
@@ -419,7 +364,7 @@ pub def to_upper(s: Str) -> String
       pos += step
     end
   end
-  buf.freeze
+  buf
 end
 
 # ============================================================
@@ -884,8 +829,8 @@ def canonical_order!(mut cps: Array[Int64])
   end
 end
 
-def to_nfd_codepoints(s: Str) -> Array[Int64]
-  len = s.size.to_int
+def to_nfd_codepoints(s: StrView) -> Array[Int64]
+  len = s.size
   out = Array[Int64].with_capacity(len.to_u64)
   pos = 0
   while pos < len
@@ -908,42 +853,10 @@ def to_nfd_codepoints(s: Str) -> Array[Int64]
   out
 end
 
-pub def normalize_nfd(s: Str) -> String
-  cps = to_nfd_codepoints(s)
-  from_codepoints(cps)
-end
+pub def normalize_nfd(s: StrView) -> String = s.normalize_nfd
+pub def normalize_nfc(s: StrView) -> String = s.normalize_nfc
 
-pub def normalize_nfc(s: Str) -> String
-  nfd = to_nfd_codepoints(s)
-  n = nfd.size.to_int
-  return "" if n == 0
-
-  out = Array[Int64].with_capacity(n.to_u64)
-  starter_idx = -1
-  last_ccc = 0
-  i = 0
-  while i < n
-    ch = nfd[i]
-    ccc = combining_class(ch)
-    if starter_idx >= 0 && (last_ccc == 0 || last_ccc < ccc)
-      comp = compose_pair(out[starter_idx], ch)
-      if comp >= 0
-        out[starter_idx] = comp
-        i += 1
-        next
-      end
-    end
-    if ccc == 0
-      starter_idx = out.size.to_int
-    end
-    last_ccc = ccc
-    out.push!(ch)
-    i += 1
-  end
-  from_codepoints(out)
-end
-
-pub def case_fold_eq?(a: Str, b: Str) -> Bool
+pub def case_fold_eq?(a: StrView, b: StrView) -> Bool
   na = to_nfd_codepoints(a)
   nb = to_nfd_codepoints(b)
   len_a = na.size.to_int
@@ -981,7 +894,7 @@ def is_grapheme_control?(cp: Int64) -> Bool
   cp == 10 || cp == 13 || (cp >= 0 && cp < 32) || (cp >= 127 && cp <= 159)
 end
 
-def next_grapheme_end(s: Str, start: Int64, len: Int64) -> Int64
+def next_grapheme_end(s: StrView, start: Int64, len: Int64) -> Int64
   cp, step = decode_raw(s, start)
   return start + 1 if step == 0
   pos = start + step
@@ -1029,35 +942,140 @@ def next_grapheme_end(s: Str, start: Int64, len: Int64) -> Int64
   pos
 end
 
-pub def graphemes(s: Str) -> Array[String]
-  out = Array[String].new
-  len = s.size.to_int
-  pos = 0
-  while pos < len
-    nxt = next_grapheme_end(s, pos, len)
-    out.push!(s.slice(pos, nxt).to_string)
-    pos = nxt
-  end
-  out
-end
+pub def graphemes(s: StrView) -> Array[String] = s.graphemes
+pub def grapheme_count(s: StrView) -> Int64 = s.grapheme_count
 
-pub def grapheme_count(s: Str) -> Int64
-  len = s.size.to_int
-  pos = 0
-  count = 0
-  while pos < len
-    pos = next_grapheme_end(s, pos, len)
-    count += 1
+# ============================================================
+# Unified Unicode Methods on StrView (auto-dispatched on StrView & String)
+# ============================================================
+
+extend StrView
+  pub def valid_utf8? -> Bool
+    len = self.size
+    pos = 0
+    while pos < len
+      cp, step = decode_raw(self, pos)
+      return false if step == 0 || cp < 0
+      pos += step
+    end
+    true
   end
-  count
+
+  pub def codepoints -> Array[Int64]
+    len = self.size
+    out = Array[Int64].with_capacity(len.to_u64)
+    pos = 0
+    while pos < len
+      cp, step = decode_raw(self, pos)
+      if step == 0
+        out.push!(65533)
+        pos += 1
+      else
+        out.push!(cp)
+        pos += step
+      end
+    end
+    out
+  end
+
+  pub def char_count -> Int64
+    len = self.size
+    count = 0
+    pos = 0
+    while pos < len
+      cp, step = decode_raw(self, pos)
+      if step == 0
+        pos += 1
+      else
+        pos += step
+      end
+      count += 1
+    end
+    count
+  end
+
+  pub def display_width -> Int64
+    len = self.size
+    width = 0
+    pos = 0
+    while pos < len
+      cp, step = decode_raw(self, pos)
+      if step == 0
+        width += 1
+        pos += 1
+      else
+        width += char_width(cp)
+        pos += step
+      end
+    end
+    width
+  end
+
+  pub def normalize_nfd -> String
+    cps = to_nfd_codepoints(self)
+    from_codepoints(cps)
+  end
+
+  pub def normalize_nfc -> String
+    nfd = to_nfd_codepoints(self)
+    n = nfd.size.to_int
+    return "" if n == 0
+
+    out = Array[Int64].with_capacity(n.to_u64)
+    starter_idx = -1
+    last_ccc = 0
+    i = 0
+    while i < n
+      ch = nfd[i]
+      ccc = combining_class(ch)
+      if starter_idx >= 0 && (last_ccc == 0 || last_ccc < ccc)
+        comp = compose_pair(out[starter_idx], ch)
+        if comp >= 0
+          out[starter_idx] = comp
+          i += 1
+          next
+        end
+      end
+      if ccc == 0
+        starter_idx = out.size.to_int
+      end
+      last_ccc = ccc
+      out.push!(ch)
+      i += 1
+    end
+    from_codepoints(out)
+  end
+
+  pub def graphemes -> Array[String]
+    out = Array[String].new
+    len = self.size
+    pos = 0
+    while pos < len
+      nxt = next_grapheme_end(self, pos, len)
+      out.push!(self.slice(pos, nxt).to_string)
+      pos = nxt
+    end
+    out
+  end
+
+  pub def grapheme_count -> Int64
+    len = self.size
+    pos = 0
+    count = 0
+    while pos < len
+      pos = next_grapheme_end(self, pos, len)
+      count += 1
+    end
+    count
+  end
 end
 
 # ============================================================
 # Scalar-Safe Reverse & Truncate
 # ============================================================
 
-pub def reverse(s: Str) -> String
-  len = s.size.to_int
+pub def reverse(s: StrView) -> String
+  len = s.size
   return "" if len == 0
   starts = Array[Int64].with_capacity(len.to_u64)
   lens = Array[Int64].with_capacity(len.to_u64)
@@ -1069,7 +1087,7 @@ pub def reverse(s: Str) -> String
     lens.push!(actual)
     pos += actual
   end
-  buf = StringBuf.with_capacity(len.to_u64)
+  mut buf = String.with_capacity(len)
   i = starts.size.to_int - 1
   while i >= 0
     st = starts[i]
@@ -1077,12 +1095,12 @@ pub def reverse(s: Str) -> String
     buf << s.slice(st, st + ln)
     i -= 1
   end
-  buf.freeze
+  buf
 end
 
-pub def truncate(s: Str, max_chars: Int64) -> String
+pub def truncate(s: StrView, max_chars: Int64) -> String
   return "" if max_chars <= 0 || s.empty?
-  len = s.size.to_int
+  len = s.size
   pos = 0
   chars = 0
   while pos < len && chars < max_chars

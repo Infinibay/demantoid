@@ -82,7 +82,7 @@ verified total def caller_ok(n: Int64) -> res: Int64
 end
 ```
 
-Keep `Float64`/`Float32`, `Str`/`String` heap operations, and unannotated loops outside `verified total def`, and extract pure arithmetic/index/mask invariants into `verified total def` helpers (or annotate `while` loops with `invariant` + `decreases` as shown below).
+Keep `Float64`/`Float32`, `StrView`/`String` heap operations, and unannotated loops outside `verified total def`, and extract pure arithmetic/index/mask invariants into `verified total def` helpers (or annotate `while` loops with `invariant` + `decreases` as shown below).
 
 ### Pattern E: `impl` Struct Invariants, Array `Select`/`Store`, `while` + `forall` & ADT `match`
 Remember Demantoid's Ruby-style range syntax: `0...i` is half-open (`[0, i)`), while `0..i` and `0..=i` are inclusive (`[0, i]`).
@@ -165,10 +165,10 @@ end
 
 # 2. External declarations with auto-link and Ruby-style aliasing
 extern_spec("mylib", link: "mylib")
-  def create(label: CStr, init: Int64) -> RawPtr as "mylib_counter_create"
-  def inc!(handle: RawPtr) -> Int64               as "mylib_counter_inc"
-  def destroy!(handle: RawPtr)                    as "mylib_counter_free"
-  def vec_scale!(mut v: Vec2C, factor: Float64)   as "mylib_vec2_scale"
+  def create(label: ffi.CStr, init: Int64) -> RawPtr as "mylib_counter_create"
+  def inc!(handle: RawPtr) -> Int64                   as "mylib_counter_inc"
+  def destroy!(handle: RawPtr)                        as "mylib_counter_free"
+  def vec_scale!(mut v: Vec2C, factor: Float64)       as "mylib_vec2_scale"
 end
 
 # 3. Safe RAII wrapper around the opaque C handle
@@ -183,9 +183,10 @@ impl Drop for Counter
 end
 
 impl Counter
-  pub def open(label: Str, init: Int64) -> Counter
+  pub def open(label: StrView, init: Int64) -> Counter
+    owned_label = label.to_string
     ptr = trusted(reason: "mylib_counter_create copies NUL-terminated label and returns owned handle") do
-      mylib.create(label.as_cstr, init)
+      mylib.create(owned_label.as_cstr, init)
     end
     Counter.new(raw: ptr)
   end

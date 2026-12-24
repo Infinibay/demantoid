@@ -29,7 +29,7 @@ import std.sync.par
 import std.sync.reactor
 import std.os.sys
 
-def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
+def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
   arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   i = 0
@@ -40,7 +40,7 @@ def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
   out
 end
 
-def fixed12_from_hex(hex: Str) -> FixedArray[UInt8, 12]
+def fixed12_from_hex(hex: StrView) -> FixedArray[UInt8, 12]
   arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 12] = FixedArray.filled(0_u8)
   i = 0
@@ -188,8 +188,8 @@ def test_rand_and_uuid
   u4b = Uuid.v4
   assert !u4a.nil? && u4a.version == 4 && u4a.variant == 1
   assert !u4a.equals?(u4b)
-  assert Uuid.parse(u4a.to_s.as_str).unwrap.equals?(u4a)
-  assert Uuid.parse(u4a.to_urn.as_str).unwrap.equals?(u4a)
+  assert Uuid.parse(u4a.to_s).unwrap.equals?(u4a)
+  assert Uuid.parse(u4a.to_urn).unwrap.equals?(u4a)
   assert Uuid.parse("not-a-uuid").err?
 
   u7_early = Uuid.v7_with_ts(1700000000000_u64)

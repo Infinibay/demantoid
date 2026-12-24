@@ -37,7 +37,7 @@
     en: {
       siteTitle: "Demantoid — Official Tutorial & Documentation",
       siteDescription:
-        "Interactive tutorial, language reference, and complete 63-module standard library explorer for Demantoid: zero-GC MVS memory safety, native formal verification, and LLVM 23.",
+        "Interactive tutorial, language reference, and complete 65-module standard library explorer for Demantoid: zero-GC MVS memory safety, native formal verification, vendor-neutral GPU compute, and LLVM 23.",
       openNavAria: "Open navigation",
       brandHomeAria: "Demantoid Home",
       mainNavAria: "Main navigation",
@@ -124,7 +124,7 @@
       stdlibPageTitle: "Standard Library — Demantoid",
       stdlibHeading: "Standard Library Explorer",
       stdlibSubtitleHtml: function (n) {
-        return "Interactive catalog of all <strong>" + n + " official modules</strong> in <code>std/</code> organized across 11 domains.";
+        return "Interactive catalog of all <strong>" + n + " official modules</strong> in <code>std/</code> organized across 12 domains.";
       },
       stdlibShowing: function (shown, total) { return "Showing " + shown + " of " + total; },
       stdlibSearchPlaceholder: "Filter by module, type, or function (e.g. Channel, sha256, checked_add, http, json)...",
@@ -237,7 +237,7 @@
       stdlibPageTitle: "Librería Estándar — Demantoid",
       stdlibHeading: "Explorador de la Librería Estándar",
       stdlibSubtitleHtml: function (n) {
-        return "Catálogo interactivo de los <strong>" + n + " módulos oficiales</strong> de <code>std/</code> organizados en 11 dominios.";
+        return "Catálogo interactivo de los <strong>" + n + " módulos oficiales</strong> de <code>std/</code> organizados en 12 dominios.";
       },
       stdlibShowing: function (shown, total) { return "Mostrando " + shown + " de " + total; },
       stdlibSearchPlaceholder: "Filtrar por módulo, tipo o función (ej. Channel, sha256, checked_add, http, json)...",
@@ -486,7 +486,7 @@
       tagline:
         "Ruby + TypeScript ergonomics, deterministic MVS memory safety without GC, native formal verification, and LLVM 23 performance.",
       stats: [
-        { value: "63", label: "std/ Modules" },
+        { value: "65", label: "std/ Modules" },
         { value: "319+", label: "Native Theorems" },
         { value: "0 GC", label: "MVS + RAII" },
         { value: "LLVM 23", label: "6 Targets" }
@@ -1017,7 +1017,7 @@
       ? guide.parts
       : [{ id: "__all__", title: t.navGuide }];
     var chapters = guide.chapters || [];
-    var modCount = (stdlib.modules && stdlib.modules.length) || 63;
+    var modCount = (stdlib.modules && stdlib.modules.length) || 65;
 
     var html = '<aside class="sidebar' + (state.drawerOpen ? " open" : "") + '" id="site-sidebar" aria-label="' + escapeHtml(t.sidebarAria) + '">';
     html += '<div class="sidebar-progress">';
@@ -1133,7 +1133,7 @@
     html += '<p class="hero-lead">' + renderInlineMarkdown(meta.tagline || FALLBACK_GUIDE.meta.tagline) + "</p>";
     html += '<div class="hero-ctas">';
     html += '<a href="' + ctaHref + '" class="btn btn-primary">' + escapeHtml(ctaLabel) + "</a>";
-    html += '<a href="#stdlib" class="btn btn-secondary">' + escapeHtml(t.heroCtaStdlib(stdlib.modules ? stdlib.modules.length : 63)) + "</a>";
+    html += '<a href="#stdlib" class="btn btn-secondary">' + escapeHtml(t.heroCtaStdlib(stdlib.modules ? stdlib.modules.length : 65)) + "</a>";
     html += '<a href="#cli" class="btn btn-secondary">' + escapeHtml(t.heroCtaCli) + "</a>";
     html += "</div>";
     html += "</div>";

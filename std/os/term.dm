@@ -135,12 +135,12 @@ end
 # 3. ANSI Cursor & Screen Control Escapes
 # ============================================================
 
-def csi(seq: Str) -> String
-  buf = StringBuf.with_capacity(seq.size + 4_u64)
+def csi(seq: StrView) -> String
+  buf = String.with_capacity(seq.size + 4)
   buf.push_byte!(27_u8)
   buf.push_byte!(91_u8)
   buf << seq
-  buf.freeze
+  buf
 end
 
 pub def reset -> String = csi("0m")
@@ -168,8 +168,8 @@ pub def cursor_left(n: Int64) -> String = csi("#{clamp_coord(n)}D")
 # 4. ANSI SGR Styling & Escape Stripping
 # ============================================================
 
-pub def wrap(code: Str, text: Str) -> String
-  buf = StringBuf.with_capacity(text.size + code.size + 8_u64)
+pub def wrap(code: StrView, text: StrView) -> String
+  buf = String.with_capacity(text.size + code.size + 8)
   buf.push_byte!(27_u8)
   buf.push_byte!(91_u8)
   buf << code
@@ -177,54 +177,54 @@ pub def wrap(code: Str, text: Str) -> String
   buf << text
   buf.push_byte!(27_u8)
   buf << "[0m"
-  buf.freeze
+  buf
 end
 
-pub def bold(text: Str) -> String = wrap("1", text)
-pub def dim(text: Str) -> String = wrap("2", text)
-pub def italic(text: Str) -> String = wrap("3", text)
-pub def underline(text: Str) -> String = wrap("4", text)
-pub def inverse(text: Str) -> String = wrap("7", text)
-pub def strike(text: Str) -> String = wrap("9", text)
+pub def bold(text: StrView) -> String = wrap("1", text)
+pub def dim(text: StrView) -> String = wrap("2", text)
+pub def italic(text: StrView) -> String = wrap("3", text)
+pub def underline(text: StrView) -> String = wrap("4", text)
+pub def inverse(text: StrView) -> String = wrap("7", text)
+pub def strike(text: StrView) -> String = wrap("9", text)
 
-pub def black(text: Str) -> String = wrap("30", text)
-pub def red(text: Str) -> String = wrap("31", text)
-pub def green(text: Str) -> String = wrap("32", text)
-pub def yellow(text: Str) -> String = wrap("33", text)
-pub def blue(text: Str) -> String = wrap("34", text)
-pub def magenta(text: Str) -> String = wrap("35", text)
-pub def cyan(text: Str) -> String = wrap("36", text)
-pub def white(text: Str) -> String = wrap("37", text)
+pub def black(text: StrView) -> String = wrap("30", text)
+pub def red(text: StrView) -> String = wrap("31", text)
+pub def green(text: StrView) -> String = wrap("32", text)
+pub def yellow(text: StrView) -> String = wrap("33", text)
+pub def blue(text: StrView) -> String = wrap("34", text)
+pub def magenta(text: StrView) -> String = wrap("35", text)
+pub def cyan(text: StrView) -> String = wrap("36", text)
+pub def white(text: StrView) -> String = wrap("37", text)
 
-pub def bright_black(text: Str) -> String = wrap("90", text)
-pub def bright_red(text: Str) -> String = wrap("91", text)
-pub def bright_green(text: Str) -> String = wrap("92", text)
-pub def bright_yellow(text: Str) -> String = wrap("93", text)
-pub def bright_blue(text: Str) -> String = wrap("94", text)
-pub def bright_magenta(text: Str) -> String = wrap("95", text)
-pub def bright_cyan(text: Str) -> String = wrap("96", text)
-pub def bright_white(text: Str) -> String = wrap("97", text)
+pub def bright_black(text: StrView) -> String = wrap("90", text)
+pub def bright_red(text: StrView) -> String = wrap("91", text)
+pub def bright_green(text: StrView) -> String = wrap("92", text)
+pub def bright_yellow(text: StrView) -> String = wrap("93", text)
+pub def bright_blue(text: StrView) -> String = wrap("94", text)
+pub def bright_magenta(text: StrView) -> String = wrap("95", text)
+pub def bright_cyan(text: StrView) -> String = wrap("96", text)
+pub def bright_white(text: StrView) -> String = wrap("97", text)
 
-pub def fg256(color: Int64, text: Str) -> String
+pub def fg256(color: Int64, text: StrView) -> String
   wrap("38;5;#{clamp_u8(color)}", text)
 end
 
-pub def bg256(color: Int64, text: Str) -> String
+pub def bg256(color: Int64, text: StrView) -> String
   wrap("48;5;#{clamp_u8(color)}", text)
 end
 
-pub def rgb(r: Int64, g: Int64, b: Int64, text: Str) -> String
+pub def rgb(r: Int64, g: Int64, b: Int64, text: StrView) -> String
   wrap("38;2;#{clamp_u8(r)};#{clamp_u8(g)};#{clamp_u8(b)}", text)
 end
 
-pub def bg_rgb(r: Int64, g: Int64, b: Int64, text: Str) -> String
+pub def bg_rgb(r: Int64, g: Int64, b: Int64, text: StrView) -> String
   wrap("48;2;#{clamp_u8(r)};#{clamp_u8(g)};#{clamp_u8(b)}", text)
 end
 
 # Strips all ANSI CSI escape sequences (`ESC [ ... <final>`) from `text`.
-pub def strip(text: Str) -> String
-  len = text.size.to_int
-  buf = StringBuf.with_capacity(text.size)
+pub def strip(text: StrView) -> String
+  len = text.size
+  buf = String.with_capacity(len)
   i = 0
   while i < len
     b = text.byte_at(i)
@@ -240,11 +240,11 @@ pub def strip(text: Str) -> String
       i += 1
     end
   end
-  buf.freeze
+  buf
 end
 
 # Unicode display width after stripping ANSI CSI sequences.
-pub def visible_width(s: Str) -> Int64
+pub def visible_width(s: StrView) -> Int64
   plain = strip(s)
   unicode.display_width(plain)
 end
@@ -260,7 +260,7 @@ pub def progress_bar(done: Int64, total: Int64, width: Int64) -> String
   d_clamped = if d > t then t else d end
   filled = progress_filled_cols(d_clamped, t, w)
   pct = progress_percent(d_clamped, t)
-  buf = StringBuf.with_capacity((w + 12).to_u64)
+  buf = String.with_capacity(w + 12)
   buf.push_byte!(91_u8)
   i = 0
   while i < filled
@@ -272,7 +272,7 @@ pub def progress_bar(done: Int64, total: Int64, width: Int64) -> String
     i += 1
   end
   buf << "] #{pct}%"
-  buf.freeze
+  buf
 end
 
 # ============================================================
@@ -323,7 +323,7 @@ impl TableBuilder
   end
 
   pub def render -> String
-    return "".to_string if @num_cols <= 0
+    return "" if @num_cols <= 0
 
     widths = Array[Int64].with_capacity(@num_cols.to_u64)
     c = 0
@@ -335,7 +335,7 @@ impl TableBuilder
     hn = @headers.size.to_int
     c = 0
     while c < hn
-      w = visible_width(@headers[c].as_str)
+      w = visible_width(@headers[c])
       if w > widths[c]
         widths[c] = w
       end
@@ -349,7 +349,7 @@ impl TableBuilder
       rl = @row_lens[r]
       c = 0
       while c < rl
-        w = visible_width(@cells[off + c].as_str)
+        w = visible_width(@cells[off + c])
         if w > widths[c]
           widths[c] = w
         end
@@ -359,13 +359,13 @@ impl TableBuilder
       r += 1
     end
 
-    buf = StringBuf.with_capacity(256_u64)
+    buf = String.with_capacity(256)
 
     if hn > 0
       buf.push_byte!(124_u8)
       c = 0
       while c < @num_cols
-        cell = if c < hn then @headers[c].as_str else "" end
+        cell: StrView = if c < hn then @headers[c] else "" end
         pad = widths[c] - visible_width(cell)
         buf.push_byte!(32_u8)
         buf << cell
@@ -403,7 +403,7 @@ impl TableBuilder
       buf.push_byte!(124_u8)
       c = 0
       while c < @num_cols
-        cell = if c < rl then @cells[off + c].as_str else "" end
+        cell: StrView = if c < rl then @cells[off + c] else "" end
         pad = widths[c] - visible_width(cell)
         buf.push_byte!(32_u8)
         buf << cell
@@ -422,6 +422,6 @@ impl TableBuilder
       r += 1
     end
 
-    buf.freeze
+    buf
   end
 end

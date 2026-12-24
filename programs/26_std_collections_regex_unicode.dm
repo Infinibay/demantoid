@@ -38,14 +38,14 @@ def test_generic_collections
 
   # Generic Map[String, String] & Map[Int64, Int64]
   m = Map[String, String].new
-  m.set!("lang".to_string, "demantoid".to_string)
-  m.set!("gc".to_string, "zero".to_string)
-  m.set!("verifier".to_string, "native".to_string)
-  assert m.size == 3 && m.has?("lang".to_string)
-  assert m.get("lang".to_string).unwrap == "demantoid"
-  assert m.get_or("missing".to_string, "default".to_string) == "default"
-  assert m.delete!("gc".to_string).unwrap == "zero"
-  assert m.size == 2 && m.get("gc".to_string).none?
+  m.set!("lang", "demantoid")
+  m.set!("gc", "zero")
+  m.set!("verifier", "native")
+  assert m.size == 3 && m.has?("lang")
+  assert m.get("lang").unwrap == "demantoid"
+  assert m.get_or("missing", "default") == "default"
+  assert m.delete!("gc").unwrap == "zero"
+  assert m.size == 2 && m.get("gc").none?
 
   im = Map[Int64, Int64].new
   im.set!(1000, 42)
@@ -60,8 +60,8 @@ def test_generic_collections
   words.push!("demantoid")
   words.push!("ruby")
   counts = map.tally(words)
-  assert counts.get("ruby".to_string).unwrap == 3
-  assert counts.get("rust".to_string).unwrap == 1
+  assert counts.get("ruby").unwrap == 3
+  assert counts.get("rust").unwrap == 1
 
   # Generic Set[String] & Set[Int64]
   s1 = Set[String].new
@@ -210,10 +210,10 @@ def test_unicode
   puts "  [3/6] Testing std.text.unicode (UTF-8, NFC/NFD, case_fold_eq?, graphemes & width) ..."
 
   assert unicode.valid?("Hello 世界 🚀")
-  bad_overlong = StringBuf.new
+  mut bad_overlong = String.new
   bad_overlong.push_byte!(0xC0_u8)
   bad_overlong.push_byte!(0xAF_u8)
-  assert !unicode.valid?(bad_overlong.freeze)
+  assert !unicode.valid?(bad_overlong)
 
   sample = "Aé日🚀"
   cps = unicode.codepoints(sample)

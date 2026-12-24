@@ -7,40 +7,60 @@ import std.error
 import std.io
 
 # ============================================================
+# Formally Verified RFC 4180 Field & Capacity Bound Kernels
+# ============================================================
+
+pub verified total def csv_quoted_max_len(len: Int64) -> res: Int64
+  requires len >= 0 && len <= 1000000000
+  ensures  res >= 2 && res == len * 2 + 2
+
+  len * 2 + 2
+end
+
+pub verified total def csv_col_in_bounds?(col: Int64, ncols: Int64) -> res: Bool
+  requires ncols >= 0
+  ensures  res == (col >= 0 && col < ncols)
+
+  col >= 0 && col < ncols
+end
+
+# ============================================================
 # BOM & Low-Level RFC 4180 Helpers
 # ============================================================
 
-pub def strip_bom(text: Str) -> Str
-  if text.size.to_int >= 3 && text.byte_at(0) == 0xEF_u8 && text.byte_at(1) == 0xBB_u8 && text.byte_at(2) == 0xBF_u8
+pub def strip_bom(text: StrView) -> StrView
+  if text.size >= 3 && text.byte_at(0) == 0xEF_u8 && text.byte_at(1) == 0xBB_u8 && text.byte_at(2) == 0xBF_u8
     text.slice(3, text.size)
   else
     text
   end
 end
 
-def next_row_end(text: Str, start: Int64) -> Int64
-  len = text.size.to_int
+def next_row_end(text: StrView, start: Int64) -> Int64
+  len = text.size
   cur = start
   in_quotes = false
   while cur < len
-    nl = text.slice(cur, len).index_of('\n')
-    cand_end = if nl < 0 then len else cur + nl end
+    nl = text.slice(cur, len).find_char('\n')
+    cand_end = if p = nl then cur + p else len end
     scan = cur
     while scan < cand_end
-      q = text.slice(scan, cand_end).index_of('"')
-      break if q < 0
-      in_quotes = !in_quotes
-      scan = scan + q + 1
+      if q = text.slice(scan, cand_end).find_char('"')
+        in_quotes = !in_quotes
+        scan = scan + q + 1
+      else
+        break
+      end
     end
     return cand_end if !in_quotes
-    break if nl < 0
+    break if nl.none?
     cur = cand_end + 1
   end
   len
 end
 
-def trim_cr(raw: Str) -> Str
-  rlen = raw.size.to_int
+def trim_cr(raw: StrView) -> StrView
+  rlen = raw.size
   if rlen > 0 && raw.byte_at(rlen - 1) == 13_u8
     raw.slice(0, rlen - 1)
   else
@@ -48,12 +68,12 @@ def trim_cr(raw: Str) -> Str
   end
 end
 
-def unescape_quoted(inner: Str) -> String
-  if inner.index_of('"') < 0
+def unescape_quoted(inner: StrView) -> String
+  if inner.find_char('"').none?
     return inner.to_string
   end
-  len = inner.size.to_int
-  buf = StringBuf.with_capacity(len.to_u64)
+  len = inner.size
+  mut buf = String.with_capacity(len)
   i = 0
   while i < len
     b = inner.byte_at(i)
@@ -65,13 +85,13 @@ def unescape_quoted(inner: Str) -> String
       i += 1
     end
   end
-  buf.freeze
+  buf
 end
 
 # Extracts a single field `target_col` from an already-sliced record; returns None if out of bounds
-def extract_field_opt(line: Str, target_col: Int64, sep_byte: UInt8) -> Option[String]
+def extract_field_opt(line: StrView, target_col: Int64, sep_byte: UInt8) -> Option[String]
   return None if target_col < 0
-  len = line.size.to_int
+  len = line.size
   i = 0
   col = 0
   is_comma = sep_byte == 44_u8
@@ -103,8 +123,7 @@ def extract_field_opt(line: Str, target_col: Int64, sep_byte: UInt8) -> Option[S
         end
       else
         if is_comma
-          comma = line.slice(i, len).index_of(',')
-          end_p = if comma < 0 then len else i + comma end
+          end_p = if c = line.slice(i, len).find_char(',') then i + c else len end
           return Some(line.slice(i, end_p).to_string)
         end
         start_u = i
@@ -132,16 +151,14 @@ def extract_field_opt(line: Str, target_col: Int64, sep_byte: UInt8) -> Option[S
         end
       end
       if is_comma
-        comma = line.slice(i, len).index_of(',')
-        i = if comma < 0 then len else i + comma end
+        i = if c = line.slice(i, len).find_char(',') then i + c else len end
       else
         while i < len && line.byte_at(i) != sep_byte
           i += 1
         end
       end
     elsif is_comma
-      comma = line.slice(i, len).index_of(',')
-      i = if comma < 0 then len else i + comma end
+      i = if c = line.slice(i, len).find_char(',') then i + c else len end
     else
       while i < len && line.byte_at(i) != sep_byte
         i += 1
@@ -156,8 +173,8 @@ def extract_field_opt(line: Str, target_col: Int64, sep_byte: UInt8) -> Option[S
   None
 end
 
-def find_header_col_with(header_line: Str, column_name: Str, sep_byte: UInt8) -> Int64
-  len = header_line.size.to_int
+def find_header_col_with(header_line: StrView, column_name: StrView, sep_byte: UInt8) -> Int64
+  len = header_line.size
   i = 0
   col = 0
   is_comma = sep_byte == 44_u8
@@ -192,9 +209,11 @@ def find_header_col_with(header_line: Str, column_name: Str, sep_byte: UInt8) ->
         i += 1
       end
       if is_comma
-        comma = header_line.slice(i, len).index_of(',')
-        break if comma < 0
-        i = i + comma + 1
+        if comma = header_line.slice(i, len).find_char(',')
+          i = i + comma + 1
+        else
+          break
+        end
       else
         while i < len && header_line.byte_at(i) != sep_byte
           i += 1
@@ -205,12 +224,12 @@ def find_header_col_with(header_line: Str, column_name: Str, sep_byte: UInt8) ->
       col += 1
     else
       if is_comma
-        comma = header_line.slice(i, len).index_of(',')
-        end_p = if comma < 0 then len else i + comma end
+        comma = header_line.slice(i, len).find_char(',')
+        end_p = if c = comma then i + c else len end
         if header_line.slice(i, end_p).trim == column_name
           return col
         end
-        break if comma < 0
+        break if comma.none?
         i = end_p + 1
       else
         start_u = i
@@ -233,11 +252,11 @@ end
 # Strict RFC 4180 Multiline Parser (`parse_rows`)
 # ============================================================
 
-pub def parse_rows_with(text: Str, sep_byte: UInt8) -> Result[Array[Array[String]], ParseError]
+pub def parse_rows_with(text: StrView, sep_byte: UInt8) -> Result[Array[Array[String]], ParseError]
   src = strip_bom(text)
-  bom_off = text.size.to_int - src.size.to_int
+  bom_off = text.size - src.size
   rows = Array[Array[String]].new
-  len = src.size.to_int
+  len = src.size
   i = 0
 
   while i < len
@@ -348,13 +367,13 @@ pub def parse_rows_with(text: Str, sep_byte: UInt8) -> Result[Array[Array[String
   Ok(rows)
 end
 
-pub def parse_rows(text: Str) -> Result[Array[Array[String]], ParseError]
+pub def parse_rows(text: StrView) -> Result[Array[Array[String]], ParseError]
   parse_rows_with(text, 44_u8)
 end
 
-pub def parse_row_with(line: Str, sep_byte: UInt8) -> Array[String]
+pub def parse_row_with(line: StrView, sep_byte: UInt8) -> Array[String]
   fields = Array[String].new
-  len = line.size.to_int
+  len = line.size
   i = 0
   is_comma = sep_byte == 44_u8
 
@@ -382,8 +401,7 @@ pub def parse_row_with(line: Str, sep_byte: UInt8) -> Array[String]
         i += 1
       end
       if is_comma
-        comma = line.slice(i, len).index_of(',')
-        i = if comma < 0 then len else i + comma end
+        i = if c = line.slice(i, len).find_char(',') then i + c else len end
       else
         while i < len && line.byte_at(i) != sep_byte
           i += 1
@@ -391,8 +409,7 @@ pub def parse_row_with(line: Str, sep_byte: UInt8) -> Array[String]
       end
     else
       if is_comma
-        comma = line.slice(i, len).index_of(',')
-        end_p = if comma < 0 then len else i + comma end
+        end_p = if c = line.slice(i, len).find_char(',') then i + c else len end
         fields.push!(line.slice(i, end_p).to_string)
         i = end_p
       else
@@ -411,7 +428,7 @@ pub def parse_row_with(line: Str, sep_byte: UInt8) -> Array[String]
   fields
 end
 
-pub def parse_row(line: Str) -> Array[String]
+pub def parse_row(line: StrView) -> Array[String]
   parse_row_with(line, 44_u8)
 end
 
@@ -419,11 +436,11 @@ end
 # Zero-Copy Queries, Headers & Typed Columns
 # ============================================================
 
-pub def row_count(text: Str) -> Int64
+pub def row_count(text: StrView) -> Int64
   src = strip_bom(text)
   count = 0
   pos = 0
-  len = src.size.to_int
+  len = src.size
   while pos < len
     row_end = next_row_end(src, pos)
     line = trim_cr(src.slice(pos, row_end))
@@ -436,10 +453,10 @@ pub def row_count(text: Str) -> Int64
   count
 end
 
-pub def headers_with(text: Str, sep_byte: UInt8) -> Array[String]
+pub def headers_with(text: StrView, sep_byte: UInt8) -> Array[String]
   src = strip_bom(text)
   pos = 0
-  len = src.size.to_int
+  len = src.size
   while pos < len
     row_end = next_row_end(src, pos)
     line = trim_cr(src.slice(pos, row_end))
@@ -460,15 +477,15 @@ pub def headers_with(text: Str, sep_byte: UInt8) -> Array[String]
   Array[String].new
 end
 
-pub def headers(text: Str) -> Array[String]
+pub def headers(text: StrView) -> Array[String]
   headers_with(text, 44_u8)
 end
 
-pub def cell_with(text: Str, row_idx: Int64, col_idx: Int64, sep_byte: UInt8) -> Option[String]
+pub def cell_with(text: StrView, row_idx: Int64, col_idx: Int64, sep_byte: UInt8) -> Option[String]
   return None if row_idx < 0 || col_idx < 0
   src = strip_bom(text)
   pos = 0
-  len = src.size.to_int
+  len = src.size
   cur = 0
   while pos < len
     row_end = next_row_end(src, pos)
@@ -485,15 +502,15 @@ pub def cell_with(text: Str, row_idx: Int64, col_idx: Int64, sep_byte: UInt8) ->
   None
 end
 
-pub def cell(text: Str, row_idx: Int64, col_idx: Int64) -> Option[String]
+pub def cell(text: StrView, row_idx: Int64, col_idx: Int64) -> Option[String]
   cell_with(text, row_idx, col_idx, 44_u8)
 end
 
-pub def get_by_header_with(text: Str, data_row_idx: Int64, column_name: Str, sep_byte: UInt8) -> Option[String]
+pub def get_by_header_with(text: StrView, data_row_idx: Int64, column_name: StrView, sep_byte: UInt8) -> Option[String]
   return None if data_row_idx < 0
   src = strip_bom(text)
   pos = 0
-  len = src.size.to_int
+  len = src.size
   target_col = -1
   found_header = false
   cur_data = 0
@@ -519,15 +536,15 @@ pub def get_by_header_with(text: Str, data_row_idx: Int64, column_name: Str, sep
   None
 end
 
-pub def get_by_header(text: Str, data_row_idx: Int64, column_name: Str) -> Option[String]
+pub def get_by_header(text: StrView, data_row_idx: Int64, column_name: StrView) -> Option[String]
   get_by_header_with(text, data_row_idx, column_name, 44_u8)
 end
 
-pub def column_str_with(text: Str, col_name: Str, sep_byte: UInt8) -> Array[String]
+pub def column_str_with(text: StrView, col_name: StrView, sep_byte: UInt8) -> Array[String]
   src = strip_bom(text)
   out = Array[String].new
   pos = 0
-  len = src.size.to_int
+  len = src.size
   target_col = -1
   found_header = false
 
@@ -554,15 +571,15 @@ pub def column_str_with(text: Str, col_name: Str, sep_byte: UInt8) -> Array[Stri
   out
 end
 
-pub def column_str(text: Str, col_name: Str) -> Array[String]
+pub def column_str(text: StrView, col_name: StrView) -> Array[String]
   column_str_with(text, col_name, 44_u8)
 end
 
-pub def column_i64(text: Str, col_name: Str) -> Array[Int64]
+pub def column_i64(text: StrView, col_name: StrView) -> Array[Int64]
   src = strip_bom(text)
   out = Array[Int64].new
   pos = 0
-  len = src.size.to_int
+  len = src.size
   target_col = -1
   found_header = false
 
@@ -589,11 +606,11 @@ pub def column_i64(text: Str, col_name: Str) -> Array[Int64]
   out
 end
 
-pub def column_f64(text: Str, col_name: Str) -> Array[Float64]
+pub def column_f64(text: StrView, col_name: StrView) -> Array[Float64]
   src = strip_bom(text)
   out = Array[Float64].new
   pos = 0
-  len = src.size.to_int
+  len = src.size
   target_col = -1
   found_header = false
 
@@ -624,8 +641,8 @@ end
 # RFC 4180 Quoting, Joining, Builder & Streaming Writer
 # ============================================================
 
-def write_quoted_with!(mut buf: StringBuf, val: Str, sep_byte: UInt8)
-  len = val.size.to_int
+def write_quoted_with!(mut buf: String, val: StrView, sep_byte: UInt8)
+  len = val.size
   needs = false
   i = 0
   while i < len
@@ -657,8 +674,8 @@ def write_quoted_with!(mut buf: StringBuf, val: Str, sep_byte: UInt8)
   buf.push_byte!(34_u8)
 end
 
-pub def quote(val: Str) -> String
-  len = val.size.to_int
+pub def quote(val: StrView) -> String
+  len = val.size
   needs = false
   i = 0
   while i < len
@@ -671,83 +688,81 @@ pub def quote(val: Str) -> String
   end
   return val.to_string unless needs
 
-  buf = StringBuf.with_capacity((len + 4).to_u64)
+  mut buf = String.with_capacity(len + 4)
   write_quoted_with!(mut buf, val, 44_u8)
-  buf.freeze
+  buf
 end
 
 pub def join_row(fields: Array[String]) -> String
-  buf = StringBuf.with_capacity(fields.size * 16 + 16)
   n = fields.size.to_int
+  mut buf = String.with_capacity(n * 16 + 16)
   i = 0
   while i < n
     if i > 0
       buf.push_byte!(44_u8)
     end
-    write_quoted_with!(mut buf, fields[i].as_str, 44_u8)
+    write_quoted_with!(mut buf, fields[i], 44_u8)
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-pub def join_row_with(fields: Array[String], sep: Str) -> String
-  sep_byte = if sep.size.to_int > 0 then sep.byte_at(0) else 44_u8 end
-  buf = StringBuf.with_capacity(fields.size * 16 + 16)
+pub def join_row_with(fields: Array[String], sep: StrView) -> String
+  sep_byte = if sep.size > 0 then sep.byte_at(0) else 44_u8 end
   n = fields.size.to_int
+  mut buf = String.with_capacity(n * 16 + 16)
   i = 0
   while i < n
     if i > 0
       buf << sep
     end
-    write_quoted_with!(mut buf, fields[i].as_str, sep_byte)
+    write_quoted_with!(mut buf, fields[i], sep_byte)
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-pub def write_row_with![W: Writer](mut w: W, cols: Array[String], sep: Str) -> Result[Unit, IoError]
-  sep_byte = if sep.size.to_int > 0 then sep.byte_at(0) else 44_u8 end
-  buf = StringBuf.with_capacity(cols.size * 16 + 17)
+pub def write_row_with![W: Writer](mut w: W, cols: Array[String], sep: StrView) -> Result[Unit, IoError]
+  sep_byte = if sep.size > 0 then sep.byte_at(0) else 44_u8 end
   n = cols.size.to_int
+  mut buf = String.with_capacity(n * 16 + 17)
   i = 0
   while i < n
     if i > 0
       buf << sep
     end
-    write_quoted_with!(mut buf, cols[i].as_str, sep_byte)
+    write_quoted_with!(mut buf, cols[i], sep_byte)
     i += 1
   end
   buf.push_byte!(10_u8)
-  line = buf.freeze
-  try write_all!(mut w, line.as_bytes)
+  try write_all!(mut w, buf.as_bytes)
   Ok(Unit)
 end
 
 pub def write_row![W: Writer](mut w: W, cols: Array[String]) -> Result[Unit, IoError]
-  buf = StringBuf.with_capacity(cols.size * 16 + 17)
   n = cols.size.to_int
+  mut buf = String.with_capacity(n * 16 + 17)
   i = 0
   while i < n
     if i > 0
       buf.push_byte!(44_u8)
     end
-    write_quoted_with!(mut buf, cols[i].as_str, 44_u8)
+    write_quoted_with!(mut buf, cols[i], 44_u8)
     i += 1
   end
   buf.push_byte!(10_u8)
-  line = buf.freeze
-  try write_all!(mut w, line.as_bytes)
+  try write_all!(mut w, buf.as_bytes)
   Ok(Unit)
 end
 
 pub struct CsvBuilder
-  buf: StringBuf
+  buf: String
   row_count: Int64
 end
 
 impl CsvBuilder
   pub def new -> CsvBuilder
-    CsvBuilder.new(buf: StringBuf.with_capacity(256), row_count: 0)
+    CsvBuilder.new(buf: String.with_capacity(256), row_count: 0)
   end
 
   pub def row!(fields: Array[String])
@@ -757,7 +772,7 @@ impl CsvBuilder
       if i > 0
         @buf.push_byte!(44_u8)
       end
-      write_quoted_with!(mut @buf, fields[i].as_str, 44_u8)
+      write_quoted_with!(mut @buf, fields[i], 44_u8)
       i += 1
     end
     @buf.push_byte!(10_u8)
@@ -765,6 +780,6 @@ impl CsvBuilder
   end
 
   pub def build! -> String
-    @buf.freeze
+    @buf.clone
   end
 end

@@ -41,7 +41,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
               ],
               [
                 "**2. 5-Layer Deterministic MVS Memory**",
-                "Zero Garbage Collector and zero `<'a>` lifetimes. Value ownership and exclusive `mut` (Layer 1), second-class views `Str`/`Bytes`/`view struct` (Layer 2), lexical regions `region do |arena|` (Layer 3), cycle-free generational `Pool[T]` + `Handle[T]` (Layer 4), structured concurrency `task_scope` (Layer 5), LIFO RAII (`impl Drop` / `defer`), and bare-metal `no_alloc` mode.",
+                "Zero Garbage Collector and zero `<'a>` lifetimes. Value ownership and exclusive `mut` (Layer 1), second-class views `StrView`/`Bytes`/`view struct` (Layer 2), lexical regions `region do |arena|` (Layer 3), cycle-free generational `Pool[T]` + `Handle[T]` (Layer 4), structured concurrency `task_scope` (Layer 5), LIFO RAII (`impl Drop` / `defer`), and bare-metal `no_alloc` mode.",
                 "[Ch. 5](#guide/memoria-mvs-no-alloc)"
               ],
               [
@@ -56,7 +56,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
               ],
               [
                 "**5. First-Class C FFI & Auditable TCB**",
-                "Exact `#[repr(C)]` layouts, `extern_spec(\"lib\", link: \"...\")` with idiomatic `as \"c_sym\"` aliases, free `\\0`-terminated `String`/`Path` (`as_cstr`), mandatory isolation inside `trusted(reason: \"...\")`, and full JSON TCB auditing with `dm audit`.",
+                "Exact `#[repr(C)]` layouts, `extern_spec(\"lib\", link: \"...\")` with idiomatic `as \"c_sym\"` aliases, free `\\0`-terminated `String` (`String.as_cstr -> ffi.CStr`), mandatory isolation inside `trusted(reason: \"...\")`, and full JSON TCB auditing with `dm audit`.",
                 "[Ch. 8](#guide/c-ffi-auditoria)"
               ]
             ]
@@ -157,7 +157,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             type: "code",
             lang: "dm",
             title: "src/main.dm — Modules, `import`, `as` aliases, `pub`, and verification",
-            code: "module HelloDemantoid\nimport std.os.time\nimport std.data.json as js\n\n# Module-private constant (no `pub`)\nconst DAILY_LIMIT: Int64 = 1_000_000\n\n# Public, formally verified function\npub verified total def safe_add(a: Int64, b: Int64) -> res: Int64\n  requires 0 <= a <= DAILY_LIMIT\n  requires 0 <= b <= DAILY_LIMIT\n  ensures  res == a + b && res >= a\n\n  a + b\nend\n\n# Private helper with default parameter\ndef greet(name: Str, times: Int64 = 1)\n  times.times do |i|\n    puts \"[#{i + 1}] Hello, #{name}!\"\n  end\nend\n\ndef main -> Int64\n  greet(\"Demantoid\", times: 2)\n  total = safe_add(1_500, 2_700)\n\n  # Using `extend Int64` imported from `std.os.time`\n  pause = 250.ms\n\n  # Qualified call using the `js` alias for `std.data.json`\n  valid = js.valid?(\"{\\\"ok\\\":true}\")\n  puts \"total=#{total} pause=#{pause.humanize} json_ok=#{valid}\"\n  0\nend"
+            code: "module HelloDemantoid\nimport std.os.time\nimport std.data.json as js\n\n# Module-private constant (no `pub`)\nconst DAILY_LIMIT: Int64 = 1_000_000\n\n# Public, formally verified function\npub verified total def safe_add(a: Int64, b: Int64) -> res: Int64\n  requires 0 <= a <= DAILY_LIMIT\n  requires 0 <= b <= DAILY_LIMIT\n  ensures  res == a + b && res >= a\n\n  a + b\nend\n\n# Private helper with default parameter\ndef greet(name: StrView, times: Int64 = 1)\n  times.times do |i|\n    puts \"[#{i + 1}] Hello, #{name}!\"\n  end\nend\n\ndef main -> Int64\n  greet(\"Demantoid\", times: 2)\n  total = safe_add(1_500, 2_700)\n\n  # Using `extend Int64` imported from `std.os.time`\n  pause = 250.ms\n\n  # Qualified call using the `js` alias for `std.data.json`\n  valid = js.valid?(\"{\\\"ok\\\":true}\")\n  puts \"total=#{total} pause=#{pause.humanize} json_ok=#{valid}\"\n  0\nend"
           },
           {
             type: "callout",
@@ -306,7 +306,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             type: "code",
             lang: "dm",
             title: "all_literals.dm",
-            code: "module AllLiterals\n\nconst MAX_CONNECTIONS: Int64 = 4_096\nconst LOW_MASK: UInt8        = 0x0F_u8\n\ndef demo_literals\n  # Integers in all 4 bases with explicit suffixes\n  users: Int64   = 10_000\n  mask: UInt8    = 0xFF_u8\n  flags: UInt64  = 0b1010_1100_0001_u64\n  perms: UInt32  = 0o755_u32\n\n  # Floating-point and scientific notation\n  pi: Float64      = 3.1415926535_f64\n  epsilon: Float64 = 1.5e-6_f64\n  scale: Float32   = 2.5_f32\n\n  # Characters and escapes\n  letter: Char  = 'A'\n  hex_a: Char   = '\\x41'       # Equivalent to 'A'\n  newline: Char = '\\n'\n\n  # Interpolated strings and raw strings\n  name    = \"Ada\"\n  summary = \"User=#{name}, total=#{users + 1}, literal=\\#{not_eval}\"\n  regex   = r\"^\\d{4}-\\d{2}-\\d{2}$\"\n  quote   = r#\"She said: \"#{also_not_interpolated}\"\"#\n\n  # Tuples, arrays, and maps\n  point: (Int64, Int64, Str) = (10, 20, \"origin\")\n  x, y, label = point\n  numbers = [1, 2, 3, 5, 8]\n  codes   = { \"ok\" => 200, \"created\" => 201, \"not_found\" => 404 }\n\n  puts \"#{summary} | #{regex} | #{quote} | #{label}=(#{x},#{y})\"\n  puts \"mask=#{mask & LOW_MASK} flags=#{flags} perm=#{perms} eps=#{epsilon} pi=#{pi} f32=#{scale} ch=#{letter}/#{hex_a}#{newline}n=#{numbers.size} ok=#{codes.size}\"\nend"
+            code: "module AllLiterals\n\nconst MAX_CONNECTIONS: Int64 = 4_096\nconst LOW_MASK: UInt8        = 0x0F_u8\n\ndef demo_literals\n  # Integers in all 4 bases with explicit suffixes\n  users: Int64   = 10_000\n  mask: UInt8    = 0xFF_u8\n  flags: UInt64  = 0b1010_1100_0001_u64\n  perms: UInt32  = 0o755_u32\n\n  # Floating-point and scientific notation\n  pi: Float64      = 3.1415926535_f64\n  epsilon: Float64 = 1.5e-6_f64\n  scale: Float32   = 2.5_f32\n\n  # Characters and escapes\n  letter: Char  = 'A'\n  hex_a: Char   = '\\x41'       # Equivalent to 'A'\n  newline: Char = '\\n'\n\n  # Interpolated strings and raw strings\n  name    = \"Ada\"\n  summary = \"User=#{name}, total=#{users + 1}, literal=\\#{not_eval}\"\n  regex   = r\"^\\d{4}-\\d{2}-\\d{2}$\"\n  quote   = r#\"She said: \"#{also_not_interpolated}\"\"#\n\n  # Tuples, arrays, and maps\n  point: (Int64, Int64, StrView) = (10, 20, \"origin\")\n  x, y, label = point\n  numbers = [1, 2, 3, 5, 8]\n  codes   = { \"ok\" => 200, \"created\" => 201, \"not_found\" => 404 }\n\n  puts \"#{summary} | #{regex} | #{quote} | #{label}=(#{x},#{y})\"\n  puts \"mask=#{mask & LOW_MASK} flags=#{flags} perm=#{perms} eps=#{epsilon} pi=#{pi} f32=#{scale} ch=#{letter}/#{hex_a}#{newline}n=#{numbers.size} ok=#{codes.size}\"\nend"
           }
         ]
       },
@@ -327,7 +327,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
               ["**2**", "`!`, `-` (unary), `try`, `take`, `mut`, prefix ranges `..b` / `..=b` / `...b`", "Right (prefix)", "`try` propagates `Err(e)` with RAII/`defer`; `take` transfers ownership; **there is NO `~`**."],
               ["**3**", "`*`, `/`, `%`", "Left", "Multiplication, division, and remainder (in `verified`, `/` and `%` emit a `DivSafe` obligation)."],
               ["**4**", "`+`, `-`", "Left", "Arithmetic addition and subtraction."],
-              ["**5**", "`<<`, `>>`", "Left", "Bit shifts; `<<` also appends to `StringBuf` (`buf << \"txt\"`)."],
+              ["**5**", "`<<`, `>>`", "Left", "Bit shifts; `<<` also appends in-place to `mut String` (`s << \"txt\"`)."],
               ["**6**", "`&`", "Left", "Bitwise AND (natively verified across all integer widths)."],
               ["**7**", "`^`", "Left", "Bitwise XOR (also the canonical way to invert bits with a width mask)."],
               ["**8**", "`|`", "Left", "Bitwise OR."],
@@ -382,7 +382,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             type: "code",
             lang: "dm",
             title: "ranges_usage.dm — `for`, `in`, `match`, slicing, and `forall`",
-            code: "module RangesUsage\n\ndef classify_grade(n: Int64) -> Str\n  case n\n  when 0...50  then \"failing\"       # 0..49\n  when 50..69  then \"passing\"       # 50..69\n  when 70..=89 then \"good\"          # 70..89\n  when 90..100 then \"excellent\"\n  when _       then \"out of range\"\n  end\nend\n\ndef demo_ranges\n  # 1. Inclusive vs exclusive `for`\n  sum_inc = 0\n  for i in 1..5      # 1, 2, 3, 4, 5\n    sum_inc += i\n  end\n\n  data = [10, 20, 30, 40]\n  sum_exc = 0\n  for idx in 0...data.size   # 0, 1, 2, 3 (never touches data[4])\n    sum_exc += data[idx]\n  end\n\n  # 2. Membership and open/closed slicing\n  inside = 75 in 0..100\n  word   = \"Demantoid\"\n  prefix = word[...3]        # first 3 bytes\n  suffix = word[3..]         # from index 3 to the end\n\n  puts \"inc=#{sum_inc} exc=#{sum_exc} inside=#{inside} #{prefix}|#{suffix} #{classify_grade(95)}\"\nend\n\n# 3. In formal verification: `0...i` (exclusive) is the right pattern for scanned prefixes\nverified total def all_active?(arr: FixedArray[Bool, 4]) -> Bool\n  i: Size = 0\n  while i < 4\n    invariant i <= 4\n    invariant forall k in 0...i: arr[k]\n    decreases 4 - i\n    return false if !arr[i]\n    i += 1\n  end\n  true\nend"
+            code: "module RangesUsage\n\ndef classify_grade(n: Int64) -> StrView\n  case n\n  when 0...50  then \"failing\"       # 0..49\n  when 50..69  then \"passing\"       # 50..69\n  when 70..=89 then \"good\"          # 70..89\n  when 90..100 then \"excellent\"\n  when _       then \"out of range\"\n  end\nend\n\ndef demo_ranges\n  # 1. Inclusive vs exclusive `for`\n  sum_inc = 0\n  for i in 1..5      # 1, 2, 3, 4, 5\n    sum_inc += i\n  end\n\n  data = [10, 20, 30, 40]\n  sum_exc = 0\n  for idx in 0...data.size   # 0, 1, 2, 3 (never touches data[4])\n    sum_exc += data[idx]\n  end\n\n  # 2. Membership and open/closed slicing\n  inside = 75 in 0..100\n  word   = \"Demantoid\"\n  prefix = word[...3]        # first 3 bytes\n  suffix = word[3..]         # from index 3 to the end\n\n  puts \"inc=#{sum_inc} exc=#{sum_exc} inside=#{inside} #{prefix}|#{suffix} #{classify_grade(95)}\"\nend\n\n# 3. In formal verification: `0...i` (exclusive) is the right pattern for scanned prefixes\nverified total def all_active?(arr: FixedArray[Bool, 4]) -> Bool\n  i: Size = 0\n  while i < 4\n    invariant i <= 4\n    invariant forall k in 0...i: arr[k]\n    decreases 4 - i\n    return false if !arr[i]\n    i += 1\n  end\n  true\nend"
           },
           {
             type: "p",
@@ -412,10 +412,10 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             ordered: false,
             items: [
               "**Functions (`def ... end` and `=` shorthand):** `def even?(n: Int64) -> Bool = (n % 2) == 0`. The `?` suffix marks boolean predicates (and **never** propagates errors; `Result` uses `try`); the `!` suffix signals in-place mutation or stateful effects.",
-              "**Default values, named arguments, and punning:** `def connect(host: Str, port: Int64 = 8080, retries: Int64 = 3)` can be called as `connect(\"localhost\")`, `connect(\"api\", retries: 5)`, or `connect(host: \"db\", port: 5432)`. In constructors, `User.new(id:, name:)` is shorthand for `User.new(id: id, name: name)`.",
+              "**Default values, named arguments, and punning:** `def connect(host: StrView, port: Int64 = 8080, retries: Int64 = 3)` can be called as `connect(\"localhost\")`, `connect(\"api\", retries: 5)`, or `connect(host: \"db\", port: 5432)`. In constructors, `User.new(id:, name:)` is shorthand for `User.new(id: id, name: name)`.",
               "**Conditionals and postfix guards:** `if` / `elsif` / `else` / `end`, `unless`, ternary `a < b ? a : b`, and readable postfix guards on any control statement (`return \"invalid\" unless 1 <= m <= 12`, `next if x == 0`, `break if total > 100`).",
               "**`case` and `match` with compound patterns:** both keywords accept multi-patterns (`when 12, 1, 2`), ranges (`when 3..5`, `when 9...12`), negative literals (`when -1`), tuples (`when (0, y)`), enum/Option/Result constructors, and wildcard `when _`.",
-              "**`while` and `for ... in` loops:** `for` iterates over ranges, `Array`, `FixedArray`, `Str`/`Bytes` (`UInt8` bytes), `Map` (`for (k, v) in map`), and any type implementing `Iterator[T]` or `Enumerable[T]`.",
+              "**`while` and `for ... in` loops:** `for` iterates over ranges, `Array`, `FixedArray`, `StrView`/`Bytes` (`UInt8` bytes), `Map` (`for (k, v) in map`), and any type implementing `Iterator[T]` or `Enumerable[T]`.",
               "**Ergonomic data sugar:** parallel swap without a temporary (`a, b = b, a`), immutable functional update (`prod = cfg with { port: 443, tls: true }`), field destructuring (`{ host, port } = prod` or renamed `{ host: h, port: p } = prod`), and array spread (`[...left, 3, ...right]`)."
             ]
           },
@@ -423,7 +423,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             type: "code",
             lang: "dm",
             title: "functions_control_and_sugar.dm",
-            code: "module FunctionsControlSugar\n\nstruct ServerCfg\n  host: String\n  port: Int64\n  tls: Bool\nend\n\n# Short form with `=` and `?` predicate suffix\ndef even?(n: Int64) -> Bool = (n % 2) == 0\n\n# Parameters with default values\ndef connect(host: Str, port: Int64 = 8080, retries: Int64 = 3) -> String\n  \"#{host}:#{port} (retries=#{retries})\"\nend\n\n# Explicit `!` mutation with `mut`\ndef clamp_in_place!(mut val: Int64, lo: Int64, hi: Int64)\n  val = val < lo ? lo : (val > hi ? hi : val)\nend\n\n# `case` / `match` with multi-patterns, ranges, negatives, and tuples\ndef describe_coord(coord: (Int64, Int64)) -> Str\n  match coord\n  when (0, 0)  then \"origin\"\n  when (0, _)  then \"Y axis\"\n  when (-1, _) then \"left edge\"\n  when (x, y)  then \"point (#{x}, #{y})\"\n  end\nend\n\ndef classify_month(m: Int64) -> Str\n  return \"invalid\" unless 1 <= m <= 12\n  case m\n  when 12, 1, 2 then \"winter\"\n  when 3..5     then \"spring\"\n  when 6..=8    then \"summer\"\n  when 9...12   then \"autumn\"\n  when _        then \"invalid\"\n  end\nend\n\ndef demo_all\n  # Positional and named calls\n  c1 = connect(\"localhost\")\n  c2 = connect(\"api.local\", retries: 5)\n  c3 = connect(host: \"db.local\", port: 5432)\n\n  # Parallel swap without a temporary variable\n  a, b = 10, 20\n  a, b = b, a\n  clamp_in_place!(mut a, 0, 15)    # a becomes 15\n\n  # Field punning, `with`, and field destructuring\n  host = \"0.0.0.0\"\n  port = 8080\n  cfg  = ServerCfg.new(host:, port:, tls: false)\n  prod = cfg with { port: 443, tls: true }\n  { host: h, port: p } = prod\n\n  # Array spread and map literals\n  left  = [1, 2]\n  right = [4, 5]\n  all   = [...left, 3, ...right]\n  prices = { \"coffee\" => 3, \"tea\" => 2 }\n  prices[\"water\"] = 1\n\n  # `for` with `next` / `break` guards\n  acc = 0\n  for n in all\n    next if !even?(n)\n    break if acc > 10\n    acc += n\n  end\n\n  puts \"#{c1} | #{c2} | #{c3} | #{h}:#{p} a=#{a} b=#{b} acc=#{acc} #{classify_month(4)} #{describe_coord((0, 0))}\"\nend"
+            code: "module FunctionsControlSugar\n\nstruct ServerCfg\n  host: String\n  port: Int64\n  tls: Bool\nend\n\n# Short form with `=` and `?` predicate suffix\ndef even?(n: Int64) -> Bool = (n % 2) == 0\n\n# Parameters with default values\ndef connect(host: StrView, port: Int64 = 8080, retries: Int64 = 3) -> String\n  \"#{host}:#{port} (retries=#{retries})\"\nend\n\n# Explicit `!` mutation with `mut`\ndef clamp_in_place!(mut val: Int64, lo: Int64, hi: Int64)\n  val = val < lo ? lo : (val > hi ? hi : val)\nend\n\n# `case` / `match` with multi-patterns, ranges, negatives, and tuples\ndef describe_coord(coord: (Int64, Int64)) -> String\n  match coord\n  when (0, 0)  then \"origin\"\n  when (0, _)  then \"Y axis\"\n  when (-1, _) then \"left edge\"\n  when (x, y)  then \"point (#{x}, #{y})\"\n  end\nend\n\ndef classify_month(m: Int64) -> StrView\n  return \"invalid\" unless 1 <= m <= 12\n  case m\n  when 12, 1, 2 then \"winter\"\n  when 3..5     then \"spring\"\n  when 6..=8    then \"summer\"\n  when 9...12   then \"autumn\"\n  when _        then \"invalid\"\n  end\nend\n\ndef demo_all\n  # Positional and named calls\n  c1 = connect(\"localhost\")\n  c2 = connect(\"api.local\", retries: 5)\n  c3 = connect(host: \"db.local\", port: 5432)\n\n  # Parallel swap without a temporary variable\n  a, b = 10, 20\n  a, b = b, a\n  clamp_in_place!(mut a, 0, 15)    # a becomes 15\n\n  # Field punning, `with`, and field destructuring\n  host = \"0.0.0.0\"\n  port = 8080\n  cfg  = ServerCfg.new(host:, port:, tls: false)\n  prod = cfg with { port: 443, tls: true }\n  { host: h, port: p } = prod\n\n  # Array spread and map literals\n  left  = [1, 2]\n  right = [4, 5]\n  all   = [...left, 3, ...right]\n  prices = { \"coffee\" => 3, \"tea\" => 2 }\n  prices[\"water\"] = 1\n\n  # `for` with `next` / `break` guards\n  acc = 0\n  for n in all\n    next if !even?(n)\n    break if acc > 10\n    acc += n\n  end\n\n  puts \"#{c1} | #{c2} | #{c3} | #{h}:#{p} a=#{a} b=#{b} acc=#{acc} #{classify_month(4)} #{describe_coord((0, 0))}\"\nend"
           }
         ]
       },
@@ -473,7 +473,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             type: "compare",
             leftTitle: "syntax_errors.dm (3 common mistakes)",
             leftLang: "dm",
-            leftCode: "# Error 1: trying to use `~` (does not exist in Demantoid)\ndef invert(x: UInt32) -> UInt32\n  ~x\nend\n\n# Error 2: duplicate named argument\ndef connect(host: Str, port: Int64 = 8080) -> Int64 = port\ndef bad_call -> Int64\n  connect(host: \"localhost\", host: \"127.0.0.1\")\nend\n\n# Error 3: non-exhaustive `match` on enum\nenum Shape = Circle(Float64) | Rect(Float64, Float64) | Empty\ndef area(s: Shape) -> Float64\n  match s\n  when Shape::Circle(r)  then 3.14159 * r * r\n  when Shape::Rect(w, h) then w * h\n  end\nend",
+            leftCode: "# Error 1: trying to use `~` (does not exist in Demantoid)\ndef invert(x: UInt32) -> UInt32\n  ~x\nend\n\n# Error 2: duplicate named argument\ndef connect(host: StrView, port: Int64 = 8080) -> Int64 = port\ndef bad_call -> Int64\n  connect(host: \"localhost\", host: \"127.0.0.1\")\nend\n\n# Error 3: non-exhaustive `match` on enum\nenum Shape = Circle(Float64) | Rect(Float64, Float64) | Empty\ndef area(s: Shape) -> Float64\n  match s\n  when Shape::Circle(r)  then 3.14159 * r * r\n  when Shape::Rect(w, h) then w * h\n  end\nend",
             rightTitle: "Real `dm parse` and `dm check` outputs",
             rightLang: "text",
             rightCode: "$ dm parse invert.dm\nerror: unexpected character `~`\n  --> invert.dm:2:3\n   |\n  2|   ~x\n   |   ^\n# Fix: `x ^ 0xFFFFFFFF_u32`\n\n$ dm check dup_arg.dm\nerror: duplicate argument `host` in call to `connect`\n  --> dup_arg.dm:5:30\n   |\n  5|   connect(host: \"localhost\", host: \"127.0.0.1\")\n   |                              ^^^^^^^^^^^^^^^^^\n\n$ dm check incomplete_match.dm\nerror: non-exhaustive `match` on enum `Shape`: missing variant(s) Empty\n  --> incomplete_match.dm:4:3\n   |\n  4|   match s\n   |   ^^^^^^^"
@@ -580,10 +580,9 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
               ["`Bool`", "1 B", "`true` or `false`", "`Copy`", "Predicates (`?`), conditions, flags, and propositional logic."],
               ["`Char`", "4 B", "Unicode scalar `U+0000 .. U+10FFFF`", "`Copy`", "Individual characters (`'a'`, `'é'`, `'\\x41'`), Unicode processing."],
               ["`Unit` (`Void`)", "0 B", "Singleton value `Unit`", "`Copy`", "Procedural functions with no meaningful return value or `Result[Unit, E]`."],
-              ["`String`", "24 B (64b) / 12 B (32b)", "SSO 23B/11B + `.rodata` + heap + free `\\0`", "Owned (RAII)", "Owned text suitable for storing in `struct`, `Array`, or `Map`."],
-              ["`Str`", "16 B (64b) / 8 B (32b)", "Zero-copy UTF-8 `(ptr, len)`", "2nd-class View (`Copy`)", "Read-only text parameters (automatic coercion from `String`/`StringBuf`)."],
+              ["`String`", "24 B (64b) / 12 B (32b)", "4-state tagged: 23B/11B inline SSO + `.rodata` Static + ARC Heap + Region + free `\\0`", "Owned (RAII, mutable via `mut`)", "Owned text for `struct`, `Array`, `Map`; COW+SSO mutators (`String.new`, `<<`, `push!`), O(1) ARC `.clone`."],
+              ["`StrView`", "16 B (64b) / 8 B (32b)", "Zero-copy UTF-8 `(ptr, len)`", "2nd-class View (`Copy`)", "Read-only text parameters (`String` & literals auto-coerce; unified `extend StrView` methods)."],
               ["`Bytes`", "16 B (64b) / 8 B (32b)", "Zero-copy `UInt8` `(ptr, len)`", "2nd-class View (`Copy`)", "Zero-copy inspection of network frames, binary files, and hashes."],
-              ["`StringBuf`", "24 B (64b) / 12 B (32b)", "Mutable buffer with SBO + O(1) `.freeze`", "Owned (RAII)", "Incremental string building with `buf << \"...\"` before freezing to `String`."],
               ["`FixedArray[T, N]`", "`N * sizeof(T)`", "Contiguous on stack, constant length `N`", "Owned (`Copy` if `T: Copy`)", "Bare-metal `no_alloc` buffers, 32-byte crypto keys, ring buffers."],
               ["`Array[T]`", "24 B + heap", "Contiguous growable vector `(ptr, len, cap)`", "Owned (RAII)", "General-purpose dynamic sequential collection."],
               ["`Map[K, V]`", "Struct + heap", "Generic open-addressing hash map (`std.col.map`)", "Owned (RAII)", "Key-value dictionaries (`K: Hashable + Equatable`), `{ \"k\" => v }` literals."],
@@ -593,7 +592,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
               ["`Option[T]` (`T?`)", "Unboxed `{ i8, T }`", "`Some(v)` or `None` (`nil`)", "`Copy` if `T: Copy`", "Explicit absence of value with 0 boxing and 0 implicit null pointers."],
               ["`Result[T, E]`", "Unboxed `{ i8, T, E }`", "`Ok(v)` or `Err(e)`", "`Copy` if `T, E: Copy`", "Typed recoverable errors and deterministic propagation with `try`."],
               ["`RawPtr` (`Ptr`)", "8 B (64b) / 4 B (32b)", "Opaque `void *`", "`Copy`", "C handles in `extern_spec` and `trusted(reason: ...)` blocks."],
-              ["`CStr`", "8 B (64b) / 4 B (32b)", "`\\0`-terminated `const char *`", "`Copy`", "Zero-alloc passing of `String`/`Str`/`Path` to C functions via `.as_cstr`."]
+              ["`ffi.CStr`", "8 B (64b) / 4 B (32b)", "`\\0`-terminated `const char *` (`std.os.ffi`)", "`Copy`", "Zero-alloc passing of owned `String` to C functions via `String.as_cstr -> ffi.CStr`."]
             ]
           },
           {
@@ -604,7 +603,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             type: "code",
             lang: "dm",
             title: "all_types_showcase.dm — Every type in a real program",
-            code: "module AllTypesShowcase\nimport std.prelude\nimport std.col.map\nimport std.col.set\n\nstruct Node\n  id: Int64\n  label: String\nend\n\ntype BasisPoints = UInt64 where self <= 10_000\n\n# 128-bit intermediate arithmetic + formally proven exact cast `.to_u64_exact`\nverified total def compute_fee(amount: UInt64, bps: BasisPoints) -> fee: UInt64\n  ensures fee <= amount\n\n  wide = (amount.to_u128 * bps.to_u128) / 10_000_u128\n  wide.to_u64_exact\nend\n\n# Overflow-safe addition with `.checked_add` and `or return`\nverified total def add_balance(balance: UInt64, delta: UInt64) -> Result[UInt64, Str]\n  next_bal = balance.checked_add(delta) or return Err(\"balance overflow\")\n  Ok(next_bal)\nend\n\ndef demo_all_types -> Unit\n  # 1. Signed and unsigned integers of every width\n  i8: Int8    = -128_i8\n  i16: Int16  = 32_000_i16\n  i32: Int32  = -1_000_000_i32\n  i64: Int64  = 9_000_000_000_i64\n  u8: UInt8   = 255_u8\n  u16: UInt16 = 65_535_u16\n  u32: UInt32 = 4_000_000_000_u32\n  u64: UInt64 = 10_000_u64\n  sz: Size    = 64_u64\n\n  # 2. Floats, Bool, and Char\n  f32: Float32  = 1.5_f32\n  f64: Float64  = 3.1415926535_f64\n  active: Bool  = true\n  initial: Char = 'D'\n\n  # 3. Text and zero-copy views (`String`, `Str`, `Bytes`, `StringBuf`)\n  owned: String = \"Demantoid\"\n  view: Str     = owned.as_str            # 0 copies\n  raw: Bytes    = view.as_bytes           # 0 copies\n  buf = StringBuf.new\n  buf << \"v0.2-\" << view\n  frozen: String = buf.freeze             # O(1) transfer\n\n  # 4. Collections (`FixedArray`, `Array`, `Map`, `Set`) and `Pool`/`Handle`\n  header: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)\n  header[0] = 0xDE_u8\n  header[1] = 0xAD_u8\n  list: Array[Int64] = [10, 20, 30]\n  dict: Map[String, Int64] = { \"ok\" => 200, \"not_found\" => 404 }\n  unique = Set.with_capacity(8)\n  unique.insert!(10)\n  unique.insert!(20)\n\n  pool = Pool[Node].new\n  h: Handle[Node] = pool.insert!(Node.new(id: 1, label: \"root\"))\n\n  # 5. Tuple and explicit conversions `.to_i64` / `.to_f64`\n  int_sum = i8.to_i64 + i16.to_i64 + i32.to_i64 + i64\n  pair: (Int64, Str, Bool) = (int_sum, view, active)\n  total_i, tag, flag = pair\n  fee = compute_fee(u64, 250_u64)\n\n  puts \"#{frozen} (#{initial}) u=#{u8}/#{u16}/#{u32}/#{sz} f=#{f32.to_f64 + f64} bytes=#{raw.size}\"\n  puts \"hdr=#{header[0]} list=#{list.size} map=#{dict.size} set=#{unique.size} pool=#{pool.contains?(h)} pair=#{total_i}/#{tag}/#{flag} fee=#{fee}\"\nend"
+            code: "module AllTypesShowcase\nimport std.prelude\nimport std.col.map\nimport std.col.set\n\nstruct Node\n  id: Int64\n  label: String\nend\n\ntype BasisPoints = UInt64 where self <= 10_000\n\n# 128-bit intermediate arithmetic + formally proven exact cast `.to_u64_exact`\nverified total def compute_fee(amount: UInt64, bps: BasisPoints) -> fee: UInt64\n  ensures fee <= amount\n\n  wide = (amount.to_u128 * bps.to_u128) / 10_000_u128\n  wide.to_u64_exact\nend\n\n# Overflow-safe addition with `.checked_add` and `or return`\nverified total def add_balance(balance: UInt64, delta: UInt64) -> Result[UInt64, StrView]\n  next_bal = balance.checked_add(delta) or return Err(\"balance overflow\")\n  Ok(next_bal)\nend\n\ndef demo_all_types -> Unit\n  # 1. Signed and unsigned integers of every width\n  i8: Int8    = -128_i8\n  i16: Int16  = 32_000_i16\n  i32: Int32  = -1_000_000_i32\n  i64: Int64  = 9_000_000_000_i64\n  u8: UInt8   = 255_u8\n  u16: UInt16 = 65_535_u16\n  u32: UInt32 = 4_000_000_000_u32\n  u64: UInt64 = 10_000_u64\n  sz: Size    = 64_u64\n\n  # 2. Floats, Bool, and Char\n  f32: Float32  = 1.5_f32\n  f64: Float64  = 3.1415926535_f64\n  active: Bool  = true\n  initial: Char = 'D'\n\n  # 3. Text and zero-copy views (`String`, `StrView`, `Bytes`)\n  owned: String = \"Demantoid\"\n  view: StrView = owned                   # 0 copies (auto-coercion)\n  raw: Bytes    = view.as_bytes           # 0 copies\n  mut built = String.with_capacity(32)    # COW + inline SSO mutable String\n  built << \"v0.2-\" << view\n\n  # 4. Collections (`FixedArray`, `Array`, `Map`, `Set`) and `Pool`/`Handle`\n  header: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)\n  header[0] = 0xDE_u8\n  header[1] = 0xAD_u8\n  list: Array[Int64] = [10, 20, 30]\n  dict: Map[String, Int64] = { \"ok\" => 200, \"not_found\" => 404 }\n  unique = Set.with_capacity(8)\n  unique.insert!(10)\n  unique.insert!(20)\n\n  pool = Pool[Node].new\n  h: Handle[Node] = pool.insert!(Node.new(id: 1, label: \"root\"))\n\n  # 5. Tuple and explicit conversions `.to_i64` / `.to_f64`\n  int_sum = i8.to_i64 + i16.to_i64 + i32.to_i64 + i64\n  pair: (Int64, StrView, Bool) = (int_sum, view, active)\n  total_i, tag, flag = pair\n  fee = compute_fee(u64, 250_u64)\n\n  puts \"#{built} (#{initial}) u=#{u8}/#{u16}/#{u32}/#{sz} f=#{f32.to_f64 + f64} bytes=#{raw.size}\"\n  puts \"hdr=#{header[0]} list=#{list.size} map=#{dict.size} set=#{unique.size} pool=#{pool.contains?(h)} pair=#{total_i}/#{tag}/#{flag} fee=#{fee}\"\nend"
           }
         ]
       },
@@ -614,7 +613,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
         blocks: [
           {
             type: "p",
-            text: "A persistent `struct` in Demantoid is the **exclusive owner of all its fields** (MVS Rule 1): it stores owned types (`String`, `Array[T]`, `Int64`, other structs), never second-class views (`Str`, `Bytes`, `view struct`), eliminating dangling references without `<'a>` lifetimes. Inside `impl StructName`, you access instance fields with `@field` and define associated constructors, `?` predicates, and `!` mutators."
+            text: "A persistent `struct` in Demantoid is the **exclusive owner of all its fields** (MVS Rule 1): it stores owned types (`String`, `Array[T]`, `Int64`, other structs), never second-class views (`StrView`, `Bytes`, `view struct`), eliminating dangling references without `<'a>` lifetimes. Inside `impl StructName`, you access instance fields with `@field` and define associated constructors, `?` predicates, and `!` mutators."
           },
           {
             type: "p",
@@ -624,13 +623,13 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             type: "code",
             lang: "dm",
             title: "account_with_invariant.dm",
-            code: "module AccountInvariant\n\npub struct Account\n  id: UInt64\n  owner: String\n  balance: UInt64\n  limit: UInt64\n\n  # Structural invariant: proven across every `verified` method\n  invariant @balance <= @limit\nend\n\nimpl Account\n  pub def open(id: UInt64, owner: Str, limit: UInt64) -> Account\n    # `owner.to_string` promotes the `Str` view to an owned `String`\n    Account.new(id:, owner: owner.to_string, balance: 0_u64, limit:)\n  end\n\n  pub def empty? -> Bool = @balance == 0_u64\n\n  pub verified total def deposit!(amount: UInt64) -> Bool\n    requires amount <= @limit - @balance\n    ensures  @balance == old(@balance) + amount\n\n    @balance += amount\n    true\n  end\nend\n\ndef demo_struct\n  acc = Account.open(1_u64, \"Ada\", 10_000_u64)\n  acc.deposit!(2_500_u64)\n\n  # Immutable functional update with `with { ... }`\n  premium = acc with { limit: 50_000_u64 }\n\n  # Field destructuring `{ field }` or renaming `{ field: alias }`\n  { owner, balance: bal, limit: cap } = premium\n  puts \"#{owner}: balance=#{bal} / limit=#{cap} (empty=#{premium.empty?})\"\nend"
+            code: "module AccountInvariant\n\npub struct Account\n  id: UInt64\n  owner: String\n  balance: UInt64\n  limit: UInt64\n\n  # Structural invariant: proven across every `verified` method\n  invariant @balance <= @limit\nend\n\nimpl Account\n  pub def open(id: UInt64, owner: StrView, limit: UInt64) -> Account\n    # `owner.to_string` promotes the `StrView` to an owned `String`\n    Account.new(id:, owner: owner.to_string, balance: 0_u64, limit:)\n  end\n\n  pub def empty? -> Bool = @balance == 0_u64\n\n  pub verified total def deposit!(amount: UInt64) -> Bool\n    requires amount <= @limit - @balance\n    ensures  @balance == old(@balance) + amount\n\n    @balance += amount\n    true\n  end\nend\n\ndef demo_struct\n  acc = Account.open(1_u64, \"Ada\", 10_000_u64)\n  acc.deposit!(2_500_u64)\n\n  # Immutable functional update with `with { ... }`\n  premium = acc with { limit: 50_000_u64 }\n\n  # Field destructuring `{ field }` or renaming `{ field: alias }`\n  { owner, balance: bal, limit: cap } = premium\n  puts \"#{owner}: balance=#{bal} / limit=#{cap} (empty=#{premium.empty?})\"\nend"
           },
           {
             type: "callout",
             kind: "warning",
-            title: "Normal `struct`s cannot store views (`Str` / `Bytes`)",
-            text: "If you declare `name: Str` in a normal `struct`, `dm check` rejects it immediately: *\"persistent struct `User` cannot store second-class view field `name`\"*. Use `String` for ownership, or mark the type as a `view struct` if it will only live on the stack (see [Ch. 5](#guide/memoria-mvs-no-alloc))."
+            title: "Normal `struct`s cannot store views (`StrView` / `Bytes`)",
+            text: "If you declare `name: StrView` in a normal `struct`, `dm check` rejects it immediately: *\"persistent struct `User` cannot store second-class view field `name`\"*. Use `String` for ownership, or mark the type as a `view struct` if it will only live on the stack (see [Ch. 5](#guide/memoria-mvs-no-alloc))."
           }
         ]
       },
@@ -720,16 +719,16 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
           },
           {
             type: "p",
-            text: "**What happens if you forget a variant in `match` or place a `Str` view inside a persistent `struct`?** `dm check` halts compilation with the exact list of missing variants or the MVS rule violation:"
+            text: "**What happens if you forget a variant in `match` or place a `StrView` inside a persistent `struct`?** `dm check` halts compilation with the exact list of missing variants or the MVS rule violation:"
           },
           {
             type: "compare",
             leftTitle: "type_enum_errors.dm (invalid)",
             leftLang: "dm",
-            leftCode: "# 1) Incomplete `match`: missing the `Empty` variant\nenum Shape = Circle(Float64) | Rect(Float64, Float64) | Empty\n\ndef area(s: Shape) -> Float64\n  match s\n  when Shape::Circle(r)  then 3.14159 * r * r\n  when Shape::Rect(w, h) then w * h\n  end\nend\n\n# 2) Persistent `struct` attempting to store a `Str` view\nstruct User\n  name: Str\nend",
+            leftCode: "# 1) Incomplete `match`: missing the `Empty` variant\nenum Shape = Circle(Float64) | Rect(Float64, Float64) | Empty\n\ndef area(s: Shape) -> Float64\n  match s\n  when Shape::Circle(r)  then 3.14159 * r * r\n  when Shape::Rect(w, h) then w * h\n  end\nend\n\n# 2) Persistent `struct` attempting to store a `StrView`\nstruct User\n  name: StrView\nend",
             rightTitle: "Real `dm check` outputs",
             rightLang: "text",
-            rightCode: "$ dm check shape_incomplete.dm\nerror: non-exhaustive `match` on enum `Shape`: missing variant(s) Empty\n  --> shape_incomplete.dm:4:3\n   |\n  4|   match s\n   |   ^^^^^^^\n\n$ dm check user_view.dm\nerror: persistent struct `User` cannot store second-class view field `name` (MVS rule: structs own their fields, zero <'a>); use owned `String`, `Range[Size]`, `Handle[T]`, or mark `User` as `view struct`\n  --> user_view.dm:2:3\n   |\n  2|   name: Str\n   |   ^^^^^^^^^"
+            rightCode: "$ dm check shape_incomplete.dm\nerror: non-exhaustive `match` on enum `Shape`: missing variant(s) Empty\n  --> shape_incomplete.dm:4:3\n   |\n  4|   match s\n   |   ^^^^^^^\n\n$ dm check user_view.dm\nerror: persistent struct `User` cannot store second-class view field `name` (MVS rule: structs own their fields, zero <'a>); use owned `String`, `Range[Size]`, `Handle[T]`, or mark `User` as `view struct`\n  --> user_view.dm:2:3\n   |\n  2|   name: StrView\n   |   ^^^^^^^^^^^^^"
           }
         ]
       },
@@ -745,7 +744,7 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
             type: "code",
             lang: "dm",
             title: "refinements_and_boundary.dm",
-            code: "module RefinementsBoundary\n\n# 1. Reusable refinement type aliases\ntype PositiveU64 = UInt64 where self > 0\ntype BasisPoints = UInt64 where self <= 10_000\ntype NonZeroI64  = Int64  where self != 0\n\n# 2. Inline `where` refinements on parameters and return value\nverified total def safe_percent(\n  n: Int64 where 0 <= n <= 10_000\n) -> res: Int64 where 0 <= res <= 100\n  n / 100\nend\n\n# 3. Safe division using `NonZeroI64` + guard against `Int64::MIN / -1`\nverified total def safe_div(a: Int64, b: NonZeroI64) -> res: Int64\n  requires !(a == Int64::MIN && b == -1)\n  a / b\nend\n\n# 4. \"Parse, Don't Validate\" pattern: promote untrusted input at the boundary\n#    using a regular `if` (zero `trusted`!). The entire core receives `PositiveU64`.\nverified def parse_positive_amount(raw_text: Str) -> Result[PositiveU64, Str]\n  val = try raw_text.trim.parse_u64.map_err(|_| \"not a valid integer\")\n  if val > 0\n    Ok(PositiveU64.from(val))\n  else\n    Err(\"amount must be greater than zero\")\n  end\nend"
+            code: "module RefinementsBoundary\n\n# 1. Reusable refinement type aliases\ntype PositiveU64 = UInt64 where self > 0\ntype BasisPoints = UInt64 where self <= 10_000\ntype NonZeroI64  = Int64  where self != 0\n\n# 2. Inline `where` refinements on parameters and return value\nverified total def safe_percent(\n  n: Int64 where 0 <= n <= 10_000\n) -> res: Int64 where 0 <= res <= 100\n  n / 100\nend\n\n# 3. Safe division using `NonZeroI64` + guard against `Int64::MIN / -1`\nverified total def safe_div(a: Int64, b: NonZeroI64) -> res: Int64\n  requires !(a == Int64::MIN && b == -1)\n  a / b\nend\n\n# 4. \"Parse, Don't Validate\" pattern: promote untrusted input at the boundary\n#    using a regular `if` (zero `trusted`!). The entire core receives `PositiveU64`.\nverified def parse_positive_amount(raw_text: StrView) -> Result[PositiveU64, StrView]\n  val = try raw_text.trim.parse_u64.map_err(|_| \"not a valid integer\")\n  if val > 0\n    Ok(PositiveU64.from(val))\n  else\n    Err(\"amount must be greater than zero\")\n  end\nend"
           },
           {
             type: "p",
@@ -777,16 +776,16 @@ window.DEMANTOID_CHAPTERS_P1_EN = [
     ],
     quiz: [
       {
-        question: "What type does an unsuffixed integer literal like `42` infer by default, and what is the difference between `String` and `Str`?",
+        question: "What type does an unsuffixed integer literal like `42` infer by default, and what is the difference between `String` and `StrView`?",
         options: [
-          "`Int32`; `String` and `Str` are identical aliases",
-          "`Int64`; `String` owns its memory (24B/12B with SSO and `\\0`) for storing in structs, whereas `Str` is a zero-copy second-class view `(ptr, len)`",
-          "`UInt64`; `Str` always allocates on the heap",
-          "`Size`; `String` cannot be converted to `Str`"
+          "`Int32`; `String` and `StrView` are identical aliases",
+          "`Int64`; `String` owns its memory (24B/12B with SSO, COW mutability, and `\\0`) for storing in structs, whereas `StrView` is a zero-copy second-class view `(ptr, len)`",
+          "`UInt64`; `StrView` always allocates on the heap",
+          "`Size`; `String` cannot be converted to `StrView`"
         ],
         answerIndex: 1,
         explanation:
-          "Unsuffixed integer literals infer `Int64`. `String` is an owned RAII value (24B on 64-bit with 23B SSO and a free `\\0`), whereas `Str` is a `Copy` second-class view (16B) ideal for read-only parameters."
+          "Unsuffixed integer literals infer `Int64`. `String` is an owned RAII value (24B on 64-bit with 23B inline SSO, COW mutability under `mut`, O(1) ARC `.clone`, and a free `\\0`), whereas `StrView` is a `Copy` second-class view (16B) ideal for read-only parameters."
       },
       {
         question: "How do you propagate an `Err(e)` from a `Result[T, E]` while running `defer` and RAII destructors in Demantoid?",

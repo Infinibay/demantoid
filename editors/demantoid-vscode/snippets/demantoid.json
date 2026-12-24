@@ -34,7 +34,7 @@
     "prefix": "vstruct",
     "body": [
       "view struct ${1:Name}",
-      "  ${2:slice}: ${3:Str}",
+      "  ${2:slice}: ${3:StrView}",
       "  $0",
       "end"
     ],
@@ -71,7 +71,7 @@
     "prefix": "extern",
     "body": [
       "extern_spec(\"${1:libc}\"${2:, link: \"${3:c}\"})",
-      "  def ${4:fn_name}(${5:arg: CStr}) -> ${6:Int32}${7: as \"${8:c_symbol}\"}",
+      "  def ${4:fn_name}(${5:arg: ffi.CStr}) -> ${6:Int32}${7: as \"${8:c_symbol}\"}",
       "  $0",
       "end"
     ],

@@ -3,6 +3,24 @@
 
 module StdTextGlob
 
+# ============================================================
+# Formally Verified Glob Character-Range & Step Kernels
+# ============================================================
+
+pub verified total def glob_in_char_range?(ch: UInt8, lo: UInt8, hi: UInt8) -> res: Bool
+  ensures lo > hi ==> res == false
+  ensures lo <= hi ==> res == (ch >= lo && ch <= hi)
+
+  lo <= hi && ch >= lo && ch <= hi
+end
+
+pub verified total def glob_next_pos(pos: Int64, len: Int64) -> res: Int64
+  requires pos >= 0 && pos < len
+  ensures  res == pos + 1 && res <= len
+
+  pos + 1
+end
+
 #[cfg(windows)]
 def norm_sep(b: UInt8) -> UInt8
   if b == 92_u8 then 47_u8 else b end
@@ -13,7 +31,7 @@ def norm_sep(b: UInt8) -> UInt8
   b
 end
 
-def find_class_end(pattern: Str, start: Int64, plen: Int64) -> Int64
+def find_class_end(pattern: StrView, start: Int64, plen: Int64) -> Int64
   i = start + 1
   if i < plen && (pattern.byte_at(i) == 33_u8 || pattern.byte_at(i) == 94_u8)
     i += 1
@@ -28,7 +46,7 @@ def find_class_end(pattern: Str, start: Int64, plen: Int64) -> Int64
   -1
 end
 
-def class_matches?(pattern: Str, start: Int64, close: Int64, ch: UInt8) -> Bool
+def class_matches?(pattern: StrView, start: Int64, close: Int64, ch: UInt8) -> Bool
   i = start + 1
   neg = false
   if i < close && (pattern.byte_at(i) == 33_u8 || pattern.byte_at(i) == 94_u8)
@@ -56,9 +74,9 @@ def class_matches?(pattern: Str, start: Int64, close: Int64, ch: UInt8) -> Bool
   if neg then !matched else matched end
 end
 
-pub def match?(pattern: Str, text: Str) -> Bool
-  plen = pattern.size.to_int
-  tlen = text.size.to_int
+pub def match?(pattern: StrView, text: StrView) -> Bool
+  plen = pattern.size
+  tlen = text.size
 
   # Two reusable O(T) DP rows: 100% iterative, O(P*T) worst-case, immune to ReDoS
   dp = Array[UInt8].with_capacity((tlen + 1).to_size)
@@ -184,13 +202,13 @@ pub def match?(pattern: Str, text: Str) -> Bool
   dp[tlen] == 1_u8
 end
 
-pub def filter(pattern: Str, items: Array[String]) -> Array[String]
+pub def filter(pattern: StrView, items: Array[String]) -> Array[String]
   out = Array[String].new
   n = items.size.to_int
   i = 0
   while i < n
     if match?(pattern, items[i])
-      out.push!(items[i].to_string)
+      out.push!(items[i].clone)
     end
     i += 1
   end

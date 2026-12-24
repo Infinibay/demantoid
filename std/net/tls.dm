@@ -11,6 +11,7 @@ import std.prelude
 import std.error
 import std.io
 import std.net
+import std.os.ffi
 
 # ============================================================
 # 1. OpenSSL & Runtime C ABI Shims (Audited TCB Boundary)
@@ -23,12 +24,12 @@ extern_spec("ssl", link: "ssl")
   def ssl_ctx_new(meth: RawPtr) -> RawPtr as "SSL_CTX_new"
   def ssl_ctx_free(ctx: RawPtr) as "SSL_CTX_free"
   def ssl_ctx_set_default_verify_paths(ctx: RawPtr) -> Int32 as "SSL_CTX_set_default_verify_paths"
-  def ssl_ctx_load_verify_file(ctx: RawPtr, file: CStr) -> Int32 as "SSL_CTX_load_verify_file"
-  def ssl_ctx_load_verify_dir(ctx: RawPtr, dir: CStr) -> Int32 as "SSL_CTX_load_verify_dir"
+  def ssl_ctx_load_verify_file(ctx: RawPtr, file: ffi.CStr) -> Int32 as "SSL_CTX_load_verify_file"
+  def ssl_ctx_load_verify_dir(ctx: RawPtr, dir: ffi.CStr) -> Int32 as "SSL_CTX_load_verify_dir"
   def ssl_ctx_set_verify(ctx: RawPtr, mode: Int32, cb: RawPtr) as "SSL_CTX_set_verify"
   def ssl_ctx_ctrl(ctx: RawPtr, cmd: Int32, larg: Int64, parg: RawPtr) -> Int64 as "SSL_CTX_ctrl"
-  def ssl_ctx_use_certificate_chain_file(ctx: RawPtr, file: CStr) -> Int32 as "SSL_CTX_use_certificate_chain_file"
-  def ssl_ctx_use_private_key_file(ctx: RawPtr, file: CStr, ftype: Int32) -> Int32 as "SSL_CTX_use_PrivateKey_file"
+  def ssl_ctx_use_certificate_chain_file(ctx: RawPtr, file: ffi.CStr) -> Int32 as "SSL_CTX_use_certificate_chain_file"
+  def ssl_ctx_use_private_key_file(ctx: RawPtr, file: ffi.CStr, ftype: Int32) -> Int32 as "SSL_CTX_use_PrivateKey_file"
   def ssl_ctx_use_certificate(ctx: RawPtr, x: RawPtr) -> Int32 as "SSL_CTX_use_certificate"
   def ssl_ctx_use_private_key(ctx: RawPtr, pkey: RawPtr) -> Int32 as "SSL_CTX_use_PrivateKey"
   def ssl_ctx_check_private_key(ctx: RawPtr) -> Int32 as "SSL_CTX_check_private_key"
@@ -39,15 +40,15 @@ extern_spec("ssl", link: "ssl")
   def ssl_new(ctx: RawPtr) -> RawPtr as "SSL_new"
   def ssl_free(s: RawPtr) as "SSL_free"
   def ssl_set_fd(s: RawPtr, fd: Int32) -> Int32 as "SSL_set_fd"
-  def ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: CStr) -> Int64 as "SSL_ctrl"
-  def ssl_set1_host(s: RawPtr, host: CStr) -> Int32 as "SSL_set1_host"
+  def ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: ffi.CStr) -> Int64 as "SSL_ctrl"
+  def ssl_set1_host(s: RawPtr, host: ffi.CStr) -> Int32 as "SSL_set1_host"
   def ssl_get0_param(s: RawPtr) -> RawPtr as "SSL_get0_param"
   def ssl_connect(s: RawPtr) -> Int32 as "SSL_connect"
   def ssl_accept(s: RawPtr) -> Int32 as "SSL_accept"
   def ssl_read(s: RawPtr, buf: RawPtr, num: Int32) -> Int32 as "SSL_read"
   def ssl_write(s: RawPtr, buf: RawPtr, num: Int32) -> Int32 as "SSL_write"
   def ssl_shutdown(s: RawPtr) -> Int32 as "SSL_shutdown"
-  def ssl_get_version(s: RawPtr) -> CStr as "SSL_get_version"
+  def ssl_get_version(s: RawPtr) -> ffi.CStr as "SSL_get_version"
   def ssl_get1_peer_certificate(s: RawPtr) -> RawPtr as "SSL_get1_peer_certificate"
   def ssl_get_verify_result(s: RawPtr) -> Int64 as "SSL_get_verify_result"
   def ssl_get_error(s: RawPtr, ret: Int32) -> Int32 as "SSL_get_error"
@@ -60,12 +61,12 @@ extern_spec("ssl", link: "libssl")
   def ssl_ctx_new(meth: RawPtr) -> RawPtr as "SSL_CTX_new"
   def ssl_ctx_free(ctx: RawPtr) as "SSL_CTX_free"
   def ssl_ctx_set_default_verify_paths(ctx: RawPtr) -> Int32 as "SSL_CTX_set_default_verify_paths"
-  def ssl_ctx_load_verify_file(ctx: RawPtr, file: CStr) -> Int32 as "SSL_CTX_load_verify_file"
-  def ssl_ctx_load_verify_dir(ctx: RawPtr, dir: CStr) -> Int32 as "SSL_CTX_load_verify_dir"
+  def ssl_ctx_load_verify_file(ctx: RawPtr, file: ffi.CStr) -> Int32 as "SSL_CTX_load_verify_file"
+  def ssl_ctx_load_verify_dir(ctx: RawPtr, dir: ffi.CStr) -> Int32 as "SSL_CTX_load_verify_dir"
   def ssl_ctx_set_verify(ctx: RawPtr, mode: Int32, cb: RawPtr) as "SSL_CTX_set_verify"
   def ssl_ctx_ctrl(ctx: RawPtr, cmd: Int32, larg: Int32, parg: RawPtr) -> Int32 as "SSL_CTX_ctrl"
-  def ssl_ctx_use_certificate_chain_file(ctx: RawPtr, file: CStr) -> Int32 as "SSL_CTX_use_certificate_chain_file"
-  def ssl_ctx_use_private_key_file(ctx: RawPtr, file: CStr, ftype: Int32) -> Int32 as "SSL_CTX_use_PrivateKey_file"
+  def ssl_ctx_use_certificate_chain_file(ctx: RawPtr, file: ffi.CStr) -> Int32 as "SSL_CTX_use_certificate_chain_file"
+  def ssl_ctx_use_private_key_file(ctx: RawPtr, file: ffi.CStr, ftype: Int32) -> Int32 as "SSL_CTX_use_PrivateKey_file"
   def ssl_ctx_use_certificate(ctx: RawPtr, x: RawPtr) -> Int32 as "SSL_CTX_use_certificate"
   def ssl_ctx_use_private_key(ctx: RawPtr, pkey: RawPtr) -> Int32 as "SSL_CTX_use_PrivateKey"
   def ssl_ctx_check_private_key(ctx: RawPtr) -> Int32 as "SSL_CTX_check_private_key"
@@ -76,15 +77,15 @@ extern_spec("ssl", link: "libssl")
   def ssl_new(ctx: RawPtr) -> RawPtr as "SSL_new"
   def ssl_free(s: RawPtr) as "SSL_free"
   def ssl_set_fd(s: RawPtr, fd: Int32) -> Int32 as "SSL_set_fd"
-  def ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int32, parg: CStr) -> Int32 as "SSL_ctrl"
-  def ssl_set1_host(s: RawPtr, host: CStr) -> Int32 as "SSL_set1_host"
+  def ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int32, parg: ffi.CStr) -> Int32 as "SSL_ctrl"
+  def ssl_set1_host(s: RawPtr, host: ffi.CStr) -> Int32 as "SSL_set1_host"
   def ssl_get0_param(s: RawPtr) -> RawPtr as "SSL_get0_param"
   def ssl_connect(s: RawPtr) -> Int32 as "SSL_connect"
   def ssl_accept(s: RawPtr) -> Int32 as "SSL_accept"
   def ssl_read(s: RawPtr, buf: RawPtr, num: Int32) -> Int32 as "SSL_read"
   def ssl_write(s: RawPtr, buf: RawPtr, num: Int32) -> Int32 as "SSL_write"
   def ssl_shutdown(s: RawPtr) -> Int32 as "SSL_shutdown"
-  def ssl_get_version(s: RawPtr) -> CStr as "SSL_get_version"
+  def ssl_get_version(s: RawPtr) -> ffi.CStr as "SSL_get_version"
   def ssl_get1_peer_certificate(s: RawPtr) -> RawPtr as "SSL_get1_peer_certificate"
   def ssl_get_verify_result(s: RawPtr) -> Int32 as "SSL_get_verify_result"
   def ssl_get_error(s: RawPtr, ret: Int32) -> Int32 as "SSL_get_error"
@@ -101,7 +102,7 @@ extern_spec("crypto", link: "crypto")
   def pem_read_bio_private_key(bp: RawPtr, x: RawPtr, cb: RawPtr, u: RawPtr) -> RawPtr as "PEM_read_bio_PrivateKey"
   def x509_free(a: RawPtr) as "X509_free"
   def evp_pkey_free(pkey: RawPtr) as "EVP_PKEY_free"
-  def x509_verify_param_set1_ip_asc(param: RawPtr, ipasc: CStr) -> Int32 as "X509_VERIFY_PARAM_set1_ip_asc"
+  def x509_verify_param_set1_ip_asc(param: RawPtr, ipasc: ffi.CStr) -> Int32 as "X509_VERIFY_PARAM_set1_ip_asc"
 end
 
 #[cfg(windows)]
@@ -115,7 +116,7 @@ extern_spec("crypto", link: "libcrypto")
   def pem_read_bio_private_key(bp: RawPtr, x: RawPtr, cb: RawPtr, u: RawPtr) -> RawPtr as "PEM_read_bio_PrivateKey"
   def x509_free(a: RawPtr) as "X509_free"
   def evp_pkey_free(pkey: RawPtr) as "EVP_PKEY_free"
-  def x509_verify_param_set1_ip_asc(param: RawPtr, ipasc: CStr) -> Int32 as "X509_VERIFY_PARAM_set1_ip_asc"
+  def x509_verify_param_set1_ip_asc(param: RawPtr, ipasc: ffi.CStr) -> Int32 as "X509_VERIFY_PARAM_set1_ip_asc"
 end
 
 #[cfg(unix)]
@@ -134,14 +135,14 @@ def call_ssl_ctx_ctrl(ctx: RawPtr, cmd: Int32, larg: Int64, parg: RawPtr) -> Int
 end
 
 #[cfg(unix)]
-def call_ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: CStr) -> Int64
+def call_ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: ffi.CStr) -> Int64
   trusted(reason: "Unix LP64 OpenSSL SSL_ctrl takes C long (64-bit)") do
     ssl.ssl_ctrl_sni(s, cmd, larg, parg)
   end
 end
 
 #[cfg(windows)]
-def call_ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: CStr) -> Int64
+def call_ssl_ctrl_sni(s: RawPtr, cmd: Int32, larg: Int64, parg: ffi.CStr) -> Int64
   l32: Int32 = larg
   trusted(reason: "Windows LLP64 OpenSSL SSL_ctrl takes C long (32-bit)") do
     ssl.ssl_ctrl_sni(s, cmd, l32, parg).to_i64
@@ -253,7 +254,7 @@ def openssl_format_err(code: UInt64) -> String
   buf = Array[UInt8].with_capacity(256_u64)
   buf.resize!(256_u64)
   call_err_error_string_n(code, buf.as_mut_ptr, 256_u64)
-  sb = StringBuf.with_capacity(128)
+  mut sb = String.with_capacity(128)
   i = 0
   while i < 256
     b = buf[i]
@@ -261,10 +262,10 @@ def openssl_format_err(code: UInt64) -> String
     sb.push_byte!(b)
     i += 1
   end
-  sb.freeze
+  sb
 end
 
-def openssl_last_error(ctx_msg: Str) -> TlsError
+def openssl_last_error(ctx_msg: StrView) -> TlsError
   code = call_err_get_error()
   if code == 0_u64
     TlsError.of(ctx_msg)
@@ -289,20 +290,20 @@ def close_fd_raw!(fd: Int32)
 end
 
 # Returns true if `host` is a numeric IPv4 or IPv6 literal (which MUST NOT be sent in TLS SNI per RFC 6066 §3).
-pub def is_ip_literal?(host: Str) -> Bool
+pub def is_ip_literal?(host: StrView) -> Bool
   return false if host.empty?
-  trimmed = if host.starts_with?("[") && host.ends_with?("]") && host.size.to_int >= 2
-    host.slice(1, host.size.to_int - 1)
+  trimmed = if host.starts_with?("[") && host.ends_with?("]") && host.size >= 2
+    host.slice(1, host.size - 1)
   else
     host
   end
-  return true if trimmed.index_of(':') >= 0
+  return true if trimmed.find_char(':').some?
   net.parse_ip(trimmed).ok?
 end
 
-def strip_ip_brackets(host: Str) -> Str
-  if host.starts_with?("[") && host.ends_with?("]") && host.size.to_int >= 2
-    host.slice(1, host.size.to_int - 1)
+def strip_ip_brackets(host: StrView) -> StrView
+  if host.starts_with?("[") && host.ends_with?("]") && host.size >= 2
+    host.slice(1, host.size - 1)
   else
     host
   end
@@ -384,7 +385,7 @@ def encode_alpn_wire(protos: Array[String]) -> Result[Array[UInt8], TlsError]
   i = 0
   while i < n
     p = protos[i].as_str
-    plen = p.size.to_int
+    plen = p.size
     if plen <= 0 || plen > 255
       return Err(TlsError.of("TLS ALPN protocol length must be 1..255 bytes"))
     end
@@ -416,7 +417,7 @@ pub struct TlsConfig
 end
 
 impl TlsConfig
-  pub def default(sni: Str) -> TlsConfig
+  pub def default(sni: StrView) -> TlsConfig
     alpn = Array[String].new
     alpn.push!("http/1.1")
     TlsConfig.new(
@@ -432,7 +433,7 @@ impl TlsConfig
     )
   end
 
-  pub def insecure(sni: Str) -> TlsConfig
+  pub def insecure(sni: StrView) -> TlsConfig
     alpn = Array[String].new
     alpn.push!("http/1.1")
     TlsConfig.new(
@@ -448,15 +449,15 @@ impl TlsConfig
     )
   end
 
-  pub def with_ca_file!(path: Str)
+  pub def with_ca_file!(path: StrView)
     @ca_file = path.to_string
   end
 
-  pub def with_ca_dir!(path: Str)
+  pub def with_ca_dir!(path: StrView)
     @ca_dir = path.to_string
   end
 
-  pub def with_cert_key!(cert: Str, key: Str)
+  pub def with_cert_key!(cert: StrView, key: StrView)
     @cert_file = cert.to_string
     @key_file = key.to_string
   end
@@ -465,7 +466,7 @@ impl TlsConfig
     @verify_peer = verify
   end
 
-  pub def with_alpn!(proto: Str)
+  pub def with_alpn!(proto: StrView)
     @alpn.push!(proto.to_string)
   end
 
@@ -473,7 +474,7 @@ impl TlsConfig
     @alpn.clear!
     i = 0
     while i < protos.size.to_int
-      @alpn.push!(protos[i].to_string)
+      @alpn.push!(protos[i].clone)
       i += 1
     end
   end
@@ -490,17 +491,17 @@ impl TlsConfig
     alpn_copy = Array[String].new
     i = 0
     while i < @alpn.size.to_int
-      alpn_copy.push!(@alpn[i].to_string)
+      alpn_copy.push!(@alpn[i].clone)
       i += 1
     end
     TlsConfig.new(
-      sni: @sni.to_string,
+      sni: @sni.clone,
       alpn: take alpn_copy,
       verify_peer: @verify_peer,
-      ca_file: @ca_file.to_string,
-      ca_dir: @ca_dir.to_string,
-      cert_file: @cert_file.to_string,
-      key_file: @key_file.to_string,
+      ca_file: @ca_file.clone,
+      ca_dir: @ca_dir.clone,
+      cert_file: @cert_file.clone,
+      key_file: @key_file.clone,
       min_version: @min_version,
       timeout_ms: @timeout_ms
     )
@@ -605,7 +606,7 @@ impl Writer for TlsStream
         next
       end
       err = openssl_last_error("tls write failed (ssl_err=#{ssl_err.to_i64})")
-      return Err(IoError.other(err.detail.as_str))
+      return Err(IoError.other(err.detail))
     end
     Err(IoError.new_kind(IoErrorKind::WouldBlock, "TlsError: tls write exceeded WANT_READ/WANT_WRITE retry limit"))
   end
@@ -618,7 +619,7 @@ end
 
 impl TlsStream
   # Connects a TLS 1.2 / 1.3 client to `host:port` using `config`.
-  pub def connect(host: Str, port: Int64, config: TlsConfig) -> Result[TlsStream, TlsError]
+  pub def connect(host: StrView, port: Int64, config: TlsConfig) -> Result[TlsStream, TlsError]
     if !config.valid?
       return Err(TlsError.of("TLS config invalid: check min_version and paired cert/key files"))
     end
@@ -779,9 +780,9 @@ impl TlsStream
       return Err(err)
     end
 
-    sni_str = if config.sni.empty? then host.to_string else config.sni.to_string end
+    sni_str = if config.sni.empty? then host.to_string else config.sni.clone end
     if !sni_str.empty?
-      is_ip = is_ip_literal?(sni_str.as_str)
+      is_ip = is_ip_literal?(sni_str)
       if !is_ip
         # RFC 6066 §3: SNI MUST contain a DNS hostname, never a literal IPv4/IPv6 address
         _ = trusted(reason: "SSL_ctrl sets SNI DNS hostname using NUL-terminated CStr") do
@@ -803,7 +804,7 @@ impl TlsStream
             return Err(err)
           end
         else
-          ip_clean = strip_ip_brackets(sni_str.as_str).to_string
+          ip_clean = strip_ip_brackets(sni_str).to_string
           vparam = trusted(reason: "SSL_get0_param returns borrowed X509_VERIFY_PARAM for active SSL handle") do
             ssl.ssl_get0_param(s)
           end
@@ -873,13 +874,13 @@ impl TlsStream
     Ok(TlsStream.new(ctx: ctx, ssl: s, fd: raw_fd, closed: false))
   end
 
-  pub def connect_default(host: Str, port: Int64) -> Result[TlsStream, TlsError]
+  pub def connect_default(host: StrView, port: Int64) -> Result[TlsStream, TlsError]
     cfg = TlsConfig.default(host)
     TlsStream.connect(host, port, cfg)
   end
 
   # Performs a TLS server handshake on an accepted `tcp_fd` (takes ownership of `tcp_fd`).
-  pub def accept(tcp_fd: Int32, cert_file: Str, key_file: Str) -> Result[TlsStream, TlsError]
+  pub def accept(tcp_fd: Int32, cert_file: StrView, key_file: StrView) -> Result[TlsStream, TlsError]
     if tcp_fd < 0_i32
       return Err(TlsError.of("TLS accept: invalid socket fd"))
     end
@@ -979,7 +980,7 @@ impl TlsStream
   end
 
   # Consumes an accepted `TcpStream` and upgrades it to a server `TlsStream`.
-  pub def accept_stream(take stream: TcpStream, cert_file: Str, key_file: Str) -> Result[TlsStream, TlsError]
+  pub def accept_stream(take stream: TcpStream, cert_file: StrView, key_file: StrView) -> Result[TlsStream, TlsError]
     raw_fd = stream.into_raw_fd!
     TlsStream.accept(raw_fd, cert_file, key_file)
   end
@@ -991,7 +992,7 @@ impl TlsStream
       Ok(res.unwrap)
     else
       e = res.unwrap_err
-      Err(TlsError.with_code(e.os_code.to_i64, e.detail.as_str))
+      Err(TlsError.with_code(e.os_code.to_i64, e.detail))
     end
   end
 
@@ -1028,13 +1029,13 @@ impl TlsStream
     raw = try read_all!
     n = raw.size.to_i64
     return Ok("") if n == 0
-    sb = StringBuf.with_capacity(raw.size)
+    mut sb = String.with_capacity(n)
     i = 0
     while i < n
       sb.push_byte!(raw[i])
       i += 1
     end
-    Ok(sb.freeze)
+    Ok(sb)
   end
 
   pub def write_all!(data: Bytes) -> Result[Unit, IoError]
@@ -1053,7 +1054,7 @@ impl TlsStream
     Ok(Unit)
   end
 
-  pub def write_all_str!(s: Str) -> Result[Unit, IoError]
+  pub def write_all_str!(s: StrView) -> Result[Unit, IoError]
     write_all!(s.as_bytes)
   end
 
@@ -1115,7 +1116,7 @@ pub struct TlsServerConfig
 end
 
 impl TlsServerConfig
-  pub def from_pem_files(cert_file: Str, key_file: Str) -> TlsServerConfig
+  pub def from_pem_files(cert_file: StrView, key_file: StrView) -> TlsServerConfig
     alpn = Array[String].new
     alpn.push!("http/1.1")
     TlsServerConfig.new(
@@ -1133,7 +1134,7 @@ impl TlsServerConfig
     )
   end
 
-  pub def from_pem_memory(cert_pem: Str, key_pem: Str) -> TlsServerConfig
+  pub def from_pem_memory(cert_pem: StrView, key_pem: StrView) -> TlsServerConfig
     alpn = Array[String].new
     alpn.push!("http/1.1")
     TlsServerConfig.new(
@@ -1155,7 +1156,7 @@ impl TlsServerConfig
     @min_version = ver
   end
 
-  pub def with_alpn!(proto: Str)
+  pub def with_alpn!(proto: StrView)
     @alpn.push!(proto.to_string)
   end
 
@@ -1163,7 +1164,7 @@ impl TlsServerConfig
     @alpn.clear!
     i = 0
     while i < protos.size.to_int
-      @alpn.push!(protos[i].to_string)
+      @alpn.push!(protos[i].clone)
       i += 1
     end
   end
@@ -1172,7 +1173,7 @@ impl TlsServerConfig
     @session_cache = enabled
   end
 
-  pub def with_client_auth!(ca_file: Str)
+  pub def with_client_auth!(ca_file: StrView)
     @require_client_cert = true
     @client_ca_file = ca_file.to_string
   end
@@ -1181,11 +1182,11 @@ impl TlsServerConfig
     @require_client_cert = req
   end
 
-  pub def with_client_ca_file!(ca_file: Str)
+  pub def with_client_ca_file!(ca_file: StrView)
     @client_ca_file = ca_file.to_string
   end
 
-  pub def with_client_ca_dir!(ca_dir: Str)
+  pub def with_client_ca_dir!(ca_dir: StrView)
     @client_ca_dir = ca_dir.to_string
   end
 
@@ -1197,20 +1198,20 @@ impl TlsServerConfig
     alpn_copy = Array[String].new
     i = 0
     while i < @alpn.size.to_int
-      alpn_copy.push!(@alpn[i].to_string)
+      alpn_copy.push!(@alpn[i].clone)
       i += 1
     end
     TlsServerConfig.new(
-      cert_file: @cert_file.to_string,
-      key_file: @key_file.to_string,
-      cert_pem: @cert_pem.to_string,
-      key_pem: @key_pem.to_string,
+      cert_file: @cert_file.clone,
+      key_file: @key_file.clone,
+      cert_pem: @cert_pem.clone,
+      key_pem: @key_pem.clone,
       alpn: take alpn_copy,
       min_version: @min_version,
       session_cache: @session_cache,
       require_client_cert: @require_client_cert,
-      client_ca_file: @client_ca_file.to_string,
-      client_ca_dir: @client_ca_dir.to_string,
+      client_ca_file: @client_ca_file.clone,
+      client_ca_dir: @client_ca_dir.clone,
       handshake_timeout_ms: @handshake_timeout_ms
     )
   end
@@ -1241,9 +1242,9 @@ impl Drop for TlsAcceptor
   end
 end
 
-def load_pem_memory_into_ctx(ctx: RawPtr, cert_pem: Str, key_pem: Str) -> Result[Unit, TlsError]
-  clen = cert_pem.size.to_int
-  klen = key_pem.size.to_int
+def load_pem_memory_into_ctx(ctx: RawPtr, cert_pem: StrView, key_pem: StrView) -> Result[Unit, TlsError]
+  clen = cert_pem.size
+  klen = key_pem.size
   if clen <= 0 || clen > 16777216 || klen <= 0 || klen > 16777216
     return Err(TlsError.of("TlsAcceptor: invalid PEM buffer size"))
   end
@@ -1362,7 +1363,7 @@ impl TlsAcceptor
     end
 
     if !config.cert_pem.empty? && !config.key_pem.empty?
-      mem_res = load_pem_memory_into_ctx(ctx, config.cert_pem.as_str, config.key_pem.as_str)
+      mem_res = load_pem_memory_into_ctx(ctx, config.cert_pem, config.key_pem)
       if mem_res.err?
         trusted(reason: "freeing SSL_CTX after PEM memory load error") do ssl.ssl_ctx_free(ctx) end
         return Err(mem_res.unwrap_err)
@@ -1456,11 +1457,11 @@ impl TlsAcceptor
     Ok(TlsAcceptor.new(ctx: ctx, closed: false, handshake_timeout_ms: config.handshake_timeout_ms))
   end
 
-  pub def from_pem_files(cert_file: Str, key_file: Str) -> Result[TlsAcceptor, TlsError]
+  pub def from_pem_files(cert_file: StrView, key_file: StrView) -> Result[TlsAcceptor, TlsError]
     TlsAcceptor.bind(TlsServerConfig.from_pem_files(cert_file, key_file))
   end
 
-  pub def from_pem_memory(cert_pem: Str, key_pem: Str) -> Result[TlsAcceptor, TlsError]
+  pub def from_pem_memory(cert_pem: StrView, key_pem: StrView) -> Result[TlsAcceptor, TlsError]
     TlsAcceptor.bind(TlsServerConfig.from_pem_memory(cert_pem, key_pem))
   end
 
@@ -1559,7 +1560,7 @@ pub struct TlsRecordHeader
 end
 
 impl TlsRecordHeader
-  pub def content_type_name -> Str
+  pub def content_type_name -> StrView
     ct = @content_type.to_i64
     if ct == 20
       "ChangeCipherSpec"
@@ -1574,7 +1575,7 @@ impl TlsRecordHeader
     end
   end
 
-  pub def version_name -> Str
+  pub def version_name -> StrView
     v = @legacy_version.to_i64
     if v == 0x0301
       "TLS 1.0"
@@ -1644,8 +1645,8 @@ pub def encode_record_header(ct: UInt8, version: UInt16, length: UInt16) -> Resu
 end
 
 # Encodes a TLS SNI extension (RFC 6066 §3, extension_type = 0x0000) for ClientHello.
-pub def encode_sni_extension(sni: Str) -> Result[Array[UInt8], TlsError]
-  n = sni.size.to_int
+pub def encode_sni_extension(sni: StrView) -> Result[Array[UInt8], TlsError]
+  n = sni.size
   if n <= 0 || n > 255
     return Err(TlsError.of("TLS SNI hostname must be 1..255 bytes"))
   end

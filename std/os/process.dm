@@ -12,20 +12,20 @@ import std.io.fs
 
 extern_spec("dm_rt")
   def proc_rt_run(
-    prog: Str,
+    prog: StrView,
     args: Array[String],
-    cwd: Str,
+    cwd: StrView,
     env_kv: Array[String],
-    stdin_data: Str,
+    stdin_data: StrView,
     timeout_ms: Int32,
     mut out_stdout: String,
     mut out_stderr: String,
     mut out_exit_code: Int32
   ) -> Int32 as "dm_proc_run"
   def proc_rt_spawn_env(
-    prog: Str,
+    prog: StrView,
     args: Array[String],
-    cwd: Str,
+    cwd: StrView,
     env_kv: Array[String],
     pipe_stdin: Int32,
     pipe_stdout: Int32,
@@ -62,8 +62,8 @@ end
 # Internal Helpers
 # ============================================================
 
-def has_nul?(s: Str) -> Bool
-  len = s.size.to_int
+def has_nul?(s: StrView) -> Bool
+  len = s.size
   i = 0
   while i < len
     return true if s.byte_at(i) == 0_u8
@@ -86,13 +86,13 @@ def close_fd!(mut fd: Int32)
   end
 end
 
-def read_fd_all!(mut fd: Int32, label: Str) -> Result[String, IoError]
+def read_fd_all!(mut fd: Int32, label: StrView) -> Result[String, IoError]
   if fd < 0_i32
     return Err(IoError.invalid("child #{label} pipe is closed or not piped"))
   end
   buf_cap: Int64 = 4096
   chunk = Array[UInt8].with_capacity(buf_cap.to_size)
-  out = StringBuf.with_capacity(256_u64)
+  out = String.with_capacity(256)
   while true
     chunk.resize!(buf_cap.to_size)
     n = trusted(reason: "chunk resized to buf_cap guarantees valid buffer for dm_fs_read") do
@@ -109,7 +109,7 @@ def read_fd_all!(mut fd: Int32, label: Str) -> Result[String, IoError]
     end
   end
   close_fd!(mut fd)
-  Ok(out.freeze)
+  Ok(out)
 end
 
 def kill_pid(pid: Int64, reaped: Bool, sig: Int32) -> Result[Unit, IoError]
@@ -127,7 +127,7 @@ def kill_pid(pid: Int64, reaped: Bool, sig: Int32) -> Result[Unit, IoError]
   end
 end
 
-def validate_command(prog: Str, args: Array[String], cwd: Str, env_kv: Array[String]) -> Result[Unit, IoError]
+def validate_command(prog: StrView, args: Array[String], cwd: StrView, env_kv: Array[String]) -> Result[Unit, IoError]
   if prog.empty?
     return Err(IoError.invalid("command program must not be empty"))
   end
@@ -157,11 +157,11 @@ def validate_command(prog: Str, args: Array[String], cwd: Str, env_kv: Array[Str
 end
 
 def exec_command_impl(
-    prog: Str,
+    prog: StrView,
     args: Array[String],
-    cwd: Str,
+    cwd: StrView,
     env_kv: Array[String],
-    stdin_data: Str,
+    stdin_data: StrView,
     timeout_val: Int64
   ) -> Result[ProcessOutput, IoError]
   try validate_command(prog, args, cwd, env_kv)
@@ -251,16 +251,16 @@ impl Child
     close_fd!(mut @stderr_fd)
   end
 
-  pub def write_stdin!(data: Str) -> Result[Int64, IoError]
+  pub def write_stdin!(data: StrView) -> Result[Int64, IoError]
     if @stdin_fd < 0_i32
       return Err(IoError.invalid("child stdin pipe is closed or not piped"))
     end
-    total = data.size.to_int
+    total = data.size
     written = 0
     while written < total
       chunk = data.slice(written, total)
       n = trusted(reason: "chunk.as_ptr is valid for chunk.size bytes while calling dm_fs_write on @stdin_fd") do
-        dm_rt.proc_rt_write(@stdin_fd, chunk.as_ptr, chunk.size.to_int)
+        dm_rt.proc_rt_write(@stdin_fd, chunk.as_ptr, chunk.size)
       end
       if n < 0
         return Err(IoError.from_errno_ctx(i64_to_i32(n), "stdin"))
@@ -338,7 +338,7 @@ pub struct Command
 end
 
 impl Command
-  pub def new(program: Str) -> Command
+  pub def new(program: StrView) -> Command
     Command.new(
       prog: program.to_string,
       args: Array[String].new,
@@ -352,7 +352,7 @@ impl Command
     )
   end
 
-  pub def arg!(a: Str)
+  pub def arg!(a: StrView)
     @args.push!(a.to_string)
   end
 
@@ -365,19 +365,19 @@ impl Command
     end
   end
 
-  pub def cwd!(dir: Str)
+  pub def cwd!(dir: StrView)
     @cwd = dir.to_string
   end
 
-  pub def env!(k: Str, v: Str)
-    buf = StringBuf.with_capacity(k.size + v.size + 1_u64)
+  pub def env!(k: StrView, v: StrView)
+    buf = String.with_capacity(k.size + v.size + 1)
     buf << k
     buf.push_byte!(61_u8)
     buf << v
-    @env_kv.push!(buf.freeze)
+    @env_kv.push!(buf)
   end
 
-  pub def stdin_str!(s: Str)
+  pub def stdin_str!(s: StrView)
     @stdin_data = s.to_string
   end
 
@@ -442,7 +442,7 @@ end
 # Top-Level Runners, PATH Lookup & Safe POSIX Shell Quoting
 # ============================================================
 
-pub def run(program: Str, args: Array[String]) -> Result[ProcessOutput, IoError]
+pub def run(program: StrView, args: Array[String]) -> Result[ProcessOutput, IoError]
   cmd = Command.new(program)
   cmd.args!(args)
   cmd.output!
@@ -452,7 +452,7 @@ end
 def win_pathext -> Array[String]
   raw = os.env("PATHEXT")
   if raw.some?
-    parts = os.split_paths(raw.unwrap.as_str)
+    parts = os.split_paths(raw.unwrap)
     return parts if !parts.empty?
   end
   exts = Array[String].with_capacity(4_u64)
@@ -464,7 +464,7 @@ def win_pathext -> Array[String]
 end
 
 #[cfg(windows)]
-def win_probe_executable(base: Str, exts: Array[String]) -> Option[String]
+def win_probe_executable(base: StrView, exts: Array[String]) -> Option[String]
   if fs.is_file?(base)
     return Some(base.to_string)
   end
@@ -481,10 +481,10 @@ def win_probe_executable(base: Str, exts: Array[String]) -> Option[String]
 end
 
 #[cfg(windows)]
-pub def which(name: Str) -> Option[String]
+pub def which(name: StrView) -> Option[String]
   return None if name.empty? || has_nul?(name)
   exts = win_pathext
-  if name.index_of('/') >= 0 || name.index_of('\\') >= 0 || path.has_windows_drive?(name)
+  if name.find_char('/').some? || name.find_char('\\').some? || path.has_windows_drive?(name)
     return win_probe_executable(name, exts)
   end
   dirs = os.path_entries()
@@ -500,7 +500,7 @@ pub def which(name: Str) -> Option[String]
 end
 
 #[cfg(not(windows))]
-def is_executable_file?(p: Str) -> Bool
+def is_executable_file?(p: StrView) -> Bool
   match fs.stat(p)
     when Ok(m)
       m.is_file? && (m.mode & 73) != 0
@@ -510,9 +510,9 @@ def is_executable_file?(p: Str) -> Bool
 end
 
 #[cfg(not(windows))]
-pub def which(name: Str) -> Option[String]
+pub def which(name: StrView) -> Option[String]
   return None if name.empty? || has_nul?(name)
-  if name.index_of('/') >= 0
+  if name.find_char('/').some?
     if is_executable_file?(name)
       return Some(name.to_string)
     end
@@ -531,7 +531,7 @@ pub def which(name: Str) -> Option[String]
   None
 end
 
-pub def find_in_path(name: Str) -> Option[String]
+pub def find_in_path(name: StrView) -> Option[String]
   which(name)
 end
 
@@ -544,8 +544,8 @@ def safe_unquoted_byte?(b: UInt8) -> Bool
 end
 
 # Returns true iff `arg` is non-empty and safe to emit unquoted in POSIX sh/bash/zsh.
-pub def safe_arg?(arg: Str) -> Bool
-  len = arg.size.to_int
+pub def safe_arg?(arg: StrView) -> Bool
+  len = arg.size
   return false if len == 0
   i = 0
   while i < len
@@ -557,12 +557,12 @@ end
 
 # Quotes `arg` safely for POSIX sh/bash/zsh (passes through safe_arg? untouched;
 # wraps everything else in single quotes escaping `'` as `'\''`).
-pub def quote_arg(arg: Str) -> String
-  len = arg.size.to_int
-  return "''".to_string if len == 0
+pub def quote_arg(arg: StrView) -> String
+  len = arg.size
+  return "''" if len == 0
   return arg.to_string if safe_arg?(arg)
 
-  buf = StringBuf.with_capacity(arg.size + 8_u64)
+  buf = String.with_capacity(len + 8)
   buf.push_byte!(39_u8)
   i = 0
   while i < len
@@ -575,13 +575,13 @@ pub def quote_arg(arg: Str) -> String
     i += 1
   end
   buf.push_byte!(39_u8)
-  buf.freeze
+  buf
 end
 
 pub def join_command(argv: Array[String]) -> String
   n = argv.size.to_int
-  return "".to_string if n == 0
-  buf = StringBuf.with_capacity(64_u64)
+  return "" if n == 0
+  buf = String.with_capacity(64)
   i = 0
   while i < n
     if i > 0
@@ -590,7 +590,7 @@ pub def join_command(argv: Array[String]) -> String
     buf << quote_arg(argv[i])
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 def is_ws?(b: UInt8) -> Bool
@@ -599,12 +599,12 @@ end
 
 # Shlex-style POSIX command-line splitter supporting single quotes, double quotes,
 # backslash escapes, and `#` comments at token boundaries.
-pub def split_shell(line: Str) -> Result[Array[String], ParseError]
+pub def split_shell(line: StrView) -> Result[Array[String], ParseError]
   if has_nul?(line)
     return Err(ParseError.simple("shell line contains NUL byte"))
   end
   out = Array[String].new
-  len = line.size.to_int
+  len = line.size
   i = 0
 
   while i < len
@@ -614,7 +614,7 @@ pub def split_shell(line: Str) -> Result[Array[String], ParseError]
     break if i >= len
     break if line.byte_at(i) == 35_u8
 
-    tok = StringBuf.with_capacity(32_u64)
+    tok = String.with_capacity(32)
     in_single = false
     in_double = false
     has_token = false
@@ -689,7 +689,7 @@ pub def split_shell(line: Str) -> Result[Array[String], ParseError]
       return Err(ParseError.at_src(line, i, "unterminated double-quoted string"))
     end
     if has_token
-      out.push!(tok.freeze)
+      out.push!(tok)
     end
   end
 

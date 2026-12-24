@@ -1,6 +1,6 @@
 # Demantoid Official Interactive Documentation & Tutorial
 
-A **zero-dependency** static web application (pure HTML5 + CSS3 + vanilla JavaScript — no `node_modules` and no build step) offering the full step-by-step tutorial, language reference, interactive 63-module `std/` explorer, and live **Formal Verifier → LLVM 23** optimization pipeline visualizer, with built-in **English (default) and Spanish (`EN` / `ES`)** translation.
+A **zero-dependency** static web application (pure HTML5 + CSS3 + vanilla JavaScript — no `node_modules` and no build step) offering the full step-by-step tutorial (including vendor-neutral GPU compute, FP8/FP4, and `std.ml`), language reference, interactive 65-module `std/` explorer, and live **Formal Verifier → LLVM 23** optimization pipeline visualizer, with built-in **English (default) and Spanish (`EN` / `ES`)** translation.
 
 ## Quick Start
 
@@ -28,9 +28,9 @@ Open `website/index.html` directly in your browser. All scripts load cleanly wit
 - **Bilingual English & Spanish (`EN` / `ES`)**: English is the default language, with an instant `EN | ES` toggle in the header (persisted in `localStorage`, and shareable via `?lang=en` or `?lang=es`). Switching languages preserves your exact chapter, section anchor, standard library filters, and saved tutorial progress.
 - **Demantoid Gem Design System**: Obsidian dark theme by default with emerald/prismatic accents and an instant porcelain light mode toggle (saved in `localStorage`).
 - **Interactive Tutorial with Local Progress**: Mark chapters complete, track progress in the header and sidebar, and solve interactive mini-challenges at the end of every chapter with instant feedback.
-- **Native Demantoid Syntax Highlighter (`highlighter.js`)**: Single-pass tokenizer for formal verification keywords (`verified`, `total`, `requires`, `ensures`, `invariant`, `forall`, `proof`, `old`, `no_alloc`, `trusted`, `extern_spec`), `@fields`, `:symbols`, ranges `..`/`..=`/`...`, `==>`, `|>`, `#{interpolation}`, and raw strings `r#"..."#`, plus `bash`, `llvm`, `c`, `toml`, and `json`.
-- **Instant Search (`Ctrl+K` / `Cmd+K` or `/`)**: Accent-tolerant search across all chapters, sections, `dm` CLI commands, and all 63 `std/` modules in the active language with full keyboard navigation (`↑`, `↓`, `Enter`, `Esc`).
-- **Standard Library Explorer (`#stdlib`)**: Live filtering across all 11 domains (`Root`, `std.core.*`, `std.col.*`, `std.text.*`, `std.io.*`, `std.os.*`, `std.sync.*`, `std.crypto.*`, `std.net.*`, `std.data.*`, `std.math.*`), `no_alloc` / `verified` toggle chips, and expandable API cards with copyable imports and examples.
+- **Native Demantoid Syntax Highlighter (`highlighter.js`)**: Single-pass tokenizer for formal verification and GPU keywords (`verified`, `total`, `requires`, `ensures`, `invariant`, `forall`, `proof`, `old`, `no_alloc`, `trusted`, `extern_spec`, `gpu`, `kernel`, `fast_math`, `dispatch`), `@fields`, `:symbols`, ranges `..`/`..=`/`...`, `==>`, `|>`, `#{interpolation}`, and raw strings `r#"..."#`, plus `bash`, `llvm`, `c`, `toml`, and `json`.
+- **Instant Search (`Ctrl+K` / `Cmd+K` or `/`)**: Accent-tolerant search across all chapters, sections, `dm` CLI commands, and all 65 `std/` modules in the active language with full keyboard navigation (`↑`, `↓`, `Enter`, `Esc`).
+- **Standard Library Explorer (`#stdlib`)**: Live filtering across all 12 domains (`Root`, `std.core.*`, `std.col.*`, `std.text.*`, `std.io.*`, `std.os.*`, `std.sync.*`, `std.crypto.*`, `std.net.*`, `std.data.*`, `std.math.*`, `std.gpu / std.ml`), `no_alloc` / `verified` toggle chips, and expandable API cards with copyable imports and examples.
 - **Interactive Verifier → LLVM 23 Pipeline**: Visually demonstrates how `requires`, `ensures`, `total`, `MVS`, and `no_alloc` lower to `@llvm.assume`, `range(...)`, `willreturn`, `noalias`, and `nofree`.
 
 ## File Structure
@@ -44,8 +44,8 @@ website/
 ├── serve.sh            # Zero-dependency local HTTP server launcher
 ├── README.md           # This guide
 └── data/
-    ├── en/             # English tutorial (Parts I–IV), guide metadata & 63-module stdlib catalog
-    └── es/             # Spanish tutorial (Parts I–IV), guide metadata & 63-module stdlib catalog
+    ├── en/             # English tutorial (Parts I–IV), guide metadata & 65-module stdlib catalog
+    └── es/             # Spanish tutorial (Parts I–IV), guide metadata & 65-module stdlib catalog
 ```
 
 ## Deep-Link Hash Routes

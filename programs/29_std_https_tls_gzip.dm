@@ -26,13 +26,13 @@ import std.data.sqlite
 import std.os.process
 
 def bytes_to_str(arr: Array[UInt8]) -> String
-  sb = StringBuf.with_capacity(arr.size)
+  mut sb = String.with_capacity(arr.size.to_int)
   i = 0
   while i < arr.size.to_int
     sb.push_byte!(arr[i])
     i += 1
   end
-  sb.freeze
+  sb
 end
 
 def random_fixed32 -> FixedArray[UInt8, 32]
@@ -59,9 +59,9 @@ end
 
 def https_server_worker(
     mut listener: TcpListener,
-    cert_path: Str,
-    key_path: Str,
-    plain_body: Str
+    cert_path: StrView,
+    key_path: StrView,
+    plain_body: StrView
   ) -> Result[String, String]
   tcp_res = listener.accept!
   if tcp_res.err?
@@ -92,7 +92,7 @@ def https_server_worker(
   gz_body = compress.gzip_compress(plain_body.as_bytes.to_array)
   resp = HttpResponse.bytes(200, "application/json", gz_body)
   resp.set_header!("Content-Encoding", "gzip")
-  resp.set_header!("X-Tls-Version", proto.as_str)
+  resp.set_header!("X-Tls-Version", proto)
   resp.set_header!("Connection", "close")
 
   w_res = http.write_response_to!(mut tstream, resp)

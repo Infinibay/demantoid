@@ -232,12 +232,12 @@ impl[T] Labeled for Tracked[T]
   def tag -> Int64 = @id
 end
 
-def check_step(x: Int64, fail_at: Int64) -> Result[Int64, Str]
+def check_step(x: Int64, fail_at: Int64) -> Result[Int64, StrView]
   return Err("boom") if x == fail_at
   Ok(x * 10)
 end
 
-def workflow(fail_at: Int64) -> Result[Int64, Str]
+def workflow(fail_at: Int64) -> Result[Int64, StrView]
   g_outer = Tracked[Int64].new(id: 1, payload: 100)
   defer { puts "defer:outer" }
   acc = g_outer.tag
@@ -1257,7 +1257,7 @@ struct Store[T]
 end
 
 impl[T] Store[T]
-  def fetch -> Result[Option[T], Str]
+  def fetch -> Result[Option[T], StrView]
     return Err("locked") if @locked
     if @has_item
       Ok(Some(@item))
@@ -1267,7 +1267,7 @@ impl[T] Store[T]
   end
 end
 
-def read_or_default(st: Store[Int64]) -> Result[Int64, Str]
+def read_or_default(st: Store[Int64]) -> Result[Int64, StrView]
   defer { puts "defer:read" }
   opt = try st.fetch
   val = opt or do
@@ -1813,7 +1813,7 @@ fn combo_30_interpolation_raw_strings_utf8_char_match_and_stringbuf() {
     let out = run_dm_ok(
         "combo_30",
         r##"module Combo30
-def classify_char(c: Char) -> Str
+def classify_char(c: Char) -> StrView
   match c
   when 'é' then "accent"
   when '😀' then "emoji"
@@ -1835,11 +1835,10 @@ def main -> Int64
   assert classify_char('😀') == "emoji"
   assert classify_char('M') == "upper"
 
-  sb = StringBuf.new
+  mut sb = String.new
   sb.push!("café-")
   sb.push!(raw2)
-  frozen = sb.freeze
-  assert frozen.index_of('é') == 3
+  assert sb.index_of('é') == 3
   puts "COMBO30_OK"
   0
 end
@@ -1860,7 +1859,7 @@ struct ReqCfg
   tls: Bool
 end
 
-def build_cfg(host: Str, port: Int64 = 80, timeout_ms: Int64 = 1000, tls: Bool = false) -> ReqCfg
+def build_cfg(host: StrView, port: Int64 = 80, timeout_ms: Int64 = 1000, tls: Bool = false) -> ReqCfg
   h = host.to_string
   ReqCfg.new(host: h, port:, timeout_ms:, tls:)
 end
@@ -1986,12 +1985,12 @@ struct Holder[T]
   inner: T
 end
 
-def step(x: Int64) -> Result[Int64, Str]
+def step(x: Int64) -> Result[Int64, StrView]
   return Result::Err("neg") if x < 0
   Result::Ok(x * 2)
 end
 
-def chain(x: Int64) -> Result[Option[Int64], Str]
+def chain(x: Int64) -> Result[Option[Int64], StrView]
   v = try step(x)
   if v == 0
     Result::Ok(Option::None)
@@ -2014,7 +2013,7 @@ def main -> Int64
   r3 = chain(-3)
   test.err!(r3)
 
-  h = Holder[Result[Int64, Str]].new(inner: Result::Ok(99))
+  h = Holder[Result[Int64, StrView]].new(inner: Result::Ok(99))
   test.eq!(h.inner.unwrap, 99)
   puts "COMBO34_OK"
   0
@@ -2601,7 +2600,7 @@ fn fuzz_53_deterministic_prng_token_soup_keywords_and_operators() {
         "region", "yield", "with", "as", "not", "in", "verified", "total", "pure", "spec",
         "trusted", "extern_spec", "requires", "ensures", "invariant", "decreases", "proof", "old",
         "forall", "true", "false", "nil", "saturating", "dispatch", "cpu", "task_scope",
-        "Int64", "UInt8", "String", "Str", "Option", "Result", "FixedArray", "Fn",
+        "Int64", "UInt8", "String", "StrView", "Option", "Result", "FixedArray", "Fn",
         "(", ")", "[", "]", "{", "}", ",", ":", ";", ".", "..", "..=", "...", "::", "->", "=>",
         "==>", "|>", "??", "??=", "?.", "&.", "&:", "@x", "+", "-", "*", "/", "%", "&", "|", "^",
         "<<", ">>", "==", "!=", "<=", ">=", "&&", "||", "!", "?", "=", "+=", "#[", "\n", "0",
@@ -2806,7 +2805,7 @@ extend NonExistentType
 end
 extend Int64
   def dup -> Int64 = 1
-  def dup -> Str = "two"
+  def dup -> StrView = "two"
 end
 "#,
         r#"module BadDelegate
@@ -2847,13 +2846,13 @@ fn fuzz_60_cyclic_module_imports_cli_check() {
 #[test]
 fn fuzz_61_duplicate_and_conflicting_declarations() {
     let cases = [
-        "struct S\n  x: Int64\n  x: Str\nend",
+        "struct S\n  x: Int64\n  x: StrView\nend",
         "struct S\n  x: Int64\nend\nstruct S\n  y: Bool\nend",
-        "enum E = A | A | B(Int64) | B(Str)",
-        "def f(x: Int64) -> Int64 = x\ndef f(x: Str) -> Str = x",
+        "enum E = A | A | B(Int64) | B(StrView)",
+        "def f(x: Int64) -> Int64 = x\ndef f(x: StrView) -> StrView = x",
         "struct G[T, T]\n  a: T\nend",
-        "def f(x: Int64, x: Str) -> Int64 = 0",
-        "const K: Int64 = 1\nconst K: Str = \"a\"",
+        "def f(x: Int64, x: StrView) -> Int64 = 0",
+        "const K: Int64 = 1\nconst K: StrView = \"a\"",
     ];
     for c in cases {
         fuzz_frontend_no_panic(c);
@@ -2864,7 +2863,7 @@ fn fuzz_61_duplicate_and_conflicting_declarations() {
 fn fuzz_62_wrong_generic_arities_and_unknown_types() {
     let cases = [
         "def f(x: Option[]) -> Int64 = 0",
-        "def f(x: Option[Int64, Str, Bool]) -> Int64 = 0",
+        "def f(x: Option[Int64, StrView, Bool]) -> Int64 = 0",
         "def f(x: Result[Int64]) -> Int64 = 0",
         "def f(x: Result[]) -> Int64 = 0",
         "def f(x: FixedArray[Int64]) -> Int64 = 0",
@@ -3269,7 +3268,7 @@ end
 fn fuzz_76_mvs_borrow_view_no_alloc_and_capture_stress_no_ice() {
     let hostile_mvs = [
         // View escaping via normal struct
-        "module M1\nstruct Bad\n  v: Str\nend\ndef main -> Int64 = 0\n",
+        "module M1\nstruct Bad\n  v: StrView\nend\ndef main -> Int64 = 0\n",
         // Double take
         "module M2\nstruct S\n  x: Int64\nend\ndef eat(take s: S) -> Int64 = s.x\ndef main -> Int64\n  s = S.new(x: 1)\n  a = eat(take s)\n  b = eat(take s)\n  a + b\nend\n",
         // Mut alias

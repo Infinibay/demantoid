@@ -6,7 +6,7 @@
 #               `io.read_exact!`/`io.read_to_string!`/`io.write_all!`, `BufReader[R]`, `BufWriter[W]`
 #               (RAII auto-flush on Drop), in-memory `Cursor`, and console handles
 #   - `std.io.bytes`: Zero-copy `Bytes` utilities + `ByteBuf` (`as_bytes`, BE/LE codecs, varints)
-#   - `std.io.path`: Zero-copy `Str` path views, verified traversal guard `path.is_within_root?`,
+#   - `std.io.path`: Zero-copy `StrView` path views, verified traversal guard `path.is_within_root?`,
 #                    and owned `FilePath` (`Printable`, `Equatable`, `Hashable`)
 #   - `std.io.fs`: RAII `File` (`Reader` + `Writer` + `Seeker` + `Drop`), `OpenOptions`, `Metadata`,
 #                  directory/symlink/walk ops, and RAII `TempFile` & `TempDir`
@@ -241,14 +241,14 @@ end
 # 4. std.io.fs: File RAII, BufReader[File], BufWriter[File], Dir/Walk/TempDir
 # ---------------------------------------------------------------------------
 
-def write_with_early_drop(p: Str) -> Result[Unit, IoError]
+def write_with_early_drop(p: StrView) -> Result[Unit, IoError]
   f = try File.create(p)
   try f.write_all!("RAII-closed-automatically!".as_bytes)
   # No explicit f.close! — impl Drop closes fd deterministically on scope exit
   Ok(Unit)
 end
 
-def write_with_bufwriter_autoflush(p: Str) -> Result[Unit, IoError]
+def write_with_bufwriter_autoflush(p: StrView) -> Result[Unit, IoError]
   f = try File.create(p)
   bw = BufWriter[File].new(take f)
   _ = try bw.write_line!("first buffered line")

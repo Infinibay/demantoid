@@ -24,13 +24,13 @@ import std.net.http
 import std.net.ws
 
 def bytes_to_str(arr: Array[UInt8]) -> String
-  sb = StringBuf.with_capacity(arr.size)
+  mut sb = String.with_capacity(arr.size.to_int)
   i = 0
   while i < arr.size.to_int
     sb.push_byte!(arr[i])
     i += 1
   end
-  sb.freeze
+  sb
 end
 
 def test_net_ipv4_ipv6_and_cidr
@@ -111,19 +111,19 @@ def test_udp_loopback
 
   raw_msg, peer = srv.recv_from!(256).unwrap
   assert bytes_to_str(raw_msg) == "ping-udp-demantoid"
-  peer_sa = SocketAddr.parse(peer.as_str).unwrap
+  peer_sa = SocketAddr.parse(peer).unwrap
   assert peer_sa.host == "127.0.0.1" && peer_sa.port > 0
 
-  _ = srv.send_to!("pong-udp-ok".as_bytes, peer_sa.host.as_str, peer_sa.port).unwrap
+  _ = srv.send_to!("pong-udp-ok".as_bytes, peer_sa.host, peer_sa.port).unwrap
   raw_reply, r_peer = cli.recv_from!(256).unwrap
   assert bytes_to_str(raw_reply) == "pong-udp-ok"
-  r_sa = SocketAddr.parse(r_peer.as_str).unwrap
+  r_sa = SocketAddr.parse(r_peer).unwrap
   assert r_sa.host == "127.0.0.1" && r_sa.port == srv_port
 
   puts "  [OK] std.net: real UDP loopback (port=#{srv_port})"
 end
 
-def unix_client_worker(sock_path: Str) -> Bool
+def unix_client_worker(sock_path: StrView) -> Bool
   us = UnixStream.connect(sock_path) or return false
   _ = us.set_timeouts!(3000, 3000)
   _ = us.write_all!("hello-unix-ipc".as_bytes) or return false
@@ -160,7 +160,7 @@ def test_dns
   has_loopback = false
   i = 0
   while i < ips.size.to_int
-    ip = ips[i].as_str
+    ip = ips[i]
     if ip == "127.0.0.1" || ip == "::1"
       has_loopback = true
     end
@@ -249,7 +249,7 @@ def test_http_pure_protocol
 
   # Chunked encode/decode roundtrip
   chunked = http.chunked_encode_sized("Hello Demantoid Chunked World!", 7)
-  assert http.chunked_decode(chunked.as_str).unwrap == "Hello Demantoid Chunked World!"
+  assert http.chunked_decode(chunked).unwrap == "Hello Demantoid Chunked World!"
 
   # Request smuggling guard: CL + TE simultaneously MUST fail!
   smuggled = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
@@ -264,7 +264,7 @@ def test_http_pure_protocol
   fv.push!("demantoid")
   form = http.form_encode(fk, fv)
   assert form == "name=ruby+%26+rust&lang=demantoid"
-  decoded_form = http.form_decode(form.as_str)
+  decoded_form = http.form_decode(form)
   assert decoded_form.size.to_int == 2
   k0, v0 = decoded_form[0]
   assert k0 == "name" && v0 == "ruby & rust"
@@ -381,14 +381,13 @@ def test_websocket
   assert f3.opcode == OP_CLOSE && f3.close_code == 1000
 
   # 16-bit extended length payload (>125 bytes) masked roundtrip
-  big_sb = StringBuf.with_capacity(200_u64)
+  mut big_str = String.with_capacity(200)
   i = 0
   while i < 200
-    big_sb.push_byte!((65 + (i % 26)).to_u8)
+    big_str.push_byte!((65 + (i % 26)).to_u8)
     i += 1
   end
-  big_str = big_sb.freeze
-  tf_big = ws.text_frame(big_str.as_str, true, mk)
+  tf_big = ws.text_frame(big_str, true, mk)
   wire_big = ws.encode_frame(tf_big).unwrap
   assert wire_big.size.to_int == 200 + 8
   dec_big, off_big = ws.decode_frame(wire_big, 0).unwrap

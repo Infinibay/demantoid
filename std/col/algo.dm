@@ -322,9 +322,9 @@ pub def kadane_f64(arr: Array[Float64]) -> Float64
   best
 end
 
-pub def levenshtein(a: Str, b: Str) -> Int64
-  na = a.size.to_int
-  nb = b.size.to_int
+pub def levenshtein(a: StrView, b: StrView) -> Int64
+  na = a.size
+  nb = b.size
   return nb if na == 0
   return na if nb == 0
 

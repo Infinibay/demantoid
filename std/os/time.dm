@@ -174,23 +174,23 @@ impl Duration
   pub def humanize -> String
     v = @ns
     return "-2562047h 47m 16s" if v == Int64::MIN
-    buf = StringBuf.with_capacity(28_u64)
+    buf = String.with_capacity(28)
     if v < 0
       buf.push_byte!(45_u8)
       v = -v
     end
     if v < 1000
       buf << "#{v}ns"
-      return buf.freeze
+      return buf
     end
     if v < 1000000
       buf << "#{v / 1000}us"
-      return buf.freeze
+      return buf
     end
     ms = v / 1000000
     if ms < 1000
       buf << "#{ms}ms"
-      return buf.freeze
+      return buf
     end
     total_secs = ms / 1000
     rem_ms = ms % 1000
@@ -200,7 +200,7 @@ impl Duration
       else
         buf << "#{total_secs}s #{rem_ms}ms"
       end
-      return buf.freeze
+      return buf
     end
     total_mins = total_secs / 60
     rem_secs = total_secs % 60
@@ -210,7 +210,7 @@ impl Duration
       else
         buf << "#{total_mins}m #{rem_secs}s"
       end
-      return buf.freeze
+      return buf
     end
     hours = total_mins / 60
     rem_mins = total_mins % 60
@@ -221,7 +221,7 @@ impl Duration
     else
       buf << "#{hours}h #{rem_mins}m #{rem_secs}s"
     end
-    buf.freeze
+    buf
   end
 end
 
@@ -302,13 +302,13 @@ def civil_days_from_ymd(year: Int64, month: Int64, day: Int64) -> Int64
   era * 146097 + doe - 719468
 end
 
-def push_2d!(mut buf: StringBuf, v: Int64)
+def push_2d!(mut buf: String, v: Int64)
   n = if v < 0 then -v else v end
   buf.push_byte!((48 + ((n / 10) % 10)).to_u8)
   buf.push_byte!((48 + (n % 10)).to_u8)
 end
 
-def push_4d!(mut buf: StringBuf, v: Int64)
+def push_4d!(mut buf: String, v: Int64)
   n = if v < 0 then -v else v end
   buf.push_byte!((48 + ((n / 1000) % 10)).to_u8)
   buf.push_byte!((48 + ((n / 100) % 10)).to_u8)
@@ -316,7 +316,7 @@ def push_4d!(mut buf: StringBuf, v: Int64)
   buf.push_byte!((48 + (n % 10)).to_u8)
 end
 
-def push_offset_hhmm!(mut buf: StringBuf, offset_secs: Int32, with_colon: Bool)
+def push_offset_hhmm!(mut buf: String, offset_secs: Int32, with_colon: Bool)
   off = offset_secs.to_i64
   if off < 0
     buf.push_byte!(45_u8)
@@ -334,13 +334,13 @@ def push_offset_hhmm!(mut buf: StringBuf, offset_secs: Int32, with_colon: Bool)
 end
 
 def format_offset_name(offset_secs: Int32) -> String
-  return "UTC".to_string if offset_secs == 0_i32
-  buf = StringBuf.with_capacity(8_u64)
+  return "UTC" if offset_secs == 0_i32
+  buf = String.with_capacity(8)
   push_offset_hhmm!(mut buf, offset_secs, true)
-  buf.freeze
+  buf
 end
 
-def weekday_short_str(w: Int64) -> Str
+def weekday_short_str(w: Int64) -> StrView
   if w == 0
     "Sun"
   elsif w == 1
@@ -358,7 +358,7 @@ def weekday_short_str(w: Int64) -> Str
   end
 end
 
-def weekday_full_str(w: Int64) -> Str
+def weekday_full_str(w: Int64) -> StrView
   if w == 0
     "Sunday"
   elsif w == 1
@@ -376,7 +376,7 @@ def weekday_full_str(w: Int64) -> Str
   end
 end
 
-def month_short_str(m: Int64) -> Str
+def month_short_str(m: Int64) -> StrView
   if m == 1
     "Jan"
   elsif m == 2
@@ -404,7 +404,7 @@ def month_short_str(m: Int64) -> Str
   end
 end
 
-def month_full_str(m: Int64) -> Str
+def month_full_str(m: Int64) -> StrView
   if m == 1
     "January"
   elsif m == 2
@@ -432,7 +432,7 @@ def month_full_str(m: Int64) -> Str
   end
 end
 
-def parse_month_short(s: Str) -> Int64
+def parse_month_short(s: StrView) -> Int64
   if s.casecmp?("Jan")
     1
   elsif s.casecmp?("Feb")
@@ -462,7 +462,7 @@ def parse_month_short(s: Str) -> Int64
   end
 end
 
-def parse_weekday_short(s: Str) -> Int64
+def parse_weekday_short(s: StrView) -> Int64
   if s.casecmp?("Sun")
     0
   elsif s.casecmp?("Mon")
@@ -482,8 +482,8 @@ def parse_weekday_short(s: Str) -> Int64
   end
 end
 
-def parse_fixed_digits(src: Str, off: Int64, count: Int64) -> Result[Int64, ParseError]
-  if off + count > src.size.to_int
+def parse_fixed_digits(src: StrView, off: Int64, count: Int64) -> Result[Int64, ParseError]
+  if off + count > src.size
     return Err(ParseError.at(off, "unexpected end of timestamp"))
   end
   acc = 0
@@ -499,7 +499,7 @@ def parse_fixed_digits(src: Str, off: Int64, count: Int64) -> Result[Int64, Pars
   Ok(acc)
 end
 
-def dt_from_unix_offset_impl(secs: Int64, offset_secs: Int32, tz_name: Str) -> DateTime
+def dt_from_unix_offset_impl(secs: Int64, offset_secs: Int32, tz_name: StrView) -> DateTime
   clamped_i64 = clamp_tz_offset(offset_secs.to_i64)
   clamped: Int32 = clamped_i64
   local_secs = secs + clamped_i64
@@ -546,9 +546,9 @@ def validate_ymd_hms(year: Int64, month: Int64, day: Int64, hour: Int64, min: In
   Ok(Unit)
 end
 
-def dt_parse_iso8601_impl(s: Str) -> Result[DateTime, ParseError]
+def dt_parse_iso8601_impl(s: StrView) -> Result[DateTime, ParseError]
   t = s.trim
-  len = t.size.to_int
+  len = t.size
   return Err(ParseError.at(0, "ISO-8601 timestamp too short")) if len < 19
 
   year = try parse_fixed_digits(t, 0, 4)
@@ -581,7 +581,7 @@ def dt_parse_iso8601_impl(s: Str) -> Result[DateTime, ParseError]
 
   # Optional timezone: 'Z'/'z' or '+HH:MM'/'-HH:MM' or '+HHMM'/'-HHMM'
   tz_offset_i64 = 0
-  tz_name = "UTC".to_string
+  tz_name = "UTC"
   if pos < len
     tz = t.byte_at(pos)
     if tz == 90_u8 || tz == 122_u8
@@ -631,9 +631,9 @@ def is_tz_name_byte?(b: UInt8) -> Bool
     b == 43_u8 || b == 45_u8 || b == 95_u8 || b == 47_u8
 end
 
-def dt_parse_pattern_impl(s: Str, pattern: Str) -> Result[DateTime, ParseError]
-  slen = s.size.to_int
-  plen = pattern.size.to_int
+def dt_parse_pattern_impl(s: StrView, pattern: StrView) -> Result[DateTime, ParseError]
+  slen = s.size
+  plen = pattern.size
   si = 0
   pi = 0
 
@@ -755,7 +755,7 @@ def dt_parse_pattern_impl(s: Str, pattern: Str) -> Result[DateTime, ParseError]
   elsif has_offset
     format_offset_name(off32)
   else
-    "UTC".to_string
+    "UTC"
   end
   Ok(DateTime.new(
     year: year,
@@ -782,6 +782,9 @@ pub struct DateTime
   sec: Int64
   offset_secs: Int32
   tz_name: String
+
+  invariant @month >= 1 && @month <= 12 && @day >= 1 && @day <= 31
+  invariant @hour >= 0 && @hour <= 23 && @min >= 0 && @min <= 59 && @sec >= 0 && @sec <= 60
 end
 
 impl Equatable for DateTime
@@ -815,7 +818,7 @@ impl DateTime
     dt_from_unix_offset_impl(secs, 0_i32, "UTC")
   end
 
-  pub def from_unix_offset(secs: Int64, offset_secs: Int32, tz_name: Str) -> DateTime
+  pub def from_unix_offset(secs: Int64, offset_secs: Int32, tz_name: StrView) -> DateTime
     dt_from_unix_offset_impl(secs, offset_secs, tz_name)
   end
 
@@ -828,18 +831,18 @@ impl DateTime
     off = trusted(reason: "dm_os_tz_offset_secs computes local UTC offset via localtime_r/gmtime_r") do
       dm_rt.time_rt_tz_offset_secs(now)
     end
-    tzn = "".to_string
+    tzn = ""
     _ = trusted(reason: "dm_os_tz_name fills local timezone abbreviation via strftime(%Z)") do
       dm_rt.time_rt_tz_name(mut tzn, now)
     end
     dt_from_unix_offset_impl(now, off, tzn)
   end
 
-  pub def parse(s: Str, pattern: Str) -> Result[DateTime, ParseError]
+  pub def parse(s: StrView, pattern: StrView) -> Result[DateTime, ParseError]
     dt_parse_pattern_impl(s, pattern)
   end
 
-  pub def parse_iso8601(s: Str) -> Result[DateTime, ParseError]
+  pub def parse_iso8601(s: StrView) -> Result[DateTime, ParseError]
     dt_parse_iso8601_impl(s)
   end
 
@@ -853,7 +856,7 @@ impl DateTime
     dt_from_unix_offset_impl(to_unix, 0_i32, "UTC")
   end
 
-  pub def to_offset(offset_secs: Int32, tz_name: Str) -> DateTime
+  pub def to_offset(offset_secs: Int32, tz_name: StrView) -> DateTime
     dt_from_unix_offset_impl(to_unix, offset_secs, tz_name)
   end
 
@@ -875,15 +878,15 @@ impl DateTime
     d - jan1 + 1
   end
 
-  pub def weekday_name -> Str = weekday_full_str(weekday)
-  pub def weekday_short -> Str = weekday_short_str(weekday)
-  pub def month_name -> Str = month_full_str(@month)
-  pub def month_short -> Str = month_short_str(@month)
+  pub def weekday_name -> StrView = weekday_full_str(weekday)
+  pub def weekday_short -> StrView = weekday_short_str(weekday)
+  pub def month_name -> StrView = month_full_str(@month)
+  pub def month_short -> StrView = month_short_str(@month)
 
   # Flexible strftime-like formatting: %Y, %m, %d, %H, %M, %S, %z, %Z, %a, %b, %%
-  pub def format(pattern: Str) -> String
-    plen = pattern.size.to_int
-    buf = StringBuf.with_capacity((plen + 24).to_u64)
+  pub def format(pattern: StrView) -> String
+    plen = pattern.size
+    buf = String.with_capacity(plen + 24)
     i = 0
     while i < plen
       b = pattern.byte_at(i)
@@ -928,11 +931,11 @@ impl DateTime
         i += 1
       end
     end
-    buf.freeze
+    buf
   end
 
   pub def to_iso8601 -> String
-    buf = StringBuf.with_capacity(28_u64)
+    buf = String.with_capacity(28)
     if @year < 0
       buf.push_byte!(45_u8)
     end
@@ -952,7 +955,7 @@ impl DateTime
     else
       push_offset_hhmm!(mut buf, @offset_secs, true)
     end
-    buf.freeze
+    buf
   end
 
   pub def to_rfc2822 -> String
@@ -960,11 +963,11 @@ impl DateTime
   end
 end
 
-pub def parse(s: Str, pattern: Str) -> Result[DateTime, ParseError]
+pub def parse(s: StrView, pattern: StrView) -> Result[DateTime, ParseError]
   dt_parse_pattern_impl(s, pattern)
 end
 
-pub def parse_iso8601(s: Str) -> Result[DateTime, ParseError]
+pub def parse_iso8601(s: StrView) -> Result[DateTime, ParseError]
   dt_parse_iso8601_impl(s)
 end
 
@@ -1006,7 +1009,7 @@ def tz_magic?(data: Bytes, off: Int64) -> Bool
 end
 
 def tz_read_cstr_at(data: Bytes, base: Int64, charcnt: Int64, idx: Int64) -> String
-  return "UTC".to_string if idx < 0 || idx >= charcnt
+  return "UTC" if idx < 0 || idx >= charcnt
   start = base + idx
   lim = base + charcnt
   p = start
@@ -1014,18 +1017,18 @@ def tz_read_cstr_at(data: Bytes, base: Int64, charcnt: Int64, idx: Int64) -> Str
     p += 1
   end
   n = p - start
-  return "UTC".to_string if n <= 0
-  sb = StringBuf.with_capacity(n.to_size)
+  return "UTC" if n <= 0
+  sb = String.with_capacity(n)
   k = 0
   while k < n
     sb.push_byte!(data.byte_at((start + k).to_size))
     k += 1
   end
-  sb.freeze
+  sb
 end
 
-def tz_valid_iana_name?(name: Str) -> Bool
-  len = name.size.to_int
+def tz_valid_iana_name?(name: StrView) -> Bool
+  len = name.size
   return false if len == 0 || len > 128
   return false if name.byte_at(0) == 47_u8
   i = 0
@@ -1049,7 +1052,7 @@ pub struct TimeZone
   abbrevs: Array[String]
 end
 
-def tz_parse_block(name: Str, data: Bytes, hdr_off: Int64, ts_width: Int64) -> Result[TimeZone, IoError]
+def tz_parse_block(name: StrView, data: Bytes, hdr_off: Int64, ts_width: Int64) -> Result[TimeZone, IoError]
   total_len = data.size.to_i64
   if !tz_magic?(data, hdr_off)
     return Err(IoError.invalid("invalid TZif header magic"))
@@ -1130,7 +1133,7 @@ def tz_parse_block(name: Str, data: Bytes, hdr_off: Int64, ts_width: Int64) -> R
   ))
 end
 
-def tz_from_bytes_impl(name: Str, data: Bytes) -> Result[TimeZone, IoError]
+def tz_from_bytes_impl(name: StrView, data: Bytes) -> Result[TimeZone, IoError]
   if !tz_magic?(data, 0)
     return Err(IoError.invalid("not a valid TZif file"))
   end
@@ -1154,8 +1157,8 @@ def tz_from_bytes_impl(name: Str, data: Bytes) -> Result[TimeZone, IoError]
   end
 end
 
-def tz_trim_trailing_sep(dir: Str) -> Str
-  end_idx = dir.size.to_int
+def tz_trim_trailing_sep(dir: StrView) -> StrView
+  end_idx = dir.size
   while end_idx > 1 && (dir.byte_at(end_idx - 1) == 47_u8 || dir.byte_at(end_idx - 1) == 92_u8)
     end_idx -= 1
   end
@@ -1167,7 +1170,7 @@ def tz_candidate_dirs -> Array[String]
   if Env.has?("TZDIR")
     env_dir = Env.get("TZDIR")
     if !env_dir.empty?
-      dirs.push!(tz_trim_trailing_sep(env_dir.as_str).to_string)
+      dirs.push!(tz_trim_trailing_sep(env_dir).to_string)
     end
   end
   #[cfg(os = "macos")]
@@ -1188,7 +1191,7 @@ def tz_candidate_dirs -> Array[String]
   if Env.has?("ProgramData")
     pd = Env.get("ProgramData")
     if !pd.empty?
-      dirs.push!("#{tz_trim_trailing_sep(pd.as_str)}\\zoneinfo")
+      dirs.push!("#{tz_trim_trailing_sep(pd)}\\zoneinfo")
     end
   else
     dirs.push!("C:\\ProgramData\\zoneinfo")
@@ -1207,9 +1210,9 @@ impl TimeZone
     dsts = Array[Bool].with_capacity(1_u64)
     dsts.push!(false)
     abbrs = Array[String].with_capacity(1_u64)
-    abbrs.push!("UTC".to_string)
+    abbrs.push!("UTC")
     TimeZone.new(
-      name: "UTC".to_string,
+      name: "UTC",
       transitions: Array[Int64].new,
       type_indices: Array[UInt8].new,
       ut_offsets: take offs,
@@ -1218,11 +1221,11 @@ impl TimeZone
     )
   end
 
-  pub def from_bytes(name: Str, data: Bytes) -> Result[TimeZone, IoError]
+  pub def from_bytes(name: StrView, data: Bytes) -> Result[TimeZone, IoError]
     tz_from_bytes_impl(name, data)
   end
 
-  pub def load(iana_name: Str) -> Result[TimeZone, IoError]
+  pub def load(iana_name: StrView) -> Result[TimeZone, IoError]
     if !tz_valid_iana_name?(iana_name)
       return Err(IoError.invalid("invalid IANA timezone name: #{iana_name}"))
     end
@@ -1281,7 +1284,7 @@ impl TimeZone
 
   pub def abbrev_at(unix_secs: Int64) -> String
     idx = type_idx_at(unix_secs)
-    if idx < 0 then "UTC".to_string else @abbrevs[idx].to_string end
+    if idx < 0 then "UTC" else @abbrevs[idx].to_string end
   end
 
   pub def is_dst_at?(unix_secs: Int64) -> Bool

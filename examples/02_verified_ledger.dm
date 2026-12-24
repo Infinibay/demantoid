@@ -113,7 +113,7 @@ end
 
 # "Parse, Don't Validate" boundary: converts untrusted input (network/CLI) into refined types
 # WITHOUT `trusted` or `assume`. The runtime `if` builds the static proof.
-verified def parse_positive_amount(raw_text: Str) -> Result[PositiveU64, Str]
+verified def parse_positive_amount(raw_text: StrView) -> Result[PositiveU64, StrView]
   val = try raw_text.trim.parse_u64.map_err(|_| "not a valid integer")
   if val > 0
     Ok(PositiveU64.from(val)) # The verifier sees the `val > 0` guard and promotes the type

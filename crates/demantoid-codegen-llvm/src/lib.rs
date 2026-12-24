@@ -10,6 +10,7 @@ use demantoid_opt::{
 };
 use demantoid_typeck::CheckedProgram;
 
+pub mod gpu_codegen;
 pub mod pipeline;
 pub use demantoid_opt::{
     LtoMode, OptConfig, OptLevel, OptStats, TargetAbi, TargetArch, TargetOs, TargetSpec,
@@ -111,6 +112,11 @@ enum CgTy {
     Char,
     F16,
     BF16,
+    F8E4M3,
+    F8E5M2,
+    F4E2M1,
+    F4x2,
+    GpuSlice(Box<CgTy>),
     F32,
     F64,
     SimdVec(Box<CgTy>, usize),
@@ -118,7 +124,6 @@ enum CgTy {
     RawPtr,
     DmString,
     DmStr,
-    DmStringBuf,
     DmBytes,
     DmRegion,
     DmArray(Box<CgTy>),
@@ -145,8 +150,8 @@ impl CgTy {
             self,
             CgTy::DmString
                 | CgTy::DmStr
-                | CgTy::DmStringBuf
                 | CgTy::DmBytes
+                | CgTy::GpuSlice(_)
                 | CgTy::DmArray(_)
                 | CgTy::DmPool(_)
                 | CgTy::DmHandle(_)
@@ -168,11 +173,26 @@ impl CgTy {
     }
 
     fn is_float(&self) -> bool {
-        matches!(self, CgTy::F16 | CgTy::BF16 | CgTy::F32 | CgTy::F64)
+        matches!(
+            self,
+            CgTy::F16
+                | CgTy::BF16
+                | CgTy::F8E4M3
+                | CgTy::F8E5M2
+                | CgTy::F4E2M1
+                | CgTy::F32
+                | CgTy::F64
+        )
+    }
+
+    fn is_sub16_float(&self) -> bool {
+        matches!(self, CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1)
     }
 
     fn float_bits(&self) -> u32 {
         match self {
+            CgTy::F4E2M1 => 4,
+            CgTy::F8E4M3 | CgTy::F8E5M2 => 8,
             CgTy::F16 | CgTy::BF16 => 16,
             CgTy::F32 => 32,
             CgTy::F64 => 64,
@@ -223,7 +243,9 @@ impl CgTy {
         match self {
             CgTy::Void => "void".to_string(),
             CgTy::I1 => "i1".to_string(),
-            CgTy::I8 | CgTy::U8 => "i8".to_string(),
+            CgTy::I8 | CgTy::U8 | CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 | CgTy::F4x2 => {
+                "i8".to_string()
+            }
             CgTy::I16 | CgTy::U16 => "i16".to_string(),
             CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::Enum(_) => "i32".to_string(),
             CgTy::I64 | CgTy::U64 | CgTy::BitOnesIter => "i64".to_string(),
@@ -235,8 +257,7 @@ impl CgTy {
             CgTy::SimdVec(elem, n) => format!("<{n} x {}>", elem.llvm_name(arch)),
             CgTy::RawPtr | CgTy::TaskScope | CgTy::Fn { .. } => "ptr".to_string(),
             CgTy::DmString => "%DmString".to_string(),
-            CgTy::DmStr | CgTy::DmBytes => "%DmStr".to_string(),
-            CgTy::DmStringBuf => "%DmStringBuf".to_string(),
+            CgTy::DmStr | CgTy::DmBytes | CgTy::GpuSlice(_) => "%DmStr".to_string(),
             CgTy::DmRegion => "ptr".to_string(),
             CgTy::DmArray(_) => "%DmArray".to_string(),
             CgTy::DmPool(_) => "%DmPool".to_string(),
@@ -271,7 +292,7 @@ impl CgTy {
         let p = arch.ptr_bytes();
         match self {
             CgTy::Void => 1,
-            CgTy::I1 | CgTy::I8 | CgTy::U8 => 1,
+            CgTy::I1 | CgTy::I8 | CgTy::U8 | CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 | CgTy::F4x2 => 1,
             CgTy::I16 | CgTy::U16 | CgTy::F16 | CgTy::BF16 => 2,
             CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::F32 | CgTy::Enum(_) => 4,
             CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter => {
@@ -292,7 +313,7 @@ impl CgTy {
             | CgTy::DmString
             | CgTy::DmStr
             | CgTy::DmBytes
-            | CgTy::DmStringBuf
+            | CgTy::GpuSlice(_)
             | CgTy::DmArray(_)
             | CgTy::DmPool(_)
             | CgTy::TaskScope
@@ -359,7 +380,7 @@ impl CgTy {
         let p = arch.ptr_bytes();
         match self {
             CgTy::Void => 0,
-            CgTy::I1 | CgTy::I8 | CgTy::U8 => 1,
+            CgTy::I1 | CgTy::I8 | CgTy::U8 | CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 | CgTy::F4x2 => 1,
             CgTy::I16 | CgTy::U16 | CgTy::F16 | CgTy::BF16 => 2,
             CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::F32 | CgTy::Enum(_) => 4,
             CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter => 8,
@@ -374,8 +395,7 @@ impl CgTy {
             CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::TaskScope => p,
             CgTy::TaskHandle(_) => p * 2,
             CgTy::DmString => p * 3,
-            CgTy::DmStr | CgTy::DmBytes => p * 2,
-            CgTy::DmStringBuf => p * 3,
+            CgTy::DmStr | CgTy::DmBytes | CgTy::GpuSlice(_) => p * 2,
             CgTy::DmArray(_) => p * 4,
             CgTy::DmPool(_) => p * 5,
             CgTy::DmHandle(_) => 8,
@@ -434,6 +454,11 @@ impl CgTy {
             CgTy::Char => "char".to_string(),
             CgTy::F16 => "f16".to_string(),
             CgTy::BF16 => "bf16".to_string(),
+            CgTy::F8E4M3 => "f8e4m3".to_string(),
+            CgTy::F8E5M2 => "f8e5m2".to_string(),
+            CgTy::F4E2M1 => "f4e2m1".to_string(),
+            CgTy::F4x2 => "f4x2".to_string(),
+            CgTy::GpuSlice(t) => format!("GpuSlice_{}", t.mangle()),
             CgTy::F32 => "f32".to_string(),
             CgTy::F64 => "f64".to_string(),
             CgTy::SimdVec(e, n) => format!("vec{n}_{}", e.mangle()),
@@ -441,7 +466,6 @@ impl CgTy {
             CgTy::RawPtr => "ptr".to_string(),
             CgTy::DmString => "DmString".to_string(),
             CgTy::DmStr => "DmStr".to_string(),
-            CgTy::DmStringBuf => "DmStringBuf".to_string(),
             CgTy::DmBytes => "DmBytes".to_string(),
             CgTy::DmRegion => "DmRegion".to_string(),
             CgTy::DmArray(t) => format!("Arr_{}", t.mangle()),
@@ -681,6 +705,8 @@ struct LlvmCodegen {
     task_counter: usize,
     par_counter: usize,
     lambda_counter: usize,
+    in_fast_math: bool,
+    gpu_kernels: HashMap<String, gpu_codegen::CompiledGpuKernel>,
     errors: Vec<Diagnostic>,
 }
 
@@ -819,12 +845,14 @@ impl LlvmCodegen {
             task_counter: 0,
             par_counter: 0,
             lambda_counter: 0,
+            in_fast_math: false,
+            gpu_kernels: HashMap::new(),
             errors: Vec::new(),
         }
     }
 
     fn fmf(&self) -> &'static str {
-        if self.opts.fast_math || self.opts.opt_level.is_fast_math() {
+        if self.in_fast_math || self.opts.fast_math || self.opts.opt_level.is_fast_math() {
             "fast "
         } else if self.opts.opt_level.is_aggressive() {
             "contract "
@@ -1012,7 +1040,6 @@ impl LlvmCodegen {
         let sz = self.opts.target.size_ty();
         writeln!(full, "%DmString = type {{ [3 x {sz}] }}").unwrap();
         writeln!(full, "%DmStr = type {{ ptr, {sz} }}").unwrap();
-        writeln!(full, "%DmStringBuf = type {{ ptr, {sz}, {sz} }}").unwrap();
         writeln!(full, "%DmArray = type {{ ptr, {sz}, {sz}, {sz} }}").unwrap();
         writeln!(full, "%DmPool = type {{ ptr, {sz}, {sz}, {sz}, {sz} }}").unwrap();
         writeln!(full, "%DmHandle = type {{ i32, i32 }}").unwrap();
@@ -1165,6 +1192,21 @@ impl LlvmCodegen {
             parts.push("\"no-trapping-math\"=\"true\"".to_string());
         }
         if !llvm_features.is_empty() {
+            // x86_64 SHA-NI instructions (`sha256rnds2`, `sha256msg1/2`) have no VEX encoding;
+            // mixing them with 256-bit AVX/YMM instructions (e.g. under `-O3 -mcpu=native`)
+            // triggers severe ~70-cycle AVX<->SSE transition stalls on every round.
+            // Disable AVX inside `+sha`-only functions unless AVX was explicitly requested.
+            let has_sha = llvm_features.split(',').any(|t| t == "+sha");
+            let wants_avx = llvm_features
+                .split(',')
+                .any(|t| t == "+avx" || t == "+avx2" || t.starts_with("+avx512"));
+            if self.opts.target == TargetArch::X86_64 && has_sha && !wants_avx {
+                // Keep all vector instructions 128-bit (`%xmm`) inside SHA-NI functions so
+                // 256-bit `%ymm` ops never dirty the upper YMM half before legacy non-VEX
+                // `sha256rnds2` instructions (which causes ~12x slowdown under `-O3 -mcpu=native`).
+                parts.push("\"prefer-vector-width\"=\"128\"".to_string());
+                parts.push("\"min-legal-vector-width\"=\"128\"".to_string());
+            }
             parts.push(format!("\"target-features\"=\"{llvm_features}\""));
         }
         let key = parts.join(" ");
@@ -1199,6 +1241,20 @@ impl LlvmCodegen {
         let decls = format!(
             r#"declare void @dm_rt_string_from_static(ptr, ptr, {sz}) #4
 declare void @dm_rt_string_from_bytes(ptr, ptr, {sz}) #10
+declare void @dm_rt_string_new(ptr) #3
+declare void @dm_rt_string_with_capacity(ptr, i64) #10
+declare void @dm_rt_string_push_str(ptr, ptr) #0
+declare void @dm_rt_string_push_byte(ptr, i8) #0
+declare void @dm_rt_string_push_char(ptr, i32) #0
+declare void @dm_rt_string_push_i64(ptr, i64) #0
+declare void @dm_rt_string_push_u64(ptr, i64) #0
+declare void @dm_rt_string_push_i128(ptr, i64, i64) #0
+declare void @dm_rt_string_push_u128(ptr, i64, i64) #0
+declare void @dm_rt_string_push_f64(ptr, double) #0
+declare void @dm_rt_string_push_bool(ptr, i32) #0
+declare void @dm_rt_string_clear(ptr) #9
+declare void @dm_rt_string_reserve(ptr, i64) #0
+declare void @dm_rt_string_truncate(ptr, i64) #0
 declare void @dm_rt_string_as_str(ptr, ptr) #4
 declare void @dm_rt_string_clone(ptr, ptr) #10
 declare void @dm_rt_string_drop(ptr) #9
@@ -1222,21 +1278,6 @@ declare void @dm_rt_str_upcase(ptr, ptr) #10
 declare void @dm_rt_str_downcase(ptr, ptr) #10
 declare i64 @dm_rt_str_parse_i64(ptr) #5
 declare void @dm_rt_str_concat(ptr, ptr, ptr) #10
-declare void @dm_rt_strbuf_new(ptr) #10
-declare void @dm_rt_strbuf_with_capacity(ptr, {sz}) #10
-declare void @dm_rt_strbuf_push_str(ptr, ptr) #0
-declare void @dm_strbuf_push_i64(ptr, i64) #0
-declare void @dm_strbuf_push_u64(ptr, i64) #0
-declare void @dm_strbuf_push_i128(ptr, i64, i64) #0
-declare void @dm_strbuf_push_u128(ptr, i64, i64) #0
-declare void @dm_strbuf_push_f64(ptr, double) #0
-declare void @dm_strbuf_push_bool(ptr, i32) #0
-declare void @dm_strbuf_push_char(ptr, i32) #0
-declare void @dm_rt_strbuf_push_byte(ptr, i8) #0
-declare void @dm_rt_strbuf_as_str(ptr, ptr) #4
-declare void @dm_rt_strbuf_freeze(ptr, ptr) #9
-declare void @dm_strbuf_clear(ptr) #7
-declare void @dm_strbuf_drop(ptr) #9
 declare void @dm_rt_array_new(ptr, {sz}) #3
 declare void @dm_rt_array_with_capacity(ptr, {sz}, {sz}) #10
 declare void @dm_array_push(ptr, ptr) #0
@@ -1275,6 +1316,32 @@ declare zeroext i1 @dm_cpu_has_feature(ptr) #5
 declare zeroext i1 @dm_cpu_mask_matches(i64) #5
 declare void @dm_cpu_spin_hint() #0
 declare i64 @dm_cpu_cycles() #0
+declare i64 @dm_gpu_available() #0
+declare i64 @dm_gpu_device_count() #0
+declare i64 @dm_gpu_backend_kind() #0
+declare i64 @dm_gpu_capability_mask() #0
+declare zeroext i1 @dm_gpu_has_capability(ptr) #0
+declare void @dm_gpu_device_name(ptr) #0
+declare void @dm_gpu_backend_name(ptr) #0
+declare i64 @dm_gpu_vram_bytes() #0
+declare i64 @dm_gpu_subgroup_size() #0
+declare ptr @dm_gpu_alloc(i64) #0
+declare void @dm_gpu_free(ptr) #0
+declare void @dm_gpu_copy_h2d(ptr, ptr, i64) #0
+declare void @dm_gpu_copy_d2h(ptr, ptr, i64) #0
+declare void @dm_gpu_copy_d2d(ptr, ptr, i64) #0
+declare void @dm_gpu_memset_zero(ptr, i64) #0
+declare void @dm_gpu_sync() #0
+declare i64 @dm_gpu_launch_kernel(ptr, {sz}, ptr, {sz}, ptr, {sz}, ptr, {sz}, i32, i32, i32, i32, i32, i32, ptr, ptr, {sz}, ptr) #0
+declare i8 @dm_f32_to_f8e4m3(float) #1
+declare float @dm_f8e4m3_to_f32(i8) #1
+declare i8 @dm_f32_to_f8e5m2(float) #1
+declare float @dm_f8e5m2_to_f32(i8) #1
+declare i8 @dm_f32_to_f4e2m1(float) #1
+declare float @dm_f4e2m1_to_f32(i8) #1
+declare i8 @dm_fp4x2_pack(i8, i8) #1
+declare i8 @dm_fp4x2_lo(i8) #1
+declare i8 @dm_fp4x2_hi(i8) #1
 declare void @dm_mem_stream_copy(ptr, ptr, {sz}) #7
 declare void @dm_rt_file_read(ptr, ptr) #0
 declare i32 @dm_rt_file_write(ptr, ptr) #0
@@ -1318,10 +1385,8 @@ declare i1 @dm_rt_env_has(ptr) #0
 declare i1 @dm_rt_str_eq_ci(ptr, ptr) #5
 declare i64 @dm_rt_str_rindex_of_char(ptr, i32) #5
 declare i64 @dm_rt_str_rindex_of_str(ptr, ptr) #5
-declare {sz} @dm_strbuf_len(ptr) #2
 declare void @dm_array_clear(ptr) #4
 declare ptr @dm_string_as_cstr(ptr) #5
-declare ptr @dm_rt_str_to_cstr(ptr, ptr) #10
 declare ptr @dm_rt_str_as_ptr(ptr) #2
 declare void @dm_rt_ffi_from_cstr(ptr, ptr) #10
 declare void @dm_rt_ffi_bytes_from_ptr(ptr, ptr, {sz}) #3
@@ -2114,6 +2179,7 @@ declare void @llvm.assume(i1)"#
             "UInt8" | "U8" | "Byte" => "UInt8",
             "Float" | "Float64" | "F64" => "Float64",
             "Float32" | "F32" => "Float32",
+            "Str" | "StrView" => "StrView",
             _ => name,
         }
     }
@@ -2510,7 +2576,7 @@ declare void @llvm.assume(i1)"#
             | "UInt" | "UInt64" | "U64" | "Size" | "USize" | "UInt32" | "U32"
             | "UInt16" | "U16" | "UInt8" | "U8" | "Byte"
             | "Float" | "Float64" | "F64" | "Float32" | "F32"
-            | "Bool" | "Char" | "String" | "Str" | "Bytes"
+            | "Bool" | "Char" | "String" | "StrView" | "Bytes"
         )
     }
 
@@ -2529,9 +2595,8 @@ declare void @llvm.assume(i1)"#
             "Float32" | "F32" => CgTy::F32,
             "Bool" => CgTy::I1,
             "String" => CgTy::DmString,
-            "Str" => CgTy::DmStr,
+            "StrView" | "Str" => CgTy::DmStr,
             "Bytes" => CgTy::DmBytes,
-            "StringBuf" => CgTy::DmStringBuf,
             "Region" | "Arena" => CgTy::DmRegion,
             "RawPtr" | "Ptr" => CgTy::RawPtr,
             _ => {
@@ -2561,7 +2626,7 @@ declare void @llvm.assume(i1)"#
             CgTy::F32 => Some("Float32"),
             CgTy::I1 => Some("Bool"),
             CgTy::DmString => Some("String"),
-            CgTy::DmStr => Some("Str"),
+            CgTy::DmStr => Some("StrView"),
             CgTy::DmBytes => Some("Bytes"),
             _ => None,
         }
@@ -2703,6 +2768,20 @@ declare void @llvm.assume(i1)"#
                     "Float32" | "F32" => CgTy::F32,
                     "Float16" | "F16" => CgTy::F16,
                     "BFloat16" | "BF16" => CgTy::BF16,
+                    "Float8E4M3" | "F8E4M3" | "FP8" => CgTy::F8E4M3,
+                    "Float8E5M2" | "F8E5M2" => CgTy::F8E5M2,
+                    "Float4E2M1" | "F4E2M1" | "FP4" => CgTy::F4E2M1,
+                    "Float4x2" | "FP4x2" => CgTy::F4x2,
+                    "GpuSlice" | "DeviceSlice" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.lower_type(t, subst)),
+                                _ => None,
+                            })
+                            .unwrap_or(CgTy::F32);
+                        CgTy::GpuSlice(Box::new(inner))
+                    }
                     "u8x16" => CgTy::SimdVec(Box::new(CgTy::U8), 16),
                     "u8x32" => CgTy::SimdVec(Box::new(CgTy::U8), 32),
                     "i8x16" => CgTy::SimdVec(Box::new(CgTy::I8), 16),
@@ -2741,9 +2820,8 @@ declare void @llvm.assume(i1)"#
                     "Bool" => CgTy::I1,
                     "Unit" | "Void" => CgTy::Void,
                     "String" | "Path" => CgTy::DmString,
-                    "Str" => CgTy::DmStr,
+                    "StrView" => CgTy::DmStr,
                     "CStr" | "RawPtr" | "Ptr" => CgTy::RawPtr,
-                    "StringBuf" => CgTy::DmStringBuf,
                     "Bytes" | "Slice" => CgTy::DmBytes,
                     "Region" | "Arena" => CgTy::DmRegion,
                     "TaskScope" => CgTy::TaskScope,
@@ -2871,6 +2949,31 @@ declare void @llvm.assume(i1)"#
     ) -> Result<(), Vec<Diagnostic>> {
         match &item.kind {
             ItemKind::Fn(f) => {
+                if gpu_codegen::is_launchable_gpu_kernel(f) {
+                    if let Some(compiled) = gpu_codegen::compile_gpu_kernel(f) {
+                        let sym_base = sanitize_sym(&compiled.name);
+                        let ptx_glob = gpu_codegen::format_llvm_byte_global(
+                            &format!("__dm_gpu_ptx_{sym_base}"),
+                            &compiled.ptx_bytes,
+                        );
+                        let hsaco_glob = gpu_codegen::format_llvm_byte_global(
+                            &format!("__dm_gpu_hsaco_{sym_base}"),
+                            &compiled.hsaco_bytes,
+                        );
+                        let spv_glob = gpu_codegen::format_llvm_byte_global(
+                            &format!("__dm_gpu_spv_{sym_base}"),
+                            &compiled.spv_bytes,
+                        );
+                        self.globals.push_str(&ptx_glob);
+                        self.globals.push_str(&hsaco_glob);
+                        self.globals.push_str(&spv_glob);
+                        self.outlined_fns.push('\n');
+                        self.outlined_fns.push_str(&compiled.cpu_fallback_ir);
+                        self.outlined_fns.push('\n');
+                        self.gpu_kernels.insert(compiled.name.clone(), compiled);
+                    }
+                    return Ok(());
+                }
                 if !Self::fn_has_yield(f)
                     && !self.fn_has_trait_param(f)
                     && f.generics.is_empty()
@@ -3097,8 +3200,7 @@ declare void @llvm.assume(i1)"#
             | CgTy::FixedArray(_, _)
             | CgTy::DmStr
             | CgTy::DmString
-            | CgTy::DmBytes
-            | CgTy::DmStringBuf => AssumeBaseTy::AggregateWithLen,
+            | CgTy::DmBytes => AssumeBaseTy::AggregateWithLen,
             _ => AssumeBaseTy::Other,
         }
     }
@@ -3109,7 +3211,7 @@ declare void @llvm.assume(i1)"#
         let p = self.opts.target.ptr_bytes();
         let (sz, al) = match ty {
             CgTy::Void => return None,
-            CgTy::I1 | CgTy::I8 | CgTy::U8 => (1, 1),
+            CgTy::I1 | CgTy::I8 | CgTy::U8 | CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 | CgTy::F4x2 => (1, 1),
             CgTy::I16 | CgTy::U16 | CgTy::F16 | CgTy::BF16 => (2, 2),
             CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::F32 | CgTy::Enum(_) => (4, 4),
             CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter => {
@@ -3132,8 +3234,8 @@ declare void @llvm.assume(i1)"#
             }
             CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::TaskScope => (p, p),
             CgTy::TaskHandle(_) => (p * 2, p),
-            CgTy::DmString | CgTy::DmStringBuf => (p * 3, p),
-            CgTy::DmStr | CgTy::DmBytes => (p * 2, p),
+            CgTy::DmString => (p * 3, p),
+            CgTy::DmStr | CgTy::DmBytes | CgTy::GpuSlice(_) => (p * 2, p),
             CgTy::DmArray(_) => (p * 4, p),
             CgTy::DmPool(_) => (p * 5, p),
             CgTy::DmHandle(_) => (8, 4),
@@ -3492,16 +3594,63 @@ declare void @llvm.assume(i1)"#
         let fn_key = owner
             .map(|o| format!("{o}::{}", f.name))
             .unwrap_or_else(|| f.name.clone());
+        let owner_origin = owner.and_then(|o| self.struct_generics_origin.get(o).cloned());
+        let orig_fn_key = match (&owner_origin, owner) {
+            (Some((orig_o, _)), _) => format!("{orig_o}::{}", f.name),
+            (None, Some(o)) => format!("{o}::{}", f.name),
+            (None, None) => f.name.clone(),
+        };
         // Soundness guard (UB #5): monomorphized generic functions/methods MUST NOT inherit
-        // uninstantiated `FnOptInfo` (`nofree`, `memory(none)`, `nosync`, `willreturn`, `readonly`).
+        // `nofree`, `memory(none)`/`memory(read)`, `nosync`, `willreturn`, or `readonly` when
+        // any substituted type parameter is droppable (e.g. `String`, `Array`, `impl Drop`).
+        // When all substituted type parameters are non-droppable Copy types, `drop(T)` is a
+        // compile-time no-op so those template attributes are sound; even for droppable
+        // instantiations, `self_nonnull` and `InlineHint` remain sound.
         let is_generic_or_mono = !subst.is_empty()
             || !f.generics.is_empty()
             || self.fn_has_trait_param(f)
-            || owner.is_some_and(|o| self.struct_generics_origin.contains_key(o));
-        let opt_info: Option<FnOptInfo> = if is_generic_or_mono {
+            || owner_origin.is_some();
+        let opt_info: Option<FnOptInfo> = if !is_generic_or_mono {
+            self.analysis.fn_info.get(&fn_key).cloned()
+        } else if self.fn_has_trait_param(f) {
             None
         } else {
-            self.analysis.fn_info.get(&fn_key).cloned()
+            let mut any_subst_droppable = subst
+                .iter()
+                .any(|(k, t)| k != "Self" && self.is_droppable(t));
+            if !any_subst_droppable {
+                if let Some((_, ref struct_subst)) = owner_origin {
+                    any_subst_droppable = struct_subst
+                        .iter()
+                        .any(|(k, t)| k != "Self" && self.is_droppable(t));
+                }
+            }
+            let base_opt = if any_subst_droppable {
+                self.analysis.fn_info.get(&orig_fn_key).cloned()
+            } else {
+                self.analysis
+                    .copy_mono_fn_info
+                    .get(&orig_fn_key)
+                    .or_else(|| self.analysis.fn_info.get(&orig_fn_key))
+                    .cloned()
+            };
+            base_opt.map(|mut info| {
+                info.noalias_mut_params.clear();
+                info.param_bounds.clear();
+                info.ret_bound = None;
+                info.param_refinements.clear();
+                if any_subst_droppable {
+                    info.purity = Purity::Impure;
+                    info.will_return = false;
+                    info.is_nofree = false;
+                    info.is_nosync = false;
+                    info.readonly_params.clear();
+                    if info.inline_hint == InlineHint::AlwaysInline {
+                        info.inline_hint = InlineHint::InlineHint;
+                    }
+                }
+                info
+            })
         };
         let opt_enabled = self.opts.opt_level != OptLevel::O0;
         let is_verified = f.modifiers.is_verified && f.modifiers.trusted_reason.is_none();
@@ -4190,7 +4339,6 @@ declare void @llvm.assume(i1)"#
     fn is_droppable_inner(&mut self, ty: &CgTy, visiting: &mut HashSet<String>) -> bool {
         match ty {
             CgTy::DmString
-            | CgTy::DmStringBuf
             | CgTy::DmArray(_)
             | CgTy::DmPool(_)
             | CgTy::DmRegion => true,
@@ -4268,9 +4416,6 @@ declare void @llvm.assume(i1)"#
         match ty {
             CgTy::DmString => {
                 writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {ptr})").unwrap();
-            }
-            CgTy::DmStringBuf => {
-                writeln!(self.body_ir, "  call void @dm_strbuf_drop(ptr {ptr})").unwrap();
             }
             CgTy::DmArray(elem) => {
                 if self.is_droppable_inner(elem, visiting) {
@@ -4665,22 +4810,6 @@ declare void @llvm.assume(i1)"#
                 writeln!(
                     self.body_ir,
                     "  call void @dm_rt_string_clone(ptr {dst}, ptr {src})"
-                )
-                .unwrap();
-            }
-            CgTy::DmStringBuf => {
-                writeln!(self.body_ir, "  call void @dm_rt_strbuf_new(ptr {dst})").unwrap();
-                let view = self.alloc_agg(&CgTy::DmStr);
-                writeln!(
-                    self.body_ir,
-                    "  call void @dm_rt_strbuf_as_str(ptr {}, ptr {src})",
-                    view.reg
-                )
-                .unwrap();
-                writeln!(
-                    self.body_ir,
-                    "  call void @dm_rt_strbuf_push_str(ptr {dst}, ptr {})",
-                    view.reg
                 )
                 .unwrap();
             }
@@ -5100,6 +5229,18 @@ declare void @llvm.assume(i1)"#
     }
 
     fn materialize_return_val(&mut self, expr: &Expr, val: Val, fctx: &mut FnEmitCtx) -> Val {
+        let target_ret_ty = fctx
+            .inline_ret_stack
+            .last()
+            .map(|f| &f.ret_ty)
+            .unwrap_or(&fctx.ret_ty);
+        // When returning a non-droppable borrowed view (e.g. `StrView`, `Bytes`, `Option[StrView]`)
+        // coerced from a `String` (such as `@field` on `self` or a borrowed `s: String` param),
+        // NEVER clone into a callee-local stack alloca: cloning an SSO `String` onto the callee's
+        // stack produces a dangling `StrView` pointer on return (and leaks heap strings).
+        if !self.is_droppable(target_ret_ty) && matches!(val.ty, CgTy::DmString) {
+            return val;
+        }
         if self.is_droppable(&val.ty)
             && !self.contains_custom_drop(&val.ty)
             && !self.expr_produces_fresh_owned(expr, fctx)
@@ -5371,7 +5512,14 @@ declare void @llvm.assume(i1)"#
                     if !fctx.locals.contains_key(bname)
                         && (matches!(
                             bname.as_str(),
-                            "File" | "Math" | "Env" | "Ffi" | "StringBuf" | "Array" | "Pool"
+                            "File"
+                                | "Math"
+                                | "Env"
+                                | "Ffi"
+                                | "Gpu"
+                                | "String"
+                                | "Array"
+                                | "Pool"
                         ) || self.structs.contains_key(bname)
                             || self.generic_structs.contains_key(bname)
                             || self.extern_fns.contains_key(&(bname.clone(), field.clone())))
@@ -5478,6 +5626,9 @@ declare void @llvm.assume(i1)"#
                     })
                     .unwrap_or(true)
             }),
+            ExprKind::Binary {
+                op: BinOp::Shl, ..
+            } => false,
             ExprKind::StringLit(_)
             | ExprKind::InterpolatedString(_)
             | ExprKind::ArrayLit(_)
@@ -5736,7 +5887,7 @@ declare void @llvm.assume(i1)"#
                 reg: "zeroinitializer".to_string(),
                 ty: ty.clone(),
             }
-        } else if ty.is_float() {
+        } else if ty.is_float() && !ty.is_sub16_float() {
             Val {
                 reg: "0.0".to_string(),
                 ty: ty.clone(),
@@ -5838,14 +5989,23 @@ declare void @llvm.assume(i1)"#
                 let fresh = self.expr_produces_fresh_owned(value, fctx);
                 let assign_exp = match target {
                     AssignTarget::Expr(lhs) if *op == AssignOp::Assign => {
-                        if let ExprKind::Ident(name) = &lhs.kind {
+                        let ident_name = match &lhs.kind {
+                            ExprKind::Ident(name) => Some(name),
+                            ExprKind::Unary {
+                                op: UnaryOp::Mut,
+                                expr: inner,
+                            } => match &inner.kind {
+                                ExprKind::Ident(name) => Some(name),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        ident_name.and_then(|name| {
                             fctx.narrowed_option_origins
                                 .get(name)
                                 .or_else(|| fctx.locals.get(name))
                                 .map(|s| s.ty.clone())
-                        } else {
-                            None
-                        }
+                        })
                     }
                     _ => None,
                 };
@@ -6033,7 +6193,16 @@ declare void @llvm.assume(i1)"#
                         }
                     }
                     AssignTarget::Expr(lhs) => {
-                        match (&lhs.kind, op) {
+                        let eff_lhs = match &lhs.kind {
+                            ExprKind::Unary {
+                                op: UnaryOp::Mut,
+                                expr: inner,
+                            } if *op == AssignOp::Assign && matches!(inner.kind, ExprKind::Ident(_)) => {
+                                inner.as_ref()
+                            }
+                            _ => lhs,
+                        };
+                        match (&eff_lhs.kind, op) {
                             (ExprKind::Ident(name), AssignOp::Assign) => {
                                 if name == "_" {
                                     // Wildcard discard `_ = expr`: NEVER bind `_` into `fctx.locals`
@@ -7961,6 +8130,30 @@ declare void @llvm.assume(i1)"#
                         reg: val.to_string(),
                         ty: CgTy::I128,
                     }
+                } else if raw.ends_with("_f8e4m3")
+                    || raw.ends_with("_f8")
+                    || raw.ends_with("_f8e5m2")
+                    || raw.ends_with("_f4e2m1")
+                    || raw.ends_with("_f4")
+                {
+                    let (body, ty, rt_fn) = if let Some(b) = raw.strip_suffix("_f8e5m2") {
+                        (b, CgTy::F8E5M2, "@dm_f32_to_f8e5m2")
+                    } else if let Some(b) =
+                        raw.strip_suffix("_f8e4m3").or_else(|| raw.strip_suffix("_f8"))
+                    {
+                        (b, CgTy::F8E4M3, "@dm_f32_to_f8e4m3")
+                    } else {
+                        let b = raw
+                            .strip_suffix("_f4e2m1")
+                            .or_else(|| raw.strip_suffix("_f4"))
+                            .unwrap_or(raw);
+                        (b, CgTy::F4E2M1, "@dm_f32_to_f4e2m1")
+                    };
+                    let fv = body.replace('_', "").parse::<f32>().unwrap_or(0.0);
+                    let fhex = format!("0x{:016X}", (fv as f64).to_bits());
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = call i8 {rt_fn}(float {fhex})").unwrap();
+                    Val { reg: t, ty }
                 } else if raw.ends_with("_f16") || raw.ends_with("_bf16") {
                     let is_bf16 = raw.ends_with("_bf16");
                     let body = raw
@@ -8026,6 +8219,31 @@ declare void @llvm.assume(i1)"#
                 }
             }
             ExprKind::FloatLit(raw) => {
+                if raw.ends_with("_f8e5m2")
+                    || raw.ends_with("_f8e4m3")
+                    || raw.ends_with("_f8")
+                    || raw.ends_with("_f4e2m1")
+                    || raw.ends_with("_f4")
+                {
+                    let (body, ty, rt_fn) = if let Some(b) = raw.strip_suffix("_f8e5m2") {
+                        (b, CgTy::F8E5M2, "@dm_f32_to_f8e5m2")
+                    } else if let Some(b) =
+                        raw.strip_suffix("_f8e4m3").or_else(|| raw.strip_suffix("_f8"))
+                    {
+                        (b, CgTy::F8E4M3, "@dm_f32_to_f8e4m3")
+                    } else {
+                        let b = raw
+                            .strip_suffix("_f4e2m1")
+                            .or_else(|| raw.strip_suffix("_f4"))
+                            .unwrap_or(raw);
+                        (b, CgTy::F4E2M1, "@dm_f32_to_f4e2m1")
+                    };
+                    let fv = body.replace('_', "").parse::<f32>().unwrap_or(0.0);
+                    let fhex = format!("0x{:016X}", (fv as f64).to_bits());
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = call i8 {rt_fn}(float {fhex})").unwrap();
+                    return Val { reg: t, ty };
+                }
                 if let Some(b) = raw.strip_suffix("_bf16") {
                     let clean = b.replace('_', "");
                     let dv = clean.parse::<f64>().unwrap_or(0.0);
@@ -8109,16 +8327,9 @@ declare void @llvm.assume(i1)"#
                 out
             }
             ExprKind::InterpolatedString(parts) => {
-                let buf = self.alloc_agg(&CgTy::DmStringBuf);
-                writeln!(self.body_ir, "  call void @dm_rt_strbuf_new(ptr {})", buf.reg).unwrap();
-                self.emit_push_interp_parts(&buf.reg, parts, fctx);
                 let out = self.alloc_agg(&CgTy::DmString);
-                writeln!(
-                    self.body_ir,
-                    "  call void @dm_rt_strbuf_freeze(ptr {}, ptr {})",
-                    out.reg, buf.reg
-                )
-                .unwrap();
+                writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {})", out.reg).unwrap();
+                self.emit_string_push_interp_parts(&out.reg, parts, fctx);
                 out
             }
             ExprKind::Ident(name) => {
@@ -8580,7 +8791,10 @@ declare void @llvm.assume(i1)"#
                 UnaryOp::Neg => {
                     let v = self.emit_expr(inner, fctx);
                     let t = self.fresh_tmp();
-                    if v.ty.is_float() {
+                    if v.ty.is_sub16_float() {
+                        let sign_mask = if matches!(v.ty, CgTy::F4E2M1) { 8 } else { 128 };
+                        writeln!(self.body_ir, "  {t} = xor i8 {}, {sign_mask}", v.reg).unwrap();
+                    } else if v.ty.is_float() {
                         writeln!(
                             self.body_ir,
                             "  {t} = fneg {} {}",
@@ -8726,19 +8940,36 @@ declare void @llvm.assume(i1)"#
                     writeln!(self.body_ir, "{end_lbl}:").unwrap();
                     return self.load_slot(&res_slot);
                 }
-                // Fused `StringBuf << "<li>#{x}</li>"` (zero temp String allocations!)
+                // Fused `String << "<li>#{x}</li>"` (zero temp allocations, supports chaining!)
                 if *op == BinOp::Shl {
-                    if let Some((bptr, CgTy::DmStringBuf)) = self.emit_lvalue_ptr(left, fctx) {
+                    if let Some((sptr, CgTy::DmString)) = self.emit_lvalue_ptr(left, fctx) {
                         if let ExprKind::InterpolatedString(parts) = &right.kind {
-                            self.emit_push_interp_parts(&bptr, parts, fctx);
+                            self.emit_string_push_interp_parts(&sptr, parts, fctx);
                         } else {
                             let rv = self.emit_expr(right, fctx);
-                            self.emit_strbuf_push_val(&bptr, rv);
+                            self.emit_string_push_val(&sptr, rv.clone());
+                            self.drop_if_fresh_temp_string(right, &rv, fctx);
                         }
                         return Val {
-                            reg: bptr,
-                            ty: CgTy::DmStringBuf,
+                            reg: sptr,
+                            ty: CgTy::DmString,
                         };
+                    }
+                    // Handle chained `s << a << b` where `left` is itself a `Shl` returning `DmString`
+                    if matches!(left.kind, ExprKind::Binary { op: BinOp::Shl, .. }) {
+                        let lv = self.emit_expr(left, fctx);
+                        if matches!(lv.ty, CgTy::DmString) {
+                            if let ExprKind::InterpolatedString(parts) = &right.kind {
+                                self.emit_string_push_interp_parts(&lv.reg, parts, fctx);
+                            } else {
+                                let rv = self.emit_expr(right, fctx);
+                                self.emit_string_push_val(&lv.reg, rv.clone());
+                                self.drop_if_fresh_temp_string(right, &rv, fctx);
+                            }
+                            return lv;
+                        }
+                        let rv = self.emit_expr(right, fctx);
+                        return self.emit_binop(*op, lv, rv);
                     }
                 }
                 let lv = self.emit_expr(left, fctx);
@@ -8838,6 +9069,9 @@ declare void @llvm.assume(i1)"#
                     if tname == "Cpu" {
                         return self.emit_cpu_call(field, &[], fctx);
                     }
+                    if tname == "Gpu" {
+                        return self.emit_gpu_call(field, &[], fctx);
+                    }
                     if let Some(vty) = Self::simd_vec_alias_cgty(&tname) {
                         return self.emit_simd_vec_static_call(&vty, field, &[], fctx);
                     }
@@ -8880,7 +9114,7 @@ declare void @llvm.assume(i1)"#
                         }
                     }
                 }
-                // Check static constructor `StringBuf.new`, `Array[T].new`, `Pool[T].new`
+                // Check static constructor `String.new`, `Array[T].new`, `Pool[T].new`
                 if field == "new" {
                     if let Some(v) = self.try_emit_type_constructor(base, &[], fctx) {
                         return v;
@@ -9095,8 +9329,30 @@ declare void @llvm.assume(i1)"#
                 fctx.saturating_mode = prev_sat;
                 last
             }
+            ExprKind::FastMathBlock { body } => {
+                let prev_fm = self.in_fast_math;
+                self.in_fast_math = true;
+                let mut last = Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::Void,
+                };
+                for (i, s) in body.iter().enumerate() {
+                    if i + 1 == body.len() {
+                        if let StmtKind::Expr(e) = &s.kind {
+                            last = self.emit_expr(e, fctx);
+                            continue;
+                        }
+                    }
+                    self.emit_stmt(s, fctx);
+                }
+                self.in_fast_math = prev_fm;
+                last
+            }
             ExprKind::DispatchCpu { arms, fallback } => {
                 self.emit_dispatch_cpu(arms, fallback, fctx)
+            }
+            ExprKind::DispatchGpu { arms, fallback } => {
+                self.emit_dispatch_gpu(arms, fallback, fctx)
             }
             _ => Val {
                 reg: "0".to_string(),
@@ -9105,33 +9361,124 @@ declare void @llvm.assume(i1)"#
         }
     }
 
-    fn emit_push_interp_parts(&mut self, buf_ptr: &str, parts: &[StringPart], fctx: &mut FnEmitCtx) {
+    fn is_fresh_unowned_string_expr(&self, expr: &Expr, fctx: &FnEmitCtx) -> bool {
+        match &expr.kind {
+            ExprKind::InterpolatedString(_) => true,
+            ExprKind::Binary { op: BinOp::Add, .. } => true,
+            ExprKind::Call { callee, args, .. } => {
+                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if matches!(field.as_str(), "first" | "last") {
+                        return false;
+                    }
+                    if matches!(field.as_str(), "unwrap" | "unwrap_err") {
+                        return self.is_fresh_unowned_string_expr(base, fctx);
+                    }
+                    if field == "unwrap_or" {
+                        return self.is_fresh_unowned_string_expr(base, fctx)
+                            && args
+                                .first()
+                                .is_some_and(|a| self.is_fresh_unowned_string_expr(&a.value, fctx));
+                    }
+                }
+                true
+            }
+            ExprKind::FieldAccess {
+                base,
+                field,
+                safe_nav,
+            } => {
+                if matches!(field.as_str(), "first" | "last") {
+                    return false;
+                }
+                if matches!(field.as_str(), "unwrap" | "unwrap_err") {
+                    return self.is_fresh_unowned_string_expr(base, fctx);
+                }
+                if matches!(
+                    field.as_str(),
+                    "new" | "to_string" | "clone" | "upcase" | "downcase" | "freeze"
+                ) {
+                    return true;
+                }
+                if !*safe_nav && self.infer_lvalue_cgty(expr, fctx).is_some() {
+                    return false;
+                }
+                if let ExprKind::Ident(bname) = &base.kind {
+                    if !fctx.locals.contains_key(bname)
+                        && (matches!(
+                            bname.as_str(),
+                            "File"
+                                | "Math"
+                                | "Env"
+                                | "Ffi"
+                                | "Gpu"
+                                | "String"
+                                | "Array"
+                                | "Pool"
+                        ) || self.structs.contains_key(bname)
+                            || self.generic_structs.contains_key(bname)
+                            || self.extern_fns.contains_key(&(bname.clone(), field.clone())))
+                    {
+                        return true;
+                    }
+                }
+                !*safe_nav
+            }
+            ExprKind::Ident(name) => {
+                !fctx.locals.contains_key(name)
+                    && (self.fn_metas.contains_key(name)
+                        || self
+                            .module_fn_metas
+                            .contains_key(&(self.current_module.clone(), name.clone()))
+                        || fctx.owner.as_ref().is_some_and(|o| {
+                            self.method_metas.contains_key(&(o.clone(), name.clone()))
+                                || self.struct_generics_origin.contains_key(o)
+                        }))
+            }
+            _ => false,
+        }
+    }
+
+    fn drop_if_fresh_temp_string(&mut self, expr: &Expr, val: &Val, fctx: &FnEmitCtx) {
+        if matches!(val.ty, CgTy::DmString) && self.is_fresh_unowned_string_expr(expr, fctx) {
+            writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {})", val.reg).unwrap();
+        }
+    }
+
+    fn emit_string_push_interp_parts(
+        &mut self,
+        str_ptr: &str,
+        parts: &[StringPart],
+        fctx: &mut FnEmitCtx,
+    ) {
         for part in parts {
             match part {
                 StringPart::Literal(lit) => {
-                    let s = self.make_static_str(lit);
-                    writeln!(
-                        self.body_ir,
-                        "  call void @dm_rt_strbuf_push_str(ptr {buf_ptr}, ptr {})",
-                        s.reg
-                    )
-                    .unwrap();
+                    if !lit.is_empty() {
+                        let s = self.make_static_str(lit);
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_rt_string_push_str(ptr {str_ptr}, ptr {})",
+                            s.reg
+                        )
+                        .unwrap();
+                    }
                 }
                 StringPart::Expr(e) => {
                     let v = self.emit_expr(e, fctx);
-                    self.emit_strbuf_push_val(buf_ptr, v);
+                    self.emit_string_push_val(str_ptr, v.clone());
+                    self.drop_if_fresh_temp_string(e, &v, fctx);
                 }
             }
         }
     }
 
-    fn emit_strbuf_push_val(&mut self, buf_ptr: &str, v: Val) {
+    fn emit_string_push_val(&mut self, str_ptr: &str, v: Val) {
         match v.ty {
             CgTy::DmString => {
                 let sv = self.string_to_str(&v);
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_rt_strbuf_push_str(ptr {buf_ptr}, ptr {})",
+                    "  call void @dm_rt_string_push_str(ptr {str_ptr}, ptr {})",
                     sv.reg
                 )
                 .unwrap();
@@ -9139,30 +9486,15 @@ declare void @llvm.assume(i1)"#
             CgTy::DmStr | CgTy::DmBytes => {
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_rt_strbuf_push_str(ptr {buf_ptr}, ptr {})",
+                    "  call void @dm_rt_string_push_str(ptr {str_ptr}, ptr {})",
                     v.reg
-                )
-                .unwrap();
-            }
-            CgTy::DmStringBuf => {
-                let sv = self.alloc_agg(&CgTy::DmStr);
-                writeln!(
-                    self.body_ir,
-                    "  call void @dm_rt_strbuf_as_str(ptr {}, ptr {})",
-                    sv.reg, v.reg
-                )
-                .unwrap();
-                writeln!(
-                    self.body_ir,
-                    "  call void @dm_rt_strbuf_push_str(ptr {buf_ptr}, ptr {})",
-                    sv.reg
                 )
                 .unwrap();
             }
             CgTy::Char => {
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_strbuf_push_char(ptr {buf_ptr}, i32 {})",
+                    "  call void @dm_rt_string_push_char(ptr {str_ptr}, i32 {})",
                     v.reg
                 )
                 .unwrap();
@@ -9172,15 +9504,21 @@ declare void @llvm.assume(i1)"#
                 writeln!(self.body_ir, "  {z} = zext i1 {} to i32", v.reg).unwrap();
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_strbuf_push_bool(ptr {buf_ptr}, i32 {z})"
+                    "  call void @dm_rt_string_push_bool(ptr {str_ptr}, i32 {z})"
                 )
                 .unwrap();
             }
-            CgTy::F16 | CgTy::BF16 | CgTy::F32 | CgTy::F64 => {
+            CgTy::F16
+            | CgTy::BF16
+            | CgTy::F8E4M3
+            | CgTy::F8E5M2
+            | CgTy::F4E2M1
+            | CgTy::F32
+            | CgTy::F64 => {
                 let fv = self.coerce_val(v, &CgTy::F64);
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_strbuf_push_f64(ptr {buf_ptr}, double {})",
+                    "  call void @dm_rt_string_push_f64(ptr {str_ptr}, double {})",
                     fv.reg
                 )
                 .unwrap();
@@ -9194,7 +9532,7 @@ declare void @llvm.assume(i1)"#
                 writeln!(self.body_ir, "  {hi} = trunc i128 {shr} to i64").unwrap();
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_strbuf_push_u128(ptr {buf_ptr}, i64 {lo}, i64 {hi})"
+                    "  call void @dm_rt_string_push_u128(ptr {str_ptr}, i64 {lo}, i64 {hi})"
                 )
                 .unwrap();
             }
@@ -9207,7 +9545,7 @@ declare void @llvm.assume(i1)"#
                 writeln!(self.body_ir, "  {hi} = trunc i128 {shr} to i64").unwrap();
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_strbuf_push_i128(ptr {buf_ptr}, i64 {lo}, i64 {hi})"
+                    "  call void @dm_rt_string_push_i128(ptr {str_ptr}, i64 {lo}, i64 {hi})"
                 )
                 .unwrap();
             }
@@ -9215,7 +9553,7 @@ declare void @llvm.assume(i1)"#
                 let uv = self.coerce_val(v, &CgTy::U64);
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_strbuf_push_u64(ptr {buf_ptr}, i64 {})",
+                    "  call void @dm_rt_string_push_u64(ptr {str_ptr}, i64 {})",
                     uv.reg
                 )
                 .unwrap();
@@ -9224,12 +9562,39 @@ declare void @llvm.assume(i1)"#
                 let iv = self.coerce_val(v, &CgTy::I64);
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_strbuf_push_i64(ptr {buf_ptr}, i64 {})",
+                    "  call void @dm_rt_string_push_i64(ptr {str_ptr}, i64 {})",
                     iv.reg
                 )
                 .unwrap();
             }
         }
+    }
+
+    fn wrap_i64_index_option(&mut self, idx_reg: &str) -> Val {
+        let opt_ty = CgTy::Option(Box::new(CgTy::I64));
+        let opt_ll = opt_ty.llvm_name(self.opts.target);
+        let out = self.alloc_agg(&opt_ty);
+        let found = self.fresh_tmp();
+        let tag = self.fresh_tmp();
+        let tgep = self.fresh_tmp();
+        let vgep = self.fresh_tmp();
+        writeln!(self.body_ir, "  {found} = icmp sge i64 {idx_reg}, 0").unwrap();
+        writeln!(self.body_ir, "  {tag} = zext i1 {found} to i8").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {tgep} = getelementptr inbounds {opt_ll}, ptr {}, i32 0, i32 0",
+            out.reg
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  store i8 {tag}, ptr {tgep}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {vgep} = getelementptr inbounds {opt_ll}, ptr {}, i32 0, i32 1",
+            out.reg
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  store i64 {idx_reg}, ptr {vgep}").unwrap();
+        out
     }
 
     fn make_static_str(&mut self, lit: &str) -> Val {
@@ -9263,16 +9628,6 @@ declare void @llvm.assume(i1)"#
                 writeln!(
                     self.body_ir,
                     "  call void @dm_rt_string_as_str(ptr {}, ptr {})",
-                    out.reg, v.reg
-                )
-                .unwrap();
-                out
-            }
-            CgTy::DmStringBuf => {
-                let out = self.alloc_agg(&CgTy::DmStr);
-                writeln!(
-                    self.body_ir,
-                    "  call void @dm_rt_strbuf_as_str(ptr {}, ptr {})",
                     out.reg, v.reg
                 )
                 .unwrap();
@@ -9616,10 +9971,18 @@ declare void @llvm.assume(i1)"#
 
         // Float arithmetic & comparisons
         if lv.ty.is_float() || rv.ty.is_float() {
-            let f_ty = if lv.ty == rv.ty && lv.ty.is_float() {
+            let orig_target = if lv.ty == rv.ty && lv.ty.is_float() {
                 lv.ty.clone()
             } else if lv.ty.is_float() && rv.ty.is_float() {
-                if lv.ty.float_bits() >= rv.ty.float_bits() && !matches!((&lv.ty, &rv.ty), (CgTy::F16, CgTy::BF16) | (CgTy::BF16, CgTy::F16)) {
+                if lv.ty.float_bits() >= rv.ty.float_bits()
+                    && !matches!(
+                        (&lv.ty, &rv.ty),
+                        (CgTy::F16, CgTy::BF16)
+                            | (CgTy::BF16, CgTy::F16)
+                            | (CgTy::F8E4M3, CgTy::F8E5M2)
+                            | (CgTy::F8E5M2, CgTy::F8E4M3)
+                    )
+                {
                     lv.ty.clone()
                 } else if rv.ty.float_bits() > lv.ty.float_bits() {
                     rv.ty.clone()
@@ -9631,27 +9994,37 @@ declare void @llvm.assume(i1)"#
             } else {
                 rv.ty.clone()
             };
-            let f_ll = f_ty.llvm_name(self.opts.target);
-            let l = self.coerce_val(lv, &f_ty);
-            let r = self.coerce_val(rv, &f_ty);
+            // Sub-16-bit floats (FP8 / FP4) compute in F32 register and round back
+            let compute_ty = if orig_target.is_sub16_float() {
+                CgTy::F32
+            } else {
+                orig_target.clone()
+            };
+            let f_ll = compute_ty.llvm_name(self.opts.target);
+            let l = self.coerce_val(lv, &compute_ty);
+            let r = self.coerce_val(rv, &compute_ty);
             let t = self.fresh_tmp();
             let fmf = self.fmf();
             let (instr, res_ty) = match op {
-                BinOp::Add => (format!("fadd {fmf}{f_ll}"), f_ty),
-                BinOp::Sub => (format!("fsub {fmf}{f_ll}"), f_ty),
-                BinOp::Mul => (format!("fmul {fmf}{f_ll}"), f_ty),
-                BinOp::Div => (format!("fdiv {fmf}{f_ll}"), f_ty),
-                BinOp::Rem => (format!("frem {fmf}{f_ll}"), f_ty),
+                BinOp::Add => (format!("fadd {fmf}{f_ll}"), compute_ty.clone()),
+                BinOp::Sub => (format!("fsub {fmf}{f_ll}"), compute_ty.clone()),
+                BinOp::Mul => (format!("fmul {fmf}{f_ll}"), compute_ty.clone()),
+                BinOp::Div => (format!("fdiv {fmf}{f_ll}"), compute_ty.clone()),
+                BinOp::Rem => (format!("frem {fmf}{f_ll}"), compute_ty.clone()),
                 BinOp::Eq => (format!("fcmp {fmf}oeq {f_ll}"), CgTy::I1),
                 BinOp::Ne => (format!("fcmp {fmf}une {f_ll}"), CgTy::I1),
                 BinOp::Lt => (format!("fcmp {fmf}olt {f_ll}"), CgTy::I1),
                 BinOp::Le => (format!("fcmp {fmf}ole {f_ll}"), CgTy::I1),
                 BinOp::Gt => (format!("fcmp {fmf}ogt {f_ll}"), CgTy::I1),
                 BinOp::Ge => (format!("fcmp {fmf}oge {f_ll}"), CgTy::I1),
-                _ => (format!("fadd {fmf}{f_ll}"), f_ty),
+                _ => (format!("fadd {fmf}{f_ll}"), compute_ty.clone()),
             };
             writeln!(self.body_ir, "  {t} = {instr} {}, {}", l.reg, r.reg).unwrap();
-            return Val { reg: t, ty: res_ty };
+            let out = Val { reg: t, ty: res_ty };
+            if orig_target.is_sub16_float() && out.ty.is_float() {
+                return self.coerce_val(out, &orig_target);
+            }
+            return out;
         }
 
         // Integer arithmetic & comparisons
@@ -11336,6 +11709,10 @@ declare void @llvm.assume(i1)"#
                     "Mem" => return self.emit_mem_call(field, type_args, args, fctx),
                     "Atomic" => return self.emit_atomic_call(field, args, fctx),
                     "Cpu" => return self.emit_cpu_call(field, args, fctx),
+                    "Gpu" => return self.emit_gpu_call(field, args, fctx),
+                    "Float4x2" | "FP4x2" if field == "pack" => {
+                        return self.emit_gpu_call("fp4x2_pack", args, fctx);
+                    }
                     "CryptoHw" => return self.emit_crypto_hw_call(field, args, fctx),
                     _ => {
                         if let Some(vty) = Self::simd_vec_alias_cgty(bname) {
@@ -11460,7 +11837,7 @@ declare void @llvm.assume(i1)"#
                     }
                 }
             }
-            // Constructors: `Struct.new(...)`, `Box.new(...)`, `StringBuf.with_capacity(...)`, `Array[T].new`, `Pool[T].new`, `FixedArray.filled(v)`
+            // Constructors: `Struct.new(...)`, `Box.new(...)`, `String.with_capacity(...)`, `Array[T].new`, `Pool[T].new`, `FixedArray.filled(v)`
             if matches!(field.as_str(), "new" | "with_capacity" | "filled") {
                 if let Some(v) = self.try_emit_type_constructor(base, args, fctx) {
                     return v;
@@ -12687,6 +13064,522 @@ declare void @llvm.assume(i1)"#
                     reg: "0".to_string(),
                     ty: CgTy::Void,
                 }
+            }
+            _ => Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            },
+        }
+    }
+
+    fn emit_dispatch_gpu(
+        &mut self,
+        arms: &[GpuDispatchArm],
+        fallback: &[Stmt],
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let mask_reg = self.fresh_tmp();
+        writeln!(self.body_ir, "  {mask_reg} = call i64 @dm_gpu_capability_mask()").unwrap();
+
+        let mut res_ty = fctx.expected_ty.clone().unwrap_or(CgTy::Void);
+        if matches!(res_ty, CgTy::Void) {
+            let mut env_types = HashMap::new();
+            for (k, v) in &fctx.locals {
+                env_types.insert(k.clone(), v.ty.clone());
+            }
+            for stmts in std::iter::once(fallback).chain(arms.iter().map(|a| a.body.as_slice())) {
+                if let Some(Stmt {
+                    kind: StmtKind::Expr(e),
+                    ..
+                }) = stmts.last()
+                {
+                    if let Some(t) =
+                        self.infer_expr_cgty(e, &env_types, &fctx.subst, fctx.owner.as_deref())
+                    {
+                        if !matches!(t, CgTy::Void) {
+                            res_ty = t;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let has_res = !matches!(res_ty, CgTy::Void);
+        let res_slot = if has_res {
+            let zv = self.zero_val(&res_ty);
+            Some(self.alloc_and_init_slot(&zv))
+        } else {
+            None
+        };
+        let end_lbl = self.fresh_lbl("dgpu_end");
+
+        for arm in arms {
+            let mut req_mask: u64 = 0;
+            for cap in &arm.capabilities {
+                if let Some(bit) = gpu_capability_bit(cap) {
+                    req_mask |= bit;
+                }
+            }
+            let arm_lbl = self.fresh_lbl("dgpu_arm");
+            let next_lbl = self.fresh_lbl("dgpu_next");
+            let masked = self.fresh_tmp();
+            let cond = self.fresh_tmp();
+            writeln!(self.body_ir, "  {masked} = and i64 {mask_reg}, {}", req_mask as i64).unwrap();
+            writeln!(self.body_ir, "  {cond} = icmp eq i64 {masked}, {}", req_mask as i64).unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {cond}, label %{arm_lbl}, label %{next_lbl}"
+            )
+            .unwrap();
+
+            writeln!(self.body_ir, "{arm_lbl}:").unwrap();
+            fctx.terminated = false;
+            let mut arm_val = Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            };
+            for (si, s) in arm.body.iter().enumerate() {
+                if si + 1 == arm.body.len() {
+                    if let StmtKind::Expr(e) = &s.kind {
+                        arm_val = self.emit_expr(e, fctx);
+                        continue;
+                    }
+                }
+                self.emit_stmt(s, fctx);
+            }
+            if !fctx.terminated {
+                if let Some(ref rs) = res_slot {
+                    let cv = self.coerce_val(arm_val, &res_ty);
+                    self.store_into_ptr(&rs.ptr, &cv);
+                }
+                writeln!(self.body_ir, "  br label %{end_lbl}").unwrap();
+            }
+            fctx.terminated = false;
+            writeln!(self.body_ir, "{next_lbl}:").unwrap();
+        }
+
+        let mut fb_val = Val {
+            reg: "0".to_string(),
+            ty: CgTy::Void,
+        };
+        for (si, s) in fallback.iter().enumerate() {
+            if si + 1 == fallback.len() {
+                if let StmtKind::Expr(e) = &s.kind {
+                    fb_val = self.emit_expr(e, fctx);
+                    continue;
+                }
+            }
+            self.emit_stmt(s, fctx);
+        }
+        if !fctx.terminated {
+            if let Some(ref rs) = res_slot {
+                let cv = self.coerce_val(fb_val, &res_ty);
+                self.store_into_ptr(&rs.ptr, &cv);
+            }
+            writeln!(self.body_ir, "  br label %{end_lbl}").unwrap();
+        }
+        fctx.terminated = false;
+        writeln!(self.body_ir, "{end_lbl}:").unwrap();
+
+        if let Some(rs) = res_slot {
+            self.load_slot(&rs)
+        } else {
+            Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            }
+        }
+    }
+
+    fn emit_gpu_call(&mut self, method: &str, args: &[Arg], fctx: &mut FnEmitCtx) -> Val {
+        match method {
+            "available?" => {
+                let r = self.fresh_tmp();
+                let b = self.fresh_tmp();
+                writeln!(self.body_ir, "  {r} = call i64 @dm_gpu_available()").unwrap();
+                writeln!(self.body_ir, "  {b} = icmp ne i64 {r}, 0").unwrap();
+                Val { reg: b, ty: CgTy::I1 }
+            }
+            "device_count" => {
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i64 @dm_gpu_device_count()").unwrap();
+                Val { reg: t, ty: CgTy::I64 }
+            }
+            "backend_kind" => {
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i64 @dm_gpu_backend_kind()").unwrap();
+                Val { reg: t, ty: CgTy::I64 }
+            }
+            "capability_mask" => {
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i64 @dm_gpu_capability_mask()").unwrap();
+                Val { reg: t, ty: CgTy::U64 }
+            }
+            "has_capability?" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let sv = self.string_to_str(&v);
+                let t = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {t} = call zeroext i1 @dm_gpu_has_capability(ptr {})",
+                    sv.reg
+                )
+                .unwrap();
+                self.drop_if_fresh_temp_string(&args[0].value, &v, fctx);
+                Val { reg: t, ty: CgTy::I1 }
+            }
+            "device_name" => {
+                let out = self.alloc_agg(&CgTy::DmString);
+                writeln!(self.body_ir, "  call void @dm_gpu_device_name(ptr {})", out.reg).unwrap();
+                out
+            }
+            "backend_name" => {
+                let out = self.alloc_agg(&CgTy::DmString);
+                writeln!(self.body_ir, "  call void @dm_gpu_backend_name(ptr {})", out.reg).unwrap();
+                out
+            }
+            "vram_bytes" => {
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i64 @dm_gpu_vram_bytes()").unwrap();
+                Val { reg: t, ty: CgTy::U64 }
+            }
+            "subgroup_size" => {
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i64 @dm_gpu_subgroup_size()").unwrap();
+                Val { reg: t, ty: CgTy::I64 }
+            }
+            "alloc_bytes" if !args.is_empty() => {
+                let n = self.emit_expr(&args[0].value, fctx);
+                let n64 = self.coerce_val(n, &CgTy::I64);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call ptr @dm_gpu_alloc(i64 {})", n64.reg).unwrap();
+                Val { reg: t, ty: CgTy::RawPtr }
+            }
+            "free!" if !args.is_empty() => {
+                let p = self.emit_expr(&args[0].value, fctx);
+                let pp = self.coerce_val(p, &CgTy::RawPtr);
+                writeln!(self.body_ir, "  call void @dm_gpu_free(ptr {})", pp.reg).unwrap();
+                Val { reg: "0".into(), ty: CgTy::Void }
+            }
+            "copy_h2d!" if args.len() >= 3 => {
+                let d = self.emit_expr(&args[0].value, fctx);
+                let s = self.emit_expr(&args[1].value, fctx);
+                let n = self.emit_expr(&args[2].value, fctx);
+                let dp = self.coerce_val(d, &CgTy::RawPtr);
+                let sp = self.coerce_val(s, &CgTy::RawPtr);
+                let n64 = self.coerce_val(n, &CgTy::I64);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_gpu_copy_h2d(ptr {}, ptr {}, i64 {})",
+                    dp.reg, sp.reg, n64.reg
+                )
+                .unwrap();
+                Val { reg: "0".into(), ty: CgTy::Void }
+            }
+            "copy_d2h!" if args.len() >= 3 => {
+                let d = self.emit_expr(&args[0].value, fctx);
+                let s = self.emit_expr(&args[1].value, fctx);
+                let n = self.emit_expr(&args[2].value, fctx);
+                let dp = self.coerce_val(d, &CgTy::RawPtr);
+                let sp = self.coerce_val(s, &CgTy::RawPtr);
+                let n64 = self.coerce_val(n, &CgTy::I64);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_gpu_copy_d2h(ptr {}, ptr {}, i64 {})",
+                    dp.reg, sp.reg, n64.reg
+                )
+                .unwrap();
+                Val { reg: "0".into(), ty: CgTy::Void }
+            }
+            "copy_d2d!" if args.len() >= 3 => {
+                let d = self.emit_expr(&args[0].value, fctx);
+                let s = self.emit_expr(&args[1].value, fctx);
+                let n = self.emit_expr(&args[2].value, fctx);
+                let dp = self.coerce_val(d, &CgTy::RawPtr);
+                let sp = self.coerce_val(s, &CgTy::RawPtr);
+                let n64 = self.coerce_val(n, &CgTy::I64);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_gpu_copy_d2d(ptr {}, ptr {}, i64 {})",
+                    dp.reg, sp.reg, n64.reg
+                )
+                .unwrap();
+                Val { reg: "0".into(), ty: CgTy::Void }
+            }
+            "memset_zero!" if args.len() >= 2 => {
+                let d = self.emit_expr(&args[0].value, fctx);
+                let n = self.emit_expr(&args[1].value, fctx);
+                let dp = self.coerce_val(d, &CgTy::RawPtr);
+                let n64 = self.coerce_val(n, &CgTy::I64);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_gpu_memset_zero(ptr {}, i64 {})",
+                    dp.reg, n64.reg
+                )
+                .unwrap();
+                Val { reg: "0".into(), ty: CgTy::Void }
+            }
+            "sync!" => {
+                writeln!(self.body_ir, "  call void @dm_gpu_sync()").unwrap();
+                Val { reg: "0".into(), ty: CgTy::Void }
+            }
+            "fp8_e4m3_from_f32" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let f = self.coerce_val(v, &CgTy::F32);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i8 @dm_f32_to_f8e4m3(float {})", f.reg).unwrap();
+                Val { reg: t, ty: CgTy::F8E4M3 }
+            }
+            "fp8_e4m3_to_f32" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let b = self.coerce_val(v, &CgTy::F8E4M3);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call float @dm_f8e4m3_to_f32(i8 {})", b.reg).unwrap();
+                Val { reg: t, ty: CgTy::F32 }
+            }
+            "fp8_e5m2_from_f32" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let f = self.coerce_val(v, &CgTy::F32);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i8 @dm_f32_to_f8e5m2(float {})", f.reg).unwrap();
+                Val { reg: t, ty: CgTy::F8E5M2 }
+            }
+            "fp8_e5m2_to_f32" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let b = self.coerce_val(v, &CgTy::F8E5M2);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call float @dm_f8e5m2_to_f32(i8 {})", b.reg).unwrap();
+                Val { reg: t, ty: CgTy::F32 }
+            }
+            "fp4_from_f32" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let f = self.coerce_val(v, &CgTy::F32);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i8 @dm_f32_to_f4e2m1(float {})", f.reg).unwrap();
+                Val { reg: t, ty: CgTy::F4E2M1 }
+            }
+            "fp4_to_f32" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let b = self.coerce_val(v, &CgTy::F4E2M1);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call float @dm_f4e2m1_to_f32(i8 {})", b.reg).unwrap();
+                Val { reg: t, ty: CgTy::F32 }
+            }
+            "fp4x2_pack" if args.len() >= 2 => {
+                let a = self.emit_expr(&args[0].value, fctx);
+                let b = self.emit_expr(&args[1].value, fctx);
+                let lo = self.coerce_val(a, &CgTy::F4E2M1);
+                let hi = self.coerce_val(b, &CgTy::F4E2M1);
+                let t = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {t} = call i8 @dm_fp4x2_pack(i8 {}, i8 {})",
+                    lo.reg, hi.reg
+                )
+                .unwrap();
+                Val { reg: t, ty: CgTy::F4x2 }
+            }
+            "fp4x2_lo" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i8 @dm_fp4x2_lo(i8 {})", v.reg).unwrap();
+                Val { reg: t, ty: CgTy::F4E2M1 }
+            }
+            "fp4x2_hi" if !args.is_empty() => {
+                let v = self.emit_expr(&args[0].value, fctx);
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i8 @dm_fp4x2_hi(i8 {})", v.reg).unwrap();
+                Val { reg: t, ty: CgTy::F4E2M1 }
+            }
+            "launch" | "launch_grid" if args.len() >= 2 => {
+                let kname = match &args[0].value.kind {
+                    ExprKind::Ident(n) => n.clone(),
+                    ExprKind::FieldAccess { field, .. } => field.clone(),
+                    ExprKind::StringLit(s) => s.clone(),
+                    _ => String::new(),
+                };
+                let Some(kernel) = self.gpu_kernels.get(&kname).cloned() else {
+                    return Val { reg: "0".into(), ty: CgTy::Void };
+                };
+                let (gx_reg, bx_reg, karg_start) = if method == "launch" {
+                    let n_val = self.emit_expr(&args[1].value, fctx);
+                    let n32 = self.coerce_val(n_val, &CgTy::U32);
+                    let add = self.fresh_tmp();
+                    let gx = self.fresh_tmp();
+                    let is_zero = self.fresh_tmp();
+                    let gx_safe = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {add} = add i32 {}, 255", n32.reg).unwrap();
+                    writeln!(self.body_ir, "  {gx} = udiv i32 {add}, 256").unwrap();
+                    writeln!(self.body_ir, "  {is_zero} = icmp eq i32 {gx}, 0").unwrap();
+                    writeln!(self.body_ir, "  {gx_safe} = select i1 {is_zero}, i32 1, i32 {gx}")
+                        .unwrap();
+                    (gx_safe, "256".to_string(), 2usize)
+                } else if args.len() >= 3 {
+                    let g = self.emit_expr(&args[1].value, fctx);
+                    let b = self.emit_expr(&args[2].value, fctx);
+                    let g32 = self.coerce_val(g, &CgTy::U32);
+                    let b32 = self.coerce_val(b, &CgTy::U32);
+                    (g32.reg, b32.reg, 3usize)
+                } else {
+                    return Val { reg: "0".into(), ty: CgTy::Void };
+                };
+
+                let mut slot_ptrs: Vec<String> = Vec::new();
+                let mut slot_sizes: Vec<u32> = Vec::new();
+                for (pidx, param) in kernel.params.iter().enumerate() {
+                    let Some(arg) = args.get(karg_start + pidx) else {
+                        break;
+                    };
+                    let aval = self.emit_expr(&arg.value, fctx);
+                    match &param.kind {
+                        gpu_codegen::GpuParamKind::Slice { .. } => {
+                            let (ptr_reg, len_reg) = match &aval.ty {
+                                CgTy::GpuSlice(_) | CgTy::DmStr | CgTy::DmBytes => {
+                                    let pgep = self.fresh_tmp();
+                                    let pval = self.fresh_tmp();
+                                    let lgep = self.fresh_tmp();
+                                    let lval = self.fresh_tmp();
+                                    writeln!(self.body_ir, "  {pgep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 0", aval.reg).unwrap();
+                                    writeln!(self.body_ir, "  {pval} = load ptr, ptr {pgep}").unwrap();
+                                    writeln!(self.body_ir, "  {lgep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 1", aval.reg).unwrap();
+                                    writeln!(self.body_ir, "  {lval} = load i64, ptr {lgep}").unwrap();
+                                    (pval, lval)
+                                }
+                                CgTy::DmArray(_) => {
+                                    let pgep = self.fresh_tmp();
+                                    let pval = self.fresh_tmp();
+                                    let lgep = self.fresh_tmp();
+                                    let lval = self.fresh_tmp();
+                                    writeln!(self.body_ir, "  {pgep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 0", aval.reg).unwrap();
+                                    writeln!(self.body_ir, "  {pval} = load ptr, ptr {pgep}").unwrap();
+                                    writeln!(self.body_ir, "  {lgep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1", aval.reg).unwrap();
+                                    writeln!(self.body_ir, "  {lval} = load i64, ptr {lgep}").unwrap();
+                                    (pval, lval)
+                                }
+                                CgTy::Struct(sname) => {
+                                    // Accept any GpuBuf struct whose fields include `ptr: RawPtr` and `len: Int64`!
+                                    let pval = self.fresh_tmp();
+                                    let lval = self.fresh_tmp();
+                                    let pgep = self.fresh_tmp();
+                                    let lgep = self.fresh_tmp();
+                                    let (pidx_f, lidx_f) = self
+                                        .structs
+                                        .get(sname)
+                                        .map(|st| {
+                                            let pi = st
+                                                .fields
+                                                .iter()
+                                                .position(|(fnm, _)| fnm == "ptr")
+                                                .map(|i| st.llvm_field_idx(i))
+                                                .unwrap_or(0);
+                                            let li = st
+                                                .fields
+                                                .iter()
+                                                .position(|(fnm, _)| fnm == "len")
+                                                .map(|i| st.llvm_field_idx(i))
+                                                .unwrap_or(1);
+                                            (pi, li)
+                                        })
+                                        .unwrap_or((0, 1));
+                                    writeln!(self.body_ir, "  {pgep} = getelementptr inbounds %struct.{sname}, ptr {}, i32 0, i32 {pidx_f}", aval.reg).unwrap();
+                                    writeln!(self.body_ir, "  {pval} = load ptr, ptr {pgep}").unwrap();
+                                    writeln!(self.body_ir, "  {lgep} = getelementptr inbounds %struct.{sname}, ptr {}, i32 0, i32 {lidx_f}", aval.reg).unwrap();
+                                    writeln!(self.body_ir, "  {lval} = load i64, ptr {lgep}").unwrap();
+                                    (pval, lval)
+                                }
+                                CgTy::RawPtr => (aval.reg.clone(), "0".to_string()),
+                                _ => ("null".to_string(), "0".to_string()),
+                            };
+                            let pslot = self.fresh_tmp();
+                            let lslot = self.fresh_tmp();
+                            writeln!(self.entry_allocas, "  {pslot} = alloca ptr").unwrap();
+                            writeln!(self.entry_allocas, "  {lslot} = alloca i64").unwrap();
+                            writeln!(self.body_ir, "  store ptr {ptr_reg}, ptr {pslot}").unwrap();
+                            writeln!(self.body_ir, "  store i64 {len_reg}, ptr {lslot}").unwrap();
+                            slot_ptrs.push(pslot);
+                            slot_sizes.push(8);
+                            slot_ptrs.push(lslot);
+                            slot_sizes.push(8);
+                        }
+                        gpu_codegen::GpuParamKind::Scalar(sty) => {
+                            let target_cg = match sty {
+                                gpu_codegen::GpuScalarTy::I1 => CgTy::I1,
+                                gpu_codegen::GpuScalarTy::I8 => CgTy::I8,
+                                gpu_codegen::GpuScalarTy::I16 => CgTy::I16,
+                                gpu_codegen::GpuScalarTy::I32 => CgTy::I32,
+                                gpu_codegen::GpuScalarTy::I64 => CgTy::I64,
+                                gpu_codegen::GpuScalarTy::U8 => CgTy::U8,
+                                gpu_codegen::GpuScalarTy::U16 => CgTy::U16,
+                                gpu_codegen::GpuScalarTy::U32 => CgTy::U32,
+                                gpu_codegen::GpuScalarTy::U64 => CgTy::U64,
+                                gpu_codegen::GpuScalarTy::F16 => CgTy::F16,
+                                gpu_codegen::GpuScalarTy::BF16 => CgTy::BF16,
+                                gpu_codegen::GpuScalarTy::F32 => CgTy::F32,
+                                gpu_codegen::GpuScalarTy::F64 => CgTy::F64,
+                            };
+                            let cv = self.coerce_val(aval, &target_cg);
+                            let ll = sty.llvm_ty();
+                            let slot = self.fresh_tmp();
+                            writeln!(self.entry_allocas, "  {slot} = alloca {ll}").unwrap();
+                            writeln!(self.body_ir, "  store {ll} {}, ptr {slot}", cv.reg).unwrap();
+                            slot_ptrs.push(slot);
+                            slot_sizes.push(sty.byte_size());
+                        }
+                    }
+                }
+
+                let nparams = slot_ptrs.len();
+                let arr_n = nparams.max(1);
+                let params_arr = self.fresh_tmp();
+                let sizes_arr = self.fresh_tmp();
+                writeln!(self.entry_allocas, "  {params_arr} = alloca [{arr_n} x ptr]").unwrap();
+                writeln!(self.entry_allocas, "  {sizes_arr} = alloca [{arr_n} x i32]").unwrap();
+                for (idx, (sp, ssz)) in slot_ptrs.iter().zip(slot_sizes.iter()).enumerate() {
+                    let gep_p = self.fresh_tmp();
+                    let gep_s = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep_p} = getelementptr inbounds [{arr_n} x ptr], ptr {params_arr}, i32 0, i32 {idx}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store ptr {sp}, ptr {gep_p}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep_s} = getelementptr inbounds [{arr_n} x i32], ptr {sizes_arr}, i32 0, i32 {idx}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store i32 {ssz}, ptr {gep_s}").unwrap();
+                }
+
+                let sym_base = sanitize_sym(&kernel.name);
+                let (kn_glob, kn_len) = self.intern_cstring(&kernel.name);
+                let sz = self.opts.target.size_ty();
+                let ptx_sym = if kernel.ptx_bytes.is_empty() {
+                    "null".to_string()
+                } else {
+                    format!("@__dm_gpu_ptx_{sym_base}")
+                };
+                let hsaco_sym = if kernel.hsaco_bytes.is_empty() {
+                    "null".to_string()
+                } else {
+                    format!("@__dm_gpu_hsaco_{sym_base}")
+                };
+                let spv_sym = if kernel.spv_bytes.is_empty() {
+                    "null".to_string()
+                } else {
+                    format!("@__dm_gpu_spv_{sym_base}")
+                };
+                let rc = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {rc} = call i64 @dm_gpu_launch_kernel(ptr {kn_glob}, {sz} {kn_len}, ptr {ptx_sym}, {sz} {}, ptr {hsaco_sym}, {sz} {}, ptr {spv_sym}, {sz} {}, i32 {gx_reg}, i32 1, i32 1, i32 {bx_reg}, i32 1, i32 1, ptr {params_arr}, ptr {sizes_arr}, {sz} {nparams}, ptr @__dm_gpu_cpu_{})",
+                    kernel.ptx_bytes.len(),
+                    kernel.hsaco_bytes.len(),
+                    kernel.spv_bytes.len(),
+                    kernel.name
+                )
+                .unwrap();
+                Val { reg: "0".into(), ty: CgTy::Void }
             }
             _ => Val {
                 reg: "0".to_string(),
@@ -15273,20 +16166,19 @@ declare void @llvm.assume(i1)"#
             if self.generic_structs.contains_key(&name) {
                 return Some(self.emit_inferred_generic_struct_init(&name, args, fctx));
             }
-            if name == "StringBuf" {
-                let out = self.alloc_agg(&CgTy::DmStringBuf);
+            if name == "String" {
+                let out = self.alloc_agg(&CgTy::DmString);
                 if let Some(a0) = args.first() {
                     let cap = self.emit_expr(&a0.value, fctx);
-                    let cap_sz = self.coerce_size(cap);
-                    let sz = self.opts.target.size_ty();
+                    let cap_i64 = self.coerce_val(cap, &CgTy::I64);
                     writeln!(
                         self.body_ir,
-                        "  call void @dm_rt_strbuf_with_capacity(ptr {}, {sz} {})",
-                        out.reg, cap_sz.reg
+                        "  call void @dm_rt_string_with_capacity(ptr {}, i64 {})",
+                        out.reg, cap_i64.reg
                     )
                     .unwrap();
                 } else {
-                    writeln!(self.body_ir, "  call void @dm_rt_strbuf_new(ptr {})", out.reg)
+                    writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {})", out.reg)
                         .unwrap();
                 }
                 return Some(out);
@@ -15588,6 +16480,9 @@ declare void @llvm.assume(i1)"#
                 "to_u128" => return self.coerce_val(bval, &CgTy::U128),
                 "to_f16" => return self.coerce_val(bval, &CgTy::F16),
                 "to_bf16" => return self.coerce_val(bval, &CgTy::BF16),
+                "to_f8e4m3" | "to_f8" => return self.coerce_val(bval, &CgTy::F8E4M3),
+                "to_f8e5m2" => return self.coerce_val(bval, &CgTy::F8E5M2),
+                "to_f4" | "to_f4e2m1" => return self.coerce_val(bval, &CgTy::F4E2M1),
                 "to_f32" => return self.coerce_val(bval, &CgTy::F32),
                 "to_f64" => return self.coerce_val(bval, &CgTy::F64),
                 "ones" => {
@@ -16077,8 +16972,126 @@ declare void @llvm.assume(i1)"#
                 "to_u128" => return self.coerce_val(fv, &CgTy::U128),
                 "to_f16" => return self.coerce_val(fv, &CgTy::F16),
                 "to_bf16" => return self.coerce_val(fv, &CgTy::BF16),
+                "to_f8e4m3" | "to_f8" => return self.coerce_val(fv, &CgTy::F8E4M3),
+                "to_f8e5m2" => return self.coerce_val(fv, &CgTy::F8E5M2),
+                "to_f4" | "to_f4e2m1" => return self.coerce_val(fv, &CgTy::F4E2M1),
                 "to_f32" => return self.coerce_val(fv, &CgTy::F32),
                 "to_f64" => return fv,
+                "exp" | "ln" | "log2" | "sin" | "cos" | "rsqrt" | "tanh" | "min" | "max"
+                | "fma" | "powf" => {
+                    let keep_f32 = matches!(bval.ty, CgTy::F32);
+                    let fmf = self.fmf();
+                    let res64 = match field {
+                        "exp" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_exp(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "ln" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_ln(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "log2" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_log2(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "sin" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_sin(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "cos" => {
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_cos(double {})", fv.reg).unwrap();
+                            t
+                        }
+                        "rsqrt" => {
+                            let s = self.fresh_tmp();
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {s} = call {fmf}double @llvm.sqrt.f64(double {})", fv.reg).unwrap();
+                            writeln!(self.body_ir, "  {t} = fdiv {fmf}double 1.0, {s}").unwrap();
+                            t
+                        }
+                        "tanh" => {
+                            let abs_v = self.fresh_tmp();
+                            let neg2 = self.fresh_tmp();
+                            let e = self.fresh_tmp();
+                            let num = self.fresh_tmp();
+                            let den = self.fresh_tmp();
+                            let mag = self.fresh_tmp();
+                            let is_neg = self.fresh_tmp();
+                            let neg_mag = self.fresh_tmp();
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {abs_v} = call double @llvm.fabs.f64(double {})", fv.reg).unwrap();
+                            writeln!(self.body_ir, "  {neg2} = fmul {fmf}double {abs_v}, -2.0").unwrap();
+                            writeln!(self.body_ir, "  {e} = call double @dm_f64_exp(double {neg2})").unwrap();
+                            writeln!(self.body_ir, "  {num} = fsub {fmf}double 1.0, {e}").unwrap();
+                            writeln!(self.body_ir, "  {den} = fadd {fmf}double 1.0, {e}").unwrap();
+                            writeln!(self.body_ir, "  {mag} = fdiv {fmf}double {num}, {den}").unwrap();
+                            writeln!(self.body_ir, "  {is_neg} = fcmp olt double {}, 0.0", fv.reg).unwrap();
+                            writeln!(self.body_ir, "  {neg_mag} = fneg double {mag}").unwrap();
+                            writeln!(self.body_ir, "  {t} = select i1 {is_neg}, double {neg_mag}, double {mag}").unwrap();
+                            t
+                        }
+                        "min" | "max" if !args.is_empty() => {
+                            let av = self.emit_expr(&args[0].value, fctx);
+                            let av64 = self.coerce_val(av, &CgTy::F64);
+                            let cmp = self.fresh_tmp();
+                            let t = self.fresh_tmp();
+                            let pred = if field == "min" { "olt" } else { "ogt" };
+                            writeln!(self.body_ir, "  {cmp} = fcmp {pred} double {}, {}", fv.reg, av64.reg).unwrap();
+                            writeln!(self.body_ir, "  {t} = select i1 {cmp}, double {}, double {}", fv.reg, av64.reg).unwrap();
+                            t
+                        }
+                        "fma" if args.len() >= 2 => {
+                            let bv = self.emit_expr(&args[0].value, fctx);
+                            let cv = self.emit_expr(&args[1].value, fctx);
+                            let bv64 = self.coerce_val(bv, &CgTy::F64);
+                            let cv64 = self.coerce_val(cv, &CgTy::F64);
+                            let p = self.fresh_tmp();
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {p} = fmul {fmf}double {}, {}", fv.reg, bv64.reg).unwrap();
+                            writeln!(self.body_ir, "  {t} = fadd {fmf}double {p}, {}", cv64.reg).unwrap();
+                            t
+                        }
+                        "powf" if !args.is_empty() => {
+                            let ev = self.emit_expr(&args[0].value, fctx);
+                            let ev64 = self.coerce_val(ev, &CgTy::F64);
+                            let t = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {t} = call double @dm_f64_pow(double {}, double {})", fv.reg, ev64.reg).unwrap();
+                            t
+                        }
+                        _ => fv.reg.clone(),
+                    };
+                    let out64 = Val { reg: res64, ty: CgTy::F64 };
+                    return if keep_f32 {
+                        self.coerce_val(out64, &CgTy::F32)
+                    } else {
+                        out64
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        // 2b. Packed Float4x2 methods (`.lo`, `.hi`, `.to_u8`)
+        if matches!(bval.ty, CgTy::F4x2) {
+            match field {
+                "lo" => {
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = call i8 @dm_fp4x2_lo(i8 {})", bval.reg).unwrap();
+                    return Val { reg: t, ty: CgTy::F4E2M1 };
+                }
+                "hi" => {
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = call i8 @dm_fp4x2_hi(i8 {})", bval.reg).unwrap();
+                    return Val { reg: t, ty: CgTy::F4E2M1 };
+                }
+                "to_u8" | "bits" => {
+                    return Val { reg: bval.reg, ty: CgTy::U8 };
+                }
                 _ => {}
             }
         }
@@ -16093,7 +17106,118 @@ declare void @llvm.assume(i1)"#
             };
         }
 
-        // 3. String / Str / Bytes methods (Ruby-style!)
+        // 3. String / StrView / Bytes methods (Ruby-style + COW MVS mutators on String!)
+        if matches!(bval.ty, CgTy::DmString) {
+            match field {
+                "clone" => {
+                    let out = self.alloc_agg(&CgTy::DmString);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_clone(ptr {}, ptr {})",
+                        out.reg, bval.reg
+                    )
+                    .unwrap();
+                    return out;
+                }
+                "push!" if !args.is_empty() => {
+                    if let ExprKind::InterpolatedString(parts) = &args[0].value.kind {
+                        self.emit_string_push_interp_parts(&bval.reg, parts, fctx);
+                    } else {
+                        let v = self.emit_expr(&args[0].value, fctx);
+                        self.emit_string_push_val(&bval.reg, v.clone());
+                        self.drop_if_fresh_temp_string(&args[0].value, &v, fctx);
+                    }
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "push_str!" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_push_str(ptr {}, ptr {})",
+                        bval.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "push_byte!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    let b = self.coerce_val(v, &CgTy::U8);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_push_byte(ptr {}, i8 {})",
+                        bval.reg, b.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "push_char!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    let ch = self.coerce_val(v, &CgTy::I32);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_push_char(ptr {}, i32 {})",
+                        bval.reg, ch.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "clear!" => {
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_clear(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "reserve!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    let n = self.coerce_val(v, &CgTy::I64);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_reserve(ptr {}, i64 {})",
+                        bval.reg, n.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "truncate!" if !args.is_empty() => {
+                    let v = self.emit_expr(&args[0].value, fctx);
+                    let n = self.coerce_val(v, &CgTy::I64);
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_rt_string_truncate(ptr {}, i64 {})",
+                        bval.reg, n.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                _ => {}
+            }
+        }
         if matches!(bval.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes) {
             let sv = self.string_to_str(&bval);
             let sz = self.opts.target.size_ty();
@@ -16108,7 +17232,11 @@ declare void @llvm.assume(i1)"#
                     )
                     .unwrap();
                     writeln!(self.body_ir, "  {t} = load {sz}, ptr {gep}").unwrap();
-                    return self.from_size_val(t);
+                    if matches!(bval.ty, CgTy::DmBytes) {
+                        return self.from_size_val(t);
+                    } else {
+                        return self.size_val_as_i64(t);
+                    }
                 }
                 "empty?" => {
                     let gep = self.fresh_tmp();
@@ -16151,33 +17279,14 @@ declare void @llvm.assume(i1)"#
                     .unwrap();
                     return out;
                 }
-                "as_cstr" => {
+                "as_cstr" if matches!(bval.ty, CgTy::DmString) => {
                     let t = self.fresh_tmp();
-                    if matches!(bval.ty, CgTy::DmString) {
-                        writeln!(
-                            self.body_ir,
-                            "  {t} = call ptr @dm_string_as_cstr(ptr {})",
-                            bval.reg
-                        )
-                        .unwrap();
-                    } else {
-                        let backing = self.alloc_agg(&CgTy::DmString);
-                        writeln!(
-                            self.body_ir,
-                            "  {t} = call ptr @dm_rt_str_to_cstr(ptr {}, ptr {})",
-                            backing.reg, sv.reg
-                        )
-                        .unwrap();
-                        let tmp_name = format!("__cstr_backing_{}", self.tmp_counter);
-                        self.register_owned_local(
-                            &tmp_name,
-                            &LocalSlot {
-                                ptr: backing.reg.clone(),
-                                ty: CgTy::DmString,
-                            },
-                            fctx,
-                        );
-                    }
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call ptr @dm_string_as_cstr(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
                     return Val {
                         reg: t,
                         ty: CgTy::RawPtr,
@@ -16280,6 +17389,7 @@ declare void @llvm.assume(i1)"#
                         sv.reg, as_.reg
                     )
                     .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
                     return Val { reg: t, ty: CgTy::I1 };
                 }
                 "starts_with?" if !args.is_empty() => {
@@ -16292,6 +17402,7 @@ declare void @llvm.assume(i1)"#
                         sv.reg, as_.reg
                     )
                     .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
                     return Val { reg: t, ty: CgTy::I1 };
                 }
                 "ends_with?" if !args.is_empty() => {
@@ -16304,6 +17415,7 @@ declare void @llvm.assume(i1)"#
                         sv.reg, as_.reg
                     )
                     .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
                     return Val { reg: t, ty: CgTy::I1 };
                 }
                 "contains?" if !args.is_empty() => {
@@ -16316,7 +17428,58 @@ declare void @llvm.assume(i1)"#
                         sv.reg, as_.reg
                     )
                     .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
                     return Val { reg: t, ty: CgTy::I1 };
+                }
+                "find" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_index_of_str(ptr {}, ptr {})",
+                        sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return self.wrap_i64_index_option(&t);
+                }
+                "rfind" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let as_ = self.string_to_str(&av);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_rindex_of_str(ptr {}, ptr {})",
+                        sv.reg, as_.reg
+                    )
+                    .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
+                    return self.wrap_i64_index_option(&t);
+                }
+                "find_char" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let ch = self.coerce_val(av, &CgTy::I32);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_index_of_char(ptr {}, i32 {})",
+                        sv.reg, ch.reg
+                    )
+                    .unwrap();
+                    return self.wrap_i64_index_option(&t);
+                }
+                "rfind_char" if !args.is_empty() => {
+                    let av = self.emit_expr(&args[0].value, fctx);
+                    let ch = self.coerce_val(av, &CgTy::I32);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call i64 @dm_rt_str_rindex_of_char(ptr {}, i32 {})",
+                        sv.reg, ch.reg
+                    )
+                    .unwrap();
+                    return self.wrap_i64_index_option(&t);
                 }
                 "index_of" if !args.is_empty() => {
                     let av = self.emit_expr(&args[0].value, fctx);
@@ -16329,6 +17492,7 @@ declare void @llvm.assume(i1)"#
                             sv.reg, as_.reg
                         )
                         .unwrap();
+                        self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
                         return Val { reg: t, ty: CgTy::I64 };
                     }
                     let ch = self.coerce_val(av, &CgTy::I32);
@@ -16351,6 +17515,7 @@ declare void @llvm.assume(i1)"#
                         sv.reg, as_.reg
                     )
                     .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
                     return Val { reg: t, ty: CgTy::I64 };
                 }
                 "rindex_of" if !args.is_empty() => {
@@ -16364,6 +17529,7 @@ declare void @llvm.assume(i1)"#
                             sv.reg, as_.reg
                         )
                         .unwrap();
+                        self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
                         return Val { reg: t, ty: CgTy::I64 };
                     }
                     let ch = self.coerce_val(av, &CgTy::I32);
@@ -16386,6 +17552,7 @@ declare void @llvm.assume(i1)"#
                         out.reg, sv.reg, as_.reg
                     )
                     .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
                     return out;
                 }
                 "strip_suffix" if !args.is_empty() => {
@@ -16398,9 +17565,10 @@ declare void @llvm.assume(i1)"#
                         out.reg, sv.reg, as_.reg
                     )
                     .unwrap();
+                    self.drop_if_fresh_temp_string(&args[0].value, &av, fctx);
                     return out;
                 }
-                "slice" if args.len() >= 2 => {
+                "slice" | "slice_bytes" if args.len() >= 2 => {
                     let s0 = self.emit_expr(&args[0].value, fctx);
                     let s1 = self.emit_expr(&args[1].value, fctx);
                     let a = self.coerce_size(s0);
@@ -16414,7 +17582,7 @@ declare void @llvm.assume(i1)"#
                     .unwrap();
                     return out;
                 }
-                "take_chars" | "take_graphemes" if !args.is_empty() => {
+                "take_chars" if !args.is_empty() => {
                     let n = self.emit_expr(&args[0].value, fctx);
                     let ns = self.coerce_size(n);
                     let out = self.alloc_agg(&CgTy::DmStr);
@@ -16437,82 +17605,6 @@ declare void @llvm.assume(i1)"#
                     )
                     .unwrap();
                     return Val { reg: t, ty: CgTy::U8 };
-                }
-                _ => {}
-            }
-        }
-
-        // 4. StringBuf methods
-        if matches!(bval.ty, CgTy::DmStringBuf) {
-            match field {
-                "push!" if !args.is_empty() => {
-                    let v = self.emit_expr(&args[0].value, fctx);
-                    self.emit_strbuf_push_val(&bval.reg, v);
-                    return Val { reg: "0".to_string(), ty: CgTy::Void };
-                }
-                "push_byte!" if !args.is_empty() => {
-                    let v = self.emit_expr(&args[0].value, fctx);
-                    let b = self.coerce_val(v, &CgTy::U8);
-                    writeln!(
-                        self.body_ir,
-                        "  call void @dm_rt_strbuf_push_byte(ptr {}, i8 {})",
-                        bval.reg, b.reg
-                    )
-                    .unwrap();
-                    return Val { reg: "0".to_string(), ty: CgTy::Void };
-                }
-                "freeze" => {
-                    let out = self.alloc_agg(&CgTy::DmString);
-                    writeln!(
-                        self.body_ir,
-                        "  call void @dm_rt_strbuf_freeze(ptr {}, ptr {})",
-                        out.reg, bval.reg
-                    )
-                    .unwrap();
-                    return out;
-                }
-                "as_str" => {
-                    let out = self.alloc_agg(&CgTy::DmStr);
-                    writeln!(
-                        self.body_ir,
-                        "  call void @dm_rt_strbuf_as_str(ptr {}, ptr {})",
-                        out.reg, bval.reg
-                    )
-                    .unwrap();
-                    return out;
-                }
-                "clear!" => {
-                    writeln!(self.body_ir, "  call void @dm_strbuf_clear(ptr {})", bval.reg)
-                        .unwrap();
-                    return Val { reg: "0".to_string(), ty: CgTy::Void };
-                }
-                "size" | "len" => {
-                    let sz = self.opts.target.size_ty();
-                    let gep = self.fresh_tmp();
-                    let t = self.fresh_tmp();
-                    writeln!(
-                        self.body_ir,
-                        "  {gep} = getelementptr inbounds %DmStringBuf, ptr {}, i32 0, i32 1",
-                        bval.reg
-                    )
-                    .unwrap();
-                    writeln!(self.body_ir, "  {t} = load {sz}, ptr {gep}").unwrap();
-                    return self.from_size_val(t);
-                }
-                "empty?" => {
-                    let sz = self.opts.target.size_ty();
-                    let gep = self.fresh_tmp();
-                    let l = self.fresh_tmp();
-                    let b = self.fresh_tmp();
-                    writeln!(
-                        self.body_ir,
-                        "  {gep} = getelementptr inbounds %DmStringBuf, ptr {}, i32 0, i32 1",
-                        bval.reg
-                    )
-                    .unwrap();
-                    writeln!(self.body_ir, "  {l} = load {sz}, ptr {gep}").unwrap();
-                    writeln!(self.body_ir, "  {b} = icmp eq {sz} {l}, 0").unwrap();
-                    return Val { reg: b, ty: CgTy::I1 };
                 }
                 _ => {}
             }
@@ -17117,6 +18209,28 @@ declare void @llvm.assume(i1)"#
                 .get(&(sname.clone(), field.to_string()))
                 .cloned()
                 .or_else(|| self.ensure_generic_method(&sname, field))
+                .or_else(|| {
+                    let is_map = sname == "Map"
+                        || self
+                            .struct_generics_origin
+                            .get(&sname)
+                            .is_some_and(|(orig, _)| orig == "Map");
+                    if is_map {
+                        let alias = match field {
+                            "contains?" => Some("has?"),
+                            "remove!" => Some("delete!"),
+                            _ => None,
+                        };
+                        alias.and_then(|a| {
+                            self.method_metas
+                                .get(&(sname.clone(), a.to_string()))
+                                .cloned()
+                                .or_else(|| self.ensure_generic_method(&sname, a))
+                        })
+                    } else {
+                        None
+                    }
+                })
             {
                 return self.emit_direct_call_with_block(&meta, Some(&bval.reg), args, block, fctx);
             }
@@ -17185,7 +18299,7 @@ declare void @llvm.assume(i1)"#
                 .or_else(|| {
                     if prim_name == "String" {
                         self.method_metas
-                            .get(&("Str".to_string(), field.to_string()))
+                            .get(&("StrView".to_string(), field.to_string()))
                             .cloned()
                     } else {
                         None
@@ -17193,7 +18307,7 @@ declare void @llvm.assume(i1)"#
                 });
             if let Some(meta) = found {
                 let self_ptr = if bval.ty.is_aggregate() {
-                    if meta.is_method_of.as_deref() == Some("Str")
+                    if meta.is_method_of.as_deref() == Some("StrView")
                         && matches!(bval.ty, CgTy::DmString)
                     {
                         self.string_to_str(&bval).reg
@@ -17355,6 +18469,7 @@ declare void @llvm.assume(i1)"#
             call_parts.push(format!("ptr {sp}"));
         }
         let mut eval_param_vals: Vec<(ParamMode, String, Val)> = Vec::new();
+        let mut post_call_string_drops: Vec<String> = Vec::new();
         for ((mode, pname, pty), (aval, is_lvalue)) in meta.params.iter().zip(arg_vals) {
             if *mode == ParamMode::Mut {
                 if is_lvalue || aval.ty.is_aggregate() {
@@ -17365,7 +18480,13 @@ declare void @llvm.assume(i1)"#
                     call_parts.push(format!("ptr {}", s.ptr));
                 }
             } else if pty.is_aggregate() {
+                let needs_temp_drop = *mode != ParamMode::Take
+                    && matches!(pty, CgTy::DmString)
+                    && matches!(aval.ty, CgTy::DmStr | CgTy::DmBytes);
                 let cv = self.coerce_val(aval, pty);
+                if needs_temp_drop {
+                    post_call_string_drops.push(cv.reg.clone());
+                }
                 call_parts.push(format!("ptr {}", cv.reg));
                 eval_param_vals.push((*mode, pname.clone(), cv));
             } else {
@@ -17379,6 +18500,7 @@ declare void @llvm.assume(i1)"#
             && meta.llvm_name == fctx.llvm_name
             && ret_slot.is_none()
             && self_ptr.is_none()
+            && post_call_string_drops.is_empty()
             && meta
                 .params
                 .iter()
@@ -17422,6 +18544,10 @@ declare void @llvm.assume(i1)"#
             }
         };
 
+        for tmp_str in post_call_string_drops {
+            writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {tmp_str})").unwrap();
+        }
+
         if !is_tail {
             if let Some(fact) = self.analysis.callee_ensures.get(&meta.analysis_key).cloned() {
                 self.emit_callee_ensures_assumes(&fact, &ret_val, &eval_param_vals);
@@ -17432,7 +18558,7 @@ declare void @llvm.assume(i1)"#
 
     fn emit_io_print(&mut self, func: &str, v: Val) {
         match v.ty {
-            CgTy::DmString | CgTy::DmStr | CgTy::DmStringBuf | CgTy::DmBytes => {
+            CgTy::DmString | CgTy::DmStr | CgTy::DmBytes => {
                 let sv = self.string_to_str(&v);
                 let rt = match func {
                     "print" => "@dm_rt_print_str",
@@ -17443,11 +18569,11 @@ declare void @llvm.assume(i1)"#
                 writeln!(self.body_ir, "  call void {rt}(ptr {})", sv.reg).unwrap();
             }
             CgTy::Char => {
-                let buf = self.alloc_agg(&CgTy::DmStringBuf);
-                writeln!(self.body_ir, "  call void @dm_rt_strbuf_new(ptr {})", buf.reg).unwrap();
+                let buf = self.alloc_agg(&CgTy::DmString);
+                writeln!(self.body_ir, "  call void @dm_rt_string_new(ptr {})", buf.reg).unwrap();
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_strbuf_push_char(ptr {}, i32 {})",
+                    "  call void @dm_rt_string_push_char(ptr {}, i32 {})",
                     buf.reg, v.reg
                 )
                 .unwrap();
@@ -17459,14 +18585,20 @@ declare void @llvm.assume(i1)"#
                     _ => "@dm_rt_puts_str",
                 };
                 writeln!(self.body_ir, "  call void {rt}(ptr {})", sv.reg).unwrap();
-                writeln!(self.body_ir, "  call void @dm_strbuf_drop(ptr {})", buf.reg).unwrap();
+                writeln!(self.body_ir, "  call void @dm_rt_string_drop(ptr {})", buf.reg).unwrap();
             }
             CgTy::I1 => {
                 let z = self.fresh_tmp();
                 writeln!(self.body_ir, "  {z} = zext i1 {} to i32", v.reg).unwrap();
                 writeln!(self.body_ir, "  call void @dm_puts_bool(i32 {z})").unwrap();
             }
-            CgTy::F16 | CgTy::BF16 | CgTy::F32 | CgTy::F64 => {
+            CgTy::F16
+            | CgTy::BF16
+            | CgTy::F8E4M3
+            | CgTy::F8E5M2
+            | CgTy::F4E2M1
+            | CgTy::F32
+            | CgTy::F64 => {
                 let f = self.coerce_val(v, &CgTy::F64);
                 writeln!(self.body_ir, "  call void @dm_puts_f64(double {})", f.reg).unwrap();
             }
@@ -19275,6 +20407,54 @@ declare void @llvm.assume(i1)"#
         }
     }
 
+    fn stmts_tail_is_dmstr(&mut self, stmts: &[Stmt], fctx: &FnEmitCtx) -> bool {
+        let mut env: HashMap<String, CgTy> = fctx
+            .locals
+            .iter()
+            .map(|(k, v)| (k.clone(), v.ty.clone()))
+            .collect();
+        for s in stmts {
+            match &s.kind {
+                StmtKind::TypedLet { name, ty, .. } => {
+                    let cty = self.lower_type(ty, &fctx.subst);
+                    env.insert(name.clone(), cty);
+                }
+                StmtKind::Assign {
+                    target: AssignTarget::Expr(lhs),
+                    value,
+                    ..
+                } => {
+                    let ident = match &lhs.kind {
+                        ExprKind::Ident(n) => Some(n),
+                        ExprKind::Unary {
+                            op: UnaryOp::Mut,
+                            expr: inner,
+                        } => match &inner.kind {
+                            ExprKind::Ident(n) => Some(n),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(n) = ident {
+                        if let Some(t) =
+                            self.infer_expr_cgty(value, &env, &fctx.subst, fctx.owner.as_deref())
+                        {
+                            env.insert(n.clone(), t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        stmts.last().is_some_and(|s| match &s.kind {
+            StmtKind::Expr(e) => matches!(
+                self.infer_expr_cgty(e, &env, &fctx.subst, fctx.owner.as_deref()),
+                Some(CgTy::DmStr)
+            ),
+            _ => false,
+        })
+    }
+
     fn emit_if(
         &mut self,
         cond: &IfCond,
@@ -19283,6 +20463,15 @@ declare void @llvm.assume(i1)"#
         else_branch: Option<&[Stmt]>,
         fctx: &mut FnEmitCtx,
     ) -> Val {
+        let saved_exp_for_view = fctx.expected_ty.clone();
+        if !matches!(saved_exp_for_view, Some(CgTy::DmString))
+            && else_branch.is_some()
+            && (self.stmts_tail_is_dmstr(then_branch, fctx)
+                || elsifs.iter().any(|(_, b)| self.stmts_tail_is_dmstr(b, fctx))
+                || else_branch.is_some_and(|eb| self.stmts_tail_is_dmstr(eb, fctx)))
+        {
+            fctx.expected_ty = Some(CgTy::DmStr);
+        }
         let (ci1, binding_info) = match cond {
             IfCond::Expr(e) => {
                 let prev = fctx.expected_ty.take();
@@ -19412,6 +20601,7 @@ declare void @llvm.assume(i1)"#
         let else_term = fctx.terminated;
         let mut res_slot = then_end_slot;
         let mut upgraded_slot: Option<LocalSlot> = None;
+        let mut view_downgrade: Option<(String, LocalSlot)> = None;
         if !else_term {
             if let Some(ref flag) = took_then_flag {
                 writeln!(self.body_ir, "  store i1 false, ptr {flag}").unwrap();
@@ -19426,8 +20616,27 @@ declare void @llvm.assume(i1)"#
                 let s = self.alloc_and_init_slot(&c);
                 upgraded_slot = Some(s);
             } else if let Some(ref slot) = res_slot {
-                let c = self.coerce_val(else_val, &slot.ty);
-                self.store_into_ptr(&slot.ptr, &c);
+                if matches!(slot.ty, CgTy::DmString)
+                    && matches!(else_val.ty, CgTy::DmStr)
+                    && !matches!(saved_exp_for_view, Some(CgTy::DmString))
+                {
+                    let vflag = self.fresh_tmp();
+                    writeln!(self.entry_allocas, "  {vflag} = alloca i1").unwrap();
+                    writeln!(self.entry_allocas, "  store i1 false, ptr {vflag}").unwrap();
+                    let vslot = self.alloc_agg(&CgTy::DmStr);
+                    self.store_into_ptr(&vslot.reg, &else_val);
+                    writeln!(self.body_ir, "  store i1 true, ptr {vflag}").unwrap();
+                    view_downgrade = Some((
+                        vflag,
+                        LocalSlot {
+                            ptr: vslot.reg,
+                            ty: CgTy::DmStr,
+                        },
+                    ));
+                } else {
+                    let c = self.coerce_val(else_val, &slot.ty);
+                    self.store_into_ptr(&slot.ptr, &c);
+                }
             } else if then_term && !matches!(else_val.ty, CgTy::Void) {
                 let mut ev = else_val;
                 if let Some(exp) = fctx.expected_ty.clone() {
@@ -19452,6 +20661,8 @@ declare void @llvm.assume(i1)"#
             writeln!(self.body_ir, "  br label %{merge_lbl}").unwrap();
         }
 
+        fctx.expected_ty = saved_exp_for_view;
+
         if then_term && else_term {
             fctx.terminated = true;
             return Val {
@@ -19473,6 +20684,28 @@ declare void @llvm.assume(i1)"#
                     let _ = self.narrow_option_local(vname, fctx);
                 }
             }
+        }
+        if let (Some((vflag, vslot)), Some(ref slot)) = (view_downgrade, &res_slot) {
+            let fv = self.fresh_tmp();
+            let conv_lbl = self.fresh_lbl("if_str_to_view");
+            let done_lbl = self.fresh_lbl("if_view_done");
+            writeln!(self.body_ir, "  {fv} = load i1, ptr {vflag}").unwrap();
+            writeln!(self.body_ir, "  store i1 false, ptr {vflag}").unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {fv}, label %{done_lbl}, label %{conv_lbl}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "{conv_lbl}:").unwrap();
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_string_as_str(ptr {}, ptr {})",
+                vslot.ptr, slot.ptr
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+            writeln!(self.body_ir, "{done_lbl}:").unwrap();
+            return self.load_slot(&vslot);
         }
         if let (Some(flag), Some(uslot)) = (took_then_flag, upgraded_slot) {
             let fv = self.fresh_tmp();
@@ -20086,9 +21319,16 @@ declare void @llvm.assume(i1)"#
             self.emit_expr(scrutinee, fctx)
         };
         fctx.expected_ty = prev_exp;
+        let saved_exp_for_view = fctx.expected_ty.clone();
+        if !matches!(saved_exp_for_view, Some(CgTy::DmString))
+            && arms.iter().any(|a| self.stmts_tail_is_dmstr(&a.body, fctx))
+        {
+            fctx.expected_ty = Some(CgTy::DmStr);
+        }
         let merge_lbl = self.fresh_lbl("match_end");
         let mut res_slot: Option<LocalSlot> = None;
         let mut untyped_none_flag: Option<String> = None;
+        let mut view_downgrade: Option<(String, LocalSlot)> = None;
 
         // Hoist tag load ONCE before the arm loop for Option / Result / PayloadEnum
         let hoisted_tag_i8: Option<String> = match &sv.ty {
@@ -20145,6 +21385,10 @@ declare void @llvm.assume(i1)"#
                     {
                         aval = self.coerce_val(aval, &exp);
                     }
+                } else if matches!(aval.ty, CgTy::DmString)
+                    && matches!(fctx.ret_ty, CgTy::DmStr | CgTy::DmBytes)
+                {
+                    aval = self.string_to_str(&aval);
                 }
                 let is_untyped_none =
                     matches!(&aval.ty, CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Void));
@@ -20171,8 +21415,34 @@ declare void @llvm.assume(i1)"#
                         let c = self.coerce_val(aval, &target_ty);
                         res_slot = Some(self.alloc_and_init_slot(&c));
                     } else if let Some(ref rs) = res_slot {
-                        let c = self.coerce_val(aval, &rs.ty);
-                        self.store_into_ptr(&rs.ptr, &c);
+                        if matches!(rs.ty, CgTy::DmString)
+                            && matches!(aval.ty, CgTy::DmStr)
+                            && !matches!(saved_exp_for_view, Some(CgTy::DmString))
+                        {
+                            let (vflag, vslot) = view_downgrade.get_or_insert_with(|| {
+                                let vf = self.fresh_tmp();
+                                writeln!(self.entry_allocas, "  {vf} = alloca i1").unwrap();
+                                writeln!(self.entry_allocas, "  store i1 false, ptr {vf}").unwrap();
+                                let vs = self.alloc_agg(&CgTy::DmStr);
+                                (
+                                    vf,
+                                    LocalSlot {
+                                        ptr: vs.reg,
+                                        ty: CgTy::DmStr,
+                                    },
+                                )
+                            });
+                            let vslot_ptr = vslot.ptr.clone();
+                            let vflag_name = vflag.clone();
+                            self.store_into_ptr(&vslot_ptr, &aval);
+                            writeln!(self.body_ir, "  store i1 true, ptr {vflag_name}").unwrap();
+                        } else {
+                            let c = self.coerce_val(aval, &rs.ty);
+                            self.store_into_ptr(&rs.ptr, &c);
+                            if let Some((ref vflag, _)) = view_downgrade {
+                                writeln!(self.body_ir, "  store i1 false, ptr {vflag}").unwrap();
+                            }
+                        }
                     }
                 }
                 writeln!(self.body_ir, "  br label %{merge_lbl}").unwrap();
@@ -20181,8 +21451,31 @@ declare void @llvm.assume(i1)"#
             writeln!(self.body_ir, "{next_lbl}:").unwrap();
         }
 
+        fctx.expected_ty = saved_exp_for_view;
         writeln!(self.body_ir, "  br label %{merge_lbl}").unwrap();
         writeln!(self.body_ir, "{merge_lbl}:").unwrap();
+        if let (Some((vflag, vslot)), Some(ref rs)) = (view_downgrade, &res_slot) {
+            let fv = self.fresh_tmp();
+            let conv_lbl = self.fresh_lbl("match_str_to_view");
+            let done_lbl = self.fresh_lbl("match_view_done");
+            writeln!(self.body_ir, "  {fv} = load i1, ptr {vflag}").unwrap();
+            writeln!(self.body_ir, "  store i1 false, ptr {vflag}").unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {fv}, label %{done_lbl}, label %{conv_lbl}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "{conv_lbl}:").unwrap();
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_string_as_str(ptr {}, ptr {})",
+                vslot.ptr, rs.ptr
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+            writeln!(self.body_ir, "{done_lbl}:").unwrap();
+            return self.load_slot(&vslot);
+        }
         if let Some(rs) = res_slot {
             if let Some(flag) = untyped_none_flag {
                 let fv = self.fresh_tmp();
@@ -20565,6 +21858,16 @@ declare void @llvm.assume(i1)"#
         }
     }
 
+    fn size_val_as_i64(&mut self, reg: String) -> Val {
+        if self.opts.target.is_64bit() {
+            Val { reg, ty: CgTy::I64 }
+        } else {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = zext i32 {reg} to i64").unwrap();
+            Val { reg: t, ty: CgTy::I64 }
+        }
+    }
+
     fn coerce_val(&mut self, v: Val, target: &CgTy) -> Val {
         if &v.ty == target {
             return v;
@@ -20721,8 +22024,36 @@ declare void @llvm.assume(i1)"#
                 };
             }
         }
-        // Float width conversion (F16 / BF16 / F32 / F64)
+        // Float width conversion (F4E2M1 / F8E4M3 / F8E5M2 / F16 / BF16 / F32 / F64)
         if v.ty.is_float() && target.is_float() {
+            if v.ty.is_sub16_float() {
+                let rt_from = match v.ty {
+                    CgTy::F8E4M3 => "@dm_f8e4m3_to_f32",
+                    CgTy::F8E5M2 => "@dm_f8e5m2_to_f32",
+                    _ => "@dm_f4e2m1_to_f32",
+                };
+                let f32r = self.fresh_tmp();
+                writeln!(self.body_ir, "  {f32r} = call float {rt_from}(i8 {})", v.reg).unwrap();
+                let mid = Val {
+                    reg: f32r,
+                    ty: CgTy::F32,
+                };
+                return self.coerce_val(mid, target);
+            }
+            if target.is_sub16_float() {
+                let f32v = self.coerce_val(v, &CgTy::F32);
+                let rt_to = match target {
+                    CgTy::F8E4M3 => "@dm_f32_to_f8e4m3",
+                    CgTy::F8E5M2 => "@dm_f32_to_f8e5m2",
+                    _ => "@dm_f32_to_f4e2m1",
+                };
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = call i8 {rt_to}(float {})", f32v.reg).unwrap();
+                return Val {
+                    reg: t,
+                    ty: target.clone(),
+                };
+            }
             if matches!(
                 (&v.ty, target),
                 (CgTy::F16, CgTy::BF16) | (CgTy::BF16, CgTy::F16)
@@ -20806,28 +22137,12 @@ declare void @llvm.assume(i1)"#
                         ty: CgTy::RawPtr,
                     };
                 }
-                CgTy::DmStringBuf => {
-                    let sv = self.string_to_str(&v);
-                    let gep = self.fresh_tmp();
-                    let t = self.fresh_tmp();
-                    writeln!(
-                        self.body_ir,
-                        "  {gep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 0",
-                        sv.reg
-                    )
-                    .unwrap();
-                    writeln!(self.body_ir, "  {t} = load ptr, ptr {gep}").unwrap();
-                    return Val {
-                        reg: t,
-                        ty: CgTy::RawPtr,
-                    };
-                }
                 _ => {}
             }
         }
-        // Automatic String / StringBuf -> Str coercion!
+        // Automatic String -> StrView coercion!
         if matches!(target, CgTy::DmStr | CgTy::DmBytes)
-            && matches!(v.ty, CgTy::DmString | CgTy::DmStringBuf | CgTy::DmStr | CgTy::DmBytes)
+            && matches!(v.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes)
         {
             let sv = self.string_to_str(&v);
             return Val {
@@ -20848,6 +22163,10 @@ declare void @llvm.assume(i1)"#
         }
         // Int <-> Float
         if v.ty.is_int() && target.is_float() {
+            if target.is_sub16_float() {
+                let f32v = self.coerce_val(v, &CgTy::F32);
+                return self.coerce_val(f32v, target);
+            }
             let t = self.fresh_tmp();
             let op = if v.ty.is_unsigned() { "uitofp" } else { "sitofp" };
             writeln!(
@@ -20864,6 +22183,10 @@ declare void @llvm.assume(i1)"#
             };
         }
         if v.ty.is_float() && target.is_int() {
+            if v.ty.is_sub16_float() {
+                let f32v = self.coerce_val(v, &CgTy::F32);
+                return self.coerce_val(f32v, target);
+            }
             let t = self.fresh_tmp();
             let dst_ll = target.llvm_name(self.opts.target);
             let src_ll = v.ty.llvm_name(self.opts.target);
@@ -21267,15 +22590,15 @@ def main -> Int64
   assert(bs.byte_at(0) == 65_u8)
   assert(bs.byte_at(2) == 67_u8)
 
-  # 8. StringBuf.size / .len & Array.clear!
-  buf = StringBuf.new
-  assert(buf.size == 0_u64)
+  # 8. String.size / .len & Array.clear!
+  mut buf = String.new
+  assert(buf.size == 0)
   assert(buf.empty?)
   buf.push!("abc")
-  assert(buf.size == 3_u64)
-  assert(buf.len == 3_u64)
+  assert(buf.size == 3)
+  assert(buf.len == 3)
   buf.clear!
-  assert(buf.size == 0_u64)
+  assert(buf.size == 0)
 
   arr = Array[Int64].with_capacity(8)
   arr.push!(10)
@@ -21328,7 +22651,7 @@ end
 module CrossSection2
   no_alloc
 
-def kernel(s: Str, x: Float64) -> UInt64
+def kernel(s: StrView, x: Float64) -> UInt64
   seed: UInt64 = 0xcbf29ce484222325_u64
   h = Bits.bswap64(seed) ^ Bits.popcount(seed) ^ Bits.clz(seed) ^ Bits.ctz(seed)
   b32 = Bits.bswap32(0x12345678_u32).to_u64
@@ -21483,10 +22806,10 @@ impl SafeCounter
 end
 
 def main -> Int64
-  # 1. Direct libc calls (`strlen`, `abs`) with 0-alloc `String.as_cstr` & `Str.as_cstr`
+  # 1. Direct libc calls (`strlen`, `abs`) with 0-alloc `String.as_cstr`
   s = "Demantoid"
   assert(libc.strlen(s.as_cstr) == 9_u64)
-  sub = "  hello  ".trim
+  sub = "  hello  ".trim.to_string
   assert(libc.strlen(sub.as_cstr) == 5_u64)
   assert(libc.abs(-42_i32) == 42_i32)
 
@@ -22027,15 +23350,14 @@ def run_scope
   _id = consume(take r2)
   puts "after_consume:#{r1.id}"
 
-  # Exercise built-in RAII locals: String, StringBuf (frozen & unfrozen), Array, Pool
-  buf1 = StringBuf.new
+  # Exercise built-in RAII locals: String (SSO & heap), Array, Pool
+  mut buf1 = String.new
   buf1.push!("hello ")
   buf1.push!("raii_world_longer_than_sso_24_bytes")
-  frozen = buf1.freeze
-  assert(frozen.size > 24_u64)
+  assert(buf1.size > 24)
 
-  buf2 = StringBuf.new
-  buf2.push!("unfrozen_buffer_gets_dropped_cleanly")
+  mut buf2 = String.new
+  buf2.push!("heap_string_gets_dropped_cleanly_on_exit")
 
   arr = Array[Int64].new
   arr.push!(10)
@@ -22456,7 +23778,7 @@ struct Wrapper
   name: String
 end
 
-def make_wrapper(id: Int64, label: Str) -> Wrapper
+def make_wrapper(id: Int64, label: StrView) -> Wrapper
   h = OwnedHandle.new(id: id)
   s = "#{label}_long_heap_allocated_string_payload_exceeding_sso_24b"
   Wrapper.new(handle: h, name: s)
@@ -22531,13 +23853,14 @@ extern_spec("libc")
 end
 
 def test_str_as_cstr_temp_drop -> Size
-  # Slice > 23 bytes forces heap backing DmString for Str.as_cstr; must drop cleanly each iteration
+  # Owned String > 23 bytes converted via `.to_string` must drop cleanly each iteration
   long = "  abcdefghijklmnopqrstuvwxyz0123456789  "
   sub = long.trim
   total = 0_u64
   i = 0
   while i < 3
-    total += libc.c_strlen(sub.as_cstr)
+    owned = sub.to_string
+    total += libc.c_strlen(owned.as_cstr)
     i += 1
   end
   total
@@ -22553,15 +23876,15 @@ def main -> Int64
   0
 end
 "##;
-        // Verify IR contains recursive drop glue and Str.as_cstr backing drop
+        // Verify IR contains recursive drop glue and owned String drop
         let checked = check_str(dm_src).expect("typecheck ok");
         let ir = emit_llvm_ir(&checked, &CodegenOptions::default()).expect("ir ok");
         assert!(ir.contains("opt_drop_some"), "missing Option recursive drop glue");
         assert!(ir.contains("res_drop_ok"), "missing Result recursive drop glue");
         assert!(ir.contains("arr_drop_b"), "missing Array element recursive drop loop");
         assert!(
-            ir.contains("@dm_rt_str_to_cstr") && ir.contains("@dm_rt_string_drop"),
-            "missing Str.as_cstr temp backing drop"
+            ir.contains("@dm_string_as_cstr") && ir.contains("@dm_rt_string_drop"),
+            "missing String.as_cstr and drop"
         );
 
         let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
@@ -22596,8 +23919,8 @@ module Phase0BuiltinsAndDmRt
 extern_spec("dm_rt")
   def os_cwd(mut out: String) as "dm_os_cwd"
   def os_pid -> Int64 as "dm_os_pid"
-  def fs_read_dir(mut out: Array[String], path: Str) -> Int32 as "dm_fs_read_dir"
-  def fs_open(path: Str, flags: Int32, mode: Int32) -> Int32 as "dm_fs_open"
+  def fs_read_dir(mut out: Array[String], path: StrView) -> Int32 as "dm_fs_read_dir"
+  def fs_open(path: StrView, flags: Int32, mode: Int32) -> Int32 as "dm_fs_open"
   def fs_close(fd: Int32) -> Int32 as "dm_fs_close"
   def proc_wait(pid: Int64, nonblock: Int32, mut code: Int32) -> Int32 as "dm_proc_wait"
   def rt_sleep_ns(ns: Int64) as "dm_rt_sleep_ns"
@@ -22608,7 +23931,7 @@ struct File
 end
 
 impl File
-  def open_readonly(path: Str) -> File
+  def open_readonly(path: StrView) -> File
     fd = dm_rt.fs_open(path, 0_i32, 0_i32)
     File.new(fd: fd)
   end
@@ -23559,7 +24882,7 @@ end
         let dm_src = r#"
 module SugarTsErgonomicsTest
 
-def connect(host: Str, port: Int64 = 8080, retries: Int64 = 3) -> Int64
+def connect(host: StrView, port: Int64 = 8080, retries: Int64 = 3) -> Int64
   port + retries + host.size.to_int
 end
 
@@ -23901,7 +25224,7 @@ end
 const NEG_CONST: Int64 = -7
 const PI_CONST: Float64 = 3.25
 const FLAG_CONST: Bool = true
-const MSG_CONST: Str = "hi"
+const MSG_CONST: StrView = "hi"
 const MASK_U8: UInt8 = 0x0F_u8
 
 # 3. `if` expression where `then` branch terminates (`return`) and `else` produces a value
@@ -24020,14 +25343,14 @@ def main -> Int64
   assert(s_owned[1..=3] == "bcd")
   assert("abcdef".as_str[0..=2] == "abc")
 
-  # Check StringBuf << Char, sb.push!(Char), string interpolation with Char, and puts(Char)
-  sb = StringBuf.new
+  # Check String << Char, s.push!(Char), string interpolation with Char, and puts(Char)
+  mut sb = String.new
   sb << 'A'
   sb << 'B'
   sb.push!('C')
   ch_var: Char = 'D'
   sb << ch_var
-  assert(sb.as_str == "ABCD")
+  assert(sb == "ABCD")
   interp_ch = "ch=#{ch_var}!"
   assert(interp_ch == "ch=D!")
   puts('Q')
@@ -25578,5 +26901,557 @@ end
                 "expected ARM64 hardware instruction `{instr}` in emitted asm"
             );
         }
+    }
+
+    #[test]
+    fn monomorphized_generic_opt_info_sound_for_copy_and_droppable_types() {
+        let dm_src = r#"
+module MonoGenericOptTest
+
+struct Holder[T]
+  val: T
+  tag: Int64
+end
+
+impl[T] Holder[T]
+  def get_tag -> Int64
+    @tag
+  end
+end
+
+def drop_pair[A, B](take a: A, take b: B) -> Int64
+  7
+end
+
+def main -> Int64
+  hi = Holder[Int64].new(val: 10, tag: 3)
+  hs = Holder[String].new(val: "heap_string_over_sso_threshold_1234567890".to_string, tag: 5)
+  a = hi.get_tag
+  b = hs.get_tag
+  c = drop_pair(take 1, take 2)
+  s = "another_heap_string_over_sso_threshold_1234567890".to_string
+  d = drop_pair(take 1, take s)
+  a + b + c + d
+end
+"#;
+        let checked = check_str(dm_src).expect("typecheck ok");
+        let mut opts = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        opts.runtime_contracts = false;
+        let (ir, _) = emit_llvm_ir_with_stats(&checked, &opts).expect("ir ok");
+
+        let find_def_line = |substr: &str| -> String {
+            ir.lines()
+                .find(|l| l.starts_with("define ") && l.contains(substr))
+                .unwrap_or_else(|| panic!("missing define matching `{substr}` in IR"))
+                .to_string()
+        };
+
+        // Positive: Copy instantiation `Holder[Int64]::get_tag` gets full safe LLVM attrs
+        let hi_sig = find_def_line("Holder__i64__get_tag(");
+        assert!(hi_sig.contains("nonnull dereferenceable("), "copy self nonnull: {hi_sig}");
+        assert!(hi_sig.contains("readonly"), "copy self readonly: {hi_sig}");
+        assert!(hi_sig.contains("memory(read)"), "copy memory(read): {hi_sig}");
+        assert!(hi_sig.contains("willreturn"), "copy willreturn: {hi_sig}");
+        assert!(hi_sig.contains("nofree"), "copy nofree: {hi_sig}");
+        assert!(hi_sig.contains("alwaysinline"), "copy alwaysinline: {hi_sig}");
+
+        // Negative + safe subset: Droppable instantiation `Holder[String]::get_tag`
+        // keeps `nonnull dereferenceable` + `inlinehint`, MUST NOT get `nofree` / `memory(read)` / `willreturn`
+        let hs_sig = find_def_line("Holder__DmString__get_tag(");
+        assert!(hs_sig.contains("nonnull dereferenceable("), "droppable self nonnull: {hs_sig}");
+        assert!(hs_sig.contains("inlinehint"), "droppable inlinehint: {hs_sig}");
+        assert!(!hs_sig.contains("nofree"), "droppable MUST NOT get nofree: {hs_sig}");
+        assert!(!hs_sig.contains("memory(read)"), "droppable MUST NOT get memory(read): {hs_sig}");
+        assert!(!hs_sig.contains("willreturn"), "droppable MUST NOT get willreturn: {hs_sig}");
+
+        // Positive: `drop_pair[Int64, Int64]` (all Copy) gets `memory(read|none) nofree willreturn`
+        let dp_copy = find_def_line("drop_pair__i64_i64(");
+        assert!(
+            dp_copy.contains("memory(none)") || dp_copy.contains("memory(read)"),
+            "copy drop_pair memory(none|read): {dp_copy}"
+        );
+        assert!(dp_copy.contains("nofree"), "copy drop_pair nofree: {dp_copy}");
+        assert!(dp_copy.contains("willreturn"), "copy drop_pair willreturn: {dp_copy}");
+
+        // Negative (UB #5): `drop_pair[Int64, String]` (mixed Copy + Droppable) MUST NOT get `nofree`/`memory(none)`/`willreturn`
+        let dp_drop = find_def_line("drop_pair__i64_DmString(");
+        assert!(!dp_drop.contains("nofree"), "mixed droppable MUST NOT get nofree: {dp_drop}");
+        assert!(!dp_drop.contains("memory(none)"), "mixed droppable MUST NOT get memory(none): {dp_drop}");
+        assert!(!dp_drop.contains("willreturn"), "mixed droppable MUST NOT get willreturn: {dp_drop}");
+    }
+
+    #[test]
+    fn option_a_string_clone_interp_and_strview_ir_and_native() {
+        // 1. IR checks: O(1) String.clone -> @dm_rt_string_clone, InterpolatedString -> @dm_rt_string_new (no strbuf!)
+        let ir_src = r#"
+module OptionAIrTest
+
+def clone_str(s: String) -> String
+  s.clone
+end
+
+def make_interp(n: Int64) -> String
+  "count=#{n}!"
+end
+
+def main -> Int64
+  s = make_interp(7)
+  c = clone_str(s)
+  c.byte_len
+end
+"#;
+        let checked = check_str(ir_src).expect("typecheck ok");
+        let ir = emit_llvm_ir(&checked, &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64))
+            .expect("ir ok");
+        // Find bodies of clone_str and make_interp
+        let clone_fn = ir
+            .split("define ")
+            .find(|s| s.contains("clone_str("))
+            .expect("clone_str define");
+        assert!(
+            clone_fn.contains("@dm_rt_string_clone("),
+            "String.clone must emit @dm_rt_string_clone, got:\n{clone_fn}"
+        );
+        assert!(
+            !clone_fn.contains("@dm_rt_str_to_string("),
+            "String.clone must NOT emit @dm_rt_str_to_string, got:\n{clone_fn}"
+        );
+
+        let interp_fn = ir
+            .split("define ")
+            .find(|s| s.contains("make_interp("))
+            .expect("make_interp define");
+        assert!(
+            interp_fn.contains("@dm_rt_string_new("),
+            "InterpolatedString must lower to @dm_rt_string_new, got:\n{interp_fn}"
+        );
+        assert!(
+            interp_fn.contains("@dm_rt_string_push_str(")
+                && interp_fn.contains("@dm_rt_string_push_i64("),
+            "InterpolatedString must emit @dm_rt_string_push_*, got:\n{interp_fn}"
+        );
+        assert!(
+            !interp_fn.contains("strbuf"),
+            "InterpolatedString must NOT emit any strbuf calls, got:\n{interp_fn}"
+        );
+
+        // 2. Full native execution test covering StrView, COW String, SSO->Heap, self-push,
+        //    find/rfind/find_char/rfind_char, slice_bytes, indexing, extend StrView, and Map[String, V] StrView lookup
+        let native_src = r#"
+module OptionANativeTest
+
+view struct SlicePair
+  head: StrView
+  tail: StrView
+end
+
+extend StrView
+  def first_byte_or_zero -> UInt8
+    if self.byte_len == 0 then 0_u8 else self[0] end
+  end
+end
+
+struct Map[K, V]
+  ks: Array[K]
+  vs: Array[V]
+end
+
+impl[K, V] Map[K, V]
+  def new -> Map[K, V]
+    Map[K, V].new(ks: Array[K].new, vs: Array[V].new)
+  end
+
+  def set!(k: K, v: V)
+    i = 0
+    n = @ks.size.to_int
+    while i < n
+      if @ks[i] == k
+        @vs[i] = v
+        return
+      end
+      i += 1
+    end
+    @ks.push!(k)
+    @vs.push!(v)
+  end
+
+  def get(k: K) -> Option[V]
+    i = 0
+    n = @ks.size.to_int
+    while i < n
+      if @ks[i] == k
+        return Some(@vs[i])
+      end
+      i += 1
+    end
+    None
+  end
+
+  def has?(k: K) -> Bool
+    match get(k)
+    when Some(_) then true
+    when None then false
+    end
+  end
+
+  def delete!(k: K) -> Option[V]
+    i = 0
+    n = @ks.size.to_int
+    while i < n
+      if @ks[i] == k
+        old = @vs[i]
+        @ks[i] = @ks[n - 1]
+        @vs[i] = @vs[n - 1]
+        _ = @ks.pop!
+        _ = @vs.pop!
+        return Some(old)
+      end
+      i += 1
+    end
+    None
+  end
+end
+
+def append_bang!(mut s: String, tag: StrView)
+  s.push_str!(tag)
+  s.push_char!('!')
+end
+
+def choose_view(flag: Bool, a: StrView, b: String) -> StrView
+  if flag then a else b end
+end
+
+def main -> Int64
+  # 1. String.new, <<, push!, push_str!, push_byte!, push_char!, chained <<, fused interp
+  mut s = String.new
+  assert(s.byte_len == 0 && s.size == 0 && s.len == 0 && s.empty?)
+  s << "hi" << " " << 42 << " " << true
+  assert(s == "hi 42 true")
+  s.push!(" #{'A'} #{3.5}")
+  assert(s == "hi 42 true A 3.5")
+  s.push_byte!(33_u8)
+  s.push_char!('é')
+  assert(s == "hi 42 true A 3.5!é")
+
+  # 2. SSO (<=23B) -> Heap (>23B) promotion + COW clone isolation
+  mut sso = String.new
+  sso.push!("01234567890123456789012")
+  assert(sso.byte_len == 23)
+  sso_copy = sso.clone
+  sso.push_byte!(51_u8)
+  assert(sso.byte_len == 24)
+  assert(sso == "012345678901234567890123")
+  assert(sso_copy == "01234567890123456789012")
+
+  # Heap COW isolation after O(1) clone
+  heap_orig = sso.clone
+  append_bang!(mut sso, "_cow_heap_mutation")
+  assert(sso == "012345678901234567890123_cow_heap_mutation!")
+  assert(heap_orig == "012345678901234567890123")
+
+  # Chained `t = s << ...` must clone cleanly without double-free
+  t = sso << "_chain"
+  assert(t == "012345678901234567890123_cow_heap_mutation!_chain")
+  assert(sso == t)
+
+  # 3. Self-push (SSO and Heap)
+  mut sp = String.new
+  sp.push!("abc")
+  sp.push!(sp)
+  assert(sp == "abcabc")
+  sp.push_str!(sp.slice_bytes(1, 5))
+  assert(sp == "abcabcbcab")
+  sp.push!(sp)
+  sp.push!(sp)
+  assert(sp.byte_len == 40)
+
+  # 4. with_capacity, reserve!, truncate!, clear!
+  mut w = String.with_capacity(64)
+  w.push!("abcdefghij")
+  w.reserve!(128)
+  w.truncate!(4)
+  assert(w == "abcd" && w.byte_len == 4)
+  w.truncate!(100)
+  assert(w == "abcd")
+  w.clear!()
+  assert(w.empty? && w.byte_len == 0)
+  w.push!("reused")
+  assert(w == "reused")
+
+  # 5. find / rfind / find_char / rfind_char / slice_bytes / indexing / extend StrView
+  hay = "alpha::beta::gamma"
+  assert(hay.find("::") == Some(5))
+  assert(hay.rfind("::") == Some(11))
+  assert(hay.find("zzz") == None)
+  assert(hay.rfind("zzz") == None)
+  assert(hay.find_char(':') == Some(5))
+  assert(hay.rfind_char(':') == Some(12))
+  assert(hay.find_char('z') == None)
+  assert(hay.rfind_char('z') == None)
+  assert(hay[0] == 97_u8)
+  sub: StrView = hay[0...5]
+  assert(sub == "alpha")
+  assert(hay.slice_bytes(7, 11) == "beta")
+  assert(hay.first_byte_or_zero == 97_u8)
+  assert(sub.first_byte_or_zero == 97_u8)
+  pair = SlicePair.new(head: hay.slice_bytes(0, 5), tail: choose_view(false, sub, w))
+  assert(pair.head == "alpha" && pair.tail == "reused")
+
+  # 6. Heterogeneous Map[String, Int64] lookup with short & long (>23B) StrView keys
+  mut m = Map[String, Int64].new
+  long_key = "this_is_a_very_long_heap_allocated_map_key_over_24_bytes"
+  m.set!("alpha", 10)
+  m.set!(long_key, 99)
+  k_short: StrView = hay[0...5]
+  k_long: StrView = long_key.as_str
+  assert(m.get(k_short) == Some(10))
+  assert(m[k_short] == Some(10))
+  assert(m.has?(k_short))
+  assert(m.contains?(k_short))
+  assert(k_short in m)
+  assert(m.get(k_long) == Some(99))
+  assert(m[k_long] == Some(99))
+  assert(m.contains?(k_long))
+  assert(k_long in m)
+  assert(m.remove!(k_long) == Some(99))
+  assert(!m.has?(k_long))
+  assert(!(k_long in m))
+
+  puts "OPTION_A_OK"
+  0
+end
+"#;
+        let stdout = compile_and_run_v02(native_src, CodegenOptions::default());
+        assert_eq!(stdout, "OPTION_A_OK");
+    }
+
+    #[test]
+    fn option_a_verifier_regressions_nosync_mixed_view_and_temp_drops() {
+        // Bug #1: String mutators (`push_str!`, `<<`, `clear!()`, `clone()`) MUST NOT get `nosync` at -O3
+        let nosync_src = r#"
+module OptionANoSyncReg
+
+def append_it(mut s: String, tag: StrView)
+  s.push_str!(tag)
+end
+
+def shl_it(mut s: String, tag: StrView)
+  s << tag
+end
+
+def clear_it(mut s: String)
+  s.clear!()
+end
+
+def clone_it(s: String) -> String
+  s.clone()
+end
+
+def main -> Int64
+  mut a = String.new
+  append_it(mut a, "hello")
+  shl_it(mut a, "_world")
+  c = clone_it(a)
+  clear_it(mut a)
+  c.byte_len
+end
+"#;
+        let checked_ns = check_str(nosync_src).expect("typecheck ok");
+        let mut o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        o3.runtime_contracts = false;
+        let ir_o3 = emit_llvm_ir(&checked_ns, &o3).expect("ir o3 ok");
+        for fname in ["append_it(", "shl_it(", "clear_it(", "clone_it("] {
+            let def_line = ir_o3
+                .lines()
+                .find(|l| l.starts_with("define ") && l.contains(fname))
+                .unwrap_or_else(|| panic!("missing define for `{fname}`"));
+            assert!(
+                !def_line.contains("nosync"),
+                "String mutator/clone `{fname}` MUST NOT emit `nosync` at -O3: {def_line}"
+            );
+        }
+
+        // Bug #2: `if`/`match` mixing `String` first then `StrView` second in `no_alloc`
+        // MUST NOT emit `@dm_rt_str_to_string` (zero heap alloc, zero leak!)
+        let mixed_view_src = r#"
+module OptionAMixedViewNoAlloc
+no_alloc
+
+def pick_if_len(flag: Bool, s: String, v: StrView) -> Int64
+  x = if flag then s else v end
+  x.byte_len
+end
+
+def pick_match_len(n: Int64, s: String, v: StrView) -> Int64
+  x = match n
+  when 0 then s
+  when _ then v
+  end
+  x.byte_len
+end
+
+def main -> Int64
+  s = "a_very_long_string_exceeding_sso_23_bytes_limit_1"
+  v: StrView = "another_very_long_view_exceeding_sso_23_bytes_limit_22"
+  a = pick_if_len(true, s, v)
+  b = pick_if_len(false, s, v)
+  c = pick_match_len(0, s, v)
+  d = pick_match_len(1, s, v)
+  assert(a == 49 && b == 54 && c == 49 && d == 54)
+  0
+end
+"#;
+        let checked_mv = check_str(mixed_view_src).expect("no_alloc mixed String/StrView must pass typeck");
+        let ir_mv = emit_llvm_ir(&checked_mv, &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64))
+            .expect("ir mv ok");
+        for fname in ["pick_if_len(", "pick_match_len("] {
+            let body = ir_mv
+                .split("define ")
+                .find(|s| s.contains(fname))
+                .unwrap_or_else(|| panic!("missing define `{fname}`"));
+            assert!(
+                !body.contains("@dm_rt_str_to_string("),
+                "`{fname}` must NOT call @dm_rt_str_to_string when mixing String and StrView:\n{body}"
+            );
+        }
+        let mv_out = compile_and_run_v02(mixed_view_src, CodegenOptions::default());
+        assert_eq!(mv_out, "");
+
+        // Bug #3: Fresh temporary DmStrings in push!/push_str!/<</interp/find/rfind must be dropped!
+        let temp_drop_src = r#"
+module OptionATempDropReg
+
+def make_long(tag: Int64) -> String
+  mut s = String.with_capacity(48)
+  s << "long_heap_allocated_temporary_string_" << tag
+  s
+end
+
+def use_temps(mut dst: String, hay: StrView) -> Int64
+  dst.push!(make_long(1))
+  dst.push_str!(make_long(2))
+  dst << make_long(3)
+  interp = "p_#{make_long(4)}_s"
+  o1 = hay.find(make_long(5))
+  o2 = hay.rfind(make_long(6))
+  _ = (o1, o2)
+  interp.byte_len
+end
+
+def main -> Int64
+  mut dst = String.new
+  hay = "long_heap_allocated_temporary_string_5::long_heap_allocated_temporary_string_6"
+  n = use_temps(mut dst, hay)
+  assert(n == 42)
+  assert(dst.contains?("long_heap_allocated_temporary_string_1"))
+  assert(dst.contains?("long_heap_allocated_temporary_string_2"))
+  assert(dst.contains?("long_heap_allocated_temporary_string_3"))
+  puts "TEMP_DROP_OK"
+  0
+end
+"#;
+        let checked_td = check_str(temp_drop_src).expect("typecheck ok");
+        let ir_td = emit_llvm_ir(&checked_td, &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64))
+            .expect("ir td ok");
+        let use_temps_ir = ir_td
+            .split("define ")
+            .find(|s| s.contains("use_temps("))
+            .expect("use_temps define");
+        let drop_count = use_temps_ir.matches("@dm_rt_string_drop(").count();
+        // 6 fresh make_long(...) temporaries + 1 local `interp` = at least 7 drops!
+        assert!(
+            drop_count >= 7,
+            "expected >= 7 @dm_rt_string_drop calls in use_temps (6 fresh temps + local interp), found {drop_count}:\n{use_temps_ir}"
+        );
+        let td_out = compile_and_run_v02(temp_drop_src, CodegenOptions::default());
+        assert_eq!(td_out, "TEMP_DROP_OK");
+
+        // Bug #5 (verifier follow-up): `opt.unwrap_or(fallback)` MUST NOT drop borrowed `opt` payload or `fallback`!
+        let unwrap_or_uaf_src = r#"
+module OptionAUnwrapOrNoUaf
+
+def main -> Int64
+  opt: Option[String] = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string)
+  none_opt: Option[String] = None
+  fallback = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string
+  mut out = String.new
+  out.push!(opt.unwrap_or(fallback))
+  out.push!("|")
+  out.push!(none_opt.unwrap_or(fallback))
+  # Churn heap allocations to expose any UAF immediately
+  a = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".to_string
+  b = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD".to_string
+  c = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE".to_string
+  _ = (a, b, c)
+  assert(fallback == "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+  if v = opt
+    assert(v == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+  else
+    assert(false)
+  end
+  assert(out == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+  puts "UNWRAP_OR_NO_UAF_OK"
+  0
+end
+"#;
+        let uaf_out = compile_and_run_v02(unwrap_or_uaf_src, CodegenOptions::default());
+        assert_eq!(uaf_out, "UNWRAP_OR_NO_UAF_OK");
+
+        // Bug #6 (Stage 3b): returning `@field` or borrowed `String` param coerced to `StrView`
+        // MUST NOT clone an SSO `String` onto the callee stack (dangling pointer at -O0 & heap leak).
+        let sso_view_ret_src = r##"
+module OptionASsoViewRet
+
+struct MsgBox
+  detail: String
+end
+
+impl MsgBox
+  def message -> StrView
+    @detail
+  end
+end
+
+def view_param(s: String) -> StrView
+  s
+end
+
+def main -> Int64
+  # `.to_string` builds an inline SSO String (<= 23B), not static rodata
+  b = MsgBox.new(detail: "missing file".to_string)
+  s = "short_sso_15".to_string
+  assert(b.message == "missing file")
+  assert(view_param(s) == "short_sso_15")
+  puts "#{b.message}|#{view_param(s)}"
+  0
+end
+"##;
+        let checked_sv = check_str(sso_view_ret_src).expect("typecheck sso view ret ok");
+        let ir_sv = emit_llvm_ir(
+            &checked_sv,
+            &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        )
+        .expect("ir sso view ret ok");
+        let msg_ir = ir_sv
+            .split("define ")
+            .find(|s| s.contains("MsgBox__message("))
+            .expect("MsgBox__message define");
+        assert!(
+            !msg_ir.contains("@dm_rt_string_clone("),
+            "MsgBox.message -> StrView must not clone @detail onto callee stack:\n{msg_ir}"
+        );
+        let vp_ir = ir_sv
+            .split("define ")
+            .find(|s| s.contains("view_param("))
+            .expect("view_param define");
+        assert!(
+            !vp_ir.contains("@dm_rt_string_clone("),
+            "view_param -> StrView must not clone borrowed param onto callee stack:\n{vp_ir}"
+        );
+        let sv_out = compile_and_run_v02(
+            sso_view_ret_src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        assert_eq!(sv_out, "missing file|short_sso_15");
     }
 }

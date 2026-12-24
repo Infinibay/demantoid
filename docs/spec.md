@@ -11,11 +11,11 @@
 1. **Ruby readability + TypeScript ergonomics:** `def ... end` blocks (and short form `= expr`), `@field` for `struct` state access, `"#{expr}"` interpolation, raw strings `r"..."`/`r#"..."#`, `name?` predicates, explicit `name!` mutation, zero-GC inlined blocks `do |x| ... end` / `{ it * 2 }` / `&:method`, default parameters, `Option[T]` narrowing, `cfg with { ... }`, `{ a, b } = s`, `[...a, ...b]`, and `|>`.
 2. **Deterministic memory without GC or `<'a>`:** 5-layer *Mutable Value Semantics* (MVS) + deterministic RAII (`impl Drop` LIFO):
    - Layer 1: `struct` owns its fields (no stored borrowed references), immutable borrow by default, exclusive `mut`, `take` to transfer ownership, `uses(@field)` for partial borrows.
-   - Layer 2: 2nd-class views (`Str`, `Bytes`/`Slice[T]`, `view struct`, `view def`) that live exclusively on the stack/in registers and never escape into a regular `struct`.
+   - Layer 2: 2nd-class views (`StrView`, `Bytes`/`Slice[T]`, `view struct`, `view def`) that live exclusively on the stack/in registers and never escape into a regular `struct`.
    - Layer 3: typed lexical regions (`region do |arena|`) as explicit capabilities for phase-scoped memory.
    - Layer 4: dynamic lifetimes via `Pool[T]` + `Handle[T]` (8-byte generational handles) and `Shared[T]` (immutable acyclic ARC).
    - Layer 5: structured concurrency (`task_scope do |s| ... s.spawn { ... } ... end`, safe even inside `while`/`for` loops) and detached tasks (`spawn_detached`).
-3. **High-performance ergonomic text:** separation between `String` (owned, 24B/12B, `.rodata` + 23B/11B SSO + free `\0` terminator for C FFI), `Str` (16B/8B view with automatic coercion from `String`/`StringBuf`), `StringBuf` (mutable with O(1) zero-copy `.freeze`), `Path`, and `CStr`.
+3. **High-performance ergonomic text (2 core string types):** clean separation between **`String`** (owned, 24B/12B, 4-state tagged: 23B/11B inline SSO + `.rodata` Static + ARC Heap + Region + free `\0` terminator, mutable under `mut` via COW + inline SSO with `String.new`/`String.with_capacity(n)`/`<<`/`push!`/`push_str!`/`push_byte!`/`push_char!`/`clear!`/`reserve!`/`truncate!`, and O(1) ARC `.clone`) and **`StrView`** (16B/8B `Copy` 2nd-class borrowed view with automatic coercion from `String` and literals, unified `extend StrView` methods auto-dispatched on `String`, and heterogeneous `Map[String, V]` lookup), plus **`ffi.CStr`** (`std.os.ffi`) strictly for C FFI pointers (`String.as_cstr -> ffi.CStr`).
 4. **Composition without inheritance:** `trait` + `impl` (including default methods with `yield` such as `Enumerable[T]` and impls on primitive types), monomorphized static polymorphism by default (`x: Drawable`), explicit dynamic dispatch (`any Drawable`), closed sum types (`enum ... via variants`), delegation (`impl T for S via @field`, `delegate :m to: @field`), and lexical extensions (`extend`).
 5. **First-class modern x86_64 and ARM64 hardware:** 128-bit integers (`Int128`/`UInt128`) + double-width arithmetic (`widening_mul`, `carrying_add`, `borrowing_sub`, `div_rem_u64`), half-precision floats (`Float16`/`BFloat16`), native SIMD (`Vec[T, N]` and aliases `u8x16`..`f64x4`), `saturating do ... end` blocks, dynamic CPU dispatch (`dispatch cpu`, `#[target_feature]`, `#[multiversion]`), explicit alignment (`#[repr(C, align(N))]`), 128-bit atomics (`Atomic.*_u128` / `AtomicU128` → `CMPXCHG16B`/`CASP`), bit iteration (`for bit in mask.ones` → `TZCNT`+`BLSR`), hardware bit-ops (`rotl`/`rotr`/`bit_reverse`/`pext`/`pdep`/`clmul`), CPU/cache primitives (`Cpu.*`, `Mem.prefetch_*`/`stream_store_*`/`stream_copy!`), and crypto/CRC acceleration (`CryptoHw.*`).
 6. **Native formal verification in pure Rust (0 external dependencies):** `requires` / `ensures` / `invariant` / `decreases` contracts and inline `where` refinements, `verified` / `total` / `pure` modifiers, mathematical `spec def` functions, `proof { ... }` blocks, `trusted(reason: "...")` boundary, and `extern_spec`, built on a pure functional **VIR** (exact LIA solver + GMI cuts + bitwise reasoning + 8..128-bit integers + MVS + concrete counterexamples + `specs.lock`).
@@ -199,6 +199,8 @@ DispatchCpuExpr::= "dispatch" "cpu" Term
   - `(sum, carry) = a.carrying_add(b, cin)` and `(diff, borrow) = a.borrowing_sub(b, bin)`.
   - `(q, r) = x128.div_rem_u64(d)` (exact `128 ÷ 64` division).
 - **`Float16` (`_f16`) and `BFloat16` (`_bf16`):** 2 bytes (`half` and `bfloat` in LLVM 23), with native arithmetic and `.to_f32` / `.to_f64` conversions.
+- **OCP Sub-Byte Floats (`Float8E4M3` / `F8E4M3` / `FP8`, `Float8E5M2` / `F8E5M2`, `Float4E2M1` / `F4E2M1` / `FP4`, and packed `Float4x2` / `FP4x2`):** 1-byte storage (`i8` in LLVM 23) with literal suffixes `_f8`/`_f8e4m3`, `_f8e5m2`, `_f4`/`_f4e2m1`, packed 2×FP4 helpers (`Float4x2.pack(lo, hi)`, `.lo`, `.hi`), full arithmetic (promoted to `Float32` and rounded back), unary `-` sign-bit flip, and `.to_f8e4m3`/`.to_f8`/`.to_f8e5m2`/`.to_f4`/`.to_f32`/`.to_f64` conversions.
+- **Device & Host Float Math Methods:** `Float32` and `Float64` expose `.abs`, `.sqrt`, `.rsqrt`, `.exp`, `.ln`, `.log2`, `.sin`, `.cos`, `.tanh`, `.floor`, `.ceil`, `.round`, `.min`, `.max`, `.fma`, and `.powf`.
 
 ### 4.2 Native SIMD Vectors (`Vec[T, N]`) and `saturating do`
 - **Types:** `Vec[T, N]` and ergonomic aliases `u8x16`, `u8x32`, `i8x16`, `i32x4`, `i32x8`, `u32x4`, `u64x2`, `u64x4`, `f16x8`, `bf16x8`, `f32x4`, `f32x8`, `f64x2`, `f64x4`.
@@ -230,30 +232,39 @@ DispatchCpuExpr::= "dispatch" "cpu" Term
 - **CPU and Cache:** `Cpu.has_feature?(name)`, `Cpu.feature_mask`, `Cpu.spin_hint` (`pause`/`yield`), `Cpu.cycles` (`rdtsc`/`CNTVCT_EL0`), `Mem.prefetch_read(ptr, locality)`, `Mem.prefetch_write(ptr, locality)` (`prefetcht0`/`prfm`), `Mem.stream_store_u64(ptr, val)`, `Mem.stream_store_u128(ptr, val)` (`movnti`), `Mem.stream_copy!(dst, src, len)`.
 - **Hardware Cryptography and Checksums (`CryptoHw.*`):** `crc32c_u8`, `crc32c_u64` (`SSE4.2` / `ARMv8-CRC`), `clmul64`, `aes_enc_round`, `aes_enc_last`, `aes_dec_round`, `aes_dec_last`, `aes_imc` (`AES-NI` / `ARMv8-AES`), `sha256_rnds2`, `sha256_msg1`, `sha256_msg2` (`SHA-NI` / `ARMv8-SHA2`).
 
+### 4.5 First-Class Vendor-Neutral GPU Compute (`gpu kernel def`, `GpuSlice[T]`, `fast_math do`, `dispatch gpu`)
+See [docs/gpu.md](gpu.md) for the complete GPU & ML guide.
+- **Kernels (`gpu kernel def` / `gpu def`):** Launchable kernels enforce `no_alloc` statically and compile from a single `.dm` source through LLVM 23 to **NVIDIA PTX (`nvptx64-nvidia-cuda`)**, **AMD AMDGCN (`amdgcn-amd-amdhsa`)**, **Intel Level Zero SPIR-V (`spirv64-unknown-unknown`)**, and a **host CPU fallback thunk** — with zero compile-time vendor SDK dependencies. At runtime, `demantoid-rt` dynamically loads `libcuda.so.1`, `libamdhip64.so`, or `libze_loader.so.1` via `dlopen` (or runs the CPU fallback when no GPU is available or `DEMANTOID_GPU_BACKEND=cpu` is set).
+- **2nd-Class Device Views (`GpuSlice[T]`):** Represented as `(ptr, len)` on host and unpacked to flat `(ptr addrspace(1), i64)` kernel arguments with `readonly` (immutable) or `noalias` (`mut`) LLVM attributes.
+- **Device Intrinsics (`gpu.*`):** `gpu.id` (`global_id_x`), `global_id_y/z`, `block_id(_x/y/z)`, `thread_id(_x/y/z)`, `block_dim(_x/y/z)`, `grid_dim(_x/y/z)`, `subgroup_size`, `lane_id`, and `gpu.barrier!`.
+- **`fast_math do ... end`:** Enables LLVM `fast` floating-point flags on operations inside the lexical block.
+- **Capability-Only `dispatch gpu`:** Dispatches on vendor-neutral hardware capabilities (`f16`, `bf16`, `fp8`, `fp4`, `f64`, `matrix_f16`, `matrix_bf16`, `matrix_fp8`, `matrix_fp4`, `subgroup_shuffle`, `async_copy`, `graph_capture`, `hardware_gpu`, `shared_mem`, `atomics_f32`) queried via `dm_gpu_capability_mask`. Vendor names (`cuda`, `rocm`, `intel`, etc.) are statically rejected.
+- **Verified GPU Bounds (`verified gpu kernel def`):** `demantoid-verify` models symbolic GPU coordinates and automatically proves `GpuBoundsSafe` (`0 <= idx < slice.len`) on every `GpuSlice` read/write.
+
 ---
 
 ## 5. Core Semantic Rules (MVS, ABI, and Verification)
 
 ### 5.1 Ownership, Borrowing, and Views (MVS without `<'a>`)
-1. **A regular `struct` exclusively owns its fields:** no field of a regular `struct` may have a view type (`Str`, `Bytes`, `Slice[T]`, `view struct`).
+1. **A regular `struct` exclusively owns its fields:** no field of a regular `struct` may have a view type (`StrView`, `Bytes`, `GpuSlice[T]`, `Slice[T]`, `view struct`).
 2. **Parameters:**
    - `x: T` (no modifier): immutable borrow for the duration of the call (zero copies, zero moves).
    - `mut x: T`: exclusive mutable borrow (two `mut` arguments may never alias → LLVM `noalias` attribute).
    - `take x: T`: transfers ownership to the callee (the caller can no longer use `x`).
-3. **2nd-class views (`view struct`, `Str`, `Bytes`, `view def`):** lexically bounded to the intersection of their borrowed sources, without `<'a>` annotations.
+3. **2nd-class views (`view struct`, `StrView`, `Bytes`, `view def`):** lexically bounded to the intersection of their borrowed sources, without `<'a>` annotations.
 4. **Blocks vs. Closures:** `do |x| ... end` and `{ |x| ... }` are **non-escaping inlined blocks** by default (0 heap, supporting `break`/`next`/`return`/`try` with RAII). Lambdas `|x: T| expr` and `Fn(...) -> R` types enable typed callbacks.
 5. **Independent lexical scoping per branch:** local variables introduced in `if`/`elsif`/`else` or `match` branches do not leak their type or shadow/truncate identically named variables in sibling branches.
 
 ### 5.2 ABI Memory Layout
-- **`String`:** 24 bytes (64-bit) / 12 bytes (32-bit). 23B/11B SSO + `.rodata` + heap + free `\0` terminator for C FFI.
-- **`Str` / `Bytes`:** 16 bytes (64-bit) / 8 bytes (32-bit), `Copy`, `(ptr, len)`. Implicit coercion from `String`/`StringBuf`.
-- **`StringBuf`:** same 24B/12B ABI with inline SBO and O(1) zero-copy `.freeze`.
+- **`String`:** 24 bytes (64-bit) / 12 bytes (32-bit), 4-state tagged: 23B/11B inline SSO + `.rodata` Static + ARC Heap + Region + free `\0` terminator for C FFI (`String.as_cstr -> ffi.CStr`, O(1) zero-alloc). Mutable under `mut` via COW + inline SSO (`String.new`, `String.with_capacity(n)`, `<<`, `push!`, `push_str!`, `push_byte!`, `push_char!`, `clear!`, `reserve!`, `truncate!`), O(1) ARC `.clone`, zero-alloc SSO for strings and interpolations `<= 23B`.
+- **`StrView` / `Bytes`:** 16 bytes (64-bit) / 8 bytes (32-bit), `Copy`, `(ptr, len)`. 2nd-class borrowed views (stack/params/returns/`view struct` only; cannot live in regular `struct`s). `String` and literals auto-coerce to `StrView`; `.byte_len`/`.len`/`.size` return `Int64`; `s[i]` returns `UInt8`; `s[a...b]`/`s[a..b]` and `.slice_bytes(a, b)` return `StrView`; `.find`/`.rfind`/`.find_char`/`.rfind_char` return `Option[Int64]`; `extend StrView` methods auto-dispatch on `String`; `Map[String, V]` supports heterogeneous `StrView` lookups.
+- **`ffi.CStr` (`std.os.ffi`):** raw `*const c_char` C FFI pointer only. Only `String.as_cstr -> ffi.CStr` is permitted (convert `StrView` via `.to_string.as_cstr` or bind an owned `String` first).
 - **`Option[T]` / `Result[T, E]`:** unboxed `{ i8, T }` and `{ i8, T, E }`.
-- **`no_alloc`:** statically forbids any invocation or type that requires the global heap allocator.
+- **`no_alloc`:** statically forbids any invocation or type that requires the global heap allocator (`StrView` and `Bytes` remain 100% `no_alloc`; `String` constructors/mutators/`clone`/concat/interpolation are statically forbidden in `no_alloc`).
 
 ### 5.3 Formal Verification (3 Profiles)
 - **Dev (`dm run` / `dm build`):** contracts compiled as runtime assertions (< 200 ms).
-- **Verify (`dm verify`):** Native pure-Rust formal verifier (`demantoid-verify`: LIA + GMI + bitwise + 8..128-bit integers + `DivSafe` + `ExactCast` + `CallRequires` + `while`/`forall`/`decreases` + `spec def`/`proof` + concrete counterexamples) and optional `.vir.txt` certificates (`--emit-cert`).
+- **Verify (`dm verify`):** Native pure-Rust formal verifier (`demantoid-verify`: LIA + GMI + bitwise + 8..128-bit integers + `DivSafe` + `ExactCast` + `CallRequires` + `GpuBoundsSafe` + `while`/`forall`/`decreases` + `spec def`/`proof` + concrete counterexamples) and optional `.vir.txt` certificates (`--emit-cert`).
 - **Release Verified (`dm build --verified -O2|-O3`):** requires full verification, validates `specs.lock`, and reports TCB via `dm audit --json`; eliminates redundant runtime checks and injects `@llvm.assume`, `range(...)`, `nsw`/`nuw`, and `willreturn`.
 
 ---
@@ -264,12 +275,12 @@ DispatchCpuExpr::= "dispatch" "cpu" Term
 crates/
 ├── demantoid-ast/          # Span, full AST, attributes (#[cfg], #[repr], #[multiversion]), pretty-printer
 ├── demantoid-lexer/        # Lexer with `#{...}` interpolation, raw strings, 128b/f16/bf16 suffixes, `?`/`!`, `@field`
-├── demantoid-parser/       # Recursive-descent + Pratt parser + `dispatch cpu` + `saturating do`
-├── demantoid-typeck/       # Type checker, generics, traits, MVS, views, Option narrowing, SIMD/CPU builtins, `no_alloc`
-├── demantoid-verify/       # Native pure-Rust formal verifier (VIR + LIA/GMI/Bitwise/128-bit/MVS) + `specs.lock` + audit
+├── demantoid-parser/       # Recursive-descent + Pratt parser + `dispatch cpu`/`gpu` + `saturating`/`fast_math do`
+├── demantoid-typeck/       # Type checker, generics, traits, MVS, views, Option narrowing, SIMD/CPU/GPU/FP8/FP4, `no_alloc`
+├── demantoid-verify/       # Native pure-Rust formal verifier (VIR + LIA/GMI/Bitwise/128-bit/MVS/GPU bounds) + `specs.lock` + audit
 ├── demantoid-opt/          # Purity analysis, range analysis, vectorization, auto-parallelization, and `--opt-report` reports
-├── demantoid-codegen-llvm/ # LLVM 23 IR emitter (6 architectures, LTO, SIMD, target-features, CMPXCHG16B/CASP, C FFI)
-├── demantoid-rt/           # Rust runtime (`no_std`-friendly C ABI: String/Array/Pool/Region/Task/IO/Crypto/CPU/Atomics)
+├── demantoid-codegen-llvm/ # LLVM 23 IR emitter (6 CPU archs + NVPTX/AMDGCN/SPIR-V GPU kernels, LTO, SIMD, C FFI)
+├── demantoid-rt/           # Rust runtime (`no_std`-friendly C ABI: String/Array/Pool/Region/Task/IO/Crypto/CPU/GPU HAL/FP8-FP4)
 ├── demantoid-lsp/          # Stdio JSON-RPC 2.0 Language Server (zero-dependency)
 └── demantoid-cli/          # `dm` binary (11 subcommands: init, parse, check, verify, build, run, bench, audit, test, fmt, lsp)
 ```

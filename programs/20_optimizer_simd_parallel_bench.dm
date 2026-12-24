@@ -200,11 +200,11 @@ def optbench_simd_strings -> Int64
   while i < 50000
     u = s.upcase
     d = u.downcase
-    total += d.size.to_int
+    total += d.size
     i += 1
   end
   us = t0.elapsed.as_us
-  if total != 50000 * s.size.to_int
+  if total != 50000 * s.size
     puts "ERROR: simd strings failed"
     return -1
   end

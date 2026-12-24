@@ -7,6 +7,32 @@ import std.error
 import std.data.value
 
 # ============================================================
+# Formally Verified RFC 8259 Surrogate Pair & Hex Digit Kernels
+# ============================================================
+
+pub verified total def json_hex_val(b: Int64) -> res: Int64
+  ensures res >= -1 && res <= 15
+
+  if b >= 48 && b <= 57
+    b - 48
+  elsif b >= 65 && b <= 70
+    b - 55
+  elsif b >= 97 && b <= 102
+    b - 87
+  else
+    -1
+  end
+end
+
+pub verified total def json_surrogate_codepoint(hi: Int64, lo: Int64) -> res: Int64
+  requires hi >= 0xD800 && hi <= 0xDBFF
+  requires lo >= 0xDC00 && lo <= 0xDFFF
+  ensures  res >= 0x10000 && res <= 0x10FFFF
+
+  0x10000 + ((hi - 0xD800) * 1024) + (lo - 0xDC00)
+end
+
+# ============================================================
 # Internal Low-Level Scanning Helpers
 # ============================================================
 
@@ -19,22 +45,14 @@ def is_digit?(b: UInt8) -> Bool
 end
 
 def hex_val(b: UInt8) -> Int64
-  if b >= 48_u8 && b <= 57_u8
-    (b - 48_u8).to_i64
-  elsif b >= 65_u8 && b <= 70_u8
-    (b - 55_u8).to_i64
-  elsif b >= 97_u8 && b <= 102_u8
-    (b - 87_u8).to_i64
-  else
-    -1
-  end
+  json_hex_val(b.to_i64)
 end
 
 def hex_char(n: UInt8) -> UInt8
   if n < 10_u8 then 48_u8 + n else 87_u8 + n end
 end
 
-def skip_ws_len(s: Str, pos: Int64, len: Int64) -> Int64
+def skip_ws_len(s: StrView, pos: Int64, len: Int64) -> Int64
   i = pos
   while i < len
     b = s.byte_at(i)
@@ -45,27 +63,29 @@ def skip_ws_len(s: Str, pos: Int64, len: Int64) -> Int64
 end
 
 # Fast SIMD-backed string skipper (assumes s[start] == '"')
-def skip_string_fast(s: Str, start: Int64, len: Int64) -> Int64
+def skip_string_fast(s: StrView, start: Int64, len: Int64) -> Int64
   i = start + 1
   while i < len
-    q = s.slice(i, len).index_of('"')
-    return -1 if q < 0
-    pos = i + q
-    bs = 0
-    k = pos - 1
-    while k >= start + 1 && s.byte_at(k) == 92_u8
-      bs += 1
-      k -= 1
+    if q = s.slice(i, len).find_char('"')
+      pos = i + q
+      bs = 0
+      k = pos - 1
+      while k >= start + 1 && s.byte_at(k) == 92_u8
+        bs += 1
+        k -= 1
+      end
+      if (bs & 1) == 0
+        return pos + 1
+      end
+      i = pos + 1
+    else
+      return -1
     end
-    if (bs & 1) == 0
-      return pos + 1
-    end
-    i = pos + 1
   end
   -1
 end
 
-def skip_value_fast(s: Str, start: Int64, len: Int64, depth: Int64) -> Int64
+def skip_value_fast(s: StrView, start: Int64, len: Int64, depth: Int64) -> Int64
   return -1 if depth > 64
   i = start
   return -1 if i >= len
@@ -119,7 +139,7 @@ def skip_value_fast(s: Str, start: Int64, len: Int64, depth: Int64) -> Int64
 end
 
 # Strict RFC 8259 string parser (caller ensures s.byte_at(start) == '"'): returns index after closing `"` or -1
-def parse_string_body(s: Str, start: Int64, len: Int64) -> Int64
+def parse_string_body(s: StrView, start: Int64, len: Int64) -> Int64
   i = start + 1
   while i < len
     b = s.byte_at(i)
@@ -169,13 +189,13 @@ def parse_string_body(s: Str, start: Int64, len: Int64) -> Int64
   -1
 end
 
-def parse_string_len(s: Str, start: Int64, len: Int64) -> Int64
+def parse_string_len(s: StrView, start: Int64, len: Int64) -> Int64
   return -1 if start >= len || s.byte_at(start) != 34_u8
   parse_string_body(s, start, len)
 end
 
 # Strict RFC 8259 number parser: returns index after number or -1
-def parse_number_len(s: Str, start: Int64, len: Int64, first_byte: UInt8) -> Int64
+def parse_number_len(s: StrView, start: Int64, len: Int64, first_byte: UInt8) -> Int64
   i = start
   first = first_byte
   if first == 45_u8
@@ -237,8 +257,8 @@ def parse_number_len(s: Str, start: Int64, len: Int64, first_byte: UInt8) -> Int
   i
 end
 
-def token_is_float?(num_s: Str) -> Bool
-  len = num_s.size.to_int
+def token_is_float?(num_s: StrView) -> Bool
+  len = num_s.size
   i = 0
   while i < len
     b = num_s.byte_at(i)
@@ -249,8 +269,8 @@ def token_is_float?(num_s: Str) -> Bool
 end
 
 # Strict Int64 parser (returns None if overflow or non-integer)
-def parse_strict_i64(num_s: Str) -> Option[Int64]
-  len = num_s.size.to_int
+def parse_strict_i64(num_s: StrView) -> Option[Int64]
+  len = num_s.size
   return None if len == 0
   neg = false
   i = 0
@@ -277,7 +297,7 @@ def parse_strict_i64(num_s: Str) -> Option[Int64]
   if neg then Some(-acc) else Some(acc) end
 end
 
-def parse_value_len(s: Str, start: Int64, len: Int64, depth: Int64) -> Int64
+def parse_value_len(s: StrView, start: Int64, len: Int64, depth: Int64) -> Int64
   return -1 if depth > 64
   i = start
   return -1 if i >= len
@@ -404,13 +424,13 @@ end
 # Escaping & Unescaping
 # ============================================================
 
-pub def unescape(raw: Str) -> String
+pub def unescape(raw: StrView) -> String
   t = raw.trim
-  len = t.size.to_int
+  len = t.size
   return t.to_string if len < 2 || t.byte_at(0) != 34_u8
   inner = t.slice(1, len - 1)
-  return inner.to_string if inner.index_of('\\') < 0
-  buf = StringBuf.with_capacity(len.to_u64)
+  return inner.to_string if inner.find_char('\\').none?
+  mut buf = String.with_capacity(len)
   i = 1
   limit = len - 1
   while i < limit
@@ -495,13 +515,13 @@ pub def unescape(raw: Str) -> String
       i += 1
     end
   end
-  buf.freeze
+  buf
 end
 
-pub def write_escaped!(mut buf: StringBuf, val: Str)
+pub def write_escaped!(mut buf: String, val: StrView)
   i = 0
   chunk_start = 0
-  len = val.size.to_int
+  len = val.size
   while i < len
     b = val.byte_at(i)
     if b > 34_u8 && b != 92_u8
@@ -540,18 +560,18 @@ pub def write_escaped!(mut buf: StringBuf, val: Str)
   end
 end
 
-pub def escape(val: Str) -> String
-  buf = StringBuf.with_capacity(val.size + 8)
+pub def escape(val: StrView) -> String
+  mut buf = String.with_capacity(val.size + 8)
   write_escaped!(mut buf, val)
-  buf.freeze
+  buf
 end
 
 # ============================================================
 # Strict RFC 8259 Validator & ValueArena DOM Parser
 # ============================================================
 
-pub def valid?(raw: Str) -> Bool
-  len = raw.size.to_int
+pub def valid?(raw: StrView) -> Bool
+  len = raw.size
   return false if len == 0
   start = if raw.byte_at(0) <= 32_u8 then skip_ws_len(raw, 0, len) else 0 end
   return false if start >= len
@@ -567,7 +587,7 @@ struct ParsedSpan
   next_pos: Int64
 end
 
-def parse_into_arena!(mut arena: ValueArena, s: Str, start: Int64, len: Int64, depth: Int64) -> Result[ParsedSpan, ParseError]
+def parse_into_arena!(mut arena: ValueArena, s: StrView, start: Int64, len: Int64, depth: Int64) -> Result[ParsedSpan, ParseError]
   return Err(ParseError.at_src(s, start, "JSON nesting depth exceeds 64")) if depth > 64
   i = skip_ws_len(s, start, len)
   return Err(ParseError.at_src(s, i, "unexpected end of JSON input")) if i >= len
@@ -577,7 +597,7 @@ def parse_into_arena!(mut arena: ValueArena, s: Str, start: Int64, len: Int64, d
     end_s = parse_string_body(s, i, len)
     return Err(ParseError.at_src(s, i, "invalid JSON string")) if end_s < 0
     val = unescape(s.slice(i, end_s))
-    id = arena.add_str!(val.as_str)
+    id = arena.add_str!(val)
     Ok(ParsedSpan.new(node_id: id, next_pos: end_s))
   elsif b == 123_u8
     obj_id = arena.add_object!
@@ -594,7 +614,7 @@ def parse_into_arena!(mut arena: ValueArena, s: Str, start: Int64, len: Int64, d
       i = skip_ws_len(s, k_end, len)
       return Err(ParseError.at_src(s, i, "expected ':' after JSON object key")) if i >= len || s.byte_at(i) != 58_u8
       val_span = try parse_into_arena!(mut arena, s, i + 1, len, depth + 1)
-      arena.object_set!(obj_id, child_key.as_str, val_span.node_id)
+      arena.object_set!(obj_id, child_key, val_span.node_id)
       i = skip_ws_len(s, val_span.next_pos, len)
       return Err(ParseError.at_src(s, i, "unclosed JSON object")) if i >= len
       c = s.byte_at(i)
@@ -673,8 +693,8 @@ def parse_into_arena!(mut arena: ValueArena, s: Str, start: Int64, len: Int64, d
   end
 end
 
-pub def parse(raw: Str) -> Result[ValueArena, ParseError]
-  len = raw.size.to_int
+pub def parse(raw: StrView) -> Result[ValueArena, ParseError]
+  len = raw.size
   return Err(ParseError.at_src(raw, 0, "empty JSON input")) if len == 0
   arena = ValueArena.new
   span = try parse_into_arena!(mut arena, raw, 0, len, 0)
@@ -686,7 +706,7 @@ pub def parse(raw: Str) -> Result[ValueArena, ParseError]
   Ok(arena)
 end
 
-pub def validate(raw: Str) -> Result[Unit, ParseError]
+pub def validate(raw: StrView) -> Result[Unit, ParseError]
   _ = try parse(raw)
   Ok(Unit)
 end
@@ -695,7 +715,7 @@ end
 # ValueArena JSON Serialization (Compact & Pretty)
 # ============================================================
 
-def push_indent!(mut buf: StringBuf, spaces: Int64)
+def push_indent!(mut buf: String, spaces: Int64)
   i = 0
   while i < spaces
     buf.push_byte!(32_u8)
@@ -703,7 +723,7 @@ def push_indent!(mut buf: StringBuf, spaces: Int64)
   end
 end
 
-def write_arena_node!(mut buf: StringBuf, arena: ValueArena, id: Int64, indent: Int64, depth: Int64)
+def write_arena_node!(mut buf: String, arena: ValueArena, id: Int64, indent: Int64, depth: Int64)
   if id < 0 || id >= arena.size || depth > 128
     buf << "null"
     return
@@ -784,7 +804,7 @@ def write_arena_node!(mut buf: StringBuf, arena: ValueArena, id: Int64, indent: 
           buf.push_byte!(10_u8)
           push_indent!(mut buf, (depth + 1) * indent)
         end
-        k = ks[i].as_str
+        k = ks[i]
         buf.push_byte!(34_u8)
         write_escaped!(mut buf, k)
         if indent > 0
@@ -808,9 +828,9 @@ def write_arena_node!(mut buf: StringBuf, arena: ValueArena, id: Int64, indent: 
 end
 
 pub def stringify_node(arena: ValueArena, id: Int64) -> String
-  buf = StringBuf.with_capacity(128)
+  mut buf = String.with_capacity(128)
   write_arena_node!(mut buf, arena, id, 0, 0)
-  buf.freeze
+  buf
 end
 
 pub def stringify(arena: ValueArena) -> String
@@ -819,9 +839,9 @@ end
 
 pub def stringify_node_pretty(arena: ValueArena, id: Int64, indent: Int64) -> String
   step = if indent < 1 then 2 else indent end
-  buf = StringBuf.with_capacity(256)
+  mut buf = String.with_capacity(256)
   write_arena_node!(mut buf, arena, id, step, 0)
-  buf.freeze
+  buf
 end
 
 pub def stringify_pretty(arena: ValueArena, indent: Int64) -> String
@@ -832,7 +852,7 @@ end
 # Fast Zero-Copy Query Helpers, Formatting & RFC 6901 Pointer
 # ============================================================
 
-pub def value_type(raw: Str) -> Str
+pub def value_type(raw: StrView) -> StrView
   return "invalid" if !valid?(raw)
   t = raw.trim
   return "invalid" if t.empty?
@@ -854,8 +874,8 @@ pub def value_type(raw: Str) -> Str
   end
 end
 
-def get_raw_inner(json: Str, key: Str) -> Str
-  len = json.size.to_int
+def get_raw_inner(json: StrView, key: StrView) -> StrView
+  len = json.size
   return "" if len < 2
   i = 0
   c = json.byte_at(0)
@@ -865,7 +885,7 @@ def get_raw_inner(json: Str, key: Str) -> Str
     c = json.byte_at(i)
   end
   return "" if c != 123_u8
-  key_len = key.size.to_int
+  key_len = key.size
 
   i += 1
   return "" if i >= len
@@ -880,7 +900,7 @@ def get_raw_inner(json: Str, key: Str) -> Str
     key_end = skip_string_fast(json, i, len)
     return "" if key_end < 0
     raw_key_inner = json.slice(i + 1, key_end - 1)
-    matched = if raw_key_inner.index_of('\\') < 0
+    matched = if raw_key_inner.find_char('\\').none?
       (key_end - i - 2 == key_len) && (raw_key_inner == key)
     else
       unescape(json.slice(i, key_end)) == key
@@ -931,26 +951,26 @@ def get_raw_inner(json: Str, key: Str) -> Str
   ""
 end
 
-pub def get_raw(json: Str, key: Str) -> Option[Str]
+pub def get_raw(json: StrView, key: StrView) -> Option[StrView]
   v = get_raw_inner(json, key)
   if v.empty? then None else Some(v) end
 end
 
-pub def has?(json: Str, key: Str) -> Bool
+pub def has?(json: StrView, key: StrView) -> Bool
   !get_raw_inner(json, key).empty?
 end
 
-pub def is_null?(json: Str, key: Str) -> Bool
+pub def is_null?(json: StrView, key: StrView) -> Bool
   get_raw_inner(json, key) == "null"
 end
 
-pub def get_str(json: Str, key: Str) -> Option[String]
+pub def get_str(json: StrView, key: StrView) -> Option[String]
   raw = get_raw_inner(json, key)
   return None if raw.empty? || raw.byte_at(0) != 34_u8
   Some(unescape(raw))
 end
 
-pub def get_i64(json: Str, key: Str) -> Option[Int64]
+pub def get_i64(json: StrView, key: StrView) -> Option[Int64]
   raw = get_raw_inner(json, key)
   return None if raw.empty?
   b = raw.byte_at(0)
@@ -958,16 +978,16 @@ pub def get_i64(json: Str, key: Str) -> Option[Int64]
   parse_strict_i64(raw)
 end
 
-pub def get_f64(json: Str, key: Str) -> Option[Float64]
+pub def get_f64(json: StrView, key: StrView) -> Option[Float64]
   raw = get_raw_inner(json, key)
   return None if raw.empty?
   b = raw.byte_at(0)
   return None if !(b == 45_u8 || is_digit?(b))
-  return None if parse_number_len(raw, 0, raw.size.to_int, b) != raw.size.to_int
+  return None if parse_number_len(raw, 0, raw.size, b) != raw.size
   Some(raw.to_f64)
 end
 
-pub def get_bool(json: Str, key: Str) -> Option[Bool]
+pub def get_bool(json: StrView, key: StrView) -> Option[Bool]
   raw = get_raw_inner(json, key)
   if raw == "true"
     Some(true)
@@ -978,10 +998,10 @@ pub def get_bool(json: Str, key: Str) -> Option[Bool]
   end
 end
 
-pub def keys(json: Str) -> Array[String]
+pub def keys(json: StrView) -> Array[String]
   out = Array[String].new
   t = json.trim
-  len = t.size.to_int
+  len = t.size
   return out if len < 2 || t.byte_at(0) != 123_u8
 
   i = skip_ws_len(t, 1, len)
@@ -1006,24 +1026,27 @@ pub def keys(json: Str) -> Array[String]
   out
 end
 
-pub def path_raw(json: Str, path: Str) -> Option[Str]
+pub def path_raw(json: StrView, path: StrView) -> Option[StrView]
   return Some(json.trim) if path.empty?
   cur = json
   rest = path
   while !rest.empty?
-    dot = rest.index_of('.')
-    seg = if dot < 0 then rest else rest.slice(0, dot) end
+    dot = rest.find_char('.')
+    seg = if d = dot then rest.slice(0, d) else rest end
     cur = get_raw_inner(cur, seg)
     return None if cur.empty?
-    break if dot < 0
-    rest = rest.slice(dot + 1, rest.size)
+    if d = dot
+      rest = rest.slice(d + 1, rest.size)
+    else
+      break
+    end
   end
   Some(cur)
 end
 
-pub def array_len(json: Str) -> Int64
+pub def array_len(json: StrView) -> Int64
   t = json.trim
-  len = t.size.to_int
+  len = t.size
   return 0 if len < 2 || t.byte_at(0) != 91_u8
   i = skip_ws_len(t, 1, len)
   return 0 if i < len && t.byte_at(i) == 93_u8
@@ -1043,9 +1066,9 @@ pub def array_len(json: Str) -> Int64
   count
 end
 
-pub def array_get(json: Str, target_idx: Int64) -> Option[Str]
+pub def array_get(json: StrView, target_idx: Int64) -> Option[StrView]
   t = json.trim
-  len = t.size.to_int
+  len = t.size
   return None if len < 2 || t.byte_at(0) != 91_u8 || target_idx < 0
   i = skip_ws_len(t, 1, len)
   idx = 0
@@ -1067,9 +1090,9 @@ pub def array_get(json: Str, target_idx: Int64) -> Option[Str]
   None
 end
 
-pub def minify(raw: Str) -> String
-  len = raw.size.to_int
-  buf = StringBuf.with_capacity(len.to_size)
+pub def minify(raw: StrView) -> String
+  len = raw.size
+  mut buf = String.with_capacity(len)
   in_str = false
   i = 0
   while i < len
@@ -1092,13 +1115,13 @@ pub def minify(raw: Str) -> String
     end
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-pub def pretty(raw: Str, indent: Int64) -> String
+pub def pretty(raw: StrView, indent: Int64) -> String
   step = if indent < 0 then 0 else indent end
-  len = raw.size.to_int
-  buf = StringBuf.with_capacity((len * 2 + 16).to_size)
+  len = raw.size
+  mut buf = String.with_capacity(len * 2 + 16)
   depth = 0
   in_str = false
   i = 0
@@ -1154,13 +1177,13 @@ pub def pretty(raw: Str, indent: Int64) -> String
       i += 1
     end
   end
-  buf.freeze
+  buf
 end
 
-def pointer_unescape_seg(seg: Str) -> String
-  return seg.to_string if seg.index_of('~') < 0
-  len = seg.size.to_int
-  buf = StringBuf.with_capacity(len.to_size)
+def pointer_unescape_seg(seg: StrView) -> String
+  return seg.to_string if seg.find_char('~').none?
+  len = seg.size
+  mut buf = String.with_capacity(len)
   i = 0
   while i < len
     b = seg.byte_at(i)
@@ -1179,11 +1202,11 @@ def pointer_unescape_seg(seg: Str) -> String
     buf.push_byte!(b)
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-def is_nonneg_int?(s: Str) -> Bool
-  len = s.size.to_int
+def is_nonneg_int?(s: StrView) -> Bool
+  len = s.size
   return false if len == 0
   return false if len > 1 && s.byte_at(0) == 48_u8
   i = 0
@@ -1194,21 +1217,21 @@ def is_nonneg_int?(s: Str) -> Bool
   true
 end
 
-pub def pointer(raw: Str, ptr: Str) -> Option[Str]
+pub def pointer(raw: StrView, ptr: StrView) -> Option[StrView]
   return Some(raw.trim) if ptr.empty?
   return None if ptr.byte_at(0) != 47_u8
   cur = raw.trim
   rest = ptr.slice(1, ptr.size)
   while true
     return None if cur.empty?
-    slash = rest.index_of('/')
-    seg_raw = if slash < 0 then rest else rest.slice(0, slash) end
+    slash = rest.find_char('/')
+    seg_raw = if s = slash then rest.slice(0, s) else rest end
     seg = pointer_unescape_seg(seg_raw)
     c0 = cur.byte_at(0)
     if c0 == 123_u8
-      cur = get_raw_inner(cur, seg.as_str)
+      cur = get_raw_inner(cur, seg)
     elsif c0 == 91_u8
-      return None if !is_nonneg_int?(seg.as_str)
+      return None if !is_nonneg_int?(seg)
       if elem = array_get(cur, seg.to_i64)
         cur = elem
       else
@@ -1217,8 +1240,11 @@ pub def pointer(raw: Str, ptr: Str) -> Option[Str]
     else
       return None
     end
-    break if slash < 0
-    rest = rest.slice(slash + 1, rest.size)
+    if s = slash
+      rest = rest.slice(s + 1, rest.size)
+    else
+      break
+    end
   end
   if cur.empty? then None else Some(cur) end
 end
@@ -1228,18 +1254,18 @@ end
 # ============================================================
 
 pub struct JsonBuilder
-  buf: StringBuf
+  buf: String
   count: Int64
 end
 
 impl JsonBuilder
   pub def object -> JsonBuilder
-    b = StringBuf.with_capacity(128)
+    mut b = String.with_capacity(128)
     b << "{"
     JsonBuilder.new(buf: take b, count: 0)
   end
 
-  def write_key!(key: Str)
+  def write_key!(key: StrView)
     if @count > 0
       @buf.push_byte!(44_u8)
     end
@@ -1249,19 +1275,19 @@ impl JsonBuilder
     @buf << "\":"
   end
 
-  pub def kv_str!(key: Str, val: Str)
+  pub def kv_str!(key: StrView, val: StrView)
     write_key!(key)
     @buf.push_byte!(34_u8)
     write_escaped!(mut @buf, val)
     @buf.push_byte!(34_u8)
   end
 
-  pub def kv_i64!(key: Str, val: Int64)
+  pub def kv_i64!(key: StrView, val: Int64)
     write_key!(key)
     @buf << "#{val}"
   end
 
-  pub def kv_f64!(key: Str, val: Float64)
+  pub def kv_f64!(key: StrView, val: Float64)
     write_key!(key)
     if Math.finite?(val)
       @buf << "#{val}"
@@ -1270,35 +1296,35 @@ impl JsonBuilder
     end
   end
 
-  pub def kv_bool!(key: Str, val: Bool)
+  pub def kv_bool!(key: StrView, val: Bool)
     write_key!(key)
     @buf << "#{val}"
   end
 
-  pub def kv_null!(key: Str)
+  pub def kv_null!(key: StrView)
     write_key!(key)
     @buf << "null"
   end
 
-  pub def kv_raw!(key: Str, raw_json: Str)
+  pub def kv_raw!(key: StrView, raw_json: StrView)
     write_key!(key)
     @buf << raw_json
   end
 
   pub def finish_object! -> String
     @buf.push_byte!(125_u8)
-    @buf.freeze
+    @buf.clone
   end
 end
 
 pub struct JsonArrayBuilder
-  buf: StringBuf
+  buf: String
   count: Int64
 end
 
 impl JsonArrayBuilder
   pub def new -> JsonArrayBuilder
-    b = StringBuf.with_capacity(128)
+    mut b = String.with_capacity(128)
     b << "["
     JsonArrayBuilder.new(buf: take b, count: 0)
   end
@@ -1310,7 +1336,7 @@ impl JsonArrayBuilder
     @count += 1
   end
 
-  pub def push_str!(val: Str)
+  pub def push_str!(val: StrView)
     comma!
     @buf.push_byte!(34_u8)
     write_escaped!(mut @buf, val)
@@ -1341,13 +1367,13 @@ impl JsonArrayBuilder
     @buf << "null"
   end
 
-  pub def push_raw!(raw_json: Str)
+  pub def push_raw!(raw_json: StrView)
     comma!
     @buf << raw_json
   end
 
   pub def finish! -> String
     @buf.push_byte!(93_u8)
-    @buf.freeze
+    @buf.clone
   end
 end

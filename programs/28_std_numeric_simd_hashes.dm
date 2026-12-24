@@ -319,18 +319,17 @@ end
 def test_core_bits_endian_mem
   puts "  [8/8] Testing std.core.bits, std.core.endian & std.core.mem ..."
 
-  rb = StringBuf.with_capacity(12_u64)
-  rb.push_byte!(0xFF_u8)
-  rb.push_byte!(0xFF_u8)
-  rb.push_byte!(0xFF_u8)
-  rb.push_byte!(0xFF_u8)
-  rb.push_byte!(0x80_u8)
-  rb.push_byte!(0x00_u8)
-  rb.push_byte!(0x00_u8)
-  rb.push_byte!(0x00_u8)
-  rb.push_byte!(0xAC_u8)
-  rb.push_byte!(0x02_u8)
-  raw_s = rb.freeze
+  mut raw_s = String.with_capacity(12)
+  raw_s.push_byte!(0xFF_u8)
+  raw_s.push_byte!(0xFF_u8)
+  raw_s.push_byte!(0xFF_u8)
+  raw_s.push_byte!(0xFF_u8)
+  raw_s.push_byte!(0x80_u8)
+  raw_s.push_byte!(0x00_u8)
+  raw_s.push_byte!(0x00_u8)
+  raw_s.push_byte!(0x00_u8)
+  raw_s.push_byte!(0xAC_u8)
+  raw_s.push_byte!(0x02_u8)
   raw = raw_s.as_bytes
   assert endian.read_le_i32(raw, 0_u64) == -1_i32
   assert endian.read_be_i32(raw, 4_u64).to_i64 == -2147483648

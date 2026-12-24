@@ -272,6 +272,8 @@ pub struct FnModifiers {
     pub is_pure: bool,
     pub is_spec: bool,
     pub is_view: bool,
+    pub is_gpu: bool,
+    pub is_gpu_kernel: bool,
     pub trusted_reason: Option<String>,
 }
 
@@ -539,8 +541,15 @@ pub enum ExprKind {
     SaturatingBlock {
         body: Vec<Stmt>,
     },
+    FastMathBlock {
+        body: Vec<Stmt>,
+    },
     DispatchCpu {
         arms: Vec<CpuDispatchArm>,
+        fallback: Vec<Stmt>,
+    },
+    DispatchGpu {
+        arms: Vec<GpuDispatchArm>,
         fallback: Vec<Stmt>,
     },
     Forall {
@@ -561,6 +570,13 @@ pub enum ExprKind {
 pub struct CpuDispatchArm {
     pub arch: String,
     pub features: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuDispatchArm {
+    pub capabilities: Vec<String>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
@@ -869,6 +885,31 @@ pub fn cpu_feature_llvm_token(arch: &str, feat: &str) -> Option<&'static str> {
         ("aarch64", "bf16") => Some("+bf16"),
         ("aarch64", "sve") => Some("+sve"),
         ("aarch64", "sve2") => Some("+sve2"),
+        _ => None,
+    }
+}
+
+/// Canonical vendor-neutral GPU capability bitmask position (matches `crates/demantoid-rt/src/gpu.rs`).
+///
+/// Strictly hardware-capability based — never exposes vendor names (`cuda`/`rocm`/`intel`).
+pub fn gpu_capability_bit(cap: &str) -> Option<u64> {
+    let c = cap.trim().to_ascii_lowercase();
+    match c.as_str() {
+        "f16" | "fp16" | "float16" => Some(1 << 0),
+        "bf16" | "bfloat16" => Some(1 << 1),
+        "fp8" | "f8" | "f8e4m3" | "f8e5m2" => Some(1 << 2),
+        "fp4" | "f4" | "f4e2m1" => Some(1 << 3),
+        "f64" | "fp64" | "float64" => Some(1 << 4),
+        "matrix_f16" | "matrix_fp16" => Some(1 << 5),
+        "matrix_bf16" => Some(1 << 6),
+        "matrix_fp8" => Some(1 << 7),
+        "matrix_fp4" => Some(1 << 8),
+        "subgroup" | "subgroup_shuffle" | "subgroup_reduce" => Some(1 << 9),
+        "async_copy" => Some(1 << 10),
+        "graph" | "graph_capture" => Some(1 << 11),
+        "gpu" | "hardware_gpu" => Some(1 << 12),
+        "shared_mem" | "shared" => Some(1 << 13),
+        "atomics_f32" | "atomic_f32" => Some(1 << 14),
         _ => None,
     }
 }

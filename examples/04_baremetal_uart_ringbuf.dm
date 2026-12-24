@@ -113,8 +113,8 @@ impl UartDriver
     end
   end
 
-  # Sends a byte slice (`Str` or `Bytes`) without allocating or copying anything
-  def write_str!(msg: Str) -> Size
+  # Sends a byte slice (`StrView` or `Bytes`) without allocating or copying anything
+  def write_str!(msg: StrView) -> Size
     sent: Size = 0
     msg.bytes.each do |b|
       break unless @tx_buf.push!(b)

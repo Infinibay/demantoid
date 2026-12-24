@@ -7,6 +7,7 @@ module StdOsSys
 import std.prelude
 import std.error
 import std.io
+import std.os.ffi
 
 # Memory protection flags (POSIX PROT_*)
 pub const PROT_NONE: Int32 = 0_i32
@@ -110,8 +111,12 @@ extern_spec("dm_rt")
   def sys_rt_errno -> Int32 as "dm_sys_errno"
   def sys_rt_strerror(mut out: String, err: Int32) as "dm_sys_strerror"
   def sys_rt_close(fd: Int32) -> Int32 as "dm_fs_close"
-  def sys_rt_read(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_fs_read"
-  def sys_rt_write(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_fs_write"
+  def sys_rt_read(fd: Int32, buf: RawPtr, len: Int64) -> res: Int64 as "dm_fs_read"
+    ensures res >= -1
+  end
+  def sys_rt_write(fd: Int32, buf: RawPtr, len: Int64) -> res: Int64 as "dm_fs_write"
+    ensures res >= -1
+  end
   def sys_rt_pipe(mut out_r: Int32, mut out_w: Int32) -> Int32 as "dm_sys_pipe"
   def sys_rt_fcntl_nonblock(fd: Int32, enable: Int32) -> Int32 as "dm_sys_fcntl_nonblock"
   def sys_rt_mmap(len: Int64, prot: Int32, flags: Int32, fd: Int32, offset: Int64) -> RawPtr as "dm_sys_mmap"
@@ -121,7 +126,7 @@ extern_spec("dm_rt")
   def sys_rt_ioctl_ptr(fd: Int32, request: UInt64, arg: RawPtr) -> Int32 as "dm_sys_ioctl_ptr"
   def sys_rt_ioctl_val(fd: Int32, request: UInt64, arg: UInt64) -> Int32 as "dm_sys_ioctl_val"
   def sys_rt_eventfd(initval: UInt32, flags: Int32) -> Int32 as "dm_sys_eventfd"
-  def sys_rt_memfd_create(name: CStr, flags: UInt32) -> Int32 as "dm_sys_memfd_create"
+  def sys_rt_memfd_create(name: ffi.CStr, flags: UInt32) -> Int32 as "dm_sys_memfd_create"
   def sys_rt_madvise_dontneed(ptr: RawPtr, len: Int64) -> Int32 as "dm_sys_madvise_dontneed"
   def sys_rt_sig_install_flag(sig: Int32) -> Int32 as "dm_sig_install_flag"
   def sys_rt_sig_check_flag(sig: Int32) -> Bool as "dm_sig_check_flag"
@@ -129,7 +134,9 @@ extern_spec("dm_rt")
   def sys_rt_sig_take_flag(sig: Int32) -> Bool as "dm_sig_take_flag"
   def sys_rt_sig_ignore(sig: Int32) -> Int32 as "dm_sig_ignore"
   def sys_rt_sig_send(pid: Int64, sig: Int32) -> Int32 as "dm_sig_send"
-  def sys_rt_pid -> Int64 as "dm_os_pid"
+  def sys_rt_pid -> res: Int64 as "dm_os_pid"
+    ensures res > 0
+  end
 end
 
 extern_spec("libc")
@@ -224,7 +231,7 @@ pub def errno -> Int32
 end
 
 pub def strerror(err: Int32) -> String
-  out = "".to_string
+  out = ""
   trusted(reason: "dm_sys_strerror formats errno into owned out String") do
     dm_rt.sys_rt_strerror(mut out, err)
   end
@@ -312,9 +319,10 @@ end
 
 # Creates a Linux anonymous memory-backed file via memfd_create(2) wrapped in an RAII `OwnedFd`.
 #[cfg(os = "linux")]
-pub def memfd_create(name: Str, flags: UInt32 = 1_u32) -> Result[OwnedFd, IoError]
-  fd = trusted(reason: "name.as_cstr guarantees a NUL-terminated buffer for memfd_create(2)") do
-    dm_rt.sys_rt_memfd_create(name.as_cstr, flags)
+pub def memfd_create(name: StrView, flags: UInt32 = 1_u32) -> Result[OwnedFd, IoError]
+  owned = name.to_string
+  fd = trusted(reason: "owned.as_cstr guarantees a NUL-terminated buffer for memfd_create(2)") do
+    dm_rt.sys_rt_memfd_create(owned.as_cstr, flags)
   end
   if fd < 0_i32
     Err(IoError.from_errno(fd))
@@ -324,7 +332,7 @@ pub def memfd_create(name: Str, flags: UInt32 = 1_u32) -> Result[OwnedFd, IoErro
 end
 
 #[cfg(not(os = "linux"))]
-pub def memfd_create(name: Str, flags: UInt32 = 1_u32) -> Result[OwnedFd, IoError]
+pub def memfd_create(name: StrView, flags: UInt32 = 1_u32) -> Result[OwnedFd, IoError]
   _ = name
   _ = flags
   Err(IoError.unsupported("memfd_create is only supported on Linux"))
@@ -473,9 +481,9 @@ impl OwnedFd
     end
   end
 
-  pub def write_str!(data: Str) -> Result[Int64, IoError]
+  pub def write_str!(data: StrView) -> Result[Int64, IoError]
     return Err(IoError.invalid("file descriptor is closed")) if @fd < 0_i32
-    n = data.size.to_int
+    n = data.size
     return Ok(0) if n == 0
     written = trusted(reason: "data.as_ptr points to data.size valid readable bytes") do
       dm_rt.sys_rt_write(@fd, data.as_ptr, n)
@@ -494,17 +502,17 @@ impl OwnedFd
   pub def read_string!(max_bytes: Int64) -> Result[String, IoError]
     return Err(IoError.invalid("file descriptor is closed")) if @fd < 0_i32
     return Err(IoError.invalid("negative max_bytes")) if max_bytes < 0
-    return Ok("".to_string) if max_bytes == 0
+    return Ok("") if max_bytes == 0
     buf = Array[UInt8].new
     n = try read!(mut buf, max_bytes)
-    return Ok("".to_string) if n == 0
-    sb = StringBuf.with_capacity(n.to_size)
+    return Ok("") if n == 0
+    sb = String.with_capacity(n)
     i = 0
     while i < n
       sb.push_byte!(buf[i])
       i += 1
     end
-    Ok(sb.freeze)
+    Ok(sb)
   end
 end
 
@@ -540,7 +548,7 @@ impl Pipe
   pub def read_open? -> Bool = @reader.valid?
   pub def write_open? -> Bool = @writer.valid?
 
-  pub def write_str!(data: Str) -> Result[Int64, IoError]
+  pub def write_str!(data: StrView) -> Result[Int64, IoError]
     @writer.write_str!(data)
   end
 
@@ -682,11 +690,11 @@ impl Mmap
   end
 
   # Writes `data` followed by a trailing NUL byte into the start of the mapping.
-  pub def write_str!(data: Str) -> Result[Int64, IoError]
+  pub def write_str!(data: StrView) -> Result[Int64, IoError]
     if !valid? || !writable?
       return Err(IoError.new_kind(IoErrorKind::PermissionDenied, "mmap region is not writable"))
     end
-    n = data.size.to_int
+    n = data.size
     if n + 1 > @len
       return Err(IoError.invalid("string exceeds mmap region size"))
     end
@@ -727,7 +735,7 @@ impl Mmap
       n += 1
     end
     if n == 0
-      return Ok("".to_string)
+      return Ok("")
     end
     Ok(trusted(reason: "n <= @len bytes up to first NUL within live readable mmap region") do
       Ffi.string_from_ptr(@ptr, n)
@@ -775,7 +783,7 @@ pub def catchable_signal?(sig: Int32) -> Bool
   valid_signal?(sig) && sig != SIGKILL && sig != SIGSTOP
 end
 
-pub def signal_name(sig: Int32) -> Str
+pub def signal_name(sig: Int32) -> StrView
   if sig == SIGHUP
     "SIGHUP"
   elsif sig == SIGINT

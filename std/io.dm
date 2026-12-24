@@ -18,7 +18,7 @@ import std.error
 extern_spec("dm_rt")
   def io_rt_stdin_read_line(mut out: String) -> Int32 as "dm_rt_stdin_read_line"
   def io_rt_stdin_read_all(mut out: String) as "dm_rt_stdin_read_all"
-  def io_rt_eprint_str(s: Str) as "dm_rt_eprint_str"
+  def io_rt_eprint_str(s: StrView) as "dm_rt_eprint_str"
   def io_rt_stdout_flush as "dm_rt_stdout_flush"
   def io_rt_stderr_flush as "dm_rt_stderr_flush"
   def io_rt_fd_read(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_fs_read"
@@ -127,13 +127,13 @@ pub def read_to_string![R: Reader](mut r: R) -> Result[String, IoError]
   raw = try read_all!(mut r)
   n = raw.size.to_i64
   return Ok("") if n == 0
-  sb = StringBuf.with_capacity(raw.size)
+  sb = String.with_capacity(n)
   i = 0
   while i < n
     sb.push_byte!(raw[i])
     i += 1
   end
-  Ok(sb.freeze)
+  Ok(sb)
 end
 
 pub def write_all![W: Writer](mut w: W, data: Bytes) -> Result[Unit, IoError]
@@ -280,13 +280,13 @@ impl[R: Reader] BufReader[R]
       end_idx -= 1
     end
     return Ok(Some("")) if end_idx == 0
-    sb = StringBuf.with_capacity(end_idx.to_size)
+    sb = String.with_capacity(end_idx)
     i = 0
     while i < end_idx
       sb.push_byte!(raw[i])
       i += 1
     end
-    Ok(Some(sb.freeze))
+    Ok(Some(sb))
   end
 
   pub def read_all_lines! -> Result[Array[String], IoError]
@@ -367,11 +367,11 @@ impl[W: Writer] BufWriter[W]
     Ok(Unit)
   end
 
-  pub def write_str!(s: Str) -> Result[Int64, IoError]
+  pub def write_str!(s: StrView) -> Result[Int64, IoError]
     write!(s.as_bytes)
   end
 
-  pub def write_line!(s: Str) -> Result[Int64, IoError]
+  pub def write_line!(s: StrView) -> Result[Int64, IoError]
     n = try write_str!(s)
     if @buf.size.to_i64 + 1 > @cap
       try flush_buf!
@@ -388,6 +388,8 @@ end
 pub struct Cursor
   data: Array[UInt8]
   pos: Int64
+
+  invariant @pos >= 0
 end
 
 impl Reader for Cursor
@@ -473,7 +475,7 @@ impl Cursor
     Cursor.new(data: take copy, pos: 0)
   end
 
-  pub def from_str(s: Str) -> Cursor
+  pub def from_str(s: StrView) -> Cursor
     Cursor.from_bytes(s.as_bytes)
   end
 
@@ -499,13 +501,13 @@ impl Cursor
   pub def to_string -> String
     n = @data.size.to_i64
     return "" if n == 0
-    sb = StringBuf.with_capacity(@data.size)
+    sb = String.with_capacity(n)
     i = 0
     while i < n
       sb.push_byte!(@data[i])
       i += 1
     end
-    sb.freeze
+    sb
   end
 end
 
@@ -584,7 +586,7 @@ impl Stdout
     Stdout.new(fd: 1_i32)
   end
 
-  pub def write_str!(s: Str) -> Result[Int64, IoError]
+  pub def write_str!(s: StrView) -> Result[Int64, IoError]
     write!(s.as_bytes)
   end
 end
@@ -618,7 +620,7 @@ impl Stderr
     Stderr.new(fd: 2_i32)
   end
 
-  pub def write_str!(s: Str) -> Result[Int64, IoError]
+  pub def write_str!(s: StrView) -> Result[Int64, IoError]
     write!(s.as_bytes)
   end
 end
@@ -647,7 +649,7 @@ pub def stdin_read_all -> String
   out
 end
 
-pub def eprint_str(s: Str)
+pub def eprint_str(s: StrView)
   trusted(reason: "dm_rt_eprint_str writes s.len bytes from valid DmStr view to libc stderr") do
     dm_rt.io_rt_eprint_str(s)
   end

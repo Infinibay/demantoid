@@ -823,7 +823,7 @@ def double_opt(opt: Option[Int64]) -> Int64
   v * 2
 end
 
-def check_res_or_ret(r: Result[Int64, Str]) -> Result[Int64, Str]
+def check_res_or_ret(r: Result[Int64, StrView]) -> Result[Int64, StrView]
   v = r or return Err("propagated")
   Ok(v + 5)
 end
@@ -1095,7 +1095,7 @@ fn cf_19_defer_lifo_on_early_return_and_try_err() {
     let out = run_ok(
         "cf_19",
         r#"module Cf19
-def fail_if_zero(x: Int64) -> Result[Int64, Str]
+def fail_if_zero(x: Int64) -> Result[Int64, StrView]
   return Err("zero") if x == 0
   Ok(100 / x)
 end
@@ -1112,7 +1112,7 @@ def early_ret_demo(stop_early: Bool) -> Int64
   22
 end
 
-def try_defer_demo(x: Int64) -> Result[Int64, Str]
+def try_defer_demo(x: Int64) -> Result[Int64, StrView]
   defer { puts "try:d1" }
   v = try fail_if_zero(x)
   defer { puts "try:d2" }
@@ -1324,7 +1324,7 @@ def decode_match(n: Int64) -> Int64
   end
 end
 
-def decode_case(n: Int64) -> Str
+def decode_case(n: Int64) -> StrView
   case n
   when -5 then "neg5"
   when 0 then "zero"
@@ -1537,7 +1537,7 @@ def bool_code(b: Bool) -> Int64
   end
 end
 
-def http_code(method: Str) -> Int64
+def http_code(method: StrView) -> Int64
   match method
   when "GET" then 1
   when "POST" then 2
@@ -2713,19 +2713,19 @@ end
     );
     assert_eq!(out.trim(), "LAYOUT52_OK");
 
-    // Negative check: normal struct CANNOT store Str, Bytes, or a view struct
+    // Negative check: normal struct CANNOT store StrView, Bytes, or a view struct
     let err1 = check_err(
         "layout_52_bad_str",
         r#"module BadStrField
 struct Illegal
-  s: Str
+  s: StrView
 end
 def main -> Int64 = 0
 "#,
     );
     assert!(
-        err1.contains("MVS") || err1.contains("view") || err1.contains("Str"),
-        "expected MVS view-escape error for Str in normal struct:\n{err1}"
+        err1.contains("MVS") || err1.contains("view") || err1.contains("StrView"),
+        "expected MVS view-escape error for StrView in normal struct:\n{err1}"
     );
 
     let err2 = check_err(
@@ -2752,14 +2752,13 @@ fn layout_53_slices_str_bytes_string_abi_and_slicing_bounds() {
         "layout_53",
         r#"module Layout53
 def main -> Int64
-  # 64-bit ABI sizes: String = 24B, Str = 16B, Bytes = 16B, StringBuf = 24B
+  # 64-bit ABI sizes: String = 24B, StrView = 16B, Bytes = 16B
   assert Mem.size_of[String]() == 24_u64
   assert Mem.align_of[String]() == 8_u64
-  assert Mem.size_of[Str]() == 16_u64
-  assert Mem.align_of[Str]() == 8_u64
+  assert Mem.size_of[StrView]() == 16_u64
+  assert Mem.align_of[StrView]() == 8_u64
   assert Mem.size_of[Bytes]() == 16_u64
   assert Mem.align_of[Bytes]() == 8_u64
-  assert Mem.size_of[StringBuf]() == 24_u64
 
   # Exclusive vs inclusive slicing on Bytes
   s = "0123456789"
@@ -3713,7 +3712,7 @@ impl Printable for Metric
   def to_s -> String = "#{@name}=#{@val}"
 end
 
-def make_metric(name: Str, val: Int64 = 100, scale: Int64 = 1) -> Metric
+def make_metric(name: StrView, val: Int64 = 100, scale: Int64 = 1) -> Metric
   Metric.new(name: name.to_string, val: val * scale)
 end
 
@@ -3853,7 +3852,7 @@ impl Drop for Res
   end
 end
 
-def maybe_fail(fail: Bool) -> Result[Int64, Str]
+def maybe_fail(fail: Bool) -> Result[Int64, StrView]
   return Err("nope") if fail
   Ok(10)
 end
@@ -3869,7 +3868,7 @@ def early_ret(flag: Bool) -> Int64
   0
 end
 
-def try_err_drop -> Result[Int64, Str]
+def try_err_drop -> Result[Int64, StrView]
   _a = Res.new(id: 10)
   _v = try maybe_fail(true)
   _b = Res.new(id: 11)

@@ -9,11 +9,11 @@ A natively compiled systems & application programming language combining **Ruby 
 [![CI](https://github.com/Infinibay/demantoid/actions/workflows/ci.yml/badge.svg)](https://github.com/Infinibay/demantoid/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Backend: LLVM 19–23](https://img.shields.io/badge/Backend-LLVM%2019%E2%80%9323-3b82f6.svg)](#proof-guided-llvm-23-compilation--benchmarks)
-[![Targets](https://img.shields.io/badge/Targets-x86__64%20%7C%20ARM64%20%7C%20x86%20%7C%20ARM32%20%7C%20RISC--V%20%7C%20Wasm32-6366f1.svg)](#the-dm-toolchain)
+[![Targets](https://img.shields.io/badge/Targets-x86__64%20%7C%20ARM64%20%7C%20RISC--V%20%7C%20Wasm32%20%7C%20PTX%2FAMDGCN%2FSPIR--V-6366f1.svg)](#the-dm-toolchain)
 [![Verifier](https://img.shields.io/badge/Formal%20Verifier-Pure%20Rust%20%280%20SMT%20deps%29-059669.svg)](#native-formal-verification-dm-verify)
-[![Stdlib](https://img.shields.io/badge/std%2F-63%20Modules%20%C2%B7%20319%2B%20Theorems-0ea5e9.svg)](#hierarchical-standard-library-std)
+[![Stdlib](https://img.shields.io/badge/std%2F-65%20Modules%20%C2%B7%20350%2B%20Theorems-0ea5e9.svg)](#hierarchical-standard-library-std)
 
-[Interactive Docs (EN / ES)](https://infinibay.github.io/demantoid/) · [Local Docs Guide](website/README.md) · [Language Specification](docs/spec.md) · [VS Code / Antigravity Extension](editors/demantoid-vscode/README.md)
+[Interactive Docs (EN / ES)](https://infinibay.github.io/demantoid/) · [Local Docs Guide](website/README.md) · [Language Specification](docs/spec.md) · [GPU & ML Guide](docs/gpu.md) · [VS Code / Antigravity Extension](editors/demantoid-vscode/README.md)
 
 </div>
 
@@ -26,13 +26,13 @@ Most languages force a trade-off between **expressive ergonomics**, **predictabl
 - **Ruby + TypeScript Ergonomics** — Clean `def ... end` blocks, `@field` access, `"#{expr}"` interpolation, raw strings `r#"..."#`, chained comparisons (`0 <= x <= 8`), multi-pattern & range `match`/`case`, `in`/`not in`, `??=`, postfix `if`/`unless`, `or do ... end`, parallel swap (`a, b = b, a`), functional struct updates (`cfg with { port: 443 }`), field destructuring (`{ host, port } = cfg`), default parameters, array spread (`[...a, 99, ...b]`), control-flow `Option[T]` narrowing, pipelines `|>`, zero-GC inline blocks (`{ it * 2 }`, `&:size`), `for ... in`, and lexical `extend` units (`5.seconds`, `64.kb`).
 - **Deterministic Memory Safety Without GC or `<'a>`** — 5-layer **Mutable Value Semantics (MVS)** + lexical **RAII (`impl Drop`)** in LIFO order:
   1. Owned structs & exclusive `mut` / `take` / `uses(@field)` borrows (zero mutable aliasing by construction).
-  2. Second-class zero-copy views (`Str`, `Bytes`, `view struct`, `view def`) statically confined to the stack/registers.
+  2. Second-class zero-copy views (`StrView`, `Bytes`, `view struct`, `view def`) statically confined to the stack/registers.
   3. Lexical bump arenas (`region do |arena| ... end`) with deterministic phase-end reclamation.
   4. Generational pools (`Pool[T]` + `Handle[T]`) for safe graphs, trees, and parent pointers with zero reference cycles.
   5. Structured OS-thread concurrency (`task_scope`) over POSIX `pthreads` with guaranteed auto-join.
   - Plus module-level **`no_alloc`** statically forbidding all heap allocations for kernels, firmware, and embedded targets.
 - **Native Pure-Rust Formal Verification (`dm verify`)** — Write `verified total def`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, `where` refinements, `spec def`, and `proof` blocks. The built-in verifier (exact arbitrary-precision LIA + Gomory Mixed-Integer cuts + bitwise reasoning + McCarthy ROW arrays + concrete counterexamples) proves **319+ non-trivial theorems across 45 `std/` modules** with **zero external SMT solvers**, guards against spec drift via `specs.lock`, and feeds proved facts directly to LLVM 23.
-- **Modern x86_64 & ARM64 Hardware as First-Class Citizens** — Native `Int128`/`UInt128` (`widening_mul`, `carrying_add`, `borrowing_sub`, `div_rem_u64`), `Float16`/`BFloat16`, native SIMD `Vec[T, N]` (`u8x16`..`f64x4`, `.shuffle`, `.bitmask`, `.fma`, `.dot_i8x16`), `saturating do ... end`, `for bit in mask.ones` (`TZCNT`+`BLSR`), dynamic `dispatch cpu` / `#[multiversion]`, `#[repr(C, align(N))]`, 128-bit atomics (`AtomicU128` → `CMPXCHG16B`/`CASP`), `#[cfg(...)]`, and hardware crypto/CRC intrinsics (`AES-NI`/`ARMv8-AES`, `SSE4.2`/`ARMv8-CRC`, `PCLMULQDQ`/`PMULL`, BMI2 `pext`/`pdep`).
+- **Modern CPU & Vendor-Neutral GPU Hardware as First-Class Citizens** — Native `Int128`/`UInt128`, `Float16`/`BFloat16`, **OCP `Float8E4M3`/`Float8E5M2` & `Float4E2M1`/`Float4x2`**, native SIMD `Vec[T, N]` (`u8x16`..`f64x4`), `saturating do` / `fast_math do`, dynamic `dispatch cpu` / `#[multiversion]`, and **first-class vendor-neutral GPU kernels (`verified gpu kernel def` + `GpuSlice[T]` + capability-based `dispatch gpu`)** compiled via LLVM 23 directly to **NVIDIA PTX, AMD AMDGCN, Intel SPIR-V, and host CPU fallback** with zero `nvcc`/`hipcc`/`icpx` compile-time dependencies (`dlopen` driver HAL + RAII VRAM buffers in `std.gpu` and ready-to-use LLM kernels in `std.ml`). See [docs/gpu.md](docs/gpu.md).
 - **Composition Over Inheritance & Zero-Cost Generics** — Monomorphized generics with compound trait bounds (`Map[K: Hashable + Equatable, V]`, `BinaryHeap[T: Comparable]`, `BufReader[R: Reader]`), traits on primitives, `impl Trait via @field`, `delegate :m to: @field`, payload `enum`s with exhaustive `match`, `Option[T]`/`T?`, and `Result[T, E]`.
 - **First-Class Auditable C FFI** — `extern_spec("lib", link: "...")`, idiomatic symbol aliasing (`as "c_symbol"`), `#[repr(C)]`, scoped `trusted(reason: "...")` blocks, deterministic `defer` / `Drop`, and machine-readable TCB auditing via `dm audit --json`.
 
@@ -86,7 +86,7 @@ struct ServerConfig
   tls:  Bool
 end
 
-def format_endpoint(host: Str, port: Int64 = 8080, timeout: Duration = 5.seconds) -> String
+def format_endpoint(host: StrView, port: Int64 = 8080, timeout: Duration = 5.seconds) -> String
   "#{host}:#{port} (timeout=#{timeout.as_ms}ms, buf=#{64.kb}B)"
 end
 
@@ -119,7 +119,7 @@ struct Vec2C
 end
 
 extern_spec("counter_c")
-  def create(label: CStr, initial: Int64, step: Int64) -> RawPtr as "dm_demo_counter_create"
+  def create(label: ffi.CStr, initial: Int64, step: Int64) -> RawPtr as "dm_demo_counter_create"
   def inc!(handle: RawPtr) -> Int64 as "dm_demo_counter_inc"
   def free!(handle: RawPtr) as "dm_demo_counter_free"
   def scale!(mut v: Vec2C, factor: Float64) as "vec2_scale"
@@ -134,19 +134,20 @@ struct Counter
 end
 
 impl Counter
-  def open(label: Str, initial: Int64, step: Int64) -> Counter
+  def open(label: StrView, initial: Int64, step: Int64) -> Counter
+    owned_label = label.to_string
     ptr = trusted(reason: "C constructor returns owned opaque handle") do
-      counter_c.create(label.as_cstr, initial, step)
+      counter_c.create(owned_label.as_cstr, initial, step)
     end
     Counter.new(raw: ptr)
   end
 
   def close!
-    if !ffi_null?(@raw)
+    if !ffi.null?(@raw)
       trusted(reason: "Releases opaque C handle exactly once") do
         counter_c.free!(@raw)
       end
-      @raw = ffi_null
+      @raw = ffi.null
     end
   end
 end
@@ -157,6 +158,43 @@ def main
 
   dist = trusted(reason: "Pure C math call") { libm.c_hypot(3.0, 4.0) }
   puts "hypot=#{dist}"
+end
+```
+
+### 4. Vendor-Neutral Verified GPU Kernel & LLM Primitives ([docs/gpu.md](docs/gpu.md))
+
+A single `.dm` kernel compiles to NVIDIA PTX, AMD AMDGCN, Intel SPIR-V, and host CPU fallback with zero vendor SDKs, while `dm verify` proves every VRAM access is in bounds:
+
+```ruby
+import std.gpu
+import std.ml
+
+verified gpu kernel def vec_saxpy(
+  alpha: Float32,
+  x: GpuSlice[Float32],
+  y: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 0 && x.len == n && y.len == n && out.len == n
+  i = gpu.id
+  return if i >= n
+  fast_math do
+    out[i] = alpha * x[i] + y[i]
+  end
+end
+
+def main -> Int64
+  d_a = GpuBufF32.from_array([1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32])
+  d_b = GpuBufF32.from_array([10.0_f32, 20.0_f32, 30.0_f32, 40.0_f32])
+  d_out = GpuBufF32.zeros(4)
+  Gpu.launch(vec_saxpy, 4, 2.0_f32, d_a, d_b, d_out, 4)
+
+  # Direct ML/LLM ops + OCP FP8/FP4x2 quantization
+  act = ml.swiglu([1.0_f32, 0.0_f32, -1.0_f32, 2.0_f32], [2.0_f32, 2.0_f32, 2.0_f32, 2.0_f32])
+  p4: Float4x2 = Float4x2.pack(1.5_f4, -4.0_f4)
+  puts "gpu=#{gpu.device_name} saxpy[0]=#{d_out.to_array[0]} swiglu[0]=#{act[0]} fp4=(#{p4.lo}, #{p4.hi})"
+  0
 end
 ```
 
@@ -240,14 +278,14 @@ dm build --target arm64 -O3 ../programs/06_lowlevel_ringbuf_packet.dm -o /tmp/ri
 
 ## Hierarchical Standard Library (`std/`)
 
-**63 hierarchical modules** across 10 domains + root — **45 formally verified modules** proving **319+ non-trivial theorems** natively:
+**65 hierarchical modules** across 11 domains + root — **47 formally verified modules** proving **350+ non-trivial theorems** natively:
 
 | Domain | Modules | Highlights |
 | :--- | :--- | :--- |
 | **Root (3)** | `std.prelude`, `std.error`, `std.test` | Core traits (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) + primitive impls; `IoError`, `ParseError` (line/column), `CryptoError`, `TlsError`, `DbError`; `std.test` assertions + `BenchTimer`. |
 | **`std.core.*` (7 · `no_alloc`)** | `bits`, `cpu`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc` across all 6 targets; **85+ proved theorems**; `bits` (`rotl`/`rotr`, `bit_reverse`, BMI2 `pext`/`pdep`, `clmul64`, 128-bit widening/carrying ops), `cpu` (`has_feature?`, `spin_hint`, `cycles`), hardware CRC32C (`dispatch cpu`), `mem` (`.kb`/`.mb`/`.gb`, `prefetch_*`, `stream_store_*`), `MmioReg32/64`, and native SIMD `Vec[T, N]` (`saturating do`, `.bitmask`, `.shuffle`, `.dot_i8x16`). |
 | **`std.col.*` (7 · generic)** | `iter`, `map`, `set`, `deque`, `array`, `algo`, `range` | Monomorphized generics: `Iterator[T]`, **`Enumerable[T]`** (zero-GC default methods + lazy `TakeIter`/`DropIter`/`StepByIter`/`ZipIter`/`EnumerateIter`), `Map[K, V]` (`for (k, v) in map`, `tally`, `group_by`), `Set[T]`, `Deque[T]`, `BinaryHeap[T: Comparable]`, `LruCache[K, V]`, `BitVec`, `UnionFind`, `algo.sort![T]`, `binary_search[T]`, `IntRange`. |
-| **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | Clean Ruby string API; UTF-8 RFC 3629 with real case folding (Latin/Greek/Cyrillic), NFC/NFD normalization, and grapheme clusters; Unicode-width-aware `fmt`; Thompson NFA O(N·M) `regex`; ReDoS-free iterative `glob`. |
+| **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | Clean Ruby string API (29 methods via `extend StrView`, auto-dispatched on `String` too); UTF-8 RFC 3629 with 8 `extend StrView` methods (case folding, NFC/NFD normalization, UAX #29 grapheme clusters); Unicode-width-aware `fmt`; Thompson NFA O(N·M) `regex`; ReDoS-free iterative `glob`. |
 | **`std.io` / `std.io.*` (5)** | `std.io`, `bytes`, `fs`, `path`, `compress` | Composable `Reader`/`Writer`/`Seeker` traits + `BufReader[R]`/`BufWriter[W]`/`Cursor`; RAII `File` with portable `IoError`; zero-copy `ByteBuf.as_bytes`; DEFLATE with Dynamic Huffman (`btype=2`), Gzip, Zlib, LZ4, and TAR.GZ interoperable byte-for-byte with `gzip -9`. |
 | **`std.os` / `std.os.*` (8)** | `std.os`, `sys`, `process`, `time`, `cli`, `term`, `log`, `ffi` | Unified `os.env`/`args`/`cwd`/`pid`; `OwnedFd`/`Pipe`/`Mmap`/signals; RAII `Command`/`Child` + `quote_arg`; `Duration` (`.ns`..`.days`) + `Instant` + `DateTime` UTC/local + binary TZif parser (`/usr/share/zoneinfo`); `CliSpec`; UTF-8 `TableBuilder`; `Logger` over `Writer`. |
 | **`std.sync.*` (6)** | `atomic`, `mutex`, `channel`, `thread`, `par`, `reactor` | `AtomicI64`/`Bool`, `AtomicU128` (`#[repr(C, align(16))]` → `CMPXCHG16B`/`CASP`), `Mutex`/`RwLock`/`Barrier`/`Semaphore`/`Locked[T]`/`OnceCell[T]`, generic `Channel[T]` over `task_scope`, and `PollSet` multi-fd + O(log N) `TimerQueue` + `CancelToken`. |
@@ -255,6 +293,7 @@ dm build --target arm64 -O3 ../programs/06_lowlevel_ringbuf_packet.dm -o /tmp/ri
 | **`std.net` / `std.net.*` (6)** | `std.net`, `dns`, `tls`, `url`, `http`, `ws` | IPv4 + IPv6 (`IpAddr`, `TcpStream`/`UnixStream: Reader + Writer + Drop`); DNS RFC 1035; real OpenSSL TLS 1.2/1.3 (`TlsStream`) with isolated auto-link; HTTP/HTTPS client (chunked + gzip) & router/server; WebSocket RFC 6455. |
 | **`std.data.*` (7)** | `value`, `json`, `toml`, `yaml`, `csv`, `envfile`, `sqlite` | Unified O(1) `ValueArena` DOM shared across JSON/TOML/YAML with line/column `ParseError`; streaming RFC 4180 CSV; `.env`/`.ini`; SQLite3 with `SqlValue` (`Null`/`Int`/`Real`/`Text`/`Blob`), RAII `PreparedStmt`, and transactions. |
 | **`std.math` / `std.math.*` (5)** | `std.math`, `decimal`, `bigint`, `stats`, `linalg` | Verified integer kernels + `Float64` math + `Complex`; `no_alloc` `Decimal`; `BigInt`; `WelfordStats`/OLS/Welch; SIMD-accelerated `Matrix`, LU/QR/Cholesky, and FFT. |
+| **`std.gpu` / `std.ml` (2 · verified)** | `std.gpu`, `std.ml` | Vendor-neutral GPU HAL (`dlopen` CUDA/ROCm/Level Zero + CPU fallback), RAII `GpuBufF32`/`GpuBufI32`, verified grid sizing, OCP FP8/FP4x2 helpers, and verified GPU LLM primitives (`silu`, `gelu`, `relu`, `relu2`, `quick_gelu`, `swiglu`, `geglu`, `softcap`, `matmul`, `rms_norm`, `layer_norm`, `softmax`, `rope_apply!`, `adamw_step!`, `gqa_kv_head`). |
 
 ---
 
@@ -269,7 +308,7 @@ When compiling with `dm build --verified -O3`, Demantoid feeds statically proved
 
 ### Standard Library Micro-Benchmarks
 
-Median of 3 runs of [programs/17_stdlib_benchmarks.dm](programs/17_stdlib_benchmarks.dm) comparing baseline vs. optimized `crates/demantoid-rt` (zero-copy `StringBuf` freeze, SIMD `memchr`, fast-path `Array`) and 13 `std/` hot paths:
+Median of 3 runs of [programs/17_stdlib_benchmarks.dm](programs/17_stdlib_benchmarks.dm) comparing baseline vs. optimized `crates/demantoid-rt` (COW + 23B inline SSO mutable `String`, SIMD `memchr`, fast-path `Array`) and 13 `std/` hot paths:
 
 | Benchmark | Baseline (`-O2`) | Optimized (`-O2`) | Optimized (`-O3`) | Speedup (`-O2` / `-O3`) |
 | :--- | ---: | ---: | ---: | ---: |
@@ -320,7 +359,7 @@ All 29 programs in `programs/` compile and execute natively in CI (`cargo test -
 | **Data Formats & Low-Level Suites** | [09_data_formats_csv_json.dm](programs/09_data_formats_csv_json.dm) – [15_std_datasci_algo.dm](programs/15_std_datasci_algo.dm) | RFC 4180 CSV, JSON, `.env`/`.ini`/TOML/YAML, unified `ValueArena`, `no_alloc` cross-compile suite, systems/DevOps suite, web/Ruby-core suite, data science & `Matrix` suite. |
 | **C FFI, Benchmarks & v0.2 Features** | [16_c_ffi_library.dm](programs/16_c_ffi_library.dm) – [20_optimizer_simd_parallel_bench.dm](programs/20_optimizer_simd_parallel_bench.dm) | Real C11 library wrapping (`programs/c_lib_demo/counter_c.c`), stdlib micro-benchmarks, monomorphized generics + `Option`/`Result` + payload enums, LIFO RAII `Drop` + `task_scope` pthreads, SIMD/auto-parallel optimizer benchmarks. |
 | **Full Stdlib Domain Suites** | [21_std_fs_io_buf.dm](programs/21_std_fs_io_buf.dm) – [29_std_https_tls_gzip.dm](programs/29_std_https_tls_gzip.dm) | Buffered I/O & `fs`, OS/kernel primitives, `process`/`cli`, TCP/HTTP/WebSocket, `sync`/crypto/UUID, generic collections/`regex`/`unicode`, compression (DEFLATE/Gzip/LZ4/TAR) & SQLite3, numeric/SIMD/hashes, and real OpenSSL HTTPS + Gzip. |
-| **Design Specifications (`examples/`)** | [01_http_mini_server.dm](examples/01_http_mini_server.dm) – [06_slab_allocator_and_ffi.dm](examples/06_slab_allocator_and_ffi.dm) | Zero-copy HTTP parser, formally verified financial ledger, UI trait composition + scene graph, bare-metal ARM32/x86 UART driver (`no_alloc`), zero-copy Ethernet/IPv4/UDP packet parser, and custom slab allocator + C FFI. |
+| **Design Specifications (`examples/`)** | [01_http_mini_server.dm](examples/01_http_mini_server.dm) – [06_slab_allocator_and_ffi.dm](examples/06_slab_allocator_and_ffi.dm), [gpu_llm_demo.dm](examples/gpu_llm_demo.dm) | Zero-copy HTTP parser, formally verified financial ledger, UI trait composition + scene graph, bare-metal ARM32/x86 UART driver (`no_alloc`), zero-copy Ethernet/IPv4/UDP packet parser, custom slab allocator + C FFI, and verified vendor-neutral GPU + LLM demo. |
 
 ---
 
@@ -330,18 +369,19 @@ All 29 programs in `programs/` compile and execute natively in CI (`cargo test -
 ├── Cargo.toml                       # Rust workspace (10 crates)
 ├── docs/
 │   ├── spec.md                      # Formal language specification (EBNF, MVS rules, ABI, verification)
+│   ├── gpu.md                       # Vendor-neutral GPU compute, FP8/FP4, `std.gpu`, and `std.ml` guide
 │   ├── stdlib_design.md             # Historical Phase 1 stdlib blueprint (archived design reference)
 │   └── stdlib_expansion_plan.md     # Historical stdlib expansion plan (archived design reference)
-├── std/                             # Hierarchical standard library (63 modules · 45 verified)
+├── std/                             # Hierarchical standard library (65 modules · 47 verified)
 ├── crates/
 │   ├── demantoid-ast/               # AST, spans, attributes (#[cfg], #[repr], #[multiversion]), diagnostics
-│   ├── demantoid-lexer/             # Lexer (interpolation `#{...}`, raw strings, 128b/f16/bf16 suffixes, `?`/`!`, `@field`)
-│   ├── demantoid-parser/            # Recursive-descent + Pratt parser, `dispatch cpu`, `saturating do`
-│   ├── demantoid-typeck/            # Type checker, MVS/views/aliasing/move/traits/`no_alloc`, Option narrowing, SIMD
-│   ├── demantoid-verify/            # Pure-Rust formal contract verifier (VIR + LIA/GMI/Bitwise/128-bit/MVS) + specs.lock + TCB audit
+│   ├── demantoid-lexer/             # Lexer (interpolation `#{...}`, raw strings, 128b/f16/bf16/f8/f4 suffixes, `?`/`!`, `@field`)
+│   ├── demantoid-parser/            # Recursive-descent + Pratt parser, `dispatch cpu`/`gpu`, `saturating`/`fast_math do`
+│   ├── demantoid-typeck/            # Type checker, MVS/views/aliasing/move/traits/`no_alloc`, Option narrowing, SIMD/GPU/FP8/FP4
+│   ├── demantoid-verify/            # Pure-Rust formal contract verifier (VIR + LIA/GMI/Bitwise/128-bit/MVS/GPU bounds) + specs.lock
 │   ├── demantoid-opt/               # Purity, range analysis, vectorization, auto-parallelization, `--opt-report`
-│   ├── demantoid-codegen-llvm/      # LLVM 23 IR emitter (generics, Option/Result, RAII, task_scope, SIMD, dispatch cpu, C FFI)
-│   ├── demantoid-rt/                # Portable Rust runtime (24B/12B String, zero-copy StringBuf, Array, Pool, Region, Task, IO, FFI)
+│   ├── demantoid-codegen-llvm/      # LLVM 23 IR emitter (6 CPU archs + NVPTX/AMDGCN/SPIR-V GPU kernels, SIMD, C FFI)
+│   ├── demantoid-rt/                # Portable Rust runtime (COW+SSO String, Array, Pool, Region, Task, IO, GPU HAL, FP8/FP4, FFI)
 │   ├── demantoid-lsp/               # Zero-dependency stdio JSON-RPC 2.0 Language Server
 │   └── demantoid-cli/               # `dm` CLI binary (11 commands) + comprehensive E2E & fuzz suites
 ├── editors/demantoid-vscode/        # Antigravity IDE / VS Code extension (TextMate, snippets, `dm lsp` client)

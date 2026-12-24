@@ -5,9 +5,7 @@ use core::ffi::{c_char, c_void};
 use core::ptr;
 
 use crate::mem::{calloc, free};
-use crate::string::{
-    dm_string_as_cstr, dm_string_from_bytes, dm_string_from_static, DmStr, DmString,
-};
+use crate::string::{dm_string_from_bytes, dm_string_from_static, DmStr, DmString};
 
 #[inline]
 unsafe fn cstr_len(p: *const c_char) -> usize {
@@ -19,22 +17,6 @@ unsafe fn cstr_len(p: *const c_char) -> usize {
         n += 1;
     }
     n
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dm_rt_str_to_cstr(
-    backing: *mut DmString,
-    s: *const DmStr,
-) -> *const c_char {
-    if backing.is_null() {
-        return c"".as_ptr();
-    }
-    if s.is_null() {
-        *backing = dm_string_from_static(c"".as_ptr(), 0);
-    } else {
-        *backing = dm_string_from_bytes((*s).ptr as *const c_char, (*s).len);
-    }
-    dm_string_as_cstr(backing)
 }
 
 #[no_mangle]

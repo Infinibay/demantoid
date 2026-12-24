@@ -6,16 +6,47 @@ import std.prelude
 import std.col.iter
 
 # ============================================================
+# Verified Hash Set Capacity & Probing Kernels (Formally Verified)
+# ============================================================
+
+pub verified total def set_next_cap(cap: Int64) -> res: Int64
+  requires cap >= 0 && cap <= 536870912
+  ensures  res >= 16 && res > cap
+
+  if cap < 8
+    16
+  else
+    cap * 2
+  end
+end
+
+pub verified total def set_max_load(cap: Int64) -> res: Int64
+  requires cap >= 16 && cap <= 1073741824
+  ensures  res > 0 && res < cap
+
+  (cap * 7) / 10
+end
+
+pub verified total def set_probe_advance(slot: Int64, cap: Int64) -> res: Int64
+  requires cap > 0 && slot >= 0 && slot < cap
+  ensures  res >= 0 && res < cap
+
+  if slot + 1 < cap
+    slot + 1
+  else
+    0
+  end
+end
+
+# ============================================================
 # Private Helpers
 # ============================================================
 
 def set_next_pow2(n: Int64) -> Int64
-  cap = 16
-  target = if n <= 16 then 16 else n end
-  while cap < target && cap < 1073741824
-    cap = cap * 2
-  end
-  cap
+  return 16 if n <= 16
+  return 1073741824 if n >= 1073741824
+  lz = Bits.clz((n - 1).to_u64)
+  (1_u64 << (64_u64 - lz)).to_i64
 end
 
 # ============================================================

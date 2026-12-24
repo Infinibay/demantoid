@@ -539,11 +539,11 @@ fn diff_09_mvs_take_move_ownership_and_rebind() {
     let src = r##"
 module Diff09
 
-def append_tag(take s: String, suffix: Str) -> String
-  sb = StringBuf.new
+def append_tag(take s: String, suffix: StrView) -> String
+  mut sb = String.new
   sb.push!(s)
   sb.push!(suffix)
-  sb.freeze
+  sb
 end
 
 def sum_and_drop(take xs: Array[Int64]) -> Int64
@@ -1053,7 +1053,7 @@ impl Drop for Guard
   end
 end
 
-def maybe_fail(ok: Bool, v: Int64) -> Result[Int64, Str]
+def maybe_fail(ok: Bool, v: Int64) -> Result[Int64, StrView]
   if ok
     Ok(v * 2)
   else
@@ -1061,7 +1061,7 @@ def maybe_fail(ok: Bool, v: Int64) -> Result[Int64, Str]
   end
 end
 
-def pipeline(ok1: Bool, ok2: Bool) -> Result[Int64, Str]
+def pipeline(ok1: Bool, ok2: Bool) -> Result[Int64, StrView]
   _g1 = Guard.new(tag: "G1".to_string)
   defer { puts "defer:outer" }
   a = maybe_fail(ok1, 10) or return Err("err1")
@@ -1371,7 +1371,7 @@ fn diff_34_while_with_continue_and_defer_inside_loop_body() {
     let src = r##"
 module Diff34
 
-def iter_step(mut sb: StringBuf, i: Int64) -> Int64
+def iter_step(mut sb: String, i: Int64) -> Int64
   defer { sb.push!("]") }
   sb.push!("[")
   if i == 2
@@ -1387,7 +1387,7 @@ def iter_step(mut sb: StringBuf, i: Int64) -> Int64
 end
 
 def main -> Int64
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 5
     i += 1
@@ -1395,7 +1395,7 @@ def main -> Int64
     next if rc == 1
     break if rc == 2
   end
-  puts sb.freeze
+  puts sb
   0
 end
 "##;
@@ -1856,14 +1856,14 @@ def main -> Int64
   s1 = "short_15_bytes!".to_string
   s2 = "exactly_23_bytes_in_sso".to_string
   s3 = "this_string_definitely_exceeds_sso_threshold_and_lives_on_heap".to_string
-  sb = StringBuf.new
+  mut sb = String.new
   sb.push!(s0)
   sb.push!(s1)
   sb.push!("|")
   sb.push!(s2)
   sb.push!("|")
   sb.push!(s3)
-  full = sb.freeze
+  full = sb
   puts "#{s0.size},#{s1.size},#{s2.size},#{s3.size},#{full.size},#{full.starts_with?("short_15")}"
   0
 end
@@ -1889,7 +1889,7 @@ def main -> Int64
   f = dq.pop_front! ?? -1
   b = dq.pop_back! ?? -1
 
-  m = Map[Str, Int64].new
+  m = Map[String, Int64].new
   m.set!("a", 11)
   m.set!("b", 22)
   m.set!("a", 33)

@@ -17,6 +17,7 @@ pub mod crypto;
 pub mod fd_table;
 pub mod ffi;
 pub mod fs;
+pub mod gpu;
 pub mod io;
 pub mod math;
 pub mod mem;
@@ -68,11 +69,6 @@ mod tests {
         assert_eq!(size_of::<DmStr>(), ptr_sz * 2);
         assert_eq!(offset_of!(DmStr, ptr), 0);
         assert_eq!(offset_of!(DmStr, len), ptr_sz);
-
-        assert_eq!(size_of::<DmStringBuf>(), ptr_sz * 3);
-        assert_eq!(offset_of!(DmStringBuf, ptr), 0);
-        assert_eq!(offset_of!(DmStringBuf, len), ptr_sz);
-        assert_eq!(offset_of!(DmStringBuf, cap), ptr_sz * 2);
 
         assert_eq!(size_of::<DmArray>(), ptr_sz * 4);
         assert_eq!(offset_of!(DmArray, data), 0);
@@ -142,20 +138,19 @@ mod tests {
             assert_eq!(*(dm_array_get_ptr(&arr, 32) as *const i64), 42);
             dm_array_free(&mut arr);
 
-            // Self-aliasing dm_strbuf_push_str across grow
-            let mut sb = dm_strbuf_with_capacity(8);
-            dm_strbuf_push_str(&mut sb, mk_dmstr("abcd"));
+            // Self-aliasing dm_rt_string_push_str across grow
+            let mut sb = DmString::empty();
+            dm_rt_string_new(&mut sb);
+            let seed = mk_dmstr("abcd");
+            dm_rt_string_push_str(&mut sb, &seed);
             for _ in 0..5 {
-                let cur = DmStr {
-                    ptr: sb.ptr,
-                    len: sb.len,
-                };
-                dm_strbuf_push_str(&mut sb, cur);
+                let cur = dm_string_as_str(&sb);
+                dm_rt_string_push_str(&mut sb, &cur);
             }
-            assert_eq!(sb.len, 128);
-            let mut frozen = dm_strbuf_freeze(&mut sb);
-            assert!(dm_string_as_str(&frozen).as_slice().starts_with(b"abcdabcd"));
-            dm_string_drop(&mut frozen);
+            let view = dm_string_as_str(&sb);
+            assert_eq!(view.len, 128);
+            assert!(view.as_slice().starts_with(b"abcdabcd"));
+            dm_string_drop(&mut sb);
 
             // DmPool 16-byte alignment for 16B / SIMD elements
             let mut pool16 = dm_pool_new(16);
@@ -214,35 +209,36 @@ mod tests {
     }
 
     #[test]
-    fn test_strbuf_freeze_zero_copy() {
+    fn test_string_builder_sso_and_heap_in_place() {
         unsafe {
-            let mut buf = dm_strbuf_with_capacity(64);
-            dm_strbuf_push_str(&mut buf, mk_dmstr("value="));
-            dm_strbuf_push_i64(&mut buf, -42);
-            dm_strbuf_push_str(&mut buf, mk_dmstr(", ok="));
-            dm_strbuf_push_bool(&mut buf, 1);
-            dm_strbuf_push_str(&mut buf, mk_dmstr(", extra_padding_for_heap_freeze"));
-            let orig_ptr = buf.ptr;
-            let mut frozen = dm_strbuf_freeze(&mut buf);
-            assert!(buf.ptr.is_null());
-            assert_eq!(buf.len, 0);
-            assert_eq!(frozen.raw[DM_SSO_MAX], DM_TAG_HEAP);
-            let view = dm_string_as_str(&frozen);
-            // True O(1) zero-copy freeze: pointer unchanged!
-            assert_eq!(view.ptr, orig_ptr as *const u8);
+            let mut buf = DmString::empty();
+            dm_rt_string_with_capacity(&mut buf, 64);
+            let orig_ptr = dm_string_as_str(&buf).ptr;
+            let p1 = mk_dmstr("value=");
+            let p2 = mk_dmstr(", ok=");
+            let p3 = mk_dmstr(", extra_padding_for_heap_string");
+            dm_rt_string_push_str(&mut buf, &p1);
+            dm_rt_string_push_i64(&mut buf, -42);
+            dm_rt_string_push_str(&mut buf, &p2);
+            dm_rt_string_push_bool(&mut buf, 1);
+            dm_rt_string_push_str(&mut buf, &p3);
+            assert_eq!(buf.raw[DM_SSO_MAX], DM_TAG_HEAP);
+            let view = dm_string_as_str(&buf);
+            // Preallocated unique Heap stays in-place without realloc!
+            assert_eq!(view.ptr, orig_ptr);
             assert_eq!(
                 view.as_slice(),
-                b"value=-42, ok=true, extra_padding_for_heap_freeze"
+                b"value=-42, ok=true, extra_padding_for_heap_string"
             );
-            dm_string_drop(&mut frozen);
+            dm_string_drop(&mut buf);
 
-            // Short freeze fits in SSO
-            let mut short_buf = dm_strbuf_new();
-            dm_strbuf_push_u64(&mut short_buf, 98765);
-            let mut frozen_short = dm_strbuf_freeze(&mut short_buf);
-            assert!(frozen_short.raw[DM_SSO_MAX] <= DM_SSO_MAX as u8);
-            assert_eq!(dm_string_as_str(&frozen_short).as_slice(), b"98765");
-            dm_string_drop(&mut frozen_short);
+            // Short String builder stays SSO with zero heap allocations
+            let mut short_buf = DmString::empty();
+            dm_rt_string_new(&mut short_buf);
+            dm_rt_string_push_u64(&mut short_buf, 98765);
+            assert!(short_buf.raw[DM_SSO_MAX] <= DM_SSO_MAX as u8);
+            assert_eq!(dm_string_as_str(&short_buf).as_slice(), b"98765");
+            dm_string_drop(&mut short_buf);
         }
     }
 
@@ -889,11 +885,11 @@ mod tests {
             assert_eq!(dst, src);
 
             // 128-bit integer decimal formatting (MIN, MAX, U128::MAX)
-            let mut sb = dm_strbuf_new();
-            dm_strbuf_push_i128(&mut sb, 0, i64::MIN); // i128::MIN
-            dm_rt_strbuf_push_byte(&mut sb, b',');
-            dm_strbuf_push_u128(&mut sb, u64::MAX, u64::MAX); // u128::MAX
-            let mut s = dm_strbuf_freeze(&mut sb);
+            let mut s = DmString::empty();
+            dm_rt_string_new(&mut s);
+            dm_rt_string_push_i128(&mut s, 0, i64::MIN); // i128::MIN
+            dm_rt_string_push_byte(&mut s, b',');
+            dm_rt_string_push_u128(&mut s, u64::MAX, u64::MAX); // u128::MAX
             let view = dm_string_as_str(&s);
             let got = core::str::from_utf8(core::slice::from_raw_parts(view.ptr, view.len)).unwrap();
             assert_eq!(

@@ -292,15 +292,15 @@ impl BigInt
     BigInt.new(negative: is_neg, limbs: take ls)
   end
 
-  pub def parse(s: Str) -> Result[BigInt, ParseError]
+  pub def parse(s: StrView) -> Result[BigInt, ParseError]
     n = s.size
-    lo: Size = 0_u64
-    hi: Size = n
+    lo = 0
+    hi = n
     while lo < hi && (s.byte_at(lo) == 32_u8 || s.byte_at(lo) == 9_u8 || s.byte_at(lo) == 10_u8 || s.byte_at(lo) == 13_u8)
-      lo += 1_u64
+      lo += 1
     end
-    while hi > lo && (s.byte_at(hi - 1_u64) == 32_u8 || s.byte_at(hi - 1_u64) == 9_u8 || s.byte_at(hi - 1_u64) == 10_u8 || s.byte_at(hi - 1_u64) == 13_u8)
-      hi -= 1_u64
+    while hi > lo && (s.byte_at(hi - 1) == 32_u8 || s.byte_at(hi - 1) == 9_u8 || s.byte_at(hi - 1) == 10_u8 || s.byte_at(hi - 1) == 13_u8)
+      hi -= 1
     end
     if lo >= hi
       return Err(ParseError.at(0, "empty bigint string"))
@@ -310,15 +310,15 @@ impl BigInt
     first = s.byte_at(lo)
     if first == 45_u8
       is_neg = true
-      lo += 1_u64
+      lo += 1
     elsif first == 43_u8
-      lo += 1_u64
+      lo += 1
     end
     if lo >= hi
-      return Err(ParseError.at(lo.to_int, "missing digits in bigint string"))
+      return Err(ParseError.at(lo, "missing digits in bigint string"))
     end
 
-    clean = Array[UInt8].with_capacity(hi - lo)
+    clean = Array[UInt8].with_capacity((hi - lo).to_u64)
     i = lo
     while i < hi
       b = s.byte_at(i)
@@ -327,14 +327,14 @@ impl BigInt
       elsif b == 95_u8
         # ignore underscore separators
       else
-        return Err(ParseError.at(i.to_int, "invalid character in bigint string"))
+        return Err(ParseError.at(i, "invalid character in bigint string"))
       end
-      i += 1_u64
+      i += 1
     end
 
     cn = clean.size.to_int
     if cn == 0
-      return Err(ParseError.at(lo.to_int, "no digits in bigint string"))
+      return Err(ParseError.at(lo, "no digits in bigint string"))
     end
 
     limbs = Array[UInt32].with_capacity(((cn + 8) / 9).to_u64)
@@ -607,9 +607,9 @@ end
 impl Printable for BigInt
   pub def to_s -> String
     n = @limbs.size.to_int
-    return "0".to_string if n == 0
+    return "0" if n == 0
 
-    buf = StringBuf.with_capacity((n * 9 + 2).to_u64)
+    buf = String.with_capacity(n * 9 + 2)
     if @negative
       buf.push_byte!(45_u8)
     end
@@ -651,7 +651,7 @@ impl Printable for BigInt
       i -= 1
     end
 
-    buf.freeze
+    buf
   end
 end
 
@@ -668,6 +668,6 @@ impl Clone for BigInt
 end
 
 # Module-level convenience wrapper
-pub def parse(s: Str) -> Result[BigInt, ParseError]
+pub def parse(s: StrView) -> Result[BigInt, ParseError]
   BigInt.parse(s)
 end

@@ -122,13 +122,13 @@ def main -> Int64
   assert compress.deflate_decompress(bad_stored, 4096).err?
 
   # 4. Valid DEFLATE truncated mid-stream
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 30
     sb.push!("repeated_deflate_payload_0123456789_")
     i += 1
   end
-  payload = sb.freeze.as_bytes.to_array
+  payload = sb.as_bytes.to_array
   valid = compress.deflate_compress(payload)
   trunc = Array[UInt8].new
   j = 0
@@ -264,13 +264,13 @@ def main -> Int64
   assert compress.lz4_decompress(oob_off, 4096).err?
 
   # Oversized output bomb exceeds max_out
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 50
     sb.push!("AAAAAAAAAAAAAAAA")
     i += 1
   end
-  comp = compress.lz4_compress(sb.freeze.as_bytes.to_array)
+  comp = compress.lz4_compress(sb.as_bytes.to_array)
   assert compress.lz4_decompress(comp, 32).err?
 
   puts "MALFORMED_LZ4_OK"
@@ -290,13 +290,13 @@ fn malformed_compress_rle_truncated_and_oversized() {
 import std.io.compress
 
 def main -> Int64
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 40
     sb.push!("ZZZZZZZZZZ")
     i += 1
   end
-  comp = compress.rle_compress(sb.freeze.as_bytes.to_array)
+  comp = compress.rle_compress(sb.as_bytes.to_array)
   # Exceed max_out
   assert compress.rle_decompress(comp, 16).err?
 
@@ -470,7 +470,7 @@ import std.data.json
 
 def main -> Int64
   # 300-deep nested arrays (either rejected by depth guard or parsed cleanly — never crash!)
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 300
     sb.push!("[")
@@ -482,19 +482,18 @@ def main -> Int64
     sb.push!("]")
     i += 1
   end
-  deep = sb.freeze
-  res = json.parse(deep.as_str)
+  res = json.parse(sb.as_str)
   # Check unclosed 300-deep MUST return Err
-  sb2 = StringBuf.new
+  mut sb2 = String.new
   i = 0
   while i < 300
     sb2.push!("[")
     i += 1
   end
-  assert json.parse(sb2.freeze.as_str).err?
+  assert json.parse(sb2.as_str).err?
 
   # Valid moderate depth (20) must succeed
-  sb3 = StringBuf.new
+  mut sb3 = String.new
   i = 0
   while i < 20
     sb3.push!("[")
@@ -506,7 +505,7 @@ def main -> Int64
     sb3.push!("]")
     i += 1
   end
-  assert json.parse(sb3.freeze.as_str).ok?
+  assert json.parse(sb3.as_str).ok?
   _ = res.ok?
 
   puts "MALFORMED_JSON_DEPTH_OK"
@@ -699,13 +698,13 @@ fn malformed_unicode_invalid_utf8_overlong_surrogates_and_truncated() {
 import std.text.unicode
 
 def make_bytes_str(bs: Array[UInt8]) -> String
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < bs.size.to_int
     sb.push_byte!(bs[i])
     i += 1
   end
-  sb.freeze
+  sb
 end
 
 def main -> Int64
@@ -1456,13 +1455,13 @@ import std.crypto
 
 def main -> Int64
   # Build 72KB payload (> 64KB pipe buffer) and pipe through `cat`
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 1152
     sb.push!("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
     i += 1
   end
-  payload = sb.freeze
+  payload = sb
   assert payload.size.to_int == 73728
 
   c = Command.new("cat")
@@ -1585,13 +1584,13 @@ import std.net
 import std.crypto
 
 def make_payload_256k -> String
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 4096
     sb.push!("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_")
     i += 1
   end
-  sb.freeze
+  sb
 end
 
 def client_send_and_hash(port: Int64) -> String
@@ -1685,13 +1684,13 @@ fn net_http_loopback_404_and_large_chunked_response() {
 import std.net.http
 
 def make_64k_body -> String
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 1024
     sb.push!("HTTP_CHUNKED_BODY_PAYLOAD_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ!")
     i += 1
   end
-  sb.freeze
+  sb
 end
 
 def run_clients(port: Int64) -> (Int64, Int64, Int64)
@@ -2428,7 +2427,7 @@ fn stress_once_cell_8_threads_racing_single_winner() {
 import std.prelude
 import std.sync.mutex
 
-def race_once(cell: OnceCell[String], tag: Str) -> Int64
+def race_once(cell: OnceCell[String], tag: StrView) -> Int64
   w = if cell.set!(tag.to_string) then 1 else 0 end
   got = cell.get_or_init!("never_used".to_string)
   assert !got.empty?
@@ -2879,14 +2878,13 @@ def main -> Int64
   total_len = 0
   i = 0
   while i < 5000
-    # Mix of SSO short strings and heap strings + StringBuf growth & freeze
+    # Mix of SSO short strings and heap strings + String growth
     short = "s#{i}"
-    sb = StringBuf.new
+    mut sb = String.new
     sb.push!("prefix_demantoid_heap_churn_")
     sb.push!(short.as_str)
     sb.push!("_suffix_exceeding_sso_limit")
-    frozen = sb.freeze
-    total_len += frozen.size.to_int
+    total_len += sb.size.to_int
     i += 1
   end
   assert total_len > 250000
@@ -3300,7 +3298,7 @@ def heap_worker(tid: Int64, rounds: Int64) -> Int64
   acc = 0
   r = 0
   while r < rounds
-    # Per-thread Map + StringBuf + JSON ValueArena + Gzip compress/decompress + Drop
+    # Per-thread Map + String + JSON ValueArena + Gzip compress/decompress + Drop
     m = Map[String, Int64].new
     k = 0
     while k < 20

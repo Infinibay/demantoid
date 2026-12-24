@@ -10,7 +10,7 @@ import std.prelude
 import std.error
 
 extern_spec("dm_rt")
-  def dns_rt_lookup(mut out_ips: Array[String], host: Str) -> Int32 as "dm_net_dns_lookup"
+  def dns_rt_lookup(mut out_ips: Array[String], host: StrView) -> Int32 as "dm_net_dns_lookup"
 end
 
 # ============================================================
@@ -26,11 +26,34 @@ pub const TYPE_AAAA: UInt16 = 28_u16
 pub const CLASS_IN: UInt16 = 1_u16
 
 # ============================================================
+# Formally Verified RFC 1035 DNS Label & Wire-Frame Bounds
+# ============================================================
+
+pub verified total def dns_label_len_valid?(len: Int64) -> res: Bool
+  ensures res == (len >= 1 && len <= 63)
+
+  len >= 1 && len <= 63
+end
+
+pub verified total def dns_name_len_valid?(len: Int64) -> res: Bool
+  ensures res == (len >= 1 && len <= 253)
+
+  len >= 1 && len <= 253
+end
+
+pub verified total def dns_header_in_bounds?(packet_len: Int64) -> res: Bool
+  requires packet_len >= 0
+  ensures  res == (packet_len >= 12)
+
+  packet_len >= 12
+end
+
+# ============================================================
 # OS Resolver (`getaddrinfo`)
 # ============================================================
 
 # Resolves a hostname (e.g. "localhost") to a deduplicated array of IPv4/IPv6 strings.
-pub def lookup(host: Str) -> Result[Array[String], IoError]
+pub def lookup(host: StrView) -> Result[Array[String], IoError]
   if host.empty?
     return Err(IoError.invalid("dns.lookup: empty hostname"))
   end
@@ -45,12 +68,12 @@ pub def lookup(host: Str) -> Result[Array[String], IoError]
 end
 
 # Returns the first resolved IP address for `host`.
-pub def lookup_first(host: Str) -> Result[String, IoError]
+pub def lookup_first(host: StrView) -> Result[String, IoError]
   ips = try lookup(host)
   if ips.empty?
     return Err(IoError.new_kind(IoErrorKind::NotFound, "dns.lookup('#{host}') returned no addresses"))
   end
-  Ok(ips[0].to_string)
+  Ok(ips[0].clone)
 end
 
 # ============================================================
@@ -105,9 +128,9 @@ def read_u16_be(pkt: Array[UInt8], off: Int64) -> UInt16
 end
 
 # Encodes a domain name (e.g. "api.example.com") into RFC 1035 wire format.
-pub def encode_name(name: Str) -> Result[Array[UInt8], ParseError]
+pub def encode_name(name: StrView) -> Result[Array[UInt8], ParseError]
   trimmed = name.strip_suffix(".")
-  nlen = trimmed.size.to_int
+  nlen = trimmed.size
   if nlen < 1 || nlen > 253
     return Err(ParseError.at(0, "DNS name length must be 1..253 bytes"))
   end
@@ -115,9 +138,9 @@ pub def encode_name(name: Str) -> Result[Array[UInt8], ParseError]
   pos = 0
   while pos < nlen
     rest = trimmed.slice(pos, nlen)
-    dot = rest.index_of('.')
-    lbl = if dot < 0 then rest else rest.slice(0, dot) end
-    llen = lbl.size.to_int
+    dot = rest.find_char('.')
+    lbl = if d = dot then rest.slice(0, d) else rest end
+    llen = lbl.size
     if llen < 1 || llen > 63
       return Err(ParseError.at(pos, "DNS label length must be 1..63 bytes"))
     end
@@ -127,8 +150,11 @@ pub def encode_name(name: Str) -> Result[Array[UInt8], ParseError]
       out.push!(lbl.byte_at(i))
       i += 1
     end
-    break if dot < 0
-    pos = pos + dot + 1
+    if d = dot
+      pos = pos + d + 1
+    else
+      break
+    end
   end
   out.push!(0_u8)
   Ok(out)
@@ -140,7 +166,7 @@ pub def decode_name(pkt: Array[UInt8], start_offset: Int64) -> Result[(String, I
   if start_offset < 0 || start_offset >= plen
     return Err(ParseError.at(start_offset, "DNS name offset out of bounds"))
   end
-  sb = StringBuf.with_capacity(64)
+  mut sb = String.with_capacity(64)
   pos = start_offset
   end_pos = start_offset
   jumped = false
@@ -201,11 +227,11 @@ pub def decode_name(pkt: Array[UInt8], start_offset: Int64) -> Result[(String, I
     pos = pos + 1 + b
   end
 
-  Ok((sb.freeze, end_pos))
+  Ok((sb, end_pos))
 end
 
 # Builds a complete RFC 1035 DNS query packet (12B header RD=1 + QNAME + QTYPE + QCLASS=IN).
-pub def build_query(id: UInt16, name: Str, qtype: UInt16) -> Result[Array[UInt8], ParseError]
+pub def build_query(id: UInt16, name: StrView, qtype: UInt16) -> Result[Array[UInt8], ParseError]
   qname = try encode_name(name)
   qlen = qname.size.to_int
   out = Array[UInt8].with_capacity((12 + qlen + 4).to_size)

@@ -1,7 +1,7 @@
 # Demantoid Standard Library Master Plan (`std/`)
 
 > [!NOTE]
-> **Historical Design Blueprint (Archived):** This document captures the early Phase 1 architecture plan when the runtime was implemented in C11 (`runtime/demantoid_rt.c`) and before monomorphized generics and the hierarchical `std/` layout landed. Today, Demantoid ships a **100% pure-Rust runtime (`crates/demantoid-rt`)**, full monomorphized generics, and **63 hierarchical `std/` modules** (45 formally verified, 319+ proved theorems). See [README.md](../README.md) and [docs/spec.md](spec.md) for current ground truth.
+> **Historical Design Blueprint (Archived):** This document captures the early Phase 1 architecture plan when the runtime was implemented in C11 (`runtime/demantoid_rt.c`) and before monomorphized generics, Option A strings (`String` + `StrView` + `ffi.CStr`), and the hierarchical `std/` layout landed. Today, Demantoid ships a **100% pure-Rust runtime (`crates/demantoid-rt`)**, full monomorphized generics, 2 core string types (`String` with COW+SSO mutability and `StrView`), and **63 hierarchical `std/` modules** (45 formally verified, 319+ proved theorems). See [README.md](../README.md) and [docs/spec.md](spec.md) for current ground truth.
 
 > **Status:** Historical Phase 1 Blueprint (Superseded by `crates/demantoid-rt` + hierarchical `std/`)
 > **Scope:** Compiler/Runtime Primitives + Standard Library Modules + Native Pure-Rust Formal Verification + Phase 3 Optimization  
@@ -23,7 +23,7 @@ Every Phase 2 author MUST follow these exact facts verified directly against the
    - Supported types: `Int`/`Int64`/`Int32`/`Int16`/`Int8`, `UInt`/`UInt64`/`UInt32`/`UInt16`/`UInt8`/`Size`/`USize`, `Bool`, `Unit`, refined `type Alias = Int64/UInt64 where ...`, inline `where` refinements, and non-generic scalar-only `struct`s.
    - Machine bounds are auto-emitted for `Int`/`Int64` and `UInt`/`UInt64`/`Size`/`USize`. Narrower types (`UInt8`, `UInt16`, `UInt32`) need explicit `requires` bounds if arithmetic depends on them.
    - Supported body constructs: pure expressions, `let`, local/field assignments (`=`, `+=`, `-=`, `*=`, `/=`) including MVS `mut` struct transforms with `old(...)`, guarded & unguarded `return`, arithmetic (`+`, `-`, `*`, `/`, `%`), **bitwise ops (`&`, `|`, `^`, `<<`, `>>`)**, comparisons, chained comparisons, boolean ops (`&&`, `||`, `!`, `==>`), ternary, `in`/`not in`, `cfg with { ... }`, `{ a, b } = pair`, `if ... elsif ... else ... end`, and `match`/`case` (including Or & Range patterns).
-   - **Outside `verified total def`:** `while`/`for` loops, `Float64`, `Str`/`String`/`Array`.
+   - **Outside `verified total def`:** `while`/`for` loops, `Float64`, `StrView`/`String`/`Array`.
    - Every `/` or `%` automatically generates a division-safety obligation (`rhs != 0 && !(lhs == I64_MIN && rhs == -1)`).
    - Every `ensures` and call-site `requires` obligation is discharged natively in pure Rust (exact LIA + GMI + bitwise reasoning) with concrete counterexamples on failure.
 
@@ -36,7 +36,7 @@ Every Phase 2 author MUST follow these exact facts verified directly against the
 | Domain | Concrete Developer Pain Points | Demantoid Stdlib Solution | Memory / Safety Profile |
 | :--- | :--- | :--- | :--- |
 | **Low-Level / Embedded / OS / Binary Protocols** | No bit manipulation (`popcount`, `clz`/`ctz`, rotations, power-of-2, bitsets); no endianness pack/unpack or zero-copy binary cursors; no CRC/checksums; `RingBuf` copy-pasted in user code; no `Bytes` search/hexdump; no alignment/saturating math; `pool.dm`/`region.dm` are minimal stubs. | `std/bits.dm`, `std/endian.dm`, `std/checksum.dm`, `std/ringbuf.dm`, `std/bytes.dm`, upgraded `std/prelude.dm`, `std/region.dm`, `std/pool.dm`. | **`no_alloc` first**, stack `FixedArray`, 2nd-class `view struct ByteReader` (0 heap, 0 `<'a>`), formally verified bounds/alignment/pack/ring-index math. |
-| **Mid-Level / Backend / CLI / Security / DevOps** | Manual `'/'` path string slicing; no CLI flag/arg/env parsing; no leveled structured logger; no Hex/Base64 encoding (hex duplicated inside `url.dm`); no FNV-1a/SHA-256/HMAC-SHA256/constant-time compare; no seedable PRNG or UUID v4; no wall/monotonic clock, `Duration`, `Stopwatch`, or UTC ISO-8601 date math; no `SemVer` or ReDoS-free `glob`; missing `File.append`/`remove`/`size`; config parser bugs (`.env export`, TOML escaping, YAML/CONF `.downcase` allocs). | `std/path.dm`, `std/encoding.dm`, `std/crypto.dm`, `std/rand.dm`, `std/time.dm`, `std/cli.dm`, `std/log.dm`, `std/semver.dm`, `std/glob.dm`, upgraded `std/io.dm`, `std/conf.dm`, `std/toml.dm`, `std/yaml.dm`. | Zero-copy `Str` path/config views, constant-time `ct_eq?`, iterative ReDoS-free `glob_match?`, O(1) Howard Hinnant civil calendar, formally verified duration/hex/base64/semver math. |
+| **Mid-Level / Backend / CLI / Security / DevOps** | Manual `'/'` path string slicing; no CLI flag/arg/env parsing; no leveled structured logger; no Hex/Base64 encoding (hex duplicated inside `url.dm`); no FNV-1a/SHA-256/HMAC-SHA256/constant-time compare; no seedable PRNG or UUID v4; no wall/monotonic clock, `Duration`, `Stopwatch`, or UTC ISO-8601 date math; no `SemVer` or ReDoS-free `glob`; missing `File.append`/`remove`/`size`; config parser bugs (`.env export`, TOML escaping, YAML/CONF `.downcase` allocs). | `std/path.dm`, `std/encoding.dm`, `std/crypto.dm`, `std/rand.dm`, `std/time.dm`, `std/cli.dm`, `std/log.dm`, `std/semver.dm`, `std/glob.dm`, upgraded `std/io.dm`, `std/conf.dm`, `std/toml.dm`, `std/yaml.dm`. | Zero-copy `StrView` path/config views, constant-time `ct_eq?`, iterative ReDoS-free `glob_match?`, O(1) Howard Hinnant civil calendar, formally verified duration/hex/base64/semver math. |
 | **High-Level / Web / Desktop / Ruby-Core** | **#1 Ruby gap:** no `HashMap` or `Set`; missing Ruby `String` staples (`split`, `lines`, `words`, `replace`, `ljust`/`rjust`/`center`, `chomp`, `truncate`, `snake_case`/`camel_case`, `rindex_of`, `casecmp?`); no `Range` type; no HTTP status/headers/cookies/MIME; no XSS-safe HTML escaping/builder; no ANSI terminal colors/tables/progress bars; `json_valid?` accepts garbage; `md.dm` XSS bugs; `url_host` `#` bug. | `std/map.dm`, `std/set.dm`, `std/range.dm`, `std/http.dm`, `std/html.dm`, `std/ansi.dm`, upgraded `std/string.dm`, `std/json.dm`, `std/md.dm`, `std/url.dm`. | Pure-Demantoid open-addressing `StrMap`/`IntMap`/`StrSet`/`IntSet`, zero-copy `view struct UrlParts` & `HttpReqLine`, XSS-safe `HtmlBuilder`/`md_to_html`, formally verified HTTP/Range/ASCII/Progress math. |
 | **Data Science / Numeric / ML / Algorithms** | Zero `Float64` math (`sqrt`, `sin`/`cos`, `exp`/`ln`, `pow`, `floor`/`ceil`/`round`, `str.to_f64`); `sum_range` is O(N) loop; no sorting or binary search; no descriptive/streaming stats (Welford variance/stddev, quantiles, correlation, linear regression, moving averages, histograms); no `Vec`/`Matrix` linear algebra (dot, norms, cosine similarity, softmax/sigmoid/relu, matmul, transpose, det); `csv_cell`/`csv_get_by_header` allocate every row of the entire file and break on quoted newlines. | `std/algo.dm`, `std/stats.dm`, `std/linalg.dm`, upgraded `std/math.dm`, `std/array.dm`, `std/csv.dm`. | Single-pass Welford stats, flat contiguous row-major `Matrix` (`Array[Float64]`), zero-copy CSV row scanning + typed column extraction, formally verified indexing/midpoint/bucket bounds. |
 
@@ -51,7 +51,7 @@ Every Phase 2 author MUST follow these exact facts verified directly against the
 | `std/conf.dm` | `std-systems` | `conf_get_bool?` heap-allocates via `.downcase`; `.env` `export K=V` unsupported; `conf_has?` false on `k=""`. | Zero-alloc `.casecmp?` bool check; strip optional `export ` in `.env`; key-presence scan for `conf_has?`; add `conf_sections`, `conf_keys`, `env_get_i64`, `env_get_bool?`, `ConfBuilder.set_bool!`. |
 | `std/toml.dm` | `std-systems` | `TomlBuilder.set_str!` doesn't escape `"`/`\`; `toml_get_array` breaks on `\"` inside quotes. | Proper escaping in `TomlBuilder.set_str!` & `\"` handling in `toml_get_array`; add `toml_get_f64`, `toml_get_str_or`, `toml_tables`, `toml_keys`, `TomlBuilder.set_f64!`/`comment!`. |
 | `std/yaml.dm` | `std-systems` | `yaml_get_bool?` heap-allocates via `.downcase`; `yaml_unquote` skips escapes. | Zero-alloc `.casecmp?`; proper unescape; add `yaml_get_f64`, `yaml_get_or`, `yaml_get_flow_list`, `YamlBuilder.set_i64!`/`set_bool!`. |
-| `std/string.dm` | `std-web` | `pad_left_str` mis-sizes capacity when `pad.size > 1`; `section_banner` does 2 heap allocs. | Fix `pad_left_str` capacity (`text.size + missing * pad.size`); single `StringBuf` in `section_banner`; add full Ruby string suite + verified ASCII predicates/conversions. |
+| `std/string.dm` | `std-web` | `pad_left_str` mis-sizes capacity when `pad.size > 1`; `section_banner` does 2 heap allocs. | Fix `pad_left_str` capacity (`text.size + missing * pad.size`); single mutable `String` in `section_banner`; add full Ruby string suite + verified ASCII predicates/conversions. |
 | `std/json.dm` | `std-web` | `json_valid?` accepts garbage (`"garbage"`, `"{123}"`); `json_escape` misses control chars `< 0x20`; `JsonBuilder` allocates 2 temp Strings per KV. | Real recursive/iterative strict JSON syntax validator; control-char `\u00XX` escape; zero-temp-alloc `json_write_escaped!`; add `json_get_f64`, `json_get_str_or`, `json_get_i64_or`, `json_is_null?`, `json_type`, `json_keys`, `JsonBuilder.kv_f64!`, `JsonArrayBuilder`. |
 | `std/md.dm` | `std-web` | **XSS bug:** inline `**`/`*`/`` ` ``/`[]()` and fenced code blocks don't HTML-escape `<`, `>`, `&`, `"`; `md_to_html` allocates per line. | Use `std/html.dm`'s `html_write_escaped!` everywhere; zero-temp-alloc `md_write_inline_html!`; add H4–H6, ordered lists, `~~strike~~`, code `class="language-..."`, `md_headings`, `MdBuilder.h3!`/`quote!`/`hr!`. |
 | `std/url.dm` | `std-web` | `url_host("https://x.com#f")` leaks `#f`; 5 separate scans to parse URL. | Stop `url_host` at `#` too; add single-pass zero-copy `view struct UrlParts` + `url_parse`; add `url_hostname`, `url_port`, `query_get_decoded`, `QueryBuilder`, `url_join`; verify `url_is_unreserved?`. |
@@ -74,8 +74,8 @@ Every Phase 2 author MUST follow these exact facts verified directly against the
    - Add `.arg("-lm")` in `compile_to_native` so C11 `<math.h>` functions link cleanly.
 3. **`crates/demantoid-codegen-llvm/src/lib.rs` — Pass `(argc, argv)` in C `@main` wrapper (4 lines):**
    - Emit `define i32 @main(i32 %argc, ptr %argv)` calling `call void @dm_rt_init_args(i32 %argc, ptr %argv)` before `@dm_fn_main()`.
-4. **`crates/demantoid-codegen-llvm/src/lib.rs` — `StringBuf.size`/`.len` & `Array.clear!` (15 lines):**
-   - Expose `buf.size` / `buf.len` (already recognized in `typeck`!) via `dm_strbuf_len`.
+4. **`crates/demantoid-codegen-llvm/src/lib.rs` — `String.size`/`.len` & `Array.clear!` (15 lines):**
+   - Expose `s.size` / `s.len` (returning `Int64`) and mutable `String` builders (`String.with_capacity`).
    - Expose `arr.clear!` via `dm_array_clear` (resets `a->len = 0` keeping capacity!).
 
 ### 2.2 New C11 Runtime Functions (`runtime/demantoid_rt.c`)
@@ -90,7 +90,7 @@ All aggregate-passing functions follow the existing portable pointer-ABI (`dm_rt
 | **Clock (`<time.h>`)** | `dm_rt_time_now_ms(void) -> int64_t`<br>`dm_rt_time_monotonic_ns(void) -> int64_t` | `Clock.now_ms`, `Clock.monotonic_ns` | `Int64` | Yes |
 | **CLI Args & Env** | `dm_rt_init_args(int, char**)`<br>`dm_rt_args_count(void) -> int64_t`<br>`dm_rt_args_get(DmString *out, int64_t idx)`<br>`dm_rt_env_get(DmString *out, const DmStr *name)`<br>`dm_rt_env_has(const DmStr *name) -> bool` | `Env.args_count`, `Env.arg(i)`, `Env.get(name)`, `Env.has?(name)` | `Int64`, `String`, `String`, `Bool` | `args_count`/`has?`: Yes<br>`arg`/`get`: No |
 | **File IO Extensions** | `dm_rt_file_append(const DmStr *, const DmStr *) -> int`<br>`dm_rt_file_remove(const DmStr *) -> int`<br>`dm_rt_file_size(const DmStr *) -> int64_t` | `File.append(path, content)`, `File.remove(path)`, `File.size(path)` | `Bool`, `Bool`, `Int64` | No |
-| **Zero-Alloc Str / Buf / Array** | `dm_rt_str_eq_ci(const DmStr *, const DmStr *) -> bool`<br>`dm_rt_str_rindex_of_char(const DmStr *, int32_t) -> int64_t`<br>`dm_strbuf_len(const DmStringBuf *) -> size_t`<br>`dm_array_clear(DmArray *)` | `s.casecmp?(other)`, `s.rindex_of(ch)`, `buf.size`/`buf.len`, `arr.clear!` | `Bool`, `Int64`, `UInt64`, `Unit` | `casecmp?`/`rindex_of`: Yes |
+| **Zero-Alloc `StrView` / `String` / `Array`** | `dm_rt_str_eq_ci(const DmStr *, const DmStr *) -> bool`<br>`dm_rt_str_rindex_of_char(const DmStr *, int32_t) -> int64_t`<br>`dm_rt_string_clear(DmString *)`<br>`dm_array_clear(DmArray *)` | `s.casecmp?(other)`, `s.rfind_char(ch)`, `s.size`/`s.len`, `arr.clear!` | `Bool`, `Option[Int64]`, `Int64`, `Unit` | `casecmp?`/`rfind_char`: Yes |
 
 ### 2.3 Why `HashMap` and `Set` Stay Pure Demantoid (No Runtime ABI Bloat)
 
@@ -157,10 +157,10 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
 
 1. **`std/io.dm`** *(upgrade)*
    - Preserve: `read_text`, `write_text`, `file_exists?`, `print_kv`, `print_divider` (fixed `<= 0` & zero-alloc chunk loop).
-   - Add: `append_text(path: Str, content: Str) -> Bool`, `remove_file(path: Str) -> Bool`, `file_size(path: Str) -> Int64`, `read_lines(path: Str) -> Array[String]`, `write_lines(path: Str, lines: Array[String]) -> Bool`, `warn_msg(msg: Str)`, `error_msg(msg: Str)`.
+   - Add: `append_text(path: StrView, content: StrView) -> Bool`, `remove_file(path: StrView) -> Bool`, `file_size(path: StrView) -> Int64`, `read_lines(path: StrView) -> Array[String]`, `write_lines(path: StrView, lines: Array[String]) -> Bool`, `warn_msg(msg: StrView)`, `error_msg(msg: StrView)`.
 2. **`std/conf.dm`** *(upgrade)*
    - Preserve all existing `conf_*`, `env_*`, `ConfBuilder` APIs.
-   - Fix `.env` `export KEY=VAL`, zero-alloc `conf_get_bool?` using `.casecmp?`, accurate `conf_has?` even on empty string values; add `conf_sections(text: Str) -> Array[String]`, `conf_keys(text: Str, section: Str) -> Array[String]`, `env_get_i64`, `env_get_bool?`, `ConfBuilder.set_bool!`.
+   - Fix `.env` `export KEY=VAL`, zero-alloc `conf_get_bool?` using `.casecmp?`, accurate `conf_has?` even on empty string values; add `conf_sections(text: StrView) -> Array[String]`, `conf_keys(text: StrView, section: StrView) -> Array[String]`, `env_get_i64`, `env_get_bool?`, `ConfBuilder.set_bool!`.
 3. **`std/toml.dm`** *(upgrade)*
    - Preserve all existing `toml_*`, `TomlBuilder` APIs.
    - Fix `TomlBuilder.set_str!` escaping and `toml_get_array` `\"` escape handling; add `toml_get_f64(text, table, key, fallback)`, `toml_get_str_or(text, table, key, fallback)`, `toml_tables(text)`, `toml_keys(text, table)`, `TomlBuilder.set_f64!`, `TomlBuilder.comment!`.
@@ -168,11 +168,11 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
    - Preserve all existing `yaml_*`, `YamlBuilder` APIs.
    - Fix `yaml_get_bool?` (zero-alloc `.casecmp?`) and `yaml_unquote` (`\"`, `\n`, `\t`); add `yaml_get_or`, `yaml_get_f64`, `yaml_get_flow_list(text, section, key) -> Array[String]`, `YamlBuilder.set_i64!`, `YamlBuilder.set_bool!`.
 5. **`std/path.dm`** *(new)*
-   - Ruby `Pathname`/`File` ergonomics (zero-copy `Str` where possible!): `path_join(a: Str, b: Str) -> String`, `path_join3(a, b, c) -> String`, `path_dirname(p: Str) -> Str`, `path_basename(p: Str) -> Str`, `path_extname(p: Str) -> Str`, `path_stem(p: Str) -> Str`, `path_with_ext(p: Str, ext: Str) -> String`, `path_normalize(p: Str) -> String`, `path_absolute?(p: Str) -> Bool`, `path_relative?(p: Str) -> Bool`, `path_has_ext?(p: Str, ext: Str) -> Bool`.
+   - Ruby `Pathname`/`File` ergonomics (zero-copy `StrView` where possible!): `path_join(a: StrView, b: StrView) -> String`, `path_join3(a, b, c) -> String`, `path_dirname(p: StrView) -> StrView`, `path_basename(p: StrView) -> StrView`, `path_extname(p: StrView) -> StrView`, `path_stem(p: StrView) -> StrView`, `path_with_ext(p: StrView, ext: StrView) -> String`, `path_normalize(p: StrView) -> String`, `path_absolute?(p: StrView) -> Bool`, `path_relative?(p: StrView) -> Bool`, `path_has_ext?(p: StrView, ext: StrView) -> Bool`.
 6. **`std/encoding.dm`** *(new)*
    - Verified kernels: `hex_nibble_to_ascii`, `ascii_to_hex_nibble`, `base64_encoded_len`, `base64_decoded_max_len`.
-   - Hex: `hex_encode(data: Bytes) -> String`, `hex_encode_lower(data: Bytes) -> String`, `hex_decode(hex: Str) -> String`, `hex_valid?(hex: Str) -> Bool`.
-   - Base64 (RFC 4648 std & URL-safe no-pad): `base64_encode(data: Bytes) -> String`, `base64_decode(s: Str) -> String`, `base64url_encode(data: Bytes) -> String`, `base64url_decode(s: Str) -> String`.
+   - Hex: `hex_encode(data: Bytes) -> String`, `hex_encode_lower(data: Bytes) -> String`, `hex_decode(hex: StrView) -> String`, `hex_valid?(hex: StrView) -> Bool`.
+   - Base64 (RFC 4648 std & URL-safe no-pad): `base64_encode(data: Bytes) -> String`, `base64_decode(s: StrView) -> String`, `base64url_encode(data: Bytes) -> String`, `base64url_decode(s: StrView) -> String`.
 7. **`std/crypto.dm`** *(new)*
    - Non-cryptographic fast hashes: `fnv1a_64(data: Bytes) -> UInt64`, `fnv1a_32(data: Bytes) -> UInt32`, `djb2_64(data: Bytes) -> UInt64`.
    - Cryptographic hashes & MAC: `sha256_hex(data: Bytes) -> String`, `hmac_sha256_hex(key: Bytes, msg: Bytes) -> String`, `ct_eq?(a: Bytes, b: Bytes) -> Bool` (constant-time equality — never short-circuits on byte mismatch!).
@@ -187,7 +187,7 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
    - `struct Stopwatch { start_ns: Int64 }` (`.start`, `.elapsed_ns`, `.elapsed_us`, `.elapsed_ms`, `.reset!`).
    - `struct DateTime { year: Int64, month: Int64, day: Int64, hour: Int64, min: Int64, sec: Int64 }` with O(1) Howard Hinnant `utc_from_unix(secs: Int64) -> DateTime`, `utc_to_unix(dt: DateTime) -> Int64`, `utc_format_iso8601(dt: DateTime) -> String`, `time_now_ms() -> Int64`, `time_now_secs() -> Int64`, `time_monotonic_ns() -> Int64`.
 10. **`std/cli.dm`** *(new)*
-    - `cli_env_get(name: Str) -> String`, `cli_env_get_or(name: Str, fallback: Str) -> String`, `cli_env_has?(name: Str) -> Bool`, `cli_raw_args() -> Array[String]`.
+    - `cli_env_get(name: StrView) -> String`, `cli_env_get_or(name: StrView, fallback: StrView) -> String`, `cli_env_has?(name: StrView) -> Bool`, `cli_raw_args() -> Array[String]`.
     - `struct CliArgs { flags: Array[String], opt_keys: Array[String], opt_vals: Array[String], positionals: Array[String] }` with `cli_parse(raw: Array[String]) -> CliArgs` (handles `--flag`, `-f`, `--key=val`, `--key val`, `--` separator!), `.has_flag?(name)`, `.get_opt(name) -> String`, `.get_opt_or(name, fallback)`, `.get_opt_i64(name, fallback)`, `.positional_count`, `.positional(idx)`.
 11. **`std/log.dm`** *(new)*
     - `pub enum LogLevel = Debug | Info | Warn | Error`
@@ -195,10 +195,10 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
     - Verified filter predicate: `log_should_emit?(msg_level: Int64, min_level: Int64) -> Bool`.
 12. **`std/semver.dm`** *(new)*
     - `struct SemVer { major: Int64, minor: Int64, patch: Int64, valid: Bool }`
-    - `semver_parse(s: Str) -> SemVer` (supports optional `v` prefix & prerelease strip), `semver_format(v: SemVer) -> String`, `semver_compare(a: SemVer, b: SemVer) -> Int64`, `semver_satisfies?(v: SemVer, req: Str) -> Bool` (`^`, `~`, `>=`, `<=`, `>`, `<`, `=`).
+    - `semver_parse(s: StrView) -> SemVer` (supports optional `v` prefix & prerelease strip), `semver_format(v: SemVer) -> String`, `semver_compare(a: SemVer, b: SemVer) -> Int64`, `semver_satisfies?(v: SemVer, req: StrView) -> Bool` (`^`, `~`, `>=`, `<=`, `>`, `<`, `=`).
     - Verified kernel: `semver_compare_triples(a1, a2, a3, b1, b2, b3) -> Int64`, `semver_caret_compatible?(v_maj, v_min, v_pat, r_maj, r_min, r_pat) -> Bool`.
 13. **`std/glob.dm`** *(new)*
-    - ReDoS-free iterative matcher (O(N*M) worst case, 0 backtracking explosion!): `glob_match?(pattern: Str, text: Str) -> Bool` (supports `*`, `?`, `[abc]`, `[a-z]`, `[!a-z]`, `**` path globs), `glob_filter(pattern: Str, items: Array[String]) -> Array[String]`.
+    - ReDoS-free iterative matcher (O(N*M) worst case, 0 backtracking explosion!): `glob_match?(pattern: StrView, text: StrView) -> Bool` (supports `*`, `?`, `[abc]`, `[a-z]`, `[!a-z]`, `**` path globs), `glob_filter(pattern: StrView, items: Array[String]) -> Array[String]`.
 - **Test Program:** `programs/13_std_systems_devops.dm`
 
 ---
@@ -206,44 +206,44 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
 ### Worker 3: `std-web` — High-Level, Ruby-Core Ergonomics, HashMap/Set, Web, HTML, Markdown & TUI
 
 1. **`std/string.dm`** *(upgrade)*
-   - Preserve: `first_word`, `after_char`, `before_char`, `repeat_str`, `pad_left_str` (fixed capacity), `section_banner` (single `StringBuf`), `count_char`.
+   - Preserve: `first_word`, `after_char`, `before_char`, `repeat_str`, `pad_left_str` (fixed capacity), `section_banner` (single mutable `String`), `count_char`.
    - Add verified ASCII helpers: `ascii_digit?`, `ascii_alpha?`, `ascii_alnum?`, `ascii_upper?`, `ascii_lower?`, `ascii_space?`, `ascii_to_lower`, `ascii_to_upper`.
-   - Add Ruby String core: `str_split(text: Str, sep: Str) -> Array[String]`, `str_split_char(text: Str, sep: Char) -> Array[String]`, `str_lines(text: Str) -> Array[String]`, `str_words(text: Str) -> Array[String]`, `str_replace(text: Str, from: Str, to: Str) -> String`, `str_replace_first(text: Str, from: Str, to: Str) -> String`, `str_ljust(text: Str, width: Int64, pad: Str) -> String`, `str_rjust`, `str_center`, `str_chomp(text: Str) -> Str`, `str_lstrip(text: Str) -> Str`, `str_rstrip(text: Str) -> Str`, `str_truncate(text: Str, max_len: Int64, ellipsis: Str) -> String`, `str_before_last(text: Str, sep: Char) -> Str`, `str_after_last(text: Str, sep: Char) -> Str`, `str_reverse(text: Str) -> String`, `str_snake_case(text: Str) -> String`, `str_kebab_case(text: Str) -> String`, `str_camel_case(text: Str) -> String`, `str_indent(text: Str, spaces: Int64) -> String`.
+   - Add Ruby String core: `str_split(text: StrView, sep: StrView) -> Array[String]`, `str_split_char(text: StrView, sep: Char) -> Array[String]`, `str_lines(text: StrView) -> Array[String]`, `str_words(text: StrView) -> Array[String]`, `str_replace(text: StrView, from: StrView, to: StrView) -> String`, `str_replace_first(text: StrView, from: StrView, to: StrView) -> String`, `str_ljust(text: StrView, width: Int64, pad: StrView) -> String`, `str_rjust`, `str_center`, `str_chomp(text: StrView) -> StrView`, `str_lstrip(text: StrView) -> StrView`, `str_rstrip(text: StrView) -> StrView`, `str_truncate(text: StrView, max_len: Int64, ellipsis: StrView) -> String`, `str_before_last(text: StrView, sep: Char) -> StrView`, `str_after_last(text: StrView, sep: Char) -> StrView`, `str_reverse(text: StrView) -> String`, `str_snake_case(text: StrView) -> String`, `str_kebab_case(text: StrView) -> String`, `str_camel_case(text: StrView) -> String`, `str_indent(text: StrView, spaces: Int64) -> String`.
 2. **`std/map.dm`** *(new — #1 Ruby ergonomics unlock!)*
    - Pure-Demantoid open-addressing hash tables (private `map_fnv1a_64`, states: `0=empty`, `1=occupied`, `2=tombstone`, auto-grow 2x at `used * 10 >= cap * 7`):
-     - `struct StrMap` (`keys: Array[String]`, `vals: Array[String]`, `states: Array[UInt8]`, `len: Int64`, `tombstones: Int64`, `cap: Int64`) — `StrMap.new`, `StrMap.with_capacity(n)`, `.set!(k: Str, v: Str)`, `.get(k: Str) -> String`, `.get_or(k: Str, fallback: Str) -> String`, `.has?(k: Str) -> Bool`, `.delete!(k: Str) -> Bool`, `.size -> Int64`, `.empty? -> Bool`, `.keys -> Array[String]`, `.values -> Array[String]`, `.clear!`.
-     - `struct IntMap` (`Str -> Int64`, same Ruby API plus `.inc!(k: Str, delta: Int64) -> Int64` for instant Ruby `tally` / word-count!).
+     - `struct StrMap` (`keys: Array[String]`, `vals: Array[String]`, `states: Array[UInt8]`, `len: Int64`, `tombstones: Int64`, `cap: Int64`) — `StrMap.new`, `StrMap.with_capacity(n)`, `.set!(k: StrView, v: StrView)`, `.get(k: StrView) -> String`, `.get_or(k: StrView, fallback: StrView) -> String`, `.has?(k: StrView) -> Bool`, `.delete!(k: StrView) -> Bool`, `.size -> Int64`, `.empty? -> Bool`, `.keys -> Array[String]`, `.values -> Array[String]`, `.clear!`.
+     - `struct IntMap` (`StrView -> Int64`, same Ruby API plus `.inc!(k: StrView, delta: Int64) -> Int64` for instant Ruby `tally` / word-count!).
    - Verified kernels: `map_next_cap(cap)`, `map_probe_slot(hash_mod, step, cap)`, `map_needs_grow?(used, cap)`.
 3. **`std/set.dm`** *(new)*
    - Pure-Demantoid open-addressing hash sets:
-     - `struct StrSet` — `StrSet.new`, `.add!(v: Str) -> Bool`, `.has?(v: Str) -> Bool`, `.remove!(v: Str) -> Bool`, `.size -> Int64`, `.empty? -> Bool`, `.to_array -> Array[String]`, `.clear!`.
+     - `struct StrSet` — `StrSet.new`, `.add!(v: StrView) -> Bool`, `.has?(v: StrView) -> Bool`, `.remove!(v: StrView) -> Bool`, `.size -> Int64`, `.empty? -> Bool`, `.to_array -> Array[String]`, `.clear!`.
      - `struct IntSet` — `IntSet.new`, `.add!(v: Int64) -> Bool`, `.has?(v: Int64) -> Bool`, `.remove!(v: Int64) -> Bool`, `.size -> Int64`, `.empty? -> Bool`, `.to_array -> Array[Int64]`, `.clear!`.
      - Set algebra free functions: `strset_union`, `strset_intersection`, `strset_difference`, `strset_subset?`, `intset_union`, `intset_intersection`, `intset_difference`.
 4. **`std/range.dm`** *(new)*
    - `struct IntRange { lo: Int64, hi: Int64, inclusive: Bool }` — `IntRange.inclusive(lo, hi)`, `IntRange.exclusive(lo, hi)`, `.size -> Int64`, `.empty? -> Bool`, `.contains?(x) -> Bool`, `.clamp(x) -> Int64`, `.overlap?(other: IntRange) -> Bool`, `.to_array -> Array[Int64]`, `.sum -> Int64` (O(1)!).
    - Verified kernels: `range_len_excl(lo, hi)`, `range_len_incl(lo, hi)`, `range_contains_excl?(x, lo, hi)`, `range_overlap_excl?(a_lo, a_hi, b_lo, b_hi)`, `range_sum_incl(lo, hi)`.
 5. **`std/html.dm`** *(new)*
-   - XSS-safe escaping: `html_write_escaped!(mut buf: StringBuf, text: Str)` (escapes `&`, `<`, `>`, `"`, `'`), `html_escape(text: Str) -> String`, `html_unescape(text: Str) -> String`.
-   - `struct HtmlBuilder { buf: StringBuf }` — `HtmlBuilder.new`, `.open!(tag: Str)`, `.open_attr!(tag: Str, attr: Str, val: Str)`, `.close!(tag: Str)`, `.tag!(tag: Str, text: Str)`, `.tag_class!(tag: Str, cls: Str, text: Str)`, `.void_tag!(tag: Str, attrs: Str)`, `.text!(text: Str)`, `.raw!(html: Str)`, `.build! -> String`.
+   - XSS-safe escaping: `html_write_escaped!(mut buf: String, text: StrView)` (escapes `&`, `<`, `>`, `"`, `'`), `html_escape(text: StrView) -> String`, `html_unescape(text: StrView) -> String`.
+   - `struct HtmlBuilder { buf: String }` — `HtmlBuilder.new`, `.open!(tag: StrView)`, `.open_attr!(tag: StrView, attr: StrView, val: StrView)`, `.close!(tag: StrView)`, `.tag!(tag: StrView, text: StrView)`, `.tag_class!(tag: StrView, cls: StrView, text: StrView)`, `.void_tag!(tag: StrView, attrs: StrView)`, `.text!(text: StrView)`, `.raw!(html: StrView)`, `.build! -> String`.
 6. **`std/md.dm`** *(upgrade; imports `std.html`)*
    - Preserve all existing `md_*` and `MdBuilder` APIs.
-   - Fix XSS escaping in `md_inline_to_html` and fenced `<pre><code>` blocks via `html_write_escaped!`; refactor `md_to_html` to use zero-temp-alloc `md_write_inline_html!`; add H4–H6, ordered lists (`1. `), `~~strikethrough~~`, fenced code `class="language-..."`, `md_headings(md: Str) -> Array[String]`, `MdBuilder.h3!`, `.quote!`, `.hr!`.
+   - Fix XSS escaping in `md_inline_to_html` and fenced `<pre><code>` blocks via `html_write_escaped!`; refactor `md_to_html` to use zero-temp-alloc `md_write_inline_html!`; add H4–H6, ordered lists (`1. `), `~~strikethrough~~`, fenced code `class="language-..."`, `md_headings(md: StrView) -> Array[String]`, `MdBuilder.h3!`, `.quote!`, `.hr!`.
 7. **`std/json.dm`** *(upgrade)*
    - Preserve all existing `json_*` and `JsonBuilder` APIs.
-   - Fix `json_valid?` with strict token validation (numbers, `true`/`false`/`null`, string escapes, object `key:val` structure, array comma rules, nesting depth limit); fix `json_escape` control chars `< 0x20`; add zero-temp-alloc `json_write_escaped!(mut buf: StringBuf, val: Str)`; add `json_get_f64(json, key, fallback)`, `json_get_str_or`, `json_get_i64_or`, `json_is_null?(json, key)`, `json_type(raw: Str) -> Str` (`"object"`/`"array"`/`"string"`/`"number"`/`"bool"`/`"null"`/`"invalid"`), `json_keys(json: Str) -> Array[String]`, `JsonBuilder.kv_f64!`, and `struct JsonArrayBuilder` (`.new`, `.push_str!`, `.push_i64!`, `.push_f64!`, `.push_bool!`, `.push_null!`, `.push_raw!`, `.finish!`).
+   - Fix `json_valid?` with strict token validation (numbers, `true`/`false`/`null`, string escapes, object `key:val` structure, array comma rules, nesting depth limit); fix `json_escape` control chars `< 0x20`; add zero-temp-alloc `json_write_escaped!(mut buf: String, val: StrView)`; add `json_get_f64(json, key, fallback)`, `json_get_str_or`, `json_get_i64_or`, `json_is_null?(json, key)`, `json_type(raw: StrView) -> StrView` (`"object"`/`"array"`/`"string"`/`"number"`/`"bool"`/`"null"`/`"invalid"`), `json_keys(json: StrView) -> Array[String]`, `JsonBuilder.kv_f64!`, and `struct JsonArrayBuilder` (`.new`, `.push_str!`, `.push_i64!`, `.push_f64!`, `.push_bool!`, `.push_null!`, `.push_raw!`, `.finish!`).
 8. **`std/url.dm`** *(upgrade)*
    - Preserve all existing `url_*` and `query_*` APIs (rename private `hex_digit`/`from_hex` to `url_hex_digit`/`url_from_hex` to avoid collision with `std/encoding.dm`).
-   - Fix `url_host` `#` bug; add single-pass zero-copy `view struct UrlParts { scheme: Str, host: Str, path: Str, query: Str, fragment: Str }` + `url_parse(u: Str) -> UrlParts`, `url_hostname(u: Str) -> Str`, `url_port(u: Str) -> Int64`, `query_get_decoded(qs: Str, key: Str) -> String`, `url_join(base: Str, rel: Str) -> String`, `struct QueryBuilder` (`.new`, `.add!`, `.add_i64!`, `.build!`).
+   - Fix `url_host` `#` bug; add single-pass zero-copy `view struct UrlParts { scheme: StrView, host: StrView, path: StrView, query: StrView, fragment: StrView }` + `url_parse(u: StrView) -> UrlParts`, `url_hostname(u: StrView) -> StrView`, `url_port(u: StrView) -> Int64`, `query_get_decoded(qs: StrView, key: StrView) -> String`, `url_join(base: StrView, rel: StrView) -> String`, `struct QueryBuilder` (`.new`, `.add!`, `.add_i64!`, `.build!`).
    - Verify `url_is_unreserved?(b: UInt8) -> Bool` via the native verifier!
 9. **`std/http.dm`** *(new)*
    - Verified status classifiers: `http_status_class(code: Int64) -> Int64`, `http_status_info?`, `http_status_ok?`, `http_status_redirect?`, `http_status_client_error?`, `http_status_server_error?`.
-   - Status & MIME tables: `http_status_text(code: Int64) -> Str`, `mime_from_ext(ext: Str) -> Str`.
-   - Zero-copy request/response lines: `view struct HttpReqLine { method: Str, target: Str, version: Str }` + `http_parse_req_line(line: Str) -> HttpReqLine`.
-   - Case-insensitive headers: `http_header_get(raw_headers: Str, name: Str) -> Str` (uses zero-alloc `.casecmp?`), `struct HttpHeaders` (`.new`, `.set!`, `.get`, `.has?`, `.format -> String`).
-   - Cookies: `http_cookie_get(cookie_hdr: Str, name: Str) -> Str`, `http_set_cookie(name: Str, val: Str, path: Str, max_age: Int64, http_only: Bool, secure: Bool) -> String`.
+   - Status & MIME tables: `http_status_text(code: Int64) -> StrView`, `mime_from_ext(ext: StrView) -> StrView`.
+   - Zero-copy request/response lines: `view struct HttpReqLine { method: StrView, target: StrView, version: StrView }` + `http_parse_req_line(line: StrView) -> HttpReqLine`.
+   - Case-insensitive headers: `http_header_get(raw_headers: StrView, name: StrView) -> StrView` (uses zero-alloc `.casecmp?`), `struct HttpHeaders` (`.new`, `.set!`, `.get`, `.has?`, `.format -> String`).
+   - Cookies: `http_cookie_get(cookie_hdr: StrView, name: StrView) -> StrView`, `http_set_cookie(name: StrView, val: StrView, path: StrView, max_age: Int64, http_only: Bool, secure: Bool) -> String`.
 10. **`std/ansi.dm`** *(new)*
     - Verified progress math: `progress_percent(done, total)`, `progress_filled_cols(done, total, width)`.
-    - ANSI styling: `ansi_wrap(code: Str, text: Str) -> String`, `ansi_bold`, `ansi_dim`, `ansi_red`, `ansi_green`, `ansi_yellow`, `ansi_blue`, `ansi_cyan`, `ansi_magenta`, `ansi_strip(text: Str) -> String`.
+    - ANSI styling: `ansi_wrap(code: StrView, text: StrView) -> String`, `ansi_bold`, `ansi_dim`, `ansi_red`, `ansi_green`, `ansi_yellow`, `ansi_blue`, `ansi_cyan`, `ansi_magenta`, `ansi_strip(text: StrView) -> String`.
     - Progress bar: `progress_bar(done: Int64, total: Int64, width: Int64) -> String`.
     - Terminal table: `struct TableBuilder` (`.new`, `.header!(cols: Array[String])`, `.row!(cols: Array[String])`, `.render -> String` with auto-computed column widths!).
 - **Test Program:** `programs/14_std_web_ruby_core.dm`
@@ -262,11 +262,11 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
    - Add Ruby collection ergonomics: `array_min_i64_or`, `array_max_i64_or`, `array_min_f64`, `array_max_f64`, `array_sum_f64`, `array_product_i64`, `array_include_i64?`, `array_include_str?`, `array_index_i64`, `array_index_str`, `array_take_i64`, `array_drop_i64`, `array_slice_i64`, `array_uniq_i64`, `array_uniq_str`, `array_concat_i64`, `array_reverse_copy_i64`, `array_fill_f64(n, val)`, `array_linspace(lo, hi, n)`, `join_f64(items, sep, prec)`.
 3. **`std/csv.dm`** *(upgrade)*
    - Preserve: `csv_rows` (fixed quote-aware multiline RFC 4180!), `csv_parse_row_with`, `csv_parse_row`, `csv_cell` (zero-copy row scan!), `csv_get_by_header` (zero-copy row scan!), `csv_quote` (single-pass!), `csv_join_row` (uses `csv_write_quoted!`).
-   - Add Data Science / tabular helpers: `csv_write_quoted!(mut buf: StringBuf, val: Str)`, `csv_headers(text: Str) -> Array[String]`, `csv_row_count(text: Str) -> Int64`, `csv_column_str(text: Str, col_name: Str) -> Array[String]`, `csv_column_f64(text: Str, col_name: Str) -> Array[Float64]`, `csv_column_i64(text: Str, col_name: Str) -> Array[Int64]`, `csv_join_row_with(fields: Array[String], sep: Str) -> String`, `struct CsvBuilder` (`.new`, `.row!(fields)`, `.build!`).
+   - Add Data Science / tabular helpers: `csv_write_quoted!(mut buf: String, val: StrView)`, `csv_headers(text: StrView) -> Array[String]`, `csv_row_count(text: StrView) -> Int64`, `csv_column_str(text: StrView, col_name: StrView) -> Array[String]`, `csv_column_f64(text: StrView, col_name: StrView) -> Array[Float64]`, `csv_column_i64(text: StrView, col_name: StrView) -> Array[Int64]`, `csv_join_row_with(fields: Array[String], sep: StrView) -> String`, `struct CsvBuilder` (`.new`, `.row!(fields)`, `.build!`).
 4. **`std/algo.dm`** *(new)*
    - Verified kernels: `bsearch_midpoint(lo, hi)`, `bsearch_window_len(lo, hi)`, `algo_swap_sum_preserved`.
    - Sorting (in-place iterative quicksort with median-of-3 + insertion sort cutoff for small partitions — O(N log N) average, 0 recursion stack overflow!): `sort_i64!(mut arr: Array[Int64])`, `sort_f64!(mut arr: Array[Float64])`, `sort_str!(mut arr: Array[String])`, `sorted_i64?(arr) -> Bool`, `sorted_f64?(arr) -> Bool`.
-   - Searching & sequence algorithms: `bsearch_i64(arr, target) -> Int64`, `lower_bound_i64(arr, target) -> Int64`, `upper_bound_i64(arr, target) -> Int64`, `dedup_sorted_i64!(mut arr)`, `prefix_sum_i64(arr) -> Array[Int64]`, `prefix_sum_f64(arr) -> Array[Float64]`, `kth_smallest_f64(arr, k) -> Float64`, `kadane_max_subarray(arr: Array[Int64]) -> Int64`, `levenshtein_dist(a: Str, b: Str) -> Int64`.
+   - Searching & sequence algorithms: `bsearch_i64(arr, target) -> Int64`, `lower_bound_i64(arr, target) -> Int64`, `upper_bound_i64(arr, target) -> Int64`, `dedup_sorted_i64!(mut arr)`, `prefix_sum_i64(arr) -> Array[Int64]`, `prefix_sum_f64(arr) -> Array[Float64]`, `kth_smallest_f64(arr, k) -> Float64`, `kadane_max_subarray(arr: Array[Int64]) -> Int64`, `levenshtein_dist(a: StrView, b: StrView) -> Int64`.
 5. **`std/stats.dm`** *(new; imports `std.math`, `std.algo`)*
    - Verified kernels: `stat_histogram_bucket(val, lo, hi, num_buckets)` (integer scaled), `stat_moving_avg_len(n, window)`, `stat_percentile_rank(p, n)`.
    - Single-pass Welford streaming stats: `struct WelfordStats { count: Int64, mean: Float64, m2: Float64 }` (`.new`, `.push!(x)`, `.variance`, `.sample_variance`, `.stddev`, `.sample_stddev`).
@@ -285,7 +285,7 @@ Because `Array[T]` already supports `Array[T].with_capacity(n)`, O(1) indexed re
 ## Section 4: Native Formal Verification Plan (`dm verify`)
 
 Every function below **MUST** carry `pub verified total def` + `requires`/`ensures` and pass `dm verify std/<file>.dm` with **`verifier=PASS`**.  
-*(Reminder: keep `while` loops, `Float64`, and `Str`/`String`/`Array` outside `verified total def` bodies; bitwise ops, `match`, `elsif`, guarded returns, `in`, `with`, and destructuring are supported natively!)*
+*(Reminder: keep `while` loops, `Float64`, and `StrView`/`String`/`Array` outside `verified total def` bodies; bitwise ops, `match`, `elsif`, guarded returns, `in`, `with`, and destructuring are supported natively!)*
 
 ### 4.1 `std-lowlevel` Verified Functions (~26 functions, ~40+ theorems)
 
@@ -396,12 +396,12 @@ Every function below **MUST** carry `pub verified total def` + `requires`/`ensur
 
 Once all 37 modules pass `dm check`, `dm verify`, and `dm run` on `programs/01..15`, Phase 3 audits and optimizes hot paths:
 
-1. **Zero-Copy `Str` & `Bytes` Enforcement:**
+1. **Zero-Copy `StrView` & `Bytes` Enforcement:**
    - Audit `std/path.dm`, `std/url.dm`, `std/http.dm`, `std/csv.dm`, `std/conf.dm`, `std/toml.dm`, `std/yaml.dm`, `std/json.dm`: eliminate any remaining `.to_string` or `.downcase` allocations inside read-only lookups (`conf_get_bool?`, `yaml_get_bool?`, `http_header_get`, `csv_cell`, `csv_get_by_header`).
-   - Verify single-pass `url_parse(s: Str) -> UrlParts` and `http_parse_req_line(s: Str) -> HttpReqLine` perform 0 heap allocations.
-2. **Zero-Temp-Alloc Builders & `StringBuf` Pre-Sizing:**
+   - Verify single-pass `url_parse(s: StrView) -> UrlParts` and `http_parse_req_line(s: StrView) -> HttpReqLine` perform 0 heap allocations.
+2. **Zero-Temp-Alloc Builders & Mutable `String` Pre-Sizing:**
    - Verify `JsonBuilder`, `MdBuilder`/`md_to_html`, `CsvBuilder`/`csv_join_row`, `HtmlBuilder`, `TableBuilder` stream directly into `@buf` via `*_write_escaped!(mut buf, s)` (no intermediate `String` per field/line).
-   - Verify exact or tight `StringBuf.with_capacity(...)` and `Array[T].with_capacity(...)` in `join_strings`, `range_array`, `hex_encode`, `base64_encode`, `str_replace`, `array_linspace`, `Matrix.zeros`, `matmul`.
+   - Verify exact or tight `String.with_capacity(...)` and `Array[T].with_capacity(...)` in `join_strings`, `range_array`, `hex_encode`, `base64_encode`, `str_replace`, `array_linspace`, `Matrix.zeros`, `matmul`.
 3. **Single-Pass & Cache-Friendly Algorithms:**
    - Welford single-pass variance/stddev in `std/stats.dm` (no catastrophic cancellation, 1 pass).
    - Cache-friendly `i-k-j` loop order in `matmul` (`std/linalg.dm`) for contiguous row writes.

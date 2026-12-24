@@ -1,5 +1,5 @@
 # Demantoid Standard Library — Path Manipulation & `FilePath`
-# Zero-copy `Str` views (`dirname`, `basename`, `extname`, `stem`), formally verified traversal guards,
+# Zero-copy `StrView` views (`dirname`, `basename`, `extname`, `stem`), formally verified traversal guards,
 # and ergonomic owned `FilePath` struct implementing `Printable`, `Equatable`, `Hashable`.
 
 module StdIoPath
@@ -56,18 +56,18 @@ end
 # ============================================================
 
 #[cfg(windows)]
-pub def sep -> Str = "\\"
+pub def sep -> StrView = "\\"
 
 #[cfg(not(windows))]
-pub def sep -> Str = "/"
+pub def sep -> StrView = "/"
 
-pub def separator -> Str = sep
+pub def separator -> StrView = sep
 
 #[cfg(windows)]
-pub def list_sep -> Str = ";"
+pub def list_sep -> StrView = ";"
 
 #[cfg(not(windows))]
-pub def list_sep -> Str = ":"
+pub def list_sep -> StrView = ":"
 
 #[cfg(windows)]
 def sep_byte -> UInt8 = 92_u8
@@ -97,22 +97,22 @@ def is_ascii_alpha?(b: UInt8) -> Bool
   (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8)
 end
 
-pub def has_windows_drive?(p: Str) -> Bool
-  len = p.size.to_int
+pub def has_windows_drive?(p: StrView) -> Bool
+  len = p.size
   return false if len < 2
   is_ascii_alpha?(p.byte_at(0)) && p.byte_at(1) == 58_u8
 end
 
-pub def is_unc?(p: Str) -> Bool
-  len = p.size.to_int
+pub def is_unc?(p: StrView) -> Bool
+  len = p.size
   return false if len < 2
   is_sep?(p.byte_at(0)) && is_sep?(p.byte_at(1))
 end
 
-pub def to_posix(p: Str) -> String
-  len = p.size.to_int
+pub def to_posix(p: StrView) -> String
+  len = p.size
   return "" if len == 0
-  buf = StringBuf.with_capacity(p.size)
+  buf = String.with_capacity(len)
   i = 0
   while i < len
     b = p.byte_at(i)
@@ -123,7 +123,7 @@ pub def to_posix(p: Str) -> String
     end
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 # ============================================================
@@ -131,8 +131,8 @@ end
 # ============================================================
 
 #[cfg(windows)]
-def p_absolute?(p: Str) -> Bool
-  len = p.size.to_int
+def p_absolute?(p: StrView) -> Bool
+  len = p.size
   return false if len == 0
   if has_windows_drive?(p) && len >= 3 && is_sep?(p.byte_at(2))
     return true
@@ -141,25 +141,25 @@ def p_absolute?(p: Str) -> Bool
 end
 
 #[cfg(not(windows))]
-def p_absolute?(p: Str) -> Bool
+def p_absolute?(p: StrView) -> Bool
   p.starts_with?("/")
 end
 
-pub def absolute?(p: Str) -> Bool
+pub def absolute?(p: StrView) -> Bool
   p_absolute?(p)
 end
 
-def p_relative?(p: Str) -> Bool
+def p_relative?(p: StrView) -> Bool
   !p_absolute?(p)
 end
 
-pub def relative?(p: Str) -> Bool
+pub def relative?(p: StrView) -> Bool
   p_relative?(p)
 end
 
 #[cfg(windows)]
-def trim_trailing_slashes(p: Str) -> Str
-  len = p.size.to_int
+def trim_trailing_slashes(p: StrView) -> StrView
+  len = p.size
   return p if len <= 1
   min_len = if has_windows_drive?(p) && len >= 3 && is_sep?(p.byte_at(2))
     3
@@ -176,8 +176,8 @@ def trim_trailing_slashes(p: Str) -> Str
 end
 
 #[cfg(not(windows))]
-def trim_trailing_slashes(p: Str) -> Str
-  len = p.size.to_int
+def trim_trailing_slashes(p: StrView) -> StrView
+  len = p.size
   return p if len <= 1
   end_idx = len
   while end_idx > 1 && p.byte_at(end_idx - 1) == 47_u8
@@ -187,68 +187,68 @@ def trim_trailing_slashes(p: Str) -> Str
 end
 
 #[cfg(windows)]
-def rindex_of_sep(p: Str) -> Int64
-  i = p.size.to_int - 1
+def rfind_sep(p: StrView) -> Option[Int64]
+  i = p.size - 1
   while i >= 0
-    return i if is_sep?(p.byte_at(i))
+    return Some(i) if is_sep?(p.byte_at(i))
     i -= 1
   end
-  -1
+  None
 end
 
 #[cfg(not(windows))]
-def rindex_of_sep(p: Str) -> Int64
-  p.rindex_of('/')
+def rfind_sep(p: StrView) -> Option[Int64]
+  p.rfind_char('/')
 end
 
 #[cfg(windows)]
-def p_join(a: Str, b: Str) -> String
+def p_join(a: StrView, b: StrView) -> String
   return b.to_string if a.empty?
   return a.to_string if b.empty?
   return b.to_string if p_absolute?(b)
 
   left = trim_trailing_slashes(a)
-  llen = left.size.to_int
+  llen = left.size
   if llen > 0 && is_sep?(left.byte_at(llen - 1))
-    buf = StringBuf.with_capacity(left.size + b.size)
+    buf = String.with_capacity(left.size + b.size)
     buf << left
     buf << b
-    return buf.freeze
+    return buf
   end
 
-  buf = StringBuf.with_capacity(left.size + b.size + 1)
+  buf = String.with_capacity(left.size + b.size + 1)
   buf << left
   buf.push_byte!(sep_byte)
   buf << b
-  buf.freeze
+  buf
 end
 
 #[cfg(not(windows))]
-def p_join(a: Str, b: Str) -> String
+def p_join(a: StrView, b: StrView) -> String
   return b.to_string if a.empty?
   return a.to_string if b.empty?
   return b.to_string if p_absolute?(b)
 
   left = trim_trailing_slashes(a)
   if left == "/"
-    buf = StringBuf.with_capacity(b.size + 1)
+    buf = String.with_capacity(b.size + 1)
     buf << "/"
     buf << b
-    return buf.freeze
+    return buf
   end
 
-  buf = StringBuf.with_capacity(left.size + b.size + 1)
+  buf = String.with_capacity(left.size + b.size + 1)
   buf << left
   buf.push_byte!(47_u8)
   buf << b
-  buf.freeze
+  buf
 end
 
-pub def join(a: Str, b: Str) -> String
+pub def join(a: StrView, b: StrView) -> String
   p_join(a, b)
 end
 
-pub def join3(a: Str, b: Str, c: Str) -> String
+pub def join3(a: StrView, b: StrView, c: StrView) -> String
   ab = join(a, b)
   join(ab, c)
 end
@@ -266,118 +266,119 @@ pub def join_all(parts: Array[String]) -> String
 end
 
 #[cfg(windows)]
-pub def dirname(p: Str) -> Str
+pub def dirname(p: StrView) -> StrView
   return "." if p.empty?
   trimmed = trim_trailing_slashes(p)
   return trimmed if trimmed == "/" || trimmed == "\\"
-  if has_windows_drive?(trimmed) && trimmed.size.to_int == 3 && is_native_sep?(trimmed.byte_at(2))
+  if has_windows_drive?(trimmed) && trimmed.size == 3 && is_native_sep?(trimmed.byte_at(2))
     return trimmed
   end
 
-  slash = rindex_of_sep(trimmed)
-  return "." if slash < 0
-  return trimmed.slice(0, 1) if slash == 0
-  if has_windows_drive?(trimmed) && slash == 2
-    return trimmed.slice(0, 3)
+  match rfind_sep(trimmed)
+    when None then "."
+    when Some(slash)
+      return trimmed.slice(0, 1) if slash == 0
+      if has_windows_drive?(trimmed) && slash == 2
+        return trimmed.slice(0, 3)
+      end
+      trim_trailing_slashes(trimmed.slice(0, slash))
   end
-
-  trim_trailing_slashes(trimmed.slice(0, slash))
 end
 
 #[cfg(not(windows))]
-pub def dirname(p: Str) -> Str
+pub def dirname(p: StrView) -> StrView
   return "." if p.empty?
   trimmed = trim_trailing_slashes(p)
   return "/" if trimmed == "/"
 
-  slash = rindex_of_sep(trimmed)
-  return "." if slash < 0
-  return "/" if slash == 0
-
-  trim_trailing_slashes(trimmed.slice(0, slash))
+  match rfind_sep(trimmed)
+    when None then "."
+    when Some(slash)
+      return "/" if slash == 0
+      trim_trailing_slashes(trimmed.slice(0, slash))
+  end
 end
 
 #[cfg(windows)]
-pub def basename(p: Str) -> Str
+pub def basename(p: StrView) -> StrView
   return "" if p.empty?
   trimmed = trim_trailing_slashes(p)
   return trimmed if trimmed == "/" || trimmed == "\\"
-  if has_windows_drive?(trimmed) && trimmed.size.to_int == 3 && is_native_sep?(trimmed.byte_at(2))
+  if has_windows_drive?(trimmed) && trimmed.size == 3 && is_native_sep?(trimmed.byte_at(2))
     return trimmed
   end
 
-  slash = rindex_of_sep(trimmed)
-  if slash < 0
-    trimmed
-  else
-    trimmed.slice(slash + 1, trimmed.size)
+  match rfind_sep(trimmed)
+    when None then trimmed
+    when Some(slash) then trimmed.slice(slash + 1, trimmed.size)
   end
 end
 
 #[cfg(not(windows))]
-pub def basename(p: Str) -> Str
+pub def basename(p: StrView) -> StrView
   return "" if p.empty?
   trimmed = trim_trailing_slashes(p)
   return "/" if trimmed == "/"
 
-  slash = rindex_of_sep(trimmed)
-  if slash < 0
-    trimmed
-  else
-    trimmed.slice(slash + 1, trimmed.size)
+  match rfind_sep(trimmed)
+    when None then trimmed
+    when Some(slash) then trimmed.slice(slash + 1, trimmed.size)
   end
 end
 
-pub def extname(p: Str) -> Str
+pub def extname(p: StrView) -> StrView
   base = basename(p)
   return "" if base.empty? || base == "/" || base == "." || base == ".."
 
-  dot = base.rindex_of('.')
-  if dot <= 0
-    ""
-  else
-    base.slice(dot, base.size)
+  match base.rfind_char('.')
+    when None then ""
+    when Some(dot)
+      if dot <= 0
+        ""
+      else
+        base.slice(dot, base.size)
+      end
   end
 end
 
-def p_stem(p: Str) -> Str
+def p_stem(p: StrView) -> StrView
   base = basename(p)
   ext = extname(base)
   if ext.empty?
     base
   else
-    base.slice(0, base.size.to_int - ext.size.to_int)
+    base.slice(0, base.size - ext.size)
   end
 end
 
-pub def stem(p: Str) -> Str
+pub def stem(p: StrView) -> StrView
   p_stem(p)
 end
 
-def p_with_ext(p: Str, ext: Str) -> String
+def p_with_ext(p: StrView, ext: StrView) -> String
   trimmed = trim_trailing_slashes(p)
   old_ext = extname(trimmed)
-  prefix_len = trimmed.size.to_int - old_ext.size.to_int
+  prefix_len = trimmed.size - old_ext.size
   prefix = trimmed.slice(0, prefix_len)
 
   return prefix.to_string if ext.empty?
 
   need_dot = !ext.starts_with?(".")
   extra = if need_dot then ext.size + 1 else ext.size end
-  buf = StringBuf.with_capacity(prefix.size + extra)
+  buf = String.with_capacity(prefix.size + extra)
   buf << prefix
   if need_dot
     buf.push_byte!(46_u8)
   end
   buf << ext
-  buf.freeze
+  buf
 end
 
-pub def with_ext(p: Str, ext: Str) -> String
+pub def with_ext(p: StrView, ext: StrView) -> String
   p_with_ext(p, ext)
 end
 
-def p_has_ext?(p: Str, ext: Str) -> Bool
+def p_has_ext?(p: StrView, ext: StrView) -> Bool
   actual = extname(p)
   return false if actual.empty?
   if ext.starts_with?(".")
@@ -387,32 +388,32 @@ def p_has_ext?(p: Str, ext: Str) -> Bool
   end
 end
 
-pub def has_ext?(p: Str, ext: Str) -> Bool
+pub def has_ext?(p: StrView, ext: StrView) -> Bool
   p_has_ext?(p, ext)
 end
 
 #[cfg(windows)]
-def p_normalize(p: Str) -> String
+def p_normalize(p: StrView) -> String
   return "." if p.empty?
-  len = p.size.to_int
-  prefix = "".to_string
+  len = p.size
+  prefix = ""
   is_abs = false
   pos = 0
 
   if has_windows_drive?(p) && len >= 3 && is_sep?(p.byte_at(2))
-    pb = StringBuf.with_capacity(3)
+    pb = String.with_capacity(3)
     pb.push_byte!(p.byte_at(0))
     pb.push_byte!(58_u8)
     pb.push_byte!(92_u8)
-    prefix = pb.freeze
+    prefix = pb
     is_abs = true
     pos = 3
   elsif is_unc?(p)
-    prefix = "\\\\".to_string
+    prefix = "\\\\"
     is_abs = true
     pos = 2
   elsif is_sep?(p.byte_at(0))
-    prefix = "\\".to_string
+    prefix = "\\"
     is_abs = true
     pos = 1
   end
@@ -463,7 +464,7 @@ def p_normalize(p: Str) -> String
     end
   end
 
-  buf = StringBuf.with_capacity(p.size + 4)
+  buf = String.with_capacity(p.size + 4)
   if is_abs
     buf << prefix
   end
@@ -475,17 +476,17 @@ def p_normalize(p: Str) -> String
     buf << segs[i]
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 #[cfg(not(windows))]
-def p_normalize(p: Str) -> String
+def p_normalize(p: StrView) -> String
   return "." if p.empty?
   is_abs = p.starts_with?("/")
 
   segs = Array[String].new
   sp = 0
-  len = p.size.to_int
+  len = p.size
   pos = 0
 
   while pos <= len
@@ -531,7 +532,7 @@ def p_normalize(p: Str) -> String
     end
   end
 
-  buf = StringBuf.with_capacity(p.size + 2)
+  buf = String.with_capacity(p.size + 2)
   if is_abs
     buf.push_byte!(47_u8)
   end
@@ -543,15 +544,15 @@ def p_normalize(p: Str) -> String
     buf << segs[i]
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-pub def normalize(p: Str) -> String
+pub def normalize(p: StrView) -> String
   p_normalize(p)
 end
 
-def contains_nul?(p: Str) -> Bool
-  len = p.size.to_int
+def contains_nul?(p: StrView) -> Bool
+  len = p.size
   i = 0
   while i < len
     return true if p.byte_at(i) == 0_u8
@@ -560,12 +561,12 @@ def contains_nul?(p: Str) -> Bool
   false
 end
 
-pub def split_components(p: Str) -> Array[String]
+pub def split_components(p: StrView) -> Array[String]
   out = Array[String].new
   return out if p.empty?
 
   norm = to_posix(p)
-  len = norm.size.to_int
+  len = norm.size
   pos = 0
   if norm.byte_at(0) == 47_u8
     out.push!("/")
@@ -589,7 +590,7 @@ pub def split_components(p: Str) -> Array[String]
 end
 
 # Verified path-traversal guard: returns true iff `target` resolves safely inside `root`.
-pub def is_within_root?(root: Str, target: Str) -> Bool
+pub def is_within_root?(root: StrView, target: StrView) -> Bool
   return false if root.empty? || target.empty?
   return false if contains_nul?(root) || contains_nul?(target)
 
@@ -627,8 +628,8 @@ pub def is_within_root?(root: Str, target: Str) -> Bool
     return !absolute?(resolved) && resolved != ".." && !resolved.starts_with?("../") && !resolved.starts_with?("..\\")
   end
 
-  rlen = norm_root.size.to_int
-  tlen = resolved.size.to_int
+  rlen = norm_root.size
+  tlen = resolved.size
   prefix_matches = resolved.starts_with?(norm_root)
   root_ends_with_sep = rlen > 0 && (norm_root.byte_at(rlen - 1) == 47_u8 || norm_root.byte_at(rlen - 1) == 92_u8)
   if root_ends_with_sep
@@ -643,7 +644,7 @@ pub def is_within_root?(root: Str, target: Str) -> Bool
   prefix_within?(rlen, tlen, prefix_matches, next_is_sep)
 end
 
-pub def relative_to(base: Str, target: Str) -> Option[String]
+pub def relative_to(base: StrView, target: StrView) -> Option[String]
   return None if contains_nul?(base) || contains_nul?(target)
 
   base_p = normalize(to_posix(base))
@@ -683,7 +684,7 @@ pub def relative_to(base: Str, target: Str) -> Option[String]
   Some(join_all(out))
 end
 
-pub def expand_tilde(p: Str, home: Str) -> String
+pub def expand_tilde(p: StrView, home: StrView) -> String
   return home.to_string if p == "~"
   if p.starts_with?("~/")
     return join(home, p.slice(2, p.size))
@@ -722,11 +723,11 @@ impl Hashable for FilePath
 end
 
 impl FilePath
-  pub def of(p: Str) -> FilePath
+  pub def of(p: StrView) -> FilePath
     FilePath.new(raw: p.to_string)
   end
 
-  pub def join(part: Str) -> FilePath
+  pub def join(part: StrView) -> FilePath
     FilePath.new(raw: p_join(@raw, part))
   end
 
@@ -734,19 +735,19 @@ impl FilePath
     FilePath.new(raw: dirname(@raw).to_string)
   end
 
-  pub def file_name -> Str
+  pub def file_name -> StrView
     basename(@raw)
   end
 
-  pub def ext -> Str
+  pub def ext -> StrView
     extname(@raw)
   end
 
-  pub def stem -> Str
+  pub def stem -> StrView
     p_stem(@raw)
   end
 
-  pub def with_ext(new_ext: Str) -> FilePath
+  pub def with_ext(new_ext: StrView) -> FilePath
     FilePath.new(raw: p_with_ext(@raw, new_ext))
   end
 
@@ -762,11 +763,11 @@ impl FilePath
     p_relative?(@raw)
   end
 
-  pub def has_ext?(e: Str) -> Bool
+  pub def has_ext?(e: StrView) -> Bool
     p_has_ext?(@raw, e)
   end
 
-  pub def as_str -> Str
-    @raw.as_str
+  pub def as_str -> StrView
+    @raw
   end
 end

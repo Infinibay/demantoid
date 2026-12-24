@@ -58,13 +58,13 @@ def radix_u64(n: UInt64, base: UInt64, upper: Bool) -> String
     digits.push!(ch)
     v = v / b
   end
-  buf = StringBuf.with_capacity(digits.size)
+  mut buf = String.with_capacity(digits.size.to_int)
   i = digits.size.to_int - 1
   while i >= 0
     buf.push_byte!(digits[i])
     i -= 1
   end
-  buf.freeze
+  buf
 end
 
 pub def int_radix(n: Int64, base: Int64) -> String
@@ -73,10 +73,10 @@ pub def int_radix(n: Int64, base: Int64) -> String
   if n < 0
     mag = (-(n + 1)).to_u64 + 1_u64
     body = radix_u64(mag, b, false)
-    buf = StringBuf.with_capacity(body.size + 1_u64)
+    mut buf = String.with_capacity(body.size + 1)
     buf.push_byte!(45_u8)
     buf << body
-    return buf.freeze
+    return buf
   end
   radix_u64(n.to_u64, b, false)
 end
@@ -103,16 +103,16 @@ pub def float_fixed(v: Float64, prec: Int64) -> String
   Math.fmt_f64(v, p.to_i32)
 end
 
-pub def int_grouped(n: Int64, sep: Str) -> String
+pub def int_grouped(n: Int64, sep: StrView) -> String
   raw = "#{n}"
-  rlen = raw.size.to_int
+  rlen = raw.size
   neg = rlen > 0 && raw.byte_at(0) == 45_u8
-  digits = if neg then raw.slice(1, rlen) else raw.as_str end
-  dlen = digits.size.to_int
+  digits = if neg then raw.slice(1, rlen) else raw end
+  dlen = digits.size
   return raw if dlen <= 3 || sep.empty?
 
   seps = group_sep_count(dlen)
-  buf = StringBuf.with_capacity((rlen + seps * sep.size.to_int).to_u64)
+  mut buf = String.with_capacity(rlen + seps * sep.size)
   if neg
     buf.push_byte!(45_u8)
   end
@@ -128,7 +128,7 @@ pub def int_grouped(n: Int64, sep: Str) -> String
     buf.push_byte!(digits.byte_at(i))
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 pub def bytes_human(bytes: UInt64) -> String
@@ -189,7 +189,7 @@ pub def sci_f64(v: Float64, prec: Int64) -> String
   end
 
   mant_s = Math.fmt_f64(x, p.to_i32)
-  if mant_s.size.to_int >= 2 && mant_s.byte_at(0) == 49_u8 && mant_s.byte_at(1) == 48_u8
+  if mant_s.size >= 2 && mant_s.byte_at(0) == 49_u8 && mant_s.byte_at(1) == 48_u8
     x = x / 10.0
     exp += 1
     mant_s = Math.fmt_f64(x, p.to_i32)
@@ -206,7 +206,7 @@ end
 # Unicode Display-Width Aware Padding & Alignment
 # ============================================================
 
-def append_pad!(mut buf: StringBuf, missing: Int64, ch: Str)
+def append_pad!(mut buf: String, missing: Int64, ch: StrView)
   return if missing <= 0
   p = if ch.empty? then " " else ch end
   pw = unicode.display_width(p)
@@ -222,47 +222,47 @@ def append_pad!(mut buf: StringBuf, missing: Int64, ch: Str)
   end
 end
 
-pub def pad_left(s: Str, width: Int64, ch: Str) -> String
+pub def pad_left(s: StrView, width: Int64, ch: StrView) -> String
   w = unicode.display_width(s)
   missing = pad_needed(w, width)
   return s.to_string if missing == 0
-  buf = StringBuf.with_capacity((s.size.to_int + missing * 4).to_u64)
+  mut buf = String.with_capacity(s.size + missing * 4)
   append_pad!(mut buf, missing, ch)
   buf << s
-  buf.freeze
+  buf
 end
 
-pub def pad_right(s: Str, width: Int64, ch: Str) -> String
+pub def pad_right(s: StrView, width: Int64, ch: StrView) -> String
   w = unicode.display_width(s)
   missing = pad_needed(w, width)
   return s.to_string if missing == 0
-  buf = StringBuf.with_capacity((s.size.to_int + missing * 4).to_u64)
+  mut buf = String.with_capacity(s.size + missing * 4)
   buf << s
   append_pad!(mut buf, missing, ch)
-  buf.freeze
+  buf
 end
 
-pub def pad_center(s: Str, width: Int64, ch: Str) -> String
+pub def pad_center(s: StrView, width: Int64, ch: StrView) -> String
   w = unicode.display_width(s)
   missing = pad_needed(w, width)
   return s.to_string if missing == 0
   left_n = missing / 2
   right_n = missing - left_n
-  buf = StringBuf.with_capacity((s.size.to_int + missing * 4).to_u64)
+  mut buf = String.with_capacity(s.size + missing * 4)
   append_pad!(mut buf, left_n, ch)
   buf << s
   append_pad!(mut buf, right_n, ch)
-  buf.freeze
+  buf
 end
 
 # ============================================================
 # Printable Joining, Structured KV & ASCII Table
 # ============================================================
 
-pub def join_printable[T: Printable](items: Array[T], sep: Str) -> String
+pub def join_printable[T: Printable](items: Array[T], sep: StrView) -> String
   n = items.size.to_int
   return "" if n == 0
-  buf = StringBuf.with_capacity((n * 8).to_u64)
+  mut buf = String.with_capacity(n * 8)
   i = 0
   while i < n
     if i > 0
@@ -271,16 +271,16 @@ pub def join_printable[T: Printable](items: Array[T], sep: Str) -> String
     buf << items[i].to_s
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-pub def write_kv!(mut buf: StringBuf, k: Str, v: Str)
+pub def write_kv!(mut buf: String, k: StrView, v: StrView)
   buf << k
   buf.push_byte!(61_u8) # '='
   buf << v
 end
 
-def table_border!(mut buf: StringBuf, widths: Array[Int64])
+def table_border!(mut buf: String, widths: Array[Int64])
   ncols = widths.size.to_int
   buf.push_byte!(43_u8) # '+'
   c = 0
@@ -297,13 +297,13 @@ def table_border!(mut buf: StringBuf, widths: Array[Int64])
   buf.push_byte!(10_u8)
 end
 
-def table_row!(mut buf: StringBuf, cells: Array[String], widths: Array[Int64])
+def table_row!(mut buf: String, cells: Array[String], widths: Array[Int64])
   ncols = widths.size.to_int
   n_cells = cells.size.to_int
   buf.push_byte!(124_u8) # '|'
   c = 0
   while c < ncols
-    cell = if c < n_cells then cells[c].as_str else "" end
+    cell = if c < n_cells then cells[c] else "" end
     buf.push_byte!(32_u8)
     buf << pad_right(cell, widths[c], " ")
     buf.push_byte!(32_u8)
@@ -349,7 +349,7 @@ pub def table(headers: Array[String], rows: Array[Array[String]]) -> String
     r += 1
   end
 
-  buf = StringBuf.with_capacity(256_u64)
+  mut buf = String.with_capacity(256)
   table_border!(mut buf, widths)
   if headers.size.to_int > 0
     table_row!(mut buf, headers, widths)
@@ -361,5 +361,5 @@ pub def table(headers: Array[String], rows: Array[Array[String]]) -> String
     r += 1
   end
   table_border!(mut buf, widths)
-  buf.freeze
+  buf
 end

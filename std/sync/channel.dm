@@ -21,8 +21,8 @@ extern_spec("dm_rt")
 
   def dm_chan_str_new(cap: Int64) -> RawPtr as "dm_chan_str_new"
   def dm_chan_str_free(ch: RawPtr) as "dm_chan_str_free"
-  def dm_chan_str_send(ch: RawPtr, s: Str) -> Int32 as "dm_chan_str_send"
-  def dm_chan_str_try_send(ch: RawPtr, s: Str) -> Int32 as "dm_chan_str_try_send"
+  def dm_chan_str_send(ch: RawPtr, s: StrView) -> Int32 as "dm_chan_str_send"
+  def dm_chan_str_try_send(ch: RawPtr, s: StrView) -> Int32 as "dm_chan_str_try_send"
   def dm_chan_str_recv(ch: RawPtr, mut out_s: String) -> Int32 as "dm_chan_str_recv"
   def dm_chan_str_try_recv(ch: RawPtr, mut out_s: String) -> Int32 as "dm_chan_str_try_recv"
   def dm_chan_str_close(ch: RawPtr) as "dm_chan_str_close"
@@ -350,7 +350,7 @@ impl ChannelStr
     ChannelStr.new(ptr: p)
   end
 
-  pub def send!(s: Str) -> Result[Bool, IoError]
+  pub def send!(s: StrView) -> Result[Bool, IoError]
     return Err(IoError.invalid("channel: invalid handle")) if Ffi.null?(@ptr)
     rc = trusted(reason: "@ptr is a valid ChannelStr handle and s is a valid DmStr view") do
       dm_rt.dm_chan_str_send(@ptr, s)
@@ -362,7 +362,7 @@ impl ChannelStr
     end
   end
 
-  pub def try_send!(s: Str) -> Result[Bool, IoError]
+  pub def try_send!(s: StrView) -> Result[Bool, IoError]
     return Err(IoError.invalid("channel: invalid handle")) if Ffi.null?(@ptr)
     rc = trusted(reason: "@ptr is a valid ChannelStr handle and s is a valid DmStr view") do
       dm_rt.dm_chan_str_try_send(@ptr, s)
@@ -429,15 +429,25 @@ end
 # Uses native LLVM inline acquire/release atomics on `@head` and `@tail` (0 C, 0 malloc).
 # ============================================================================
 
+# Cache-line aligned lock-free SPSC ring buffer (`head` and `tail` on separate 64B cache lines to prevent false sharing).
+#[repr(C, align(64))]
 pub struct SpscRingI64
   data: FixedArray[Int64, 256]
   head: UInt64
+  _pad_head: FixedArray[UInt64, 7]
   tail: UInt64
+  _pad_tail: FixedArray[UInt64, 7]
 end
 
 impl SpscRingI64
   pub def new -> SpscRingI64
-    SpscRingI64.new(data: FixedArray.filled(0), head: 0_u64, tail: 0_u64)
+    SpscRingI64.new(
+      data: FixedArray.filled(0),
+      head: 0_u64,
+      _pad_head: FixedArray.filled(0_u64),
+      tail: 0_u64,
+      _pad_tail: FixedArray.filled(0_u64)
+    )
   end
 
   pub def capacity -> UInt64

@@ -9,19 +9,31 @@ import std.error
 import std.col.map
 
 extern_spec("dm_rt")
-  def os_rt_pid -> Int64 as "dm_os_pid"
-  def os_rt_ppid -> Int64 as "dm_os_ppid"
-  def os_rt_uid -> Int64 as "dm_os_uid"
-  def os_rt_gid -> Int64 as "dm_os_gid"
-  def os_rt_page_size -> Int64 as "dm_os_page_size"
-  def os_rt_cpu_count -> Int64 as "dm_os_cpu_count"
+  def os_rt_pid -> res: Int64 as "dm_os_pid"
+    ensures res > 0
+  end
+  def os_rt_ppid -> res: Int64 as "dm_os_ppid"
+    ensures res >= 0
+  end
+  def os_rt_uid -> res: Int64 as "dm_os_uid"
+    ensures res >= 0
+  end
+  def os_rt_gid -> res: Int64 as "dm_os_gid"
+    ensures res >= 0
+  end
+  def os_rt_page_size -> res: Int64 as "dm_os_page_size"
+    ensures res > 0
+  end
+  def os_rt_cpu_count -> res: Int64 as "dm_os_cpu_count"
+    ensures res >= 1
+  end
   def os_rt_hostname(mut out: String) as "dm_os_hostname"
   def os_rt_cwd(mut out: String) as "dm_os_cwd"
-  def os_rt_chdir(path: Str) -> Int32 as "dm_os_chdir"
+  def os_rt_chdir(path: StrView) -> Int32 as "dm_os_chdir"
   def os_rt_temp_dir(mut out: String) as "dm_os_temp_dir"
   def os_rt_home_dir(mut out: String) as "dm_os_home_dir"
-  def os_rt_env_set(k: Str, v: Str) -> Int32 as "dm_os_env_set"
-  def os_rt_env_remove(k: Str) -> Int32 as "dm_os_env_remove"
+  def os_rt_env_set(k: StrView, v: StrView) -> Int32 as "dm_os_env_set"
+  def os_rt_env_remove(k: StrView) -> Int32 as "dm_os_env_remove"
   def os_rt_env_all(mut out_keys: Array[String], mut out_vals: Array[String]) -> Int32 as "dm_os_env_all"
   def os_rt_exit(code: Int32) as "dm_os_exit"
   def os_rt_errno -> Int32 as "dm_sys_errno"
@@ -60,8 +72,8 @@ end
 # Environment Variables & Process Arguments
 # ============================================================
 
-def key_invalid?(key: Str) -> Bool
-  len = key.size.to_int
+def key_invalid?(key: StrView) -> Bool
+  len = key.size
   return true if len == 0
   i = 0
   while i < len
@@ -72,12 +84,12 @@ def key_invalid?(key: Str) -> Bool
   false
 end
 
-pub def env_has?(key: Str) -> Bool
+pub def env_has?(key: StrView) -> Bool
   return false if key.empty?
   Env.has?(key)
 end
 
-pub def env(key: Str) -> Option[String]
+pub def env(key: StrView) -> Option[String]
   if !key.empty? && Env.has?(key)
     Some(Env.get(key))
   else
@@ -85,7 +97,7 @@ pub def env(key: Str) -> Option[String]
   end
 end
 
-pub def env_or(key: Str, fallback: Str) -> String
+pub def env_or(key: StrView, fallback: StrView) -> String
   if !key.empty? && Env.has?(key)
     Env.get(key)
   else
@@ -93,7 +105,7 @@ pub def env_or(key: Str, fallback: Str) -> String
   end
 end
 
-pub def env_required(key: Str) -> Result[String, IoError]
+pub def env_required(key: StrView) -> Result[String, IoError]
   if key.empty?
     return Err(IoError.invalid("environment variable name must not be empty"))
   end
@@ -108,8 +120,8 @@ def env_is_ws?(b: UInt8) -> Bool
   b == 32_u8 || b == 9_u8 || b == 10_u8 || b == 13_u8
 end
 
-def env_trim(s: Str) -> Str
-  len = s.size.to_int
+def env_trim(s: StrView) -> StrView
+  len = s.size
   lo = 0
   while lo < len && env_is_ws?(s.byte_at(lo))
     lo += 1
@@ -121,11 +133,11 @@ def env_trim(s: Str) -> Str
   s.slice(lo, hi)
 end
 
-pub def env_i64(key: Str) -> Option[Int64]
+pub def env_i64(key: StrView) -> Option[Int64]
   return None if key.empty? || !Env.has?(key)
   raw = Env.get(key)
-  s = env_trim(raw.as_str)
-  len = s.size.to_int
+  s = env_trim(raw)
+  len = s.size
   return None if len == 0
 
   pos = 0
@@ -161,10 +173,10 @@ pub def env_i64(key: Str) -> Option[Int64]
   end
 end
 
-pub def env_bool(key: Str) -> Option[Bool]
+pub def env_bool(key: StrView) -> Option[Bool]
   return None if key.empty? || !Env.has?(key)
   raw = Env.get(key)
-  s = env_trim(raw.as_str)
+  s = env_trim(raw)
   return None if s.empty?
   if s == "1" || s.casecmp?("true") || s.casecmp?("yes") || s.casecmp?("on") || s.casecmp?("y") || s.casecmp?("t")
     Some(true)
@@ -175,7 +187,7 @@ pub def env_bool(key: Str) -> Option[Bool]
   end
 end
 
-pub def set_env!(key: Str, val: Str) -> Result[Unit, IoError]
+pub def set_env!(key: StrView, val: StrView) -> Result[Unit, IoError]
   if key_invalid?(key)
     return Err(IoError.invalid("environment variable name must be non-empty and free of '=' or NUL"))
   end
@@ -189,7 +201,7 @@ pub def set_env!(key: Str, val: Str) -> Result[Unit, IoError]
   end
 end
 
-pub def remove_env!(key: Str) -> Result[Unit, IoError]
+pub def remove_env!(key: StrView) -> Result[Unit, IoError]
   if key_invalid?(key)
     return Err(IoError.invalid("environment variable name must be non-empty and free of '=' or NUL"))
   end
@@ -214,7 +226,7 @@ pub def env_all -> Map[String, String]
   out = Map[String, String].with_capacity(if n > 0 then n else 16 end)
   i = 0
   while i < n
-    out.set!(keys[i].as_str.to_string, vals[i].as_str.to_string)
+    out.set!(keys[i].clone, vals[i].clone)
     i += 1
   end
   out
@@ -242,10 +254,10 @@ pub def arg0 -> Option[String]
 end
 
 #[cfg(windows)]
-pub def path_list_sep -> Str = ";"
+pub def path_list_sep -> StrView = ";"
 
 #[cfg(not(windows))]
-pub def path_list_sep -> Str = ":"
+pub def path_list_sep -> StrView = ":"
 
 #[cfg(windows)]
 def path_sep_byte -> UInt8 = 59_u8
@@ -254,9 +266,9 @@ def path_sep_byte -> UInt8 = 59_u8
 def path_sep_byte -> UInt8 = 58_u8
 
 # Splits a platform PATH-like string (`;` on Windows, `:` on Unix) into non-empty entries.
-pub def split_paths(val: Str) -> Array[String]
+pub def split_paths(val: StrView) -> Array[String]
   out = Array[String].new
-  len = val.size.to_int
+  len = val.size
   return out if len == 0
 
   sep_b = path_sep_byte
@@ -277,7 +289,7 @@ end
 
 pub def path_entries -> Array[String]
   if Env.has?("PATH")
-    split_paths(Env.get("PATH").as_str)
+    split_paths(Env.get("PATH"))
   else
     Array[String].new
   end
@@ -324,7 +336,7 @@ pub def cpu_count -> Int64
 end
 
 pub def hostname -> String
-  out = "".to_string
+  out = ""
   trusted(reason: "dm_os_hostname writes NUL-safe hostname into owned out String") do
     dm_rt.os_rt_hostname(mut out)
   end
@@ -332,7 +344,7 @@ pub def hostname -> String
 end
 
 pub def cwd -> Result[String, IoError]
-  out = "".to_string
+  out = ""
   trusted(reason: "dm_os_cwd writes current working directory into owned out String") do
     dm_rt.os_rt_cwd(mut out)
   end
@@ -350,7 +362,7 @@ pub def cwd -> Result[String, IoError]
   end
 end
 
-pub def chdir!(dir: Str) -> Result[Unit, IoError]
+pub def chdir!(dir: StrView) -> Result[Unit, IoError]
   return Err(IoError.invalid("chdir directory must not be empty")) if dir.empty?
   rc = trusted(reason: "dm_os_chdir invokes POSIX chdir with bounds-checked DmStr path") do
     dm_rt.os_rt_chdir(dir)
@@ -362,7 +374,7 @@ pub def chdir!(dir: Str) -> Result[Unit, IoError]
   end
 end
 
-def env_non_empty(key: Str) -> Option[String]
+def env_non_empty(key: StrView) -> Option[String]
   if Env.has?(key)
     v = Env.get(key)
     if !v.empty?
@@ -386,7 +398,7 @@ pub def temp_dir -> String
     v = Env.get("USERPROFILE")
     return "#{v}\\AppData\\Local\\Temp" if !v.empty?
   end
-  "C:\\Windows\\Temp".to_string
+  "C:\\Windows\\Temp"
 end
 
 #[cfg(not(windows))]
@@ -395,12 +407,12 @@ pub def temp_dir -> String
     v = Env.get("TMPDIR")
     return v if !v.empty?
   end
-  out = "".to_string
+  out = ""
   trusted(reason: "dm_os_temp_dir writes temporary directory path into owned out String") do
     dm_rt.os_rt_temp_dir(mut out)
   end
   if out.empty?
-    "/tmp".to_string
+    "/tmp"
   else
     out
   end
@@ -424,7 +436,7 @@ end
 
 #[cfg(not(windows))]
 pub def home_dir -> Option[String]
-  out = "".to_string
+  out = ""
   trusted(reason: "dm_os_home_dir writes user home directory path into owned out String") do
     dm_rt.os_rt_home_dir(mut out)
   end

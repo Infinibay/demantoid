@@ -12,6 +12,27 @@ import std.prelude
 import std.os
 
 # ============================================================
+# Formally Verified Range & Assertion Bound Helpers
+# ============================================================
+
+pub verified total def in_closed_range?(val: Int64, lo: Int64, hi: Int64) -> res: Bool
+  requires lo <= hi
+  ensures  res == (val >= lo && val <= hi)
+
+  val >= lo && val <= hi
+end
+
+pub verified total def clamp_bench_iters(iters: Int64) -> res: Int64
+  ensures res >= 1 && (iters < 1 ==> res == 1) && (iters >= 1 ==> res == iters)
+
+  if iters < 1
+    1
+  else
+    iters
+  end
+end
+
+# ============================================================
 # 1. Classic Assertion Helpers (100% Backwards Compatible)
 # ============================================================
 
@@ -37,14 +58,14 @@ pub def approx!(actual: Float64, expected: Float64, eps: Float64)
   end
 end
 
-pub def true!(cond: Bool, label: Str)
+pub def true!(cond: Bool, label: StrView)
   if !cond
     eputs "FAIL test.true!: #{label}"
     assert(false)
   end
 end
 
-pub def false!(cond: Bool, label: Str)
+pub def false!(cond: Bool, label: StrView)
   if cond
     eputs "FAIL test.false!: #{label}"
     assert(false)
@@ -88,17 +109,17 @@ end
 # 2. Spec Failure Recording Bridge (Soft Failures inside `it!`)
 # ============================================================
 
-const SPEC_ACTIVE_KEY: Str = "__DM_SPEC_ACTIVE"
-const SPEC_FAILS_KEY: Str = "__DM_SPEC_FAILS"
+const SPEC_ACTIVE_KEY: StrView = "__DM_SPEC_ACTIVE"
+const SPEC_FAILS_KEY: StrView = "__DM_SPEC_FAILS"
 
 # Records an expectation failure: inside an active `SpecSuite` `it!` block, appends the
 # failure so `after_each`/`after_all` and remaining examples still run; outside a suite,
 # fails immediately with a diagnostic message.
-pub def fail_expectation!(msg: Str)
+pub def fail_expectation!(msg: StrView)
   if Env.has?(SPEC_ACTIVE_KEY)
-    prev = if Env.has?(SPEC_FAILS_KEY) then Env.get(SPEC_FAILS_KEY) else "".to_string end
+    prev = if Env.has?(SPEC_FAILS_KEY) then Env.get(SPEC_FAILS_KEY) else "" end
     next_val = if prev.empty? then msg.to_string else "#{prev}\n#{msg}" end
-    _ = os.set_env!(SPEC_FAILS_KEY, next_val.as_str)
+    _ = os.set_env!(SPEC_FAILS_KEY, next_val)
   else
     eputs "FAIL expectation: #{msg}"
     assert(false)
@@ -162,14 +183,14 @@ end
 # Evaluates a custom `Matcher[T]` against `actual` (positive expectation).
 pub def expect_to_match[T, M: Matcher[T]](actual: T, matcher: M)
   if !matcher.matches?(actual)
-    fail_expectation!(matcher.failure_message(actual).as_str)
+    fail_expectation!(matcher.failure_message(actual))
   end
 end
 
 # Evaluates a custom `Matcher[T]` against `actual` (negated expectation).
 pub def expect_not_to_match[T, M: Matcher[T]](actual: T, matcher: M)
   if matcher.matches?(actual)
-    fail_expectation!(matcher.negated_failure_message(actual).as_str)
+    fail_expectation!(matcher.negated_failure_message(actual))
   end
 end
 
@@ -232,14 +253,14 @@ impl Expectation[T]
   end
 
   # Inline predicate matcher using first-class `Fn(T) -> Bool`
-  pub def to_satisfy(desc: Str, pred: Fn(T) -> Bool) -> Expectation[T]
+  pub def to_satisfy(desc: StrView, pred: Fn(T) -> Bool) -> Expectation[T]
     if !pred(@actual)
       fail_expectation!("expected value to satisfy: #{desc}")
     end
     Expectation[T].new(actual: @actual)
   end
 
-  pub def not_to_satisfy(desc: Str, pred: Fn(T) -> Bool) -> Expectation[T]
+  pub def not_to_satisfy(desc: StrView, pred: Fn(T) -> Bool) -> Expectation[T]
     if pred(@actual)
       fail_expectation!("expected value NOT to satisfy: #{desc}")
     end
@@ -350,72 +371,72 @@ pub struct StrExpectation
 end
 
 impl StrExpectation
-  pub def to_eq(expected: Str) -> StrExpectation
-    if @actual.as_str != expected
+  pub def to_eq(expected: StrView) -> StrExpectation
+    if @actual != expected
       fail_expectation!("expected \"#{@actual}\" to equal \"#{expected}\"")
     end
-    StrExpectation.new(actual: @actual.to_string)
+    StrExpectation.new(actual: @actual.clone)
   end
 
-  pub def not_to_eq(unexpected: Str) -> StrExpectation
-    if @actual.as_str == unexpected
+  pub def not_to_eq(unexpected: StrView) -> StrExpectation
+    if @actual == unexpected
       fail_expectation!("expected \"#{@actual}\" not to equal \"#{unexpected}\"")
     end
-    StrExpectation.new(actual: @actual.to_string)
+    StrExpectation.new(actual: @actual.clone)
   end
 
-  pub def to_contain(sub: Str) -> StrExpectation
-    if @actual.as_str.index_of_str(sub) < 0
+  pub def to_contain(sub: StrView) -> StrExpectation
+    if @actual.find(sub).none?
       fail_expectation!("expected \"#{@actual}\" to contain \"#{sub}\"")
     end
-    StrExpectation.new(actual: @actual.to_string)
+    StrExpectation.new(actual: @actual.clone)
   end
 
-  pub def not_to_contain(sub: Str) -> StrExpectation
-    if @actual.as_str.index_of_str(sub) >= 0
+  pub def not_to_contain(sub: StrView) -> StrExpectation
+    if @actual.find(sub).some?
       fail_expectation!("expected \"#{@actual}\" not to contain \"#{sub}\"")
     end
-    StrExpectation.new(actual: @actual.to_string)
+    StrExpectation.new(actual: @actual.clone)
   end
 
-  pub def to_start_with(prefix: Str) -> StrExpectation
-    if !@actual.as_str.starts_with?(prefix)
+  pub def to_start_with(prefix: StrView) -> StrExpectation
+    if !@actual.starts_with?(prefix)
       fail_expectation!("expected \"#{@actual}\" to start with \"#{prefix}\"")
     end
-    StrExpectation.new(actual: @actual.to_string)
+    StrExpectation.new(actual: @actual.clone)
   end
 
-  pub def to_end_with(suffix: Str) -> StrExpectation
-    if !@actual.as_str.ends_with?(suffix)
+  pub def to_end_with(suffix: StrView) -> StrExpectation
+    if !@actual.ends_with?(suffix)
       fail_expectation!("expected \"#{@actual}\" to end with \"#{suffix}\"")
     end
-    StrExpectation.new(actual: @actual.to_string)
+    StrExpectation.new(actual: @actual.clone)
   end
 
   pub def to_be_empty -> StrExpectation
     if !@actual.empty?
       fail_expectation!("expected \"#{@actual}\" to be empty")
     end
-    StrExpectation.new(actual: @actual.to_string)
+    StrExpectation.new(actual: @actual.clone)
   end
 
   pub def not_to_be_empty -> StrExpectation
     if @actual.empty?
       fail_expectation!("expected string not to be empty")
     end
-    StrExpectation.new(actual: @actual.to_string)
+    StrExpectation.new(actual: @actual.clone)
   end
 
   pub def to_have_len(expected_len: Int64) -> StrExpectation
-    got = @actual.size.to_int
+    got = @actual.size
     if got != expected_len
       fail_expectation!("expected string \"#{@actual}\" to have length #{expected_len}, got #{got}")
     end
-    StrExpectation.new(actual: @actual.to_string)
+    StrExpectation.new(actual: @actual.clone)
   end
 end
 
-pub def expect_str(val: Str) -> StrExpectation
+pub def expect_str(val: StrView) -> StrExpectation
   StrExpectation.new(actual: val.to_string)
 end
 
@@ -503,25 +524,28 @@ pub struct SpecFailure
 end
 
 def spec_indent(depth: Int64) -> String
-  buf = StringBuf.with_capacity((depth * 2 + 2).to_size)
+  mut buf = String.with_capacity(depth * 2 + 2)
   i = 0
   while i < depth
     buf << "  "
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-def print_prefixed_lines(text: Str, prefix: Str)
-  len = text.size.to_int
+def print_prefixed_lines(text: StrView, prefix: StrView)
+  len = text.size
   pos = 0
   while pos < len
     rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    line = if nl < 0 then rest else rest.slice(0, nl) end
-    puts "#{prefix}#{line}"
-    break if nl < 0
-    pos = pos + nl + 1
+    match rest.find_char('\n')
+      when Some(nl)
+        puts "#{prefix}#{rest.slice(0, nl)}"
+        pos = pos + nl + 1
+      when None
+        puts "#{prefix}#{rest}"
+        break
+    end
   end
 end
 
@@ -529,9 +553,9 @@ def spec_use_color? -> Bool
   !Env.has?("NO_COLOR")
 end
 
-def spec_ansi(code: Str, text: Str) -> String
+def spec_ansi(code: StrView, text: StrView) -> String
   return text.to_string if !spec_use_color?
-  buf = StringBuf.with_capacity(code.size + text.size + 10_u64)
+  mut buf = String.with_capacity(code.size + text.size + 10)
   buf.push_byte!(27_u8)
   buf << "["
   buf << code
@@ -539,7 +563,7 @@ def spec_ansi(code: Str, text: Str) -> String
   buf << text
   buf.push_byte!(27_u8)
   buf << "[0m"
-  buf.freeze
+  buf
 end
 
 pub struct SpecSuite
@@ -565,7 +589,7 @@ end
 
 impl SpecSuite
   pub def new -> SpecSuite
-    flt = if Env.has?("DM_TEST_FILTER") then Env.get("DM_TEST_FILTER") else "".to_string end
+    flt = if Env.has?("DM_TEST_FILTER") then Env.get("DM_TEST_FILTER") else "" end
     SpecSuite.new(
       group_names: Array[String].new,
       group_ran_any: Array[Bool].new,
@@ -588,7 +612,7 @@ impl SpecSuite
     )
   end
 
-  pub def with_filter!(substr: Str)
+  pub def with_filter!(substr: StrView)
     @filter = substr.to_string
   end
 
@@ -603,8 +627,8 @@ impl SpecSuite
     @group_names.size.to_int
   end
 
-  def full_example_name(example: Str) -> String
-    buf = StringBuf.with_capacity(64)
+  def full_example_name(example: StrView) -> String
+    mut buf = String.with_capacity(64)
     n = @group_names.size.to_int
     i = 0
     while i < n
@@ -613,12 +637,12 @@ impl SpecSuite
       i += 1
     end
     buf << example
-    buf.freeze
+    buf
   end
 
-  def matches_filter?(full_name: Str) -> Bool
+  def matches_filter?(full_name: StrView) -> Bool
     return true if @filter.empty?
-    full_name.index_of_str(@filter.as_str) >= 0
+    full_name.find(@filter).some?
   end
 
   pub def before_all!(hook: Fn())
@@ -723,7 +747,7 @@ impl SpecSuite
     end
   end
 
-  pub def describe!(name: Str, body: Fn(mut SpecSuite))
+  pub def describe!(name: StrView, body: Fn(mut SpecSuite))
     depth = current_depth
     ind = spec_indent(depth)
     puts "#{ind}#{spec_ansi("1", name)}"
@@ -734,13 +758,13 @@ impl SpecSuite
     pop_scope!(new_depth)
   end
 
-  pub def context!(name: Str, body: Fn(mut SpecSuite))
+  pub def context!(name: StrView, body: Fn(mut SpecSuite))
     describe!(name, body)
   end
 
-  pub def it!(name: Str, body: Fn())
+  pub def it!(name: StrView, body: Fn())
     full = full_example_name(name)
-    if !matches_filter?(full.as_str)
+    if !matches_filter?(full)
       @filtered_count += 1
       return
     end
@@ -754,7 +778,7 @@ impl SpecSuite
     body()
     run_after_each!()
 
-    fail_msg = if Env.has?(SPEC_FAILS_KEY) then Env.get(SPEC_FAILS_KEY) else "".to_string end
+    fail_msg = if Env.has?(SPEC_FAILS_KEY) then Env.get(SPEC_FAILS_KEY) else "" end
     _ = os.remove_env!(SPEC_ACTIVE_KEY)
     _ = os.remove_env!(SPEC_FAILS_KEY)
 
@@ -764,20 +788,20 @@ impl SpecSuite
       puts "#{ind}#{spec_ansi("32", "✓")} #{name}"
     else
       @failed_count += 1
-      @failures.push!(SpecFailure.new(full_name: full, detail: fail_msg.to_string))
+      @failures.push!(SpecFailure.new(full_name: full, detail: fail_msg.clone))
       puts "#{ind}#{spec_ansi("31", "✗ #{name}")}"
-      print_prefixed_lines(fail_msg.as_str, "#{ind}  -> ")
+      print_prefixed_lines(fail_msg, "#{ind}  -> ")
     end
   end
 
-  pub def xit!(name: Str, body: Fn())
+  pub def xit!(name: StrView, body: Fn())
     _ = body
     pending!(name)
   end
 
-  pub def pending!(name: Str)
+  pub def pending!(name: StrView)
     full = full_example_name(name)
-    if !matches_filter?(full.as_str)
+    if !matches_filter?(full)
       @filtered_count += 1
       return
     end
@@ -797,7 +821,7 @@ impl SpecSuite
       while i < nfail
         f = @failures[i]
         puts "  #{i + 1}) #{f.full_name}"
-        print_prefixed_lines(f.detail.as_str, "     ")
+        print_prefixed_lines(f.detail, "     ")
         i += 1
       end
     end
@@ -807,9 +831,9 @@ impl SpecSuite
     filt_note = if @filtered_count > 0 then ", #{@filtered_count} filtered" else "" end
     line = "#{tot} examples, #{@passed_count} passed, #{@failed_count} failed, #{@pending_count} pending#{filt_note} (#{Math.fmt_f64(elapsed_ms, 2_i32)} ms)"
     if @failed_count == 0
-      puts spec_ansi("32", line.as_str)
+      puts spec_ansi("32", line)
     else
-      puts spec_ansi("31", line.as_str)
+      puts spec_ansi("31", line)
     end
     @failed_count == 0
   end
@@ -829,7 +853,7 @@ pub def run_specs!(body: Fn(mut SpecSuite))
   suite.finish!
 end
 
-pub def describe(name: Str, body: Fn(mut SpecSuite))
+pub def describe(name: StrView, body: Fn(mut SpecSuite))
   suite = SpecSuite.new
   suite.describe!(name, body)
   suite.finish!
@@ -846,7 +870,7 @@ pub struct BenchTimer
 end
 
 impl BenchTimer
-  pub def start(name: Str, iters: Int64) -> BenchTimer
+  pub def start(name: StrView, iters: Int64) -> BenchTimer
     BenchTimer.new(name: name.to_string, iters: iters, start_ns: Clock.monotonic_ns)
   end
 

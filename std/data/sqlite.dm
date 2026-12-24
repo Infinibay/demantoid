@@ -12,11 +12,29 @@ import std.error
 import std.os.ffi
 
 # ============================================================
+# Formally Verified SQLite Bind & Column Index Kernels
+# ============================================================
+
+pub verified total def sqlite_bind_index(zero_based: Int64) -> res: Int64
+  requires zero_based >= 0 && zero_based < 999999
+  ensures  res == zero_based + 1 && res >= 1
+
+  zero_based + 1
+end
+
+pub verified total def sqlite_col_in_bounds?(col: Int64, ncols: Int64) -> res: Bool
+  requires ncols >= 0
+  ensures  res == (col >= 0 && col < ncols)
+
+  col >= 0 && col < ncols
+end
+
+# ============================================================
 # 1. Safe SQL Identifier & Comment/Quote-Aware Placeholder Analysis
 # ============================================================
 
-pub def ident_safe?(ident: Str) -> Bool
-  len = ident.size.to_int
+pub def ident_safe?(ident: StrView) -> Bool
+  len = ident.size
   return false if len == 0 || len > 128
   b0 = ident.byte_at(0)
   ok0 = (b0 >= 65_u8 && b0 <= 90_u8) || (b0 >= 97_u8 && b0 <= 122_u8) || b0 == 95_u8
@@ -36,8 +54,8 @@ end
 #   - `/* ... */` block comments
 #   - `'...'` single-quoted string literals (with `''` escape)
 #   - `"..."` double-quoted identifiers (with `""` escape)
-pub def placeholder_count(sql: Str) -> Int64
-  len = sql.size.to_int
+pub def placeholder_count(sql: StrView) -> Int64
+  len = sql.size
   next_idx = 1
   max_param = 0
   i = 0
@@ -151,7 +169,7 @@ pub struct SqlQuery
 end
 
 impl SqlQuery
-  pub def of(sql: Str) -> SqlQuery
+  pub def of(sql: StrView) -> SqlQuery
     SqlQuery.new(sql: sql.to_string, params: Array[SqlValue].new)
   end
 
@@ -167,7 +185,7 @@ impl SqlQuery
     @params.push!(SqlValue::Real(val))
   end
 
-  pub def bind_text!(val: Str)
+  pub def bind_text!(val: StrView)
     @params.push!(SqlValue::Text(val.to_string))
   end
 
@@ -187,13 +205,13 @@ impl SqlQuery
     @params.size.to_int
   end
 
-  pub def sql_text -> Str
+  pub def sql_text -> StrView
     @sql.as_str
   end
 end
 
 pub def validate_query(q: SqlQuery) -> Result[Unit, DbError]
-  expected = placeholder_count(q.sql.as_str)
+  expected = placeholder_count(q.sql)
   actual = q.params.size.to_int
   if expected != actual
     Err(DbError.of(25, "SQL parameter count mismatch: query expects #{expected}, bound #{actual}"))
@@ -226,72 +244,84 @@ end
 
 #[cfg(unix)]
 extern_spec("sqlite3", link: "sqlite3")
-  def c_libversion -> CStr as "sqlite3_libversion"
-  def c_open(filename: CStr, mut out_db: RawPtr) -> Int32 as "sqlite3_open"
-  def c_open_v2(filename: CStr, mut out_db: RawPtr, flags: Int32, z_vfs: RawPtr) -> Int32 as "sqlite3_open_v2"
+  def c_libversion -> ffi.CStr as "sqlite3_libversion"
+  def c_open(filename: ffi.CStr, mut out_db: RawPtr) -> Int32 as "sqlite3_open"
+  def c_open_v2(filename: ffi.CStr, mut out_db: RawPtr, flags: Int32, z_vfs: RawPtr) -> Int32 as "sqlite3_open_v2"
   def c_close(db: RawPtr) -> Int32 as "sqlite3_close"
   def c_close_v2(db: RawPtr) -> Int32 as "sqlite3_close_v2"
-  def c_exec(db: RawPtr, sql: CStr, cb: RawPtr, arg: RawPtr, mut errmsg: RawPtr) -> Int32 as "sqlite3_exec"
+  def c_exec(db: RawPtr, sql: ffi.CStr, cb: RawPtr, arg: RawPtr, mut errmsg: RawPtr) -> Int32 as "sqlite3_exec"
   def c_free(ptr: RawPtr) as "sqlite3_free"
-  def c_errmsg(db: RawPtr) -> CStr as "sqlite3_errmsg"
-  def c_changes(db: RawPtr) -> Int32 as "sqlite3_changes"
+  def c_errmsg(db: RawPtr) -> ffi.CStr as "sqlite3_errmsg"
+  def c_changes(db: RawPtr) -> res: Int32 as "sqlite3_changes"
+    ensures res >= 0_i32
+  end
   def c_last_insert_rowid(db: RawPtr) -> Int64 as "sqlite3_last_insert_rowid"
   def c_busy_timeout(db: RawPtr, ms: Int32) -> Int32 as "sqlite3_busy_timeout"
-  def c_prepare_v2(db: RawPtr, sql: CStr, n_byte: Int32, mut out_stmt: RawPtr, tail: RawPtr) -> Int32 as "sqlite3_prepare_v2"
+  def c_prepare_v2(db: RawPtr, sql: ffi.CStr, n_byte: Int32, mut out_stmt: RawPtr, tail: RawPtr) -> Int32 as "sqlite3_prepare_v2"
   def c_step(stmt: RawPtr) -> Int32 as "sqlite3_step"
   def c_reset(stmt: RawPtr) -> Int32 as "sqlite3_reset"
   def c_clear_bindings(stmt: RawPtr) -> Int32 as "sqlite3_clear_bindings"
   def c_finalize(stmt: RawPtr) -> Int32 as "sqlite3_finalize"
-  def c_bind_parameter_index(stmt: RawPtr, name: CStr) -> Int32 as "sqlite3_bind_parameter_index"
+  def c_bind_parameter_index(stmt: RawPtr, name: ffi.CStr) -> Int32 as "sqlite3_bind_parameter_index"
   def c_bind_null(stmt: RawPtr, idx: UInt32) -> Int32 as "sqlite3_bind_null"
   def c_bind_int64(stmt: RawPtr, idx: UInt32, val: Int64) -> Int32 as "sqlite3_bind_int64"
   def c_bind_double(stmt: RawPtr, idx: UInt32, val: Float64) -> Int32 as "sqlite3_bind_double"
-  def c_bind_text(stmt: RawPtr, idx: UInt32, text: CStr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_text"
+  def c_bind_text(stmt: RawPtr, idx: UInt32, text: ffi.CStr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_text"
   def c_bind_blob(stmt: RawPtr, idx: UInt32, data: RawPtr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_blob"
-  def c_column_count(stmt: RawPtr) -> Int32 as "sqlite3_column_count"
+  def c_column_count(stmt: RawPtr) -> res: Int32 as "sqlite3_column_count"
+    ensures res >= 0_i32
+  end
   def c_column_type(stmt: RawPtr, col: UInt32) -> Int32 as "sqlite3_column_type"
-  def c_column_name(stmt: RawPtr, col: UInt32) -> CStr as "sqlite3_column_name"
-  def c_column_text(stmt: RawPtr, col: UInt32) -> CStr as "sqlite3_column_text"
+  def c_column_name(stmt: RawPtr, col: UInt32) -> ffi.CStr as "sqlite3_column_name"
+  def c_column_text(stmt: RawPtr, col: UInt32) -> ffi.CStr as "sqlite3_column_text"
   def c_column_text_raw(stmt: RawPtr, col: UInt32) -> RawPtr as "sqlite3_column_text"
   def c_column_int64(stmt: RawPtr, col: UInt32) -> Int64 as "sqlite3_column_int64"
   def c_column_double(stmt: RawPtr, col: UInt32) -> Float64 as "sqlite3_column_double"
   def c_column_blob(stmt: RawPtr, col: UInt32) -> RawPtr as "sqlite3_column_blob"
-  def c_column_bytes(stmt: RawPtr, col: UInt32) -> Int32 as "sqlite3_column_bytes"
+  def c_column_bytes(stmt: RawPtr, col: UInt32) -> res: Int32 as "sqlite3_column_bytes"
+    ensures res >= 0_i32
+  end
 end
 
 #[cfg(windows)]
 extern_spec("sqlite3", link: "sqlite3")
-  def c_libversion -> CStr as "sqlite3_libversion"
-  def c_open(filename: CStr, mut out_db: RawPtr) -> Int32 as "sqlite3_open"
-  def c_open_v2(filename: CStr, mut out_db: RawPtr, flags: Int32, z_vfs: RawPtr) -> Int32 as "sqlite3_open_v2"
+  def c_libversion -> ffi.CStr as "sqlite3_libversion"
+  def c_open(filename: ffi.CStr, mut out_db: RawPtr) -> Int32 as "sqlite3_open"
+  def c_open_v2(filename: ffi.CStr, mut out_db: RawPtr, flags: Int32, z_vfs: RawPtr) -> Int32 as "sqlite3_open_v2"
   def c_close(db: RawPtr) -> Int32 as "sqlite3_close"
   def c_close_v2(db: RawPtr) -> Int32 as "sqlite3_close_v2"
-  def c_exec(db: RawPtr, sql: CStr, cb: RawPtr, arg: RawPtr, mut errmsg: RawPtr) -> Int32 as "sqlite3_exec"
+  def c_exec(db: RawPtr, sql: ffi.CStr, cb: RawPtr, arg: RawPtr, mut errmsg: RawPtr) -> Int32 as "sqlite3_exec"
   def c_free(ptr: RawPtr) as "sqlite3_free"
-  def c_errmsg(db: RawPtr) -> CStr as "sqlite3_errmsg"
-  def c_changes(db: RawPtr) -> Int32 as "sqlite3_changes"
+  def c_errmsg(db: RawPtr) -> ffi.CStr as "sqlite3_errmsg"
+  def c_changes(db: RawPtr) -> res: Int32 as "sqlite3_changes"
+    ensures res >= 0_i32
+  end
   def c_last_insert_rowid(db: RawPtr) -> Int64 as "sqlite3_last_insert_rowid"
   def c_busy_timeout(db: RawPtr, ms: Int32) -> Int32 as "sqlite3_busy_timeout"
-  def c_prepare_v2(db: RawPtr, sql: CStr, n_byte: Int32, mut out_stmt: RawPtr, tail: RawPtr) -> Int32 as "sqlite3_prepare_v2"
+  def c_prepare_v2(db: RawPtr, sql: ffi.CStr, n_byte: Int32, mut out_stmt: RawPtr, tail: RawPtr) -> Int32 as "sqlite3_prepare_v2"
   def c_step(stmt: RawPtr) -> Int32 as "sqlite3_step"
   def c_reset(stmt: RawPtr) -> Int32 as "sqlite3_reset"
   def c_clear_bindings(stmt: RawPtr) -> Int32 as "sqlite3_clear_bindings"
   def c_finalize(stmt: RawPtr) -> Int32 as "sqlite3_finalize"
-  def c_bind_parameter_index(stmt: RawPtr, name: CStr) -> Int32 as "sqlite3_bind_parameter_index"
+  def c_bind_parameter_index(stmt: RawPtr, name: ffi.CStr) -> Int32 as "sqlite3_bind_parameter_index"
   def c_bind_null(stmt: RawPtr, idx: UInt32) -> Int32 as "sqlite3_bind_null"
   def c_bind_int64(stmt: RawPtr, idx: UInt32, val: Int64) -> Int32 as "sqlite3_bind_int64"
   def c_bind_double(stmt: RawPtr, idx: UInt32, val: Float64) -> Int32 as "sqlite3_bind_double"
-  def c_bind_text(stmt: RawPtr, idx: UInt32, text: CStr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_text"
+  def c_bind_text(stmt: RawPtr, idx: UInt32, text: ffi.CStr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_text"
   def c_bind_blob(stmt: RawPtr, idx: UInt32, data: RawPtr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_blob"
-  def c_column_count(stmt: RawPtr) -> Int32 as "sqlite3_column_count"
+  def c_column_count(stmt: RawPtr) -> res: Int32 as "sqlite3_column_count"
+    ensures res >= 0_i32
+  end
   def c_column_type(stmt: RawPtr, col: UInt32) -> Int32 as "sqlite3_column_type"
-  def c_column_name(stmt: RawPtr, col: UInt32) -> CStr as "sqlite3_column_name"
-  def c_column_text(stmt: RawPtr, col: UInt32) -> CStr as "sqlite3_column_text"
+  def c_column_name(stmt: RawPtr, col: UInt32) -> ffi.CStr as "sqlite3_column_name"
+  def c_column_text(stmt: RawPtr, col: UInt32) -> ffi.CStr as "sqlite3_column_text"
   def c_column_text_raw(stmt: RawPtr, col: UInt32) -> RawPtr as "sqlite3_column_text"
   def c_column_int64(stmt: RawPtr, col: UInt32) -> Int64 as "sqlite3_column_int64"
   def c_column_double(stmt: RawPtr, col: UInt32) -> Float64 as "sqlite3_column_double"
   def c_column_blob(stmt: RawPtr, col: UInt32) -> RawPtr as "sqlite3_column_blob"
-  def c_column_bytes(stmt: RawPtr, col: UInt32) -> Int32 as "sqlite3_column_bytes"
+  def c_column_bytes(stmt: RawPtr, col: UInt32) -> res: Int32 as "sqlite3_column_bytes"
+    ensures res >= 0_i32
+  end
 end
 
 # Shared atomic refcounted control block [alive: AtomicI64, ref_count: AtomicI64] preventing UAF/data races
@@ -347,7 +377,7 @@ pub def libversion -> String
 end
 
 def db_errmsg(db_raw: RawPtr) -> String
-  return "database is closed".to_string if Ffi.null?(db_raw)
+  return "database is closed" if Ffi.null?(db_raw)
   trusted(reason: "db_raw is non-null; sqlite3_errmsg returns a valid NUL-terminated C string") do
     Ffi.from_cstr(sqlite3.c_errmsg(db_raw))
   end
@@ -367,7 +397,7 @@ def clone_sql_value(v: SqlValue) -> SqlValue
     when SqlValue::Null then SqlValue::Null
     when SqlValue::Int(x) then SqlValue::Int(x)
     when SqlValue::Real(x) then SqlValue::Real(x)
-    when SqlValue::Text(s) then SqlValue::Text(s.to_string)
+    when SqlValue::Text(s) then SqlValue::Text(s.clone)
     when SqlValue::Blob(b) then SqlValue::Blob(b.as_bytes.to_array)
   end
 end
@@ -377,7 +407,7 @@ impl SqliteRow
     @cols.size.to_int
   end
 
-  pub def col_name(idx: Int64) -> Option[Str]
+  pub def col_name(idx: Int64) -> Option[StrView]
     if idx < 0 || idx >= @cols.size.to_int
       None
     else
@@ -393,7 +423,7 @@ impl SqliteRow
     end
   end
 
-  pub def get_by_name(name: Str) -> Option[SqlValue]
+  pub def get_by_name(name: StrView) -> Option[SqlValue]
     n = @cols.size.to_int
     i = 0
     while i < n
@@ -416,7 +446,7 @@ impl SqliteRow
   pub def get_text(idx: Int64) -> Option[String]
     return None if idx < 0 || idx >= @values.size.to_int
     match @values[idx]
-      when SqlValue::Text(s) then Some(s.to_string)
+      when SqlValue::Text(s) then Some(s.clone)
       when _ then None
     end
   end
@@ -480,7 +510,7 @@ def read_current_row(stmt: RawPtr) -> SqliteRow
         ptr = sqlite3.c_column_text_raw(stmt, cu)
         nbytes = sqlite3.c_column_bytes(stmt, cu).to_i64
         if nbytes <= 0 || Ffi.null?(ptr)
-          "".to_string
+          String.new
         else
           Ffi.string_from_ptr(ptr, nbytes.to_size)
         end
@@ -520,12 +550,13 @@ def bind_raw_blob(stmt: RawPtr, p_idx: UInt32, data: Bytes) -> Int64
   end
 end
 
-def bind_raw_text(stmt: RawPtr, p_idx: UInt32, s: Str) -> Int64
-  n = s.size.to_i64
+def bind_raw_text(stmt: RawPtr, p_idx: UInt32, s: StrView) -> Int64
+  n = s.size
   return 18 if n > 2147483647
   n32: Int32 = n
-  trusted(reason: "SQLITE_TRANSIENT (-1) copies exact n32 bytes from s.as_cstr immediately, preserving embedded NULs") do
-    sqlite3.c_bind_text(stmt, p_idx, s.as_cstr, n32, -1).to_i64
+  s_owned = s.to_string
+  trusted(reason: "SQLITE_TRANSIENT (-1) copies exact n32 bytes from s_owned.as_cstr immediately, preserving embedded NULs") do
+    sqlite3.c_bind_text(stmt, p_idx, s_owned.as_cstr, n32, -1).to_i64
   end
 end
 
@@ -544,16 +575,17 @@ def bind_value_at(stmt: RawPtr, p_idx: UInt32, val: SqlValue) -> Int64
         sqlite3.c_bind_double(stmt, p_idx, v).to_i64
       end
     when SqlValue::Text(s)
-      bind_raw_text(stmt, p_idx, s.as_str)
+      bind_raw_text(stmt, p_idx, s)
     when SqlValue::Blob(b)
       bind_raw_blob(stmt, p_idx, b.as_bytes)
   end
 end
 
-def exec_raw_sql(db_raw: RawPtr, sql: Str) -> Result[Unit, DbError]
+def exec_raw_sql(db_raw: RawPtr, sql: StrView) -> Result[Unit, DbError]
   err_ptr = Ffi.null
+  sql_owned = sql.to_string
   rc = trusted(reason: "sqlite3_exec executes NUL-terminated SQL batch with NULL callback and captures errmsg") do
-    sqlite3.c_exec(db_raw, sql.as_cstr, Ffi.null, Ffi.null, mut err_ptr).to_i64
+    sqlite3.c_exec(db_raw, sql_owned.as_cstr, Ffi.null, Ffi.null, mut err_ptr).to_i64
   end
   if rc != 0
     msg = if !Ffi.null?(err_ptr)
@@ -566,7 +598,7 @@ def exec_raw_sql(db_raw: RawPtr, sql: Str) -> Result[Unit, DbError]
     else
       db_errmsg(db_raw)
     end
-    return Err(DbError.of(rc, msg.as_str))
+    return Err(DbError.of(rc, msg))
   end
   if !Ffi.null?(err_ptr)
     trusted(reason: "freeing sqlite3_exec errmsg pointer") do
@@ -611,10 +643,11 @@ impl PreparedStmt
     @db_raw = Ffi.null
   end
 
-  pub def param_index(name: Str) -> Option[Int64]
+  pub def param_index(name: StrView) -> Option[Int64]
     return None if Ffi.null?(@stmt) || !ctrl_alive?(@ctrl) || name.empty?
+    name_owned = name.to_string
     idx = trusted(reason: "sqlite3_bind_parameter_index looks up 1-based parameter index for NUL-terminated name") do
-      sqlite3.c_bind_parameter_index(@stmt, name.as_cstr).to_i64
+      sqlite3.c_bind_parameter_index(@stmt, name_owned.as_cstr).to_i64
     end
     if idx >= 1 then Some(idx) else None end
   end
@@ -627,7 +660,7 @@ impl PreparedStmt
       sqlite3.c_bind_null(@stmt, idx.to_u32).to_i64
     end
     if rc != 0
-      Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@db_raw)))
     else
       Ok(Unit)
     end
@@ -641,7 +674,7 @@ impl PreparedStmt
       sqlite3.c_bind_int64(@stmt, idx.to_u32, val).to_i64
     end
     if rc != 0
-      Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@db_raw)))
     else
       Ok(Unit)
     end
@@ -655,19 +688,19 @@ impl PreparedStmt
       sqlite3.c_bind_double(@stmt, idx.to_u32, val).to_i64
     end
     if rc != 0
-      Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@db_raw)))
     else
       Ok(Unit)
     end
   end
 
-  pub def bind_text!(idx: Int64, val: Str) -> Result[Unit, DbError]
+  pub def bind_text!(idx: Int64, val: StrView) -> Result[Unit, DbError]
     return Err(DbError.of(21, "statement is finalized")) if Ffi.null?(@stmt)
     return Err(DbError.of(21, "database is closed")) if !ctrl_alive?(@ctrl)
     return Err(DbError.of(25, "bind index out of range (must be 1..=2147483647)")) if idx < 1 || idx > 2147483647
     rc = bind_raw_text(@stmt, idx.to_u32, val)
     if rc != 0
-      Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@db_raw)))
     else
       Ok(Unit)
     end
@@ -679,7 +712,7 @@ impl PreparedStmt
     return Err(DbError.of(25, "bind index out of range (must be 1..=2147483647)")) if idx < 1 || idx > 2147483647
     rc = bind_raw_blob(@stmt, idx.to_u32, data)
     if rc != 0
-      Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@db_raw)))
     else
       Ok(Unit)
     end
@@ -691,13 +724,13 @@ impl PreparedStmt
     return Err(DbError.of(25, "bind index out of range (must be 1..=2147483647)")) if idx < 1 || idx > 2147483647
     rc = bind_value_at(@stmt, idx.to_u32, val)
     if rc != 0
-      Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@db_raw)))
     else
       Ok(Unit)
     end
   end
 
-  pub def bind_named_null!(name: Str) -> Result[Unit, DbError]
+  pub def bind_named_null!(name: StrView) -> Result[Unit, DbError]
     idx = param_index(name)
     if idx.none?
       return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
@@ -705,7 +738,7 @@ impl PreparedStmt
     bind_null!(idx.unwrap)
   end
 
-  pub def bind_named_int!(name: Str, val: Int64) -> Result[Unit, DbError]
+  pub def bind_named_int!(name: StrView, val: Int64) -> Result[Unit, DbError]
     idx = param_index(name)
     if idx.none?
       return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
@@ -713,7 +746,7 @@ impl PreparedStmt
     bind_int!(idx.unwrap, val)
   end
 
-  pub def bind_named_real!(name: Str, val: Float64) -> Result[Unit, DbError]
+  pub def bind_named_real!(name: StrView, val: Float64) -> Result[Unit, DbError]
     idx = param_index(name)
     if idx.none?
       return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
@@ -721,7 +754,7 @@ impl PreparedStmt
     bind_real!(idx.unwrap, val)
   end
 
-  pub def bind_named_text!(name: Str, val: Str) -> Result[Unit, DbError]
+  pub def bind_named_text!(name: StrView, val: StrView) -> Result[Unit, DbError]
     idx = param_index(name)
     if idx.none?
       return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
@@ -729,7 +762,7 @@ impl PreparedStmt
     bind_text!(idx.unwrap, val)
   end
 
-  pub def bind_named_blob!(name: Str, data: Bytes) -> Result[Unit, DbError]
+  pub def bind_named_blob!(name: StrView, data: Bytes) -> Result[Unit, DbError]
     idx = param_index(name)
     if idx.none?
       return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
@@ -737,7 +770,7 @@ impl PreparedStmt
     bind_blob!(idx.unwrap, data)
   end
 
-  pub def bind_named_value!(name: Str, val: SqlValue) -> Result[Unit, DbError]
+  pub def bind_named_value!(name: StrView, val: SqlValue) -> Result[Unit, DbError]
     idx = param_index(name)
     if idx.none?
       return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
@@ -756,7 +789,7 @@ impl PreparedStmt
     elsif rc == 101
       Ok(None)
     else
-      Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@db_raw)))
     end
   end
 
@@ -767,7 +800,7 @@ impl PreparedStmt
       sqlite3.c_step(@stmt).to_i64
     end
     if rc != 101 && rc != 100
-      return Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      return Err(DbError.of(rc, db_errmsg(@db_raw)))
     end
     ch = if Ffi.null?(@db_raw)
       0
@@ -786,7 +819,7 @@ impl PreparedStmt
       sqlite3.c_reset(@stmt).to_i64
     end
     if rc != 0
-      Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@db_raw)))
     else
       Ok(Unit)
     end
@@ -799,7 +832,7 @@ impl PreparedStmt
       sqlite3.c_clear_bindings(@stmt).to_i64
     end
     if rc != 0
-      Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@db_raw)))
     else
       Ok(Unit)
     end
@@ -835,21 +868,22 @@ impl Transaction
     @active && !Ffi.null?(@db_raw) && ctrl_alive?(@ctrl)
   end
 
-  pub def exec!(sql: Str) -> Result[Unit, DbError]
+  pub def exec!(sql: StrView) -> Result[Unit, DbError]
     return Err(DbError.of(21, "transaction is no longer active")) if !@active
     return Err(DbError.of(21, "database is closed")) if Ffi.null?(@db_raw) || !ctrl_alive?(@ctrl)
     exec_raw_sql(@db_raw, sql)
   end
 
-  pub def prepare(sql: Str) -> Result[PreparedStmt, DbError]
+  pub def prepare(sql: StrView) -> Result[PreparedStmt, DbError]
     return Err(DbError.of(21, "transaction is no longer active")) if !@active
     return Err(DbError.of(21, "database is closed")) if Ffi.null?(@db_raw) || !ctrl_alive?(@ctrl)
     stmt = Ffi.null
+    sql_owned = sql.to_string
     rc = trusted(reason: "@db_raw is non-null and live; prepare SQL statement into owned sqlite3_stmt*") do
-      sqlite3.c_prepare_v2(@db_raw, sql.as_cstr, -1_i32, mut stmt, Ffi.null).to_i64
+      sqlite3.c_prepare_v2(@db_raw, sql_owned.as_cstr, -1_i32, mut stmt, Ffi.null).to_i64
     end
     if rc != 0
-      return Err(DbError.of(rc, db_errmsg(@db_raw).as_str))
+      return Err(DbError.of(rc, db_errmsg(@db_raw)))
     end
     if Ffi.null?(stmt)
       return Err(DbError.of(21, "empty or comment-only SQL statement"))
@@ -892,10 +926,11 @@ impl Drop for SqliteDb
 end
 
 impl SqliteDb
-  pub def open_with_flags(path: Str, flags: Int32) -> Result[SqliteDb, DbError]
+  pub def open_with_flags(path: StrView, flags: Int32) -> Result[SqliteDb, DbError]
     db_ptr = Ffi.null
+    path_owned = path.to_string
     rc = trusted(reason: "sqlite3_open_v2 writes opened handle into db_ptr using valid C string path and flags") do
-      sqlite3.c_open_v2(path.as_cstr, mut db_ptr, flags, Ffi.null).to_i64
+      sqlite3.c_open_v2(path_owned.as_cstr, mut db_ptr, flags, Ffi.null).to_i64
     end
     if rc != 0
       err_msg = if !Ffi.null?(db_ptr)
@@ -908,17 +943,17 @@ impl SqliteDb
       else
         "sqlite3_open_v2 failed with code #{rc}"
       end
-      return Err(DbError.of(rc, err_msg.as_str))
+      return Err(DbError.of(rc, err_msg))
     end
     ctrl = ctrl_alloc
     Ok(SqliteDb.new(raw: db_ptr, ctrl: ctrl))
   end
 
-  pub def open(path: Str) -> Result[SqliteDb, DbError]
+  pub def open(path: StrView) -> Result[SqliteDb, DbError]
     SqliteDb.open_with_flags(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
   end
 
-  pub def open_readonly(path: Str) -> Result[SqliteDb, DbError]
+  pub def open_readonly(path: StrView) -> Result[SqliteDb, DbError]
     SqliteDb.open_with_flags(path, SQLITE_OPEN_READONLY)
   end
 
@@ -949,7 +984,7 @@ impl SqliteDb
     exec_raw_sql(@raw, "PRAGMA journal_mode=WAL;")
   end
 
-  pub def exec_batch!(sql: Str) -> Result[Unit, DbError]
+  pub def exec_batch!(sql: StrView) -> Result[Unit, DbError]
     return Err(DbError.of(21, "database is closed")) if Ffi.null?(@raw)
     exec_raw_sql(@raw, sql)
   end
@@ -960,7 +995,7 @@ impl SqliteDb
       sqlite3.c_busy_timeout(@raw, ms).to_i64
     end
     if rc != 0
-      Err(DbError.of(rc, db_errmsg(@raw).as_str))
+      Err(DbError.of(rc, db_errmsg(@raw)))
     else
       Ok(Unit)
     end
@@ -980,14 +1015,15 @@ impl SqliteDb
     end
   end
 
-  pub def prepare(sql: Str) -> Result[PreparedStmt, DbError]
+  pub def prepare(sql: StrView) -> Result[PreparedStmt, DbError]
     return Err(DbError.of(21, "database is closed")) if Ffi.null?(@raw)
     stmt = Ffi.null
+    sql_owned = sql.to_string
     rc = trusted(reason: "@raw is non-null; prepare SQL statement into owned sqlite3_stmt*") do
-      sqlite3.c_prepare_v2(@raw, sql.as_cstr, -1_i32, mut stmt, Ffi.null).to_i64
+      sqlite3.c_prepare_v2(@raw, sql_owned.as_cstr, -1_i32, mut stmt, Ffi.null).to_i64
     end
     if rc != 0
-      return Err(DbError.of(rc, db_errmsg(@raw).as_str))
+      return Err(DbError.of(rc, db_errmsg(@raw)))
     end
     if Ffi.null?(stmt)
       return Err(DbError.of(21, "empty or comment-only SQL statement"))
@@ -999,7 +1035,7 @@ impl SqliteDb
   pub def exec_query!(q: SqlQuery) -> Result[Int64, DbError]
     return Err(DbError.of(21, "database is closed")) if Ffi.null?(@raw)
     try validate_query(q)
-    stmt = try prepare(q.sql.as_str)
+    stmt = try prepare(q.sql)
     n = q.params.size.to_int
     i = 0
     while i < n
@@ -1009,14 +1045,14 @@ impl SqliteDb
     stmt.exec_step!
   end
 
-  pub def exec!(sql: Str) -> Result[Int64, DbError]
+  pub def exec!(sql: StrView) -> Result[Int64, DbError]
     exec_query!(SqlQuery.of(sql))
   end
 
   pub def query_rows!(q: SqlQuery) -> Result[Array[SqliteRow], DbError]
     return Err(DbError.of(21, "database is closed")) if Ffi.null?(@raw)
     try validate_query(q)
-    stmt = try prepare(q.sql.as_str)
+    stmt = try prepare(q.sql)
     n = q.params.size.to_int
     i = 0
     while i < n
@@ -1034,7 +1070,7 @@ impl SqliteDb
     Ok(rows)
   end
 
-  pub def query_sql!(sql: Str) -> Result[Array[SqliteRow], DbError]
+  pub def query_sql!(sql: StrView) -> Result[Array[SqliteRow], DbError]
     query_rows!(SqlQuery.of(sql))
   end
 

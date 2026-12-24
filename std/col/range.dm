@@ -82,15 +82,23 @@ impl IntRange
     end
   end
 
-  pub def empty? -> Bool
+  pub verified total def empty? -> res: Bool
+    ensures @inclusive ==> (res == (@lo > @hi))
+    ensures !@inclusive ==> (res == (@lo >= @hi))
+
     if @inclusive then @lo > @hi else @lo >= @hi end
   end
 
-  pub def inclusive? -> Bool
+  pub verified total def inclusive? -> res: Bool
+    ensures res == @inclusive
+
     @inclusive
   end
 
-  pub def contains?(x: Int64) -> Bool
+  pub verified total def contains?(x: Int64) -> res: Bool
+    ensures @inclusive ==> (res == (x >= @lo && x <= @hi))
+    ensures !@inclusive ==> (res == (x >= @lo && x < @hi))
+
     if @inclusive
       x >= @lo && x <= @hi
     else

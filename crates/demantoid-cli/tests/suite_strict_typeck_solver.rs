@@ -283,7 +283,7 @@ def check_all(
   f1: Float64,
   f2: Float64,
   s1: String,
-  s2: Str,
+  s2: StrView,
   opt: Option[Int64],
   p: RawPtr,
   v: u8x16
@@ -478,7 +478,7 @@ fn strict_lambda_and_fn_ptr_param_ret_arity_mismatches() {
         ),
         (
             "fn_param",
-            "module M\ndef apply(f: Fn(Int64) -> Int64, x: Int64) -> Int64 = f(x)\ndef g(s: Str) -> Int64 = s.size.to_i64\ndef main -> Int64 = apply(g, 5)\n",
+            "module M\ndef apply(f: Fn(Int64) -> Int64, x: Int64) -> Int64 = f(x)\ndef g(s: StrView) -> Int64 = s.size.to_i64\ndef main -> Int64 = apply(g, 5)\n",
             "type mismatch",
         ),
         (
@@ -637,27 +637,27 @@ fn strict_mvs_views_hidden_in_nested_containers_and_escapes() {
     let cases = [
         (
             "fixed_arr_view",
-            "module M\nstruct H\n  xs: FixedArray[Str, 4]\nend\n",
+            "module M\nstruct H\n  xs: FixedArray[StrView, 4]\nend\n",
             "second-class view",
         ),
         (
             "map_view",
-            "module M\nstruct H\n  m: Map[String, Str]\nend\n",
+            "module M\nstruct H\n  m: Map[String, StrView]\nend\n",
             "second-class view",
         ),
         (
             "opt_arr_view",
-            "module M\nstruct H\n  xs: Option[Array[Str]]\nend\n",
+            "module M\nstruct H\n  xs: Option[Array[StrView]]\nend\n",
             "second-class view",
         ),
         (
             "arr_lit_view",
-            "module M\ndef f(s: Str)\n  _a = [s]\nend\n",
+            "module M\ndef f(s: StrView)\n  _a = [s]\nend\n",
             "second-class view",
         ),
         (
             "coalesce_escape",
-            "module M\ndef leak(o: Str?) -> Str\n  loc = \"x=#{1}\"\n  o ?? loc.as_str\nend\n",
+            "module M\ndef leak(o: StrView?) -> StrView\n  loc = \"x=#{1}\"\n  o ?? loc.as_str\nend\n",
             "view escape",
         ),
     ];
@@ -683,7 +683,7 @@ fn strict_no_alloc_subtle_allocation_paths() {
         ),
         (
             "na_str_upcase",
-            "module M\nno_alloc\ndef f(s: Str) -> String = s.upcase\n",
+            "module M\nno_alloc\ndef f(s: StrView) -> String = s.upcase\n",
         ),
         (
             "na_arr_select",
@@ -699,7 +699,7 @@ fn strict_no_alloc_subtle_allocation_paths() {
         ),
         (
             "na_nested_mod",
-            "module Outer\nmodule Inner\n  no_alloc\n  def bad\n    _s = StringBuf.new\n  end\nend\n",
+            "module Outer\nmodule Inner\n  no_alloc\n  def bad\n    _s = String.new\n  end\nend\n",
         ),
     ];
     for (tag, src) in cases {
@@ -877,7 +877,7 @@ fn strict_arith_valid_exact_types_accepted() {
     let src = r##"
 module StrictArithValid
 
-def ok(a: Int64, b: UInt64, x: Float64, y: Float64, s: String, t: Str, v1: f32x4, v2: f32x4)
+def ok(a: Int64, b: UInt64, x: Float64, y: Float64, s: String, t: StrView, v1: f32x4, v2: f32x4)
   _i = a + 5 - 2 * 3 / 1 % 4
   _u = b + 1_u64
   _f = (x + y) * 2.0 - x / 2.0
@@ -927,10 +927,10 @@ fn strict_shift_shl_shr_reject_non_integer_operands() {
         assert_check_fail_any(tag, src, &["cannot apply", "shift", "integer", "type mismatch"]);
     }
 
-    // Positive sanity check: `StringBuf << "hi"` remains valid!
+    // Positive sanity check: `String << "hi"` remains valid!
     assert_check_ok(
-        "stringbuf_shl_ok",
-        "module M\ndef f -> String\n  b = StringBuf.new\n  b << \"hi\"\n  b.freeze\nend\n",
+        "string_shl_ok",
+        "module M\ndef f -> String\n  mut b = String.new\n  b << \"hi\"\n  b\nend\n",
     );
 }
 
@@ -1063,7 +1063,7 @@ fn strict_indexing_array_fixedarray_str_bytes_requires_int() {
         ("idx_arr_bool", "module M\ndef f(a: Array[Int64]) -> Int64 = a[true]\n"),
         ("idx_arr_flt", "module M\ndef f(a: Array[Int64]) -> Int64 = a[1.5]\n"),
         ("idx_fixed_str", "module M\ndef f(a: FixedArray[Int64, 4]) -> Int64 = a[\"0\"]\n"),
-        ("idx_str_str", "module M\ndef f(s: Str) -> UInt8 = s[\"a\"]\n"),
+        ("idx_str_str", "module M\ndef f(s: StrView) -> UInt8 = s[\"a\"]\n"),
         ("idx_bytes_bool", "module M\ndef f(b: Bytes) -> UInt8 = b[true]\n"),
     ];
     for (tag, src) in cases {
@@ -1125,7 +1125,7 @@ fn strict_match_literal_and_range_pattern_matches_scrutinee() {
     let cases = [
         (
             "pat_int_on_str",
-            "module M\ndef f(s: Str) -> Int64\n  match s\n  when 1 then 0\n  when _ then 1\n  end\nend\n",
+            "module M\ndef f(s: StrView) -> Int64\n  match s\n  when 1 then 0\n  when _ then 1\n  end\nend\n",
         ),
         (
             "pat_str_on_int",
@@ -1141,7 +1141,7 @@ fn strict_match_literal_and_range_pattern_matches_scrutinee() {
         ),
         (
             "pat_range_on_str",
-            "module M\ndef f(s: Str) -> Int64\n  match s\n  when 0..9 then 0\n  when _ then 1\n  end\nend\n",
+            "module M\ndef f(s: StrView) -> Int64\n  match s\n  when 0..9 then 0\n  when _ then 1\n  end\nend\n",
         ),
     ];
     for (tag, src) in cases {

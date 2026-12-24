@@ -7,6 +7,24 @@ import std.prelude
 import std.col.map
 
 # ============================================================
+# Formally Verified Arena Index & Tag Kernels
+# ============================================================
+
+pub verified total def arena_valid_id?(id: Int64, count: Int64) -> res: Bool
+  requires count >= 0
+  ensures  res == (id >= 0 && id < count)
+
+  id >= 0 && id < count
+end
+
+pub verified total def arena_next_id(count: Int64) -> res: Int64
+  requires count >= 0 && count < Int64::MAX
+  ensures  res == count && res >= 0
+
+  count
+end
+
+# ============================================================
 # 1. ValueKind
 # ============================================================
 
@@ -57,13 +75,13 @@ end
 impl Printable for ValueKind
   pub def to_s -> String
     match self
-      when ValueKind::Null then "null".to_string
-      when ValueKind::Bool then "bool".to_string
-      when ValueKind::Int then "int".to_string
-      when ValueKind::Float then "float".to_string
-      when ValueKind::Str then "str".to_string
-      when ValueKind::Array then "array".to_string
-      when ValueKind::Object then "object".to_string
+      when ValueKind::Null then "null"
+      when ValueKind::Bool then "bool"
+      when ValueKind::Int then "int"
+      when ValueKind::Float then "float"
+      when ValueKind::Str then "str"
+      when ValueKind::Array then "array"
+      when ValueKind::Object then "object"
     end
   end
 end
@@ -96,8 +114,8 @@ def empty_node(kind: ValueKind) -> ValueNode
   )
 end
 
-def parse_nonneg_index(seg: Str) -> Int64
-  len = seg.size.to_int
+def parse_nonneg_index(seg: StrView) -> Int64
+  len = seg.size
   return -1 if len == 0
   if len > 1 && seg.byte_at(0) == 48_u8
     return -1
@@ -193,7 +211,7 @@ impl ValueArena
     id
   end
 
-  pub def add_str!(v: Str) -> Int64
+  pub def add_str!(v: StrView) -> Int64
     id = @nodes.size.to_int
     @nodes.push!(ValueNode.new(
       kind: ValueKind::Str,
@@ -230,13 +248,13 @@ impl ValueArena
     end
   end
 
-  pub def object_set!(obj_id: Int64, key: Str, val_id: Int64)
+  pub def object_set!(obj_id: Int64, key: StrView, val_id: Int64)
     return if obj_id < 0 || obj_id >= @nodes.size.to_int
     match @nodes[obj_id].kind
       when ValueKind::Object
         ks = key.to_string
-        if !@nodes[obj_id].obj_map.has?(ks)
-          @nodes[obj_id].obj_keys.push!(ks.to_string)
+        if !@nodes[obj_id].obj_map.has?(key)
+          @nodes[obj_id].obj_keys.push!(ks.clone)
         end
         @nodes[obj_id].obj_map.set!(ks, val_id)
       when _
@@ -292,7 +310,7 @@ impl ValueArena
     end
   end
 
-  pub def as_str(id: Int64) -> Option[Str]
+  pub def as_str(id: Int64) -> Option[StrView]
     return None if id < 0 || id >= @nodes.size.to_int
     match @nodes[id].kind
       when ValueKind::Str then Some(@nodes[id].str_val.as_str)
@@ -330,21 +348,21 @@ impl ValueArena
     end
   end
 
-  pub def object_get(id: Int64, key: Str) -> Option[Int64]
+  pub def object_get(id: Int64, key: StrView) -> Option[Int64]
     return None if id < 0 || id >= @nodes.size.to_int
     match @nodes[id].kind
       when ValueKind::Object
-        @nodes[id].obj_map.get(key.to_string)
+        @nodes[id].obj_map.get(key)
       when _
         None
     end
   end
 
-  pub def object_has?(id: Int64, key: Str) -> Bool
+  pub def object_has?(id: Int64, key: StrView) -> Bool
     return false if id < 0 || id >= @nodes.size.to_int
     match @nodes[id].kind
       when ValueKind::Object
-        @nodes[id].obj_map.has?(key.to_string)
+        @nodes[id].obj_map.has?(key)
       when _
         false
     end
@@ -358,7 +376,7 @@ impl ValueArena
         n = @nodes[id].obj_keys.size.to_int
         i = 0
         while i < n
-          out.push!(@nodes[id].obj_keys[i].to_string)
+          out.push!(@nodes[id].obj_keys[i].clone)
           i += 1
         end
         out
@@ -368,14 +386,14 @@ impl ValueArena
   end
 
   # Navigates dot-separated paths (e.g. "server.tls.port" or "items.0.name") in O(depth).
-  pub def path(id: Int64, dot_path: Str) -> Option[Int64]
+  pub def path(id: Int64, dot_path: StrView) -> Option[Int64]
     return None if id < 0 || id >= @nodes.size.to_int
     return Some(id) if dot_path.empty?
     cur = id
     rest = dot_path
     while !rest.empty?
-      dot = rest.index_of('.')
-      seg = if dot < 0 then rest else rest.slice(0, dot) end
+      dot = rest.find_char('.')
+      seg = if d = dot then rest.slice(0, d) else rest end
       nxt = match kind(cur)
         when ValueKind::Object
           object_get(cur, seg)
@@ -390,8 +408,11 @@ impl ValueArena
       else
         return None
       end
-      break if dot < 0
-      rest = rest.slice(dot + 1, rest.size)
+      if d = dot
+        rest = rest.slice(d + 1, rest.size)
+      else
+        break
+      end
     end
     Some(cur)
   end

@@ -53,6 +53,8 @@ pub struct WelfordStats
   count: Int64
   mean: Float64
   m2: Float64
+
+  invariant @count >= 0
 end
 
 impl WelfordStats

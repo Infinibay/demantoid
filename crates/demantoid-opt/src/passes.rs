@@ -811,7 +811,7 @@ fn resolve_param_ty(ty: &TypeExpr, aliases: &HashMap<String, Ty>) -> Ty {
                 "Char" => Ty::Char,
                 "Unit" | "Void" => Ty::Unit,
                 "String" => Ty::String,
-                "Str" => Ty::Str,
+                "StrView" => Ty::Str,
                 _ => aliases.get(name).cloned().unwrap_or(Ty::Unknown),
             }
         }

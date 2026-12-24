@@ -7,11 +7,28 @@ import std.error
 import std.data.value
 
 # ============================================================
+# Formally Verified TOML Key & Depth Bound Kernels
+# ============================================================
+
+pub verified total def toml_bare_key_byte?(b: Int64) -> res: Bool
+  ensures (b < 45 || b > 122) ==> res == false
+
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+end
+
+pub verified total def toml_depth_allowed?(depth: Int64, max_depth: Int64) -> res: Bool
+  requires depth >= 0 && max_depth > 0
+  ensures  res == (depth < max_depth)
+
+  depth < max_depth
+end
+
+# ============================================================
 # Internal Scanning & Value Helpers
 # ============================================================
 
-def strip_comment(line: Str) -> Str
-  len = line.size.to_int
+def strip_comment(line: StrView) -> StrView
+  len = line.size
   in_dq = false
   in_sq = false
   i = 0
@@ -32,10 +49,10 @@ def strip_comment(line: Str) -> Str
   line.trim
 end
 
-def strip_underscores(raw: Str) -> String
-  return raw.to_string if raw.index_of('_') < 0
-  len = raw.size.to_int
-  buf = StringBuf.with_capacity(len.to_size)
+def strip_underscores(raw: StrView) -> String
+  return raw.to_string if raw.find_char('_').none?
+  len = raw.size
+  mut buf = String.with_capacity(len)
   i = 0
   while i < len
     b = raw.byte_at(i)
@@ -44,7 +61,7 @@ def strip_underscores(raw: Str) -> String
     end
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 def hex_val(b: UInt8) -> Int64
@@ -59,9 +76,9 @@ def hex_val(b: UInt8) -> Int64
   end
 end
 
-def parse_int_strict(raw: Str) -> Option[Int64]
+def parse_int_strict(raw: StrView) -> Option[Int64]
   clean = strip_underscores(raw.trim)
-  len = clean.size.to_int
+  len = clean.size
   return None if len == 0
 
   neg = false
@@ -127,9 +144,9 @@ def parse_int_strict(raw: Str) -> Option[Int64]
   Some(if neg then -acc else acc end)
 end
 
-def parse_float_strict(raw: Str) -> Option[Float64]
+def parse_float_strict(raw: StrView) -> Option[Float64]
   clean = strip_underscores(raw.trim)
-  len = clean.size.to_int
+  len = clean.size
   return None if len == 0
   i = 0
   if clean.byte_at(0) == 45_u8 || clean.byte_at(0) == 43_u8
@@ -170,9 +187,9 @@ def parse_float_strict(raw: Str) -> Option[Float64]
   Some(clean.to_f64)
 end
 
-def unescape_basic_inner(inner: Str) -> String
-  ilen = inner.size.to_int
-  buf = StringBuf.with_capacity(ilen.to_size)
+def unescape_basic_inner(inner: StrView) -> String
+  ilen = inner.size
+  mut buf = String.with_capacity(ilen)
   i = 0
   while i < ilen
     b = inner.byte_at(i)
@@ -235,12 +252,12 @@ def unescape_basic_inner(inner: Str) -> String
       i += 1
     end
   end
-  buf.freeze
+  buf
 end
 
-def unquote(raw: Str) -> String
+def unquote(raw: StrView) -> String
   t = raw.trim
-  len = t.size.to_int
+  len = t.size
   return t.to_string if len < 2
   if len >= 6 && t.starts_with?("'''") && t.ends_with?("'''")
     inner = t.slice(3, len - 3)
@@ -271,8 +288,8 @@ def unquote(raw: Str) -> String
   t.to_string
 end
 
-def write_escaped!(mut buf: StringBuf, val: Str)
-  len = val.size.to_int
+def write_escaped!(mut buf: String, val: StrView)
+  len = val.size
   i = 0
   while i < len
     b = val.byte_at(i)
@@ -301,8 +318,8 @@ def is_bare_key_char?(b: UInt8) -> Bool
   (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8) || (b >= 48_u8 && b <= 57_u8) || b == 95_u8 || b == 45_u8
 end
 
-def is_bare_key?(k: Str) -> Bool
-  len = k.size.to_int
+def is_bare_key?(k: StrView) -> Bool
+  len = k.size
   return false if len == 0
   i = 0
   while i < len
@@ -312,7 +329,7 @@ def is_bare_key?(k: Str) -> Bool
   true
 end
 
-def write_toml_key!(mut buf: StringBuf, k: Str)
+def write_toml_key!(mut buf: String, k: StrView)
   if is_bare_key?(k)
     buf << k
   else
@@ -322,21 +339,21 @@ def write_toml_key!(mut buf: StringBuf, k: Str)
   end
 end
 
-def join_path(prefix: Str, suffix: Str) -> String
+def join_path(prefix: StrView, suffix: StrView) -> String
   if prefix.empty?
     suffix.to_string
   elsif suffix.empty?
     prefix.to_string
   else
-    buf = StringBuf.with_capacity(prefix.size + suffix.size + 1)
+    mut buf = String.with_capacity(prefix.size + suffix.size + 1)
     buf << prefix
     buf.push_byte!(46_u8)
     buf << suffix
-    buf.freeze
+    buf
   end
 end
 
-def str_array_contains?(arr: Array[String], needle: Str) -> Bool
+def str_array_contains?(arr: Array[String], needle: StrView) -> Bool
   i = 0
   n = arr.size.to_int
   while i < n
@@ -347,10 +364,10 @@ def str_array_contains?(arr: Array[String], needle: Str) -> Bool
 end
 
 # Splits a TOML dotted key path like `a."b.c".d` into unquoted segments
-def split_key_path(raw_key: Str, src: Str, offset: Int64) -> Result[Array[String], ParseError]
+def split_key_path(raw_key: StrView, src: StrView, offset: Int64) -> Result[Array[String], ParseError]
   out = Array[String].new
   t = raw_key.trim
-  len = t.size.to_int
+  len = t.size
   return Err(ParseError.at_src(src, offset, "empty TOML key")) if len == 0
   i = 0
   while i < len
@@ -410,8 +427,8 @@ def split_key_path(raw_key: Str, src: Str, offset: Int64) -> Result[Array[String
 end
 
 # Finds the '=' separating key and value outside quotes
-def find_key_eq(line: Str) -> Int64
-  len = line.size.to_int
+def find_key_eq(line: StrView) -> Int64
+  len = line.size
   in_dq = false
   in_sq = false
   i = 0
@@ -436,11 +453,11 @@ end
 # Full TOML Parser -> ValueArena
 # ============================================================
 
-def ensure_object_path!(mut arena: ValueArena, start_obj: Int64, segs: Array[String], count: Int64, src: Str, offset: Int64) -> Result[Int64, ParseError]
+def ensure_object_path!(mut arena: ValueArena, start_obj: Int64, segs: Array[String], count: Int64, src: StrView, offset: Int64) -> Result[Int64, ParseError]
   cur = start_obj
   i = 0
   while i < count
-    seg = segs[i].as_str
+    seg = segs[i]
     if existing = arena.object_get(cur, seg)
       match arena.kind(existing)
         when ValueKind::Object
@@ -471,31 +488,31 @@ def ensure_object_path!(mut arena: ValueArena, start_obj: Int64, segs: Array[Str
   Ok(cur)
 end
 
-def parse_toml_value!(mut arena: ValueArena, raw_val: Str, src: Str, offset: Int64, depth: Int64) -> Result[Int64, ParseError]
+def parse_toml_value!(mut arena: ValueArena, raw_val: StrView, src: StrView, offset: Int64, depth: Int64) -> Result[Int64, ParseError]
   return Err(ParseError.at_src(src, offset, "TOML nesting depth exceeds 64")) if depth > 64
   v = raw_val.trim
-  len = v.size.to_int
+  len = v.size
   return Err(ParseError.at_src(src, offset, "missing TOML value")) if len == 0
 
   b0 = v.byte_at(0)
   if v.starts_with?("\"\"\"")
     return Err(ParseError.at_src(src, offset, "unclosed multiline basic string")) if len < 6 || !v.ends_with?("\"\"\"")
-    return Ok(arena.add_str!(unquote(v).as_str))
+    return Ok(arena.add_str!(unquote(v)))
   elsif v.starts_with?("'''")
     return Err(ParseError.at_src(src, offset, "unclosed multiline literal string")) if len < 6 || !v.ends_with?("'''")
-    return Ok(arena.add_str!(unquote(v).as_str))
+    return Ok(arena.add_str!(unquote(v)))
   elsif b0 == 34_u8
     return Err(ParseError.at_src(src, offset, "unclosed TOML basic string")) if len < 2 || v.byte_at(len - 1) != 34_u8
-    return Ok(arena.add_str!(unquote(v).as_str))
+    return Ok(arena.add_str!(unquote(v)))
   elsif b0 == 39_u8
     return Err(ParseError.at_src(src, offset, "unclosed TOML literal string")) if len < 2 || v.byte_at(len - 1) != 39_u8
-    return Ok(arena.add_str!(unquote(v).as_str))
+    return Ok(arena.add_str!(unquote(v)))
   elsif b0 == 91_u8
     return Err(ParseError.at_src(src, offset, "unclosed TOML array")) if v.byte_at(len - 1) != 93_u8
     arr_id = arena.add_array!
     inner = v.slice(1, len - 1).trim
     return Ok(arr_id) if inner.empty?
-    ilen = inner.size.to_int
+    ilen = inner.size
     i = 0
     item_start = 0
     in_dq = false
@@ -541,7 +558,7 @@ def parse_toml_value!(mut arena: ValueArena, raw_val: Str, src: Str, offset: Int
     obj_id = arena.add_object!
     inner = v.slice(1, len - 1).trim
     return Ok(obj_id) if inner.empty?
-    ilen = inner.size.to_int
+    ilen = inner.size
     i = 0
     pair_start = 0
     in_dq = false
@@ -561,7 +578,7 @@ def parse_toml_value!(mut arena: ValueArena, raw_val: Str, src: Str, offset: Int
           sn = segs.size.to_int
           target = try ensure_object_path!(mut arena, obj_id, segs, sn - 1, src, offset)
           cid = try parse_toml_value!(mut arena, v_raw, src, offset, depth + 1)
-          arena.object_set!(target, segs[sn - 1].as_str, cid)
+          arena.object_set!(target, segs[sn - 1], cid)
         end
         pair_start = i + 1
       elsif !at_end
@@ -601,8 +618,8 @@ def parse_toml_value!(mut arena: ValueArena, raw_val: Str, src: Str, offset: Int
 end
 
 # Counts unclosed '[' or '{' bracket depth on a line fragment outside strings/comments
-def bracket_delta(s: Str) -> Int64
-  len = s.size.to_int
+def bracket_delta(s: StrView) -> Int64
+  len = s.size
   in_dq = false
   in_sq = false
   delta = 0
@@ -630,32 +647,32 @@ def bracket_delta(s: Str) -> Int64
   delta
 end
 
-pub def parse(raw: Str) -> Result[ValueArena, ParseError]
+pub def parse(raw: StrView) -> Result[ValueArena, ParseError]
   arena = ValueArena.new
   root_id = arena.add_object!
   arena.set_root!(root_id)
   cur_table = root_id
 
   pos = 0
-  len = raw.size.to_int
+  len = raw.size
   while pos < len
     line_offset = pos
     rest = raw.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = if nl < 0 then rest else rest.slice(0, nl) end
+    nl = rest.find_char('\n')
+    raw_line = if p = nl then rest.slice(0, p) else rest end
     line_no_cr = raw_line.strip_suffix("\r")
     trimmed = line_no_cr.trim
-    next_pos = if nl < 0 then len else pos + nl + 1 end
+    next_pos = if p = nl then pos + p + 1 else len end
 
     if !trimmed.empty? && !trimmed.starts_with?("#")
       if trimmed.starts_with?("[[")
         hdr = strip_comment(line_no_cr)
-        return Err(ParseError.at_src(raw, line_offset, "unclosed array-of-tables header")) if !hdr.ends_with?("]]") || hdr.size.to_int < 5
-        inner_name = hdr.slice(2, hdr.size.to_int - 2).trim
+        return Err(ParseError.at_src(raw, line_offset, "unclosed array-of-tables header")) if !hdr.ends_with?("]]") || hdr.size < 5
+        inner_name = hdr.slice(2, hdr.size - 2).trim
         segs = try split_key_path(inner_name, raw, line_offset)
         sn = segs.size.to_int
         parent = try ensure_object_path!(mut arena, root_id, segs, sn - 1, raw, line_offset)
-        last_key = segs[sn - 1].as_str
+        last_key = segs[sn - 1]
         arr_id = if ex = arena.object_get(parent, last_key)
           match arena.kind(ex)
             when ValueKind::Array then ex
@@ -671,8 +688,8 @@ pub def parse(raw: Str) -> Result[ValueArena, ParseError]
         cur_table = elem_obj
       elsif trimmed.starts_with?("[")
         hdr = strip_comment(line_no_cr)
-        return Err(ParseError.at_src(raw, line_offset, "unclosed TOML table header")) if !hdr.ends_with?("]") || hdr.size.to_int < 3
-        inner_name = hdr.slice(1, hdr.size.to_int - 1).trim
+        return Err(ParseError.at_src(raw, line_offset, "unclosed TOML table header")) if !hdr.ends_with?("]") || hdr.size < 3
+        inner_name = hdr.slice(1, hdr.size - 1).trim
         segs = try split_key_path(inner_name, raw, line_offset)
         cur_table = try ensure_object_path!(mut arena, root_id, segs, segs.size.to_int, raw, line_offset)
       else
@@ -685,60 +702,61 @@ pub def parse(raw: Str) -> Result[ValueArena, ParseError]
         target = try ensure_object_path!(mut arena, cur_table, segs, sn - 1, raw, line_offset)
 
         # Check multiline """ or ''' strings
-        is_ml_dq = v_after_eq.starts_with?("\"\"\"") && (v_after_eq.size.to_int < 6 || !v_after_eq.ends_with?("\"\"\""))
-        is_ml_sq = v_after_eq.starts_with?("'''") && (v_after_eq.size.to_int < 6 || !v_after_eq.ends_with?("'''"))
+        is_ml_dq = v_after_eq.starts_with?("\"\"\"") && (v_after_eq.size < 6 || !v_after_eq.ends_with?("\"\"\""))
+        is_ml_sq = v_after_eq.starts_with?("'''") && (v_after_eq.size < 6 || !v_after_eq.ends_with?("'''"))
         if is_ml_dq || is_ml_sq
           delim = if is_ml_dq then "\"\"\"" else "'''" end
           val_col = eq + 1
-          while val_col < line_no_cr.size.to_int && (line_no_cr.byte_at(val_col) == 32_u8 || line_no_cr.byte_at(val_col) == 9_u8)
+          while val_col < line_no_cr.size && (line_no_cr.byte_at(val_col) == 32_u8 || line_no_cr.byte_at(val_col) == 9_u8)
             val_col += 1
           end
           abs_start = pos + val_col
           after_open = abs_start + 3
-          close_rel = if after_open < len then raw.slice(after_open, len).index_of_str(delim) else -1 end
-          return Err(ParseError.at_src(raw, abs_start, "unclosed multiline TOML string")) if close_rel < 0
-          abs_end = after_open + close_rel + 3
-          cid = try parse_toml_value!(mut arena, raw.slice(abs_start, abs_end), raw, abs_start, 0)
-          arena.object_set!(target, segs[sn - 1].as_str, cid)
-          after_close = raw.slice(abs_end, len)
-          nl2 = after_close.index_of('\n')
-          pos = if nl2 < 0 then len else abs_end + nl2 + 1 end
-          next
+          close_opt = if after_open < len then raw.slice(after_open, len).find(delim) else None end
+          if close_rel = close_opt
+            abs_end = after_open + close_rel + 3
+            cid = try parse_toml_value!(mut arena, raw.slice(abs_start, abs_end), raw, abs_start, 0)
+            arena.object_set!(target, segs[sn - 1], cid)
+            after_close = raw.slice(abs_end, len)
+            pos = if nl2 = after_close.find_char('\n') then abs_end + nl2 + 1 else len end
+            next
+          else
+            return Err(ParseError.at_src(raw, abs_start, "unclosed multiline TOML string"))
+          end
         end
 
         # Check multiline array starting with '['
         v_clean = strip_comment(v_after_eq)
         if v_clean.starts_with?("[") && bracket_delta(v_after_eq) > 0
-          acc = StringBuf.with_capacity(128)
+          mut acc = String.with_capacity(128)
           acc << v_clean
           depth_open = bracket_delta(v_after_eq)
           scan_pos = next_pos
           while depth_open > 0 && scan_pos < len
             srest = raw.slice(scan_pos, len)
-            snl = srest.index_of('\n')
-            sline = (if snl < 0 then srest else srest.slice(0, snl) end).strip_suffix("\r")
+            snl = srest.find_char('\n')
+            sline = (if p = snl then srest.slice(0, p) else srest end).strip_suffix("\r")
             depth_open += bracket_delta(sline)
             sclean = strip_comment(sline)
             if !sclean.empty?
               acc.push_byte!(10_u8)
               acc << sclean
             end
-            scan_pos = if snl < 0 then len else scan_pos + snl + 1 end
+            scan_pos = if p = snl then scan_pos + p + 1 else len end
           end
           return Err(ParseError.at_src(raw, line_offset, "unclosed multiline TOML array")) if depth_open > 0
-          full_arr = acc.freeze
-          cid = try parse_toml_value!(mut arena, full_arr.as_str, raw, line_offset, 0)
-          arena.object_set!(target, segs[sn - 1].as_str, cid)
+          cid = try parse_toml_value!(mut arena, acc, raw, line_offset, 0)
+          arena.object_set!(target, segs[sn - 1], cid)
           pos = scan_pos
           next
         end
 
         cid = try parse_toml_value!(mut arena, v_clean, raw, line_offset + eq + 1, 0)
-        arena.object_set!(target, segs[sn - 1].as_str, cid)
+        arena.object_set!(target, segs[sn - 1], cid)
       end
     end
 
-    break if nl < 0
+    break if nl.none?
     pos = next_pos
   end
 
@@ -749,15 +767,15 @@ end
 # ValueArena -> TOML Stringifier
 # ============================================================
 
-def write_toml_float!(mut buf: StringBuf, v: Float64)
+def write_toml_float!(mut buf: String, v: Float64)
   s = "#{v}"
   buf << s
-  if s.index_of('.') < 0 && s.index_of('e') < 0 && s.index_of('E') < 0
+  if s.find_char('.').none? && s.find_char('e').none? && s.find_char('E').none?
     buf << ".0"
   end
 end
 
-def write_toml_inline_value!(mut buf: StringBuf, arena: ValueArena, id: Int64, depth: Int64)
+def write_toml_inline_value!(mut buf: String, arena: ValueArena, id: Int64, depth: Int64)
   if depth > 128
     buf << "\"\""
     return
@@ -810,7 +828,7 @@ def write_toml_inline_value!(mut buf: StringBuf, arena: ValueArena, id: Int64, d
       first = true
       i = 0
       while i < n
-        k = ks[i].as_str
+        k = ks[i]
         if cid = arena.object_get(id, k)
           if !arena.is_null?(cid)
             if !first
@@ -828,13 +846,13 @@ def write_toml_inline_value!(mut buf: StringBuf, arena: ValueArena, id: Int64, d
   end
 end
 
-def format_table_segment(k: Str) -> String
-  buf = StringBuf.with_capacity(k.size + 4)
+def format_table_segment(k: StrView) -> String
+  mut buf = String.with_capacity(k.size + 4)
   write_toml_key!(mut buf, k)
-  buf.freeze
+  buf
 end
 
-def write_toml_table!(mut buf: StringBuf, arena: ValueArena, obj_id: Int64, prefix: Str, depth: Int64)
+def write_toml_table!(mut buf: String, arena: ValueArena, obj_id: Int64, prefix: StrView, depth: Int64)
   return if depth > 128
   ks = arena.object_keys(obj_id)
   n = ks.size.to_int
@@ -842,7 +860,7 @@ def write_toml_table!(mut buf: StringBuf, arena: ValueArena, obj_id: Int64, pref
   # Pass 1: emit non-table keys first
   i = 0
   while i < n
-    k = ks[i].as_str
+    k = ks[i]
     if cid = arena.object_get(obj_id, k)
       match arena.kind(cid)
         when ValueKind::Object
@@ -862,17 +880,17 @@ def write_toml_table!(mut buf: StringBuf, arena: ValueArena, obj_id: Int64, pref
   # Pass 2: emit subtables
   i = 0
   while i < n
-    k = ks[i].as_str
+    k = ks[i]
     if cid = arena.object_get(obj_id, k)
       match arena.kind(cid)
         when ValueKind::Object
           seg = format_table_segment(k)
-          sub_path = join_path(prefix, seg.as_str)
-          if buf.size.to_int > 0
+          sub_path = join_path(prefix, seg)
+          if buf.size > 0
             buf.push_byte!(10_u8)
           end
           buf << "[#{sub_path}]\n"
-          write_toml_table!(mut buf, arena, cid, sub_path.as_str, depth + 1)
+          write_toml_table!(mut buf, arena, cid, sub_path, depth + 1)
         when _
           # already emitted
       end
@@ -883,27 +901,27 @@ end
 
 pub def stringify(arena: ValueArena) -> String
   return "" if arena.root < 0 || arena.root >= arena.size
-  buf = StringBuf.with_capacity(256)
+  mut buf = String.with_capacity(256)
   match arena.kind(arena.root)
     when ValueKind::Object
       write_toml_table!(mut buf, arena, arena.root, "", 0)
     when _
       write_toml_inline_value!(mut buf, arena, arena.root, 0)
   end
-  buf.freeze
+  buf
 end
 
 # ============================================================
 # Fast Direct Query Helpers
 # ============================================================
 
-def inline_get_raw(inline_table: Str, key: Str) -> Str
+def inline_get_raw(inline_table: StrView, key: StrView) -> StrView
   t = inline_table.trim
-  len = t.size.to_int
+  len = t.size
   return "" if len < 2 || t.byte_at(0) != 123_u8 || t.byte_at(len - 1) != 125_u8
   inner = t.slice(1, len - 1).trim
   return "" if inner.empty?
-  ilen = inner.size.to_int
+  ilen = inner.size
   i = 0
   start = 0
   in_dq = false
@@ -914,12 +932,13 @@ def inline_get_raw(inline_table: Str, key: Str) -> Str
     is_sep = !at_end && !in_dq && !in_sq && depth == 0 && inner.byte_at(i) == 44_u8
     if at_end || is_sep
       pair = inner.slice(start, i).trim
-      eq = pair.index_of('=')
-      if eq > 0
-        pk = pair.slice(0, eq).trim
-        pv = pair.slice(eq + 1, pair.size).trim
-        if pk == key
-          return pv
+      if eq = pair.find_char('=')
+        if eq > 0
+          pk = pair.slice(0, eq).trim
+          pv = pair.slice(eq + 1, pair.size).trim
+          if pk == key
+            return pv
+          end
         end
       end
       start = i + 1
@@ -945,17 +964,17 @@ def inline_get_raw(inline_table: Str, key: Str) -> Str
   ""
 end
 
-def get_raw_inner(text: Str, table: Str, key: Str) -> Str
+def get_raw_inner(text: StrView, table: StrView, key: StrView) -> StrView
   cur_table = ""
   in_array_table = false
   target_full = join_path(table, key)
   pos = 0
-  len = text.size.to_int
+  len = text.size
 
   while pos < len
     rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = if nl < 0 then rest else rest.slice(0, nl) end
+    nl = rest.find_char('\n')
+    raw_line = if p = nl then rest.slice(0, p) else rest end
     line_no_cr = raw_line.strip_suffix("\r")
     trimmed = line_no_cr.trim
 
@@ -966,83 +985,89 @@ def get_raw_inner(text: Str, table: Str, key: Str) -> Str
       elsif trimmed.starts_with?("[") && trimmed.ends_with?("]")
         hdr = strip_comment(line_no_cr)
         if hdr.starts_with?("[") && hdr.ends_with?("]") && !hdr.starts_with?("[[")
-          cur_table = hdr.slice(1, hdr.size.to_int - 1).trim
+          cur_table = hdr.slice(1, hdr.size - 1).trim
           in_array_table = false
         end
       elsif !in_array_table
-        eq = line_no_cr.index_of('=')
-        if eq > 0
-          k = line_no_cr.slice(0, eq).trim
-          v_after_eq = line_no_cr.slice(eq + 1, line_no_cr.size).trim
+        if eq = line_no_cr.find_char('=')
+          if eq > 0
+            k = line_no_cr.slice(0, eq).trim
+            v_after_eq = line_no_cr.slice(eq + 1, line_no_cr.size).trim
 
-          is_ml_dq = v_after_eq.starts_with?("\"\"\"") && (v_after_eq.size.to_int < 6 || !v_after_eq.ends_with?("\"\"\""))
-          is_ml_sq = v_after_eq.starts_with?("'''") && (v_after_eq.size.to_int < 6 || !v_after_eq.ends_with?("'''"))
-          if is_ml_dq || is_ml_sq
-            delim = if is_ml_dq then "\"\"\"" else "'''" end
-            val_col = eq + 1
-            while val_col < line_no_cr.size.to_int && (line_no_cr.byte_at(val_col) == 32_u8 || line_no_cr.byte_at(val_col) == 9_u8)
-              val_col += 1
-            end
-            abs_start = pos + val_col
-            after_open = abs_start + 3
-            close_rel = if after_open < len then text.slice(after_open, len).index_of_str(delim) else -1 end
-            if close_rel >= 0
-              abs_end = after_open + close_rel + 3
-              full_k = join_path(cur_table, k)
-              if (cur_table == table && k == key) || full_k == target_full
-                return text.slice(abs_start, abs_end)
+            is_ml_dq = v_after_eq.starts_with?("\"\"\"") && (v_after_eq.size < 6 || !v_after_eq.ends_with?("\"\"\""))
+            is_ml_sq = v_after_eq.starts_with?("'''") && (v_after_eq.size < 6 || !v_after_eq.ends_with?("'''"))
+            if is_ml_dq || is_ml_sq
+              delim = if is_ml_dq then "\"\"\"" else "'''" end
+              val_col = eq + 1
+              while val_col < line_no_cr.size && (line_no_cr.byte_at(val_col) == 32_u8 || line_no_cr.byte_at(val_col) == 9_u8)
+                val_col += 1
               end
-              after_close = text.slice(abs_end, len)
-              nl2 = after_close.index_of('\n')
-              break if nl2 < 0
-              pos = abs_end + nl2 + 1
-              next
+              abs_start = pos + val_col
+              after_open = abs_start + 3
+              close_opt = if after_open < len then text.slice(after_open, len).find(delim) else None end
+              if close_rel = close_opt
+                abs_end = after_open + close_rel + 3
+                full_k = join_path(cur_table, k)
+                if (cur_table == table && k == key) || full_k == target_full
+                  return text.slice(abs_start, abs_end)
+                end
+                after_close = text.slice(abs_end, len)
+                if nl2 = after_close.find_char('\n')
+                  pos = abs_end + nl2 + 1
+                  next
+                else
+                  break
+                end
+              end
             end
-          end
 
-          v = strip_comment(v_after_eq)
-          full_k = join_path(cur_table, k)
-          if (cur_table == table && k == key) || full_k == target_full
-            return v
-          end
-          if v.starts_with?("{") && v.ends_with?("}")
-            if full_k == table
-              found = inline_get_raw(v, key)
-              return found if !found.empty?
+            v = strip_comment(v_after_eq)
+            full_k = join_path(cur_table, k)
+            if (cur_table == table && k == key) || full_k == target_full
+              return v
+            end
+            if v.starts_with?("{") && v.ends_with?("}")
+              if full_k == table
+                found = inline_get_raw(v, key)
+                return found if !found.empty?
+              end
             end
           end
         end
       end
     end
 
-    break if nl < 0
-    pos = pos + nl + 1
+    if p = nl
+      pos = pos + p + 1
+    else
+      break
+    end
   end
   ""
 end
 
-pub def get_raw(text: Str, table: Str, key: Str) -> Option[Str]
+pub def get_raw(text: StrView, table: StrView, key: StrView) -> Option[StrView]
   v = get_raw_inner(text, table, key)
   if v.empty? then None else Some(v) end
 end
 
-pub def has?(text: Str, table: Str, key: Str) -> Bool
+pub def has?(text: StrView, table: StrView, key: StrView) -> Bool
   !get_raw_inner(text, table, key).empty?
 end
 
-pub def get_str(text: Str, table: Str, key: Str) -> Option[String]
+pub def get_str(text: StrView, table: StrView, key: StrView) -> Option[String]
   raw = get_raw_inner(text, table, key)
   return None if raw.empty?
   Some(unquote(raw))
 end
 
-pub def get_i64(text: Str, table: Str, key: Str) -> Option[Int64]
+pub def get_i64(text: StrView, table: StrView, key: StrView) -> Option[Int64]
   raw = get_raw_inner(text, table, key)
   return None if raw.empty?
   parse_int_strict(raw)
 end
 
-pub def get_f64(text: Str, table: Str, key: Str) -> Option[Float64]
+pub def get_f64(text: StrView, table: StrView, key: StrView) -> Option[Float64]
   raw = get_raw_inner(text, table, key)
   return None if raw.empty?
   if fv = parse_float_strict(raw)
@@ -1054,7 +1079,7 @@ pub def get_f64(text: Str, table: Str, key: Str) -> Option[Float64]
   end
 end
 
-pub def get_bool(text: Str, table: Str, key: Str) -> Option[Bool]
+pub def get_bool(text: StrView, table: StrView, key: StrView) -> Option[Bool]
   raw = get_raw_inner(text, table, key)
   if raw == "true"
     Some(true)
@@ -1065,17 +1090,17 @@ pub def get_bool(text: Str, table: Str, key: Str) -> Option[Bool]
   end
 end
 
-pub def get_array(text: Str, table: Str, key: Str) -> Array[String]
+pub def get_array(text: StrView, table: StrView, key: StrView) -> Array[String]
   out = Array[String].new
   raw = get_raw_inner(text, table, key)
-  len = raw.size.to_int
+  len = raw.size
   return out if len < 2 || raw.byte_at(0) != 91_u8 || raw.byte_at(len - 1) != 93_u8
 
   inner = raw.slice(1, len - 1).trim
   return out if inner.empty?
 
   i = 0
-  ilen = inner.size.to_int
+  ilen = inner.size
   start = 0
   in_dq = false
   in_sq = false
@@ -1104,97 +1129,107 @@ pub def get_array(text: Str, table: Str, key: Str) -> Array[String]
   out
 end
 
-pub def tables(text: Str) -> Array[String]
+pub def tables(text: StrView) -> Array[String]
   out = Array[String].new
   pos = 0
-  len = text.size.to_int
+  len = text.size
 
   while pos < len
     rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = if nl < 0 then rest else rest.slice(0, nl) end
+    nl = rest.find_char('\n')
+    raw_line = if p = nl then rest.slice(0, p) else rest end
     line = strip_comment(raw_line.strip_suffix("\r"))
 
-    if line.starts_with?("[") && line.ends_with?("]") && !line.starts_with?("[[") && line.size.to_int >= 2
-      tbl = line.slice(1, line.size.to_int - 1).trim
+    if line.starts_with?("[") && line.ends_with?("]") && !line.starts_with?("[[") && line.size >= 2
+      tbl = line.slice(1, line.size - 1).trim
       if !tbl.empty? && !str_array_contains?(out, tbl)
         out.push!(tbl.to_string)
       end
     end
 
-    break if nl < 0
-    pos = pos + nl + 1
+    if p = nl
+      pos = pos + p + 1
+    else
+      break
+    end
   end
   out
 end
 
-pub def keys(text: Str, table: Str) -> Array[String]
+pub def keys(text: StrView, table: StrView) -> Array[String]
   out = Array[String].new
   cur_table = ""
   pos = 0
-  len = text.size.to_int
+  len = text.size
 
   while pos < len
     rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = if nl < 0 then rest else rest.slice(0, nl) end
+    nl = rest.find_char('\n')
+    raw_line = if p = nl then rest.slice(0, p) else rest end
     line = strip_comment(raw_line.strip_suffix("\r"))
 
     if !line.empty?
       if line.starts_with?("[") && line.ends_with?("]") && !line.starts_with?("[[")
-        cur_table = line.slice(1, line.size.to_int - 1).trim
+        cur_table = line.slice(1, line.size - 1).trim
       elsif cur_table == table
-        eq = line.index_of('=')
-        if eq > 0
-          k = line.slice(0, eq).trim
-          if !k.empty? && !str_array_contains?(out, k)
-            out.push!(k.to_string)
+        if eq = line.find_char('=')
+          if eq > 0
+            k = line.slice(0, eq).trim
+            if !k.empty? && !str_array_contains?(out, k)
+              out.push!(k.to_string)
+            end
           end
         end
       end
     end
 
-    break if nl < 0
-    pos = pos + nl + 1
+    if p = nl
+      pos = pos + p + 1
+    else
+      break
+    end
   end
   out
 end
 
-pub def array_table_count(text: Str, table_name: Str) -> Int64
+pub def array_table_count(text: StrView, table_name: StrView) -> Int64
   count = 0
   pos = 0
-  len = text.size.to_int
+  len = text.size
   while pos < len
     rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = if nl < 0 then rest else rest.slice(0, nl) end
+    nl = rest.find_char('\n')
+    raw_line = if p = nl then rest.slice(0, p) else rest end
     line = strip_comment(raw_line.strip_suffix("\r"))
-    if line.starts_with?("[[") && line.ends_with?("]]") && line.size.to_int >= 4
-      name = line.slice(2, line.size.to_int - 2).trim
+    if line.starts_with?("[[") && line.ends_with?("]]") && line.size >= 4
+      name = line.slice(2, line.size - 2).trim
       if name == table_name
         count += 1
       end
     end
-    break if nl < 0
-    pos = pos + nl + 1
+    if p = nl
+      pos = pos + p + 1
+    else
+      break
+    end
   end
   count
 end
 
-def array_table_get_raw(text: Str, table_name: Str, idx: Int64, key: Str) -> Str
+def array_table_get_raw(text: StrView, table_name: StrView, idx: Int64, key: StrView) -> StrView
   return "" if idx < 0
   cur_arr = ""
   cur_idx = -1
   pos = 0
-  len = text.size.to_int
+  len = text.size
   while pos < len
     rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = if nl < 0 then rest else rest.slice(0, nl) end
+    nl = rest.find_char('\n')
+    raw_line = if p = nl then rest.slice(0, p) else rest end
     line = strip_comment(raw_line.strip_suffix("\r"))
     if !line.empty?
-      if line.starts_with?("[[") && line.ends_with?("]]") && line.size.to_int >= 4
-        name = line.slice(2, line.size.to_int - 2).trim
+      if line.starts_with?("[[") && line.ends_with?("]]") && line.size >= 4
+        name = line.slice(2, line.size - 2).trim
         if name == table_name
           cur_arr = name
           cur_idx += 1
@@ -1204,28 +1239,32 @@ def array_table_get_raw(text: Str, table_name: Str, idx: Int64, key: Str) -> Str
       elsif line.starts_with?("[") && line.ends_with?("]")
         cur_arr = ""
       elsif cur_arr == table_name && cur_idx == idx
-        eq = line.index_of('=')
-        if eq > 0
-          k = line.slice(0, eq).trim
-          if k == key
-            return line.slice(eq + 1, line.size).trim
+        if eq = line.find_char('=')
+          if eq > 0
+            k = line.slice(0, eq).trim
+            if k == key
+              return line.slice(eq + 1, line.size).trim
+            end
           end
         end
       end
     end
-    break if nl < 0
-    pos = pos + nl + 1
+    if p = nl
+      pos = pos + p + 1
+    else
+      break
+    end
   end
   ""
 end
 
-pub def array_table_get_str(text: Str, table_name: Str, idx: Int64, key: Str) -> Option[String]
+pub def array_table_get_str(text: StrView, table_name: StrView, idx: Int64, key: StrView) -> Option[String]
   raw = array_table_get_raw(text, table_name, idx, key)
   return None if raw.empty?
   Some(unquote(raw))
 end
 
-pub def array_table_get_i64(text: Str, table_name: Str, idx: Int64, key: Str) -> Option[Int64]
+pub def array_table_get_i64(text: StrView, table_name: StrView, idx: Int64, key: StrView) -> Option[Int64]
   raw = array_table_get_raw(text, table_name, idx, key)
   return None if raw.empty?
   parse_int_strict(raw)
@@ -1236,43 +1275,43 @@ end
 # ============================================================
 
 pub struct TomlBuilder
-  buf: StringBuf
+  buf: String
 end
 
 impl TomlBuilder
   pub def new -> TomlBuilder
-    TomlBuilder.new(buf: StringBuf.with_capacity(128))
+    TomlBuilder.new(buf: String.with_capacity(128))
   end
 
-  pub def table!(name: Str)
+  pub def table!(name: StrView)
     @buf << "\n[#{name}]\n"
   end
 
-  pub def comment!(text: Str)
+  pub def comment!(text: StrView)
     @buf << "# #{text}\n"
   end
 
-  pub def set_str!(key: Str, val: Str)
+  pub def set_str!(key: StrView, val: StrView)
     @buf << "#{key} = \""
     write_escaped!(mut @buf, val)
     @buf << "\"\n"
   end
 
-  pub def set_i64!(key: Str, val: Int64)
+  pub def set_i64!(key: StrView, val: Int64)
     @buf << "#{key} = #{val}\n"
   end
 
-  pub def set_f64!(key: Str, val: Float64)
+  pub def set_f64!(key: StrView, val: Float64)
     @buf << "#{key} = "
     write_toml_float!(mut @buf, val)
     @buf.push_byte!(10_u8)
   end
 
-  pub def set_bool!(key: Str, val: Bool)
+  pub def set_bool!(key: StrView, val: Bool)
     @buf << "#{key} = #{val}\n"
   end
 
   pub def build! -> String
-    @buf.freeze
+    @buf.clone
   end
 end

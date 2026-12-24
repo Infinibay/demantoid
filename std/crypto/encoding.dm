@@ -65,23 +65,21 @@ end
 pub def hex_encode(data: Bytes) -> String
   len = data.size.to_int
   return "" if len == 0
-  buf = StringBuf.with_capacity((len * 2).to_size)
+  mut buf = String.with_capacity(len * 2)
   i = 0
   while i < len
     b = data.byte_at(i)
-    hi = b >> 4_u8
-    lo = b & 15_u8
-    buf.push_byte!(if hi < 10_u8 then 48_u8 + hi else 87_u8 + hi end)
-    buf.push_byte!(if lo < 10_u8 then 48_u8 + lo else 87_u8 + lo end)
+    buf.push_byte!(hex_nibble_to_ascii((b >> 4_u8).to_i64).to_u8)
+    buf.push_byte!(hex_nibble_to_ascii((b & 15_u8).to_i64).to_u8)
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 pub def hex_encode_upper(data: Bytes) -> String
   len = data.size.to_int
   return "" if len == 0
-  buf = StringBuf.with_capacity((len * 2).to_size)
+  mut buf = String.with_capacity(len * 2)
   i = 0
   while i < len
     b = data.byte_at(i)
@@ -91,11 +89,11 @@ pub def hex_encode_upper(data: Bytes) -> String
     buf.push_byte!(if lo < 10_u8 then 48_u8 + lo else 55_u8 + lo end)
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-pub def hex_valid?(hex: Str) -> Bool
-  len = hex.size.to_int
+pub def hex_valid?(hex: StrView) -> Bool
+  len = hex.size
   return false if (len % 2) != 0
   i = 0
   while i < len
@@ -105,8 +103,8 @@ pub def hex_valid?(hex: Str) -> Bool
   true
 end
 
-pub def hex_decode(hex: Str) -> Result[Array[UInt8], ParseError]
-  len = hex.size.to_int
+pub def hex_decode(hex: StrView) -> Result[Array[UInt8], ParseError]
+  len = hex.size
   out = Array[UInt8].with_capacity(if len > 0 then (len / 2).to_u64 else 1_u64 end)
   return Ok(out) if len == 0
   if (len % 2) != 0
@@ -132,31 +130,37 @@ end
 # Base64 & Base64URL Codecs (RFC 4648 Sections 4 & 5)
 # ============================================================================
 
-def b64_val(b: UInt8, url_safe: Bool) -> Int64
-  if b >= 65_u8 && b <= 90_u8
-    (b - 65_u8).to_i64
-  elsif b >= 97_u8 && b <= 122_u8
-    (b - 97_u8).to_i64 + 26
-  elsif b >= 48_u8 && b <= 57_u8
-    (b - 48_u8).to_i64 + 52
-  elsif !url_safe && b == 43_u8
+verified total def b64_val_i64(b: Int64, url_safe: Bool) -> res: Int64
+  ensures res >= -1 && res <= 63
+
+  if b >= 65 && b <= 90
+    b - 65
+  elsif b >= 97 && b <= 122
+    b - 97 + 26
+  elsif b >= 48 && b <= 57
+    b - 48 + 52
+  elsif !url_safe && b == 43
     62
-  elsif !url_safe && b == 47_u8
+  elsif !url_safe && b == 47
     63
-  elsif url_safe && b == 45_u8
+  elsif url_safe && b == 45
     62
-  elsif url_safe && b == 95_u8
+  elsif url_safe && b == 95
     63
   else
     -1
   end
 end
 
+def b64_val(b: UInt8, url_safe: Bool) -> Int64
+  b64_val_i64(b.to_i64, url_safe)
+end
+
 def b64_encode_impl(data: Bytes, url_safe: Bool, pad: Bool) -> String
   len = data.size.to_int
   return "" if len == 0
-  cap = ((len + 2) / 3) * 4
-  buf = StringBuf.with_capacity(cap.to_size)
+  cap = if len <= 1000000000 then base64_encoded_len(len) else ((len + 2) / 3) * 4 end
+  mut buf = String.with_capacity(cap)
 
   tbl: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
   k = 0
@@ -206,11 +210,11 @@ def b64_encode_impl(data: Bytes, url_safe: Bool, pad: Bool) -> String
     end
   end
 
-  buf.freeze
+  buf
 end
 
-def b64_decode_impl(s: Str, url_safe: Bool) -> Result[Array[UInt8], ParseError]
-  len = s.size.to_int
+def b64_decode_impl(s: StrView, url_safe: Bool) -> Result[Array[UInt8], ParseError]
+  len = s.size
   cap = if len > 0 then (len * 3) / 4 + 1 else 1 end
   out = Array[UInt8].with_capacity(cap.to_u64)
   return Ok(out) if len == 0
@@ -267,7 +271,7 @@ pub def base64_encode(data: Bytes) -> String
   b64_encode_impl(data, false, true)
 end
 
-pub def base64_decode(s: Str) -> Result[Array[UInt8], ParseError]
+pub def base64_decode(s: StrView) -> Result[Array[UInt8], ParseError]
   b64_decode_impl(s, false)
 end
 
@@ -275,13 +279,13 @@ pub def base64url_encode(data: Bytes) -> String
   b64_encode_impl(data, true, false)
 end
 
-pub def base64url_decode(s: Str) -> Result[Array[UInt8], ParseError]
+pub def base64url_decode(s: StrView) -> Result[Array[UInt8], ParseError]
   b64_decode_impl(s, true)
 end
 
 # Strict canonical Base64 decoder (RFC 4648 Section 3.5: rejects whitespace & non-zero trailing bits)
-pub def base64_decode_strict(s: Str) -> Result[Array[UInt8], ParseError]
-  len = s.size.to_int
+pub def base64_decode_strict(s: StrView) -> Result[Array[UInt8], ParseError]
+  len = s.size
   out = Array[UInt8].with_capacity(if len > 0 then ((len * 3) / 4).to_u64 else 1_u64 end)
   return Ok(out) if len == 0
   if (len % 4) != 0
@@ -346,8 +350,8 @@ end
 
 # Strict canonical Base64URL decoder (RFC 4648 Sections 5 & 3.5:
 # rejects whitespace, standard '+'/'/', invalid padding, and non-zero trailing bits).
-pub def base64url_decode_strict(s: Str) -> Result[Array[UInt8], ParseError]
-  len = s.size.to_int
+pub def base64url_decode_strict(s: StrView) -> Result[Array[UInt8], ParseError]
+  len = s.size
   out = Array[UInt8].with_capacity(if len > 0 then ((len * 3) / 4 + 1).to_u64 else 1_u64 end)
   return Ok(out) if len == 0
 
@@ -441,7 +445,7 @@ pub def base32_encode(data: Bytes) -> String
   n = data.size.to_int
   return "" if n == 0
   cap = ((n + 4) / 5) * 8
-  buf = StringBuf.with_capacity(cap.to_size)
+  mut buf = String.with_capacity(cap)
 
   i = 0
   while i < n
@@ -478,11 +482,11 @@ pub def base32_encode(data: Bytes) -> String
     end
     i += chunk
   end
-  buf.freeze
+  buf
 end
 
-pub def base32_decode(s: Str) -> Result[Array[UInt8], ParseError]
-  len = s.size.to_int
+pub def base32_decode(s: StrView) -> Result[Array[UInt8], ParseError]
+  len = s.size
   cap = if len > 0 then (len * 5) / 8 + 1 else 1 end
   out = Array[UInt8].with_capacity(cap.to_u64)
   return Ok(out) if len == 0
@@ -536,8 +540,8 @@ end
 
 # Strict canonical Base32 decoder (RFC 4648 Sections 6 & 3.5:
 # rejects whitespace, invalid padding, and non-zero trailing bits).
-pub def base32_decode_strict(s: Str) -> Result[Array[UInt8], ParseError]
-  len = s.size.to_int
+pub def base32_decode_strict(s: StrView) -> Result[Array[UInt8], ParseError]
+  len = s.size
   out = Array[UInt8].with_capacity(if len > 0 then ((len * 5) / 8 + 1).to_u64 else 1_u64 end)
   return Ok(out) if len == 0
 

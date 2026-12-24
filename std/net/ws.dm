@@ -64,7 +64,7 @@ end
 # ============================================================
 
 # Computes `Sec-WebSocket-Accept = Base64(SHA-1(client_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`.
-pub def accept_key(client_key: Str) -> String
+pub def accept_key(client_key: StrView) -> String
   combined = "#{client_key.trim}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
   digest = crypto.sha1(combined.as_bytes)
   arr = Array[UInt8].with_capacity(20_u64)
@@ -76,9 +76,9 @@ pub def accept_key(client_key: Str) -> String
   encoding.base64_encode(arr.as_bytes)
 end
 
-def sanitize_ws_hdr_val(s: Str, allow_space: Bool) -> String
-  n = s.size.to_int
-  sb = StringBuf.with_capacity(n.to_size)
+def sanitize_ws_hdr_val(s: StrView, allow_space: Bool) -> String
+  n = s.size
+  mut sb = String.with_capacity(n)
   i = 0
   while i < n
     b = s.byte_at(i)
@@ -92,19 +92,19 @@ def sanitize_ws_hdr_val(s: Str, allow_space: Bool) -> String
     end
     i += 1
   end
-  sb.freeze
+  sb
 end
 
-pub def handshake_request(host: Str, path: Str, client_key: Str) -> String
+pub def handshake_request(host: StrView, path: StrView, client_key: StrView) -> String
   p_raw = if path.empty? then "/" else path end
   p_safe = sanitize_ws_hdr_val(p_raw, false)
-  p = if p_safe.empty? then "/".to_string else p_safe end
+  p = if p_safe.empty? then "/" else p_safe.as_str end
   h = sanitize_ws_hdr_val(host, false)
   k = sanitize_ws_hdr_val(client_key, false)
   "GET #{p} HTTP/1.1\r\nHost: #{h}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: #{k}\r\nSec-WebSocket-Version: 13\r\n\r\n"
 end
 
-pub def handshake_response(client_key: Str) -> String
+pub def handshake_response(client_key: StrView) -> String
   acc = accept_key(client_key)
   "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: #{acc}\r\n\r\n"
 end
@@ -150,13 +150,13 @@ end
 impl WsFrame
   pub def payload_str -> String
     n = @payload.size.to_int
-    buf = StringBuf.with_capacity(n.to_size)
+    mut buf = String.with_capacity(n)
     i = 0
     while i < n
       buf.push_byte!(@payload[i])
       i += 1
     end
-    buf.freeze
+    buf
   end
 
   pub def close_code -> Int64
@@ -165,8 +165,8 @@ impl WsFrame
   end
 end
 
-def str_to_u8_array(s: Str) -> Array[UInt8]
-  n = s.size.to_int
+def str_to_u8_array(s: StrView) -> Array[UInt8]
+  n = s.size
   arr = Array[UInt8].with_capacity(n.to_size)
   i = 0
   while i < n
@@ -180,7 +180,7 @@ pub def mask_key(k0: UInt8, k1: UInt8, k2: UInt8, k3: UInt8) -> WsMaskKey
   WsMaskKey.new(k0: k0, k1: k1, k2: k2, k3: k3)
 end
 
-pub def text_frame(text: Str, masked: Bool, mk: WsMaskKey) -> WsFrame
+pub def text_frame(text: StrView, masked: Bool, mk: WsMaskKey) -> WsFrame
   WsFrame.new(fin: true, opcode: OP_TEXT, masked: masked, mask_key: mk, payload: str_to_u8_array(text))
 end
 
@@ -195,16 +195,16 @@ pub def binary_frame(data: Array[UInt8], masked: Bool, mk: WsMaskKey) -> WsFrame
   WsFrame.new(fin: true, opcode: OP_BINARY, masked: masked, mask_key: mk, payload: take copy)
 end
 
-pub def ping_frame(data: Str, masked: Bool, mk: WsMaskKey) -> WsFrame
+pub def ping_frame(data: StrView, masked: Bool, mk: WsMaskKey) -> WsFrame
   WsFrame.new(fin: true, opcode: OP_PING, masked: masked, mask_key: mk, payload: str_to_u8_array(data))
 end
 
-pub def pong_frame(data: Str, masked: Bool, mk: WsMaskKey) -> WsFrame
+pub def pong_frame(data: StrView, masked: Bool, mk: WsMaskKey) -> WsFrame
   WsFrame.new(fin: true, opcode: OP_PONG, masked: masked, mask_key: mk, payload: str_to_u8_array(data))
 end
 
-pub def close_frame(code: UInt16, reason: Str, masked: Bool, mk: WsMaskKey) -> WsFrame
-  rlen = reason.size.to_int
+pub def close_frame(code: UInt16, reason: StrView, masked: Bool, mk: WsMaskKey) -> WsFrame
+  rlen = reason.size
   arr = Array[UInt8].with_capacity((2 + rlen).to_size)
   c = code.to_i64
   arr.push!(((c >> 8) & 255).to_u8)

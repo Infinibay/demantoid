@@ -7,20 +7,38 @@ import std.error
 import std.data.value
 
 # ============================================================
+# Formally Verified YAML Indentation & Nesting Kernels
+# ============================================================
+
+pub verified total def yaml_child_indent_valid?(parent_indent: Int64, child_indent: Int64) -> res: Bool
+  requires parent_indent >= -1 && child_indent >= 0
+  ensures  res == (child_indent > parent_indent)
+
+  child_indent > parent_indent
+end
+
+pub verified total def yaml_indent_spaces(level: Int64) -> res: Int64
+  requires level >= 0 && level <= 256
+  ensures  res >= 0 && res <= 512 && (res % 2) == 0
+
+  level * 2
+end
+
+# ============================================================
 # Internal Scanning, Quoting & Scalar Helpers
 # ============================================================
 
-def count_indent(line: Str) -> Int64
+def count_indent(line: StrView) -> Int64
   i = 0
-  len = line.size.to_int
+  len = line.size
   while i < len && line.byte_at(i) == 32_u8
     i += 1
   end
   i
 end
 
-def strip_comment(line: Str) -> Str
-  len = line.size.to_int
+def strip_comment(line: StrView) -> StrView
+  len = line.size
   in_dq = false
   in_sq = false
   i = 0
@@ -41,9 +59,9 @@ def strip_comment(line: Str) -> Str
   line.trim
 end
 
-def strip_outer_quotes(val: Str) -> Str
+def strip_outer_quotes(val: StrView) -> StrView
   t = val.trim
-  len = t.size.to_int
+  len = t.size
   if len >= 2
     f = t.byte_at(0)
     l = t.byte_at(len - 1)
@@ -54,14 +72,14 @@ def strip_outer_quotes(val: Str) -> Str
   t
 end
 
-def unquote(val: Str) -> String
+def unquote(val: StrView) -> String
   t = val.trim
-  len = t.size.to_int
+  len = t.size
   return t.to_string if len < 2
   f = t.byte_at(0)
   l = t.byte_at(len - 1)
   if f == 39_u8 && l == 39_u8
-    buf = StringBuf.with_capacity(len.to_size)
+    mut buf = String.with_capacity(len)
     i = 1
     limit = len - 1
     while i < limit
@@ -74,10 +92,10 @@ def unquote(val: Str) -> String
         i += 1
       end
     end
-    return buf.freeze
+    return buf
   end
   if f == 34_u8 && l == 34_u8
-    buf = StringBuf.with_capacity(len.to_size)
+    mut buf = String.with_capacity(len)
     i = 1
     limit = len - 1
     while i < limit
@@ -103,13 +121,13 @@ def unquote(val: Str) -> String
         i += 1
       end
     end
-    return buf.freeze
+    return buf
   end
   t.to_string
 end
 
-def find_colon(line: Str) -> Int64
-  len = line.size.to_int
+def find_colon(line: StrView) -> Int64
+  len = line.size
   in_dq = false
   in_sq = false
   nest = 0
@@ -139,16 +157,16 @@ def find_colon(line: Str) -> Int64
   -1
 end
 
-def is_seq_item?(line: Str) -> Bool
+def is_seq_item?(line: StrView) -> Bool
   line == "-" || line.starts_with?("- ")
 end
 
-def is_block_scalar?(v: Str) -> Bool
+def is_block_scalar?(v: StrView) -> Bool
   v == "|" || v == "|-" || v == "|+" || v == ">" || v == ">-" || v == ">+"
 end
 
-def parse_int_strict(raw: Str) -> Option[Int64]
-  len = raw.size.to_int
+def parse_int_strict(raw: StrView) -> Option[Int64]
+  len = raw.size
   return None if len == 0
   neg = false
   i = 0
@@ -176,8 +194,8 @@ def parse_int_strict(raw: Str) -> Option[Int64]
   Some(if neg then -acc else acc end)
 end
 
-def parse_float_strict(raw: Str) -> Option[Float64]
-  len = raw.size.to_int
+def parse_float_strict(raw: StrView) -> Option[Float64]
+  len = raw.size
   return None if len == 0
   i = 0
   if raw.byte_at(0) == 45_u8 || raw.byte_at(0) == 43_u8
@@ -218,25 +236,25 @@ def parse_float_strict(raw: Str) -> Option[Float64]
   Some(raw.to_f64)
 end
 
-def parse_inline_value!(mut arena: ValueArena, raw_v: Str, src: Str, offset: Int64, depth: Int64) -> Result[Int64, ParseError]
+def parse_inline_value!(mut arena: ValueArena, raw_v: StrView, src: StrView, offset: Int64, depth: Int64) -> Result[Int64, ParseError]
   return Err(ParseError.at_src(src, offset, "YAML nesting depth exceeds 64")) if depth > 64
   v = raw_v.trim
-  len = v.size.to_int
+  len = v.size
   return Ok(arena.add_null!) if len == 0
 
   b0 = v.byte_at(0)
   if b0 == 34_u8
     return Err(ParseError.at_src(src, offset, "unclosed double-quoted YAML string")) if len < 2 || v.byte_at(len - 1) != 34_u8
-    return Ok(arena.add_str!(unquote(v).as_str))
+    return Ok(arena.add_str!(unquote(v)))
   elsif b0 == 39_u8
     return Err(ParseError.at_src(src, offset, "unclosed single-quoted YAML string")) if len < 2 || v.byte_at(len - 1) != 39_u8
-    return Ok(arena.add_str!(unquote(v).as_str))
+    return Ok(arena.add_str!(unquote(v)))
   elsif b0 == 91_u8
     return Err(ParseError.at_src(src, offset, "unclosed YAML flow sequence")) if v.byte_at(len - 1) != 93_u8
     arr_id = arena.add_array!
     inner = v.slice(1, len - 1).trim
     return Ok(arr_id) if inner.empty?
-    ilen = inner.size.to_int
+    ilen = inner.size
     i = 0
     start = 0
     in_dq = false
@@ -277,7 +295,7 @@ def parse_inline_value!(mut arena: ValueArena, raw_v: Str, src: Str, offset: Int
     obj_id = arena.add_object!
     inner = v.slice(1, len - 1).trim
     return Ok(obj_id) if inner.empty?
-    ilen = inner.size.to_int
+    ilen = inner.size
     i = 0
     start = 0
     in_dq = false
@@ -294,7 +312,7 @@ def parse_inline_value!(mut arena: ValueArena, raw_v: Str, src: Str, offset: Int
           k = unquote(pair.slice(0, colon).trim)
           pv = pair.slice(colon + 1, pair.size).trim
           cid = try parse_inline_value!(mut arena, pv, src, offset, depth + 1)
-          arena.object_set!(obj_id, k.as_str, cid)
+          arena.object_set!(obj_id, k, cid)
         end
         start = i + 1
       elsif !at_end
@@ -347,11 +365,11 @@ struct YamlLine
   next_offset: Int64
 end
 
-def read_block_scalar(doc: Str, start_pos: Int64, parent_ind: Int64, indicator: Str) -> String
+def read_block_scalar(doc: StrView, start_pos: Int64, parent_ind: Int64, indicator: StrView) -> String
   folded = indicator.starts_with?(">")
   strip_chomp = indicator.ends_with?("-")
   keep_chomp = indicator.ends_with?("+")
-  len = doc.size.to_int
+  len = doc.size
   pos = start_pos
   base_ind = -1
   lines = Array[String].new
@@ -359,8 +377,8 @@ def read_block_scalar(doc: Str, start_pos: Int64, parent_ind: Int64, indicator: 
 
   while pos < len
     rest = doc.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = (if nl < 0 then rest else rest.slice(0, nl) end).strip_suffix("\r")
+    nl = rest.find_char('\n')
+    raw_line = (if p = nl then rest.slice(0, p) else rest end).strip_suffix("\r")
     if raw_line.blank?
       if base_ind >= 0
         lines.push!("")
@@ -376,8 +394,11 @@ def read_block_scalar(doc: Str, start_pos: Int64, parent_ind: Int64, indicator: 
       lines.push!(raw_line.slice(cut, raw_line.size).to_string)
       trailing_blanks = 0
     end
-    break if nl < 0
-    pos = pos + nl + 1
+    if p = nl
+      pos = pos + p + 1
+    else
+      break
+    end
   end
 
   n = lines.size.to_int
@@ -388,7 +409,7 @@ def read_block_scalar(doc: Str, start_pos: Int64, parent_ind: Int64, indicator: 
   end
   return "" if n == 0
 
-  buf = StringBuf.with_capacity(128)
+  mut buf = String.with_capacity(128)
   i = 0
   while i < n
     if i > 0
@@ -408,20 +429,20 @@ def read_block_scalar(doc: Str, start_pos: Int64, parent_ind: Int64, indicator: 
   if !strip_chomp
     buf.push_byte!(10_u8)
   end
-  buf.freeze
+  buf
 end
 
-def tokenize_yaml_lines(raw: Str) -> Result[Array[YamlLine], ParseError]
+def tokenize_yaml_lines(raw: StrView) -> Result[Array[YamlLine], ParseError]
   out = Array[YamlLine].new
   pos = 0
-  len = raw.size.to_int
+  len = raw.size
   while pos < len
     rest = raw.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = (if nl < 0 then rest else rest.slice(0, nl) end).strip_suffix("\r")
-    next_pos = if nl < 0 then len else pos + nl + 1 end
+    nl = rest.find_char('\n')
+    raw_line = (if p = nl then rest.slice(0, p) else rest end).strip_suffix("\r")
+    next_pos = if p = nl then pos + p + 1 else len end
     ind = count_indent(raw_line)
-    if ind < raw_line.size.to_int && raw_line.byte_at(ind) == 9_u8
+    if ind < raw_line.size && raw_line.byte_at(ind) == 9_u8
       return Err(ParseError.at_src(raw, pos + ind, "tabs are not allowed for YAML indentation"))
     end
     content = strip_comment(raw_line)
@@ -437,29 +458,29 @@ def tokenize_yaml_lines(raw: Str) -> Result[Array[YamlLine], ParseError]
         next_offset: next_pos
       ))
     end
-    break if nl < 0
+    break if nl.none?
     pos = next_pos
   end
   Ok(out)
 end
 
-def parse_yaml_block!(mut arena: ValueArena, lines: Array[YamlLine], mut idx: Int64, expected_indent: Int64, raw: Str, depth: Int64) -> Result[Int64, ParseError]
+def parse_yaml_block!(mut arena: ValueArena, lines: Array[YamlLine], mut idx: Int64, expected_indent: Int64, raw: StrView, depth: Int64) -> Result[Int64, ParseError]
   return Err(ParseError.at_src(raw, 0, "YAML nesting depth exceeds 64")) if depth > 64
   n = lines.size.to_int
   return Ok(arena.add_null!) if idx >= n
 
   first = lines[idx]
-  if is_seq_item?(first.content.as_str)
+  if is_seq_item?(first.content)
     parse_yaml_sequence!(mut arena, lines, mut idx, first.indent, raw, depth)
-  elsif find_colon(first.content.as_str) > 0
+  elsif find_colon(first.content) > 0
     parse_yaml_mapping!(mut arena, lines, mut idx, first.indent, raw, depth)
   else
     idx += 1
-    parse_inline_value!(mut arena, first.content.as_str, raw, first.offset, depth)
+    parse_inline_value!(mut arena, first.content, raw, first.offset, depth)
   end
 end
 
-def parse_yaml_sequence!(mut arena: ValueArena, lines: Array[YamlLine], mut idx: Int64, seq_indent: Int64, raw: Str, depth: Int64) -> Result[Int64, ParseError]
+def parse_yaml_sequence!(mut arena: ValueArena, lines: Array[YamlLine], mut idx: Int64, seq_indent: Int64, raw: StrView, depth: Int64) -> Result[Int64, ParseError]
   arr_id = arena.add_array!
   n = lines.size.to_int
   while idx < n
@@ -472,7 +493,7 @@ def parse_yaml_sequence!(mut arena: ValueArena, lines: Array[YamlLine], mut idx:
     break if !is_seq_item?(cstr)
     idx += 1
 
-    item_rest = if cstr.size.to_int <= 1 then "" else cstr.slice(1, cstr.size).trim end
+    item_rest = if cstr.size <= 1 then "" else cstr.slice(1, cstr.size).trim end
     if item_rest.empty?
       if idx < n && lines[idx].indent > seq_indent
         cid = try parse_yaml_block!(mut arena, lines, mut idx, lines[idx].indent, raw, depth + 1)
@@ -489,24 +510,24 @@ def parse_yaml_sequence!(mut arena: ValueArena, lines: Array[YamlLine], mut idx:
       item_map_indent = seq_indent + 2
       if is_block_scalar?(v)
         bs = read_block_scalar(raw, cur.next_offset, item_map_indent, v)
-        arena.object_set!(obj_id, k.as_str, arena.add_str!(bs.as_str))
+        arena.object_set!(obj_id, k, arena.add_str!(bs))
         while idx < n && lines[idx].indent > item_map_indent
           idx += 1
         end
       elsif v.empty?
         if idx < n && lines[idx].indent > item_map_indent
           cid = try parse_yaml_block!(mut arena, lines, mut idx, lines[idx].indent, raw, depth + 1)
-          arena.object_set!(obj_id, k.as_str, cid)
+          arena.object_set!(obj_id, k, cid)
         else
-          arena.object_set!(obj_id, k.as_str, arena.add_null!)
+          arena.object_set!(obj_id, k, arena.add_null!)
         end
       else
         cid = try parse_inline_value!(mut arena, v, raw, cur.offset, depth + 1)
-        arena.object_set!(obj_id, k.as_str, cid)
+        arena.object_set!(obj_id, k, cid)
       end
 
       # Parse additional sibling keys indented past seq_indent
-      if idx < n && lines[idx].indent > seq_indent && !is_seq_item?(lines[idx].content.as_str)
+      if idx < n && lines[idx].indent > seq_indent && !is_seq_item?(lines[idx].content)
         sib_ind = lines[idx].indent
         try parse_yaml_mapping_into!(mut arena, obj_id, lines, mut idx, sib_ind, raw, depth + 1)
       end
@@ -519,7 +540,7 @@ def parse_yaml_sequence!(mut arena: ValueArena, lines: Array[YamlLine], mut idx:
   Ok(arr_id)
 end
 
-def parse_yaml_mapping_into!(mut arena: ValueArena, obj_id: Int64, lines: Array[YamlLine], mut idx: Int64, map_indent: Int64, raw: Str, depth: Int64) -> Result[Unit, ParseError]
+def parse_yaml_mapping_into!(mut arena: ValueArena, obj_id: Int64, lines: Array[YamlLine], mut idx: Int64, map_indent: Int64, raw: StrView, depth: Int64) -> Result[Unit, ParseError]
   n = lines.size.to_int
   while idx < n
     cur = lines[idx]
@@ -537,32 +558,32 @@ def parse_yaml_mapping_into!(mut arena: ValueArena, obj_id: Int64, lines: Array[
 
     if is_block_scalar?(v)
       bs = read_block_scalar(raw, cur.next_offset, map_indent, v)
-      arena.object_set!(obj_id, k.as_str, arena.add_str!(bs.as_str))
+      arena.object_set!(obj_id, k, arena.add_str!(bs))
       while idx < n && lines[idx].indent > map_indent
         idx += 1
       end
     elsif v.empty?
-      if idx < n && (lines[idx].indent > map_indent || (lines[idx].indent == map_indent && is_seq_item?(lines[idx].content.as_str)))
+      if idx < n && (lines[idx].indent > map_indent || (lines[idx].indent == map_indent && is_seq_item?(lines[idx].content)))
         cid = try parse_yaml_block!(mut arena, lines, mut idx, lines[idx].indent, raw, depth + 1)
-        arena.object_set!(obj_id, k.as_str, cid)
+        arena.object_set!(obj_id, k, cid)
       else
-        arena.object_set!(obj_id, k.as_str, arena.add_null!)
+        arena.object_set!(obj_id, k, arena.add_null!)
       end
     else
       cid = try parse_inline_value!(mut arena, v, raw, cur.offset + colon + 1, depth + 1)
-      arena.object_set!(obj_id, k.as_str, cid)
+      arena.object_set!(obj_id, k, cid)
     end
   end
   Ok(Unit)
 end
 
-def parse_yaml_mapping!(mut arena: ValueArena, lines: Array[YamlLine], mut idx: Int64, map_indent: Int64, raw: Str, depth: Int64) -> Result[Int64, ParseError]
+def parse_yaml_mapping!(mut arena: ValueArena, lines: Array[YamlLine], mut idx: Int64, map_indent: Int64, raw: StrView, depth: Int64) -> Result[Int64, ParseError]
   obj_id = arena.add_object!
   try parse_yaml_mapping_into!(mut arena, obj_id, lines, mut idx, map_indent, raw, depth)
   Ok(obj_id)
 end
 
-pub def parse(raw: Str) -> Result[ValueArena, ParseError]
+pub def parse(raw: StrView) -> Result[ValueArena, ParseError]
   lines = try tokenize_yaml_lines(raw)
   arena = ValueArena.new
   if lines.empty?
@@ -583,8 +604,8 @@ end
 # Safe Quoting & ValueArena -> YAML Stringifier
 # ============================================================
 
-pub def quote_safe(val: Str) -> String
-  len = val.size.to_int
+pub def quote_safe(val: StrView) -> String
+  len = val.size
   return "\"\"" if len == 0
   needs = false
   if val == "true" || val == "false" || val == "True" || val == "False" || val == "TRUE" || val == "FALSE" ||
@@ -616,7 +637,7 @@ pub def quote_safe(val: Str) -> String
     i += 1
   end
   return val.to_string if !needs
-  buf = StringBuf.with_capacity((len + 8).to_size)
+  mut buf = String.with_capacity(len + 8)
   buf.push_byte!(34_u8)
   i = 0
   while i < len
@@ -637,10 +658,10 @@ pub def quote_safe(val: Str) -> String
     i += 1
   end
   buf.push_byte!(34_u8)
-  buf.freeze
+  buf
 end
 
-def push_spaces!(mut buf: StringBuf, n: Int64)
+def push_spaces!(mut buf: String, n: Int64)
   i = 0
   while i < n
     buf.push_byte!(32_u8)
@@ -648,7 +669,7 @@ def push_spaces!(mut buf: StringBuf, n: Int64)
   end
 end
 
-def write_yaml_scalar!(mut buf: StringBuf, arena: ValueArena, id: Int64)
+def write_yaml_scalar!(mut buf: String, arena: ValueArena, id: Int64)
   match arena.kind(id)
     when ValueKind::Null
       buf << "null"
@@ -668,7 +689,7 @@ def write_yaml_scalar!(mut buf: StringBuf, arena: ValueArena, id: Int64)
       if fv = arena.as_float(id)
         s = "#{fv}"
         buf << s
-        if s.index_of('.') < 0 && s.index_of('e') < 0 && s.index_of('E') < 0
+        if s.find_char('.').none? && s.find_char('e').none? && s.find_char('E').none?
           buf << ".0"
         end
       else
@@ -695,7 +716,7 @@ def is_nonempty_container?(arena: ValueArena, id: Int64) -> Bool
   end
 end
 
-def write_yaml_node!(mut buf: StringBuf, arena: ValueArena, id: Int64, indent: Int64)
+def write_yaml_node!(mut buf: String, arena: ValueArena, id: Int64, indent: Int64)
   if indent > 256
     push_spaces!(mut buf, indent)
     buf << "null\n"
@@ -736,7 +757,7 @@ def write_yaml_node!(mut buf: StringBuf, arena: ValueArena, id: Int64, indent: I
       end
       i = 0
       while i < n
-        k = ks[i].as_str
+        k = ks[i]
         push_spaces!(mut buf, indent)
         buf << quote_safe(k)
         if cid = arena.object_get(id, k)
@@ -762,75 +783,79 @@ end
 
 pub def stringify(arena: ValueArena) -> String
   return "" if arena.root < 0 || arena.root >= arena.size
-  buf = StringBuf.with_capacity(256)
+  mut buf = String.with_capacity(256)
   write_yaml_node!(mut buf, arena, arena.root, 0)
-  buf.freeze
+  buf
 end
 
 # ============================================================
 # Direct Query Helpers
 # ============================================================
 
-def get_raw_inner(text: Str, section: Str, key: Str) -> Str
+def get_raw_inner(text: StrView, section: StrView, key: StrView) -> StrView
   cur_sec = ""
   pos = 0
-  len = text.size.to_int
+  len = text.size
 
   while pos < len
     rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = (if nl < 0 then rest else rest.slice(0, nl) end).strip_suffix("\r")
+    nl = rest.find_char('\n')
+    raw_line = (if p = nl then rest.slice(0, p) else rest end).strip_suffix("\r")
     ind = count_indent(raw_line)
     line = strip_comment(raw_line)
 
     if !line.empty? && !line.starts_with?("-")
-      colon = line.index_of(':')
-      if colon > 0
-        k = line.slice(0, colon).trim
-        v = line.slice(colon + 1, line.size).trim
-        if ind == 0
-          if v.empty?
-            cur_sec = k
-          else
-            cur_sec = ""
-            if section.empty? && k == key
-              return v
+      if colon = line.find_char(':')
+        if colon > 0
+          k = line.slice(0, colon).trim
+          v = line.slice(colon + 1, line.size).trim
+          if ind == 0
+            if v.empty?
+              cur_sec = k
+            else
+              cur_sec = ""
+              if section.empty? && k == key
+                return v
+              end
             end
+          elsif cur_sec == section && k == key
+            return v
           end
-        elsif cur_sec == section && k == key
-          return v
         end
       end
     end
 
-    break if nl < 0
-    pos = pos + nl + 1
+    if p = nl
+      pos = pos + p + 1
+    else
+      break
+    end
   end
   ""
 end
 
-pub def get_raw(text: Str, section: Str, key: Str) -> Option[Str]
+pub def get_raw(text: StrView, section: StrView, key: StrView) -> Option[StrView]
   v = get_raw_inner(text, section, key)
   if v.empty? then None else Some(v) end
 end
 
-pub def has?(text: Str, section: Str, key: Str) -> Bool
+pub def has?(text: StrView, section: StrView, key: StrView) -> Bool
   !get_raw_inner(text, section, key).empty?
 end
 
-pub def get_str(text: Str, section: Str, key: Str) -> Option[String]
+pub def get_str(text: StrView, section: StrView, key: StrView) -> Option[String]
   raw = get_raw_inner(text, section, key)
   return None if raw.empty?
   Some(unquote(raw))
 end
 
-pub def get_i64(text: Str, section: Str, key: Str) -> Option[Int64]
+pub def get_i64(text: StrView, section: StrView, key: StrView) -> Option[Int64]
   v = strip_outer_quotes(get_raw_inner(text, section, key))
   return None if v.empty?
   parse_int_strict(v)
 end
 
-pub def get_f64(text: Str, section: Str, key: Str) -> Option[Float64]
+pub def get_f64(text: StrView, section: StrView, key: StrView) -> Option[Float64]
   v = strip_outer_quotes(get_raw_inner(text, section, key))
   return None if v.empty?
   if fv = parse_float_strict(v)
@@ -842,7 +867,7 @@ pub def get_f64(text: Str, section: Str, key: Str) -> Option[Float64]
   end
 end
 
-pub def get_bool(text: Str, section: Str, key: Str) -> Option[Bool]
+pub def get_bool(text: StrView, section: StrView, key: StrView) -> Option[Bool]
   v = strip_outer_quotes(get_raw_inner(text, section, key))
   return None if v.empty?
   if v.casecmp?("true") || v.casecmp?("yes") || v.casecmp?("on")
@@ -854,17 +879,17 @@ pub def get_bool(text: Str, section: Str, key: Str) -> Option[Bool]
   end
 end
 
-pub def get_list(text: Str, list_key: Str) -> Array[String]
+pub def get_list(text: StrView, list_key: StrView) -> Array[String]
   out = Array[String].new
   in_list = false
   key_indent = -1
   pos = 0
-  len = text.size.to_int
+  len = text.size
 
   while pos < len
     rest = text.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = (if nl < 0 then rest else rest.slice(0, nl) end).strip_suffix("\r")
+    nl = rest.find_char('\n')
+    raw_line = (if p = nl then rest.slice(0, p) else rest end).strip_suffix("\r")
     ind = count_indent(raw_line)
     line = strip_comment(raw_line)
 
@@ -876,60 +901,64 @@ pub def get_list(text: Str, list_key: Str) -> Array[String]
           break
         end
       else
-        colon = line.index_of(':')
-        if colon > 0
-          k = line.slice(0, colon).trim
-          v = line.slice(colon + 1, line.size).trim
-          if k == list_key
-            if v.starts_with?("[") && v.ends_with?("]") && v.size.to_int >= 2
-              inner = v.slice(1, v.size.to_int - 1).trim
-              if !inner.empty?
-                ilen = inner.size.to_int
-                i = 0
-                start = 0
-                in_dq = false
-                in_sq = false
-                while i <= ilen
-                  at_end = i == ilen
-                  is_sep = !at_end && !in_dq && !in_sq && inner.byte_at(i) == 44_u8
-                  if at_end || is_sep
-                    item = inner.slice(start, i).trim
-                    if !item.empty?
-                      out.push!(unquote(item))
+        if colon = line.find_char(':')
+          if colon > 0
+            k = line.slice(0, colon).trim
+            v = line.slice(colon + 1, line.size).trim
+            if k == list_key
+              if v.starts_with?("[") && v.ends_with?("]") && v.size >= 2
+                inner = v.slice(1, v.size - 1).trim
+                if !inner.empty?
+                  ilen = inner.size
+                  i = 0
+                  start = 0
+                  in_dq = false
+                  in_sq = false
+                  while i <= ilen
+                    at_end = i == ilen
+                    is_sep = !at_end && !in_dq && !in_sq && inner.byte_at(i) == 44_u8
+                    if at_end || is_sep
+                      item = inner.slice(start, i).trim
+                      if !item.empty?
+                        out.push!(unquote(item))
+                      end
+                      start = i + 1
+                    elsif !at_end
+                      b = inner.byte_at(i)
+                      if b == 92_u8 && in_dq && i + 1 < ilen
+                        i += 2
+                        next
+                      elsif b == 34_u8 && !in_sq
+                        in_dq = !in_dq
+                      elsif b == 39_u8 && !in_dq
+                        in_sq = !in_sq
+                      end
                     end
-                    start = i + 1
-                  elsif !at_end
-                    b = inner.byte_at(i)
-                    if b == 92_u8 && in_dq && i + 1 < ilen
-                      i += 2
-                      next
-                    elsif b == 34_u8 && !in_sq
-                      in_dq = !in_dq
-                    elsif b == 39_u8 && !in_dq
-                      in_sq = !in_sq
-                    end
+                    i += 1
                   end
-                  i += 1
                 end
+                return out
+              elsif v.empty?
+                in_list = true
+                key_indent = ind
               end
-              return out
-            elsif v.empty?
-              in_list = true
-              key_indent = ind
             end
           end
         end
       end
     end
 
-    break if nl < 0
-    pos = pos + nl + 1
+    if p = nl
+      pos = pos + p + 1
+    else
+      break
+    end
   end
   out
 end
 
 def build_path(keys: Array[String], count: Int64) -> String
-  buf = StringBuf.with_capacity(64)
+  mut buf = String.with_capacity(64)
   i = 0
   while i < count
     if i > 0
@@ -938,74 +967,75 @@ def build_path(keys: Array[String], count: Int64) -> String
     buf << keys[i]
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-pub def get_path(doc: Str, path: Str) -> Option[String]
+pub def get_path(doc: StrView, path: StrView) -> Option[String]
   stack_keys = Array[String].new
   stack_ind = Array[Int64].new
   depth = 0
   pos = 0
-  len = doc.size.to_int
+  len = doc.size
 
   while pos < len
     rest = doc.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = (if nl < 0 then rest else rest.slice(0, nl) end).strip_suffix("\r")
+    nl = rest.find_char('\n')
+    raw_line = (if p = nl then rest.slice(0, p) else rest end).strip_suffix("\r")
     ind = count_indent(raw_line)
     line = strip_comment(raw_line)
-    next_pos = if nl < 0 then len else pos + nl + 1 end
+    next_pos = if p = nl then pos + p + 1 else len end
 
     if !line.empty? && !line.starts_with?("-") && line != "---" && line != "..."
-      colon = line.index_of(':')
-      if colon > 0
-        k = line.slice(0, colon).trim
-        v = line.slice(colon + 1, line.size).trim
+      if colon = line.find_char(':')
+        if colon > 0
+          k = line.slice(0, colon).trim
+          v = line.slice(colon + 1, line.size).trim
 
-        while depth > 0 && stack_ind[depth - 1] >= ind
-          depth -= 1
-        end
-
-        if depth < stack_keys.size.to_int
-          stack_keys[depth] = k.to_string
-          stack_ind[depth] = ind
-        else
-          stack_keys.push!(k.to_string)
-          stack_ind.push!(ind)
-        end
-        depth += 1
-
-        cur_path = build_path(stack_keys, depth)
-        if cur_path == path
-          if is_block_scalar?(v)
-            return Some(read_block_scalar(doc, next_pos, ind, v))
-          elsif !v.empty?
-            return Some(unquote(v))
+          while depth > 0 && stack_ind[depth - 1] >= ind
+            depth -= 1
           end
-        end
 
-        if is_block_scalar?(v)
-          skip_pos = next_pos
-          while skip_pos < len
-            srest = doc.slice(skip_pos, len)
-            snl = srest.index_of('\n')
-            sraw = (if snl < 0 then srest else srest.slice(0, snl) end).strip_suffix("\r")
-            if !sraw.blank? && count_indent(sraw) <= ind
-              break
+          if depth < stack_keys.size.to_int
+            stack_keys[depth] = k.to_string
+            stack_ind[depth] = ind
+          else
+            stack_keys.push!(k.to_string)
+            stack_ind.push!(ind)
+          end
+          depth += 1
+
+          cur_path = build_path(stack_keys, depth)
+          if cur_path == path
+            if is_block_scalar?(v)
+              return Some(read_block_scalar(doc, next_pos, ind, v))
+            elsif !v.empty?
+              return Some(unquote(v))
             end
-            skip_pos = if snl < 0 then len else skip_pos + snl + 1 end
           end
-          pos = skip_pos
-          next
-        end
 
-        if !v.empty?
-          depth -= 1
+          if is_block_scalar?(v)
+            skip_pos = next_pos
+            while skip_pos < len
+              srest = doc.slice(skip_pos, len)
+              snl = srest.find_char('\n')
+              sraw = (if p = snl then srest.slice(0, p) else srest end).strip_suffix("\r")
+              if !sraw.blank? && count_indent(sraw) <= ind
+                break
+              end
+              skip_pos = if p = snl then skip_pos + p + 1 else len end
+            end
+            pos = skip_pos
+            next
+          end
+
+          if !v.empty?
+            depth -= 1
+          end
         end
       end
     end
 
-    break if nl < 0
+    break if nl.none?
     pos = next_pos
   end
   None
@@ -1016,42 +1046,42 @@ end
 # ============================================================
 
 pub struct YamlBuilder
-  buf: StringBuf
+  buf: String
 end
 
 impl YamlBuilder
   pub def new -> YamlBuilder
-    YamlBuilder.new(buf: StringBuf.with_capacity(128))
+    YamlBuilder.new(buf: String.with_capacity(128))
   end
 
-  pub def kv!(key: Str, val: Str)
+  pub def kv!(key: StrView, val: StrView)
     q = quote_safe(val)
     @buf << "#{key}: #{q}\n"
   end
 
-  pub def set_i64!(key: Str, val: Int64)
+  pub def set_i64!(key: StrView, val: Int64)
     @buf << "#{key}: #{val}\n"
   end
 
-  pub def set_bool!(key: Str, val: Bool)
+  pub def set_bool!(key: StrView, val: Bool)
     @buf << "#{key}: #{val}\n"
   end
 
-  pub def section!(name: Str)
+  pub def section!(name: StrView)
     @buf << "#{name}:\n"
   end
 
-  pub def nested_kv!(key: Str, val: Str)
+  pub def nested_kv!(key: StrView, val: StrView)
     q = quote_safe(val)
     @buf << "  #{key}: #{q}\n"
   end
 
-  pub def list_item!(val: Str)
+  pub def list_item!(val: StrView)
     q = quote_safe(val)
     @buf << "  - #{q}\n"
   end
 
   pub def build! -> String
-    @buf.freeze
+    @buf.clone
   end
 end

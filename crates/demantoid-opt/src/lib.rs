@@ -326,7 +326,7 @@ def shadowed_const(BASE: Int64) -> Int64
   BASE + 1
 end
 
-def string_fold() -> Str
+def string_fold() -> StrView
   "hello " + "world"
 end
 
@@ -1566,7 +1566,7 @@ def take_guard(take g: Guard) -> Int64
   g.fd
 end
 
-def mutate_via_shl(sb: StringBuf)
+def mutate_via_shl(mut sb: String)
   sb << "hi"
 end
 
@@ -1591,8 +1591,8 @@ end
 def main -> Int64
   g = Guard.new(fd: 7)
   _a = take_guard(take g)
-  sb = StringBuf.new
-  mutate_via_shl(sb)
+  mut sb = String.new
+  mutate_via_shl(mut sb)
   arr: Array[Int64] = [1, 2]
   mutate_paren_free(arr)
   _b = addr_of_not_const_prop

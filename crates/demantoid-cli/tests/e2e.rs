@@ -41,7 +41,7 @@ fn checks_all_62_std_modules() {
     let mut std_files = Vec::new();
     collect_dm_files_recursive(&root.join("std"), &mut std_files);
     std_files.sort();
-    assert_eq!(std_files.len(), 63, "expected 63 std/**/*.dm modules");
+    assert_eq!(std_files.len(), 65, "expected 65 std/**/*.dm modules");
 
     for f in std_files {
         let out = Command::new(&dm)
@@ -67,7 +67,7 @@ fn imports_all_62_std_modules_together_with_zero_collisions() {
     let mut std_files = Vec::new();
     collect_dm_files_recursive(&root.join("std"), &mut std_files);
     std_files.sort();
-    assert_eq!(std_files.len(), 63);
+    assert_eq!(std_files.len(), 65);
 
     let mut src = String::from("module TotalImportE2e\n\n");
     for f in &std_files {
@@ -569,7 +569,7 @@ fn dm_lsp_stdio_jsonrpc_e2e() {
         r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"demantoid","version":1,"text":"module LspOk\nimport std.math\ndef main -> Int64\n  abs_i64(-3)\nend\n"}}}}}}"#
     );
     let did_change_err = format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":2}},"contentChanges":[{{"text":"module LspBad\nstruct Bad\n  s: Str\nend\n"}}]}}}}"#
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":2}},"contentChanges":[{{"text":"module LspBad\nstruct Bad\n  s: StrView\nend\n"}}]}}}}"#
     );
     let shutdown = r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#;
     let exit = r#"{"jsonrpc":"2.0","method":"exit","params":null}"#;
@@ -1024,7 +1024,7 @@ struct NetCfg
   tls: Bool
 end
 
-def connect(host: Str, port: Int64 = 8080, retries: Int64 = 3) -> Int64
+def connect(host: StrView, port: Int64 = 8080, retries: Int64 = 3) -> Int64
   host.size.to_int + port + retries
 end
 
@@ -1538,7 +1538,7 @@ extern_spec("dm_rt")
   def rt_region_alloc(r: RawPtr, sz: Size, align: Size) -> RawPtr as "dm_region_alloc"
   def rt_region_free(r: RawPtr) as "dm_region_free"
   def rt_errno_to_kind(err: Int32) -> Int32 as "dm_os_errno_to_kind"
-  def rt_parse_f64(s: Str) -> Float64 as "dm_rt_str_parse_f64"
+  def rt_parse_f64(s: StrView) -> Float64 as "dm_rt_str_parse_f64"
 end
 
 def main -> Int64
@@ -1552,7 +1552,7 @@ def main -> Int64
 
   # 2. dm_rt_str_parse_f64 must not silently truncate floats longer than 127 bytes
   long_f = "0." + string.repeat("0", 140) + "5e141"
-  parsed_f = trusted(reason: "calling runtime f64 parser on valid Str") do
+  parsed_f = trusted(reason: "calling runtime f64 parser on valid StrView") do
     dm_rt.rt_parse_f64(long_f.as_str)
   end
   assert parsed_f > 4.9 && parsed_f < 5.1
@@ -1643,13 +1643,11 @@ fn regression_rust_runtime_c_abi_direct_unit_checks() {
 
 typedef struct { uint8_t raw[sizeof(void *) * 3]; } DmString;
 typedef struct { const char *ptr; size_t len; } DmStr;
-typedef struct { char *ptr; size_t len; size_t cap; } DmStringBuf;
 typedef struct { uint8_t *data; size_t len; size_t cap; size_t elem_size; } DmArray;
 typedef struct DmRegion DmRegion;
 
-DmStringBuf dm_strbuf_new(void);
-void dm_strbuf_push_char(DmStringBuf *b, int32_t ch);
-DmString dm_strbuf_freeze(DmStringBuf *b);
+void dm_rt_string_new(DmString *out);
+void dm_rt_string_push_char(DmString *s, int32_t ch);
 DmStr dm_string_as_str(const DmString *s);
 void dm_string_drop(DmString *s);
 int64_t dm_str_index_of_char(DmStr s, int32_t ch);
@@ -1674,14 +1672,14 @@ bool dm_sync_cond_wait_timeout_ms(void *cv, void *mu, int64_t timeout_ms);
 void dm_sync_cond_free(void *p);
 
 int main(void) {
-    /* 1. dm_strbuf_push_char UTF-8 encoding + invalid surrogate replacement */
-    DmStringBuf sb = dm_strbuf_new();
-    dm_strbuf_push_char(&sb, 'A');
-    dm_strbuf_push_char(&sb, 0x00E9);   /* é (2 bytes) */
-    dm_strbuf_push_char(&sb, 0x2014);   /* — (3 bytes) */
-    dm_strbuf_push_char(&sb, 0x1F600);  /* 😀 (4 bytes) */
-    dm_strbuf_push_char(&sb, 0xD800);   /* invalid surrogate -> U+FFFD */
-    DmString s = dm_strbuf_freeze(&sb);
+    /* 1. dm_rt_string_push_char UTF-8 encoding + invalid surrogate replacement */
+    DmString s;
+    dm_rt_string_new(&s);
+    dm_rt_string_push_char(&s, 'A');
+    dm_rt_string_push_char(&s, 0x00E9);   /* é (2 bytes) */
+    dm_rt_string_push_char(&s, 0x2014);   /* — (3 bytes) */
+    dm_rt_string_push_char(&s, 0x1F600);  /* 😀 (4 bytes) */
+    dm_rt_string_push_char(&s, 0xD800);   /* invalid surrogate -> U+FFFD */
     DmStr v = dm_string_as_str(&s);
     const char expected[] = "A\xC3\xA9\xE2\x80\x94\xF0\x9F\x98\x80\xEF\xBF\xBD";
     assert(v.len == sizeof(expected) - 1);
@@ -2329,21 +2327,21 @@ extend Int64
 end
 
 #[cfg(all(unix, not(os = "macos")))]
-def linux_like_tag -> Str
+def linux_like_tag -> StrView
   "linux_like"
 end
 
 #[cfg(os = "macos")]
-def linux_like_tag -> Str
+def linux_like_tag -> StrView
   "macos"
 end
 
 #[cfg(windows)]
-def linux_like_tag -> Str
+def linux_like_tag -> StrView
   "windows"
 end
 
-def stmt_cfg_pick -> Str
+def stmt_cfg_pick -> StrView
   #[cfg(windows)]
   return 12345
   #[cfg(unix)]
@@ -2577,7 +2575,7 @@ pub def label -> Int64
 end
 
 #[cfg(unix)]
-pub def label -> Str
+pub def label -> StrView
   "unix_imported_ok"
 end
 "#;
@@ -2585,7 +2583,7 @@ end
 import plat_helper
 
 def main -> Int64
-  msg: Str = plat_helper.label
+  msg: StrView = plat_helper.label
   puts msg
   0
 end
@@ -2697,12 +2695,12 @@ def make_adder(use_ten: Bool) -> Fn(Int64) -> Int64
   end
 end
 
-def describe(title: Str, body: Fn() -> Unit) -> Unit
+def describe(title: StrView, body: Fn() -> Unit) -> Unit
   puts "suite:#{title}"
   body()
 end
 
-def it(name: Str, body: Fn() -> Unit) -> Unit
+def it(name: StrView, body: Fn() -> Unit) -> Unit
   body()
   puts "spec:#{name}"
 end
@@ -3010,7 +3008,7 @@ def test_only_broken -> Int64
 end
 
 #[cfg(not(test))]
-def mode_tag -> Str = "prod"
+def mode_tag -> StrView = "prod"
 
 def main -> Int64
   puts mode_tag
@@ -3180,4 +3178,66 @@ end
     assert_eq!(out.trim(), "MOD_QUAL_ARR_OK:7:52");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_vendor_neutral_gpu_llm_verified_and_run() {
+    let root = repo_root();
+    let dm = dm_bin();
+    let demo = root.join("examples").join("gpu_llm_demo.dm");
+
+    // 1. Formal verification must pass (`verifier=PASS`)
+    let ver = Command::new(&dm)
+        .current_dir(&root)
+        .args(["verify", demo.to_str().unwrap()])
+        .output()
+        .expect("dm verify gpu_llm_demo.dm");
+    assert!(
+        ver.status.success(),
+        "dm verify failed:\n{}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    let ver_out = String::from_utf8_lossy(&ver.stdout);
+    assert!(
+        ver_out.contains("verifier=PASS"),
+        "expected verifier=PASS, got:\n{ver_out}"
+    );
+
+    // 2. Run on active hardware GPU (or automatic CPU fallback)
+    let run_gpu = Command::new(&dm)
+        .current_dir(&root)
+        .args(["run", "--verified", demo.to_str().unwrap()])
+        .output()
+        .expect("dm run gpu_llm_demo.dm");
+    assert!(
+        run_gpu.status.success(),
+        "dm run gpu failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_gpu.stdout),
+        String::from_utf8_lossy(&run_gpu.stderr)
+    );
+    let gpu_stdout = String::from_utf8_lossy(&run_gpu.stdout);
+    assert!(
+        gpu_stdout.contains("PASS: GPU LLM Demo verified and executed cleanly!"),
+        "unexpected gpu stdout:\n{gpu_stdout}"
+    );
+
+    // 3. Run in explicit CPU fallback mode and confirm identical results
+    let run_cpu = Command::new(&dm)
+        .current_dir(&root)
+        .env("DEMANTOID_GPU_BACKEND", "cpu")
+        .args(["run", "--verified", demo.to_str().unwrap()])
+        .output()
+        .expect("dm run gpu_llm_demo.dm cpu fallback");
+    assert!(
+        run_cpu.status.success(),
+        "dm run cpu fallback failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_cpu.stdout),
+        String::from_utf8_lossy(&run_cpu.stderr)
+    );
+    let cpu_stdout = String::from_utf8_lossy(&run_cpu.stdout);
+    assert!(
+        cpu_stdout.contains("Host CPU SIMD Fallback")
+            && cpu_stdout.contains("PASS: GPU LLM Demo verified and executed cleanly!"),
+        "unexpected cpu fallback stdout:\n{cpu_stdout}"
+    );
 }

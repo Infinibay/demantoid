@@ -172,22 +172,13 @@ end
 # Internal Bitwise & Formatting Helpers
 # ============================================================================
 
-def rotr32(x: UInt32, n: UInt32) -> UInt32
-  (x >> n) | (x << (32_u32 - n))
-end
+def rotr32(x: UInt32, n: UInt32) -> UInt32 = x.rotr(n)
 
-def rotl32(x: UInt32, n: UInt32) -> UInt32
-  (x << n) | (x >> (32_u32 - n))
-end
+def rotl32(x: UInt32, n: UInt32) -> UInt32 = x.rotl(n)
 
-def rotr64(x: UInt64, n: UInt64) -> UInt64
-  (x >> n) | (x << (64_u64 - n))
-end
+def rotr64(x: UInt64, n: UInt64) -> UInt64 = x.rotr(n)
 
-def rotl64(x: UInt64, n: UInt64) -> UInt64
-  return x if n == 0_u64
-  (x << n) | (x >> (64_u64 - n))
-end
+def rotl64(x: UInt64, n: UInt64) -> UInt64 = x.rotl(n)
 
 def hex_nibble_lower(n: UInt32) -> UInt8
   v = (n & 15_u32).to_u8
@@ -196,7 +187,7 @@ end
 
 pub def bytes_to_hex(data: Bytes) -> String
   n = data.size.to_int
-  buf = StringBuf.with_capacity((n * 2).to_u64)
+  mut buf = String.with_capacity(n * 2)
   i = 0
   while i < n
     b = data.byte_at(i).to_u32
@@ -204,11 +195,11 @@ pub def bytes_to_hex(data: Bytes) -> String
     buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 pub def fixed16_to_hex(d: FixedArray[UInt8, 16]) -> String
-  buf = StringBuf.with_capacity(32)
+  mut buf = String.with_capacity(32)
   i = 0
   while i < 16
     b = d[i].to_u32
@@ -216,11 +207,11 @@ pub def fixed16_to_hex(d: FixedArray[UInt8, 16]) -> String
     buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 pub def fixed20_to_hex(d: FixedArray[UInt8, 20]) -> String
-  buf = StringBuf.with_capacity(40)
+  mut buf = String.with_capacity(40)
   i = 0
   while i < 20
     b = d[i].to_u32
@@ -228,11 +219,11 @@ pub def fixed20_to_hex(d: FixedArray[UInt8, 20]) -> String
     buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 pub def fixed32_to_hex(d: FixedArray[UInt8, 32]) -> String
-  buf = StringBuf.with_capacity(64)
+  mut buf = String.with_capacity(64)
   i = 0
   while i < 32
     b = d[i].to_u32
@@ -240,11 +231,11 @@ pub def fixed32_to_hex(d: FixedArray[UInt8, 32]) -> String
     buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 pub def fixed64_to_hex(d: FixedArray[UInt8, 64]) -> String
-  buf = StringBuf.with_capacity(128)
+  mut buf = String.with_capacity(128)
   i = 0
   while i < 64
     b = d[i].to_u32
@@ -252,7 +243,7 @@ pub def fixed64_to_hex(d: FixedArray[UInt8, 64]) -> String
     buf.push_byte!(hex_nibble_lower(b & 15_u32))
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 def le32_fixed12(data: FixedArray[UInt8, 12], off: Int64) -> UInt32
@@ -409,66 +400,107 @@ def sha256_compress_words!(mut ctx: Sha256Ctx)
   while i < 64
     w15 = ctx.w[i - 15]
     w2  = ctx.w[i - 2]
-    s0 = ((w15 >> 7_u32) | (w15 << 25_u32)) ^ ((w15 >> 18_u32) | (w15 << 14_u32)) ^ (w15 >> 3_u32)
-    s1 = ((w2 >> 17_u32) | (w2 << 15_u32)) ^ ((w2 >> 19_u32) | (w2 << 13_u32)) ^ (w2 >> 10_u32)
+    s0 = w15.rotr(7_u32) ^ w15.rotr(18_u32) ^ (w15 >> 3_u32)
+    s1 = w2.rotr(17_u32) ^ w2.rotr(19_u32) ^ (w2 >> 10_u32)
     ctx.w[i] = ctx.w[i - 16] + s0 + ctx.w[i - 7] + s1
     i += 1
   end
 
-  a = ctx.h[0]
-  b = ctx.h[1]
-  c = ctx.h[2]
-  d = ctx.h[3]
-  e = ctx.h[4]
-  f = ctx.h[5]
-  g = ctx.h[6]
-  hh = ctx.h[7]
+  dispatch cpu
+    when x86_64("sha")
+      s0_arr: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
+      s0_arr[0] = ctx.h[5]
+      s0_arr[1] = ctx.h[4]
+      s0_arr[2] = ctx.h[1]
+      s0_arr[3] = ctx.h[0]
+      s1_arr: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
+      s1_arr[0] = ctx.h[7]
+      s1_arr[1] = ctx.h[6]
+      s1_arr[2] = ctx.h[3]
+      s1_arr[3] = ctx.h[2]
+      abef = u32x4.from_array(s0_arr)
+      cdgh = u32x4.from_array(s1_arr)
+      wk_arr: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
+      r = 0
+      while r < 64
+        wk_arr[0] = ctx.w[r] + ctx.k[r]
+        wk_arr[1] = ctx.w[r + 1] + ctx.k[r + 1]
+        wk_arr[2] = ctx.w[r + 2] + ctx.k[r + 2]
+        wk_arr[3] = ctx.w[r + 3] + ctx.k[r + 3]
+        msg0 = u32x4.from_array(wk_arr)
+        cdgh = CryptoHw.sha256_rnds2(cdgh, abef, msg0)
+        wk_arr[0] = wk_arr[2]
+        wk_arr[1] = wk_arr[3]
+        msg1 = u32x4.from_array(wk_arr)
+        abef = CryptoHw.sha256_rnds2(abef, cdgh, msg1)
+        r += 4
+      end
+      f0 = abef.to_array
+      f1 = cdgh.to_array
+      ctx.h[0] = ctx.h[0] + f0[3]
+      ctx.h[1] = ctx.h[1] + f0[2]
+      ctx.h[2] = ctx.h[2] + f1[3]
+      ctx.h[3] = ctx.h[3] + f1[2]
+      ctx.h[4] = ctx.h[4] + f0[1]
+      ctx.h[5] = ctx.h[5] + f0[0]
+      ctx.h[6] = ctx.h[6] + f1[1]
+      ctx.h[7] = ctx.h[7] + f1[0]
+    else
+      a = ctx.h[0]
+      b = ctx.h[1]
+      c = ctx.h[2]
+      d = ctx.h[3]
+      e = ctx.h[4]
+      f = ctx.h[5]
+      g = ctx.h[6]
+      hh = ctx.h[7]
 
-  i = 0
-  while i < 64
-    t1 = hh + (((e >> 6_u32) | (e << 26_u32)) ^ ((e >> 11_u32) | (e << 21_u32)) ^ ((e >> 25_u32) | (e << 7_u32))) + (g ^ (e & (f ^ g))) + ctx.k[i] + ctx.w[i]
-    d = d + t1
-    hh = t1 + (((a >> 2_u32) | (a << 30_u32)) ^ ((a >> 13_u32) | (a << 19_u32)) ^ ((a >> 22_u32) | (a << 10_u32))) + ((a & b) | (c & (a | b)))
+      j = 0
+      while j < 64
+        t1 = hh + (e.rotr(6_u32) ^ e.rotr(11_u32) ^ e.rotr(25_u32)) + (g ^ (e & (f ^ g))) + ctx.k[j] + ctx.w[j]
+        d = d + t1
+        hh = t1 + (a.rotr(2_u32) ^ a.rotr(13_u32) ^ a.rotr(22_u32)) + ((a & b) | (c & (a | b)))
 
-    t1 = g + (((d >> 6_u32) | (d << 26_u32)) ^ ((d >> 11_u32) | (d << 21_u32)) ^ ((d >> 25_u32) | (d << 7_u32))) + (f ^ (d & (e ^ f))) + ctx.k[i + 1] + ctx.w[i + 1]
-    c = c + t1
-    g = t1 + (((hh >> 2_u32) | (hh << 30_u32)) ^ ((hh >> 13_u32) | (hh << 19_u32)) ^ ((hh >> 22_u32) | (hh << 10_u32))) + ((hh & a) | (b & (hh | a)))
+        t1 = g + (d.rotr(6_u32) ^ d.rotr(11_u32) ^ d.rotr(25_u32)) + (f ^ (d & (e ^ f))) + ctx.k[j + 1] + ctx.w[j + 1]
+        c = c + t1
+        g = t1 + (hh.rotr(2_u32) ^ hh.rotr(13_u32) ^ hh.rotr(22_u32)) + ((hh & a) | (b & (hh | a)))
 
-    t1 = f + (((c >> 6_u32) | (c << 26_u32)) ^ ((c >> 11_u32) | (c << 21_u32)) ^ ((c >> 25_u32) | (c << 7_u32))) + (e ^ (c & (d ^ e))) + ctx.k[i + 2] + ctx.w[i + 2]
-    b = b + t1
-    f = t1 + (((g >> 2_u32) | (g << 30_u32)) ^ ((g >> 13_u32) | (g << 19_u32)) ^ ((g >> 22_u32) | (g << 10_u32))) + ((g & hh) | (a & (g | hh)))
+        t1 = f + (c.rotr(6_u32) ^ c.rotr(11_u32) ^ c.rotr(25_u32)) + (e ^ (c & (d ^ e))) + ctx.k[j + 2] + ctx.w[j + 2]
+        b = b + t1
+        f = t1 + (g.rotr(2_u32) ^ g.rotr(13_u32) ^ g.rotr(22_u32)) + ((g & hh) | (a & (g | hh)))
 
-    t1 = e + (((b >> 6_u32) | (b << 26_u32)) ^ ((b >> 11_u32) | (b << 21_u32)) ^ ((b >> 25_u32) | (b << 7_u32))) + (d ^ (b & (c ^ d))) + ctx.k[i + 3] + ctx.w[i + 3]
-    a = a + t1
-    e = t1 + (((f >> 2_u32) | (f << 30_u32)) ^ ((f >> 13_u32) | (f << 19_u32)) ^ ((f >> 22_u32) | (f << 10_u32))) + ((f & g) | (hh & (f | g)))
+        t1 = e + (b.rotr(6_u32) ^ b.rotr(11_u32) ^ b.rotr(25_u32)) + (d ^ (b & (c ^ d))) + ctx.k[j + 3] + ctx.w[j + 3]
+        a = a + t1
+        e = t1 + (f.rotr(2_u32) ^ f.rotr(13_u32) ^ f.rotr(22_u32)) + ((f & g) | (hh & (f | g)))
 
-    t1 = d + (((a >> 6_u32) | (a << 26_u32)) ^ ((a >> 11_u32) | (a << 21_u32)) ^ ((a >> 25_u32) | (a << 7_u32))) + (c ^ (a & (b ^ c))) + ctx.k[i + 4] + ctx.w[i + 4]
-    hh = hh + t1
-    d = t1 + (((e >> 2_u32) | (e << 30_u32)) ^ ((e >> 13_u32) | (e << 19_u32)) ^ ((e >> 22_u32) | (e << 10_u32))) + ((e & f) | (g & (e | f)))
+        t1 = d + (a.rotr(6_u32) ^ a.rotr(11_u32) ^ a.rotr(25_u32)) + (c ^ (a & (b ^ c))) + ctx.k[j + 4] + ctx.w[j + 4]
+        hh = hh + t1
+        d = t1 + (e.rotr(2_u32) ^ e.rotr(13_u32) ^ e.rotr(22_u32)) + ((e & f) | (g & (e | f)))
 
-    t1 = c + (((hh >> 6_u32) | (hh << 26_u32)) ^ ((hh >> 11_u32) | (hh << 21_u32)) ^ ((hh >> 25_u32) | (hh << 7_u32))) + (b ^ (hh & (a ^ b))) + ctx.k[i + 5] + ctx.w[i + 5]
-    g = g + t1
-    c = t1 + (((d >> 2_u32) | (d << 30_u32)) ^ ((d >> 13_u32) | (d << 19_u32)) ^ ((d >> 22_u32) | (d << 10_u32))) + ((d & e) | (f & (d | e)))
+        t1 = c + (hh.rotr(6_u32) ^ hh.rotr(11_u32) ^ hh.rotr(25_u32)) + (b ^ (hh & (a ^ b))) + ctx.k[j + 5] + ctx.w[j + 5]
+        g = g + t1
+        c = t1 + (d.rotr(2_u32) ^ d.rotr(13_u32) ^ d.rotr(22_u32)) + ((d & e) | (f & (d | e)))
 
-    t1 = b + (((g >> 6_u32) | (g << 26_u32)) ^ ((g >> 11_u32) | (g << 21_u32)) ^ ((g >> 25_u32) | (g << 7_u32))) + (a ^ (g & (hh ^ a))) + ctx.k[i + 6] + ctx.w[i + 6]
-    f = f + t1
-    b = t1 + (((c >> 2_u32) | (c << 30_u32)) ^ ((c >> 13_u32) | (c << 19_u32)) ^ ((c >> 22_u32) | (c << 10_u32))) + ((c & d) | (e & (c | d)))
+        t1 = b + (g.rotr(6_u32) ^ g.rotr(11_u32) ^ g.rotr(25_u32)) + (a ^ (g & (hh ^ a))) + ctx.k[j + 6] + ctx.w[j + 6]
+        f = f + t1
+        b = t1 + (c.rotr(2_u32) ^ c.rotr(13_u32) ^ c.rotr(22_u32)) + ((c & d) | (e & (c | d)))
 
-    t1 = a + (((f >> 6_u32) | (f << 26_u32)) ^ ((f >> 11_u32) | (f << 21_u32)) ^ ((f >> 25_u32) | (f << 7_u32))) + (hh ^ (f & (g ^ hh))) + ctx.k[i + 7] + ctx.w[i + 7]
-    e = e + t1
-    a = t1 + (((b >> 2_u32) | (b << 30_u32)) ^ ((b >> 13_u32) | (b << 19_u32)) ^ ((b >> 22_u32) | (b << 10_u32))) + ((b & c) | (d & (b | c)))
+        t1 = a + (f.rotr(6_u32) ^ f.rotr(11_u32) ^ f.rotr(25_u32)) + (hh ^ (f & (g ^ hh))) + ctx.k[j + 7] + ctx.w[j + 7]
+        e = e + t1
+        a = t1 + (b.rotr(2_u32) ^ b.rotr(13_u32) ^ b.rotr(22_u32)) + ((b & c) | (d & (b | c)))
 
-    i += 8
+        j += 8
+      end
+
+      ctx.h[0] = ctx.h[0] + a
+      ctx.h[1] = ctx.h[1] + b
+      ctx.h[2] = ctx.h[2] + c
+      ctx.h[3] = ctx.h[3] + d
+      ctx.h[4] = ctx.h[4] + e
+      ctx.h[5] = ctx.h[5] + f
+      ctx.h[6] = ctx.h[6] + g
+      ctx.h[7] = ctx.h[7] + hh
   end
-
-  ctx.h[0] = ctx.h[0] + a
-  ctx.h[1] = ctx.h[1] + b
-  ctx.h[2] = ctx.h[2] + c
-  ctx.h[3] = ctx.h[3] + d
-  ctx.h[4] = ctx.h[4] + e
-  ctx.h[5] = ctx.h[5] + f
-  ctx.h[6] = ctx.h[6] + g
-  ctx.h[7] = ctx.h[7] + hh
 end
 
 def sha256_compress!(mut ctx: Sha256Ctx)
@@ -515,20 +547,105 @@ def sha256_update_bytes!(mut ctx: Sha256Ctx, data: Bytes)
     end
   end
 
-  while i + 64 <= len
-    wi = 0
-    off = i
-    while wi < 16
-      b0 = data.byte_at(off).to_u32
-      b1 = data.byte_at(off + 1).to_u32
-      b2 = data.byte_at(off + 2).to_u32
-      b3 = data.byte_at(off + 3).to_u32
-      ctx.w[wi] = (b0 << 24_u32) | (b1 << 16_u32) | (b2 << 8_u32) | b3
-      off += 4
-      wi += 1
+  if i + 64 <= len
+    p = data.as_ptr
+    dispatch cpu
+      when x86_64("sha")
+        s0_arr: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
+        s1_arr: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
+        wk_arr: FixedArray[UInt32, 4] = FixedArray.filled(0_u32)
+        while i + 64 <= len
+          c0 = u32x4.load(p, i).to_array
+          c1 = u32x4.load(p, i + 16).to_array
+          c2 = u32x4.load(p, i + 32).to_array
+          c3 = u32x4.load(p, i + 48).to_array
+          ctx.w[0]  = Bits.bswap32(c0[0])
+          ctx.w[1]  = Bits.bswap32(c0[1])
+          ctx.w[2]  = Bits.bswap32(c0[2])
+          ctx.w[3]  = Bits.bswap32(c0[3])
+          ctx.w[4]  = Bits.bswap32(c1[0])
+          ctx.w[5]  = Bits.bswap32(c1[1])
+          ctx.w[6]  = Bits.bswap32(c1[2])
+          ctx.w[7]  = Bits.bswap32(c1[3])
+          ctx.w[8]  = Bits.bswap32(c2[0])
+          ctx.w[9]  = Bits.bswap32(c2[1])
+          ctx.w[10] = Bits.bswap32(c2[2])
+          ctx.w[11] = Bits.bswap32(c2[3])
+          ctx.w[12] = Bits.bswap32(c3[0])
+          ctx.w[13] = Bits.bswap32(c3[1])
+          ctx.w[14] = Bits.bswap32(c3[2])
+          ctx.w[15] = Bits.bswap32(c3[3])
+          k = 16
+          while k < 64
+            w15 = ctx.w[k - 15]
+            w2  = ctx.w[k - 2]
+            s0 = w15.rotr(7_u32) ^ w15.rotr(18_u32) ^ (w15 >> 3_u32)
+            s1 = w2.rotr(17_u32) ^ w2.rotr(19_u32) ^ (w2 >> 10_u32)
+            ctx.w[k] = ctx.w[k - 16] + s0 + ctx.w[k - 7] + s1
+            k += 1
+          end
+          s0_arr[0] = ctx.h[5]
+          s0_arr[1] = ctx.h[4]
+          s0_arr[2] = ctx.h[1]
+          s0_arr[3] = ctx.h[0]
+          s1_arr[0] = ctx.h[7]
+          s1_arr[1] = ctx.h[6]
+          s1_arr[2] = ctx.h[3]
+          s1_arr[3] = ctx.h[2]
+          abef = u32x4.from_array(s0_arr)
+          cdgh = u32x4.from_array(s1_arr)
+          r = 0
+          while r < 64
+            wk_arr[0] = ctx.w[r] + ctx.k[r]
+            wk_arr[1] = ctx.w[r + 1] + ctx.k[r + 1]
+            wk_arr[2] = ctx.w[r + 2] + ctx.k[r + 2]
+            wk_arr[3] = ctx.w[r + 3] + ctx.k[r + 3]
+            msg0 = u32x4.from_array(wk_arr)
+            cdgh = CryptoHw.sha256_rnds2(cdgh, abef, msg0)
+            wk_arr[0] = wk_arr[2]
+            wk_arr[1] = wk_arr[3]
+            msg1 = u32x4.from_array(wk_arr)
+            abef = CryptoHw.sha256_rnds2(abef, cdgh, msg1)
+            r += 4
+          end
+          f0 = abef.to_array
+          f1 = cdgh.to_array
+          ctx.h[0] = ctx.h[0] + f0[3]
+          ctx.h[1] = ctx.h[1] + f0[2]
+          ctx.h[2] = ctx.h[2] + f1[3]
+          ctx.h[3] = ctx.h[3] + f1[2]
+          ctx.h[4] = ctx.h[4] + f0[1]
+          ctx.h[5] = ctx.h[5] + f0[0]
+          ctx.h[6] = ctx.h[6] + f1[1]
+          ctx.h[7] = ctx.h[7] + f1[0]
+          i += 64
+        end
+      else
+        while i + 64 <= len
+          c0 = u32x4.load(p, i).to_array
+          c1 = u32x4.load(p, i + 16).to_array
+          c2 = u32x4.load(p, i + 32).to_array
+          c3 = u32x4.load(p, i + 48).to_array
+          ctx.w[0]  = Bits.bswap32(c0[0])
+          ctx.w[1]  = Bits.bswap32(c0[1])
+          ctx.w[2]  = Bits.bswap32(c0[2])
+          ctx.w[3]  = Bits.bswap32(c0[3])
+          ctx.w[4]  = Bits.bswap32(c1[0])
+          ctx.w[5]  = Bits.bswap32(c1[1])
+          ctx.w[6]  = Bits.bswap32(c1[2])
+          ctx.w[7]  = Bits.bswap32(c1[3])
+          ctx.w[8]  = Bits.bswap32(c2[0])
+          ctx.w[9]  = Bits.bswap32(c2[1])
+          ctx.w[10] = Bits.bswap32(c2[2])
+          ctx.w[11] = Bits.bswap32(c2[3])
+          ctx.w[12] = Bits.bswap32(c3[0])
+          ctx.w[13] = Bits.bswap32(c3[1])
+          ctx.w[14] = Bits.bswap32(c3[2])
+          ctx.w[15] = Bits.bswap32(c3[3])
+          sha256_compress_words!(mut ctx)
+          i += 64
+        end
     end
-    sha256_compress_words!(mut ctx)
-    i += 64
   end
 
   bl = ctx.blk_len
@@ -597,7 +714,7 @@ impl Sha256Hasher
     sha256_update_bytes!(mut @ctx, data)
   end
 
-  pub def update_str!(s: Str)
+  pub def update_str!(s: StrView)
     sha256_update_bytes!(mut @ctx, s.as_bytes)
   end
 
@@ -936,7 +1053,7 @@ impl Sha512Hasher
     sha512_update_bytes!(mut @ctx, data)
   end
 
-  pub def update_str!(s: Str)
+  pub def update_str!(s: StrView)
     sha512_update_bytes!(mut @ctx, s.as_bytes)
   end
 
@@ -1113,7 +1230,7 @@ impl Sha1Hasher
     sha1_update_bytes!(mut @ctx, data)
   end
 
-  pub def update_str!(s: Str)
+  pub def update_str!(s: StrView)
     sha1_update_bytes!(mut @ctx, s.as_bytes)
   end
 
@@ -1341,7 +1458,7 @@ impl Blake2sHasher
     blake2s_update_bytes!(mut @ctx, data)
   end
 
-  pub def update_str!(s: Str)
+  pub def update_str!(s: StrView)
     blake2s_update_bytes!(mut @ctx, s.as_bytes)
   end
 
@@ -1551,7 +1668,7 @@ impl Sha3_256Hasher
     sha3_update_bytes!(mut @ctx, data)
   end
 
-  pub def update_str!(s: Str)
+  pub def update_str!(s: StrView)
     sha3_update_bytes!(mut @ctx, s.as_bytes)
   end
 
@@ -2389,44 +2506,75 @@ def aes_add_round_key!(mut s: FixedArray[UInt8, 16], rk: FixedArray[UInt32, 60],
   end
 end
 
-def aes_rk_vec(rk: FixedArray[UInt32, 60], round: Int64) -> u8x16
-  bytes: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-  c = 0
-  while c < 4
-    w = rk[round * 4 + c]
-    off = c * 4
-    bytes[off]     = ((w >> 24_u32) & 255_u32).to_u8
-    bytes[off + 1] = ((w >> 16_u32) & 255_u32).to_u8
-    bytes[off + 2] = ((w >> 8_u32) & 255_u32).to_u8
-    bytes[off + 3] = (w & 255_u32).to_u8
-    c += 1
+def aes256_expand_key_bytes(rk: FixedArray[UInt32, 60]) -> FixedArray[UInt8, 240]
+  out: FixedArray[UInt8, 240] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 60
+    w = rk[i]
+    off = i * 4
+    out[off]     = ((w >> 24_u32) & 255_u32).to_u8
+    out[off + 1] = ((w >> 16_u32) & 255_u32).to_u8
+    out[off + 2] = ((w >> 8_u32) & 255_u32).to_u8
+    out[off + 3] = (w & 255_u32).to_u8
+    i += 1
   end
-  u8x16.from_array(bytes)
+  out
 end
 
-def aes256_encrypt_block(rk: FixedArray[UInt32, 60], inp: FixedArray[UInt8, 16]) -> FixedArray[UInt8, 16]
+def zeroize_u8_240!(mut buf: FixedArray[UInt8, 240])
+  trusted(reason: "dm_crypto_zeroize scrubs 240-byte AES-256 byte round key table via volatile writes") do
+    CryptoRt.rt_crypto_zeroize(Mem.addr_of(mut buf), 240)
+  end
+end
+
+def aes256_encrypt_block_fast(rk: FixedArray[UInt32, 60], rkb: FixedArray[UInt8, 240], inp: FixedArray[UInt8, 16]) -> FixedArray[UInt8, 16]
   dispatch cpu
     when x86_64("aes")
-      st = u8x16.from_array(inp) ^ aes_rk_vec(rk, 0)
-      r = 1
-      while r <= 13
-        st = CryptoHw.aes_enc_round(st, aes_rk_vec(rk, r))
-        r += 1
-      end
-      st = CryptoHw.aes_enc_last(st, aes_rk_vec(rk, 14))
+      p = Mem.addr_of(rkb)
+      st = u8x16.from_array(inp) ^ u8x16.load(p, 0)
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 16))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 32))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 48))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 64))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 80))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 96))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 112))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 128))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 144))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 160))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 176))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 192))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 208))
+      st = CryptoHw.aes_enc_last(st, u8x16.load(p, 224))
       st.to_array
     when aarch64("aes")
-      st = u8x16.from_array(inp) ^ aes_rk_vec(rk, 0)
-      r = 1
-      while r <= 13
-        st = CryptoHw.aes_enc_round(st, aes_rk_vec(rk, r))
-        r += 1
-      end
-      st = CryptoHw.aes_enc_last(st, aes_rk_vec(rk, 14))
+      p = Mem.addr_of(rkb)
+      st = u8x16.from_array(inp) ^ u8x16.load(p, 0)
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 16))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 32))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 48))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 64))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 80))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 96))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 112))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 128))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 144))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 160))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 176))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 192))
+      st = CryptoHw.aes_enc_round(st, u8x16.load(p, 208))
+      st = CryptoHw.aes_enc_last(st, u8x16.load(p, 224))
       st.to_array
     else
       aes256_encrypt_block_sw(rk, inp)
   end
+end
+
+def aes256_encrypt_block(rk: FixedArray[UInt32, 60], inp: FixedArray[UInt8, 16]) -> FixedArray[UInt8, 16]
+  rkb = aes256_expand_key_bytes(rk)
+  out = aes256_encrypt_block_fast(rk, rkb, inp)
+  zeroize_u8_240!(mut rkb)
+  out
 end
 
 def aes256_encrypt_block_sw(rk: FixedArray[UInt32, 60], inp: FixedArray[UInt8, 16]) -> FixedArray[UInt8, 16]
@@ -2486,13 +2634,14 @@ def aes256_encrypt_block_sw(rk: FixedArray[UInt32, 60], inp: FixedArray[UInt8, 1
   s
 end
 
+#[align(16)]
 struct GcmState
   hi: UInt64
   lo: UInt64
 end
 
-# Constant-time GF(2^128) multiplication (NIST SP 800-38D Algorithm 1)
-def ghash_mul(x: GcmState, y: GcmState) -> GcmState
+# Constant-time GF(2^128) multiplication (NIST SP 800-38D Algorithm 1) — portable fallback
+def ghash_mul_sw(x: GcmState, y: GcmState) -> GcmState
   z_hi: UInt64 = 0_u64
   z_lo: UInt64 = 0_u64
   v_hi = y.hi
@@ -2517,26 +2666,190 @@ def ghash_mul(x: GcmState, y: GcmState) -> GcmState
   GcmState.new(hi: z_hi, lo: z_lo)
 end
 
+# Hardware-accelerated GF(2^128) GHASH multiply (`PCLMULQDQ` on x86_64, `PMULL` on ARM64 via `dispatch cpu`),
+# using Karatsuba 3-CLMUL + 2-CLMUL reduction mod x^128 + x^7 + x^2 + x + 1.
+def ghash_mul(x: GcmState, y: GcmState) -> GcmState
+  dispatch cpu
+    when x86_64("pclmulqdq")
+      a0 = x.hi.bit_reverse
+      a1 = x.lo.bit_reverse
+      b0 = y.hi.bit_reverse
+      b1 = y.lo.bit_reverse
+      p0 = CryptoHw.clmul64(a0, b0)
+      p2 = CryptoHw.clmul64(a1, b1)
+      p1 = CryptoHw.clmul64(a0 ^ a1, b0 ^ b1) ^ p0 ^ p2
+      c0 = p0.to_u64
+      c1 = (p0 >> 64_u128).to_u64 ^ p1.to_u64
+      c2 = (p1 >> 64_u128).to_u64 ^ p2.to_u64
+      c3 = (p2 >> 64_u128).to_u64
+      r3 = CryptoHw.clmul64(c3, 0x87_u64)
+      c1 = c1 ^ r3.to_u64
+      c2 = c2 ^ (r3 >> 64_u128).to_u64
+      r2 = CryptoHw.clmul64(c2, 0x87_u64)
+      c0 = c0 ^ r2.to_u64
+      c1 = c1 ^ (r2 >> 64_u128).to_u64
+      GcmState.new(hi: c0.bit_reverse, lo: c1.bit_reverse)
+    when aarch64("pmull")
+      a0 = x.hi.bit_reverse
+      a1 = x.lo.bit_reverse
+      b0 = y.hi.bit_reverse
+      b1 = y.lo.bit_reverse
+      p0 = CryptoHw.clmul64(a0, b0)
+      p2 = CryptoHw.clmul64(a1, b1)
+      p1 = CryptoHw.clmul64(a0 ^ a1, b0 ^ b1) ^ p0 ^ p2
+      c0 = p0.to_u64
+      c1 = (p0 >> 64_u128).to_u64 ^ p1.to_u64
+      c2 = (p1 >> 64_u128).to_u64 ^ p2.to_u64
+      c3 = (p2 >> 64_u128).to_u64
+      r3 = CryptoHw.clmul64(c3, 0x87_u64)
+      c1 = c1 ^ r3.to_u64
+      c2 = c2 ^ (r3 >> 64_u128).to_u64
+      r2 = CryptoHw.clmul64(c2, 0x87_u64)
+      c0 = c0 ^ r2.to_u64
+      c1 = c1 ^ (r2 >> 64_u128).to_u64
+      GcmState.new(hi: c0.bit_reverse, lo: c1.bit_reverse)
+    else
+      ghash_mul_sw(x, y)
+  end
+end
+
 def ghash_update_bytes!(mut y: GcmState, h: GcmState, data: Bytes)
   n = data.size.to_int
-  off = 0
-  blk: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-  while off < n
-    rem = n - off
-    chunk = if rem >= 16 then 16 else rem end
-    i = 0
-    while i < chunk
-      blk[i] = data.byte_at(off + i)
-      i += 1
-    end
-    while i < 16
-      blk[i] = 0_u8
-      i += 1
-    end
-    y.hi = y.hi ^ be64_fixed16(blk, 0)
-    y.lo = y.lo ^ be64_fixed16(blk, 8)
-    y = ghash_mul(y, h)
-    off += chunk
+  return if n == 0
+  p = data.as_ptr
+  dispatch cpu
+    when x86_64("pclmulqdq")
+      b0 = h.hi.bit_reverse
+      b1 = h.lo.bit_reverse
+      b01 = b0 ^ b1
+      off = 0
+      while off + 16 <= n
+        v = u64x2.load(p, off).to_array
+        y.hi = y.hi ^ Bits.bswap64(v[0])
+        y.lo = y.lo ^ Bits.bswap64(v[1])
+        a0 = y.hi.bit_reverse
+        a1 = y.lo.bit_reverse
+        p0 = CryptoHw.clmul64(a0, b0)
+        p2 = CryptoHw.clmul64(a1, b1)
+        p1 = CryptoHw.clmul64(a0 ^ a1, b01) ^ p0 ^ p2
+        c0 = p0.to_u64
+        c1 = (p0 >> 64_u128).to_u64 ^ p1.to_u64
+        c2 = (p1 >> 64_u128).to_u64 ^ p2.to_u64
+        c3 = (p2 >> 64_u128).to_u64
+        r3 = CryptoHw.clmul64(c3, 0x87_u64)
+        c1 = c1 ^ r3.to_u64
+        c2 = c2 ^ (r3 >> 64_u128).to_u64
+        r2 = CryptoHw.clmul64(c2, 0x87_u64)
+        c0 = c0 ^ r2.to_u64
+        c1 = c1 ^ (r2 >> 64_u128).to_u64
+        y.hi = c0.bit_reverse
+        y.lo = c1.bit_reverse
+        off += 16
+      end
+      if off < n
+        blk: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+        rem = n - off
+        i = 0
+        while i < rem
+          blk[i] = data.byte_at(off + i)
+          i += 1
+        end
+        y.hi = y.hi ^ be64_fixed16(blk, 0)
+        y.lo = y.lo ^ be64_fixed16(blk, 8)
+        a0 = y.hi.bit_reverse
+        a1 = y.lo.bit_reverse
+        p0 = CryptoHw.clmul64(a0, b0)
+        p2 = CryptoHw.clmul64(a1, b1)
+        p1 = CryptoHw.clmul64(a0 ^ a1, b01) ^ p0 ^ p2
+        c0 = p0.to_u64
+        c1 = (p0 >> 64_u128).to_u64 ^ p1.to_u64
+        c2 = (p1 >> 64_u128).to_u64 ^ p2.to_u64
+        c3 = (p2 >> 64_u128).to_u64
+        r3 = CryptoHw.clmul64(c3, 0x87_u64)
+        c1 = c1 ^ r3.to_u64
+        c2 = c2 ^ (r3 >> 64_u128).to_u64
+        r2 = CryptoHw.clmul64(c2, 0x87_u64)
+        c0 = c0 ^ r2.to_u64
+        c1 = c1 ^ (r2 >> 64_u128).to_u64
+        y.hi = c0.bit_reverse
+        y.lo = c1.bit_reverse
+      end
+    when aarch64("pmull")
+      b0 = h.hi.bit_reverse
+      b1 = h.lo.bit_reverse
+      b01 = b0 ^ b1
+      off = 0
+      while off + 16 <= n
+        v = u64x2.load(p, off).to_array
+        y.hi = y.hi ^ Bits.bswap64(v[0])
+        y.lo = y.lo ^ Bits.bswap64(v[1])
+        a0 = y.hi.bit_reverse
+        a1 = y.lo.bit_reverse
+        p0 = CryptoHw.clmul64(a0, b0)
+        p2 = CryptoHw.clmul64(a1, b1)
+        p1 = CryptoHw.clmul64(a0 ^ a1, b01) ^ p0 ^ p2
+        c0 = p0.to_u64
+        c1 = (p0 >> 64_u128).to_u64 ^ p1.to_u64
+        c2 = (p1 >> 64_u128).to_u64 ^ p2.to_u64
+        c3 = (p2 >> 64_u128).to_u64
+        r3 = CryptoHw.clmul64(c3, 0x87_u64)
+        c1 = c1 ^ r3.to_u64
+        c2 = c2 ^ (r3 >> 64_u128).to_u64
+        r2 = CryptoHw.clmul64(c2, 0x87_u64)
+        c0 = c0 ^ r2.to_u64
+        c1 = c1 ^ (r2 >> 64_u128).to_u64
+        y.hi = c0.bit_reverse
+        y.lo = c1.bit_reverse
+        off += 16
+      end
+      if off < n
+        blk: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+        rem = n - off
+        i = 0
+        while i < rem
+          blk[i] = data.byte_at(off + i)
+          i += 1
+        end
+        y.hi = y.hi ^ be64_fixed16(blk, 0)
+        y.lo = y.lo ^ be64_fixed16(blk, 8)
+        a0 = y.hi.bit_reverse
+        a1 = y.lo.bit_reverse
+        p0 = CryptoHw.clmul64(a0, b0)
+        p2 = CryptoHw.clmul64(a1, b1)
+        p1 = CryptoHw.clmul64(a0 ^ a1, b01) ^ p0 ^ p2
+        c0 = p0.to_u64
+        c1 = (p0 >> 64_u128).to_u64 ^ p1.to_u64
+        c2 = (p1 >> 64_u128).to_u64 ^ p2.to_u64
+        c3 = (p2 >> 64_u128).to_u64
+        r3 = CryptoHw.clmul64(c3, 0x87_u64)
+        c1 = c1 ^ r3.to_u64
+        c2 = c2 ^ (r3 >> 64_u128).to_u64
+        r2 = CryptoHw.clmul64(c2, 0x87_u64)
+        c0 = c0 ^ r2.to_u64
+        c1 = c1 ^ (r2 >> 64_u128).to_u64
+        y.hi = c0.bit_reverse
+        y.lo = c1.bit_reverse
+      end
+    else
+      off = 0
+      blk: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+      while off < n
+        rem = n - off
+        chunk = if rem >= 16 then 16 else rem end
+        i = 0
+        while i < chunk
+          blk[i] = data.byte_at(off + i)
+          i += 1
+        end
+        while i < 16
+          blk[i] = 0_u8
+          i += 1
+        end
+        y.hi = y.hi ^ be64_fixed16(blk, 0)
+        y.lo = y.lo ^ be64_fixed16(blk, 8)
+        y = ghash_mul_sw(y, h)
+        off += chunk
+      end
   end
 end
 
@@ -2549,29 +2862,120 @@ def gcm_inc32!(mut ctr: FixedArray[UInt8, 16])
   ctr[15] = (w & 255_u32).to_u8
 end
 
-def gcm_gctr(rk: FixedArray[UInt32, 60], icb: FixedArray[UInt8, 16], data: Bytes) -> Array[UInt8]
+def gcm_gctr(rk: FixedArray[UInt32, 60], rkb: FixedArray[UInt8, 240], icb: FixedArray[UInt8, 16], data: Bytes) -> Array[UInt8]
   n = data.size.to_int
   out = Array[UInt8].with_capacity(if n > 0 then n.to_u64 else 1_u64 end)
   return out if n == 0
   cb = icb
-  off = 0
-  while off < n
-    ks = aes256_encrypt_block(rk, cb)
-    j = 0
-    while j < 16 && off + j < n
-      out.push!(data.byte_at(off + j) ^ ks[j])
-      j += 1
-    end
-    zeroize_fixed16!(mut ks)
-    gcm_inc32!(mut cb)
-    off += 16
+  dispatch cpu
+    when x86_64("aes")
+      p = Mem.addr_of(rkb)
+      k0 = u8x16.load(p, 0)
+      k1 = u8x16.load(p, 16)
+      k2 = u8x16.load(p, 32)
+      k3 = u8x16.load(p, 48)
+      k4 = u8x16.load(p, 64)
+      k5 = u8x16.load(p, 80)
+      k6 = u8x16.load(p, 96)
+      k7 = u8x16.load(p, 112)
+      k8 = u8x16.load(p, 128)
+      k9 = u8x16.load(p, 144)
+      k10 = u8x16.load(p, 160)
+      k11 = u8x16.load(p, 176)
+      k12 = u8x16.load(p, 192)
+      k13 = u8x16.load(p, 208)
+      k14 = u8x16.load(p, 224)
+      off = 0
+      while off < n
+        st = u8x16.from_array(cb) ^ k0
+        st = CryptoHw.aes_enc_round(st, k1)
+        st = CryptoHw.aes_enc_round(st, k2)
+        st = CryptoHw.aes_enc_round(st, k3)
+        st = CryptoHw.aes_enc_round(st, k4)
+        st = CryptoHw.aes_enc_round(st, k5)
+        st = CryptoHw.aes_enc_round(st, k6)
+        st = CryptoHw.aes_enc_round(st, k7)
+        st = CryptoHw.aes_enc_round(st, k8)
+        st = CryptoHw.aes_enc_round(st, k9)
+        st = CryptoHw.aes_enc_round(st, k10)
+        st = CryptoHw.aes_enc_round(st, k11)
+        st = CryptoHw.aes_enc_round(st, k12)
+        st = CryptoHw.aes_enc_round(st, k13)
+        st = CryptoHw.aes_enc_last(st, k14)
+        ks = st.to_array
+        j = 0
+        while j < 16 && off + j < n
+          out.push!(data.byte_at(off + j) ^ ks[j])
+          j += 1
+        end
+        zeroize_fixed16!(mut ks)
+        gcm_inc32!(mut cb)
+        off += 16
+      end
+    when aarch64("aes")
+      p = Mem.addr_of(rkb)
+      k0 = u8x16.load(p, 0)
+      k1 = u8x16.load(p, 16)
+      k2 = u8x16.load(p, 32)
+      k3 = u8x16.load(p, 48)
+      k4 = u8x16.load(p, 64)
+      k5 = u8x16.load(p, 80)
+      k6 = u8x16.load(p, 96)
+      k7 = u8x16.load(p, 112)
+      k8 = u8x16.load(p, 128)
+      k9 = u8x16.load(p, 144)
+      k10 = u8x16.load(p, 160)
+      k11 = u8x16.load(p, 176)
+      k12 = u8x16.load(p, 192)
+      k13 = u8x16.load(p, 208)
+      k14 = u8x16.load(p, 224)
+      off = 0
+      while off < n
+        st = u8x16.from_array(cb) ^ k0
+        st = CryptoHw.aes_enc_round(st, k1)
+        st = CryptoHw.aes_enc_round(st, k2)
+        st = CryptoHw.aes_enc_round(st, k3)
+        st = CryptoHw.aes_enc_round(st, k4)
+        st = CryptoHw.aes_enc_round(st, k5)
+        st = CryptoHw.aes_enc_round(st, k6)
+        st = CryptoHw.aes_enc_round(st, k7)
+        st = CryptoHw.aes_enc_round(st, k8)
+        st = CryptoHw.aes_enc_round(st, k9)
+        st = CryptoHw.aes_enc_round(st, k10)
+        st = CryptoHw.aes_enc_round(st, k11)
+        st = CryptoHw.aes_enc_round(st, k12)
+        st = CryptoHw.aes_enc_round(st, k13)
+        st = CryptoHw.aes_enc_last(st, k14)
+        ks = st.to_array
+        j = 0
+        while j < 16 && off + j < n
+          out.push!(data.byte_at(off + j) ^ ks[j])
+          j += 1
+        end
+        zeroize_fixed16!(mut ks)
+        gcm_inc32!(mut cb)
+        off += 16
+      end
+    else
+      off = 0
+      while off < n
+        ks = aes256_encrypt_block_sw(rk, cb)
+        j = 0
+        while j < 16 && off + j < n
+          out.push!(data.byte_at(off + j) ^ ks[j])
+          j += 1
+        end
+        zeroize_fixed16!(mut ks)
+        gcm_inc32!(mut cb)
+        off += 16
+      end
   end
   out
 end
 
-def gcm_compute_tag(rk: FixedArray[UInt32, 60], j0: FixedArray[UInt8, 16], aad: Bytes, ciphertext: Bytes) -> FixedArray[UInt8, 16]
+def gcm_compute_tag(rk: FixedArray[UInt32, 60], rkb: FixedArray[UInt8, 240], j0: FixedArray[UInt8, 16], aad: Bytes, ciphertext: Bytes) -> FixedArray[UInt8, 16]
   zeros: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-  h_blk = aes256_encrypt_block(rk, zeros)
+  h_blk = aes256_encrypt_block_fast(rk, rkb, zeros)
   h = GcmState.new(hi: be64_fixed16(h_blk, 0), lo: be64_fixed16(h_blk, 8))
   zeroize_fixed16!(mut h_blk)
 
@@ -2584,7 +2988,7 @@ def gcm_compute_tag(rk: FixedArray[UInt32, 60], j0: FixedArray[UInt8, 16], aad: 
   s.lo = s.lo ^ (ciphertext.size * 8_u64)
   s = ghash_mul(s, h)
 
-  mask = aes256_encrypt_block(rk, j0)
+  mask = aes256_encrypt_block_fast(rk, rkb, j0)
   tag: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
   i = 0
   while i < 8
@@ -2610,11 +3014,13 @@ end
 
 pub def aes256_gcm_encrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 12], aad: Bytes, plaintext: Bytes) -> AeadCiphertext
   rk = aes256_key_schedule(key)
+  rkb = aes256_expand_key_bytes(rk)
   j0 = gcm_make_j0(nonce)
   icb = j0
   gcm_inc32!(mut icb)
-  ct = gcm_gctr(rk, icb, plaintext)
-  tag = gcm_compute_tag(rk, j0, aad, ct.as_bytes)
+  ct = gcm_gctr(rk, rkb, icb, plaintext)
+  tag = gcm_compute_tag(rk, rkb, j0, aad, ct.as_bytes)
+  zeroize_u8_240!(mut rkb)
   zeroize_u32_60!(mut rk)
   AeadCiphertext.new(ciphertext: ct, tag: tag)
 end
@@ -2624,15 +3030,18 @@ pub def aes256_gcm_decrypt(key: FixedArray[UInt8, 32], nonce: FixedArray[UInt8, 
     return Err(CryptoError.invalid_input("aes256-gcm: ciphertext exceeds NIST SP 800-38D 64 GiB counter limit"))
   end
   rk = aes256_key_schedule(key)
+  rkb = aes256_expand_key_bytes(rk)
   j0 = gcm_make_j0(nonce)
-  expected = gcm_compute_tag(rk, j0, aad, ciphertext)
+  expected = gcm_compute_tag(rk, rkb, j0, aad, ciphertext)
   if !ct_eq_fixed16?(tag, expected)
+    zeroize_u8_240!(mut rkb)
     zeroize_u32_60!(mut rk)
     return Err(CryptoError.of("aes256-gcm: authentication tag mismatch"))
   end
   icb = j0
   gcm_inc32!(mut icb)
-  pt = gcm_gctr(rk, icb, ciphertext)
+  pt = gcm_gctr(rk, rkb, icb, ciphertext)
+  zeroize_u8_240!(mut rkb)
   zeroize_u32_60!(mut rk)
   Ok(pt)
 end

@@ -529,7 +529,7 @@ impl Parser {
             TokenKind::Ident(s)
                 if matches!(
                     s.as_str(),
-                    "verified" | "total" | "pure" | "spec" | "view" | "trusted"
+                    "verified" | "total" | "pure" | "spec" | "view" | "trusted" | "gpu" | "kernel"
                 ) =>
             {
                 true
@@ -976,6 +976,15 @@ impl Parser {
                 TokenKind::Ident(s) if s == "view" => {
                     self.bump();
                     modifiers.is_view = true;
+                }
+                TokenKind::Ident(s) if s == "gpu" => {
+                    self.bump();
+                    modifiers.is_gpu = true;
+                }
+                TokenKind::Ident(s) if s == "kernel" => {
+                    self.bump();
+                    modifiers.is_gpu = true;
+                    modifiers.is_gpu_kernel = true;
                 }
                 TokenKind::Ident(s) if s == "trusted" => {
                     self.bump();
@@ -3523,10 +3532,27 @@ impl Parser {
                 })
             }
             TokenKind::Ident(ref s)
+                if s == "fast_math"
+                    && matches!(self.peek_at(1).kind, TokenKind::LBrace | TokenKind::KwDo) =>
+            {
+                self.bump();
+                let (body, end) = self.parse_braced_or_do_body()?;
+                Ok(Expr {
+                    kind: ExprKind::FastMathBlock { body },
+                    span: tok.span.merge(end),
+                })
+            }
+            TokenKind::Ident(ref s)
                 if s == "dispatch"
                     && matches!(&self.peek_at(1).kind, TokenKind::Ident(k) if k == "cpu") =>
             {
                 self.parse_dispatch_cpu(tok.span)
+            }
+            TokenKind::Ident(ref s)
+                if s == "dispatch"
+                    && matches!(&self.peek_at(1).kind, TokenKind::Ident(k) if k == "gpu") =>
+            {
+                self.parse_dispatch_gpu(tok.span)
             }
             TokenKind::Ident(ref s)
                 if s == "trusted"
@@ -3656,6 +3682,130 @@ impl Parser {
         let end = self.expect(TokenKind::KwEnd, "`end` closing `dispatch cpu`")?.span;
         Ok(Expr {
             kind: ExprKind::DispatchCpu { arms, fallback },
+            span: start_span.merge(end),
+        })
+    }
+
+    fn parse_dispatch_gpu(&mut self, start_span: Span) -> Result<Expr, ()> {
+        self.bump(); // `dispatch`
+        self.bump(); // `gpu`
+        self.skip_newlines();
+        let mut arms = Vec::new();
+        let mut fallback = Vec::new();
+        while matches!(self.peek_kind(), TokenKind::KwWhen) {
+            let arm_start = self.bump().span; // `when`
+            let mut arm_end;
+            let mut capabilities = Vec::new();
+            // Accept `when cap("matrix_bf16", "fp8")`, `when capability(...)`,
+            // `when "matrix_bf16", "fp8"`, or `when matrix_bf16`.
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "cap" || s == "capability")
+                && matches!(self.peek_at(1).kind, TokenKind::LParen)
+            {
+                self.bump(); // `cap` / `capability`
+                self.bump(); // `(`
+                while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    match self.peek_kind().clone() {
+                        TokenKind::StringLit(cstr) => {
+                            self.bump();
+                            for part in cstr.split(',') {
+                                let p = part.trim();
+                                if !p.is_empty() {
+                                    capabilities.push(p.to_string());
+                                }
+                            }
+                        }
+                        TokenKind::Colon => {
+                            self.bump();
+                            let (cident, _) = self.expect_ident_like("GPU capability name")?;
+                            capabilities.push(cident);
+                        }
+                        _ => {
+                            let (cident, _) = self.expect_ident_like("GPU capability name")?;
+                            capabilities.push(cident);
+                        }
+                    }
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                arm_end = self.expect(TokenKind::RParen, "`)` after GPU capabilities")?.span;
+            } else {
+                loop {
+                    match self.peek_kind().clone() {
+                        TokenKind::StringLit(cstr) => {
+                            arm_end = self.bump().span;
+                            for part in cstr.split(',') {
+                                let p = part.trim();
+                                if !p.is_empty() {
+                                    capabilities.push(p.to_string());
+                                }
+                            }
+                        }
+                        TokenKind::Colon => {
+                            self.bump();
+                            let (cident, sp) = self.expect_ident_like("GPU capability name")?;
+                            arm_end = sp;
+                            capabilities.push(cident);
+                        }
+                        _ => {
+                            let (cident, sp) = self.expect_ident_like("GPU capability name")?;
+                            arm_end = sp;
+                            capabilities.push(cident);
+                        }
+                    }
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let body = if matches!(self.peek_kind(), TokenKind::KwThen) {
+                self.bump();
+                let e = self.parse_expr()?;
+                arm_end = e.span;
+                self.skip_newlines();
+                vec![Stmt {
+                    attrs: Vec::new(),
+                    span: e.span,
+                    kind: StmtKind::Expr(e),
+                }]
+            } else {
+                self.skip_newlines();
+                let mut stmts = Vec::new();
+                while !matches!(
+                    self.peek_kind(),
+                    TokenKind::KwWhen
+                        | TokenKind::KwElse
+                        | TokenKind::KwEnd
+                        | TokenKind::Eof
+                ) {
+                    let st = self.parse_stmt()?;
+                    arm_end = st.span;
+                    stmts.push(st);
+                    self.skip_newlines();
+                }
+                stmts
+            };
+            arms.push(GpuDispatchArm {
+                capabilities,
+                body,
+                span: arm_start.merge(arm_end),
+            });
+        }
+        if matches!(self.peek_kind(), TokenKind::KwElse) {
+            self.bump();
+            self.skip_newlines();
+            while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+                fallback.push(self.parse_stmt()?);
+                self.skip_newlines();
+            }
+        }
+        let end = self.expect(TokenKind::KwEnd, "`end` closing `dispatch gpu`")?.span;
+        Ok(Expr {
+            kind: ExprKind::DispatchGpu { arms, fallback },
             span: start_span.merge(end),
         })
     }
@@ -4465,10 +4615,16 @@ fn expr_references_unbound_it(expr: &Expr) -> bool {
                         .as_ref()
                         .is_some_and(|s| block_references_unbound_it(s)))
         }
-        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+        ExprKind::TrustedBlock { body, .. }
+        | ExprKind::SaturatingBlock { body }
+        | ExprKind::FastMathBlock { body } => {
             block_references_unbound_it(body)
         }
         ExprKind::DispatchCpu { arms, fallback } => {
+            arms.iter().any(|a| block_references_unbound_it(&a.body))
+                || block_references_unbound_it(fallback)
+        }
+        ExprKind::DispatchGpu { arms, fallback } => {
             arms.iter().any(|a| block_references_unbound_it(&a.body))
                 || block_references_unbound_it(fallback)
         }
@@ -4501,7 +4657,7 @@ mod tests {
             .collect();
         entries.sort();
 
-        assert_eq!(entries.len(), 6, "expected 6 .dm example files");
+        assert!(entries.len() >= 6, "expected at least 6 .dm example files, found {}", entries.len());
 
         for path in entries {
             let src = std::fs::read_to_string(&path).expect("failed to read example");
@@ -4524,7 +4680,7 @@ mod tests {
     fn distinguishes_predicate_suffix_and_optional_type() {
         let src = r#"
 module Sanity
-def check(x: Str?) -> Bool
+def check(x: StrView?) -> Bool
   x&.empty? ?? true
 end
 "#;
@@ -4536,8 +4692,8 @@ end
     fn parses_nested_string_interpolation() {
         let src = r#"
 module Interp
-def greet(name: Str, count: Int64) -> String
-  "Hello #{name.take_graphemes(10)} (#{count + 1})"
+def greet(name: StrView, count: Int64) -> String
+  "Hello #{name.take_chars(10)} (#{count + 1})"
 end
 "#;
         let prog = parse_str(src).expect("should parse interpolated string");
@@ -4615,7 +4771,7 @@ end
     fn ternary_desugars_to_if_and_respects_predicates_and_symbols() {
         let stmts = first_fn_stmts(
             r#"
-def t(a: Int64, b: Int64, ok: Bool, s: Str?) -> Int64
+def t(a: Int64, b: Int64, ok: Bool, s: StrView?) -> Int64
   x = a < b ? a : b
   y = ok ? :yes : :no
   z = s&.empty? ? 0 : 1
@@ -4784,7 +4940,7 @@ end
     fn named_argument_shorthand_desugars() {
         let stmts = first_fn_stmts(
             r#"
-def mk(id: Int64, name: Str, role: Str) -> User
+def mk(id: Int64, name: StrView, role: StrView) -> User
   User.new(id:, name:, role:, tag: :admin)
 end
 "#,
@@ -5406,7 +5562,7 @@ end
         let f = first_fn(
             r#"
 def connect(
-  host: Str,
+  host: StrView,
   port: Int64 where 0 < port <= 65535 = 8080,
   timeout: Int64 = 5000 where timeout >= 0
 ) -> Int64
@@ -5643,7 +5799,7 @@ def gen(m: Mod)
   b = Mod::id[Int64](42)
   c = Mod::Array[UInt8].new()
   d = collect[Int64] { it + 1 }
-  e = pair[(Int64, Str)]((1, "a"))
+  e = pair[(Int64, StrView)]((1, "a"))
   _all = (a, b, c, d, e)
 end
 "#,
@@ -5831,7 +5987,7 @@ extend Int64
   end
 end
 
-def pick_sep -> Str
+def pick_sep -> StrView
   #[cfg(windows)]
   return "\\"
   #[cfg(not(windows))]

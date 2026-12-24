@@ -2712,14 +2712,14 @@ fn err_mvs_view_in_persistent_struct_and_view_escape() {
     let src_struct = r##"
 module MvsViewStruct
 struct Holder
-  name: Str
+  name: StrView
 end
 "##;
     assert_check_fail("mvs_view_struct", src_struct, "second-class view");
 
     let src_escape = r##"
 module MvsViewEscape
-def leak -> Str
+def leak -> StrView
   local_s = "tmp #{42}"
   local_s.as_str
 end
@@ -2732,7 +2732,7 @@ fn err_mvs_no_alloc_violation_and_lambda_capture_rejected() {
     let src_no_alloc = r##"
 module MvsNoAllocViol
   no_alloc
-def bad(a: Str, b: Str) -> String
+def bad(a: StrView, b: StrView) -> String
   a + b
 end
 "##;

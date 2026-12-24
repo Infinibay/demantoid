@@ -17,12 +17,12 @@ import std.os.process
 import std.os.cli
 import std.os.time
 
-def make_nul_str(prefix: Str, suffix: Str) -> String
-  buf = StringBuf.with_capacity(prefix.size + suffix.size + 1_u64)
+def make_nul_str(prefix: StrView, suffix: StrView) -> String
+  mut buf = String.with_capacity(prefix.size + suffix.size + 1)
   buf << prefix
   buf.push_byte!(0_u8)
   buf << suffix
-  buf.freeze
+  buf
 end
 
 def test_process_and_shell
@@ -274,7 +274,7 @@ def test_time_and_tzif
 
   fmt_s = dt.format("%Y/%m/%d %H:%M:%S %Z")
   assert fmt_s == "2026/04/01 12:30:45 UTC"
-  parsed_fmt = DateTime.parse(fmt_s.as_str, "%Y/%m/%d %H:%M:%S %Z").unwrap
+  parsed_fmt = DateTime.parse(fmt_s, "%Y/%m/%d %H:%M:%S %Z").unwrap
   assert parsed_fmt.equals?(dt)
   assert dt.to_rfc2822 == "Wed, 01 Apr 2026 12:30:45 +0000"
 

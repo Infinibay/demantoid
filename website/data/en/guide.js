@@ -11,10 +11,10 @@ window.DEMANTOID_I18N.en.guide = {
     tagline:
       "Ruby + TypeScript ergonomics, deterministic MVS memory safety without GC or <'a>, native LLVM 23 compilation, and a built-in pure-Rust mathematical contract verifier.",
     stats: [
-      { value: "63", label: "std/ Modules" },
-      { value: "319+", label: "Native Theorems" },
+      { value: "65", label: "std/ Modules" },
+      { value: "350+", label: "Native Theorems" },
       { value: "0 GC", label: "MVS + RAII without <'a>" },
-      { value: "LLVM 23", label: "x86_64/ARM64 + 4 targets" }
+      { value: "LLVM 23", label: "CPU + GPU (PTX/AMDGCN/SPIR-V)" }
     ]
   },
 
@@ -106,7 +106,7 @@ window.DEMANTOID_I18N.en.guide = {
     { id: "fundamentos", title: "Part I · Fundamentals" },
     { id: "tipos-memoria", title: "Part II · Types & Memory" },
     { id: "verificacion-rendimiento", title: "Part III · Verification & Performance" },
-    { id: "ecosistema", title: "Part IV · FFI, Projects & Tooling" }
+    { id: "ecosistema", title: "Part IV · FFI, Projects, Tooling & GPU/ML" }
   ],
 
   chapters: [].concat(

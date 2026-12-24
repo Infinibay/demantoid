@@ -23,11 +23,11 @@ end
 
 # 2. External C API declarations with Ruby-idiomatic `as "c_symbol"` aliasing
 extern_spec("counter_c")
-  def create(label: CStr, initial: Int64, step: Int64) -> RawPtr as "dm_demo_counter_create"
+  def create(label: ffi.CStr, initial: Int64, step: Int64) -> RawPtr as "dm_demo_counter_create"
   def inc!(handle: RawPtr) -> Int64 as "dm_demo_counter_inc"
   def add!(handle: RawPtr, delta: Int64) -> Int64 as "dm_demo_counter_add"
   def get(handle: RawPtr) -> Int64 as "dm_demo_counter_get"
-  def label(handle: RawPtr) -> CStr as "dm_demo_counter_label"
+  def label(handle: RawPtr) -> ffi.CStr as "dm_demo_counter_label"
   def free!(handle: RawPtr) as "dm_demo_counter_free"
 
   def dot(a: Vec2C, b: Vec2C) -> Float64 as "vec2_dot"
@@ -46,9 +46,10 @@ struct Counter
 end
 
 impl Counter
-  def open(label: Str, initial: Int64, step: Int64) -> Counter
+  def open(label: StrView, initial: Int64, step: Int64) -> Counter
+    owned_label = label.to_string
     ptr = trusted(reason: "dm_demo_counter_create allocates a DmDemoCounter with a copied C string label") do
-      counter_c.create(label.as_cstr, initial, step)
+      counter_c.create(owned_label.as_cstr, initial, step)
     end
     Counter.new(raw: ptr)
   end

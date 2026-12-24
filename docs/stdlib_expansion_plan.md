@@ -1,7 +1,7 @@
 # Demantoid Standard Library Expansion Master Plan (`std/` v0.3 → v1.0)
 
 > [!NOTE]
-> **Historical Engineering Log (Archived):** This expansion plan records the milestone that built out the initial OS, networking, crypto, concurrency, and data modules when the runtime lived in `runtime/demantoid_rt.c`. The runtime has since been migrated to **100% pure Rust (`crates/demantoid-rt`)** and the flat modules were consolidated into the current **63 hierarchical `std/` modules** (45 formally verified, 319+ proved theorems). See [README.md](../README.md) and [docs/spec.md](spec.md) for the current layout.
+> **Historical Engineering Log (Archived):** This expansion plan records the milestone that built out the initial OS, networking, crypto, concurrency, and data modules when the runtime lived in `runtime/demantoid_rt.c`. The runtime has since been migrated to **100% pure Rust (`crates/demantoid-rt`)**, strings were reengineered to the Option A 2-type model (`String` with COW+SSO mutability + `StrView`, plus `ffi.CStr`), and the flat modules were consolidated into the current **63 hierarchical `std/` modules** (45 formally verified, 319+ proved theorems). See [README.md](../README.md) and [docs/spec.md](spec.md) for the current layout.
 
 > **Status:** **COMPLETED (Historical Milestone)** — Phase 0 compiler/runtime foundations + all 9 domains (8 parallel teams) implemented, formally verified by the native pure-Rust verifier, and tested E2E at `-O2` and `-O3`.
 > **Audited baseline (before):** 38 modules in `std/` (**11,316 lines**), **104 `pub verified total def`** formally proved, 4 `no_alloc` modules (`bits`, `endian`, `checksum`, `ringbuf`), `runtime/demantoid_rt.c` (**1,913 lines**), 20 E2E programs (`programs/01..20`).  
@@ -51,12 +51,12 @@ The compiler audit identified **9 exact gaps** that block or constrain a product
 
 ### P0 — Mandatory Before Adding OS/Net/FS Handles (Prevent Resource Leaks)
 1. **Complete recursive drop glue in `demantoid-codegen-llvm` (~150–250 LOC):**
-   - Previously, `drop!` was only invoked on local variables that directly declared `impl Drop` or were `String`/`StringBuf`/`Array`/`Pool`.
-   - **Missing:** (a) recursive field drops on composite structs (e.g., `struct HttpClient { conn: TcpStream, buf: StringBuf }`), (b) tag-dispatched drops inside `Option[T]`, `Result[T, E]`, `PayloadEnum`, `Tuple`, and `FixedArray[T, N]`, (c) element-wise drop loop when destroying `Array[T]` / `Pool[T]`, (d) registering the temporary backing buffer of `Str.as_cstr` in `drop_scopes`.
+   - Previously, `drop!` was only invoked on local variables that directly declared `impl Drop` or were `String`/`Array`/`Pool`.
+   - **Missing:** (a) recursive field drops on composite structs (e.g., `struct HttpClient { conn: TcpStream, buf: String }`), (b) tag-dispatched drops inside `Option[T]`, `Result[T, E]`, `PayloadEnum`, `Tuple`, and `FixedArray[T, N]`, (c) element-wise drop loop when destroying `Array[T]` / `Pool[T]`, (d) safe C-string ownership via `String.as_cstr -> ffi.CStr`.
 2. **Transitive `dm audit` in `demantoid-verify` (~30 LOC):**
    - Previously, `audit_program` only inspected `checked.program.items` and ignored `imported_programs`. It must transitively audit every `extern_spec` and `trusted` block across `std/` so the TCB report is complete.
 3. **Safe access to mutable byte buffers and typed FFI (~120 LOC in `typeck`/`codegen`/`rt.c`):**
-   - Expose `Array[UInt8].as_mut_ptr`, `FixedArray[UInt8, N].as_mut_ptr`, `ByteBuf` (or `StringBuf.reserve!`/`set_len!`), `Ffi.bytes_from_ptr(ptr, len)`, `Ffi.string_from_ptr(ptr, len)`, and `Ffi.errno` so `read`/`write`/`recv`/`send`/`getrandom` work without extra copies or dozens of C wrappers.
+   - Expose `Array[UInt8].as_mut_ptr`, `FixedArray[UInt8, N].as_mut_ptr`, `ByteBuf` (and mutable `String.reserve!`/`truncate!`), `Ffi.bytes_from_ptr(ptr, len)`, `Ffi.string_from_ptr(ptr, len)`, and `Ffi.errno` so `read`/`write`/`recv`/`send`/`getrandom` work without extra copies or dozens of C wrappers.
 4. **Immediate fixes in `runtime/demantoid_rt.c` (~80 LOC):**
    - Replace `fopen` in `dm_file_exists` with `stat()`/`access()`, support non-seekable streams (pipes, `/proc/*`) in `dm_file_read`, check `fwrite`/`fclose` errors, use 64-bit `fseeko`/`ftello`, and add `dm_rt_sleep_ns` (`nanosleep`).
 
@@ -133,7 +133,7 @@ The compiler audit identified **9 exact gaps** that block or constrain a product
 - **`std.process` (NEW — Safe process execution WITHOUT a shell):**
   - `enum Stdio` (`Inherit | Piped | Null | File(File)`).
   - `struct Command`:
-    - `Command.new(program: Str)` — executes directly via `posix_spawn` / `fork`+`execve` (or `CreateProcessW` on Windows) **without invoking a shell interpreter**, eliminating command injection by design.
+    - `Command.new(program: StrView)` — executes directly via `posix_spawn` / `fork`+`execve` (or `CreateProcessW` on Windows) **without invoking a shell interpreter**, eliminating command injection by design.
     - Fluent builder: `.arg(s)`, `.args(arr)`, `.env(k, v)`, `.env_remove(k)`, `.env_clear()`, `.cwd(dir)`, `.stdin(Stdio)`, `.stdout(Stdio)`, `.stderr(Stdio)`, `.timeout(Duration)`.
     - Execution: `.spawn! -> Result[Child, IoError]`, `.output! -> Result[Output, IoError]` (`status`, `stdout: Bytes`, `stderr: Bytes`, `stdout_str`, `stderr_str`), `.status! -> Result[ExitStatus, IoError]`.
   - `struct Child` with `impl Drop` (prevents zombie processes with safe `waitpid`): `.pid`, `.stdin`, `.stdout`, `.stderr`, `.wait!`, `.try_wait!`, `.wait_timeout!(dur)`, `.kill!`, `.send_signal!(sig)`.
@@ -147,10 +147,10 @@ The compiler audit identified **9 exact gaps** that block or constrain a product
     - `bash_exec(script)`, `sh_exec(script)`, `pwsh_exec(script)` returning `Result[Output, IoError]`.
     - `shell_which(bin_name) -> Option[String]` (safe `PATH` lookup).
   - **Per-dialect quoting and sanitization (pure Tier A):**
-    - `shell_quote_posix(arg: Str) -> Result[String, SanitizeError]` (rejects NUL bytes `\0`, wraps in `'...'` escaping `'` as `'\''`).
-    - `shell_quote_powershell(arg: Str) -> Result[String, SanitizeError]` (single quotes doubling `''`, blocks NUL and dangerous control characters).
-    - `shell_quote_cmd(arg: Str) -> Result[String, SanitizeError]` (escapes `^`, `"`, `%`, `!`, `&`, `|`, `<`, `>`, rejects `\r`/`\n`/`\0`).
-    - `shell_split_posix(line: Str) -> Result[Array[String], ParseError]` (`shlex.split`-style parsing respecting quotes and escapes).
+    - `shell_quote_posix(arg: StrView) -> Result[String, SanitizeError]` (rejects NUL bytes `\0`, wraps in `'...'` escaping `'` as `'\''`).
+    - `shell_quote_powershell(arg: StrView) -> Result[String, SanitizeError]` (single quotes doubling `''`, blocks NUL and dangerous control characters).
+    - `shell_quote_cmd(arg: StrView) -> Result[String, SanitizeError]` (escapes `^`, `"`, `%`, `!`, `&`, `|`, `<`, `>`, rejects `\r`/`\n`/`\0`).
+    - `shell_split_posix(line: StrView) -> Result[Array[String], ParseError]` (`shlex.split`-style parsing respecting quotes and escapes).
 - **`std.cli` (MAJOR UPGRADE — `clap`-grade declarative parser):**
   - `struct CliApp` (`name`, `version`, `about`, `subcommands`, `options`, `flags`, `positionals`).
   - Typed declarations:
@@ -162,7 +162,7 @@ The compiler audit identified **9 exact gaps** that block or constrain a product
     - `.subcommand(CliApp)` (nested subcommands: `app db migrate --dry-run`)
     - `.validator(...)` / allowed ranges / enum choices (`allowed_values`)
   - **Auto-generation:** column-aligned `--help`/`-h`, `--version`/`-V`, error messages with suggestions ("did you mean `--output`?" powered by `levenshtein_dist` from `std.algo`), unknown flag rejection, shell completion generation (`bash`, `zsh`, `fish`, `powershell`).
-  - **Parsed `CliMatches`:** `.get_str`, `.get_i64 -> Result[Int64, CliError]`, `.get_f64`, `.get_bool`, `.get_all`, `.flag_count`, `.subcommand -> Option[(Str, CliMatches)]`.
+  - **Parsed `CliMatches`:** `.get_str`, `.get_i64 -> Result[Int64, CliError]`, `.get_f64`, `.get_bool`, `.get_all`, `.flag_count`, `.subcommand -> Option[(StrView, CliMatches)]`.
 - **`std.sanitize` (NEW — Centralized defensive sanitization, Tier A):**
   - **CLI / Shell:** `sanitize_no_nul`, `sanitize_no_ctrl`, `sanitize_ident`, `sanitize_filename` (strips `/`, `\`, `..`, NUL, reserved Windows names `CON`/`NUL`), `sanitize_path_within(root, candidate)` (prevents *path traversal*).
   - **Web / HTTP / HTML:** `sanitize_header_value` (rejects `\r`/`\n` against *HTTP Response Splitting / CRLF injection*), `sanitize_url_safe_scheme` (strips embedded control bytes before validating `http:`/`https:`/`mailto:`), `sanitize_html(raw, policy)` (tag and attribute allowlist, strips `on*`, `javascript:`, `<script>`/`<style>`).
@@ -182,7 +182,7 @@ The compiler audit identified **9 exact gaps** that block or constrain a product
   - **Unix Domain Sockets (high-performance IPC):** `struct UnixListener`, `struct UnixStream`, `struct UnixDatagram` (`impl Drop`, supporting filesystem paths and Linux abstract sockets).
   - **`enum NetError`:** faithful mapping of `ECONNREFUSED`, `ECONNRESET`, `EADDRINUSE`, `EADDRNOTAVAIL`, `ETIMEDOUT`, `EHOSTUNREACH`, `ENETUNREACH`, `EPIPE`, `EAGAIN`/`EWOULDBLOCK`, `DnsFailure`.
 - **`std.dns` (NEW):**
-  - `dns_lookup_host(host: Str) -> Result[Array[IpAddr], NetError]` (thread-safe `getaddrinfo`), `dns_resolve(host, port) -> Result[Array[SocketAddr], NetError]`, `dns_reverse_lookup(ip)` (`getnameinfo`).
+  - `dns_lookup_host(host: StrView) -> Result[Array[IpAddr], NetError]` (thread-safe `getaddrinfo`), `dns_resolve(host, port) -> Result[Array[SocketAddr], NetError]`, `dns_reverse_lookup(ip)` (`getnameinfo`).
   - DNS wire-format packet codec (RFC 1035, Tier A `no_alloc`) for direct UDP/DoH queries.
 - **`std.tls` (NEW — HTTPS and encrypted sockets):**
   - Safe wrapper using `extern_spec` + `impl Drop` over OpenSSL 3 / mbedTLS / `rustls-ffi` (selectable via link backend, minimal auditable TCB).
@@ -333,7 +333,7 @@ Implementation is structured into **5 incremental phases** with disjoint file ow
 
 ### Phase 0 — Compiler and Runtime Foundations (Completed)
 - **`runtime/demantoid_rt.c` (1,913 → 5,148 LOC):** +133 new OS/FS/kernel/proc/net/DNS/CSPRNG/C11 atomics/pthreads/channels/thread/crypto-zeroize shims, compiling with 0 warnings.
-- **`demantoid-codegen-llvm`:** complete recursive drop glue (`Struct`, `Option`, `Result`, `Array`, `impl Drop`), `extern_spec("dm_rt")` ABI for `Str`/`Bytes`, `%DmString` alignment (`[3 x {sz}]`), `FixedArray` clamping in struct-init, `.to_i8`/`.to_i16`/`.to_i32`/`.to_u16`/`.to_u32`/`.to_f32`/`.to_f64` casts.
+- **`demantoid-codegen-llvm`:** complete recursive drop glue (`Struct`, `Option`, `Result`, `Array`, `impl Drop`), `extern_spec("dm_rt")` ABI for `StrView`/`Bytes`, `%DmString` alignment (`[3 x {sz}]`), `FixedArray` clamping in struct-init, `.to_i8`/`.to_i16`/`.to_i32`/`.to_u16`/`.to_u32`/`.to_f32`/`.to_f64` casts.
 - **`demantoid-typeck` & `demantoid-verify`:** coexistence of `struct File` with the 6 legacy builtins, new buffer/FFI/Clock methods, and transitive `dm audit` across all imported modules.
 
 ### Verified Deliverables by Team (8 Teams · 9 Domains)

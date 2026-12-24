@@ -62,21 +62,25 @@ pub def zeros_vec(n: Int64) -> Array[Float64]
   out
 end
 
-# 4-wide LLVM SIMD (`Vec4f64` FMA + hsum) dot product
+# 4-wide native LLVM SIMD (`f64x4` FMA + direct vector loads + multiversion AVX2/FMA/NEON) dot product
+#[multiversion("x86_64:avx2,fma", "aarch64:neon")]
 pub def dot(a: Array[Float64], b: Array[Float64]) -> Float64
   na = a.size.to_int
   nb = b.size.to_int
   n = if na < nb then na else nb end
   lim = simd4_limit(n)
-  vacc = Vec4f64.zero
+  pa = a.as_ptr
+  pb = b.as_ptr
+  vacc = f64x4.splat(0.0)
   i = 0
   while i < lim
-    va = Vec4f64.from4(a[i], a[i + 1], a[i + 2], a[i + 3])
-    vb = Vec4f64.from4(b[i], b[i + 1], b[i + 2], b[i + 3])
+    off = i * 8
+    va = f64x4.load(pa, off)
+    vb = f64x4.load(pb, off)
     vacc = va.fma(vb, vacc)
     i += 4
   end
-  acc = vacc.hsum
+  acc = vacc.sum
   while i < n
     acc += a[i] * b[i]
     i += 1
@@ -84,10 +88,20 @@ pub def dot(a: Array[Float64], b: Array[Float64]) -> Float64
   acc
 end
 
+#[multiversion("x86_64:avx2,fma", "aarch64:neon")]
 pub def l1_norm(a: Array[Float64]) -> Float64
   n = a.size.to_int
-  acc = 0.0
+  lim = simd4_limit(n)
+  pa = a.as_ptr
+  vz = f64x4.splat(0.0)
+  vacc = vz
   i = 0
+  while i < lim
+    va = f64x4.load(pa, i * 8)
+    vacc = vacc + va.max(vz - va)
+    i += 4
+  end
+  acc = vacc.sum
   while i < n
     acc += Math.abs(a[i])
     i += 1
@@ -101,57 +115,79 @@ end
 
 pub def normalize(a: Array[Float64]) -> Array[Float64]
   n = a.size.to_int
-  out = Array[Float64].with_capacity(n.to_u64)
   norm = l2_norm(a)
-  i = 0
-  while i < n
-    if norm == 0.0
-      out.push!(0.0)
-    else
-      out.push!(a[i] / norm)
-    end
-    i += 1
-  end
-  out
+  return zeros_vec(n) if norm == 0.0
+  vec_scale(a, 1.0 / norm)
 end
 
+#[multiversion("x86_64:avx2,fma", "aarch64:neon")]
 pub def vec_add(a: Array[Float64], b: Array[Float64]) -> Array[Float64]
   na = a.size.to_int
   nb = b.size.to_int
   n = if na < nb then na else nb end
-  out = Array[Float64].with_capacity(n.to_u64)
+  out = zeros_vec(n)
+  lim = simd4_limit(n)
+  pa = a.as_ptr
+  pb = b.as_ptr
+  po = out.as_mut_ptr
   i = 0
+  while i < lim
+    off = i * 8
+    (f64x4.load(pa, off) + f64x4.load(pb, off)).store(po, off)
+    i += 4
+  end
   while i < n
-    out.push!(a[i] + b[i])
+    out[i] = a[i] + b[i]
     i += 1
   end
   out
 end
 
+#[multiversion("x86_64:avx2,fma", "aarch64:neon")]
 pub def vec_sub(a: Array[Float64], b: Array[Float64]) -> Array[Float64]
   na = a.size.to_int
   nb = b.size.to_int
   n = if na < nb then na else nb end
-  out = Array[Float64].with_capacity(n.to_u64)
+  out = zeros_vec(n)
+  lim = simd4_limit(n)
+  pa = a.as_ptr
+  pb = b.as_ptr
+  po = out.as_mut_ptr
   i = 0
+  while i < lim
+    off = i * 8
+    (f64x4.load(pa, off) - f64x4.load(pb, off)).store(po, off)
+    i += 4
+  end
   while i < n
-    out.push!(a[i] - b[i])
+    out[i] = a[i] - b[i]
     i += 1
   end
   out
 end
 
+#[multiversion("x86_64:avx2,fma", "aarch64:neon")]
 pub def vec_scale(a: Array[Float64], s: Float64) -> Array[Float64]
   n = a.size.to_int
-  out = Array[Float64].with_capacity(n.to_u64)
+  out = zeros_vec(n)
+  lim = simd4_limit(n)
+  pa = a.as_ptr
+  po = out.as_mut_ptr
+  vs = f64x4.splat(s)
   i = 0
+  while i < lim
+    off = i * 8
+    (f64x4.load(pa, off) * vs).store(po, off)
+    i += 4
+  end
   while i < n
-    out.push!(a[i] * s)
+    out[i] = a[i] * s
     i += 1
   end
   out
 end
 
+#[multiversion("x86_64:avx2,fma", "aarch64:neon")]
 pub def cosine_sim(a: Array[Float64], b: Array[Float64]) -> Float64
   na = a.size.to_int
   nb = b.size.to_int
@@ -159,21 +195,24 @@ pub def cosine_sim(a: Array[Float64], b: Array[Float64]) -> Float64
   return 0.0 if n == 0
 
   lim = simd4_limit(n)
-  vdot = Vec4f64.zero
-  vna = Vec4f64.zero
-  vnb = Vec4f64.zero
+  pa = a.as_ptr
+  pb = b.as_ptr
+  vdot = f64x4.splat(0.0)
+  vna = f64x4.splat(0.0)
+  vnb = f64x4.splat(0.0)
   i = 0
   while i < lim
-    va = Vec4f64.from4(a[i], a[i + 1], a[i + 2], a[i + 3])
-    vb = Vec4f64.from4(b[i], b[i + 1], b[i + 2], b[i + 3])
+    off = i * 8
+    va = f64x4.load(pa, off)
+    vb = f64x4.load(pb, off)
     vdot = va.fma(vb, vdot)
     vna = va.fma(va, vna)
     vnb = vb.fma(vb, vnb)
     i += 4
   end
-  dsum = vdot.hsum
-  na2 = vna.hsum
-  nb2 = vnb.hsum
+  dsum = vdot.sum
+  na2 = vna.sum
+  nb2 = vnb.sum
   while i < n
     sa = a[i]
     sb = b[i]
@@ -187,12 +226,23 @@ pub def cosine_sim(a: Array[Float64], b: Array[Float64]) -> Float64
   dsum / denom
 end
 
+#[multiversion("x86_64:avx2,fma", "aarch64:neon")]
 pub def euclidean_dist(a: Array[Float64], b: Array[Float64]) -> Float64
   na = a.size.to_int
   nb = b.size.to_int
   n = if na < nb then na else nb end
-  acc = 0.0
+  lim = simd4_limit(n)
+  pa = a.as_ptr
+  pb = b.as_ptr
+  vacc = f64x4.splat(0.0)
   i = 0
+  while i < lim
+    off = i * 8
+    d = f64x4.load(pa, off) - f64x4.load(pb, off)
+    vacc = d.fma(d, vacc)
+    i += 4
+  end
+  acc = vacc.sum
   while i < n
     d = a[i] - b[i]
     acc += d * d
@@ -293,6 +343,70 @@ pub struct Matrix
   rows: Int64
   cols: Int64
   data: Array[Float64]
+
+  invariant @rows >= 0 && @cols >= 0
+end
+
+# Multiversioned native `f64x4` FMA kernels for Matrix.matvec & Matrix.matmul
+#[multiversion("x86_64:avx2,fma", "aarch64:neon")]
+def matvec_f64_kernel(data: Array[Float64], rows: Int64, cols: Int64, v: Array[Float64]) -> Array[Float64]
+  out = Array[Float64].with_capacity(rows.to_u64)
+  lim = simd4_limit(cols)
+  pd = data.as_ptr
+  pv = v.as_ptr
+  r = 0
+  while r < rows
+    row_off = r * cols
+    vacc = f64x4.splat(0.0)
+    c = 0
+    while c < lim
+      va = f64x4.load(pd, (row_off + c) * 8)
+      vb = f64x4.load(pv, c * 8)
+      vacc = va.fma(vb, vacc)
+      c += 4
+    end
+    acc = vacc.sum
+    while c < cols
+      acc += data[row_off + c] * v[c]
+      c += 1
+    end
+    out.push!(acc)
+    r += 1
+  end
+  out
+end
+
+#[multiversion("x86_64:avx2,fma", "aarch64:neon")]
+def matmul_f64_kernel(a_data: Array[Float64], bt_data: Array[Float64], m: Int64, k_dim: Int64, n: Int64) -> Array[Float64]
+  lim = simd4_limit(k_dim)
+  out = Array[Float64].with_capacity((m * n).to_u64)
+  pa = a_data.as_ptr
+  pbt = bt_data.as_ptr
+  i = 0
+  while i < m
+    row_a = i * k_dim
+    j = 0
+    while j < n
+      row_bt = j * k_dim
+      vacc = f64x4.splat(0.0)
+      k = 0
+      while k < lim
+        va = f64x4.load(pa, (row_a + k) * 8)
+        vb = f64x4.load(pbt, (row_bt + k) * 8)
+        vacc = va.fma(vb, vacc)
+        k += 4
+      end
+      acc = vacc.sum
+      while k < k_dim
+        acc += a_data[row_a + k] * bt_data[row_bt + k]
+        k += 1
+      end
+      out.push!(acc)
+      j += 1
+    end
+    i += 1
+  end
+  out
 end
 
 pub struct QrDecomp
@@ -424,110 +538,39 @@ impl Matrix
 
   pub def scale(s: Float64) -> Matrix
     return Matrix.zeros(0, 0) if @rows <= 0 || @cols <= 0
-    total = @rows * @cols
-    out = Array[Float64].with_capacity(total.to_u64)
-    i = 0
-    while i < total
-      out.push!(@data[i] * s)
-      i += 1
-    end
-    Matrix.new(rows: @rows, cols: @cols, data: out)
+    Matrix.new(rows: @rows, cols: @cols, data: vec_scale(@data, s))
   end
 
   pub def add(other: Matrix) -> Result[Matrix, ParseError]
     if @rows != other.rows || @cols != other.cols || @rows <= 0 || @cols <= 0
       return Err(ParseError.simple("Matrix.add: dimension mismatch"))
     end
-    total = @rows * @cols
-    out = Array[Float64].with_capacity(total.to_u64)
-    i = 0
-    while i < total
-      out.push!(@data[i] + other.data[i])
-      i += 1
-    end
-    Ok(Matrix.new(rows: @rows, cols: @cols, data: out))
+    Ok(Matrix.new(rows: @rows, cols: @cols, data: vec_add(@data, other.data)))
   end
 
   pub def sub(other: Matrix) -> Result[Matrix, ParseError]
     if @rows != other.rows || @cols != other.cols || @rows <= 0 || @cols <= 0
       return Err(ParseError.simple("Matrix.sub: dimension mismatch"))
     end
-    total = @rows * @cols
-    out = Array[Float64].with_capacity(total.to_u64)
-    i = 0
-    while i < total
-      out.push!(@data[i] - other.data[i])
-      i += 1
-    end
-    Ok(Matrix.new(rows: @rows, cols: @cols, data: out))
+    Ok(Matrix.new(rows: @rows, cols: @cols, data: vec_sub(@data, other.data)))
   end
 
-  # 4-wide LLVM SIMD (`Vec4f64` FMA) matrix-vector product
+  # 4-wide native LLVM SIMD (`f64x4` FMA + multiversion AVX2/FMA/NEON) matrix-vector product
   pub def matvec(v: Array[Float64]) -> Result[Array[Float64], ParseError]
     if @rows <= 0 || @cols <= 0 || v.size.to_int != @cols
       return Err(ParseError.simple("Matrix.matvec: dimension mismatch"))
     end
-    out = Array[Float64].with_capacity(@rows.to_u64)
-    lim = simd4_limit(@cols)
-    r = 0
-    while r < @rows
-      row_off = r * @cols
-      vacc = Vec4f64.zero
-      c = 0
-      while c < lim
-        va = Vec4f64.from4(@data[row_off + c], @data[row_off + c + 1], @data[row_off + c + 2], @data[row_off + c + 3])
-        vb = Vec4f64.from4(v[c], v[c + 1], v[c + 2], v[c + 3])
-        vacc = va.fma(vb, vacc)
-        c += 4
-      end
-      acc = vacc.hsum
-      while c < @cols
-        acc += @data[row_off + c] * v[c]
-        c += 1
-      end
-      out.push!(acc)
-      r += 1
-    end
-    Ok(out)
+    Ok(matvec_f64_kernel(@data, @rows, @cols, v))
   end
 
-  # Cache-friendly transposed B + 4-wide LLVM SIMD (`Vec4f64` FMA) matrix multiplication
+  # Cache-friendly transposed B + 4-wide native LLVM SIMD (`f64x4` FMA + multiversion AVX2/FMA/NEON) matrix multiplication
   pub def matmul(other: Matrix) -> Result[Matrix, ParseError]
     if @cols != other.rows || @cols <= 0 || @rows <= 0 || other.cols <= 0
       return Err(ParseError.simple("Matrix.matmul: incompatible matrix dimensions"))
     end
-    m = @rows
-    k_dim = @cols
-    n = other.cols
     bt = other.transpose
-    lim = simd4_limit(k_dim)
-    out = Array[Float64].with_capacity((m * n).to_u64)
-
-    i = 0
-    while i < m
-      row_a = i * k_dim
-      j = 0
-      while j < n
-        row_bt = j * k_dim
-        vacc = Vec4f64.zero
-        k = 0
-        while k < lim
-          va = Vec4f64.from4(@data[row_a + k], @data[row_a + k + 1], @data[row_a + k + 2], @data[row_a + k + 3])
-          vb = Vec4f64.from4(bt.data[row_bt + k], bt.data[row_bt + k + 1], bt.data[row_bt + k + 2], bt.data[row_bt + k + 3])
-          vacc = va.fma(vb, vacc)
-          k += 4
-        end
-        acc = vacc.hsum
-        while k < k_dim
-          acc += @data[row_a + k] * bt.data[row_bt + k]
-          k += 1
-        end
-        out.push!(acc)
-        j += 1
-      end
-      i += 1
-    end
-    Ok(Matrix.new(rows: m, cols: n, data: out))
+    out = matmul_f64_kernel(@data, bt.data, @rows, @cols, other.cols)
+    Ok(Matrix.new(rows: @rows, cols: other.cols, data: out))
   end
 
   pub def solve_2x2(b: Array[Float64]) -> Result[Array[Float64], ParseError]

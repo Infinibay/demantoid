@@ -500,7 +500,7 @@ module FmtDemo
 pub verified total pure def compute[T: Equatable + Hashable, const N: UInt64](
   mut a: FixedArray[T, N],
   take b: Option[Int64] = nil,
-  cb: Fn(Int64, Str) -> Bool
+  cb: Fn(Int64, StrView) -> Bool
 ) -> res: (Int64, any Printable)
   (0, 0)
 end
@@ -519,7 +519,7 @@ end
                 assert!(sig.contains("pub verified total pure def compute[T: Equatable + Hashable, const N: UInt64]"), "{sig}");
                 assert!(sig.contains("mut a: FixedArray[T, N]"), "{sig}");
                 assert!(sig.contains("take b: Option[Int64] = ..."), "{sig}");
-                assert!(sig.contains("cb: Fn(Int64, Str) -> Bool"), "{sig}");
+                assert!(sig.contains("cb: Fn(Int64, StrView) -> Bool"), "{sig}");
                 assert!(sig.contains("-> res: (Int64, any Printable)"), "{sig}");
                 let ret_ty = format_type_expr(&f.ret.as_ref().unwrap().ty);
                 assert_eq!(ret_ty, "(Int64, any Printable)");
@@ -542,7 +542,7 @@ fn std_catalog_loads_all_63_modules_and_reloads_once() {
     assert!(empty.modules.is_empty());
 
     empty.reload_if_needed(Some(workspace_std_root()));
-    assert_eq!(empty.modules.len(), 63, "expected all 63 std modules");
+    assert_eq!(empty.modules.len(), 65, "expected all 65 std modules");
     for (name, info) in &empty.modules {
         assert!(!info.summary.is_empty(), "empty summary for std.{name}");
         assert!(info.uri.starts_with("file:///"), "bad uri for std.{name}: {}", info.uri);
@@ -551,7 +551,7 @@ fn std_catalog_loads_all_63_modules_and_reloads_once() {
 
     // Subsequent reload_if_needed does NOT overwrite already loaded catalog
     empty.reload_if_needed(Some(PathBuf::from("/nonexistent_dir_xyz")));
-    assert_eq!(empty.modules.len(), 63);
+    assert_eq!(empty.modules.len(), 65);
 }
 
 // ============================================================================
@@ -969,7 +969,7 @@ end
 #[test]
 fn sync_did_open_mvs_view_in_struct_and_mut_aliasing_diagnostics() {
     let uri1 = "file:///tmp/mvs_view.dm";
-    let bad_view = "module Mvs1\nstruct Bad\n  s: Str\nend\n";
+    let bad_view = "module Mvs1\nstruct Bad\n  s: StrView\nend\n";
     let uri2 = "file:///tmp/mvs_alias.dm";
     let bad_alias = r###"
 module Mvs2
@@ -1116,7 +1116,7 @@ fn sync_did_save_reanalyzes_with_and_without_text() {
         req_initialize(1i64.into(), JsonValue::obj(vec![])),
         notif_did_open(uri, "module SaveDemo\ndef main -> Int64 = 1\n"),
         notif_did_save(uri, None),
-        notif_did_save(uri, Some("module SaveDemo\nstruct Bad\n  v: Str\nend\n")),
+        notif_did_save(uri, Some("module SaveDemo\nstruct Bad\n  v: StrView\nend\n")),
     ]);
     assert_eq!(replies.len(), 4);
     assert!(diag_array(&replies[1]).is_empty());
@@ -1129,7 +1129,7 @@ fn sync_did_close_clears_diagnostics_and_evicts_doc() {
     let uri = "file:///tmp/close_demo.dm";
     let replies = run_session(vec![
         req_initialize(1i64.into(), JsonValue::obj(vec![])),
-        notif_did_open(uri, "module CloseDemo\nstruct Bad\n  v: Str\nend\n"),
+        notif_did_open(uri, "module CloseDemo\nstruct Bad\n  v: StrView\nend\n"),
         notif_did_close(uri),
         req_hover(2, uri, 1, 8),
         req_definition(3, uri, 1, 8),
@@ -1147,7 +1147,7 @@ fn sync_multi_document_isolation() {
     let uri_a = "file:///tmp/doc_a.dm";
     let uri_b = "file:///tmp/doc_b.dm";
     let src_a = "module DocA\ndef alpha_only -> Int64 = 1\n";
-    let src_b = "module DocB\nstruct BadB\n  s: Str\nend\n";
+    let src_b = "module DocB\nstruct BadB\n  s: StrView\nend\n";
 
     let replies = run_session(vec![
         req_initialize(1i64.into(), JsonValue::obj(vec![])),
@@ -1171,7 +1171,7 @@ module CfgTestDemo
 
 #[cfg(test)]
 struct OnlyInTestBad
-  s: Str
+  s: StrView
 end
 
 def main -> Int64 = 0
@@ -1258,7 +1258,7 @@ pub struct Account[T]
 end
 
 view struct SliceView
-  text: Str
+  text: StrView
 end
 
 def use_it(a: Account[Int64], v: SliceView) -> Int64
@@ -1280,7 +1280,7 @@ end
 
     let md2 = hover_markdown(&replies[3]);
     assert!(md2.contains("view struct SliceView"), "{md2}");
-    assert!(md2.contains("text: Str"), "{md2}");
+    assert!(md2.contains("text: StrView"), "{md2}");
 }
 
 #[test]
@@ -1820,7 +1820,7 @@ import std.zzz_nonexistent.
     ]);
 
     let all_std = completion_labels(&replies[2]);
-    assert_eq!(all_std.len(), 63, "expected all 63 std modules");
+    assert_eq!(all_std.len(), 65, "expected all 65 std modules");
     assert!(all_std.contains(&"prelude") && all_std.contains(&"core.bits") && all_std.contains(&"net.ws"));
 
     let core_sub = completion_labels(&replies[3]);

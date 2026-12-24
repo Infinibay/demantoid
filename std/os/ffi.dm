@@ -14,10 +14,37 @@ extern_spec("libc")
   def ffi_c_atoi(s: CStr) -> Int32 as "atoi"
   def ffi_c_abs(x: Int32) -> Int32 as "abs"
   #[cfg(unix)]
-  def ffi_c_getpid -> Int32 as "getpid"
+  def ffi_c_getpid -> res: Int32 as "getpid"
+    ensures res > 0_i32
+  end
   def ffi_c_memcmp(a: RawPtr, b: RawPtr, n: Size) -> Int32 as "memcmp"
   def ffi_c_memmove(dst: RawPtr, src: RawPtr, n: Size) -> RawPtr as "memmove"
   def ffi_c_memset(dst: RawPtr, ch: Int32, n: Size) -> RawPtr as "memset"
+end
+
+# ============================================================
+# Formally Verified C Buffer Alignment & Offset Kernels
+# ============================================================
+
+pub verified total def ffi_align_size(len: UInt64, align: UInt64) -> res: UInt64
+  requires align > 0 && len <= UInt64::MAX - align
+  ensures  res >= len && res - len < align
+  ensures  (len % align) == 0 ==> res == len
+  ensures  (len % align) != 0 ==> res == len + (align - (len % align))
+
+  rem = len % align
+  if rem == 0
+    len
+  else
+    len + (align - rem)
+  end
+end
+
+pub verified total def ffi_offset_in_bounds?(offset: UInt64, elem_size: UInt64, total_len: UInt64) -> res: Bool
+  requires offset <= total_len
+  ensures  res == (elem_size <= total_len - offset)
+
+  elem_size <= total_len - offset
 end
 
 #[cfg(windows)]
@@ -61,7 +88,7 @@ end
 
 pub def string_from_ptr(ptr: RawPtr, len: Size) -> String
   if Ffi.null?(ptr) || len == 0_u64
-    "".to_string
+    ""
   else
     Ffi.string_from_ptr(ptr, len)
   end
@@ -85,15 +112,17 @@ end
 # Safe Wrappers Over Standard `libc` Functions
 # ============================================================
 
-pub def c_strlen(s: Str) -> Size
-  trusted(reason: "s.as_cstr guarantees a NUL-terminated buffer valid for this call") do
-    libc.ffi_c_strlen(s.as_cstr)
+pub def c_strlen(s: StrView) -> Size
+  owned = s.to_string
+  trusted(reason: "owned.as_cstr guarantees a NUL-terminated buffer valid for this call") do
+    libc.ffi_c_strlen(owned.as_cstr)
   end
 end
 
-pub def c_atoi(s: Str) -> Int32
-  trusted(reason: "s.as_cstr guarantees a NUL-terminated buffer valid for libc atoi") do
-    libc.ffi_c_atoi(s.as_cstr)
+pub def c_atoi(s: StrView) -> Int32
+  owned = s.to_string
+  trusted(reason: "owned.as_cstr guarantees a NUL-terminated buffer valid for libc atoi") do
+    libc.ffi_c_atoi(owned.as_cstr)
   end
 end
 

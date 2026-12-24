@@ -403,8 +403,7 @@ impl AssumeBaseTy {
             | Ty::FixedArray(_, _)
             | Ty::Str
             | Ty::String
-            | Ty::Bytes
-            | Ty::StringBuf => Self::AggregateWithLen,
+            | Ty::Bytes => Self::AggregateWithLen,
             _ => Self::Other,
         }
     }
@@ -444,6 +443,7 @@ pub struct FnOptInfo {
 #[derive(Debug, Clone, Default)]
 pub struct ProgramAnalysis {
     pub fn_info: HashMap<String, FnOptInfo>,
+    pub copy_mono_fn_info: HashMap<String, FnOptInfo>,
     pub vectorizable_loops: HashSet<Span>,
     pub verified_bounded_while_loops: HashSet<Span>,
     pub non_wrapping_inc_spans: HashSet<Span>,
@@ -505,6 +505,7 @@ struct LocalFnAnalysis {
     local_purity: Purity,
     local_nofree: bool,
     local_nosync: bool,
+    copy_mono_local: Option<(Purity, bool, bool, bool)>,
     uses_self: bool,
     static_method_calls: HashSet<String>,
     callees: HashSet<String>,
@@ -1025,6 +1026,78 @@ pub fn analyze_program(
         }
         if let Some(ce) = l.callee_ensures {
             analysis.callee_ensures.insert(l.key.clone(), ce);
+        }
+
+        let copy_mono_opt = if let Some((mut cp, mut cnf, mut cns, ctrap)) = l.copy_mono_local {
+            for callee in &l.callees {
+                cp = cp.meet(purity_map.get(callee).copied().unwrap_or(Purity::Impure));
+                if !nofree_map.get(callee).copied().unwrap_or(false) {
+                    cnf = false;
+                }
+                if !nosync_map.get(callee).copied().unwrap_or(false) {
+                    cns = false;
+                }
+            }
+            let cwr = if l.is_total && !l.has_trusted {
+                true
+            } else {
+                matches!(cp, Purity::Pure | Purity::ReadOnly)
+                    && !is_rec
+                    && !l.has_unbounded_loop
+                    && !l.has_trusted
+                    && !ctrap
+                    && l.callees
+                        .iter()
+                        .all(|c| will_return_map.get(c).copied().unwrap_or(false))
+            };
+            let cinline = if l.is_main || cfg.level == OptLevel::O0 {
+                InlineHint::Normal
+            } else if cfg.level.is_minsize() {
+                if matches!(cp, Purity::Pure | Purity::ReadOnly)
+                    && !is_rec
+                    && l.stmt_count <= 2
+                    && !l.has_loops
+                    && !l.has_trusted
+                {
+                    InlineHint::AlwaysInline
+                } else {
+                    InlineHint::Normal
+                }
+            } else if matches!(cp, Purity::Pure | Purity::ReadOnly)
+                && !is_rec
+                && l.stmt_count <= 4
+                && !l.has_loops
+                && !l.has_trusted
+            {
+                InlineHint::AlwaysInline
+            } else if l.stmt_count <= 14 && !l.has_nested_loops && !l.has_trusted {
+                InlineHint::InlineHint
+            } else {
+                InlineHint::Normal
+            };
+            Some(FnOptInfo {
+                purity: cp,
+                will_return: cwr,
+                is_verified: false,
+                is_no_alloc: l.is_no_alloc,
+                is_nofree: cnf,
+                is_nosync: cns,
+                self_nonnull,
+                inline_hint: cinline,
+                tail_recursive: l.tail_recursive,
+                readonly_params: l.readonly_params.clone(),
+                noalias_mut_params: HashSet::new(),
+                mutated_params: l.mutated_params.clone(),
+                param_bounds: HashMap::new(),
+                ret_bound: None,
+                param_refinements: Vec::new(),
+                can_internalize: allow_internalize && !l.is_main,
+            })
+        } else {
+            None
+        };
+        if let Some(cm) = copy_mono_opt {
+            analysis.copy_mono_fn_info.insert(l.key.clone(), cm);
         }
 
         analysis.fn_info.insert(
@@ -1934,8 +2007,7 @@ fn resolve_simple_ty(ty: &TypeExpr, checked: &CheckedProgram) -> Ty {
                 "Char" => Ty::Char,
                 "Unit" | "Void" => Ty::Unit,
                 "String" => Ty::String,
-                "Str" => Ty::Str,
-                "StringBuf" => Ty::StringBuf,
+                "StrView" => Ty::Str,
                 "Bytes" | "Slice" => Ty::Bytes,
                 "Path" => Ty::Path,
                 "CStr" => Ty::CStr,
@@ -2058,7 +2130,7 @@ fn is_int_ty(ty: &Ty) -> bool {
 
 fn is_impure_capability_ty(ty: &Ty) -> bool {
     match ty.base_ty() {
-        Ty::Region | Ty::Pool(_) | Ty::StringBuf | Ty::RawPtr | Ty::CStr | Ty::Fn { .. } => true,
+        Ty::Region | Ty::Pool(_) | Ty::RawPtr | Ty::CStr | Ty::Fn { .. } => true,
         Ty::Struct { name, .. } => matches!(
             name.as_str(),
             "Clock" | "Env" | "File" | "Ffi" | "Region" | "Arena" | "TaskScope" | "Rng" | "Rand"
@@ -2070,7 +2142,7 @@ fn is_impure_capability_ty(ty: &Ty) -> bool {
 
 fn is_droppable_ty(ty: &Ty, index: &SharedIndex<'_>) -> bool {
     match ty.base_ty() {
-        Ty::String | Ty::StringBuf | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) | Ty::Region | Ty::Path => true,
+        Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) | Ty::Region | Ty::Path => true,
         Ty::Struct { name, is_view } => !*is_view && index.droppable_types.contains(name),
         Ty::Option(inner) => is_droppable_ty(inner, index),
         Ty::Result(ok, err) => is_droppable_ty(ok, index) || is_droppable_ty(err, index),
@@ -2238,7 +2310,6 @@ fn is_impure_module_or_type(name: &str) -> bool {
             | "Region"
             | "Arena"
             | "Pool"
-            | "StringBuf"
     )
 }
 
@@ -2280,6 +2351,15 @@ struct FnWalker<'a> {
 
 impl<'a> FnWalker<'a> {
     fn new(f: &'a CollectedFn<'a>, index: &'a SharedIndex<'a>, cfg: &'a OptConfig) -> Self {
+        Self::new_with_mode(f, index, cfg, false)
+    }
+
+    fn new_with_mode(
+        f: &'a CollectedFn<'a>,
+        index: &'a SharedIndex<'a>,
+        cfg: &'a OptConfig,
+        allow_generic_copy: bool,
+    ) -> Self {
         let mut purity = Purity::Pure;
         let mut local_types = HashMap::new();
         let mut param_names = HashSet::new();
@@ -2289,7 +2369,7 @@ impl<'a> FnWalker<'a> {
             Param::Regular { ty, .. } => type_expr_mentions_trait(ty, &index.checked.traits),
             _ => false,
         });
-        let is_generic_fn = f.is_generic || has_trait_param;
+        let is_generic_fn = (!allow_generic_copy && f.is_generic) || has_trait_param;
 
         let mut has_free_or_unknown_call = f.decl.modifiers.trusted_reason.is_some()
             || f.decl.body.is_none()
@@ -2374,7 +2454,7 @@ impl<'a> FnWalker<'a> {
 
         if let Some(ret) = &f.decl.ret {
             let rty = resolve_simple_ty(&ret.ty, index.checked);
-            if matches!(rty.base_ty(), Ty::String | Ty::StringBuf | Ty::Array(_) | Ty::Pool(_) | Ty::Region) {
+            if matches!(rty.base_ty(), Ty::String | Ty::Array(_) | Ty::Pool(_) | Ty::Region) {
                 // Returning heap-owned types almost always allocates or transfers heap memory.
                 purity = purity.meet(Purity::ReadOnly);
             }
@@ -2576,8 +2656,8 @@ impl<'a> FnWalker<'a> {
                         if bname == "Math" {
                             return Ty::Float64;
                         }
-                        if bname == "StringBuf" {
-                            return Ty::StringBuf;
+                        if bname == "String" {
+                            return Ty::String;
                         }
                         if bname == "Array" {
                             return Ty::Array(Box::new(Ty::Unknown));
@@ -2653,7 +2733,19 @@ impl<'a> FnWalker<'a> {
                 StmtKind::Assign { target, op, value } => {
                     self.walk_expr(value);
                     match target {
-                        AssignTarget::Expr(lhs) => match &lhs.kind {
+                        AssignTarget::Expr(lhs) => {
+                            let eff_lhs = match &lhs.kind {
+                                ExprKind::Unary {
+                                    op: UnaryOp::Mut,
+                                    expr: inner,
+                                } if *op == AssignOp::Assign
+                                    && matches!(inner.kind, ExprKind::Ident(_)) =>
+                                {
+                                    inner.as_ref()
+                                }
+                                _ => lhs,
+                            };
+                            match &eff_lhs.kind {
                             ExprKind::Ident(name) => {
                                 if self.param_names.contains(name) {
                                     self.all_mutated_params.insert(name.clone());
@@ -2705,7 +2797,8 @@ impl<'a> FnWalker<'a> {
                                 self.purity = Purity::Impure;
                                 self.walk_expr(lhs);
                             }
-                        },
+                            }
+                        }
                         AssignTarget::Tuple(names) => {
                             let vty = self.infer_expr_ty(value);
                             for (i, n) in names.iter().enumerate() {
@@ -3101,7 +3194,7 @@ impl<'a> FnWalker<'a> {
                 if *op == BinOp::Shl {
                     let lt = self.infer_expr_ty(left);
                     if !is_int_ty(&lt) {
-                        // Likely `StringBuf << ...` or `Array << ...` heap mutation!
+                        // Likely `String << ...` or `Array << ...` heap mutation!
                         if let Some(root) = expr_root_ident(left) {
                             if self.param_names.contains(root) {
                                 self.all_mutated_params.insert(root.to_string());
@@ -3112,6 +3205,7 @@ impl<'a> FnWalker<'a> {
                         }
                         self.purity = Purity::Impure;
                         self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
                     }
                 } else if *op == BinOp::In {
                     if !matches!(right.kind, ExprKind::Range { .. } | ExprKind::Tuple(_)) {
@@ -3128,14 +3222,13 @@ impl<'a> FnWalker<'a> {
                 } else if *op == BinOp::Add {
                     let lt = self.infer_expr_ty(left);
                     let rt = self.infer_expr_ty(right);
-                    if matches!(
-                        lt.base_ty(),
-                        Ty::String | Ty::Str | Ty::StringBuf
-                    ) || matches!(rt.base_ty(), Ty::String | Ty::Str | Ty::StringBuf)
+                    if matches!(lt.base_ty(), Ty::String | Ty::Str)
+                        || matches!(rt.base_ty(), Ty::String | Ty::Str)
                     {
                         // String concatenation allocates on heap!
                         self.purity = Purity::Impure;
                         self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
                     }
                 }
             }
@@ -3331,10 +3424,16 @@ impl<'a> FnWalker<'a> {
                 self.purity = Purity::Impure;
                 self.walk_stmts(body, false);
             }
-            ExprKind::SaturatingBlock { body } => {
+            ExprKind::SaturatingBlock { body } | ExprKind::FastMathBlock { body } => {
                 self.walk_stmts(body, false);
             }
             ExprKind::DispatchCpu { arms, fallback } => {
+                for arm in arms {
+                    self.walk_stmts(&arm.body, false);
+                }
+                self.walk_stmts(fallback, false);
+            }
+            ExprKind::DispatchGpu { arms, fallback } => {
                 for arm in arms {
                     self.walk_stmts(&arm.body, false);
                 }
@@ -3477,6 +3576,7 @@ impl<'a> FnWalker<'a> {
                         }
                     }
                     self.has_free_or_unknown_call = true;
+                    self.has_sync_or_io_call = true;
                     return;
                 }
 
@@ -3492,32 +3592,34 @@ impl<'a> FnWalker<'a> {
                         self.has_sync_or_io_call = true;
                         return;
                     }
-                    if field == "new" {
+                    if matches!(field.as_str(), "new" | "with_capacity") {
                         // Value struct constructor vs heap container constructor.
                         if matches!(
                             bname.as_str(),
-                            "Array" | "StringBuf" | "String" | "Pool" | "Region" | "Bytes"
+                            "Array" | "String" | "Pool" | "Region" | "Bytes"
                         ) {
                             self.purity = Purity::Impure;
                             self.has_free_or_unknown_call = true;
                             return;
                         }
-                        if let Some(st) = self.index.checked.structs.get(bname) {
-                            let has_drop = self
-                                .index
-                                .known_fns
-                                .contains(&format!("{bname}::drop!"));
-                            if !has_drop && st.fields.iter().all(|(_, ty, _)| is_scalar_ty(ty)) {
-                                // Pure value struct construction (all scalar fields, no Drop) -> at most ReadOnly.
-                                self.purity = self.purity.meet(Purity::ReadOnly);
-                            } else {
-                                self.purity = Purity::Impure;
-                                self.has_free_or_unknown_call = true;
-                                if has_drop {
-                                    self.has_sync_or_io_call = true;
+                        if field == "new" {
+                            if let Some(st) = self.index.checked.structs.get(bname) {
+                                let has_drop = self
+                                    .index
+                                    .known_fns
+                                    .contains(&format!("{bname}::drop!"));
+                                if !has_drop && st.fields.iter().all(|(_, ty, _)| is_scalar_ty(ty)) {
+                                    // Pure value struct construction (all scalar fields, no Drop) -> at most ReadOnly.
+                                    self.purity = self.purity.meet(Purity::ReadOnly);
+                                } else {
+                                    self.purity = Purity::Impure;
+                                    self.has_free_or_unknown_call = true;
+                                    if has_drop {
+                                        self.has_sync_or_io_call = true;
+                                    }
                                 }
+                                return;
                             }
-                            return;
                         }
                     }
                     let mkey = format!("{bname}::{field}");
@@ -3946,8 +4048,8 @@ impl<'a> FnWalker<'a> {
                 if *op == BinOp::Add {
                     let lt = self.infer_expr_ty(left);
                     let rt = self.infer_expr_ty(right);
-                    if matches!(lt.base_ty(), Ty::String | Ty::Str | Ty::StringBuf)
-                        || matches!(rt.base_ty(), Ty::String | Ty::Str | Ty::StringBuf)
+                    if matches!(lt.base_ty(), Ty::String | Ty::Str)
+                        || matches!(rt.base_ty(), Ty::String | Ty::Str)
                     {
                         return false;
                     }
@@ -4076,7 +4178,9 @@ impl<'a> FnWalker<'a> {
             }
             ExprKind::TrustedBlock { .. }
             | ExprKind::SaturatingBlock { .. }
+            | ExprKind::FastMathBlock { .. }
             | ExprKind::DispatchCpu { .. }
+            | ExprKind::DispatchGpu { .. }
             | ExprKind::Match { .. }
             | ExprKind::OrControl { .. }
             | ExprKind::Lambda { .. }
@@ -4364,6 +4468,28 @@ fn analyze_single_fn(
         && !walker.has_task_scope
         && !walker.has_defer;
 
+    let has_trait_param = f.decl.params.iter().any(|p| match p {
+        Param::Regular { ty, .. } => type_expr_mentions_trait(ty, &index.checked.traits),
+        _ => false,
+    });
+    let copy_mono_local = if f.is_generic && !has_trait_param {
+        let mut cw = FnWalker::new_with_mode(f, index, cfg, true);
+        cw.walk_body();
+        let c_nofree = !cw.has_free_or_unknown_call
+            && !cw.has_trusted
+            && !cw.has_defer
+            && !cw.has_task_scope
+            && !cw.has_droppable_local;
+        let c_nosync = !cw.has_sync_or_io_call
+            && !cw.has_trusted
+            && !cw.has_task_scope
+            && !cw.has_defer
+            && cw.parallel_loops.is_empty();
+        Some((cw.purity, c_nofree, c_nosync, cw.has_trapping))
+    } else {
+        None
+    };
+
     LocalFnAnalysis {
         key: f.key.clone(),
         owner: f.owner.clone(),
@@ -4375,6 +4501,7 @@ fn analyze_single_fn(
         local_purity: walker.purity,
         local_nofree,
         local_nosync,
+        copy_mono_local,
         uses_self: walker.uses_self,
         static_method_calls: walker.static_method_calls,
         callees: walker.callees,
@@ -4649,10 +4776,32 @@ fn count_self_calls_expr(
                 count_self_calls_stmts(stmts, fn_name, is_method, false, tail_calls, non_tail_calls);
             }
         }
-        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+        ExprKind::TrustedBlock { body, .. }
+        | ExprKind::SaturatingBlock { body }
+        | ExprKind::FastMathBlock { body } => {
             count_self_calls_stmts(body, fn_name, is_method, false, tail_calls, non_tail_calls);
         }
         ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                count_self_calls_stmts(
+                    &arm.body,
+                    fn_name,
+                    is_method,
+                    false,
+                    tail_calls,
+                    non_tail_calls,
+                );
+            }
+            count_self_calls_stmts(
+                fallback,
+                fn_name,
+                is_method,
+                false,
+                tail_calls,
+                non_tail_calls,
+            );
+        }
+        ExprKind::DispatchGpu { arms, fallback } => {
             for arm in arms {
                 count_self_calls_stmts(
                     &arm.body,
@@ -4839,10 +4988,17 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
                         .as_ref()
                         .is_some_and(|stmts| stmts.iter().any(|s| stmt_mentions_ident(s, name))))
         }
-        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+        ExprKind::TrustedBlock { body, .. }
+        | ExprKind::SaturatingBlock { body }
+        | ExprKind::FastMathBlock { body } => {
             body.iter().any(|s| stmt_mentions_ident(s, name))
         }
         ExprKind::DispatchCpu { arms, fallback } => {
+            arms.iter()
+                .any(|a| a.body.iter().any(|s| stmt_mentions_ident(s, name)))
+                || fallback.iter().any(|s| stmt_mentions_ident(s, name))
+        }
+        ExprKind::DispatchGpu { arms, fallback } => {
             arms.iter()
                 .any(|a| a.body.iter().any(|s| stmt_mentions_ident(s, name)))
                 || fallback.iter().any(|s| stmt_mentions_ident(s, name))
@@ -5173,10 +5329,16 @@ fn collect_modified_vars_expr(expr: &Expr, out: &mut HashSet<String>) {
                 collect_modified_vars_expr(e, out);
             }
         }
-        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
-            collect_modified_vars(body, out)
-        }
+        ExprKind::TrustedBlock { body, .. }
+        | ExprKind::SaturatingBlock { body }
+        | ExprKind::FastMathBlock { body } => collect_modified_vars(body, out),
         ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                collect_modified_vars(&arm.body, out);
+            }
+            collect_modified_vars(fallback, out);
+        }
+        ExprKind::DispatchGpu { arms, fallback } => {
             for arm in arms {
                 collect_modified_vars(&arm.body, out);
             }
@@ -5262,7 +5424,6 @@ fn is_builtin_readonly_aggregate_ty(ty: &Ty) -> bool {
             | Ty::Bytes
             | Ty::Str
             | Ty::String
-            | Ty::StringBuf
             | Ty::Option(_)
             | Ty::Result(_, _)
     )

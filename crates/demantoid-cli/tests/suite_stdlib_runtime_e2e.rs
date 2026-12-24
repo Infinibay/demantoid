@@ -1535,9 +1535,9 @@ def main -> Int64
   assert fmt.pad_center("x", 5, "-") == "--x--"
   assert fmt.join_printable([1, 2, 3], ", ") == "1, 2, 3"
 
-  sb = StringBuf.new
+  mut sb = String.new
   fmt.write_kv!(mut sb, "env", "prod")
-  assert sb.freeze == "env=prod"
+  assert sb == "env=prod"
 
   tbl = fmt.table(
     ["Name".to_string, "Val".to_string],
@@ -1962,13 +1962,13 @@ import std.io.compress
 import std.io.bytes
 
 def main -> Int64
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 20
     sb.push!("AAAAABBBBBCCCCCDDDDD_demantoid_lz4_block_")
     i += 1
   end
-  payload = sb.freeze.as_bytes.to_array
+  payload = sb.as_bytes.to_array
 
   # RLE round-trip
   rle_c = compress.rle_compress(payload)
@@ -2003,13 +2003,13 @@ import std.io.compress
 import std.io.bytes
 
 def main -> Int64
-  sb = StringBuf.new
+  mut sb = String.new
   i = 0
   while i < 15
     sb.push!("The quick brown fox jumps over the lazy dog. 0123456789!\n")
     i += 1
   end
-  payload = sb.freeze.as_bytes.to_array
+  payload = sb.as_bytes.to_array
 
   # DEFLATE dynamic + stored
   dc = compress.deflate_compress(payload)
@@ -3003,7 +3003,7 @@ fn crypto_chacha20_poly1305_roundtrip_and_tamper_rejection() {
 import std.crypto
 import std.crypto.encoding
 
-def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
+def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
   arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   i = 0
@@ -3014,7 +3014,7 @@ def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
   out
 end
 
-def fixed12_from_hex(hex: Str) -> FixedArray[UInt8, 12]
+def fixed12_from_hex(hex: StrView) -> FixedArray[UInt8, 12]
   arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 12] = FixedArray.filled(0_u8)
   i = 0
@@ -3066,7 +3066,7 @@ fn crypto_aes256_gcm_roundtrip_and_tamper_rejection() {
 import std.crypto
 import std.crypto.encoding
 
-def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
+def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
   arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   i = 0
@@ -3077,7 +3077,7 @@ def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
   out
 end
 
-def fixed12_from_hex(hex: Str) -> FixedArray[UInt8, 12]
+def fixed12_from_hex(hex: StrView) -> FixedArray[UInt8, 12]
   arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 12] = FixedArray.filled(0_u8)
   i = 0
@@ -3128,7 +3128,7 @@ fn crypto_x25519_key_agreement_and_rfc7748_vector() {
 import std.crypto
 import std.crypto.encoding
 
-def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
+def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
   arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   i = 0
@@ -3176,7 +3176,7 @@ fn crypto_ed25519_sign_verify_and_tamper_rejection() {
 import std.crypto
 import std.crypto.encoding
 
-def fixed32_from_hex(hex: Str) -> FixedArray[UInt8, 32]
+def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
   arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   i = 0
@@ -3468,7 +3468,7 @@ fn net_unix_socket_loopback_ipc() {
 
 import std.net
 
-def unix_cli(p: Str) -> String
+def unix_cli(p: StrView) -> String
   c = UnixStream.connect(p).unwrap
   _ = c.set_timeouts!(3000, 3000)
   _ = c.write_all!("unix-hi".as_bytes).unwrap

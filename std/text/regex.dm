@@ -40,25 +40,31 @@ pub struct RegexMatch
   start: Int64
   finish: Int64
   text: String
+
+  invariant @start >= 0 && @start <= @finish
 end
 
 impl RegexMatch
-  pub def len -> Int64
+  pub verified total def len -> res: Int64
+    ensures res == @finish - @start && res >= 0
+
     @finish - @start
   end
 
-  pub def empty? -> Bool
+  pub verified total def empty? -> res: Bool
+    ensures res == (@start >= @finish)
+
     @start >= @finish
   end
 
-  pub def as_str -> Str
-    @text.as_str
+  pub def as_str -> StrView
+    @text
   end
 end
 
 impl Printable for RegexMatch
   pub def to_s -> String
-    @text.to_string
+    @text.clone
   end
 end
 
@@ -191,19 +197,19 @@ pub struct Regex
 end
 
 impl RegexCompiler
-  def create(pat: Str) -> RegexCompiler
+  def create(pat: StrView) -> RegexCompiler
     RegexCompiler.new(
       pat: pat.to_string,
-      plen: pat.size.to_int,
+      plen: pat.size,
       pos: 0,
       depth: 0,
-      err: "".to_string,
+      err: "",
       err_pos: 0,
       has_err: false
     )
   end
 
-  def fail!(msg: Str)
+  def fail!(msg: StrView)
     if !@has_err
       @has_err = true
       @err = msg.to_string
@@ -478,7 +484,7 @@ end
 # ============================================================
 
 impl Regex
-  pub def compile(pat: Str) -> Result[Regex, ParseError]
+  pub def compile(pat: StrView) -> Result[Regex, ParseError]
     re = Regex.new(
       ops: Array[UInt8].with_capacity(32_u64),
       arg: Array[Int64].with_capacity(32_u64),
@@ -491,7 +497,7 @@ impl Regex
     c = RegexCompiler.create(pat)
     root_s, root_e = c.parse_expr!(mut re)
     if c.has_err
-      return Err(ParseError.at_src(pat, c.err_pos, c.err.as_str))
+      return Err(ParseError.at_src(pat, c.err_pos, c.err))
     end
     if c.pos < c.plen
       return Err(ParseError.at_src(pat, c.pos, "unexpected ')' in regex pattern"))
@@ -504,8 +510,8 @@ impl Regex
   end
 
   # Leftmost-longest O(N*M) Thompson NFA search starting at `from_pos`
-  def find_from(text: Str, from_pos: Int64) -> Option[(Int64, Int64)]
-    tlen = text.size.to_int
+  def find_from(text: StrView, from_pos: Int64) -> Option[(Int64, Int64)]
+    tlen = text.size
     return None if from_pos < 0 || from_pos > tlen || @num_states <= 0
 
     ns = @num_states
@@ -671,11 +677,11 @@ impl Regex
     end
   end
 
-  pub def is_match?(text: Str) -> Bool
+  pub def is_match?(text: StrView) -> Bool
     find_from(text, 0).some?
   end
 
-  pub def find(text: Str) -> Option[RegexMatch]
+  pub def find(text: StrView) -> Option[RegexMatch]
     m = find_from(text, 0)
     match m
       when Some((s, e)) then Some(RegexMatch.new(start: s, finish: e, text: text.slice(s, e).to_string))
@@ -683,9 +689,9 @@ impl Regex
     end
   end
 
-  pub def find_all(text: Str) -> Array[RegexMatch]
+  pub def find_all(text: StrView) -> Array[RegexMatch]
     out = Array[RegexMatch].new
-    tlen = text.size.to_int
+    tlen = text.size
     pos = 0
     while pos <= tlen
       m = find_from(text, pos)
@@ -699,21 +705,21 @@ impl Regex
     out
   end
 
-  pub def replace(text: Str, repl: Str) -> String
+  pub def replace(text: StrView, repl: StrView) -> String
     m = find_from(text, 0)
     return text.to_string if m.none?
     s, e = m.unwrap
-    tlen = text.size.to_int
-    buf = StringBuf.with_capacity((tlen + repl.size.to_int).to_u64)
+    tlen = text.size
+    mut buf = String.with_capacity(tlen + repl.size)
     buf << text.slice(0, s)
     buf << repl
     buf << text.slice(e, tlen)
-    buf.freeze
+    buf
   end
 
-  pub def replace_all(text: Str, repl: Str) -> String
-    tlen = text.size.to_int
-    buf = StringBuf.with_capacity((tlen + 16).to_u64)
+  pub def replace_all(text: StrView, repl: StrView) -> String
+    tlen = text.size
+    mut buf = String.with_capacity(tlen + 16)
     pos = 0
     last_emit = 0
     while pos <= tlen
@@ -740,12 +746,12 @@ impl Regex
     if last_emit < tlen
       buf << text.slice(last_emit, tlen)
     end
-    buf.freeze
+    buf
   end
 
-  pub def split(text: Str) -> Array[String]
+  pub def split(text: StrView) -> Array[String]
     out = Array[String].new
-    tlen = text.size.to_int
+    tlen = text.size
     pos = 0
     last_emit = 0
     while pos <= tlen
@@ -767,11 +773,11 @@ end
 # Convenience Module-Scoped Helpers
 # ============================================================
 
-pub def compile(pat: Str) -> Result[Regex, ParseError]
+pub def compile(pat: StrView) -> Result[Regex, ParseError]
   Regex.compile(pat)
 end
 
-pub def is_match?(pat: Str, text: Str) -> Bool
+pub def is_match?(pat: StrView, text: StrView) -> Bool
   r = Regex.compile(pat)
   match r
     when Ok(re) then re.is_match?(text)
@@ -779,7 +785,7 @@ pub def is_match?(pat: Str, text: Str) -> Bool
   end
 end
 
-pub def find(pat: Str, text: Str) -> Option[RegexMatch]
+pub def find(pat: StrView, text: StrView) -> Option[RegexMatch]
   r = Regex.compile(pat)
   match r
     when Ok(re) then re.find(text)
@@ -787,7 +793,7 @@ pub def find(pat: Str, text: Str) -> Option[RegexMatch]
   end
 end
 
-pub def find_all(pat: Str, text: Str) -> Array[RegexMatch]
+pub def find_all(pat: StrView, text: StrView) -> Array[RegexMatch]
   r = Regex.compile(pat)
   match r
     when Ok(re) then re.find_all(text)
@@ -795,7 +801,7 @@ pub def find_all(pat: Str, text: Str) -> Array[RegexMatch]
   end
 end
 
-pub def replace_all(pat: Str, text: Str, repl: Str) -> String
+pub def replace_all(pat: StrView, text: StrView, repl: StrView) -> String
   r = Regex.compile(pat)
   match r
     when Ok(re) then re.replace_all(text, repl)

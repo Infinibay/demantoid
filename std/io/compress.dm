@@ -1070,8 +1070,8 @@ end
 # 6. POSIX ustar TAR & TAR.GZ Archives (Zip-Slip Hardened)
 # ============================================================
 
-pub def tar_safe_path?(p: Str) -> Bool
-  len = p.size.to_int
+pub def tar_safe_path?(p: StrView) -> Bool
+  len = p.size
   return false if len == 0 || len > 255
   first = p.byte_at(0)
   return false if first == 47_u8 || first == 92_u8
@@ -1107,19 +1107,19 @@ pub struct TarEntry
 end
 
 impl TarEntry
-  pub def file(name: Str, data: Array[UInt8]) -> TarEntry
+  pub def file(name: StrView, data: Array[UInt8]) -> TarEntry
     copy = data.as_bytes.to_array
     sz = copy.size.to_int
     TarEntry.new(name: name.to_string, size: sz, mode: 420, mtime: 0, typeflag: 48_u8, data: take copy)
   end
 
-  pub def text_file(name: Str, content: Str) -> TarEntry
+  pub def text_file(name: StrView, content: StrView) -> TarEntry
     arr = content.as_bytes.to_array
     n = arr.size.to_int
     TarEntry.new(name: name.to_string, size: n, mode: 420, mtime: 0, typeflag: 48_u8, data: take arr)
   end
 
-  pub def dir(name: Str) -> TarEntry
+  pub def dir(name: StrView) -> TarEntry
     empty = Array[UInt8].new
     TarEntry.new(name: name.to_string, size: 0, mode: 493, mtime: 0, typeflag: 53_u8, data: take empty)
   end
@@ -1131,18 +1131,18 @@ impl TarEntry
   pub def data_as_string -> String
     n = @data.size.to_int
     return "" if n == 0
-    buf = StringBuf.with_capacity(@data.size)
+    buf = String.with_capacity(n)
     i = 0
     while i < n
       buf.push_byte!(@data[i])
       i += 1
     end
-    buf.freeze
+    buf
   end
 end
 
-def tar_write_str_field!(mut hdr: Array[UInt8], off: Int64, max_len: Int64, s: Str)
-  slen = s.size.to_int
+def tar_write_str_field!(mut hdr: Array[UInt8], off: Int64, max_len: Int64, s: StrView)
+  slen = s.size
   lim = if slen < max_len then slen else max_len end
   i = 0
   while i < lim
@@ -1164,7 +1164,7 @@ def tar_write_octal!(mut hdr: Array[UInt8], off: Int64, width: Int64, val: Int64
 end
 
 def tar_read_cstr(archive: Array[UInt8], off: Int64, max_len: Int64) -> String
-  buf = StringBuf.with_capacity(max_len.to_size)
+  buf = String.with_capacity(max_len)
   i = 0
   while i < max_len
     b = archive[off + i]
@@ -1172,7 +1172,7 @@ def tar_read_cstr(archive: Array[UInt8], off: Int64, max_len: Int64) -> String
     buf.push_byte!(b)
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 def tar_read_octal(archive: Array[UInt8], off: Int64, width: Int64) -> Result[Int64, IoError]
@@ -1225,11 +1225,11 @@ def tar_parse_entry_name(archive: Array[UInt8], off: Int64) -> String
   if prefix.empty?
     name
   else
-    buf = StringBuf.with_capacity(prefix.size + name.size + 2)
+    buf = String.with_capacity(prefix.size + name.size + 2)
     buf << prefix
     buf.push_byte!(47_u8)
     buf << name
-    buf.freeze
+    buf
   end
 end
 
@@ -1241,7 +1241,7 @@ pub def tar_pack(entries: Array[TarEntry]) -> Result[Array[UInt8], IoError]
     if !tar_safe_path?(entries[idx].name)
       return Err(IoError.invalid("unsafe archive entry path rejected: #{entries[idx].name}"))
     end
-    if entries[idx].name.size.to_int > 100
+    if entries[idx].name.size > 100
       return Err(IoError.invalid("TAR entry name exceeds 100-byte ustar name field"))
     end
     dlen = entries[idx].data.size.to_int
@@ -1372,7 +1372,7 @@ pub def tar_list(archive: Array[UInt8]) -> Result[Array[String], IoError]
   Ok(names)
 end
 
-pub def tar_extract_entry(archive: Array[UInt8], target_name: Str) -> Result[TarEntry, IoError]
+pub def tar_extract_entry(archive: Array[UInt8], target_name: StrView) -> Result[TarEntry, IoError]
   return Err(IoError.invalid("unsafe target path rejected")) if !tar_safe_path?(target_name)
   total = archive.size.to_int
   return Err(IoError.unexpected_eof("TAR archive shorter than 512 bytes")) if total < 512

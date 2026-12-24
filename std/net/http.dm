@@ -63,7 +63,7 @@ pub def status_server_error?(code: Int64) -> Bool = code >= 500 && code <= 599
 # 2. Status Reason Phrases, MIME Types & RFC 9110 Validation Guards
 # ============================================================
 
-pub def status_text(code: Int64) -> Str
+pub def status_text(code: Int64) -> StrView
   if code == 100
     "Continue"
   elsif code == 101
@@ -135,7 +135,7 @@ pub def status_text(code: Int64) -> Str
   end
 end
 
-pub def mime_from_ext(ext: Str) -> Str
+pub def mime_from_ext(ext: StrView) -> StrView
   e = ext.trim.strip_prefix(".")
   if e.casecmp?("html") || e.casecmp?("htm")
     "text/html; charset=utf-8"
@@ -194,8 +194,8 @@ pub def mime_from_ext(ext: Str) -> Str
   end
 end
 
-pub def header_safe?(s: Str) -> Bool
-  len = s.size.to_int
+pub def header_safe?(s: StrView) -> Bool
+  len = s.size
   i = 0
   while i < len
     b = s.byte_at(i)
@@ -207,8 +207,8 @@ end
 
 # RFC 9110 §5.6.2 full `tchar` token validation for HTTP header names & methods:
 # `! # $ % & ' * + - . ^ _ ` | ~` plus ASCII alphanumeric.
-pub def header_name_safe?(name: Str) -> Bool
-  len = name.size.to_int
+pub def header_name_safe?(name: StrView) -> Bool
+  len = name.size
   return false if len == 0
   i = 0
   while i < len
@@ -231,28 +231,28 @@ end
 def bytes_to_string(arr: Array[UInt8]) -> String
   n = arr.size.to_int
   return "" if n == 0
-  sb = StringBuf.with_capacity(arr.size)
+  mut sb = String.with_capacity(n)
   i = 0
   while i < n
     sb.push_byte!(arr[i])
     i += 1
   end
-  sb.freeze
+  sb
 end
 
 def bytes_slice_to_string(arr: Array[UInt8], start: Int64, stop: Int64) -> String
   return "" if stop <= start
-  sb = StringBuf.with_capacity((stop - start).to_size)
+  mut sb = String.with_capacity(stop - start)
   i = start
   while i < stop
     sb.push_byte!(arr[i])
     i += 1
   end
-  sb.freeze
+  sb
 end
 
-def str_to_byte_array(s: Str) -> Array[UInt8]
-  n = s.size.to_int
+def str_to_byte_array(s: StrView) -> Array[UInt8]
+  n = s.size
   out = Array[UInt8].with_capacity(n.to_size)
   i = 0
   while i < n
@@ -262,8 +262,8 @@ def str_to_byte_array(s: Str) -> Array[UInt8]
   out
 end
 
-def push_str_bytes!(mut out: Array[UInt8], s: Str)
-  n = s.size.to_int
+def push_str_bytes!(mut out: Array[UInt8], s: StrView)
+  n = s.size
   i = 0
   while i < n
     out.push!(s.byte_at(i))
@@ -351,9 +351,9 @@ def find_bytes_pattern(hay: Bytes, start: Int64, pat: Array[UInt8]) -> Int64
   -1
 end
 
-def ascii_lower(s: Str) -> String
-  n = s.size.to_int
-  sb = StringBuf.with_capacity(s.size)
+def ascii_lower(s: StrView) -> String
+  n = s.size
+  mut sb = String.with_capacity(n)
   i = 0
   while i < n
     b = s.byte_at(i)
@@ -364,12 +364,12 @@ def ascii_lower(s: Str) -> String
     end
     i += 1
   end
-  sb.freeze
+  sb
 end
 
-def parse_nonneg_dec(s: Str) -> Int64
+def parse_nonneg_dec(s: StrView) -> Int64
   t = s.trim
-  len = t.size.to_int
+  len = t.size
   return -1 if len == 0 || len > 15
   acc = 0
   i = 0
@@ -392,18 +392,18 @@ def int_to_hex(n: Int64) -> String
     digits.push!(ch)
     v = v / 16
   end
-  buf = StringBuf.with_capacity(digits.size)
+  mut buf = String.with_capacity(digits.size.to_int)
   i = digits.size.to_int - 1
   while i >= 0
     buf.push_byte!(digits[i])
     i -= 1
   end
-  buf.freeze
+  buf
 end
 
-def parse_hex_i64(s: Str) -> Int64
+def parse_hex_i64(s: StrView) -> Int64
   t = s.trim
-  len = t.size.to_int
+  len = t.size
   return -1 if len == 0 || len > 15
   acc = 0
   i = 0
@@ -425,9 +425,9 @@ def parse_hex_i64(s: Str) -> Int64
   acc
 end
 
-def sanitize_quoted_param(s: Str) -> String
-  len = s.size.to_int
-  sb = StringBuf.with_capacity((len + 8).to_size)
+def sanitize_quoted_param(s: StrView) -> String
+  len = s.size
+  mut sb = String.with_capacity(len + 8)
   i = 0
   while i < len
     b = s.byte_at(i)
@@ -441,12 +441,12 @@ def sanitize_quoted_param(s: Str) -> String
     end
     i += 1
   end
-  sb.freeze
+  sb
 end
 
-def sanitize_header_val(s: Str) -> String
-  len = s.size.to_int
-  sb = StringBuf.with_capacity(s.size)
+def sanitize_header_val(s: StrView) -> String
+  len = s.size
+  mut sb = String.with_capacity(len)
   i = 0
   while i < len
     b = s.byte_at(i)
@@ -455,12 +455,12 @@ def sanitize_header_val(s: Str) -> String
     end
     i += 1
   end
-  sb.freeze
+  sb
 end
 
 def bytes_to_hex_str(raw: Array[UInt8]) -> String
   n = raw.size.to_int
-  sb = StringBuf.with_capacity((n * 2).to_size)
+  mut sb = String.with_capacity(n * 2)
   i = 0
   while i < n
     v = raw[i].to_i64
@@ -470,7 +470,7 @@ def bytes_to_hex_str(raw: Array[UInt8]) -> String
     sb.push_byte!(if lo < 10 then (48 + lo).to_u8 else (87 + lo).to_u8 end)
     i += 1
   end
-  sb.freeze
+  sb
 end
 
 # ============================================================
@@ -478,13 +478,13 @@ end
 # ============================================================
 
 pub view struct HttpReqLine
-  method: Str
-  target: Str
-  version: Str
+  method: StrView
+  target: StrView
+  version: StrView
 end
 
-pub def parse_req_line(line: Str) -> HttpReqLine
-  len = line.size.to_int
+pub def parse_req_line(line: StrView) -> HttpReqLine
+  len = line.size
   end_i = len
   while end_i > 0 && (line.byte_at(end_i - 1) == 10_u8 || line.byte_at(end_i - 1) == 13_u8 || line.byte_at(end_i - 1) == 32_u8)
     end_i -= 1
@@ -521,23 +521,27 @@ pub def parse_req_line(line: Str) -> HttpReqLine
   )
 end
 
-pub def header_get(raw_headers: Str, name: Str) -> Str
-  len = raw_headers.size.to_int
+pub def header_get(raw_headers: StrView, name: StrView) -> StrView
+  len = raw_headers.size
   pos = 0
   while pos < len
     rest = raw_headers.slice(pos, len)
-    nl = rest.index_of('\n')
-    raw_line = if nl < 0 then rest else rest.slice(0, nl) end
+    nl = rest.find_char('\n')
+    raw_line = if p = nl then rest.slice(0, p) else rest end
     line = raw_line.strip_suffix("\r")
-    colon = line.index_of(':')
-    if colon > 0
-      h_name = line.slice(0, colon).trim
-      if h_name.casecmp?(name)
-        return line.slice(colon + 1, line.size).trim
+    if colon = line.find_char(':')
+      if colon > 0
+        h_name = line.slice(0, colon).trim
+        if h_name.casecmp?(name)
+          return line.slice(colon + 1, line.size).trim
+        end
       end
     end
-    break if nl < 0
-    pos = pos + nl + 1
+    if p = nl
+      pos = pos + p + 1
+    else
+      break
+    end
   end
   ""
 end
@@ -552,7 +556,7 @@ pub struct HttpHeader
 end
 
 impl HttpHeader
-  pub def of(name: Str, value: Str) -> HttpHeader
+  pub def of(name: StrView, value: StrView) -> HttpHeader
     HttpHeader.new(name: name.to_string, value: value.to_string)
   end
 end
@@ -577,7 +581,7 @@ impl HttpHeaders
     n = @names.size.to_int
     i = 0
     while i < n
-      lc = ascii_lower(@names[i].as_str)
+      lc = ascii_lower(@names[i])
       if !@index.has?(lc)
         @index.set!(lc, i)
       end
@@ -586,7 +590,7 @@ impl HttpHeaders
   end
 
   # Replaces all occurrences of `name` with `val` (ignores invalid header names or unsafe CRLF input).
-  pub def set!(name: Str, val: Str)
+  pub def set!(name: StrView, val: StrView)
     return if !header_name_safe?(name) || !header_safe?(val)
     lc = ascii_lower(name)
     if !@index.has?(lc)
@@ -602,15 +606,15 @@ impl HttpHeaders
     new_vals = Array[String].with_capacity(n.to_size)
     i = 0
     while i < n
-      if @names[i].as_str.casecmp?(name)
+      if @names[i].casecmp?(name)
         if !found
-          new_names.push!(@names[i].to_string)
+          new_names.push!(@names[i].clone)
           new_vals.push!(val.to_string)
           found = true
         end
       else
-        new_names.push!(@names[i].to_string)
-        new_vals.push!(@vals[i].to_string)
+        new_names.push!(@names[i].clone)
+        new_vals.push!(@vals[i].clone)
       end
       i += 1
     end
@@ -619,7 +623,7 @@ impl HttpHeaders
     rebuild_index!
   end
 
-  pub def set_checked!(name: Str, val: Str) -> Result[Unit, ParseError]
+  pub def set_checked!(name: StrView, val: StrView) -> Result[Unit, ParseError]
     if !header_name_safe?(name)
       return Err(ParseError.simple("HTTP invalid or unsafe header name"))
     end
@@ -631,7 +635,7 @@ impl HttpHeaders
   end
 
   # Appends a header value without overwriting existing entries (supports multi-headers like `Set-Cookie`).
-  pub def append!(name: Str, val: Str)
+  pub def append!(name: StrView, val: StrView)
     return if !header_name_safe?(name) || !header_safe?(val)
     idx = @names.size.to_int
     @names.push!(name.to_string)
@@ -642,7 +646,7 @@ impl HttpHeaders
     end
   end
 
-  pub def append_checked!(name: Str, val: Str) -> Result[Unit, ParseError]
+  pub def append_checked!(name: StrView, val: StrView) -> Result[Unit, ParseError]
     if !header_name_safe?(name)
       return Err(ParseError.simple("HTTP invalid or unsafe header name"))
     end
@@ -654,39 +658,39 @@ impl HttpHeaders
   end
 
   # O(1) case-insensitive header lookup.
-  pub def get(name: Str) -> String
+  pub def get(name: StrView) -> String
     lc = ascii_lower(name)
     if idx = @index.get(lc)
-      return @vals[idx].to_string
+      return @vals[idx].clone
     end
     ""
   end
 
-  pub def get_opt(name: Str) -> Option[String]
+  pub def get_opt(name: StrView) -> Option[String]
     lc = ascii_lower(name)
     if idx = @index.get(lc)
-      Some(@vals[idx].to_string)
+      Some(@vals[idx].clone)
     else
       None
     end
   end
 
-  pub def get_all(name: Str) -> Array[String]
+  pub def get_all(name: StrView) -> Array[String]
     out = Array[String].new
     lc = ascii_lower(name)
     return out if !@index.has?(lc)
     n = @names.size.to_int
     i = 0
     while i < n
-      if @names[i].as_str.casecmp?(name)
-        out.push!(@vals[i].to_string)
+      if @names[i].casecmp?(name)
+        out.push!(@vals[i].clone)
       end
       i += 1
     end
     out
   end
 
-  pub def remove!(name: Str) -> Bool
+  pub def remove!(name: StrView) -> Bool
     lc = ascii_lower(name)
     return false if !@index.has?(lc)
     n = @names.size.to_int
@@ -694,9 +698,9 @@ impl HttpHeaders
     new_vals = Array[String].with_capacity(n.to_size)
     i = 0
     while i < n
-      if !@names[i].as_str.casecmp?(name)
-        new_names.push!(@names[i].to_string)
-        new_vals.push!(@vals[i].to_string)
+      if !@names[i].casecmp?(name)
+        new_names.push!(@names[i].clone)
+        new_vals.push!(@vals[i].clone)
       end
       i += 1
     end
@@ -707,7 +711,7 @@ impl HttpHeaders
   end
 
   # O(1) case-insensitive presence check.
-  pub def has?(name: Str) -> Bool
+  pub def has?(name: StrView) -> Bool
     @index.has?(ascii_lower(name))
   end
 
@@ -720,7 +724,7 @@ impl HttpHeaders
     out = Array[HttpHeader].with_capacity(n.to_size)
     i = 0
     while i < n
-      out.push!(HttpHeader.new(name: @names[i].to_string, value: @vals[i].to_string))
+      out.push!(HttpHeader.new(name: @names[i].clone, value: @vals[i].clone))
       i += 1
     end
     out
@@ -731,14 +735,14 @@ impl HttpHeaders
     n = @names.size.to_int
     i = 0
     while i < n
-      out.append!(@names[i].as_str, @vals[i].as_str)
+      out.append!(@names[i], @vals[i])
       i += 1
     end
     out
   end
 
   pub def format -> String
-    buf = StringBuf.with_capacity(128)
+    mut buf = String.with_capacity(128)
     n = @names.size.to_int
     i = 0
     while i < n
@@ -748,7 +752,7 @@ impl HttpHeaders
       buf << "\r\n"
       i += 1
     end
-    buf.freeze
+    buf
   end
 end
 
@@ -756,28 +760,32 @@ end
 # 6. Cookies, Chunked Codec, Form, Binary Multipart, SSE & Auth
 # ============================================================
 
-pub def cookie_get(cookie_hdr: Str, name: Str) -> Str
-  len = cookie_hdr.size.to_int
+pub def cookie_get(cookie_hdr: StrView, name: StrView) -> StrView
+  len = cookie_hdr.size
   pos = 0
   while pos < len
     rest = cookie_hdr.slice(pos, len)
-    semi = rest.index_of(';')
-    pair = (if semi < 0 then rest else rest.slice(0, semi) end).trim
-    eq = pair.index_of('=')
-    if eq > 0
-      k = pair.slice(0, eq).trim
-      if k == name
-        return pair.slice(eq + 1, pair.size).trim
+    semi = rest.find_char(';')
+    pair = (if s = semi then rest.slice(0, s) else rest end).trim
+    if eq = pair.find_char('=')
+      if eq > 0
+        k = pair.slice(0, eq).trim
+        if k == name
+          return pair.slice(eq + 1, pair.size).trim
+        end
       end
     end
-    break if semi < 0
-    pos = pos + semi + 1
+    if s = semi
+      pos = pos + s + 1
+    else
+      break
+    end
   end
   ""
 end
 
-pub def set_cookie(name: Str, val: Str, path: Str, max_age: Int64, http_only: Bool, secure: Bool) -> String
-  buf = StringBuf.with_capacity(name.size + val.size + path.size + 48)
+pub def set_cookie(name: StrView, val: StrView, path: StrView, max_age: Int64, http_only: Bool, secure: Bool) -> String
+  mut buf = String.with_capacity(name.size + val.size + path.size + 48)
   buf << name
   buf.push_byte!(61_u8)
   buf << val
@@ -794,7 +802,7 @@ pub def set_cookie(name: Str, val: Str, path: Str, max_age: Int64, http_only: Bo
   if secure
     buf << "; Secure"
   end
-  buf.freeze
+  buf
 end
 
 pub def chunked_encode_bytes(body: Bytes, chunk_size: Int64) -> Array[UInt8]
@@ -810,7 +818,7 @@ pub def chunked_encode_bytes(body: Bytes, chunk_size: Int64) -> Array[UInt8]
     rem = len - pos
     take_n = if rem < step then rem else step end
     hex = int_to_hex(take_n)
-    push_str_bytes!(mut out, hex.as_str)
+    push_str_bytes!(mut out, hex)
     push_str_bytes!(mut out, "\r\n")
     k = 0
     while k < take_n
@@ -824,11 +832,11 @@ pub def chunked_encode_bytes(body: Bytes, chunk_size: Int64) -> Array[UInt8]
   out
 end
 
-pub def chunked_encode_sized(body: Str, chunk_size: Int64) -> String
-  len = body.size.to_int
+pub def chunked_encode_sized(body: StrView, chunk_size: Int64) -> String
+  len = body.size
   return "0\r\n\r\n" if len == 0
   step = if chunk_size <= 0 then len else chunk_size end
-  buf = StringBuf.with_capacity((len + 32).to_size)
+  mut buf = String.with_capacity(len + 32)
   pos = 0
   while pos < len
     rem = len - pos
@@ -840,11 +848,11 @@ pub def chunked_encode_sized(body: Str, chunk_size: Int64) -> String
     pos += take_n
   end
   buf << "0\r\n\r\n"
-  buf.freeze
+  buf
 end
 
-pub def chunked_encode(body: Str) -> String
-  chunked_encode_sized(body, body.size.to_int)
+pub def chunked_encode(body: StrView) -> String
+  chunked_encode_sized(body, body.size)
 end
 
 # Binary-safe RFC 9112 §7.1 Transfer-Encoding: chunked decoder.
@@ -861,9 +869,7 @@ pub def chunked_decode_bytes(raw: Array[UInt8], start_off: Int64) -> Result[Arra
       return Err(ParseError.at(pos, "HTTP chunked size line missing CRLF"))
     end
     size_line = bytes_slice_to_string(raw, pos, crlf)
-    sv = size_line.as_str
-    semi = sv.index_of(';')
-    hex_part = if semi < 0 then sv else sv.slice(0, semi) end
+    hex_part = if semi = size_line.find_char(';') then size_line.slice(0, semi) else size_line.as_str end
     chunk_len = parse_hex_i64(hex_part)
     if chunk_len < 0
       return Err(ParseError.at(pos, "HTTP invalid chunk size hex"))
@@ -888,7 +894,7 @@ pub def chunked_decode_bytes(raw: Array[UInt8], start_off: Int64) -> Result[Arra
   Ok(out)
 end
 
-pub def chunked_decode(raw: Str) -> Result[String, ParseError]
+pub def chunked_decode(raw: StrView) -> Result[String, ParseError]
   arr = str_to_byte_array(raw)
   decoded = try chunked_decode_bytes(arr, 0)
   Ok(bytes_to_string(decoded))
@@ -898,40 +904,42 @@ pub def form_encode(keys: Array[String], vals: Array[String]) -> String
   n = keys.size.to_int
   nv = vals.size.to_int
   lim = if n < nv then n else nv end
-  buf = StringBuf.with_capacity(64)
+  mut buf = String.with_capacity(64)
   i = 0
   while i < lim
     if i > 0
       buf.push_byte!(38_u8)
     end
-    buf << url.form_encode(keys[i].as_str)
+    buf << url.form_encode(keys[i])
     buf.push_byte!(61_u8)
-    buf << url.form_encode(vals[i].as_str)
+    buf << url.form_encode(vals[i])
     i += 1
   end
-  buf.freeze
+  buf
 end
 
-pub def form_decode(body: Str) -> Array[(String, String)]
+pub def form_decode(body: StrView) -> Array[(String, String)]
   out = Array[(String, String)].new
-  len = body.size.to_int
+  len = body.size
   pos = 0
   while pos < len
     rest = body.slice(pos, len)
-    amp = rest.index_of('&')
-    pair = if amp < 0 then rest else rest.slice(0, amp) end
+    amp = rest.find_char('&')
+    pair = if a = amp then rest.slice(0, a) else rest end
     if !pair.empty?
-      eq = pair.index_of('=')
-      if eq < 0
-        out.push!((url.form_decode_lossy(pair), ""))
-      else
+      if eq = pair.find_char('=')
         k = url.form_decode_lossy(pair.slice(0, eq))
         v = url.form_decode_lossy(pair.slice(eq + 1, pair.size))
         out.push!((k, v))
+      else
+        out.push!((url.form_decode_lossy(pair), ""))
       end
     end
-    break if amp < 0
-    pos = pos + amp + 1
+    if a = amp
+      pos = pos + a + 1
+    else
+      break
+    end
   end
   out
 end
@@ -955,12 +963,12 @@ impl MultipartPart
     @filename.some?
   end
 
-  pub def header(name: Str) -> Option[String]
+  pub def header(name: StrView) -> Option[String]
     n = @headers.size.to_int
     i = 0
     while i < n
-      if @headers[i].name.as_str.casecmp?(name)
-        return Some(@headers[i].value.to_string)
+      if @headers[i].name.casecmp?(name)
+        return Some(@headers[i].value.clone)
       end
       i += 1
     end
@@ -968,9 +976,9 @@ impl MultipartPart
   end
 end
 
-def unescape_quoted_string(s: Str) -> String
-  len = s.size.to_int
-  sb = StringBuf.with_capacity(s.size)
+def unescape_quoted_string(s: StrView) -> String
+  len = s.size
+  mut sb = String.with_capacity(len)
   i = 0
   while i < len
     b = s.byte_at(i)
@@ -982,11 +990,11 @@ def unescape_quoted_string(s: Str) -> String
       i += 1
     end
   end
-  sb.freeze
+  sb
 end
 
-def extract_header_param(header_val: Str, param_name: Str) -> Option[String]
-  len = header_val.size.to_int
+def extract_header_param(header_val: StrView, param_name: StrView) -> Option[String]
+  len = header_val.size
   pos = 0
   while pos < len
     # Skip leading whitespace / semicolons
@@ -1047,9 +1055,9 @@ def extract_header_param(header_val: Str, param_name: Str) -> Option[String]
 end
 
 # Binary-safe RFC 7578 / RFC 2046 `multipart/form-data` parser.
-pub def parse_multipart(content_type: Str, body: Bytes) -> Result[Array[MultipartPart], IoError]
+pub def parse_multipart(content_type: StrView, body: Bytes) -> Result[Array[MultipartPart], IoError]
   ct_low = ascii_lower(content_type)
-  if !ct_low.as_str.trim.starts_with?("multipart/")
+  if !ct_low.trim.starts_with?("multipart/")
     return Err(IoError.invalid("multipart: Content-Type is not multipart/*"))
   end
   b_opt = extract_header_param(content_type, "boundary")
@@ -1057,13 +1065,13 @@ pub def parse_multipart(content_type: Str, body: Bytes) -> Result[Array[Multipar
     return Err(IoError.invalid("multipart: missing boundary parameter in Content-Type"))
   end
   boundary = b_opt.unwrap
-  blen = boundary.size.to_int
-  if blen == 0 || blen > 70 || !header_safe?(boundary.as_str)
+  blen = boundary.size
+  if blen == 0 || blen > 70 || !header_safe?(boundary)
     return Err(IoError.invalid("multipart: invalid boundary length or characters"))
   end
 
-  first_delim = str_to_byte_array("--#{boundary}".as_str)
-  next_delim = str_to_byte_array("\r\n--#{boundary}".as_str)
+  first_delim = str_to_byte_array("--#{boundary}")
+  next_delim = str_to_byte_array("\r\n--#{boundary}")
   total = body.size.to_int
 
   pos = find_bytes_pattern(body, 0, first_delim)
@@ -1105,43 +1113,45 @@ pub def parse_multipart(content_type: Str, body: Bytes) -> Result[Array[Multipar
 
     # Parse part headers
     part_hdrs = Array[HttpHeader].new
-    p_name = ""
+    p_name = String.new
     p_filename: Option[String] = None
     p_ct: Option[String] = None
 
     if hdr_end > pos
-      hsb = StringBuf.with_capacity((hdr_end - pos).to_size)
+      mut hblock = String.with_capacity(hdr_end - pos)
       hi = pos
       while hi < hdr_end
-        hsb.push_byte!(body[hi])
+        hblock.push_byte!(body[hi])
         hi += 1
       end
-      hblock = hsb.freeze
-      hstr = hblock.as_str
       hpos = 0
-      hlen = hstr.size.to_int
+      hlen = hblock.size
       while hpos < hlen
-        rest = hstr.slice(hpos, hlen)
-        eol = rest.index_of_str("\r\n")
-        line = if eol < 0 then rest else rest.slice(0, eol) end
-        colon = line.index_of(':')
-        if colon > 0
-          kn = line.slice(0, colon).trim
-          kv = line.slice(colon + 1, line.size).trim
-          part_hdrs.push!(HttpHeader.new(name: kn.to_string, value: kv.to_string))
-          if kn.casecmp?("Content-Disposition")
-            if n_opt = extract_header_param(kv, "name")
-              p_name = n_opt
+        rest = hblock.slice(hpos, hlen)
+        eol = rest.find("\r\n")
+        line = if e = eol then rest.slice(0, e) else rest end
+        if colon = line.find_char(':')
+          if colon > 0
+            kn = line.slice(0, colon).trim
+            kv = line.slice(colon + 1, line.size).trim
+            part_hdrs.push!(HttpHeader.new(name: kn.to_string, value: kv.to_string))
+            if kn.casecmp?("Content-Disposition")
+              if n_opt = extract_header_param(kv, "name")
+                p_name = n_opt
+              end
+              if fn_opt = extract_header_param(kv, "filename")
+                p_filename = Some(fn_opt)
+              end
+            elsif kn.casecmp?("Content-Type")
+              p_ct = Some(kv.to_string)
             end
-            if fn_opt = extract_header_param(kv, "filename")
-              p_filename = Some(fn_opt)
-            end
-          elsif kn.casecmp?("Content-Type")
-            p_ct = Some(kv.to_string)
           end
         end
-        break if eol < 0
-        hpos = hpos + eol + 2
+        if e = eol
+          hpos = hpos + e + 2
+        else
+          break
+        end
       end
     end
 
@@ -1189,7 +1199,7 @@ impl MultipartBuilder
     )
   end
 
-  pub def with_boundary(boundary: Str) -> MultipartBuilder
+  pub def with_boundary(boundary: StrView) -> MultipartBuilder
     clean = sanitize_header_val(boundary)
     b = if clean.empty? then "----DemantoidFormBoundary" else clean end
     MultipartBuilder.new(
@@ -1198,36 +1208,36 @@ impl MultipartBuilder
     )
   end
 
-  pub def field!(name: Str, value: Str)
+  pub def field!(name: StrView, value: StrView)
     safe_name = sanitize_quoted_param(name)
     push_str_bytes!(mut @body, "--")
-    push_str_bytes!(mut @body, @boundary.as_str)
+    push_str_bytes!(mut @body, @boundary)
     push_str_bytes!(mut @body, "\r\nContent-Disposition: form-data; name=\"")
-    push_str_bytes!(mut @body, safe_name.as_str)
+    push_str_bytes!(mut @body, safe_name)
     push_str_bytes!(mut @body, "\"\r\n\r\n")
     push_str_bytes!(mut @body, value)
     push_str_bytes!(mut @body, "\r\n")
   end
 
-  pub def file_bytes!(field_name: Str, filename: Str, content_type: Str, data: Bytes)
+  pub def file_bytes!(field_name: StrView, filename: StrView, content_type: StrView, data: Bytes)
     safe_field = sanitize_quoted_param(field_name)
     safe_file = sanitize_quoted_param(filename)
     ct_raw = if content_type.empty? then "application/octet-stream" else content_type end
     safe_ct = sanitize_header_val(ct_raw)
     push_str_bytes!(mut @body, "--")
-    push_str_bytes!(mut @body, @boundary.as_str)
+    push_str_bytes!(mut @body, @boundary)
     push_str_bytes!(mut @body, "\r\nContent-Disposition: form-data; name=\"")
-    push_str_bytes!(mut @body, safe_field.as_str)
+    push_str_bytes!(mut @body, safe_field)
     push_str_bytes!(mut @body, "\"; filename=\"")
-    push_str_bytes!(mut @body, safe_file.as_str)
+    push_str_bytes!(mut @body, safe_file)
     push_str_bytes!(mut @body, "\"\r\nContent-Type: ")
-    push_str_bytes!(mut @body, safe_ct.as_str)
+    push_str_bytes!(mut @body, safe_ct)
     push_str_bytes!(mut @body, "\r\n\r\n")
     push_bytes_slice!(mut @body, data)
     push_str_bytes!(mut @body, "\r\n")
   end
 
-  pub def file!(field_name: Str, filename: Str, content_type: Str, data: Str)
+  pub def file!(field_name: StrView, filename: StrView, content_type: StrView, data: StrView)
     file_bytes!(field_name, filename, content_type, data.as_bytes)
   end
 
@@ -1238,32 +1248,32 @@ impl MultipartBuilder
   pub def build -> Array[UInt8]
     out = copy_byte_array(@body)
     push_str_bytes!(mut out, "--")
-    push_str_bytes!(mut out, @boundary.as_str)
+    push_str_bytes!(mut out, @boundary)
     push_str_bytes!(mut out, "--\r\n")
     out
   end
 end
 
-pub def multipart_content_type(boundary: Str) -> String
+pub def multipart_content_type(boundary: StrView) -> String
   "multipart/form-data; boundary=#{boundary}"
 end
 
 pub def multipart_build(
-    boundary: Str,
+    boundary: StrView,
     field_names: Array[String],
     field_vals: Array[String],
-    file_field: Str,
-    file_name: Str,
-    file_content_type: Str,
-    file_data: Str
+    file_field: StrView,
+    file_name: StrView,
+    file_content_type: StrView,
+    file_data: StrView
   ) -> String
-  buf = StringBuf.with_capacity(file_data.size + 256_u64)
+  mut buf = String.with_capacity(file_data.size + 256)
   n = field_names.size.to_int
   nv = field_vals.size.to_int
   lim = if n < nv then n else nv end
   i = 0
   while i < lim
-    safe_fn = sanitize_quoted_param(field_names[i].as_str)
+    safe_fn = sanitize_quoted_param(field_names[i])
     buf << "--#{boundary}\r\n"
     buf << "Content-Disposition: form-data; name=\"#{safe_fn}\"\r\n\r\n"
     buf << field_vals[i]
@@ -1282,7 +1292,7 @@ pub def multipart_build(
     buf << "\r\n"
   end
   buf << "--#{boundary}--\r\n"
-  buf.freeze
+  buf
 end
 
 # ---- Server-Sent Events (SSE / text/event-stream) ----
@@ -1295,15 +1305,15 @@ pub struct SseEvent
 end
 
 impl SseEvent
-  pub def data(data: Str) -> SseEvent
+  pub def data(data: StrView) -> SseEvent
     SseEvent.new(event: "", data: data.to_string, id: "", retry_ms: -1)
   end
 
-  pub def named(event: Str, data: Str) -> SseEvent
+  pub def named(event: StrView, data: StrView) -> SseEvent
     SseEvent.new(event: sanitize_header_val(event), data: data.to_string, id: "", retry_ms: -1)
   end
 
-  pub def with_id!(id: Str)
+  pub def with_id!(id: StrView)
     @id = sanitize_header_val(id)
   end
 
@@ -1312,7 +1322,7 @@ impl SseEvent
   end
 
   pub def format -> String
-    sb = StringBuf.with_capacity(@data.size + 64_u64)
+    mut sb = String.with_capacity(@data.size + 64)
     if !@id.empty?
       sb << "id: #{@id}\n"
     end
@@ -1322,35 +1332,37 @@ impl SseEvent
     if @retry_ms >= 0
       sb << "retry: #{@retry_ms}\n"
     end
-    d = @data.as_str
-    dlen = d.size.to_int
+    dlen = @data.size
     if dlen == 0
       sb << "data:\n"
     else
       pos = 0
       while pos <= dlen
-        rest = d.slice(pos, dlen)
-        nl = rest.index_of('\n')
-        raw_line = if nl < 0 then rest else rest.slice(0, nl) end
+        rest = @data.slice(pos, dlen)
+        nl = rest.find_char('\n')
+        raw_line = if p = nl then rest.slice(0, p) else rest end
         line = raw_line.strip_suffix("\r")
         sb << "data: "
         sb << line
         sb.push_byte!(10_u8)
-        break if nl < 0
-        pos = pos + nl + 1
+        if p = nl
+          pos = pos + p + 1
+        else
+          break
+        end
       end
     end
     sb.push_byte!(10_u8)
-    sb.freeze
+    sb
   end
 end
 
-pub def basic_auth(user: Str, pass: Str) -> String
+pub def basic_auth(user: StrView, pass: StrView) -> String
   creds = "#{user}:#{pass}"
   "Basic #{encoding.base64_encode(creds.as_bytes)}"
 end
 
-pub def bearer_auth(token: Str) -> String
+pub def bearer_auth(token: StrView) -> String
   "Bearer #{token}"
 end
 
@@ -1370,10 +1382,10 @@ pub struct HttpRequest
 end
 
 impl HttpRequest
-  pub def of(method: Str, target: Str, body: Str) -> HttpRequest
-    q = target.index_of('?')
-    p = if q < 0 then target else target.slice(0, q) end
-    qs = if q < 0 then "" else target.slice(q + 1, target.size) end
+  pub def of(method: StrView, target: StrView, body: StrView) -> HttpRequest
+    q = target.find_char('?')
+    p = if qi = q then target.slice(0, qi) else target end
+    qs = if qi = q then target.slice(qi + 1, target.size) else "" end
     HttpRequest.new(
       method: method.to_string,
       path: if p.empty? then "/" else p.to_string end,
@@ -1386,10 +1398,10 @@ impl HttpRequest
     )
   end
 
-  pub def with_bytes(method: Str, target: Str, body: Array[UInt8]) -> HttpRequest
-    q = target.index_of('?')
-    p = if q < 0 then target else target.slice(0, q) end
-    qs = if q < 0 then "" else target.slice(q + 1, target.size) end
+  pub def with_bytes(method: StrView, target: StrView, body: Array[UInt8]) -> HttpRequest
+    q = target.find_char('?')
+    p = if qi = q then target.slice(0, qi) else target end
+    qs = if qi = q then target.slice(qi + 1, target.size) else "" end
     HttpRequest.new(
       method: method.to_string,
       path: if p.empty? then "/" else p.to_string end,
@@ -1404,67 +1416,67 @@ impl HttpRequest
 
   pub def target -> String
     if @raw_query.empty?
-      @path.to_string
+      @path.clone
     else
       "#{@path}?#{@raw_query}"
     end
   end
 
   pub def query_string -> String
-    @raw_query.to_string
+    @raw_query.clone
   end
 
-  pub def header(name: Str) -> String
+  pub def header(name: StrView) -> String
     @headers.get(name)
   end
 
-  pub def headers_all(name: Str) -> Array[String]
+  pub def headers_all(name: StrView) -> Array[String]
     @headers.get_all(name)
   end
 
-  pub def set_header!(name: Str, val: Str)
+  pub def set_header!(name: StrView, val: StrView)
     @headers.set!(name, val)
   end
 
-  pub def append_header!(name: Str, val: Str)
+  pub def append_header!(name: StrView, val: StrView)
     @headers.append!(name, val)
   end
 
-  pub def param(name: Str) -> String
+  pub def param(name: StrView) -> String
     n = @param_keys.size.to_int
     i = 0
     while i < n
-      if @param_keys[i].as_str == name
-        return @param_vals[i].to_string
+      if @param_keys[i] == name
+        return @param_vals[i].clone
       end
       i += 1
     end
     ""
   end
 
-  pub def query(name: Str) -> String
-    url.query_get(@raw_query.as_str, name).unwrap_or("")
+  pub def query(name: StrView) -> String
+    url.query_get(@raw_query, name).unwrap_or("")
   end
 
-  pub def query_param(name: Str) -> String
-    url.query_get(@raw_query.as_str, name).unwrap_or("")
+  pub def query_param(name: StrView) -> String
+    url.query_get(@raw_query, name).unwrap_or("")
   end
 
-  pub def query_all(name: Str) -> Array[String]
-    url.query_get_all(@raw_query.as_str, name)
+  pub def query_all(name: StrView) -> Array[String]
+    url.query_get_all(@raw_query, name)
   end
 
   pub def form_fields -> Array[(String, String)]
-    form_decode(body_str.as_str)
+    form_decode(body_str)
   end
 
-  pub def form_field(name: Str) -> String
+  pub def form_field(name: StrView) -> String
     fields = form_fields
     n = fields.size.to_int
     i = 0
     while i < n
       k, v = fields[i]
-      return v if k.as_str == name
+      return v if k == name
       i += 1
     end
     ""
@@ -1472,7 +1484,7 @@ impl HttpRequest
 
   pub def multipart_parts -> Result[Array[MultipartPart], IoError]
     ct = @headers.get("Content-Type")
-    parse_multipart(ct.as_str, @body_bytes.as_bytes)
+    parse_multipart(ct, @body_bytes.as_bytes)
   end
 
   pub def body_str -> String
@@ -1484,19 +1496,19 @@ impl HttpRequest
     pv = Array[String].with_capacity(@param_vals.size)
     i = 0
     while i < @param_keys.size.to_int
-      pk.push!(@param_keys[i].to_string)
+      pk.push!(@param_keys[i].clone)
       i += 1
     end
     j = 0
     while j < @param_vals.size.to_int
-      pv.push!(@param_vals[j].to_string)
+      pv.push!(@param_vals[j].clone)
       j += 1
     end
     HttpRequest.new(
-      method: @method.to_string,
-      path: @path.to_string,
-      raw_query: @raw_query.to_string,
-      version: @version.to_string,
+      method: @method.clone,
+      path: @path.clone,
+      raw_query: @raw_query.clone,
+      version: @version.clone,
       headers: @headers.clone,
       body_bytes: copy_byte_array(@body_bytes),
       param_keys: take pk,
@@ -1507,21 +1519,21 @@ impl HttpRequest
   pub def format_bytes -> Array[UInt8]
     blen = @body_bytes.size.to_int
     out = Array[UInt8].with_capacity((blen + 192).to_size)
-    push_sanitized_target_bytes!(mut out, @method.as_str)
+    push_sanitized_target_bytes!(mut out, @method)
     out.push!(32_u8)
-    push_sanitized_target_bytes!(mut out, @path.as_str)
+    push_sanitized_target_bytes!(mut out, @path)
     if !@raw_query.empty?
       out.push!(63_u8)
-      push_sanitized_target_bytes!(mut out, @raw_query.as_str)
+      push_sanitized_target_bytes!(mut out, @raw_query)
     end
     out.push!(32_u8)
-    push_sanitized_target_bytes!(mut out, @version.as_str)
+    push_sanitized_target_bytes!(mut out, @version)
     push_str_bytes!(mut out, "\r\n")
     hdr_s = @headers.format
-    push_str_bytes!(mut out, hdr_s.as_str)
+    push_str_bytes!(mut out, hdr_s)
     if !@headers.has?("Content-Length") && !@headers.has?("Transfer-Encoding") && blen > 0
       cl = "Content-Length: #{blen}\r\n"
-      push_str_bytes!(mut out, cl.as_str)
+      push_str_bytes!(mut out, cl)
     end
     push_str_bytes!(mut out, "\r\n")
     i = 0
@@ -1539,20 +1551,21 @@ end
 
 # Parses a single HTTP `Range: bytes=start-end` header against `total_len`.
 # Returns (status_code, start, end): status 206 on valid range, 416 on unsatisfiable, 200 if not a byte range.
-def parse_byte_range(range_hdr: Str, total_len: Int64) -> (Int64, Int64, Int64)
+def parse_byte_range(range_hdr: StrView, total_len: Int64) -> (Int64, Int64, Int64)
   r = range_hdr.trim
   return (200, 0, total_len - 1) if r.empty?
   low = ascii_lower(r)
-  if !low.as_str.starts_with?("bytes=")
+  if !low.starts_with?("bytes=")
     return (200, 0, total_len - 1)
   end
   spec = r.slice(6, r.size).trim
   # Only single range supported; ignore multi-range or take first if needed -> treat comma as full 200
-  if spec.index_of(',') >= 0
+  if spec.find_char(',').some?
     return (200, 0, total_len - 1)
   end
-  dash = spec.index_of('-')
-  return (416, 0, 0) if dash < 0 || total_len <= 0
+  dash_opt = spec.find_char('-')
+  return (416, 0, 0) if dash_opt.none? || total_len <= 0
+  dash = dash_opt.unwrap
   left = spec.slice(0, dash).trim
   right = spec.slice(dash + 1, spec.size).trim
   if left.empty?
@@ -1582,7 +1595,7 @@ pub struct HttpResponse
 end
 
 impl HttpResponse
-  pub def of(status: Int64, body: Str) -> HttpResponse
+  pub def of(status: Int64, body: StrView) -> HttpResponse
     HttpResponse.new(
       status: status,
       reason: status_text(status).to_string,
@@ -1592,7 +1605,7 @@ impl HttpResponse
     )
   end
 
-  pub def bytes(status: Int64, content_type: Str, body: Array[UInt8]) -> HttpResponse
+  pub def bytes(status: Int64, content_type: StrView, body: Array[UInt8]) -> HttpResponse
     hdrs = HttpHeaders.new
     if !content_type.empty?
       hdrs.set!("Content-Type", content_type)
@@ -1606,7 +1619,7 @@ impl HttpResponse
     )
   end
 
-  pub def text(status: Int64, body: Str) -> HttpResponse
+  pub def text(status: Int64, body: StrView) -> HttpResponse
     hdrs = HttpHeaders.new
     hdrs.set!("Content-Type", "text/plain; charset=utf-8")
     HttpResponse.new(
@@ -1618,7 +1631,7 @@ impl HttpResponse
     )
   end
 
-  pub def json(status: Int64, body: Str) -> HttpResponse
+  pub def json(status: Int64, body: StrView) -> HttpResponse
     hdrs = HttpHeaders.new
     hdrs.set!("Content-Type", "application/json")
     HttpResponse.new(
@@ -1630,7 +1643,7 @@ impl HttpResponse
     )
   end
 
-  pub def html(status: Int64, body: Str) -> HttpResponse
+  pub def html(status: Int64, body: StrView) -> HttpResponse
     hdrs = HttpHeaders.new
     hdrs.set!("Content-Type", "text/html; charset=utf-8")
     HttpResponse.new(
@@ -1642,7 +1655,7 @@ impl HttpResponse
     )
   end
 
-  pub def redirect(location: Str, status: Int64) -> HttpResponse
+  pub def redirect(location: StrView, status: Int64) -> HttpResponse
     code = if status_redirect?(status) then status else 302 end
     hdrs = HttpHeaders.new
     hdrs.set!("Location", location)
@@ -1656,7 +1669,7 @@ impl HttpResponse
   end
 
   # Builds a `Transfer-Encoding: chunked` binary-safe HTTP response.
-  pub def chunked(status: Int64, content_type: Str, body: Bytes) -> HttpResponse
+  pub def chunked(status: Int64, content_type: StrView, body: Bytes) -> HttpResponse
     hdrs = HttpHeaders.new
     if !content_type.empty?
       hdrs.set!("Content-Type", content_type)
@@ -1677,54 +1690,52 @@ impl HttpResponse
     hdrs = HttpHeaders.new
     hdrs.set!("Content-Type", "text/event-stream")
     hdrs.set!("Cache-Control", "no-cache")
-    sb = StringBuf.with_capacity(256)
+    mut sb = String.with_capacity(256)
     i = 0
     while i < events.size.to_int
       sb << events[i].format
       i += 1
     end
-    body_s = sb.freeze
     HttpResponse.new(
       status: 200,
       reason: "OK",
       version: "HTTP/1.1",
       headers: take hdrs,
-      body_bytes: str_to_byte_array(body_s.as_str)
+      body_bytes: str_to_byte_array(sb)
     )
   end
 
   # Serves a static file under `root_dir` with path-traversal protection, MIME detection, ETag, and optional `Range` / `If-None-Match`.
-  pub def file_with_range(root_dir: Str, rel_path: Str, range_hdr: Str, if_none_match: Str) -> HttpResponse
+  pub def file_with_range(root_dir: StrView, rel_path: StrView, range_hdr: StrView, if_none_match: StrView) -> HttpResponse
     return HttpResponse.text(403, "Forbidden") if root_dir.empty?
     dec_res = url.decode(rel_path)
     if dec_res.err?
       return HttpResponse.text(400, "Bad Request")
     end
     decoded = dec_res.unwrap
-    ds = decoded.as_str
     # Reject NUL bytes and backslashes
     i = 0
-    while i < ds.size.to_int
-      b = ds.byte_at(i)
+    while i < decoded.size
+      b = decoded.byte_at(i)
       return HttpResponse.text(403, "Forbidden") if b == 0_u8 || b == 92_u8
       i += 1
     end
     # Strip leading slashes
-    rel = ds
+    rel = decoded.as_str
     while rel.starts_with?("/")
       rel = rel.slice(1, rel.size)
     end
-    rel_final = if rel.empty? then "index.html".to_string else rel.to_string end
+    rel_final = if rel.empty? then "index.html" else rel end
     # Explicit segment check for ".." before joining
-    segs = path.split_components(rel_final.as_str)
+    segs = path.split_components(rel_final)
     si = 0
     while si < segs.size.to_int
-      if segs[si].as_str == ".."
+      if segs[si] == ".."
         return HttpResponse.text(403, "Forbidden")
       end
       si += 1
     end
-    if !path.is_within_root?(root_dir, rel_final.as_str)
+    if !path.is_within_root?(root_dir, rel_final)
       return HttpResponse.text(403, "Forbidden")
     end
 
@@ -1734,22 +1745,22 @@ impl HttpResponse
     end
     root_real = root_real_res.unwrap
 
-    candidate = path.join(root_real.as_str, rel_final.as_str)
-    if fs.is_dir?(candidate.as_str)
-      candidate = path.join(candidate.as_str, "index.html")
+    candidate = path.join(root_real, rel_final)
+    if fs.is_dir?(candidate)
+      candidate = path.join(candidate, "index.html")
     end
 
-    file_real_res = fs.realpath(candidate.as_str)
+    file_real_res = fs.realpath(candidate)
     if file_real_res.err?
       return HttpResponse.text(404, "Not Found")
     end
     file_real = file_real_res.unwrap
     # Re-verify canonical realpath stays inside root_real (blocks symlink escape!)
-    if !path.is_within_root?(root_real.as_str, file_real.as_str)
+    if !path.is_within_root?(root_real, file_real)
       return HttpResponse.text(403, "Forbidden")
     end
 
-    meta_res = fs.stat(file_real.as_str)
+    meta_res = fs.stat(file_real)
     if meta_res.err?
       return HttpResponse.text(404, "Not Found")
     end
@@ -1759,16 +1770,16 @@ impl HttpResponse
     end
 
     etag = "\"#{meta.size}-#{meta.modified_ms}-#{meta.inode}\""
-    mime = mime_from_ext(path.extname(file_real.as_str))
+    mime = mime_from_ext(path.extname(file_real))
 
-    if !if_none_match.empty? && if_none_match.trim == etag.as_str
+    if !if_none_match.empty? && if_none_match.trim == etag
       res304 = HttpResponse.of(304, "")
-      res304.set_header!("ETag", etag.as_str)
+      res304.set_header!("ETag", etag)
       res304.set_header!("Accept-Ranges", "bytes")
       return res304
     end
 
-    raw_res = fs.read_bytes(file_real.as_str)
+    raw_res = fs.read_bytes(file_real)
     if raw_res.err?
       return HttpResponse.text(500, "Internal Server Error")
     end
@@ -1787,56 +1798,56 @@ impl HttpResponse
         res206 = HttpResponse.bytes(206, mime, part)
         res206.set_header!("Content-Range", "bytes #{r_start}-#{r_end}/#{total}")
         res206.set_header!("Accept-Ranges", "bytes")
-        res206.set_header!("ETag", etag.as_str)
+        res206.set_header!("ETag", etag)
         return res206
       end
     end
 
     res = HttpResponse.bytes(200, mime, raw)
-    res.set_header!("ETag", etag.as_str)
+    res.set_header!("ETag", etag)
     res.set_header!("Accept-Ranges", "bytes")
     res
   end
 
-  pub def file(root_dir: Str, rel_path: Str) -> HttpResponse
+  pub def file(root_dir: StrView, rel_path: StrView) -> HttpResponse
     HttpResponse.file_with_range(root_dir, rel_path, "", "")
   end
 
-  pub def file_for_request(root_dir: Str, rel_path: Str, req: HttpRequest) -> HttpResponse
-    HttpResponse.file_with_range(root_dir, rel_path, req.header("Range").as_str, req.header("If-None-Match").as_str)
+  pub def file_for_request(root_dir: StrView, rel_path: StrView, req: HttpRequest) -> HttpResponse
+    HttpResponse.file_with_range(root_dir, rel_path, req.header("Range"), req.header("If-None-Match"))
   end
 
   pub def ok? -> Bool
     status_ok?(@status)
   end
 
-  pub def header(name: Str) -> String
+  pub def header(name: StrView) -> String
     @headers.get(name)
   end
 
-  pub def headers_all(name: Str) -> Array[String]
+  pub def headers_all(name: StrView) -> Array[String]
     @headers.get_all(name)
   end
 
-  pub def set_header!(name: Str, val: Str)
+  pub def set_header!(name: StrView, val: StrView)
     @headers.set!(name, val)
   end
 
-  pub def append_header!(name: Str, val: Str)
+  pub def append_header!(name: StrView, val: StrView)
     @headers.append!(name, val)
   end
 
   pub def clone -> HttpResponse
     HttpResponse.new(
       status: @status,
-      reason: @reason.to_string,
-      version: @version.to_string,
+      reason: @reason.clone,
+      version: @version.clone,
       headers: @headers.clone,
       body_bytes: copy_byte_array(@body_bytes)
     )
   end
 
-  pub def with_header(name: Str, val: Str) -> HttpResponse
+  pub def with_header(name: StrView, val: StrView) -> HttpResponse
     out = clone
     out.set_header!(name, val)
     out
@@ -1850,12 +1861,12 @@ impl HttpResponse
     blen = @body_bytes.size.to_int
     out = Array[UInt8].with_capacity((blen + 192).to_size)
     head = "#{@version} #{@status} #{@reason}\r\n"
-    push_str_bytes!(mut out, head.as_str)
+    push_str_bytes!(mut out, head)
     hdr_s = @headers.format
-    push_str_bytes!(mut out, hdr_s.as_str)
+    push_str_bytes!(mut out, hdr_s)
     if !@headers.has?("Content-Length") && !@headers.has?("Transfer-Encoding")
       cl = "Content-Length: #{blen}\r\n"
-      push_str_bytes!(mut out, cl.as_str)
+      push_str_bytes!(mut out, cl)
     end
     push_str_bytes!(mut out, "\r\n")
     i = 0
@@ -1873,7 +1884,7 @@ end
 
 # ---- Streaming Chunked & SSE Writers (Generic over any `Writer`) ----
 
-pub def write_chunk_head![W: Writer](mut stream: W, status: Int64, content_type: Str, headers: HttpHeaders) -> Result[Unit, IoError]
+pub def write_chunk_head![W: Writer](mut stream: W, status: Int64, content_type: StrView, headers: HttpHeaders) -> Result[Unit, IoError]
   hdrs = headers.clone
   if !content_type.empty? && !hdrs.has?("Content-Type")
     hdrs.set!("Content-Type", content_type)
@@ -1919,22 +1930,22 @@ end
 # 8. HTTP/1.1 Parser (Smuggling Guard + Limits + Chunked + Gzip/Deflate)
 # ============================================================
 
-def parse_header_block_limit(block: Str, max_headers: Int64) -> Result[HttpHeaders, ParseError]
+def parse_header_block_limit(block: StrView, max_headers: Int64) -> Result[HttpHeaders, ParseError]
   hdrs = HttpHeaders.new
-  len = block.size.to_int
+  len = block.size
   pos = 0
   count = 0
   lim = if max_headers > 0 then max_headers else 128 end
   while pos < len
     rest = block.slice(pos, len)
-    crlf = rest.index_of_str("\r\n")
-    line = if crlf < 0 then rest else rest.slice(0, crlf) end
+    crlf = rest.find("\r\n")
+    line = if c = crlf then rest.slice(0, c) else rest end
     if !line.empty?
       count += 1
       if count > lim
         return Err(ParseError.at(pos, "HTTP header count exceeds limit (#{lim})"))
       end
-      colon = line.index_of(':')
+      colon = line.find_char(':').unwrap_or(-1)
       if colon <= 0
         return Err(ParseError.at(pos, "HTTP malformed header line (missing ':')"))
       end
@@ -1948,19 +1959,22 @@ def parse_header_block_limit(block: Str, max_headers: Int64) -> Result[HttpHeade
       end
       hdrs.append!(hname, hval)
     end
-    break if crlf < 0
-    pos = pos + crlf + 2
+    if c = crlf
+      pos = pos + c + 2
+    else
+      break
+    end
   end
   Ok(hdrs)
 end
 
-def parse_header_block(block: Str) -> Result[HttpHeaders, ParseError]
+def parse_header_block(block: StrView) -> Result[HttpHeaders, ParseError]
   parse_header_block_limit(block, 128)
 end
 
 # RFC 9112 §3.2 request-target safety guard: rejects whitespace, CRLF, NUL, and control chars (CWE-113 / CWE-444).
-pub def request_target_safe?(s: Str) -> Bool
-  n = s.size.to_int
+pub def request_target_safe?(s: StrView) -> Bool
+  n = s.size
   return false if n == 0
   i = 0
   while i < n
@@ -1971,8 +1985,8 @@ pub def request_target_safe?(s: Str) -> Bool
   true
 end
 
-def push_sanitized_target_bytes!(mut out: Array[UInt8], s: Str)
-  n = s.size.to_int
+def push_sanitized_target_bytes!(mut out: Array[UInt8], s: StrView)
+  n = s.size
   i = 0
   while i < n
     b = s.byte_at(i)
@@ -1994,11 +2008,10 @@ def te_is_valid_chunked?(hdrs: HttpHeaders) -> Bool
   i = 0
   while i < n
     raw = tes[i].as_str
-    rlen = raw.size.to_int
+    rlen = raw.size
     pos = 0
     while pos < rlen
-      c_idx = raw.slice(pos, rlen).index_of(',')
-      seg_end = if c_idx < 0 then rlen else pos + c_idx end
+      seg_end = if c = raw.slice(pos, rlen).find_char(',') then pos + c else rlen end
       tok = ascii_lower(raw.slice(pos, seg_end).trim)
       if !tok.empty?
         total_codings += 1
@@ -2031,13 +2044,13 @@ def decode_framed_body_bytes(hdrs: HttpHeaders, raw: Array[UInt8], body_off: Int
   avail = raw.size.to_int - body_off
   if has_cl
     cls = hdrs.get_all("Content-Length")
-    first_cl = parse_nonneg_dec(cls[0].as_str)
+    first_cl = parse_nonneg_dec(cls[0])
     if first_cl < 0
       return Err(ParseError.at(body_off, "HTTP invalid Content-Length value"))
     end
     i = 1
     while i < cls.size.to_int
-      other = parse_nonneg_dec(cls[i].as_str)
+      other = parse_nonneg_dec(cls[i])
       if other != first_cl
         return Err(ParseError.at(body_off, "HTTP smuggling guard: conflicting duplicate Content-Length headers"))
       end
@@ -2065,13 +2078,12 @@ end
 
 def maybe_decompress_body(hdrs: HttpHeaders, body: Array[UInt8], auto_decompress: Bool) -> Result[Array[UInt8], IoError]
   return Ok(copy_byte_array(body)) if !auto_decompress || body.empty?
-  ce = ascii_lower(hdrs.get("Content-Encoding").as_str)
-  ces = ce.as_str
-  return Ok(copy_byte_array(body)) if ces.empty? || ces == "identity"
+  ce = ascii_lower(hdrs.get("Content-Encoding"))
+  return Ok(copy_byte_array(body)) if ce.empty? || ce == "identity"
   max_out = 67108864 # 64 MiB decompression guard
-  if ces.contains?("gzip")
+  if ce.contains?("gzip")
     return compress.gzip_decompress(body, max_out)
-  elsif ces.contains?("deflate")
+  elsif ce.contains?("deflate")
     zres = compress.zlib_decompress(body, max_out)
     if zres.ok?
       return zres
@@ -2086,11 +2098,10 @@ pub def parse_request_bytes(raw: Array[UInt8]) -> Result[HttpRequest, ParseError
   if sep < 0
     return Err(ParseError.at(0, "HTTP request missing CRLFCRLF header terminator"))
   end
-  head_str = bytes_slice_to_string(raw, 0, sep)
-  head = head_str.as_str
-  first_eol = head.index_of_str("\r\n")
-  req_line_str = if first_eol < 0 then head else head.slice(0, first_eol) end
-  hdr_block = if first_eol < 0 then "" else head.slice(first_eol + 2, head.size) end
+  head = bytes_slice_to_string(raw, 0, sep)
+  first_eol = head.find("\r\n")
+  req_line_str = if e = first_eol then head.slice(0, e) else head.as_str end
+  hdr_block = if e = first_eol then head.slice(e + 2, head.size) else "" end
 
   rl = parse_req_line(req_line_str)
   if rl.method.empty? || rl.target.empty? || rl.version.empty?
@@ -2103,9 +2114,9 @@ pub def parse_request_bytes(raw: Array[UInt8]) -> Result[HttpRequest, ParseError
   hdrs = try parse_header_block(hdr_block)
   body = try decode_framed_body_bytes(hdrs, raw, sep + 4)
 
-  q = rl.target.index_of('?')
-  p = if q < 0 then rl.target else rl.target.slice(0, q) end
-  qs = if q < 0 then "" else rl.target.slice(q + 1, rl.target.size) end
+  q = rl.target.find_char('?')
+  p = if qi = q then rl.target.slice(0, qi) else rl.target end
+  qs = if qi = q then rl.target.slice(qi + 1, rl.target.size) else "" end
 
   Ok(HttpRequest.new(
     method: rl.method.to_string,
@@ -2119,7 +2130,7 @@ pub def parse_request_bytes(raw: Array[UInt8]) -> Result[HttpRequest, ParseError
   ))
 end
 
-pub def parse_request(raw: Str) -> Result[HttpRequest, ParseError]
+pub def parse_request(raw: StrView) -> Result[HttpRequest, ParseError]
   parse_request_bytes(str_to_byte_array(raw))
 end
 
@@ -2128,13 +2139,12 @@ pub def parse_response_bytes(raw: Array[UInt8], auto_decompress: Bool) -> Result
   if sep < 0
     return Err(IoError.invalid("HTTP response missing CRLFCRLF header terminator"))
   end
-  head_str = bytes_slice_to_string(raw, 0, sep)
-  head = head_str.as_str
-  first_eol = head.index_of_str("\r\n")
-  status_line = if first_eol < 0 then head else head.slice(0, first_eol) end
-  hdr_block = if first_eol < 0 then "" else head.slice(first_eol + 2, head.size) end
+  head = bytes_slice_to_string(raw, 0, sep)
+  first_eol = head.find("\r\n")
+  status_line = if e = first_eol then head.slice(0, e) else head.as_str end
+  hdr_block = if e = first_eol then head.slice(e + 2, head.size) else "" end
 
-  sp1 = status_line.index_of(' ')
+  sp1 = status_line.find_char(' ').unwrap_or(-1)
   if sp1 <= 0
     return Err(IoError.invalid("HTTP malformed status line"))
   end
@@ -2143,9 +2153,9 @@ pub def parse_response_bytes(raw: Array[UInt8], auto_decompress: Bool) -> Result
     return Err(IoError.invalid("HTTP invalid response version"))
   end
   after_ver = status_line.slice(sp1 + 1, status_line.size)
-  sp2 = after_ver.index_of(' ')
-  code_str = if sp2 < 0 then after_ver else after_ver.slice(0, sp2) end
-  reason_str = if sp2 < 0 then "" else after_ver.slice(sp2 + 1, after_ver.size).trim end
+  sp2 = after_ver.find_char(' ')
+  code_str = if s = sp2 then after_ver.slice(0, s) else after_ver end
+  reason_str = if s = sp2 then after_ver.slice(s + 1, after_ver.size).trim else "" end
   code = parse_nonneg_dec(code_str)
   if code < 100 || code > 599
     return Err(IoError.invalid("HTTP invalid status code: #{code_str}"))
@@ -2153,13 +2163,13 @@ pub def parse_response_bytes(raw: Array[UInt8], auto_decompress: Bool) -> Result
 
   hdrs_res = parse_header_block(hdr_block)
   if hdrs_res.err?
-    return Err(IoError.invalid(hdrs_res.unwrap_err.detail.as_str))
+    return Err(IoError.invalid(hdrs_res.unwrap_err.detail))
   end
   hdrs = hdrs_res.unwrap
 
   framed_res = decode_framed_body_bytes(hdrs, raw, sep + 4)
   if framed_res.err?
-    return Err(IoError.invalid(framed_res.unwrap_err.detail.as_str))
+    return Err(IoError.invalid(framed_res.unwrap_err.detail))
   end
   framed = framed_res.unwrap
   body = try maybe_decompress_body(hdrs, framed, auto_decompress)
@@ -2173,7 +2183,7 @@ pub def parse_response_bytes(raw: Array[UInt8], auto_decompress: Bool) -> Result
   ))
 end
 
-pub def parse_response(raw: Str) -> Result[HttpResponse, IoError]
+pub def parse_response(raw: StrView) -> Result[HttpResponse, IoError]
   parse_response_bytes(str_to_byte_array(raw), true)
 end
 
@@ -2273,7 +2283,7 @@ def read_outcome_eof -> HttpReadOutcome
   )
 end
 
-def read_outcome_err(status: Int64, detail: Str) -> HttpReadOutcome
+def read_outcome_err(status: Int64, detail: StrView) -> HttpReadOutcome
   HttpReadOutcome.new(
     eof: false,
     error_status: status,
@@ -2351,7 +2361,7 @@ def read_chunked_body_incremental![R: Reader](
       end
       r = read_more_into!(mut stream, mut buf, 4096)
       if r.err?
-        return Err(HttpReadErr.new(status: 400, detail: r.unwrap_err.detail.as_str.to_string))
+        return Err(HttpReadErr.new(status: 400, detail: r.unwrap_err.detail.clone))
       end
       if r.unwrap == 0
         return Err(HttpReadErr.new(status: 400, detail: "HTTP unexpected EOF reading chunk size"))
@@ -2360,9 +2370,7 @@ def read_chunked_body_incremental![R: Reader](
     end
 
     size_line = bytes_slice_to_string(buf, pos, crlf)
-    sv = size_line.as_str
-    semi = sv.index_of(';')
-    hex_part = if semi < 0 then sv else sv.slice(0, semi) end
+    hex_part = if semi = size_line.find_char(';') then size_line.slice(0, semi) else size_line.as_str end
     chunk_len = parse_hex_i64(hex_part)
     if chunk_len < 0
       return Err(HttpReadErr.new(status: 400, detail: "HTTP invalid chunk size hex"))
@@ -2380,7 +2388,7 @@ def read_chunked_body_incremental![R: Reader](
           end
           r = read_more_into!(mut stream, mut buf, 4096)
           if r.err?
-            return Err(HttpReadErr.new(status: 400, detail: r.unwrap_err.detail.as_str.to_string))
+            return Err(HttpReadErr.new(status: 400, detail: r.unwrap_err.detail.clone))
           end
           if r.unwrap == 0
             return Err(HttpReadErr.new(status: 400, detail: "HTTP unexpected EOF in chunked trailers"))
@@ -2412,7 +2420,7 @@ def read_chunked_body_incremental![R: Reader](
       to_read = if rem_need > 16384 then 16384 elsif rem_need < 4096 then 4096 else rem_need end
       r = read_more_into!(mut stream, mut buf, to_read)
       if r.err?
-        return Err(HttpReadErr.new(status: 400, detail: r.unwrap_err.detail.as_str.to_string))
+        return Err(HttpReadErr.new(status: 400, detail: r.unwrap_err.detail.clone))
       end
       if r.unwrap == 0
         return Err(HttpReadErr.new(status: 400, detail: "HTTP unexpected EOF reading chunk payload"))
@@ -2453,13 +2461,13 @@ def inspect_body_framing(hdrs: HttpHeaders, max_body_bytes: Int64) -> Result[(Bo
   end
   if has_cl
     cls = hdrs.get_all("Content-Length")
-    first_cl = parse_nonneg_dec(cls[0].as_str)
+    first_cl = parse_nonneg_dec(cls[0])
     if first_cl < 0
       return Err(HttpReadErr.new(status: 400, detail: "HTTP invalid Content-Length value"))
     end
     i = 1
     while i < cls.size.to_int
-      other = parse_nonneg_dec(cls[i].as_str)
+      other = parse_nonneg_dec(cls[i])
       if other != first_cl
         return Err(HttpReadErr.new(status: 400, detail: "HTTP smuggling guard: conflicting duplicate Content-Length headers"))
       end
@@ -2494,7 +2502,7 @@ def read_request_headers_into![R: Reader](
       if buf.empty?
         return read_outcome_eof
       end
-      return read_outcome_err(400, r.unwrap_err.detail.as_str)
+      return read_outcome_err(400, r.unwrap_err.detail)
     end
     if r.unwrap == 0
       if buf.empty?
@@ -2509,11 +2517,10 @@ def read_request_headers_into![R: Reader](
     return read_outcome_err(431, "HTTP request headers exceed max_header_bytes (#{max_h})")
   end
 
-  head_str = bytes_slice_to_string(buf, 0, sep)
-  head = head_str.as_str
-  first_eol = head.index_of_str("\r\n")
-  req_line_str = if first_eol < 0 then head else head.slice(0, first_eol) end
-  hdr_block = if first_eol < 0 then "" else head.slice(first_eol + 2, head.size) end
+  head = bytes_slice_to_string(buf, 0, sep)
+  first_eol = head.find("\r\n")
+  req_line_str = if e = first_eol then head.slice(0, e) else head.as_str end
+  hdr_block = if e = first_eol then head.slice(e + 2, head.size) else "" end
 
   rl = parse_req_line(req_line_str)
   if rl.method.empty? || rl.target.empty? || rl.version.empty?
@@ -2529,21 +2536,21 @@ def read_request_headers_into![R: Reader](
   hdrs_res = parse_header_block_limit(hdr_block, max_hc)
   if hdrs_res.err?
     msg = hdrs_res.unwrap_err.detail
-    st = if msg.as_str.contains?("count exceeds") then 431 else 400 end
-    return read_outcome_err(st, msg.as_str)
+    st = if msg.contains?("count exceeds") then 431 else 400 end
+    return read_outcome_err(st, msg)
   end
   hdrs = hdrs_res.unwrap
 
   frame_res = inspect_body_framing(hdrs, cfg.max_body_bytes)
   if frame_res.err?
     fe = frame_res.unwrap_err
-    return read_outcome_err(fe.status, fe.detail.as_str)
+    return read_outcome_err(fe.status, fe.detail)
   end
   is_chunked, content_len = frame_res.unwrap
 
-  q = rl.target.index_of('?')
-  p = if q < 0 then rl.target else rl.target.slice(0, q) end
-  qs = if q < 0 then "" else rl.target.slice(q + 1, rl.target.size) end
+  q = rl.target.find_char('?')
+  p = if qi = q then rl.target.slice(0, qi) else rl.target end
+  qs = if qi = q then rl.target.slice(qi + 1, rl.target.size) else "" end
 
   out_sep = sep
   out_chunked = is_chunked
@@ -2596,10 +2603,10 @@ def finish_request_body_into![R: Reader](
       to_read = if rem > 16384 then 16384 elsif rem < 4096 then 4096 else rem end
       r = read_more_into!(mut stream, mut buf, to_read)
       if r.err?
-        return (400, r.unwrap_err.detail.as_str.to_string)
+        return (400, r.unwrap_err.detail.clone)
       end
       if r.unwrap == 0
-        return (400, "HTTP unexpected EOF reading request body".to_string)
+        return (400, "HTTP unexpected EOF reading request body")
       end
     end
     k = 0
@@ -2627,13 +2634,13 @@ pub def read_request_from![R: Reader](mut stream: R) -> Result[HttpRequest, IoEr
     return Err(IoError.unexpected_eof("HTTP connection closed before request"))
   end
   if hdr_out.error_status != 0
-    return Err(IoError.invalid(hdr_out.error_detail.as_str))
+    return Err(IoError.invalid(hdr_out.error_detail))
   end
   req = hdr_out.req.clone
   body_buf = Array[UInt8].new
   err_st, err_msg = finish_request_body_into!(mut stream, mut body_buf, is_chunked, content_len, mut buf, sep + 4, mut leftover, cfg)
   if err_st != 0
-    return Err(IoError.invalid(err_msg.as_str))
+    return Err(IoError.invalid(err_msg))
   end
   req.body_bytes = take body_buf
   Ok(req)
@@ -2657,9 +2664,9 @@ def read_request_rw![S: Reader + Writer](
   req = hdr_out.req.clone
 
   # RFC 9110 §10.1.1: Expect: 100-continue
-  if req.version.as_str == "HTTP/1.1" && (is_chunked || content_len > 0)
-    exp = ascii_lower(req.header("Expect").as_str)
-    if exp.as_str.contains?("100-continue")
+  if req.version == "HTTP/1.1" && (is_chunked || content_len > 0)
+    exp = ascii_lower(req.header("Expect"))
+    if exp.contains?("100-continue")
       w = io.write_all!(mut stream, "HTTP/1.1 100 Continue\r\n\r\n".as_bytes)
       if w.err?
         return read_outcome_err(400, "failed to write 100 Continue")
@@ -2671,7 +2678,7 @@ def read_request_rw![S: Reader + Writer](
   body_buf = Array[UInt8].new
   err_st, err_msg = finish_request_body_into!(mut stream, mut body_buf, is_chunked, content_len, mut buf, sep + 4, mut leftover, cfg)
   if err_st != 0
-    return read_outcome_err(err_st, err_msg.as_str)
+    return read_outcome_err(err_st, err_msg)
   end
   req.body_bytes = take body_buf
   read_outcome_ok(take req)
@@ -2703,13 +2710,12 @@ pub def read_response_from![R: Reader](
       sep = find_crlfcrlf(buf)
     end
 
-    head_str = bytes_slice_to_string(buf, 0, sep)
-    head = head_str.as_str
-    first_eol = head.index_of_str("\r\n")
-    status_line = if first_eol < 0 then head else head.slice(0, first_eol) end
-    hdr_block = if first_eol < 0 then "" else head.slice(first_eol + 2, head.size) end
+    head = bytes_slice_to_string(buf, 0, sep)
+    first_eol = head.find("\r\n")
+    status_line = if e = first_eol then head.slice(0, e) else head.as_str end
+    hdr_block = if e = first_eol then head.slice(e + 2, head.size) else "" end
 
-    sp1 = status_line.index_of(' ')
+    sp1 = status_line.find_char(' ').unwrap_or(-1)
     if sp1 <= 0
       return Err(IoError.invalid("HTTP malformed status line"))
     end
@@ -2718,9 +2724,9 @@ pub def read_response_from![R: Reader](
       return Err(IoError.invalid("HTTP invalid response version"))
     end
     after_ver = status_line.slice(sp1 + 1, status_line.size)
-    sp2 = after_ver.index_of(' ')
-    code_str = if sp2 < 0 then after_ver else after_ver.slice(0, sp2) end
-    reason_str = if sp2 < 0 then "" else after_ver.slice(sp2 + 1, after_ver.size).trim end
+    sp2 = after_ver.find_char(' ')
+    code_str = if s = sp2 then after_ver.slice(0, s) else after_ver end
+    reason_str = if s = sp2 then after_ver.slice(s + 1, after_ver.size).trim else "" end
     code = parse_nonneg_dec(code_str)
     if code < 100 || code > 599
       return Err(IoError.invalid("HTTP invalid status code: #{code_str}"))
@@ -2735,7 +2741,7 @@ pub def read_response_from![R: Reader](
 
     hdrs_res = parse_header_block_limit(hdr_block, 256)
     if hdrs_res.err?
-      return Err(IoError.invalid(hdrs_res.unwrap_err.detail.as_str))
+      return Err(IoError.invalid(hdrs_res.unwrap_err.detail))
     end
     hdrs = hdrs_res.unwrap
 
@@ -2753,18 +2759,18 @@ pub def read_response_from![R: Reader](
         end
         ch_res = read_chunked_body_incremental!(mut stream, mut buf, mut pos, max_b, max_h)
         if ch_res.err?
-          return Err(IoError.invalid(ch_res.unwrap_err.detail.as_str))
+          return Err(IoError.invalid(ch_res.unwrap_err.detail))
         end
         framed = ch_res.unwrap
       elsif has_cl
         cls = hdrs.get_all("Content-Length")
-        cl_val = parse_nonneg_dec(cls[0].as_str)
+        cl_val = parse_nonneg_dec(cls[0])
         if cl_val < 0 || cl_val > max_b
           return Err(IoError.invalid("HTTP response invalid Content-Length"))
         end
         ci = 1
         while ci < cls.size.to_int
-          other_cl = parse_nonneg_dec(cls[ci].as_str)
+          other_cl = parse_nonneg_dec(cls[ci])
           if other_cl != cl_val
             return Err(IoError.invalid("HTTP response smuggling guard: conflicting duplicate Content-Length headers"))
           end
@@ -2839,7 +2845,7 @@ impl Drop for HttpConnection
 end
 
 impl HttpConnection
-  pub def connect(host: Str, port: Int64, timeout_ms: Int64) -> Result[HttpConnection, IoError]
+  pub def connect(host: StrView, port: Int64, timeout_ms: Int64) -> Result[HttpConnection, IoError]
     stream = try TcpStream.connect_timeout(host, port, timeout_ms)
     if timeout_ms > 0
       _ = stream.set_timeouts!(timeout_ms, timeout_ms)
@@ -2857,10 +2863,10 @@ impl HttpConnection
     ))
   end
 
-  pub def connect_tls(host: Str, port: Int64, cfg: TlsConfig) -> Result[HttpConnection, IoError]
+  pub def connect_tls(host: StrView, port: Int64, cfg: TlsConfig) -> Result[HttpConnection, IoError]
     match TlsStream.connect(host, port, cfg)
       when Err(te) then
-        Err(IoError.other(te.to_s.as_str))
+        Err(IoError.other(te.to_s))
       when Ok(tstream) then
         Ok(HttpConnection.new(
           tcp: None,
@@ -2883,7 +2889,7 @@ impl HttpConnection
     !@closed
   end
 
-  pub def send!(method: Str, target: Str, headers: HttpHeaders, body: Bytes) -> Result[HttpResponse, IoError]
+  pub def send!(method: StrView, target: StrView, headers: HttpHeaders, body: Bytes) -> Result[HttpResponse, IoError]
     return Err(IoError.invalid("HttpConnection is closed")) if @closed
     if !header_name_safe?(method)
       return Err(IoError.invalid("HTTP invalid method"))
@@ -2894,8 +2900,8 @@ impl HttpConnection
     req_hdrs = headers.clone
     default_p = if @is_tls then 443 else 80 end
     if !req_hdrs.has?("Host")
-      host_hdr = if @port == default_p then @host.to_string else "#{@host}:#{@port}" end
-      req_hdrs.set!("Host", host_hdr.as_str)
+      host_hdr = if @port == default_p then @host.clone else "#{@host}:#{@port}" end
+      req_hdrs.set!("Host", host_hdr)
     end
     if !req_hdrs.has?("Connection")
       req_hdrs.set!("Connection", "keep-alive")
@@ -2907,9 +2913,9 @@ impl HttpConnection
       req_hdrs.set!("Accept-Encoding", "gzip")
     end
 
-    q = target.index_of('?')
-    p = if q < 0 then target else target.slice(0, q) end
-    qs = if q < 0 then "" else target.slice(q + 1, target.size) end
+    q = target.find_char('?')
+    p = if qi = q then target.slice(0, qi) else target end
+    qs = if qi = q then target.slice(qi + 1, target.size) else "" end
     req = HttpRequest.new(
       method: method.to_string,
       path: if p.empty? then "/" else p.to_string end,
@@ -2939,8 +2945,8 @@ impl HttpConnection
           return Err(r_res.unwrap_err)
         end
         resp = r_res.unwrap
-        conn_hdr = ascii_lower(resp.header("Connection").as_str)
-        if conn_hdr.as_str.contains?("close")
+        conn_hdr = ascii_lower(resp.header("Connection"))
+        if conn_hdr.contains?("close")
           ts.close!
           @closed = true
         else
@@ -2966,8 +2972,8 @@ impl HttpConnection
           return Err(r_res.unwrap_err)
         end
         resp = r_res.unwrap
-        conn_hdr = ascii_lower(resp.header("Connection").as_str)
-        if conn_hdr.as_str.contains?("close")
+        conn_hdr = ascii_lower(resp.header("Connection"))
+        if conn_hdr.contains?("close")
           s.close!
           @closed = true
         else
@@ -2980,11 +2986,11 @@ impl HttpConnection
     end
   end
 
-  pub def get!(target: Str) -> Result[HttpResponse, IoError]
+  pub def get!(target: StrView) -> Result[HttpResponse, IoError]
     send!("GET", target, HttpHeaders.new, "".as_bytes)
   end
 
-  pub def post!(target: Str, content_type: Str, body: Str) -> Result[HttpResponse, IoError]
+  pub def post!(target: StrView, content_type: StrView, body: StrView) -> Result[HttpResponse, IoError]
     h = HttpHeaders.new
     h.set!("Content-Type", content_type)
     send!("POST", target, h, body.as_bytes)
@@ -3005,8 +3011,8 @@ impl HttpConnection
 end
 
 def request_once(
-    method: Str,
-    target_url: Str,
+    method: StrView,
+    target_url: StrView,
     headers: HttpHeaders,
     body: Bytes,
     timeout_ms: Int64,
@@ -3036,7 +3042,7 @@ def request_once(
   end
 
   connect_host = if h.starts_with?("[") && h.ends_with?("]")
-    h.slice(1, h.size.to_int - 1)
+    h.slice(1, h.size - 1)
   else
     h
   end
@@ -3044,7 +3050,7 @@ def request_once(
   req_hdrs = headers.clone
   if !req_hdrs.has?("Host")
     host_hdr = if p == default_p then h.to_string else "#{h}:#{p}" end
-    req_hdrs.set!("Host", host_hdr.as_str)
+    req_hdrs.set!("Host", host_hdr)
   end
   if !req_hdrs.has?("Connection")
     req_hdrs.set!("Connection", if keep_alive then "keep-alive" else "close" end)
@@ -3074,7 +3080,7 @@ def request_once(
   if is_https
     use_cfg = if custom = tls_cfg_opt
       c = custom.clone
-      if c.sni.empty? || !c.sni.as_str.casecmp?(connect_host)
+      if c.sni.empty? || !c.sni.casecmp?(connect_host)
         c.sni = connect_host.to_string
       end
       if timeout_ms > 0 && c.timeout_ms <= 0
@@ -3090,7 +3096,7 @@ def request_once(
     end
     match TlsStream.connect(connect_host, p, use_cfg)
       when Err(te) then
-        Err(IoError.other(te.to_s.as_str))
+        Err(IoError.other(te.to_s))
       when Ok(tstream) then
         w_res = tstream.write_all!(raw_req.as_bytes)
         if w_res.err?
@@ -3116,7 +3122,7 @@ def request_once(
 end
 
 # Strips sensitive credentials on cross-host/port redirects AND https->http downgrades (P0 security fix).
-pub def strip_redirect_headers!(mut hdrs: HttpHeaders, cur_url: Str, next_url: Str)
+pub def strip_redirect_headers!(mut hdrs: HttpHeaders, cur_url: StrView, next_url: StrView)
   cur_parts = url.parse(cur_url)
   next_parts = url.parse(next_url)
   cur_host = url.hostname(cur_url)
@@ -3140,8 +3146,8 @@ pub def strip_redirect_headers!(mut hdrs: HttpHeaders, cur_url: Str, next_url: S
 end
 
 def request_with_redirects(
-    method: Str,
-    target_url: Str,
+    method: StrView,
+    target_url: StrView,
     headers: HttpHeaders,
     body: Bytes,
     timeout_ms: Int64,
@@ -3159,8 +3165,8 @@ def request_with_redirects(
 
   while true
     resp = try request_once(
-      cur_method.as_str,
-      cur_url.as_str,
+      cur_method,
+      cur_url,
       cur_hdrs,
       cur_body.as_bytes,
       timeout_ms,
@@ -3172,9 +3178,9 @@ def request_with_redirects(
     if is_redir && hops < lim
       loc = resp.header("Location")
       if !loc.empty?
-        next_url = url.join(cur_url.as_str, loc.as_str)
-        strip_redirect_headers!(mut cur_hdrs, cur_url.as_str, next_url.as_str)
-        if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method.as_str == "POST")
+        next_url = url.join(cur_url, loc)
+        strip_redirect_headers!(mut cur_hdrs, cur_url, next_url)
+        if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST")
           cur_method = "GET"
           cur_body.clear!
           _ = cur_hdrs.remove!("Content-Length")
@@ -3231,12 +3237,12 @@ impl HttpClient
     @keep_alive = on
   end
 
-  pub def set_header!(name: Str, val: Str)
+  pub def set_header!(name: StrView, val: StrView)
     @default_headers.set!(name, val)
   end
 
   # Opens a persistent keep-alive `HttpConnection` to the target URL's host/port (HTTP or HTTPS).
-  pub def open_connection(target_url: Str) -> Result[HttpConnection, IoError]
+  pub def open_connection(target_url: StrView) -> Result[HttpConnection, IoError]
     parts = url.parse(target_url)
     is_https = parts.scheme.casecmp?("https")
     h = url.hostname(target_url)
@@ -3247,7 +3253,7 @@ impl HttpClient
       p = default_p
     end
     connect_host = if h.starts_with?("[") && h.ends_with?("]")
-      h.slice(1, h.size.to_int - 1)
+      h.slice(1, h.size - 1)
     else
       h
     end
@@ -3278,12 +3284,12 @@ impl HttpClient
     end
   end
 
-  pub def request(method: Str, target_url: Str, headers: HttpHeaders, body: Bytes) -> Result[HttpResponse, IoError]
+  pub def request(method: StrView, target_url: StrView, headers: HttpHeaders, body: Bytes) -> Result[HttpResponse, IoError]
     merged = @default_headers.clone
     n = headers.names.size.to_int
     i = 0
     while i < n
-      merged.append!(headers.names[i].as_str, headers.vals[i].as_str)
+      merged.append!(headers.names[i], headers.vals[i])
       i += 1
     end
     request_with_redirects(
@@ -3299,7 +3305,7 @@ impl HttpClient
     )
   end
 
-  pub def get(target_url: Str) -> Result[HttpResponse, IoError]
+  pub def get(target_url: StrView) -> Result[HttpResponse, IoError]
     request_with_redirects(
       "GET",
       target_url,
@@ -3313,7 +3319,7 @@ impl HttpClient
     )
   end
 
-  pub def post(target_url: Str, content_type: Str, body: Str) -> Result[HttpResponse, IoError]
+  pub def post(target_url: StrView, content_type: StrView, body: StrView) -> Result[HttpResponse, IoError]
     merged = @default_headers.clone
     merged.set!("Content-Type", content_type)
     request_with_redirects(
@@ -3329,7 +3335,7 @@ impl HttpClient
     )
   end
 
-  pub def post_bytes(target_url: Str, content_type: Str, body: Bytes) -> Result[HttpResponse, IoError]
+  pub def post_bytes(target_url: StrView, content_type: StrView, body: Bytes) -> Result[HttpResponse, IoError]
     merged = @default_headers.clone
     merged.set!("Content-Type", content_type)
     request_with_redirects(
@@ -3345,7 +3351,7 @@ impl HttpClient
     )
   end
 
-  pub def put(target_url: Str, content_type: Str, body: Str) -> Result[HttpResponse, IoError]
+  pub def put(target_url: StrView, content_type: StrView, body: StrView) -> Result[HttpResponse, IoError]
     merged = @default_headers.clone
     merged.set!("Content-Type", content_type)
     request_with_redirects(
@@ -3361,7 +3367,7 @@ impl HttpClient
     )
   end
 
-  pub def delete(target_url: Str) -> Result[HttpResponse, IoError]
+  pub def delete(target_url: StrView) -> Result[HttpResponse, IoError]
     request_with_redirects(
       "DELETE",
       target_url,
@@ -3375,34 +3381,34 @@ impl HttpClient
     )
   end
 
-  pub def post_multipart_builder(target_url: Str, builder: MultipartBuilder) -> Result[HttpResponse, IoError]
+  pub def post_multipart_builder(target_url: StrView, builder: MultipartBuilder) -> Result[HttpResponse, IoError]
     ct = builder.content_type
     payload = builder.build
-    post_bytes(target_url, ct.as_str, payload.as_bytes)
+    post_bytes(target_url, ct, payload.as_bytes)
   end
 
   pub def post_multipart(
-      target_url: Str,
-      boundary: Str,
+      target_url: StrView,
+      boundary: StrView,
       field_names: Array[String],
       field_vals: Array[String],
-      file_field: Str,
-      file_name: Str,
-      file_content_type: Str,
-      file_data: Str
+      file_field: StrView,
+      file_name: StrView,
+      file_content_type: StrView,
+      file_data: StrView
     ) -> Result[HttpResponse, IoError]
     body = multipart_build(boundary, field_names, field_vals, file_field, file_name, file_content_type, file_data)
     ct = multipart_content_type(boundary)
-    post(target_url, ct.as_str, body.as_str)
+    post(target_url, ct, body)
   end
 end
 
-pub def get(target_url: Str) -> Result[HttpResponse, IoError]
+pub def get(target_url: StrView) -> Result[HttpResponse, IoError]
   client = HttpClient.new
   client.get(target_url)
 end
 
-pub def post(target_url: Str, content_type: Str, body: Str) -> Result[HttpResponse, IoError]
+pub def post(target_url: StrView, content_type: StrView, body: StrView) -> Result[HttpResponse, IoError]
   client = HttpClient.new
   client.post(target_url, content_type, body)
 end
@@ -3420,12 +3426,12 @@ pub struct HttpRouteMatch
 end
 
 impl HttpRouteMatch
-  pub def param(name: Str) -> String
+  pub def param(name: StrView) -> String
     n = @param_keys.size.to_int
     i = 0
     while i < n
-      if @param_keys[i].as_str == name
-        return @param_vals[i].to_string
+      if @param_keys[i] == name
+        return @param_vals[i].clone
       end
       i += 1
     end
@@ -3433,9 +3439,9 @@ impl HttpRouteMatch
   end
 end
 
-def split_path_segs(p: Str) -> Array[String]
+def split_path_segs(p: StrView) -> Array[String]
   out = Array[String].new
-  len = p.size.to_int
+  len = p.size
   pos = 0
   while pos < len
     while pos < len && p.byte_at(pos) == 47_u8
@@ -3451,7 +3457,7 @@ def split_path_segs(p: Str) -> Array[String]
   out
 end
 
-def match_pattern(pattern: Str, p: Str, mut out_keys: Array[String], mut out_vals: Array[String]) -> Bool
+def match_pattern(pattern: StrView, p: StrView, mut out_keys: Array[String], mut out_vals: Array[String]) -> Bool
   psegs = split_path_segs(pattern)
   tsegs = split_path_segs(p)
   pn = psegs.size.to_int
@@ -3461,7 +3467,7 @@ def match_pattern(pattern: Str, p: Str, mut out_keys: Array[String], mut out_val
     ps = psegs[i].as_str
     if ps.starts_with?("*")
       wname = ps.slice(1, ps.size)
-      rem = StringBuf.with_capacity(64)
+      mut rem = String.with_capacity(64)
       j = i
       while j < tn
         if j > i
@@ -3471,7 +3477,7 @@ def match_pattern(pattern: Str, p: Str, mut out_keys: Array[String], mut out_val
         j += 1
       end
       out_keys.push!(wname.to_string)
-      out_vals.push!(rem.freeze)
+      out_vals.push!(rem)
       return true
     end
     return false if i >= tn
@@ -3488,41 +3494,39 @@ def match_pattern(pattern: Str, p: Str, mut out_keys: Array[String], mut out_val
   i == tn
 end
 
-def expand_template(tmpl: Str, keys: Array[String], vals: Array[String]) -> String
+def expand_template(tmpl: StrView, keys: Array[String], vals: Array[String]) -> String
   res = tmpl.to_string
   n = keys.size.to_int
   i = 0
   while i < n
     needle = "{{#{keys[i]}}}"
-    cur = res.as_str
-    idx = cur.index_of_str(needle.as_str)
-    if idx >= 0
-      buf = StringBuf.with_capacity(cur.size + vals[i].size)
+    if res.find(needle).some?
+      mut buf = String.with_capacity(res.size + vals[i].size)
       pos = 0
-      nlen = needle.size.to_int
-      clen = cur.size.to_int
+      nlen = needle.size
+      clen = res.size
       while pos < clen
-        rem = cur.slice(pos, clen)
-        hit = rem.index_of_str(needle.as_str)
-        if hit < 0
+        rem = res.slice(pos, clen)
+        if hit = rem.find(needle)
+          buf << rem.slice(0, hit)
+          buf << vals[i]
+          pos = pos + hit + nlen
+        else
           buf << rem
           break
         end
-        buf << rem.slice(0, hit)
-        buf << vals[i]
-        pos = pos + hit + nlen
       end
-      res = buf.freeze
+      res = buf
     end
     i += 1
   end
   res
 end
 
-def str_array_contains?(arr: Array[String], needle: Str) -> Bool
+def str_array_contains?(arr: Array[String], needle: StrView) -> Bool
   i = 0
   while i < arr.size.to_int
-    return true if arr[i].as_str.casecmp?(needle)
+    return true if arr[i].casecmp?(needle)
     i += 1
   end
   false
@@ -3557,7 +3561,7 @@ impl HttpRouter
     )
   end
 
-  pub def add!(method: Str, pattern: Str, handler_id: Str)
+  pub def add!(method: StrView, pattern: StrView, handler_id: StrView)
     @methods.push!(method.to_string)
     @patterns.push!(pattern.to_string)
     @handler_ids.push!(handler_id.to_string)
@@ -3568,7 +3572,7 @@ impl HttpRouter
   end
 
   # Registers a first-class function/lambda/trailing-block handler for any HTTP method.
-  pub def route!(method: Str, pattern: Str, handler: Fn(HttpRequest) -> HttpResponse)
+  pub def route!(method: StrView, pattern: StrView, handler: Fn(HttpRequest) -> HttpResponse)
     @methods.push!(method.to_string)
     @patterns.push!(pattern.to_string)
     @handler_ids.push!("fn")
@@ -3578,31 +3582,31 @@ impl HttpRouter
     @action_handlers.push!(Some(handler))
   end
 
-  pub def get!(pattern: Str, handler: Fn(HttpRequest) -> HttpResponse)
+  pub def get!(pattern: StrView, handler: Fn(HttpRequest) -> HttpResponse)
     route!("GET", pattern, handler)
   end
 
-  pub def post!(pattern: Str, handler: Fn(HttpRequest) -> HttpResponse)
+  pub def post!(pattern: StrView, handler: Fn(HttpRequest) -> HttpResponse)
     route!("POST", pattern, handler)
   end
 
-  pub def put!(pattern: Str, handler: Fn(HttpRequest) -> HttpResponse)
+  pub def put!(pattern: StrView, handler: Fn(HttpRequest) -> HttpResponse)
     route!("PUT", pattern, handler)
   end
 
-  pub def patch!(pattern: Str, handler: Fn(HttpRequest) -> HttpResponse)
+  pub def patch!(pattern: StrView, handler: Fn(HttpRequest) -> HttpResponse)
     route!("PATCH", pattern, handler)
   end
 
-  pub def delete!(pattern: Str, handler: Fn(HttpRequest) -> HttpResponse)
+  pub def delete!(pattern: StrView, handler: Fn(HttpRequest) -> HttpResponse)
     route!("DELETE", pattern, handler)
   end
 
-  pub def head!(pattern: Str, handler: Fn(HttpRequest) -> HttpResponse)
+  pub def head!(pattern: StrView, handler: Fn(HttpRequest) -> HttpResponse)
     route!("HEAD", pattern, handler)
   end
 
-  pub def options!(pattern: Str, handler: Fn(HttpRequest) -> HttpResponse)
+  pub def options!(pattern: StrView, handler: Fn(HttpRequest) -> HttpResponse)
     route!("OPTIONS", pattern, handler)
   end
 
@@ -3616,7 +3620,7 @@ impl HttpRouter
     @after_mw.push!(mw)
   end
 
-  pub def route_text!(method: Str, pattern: Str, status: Int64, body_tmpl: Str)
+  pub def route_text!(method: StrView, pattern: StrView, status: Int64, body_tmpl: StrView)
     @methods.push!(method.to_string)
     @patterns.push!(pattern.to_string)
     @handler_ids.push!("text")
@@ -3626,7 +3630,7 @@ impl HttpRouter
     @action_handlers.push!(None)
   end
 
-  pub def route_json!(method: Str, pattern: Str, status: Int64, body_tmpl: Str)
+  pub def route_json!(method: StrView, pattern: StrView, status: Int64, body_tmpl: StrView)
     @methods.push!(method.to_string)
     @patterns.push!(pattern.to_string)
     @handler_ids.push!("json")
@@ -3636,7 +3640,7 @@ impl HttpRouter
     @action_handlers.push!(None)
   end
 
-  pub def route_echo!(method: Str, pattern: Str)
+  pub def route_echo!(method: StrView, pattern: StrView)
     @methods.push!(method.to_string)
     @patterns.push!(pattern.to_string)
     @handler_ids.push!("echo")
@@ -3646,7 +3650,7 @@ impl HttpRouter
     @action_handlers.push!(None)
   end
 
-  pub def route_chunked!(method: Str, pattern: Str, body_tmpl: Str)
+  pub def route_chunked!(method: StrView, pattern: StrView, body_tmpl: StrView)
     @methods.push!(method.to_string)
     @patterns.push!(pattern.to_string)
     @handler_ids.push!("chunked")
@@ -3656,7 +3660,7 @@ impl HttpRouter
     @action_handlers.push!(None)
   end
 
-  pub def route_redirect!(method: Str, pattern: Str, status: Int64, location: Str)
+  pub def route_redirect!(method: StrView, pattern: StrView, status: Int64, location: StrView)
     @methods.push!(method.to_string)
     @patterns.push!(pattern.to_string)
     @handler_ids.push!("redirect")
@@ -3671,12 +3675,12 @@ impl HttpRouter
     n = @methods.size.to_int
     i = 0
     while i < n
-      out.methods.push!(@methods[i].to_string)
-      out.patterns.push!(@patterns[i].to_string)
-      out.handler_ids.push!(@handler_ids[i].to_string)
+      out.methods.push!(@methods[i].clone)
+      out.patterns.push!(@patterns[i].clone)
+      out.handler_ids.push!(@handler_ids[i].clone)
       out.action_kinds.push!(@action_kinds[i])
       out.action_statuses.push!(@action_statuses[i])
-      out.action_bodies.push!(@action_bodies[i].to_string)
+      out.action_bodies.push!(@action_bodies[i].clone)
       out.action_handlers.push!(@action_handlers[i])
       i += 1
     end
@@ -3693,7 +3697,7 @@ impl HttpRouter
     out
   end
 
-  pub def route(method: Str, p: Str) -> HttpRouteMatch
+  pub def route(method: StrView, p: StrView) -> HttpRouteMatch
     n = @methods.size.to_int
     i = 0
     while i < n
@@ -3701,10 +3705,10 @@ impl HttpRouter
       if m == "*" || m.casecmp?(method)
         pkeys = Array[String].new
         pvals = Array[String].new
-        if match_pattern(@patterns[i].as_str, p, mut pkeys, mut pvals)
+        if match_pattern(@patterns[i], p, mut pkeys, mut pvals)
           return HttpRouteMatch.new(
             matched: true,
-            handler_id: @handler_ids[i].to_string,
+            handler_id: @handler_ids[i].clone,
             route_idx: i,
             param_keys: take pkeys,
             param_vals: take pvals
@@ -3722,7 +3726,7 @@ impl HttpRouter
     )
   end
 
-  def find_route_idx(method: Str, p: Str, mut out_keys: Array[String], mut out_vals: Array[String]) -> Int64
+  def find_route_idx(method: StrView, p: StrView, mut out_keys: Array[String], mut out_vals: Array[String]) -> Int64
     n = @methods.size.to_int
     i = 0
     while i < n
@@ -3730,7 +3734,7 @@ impl HttpRouter
       if m == "*" || m.casecmp?(method)
         out_keys.clear!
         out_vals.clear!
-        if match_pattern(@patterns[i].as_str, p, mut out_keys, mut out_vals)
+        if match_pattern(@patterns[i], p, mut out_keys, mut out_vals)
           return i
         end
       end
@@ -3739,7 +3743,7 @@ impl HttpRouter
     -1
   end
 
-  def allowed_methods_for(p: Str) -> Array[String]
+  def allowed_methods_for(p: StrView) -> Array[String]
     allowed = Array[String].new
     n = @methods.size.to_int
     tmp_k = Array[String].new
@@ -3748,7 +3752,7 @@ impl HttpRouter
     while i < n
       tmp_k.clear!
       tmp_v.clear!
-      if match_pattern(@patterns[i].as_str, p, mut tmp_k, mut tmp_v)
+      if match_pattern(@patterns[i], p, mut tmp_k, mut tmp_v)
         m = @methods[i].as_str
         if m != "*" && !str_array_contains?(allowed, m)
           allowed.push!(m.to_string)
@@ -3766,12 +3770,12 @@ impl HttpRouter
   pub def dispatch(req: HttpRequest) -> HttpResponse
     pkeys = Array[String].new
     pvals = Array[String].new
-    is_head = req.method.as_str.casecmp?("HEAD")
+    is_head = req.method.casecmp?("HEAD")
 
-    idx = find_route_idx(req.method.as_str, req.path.as_str, mut pkeys, mut pvals)
+    idx = find_route_idx(req.method, req.path, mut pkeys, mut pvals)
     # Automatic HEAD -> GET fallback when no explicit HEAD route is defined
     if idx < 0 && is_head
-      idx = find_route_idx("GET", req.path.as_str, mut pkeys, mut pvals)
+      idx = find_route_idx("GET", req.path, mut pkeys, mut pvals)
     end
 
     # Populate matched route params into request context
@@ -3781,8 +3785,8 @@ impl HttpRouter
       req_ctx.param_vals = Array[String].with_capacity(pvals.size)
       pi = 0
       while pi < pkeys.size.to_int
-        req_ctx.param_keys.push!(pkeys[pi].to_string)
-        req_ctx.param_vals.push!(pvals[pi].to_string)
+        req_ctx.param_keys.push!(pkeys[pi].clone)
+        req_ctx.param_vals.push!(pvals[pi].clone)
         pi += 1
       end
     end
@@ -3804,9 +3808,9 @@ impl HttpRouter
     end
 
     resp = if idx < 0
-      allowed = allowed_methods_for(req_ctx.path.as_str)
+      allowed = allowed_methods_for(req_ctx.path)
       if !allowed.empty?
-        sb = StringBuf.with_capacity(32)
+        mut sb = String.with_capacity(32)
         ai = 0
         while ai < allowed.size.to_int
           if ai > 0
@@ -3815,9 +3819,8 @@ impl HttpRouter
           sb << allowed[ai]
           ai += 1
         end
-        allow_hdr = sb.freeze
         r405 = HttpResponse.text(405, "Method Not Allowed")
-        r405.set_header!("Allow", allow_hdr.as_str)
+        r405.set_header!("Allow", sb)
         r405
       else
         HttpResponse.text(404, "Not Found")
@@ -3835,22 +3838,22 @@ impl HttpRouter
         end
       elsif kind == 1
         expanded = expand_template(tmpl, pkeys, pvals)
-        HttpResponse.text(status, expanded.as_str)
+        HttpResponse.text(status, expanded)
       elsif kind == 2
         expanded = expand_template(tmpl, pkeys, pvals)
-        HttpResponse.json(status, expanded.as_str)
+        HttpResponse.json(status, expanded)
       elsif kind == 3
-        res = HttpResponse.text(status, req_ctx.body_str.as_str)
-        res.set_header!("X-Echo-Method", req_ctx.method.as_str)
+        res = HttpResponse.text(status, req_ctx.body_str)
+        res.set_header!("X-Echo-Method", req_ctx.method)
         xh = req_ctx.header("X-Test-Header")
         if !xh.empty?
-          res.set_header!("X-Echo-Header", xh.as_str)
+          res.set_header!("X-Echo-Header", xh)
         end
         res
       elsif kind == 4
         expanded = expand_template(tmpl, pkeys, pvals)
-        chunked_body = chunked_encode_sized(expanded.as_str, 8)
-        res = HttpResponse.of(status, chunked_body.as_str)
+        chunked_body = chunked_encode_sized(expanded, 8)
+        res = HttpResponse.of(status, chunked_body)
         res.set_header!("Content-Type", "text/plain; charset=utf-8")
         res.set_header!("Transfer-Encoding", "chunked")
         res
@@ -3886,13 +3889,12 @@ end
 
 def should_keep_alive?(req: HttpRequest, handled_so_far: Int64, max_reqs: Int64) -> Bool
   return false if handled_so_far + 1 >= max_reqs
-  conn = ascii_lower(req.header("Connection").as_str)
-  cs = conn.as_str
-  return false if cs.contains?("close")
-  if req.version.as_str == "HTTP/1.1"
+  conn = ascii_lower(req.header("Connection"))
+  return false if conn.contains?("close")
+  if req.version == "HTTP/1.1"
     true
   else
-    cs.contains?("keep-alive")
+    conn.contains?("keep-alive")
   end
 end
 
@@ -3923,8 +3925,8 @@ pub def serve_connection![S: Reader + Writer](
     keep = should_keep_alive?(req, handled, max_reqs)
 
     resp = router.dispatch(req)
-    resp_conn = ascii_lower(resp.header("Connection").as_str)
-    if resp_conn.as_str.contains?("close")
+    resp_conn = ascii_lower(resp.header("Connection"))
+    if resp_conn.contains?("close")
       keep = false
     end
     if keep
@@ -3947,7 +3949,7 @@ pub def serve_connection![S: Reader + Writer](
 end
 
 def accept_raw_fd(listen_fd: Int32) -> Result[Int32, IoError]
-  peer_ip = ""
+  mut peer_ip = String.new
   peer_port: Int32 = 0_i32
   cfd = trusted(reason: "dm_net_tcp_accept accepts a client socket on live listening fd") do
     dm_rt.http_rt_tcp_accept(listen_fd, mut peer_ip, mut peer_port)
@@ -4097,22 +4099,22 @@ impl Drop for HttpServer
 end
 
 impl HttpServer
-  pub def bind(host: Str, port: Int64) -> Result[HttpServer, IoError]
+  pub def bind(host: StrView, port: Int64) -> Result[HttpServer, IoError]
     HttpServer.bind_with_config(host, port, HttpServerConfig.default)
   end
 
-  pub def bind_with_config(host: Str, port: Int64, config: HttpServerConfig) -> Result[HttpServer, IoError]
+  pub def bind_with_config(host: StrView, port: Int64, config: HttpServerConfig) -> Result[HttpServer, IoError]
     ln = try TcpListener.bind(host, port)
     Ok(HttpServer.new(listener: take ln, config: config.clone))
   end
 
-  pub def bind_addr(addr: Str, config: HttpServerConfig) -> Result[HttpServer, IoError]
+  pub def bind_addr(addr: StrView, config: HttpServerConfig) -> Result[HttpServer, IoError]
     sa_res = SocketAddr.parse(addr)
     if sa_res.err?
-      return Err(IoError.invalid(sa_res.unwrap_err.detail.as_str))
+      return Err(IoError.invalid(sa_res.unwrap_err.detail))
     end
     sa = sa_res.unwrap
-    HttpServer.bind_with_config(sa.host.as_str, sa.port, config)
+    HttpServer.bind_with_config(sa.host, sa.port, config)
   end
 
   pub def local_port -> Result[Int64, IoError]
@@ -4268,14 +4270,14 @@ end
 
 impl HttpsServer
   pub def bind_with_config(
-      host: Str,
+      host: StrView,
       port: Int64,
       tls_config: TlsServerConfig,
       http_config: HttpServerConfig
     ) -> Result[HttpsServer, IoError]
     match TlsAcceptor.bind(tls_config)
       when Err(te) then
-        Err(IoError.other(te.to_s.as_str))
+        Err(IoError.other(te.to_s))
       when Ok(acc) then
         ln_res = TcpListener.bind(host, port)
         if ln_res.err?
@@ -4293,21 +4295,21 @@ impl HttpsServer
     end
   end
 
-  pub def bind(host: Str, port: Int64, tls_config: TlsServerConfig) -> Result[HttpsServer, IoError]
+  pub def bind(host: StrView, port: Int64, tls_config: TlsServerConfig) -> Result[HttpsServer, IoError]
     HttpsServer.bind_with_config(host, port, tls_config, HttpServerConfig.default)
   end
 
-  pub def bind_pem(host: Str, port: Int64, cert_path: Str, key_path: Str) -> Result[HttpsServer, IoError]
+  pub def bind_pem(host: StrView, port: Int64, cert_path: StrView, key_path: StrView) -> Result[HttpsServer, IoError]
     HttpsServer.bind(host, port, TlsServerConfig.from_pem_files(cert_path, key_path))
   end
 
-  pub def bind_addr(addr: Str, tls_config: TlsServerConfig, http_config: HttpServerConfig) -> Result[HttpsServer, IoError]
+  pub def bind_addr(addr: StrView, tls_config: TlsServerConfig, http_config: HttpServerConfig) -> Result[HttpsServer, IoError]
     sa_res = SocketAddr.parse(addr)
     if sa_res.err?
-      return Err(IoError.invalid(sa_res.unwrap_err.detail.as_str))
+      return Err(IoError.invalid(sa_res.unwrap_err.detail))
     end
     sa = sa_res.unwrap
-    HttpsServer.bind_with_config(sa.host.as_str, sa.port, tls_config, http_config)
+    HttpsServer.bind_with_config(sa.host, sa.port, tls_config, http_config)
   end
 
   pub def local_port -> Result[Int64, IoError]

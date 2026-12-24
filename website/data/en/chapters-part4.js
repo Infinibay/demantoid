@@ -1,5 +1,5 @@
-// Demantoid Interactive Documentation — Part IV (Chapters 8, 9, 10)
-// Safe C FFI & TCB Audit, Real Projects Walkthrough (6 examples + 29 programs), and Testing/Tooling/LSP/CI
+// Demantoid Interactive Documentation — Part IV (Chapters 8, 9, 10, 11)
+// Safe C FFI & TCB Audit, Real Projects Walkthrough, Testing/Tooling/LSP/CI, and Vendor-Neutral GPU Compute & LLM Primitives
 // Auto-loaded before `data/guide.js` via <script src="data/en/chapters-part4.js"></script>
 
 window.DEMANTOID_CHAPTERS_P4_EN = [
@@ -15,7 +15,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
     level: "Advanced",
     readMinutes: 14,
     summary:
-      "Native interoperability with C11 libraries at zero overhead: auditable TCB boundary, `#[repr(C)]` ABI, zero-allocation `CStr`, `extern_spec` with `as` aliases and `ensures` contracts, RAII wrappers (`impl Drop`/`defer`), real `dm check` diagnostics, and `dm audit --json` reporting.",
+      "Native interoperability with C11 libraries at zero overhead: auditable TCB boundary, `#[repr(C)]` ABI, zero-allocation `ffi.CStr`, `extern_spec` with `as` aliases and `ensures` contracts, RAII wrappers (`impl Drop`/`defer`), real `dm check` diagnostics, and `dm audit --json` reporting.",
     badges: ["C FFI", "#[repr(C)]", "trusted", "dm audit"],
     sections: [
       {
@@ -46,13 +46,13 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "callout",
             kind: "verified",
             title: "`trusted` never disables types or MVS",
-            text: "Even inside `trusted(reason: \"...\")`, `dm check` still enforces strict type checking (`String` vs `CStr`) and [MVS](#guide/memoria-mvs-no-alloc) mutable exclusivity (forbidding passing `mut v` twice to C). `trusted` solely marks the human-reviewed boundary where external code enters the TCB."
+            text: "Even inside `trusted(reason: \"...\")`, `dm check` still enforces strict type checking (`String` vs `ffi.CStr`) and [MVS](#guide/memoria-mvs-no-alloc) mutable exclusivity (forbidding passing `mut v` twice to C). `trusted` solely marks the human-reviewed boundary where external code enters the TCB."
           }
         ]
       },
       {
         id: "abi-c-y-repr-c",
-        title: "C11 ABI, `#[repr(C)]` Layouts, and Zero-Allocation `CStr`",
+        title: "C11 ABI, `#[repr(C)]` Layouts, and Zero-Allocation `ffi.CStr`",
         blocks: [
           {
             type: "p",
@@ -73,13 +73,13 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
               ["`Float32` / `Float64`", "`float` / `double`", "4 bytes / 8 bytes IEEE 754", "Direct interop with `libm` and BLAS."],
               ["`Bool`", "`_Bool` / `bool`", "1 byte", "Boolean values `0` / `1`."],
               ["`RawPtr`", "`void *`", "Native pointer (`Copy`)", "Opaque C handles; always check `ffi.null?`."],
-              ["`CStr`", "`const char *`", "NUL-terminated pointer (`Copy`)", "C strings; obtained via `.as_cstr` or `path.with_cstr`."],
+              ["`ffi.CStr`", "`const char *`", "NUL-terminated pointer (`Copy`, `std.os.ffi`)", "C strings; obtained O(1) zero-alloc via `String.as_cstr -> ffi.CStr`."],
               ["`#[repr(C)]` / `#[repr(C, align(N))]` / `#[align(N)]`", "`struct T` / `_Alignas(N) struct T`", "Exact layout and alignment", "MVS guarantees non-aliasing (`noalias`); inspectable via `Mem.size_of[T]()` and `Mem.align_of[T]()`."]
             ]
           },
           {
             type: "p",
-            text: "A key Demantoid design decision is that both `String` and `Path` maintain a **native trailing `\\0` byte** in their memory layout. Therefore, calling `label.as_cstr` or `path.with_cstr do |c_path| ... end` passes a valid `const char *` to C with **0 allocations (`malloc`) and 0 copies**."
+            text: "A key Demantoid design decision is that owned `String` values always maintain a **native trailing `\\0` byte** in their memory layout (inline SSO, `.rodata` Static, ARC Heap, and Region). Therefore, calling `owned.as_cstr -> ffi.CStr` passes a valid `const char *` to C in **O(1) with 0 allocations (`malloc`) and 0 copies**. Because `StrView` slices are not guaranteed NUL-terminated, `.as_cstr` is forbidden on `StrView` — convert to an owned `String` first (`owned = label.to_string; owned.as_cstr`)."
           },
           {
             type: "compare",
@@ -104,7 +104,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "code",
             lang: "dm",
             title: "`extern_spec` declarations with contracts and auto-link (from `examples/06` and `programs/16`)",
-            code: "# 1. FFI contracts on POSIX syscalls (`examples/06_slab_allocator_and_ffi.dm`)\nextern_spec(\"libc\")\n  def open(path: CStr, flags: Int32) -> Int32\n    ensures result >= -1\n  end\n\n  def read(fd: Int32, mut buf: Bytes) -> Int64\n    ensures result == -1 || (0 <= result && result.to_int <= buf.size.to_int)\n  end\n\n  def close(fd: Int32) -> Int32\nend\n\n# 2. Idiomatic aliases + isolated auto-link (`-lm` only if the module is imported)\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
+            code: "# 1. FFI contracts on POSIX syscalls (`examples/06_slab_allocator_and_ffi.dm`)\nextern_spec(\"libc\")\n  def open(path: ffi.CStr, flags: Int32) -> Int32\n    ensures result >= -1\n  end\n\n  def read(fd: Int32, mut buf: Bytes) -> Int64\n    ensures result == -1 || (0 <= result && result.to_int <= buf.size.to_int)\n  end\n\n  def close(fd: Int32) -> Int32\nend\n\n# 2. Idiomatic aliases + isolated auto-link (`-lm` only if the module is imported)\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
           },
           {
             type: "list",
@@ -140,7 +140,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "code",
             lang: "dm",
             title: "Complete RAII wrapper around `DmDemoCounter*` (based on `programs/16_c_ffi_library.dm`)",
-            code: "module CounterWrapper\nimport std.os.ffi\n\nextern_spec(\"counter_c\")\n  def create(label: CStr, initial: Int64, step: Int64) -> RawPtr as \"dm_demo_counter_create\"\n  def inc!(handle: RawPtr) -> Int64                              as \"dm_demo_counter_inc\"\n  def label(handle: RawPtr) -> CStr                              as \"dm_demo_counter_label\"\n  def free!(handle: RawPtr)                                      as \"dm_demo_counter_free\"\nend\n\npub struct Counter\n  raw: RawPtr\nend\n\n# Deterministic RAII: guarantees freeing the resource even on early `return` or `try`\nimpl Drop for Counter\n  def drop!\n    close!\n  end\nend\n\nimpl Counter\n  pub def open(label: Str, initial: Int64, step: Int64) -> Counter\n    ptr = trusted(reason: \"dm_demo_counter_create copies NUL-terminated label and returns owned handle\") do\n      counter_c.create(label.as_cstr, initial, step)\n    end\n    Counter.new(raw: ptr)\n  end\n\n  pub def open? -> Bool = !ffi.null?(@raw)\n\n  pub def inc! -> Int64\n    return 0 if ffi.null?(@raw)\n    trusted(reason: \"@raw is checked non-null before calling dm_demo_counter_inc\") do\n      counter_c.inc!(@raw)\n    end\n  end\n\n  pub def label -> String\n    return \"\" if ffi.null?(@raw)\n    trusted(reason: \"dm_demo_counter_label returns a NUL-terminated buffer owned by DmDemoCounter\") do\n      ffi.from_cstr(counter_c.label(@raw))\n    end\n  end\n\n  # Idempotent: calling `close!` twice (or followed by `drop!`) never double-frees\n  pub def close!\n    if !ffi.null?(@raw)\n      trusted(reason: \"dm_demo_counter_free releases the opaque C handle at most once\") do\n        counter_c.free!(@raw)\n      end\n      @raw = ffi.null\n    end\n  end\nend"
+            code: "module CounterWrapper\nimport std.os.ffi\n\nextern_spec(\"counter_c\")\n  def create(label: ffi.CStr, initial: Int64, step: Int64) -> RawPtr as \"dm_demo_counter_create\"\n  def inc!(handle: RawPtr) -> Int64                                  as \"dm_demo_counter_inc\"\n  def label(handle: RawPtr) -> ffi.CStr                              as \"dm_demo_counter_label\"\n  def free!(handle: RawPtr)                                          as \"dm_demo_counter_free\"\nend\n\npub struct Counter\n  raw: RawPtr\nend\n\n# Deterministic RAII: guarantees freeing the resource even on early `return` or `try`\nimpl Drop for Counter\n  def drop!\n    close!\n  end\nend\n\nimpl Counter\n  pub def open(label: StrView, initial: Int64, step: Int64) -> Counter\n    owned_label = label.to_string\n    ptr = trusted(reason: \"dm_demo_counter_create copies NUL-terminated label and returns owned handle\") do\n      counter_c.create(owned_label.as_cstr, initial, step)\n    end\n    Counter.new(raw: ptr)\n  end\n\n  pub def open? -> Bool = !ffi.null?(@raw)\n\n  pub def inc! -> Int64\n    return 0 if ffi.null?(@raw)\n    trusted(reason: \"@raw is checked non-null before calling dm_demo_counter_inc\") do\n      counter_c.inc!(@raw)\n    end\n  end\n\n  pub def label -> String\n    return \"\" if ffi.null?(@raw)\n    trusted(reason: \"dm_demo_counter_label returns a NUL-terminated buffer owned by DmDemoCounter\") do\n      ffi.from_cstr(counter_c.label(@raw))\n    end\n  end\n\n  # Idempotent: calling `close!` twice (or followed by `drop!`) never double-frees\n  pub def close!\n    if !ffi.null?(@raw)\n      trusted(reason: \"dm_demo_counter_free releases the opaque C handle at most once\") do\n        counter_c.free!(@raw)\n      end\n      @raw = ffi.null\n    end\n  end\nend"
           },
           {
             type: "p",
@@ -150,7 +150,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "code",
             lang: "dm",
             title: "Real excerpt from `std/os/ffi.dm`",
-            code: "extern_spec(\"libc\")\n  def ffi_c_strlen(s: CStr) -> Size as \"strlen\"\n  def ffi_c_memcmp(a: RawPtr, b: RawPtr, n: Size) -> Int32 as \"memcmp\"\nend\n\npub def null -> RawPtr = Ffi.null\npub def null?(ptr: RawPtr) -> Bool = Ffi.null?(ptr)\npub def from_cstr(ptr: CStr) -> String = Ffi.from_cstr(ptr)\n\npub def c_strlen(s: Str) -> Size\n  trusted(reason: \"s.as_cstr guarantees a NUL-terminated buffer valid for this call\") do\n    libc.ffi_c_strlen(s.as_cstr)\n  end\nend\n\npub def c_memcmp(a: Bytes, b: Bytes, n: Size) -> Int32\n  max_a = a.size\n  max_b = b.size\n  limit = if max_a < max_b then max_a else max_b end\n  cmp_n = if n < limit then n else limit end\n  return 0_i32 if cmp_n == 0_u64\n  trusted(reason: \"cmp_n is bounded by min(a.size, b.size) before calling libc memcmp\") do\n    libc.ffi_c_memcmp(a.as_ptr, b.as_ptr, cmp_n)\n  end\nend"
+            code: "extern_spec(\"libc\")\n  def ffi_c_strlen(s: ffi.CStr) -> Size as \"strlen\"\n  def ffi_c_memcmp(a: RawPtr, b: RawPtr, n: Size) -> Int32 as \"memcmp\"\nend\n\npub def null -> RawPtr = Ffi.null\npub def null?(ptr: RawPtr) -> Bool = Ffi.null?(ptr)\npub def from_cstr(ptr: ffi.CStr) -> String = Ffi.from_cstr(ptr)\n\npub def c_strlen(s: StrView) -> Size\n  owned = s.to_string\n  trusted(reason: \"owned.as_cstr guarantees a NUL-terminated buffer valid for this call\") do\n    libc.ffi_c_strlen(owned.as_cstr)\n  end\nend\n\npub def c_memcmp(a: Bytes, b: Bytes, n: Size) -> Int32\n  max_a = a.size\n  max_b = b.size\n  limit = if max_a < max_b then max_a else max_b end\n  cmp_n = if n < limit then n else limit end\n  return 0_i32 if cmp_n == 0_u64\n  trusted(reason: \"cmp_n is bounded by min(a.size, b.size) before calling libc memcmp\") do\n    libc.ffi_c_memcmp(a.as_ptr, b.as_ptr, cmp_n)\n  end\nend"
           }
         ]
       },
@@ -160,13 +160,13 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
         blocks: [
           {
             type: "p",
-            text: "Demantoid protects the C boundary in two complementary layers: **`dm check`** rejects ABI/type errors (such as passing a `String` instead of `CStr`) and mutable aliasing violations (`mut v, mut v`) even inside `trusted`; and **`dm audit`** immediately exposes any external symbol or `trusted` block missing a `reason:` (marking it explicitly as `<unspecified>` so CI can block it):"
+            text: "Demantoid protects the C boundary in two complementary layers: **`dm check`** rejects ABI/type errors (such as passing a `String` instead of `ffi.CStr`, or calling `.as_cstr` on a non-NUL-terminated `StrView`) and mutable aliasing violations (`mut v, mut v`) even inside `trusted`; and **`dm audit`** immediately exposes any external symbol or `trusted` block missing a `reason:` (marking it explicitly as `<unspecified>` so CI can block it):"
           },
           {
             type: "compare",
             leftTitle: "Common FFI boundary mistakes (.dm)",
             leftLang: "dm",
-            leftCode: "# Error 1: passing `String` where C expects `CStr` (missing `.as_cstr`)\ndef open_bad(path: String) -> Int32\n  trusted(reason: \"open\") do\n    libc.c_open(path, 0_i32)\n  end\nend\n\n# Error 2: mutable aliasing into C (violates MVS even inside `trusted`)\ndef bad_alias(mut v: Vec2C)\n  trusted(reason: \"calling C swap\") do\n    counter_c.swap_vecs!(mut v, mut v)\n  end\nend\n\n# Bad practice 3: `trusted` without `reason:` (flagged by `dm audit`)\ndef without_reason(x: Float64, y: Float64) -> Float64\n  trusted do\n    libm.c_hypot(x, y)\n  end\nend",
+            leftCode: "# Error 1: passing `String` where C expects `ffi.CStr` (missing `.as_cstr`)\ndef open_bad(path: String) -> Int32\n  trusted(reason: \"open\") do\n    libc.c_open(path, 0_i32)\n  end\nend\n\n# Error 2: mutable aliasing into C (violates MVS even inside `trusted`)\ndef bad_alias(mut v: Vec2C)\n  trusted(reason: \"calling C swap\") do\n    counter_c.swap_vecs!(mut v, mut v)\n  end\nend\n\n# Bad practice 3: `trusted` without `reason:` (flagged by `dm audit`)\ndef without_reason(x: Float64, y: Float64) -> Float64\n  trusted do\n    libm.c_hypot(x, y)\n  end\nend",
             rightTitle: "Real `dm check` and `dm audit` outputs",
             rightLang: "text",
             rightCode: "$ dm check ffi_arg_mismatch.dm\nerror: type mismatch for argument `path` in call to `c_open`: expected `CStr`, found `String`\n  --> ffi_arg_mismatch.dm:9:17\n   |\n  9|     libc.c_open(path, 0_i32)\n   |                 ^^^^\n\n$ dm check ffi_mut_aliasing.dm\nerror: cannot pass `mut v` more than once in the same call (mutable aliasing violates MVS exclusive mutability)\n  --> ffi_mut_aliasing.dm:14:33\n   |\n 14|     counter_c.swap_vecs!(mut v, mut v)\n   |                                 ^^^^^\n\n$ dm audit ffi_no_reason_audit.dm\nTCB Audit Report for ffi_no_reason_audit.dm (module=FfiAuditDemo)\n  trusted/extern TCB: 2 entries\n    - [extern_spec] libm::c_hypot: external C/FFI contract from `libm` (alias `hypot`), link: -lm\n    - [trusted_block] without_reason: <unspecified>"
@@ -217,16 +217,16 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
     ],
     quiz: [
       {
-        question: "Why can `label.as_cstr` and `path.with_cstr` pass strings to C functions with 0 heap allocations?",
+        question: "Why can `owned.as_cstr` pass an owned `String` to C functions with 0 heap allocations?",
         options: [
           "Because Demantoid copies the text into a shared static global buffer",
-          "Because `String` and `Path` maintain a native trailing `\\0` byte in their in-memory layout",
+          "Because every owned `String` maintains a native trailing `\\0` byte in its in-memory layout",
           "Because C functions accept non-NUL-terminated pointers",
-          "Because `CStr` automatically triggers the garbage collector"
+          "Because `ffi.CStr` automatically triggers the garbage collector"
         ],
         answerIndex: 1,
         explanation:
-          "The native layout of `String` and `Path` includes a trailing `\\0`, exposing a `const char *` (`CStr`) in O(1) time with 0 `malloc` calls."
+          "The native layout of every owned `String` includes a trailing `\\0`, exposing a `const char *` (`ffi.CStr`) in O(1) time with 0 `malloc` calls. (`StrView` slices are not guaranteed NUL-terminated and must convert via `.to_string.as_cstr`.)"
       },
       {
         question: "What happens if a `trusted` block is written without `reason: \"...\"` and you run `dm audit`?",
@@ -295,7 +295,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             caption: "Verified summary of the 6 official projects in `examples/`",
             headers: ["File", "Domain", "Mode", "Theorems (`dm verify`)", "TCB (`dm audit`)", "Key techniques"],
             rows: [
-              ["`01_http_mini_server.dm`", "Web Backend", "Standard", "— (MVS checked)", "0 entries", "`view struct`, `StringBuf <<`, `region`, `task_scope`, `spawn_detached`."],
+              ["`01_http_mini_server.dm`", "Web Backend", "Standard", "— (MVS checked)", "0 entries", "`view struct`, `mut String <<`, `region`, `task_scope`, `spawn_detached`."],
               ["`02_verified_ledger.dm`", "Finance / Formal", "Standard", "**9/9 PROVED**", "**0 entries**", "`PositiveU64`, `BasisPoints`, MVS `transfer!`, `.to_u64_exact`, `spec def` + `proof`."],
               ["`03_graph_and_ui_traits.dm`", "UI / Graphs", "Standard", "— (MVS checked)", "0 entries", "`trait`, `via @audit`, `delegate`, `any Drawable`, `enum via variants`, `Pool[T]`, `uses(@config)`."],
               ["`04_baremetal_uart_ringbuf.dm`", "Embedded / Driver", "**`no_alloc`**", "**16/16 PROVED**", "3 (MMIO `trusted_fn`)", "`FixedRingBuf[T: Copy, N]`, struct invariants, `#[repr(C)] Pl011Regs`, bounded `on_rx_irq!`."],
@@ -323,9 +323,9 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "list",
             ordered: false,
             items: [
-              "**`view struct HttpRequest`:** holds `Str` slices (`method`, `path`, `auth_token`, `body`) pointing straight into the incoming network buffer. Being a second-class view, it lives on the stack/registers and the compiler forbids storing it in persistent collections.",
-              "**`StringBuf << \"<li>...\"` + `.freeze`:** renders HTML by fusing string interpolation directly into the pre-sized buffer (0 temporary `String`s) and transfers ownership into a `String` in O(1).",
-              "**`Hash[String, Session].get(tok)`:** looks up the session table using the borrowed `Str` from the `Authorization: Bearer ...` header without allocating a temporary `String`.",
+              "**`view struct HttpRequest`:** holds `StrView` slices (`method`, `path`, `auth_token`, `body`) pointing straight into the incoming network buffer. Being a second-class view, it lives on the stack/registers and the compiler forbids storing it in persistent collections.",
+              "**`mut out = String.with_capacity(...)` + `out << \"<li>...\"`:** renders HTML by fusing string interpolation directly into the pre-sized mutable `String` (COW + inline SSO, 0 temporary `String`s) and returns it directly with zero extra conversion.",
+              "**`Map[String, Session].get(tok)`:** heterogeneous lookup accepts the borrowed `StrView` from the `Authorization: Bearer ...` header directly without allocating a temporary `String`.",
               "**`region do |arena|` + `task_scope` + `spawn_detached`:** query parameters allocate in a request-scoped arena freed wholesale on exit; `task_scope` runs HTML rendering and metrics in parallel borrowing `req`, `params`, and `catalog` without cloning; and `spawn_detached(take log_entry)` dispatches lightweight telemetry in the background while releasing the raw request buffer."
             ]
           },
@@ -333,7 +333,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "code",
             lang: "dm",
             title: "Key excerpt from `examples/01_http_mini_server.dm`",
-            code: "view struct HttpRequest\n  method: Str\n  path: Str\n  auth_token: Str?\n  body: Str\nend\n\ndef handle_connection(\n  raw_frame: Str,\n  sessions: Hash[String, Session],\n  catalog: Slice[Product],\n  mut audit_log: Channel[Shared[String]]\n) -> Result[HttpResponse, ParseError]\n  req = try parse_request(raw_frame)          # 0 allocations, 0 <'a>\n  session = if tok = req.auth_token then sessions.get(tok) else nil end\n  user_label: Str = session&.user_id ?? \"Guest\"\n\n  region do |arena|\n    params = decode_query_params(req.path, using: arena)\n\n    # Structured threads borrow `req`, `params`, and `catalog` without cloning\n    html, metrics_tag = task_scope do |s|\n      t_html = s.spawn { render_catalog(user_label, catalog) }\n      t_meta = s.spawn { \"path=#{req.path} params=#{params.size}\" }\n      (t_html.join, t_meta.join)\n    end\n\n    log_entry = Shared.new(\"#{req.method} #{metrics_tag} user=#{user_label}\")\n    spawn_detached(take log_entry) { |msg| audit_log.send!(msg) }\n\n    Ok(HttpResponse.new(status: 200, content_type: \"text/html; charset=utf-8\", body: take html))\n  end\nend"
+            code: "view struct HttpRequest\n  method: StrView\n  path: StrView\n  auth_token: StrView?\n  body: StrView\nend\n\ndef handle_connection(\n  raw_frame: StrView,\n  sessions: Map[String, Session],\n  catalog: Slice[Product],\n  mut audit_log: Channel[Shared[String]]\n) -> Result[HttpResponse, ParseError]\n  req = try parse_request(raw_frame)          # 0 allocations, 0 <'a>\n  session = if tok = req.auth_token then sessions.get(tok) else nil end\n  user_label: StrView = session&.user_id ?? \"Guest\"\n\n  region do |arena|\n    params = decode_query_params(req.path, using: arena)\n\n    # Structured threads borrow `req`, `params`, and `catalog` without cloning\n    html, metrics_tag = task_scope do |s|\n      t_html = s.spawn { render_catalog(user_label, catalog) }\n      t_meta = s.spawn { \"path=#{req.path} params=#{params.size}\" }\n      (t_html.join, t_meta.join)\n    end\n\n    log_entry = Shared.new(\"#{req.method} #{metrics_tag} user=#{user_label}\")\n    spawn_detached(take log_entry) { |msg| audit_log.send!(msg) }\n\n    Ok(HttpResponse.new(status: 200, content_type: \"text/html; charset=utf-8\", body: take html))\n  end\nend"
           }
         ]
       },
@@ -354,7 +354,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
               "**`transfer!(mut from, mut to, amount)`:** thanks to MVS, calling `transfer!(mut a, mut a, 10)` is illegal at compile time; the verifier proves exact conservation (`from.balance + to.balance == old(...)`) and atomicity on `Err(_)` without writing `requires from != to`.",
               "**`compute_fee`:** computes `(amount.to_u128 * bps.to_u128) / 10_000_u128` without intermediate overflow and narrows with `.to_u64_exact`, proving `fee <= amount <= UInt64::MAX` with zero truncation.",
               "**`Ledger.transfer_by_index!` + `spec def total_supply` + `proof`:** when operating on an `Array[Account]` by indices `i, j` (which could coincide), the contract requires `i != j` and closes global conservation with `Seq.lemma_sum_two_updates` (erased at runtime).",
-              "**“Parse, Don't Validate” boundary (`parse_positive_amount`):** converts untrusted `Str` input into `PositiveU64` using a plain `if val > 0` without `trusted`."
+              "**“Parse, Don't Validate” boundary (`parse_positive_amount`):** converts untrusted `StrView` input into `PositiveU64` using a plain `if val > 0` without `trusted`."
             ]
           },
           {
@@ -387,7 +387,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "code",
             lang: "dm",
             title: "Key excerpt from `examples/03_graph_and_ui_traits.dm`",
-            code: "# Clean composition without base classes\nimpl Timestamped for Button via @audit\n\nimpl Button\n  delegate :info, :warn to: @logger\n  def valid_label? -> Bool = !@label.blank?   # via `extend Str` + `using TextExt`\nend\n\n# Closed sum without vtable vs open collection with `any`\nenum UiElement = Button | Label\nimpl Drawable for UiElement via variants\n\ndef build_plugin_toolbar(btn: Button, lbl: Label) -> Array[any Drawable]\n  [take btn, take lbl]\nend\n\n# Partial borrow `uses(@config)`: disjoint from `mut @nodes`!\nimpl SceneTree\n  pub def apply_theme_to(uses(@config), mut node: SceneNode)\n    if @config.dark_mode\n      # adjusts contrast using `@config.scale`\n    end\n  end\n\n  pub def refresh_all!\n    @nodes.each_mut { |node| apply_theme_to(mut node) }\n  end\nend"
+            code: "# Clean composition without base classes\nimpl Timestamped for Button via @audit\n\nimpl Button\n  delegate :info, :warn to: @logger\n  def valid_label? -> Bool = !@label.blank?   # via `extend StrView` + `using TextExt`\nend\n\n# Closed sum without vtable vs open collection with `any`\nenum UiElement = Button | Label\nimpl Drawable for UiElement via variants\n\ndef build_plugin_toolbar(btn: Button, lbl: Label) -> Array[any Drawable]\n  [take btn, take lbl]\nend\n\n# Partial borrow `uses(@config)`: disjoint from `mut @nodes`!\nimpl SceneTree\n  pub def apply_theme_to(uses(@config), mut node: SceneNode)\n    if @config.dark_mode\n      # adjusts contrast using `@config.scale`\n    end\n  end\n\n  pub def refresh_all!\n    @nodes.each_mut { |node| apply_theme_to(mut node) }\n  end\nend"
           }
         ]
       },
@@ -481,9 +481,9 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             caption: "Complete catalog of the 29 runnable programs in `programs/`",
             headers: ["Category", "Program", "What it demonstrates / Key modules", "Recommended command"],
             rows: [
-              ["**Fundamentals**", "`01_hello_ruby_style.dm`", "Strings, `Str`, interpolation, zero-GC blocks, and `defer`.", "`dm run programs/01_hello_ruby_style.dm`"],
+              ["**Fundamentals**", "`01_hello_ruby_style.dm`", "Strings, `StrView`, interpolation, zero-GC blocks, and `defer`.", "`dm run programs/01_hello_ruby_style.dm`"],
               ["**Fundamentals**", "`03_traits_and_delegation.dm`", "`trait` + `impl` + `via` + `delegate` composition and monomorphization.", "`dm run programs/03_traits_and_delegation.dm`"],
-              ["**Fundamentals**", "`04_collections_and_stats.dm`", "Ruby-style collections (`Array`, `map`, `select`, `count`, `sum`) + `StringBuf`.", "`dm run programs/04_collections_and_stats.dm`"],
+              ["**Fundamentals**", "`04_collections_and_stats.dm`", "Ruby-style collections (`Array`, `map`, `select`, `count`, `sum`) + mutable `String` (`<<`).", "`dm run programs/04_collections_and_stats.dm`"],
               ["**Fundamentals**", "`18_generics_option_result.dm`", "v0.2 generics, `Option[T]`/`T?`, `Result[T, E]`, and payload enums.", "`dm run programs/18_generics_option_result.dm`"],
               ["**MVS / RAII / Conc.**", "`05_graph_pool_handles.dm`", "Safe graphs and trees with `Pool[T]` + `Handle[T]` (0 cycles, 0 `<'a>`).", "`dm run programs/05_graph_pool_handles.dm`"],
               ["**MVS / RAII / Conc.**", "`08_region_arena_demo.dm`", "Lexical regions `region do |arena|` — phase-based allocation without GC.", "`dm run programs/08_region_arena_demo.dm`"],
@@ -596,8 +596,8 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
               ["`test.eq!`", "`eq![T: Equatable + Printable](actual: T, expected: T)`", "Fails printing `expected` and `got` if `!actual.equals?(expected)`."],
               ["`test.ne!`", "`ne![T: Equatable + Printable](actual: T, unexpected: T)`", "Fails if `actual.equals?(unexpected)`."],
               ["`test.approx!`", "`approx!(actual: Float64, expected: Float64, eps: Float64)`", "Fails if `|actual - expected| > eps` or if `actual.nan?`."],
-              ["`test.true!`", "`true!(cond: Bool, label: Str)`", "Fails with the descriptive label if `!cond`."],
-              ["`test.false!`", "`false!(cond: Bool, label: Str)`", "Fails with the descriptive label if `cond`."],
+              ["`test.true!`", "`true!(cond: Bool, label: StrView)`", "Fails with the descriptive label if `!cond`."],
+              ["`test.false!`", "`false!(cond: Bool, label: StrView)`", "Fails with the descriptive label if `cond`."],
               ["`test.ok!`", "`ok![T, E: Printable](res: Result[T, E]) -> T`", "Unwraps `Ok(v)` or fails printing `Err(e.to_s)`."],
               ["`test.err!`", "`err![T, E](res: Result[T, E]) -> E`", "Unwraps `Err(e)` or fails if given `Ok`."],
               ["`test.some!`", "`some![T](opt: Option[T]) -> T`", "Unwraps `Some(v)` or fails if given `None`."],
@@ -609,7 +609,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "code",
             lang: "dm",
             title: "tests/math_suite_test.dm (verified with `dm test` and `dm fmt --check`)",
-            code: "module MathSuiteTest\n\nimport std.test\nimport std.math\nimport std.math.decimal\nimport std.data.json\n\ndef parse_port(raw: Str) -> Result[Int64, String]\n  if raw == \"8080\"\n    Ok(8080)\n  else\n    Err(\"unsupported port: #{raw}\")\n  end\nend\n\ndef main\n  # Equality, inequality, and floating-point epsilon assertions\n  test.eq!(math.gcd(48, 18), 6)\n  test.ne!(math.clamp_i64(150, 0, 100), 150)\n  test.approx!(math.sqrt(2.0), 1.41421356, 1.0e-6)\n  test.true!(math.is_prime?(97), \"97 must be prime\")\n  test.false!(math.is_prime?(98), \"98 is composite\")\n\n  # Result[T, E] and Option[T]\n  port = test.ok!(parse_port(\"8080\"))\n  test.eq!(port, 8080)\n  err_msg = test.err!(parse_port(\"9999\"))\n  test.true!(err_msg.contains?(\"9999\"), \"message includes port\")\n\n  opt_val = test.some!(Some(42))\n  test.eq!(opt_val, 42)\n  test.none!(None)\n\n  # Exact decimal arithmetic (no_alloc) and JSON\n  price  = decimal.parse(\"19.95\").unwrap\n  double = price.add(price)\n  test.true!(double.format.eq_str?(\"39.90\"), \"exact decimal sum\")\n  test.true!(json.valid?(\"{\\\"ok\\\":true}\"), \"valid JSON\")\n\n  # Built-in micro-benchmark with BenchTimer\n  timer = BenchTimer.start(\"gcd_10k\", 10_000)\n  10_000.times { |i| math.gcd(i + 48, 18) }\n  timer.report\nend"
+            code: "module MathSuiteTest\n\nimport std.test\nimport std.math\nimport std.math.decimal\nimport std.data.json\n\ndef parse_port(raw: StrView) -> Result[Int64, String]\n  if raw == \"8080\"\n    Ok(8080)\n  else\n    Err(\"unsupported port: #{raw}\")\n  end\nend\n\ndef main\n  # Equality, inequality, and floating-point epsilon assertions\n  test.eq!(math.gcd(48, 18), 6)\n  test.ne!(math.clamp_i64(150, 0, 100), 150)\n  test.approx!(math.sqrt(2.0), 1.41421356, 1.0e-6)\n  test.true!(math.is_prime?(97), \"97 must be prime\")\n  test.false!(math.is_prime?(98), \"98 is composite\")\n\n  # Result[T, E] and Option[T]\n  port = test.ok!(parse_port(\"8080\"))\n  test.eq!(port, 8080)\n  err_msg = test.err!(parse_port(\"9999\"))\n  test.true!(err_msg.contains?(\"9999\"), \"message includes port\")\n\n  opt_val = test.some!(Some(42))\n  test.eq!(opt_val, 42)\n  test.none!(None)\n\n  # Exact decimal arithmetic (no_alloc) and JSON\n  price  = decimal.parse(\"19.95\").unwrap\n  double = price.add(price)\n  test.true!(double.format.eq_str?(\"39.90\"), \"exact decimal sum\")\n  test.true!(json.valid?(\"{\\\"ok\\\":true}\"), \"valid JSON\")\n\n  # Built-in micro-benchmark with BenchTimer\n  timer = BenchTimer.start(\"gcd_10k\", 10_000)\n  10_000.times { |i| math.gcd(i + 48, 18) }\n  timer.report\nend"
           },
           {
             type: "code",
@@ -749,7 +749,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "list",
             ordered: true,
             items: [
-              "**Prefer `Str` and `Bytes` for read-only parameters:** avoid unnecessary `String` clones; use `String` only in structs that own the data.",
+              "**Prefer `StrView` and `Bytes` for read-only parameters:** avoid unnecessary `String` clones (and remember `String` auto-coerces to `StrView` and `Map[String, V]` accepts `StrView` keys directly); use `String` in structs that own the data or under `mut` for COW+SSO string building.",
               "**Use module-qualified calls with `std/`:** `json.parse(...)`, `math.gcd(...)`, `decimal.parse(...)`, `ffi.from_cstr(...)` keep every symbol's origin explicit.",
               "**Remember Ruby-style ranges everywhere:** `0...n` is half-open `[0, n)` (mandatory in `forall k in 0...i:`), whereas `1..n` and `1..=n` are inclusive `[1, n]`.",
               "**Invert bits with XOR masks, never `~`:** write `x ^ 0xFFFFFFFF_u32` or use `std.core.bits`.",
@@ -762,7 +762,7 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
             type: "callout",
             kind: "tip",
             title: "Next step: explore the Standard Library and CLI Reference",
-            text: "Now that you master the entire language from syntax to formal verification, C FFI, and CI/CD, explore the interactive browser for all [**62 `std/` modules**](#stdlib) and the [**CLI & LLVM Optimizer Reference**](#cli)."
+            text: "Now that you master the core language, formal verification, C FFI, and CI/CD, continue to [Chapter 11: Vendor-Neutral GPU Compute, FP8/FP4 & LLM Primitives](#guide/gpu-ml-computo), or explore the interactive browser for all [**65 `std/` modules**](#stdlib) and the [**CLI & LLVM Optimizer Reference**](#cli)."
           }
         ]
       }
@@ -815,6 +815,255 @@ window.DEMANTOID_CHAPTERS_P4_EN = [
         answerIndex: 1,
         explanation:
           "This order validates formatting and types in milliseconds first, enforces mathematical proofs and `specs.lock` integrity, audits the TCB boundary, runs native tests, and finally emits the optimized binary."
+      }
+    ]
+  },
+
+  // ===========================================================================
+  // CHAPTER 11: VENDOR-NEUTRAL GPU COMPUTE, FP8/FP4, AND LLM PRIMITIVES
+  // ===========================================================================
+  {
+    slug: "gpu-ml-computo",
+    part: "ecosistema",
+    number: 11,
+    title: "Vendor-Neutral GPU Compute, FP8/FP4, and LLM Primitives",
+    shortTitle: "GPU Compute & ML",
+    level: "Advanced",
+    readMinutes: 16,
+    summary:
+      "First-class, 100% vendor-neutral GPU programming in Demantoid: single-source LLVM 23 compilation to NVIDIA PTX, AMD AMDGCN, Intel SPIR-V, and host CPU fallback with zero CUDA/ROCm/oneAPI SDKs required at compile time; formally verified VRAM bounds (`verified gpu kernel def`); capability-based `dispatch gpu`; OCP sub-byte floats (`Float8E4M3`, `Float8E5M2`, `Float4E2M1`, `Float4x2`); and high-level LLM blocks in `std.ml`.",
+    badges: ["GPU", "PTX / AMDGCN / SPIR-V", "FP8 / FP4", "std.ml"],
+    sections: [
+      {
+        id: "gpu-arquitectura-neutral",
+        title: "Single-Source, Zero-SDK, 100% Vendor-Neutral GPU Compilation",
+        blocks: [
+          {
+            type: "p",
+            text: "Traditionally, GPU programming locks your codebase into a single vendor's language and gigabytes of proprietary toolchains: CUDA (`nvcc`) for NVIDIA, HIP (`hipcc`) for AMD, or SYCL (`icpx`) for Intel. Demantoid eliminates vendor lock-in at the language and compiler level."
+          },
+          {
+            type: "p",
+            text: "When you write a single `gpu kernel def` in `.dm`, the compiler lowers it to LLVM 23 Intermediate Representation (IR) and emits device code for **every major GPU architecture directly from LLVM**, plus an automatic host CPU fallback thunk — **with zero vendor SDKs installed on your machine**:"
+          },
+          {
+            type: "table",
+            caption: "Targets emitted automatically from a single `gpu kernel def` (zero compile-time vendor SDKs)",
+            headers: ["Target Backend", "LLVM 23 Triple", "Runtime Library (`dlopen`)", "Compile-Time SDK Needed"],
+            rows: [
+              ["NVIDIA GPUs", "`nvptx64-nvidia-cuda` (PTX)", "`libcuda.so.1`", "**None** (no `nvcc` / CUDA Toolkit)"],
+              ["AMD GPUs", "`amdgcn-amd-amdhsa` (AMDGCN)", "`libamdhip64.so`", "**None** (no `hipcc` / ROCm SDK)"],
+              ["Intel GPUs", "`spirv64-unknown-unknown` (SPIR-V)", "`libze_loader.so.1`", "**None** (no `icpx` / oneAPI)"],
+              ["CPU Fallback / CI", "Host native (`x86_64` / `arm64`)", "Built-in `demantoid-rt`", "**None** (runs anywhere, including CI)"]
+            ]
+          },
+          {
+            type: "p",
+            text: "At runtime, the pure-Rust Hardware Abstraction Layer (`demantoid-rt`) probes for the user's installed GPU driver via `dlopen`. If a GPU driver is present, your compiled binary runs natively on that GPU; if no GPU is installed (or when you set `DEMANTOID_GPU_BACKEND=cpu` in CI), the exact same binary transparently executes the host CPU fallback."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Self-contained device math (zero `libdevice` / OCML)",
+            text: "Transcendentals like `.exp` and `.tanh` inside `gpu kernel def` compile to self-contained IEEE-754 polynomial approximations in LLVM IR. Kernels compile cleanly to PTX, AMDGCN, and SPIR-V without external device bitcode libraries."
+          }
+        ]
+      },
+      {
+        id: "gpu-kernels-buffers",
+        title: "Writing & Launching Kernels (`gpu kernel def`, `GpuSlice`, `GpuBufF32`)",
+        blocks: [
+          {
+            type: "p",
+            text: "GPU kernels are regular Demantoid functions decorated with `gpu kernel def` (and optionally `verified`). Inside any `gpu` function, **`no_alloc` is enforced automatically** so host heap allocations can never leak into device code. Device buffers are typed with `GpuSlice[T]` on the device side and managed via RAII structs (`GpuBufF32`, `GpuBufI32` with `impl Drop`) on the host side — freeing VRAM deterministically with zero leaks:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Verified vendor-neutral SwiGLU kernel + RAII VRAM buffers",
+            code: "import std.gpu\n\nverified gpu kernel def swiglu_kernel(\n  gate: GpuSlice[Float32],\n  up: GpuSlice[Float32],\n  mut out: GpuSlice[Float32],\n  n: Int64\n)\n  requires n >= 0 && gate.len == n && up.len == n && out.len == n\n\n  i = gpu.id\n  return if i >= n\n\n  fast_math do\n    g = gate[i]\n    silu_g = g / (1.0_f32 + (-g).exp)\n    out[i] = silu_g * up[i]\n  end\nend\n\ndef main -> Int64\n  d_gate = GpuBufF32.from_array([1.0_f32, 0.0_f32, -1.0_f32, 2.0_f32])\n  d_up   = GpuBufF32.from_array([2.0_f32, 2.0_f32,  2.0_f32, 2.0_f32])\n  d_out  = GpuBufF32.zeros(4)\n\n  Gpu.launch(swiglu_kernel, 4, d_gate, d_up, d_out, 4)\n  res = d_out.to_array\n  puts \"backend=#{gpu.backend_name} device=#{gpu.device_name} out[0]=#{res[0]}\"\n  0\nend  # d_gate, d_up, d_out free VRAM automatically via Drop"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**Device coordinates (`gpu.*`):** `gpu.id` (global 1D thread index, `gpu.id_x`), `gpu.id_y`, `gpu.id_z`, `gpu.local_id`, `gpu.group_id`, `gpu.group_size`, `gpu.grid_size`, `gpu.lane_id`, `gpu.subgroup_size`, and `gpu.barrier!` for workgroup synchronization.",
+              "**Scoped `fast_math do ... end`:** opts specific math expressions into LLVM fast-math FMA/reciprocal contraction without sacrificing IEEE-754 precision across the rest of the program.",
+              "**Zero-copy RAII VRAM (`GpuBufF32` / `GpuBufI32`):** created via `.zeros(n)` or `.from_array(arr)`, copied back with `.to_array`, and automatically released when leaving scope."
+            ]
+          }
+        ]
+      },
+      {
+        id: "gpu-verificacion-vram",
+        title: "Formal Verification of GPU Memory Bounds (`GpuBoundsSafe`)",
+        blocks: [
+          {
+            type: "p",
+            text: "Out-of-bounds VRAM accesses on GPUs silently corrupt adjacent tensors or crash drivers with cryptic illegal-address errors. In Demantoid, marking a kernel `verified gpu kernel def` runs the native pure-Rust verifier (`dm verify`) over every `GpuSlice` index before a single instruction reaches the GPU."
+          },
+          {
+            type: "p",
+            text: "The verifier injects symbolic hardware coordinate axioms (`0 <= gpu.id`, `0 <= gpu.local_id < gpu.group_size`, `0 <= gpu.lane_id < gpu.subgroup_size`) and proves a `GpuBoundsSafe` obligation (`0 <= idx && idx < slice.len`) for every device read and write — including accesses nested inside `fast_math do` blocks:"
+          },
+          {
+            type: "compare",
+            leftTitle: "Rejected by `dm verify` (missing bounds guard)",
+            leftLang: "dm",
+            leftCode: "verified gpu kernel def bad_scale(\n  x: GpuSlice[Float32],\n  mut out: GpuSlice[Float32],\n  n: Int64\n)\n  requires n >= 0 && x.len == n && out.len == n\n\n  i = gpu.id\n  # BUG: forgot `return if i >= n`!\n  # When grid_size > n, thread i reads out of bounds:\n  out[i] = x[i] * 2.0_f32\nend\n# ✗ dm verify fails with counterexample: n = 0, i = 0",
+            rightTitle: "Proved by `dm verify` (`GpuBoundsSafe` PASS)",
+            rightLang: "dm",
+            rightCode: "verified gpu kernel def safe_scale(\n  x: GpuSlice[Float32],\n  mut out: GpuSlice[Float32],\n  n: Int64\n)\n  requires n >= 0 && x.len == n && out.len == n\n\n  i = gpu.id\n  return if i >= n\n  # Verifier knows: 0 <= i < n == x.len == out.len\n  out[i] = x[i] * 2.0_f32\nend\n# ✓ dm verify proves 100% of VRAM bounds statically"
+          },
+          {
+            type: "callout",
+            kind: "verified",
+            title: "Proven across the entire `std.ml` kernel suite",
+            text: "All **27 theorems** in `std/ml.dm` and all **4 theorems** in `std/gpu.dm` (including `grid_1d_for_256` and `gqa_kv_head`) are mathematically proved by `dm verify` with zero external SMT solvers."
+          }
+        ]
+      },
+      {
+        id: "gpu-dispatch-capacidades",
+        title: "Capability-Based `dispatch gpu` (Zero Vendor Names)",
+        blocks: [
+          {
+            type: "p",
+            text: "Different GPUs support different hardware accelerators (matrix/tensor units, BF16, FP8, FP4, subgroup shuffles). Instead of writing fragile `#ifdef CUDA` or vendor branches, Demantoid provides **`dispatch gpu`** — which selects an implementation strictly by **hardware capability**, mirroring `dispatch cpu`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Vendor-neutral capability dispatch across NVIDIA, AMD, Intel, and CPU",
+            code: "def select_matmul_tier -> Int64\n  dispatch gpu\n  when cap(\"matrix_fp8\")\n    # Runs on NVIDIA Ada/Hopper/Blackwell, AMD CDNA3/RDNA4, Intel Xe2+\n    3\n  when cap(\"matrix_bf16\")\n    # Runs on Ampere+, CDNA/RDNA3+, Intel Xe-HPG/HPC\n    2\n  when cap(\"subgroup_shuffle\")\n    1\n  else\n    0\n  end\nend"
+          },
+          {
+            type: "table",
+            caption: "Canonical vendor-neutral GPU capability names (`dispatch gpu` and `gpu.has_capability?(cap: StrView)`)",
+            headers: ["Capability", "Hardware Meaning", "Cross-Vendor Mapping"],
+            rows: [
+              ["`\"fp16\"` / `\"bf16\"`", "Native 16-bit floating-point ALU", "NVIDIA Volta+/Ampere+, AMD RDNA/CDNA, Intel Xe"],
+              ["`\"fp8\"` / `\"fp4\"`", "Hardware FP8 (E4M3/E5M2) / FP4 (E2M1)", "NVIDIA Ada/Hopper/Blackwell, AMD CDNA3+/RDNA4, Intel Xe2+"],
+              ["`\"matrix_fp16\"` / `\"matrix_bf16\"`", "Matrix-multiply engines (FP16/BF16)", "Tensor Cores / Matrix Cores (MFMA/WMMA) / XMX"],
+              ["`\"matrix_fp8\"` / `\"matrix_fp4\"`", "Sub-byte matrix-multiply engines", "4th/5th-gen Tensor Cores, CDNA3/4 MFMA, Xe2 XMX"],
+              ["`\"subgroup_shuffle\"`", "Lane-to-lane register exchange", "CUDA warp shuffle / ROCm DPP-ds_bpermute / SPIR-V SubgroupShuffle"],
+              ["`\"subgroup_reduce\"`", "Hardware warp/wavefront reductions", "Warp reduce / Wave reduce / Subgroup arithmetic"],
+              ["`\"shared_mem\"`", "Fast workgroup-local scratchpad", "Shared memory / LDS / SLM"],
+              ["`\"atomic_f32\"` / `\"async_copy\"`", "FP32 atomics & async global→local copy", "Global FP32 atomicAdd & TMA / async DMA"]
+            ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Vendor names are a compile-time error",
+            text: "Writing `when cap(\"cuda\")`, `when cap(\"rocm\")`, `when cap(\"nvidia\")`, `when cap(\"amd\")`, or `when cap(\"intel\")` is **rejected by `dm check`**. Capabilities guarantee your code stays portable to any current or future GPU that implements the feature."
+          }
+        ]
+      },
+      {
+        id: "gpu-fp8-fp4",
+        title: "First-Class OCP Sub-Byte Floats (`FP8` and `FP4`)",
+        blocks: [
+          {
+            type: "p",
+            text: "Modern LLM inference and quantization rely heavily on 8-bit and 4-bit floating-point formats to cut VRAM bandwidth by 4× to 8× compared to `Float32`. Demantoid implements the **OCP Microscaling (MX) / FP8** specifications as first-class primitive types with exact IEEE-style round-to-nearest-even codecs in `demantoid-rt`:"
+          },
+          {
+            type: "table",
+            caption: "Sub-byte floating-point types in Demantoid",
+            headers: ["Type (Aliases)", "Layout", "Storage", "Dynamic Range", "Primary Use"],
+            rows: [
+              ["`Float8E4M3` (`F8E4M3`, `FP8`)", "1 sign · 4 exp · 3 mantissa", "1 byte (`i8`)", "±448 (finite-only, NaN at `0x7F`/`0xFF`)", "LLM weights & forward activations"],
+              ["`Float8E5M2` (`F8E5M2`)", "1 sign · 5 exp · 2 mantissa", "1 byte (`i8`)", "±57,344 (IEEE Inf + NaN)", "Backprop gradients & wide range"],
+              ["`Float4E2M1` (`F4E2M1`, `FP4`)", "1 sign · 2 exp · 1 mantissa", "1 byte scalar (4-bit value)", "±6.0 (16 discrete values)", "Ultra-compact MXFP4/NVFP4 weights"],
+              ["`Float4x2` (`FP4x2`)", "2 × `Float4E2M1` nibbles", "1 byte packed (2 weights/B)", "2 × ±6.0 per byte", "2× VRAM compression for LLM weights"]
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "FP8 / FP4 literals, conversions, and packed `Float4x2` weights",
+            code: "import std.gpu\n\ndef demo_low_precision\n  w8 = 1.5_f8          # Float8E4M3 (alias FP8)\n  g8 = 128.0_f8e5m2    # Float8E5M2\n  w4 = 3.0_f4          # Float4E2M1 (alias FP4)\n\n  # Pack two FP4 weights into a single byte (Float4x2):\n  packed = gpu.pack_fp4x2(1.5_f32, -4.0_f32)\n  lo = gpu.unpack_fp4x2_lo(packed)  # 1.5\n  hi = gpu.unpack_fp4x2_hi(packed)  # -4.0\n  puts \"w8=#{w8.to_f32} g8=#{g8.to_f32} w4=#{w4.to_f32} pair=(#{lo}, #{hi})\"\nend"
+          }
+        ]
+      },
+      {
+        id: "gpu-std-ml",
+        title: "Simple, Obvious LLM Building Blocks (`std.ml`)",
+        blocks: [
+          {
+            type: "p",
+            text: "Following Demantoid's philosophy — *if you want X, you call X* — `std.ml` wraps formally verified GPU kernels behind a direct, zero-boilerplate API. You can call `ml.swiglu`, `ml.rms_norm`, `ml.matmul`, `ml.softmax`, `ml.rope_apply!`, or `ml.adamw_step!` directly on regular arrays without manually managing grids or pointers:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Complete LLM transformer building blocks in `examples/gpu_llm_demo.dm`",
+            code: "import std.gpu\nimport std.ml\n\ndef main -> Int64\n  # 1. Activations (SiLU, GELU, ReLU², SwiGLU, GeGLU, Gemma softcap)\n  gate = [1.0_f32, 0.0_f32, -1.0_f32, 2.0_f32]\n  up   = [2.0_f32, 2.0_f32,  2.0_f32, 2.0_f32]\n  ffn  = ml.swiglu(gate, up)\n  cap  = ml.softcap([10.0_f32, -10.0_f32], 30.0_f32)\n\n  # 2. RMSNorm, Matrix Multiply, Softmax & Rotary Embeddings (RoPE)\n  normed = ml.rms_norm([3.0_f32, 4.0_f32], [1.0_f32, 1.0_f32])\n  mm     = ml.matmul([1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32], [5.0_f32, 6.0_f32, 7.0_f32, 8.0_f32], 2, 2, 2)\n  probs  = ml.softmax([1.0_f32, 2.0_f32, 3.0_f32])\n\n  # 3. Grouped-Query Attention (GQA) verified head mapping + FP4x2 quantization\n  kv_head = ml.gqa_kv_head(5, 8, 2)\n  q4      = ml.quantize_fp4x2([1.5_f32, -4.0_f32, 0.5_f32, 6.0_f32])\n  deq4    = ml.dequantize_fp4x2(q4)\n\n  puts \"backend=#{gpu.backend_name} ffn[0]=#{ffn[0]} mm[0]=#{mm[0]} top=#{ml.argmax(probs)} kv=#{kv_head} deq4=#{deq4[1]}\"\n  0\nend"
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Verify every kernel and run on live GPU or deterministic CPU fallback",
+            code: "# 1. Prove all GPU bounds & invariants mathematically (0 external solvers)\ndm verify examples/gpu_llm_demo.dm\n\n# 2. Run on your machine's NVIDIA / AMD / Intel GPU automatically\ndm run --verified examples/gpu_llm_demo.dm\n\n# 3. Run the exact same binary on CPU in CI (zero GPU hardware needed)\nDEMANTOID_GPU_BACKEND=cpu dm run --verified examples/gpu_llm_demo.dm"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Dive deeper into the Standard Library",
+            text: "Inspect every function signature and copyable example in [**`std.gpu`**](#stdlib/std.gpu) and [**`std.ml`**](#stdlib/std.ml), or read the full hardware mapping reference in `docs/gpu.md`."
+          }
+        ]
+      }
+    ],
+    quiz: [
+      {
+        question: "Which vendor SDKs must be installed on your machine to compile a Demantoid `gpu kernel def` for NVIDIA, AMD, and Intel GPUs?",
+        options: [
+          "CUDA Toolkit (`nvcc`), ROCm (`hipcc`), and Intel oneAPI (`icpx`)",
+          "None — LLVM 23 emits PTX, AMDGCN, SPIR-V, and a CPU fallback directly, and `demantoid-rt` loads the user's driver via `dlopen` at runtime",
+          "Only CUDA Toolkit (`nvcc`)",
+          "Docker with an NVIDIA runtime container"
+        ],
+        answerIndex: 1,
+        explanation:
+          "Demantoid lowers `gpu kernel def` straight to LLVM 23 device IR (`nvptx64`, `amdgcn`, `spirv64`) plus a host CPU thunk, requiring zero vendor SDKs at compile time."
+      },
+      {
+        question: "What happens if you write `dispatch gpu when cap(\"cuda\")` in Demantoid?",
+        options: [
+          "It compiles and runs only on NVIDIA GPUs",
+          "`dm check` rejects it at compile time because `dispatch gpu` strictly enforces vendor-neutral hardware capabilities like `\"matrix_fp8\"` or `\"subgroup_shuffle\"`",
+          "It falls back silently to CPU",
+          "It requires a `trusted` block"
+        ],
+        answerIndex: 1,
+        explanation:
+          "To prevent vendor lock-in, the typechecker rejects vendor names (`cuda`, `rocm`, `nvidia`, `amd`, `intel`) and only allows canonical hardware capabilities."
+      },
+      {
+        question: "How does `dm verify` protect `verified gpu kernel def` functions against out-of-bounds VRAM corruption?",
+        options: [
+          "It inserts a garbage collector on the GPU",
+          "It models symbolic GPU coordinates (`0 <= gpu.id`, etc.) and mathematically proves a `GpuBoundsSafe` obligation (`0 <= idx < slice.len`) for every `GpuSlice` access before compilation",
+          "It disables bounds checks completely",
+          "It only checks array bounds at runtime on the CPU"
+        ],
+        answerIndex: 1,
+        explanation:
+          "The native verifier checks every `GpuSlice` index symbolically and rejects kernels that omit guards like `return if i >= n` with a concrete counterexample."
+      },
+      {
+        question: "How many `Float4E2M1` (FP4) weights fit inside a single byte using Demantoid's `Float4x2` type?",
+        options: [
+          "1 weight per byte",
+          "2 weights per byte (low and high 4-bit nibbles), giving 8× VRAM savings over `Float32`",
+          "4 weights per byte",
+          "8 weights per byte"
+        ],
+        answerIndex: 1,
+        explanation:
+          "`Float4x2` packs two 4-bit OCP E2M1 floating-point values into 1 byte (`gpu.pack_fp4x2` / `ml.quantize_fp4x2`), cutting weight memory by 8× compared to 32-bit `Float32`."
       }
     ]
   }

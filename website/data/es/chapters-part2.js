@@ -37,28 +37,28 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
                 "`Equatable`",
                 "`std.prelude`",
                 "`def equals?(other: Self) -> Bool` (junto a `==`, `!=` nativos en escalares y texto)",
-                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `Str`, `Bytes`, `Uuid`, `BigInt`, `Duration`, `Instant`, `DateTime`, `FilePath`, `ByteBuf`, `Complex`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `ValueKind`, `RegexMatch`",
+                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `StrView`, `Bytes`, `Uuid`, `BigInt`, `Duration`, `Instant`, `DateTime`, `FilePath`, `ByteBuf`, `Complex`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `ValueKind`, `RegexMatch`",
                 "Igualdad estructural genérica; requerido junto con `Hashable` por `Map[K, V]`, `Set[T]` y `LruCache[K, V]`."
               ],
               [
                 "`Comparable`",
                 "`std.prelude`",
                 "`def compare(other: Self) -> Int64` (`< 0`, `0`, `> 0`; junto a `<`, `<=`, `>`, `>=` en escalares)",
-                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `Str`, `Uuid`, `BigInt`, `Duration`, `Instant`, `DateTime`, `TimerEntry`",
+                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `StrView`, `Uuid`, `BigInt`, `Duration`, `Instant`, `DateTime`, `TimerEntry`",
                 "Orden total: requerido por `algo.sort![T]`, `algo.binary_search[T]`, `BinaryHeap[T]`, `Enumerable.min_by[K]` y `Enumerable.max_by[K]`."
               ],
               [
                 "`Hashable`",
                 "`std.prelude`",
                 "`def hash64 -> UInt64`",
-                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Bool`, `String`, `Str`, `Bytes`, `Uuid`, `FilePath` *(no `Float64`)*",
+                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Bool`, `String`, `StrView`, `Bytes`, `Uuid`, `FilePath` *(no `Float64`)*",
                 "Hashing determinista de 64 bits (SplitMix64 / FNV-1a): requerido junto con `Equatable` por `Map[K, V]`, `Set[T]` y `LruCache[K, V]`."
               ],
               [
                 "`Printable`",
                 "`std.prelude`",
                 "`def to_s -> String`",
-                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `Str`, `Uuid`, `BigInt`, `Duration`, `DateTime`, `FilePath`, `Complex`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `ValueKind`, `RegexMatch` y los 5 tipos de `std.error`",
+                "`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `StrView`, `Uuid`, `BigInt`, `Duration`, `DateTime`, `FilePath`, `Complex`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `ValueKind`, `RegexMatch` y los 5 tipos de `std.error`",
                 "Representación legible para `print_printable(item: Printable)`, logs, depuración e interpolación explícita `\"#{x.to_s}\"`."
               ],
               [
@@ -79,7 +79,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
                 "`Copy`",
                 "Compilador *(marker)*",
                 "*(sin métodos; verificado por `Ty::is_copy()`)*",
-                "`Int8..64`, `UInt8..64`, `Size`, `USize`, `Float32`, `Float64`, `Bool`, `Char`, `Unit`, `Str`, `Bytes`, `CStr`, `RawPtr`, `Handle[T]`, `Enum`, tipos refinados, `Option[T]` si `T: Copy`, tuplas de campos `Copy`",
+                "`Int8..64`, `UInt8..64`, `Size`, `USize`, `Float32`, `Float64`, `Bool`, `Char`, `Unit`, `StrView`, `Bytes`, `ffi.CStr`, `RawPtr`, `Handle[T]`, `Enum`, tipos refinados, `Option[T]` si `T: Copy`, tuplas de campos `Copy`",
                 "Copia bit a bit trivial sin heap ni destructor: evita *moves* tras `take` y habilita buffers estáticos como `FixedRingBuf[T: Copy, const N: Size]`."
               ],
               [
@@ -92,7 +92,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
               [
                 "`Error`",
                 "`std.prelude`",
-                "`def message -> Str` y `def code -> Int64`",
+                "`def message -> StrView` y `def code -> Int64`",
                 "`IoError`, `ParseError`, `CryptoError`, `TlsError`, `DbError` (en `std.error`)",
                 "Jerarquía uniforme de errores tipados en `Result[T, E]` con mensaje zero-copy y código numérico de diagnóstico."
               ],
@@ -147,17 +147,17 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
               ["`Float64`", "Sí", "Sí", "Sí", "No *(IEEE NaN)*", "Sí", "Sí (`0.0`)", "Sí"],
               ["`Int8`, `Int16`, `UInt16`, `Float32`, `Char`, `Size`, `USize`", "Sí", "Op. `==`/`!=` *", "Op. `<`/`>` *", "*(via `.to_i64`/`.to_u64`)*", "Interpolación `#{x}`", "—", "Copy trivial"],
               ["`String` *(owned)*", "No *(RAII)*", "Sí", "Sí *(lexicográfico)*", "Sí *(FNV-1a)*", "Sí", "Sí (`\"\"`)", "Sí *(deep copy)*"],
-              ["`Str` *(vista 2ª clase)*", "Sí", "Sí", "Sí *(lexicográfico)*", "Sí *(FNV-1a)*", "Sí", "No *(vista)*", "No *(vista)*"],
+              ["`StrView` *(vista 2ª clase)*", "Sí", "Sí", "Sí *(lexicográfico)*", "Sí *(FNV-1a)*", "Sí", "No *(vista)*", "No *(vista)*"],
               ["`Bytes` *(vista 2ª clase)*", "Sí", "Sí", "—", "Sí *(FNV-1a)*", "—", "No *(vista)*", "No *(vista)*"],
-              ["`Handle[T]`, `RawPtr`, `CStr`, `Unit`", "Sí", "Op. `==`/`!=`", "—", "—", "—", "—", "Copy trivial"],
-              ["`Array[T]`, `FixedArray[T, N]`, `StringBuf`, `Pool[T]`", "No", "—", "—", "—", "—", "—", "—"]
+              ["`Handle[T]`, `RawPtr`, `ffi.CStr`, `Unit`", "Sí", "Op. `==`/`!=`", "—", "—", "—", "—", "Copy trivial"],
+              ["`Array[T]`, `FixedArray[T, N]`, `Pool[T]`", "No", "—", "—", "—", "—", "—", "—"]
             ]
           },
           {
             type: "callout",
             kind: "info",
-            title: "¿Por qué `Float64` no implementa `Hashable` ni `Str`/`Bytes` implementan `Default`/`Clone`?",
-            text: "Son decisiones deliberadas de corrección: en IEEE 754, `NaN != NaN` y `+0.0 == -0.0` tienen patrones de bits distintos, lo que rompería la invariante `a.equals?(b) ==> a.hash64 == b.hash64` en `Map`/`Set`. Por su parte, `Str` y `Bytes` son vistas de segunda clase (no son dueños de memoria), por lo que no necesitan `Clone` ni pueden fabricar un buffer owned en `Default`. Para anchos como `Int8`, `Int16`, `UInt16` o `Char`, todos los operadores nativos (`==`, `<`, `<=`, `>`, `>=`) funcionan directamente y puedes escribir tu propio `impl` o convertir a `Int64`/`UInt64` si los usas como claves de `Map`."
+            title: "¿Por qué `Float64` no implementa `Hashable` ni `StrView`/`Bytes` implementan `Default`/`Clone`?",
+            text: "Son decisiones deliberadas de corrección: en IEEE 754, `NaN != NaN` y `+0.0 == -0.0` tienen patrones de bits distintos, lo que rompería la invariante `a.equals?(b) ==> a.hash64 == b.hash64` en `Map`/`Set`. Por su parte, `StrView` y `Bytes` son vistas de segunda clase (no son dueños de memoria), por lo que no necesitan `Clone` ni pueden fabricar un buffer owned en `Default`. Para anchos como `Int8`, `Int16`, `UInt16` o `Char`, todos los operadores nativos (`==`, `<`, `<=`, `>`, `>=`) funcionan directamente y puedes escribir tu propio `impl` o convertir a `Int64`/`UInt64` si los usas como claves de `Map`."
           }
         ]
       },
@@ -183,7 +183,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             type: "code",
             lang: "dm",
             title: "io_traits_y_error.dm",
-            code: "module IoTraitsDemo\nimport std.prelude\nimport std.io\nimport std.error\n\n# Error de dominio propio implementando `Error` + `Printable`\nstruct ProtocolError\n  codigo: Int64\n  detalle: String\nend\n\nimpl Error for ProtocolError\n  pub def message -> Str = @detalle.as_str\n  pub def code -> Int64 = @codigo\nend\n\nimpl Printable for ProtocolError\n  pub def to_s -> String = \"ProtocolError(#{@codigo}): #{@detalle}\"\nend\n\ndef copiar_y_leer -> Result[String, IoError]\n  origen = Cursor.from_str(\"linea 1\\nlinea 2\\nlinea 3\\n\")\n  destino = Cursor.new\n\n  # Algoritmo genérico `io.copy![R: Reader, W: Writer]` (monomorfizado, 0 vtable)\n  _ = try io.copy!(mut origen, mut destino)\n\n  # Trait `Seeker`: rebobinar el cursor al byte 0\n  _ = try destino.seek!(SeekFrom::Start(0))\n\n  # Adaptador genérico `BufReader[Cursor]` (exige `R: Reader`)\n  lector = BufReader[Cursor].new(take destino)\n  primera = try lector.read_line!\n  Ok(primera ?? \"<vacío>\".to_string)\nend\n\ndef main\n  match copiar_y_leer\n  when Ok(linea) then puts \"Primera línea: #{linea}\"\n  when Err(err)  then puts \"Fallo [#{err.code}]: #{err.message} (#{err.to_s})\"\n  end\nend"
+            code: "module IoTraitsDemo\nimport std.prelude\nimport std.io\nimport std.error\n\n# Error de dominio propio implementando `Error` + `Printable`\nstruct ProtocolError\n  codigo: Int64\n  detalle: String\nend\n\nimpl Error for ProtocolError\n  pub def message -> StrView = @detalle\n  pub def code -> Int64 = @codigo\nend\n\nimpl Printable for ProtocolError\n  pub def to_s -> String = \"ProtocolError(#{@codigo}): #{@detalle}\"\nend\n\ndef copiar_y_leer -> Result[String, IoError]\n  origen = Cursor.from_str(\"linea 1\\nlinea 2\\nlinea 3\\n\")\n  destino = Cursor.new\n\n  # Algoritmo genérico `io.copy![R: Reader, W: Writer]` (monomorfizado, 0 vtable)\n  _ = try io.copy!(mut origen, mut destino)\n\n  # Trait `Seeker`: rebobinar el cursor al byte 0\n  _ = try destino.seek!(SeekFrom::Start(0))\n\n  # Adaptador genérico `BufReader[Cursor]` (exige `R: Reader`)\n  lector = BufReader[Cursor].new(take destino)\n  primera = try lector.read_line!\n  Ok(primera ?? \"<vacío>\".to_string)\nend\n\ndef main\n  match copiar_y_leer\n  when Ok(linea) then puts \"Primera línea: #{linea}\"\n  when Err(err)  then puts \"Fallo [#{err.code}]: #{err.message} (#{err.to_s})\"\n  end\nend"
           },
           {
             type: "callout",
@@ -384,7 +384,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             type: "code",
             lang: "dm",
             title: "extend_propio.dm",
-            code: "module ExtendDemo\nimport std.os.time\nimport std.core.mem\n\n# Define tus propias extensiones seguras y aisladas en un módulo\nmodule UnidadesExtra\n  extend Int64\n    pub def porciento_de(total: Int64) -> Int64 = (total * self) / 100\n    pub def clamped(lo: Int64, hi: Int64) -> Int64\n      if self < lo then lo elsif self > hi then hi else self end\n    end\n  end\n\n  extend Str\n    pub def blank? -> Bool = self.trim.empty?\n  end\nend\n\n# Activa las extensiones únicamente en este ámbito léxico\nusing UnidadesExtra\n\ndef main\n  # De `std.os.time` (`extend Int64 -> Duration`)\n  latencia = 500.ns\n  jitter   = 25.us\n  backoff  = 250.ms\n  timeout  = 5.seconds\n  ventana  = 10.minutes\n  sesion   = 2.hours\n  reten    = 7.days\n\n  # De `std.core.mem` (100% `no_alloc`)\n  stack_buf = 64.kb\n  max_body  = 16.mb\n  quota     = 2_u64.gb\n\n  # Extensiones propias de `UnidadesExtra`\n  iva   = 21.porciento_de(1_000)   # => 210\n  nivel = 150.clamped(0, 100)      # => 100\n  vacio = (\"   \").blank?           # => true\n\n  puts \"timeout=#{timeout.humanize} (#{latencia.as_ns}ns/#{jitter.as_us}us/#{backoff.as_ms}ms)\"\n  puts \"ventana=#{ventana.as_secs}s sesion=#{sesion.as_secs}s reten=#{reten.as_secs}s\"\n  puts \"mem=#{stack_buf}/#{max_body}/#{quota} iva=#{iva} nivel=#{nivel} vacio=#{vacio}\"\nend"
+            code: "module ExtendDemo\nimport std.os.time\nimport std.core.mem\n\n# Define tus propias extensiones seguras y aisladas en un módulo\nmodule UnidadesExtra\n  extend Int64\n    pub def porciento_de(total: Int64) -> Int64 = (total * self) / 100\n    pub def clamped(lo: Int64, hi: Int64) -> Int64\n      if self < lo then lo elsif self > hi then hi else self end\n    end\n  end\n\n  extend StrView\n    pub def blank? -> Bool = self.trim.empty?\n  end\nend\n\n# Activa las extensiones únicamente en este ámbito léxico\nusing UnidadesExtra\n\ndef main\n  # De `std.os.time` (`extend Int64 -> Duration`)\n  latencia = 500.ns\n  jitter   = 25.us\n  backoff  = 250.ms\n  timeout  = 5.seconds\n  ventana  = 10.minutes\n  sesion   = 2.hours\n  reten    = 7.days\n\n  # De `std.core.mem` (100% `no_alloc`)\n  stack_buf = 64.kb\n  max_body  = 16.mb\n  quota     = 2_u64.gb\n\n  # Extensiones propias de `UnidadesExtra`\n  iva   = 21.porciento_de(1_000)   # => 210\n  nivel = 150.clamped(0, 100)      # => 100\n  vacio = (\"   \").blank?           # => true\n\n  puts \"timeout=#{timeout.humanize} (#{latencia.as_ns}ns/#{jitter.as_us}us/#{backoff.as_ms}ms)\"\n  puts \"ventana=#{ventana.as_secs}s sesion=#{sesion.as_secs}s reten=#{reten.as_secs}s\"\n  puts \"mem=#{stack_buf}/#{max_body}/#{quota} iva=#{iva} nivel=#{nivel} vacio=#{vacio}\"\nend"
           }
         ]
       }
@@ -430,7 +430,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
         question: "¿Cuál de estas afirmaciones sobre `extend` en Demantoid es correcta?",
         options: [
           "Modifica globalmente el tipo en toda la aplicación como el monkey-patching de Ruby",
-          "Solo se puede usar sobre structs propios, nunca sobre `Int64` o `Str`",
+          "Solo se puede usar sobre structs propios, nunca sobre `Int64` o `StrView`",
           "Es 100% estático y léxico (requiere `import` o `using`), y `std.core.mem` provee `.kb`/`.mb`/`.gb` compatibles con `no_alloc`",
           "Crea una tabla virtual en runtime para cada llamada a `.seconds` o `.kb`"
         ],
@@ -466,7 +466,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
           },
           {
             type: "p",
-            text: "La idea central es radicalmente simple: **los valores persistentes (`struct`, `Array`, `Map`, `Pool`) siempre son dueños de sus datos**, **las mutaciones son exclusivas (`mut`) sin aliasing** y **las vistas prestadas (`Str`, `Bytes`, `view struct`) son de segunda clase** (nunca pueden guardarse dentro de un `struct` persistente ni escapar del alcance donde vive su fuente). Con esas tres reglas locales desaparece por completo la necesidad de escribir `<'a>` y, al mismo tiempo, cada recurso se libera de forma determinista al salir de su bloque."
+            text: "La idea central es radicalmente simple: **los valores persistentes (`struct`, `Array`, `Map`, `Pool`) siempre son dueños de sus datos**, **las mutaciones son exclusivas (`mut`) sin aliasing** y **las vistas prestadas (`StrView`, `Bytes`, `view struct`) son de segunda clase** (nunca pueden guardarse dentro de un `struct` persistente ni escapar del alcance donde vive su fuente). Con esas tres reglas locales desaparece por completo la necesidad de escribir `<'a>` y, al mismo tiempo, cada recurso se libera de forma determinista al salir de su bloque."
           },
           {
             type: "table",
@@ -482,7 +482,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
               ],
               [
                 "**Capa 2 · Vistas de 2ª Clase**",
-                "`Str`, `Bytes`, `view struct`, `view def`",
+                "`StrView`, `Bytes`, `view struct`, `view def`",
                 "Parseo y slicing *zero-copy* sobre buffers y textos sin clonar.",
                 "**0** *(16B/8B en registros)*",
                 "*Dangling pointers* y anotaciones `<'a>` en structs/firmas."
@@ -531,7 +531,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
         blocks: [
           {
             type: "p",
-            text: "Cada valor no-`Copy` (`String`, `StringBuf`, `Array[T]`, `Map[K, V]`, `Pool[T]`, `File` o tu propio `struct`) tiene exactamente un dueño. Cuando lo pasas a una función o método, el modo de parámetro deja explícita la intención en la firma y en el sitio de llamada:"
+            text: "Cada valor no-`Copy` (`String`, `Array[T]`, `Map[K, V]`, `Pool[T]`, `File` o tu propio `struct`) tiene exactamente un dueño. Cuando lo pasas a una función o método, el modo de parámetro deja explícita la intención en la firma y en el sitio de llamada:"
           },
           {
             type: "table",
@@ -546,7 +546,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
           },
           {
             type: "p",
-            text: "Al cerrarse cualquier bloque (`if`, `while`, función), todos los recursos owned —tanto builtins (`String`, `StringBuf`, `Array`, `Pool`) como structs con `impl Drop`— ejecutan su destructor en **orden inverso de declaración (LIFO)**. Si necesitas una acción puntual de limpieza sin crear un tipo envoltorio, usa `defer { ... }`: también corre en orden LIFO incluso ante un `return` temprano o una propagación `try`."
+            text: "Al cerrarse cualquier bloque (`if`, `while`, función), todos los recursos owned —tanto builtins (`String`, `Array`, `Pool`) como structs con `impl Drop`— ejecutan su destructor en **orden inverso de declaración (LIFO)**. Si necesitas una acción puntual de limpieza sin crear un tipo envoltorio, usa `defer { ... }`: también corre en orden LIFO incluso ante un `return` temprano o una propagación `try`."
           },
           {
             type: "code",
@@ -571,11 +571,11 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
       },
       {
         id: "capa2-vistas-segunda-clase",
-        title: "Capa 2: Vistas de Segunda Clase (`Str`, `Bytes`, `view struct`, `view def`) y ABI de Texto",
+        title: "Capa 2: Vistas de Segunda Clase (`StrView`, `Bytes`, `view struct`, `view def`) y ABI de Texto",
         blocks: [
           {
             type: "p",
-            text: "Demantoid distingue limpiamente entre **tipos dueños de texto/bytes** (`String`, `StringBuf`) y **vistas prestadas de segunda clase** (`Str`, `Bytes`, `view struct`). Entender su layout ABI explica cómo el lenguaje logra ergonomía de alto nivel y rendimiento *zero-copy* incluso para C FFI:"
+            text: "Demantoid usa **2 tipos principales de cadena**: **`String`** dueño (mutable bajo `mut` mediante COW + SSO inline) y **`StrView`** prestado de segunda clase (junto a **`Bytes`** y **`ffi.CStr`** exclusivo para FFI). Entender su layout ABI explica cómo el lenguaje logra ergonomía de alto nivel y rendimiento *zero-copy* incluso para C FFI:"
           },
           {
             type: "table",
@@ -585,14 +585,14 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
               [
                 "`String`",
                 "**24 B / 12 B**",
-                "Dueño exclusivo (RAII `Drop`)",
-                "**SSO inline** hasta **23 B** (64-bit) / **11 B** (32-bit) sin `malloc`; literales estáticos en `.rodata` con 0 alloc; terminador `\\0` gratuito listo para C FFI (`.as_cstr`); coacciona automáticamente a `Str`."
+                "Dueño exclusivo (RAII `Drop`, mutable con `mut`)",
+                "4 estados etiquetados: **SSO inline** hasta **23 B** (64-bit) / **11 B** (32-bit) con 0 `malloc` (incluso para interpolaciones `<= 23B`); `.rodata` Static; ARC Heap (`.clone` O(1)); Region; mutadores COW+SSO (`String.new`, `String.with_capacity`, `<<`, `push!`, `push_str!`, `push_byte!`, `push_char!`, `clear!`, `reserve!`, `truncate!`); terminador `\\0` gratuito (`String.as_cstr -> ffi.CStr`); coacciona automáticamente a `StrView`."
               ],
               [
-                "`Str`",
+                "`StrView`",
                 "**16 B / 8 B** `(ptr, len)`",
                 "Vista 2ª clase (`Copy`)",
-                "Slice UTF-8 inmutable sin asignaciones; `.slice`, `.trim`, `.split_once` operan en O(1) moviendo puntero y longitud."
+                "Slice UTF-8 inmutable con 0 asignaciones; `.byte_len`/`.len`/`.size -> Int64`; `s[i] -> UInt8`; `s[a...b]`/`.slice_bytes(a, b) -> StrView`; `.find`/`.rfind`/`.find_char`/`.rfind_char -> Option[Int64]`; los métodos `extend StrView` se despachan también en `String`; búsqueda heterogénea en `Map[String, V]`."
               ],
               [
                 "`Bytes`",
@@ -601,22 +601,22 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
                 "Slice inmutable de bytes crudos (`UInt8`); ideal para parsers de red, criptografía y protocolos binarios `no_alloc`."
               ],
               [
-                "`StringBuf`",
-                "Builder owned (RAII)",
-                "Dueño mutable",
-                "Construcción incremental con `<<` / `.push!` / `.push_byte!`; **`.freeze` convierte a `String` en O(1) zero-copy** transfiriendo el buffer sin realocar."
+                "`ffi.CStr`",
+                "**8 B / 4 B** `const char *`",
+                "Puntero FFI (`Copy`)",
+                "Estrictamente para C FFI (`std.os.ffi`). Solo existe `String.as_cstr -> ffi.CStr` (O(1), zero-alloc, `\\0` garantizado); convierte `StrView` con `.to_string.as_cstr`."
               ]
             ]
           },
           {
             type: "p",
-            text: "Para eliminar por completo las anotaciones `<'a>`, el compilador aplica dos reglas estrictas sobre todas las vistas (`Str`, `Bytes`, `view struct`):"
+            text: "Para eliminar por completo las anotaciones `<'a>`, el compilador aplica dos reglas estrictas sobre todas las vistas (`StrView`, `Bytes`, `view struct`):"
           },
           {
             type: "list",
             ordered: true,
             items: [
-              "**Regla 1 de MVS (sin vistas persistentes):** un `struct` normal (persistente) **nunca** puede tener un campo de tipo `Str`, `Bytes` o `view struct`, ni contener un `Array[Str]` o `Pool[Vista]`. Si necesitas almacenar datos con vistas efímeras en el stack (como un resultado de parseo), decláralo como **`view struct`**; si debe persistir, almacena `String`, índices `Range[Size]` o `Handle[T]`.",
+              "**Regla 1 de MVS (sin vistas persistentes):** un `struct` normal (persistente) **nunca** puede tener un campo de tipo `StrView`, `Bytes` o `view struct`, ni contener un `Array[StrView]` o `Pool[Vista]`. Si necesitas almacenar datos con vistas efímeras en el stack (como un resultado de parseo), decláralo como **`view struct`**; si debe persistir, almacena `String`, índices `Range[Size]` o `Handle[T]`.",
               "**Regla 2 de MVS (prohibición de escape de vistas locales):** una función o `view def` **puede** devolver una vista derivada de uno de sus parámetros (ej. `raw.trim`), pero **nunca** puede devolver una vista que apunte a una variable local que se destruirá al terminar la función."
             ]
           },
@@ -624,16 +624,16 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             type: "code",
             lang: "dm",
             title: "capa2_vistas_zero_copy.dm",
-            code: "# `view struct`: vive solo en stack/registros; puede contener `Str` y `Bytes` SIN `<'a>`\nview struct LineaLog\n  nivel: Str\n  mensaje: Str\nend\n\n# Válido (Regla 2): la vista retornada se deriva del parámetro `raw`, no de un local\ndef parsear_linea(raw: Str) -> LineaLog?\n  nivel, msg = raw.split_once(':') or return nil\n  Some(LineaLog.new(nivel: nivel.trim, mensaje: msg.trim))\nend\n\n# `StringBuf.freeze`: construye y entrega propiedad en O(1) sin copiar el buffer\ndef formatear_evento(nivel: Str, detalle: Str) -> String\n  buf = StringBuf.with_capacity(64_u64)\n  buf << \"[\"\n  buf << nivel\n  buf << \"] \"\n  buf << detalle\n  buf.freeze\nend\n\ndef demo_vistas\n  linea_owned = \"WARN: latencia elevada en nodo-3\".to_string\n  # Coerción automática `String -> Str` (0 copias)\n  if parsed = parsear_linea(linea_owned)\n    out = formatear_evento(parsed.nivel, parsed.mensaje)\n    puts out\n  end\nend"
+            code: "# `view struct`: vive solo en stack/registros; puede contener `StrView` y `Bytes` SIN `<'a>`\nview struct LineaLog\n  nivel: StrView\n  mensaje: StrView\nend\n\n# Válido (Regla 2): la vista retornada se deriva del parámetro `raw`, no de un local\ndef parsear_linea(raw: StrView) -> LineaLog?\n  nivel, msg = raw.split_once(':') or return nil\n  Some(LineaLog.new(nivel: nivel.trim, mensaje: msg.trim))\nend\n\n# `String` mutable: construye in-place con SSO inline / COW y se devuelve directo (sin builder separado)\ndef formatear_evento(nivel: StrView, detalle: StrView) -> String\n  mut out = String.with_capacity(64)\n  out << \"[\" << nivel << \"] \" << detalle\n  out\nend\n\ndef demo_vistas\n  linea_owned = \"WARN: latencia elevada en nodo-3\".to_string\n  # Coerción automática `String -> StrView` (0 copias)\n  if parsed = parsear_linea(linea_owned)\n    out = formatear_evento(parsed.nivel, parsed.mensaje)\n    puts out\n  end\nend"
           },
           {
             type: "compare",
             leftTitle: "vistas_violadas.dm (inválido)",
             leftLang: "dm",
-            leftCode: "# Violación Regla 1: `struct` persistente guardando `Str`\nstruct UsuarioInvalido\n  nombre: Str\n  edad: Int64\nend\n\n# Violación Regla 2: escapar vista de una variable local\ndef escapar_vista -> Str\n  local = StringBuf.new\n  local.push!(\"temporal\")\n  s = local.freeze\n  s.as_str  # `s` se libera aquí al salir -> dangling view!\nend",
+            leftCode: "# Violación Regla 1: `struct` persistente guardando `StrView`\nstruct UsuarioInvalido\n  nombre: StrView\n  edad: Int64\nend\n\n# Violación Regla 2: escapar vista de una variable local\ndef escapar_vista -> StrView\n  mut local = String.new\n  local.push!(\"temporal\")\n  local[0...4]  # `local` se libera aquí al salir -> dangling view!\nend",
             rightTitle: "Salida real de `dm check`",
             rightLang: "text",
-            rightCode: "$ dm check vistas_violadas.dm\nerror: persistent struct `UsuarioInvalido` cannot store second-class view field `nombre` (MVS rule: structs own their fields, zero <'a>); use owned `String`, `Range[Size]`, `Handle[T]`, or mark `UsuarioInvalido` as `view struct`\n  --> vistas_violadas.dm:3:3\n   |\n  3|   nombre: Str\n   |   ^^^^^^^^^^^\nerror: cannot return second-class view derived from a local variable dropped at end of scope (MVS view escape rule); return owned `String`/struct or borrow from a parameter\n  --> vistas_violadas.dm:12:3\n   |\n 12|   s.as_str\n   |   ^^^^^^^^"
+            rightCode: "$ dm check vistas_violadas.dm\nerror: persistent struct `UsuarioInvalido` cannot store second-class view field `nombre` (MVS rule: structs own their fields, zero <'a>); use owned `String`, `Range[Size]`, `Handle[T]`, or mark `UsuarioInvalido` as `view struct`\n  --> vistas_violadas.dm:3:3\n   |\n  3|   nombre: StrView\n   |   ^^^^^^^^^^^^^^^\nerror: cannot return second-class view derived from a local variable dropped at end of scope (MVS view escape rule); return owned `String`/struct or borrow from a parameter\n  --> vistas_violadas.dm:11:3\n   |\n 11|   local[0...4]\n   |   ^^^^^^^^^^^^"
           }
         ]
       },
@@ -658,7 +658,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             type: "code",
             lang: "dm",
             title: "capa3_region_fase.dm",
-            code: "def procesar_peticion(id: Int64, ruta: Str) -> Int64\n  bytes_fase: UInt64 = 0_u64\n\n  region do |arena|\n    # Memoria de trabajo agrupada para toda la duración del request\n    tag = arena.alloc_string(\"req-#{id}:#{ruta}\")\n    cabecera = arena.alloc_string(\"X-Trace: #{tag}\")\n    bytes_fase = arena.used\n    puts \"[region] #{cabecera} (arena.used=#{bytes_fase}B)\"\n  end # <- Toda la arena se libera deterministamente aquí en O(1)\n\n  bytes_fase.to_i64\nend"
+            code: "def procesar_peticion(id: Int64, ruta: StrView) -> Int64\n  bytes_fase: UInt64 = 0_u64\n\n  region do |arena|\n    # Memoria de trabajo agrupada para toda la duración del request\n    tag = arena.alloc_string(\"req-#{id}:#{ruta}\")\n    cabecera = arena.alloc_string(\"X-Trace: #{tag}\")\n    bytes_fase = arena.used\n    puts \"[region] #{cabecera} (arena.used=#{bytes_fase}B)\"\n  end # <- Toda la arena se libera deterministamente aquí en O(1)\n\n  bytes_fase.to_i64\nend"
           },
           {
             type: "callout",
@@ -748,8 +748,8 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             headers: ["Permitido en `no_alloc` (0 heap)", "Prohibido en `no_alloc` (rechazado por `dm check`)"],
             rows: [
               ["Todos los escalares (`Int8..64`, `UInt8..64`, `Size`, `USize`, `Float32/64`, `Bool`, `Char`)", "`Array[T].new`, `.push!`, `.resize!`, `.map`, `.select`"],
-              ["`FixedArray[T, N]`, `struct`, `enum`, `Option[T]`, `Result[T, E]`, tuplas", "`StringBuf.new`, concatenación dinámica e interpolación `\"#{expr}\"`"],
-              ["Vistas de 2ª clase: `Str`, `Bytes`, `CStr`, `view struct`, `view def` y literales en `.rodata`", "`Map[K, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T]`, `Pool[T]`, literales `{ k => v }`"],
+              ["`FixedArray[T, N]`, `struct`, `enum`, `Option[T]`, `Result[T, E]`, tuplas", "`String.new`/mutadores/`clone`, concatenación dinámica e interpolación `\"#{expr}\"`"],
+              ["Vistas de 2ª clase: `StrView`, `Bytes`, `ffi.CStr`, `view struct`, `view def` y literales en `.rodata`", "`Map[K, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T]`, `Pool[T]`, literales `{ k => v }`"],
               ["Los 6 módulos de `std.core.*` (`bits`, `checksum`, `endian`, `mem`, `mmio`, `simd`) y `std.math.decimal`", "`region do |arena|`, `Math.fmt_f64`, `Env.get`, `Ffi.string_from_ptr`"],
               ["Estructuras estáticas de `std.core.mem`: `RingBuf64/256/I64`, `FixedPool64`, `BumpArena256` y `64.kb`", "Cualquier función o método marcado o inferido con alocación en heap"]
             ]
@@ -758,10 +758,10 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
             type: "compare",
             leftTitle: "alocacion_en_no_alloc.dm (inválido)",
             leftLang: "dm",
-            leftCode: "module DriverProhibido\n  no_alloc\n\ndef alocar_en_baremetal(n: Int64) -> Int64\n  buf = StringBuf.new\n  buf.push!(\"boom\")\n  arr = Array[Int64].new\n  arr.push!(n)\n  msg = \"valor=#{n}\"\n  msg.size.to_i64\nend",
+            leftCode: "module DriverProhibido\n  no_alloc\n\ndef alocar_en_baremetal(n: Int64) -> Int64\n  mut buf = String.new\n  buf.push!(\"boom\")\n  arr = Array[Int64].new\n  arr.push!(n)\n  msg = \"valor=#{n}\"\n  msg.size\nend",
             rightTitle: "Salida real de `dm check`",
             rightLang: "text",
-            rightCode: "$ dm check alocacion_en_no_alloc.dm\nerror: `StringBuf.new` allocates on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:5:9\n   |\n  5|   buf = StringBuf.new\n   |         ^^^^^^^^^^^^^\nerror: method `.push!` may allocate on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:6:3\n   |\n  6|   buf.push!(\"boom\")\n   |   ^^^^^^^^^\nerror: `Array.new` allocates on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:7:9\n   |\n  7|   arr = Array[Int64].new\n   |         ^^^^^^^^^^^^^^^^\nerror: method `.push!` may allocate on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:8:3\n   |\n  8|   arr.push!(n)\n   |   ^^^^^^^^^\nerror: string interpolation allocates dynamic memory, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:9:9\n   |\n  9|   msg = \"valor=#{n}\"\n   |         ^^^^^^^^^^^^"
+            rightCode: "$ dm check alocacion_en_no_alloc.dm\nerror: `String.new` allocates on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:5:13\n   |\n  5|   mut buf = String.new\n   |             ^^^^^^^^^^\nerror: method `.push!` may allocate on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:6:3\n   |\n  6|   buf.push!(\"boom\")\n   |   ^^^^^^^^^\nerror: `Array.new` allocates on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:7:9\n   |\n  7|   arr = Array[Int64].new\n   |         ^^^^^^^^^^^^^^^^\nerror: method `.push!` may allocate on the heap, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:8:3\n   |\n  8|   arr.push!(n)\n   |   ^^^^^^^^^\nerror: string interpolation allocates dynamic memory, which is forbidden in a `no_alloc` module\n  --> alocacion_en_no_alloc.dm:9:9\n   |\n  9|   msg = \"valor=#{n}\"\n   |         ^^^^^^^^^^^^"
           },
           {
             type: "p",
@@ -770,7 +770,7 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
           {
             type: "table",
             caption: "Los 6 targets de compilación cruzada en LLVM 23 (`crates/demantoid-opt/src/arch.rs`)",
-            headers: ["`--target`", "Triple LLVM", "Puntero / `Size`", "`String` / `Str`", "CPU y SIMD por defecto (`-O2`)", "`pthreads`"],
+            headers: ["`--target`", "Triple LLVM", "Puntero / `Size`", "`String` / `StrView`", "CPU y SIMD por defecto (`-O2`)", "`pthreads`"],
             rows: [
               ["`x86_64` *(alias: `amd64`)*", "`x86_64-pc-linux-gnu`", "64-bit (`i64`, 8B)", "24 B / 16 B", "`x86-64-v2` (`+sse4.2`, `+popcnt`; `native` en `-O3`)", "Sí"],
               ["`x86` *(alias: `i686`, `i386`)*", "`i686-unknown-linux-gnu`", "32-bit (`i32`, 4B)", "12 B / 8 B", "`prescott` (`+sse2`, `+sse3`)", "Sí"],
@@ -797,16 +797,16 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
     ],
     quiz: [
       {
-        question: "¿Por qué la Regla 1 de MVS prohíbe guardar un campo de tipo `Str`, `Bytes` o `view struct` dentro de un `struct` persistente?",
+        question: "¿Por qué la Regla 1 de MVS prohíbe guardar un campo de tipo `StrView`, `Bytes` o `view struct` dentro de un `struct` persistente?",
         options: [
-          "Porque `Str` ocupa más memoria que `String`",
+          "Porque `StrView` ocupa más memoria que `String`",
           "Porque mantener las vistas como valores de segunda clase acotados al stack evita referencias colgantes sin necesitar anotaciones `<'a>`",
-          "Porque `Str` requiere recolector de basura",
+          "Porque `StrView` requiere recolector de basura",
           "Solo aplica dentro de bloques `task_scope`"
         ],
         answerIndex: 1,
         explanation:
-          "Al exigir que los structs persistentes sean dueños de sus campos (`String`, `Handle[T]`, índices) y confinar las vistas (`Str`, `Bytes`, `view struct`) al stack/registros, Demantoid elimina el *dangling reference* sin lifetimes `<'a>`."
+          "Al exigir que los structs persistentes sean dueños de sus campos (`String`, `Handle[T]`, índices) y confinar las vistas (`StrView`, `Bytes`, `view struct`) al stack/registros, Demantoid elimina el *dangling reference* sin lifetimes `<'a>`."
       },
       {
         question: "¿Qué sucede cuando ejecutas `dm check` sobre `transferir!(mut c1, mut c1)` o intentas mutar `@saldo` dentro de un método declarado con `uses(@saldo)`?",
@@ -836,13 +836,13 @@ window.DEMANTOID_CHAPTERS_P2_ES = [
         question: "¿Cuál de las siguientes operaciones SÍ está permitida dentro de un módulo marcado con `no_alloc`?",
         options: [
           "`msg = \"valor=#{n}\"` (interpolación de strings)",
-          "`buf = StringBuf.new` y `arr = Array[Int64].new`",
-          "`FixedArray[UInt8, 256]`, `Str`, `Bytes`, `view struct` y los módulos `std.core.*` (como `64.kb` o `BumpArena256`)",
+          "`mut buf = String.new` y `arr = Array[Int64].new`",
+          "`FixedArray[UInt8, 256]`, `StrView`, `Bytes`, `view struct` y los módulos `std.core.*` (como `64.kb` o `BumpArena256`)",
           "`m = Map[String, Int64].new`"
         ],
         answerIndex: 2,
         explanation:
-          "En `no_alloc`, cualquier construcción o operación que aloque en heap (`StringBuf`, `Array`, `Map`, interpolación dinámica) es rechazada por `dm check`. En cambio, `FixedArray`, vistas `Str`/`Bytes`, `view struct`, `std.core.*` y `std.math.decimal` son 100% libres de heap."
+          "En `no_alloc`, cualquier construcción o operación que aloque en heap (`String.new`/mutadores/`clone`, `Array`, `Map`, interpolación dinámica) es rechazada por `dm check`. En cambio, `FixedArray`, vistas `StrView`/`Bytes`, `view struct`, `std.core.*` y `std.math.decimal` son 100% libres de heap."
       }
     ]
   }

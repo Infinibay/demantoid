@@ -89,7 +89,9 @@ end
 pub enum DecimalError = Empty | MissingDigits | MultipleDots | Overflow | InvalidChar | DivByZero
 
 impl DecimalError
-  pub def code -> Int64
+  pub verified total def code -> res: Int64
+    ensures res >= 1 && res <= 6
+
     match self
       when DecimalError::Empty then 1
       when DecimalError::MissingDigits then 2
@@ -100,7 +102,7 @@ impl DecimalError
     end
   end
 
-  pub def message -> Str
+  pub total def message -> StrView
     match self
       when DecimalError::Empty then "empty decimal string"
       when DecimalError::MissingDigits then "missing digits in decimal string"
@@ -116,27 +118,36 @@ end
 pub struct Decimal
   mantissa: Int64
   scale: Int64
+
+  invariant @scale >= 0 && @scale <= 9
 end
 
 # Stack-allocated decimal formatting buffer (zero heap allocations)
+#[align(32)]
 pub struct DecimalBuf
   bytes: FixedArray[UInt8, 32]
   len: Size
+
+  invariant @len <= 32_u64
 end
 
 impl DecimalBuf
-  pub def size -> Size = @len
+  pub verified total def size -> res: Size
+    ensures res == @len && res <= 32_u64
 
-  pub def byte_at(i: Size) -> UInt8
-    return 0_u8 if i >= @len || i >= 32_u64
+    @len
+  end
+
+  pub verified total def byte_at(i: Size) -> UInt8
+    return 0_u8 if i >= @len
     @bytes[i]
   end
 
-  pub def eq_str?(s: Str) -> Bool
-    return false if s.size != @len
+  pub def eq_str?(s: StrView) -> Bool
+    return false if s.size != @len.to_i64
     i: Size = 0_u64
     while i < @len
-      return false if @bytes[i] != s.byte_at(i)
+      return false if @bytes[i] != s.byte_at(i.to_i64)
       i += 1_u64
     end
     true
@@ -144,21 +155,10 @@ impl DecimalBuf
 end
 
 # ============================================================
-# Internal Exact 128-Bit & Rounding Helpers (Zero-Heap)
+# Internal Exact 128-Bit & Rounding Helpers (Zero-Heap, Native UInt128)
 # ============================================================
 
-struct U128
-  hi: UInt64
-  lo: UInt64
-end
-
-struct U128Div
-  q_hi: UInt64
-  q_lo: UInt64
-  rem: UInt64
-end
-
-def abs_u64(v: Int64) -> UInt64
+total def abs_u64(v: Int64) -> UInt64
   if v >= 0
     v.to_u64
   elsif v == Int64::MIN
@@ -166,67 +166,6 @@ def abs_u64(v: Int64) -> UInt64
   else
     (-v).to_u64
   end
-end
-
-def u64_mul_wide(a: UInt64, b: UInt64) -> U128
-  mask32: UInt64 = 0xFFFFFFFF_u64
-  a0 = a & mask32
-  a1 = a >> 32_u64
-  b0 = b & mask32
-  b1 = b >> 32_u64
-
-  p00 = a0 * b0
-  p01 = a0 * b1
-  p10 = a1 * b0
-  p11 = a1 * b1
-
-  mid = (p00 >> 32_u64) + (p01 & mask32) + (p10 & mask32)
-  lo = (p00 & mask32) | ((mid & mask32) << 32_u64)
-  hi = p11 + (p01 >> 32_u64) + (p10 >> 32_u64) + (mid >> 32_u64)
-  U128.new(hi: hi, lo: lo)
-end
-
-def u128_cmp(a: U128, b: U128) -> Int64
-  if a.hi < b.hi
-    -1
-  elsif a.hi > b.hi
-    1
-  elsif a.lo < b.lo
-    -1
-  elsif a.lo > b.lo
-    1
-  else
-    0
-  end
-end
-
-# Exact 128-bit unsigned division by `d` (valid for 1 <= d < 2^63, e.g. powers of 10 up to 10^9).
-def u128_div_u64(n: U128, d: UInt64) -> U128Div
-  return U128Div.new(q_hi: 0_u64, q_lo: 0_u64, rem: 0_u64) if d == 0_u64
-  q_hi: UInt64 = 0_u64
-  q_lo: UInt64 = 0_u64
-  rem: UInt64 = 0_u64
-  i = 63
-  while i >= 0
-    bit = (n.hi >> i.to_u64) & 1_u64
-    rem = (rem << 1_u64) | bit
-    if rem >= d
-      rem -= d
-      q_hi = q_hi | (1_u64 << i.to_u64)
-    end
-    i -= 1
-  end
-  i = 63
-  while i >= 0
-    bit = (n.lo >> i.to_u64) & 1_u64
-    rem = (rem << 1_u64) | bit
-    if rem >= d
-      rem -= d
-      q_lo = q_lo | (1_u64 << i.to_u64)
-    end
-    i -= 1
-  end
-  U128Div.new(q_hi: q_hi, q_lo: q_lo, rem: rem)
 end
 
 def u64_to_signed_checked(mag: UInt64, neg: Bool) -> Result[Int64, DecimalError]
@@ -263,7 +202,7 @@ def u64_to_signed_sat(mag: UInt64, neg: Bool) -> Int64
   end
 end
 
-def checked_add_i64(a: Int64, b: Int64) -> Result[Int64, DecimalError]
+total def checked_add_i64(a: Int64, b: Int64) -> Result[Int64, DecimalError]
   if b > 0 && a > Int64::MAX - b
     Err(DecimalError::Overflow)
   elsif b < 0 && a < Int64::MIN - b
@@ -277,11 +216,11 @@ def checked_mul_i64_pow10(v: Int64, factor: Int64) -> Result[Int64, DecimalError
   return Ok(0) if v == 0
   return Ok(v) if factor == 1
   neg = v < 0
-  prod = u64_mul_wide(abs_u64(v), factor.to_u64)
-  if prod.hi != 0_u64
+  (lo, hi) = abs_u64(v).widening_mul(factor.to_u64)
+  if hi != 0_u64
     return Err(DecimalError::Overflow)
   end
-  u64_to_signed_checked(prod.lo, neg)
+  u64_to_signed_checked(lo, neg)
 end
 
 def round_div_i64(num: Int64, den: Int64) -> Int64
@@ -319,31 +258,39 @@ end
 # ============================================================
 
 impl Decimal
-  pub def of(mantissa: Int64, scale: Int64) -> Decimal
+  pub verified total def of(mantissa: Int64, scale: Int64) -> res: Decimal
+    ensures res.mantissa == mantissa && res.scale >= 0 && res.scale <= 9
+
     Decimal.new(mantissa: mantissa, scale: clamp_scale(scale))
   end
 
-  pub def from_int(n: Int64) -> Decimal
+  pub verified total def from_int(n: Int64) -> res: Decimal
+    ensures res.mantissa == n && res.scale == 0
+
     Decimal.new(mantissa: n, scale: 0)
   end
 
-  pub def from_cents(cents: Int64) -> Decimal
+  pub verified total def from_cents(cents: Int64) -> res: Decimal
+    ensures res.mantissa == cents && res.scale == 2
+
     Decimal.new(mantissa: cents, scale: 2)
   end
 
-  pub def zero -> Decimal
+  pub verified total def zero -> res: Decimal
+    ensures res.mantissa == 0 && res.scale == 0
+
     Decimal.new(mantissa: 0, scale: 0)
   end
 
-  pub def parse(s: Str) -> Result[Decimal, DecimalError]
+  pub def parse(s: StrView) -> Result[Decimal, DecimalError]
     n = s.size
-    lo: Size = 0_u64
-    hi: Size = n
+    lo = 0
+    hi = n
     while lo < hi && (s.byte_at(lo) == 32_u8 || s.byte_at(lo) == 9_u8 || s.byte_at(lo) == 10_u8 || s.byte_at(lo) == 13_u8)
-      lo += 1_u64
+      lo += 1
     end
-    while hi > lo && (s.byte_at(hi - 1_u64) == 32_u8 || s.byte_at(hi - 1_u64) == 9_u8 || s.byte_at(hi - 1_u64) == 10_u8 || s.byte_at(hi - 1_u64) == 13_u8)
-      hi -= 1_u64
+    while hi > lo && (s.byte_at(hi - 1) == 32_u8 || s.byte_at(hi - 1) == 9_u8 || s.byte_at(hi - 1) == 10_u8 || s.byte_at(hi - 1) == 13_u8)
+      hi -= 1
     end
     if lo >= hi
       return Err(DecimalError::Empty)
@@ -353,9 +300,9 @@ impl Decimal
     first = s.byte_at(lo)
     if first == 45_u8
       neg = true
-      lo += 1_u64
+      lo += 1
     elsif first == 43_u8
-      lo += 1_u64
+      lo += 1
     end
     if lo >= hi
       return Err(DecimalError::MissingDigits)
@@ -397,7 +344,7 @@ impl Decimal
       else
         return Err(DecimalError::InvalidChar)
       end
-      i += 1_u64
+      i += 1
     end
 
     if digits == 0
@@ -416,7 +363,9 @@ impl Decimal
     Decimal.new(mantissa: m, scale: @scale)
   end
 
-  pub def zero? -> Bool
+  pub verified total def zero? -> res: Bool
+    ensures res == (@mantissa == 0)
+
     @mantissa == 0
   end
 
@@ -504,7 +453,7 @@ impl Decimal
     self.add(other.neg)
   end
 
-  # Checked exact multiplication using 128-bit intermediate product (never silently overflows).
+  # Checked exact multiplication using native 128-bit intermediate product (never silently overflows).
   pub def checked_mul(other: Decimal) -> Result[Decimal, DecimalError]
     sa = clamp_scale(@scale)
     sb = clamp_scale(other.scale)
@@ -514,31 +463,30 @@ impl Decimal
       return Ok(Decimal.new(mantissa: 0, scale: out_sc0))
     end
     neg = (@mantissa < 0 && other.mantissa > 0) || (@mantissa > 0 && other.mantissa < 0)
-    prod = u64_mul_wide(abs_u64(@mantissa), abs_u64(other.mantissa))
+    (lo, hi) = abs_u64(@mantissa).widening_mul(abs_u64(other.mantissa))
     drop = mul_drop_scale(sa, sb)
     if drop == 0
-      if prod.hi != 0_u64
+      if hi != 0_u64
         return Err(DecimalError::Overflow)
       end
-      m = try u64_to_signed_checked(prod.lo, neg)
+      m = try u64_to_signed_checked(lo, neg)
       return Ok(Decimal.new(mantissa: m, scale: sa + sb))
     end
     factor = pow10(drop).to_u64
-    dv = u128_div_u64(prod, factor)
-    q_hi = dv.q_hi
-    q_lo = dv.q_lo
-    if dv.rem >= factor - dv.rem
-      if q_lo == 18446744073709551615_u64
-        q_lo = 0_u64
-        q_hi += 1_u64
-      else
-        q_lo += 1_u64
-      end
-    end
-    if q_hi != 0_u64
+    # If `hi >= factor`, the 128-bit quotient >= 2^64 and always overflows Int64.
+    if hi >= factor
       return Err(DecimalError::Overflow)
     end
-    m = try u64_to_signed_checked(q_lo, neg)
+    prod128 = (hi.to_u128 << 64_u128) | lo.to_u128
+    (q_lo, rem) = prod128.div_rem_u64(factor)
+    q_final = q_lo
+    if rem >= factor - rem
+      if q_final == 18446744073709551615_u64
+        return Err(DecimalError::Overflow)
+      end
+      q_final += 1_u64
+    end
+    m = try u64_to_signed_checked(q_final, neg)
     Ok(Decimal.new(mantissa: m, scale: 9))
   end
 
@@ -580,27 +528,10 @@ impl Decimal
         if q > max_mag / 10_u64
           return Err(DecimalError::Overflow)
         end
-        # Compute (r * 10) / ad and (r * 10) % ad without overflowing UInt64
-        w = u64_mul_wide(r, 10_u64)
-        # Since r < ad, (r * 10) / ad is in 0..9; find exact digit d via repeated subtraction or 64-bit fast path
-        d: UInt64 = 0_u64
-        if w.hi == 0_u64
-          d = w.lo / ad
-          r = w.lo % ad
-        else
-          # Binary search digit d in 0..=9 such that d * ad <= r * 10
-          cur = w
-          di: UInt64 = 0_u64
-          ad_w = U128.new(hi: 0_u64, lo: ad)
-          while di < 9_u64 && u128_cmp(cur, ad_w) >= 0
-            # cur -= ad
-            borrow: UInt64 = if cur.lo < ad then 1_u64 else 0_u64 end
-            cur = U128.new(hi: cur.hi - borrow, lo: cur.lo - ad)
-            di += 1_u64
-          end
-          d = di
-          r = cur.lo
-        end
+        # Compute (r * 10) / ad and (r * 10) % ad natively in 128-bit hardware (`DIVQ` since r < ad)
+        prod128 = r.to_u128 * 10_u128
+        (d, rem_next) = prod128.div_rem_u64(ad)
+        r = rem_next
         q10 = q * 10_u64
         if q10 > max_mag - d
           return Err(DecimalError::Overflow)
@@ -656,7 +587,7 @@ impl Decimal
     Ok(Decimal.new(mantissa: final_q, scale: ts))
   end
 
-  # Overflow-free exact comparison using 128-bit scaled magnitudes.
+  # Overflow-free exact comparison using native 128-bit scaled magnitudes.
   pub def compare(other: Decimal) -> Int64
     if @mantissa == 0 && other.mantissa == 0
       return 0
@@ -671,9 +602,9 @@ impl Decimal
     sb = clamp_scale(other.scale)
     fa = if sb > sa then pow10(sb - sa).to_u64 else 1_u64 end
     fb = if sa > sb then pow10(sa - sb).to_u64 else 1_u64 end
-    wa = u64_mul_wide(abs_u64(@mantissa), fa)
-    wb = u64_mul_wide(abs_u64(other.mantissa), fb)
-    c = u128_cmp(wa, wb)
+    wa = abs_u64(@mantissa).to_u128 * fa.to_u128
+    wb = abs_u64(other.mantissa).to_u128 * fb.to_u128
+    c = if wa < wb then -1 elsif wa > wb then 1 else 0 end
     if @mantissa < 0 then -c else c end
   end
 
@@ -766,6 +697,6 @@ impl Decimal
 end
 
 # Module-level convenience wrapper
-pub def parse(s: Str) -> Result[Decimal, DecimalError]
+pub def parse(s: StrView) -> Result[Decimal, DecimalError]
   Decimal.parse(s)
 end

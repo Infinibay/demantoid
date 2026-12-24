@@ -265,13 +265,12 @@ def main -> Int64
   assert crypto.hmac_sha256_hex("Jefe".bytes, "what do ya want for nothing?".bytes) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
 
   # RFC 4231 HMAC-SHA256 Test Case 6 (key > 64 bytes: 131 bytes of 0xaa)
-  kbuf = StringBuf.with_capacity(131)
+  mut key_tc6 = String.with_capacity(131)
   ki = 0
   while ki < 131
-    kbuf.push_byte!(0xaa_u8)
+    key_tc6.push_byte!(0xaa_u8)
     ki += 1
   end
-  key_tc6 = kbuf.freeze
   assert crypto.hmac_sha256_hex(key_tc6.bytes, "Test Using Larger Than Block-Size Key - Hash Key First".bytes) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
   puts "  std.crypto:         PASS (NIST SHA-256 + RFC 4231 HMAC-SHA256 verified)"
 

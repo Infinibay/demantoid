@@ -1,6 +1,6 @@
 # Demantoid Standard Library Reference (`std/` — 63 Hierarchical Modules)
 
-Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> as alias`). Prefer module-qualified calls (e.g. `json.parse(...)`, `array.chunks(...)`, `iter.range_iter(...)`). Builtins available without import include `String`, `Str`, `StringBuf`, `Bytes`, `Array[T]`, `FixedArray[T, N]`, `Vec[T, N]` (`u8x16`..`f64x4`), `Int128`/`UInt128`, `Float16`/`BFloat16`, `Pool[T]`, `Handle[T]`, `Option[T]`, `Result[T, E]`, `File.*`, `Env.*`, `Clock.*`, `Math.*`, `Bits.*`, `Cpu.*`, `Mem.*`, `Atomic.*`, `CryptoHw.*`, `Ffi.*`, `puts`, and `assert`.
+Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> as alias`). Prefer module-qualified calls (e.g. `json.parse(...)`, `array.chunks(...)`, `iter.range_iter(...)`). Builtins available without import include `String` (owned, 24B/12B COW+SSO, mutable under `mut` via `String.new`/`String.with_capacity(n)`/`<<`/`push!`/`push_str!`/`push_byte!`/`push_char!`/`clear!`/`reserve!`/`truncate!`), `StrView` (16B/8B `Copy` 2nd-class borrowed view), `Bytes`, `Array[T]`, `FixedArray[T, N]`, `Vec[T, N]` (`u8x16`..`f64x4`), `Int128`/`UInt128`, `Float16`/`BFloat16`, `Pool[T]`, `Handle[T]`, `Option[T]`, `Result[T, E]`, `File.*`, `Env.*`, `Clock.*`, `Math.*`, `Bits.*`, `Cpu.*`, `Mem.*`, `Atomic.*`, `CryptoHw.*`, `Ffi.*`, `puts`, and `assert`.
 
 45 of the 63 `std/` modules carry formally verified kernels proved by the native pure-Rust Demantoid verifier (**319+ non-trivial theorems**).
 
@@ -8,7 +8,7 @@ Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> 
 
 ## 1. Root Modules (3)
 - **`std.prelude`** (`no_alloc`-clean, formally verified):
-  - Core traits: `Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error` + primitive impls (`Int64`, `Float64`, `String`, `Str`, `Bytes`, `Bool`).
+  - Core traits: `Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error` + primitive impls (`Int64`, `Float64`, `String`, `StrView`, `Bytes`, `Bool`). `String.clone` is O(1) ARC.
   - Verified predicates: `even?`, `odd?`, `positive?`, `negative?`, `zero?`, `nonzero?`, `between?`, `in_range?`, `divisible_by?`.
 - **`std.error`**: Portable structured errors (`IoError`, `ParseError` with line/column, `CryptoError`, `TlsError`, `DbError`).
 - **`std.test`**: Native test assertions (`eq!`, `ne!`, `approx!`, `ok!`, `err!`) and `BenchTimer`.
@@ -32,7 +32,7 @@ Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> 
   - **`trait Enumerable[T]`** (default zero-GC methods over `def each` + `yield`): `each_with_index`, `to_a`, `first`, `map`, `select`, `reject`, `reduce`, `inject`, `find`, `any?`, `all?`, `none?`, `count`, `count_if`, `take`, `drop`, `flat_map`, `min_by`, `max_by`.
   - Concrete iterators: `RangeIter` (`range_iter`, `range_iter_step`), `ArrayIter[T]` (`array_iter`).
   - Zero-alloc lazy iterator adapters (implement `Iterator` + `Enumerable`): `TakeIter`, `DropIter`, `StepByIter`, `ZipIter`, `EnumerateIter` (`take_iter`, `drop_iter`, `step_by_iter`, `zip_iter`, `enumerate_iter`).
-- **`std.col.map`** (formally verified): Generic open-addressing `Map[K: Hashable + Equatable, V]` with `.iter -> MapIter[K, V]` and `Enumerable[(K, V)]` (`for (k, v) in map`), plus `tally` and `group_by`.
+- **`std.col.map`** (formally verified): Generic open-addressing `Map[K: Hashable + Equatable, V]` with heterogeneous `StrView` lookups on `Map[String, V]` (`m[key_view]`, `m.get(key_view)`, `key_view in m`), `.iter -> MapIter[K, V]`, and `Enumerable[(K, V)]` (`for (k, v) in map`), plus `tally` and `group_by`.
 - **`std.col.set`**: Generic `Set[T: Hashable + Equatable]` with `.iter -> SetIter[T]`, `Enumerable[T]`, and set algebra (`union`, `intersection`, `difference`, `subset?`).
 - **`std.col.deque`** (formally verified): Generic `Deque[T]` (with `.iter -> DequeIter[T]` and `Enumerable[T]`), `BinaryHeap[T: Comparable]`, `LruCache[K, V]`, `BitVec`, `UnionFind`.
 - **`std.col.array`**: Generic array helpers including **`chunks[T]`**, **`windows[T]`**, **`flatten[T]`**, `uniq`, `zip`, `join`, `fill`, `slice`, `concat`, `reverse_copy`.
@@ -42,8 +42,8 @@ Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> 
 ---
 
 ## 4. `std.text.*` — Strings, Unicode, Formatting, Regex & Glob (5 modules)
-- **`std.text.string`** (formally verified): Verified ASCII predicates/case ops + Ruby string helpers (`split`, `lines`, `words`, `replace`, `ljust`, `rjust`, `center`, `chomp`, `truncate`, `snake_case`, `kebab_case`, `camel_case`).
-- **`std.text.unicode`** (formally verified): RFC 3629 UTF-8 decoding, full case folding (Latin/Greek/Cyrillic), NFC/NFD normalization, grapheme clusters.
+- **`std.text.string`** (formally verified): Verified ASCII predicates/case ops + 29 Ruby string methods attached directly via `extend StrView` (auto-dispatched on `String` too, alongside module functions): `split`, `split_char`, `lines`, `words`, `replace`, `replace_first`, `repeat`, `chomp`, `lstrip`, `rstrip`, `ljust`, `rjust`, `center`, `truncate`, `reverse`, `snake_case`, `kebab_case`, `camel_case`, `pascal_case`, `title_case`, `indent`, `dedent`, `count_char`, `count_substr`, `before_char`, `after_char`, `before_last`, `after_last`, `first_word`. Built-in string ops: `.byte_len`/`.len`/`.size -> Int64`, `s[i] -> UInt8`, `s[a...b]`/`.slice_bytes(a, b) -> StrView`, `.find`/`.rfind`/`.find_char`/`.rfind_char -> Option[Int64]`, `.take_chars`.
+- **`std.text.unicode`** (formally verified): RFC 3629 UTF-8 decoding, full case folding (Latin/Greek/Cyrillic), plus 8 `extend StrView` methods (auto-dispatched on `String` too): `valid_utf8?`, `char_count`, `display_width`, `graphemes`, `grapheme_count`, `codepoints`, `normalize_nfc`, `normalize_nfd`.
 - **`std.text.fmt`** (formally verified): Unicode display-width-aware padding, banners, and formatting helpers.
 - **`std.text.regex`** (formally verified): Linear-time Thompson NFA regex engine returning `ParseError` on invalid patterns.
 - **`std.text.glob`**: ReDoS-free iterative `glob_match?` (`*`, `?`, `[a-z]`, `[!a-z]`, `**`) and `glob_filter`.
@@ -54,7 +54,7 @@ Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> 
 - **`std.io`** (formally verified): Composable `Reader`, `Writer`, `Seeker` traits + `BufReader[R]`, `BufWriter[W]`, `Cursor`.
 - **`std.io.bytes`** (formally verified): Zero-copy `Bytes` search/compare/hexdump + `ByteBuf` (`.as_bytes` zero-copy) + LEB128 varints.
 - **`std.io.fs`** (formally verified): RAII `File`, `read_string`, `write_string`, directory traversal, metadata, `IoError`.
-- **`std.io.path`** (formally verified): Zero-copy `Str` path ops (`join`, `dirname`, `basename`, `extname`, `stem`, `normalize`) + formally verified path-traversal guards.
+- **`std.io.path`** (formally verified): Zero-copy `StrView` path ops (`join`, `dirname`, `basename`, `extname`, `stem`, `normalize`) + formally verified path-traversal guards.
 - **`std.io.compress`** (formally verified): DEFLATE (with Dynamic Huffman), Gzip, Zlib, LZ4, and zip-slip-hardened POSIX TAR/TAR.GZ.
 
 ---
@@ -67,7 +67,7 @@ Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> 
 - **`std.os.cli`** (formally verified): `CliSpec` declarative flag/option/subcommand parser + typo suggestions.
 - **`std.os.term`** (formally verified): ANSI styling, verified `progress_bar`, UTF-8 `TableBuilder`.
 - **`std.os.log`**: Structured plain/JSON `Logger` over `Writer`.
-- **`std.os.ffi`**: Safe C FFI helpers (`null`, `null?`, `from_cstr`, `cstr_len`, `alloc`, `free`).
+- **`std.os.ffi`**: Safe C FFI helpers (`ffi.CStr`, `null`, `null?`, `from_cstr`, `cstr_len`, `alloc`, `free`; call `.as_cstr -> ffi.CStr` only on owned `String`).
 
 ---
 
@@ -114,3 +114,7 @@ Import modules via `import std.<domain>.<name>` (or `import std.<domain>.<name> 
 - **`std.math.bigint`** (formally verified): Arbitrary-precision `BigInt` with verified limb carry/borrow kernels.
 - **`std.math.stats`** (formally verified): `WelfordStats`, `Summary5`, `LinearFit`, OLS, Welch, quantiles, histograms.
 - **`std.math.linalg`** (formally verified): SIMD-accelerated `Matrix` (`Vec4f64`), LU/QR/Cholesky, FFT, ML activations.
+
+## GPU & ML (`std.gpu` · `std.ml` — 2 verified modules)
+- **`std.gpu`** (formally verified): Vendor-neutral GPU runtime HAL (`dlopen` CUDA / ROCm / Intel Level Zero + CPU fallback), capability queries (`available?`, `device_count`, `device_name -> String`, `backend_name -> String`, `vram_bytes`, `subgroup_size`, `capability_mask`, `has_capability?(cap: StrView)`, `sync!`), RAII VRAM buffers (`GpuBufF32`, `GpuBufI32` with `.zeros`, `.from_array`, `.to_array`, `.zero!`, `impl Drop`), verified `grid_1d_for_256`, and OCP FP8/FP4x2 codecs (`to_fp8_e4m3`, `from_fp8_e4m3`, `to_fp8_e5m2`, `from_fp8_e5m2`, `to_fp4`, `from_fp4`, `pack_fp4x2`, `unpack_fp4x2_lo`, `unpack_fp4x2_hi`).
+- **`std.ml`** (formally verified — 27 theorems): Ready-to-use GPU-accelerated LLM building blocks — activations (`silu`, `gelu`, `relu`, `relu2`, `quick_gelu`, `swiglu`, `geglu`, `softcap`), `matmul`, `rms_norm`, `layer_norm`, `softmax`, `rope_apply!`, `argmax`, `adamw_step!`, verified `gqa_kv_head`, and `quantize_fp8_e4m3`/`dequantize_fp8_e4m3`/`quantize_fp4x2`/`dequantize_fp4x2`.

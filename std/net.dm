@@ -17,20 +17,20 @@ import std.io
 # ============================================================
 
 extern_spec("dm_rt")
-  def net_rt_tcp_listen(host: Str, port: Int32, backlog: Int32) -> Int32 as "dm_net_tcp_listen"
+  def net_rt_tcp_listen(host: StrView, port: Int32, backlog: Int32) -> Int32 as "dm_net_tcp_listen"
   def net_rt_tcp_accept(listen_fd: Int32, mut out_ip: String, mut out_port: Int32) -> Int32 as "dm_net_tcp_accept"
-  def net_rt_tcp_connect(host: Str, port: Int32, timeout_ms: Int32) -> Int32 as "dm_net_tcp_connect"
+  def net_rt_tcp_connect(host: StrView, port: Int32, timeout_ms: Int32) -> Int32 as "dm_net_tcp_connect"
   def net_rt_tcp_local_port(fd: Int32) -> Int32 as "dm_net_tcp_local_port"
   def net_rt_set_nodelay(fd: Int32, on: Int32) -> Int32 as "dm_net_set_nodelay"
   def net_rt_set_timeouts(fd: Int32, read_ms: Int32, write_ms: Int32) -> Int32 as "dm_net_set_timeouts"
   def net_rt_set_nonblocking(fd: Int32, enable: Int32) -> Int32 as "dm_net_set_nonblocking"
   def net_rt_set_keepalive(fd: Int32, enable: Int32) -> Int32 as "dm_net_set_keepalive"
   def net_rt_shutdown(fd: Int32, how: Int32) -> Int32 as "dm_net_shutdown"
-  def net_rt_udp_bind(host: Str, port: Int32) -> Int32 as "dm_net_udp_bind"
-  def net_rt_udp_send_to(fd: Int32, buf: RawPtr, len: Int64, host: Str, port: Int32) -> Int64 as "dm_net_udp_send_to"
+  def net_rt_udp_bind(host: StrView, port: Int32) -> Int32 as "dm_net_udp_bind"
+  def net_rt_udp_send_to(fd: Int32, buf: RawPtr, len: Int64, host: StrView, port: Int32) -> Int64 as "dm_net_udp_send_to"
   def net_rt_udp_recv_from(fd: Int32, buf: RawPtr, cap: Int64, mut out_ip: String, mut out_port: Int32) -> Int64 as "dm_net_udp_recv_from"
-  def net_rt_unix_listen(path: Str, backlog: Int32) -> Int32 as "dm_net_unix_listen"
-  def net_rt_unix_connect(path: Str) -> Int32 as "dm_net_unix_connect"
+  def net_rt_unix_listen(path: StrView, backlog: Int32) -> Int32 as "dm_net_unix_listen"
+  def net_rt_unix_connect(path: StrView) -> Int32 as "dm_net_unix_connect"
   def net_rt_unix_accept(listen_fd: Int32) -> Int32 as "dm_net_unix_accept"
   def net_rt_close(fd: Int32) -> Int32 as "dm_net_close"
   def net_rt_read(fd: Int32, buf: RawPtr, len: Int64) -> Int64 as "dm_net_read"
@@ -115,25 +115,25 @@ end
 # 3. Private Error & Formatting Helpers
 # ============================================================
 
-def io_err_i32(rc: Int32, ctx: Str) -> IoError
+def io_err_i32(rc: Int32, ctx: StrView) -> IoError
   IoError.from_errno_ctx(rc, ctx)
 end
 
-def io_err_i64(rc: Int64, ctx: Str) -> IoError
+def io_err_i64(rc: Int64, ctx: StrView) -> IoError
   code: Int32 = rc
   IoError.from_errno_ctx(code, ctx)
 end
 
-def format_peer_addr(ip: Str, port: Int64) -> String
-  if ip.index_of(':') >= 0 && !ip.starts_with?("[")
+def format_peer_addr(ip: StrView, port: Int64) -> String
+  if ip.find_char(':').some? && !ip.starts_with?("[")
     "[#{ip}]:#{port}"
   else
     "#{ip}:#{port}"
   end
 end
 
-def parse_octet(s: Str) -> Int64
-  len = s.size.to_int
+def parse_octet(s: StrView) -> Int64
+  len = s.size
   return -1 if len == 0 || len > 3
   return -1 if len > 1 && s.byte_at(0) == 48_u8
   acc = 0
@@ -147,8 +147,8 @@ def parse_octet(s: Str) -> Int64
   if acc >= 0 && acc <= 255 then acc else -1 end
 end
 
-def parse_hex_u16(s: Str) -> Int64
-  len = s.size.to_int
+def parse_hex_u16(s: StrView) -> Int64
+  len = s.size
   return -1 if len == 0 || len > 4
   acc = 0
   i = 0
@@ -170,7 +170,7 @@ def parse_hex_u16(s: Str) -> Int64
   acc
 end
 
-def push_hex_u16!(mut sb: StringBuf, v: UInt16)
+def push_hex_u16!(mut sb: String, v: UInt16)
   n = v.to_i64
   if n == 0
     sb.push_byte!(48_u8)
@@ -229,8 +229,8 @@ impl Ipv4Addr
     Ipv4Addr.new(a: 0_u8, b: 0_u8, c: 0_u8, d: 0_u8)
   end
 
-  pub def parse(s: Str) -> Result[Ipv4Addr, ParseError]
-    len = s.size.to_int
+  pub def parse(s: StrView) -> Result[Ipv4Addr, ParseError]
+    len = s.size
     return Err(ParseError.at(0, "empty IPv4 address")) if len == 0
     o0: UInt8 = 0_u8
     o1: UInt8 = 0_u8
@@ -243,21 +243,22 @@ impl Ipv4Addr
         return Err(ParseError.at(pos, "invalid IPv4 address: too few octets"))
       end
       rest = s.slice(pos, len)
-      dot = rest.index_of('.')
+      dot = rest.find_char('.')
       v = -1
       if idx < 3
-        if dot < 0
+        if d = dot
+          seg = rest.slice(0, d)
+          v = parse_octet(seg)
+          if v < 0
+            return Err(ParseError.at(pos, "invalid IPv4 octet"))
+          end
+          pos = pos + d + 1
+        else
           return Err(ParseError.at(pos, "invalid IPv4 address: missing dot"))
         end
-        seg = rest.slice(0, dot)
-        v = parse_octet(seg)
-        if v < 0
-          return Err(ParseError.at(pos, "invalid IPv4 octet"))
-        end
-        pos = pos + dot + 1
       else
-        if dot >= 0
-          return Err(ParseError.at(pos + dot, "invalid IPv4 address: too many octets"))
+        if d = dot
+          return Err(ParseError.at(pos + d, "invalid IPv4 address: too many octets"))
         end
         v = parse_octet(rest)
         if v < 0
@@ -377,7 +378,7 @@ impl Printable for Ipv6Addr
       best_len = 0
     end
 
-    sb = StringBuf.with_capacity(40)
+    mut sb = String.with_capacity(40)
     i = 0
     while i < 8
       if i == best_start
@@ -391,23 +392,23 @@ impl Printable for Ipv6Addr
       push_hex_u16!(mut sb, @segments[i])
       i += 1
     end
-    sb.freeze
+    sb
   end
 end
 
-def parse_ipv6_groups(part: Str, mut out: Array[UInt16], base_off: Int64) -> Result[Unit, ParseError]
-  len = part.size.to_int
+def parse_ipv6_groups(part: StrView, mut out: Array[UInt16], base_off: Int64) -> Result[Unit, ParseError]
+  len = part.size
   return Ok(Unit) if len == 0
   pos = 0
   while pos < len
     rest = part.slice(pos, len)
-    colon = rest.index_of(':')
-    seg = if colon < 0 then rest else rest.slice(0, colon) end
+    colon = rest.find_char(':')
+    seg = if c = colon then rest.slice(0, c) else rest end
     if seg.empty?
       return Err(ParseError.at(base_off + pos, "invalid IPv6 address: empty group"))
     end
     # Allow IPv4-embedded trailing segment (e.g. ::ffff:192.0.2.128)
-    if colon < 0 && seg.index_of('.') >= 0
+    if colon.none? && seg.find_char('.').some?
       v4 = try Ipv4Addr.parse(seg)
       hi = ((v4.a.to_u16 << 8_u16) | v4.b.to_u16)
       lo = ((v4.c.to_u16 << 8_u16) | v4.d.to_u16)
@@ -420,11 +421,14 @@ def parse_ipv6_groups(part: Str, mut out: Array[UInt16], base_off: Int64) -> Res
       return Err(ParseError.at(base_off + pos, "invalid IPv6 hex group"))
     end
     out.push!(v.to_u16)
-    break if colon < 0
-    if pos + colon + 1 == len
-      return Err(ParseError.at(base_off + pos + colon, "invalid IPv6 address: trailing ':'"))
+    if c = colon
+      if pos + c + 1 == len
+        return Err(ParseError.at(base_off + pos + c, "invalid IPv6 address: trailing ':'"))
+      end
+      pos = pos + c + 1
+    else
+      break
     end
-    pos = pos + colon + 1
   end
   Ok(Unit)
 end
@@ -458,22 +462,21 @@ impl Ipv6Addr
     Ipv6Addr.new(segments: segs)
   end
 
-  pub def parse(s: Str) -> Result[Ipv6Addr, ParseError]
-    len = s.size.to_int
+  pub def parse(s: StrView) -> Result[Ipv6Addr, ParseError]
+    len = s.size
     return Err(ParseError.at(0, "empty IPv6 address")) if len == 0
     segs: FixedArray[UInt16, 8] = FixedArray.filled(0_u16)
 
-    dc = s.index_of_str("::")
-    if dc >= 0
+    if dc = s.find("::")
       # Reject more than one "::"
       after_dc = s.slice(dc + 2, len)
-      if after_dc.index_of_str("::") >= 0
+      if after_dc.find("::").some?
         return Err(ParseError.at(dc + 2, "invalid IPv6 address: multiple '::' compressions"))
       end
       left_part = s.slice(0, dc)
       right_part = after_dc
       # Reject leading/trailing single colon adjacent to :: (e.g. ":::1")
-      if !left_part.empty? && left_part.byte_at(left_part.size.to_int - 1) == 58_u8
+      if !left_part.empty? && left_part.byte_at(left_part.size - 1) == 58_u8
         return Err(ParseError.at(dc, "invalid IPv6 address: ':::'"))
       end
       if !right_part.empty? && right_part.byte_at(0) == 58_u8
@@ -542,8 +545,8 @@ end
 
 pub enum IpAddr = V4(Ipv4Addr) | V6(Ipv6Addr)
 
-pub def parse_ip(s: Str) -> Result[IpAddr, ParseError]
-  if s.index_of(':') >= 0
+pub def parse_ip(s: StrView) -> Result[IpAddr, ParseError]
+  if s.find_char(':').some?
     v6 = try Ipv6Addr.parse(s)
     Ok(IpAddr::V6(v6))
   else
@@ -608,22 +611,22 @@ end
 
 impl Printable for SocketAddr
   pub def to_s -> String
-    format_peer_addr(@host.as_str, @port)
+    format_peer_addr(@host, @port)
   end
 end
 
 impl SocketAddr
-  pub def of(host: Str, port: Int64) -> SocketAddr
+  pub def of(host: StrView, port: Int64) -> SocketAddr
     SocketAddr.new(host: host.to_string, port: port)
   end
 
-  pub def parse(s: Str) -> Result[SocketAddr, ParseError]
-    len = s.size.to_int
+  pub def parse(s: StrView) -> Result[SocketAddr, ParseError]
+    len = s.size
     return Err(ParseError.at(0, "empty socket address")) if len == 0
-    host_s = ""
-    port_s = ""
+    host_s = String.new
+    port_s = String.new
     if s.byte_at(0) == 91_u8
-      rb = s.index_of(']')
+      rb = s.find_char(']').unwrap_or(-1)
       if rb < 0 || rb + 2 >= len || s.byte_at(rb + 1) != 58_u8
         return Err(ParseError.at(0, "invalid bracketed IPv6 socket address"))
       end
@@ -632,26 +635,25 @@ impl SocketAddr
       host_s = inner.to_string
       port_s = s.slice(rb + 2, len).to_string
     else
-      colon = s.rindex_of(':')
+      colon = s.rfind_char(':').unwrap_or(-1)
       if colon <= 0 || colon + 1 >= len
         return Err(ParseError.at(0, "invalid socket address: expected host:port"))
       end
       raw_h = s.slice(0, colon)
-      if raw_h.index_of(':') >= 0
+      if raw_h.find_char(':').some?
         return Err(ParseError.at(colon, "unbracketed IPv6 address requires [host]:port"))
       end
       host_s = raw_h.to_string
       port_s = s.slice(colon + 1, len).to_string
     end
-    ps = port_s.as_str
-    plen = ps.size.to_int
+    plen = port_s.size
     if plen == 0 || plen > 5
       return Err(ParseError.at(len - plen, "invalid port in socket address"))
     end
     p = 0
     i = 0
     while i < plen
-      b = ps.byte_at(i)
+      b = port_s.byte_at(i)
       if b < 48_u8 || b > 57_u8
         return Err(ParseError.at(len - plen + i, "non-numeric port in socket address"))
       end
@@ -738,11 +740,11 @@ impl Writer for TcpStream
 end
 
 impl TcpStream
-  pub def connect(host: Str, port: Int64) -> Result[TcpStream, IoError]
+  pub def connect(host: StrView, port: Int64) -> Result[TcpStream, IoError]
     TcpStream.connect_timeout(host, port, 0)
   end
 
-  pub def connect_timeout(host: Str, port: Int64, timeout_ms: Int64) -> Result[TcpStream, IoError]
+  pub def connect_timeout(host: StrView, port: Int64, timeout_ms: Int64) -> Result[TcpStream, IoError]
     if !valid_port?(port) || port == 0
       return Err(IoError.invalid("tcp connect: invalid port #{port}"))
     end
@@ -819,13 +821,13 @@ impl TcpStream
     raw = try read_all!
     n = raw.size.to_i64
     return Ok("") if n == 0
-    sb = StringBuf.with_capacity(raw.size)
+    mut sb = String.with_capacity(n)
     i = 0
     while i < n
       sb.push_byte!(raw[i])
       i += 1
     end
-    Ok(sb.freeze)
+    Ok(sb)
   end
 
   pub def write_all!(data: Bytes) -> Result[Unit, IoError]
@@ -844,7 +846,7 @@ impl TcpStream
     Ok(Unit)
   end
 
-  pub def write_all_str!(s: Str) -> Result[Unit, IoError]
+  pub def write_all_str!(s: StrView) -> Result[Unit, IoError]
     write_all!(s.as_bytes)
   end
 
@@ -939,11 +941,11 @@ impl Drop for TcpListener
 end
 
 impl TcpListener
-  pub def bind(host: Str, port: Int64) -> Result[TcpListener, IoError]
+  pub def bind(host: StrView, port: Int64) -> Result[TcpListener, IoError]
     TcpListener.bind_backlog(host, port, 128)
   end
 
-  pub def bind_backlog(host: Str, port: Int64, backlog: Int64) -> Result[TcpListener, IoError]
+  pub def bind_backlog(host: StrView, port: Int64, backlog: Int64) -> Result[TcpListener, IoError]
     if !valid_port?(port)
       return Err(IoError.invalid("tcp bind: invalid port #{port}"))
     end
@@ -971,7 +973,7 @@ impl TcpListener
 
   pub def accept! -> Result[(TcpStream, String), IoError]
     return Err(IoError.invalid("tcp accept on closed listener")) if @fd < 0_i32
-    peer_ip = ""
+    mut peer_ip = String.new
     peer_port: Int32 = 0_i32
     cfd = trusted(reason: "dm_net_tcp_accept accepts a client socket and populates peer_ip and peer_port") do
       dm_rt.net_rt_tcp_accept(@fd, mut peer_ip, mut peer_port)
@@ -979,7 +981,7 @@ impl TcpListener
     if cfd < 0_i32
       return Err(io_err_i32(cfd, "tcp accept"))
     end
-    peer = format_peer_addr(peer_ip.as_str, peer_port.to_i64)
+    peer = format_peer_addr(peer_ip, peer_port.to_i64)
     Ok((TcpStream.new(fd: cfd), peer))
   end
 
@@ -1045,7 +1047,7 @@ impl Drop for UdpSocket
 end
 
 impl UdpSocket
-  pub def bind(host: Str, port: Int64) -> Result[UdpSocket, IoError]
+  pub def bind(host: StrView, port: Int64) -> Result[UdpSocket, IoError]
     if !valid_port?(port)
       return Err(IoError.invalid("udp bind: invalid port #{port}"))
     end
@@ -1070,7 +1072,7 @@ impl UdpSocket
     Ok(p.to_i64)
   end
 
-  pub def send_to!(data: Bytes, host: Str, port: Int64) -> Result[Int64, IoError]
+  pub def send_to!(data: Bytes, host: StrView, port: Int64) -> Result[Int64, IoError]
     return Err(IoError.invalid("udp send_to on closed socket")) if @fd < 0_i32
     if !valid_port?(port) || port == 0
       return Err(IoError.invalid("udp send_to: invalid port #{port}"))
@@ -1090,7 +1092,7 @@ impl UdpSocket
     cap = if max_len <= 0 then 1 else max_len end
     buf = Array[UInt8].with_capacity(cap.to_size)
     buf.resize!(cap.to_size)
-    peer_ip = ""
+    mut peer_ip = String.new
     peer_port: Int32 = 0_i32
     n = trusted(reason: "buf is resized to cap bytes for dm_net_udp_recv_from") do
       dm_rt.net_rt_udp_recv_from(@fd, buf.as_mut_ptr, cap, mut peer_ip, mut peer_port)
@@ -1099,7 +1101,7 @@ impl UdpSocket
       return Err(io_err_i64(n, "udp recv_from"))
     end
     buf.resize!(n.to_size)
-    peer = format_peer_addr(peer_ip.as_str, peer_port.to_i64)
+    peer = format_peer_addr(peer_ip, peer_port.to_i64)
     Ok((take buf, peer))
   end
 
@@ -1207,7 +1209,7 @@ impl Writer for UnixStream
 end
 
 impl UnixStream
-  pub def connect(path: Str) -> Result[UnixStream, IoError]
+  pub def connect(path: StrView) -> Result[UnixStream, IoError]
     fd = trusted(reason: "dm_net_unix_connect connects to a POSIX AF_UNIX stream socket") do
       dm_rt.net_rt_unix_connect(path)
     end
@@ -1241,13 +1243,13 @@ impl UnixStream
     raw = try read_all!
     n = raw.size.to_i64
     return Ok("") if n == 0
-    sb = StringBuf.with_capacity(raw.size)
+    mut sb = String.with_capacity(n)
     i = 0
     while i < n
       sb.push_byte!(raw[i])
       i += 1
     end
-    Ok(sb.freeze)
+    Ok(sb)
   end
 
   pub def write_all!(data: Bytes) -> Result[Unit, IoError]
@@ -1325,7 +1327,7 @@ impl Drop for UnixListener
 end
 
 impl UnixListener
-  pub def bind(path: Str) -> Result[UnixListener, IoError]
+  pub def bind(path: StrView) -> Result[UnixListener, IoError]
     fd = trusted(reason: "dm_net_unix_listen binds and listens on a POSIX AF_UNIX stream socket") do
       dm_rt.net_rt_unix_listen(path, 128_i32)
     end

@@ -5,8 +5,7 @@ use std::io::{self, BufRead, Read, Write};
 
 use crate::math::format_f64_g6;
 use crate::string::{
-    dm_rt_strbuf_push_byte, dm_strbuf_drop, dm_strbuf_freeze, dm_strbuf_new, dm_strbuf_push_str,
-    dm_strbuf_with_capacity, dm_string_from_static, DmStr, DmString,
+    dm_rt_string_push_str, dm_string_from_rust_bytes, dm_string_from_static, DmStr, DmString,
 };
 
 #[no_mangle]
@@ -139,16 +138,10 @@ pub unsafe extern "C" fn dm_rt_stdin_read_line(out: *mut DmString) -> i32 {
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    let mut buf = dm_strbuf_new();
-    for &b in &line {
-        dm_rt_strbuf_push_byte(&mut buf, b);
-    }
-    let res_len = buf.len;
     if !out.is_null() {
-        *out = dm_strbuf_freeze(&mut buf);
-    } else {
-        dm_strbuf_drop(&mut buf);
+        *out = dm_string_from_rust_bytes(&line);
     }
+    let res_len = line.len();
     if res_len > i32::MAX as usize {
         i32::MAX
     } else {
@@ -158,29 +151,27 @@ pub unsafe extern "C" fn dm_rt_stdin_read_line(out: *mut DmString) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_rt_stdin_read_all(out: *mut DmString) {
-    let mut buf = dm_strbuf_with_capacity(4096);
+    let mut s = DmString::empty();
     let mut chunk = [0u8; 4096];
     let mut stdin = io::stdin().lock();
     loop {
         match stdin.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                dm_strbuf_push_str(
-                    &mut buf,
-                    DmStr {
+                if !out.is_null() {
+                    let view = DmStr {
                         ptr: chunk.as_ptr(),
                         len: n,
-                    },
-                );
+                    };
+                    dm_rt_string_push_str(&mut s, &view);
+                }
             }
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
     if !out.is_null() {
-        *out = dm_strbuf_freeze(&mut buf);
-    } else {
-        dm_strbuf_drop(&mut buf);
+        *out = s;
     }
 }
 

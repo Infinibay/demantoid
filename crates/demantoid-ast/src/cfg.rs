@@ -560,10 +560,18 @@ fn filter_expr(expr: &mut Expr, ctx: &CfgContext) {
                 filter_stmts(stmts, ctx);
             }
         }
-        ExprKind::TrustedBlock { body, .. } | ExprKind::SaturatingBlock { body } => {
+        ExprKind::TrustedBlock { body, .. }
+        | ExprKind::SaturatingBlock { body }
+        | ExprKind::FastMathBlock { body } => {
             filter_stmts(body, ctx);
         }
         ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                filter_stmts(&mut arm.body, ctx);
+            }
+            filter_stmts(fallback, ctx);
+        }
+        ExprKind::DispatchGpu { arms, fallback } => {
             for arm in arms {
                 filter_stmts(&mut arm.body, ctx);
             }

@@ -54,12 +54,10 @@ end
 # ============================================================
 
 def next_pow2_cap(n: Int64) -> Int64
-  cap = 16
-  target = if n <= 16 then 16 else n end
-  while cap < target && cap < 1073741824
-    cap = cap * 2
-  end
-  cap
+  return 16 if n <= 16
+  return 1073741824 if n >= 1073741824
+  lz = Bits.clz((n - 1).to_u64)
+  (1_u64 << (64_u64 - lz)).to_i64
 end
 
 # ============================================================

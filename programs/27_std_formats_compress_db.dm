@@ -28,13 +28,13 @@ import std.os.time
 import std.os.log
 
 def arr_to_str(arr: Array[UInt8]) -> String
-  sb = StringBuf.with_capacity(arr.size)
+  mut sb = String.with_capacity(arr.size.to_int)
   i = 0
   while i < arr.size.to_int
     sb.push_byte!(arr[i])
     i += 1
   end
-  sb.freeze
+  sb
 end
 
 def bytes_eq?(a: Array[UInt8], b: Array[UInt8]) -> Bool
@@ -52,13 +52,12 @@ def test_compress_and_targz
   assert compress.deflate_stored_blocks(0) == 1 && compress.deflate_stored_blocks(65536) == 2
   assert compress.tar_pad_size(1) == 511 && compress.tar_aligned_size(100) == 512
 
-  sb = StringBuf.with_capacity(512_u64)
+  mut payload_str = String.with_capacity(512)
   r = 0
   while r < 20
-    sb << "Demantoid zero-GC verified systems language! "
+    payload_str << "Demantoid zero-GC verified systems language! "
     r += 1
   end
-  payload_str = sb.freeze
   payload = payload_str.as_bytes.to_array
 
   # 1. RLE
@@ -124,7 +123,7 @@ end
 def test_unified_value_arena_json_toml_yaml
   # --- A. JSON into unified ValueArena + ParseError line/col + RFC 6901 Pointer ---
   emoji = json.unescape("\"\\uD83D\\uDE00\"")
-  assert emoji.size == 4_u64 && emoji.byte_at(0) == 0xF0_u8 && emoji.byte_at(3) == 0x80_u8
+  assert emoji.size == 4 && emoji.byte_at(0) == 0xF0_u8 && emoji.byte_at(3) == 0x80_u8
 
   sample = "{\"users\":[{\"name\":\"Ada\",\"role\":\"admin\"},{\"name\":\"Bob\",\"role\":\"dev\"}],\"a/b\":{\"c~d\":123}}"
   pretty = json.pretty(sample, 2)
@@ -182,12 +181,11 @@ end
 
 def test_csv_and_envfile
   # CSV with UTF-8 BOM & semicolon delimiter + generic Writer output
-  bom_buf = StringBuf.new
-  bom_buf.push_byte!(0xEF_u8)
-  bom_buf.push_byte!(0xBB_u8)
-  bom_buf.push_byte!(0xBF_u8)
-  bom_buf << "id;city;note\n1;\"Paris; FR\";ok\n2;Berlin;great\n"
-  csv_semi = bom_buf.freeze
+  mut csv_semi = String.new
+  csv_semi.push_byte!(0xEF_u8)
+  csv_semi.push_byte!(0xBB_u8)
+  csv_semi.push_byte!(0xBF_u8)
+  csv_semi << "id;city;note\n1;\"Paris; FR\";ok\n2;Berlin;great\n"
   hdrs = csv.headers_with(csv_semi, 59_u8)
   assert hdrs.size == 3_u64 && hdrs[0] == "id" && hdrs[1] == "city"
   assert csv.cell_with(csv_semi, 1, 1, 59_u8).unwrap == "Paris; FR"
@@ -204,7 +202,7 @@ def test_csv_and_envfile
   # dotenv & INI
   env_src = "HOST=127.0.0.1\nPORT=8080\nDEBUG=true\n"
   emap = envfile.dotenv_parse(env_src).unwrap
-  assert emap.get("HOST".to_string).unwrap == "127.0.0.1"
+  assert emap.get("HOST").unwrap == "127.0.0.1"
   assert envfile.dotenv_get_i64(env_src, "PORT").unwrap == 8080
   assert envfile.dotenv_get_bool?(env_src, "DEBUG")
 
@@ -300,7 +298,7 @@ def test_encoding_time_and_generic_logger
   assert encoding.base64_decode_strict("Zm9").err?
   assert encoding.base64_decode_strict("Zh==").err?
   b64u = encoding.base64url_encode("ab?c/d".as_bytes)
-  assert arr_to_str(encoding.base64url_decode(b64u.as_str).unwrap) == "ab?c/d"
+  assert arr_to_str(encoding.base64url_decode(b64u).unwrap) == "ab?c/d"
 
   # std.os.time
   dt = DateTime.parse_iso8601("2026-04-01T12:30:45Z").unwrap

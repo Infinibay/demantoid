@@ -47,7 +47,7 @@ end
 # 2. Internal Helpers
 # ============================================================
 
-def strip_dashes(name: Str) -> Str
+def strip_dashes(name: StrView) -> StrView
   if name.starts_with?("--")
     name.strip_prefix("--")
   elsif name.starts_with?("-")
@@ -57,9 +57,9 @@ def strip_dashes(name: Str) -> Str
   end
 end
 
-def edit_distance(a: Str, b: Str) -> Int64
-  na = a.size.to_int
-  nb = b.size.to_int
+def edit_distance(a: StrView, b: StrView) -> Int64
+  na = a.size
+  nb = b.size
   return nb if na == 0
   return na if nb == 0
 
@@ -95,8 +95,8 @@ def edit_distance(a: Str, b: Str) -> Int64
   prev[nb]
 end
 
-def parse_strict_i64(s: Str) -> Result[Int64, ParseError]
-  len = s.size.to_int
+def parse_strict_i64(s: StrView) -> Result[Int64, ParseError]
+  len = s.size
   if len == 0
     return Err(ParseError.simple("empty integer value"))
   end
@@ -117,7 +117,7 @@ def parse_strict_i64(s: Str) -> Result[Int64, ParseError]
   Ok(s.to_i64)
 end
 
-def push_spaces!(mut buf: StringBuf, n: Int64)
+def push_spaces!(mut buf: String, n: Int64)
   i = 0
   while i < n
     buf.push_byte!(32_u8)
@@ -125,7 +125,7 @@ def push_spaces!(mut buf: StringBuf, n: Int64)
   end
 end
 
-def find_str(arr: Array[String], key: Str) -> Int64
+def find_str(arr: Array[String], key: StrView) -> Int64
   return -1 if key.empty?
   n = arr.size.to_int
   i = 0
@@ -136,10 +136,10 @@ def find_str(arr: Array[String], key: Str) -> Int64
   -1
 end
 
-def suggest_long(flag_longs: Array[String], opt_longs: Array[String], unknown: Str) -> String
+def suggest_long(flag_longs: Array[String], opt_longs: Array[String], unknown: StrView) -> String
   best_name = ""
   best_dist = 999
-  thresh = suggest_threshold(unknown.size.to_int)
+  thresh = suggest_threshold(unknown.size)
 
   nf = flag_longs.size.to_int
   i = 0
@@ -168,17 +168,17 @@ def suggest_long(flag_longs: Array[String], opt_longs: Array[String], unknown: S
   dh = edit_distance(unknown, "help")
   if dh <= thresh && dh < best_dist
     best_dist = dh
-    best_name = "help".to_string
+    best_name = "help"
   end
   dv = edit_distance(unknown, "version")
   if dv <= thresh && dv < best_dist
     best_dist = dv
-    best_name = "version".to_string
+    best_name = "version"
   end
   best_name
 end
 
-def unknown_long_err(flag_longs: Array[String], opt_longs: Array[String], unknown: Str) -> ParseError
+def unknown_long_err(flag_longs: Array[String], opt_longs: Array[String], unknown: StrView) -> ParseError
   sugg = suggest_long(flag_longs, opt_longs, unknown)
   if sugg.empty?
     ParseError.simple("unknown flag '--#{unknown}'")
@@ -187,7 +187,7 @@ def unknown_long_err(flag_longs: Array[String], opt_longs: Array[String], unknow
   end
 end
 
-def add_flag_count!(mut names: Array[String], mut counts: Array[Int64], name: Str)
+def add_flag_count!(mut names: Array[String], mut counts: Array[Int64], name: StrView)
   idx = find_str(names, name)
   if idx >= 0
     counts[idx] = counts[idx] + 1
@@ -197,7 +197,7 @@ def add_flag_count!(mut names: Array[String], mut counts: Array[Int64], name: St
   end
 end
 
-def set_opt_val!(mut names: Array[String], mut present: Array[Bool], mut vals: Array[String], key: Str, val: Str)
+def set_opt_val!(mut names: Array[String], mut present: Array[Bool], mut vals: Array[String], key: StrView, val: StrView)
   idx = find_str(names, key)
   if idx >= 0
     present[idx] = true
@@ -209,7 +209,7 @@ def set_opt_val!(mut names: Array[String], mut present: Array[Bool], mut vals: A
   end
 end
 
-def lookup_opt(opt_names: Array[String], opt_present: Array[Bool], opt_vals: Array[String], name: Str) -> Option[String]
+def lookup_opt(opt_names: Array[String], opt_present: Array[Bool], opt_vals: Array[String], name: StrView) -> Option[String]
   target = strip_dashes(name)
   n = opt_names.size.to_int
   i = 0
@@ -225,7 +225,7 @@ def lookup_opt(opt_names: Array[String], opt_present: Array[Bool], opt_vals: Arr
   None
 end
 
-def format_version_impl(name: Str, version: Str) -> String
+def format_version_impl(name: StrView, version: StrView) -> String
   if version.empty?
     name.to_string
   else
@@ -234,9 +234,9 @@ def format_version_impl(name: Str, version: Str) -> String
 end
 
 def format_help_impl(
-    name: Str,
-    version: Str,
-    about: Str,
+    name: StrView,
+    version: StrView,
+    about: StrView,
     flag_longs: Array[String],
     flag_shorts: Array[String],
     flag_helps: Array[String],
@@ -253,7 +253,7 @@ def format_help_impl(
     sub_names: Array[String],
     sub_abouts: Array[String]
   ) -> String
-  buf = StringBuf.with_capacity(512_u64)
+  buf = String.with_capacity(512)
   buf << name
   if !version.empty?
     buf << " "
@@ -298,7 +298,7 @@ def format_help_impl(
       nm = sub_names[i]
       buf << "  "
       buf << nm
-      pad = col_w - nm.size.to_int
+      pad = col_w - nm.size
       push_spaces!(mut buf, if pad < 2 then 2 else pad end)
       buf << sub_abouts[i]
       buf << "\n"
@@ -310,20 +310,19 @@ def format_help_impl(
     buf << "\nARGS:\n"
     i = 0
     while i < np
-      label_buf = StringBuf.with_capacity(32_u64)
+      lbl = String.with_capacity(32)
       if pos_required[i]
-        label_buf << "<"
-        label_buf << pos_names[i]
-        label_buf << ">"
+        lbl << "<"
+        lbl << pos_names[i]
+        lbl << ">"
       else
-        label_buf << "["
-        label_buf << pos_names[i]
-        label_buf << "]"
+        lbl << "["
+        lbl << pos_names[i]
+        lbl << "]"
       end
-      lbl = label_buf.freeze
       buf << "  "
       buf << lbl
-      pad = col_w - lbl.size.to_int
+      pad = col_w - lbl.size
       push_spaces!(mut buf, if pad < 2 then 2 else pad end)
       buf << pos_helps[i]
       buf << "\n"
@@ -335,23 +334,22 @@ def format_help_impl(
   nf = flag_longs.size.to_int
   i = 0
   while i < nf
-    spec = StringBuf.with_capacity(32_u64)
+    sp_str = String.with_capacity(32)
     if !flag_shorts[i].empty?
-      spec << "-"
-      spec << flag_shorts[i]
-      spec << ", "
+      sp_str << "-"
+      sp_str << flag_shorts[i]
+      sp_str << ", "
     else
-      spec << "    "
+      sp_str << "    "
     end
-    spec << "--"
-    spec << flag_longs[i]
+    sp_str << "--"
+    sp_str << flag_longs[i]
     if flag_is_count[i]
-      spec << "..."
+      sp_str << "..."
     end
-    sp_str = spec.freeze
     buf << "  "
     buf << sp_str
-    pad = col_w - sp_str.size.to_int
+    pad = col_w - sp_str.size
     push_spaces!(mut buf, if pad < 2 then 2 else pad end)
     buf << flag_helps[i]
     buf << "\n"
@@ -361,25 +359,24 @@ def format_help_impl(
   no = opt_longs.size.to_int
   i = 0
   while i < no
-    spec = StringBuf.with_capacity(40_u64)
+    sp_str = String.with_capacity(40)
     if !opt_shorts[i].empty?
-      spec << "-"
-      spec << opt_shorts[i]
-      spec << ", "
+      sp_str << "-"
+      sp_str << opt_shorts[i]
+      sp_str << ", "
     else
-      spec << "    "
+      sp_str << "    "
     end
-    spec << "--"
-    spec << opt_longs[i]
+    sp_str << "--"
+    sp_str << opt_longs[i]
     if opt_is_multi[i]
-      spec << " <VAL>..."
+      sp_str << " <VAL>..."
     else
-      spec << " <VAL>"
+      sp_str << " <VAL>"
     end
-    sp_str = spec.freeze
     buf << "  "
     buf << sp_str
-    pad = col_w - sp_str.size.to_int
+    pad = col_w - sp_str.size
     push_spaces!(mut buf, if pad < 2 then 2 else pad end)
     buf << opt_helps[i]
     if !opt_defaults[i].empty?
@@ -399,16 +396,16 @@ def format_help_impl(
   h_spec = "-h, --help"
   buf << "  "
   buf << h_spec
-  push_spaces!(mut buf, col_w - h_spec.size.to_int)
+  push_spaces!(mut buf, col_w - h_spec.size)
   buf << "Print help information\n"
 
   v_spec = "-V, --version"
   buf << "  "
   buf << v_spec
-  push_spaces!(mut buf, col_w - v_spec.size.to_int)
+  push_spaces!(mut buf, col_w - v_spec.size)
   buf << "Print version information\n"
 
-  buf.freeze
+  buf
 end
 
 # ============================================================
@@ -476,46 +473,52 @@ def parse_adhoc_impl(raw: Array[String]) -> Result[CliArgs, ParseError]
       next
     end
 
-    if arg.starts_with?("--") && arg.size.to_int > 2
+    if arg.starts_with?("--") && arg.size > 2
       rest = arg.strip_prefix("--")
-      eq = rest.index_of('=')
-      if eq == 0
-        return Err(ParseError.simple("empty option name in '#{arg}'"))
-      elsif eq > 0
-        k = rest.slice(0, eq)
-        v = rest.slice(eq + 1, rest.size)
-        set_opt_val!(mut opt_names, mut opt_present, mut opt_vals, k, v)
-        multi_names.push!(k.to_string)
-        multi_vals.push!(v.to_string)
-      elsif i + 1 < n && !raw[i + 1].starts_with?("-")
-        v = raw[i + 1]
-        set_opt_val!(mut opt_names, mut opt_present, mut opt_vals, rest, v)
-        multi_names.push!(rest.to_string)
-        multi_vals.push!(v.to_string)
-        i += 1
-      else
-        add_flag_count!(mut flag_names, mut flag_counts, rest)
+      match rest.find_char('=')
+        when Some(eq)
+          if eq == 0
+            return Err(ParseError.simple("empty option name in '#{arg}'"))
+          end
+          k = rest.slice(0, eq)
+          v = rest.slice(eq + 1, rest.size)
+          set_opt_val!(mut opt_names, mut opt_present, mut opt_vals, k, v)
+          multi_names.push!(k.to_string)
+          multi_vals.push!(v.to_string)
+        when None
+          if i + 1 < n && !raw[i + 1].starts_with?("-")
+            v = raw[i + 1]
+            set_opt_val!(mut opt_names, mut opt_present, mut opt_vals, rest, v)
+            multi_names.push!(rest.to_string)
+            multi_vals.push!(v.to_string)
+            i += 1
+          else
+            add_flag_count!(mut flag_names, mut flag_counts, rest)
+          end
       end
-    elsif arg.starts_with?("-") && arg.size.to_int > 1
+    elsif arg.starts_with?("-") && arg.size > 1
       rest = arg.strip_prefix("-")
-      eq = rest.index_of('=')
-      if eq == 0
-        return Err(ParseError.simple("empty short option name in '#{arg}'"))
-      elsif eq > 0
-        k = rest.slice(0, eq)
-        v = rest.slice(eq + 1, rest.size)
-        set_opt_val!(mut opt_names, mut opt_present, mut opt_vals, k, v)
-        multi_names.push!(k.to_string)
-        multi_vals.push!(v.to_string)
-      elsif rest.size.to_int == 1
-        add_flag_count!(mut flag_names, mut flag_counts, rest)
-      else
-        j = 0
-        rlen = rest.size.to_int
-        while j < rlen
-          add_flag_count!(mut flag_names, mut flag_counts, rest.slice(j, j + 1))
-          j += 1
-        end
+      match rest.find_char('=')
+        when Some(eq)
+          if eq == 0
+            return Err(ParseError.simple("empty short option name in '#{arg}'"))
+          end
+          k = rest.slice(0, eq)
+          v = rest.slice(eq + 1, rest.size)
+          set_opt_val!(mut opt_names, mut opt_present, mut opt_vals, k, v)
+          multi_names.push!(k.to_string)
+          multi_vals.push!(v.to_string)
+        when None
+          if rest.size == 1
+            add_flag_count!(mut flag_names, mut flag_counts, rest)
+          else
+            j = 0
+            rlen = rest.size
+            while j < rlen
+              add_flag_count!(mut flag_names, mut flag_counts, rest.slice(j, j + 1))
+              j += 1
+            end
+          end
       end
     else
       positionals.push!(arg.to_string)
@@ -534,11 +537,11 @@ def parse_adhoc_impl(raw: Array[String]) -> Result[CliArgs, ParseError]
     multi_vals: take multi_vals,
     pos_names: Array[String].new,
     positionals: take positionals,
-    subcmd: "".to_string,
+    subcmd: "",
     help_req: help_req,
     version_req: version_req,
-    rendered_help: "".to_string,
-    rendered_version: "".to_string
+    rendered_help: "",
+    rendered_version: ""
   ))
 end
 
@@ -547,7 +550,7 @@ impl CliArgs
     parse_adhoc_impl(raw)
   end
 
-  pub def has_flag?(name: Str) -> Bool
+  pub def has_flag?(name: StrView) -> Bool
     target = strip_dashes(name)
     n = @flag_names.size.to_int
     i = 0
@@ -558,7 +561,7 @@ impl CliArgs
     false
   end
 
-  pub def flag_count(name: Str) -> Int64
+  pub def flag_count(name: StrView) -> Int64
     target = strip_dashes(name)
     n = @flag_names.size.to_int
     i = 0
@@ -569,11 +572,11 @@ impl CliArgs
     0
   end
 
-  pub def get_opt(name: Str) -> Option[String]
+  pub def get_opt(name: StrView) -> Option[String]
     lookup_opt(@opt_names, @opt_present, @opt_vals, name)
   end
 
-  pub def get_opt_or(name: Str, fallback: Str) -> String
+  pub def get_opt_or(name: StrView, fallback: StrView) -> String
     opt = lookup_opt(@opt_names, @opt_present, @opt_vals, name)
     if opt.some?
       opt.unwrap
@@ -582,7 +585,7 @@ impl CliArgs
     end
   end
 
-  pub def get_opt_i64(name: Str) -> Result[Int64, ParseError]
+  pub def get_opt_i64(name: StrView) -> Result[Int64, ParseError]
     opt = lookup_opt(@opt_names, @opt_present, @opt_vals, name)
     if opt.some?
       parse_strict_i64(opt.unwrap)
@@ -591,7 +594,7 @@ impl CliArgs
     end
   end
 
-  pub def get_all(name: Str) -> Array[String]
+  pub def get_all(name: StrView) -> Array[String]
     target = strip_dashes(name)
     out = Array[String].new
     n = @multi_names.size.to_int
@@ -615,7 +618,7 @@ impl CliArgs
     end
   end
 
-  pub def pos_by_name(name: Str) -> Option[String]
+  pub def pos_by_name(name: StrView) -> Option[String]
     n = @pos_names.size.to_int
     i = 0
     while i < n
@@ -687,7 +690,7 @@ pub struct CliSpec
 end
 
 impl CliSpec
-  pub def new(name: Str, version: Str, about: Str) -> CliSpec
+  pub def new(name: StrView, version: StrView, about: StrView) -> CliSpec
     CliSpec.new(
       name: name.to_string,
       version: version.to_string,
@@ -710,21 +713,21 @@ impl CliSpec
     )
   end
 
-  pub def flag!(long: Str, short: Str, help: Str)
+  pub def flag!(long: StrView, short: StrView, help: StrView)
     @flag_longs.push!(strip_dashes(long).to_string)
     @flag_shorts.push!(strip_dashes(short).to_string)
     @flag_helps.push!(help.to_string)
     @flag_is_count.push!(false)
   end
 
-  pub def count_flag!(long: Str, short: Str, help: Str)
+  pub def count_flag!(long: StrView, short: StrView, help: StrView)
     @flag_longs.push!(strip_dashes(long).to_string)
     @flag_shorts.push!(strip_dashes(short).to_string)
     @flag_helps.push!(help.to_string)
     @flag_is_count.push!(true)
   end
 
-  pub def opt!(long: Str, short: Str, default_val: Str, env_var: Str, help: Str)
+  pub def opt!(long: StrView, short: StrView, default_val: StrView, env_var: StrView, help: StrView)
     @opt_longs.push!(strip_dashes(long).to_string)
     @opt_shorts.push!(strip_dashes(short).to_string)
     @opt_defaults.push!(default_val.to_string)
@@ -733,22 +736,22 @@ impl CliSpec
     @opt_is_multi.push!(false)
   end
 
-  pub def multi_opt!(long: Str, short: Str, help: Str)
+  pub def multi_opt!(long: StrView, short: StrView, help: StrView)
     @opt_longs.push!(strip_dashes(long).to_string)
     @opt_shorts.push!(strip_dashes(short).to_string)
-    @opt_defaults.push!("".to_string)
-    @opt_envs.push!("".to_string)
+    @opt_defaults.push!("")
+    @opt_envs.push!("")
     @opt_helps.push!(help.to_string)
     @opt_is_multi.push!(true)
   end
 
-  pub def pos!(name: Str, required: Bool, help: Str)
+  pub def pos!(name: StrView, required: Bool, help: StrView)
     @pos_names.push!(name.to_string)
     @pos_required.push!(required)
     @pos_helps.push!(help.to_string)
   end
 
-  pub def subcommand!(name: Str, about: Str)
+  pub def subcommand!(name: StrView, about: StrView)
     @sub_names.push!(name.to_string)
     @sub_abouts.push!(about.to_string)
   end
@@ -801,7 +804,7 @@ impl CliSpec
     while i < no
       opt_names.push!(@opt_longs[i].to_string)
       opt_present.push!(false)
-      opt_vals.push!("".to_string)
+      opt_vals.push!("")
       i += 1
     end
 
@@ -815,7 +818,7 @@ impl CliSpec
     multi_names = Array[String].new
     multi_vals = Array[String].new
     positionals = Array[String].new
-    subcmd = "".to_string
+    subcmd = ""
     help_req = false
     version_req = false
     only_pos = false
@@ -848,10 +851,11 @@ impl CliSpec
         next
       end
 
-      if arg.starts_with?("--") && arg.size.to_int > 2
+      if arg.starts_with?("--") && arg.size > 2
         rest = arg.strip_prefix("--")
-        eq = rest.index_of('=')
-        if eq > 0
+        eq_opt = rest.find_char('=')
+        if eq_opt.some? && eq_opt.unwrap > 0
+          eq = eq_opt.unwrap
           k = rest.slice(0, eq)
           v = rest.slice(eq + 1, rest.size)
           oidx = find_str(@opt_longs, k)
@@ -894,10 +898,10 @@ impl CliSpec
             end
           end
         end
-      elsif arg.starts_with?("-") && arg.size.to_int > 1
+      elsif arg.starts_with?("-") && arg.size > 1
         rest = arg.strip_prefix("-")
-        eq = rest.index_of('=')
-        if eq == 1
+        eq_opt = rest.find_char('=')
+        if eq_opt.some? && eq_opt.unwrap == 1
           sk = rest.slice(0, 1)
           v = rest.slice(2, rest.size)
           oidx = find_str(@opt_shorts, sk)
@@ -914,7 +918,7 @@ impl CliSpec
             return Err(ParseError.simple("unknown option '-#{sk}'"))
           end
         else
-          rlen = rest.size.to_int
+          rlen = rest.size
           j = 0
           while j < rlen
             ch = rest.slice(j, j + 1)

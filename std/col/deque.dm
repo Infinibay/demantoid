@@ -82,20 +82,14 @@ end
 # ============================================================
 
 def deque_next_pow2(n: Int64) -> Int64
-  cap = 8
-  target = if n <= 8 then 8 else n end
-  while cap < target && cap < 1073741824
-    cap = cap * 2
-  end
-  cap
+  return 8 if n <= 8
+  return 1073741824 if n >= 1073741824
+  lz = Bits.clz((n - 1).to_u64)
+  (1_u64 << (64_u64 - lz)).to_i64
 end
 
 def popcount_u64(x: UInt64) -> Int64
-  v = x
-  v = v - ((v >> 1_u64) & 0x5555555555555555_u64)
-  v = (v & 0x3333333333333333_u64) + ((v >> 2_u64) & 0x3333333333333333_u64)
-  v = (v + (v >> 4_u64)) & 0x0f0f0f0f0f0f0f0f_u64
-  ((v * 0x0101010101010101_u64) >> 56_u64).to_i64
+  Bits.popcount(x).to_i64
 end
 
 # ============================================================
@@ -630,6 +624,8 @@ end
 pub struct BitVec
   words: Array[UInt64]
   nbits: Int64
+
+  invariant @nbits >= 0
 end
 
 impl BitVec
@@ -703,7 +699,9 @@ impl BitVec
     total
   end
 
-  pub def len -> Int64
+  pub verified total def len -> res: Int64
+    ensures res == @nbits && res >= 0
+
     @nbits
   end
 
@@ -771,6 +769,8 @@ pub struct UnionFind
   comp_size: Array[Int64]
   count: Int64
   n: Int64
+
+  invariant @n >= 0 && @count >= 0 && @count <= @n
 end
 
 impl UnionFind
@@ -835,11 +835,15 @@ impl UnionFind
     @comp_size[r]
   end
 
-  pub def components -> Int64
+  pub verified total def components -> res: Int64
+    ensures res == @count && res >= 0 && res <= @n
+
     @count
   end
 
-  pub def size -> Int64
+  pub verified total def size -> res: Int64
+    ensures res == @n && res >= 0
+
     @n
   end
 end

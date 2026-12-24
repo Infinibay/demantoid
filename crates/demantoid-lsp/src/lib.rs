@@ -578,7 +578,7 @@ mod tests {
     fn test_did_open_valid_and_mvs_error_diagnostics() {
         let uri = "file:///tmp/test_mvs.dm";
         let valid_src = "module TestMvs\nimport std.math\n\ndef main -> Int64\n  abs_i64(-7)\nend\n";
-        let bad_mvs_src = "module TestMvs\n\nstruct BadHolder\n  borrowed: Str\nend\n";
+        let bad_mvs_src = "module TestMvs\n\nstruct BadHolder\n  borrowed: StrView\nend\n";
 
         let replies = run_session(vec![
             init_msg(1),
@@ -818,12 +818,14 @@ end
         ]);
 
         let std_items = replies[2].get("result").unwrap().as_array().unwrap();
-        assert_eq!(std_items.len(), 63, "expected all 63 std.* modules");
+        assert_eq!(std_items.len(), 65, "expected all 65 std.* modules");
         let std_labels: Vec<&str> = std_items
             .iter()
             .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
             .collect();
         assert!(std_labels.contains(&"math"));
+        assert!(std_labels.contains(&"gpu"));
+        assert!(std_labels.contains(&"ml"));
         assert!(std_labels.contains(&"text.string"));
         assert!(std_labels.contains(&"os.ffi"));
         assert!(std_labels.contains(&"io.fs"));

@@ -4,7 +4,7 @@
 #   1. Deterministic lexical-scope RAII (`impl Drop`):
 #      - Exact LIFO `drop!` order at block exit (inner blocks & function exit)
 #      - Ownership transfer via `take` (dropped once by consumer, zero double-drop)
-#      - Automatic deterministic cleanup of owned `String`, `StringBuf`, `Array`, `Pool`
+#      - Automatic deterministic cleanup of owned `String`, `Array`, `Pool`
 #   2. Structured parallel concurrency (`task_scope do |s| ... end` on POSIX pthreads):
 #      - Multiple OS threads computing numeric & checksum workloads in parallel
 #      - Read-only capture of outer locals, typed scalar & String `h.join` results
@@ -30,7 +30,7 @@ impl Drop for TrackedResource
   end
 end
 
-def acquire(id: Int64, name: Str) -> TrackedResource
+def acquire(id: Int64, name: StrView) -> TrackedResource
   res = TrackedResource.new(id: id, name: name.to_string)
   assert res.name == name
   puts "    [acquire] resource ##{res.id} (#{res.name})"
@@ -59,19 +59,18 @@ def test_raii_lifecycle
   assert consumed_id == 2
   puts "    [scope] after consume: #2 already dropped once, #1 still live"
 
-  # Built-in owned heap types: String, StringBuf (frozen & unfrozen), Array, Pool
+  # Built-in owned heap types: String (SSO & heap-grown), Array, Pool
   # Loop proves deterministic scope cleanup without leaks or GC pauses.
-  total_len: UInt64 = 0_u64
+  total_len = 0
   iter = 0
   while iter < 16
-    sb = StringBuf.new
+    mut sb = String.new
     sb.push!("demantoid_raii_buffer_")
     sb.push!("deterministic_zero_gc_cleanup_payload")
-    frozen = sb.freeze
-    total_len += frozen.size
+    total_len += sb.size
 
-    scratch = StringBuf.new
-    scratch.push!("unfrozen_scratch_buffer_exceeding_sso_threshold")
+    mut scratch = String.new
+    scratch.push!("scratch_buffer_exceeding_sso_threshold_for_raii")
 
     nums = Array[Int64].new
     nums.push!(iter)
@@ -81,7 +80,7 @@ def test_raii_lifecycle
 
     iter += 1
   end
-  assert total_len == 16_u64 * 59_u64
+  assert total_len == 16 * 59
 
   pool = Pool[Int64].new
   h1 = pool.insert!(100)

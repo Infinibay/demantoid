@@ -151,9 +151,9 @@ def test_os_and_env
   assert !host.empty? && !orig_cwd.empty? && !tmp.empty?
 
   # chdir! to temp_dir and back
-  assert os.chdir!(tmp.as_str).ok?
+  assert os.chdir!(tmp).ok?
   assert !os.cwd.unwrap.empty?
-  assert os.chdir!(orig_cwd.as_str).ok?
+  assert os.chdir!(orig_cwd).ok?
   assert os.cwd.unwrap == orig_cwd
   assert os.chdir!("/demantoid_nonexistent_dir_xyz_99999").err?
 
@@ -203,7 +203,7 @@ def test_term_and_utf8_table
   _ = os.set_env!("NO_COLOR", "1")
   assert term.no_color?
   if had_nc
-    _ = os.set_env!("NO_COLOR", prev_nc.as_str)
+    _ = os.set_env!("NO_COLOR", prev_nc)
   else
     _ = os.remove_env!("NO_COLOR")
   end
@@ -223,7 +223,7 @@ def test_term_and_utf8_table
   assert term.alt_screen_leave == "\x1b[?1049l"
 
   # ANSI styling, TrueColor RGB & progress bar
-  assert term.strip(term.bold("hello").as_str) == "hello"
+  assert term.strip(term.bold("hello")) == "hello"
   assert term.progress_bar(5, 10, 10) == "[#####-----] 50%"
 
   fg256 = term.fg256(196, "alert")
@@ -234,21 +234,21 @@ def test_term_and_utf8_table
   it = term.italic("emphasis")
   br = term.bright_green("pass")
 
-  assert fg256.contains?("38;5;196m") && term.strip(fg256.as_str) == "alert"
-  assert bg256.contains?("48;5;21m") && term.strip(bg256.as_str) == "ocean"
-  assert rgb_s.contains?("38;2;16;185;129m") && term.strip(rgb_s.as_str) == "emerald"
-  assert bg_rgb.contains?("48;2;30;41;59m") && term.strip(bg_rgb.as_str) == "slate"
+  assert fg256.contains?("38;5;196m") && term.strip(fg256) == "alert"
+  assert bg256.contains?("48;5;21m") && term.strip(bg256) == "ocean"
+  assert rgb_s.contains?("38;2;16;185;129m") && term.strip(rgb_s) == "emerald"
+  assert bg_rgb.contains?("48;2;30;41;59m") && term.strip(bg_rgb) == "slate"
   assert ul.contains?("[4m") && it.contains?("[3m") && br.contains?("[92m")
 
   # UTF-8 display-width awareness (CJK chars = 2 cols each, ANSI escapes = 0 cols)
-  assert term.visible_width(rgb_s.as_str) == 7
-  assert term.visible_width(term.bold("日本語").as_str) == 6
+  assert term.visible_width(rgb_s) == 7
+  assert term.visible_width(term.bold("日本語")) == 6
 
   # TableBuilder with UTF-8 CJK + TrueColor cells
   tb = TableBuilder.new
   hdr = Array[String].new
-  hdr.push!("Key".to_string)
-  hdr.push!("Label".to_string)
+  hdr.push!("Key")
+  hdr.push!("Label")
   tb.header!(hdr)
 
   row1 = Array[String].new
@@ -258,7 +258,7 @@ def test_term_and_utf8_table
 
   row2 = Array[String].new
   row2.push!(fg256)
-  row2.push!("ASCII".to_string)
+  row2.push!("ASCII")
   tb.row!(row2)
 
   rendered = tb.render

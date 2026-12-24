@@ -11,10 +11,10 @@ window.DEMANTOID_I18N.es.guide = {
     tagline:
       "Ergonomía Ruby + TypeScript, memoria determinista MVS sin GC ni <'a>, compilación nativa LLVM 23 y verificador formal matemático integrado en Rust puro.",
     stats: [
-      { value: "63", label: "Módulos std/" },
-      { value: "319+", label: "Teoremas nativos" },
+      { value: "65", label: "Módulos std/" },
+      { value: "350+", label: "Teoremas nativos" },
       { value: "0 GC", label: "MVS + RAII sin <'a>" },
-      { value: "LLVM 23", label: "x86_64/ARM64 + 4 targets" }
+      { value: "LLVM 23", label: "CPU + GPU (PTX/AMDGCN/SPIR-V)" }
     ]
   },
 
@@ -106,7 +106,7 @@ window.DEMANTOID_I18N.es.guide = {
     { id: "fundamentos", title: "Parte I · Fundamentos" },
     { id: "tipos-memoria", title: "Parte II · Tipos y Memoria" },
     { id: "verificacion-rendimiento", title: "Parte III · Verificación y Rendimiento" },
-    { id: "ecosistema", title: "Parte IV · FFI, Proyectos y Tooling" }
+    { id: "ecosistema", title: "Parte IV · FFI, Proyectos, Tooling y GPU/ML" }
   ],
 
   chapters: [].concat(

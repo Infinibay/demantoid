@@ -1,4 +1,4 @@
-// Demantoid Standard Library Catalog (63 Hierarchical Modules · 11 Domains)
+// Demantoid Standard Library Catalog (65 Hierarchical Modules · 12 Domains)
 // Auto-loaded via <script src="data/stdlib.js"></script> (compatible with file:// and serve.sh)
 
 window.DEMANTOID_I18N = window.DEMANTOID_I18N || {};
@@ -82,6 +82,13 @@ window.DEMANTOID_I18N.es.stdlib = {
       prefix: "std.math",
       description:
         "Kernels enteros verificados, teoría de números, `Complex`, `Decimal` financiero `no_alloc`, `BigInt`, estadística Welford/OLS/Welch y álgebra lineal SIMD con FFT."
+    },
+    {
+      id: "gpu",
+      label: "std.gpu / std.ml",
+      prefix: "std",
+      description:
+        "Cómputo GPU 100% agnóstico de fabricante (NVIDIA PTX, AMD AMDGCN, Intel SPIR-V y fallback CPU sin instalar CUDA/ROCm/oneAPI), buffers VRAM RAII, flotantes OCP FP8/FP4 y primitivas LLM/ML verificadas."
     }
   ],
 
@@ -96,7 +103,7 @@ window.DEMANTOID_I18N.es.stdlib = {
       noAlloc: false,
       verified: true,
       summary:
-        "Define los 7 traits fundamentales de composición sin herencia (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) con implementaciones listas sobre los primitivos (`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `Str` y `Bytes`). Úsalo al restringir genéricos (`T: Hashable + Equatable`) o al implementar protocolos estándar en tus propios structs; incluye predicados enteros y el kernel formalmente verificado `divisible_by?` (protegido contra división por cero y `INT64_MIN / -1`).",
+        "Define los 7 traits fundamentales de composición sin herencia (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) con implementaciones listas sobre los primitivos (`Int64`, `Int32`, `UInt64`, `UInt32`, `UInt8`, `Float64`, `Bool`, `String`, `StrView` y `Bytes`, con `String.clone` ARC O(1)). Úsalo al restringir genéricos (`T: Hashable + Equatable`) o al implementar protocolos estándar en tus propios structs; incluye predicados enteros y el kernel formalmente verificado `divisible_by?` (protegido contra división por cero y `INT64_MIN / -1`).",
       types: [
         "Equatable",
         "Comparable",
@@ -187,7 +194,7 @@ window.DEMANTOID_I18N.es.stdlib = {
       snippet: [
         "import std.error",
         "",
-        "def parse_port(src: Str, offset: Int64, port: Int64) -> Result[Int64, ParseError]",
+        "def parse_port(src: StrView, offset: Int64, port: Int64) -> Result[Int64, ParseError]",
         "  if port < 1 || port > 65535",
         "    return Err(ParseError.at_src(src, offset, \"puerto fuera de rango [1..65535]\"))",
         "  end",
@@ -721,7 +728,7 @@ window.DEMANTOID_I18N.es.stdlib = {
       noAlloc: false,
       verified: true,
       summary:
-        "Tabla hash genérica monomorfizada `Map[K: Hashable + Equatable, V]` con open addressing, tombstones y rehash automático respaldado por 4 kernels formalmente verificados (`map_next_cap`, `map_probe_slot`, `map_max_load`, `map_probe_advance`). Implementa `Enumerable[(K, V)]` para iteración `for (k, v) in m` e incluye utilidades funcionales `tally` (conteo de frecuencias) y `group_by` con bloque `yield`.",
+        "Tabla hash genérica monomorfizada `Map[K: Hashable + Equatable, V]` con open addressing, tombstones y rehash automático respaldado por 4 kernels formalmente verificados (`map_next_cap`, `map_probe_slot`, `map_max_load`, `map_probe_advance`). Soporta búsquedas heterogéneas con `StrView` en `Map[String, V]` (`m[key_view]`, `m.get(key_view)`, `key_view in m`), implementa `Enumerable[(K, V)]` para iteración `for (k, v) in m` e incluye utilidades funcionales `tally` (conteo de frecuencias) y `group_by` con bloque `yield`.",
       types: ["Map[K, V]", "MapIter[K, V]"],
       functions: [
         "Map.new",
@@ -1020,7 +1027,7 @@ window.DEMANTOID_I18N.es.stdlib = {
       noAlloc: false,
       verified: true,
       summary:
-        "Utilidades de cadenas con ergonomía estilo Ruby sobre vistas zero-copy `Str` (cero `<'a>`): predicados ASCII, conversiones `ascii_to_lower`/`ascii_to_upper` formalmente verificadas, particionado (`split`, `lines`, `words`, `before_char`, `after_last`), limpieza (`chomp`, `lstrip`, `rstrip`, `dedent`, `indent`), reemplazo, alineación (`ljust`, `rjust`, `center`, `truncate`) y conversores de estilo (`snake_case`, `kebab_case`, `camel_case`, `pascal_case`, `title_case`).",
+        "Utilidades de cadenas estilo Ruby adjuntadas directamente vía `extend StrView` (29 métodos despachados también en `String`, manteniendo las funciones de módulo): predicados ASCII, conversiones `ascii_to_lower`/`ascii_to_upper` formalmente verificadas, particionado (`split`, `split_char`, `lines`, `words`, `before_char`, `after_last`), limpieza (`chomp`, `lstrip`, `rstrip`, `dedent`, `indent`), reemplazo (`replace`, `replace_first`), alineación (`ljust`, `rjust`, `center`, `truncate`) y conversores de estilo (`snake_case`, `kebab_case`, `camel_case`, `pascal_case`, `title_case`). Los métodos nativos `.find`/`.rfind`/`.find_char`/`.rfind_char` retornan `Option[Int64]`.",
       types: [],
       functions: [
         "ascii_digit?",
@@ -1031,8 +1038,6 @@ window.DEMANTOID_I18N.es.stdlib = {
         "ascii_space?",
         "ascii_to_lower",
         "ascii_to_upper",
-        "index_of",
-        "rindex_of",
         "first_word",
         "before_char",
         "after_char",
@@ -1067,14 +1072,14 @@ window.DEMANTOID_I18N.es.stdlib = {
         "import std.text.string",
         "",
         "def demo_strings",
-        "  raw = \"  DemantoidCompilerEngine\\r\\n\"",
-        "  clean  = string.rstrip(string.lstrip(string.chomp(raw)))",
-        "  snake  = string.snake_case(clean)           # => \"demantoid_compiler_engine\"",
-        "  kebab  = string.kebab_case(clean)           # => \"demantoid-compiler-engine\"",
-        "  pascal = string.pascal_case(snake)          # => \"DemantoidCompilerEngine\"",
-        "  parts  = string.split(snake, \"_\")",
-        "  padded = string.center(kebab, 32, \".\")",
-        "  short  = string.truncate(clean, 14, \"...\")",
+        "  raw    = \"  DemantoidCompilerEngine\\r\\n\"",
+        "  clean  = raw.chomp.lstrip.rstrip            # métodos unificados `extend StrView`",
+        "  snake  = clean.snake_case                   # => \"demantoid_compiler_engine\"",
+        "  kebab  = clean.kebab_case                   # => \"demantoid-compiler-engine\"",
+        "  pascal = snake.pascal_case                  # => \"DemantoidCompilerEngine\"",
+        "  parts  = snake.split(\"_\")",
+        "  padded = kebab.center(32, \".\")",
+        "  short  = clean.truncate(14, \"...\")",
         "  puts \"parts=#{parts.size} pascal=#{pascal} short=#{short} pad=#{padded}\"",
         "end"
       ].join("\n")
@@ -1086,7 +1091,7 @@ window.DEMANTOID_I18N.es.stdlib = {
       noAlloc: false,
       verified: true,
       summary:
-        "Implementación estricta de UTF-8 (RFC 3629) y Unicode con kernels formalmente verificados de longitud de secuencia (`utf8_lead_len`, `encoded_len`). Aporta decodificación/codificación de codepoints, ancho visual de columnas en terminal (`char_width`, `display_width` para CJK y marcas combinantes), case folding completo (`to_lower`, `to_upper`, `case_fold_eq?`), normalización canónica NFC/NFD y segmentación de grafemas UAX #29 (`graphemes`, `grapheme_count`, `reverse`, `truncate`).",
+        "Implementación estricta de UTF-8 (RFC 3629) y Unicode con kernels formalmente verificados de longitud de secuencia (`utf8_lead_len`, `encoded_len`). Adjunta 8 métodos directamente vía `extend StrView` (despachados también en `String`: `valid_utf8?`, `char_count`, `display_width`, `graphemes`, `grapheme_count`, `codepoints`, `normalize_nfc`, `normalize_nfd`), además de decodificación/codificación de codepoints, ancho visual de terminal, case folding completo (`to_lower`, `to_upper`, `case_fold_eq?`) y segmentación de grafemas UAX #29.",
       types: [],
       functions: [
         "utf8_lead_len",
@@ -1210,7 +1215,7 @@ window.DEMANTOID_I18N.es.stdlib = {
         "import std.text.regex",
         "import std.error",
         "",
-        "def extract_versions(log: Str) -> Result[Array[String], ParseError]",
+        "def extract_versions(log: StrView) -> Result[Array[String], ParseError]",
         "  re = try Regex.compile(r\"v\\d+\\.\\d+\\.\\d+\")",
         "  matches = re.find_all(log)",
         "  out: Array[String] = []",
@@ -1472,7 +1477,7 @@ window.DEMANTOID_I18N.es.stdlib = {
       noAlloc: false,
       verified: true,
       summary:
-        "Manipulación segura de rutas con vistas zero-copy `Str` (`dirname`, `basename`, `extname`, `stem`), normalización, rutas relativas (`relative_to`, `expand_tilde`), guardia anti path-traversal `is_within_root?` respaldada por los kernels formalmente verificados `depth_step` y `prefix_within?`, y el tipo propietario `FilePath` que implementa `Printable`, `Equatable` y `Hashable`.",
+        "Manipulación segura de rutas con vistas zero-copy `StrView` (`dirname`, `basename`, `extname`, `stem`), normalización, rutas relativas (`relative_to`, `expand_tilde`), guardia anti path-traversal `is_within_root?` respaldada por los kernels formalmente verificados `depth_step` y `prefix_within?`, y el tipo propietario `FilePath` que implementa `Printable`, `Equatable` y `Hashable`.",
       types: ["FilePath"],
       functions: [
         "separator",
@@ -1509,7 +1514,7 @@ window.DEMANTOID_I18N.es.stdlib = {
       snippet: [
         "import std.io.path",
         "",
-        "def resolve_asset(root: Str, requested: Str) -> Option[String]",
+        "def resolve_asset(root: StrView, requested: StrView) -> Option[String]",
         "  joined = path.normalize(path.join(root, requested))",
         "  return None unless path.is_within_root?(root, joined)",
         "  fp = FilePath.of(joined)",
@@ -1993,7 +1998,7 @@ window.DEMANTOID_I18N.es.stdlib = {
       noAlloc: false,
       verified: false,
       summary:
-        "Helpers NULL-safe para interoperabilidad C FFI junto a `#[repr(C)]`, `extern_spec` y bloques auditables `trusted(reason: \"...\")` (rastreados por `dm audit`). Envuelve punteros `RawPtr` y `CStr` con comprobación defensiva de nulo/longitud (`bytes_from_ptr`, `string_from_ptr`, `from_cstr`, `alloc`/`free`) y wrappers seguros sobre `libc` (`c_strlen`, `c_atoi`, `c_abs`, `c_getpid`, `c_memcmp`).",
+        "Helpers NULL-safe para interoperabilidad C FFI junto a `#[repr(C)]`, `extern_spec` y bloques auditables `trusted(reason: \"...\")` (rastreados por `dm audit`). Envuelve punteros `RawPtr` y `ffi.CStr` (obtenido en O(1) zero-alloc desde `String.as_cstr -> ffi.CStr`) con comprobación defensiva de nulo/longitud (`bytes_from_ptr`, `string_from_ptr`, `from_cstr`, `alloc`/`free`) y wrappers seguros sobre `libc` (`c_strlen`, `c_atoi`, `c_abs`, `c_getpid`, `c_memcmp`).",
       types: [],
       functions: [
         "null",
@@ -3627,6 +3632,104 @@ window.DEMANTOID_I18N.es.stdlib = {
         "  puts \"det=#{linalg.det(a)} sol=[#{sol[0]}, #{sol[1]}] chol00=#{chol.get(0, 0)}\"",
         "  puts \"qr_q00=#{qr.q.get(0, 0)} top_prob=#{probs[linalg.argmax(probs)]} cos=#{sim}\"",
         "  Ok(Unit)",
+        "end"
+      ].join("\n")
+    },
+    // =========================================================================
+    // 12. GPU Y ML (2 · Verificados)
+    // =========================================================================
+    {
+      name: "std.gpu",
+      domain: "gpu",
+      sourceFile: "std/gpu.dm",
+      noAlloc: false,
+      verified: true,
+      summary:
+        "Runtime de cómputo GPU agnóstico de fabricante y buffers VRAM RAII (`GpuBufF32`, `GpuBufI32` con `impl Drop`). Carga dinámicamente `libcuda.so.1`, `libamdhip64.so` o `libze_loader.so.1` vía `dlopen` (con fallback automático a CPU host), expone consultas de capacidades (`has_capability?(cap: StrView)`), dimensionado de grid 1D formalmente verificado (`grid_1d_for_256`) y codecs OCP FP8 (`Float8E4M3`/`Float8E5M2`) + FP4 empaquetado (`Float4x2`).",
+      types: ["GpuBufF32", "GpuBufI32", "GpuSlice", "Float8E4M3", "Float8E5M2", "Float4E2M1", "Float4x2"],
+      functions: [
+        "available?",
+        "device_count",
+        "device_name",
+        "backend_name",
+        "vram_bytes",
+        "subgroup_size",
+        "capability_mask",
+        "has_capability?",
+        "sync!",
+        "grid_1d_for_256",
+        "grid_1d",
+        "to_fp8_e4m3",
+        "from_fp8_e4m3",
+        "to_fp8_e5m2",
+        "from_fp8_e5m2",
+        "to_fp4",
+        "from_fp4",
+        "pack_fp4x2",
+        "unpack_fp4x2_lo",
+        "unpack_fp4x2_hi"
+      ],
+      snippet: [
+        "import std.gpu",
+        "",
+        "verified gpu kernel def scale_f32(x: GpuSlice[Float32], mut out: GpuSlice[Float32], k: Float32, n: Int64)",
+        "  requires n >= 0 && x.len == n && out.len == n",
+        "  i = gpu.id",
+        "  return if i >= n",
+        "  fast_math do",
+        "    out[i] = x[i] * k",
+        "  end",
+        "end",
+        "",
+        "def main -> Int64",
+        "  d_x = GpuBufF32.from_array([1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32])",
+        "  d_out = GpuBufF32.zeros(4)",
+        "  Gpu.launch(scale_f32, 4, d_x, d_out, 3.0_f32, 4)",
+        "  puts \"device=#{gpu.device_name} out[3]=#{d_out.to_array[3]}\"",
+        "  0",
+        "end"
+      ].join("\n")
+    },
+    {
+      name: "std.ml",
+      domain: "gpu",
+      sourceFile: "std/ml.dm",
+      noAlloc: false,
+      verified: true,
+      summary:
+        "Primitivas LLM y de tensores directas y obvias respaldadas por kernels GPU agnósticos formalmente verificados (`27/27` teoremas probados por `dm verify`). Incluye activaciones aceleradas en GPU (`silu`, `gelu`, `relu`, `relu2`, `quick_gelu`, `swiglu`, `geglu`, `softcap`), `matmul`, `rms_norm`, `layer_norm`, `softmax`, `rope_apply!`, `argmax`, `adamw_step!` fusionado, `gqa_kv_head` verificado y cuantización FP8/FP4x2.",
+      types: [],
+      functions: [
+        "silu",
+        "gelu",
+        "relu",
+        "relu2",
+        "quick_gelu",
+        "swiglu",
+        "geglu",
+        "softcap",
+        "matmul",
+        "rms_norm",
+        "layer_norm",
+        "softmax",
+        "rope_apply!",
+        "argmax",
+        "adamw_step!",
+        "gqa_kv_head",
+        "quantize_fp8_e4m3",
+        "dequantize_fp8_e4m3",
+        "quantize_fp4x2",
+        "dequantize_fp4x2"
+      ],
+      snippet: [
+        "import std.ml",
+        "",
+        "def demo_llm_ops",
+        "  act = ml.swiglu([1.0_f32, 0.0_f32, -1.0_f32, 2.0_f32], [2.0_f32, 2.0_f32, 2.0_f32, 2.0_f32])",
+        "  mm  = ml.matmul([1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32], [5.0_f32, 6.0_f32, 7.0_f32, 8.0_f32], 2, 2, 2)",
+        "  rms = ml.rms_norm([3.0_f32, 4.0_f32], [1.0_f32, 1.0_f32])",
+        "  q4  = ml.quantize_fp4x2([1.5_f32, -4.0_f32, 0.5_f32, 6.0_f32])",
+        "  puts \"swiglu[0]=#{act[0]} mm[0]=#{mm[0]} rms[0]=#{rms[0]} packed_bytes=#{q4.len}\"",
         "end"
       ].join("\n")
     }

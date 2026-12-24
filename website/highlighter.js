@@ -29,7 +29,7 @@
     "while", "for", "in", "not", "return", "break", "next", "or",
     "try", "with", "do", "const", "type", "where", "import", "using",
     "pub", "as", "via", "delegate", "to", "any", "yield",
-    "saturating", "dispatch", "cpu"
+    "saturating", "fast_math", "dispatch", "cpu", "gpu", "kernel"
   ]);
 
   var LITERAL_KEYWORDS = new Set(["true", "false", "nil"]);
@@ -43,14 +43,15 @@
     "Option", "Result", "Some", "None", "Ok", "Err", "Unit",
     "Bool", "Char", "Int", "Int8", "Int16", "Int32", "Int64", "Int128",
     "UInt8", "UInt16", "UInt32", "UInt64", "UInt128", "ISize", "USize", "Size",
-    "Float16", "BFloat16", "Float32", "Float64",
+    "Float16", "BFloat16", "Float8E4M3", "F8E4M3", "FP8", "Float8E5M2", "F8E5M2",
+    "Float4E2M1", "F4E2M1", "FP4", "Float4x2", "FP4x2", "Float32", "Float64",
     "Vec", "u8x16", "u8x32", "i8x16", "i32x4", "i32x8", "u32x4", "u64x2", "u64x4",
     "f16x8", "bf16x8", "f32x4", "f32x8", "f64x2", "f64x4",
-    "String", "Str", "StringBuf", "Bytes", "ByteSlice",
+    "String", "StrView", "Bytes", "ByteSlice",
     "Slice", "Array", "FixedArray", "Map", "Set", "Deque", "BinaryHeap",
     "Hash", "Pool", "Handle", "Shared", "Ref", "Arena", "Channel",
     "Locked", "OnceCell", "Mutex", "AtomicI64", "AtomicBool", "AtomicU128",
-    "Cpu", "CryptoHw", "Mem", "Atomic", "Bits",
+    "Cpu", "Gpu", "GpuSlice", "GpuBufF32", "GpuBufI32", "CryptoHw", "Mem", "Atomic", "Bits",
     "Path", "CStr", "RawPtr", "Ptr", "MmioReg", "MmioReadReg",
     "Seq", "Drop", "Copy", "Ffi",
     "Enumerable", "Comparable", "Equatable", "Hashable", "Reader", "Writer"

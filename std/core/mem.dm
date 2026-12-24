@@ -204,10 +204,14 @@ pub struct PoolStats
   free_slots: Size
   total_inserts: UInt64
   total_removes: UInt64
+
+  invariant @free_slots <= @capacity
 end
 
 impl PoolStats
-  pub def from_counts(active: Size, capacity: Size, total_inserts: UInt64, total_removes: UInt64) -> PoolStats
+  pub verified total def from_counts(active: Size, capacity: Size, total_inserts: UInt64, total_removes: UInt64) -> res: PoolStats
+    ensures res.active == active && res.capacity == capacity && res.free_slots <= res.capacity
+
     free = if capacity >= active then capacity - active else 0_u64 end
     PoolStats.new(
       active: active,
@@ -233,10 +237,13 @@ end
 # Fixed-Capacity Stack Ring Buffers (`RingBuf64`, `RingBuf256`, `RingBufI64`)
 # ============================================================
 
+#[align(64)]
 pub struct RingBuf64
   data: FixedArray[UInt8, 64]
   head: Size
   len: Size
+
+  invariant @head < 64_u64 && @len <= 64_u64
 end
 
 impl RingBuf64
@@ -244,42 +251,72 @@ impl RingBuf64
     RingBuf64.new(data: FixedArray.filled(0_u8), head: 0_u64, len: 0_u64)
   end
 
-  pub def empty? -> Bool = @len == 0_u64
-  pub def full? -> Bool = @len == 64_u64
-  pub def size -> Size = @len
-  pub def remaining -> Size = 64_u64 - @len
+  pub verified total def empty? -> res: Bool
+    ensures res == (@len == 0_u64)
 
-  pub def push!(byte: UInt8) -> Bool
+    @len == 0_u64
+  end
+
+  pub verified total def full? -> res: Bool
+    ensures res == (@len == 64_u64)
+
+    @len == 64_u64
+  end
+
+  pub verified total def size -> res: Size
+    ensures res == @len && res <= 64_u64
+
+    @len
+  end
+
+  pub verified total def remaining -> res: Size
+    ensures res == 64_u64 - @len && res <= 64_u64
+
+    ring_free_space(@len, 64_u64)
+  end
+
+  pub verified total def push!(byte: UInt8) -> res: Bool
+    ensures old(@len) == 64_u64 ==> (res == false && @len == old(@len))
+    ensures old(@len) < 64_u64 ==> (res == true && @len == old(@len) + 1_u64)
+
     return false if @len == 64_u64
-    tail = (@head + @len) & 63_u64
+    tail = ring_tail_idx(@head, @len, 64_u64)
     @data[tail] = byte
     @len += 1_u64
     true
   end
 
-  pub def pop_or_zero! -> UInt8
+  pub verified total def pop_or_zero! -> UInt8
+    ensures old(@len) == 0_u64 ==> @len == 0_u64
+    ensures old(@len) > 0_u64 ==> @len == old(@len) - 1_u64
+
     return 0_u8 if @len == 0_u64
     val = @data[@head]
-    @head = (@head + 1_u64) & 63_u64
+    @head = ring_next_idx(@head, 64_u64)
     @len -= 1_u64
     val
   end
 
-  pub def peek_or_zero -> UInt8
+  pub verified total def peek_or_zero -> UInt8
     return 0_u8 if @len == 0_u64
     @data[@head]
   end
 
-  pub def clear!
+  pub verified total def clear!
+    ensures @head == 0_u64 && @len == 0_u64
+
     @head = 0_u64
     @len = 0_u64
   end
 end
 
+#[align(64)]
 pub struct RingBuf256
   data: FixedArray[UInt8, 256]
   head: Size
   len: Size
+
+  invariant @head < 256_u64 && @len <= 256_u64
 end
 
 impl RingBuf256
@@ -287,42 +324,72 @@ impl RingBuf256
     RingBuf256.new(data: FixedArray.filled(0_u8), head: 0_u64, len: 0_u64)
   end
 
-  pub def empty? -> Bool = @len == 0_u64
-  pub def full? -> Bool = @len == 256_u64
-  pub def size -> Size = @len
-  pub def remaining -> Size = 256_u64 - @len
+  pub verified total def empty? -> res: Bool
+    ensures res == (@len == 0_u64)
 
-  pub def push!(byte: UInt8) -> Bool
+    @len == 0_u64
+  end
+
+  pub verified total def full? -> res: Bool
+    ensures res == (@len == 256_u64)
+
+    @len == 256_u64
+  end
+
+  pub verified total def size -> res: Size
+    ensures res == @len && res <= 256_u64
+
+    @len
+  end
+
+  pub verified total def remaining -> res: Size
+    ensures res == 256_u64 - @len && res <= 256_u64
+
+    ring_free_space(@len, 256_u64)
+  end
+
+  pub verified total def push!(byte: UInt8) -> res: Bool
+    ensures old(@len) == 256_u64 ==> (res == false && @len == old(@len))
+    ensures old(@len) < 256_u64 ==> (res == true && @len == old(@len) + 1_u64)
+
     return false if @len == 256_u64
-    tail = (@head + @len) & 255_u64
+    tail = ring_tail_idx(@head, @len, 256_u64)
     @data[tail] = byte
     @len += 1_u64
     true
   end
 
-  pub def pop_or_zero! -> UInt8
+  pub verified total def pop_or_zero! -> UInt8
+    ensures old(@len) == 0_u64 ==> @len == 0_u64
+    ensures old(@len) > 0_u64 ==> @len == old(@len) - 1_u64
+
     return 0_u8 if @len == 0_u64
     val = @data[@head]
-    @head = (@head + 1_u64) & 255_u64
+    @head = ring_next_idx(@head, 256_u64)
     @len -= 1_u64
     val
   end
 
-  pub def peek_or_zero -> UInt8
+  pub verified total def peek_or_zero -> UInt8
     return 0_u8 if @len == 0_u64
     @data[@head]
   end
 
-  pub def clear!
+  pub verified total def clear!
+    ensures @head == 0_u64 && @len == 0_u64
+
     @head = 0_u64
     @len = 0_u64
   end
 end
 
+#[align(64)]
 pub struct RingBufI64
   data: FixedArray[Int64, 64]
   head: Size
   len: Size
+
+  invariant @head < 64_u64 && @len <= 64_u64
 end
 
 impl RingBufI64
@@ -330,33 +397,60 @@ impl RingBufI64
     RingBufI64.new(data: FixedArray.filled(0), head: 0_u64, len: 0_u64)
   end
 
-  pub def empty? -> Bool = @len == 0_u64
-  pub def full? -> Bool = @len == 64_u64
-  pub def size -> Size = @len
-  pub def remaining -> Size = 64_u64 - @len
+  pub verified total def empty? -> res: Bool
+    ensures res == (@len == 0_u64)
 
-  pub def push!(val: Int64) -> Bool
+    @len == 0_u64
+  end
+
+  pub verified total def full? -> res: Bool
+    ensures res == (@len == 64_u64)
+
+    @len == 64_u64
+  end
+
+  pub verified total def size -> res: Size
+    ensures res == @len && res <= 64_u64
+
+    @len
+  end
+
+  pub verified total def remaining -> res: Size
+    ensures res == 64_u64 - @len && res <= 64_u64
+
+    ring_free_space(@len, 64_u64)
+  end
+
+  pub verified total def push!(val: Int64) -> res: Bool
+    ensures old(@len) == 64_u64 ==> (res == false && @len == old(@len))
+    ensures old(@len) < 64_u64 ==> (res == true && @len == old(@len) + 1_u64)
+
     return false if @len == 64_u64
-    tail = (@head + @len) & 63_u64
+    tail = ring_tail_idx(@head, @len, 64_u64)
     @data[tail] = val
     @len += 1_u64
     true
   end
 
-  pub def pop_or_zero! -> Int64
+  pub verified total def pop_or_zero! -> Int64
+    ensures old(@len) == 0_u64 ==> @len == 0_u64
+    ensures old(@len) > 0_u64 ==> @len == old(@len) - 1_u64
+
     return 0 if @len == 0_u64
     val = @data[@head]
-    @head = (@head + 1_u64) & 63_u64
+    @head = ring_next_idx(@head, 64_u64)
     @len -= 1_u64
     val
   end
 
-  pub def peek_or_zero -> Int64
+  pub verified total def peek_or_zero -> Int64
     return 0 if @len == 0_u64
     @data[@head]
   end
 
-  pub def clear!
+  pub verified total def clear!
+    ensures @head == 0_u64 && @len == 0_u64
+
     @head = 0_u64
     @len = 0_u64
   end
@@ -400,18 +494,22 @@ pub def zero_secure_256!(mut buf: FixedArray[UInt8, 256]) -> UInt8
   acc
 end
 
-pub def fill_64!(mut buf: FixedArray[UInt8, 64], byte: UInt8)
+pub verified total def fill_64!(mut buf: FixedArray[UInt8, 64], byte: UInt8)
   i: Size = 0_u64
   while i < 64_u64
+    invariant i <= 64_u64
+    decreases 64_u64 - i
     buf[i] = byte
     i += 1_u64
   end
 end
 
-pub def copy_64!(mut dst: FixedArray[UInt8, 64], src: FixedArray[UInt8, 64], len: Size)
+pub verified total def copy_64!(mut dst: FixedArray[UInt8, 64], src: FixedArray[UInt8, 64], len: Size)
   limit = if len < 64_u64 then len else 64_u64 end
   i: Size = 0_u64
   while i < limit
+    invariant i <= limit && limit <= 64_u64
+    decreases limit - i
     dst[i] = src[i]
     i += 1_u64
   end
@@ -524,9 +622,12 @@ end
 # BumpArena256: Fixed-Capacity Aligned Stack Arena (`no_alloc`)
 # ============================================================
 
+#[align(64)]
 pub struct BumpArena256
   data: FixedArray[UInt8, 256]
   offset: Size
+
+  invariant @offset <= 256_u64
 end
 
 impl BumpArena256
@@ -534,26 +635,43 @@ impl BumpArena256
     BumpArena256.new(data: FixedArray.filled(0_u8), offset: 0_u64)
   end
 
-  pub def capacity -> Size = 256_u64
-  pub def used -> Size = @offset
-  pub def remaining -> Size = 256_u64 - @offset
+  pub verified total def capacity -> res: Size
+    ensures res == 256_u64
 
-  pub def alloc_aligned!(req_size: Size, align: Size) -> Option[Size]
+    256_u64
+  end
+
+  pub verified total def used -> res: Size
+    ensures res == @offset && res <= 256_u64
+
+    @offset
+  end
+
+  pub verified total def remaining -> res: Size
+    ensures res == 256_u64 - @offset && res <= 256_u64
+
+    256_u64 - @offset
+  end
+
+  pub verified total def alloc_aligned!(req_size: Size, align: Size) -> Option[Size]
     return None if align == 0_u64 || align > 256_u64
     aligned = align_up(@offset, align)
     return None if aligned > 256_u64
-    return None if !bump_can_alloc?(aligned, req_size, 256_u64)
+    return None if req_size > 256_u64 - aligned
     @offset = aligned + req_size
     Some(aligned)
   end
 
-  pub def write_byte!(pos: Size, b: UInt8) -> Bool
+  pub verified total def write_byte!(pos: Size, b: UInt8) -> res: Bool
+    ensures pos >= 256_u64 ==> res == false
+    ensures pos < 256_u64 ==> res == true
+
     return false if pos >= 256_u64
     @data[pos] = b
     true
   end
 
-  pub def read_byte(pos: Size) -> Option[UInt8]
+  pub verified total def read_byte(pos: Size) -> Option[UInt8]
     return None if pos >= 256_u64
     Some(@data[pos])
   end

@@ -1,10 +1,10 @@
-# Program 01: Ruby-Style Ergonomics — Strings, Str, Interpolation, Blocks, and Defer
+# Program 01: Ruby-Style Ergonomics — Strings, StrView, Interpolation, Blocks, and Defer
 module HelloRuby
 import std.prelude
 import std.text.string
 import std.text.fmt
 
-def greet(name: Str, role: Str) -> String
+def greet(name: StrView, role: StrView) -> String
   clean_name = name.trim
   "Hello #{clean_name} (#{role.upcase})! First word: '#{string.first_word(clean_name)}'"
 end
@@ -21,7 +21,7 @@ def main -> Int64
   msg = greet(user, "architect")
   puts msg
 
-  # Ruby-style methods on Str / String
+  # Ruby-style methods on StrView / String
   assert !user.blank?
   assert user.trim.starts_with?("Andres")
   assert user.trim.ends_with?("Dev")

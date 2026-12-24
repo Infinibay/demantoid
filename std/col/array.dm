@@ -6,6 +6,36 @@ import std.prelude
 import std.col.set
 
 # ============================================================
+# Verified Chunk, Window & Slice Bound Kernels (Formally Verified)
+# ============================================================
+
+pub verified total def chunk_count(n: Int64, chunk_size: Int64) -> res: Int64
+  requires n >= 0 && chunk_size > 0 && n <= 1000000000 && chunk_size <= 1000000000
+  ensures  res >= 0
+  ensures  n == 0 ==> res == 0
+  ensures  n > 0 ==> res == (n + chunk_size - 1) / chunk_size
+
+  if n == 0
+    0
+  else
+    (n + chunk_size - 1) / chunk_size
+  end
+end
+
+pub verified total def window_count(n: Int64, win_size: Int64) -> res: Int64
+  requires n >= 0 && win_size > 0 && n <= 1000000000 && win_size <= 1000000000
+  ensures  res >= 0
+  ensures  win_size > n ==> res == 0
+  ensures  win_size <= n ==> res == n - win_size + 1
+
+  if win_size > n
+    0
+  else
+    n - win_size + 1
+  end
+end
+
+# ============================================================
 # Accessors & Extrema
 # ============================================================
 
@@ -232,10 +262,10 @@ pub def flatten[T](arrs: Array[Array[T]]) -> Array[T]
   out
 end
 
-pub def join[T: Printable](arr: Array[T], sep: Str) -> String
+pub def join[T: Printable](arr: Array[T], sep: StrView) -> String
   n = arr.size.to_int
-  return "".to_string if n == 0
-  buf = StringBuf.with_capacity((n * 8 + 16).to_u64)
+  return "" if n == 0
+  mut buf = String.with_capacity(n * 8 + 16)
   i = 0
   while i < n
     if i > 0
@@ -244,7 +274,7 @@ pub def join[T: Printable](arr: Array[T], sep: Str) -> String
     buf << arr[i].to_s
     i += 1
   end
-  buf.freeze
+  buf
 end
 
 # ============================================================

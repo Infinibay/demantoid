@@ -432,12 +432,22 @@ fn collect_trusted_expr(
                 collect_trusted_stmt(s, fn_name, imported_from, true, entries);
             }
         }
-        ExprKind::SaturatingBlock { body } => {
+        ExprKind::SaturatingBlock { body } | ExprKind::FastMathBlock { body } => {
             for s in body {
                 collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
             }
         }
         ExprKind::DispatchCpu { arms, fallback } => {
+            for arm in arms {
+                for s in &arm.body {
+                    collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
+                }
+            }
+            for s in fallback {
+                collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
+            }
+        }
+        ExprKind::DispatchGpu { arms, fallback } => {
             for arm in arms {
                 for s in &arm.body {
                     collect_trusted_stmt(s, fn_name, imported_from, in_trusted, entries);
@@ -1441,10 +1451,35 @@ fn write_canonical_expr(expr: &Expr, out: &mut String) {
             }
             write!(out, "}}").unwrap();
         }
+        ExprKind::FastMathBlock { body } => {
+            write!(out, "fast_math {{").unwrap();
+            for s in body {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}").unwrap();
+        }
         ExprKind::DispatchCpu { arms, fallback } => {
             write!(out, "dispatch cpu {{").unwrap();
             for arm in arms {
                 write!(out, "when {}({:?}) {{", arm.arch, arm.features).unwrap();
+                for s in &arm.body {
+                    write_canonical_stmt(s, out);
+                    write!(out, "; ").unwrap();
+                }
+                write!(out, "}} ").unwrap();
+            }
+            write!(out, "else {{").unwrap();
+            for s in fallback {
+                write_canonical_stmt(s, out);
+                write!(out, "; ").unwrap();
+            }
+            write!(out, "}}}}").unwrap();
+        }
+        ExprKind::DispatchGpu { arms, fallback } => {
+            write!(out, "dispatch gpu {{").unwrap();
+            for arm in arms {
+                write!(out, "when {:?} {{", arm.capabilities).unwrap();
                 for s in &arm.body {
                     write_canonical_stmt(s, out);
                     write!(out, "; ").unwrap();
@@ -1581,6 +1616,7 @@ pub fn verify_program(
             ObligationKind::LoopInvariantPreserve => "loop invariant preservation".to_string(),
             ObligationKind::LoopDecreases => "loop termination (`decreases`)".to_string(),
             ObligationKind::ProofLemma { lemma } => format!("proof lemma `{lemma}`"),
+            ObligationKind::GpuBoundsSafe => "GPU buffer bounds safety (`0 <= idx < len`)".to_string(),
         };
 
         match prove_obligation(&vir_mod, ob) {
@@ -5495,5 +5531,64 @@ end
 "#;
         verify_program(&check_str(unsafe_i128_div).unwrap(), &VerifyOptions::default())
             .expect_err("i128::MIN / -1 without guard MUST be rejected by verifier");
+    }
+
+    #[test]
+    fn verifier_gpu_kernel_bounds_positive_and_negative() {
+        // Positive: guarded `gpu.id` with matching slice lengths MUST prove every VRAM read & write!
+        let valid_kernel = r#"
+module ValidGpuKernel
+
+verified gpu kernel def vec_add_checked(
+  a: GpuSlice[Float32],
+  b: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 0 && a.len == n && b.len == n && out.len == n
+  i = gpu.id
+  return if i >= n
+  out[i] = a[i] + b[i]
+end
+"#;
+        let rep = verify_program(&check_str(valid_kernel).unwrap(), &VerifyOptions::default())
+            .expect("valid guarded GPU kernel must verify all GpuSlice bounds");
+        assert!(rep.theorems_proved >= 3 && rep.verified);
+
+        // Negative 1 (adversarial): forgetting `return if i >= n` MUST FAIL!
+        let oob_missing_guard = r#"
+module BadGpuNoGuard
+
+verified gpu kernel def vec_add_oob(
+  a: GpuSlice[Float32],
+  b: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 0 && a.len == n && b.len == n && out.len == n
+  i = gpu.id
+  out[i] = a[i] + b[i]
+end
+"#;
+        verify_program(&check_str(oob_missing_guard).unwrap(), &VerifyOptions::default())
+            .expect_err("unguarded GPU kernel VRAM access MUST be rejected by verifier");
+
+        // Negative 2 (adversarial): off-by-one write `out[i + 1]` even WITH `i >= n` guard MUST FAIL!
+        let oob_off_by_one = r#"
+module BadGpuOffByOne
+
+verified gpu kernel def vec_add_off_by_one(
+  a: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 0 && a.len == n && out.len == n
+  i = gpu.id
+  return if i >= n
+  out[i + 1] = a[i]
+end
+"#;
+        verify_program(&check_str(oob_off_by_one).unwrap(), &VerifyOptions::default())
+            .expect_err("off-by-one GPU kernel write MUST be rejected by verifier");
     }
 }

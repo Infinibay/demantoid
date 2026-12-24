@@ -597,7 +597,7 @@ end
 "###,
     );
     assert_eq!(out.stdout.trim(), "A|A|é|λ|🚀");
-    assert_ir_contains(&out.unopt_ir, "@dm_strbuf_push_char(ptr", "Char push in IR");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_push_char(ptr", "Char push in IR");
     assert_ir_contains(&out.unopt_ir, "i32 128640", "4-byte UTF-8 Char U+1F680 in IR");
 }
 
@@ -2428,7 +2428,7 @@ end
         out.stdout.trim(),
         "255,65535,4294967295,18446744073709551615,-1,-1"
     );
-    assert_ir_contains(&out.unopt_ir, "@dm_strbuf_push_u64", "unsigned reinterpretation printed as u64");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_push_u64", "unsigned reinterpretation printed as u64");
 }
 
 #[test]
@@ -2836,7 +2836,7 @@ def main -> Int64
   f64: Float64 = 4.5
   b: Bool = true
   c: Char = 'Z'
-  st: Str = "view"
+  st: StrView = "view"
   s: String = "owned".to_string
   puts "#{i8}|#{i16}|#{i32}|#{i64}|#{i128}"
   puts "#{u8}|#{u16}|#{u32}|#{u64}|#{u128}"
@@ -2850,11 +2850,11 @@ end
     assert_eq!(lines[0], "-12|-345|-67890|-123456789012|-100000000000000000000");
     assert_eq!(lines[1], "250|60000|4000000000|18000000000000000000|300000000000000000000");
     assert_eq!(lines[2], "1.5|2.5|3.25|4.5|true|Z|view|owned|14");
-    assert_ir_contains(&out.unopt_ir, "@dm_strbuf_push_i128", "i128 interp push");
-    assert_ir_contains(&out.unopt_ir, "@dm_strbuf_push_u128", "u128 interp push");
-    assert_ir_contains(&out.unopt_ir, "@dm_strbuf_push_f64", "float interp push");
-    assert_ir_contains(&out.unopt_ir, "@dm_strbuf_push_bool", "bool interp push");
-    assert_ir_contains(&out.unopt_ir, "@dm_strbuf_push_char", "char interp push");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_push_i128", "i128 interp push");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_push_u128", "u128 interp push");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_push_f64", "float interp push");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_push_bool", "bool interp push");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_push_char", "char interp push");
 }
 
 #[test]
@@ -2990,32 +2990,31 @@ end
 }
 
 #[test]
-fn stringbuf_push_and_freeze_zero_copy() {
+fn string_mutable_push_and_shl_builder() {
     let out = build_and_run(
-        "stringbuf_freeze",
+        "string_mut_builder",
         r###"
-module StringBufFreeze
+module StringMutBuilder
 def main -> Int64
   k = Env.args_count
-  buf = StringBuf.new
-  assert(buf.empty? && buf.size == 0_u64)
+  mut buf = String.new
+  assert(buf.empty? && buf.size == 0)
   buf << "item="
   buf << "#{k * 77}"
   buf.push_byte!(58_u8) # ':'
   buf << "ok"
-  assert(buf.size == 10_u64)
+  assert(buf.size == 10)
   assert(buf.as_str == "item=77:ok")
-  frozen: String = buf.freeze
-  assert(frozen == "item=77:ok" && frozen.size == 10_u64)
-  puts "#{frozen}"
+  assert(buf == "item=77:ok" && buf.size == 10)
+  puts "#{buf}"
   0
 end
 "###,
     );
     assert_eq!(out.stdout.trim(), "item=77:ok");
-    assert_ir_contains(&out.unopt_ir, "@dm_rt_strbuf_new", "StringBuf.new");
-    assert_ir_contains(&out.unopt_ir, "@dm_rt_strbuf_push_str", "fused StringBuf << push_str");
-    assert_ir_contains(&out.unopt_ir, "@dm_rt_strbuf_freeze", "StringBuf.freeze");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_new", "String.new");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_push_str", "fused String << push_str");
+    assert_ir_contains(&out.unopt_ir, "@dm_rt_string_push_byte", "String.push_byte!");
 }
 
 #[test]

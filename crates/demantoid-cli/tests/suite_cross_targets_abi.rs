@@ -384,7 +384,7 @@ fn x86_03_dm_string_and_str_32bit_i32_length_types() {
 module X86StrAbi
 no_alloc
 
-pub def str_len_32(s: Str) -> UInt64
+pub def str_len_32(s: StrView) -> UInt64
   s.bytes.size
 end
 "#;
@@ -947,7 +947,7 @@ end
 
 pub def ptr_sz -> UInt64 = Mem.size_of[RawPtr]()
 pub def wrap_sz -> UInt64 = Mem.size_of[PtrWrap]()
-pub def str_bytes_len(s: Str) -> UInt64 = s.bytes.size
+pub def str_bytes_len(s: StrView) -> UInt64 = s.bytes.size
 "#;
     let art = build_target_obj("wasm_24", "wasm32", None, src, &["-O2", "--lto", "none"]);
     assert!(art.ir_unopt.contains("%DmStr = type { ptr, i32 }"));
