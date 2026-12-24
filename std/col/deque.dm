@@ -106,12 +106,7 @@ end
 impl[T] Deque[T]
   pub def with_capacity(n: Int64) -> Deque[T]
     c = deque_next_pow2(n)
-    b = Array[Option[T]].with_capacity(c.to_u64)
-    i = 0
-    while i < c
-      b.push!(None)
-      i += 1
-    end
+    b = Array[Option[T]].filled(c.to_u64, None)
     Deque[T].new(buf: take b, head: 0, len: 0, cap: c)
   end
 

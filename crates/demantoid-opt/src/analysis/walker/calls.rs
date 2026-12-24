@@ -61,6 +61,18 @@ impl<'a> FnWalker<'a> {
                 if is_pure_math_method(name) {
                     return;
                 }
+                if self.index.checked.structs.contains_key(name) {
+                    let sty = Ty::Struct {
+                        name: name.clone(),
+                        is_view: false,
+                    };
+                    if super::super::classify::is_droppable_ty(&sty, self.index) {
+                        self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
+                        self.purity = Purity::Impure;
+                    }
+                    return;
+                }
                 // Unknown call -> conservatively Impure & may mutate/capture any passed param.
                 self.mark_args_borrow_mutated(args);
                 self.mark_args_captured(args);

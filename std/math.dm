@@ -453,6 +453,7 @@ end
 # Complex Numbers (IEEE-754 Float64 Complex)
 # ============================================================
 
+#[derive(Equatable, Debug, Default, Clone)]
 pub struct Complex
   re: Float64
   im: Float64
@@ -532,12 +533,6 @@ impl Complex
 
   pub def approx_eq?(other: Complex, eps: Float64) -> Bool
     Math.abs(@re - other.re) <= eps && Math.abs(@im - other.im) <= eps
-  end
-end
-
-impl Equatable for Complex
-  pub def equals?(other: Self) -> Bool
-    @re == other.re && @im == other.im
   end
 end
 

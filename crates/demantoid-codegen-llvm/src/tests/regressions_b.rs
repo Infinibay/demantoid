@@ -1043,3 +1043,370 @@ end
     assert_eq!(sv_out, "missing file|short_sso_15");
 }
 
+#[test]
+fn derive_and_operator_overloading_e2e_native() {
+    let src = r##"
+module DeriveOpsE2E
+
+#[derive(Equatable, Comparable, Hashable, Debug, Default, Clone)]
+struct Vec2
+  x: Int64
+  y: Int64
+end
+
+impl Vec2
+  pub def add(other: Self) -> Self
+    Vec2(x: @x + other.x, y: @y + other.y)
+  end
+
+  pub def sub(other: Self) -> Self
+    Vec2(x: @x - other.x, y: @y - other.y)
+  end
+
+  pub def mul(other: Self) -> Self
+    Vec2(x: @x * other.x, y: @y * other.y)
+  end
+
+  pub def neg -> Self
+    Vec2(x: -@x, y: -@y)
+  end
+
+  pub def to_s -> String
+    "(#{@x},#{@y})"
+  end
+end
+
+#[derive(Equatable, Comparable, Hashable, Debug, Clone)]
+enum Shape = Empty | Circle(Int64) | Rect(Int64, Int64)
+
+#[derive(Equatable, Comparable, Debug, Clone)]
+struct User
+  name: String
+  pos: Vec2
+end
+
+#[derive(Hashable)]
+struct Wide
+  id: UInt128
+end
+
+struct Mask
+  bits: UInt64
+end
+
+impl Mask
+  pub def bit_and(other: Self) -> Self
+    Mask(bits: @bits & other.bits)
+  end
+
+  pub def bit_or(other: Self) -> Self
+    Mask(bits: @bits | other.bits)
+  end
+
+  pub def bit_xor(other: Self) -> Self
+    Mask(bits: @bits ^ other.bits)
+  end
+
+  pub def shl(rhs: Self) -> Self
+    Mask(bits: @bits << rhs.bits)
+  end
+
+  pub def shr(rhs: Self) -> Self
+    Mask(bits: @bits >> rhs.bits)
+  end
+end
+
+struct PairGrid
+  a: Int64
+  b: Int64
+end
+
+impl PairGrid
+  pub def index(i: Int64) -> Int64
+    if i == 0 then @a else @b end
+  end
+
+  pub def index_set!(i: Int64, v: Int64)
+    if i == 0
+      @a = v
+    else
+      @b = v
+    end
+  end
+end
+
+struct LowErr
+  code: Int64
+end
+
+struct AppErr
+  code: Int64
+end
+
+impl AppErr
+  pub def from(e: LowErr) -> Self
+    AppErr(code: e.code + 100)
+  end
+end
+
+def fail_low -> Result[Int64, LowErr]
+  Err(LowErr(code: 7))
+end
+
+def call_app -> Result[Int64, AppErr]
+  v = try fail_low()
+  Ok(v)
+end
+
+def main -> Int64
+  a = Vec2(x: 1, y: 2)
+  b = Vec2(x: 3, y: 4)
+  z = Vec2.default
+  assert(z == Vec2(x: 0, y: 0))
+  assert(a != b)
+  assert(a < b && a <= b && b > a && b >= a)
+  assert(a.hash64 == a.clone.hash64)
+
+  mut c = a + b
+  assert(c == Vec2(x: 4, y: 6))
+  c += Vec2(x: 1, y: 1)
+  assert(c == Vec2(x: 5, y: 7))
+  c -= a
+  assert(c == Vec2(x: 4, y: 5))
+  assert((a * b) == Vec2(x: 3, y: 8))
+  assert((-a) == Vec2(x: -1, y: -2))
+
+  s1 = Shape::Circle(10)
+  s2 = Shape::Rect(2, 5)
+  assert(s1 == Shape::Circle(10))
+  assert(s1 != s2)
+  assert(Shape::Empty < s1 && s1 < s2)
+  assert(s2.hash64 == s2.clone.hash64)
+
+  m1 = Mask(bits: 0x0F_u64)
+  m2 = Mask(bits: 0x33_u64)
+  assert((m1 & m2).bits == 0x03_u64)
+  assert((m1 | m2).bits == 0x3F_u64)
+  assert((m1 ^ m2).bits == 0x3C_u64)
+  assert((Mask(bits: 1_u64) << Mask(bits: 4_u64)).bits == 16_u64)
+  assert((Mask(bits: 32_u64) >> Mask(bits: 2_u64)).bits == 8_u64)
+
+  mut g = PairGrid(a: 10, b: 20)
+  assert(g[0] == 10 && g[1] == 20)
+  g[0] = 42
+  g[1] = 99
+  assert(g[0] == 42 && g[1] == 99)
+
+  err_code = match call_app()
+  when Ok(v) then v
+  when Err(e) then e.code
+  end
+  assert(err_code == 107)
+
+  # String ordering + nested derived Comparable/Debug + 128-bit Hashable
+  u1 = User(name: "alice".to_string, pos: Vec2(x: 1, y: 2))
+  u2 = User(name: "bob".to_string, pos: Vec2(x: 1, y: 1))
+  u3 = User(name: "alice".to_string, pos: Vec2(x: 1, y: 3))
+  assert(u1 < u2 && u1 < u3 && u3 < u2 && u1 == u1.clone)
+  assert("".to_string < "a".to_string && "ab".to_string < "abc".to_string)
+
+  w1 = Wide(id: 1_u128)
+  w2 = Wide(id: (1_u128 << 64) | 1_u128)
+  assert(w1.hash64 != w2.hash64)
+
+  puts "#{a}|#{a.inspect}|#{s2.inspect}|#{err_code}|#{u1.inspect}"
+  0
+end
+"##;
+    let out = compile_and_run_v02(src, CodegenOptions::for_level(OptLevel::O2, TargetArch::X86_64));
+    assert_eq!(
+        out,
+        "(1,2)|Vec2(x: 1, y: 2)|Shape::Rect(2, 5)|107|User(name: \"alice\", pos: Vec2(x: 1, y: 2))"
+    );
+}
+
+#[test]
+fn derive_and_operators_exhaustive_matrix_o0_and_o3() {
+    let src = r##"
+module DeriveOpsExhaustive
+
+#[derive(Equatable, Comparable, Hashable, Debug, Default, Clone)]
+struct Empty
+end
+
+#[derive(Equatable, Comparable, Hashable, Debug, Default, Clone)]
+enum Color = Red | #[default] Green | Blue
+
+#[derive(Equatable, Comparable, Hashable, Debug, Clone)]
+enum Msg = Ping | Text(String) | Pair(Int64, String)
+
+impl Msg
+  pub def to_s -> String
+    match self
+    when Msg::Ping then "ping".to_string
+    when Msg::Text(s) then "text:#{s}"
+    when Msg::Pair(n, s) then "pair:#{n}:#{s}"
+    end
+  end
+end
+
+#[derive(Equatable, Comparable, Debug, Clone)]
+struct Box2[T]
+  lo: T
+  hi: T
+end
+
+struct TagNum
+  tag: String
+  val: Int64
+end
+
+impl TagNum
+  pub def add(other: Self) -> Self
+    TagNum(tag: @tag + other.tag, val: @val + other.val)
+  end
+  pub def sub(other: Self) -> Self
+    TagNum(tag: @tag.clone, val: @val - other.val)
+  end
+  pub def mul(other: Self) -> Self
+    TagNum(tag: @tag.clone, val: @val * other.val)
+  end
+  pub def div(other: Self) -> Self
+    TagNum(tag: @tag.clone, val: @val / other.val)
+  end
+  pub def rem(other: Self) -> Self
+    TagNum(tag: @tag.clone, val: @val % other.val)
+  end
+  pub def neg -> Self
+    TagNum(tag: @tag.clone, val: -@val)
+  end
+  pub def to_s -> String
+    "#{@tag}=#{@val}"
+  end
+end
+
+struct IoDetail
+  msg: String
+end
+
+struct AppDetail
+  wrapped: String
+end
+
+impl AppDetail
+  pub def from(e: IoDetail) -> Self
+    AppDetail(wrapped: "app:" + e.msg)
+  end
+end
+
+def may_fail(flag: Bool) -> Result[Int64, IoDetail]
+  if flag
+    Err(IoDetail(msg: "disk_full_heap_allocated_error_message_123456".to_string))
+  else
+    Ok(77)
+  end
+end
+
+def run_try(flag: Bool) -> Result[Int64, AppDetail]
+  v = try may_fail(flag)
+  Ok(v + 1)
+end
+
+def main -> Int64
+  # 1. Empty struct derives
+  e1 = Empty.default
+  e2 = Empty()
+  assert(e1 == e2 && !(e1 != e2) && e1 <= e2 && e1 >= e2)
+  assert(e1.hash64 == e2.clone.hash64)
+  assert(e1.inspect == "Empty()")
+
+  # 2. Unit enum with #[default] + all 6 derives
+  cd = Color.default
+  assert(cd == Color::Green)
+  assert(Color::Red < cd && cd < Color::Blue)
+  assert(cd.clone == Color::Green && cd.hash64 == Color::Green.hash64)
+  assert(cd.inspect == "Color::Green")
+
+  # 3. Payload enum with heap String payload
+  m1 = Msg::Text("alpha_long_heap_string_exceeding_sso_23_bytes".to_string)
+  m2 = Msg::Text("beta_long_heap_string_exceeding_sso_23_bytes".to_string)
+  m3 = Msg::Pair(3, "gamma".to_string)
+  assert(m1 == m1.clone && m1 != m2)
+  assert(Msg::Ping < m1 && m1 < m2 && m2 < m3)
+  assert(m1.hash64 == m1.clone.hash64)
+  assert(m3.inspect == "Msg::Pair(3, \"gamma\")")
+
+  # 4. Generic derived struct with Int64 and String
+  bi1 = Box2[Int64](lo: 1, hi: 2)
+  bi2 = Box2[Int64](lo: 1, hi: 5)
+  assert(bi1 < bi2 && bi1 == bi1.clone && bi1.inspect == "Box2(lo: 1, hi: 2)")
+  bs1 = Box2[String](lo: "aa".to_string, hi: "bb".to_string)
+  bs2 = Box2[String](lo: "aa".to_string, hi: "cc".to_string)
+  assert(bs1 < bs2 && bs1 == bs1.clone && bs1.inspect == "Box2(lo: \"aa\", hi: \"bb\")")
+
+  # 5. Droppable struct arithmetic + compound assign (+=, -=, *=, /=, %, unary -)
+  mut t = TagNum(tag: "x".to_string, val: 10)
+  t += TagNum(tag: "y".to_string, val: 5)
+  assert(t.val == 15 && t.tag == "xy")
+  t -= TagNum(tag: "z".to_string, val: 3)
+  assert(t.val == 12)
+  t *= TagNum(tag: "z".to_string, val: 2)
+  assert(t.val == 24)
+  t /= TagNum(tag: "z".to_string, val: 4)
+  assert(t.val == 6)
+  r = t % TagNum(tag: "z".to_string, val: 4)
+  assert(r.val == 2)
+  assert((-t).val == -6)
+
+  # 6. String/StrView lexicographical edge cases
+  empty_s = "".to_string
+  a_s = "a".to_string
+  ab_s = "ab".to_string
+  abc_s = "abc".to_string
+  abd_s = "abd".to_string
+  assert(empty_s <= empty_s && empty_s >= empty_s && !(empty_s < empty_s) && !(empty_s > empty_s))
+  assert(empty_s < a_s && a_s > empty_s && ab_s < abc_s && abc_s < abd_s && abd_s >= abc_s)
+  sv: StrView = "abc"
+  assert(ab_s < sv && sv < abd_s && sv <= abc_s && sv >= abc_s)
+
+  # 7. try + From::from with Droppable String error (both Ok and Err paths)
+  ok_v = match run_try(false)
+  when Ok(v) then v
+  when Err(_) then -1
+  end
+  assert(ok_v == 78)
+  err_msg = match run_try(true)
+  when Ok(_) then "bad".to_string
+  when Err(e) then e.wrapped
+  end
+  assert(err_msg == "app:disk_full_heap_allocated_error_message_123456")
+
+  # 8. puts on Printable struct & Printable enum
+  print t
+  print "|"
+  puts m3
+  0
+end
+"##;
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let out = compile_and_run_v02(src, CodegenOptions::for_level(level, TargetArch::X86_64));
+        assert_eq!(out, "xy=6|pair:3:gamma", "failed at {level:?}");
+    }
+
+    // Verify -O3 IR does NOT mark `TagNum::add` callers as `nosync`
+    let checked = check_str(src).expect("typecheck ok");
+    let mut o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+    o3.runtime_contracts = false;
+    let ir = emit_llvm_ir(&checked, &o3).expect("emit O3 IR ok");
+    let add_def = ir
+        .lines()
+        .find(|l| l.starts_with("define ") && l.contains("TagNum__add("))
+        .expect("TagNum__add define");
+    assert!(
+        !add_def.contains("nosync"),
+        "TagNum::add touches String/ARC and MUST NOT be nosync at -O3: {add_def}"
+    );
+}
+
+
+

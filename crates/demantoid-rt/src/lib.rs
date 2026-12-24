@@ -26,6 +26,7 @@ pub mod mock;
 pub mod net;
 pub mod os;
 pub mod proc;
+pub mod sandbox;
 pub mod string;
 pub mod sync;
 pub mod sys;

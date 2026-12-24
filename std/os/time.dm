@@ -95,26 +95,9 @@ end
 # 3. Duration (Nanosecond Precision)
 # ============================================================
 
+#[derive(Equatable, Comparable, Hashable, Debug, Default, Clone)]
 pub struct Duration
   ns: Int64
-end
-
-impl Equatable for Duration
-  pub def equals?(other: Self) -> Bool
-    @ns == other.ns
-  end
-end
-
-impl Comparable for Duration
-  pub def compare(other: Self) -> Int64
-    if @ns < other.ns
-      -1
-    elsif @ns > other.ns
-      1
-    else
-      0
-    end
-  end
 end
 
 impl Printable for Duration

@@ -20,6 +20,7 @@ pub struct AuditReport {
     pub verified_fns: usize,
     pub total_fns: usize,
     pub entries: Vec<AuditEntry>,
+    pub strict_ffi_violations: Vec<AuditEntry>,
     pub specs_hash: String,
 }
 
@@ -44,6 +45,20 @@ impl AuditReport {
             )
             .unwrap();
         }
+        writeln!(out, "  ],").unwrap();
+        writeln!(out, "  \"strict_ffi_violations\": [").unwrap();
+        for (i, v) in self.strict_ffi_violations.iter().enumerate() {
+            let comma = if i + 1 < self.strict_ffi_violations.len() { "," } else { "" };
+            writeln!(
+                out,
+                "    {{\"kind\": \"{}\", \"name\": \"{}\", \"reason\": \"{}\"}}{}",
+                escape_json(&v.kind),
+                escape_json(&v.name),
+                escape_json(&v.reason),
+                comma
+            )
+            .unwrap();
+        }
         writeln!(out, "  ]").unwrap();
         writeln!(out, "}}").unwrap();
         out
@@ -57,6 +72,7 @@ pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
         .clone()
         .unwrap_or_else(|| "Main".to_string());
     let mut entries = Vec::new();
+    let mut strict_ffi_violations = Vec::new();
     let mut verified_fns = 0usize;
     let mut total_fns = 0usize;
 
@@ -68,6 +84,7 @@ pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
             &imp.items,
             Some(imp_mod),
             &mut entries,
+            &mut strict_ffi_violations,
             &mut imp_verified,
             &mut imp_total,
         );
@@ -77,6 +94,7 @@ pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
         &checked.program.items,
         None,
         &mut entries,
+        &mut strict_ffi_violations,
         &mut verified_fns,
         &mut total_fns,
     );
@@ -87,7 +105,65 @@ pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
         verified_fns,
         total_fns,
         entries,
+        strict_ffi_violations,
         specs_hash,
+    }
+}
+
+fn type_expr_has_raw_ptr(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeKind::Named { path, args } => {
+            if path
+                .last()
+                .is_some_and(|n| matches!(n.as_str(), "RawPtr" | "Ptr"))
+            {
+                return true;
+            }
+            args.iter().any(|a| match a {
+                TypeArg::Type(t) => type_expr_has_raw_ptr(t),
+                TypeArg::ConstExpr(_) => false,
+            })
+        }
+        TypeKind::Optional(inner) | TypeKind::Any(inner) | TypeKind::Mut(inner) => {
+            type_expr_has_raw_ptr(inner)
+        }
+        TypeKind::Tuple(elems) | TypeKind::Sum(elems) => elems.iter().any(type_expr_has_raw_ptr),
+        TypeKind::Fn { params, ret } => {
+            params.iter().any(type_expr_has_raw_ptr) || type_expr_has_raw_ptr(ret)
+        }
+    }
+}
+
+fn check_strict_ffi_fn(
+    f: &FnDecl,
+    owner: Option<&str>,
+    imported_from: Option<&str>,
+    violations: &mut Vec<AuditEntry>,
+) {
+    if !f.modifiers.is_pub || f.modifiers.trusted_reason.is_some() {
+        return;
+    }
+    let has_raw_ptr = f.params.iter().any(|p| match p {
+        Param::Regular { ty, .. } => type_expr_has_raw_ptr(ty),
+        Param::Uses { .. } => false,
+    }) || f.ret.as_ref().is_some_and(|r| type_expr_has_raw_ptr(&r.ty));
+    if has_raw_ptr {
+        let base_name = match owner {
+            Some(o) => format!("{o}::{}", f.name),
+            None => f.name.clone(),
+        };
+        let import_note = match imported_from {
+            Some(m) => format!(" [imported from `{m}`]"),
+            None => String::new(),
+        };
+        violations.push(AuditEntry {
+            kind: "strict_ffi_raw_ptr_pub".to_string(),
+            name: base_name,
+            reason: format!(
+                "public non-`trusted` function exposes `RawPtr` in its signature (mark `pub trusted def` or wrap in a safe RAII handle){import_note}"
+            ),
+            span: f.span,
+        });
     }
 }
 
@@ -95,15 +171,43 @@ fn collect_audit_items(
     items: &[Item],
     imported_from: Option<&str>,
     entries: &mut Vec<AuditEntry>,
+    strict_ffi_violations: &mut Vec<AuditEntry>,
     verified_fns: &mut usize,
     total_fns: &mut usize,
 ) {
     for item in items {
         match &item.kind {
             ItemKind::Module(m) => {
-                collect_audit_items(&m.items, imported_from, entries, verified_fns, total_fns);
+                collect_audit_items(
+                    &m.items,
+                    imported_from,
+                    entries,
+                    strict_ffi_violations,
+                    verified_fns,
+                    total_fns,
+                );
             }
             ItemKind::ExternSpec(es) => {
+                let kind = match es.sandbox {
+                    ExternSandbox::None => "extern_spec",
+                    ExternSandbox::Wasm | ExternSandbox::Process => "extern_spec_sandboxed",
+                };
+                let alloc_note = match &es.allocator {
+                    ExternAllocator::None => String::new(),
+                    ExternAllocator::Libc => ", allocator: :libc".to_string(),
+                    ExternAllocator::Dme => ", allocator: :dme".to_string(),
+                    ExternAllocator::Custom { free_sym: Some(sym) } => {
+                        format!(", allocator: :custom(free: `{sym}`)")
+                    }
+                    ExternAllocator::Custom { free_sym: None } => {
+                        ", allocator: :custom".to_string()
+                    }
+                };
+                let sandbox_note = match es.sandbox {
+                    ExternSandbox::None => String::new(),
+                    ExternSandbox::Wasm => ", sandbox: :wasm".to_string(),
+                    ExternSandbox::Process => ", sandbox: :process".to_string(),
+                };
                 for m in &es.methods {
                     let alias_note = match &m.extern_alias {
                         Some(c_sym) => format!(" (alias `{c_sym}`)"),
@@ -113,15 +217,20 @@ fn collect_audit_items(
                         Some(lib) => format!(", link: -l{lib}"),
                         None => String::new(),
                     };
+                    let safe_note = if m.modifiers.is_safe {
+                        ", safe"
+                    } else {
+                        ""
+                    };
                     let import_note = match imported_from {
                         Some(mod_name) => format!(" [imported from `{mod_name}`]"),
                         None => String::new(),
                     };
                     entries.push(AuditEntry {
-                        kind: "extern_spec".to_string(),
+                        kind: kind.to_string(),
                         name: format!("{}::{}", es.lib_name, m.name),
                         reason: format!(
-                            "external C/FFI contract from `{}`{alias_note}{link_note}{import_note}",
+                            "external C/FFI contract from `{}`{alias_note}{link_note}{alloc_note}{sandbox_note}{safe_note}{import_note}",
                             es.lib_name
                         ),
                         span: m.span,
@@ -129,6 +238,7 @@ fn collect_audit_items(
                 }
             }
             ItemKind::Fn(f) => {
+                check_strict_ffi_fn(f, None, imported_from, strict_ffi_violations);
                 collect_audit_fn(f, None, imported_from, entries, verified_fns, total_fns);
             }
             ItemKind::Impl(im) => {
@@ -137,6 +247,7 @@ fn collect_audit_items(
                     other => format!("{other:?}"),
                 };
                 for m in &im.methods {
+                    check_strict_ffi_fn(m, Some(&target), imported_from, strict_ffi_violations);
                     collect_audit_fn(
                         m,
                         Some(&target),
@@ -153,6 +264,7 @@ fn collect_audit_items(
                     other => format!("{other:?}"),
                 };
                 for m in &ex.methods {
+                    check_strict_ffi_fn(m, Some(&target), imported_from, strict_ffi_violations);
                     collect_audit_fn(
                         m,
                         Some(&target),

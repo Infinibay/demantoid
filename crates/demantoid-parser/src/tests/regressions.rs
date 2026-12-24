@@ -893,3 +893,107 @@ end
     assert!(matches!(&prog.items[1].kind, ItemKind::Factory(f) if f.name == "super_admin" && f.is_alias && f.target_struct == "User" && f.parent.as_deref() == Some("User")));
     assert!(matches!(&prog.items[2].kind, ItemKind::Fn(f) if f.name == "main"));
 }
+
+#[test]
+fn parses_extended_extern_spec_ownership_allocator_sandbox_and_safe_def() {
+    let src = r#"
+module FfiOwnershipParse
+
+extern_spec("libc", allocator: :libc)
+  safe def c_abs(x: Int32) -> Int32 as "abs"
+  def c_strlen(borrows s: CStr) -> Size as "strlen"
+  def c_snprintf(borrows_mut buf: RawPtr, cap: Size, borrows fmt: CStr) -> Int32 as "snprintf"
+  def c_strdup(borrows s: CStr) -> returns_owned(allocator: :libc, nullable: true) RawPtr as "strdup"
+  def c_free(consumes(allocator: :libc) p: RawPtr) as "free"
+end
+
+extern_spec("sqlite3", link: "sqlite3", allocator: :custom(free: "sqlite3_free"))
+  def open_v2(
+    borrows filename: CStr,
+    out_owned(non_null, destructor: "sqlite3_close_v2") mut db: RawPtr
+  ) -> Int32 as "sqlite3_open_v2"
+  def errmsg(borrows db: RawPtr) -> borrows_from(db) CStr as "sqlite3_errmsg"
+  def libversion -> borrows_static CStr as "sqlite3_libversion"
+end
+
+extern_spec("webp", sandbox: :process)
+  def decode(borrows data: Bytes) -> Int32
+end
+
+#[extern_c(no_unwind)]
+pub trusted def raw_callback(out_static mut out: RawPtr) -> Int32
+  0_i32
+end
+"#;
+    let prog = parse_str(src).expect("extended extern_spec ownership syntax must parse");
+    let ItemKind::ExternSpec(libc_es) = &prog.items[0].kind else {
+        panic!("expected libc extern_spec");
+    };
+    assert_eq!(libc_es.allocator, ExternAllocator::Libc);
+    assert_eq!(libc_es.sandbox, ExternSandbox::None);
+    assert_eq!(libc_es.methods.len(), 5);
+    assert!(libc_es.methods[0].modifiers.is_safe);
+    assert!(matches!(
+        &libc_es.methods[3].ret.as_ref().unwrap().ffi_ownership,
+        Some(FfiReturnOwnership::ReturnsOwned {
+            allocator: Some(ExternAllocator::Libc),
+            destructor: None,
+            nullable: true,
+        })
+    ));
+    assert!(matches!(
+        &libc_es.methods[4].params[0],
+        Param::Regular {
+            mode: ParamMode::Take,
+            ffi_ownership: Some(FfiParamOwnership::Consumes {
+                allocator: Some(ExternAllocator::Libc)
+            }),
+            ..
+        }
+    ));
+
+    let ItemKind::ExternSpec(sql_es) = &prog.items[1].kind else {
+        panic!("expected sqlite3 extern_spec");
+    };
+    assert_eq!(
+        sql_es.allocator,
+        ExternAllocator::Custom {
+            free_sym: Some("sqlite3_free".to_string())
+        }
+    );
+    assert!(matches!(
+        &sql_es.methods[0].params[1],
+        Param::Regular {
+            mode: ParamMode::Mut,
+            ffi_ownership: Some(FfiParamOwnership::OutOwned {
+                non_null: true,
+                destructor: Some(d),
+                ..
+            }),
+            ..
+        } if d == "sqlite3_close_v2"
+    ));
+    assert!(matches!(
+        &sql_es.methods[1].ret.as_ref().unwrap().ffi_ownership,
+        Some(FfiReturnOwnership::BorrowsFrom { param }) if param == "db"
+    ));
+    assert_eq!(
+        sql_es.methods[2].ret.as_ref().unwrap().ffi_ownership,
+        Some(FfiReturnOwnership::BorrowsStatic)
+    );
+
+    let ItemKind::ExternSpec(webp_es) = &prog.items[2].kind else {
+        panic!("expected webp extern_spec");
+    };
+    assert_eq!(webp_es.sandbox, ExternSandbox::Process);
+
+    let ItemKind::Fn(cb) = &prog.items[3].kind else {
+        panic!("expected callback fn");
+    };
+    assert!(cb.modifiers.is_pub);
+    assert_eq!(cb.modifiers.trusted_reason.as_deref(), Some(""));
+    assert!(prog.items[3]
+        .attrs
+        .iter()
+        .any(|a| a.name == "extern_c" && a.args == vec!["no_unwind"]));
+}

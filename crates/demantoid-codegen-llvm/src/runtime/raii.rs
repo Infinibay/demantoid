@@ -568,8 +568,7 @@ impl LlvmCodegen {
                 self.emit_string_clone(dst, src);
             }
             CgTy::DmArray(elem_ty) => {
-                let len = self.fresh_tmp();
-                writeln!(self.body_ir, "  {len} = call {sz} @dm_array_len(ptr {src})").unwrap();
+                let (src_data, len) = self.hoist_array_data_and_len(src);
                 let esz = elem_ty
                     .byte_size(self.opts.target, &self.structs, &self.payload_enums)
                     .max(1);
@@ -578,30 +577,122 @@ impl LlvmCodegen {
                     "  call void @dm_rt_array_with_capacity(ptr {dst}, {sz} {esz}, {sz} {len})"
                 )
                 .unwrap();
-                let idx = self.alloc_and_init_slot(&Val {
-                    reg: "0".to_string(),
-                    ty: CgTy::U64,
-                });
-                let len64 = self.from_size_val(len);
-                let c_l = self.fresh_lbl("arr_cl_c");
-                let b_l = self.fresh_lbl("arr_cl_b");
-                let e_l = self.fresh_lbl("arr_cl_e");
-                writeln!(self.body_ir, "  br label %{c_l}").unwrap();
-                writeln!(self.body_ir, "{c_l}:").unwrap();
-                let i = self.load_slot(&idx);
-                let cmp = self.fresh_tmp();
-                writeln!(self.body_ir, "  {cmp} = icmp ult i64 {}, {}", i.reg, len64.reg).unwrap();
-                writeln!(self.body_ir, "  br i1 {cmp}, label %{b_l}, label %{e_l}").unwrap();
-                writeln!(self.body_ir, "{b_l}:").unwrap();
-                let isz = self.coerce_size(i.clone());
-                let src_ep = self.fresh_tmp();
-                writeln!(
-                    self.body_ir,
-                    "  {src_ep} = call ptr @dm_array_get_ptr(ptr {src}, {sz} {})",
-                    isz.reg
-                )
-                .unwrap();
-                if self.is_droppable(elem_ty) {
+                let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                if !self.is_droppable(elem_ty) {
+                    // POD fast path: single bulk `llvm.memcpy` instead of O(N) runtime push calls.
+                    let nz = self.fresh_tmp();
+                    let cp_l = self.fresh_lbl("arr_cl_cp");
+                    let done_l = self.fresh_lbl("arr_cl_done");
+                    writeln!(self.body_ir, "  {nz} = icmp ne {sz} {len}, 0").unwrap();
+                    writeln!(self.body_ir, "  br i1 {nz}, label %{cp_l}, label %{done_l}").unwrap();
+                    writeln!(self.body_ir, "{cp_l}:").unwrap();
+                    let dst_data = self.fresh_tmp();
+                    let bytes = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {dst_data} = load ptr, ptr {dst}, !tbaa !{hdr_tbaa}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {bytes} = mul nuw {sz} {len}, {esz}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  call void @llvm.memcpy.p0.p0.{sz}(ptr {dst_data}, ptr {src_data}, {sz} {bytes}, i1 false)"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  br label %{done_l}").unwrap();
+                    writeln!(self.body_ir, "{done_l}:").unwrap();
+                    let dst_len_gep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {dst_len_gep} = getelementptr inbounds nuw %DmArray, ptr {dst}, i32 0, i32 1"
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  store {sz} {len}, ptr {dst_len_gep}, !tbaa !{hdr_tbaa}"
+                    )
+                    .unwrap();
+                } else if self.can_direct_gep_array_elem_checked(elem_ty) {
+                    // Droppable elements (e.g. Array[String]): clone directly into `dst_data[i]`
+                    // with zero `@dm_array_get_ptr` / `@dm_array_push` calls.
+                    let dst_data = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {dst_data} = load ptr, ptr {dst}, !tbaa !{hdr_tbaa}"
+                    )
+                    .unwrap();
+                    let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                    let idx = self.alloc_and_init_slot(&Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::U64,
+                    });
+                    let len64 = self.from_size_val(len.clone());
+                    let c_l = self.fresh_lbl("arr_cl_c");
+                    let b_l = self.fresh_lbl("arr_cl_b");
+                    let e_l = self.fresh_lbl("arr_cl_e");
+                    writeln!(self.body_ir, "  br label %{c_l}").unwrap();
+                    writeln!(self.body_ir, "{c_l}:").unwrap();
+                    let i = self.load_slot(&idx);
+                    let cmp = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {cmp} = icmp ult i64 {}, {}", i.reg, len64.reg).unwrap();
+                    writeln!(self.body_ir, "  br i1 {cmp}, label %{b_l}, label %{e_l}").unwrap();
+                    writeln!(self.body_ir, "{b_l}:").unwrap();
+                    let isz = self.coerce_size(i.clone());
+                    let src_ep = self.fresh_tmp();
+                    let dst_ep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {src_ep} = getelementptr inbounds nuw {elem_ll}, ptr {src_data}, {sz} {}",
+                        isz.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {dst_ep} = getelementptr inbounds nuw {elem_ll}, ptr {dst_data}, {sz} {}",
+                        isz.reg
+                    )
+                    .unwrap();
+                    self.emit_clone_into_ptr_inner(&dst_ep, &src_ep, elem_ty, visiting);
+                    let ni = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {ni} = add nuw i64 {}, 1", i.reg).unwrap();
+                    writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+                    writeln!(self.body_ir, "  br label %{c_l}").unwrap();
+                    writeln!(self.body_ir, "{e_l}:").unwrap();
+                    let dst_len_gep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {dst_len_gep} = getelementptr inbounds nuw %DmArray, ptr {dst}, i32 0, i32 1"
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  store {sz} {len}, ptr {dst_len_gep}, !tbaa !{hdr_tbaa}"
+                    )
+                    .unwrap();
+                } else {
+                    let idx = self.alloc_and_init_slot(&Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::U64,
+                    });
+                    let len64 = self.from_size_val(len);
+                    let c_l = self.fresh_lbl("arr_cl_c");
+                    let b_l = self.fresh_lbl("arr_cl_b");
+                    let e_l = self.fresh_lbl("arr_cl_e");
+                    writeln!(self.body_ir, "  br label %{c_l}").unwrap();
+                    writeln!(self.body_ir, "{c_l}:").unwrap();
+                    let i = self.load_slot(&idx);
+                    let cmp = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {cmp} = icmp ult i64 {}, {}", i.reg, len64.reg).unwrap();
+                    writeln!(self.body_ir, "  br i1 {cmp}, label %{b_l}, label %{e_l}").unwrap();
+                    writeln!(self.body_ir, "{b_l}:").unwrap();
+                    let isz = self.coerce_size(i.clone());
+                    let src_ep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {src_ep} = call ptr @dm_array_get_ptr(ptr {src}, {sz} {})",
+                        isz.reg
+                    )
+                    .unwrap();
                     let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
                     let tmp_elem = self.fresh_tmp();
                     writeln!(self.entry_allocas, "  {tmp_elem} = alloca {elem_ll}").unwrap();
@@ -611,18 +702,12 @@ impl LlvmCodegen {
                         "  call void @dm_array_push(ptr {dst}, ptr {tmp_elem})"
                     )
                     .unwrap();
-                } else {
-                    writeln!(
-                        self.body_ir,
-                        "  call void @dm_array_push(ptr {dst}, ptr {src_ep})"
-                    )
-                    .unwrap();
+                    let ni = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+                    writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
+                    writeln!(self.body_ir, "  br label %{c_l}").unwrap();
+                    writeln!(self.body_ir, "{e_l}:").unwrap();
                 }
-                let ni = self.fresh_tmp();
-                writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
-                writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
-                writeln!(self.body_ir, "  br label %{c_l}").unwrap();
-                writeln!(self.body_ir, "{e_l}:").unwrap();
             }
             CgTy::FixedArray(elem_ty, n) => {
                 self.emit_memcpy(dst, src, ty);

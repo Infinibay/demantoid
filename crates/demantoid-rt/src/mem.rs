@@ -59,18 +59,21 @@ pub(crate) fn dm_checked_mul_size(a: usize, b: usize, what: &str) -> usize {
 
 #[inline]
 pub(crate) fn dm_grow_cap(cur: usize, min_cap: usize, floor_cap: usize, what: &str) -> usize {
-    let mut cap = if cur < floor_cap { floor_cap } else { cur };
-    while cap < min_cap {
-        if cap > usize::MAX / 2 {
-            cap = min_cap;
-            break;
-        }
-        cap *= 2;
+    let base = if cur < floor_cap { floor_cap } else { cur };
+    if base >= min_cap {
+        return base;
     }
-    if cap < min_cap {
+    // O(1) geometric growth: double `cur` when sufficient, otherwise round `min_cap` up to power of 2.
+    let doubled = base.saturating_mul(2);
+    let target = if doubled >= min_cap {
+        doubled
+    } else {
+        min_cap.checked_next_power_of_two().unwrap_or(min_cap)
+    };
+    if target < min_cap {
         dm_oom_abort(what);
     }
-    cap
+    target
 }
 
 // ==================== DmPool & DmHandle (Generational Arena) ====================
@@ -241,11 +244,19 @@ pub unsafe extern "C" fn dm_pool_contains(p: *const DmPool, h: DmHandle) -> bool
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_pool_get_ptr(p: *const DmPool, h: DmHandle) -> *mut c_void {
-    if !dm_pool_contains(p, h) {
+    let pool = &*p;
+    if pool.slots.is_null() {
         dm_pool_invalid_abort(h);
     }
-    let pool = &*p;
-    dm_pool_slot_ptr(pool, h.idx as usize).add(DM_POOL_HEADER_SIZE) as *mut c_void
+    let hdr = &*(pool.slots as *const DmPoolBufHeader);
+    if h.idx >= hdr.high_water {
+        dm_pool_invalid_abort(h);
+    }
+    let slot = dm_pool_slot_ptr(pool, h.idx as usize);
+    if *slot.add(4) == 0 || ptr::read_unaligned(slot as *const u32) != h.gen {
+        dm_pool_invalid_abort(h);
+    }
+    slot.add(DM_POOL_HEADER_SIZE) as *mut c_void
 }
 
 #[no_mangle]

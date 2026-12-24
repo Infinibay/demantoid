@@ -61,6 +61,7 @@ end
         verified_fns: 0,
         total_fns: 0,
         specs_hash: "abc".to_string(),
+        strict_ffi_violations: Vec::new(),
         entries: vec![AuditEntry {
             kind: "trusted_block".to_string(),
             name: "f".to_string(),

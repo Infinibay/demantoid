@@ -608,11 +608,34 @@ impl LlvmCodegen {
                         .byte_size(self.opts.target, &self.structs, &self.payload_enums)
                         .max(1);
                     let sz = self.opts.target.size_ty();
+                    if elems.is_empty() {
+                        // Zero-alloc inline empty `%DmArray` initialization (`data=null, len=0, cap=0, elem_size=esz`).
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        writeln!(
+                            self.body_ir,
+                            "  store %DmArray zeroinitializer, ptr {}",
+                            arr.reg
+                        )
+                        .unwrap();
+                        let esz_gep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {esz_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 3",
+                            arr.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {esz}, ptr {esz_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        return arr;
+                    }
                     writeln!(
                         self.body_ir,
                         "  call void @dm_rt_array_with_capacity(ptr {}, {sz} {esz}, {sz} {})",
                         arr.reg,
-                        elems.len().max(4)
+                        elems.len()
                     )
                     .unwrap();
                     let elem_droppable = self.is_droppable(&elem_ty);
@@ -665,6 +688,7 @@ impl LlvmCodegen {
                             elems.len()
                         )
                         .unwrap();
+                        self.emit_array_filled_assumes(&arr.reg, &elems.len().to_string());
                     } else {
                         if let Some(fv) = first_val {
                             if elem_droppable {
@@ -789,6 +813,25 @@ impl LlvmCodegen {
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Neg => {
                     let v = self.emit_expr(inner, fctx);
+                    if let CgTy::Struct(sname) | CgTy::Enum(sname) | CgTy::PayloadEnum(sname) =
+                        &v.ty
+                    {
+                        let sname = sname.clone();
+                        if let Some(meta) = self
+                            .method_metas
+                            .get(&(sname.clone(), "neg".to_string()))
+                            .cloned()
+                            .or_else(|| self.ensure_generic_method(&sname, "neg"))
+                        {
+                            let sp = self.self_ptr_for_val(&v);
+                            return self.emit_direct_call_with_vals(
+                                &meta,
+                                Some(&sp),
+                                Vec::new(),
+                                fctx,
+                            );
+                        }
+                    }
                     let t = self.fresh_tmp();
                     if v.ty.is_sub16_float() {
                         let sign_mask = if matches!(v.ty, CgTy::F4E2M1) { 8 } else { 128 };
@@ -945,7 +988,7 @@ impl LlvmCodegen {
                                 self.emit_string_push_interp_parts(&sptr, parts, fctx);
                             } else {
                                 let rv = self.emit_expr(right, fctx);
-                                self.emit_string_push_val(&sptr, rv.clone());
+                                self.emit_string_push_val(&sptr, rv.clone(), fctx);
                                 self.drop_if_fresh_temp_string(right, &rv, fctx);
                             }
                             return Val {
@@ -962,7 +1005,7 @@ impl LlvmCodegen {
                                 self.emit_string_push_interp_parts(&lv.reg, parts, fctx);
                             } else {
                                 let rv = self.emit_expr(right, fctx);
-                                self.emit_string_push_val(&lv.reg, rv.clone());
+                                self.emit_string_push_val(&lv.reg, rv.clone(), fctx);
                                 self.drop_if_fresh_temp_string(right, &rv, fctx);
                             }
                             return lv;
@@ -976,6 +1019,113 @@ impl LlvmCodegen {
                 let rv = self.emit_expr(right, fctx);
                 if did_coalesce {
                     fctx.coalesced_array_bounds.clear();
+                }
+                // Trait-based operator overloading for structs & enums
+                if let CgTy::Struct(sname) | CgTy::Enum(sname) | CgTy::PayloadEnum(sname) =
+                    &lv.ty
+                {
+                    let sname = sname.clone();
+                    match op {
+                        BinOp::Eq | BinOp::Ne => {
+                            if let Some(meta) = self
+                                .method_metas
+                                .get(&(sname.clone(), "equals?".to_string()))
+                                .cloned()
+                                .or_else(|| self.ensure_generic_method(&sname, "equals?"))
+                            {
+                                let sp = self.self_ptr_for_val(&lv);
+                                let eq = self.emit_direct_call_with_vals(
+                                    &meta,
+                                    Some(&sp),
+                                    vec![rv],
+                                    fctx,
+                                );
+                                if *op == BinOp::Ne {
+                                    let ne = self.fresh_tmp();
+                                    writeln!(self.body_ir, "  {ne} = xor i1 {}, true", eq.reg)
+                                        .unwrap();
+                                    return Val {
+                                        reg: ne,
+                                        ty: CgTy::I1,
+                                    };
+                                }
+                                return eq;
+                            }
+                        }
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            if let Some(meta) = self
+                                .method_metas
+                                .get(&(sname.clone(), "compare".to_string()))
+                                .cloned()
+                                .or_else(|| self.ensure_generic_method(&sname, "compare"))
+                            {
+                                let sp = self.self_ptr_for_val(&lv);
+                                let cmp = self.emit_direct_call_with_vals(
+                                    &meta,
+                                    Some(&sp),
+                                    vec![rv],
+                                    fctx,
+                                );
+                                let pred = match op {
+                                    BinOp::Lt => "slt",
+                                    BinOp::Le => "sle",
+                                    BinOp::Gt => "sgt",
+                                    BinOp::Ge => "sge",
+                                    _ => unreachable!(),
+                                };
+                                let t = self.fresh_tmp();
+                                writeln!(
+                                    self.body_ir,
+                                    "  {t} = icmp {pred} i64 {}, 0",
+                                    cmp.reg
+                                )
+                                .unwrap();
+                                return Val {
+                                    reg: t,
+                                    ty: CgTy::I1,
+                                };
+                            }
+                        }
+                        BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Rem
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::Shl
+                        | BinOp::Shr => {
+                            let mname = match op {
+                                BinOp::Add => "add",
+                                BinOp::Sub => "sub",
+                                BinOp::Mul => "mul",
+                                BinOp::Div => "div",
+                                BinOp::Rem => "rem",
+                                BinOp::BitAnd => "bit_and",
+                                BinOp::BitOr => "bit_or",
+                                BinOp::BitXor => "bit_xor",
+                                BinOp::Shl => "shl",
+                                BinOp::Shr => "shr",
+                                _ => unreachable!(),
+                            };
+                            if let Some(meta) = self
+                                .method_metas
+                                .get(&(sname.clone(), mname.to_string()))
+                                .cloned()
+                                .or_else(|| self.ensure_generic_method(&sname, mname))
+                            {
+                                let sp = self.self_ptr_for_val(&lv);
+                                return self.emit_direct_call_with_vals(
+                                    &meta,
+                                    Some(&sp),
+                                    vec![rv],
+                                    fctx,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if fctx.saturating_mode && matches!(op, BinOp::Add | BinOp::Sub) {
                     if let Some(sat_val) = self.try_emit_saturating_binop(*op, &lv, &rv) {
@@ -1247,9 +1397,15 @@ impl LlvmCodegen {
                     (CgTy::Struct(sname), _) => {
                         if let Some(meta) = self
                             .method_metas
-                            .get(&(sname.clone(), "get".to_string()))
+                            .get(&(sname.clone(), "index".to_string()))
                             .cloned()
-                            .or_else(|| self.ensure_generic_method(sname, "get"))
+                            .or_else(|| self.ensure_generic_method(sname, "index"))
+                            .or_else(|| {
+                                self.method_metas
+                                    .get(&(sname.clone(), "get".to_string()))
+                                    .cloned()
+                                    .or_else(|| self.ensure_generic_method(sname, "get"))
+                            })
                         {
                             let kv = self.emit_expr(index, fctx);
                             self.emit_direct_call_with_vals(&meta, Some(&bval.reg), vec![kv], fctx)

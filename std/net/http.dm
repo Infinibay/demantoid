@@ -4043,7 +4043,10 @@ def https_worker_loop(
       break
     end
     cfd = acc.unwrap
-    match TlsAcceptor.accept_fd_shared(shared_ctx, handshake_timeout_ms, cfd)
+    tls_res = trusted(reason: "shared_ctx is borrowed from live HttpsServer::acceptor outliving this task_scope worker") do
+      TlsAcceptor.accept_fd_shared(shared_ctx, handshake_timeout_ms, cfd)
+    end
+    match tls_res
       when Err(_) then
         next
       when Ok(tstream) then
@@ -4431,7 +4434,10 @@ impl HttpsServer
     end
     configure_listener_poll!(@listener.fd, 100)
     served = AtomicI64.new(0)
-    _ = run_https_workers_rec(w, @listener.fd, @acceptor.raw_ctx, @handshake_timeout_ms, router, @config, served, max_requests)
+    raw_ctx = trusted(reason: "@acceptor stays alive for the entire duration of run_https_workers_rec") do
+      @acceptor.raw_ctx
+    end
+    _ = run_https_workers_rec(w, @listener.fd, raw_ctx, @handshake_timeout_ms, router, @config, served, max_requests)
     Ok(served.load)
   end
 

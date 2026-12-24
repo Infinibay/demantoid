@@ -15,7 +15,7 @@ impl Checker {
         block_body: Option<&[Stmt]>,
         expected: Option<&Ty>,
         outer_env: &HashMap<String, VarInfo>,
-        _outer_ctx: &FnCtx,
+        outer_ctx: &FnCtx,
     ) -> (Ty, Origin) {
         let (exp_params, exp_ret): (Option<&[Ty]>, Option<&Ty>) = match expected.map(Ty::base_ty) {
             Some(Ty::Fn {
@@ -64,6 +64,7 @@ impl Checker {
             ret_ty: declared_ret.clone(),
             in_loop: false,
             uses_clause: None,
+            in_trusted: outer_ctx.in_trusted,
         };
 
         let inferred_ret = if let Some(stmts) = block_body {

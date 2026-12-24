@@ -164,7 +164,17 @@ impl Checker {
                 }
                 for p in parts {
                     if let StringPart::Expr(e) = p {
-                        self.check_expr(e, env, ctx);
+                        let (ety, _) = self.check_expr(e, env, ctx);
+                        if matches!(ety.base_ty(), Ty::Struct { .. })
+                            && self.resolve_operator_method(&ety, "to_s").is_none()
+                        {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "cannot interpolate `{ety:?}` in string: type does not implement `Printable` (`to_s`)"
+                                ),
+                                e.span,
+                            ));
+                        }
                     }
                 }
                 (Ty::String, Origin::LocalOwned)
@@ -198,8 +208,10 @@ impl Checker {
                     .self_struct
                     .as_ref()
                     .and_then(|s| self.methods.get(&(s.clone(), name.clone())))
+                    .cloned()
                 {
                     if sig.params.is_empty() {
+                        self.check_trusted_call_requirement(&sig, expr.span, ctx);
                         (sig.ret.clone(), Origin::StaticLit)
                     } else {
                         (
@@ -210,8 +222,9 @@ impl Checker {
                             Origin::StaticLit,
                         )
                     }
-                } else if let Some(sig) = self.functions.get(name) {
+                } else if let Some(sig) = self.functions.get(name).cloned() {
                     if sig.params.is_empty() {
+                        self.check_trusted_call_requirement(&sig, expr.span, ctx);
                         (sig.ret.clone(), Origin::StaticLit)
                     } else {
                         (
@@ -370,14 +383,19 @@ impl Checker {
                         let ok = ty.is_unresolved()
                             || ty.is_int()
                             || ty.is_float()
+                            || matches!(tb, Ty::TypeParam(_))
                             || matches!(tb, Ty::SimdVec(e, _) if e.is_int() || e.is_float() || e.is_unresolved());
-                        if !ok {
+                        if ok {
+                            (ty, Origin::StaticLit)
+                        } else if let Some(sig) = self.resolve_operator_method(&ty, "neg") {
+                            (sig.ret, Origin::StaticLit)
+                        } else {
                             self.errors.push(Diagnostic::new(
-                                format!("cannot apply unary `-` to non-numeric type `{ty:?}`"),
+                                format!("cannot apply unary `-` to non-numeric type `{ty:?}` (implement `Neg` trait to overload `-`)"),
                                 expr.span,
                             ));
+                            (ty, Origin::StaticLit)
                         }
-                        (ty, Origin::StaticLit)
                     }
                     UnaryOp::Try => {
                         let (ty, origin) = self.check_expr(inner, env, ctx);
@@ -476,19 +494,50 @@ impl Checker {
                     | BinOp::Le
                     | BinOp::Gt
                     | BinOp::Ge => {
+                        let op_str = match op {
+                            BinOp::Eq => "==",
+                            BinOp::Ne => "!=",
+                            BinOp::Lt => "<",
+                            BinOp::Le => "<=",
+                            BinOp::Gt => ">",
+                            BinOp::Ge => ">=",
+                            _ => "==",
+                        };
                         if !Self::tys_comparable(&lt, &rt) {
-                            let op_str = match op {
-                                BinOp::Eq => "==",
-                                BinOp::Ne => "!=",
-                                BinOp::Lt => "<",
-                                BinOp::Le => "<=",
-                                BinOp::Gt => ">",
-                                BinOp::Ge => ">=",
-                                _ => "==",
-                            };
                             self.errors.push(Diagnostic::new(
                                 format!(
                                     "cannot compare incompatible types `{lt:?}` and `{rt:?}` with `{op_str}`"
+                                ),
+                                expr.span,
+                            ));
+                        } else if matches!(lt.base_ty(), Ty::Struct { .. })
+                            && matches!(rt.base_ty(), Ty::Struct { .. })
+                        {
+                            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                                if self.resolve_operator_method(&lt, "equals?").is_none() {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "cannot compare `{lt:?}` with `{op_str}`: type does not implement `Equatable` (add `#[derive(Equatable)]` or `impl Equatable`)"
+                                        ),
+                                        expr.span,
+                                    ));
+                                }
+                            } else if self.resolve_operator_method(&lt, "compare").is_none() {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "cannot order `{lt:?}` with `{op_str}`: type does not implement `Comparable` (add `#[derive(Comparable)]` or `impl Comparable`)"
+                                    ),
+                                    expr.span,
+                                ));
+                            }
+                        } else if matches!(lt.base_ty(), Ty::Enum(_))
+                            && matches!(rt.base_ty(), Ty::Enum(_))
+                            && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                            && self.resolve_operator_method(&lt, "compare").is_none()
+                        {
+                            self.errors.push(Diagnostic::new(
+                                format!(
+                                    "cannot order `{lt:?}` with `{op_str}`: type does not implement `Comparable` (add `#[derive(Comparable)]` or `impl Comparable`)"
                                 ),
                                 expr.span,
                             ));
@@ -672,6 +721,9 @@ impl Checker {
                     self.check_field_access(base, field, *safe_nav, expr.span, env, ctx);
                 // Module-qualified function reference used as a first-class value (e.g. `handlers.index`)
                 if let Some(s) = sig {
+                    if s.params.is_empty() {
+                        self.check_trusted_call_requirement(&s, expr.span, ctx);
+                    }
                     if !s.params.is_empty() {
                         let is_mod_ref = match &base.kind {
                             ExprKind::Ident(bname) => {
@@ -745,6 +797,26 @@ impl Checker {
                     | Ty::Pool(elem)
                     | Ty::SimdVec(elem, _) => *elem,
                     Ty::Map(_, val) => Ty::Option(val),
+                    Ty::Struct { .. } => {
+                        if let Some(sig) = self
+                            .resolve_operator_method(&bty, "index")
+                            .or_else(|| self.resolve_operator_method(&bty, "get"))
+                        {
+                            if let Some((_, _, kty)) = sig.params.first() {
+                                if !ity.can_coerce_to(kty) && !kty.is_unresolved() && !ity.is_unresolved() {
+                                    self.errors.push(Diagnostic::new(
+                                        format!(
+                                            "index type mismatch on `{bty:?}`: expected `{kty:?}`, found `{ity:?}`"
+                                        ),
+                                        index.span,
+                                    ));
+                                }
+                            }
+                            sig.ret
+                        } else {
+                            Ty::Unknown
+                        }
+                    }
                     _ => Ty::Unknown,
                 };
                 let res_origin = if ty.is_copy() && !ty.is_view() {
@@ -1068,8 +1140,34 @@ impl Checker {
                 env,
                 ctx,
             ),
-            ExprKind::TrustedBlock { body, .. }
-            | ExprKind::SaturatingBlock { body }
+            ExprKind::TrustedBlock { body, .. } => {
+                let mut inner = env.clone();
+                let trusted_ctx = FnCtx {
+                    in_trusted: true,
+                    ..ctx.clone()
+                };
+                let mut res = (Ty::Unit, Origin::StaticLit);
+                let diverges = Self::stmts_always_diverge(body);
+                for (idx, s) in body.iter().enumerate() {
+                    if idx + 1 == body.len() {
+                        if let StmtKind::Expr(e) = &s.kind {
+                            res = self.check_expr(e, &mut inner, &trusted_ctx);
+                            continue;
+                        }
+                    }
+                    self.check_stmt(s, &mut inner, &trusted_ctx, false);
+                }
+                if !diverges {
+                    Self::propagate_unnarrowings(env, &inner);
+                    Self::propagate_moves(env, &inner);
+                }
+                if diverges {
+                    (Ty::Unknown, Origin::StaticLit)
+                } else {
+                    res
+                }
+            }
+            ExprKind::SaturatingBlock { body }
             | ExprKind::FastMathBlock { body } => {
                 let mut inner = env.clone();
                 let mut res = (Ty::Unit, Origin::StaticLit);

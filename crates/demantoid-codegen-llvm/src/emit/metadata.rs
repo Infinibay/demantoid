@@ -70,6 +70,11 @@ impl LlvmCodegen {
             "attributes #12 = {{ nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }}"
         )
         .unwrap();
+        writeln!(
+            out,
+            "attributes #13 = {{ cold noinline nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }}"
+        )
+        .unwrap();
         for (idx, body) in self.extra_attr_groups.iter().enumerate() {
             writeln!(out, "attributes #{} = {{ {body} }}", 20 + idx).unwrap();
         }
@@ -285,6 +290,7 @@ impl LlvmCodegen {
                     slot_val.reg
                 )
                 .unwrap();
+                self.emit_array_init_assumes(&slot_val.reg, Some(&cap.to_string()));
                 let slot = LocalSlot {
                     ptr: slot_val.reg,
                     ty: arr_ty,

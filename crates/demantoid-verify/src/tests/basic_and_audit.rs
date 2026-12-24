@@ -904,3 +904,82 @@ end
     assert_eq!(outcome.audit.entries[0].reason, "hidden in array spread");
 }
 
+#[test]
+fn audit_strict_ffi_specs_hash_and_extern_spec_requires_verification() {
+    let base = r#"
+module FfiVerifyTest
+
+extern_spec("libc", allocator: :libc)
+  safe def c_div_pos(a: Int64, b: Int64) -> res: Int64 as "dm_div_pos"
+    requires b > 0
+    ensures  res >= 0
+  end
+end
+
+extern_spec("webp", sandbox: :wasm)
+  def probe(x: Int32) -> Int32
+end
+
+pub def leaky_raw(p: RawPtr) -> Bool
+  Ffi.null?(p)
+end
+
+pub trusted def safe_raw(p: RawPtr) -> Bool
+  Ffi.null?(p)
+end
+
+verified def ok_call(a: Int64) -> res: Int64
+  ensures res >= 0
+  libc.c_div_pos(a, 2)
+end
+"#;
+    let checked = check_str(base).expect("typecheck ok");
+    let report = audit_program(&checked);
+    assert!(
+        report.entries.iter().any(|e| e.kind == "extern_spec" && e.reason.contains("allocator: :libc")),
+        "expected in-process extern_spec with allocator: {:?}",
+        report.entries
+    );
+    assert!(
+        report
+            .entries
+            .iter()
+            .any(|e| e.kind == "extern_spec_sandboxed" && e.reason.contains("sandbox: :wasm")),
+        "expected sandboxed extern_spec entry: {:?}",
+        report.entries
+    );
+    assert_eq!(report.strict_ffi_violations.len(), 1);
+    assert_eq!(report.strict_ffi_violations[0].name, "leaky_raw");
+
+    // Verifier proves valid extern_spec requires + uses ensures
+    let outcome = verify_program(&checked, &VerifyOptions::default())
+        .expect("verifier must prove valid extern_spec call");
+    assert!(outcome.is_verified());
+
+    // Changing allocator changes specs.lock hash!
+    let changed_alloc = base.replace("allocator: :libc", "allocator: :dme");
+    let h1 = report.specs_hash;
+    let h2 = audit_program(&check_str(&changed_alloc).unwrap()).specs_hash;
+    assert_ne!(h1, h2, "changing extern_spec allocator must invalidate specs.lock");
+
+    // Violating extern_spec requires must be rejected by verifier!
+    let bad_req = r#"
+module FfiBadReq
+
+extern_spec("libc", allocator: :libc)
+  safe def c_div_pos(a: Int64, b: Int64) -> Int64 as "dm_div_pos"
+    requires b > 0
+  end
+end
+
+verified def bad_call(a: Int64, b: Int64) -> Int64
+  libc.c_div_pos(a, b)
+end
+"#;
+    let bad_checked = check_str(bad_req).expect("typecheck ok");
+    assert!(
+        verify_program(&bad_checked, &VerifyOptions::default()).is_err(),
+        "verifier must reject extern_spec call that violates `requires b > 0`"
+    );
+}
+

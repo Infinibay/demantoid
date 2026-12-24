@@ -88,6 +88,7 @@ impl Checker {
                 ret_ty: Ty::Unit,
                 uses_clause: None,
                 in_loop: false,
+                in_trusted: false,
             };
             for anc in &chain {
                 for tr_decl in &anc.transients {
@@ -146,6 +147,7 @@ impl Checker {
             ret_ty: Ty::Unit,
             uses_clause: None,
             in_loop: false,
+            in_trusted: false,
         };
         for f in fields {
             let Some(expected_ty) = st_info.field_map.get(&f.name).cloned() else {
@@ -183,6 +185,7 @@ impl Checker {
                         ret_ty: expected_ty.clone(),
                         uses_clause: None,
                         in_loop: false,
+                        in_trusted: false,
                     };
                     let vty = self.check_block_value(&blk.body, Some(&expected_ty), &mut env, &blk_ctx);
                     if !vty.can_coerce_to(&expected_ty) {
@@ -208,6 +211,7 @@ impl Checker {
                         ret_ty: expected_ty.clone(),
                         uses_clause: None,
                         in_loop: false,
+                        in_trusted: false,
                     };
                     let vty = self.check_block_value(&blk.body, Some(&expected_ty), &mut env, &blk_ctx);
                     if !vty.can_coerce_to(&expected_ty) {
@@ -234,6 +238,7 @@ impl Checker {
             ret_ty: Ty::Unit,
             uses_clause: None,
             in_loop: false,
+            in_trusted: false,
         };
         for blk in hooks {
             let mut env = HashMap::new();

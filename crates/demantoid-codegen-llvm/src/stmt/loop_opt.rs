@@ -439,6 +439,378 @@ impl LlvmCodegen {
         }
     }
 
+    pub(crate) fn try_emit_assume_guarded_while(
+        &mut self,
+        cond: &Expr,
+        contracts: &[ContractClause],
+        body: &[Stmt],
+        vectorize: bool,
+        fctx: &mut FnEmitCtx,
+    ) -> bool {
+        let ExprKind::Binary { op, left, right } = &cond.kind else {
+            return false;
+        };
+        if !matches!(op, BinOp::Lt | BinOp::Le) {
+            return false;
+        }
+        let ExprKind::Ident(iv_name) = &left.kind else {
+            return false;
+        };
+        let Some(iv_slot) = fctx.locals.get(iv_name).cloned() else {
+            return false;
+        };
+        if !matches!(iv_slot.ty, CgTy::I64 | CgTy::U64) {
+            return false;
+        }
+
+        // Recursively collect array reads, disqualified arrays, assigned vars, and statement count
+        // (including nested `while` loops, which standard single-loop BCE skips).
+        fn collect_nested(
+            stmts: &[Stmt],
+            read_arrs: &mut HashSet<String>,
+            disqualified: &mut HashSet<String>,
+            assigned_vars: &mut HashSet<String>,
+            count: &mut usize,
+        ) -> bool {
+            fn visit_e(
+                e: &Expr,
+                read_arrs: &mut HashSet<String>,
+                disqualified: &mut HashSet<String>,
+                assigned_vars: &mut HashSet<String>,
+                count: &mut usize,
+            ) -> bool {
+                match &e.kind {
+                    ExprKind::TrustedBlock { .. } | ExprKind::Lambda { .. } => false,
+                    ExprKind::Index { base, index } => {
+                        if let ExprKind::Ident(arr) = &base.kind {
+                            read_arrs.insert(arr.clone());
+                        } else if !visit_e(base, read_arrs, disqualified, assigned_vars, count) {
+                            return false;
+                        }
+                        visit_e(index, read_arrs, disqualified, assigned_vars, count)
+                    }
+                    ExprKind::Call { callee, args, block, .. } => {
+                        if block.is_some() {
+                            return false;
+                        }
+                        if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                            if let ExprKind::Ident(arr) = &base.kind {
+                                if !matches!(field.as_str(), "len" | "size" | "empty?") {
+                                    disqualified.insert(arr.clone());
+                                }
+                            } else if !visit_e(base, read_arrs, disqualified, assigned_vars, count) {
+                                return false;
+                            }
+                        } else if !visit_e(callee, read_arrs, disqualified, assigned_vars, count) {
+                            return false;
+                        }
+                        for a in args {
+                            if let ExprKind::Ident(n) = &a.value.kind {
+                                disqualified.insert(n.clone());
+                            } else if let ExprKind::Unary { expr: inner, .. } = &a.value.kind {
+                                if let ExprKind::Ident(n) = &inner.kind {
+                                    disqualified.insert(n.clone());
+                                }
+                            }
+                            if !visit_e(&a.value, read_arrs, disqualified, assigned_vars, count) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                    ExprKind::If {
+                        cond,
+                        then_branch,
+                        elsifs,
+                        else_branch,
+                    } => {
+                        match cond.as_ref() {
+                            IfCond::Expr(c) | IfCond::Binding { value: c, .. } => {
+                                if !visit_e(c, read_arrs, disqualified, assigned_vars, count) {
+                                    return false;
+                                }
+                            }
+                        }
+                        if !collect_nested(then_branch, read_arrs, disqualified, assigned_vars, count) {
+                            return false;
+                        }
+                        for (ec, eb) in elsifs {
+                            match ec {
+                                IfCond::Expr(c) | IfCond::Binding { value: c, .. } => {
+                                    if !visit_e(c, read_arrs, disqualified, assigned_vars, count) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            if !collect_nested(eb, read_arrs, disqualified, assigned_vars, count) {
+                                return false;
+                            }
+                        }
+                        if let Some(eb) = else_branch {
+                            if !collect_nested(eb, read_arrs, disqualified, assigned_vars, count) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                    ExprKind::Match { scrutinee, arms } => {
+                        if !visit_e(scrutinee, read_arrs, disqualified, assigned_vars, count) {
+                            return false;
+                        }
+                        for arm in arms {
+                            if !collect_nested(&arm.body, read_arrs, disqualified, assigned_vars, count) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                    ExprKind::Binary { left, right, .. } => {
+                        visit_e(left, read_arrs, disqualified, assigned_vars, count)
+                            && visit_e(right, read_arrs, disqualified, assigned_vars, count)
+                    }
+                    ExprKind::Unary { expr, .. }
+                    | ExprKind::Spread(expr)
+                    | ExprKind::FieldAccess { base: expr, .. } => {
+                        visit_e(expr, read_arrs, disqualified, assigned_vars, count)
+                    }
+                    ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
+                        for x in es {
+                            if !visit_e(x, read_arrs, disqualified, assigned_vars, count) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                    _ => true,
+                }
+            }
+
+            for s in stmts {
+                *count += 1;
+                if *count > 80 {
+                    return false;
+                }
+                match &s.kind {
+                    StmtKind::Defer(_) => return false,
+                    StmtKind::While { cond, body, .. } => {
+                        if !visit_e(cond, read_arrs, disqualified, assigned_vars, count)
+                            || !collect_nested(body, read_arrs, disqualified, assigned_vars, count)
+                        {
+                            return false;
+                        }
+                    }
+                    StmtKind::For { iter, body, .. } => {
+                        if !visit_e(iter, read_arrs, disqualified, assigned_vars, count)
+                            || !collect_nested(body, read_arrs, disqualified, assigned_vars, count)
+                        {
+                            return false;
+                        }
+                    }
+                    StmtKind::TypedLet { name, value, .. } => {
+                        assigned_vars.insert(name.clone());
+                        disqualified.insert(name.clone());
+                        if !visit_e(value, read_arrs, disqualified, assigned_vars, count) {
+                            return false;
+                        }
+                    }
+                    StmtKind::Assign { target, value, .. } => {
+                        if !visit_e(value, read_arrs, disqualified, assigned_vars, count) {
+                            return false;
+                        }
+                        match target {
+                            AssignTarget::Expr(lhs) => match &lhs.kind {
+                                ExprKind::Ident(n) => {
+                                    assigned_vars.insert(n.clone());
+                                    disqualified.insert(n.clone());
+                                }
+                                ExprKind::Index { base, index } => {
+                                    if let ExprKind::Ident(arr) = &base.kind {
+                                        read_arrs.insert(arr.clone());
+                                    } else if !visit_e(base, read_arrs, disqualified, assigned_vars, count) {
+                                        return false;
+                                    }
+                                    if !visit_e(index, read_arrs, disqualified, assigned_vars, count) {
+                                        return false;
+                                    }
+                                }
+                                _ => {
+                                    if !visit_e(lhs, read_arrs, disqualified, assigned_vars, count) {
+                                        return false;
+                                    }
+                                }
+                            },
+                            AssignTarget::Tuple(ns) => {
+                                for n in ns {
+                                    assigned_vars.insert(n.clone());
+                                    disqualified.insert(n.clone());
+                                }
+                            }
+                            AssignTarget::Multi(ts) => {
+                                for t in ts {
+                                    if let ExprKind::Ident(n) = &t.kind {
+                                        assigned_vars.insert(n.clone());
+                                        disqualified.insert(n.clone());
+                                    }
+                                }
+                            }
+                            AssignTarget::StructFields(fs) => {
+                                for (_, n) in fs {
+                                    assigned_vars.insert(n.clone());
+                                    disqualified.insert(n.clone());
+                                }
+                            }
+                        }
+                    }
+                    StmtKind::Expr(e) => {
+                        if !visit_e(e, read_arrs, disqualified, assigned_vars, count) {
+                            return false;
+                        }
+                    }
+                    StmtKind::Return { value, guard } => {
+                        if let Some(e) = value {
+                            if !visit_e(e, read_arrs, disqualified, assigned_vars, count) {
+                                return false;
+                            }
+                        }
+                        if let Some(PostfixGuard::If(g) | PostfixGuard::Unless(g)) = guard {
+                            if !visit_e(g, read_arrs, disqualified, assigned_vars, count) {
+                                return false;
+                            }
+                        }
+                    }
+                    StmtKind::Break { guard } | StmtKind::Next { guard } => {
+                        if let Some(PostfixGuard::If(g) | PostfixGuard::Unless(g)) = guard {
+                            if !visit_e(g, read_arrs, disqualified, assigned_vars, count) {
+                                return false;
+                            }
+                        }
+                    }
+                    StmtKind::Proof(_) => {}
+                }
+            }
+            true
+        }
+
+        let mut read_arrs: HashSet<String> = HashSet::new();
+        let mut disqualified: HashSet<String> = HashSet::new();
+        let mut assigned_vars: HashSet<String> = HashSet::new();
+        let mut count = 0usize;
+        if !collect_nested(body, &mut read_arrs, &mut disqualified, &mut assigned_vars, &mut count) {
+            return false;
+        }
+        if !Self::is_loop_invariant_int_expr(right, &assigned_vars, fctx) {
+            return false;
+        }
+
+        let mut cands: Vec<(String, LocalSlot)> = read_arrs
+            .into_iter()
+            .filter(|a| !disqualified.contains(a))
+            .filter_map(|a| {
+                let slot = fctx.locals.get(&a)?.clone();
+                if let CgTy::DmArray(ref elem) = slot.ty {
+                    if self.can_direct_gep_array_elem_checked(elem) {
+                        return Some((a, slot));
+                    }
+                }
+                None
+            })
+            .collect();
+        if cands.is_empty() || cands.len() > 2 {
+            return false;
+        }
+        cands.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Emit preheader check: `bound >= 0 && bound <= arr.len` (or `< arr.len` for `<=`).
+        // Fast path gives LLVM `@llvm.assume(bound_ok)` and runs the exact same checked loop
+        // so LLVM eliminates every provably-safe bounds check while preserving 100% soundness.
+        let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let len_range = self.nonneg_size_range_md();
+        let likely_md = self.likely_branch_md();
+        let bound_raw = self.emit_expr(right, fctx);
+        let bound_sz = self.coerce_size(bound_raw.clone());
+
+        let mut cond_reg = if !bound_raw.ty.is_unsigned() {
+            let b64 = self.coerce_val(bound_raw, &CgTy::I64);
+            let nonneg = self.fresh_tmp();
+            writeln!(self.body_ir, "  {nonneg} = icmp sge i64 {}, 0", b64.reg).unwrap();
+            Some(nonneg)
+        } else {
+            None
+        };
+
+        let cmp_op = if *op == BinOp::Le { "ult" } else { "ule" };
+        for (_, slot) in &cands {
+            let len_gep = self.fresh_tmp();
+            let len_val = self.fresh_tmp();
+            let ok = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 1",
+                slot.ptr
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {ok} = icmp {cmp_op} {sz} {}, {len_val}",
+                bound_sz.reg
+            )
+            .unwrap();
+            cond_reg = match cond_reg {
+                None => Some(ok),
+                Some(prev) => {
+                    let combined = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {combined} = and i1 {prev}, {ok}").unwrap();
+                    Some(combined)
+                }
+            };
+        }
+        let guard_reg = cond_reg.unwrap();
+
+        let fast_lbl = self.fresh_lbl("while_bce_fast");
+        let slow_lbl = self.fresh_lbl("while_bce_slow");
+        let done_lbl = self.fresh_lbl("while_bce_done");
+        writeln!(
+            self.body_ir,
+            "  br i1 {guard_reg}, label %{fast_lbl}, label %{slow_lbl}, !prof !{likely_md}"
+        )
+        .unwrap();
+
+        let saved_in_ver = fctx.in_versioned_loop;
+        fctx.in_versioned_loop = true;
+
+        writeln!(self.body_ir, "{fast_lbl}:").unwrap();
+        writeln!(self.body_ir, "  call void @llvm.assume(i1 {guard_reg})").unwrap();
+        self.stats.assumes_emitted += 1;
+        self.emit_sequential_while_raw(cond, contracts, body, vectorize, fctx);
+        let fast_term = fctx.terminated;
+        if !fast_term {
+            writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+        }
+        fctx.terminated = false;
+
+        writeln!(self.body_ir, "{slow_lbl}:").unwrap();
+        self.emit_sequential_while_raw(cond, contracts, body, vectorize, fctx);
+        let slow_term = fctx.terminated;
+        if !slow_term {
+            writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+        }
+        fctx.in_versioned_loop = saved_in_ver;
+
+        if fast_term && slow_term {
+            fctx.terminated = true;
+        } else {
+            fctx.terminated = false;
+            writeln!(self.body_ir, "{done_lbl}:").unwrap();
+        }
+        true
+    }
+
     pub(crate) fn try_emit_versioned_while(
         &mut self,
         cond: &Expr,
@@ -448,7 +820,7 @@ impl LlvmCodegen {
         fctx: &mut FnEmitCtx,
     ) -> bool {
         if Self::count_stmts_and_check_versionable(body).is_none() {
-            return false;
+            return self.try_emit_assume_guarded_while(cond, contracts, body, vectorize, fctx);
         }
         let mut reads: Vec<(String, &Expr)> = Vec::new();
         let mut writes: Vec<(String, &Expr)> = Vec::new();

@@ -2154,6 +2154,7 @@ def classify_poll(ev: Int32) -> Int64
   end
 end
 
+trusted(reason: "e2e test for std.os.ffi raw primitives")
 def main
   # 1. Module-qualified std.os.sys constants evaluate to exact values
   assert sys.POLLIN == 1_i32

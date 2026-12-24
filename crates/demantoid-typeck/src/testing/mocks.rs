@@ -750,6 +750,7 @@ impl Checker {
                                     ret_ty: ret_ty.as_ref().clone(),
                                     uses_clause: None,
                                     in_loop: false,
+                                    in_trusted: ctx.in_trusted,
                                 };
                                 let got_ret = self.check_block_value(
                                     &blk.body,
@@ -1099,6 +1100,7 @@ impl Checker {
                     ret_ty: Ty::Bool,
                     uses_clause: None,
                     in_loop: false,
+                    in_trusted: ctx.in_trusted,
                 };
                 let rty = self.check_block_value(&blk.body, Some(&Ty::Bool), &mut blk_env, &blk_ctx);
                 if !matches!(rty, Ty::Bool | Ty::Unknown) {

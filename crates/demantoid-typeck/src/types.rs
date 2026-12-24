@@ -336,11 +336,16 @@ pub struct FnSig {
     pub name: String,
     pub params: Vec<(ParamMode, String, Ty)>,
     pub param_defaults: Vec<Option<Expr>>,
+    pub ffi_param_ownership: Vec<Option<FfiParamOwnership>>,
     pub ret: Ty,
     pub is_verified: bool,
     pub is_total: bool,
     pub is_view: bool,
     pub is_trusted: bool,
+    pub requires_caller_trusted: bool,
+    pub is_extern: bool,
+    pub is_safe_extern: bool,
+    pub extern_sandbox: ExternSandbox,
     pub is_delegate_stub: bool,
 }
 
@@ -414,4 +419,5 @@ pub(crate) struct FnCtx {
     pub(crate) ret_ty: Ty,
     pub(crate) uses_clause: Option<HashMap<String, bool>>,
     pub(crate) in_loop: bool,
+    pub(crate) in_trusted: bool,
 }

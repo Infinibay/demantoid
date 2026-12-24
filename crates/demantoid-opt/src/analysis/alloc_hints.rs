@@ -138,6 +138,66 @@ fn eval_const_loop_iters(iter: &Expr, consts: &HashMap<String, i128>) -> Option<
     usize::try_from(count).ok()
 }
 
+fn eval_const_while_iters(
+    cond: &Expr,
+    body: &[Stmt],
+    consts: &HashMap<String, i128>,
+) -> Option<usize> {
+    let ExprKind::Binary { op, left, right } = &cond.kind else {
+        return None;
+    };
+    if !matches!(op, BinOp::Lt | BinOp::Le) {
+        return None;
+    }
+    let ExprKind::Ident(var) = &left.kind else {
+        return None;
+    };
+    let start = *consts.get(var)?;
+    let bound = eval_const_i128(right, consts)?;
+    // Verify the loop body increments `var` by +1 at top level (e.g. `i += 1` or `i = i + 1`).
+    let has_unit_inc = body.iter().any(|s| match &s.kind {
+        StmtKind::Assign {
+            target: AssignTarget::Expr(lhs),
+            op: AssignOp::AddAssign,
+            value,
+        } if matches!(&lhs.kind, ExprKind::Ident(n) if n == var) => {
+            eval_const_i128(value, consts) == Some(1)
+        }
+        StmtKind::Assign {
+            target: AssignTarget::Expr(lhs),
+            op: AssignOp::Assign,
+            value,
+        } if matches!(&lhs.kind, ExprKind::Ident(n) if n == var) => {
+            if let ExprKind::Binary {
+                op: BinOp::Add,
+                left: al,
+                right: ar,
+            } = &value.kind
+            {
+                (matches!(&al.kind, ExprKind::Ident(n) if n == var)
+                    && eval_const_i128(ar, consts) == Some(1))
+                    || (matches!(&ar.kind, ExprKind::Ident(n) if n == var)
+                        && eval_const_i128(al, consts) == Some(1))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    });
+    if !has_unit_inc {
+        return None;
+    }
+    let count = if *op == BinOp::Le {
+        bound.checked_sub(start)?.checked_add(1)?
+    } else {
+        bound.checked_sub(start)?
+    };
+    if count <= 0 {
+        return None;
+    }
+    usize::try_from(count).ok()
+}
+
 fn collect_candidates_and_loop_growth(
     stmts: &[Stmt],
     local_consts: &mut HashMap<String, i128>,
@@ -210,13 +270,19 @@ fn collect_candidates_and_loop_growth(
                     hints,
                 );
             }
-            StmtKind::While { body, .. } => {
+            StmtKind::While { cond, body, .. } => {
+                let const_iters = eval_const_while_iters(cond, body, local_consts);
+                let nested_iters = match loop_iters {
+                    None => Some(const_iters),
+                    Some(Some(outer)) => Some(const_iters.and_then(|inner| outer.checked_mul(inner))),
+                    Some(None) => Some(None),
+                };
                 collect_candidates_and_loop_growth(
                     body,
                     local_consts,
                     candidates,
                     already_stack,
-                    Some(None),
+                    nested_iters,
                     hints,
                 );
             }

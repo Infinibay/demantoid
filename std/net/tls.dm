@@ -18,9 +18,9 @@ import std.os.ffi
 # ============================================================
 
 #[cfg(unix)]
-extern_spec("ssl", link: "ssl")
-  def tls_client_method -> RawPtr as "TLS_client_method"
-  def tls_server_method -> RawPtr as "TLS_server_method"
+extern_spec("ssl", link: "ssl", allocator: :custom(free: "SSL_free"))
+  def tls_client_method -> borrows_static RawPtr as "TLS_client_method"
+  def tls_server_method -> borrows_static RawPtr as "TLS_server_method"
   def ssl_ctx_new(meth: RawPtr) -> RawPtr as "SSL_CTX_new"
   def ssl_ctx_free(ctx: RawPtr) as "SSL_CTX_free"
   def ssl_ctx_set_default_verify_paths(ctx: RawPtr) -> Int32 as "SSL_CTX_set_default_verify_paths"
@@ -55,9 +55,9 @@ extern_spec("ssl", link: "ssl")
 end
 
 #[cfg(windows)]
-extern_spec("ssl", link: "libssl")
-  def tls_client_method -> RawPtr as "TLS_client_method"
-  def tls_server_method -> RawPtr as "TLS_server_method"
+extern_spec("ssl", link: "libssl", allocator: :custom(free: "SSL_free"))
+  def tls_client_method -> borrows_static RawPtr as "TLS_client_method"
+  def tls_server_method -> borrows_static RawPtr as "TLS_server_method"
   def ssl_ctx_new(meth: RawPtr) -> RawPtr as "SSL_CTX_new"
   def ssl_ctx_free(ctx: RawPtr) as "SSL_CTX_free"
   def ssl_ctx_set_default_verify_paths(ctx: RawPtr) -> Int32 as "SSL_CTX_set_default_verify_paths"
@@ -92,7 +92,7 @@ extern_spec("ssl", link: "libssl")
 end
 
 #[cfg(unix)]
-extern_spec("crypto", link: "crypto")
+extern_spec("crypto", link: "crypto", allocator: :custom(free: "OPENSSL_free"))
   def err_clear_error as "ERR_clear_error"
   def err_get_error -> UInt64 as "ERR_get_error"
   def err_error_string_n(e: UInt64, buf: RawPtr, len: Size) as "ERR_error_string_n"
@@ -106,7 +106,7 @@ extern_spec("crypto", link: "crypto")
 end
 
 #[cfg(windows)]
-extern_spec("crypto", link: "libcrypto")
+extern_spec("crypto", link: "libcrypto", allocator: :custom(free: "OPENSSL_free"))
   def err_clear_error as "ERR_clear_error"
   def err_get_error -> UInt32 as "ERR_get_error"
   def err_error_string_n(e: UInt32, buf: RawPtr, len: Size) as "ERR_error_string_n"
@@ -309,6 +309,10 @@ def strip_ip_brackets(host: StrView) -> StrView
   end
 end
 
+# SAFETY (L10 + H3): OpenSSL's `SSL_select_next_proto` stores a pointer into `proto` into `*out`,
+# which OpenSSL reads AFTER this callback returns. Therefore `proto` MUST remain a compile-time
+# string literal (`DM_TAG_STATIC`, immutable static storage), NEVER a local/SSO/heap string!
+#[extern_c(no_unwind)]
 def alpn_select_http11(s: RawPtr, out: RawPtr, outlen: RawPtr, in_p: RawPtr, inlen: UInt32, arg: RawPtr) -> Int32
   _ = s
   _ = arg
@@ -319,6 +323,7 @@ def alpn_select_http11(s: RawPtr, out: RawPtr, outlen: RawPtr, in_p: RawPtr, inl
   if rc == OPENSSL_NPN_NEGOTIATED then SSL_TLSEXT_ERR_OK else SSL_TLSEXT_ERR_NOACK end
 end
 
+#[extern_c(no_unwind)]
 def alpn_select_h2_http11(s: RawPtr, out: RawPtr, outlen: RawPtr, in_p: RawPtr, inlen: UInt32, arg: RawPtr) -> Int32
   _ = s
   _ = arg
@@ -329,6 +334,7 @@ def alpn_select_h2_http11(s: RawPtr, out: RawPtr, outlen: RawPtr, in_p: RawPtr, 
   if rc == OPENSSL_NPN_NEGOTIATED then SSL_TLSEXT_ERR_OK else SSL_TLSEXT_ERR_NOACK end
 end
 
+#[extern_c(no_unwind)]
 def alpn_select_h2(s: RawPtr, out: RawPtr, outlen: RawPtr, in_p: RawPtr, inlen: UInt32, arg: RawPtr) -> Int32
   _ = s
   _ = arg
@@ -1250,7 +1256,9 @@ def load_pem_memory_into_ctx(ctx: RawPtr, cert_pem: StrView, key_pem: StrView) -
   end
 
   openssl_clear_errors!()
-  cbio = trusted(reason: "BIO_new_mem_buf creates read-only BIO over cert_pem bytes") do
+  # SAFETY (L3 pinned borrow): `BIO_new_mem_buf` does NOT copy `cert_pem`; `cert_pem` must remain
+  # alive and unmutated for the entire lifetime of `cbio` until `BIO_free(cbio)` below.
+  cbio = trusted(reason: "BIO_new_mem_buf creates read-only BIO borrowing cert_pem until BIO_free(cbio)") do
     crypto.bio_new_mem_buf(cert_pem.as_bytes.as_ptr, clen.to_i32)
   end
   if Ffi.null?(cbio)
@@ -1471,11 +1479,13 @@ impl TlsAcceptor
       close_fd_raw!(tcp_fd)
       return Err(TlsError.of("TlsAcceptor: acceptor is closed"))
     end
-    TlsAcceptor.accept_fd_shared(@ctx, @handshake_timeout_ms, tcp_fd)
+    trusted(reason: "@ctx is owned by this live TlsAcceptor and stays alive during accept_fd_shared") do
+      TlsAcceptor.accept_fd_shared(@ctx, @handshake_timeout_ms, tcp_fd)
+    end
   end
 
   # Thread-safe helper accepting on a shared `SSL_CTX` borrowed from a live `TlsAcceptor` (e.g. inside `task_scope`).
-  pub def accept_fd_shared(shared_ctx: RawPtr, handshake_timeout_ms: Int64, tcp_fd: Int32) -> Result[TlsStream, TlsError]
+  pub trusted def accept_fd_shared(shared_ctx: RawPtr, handshake_timeout_ms: Int64, tcp_fd: Int32) -> Result[TlsStream, TlsError]
     if Ffi.null?(shared_ctx)
       close_fd_raw!(tcp_fd)
       return Err(TlsError.of("TlsAcceptor: null shared SSL_CTX"))
@@ -1529,7 +1539,7 @@ impl TlsAcceptor
     accept_fd(raw_fd)
   end
 
-  pub def raw_ctx -> RawPtr
+  pub trusted def raw_ctx -> RawPtr
     @ctx
   end
 

@@ -780,6 +780,7 @@ fn core_mmio_bitfields_and_volatile_regs() {
 import std.core.mmio
 import std.os.ffi
 
+trusted(reason: "test volatile MMIO over FFI buffer")
 def main -> Int64
   # Bitfield helpers
   assert mmio.mask32(4_u32, 4_u32) == 0xF0_u32
@@ -2449,6 +2450,7 @@ fn os_ffi_alloc_read_write_memmove_and_c_helpers() {
 
 import std.os.ffi
 
+trusted(reason: "test raw FFI alloc/read/write/memmove helpers")
 def main -> Int64
   assert ffi.null?(ffi.null)
   assert ffi.c_strlen("demantoid") == 9_u64

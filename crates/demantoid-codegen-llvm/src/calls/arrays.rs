@@ -857,23 +857,52 @@ impl LlvmCodegen {
         } else {
             mapped.ty.clone()
         };
+        let mut out_data_ptr_opt: Option<String> = None;
         if !fctx.terminated {
             let mc = self.coerce_val(mapped, &res_elem_ty);
-            let ms = self.store_to_slot(&mc);
-            writeln!(
-                self.body_ir,
-                "  call void @dm_array_push(ptr {out_arr_reg}, ptr {})",
-                ms.ptr
-            )
-            .unwrap();
+            if self.can_direct_gep_array_elem_checked(&res_elem_ty) {
+                let out_data_ptr = self.fresh_tmp();
+                let res_elem_ll = res_elem_ty.llvm_slot_name(self.opts.target);
+                let dst_ep = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {dst_ep} = getelementptr inbounds nuw {res_elem_ll}, ptr {out_data_ptr}, {sz} {}",
+                    isz.reg
+                )
+                .unwrap();
+                self.store_into_ptr(&dst_ep, &mc);
+                out_data_ptr_opt = Some(out_data_ptr);
+            } else {
+                let ms = self.store_to_slot(&mc);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_array_push(ptr {out_arr_reg}, ptr {})",
+                    ms.ptr
+                )
+                .unwrap();
+            }
             let ni = self.fresh_tmp();
-            writeln!(self.body_ir, "  {ni} = add i64 {}, 1", i.reg).unwrap();
+            writeln!(self.body_ir, "  {ni} = add nuw nsw i64 {}, 1", i.reg).unwrap();
             writeln!(self.body_ir, "  store i64 {ni}, ptr {}", idx.ptr).unwrap();
             writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
         }
         fctx.terminated = false;
 
         writeln!(self.body_ir, "{end_l}:").unwrap();
+        if out_data_ptr_opt.is_some() {
+            let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+            let out_len_gep = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {out_len_gep} = getelementptr inbounds nuw %DmArray, ptr {out_arr_reg}, i32 0, i32 1"
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  store {sz} {len}, ptr {out_len_gep}, !tbaa !{hdr_tbaa}"
+            )
+            .unwrap();
+        }
 
         let loop_ir = std::mem::replace(&mut self.body_ir, pre_loop_ir);
         let esz = res_elem_ty
@@ -884,6 +913,14 @@ impl LlvmCodegen {
             "  call void @dm_rt_array_with_capacity(ptr {out_arr_reg}, {sz} {esz}, {sz} {len})"
         )
         .unwrap();
+        if let Some(out_data_ptr) = out_data_ptr_opt {
+            let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+            writeln!(
+                self.body_ir,
+                "  {out_data_ptr} = load ptr, ptr {out_arr_reg}, !tbaa !{hdr_tbaa}"
+            )
+            .unwrap();
+        }
         self.body_ir.push_str(&loop_ir);
 
         Val {

@@ -1459,6 +1459,7 @@ extern_spec("glob")
   def read_c_globals -> Int64
 end
 
+trusted(reason: "test ELF sections with C globals")
 def main -> Int64
   s = "RODATA_CONSTANT_STRING_MARKER"
   puts "#{s}:#{glob.read_c_globals}"
@@ -1728,6 +1729,7 @@ extern_spec("opaque")
   def opaque_tick(x: Int64) -> Int64
 end
 
+trusted(reason: "test callee-saved register preservation across C calls")
 def across_calls(a: Int64, b: Int64, c: Int64) -> Int64
   r1 = opaque.opaque_tick(a)
   r2 = opaque.opaque_tick(b)
@@ -1803,6 +1805,7 @@ extern_spec("clib")
   def make_small_pair(x: Int64, y: Int64) -> SmallPair
 end
 
+trusted(reason: "test SysV small repr(C) struct return")
 def main -> Int64
   p = clib.make_small_pair(10, 20)
   puts "#{p.a},#{p.b}"
@@ -1851,6 +1854,7 @@ extern_spec("clib")
   def make_big4(seed: Int64) -> Big4
 end
 
+trusted(reason: "test SysV large repr(C) struct sret return")
 def main -> Int64
   v = clib.make_big4(100)
   puts "#{v.a},#{v.b},#{v.c},#{v.d}"
@@ -1913,6 +1917,7 @@ extern_spec("clib")
   def check_mixed_c(m: MixedC) -> Int64
 end
 
+trusted(reason: "test repr(C) padding and field offsets")
 def main -> Int64
   assert(Mem.size_of[MixedC]() == 32_u64)
   assert(Mem.align_of[MixedC]() == 8_u64)
@@ -1969,6 +1974,7 @@ extern_spec("clib")
   def check_cacheline(p: CacheLineC) -> Int64
 end
 
+trusted(reason: "test repr(C, align(64)) overalignment")
 def main -> Int64
   assert(Mem.align_of[Aligned16]() == 16_u64)
   assert(Mem.size_of[Aligned16]() == 16_u64)
@@ -2116,6 +2122,7 @@ extern_spec("h")
   def c_triple_plus_one(x: Int64) -> Int64
 end
 
+trusted(reason: "test Full-LTO cross-language C bitcode inlining")
 def main -> Int64
   puts h.c_triple_plus_one(13)
   0
@@ -2175,6 +2182,7 @@ extern_spec("geo")
   def seg_shift(mut s: SegC, dx: Float64, dy: Float64)
 end
 
+trusted(reason: "test nested repr(C) structs with mut borrow")
 def main -> Int64
   s = SegC.new(a: PtC.new(x: 1.0, y: 2.0), b: PtC.new(x: 4.0, y: 6.0))
   d1 = geo.seg_dx_plus_dy(s)
@@ -2325,6 +2333,7 @@ module FfiRawIo
 
 import std.os.ffi
 
+trusted(reason: "test libc memset/memmove and typed rawptr IO")
 def main -> Int64
   buf = StdOsFfi.alloc(32_u64)
   assert(!StdOsFfi.null?(buf))
@@ -2470,6 +2479,7 @@ module FfiNullSafe
 
 import std.os.ffi
 
+trusted(reason: "test null-safety of rawptr and cstr helpers")
 def main -> Int64
   n = StdOsFfi.null
   assert(StdOsFfi.null?(n))

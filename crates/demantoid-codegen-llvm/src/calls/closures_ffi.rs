@@ -882,7 +882,32 @@ impl LlvmCodegen {
         ret_val
     }
 
-    pub(crate) fn emit_io_print(&mut self, func: &str, v: Val) {
+    pub(crate) fn emit_io_print(&mut self, func: &str, v: Val, fctx: &mut FnEmitCtx) {
+        if let CgTy::Struct(sname) | CgTy::Enum(sname) | CgTy::PayloadEnum(sname) = &v.ty {
+            let sname = sname.clone();
+            if let Some(meta) = self
+                .method_metas
+                .get(&(sname.clone(), "to_s".to_string()))
+                .cloned()
+                .or_else(|| self.ensure_generic_method(&sname, "to_s"))
+            {
+                let sp = self.self_ptr_for_val(&v);
+                let sv_owned =
+                    self.emit_direct_call_with_vals(&meta, Some(&sp), Vec::new(), fctx);
+                let sv = self.string_to_str(&sv_owned);
+                let rt = match func {
+                    "print" => "@dm_rt_print_str",
+                    "eputs" => "@dm_rt_eputs_str",
+                    "eprint" => "@dm_rt_eprint_str",
+                    _ => "@dm_rt_puts_str",
+                };
+                writeln!(self.body_ir, "  call void {rt}(ptr {})", sv.reg).unwrap();
+                if matches!(sv_owned.ty, CgTy::DmString) {
+                    self.emit_string_drop(&sv_owned.reg);
+                }
+                return;
+            }
+        }
         match v.ty {
             CgTy::DmString | CgTy::DmStr | CgTy::DmBytes => {
                 let sv = self.string_to_str(&v);

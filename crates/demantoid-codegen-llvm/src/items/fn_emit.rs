@@ -991,6 +991,13 @@ impl LlvmCodegen {
         if !llvm_feat_tokens.is_empty() {
             fn_attrs.push("noinline".to_string());
         }
+        let has_extern_c_no_unwind = f.attrs.iter().any(|a| {
+            a.name == "extern_c"
+                && (a.args.is_empty() || a.args.iter().any(|arg| arg == "no_unwind"))
+        });
+        if has_extern_c_no_unwind {
+            fn_attrs.push("nounwind".to_string());
+        }
 
         writeln!(
             self.body_ir,

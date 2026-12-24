@@ -424,9 +424,11 @@ def test_str_as_cstr_temp_drop -> Size
   total = 0_u64
   i = 0
   while i < 3
-owned = sub.to_string
-total += libc.c_strlen(owned.as_cstr)
-i += 1
+    owned = sub.to_string
+    total += trusted(reason: "owned is NUL-terminated for strlen") do
+      libc.c_strlen(owned.as_cstr)
+    end
+    i += 1
   end
   total
 end
@@ -496,28 +498,32 @@ struct File
 end
 
 impl File
+  trusted(reason: "test dm_rt fs_open")
   def open_readonly(path: StrView) -> File
-fd = dm_rt.fs_open(path, 0_i32, 0_i32)
-File.new(fd: fd)
+    fd = dm_rt.fs_open(path, 0_i32, 0_i32)
+    File.new(fd: fd)
   end
 
+  trusted(reason: "test dm_rt fs_close")
   def close_now!
-if @fd >= 0_i32
-  _rc = dm_rt.fs_close(@fd)
-  @fd = -1_i32
-end
+    if @fd >= 0_i32
+      _rc = dm_rt.fs_close(@fd)
+      @fd = -1_i32
+    end
   end
 end
 
 impl Drop for File
+  trusted(reason: "test dm_rt fs_close on drop")
   def drop!
-if @fd >= 0_i32
-  _rc = dm_rt.fs_close(@fd)
-  @fd = -1_i32
-end
+    if @fd >= 0_i32
+      _rc = dm_rt.fs_close(@fd)
+      @fd = -1_i32
+    end
   end
 end
 
+trusted(reason: "test dm_rt extern_spec ABI")
 def main -> Int64
   # 1. Array[UInt8].resize! + .as_mut_ptr + Ffi.bytes_from_ptr + Ffi.string_from_ptr
   buf = Array[UInt8].new

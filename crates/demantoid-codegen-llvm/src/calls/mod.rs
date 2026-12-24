@@ -627,7 +627,7 @@ impl LlvmCodegen {
             if matches!(name.as_str(), "puts" | "print" | "eputs" | "eprint") {
                 if let Some(arg) = args.first() {
                     let v = self.emit_expr(&arg.value, fctx);
-                    self.emit_io_print(name, v);
+                    self.emit_io_print(name, v, fctx);
                 } else if name == "puts" || name == "eputs" {
                     let empty = self.make_static_str("");
                     let rt = if name == "eputs" {

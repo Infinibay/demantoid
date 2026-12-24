@@ -218,14 +218,23 @@ impl Checker {
                         .map(|(idx, t)| (ParamMode::Borrow, format!("arg{idx}"), t))
                         .collect(),
                     param_defaults: vec![None; n],
+                    ffi_param_ownership: vec![None; n],
                     ret: *ret,
                     is_verified: false,
                     is_total: false,
                     is_view: false,
                     is_trusted: false,
+                    requires_caller_trusted: false,
+                    is_extern: false,
+                    is_safe_extern: false,
+                    extern_sandbox: ExternSandbox::None,
                     is_delegate_stub: false,
                 });
             }
+        }
+
+        if let Some(ref sig) = call_sig {
+            self.check_trusted_call_requirement(sig, span, ctx);
         }
 
         // Resolve expected struct field types for `Struct.new(field: |x| ...)` / `Struct(field: |x| ...)`
@@ -482,8 +491,12 @@ impl Checker {
                                 }
                                 ParamMode::Take => {
                                     if !root.starts_with('@') {
+                                        let is_ffi_consumes = matches!(
+                                            sig.ffi_param_ownership.get(i),
+                                            Some(Some(FfiParamOwnership::Consumes { .. }))
+                                        );
                                         if let Some(info) = env.get_mut(&root) {
-                                            if !info.ty.is_copy() {
+                                            if is_ffi_consumes || !info.ty.is_copy() {
                                                 info.moved = true;
                                                 info.moved_span = Some(arg.span);
                                             }
@@ -920,6 +933,29 @@ impl Checker {
         }
     }
 
+    pub(crate) fn check_trusted_call_requirement(&mut self, sig: &FnSig, span: Span, ctx: &FnCtx) {
+        if ctx.in_trusted {
+            return;
+        }
+        if sig.is_extern && !sig.is_safe_extern && sig.extern_sandbox == ExternSandbox::None {
+            self.errors.push(Diagnostic::new(
+                format!(
+                    "cannot call `extern_spec` function `{}` outside a `trusted(reason: \"...\")` block or `trusted def`",
+                    sig.name
+                ),
+                span,
+            ));
+        } else if sig.requires_caller_trusted {
+            self.errors.push(Diagnostic::new(
+                format!(
+                    "cannot call `trusted def` function `{}` outside a `trusted(reason: \"...\")` block or `trusted` function",
+                    sig.name
+                ),
+                span,
+            ));
+        }
+    }
+
     pub(crate) fn builtin_sig(name: &str, params: Vec<(&str, Ty)>, ret: Ty) -> FnSig {
         let n = params.len();
         FnSig {
@@ -929,11 +965,16 @@ impl Checker {
                 .map(|(p, t)| (ParamMode::Borrow, p.to_string(), t))
                 .collect(),
             param_defaults: vec![None; n],
+            ffi_param_ownership: vec![None; n],
             ret,
             is_verified: false,
             is_total: false,
             is_view: false,
             is_trusted: false,
+            requires_caller_trusted: false,
+            is_extern: false,
+            is_safe_extern: false,
+            extern_sandbox: ExternSandbox::None,
             is_delegate_stub: false,
         }
     }

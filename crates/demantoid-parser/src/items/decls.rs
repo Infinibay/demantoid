@@ -236,6 +236,67 @@ impl Parser {
         Ok(ExtendDecl { target_ty, methods })
     }
 
+    pub(crate) fn parse_extern_allocator(&mut self) -> Result<ExternAllocator, ()> {
+        self.expect(TokenKind::Colon, "`:` before allocator symbol (`:libc`, `:dme`, `:custom`, `:none`)")?;
+        let (sym, span) = self.expect_ident_like("allocator name (`libc`, `dme`, `custom`, `none`)")?;
+        match sym.as_str() {
+            "libc" => Ok(ExternAllocator::Libc),
+            "dme" => Ok(ExternAllocator::Dme),
+            "none" => Ok(ExternAllocator::None),
+            "custom" => {
+                let mut free_sym = None;
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.bump();
+                    self.skip_only_newlines();
+                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                        if self.at_ident("free") && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                            self.bump();
+                            self.bump();
+                            match self.peek().clone() {
+                                Token { kind: TokenKind::StringLit(s), .. } => {
+                                    self.bump();
+                                    free_sym = Some(s);
+                                }
+                                other => {
+                                    self.error(
+                                        format!("expected destructor symbol string for `free:`, found {:?}", other.kind),
+                                        other.span,
+                                    );
+                                    return Err(());
+                                }
+                            }
+                        } else if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                            self.bump();
+                            free_sym = Some(s);
+                        } else {
+                            let other = self.peek().clone();
+                            self.error(
+                                format!("expected `free: \"sym\"` or symbol string in `:custom(...)`, found {:?}", other.kind),
+                                other.span,
+                            );
+                            return Err(());
+                        }
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                            self.skip_only_newlines();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RParen, "`)` after `:custom(...)`")?;
+                }
+                Ok(ExternAllocator::Custom { free_sym })
+            }
+            other => {
+                self.error(
+                    format!("unknown extern_spec allocator `:{other}`; expected `:libc`, `:dme`, `:custom`, or `:none`"),
+                    span,
+                );
+                Err(())
+            }
+        }
+    }
+
     pub(crate) fn parse_extern_spec(&mut self) -> Result<ExternSpecDecl, ()> {
         self.bump(); // `extern_spec`
         self.expect(TokenKind::LParen, "`(`")?;
@@ -256,9 +317,14 @@ impl Parser {
             }
         };
         let mut link_lib = None;
-        if matches!(self.peek_kind(), TokenKind::Comma) {
+        let mut allocator = ExternAllocator::None;
+        let mut sandbox = ExternSandbox::None;
+        while matches!(self.peek_kind(), TokenKind::Comma) {
             self.bump();
             self.skip_only_newlines();
+            if matches!(self.peek_kind(), TokenKind::RParen) {
+                break;
+            }
             if self.at_ident("link") {
                 self.bump();
                 self.expect(TokenKind::Colon, "`:` after `link`")?;
@@ -278,6 +344,34 @@ impl Parser {
                         return Err(());
                     }
                 }
+            } else if self.at_ident("allocator") {
+                self.bump();
+                self.expect(TokenKind::Colon, "`:` after `allocator`")?;
+                allocator = self.parse_extern_allocator()?;
+            } else if self.at_ident("sandbox") {
+                self.bump();
+                self.expect(TokenKind::Colon, "`:` after `sandbox`")?;
+                self.expect(TokenKind::Colon, "`:` before sandbox mode (`:none`, `:wasm`, `:process`)")?;
+                let (sym, span) = self.expect_ident_like("sandbox mode (`none`, `wasm`, `process`)")?;
+                sandbox = match sym.as_str() {
+                    "none" => ExternSandbox::None,
+                    "wasm" => ExternSandbox::Wasm,
+                    "process" => ExternSandbox::Process,
+                    other => {
+                        self.error(
+                            format!("unknown extern_spec sandbox `:{other}`; expected `:none`, `:wasm`, or `:process`"),
+                            span,
+                        );
+                        return Err(());
+                    }
+                };
+            } else {
+                let other = self.peek().clone();
+                self.error(
+                    format!("unknown extern_spec option `{:?}`; expected `link:`, `allocator:`, or `sandbox:`", other.kind),
+                    other.span,
+                );
+                return Err(());
             }
         }
         self.expect(TokenKind::RParen, "`)`")?;
@@ -293,6 +387,8 @@ impl Parser {
         Ok(ExternSpecDecl {
             lib_name,
             link_lib,
+            allocator,
+            sandbox,
             methods,
         })
     }

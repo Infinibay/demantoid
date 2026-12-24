@@ -482,3 +482,346 @@ fn bench_dme_vs_libc_malloc() {
         libc_mt.as_secs_f64() / dme_mt.as_secs_f64(),
     );
 }
+
+#[test]
+fn test_all_size_classes_16b_aligned_for_consecutive_blocks() {
+    for &cls in &SIZE_CLASSES {
+        assert_eq!(cls % 16, 0, "size class {cls} is not a multiple of 16");
+    }
+    unsafe {
+        // Allocate many consecutive 24-byte blocks (formerly class 24B -> 8B misaligned on odd blocks)
+        let mut ptrs = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let p = dme_alloc(24, AllocHint::General);
+            assert!(!p.is_null());
+            assert_eq!((p as usize) % 16, 0, "24B alloc {p:p} not 16B aligned");
+            assert!(dme_usable_size(p) >= 32);
+            ptrs.push(p);
+        }
+        for p in ptrs {
+            dme_free(p);
+        }
+    }
+}
+
+#[test]
+fn test_radix_segment_registry_owns_ptr_and_kinds() {
+    use core::ffi::c_void;
+    use super::{
+        dm_rt_dme_owns_ptr, dm_rt_dme_ptr_kind, dme_owns_ptr, dme_ptr_kind, PTR_KIND_FOREIGN,
+        PTR_KIND_HUGE_CONT, PTR_KIND_HUGE_HEAD, PTR_KIND_NORMAL,
+    };
+    use crate::ffi::{dm_rt_ffi_alloc, dm_rt_ffi_free};
+
+    unsafe {
+        // Null, stack, unmapped, and libc pointers must all report FOREIGN (0) without SIGSEGV.
+        assert_eq!(dm_rt_dme_owns_ptr(ptr::null()), 0);
+        assert_eq!(dm_rt_dme_ptr_kind(ptr::null()), PTR_KIND_FOREIGN);
+        let stack_var: u64 = 0x1234_5678;
+        assert!(!dme_owns_ptr(&stack_var as *const u64 as *const u8));
+        assert_eq!(dme_ptr_kind(0xDEAD_BEEF_0000usize as *const u8), PTR_KIND_FOREIGN);
+        // High-bit address (exceeding 57-bit VA) must safely return FOREIGN via bounds check.
+        assert_eq!(dme_ptr_kind(0xFFFF_FFFF_FFFF_0000usize as *const u8), PTR_KIND_FOREIGN);
+
+        let libc_ptr = dm_rt_ffi_alloc(128);
+        assert!(!libc_ptr.is_null());
+        assert_eq!(dm_rt_dme_owns_ptr(libc_ptr), 0);
+        assert_eq!(dm_rt_dme_ptr_kind(libc_ptr), PTR_KIND_FOREIGN);
+        dm_rt_ffi_free(libc_ptr);
+
+        // Normal DME pointer (small & large)
+        let small = dme_alloc(64, AllocHint::General);
+        assert_eq!(dm_rt_dme_owns_ptr(small as *const c_void), 1);
+        assert_eq!(dme_ptr_kind(small), PTR_KIND_NORMAL);
+        dme_free(small);
+
+        let large = dme_alloc(128 * 1024, AllocHint::General);
+        assert_eq!(dme_ptr_kind(large), PTR_KIND_NORMAL);
+        dme_free(large);
+
+        // Huge DME pointer (> 2 MiB): head is HUGE_HEAD (2), interior +3 MiB is HUGE_CONT (3)
+        let huge = dme_alloc(5 * 1024 * 1024, AllocHint::General);
+        assert!(!huge.is_null());
+        assert_eq!(dme_ptr_kind(huge), PTR_KIND_HUGE_HEAD);
+        assert_eq!(dm_rt_dme_owns_ptr(huge.add(3 * 1024 * 1024) as *const c_void), 1);
+        assert_eq!(dme_ptr_kind(huge.add(3 * 1024 * 1024)), PTR_KIND_HUGE_CONT);
+
+        // Grow huge via mremap and verify registry stays accurate
+        let grown = dme_realloc(huge, 7 * 1024 * 1024, AllocHint::Growable);
+        assert!(!grown.is_null());
+        assert_eq!(dme_ptr_kind(grown), PTR_KIND_HUGE_HEAD);
+        assert_eq!(dme_ptr_kind(grown.add(6 * 1024 * 1024)), PTR_KIND_HUGE_CONT);
+        let grown_addr = grown as usize;
+        dme_free(grown);
+        assert_eq!(dme_ptr_kind(grown_addr as *const u8), PTR_KIND_FOREIGN);
+    }
+}
+
+#[test]
+fn test_array_c_ptr_empty_sentinel_non_null_and_aligned() {
+    use crate::array::{dm_array_free, dm_array_new, dm_array_push, dm_rt_array_c_ptr};
+    unsafe {
+        let mut arr = dm_array_new(1);
+        let p_empty = dm_rt_array_c_ptr(&mut arr);
+        assert!(!p_empty.is_null(), "empty array c_ptr must never be NULL");
+        assert_eq!((p_empty as usize) % 64, 0, "empty sentinel must be 64B aligned");
+
+        let byte: u8 = 0x7A;
+        dm_array_push(&mut arr, &byte as *const u8 as *const core::ffi::c_void);
+        let p_nonempty = dm_rt_array_c_ptr(&mut arr);
+        assert_eq!(p_nonempty, arr.data as *mut core::ffi::c_void);
+        assert_eq!(*(p_nonempty as *const u8), 0x7A);
+        dm_array_free(&mut arr);
+    }
+}
+
+#[test]
+fn test_c_abi_dme_hooks_and_scoped_tracker() {
+    use super::{
+        dm_rt_dme_aligned_alloc, dm_rt_dme_calloc, dm_rt_dme_free, dm_rt_dme_malloc,
+        dm_rt_dme_realloc, dm_rt_dme_tracker_begin, dm_rt_dme_tracker_end,
+        dm_rt_dme_tracker_live_bytes, dm_rt_dme_tracker_live_count, dm_rt_dme_usable_size,
+        dm_rt_dme_zalloc, dm_rt_dme_zfree,
+    };
+
+    unsafe {
+        dm_rt_dme_tracker_begin();
+        assert_eq!(dm_rt_dme_tracker_live_count(), 0);
+        assert_eq!(dm_rt_dme_tracker_live_bytes(), 0);
+
+        let p1 = dm_rt_dme_malloc(100);
+        assert!(!p1.is_null());
+        assert_eq!((p1 as usize) % 16, 0);
+        assert!(dm_rt_dme_usable_size(p1) >= 100);
+        assert_eq!(dm_rt_dme_tracker_live_count(), 1);
+
+        // Overflowing calloc must return NULL without aborting
+        assert!(dm_rt_dme_calloc(usize::MAX, 2).is_null());
+        let p2 = dm_rt_dme_calloc(16, 8);
+        assert!(!p2.is_null());
+        assert_eq!(*(p2 as *const u8), 0);
+        assert_eq!(*(p2 as *const u8).add(127), 0);
+        assert_eq!(dm_rt_dme_tracker_live_count(), 2);
+
+        // Realloc grow
+        let p1_grown = dm_rt_dme_realloc(p1, 512);
+        assert!(!p1_grown.is_null());
+        assert!(dm_rt_dme_usable_size(p1_grown) >= 512);
+        assert_eq!(dm_rt_dme_tracker_live_count(), 2);
+
+        // Aligned alloc (64B, 4096B)
+        let pa64 = dm_rt_dme_aligned_alloc(64, 80);
+        assert!(!pa64.is_null());
+        assert_eq!((pa64 as usize) % 64, 0);
+        let pa4k = dm_rt_dme_aligned_alloc(4096, 5000);
+        assert!(!pa4k.is_null());
+        assert_eq!((pa4k as usize) % 4096, 0);
+        assert!(dm_rt_dme_aligned_alloc(3, 16).is_null()); // non-power-of-2
+
+        // zlib-compatible zalloc/zfree
+        let pz = dm_rt_dme_zalloc(ptr::null_mut(), 4, 32);
+        assert!(!pz.is_null());
+        dm_rt_dme_zfree(ptr::null_mut(), pz);
+
+        dm_rt_dme_free(p1_grown);
+        dm_rt_dme_free(p2);
+        dm_rt_dme_free(pa64);
+        dm_rt_dme_free(pa4k);
+        dm_rt_dme_free(ptr::null_mut());
+
+        assert_eq!(dm_rt_dme_tracker_live_count(), 0);
+        assert_eq!(dm_rt_dme_tracker_live_bytes(), 0);
+        assert_eq!(dm_rt_dme_tracker_end(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sandbox_process_ok_crash_timeout_and_ffi_traps() {
+    use crate::sandbox::{
+        dm_rt_sandbox_run_process, DM_SANDBOX_CRASHED, DM_SANDBOX_OK, DM_SANDBOX_TIMEOUT,
+    };
+
+    unsafe extern "C" fn worker_echo(
+        in_ptr: *const u8,
+        in_len: usize,
+        out_ptr: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        let n = in_len.min(out_cap);
+        for i in 0..n {
+            *out_ptr.add(i) = (*in_ptr.add(i)).to_ascii_uppercase();
+        }
+        *out_len = n;
+        42
+    }
+
+    unsafe extern "C" fn worker_segfault(
+        _in_ptr: *const u8,
+        _in_len: usize,
+        _out_ptr: *mut u8,
+        _out_cap: usize,
+        _out_len: *mut usize,
+    ) -> i32 {
+        ptr::write_volatile(ptr::null_mut::<u8>(), 1);
+        0
+    }
+
+    unsafe extern "C" fn worker_infinite_loop(
+        _in_ptr: *const u8,
+        _in_len: usize,
+        _out_ptr: *mut u8,
+        _out_cap: usize,
+        _out_len: *mut usize,
+    ) -> i32 {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    unsafe extern "C" fn worker_cross_alloc_trap(
+        _in_ptr: *const u8,
+        _in_len: usize,
+        _out_ptr: *mut u8,
+        _out_cap: usize,
+        _out_len: *mut usize,
+    ) -> i32 {
+        let p = dme_alloc(64, AllocHint::General);
+        // Must trigger [DME FFI TRAP] and abort the child process!
+        crate::ffi::dm_rt_ffi_free(p as *mut core::ffi::c_void);
+        0
+    }
+
+    unsafe extern "C" fn worker_debug_double_free_trap(
+        _in_ptr: *const u8,
+        _in_len: usize,
+        _out_ptr: *mut u8,
+        _out_cap: usize,
+        _out_len: *mut usize,
+    ) -> i32 {
+        super::dme_set_profile(super::DmeProfile::Debug);
+        let p = dme_alloc(64, AllocHint::General);
+        assert_eq!(*p, 0xCD, "Debug profile must poison newly allocated bytes with 0xCD");
+        dme_free(p);
+        assert_eq!(*p, 0xDD, "Debug profile must poison freed bytes with 0xDD");
+        // Second free must trigger [DME DEBUG TRAP] double-free abort!
+        dme_free(p);
+        0
+    }
+
+    unsafe extern "C" fn worker_debug_uaf_write_trap(
+        _in_ptr: *const u8,
+        _in_len: usize,
+        _out_ptr: *mut u8,
+        _out_cap: usize,
+        _out_len: *mut usize,
+    ) -> i32 {
+        super::dme_set_profile(super::DmeProfile::Debug);
+        let p = dme_alloc(64, AllocHint::General);
+        dme_free(p);
+        // Simulate buggy C code writing to a freed pointer while it sits in FIFO quarantine!
+        *p.add(8) = 0x42;
+        // Evicting quarantine on purge must detect poison corruption and abort!
+        dme_purge_thread();
+        0
+    }
+
+    unsafe {
+        // 1. Happy path: copy-on-verify output + worker return code
+        let input = b"hello sandbox";
+        let mut out = [0u8; 64];
+        let mut out_len = 0usize;
+        let mut wrc = 0i32;
+        let st = dm_rt_sandbox_run_process(
+            worker_echo,
+            input.as_ptr(),
+            input.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+            2000,
+            0,
+            5,
+            &mut wrc,
+        );
+        assert_eq!(st, DM_SANDBOX_OK);
+        assert_eq!(wrc, 42);
+        assert_eq!(&out[..out_len], b"HELLO SANDBOX");
+
+        // 2. Crash isolation (SIGSEGV)
+        let st_crash = dm_rt_sandbox_run_process(
+            worker_segfault,
+            ptr::null(),
+            0,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+            2000,
+            0,
+            5,
+            &mut wrc,
+        );
+        assert_eq!(st_crash, DM_SANDBOX_CRASHED);
+
+        // 3. Timeout isolation (SIGKILL)
+        let st_to = dm_rt_sandbox_run_process(
+            worker_infinite_loop,
+            ptr::null(),
+            0,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+            150,
+            0,
+            5,
+            &mut wrc,
+        );
+        assert_eq!(st_to, DM_SANDBOX_TIMEOUT);
+
+        // 4. Cross-allocator trap: dm_rt_ffi_free(dme_ptr) aborts deterministically
+        let st_trap = dm_rt_sandbox_run_process(
+            worker_cross_alloc_trap,
+            ptr::null(),
+            0,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+            2000,
+            0,
+            5,
+            &mut wrc,
+        );
+        assert_eq!(st_trap, DM_SANDBOX_CRASHED);
+
+        // 5. Debug mode poisoning + double-free trap
+        let st_df = dm_rt_sandbox_run_process(
+            worker_debug_double_free_trap,
+            ptr::null(),
+            0,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+            2000,
+            0,
+            5,
+            &mut wrc,
+        );
+        assert_eq!(st_df, DM_SANDBOX_CRASHED);
+
+        // 6. Debug mode FIFO quarantine use-after-free write trap
+        let st_uaf = dm_rt_sandbox_run_process(
+            worker_debug_uaf_write_trap,
+            ptr::null(),
+            0,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+            2000,
+            0,
+            5,
+            &mut wrc,
+        );
+        assert_eq!(st_uaf, DM_SANDBOX_CRASHED);
+    }
+}

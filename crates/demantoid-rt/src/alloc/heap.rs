@@ -1,7 +1,9 @@
-//! Per-thread heap (`ThreadHeap`): lock-free local allocation/deallocation, scratch vs. general
-//! lifetime segregation, hot-slice cache with OS decommit, and safe thread-exit abandonment.
+//! Per-thread heap (`ThreadHeap`): 100% self-contained (OS-VM backed, zero `libc::malloc`),
+//! lock-free local allocation/deallocation, scratch vs. general lifetime segregation,
+//! hot-slice cache with OS decommit, debug FIFO quarantine, and safe thread-exit abandonment.
 
 use core::cell::Cell;
+use core::mem::{align_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,16 +12,22 @@ use super::os_vm::{
     os_populate_write, os_release,
 };
 use super::profile::dme_get_profile;
+use super::registry::register_normal_segment;
 use super::segment::{
-    drain_remote_free, pop_local_free, pop_recycled_segment, purge_recycled_segments,
-    push_local_free, recycle_or_release_segment, PageMeta, SegmentHeader, ABANDONED_SEGMENTS,
-    ABANDONED_TID, CLASS_LARGE, DME_SEG_MAGIC, SEG_KIND_NORMAL,
+    drain_remote_free, ensure_atfork_registered, pop_local_free, pop_recycled_segment,
+    purge_recycled_segments, push_local_free, recycle_or_release_segment, release_normal_segment,
+    OsVec, PageMeta, SegmentHeader, ABANDONED_SEGMENTS, ABANDONED_TID, CLASS_LARGE, DME_SEG_MAGIC,
+    SEG_KIND_NORMAL,
 };
 use super::size_class::{
     size_to_class, NUM_SIZE_CLASSES, SEGMENT_SIZE, SIZE_CLASSES, SLICES_PER_SEGMENT, SLICE_SHIFT,
-    SLICE_SIZE, STAT_INPLACE_SLICE_GROWS, STAT_PAGES_DECOMMIT, STAT_SEG_ALLOC, STAT_SEG_RELEASE,
+    SLICE_SIZE, STAT_INPLACE_SLICE_GROWS, STAT_PAGES_DECOMMIT, STAT_SEG_ALLOC,
     USABLE_SLICES_PER_SEGMENT,
 };
+
+pub(crate) const POISON_ALLOC: u8 = 0xCD;
+pub(crate) const POISON_FREE: u8 = 0xDD;
+const QUARANTINE_CAP: usize = 256;
 
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 
@@ -43,8 +51,11 @@ pub(crate) struct ThreadHeap {
     pub tid: u64,
     active_general: [*mut PageMeta; NUM_SIZE_CLASSES],
     active_scratch: [*mut PageMeta; NUM_SIZE_CLASSES],
-    segments: Vec<*mut SegmentHeader>,
+    segments: OsVec<*mut SegmentHeader>,
     hot_free_slices: usize,
+    quarantine: [*mut u8; QUARANTINE_CAP],
+    q_head: usize,
+    q_len: usize,
 }
 
 impl ThreadHeap {
@@ -54,8 +65,11 @@ impl ThreadHeap {
             tid,
             active_general: [ptr::null_mut(); NUM_SIZE_CLASSES],
             active_scratch: [ptr::null_mut(); NUM_SIZE_CLASSES],
-            segments: Vec::new(),
+            segments: OsVec::new(),
             hot_free_slices: 0,
+            quarantine: [ptr::null_mut(); QUARANTINE_CAP],
+            q_head: 0,
+            q_len: 0,
         }
     }
 
@@ -68,24 +82,70 @@ impl ThreadHeap {
         }
     }
 
+    /// Enqueues a poisoned block into the per-thread FIFO quarantine (`DmeProfile::Debug`).
+    /// When full, evicts the oldest entry, verifies its `0xDD` poison bytes, and frees it.
+    pub unsafe fn push_quarantine(&mut self, ptr: *mut u8) {
+        if self.q_len == QUARANTINE_CAP {
+            self.evict_one_quarantine();
+        }
+        let tail = (self.q_head + self.q_len) % QUARANTINE_CAP;
+        self.quarantine[tail] = ptr;
+        self.q_len += 1;
+    }
+
+    unsafe fn evict_one_quarantine(&mut self) {
+        if self.q_len == 0 {
+            return;
+        }
+        let old_ptr = self.quarantine[self.q_head];
+        self.quarantine[self.q_head] = ptr::null_mut();
+        self.q_head = (self.q_head + 1) % QUARANTINE_CAP;
+        self.q_len -= 1;
+
+        if old_ptr.is_null() {
+            return;
+        }
+        let seg = SegmentHeader::from_ptr(old_ptr);
+        let slice_idx = ((old_ptr as usize) - (seg as usize)) >> SLICE_SHIFT;
+        let check_len = (*seg).pages[slice_idx].block_size as usize;
+        // Verify poison integrity (catches use-after-free writes while in quarantine).
+        for i in 0..check_len {
+            if *old_ptr.add(i) != POISON_FREE {
+                eprintln!(
+                    "[DME DEBUG TRAP] use-after-free write detected in quarantined block {old_ptr:p} at byte offset {i} (expected 0x{POISON_FREE:02X}, found 0x{:02X})",
+                    *old_ptr.add(i)
+                );
+                std::process::abort();
+            }
+        }
+        self.free_local(seg, old_ptr);
+    }
+
+    pub unsafe fn drain_quarantine(&mut self) {
+        while self.q_len > 0 {
+            self.evict_one_quarantine();
+        }
+    }
+
     /// Acquires a segment: (1) global recycled cache (0 syscalls), (2) abandoned segment, (3) OS VM.
     unsafe fn acquire_segment(&mut self) -> *mut SegmentHeader {
         if let Some(seg) = pop_recycled_segment() {
             (*seg).owner_tid.store(self.tid, Ordering::Release);
-            self.segments.push(seg);
+            let _ = self.segments.push(seg);
             return seg;
         }
-        if let Ok(mut guard) = ABANDONED_SEGMENTS.try_lock() {
+        if let Some(mut guard) = ABANDONED_SEGMENTS.try_lock() {
             if let Some(addr) = guard.pop() {
                 let seg = addr as *mut SegmentHeader;
                 (*seg).owner_tid.store(self.tid, Ordering::Release);
                 drop(guard);
                 drain_segment_remote_frees(seg);
-                self.segments.push(seg);
+                let _ = self.segments.push(seg);
                 return seg;
             }
         }
 
+        ensure_atfork_registered();
         let raw = os_alloc_aligned_rw(SEGMENT_SIZE, SEGMENT_SIZE);
         if raw.is_null() {
             return ptr::null_mut();
@@ -104,13 +164,14 @@ impl ThreadHeap {
         (*seg).kind = SEG_KIND_NORMAL;
         (*seg).owner_tid.store(self.tid, Ordering::Relaxed);
         (*seg).slice_bitmap = 1; // slice 0 reserved for SegmentHeader
-        self.segments.push(seg);
+        register_normal_segment(raw);
+        let _ = self.segments.push(seg);
         seg
     }
 
     unsafe fn reclaim_remote_large(&mut self) -> bool {
         let mut reclaimed = false;
-        for &seg in &self.segments {
+        for &seg in self.segments.as_slice() {
             let bm = (*seg).slice_bitmap;
             for idx in 1..SLICES_PER_SEGMENT {
                 if (bm & (1u32 << idx)) == 0 {
@@ -119,7 +180,10 @@ impl ThreadHeap {
                 let page = &mut (*seg).pages[idx];
                 if page.class_idx == CLASS_LARGE
                     && page.span_slices > 0
-                    && !page.remote_free.swap(ptr::null_mut(), Ordering::Acquire).is_null()
+                    && !page
+                        .remote_free
+                        .swap(ptr::null_mut(), Ordering::Acquire)
+                        .is_null()
                 {
                     let span = page.span_slices as usize;
                     page.used = 0;
@@ -136,7 +200,7 @@ impl ThreadHeap {
     unsafe fn alloc_slices(&mut self, count: usize) -> Option<(*mut SegmentHeader, usize)> {
         for pass in 0..2 {
             // Scan newest segments first (O(1) in steady-state) and fast-skip full segments.
-            for &seg in self.segments.iter().rev() {
+            for &seg in self.segments.as_slice().iter().rev() {
                 if ((*seg).used_slices as usize) + count > USABLE_SLICES_PER_SEGMENT {
                     continue;
                 }
@@ -228,7 +292,7 @@ impl ThreadHeap {
         is_scratch: bool,
     ) -> *mut u8 {
         // Scan newest segments first and fast-skip completely full pages.
-        for &seg in self.segments.iter().rev() {
+        for &seg in self.segments.as_slice().iter().rev() {
             let bm = (*seg).slice_bitmap;
             for slice_idx in 1..SLICES_PER_SEGMENT {
                 if (bm & (1u32 << slice_idx)) == 0 {
@@ -286,7 +350,7 @@ impl ThreadHeap {
     ) -> Option<(*mut SegmentHeader, usize)> {
         let want = min_runway.clamp(count, USABLE_SLICES_PER_SEGMENT);
         if want > count {
-            for &seg in self.segments.iter().rev() {
+            for &seg in self.segments.as_slice().iter().rev() {
                 if ((*seg).used_slices as usize) + want > USABLE_SLICES_PER_SEGMENT {
                     continue;
                 }
@@ -460,7 +524,7 @@ impl ThreadHeap {
                 || profile.release_last_empty_segment())
         {
             self.clear_active_refs_for(seg);
-            if let Some(pos) = self.segments.iter().position(|&s| s == seg) {
+            if let Some(pos) = self.segments.as_slice().iter().position(|&s| s == seg) {
                 self.segments.swap_remove(pos);
             }
             recycle_or_release_segment(seg, !profile.release_last_empty_segment());
@@ -502,9 +566,12 @@ impl ThreadHeap {
     }
 
     pub unsafe fn purge(&mut self) {
+        self.drain_quarantine();
         let mut i = 0;
         while i < self.segments.len() {
-            let seg = self.segments[i];
+            let Some(seg) = self.segments.get(i) else {
+                break;
+            };
             for slice_idx in 1..SLICES_PER_SEGMENT {
                 if ((*seg).slice_bitmap & (1u32 << slice_idx)) == 0 {
                     continue;
@@ -514,7 +581,11 @@ impl ThreadHeap {
                     continue;
                 }
                 if page.class_idx == CLASS_LARGE {
-                    if !page.remote_free.swap(ptr::null_mut(), Ordering::Acquire).is_null() {
+                    if !page
+                        .remote_free
+                        .swap(ptr::null_mut(), Ordering::Acquire)
+                        .is_null()
+                    {
                         let span = page.span_slices as usize;
                         page.used = 0;
                         page.span_slices = 0;
@@ -543,8 +614,7 @@ impl ThreadHeap {
             if (*seg).used_slices == 0 {
                 self.clear_active_refs_for(seg);
                 self.segments.swap_remove(i);
-                os_release(seg as *mut u8, SEGMENT_SIZE);
-                STAT_SEG_RELEASE.fetch_add(1, Ordering::Relaxed);
+                release_normal_segment(seg);
             } else {
                 for slice_idx in 1..SLICES_PER_SEGMENT {
                     let bit = 1u32 << slice_idx;
@@ -573,7 +643,11 @@ unsafe fn drain_segment_remote_frees(seg: *mut SegmentHeader) {
             continue;
         }
         if page.class_idx == CLASS_LARGE {
-            if !page.remote_free.swap(ptr::null_mut(), Ordering::Acquire).is_null() {
+            if !page
+                .remote_free
+                .swap(ptr::null_mut(), Ordering::Acquire)
+                .is_null()
+            {
                 let span = page.span_slices as usize;
                 page.used = 0;
                 page.span_slices = 0;
@@ -595,15 +669,19 @@ unsafe fn drain_segment_remote_frees(seg: *mut SegmentHeader) {
 
 impl Drop for ThreadHeap {
     fn drop(&mut self) {
+        // SAFETY: Drains per-thread quarantine while `self` still owns its segments.
+        unsafe {
+            self.drain_quarantine();
+        }
         if self.segments.is_empty() {
             return;
         }
-        let segs = core::mem::take(&mut self.segments);
-        let mut to_abandon = Vec::new();
-        for seg in segs {
+        let mut to_abandon: OsVec<usize> = OsVec::new();
+        while let Some(seg) = unsafe { self.segments.pop() } {
             unsafe {
-                // Transition owner to ABANDONED_TID before final drain.
-                (*seg).owner_tid.store(ABANDONED_TID, Ordering::Release);
+                // Transition owner to ABANDONED_TID with SeqCst before final drain so any
+                // concurrent `dme_free_slow` sees ABANDONED_TID.
+                (*seg).owner_tid.store(ABANDONED_TID, Ordering::SeqCst);
                 drain_segment_remote_frees(seg);
                 // Reclaim empty active pages before checking `used_slices`.
                 for slice_idx in 1..SLICES_PER_SEGMENT {
@@ -623,15 +701,15 @@ impl Drop for ThreadHeap {
                     let allow_recycle = !dme_get_profile().release_last_empty_segment();
                     recycle_or_release_segment(seg, allow_recycle);
                 } else {
-                    to_abandon.push(seg as usize);
+                    let _ = to_abandon.push(seg as usize);
                 }
             }
         }
         if !to_abandon.is_empty() {
-            let mut guard = ABANDONED_SEGMENTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.extend(to_abandon);
+            let mut guard = ABANDONED_SEGMENTS.lock();
+            while let Some(addr) = unsafe { to_abandon.pop() } {
+                let _ = unsafe { guard.push(addr) };
+            }
         }
     }
 }
@@ -647,9 +725,10 @@ impl Drop for TlHeapGuard {
         // fall back safely without re-initializing.
         let _ = TL_HEAP_PTR.try_with(|c| c.set(usize::MAX as *mut ThreadHeap));
         if !ptr.is_null() {
-            // SAFETY: `ptr` was allocated via `Box::into_raw` on this thread and is owned by this guard.
+            // SAFETY: `ptr` was allocated via `os_alloc_aligned_rw` on this thread and owned here.
             unsafe {
-                drop(Box::from_raw(ptr));
+                ptr::drop_in_place(ptr);
+                os_release(ptr as *mut u8, size_of::<ThreadHeap>());
             }
         }
     }
@@ -663,12 +742,17 @@ thread_local! {
 #[cold]
 #[inline(never)]
 unsafe fn init_tl_heap() -> *mut ThreadHeap {
-    let heap = Box::into_raw(Box::new(ThreadHeap::new()));
-    let registered = TL_HEAP_GUARD
-        .try_with(|g| g.0.set(heap))
-        .is_ok();
+    ensure_atfork_registered();
+    let raw = os_alloc_aligned_rw(size_of::<ThreadHeap>(), align_of::<ThreadHeap>().max(64));
+    if raw.is_null() {
+        return ptr::null_mut();
+    }
+    let heap = raw as *mut ThreadHeap;
+    ptr::write(heap, ThreadHeap::new());
+    let registered = TL_HEAP_GUARD.try_with(|g| g.0.set(heap)).is_ok();
     if !registered {
-        drop(Box::from_raw(heap));
+        ptr::drop_in_place(heap);
+        os_release(raw, size_of::<ThreadHeap>());
         return ptr::null_mut();
     }
     TL_HEAP_PTR.with(|c| c.set(heap));

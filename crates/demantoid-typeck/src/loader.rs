@@ -274,8 +274,13 @@ fn check_with_imports_paths_and_cfg(
     cfg: &CfgContext,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
     filter_cfg(&mut program, cfg);
+    let mut derive_errs = expand_derives(&mut program);
     for imp in &mut imported_programs {
         filter_cfg(imp, cfg);
+        derive_errs.extend(expand_derives(imp));
+    }
+    if !derive_errs.is_empty() {
+        return Err(derive_errs);
     }
     let checker = Checker::new(
         program,

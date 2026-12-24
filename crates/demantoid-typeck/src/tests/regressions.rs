@@ -1320,3 +1320,300 @@ end
     let bad_noalloc = "no_alloc\ndef f(mut xs: Array[UInt8])\n  xs.extend_bytes!(\"hi\")\nend\n";
     assert!(check_str(bad_noalloc).is_err(), "extend_bytes! in no_alloc must fail");
 }
+
+#[test]
+fn derive_and_operator_overloading_positive_and_negative() {
+    // Positive: #[derive(...)] + comparison + arithmetic + bitwise + index + interpolation
+    let ok_src = r#"
+#[derive(Equatable, Comparable, Hashable, Debug, Default, Clone)]
+struct Point
+  x: Int64
+  y: Int64
+end
+
+impl Point
+  pub def add(other: Self) -> Self
+    Point(x: @x + other.x, y: @y + other.y)
+  end
+  pub def neg -> Self
+    Point(x: -@x, y: -@y)
+  end
+  pub def to_s -> String
+    "(#{@x}, #{@y})"
+  end
+end
+
+def use_point(mut p: Point) -> String
+  q = Point.default
+  _eq = p == q
+  _ne = p != q
+  _lt = p < q
+  _ge = p >= q
+  _h = p.hash64
+  _d = p.inspect
+  _c = p.clone
+  p += q
+  _neg = -p
+  "pt=#{p}"
+end
+"#;
+    assert!(
+        check_str(ok_src).is_ok(),
+        "valid derive + operators must pass typeck: {:?}",
+        check_str(ok_src).err()
+    );
+
+    // Negative: == on struct without Equatable
+    let no_eq = "struct Plain\n  x: Int64\nend\ndef f(a: Plain, b: Plain) -> Bool\n  a == b\nend\n";
+    assert!(check_str(no_eq).is_err(), "== without Equatable must fail");
+
+    // Negative: < on struct without Comparable
+    let no_ord = "#[derive(Equatable)]\nstruct EqOnly\n  x: Int64\nend\ndef f(a: EqOnly, b: EqOnly) -> Bool\n  a < b\nend\n";
+    assert!(check_str(no_ord).is_err(), "< without Comparable must fail");
+
+    // Negative: interpolation on struct without Printable
+    let no_print = "struct Silent\n  x: Int64\nend\ndef f(a: Silent) -> String\n  \"#{a}\"\nend\n";
+    assert!(check_str(no_print).is_err(), "interpolation without Printable must fail");
+
+    // Negative: #[derive(Debug)] in no_alloc module
+    let no_alloc_dbg = "no_alloc\n#[derive(Debug)]\nstruct NA\n  x: Int64\nend\n";
+    assert!(check_str(no_alloc_dbg).is_err(), "derive(Debug) in no_alloc must fail");
+
+    // Negative: #[derive(Default)] on enum without #[default]
+    let bad_enum_def = "#[derive(Default)]\nenum Color = Red | Blue\n";
+    assert!(check_str(bad_enum_def).is_err(), "derive(Default) on enum without #[default] must fail");
+
+    // Negative: IndexMut-only struct with wrong value type
+    let bad_idx_mut = "struct WriteOnly\n  v: Int64\nend\nimpl WriteOnly\n  pub def index_set!(i: Int64, val: Int64)\n    @v = val + i\n  end\nend\ndef f(mut w: WriteOnly)\n  w[0] = \"nope\"\nend\n";
+    assert!(check_str(bad_idx_mut).is_err(), "IndexMut with wrong value type must fail");
+}
+
+#[test]
+fn operator_traits_exhaustive_negative_and_no_alloc_matrix() {
+    // 1. Positive: #[derive(Equatable, Comparable, Hashable, Default, Clone)] is 100% no_alloc safe!
+    let no_alloc_ok = r#"
+no_alloc
+#[derive(Equatable, Comparable, Hashable, Default, Clone)]
+struct Packet
+  id: UInt64
+  flags: UInt32
+end
+def check_pkt(a: Packet, b: Packet) -> Bool
+  z = Packet.default
+  _h = a.hash64
+  _c = a.clone
+  a == z || a < b
+end
+"#;
+    assert!(
+        check_str(no_alloc_ok).is_ok(),
+        "no_alloc non-Debug derives must pass: {:?}",
+        check_str(no_alloc_ok).err()
+    );
+
+    // 2. Negative: every arithmetic, unary, and bitwise operator without trait must fail
+    let base = "struct Bare\n  x: Int64\nend\n";
+    for (label, expr) in [
+        ("+", "a + b"),
+        ("-", "a - b"),
+        ("*", "a * b"),
+        ("/", "a / b"),
+        ("%", "a % b"),
+        ("unary -", "-a"),
+        ("&", "a & b"),
+        ("|", "a | b"),
+        ("^", "a ^ b"),
+        ("<<", "a << b"),
+        (">>", "a >> b"),
+        ("<", "a < b"),
+        ("<=", "a <= b"),
+        (">", "a > b"),
+        (">=", "a >= b"),
+        ("==", "a == b"),
+        ("!=", "a != b"),
+    ] {
+        let src = format!("{base}def f(a: Bare, b: Bare)\n  _r = {expr}\nend\n");
+        assert!(
+            check_str(&src).is_err(),
+            "operator `{label}` on struct without trait MUST fail typeck"
+        );
+    }
+
+    // 3. Negative: ordering `<` on unit enum without Comparable must fail
+    let enum_no_ord = "enum Dir = North | South\ndef f(a: Dir, b: Dir) -> Bool\n  a < b\nend\n";
+    assert!(
+        check_str(enum_no_ord).is_err(),
+        "< on enum without Comparable must fail"
+    );
+
+    // 4. Positive: `==` on unit enum WITHOUT Equatable still works natively
+    let enum_eq_ok = "enum Dir = North | South\ndef f(a: Dir, b: Dir) -> Bool\n  a == b && a != b\nend\n";
+    assert!(
+        check_str(enum_eq_ok).is_ok(),
+        "== / != on unit enum must keep working: {:?}",
+        check_str(enum_eq_ok).err()
+    );
+
+    // 5. Negative: operator argument type mismatch
+    let bad_add_arg = r#"
+struct Num
+  v: Int64
+end
+impl Num
+  pub def add(other: Self) -> Self
+    Num(v: @v + other.v)
+  end
+end
+def f(a: Num) -> Num
+  a + 42
+end
+"#;
+    assert!(
+        check_str(bad_add_arg).is_err(),
+        "Num + Int64 when add expects Self must fail"
+    );
+
+    // 6. Negative: IndexMut `g[0] = 1` on immutable param must fail (MVS!)
+    let bad_immut_idx_mut = r#"
+struct GridImmut
+  a: Int64
+end
+impl GridImmut
+  pub def index_set!(i: Int64, v: Int64)
+    @a = v + i
+  end
+end
+def f(g: GridImmut)
+  g[0] = 1
+end
+"#;
+    assert!(
+        check_str(bad_immut_idx_mut).is_err(),
+        "index assignment on immutable param must fail"
+    );
+
+    // 7. Negative: Index read with wrong key type & IndexMut write with wrong key type
+    let bad_idx_key = r#"
+struct Grid
+  a: Int64
+end
+impl Grid
+  pub def index(i: Int64) -> Int64
+    @a + i
+  end
+  pub def index_set!(i: Int64, v: Int64)
+    @a = v + i
+  end
+end
+def bad_read(g: Grid) -> Int64
+  g["wrong"]
+end
+"#;
+    assert!(
+        check_str(bad_idx_key).is_err(),
+        "Index read with wrong key type must fail"
+    );
+
+    let bad_idx_write_key = r#"
+struct Grid
+  a: Int64
+end
+impl Grid
+  pub def index_set!(i: Int64, v: Int64)
+    @a = v + i
+  end
+end
+def bad_write(mut g: Grid)
+  g["wrong"] = 1
+end
+"#;
+    assert!(
+        check_str(bad_idx_write_key).is_err(),
+        "IndexMut write with wrong key type must fail"
+    );
+}
+
+#[test]
+fn ffi_trusted_enforcement_safe_def_sandbox_and_consumes_move() {
+    // 1. Calling extern_spec outside trusted must fail
+    let bad_untrusted_extern = r#"
+extern_spec("libc", allocator: :libc)
+  def c_strlen(borrows s: CStr) -> Size as "strlen"
+end
+def bad(s: String) -> Size
+  libc.c_strlen(s.as_cstr)
+end
+"#;
+    let errs = check_str(bad_untrusted_extern)
+        .expect_err("extern_spec call outside trusted must be rejected");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("cannot call `extern_spec` function `c_strlen` outside")),
+        "unexpected diagnostics: {errs:?}"
+    );
+
+    // 2. safe def with RawPtr/CStr must fail
+    let bad_safe_ptr = r#"
+extern_spec("libc", allocator: :libc)
+  safe def c_strlen(borrows s: CStr) -> Size as "strlen"
+end
+"#;
+    let errs = check_str(bad_safe_ptr).expect_err("safe def taking CStr must be rejected");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("cannot accept or return `RawPtr` or `CStr`")),
+        "unexpected diagnostics: {errs:?}"
+    );
+
+    // 3. safe def (scalar only) and sandboxed extern_spec work outside trusted
+    let ok_safe_and_sandbox = r#"
+extern_spec("libc", allocator: :libc)
+  safe def c_abs(x: Int32) -> Int32 as "abs"
+end
+extern_spec("webp", sandbox: :process)
+  def probe(x: Int32) -> Int32
+end
+def ok -> Int32
+  libc.c_abs(-5_i32) + webp.probe(1_i32)
+end
+"#;
+    check_str(ok_safe_and_sandbox)
+        .expect("safe def and sandboxed extern_spec must typecheck outside trusted");
+
+    // 4. `trusted def` (without reason:) requires caller to be inside `trusted`
+    let bad_trusted_def_call = r#"
+pub trusted def raw_op(p: RawPtr) -> Bool
+  Ffi.null?(p)
+end
+def caller(p: RawPtr) -> Bool
+  raw_op(p)
+end
+"#;
+    let errs = check_str(bad_trusted_def_call)
+        .expect_err("calling `trusted def` outside trusted must fail");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("cannot call `trusted def` function `raw_op` outside")),
+        "unexpected diagnostics: {errs:?}"
+    );
+
+    // 5. `consumes` parameter moves even RawPtr -> double-free is a compile-time error!
+    let bad_double_free = r#"
+extern_spec("libc", allocator: :libc)
+  def c_free(consumes(allocator: :libc) p: RawPtr) as "free"
+end
+def bad_df(p: RawPtr)
+  trusted(reason: "test consumes move") do
+    libc.c_free(p)
+    libc.c_free(p)
+  end
+end
+"#;
+    let errs = check_str(bad_double_free)
+        .expect_err("second use of consumed RawPtr must be rejected as use-after-move");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("use of moved value `p`")),
+        "unexpected diagnostics: {errs:?}"
+    );
+}

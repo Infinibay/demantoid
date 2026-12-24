@@ -78,16 +78,9 @@ impl[K: Hashable + Equatable, V] Map[K, V]
   pub def with_capacity(n: Int64) -> Map[K, V]
     need = if n <= 0 then 16 else ((n * 10) / 7) + 2 end
     c = next_pow2_cap(need)
-    kb = Array[Option[K]].with_capacity(c.to_u64)
-    vb = Array[Option[V]].with_capacity(c.to_u64)
-    st = Array[UInt8].with_capacity(c.to_u64)
-    i = 0
-    while i < c
-      kb.push!(None)
-      vb.push!(None)
-      st.push!(0_u8)
-      i += 1
-    end
+    kb = Array[Option[K]].filled(c.to_u64, None)
+    vb = Array[Option[V]].filled(c.to_u64, None)
+    st = Array[UInt8].filled(c.to_u64, 0_u8)
     Map[K, V].new(keys_buf: take kb, vals_buf: take vb, states: take st, cap: c, len: 0, used: 0)
   end
 
@@ -119,16 +112,9 @@ impl[K: Hashable + Equatable, V] Map[K, V]
   def rehash!(new_cap: Int64)
     c = next_pow2_cap(new_cap)
     mask = c - 1
-    nkb = Array[Option[K]].with_capacity(c.to_u64)
-    nvb = Array[Option[V]].with_capacity(c.to_u64)
-    nst = Array[UInt8].with_capacity(c.to_u64)
-    i = 0
-    while i < c
-      nkb.push!(None)
-      nvb.push!(None)
-      nst.push!(0_u8)
-      i += 1
-    end
+    nkb = Array[Option[K]].filled(c.to_u64, None)
+    nvb = Array[Option[V]].filled(c.to_u64, None)
+    nst = Array[UInt8].filled(c.to_u64, 0_u8)
     new_len = 0
     i = 0
     while i < @cap

@@ -63,6 +63,24 @@ unsafe fn dm_array_grow(arr: &mut DmArray) {
     arr.cap = new_cap;
 }
 
+/// Cold out-of-line growth helper for inline `Array.push!` fast paths.
+/// Ensures `arr.cap > arr.len` without touching `arr.len` or staging the element via stack.
+#[no_mangle]
+#[inline(never)]
+#[cold]
+pub unsafe extern "C" fn dm_rt_array_grow_one(a: *mut DmArray) {
+    if a.is_null() {
+        return;
+    }
+    let arr = &mut *a;
+    if arr.elem_size == 0 {
+        arr.elem_size = 1;
+    }
+    if arr.len >= arr.cap {
+        dm_array_grow(arr);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dm_array_push(a: *mut DmArray, elem: *const c_void) {
     if a.is_null() || elem.is_null() {
@@ -190,10 +208,28 @@ pub unsafe extern "C" fn dm_rt_array_with_capacity(
     *out = dm_array_with_capacity(elem_size, cap);
 }
 
+#[repr(C, align(64))]
+struct EmptyArraySentinel([u8; 64]);
+
+/// 64-byte aligned `.bss` sentinel returned by `dm_rt_array_c_ptr` for empty arrays (`len == 0`)
+/// so C APIs (`memcpy`/`memcmp`/`sqlite3_bind_blob`) never receive `NULL` (avoiding C UB / SQL NULL).
+static mut DM_ARRAY_EMPTY_SENTINEL: EmptyArraySentinel = EmptyArraySentinel([0u8; 64]);
+
 #[no_mangle]
 pub unsafe extern "C" fn dm_rt_array_data_ptr(a: *mut DmArray) -> *mut c_void {
     if a.is_null() {
         ptr::null_mut()
+    } else {
+        (*a).data as *mut c_void
+    }
+}
+
+/// C-FFI-safe data pointer: returns a non-null 64-byte aligned `.bss` sentinel when the array
+/// is empty or unallocated, preventing C undefined behavior on zero-length borrows.
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_array_c_ptr(a: *mut DmArray) -> *mut c_void {
+    if a.is_null() || (*a).data.is_null() || (*a).len == 0 {
+        ptr::addr_of_mut!(DM_ARRAY_EMPTY_SENTINEL) as *mut c_void
     } else {
         (*a).data as *mut c_void
     }

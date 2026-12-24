@@ -149,11 +149,13 @@ def test_std_ffi
 
   # NULL-safe helpers + manual FFI allocation/free
   assert ffi.null?(ffi.null)
-  assert ffi.from_cstr(ffi.null) == ""
-  assert ffi.cstr_len(ffi.null) == 0_u64
-  buf = ffi.alloc(64_u64)
-  assert !ffi.null?(buf)
-  ffi.free(buf)
+  trusted(reason: "exercising null-safe FFI CStr helpers and paired libc alloc/free") do
+    assert ffi.from_cstr(ffi.null) == ""
+    assert ffi.cstr_len(ffi.null) == 0_u64
+    buf = ffi.alloc(64_u64)
+    assert !ffi.null?(buf)
+    ffi.free(buf)
+  end
   puts "  [OK] std.os.ffi aliased libc & memory helpers (pid=#{pid})"
 end
 

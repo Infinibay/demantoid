@@ -11,6 +11,7 @@ use crate::util::render_errors;
 pub(crate) fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
     let mut json = false;
+    let mut strict_ffi = false;
     let mut target_spec = TargetSpec::host();
     let mut os_override: Option<TargetOs> = None;
     let mut cfg_test = false;
@@ -30,6 +31,9 @@ pub(crate) fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
         let a = args[i].as_str();
         if a == "--json" {
             json = true;
+            i += 1;
+        } else if a == "--strict-ffi" {
+            strict_ffi = true;
             i += 1;
         } else if a == "--test" {
             cfg_test = true;
@@ -77,9 +81,50 @@ pub(crate) fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
         println!("  total functions:    {}", report.total_fns);
         println!("  specs.lock hash:    {}", report.specs_hash);
         println!("  trusted/extern TCB: {} entries", report.entries.len());
+        if strict_ffi {
+            let in_proc: Vec<_> = report
+                .entries
+                .iter()
+                .filter(|e| e.kind == "extern_spec")
+                .collect();
+            let sandboxed: Vec<_> = report
+                .entries
+                .iter()
+                .filter(|e| e.kind == "extern_spec_sandboxed")
+                .collect();
+            let trusted_fns: Vec<_> = report
+                .entries
+                .iter()
+                .filter(|e| e.kind == "trusted_fn")
+                .collect();
+            let trusted_blocks: Vec<_> = report
+                .entries
+                .iter()
+                .filter(|e| e.kind == "trusted_block")
+                .collect();
+            println!(
+                "  FFI breakdown:      in_process={} sandboxed={} trusted_fn={} trusted_block={}",
+                in_proc.len(),
+                sandboxed.len(),
+                trusted_fns.len(),
+                trusted_blocks.len()
+            );
+        }
         for e in &report.entries {
             println!("    - [{}] {}: {}", e.kind, e.name, e.reason);
         }
+        if strict_ffi && !report.strict_ffi_violations.is_empty() {
+            eprintln!(
+                "error: `dm audit --strict-ffi` found {} violation(s):",
+                report.strict_ffi_violations.len()
+            );
+            for v in &report.strict_ffi_violations {
+                eprintln!("  - [{}] {}: {}", v.kind, v.name, v.reason);
+            }
+        }
+    }
+    if strict_ffi && !report.strict_ffi_violations.is_empty() {
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }

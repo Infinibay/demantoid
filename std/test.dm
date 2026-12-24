@@ -14,11 +14,11 @@ import std.prelude
 import std.os
 
 #[cfg(test)]
-extern_spec("dm_rt")
-  def dm_mock_scope_enter -> UInt64
-  def dm_mock_scope_exit(scope_id: UInt64) -> Int32
-  def dm_spec_is_active -> Int32
-  def dm_spec_fail(msg: StrView)
+extern_spec("dm_rt", allocator: :none)
+  safe def dm_mock_scope_enter -> UInt64
+  safe def dm_mock_scope_exit(scope_id: UInt64) -> Int32
+  safe def dm_spec_is_active -> Int32
+  safe def dm_spec_fail(msg: StrView)
 end
 
 # ============================================================

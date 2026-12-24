@@ -111,14 +111,46 @@ impl LlvmCodegen {
                 }
                 StringPart::Expr(e) => {
                     let v = self.emit_expr(e, fctx);
-                    self.emit_string_push_val(str_ptr, v.clone());
+                    self.emit_string_push_val(str_ptr, v.clone(), fctx);
                     self.drop_if_fresh_temp_string(e, &v, fctx);
                 }
             }
         }
     }
 
-    pub(crate) fn emit_string_push_val(&mut self, str_ptr: &str, v: Val) {
+    pub(crate) fn self_ptr_for_val(&mut self, v: &Val) -> String {
+        if v.ty.is_aggregate() {
+            v.reg.clone()
+        } else {
+            self.store_to_slot(v).ptr
+        }
+    }
+
+    pub(crate) fn emit_string_push_val(&mut self, str_ptr: &str, v: Val, fctx: &mut FnEmitCtx) {
+        if let CgTy::Struct(sname) | CgTy::Enum(sname) | CgTy::PayloadEnum(sname) = &v.ty {
+            let sname = sname.clone();
+            if let Some(meta) = self
+                .method_metas
+                .get(&(sname.clone(), "to_s".to_string()))
+                .cloned()
+                .or_else(|| self.ensure_generic_method(&sname, "to_s"))
+            {
+                let sp = self.self_ptr_for_val(&v);
+                let sv_owned =
+                    self.emit_direct_call_with_vals(&meta, Some(&sp), Vec::new(), fctx);
+                let sv = self.string_to_str(&sv_owned);
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_string_push_str(ptr {str_ptr}, ptr {})",
+                    sv.reg
+                )
+                .unwrap();
+                if matches!(sv_owned.ty, CgTy::DmString) {
+                    self.emit_string_drop(&sv_owned.reg);
+                }
+                return;
+            }
+        }
         match v.ty {
             CgTy::DmString => {
                 let sv = self.string_to_str(&v);
@@ -572,27 +604,142 @@ impl LlvmCodegen {
             let ls = self.string_to_str(&lv);
             let rs = self.string_to_str(&rv);
             match op {
-                BinOp::Eq => {
-                    let t = self.fresh_tmp();
+                BinOp::Eq | BinOp::Ne => {
+                    // Inline length & pointer fast path before calling `@dm_rt_str_eq`:
+                    // rejects mismatched lengths and accepts empty / pointer-identical strings
+                    // with zero runtime call.
+                    let sz = self.opts.target.size_ty();
+                    let ll_gep = self.fresh_tmp();
+                    let rl_gep = self.fresh_tmp();
+                    let llen = self.fresh_tmp();
+                    let rlen = self.fresh_tmp();
+                    let len_eq = self.fresh_tmp();
+                    let len_fail_lbl = self.fresh_lbl("streq_len_ne");
+                    let chk_ptr_lbl = self.fresh_lbl("streq_chk_ptr");
+                    let cmp_lbl = self.fresh_lbl("streq_cmp");
+                    let done_lbl = self.fresh_lbl("streq_done");
                     writeln!(
                         self.body_ir,
-                        "  {t} = call i1 @dm_rt_str_eq(ptr {}, ptr {})",
+                        "  {ll_gep} = getelementptr inbounds nuw %DmStr, ptr {}, i32 0, i32 1",
+                        ls.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {rl_gep} = getelementptr inbounds nuw %DmStr, ptr {}, i32 0, i32 1",
+                        rs.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {llen} = load {sz}, ptr {ll_gep}").unwrap();
+                    writeln!(self.body_ir, "  {rlen} = load {sz}, ptr {rl_gep}").unwrap();
+                    writeln!(self.body_ir, "  {len_eq} = icmp eq {sz} {llen}, {rlen}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {len_eq}, label %{chk_ptr_lbl}, label %{len_fail_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{len_fail_lbl}:").unwrap();
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{chk_ptr_lbl}:").unwrap();
+                    let is_zero = self.fresh_tmp();
+                    let lptr = self.fresh_tmp();
+                    let rptr = self.fresh_tmp();
+                    let ptr_eq = self.fresh_tmp();
+                    let trivial = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {is_zero} = icmp eq {sz} {llen}, 0").unwrap();
+                    writeln!(self.body_ir, "  {lptr} = load ptr, ptr {}", ls.reg).unwrap();
+                    writeln!(self.body_ir, "  {rptr} = load ptr, ptr {}", rs.reg).unwrap();
+                    writeln!(self.body_ir, "  {ptr_eq} = icmp eq ptr {lptr}, {rptr}").unwrap();
+                    writeln!(self.body_ir, "  {trivial} = or i1 {is_zero}, {ptr_eq}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {trivial}, label %{done_lbl}, label %{cmp_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{cmp_lbl}:").unwrap();
+                    let cmp_res = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {cmp_res} = call i1 @dm_rt_str_eq(ptr {}, ptr {})",
                         ls.reg, rs.reg
                     )
                     .unwrap();
-                    return Val { reg: t, ty: CgTy::I1 };
-                }
-                BinOp::Ne => {
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
                     let eq = self.fresh_tmp();
-                    let t = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  {eq} = call i1 @dm_rt_str_eq(ptr {}, ptr {})",
-                        ls.reg, rs.reg
+                        "  {eq} = phi i1 [ false, %{len_fail_lbl} ], [ true, %{chk_ptr_lbl} ], [ {cmp_res}, %{cmp_lbl} ]"
                     )
                     .unwrap();
-                    writeln!(self.body_ir, "  {t} = xor i1 {eq}, true").unwrap();
-                    return Val { reg: t, ty: CgTy::I1 };
+                    if op == BinOp::Ne {
+                        let ne = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {ne} = xor i1 {eq}, true").unwrap();
+                        return Val { reg: ne, ty: CgTy::I1 };
+                    }
+                    return Val { reg: eq, ty: CgTy::I1 };
+                }
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    // Lexicographical byte comparison with UB-safe `min_len != 0` guard before `@memcmp`.
+                    let sz = self.opts.target.size_ty();
+                    let lp_gep = self.fresh_tmp();
+                    let lp = self.fresh_tmp();
+                    let ll_gep = self.fresh_tmp();
+                    let ll = self.fresh_tmp();
+                    let rp_gep = self.fresh_tmp();
+                    let rp = self.fresh_tmp();
+                    let rl_gep = self.fresh_tmp();
+                    let rl = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {lp_gep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 0", ls.reg).unwrap();
+                    writeln!(self.body_ir, "  {lp} = load ptr, ptr {lp_gep}").unwrap();
+                    writeln!(self.body_ir, "  {ll_gep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 1", ls.reg).unwrap();
+                    writeln!(self.body_ir, "  {ll} = load {sz}, ptr {ll_gep}").unwrap();
+                    writeln!(self.body_ir, "  {rp_gep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 0", rs.reg).unwrap();
+                    writeln!(self.body_ir, "  {rp} = load ptr, ptr {rp_gep}").unwrap();
+                    writeln!(self.body_ir, "  {rl_gep} = getelementptr inbounds %DmStr, ptr {}, i32 0, i32 1", rs.reg).unwrap();
+                    writeln!(self.body_ir, "  {rl} = load {sz}, ptr {rl_gep}").unwrap();
+
+                    let l_lt_r = self.fresh_tmp();
+                    let min_len = self.fresh_tmp();
+                    let has_bytes = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {l_lt_r} = icmp ult {sz} {ll}, {rl}").unwrap();
+                    writeln!(self.body_ir, "  {min_len} = select i1 {l_lt_r}, {sz} {ll}, {sz} {rl}").unwrap();
+                    writeln!(self.body_ir, "  {has_bytes} = icmp ne {sz} {min_len}, 0").unwrap();
+
+                    let cmp_slot = self.alloc_and_init_slot(&Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::I32,
+                    });
+                    let mc_lbl = self.fresh_lbl("strcmp_mc");
+                    let done_lbl = self.fresh_lbl("strcmp_done");
+                    writeln!(self.body_ir, "  br i1 {has_bytes}, label %{mc_lbl}, label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{mc_lbl}:").unwrap();
+                    let mc = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {mc} = call i32 @memcmp(ptr {lp}, ptr {rp}, {sz} {min_len})").unwrap();
+                    writeln!(self.body_ir, "  store i32 {mc}, ptr {}", cmp_slot.ptr).unwrap();
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+
+                    let cv = self.load_slot(&cmp_slot);
+                    let mc_eq = self.fresh_tmp();
+                    let (mc_pred, len_pred) = match op {
+                        BinOp::Lt => ("slt", "ult"),
+                        BinOp::Le => ("slt", "ule"),
+                        BinOp::Gt => ("sgt", "ugt"),
+                        BinOp::Ge => ("sgt", "uge"),
+                        _ => unreachable!(),
+                    };
+                    let mc_res = self.fresh_tmp();
+                    let len_res = self.fresh_tmp();
+                    let final_res = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {mc_eq} = icmp eq i32 {}, 0", cv.reg).unwrap();
+                    writeln!(self.body_ir, "  {mc_res} = icmp {mc_pred} i32 {}, 0", cv.reg).unwrap();
+                    writeln!(self.body_ir, "  {len_res} = icmp {len_pred} {sz} {ll}, {rl}").unwrap();
+                    writeln!(self.body_ir, "  {final_res} = select i1 {mc_eq}, i1 {len_res}, i1 {mc_res}").unwrap();
+                    return Val {
+                        reg: final_res,
+                        ty: CgTy::I1,
+                    };
                 }
                 BinOp::Add => {
                     let out = self.alloc_agg(&CgTy::DmString);
@@ -1145,14 +1292,16 @@ impl LlvmCodegen {
     }
 
     pub(crate) fn emit_val_eq(&mut self, a: Val, b: Val, fctx: &FnEmitCtx) -> Val {
-        if let CgTy::Struct(sname) = &a.ty {
+        if let CgTy::Struct(sname) | CgTy::Enum(sname) | CgTy::PayloadEnum(sname) = &a.ty {
+            let sname = sname.clone();
             if let Some(meta) = self
                 .method_metas
                 .get(&(sname.clone(), "equals?".to_string()))
                 .cloned()
-                .or_else(|| self.ensure_generic_method(sname, "equals?"))
+                .or_else(|| self.ensure_generic_method(&sname, "equals?"))
             {
-                return self.emit_direct_call_with_vals(&meta, Some(&a.reg), vec![b], fctx);
+                let sp = self.self_ptr_for_val(&a);
+                return self.emit_direct_call_with_vals(&meta, Some(&sp), vec![b], fctx);
             }
         }
         self.emit_binop(BinOp::Eq, a, b)

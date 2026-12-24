@@ -42,4 +42,35 @@ mod tests {
         assert_eq!(cmd_init(&to_strings(&["--unknown-flag"])), ExitCode::FAILURE);
         assert_eq!(cmd_init(&to_strings(&["dir1", "dir2"])), ExitCode::FAILURE);
     }
+
+    #[test]
+    fn audit_strict_ffi_fails_on_pub_raw_ptr_and_passes_on_trusted_def() {
+        let dir = std::env::temp_dir().join(format!(
+            "dm_audit_strict_ffi_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let bad = dir.join("bad_raw.dm");
+        std::fs::write(
+            &bad,
+            "module BadRaw\npub def expose(p: RawPtr) -> Bool\n  Ffi.null?(p)\nend\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cmd_audit(&to_strings(&["--strict-ffi", bad.to_str().unwrap()]), None),
+            ExitCode::FAILURE
+        );
+
+        let good = dir.join("good_raw.dm");
+        std::fs::write(
+            &good,
+            "module GoodRaw\npub trusted def expose(p: RawPtr) -> Bool\n  Ffi.null?(p)\nend\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cmd_audit(&to_strings(&["--strict-ffi", good.to_str().unwrap()]), None),
+            ExitCode::SUCCESS
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

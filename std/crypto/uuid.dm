@@ -124,6 +124,12 @@ impl Printable for Uuid
   end
 end
 
+impl Debug for Uuid
+  pub def inspect -> String
+    "Uuid(#{to_s})"
+  end
+end
+
 impl Default for Uuid
   pub def default -> Self
     Uuid.nil

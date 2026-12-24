@@ -151,6 +151,29 @@ impl Checker {
         lb.can_coerce_to(rb) || rb.can_coerce_to(lb) || (lb.is_str_like() && rb.is_str_like())
     }
 
+    pub(crate) fn resolve_operator_method(
+        &self,
+        ty: &Ty,
+        method_name: &str,
+    ) -> Option<crate::FnSig> {
+        let type_name = match ty.base_ty() {
+            Ty::Struct { name, .. } => name.as_str(),
+            Ty::Enum(name) => name.as_str(),
+            _ => return None,
+        };
+        let mut sig = self
+            .methods
+            .get(&(type_name.to_string(), method_name.to_string()))
+            .cloned()?;
+        let mut subst = HashMap::new();
+        subst.insert("Self".to_string(), ty.base_ty().clone());
+        for (_, _, pty) in &mut sig.params {
+            *pty = pty.subst(&subst);
+        }
+        sig.ret = sig.ret.subst(&subst);
+        Some(sig)
+    }
+
     pub(crate) fn check_arith_binop(&mut self, op: BinOp, lt: &Ty, rt: &Ty, span: Span) -> Ty {
         let lb = lt.base_ty();
         let rb = rt.base_ty();
@@ -186,6 +209,40 @@ impl Checker {
         } else if let Ty::SimdVec(elem, _) = rb {
             if (elem.is_int() && lb.is_int()) || (elem.is_float() && lb.is_float()) {
                 return rt.clone();
+            }
+        }
+        if matches!(lb, Ty::TypeParam(_)) {
+            return lt.clone();
+        }
+        let mname = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul => "mul",
+            BinOp::Div => "div",
+            BinOp::Rem => "rem",
+            _ => "",
+        };
+        if !mname.is_empty() {
+            if let Some(sig) = self.resolve_operator_method(lt, mname) {
+                if let Some((_, _, pty)) = sig.params.first() {
+                    if !rt.can_coerce_to(pty) && !pty.is_unresolved() && !rt.is_unresolved() {
+                        let op_str = match op {
+                            BinOp::Add => "+",
+                            BinOp::Sub => "-",
+                            BinOp::Mul => "*",
+                            BinOp::Div => "/",
+                            BinOp::Rem => "%",
+                            _ => "+",
+                        };
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "operator `{op_str}` on `{lt:?}` expects `{pty:?}`, found `{rt:?}`"
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                return sig.ret;
             }
         }
         let op_str = match op {
@@ -337,6 +394,40 @@ impl Checker {
                 return rt.clone();
             }
         }
+        if matches!(lb, Ty::TypeParam(_)) {
+            return lt.clone();
+        }
+        let mname = match op {
+            BinOp::BitAnd => "bit_and",
+            BinOp::BitOr => "bit_or",
+            BinOp::BitXor => "bit_xor",
+            BinOp::Shl => "shl",
+            BinOp::Shr => "shr",
+            _ => "",
+        };
+        if !mname.is_empty() {
+            if let Some(sig) = self.resolve_operator_method(lt, mname) {
+                if let Some((_, _, pty)) = sig.params.first() {
+                    if !rt.can_coerce_to(pty) && !pty.is_unresolved() && !rt.is_unresolved() {
+                        let op_str = match op {
+                            BinOp::BitAnd => "&",
+                            BinOp::BitOr => "|",
+                            BinOp::BitXor => "^",
+                            BinOp::Shl => "<<",
+                            BinOp::Shr => ">>",
+                            _ => "&",
+                        };
+                        self.errors.push(Diagnostic::new(
+                            format!(
+                                "operator `{op_str}` on `{lt:?}` expects `{pty:?}`, found `{rt:?}`"
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                return sig.ret;
+            }
+        }
         let op_str = match op {
             BinOp::BitAnd => "&",
             BinOp::BitOr => "|",
@@ -366,15 +457,15 @@ impl Checker {
             _ => return,
         };
         let prev_errs = self.errors.len();
-        let _ = self.check_arith_binop(bin_op, lhs_ty, val_ty, span);
+        let res_ty = self.check_arith_binop(bin_op, lhs_ty, val_ty, span);
         if self.errors.len() > prev_errs {
             if let Some(last) = self.errors.last_mut() {
                 last.message = format!("type mismatch in compound assignment: {}", last.message);
             }
-        } else if !val_ty.can_coerce_to(lhs_ty) {
+        } else if !res_ty.can_coerce_to(lhs_ty) {
             self.errors.push(Diagnostic::new(
                 format!(
-                    "type mismatch in compound assignment: left side has `{lhs_ty:?}`, right side has `{val_ty:?}`"
+                    "type mismatch in compound assignment: left side has `{lhs_ty:?}`, result has `{res_ty:?}`"
                 ),
                 span,
             ));

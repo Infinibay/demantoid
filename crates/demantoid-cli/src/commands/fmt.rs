@@ -600,6 +600,12 @@ fn detect_opened_block(
             }
             return Some(FmtBlock::Normal);
         }
+        "safe" => {
+            if matches!(current_block, Some(FmtBlock::ExternSpec)) {
+                return None;
+            }
+            return None;
+        }
         "def" => {
             // One-line expression body: `def foo(x: Int64) -> Int64 = x + 1`
             if scan.has_standalone_eq {

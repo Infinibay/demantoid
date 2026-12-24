@@ -689,7 +689,7 @@ impl LlvmCodegen {
                         self.emit_string_push_interp_parts(&bval.reg, parts, fctx);
                     } else {
                         let v = self.emit_expr(&args[0].value, fctx);
-                        self.emit_string_push_val(&bval.reg, v.clone());
+                        self.emit_string_push_val(&bval.reg, v.clone(), fctx);
                         self.drop_if_fresh_temp_string(&args[0].value, &v, fctx);
                     }
                     return Val {
@@ -715,12 +715,58 @@ impl LlvmCodegen {
                 "push_byte!" if !args.is_empty() => {
                     let v = self.emit_expr(&args[0].value, fctx);
                     let b = self.coerce_val(v, &CgTy::U8);
+                    let sz = self.opts.target.size_ty();
+                    let sso_max = self.opts.target.ptr_bytes() * 3 - 1;
+                    let likely_md = self.likely_branch_md();
+                    let tag_p = self.fresh_tmp();
+                    let tag = self.fresh_tmp();
+                    let le_max = self.fresh_tmp();
+                    let gt_zero = self.fresh_tmp();
+                    let sso_room = self.fresh_tmp();
+                    let fast_lbl = self.fresh_lbl("str_pb_sso");
+                    let slow_lbl = self.fresh_lbl("str_pb_slow");
+                    let done_lbl = self.fresh_lbl("str_pb_done");
+                    writeln!(
+                        self.body_ir,
+                        "  {tag_p} = getelementptr inbounds nuw i8, ptr {}, {sz} {sso_max}",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {tag} = load i8, ptr {tag_p}").unwrap();
+                    writeln!(self.body_ir, "  {le_max} = icmp ule i8 {tag}, {sso_max}").unwrap();
+                    writeln!(self.body_ir, "  {gt_zero} = icmp ne i8 {tag}, 0").unwrap();
+                    writeln!(self.body_ir, "  {sso_room} = and i1 {le_max}, {gt_zero}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {sso_room}, label %{fast_lbl}, label %{slow_lbl}, !prof !{likely_md}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{fast_lbl}:").unwrap();
+                    let tag_z = self.fresh_tmp();
+                    let cur_len = self.fresh_tmp();
+                    let next_len = self.fresh_tmp();
+                    let new_tag = self.fresh_tmp();
+                    let dst_p = self.fresh_tmp();
+                    let nul_p = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {tag_z} = zext i8 {tag} to {sz}").unwrap();
+                    writeln!(self.body_ir, "  {cur_len} = sub nuw nsw {sz} {sso_max}, {tag_z}").unwrap();
+                    writeln!(self.body_ir, "  {dst_p} = getelementptr inbounds nuw i8, ptr {}, {sz} {cur_len}", bval.reg).unwrap();
+                    writeln!(self.body_ir, "  store i8 {}, ptr {dst_p}", b.reg).unwrap();
+                    writeln!(self.body_ir, "  {next_len} = add nuw nsw {sz} {cur_len}, 1").unwrap();
+                    writeln!(self.body_ir, "  {nul_p} = getelementptr inbounds nuw i8, ptr {}, {sz} {next_len}", bval.reg).unwrap();
+                    writeln!(self.body_ir, "  store i8 0, ptr {nul_p}").unwrap();
+                    writeln!(self.body_ir, "  {new_tag} = sub nuw i8 {tag}, 1").unwrap();
+                    writeln!(self.body_ir, "  store i8 {new_tag}, ptr {tag_p}").unwrap();
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{slow_lbl}:").unwrap();
                     writeln!(
                         self.body_ir,
                         "  call void @dm_rt_string_push_byte(ptr {}, i8 {})",
                         bval.reg, b.reg
                     )
                     .unwrap();
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
                     return Val {
                         reg: "0".to_string(),
                         ty: CgTy::Void,
@@ -741,12 +787,40 @@ impl LlvmCodegen {
                     };
                 }
                 "clear!" => {
+                    let sz = self.opts.target.size_ty();
+                    let sso_max = self.opts.target.ptr_bytes() * 3 - 1;
+                    let tag_p = self.fresh_tmp();
+                    let tag = self.fresh_tmp();
+                    let is_heap = self.fresh_tmp();
+                    let heap_lbl = self.fresh_lbl("str_clr_heap");
+                    let fast_lbl = self.fresh_lbl("str_clr_fast");
+                    let done_lbl = self.fresh_lbl("str_clr_done");
+                    writeln!(
+                        self.body_ir,
+                        "  {tag_p} = getelementptr inbounds nuw i8, ptr {}, {sz} {sso_max}",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {tag} = load i8, ptr {tag_p}").unwrap();
+                    writeln!(self.body_ir, "  {is_heap} = icmp eq i8 {tag}, 129").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {is_heap}, label %{heap_lbl}, label %{fast_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{heap_lbl}:").unwrap();
                     writeln!(
                         self.body_ir,
                         "  call void @dm_rt_string_clear(ptr {})",
                         bval.reg
                     )
                     .unwrap();
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{fast_lbl}:").unwrap();
+                    writeln!(self.body_ir, "  store i8 0, ptr {}", bval.reg).unwrap();
+                    writeln!(self.body_ir, "  store i8 {sso_max}, ptr {tag_p}").unwrap();
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
                     return Val {
                         reg: "0".to_string(),
                         ty: CgTy::Void,
@@ -782,6 +856,55 @@ impl LlvmCodegen {
                 }
                 _ => {}
             }
+        }
+        if matches!(bval.ty, CgTy::DmString)
+            && matches!(
+                field,
+                "size" | "len" | "byte_len" | "bytesize" | "empty?"
+            )
+        {
+            // Branchless inline length on `%DmString` (zero `%DmStr` stack alloca).
+            let sz = self.opts.target.size_ty();
+            let sso_max = self.opts.target.ptr_bytes() * 3 - 1;
+            let tag_p = self.fresh_tmp();
+            let tag = self.fresh_tmp();
+            let is_sso = self.fresh_tmp();
+            let tag_z = self.fresh_tmp();
+            let sso_len = self.fresh_tmp();
+            let ext_len_gep = self.fresh_tmp();
+            let ext_len = self.fresh_tmp();
+            let len_val = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {tag_p} = getelementptr inbounds nuw i8, ptr {}, {sz} {sso_max}",
+                bval.reg
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {tag} = load i8, ptr {tag_p}").unwrap();
+            writeln!(self.body_ir, "  {is_sso} = icmp ule i8 {tag}, {sso_max}").unwrap();
+            writeln!(self.body_ir, "  {tag_z} = zext i8 {tag} to {sz}").unwrap();
+            writeln!(self.body_ir, "  {sso_len} = sub nuw nsw {sz} {sso_max}, {tag_z}").unwrap();
+            writeln!(
+                self.body_ir,
+                "  {ext_len_gep} = getelementptr inbounds nuw %DmString, ptr {}, i32 0, i32 0, i32 1",
+                bval.reg
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {ext_len} = load {sz}, ptr {ext_len_gep}").unwrap();
+            writeln!(
+                self.body_ir,
+                "  {len_val} = select i1 {is_sso}, {sz} {sso_len}, {sz} {ext_len}"
+            )
+            .unwrap();
+            if field == "empty?" {
+                let is_empty = self.fresh_tmp();
+                writeln!(self.body_ir, "  {is_empty} = icmp eq {sz} {len_val}, 0").unwrap();
+                return Val {
+                    reg: is_empty,
+                    ty: CgTy::I1,
+                };
+            }
+            return self.size_val_as_i64(len_val);
         }
         if matches!(bval.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes) {
             let sv = self.string_to_str(&bval);
@@ -1139,12 +1262,68 @@ impl LlvmCodegen {
                     let a = self.coerce_size(s0);
                     let b = self.coerce_size(s1);
                     let out = self.alloc_agg(&CgTy::DmStr);
+                    let len_gep = self.fresh_tmp();
+                    let cur_len = self.fresh_tmp();
+                    let s_gt = self.fresh_tmp();
+                    let start_v = self.fresh_tmp();
+                    let e_gt = self.fresh_tmp();
+                    let end0 = self.fresh_tmp();
+                    let e_lt = self.fresh_tmp();
+                    let end_v = self.fresh_tmp();
+                    let base_ptr = self.fresh_tmp();
+                    let is_null = self.fresh_tmp();
+                    let raw_ptr = self.fresh_tmp();
+                    let sl_ptr = self.fresh_tmp();
+                    let sl_len = self.fresh_tmp();
+                    let out_p1 = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  call void @dm_rt_str_slice(ptr {}, ptr {}, {sz} {}, {sz} {})",
-                        out.reg, sv.reg, a.reg, b.reg
+                        "  {len_gep} = getelementptr inbounds nuw %DmStr, ptr {}, i32 0, i32 1",
+                        sv.reg
                     )
                     .unwrap();
+                    writeln!(self.body_ir, "  {cur_len} = load {sz}, ptr {len_gep}").unwrap();
+                    writeln!(self.body_ir, "  {s_gt} = icmp ugt {sz} {}, {cur_len}", a.reg).unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {start_v} = select i1 {s_gt}, {sz} {cur_len}, {sz} {}",
+                        a.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {e_gt} = icmp ugt {sz} {}, {cur_len}", b.reg).unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {end0} = select i1 {e_gt}, {sz} {cur_len}, {sz} {}",
+                        b.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {e_lt} = icmp ult {sz} {end0}, {start_v}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {end_v} = select i1 {e_lt}, {sz} {start_v}, {sz} {end0}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {base_ptr} = load ptr, ptr {}", sv.reg).unwrap();
+                    writeln!(self.body_ir, "  {is_null} = icmp eq ptr {base_ptr}, null").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {raw_ptr} = getelementptr inbounds nuw i8, ptr {base_ptr}, {sz} {start_v}"
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {sl_ptr} = select i1 {is_null}, ptr {base_ptr}, ptr {raw_ptr}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {sl_len} = sub nuw {sz} {end_v}, {start_v}").unwrap();
+                    writeln!(self.body_ir, "  store ptr {sl_ptr}, ptr {}", out.reg).unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {out_p1} = getelementptr inbounds nuw %DmStr, ptr {}, i32 0, i32 1",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store {sz} {sl_len}, ptr {out_p1}").unwrap();
                     return out;
                 }
                 "take_chars" if !args.is_empty() => {
@@ -1280,7 +1459,89 @@ impl LlvmCodegen {
                             ty: CgTy::Void,
                         };
                     }
-                    if self.can_direct_gep_array_elem_checked(&elem_ty) {
+                    if !elem_ty.is_aggregate() && self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        // Scalar fast-path with cold out-of-line `@dm_rt_array_grow_one`:
+                        // `cv` is already in an SSA register (immune to self-aliasing on realloc),
+                        // so both paths converge to a single inline store + `len += 1` with zero
+                        // stack staging and LLVM LICM/register promotion of `(data, len, cap)`.
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let len_range = self.nonneg_size_range_md();
+                        let likely_md = self.likely_branch_md();
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let len_gep = self.fresh_tmp();
+                        let len_val = self.fresh_tmp();
+                        let cap_gep = self.fresh_tmp();
+                        let cap_val = self.fresh_tmp();
+                        let has_cap = self.fresh_tmp();
+                        let grow_lbl = self.fresh_lbl("arr_push_slow");
+                        let store_lbl = self.fresh_lbl("arr_push_fast");
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {cap_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 2",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {cap_val} = load {sz}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {has_cap} = icmp ult {sz} {len_val}, {cap_val}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {has_cap}, label %{store_lbl}, label %{grow_lbl}, !prof !{likely_md}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "{grow_lbl}:").unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_rt_array_grow_one(ptr {})",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  br label %{store_lbl}").unwrap();
+                        writeln!(self.body_ir, "{store_lbl}:").unwrap();
+                        let data_ptr = self.fresh_tmp();
+                        let eptr = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {eptr} = getelementptr inbounds nuw {elem_ll}, ptr {data_ptr}, {sz} {len_val}"
+                        )
+                        .unwrap();
+                        self.store_into_ptr(&eptr, &cv);
+                        let next_len = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {next_len} = add nuw nsw {sz} {len_val}, 1"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {next_len}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                    } else if self.can_direct_gep_array_elem_checked(&elem_ty) {
                         let hdr_tbaa = self.tbaa_dm_array_hdr_md();
                         let len_range = self.nonneg_size_range_md();
                         let likely_md = self.likely_branch_md();
@@ -1492,12 +1753,60 @@ impl LlvmCodegen {
                     )
                     .unwrap();
                     writeln!(self.body_ir, "  {src_len} = load {sz}, ptr {len_gep}").unwrap();
+                    let pre_len = if self.opts.opt_level.llvm_numeric() >= 2 {
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let len_range = self.nonneg_size_range_md();
+                        let al_gep = self.fresh_tmp();
+                        let al_val = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {al_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {al_val} = load {sz}, ptr {al_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                        )
+                        .unwrap();
+                        Some((al_gep, al_val))
+                    } else {
+                        None
+                    };
                     writeln!(
                         self.body_ir,
                         "  call void @dm_rt_array_extend_bytes(ptr {}, ptr {src_ptr}, {sz} {src_len})",
                         bval.reg
                     )
                     .unwrap();
+                    if let Some((al_gep, old_len)) = pre_len {
+                        // Postcondition: when `src_ptr != null || src_len == 0`, `arr.len == old_len + src_len`.
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let new_len = self.fresh_tmp();
+                        let exp_len = self.fresh_tmp();
+                        let len_eq = self.fresh_tmp();
+                        let ptr_nn = self.fresh_tmp();
+                        let len_z = self.fresh_tmp();
+                        let valid_src = self.fresh_tmp();
+                        let not_valid = self.fresh_tmp();
+                        let ok = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {new_len} = load {sz}, ptr {al_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  {exp_len} = add nuw {sz} {old_len}, {src_len}")
+                            .unwrap();
+                        writeln!(self.body_ir, "  {len_eq} = icmp eq {sz} {new_len}, {exp_len}")
+                            .unwrap();
+                        writeln!(self.body_ir, "  {ptr_nn} = icmp ne ptr {src_ptr}, null").unwrap();
+                        writeln!(self.body_ir, "  {len_z} = icmp eq {sz} {src_len}, 0").unwrap();
+                        writeln!(self.body_ir, "  {valid_src} = or i1 {ptr_nn}, {len_z}").unwrap();
+                        writeln!(self.body_ir, "  {not_valid} = xor i1 {valid_src}, true").unwrap();
+                        writeln!(self.body_ir, "  {ok} = or i1 {not_valid}, {len_eq}").unwrap();
+                        writeln!(self.body_ir, "  call void @llvm.assume(i1 {ok})").unwrap();
+                        self.stats.assumes_emitted += 1;
+                    }
                     return Val {
                         reg: "0".to_string(),
                         ty: CgTy::Void,
@@ -1652,42 +1961,69 @@ impl LlvmCodegen {
                         writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
                         writeln!(self.body_ir, "{done_lbl}:").unwrap();
                     }
-                    writeln!(self.body_ir, "  call void @dm_array_clear(ptr {})", bval.reg)
-                        .unwrap();
-                    return Val { reg: "0".to_string(), ty: CgTy::Void };
-                }
-                "first" => {
-                    let ptr = self.fresh_tmp();
+                    let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                    let len_gep = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  {ptr} = call ptr @dm_array_get_ptr(ptr {}, {sz} 0)",
+                        "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 1",
                         bval.reg
                     )
                     .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  store {sz} 0, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                    )
+                    .unwrap();
+                    return Val { reg: "0".to_string(), ty: CgTy::Void };
+                }
+                "first" => {
+                    let ptr = if self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        self.emit_array_checked_gep(&bval.reg, "0", &elem_ty)
+                    } else {
+                        let p = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {p} = call ptr @dm_array_get_ptr(ptr {}, {sz} 0)",
+                            bval.reg
+                        )
+                        .unwrap();
+                        p
+                    };
                     return self.load_slot(&LocalSlot {
                         ptr,
                         ty: *elem_ty,
                     });
                 }
                 "last" => {
+                    let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                    let len_range = self.nonneg_size_range_md();
                     let len_gep = self.fresh_tmp();
                     let len = self.fresh_tmp();
                     let idx = self.fresh_tmp();
-                    let ptr = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  {len_gep} = getelementptr inbounds %DmArray, ptr {}, i32 0, i32 1",
+                        "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 1",
                         bval.reg
                     )
                     .unwrap();
-                    writeln!(self.body_ir, "  {len} = load {sz}, ptr {len_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {len} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                    )
+                    .unwrap();
                     writeln!(self.body_ir, "  {idx} = sub {sz} {len}, 1").unwrap();
-                    writeln!(
-                        self.body_ir,
-                        "  {ptr} = call ptr @dm_array_get_ptr(ptr {}, {sz} {idx})",
-                        bval.reg
-                    )
-                    .unwrap();
+                    let ptr = if self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        self.emit_array_checked_gep(&bval.reg, &idx, &elem_ty)
+                    } else {
+                        let p = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {p} = call ptr @dm_array_get_ptr(ptr {}, {sz} {idx})",
+                            bval.reg
+                        )
+                        .unwrap();
+                        p
+                    };
                     return self.load_slot(&LocalSlot {
                         ptr,
                         ty: *elem_ty,
@@ -1804,13 +2140,15 @@ impl LlvmCodegen {
             let sz = self.opts.target.size_ty();
             match field {
                 "size" | "len" => {
+                    let gep = self.fresh_tmp();
                     let t = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  {t} = call {sz} @dm_pool_len(ptr {})",
+                        "  {gep} = getelementptr inbounds nuw %DmPool, ptr {}, i32 0, i32 3",
                         bval.reg
                     )
                     .unwrap();
+                    writeln!(self.body_ir, "  {t} = load {sz}, ptr {gep}").unwrap();
                     return self.from_size_val(t);
                 }
                 "insert!" if !args.is_empty() => {
@@ -1887,13 +2225,15 @@ impl LlvmCodegen {
                     return out;
                 }
                 "used" => {
+                    let gep = self.fresh_tmp();
                     let t = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  {t} = call {sz} @dm_region_used(ptr {})",
+                        "  {gep} = getelementptr inbounds nuw {{ ptr, {sz} }}, ptr {}, i32 0, i32 1",
                         bval.reg
                     )
                     .unwrap();
+                    writeln!(self.body_ir, "  {t} = load {sz}, ptr {gep}").unwrap();
                     return self.from_size_val(t);
                 }
                 _ => {}
@@ -2177,6 +2517,80 @@ impl LlvmCodegen {
                     self.store_to_slot(&bval).ptr
                 };
                 return self.emit_direct_call_with_block(&meta, Some(&self_ptr), args, block, fctx);
+            }
+
+            // 10b. Standalone built-in fallbacks for core prelude trait methods on primitives & strings
+            // (enables generic `#[derive(...)]` structs like `Box2[Int64]` / `Box2[String]` even without `import std.prelude`).
+            match field {
+                "clone" if !bval.ty.is_aggregate() || matches!(bval.ty, CgTy::DmStr | CgTy::DmBytes) => {
+                    return bval;
+                }
+                "equals?" if !args.is_empty() => {
+                    let rv = self.emit_expr(&args[0].value, fctx);
+                    return self.emit_binop(BinOp::Eq, bval, rv);
+                }
+                "compare" if !args.is_empty() => {
+                    let rv = self.emit_expr(&args[0].value, fctx);
+                    let lt = self.emit_binop(BinOp::Lt, bval.clone(), rv.clone());
+                    let gt = self.emit_binop(BinOp::Gt, bval, rv);
+                    let lt_val = self.fresh_tmp();
+                    let res = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {lt_val} = select i1 {}, i64 -1, i64 0", lt.reg)
+                        .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {res} = select i1 {}, i64 1, i64 {lt_val}",
+                        gt.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: res,
+                        ty: CgTy::I64,
+                    };
+                }
+                "to_s" => {
+                    let out = self.alloc_agg(&CgTy::DmString);
+                    self.emit_string_new(&out.reg);
+                    self.emit_string_push_val(&out.reg, bval, fctx);
+                    return out;
+                }
+                "inspect" => {
+                    let out = self.alloc_agg(&CgTy::DmString);
+                    self.emit_string_new(&out.reg);
+                    if matches!(bval.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes) {
+                        let q = self.make_static_str("\"");
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_rt_string_push_str(ptr {}, ptr {})",
+                            out.reg, q.reg
+                        )
+                        .unwrap();
+                        self.emit_string_push_val(&out.reg, bval, fctx);
+                        writeln!(
+                            self.body_ir,
+                            "  call void @dm_rt_string_push_str(ptr {}, ptr {})",
+                            out.reg, q.reg
+                        )
+                        .unwrap();
+                    } else {
+                        self.emit_string_push_val(&out.reg, bval, fctx);
+                    }
+                    return out;
+                }
+                "hash64" if bval.ty.is_int() || matches!(bval.ty, CgTy::I1 | CgTy::Char) => {
+                    let uv = self.coerce_val(bval, &CgTy::U64);
+                    let s1 = self.fresh_tmp();
+                    let x1 = self.fresh_tmp();
+                    let m1 = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {s1} = lshr i64 {}, 30", uv.reg).unwrap();
+                    writeln!(self.body_ir, "  {x1} = xor i64 {}, {s1}", uv.reg).unwrap();
+                    writeln!(self.body_ir, "  {m1} = mul i64 {x1}, -4658895280553007687").unwrap();
+                    return Val {
+                        reg: m1,
+                        ty: CgTy::U64,
+                    };
+                }
+                _ => {}
             }
         }
 

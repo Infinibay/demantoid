@@ -22,6 +22,10 @@ pub trait Printable
   def to_s -> String
 end
 
+pub trait Debug
+  def inspect -> String
+end
+
 pub trait Default
   def default -> Self
 end
@@ -33,6 +37,70 @@ end
 pub trait Error
   def message -> StrView
   def code -> Int64
+end
+
+# ============================================================
+# Operator, Indexing & Conversion Traits
+# ============================================================
+
+pub trait Add
+  def add(other: Self) -> Self
+end
+
+pub trait Sub
+  def sub(other: Self) -> Self
+end
+
+pub trait Mul
+  def mul(other: Self) -> Self
+end
+
+pub trait Div
+  def div(other: Self) -> Self
+end
+
+pub trait Rem
+  def rem(other: Self) -> Self
+end
+
+pub trait Neg
+  def neg -> Self
+end
+
+pub trait BitAnd
+  def bit_and(other: Self) -> Self
+end
+
+pub trait BitOr
+  def bit_or(other: Self) -> Self
+end
+
+pub trait BitXor
+  def bit_xor(other: Self) -> Self
+end
+
+pub trait Shl
+  def shl(rhs: Self) -> Self
+end
+
+pub trait Shr
+  def shr(rhs: Self) -> Self
+end
+
+pub trait Index[K, V]
+  def index(key: K) -> V
+end
+
+pub trait IndexMut[K, V]
+  def index_set!(key: K, val: V)
+end
+
+pub trait From[T]
+  def from(val: T) -> Self
+end
+
+pub trait TryFrom[T, E]
+  def try_from(val: T) -> Result[Self, E]
 end
 
 # ============================================================
@@ -69,6 +137,12 @@ end
 
 impl Printable for Int64
   pub def to_s -> String
+    "#{self}"
+  end
+end
+
+impl Debug for Int64
+  pub def inspect -> String
     "#{self}"
   end
 end
@@ -112,6 +186,12 @@ end
 
 impl Printable for Int32
   pub def to_s -> String
+    "#{self}"
+  end
+end
+
+impl Debug for Int32
+  pub def inspect -> String
     "#{self}"
   end
 end
@@ -161,6 +241,12 @@ impl Printable for UInt64
   end
 end
 
+impl Debug for UInt64
+  pub def inspect -> String
+    "#{self}"
+  end
+end
+
 impl Default for UInt64
   pub def default -> Self
     0_u64
@@ -204,6 +290,12 @@ impl Printable for UInt32
   end
 end
 
+impl Debug for UInt32
+  pub def inspect -> String
+    "#{self}"
+  end
+end
+
 impl Default for UInt32
   pub def default -> Self
     0_u32
@@ -243,6 +335,12 @@ end
 
 impl Printable for UInt8
   pub def to_s -> String
+    "#{self}"
+  end
+end
+
+impl Debug for UInt8
+  pub def inspect -> String
     "#{self}"
   end
 end
@@ -292,6 +390,12 @@ impl Printable for Float64
   end
 end
 
+impl Debug for Float64
+  pub def inspect -> String
+    Math.fmt_f64(self, 6_i32)
+  end
+end
+
 impl Default for Float64
   pub def default -> Self
     0.0
@@ -331,6 +435,12 @@ end
 
 impl Printable for Bool
   pub def to_s -> String
+    if self then "true" else "false" end
+  end
+end
+
+impl Debug for Bool
+  pub def inspect -> String
     if self then "true" else "false" end
   end
 end
@@ -390,6 +500,12 @@ impl Printable for String
   end
 end
 
+impl Debug for String
+  pub def inspect -> String
+    "\"#{self}\""
+  end
+end
+
 impl Default for String
   pub def default -> Self
     ""
@@ -442,6 +558,12 @@ end
 impl Printable for StrView
   pub def to_s -> String
     self.to_string
+  end
+end
+
+impl Debug for StrView
+  pub def inspect -> String
+    "\"#{self}\""
   end
 end
 

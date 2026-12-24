@@ -505,6 +505,39 @@ impl LlvmCodegen {
                                             };
                                             self.stats.nsw_nuw_ops += 1;
                                             self.emit_binop_with_flags(bin, cur, rhs, nsw, nuw)
+                                        } else if let CgTy::Struct(sname)
+                                            | CgTy::Enum(sname)
+                                            | CgTy::PayloadEnum(sname) = &lty
+                                        {
+                                            let mname = match bin {
+                                                BinOp::Add => "add",
+                                                BinOp::Sub => "sub",
+                                                BinOp::Mul => "mul",
+                                                BinOp::Div => "div",
+                                                _ => "",
+                                            };
+                                            if !mname.is_empty() {
+                                                if let Some(meta) = self
+                                                    .method_metas
+                                                    .get(&(sname.clone(), mname.to_string()))
+                                                    .cloned()
+                                                    .or_else(|| {
+                                                        self.ensure_generic_method(sname, mname)
+                                                    })
+                                                {
+                                                    let sp = self.self_ptr_for_val(&cur);
+                                                    self.emit_direct_call_with_vals(
+                                                        &meta,
+                                                        Some(&sp),
+                                                        vec![rhs],
+                                                        fctx,
+                                                    )
+                                                } else {
+                                                    self.emit_binop(bin, cur, rhs)
+                                                }
+                                            } else {
+                                                self.emit_binop(bin, cur, rhs)
+                                            }
                                         } else {
                                             if *op == AssignOp::DivAssign {
                                                 self.emit_verified_div_assumes(&cur, &rhs, fctx);
@@ -518,7 +551,11 @@ impl LlvmCodegen {
                                     } else {
                                         c
                                     };
-                                    if *op == AssignOp::Assign
+                                    if (*op == AssignOp::Assign
+                                        || matches!(
+                                            lty,
+                                            CgTy::Struct(_) | CgTy::Enum(_) | CgTy::PayloadEnum(_)
+                                        ))
                                         && self.is_droppable(&lty)
                                         && !self.contains_custom_drop(&lty)
                                         && !matches!(
@@ -554,9 +591,19 @@ impl LlvmCodegen {
                                         if let CgTy::Struct(sname) = &bval.ty {
                                             if let Some(meta) = self
                                                 .method_metas
-                                                .get(&(sname.clone(), "set!".to_string()))
+                                                .get(&(sname.clone(), "index_set!".to_string()))
                                                 .cloned()
-                                                .or_else(|| self.ensure_generic_method(sname, "set!"))
+                                                .or_else(|| {
+                                                    self.ensure_generic_method(sname, "index_set!")
+                                                })
+                                                .or_else(|| {
+                                                    self.method_metas
+                                                        .get(&(sname.clone(), "set!".to_string()))
+                                                        .cloned()
+                                                        .or_else(|| {
+                                                            self.ensure_generic_method(sname, "set!")
+                                                        })
+                                                })
                                             {
                                                 let kv = self.emit_expr(index, fctx);
                                                 if self.is_droppable(&kv.ty) {

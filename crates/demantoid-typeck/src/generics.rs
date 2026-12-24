@@ -182,8 +182,36 @@ impl Checker {
                     | Ty::Char
                     | Ty::String
                     | Ty::Str,
-                "Equatable" | "Comparable" | "Hashable" | "Printable"
-            )
+                "Equatable" | "Comparable" | "Hashable" | "Printable" | "Debug" | "Default" | "Clone"
+            ) | (
+                Ty::Int128
+                    | Ty::Int64
+                    | Ty::Int32
+                    | Ty::Int16
+                    | Ty::Int8
+                    | Ty::UInt128
+                    | Ty::UInt64
+                    | Ty::UInt32
+                    | Ty::UInt16
+                    | Ty::UInt8
+                    | Ty::Float64
+                    | Ty::Float32
+                    | Ty::Float16
+                    | Ty::BFloat16,
+                "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg"
+            ) | (
+                Ty::Int128
+                    | Ty::Int64
+                    | Ty::Int32
+                    | Ty::Int16
+                    | Ty::Int8
+                    | Ty::UInt128
+                    | Ty::UInt64
+                    | Ty::UInt32
+                    | Ty::UInt16
+                    | Ty::UInt8,
+                "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
+            ) | (Ty::String | Ty::Str, "Add")
         )
     }
 

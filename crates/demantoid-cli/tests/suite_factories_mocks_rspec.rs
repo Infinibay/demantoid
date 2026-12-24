@@ -191,7 +191,7 @@ fn e2e_mocks_all_five_targets_run_natively() {
 import std.test
 
 extern_spec("libc")
-  def abs(x: Int32) -> Int32
+  safe def abs(x: Int32) -> Int32
 end
 
 struct KvmSystem

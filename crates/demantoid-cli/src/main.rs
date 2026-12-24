@@ -101,7 +101,7 @@ fn print_usage() {
     println!("                      [--verified] [--runtime-contracts | --no-runtime-contracts] [--opt-report]");
     println!("                      [-l <lib>] [-L <dir>] [--c-src <file.c>] [-- <args>...]");
     println!("                                              Parallel multi-tier compile & sequential runtime benchmark with #[cfg(bench)]");
-    println!("  dm audit  <file.dm> [--target <triple|arch|os>] [--os <os>] [--test] [--bench[=<name>]] [--json]");
+    println!("  dm audit  <file.dm> [--target <triple|arch|os>] [--os <os>] [--test] [--bench[=<name>]] [--strict-ffi] [--json]");
     println!("                                              Audit TCB (trusted / extern_spec / hash)");
     println!("  dm fmt    <file.dm>... [--check]            Format `.dm` files (canonical 2-space style)");
     println!("  dm init   <dir>                             Scaffold a new Demantoid project");

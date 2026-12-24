@@ -87,6 +87,16 @@ pub unsafe extern "C" fn dm_rt_ffi_alloc(bytes: usize) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_rt_ffi_free(p: *mut c_void) {
+    if p.is_null() {
+        return;
+    }
+    let kind = crate::alloc::dme_ptr_kind(p as *const u8);
+    if kind != crate::alloc::PTR_KIND_FOREIGN {
+        eprintln!(
+            "[DME FFI TRAP] attempted libc::free on DME-owned pointer {p:p} (kind={kind})"
+        );
+        std::process::abort();
+    }
     free(p);
 }
 

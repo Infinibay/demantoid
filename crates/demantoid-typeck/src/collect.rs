@@ -233,11 +233,16 @@ impl Checker {
                                     name: mname.clone(),
                                     params: Vec::new(),
                                     param_defaults: Vec::new(),
+                                    ffi_param_ownership: Vec::new(),
                                     ret: Ty::Unknown,
                                     is_verified: false,
                                     is_total: false,
                                     is_view: false,
                                     is_trusted: false,
+                                    requires_caller_trusted: false,
+                                    is_extern: false,
+                                    is_safe_extern: false,
+                                    extern_sandbox: ExternSandbox::None,
                                     is_delegate_stub: true,
                                 },
                             );
@@ -266,7 +271,26 @@ impl Checker {
                 ItemKind::ExternSpec(es) => {
                     self.extern_libs.insert(es.lib_name.clone());
                     for m in &es.methods {
-                        let sig = self.fn_to_sig(m);
+                        let mut sig = self.fn_to_sig(m);
+                        sig.is_extern = true;
+                        sig.is_safe_extern = m.modifiers.is_safe;
+                        sig.extern_sandbox = es.sandbox;
+                        if m.modifiers.is_safe {
+                            let has_raw_ptr = sig
+                                .params
+                                .iter()
+                                .any(|(_, _, t)| Self::ty_contains_raw_ffi_ptr(t))
+                                || Self::ty_contains_raw_ffi_ptr(&sig.ret);
+                            if has_raw_ptr {
+                                self.errors.push(Diagnostic::new(
+                                    format!(
+                                        "`safe def {}` in `extern_spec(\"{}\")` cannot accept or return `RawPtr` or `CStr`",
+                                        m.name, es.lib_name
+                                    ),
+                                    m.span,
+                                ));
+                            }
+                        }
                         self.methods
                             .insert((es.lib_name.clone(), m.name.clone()), sig);
                     }
@@ -286,12 +310,32 @@ impl Checker {
         prev
     }
 
+    pub(crate) fn ty_contains_raw_ffi_ptr(ty: &Ty) -> bool {
+        match ty {
+            Ty::RawPtr | Ty::CStr => true,
+            Ty::Option(inner)
+            | Ty::Array(inner)
+            | Ty::FixedArray(inner, _)
+            | Ty::Pool(inner)
+            | Ty::Handle(inner)
+            | Ty::GpuSlice(inner) => Self::ty_contains_raw_ffi_ptr(inner),
+            Ty::Result(ok, err) | Ty::Map(ok, err) => {
+                Self::ty_contains_raw_ffi_ptr(ok) || Self::ty_contains_raw_ffi_ptr(err)
+            }
+            Ty::Tuple(elems) => elems.iter().any(Self::ty_contains_raw_ffi_ptr),
+            Ty::Refined { base, .. } => Self::ty_contains_raw_ffi_ptr(base),
+            _ => false,
+        }
+    }
+
     pub(crate) fn fn_to_sig(&self, f: &FnDecl) -> FnSig {
         let mut params = Vec::new();
         let mut param_defaults = Vec::new();
+        let mut ffi_param_ownership = Vec::new();
         for p in &f.params {
             if let Param::Regular {
                 mode,
+                ffi_ownership,
                 name,
                 ty,
                 default,
@@ -300,6 +344,7 @@ impl Checker {
             {
                 params.push((*mode, name.clone(), self.resolve_type(ty)));
                 param_defaults.push(default.clone());
+                ffi_param_ownership.push(ffi_ownership.clone());
             }
         }
         let ret = f
@@ -311,11 +356,16 @@ impl Checker {
             name: f.name.clone(),
             params,
             param_defaults,
+            ffi_param_ownership,
             ret,
             is_verified: f.modifiers.is_verified,
             is_total: f.modifiers.is_total,
             is_view: f.modifiers.is_view,
             is_trusted: f.modifiers.trusted_reason.is_some(),
+            requires_caller_trusted: f.modifiers.trusted_reason.as_deref() == Some(""),
+            is_extern: false,
+            is_safe_extern: false,
+            extern_sandbox: ExternSandbox::None,
             is_delegate_stub: false,
         }
     }

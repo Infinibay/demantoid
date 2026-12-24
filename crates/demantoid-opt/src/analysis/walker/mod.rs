@@ -560,6 +560,25 @@ impl<'a> FnWalker<'a> {
                                         self.mutated_params.insert(root.to_string());
                                     }
                                 }
+                                if matches!(lhs.kind, ExprKind::Index { .. }) {
+                                    if let Ty::Struct { name, .. } =
+                                        self.infer_expr_ty(base).base_ty()
+                                    {
+                                        let mut found = false;
+                                        for m in ["index_set!", "set!"] {
+                                            let mkey = format!("{name}::{m}");
+                                            if self.index.known_fns.contains(&mkey) {
+                                                self.callees.insert(mkey);
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                        if !found {
+                                            self.has_free_or_unknown_call = true;
+                                            self.has_sync_or_io_call = true;
+                                        }
+                                    }
+                                }
                                 self.purity = Purity::Impure;
                                 self.walk_expr(lhs);
                             }
@@ -977,6 +996,18 @@ impl<'a> FnWalker<'a> {
                             self.purity = Purity::Impure;
                         }
                     }
+                } else if matches!(op, UnaryOp::Neg) {
+                    let ety = self.infer_expr_ty(expr);
+                    if let Ty::Struct { name, .. } | Ty::Enum(name) = ety.base_ty() {
+                        let mkey = format!("{name}::neg");
+                        if self.index.known_fns.contains(&mkey) {
+                            self.callees.insert(mkey);
+                        } else {
+                            self.purity = Purity::Impure;
+                            self.has_free_or_unknown_call = true;
+                            self.has_sync_or_io_call = true;
+                        }
+                    }
                 }
                 self.walk_expr(expr);
             }
@@ -987,6 +1018,38 @@ impl<'a> FnWalker<'a> {
                     let lt = self.infer_expr_ty(left);
                     if !matches!(lt.base_ty(), Ty::Float64 | Ty::Float32) {
                         self.has_trapping = true;
+                    }
+                }
+                {
+                    let lt = self.infer_expr_ty(left);
+                    if let Ty::Struct { name, .. } | Ty::Enum(name) = lt.base_ty() {
+                        let mname = match op {
+                            BinOp::Eq | BinOp::Ne => Some("equals?"),
+                            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some("compare"),
+                            BinOp::Add => Some("add"),
+                            BinOp::Sub => Some("sub"),
+                            BinOp::Mul => Some("mul"),
+                            BinOp::Div => Some("div"),
+                            BinOp::Rem => Some("rem"),
+                            BinOp::BitAnd => Some("bit_and"),
+                            BinOp::BitOr => Some("bit_or"),
+                            BinOp::BitXor => Some("bit_xor"),
+                            BinOp::Shl => Some("shl"),
+                            BinOp::Shr => Some("shr"),
+                            _ => None,
+                        };
+                        if let Some(m) = mname {
+                            let mkey = format!("{name}::{m}");
+                            if self.index.known_fns.contains(&mkey) {
+                                self.callees.insert(mkey);
+                            } else if !matches!(lt.base_ty(), Ty::Enum(_))
+                                || !matches!(op, BinOp::Eq | BinOp::Ne)
+                            {
+                                self.purity = Purity::Impure;
+                                self.has_free_or_unknown_call = true;
+                                self.has_sync_or_io_call = true;
+                            }
+                        }
                     }
                 }
                 if *op == BinOp::Shl {
@@ -1187,6 +1250,22 @@ impl<'a> FnWalker<'a> {
                 self.walk_expr(index);
                 self.has_trapping = true;
                 self.purity = self.purity.meet(Purity::ReadOnly);
+                if let Ty::Struct { name, .. } = self.infer_expr_ty(base).base_ty() {
+                    let mut found = false;
+                    for m in ["index", "get"] {
+                        let mkey = format!("{name}::{m}");
+                        if self.index.known_fns.contains(&mkey) {
+                            self.callees.insert(mkey);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        self.purity = Purity::Impure;
+                        self.has_free_or_unknown_call = true;
+                        self.has_sync_or_io_call = true;
+                    }
+                }
             }
             ExprKind::If {
                 cond,

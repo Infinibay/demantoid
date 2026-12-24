@@ -101,6 +101,7 @@ impl Parser {
                         params: Vec::new(),
                         ret: Some(ReturnSpec {
                             binding: None,
+                            ffi_ownership: None,
                             ty: TypeExpr {
                                 kind: TypeKind::Named {
                                     path: vec!["Int64".to_string()],
@@ -288,6 +289,11 @@ impl Parser {
             {
                 true
             }
+            TokenKind::Ident(s) if s == "safe" => matches!(
+                self.tokens.get(idx + 1).map(|t| &t.kind),
+                Some(TokenKind::KwDef | TokenKind::KwPub)
+                    | Some(TokenKind::Ident(_))
+            ),
             _ => false,
         }
     }

@@ -420,22 +420,26 @@ extern_spec("mylib")
 end
 
 impl SafeCounter
+  trusted(reason: "test C FFI counter open")
   def open(init: Int64, step: Int64) -> SafeCounter
-SafeCounter.new(raw: mylib.test_counter_new(init, step))
+    SafeCounter.new(raw: mylib.test_counter_new(init, step))
   end
 
+  trusted(reason: "test C FFI counter inc")
   def tick! -> Int64
-mylib.test_counter_inc(@raw)
+    mylib.test_counter_inc(@raw)
   end
 
+  trusted(reason: "test C FFI counter free")
   def close!
-if !Ffi.null?(@raw)
-  mylib.test_counter_free(@raw)
-  @raw = Ffi.null
-end
+    if !Ffi.null?(@raw)
+      mylib.test_counter_free(@raw)
+      @raw = Ffi.null
+    end
   end
 end
 
+trusted(reason: "C FFI integration test")
 def main -> Int64
   # 1. Direct libc calls (`strlen`, `abs`) with 0-alloc `String.as_cstr`
   s = "Demantoid"
@@ -556,14 +560,17 @@ extern_spec("clib", link: "dm_autolink_v02")
 end
 
 extern_spec("libm", link: "m")
-  def root(x: Float64) -> Float64 as "sqrt"
+  safe def root(x: Float64) -> Float64 as "sqrt"
 end
 
 def main -> Int64
-  v = clib.open!(10)
-  assert(v == 37)
-  assert(clib.positive?(v))
-  assert(!clib.positive?(-5))
+  v = trusted(reason: "test clib auto-link") do
+    r = clib.open!(10)
+    assert(r == 37)
+    assert(clib.positive?(r))
+    assert(!clib.positive?(-5))
+    r
+  end
   assert(libm.root(25.0) == 5.0)
   puts "FFI_ALIAS_OK:#{v}"
   0

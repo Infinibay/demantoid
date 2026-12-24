@@ -333,13 +333,41 @@ impl LlvmCodegen {
 
                 writeln!(self.body_ir, "{err_lbl}:").unwrap();
                 let eval = self.load_agg_field(&res_ll, &v.reg, 1, &err);
+                let mut converted_by_borrow = false;
                 let ret_err = if let CgTy::Result(ret_ok, ret_err_ty) = fctx.ret_ty.clone() {
-                    let cev = self.coerce_val(eval, &ret_err_ty);
+                    let cev = if eval.ty != *ret_err_ty {
+                        if let CgTy::Struct(ename)
+                        | CgTy::Enum(ename)
+                        | CgTy::PayloadEnum(ename) = ret_err_ty.as_ref()
+                        {
+                            if let Some(meta) = self
+                                .method_metas
+                                .get(&(ename.clone(), "from".to_string()))
+                                .cloned()
+                                .or_else(|| self.ensure_generic_method(ename, "from"))
+                                .filter(|m| m.params.len() == 1 && m.params[0].2 == eval.ty)
+                            {
+                                converted_by_borrow = meta.params[0].0 != ParamMode::Take;
+                                let sp = if meta.is_method_of.is_some() {
+                                    Some("null")
+                                } else {
+                                    None
+                                };
+                                self.emit_direct_call_with_vals(&meta, sp, vec![eval], fctx)
+                            } else {
+                                self.coerce_val(eval, &ret_err_ty)
+                            }
+                        } else {
+                            self.coerce_val(eval, &ret_err_ty)
+                        }
+                    } else {
+                        self.coerce_val(eval, &ret_err_ty)
+                    };
                     self.make_result_err(*ret_ok, cev)
                 } else {
                     self.zero_val(&fctx.ret_ty.clone())
                 };
-                if self.is_droppable(&err) {
+                if self.is_droppable(&err) && !converted_by_borrow {
                     self.mark_expr_escaped(inner, fctx);
                     self.mark_ptr_moved(&v.reg, fctx);
                 }

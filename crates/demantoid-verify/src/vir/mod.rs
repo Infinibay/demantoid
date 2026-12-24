@@ -92,6 +92,7 @@ struct FnEntry<'a> {
     bare_name: Option<String>,
     owner_ty: Option<&'a TypeExpr>,
     impl_generics: &'a [GenericParam],
+    is_extern_spec: bool,
 }
 
 pub struct VirLowerer<'a> {
@@ -184,6 +185,9 @@ impl<'a> VirLowerer<'a> {
                             );
                         }
                     }
+                    ItemKind::ExternSpec(es) => {
+                        known_modules.insert(es.lib_name.clone());
+                    }
                     _ => {}
                 }
             }
@@ -259,6 +263,7 @@ impl<'a> VirLowerer<'a> {
                         bare_name,
                         owner_ty: None,
                         impl_generics: &[],
+                        is_extern_spec: false,
                     });
                 }
                 ItemKind::Impl(im) => {
@@ -270,6 +275,7 @@ impl<'a> VirLowerer<'a> {
                             bare_name: None,
                             owner_ty: Some(&im.target_ty),
                             impl_generics: &im.generics,
+                            is_extern_spec: false,
                         });
                     }
                 }
@@ -282,6 +288,19 @@ impl<'a> VirLowerer<'a> {
                             bare_name: None,
                             owner_ty: Some(&ex.target_ty),
                             impl_generics: &[],
+                            is_extern_spec: false,
+                        });
+                    }
+                }
+                ItemKind::ExternSpec(es) => {
+                    for m in &es.methods {
+                        out.push(FnEntry {
+                            decl: m,
+                            full_name: format!("{}::{}", es.lib_name, m.name),
+                            bare_name: None,
+                            owner_ty: None,
+                            impl_generics: &[],
+                            is_extern_spec: true,
                         });
                     }
                 }
@@ -345,7 +364,7 @@ impl<'a> VirLowerer<'a> {
             if (is_verifiable || is_spec) && f.body.is_some() {
                 self.verified_fns.insert(entry.full_name.clone());
             }
-            let is_trusted_contracted = f.modifiers.trusted_reason.is_some()
+            let is_trusted_contracted = (f.modifiers.trusted_reason.is_some() || entry.is_extern_spec)
                 && (!f.contracts.is_empty() || self.has_refined_params(f));
             let has_requires = f
                 .contracts

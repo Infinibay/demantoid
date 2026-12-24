@@ -418,6 +418,7 @@ module Diff05
 
 import std.os.ffi
 
+trusted(reason: "diff test for raw FFI memmove")
 def main -> Int64
   buf = StdOsFfi.alloc(32_u64)
   defer { StdOsFfi.free(buf) }
@@ -576,11 +577,13 @@ module Diff10
 
 import std.os.ffi
 
+trusted(reason: "diff test for raw FFI pointer read/write")
 def mutate_via_ptr(p: RawPtr, delta: UInt64)
   cur = StdOsFfi.read_u64(p, 0_u64)
   StdOsFfi.write_u64!(p, 0_u64, cur + delta)
 end
 
+trusted(reason: "diff test for raw FFI pointer read/write")
 def main -> Int64
   slot: UInt64 = 1000_u64
   p = Mem.addr_of(mut slot)

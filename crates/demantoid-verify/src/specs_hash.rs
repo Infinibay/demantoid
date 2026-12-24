@@ -131,8 +131,8 @@ fn write_canonical_items(items: &[Item], prefix: &str, out: &mut String) {
             ItemKind::ExternSpec(es) => {
                 writeln!(
                     out,
-                    "extern_spec {prefix}{} link={:?}",
-                    es.lib_name, es.link_lib
+                    "extern_spec {prefix}{} link={:?} allocator={:?} sandbox={:?}",
+                    es.lib_name, es.link_lib, es.allocator, es.sandbox
                 )
                 .unwrap();
                 for m in &es.methods {
@@ -243,11 +243,15 @@ fn write_canonical_fn_sig(f: &FnDecl, out: &mut String) {
         match p {
             Param::Regular {
                 mode,
+                ffi_ownership,
                 name,
                 ty,
                 default,
                 ..
             } => {
+                if let Some(own) = ffi_ownership {
+                    write!(out, "{own:?} ").unwrap();
+                }
                 write!(out, "{mode:?} {name}: ").unwrap();
                 write_canonical_type(ty, out);
                 if let Some(d) = default {
@@ -270,6 +274,9 @@ fn write_canonical_fn_sig(f: &FnDecl, out: &mut String) {
     write!(out, ")").unwrap();
     if let Some(r) = &f.ret {
         write!(out, " -> ").unwrap();
+        if let Some(own) = &r.ffi_ownership {
+            write!(out, "{own:?} ").unwrap();
+        }
         if let Some(b) = &r.binding {
             write!(out, "{b}: ").unwrap();
         }

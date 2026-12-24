@@ -29,6 +29,7 @@ impl Checker {
                         ret_ty: declared.clone(),
                         uses_clause: None,
                         in_loop: false,
+                        in_trusted: false,
                     };
                     let (vty, _) = self.check_expr(&c.value, &mut env, &ctx);
                     if !vty.can_coerce_to(&declared) {
@@ -160,6 +161,7 @@ impl Checker {
             ret_ty: ret_ty.clone(),
             uses_clause,
             in_loop: false,
+            in_trusted: f.modifiers.trusted_reason.is_some(),
         };
 
         for p in &f.params {
@@ -564,18 +566,73 @@ impl Checker {
                                 if let Some(root_field) = Self::extract_root_field_ref(lhs) {
                                     self.check_field_access_uses(root_field, true, lhs.span, ctx);
                                 }
-                                let (lhs_ty, _) = self.check_expr(lhs, env, ctx);
+                                let mut handled_index_mut = false;
                                 if *op == AssignOp::Assign {
-                                    if !matches!(lhs_ty, Ty::Unknown) && !val_ty.can_coerce_to(&lhs_ty) {
-                                        self.errors.push(Diagnostic::new(
-                                            format!(
-                                                "type mismatch in assignment: expected `{lhs_ty:?}`, found `{val_ty:?}`"
-                                            ),
-                                            value.span,
-                                        ));
+                                    if let ExprKind::Index { base, index } = &lhs.kind {
+                                        let (bty, _) = self.check_expr(base, env, ctx);
+                                        let (ity, _) = self.check_expr(index, env, ctx);
+                                        if matches!(bty.base_ty(), Ty::Struct { .. }) {
+                                            if let Some(sig) = self
+                                                .resolve_operator_method(&bty, "index_set!")
+                                                .or_else(|| self.resolve_operator_method(&bty, "set!"))
+                                            {
+                                                if let Some(root) = Self::extract_root_ident(base) {
+                                                    if let Some(info) = env.get(root) {
+                                                        if info.is_immutable_param {
+                                                            self.errors.push(Diagnostic::new(
+                                                                format!(
+                                                                    "cannot mutate immutable parameter `{root}` via index assignment (`index_set!`); declare parameter as `mut {root}`"
+                                                                ),
+                                                                lhs.span,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                if let Some((_, _, kty)) = sig.params.first() {
+                                                    if !ity.can_coerce_to(kty)
+                                                        && !kty.is_unresolved()
+                                                        && !ity.is_unresolved()
+                                                    {
+                                                        self.errors.push(Diagnostic::new(
+                                                            format!(
+                                                                "index assignment key mismatch on `{bty:?}`: expected `{kty:?}`, found `{ity:?}`"
+                                                            ),
+                                                            index.span,
+                                                        ));
+                                                    }
+                                                }
+                                                if let Some((_, _, vty)) = sig.params.get(1) {
+                                                    if !val_ty.can_coerce_to(vty)
+                                                        && !vty.is_unresolved()
+                                                        && !val_ty.is_unresolved()
+                                                    {
+                                                        self.errors.push(Diagnostic::new(
+                                                            format!(
+                                                                "index assignment value mismatch on `{bty:?}`: expected `{vty:?}`, found `{val_ty:?}`"
+                                                            ),
+                                                            value.span,
+                                                        ));
+                                                    }
+                                                }
+                                                handled_index_mut = true;
+                                            }
+                                        }
                                     }
-                                } else {
-                                    self.check_compound_assign_op(*op, &lhs_ty, &val_ty, value.span);
+                                }
+                                if !handled_index_mut {
+                                    let (lhs_ty, _) = self.check_expr(lhs, env, ctx);
+                                    if *op == AssignOp::Assign {
+                                        if !matches!(lhs_ty, Ty::Unknown) && !val_ty.can_coerce_to(&lhs_ty) {
+                                            self.errors.push(Diagnostic::new(
+                                                format!(
+                                                    "type mismatch in assignment: expected `{lhs_ty:?}`, found `{val_ty:?}`"
+                                                ),
+                                                value.span,
+                                            ));
+                                        }
+                                    } else {
+                                        self.check_compound_assign_op(*op, &lhs_ty, &val_ty, value.span);
+                                    }
                                 }
                             }
                         }

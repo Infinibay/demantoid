@@ -27,6 +27,10 @@ impl Parser {
                     self.bump();
                     modifiers.is_pub = true;
                 }
+                TokenKind::Ident(s) if s == "safe" => {
+                    self.bump();
+                    modifiers.is_safe = true;
+                }
                 TokenKind::Ident(s) if s == "verified" => {
                     self.bump();
                     modifiers.is_verified = true;
@@ -90,6 +94,7 @@ impl Parser {
 
         let ret = if matches!(self.peek_kind(), TokenKind::Arrow) {
             self.bump();
+            let ffi_ownership = self.parse_opt_ffi_return_ownership()?;
             let spec = if matches!(self.peek_kind(), TokenKind::Ident(_))
                 && matches!(self.peek_at(1).kind, TokenKind::Colon)
             {
@@ -98,11 +103,16 @@ impl Parser {
                 let ty = self.parse_type()?;
                 ReturnSpec {
                     binding: Some(binding),
+                    ffi_ownership,
                     ty,
                 }
             } else {
                 let ty = self.parse_type()?;
-                ReturnSpec { binding: None, ty }
+                ReturnSpec {
+                    binding: None,
+                    ffi_ownership,
+                    ty,
+                }
             };
             if matches!(self.peek_kind(), TokenKind::KwWhere) {
                 let wstart = self.bump().span;
@@ -191,7 +201,7 @@ impl Parser {
             let next_continues_block = match self.tokens.get(look).map(|t| &t.kind) {
                 Some(TokenKind::KwEnd | TokenKind::KwDef | TokenKind::KwPub | TokenKind::HashBracket) => true,
                 Some(TokenKind::Ident(s))
-                    if matches!(s.as_str(), "verified" | "total" | "trusted" | "spec") =>
+                    if matches!(s.as_str(), "verified" | "total" | "trusted" | "spec" | "safe") =>
                 {
                     true
                 }
@@ -328,20 +338,27 @@ impl Parser {
             });
         }
 
-        let mode = match self.peek_kind() {
+        let ffi_ownership = self.parse_opt_ffi_param_ownership()?;
+        let explicit_mode = match self.peek_kind() {
             TokenKind::KwMut => {
                 self.bump();
-                ParamMode::Mut
+                Some(ParamMode::Mut)
             }
             TokenKind::KwTake => {
                 self.bump();
-                ParamMode::Take
+                Some(ParamMode::Take)
             }
             TokenKind::Ident(s) if s == "using" => {
                 self.bump();
-                ParamMode::Using
+                Some(ParamMode::Using)
             }
-            _ => ParamMode::Borrow,
+            _ => None,
+        };
+        let mode = match (explicit_mode, &ffi_ownership) {
+            (Some(m), _) => m,
+            (None, Some(FfiParamOwnership::OutOwned { .. } | FfiParamOwnership::OutStatic)) => ParamMode::Mut,
+            (None, Some(FfiParamOwnership::Consumes { .. })) => ParamMode::Take,
+            (None, _) => ParamMode::Borrow,
         };
 
         let (name, _) = self.expect_ident("parameter name")?;
@@ -379,11 +396,192 @@ impl Parser {
         let span = start.merge(end);
         Ok(Param::Regular {
             mode,
+            ffi_ownership,
             name,
             ty,
             default,
             span,
         })
+    }
+
+    pub(crate) fn parse_opt_ffi_param_ownership(&mut self) -> Result<Option<FfiParamOwnership>, ()> {
+        let next_is_colon = matches!(self.peek_at(1).kind, TokenKind::Colon);
+        if next_is_colon {
+            return Ok(None);
+        }
+        match self.peek_kind() {
+            TokenKind::Ident(s) if s == "borrows" => {
+                self.bump();
+                Ok(Some(FfiParamOwnership::Borrows))
+            }
+            TokenKind::Ident(s) if s == "borrows_mut" => {
+                self.bump();
+                Ok(Some(FfiParamOwnership::BorrowsMut))
+            }
+            TokenKind::Ident(s) if s == "out_static" => {
+                self.bump();
+                Ok(Some(FfiParamOwnership::OutStatic))
+            }
+            TokenKind::Ident(s) if s == "consumes" => {
+                self.bump();
+                let mut allocator = None;
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.bump();
+                    self.skip_only_newlines();
+                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                        if self.at_ident("allocator") {
+                            self.bump();
+                            self.expect(TokenKind::Colon, "`:` after `allocator`")?;
+                            allocator = Some(self.parse_extern_allocator()?);
+                        } else if matches!(self.peek_kind(), TokenKind::Colon) {
+                            allocator = Some(self.parse_extern_allocator()?);
+                        } else {
+                            let bad = self.peek().span;
+                            self.error("expected `allocator: :libc | :dme | :custom(...)` in `consumes(...)`", bad);
+                            return Err(());
+                        }
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                            self.skip_only_newlines();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RParen, "`)` after `consumes(...)`")?;
+                }
+                Ok(Some(FfiParamOwnership::Consumes { allocator }))
+            }
+            TokenKind::Ident(s) if s == "out_owned" => {
+                self.bump();
+                let mut non_null = false;
+                let mut on_cond = None;
+                let mut nullable = false;
+                let mut destructor = None;
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.bump();
+                    self.skip_only_newlines();
+                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                        if self.at_ident("non_null") && !matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                            self.bump();
+                            non_null = true;
+                        } else if self.at_ident("on") && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                            self.bump();
+                            self.bump();
+                            let expr = self.parse_expr()?;
+                            on_cond = Some(format!("{expr:?}"));
+                        } else if self.at_ident("nullable") && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                            self.bump();
+                            self.bump();
+                            match self.peek_kind() {
+                                TokenKind::KwTrue => { self.bump(); nullable = true; }
+                                TokenKind::KwFalse => { self.bump(); nullable = false; }
+                                _ => {
+                                    self.error_here("expected `true` or `false` after `nullable:`");
+                                    return Err(());
+                                }
+                            }
+                        } else if self.at_ident("destructor") && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                            self.bump();
+                            self.bump();
+                            if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                                self.bump();
+                                destructor = Some(s);
+                            } else {
+                                self.error_here("expected string literal after `destructor:`");
+                                return Err(());
+                            }
+                        } else {
+                            self.error_here("unknown option in `out_owned(...)`; expected `non_null`, `on:`, `nullable:`, or `destructor:`");
+                            return Err(());
+                        }
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                            self.skip_only_newlines();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RParen, "`)` after `out_owned(...)`")?;
+                }
+                Ok(Some(FfiParamOwnership::OutOwned {
+                    non_null,
+                    on_cond,
+                    nullable,
+                    destructor,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn parse_opt_ffi_return_ownership(&mut self) -> Result<Option<FfiReturnOwnership>, ()> {
+        match self.peek_kind() {
+            TokenKind::Ident(s) if s == "borrows_static" && !matches!(self.peek_at(1).kind, TokenKind::Colon) => {
+                self.bump();
+                Ok(Some(FfiReturnOwnership::BorrowsStatic))
+            }
+            TokenKind::Ident(s) if s == "borrows_from" && matches!(self.peek_at(1).kind, TokenKind::LParen) => {
+                self.bump();
+                self.bump(); // `(`
+                let (param, _) = self.expect_ident("borrowed parameter name")?;
+                self.expect(TokenKind::RParen, "`)` after `borrows_from(...)`")?;
+                Ok(Some(FfiReturnOwnership::BorrowsFrom { param }))
+            }
+            TokenKind::Ident(s) if s == "returns_owned" && !matches!(self.peek_at(1).kind, TokenKind::Colon) => {
+                self.bump();
+                let mut allocator = None;
+                let mut destructor = None;
+                let mut nullable = false;
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.bump();
+                    self.skip_only_newlines();
+                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                        if self.at_ident("allocator") && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                            self.bump();
+                            self.bump();
+                            allocator = Some(self.parse_extern_allocator()?);
+                        } else if self.at_ident("destructor") && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                            self.bump();
+                            self.bump();
+                            if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                                self.bump();
+                                destructor = Some(s);
+                            } else {
+                                self.error_here("expected string literal after `destructor:`");
+                                return Err(());
+                            }
+                        } else if self.at_ident("nullable") && matches!(self.peek_at(1).kind, TokenKind::Colon) {
+                            self.bump();
+                            self.bump();
+                            match self.peek_kind() {
+                                TokenKind::KwTrue => { self.bump(); nullable = true; }
+                                TokenKind::KwFalse => { self.bump(); nullable = false; }
+                                _ => {
+                                    self.error_here("expected `true` or `false` after `nullable:`");
+                                    return Err(());
+                                }
+                            }
+                        } else {
+                            self.error_here("unknown option in `returns_owned(...)`; expected `allocator:`, `destructor:`, or `nullable:`");
+                            return Err(());
+                        }
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.bump();
+                            self.skip_only_newlines();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RParen, "`)` after `returns_owned(...)`")?;
+                }
+                Ok(Some(FfiReturnOwnership::ReturnsOwned {
+                    allocator,
+                    destructor,
+                    nullable,
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(crate) fn at_contract_clause(&self) -> bool {

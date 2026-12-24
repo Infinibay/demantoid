@@ -107,6 +107,14 @@ pub(crate) fn dm_str_write_ptr_len(s: &mut DmString, ptr_val: *const u8, len: us
     s.raw[DM_SSO_MAX] = tag;
 }
 
+/// Fast in-place length update for an already-initialized `DM_TAG_HEAP` `DmString`
+/// whose `ptr` and `tag` have not changed (avoids zeroing all 24 bytes).
+#[inline]
+pub(crate) fn dm_str_set_heap_len(s: &mut DmString, len: usize) {
+    let w = size_of::<usize>();
+    s.raw[w..2 * w].copy_from_slice(&len.to_ne_bytes());
+}
+
 #[inline]
 pub(crate) fn dm_str_read_ptr_len(s: &DmString) -> (*const u8, usize) {
     let w = size_of::<usize>();
@@ -729,7 +737,11 @@ unsafe fn dm_heap_hdr_release(hdr: *mut DmHeapStrHeader) {
     }
 }
 
-unsafe fn dm_string_push_bytes(s: *mut DmString, add_ptr: *const u8, add_len: usize) {
+unsafe fn dm_string_push_bytes<const MAY_ALIAS: bool>(
+    s: *mut DmString,
+    add_ptr: *const u8,
+    add_len: usize,
+) {
     if s.is_null() || add_len == 0 || add_ptr.is_null() {
         return;
     }
@@ -741,7 +753,11 @@ unsafe fn dm_string_push_bytes(s: *mut DmString, add_ptr: *const u8, add_len: us
         let total = dm_checked_add_size(cur_len, add_len, "dm_rt_string_push_str");
         if total <= DM_SSO_MAX {
             let raw_mut = ptr::addr_of_mut!((*s).raw) as *mut u8;
-            ptr::copy(add_ptr, raw_mut.add(cur_len), add_len);
+            if MAY_ALIAS {
+                ptr::copy(add_ptr, raw_mut.add(cur_len), add_len);
+            } else {
+                ptr::copy_nonoverlapping(add_ptr, raw_mut.add(cur_len), add_len);
+            }
             *raw_mut.add(total) = 0;
             *raw_mut.add(DM_SSO_MAX) = (DM_SSO_MAX - total) as u8;
             return;
@@ -767,17 +783,25 @@ unsafe fn dm_string_push_bytes(s: *mut DmString, add_ptr: *const u8, add_len: us
             let cur_cap = (*hdr).cap;
             if total <= cur_cap {
                 let data = ptr_val as *mut u8;
-                ptr::copy(add_ptr, data.add(cur_len), add_len);
+                if MAY_ALIAS {
+                    ptr::copy(add_ptr, data.add(cur_len), add_len);
+                } else {
+                    ptr::copy_nonoverlapping(add_ptr, data.add(cur_len), add_len);
+                }
                 *data.add(total) = 0;
-                dm_str_write_ptr_len(&mut *s, data, total, DM_TAG_HEAP);
+                dm_str_set_heap_len(&mut *s, total);
                 return;
             }
             // Guard against self-aliasing (e.g. s.push!(s) or s.push!(s.slice(...))) across realloc.
-            let start = ptr_val as usize;
-            let end = start.saturating_add(cur_cap);
-            let sp = add_ptr as usize;
-            let self_offset = if sp >= start && sp < end {
-                Some(sp - start)
+            let self_offset = if MAY_ALIAS {
+                let start = ptr_val as usize;
+                let end = start.saturating_add(cur_cap);
+                let sp = add_ptr as usize;
+                if sp >= start && sp < end {
+                    Some(sp - start)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -799,7 +823,11 @@ unsafe fn dm_string_push_bytes(s: *mut DmString, add_ptr: *const u8, add_len: us
                 Some(off) => new_data.add(off) as *const u8,
                 None => add_ptr,
             };
-            ptr::copy(real_src, new_data.add(cur_len), add_len);
+            if self_offset.is_some() {
+                ptr::copy(real_src, new_data.add(cur_len), add_len);
+            } else {
+                ptr::copy_nonoverlapping(real_src, new_data.add(cur_len), add_len);
+            }
             *new_data.add(total) = 0;
             dm_str_write_ptr_len(&mut *s, new_data, total, DM_TAG_HEAP);
             return;
@@ -885,7 +913,16 @@ pub unsafe extern "C" fn dm_rt_string_push_str(s: *mut DmString, src: *const DmS
     if add_len == 0 || add_ptr.is_null() {
         return;
     }
-    dm_string_push_bytes(s, add_ptr, add_len);
+    dm_string_push_bytes::<true>(s, add_ptr, add_len);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dm_rt_string_push_bytes(
+    s: *mut DmString,
+    add_ptr: *const u8,
+    add_len: usize,
+) {
+    dm_string_push_bytes::<false>(s, add_ptr, add_len);
 }
 
 #[no_mangle]
@@ -912,11 +949,11 @@ pub unsafe extern "C" fn dm_rt_string_push_byte(s: *mut DmString, byte: u8) {
             *data.add(len) = byte;
             let new_len = len + 1;
             *data.add(new_len) = 0;
-            dm_str_write_ptr_len(sr, data, new_len, DM_TAG_HEAP);
+            dm_str_set_heap_len(sr, new_len);
             return;
         }
     }
-    dm_string_push_bytes(s, &byte as *const u8, 1);
+    dm_string_push_bytes::<false>(s, &byte as *const u8, 1);
 }
 
 #[no_mangle]
@@ -936,7 +973,7 @@ pub unsafe extern "C" fn dm_rt_string_push_char(s: *mut DmString, ch: i32) {
         utf8[2] = 0xBD;
         n = 3;
     }
-    dm_string_push_bytes(s, utf8.as_ptr(), n);
+    dm_string_push_bytes::<false>(s, utf8.as_ptr(), n);
 }
 
 #[no_mangle]
@@ -957,7 +994,7 @@ pub unsafe extern "C" fn dm_rt_string_push_i64(s: *mut DmString, val: i64) {
         tmp[start] = b'-';
     }
     let slice = &tmp[start..];
-    dm_string_push_bytes(s, slice.as_ptr(), slice.len());
+    dm_string_push_bytes::<false>(s, slice.as_ptr(), slice.len());
 }
 
 #[no_mangle]
@@ -968,7 +1005,7 @@ pub unsafe extern "C" fn dm_rt_string_push_u64(s: *mut DmString, val: u64) {
     let mut tmp = [0u8; 32];
     let start = dm_fmt_u64_into(&mut tmp, val);
     let slice = &tmp[start..];
-    dm_string_push_bytes(s, slice.as_ptr(), slice.len());
+    dm_string_push_bytes::<false>(s, slice.as_ptr(), slice.len());
 }
 
 #[no_mangle]
@@ -986,7 +1023,7 @@ pub unsafe extern "C" fn dm_rt_string_push_i128(s: *mut DmString, lo: u64, hi: i
         tmp[start] = b'-';
     }
     let slice = &tmp[start..];
-    dm_string_push_bytes(s, slice.as_ptr(), slice.len());
+    dm_string_push_bytes::<false>(s, slice.as_ptr(), slice.len());
 }
 
 #[no_mangle]
@@ -998,7 +1035,7 @@ pub unsafe extern "C" fn dm_rt_string_push_u128(s: *mut DmString, lo: u64, hi: u
     let mut tmp = [0u8; 48];
     let start = dm_fmt_u128_into(&mut tmp, val);
     let slice = &tmp[start..];
-    dm_string_push_bytes(s, slice.as_ptr(), slice.len());
+    dm_string_push_bytes::<false>(s, slice.as_ptr(), slice.len());
 }
 
 #[no_mangle]
@@ -1007,7 +1044,7 @@ pub unsafe extern "C" fn dm_rt_string_push_f64(s: *mut DmString, val: f64) {
         return;
     }
     let formatted = format_f64_g6(val);
-    dm_string_push_bytes(s, formatted.as_ptr(), formatted.len());
+    dm_string_push_bytes::<false>(s, formatted.as_ptr(), formatted.len());
 }
 
 #[no_mangle]
@@ -1016,7 +1053,7 @@ pub unsafe extern "C" fn dm_rt_string_push_bool(s: *mut DmString, val: c_int) {
         return;
     }
     let bytes: &[u8] = if val != 0 { b"true" } else { b"false" };
-    dm_string_push_bytes(s, bytes.as_ptr(), bytes.len());
+    dm_string_push_bytes::<false>(s, bytes.as_ptr(), bytes.len());
 }
 
 #[no_mangle]
@@ -1030,7 +1067,7 @@ pub unsafe extern "C" fn dm_rt_string_clear(s: *mut DmString) {
         let hdr = (ptr_val as *mut DmHeapStrHeader).sub(1);
         if (*hdr).rc.load(Ordering::Acquire) == 1 {
             *(ptr_val as *mut u8) = 0;
-            dm_str_write_ptr_len(sr, ptr_val, 0, DM_TAG_HEAP);
+            dm_str_set_heap_len(sr, 0);
             return;
         }
         dm_heap_hdr_release(hdr);
@@ -1148,7 +1185,7 @@ pub unsafe extern "C" fn dm_rt_string_truncate(s: *mut DmString, new_len: i64) {
         let hdr = (ptr_val as *mut DmHeapStrHeader).sub(1);
         if (*hdr).rc.load(Ordering::Acquire) == 1 {
             *(ptr_val as *mut u8).add(target) = 0;
-            dm_str_write_ptr_len(sr, ptr_val, target, DM_TAG_HEAP);
+            dm_str_set_heap_len(sr, target);
             return;
         }
         // Shared Heap: COW detach to SSO (if fits) or fresh Heap, then release old ref.

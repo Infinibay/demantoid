@@ -2825,6 +2825,7 @@ def early_exit_helper(ptr: RawPtr, flag: Bool) -> Int64
   20
 end
 
+trusted(reason: "stress test allocates raw atomic counter buffer")
 def main -> Int64
   ptr = ffi.alloc(8_u64)
   assert !ffi.null?(ptr)

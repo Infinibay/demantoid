@@ -15,6 +15,7 @@ declare void @dm_rt_string_new(ptr captures(none)) #3
 declare void @dm_rt_string_with_capacity(ptr captures(none), i64) #12
 declare void @dm_rt_alloc_set_profile(i8) #0
 declare void @dm_rt_string_push_str(ptr captures(none), ptr readonly captures(none)) #0
+declare void @dm_rt_string_push_bytes(ptr captures(none), ptr readonly captures(none), {sz}) #9
 declare void @dm_rt_string_push_byte(ptr captures(none), i8) #12
 declare void @dm_rt_string_push_char(ptr captures(none), i32) #12
 declare void @dm_rt_string_push_i64(ptr captures(none), i64) #12
@@ -54,6 +55,7 @@ declare void @dm_rt_array_with_capacity(ptr captures(none), {sz}, {sz}) #10
 declare void @dm_rt_array_filled_zero(ptr captures(none), {sz}, {sz}) #12
 declare void @dm_rt_array_extend_bytes(ptr captures(none), ptr readonly captures(none), {sz}) #12
 declare void @dm_array_push(ptr captures(none), ptr readonly captures(none)) #12
+declare void @dm_rt_array_grow_one(ptr captures(none)) #13
 declare i1 @dm_array_pop(ptr captures(none), ptr captures(none)) #7
 declare ptr @dm_array_get_ptr(ptr captures(none), {sz}) #10
 declare void @dm_rt_array_oob_abort({sz}, {sz}) #11
@@ -180,6 +182,7 @@ declare double @dm_combine_add_f64(double, double) #1
 declare double @dm_combine_mul_f64(double, double) #1
 declare void @dm_contract_fail(ptr, ptr, ptr) #11
 declare void @llvm.memcpy.p0.p0.{sz}(ptr, ptr, {sz}, i1)
+declare i32 @memcmp(ptr, ptr, {sz}) #5
 declare void @llvm.memset.p0.{sz}(ptr, i8, {sz}, i1)
 declare i64 @llvm.ctpop.i64(i64)
 declare i64 @llvm.ctlz.i64(i64, i1 immarg)

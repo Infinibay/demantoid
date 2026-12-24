@@ -243,82 +243,82 @@ extern_spec("dm_rt")
 end
 
 #[cfg(unix)]
-extern_spec("sqlite3", link: "sqlite3")
-  def c_libversion -> ffi.CStr as "sqlite3_libversion"
-  def c_open(filename: ffi.CStr, mut out_db: RawPtr) -> Int32 as "sqlite3_open"
-  def c_open_v2(filename: ffi.CStr, mut out_db: RawPtr, flags: Int32, z_vfs: RawPtr) -> Int32 as "sqlite3_open_v2"
+extern_spec("sqlite3", link: "sqlite3", allocator: :custom(free: "sqlite3_free"))
+  def c_libversion -> borrows_static ffi.CStr as "sqlite3_libversion"
+  def c_open(borrows filename: ffi.CStr, mut out_db: RawPtr) -> Int32 as "sqlite3_open"
+  def c_open_v2(borrows filename: ffi.CStr, mut out_db: RawPtr, flags: Int32, z_vfs: RawPtr) -> Int32 as "sqlite3_open_v2"
   def c_close(db: RawPtr) -> Int32 as "sqlite3_close"
   def c_close_v2(db: RawPtr) -> Int32 as "sqlite3_close_v2"
-  def c_exec(db: RawPtr, sql: ffi.CStr, cb: RawPtr, arg: RawPtr, mut errmsg: RawPtr) -> Int32 as "sqlite3_exec"
+  def c_exec(db: RawPtr, borrows sql: ffi.CStr, cb: RawPtr, arg: RawPtr, mut errmsg: RawPtr) -> Int32 as "sqlite3_exec"
   def c_free(ptr: RawPtr) as "sqlite3_free"
-  def c_errmsg(db: RawPtr) -> ffi.CStr as "sqlite3_errmsg"
+  def c_errmsg(db: RawPtr) -> borrows_from(db) ffi.CStr as "sqlite3_errmsg"
   def c_changes(db: RawPtr) -> res: Int32 as "sqlite3_changes"
     ensures res >= 0_i32
   end
   def c_last_insert_rowid(db: RawPtr) -> Int64 as "sqlite3_last_insert_rowid"
   def c_busy_timeout(db: RawPtr, ms: Int32) -> Int32 as "sqlite3_busy_timeout"
-  def c_prepare_v2(db: RawPtr, sql: ffi.CStr, n_byte: Int32, mut out_stmt: RawPtr, tail: RawPtr) -> Int32 as "sqlite3_prepare_v2"
+  def c_prepare_v2(db: RawPtr, borrows sql: ffi.CStr, n_byte: Int32, mut out_stmt: RawPtr, tail: RawPtr) -> Int32 as "sqlite3_prepare_v2"
   def c_step(stmt: RawPtr) -> Int32 as "sqlite3_step"
   def c_reset(stmt: RawPtr) -> Int32 as "sqlite3_reset"
   def c_clear_bindings(stmt: RawPtr) -> Int32 as "sqlite3_clear_bindings"
   def c_finalize(stmt: RawPtr) -> Int32 as "sqlite3_finalize"
-  def c_bind_parameter_index(stmt: RawPtr, name: ffi.CStr) -> Int32 as "sqlite3_bind_parameter_index"
+  def c_bind_parameter_index(stmt: RawPtr, borrows name: ffi.CStr) -> Int32 as "sqlite3_bind_parameter_index"
   def c_bind_null(stmt: RawPtr, idx: UInt32) -> Int32 as "sqlite3_bind_null"
   def c_bind_int64(stmt: RawPtr, idx: UInt32, val: Int64) -> Int32 as "sqlite3_bind_int64"
   def c_bind_double(stmt: RawPtr, idx: UInt32, val: Float64) -> Int32 as "sqlite3_bind_double"
-  def c_bind_text(stmt: RawPtr, idx: UInt32, text: ffi.CStr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_text"
-  def c_bind_blob(stmt: RawPtr, idx: UInt32, data: RawPtr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_blob"
+  def c_bind_text(stmt: RawPtr, idx: UInt32, borrows text: ffi.CStr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_text"
+  def c_bind_blob(stmt: RawPtr, idx: UInt32, borrows data: RawPtr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_blob"
   def c_column_count(stmt: RawPtr) -> res: Int32 as "sqlite3_column_count"
     ensures res >= 0_i32
   end
   def c_column_type(stmt: RawPtr, col: UInt32) -> Int32 as "sqlite3_column_type"
-  def c_column_name(stmt: RawPtr, col: UInt32) -> ffi.CStr as "sqlite3_column_name"
-  def c_column_text(stmt: RawPtr, col: UInt32) -> ffi.CStr as "sqlite3_column_text"
-  def c_column_text_raw(stmt: RawPtr, col: UInt32) -> RawPtr as "sqlite3_column_text"
+  def c_column_name(stmt: RawPtr, col: UInt32) -> borrows_from(stmt) ffi.CStr as "sqlite3_column_name"
+  def c_column_text(stmt: RawPtr, col: UInt32) -> borrows_from(stmt) ffi.CStr as "sqlite3_column_text"
+  def c_column_text_raw(stmt: RawPtr, col: UInt32) -> borrows_from(stmt) RawPtr as "sqlite3_column_text"
   def c_column_int64(stmt: RawPtr, col: UInt32) -> Int64 as "sqlite3_column_int64"
   def c_column_double(stmt: RawPtr, col: UInt32) -> Float64 as "sqlite3_column_double"
-  def c_column_blob(stmt: RawPtr, col: UInt32) -> RawPtr as "sqlite3_column_blob"
+  def c_column_blob(stmt: RawPtr, col: UInt32) -> borrows_from(stmt) RawPtr as "sqlite3_column_blob"
   def c_column_bytes(stmt: RawPtr, col: UInt32) -> res: Int32 as "sqlite3_column_bytes"
     ensures res >= 0_i32
   end
 end
 
 #[cfg(windows)]
-extern_spec("sqlite3", link: "sqlite3")
-  def c_libversion -> ffi.CStr as "sqlite3_libversion"
-  def c_open(filename: ffi.CStr, mut out_db: RawPtr) -> Int32 as "sqlite3_open"
-  def c_open_v2(filename: ffi.CStr, mut out_db: RawPtr, flags: Int32, z_vfs: RawPtr) -> Int32 as "sqlite3_open_v2"
+extern_spec("sqlite3", link: "sqlite3", allocator: :custom(free: "sqlite3_free"))
+  def c_libversion -> borrows_static ffi.CStr as "sqlite3_libversion"
+  def c_open(borrows filename: ffi.CStr, mut out_db: RawPtr) -> Int32 as "sqlite3_open"
+  def c_open_v2(borrows filename: ffi.CStr, mut out_db: RawPtr, flags: Int32, z_vfs: RawPtr) -> Int32 as "sqlite3_open_v2"
   def c_close(db: RawPtr) -> Int32 as "sqlite3_close"
   def c_close_v2(db: RawPtr) -> Int32 as "sqlite3_close_v2"
-  def c_exec(db: RawPtr, sql: ffi.CStr, cb: RawPtr, arg: RawPtr, mut errmsg: RawPtr) -> Int32 as "sqlite3_exec"
+  def c_exec(db: RawPtr, borrows sql: ffi.CStr, cb: RawPtr, arg: RawPtr, mut errmsg: RawPtr) -> Int32 as "sqlite3_exec"
   def c_free(ptr: RawPtr) as "sqlite3_free"
-  def c_errmsg(db: RawPtr) -> ffi.CStr as "sqlite3_errmsg"
+  def c_errmsg(db: RawPtr) -> borrows_from(db) ffi.CStr as "sqlite3_errmsg"
   def c_changes(db: RawPtr) -> res: Int32 as "sqlite3_changes"
     ensures res >= 0_i32
   end
   def c_last_insert_rowid(db: RawPtr) -> Int64 as "sqlite3_last_insert_rowid"
   def c_busy_timeout(db: RawPtr, ms: Int32) -> Int32 as "sqlite3_busy_timeout"
-  def c_prepare_v2(db: RawPtr, sql: ffi.CStr, n_byte: Int32, mut out_stmt: RawPtr, tail: RawPtr) -> Int32 as "sqlite3_prepare_v2"
+  def c_prepare_v2(db: RawPtr, borrows sql: ffi.CStr, n_byte: Int32, mut out_stmt: RawPtr, tail: RawPtr) -> Int32 as "sqlite3_prepare_v2"
   def c_step(stmt: RawPtr) -> Int32 as "sqlite3_step"
   def c_reset(stmt: RawPtr) -> Int32 as "sqlite3_reset"
   def c_clear_bindings(stmt: RawPtr) -> Int32 as "sqlite3_clear_bindings"
   def c_finalize(stmt: RawPtr) -> Int32 as "sqlite3_finalize"
-  def c_bind_parameter_index(stmt: RawPtr, name: ffi.CStr) -> Int32 as "sqlite3_bind_parameter_index"
+  def c_bind_parameter_index(stmt: RawPtr, borrows name: ffi.CStr) -> Int32 as "sqlite3_bind_parameter_index"
   def c_bind_null(stmt: RawPtr, idx: UInt32) -> Int32 as "sqlite3_bind_null"
   def c_bind_int64(stmt: RawPtr, idx: UInt32, val: Int64) -> Int32 as "sqlite3_bind_int64"
   def c_bind_double(stmt: RawPtr, idx: UInt32, val: Float64) -> Int32 as "sqlite3_bind_double"
-  def c_bind_text(stmt: RawPtr, idx: UInt32, text: ffi.CStr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_text"
-  def c_bind_blob(stmt: RawPtr, idx: UInt32, data: RawPtr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_blob"
+  def c_bind_text(stmt: RawPtr, idx: UInt32, borrows text: ffi.CStr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_text"
+  def c_bind_blob(stmt: RawPtr, idx: UInt32, borrows data: RawPtr, n_bytes: Int32, destructor: Int64) -> Int32 as "sqlite3_bind_blob"
   def c_column_count(stmt: RawPtr) -> res: Int32 as "sqlite3_column_count"
     ensures res >= 0_i32
   end
   def c_column_type(stmt: RawPtr, col: UInt32) -> Int32 as "sqlite3_column_type"
-  def c_column_name(stmt: RawPtr, col: UInt32) -> ffi.CStr as "sqlite3_column_name"
-  def c_column_text(stmt: RawPtr, col: UInt32) -> ffi.CStr as "sqlite3_column_text"
-  def c_column_text_raw(stmt: RawPtr, col: UInt32) -> RawPtr as "sqlite3_column_text"
+  def c_column_name(stmt: RawPtr, col: UInt32) -> borrows_from(stmt) ffi.CStr as "sqlite3_column_name"
+  def c_column_text(stmt: RawPtr, col: UInt32) -> borrows_from(stmt) ffi.CStr as "sqlite3_column_text"
+  def c_column_text_raw(stmt: RawPtr, col: UInt32) -> borrows_from(stmt) RawPtr as "sqlite3_column_text"
   def c_column_int64(stmt: RawPtr, col: UInt32) -> Int64 as "sqlite3_column_int64"
   def c_column_double(stmt: RawPtr, col: UInt32) -> Float64 as "sqlite3_column_double"
-  def c_column_blob(stmt: RawPtr, col: UInt32) -> RawPtr as "sqlite3_column_blob"
+  def c_column_blob(stmt: RawPtr, col: UInt32) -> borrows_from(stmt) RawPtr as "sqlite3_column_blob"
   def c_column_bytes(stmt: RawPtr, col: UInt32) -> res: Int32 as "sqlite3_column_bytes"
     ensures res >= 0_i32
   end
@@ -946,6 +946,12 @@ impl SqliteDb
       return Err(DbError.of(rc, err_msg))
     end
     ctrl = ctrl_alloc
+    if Ffi.null?(ctrl)
+      trusted(reason: "closing sqlite3 handle on ctrl_alloc OOM to prevent handle leak") do
+        sqlite3.c_close_v2(db_ptr)
+      end
+      return Err(DbError.of(7, "sqlite3_open_v2: failed to allocate control block (OOM)"))
+    end
     Ok(SqliteDb.new(raw: db_ptr, ctrl: ctrl))
   end
 

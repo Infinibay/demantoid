@@ -161,7 +161,9 @@ impl DocState {
             Err(diags) => return diags,
         };
 
-        self.ast = Some(program.clone());
+        let mut expanded_ast = program.clone();
+        let _ = expand_derives(&mut expanded_ast);
+        self.ast = Some(expanded_ast);
         self.ast_source = self.text.clone();
         self.ast_line_index = self.line_index.clone();
 
@@ -189,6 +191,7 @@ impl DocState {
 
         let mut filtered_program = program.clone();
         filter_cfg(&mut filtered_program, &cfg);
+        let _ = expand_derives(&mut filtered_program);
 
         let mut visited = HashSet::new();
         let mut imported_files = Vec::new();
@@ -285,6 +288,7 @@ fn collect_imports_for_lsp(
                     (src, line_index, uri, parsed)
                 };
                 filter_cfg(&mut parsed, cfg);
+                let _ = expand_derives(&mut parsed);
                 canonical_mod_name = parsed
                     .module
                     .clone()

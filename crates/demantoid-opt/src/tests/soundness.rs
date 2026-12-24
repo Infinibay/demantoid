@@ -761,7 +761,9 @@ def capture_via_as_ptr(a: Array[Int64]) -> RawPtr
 end
 
 def capture_via_ffi(a: Array[Int64]) -> Int64
-  c_ext.c_sink(a)
+  trusted(reason: "test extern_spec capture analysis") do
+    c_ext.c_sink(a)
+  end
 end
 
 def forward_to_ffi(a: Array[Int64]) -> Int64
@@ -1040,4 +1042,81 @@ end
         info.container_alloc_hints.get("dyn_arr"),
         Some(&crate::ContainerAllocHint::ArrayPreReserve(64))
     );
+}
+
+#[test]
+fn overloaded_operators_preserve_nosync_and_purity_soundness() {
+    let src = r#"
+module OpOptSoundness
+
+#[derive(Equatable, Comparable)]
+struct PurePt
+  x: Int64
+  y: Int64
+end
+
+impl PurePt
+  pub def add(other: Self) -> Self
+    PurePt(x: @x + other.x, y: @y + other.y)
+  end
+  pub def neg -> Self
+    PurePt(x: -@x, y: -@y)
+  end
+end
+
+struct ArcBox
+  s: String
+end
+
+impl ArcBox
+  pub def add(other: Self) -> Self
+    ArcBox(s: @s + other.s)
+  end
+  pub def index_set!(i: Int64, v: StrView)
+    if i >= 0
+      @s << v
+    end
+  end
+end
+
+def pure_op(a: PurePt, b: PurePt) -> Bool
+  c = -(a + b)
+  c == a || c < b
+end
+
+def impure_add(a: ArcBox, b: ArcBox) -> ArcBox
+  a + b
+end
+
+def impure_idx_mut(mut box: ArcBox)
+  box[0] = "hello_world_long_enough_to_alloc_heap_1234567890"
+end
+"#;
+    let checked = demantoid_typeck::check_str(src).expect("typecheck ok");
+    let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+    let (_prog, an, _stats) = optimize_program(&checked, &cfg);
+
+    let pure_info = &an.fn_info["pure_op"];
+    assert!(
+        pure_info.is_nosync,
+        "pure overloaded operators on Copy struct should remain nosync"
+    );
+
+    let add_info = &an.fn_info["impure_add"];
+    assert!(
+        !add_info.is_nosync,
+        "overloaded `+` touching String/ARC MUST NOT be nosync"
+    );
+    assert_eq!(
+        add_info.purity,
+        Purity::Impure,
+        "overloaded `+` allocating String MUST be Impure"
+    );
+
+    let idx_info = &an.fn_info["impure_idx_mut"];
+    assert!(
+        !idx_info.is_nosync,
+        "overloaded `index_set!` mutating String/ARC MUST NOT be nosync"
+    );
+    assert_eq!(idx_info.purity, Purity::Impure);
 }

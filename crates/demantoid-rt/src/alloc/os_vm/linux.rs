@@ -21,6 +21,7 @@ const MADV_HUGEPAGE: c_int = 14;
 const MADV_POPULATE_WRITE: c_int = 23;
 
 const MREMAP_MAYMOVE: c_int = 1;
+const MREMAP_FIXED: c_int = 2;
 const _SC_PAGESIZE: c_int = 30;
 
 extern "C" {
@@ -39,6 +40,7 @@ extern "C" {
         old_size: usize,
         new_size: usize,
         flags: c_int,
+        ...
     ) -> *mut c_void;
     fn sysconf(name: c_int) -> c_long;
 }
@@ -193,7 +195,10 @@ pub(super) unsafe fn hint_hugepage(ptr: *mut u8, size: usize) {
     let _ = madvise(ptr as *mut c_void, size, MADV_HUGEPAGE);
 }
 
-/// Zero-copy kernel page-table grow via `mremap(MREMAP_MAYMOVE)` preserving `req_align`.
+/// Zero-copy kernel page-table grow via `mremap` preserving `req_align`.
+///
+/// Guarantees OOM safety for C `realloc`: on failure returns `null_mut()` and leaves the
+/// original mapping at `ptr` completely intact (never aborts).
 pub(super) unsafe fn remap_grow(
     ptr: *mut u8,
     old_size: usize,
@@ -206,20 +211,32 @@ pub(super) unsafe fn remap_grow(
     let ps = os_page_size();
     let old_sz = round_up_to(old_size, ps);
     let new_sz = round_up_to(new_size, ps);
-    let res = mremap(ptr as *mut c_void, old_sz, new_sz, MREMAP_MAYMOVE);
-    if res == MAP_FAILED || res.is_null() {
+    if new_sz < new_size {
         return ptr::null_mut();
     }
-    if (res as usize) & (req_align - 1) == 0 {
-        res as *mut u8
-    } else {
-        let aligned = alloc_aligned_rw(new_sz, req_align);
-        if aligned.is_null() {
-            munmap(res, new_sz);
-            crate::mem::dm_oom_abort("os_remap_grow");
-        }
-        ptr::copy_nonoverlapping(res as *const u8, aligned, old_size);
-        munmap(res, new_sz);
-        aligned
+
+    // 1. Try zero-copy in-place growth first (`flags = 0`): `ptr` is already `req_align`-aligned.
+    let in_place = mremap(ptr as *mut c_void, old_sz, new_sz, 0);
+    if in_place != MAP_FAILED && !in_place.is_null() {
+        return in_place as *mut u8;
     }
+
+    // 2. Pre-reserve a `req_align`-aligned destination, then atomically remap with `MREMAP_FIXED`.
+    //    If reservation or `mremap` fails on OOM, the original mapping at `ptr` remains intact.
+    let aligned = alloc_aligned_rw(new_sz, req_align);
+    if aligned.is_null() {
+        return ptr::null_mut();
+    }
+    let res = mremap(
+        ptr as *mut c_void,
+        old_sz,
+        new_sz,
+        MREMAP_MAYMOVE | MREMAP_FIXED,
+        aligned as *mut c_void,
+    );
+    if res == MAP_FAILED || res.is_null() {
+        munmap(aligned as *mut c_void, new_sz);
+        return ptr::null_mut();
+    }
+    res as *mut u8
 }

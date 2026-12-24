@@ -16,6 +16,9 @@ pub enum DmeProfile {
     /// Low-latency / real-time loops: pre-faults new segments (`MADV_POPULATE_WRITE`) to avoid
     /// minor page-fault latency spikes.
     Realtime = 3,
+    /// Hardened debug mode: double-free bitmap checks, `0xCD`/`0xDD` poisoning, per-thread FIFO
+    /// quarantine, and strict cross-allocator validation.
+    Debug = 4,
 }
 
 impl DmeProfile {
@@ -25,6 +28,7 @@ impl DmeProfile {
             1 => Self::LowFootprint,
             2 => Self::Throughput,
             3 => Self::Realtime,
+            4 => Self::Debug,
             _ => Self::Balanced,
         }
     }
@@ -35,6 +39,7 @@ impl DmeProfile {
             "low-footprint" | "low_footprint" | "low" | "compact" => Some(Self::LowFootprint),
             "throughput" | "high" | "fast" => Some(Self::Throughput),
             "realtime" | "real-time" | "rt" | "low-latency" => Some(Self::Realtime),
+            "debug" | "hardened" | "check" => Some(Self::Debug),
             _ => None,
         }
     }
@@ -46,6 +51,7 @@ impl DmeProfile {
             Self::LowFootprint => 1, // 64 KiB
             Self::Throughput => 64,  // 4 MiB
             Self::Realtime => 32,    // 2 MiB
+            Self::Debug => 16,       // 1 MiB
         }
     }
 
@@ -66,6 +72,7 @@ impl DmeProfile {
             Self::Balanced => 2,
             Self::Throughput => 4,
             Self::Realtime => 4,
+            Self::Debug => 2,
         }
     }
 
@@ -78,10 +85,16 @@ impl DmeProfile {
     pub fn prefault_segments(self) -> bool {
         matches!(self, Self::Realtime)
     }
+
+    #[inline]
+    pub fn is_debug(self) -> bool {
+        matches!(self, Self::Debug)
+    }
 }
 
 const PROFILE_UNINIT: u8 = 255;
 static ACTIVE_PROFILE: AtomicU8 = AtomicU8::new(PROFILE_UNINIT);
+static CHECK_FLAG: AtomicU8 = AtomicU8::new(PROFILE_UNINIT);
 
 #[inline]
 pub fn dme_get_profile() -> DmeProfile {
@@ -89,10 +102,17 @@ pub fn dme_get_profile() -> DmeProfile {
     if cur != PROFILE_UNINIT {
         return DmeProfile::from_u8(cur);
     }
-    let resolved = std::env::var("DM_ALLOC_PROFILE")
-        .ok()
-        .and_then(|v| DmeProfile::from_str_opt(&v))
-        .unwrap_or(DmeProfile::Balanced);
+    let resolved = if std::env::var("DM_ALLOC_DEBUG")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+        .unwrap_or(false)
+    {
+        DmeProfile::Debug
+    } else {
+        std::env::var("DM_ALLOC_PROFILE")
+            .ok()
+            .and_then(|v| DmeProfile::from_str_opt(&v))
+            .unwrap_or(DmeProfile::Balanced)
+    };
     let _ = ACTIVE_PROFILE.compare_exchange(
         PROFILE_UNINIT,
         resolved as u8,
@@ -105,4 +125,32 @@ pub fn dme_get_profile() -> DmeProfile {
 #[inline]
 pub fn dme_set_profile(profile: DmeProfile) {
     ACTIVE_PROFILE.store(profile as u8, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn dme_is_debug() -> bool {
+    dme_get_profile().is_debug()
+}
+
+/// Returns true when strict pointer ownership checks are enabled on `dme_free`
+/// (`DmeProfile::Debug` or `DM_ALLOC_CHECK=1`).
+#[inline]
+pub fn dme_check_enabled() -> bool {
+    if dme_is_debug() {
+        return true;
+    }
+    let cur = CHECK_FLAG.load(Ordering::Relaxed);
+    if cur != PROFILE_UNINIT {
+        return cur != 0;
+    }
+    let enabled = std::env::var("DM_ALLOC_CHECK")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+        .unwrap_or(false);
+    let _ = CHECK_FLAG.compare_exchange(
+        PROFILE_UNINIT,
+        u8::from(enabled),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    CHECK_FLAG.load(Ordering::Relaxed) != 0
 }

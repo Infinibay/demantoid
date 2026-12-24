@@ -2618,3 +2618,45 @@ end
     assert!(hover_markdown(&frames[3]).contains("pub def answer -> Int64"));
     assert!(diag_array(&frames[4]).is_empty());
 }
+
+#[test]
+fn derive_methods_completion_hover_and_zero_diagnostics() {
+    let uri = "file:///tmp/derive_lsp.dm";
+    let clean_src = "\
+module DeriveLsp
+
+#[derive(Equatable, Comparable, Hashable, Debug, Default, Clone)]
+struct Pt
+  x: Int64
+  y: Int64
+end
+
+def main -> Int64
+  a = Pt(x: 1, y: 2)
+  b = Pt.default
+  _ok = a == b || a < b
+  _s = a.inspect
+  0
+end
+";
+    let editing_src = clean_src.replace("  0\n", "  a.\n  0\n");
+    let (line, col) = find_utf16_pos(&editing_src, "a.\n");
+    let replies = run_session(vec![
+        req_initialize(1i64.into(), JsonValue::obj(vec![])),
+        notif_did_open(uri, clean_src),
+        notif_did_change(uri, 2, &[editing_src.as_str()]),
+        req_completion(2, uri, line, col + 2),
+    ]);
+    assert!(
+        diag_array(&replies[1]).is_empty(),
+        "clean derive document must have 0 diagnostics, got: {:?}",
+        replies[1]
+    );
+    let labels = completion_labels(&replies[3]);
+    for expected in ["equals?", "compare", "hash64", "inspect", "clone"] {
+        assert!(
+            labels.contains(&expected),
+            "expected derived method `{expected}` in dot completion, got: {labels:?}"
+        );
+    }
+}

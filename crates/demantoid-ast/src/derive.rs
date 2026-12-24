@@ -1,0 +1,1491 @@
+//! Deterministic AST expansion for `#[derive(...)]` on `struct` and `enum` declarations.
+//!
+//! Supported derivable traits:
+//! - `Equatable`  (`pub def equals?(other: Self) -> Bool`)
+//! - `Comparable` (`pub def compare(other: Self) -> Int64`)
+//! - `Hashable`   (`pub def hash64 -> UInt64`)
+//! - `Debug`      (`pub def inspect -> String`)
+//! - `Default`    (`pub def default -> Self`)
+//! - `Clone`      (`pub def clone -> Self`)
+
+use std::collections::HashSet;
+
+use crate::{
+    Arg, BinOp, Diagnostic, EnumDecl, EnumVariant, Expr, ExprKind, FnBody, FnDecl,
+    FnModifiers, GenericParam, ImplDecl, Item, ItemKind, MatchArm, Param, ParamMode, Pattern,
+    PostfixGuard, Program, ReturnSpec, Span, Stmt, StmtKind, StringPart, StructDecl, TypeArg,
+    TypeExpr, TypeKind,
+};
+
+const SUPPORTED_DERIVES: &[&str] = &[
+    "Equatable",
+    "Comparable",
+    "Hashable",
+    "Debug",
+    "Default",
+    "Clone",
+];
+
+/// Expands all `#[derive(...)]` attributes in `program` (recursively into nested modules)
+/// into explicit `impl Trait for Type` items.
+///
+/// This pass is idempotent: processed `#[derive(...)]` attributes are stripped from the
+/// item's attribute list so re-running `expand_derives` is a no-op.
+pub fn expand_derives(program: &mut Program) -> Vec<Diagnostic> {
+    let mut errors = Vec::new();
+    expand_items(&mut program.items, &mut errors);
+    errors
+}
+
+fn expand_items(items: &mut Vec<Item>, errors: &mut Vec<Diagnostic>) {
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in items.drain(..) {
+        if let ItemKind::Module(ref mut m) = item.kind {
+            expand_items(&mut m.items, errors);
+        }
+
+        let mut derive_attrs = Vec::new();
+        let mut kept_attrs = Vec::with_capacity(item.attrs.len());
+        for attr in item.attrs.drain(..) {
+            if attr.name == "derive" {
+                derive_attrs.push(attr);
+            } else {
+                kept_attrs.push(attr);
+            }
+        }
+        item.attrs = kept_attrs;
+
+        if derive_attrs.is_empty() {
+            out.push(item);
+            continue;
+        }
+
+        let mut generated = Vec::new();
+        let mut seen = HashSet::new();
+
+        match &item.kind {
+            ItemKind::Struct(st) => {
+                for attr in &derive_attrs {
+                    if attr.args.is_empty() {
+                        errors.push(Diagnostic::new(
+                            "`#[derive(...)]` requires at least one trait name",
+                            attr.span,
+                        ));
+                        continue;
+                    }
+                    for trait_name in &attr.args {
+                        if !SUPPORTED_DERIVES.contains(&trait_name.as_str()) {
+                            errors.push(Diagnostic::new(
+                                format!(
+                                    "unknown or non-derivable trait `{trait_name}` in `#[derive(...)]` (supported: {})",
+                                    SUPPORTED_DERIVES.join(", ")
+                                ),
+                                attr.span,
+                            ));
+                            continue;
+                        }
+                        if !seen.insert(trait_name.clone()) {
+                            errors.push(Diagnostic::new(
+                                format!(
+                                    "duplicate trait `{trait_name}` in `#[derive(...)]` on struct `{}`",
+                                    st.name
+                                ),
+                                attr.span,
+                            ));
+                            continue;
+                        }
+                        if let Some(impl_item) = derive_for_struct(st, trait_name, attr.span) {
+                            generated.push(impl_item);
+                        }
+                    }
+                }
+            }
+            ItemKind::Enum(en) => {
+                for attr in &derive_attrs {
+                    if attr.args.is_empty() {
+                        errors.push(Diagnostic::new(
+                            "`#[derive(...)]` requires at least one trait name",
+                            attr.span,
+                        ));
+                        continue;
+                    }
+                    for trait_name in &attr.args {
+                        if !SUPPORTED_DERIVES.contains(&trait_name.as_str()) {
+                            errors.push(Diagnostic::new(
+                                format!(
+                                    "unknown or non-derivable trait `{trait_name}` in `#[derive(...)]` (supported: {})",
+                                    SUPPORTED_DERIVES.join(", ")
+                                ),
+                                attr.span,
+                            ));
+                            continue;
+                        }
+                        if !seen.insert(trait_name.clone()) {
+                            errors.push(Diagnostic::new(
+                                format!(
+                                    "duplicate trait `{trait_name}` in `#[derive(...)]` on enum `{}`",
+                                    en.name
+                                ),
+                                attr.span,
+                            ));
+                            continue;
+                        }
+                        match derive_for_enum(en, trait_name, attr.span) {
+                            Ok(impl_item) => generated.push(impl_item),
+                            Err(diag) => errors.push(diag),
+                        }
+                    }
+                }
+            }
+            _ => {
+                for attr in &derive_attrs {
+                    errors.push(Diagnostic::new(
+                        "`#[derive(...)]` is only supported on `struct` and `enum` declarations",
+                        attr.span,
+                    ));
+                }
+            }
+        }
+
+        out.push(item);
+        out.extend(generated);
+    }
+    *items = out;
+}
+
+// ============================================================
+// AST Builder Helpers
+// ============================================================
+
+fn named_ty(name: &str, span: Span) -> TypeExpr {
+    TypeExpr {
+        kind: TypeKind::Named {
+            path: vec![name.to_string()],
+            args: Vec::new(),
+        },
+        span,
+    }
+}
+
+fn target_ty_expr(name: &str, generics: &[GenericParam], span: Span) -> TypeExpr {
+    let args = generics
+        .iter()
+        .map(|gp| match gp {
+            GenericParam::Type { name: g, .. } => TypeArg::Type(named_ty(g, span)),
+            GenericParam::Const { name: g, .. } => TypeArg::ConstExpr(ident(g, span)),
+        })
+        .collect();
+    TypeExpr {
+        kind: TypeKind::Named {
+            path: vec![name.to_string()],
+            args,
+        },
+        span,
+    }
+}
+
+fn bounded_generics(generics: &[GenericParam], trait_name: &str, span: Span) -> Vec<GenericParam> {
+    generics
+        .iter()
+        .map(|gp| match gp {
+            GenericParam::Type {
+                name,
+                bounds,
+                span: gspan,
+            } => {
+                let mut new_bounds = bounds.clone();
+                new_bounds.push(named_ty(trait_name, span));
+                GenericParam::Type {
+                    name: name.clone(),
+                    bounds: new_bounds,
+                    span: *gspan,
+                }
+            }
+            GenericParam::Const { .. } => gp.clone(),
+        })
+        .collect()
+}
+
+fn expr(kind: ExprKind, span: Span) -> Expr {
+    Expr { kind, span }
+}
+
+fn stmt(kind: StmtKind, span: Span) -> Stmt {
+    Stmt {
+        attrs: Vec::new(),
+        kind,
+        span,
+    }
+}
+
+fn ident(name: &str, span: Span) -> Expr {
+    expr(ExprKind::Ident(name.to_string()), span)
+}
+
+fn field_ref(name: &str, span: Span) -> Expr {
+    expr(ExprKind::FieldRef(name.to_string()), span)
+}
+
+fn field_access(base: Expr, field: &str, span: Span) -> Expr {
+    expr(
+        ExprKind::FieldAccess {
+            base: Box::new(base),
+            field: field.to_string(),
+            safe_nav: false,
+        },
+        span,
+    )
+}
+
+fn method_call(receiver: Expr, method: &str, args: Vec<Expr>, span: Span) -> Expr {
+    let callee = field_access(receiver, method, span);
+    expr(
+        ExprKind::Call {
+            callee: Box::new(callee),
+            type_args: Vec::new(),
+            args: args
+                .into_iter()
+                .map(|value| Arg {
+                    name: None,
+                    value,
+                    span,
+                })
+                .collect(),
+            block: None,
+        },
+        span,
+    )
+}
+
+fn binop(op: BinOp, left: Expr, right: Expr, span: Span) -> Expr {
+    expr(
+        ExprKind::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        span,
+    )
+}
+
+fn int_lit(s: &str, span: Span) -> Expr {
+    expr(ExprKind::IntLit(s.to_string()), span)
+}
+
+fn bool_lit(b: bool, span: Span) -> Expr {
+    expr(ExprKind::BoolLit(b), span)
+}
+
+fn str_lit(s: &str, span: Span) -> Expr {
+    expr(ExprKind::StringLit(s.to_string()), span)
+}
+
+fn return_if(val: Expr, cond: Expr, span: Span) -> Stmt {
+    stmt(
+        StmtKind::Return {
+            value: Some(val),
+            guard: Some(PostfixGuard::If(cond)),
+        },
+        span,
+    )
+}
+
+fn assign_ident(name: &str, val: Expr, span: Span) -> Stmt {
+    stmt(
+        StmtKind::Assign {
+            target: crate::AssignTarget::Expr(ident(name, span)),
+            op: crate::AssignOp::Assign,
+            value: val,
+        },
+        span,
+    )
+}
+
+fn make_impl_item(
+    generics: Vec<GenericParam>,
+    trait_name: &str,
+    target_ty: TypeExpr,
+    method: FnDecl,
+    span: Span,
+) -> Item {
+    Item {
+        attrs: Vec::new(),
+        kind: ItemKind::Impl(ImplDecl {
+            generics,
+            trait_ty: Some(named_ty(trait_name, span)),
+            target_ty,
+            via: None,
+            delegates: Vec::new(),
+            methods: vec![method],
+        }),
+        span,
+    }
+}
+
+fn pub_method(
+    name: &str,
+    params: Vec<Param>,
+    ret_ty: TypeExpr,
+    body_stmts: Vec<Stmt>,
+    span: Span,
+) -> FnDecl {
+    FnDecl {
+        attrs: Vec::new(),
+        modifiers: FnModifiers {
+            is_pub: true,
+            ..Default::default()
+        },
+        name: name.to_string(),
+        generics: Vec::new(),
+        params,
+        ret: Some(ReturnSpec {
+            binding: None,
+            ffi_ownership: None,
+            ty: ret_ty,
+        }),
+        extern_alias: None,
+        contracts: Vec::new(),
+        body: Some(FnBody::Block(body_stmts)),
+        span,
+    }
+}
+
+fn other_self_param(span: Span) -> Param {
+    Param::Regular {
+        mode: ParamMode::Borrow,
+        ffi_ownership: None,
+        name: "other".to_string(),
+        ty: named_ty("Self", span),
+        default: None,
+        span,
+    }
+}
+
+fn simple_type_name(ty: &TypeExpr) -> Option<&str> {
+    match &ty.kind {
+        TypeKind::Named { path, args } if args.is_empty() && path.len() == 1 => {
+            Some(path[0].as_str())
+        }
+        _ => None,
+    }
+}
+
+fn is_copy_primitive_type(ty: &TypeExpr) -> bool {
+    matches!(
+        simple_type_name(ty),
+        Some(
+            "Int128"
+                | "Int64"
+                | "Int32"
+                | "Int16"
+                | "Int8"
+                | "UInt128"
+                | "UInt64"
+                | "UInt32"
+                | "UInt16"
+                | "UInt8"
+                | "Float64"
+                | "Float32"
+                | "Float16"
+                | "BFloat16"
+                | "Bool"
+                | "Char"
+                | "StrView"
+                | "Str"
+                | "Bytes"
+        )
+    )
+}
+
+fn is_int_primitive_type(ty: &TypeExpr) -> bool {
+    matches!(
+        simple_type_name(ty),
+        Some(
+            "Int128"
+                | "Int64"
+                | "Int32"
+                | "Int16"
+                | "Int8"
+                | "UInt128"
+                | "UInt64"
+                | "UInt32"
+                | "UInt16"
+                | "UInt8"
+                | "Char"
+        )
+    )
+}
+
+fn is_direct_interp_primitive(ty: &TypeExpr) -> bool {
+    matches!(
+        simple_type_name(ty),
+        Some(
+            "Int128"
+                | "Int64"
+                | "Int32"
+                | "Int16"
+                | "Int8"
+                | "UInt128"
+                | "UInt64"
+                | "UInt32"
+                | "UInt16"
+                | "UInt8"
+                | "Float64"
+                | "Float32"
+                | "Float16"
+                | "BFloat16"
+                | "Bool"
+                | "Char"
+        )
+    )
+}
+
+fn is_string_type(ty: &TypeExpr) -> bool {
+    matches!(simple_type_name(ty), Some("String" | "StrView" | "Str"))
+}
+
+fn is_scalar_or_string_type(ty: &TypeExpr) -> bool {
+    is_direct_interp_primitive(ty) || is_string_type(ty)
+}
+
+fn hash_expr_for_val(val: Expr, ty: &TypeExpr, span: Span) -> Expr {
+    if matches!(simple_type_name(ty), Some("Int128" | "UInt128")) {
+        let lo = method_call(val.clone(), "to_u64", Vec::new(), span);
+        let hi = method_call(
+            binop(BinOp::Shr, val, int_lit("64", span), span),
+            "to_u64",
+            Vec::new(),
+            span,
+        );
+        binop(BinOp::BitXor, lo, hi, span)
+    } else if is_int_primitive_type(ty) {
+        method_call(val, "to_u64", Vec::new(), span)
+    } else if matches!(simple_type_name(ty), Some("Bool")) {
+        expr(
+            ExprKind::If {
+                cond: Box::new(crate::IfCond::Expr(val)),
+                then_branch: vec![stmt(StmtKind::Expr(int_lit("1_u64", span)), span)],
+                elsifs: Vec::new(),
+                else_branch: Some(vec![stmt(StmtKind::Expr(int_lit("0_u64", span)), span)]),
+            },
+            span,
+        )
+    } else {
+        method_call(val, "hash64", Vec::new(), span)
+    }
+}
+
+fn mix_hash_stmt(h_name: &str, part: Expr, span: Span) -> Stmt {
+    let xored = binop(BinOp::BitXor, ident(h_name, span), part, span);
+    let mixed = binop(BinOp::Mul, xored, int_lit("0x100000001b3_u64", span), span);
+    assign_ident(h_name, mixed, span)
+}
+
+fn debug_parts_for_val(parts: &mut Vec<StringPart>, val: Expr, ty: &TypeExpr, span: Span) {
+    if is_direct_interp_primitive(ty) {
+        parts.push(StringPart::Expr(val));
+    } else if is_string_type(ty) {
+        parts.push(StringPart::Literal("\"".to_string()));
+        parts.push(StringPart::Expr(val));
+        parts.push(StringPart::Literal("\"".to_string()));
+    } else {
+        parts.push(StringPart::Expr(method_call(
+            val,
+            "inspect",
+            Vec::new(),
+            span,
+        )));
+    }
+}
+
+fn default_expr_for_type(ty: &TypeExpr, span: Span) -> Expr {
+    match &ty.kind {
+        TypeKind::Optional(_) => ident("None", span),
+        TypeKind::Named { path, args } => {
+            let last = path.last().map(|s| s.as_str()).unwrap_or("");
+            match last {
+                "Int64" => int_lit("0", span),
+                "Int32" => int_lit("0_i32", span),
+                "Int16" => int_lit("0_i16", span),
+                "Int8" => int_lit("0_i8", span),
+                "Int128" => int_lit("0_i128", span),
+                "UInt64" => int_lit("0_u64", span),
+                "UInt32" => int_lit("0_u32", span),
+                "UInt16" => int_lit("0_u16", span),
+                "UInt8" => int_lit("0_u8", span),
+                "UInt128" => int_lit("0_u128", span),
+                "Float64" => expr(ExprKind::FloatLit("0.0".to_string()), span),
+                "Float32" => expr(ExprKind::FloatLit("0.0_f32".to_string()), span),
+                "Bool" => bool_lit(false, span),
+                "Char" => expr(ExprKind::CharLit('\0'), span),
+                "String" => method_call(str_lit("", span), "to_string", Vec::new(), span),
+                "StrView" | "Str" => str_lit("", span),
+                "Option" => ident("None", span),
+                "Array" => expr(ExprKind::ArrayLit(Vec::new()), span),
+                _ => {
+                    let base = if path.len() == 1 {
+                        ident(&path[0], span)
+                    } else {
+                        let mut acc = ident(&path[0], span);
+                        for seg in &path[1..] {
+                            acc = expr(
+                                ExprKind::Path {
+                                    base: Box::new(acc),
+                                    member: seg.clone(),
+                                },
+                                span,
+                            );
+                        }
+                        acc
+                    };
+                    let _ = args;
+                    method_call(base, "default", Vec::new(), span)
+                }
+            }
+        }
+        _ => method_call(ident("Self", span), "default", Vec::new(), span),
+    }
+}
+
+fn clone_expr_for_val(val: Expr, ty: &TypeExpr, span: Span) -> Expr {
+    if is_copy_primitive_type(ty) {
+        val
+    } else {
+        method_call(val, "clone", Vec::new(), span)
+    }
+}
+
+// ============================================================
+// Struct Derives
+// ============================================================
+
+fn derive_for_struct(st: &StructDecl, trait_name: &str, span: Span) -> Option<Item> {
+    let generics = bounded_generics(&st.generics, trait_name, span);
+    let target = target_ty_expr(&st.name, &st.generics, span);
+
+    let method = match trait_name {
+        "Equatable" => {
+            let body_expr = if st.fields.is_empty() {
+                bool_lit(true, span)
+            } else {
+                let mut iter = st.fields.iter();
+                let first = iter.next().unwrap();
+                let mut acc = binop(
+                    BinOp::Eq,
+                    field_ref(&first.name, span),
+                    field_access(ident("other", span), &first.name, span),
+                    span,
+                );
+                for f in iter {
+                    let cmp = binop(
+                        BinOp::Eq,
+                        field_ref(&f.name, span),
+                        field_access(ident("other", span), &f.name, span),
+                        span,
+                    );
+                    acc = binop(BinOp::And, acc, cmp, span);
+                }
+                acc
+            };
+            pub_method(
+                "equals?",
+                vec![other_self_param(span)],
+                named_ty("Bool", span),
+                vec![stmt(StmtKind::Expr(body_expr), span)],
+                span,
+            )
+        }
+        "Comparable" => {
+            let mut stmts = Vec::new();
+            for f in &st.fields {
+                let lhs = field_ref(&f.name, span);
+                let rhs = field_access(ident("other", span), &f.name, span);
+                if is_scalar_or_string_type(&f.ty) {
+                    stmts.push(return_if(
+                        expr(
+                            ExprKind::Unary {
+                                op: crate::UnaryOp::Neg,
+                                expr: Box::new(int_lit("1", span)),
+                            },
+                            span,
+                        ),
+                        binop(BinOp::Lt, lhs.clone(), rhs.clone(), span),
+                        span,
+                    ));
+                    stmts.push(return_if(
+                        int_lit("1", span),
+                        binop(BinOp::Gt, lhs, rhs, span),
+                        span,
+                    ));
+                } else {
+                    // Single `.compare(other)` call for nested Comparable structs/enums (avoids 2x work & O(2^d) blowup)
+                    stmts.push(assign_ident(
+                        "__c",
+                        method_call(lhs, "compare", vec![rhs], span),
+                        span,
+                    ));
+                    stmts.push(return_if(
+                        ident("__c", span),
+                        binop(BinOp::Ne, ident("__c", span), int_lit("0", span), span),
+                        span,
+                    ));
+                }
+            }
+            stmts.push(stmt(StmtKind::Expr(int_lit("0", span)), span));
+            pub_method(
+                "compare",
+                vec![other_self_param(span)],
+                named_ty("Int64", span),
+                stmts,
+                span,
+            )
+        }
+        "Hashable" => {
+            let mut stmts = vec![assign_ident(
+                "__h",
+                int_lit("0xcbf29ce484222325_u64", span),
+                span,
+            )];
+            for f in &st.fields {
+                let fh = hash_expr_for_val(field_ref(&f.name, span), &f.ty, span);
+                stmts.push(mix_hash_stmt("__h", fh, span));
+            }
+            stmts.push(stmt(StmtKind::Expr(ident("__h", span)), span));
+            pub_method("hash64", Vec::new(), named_ty("UInt64", span), stmts, span)
+        }
+        "Debug" => {
+            let body_expr = if st.fields.is_empty() {
+                method_call(
+                    str_lit(&format!("{}()", st.name), span),
+                    "to_string",
+                    Vec::new(),
+                    span,
+                )
+            } else {
+                let mut parts = vec![StringPart::Literal(format!("{}(", st.name))];
+                for (idx, f) in st.fields.iter().enumerate() {
+                    if idx > 0 {
+                        parts.push(StringPart::Literal(", ".to_string()));
+                    }
+                    parts.push(StringPart::Literal(format!("{}: ", f.name)));
+                    debug_parts_for_val(&mut parts, field_ref(&f.name, span), &f.ty, span);
+                }
+                parts.push(StringPart::Literal(")".to_string()));
+                expr(ExprKind::InterpolatedString(parts), span)
+            };
+            pub_method(
+                "inspect",
+                Vec::new(),
+                named_ty("String", span),
+                vec![stmt(StmtKind::Expr(body_expr), span)],
+                span,
+            )
+        }
+        "Default" => {
+            let args = st
+                .fields
+                .iter()
+                .map(|f| Arg {
+                    name: Some(f.name.clone()),
+                    value: default_expr_for_type(&f.ty, span),
+                    span,
+                })
+                .collect();
+            let ctor = expr(
+                ExprKind::Call {
+                    callee: Box::new(ident(&st.name, span)),
+                    type_args: Vec::new(),
+                    args,
+                    block: None,
+                },
+                span,
+            );
+            pub_method(
+                "default",
+                Vec::new(),
+                named_ty("Self", span),
+                vec![stmt(StmtKind::Expr(ctor), span)],
+                span,
+            )
+        }
+        "Clone" => {
+            let args = st
+                .fields
+                .iter()
+                .map(|f| Arg {
+                    name: Some(f.name.clone()),
+                    value: clone_expr_for_val(field_ref(&f.name, span), &f.ty, span),
+                    span,
+                })
+                .collect();
+            let ctor = expr(
+                ExprKind::Call {
+                    callee: Box::new(ident(&st.name, span)),
+                    type_args: Vec::new(),
+                    args,
+                    block: None,
+                },
+                span,
+            );
+            pub_method(
+                "clone",
+                Vec::new(),
+                named_ty("Self", span),
+                vec![stmt(StmtKind::Expr(ctor), span)],
+                span,
+            )
+        }
+        _ => return None,
+    };
+
+    Some(make_impl_item(generics, trait_name, target, method, span))
+}
+
+// ============================================================
+// Enum Derives
+// ============================================================
+
+fn variant_pattern(enum_name: &str, v: &EnumVariant, prefix: &str) -> Pattern {
+    Pattern::Variant {
+        path: vec![enum_name.to_string(), v.name.clone()],
+        args: (0..v.fields.len())
+            .map(|i| Pattern::Ident(format!("{prefix}{i}")))
+            .collect(),
+    }
+}
+
+fn variant_wildcard_pattern(enum_name: &str, v: &EnumVariant) -> Pattern {
+    Pattern::Variant {
+        path: vec![enum_name.to_string(), v.name.clone()],
+        args: (0..v.fields.len()).map(|_| Pattern::Wildcard).collect(),
+    }
+}
+
+fn variant_ctor_expr(enum_name: &str, v: &EnumVariant, args: Vec<Expr>, span: Span) -> Expr {
+    let path = expr(
+        ExprKind::Path {
+            base: Box::new(ident(enum_name, span)),
+            member: v.name.clone(),
+        },
+        span,
+    );
+    if args.is_empty() {
+        path
+    } else {
+        expr(
+            ExprKind::Call {
+                callee: Box::new(path),
+                type_args: Vec::new(),
+                args: args
+                    .into_iter()
+                    .map(|value| Arg {
+                        name: None,
+                        value,
+                        span,
+                    })
+                    .collect(),
+                block: None,
+            },
+            span,
+        )
+    }
+}
+
+fn derive_for_enum(en: &EnumDecl, trait_name: &str, span: Span) -> Result<Item, Diagnostic> {
+    let generics = bounded_generics(&en.generics, trait_name, span);
+    let target = target_ty_expr(&en.name, &en.generics, span);
+
+    let method = match trait_name {
+        "Equatable" => {
+            let arms: Vec<MatchArm> = en
+                .variants
+                .iter()
+                .map(|v| {
+                    let inner_body = if v.fields.is_empty() {
+                        bool_lit(true, span)
+                    } else {
+                        let mut acc = binop(
+                            BinOp::Eq,
+                            ident("__a0", span),
+                            ident("__b0", span),
+                            span,
+                        );
+                        for i in 1..v.fields.len() {
+                            let c = binop(
+                                BinOp::Eq,
+                                ident(&format!("__a{i}"), span),
+                                ident(&format!("__b{i}"), span),
+                                span,
+                            );
+                            acc = binop(BinOp::And, acc, c, span);
+                        }
+                        acc
+                    };
+                    let inner_match = expr(
+                        ExprKind::Match {
+                            scrutinee: Box::new(ident("other", span)),
+                            arms: vec![
+                                MatchArm {
+                                    attrs: Vec::new(),
+                                    pattern: variant_pattern(&en.name, v, "__b"),
+                                    body: vec![stmt(StmtKind::Expr(inner_body), span)],
+                                    span,
+                                },
+                                MatchArm {
+                                    attrs: Vec::new(),
+                                    pattern: Pattern::Wildcard,
+                                    body: vec![stmt(StmtKind::Expr(bool_lit(false, span)), span)],
+                                    span,
+                                },
+                            ],
+                        },
+                        span,
+                    );
+                    MatchArm {
+                        attrs: Vec::new(),
+                        pattern: variant_pattern(&en.name, v, "__a"),
+                        body: vec![stmt(StmtKind::Expr(inner_match), span)],
+                        span,
+                    }
+                })
+                .collect();
+            let outer_match = expr(
+                ExprKind::Match {
+                    scrutinee: Box::new(ident("self", span)),
+                    arms,
+                },
+                span,
+            );
+            pub_method(
+                "equals?",
+                vec![other_self_param(span)],
+                named_ty("Bool", span),
+                vec![stmt(StmtKind::Expr(outer_match), span)],
+                span,
+            )
+        }
+        "Comparable" => {
+            let tag_match = |scrut: &str| {
+                let arms = en
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| MatchArm {
+                        attrs: Vec::new(),
+                        pattern: variant_wildcard_pattern(&en.name, v),
+                        body: vec![stmt(StmtKind::Expr(int_lit(&i.to_string(), span)), span)],
+                        span,
+                    })
+                    .collect();
+                expr(
+                    ExprKind::Match {
+                        scrutinee: Box::new(ident(scrut, span)),
+                        arms,
+                    },
+                    span,
+                )
+            };
+            let mut stmts = vec![
+                assign_ident("__st", tag_match("self"), span),
+                assign_ident("__ot", tag_match("other"), span),
+                return_if(
+                    expr(
+                        ExprKind::Unary {
+                            op: crate::UnaryOp::Neg,
+                            expr: Box::new(int_lit("1", span)),
+                        },
+                        span,
+                    ),
+                    binop(BinOp::Lt, ident("__st", span), ident("__ot", span), span),
+                    span,
+                ),
+                return_if(
+                    int_lit("1", span),
+                    binop(BinOp::Gt, ident("__st", span), ident("__ot", span), span),
+                    span,
+                ),
+            ];
+            let has_payload = en.variants.iter().any(|v| !v.fields.is_empty());
+            if has_payload {
+                let arms = en
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        if v.fields.is_empty() {
+                            MatchArm {
+                                attrs: Vec::new(),
+                                pattern: variant_wildcard_pattern(&en.name, v),
+                                body: vec![stmt(StmtKind::Expr(int_lit("0", span)), span)],
+                                span,
+                            }
+                        } else {
+                            let mut inner_stmts = Vec::new();
+                            for (i, fty) in v.fields.iter().enumerate() {
+                                let a = ident(&format!("__a{i}"), span);
+                                let b = ident(&format!("__b{i}"), span);
+                                if is_scalar_or_string_type(fty) {
+                                    inner_stmts.push(return_if(
+                                        expr(
+                                            ExprKind::Unary {
+                                                op: crate::UnaryOp::Neg,
+                                                expr: Box::new(int_lit("1", span)),
+                                            },
+                                            span,
+                                        ),
+                                        binop(BinOp::Lt, a.clone(), b.clone(), span),
+                                        span,
+                                    ));
+                                    inner_stmts.push(return_if(
+                                        int_lit("1", span),
+                                        binop(BinOp::Gt, a, b, span),
+                                        span,
+                                    ));
+                                } else {
+                                    inner_stmts.push(assign_ident(
+                                        "__c",
+                                        method_call(a, "compare", vec![b], span),
+                                        span,
+                                    ));
+                                    inner_stmts.push(return_if(
+                                        ident("__c", span),
+                                        binop(
+                                            BinOp::Ne,
+                                            ident("__c", span),
+                                            int_lit("0", span),
+                                            span,
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                            inner_stmts.push(stmt(StmtKind::Expr(int_lit("0", span)), span));
+                            let inner_match = expr(
+                                ExprKind::Match {
+                                    scrutinee: Box::new(ident("other", span)),
+                                    arms: vec![
+                                        MatchArm {
+                                            attrs: Vec::new(),
+                                            pattern: variant_pattern(&en.name, v, "__b"),
+                                            body: inner_stmts,
+                                            span,
+                                        },
+                                        MatchArm {
+                                            attrs: Vec::new(),
+                                            pattern: Pattern::Wildcard,
+                                            body: vec![stmt(
+                                                StmtKind::Expr(int_lit("0", span)),
+                                                span,
+                                            )],
+                                            span,
+                                        },
+                                    ],
+                                },
+                                span,
+                            );
+                            MatchArm {
+                                attrs: Vec::new(),
+                                pattern: variant_pattern(&en.name, v, "__a"),
+                                body: vec![stmt(StmtKind::Expr(inner_match), span)],
+                                span,
+                            }
+                        }
+                    })
+                    .collect();
+                stmts.push(stmt(
+                    StmtKind::Expr(expr(
+                        ExprKind::Match {
+                            scrutinee: Box::new(ident("self", span)),
+                            arms,
+                        },
+                        span,
+                    )),
+                    span,
+                ));
+            } else {
+                stmts.push(stmt(StmtKind::Expr(int_lit("0", span)), span));
+            }
+            pub_method(
+                "compare",
+                vec![other_self_param(span)],
+                named_ty("Int64", span),
+                stmts,
+                span,
+            )
+        }
+        "Hashable" => {
+            let arms = en
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(idx, v)| {
+                    let mut arm_stmts = vec![
+                        assign_ident("__h", int_lit("0xcbf29ce484222325_u64", span), span),
+                        mix_hash_stmt("__h", int_lit(&format!("{idx}_u64"), span), span),
+                    ];
+                    for (fi, fty) in v.fields.iter().enumerate() {
+                        let fh = hash_expr_for_val(ident(&format!("__p{fi}"), span), fty, span);
+                        arm_stmts.push(mix_hash_stmt("__h", fh, span));
+                    }
+                    arm_stmts.push(stmt(StmtKind::Expr(ident("__h", span)), span));
+                    MatchArm {
+                        attrs: Vec::new(),
+                        pattern: variant_pattern(&en.name, v, "__p"),
+                        body: arm_stmts,
+                        span,
+                    }
+                })
+                .collect();
+            let m = expr(
+                ExprKind::Match {
+                    scrutinee: Box::new(ident("self", span)),
+                    arms,
+                },
+                span,
+            );
+            pub_method(
+                "hash64",
+                Vec::new(),
+                named_ty("UInt64", span),
+                vec![stmt(StmtKind::Expr(m), span)],
+                span,
+            )
+        }
+        "Debug" => {
+            let arms = en
+                .variants
+                .iter()
+                .map(|v| {
+                    let body_expr = if v.fields.is_empty() {
+                        method_call(
+                            str_lit(&format!("{}::{}", en.name, v.name), span),
+                            "to_string",
+                            Vec::new(),
+                            span,
+                        )
+                    } else {
+                        let mut parts =
+                            vec![StringPart::Literal(format!("{}::{}(", en.name, v.name))];
+                        for (fi, fty) in v.fields.iter().enumerate() {
+                            if fi > 0 {
+                                parts.push(StringPart::Literal(", ".to_string()));
+                            }
+                            debug_parts_for_val(
+                                &mut parts,
+                                ident(&format!("__p{fi}"), span),
+                                fty,
+                                span,
+                            );
+                        }
+                        parts.push(StringPart::Literal(")".to_string()));
+                        expr(ExprKind::InterpolatedString(parts), span)
+                    };
+                    MatchArm {
+                        attrs: Vec::new(),
+                        pattern: variant_pattern(&en.name, v, "__p"),
+                        body: vec![stmt(StmtKind::Expr(body_expr), span)],
+                        span,
+                    }
+                })
+                .collect();
+            let m = expr(
+                ExprKind::Match {
+                    scrutinee: Box::new(ident("self", span)),
+                    arms,
+                },
+                span,
+            );
+            pub_method(
+                "inspect",
+                Vec::new(),
+                named_ty("String", span),
+                vec![stmt(StmtKind::Expr(m), span)],
+                span,
+            )
+        }
+        "Default" => {
+            let default_variants: Vec<&EnumVariant> = en
+                .variants
+                .iter()
+                .filter(|v| v.attrs.iter().any(|a| a.name == "default"))
+                .collect();
+            if default_variants.len() != 1 {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot derive `Default` for enum `{}`: mark exactly one unit variant with `#[default]` (found {})",
+                        en.name,
+                        default_variants.len()
+                    ),
+                    span,
+                ));
+            }
+            let dv = default_variants[0];
+            if !dv.fields.is_empty() {
+                return Err(Diagnostic::new(
+                    format!(
+                        "cannot derive `Default` for enum `{}`: `#[default]` variant `{}` must be a unit variant",
+                        en.name, dv.name
+                    ),
+                    dv.span,
+                ));
+            }
+            let ctor = variant_ctor_expr(&en.name, dv, Vec::new(), span);
+            pub_method(
+                "default",
+                Vec::new(),
+                named_ty("Self", span),
+                vec![stmt(StmtKind::Expr(ctor), span)],
+                span,
+            )
+        }
+        "Clone" => {
+            let arms = en
+                .variants
+                .iter()
+                .map(|v| {
+                    let args = v
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(fi, fty)| {
+                            clone_expr_for_val(ident(&format!("__p{fi}"), span), fty, span)
+                        })
+                        .collect();
+                    let ctor = variant_ctor_expr(&en.name, v, args, span);
+                    MatchArm {
+                        attrs: Vec::new(),
+                        pattern: variant_pattern(&en.name, v, "__p"),
+                        body: vec![stmt(StmtKind::Expr(ctor), span)],
+                        span,
+                    }
+                })
+                .collect();
+            let m = expr(
+                ExprKind::Match {
+                    scrutinee: Box::new(ident("self", span)),
+                    arms,
+                },
+                span,
+            );
+            pub_method(
+                "clone",
+                Vec::new(),
+                named_ty("Self", span),
+                vec![stmt(StmtKind::Expr(m), span)],
+                span,
+            )
+        }
+        _ => {
+            return Err(Diagnostic::new(
+                format!("unsupported derive trait `{trait_name}`"),
+                span,
+            ));
+        }
+    };
+
+    Ok(make_impl_item(generics, trait_name, target, method, span))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Attribute, FieldDecl};
+
+    fn sample_struct(derive_args: Vec<&str>) -> Program {
+        let sp = Span::new(0, 10);
+        Program {
+            module: Some("Test".to_string()),
+            directives: Vec::new(),
+            items: vec![Item {
+                attrs: vec![Attribute {
+                    name: "derive".to_string(),
+                    args: derive_args.into_iter().map(String::from).collect(),
+                    cfg: None,
+                    span: sp,
+                }],
+                kind: ItemKind::Struct(StructDecl {
+                    is_pub: true,
+                    is_view: false,
+                    name: "Point".to_string(),
+                    generics: Vec::new(),
+                    fields: vec![
+                        FieldDecl {
+                            attrs: Vec::new(),
+                            name: "x".to_string(),
+                            ty: named_ty("Int64", sp),
+                            span: sp,
+                        },
+                        FieldDecl {
+                            attrs: Vec::new(),
+                            name: "y".to_string(),
+                            ty: named_ty("Int64", sp),
+                            span: sp,
+                        },
+                    ],
+                    invariants: Vec::new(),
+                }),
+                span: sp,
+            }],
+        }
+    }
+
+    #[test]
+    fn expands_all_six_derives_and_is_idempotent() {
+        let mut prog = sample_struct(vec![
+            "Equatable",
+            "Comparable",
+            "Hashable",
+            "Debug",
+            "Default",
+            "Clone",
+        ]);
+        let errs = expand_derives(&mut prog);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        // 1 struct + 6 impls
+        assert_eq!(prog.items.len(), 7);
+        assert!(prog.items[0].attrs.is_empty());
+
+        // Second pass must be a no-op
+        let errs2 = expand_derives(&mut prog);
+        assert!(errs2.is_empty());
+        assert_eq!(prog.items.len(), 7);
+    }
+
+    #[test]
+    fn rejects_unknown_and_duplicate_derives() {
+        let mut prog = sample_struct(vec!["Equatable", "Equatable", "BogusTrait"]);
+        let errs = expand_derives(&mut prog);
+        assert_eq!(errs.len(), 2);
+        assert!(errs.iter().any(|e| e.message.contains("duplicate")));
+        assert!(errs.iter().any(|e| e.message.contains("BogusTrait")));
+    }
+
+    #[test]
+    fn expands_empty_struct_generic_struct_nested_module_and_preserves_other_attrs() {
+        let sp = Span::new(0, 10);
+        let mut prog = Program {
+            module: Some("Mod".to_string()),
+            directives: Vec::new(),
+            items: vec![
+                // Empty struct with #[repr(C)] + #[derive(...)]
+                Item {
+                    attrs: vec![
+                        Attribute {
+                            name: "repr".to_string(),
+                            args: vec!["C".to_string()],
+                            cfg: None,
+                            span: sp,
+                        },
+                        Attribute {
+                            name: "derive".to_string(),
+                            args: vec![
+                                "Equatable".to_string(),
+                                "Comparable".to_string(),
+                                "Hashable".to_string(),
+                                "Debug".to_string(),
+                                "Default".to_string(),
+                                "Clone".to_string(),
+                            ],
+                            cfg: None,
+                            span: sp,
+                        },
+                    ],
+                    kind: ItemKind::Struct(StructDecl {
+                        is_pub: true,
+                        is_view: false,
+                        name: "Empty".to_string(),
+                        generics: Vec::new(),
+                        fields: Vec::new(),
+                        invariants: Vec::new(),
+                    }),
+                    span: sp,
+                },
+                // Generic struct in nested module
+                Item {
+                    attrs: Vec::new(),
+                    kind: ItemKind::Module(crate::ModuleBlock {
+                        name: "Inner".to_string(),
+                        directives: Vec::new(),
+                        items: vec![Item {
+                            attrs: vec![Attribute {
+                                name: "derive".to_string(),
+                                args: vec!["Equatable".to_string(), "Comparable".to_string()],
+                                cfg: None,
+                                span: sp,
+                            }],
+                            kind: ItemKind::Struct(StructDecl {
+                                is_pub: true,
+                                is_view: false,
+                                name: "Pair".to_string(),
+                                generics: vec![
+                                    GenericParam::Type {
+                                        name: "A".to_string(),
+                                        bounds: Vec::new(),
+                                        span: sp,
+                                    },
+                                    GenericParam::Type {
+                                        name: "B".to_string(),
+                                        bounds: Vec::new(),
+                                        span: sp,
+                                    },
+                                ],
+                                fields: vec![
+                                    FieldDecl {
+                                        attrs: Vec::new(),
+                                        name: "a".to_string(),
+                                        ty: named_ty("A", sp),
+                                        span: sp,
+                                    },
+                                    FieldDecl {
+                                        attrs: Vec::new(),
+                                        name: "b".to_string(),
+                                        ty: named_ty("B", sp),
+                                        span: sp,
+                                    },
+                                ],
+                                invariants: Vec::new(),
+                            }),
+                            span: sp,
+                        }],
+                    }),
+                    span: sp,
+                },
+            ],
+        };
+
+        let errs = expand_derives(&mut prog);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        // Empty + 6 impls + Inner module
+        assert_eq!(prog.items.len(), 8);
+        // #[repr(C)] preserved, #[derive(...)] stripped
+        assert_eq!(prog.items[0].attrs.len(), 1);
+        assert_eq!(prog.items[0].attrs[0].name, "repr");
+
+        // Nested module expanded Pair + 2 impls with generic trait bounds
+        let ItemKind::Module(ref inner) = prog.items[7].kind else {
+            panic!("expected nested module");
+        };
+        assert_eq!(inner.items.len(), 3);
+        let ItemKind::Impl(ref eq_impl) = inner.items[1].kind else {
+            panic!("expected Equatable impl");
+        };
+        assert_eq!(eq_impl.generics.len(), 2);
+        for gp in &eq_impl.generics {
+            let GenericParam::Type { bounds, .. } = gp else {
+                panic!("expected type param");
+            };
+            assert_eq!(bounds.len(), 1);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_derive_targets_empty_args_and_bad_enum_defaults() {
+        let sp = Span::new(0, 10);
+        // 1. Empty derive() and derive on Fn
+        let mut prog = Program {
+            module: Some("Bad".to_string()),
+            directives: Vec::new(),
+            items: vec![
+                Item {
+                    attrs: vec![Attribute {
+                        name: "derive".to_string(),
+                        args: vec!["Equatable".to_string()],
+                        cfg: None,
+                        span: sp,
+                    }],
+                    kind: ItemKind::Fn(pub_method(
+                        "not_a_struct",
+                        Vec::new(),
+                        named_ty("Int64", sp),
+                        Vec::new(),
+                        sp,
+                    )),
+                    span: sp,
+                },
+                Item {
+                    attrs: vec![Attribute {
+                        name: "derive".to_string(),
+                        args: Vec::new(),
+                        cfg: None,
+                        span: sp,
+                    }],
+                    kind: ItemKind::Struct(StructDecl {
+                        is_pub: false,
+                        is_view: false,
+                        name: "EmptyDerive".to_string(),
+                        generics: Vec::new(),
+                        fields: Vec::new(),
+                        invariants: Vec::new(),
+                    }),
+                    span: sp,
+                },
+                // Enum with #[default] on a payload variant (invalid)
+                Item {
+                    attrs: vec![Attribute {
+                        name: "derive".to_string(),
+                        args: vec!["Default".to_string()],
+                        cfg: None,
+                        span: sp,
+                    }],
+                    kind: ItemKind::Enum(EnumDecl {
+                        is_pub: false,
+                        name: "BadPayDef".to_string(),
+                        generics: Vec::new(),
+                        variants: vec![EnumVariant {
+                            attrs: vec![Attribute {
+                                name: "default".to_string(),
+                                args: Vec::new(),
+                                cfg: None,
+                                span: sp,
+                            }],
+                            name: "WithVal".to_string(),
+                            fields: vec![named_ty("Int64", sp)],
+                            span: sp,
+                        }],
+                    }),
+                    span: sp,
+                },
+                // Enum with two #[default] variants (invalid)
+                Item {
+                    attrs: vec![Attribute {
+                        name: "derive".to_string(),
+                        args: vec!["Default".to_string()],
+                        cfg: None,
+                        span: sp,
+                    }],
+                    kind: ItemKind::Enum(EnumDecl {
+                        is_pub: false,
+                        name: "TwoDefaults".to_string(),
+                        generics: Vec::new(),
+                        variants: vec![
+                            EnumVariant {
+                                attrs: vec![Attribute {
+                                    name: "default".to_string(),
+                                    args: Vec::new(),
+                                    cfg: None,
+                                    span: sp,
+                                }],
+                                name: "A".to_string(),
+                                fields: Vec::new(),
+                                span: sp,
+                            },
+                            EnumVariant {
+                                attrs: vec![Attribute {
+                                    name: "default".to_string(),
+                                    args: Vec::new(),
+                                    cfg: None,
+                                    span: sp,
+                                }],
+                                name: "B".to_string(),
+                                fields: Vec::new(),
+                                span: sp,
+                            },
+                        ],
+                    }),
+                    span: sp,
+                },
+            ],
+        };
+        let errs = expand_derives(&mut prog);
+        assert_eq!(errs.len(), 4, "expected 4 errors, got: {errs:?}");
+    }
+}

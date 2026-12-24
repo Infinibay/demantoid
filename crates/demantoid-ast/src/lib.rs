@@ -1,8 +1,10 @@
 pub mod cfg;
+pub mod derive;
 pub use cfg::{
     attrs_active, filter_cfg, filter_cfg_owned, host_arch_str, normalize_arch, CfgContext,
     CfgPredicate, TargetOs,
 };
+pub use derive::expand_derives;
 
 use std::fmt;
 
@@ -146,6 +148,7 @@ pub struct Item {
     pub span: Span,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum ItemKind {
     Module(ModuleBlock),
@@ -258,10 +261,54 @@ pub struct ExtendDecl {
     pub methods: Vec<FnDecl>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ExternAllocator {
+    #[default]
+    None,
+    Libc,
+    Dme,
+    Custom { free_sym: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExternSandbox {
+    #[default]
+    None,
+    Wasm,
+    Process,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FfiParamOwnership {
+    Borrows,
+    BorrowsMut,
+    Consumes { allocator: Option<ExternAllocator> },
+    OutOwned {
+        non_null: bool,
+        on_cond: Option<String>,
+        nullable: bool,
+        destructor: Option<String>,
+    },
+    OutStatic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FfiReturnOwnership {
+    ReturnsOwned {
+        allocator: Option<ExternAllocator>,
+        destructor: Option<String>,
+        nullable: bool,
+    },
+    BorrowsFrom { param: String },
+    BorrowsStatic,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExternSpecDecl {
     pub lib_name: String,
     pub link_lib: Option<String>,
+    pub allocator: ExternAllocator,
+    pub sandbox: ExternSandbox,
     pub methods: Vec<FnDecl>,
 }
 
@@ -312,6 +359,7 @@ pub struct FactoryTraitDecl {
 #[derive(Debug, Clone, Default)]
 pub struct FnModifiers {
     pub is_pub: bool,
+    pub is_safe: bool,
     pub is_verified: bool,
     pub is_total: bool,
     pub is_pure: bool,
@@ -347,6 +395,7 @@ pub enum FnBody {
 pub enum Param {
     Regular {
         mode: ParamMode,
+        ffi_ownership: Option<FfiParamOwnership>,
         name: String,
         ty: TypeExpr,
         default: Option<Expr>,
@@ -376,6 +425,7 @@ pub struct UsesItem {
 #[derive(Debug, Clone)]
 pub struct ReturnSpec {
     pub binding: Option<String>,
+    pub ffi_ownership: Option<FfiReturnOwnership>,
     pub ty: TypeExpr,
 }
 
