@@ -904,17 +904,12 @@ impl LlvmCodegen {
         }
         let loop_id = self.next_md_id;
         let vec_id = loop_id + 1;
-        let interleave_id = loop_id + 2;
-        let interleave = self.opts.target.interleave_count_hint(self.opts.opt_level);
-        self.next_md_id += 3;
+        self.next_md_id += 2;
         self.loop_md_nodes.push(format!(
-            "!{loop_id} = distinct !{{!{loop_id}, !{vec_id}, !{interleave_id}}}"
+            "!{loop_id} = distinct !{{!{loop_id}, !{vec_id}}}"
         ));
         self.loop_md_nodes.push(format!(
             "!{vec_id} = !{{!\"llvm.loop.vectorize.enable\", i1 true}}"
-        ));
-        self.loop_md_nodes.push(format!(
-            "!{interleave_id} = !{{!\"llvm.loop.interleave.count\", i32 {interleave}}}"
         ));
         format!(", !llvm.loop !{loop_id}")
     }
@@ -1201,6 +1196,11 @@ impl LlvmCodegen {
         writeln!(out, "attributes #9 = {{ nounwind willreturn }}").unwrap();
         writeln!(out, "attributes #10 = {{ nounwind nofree }}").unwrap();
         writeln!(out, "attributes #11 = {{ cold noreturn nounwind }}").unwrap();
+        writeln!(
+            out,
+            "attributes #12 = {{ nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }}"
+        )
+        .unwrap();
         for (idx, body) in self.extra_attr_groups.iter().enumerate() {
             writeln!(out, "attributes #{} = {{ {body} }}", 20 + idx).unwrap();
         }
@@ -1302,7 +1302,7 @@ impl LlvmCodegen {
         let len_zero = self.fresh_tmp();
         writeln!(
             self.body_ir,
-            "  {len_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 1"
+            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 1"
         )
         .unwrap();
         writeln!(
@@ -1319,7 +1319,7 @@ impl LlvmCodegen {
             let cap_ok = self.fresh_tmp();
             writeln!(
                 self.body_ir,
-                "  {cap_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 2"
+                "  {cap_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 2"
             )
             .unwrap();
             writeln!(
@@ -1436,7 +1436,7 @@ declare i64 @dm_rt_str_parse_i64(ptr) #5
 declare void @dm_rt_str_concat(ptr, ptr, ptr) #10
 declare void @dm_rt_array_new(ptr captures(none), {sz}) #3
 declare void @dm_rt_array_with_capacity(ptr captures(none), {sz}, {sz}) #10
-declare void @dm_array_push(ptr captures(none), ptr captures(none)) #0
+declare void @dm_array_push(ptr captures(none), ptr readonly captures(none)) #12
 declare i1 @dm_array_pop(ptr captures(none), ptr captures(none)) #7
 declare ptr @dm_array_get_ptr(ptr captures(none), {sz}) #10
 declare void @dm_rt_array_oob_abort({sz}, {sz}) #11
@@ -3532,6 +3532,7 @@ declare void @llvm.assume(i1)"#
             subst: HashMap::new(),
             expected_ty: None,
             mock_builders: HashMap::new(),
+            coalesced_array_bounds: HashMap::new(),
         };
 
         if !matches!(ret_val.ty, CgTy::Void) {
@@ -3864,7 +3865,16 @@ declare void @llvm.assume(i1)"#
         if ret_is_agg {
             if opt_enabled {
                 let da = self.ptr_deref_align_attrs(&meta.ret);
-                sig_parts.push(format!("ptr noalias noundef {da} %_ret"));
+                let sz = meta
+                    .ret
+                    .byte_size(self.opts.target, &self.structs, &self.payload_enums);
+                if sz > 0 {
+                    sig_parts.push(format!(
+                        "ptr noalias noundef writable captures(none) initializes((0, {sz})) {da} %_ret"
+                    ));
+                } else {
+                    sig_parts.push(format!("ptr noalias noundef writable captures(none) {da} %_ret"));
+                }
                 self.stats.deref_nonnull_params += 1;
             } else {
                 sig_parts.push("ptr %_ret".to_string());
@@ -3875,16 +3885,16 @@ declare void @llvm.assume(i1)"#
                 if self_nonnull {
                     let sty = self.owner_cgty(o);
                     let da = self.ptr_deref_align_attrs(&sty);
-                    let ro = if !has_rt_contracts
+                    let rw = if !has_rt_contracts
                         && opt_info
                             .as_ref()
                             .is_some_and(|i| i.purity == Purity::ReadOnly)
                     {
                         " readonly"
                     } else {
-                        ""
+                        " writable"
                     };
-                    sig_parts.push(format!("ptr{ro} noundef {da} %self"));
+                    sig_parts.push(format!("ptr{rw} noundef {da} %self"));
                     self.stats.deref_nonnull_params += 1;
                 } else {
                     sig_parts.push("ptr noundef %self".to_string());
@@ -3897,12 +3907,14 @@ declare void @llvm.assume(i1)"#
             if pty.is_aggregate() || *mode == ParamMode::Mut {
                 if opt_enabled {
                     let mut attrs = Vec::new();
-                    if *mode == ParamMode::Mut
-                        && opt_info
+                    if *mode == ParamMode::Mut {
+                        if opt_info
                             .as_ref()
                             .is_some_and(|i| i.noalias_mut_params.contains(pname))
-                    {
-                        attrs.push("noalias".to_string());
+                        {
+                            attrs.push("noalias".to_string());
+                        }
+                        attrs.push("writable".to_string());
                     } else if *mode == ParamMode::Borrow
                         && pty.is_aggregate()
                         && opt_info
@@ -4078,6 +4090,7 @@ declare void @llvm.assume(i1)"#
             },
             expected_ty: None,
             mock_builders: HashMap::new(),
+            coalesced_array_bounds: HashMap::new(),
         };
 
         // Bind `self` inside impl methods (works for both structs AND primitive/builtin trait impls!)
@@ -5975,6 +5988,9 @@ declare void @llvm.assume(i1)"#
                     let rlt = fctx.ret_ty.llvm_name(self.opts.target);
                     writeln!(self.body_ir, "  store {rlt} zeroinitializer, ptr %_ret").unwrap();
                 }
+            } else {
+                let rlt = fctx.ret_ty.llvm_name(self.opts.target);
+                writeln!(self.body_ir, "  store {rlt} zeroinitializer, ptr %_ret").unwrap();
             }
             None
         } else if matches!(fctx.ret_ty, CgTy::Void) {
@@ -7932,6 +7948,7 @@ declare void @llvm.assume(i1)"#
             subst: fctx.subst.clone(),
             expected_ty: None,
             mock_builders: HashMap::new(),
+            coalesced_array_bounds: HashMap::new(),
         };
 
         let local_idx_ptr = self.fresh_tmp();
@@ -8261,7 +8278,7 @@ declare void @llvm.assume(i1)"#
                 let gep = self.fresh_tmp();
                 writeln!(
                     self.body_ir,
-                    "  {gep} = getelementptr inbounds %struct.{owner}, ptr {self_ptr}, i32 0, i32 {lidx}"
+                    "  {gep} = getelementptr inbounds nuw %struct.{owner}, ptr {self_ptr}, i32 0, i32 {lidx}"
                 )
                 .unwrap();
                 Some((gep, fty.clone()))
@@ -8286,7 +8303,7 @@ declare void @llvm.assume(i1)"#
                     let gep = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  {gep} = getelementptr inbounds %struct.{sname}, ptr {bptr}, i32 0, i32 {lidx}"
+                        "  {gep} = getelementptr inbounds nuw %struct.{sname}, ptr {bptr}, i32 0, i32 {lidx}"
                     )
                     .unwrap();
                     return Some((gep, fty.clone()));
@@ -8300,12 +8317,41 @@ declare void @llvm.assume(i1)"#
                 ) {
                     return None;
                 }
+                if !fctx.coalesced_array_bounds.is_empty() {
+                    if let Some((arr_name, base_var, off)) = Self::extract_array_base_offset(expr) {
+                        if let Some(cb) = fctx
+                            .coalesced_array_bounds
+                            .get(&(arr_name.to_string(), base_var.to_string()))
+                            .cloned()
+                        {
+                            if off <= cb.max_k {
+                                if let Some(slot) = fctx.locals.get(arr_name) {
+                                    if let CgTy::DmArray(elem) = slot.ty.clone() {
+                                        if off == 0 {
+                                            return Some((cb.base_elem_ptr, *elem));
+                                        }
+                                        let sz = self.opts.target.size_ty();
+                                        let eptr = self.fresh_tmp();
+                                        writeln!(
+                                            self.body_ir,
+                                            "  {eptr} = getelementptr inbounds nuw {}, ptr {}, {sz} {off}",
+                                            cb.elem_ll, cb.base_elem_ptr
+                                        )
+                                        .unwrap();
+                                        return Some((eptr, *elem));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let (bptr, bty) = self.emit_lvalue_ptr(base, fctx)?;
                 let idx_val = self.emit_expr(index, fctx);
                 match bty {
                     CgTy::FixedArray(elem, n) => {
                         let iv = self.coerce_val(idx_val, &CgTy::I64);
-                        if !fctx.is_verified || self.opts.runtime_contracts {
+                        let checked = !fctx.is_verified || self.opts.runtime_contracts;
+                        if checked {
                             let in_bounds = self.fresh_tmp();
                             let ok_lbl = self.fresh_lbl("fa_ok");
                             let oob_lbl = self.fresh_lbl("fa_oob");
@@ -8330,9 +8376,10 @@ declare void @llvm.assume(i1)"#
                         }
                         let gep = self.fresh_tmp();
                         let lt = elem.llvm_slot_name(self.opts.target);
+                        let nuw = if checked { " nuw" } else { "" };
                         writeln!(
                             self.body_ir,
-                            "  {gep} = getelementptr inbounds [{n} x {lt}], ptr {bptr}, i64 0, i64 {}",
+                            "  {gep} = getelementptr inbounds{nuw} [{n} x {lt}], ptr {bptr}, i64 0, i64 {}",
                             iv.reg
                         )
                         .unwrap();
@@ -9311,8 +9358,12 @@ declare void @llvm.assume(i1)"#
                         return self.emit_binop(*op, lv, rv);
                     }
                 }
+                let did_coalesce = self.try_precheck_coalesced_array_bounds(expr, fctx);
                 let lv = self.emit_expr(left, fctx);
                 let rv = self.emit_expr(right, fctx);
+                if did_coalesce {
+                    fctx.coalesced_array_bounds.clear();
+                }
                 if fctx.saturating_mode && matches!(op, BinOp::Add | BinOp::Sub) {
                     if let Some(sat_val) = self.try_emit_saturating_binop(*op, &lv, &rv) {
                         return sat_val;
@@ -9320,6 +9371,34 @@ declare void @llvm.assume(i1)"#
                 }
                 if matches!(op, BinOp::Div | BinOp::Rem) {
                     self.emit_verified_div_assumes(&lv, &rv, fctx);
+                }
+                if *op == BinOp::BitOr
+                    && lv.ty.is_int()
+                    && rv.ty.is_int()
+                    && !matches!(lv.ty, CgTy::I1)
+                    && !matches!(rv.ty, CgTy::I1)
+                {
+                    let common = Self::common_int_ty(*op, &lv.ty, &rv.ty);
+                    let bits = common.int_bits();
+                    if bits > 1 && bits <= 128 {
+                        let l_mask = self.expr_possible_one_bits(left, bits, fctx)
+                            & Self::cgty_possible_one_bits(&lv.ty, bits);
+                        let r_mask = self.expr_possible_one_bits(right, bits, fctx)
+                            & Self::cgty_possible_one_bits(&rv.ty, bits);
+                        if (l_mask & r_mask) == 0 {
+                            let l = self.coerce_val(lv, &common);
+                            let r = self.coerce_val(rv, &common);
+                            let lt = common.llvm_name(self.opts.target);
+                            let t = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {t} = or disjoint {lt} {}, {}",
+                                l.reg, r.reg
+                            )
+                            .unwrap();
+                            return Val { reg: t, ty: common };
+                        }
+                    }
                 }
                 if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
                     && fctx.is_verified
@@ -14556,6 +14635,7 @@ declare void @llvm.assume(i1)"#
                     subst: fctx.subst.clone(),
                     expected_ty: if has_res { Some(res_ty.clone()) } else { None },
                     mock_builders: HashMap::new(),
+            coalesced_array_bounds: HashMap::new(),
                 };
                 let mut arm_val = Val {
                     reg: "0".to_string(),
@@ -15898,6 +15978,7 @@ declare void @llvm.assume(i1)"#
             subst: outer_fctx.subst.clone(),
             expected_ty: None,
             mock_builders: HashMap::new(),
+            coalesced_array_bounds: HashMap::new(),
         };
 
         for (pname, pty) in params.iter().zip(param_cgtys.iter()) {
@@ -19430,7 +19511,7 @@ declare void @llvm.assume(i1)"#
         let oob_lbl = self.fresh_lbl("str_oob");
         writeln!(
             self.body_ir,
-            "  {len_gep} = getelementptr inbounds %DmStr, ptr {sv_ptr}, i32 0, i32 1"
+            "  {len_gep} = getelementptr inbounds nuw %DmStr, ptr {sv_ptr}, i32 0, i32 1"
         )
         .unwrap();
         writeln!(
@@ -19466,7 +19547,7 @@ declare void @llvm.assume(i1)"#
         .unwrap();
         writeln!(
             self.body_ir,
-            "  {bptr} = getelementptr inbounds i8, ptr {data_ptr}, {sz} {iv_reg}"
+            "  {bptr} = getelementptr inbounds nuw i8, ptr {data_ptr}, {sz} {iv_reg}"
         )
         .unwrap();
         writeln!(
@@ -19478,6 +19559,394 @@ declare void @llvm.assume(i1)"#
             reg: bval,
             ty: CgTy::U8,
         }
+    }
+
+    fn cgty_possible_one_bits(ty: &CgTy, bits: u32) -> u128 {
+        let width_mask = if bits >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << bits) - 1
+        };
+        match ty {
+            CgTy::I1 => 1 & width_mask,
+            CgTy::U8 => 0xFF & width_mask,
+            CgTy::U16 => 0xFFFF & width_mask,
+            CgTy::U32 => 0xFFFF_FFFF & width_mask,
+            CgTy::U64 => (u64::MAX as u128) & width_mask,
+            _ => width_mask,
+        }
+    }
+
+    fn expr_possible_one_bits(&self, expr: &Expr, bits: u32, fctx: &FnEmitCtx) -> u128 {
+        let width_mask = if bits >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << bits) - 1
+        };
+        match &expr.kind {
+            ExprKind::IntLit(raw) => {
+                parse_int_literal_u128(raw).map(|v| v & width_mask).unwrap_or(width_mask)
+            }
+            ExprKind::CharLit(c) => (*c as u128) & width_mask,
+            ExprKind::BoolLit(_) => 1 & width_mask,
+            ExprKind::Ident(name) => fctx
+                .locals
+                .get(name)
+                .map(|s| Self::cgty_possible_one_bits(&s.ty, bits))
+                .unwrap_or(width_mask),
+            ExprKind::Index { base, .. } => match self.infer_lvalue_cgty(base, fctx) {
+                Some(CgTy::DmArray(elem) | CgTy::FixedArray(elem, _)) => {
+                    Self::cgty_possible_one_bits(&elem, bits)
+                }
+                Some(CgTy::DmStr | CgTy::DmBytes | CgTy::DmString) => 0xFF & width_mask,
+                _ => width_mask,
+            },
+            ExprKind::FieldAccess {
+                base,
+                field,
+                safe_nav: false,
+            } => match field.as_str() {
+                "to_u8" => self.expr_possible_one_bits(base, bits, fctx) & 0xFF & width_mask,
+                "to_u16" => self.expr_possible_one_bits(base, bits, fctx) & 0xFFFF & width_mask,
+                "to_u32" => {
+                    self.expr_possible_one_bits(base, bits, fctx) & 0xFFFF_FFFF & width_mask
+                }
+                "to_u64" | "to_i64" | "to_i32" | "to_usize" | "to_isize" => {
+                    self.expr_possible_one_bits(base, bits, fctx)
+                }
+                _ => width_mask,
+            },
+            ExprKind::Call {
+                callee,
+                args,
+                block: None,
+                ..
+            } if args.is_empty() => {
+                if let ExprKind::FieldAccess {
+                    base,
+                    field,
+                    safe_nav: false,
+                } = &callee.kind
+                {
+                    match field.as_str() {
+                        "to_u8" => {
+                            self.expr_possible_one_bits(base, bits, fctx) & 0xFF & width_mask
+                        }
+                        "to_u16" => {
+                            self.expr_possible_one_bits(base, bits, fctx) & 0xFFFF & width_mask
+                        }
+                        "to_u32" => {
+                            self.expr_possible_one_bits(base, bits, fctx)
+                                & 0xFFFF_FFFF
+                                & width_mask
+                        }
+                        "to_u64" | "to_i64" | "to_i32" | "to_usize" | "to_isize" => {
+                            self.expr_possible_one_bits(base, bits, fctx)
+                        }
+                        _ => width_mask,
+                    }
+                } else {
+                    width_mask
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::BitAnd,
+                left,
+                right,
+            } => {
+                self.expr_possible_one_bits(left, bits, fctx)
+                    & self.expr_possible_one_bits(right, bits, fctx)
+            }
+            ExprKind::Binary {
+                op: BinOp::BitOr | BinOp::BitXor,
+                left,
+                right,
+            } => {
+                self.expr_possible_one_bits(left, bits, fctx)
+                    | self.expr_possible_one_bits(right, bits, fctx)
+            }
+            ExprKind::Binary {
+                op: BinOp::Shl,
+                left,
+                right,
+            } => {
+                if let ExprKind::IntLit(raw) = &right.kind {
+                    if let Some(k) = parse_int_literal_u128(raw) {
+                        if k < bits as u128 {
+                            return (self.expr_possible_one_bits(left, bits, fctx) << k)
+                                & width_mask;
+                        }
+                    }
+                }
+                width_mask
+            }
+            ExprKind::Binary {
+                op: BinOp::Shr,
+                left,
+                right,
+            } => {
+                if let ExprKind::IntLit(raw) = &right.kind {
+                    if let Some(k) = parse_int_literal_u128(raw) {
+                        if k < bits as u128 {
+                            let lmask = self.expr_possible_one_bits(left, bits, fctx);
+                            let sign_bit = 1u128 << (bits - 1);
+                            if (lmask & sign_bit) == 0 {
+                                return lmask >> k;
+                            }
+                        }
+                    }
+                }
+                width_mask
+            }
+            _ => width_mask,
+        }
+    }
+
+    fn extract_array_base_offset(expr: &Expr) -> Option<(&str, &str, u64)> {
+        let ExprKind::Index { base, index } = &expr.kind else {
+            return None;
+        };
+        let ExprKind::Ident(arr_name) = &base.kind else {
+            return None;
+        };
+        match &index.kind {
+            ExprKind::Ident(base_var) => Some((arr_name.as_str(), base_var.as_str(), 0)),
+            ExprKind::Binary {
+                op: BinOp::Add,
+                left,
+                right,
+            } => match (&left.kind, &right.kind) {
+                (ExprKind::Ident(base_var), ExprKind::IntLit(raw))
+                | (ExprKind::IntLit(raw), ExprKind::Ident(base_var)) => {
+                    let k = parse_int_literal(raw)?;
+                    if (0..=1024).contains(&k) {
+                        Some((arr_name.as_str(), base_var.as_str(), k as u64))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn collect_straight_line_array_offsets<'a>(
+        expr: &'a Expr,
+        out: &mut HashMap<(&'a str, &'a str), (usize, u64)>,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::CharLit(_)
+            | ExprKind::Ident(_) => true,
+            ExprKind::Unary {
+                op: UnaryOp::Neg | UnaryOp::Not,
+                expr: inner,
+            } => Self::collect_straight_line_array_offsets(inner, out),
+            ExprKind::Binary { op, left, right }
+                if !matches!(
+                    op,
+                    BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Coalesce | BinOp::In
+                ) =>
+            {
+                Self::collect_straight_line_array_offsets(left, out)
+                    && Self::collect_straight_line_array_offsets(right, out)
+            }
+            ExprKind::FieldAccess {
+                base,
+                field,
+                safe_nav: false,
+            } if matches!(
+                field.as_str(),
+                "to_u8"
+                    | "to_u16"
+                    | "to_u32"
+                    | "to_u64"
+                    | "to_i8"
+                    | "to_i16"
+                    | "to_i32"
+                    | "to_i64"
+                    | "to_usize"
+                    | "to_isize"
+            ) =>
+            {
+                Self::collect_straight_line_array_offsets(base, out)
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                block: None,
+                ..
+            } if args.is_empty() => {
+                if let ExprKind::FieldAccess {
+                    base,
+                    field,
+                    safe_nav: false,
+                } = &callee.kind
+                {
+                    if matches!(
+                        field.as_str(),
+                        "to_u8"
+                            | "to_u16"
+                            | "to_u32"
+                            | "to_u64"
+                            | "to_i8"
+                            | "to_i16"
+                            | "to_i32"
+                            | "to_i64"
+                            | "to_usize"
+                            | "to_isize"
+                    ) {
+                        Self::collect_straight_line_array_offsets(base, out)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            ExprKind::Index { base, index } => {
+                if let Some((arr, bvar, off)) = Self::extract_array_base_offset(expr) {
+                    let entry = out.entry((arr, bvar)).or_insert((0, 0));
+                    entry.0 += 1;
+                    if off > entry.1 {
+                        entry.1 = off;
+                    }
+                    true
+                } else {
+                    Self::collect_straight_line_array_offsets(base, out)
+                        && Self::collect_straight_line_array_offsets(index, out)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn try_precheck_coalesced_array_bounds(
+        &mut self,
+        expr: &Expr,
+        fctx: &mut FnEmitCtx,
+    ) -> bool {
+        if !fctx.coalesced_array_bounds.is_empty() {
+            return false;
+        }
+        let mut counts: HashMap<(&str, &str), (usize, u64)> = HashMap::new();
+        if !Self::collect_straight_line_array_offsets(expr, &mut counts) {
+            return false;
+        }
+        let mut candidates: Vec<(String, String, u64)> = counts
+            .into_iter()
+            .filter_map(|((arr, bvar), (cnt, max_k))| {
+                if cnt >= 2 && max_k > 0 {
+                    Some((arr.to_string(), bvar.to_string(), max_k))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        candidates.sort();
+        let sz = self.opts.target.size_ty();
+        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+        let len_range = self.nonneg_size_range_md();
+        let likely_md = self.likely_branch_md();
+        let mut inserted = false;
+        for (arr_name, base_var, max_k) in candidates {
+            let Some(arr_slot) = fctx.locals.get(&arr_name).cloned() else {
+                continue;
+            };
+            let CgTy::DmArray(elem) = arr_slot.ty else {
+                continue;
+            };
+            if !self.can_direct_gep_array_elem_checked(&elem) {
+                continue;
+            }
+            let Some(base_slot) = fctx.locals.get(&base_var).cloned() else {
+                continue;
+            };
+            if !matches!(
+                base_slot.ty,
+                CgTy::I64 | CgTy::U64 | CgTy::I32 | CgTy::U32
+            ) {
+                continue;
+            }
+            let base_val = self.load_slot(&base_slot);
+            let base_sz = self.coerce_size(base_val);
+            let len_gep = self.fresh_tmp();
+            let len_val = self.fresh_tmp();
+            let sum = self.fresh_tmp();
+            let no_wrap = self.fresh_tmp();
+            let in_bounds = self.fresh_tmp();
+            let ok = self.fresh_tmp();
+            let ok_lbl = self.fresh_lbl("arr_coal_ok");
+            let oob_lbl = self.fresh_lbl("arr_coal_oob");
+            writeln!(
+                self.body_ir,
+                "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 1",
+                arr_slot.ptr
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {sum} = add {sz} {}, {max_k}", base_sz.reg).unwrap();
+            writeln!(
+                self.body_ir,
+                "  {no_wrap} = icmp uge {sz} {sum}, {}",
+                base_sz.reg
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {in_bounds} = icmp ult {sz} {sum}, {len_val}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {ok} = and i1 {no_wrap}, {in_bounds}").unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {ok}, label %{ok_lbl}, label %{oob_lbl}, !prof !{likely_md}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "{oob_lbl}:").unwrap();
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_array_oob_abort({sz} {sum}, {sz} {len_val})"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  unreachable").unwrap();
+            writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+            let data_ptr = self.fresh_tmp();
+            let base_elem_ptr = self.fresh_tmp();
+            let elem_ll = elem.llvm_slot_name(self.opts.target);
+            writeln!(
+                self.body_ir,
+                "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                arr_slot.ptr
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  {base_elem_ptr} = getelementptr inbounds nuw {elem_ll}, ptr {data_ptr}, {sz} {}",
+                base_sz.reg
+            )
+            .unwrap();
+            fctx.coalesced_array_bounds.insert(
+                (arr_name, base_var),
+                CoalescedArrayBounds {
+                    base_elem_ptr,
+                    elem_ll,
+                    max_k,
+                },
+            );
+            inserted = true;
+        }
+        inserted
     }
 
     fn emit_array_checked_gep(&mut self, arr_ptr: &str, iv_reg: &str, elem: &CgTy) -> String {
@@ -19492,7 +19961,7 @@ declare void @llvm.assume(i1)"#
         let oob_lbl = self.fresh_lbl("arr_oob");
         writeln!(
             self.body_ir,
-            "  {len_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 1"
+            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 1"
         )
         .unwrap();
         writeln!(
@@ -19528,7 +19997,7 @@ declare void @llvm.assume(i1)"#
         .unwrap();
         writeln!(
             self.body_ir,
-            "  {eptr} = getelementptr inbounds {elem_ll}, ptr {data_ptr}, {sz} {iv_reg}"
+            "  {eptr} = getelementptr inbounds nuw {elem_ll}, ptr {data_ptr}, {sz} {iv_reg}"
         )
         .unwrap();
         eptr
@@ -19544,7 +20013,7 @@ declare void @llvm.assume(i1)"#
         let len_val = self.fresh_tmp();
         writeln!(
             self.body_ir,
-            "  {data_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 0"
+            "  {data_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 0"
         )
         .unwrap();
         writeln!(
@@ -19554,7 +20023,7 @@ declare void @llvm.assume(i1)"#
         .unwrap();
         writeln!(
             self.body_ir,
-            "  {len_gep} = getelementptr inbounds %DmArray, ptr {arr_ptr}, i32 0, i32 1"
+            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr_ptr}, i32 0, i32 1"
         )
         .unwrap();
         writeln!(
@@ -20672,7 +21141,7 @@ declare void @llvm.assume(i1)"#
         let tag = self.fresh_tmp();
         writeln!(
             self.body_ir,
-            "  {gep} = getelementptr inbounds {agg_ll}, ptr {ptr}, i32 0, i32 0"
+            "  {gep} = getelementptr inbounds nuw {agg_ll}, ptr {ptr}, i32 0, i32 0"
         )
         .unwrap();
         writeln!(self.body_ir, "  {tag} = load i8, ptr {gep}").unwrap();
@@ -20689,7 +21158,7 @@ declare void @llvm.assume(i1)"#
         let gep = self.fresh_tmp();
         writeln!(
             self.body_ir,
-            "  {gep} = getelementptr inbounds {agg_ll}, ptr {ptr}, i32 0, i32 {field_idx}"
+            "  {gep} = getelementptr inbounds nuw {agg_ll}, ptr {ptr}, i32 0, i32 {field_idx}"
         )
         .unwrap();
         self.load_slot(&LocalSlot {
@@ -21285,6 +21754,9 @@ declare void @llvm.assume(i1)"#
         else_branch: Option<&[Stmt]>,
         fctx: &mut FnEmitCtx,
     ) -> Val {
+        if let Some(v) = self.try_emit_if_switch(cond, then_branch, elsifs, else_branch, fctx) {
+            return v;
+        }
         let saved_exp_for_view = fctx.expected_ty.clone();
         if !matches!(saved_exp_for_view, Some(CgTy::DmString))
             && else_branch.is_some()
@@ -21734,6 +22206,7 @@ declare void @llvm.assume(i1)"#
             subst: fctx.subst.clone(),
             expected_ty: None,
             mock_builders: HashMap::new(),
+            coalesced_array_bounds: HashMap::new(),
         };
 
         for (i, (cname, slot)) in captures.iter().enumerate() {
@@ -22164,9 +22637,14 @@ declare void @llvm.assume(i1)"#
             CgTy::PayloadEnum(ename) => {
                 let tgep = self.fresh_tmp();
                 let tag = self.fresh_tmp();
+                let nuw = if self.opts.opt_level != OptLevel::O0 {
+                    " nuw"
+                } else {
+                    ""
+                };
                 writeln!(
                     self.body_ir,
-                    "  {tgep} = getelementptr inbounds %enum.{ename}, ptr {}, i32 0, i32 0",
+                    "  {tgep} = getelementptr inbounds{nuw} %enum.{ename}, ptr {}, i32 0, i32 0",
                     sv.reg
                 )
                 .unwrap();
@@ -22175,6 +22653,16 @@ declare void @llvm.assume(i1)"#
             }
             _ => None,
         };
+
+        if let Some(sw_val) = self.try_emit_match_switch(
+            &sv,
+            hoisted_tag_i32.as_deref(),
+            arms,
+            saved_exp_for_view.clone(),
+            fctx,
+        ) {
+            return sw_val;
+        }
 
         for (i, arm) in arms.iter().enumerate() {
             let arm_lbl = self.fresh_lbl(&format!("match_arm{i}"));
@@ -22327,6 +22815,582 @@ declare void @llvm.assume(i1)"#
                 reg: "0".to_string(),
                 ty: CgTy::Void,
             }
+        }
+    }
+
+    fn switch_scrutinee_int_info(&self, ty: &CgTy) -> Option<(u32, &'static str)> {
+        match ty {
+            CgTy::I8 | CgTy::U8 => Some((8, "i8")),
+            CgTy::I16 | CgTy::U16 => Some((16, "i16")),
+            CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::Enum(_) | CgTy::PayloadEnum(_) => {
+                Some((32, "i32"))
+            }
+            CgTy::I64 | CgTy::U64 => Some((64, "i64")),
+            _ => None,
+        }
+    }
+
+    fn eval_switch_const_expr(&self, expr: &Expr) -> Option<i128> {
+        match &expr.kind {
+            ExprKind::IntLit(raw) => parse_int_literal_i128(raw),
+            ExprKind::CharLit(c) => Some(*c as i128),
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => self.eval_switch_const_expr(inner)?.checked_neg(),
+            ExprKind::Ident(name) => self.consts.get(name).map(|&v| v as i128),
+            _ => None,
+        }
+    }
+
+    fn mask_switch_val(v: i128, bits: u32) -> u64 {
+        match bits {
+            8 => (v as u8) as u64,
+            16 => (v as u16) as u64,
+            32 => (v as u32) as u64,
+            _ => v as u64,
+        }
+    }
+
+    fn fmt_switch_val(masked: u64, bits: u32) -> String {
+        match bits {
+            8 | 16 | 32 => masked.to_string(),
+            _ => (masked as i64).to_string(),
+        }
+    }
+
+    fn extract_match_switch_arm(
+        &self,
+        pat: &Pattern,
+        scrut_ty: &CgTy,
+        out: &mut Vec<i128>,
+    ) -> Result<bool, ()> {
+        match pat {
+            Pattern::Wildcard => Ok(true),
+            Pattern::Ident(name) => {
+                if self.is_const_name(name) {
+                    if let Some(&cval) = self.consts.get(name) {
+                        out.push(cval as i128);
+                        Ok(false)
+                    } else {
+                        Err(())
+                    }
+                } else {
+                    Ok(true)
+                }
+            }
+            Pattern::Literal(le) => {
+                if matches!(le.kind, ExprKind::Nil) {
+                    return Err(());
+                }
+                let v = self.eval_switch_const_expr(le).ok_or(())?;
+                out.push(v);
+                Ok(false)
+            }
+            Pattern::Variant { path, args } => {
+                let vname = path.last().map(|s| s.as_str()).unwrap_or("");
+                match scrut_ty {
+                    CgTy::Enum(ename) => {
+                        if let Some(&tag) = self.enums.get(ename).and_then(|m| m.get(vname)) {
+                            out.push(tag as i128);
+                            Ok(false)
+                        } else if path.len() == 1 && args.is_empty() {
+                            let &cval = self.consts.get(vname).ok_or(())?;
+                            out.push(cval as i128);
+                            Ok(false)
+                        } else {
+                            Err(())
+                        }
+                    }
+                    CgTy::PayloadEnum(ename) => {
+                        if args.iter().any(|p| self.pattern_needs_match_check(p)) {
+                            return Err(());
+                        }
+                        let &(vtag, _) = self
+                            .payload_enums
+                            .get(ename)
+                            .and_then(|l| l.variants.get(vname))
+                            .ok_or(())?;
+                        out.push(vtag as i128);
+                        Ok(false)
+                    }
+                    _ => {
+                        if path.len() == 1 && args.is_empty() {
+                            let &cval = self.consts.get(vname).ok_or(())?;
+                            out.push(cval as i128);
+                            Ok(false)
+                        } else {
+                            Err(())
+                        }
+                    }
+                }
+            }
+            Pattern::Or(pats) => {
+                if pats.is_empty() {
+                    return Err(());
+                }
+                for sp in pats {
+                    if self.extract_match_switch_arm(sp, scrut_ty, out)? {
+                        return Err(());
+                    }
+                }
+                Ok(false)
+            }
+            Pattern::Range { .. } | Pattern::Tuple(_) => Err(()),
+        }
+    }
+
+    fn try_emit_match_switch(
+        &mut self,
+        sv: &Val,
+        hoisted_tag_i32: Option<&str>,
+        arms: &[MatchArm],
+        saved_exp_for_view: Option<CgTy>,
+        fctx: &mut FnEmitCtx,
+    ) -> Option<Val> {
+        let (bits, ll_ty) = self.switch_scrutinee_int_info(&sv.ty)?;
+        let scrut_reg = match &sv.ty {
+            CgTy::PayloadEnum(_) => hoisted_tag_i32?,
+            _ => sv.reg.as_str(),
+        };
+
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut switch_cases: Vec<(u64, usize)> = Vec::new();
+        let mut arm_has_case: Vec<bool> = vec![false; arms.len()];
+        let mut default_arm_idx: Option<usize> = None;
+
+        for (i, arm) in arms.iter().enumerate() {
+            if default_arm_idx.is_some() {
+                break;
+            }
+            let mut vals = Vec::new();
+            match self.extract_match_switch_arm(&arm.pattern, &sv.ty, &mut vals) {
+                Ok(true) => {
+                    default_arm_idx = Some(i);
+                }
+                Ok(false) => {
+                    for v in vals {
+                        let masked = Self::mask_switch_val(v, bits);
+                        if seen.insert(masked) {
+                            switch_cases.push((masked, i));
+                            arm_has_case[i] = true;
+                        }
+                    }
+                }
+                Err(()) => return None,
+            }
+        }
+
+        if switch_cases.len() < 2 {
+            return None;
+        }
+
+        let merge_lbl = self.fresh_lbl("match_end");
+        let arm_lbls: Vec<String> = (0..arms.len())
+            .map(|i| self.fresh_lbl(&format!("match_sw_arm{i}")))
+            .collect();
+        let default_lbl = match default_arm_idx {
+            Some(idx) => arm_lbls[idx].clone(),
+            None => merge_lbl.clone(),
+        };
+
+        writeln!(
+            self.body_ir,
+            "  switch {ll_ty} {scrut_reg}, label %{default_lbl} ["
+        )
+        .unwrap();
+        for &(masked, arm_idx) in &switch_cases {
+            let vstr = Self::fmt_switch_val(masked, bits);
+            writeln!(
+                self.body_ir,
+                "    {ll_ty} {vstr}, label %{}",
+                arm_lbls[arm_idx]
+            )
+            .unwrap();
+        }
+        writeln!(self.body_ir, "  ]").unwrap();
+
+        let mut res_slot: Option<LocalSlot> = None;
+        let mut any_arm_fell_through = false;
+        let mut untyped_none_flag: Option<String> = None;
+        let mut view_downgrade: Option<(String, LocalSlot)> = None;
+
+        for (i, arm) in arms.iter().enumerate() {
+            let is_default = default_arm_idx == Some(i);
+            if !arm_has_case[i] && !is_default {
+                continue;
+            }
+            writeln!(self.body_ir, "{}:", arm_lbls[i]).unwrap();
+            fctx.terminated = false;
+            let mut saved_binds = Vec::new();
+            self.bind_runtime_pattern_inner(&arm.pattern, sv.clone(), fctx, &mut saved_binds, true);
+
+            let mut aval = self.emit_branch_stmts(&arm.body, fctx);
+            Self::restore_pattern_bindings(fctx, saved_binds);
+            if !fctx.terminated {
+                if let Some(exp) = fctx.expected_ty.clone() {
+                    if !matches!(exp, CgTy::Void)
+                        && !matches!(aval.ty, CgTy::Void)
+                        && (matches!(exp, CgTy::Option(_) | CgTy::Result(_, _))
+                            || matches!(aval.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes)
+                                && matches!(exp, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes))
+                    {
+                        aval = self.coerce_val(aval, &exp);
+                    }
+                } else if matches!(aval.ty, CgTy::DmString)
+                    && matches!(fctx.ret_ty, CgTy::DmStr | CgTy::DmBytes)
+                {
+                    aval = self.string_to_str(&aval);
+                }
+                let is_untyped_none =
+                    matches!(&aval.ty, CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Void));
+                if is_untyped_none && res_slot.is_none() {
+                    let flag = untyped_none_flag.get_or_insert_with(|| {
+                        let f = self.fresh_tmp();
+                        writeln!(self.entry_allocas, "  {f} = alloca i1").unwrap();
+                        writeln!(self.entry_allocas, "  store i1 false, ptr {f}").unwrap();
+                        f
+                    });
+                    writeln!(self.body_ir, "  store i1 true, ptr {flag}").unwrap();
+                } else if !matches!(aval.ty, CgTy::Void) {
+                    if let Some(ref flag) = untyped_none_flag {
+                        writeln!(self.body_ir, "  store i1 false, ptr {flag}").unwrap();
+                    }
+                    if res_slot.is_none() {
+                        let target_ty = if untyped_none_flag.is_some()
+                            && !matches!(aval.ty, CgTy::Option(_))
+                        {
+                            CgTy::Option(Box::new(aval.ty.clone()))
+                        } else {
+                            aval.ty.clone()
+                        };
+                        let c = self.coerce_val(aval, &target_ty);
+                        res_slot = Some(self.alloc_and_init_slot(&c));
+                    } else if let Some(ref rs) = res_slot {
+                        if matches!(rs.ty, CgTy::DmString)
+                            && matches!(aval.ty, CgTy::DmStr)
+                            && !matches!(saved_exp_for_view, Some(CgTy::DmString))
+                        {
+                            let (vflag, vslot) = view_downgrade.get_or_insert_with(|| {
+                                let vf = self.fresh_tmp();
+                                writeln!(self.entry_allocas, "  {vf} = alloca i1").unwrap();
+                                writeln!(self.entry_allocas, "  store i1 false, ptr {vf}").unwrap();
+                                let vs = self.alloc_agg(&CgTy::DmStr);
+                                (
+                                    vf,
+                                    LocalSlot {
+                                        ptr: vs.reg,
+                                        ty: CgTy::DmStr,
+                                    },
+                                )
+                            });
+                            let vslot_ptr = vslot.ptr.clone();
+                            let vflag_name = vflag.clone();
+                            self.store_into_ptr(&vslot_ptr, &aval);
+                            writeln!(self.body_ir, "  store i1 true, ptr {vflag_name}").unwrap();
+                        } else {
+                            let c = self.coerce_val(aval, &rs.ty);
+                            self.store_into_ptr(&rs.ptr, &c);
+                            if let Some((ref vflag, _)) = view_downgrade {
+                                writeln!(self.body_ir, "  store i1 false, ptr {vflag}").unwrap();
+                            }
+                        }
+                    }
+                }
+                any_arm_fell_through = true;
+                writeln!(self.body_ir, "  br label %{merge_lbl}").unwrap();
+            }
+        }
+
+        fctx.expected_ty = saved_exp_for_view;
+        if default_arm_idx.is_some() && !any_arm_fell_through {
+            fctx.terminated = true;
+            return Some(Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            });
+        }
+        fctx.terminated = false;
+        writeln!(self.body_ir, "{merge_lbl}:").unwrap();
+        if let (Some((vflag, vslot)), Some(ref rs)) = (view_downgrade, &res_slot) {
+            let fv = self.fresh_tmp();
+            let conv_lbl = self.fresh_lbl("match_str_to_view");
+            let done_lbl = self.fresh_lbl("match_view_done");
+            writeln!(self.body_ir, "  {fv} = load i1, ptr {vflag}").unwrap();
+            writeln!(self.body_ir, "  store i1 false, ptr {vflag}").unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {fv}, label %{done_lbl}, label %{conv_lbl}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "{conv_lbl}:").unwrap();
+            self.emit_string_to_str_into(&vslot.ptr, &rs.ptr);
+            writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+            writeln!(self.body_ir, "{done_lbl}:").unwrap();
+            return Some(self.load_slot(&vslot));
+        }
+        if let Some(rs) = res_slot {
+            if let Some(flag) = untyped_none_flag {
+                let fv = self.fresh_tmp();
+                let zero_lbl = self.fresh_lbl("match_zero_none");
+                let done_lbl = self.fresh_lbl("match_done_none");
+                writeln!(self.body_ir, "  {fv} = load i1, ptr {flag}").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {fv}, label %{zero_lbl}, label %{done_lbl}"
+                )
+                .unwrap();
+                writeln!(self.body_ir, "{zero_lbl}:").unwrap();
+                let lt = rs.ty.llvm_name(self.opts.target);
+                writeln!(self.body_ir, "  store {lt} zeroinitializer, ptr {}", rs.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                writeln!(self.body_ir, "{done_lbl}:").unwrap();
+            }
+            Some(self.load_slot(&rs))
+        } else if untyped_none_flag.is_some() {
+            Some(self.zero_val(&CgTy::Option(Box::new(CgTy::Void))))
+        } else {
+            Some(Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            })
+        }
+    }
+
+    fn extract_eq_switch_cases<'a>(&self, expr: &'a Expr, out: &mut Vec<i128>) -> Option<&'a str> {
+        match &expr.kind {
+            ExprKind::Binary {
+                op: BinOp::Eq,
+                left,
+                right,
+            } => {
+                if let ExprKind::Ident(var) = &left.kind {
+                    if !self.is_const_name(var) {
+                        let v = self.eval_switch_const_expr(right)?;
+                        out.push(v);
+                        return Some(var.as_str());
+                    }
+                }
+                if let ExprKind::Ident(var) = &right.kind {
+                    if !self.is_const_name(var) {
+                        let v = self.eval_switch_const_expr(left)?;
+                        out.push(v);
+                        return Some(var.as_str());
+                    }
+                }
+                None
+            }
+            ExprKind::Binary {
+                op: BinOp::Or,
+                left,
+                right,
+            } => {
+                let v1 = self.extract_eq_switch_cases(left, out)?;
+                let v2 = self.extract_eq_switch_cases(right, out)?;
+                if v1 == v2 { Some(v1) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    fn try_emit_if_switch(
+        &mut self,
+        cond: &IfCond,
+        then_branch: &[Stmt],
+        elsifs: &[(IfCond, Vec<Stmt>)],
+        else_branch: Option<&[Stmt]>,
+        fctx: &mut FnEmitCtx,
+    ) -> Option<Val> {
+        if elsifs.is_empty() {
+            return None;
+        }
+        let IfCond::Expr(first_expr) = cond else {
+            return None;
+        };
+        let mut branch_vals: Vec<Vec<i128>> = Vec::with_capacity(1 + elsifs.len());
+        let mut first_vals = Vec::new();
+        let scrut_var = self.extract_eq_switch_cases(first_expr, &mut first_vals)?;
+        branch_vals.push(first_vals);
+
+        for (ec, _) in elsifs {
+            let IfCond::Expr(e) = ec else {
+                return None;
+            };
+            let mut vals = Vec::new();
+            let v = self.extract_eq_switch_cases(e, &mut vals)?;
+            if v != scrut_var {
+                return None;
+            }
+            branch_vals.push(vals);
+        }
+
+        let slot = fctx.locals.get(scrut_var)?.clone();
+        if matches!(slot.ty, CgTy::PayloadEnum(_)) {
+            return None;
+        }
+        let (bits, ll_ty) = self.switch_scrutinee_int_info(&slot.ty)?;
+
+        let num_arms = 1 + elsifs.len();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut switch_cases: Vec<(u64, usize)> = Vec::new();
+        let mut arm_has_case: Vec<bool> = vec![false; num_arms];
+        for (i, vals) in branch_vals.iter().enumerate() {
+            for &v in vals {
+                let masked = Self::mask_switch_val(v, bits);
+                if seen.insert(masked) {
+                    switch_cases.push((masked, i));
+                    arm_has_case[i] = true;
+                }
+            }
+        }
+
+        if switch_cases.len() < 3 {
+            return None;
+        }
+
+        let saved_exp_for_view = fctx.expected_ty.clone();
+        if !matches!(saved_exp_for_view, Some(CgTy::DmString))
+            && else_branch.is_some()
+            && (self.stmts_tail_is_dmstr(then_branch, fctx)
+                || elsifs.iter().any(|(_, b)| self.stmts_tail_is_dmstr(b, fctx))
+                || else_branch.is_some_and(|eb| self.stmts_tail_is_dmstr(eb, fctx)))
+        {
+            fctx.expected_ty = Some(CgTy::DmStr);
+        }
+
+        let sv = self.load_slot(&slot);
+        let merge_lbl = self.fresh_lbl("if_sw_merge");
+        let arm_lbls: Vec<String> = (0..num_arms)
+            .map(|i| self.fresh_lbl(&format!("if_sw_arm{i}")))
+            .collect();
+        let else_lbl = else_branch.map(|_| self.fresh_lbl("if_sw_else"));
+        let default_lbl = else_lbl.clone().unwrap_or_else(|| merge_lbl.clone());
+
+        writeln!(
+            self.body_ir,
+            "  switch {ll_ty} {}, label %{default_lbl} [",
+            sv.reg
+        )
+        .unwrap();
+        for &(masked, arm_idx) in &switch_cases {
+            let vstr = Self::fmt_switch_val(masked, bits);
+            writeln!(
+                self.body_ir,
+                "    {ll_ty} {vstr}, label %{}",
+                arm_lbls[arm_idx]
+            )
+            .unwrap();
+        }
+        writeln!(self.body_ir, "  ]").unwrap();
+
+        let mut res_slot: Option<LocalSlot> = None;
+        let mut any_arm_fell_through = false;
+        let mut untyped_none_flag: Option<String> = None;
+
+        let mut emit_arm_body = |this: &mut Self, stmts: &[Stmt], fctx: &mut FnEmitCtx| {
+            fctx.terminated = false;
+            let mut aval = this.emit_branch_stmts(stmts, fctx);
+            if !fctx.terminated {
+                if let Some(exp) = fctx.expected_ty.clone() {
+                    if !matches!(exp, CgTy::Void)
+                        && !matches!(aval.ty, CgTy::Void)
+                        && (matches!(exp, CgTy::Option(_) | CgTy::Result(_, _))
+                            || matches!(aval.ty, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes)
+                                && matches!(exp, CgTy::DmString | CgTy::DmStr | CgTy::DmBytes))
+                    {
+                        aval = this.coerce_val(aval, &exp);
+                    }
+                } else if matches!(aval.ty, CgTy::DmString)
+                    && matches!(fctx.ret_ty, CgTy::DmStr | CgTy::DmBytes)
+                {
+                    aval = this.string_to_str(&aval);
+                } else if matches!(aval.ty, CgTy::DmStr | CgTy::DmBytes)
+                    && matches!(fctx.ret_ty, CgTy::DmString)
+                {
+                    aval = this.coerce_val(aval, &CgTy::DmString);
+                }
+                let is_untyped_none =
+                    matches!(&aval.ty, CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Void));
+                if is_untyped_none && res_slot.is_none() {
+                    let flag = untyped_none_flag.get_or_insert_with(|| {
+                        let f = this.fresh_tmp();
+                        writeln!(this.entry_allocas, "  {f} = alloca i1").unwrap();
+                        writeln!(this.entry_allocas, "  store i1 false, ptr {f}").unwrap();
+                        f
+                    });
+                    writeln!(this.body_ir, "  store i1 true, ptr {flag}").unwrap();
+                } else if !matches!(aval.ty, CgTy::Void) {
+                    if let Some(ref flag) = untyped_none_flag {
+                        writeln!(this.body_ir, "  store i1 false, ptr {flag}").unwrap();
+                    }
+                    if res_slot.is_none() {
+                        let target_ty = if untyped_none_flag.is_some()
+                            && !matches!(aval.ty, CgTy::Option(_))
+                        {
+                            CgTy::Option(Box::new(aval.ty.clone()))
+                        } else {
+                            aval.ty.clone()
+                        };
+                        let c = this.coerce_val(aval, &target_ty);
+                        res_slot = Some(this.alloc_and_init_slot(&c));
+                    } else if let Some(ref rs) = res_slot {
+                        let c = this.coerce_val(aval, &rs.ty);
+                        this.store_into_ptr(&rs.ptr, &c);
+                    }
+                }
+                any_arm_fell_through = true;
+                writeln!(this.body_ir, "  br label %{merge_lbl}").unwrap();
+            }
+        };
+
+        for (i, arm_lbl) in arm_lbls.iter().enumerate() {
+            if !arm_has_case[i] {
+                continue;
+            }
+            writeln!(self.body_ir, "{arm_lbl}:").unwrap();
+            let stmts: &[Stmt] = if i == 0 { then_branch } else { &elsifs[i - 1].1 };
+            emit_arm_body(self, stmts, fctx);
+        }
+        if let (Some(eb), Some(elbl)) = (else_branch, else_lbl) {
+            writeln!(self.body_ir, "{elbl}:").unwrap();
+            emit_arm_body(self, eb, fctx);
+        }
+
+        fctx.expected_ty = saved_exp_for_view;
+        if else_branch.is_some() && !any_arm_fell_through {
+            fctx.terminated = true;
+            return Some(Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            });
+        }
+        fctx.terminated = false;
+        writeln!(self.body_ir, "{merge_lbl}:").unwrap();
+        if let Some(rs) = res_slot {
+            if let Some(flag) = untyped_none_flag {
+                let fv = self.fresh_tmp();
+                let zero_lbl = self.fresh_lbl("if_sw_zero_none");
+                let done_lbl = self.fresh_lbl("if_sw_done_none");
+                writeln!(self.body_ir, "  {fv} = load i1, ptr {flag}").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {fv}, label %{zero_lbl}, label %{done_lbl}"
+                )
+                .unwrap();
+                writeln!(self.body_ir, "{zero_lbl}:").unwrap();
+                let lt = rs.ty.llvm_name(self.opts.target);
+                writeln!(self.body_ir, "  store {lt} zeroinitializer, ptr {}", rs.ptr).unwrap();
+                writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                writeln!(self.body_ir, "{done_lbl}:").unwrap();
+            }
+            Some(self.load_slot(&rs))
+        } else if untyped_none_flag.is_some() {
+            Some(self.zero_val(&CgTy::Option(Box::new(CgTy::Void))))
+        } else {
+            Some(Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            })
         }
     }
 
@@ -22679,7 +23743,7 @@ declare void @llvm.assume(i1)"#
             Val { reg, ty: CgTy::U64 }
         } else {
             let t = self.fresh_tmp();
-            writeln!(self.body_ir, "  {t} = zext i32 {reg} to i64").unwrap();
+            writeln!(self.body_ir, "  {t} = zext nneg i32 {reg} to i64").unwrap();
             Val { reg: t, ty: CgTy::U64 }
         }
     }
@@ -22689,7 +23753,7 @@ declare void @llvm.assume(i1)"#
             Val { reg, ty: CgTy::I64 }
         } else {
             let t = self.fresh_tmp();
-            writeln!(self.body_ir, "  {t} = zext i32 {reg} to i64").unwrap();
+            writeln!(self.body_ir, "  {t} = zext nneg i32 {reg} to i64").unwrap();
             Val { reg: t, ty: CgTy::I64 }
         }
     }
@@ -23102,6 +24166,13 @@ struct YieldTarget {
     caller_inline_ret_stack: Vec<InlineRetFrame>,
 }
 
+#[derive(Clone, Debug)]
+struct CoalescedArrayBounds {
+    base_elem_ptr: String,
+    elem_ll: String,
+    max_k: u64,
+}
+
 struct FnEmitCtx {
     fn_name: String,
     llvm_name: String,
@@ -23129,6 +24200,7 @@ struct FnEmitCtx {
     subst: HashMap<String, CgTy>,
     expected_ty: Option<CgTy>,
     mock_builders: HashMap<String, (String, String)>,
+    coalesced_array_bounds: HashMap<(String, String), CoalescedArrayBounds>,
 }
 
 fn sanitize_sym(name: &str) -> String {
@@ -24370,10 +25442,10 @@ end
         ));
         assert!(ir.contains("memory(read)"));
         assert!(ir.contains(
-            "define internal void @dm_fn_bump_both(ptr noalias noundef nonnull dereferenceable(8) align 8 %arg_a, ptr noalias noundef nonnull dereferenceable(8) align 8 %arg_b)"
+            "define internal void @dm_fn_bump_both(ptr noalias writable noundef nonnull dereferenceable(8) align 8 %arg_a, ptr noalias writable noundef nonnull dereferenceable(8) align 8 %arg_b)"
         ));
         assert!(ir.contains(
-            "define internal void @dm_fn_make_vec(ptr noalias noundef nonnull dereferenceable(16) align 8 %_ret,"
+            "define internal void @dm_fn_make_vec(ptr noalias noundef writable captures(none) initializes((0, 16)) nonnull dereferenceable(16) align 8 %_ret,"
         ));
         // C main stays external
         assert!(ir.contains("define i32 @main(i32 %argc, ptr %argv) #0 {"));
@@ -24412,7 +25484,8 @@ end
         let opts_o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
         let ir_o3 = emit_llvm_ir(&checked, &opts_o3).expect("O3 ir ok");
         assert!(ir_o3.contains("fmul contract double"));
-        assert!(ir_o3.contains("!\"llvm.loop.interleave.count\", i32 4"));
+        assert!(ir_o3.contains("!\"llvm.loop.vectorize.enable\", i1 true"));
+        assert!(!ir_o3.contains("llvm.loop.interleave.count"));
 
         let opts_ofast = CodegenOptions::for_level(OptLevel::Ofast, TargetArch::X86_64);
         let ir_ofast = emit_llvm_ir(&checked, &opts_ofast).expect("Ofast ir ok");
@@ -28322,7 +29395,7 @@ end
         assert!(ir.contains("!\"branch_weights\", i32 2000, i32 1"));
         // P1: captures(none) on DmArray runtime decls + TBAA metadata
         assert!(ir.contains("declare void @dm_rt_array_with_capacity(ptr captures(none), i64, i64) #10"));
-        assert!(ir.contains("declare void @dm_array_push(ptr captures(none), ptr captures(none)) #0"));
+        assert!(ir.contains("declare void @dm_array_push(ptr captures(none), ptr readonly captures(none)) #12"));
         assert!(ir.contains("!\"dm_array_hdr\""));
         assert!(ir.contains("!\"dm_scalar\""));
         // P3: inline push! fast/slow path
@@ -28700,5 +29773,254 @@ end
         // "hi!" -> 'h'(104)+'!'(33)=137; heap -> '0'(48)+'z'(122)=170; ev = 1000000234656
         assert_eq!(out_o0, out_o3);
         assert!(out_o3.ends_with("|137|170|1000000234656"), "got: {out_o3}");
+    }
+
+    #[test]
+    fn perf_wave5_native_switch_for_match_and_elsif_chains() {
+        let src = r##"
+module Wave5SwitchTest
+
+enum Color = Red | Green | Blue | Yellow
+
+enum Op = Add(Int64, Int64) | Sub(Int64, Int64) | Mul(Int64, Int64) | Neg(Int64)
+
+def match_int(x: Int64) -> Int64
+  match x
+  when -1 then 100
+  when 0, 1 then 10
+  when 2 then 20
+  when 3 then 30
+  when _ then 999
+  end
+end
+
+def match_color(c: Color) -> Int64
+  match c
+  when Color::Red then 1
+  when Color::Green then 2
+  when Color::Blue then 3
+  when Color::Yellow then 4
+  end
+end
+
+def eval_op(op: Op) -> Int64
+  match op
+  when Op::Add(a, b) then a + b
+  when Op::Sub(a, b) then a - b
+  when Op::Mul(a, b) then a * b
+  when Op::Neg(a) then 0 - a
+  end
+end
+
+def dispatch_bf(c: UInt8) -> Int64
+  if c == 62_u8
+    1
+  elsif c == 60_u8
+    2
+  elsif c == 43_u8 || c == 45_u8
+    3
+  elsif c == 91_u8
+    4
+  else
+    0
+  end
+end
+
+def main -> Int64
+  a = match_int(-1) + match_int(0) + match_int(1) + match_int(2) + match_int(9)
+  b = match_color(Color::Red) + match_color(Color::Blue) + match_color(Color::Yellow)
+  c = eval_op(Op::Add(3, 4)) + eval_op(Op::Sub(10, 3)) + eval_op(Op::Mul(2, 5)) + eval_op(Op::Neg(4))
+  d = dispatch_bf(62_u8) + dispatch_bf(60_u8) + dispatch_bf(43_u8) + dispatch_bf(45_u8) + dispatch_bf(91_u8) + dispatch_bf(0_u8)
+  puts "#{a}|#{b}|#{c}|#{d}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave5 switch ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir wave5 switch ok");
+
+        assert!(ir.contains("switch i64 "), "expected switch i64 for match_int");
+        assert!(ir.contains("switch i32 "), "expected switch i32 for enums");
+        assert!(ir.contains("switch i8 "), "expected switch i8 for dense if/elsif");
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        assert_eq!(out_o0, "1139|8|20|13");
+        assert_eq!(out_o3, "1139|8|20|13");
+    }
+
+    #[test]
+    fn perf_wave5_llvm23_attrs_poison_flags_and_or_disjoint() {
+        let src = r##"
+module Wave5AttrsFlagsTest
+
+struct Pair
+  a: Int64
+  b: Int64
+end
+
+def make_pair(x: Int64, y: Int64) -> Pair
+  Pair.new(a: x, b: y)
+end
+
+def bump_pair!(mut p: Pair)
+  p.a = p.a + 1
+  p.b = p.b + 2
+end
+
+def pack_hi_lo(hi: Int64, lo: Int64) -> Int64
+  (hi << 16) | (lo & 65535)
+end
+
+def main -> Int64
+  mut p = make_pair(10, 20)
+  bump_pair!(mut p)
+  packed = pack_hi_lo(5, 42)
+  mut arr = Array[Int64].with_capacity(4_u64)
+  arr.push!(p.a)
+  arr.push!(p.b)
+  n = arr.len
+  puts "#{arr[0]}|#{arr[1]}|#{packed}|#{n}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave5 attrs ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir wave5 attrs ok");
+
+        assert!(ir.contains("writable captures(none) initializes((0, 16))"));
+        assert!(ir.contains("ptr noalias writable noundef nonnull dereferenceable(16) align 8 %arg_p"));
+        assert!(ir.contains("attributes #12 = { nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }"));
+        assert!(ir.contains("declare void @dm_array_push(ptr captures(none), ptr readonly captures(none)) #12"));
+        assert!(ir.contains("getelementptr inbounds nuw %struct.Pair,"));
+        assert!(ir.contains("getelementptr inbounds nuw i64,"));
+        assert!(ir.contains("or disjoint i64 "));
+
+        // Verify `zext nneg` on 32-bit target size widening
+        let ir_arm32 = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::Arm32),
+        )
+        .expect("ir arm32 ok");
+        assert!(ir_arm32.contains("zext nneg i32 "));
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        assert_eq!(out_o0, "11|22|327722|2");
+        assert_eq!(out_o3, "11|22|327722|2");
+    }
+
+    #[test]
+    fn perf_wave5_consecutive_bounds_check_coalescing_and_oob_soundness() {
+        let src = r##"
+module Wave5CoalesceTest
+
+def load_u32_le(src: Array[UInt8], pos: Int64) -> UInt32
+  src[pos].to_u32 |
+    (src[pos + 1].to_u32 << 8_u32) |
+    (src[pos + 2].to_u32 << 16_u32) |
+    (src[pos + 3].to_u32 << 24_u32)
+end
+
+def main -> Int64
+  mut buf = Array[UInt8].with_capacity(8_u64)
+  buf.push!(0x78_u8)
+  buf.push!(0x56_u8)
+  buf.push!(0x34_u8)
+  buf.push!(0x12_u8)
+  buf.push!(0xEF_u8)
+  buf.push!(0xCD_u8)
+  buf.push!(0xAB_u8)
+  buf.push!(0x90_u8)
+  v0 = load_u32_le(buf, 0)
+  v1 = load_u32_le(buf, 4)
+  puts "#{v0}|#{v1}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave5 coalesce ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir wave5 coalesce ok");
+
+        // Extract `dm_fn_load_u32_le` body and verify 4 accesses coalesced into 1 OOB check
+        let fn_start = ir
+            .find("@dm_fn_load_u32_le(")
+            .expect("dm_fn_load_u32_le present");
+        let fn_end = ir[fn_start..].find("\n}\n").expect("fn end") + fn_start;
+        let fn_ir = &ir[fn_start..fn_end];
+        assert_eq!(
+            fn_ir.matches("@dm_rt_array_oob_abort(").count(),
+            1,
+            "expected 4 consecutive array accesses to coalesce into 1 bounds check:\n{fn_ir}"
+        );
+        assert!(fn_ir.contains("arr_coal_ok"));
+        assert!(fn_ir.contains("or disjoint i32 "));
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        assert_eq!(out_o0, "305419896|2427178479");
+        assert_eq!(out_o3, "305419896|2427178479");
+
+        // Soundness: real OOB on `arr[len - 1]` + `arr[len - 1 + 1]` MUST still abort at -O3!
+        let oob_src = r##"
+module Wave5CoalesceOobTest
+
+def main -> Int64
+  mut buf = Array[UInt8].with_capacity(4_u64)
+  buf.push!(1_u8)
+  buf.push!(2_u8)
+  buf.push!(3_u8)
+  buf.push!(4_u8)
+  pos = 3
+  v = buf[pos].to_u32 | (buf[pos + 1].to_u32 << 8_u32)
+  puts "#{v}"
+  0
+end
+"##;
+        let checked_oob = check_str(oob_src).expect("typecheck oob ok");
+        let oob_bin =
+            std::env::temp_dir().join(format!("dm_wave5_oob_{}", std::process::id()));
+        let rt_path = resolve_rust_runtime_lib(Some(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        ))
+        .expect("rt lib");
+        let oob_opts = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        compile_to_native(&checked_oob, &oob_opts, &rt_path, &oob_bin, None, None)
+            .expect("compile oob ok");
+        let status = std::process::Command::new(&oob_bin)
+            .output()
+            .expect("run oob bin");
+        let _ = std::fs::remove_file(&oob_bin);
+        assert!(
+            !status.status.success(),
+            "coalesced OOB access at buf[len - 1 + 1] MUST abort!"
+        );
     }
 }

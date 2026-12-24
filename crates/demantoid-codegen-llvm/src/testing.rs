@@ -330,6 +330,7 @@ declare void @free(ptr) #0
             subst: HashMap::new(),
             expected_ty: None,
             mock_builders: HashMap::new(),
+            coalesced_array_bounds: HashMap::new(),
         }
     }
 

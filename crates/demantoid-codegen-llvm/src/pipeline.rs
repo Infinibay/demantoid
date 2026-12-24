@@ -379,11 +379,11 @@ pub fn build_opt_pipeline(level: OptLevel, internalize: bool) -> Option<&'static
         OptLevel::O3 | OptLevel::Ofast => {
             if internalize {
                 Some(
-                    "internalize,default<O3>,ipsccp,function(instcombine<no-verify-fixpoint>,simplifycfg,correlated-propagation,constraint-elimination,loop-mssa(licm),loop(indvars,loop-deletion),loop-distribute,loop-vectorize,slp-vectorizer,vector-combine,tailcallelim,aggressive-instcombine,simplifycfg),globaldce,mergefunc",
+                    "internalize,default<O3>,ipsccp,function(instcombine<no-verify-fixpoint>,simplifycfg<hoist-common-insts;sink-common-insts;speculate-unpredictables>,correlated-propagation,constraint-elimination,loop-mssa(licm),loop(indvars,loop-deletion),loop-distribute,loop-vectorize,slp-vectorizer,vector-combine,tailcallelim,aggressive-instcombine,simplifycfg<hoist-common-insts;sink-common-insts;speculate-unpredictables>),globaldce,mergefunc",
                 )
             } else {
                 Some(
-                    "default<O3>,function(loop-distribute,loop-vectorize,slp-vectorizer,vector-combine,tailcallelim,aggressive-instcombine),globaldce,mergefunc",
+                    "default<O3>,function(loop-distribute,loop-vectorize,slp-vectorizer,vector-combine,tailcallelim,aggressive-instcombine,simplifycfg<hoist-common-insts;sink-common-insts;speculate-unpredictables>),globaldce,mergefunc",
                 )
             }
         }
@@ -697,6 +697,10 @@ pub fn run_llvm_pipeline(
 
         let mut opt_cmd = Command::new("opt");
         opt_cmd.arg(format!("-passes={pass_pipeline}"));
+        if opt_cfg.level.is_aggressive() {
+            opt_cmd.arg("-enable-loop-distribute");
+            opt_cmd.arg("-enable-loop-flatten");
+        }
         if can_internalize && pass_pipeline.starts_with("internalize") {
             opt_cmd.arg("-internalize-public-api-list=main");
         }
