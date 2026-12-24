@@ -625,8 +625,8 @@ end
 "###,
     );
     assert_eq!(out.stdout.trim(), "24");
-    assert_ir_contains(&out.unopt_ir, "define internal void @dm_fn_side_effect", "Unit lowers to void");
-    assert_ir_contains(&out.unopt_ir, "define internal void @dm_fn_explicit_unit", "explicit Unit lowers to void");
+    assert_ir_contains(&out.unopt_ir, "define internal fastcc void @dm_fn_side_effect", "Unit lowers to void");
+    assert_ir_contains(&out.unopt_ir, "define internal fastcc void @dm_fn_explicit_unit", "explicit Unit lowers to void");
 }
 
 // ============================================================================

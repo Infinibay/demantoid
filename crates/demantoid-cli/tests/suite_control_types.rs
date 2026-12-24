@@ -2186,7 +2186,7 @@ end
     );
     let unopt_fn = extract_ir_fn(&art.unopt_ir, "read_regs_sum");
     for idx in 0..4 {
-        let gep = format!("getelementptr inbounds %struct.HardwareRegs, ptr %arg_r, i32 0, i32 {idx}");
+        let gep = format!("getelementptr inbounds nuw %struct.HardwareRegs, ptr %arg_r, i32 0, i32 {idx}");
         assert!(
             unopt_fn.contains(&gep),
             "missing GEP index {idx} in unopt IR:\n{unopt_fn}"
@@ -3286,8 +3286,8 @@ end
     let fn_ir = extract_ir_fn(&art.unopt_ir, "add_into");
     let header = fn_ir.lines().next().unwrap_or("");
     assert!(
-        header.contains("noalias") && header.contains("readonly"),
-        "expected MVS `noalias` on mut param and `readonly` on immutable struct param:\n{header}"
+        header.contains("noalias") && (header.contains("readonly") || header.contains("%struct.Vec2 %arg_src")),
+        "expected MVS `noalias` on mut param and `readonly` or direct-reg on immutable struct param:\n{header}"
     );
 }
 
@@ -4392,13 +4392,13 @@ end
     // Verify codegen emits `tail call` in unopt IR
     let unopt_sum = extract_ir_fn(&art.unopt_ir, "sum_acc");
     assert!(
-        unopt_sum.contains("tail call i64 @dm_fn_sum_acc("),
-        "expected `tail call i64 @dm_fn_sum_acc(` in unopt IR:\n{unopt_sum}"
+        unopt_sum.contains("tail call fastcc i64 @dm_fn_sum_acc("),
+        "expected `tail call fastcc i64 @dm_fn_sum_acc(` in unopt IR:\n{unopt_sum}"
     );
     let unopt_fact = extract_ir_fn(&art.unopt_ir, "fact_acc");
     assert!(
-        unopt_fact.contains("tail call i64 @dm_fn_fact_acc("),
-        "expected `tail call i64 @dm_fn_fact_acc(` in unopt IR:\n{unopt_fact}"
+        unopt_fact.contains("tail call fastcc i64 @dm_fn_fact_acc("),
+        "expected `tail call fastcc i64 @dm_fn_fact_acc(` in unopt IR:\n{unopt_fact}"
     );
 
     // Verify LLVM -O2 eliminates recursive call completely (loop or closed-form)

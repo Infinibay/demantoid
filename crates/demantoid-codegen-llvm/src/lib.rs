@@ -706,6 +706,9 @@ struct LlvmCodegen {
     likely_branch_md_id: Option<usize>,
     tbaa_md_ids: Option<(usize, usize)>,
     nonneg_size_range_md_id: Option<usize>,
+    int_range_md_cache: HashMap<(u32, i128, i128), usize>,
+    address_taken_fn_names: HashSet<String>,
+    no_direct_reg_fns: HashSet<String>,
     outlined_fns: String,
     globals: String,
     body_ir: String,
@@ -859,6 +862,9 @@ impl LlvmCodegen {
             likely_branch_md_id: None,
             tbaa_md_ids: None,
             nonneg_size_range_md_id: None,
+            int_range_md_cache: HashMap::new(),
+            address_taken_fn_names: HashSet::new(),
+            no_direct_reg_fns: HashSet::new(),
             outlined_fns: String::new(),
             globals: String::new(),
             body_ir: String::new(),
@@ -1286,6 +1292,524 @@ impl LlvmCodegen {
             .push(format!("!{id} = !{{{sz} 0, {sz} {min_signed}}}"));
         self.nonneg_size_range_md_id = Some(id);
         id
+    }
+
+    /// Intern an LLVM `!range !{i<bits> lo, i<bits> hi}` metadata node for integer loads.
+    fn int_range_md(&mut self, bits: u32, lo: i128, hi: i128) -> usize {
+        if let Some(&id) = self.int_range_md_cache.get(&(bits, lo, hi)) {
+            return id;
+        }
+        let id = self.next_md_id;
+        self.next_md_id += 1;
+        self.loop_md_nodes
+            .push(format!("!{id} = !{{i{bits} {lo}, i{bits} {hi}}}"));
+        self.int_range_md_cache.insert((bits, lo, hi), id);
+        id
+    }
+
+    /// Emit an LLVM 23 assume with operand bundles (`"nonnull"`, `"align"`, `"dereferenceable"`)
+    /// instead of ephemeral `icmp`/`ptrtoint` chains.
+    fn emit_assume_ptr_bundles(&mut self, ptr: &str, align: usize, deref_bytes: Option<usize>) {
+        if self.opts.opt_level == OptLevel::O0 {
+            return;
+        }
+        let mut bundles: Vec<String> = Vec::with_capacity(3);
+        if align > 1 {
+            bundles.push(format!("\"align\"(ptr {ptr}, i64 {align})"));
+        }
+        bundles.push(format!("\"nonnull\"(ptr {ptr})"));
+        if let Some(sz) = deref_bytes.filter(|&n| n > 0) {
+            bundles.push(format!("\"dereferenceable\"(ptr {ptr}, i64 {sz})"));
+        }
+        writeln!(
+            self.body_ir,
+            "  call void @llvm.assume(i1 true) [{}]",
+            bundles.join(", ")
+        )
+        .unwrap();
+        self.stats.assumes_emitted += 1;
+    }
+
+    /// Returns an interned `!range` metadata ID for a verified struct field integer load
+    /// when `allow_verified_opts` is active and the struct has a verified `invariant` or
+    /// refined field type giving constant bounds.
+    fn struct_field_range_md(
+        &mut self,
+        sname: &str,
+        field: &str,
+        fty: &CgTy,
+        fctx: &FnEmitCtx,
+    ) -> Option<usize> {
+        if !fctx.allow_verified_opts || fctx.in_trusted_block || !fty.is_int() {
+            return None;
+        }
+        let (bits, lo, hi) = self
+            .analysis
+            .struct_field_bounds
+            .get(&(sname.to_string(), field.to_string()))
+            .and_then(|b| b.to_llvm_range())?;
+        if bits != fty.int_bits() {
+            return None;
+        }
+        self.stats.range_attrs_emitted += 1;
+        Some(self.int_range_md(bits, i128::from(lo), i128::from(hi)))
+    }
+
+    /// Attempt to promote a small non-escaping constant-capacity `Array[T]` local onto the
+    /// stack (`alloca [K x elem_ll]`), initializing the `%DmArray` header inline and skipping
+    /// `@dm_rt_array_with_capacity` and `@dm_array_free`.
+    fn try_emit_stack_promoted_array(
+        &mut self,
+        name: &str,
+        value: &Expr,
+        expected_arr_ty: Option<&CgTy>,
+        fctx: &mut FnEmitCtx,
+    ) -> Option<LocalSlot> {
+        if self.opts.opt_level == OptLevel::O0 {
+            return None;
+        }
+        let &cap = fctx.stack_promoted_arrays.get(name)?;
+        if cap == 0 {
+            return None;
+        }
+
+        // Case A: `Array[T].with_capacity(K)`
+        if let ExprKind::Call { callee, args, .. } = &value.kind {
+            if args.len() == 1 {
+                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if field == "with_capacity" {
+                        let elem_ty = match &base.kind {
+                            ExprKind::Call {
+                                callee: inner,
+                                type_args,
+                                ..
+                            } if self
+                                .resolve_type_expr_ident(inner, Some(fctx))
+                                .as_deref()
+                                == Some("Array") =>
+                            {
+                                type_args
+                                    .first()
+                                    .and_then(|a| match a {
+                                        TypeArg::Type(t) => Some(self.lower_type(t, &fctx.subst)),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(CgTy::I64)
+                            }
+                            ExprKind::Ident(n) if n == "Array" => match expected_arr_ty {
+                                Some(CgTy::DmArray(t)) => (**t).clone(),
+                                _ => CgTy::I64,
+                            },
+                            _ => return None,
+                        };
+                        if self.is_droppable(&elem_ty)
+                            || !self.can_direct_gep_array_elem_checked(&elem_ty)
+                        {
+                            return None;
+                        }
+                        let esz = elem_ty
+                            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                            .max(1);
+                        let total_bytes = cap.checked_mul(esz)?;
+                        if total_bytes > 4096 {
+                            return None;
+                        }
+                        let al = elem_ty
+                            .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                            .max(1);
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let sz = self.opts.target.size_ty();
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+
+                        let buf = self.fresh_tmp();
+                        let arr = self.fresh_tmp();
+                        writeln!(
+                            self.entry_allocas,
+                            "  {buf} = alloca [{cap} x {elem_ll}], align {al}"
+                        )
+                        .unwrap();
+                        writeln!(self.entry_allocas, "  {arr} = alloca %DmArray").unwrap();
+
+                        let len_gep = self.fresh_tmp();
+                        let cap_gep = self.fresh_tmp();
+                        let esz_gep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  store ptr {buf}, ptr {arr}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 1"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} 0, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {cap_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 2"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {cap}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {esz_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 3"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {esz}, ptr {esz_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        self.emit_array_init_assumes(&arr, Some(&cap.to_string()));
+                        self.emit_assume_ptr_bundles(&buf, al, Some(total_bytes));
+                        fctx.active_stack_promoted_arrays.insert(name.to_string());
+                        return Some(LocalSlot {
+                            ptr: arr,
+                            ty: CgTy::DmArray(Box::new(elem_ty)),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Case B: Array literal `[e0, e1, ..., e_{K-1}]`
+        if let ExprKind::ArrayLit(elems) = &value.kind {
+            if elems.len() == cap && !elems.iter().any(|e| matches!(e.kind, ExprKind::Spread(_))) {
+                let mut eval_vals = Vec::with_capacity(elems.len());
+                let exp_elem = match expected_arr_ty {
+                    Some(CgTy::DmArray(t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                for e in elems {
+                    let prev = fctx.expected_ty.take();
+                    fctx.expected_ty = exp_elem.clone();
+                    let v = self.emit_expr(e, fctx);
+                    fctx.expected_ty = prev;
+                    eval_vals.push(v);
+                }
+                let elem_ty = exp_elem
+                    .or_else(|| eval_vals.first().map(|v| v.ty.clone()))
+                    .unwrap_or(CgTy::I64);
+                if self.is_droppable(&elem_ty) || !self.can_direct_gep_array_elem_checked(&elem_ty)
+                {
+                    return None;
+                }
+                let esz = elem_ty
+                    .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                let total_bytes = cap.checked_mul(esz)?;
+                if total_bytes > 4096 {
+                    return None;
+                }
+                let al = elem_ty
+                    .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                let sz = self.opts.target.size_ty();
+                let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+
+                let buf = self.fresh_tmp();
+                let arr = self.fresh_tmp();
+                writeln!(
+                    self.entry_allocas,
+                    "  {buf} = alloca [{cap} x {elem_ll}], align {al}"
+                )
+                .unwrap();
+                writeln!(self.entry_allocas, "  {arr} = alloca %DmArray").unwrap();
+
+                for (i, v) in eval_vals.into_iter().enumerate() {
+                    let cv = self.coerce_val(v, &elem_ty);
+                    let egep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {egep} = getelementptr inbounds nuw [{cap} x {elem_ll}], ptr {buf}, i64 0, i64 {i}"
+                    )
+                    .unwrap();
+                    self.store_into_ptr(&egep, &cv);
+                }
+
+                let len_gep = self.fresh_tmp();
+                let cap_gep = self.fresh_tmp();
+                let esz_gep = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  store ptr {buf}, ptr {arr}, !tbaa !{hdr_tbaa}"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 1"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  store {sz} {cap}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {cap_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 2"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  store {sz} {cap}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {esz_gep} = getelementptr inbounds nuw %DmArray, ptr {arr}, i32 0, i32 3"
+                )
+                .unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  store {sz} {esz}, ptr {esz_gep}, !tbaa !{hdr_tbaa}"
+                )
+                .unwrap();
+                self.emit_assume_ptr_bundles(&buf, al, Some(total_bytes));
+                fctx.active_stack_promoted_arrays.insert(name.to_string());
+                return Some(LocalSlot {
+                    ptr: arr,
+                    ty: CgTy::DmArray(Box::new(elem_ty)),
+                });
+            }
+        }
+        None
+    }
+
+    /// Recognize simple `arr.len` field access expression and return `arr` ident name.
+    fn match_arr_len_ident(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::FieldAccess { base, field, .. } if field == "len" => match &base.kind {
+                ExprKind::Ident(n) => Some(n.as_str()),
+                _ => None,
+            },
+            ExprKind::Call { callee, args, .. } if args.is_empty() => {
+                Self::match_arr_len_ident(callee)
+            }
+            _ => None,
+        }
+    }
+
+    /// Extract verified `(arr_name, idx_name)` pairs proven `0 <= idx < arr.len` from
+    /// `requires` contracts on a verified function (`allow_verified_opts`).
+    fn extract_verified_in_bounds(
+        &self,
+        contracts: &[ContractClause],
+        meta: &FnMeta,
+        opt_info: Option<&FnOptInfo>,
+    ) -> HashSet<(String, String)> {
+        let mut nonneg_vars: HashSet<String> = HashSet::new();
+        let mut upper_pairs: Vec<(String, String)> = Vec::new();
+        let mutated = opt_info.map(|i| &i.mutated_params);
+        let param_bounds = opt_info.map(|i| &i.param_bounds);
+
+        for (mode, pname, pty) in &meta.params {
+            if *mode == ParamMode::Mut || mutated.is_some_and(|m| m.contains(pname)) {
+                continue;
+            }
+            if pty.is_unsigned() {
+                nonneg_vars.insert(pname.clone());
+            } else if let Some(b) = param_bounds.and_then(|m| m.get(pname)) {
+                if b.min >= 0 {
+                    nonneg_vars.insert(pname.clone());
+                }
+            }
+        }
+
+        for c in contracts {
+            if !matches!(c.kind, ContractKind::Requires) {
+                continue;
+            }
+            for part in split_conjunctions(&c.expr) {
+                if let ExprKind::Binary { op, left, right } = &part.kind {
+                    match op {
+                        BinOp::Ge => {
+                            if let ExprKind::Ident(v) = &left.kind {
+                                if self.eval_const_i64(right).is_some_and(|k| k >= 0) {
+                                    nonneg_vars.insert(v.clone());
+                                }
+                            }
+                        }
+                        BinOp::Gt => {
+                            if let ExprKind::Ident(v) = &left.kind {
+                                if self.eval_const_i64(right).is_some_and(|k| k >= -1) {
+                                    nonneg_vars.insert(v.clone());
+                                }
+                            } else if let (Some(arr), ExprKind::Ident(idx)) =
+                                (Self::match_arr_len_ident(left), &right.kind)
+                            {
+                                upper_pairs.push((arr.to_string(), idx.clone()));
+                            }
+                        }
+                        BinOp::Le => {
+                            if let ExprKind::Ident(v) = &right.kind {
+                                if self.eval_const_i64(left).is_some_and(|k| k >= 0) {
+                                    nonneg_vars.insert(v.clone());
+                                }
+                            }
+                        }
+                        BinOp::Lt => {
+                            if let ExprKind::Ident(v) = &right.kind {
+                                if self.eval_const_i64(left).is_some_and(|k| k >= -1) {
+                                    nonneg_vars.insert(v.clone());
+                                }
+                            }
+                            if let (ExprKind::Ident(idx), Some(arr)) =
+                                (&left.kind, Self::match_arr_len_ident(right))
+                            {
+                                upper_pairs.push((arr.to_string(), idx.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut out = HashSet::new();
+        for (arr, idx) in upper_pairs {
+            if !nonneg_vars.contains(&idx) {
+                continue;
+            }
+            let idx_immutable = meta.params.iter().any(|(m, n, t)| {
+                n == &idx
+                    && *m != ParamMode::Mut
+                    && t.is_int()
+                    && !mutated.is_some_and(|mp| mp.contains(n))
+            });
+            let arr_borrowed = meta
+                .params
+                .iter()
+                .any(|(m, n, t)| n == &arr && *m == ParamMode::Borrow && matches!(t, CgTy::DmArray(_)));
+            if idx_immutable && arr_borrowed {
+                out.insert((arr, idx));
+            }
+        }
+        out
+    }
+
+    /// Check if a verified `requires` clause proves `arr.len > 0` or `arr.len >= K` (K >= 1)
+    /// and emit assume operand bundles (`"align"`, `"nonnull"`, `"dereferenceable"`) on `arr`'s
+    /// data pointer instead of an ephemeral `icmp` chain.
+    fn try_emit_verified_ptr_bundle_assume(
+        &mut self,
+        part: &Expr,
+        meta: &FnMeta,
+        fctx: &FnEmitCtx,
+    ) -> bool {
+        let ExprKind::Binary { op, left, right } = &part.kind else {
+            return false;
+        };
+        // 1. `p != nil` / `nil != p` on a RawPtr parameter -> `["nonnull"(ptr %p)]`
+        if *op == BinOp::Ne {
+            let raw_ptr_param = match (&left.kind, &right.kind) {
+                (ExprKind::Ident(n), ExprKind::Nil) | (ExprKind::Nil, ExprKind::Ident(n)) => {
+                    meta.params
+                        .iter()
+                        .find(|(_, pn, pt)| pn == n && matches!(pt, CgTy::RawPtr))
+                        .map(|(_, pn, _)| pn.clone())
+                }
+                _ => None,
+            };
+            if let Some(pname) = raw_ptr_param {
+                if let Some(slot) = fctx.locals.get(&pname) {
+                    let pval = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {pval} = load ptr, ptr {}", slot.ptr).unwrap();
+                    self.emit_assume_ptr_bundles(&pval, 1, None);
+                    return true;
+                }
+            }
+        }
+        // 2. `arr.len > 0` or `arr.len >= K` (K >= 1) on a `DmArray[T]` parameter
+        let arr_min_elems: Option<(&str, usize)> = match op {
+            BinOp::Gt => {
+                if let (Some(arr), Some(k)) =
+                    (Self::match_arr_len_ident(left), self.eval_const_i64(right))
+                {
+                    if k >= 0 {
+                        Some((arr, (k + 1) as usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            BinOp::Ge => {
+                if let (Some(arr), Some(k)) =
+                    (Self::match_arr_len_ident(left), self.eval_const_i64(right))
+                {
+                    if k >= 1 {
+                        Some((arr, k as usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            BinOp::Lt => {
+                if let (Some(k), Some(arr)) =
+                    (self.eval_const_i64(left), Self::match_arr_len_ident(right))
+                {
+                    if k >= 0 {
+                        Some((arr, (k + 1) as usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            BinOp::Le => {
+                if let (Some(k), Some(arr)) =
+                    (self.eval_const_i64(left), Self::match_arr_len_ident(right))
+                {
+                    if k >= 1 {
+                        Some((arr, k as usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((arr_name, min_elems)) = arr_min_elems {
+            if let Some(slot) = fctx.locals.get(arr_name) {
+                if let CgTy::DmArray(elem_ty) = &slot.ty {
+                    let esz = elem_ty
+                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        .max(1);
+                    let al = elem_ty
+                        .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                        .max(1);
+                    let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                    let data_ptr = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                        slot.ptr
+                    )
+                    .unwrap();
+                    let deref_bytes = min_elems.checked_mul(esz);
+                    self.emit_assume_ptr_bundles(&data_ptr, al, deref_bytes);
+                    // Also keep the scalar `len >= min_elems` assume for SCEV/BCE!
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     /// Allocate a fresh pair of disjoint LLVM alias-scope list metadata IDs
@@ -2064,6 +2588,9 @@ declare void @llvm.assume(i1)"#
                             };
                             let meta =
                                 self.build_fn_meta(f, None, ov_name.as_deref(), &HashMap::new());
+                            if item.attrs.iter().any(|a| a.name == "multiversion") {
+                                self.no_direct_reg_fns.insert(meta.llvm_name.clone());
+                            }
                             self.module_fn_metas
                                 .insert((mod_name.clone(), f.name.clone()), meta.clone());
                             if !is_imported || f.modifiers.is_pub {
@@ -2160,6 +2687,17 @@ declare void @llvm.assume(i1)"#
                                         None,
                                         &HashMap::new(),
                                     );
+                                    self.no_direct_reg_fns.insert(meta.llvm_name.clone());
+                                    if let Some(layout) = self.structs.get(&target) {
+                                        if let Some((_, CgTy::Struct(ft))) =
+                                            layout.fields.iter().find(|(n, _)| n == field_name)
+                                        {
+                                            self.no_direct_reg_fns.insert(format!(
+                                                "dm_{ft}__{}",
+                                                sanitize_sym(&tm.name)
+                                            ));
+                                        }
+                                    }
                                     self.method_metas
                                         .insert((target.clone(), tm.name.clone()), meta);
                                 }
@@ -2177,10 +2715,13 @@ declare void @llvm.assume(i1)"#
                                             .get(&(ft.clone(), mname.clone()))
                                             .cloned()
                                         {
+                                            self.no_direct_reg_fns.insert(orig.llvm_name.clone());
                                             let mut forwarded = orig;
                                             forwarded.llvm_name =
                                                 format!("dm_{target}__{}", sanitize_sym(mname));
                                             forwarded.is_method_of = Some(target.clone());
+                                            self.no_direct_reg_fns
+                                                .insert(forwarded.llvm_name.clone());
                                             self.method_metas
                                                 .insert((target.clone(), mname.clone()), forwarded);
                                         }
@@ -2261,6 +2802,423 @@ declare void @llvm.assume(i1)"#
             }
         }
         self.register_trait_mock_structs();
+        self.collect_address_taken_fns();
+    }
+
+    /// Conservatively scan all items to record any function or method name whose address
+    /// may be taken as a first-class `Fn(...)` pointer or `MethodRef`. Such functions MUST
+    /// stay `ccc` (never `fastcc`) so indirect calls always match their calling convention.
+    fn collect_address_taken_fns(&mut self) {
+        fn visit_if_cond(c: &IfCond, out: &mut HashSet<String>) {
+            match c {
+                IfCond::Expr(e) => visit_expr(e, false, out),
+                IfCond::Binding { value, .. } => visit_expr(value, false, out),
+            }
+        }
+        fn visit_guard(g: &PostfixGuard, out: &mut HashSet<String>) {
+            match g {
+                PostfixGuard::If(e) | PostfixGuard::Unless(e) => visit_expr(e, false, out),
+            }
+        }
+        fn visit_expr(e: &Expr, in_callee: bool, out: &mut HashSet<String>) {
+            match &e.kind {
+                ExprKind::Ident(name) => {
+                    if !in_callee {
+                        out.insert(name.clone());
+                    }
+                }
+                ExprKind::FieldAccess { base, field, .. } => {
+                    visit_expr(base, false, out);
+                    if !in_callee {
+                        out.insert(field.clone());
+                    }
+                }
+                ExprKind::Path { base, member } => {
+                    visit_expr(base, false, out);
+                    if !in_callee {
+                        out.insert(member.clone());
+                    }
+                }
+                ExprKind::MethodRef { receiver, method } => {
+                    visit_expr(receiver, false, out);
+                    out.insert(method.clone());
+                }
+                ExprKind::Call {
+                    callee,
+                    args,
+                    block,
+                    ..
+                } => {
+                    visit_expr(callee, true, out);
+                    for a in args {
+                        visit_expr(&a.value, false, out);
+                    }
+                    if let Some(b) = block {
+                        for s in &b.body {
+                            visit_stmt(s, out);
+                        }
+                    }
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    visit_expr(left, false, out);
+                    visit_expr(right, false, out);
+                }
+                ExprKind::Unary { expr, .. } | ExprKind::Spread(expr) => {
+                    visit_expr(expr, false, out);
+                }
+                ExprKind::Index { base, index } => {
+                    visit_expr(base, false, out);
+                    visit_expr(index, false, out);
+                }
+                ExprKind::Range { start, end, .. } => {
+                    if let Some(s) = start {
+                        visit_expr(s, false, out);
+                    }
+                    if let Some(en) = end {
+                        visit_expr(en, false, out);
+                    }
+                }
+                ExprKind::ArrayLit(es) | ExprKind::Tuple(es) | ExprKind::Yield(es) => {
+                    for x in es {
+                        visit_expr(x, false, out);
+                    }
+                }
+                ExprKind::MapLit(pairs) => {
+                    for (k, v) in pairs {
+                        visit_expr(k, false, out);
+                        visit_expr(v, false, out);
+                    }
+                }
+                ExprKind::StructUpdate { base, updates } => {
+                    visit_expr(base, false, out);
+                    for (_, v) in updates {
+                        visit_expr(v, false, out);
+                    }
+                }
+                ExprKind::If {
+                    cond,
+                    then_branch,
+                    elsifs,
+                    else_branch,
+                } => {
+                    visit_if_cond(cond, out);
+                    for s in then_branch {
+                        visit_stmt(s, out);
+                    }
+                    for (c, b) in elsifs {
+                        visit_if_cond(c, out);
+                        for s in b {
+                            visit_stmt(s, out);
+                        }
+                    }
+                    if let Some(eb) = else_branch {
+                        for s in eb {
+                            visit_stmt(s, out);
+                        }
+                    }
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    visit_expr(scrutinee, false, out);
+                    for arm in arms {
+                        for s in &arm.body {
+                            visit_stmt(s, out);
+                        }
+                    }
+                }
+                ExprKind::OrControl { expr, fallback } => {
+                    visit_expr(expr, false, out);
+                    match fallback {
+                        OrFallback::Return(Some(v)) => visit_expr(v, false, out),
+                        OrFallback::Block(stmts) => {
+                            for s in stmts {
+                                visit_stmt(s, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ExprKind::Lambda {
+                    body, block_body, ..
+                } => {
+                    visit_expr(body, false, out);
+                    if let Some(stmts) = block_body {
+                        for s in stmts {
+                            visit_stmt(s, out);
+                        }
+                    }
+                }
+                ExprKind::TrustedBlock { body, .. }
+                | ExprKind::SaturatingBlock { body }
+                | ExprKind::FastMathBlock { body } => {
+                    for s in body {
+                        visit_stmt(s, out);
+                    }
+                }
+                ExprKind::DispatchCpu { arms, fallback } => {
+                    for arm in arms {
+                        for s in &arm.body {
+                            visit_stmt(s, out);
+                        }
+                    }
+                    for s in fallback {
+                        visit_stmt(s, out);
+                    }
+                }
+                ExprKind::DispatchGpu { arms, fallback } => {
+                    for arm in arms {
+                        for s in &arm.body {
+                            visit_stmt(s, out);
+                        }
+                    }
+                    for s in fallback {
+                        visit_stmt(s, out);
+                    }
+                }
+                ExprKind::InterpolatedString(parts) => {
+                    for p in parts {
+                        if let StringPart::Expr(ex) = p {
+                            visit_expr(ex, false, out);
+                        }
+                    }
+                }
+                ExprKind::Forall { domain, body, .. } => {
+                    visit_expr(domain, false, out);
+                    visit_expr(body, false, out);
+                }
+                ExprKind::IntLit(_)
+                | ExprKind::FloatLit(_)
+                | ExprKind::BoolLit(_)
+                | ExprKind::CharLit(_)
+                | ExprKind::StringLit(_)
+                | ExprKind::Symbol(_)
+                | ExprKind::Nil
+                | ExprKind::FieldRef(_) => {}
+            }
+        }
+        fn visit_stmt(s: &Stmt, out: &mut HashSet<String>) {
+            match &s.kind {
+                StmtKind::Expr(e) => visit_expr(e, false, out),
+                StmtKind::TypedLet { value, .. } => visit_expr(value, false, out),
+                StmtKind::Assign { value, .. } => visit_expr(value, false, out),
+                StmtKind::Return { value, guard } => {
+                    if let Some(v) = value {
+                        visit_expr(v, false, out);
+                    }
+                    if let Some(g) = guard {
+                        visit_guard(g, out);
+                    }
+                }
+                StmtKind::Break { guard } | StmtKind::Next { guard } => {
+                    if let Some(g) = guard {
+                        visit_guard(g, out);
+                    }
+                }
+                StmtKind::While {
+                    cond,
+                    contracts,
+                    body,
+                } => {
+                    visit_expr(cond, false, out);
+                    for c in contracts {
+                        visit_expr(&c.expr, false, out);
+                    }
+                    for st in body {
+                        visit_stmt(st, out);
+                    }
+                }
+                StmtKind::For { iter, body, .. } => {
+                    visit_expr(iter, false, out);
+                    for st in body {
+                        visit_stmt(st, out);
+                    }
+                }
+                StmtKind::Defer(body) | StmtKind::Proof(body) => {
+                    for st in body {
+                        visit_stmt(st, out);
+                    }
+                }
+            }
+        }
+        fn visit_fn(f: &FnDecl, out: &mut HashSet<String>) {
+            for p in &f.params {
+                if let Param::Regular {
+                    default: Some(d), ..
+                } = p
+                {
+                    visit_expr(d, false, out);
+                }
+            }
+            if let Some(body) = &f.body {
+                match body {
+                    FnBody::Expr(e) => visit_expr(e, false, out),
+                    FnBody::Block(stmts) => {
+                        for s in stmts {
+                            visit_stmt(s, out);
+                        }
+                    }
+                }
+            }
+        }
+        fn visit_items(items: &[Item], out: &mut HashSet<String>) {
+            for item in items {
+                match &item.kind {
+                    ItemKind::Module(m) => visit_items(&m.items, out),
+                    ItemKind::Fn(f) => visit_fn(f, out),
+                    ItemKind::Impl(im) => {
+                        for m in &im.methods {
+                            visit_fn(m, out);
+                        }
+                    }
+                    ItemKind::Extend(ex) => {
+                        for m in &ex.methods {
+                            visit_fn(m, out);
+                        }
+                    }
+                    ItemKind::Trait(tr) => {
+                        for m in &tr.methods {
+                            visit_fn(m, out);
+                        }
+                    }
+                    ItemKind::Const(c) => visit_expr(&c.value, false, out),
+                    _ => {}
+                }
+            }
+        }
+        let modules = self.all_modules.clone();
+        let mut out = HashSet::new();
+        for (_, _, items) in &modules {
+            visit_items(items, &mut out);
+        }
+        self.address_taken_fn_names = out;
+    }
+
+    pub(crate) fn fn_uses_fastcc_raw(
+        &self,
+        llvm_name: &str,
+        raw_fn_name: &str,
+        owner: Option<&str>,
+    ) -> bool {
+        if self.opts.opt_level == OptLevel::O0 || !self.fn_metas.contains_key("main") {
+            return false;
+        }
+        if llvm_name == "dm_fn_main" || raw_fn_name == "main" {
+            return false;
+        }
+        if owner.is_some_and(|o| o.starts_with("__dm_mock_")) {
+            return false;
+        }
+        if self.address_taken_fn_names.contains(raw_fn_name) {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn fn_uses_fastcc(&self, meta: &FnMeta) -> bool {
+        let raw_name = meta
+            .analysis_key
+            .rsplit_once("::")
+            .map(|(_, m)| m)
+            .unwrap_or(&meta.analysis_key);
+        self.fn_uses_fastcc_raw(&meta.llvm_name, raw_name, meta.is_method_of.as_deref())
+    }
+
+    pub(crate) fn fn_cc_prefix(&self, meta: &FnMeta) -> &'static str {
+        if self.fn_uses_fastcc(meta) {
+            "fastcc "
+        } else {
+            ""
+        }
+    }
+
+    /// Returns true if `ty` is a small non-droppable flat POD struct eligible for direct
+    /// register passing/returning under `fastcc`:
+    /// - `<= 16` bytes of scalar fields (e.g. `Node { i32, i32 }`, `HeapEntry { i64, i64 }`, `Vec2`), OR
+    /// - homogeneous `Float64` aggregate up to 3 fields (`<= 24B`, e.g. `Vec3`) or
+    ///   homogeneous `Float32` aggregate up to 4 fields (`<= 16B`).
+    fn is_direct_reg_struct(&self, ty: &CgTy) -> bool {
+        let CgTy::Struct(name) = ty else {
+            return false;
+        };
+        if self.drop_impls.contains(name) || self.generic_drop_impls.contains(name) {
+            return false;
+        }
+        let Some(layout) = self.structs.get(name) else {
+            return false;
+        };
+        if layout.repr_c || layout.fields.is_empty() {
+            return false;
+        }
+        let all_scalar = layout.fields.iter().all(|(_, fty)| {
+            fty.is_int()
+                || fty.is_float()
+                || matches!(fty, CgTy::I1 | CgTy::Char | CgTy::Enum(_))
+        });
+        if !all_scalar {
+            return false;
+        }
+        let bytes = ty.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+        if bytes > 0 && bytes <= 16 {
+            return true;
+        }
+        let all_f64 = layout.fields.iter().all(|(_, fty)| matches!(fty, CgTy::F64));
+        if all_f64 && layout.fields.len() <= 3 && bytes <= 24 {
+            return true;
+        }
+        let all_f32 = layout.fields.iter().all(|(_, fty)| matches!(fty, CgTy::F32));
+        all_f32 && layout.fields.len() <= 4 && bytes <= 16
+    }
+
+    fn fn_uses_direct_reg(&self, meta: &FnMeta) -> bool {
+        if !self.fn_uses_fastcc(meta) {
+            return false;
+        }
+        if self.no_direct_reg_fns.contains(&meta.llvm_name) {
+            return false;
+        }
+        if meta.analysis_key == "equals?" || meta.analysis_key.ends_with("::equals?") {
+            return false;
+        }
+        true
+    }
+
+    fn is_direct_struct_new_for_ret(&self, expr: &Expr, ret_ty: &CgTy, fctx: &FnEmitCtx) -> bool {
+        let CgTy::Struct(ret_sname) = ret_ty else {
+            return false;
+        };
+        let ExprKind::Call { callee, .. } = &expr.kind else {
+            return false;
+        };
+        let ExprKind::FieldAccess { base, field, .. } = &callee.kind else {
+            return false;
+        };
+        if field != "new" {
+            return false;
+        }
+        if let Some(tname) = self.resolve_type_expr_ident(base, Some(fctx)) {
+            if tname == *ret_sname
+                && self.structs.contains_key(&tname)
+                && !self.method_metas.contains_key(&(tname.clone(), "new".to_string()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn emit_return_expr(&mut self, expr: &Expr, fctx: &mut FnEmitCtx) -> Val {
+        let can_rvo = !fctx.ret_by_val
+            && fctx.inline_ret_stack.is_empty()
+            && fctx.task_env_ty.is_none()
+            && !(self.opts.runtime_contracts && !fctx.contracts.is_empty())
+            && self.is_direct_struct_new_for_ret(expr, &fctx.ret_ty, fctx);
+        if can_rvo {
+            fctx.rvo_dest = Some("%_ret".to_string());
+            let v = self.emit_expr(expr, fctx);
+            fctx.rvo_dest = None;
+            v
+        } else {
+            self.emit_expr(expr, fctx)
+        }
     }
 
     fn compute_struct_layout(
@@ -3394,9 +4352,16 @@ declare void @llvm.assume(i1)"#
             "#0"
         };
 
+        let wrapper_cc = if self.fn_uses_fastcc_raw(&wrapper_name, method_name, Some(owner)) {
+            "fastcc "
+        } else {
+            ""
+        };
+        let target_cc = self.fn_cc_prefix(&target_meta);
+
         writeln!(
             self.body_ir,
-            "\ndefine {linkage}{ret_ll} @{wrapper_name}({}) {attrs} {{",
+            "\ndefine {linkage}{wrapper_cc}{ret_ll} @{wrapper_name}({}) {attrs} {{",
             sig_params.join(", ")
         )
         .unwrap();
@@ -3414,7 +4379,7 @@ declare void @llvm.assume(i1)"#
         if ret_ll == "void" {
             writeln!(
                 self.body_ir,
-                "  call void @{}({})",
+                "  call {target_cc}void @{}({})",
                 target_meta.llvm_name,
                 call_args.join(", ")
             )
@@ -3423,7 +4388,7 @@ declare void @llvm.assume(i1)"#
         } else {
             writeln!(
                 self.body_ir,
-                "  %res = call {ret_ll} @{}({})",
+                "  %res = call {target_cc}{ret_ll} @{}({})",
                 target_meta.llvm_name,
                 call_args.join(", ")
             )
@@ -3609,6 +4574,12 @@ declare void @llvm.assume(i1)"#
             coalesced_array_bounds: HashMap::new(),
             unchecked_arrays: HashMap::new(),
             in_versioned_loop: false,
+            ret_by_val: false,
+            rvo_dest: None,
+            allow_verified_opts: false,
+            verified_in_bounds: HashSet::new(),
+            stack_promoted_arrays: HashMap::new(),
+            active_stack_promoted_arrays: HashSet::new(),
         };
 
         if !matches!(ret_val.ty, CgTy::Void) {
@@ -3703,6 +4674,8 @@ declare void @llvm.assume(i1)"#
     ) -> Result<(), Vec<Diagnostic>> {
         let meta = self.build_fn_meta(f, owner, override_name, subst);
         let base_sym = format!("{}__mv_base", meta.llvm_name);
+        self.no_direct_reg_fns.insert(meta.llvm_name.clone());
+        self.no_direct_reg_fns.insert(base_sym.clone());
         self.emit_fn_decl_with_features(f, owner, Some(&base_sym), subst, &[])?;
 
         // Collect target-matching variants: (clone_sym, bitmask, feature_names)
@@ -3734,6 +4707,7 @@ declare void @llvm.assume(i1)"#
                 continue;
             }
             let clone_sym = format!("{}__mv_{idx}", meta.llvm_name);
+            self.no_direct_reg_fns.insert(clone_sym.clone());
             self.emit_fn_decl_with_features(f, owner, Some(&clone_sym), subst, &feat_names)?;
             variants.push((clone_sym, mask));
         }
@@ -3770,9 +4744,10 @@ declare void @llvm.assume(i1)"#
         } else {
             ""
         };
+        let mv_cc = self.fn_cc_prefix(&meta);
         writeln!(
             self.body_ir,
-            "\ndefine {linkage}{ret_ll} @{}({}) #0 {{",
+            "\ndefine {linkage}{mv_cc}{ret_ll} @{}({}) #0 {{",
             meta.llvm_name,
             sig_parts.join(", ")
         )
@@ -3795,22 +4770,22 @@ declare void @llvm.assume(i1)"#
             .unwrap();
             writeln!(self.body_ir, "{hit_lbl}:").unwrap();
             if ret_ll == "void" {
-                writeln!(self.body_ir, "  call void @{clone_sym}({call_args_str})").unwrap();
+                writeln!(self.body_ir, "  call {mv_cc}void @{clone_sym}({call_args_str})").unwrap();
                 writeln!(self.body_ir, "  ret void").unwrap();
             } else {
                 let rv = self.fresh_tmp();
-                writeln!(self.body_ir, "  {rv} = call {ret_ll} @{clone_sym}({call_args_str})")
+                writeln!(self.body_ir, "  {rv} = call {mv_cc}{ret_ll} @{clone_sym}({call_args_str})")
                     .unwrap();
                 writeln!(self.body_ir, "  ret {ret_ll} {rv}").unwrap();
             }
             writeln!(self.body_ir, "{next_lbl}:").unwrap();
         }
         if ret_ll == "void" {
-            writeln!(self.body_ir, "  call void @{base_sym}({call_args_str})").unwrap();
+            writeln!(self.body_ir, "  call {mv_cc}void @{base_sym}({call_args_str})").unwrap();
             writeln!(self.body_ir, "  ret void").unwrap();
         } else {
             let rv = self.fresh_tmp();
-            writeln!(self.body_ir, "  {rv} = call {ret_ll} @{base_sym}({call_args_str})").unwrap();
+            writeln!(self.body_ir, "  {rv} = call {mv_cc}{ret_ll} @{base_sym}({call_args_str})").unwrap();
             writeln!(self.body_ir, "  ret {ret_ll} {rv}").unwrap();
         }
         writeln!(self.body_ir, "}}").unwrap();
@@ -3907,14 +4882,20 @@ declare void @llvm.assume(i1)"#
             })
         };
         let opt_enabled = self.opts.opt_level != OptLevel::O0;
+        let use_fastcc = self.fn_uses_fastcc(&meta);
+        let use_direct_reg = self.fn_uses_direct_reg(&meta);
+        let ret_by_val = use_direct_reg && self.is_direct_reg_struct(&meta.ret);
+        let ret_uses_sret = ret_is_agg && !ret_by_val;
         let is_verified = f.modifiers.is_verified && f.modifiers.trusted_reason.is_none();
         let allow_verified_opts = !is_generic_or_mono
             && is_verified
             && !self.opts.runtime_contracts
             && self.opts.opt_level.llvm_numeric() >= 2;
 
-        let ret_ll = if ret_is_agg || matches!(meta.ret, CgTy::Void) {
+        let ret_ll = if ret_uses_sret || matches!(meta.ret, CgTy::Void) {
             "void".to_string()
+        } else if ret_by_val {
+            meta.ret.llvm_name(self.opts.target)
         } else {
             let base_ll = meta.ret.llvm_name(self.opts.target);
             if opt_enabled {
@@ -3941,7 +4922,7 @@ declare void @llvm.assume(i1)"#
         let self_nonnull = opt_info.as_ref().is_some_and(|i| i.self_nonnull);
 
         let mut sig_parts = Vec::new();
-        if ret_is_agg {
+        if ret_uses_sret {
             if opt_enabled {
                 let da = self.ptr_deref_align_attrs(&meta.ret);
                 let sz = meta
@@ -3994,7 +4975,11 @@ declare void @llvm.assume(i1)"#
             }
         }
         for (mode, pname, pty) in &meta.params {
-            if pty.is_aggregate() || *mode == ParamMode::Mut {
+            let param_by_val =
+                use_direct_reg && *mode != ParamMode::Mut && self.is_direct_reg_struct(pty);
+            if param_by_val {
+                sig_parts.push(format!("{} %arg_{pname}", pty.llvm_name(self.opts.target)));
+            } else if pty.is_aggregate() || *mode == ParamMode::Mut {
                 if opt_enabled {
                     let mut attrs = Vec::new();
                     if *mode == ParamMode::Mut {
@@ -4063,6 +5048,7 @@ declare void @llvm.assume(i1)"#
         } else {
             ""
         };
+        let cc = if use_fastcc { "fastcc " } else { "" };
         let arch_str = self.opts.target.as_cfg_str();
         let llvm_feat_tokens: Vec<&str> = target_features
             .iter()
@@ -4088,14 +5074,14 @@ declare void @llvm.assume(i1)"#
                 if !has_rt_contracts {
                     match info.purity {
                         Purity::Pure => {
-                            if ret_is_agg {
+                            if ret_uses_sret {
                                 fn_attrs.push("memory(argmem: write)".to_string());
                             } else {
                                 fn_attrs.push("memory(none)".to_string());
                             }
                         }
                         Purity::ReadOnly => {
-                            if ret_is_agg {
+                            if ret_uses_sret {
                                 fn_attrs.push("memory(read, argmem: readwrite)".to_string());
                             } else {
                                 fn_attrs.push("memory(read)".to_string());
@@ -4120,7 +5106,7 @@ declare void @llvm.assume(i1)"#
 
         writeln!(
             self.body_ir,
-            "\ndefine {linkage}{ret_ll} @{}({}) {} {{",
+            "\ndefine {linkage}{cc}{ret_ll} @{}({}) {} {{",
             meta.llvm_name,
             sig_parts.join(", "),
             fn_attrs.join(" ")
@@ -4148,6 +5134,16 @@ declare void @llvm.assume(i1)"#
         } else {
             HashMap::new()
         };
+
+        let verified_in_bounds = if allow_verified_opts {
+            self.extract_verified_in_bounds(&f.contracts, &meta, opt_info.as_ref())
+        } else {
+            HashSet::new()
+        };
+        let stack_promoted_arrays = opt_info
+            .as_ref()
+            .map(|i| i.stack_promoted_arrays.clone())
+            .unwrap_or_default();
 
         let mut fctx = FnEmitCtx {
             fn_name: f.name.clone(),
@@ -4190,6 +5186,12 @@ declare void @llvm.assume(i1)"#
             coalesced_array_bounds: HashMap::new(),
             unchecked_arrays: HashMap::new(),
             in_versioned_loop: false,
+            ret_by_val,
+            rvo_dest: None,
+            allow_verified_opts,
+            verified_in_bounds,
+            stack_promoted_arrays,
+            active_stack_promoted_arrays: HashSet::new(),
         };
 
         // Bind `self` inside impl methods (works for both structs AND primitive/builtin trait impls!)
@@ -4206,7 +5208,9 @@ declare void @llvm.assume(i1)"#
 
         // Bind parameters into local slots
         for (mode, pname, pty) in &meta.params {
-            if pty.is_aggregate() || *mode == ParamMode::Mut {
+            let param_by_val =
+                use_direct_reg && *mode != ParamMode::Mut && self.is_direct_reg_struct(pty);
+            if !param_by_val && (pty.is_aggregate() || *mode == ParamMode::Mut) {
                 let slot = LocalSlot {
                     ptr: format!("%arg_{pname}"),
                     ty: pty.clone(),
@@ -4264,6 +5268,9 @@ declare void @llvm.assume(i1)"#
             for c in &f.contracts {
                 if matches!(c.kind, ContractKind::Requires) {
                     for part in split_conjunctions(&c.expr) {
+                        if self.try_emit_verified_ptr_bundle_assume(part, &meta, &fctx) {
+                            continue;
+                        }
                         if is_safe_assume_expr(
                             part,
                             &allowed_types,
@@ -4345,7 +5352,7 @@ declare void @llvm.assume(i1)"#
             match body {
                 FnBody::Expr(expr) => {
                     fctx.expected_ty = Some(fctx.ret_ty.clone());
-                    let v = self.emit_expr(expr, &mut fctx);
+                    let v = self.emit_return_expr(expr, &mut fctx);
                     fctx.expected_ty = None;
                     if !fctx.terminated {
                         let v = self.materialize_return_val(expr, v, &mut fctx);
@@ -4362,7 +5369,7 @@ declare void @llvm.assume(i1)"#
                         if is_tail && !matches!(fctx.ret_ty, CgTy::Void) {
                             if let StmtKind::Expr(e) = &stmt.kind {
                                 fctx.expected_ty = Some(fctx.ret_ty.clone());
-                                let v = self.emit_expr(e, &mut fctx);
+                                let v = self.emit_return_expr(e, &mut fctx);
                                 fctx.expected_ty = None;
                                 if !fctx.terminated {
                                     let v = self.materialize_return_val(e, v, &mut fctx);
@@ -4772,8 +5779,13 @@ declare void @llvm.assume(i1)"#
                         .cloned()
                         .or_else(|| self.ensure_generic_method(name, "drop!"))
                     {
-                        writeln!(self.body_ir, "  call void @{}(ptr {ptr})", meta.llvm_name)
-                            .unwrap();
+                        let drop_cc = self.fn_cc_prefix(&meta);
+                        writeln!(
+                            self.body_ir,
+                            "  call {drop_cc}void @{}(ptr {ptr})",
+                            meta.llvm_name
+                        )
+                        .unwrap();
                     }
                 }
                 if let Some(layout) = self.structs.get(name).cloned() {
@@ -6079,9 +7091,33 @@ declare void @llvm.assume(i1)"#
         }
 
         // Prepare return value BEFORE dropping scope locals
-        let scalar_ret = if fctx.ret_ty.is_aggregate() {
+        let direct_ret = if fctx.ret_by_val {
+            let rlt = fctx.ret_ty.llvm_name(self.opts.target);
             if let Some(v) = coerced_val {
                 if v.ty.is_aggregate() && v.reg != "0" && v.reg != "null" {
+                    let loaded = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {loaded} = load {rlt}, ptr {}", v.reg).unwrap();
+                    Some(Val {
+                        reg: loaded,
+                        ty: fctx.ret_ty.clone(),
+                    })
+                } else {
+                    Some(Val {
+                        reg: "zeroinitializer".to_string(),
+                        ty: fctx.ret_ty.clone(),
+                    })
+                }
+            } else {
+                Some(Val {
+                    reg: "zeroinitializer".to_string(),
+                    ty: fctx.ret_ty.clone(),
+                })
+            }
+        } else if fctx.ret_ty.is_aggregate() {
+            if let Some(v) = coerced_val {
+                if v.reg == "%_ret" {
+                    // Direct RVO already constructed the aggregate in-place into `%_ret`!
+                } else if v.ty.is_aggregate() && v.reg != "0" && v.reg != "null" {
                     self.emit_memcpy("%_ret", &v.reg, &fctx.ret_ty);
                 } else {
                     let rlt = fctx.ret_ty.llvm_name(self.opts.target);
@@ -6103,7 +7139,7 @@ declare void @llvm.assume(i1)"#
         self.emit_drop_all_scopes(fctx);
 
         fctx.terminated = true;
-        if let Some(v) = scalar_ret {
+        if let Some(v) = direct_ret {
             writeln!(
                 self.body_ir,
                 "  ret {} {}",
@@ -6170,13 +7206,26 @@ declare void @llvm.assume(i1)"#
     }
 
     fn load_slot(&mut self, slot: &LocalSlot) -> Val {
-        self.load_slot_with_alias(slot, None)
+        self.load_slot_with_alias_and_range(slot, None, None)
+    }
+
+    fn load_slot_with_range(&mut self, slot: &LocalSlot, range_md: Option<usize>) -> Val {
+        self.load_slot_with_alias_and_range(slot, None, range_md)
     }
 
     fn load_slot_with_alias(
         &mut self,
         slot: &LocalSlot,
         alias_mds: Option<(usize, usize)>,
+    ) -> Val {
+        self.load_slot_with_alias_and_range(slot, alias_mds, None)
+    }
+
+    fn load_slot_with_alias_and_range(
+        &mut self,
+        slot: &LocalSlot,
+        alias_mds: Option<(usize, usize)>,
+        range_md: Option<usize>,
     ) -> Val {
         if slot.ty.is_aggregate() {
             Val {
@@ -6186,22 +7235,25 @@ declare void @llvm.assume(i1)"#
         } else {
             let t = self.fresh_tmp();
             let lt = slot.ty.llvm_name(self.opts.target);
-            let alias_suffix = match alias_mds {
-                Some((scope, noalias)) => format!(", !alias.scope !{scope}, !noalias !{noalias}"),
-                None => String::new(),
-            };
+            let mut md_suffix = String::new();
+            if let Some((scope, noalias)) = alias_mds {
+                write!(md_suffix, ", !alias.scope !{scope}, !noalias !{noalias}").unwrap();
+            }
+            if let Some(rmd) = range_md {
+                write!(md_suffix, ", !range !{rmd}").unwrap();
+            }
             if slot.ty.is_int() || slot.ty.is_float() {
                 let tbaa = self.tbaa_scalar_md();
                 writeln!(
                     self.body_ir,
-                    "  {t} = load {lt}, ptr {}, !tbaa !{tbaa}{alias_suffix}",
+                    "  {t} = load {lt}, ptr {}, !tbaa !{tbaa}{md_suffix}",
                     slot.ptr
                 )
                 .unwrap();
             } else {
                 writeln!(
                     self.body_ir,
-                    "  {t} = load {lt}, ptr {}{alias_suffix}",
+                    "  {t} = load {lt}, ptr {}{md_suffix}",
                     slot.ptr
                 )
                 .unwrap();
@@ -6269,6 +7321,12 @@ declare void @llvm.assume(i1)"#
             }
             StmtKind::TypedLet { name, ty, value } => {
                 let target_ty = self.lower_type(ty, &fctx.subst);
+                if let Some(slot) =
+                    self.try_emit_stack_promoted_array(name, value, Some(&target_ty), fctx)
+                {
+                    fctx.locals.insert(name.clone(), slot);
+                    return;
+                }
                 let fresh = self.expr_produces_fresh_owned(value, fctx);
                 let is_local_ident =
                     matches!(&value.kind, ExprKind::Ident(n) if fctx.locals.contains_key(n));
@@ -6344,6 +7402,31 @@ declare void @llvm.assume(i1)"#
                                 fctx.terminated = false;
                                 writeln!(self.body_ir, "{done_lbl}:").unwrap();
                                 return;
+                            }
+                        }
+                    }
+                }
+                if *op == AssignOp::Assign {
+                    if let AssignTarget::Expr(lhs) = target {
+                        let lhs_ident = match &lhs.kind {
+                            ExprKind::Ident(name) => Some(name.as_str()),
+                            ExprKind::Unary {
+                                op: UnaryOp::Mut,
+                                expr: inner,
+                            } => match &inner.kind {
+                                ExprKind::Ident(name) => Some(name.as_str()),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(name) = lhs_ident {
+                            if !fctx.locals.contains_key(name) {
+                                if let Some(slot) =
+                                    self.try_emit_stack_promoted_array(name, value, None, fctx)
+                                {
+                                    fctx.locals.insert(name.to_string(), slot);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -6795,7 +7878,7 @@ declare void @llvm.assume(i1)"#
                     self.emit_guarded(g, fctx, |cg, fctx| {
                         let prev = fctx.expected_ty.replace(fctx.ret_ty.clone());
                         let v = value.as_ref().map(|e| {
-                            let r = cg.emit_expr(e, fctx);
+                            let r = cg.emit_return_expr(e, fctx);
                             cg.materialize_return_val(e, r, fctx)
                         });
                         fctx.expected_ty = prev;
@@ -6806,7 +7889,7 @@ declare void @llvm.assume(i1)"#
                 } else {
                     let prev = fctx.expected_ty.replace(fctx.ret_ty.clone());
                     let v = value.as_ref().map(|e| {
-                        let r = self.emit_expr(e, fctx);
+                        let r = self.emit_return_expr(e, fctx);
                         self.materialize_return_val(e, r, fctx)
                     });
                     fctx.expected_ty = prev;
@@ -7853,6 +8936,55 @@ declare void @llvm.assume(i1)"#
         writeln!(self.body_ir, "{body_lbl}:").unwrap();
         let pre_locals = fctx.locals.clone();
         let saved_narrowed = fctx.narrowed_option_origins.clone();
+        let saved_verified_in_bounds = fctx.verified_in_bounds.clone();
+        // Item #10: In a verified function with `allow_verified_opts`, if `while i < arr.len`
+        // has a verified `invariant` proving `0 <= i` (or `i` is unsigned), `arr` is not mutated
+        // in the loop, and `i` is only incremented as the last statement of `body`, elide the
+        // redundant bounds check on `arr[i]` inside the loop body!
+        if fctx.allow_verified_opts && !fctx.in_trusted_block {
+            if let ExprKind::Binary {
+                op: BinOp::Lt,
+                left,
+                right,
+            } = &cond.kind
+            {
+                if let (ExprKind::Ident(iv), Some(arr)) =
+                    (&left.kind, Self::match_arr_len_ident(right))
+                {
+                    let iv_nonneg = fctx
+                        .locals
+                        .get(iv)
+                        .is_some_and(|s| s.ty.is_unsigned())
+                        || contracts.iter().any(|c| {
+                            matches!(c.kind, ContractKind::Invariant)
+                                && split_conjunctions(&c.expr).into_iter().any(|part| {
+                                    matches!(
+                                        &part.kind,
+                                        ExprKind::Binary { op: BinOp::Ge, left: l, right: r }
+                                            if matches!(&l.kind, ExprKind::Ident(n) if n == iv)
+                                                && self.eval_const_i64(r).is_some_and(|k| k >= 0)
+                                    ) || matches!(
+                                        &part.kind,
+                                        ExprKind::Binary { op: BinOp::Le, left: l, right: r }
+                                            if matches!(&r.kind, ExprKind::Ident(n) if n == iv)
+                                                && self.eval_const_i64(l).is_some_and(|k| k >= 0)
+                                    )
+                                })
+                        });
+                    if iv_nonneg
+                        && fctx
+                            .locals
+                            .get(arr)
+                            .is_some_and(|s| matches!(s.ty, CgTy::DmArray(_)))
+                        && !body.is_empty()
+                        && Self::loop_body_preserves_verified_bounds(body, iv, arr)
+                    {
+                        fctx.verified_in_bounds
+                            .insert((arr.to_string(), iv.clone()));
+                    }
+                }
+            }
+        }
         let while_narrow_saved =
             self.push_option_narrowings(&Self::extract_narrowings_when_true(cond), fctx);
         let drop_depth = fctx.drop_scopes.len();
@@ -7865,6 +8997,7 @@ declare void @llvm.assume(i1)"#
         fctx.loop_stack.pop();
         let loop_drops = fctx.drop_scopes.pop().unwrap_or_default();
         Self::pop_option_narrowings(while_narrow_saved, fctx);
+        fctx.verified_in_bounds = saved_verified_in_bounds;
         Self::restore_scoped_locals(&pre_locals, &saved_narrowed, fctx);
         if !fctx.terminated {
             self.emit_drop_scope_vars(&loop_drops);
@@ -7872,6 +9005,115 @@ declare void @llvm.assume(i1)"#
         }
         fctx.terminated = false;
         writeln!(self.body_ir, "{end_lbl}:").unwrap();
+    }
+
+    /// Returns true if `body` does not mutate `iv` anywhere except possibly in its final
+    /// statement (e.g. `i += 1`) and does not reassign or shrink `arr`.
+    fn loop_body_preserves_verified_bounds(body: &[Stmt], iv: &str, arr: &str) -> bool {
+        fn stmt_mutates_var(s: &Stmt, var: &str) -> bool {
+            match &s.kind {
+                StmtKind::TypedLet { name, .. } => name == var,
+                StmtKind::Assign { target, .. } => match target {
+                    AssignTarget::Expr(e) => match &e.kind {
+                        ExprKind::Ident(n) => n == var,
+                        ExprKind::Unary {
+                            op: UnaryOp::Mut,
+                            expr: inner,
+                        } => matches!(&inner.kind, ExprKind::Ident(n) if n == var),
+                        _ => false,
+                    },
+                    AssignTarget::Tuple(ns) => ns.iter().any(|n| n == var),
+                    AssignTarget::Multi(es) => es
+                        .iter()
+                        .any(|e| matches!(&e.kind, ExprKind::Ident(n) if n == var)),
+                    AssignTarget::StructFields(fs) => fs.iter().any(|(_, b)| b == var),
+                },
+                StmtKind::While { body, .. }
+                | StmtKind::For { body, .. }
+                | StmtKind::Defer(body) => body.iter().any(|st| stmt_mutates_var(st, var)),
+                StmtKind::Expr(e) => match &e.kind {
+                    ExprKind::If {
+                        then_branch,
+                        elsifs,
+                        else_branch,
+                        ..
+                    } => {
+                        then_branch.iter().any(|st| stmt_mutates_var(st, var))
+                            || elsifs
+                                .iter()
+                                .any(|(_, b)| b.iter().any(|st| stmt_mutates_var(st, var)))
+                            || else_branch
+                                .as_ref()
+                                .is_some_and(|eb| eb.iter().any(|st| stmt_mutates_var(st, var)))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        fn stmt_may_change_arr_len(s: &Stmt, arr: &str) -> bool {
+            if stmt_mutates_var(s, arr) {
+                return true;
+            }
+            fn expr_changes_len(e: &Expr, arr: &str) -> bool {
+                match &e.kind {
+                    ExprKind::Call { callee, args, .. } => {
+                        if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                            if matches!(&base.kind, ExprKind::Ident(n) if n == arr)
+                                && field.ends_with('!')
+                            {
+                                return true;
+                            }
+                        }
+                        // Passing `arr` as a bare argument to a mutating call
+                        if args
+                            .iter()
+                            .any(|a| matches!(&a.value.kind, ExprKind::Ident(n) if n == arr))
+                        {
+                            return true;
+                        }
+                        expr_changes_len(callee, arr)
+                            || args.iter().any(|a| expr_changes_len(&a.value, arr))
+                    }
+                    ExprKind::Binary { left, right, .. } => {
+                        expr_changes_len(left, arr) || expr_changes_len(right, arr)
+                    }
+                    ExprKind::Unary { expr, .. } => expr_changes_len(expr, arr),
+                    ExprKind::If {
+                        then_branch,
+                        elsifs,
+                        else_branch,
+                        ..
+                    } => {
+                        then_branch.iter().any(|st| stmt_may_change_arr_len(st, arr))
+                            || elsifs
+                                .iter()
+                                .any(|(_, b)| b.iter().any(|st| stmt_may_change_arr_len(st, arr)))
+                            || else_branch.as_ref().is_some_and(|eb| {
+                                eb.iter().any(|st| stmt_may_change_arr_len(st, arr))
+                            })
+                    }
+                    _ => false,
+                }
+            }
+            match &s.kind {
+                StmtKind::Expr(e)
+                | StmtKind::TypedLet { value: e, .. }
+                | StmtKind::Assign { value: e, .. } => expr_changes_len(e, arr),
+                StmtKind::While { body, .. }
+                | StmtKind::For { body, .. }
+                | StmtKind::Defer(body) => body.iter().any(|st| stmt_may_change_arr_len(st, arr)),
+                _ => false,
+            }
+        }
+        let non_last = &body[..body.len().saturating_sub(1)];
+        if non_last.iter().any(|s| stmt_mutates_var(s, iv)) {
+            return false;
+        }
+        if body.iter().any(|s| stmt_may_change_arr_len(s, arr)) {
+            return false;
+        }
+        true
     }
 
     // ==================== Pre-Loop Bounds-Check Versioning (AOT BCE) ====================
@@ -9487,6 +10729,12 @@ declare void @llvm.assume(i1)"#
             coalesced_array_bounds: HashMap::new(),
             unchecked_arrays: HashMap::new(),
             in_versioned_loop: false,
+            ret_by_val: false,
+            rvo_dest: None,
+            allow_verified_opts: false,
+            verified_in_bounds: HashSet::new(),
+            stack_promoted_arrays: HashMap::new(),
+            active_stack_promoted_arrays: HashSet::new(),
         };
 
         let local_idx_ptr = self.fresh_tmp();
@@ -9957,6 +11205,50 @@ declare void @llvm.assume(i1)"#
                                     .unwrap();
                                     return Some((eptr, *elem));
                                 }
+                                // Item #10: Direct bounds-check elision when `allow_verified_opts`
+                                // has a verified `requires` / `invariant` proving `0 <= idx < arr.len`!
+                                if fctx.allow_verified_opts && !fctx.in_trusted_block {
+                                    let idx_ident = match &index.kind {
+                                        ExprKind::Ident(n) => Some(n.as_str()),
+                                        ExprKind::FieldAccess { base: ib, field, .. }
+                                            if matches!(
+                                                field.as_str(),
+                                                "to_u64" | "to_i64" | "to_size" | "to_int"
+                                            ) =>
+                                        {
+                                            match &ib.kind {
+                                                ExprKind::Ident(n) => Some(n.as_str()),
+                                                _ => None,
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(idx_name) = idx_ident {
+                                        if fctx
+                                            .verified_in_bounds
+                                            .contains(&(arr_name.clone(), idx_name.to_string()))
+                                        {
+                                            let sz = self.opts.target.size_ty();
+                                            let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                                            let data_ptr = self.fresh_tmp();
+                                            let eptr = self.fresh_tmp();
+                                            let elem_ll = elem.llvm_slot_name(self.opts.target);
+                                            writeln!(
+                                                self.body_ir,
+                                                "  {data_ptr} = load ptr, ptr {bptr}, !tbaa !{hdr_tbaa}"
+                                            )
+                                            .unwrap();
+                                            writeln!(
+                                                self.body_ir,
+                                                "  {eptr} = getelementptr inbounds nuw {elem_ll}, ptr {data_ptr}, {sz} {}",
+                                                iv.reg
+                                            )
+                                            .unwrap();
+                                            self.stats.verified_elided_checks += 1;
+                                            return Some((eptr, *elem));
+                                        }
+                                    }
+                                }
                             }
                             let eptr = self.emit_array_checked_gep(&bptr, &iv.reg, &elem);
                             Some((eptr, *elem))
@@ -10300,9 +11592,13 @@ declare void @llvm.assume(i1)"#
                     ty: CgTy::I64,
                 }
             }
-            ExprKind::FieldRef(_) => {
+            ExprKind::FieldRef(field) => {
                 if let Some((ptr, ty)) = self.emit_lvalue_ptr(expr, fctx) {
-                    self.load_slot(&LocalSlot { ptr, ty })
+                    let range_md = fctx
+                        .owner
+                        .clone()
+                        .and_then(|o| self.struct_field_range_md(&o, field, &ty, fctx));
+                    self.load_slot_with_range(&LocalSlot { ptr, ty }, range_md)
                 } else {
                     Val {
                         reg: "0".to_string(),
@@ -16215,6 +17511,12 @@ declare void @llvm.assume(i1)"#
             coalesced_array_bounds: HashMap::new(),
             unchecked_arrays: HashMap::new(),
             in_versioned_loop: false,
+            ret_by_val: false,
+            rvo_dest: None,
+            allow_verified_opts: false,
+            verified_in_bounds: HashSet::new(),
+            stack_promoted_arrays: HashMap::new(),
+            active_stack_promoted_arrays: HashSet::new(),
                 };
                 let mut arm_val = Val {
                     reg: "0".to_string(),
@@ -17560,6 +18862,12 @@ declare void @llvm.assume(i1)"#
             coalesced_array_bounds: HashMap::new(),
             unchecked_arrays: HashMap::new(),
             in_versioned_loop: false,
+            ret_by_val: false,
+            rvo_dest: None,
+            allow_verified_opts: false,
+            verified_in_bounds: HashSet::new(),
+            stack_promoted_arrays: HashMap::new(),
+            active_stack_promoted_arrays: HashSet::new(),
         };
 
         for (pname, pty) in params.iter().zip(param_cgtys.iter()) {
@@ -18704,7 +20012,24 @@ declare void @llvm.assume(i1)"#
     fn emit_struct_init(&mut self, name: &str, args: &[Arg], fctx: &mut FnEmitCtx) -> Val {
         let layout = self.structs[name].clone();
         let sty = CgTy::Struct(name.to_string());
-        let out = self.zero_val(&sty);
+        // Consume any direct RVO destination BEFORE evaluating field arguments so nested
+        // constructors cannot steal `%_ret`.
+        let rvo_dest = fctx.rvo_dest.take();
+        let out = if let Some(dest) = rvo_dest.filter(|_| fctx.ret_ty == sty) {
+            if args.len() < layout.fields.len() {
+                writeln!(
+                    self.body_ir,
+                    "  store %struct.{name} zeroinitializer, ptr {dest}"
+                )
+                .unwrap();
+            }
+            Val {
+                reg: dest,
+                ty: sty.clone(),
+            }
+        } else {
+            self.zero_val(&sty)
+        };
 
         for (pos, arg) in args.iter().enumerate() {
             let fidx = if let Some(ref aname) = arg.name {
@@ -18725,7 +20050,7 @@ declare void @llvm.assume(i1)"#
                     let gep = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  {gep} = getelementptr inbounds %struct.{name}, ptr {}, i32 0, i32 {lidx}",
+                        "  {gep} = getelementptr inbounds nuw %struct.{name}, ptr {}, i32 0, i32 {lidx}",
                         out.reg
                     )
                     .unwrap();
@@ -19950,6 +21275,72 @@ declare void @llvm.assume(i1)"#
                     let v = self.emit_expr(&args[0].value, fctx);
                     let cv = self.coerce_val(v, &elem_ty);
                     let cv = self.materialize_owned_sink(&args[0].value, cv, fctx);
+                    let is_stack_promoted = fctx.active_stack_promoted_arrays.iter().any(|n| {
+                        fctx.locals
+                            .get(n)
+                            .is_some_and(|s| s.ptr == bval.reg)
+                    });
+                    if is_stack_promoted && self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        // Stack-promoted array with statically proven `len < cap`: emit direct
+                        // inline store with ZERO `@dm_array_push` call so LLVM can SROA the buffer!
+                        let hdr_tbaa = self.tbaa_dm_array_hdr_md();
+                        let len_range = self.nonneg_size_range_md();
+                        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                        let len_gep = self.fresh_tmp();
+                        let len_val = self.fresh_tmp();
+                        let data_ptr = self.fresh_tmp();
+                        let eptr = self.fresh_tmp();
+                        let next_len = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_gep} = getelementptr inbounds nuw %DmArray, ptr {}, i32 0, i32 1",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {len_val} = load {sz}, ptr {len_gep}, !tbaa !{hdr_tbaa}, !range !{len_range}"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {data_ptr} = load ptr, ptr {}, !tbaa !{hdr_tbaa}",
+                            bval.reg
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  {eptr} = getelementptr inbounds nuw {elem_ll}, ptr {data_ptr}, {sz} {len_val}"
+                        )
+                        .unwrap();
+                        let esz = elem_ty.byte_size(
+                            self.opts.target,
+                            &self.structs,
+                            &self.payload_enums,
+                        );
+                        if elem_ty.is_aggregate() && esz > 0 && esz <= 16 {
+                            let lv = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {lv} = load {elem_ll}, ptr {}", cv.reg)
+                                .unwrap();
+                            writeln!(self.body_ir, "  store {elem_ll} {lv}, ptr {eptr}").unwrap();
+                        } else {
+                            self.store_into_ptr(&eptr, &cv);
+                        }
+                        writeln!(
+                            self.body_ir,
+                            "  {next_len} = add nuw nsw {sz} {len_val}, 1"
+                        )
+                        .unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  store {sz} {next_len}, ptr {len_gep}, !tbaa !{hdr_tbaa}"
+                        )
+                        .unwrap();
+                        return Val {
+                            reg: "0".to_string(),
+                            ty: CgTy::Void,
+                        };
+                    }
                     if self.can_direct_gep_array_elem_checked(&elem_ty) {
                         let hdr_tbaa = self.tbaa_dm_array_hdr_md();
                         let len_range = self.nonneg_size_range_md();
@@ -20786,14 +22177,18 @@ declare void @llvm.assume(i1)"#
                     let gep = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  {gep} = getelementptr inbounds %struct.{sname}, ptr {}, i32 0, i32 {lidx}",
+                        "  {gep} = getelementptr inbounds nuw %struct.{sname}, ptr {}, i32 0, i32 {lidx}",
                         bval.reg
                     )
                     .unwrap();
-                    return self.load_slot(&LocalSlot {
-                        ptr: gep,
-                        ty: fty.clone(),
-                    });
+                    let range_md = self.struct_field_range_md(&sname, field, fty, fctx);
+                    return self.load_slot_with_range(
+                        &LocalSlot {
+                            ptr: gep,
+                            ty: fty.clone(),
+                        },
+                        range_md,
+                    );
                 }
             }
         }
@@ -20998,8 +22393,12 @@ declare void @llvm.assume(i1)"#
         arg_vals: Vec<(Val, bool)>,
         fctx: &FnEmitCtx,
     ) -> Val {
+        let use_direct_reg = self.fn_uses_direct_reg(meta);
+        let cc = self.fn_cc_prefix(meta);
+        let ret_by_val = use_direct_reg && self.is_direct_reg_struct(&meta.ret);
+        let ret_uses_sret = meta.ret.is_aggregate() && !ret_by_val;
         let mut call_parts = Vec::new();
-        let ret_slot = if meta.ret.is_aggregate() {
+        let ret_slot = if ret_uses_sret {
             let s = self.alloc_agg(&meta.ret);
             call_parts.push(format!("ptr {}", s.reg));
             Some(s)
@@ -21012,6 +22411,8 @@ declare void @llvm.assume(i1)"#
         let mut eval_param_vals: Vec<(ParamMode, String, Val)> = Vec::new();
         let mut post_call_string_drops: Vec<String> = Vec::new();
         for ((mode, pname, pty), (aval, is_lvalue)) in meta.params.iter().zip(arg_vals) {
+            let param_by_val =
+                use_direct_reg && *mode != ParamMode::Mut && self.is_direct_reg_struct(pty);
             if *mode == ParamMode::Mut {
                 if is_lvalue || aval.ty.is_aggregate() {
                     call_parts.push(format!("ptr {}", aval.reg));
@@ -21020,6 +22421,13 @@ declare void @llvm.assume(i1)"#
                     let s = self.store_to_slot(&cv);
                     call_parts.push(format!("ptr {}", s.ptr));
                 }
+            } else if param_by_val {
+                let cv = self.coerce_val(aval, pty);
+                let pll = pty.llvm_name(self.opts.target);
+                let pv = self.fresh_tmp();
+                writeln!(self.body_ir, "  {pv} = load {pll}, ptr {}", cv.reg).unwrap();
+                call_parts.push(format!("{pll} {pv}"));
+                eval_param_vals.push((*mode, pname.clone(), cv));
             } else if pty.is_aggregate() {
                 let needs_temp_drop = *mode != ParamMode::Take
                     && matches!(pty, CgTy::DmString)
@@ -21042,25 +22450,37 @@ declare void @llvm.assume(i1)"#
             && ret_slot.is_none()
             && self_ptr.is_none()
             && post_call_string_drops.is_empty()
-            && meta
-                .params
-                .iter()
-                .all(|(m, _, t)| *m != ParamMode::Mut && !t.is_aggregate());
+            && meta.params.iter().all(|(m, _, t)| {
+                *m != ParamMode::Mut && (!t.is_aggregate() || (use_direct_reg && self.is_direct_reg_struct(t)))
+            });
         let call_kw = if is_tail { "tail call" } else { "call" };
 
         let ret_val = if let Some(rs) = ret_slot {
             writeln!(
                 self.body_ir,
-                "  call void @{}({})",
+                "  call {cc}void @{}({})",
                 meta.llvm_name,
                 call_parts.join(", ")
             )
             .unwrap();
             rs
+        } else if ret_by_val {
+            let rv = self.fresh_tmp();
+            let rll = meta.ret.llvm_name(self.opts.target);
+            writeln!(
+                self.body_ir,
+                "  {rv} = {call_kw} {cc}{rll} @{}({})",
+                meta.llvm_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            let rs = self.alloc_agg(&meta.ret);
+            writeln!(self.body_ir, "  store {rll} {rv}, ptr {}", rs.reg).unwrap();
+            rs
         } else if matches!(meta.ret, CgTy::Void) {
             writeln!(
                 self.body_ir,
-                "  {call_kw} void @{}({})",
+                "  {call_kw} {cc}void @{}({})",
                 meta.llvm_name,
                 call_parts.join(", ")
             )
@@ -21074,7 +22494,7 @@ declare void @llvm.assume(i1)"#
             let rll = meta.ret.llvm_name(self.opts.target);
             writeln!(
                 self.body_ir,
-                "  {t} = {call_kw} {rll} @{}({})",
+                "  {t} = {call_kw} {cc}{rll} @{}({})",
                 meta.llvm_name,
                 call_parts.join(", ")
             )
@@ -24032,6 +25452,12 @@ declare void @llvm.assume(i1)"#
             coalesced_array_bounds: HashMap::new(),
             unchecked_arrays: HashMap::new(),
             in_versioned_loop: false,
+            ret_by_val: false,
+            rvo_dest: None,
+            allow_verified_opts: false,
+            verified_in_bounds: HashSet::new(),
+            stack_promoted_arrays: HashMap::new(),
+            active_stack_promoted_arrays: HashSet::new(),
         };
 
         for (i, (cname, slot)) in captures.iter().enumerate() {
@@ -26028,6 +27454,12 @@ struct FnEmitCtx {
     coalesced_array_bounds: HashMap<(String, String), CoalescedArrayBounds>,
     unchecked_arrays: HashMap<String, UncheckedArrayInfo>,
     in_versioned_loop: bool,
+    ret_by_val: bool,
+    rvo_dest: Option<String>,
+    allow_verified_opts: bool,
+    verified_in_bounds: HashSet<(String, String)>,
+    stack_promoted_arrays: HashMap<String, usize>,
+    active_stack_promoted_arrays: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -27264,21 +28696,18 @@ end
         assert!(ir.contains("declare ptr @dm_array_get_ptr(ptr captures(none), i64) #10"));
         assert!(ir.contains("declare void @dm_rt_array_oob_abort(i64, i64) #11"));
 
-        // 2. Internalization, purity, willreturn, nofree, nosync, MVS pointer & range attributes
-        assert!(ir.contains("define internal noundef ") && ir.contains("@dm_fn_clamp_pos("));
+        // 2. Internalization, fastcc, purity, willreturn, nofree, nosync, MVS pointer & range attributes
+        assert!(ir.contains("define internal fastcc noundef ") && ir.contains("@dm_fn_clamp_pos("));
         assert!(ir.contains("memory(none)"));
         assert!(ir.contains("willreturn"));
         assert!(ir.contains("nofree"));
         assert!(ir.contains("nosync"));
         assert!(ir.contains(
-            "define internal noundef double @dm_fn_norm2_vec(ptr noalias readonly captures(none) noundef nonnull dereferenceable(16) align 8 %arg_v)"
+            "define internal fastcc noundef double @dm_fn_norm2_vec(%struct.Vec2 %arg_v)"
         ));
-        assert!(ir.contains("memory(read)"));
+        assert!(ir.contains("define internal fastcc void @dm_fn_bump_both(ptr noalias writable captures(none) noundef nonnull dereferenceable(8) align 8 %arg_a, ptr noalias writable captures(none) noundef nonnull dereferenceable(8) align 8 %arg_b)"));
         assert!(ir.contains(
-            "define internal void @dm_fn_bump_both(ptr noalias writable captures(none) noundef nonnull dereferenceable(8) align 8 %arg_a, ptr noalias writable captures(none) noundef nonnull dereferenceable(8) align 8 %arg_b)"
-        ));
-        assert!(ir.contains(
-            "define internal void @dm_fn_make_vec(ptr noalias noundef writable captures(none) initializes((0, 16)) nonnull dereferenceable(16) align 8 %_ret,"
+            "define internal fastcc %struct.Vec2 @dm_fn_make_vec("
         ));
         // C main stays external
         assert!(ir.contains("define i32 @main(i32 %argc, ptr %argv) #0 {"));
@@ -27303,7 +28732,7 @@ end
         assert!(stats.assumes_emitted >= 1);
 
         // 5. Tail-call marking
-        assert!(ir.contains("tail call i64 @dm_fn_fact_acc("));
+        assert!(ir.contains("tail call fastcc i64 @dm_fn_fact_acc("));
 
         // 6. Loop vectorization metadata
         assert!(ir.contains("!llvm.loop !"));
@@ -29330,7 +30759,7 @@ end
 
         assert!(stats.assumes_emitted >= 6);
         assert!(stats.range_attrs_emitted >= 4);
-        assert!(stats.deref_nonnull_params >= 3);
+        assert!(stats.deref_nonnull_params >= 2);
         assert!(stats.nofree_fns_detected >= 5);
         assert!(stats.nsw_nuw_ops >= 2);
         assert!(stats.struct_invariants_assumed >= 2);
@@ -29658,10 +31087,13 @@ end
         assert!(!f_meth.contains("dm_Boxed__panic_now"), "s.panic_now MUST NOT be called in entry:\n{f_meth}");
 
         let f_safe = extract_fn("dm_fn_ub1_safe_field_and_len");
-        assert_eq!(
-            f_safe.matches("call void @llvm.assume(i1 ").count(),
-            2,
-            "safe s.x > 0 && arr.len > 0 MUST emit 2 assumes:\n{f_safe}"
+        assert!(
+            f_safe.matches("call void @llvm.assume(i1 ").count() >= 2,
+            "safe s.x > 0 && arr.len > 0 MUST emit >= 2 assumes:\n{f_safe}"
+        );
+        assert!(
+            f_safe.contains("call void @llvm.assume(i1 true) [\"align\"("),
+            "verified arr.len > 0 should emit assume operand bundles:\n{f_safe}"
         );
 
         // UB #2 checks
@@ -31589,10 +33021,10 @@ end
         );
         assert!(ir.contains("str_sso") && ir.contains("str_ext"));
 
-        // 2. Recursive readonly function gets `noalias readonly captures(none)` on borrowed Array param
+        // 2. Recursive readonly function gets `fastcc` + `noalias readonly captures(none)` on borrowed Array param
         assert!(
-            ir.contains("define internal noundef i64 @dm_fn_eval_expr(ptr noalias readonly captures(none) noundef nonnull dereferenceable(32) align 8 %arg_arena,"),
-            "recursive readonly fn should get `noalias readonly captures(none)` on borrowed Array param"
+            ir.contains("define internal fastcc noundef i64 @dm_fn_eval_expr(ptr noalias readonly captures(none) noundef nonnull dereferenceable(32) align 8 %arg_arena,"),
+            "recursive readonly fn should get `fastcc` + `noalias readonly captures(none)` on borrowed Array param"
         );
 
         let out_o0 = compile_and_run_v02(
@@ -31740,7 +33172,7 @@ end
         )
         .expect("ir wave5 attrs ok");
 
-        assert!(ir.contains("writable captures(none) initializes((0, 16))"));
+        assert!(ir.contains("define internal fastcc %struct.Pair @dm_fn_make_pair("));
         assert!(ir.contains("ptr noalias readonly captures(none) noundef nonnull dereferenceable(16) align 8 %self"));
         assert!(ir.contains("ptr noalias writable captures(none) noundef nonnull dereferenceable(16) align 8 %arg_p"));
         assert!(ir.contains("attributes #12 = { nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }"));
@@ -32095,5 +33527,339 @@ end
             !status.status.success(),
             "versioned loop OOB at limit == len MUST take slow path and abort!"
         );
+    }
+
+    #[test]
+    fn wave7_fastcc_rvo_and_small_pod_register_passing() {
+        let src = r##"
+module Wave7FastccRvoTest
+
+struct Vec3
+  x: Float64
+  y: Float64
+  z: Float64
+end
+
+struct Node
+  left: Int32
+  right: Int32
+end
+
+struct BigBody
+  x: Float64
+  y: Float64
+  z: Float64
+  vx: Float64
+  vy: Float64
+  vz: Float64
+end
+
+def add_vec3(a: Vec3, b: Vec3) -> Vec3
+  Vec3.new(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z)
+end
+
+def make_node(l: Int32, r: Int32) -> Node
+  Node.new(left: l, right: r)
+end
+
+def make_big(v: Float64) -> BigBody
+  BigBody.new(x: v, y: v + 1.0, z: v + 2.0, vx: v + 3.0, vy: v + 4.0, vz: v + 5.0)
+end
+
+def callback_add(a: Int64, b: Int64) -> Int64
+  a + b
+end
+
+def apply_cb(f: Fn(Int64, Int64) -> Int64, x: Int64, y: Int64) -> Int64
+  f(x, y)
+end
+
+def main -> Int64
+  v = add_vec3(Vec3.new(x: 1.0, y: 2.0, z: 3.0), Vec3.new(x: 4.0, y: 5.0, z: 6.0))
+  n = make_node(7_i32, 8_i32)
+  b = make_big(1.0)
+  cb_res = apply_cb(callback_add, 10, 20)
+  total = (v.x + v.y + v.z + b.x + b.vz).to_i64 + n.left.to_i64 + n.right.to_i64 + cb_res
+  puts "#{total}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave7 fastcc/rvo ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir ok");
+
+        // 1. Small POD structs (Vec3 24B HFA, Node 8B) pass & return directly by value under fastcc
+        assert!(
+            ir.contains("define internal fastcc %struct.Vec3 @dm_fn_add_vec3(%struct.Vec3 %arg_a, %struct.Vec3 %arg_b)"),
+            "Vec3 should pass & return by value in registers under fastcc:\n{ir}"
+        );
+        assert!(
+            ir.contains("call fastcc %struct.Vec3 @dm_fn_add_vec3("),
+            "call site should emit call fastcc %struct.Vec3"
+        );
+        assert!(
+            ir.contains("define internal fastcc %struct.Node @dm_fn_make_node("),
+            "Node should return by value under fastcc"
+        );
+
+        // 2. Large struct (BigBody 48B) uses direct RVO into %_ret with ZERO llvm.memcpy!
+        let big_ir = ir
+            .split("define ")
+            .find(|s| s.contains("@dm_fn_make_big("))
+            .expect("make_big define");
+        assert!(
+            big_ir.starts_with("internal fastcc void @dm_fn_make_big("),
+            "make_big should be internal fastcc sret:\n{big_ir}"
+        );
+        assert!(
+            !big_ir.contains("llvm.memcpy"),
+            "direct RVO into %_ret MUST eliminate llvm.memcpy in make_big:\n{big_ir}"
+        );
+
+        // 3. Negative checks: main and address-taken callback_add MUST stay ccc (NO fastcc)!
+        assert!(ir.contains("define i32 @main(i32 %argc, ptr %argv) #0 {"));
+        assert!(
+            !ir.contains("fastcc noundef i64 @dm_fn_main("),
+            "dm_fn_main must NOT be fastcc"
+        );
+        let cb_def = ir
+            .lines()
+            .find(|l| l.starts_with("define ") && l.contains("@dm_fn_callback_add("))
+            .expect("callback_add define");
+        assert!(
+            !cb_def.contains("fastcc"),
+            "address-taken callback_add MUST stay ccc:\n{cb_def}"
+        );
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        assert_eq!(out_o0, out_o3);
+        assert_eq!(out_o3, "73");
+    }
+
+    #[test]
+    fn wave7_mvs_stack_promotion_positive_and_negative() {
+        let src = r##"
+module Wave7StackPromoTest
+
+struct Body
+  x: Float64
+  y: Float64
+  m: Float64
+end
+
+def advance!(mut bodies: Array[Body], dt: Float64)
+  i = 0
+  while i < bodies.len
+    bodies[i].x += dt * bodies[i].m
+    i += 1
+  end
+end
+
+def counted_push(n: Int64) -> Int64
+  mut perm = Array[Int64].with_capacity(n.to_u64)
+  i = 0
+  while i < n
+    perm.push!(i * 2)
+    i += 1
+  end
+  perm[0] + perm[n - 1]
+end
+
+def promoted_only -> Int64
+  mut bodies = Array[Body].with_capacity(3_u64)
+  bodies.push!(Body.new(x: 1.0, y: 2.0, m: 3.0))
+  bodies.push!(Body.new(x: 4.0, y: 5.0, m: 6.0))
+  bodies.push!(Body.new(x: 7.0, y: 8.0, m: 9.0))
+  advance!(mut bodies, 2.0)
+  lit = [10, 20, 30]
+  (bodies[0].x + bodies[2].x).to_i64 + lit[1]
+end
+
+def escaping_heap -> Array[Int64]
+  mut a = Array[Int64].with_capacity(3_u64)
+  a.push!(7)
+  a.push!(8)
+  a
+end
+
+def unbounded_heap -> Int64
+  mut a = Array[Int64].with_capacity(2_u64)
+  a.push!(1)
+  a.push!(2)
+  a.push!(3)
+  a[2]
+end
+
+def main -> Int64
+  r1 = promoted_only()
+  r2 = counted_push(6)
+  esc = escaping_heap()
+  r3 = unbounded_heap()
+  puts "#{r1}|#{r2}|#{esc[0]}|#{r3}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave7 stack promo ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir ok");
+
+        let extract_fn = |sym: &str| -> &str {
+            ir.split("define ")
+                .find(|s| s.contains(sym))
+                .unwrap_or_else(|| panic!("missing define {sym}"))
+        };
+
+        // Positive: promoted_only & counted_push use stack allocas with ZERO heap alloc/free/push!
+        let promo_ir = extract_fn("@dm_fn_promoted_only(");
+        assert!(promo_ir.contains("alloca [3 x %struct.Body]"), "bodies not stack-promoted:\n{promo_ir}");
+        assert!(promo_ir.contains("alloca [3 x i64]"), "lit not stack-promoted:\n{promo_ir}");
+        assert!(
+            !promo_ir.contains("@dm_rt_array_with_capacity")
+                && !promo_ir.contains("@dm_array_free")
+                && !promo_ir.contains("@dm_array_push"),
+            "promoted_only MUST have 0 heap alloc/free/push calls:\n{promo_ir}"
+        );
+
+        let counted_ir = extract_fn("@dm_fn_counted_push(");
+        assert!(counted_ir.contains("alloca [6 x i64]"), "perm not stack-promoted:\n{counted_ir}");
+        assert!(
+            !counted_ir.contains("@dm_rt_array_with_capacity")
+                && !counted_ir.contains("@dm_array_free")
+                && !counted_ir.contains("@dm_array_push"),
+            "counted_push MUST have 0 heap alloc/free/push calls:\n{counted_ir}"
+        );
+
+        // Negative: escaping_heap & unbounded_heap MUST stay heap-allocated!
+        let esc_ir = extract_fn("@dm_fn_escaping_heap(");
+        assert!(
+            esc_ir.contains("@dm_rt_array_with_capacity"),
+            "escaping_heap MUST stay heap-allocated:\n{esc_ir}"
+        );
+        let unb_ir = extract_fn("@dm_fn_unbounded_heap(");
+        assert!(
+            unb_ir.contains("@dm_rt_array_with_capacity") && unb_ir.contains("@dm_array_free"),
+            "unbounded_heap MUST stay heap-allocated and freed:\n{unb_ir}"
+        );
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        assert_eq!(out_o0, out_o3);
+        assert_eq!(out_o3, "52|10|7|3");
+    }
+
+    #[test]
+    fn wave7_contract_driven_llvm23_bundles_field_range_and_verified_bce() {
+        let src = r##"
+module Wave7ContractOptsTest
+
+type BasisPoints = Int64 where 0 <= self && self <= 10000
+
+struct Config
+  rate: BasisPoints
+  limit: Int64
+  invariant @limit >= 1 && @limit <= 500
+end
+
+verified def read_verified_at(arr: Array[Int64], idx: Int64) -> Int64
+  requires arr.len > 0
+  requires 0 <= idx && idx < arr.len
+  arr[idx]
+end
+
+verified def read_config_verified(c: Config) -> Int64
+  c.rate + c.limit
+end
+
+def read_unverified_at(arr: Array[Int64], idx: Int64) -> Int64
+  arr[idx]
+end
+
+def read_config_unverified(c: Config) -> Int64
+  c.rate + c.limit
+end
+
+def main -> Int64
+  arr = [11, 22, 33, 44]
+  cfg = Config.new(rate: 250, limit: 100)
+  a = read_verified_at(arr, 2)
+  b = read_config_verified(cfg)
+  c = read_unverified_at(arr, 1)
+  d = read_config_unverified(cfg)
+  puts "#{a}|#{b}|#{c}|#{d}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave7 contracts ok");
+        let mut opts = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+        opts.runtime_contracts = false;
+        let (ir, stats) = emit_llvm_ir_with_stats(&checked, &opts).expect("ir ok");
+
+        let extract_fn = |sym: &str| -> &str {
+            ir.split("define ")
+                .find(|s| s.contains(sym))
+                .unwrap_or_else(|| panic!("missing define {sym}"))
+        };
+
+        // 1. Assume operand bundles + direct bounds-check elision in verified function!
+        let ver_at = extract_fn("@dm_fn_read_verified_at(");
+        assert!(
+            ver_at.contains("call void @llvm.assume(i1 true) [\"align\"(")
+                && ver_at.contains("\"nonnull\"(")
+                && ver_at.contains("\"dereferenceable\"("),
+            "verified arr.len > 0 must emit assume operand bundles:\n{ver_at}"
+        );
+        assert!(
+            !ver_at.contains("@dm_rt_array_oob_abort"),
+            "verified requires 0 <= idx < arr.len must elide bounds check directly:\n{ver_at}"
+        );
+        assert!(stats.verified_elided_checks >= 1);
+
+        // 2. `!range` metadata on verified struct field loads (refined type & struct invariant)
+        let ver_cfg = extract_fn("@dm_fn_read_config_verified(");
+        assert!(
+            ver_cfg.matches(", !range !").count() >= 2,
+            "verified struct field loads must emit !range metadata:\n{ver_cfg}"
+        );
+        assert!(ir.contains("!{i64 0, i64 10001}"));
+        assert!(ir.contains("!{i64 1, i64 501}"));
+
+        // 3. Negative: unverified functions keep bounds check & emit NO !range on struct field loads
+        let unv_at = extract_fn("@dm_fn_read_unverified_at(");
+        assert!(
+            unv_at.contains("@dm_rt_array_oob_abort"),
+            "unverified function MUST keep bounds check:\n{unv_at}"
+        );
+        let unv_cfg = extract_fn("@dm_fn_read_config_unverified(");
+        assert!(
+            !unv_cfg.contains("!range !"),
+            "unverified struct field load MUST NOT emit !range:\n{unv_cfg}"
+        );
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(src, opts);
+        assert_eq!(out_o0, out_o3);
+        assert_eq!(out_o3, "33|350|22|350");
     }
 }

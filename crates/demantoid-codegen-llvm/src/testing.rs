@@ -333,6 +333,12 @@ declare void @free(ptr) #0
             coalesced_array_bounds: HashMap::new(),
             unchecked_arrays: HashMap::new(),
             in_versioned_loop: false,
+            ret_by_val: false,
+            rvo_dest: None,
+            allow_verified_opts: false,
+            verified_in_bounds: HashSet::new(),
+            stack_promoted_arrays: HashMap::new(),
+            active_stack_promoted_arrays: HashSet::new(),
         }
     }
 
@@ -1038,9 +1044,10 @@ declare void @free(ptr) #0
             if sname == rname {
                 if let Some(mmeta) = self.method_metas.get(&(sname.clone(), "equals?".to_string())).cloned() {
                     let t = self.fresh_tmp();
+                    let cc = self.fn_cc_prefix(&mmeta);
                     writeln!(
                         self.body_ir,
-                        "  {t} = call i1 @{}(ptr {}, ptr {})",
+                        "  {t} = call {cc}i1 @{}(ptr {}, ptr {})",
                         mmeta.llvm_name, lv.reg, rv.reg
                     )
                     .unwrap();
@@ -1184,10 +1191,11 @@ declare void @free(ptr) #0
                 if let Some(to_s) = self.method_metas.get(&(sname.clone(), "to_s".to_string())).cloned() {
                     if matches!(to_s.ret, CgTy::DmString) && to_s.params.is_empty() {
                         let tmp_s = self.fresh_tmp();
+                        let cc = self.fn_cc_prefix(&to_s);
                         writeln!(self.entry_allocas, "  {tmp_s} = alloca %DmString").unwrap();
                         writeln!(
                             self.body_ir,
-                            "  call void @{}(ptr {tmp_s}, ptr {})",
+                            "  call {cc}void @{}(ptr {tmp_s}, ptr {})",
                             to_s.llvm_name, val.reg
                         )
                         .unwrap();

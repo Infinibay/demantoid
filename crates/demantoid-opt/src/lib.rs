@@ -2221,4 +2221,113 @@ end
             .noalias_mut_params
             .is_empty());
     }
+
+    #[test]
+    fn wave7_stack_promotion_and_struct_field_bounds_analysis() {
+        let src = r#"
+module Wave7OptTest
+
+type BasisPoints = Int64 where 0 <= self && self <= 10000
+
+struct BoundedBox
+  rate: BasisPoints
+  count: Int64
+  invariant @count >= 0 && @count < 256
+end
+
+def bump_elem!(mut arr: Array[Int64])
+  arr[0] += 1
+end
+
+def sum_arr(arr: Array[Int64]) -> Int64
+  arr[0] + arr[1]
+end
+
+def fannkuch_like(n: Int64) -> Int64
+  mut perm = Array[Int64].with_capacity(n.to_u64)
+  i = 0
+  while i < n
+    perm.push!(i)
+    i += 1
+  end
+  perm[0] + perm[n - 1]
+end
+
+def escaping_arr -> Array[Int64]
+  mut out = Array[Int64].with_capacity(4_u64)
+  out.push!(1)
+  out
+end
+
+def unbounded_push(k: Int64) -> Int64
+  mut over = Array[Int64].with_capacity(2_u64)
+  over.push!(1)
+  over.push!(2)
+  over.push!(3)
+  mut dyn_arr = Array[Int64].with_capacity(4_u64)
+  i = 0
+  while i < k
+    dyn_arr.push!(i)
+    i += 1
+  end
+  over[0] + dyn_arr.len
+end
+
+def main -> Int64
+  mut fixed = Array[Int64].with_capacity(3_u64)
+  fixed.push!(10)
+  fixed.push!(20)
+  fixed.push!(30)
+  bump_elem!(mut fixed)
+  lit = [1, 2, 3, 4]
+  s1 = sum_arr(fixed) + sum_arr(lit)
+  s2 = fannkuch_like(10)
+  esc = escaping_arr()
+  s3 = unbounded_push(3) + unbounded_push(7)
+  s1 + s2 + esc.len + s3
+end
+"#;
+        let checked = demantoid_typeck::check_str(src).expect("typecheck wave7 opt ok");
+        let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let (_, an, _) = optimize_program(&checked, &cfg);
+
+        // Positive: straight-line with_capacity, array literal, and counted while with const param
+        let main_info = &an.fn_info["main"];
+        assert_eq!(main_info.stack_promoted_arrays.get("fixed"), Some(&3));
+        assert_eq!(main_info.stack_promoted_arrays.get("lit"), Some(&4));
+        let fann_info = &an.fn_info["fannkuch_like"];
+        assert_eq!(fann_info.stack_promoted_arrays.get("perm"), Some(&10));
+
+        // Negative: escaping array and unbounded/over-pushed arrays MUST NOT be promoted!
+        assert!(
+            !an.fn_info["escaping_arr"]
+                .stack_promoted_arrays
+                .contains_key("out"),
+            "escaping array must NOT be stack-promoted"
+        );
+        assert!(
+            !an.fn_info["unbounded_push"]
+                .stack_promoted_arrays
+                .contains_key("over"),
+            "array with pushes > capacity must NOT be stack-promoted"
+        );
+        assert!(
+            !an.fn_info["unbounded_push"]
+                .stack_promoted_arrays
+                .contains_key("dyn_arr"),
+            "array pushed inside non-constant loop must NOT be stack-promoted"
+        );
+
+        // Struct field bounds from refined field type & struct invariant
+        let rate_b = an
+            .struct_field_bounds
+            .get(&("BoundedBox".to_string(), "rate".to_string()))
+            .expect("BoundedBox.rate bound");
+        assert_eq!(rate_b.to_llvm_range(), Some((64, 0, 10001)));
+        let count_b = an
+            .struct_field_bounds
+            .get(&("BoundedBox".to_string(), "count".to_string()))
+            .expect("BoundedBox.count bound");
+        assert_eq!(count_b.to_llvm_range(), Some((64, 0, 256)));
+    }
 }

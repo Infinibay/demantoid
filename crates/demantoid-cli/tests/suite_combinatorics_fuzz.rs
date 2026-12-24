@@ -1600,8 +1600,8 @@ end
     );
     let ir = fs::read_to_string(&unopt_ll).unwrap();
     assert!(
-        ir.contains("tail call i64 @dm_fn_range_fold("),
-        "expected tail call in combo_26 unopt IR"
+        ir.contains("tail call fastcc i64 @dm_fn_range_fold("),
+        "expected tail call fastcc in combo_26 unopt IR"
     );
     let run = Command::new(&bin).output().expect("run combo_26");
     assert!(run.status.success());
