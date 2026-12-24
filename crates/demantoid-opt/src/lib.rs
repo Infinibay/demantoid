@@ -1652,4 +1652,55 @@ end
             }
         }
     }
+
+    #[test]
+    fn interprocedural_readonly_params_and_match_pattern_purity() {
+        let src = r#"
+module Wave4Opt
+enum Expr = Lit(Int64) | Add(Int32, Int32)
+
+def eval_expr(arena: Array[Expr], idx: Int32) -> Int64
+  match arena[idx.to_i64]
+    when Expr::Lit(v)
+      v
+    when Expr::Add(a, b)
+      eval_expr(arena, a) + eval_expr(arena, b)
+  end
+end
+
+def mutate_inner(a: Array[Int64])
+  a.clear!
+end
+
+def forward_to_mutator(a: Array[Int64])
+  mutate_inner(a)
+end
+
+def main -> Int64
+  mut arena = Array[Expr].with_capacity(4_u64)
+  arena.push!(Expr::Lit(10))
+  arena.push!(Expr::Lit(32))
+  arena.push!(Expr::Add(0_i32, 1_i32))
+  r = eval_expr(arena, 2_i32)
+  arr: Array[Int64] = [1, 2]
+  forward_to_mutator(arr)
+  r
+end
+"#;
+        let checked = check_str(src).expect("typecheck");
+        let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+        let (_, analysis, _) = optimize_program(&checked, &cfg);
+
+        // Recursive `eval_expr` only reads `arena` and binds pattern locals `v`, `a`, `b`:
+        // MUST preserve `readonly_params`, `Purity::ReadOnly`, `is_nofree`, and `is_nosync`!
+        let ev = &analysis.fn_info["eval_expr"];
+        assert!(ev.readonly_params.contains("arena"));
+        assert_eq!(ev.purity, Purity::ReadOnly);
+        assert!(ev.is_nofree);
+        assert!(ev.is_nosync);
+
+        // Forwarding a borrowed param to a callee that mutates it MUST disqualify `readonly_params`!
+        assert!(!analysis.fn_info["mutate_inner"].readonly_params.contains("a"));
+        assert!(!analysis.fn_info["forward_to_mutator"].readonly_params.contains("a"));
+    }
 }

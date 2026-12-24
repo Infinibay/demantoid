@@ -3909,6 +3909,14 @@ declare void @llvm.assume(i1)"#
                             .as_ref()
                             .is_some_and(|i| i.readonly_params.contains(pname))
                     {
+                        if opt_info.as_ref().is_some_and(|i| {
+                            !has_rt_contracts
+                                && matches!(i.purity, Purity::Pure | Purity::ReadOnly)
+                                && i.is_nofree
+                                && i.is_nosync
+                        }) {
+                            attrs.push("noalias".to_string());
+                        }
                         attrs.push("readonly".to_string());
                     }
                     attrs.push("noundef".to_string());
@@ -8569,12 +8577,39 @@ declare void @llvm.assume(i1)"#
                 let (gsym, len) = self.intern_cstring(s);
                 let out = self.alloc_agg(&CgTy::DmString);
                 let sz = self.opts.target.size_ty();
+                let sso_max = self.opts.target.ptr_bytes() * 3 - 1;
+                let w0 = self.fresh_tmp();
+                let w1 = self.fresh_tmp();
+                let w2 = self.fresh_tmp();
+                let tag_p = self.fresh_tmp();
                 writeln!(
                     self.body_ir,
-                    "  call void @dm_rt_string_from_static(ptr {}, ptr {gsym}, {sz} {len})",
+                    "  {w0} = getelementptr inbounds %DmString, ptr {}, i32 0, i32 0, i32 0",
                     out.reg
                 )
                 .unwrap();
+                writeln!(self.body_ir, "  store ptr {gsym}, ptr {w0}").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {w1} = getelementptr inbounds %DmString, ptr {}, i32 0, i32 0, i32 1",
+                    out.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "  store {sz} {len}, ptr {w1}").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {w2} = getelementptr inbounds %DmString, ptr {}, i32 0, i32 0, i32 2",
+                    out.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "  store {sz} 0, ptr {w2}").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  {tag_p} = getelementptr inbounds i8, ptr {}, {sz} {sso_max}",
+                    out.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "  store i8 128, ptr {tag_p}").unwrap();
                 out
             }
             ExprKind::InterpolatedString(parts) => {
@@ -9916,17 +9951,84 @@ declare void @llvm.assume(i1)"#
         out
     }
 
+    fn emit_string_to_str_into(&mut self, dst_str_ptr: &str, src_string_ptr: &str) {
+        let sz = self.opts.target.size_ty();
+        let sso_max = self.opts.target.ptr_bytes() * 3 - 1;
+        let tag_gep = self.fresh_tmp();
+        let tag = self.fresh_tmp();
+        let is_sso = self.fresh_tmp();
+        let sso_lbl = self.fresh_lbl("str_sso");
+        let ext_lbl = self.fresh_lbl("str_ext");
+        let done_lbl = self.fresh_lbl("str_view_done");
+        writeln!(
+            self.body_ir,
+            "  {tag_gep} = getelementptr inbounds i8, ptr {src_string_ptr}, {sz} {sso_max}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  {tag} = load i8, ptr {tag_gep}").unwrap();
+        writeln!(self.body_ir, "  {is_sso} = icmp ule i8 {tag}, {sso_max}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {is_sso}, label %{sso_lbl}, label %{ext_lbl}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "{sso_lbl}:").unwrap();
+        let tag_z = self.fresh_tmp();
+        let sso_len = self.fresh_tmp();
+        writeln!(self.body_ir, "  {tag_z} = zext i8 {tag} to {sz}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {sso_len} = sub nuw nsw {sz} {sso_max}, {tag_z}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+        writeln!(self.body_ir, "{ext_lbl}:").unwrap();
+        let ext_ptr = self.fresh_tmp();
+        let ext_len_gep = self.fresh_tmp();
+        let ext_len = self.fresh_tmp();
+        writeln!(self.body_ir, "  {ext_ptr} = load ptr, ptr {src_string_ptr}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {ext_len_gep} = getelementptr inbounds %DmString, ptr {src_string_ptr}, i32 0, i32 0, i32 1"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  {ext_len} = load {sz}, ptr {ext_len_gep}").unwrap();
+        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+        let res_ptr = self.fresh_tmp();
+        let res_len = self.fresh_tmp();
+        let out_p0 = self.fresh_tmp();
+        let out_p1 = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {res_ptr} = phi ptr [ {src_string_ptr}, %{sso_lbl} ], [ {ext_ptr}, %{ext_lbl} ]"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {res_len} = phi {sz} [ {sso_len}, %{sso_lbl} ], [ {ext_len}, %{ext_lbl} ]"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {out_p0} = getelementptr inbounds %DmStr, ptr {dst_str_ptr}, i32 0, i32 0"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  store ptr {res_ptr}, ptr {out_p0}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {out_p1} = getelementptr inbounds %DmStr, ptr {dst_str_ptr}, i32 0, i32 1"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  store {sz} {res_len}, ptr {out_p1}").unwrap();
+    }
+
     fn string_to_str(&mut self, v: &Val) -> Val {
         match v.ty {
             CgTy::DmStr | CgTy::DmBytes => v.clone(),
             CgTy::DmString => {
                 let out = self.alloc_agg(&CgTy::DmStr);
-                writeln!(
-                    self.body_ir,
-                    "  call void @dm_rt_string_as_str(ptr {}, ptr {})",
-                    out.reg, v.reg
-                )
-                .unwrap();
+                self.emit_string_to_str_into(&out.reg, &v.reg);
                 out
             }
             _ => self.make_static_str(""),
@@ -21417,12 +21519,7 @@ declare void @llvm.assume(i1)"#
             )
             .unwrap();
             writeln!(self.body_ir, "{conv_lbl}:").unwrap();
-            writeln!(
-                self.body_ir,
-                "  call void @dm_rt_string_as_str(ptr {}, ptr {})",
-                vslot.ptr, slot.ptr
-            )
-            .unwrap();
+            self.emit_string_to_str_into(&vslot.ptr, &slot.ptr);
             writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
             writeln!(self.body_ir, "{done_lbl}:").unwrap();
             return self.load_slot(&vslot);
@@ -22200,12 +22297,7 @@ declare void @llvm.assume(i1)"#
             )
             .unwrap();
             writeln!(self.body_ir, "{conv_lbl}:").unwrap();
-            writeln!(
-                self.body_ir,
-                "  call void @dm_rt_string_as_str(ptr {}, ptr {})",
-                vslot.ptr, rs.ptr
-            )
-            .unwrap();
+            self.emit_string_to_str_into(&vslot.ptr, &rs.ptr);
             writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
             writeln!(self.body_ir, "{done_lbl}:").unwrap();
             return self.load_slot(&vslot);
@@ -24274,7 +24366,7 @@ end
         assert!(ir.contains("nofree"));
         assert!(ir.contains("nosync"));
         assert!(ir.contains(
-            "define internal noundef double @dm_fn_norm2_vec(ptr readonly noundef nonnull dereferenceable(16) align 8 %arg_v)"
+            "define internal noundef double @dm_fn_norm2_vec(ptr noalias readonly noundef nonnull dereferenceable(16) align 8 %arg_v)"
         ));
         assert!(ir.contains("memory(read)"));
         assert!(ir.contains(
@@ -28525,5 +28617,88 @@ end
             !ep_run.status.success(),
             "pop! on empty array MUST trap at -O3!"
         );
+    }
+
+    #[test]
+    fn perf_wave4_inline_string_to_str_aligned_enum_and_noalias_readonly() {
+        let src = r##"
+module PerfWave4
+
+enum Expr = Lit(Int64) | Triple(Int32, Int32, Int32)
+
+def eval_expr(arena: Array[Expr], idx: Int32) -> Int64
+  match arena[idx.to_i64]
+    when Expr::Lit(v)
+      v
+    when Expr::Triple(a, b, c)
+      eval_expr(arena, a) + eval_expr(arena, b) + eval_expr(arena, c)
+  end
+end
+
+def main -> Int64
+  # 1. Static literal String indexing + byte_len (inline string_from_static + string_to_str)
+  stat = "DemantoidStaticStringLongerThan23Bytes!"
+  mut s_sum = 0
+  i = 0
+  while i < stat.byte_len
+    s_sum += stat[i].to_i64
+    i += 1
+  end
+
+  # 2. SSO (short mutable) String + Heap (long mutable) String indexing
+  mut sso = String.new
+  sso << "hi!"
+  mut heap = String.new
+  heap << "0123456789abcdefghijklmnopqrstuvwxyz"
+  sso_b = sso[0].to_i64 + sso[2].to_i64
+  heap_b = heap[0].to_i64 + heap[35].to_i64
+
+  # 3. Naturally-aligned PayloadEnum (16B total, align 8, Int64 at +8, Triple at +4)
+  mut arena = Array[Expr].with_capacity(4_u64)
+  arena.push!(Expr::Lit(1000000000000))
+  arena.push!(Expr::Lit(234567))
+  arena.push!(Expr::Lit(89))
+  arena.push!(Expr::Triple(0_i32, 1_i32, 2_i32))
+  ev = eval_expr(arena, 3_i32)
+
+  puts "#{s_sum}|#{sso_b}|#{heap_b}|#{ev}"
+  0
+end
+"##;
+        let checked = check_str(src).expect("typecheck wave4 ok");
+        let ir = emit_llvm_ir(
+            &checked,
+            &CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        )
+        .expect("ir wave4 ok");
+
+        // 1. Inline DmString -> DmStr & static literal init: zero runtime calls!
+        assert!(
+            !ir.contains("call void @dm_rt_string_as_str("),
+            "string_to_str should be inlined instead of calling @dm_rt_string_as_str"
+        );
+        assert!(
+            !ir.contains("call void @dm_rt_string_from_static("),
+            "StringLit should be inlined instead of calling @dm_rt_string_from_static"
+        );
+        assert!(ir.contains("str_sso") && ir.contains("str_ext"));
+
+        // 2. Recursive readonly function gets `noalias readonly` on borrowed Array param
+        assert!(
+            ir.contains("define internal noundef i64 @dm_fn_eval_expr(ptr noalias readonly noundef nonnull dereferenceable(32) align 8 %arg_arena,"),
+            "recursive readonly fn should get `noalias readonly` on borrowed Array param"
+        );
+
+        let out_o0 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+        );
+        let out_o3 = compile_and_run_v02(
+            src,
+            CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64),
+        );
+        // "hi!" -> 'h'(104)+'!'(33)=137; heap -> '0'(48)+'z'(122)=170; ev = 1000000234656
+        assert_eq!(out_o0, out_o3);
+        assert!(out_o3.ends_with("|137|170|1000000234656"), "got: {out_o3}");
     }
 }

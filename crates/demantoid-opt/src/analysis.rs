@@ -479,6 +479,7 @@ struct SharedIndex<'a> {
     extern_methods: HashSet<String>,
     droppable_types: HashSet<String>,
     fn_param_names: HashMap<String, Vec<String>>,
+    fn_param_modes: HashMap<String, Vec<(ParamMode, String)>>,
     fn_mut_param_indices: HashMap<String, Vec<(usize, String)>>,
 }
 
@@ -517,6 +518,7 @@ struct LocalFnAnalysis {
     has_trapping_or_contracts: bool,
     tail_recursive: bool,
     readonly_params: HashSet<String>,
+    borrow_readonly_deps: Vec<(String, String, String)>,
     mut_params: Vec<(usize, String)>,
     mutated_params: HashSet<String>,
     param_bounds: HashMap<String, IntRangeBound>,
@@ -620,6 +622,7 @@ pub fn analyze_program(
     let mut known_free_fns = HashSet::new();
     let mut methods_by_name: HashMap<String, Vec<String>> = HashMap::new();
     let mut fn_param_names: HashMap<String, Vec<String>> = HashMap::new();
+    let mut fn_param_modes: HashMap<String, Vec<(ParamMode, String)>> = HashMap::new();
     let mut fn_mut_param_indices: HashMap<String, Vec<(usize, String)>> = HashMap::new();
 
     for f in &collected {
@@ -638,10 +641,12 @@ pub fn analyze_program(
         }
         let mut reg_idx = 0usize;
         let mut pnames = Vec::new();
+        let mut pmodes = Vec::new();
         let mut muts = Vec::new();
         for p in &f.decl.params {
             if let Param::Regular { mode, name, .. } = p {
                 pnames.push(name.clone());
+                pmodes.push((*mode, name.clone()));
                 if *mode == ParamMode::Mut {
                     muts.push((reg_idx, name.clone()));
                 }
@@ -649,6 +654,7 @@ pub fn analyze_program(
             }
         }
         fn_param_names.insert(f.key.clone(), pnames);
+        fn_param_modes.insert(f.key.clone(), pmodes);
         if !muts.is_empty() {
             fn_mut_param_indices.insert(f.key.clone(), muts);
         }
@@ -736,6 +742,7 @@ pub fn analyze_program(
         extern_methods,
         droppable_types,
         fn_param_names,
+        fn_param_modes,
         fn_mut_param_indices,
     };
 
@@ -903,6 +910,34 @@ pub fn analyze_program(
         for (src, dst) in &alias_edges {
             if aliased_mut_params.contains(src) && aliased_mut_params.insert(dst.clone()) {
                 changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Interprocedural fixed-point for `readonly_params`: a borrowed parameter passed
+    // to a known Demantoid function's `ParamMode::Borrow` parameter stays `readonly`
+    // iff the callee's corresponding parameter is also `readonly`.
+    let mut readonly_map: HashMap<String, HashSet<String>> = locals
+        .iter()
+        .map(|l| (l.key.clone(), l.readonly_params.clone()))
+        .collect();
+    loop {
+        let mut changed = false;
+        for l in &locals {
+            for (caller_p, callee_key, callee_p) in &l.borrow_readonly_deps {
+                let callee_is_ro = readonly_map
+                    .get(callee_key)
+                    .is_some_and(|s| s.contains(callee_p));
+                if !callee_is_ro {
+                    if let Some(caller_ro) = readonly_map.get_mut(&l.key) {
+                        if caller_ro.remove(caller_p) {
+                            changed = true;
+                        }
+                    }
+                }
             }
         }
         if !changed {
@@ -1085,7 +1120,7 @@ pub fn analyze_program(
                 self_nonnull,
                 inline_hint: cinline,
                 tail_recursive: l.tail_recursive,
-                readonly_params: l.readonly_params.clone(),
+                readonly_params: readonly_map.get(&l.key).cloned().unwrap_or_default(),
                 noalias_mut_params: HashSet::new(),
                 mutated_params: l.mutated_params.clone(),
                 param_bounds: HashMap::new(),
@@ -1100,6 +1135,7 @@ pub fn analyze_program(
             analysis.copy_mono_fn_info.insert(l.key.clone(), cm);
         }
 
+        let fn_readonly_params = readonly_map.remove(&l.key).unwrap_or_default();
         analysis.fn_info.insert(
             l.key,
             FnOptInfo {
@@ -1112,7 +1148,7 @@ pub fn analyze_program(
                 self_nonnull,
                 inline_hint,
                 tail_recursive: l.tail_recursive,
-                readonly_params: l.readonly_params,
+                readonly_params: fn_readonly_params,
                 noalias_mut_params,
                 mutated_params: l.mutated_params,
                 param_bounds: l.param_bounds,
@@ -2339,6 +2375,7 @@ struct FnWalker<'a> {
     mut_param_idx_by_name: HashMap<String, usize>,
     borrow_params: HashSet<String>,
     mutated_params: HashSet<String>,
+    borrow_readonly_deps: Vec<(String, String, String)>,
     all_mutated_params: HashSet<String>,
     aliased_call_targets: Vec<(String, usize)>,
     mut_alias_edges: Vec<((String, usize), (String, usize))>,
@@ -2486,6 +2523,7 @@ impl<'a> FnWalker<'a> {
             mut_param_idx_by_name,
             borrow_params,
             mutated_params: HashSet::new(),
+            borrow_readonly_deps: Vec::new(),
             all_mutated_params: HashSet::new(),
             aliased_call_targets: Vec::new(),
             mut_alias_edges: Vec::new(),
@@ -3386,9 +3424,13 @@ impl<'a> FnWalker<'a> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.walk_expr(scrutinee);
+                let scrut_ty = self.infer_expr_ty(scrutinee);
                 for arm in arms {
+                    let saved_locals = self.local_types.clone();
                     self.walk_pattern(&arm.pattern);
+                    self.bind_pattern_locals(&arm.pattern, &scrut_ty);
                     self.walk_stmts(&arm.body, false);
+                    self.local_types = saved_locals;
                 }
             }
             ExprKind::OrControl { expr, fallback } => {
@@ -3524,14 +3566,14 @@ impl<'a> FnWalker<'a> {
                         self.callees.insert(mkey.clone());
                         let implicit_recv = (!is_static_ctor).then_some("self");
                         self.check_call_mut_aliasing_with_root(&mkey, implicit_recv, args);
-                        self.mark_args_borrow_mutated(args);
+                        self.record_known_call_borrow_args(&mkey, args);
                         return;
                     }
                 }
                 if self.index.known_free_fns.contains(name) {
                     self.callees.insert(name.clone());
                     self.check_call_mut_aliasing(name, None, args);
-                    self.mark_args_borrow_mutated(args);
+                    self.record_known_call_borrow_args(name, args);
                     return;
                 }
                 if is_pure_math_method(name) {
@@ -3630,7 +3672,7 @@ impl<'a> FnWalker<'a> {
                         self.static_method_calls.insert(mkey.clone());
                         self.callees.insert(mkey.clone());
                         self.check_call_mut_aliasing(&mkey, None, args);
-                        self.mark_args_borrow_mutated(args);
+                        self.record_known_call_borrow_args(&mkey, args);
                         return;
                     }
                     // C7: Module-qualified free function call `mod.fn(...)`!
@@ -3639,7 +3681,7 @@ impl<'a> FnWalker<'a> {
                     {
                         self.callees.insert(field.clone());
                         self.check_call_mut_aliasing(field, None, args);
-                        self.mark_args_borrow_mutated(args);
+                        self.record_known_call_borrow_args(field, args);
                         return;
                     }
                 }
@@ -3665,7 +3707,7 @@ impl<'a> FnWalker<'a> {
                     if self.index.known_fns.contains(&mkey) {
                         self.callees.insert(mkey.clone());
                         self.check_call_mut_aliasing(&mkey, Some(base), args);
-                        self.mark_args_borrow_mutated(args);
+                        self.record_known_call_borrow_args(&mkey, args);
                         return;
                     }
                 }
@@ -3704,13 +3746,13 @@ impl<'a> FnWalker<'a> {
                         self.static_method_calls.insert(mkey.clone());
                         self.callees.insert(mkey.clone());
                         self.check_call_mut_aliasing(&mkey, None, args);
-                        self.mark_args_borrow_mutated(args);
+                        self.record_known_call_borrow_args(&mkey, args);
                         return;
                     }
                     if self.index.known_free_fns.contains(member) {
                         self.callees.insert(member.clone());
                         self.check_call_mut_aliasing(member, None, args);
-                        self.mark_args_borrow_mutated(args);
+                        self.record_known_call_borrow_args(member, args);
                         return;
                     }
                     if self.index.checked.enums.contains_key(bname) {
@@ -3737,6 +3779,38 @@ impl<'a> FnWalker<'a> {
         for a in args {
             if let Some(root) = expr_root_ident(&a.value) {
                 if self.borrow_params.contains(root) {
+                    self.mutated_params.insert(root.to_string());
+                }
+            }
+        }
+    }
+
+    fn record_known_call_borrow_args(&mut self, callee_key: &str, args: &[Arg]) {
+        let Some(callee_params) = self.index.fn_param_modes.get(callee_key) else {
+            self.mark_args_borrow_mutated(args);
+            return;
+        };
+        for (arg_idx, a) in args.iter().enumerate() {
+            let Some(root) = expr_root_ident(&a.value) else {
+                continue;
+            };
+            if !self.borrow_params.contains(root) {
+                continue;
+            }
+            let target = if let Some(lbl) = &a.name {
+                callee_params.iter().find(|(_, pn)| pn == lbl)
+            } else {
+                callee_params.get(arg_idx)
+            };
+            match target {
+                Some((ParamMode::Borrow, callee_p)) => {
+                    self.borrow_readonly_deps.push((
+                        root.to_string(),
+                        callee_key.to_string(),
+                        callee_p.clone(),
+                    ));
+                }
+                _ => {
                     self.mutated_params.insert(root.to_string());
                 }
             }
@@ -4517,6 +4591,7 @@ fn analyze_single_fn(
         has_trapping_or_contracts: walker.has_trapping,
         tail_recursive,
         readonly_params,
+        borrow_readonly_deps: walker.borrow_readonly_deps,
         mut_params,
         mutated_params: walker.all_mutated_params,
         param_bounds,

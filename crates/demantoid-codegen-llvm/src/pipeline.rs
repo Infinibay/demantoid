@@ -379,7 +379,7 @@ pub fn build_opt_pipeline(level: OptLevel, internalize: bool) -> Option<&'static
         OptLevel::O3 | OptLevel::Ofast => {
             if internalize {
                 Some(
-                    "internalize,default<O3>,function(loop-distribute,loop-vectorize,slp-vectorizer,vector-combine,tailcallelim,aggressive-instcombine),globaldce,mergefunc",
+                    "internalize,default<O3>,ipsccp,function(instcombine<no-verify-fixpoint>,simplifycfg,correlated-propagation,constraint-elimination,loop-mssa(licm),loop(indvars,loop-deletion),loop-distribute,loop-vectorize,slp-vectorizer,vector-combine,tailcallelim,aggressive-instcombine,simplifycfg),globaldce,mergefunc",
                 )
             } else {
                 Some(
@@ -930,7 +930,7 @@ mod tests {
         assert!(o3.ends_with(",globaldce,mergefunc"));
 
         let o3_int = build_opt_pipeline(OptLevel::Ofast, true).unwrap();
-        assert!(o3_int.starts_with("internalize,default<O3>,function("));
+        assert!(o3_int.starts_with("internalize,default<O3>,ipsccp,function("));
     }
 
     #[test]
