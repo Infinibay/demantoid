@@ -7,7 +7,7 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{audit_program, verify_program, VerifyOptions};
 
 use crate::args::{parse_flag_value, resolve_target_spec, try_parse_bench_flag, try_parse_target_arg};
-use crate::util::render_errors;
+use crate::util::{cli_error, render_errors};
 
 pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
@@ -96,7 +96,11 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     }
 
     let Some(path) = file else {
-        eprintln!("error: `dm verify` requires a `.dm` file");
+        cli_error(
+            "C0002",
+            "`dm verify` requires a `.dm` file",
+            Some("usage: `dm verify <file.dm> [--lock-specs <file>] [--check-lock <file>]`"),
+        );
         return ExitCode::FAILURE;
     };
 
@@ -121,13 +125,24 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         let expected = match fs::read_to_string(lock_path) {
             Ok(s) => s.trim().to_string(),
             Err(e) => {
-                eprintln!("error: cannot read lock file `{}`: {e}", lock_path.display());
+                cli_error(
+                    "C0005",
+                    &format!("cannot read lock file `{}`: {e}", lock_path.display()),
+                    Some(&format!(
+                        "generate a lock file first with `dm verify {path} --lock-specs {}`",
+                        lock_path.display()
+                    )),
+                );
                 return ExitCode::FAILURE;
             }
         };
         if expected != actual_hash {
             eprintln!(
-                "error: specs.lock mismatch! Contracts or trusted boundaries changed.\n  expected: {expected}\n  actual:   {actual_hash}"
+                "error[C0006]: specs.lock mismatch! Contracts or trusted boundaries changed.\n  expected: {expected}\n  actual:   {actual_hash}"
+            );
+            eprintln!(
+                "  = help: review changes to `requires`/`ensures`/`extern_spec`/`trusted` blocks, then refresh the lock with `dm verify {path} --lock-specs {}`",
+                lock_path.display()
             );
             return ExitCode::FAILURE;
         }

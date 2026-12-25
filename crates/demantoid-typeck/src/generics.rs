@@ -24,12 +24,21 @@ impl Checker {
                         && !arg_ty.can_coerce_to(&existing)
                         && !existing.can_coerce_to(arg_ty)
                     {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "type mismatch for generic parameter `{tp}` in call to `{fn_name}`: inferred `{existing:?}` and `{arg_ty:?}`"
-                            ),
-                            span,
-                        ));
+                        let exp_s = existing.display_name();
+                        let got_s = arg_ty.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "type mismatch for generic parameter `{tp}` in call to `{fn_name}`: inferred `{exp_s}` and `{got_s}`"
+                                ),
+                                span,
+                            )
+                            .with_code("T0010")
+                            .with_label(format!("conflicting type `{got_s}` for `{tp}` (previously `{exp_s}`)"))
+                            .with_help(format!(
+                                "ensure all arguments for `{tp}` have compatible types, or convert explicitly"
+                            )),
+                        );
                     }
                 } else if !matches!(arg_ty, Ty::TypeParam(_)) {
                     subst.insert(tp.clone(), arg_ty.clone());
@@ -249,12 +258,19 @@ impl Checker {
                                     .methods
                                     .contains_key(&(tname.to_string(), "next!".to_string())));
                         if !ok {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "type `{tname}` does not satisfy trait bound `{bname}` for generic parameter `{name}` in call to `{fn_name}`"
-                                ),
-                                span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "type `{tname}` does not satisfy trait bound `{bname}` for generic parameter `{name}` in call to `{fn_name}`"
+                                    ),
+                                    span,
+                                )
+                                .with_code("T0007")
+                                .with_label(format!("`{tname}` does not implement `{bname}`"))
+                                .with_help(format!(
+                                    "add `impl {bname} for {tname}` (or derive it with `#[derive({bname})]`) before calling `{fn_name}`"
+                                )),
+                            );
                         }
                     }
                 }

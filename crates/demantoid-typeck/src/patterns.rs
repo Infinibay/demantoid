@@ -66,10 +66,15 @@ impl Checker {
         if self.depth >= MAX_TYPECK_DEPTH {
             if !self.depth_exceeded {
                 self.depth_exceeded = true;
-                self.errors.push(Diagnostic::new(
-                    format!("maximum nesting depth ({MAX_TYPECK_DEPTH}) exceeded during type checking"),
-                    span,
-                ));
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("maximum nesting depth ({MAX_TYPECK_DEPTH}) exceeded during type checking"),
+                        span,
+                    )
+                    .with_code("T0012")
+                    .with_label("pattern nesting is too deep")
+                    .with_help("simplify or split deeply nested patterns into helper functions"),
+                );
             }
             return;
         }
@@ -92,48 +97,85 @@ impl Checker {
                 let (pt, _) = self.check_expr(e, env, ctx);
                 if Self::is_nil_expr(e) {
                     if !matches!(ty.base_ty(), Ty::Option(_)) && !ty.is_unresolved() {
-                        self.errors.push(Diagnostic::new(
-                            format!("cannot match `nil` pattern against non-Option type `{ty:?}`"),
-                            e.span,
-                        ));
+                        let ty_s = ty.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("cannot match `nil` pattern against non-Option type `{ty_s}`"),
+                                e.span,
+                            )
+                            .with_code("T0006")
+                            .with_label(format!("`nil` only matches `Option[T]`, found `{ty_s}`"))
+                            .with_help(format!("match against a `{ty_s}` pattern or wrap the value in `Option`")),
+                        );
                     }
                 } else if !Self::tys_comparable(&pt, ty) {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "pattern type mismatch: scrutinee has type `{ty:?}`, literal pattern has type `{pt:?}`"
-                        ),
-                        e.span,
-                    ));
+                    let ty_s = ty.display_name();
+                    let pt_s = pt.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "pattern type mismatch: scrutinee has type `{ty_s}`, literal pattern has type `{pt_s}`"
+                            ),
+                            e.span,
+                        )
+                        .with_code("T0001")
+                        .with_label(format!("expected `{ty_s}`, found `{pt_s}`"))
+                        .with_help(format!("use a `{ty_s}` literal in this `when` arm")),
+                    );
                 }
             }
             Pattern::Range { start, end, .. } => {
                 let (st, _) = self.check_expr(start, env, ctx);
                 let (et, _) = self.check_expr(end, env, ctx);
                 if !st.is_numeric() && !matches!(st.base_ty(), Ty::Char | Ty::Unknown | Ty::TypeParam(_)) {
-                    self.errors.push(Diagnostic::new(
-                        format!("range pattern start must be numeric or Char, found `{st:?}`"),
-                        start.span,
-                    ));
+                    let st_s = st.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("range pattern start must be numeric or Char, found `{st_s}`"),
+                            start.span,
+                        )
+                        .with_code("T0006")
+                        .with_label(format!("invalid range bound `{st_s}`"))
+                        .with_help("use an integer or `Char` literal as the range start (e.g. `0..=9`, `'a'..'z'`)"),
+                    );
                 } else if !Self::tys_comparable(&st, ty) {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "range pattern type mismatch: scrutinee has type `{ty:?}`, start has type `{st:?}`"
-                        ),
-                        start.span,
-                    ));
+                    let ty_s = ty.display_name();
+                    let st_s = st.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "range pattern type mismatch: scrutinee has type `{ty_s}`, start has type `{st_s}`"
+                            ),
+                            start.span,
+                        )
+                        .with_code("T0001")
+                        .with_label(format!("expected `{ty_s}`, found `{st_s}`")),
+                    );
                 }
                 if !et.is_numeric() && !matches!(et.base_ty(), Ty::Char | Ty::Unknown | Ty::TypeParam(_)) {
-                    self.errors.push(Diagnostic::new(
-                        format!("range pattern end must be numeric or Char, found `{et:?}`"),
-                        end.span,
-                    ));
+                    let et_s = et.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("range pattern end must be numeric or Char, found `{et_s}`"),
+                            end.span,
+                        )
+                        .with_code("T0006")
+                        .with_label(format!("invalid range bound `{et_s}`"))
+                        .with_help("use an integer or `Char` literal as the range end"),
+                    );
                 } else if !Self::tys_comparable(&et, ty) {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "range pattern type mismatch: scrutinee has type `{ty:?}`, end has type `{et:?}`"
-                        ),
-                        end.span,
-                    ));
+                    let ty_s = ty.display_name();
+                    let et_s = et.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "range pattern type mismatch: scrutinee has type `{ty_s}`, end has type `{et_s}`"
+                            ),
+                            end.span,
+                        )
+                        .with_code("T0001")
+                        .with_label(format!("expected `{ty_s}`, found `{et_s}`")),
+                    );
                 }
             }
             Pattern::Tuple(pats) => {
@@ -154,80 +196,130 @@ impl Checker {
                     Ty::Option(_) => {
                         if vname == "Some" {
                             if args.len() != 1 {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "pattern `Some` expects 1 argument, found {}",
-                                        args.len()
-                                    ),
-                                    span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "pattern `Some` expects 1 argument, found {}",
+                                            args.len()
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("T0006")
+                                    .with_label(format!("expected 1 binding, found {}", args.len()))
+                                    .with_help("use `when Some(v)` to bind the inner value"),
+                                );
                             }
                         } else if vname == "None" {
                             if !args.is_empty() {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "pattern `None` expects 0 arguments, found {}",
-                                        args.len()
-                                    ),
-                                    span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "pattern `None` expects 0 arguments, found {}",
+                                            args.len()
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("T0006")
+                                    .with_label("`None` carries no payload")
+                                    .with_help("write `when None` without parentheses"),
+                                );
                             }
                         } else {
-                            self.errors.push(Diagnostic::new(
-                                format!("unknown variant `{vname}` for `Option`"),
-                                span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("unknown variant `{vname}` for `Option`"),
+                                    span,
+                                )
+                                .with_code("T0006")
+                                .with_label(format!("`Option` has no variant `{vname}`"))
+                                .with_help("`Option` variants are `Some(v)` and `None`"),
+                            );
                         }
                     }
                     Ty::Result(_, _) => {
                         if matches!(vname, "Ok" | "Err") {
                             if args.len() != 1 {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "pattern `{vname}` expects 1 argument, found {}",
-                                        args.len()
-                                    ),
-                                    span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "pattern `{vname}` expects 1 argument, found {}",
+                                            args.len()
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("T0006")
+                                    .with_label(format!("expected 1 binding, found {}", args.len()))
+                                    .with_help(format!("use `when {vname}(v)` to bind the payload")),
+                                );
                             }
                         } else {
-                            self.errors.push(Diagnostic::new(
-                                format!("unknown variant `{vname}` for `Result`"),
-                                span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("unknown variant `{vname}` for `Result`"),
+                                    span,
+                                )
+                                .with_code("T0006")
+                                .with_label(format!("`Result` has no variant `{vname}`"))
+                                .with_help("`Result` variants are `Ok(v)` and `Err(e)`"),
+                            );
                         }
                     }
                     Ty::Enum(ename) => {
                         if path.len() > 1 {
                             let prefix = &path[path.len() - 2];
                             if prefix != ename {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "enum pattern `{}` does not match scrutinee enum `{ename}`",
-                                        path.join("::")
-                                    ),
-                                    span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "enum pattern `{}` does not match scrutinee enum `{ename}`",
+                                            path.join("::")
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("T0006")
+                                    .with_label(format!("expected a variant of `{ename}`"))
+                                    .with_help(format!("use `{ename}::...` to match this value")),
+                                );
                             }
                         }
                         if let Some(variants) = self.enums.get(ename) {
                             if !variants.iter().any(|v| v == vname) {
-                                self.errors.push(Diagnostic::new(
+                                let mut diag = Diagnostic::new(
                                     format!("unknown variant `{vname}` for enum `{ename}`"),
                                     span,
-                                ));
+                                )
+                                .with_code("T0006")
+                                .with_label(format!("no variant `{vname}` on `{ename}`"));
+                                if let Some(cand) = Self::closest_match(vname, variants.iter().map(|s| s.as_str())) {
+                                    diag = diag.with_help(format!("did you mean `{ename}::{cand}`?"));
+                                } else {
+                                    diag = diag.with_help(format!("available variants: {}", variants.join(", ")));
+                                }
+                                self.errors.push(diag);
                             } else if let Some(ftys) =
                                 self.enum_variants.get(&(ename.clone(), vname.to_string()))
                             {
                                 if !args.is_empty() && args.len() != ftys.len() {
-                                    self.errors.push(Diagnostic::new(
-                                        format!(
-                                            "variant `{ename}::{vname}` expects {} field(s), found {}",
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "variant `{ename}::{vname}` expects {} field(s), found {}",
+                                                ftys.len(),
+                                                args.len()
+                                            ),
+                                            span,
+                                        )
+                                        .with_code("T0006")
+                                        .with_label(format!(
+                                            "expected {} field(s), found {}",
                                             ftys.len(),
                                             args.len()
-                                        ),
-                                        span,
-                                    ));
+                                        ))
+                                        .with_help(format!(
+                                            "bind all {} payload field(s) or use `when {ename}::{vname}` without parentheses",
+                                            ftys.len()
+                                        )),
+                                    );
                                 }
                             }
                         }
@@ -261,10 +353,15 @@ impl Checker {
                         let mut actual = HashSet::new();
                         self.collect_pattern_bound_names(other, &mut actual);
                         if actual != expected {
-                            self.errors.push(Diagnostic::new(
-                                "all alternatives in an `or` pattern must bind the exact same set of variables",
-                                span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    "all alternatives in an `or` pattern must bind the exact same set of variables",
+                                    span,
+                                )
+                                .with_code("T0006")
+                                .with_label("mismatched bindings across `|` alternatives")
+                                .with_help("bind the same variable names in every `|` branch, or split into separate `when` arms"),
+                            );
                             break;
                         }
                     }
@@ -427,13 +524,24 @@ impl Checker {
                         .map(|s| s.as_str())
                         .collect();
                     if !missing.is_empty() {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "non-exhaustive `match` on enum `{ename}`: missing variant(s) {}",
-                                missing.join(", ")
-                            ),
-                            span,
-                        ));
+                        let example_arms = missing
+                            .iter()
+                            .take(3)
+                            .map(|v| format!("when {ename}::{v} then ..."))
+                            .collect::<Vec<_>>()
+                            .join(" / ");
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "non-exhaustive `match` on enum `{ename}`: missing variant(s) {}",
+                                    missing.join(", ")
+                                ),
+                                span,
+                            )
+                            .with_code("T0006")
+                            .with_label(format!("missing: {}", missing.join(", ")))
+                            .with_help(format!("add arm(s): `{example_arms}` (or a catch-all `when _ then ...`)")),
+                        );
                     }
                 }
             }
@@ -446,13 +554,23 @@ impl Checker {
                     missing.push("None");
                 }
                 if !missing.is_empty() {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "non-exhaustive `match` on `Option`: missing {}",
-                            missing.join(", ")
-                        ),
-                        span,
-                    ));
+                    let arms = missing
+                        .iter()
+                        .map(|v| format!("when {v} then ..."))
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "non-exhaustive `match` on `Option`: missing {}",
+                                missing.join(", ")
+                            ),
+                            span,
+                        )
+                        .with_code("T0006")
+                        .with_label(format!("missing: {}", missing.join(", ")))
+                        .with_help(format!("add `{arms}` to cover all `Option` cases")),
+                    );
                 }
             }
             Ty::Result(_, _) => {
@@ -464,13 +582,23 @@ impl Checker {
                     missing.push("Err(_)");
                 }
                 if !missing.is_empty() {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "non-exhaustive `match` on `Result`: missing {}",
-                            missing.join(", ")
-                        ),
-                        span,
-                    ));
+                    let arms = missing
+                        .iter()
+                        .map(|v| format!("when {v} then ..."))
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "non-exhaustive `match` on `Result`: missing {}",
+                                missing.join(", ")
+                            ),
+                            span,
+                        )
+                        .with_code("T0006")
+                        .with_label(format!("missing: {}", missing.join(", ")))
+                        .with_help(format!("add `{arms}` to handle both `Ok` and `Err`")),
+                    );
                 }
             }
             Ty::Bool => {
@@ -482,13 +610,23 @@ impl Checker {
                     missing.push("false");
                 }
                 if !missing.is_empty() {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "non-exhaustive `match` on `Bool`: missing {}",
-                            missing.join(", ")
-                        ),
-                        span,
-                    ));
+                    let arms = missing
+                        .iter()
+                        .map(|v| format!("when {v} then ..."))
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "non-exhaustive `match` on `Bool`: missing {}",
+                                missing.join(", ")
+                            ),
+                            span,
+                        )
+                        .with_code("T0006")
+                        .with_label(format!("missing: {}", missing.join(", ")))
+                        .with_help(format!("add `{arms}` (or `when _ then ...`)")),
+                    );
                 }
             }
             _ => {}

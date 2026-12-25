@@ -11,12 +11,12 @@ impl Checker {
 
     pub(crate) fn ensure_test_mode(&mut self, name: &str, span: Span) -> bool {
         if !self.is_test {
-            self.errors.push(Diagnostic::new(
+            self.push_testing_error(
                 format!(
                     "`{name}` is only available in test builds (`dm test`, `dm check --test`, or inside `#[cfg(test)]`)"
                 ),
                 span,
-            ));
+            );
             false
         } else {
             true
@@ -34,24 +34,24 @@ impl Checker {
             // Case 3: `Type#method` (any instance of Type)
             ExprKind::MethodRef { receiver, method } => {
                 let Some(tname) = Self::extract_type_expr_ident(receiver) else {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         "expected type name before `#` in method reference",
                         receiver.span,
-                    ));
+                    );
                     return None;
                 };
                 if !self.structs.contains_key(tname) && !self.enums.contains_key(tname) {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         format!("unknown type `{tname}` in `{tname}#{method}`"),
                         receiver.span,
-                    ));
+                    );
                     return None;
                 }
                 let Some(sig) = self.methods.get(&(tname.to_string(), method.clone())).cloned() else {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         format!("type `{tname}` has no method `{method}`"),
                         target.span,
-                    ));
+                    );
                     return None;
                 };
                 let key = format!("inst::{tname}::{method}");
@@ -78,20 +78,18 @@ impl Checker {
                             Ty::Struct { name, .. } => name.clone(),
                             Ty::Enum(name) => name.clone(),
                             _ => {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "cannot mock method `{field}` on non-struct value `{bname}` of type `{base_ty:?}`"
-                                    ),
+                                self.push_testing_error(
+                                    format!("cannot mock method `{field}` on non-struct value `{bname}` of type `{}`", base_ty.display_name()),
                                     target.span,
-                                ));
+                                );
                                 return None;
                             }
                         };
                         let Some(sig) = self.methods.get(&(tname.clone(), field.clone())).cloned() else {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("type `{tname}` has no method `{field}`"),
                                 target.span,
-                            ));
+                            );
                             return None;
                         };
                         let key = format!("inst::{tname}::{field}");
@@ -113,10 +111,10 @@ impl Checker {
                             let params = sig.params.iter().map(|(_, _, t)| t.clone()).collect();
                             return Some((key, None, params, sig.ret));
                         }
-                        self.errors.push(Diagnostic::new(
+                        self.push_testing_error(
                             format!("module `{bname}` (`{canon_mod}`) has no public function `{field}`"),
                             target.span,
-                        ));
+                        );
                         return None;
                     }
 
@@ -128,10 +126,10 @@ impl Checker {
                             let params = sig.params.iter().map(|(_, _, t)| t.clone()).collect();
                             return Some((key, None, params, sig.ret));
                         }
-                        self.errors.push(Diagnostic::new(
+                        self.push_testing_error(
                             format!("extern_spec library `{bname}` has no function `{field}`"),
                             target.span,
-                        ));
+                        );
                         return None;
                     }
 
@@ -150,10 +148,10 @@ impl Checker {
                             let params = sig.params.iter().map(|(_, _, t)| t.clone()).collect();
                             return Some((key, None, params, sig.ret));
                         }
-                        self.errors.push(Diagnostic::new(
+                        self.push_testing_error(
                             format!("type `{bname}` has no associated method `{field}`"),
                             target.span,
-                        ));
+                        );
                         return None;
                     }
 
@@ -169,17 +167,17 @@ impl Checker {
                         return Some((key, None, params, sig.ret));
                     }
 
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         format!("unknown mock target `{bname}.{field}`"),
                         target.span,
-                    ));
+                    );
                     return None;
                 }
 
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     "invalid mock target; expected `fn_name`, `mod.fn`, `Type.method`, `Type#method`, or `instance.method`",
                     target.span,
-                ));
+                );
                 None
             }
 
@@ -191,19 +189,19 @@ impl Checker {
                     let params = sig.params.iter().map(|(_, _, t)| t.clone()).collect();
                     Some((key, None, params, sig.ret))
                 } else {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         format!("unknown function `{fname}` in mock target"),
                         target.span,
-                    ));
+                    );
                     None
                 }
             }
 
             _ => {
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     "invalid mock target; expected `fn_name`, `mod.fn`, `Type.method`, `Type#method`, or `instance.method`",
                     target.span,
-                ));
+                );
                 None
             }
         }
@@ -221,10 +219,10 @@ impl Checker {
     /// Synthesizes `__DmMock_<TraitName>` struct + `impl <TraitName>` metadata on first `mock(TraitName)` use.
     pub(crate) fn ensure_trait_mock_struct(&mut self, trait_name: &str, span: Span) -> Option<String> {
         let Some(tinfo) = self.traits.get(trait_name).cloned() else {
-            self.errors.push(Diagnostic::new(
+            self.push_testing_error(
                 format!("`mock(...)` expects a known `trait`, found `{trait_name}`"),
                 span,
-            ));
+            );
             return None;
         };
         let mock_struct_name = format!("__DmMock_{trait_name}");
@@ -274,10 +272,10 @@ impl Checker {
                         Some((base_ty.clone(), Origin::LocalOwned, None))
                     }
                     _ => {
-                        self.errors.push(Diagnostic::new(
+                        self.push_testing_error(
                             format!("unknown mock builder method `{field}`"),
                             span,
-                        ));
+                        );
                         Some((base_ty.clone(), Origin::LocalOwned, None))
                     }
                 }
@@ -288,10 +286,10 @@ impl Checker {
                         Some((Ty::Unknown, Origin::LocalOwned, None))
                     }
                     _ => {
-                        self.errors.push(Diagnostic::new(
+                        self.push_testing_error(
                             format!("unknown trait double builder method `{field}` (use `allow`, `expect`, or `expect_no_call`)"),
                             span,
-                        ));
+                        );
                         Some((Ty::Unknown, Origin::LocalOwned, None))
                     }
                 }
@@ -309,46 +307,46 @@ impl Checker {
         match method {
             "to_be_true" | "to_be_false" => {
                 if !matches!(base, Ty::Bool | Ty::Unknown) {
-                    self.errors.push(Diagnostic::new(
-                        format!("`{method}` requires `Bool`, got `{base:?}`"),
+                    self.push_testing_error(
+                        format!("`{method}` requires `Bool`, got `{}`", base.display_name()),
                         span,
-                    ));
+                    );
                 }
                 true
             }
             "to_be_nan" | "not_to_be_nan" => {
                 if !matches!(base, Ty::Float64 | Ty::Float32 | Ty::Unknown) {
-                    self.errors.push(Diagnostic::new(
-                        format!("`{method}` requires `Float64`/`Float32`, got `{base:?}`"),
+                    self.push_testing_error(
+                        format!("`{method}` requires `Float64`/`Float32`, got `{}`", base.display_name()),
                         span,
-                    ));
+                    );
                 }
                 true
             }
             "to_be_empty" | "not_to_be_empty" => {
                 if !matches!(base, Ty::String | Ty::Str | Ty::Bytes | Ty::Array(_) | Ty::Unknown) {
-                    self.errors.push(Diagnostic::new(
-                        format!("`{method}` requires `String`/`StrView`/`Array`, got `{base:?}`"),
+                    self.push_testing_error(
+                        format!("`{method}` requires `String`/`StrView`/`Array`, got `{}`", base.display_name()),
                         span,
-                    ));
+                    );
                 }
                 true
             }
             "to_be_some" | "to_be_none" => {
                 if !matches!(base, Ty::Option(_) | Ty::Unknown) {
-                    self.errors.push(Diagnostic::new(
-                        format!("`{method}` requires `Option[T]`, got `{base:?}`"),
+                    self.push_testing_error(
+                        format!("`{method}` requires `Option[T]`, got `{}`", base.display_name()),
                         span,
-                    ));
+                    );
                 }
                 true
             }
             "to_be_ok" | "to_be_err" => {
                 if !matches!(base, Ty::Result(_, _) | Ty::Unknown) {
-                    self.errors.push(Diagnostic::new(
-                        format!("`{method}` requires `Result[T, E]`, got `{base:?}`"),
+                    self.push_testing_error(
+                        format!("`{method}` requires `Result[T, E]`, got `{}`", base.display_name()),
                         span,
-                    ));
+                    );
                 }
                 true
             }
@@ -358,10 +356,10 @@ impl Checker {
             | "not_to_contain" | "to_start_with" | "to_end_with" | "to_have_len" | "to_include"
             | "to_be_some_eq" | "to_be_ok_eq" | "to_match" | "not_to_match" => true,
             _ => {
-                self.errors.push(Diagnostic::new(
-                    format!("unknown expectation matcher `{method}` on `Expectation[{base:?}]`"),
+                self.push_testing_error(
+                    format!("unknown expectation matcher `{method}` on `Expectation[{}]`", base.display_name()),
                     span,
-                ));
+                );
                 false
             }
         }
@@ -385,10 +383,10 @@ impl Checker {
                     "allow" | "expect_call" | "expect_no_call" | "spy" => {
                         self.ensure_test_mode(fname, span);
                         if args.len() != 1 {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`{fname}` expects exactly 1 target argument"),
                                 span,
-                            ));
+                            );
                             return Some((Ty::Unknown, Origin::LocalOwned));
                         }
                         let Some((target_key, self_ty, param_tys, ret_ty)) =
@@ -414,17 +412,17 @@ impl Checker {
                     "mock" => {
                         self.ensure_test_mode("mock", span);
                         if args.len() != 1 {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 "`mock(TraitName)` expects exactly 1 trait argument",
                                 span,
-                            ));
+                            );
                             return Some((Ty::Unknown, Origin::LocalOwned));
                         }
                         let Some(trait_name) = Self::extract_type_expr_ident(&args[0].value) else {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 "`mock(...)` argument must be a trait name",
                                 args[0].span,
-                            ));
+                            );
                             return Some((Ty::Unknown, Origin::LocalOwned));
                         };
                         let Some(mock_struct_name) =
@@ -464,10 +462,10 @@ impl Checker {
                                 self.check_stmt(s, &mut blk_env, ctx, false);
                             }
                         } else {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`{fname}` requires a `do ... end` block"),
                                 span,
-                            ));
+                            );
                         }
                         return Some((Ty::Unit, Origin::StaticLit));
                     }
@@ -481,18 +479,18 @@ impl Checker {
                             return None;
                         }
                         if args.len() != 1 {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`{fname}` expects a description string and a `do ... end` block"),
                                 span,
-                            ));
+                            );
                             return Some((Ty::Unit, Origin::StaticLit));
                         }
                         let (dty, _) = self.check_expr(&args[0].value, env, ctx);
                         if !dty.can_coerce_to(&Ty::Str) {
-                            self.errors.push(Diagnostic::new(
-                                format!("`{fname}` description must be a string, got `{dty:?}`"),
+                            self.push_testing_error(
+                                format!("`{fname}` description must be a string, got `{}`", dty.display_name()),
                                 args[0].span,
-                            ));
+                            );
                         }
                         if let Some(blk) = block {
                             let mut blk_env = env.clone();
@@ -520,10 +518,10 @@ impl Checker {
                         if args.len() == 1 {
                             let (dty, _) = self.check_expr(&args[0].value, env, ctx);
                             if !dty.can_coerce_to(&Ty::Str) {
-                                self.errors.push(Diagnostic::new(
-                                    format!("`pending` description must be a string, got `{dty:?}`"),
+                                self.push_testing_error(
+                                    format!("`pending` description must be a string, got `{}`", dty.display_name()),
                                     args[0].span,
-                                ));
+                                );
                             }
                         }
                         return Some((Ty::Unit, Origin::StaticLit));
@@ -541,10 +539,10 @@ impl Checker {
 
                     "expect" => {
                         if args.len() != 1 {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 "`expect(val)` takes exactly 1 argument",
                                 span,
-                            ));
+                            );
                             return Some((Ty::Expectation(Box::new(Ty::Unknown)), Origin::LocalOwned));
                         }
                         let (vty, _) = self.check_expr(&args[0].value, env, ctx);
@@ -570,19 +568,19 @@ impl Checker {
                 let trait_name = trait_name.clone();
                 if matches!(field.as_str(), "allow" | "expect" | "expect_no_call" | "spy") {
                     if args.len() != 1 {
-                        self.errors.push(Diagnostic::new(
+                        self.push_testing_error(
                             format!("`m.{field}(:method)` expects 1 method symbol argument"),
                             span,
-                        ));
+                        );
                         return Some((Ty::Unknown, Origin::LocalOwned));
                     }
                     let mname = match &args[0].value.kind {
                         ExprKind::Symbol(s) | ExprKind::StringLit(s) => s.clone(),
                         _ => {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`m.{field}` argument must be a method symbol like `:read_sector`"),
                                 args[0].span,
-                            ));
+                            );
                             return Some((Ty::Unknown, Origin::LocalOwned));
                         }
                     };
@@ -590,10 +588,10 @@ impl Checker {
                         return Some((Ty::Unknown, Origin::LocalOwned));
                     };
                     let Some(sig) = tinfo.method_sigs.get(&mname).cloned() else {
-                        self.errors.push(Diagnostic::new(
+                        self.push_testing_error(
                             format!("trait `{trait_name}` has no method `{mname}`"),
                             args[0].span,
-                        ));
+                        );
                         return Some((Ty::Unknown, Origin::LocalOwned));
                     };
                     let mock_struct = format!("__DmMock_{trait_name}");
@@ -633,14 +631,14 @@ impl Checker {
                 match field.as_str() {
                     "with" => {
                         if args.len() != param_tys.len() {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!(
                                     "`.with(...)` on `{target_key}` expects {} argument(s), got {}",
                                     param_tys.len(),
                                     args.len()
                                 ),
                                 span,
-                            ));
+                            );
                         } else {
                             for (idx, (arg, expected_pty)) in
                                 args.iter().zip(param_tys.iter()).enumerate()
@@ -660,15 +658,15 @@ impl Checker {
 
                     "to_return" | "and_return" => {
                         if matches!(ret_ty.as_ref(), Ty::Unit) {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("cannot use `.{field}(...)` on void target `{target_key}`"),
                                 span,
-                            ));
+                            );
                         } else if args.len() != 1 {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`.{field}` expects exactly 1 return value"),
                                 span,
-                            ));
+                            );
                         } else {
                             let (vty, _) = self.check_expr_with_expected(
                                 &args[0].value,
@@ -677,12 +675,10 @@ impl Checker {
                                 ctx,
                             );
                             if !vty.can_coerce_to(&ret_ty) {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "`.{field}` on `{target_key}` expects `{ret_ty:?}`, got `{vty:?}`"
-                                    ),
+                                self.push_testing_error(
+                                    format!("`.{field}` on `{target_key}` expects `{}`, got `{}`", ret_ty.display_name(), vty.display_name()),
                                     args[0].span,
-                                ));
+                                );
                             }
                         }
                         return Some((base_ty, Origin::LocalOwned));
@@ -690,15 +686,15 @@ impl Checker {
 
                     "to_return_sequence" | "and_return_sequence" => {
                         if matches!(ret_ty.as_ref(), Ty::Unit) {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("cannot use `.{field}(...)` on void target `{target_key}`"),
                                 span,
-                            ));
+                            );
                         } else if args.len() != 1 {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`.{field}` expects 1 array argument"),
                                 span,
-                            ));
+                            );
                         } else {
                             let expected_arr = Ty::Array(ret_ty.clone());
                             let (vty, _) = self.check_expr_with_expected(
@@ -708,12 +704,10 @@ impl Checker {
                                 ctx,
                             );
                             if !vty.can_coerce_to(&expected_arr) {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "`.{field}` on `{target_key}` expects `Array[{ret_ty:?}]`, got `{vty:?}`"
-                                    ),
+                                self.push_testing_error(
+                                    format!("`.{field}` on `{target_key}` expects `Array[{}]`, got `{}`", ret_ty.display_name(), vty.display_name()),
                                     args[0].span,
-                                ));
+                                );
                             }
                         }
                         return Some((base_ty, Origin::LocalOwned));
@@ -729,14 +723,14 @@ impl Checker {
                             }
                             expected_params.extend(param_tys.iter().cloned());
                             if blk.params.len() != expected_params.len() {
-                                self.errors.push(Diagnostic::new(
+                                self.push_testing_error(
                                     format!(
                                         "`.{field}` block on `{target_key}` expects {} parameter(s), got {}",
                                         expected_params.len(),
                                         blk.params.len()
                                     ),
                                     blk.span,
-                                ));
+                                );
                             } else {
                                 let mut blk_env = env.clone();
                                 for (pname, pty) in blk.params.iter().zip(expected_params.iter()) {
@@ -761,46 +755,44 @@ impl Checker {
                                 if !matches!(ret_ty.as_ref(), Ty::Unit)
                                     && !got_ret.can_coerce_to(&ret_ty)
                                 {
-                                    self.errors.push(Diagnostic::new(
-                                        format!(
-                                            "`.{field}` block on `{target_key}` must return `{ret_ty:?}`, got `{got_ret:?}`"
-                                        ),
+                                    self.push_testing_error(
+                                        format!("`.{field}` block on `{target_key}` must return `{}`, got `{}`", ret_ty.display_name(), got_ret.display_name()),
                                         blk.span,
-                                    ));
+                                    );
                                 }
                             }
                         } else {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`.{field}` requires a `{{ |...| ... }}` or `do |...| ... end` block"),
                                 span,
-                            ));
+                            );
                         }
                         return Some((base_ty, Origin::LocalOwned));
                     }
 
                     "once" | "twice" | "never" | "ordered" | "and_call_original" => {
                         if !args.is_empty() {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`.{field}` takes 0 arguments"),
                                 span,
-                            ));
+                            );
                         }
                         return Some((base_ty, Origin::LocalOwned));
                     }
 
                     "exactly" | "at_least" | "at_most" => {
                         if args.len() != 1 {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`.{field}` expects 1 integer argument"),
                                 span,
-                            ));
+                            );
                         } else {
                             let (nty, _) = self.check_expr(&args[0].value, env, ctx);
                             if !nty.is_numeric() && !matches!(nty, Ty::Unknown) {
-                                self.errors.push(Diagnostic::new(
-                                    format!("`.{field}` expects an integer, got `{nty:?}`"),
+                                self.push_testing_error(
+                                    format!("`.{field}` expects an integer, got `{}`", nty.display_name()),
                                     args[0].span,
-                                ));
+                                );
                             }
                         }
                         return Some((base_ty, Origin::LocalOwned));
@@ -816,28 +808,28 @@ impl Checker {
                                     let _ = self.check_expr(e, env, ctx);
                                 }
                             } else {
-                                self.errors.push(Diagnostic::new(
+                                self.push_testing_error(
                                     "`.between(...)` expects a range like `1..3` or two integers `lo, hi`",
                                     args[0].span,
-                                ));
+                                );
                             }
                         } else if args.len() == 2 {
                             let _ = self.check_expr(&args[0].value, env, ctx);
                             let _ = self.check_expr(&args[1].value, env, ctx);
                         } else {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 "`.between(...)` expects a range `lo..hi` or two integers `lo, hi`",
                                 span,
-                            ));
+                            );
                         }
                         return Some((base_ty, Origin::LocalOwned));
                     }
 
                     _ => {
-                        self.errors.push(Diagnostic::new(
+                        self.push_testing_error(
                             format!("unknown mock method `{field}`"),
                             span,
-                        ));
+                        );
                         return Some((base_ty, Origin::LocalOwned));
                     }
                 }
@@ -849,10 +841,10 @@ impl Checker {
                 match field.as_str() {
                     "to_eq" | "not_to_eq" | "to_be_gt" | "to_be_ge" | "to_be_lt" | "to_be_le" => {
                         if args.len() != 1 {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 format!("`.{field}` expects 1 argument"),
                                 span,
-                            ));
+                            );
                         } else {
                             let (aty, _) = self.check_expr_with_expected(
                                 &args[0].value,
@@ -865,22 +857,20 @@ impl Checker {
                                 (Ty::String | Ty::Str, Ty::String | Ty::Str)
                             );
                             if !str_compat && !aty.can_coerce_to(&inner_base) {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "`.{field}` expects `{inner_base:?}`, got `{aty:?}`"
-                                    ),
+                                self.push_testing_error(
+                                    format!("`.{field}` expects `{}`, got `{}`", inner_base.display_name(), aty.display_name()),
                                     args[0].span,
-                                ));
+                                );
                             }
                         }
                         return Some((Ty::Expectation(inner), Origin::LocalOwned));
                     }
                     "to_be_between" => {
                         if args.len() != 2 {
-                            self.errors.push(Diagnostic::new(
+                            self.push_testing_error(
                                 "`.to_be_between(lo, hi)` expects 2 arguments",
                                 span,
-                            ));
+                            );
                         } else {
                             let _ = self.check_expr_with_expected(&args[0].value, Some(&inner_base), env, ctx);
                             let _ = self.check_expr_with_expected(&args[1].value, Some(&inner_base), env, ctx);
@@ -889,10 +879,10 @@ impl Checker {
                     }
                     "to_approx" => {
                         if !matches!(inner_base, Ty::Float64 | Ty::Float32 | Ty::Unknown) {
-                            self.errors.push(Diagnostic::new(
-                                format!("`.to_approx` requires Float64/Float32, got `{inner_base:?}`"),
+                            self.push_testing_error(
+                                format!("`.to_approx` requires Float64/Float32, got `{}`", inner_base.display_name()),
                                 span,
-                            ));
+                            );
                         }
                         for a in args {
                             let _ = self.check_expr(&a.value, env, ctx);
@@ -901,10 +891,10 @@ impl Checker {
                     }
                     "to_contain" | "not_to_contain" | "to_start_with" | "to_end_with" => {
                         if !matches!(inner_base, Ty::String | Ty::Str | Ty::Unknown) {
-                            self.errors.push(Diagnostic::new(
-                                format!("`.{field}` requires String/StrView, got `{inner_base:?}`"),
+                            self.push_testing_error(
+                                format!("`.{field}` requires String/StrView, got `{}`", inner_base.display_name()),
                                 span,
-                            ));
+                            );
                         }
                         for a in args {
                             let _ = self.check_expr(&a.value, env, ctx);
@@ -916,10 +906,10 @@ impl Checker {
                             inner_base,
                             Ty::String | Ty::Str | Ty::Bytes | Ty::Array(_) | Ty::Unknown
                         ) {
-                            self.errors.push(Diagnostic::new(
-                                format!("`.to_have_len` requires String/StrView/Array, got `{inner_base:?}`"),
+                            self.push_testing_error(
+                                format!("`.to_have_len` requires String/StrView/Array, got `{}`", inner_base.display_name()),
                                 span,
-                            ));
+                            );
                         }
                         for a in args {
                             let _ = self.check_expr(&a.value, env, ctx);
@@ -936,10 +926,10 @@ impl Checker {
                                     ctx,
                                 );
                                 if !aty.can_coerce_to(elem_ty) {
-                                    self.errors.push(Diagnostic::new(
-                                        format!("`.to_include` expects `{elem_ty:?}`, got `{aty:?}`"),
+                                    self.push_testing_error(
+                                        format!("`.to_include` expects `{}`, got `{}`", elem_ty.display_name(), aty.display_name()),
                                         args[0].span,
-                                    ));
+                                    );
                                 }
                             }
                         } else if matches!(inner_base, Ty::String | Ty::Str) {
@@ -947,10 +937,10 @@ impl Checker {
                                 let _ = self.check_expr(&a.value, env, ctx);
                             }
                         } else if !matches!(inner_base, Ty::Unknown) {
-                            self.errors.push(Diagnostic::new(
-                                format!("`.to_include` requires Array or String, got `{inner_base:?}`"),
+                            self.push_testing_error(
+                                format!("`.to_include` requires Array or String, got `{}`", inner_base.display_name()),
                                 span,
-                            ));
+                            );
                         }
                         return Some((Ty::Expectation(inner), Origin::LocalOwned));
                     }
@@ -964,17 +954,17 @@ impl Checker {
                                     ctx,
                                 );
                                 if !aty.can_coerce_to(elem) {
-                                    self.errors.push(Diagnostic::new(
-                                        format!("`.to_be_some_eq` expects `{elem:?}`, got `{aty:?}`"),
+                                    self.push_testing_error(
+                                        format!("`.to_be_some_eq` expects `{}`, got `{}`", elem.display_name(), aty.display_name()),
                                         args[0].span,
-                                    ));
+                                    );
                                 }
                             }
                         } else if !matches!(inner_base, Ty::Unknown) {
-                            self.errors.push(Diagnostic::new(
-                                format!("`.to_be_some_eq` requires Option[T], got `{inner_base:?}`"),
+                            self.push_testing_error(
+                                format!("`.to_be_some_eq` requires Option[T], got `{}`", inner_base.display_name()),
                                 span,
-                            ));
+                            );
                         }
                         return Some((Ty::Expectation(inner), Origin::LocalOwned));
                     }
@@ -988,17 +978,17 @@ impl Checker {
                                     ctx,
                                 );
                                 if !aty.can_coerce_to(ok_ty) {
-                                    self.errors.push(Diagnostic::new(
-                                        format!("`.to_be_ok_eq` expects `{ok_ty:?}`, got `{aty:?}`"),
+                                    self.push_testing_error(
+                                        format!("`.to_be_ok_eq` expects `{}`, got `{}`", ok_ty.display_name(), aty.display_name()),
                                         args[0].span,
-                                    ));
+                                    );
                                 }
                             }
                         } else if !matches!(inner_base, Ty::Unknown) {
-                            self.errors.push(Diagnostic::new(
-                                format!("`.to_be_ok_eq` requires Result[T, E], got `{inner_base:?}`"),
+                            self.push_testing_error(
+                                format!("`.to_be_ok_eq` requires Result[T, E], got `{}`", inner_base.display_name()),
                                 span,
-                            ));
+                            );
                         }
                         return Some((Ty::Expectation(inner), Origin::LocalOwned));
                     }
@@ -1025,10 +1015,10 @@ impl Checker {
                         return Some((Ty::Expectation(inner), Origin::LocalOwned));
                     }
                     _ => {
-                        self.errors.push(Diagnostic::new(
-                            format!("unknown expectation matcher `{field}` on `Expectation[{inner_base:?}]`"),
+                        self.push_testing_error(
+                            format!("unknown expectation matcher `{field}` on `Expectation[{}]`", inner_base.display_name()),
                             span,
-                        ));
+                        );
                         return Some((Ty::Expectation(inner), Origin::LocalOwned));
                     }
                 }
@@ -1084,10 +1074,10 @@ impl Checker {
         {
             if matches!(&callee.kind, ExprKind::Ident(s) if s == "matching") && args.is_empty() {
                 if blk.params.len() != 1 {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         "`matching { |x| ... }` expects exactly 1 block parameter",
                         blk.span,
-                    ));
+                    );
                     return;
                 }
                 let mut blk_env = env.clone();
@@ -1104,10 +1094,10 @@ impl Checker {
                 };
                 let rty = self.check_block_value(&blk.body, Some(&Ty::Bool), &mut blk_env, &blk_ctx);
                 if !matches!(rty, Ty::Bool | Ty::Unknown) {
-                    self.errors.push(Diagnostic::new(
-                        format!("`matching` predicate must return `Bool`, got `{rty:?}`"),
+                    self.push_testing_error(
+                        format!("`matching` predicate must return `Bool`, got `{}`", rty.display_name()),
                         blk.span,
-                    ));
+                    );
                 }
                 return;
             }
@@ -1116,12 +1106,10 @@ impl Checker {
         if let ExprKind::Call { callee, args, .. } = &expr.kind {
             if matches!(&callee.kind, ExprKind::Ident(s) if s == "in_range") && args.len() == 1 {
                 if !expected_ty.is_numeric() && !matches!(expected_ty, Ty::Unknown) {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "`in_range(...)` matcher on argument #{arg_idx} of `{target_key}` requires numeric parameter, got `{expected_ty:?}`"
-                        ),
+                    self.push_testing_error(
+                        format!("`in_range(...)` matcher on argument #{arg_idx} of `{target_key}` requires numeric parameter, got `{}`", expected_ty.display_name()),
                         expr.span,
-                    ));
+                    );
                     return;
                 }
                 if let ExprKind::Range { start, end, .. } = &args[0].value.kind {
@@ -1132,10 +1120,10 @@ impl Checker {
                         let _ = self.check_expr(e, env, ctx);
                     }
                 } else {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         "`in_range(...)` expects a range expression like `0..1024`",
                         args[0].span,
-                    ));
+                    );
                 }
                 return;
             }
@@ -1147,12 +1135,10 @@ impl Checker {
             (Ty::String | Ty::Str, Ty::String | Ty::Str)
         );
         if !str_compat && !vty.can_coerce_to(expected_ty) {
-            self.errors.push(Diagnostic::new(
-                format!(
-                    "`.with(...)` argument #{arg_idx} on `{target_key}` expects `{expected_ty:?}`, got `{vty:?}`"
-                ),
+            self.push_testing_error(
+                format!("`.with(...)` argument #{arg_idx} on `{target_key}` expects `{}`, got `{}`", expected_ty.display_name(), vty.display_name()),
                 expr.span,
-            ));
+            );
         }
     }
 }

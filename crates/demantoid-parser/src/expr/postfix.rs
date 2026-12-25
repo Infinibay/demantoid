@@ -71,9 +71,14 @@ impl Parser {
                     let (args, sym_block, end) = self.parse_call_args()?;
                     let trailing_block = self.parse_opt_trailing_block()?;
                     if let (Some(_), Some(tb)) = (&sym_block, &trailing_block) {
-                        self.error(
-                            "cannot pass both `&:method` and a trailing block",
-                            tb.span,
+                        self.errors.push(
+                            Diagnostic::new(
+                                "cannot pass both `&:method` and a trailing block",
+                                tb.span,
+                            )
+                            .with_code("P0015")
+                            .with_label("conflicting trailing block")
+                            .with_help("keep either `&:method` or the `do ... end` / `{ ... }` block, not both"),
                         );
                     }
                     let block = trailing_block.or(sym_block);
@@ -428,7 +433,12 @@ impl Parser {
                     span: blk_span,
                 };
                 if sym_block.is_some() {
-                    self.error("duplicate `&:method` block argument", blk_span);
+                    self.errors.push(
+                        Diagnostic::new("duplicate `&:method` block argument", blk_span)
+                            .with_code("P0015")
+                            .with_label("a call accepts at most one `&:method` block")
+                            .with_help("remove the extra `&:method` argument"),
+                    );
                 }
                 sym_block = Some(blk);
             } else {

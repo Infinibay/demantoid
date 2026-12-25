@@ -22,7 +22,10 @@ pub fn load_and_check_with_cfg(
         vec![Diagnostic::new(
             format!("failed to read `{}`: {e}", source_path.display()),
             Span::default(),
-        )]
+        )
+        .with_code("T0013")
+        .with_label("could not read source file")
+        .with_help("verify that the file path exists and has read permissions")]
     })?;
     let mut program = parse_str(&src)?;
     filter_cfg(&mut program, cfg);
@@ -102,7 +105,13 @@ fn collect_imports(
                 vec![Diagnostic::new(
                     format!("cannot resolve import `{}`", path.join(".")),
                     *span,
-                )]
+                )
+                .with_code("T0013")
+                .with_label("module not found")
+                .with_help(format!(
+                    "check the module path or ensure `{}.dm` exists relative to this file or inside `std/`",
+                    path.join("/")
+                ))]
             })?;
             let canon = file_path.canonicalize().unwrap_or(file_path.clone());
             let default_alias = path.last().cloned().unwrap_or_default();
@@ -112,7 +121,10 @@ fn collect_imports(
                     vec![Diagnostic::new(
                         format!("failed to read import `{}`: {e}", file_path.display()),
                         *span,
-                    )]
+                    )
+                    .with_code("T0013")
+                    .with_label("could not read imported file")
+                    .with_help("verify that the imported `.dm` file is readable")]
                 })?;
                 let mut parsed = parse_str(&src).map_err(|ds| {
                     ds.into_iter()

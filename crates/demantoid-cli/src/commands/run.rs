@@ -7,7 +7,7 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{verify_program, VerifyOptions};
 
 use crate::args::{try_parse_bench_flag, OptOverrides};
-use crate::util::{make_unique_temp_bin, nonzero_exit_code, render_errors, CliTempFile};
+use crate::util::{cli_error, make_unique_temp_bin, nonzero_exit_code, render_errors, CliTempFile};
 
 pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
@@ -102,11 +102,19 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
         }
     }
     let Some(path) = file else {
-        eprintln!("error: `dm run` requires a `.dm` file");
+        cli_error(
+            "C0002",
+            "`dm run` requires a `.dm` file",
+            Some("usage: `dm run <file.dm> [--verified] [-l <lib>] [-- <program args>...]`"),
+        );
         return ExitCode::FAILURE;
     };
     let Some(rt) = rt_path else {
-        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
+        cli_error(
+            "C0004",
+            "cannot locate or build Rust runtime `libdemantoid_rt.a`",
+            Some("build the runtime with `cargo build -p demantoid-rt --release` or run `dm` from the Demantoid workspace root"),
+        );
         return ExitCode::FAILURE;
     };
 
@@ -129,7 +137,14 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
 
     if verified_gate {
         if let Err(diags) = verify_program(&checked, &VerifyOptions::default()) {
+            let count = diags.len();
             render_errors(&path, &diags);
+            eprintln!(
+                "RUN ABORTED (--verified gate rejected {count} unproved obligation(s))"
+            );
+            eprintln!(
+                "  = help: run `dm verify {path}` to inspect counterexamples, or omit `--verified` to run with runtime contract checks"
+            );
             return ExitCode::FAILURE;
         }
     }

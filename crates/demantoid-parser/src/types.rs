@@ -7,6 +7,19 @@ impl Parser {
     // ==================== Generics & Types ====================
 
     pub(crate) fn parse_opt_generic_params(&mut self) -> Result<Vec<GenericParam>, ()> {
+        if matches!(self.peek_kind(), TokenKind::Lt) {
+            let span = self.peek().span;
+            self.errors.push(
+                Diagnostic::new(
+                    "Demantoid uses square brackets `[T]` for generics, not angle brackets `<T>`",
+                    span,
+                )
+                .with_code("P0016")
+                .with_label("replace `<...>` with `[...]`")
+                .with_help("write generic parameters with brackets, e.g. `struct Box[T]` or `def id[T](x: T) -> T`"),
+            );
+            return Err(());
+        }
         if !matches!(self.peek_kind(), TokenKind::LBracket) {
             return Ok(Vec::new());
         }
@@ -194,6 +207,19 @@ impl Parser {
                     end = sp;
                 }
                 let mut args = Vec::new();
+                if matches!(self.peek_kind(), TokenKind::Lt) {
+                    let span = self.peek().span;
+                    self.errors.push(
+                        Diagnostic::new(
+                            "Demantoid uses square brackets `[T]` for generic type arguments, not `<T>`",
+                            span,
+                        )
+                        .with_code("P0016")
+                        .with_label("replace `<...>` with `[...]`")
+                        .with_help("write generic types with brackets, e.g. `Array[Int64]` or `Option[String]`"),
+                    );
+                    return Err(());
+                }
                 if matches!(self.peek_kind(), TokenKind::LBracket) {
                     args = self.parse_type_args(&mut end)?;
                 }

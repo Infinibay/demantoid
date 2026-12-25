@@ -319,20 +319,30 @@ impl Checker {
                             if !self.structs.contains_key("StringBuf")
                                 && !self.enums.contains_key("StringBuf") =>
                         {
-                            self.errors.push(Diagnostic::new(
-                                "StringBuf has been removed; use mutable String (`mut s = String.new` or `String.with_capacity(...)`)",
-                                ty.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    "StringBuf has been removed; use mutable String (`mut s = String.new` or `String.with_capacity(...)`)",
+                                    ty.span,
+                                )
+                                .with_code("T0010")
+                                .with_label("`StringBuf` no longer exists")
+                                .with_help("replace `StringBuf` with `String`"),
+                            );
                         }
                         "Str"
                             if !self.structs.contains_key("Str")
                                 && !self.enums.contains_key("Str")
                                 && !self.traits.contains_key("Str") =>
                         {
-                            self.errors.push(Diagnostic::new(
-                                "use `StrView` instead of `Str` for 2nd-class borrowed string views",
-                                ty.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    "use `StrView` instead of `Str` for 2nd-class borrowed string views",
+                                    ty.span,
+                                )
+                                .with_code("T0010")
+                                .with_label("`Str` is spelled `StrView`")
+                                .with_help("replace `Str` with `StrView` (borrowed view) or `String` (owned)"),
+                            );
                         }
                         _ => {}
                     }
@@ -370,21 +380,37 @@ impl Checker {
                     for f in &st.fields {
                         let fty = self.resolve_type(&f.ty);
                         if fty.is_view() {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "persistent struct `{}` cannot store second-class view field `{}` (MVS rule: structs own their fields, zero <'a>); use owned `String`, `Range[Size]`, `Handle[T]`, or mark `{}` as `view struct`",
-                                    st.name, f.name, st.name
-                                ),
-                                f.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "persistent struct `{}` cannot store second-class view field `{}` (MVS rule: structs own their fields, zero <'a>); use owned `String`, `Range[Size]`, `Handle[T]`, or mark `{}` as `view struct`",
+                                        st.name, f.name, st.name
+                                    ),
+                                    f.span,
+                                )
+                                .with_code("M0005")
+                                .with_label(format!("second-class view field `{}` in persistent struct", f.name))
+                                .with_help(format!(
+                                    "store an owned type (`String`, `Array[UInt8]`, `Handle[T]`) or declare `view struct {}`",
+                                    st.name
+                                )),
+                            );
                         } else if fty.contains_view() {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "persistent struct `{}` field `{}` cannot hold a container of second-class views",
-                                    st.name, f.name
-                                ),
-                                f.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "persistent struct `{}` field `{}` cannot hold a container of second-class views",
+                                        st.name, f.name
+                                    ),
+                                    f.span,
+                                )
+                                .with_code("M0005")
+                                .with_label("container of views cannot escape into persistent struct")
+                                .with_help(format!(
+                                    "store owned elements (e.g. `Array[String]`) or mark `{}` as `view struct`",
+                                    st.name
+                                )),
+                            );
                         }
                     }
                     self.active_type_params = prev_tp;
@@ -411,23 +437,35 @@ impl Checker {
                     for d in &im.delegates {
                         if let Some(st) = self.structs.get(&target_name) {
                             if !st.field_map.contains_key(&d.target_field) {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "cannot delegate to unknown field `@{}` on struct `{}`",
-                                        d.target_field, target_name
-                                    ),
-                                    d.span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "cannot delegate to unknown field `@{}` on struct `{}`",
+                                            d.target_field, target_name
+                                        ),
+                                        d.span,
+                                    )
+                                    .with_code("T0003")
+                                    .with_label(format!("no field `@{}` on `{target_name}`", d.target_field))
+                                    .with_help(format!("check the field names declared in `struct {target_name}`")),
+                                );
                             }
                         }
                         for mname in &d.methods {
                             if !seen_methods.insert(mname.clone()) {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "delegated method `{mname}` collides with an existing method on `{target_name}`"
-                                    ),
-                                    d.span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "delegated method `{mname}` collides with an existing method on `{target_name}`"
+                                        ),
+                                        d.span,
+                                    )
+                                    .with_code("T0013")
+                                    .with_label(format!("duplicate method `{mname}`"))
+                                    .with_help(format!(
+                                        "remove `:{mname}` from `delegate` or remove the explicit `def {mname}` in `impl {target_name}`"
+                                    )),
+                                );
                             }
                         }
                     }
@@ -441,12 +479,17 @@ impl Checker {
                                     if let Some(st) = self.structs.get(&target_name) {
                                         match st.field_map.get(field_name) {
                                             None => {
-                                                self.errors.push(Diagnostic::new(
-                                                    format!(
-                                                        "cannot delegate trait `{tr_name}` via unknown field `@{field_name}` on `{target_name}`"
-                                                    ),
-                                                    item.span,
-                                                ));
+                                                self.errors.push(
+                                                    Diagnostic::new(
+                                                        format!(
+                                                            "cannot delegate trait `{tr_name}` via unknown field `@{field_name}` on `{target_name}`"
+                                                        ),
+                                                        item.span,
+                                                    )
+                                                    .with_code("T0003")
+                                                    .with_label(format!("no field `@{field_name}` on `{target_name}`"))
+                                                    .with_help(format!("check the fields declared in `struct {target_name}`")),
+                                                );
                                             }
                                             Some(Ty::Struct { name: ftype, .. }) => {
                                                 let ok = self
@@ -454,12 +497,19 @@ impl Checker {
                                                     .get(ftype)
                                                     .is_some_and(|s| s.contains(&tr_name));
                                                 if !ok {
-                                                    self.errors.push(Diagnostic::new(
-                                                        format!(
-                                                            "field `@{field_name}: {ftype}` does not implement trait `{tr_name}`"
-                                                        ),
-                                                        item.span,
-                                                    ));
+                                                    self.errors.push(
+                                                        Diagnostic::new(
+                                                            format!(
+                                                                "field `@{field_name}: {ftype}` does not implement trait `{tr_name}`"
+                                                            ),
+                                                            item.span,
+                                                        )
+                                                        .with_code("T0007")
+                                                        .with_label(format!("`{ftype}` does not implement `{tr_name}`"))
+                                                        .with_help(format!(
+                                                            "add `impl {tr_name} for {ftype}` before delegating via `@{field_name}`"
+                                                        )),
+                                                    );
                                                 }
                                             }
                                             _ => {}
@@ -490,12 +540,19 @@ impl Checker {
                                                     .get(&v)
                                                     .is_some_and(|s| s.contains(&tr_name));
                                             if !ok {
-                                                self.errors.push(Diagnostic::new(
-                                                    format!(
-                                                        "enum variant `{v}` of `{target_name}` does not implement trait `{tr_name}` (required by `via variants`)"
-                                                    ),
-                                                    item.span,
-                                                ));
+                                                self.errors.push(
+                                                    Diagnostic::new(
+                                                        format!(
+                                                            "enum variant `{v}` of `{target_name}` does not implement trait `{tr_name}` (required by `via variants`)"
+                                                        ),
+                                                        item.span,
+                                                    )
+                                                    .with_code("T0007")
+                                                    .with_label(format!("variant `{v}` does not implement `{tr_name}`"))
+                                                    .with_help(format!(
+                                                        "implement `{tr_name}` for the payload type of `{target_name}::{v}`"
+                                                    )),
+                                                );
                                             }
                                         }
                                     }
@@ -510,12 +567,19 @@ impl Checker {
                                         .methods
                                         .contains_key(&(target_name.clone(), req.clone()))
                                 {
-                                    self.errors.push(Diagnostic::new(
-                                        format!(
-                                            "`impl {tr_name} for {target_name}` is missing required method `{req}`"
-                                        ),
-                                        item.span,
-                                    ));
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "`impl {tr_name} for {target_name}` is missing required method `{req}`"
+                                            ),
+                                            item.span,
+                                        )
+                                        .with_code("T0007")
+                                        .with_label(format!("missing `{req}` required by `{tr_name}`"))
+                                        .with_help(format!(
+                                            "implement `def {req}(...)` inside `impl {tr_name} for {target_name}`"
+                                        )),
+                                    );
                                 }
                             }
                         }

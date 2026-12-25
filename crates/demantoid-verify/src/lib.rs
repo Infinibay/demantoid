@@ -441,7 +441,10 @@ fn write_certificate_file(dir: &std::path::Path, module: &str, cert: &str) -> Re
                 out_file.display()
             ),
             Span::default(),
-        )]
+        )
+        .with_code("V0013")
+        .with_label("could not write `.vir.txt` verification certificate")
+        .with_help("check that the `--emit-cert` output directory exists and is writable")]
     })
 }
 

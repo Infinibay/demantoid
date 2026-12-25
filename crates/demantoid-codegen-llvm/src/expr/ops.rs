@@ -1456,10 +1456,14 @@ impl LlvmCodegen {
 
     pub(crate) fn emit_map_lit(&mut self, entries: &[(Expr, Expr)], fctx: &mut FnEmitCtx) -> Val {
         if !self.generic_structs.contains_key("Map") {
-            self.errors.push(Diagnostic::new(
-                "map literal requires `import std.col.map` (or `Map[K, V]` in scope)",
-                Span::default(),
-            ));
+            self.errors.push(
+                Diagnostic::new(
+                    "map literal requires `Map[K, V]` to be in scope",
+                    Span::default(),
+                )
+                .with_code("G0008")
+                .with_help("add `import std.col.map` at the top of this file"),
+            );
             return Val {
                 reg: "0".to_string(),
                 ty: CgTy::I64,

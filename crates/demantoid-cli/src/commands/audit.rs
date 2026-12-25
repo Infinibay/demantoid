@@ -6,7 +6,7 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::audit_program;
 
 use crate::args::{resolve_target_spec, try_parse_bench_flag, try_parse_target_arg};
-use crate::util::render_errors;
+use crate::util::{cli_error, render_errors};
 
 pub(crate) fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
@@ -56,7 +56,11 @@ pub(crate) fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
     }
     let Some(path) = file else {
-        eprintln!("error: `dm audit` requires a `.dm` file");
+        cli_error(
+            "C0002",
+            "`dm audit` requires a `.dm` file",
+            Some("usage: `dm audit <file.dm> [--strict-ffi] [--json]`"),
+        );
         return ExitCode::FAILURE;
     };
     let resolved_target = resolve_target_spec(target_spec, os_override);
@@ -115,12 +119,15 @@ pub(crate) fn cmd_audit(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
         if strict_ffi && !report.strict_ffi_violations.is_empty() {
             eprintln!(
-                "error: `dm audit --strict-ffi` found {} violation(s):",
+                "error[C0007]: `dm audit --strict-ffi` found {} violation(s):",
                 report.strict_ffi_violations.len()
             );
             for v in &report.strict_ffi_violations {
                 eprintln!("  - [{}] {}: {}", v.kind, v.name, v.reason);
             }
+            eprintln!(
+                "  = help: mark raw-pointer APIs as `pub trusted def` or wrap raw pointers in RAII types (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`, `CString`) from `std.os.ffi`"
+            );
         }
     }
     if strict_ffi && !report.strict_ffi_violations.is_empty() {

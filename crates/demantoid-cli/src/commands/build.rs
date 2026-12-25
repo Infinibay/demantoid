@@ -7,7 +7,7 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{verify_program, VerifyOptions};
 
 use crate::args::{resolve_target_spec, try_parse_bench_flag, try_parse_target_arg, OptOverrides};
-use crate::util::render_errors;
+use crate::util::{cli_error, render_errors};
 
 pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
     let mut file: Option<String> = None;
@@ -117,11 +117,19 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
     }
 
     let Some(path) = file else {
-        eprintln!("error: `dm build` requires a `.dm` file");
+        cli_error(
+            "C0002",
+            "`dm build` requires a `.dm` file",
+            Some("usage: `dm build <file.dm> [-o <out>] [-O0..-O3] [--verified] [-l <lib>]`"),
+        );
         return ExitCode::FAILURE;
     };
     let Some(rt) = rt_path else {
-        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
+        cli_error(
+            "C0004",
+            "cannot locate or build Rust runtime `libdemantoid_rt.a`",
+            Some("build the runtime with `cargo build -p demantoid-rt --release` or run `dm` from the Demantoid workspace root"),
+        );
         return ExitCode::FAILURE;
     };
 
@@ -150,8 +158,14 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
                 );
             }
             Err(diags) => {
+                let count = diags.len();
                 render_errors(&path, &diags);
-                eprintln!("BUILD ABORTED (--verified gate rejected unproved obligations)");
+                eprintln!(
+                    "BUILD ABORTED (--verified gate rejected {count} unproved obligation(s))"
+                );
+                eprintln!(
+                    "  = help: run `dm verify {path}` to inspect counterexamples and refine `requires`/`ensures`/`invariant` contracts"
+                );
                 return ExitCode::FAILURE;
             }
         }

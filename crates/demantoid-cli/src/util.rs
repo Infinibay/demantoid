@@ -83,6 +83,43 @@ pub(crate) fn find_project_subdir(name: &str) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn cli_error(code: &str, msg: &str, help: Option<&str>) {
+    eprintln!("error[{code}]: {msg}");
+    if let Some(h) = help {
+        eprintln!("  = help: {h}");
+    }
+}
+
+pub(crate) fn suggest_subcommand(unknown: &str) -> Option<&'static str> {
+    const SUBCOMMANDS: &[&str] = &[
+        "parse", "check", "verify", "audit", "build", "run", "bench", "fmt", "init", "test", "lsp",
+    ];
+    let mut best: Option<(&'static str, usize)> = None;
+    for &cand in SUBCOMMANDS {
+        let d = edit_distance(unknown, cand);
+        if d <= 2 && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cand, d));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
 pub(crate) fn render_errors(path: &str, diags: &[Diagnostic]) {
     let default_src = fs::read_to_string(path).unwrap_or_default();
     for d in diags {
@@ -95,13 +132,37 @@ pub(crate) fn render_errors(path: &str, diags: &[Diagnostic]) {
             (path, &default_src)
         };
         if eff_src.is_empty() || (d.span.start == 0 && d.span.end == 0) {
+            let header = match d.code.as_deref() {
+                Some(code) => format!("error[{code}]"),
+                None => "error".to_string(),
+            };
             if let Some(ref f) = d.file {
-                eprintln!("error in {}: {}", f.display(), d.message);
+                eprintln!("{header} in {}: {}", f.display(), d.message);
             } else {
-                eprintln!("error: {}", d.message);
+                eprintln!("{header}: {}", d.message);
+            }
+            for note in &d.notes {
+                eprintln!("  = note: {note}");
+            }
+            for help in &d.helps {
+                eprintln!("  = help: {help}");
             }
         } else {
             eprintln!("{}", d.render(eff_path, eff_src));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggest_subcommand_matches_close_typos() {
+        assert_eq!(suggest_subcommand("biuld"), Some("build"));
+        assert_eq!(suggest_subcommand("chek"), Some("check"));
+        assert_eq!(suggest_subcommand("verfy"), Some("verify"));
+        assert_eq!(suggest_subcommand("aduit"), Some("audit"));
+        assert_eq!(suggest_subcommand("completely_unrelated"), None);
     }
 }

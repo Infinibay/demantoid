@@ -67,31 +67,16 @@ fn expand_items(items: &mut Vec<Item>, errors: &mut Vec<Diagnostic>) {
             ItemKind::Struct(st) => {
                 for attr in &derive_attrs {
                     if attr.args.is_empty() {
-                        errors.push(Diagnostic::new(
-                            "`#[derive(...)]` requires at least one trait name",
-                            attr.span,
-                        ));
+                        errors.push(empty_derive_diag(attr.span));
                         continue;
                     }
                     for trait_name in &attr.args {
                         if !SUPPORTED_DERIVES.contains(&trait_name.as_str()) {
-                            errors.push(Diagnostic::new(
-                                format!(
-                                    "unknown or non-derivable trait `{trait_name}` in `#[derive(...)]` (supported: {})",
-                                    SUPPORTED_DERIVES.join(", ")
-                                ),
-                                attr.span,
-                            ));
+                            errors.push(unknown_derive_diag(trait_name, attr.span));
                             continue;
                         }
                         if !seen.insert(trait_name.clone()) {
-                            errors.push(Diagnostic::new(
-                                format!(
-                                    "duplicate trait `{trait_name}` in `#[derive(...)]` on struct `{}`",
-                                    st.name
-                                ),
-                                attr.span,
-                            ));
+                            errors.push(duplicate_derive_diag(trait_name, "struct", &st.name, attr.span));
                             continue;
                         }
                         if let Some(impl_item) = derive_for_struct(st, trait_name, attr.span) {
@@ -103,31 +88,16 @@ fn expand_items(items: &mut Vec<Item>, errors: &mut Vec<Diagnostic>) {
             ItemKind::Enum(en) => {
                 for attr in &derive_attrs {
                     if attr.args.is_empty() {
-                        errors.push(Diagnostic::new(
-                            "`#[derive(...)]` requires at least one trait name",
-                            attr.span,
-                        ));
+                        errors.push(empty_derive_diag(attr.span));
                         continue;
                     }
                     for trait_name in &attr.args {
                         if !SUPPORTED_DERIVES.contains(&trait_name.as_str()) {
-                            errors.push(Diagnostic::new(
-                                format!(
-                                    "unknown or non-derivable trait `{trait_name}` in `#[derive(...)]` (supported: {})",
-                                    SUPPORTED_DERIVES.join(", ")
-                                ),
-                                attr.span,
-                            ));
+                            errors.push(unknown_derive_diag(trait_name, attr.span));
                             continue;
                         }
                         if !seen.insert(trait_name.clone()) {
-                            errors.push(Diagnostic::new(
-                                format!(
-                                    "duplicate trait `{trait_name}` in `#[derive(...)]` on enum `{}`",
-                                    en.name
-                                ),
-                                attr.span,
-                            ));
+                            errors.push(duplicate_derive_diag(trait_name, "enum", &en.name, attr.span));
                             continue;
                         }
                         match derive_for_enum(en, trait_name, attr.span) {
@@ -139,10 +109,15 @@ fn expand_items(items: &mut Vec<Item>, errors: &mut Vec<Diagnostic>) {
             }
             _ => {
                 for attr in &derive_attrs {
-                    errors.push(Diagnostic::new(
-                        "`#[derive(...)]` is only supported on `struct` and `enum` declarations",
-                        attr.span,
-                    ));
+                    errors.push(
+                        Diagnostic::new(
+                            "`#[derive(...)]` is only supported on `struct` and `enum` declarations",
+                            attr.span,
+                        )
+                        .with_code("D0004")
+                        .with_label("cannot apply `#[derive(...)]` to this item")
+                        .with_help("move `#[derive(...)]` directly above a `struct` or `enum` declaration, or write a manual `impl Trait for Type` block"),
+                    );
                 }
             }
         }
@@ -151,6 +126,49 @@ fn expand_items(items: &mut Vec<Item>, errors: &mut Vec<Diagnostic>) {
         out.extend(generated);
     }
     *items = out;
+}
+
+fn empty_derive_diag(span: Span) -> Diagnostic {
+    Diagnostic::new("`#[derive(...)]` requires at least one trait name", span)
+        .with_code("D0001")
+        .with_label("empty derive list")
+        .with_help(format!(
+            "specify one or more derivable traits, e.g. `#[derive(Eq, Clone)]` (supported: {})",
+            SUPPORTED_DERIVES.join(", ")
+        ))
+}
+
+fn unknown_derive_diag(trait_name: &str, span: Span) -> Diagnostic {
+    let hint = match trait_name {
+        "PartialEq" => "did you mean `Eq`? ".to_string(),
+        "PartialOrd" => "did you mean `Ord`? ".to_string(),
+        "Display" | "ToString" => "did you mean `Show`? ".to_string(),
+        "Copy" => "Demantoid uses MVS value semantics automatically; use `Clone` for explicit cloning. ".to_string(),
+        _ => String::new(),
+    };
+    Diagnostic::new(
+        format!(
+            "unknown or non-derivable trait `{trait_name}` in `#[derive(...)]` (supported: {})",
+            SUPPORTED_DERIVES.join(", ")
+        ),
+        span,
+    )
+    .with_code("D0002")
+    .with_label(format!("`{trait_name}` cannot be derived"))
+    .with_help(format!(
+        "{hint}supported `#[derive(...)]` traits are: {}",
+        SUPPORTED_DERIVES.join(", ")
+    ))
+}
+
+fn duplicate_derive_diag(trait_name: &str, kind: &str, name: &str, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        format!("duplicate trait `{trait_name}` in `#[derive(...)]` on {kind} `{name}`"),
+        span,
+    )
+    .with_code("D0003")
+    .with_label(format!("`{trait_name}` is already derived on `{name}`"))
+    .with_help(format!("remove the duplicate `{trait_name}` from `#[derive(...)]`"))
 }
 
 // ============================================================
@@ -1110,6 +1128,11 @@ fn derive_for_enum(en: &EnumDecl, trait_name: &str, span: Span) -> Result<Item, 
                 .filter(|v| v.attrs.iter().any(|a| a.name == "default"))
                 .collect();
             if default_variants.len() != 1 {
+                let label = if default_variants.is_empty() {
+                    "no variant is marked with `#[default]`"
+                } else {
+                    "multiple variants are marked with `#[default]`"
+                };
                 return Err(Diagnostic::new(
                     format!(
                         "cannot derive `Default` for enum `{}`: mark exactly one unit variant with `#[default]` (found {})",
@@ -1117,7 +1140,13 @@ fn derive_for_enum(en: &EnumDecl, trait_name: &str, span: Span) -> Result<Item, 
                         default_variants.len()
                     ),
                     span,
-                ));
+                )
+                .with_code("D0005")
+                .with_label(label)
+                .with_help(format!(
+                    "add `#[default]` above exactly one unit variant (a variant with no fields), or write `impl Default for {}` manually",
+                    en.name
+                )));
             }
             let dv = default_variants[0];
             if !dv.fields.is_empty() {
@@ -1127,7 +1156,13 @@ fn derive_for_enum(en: &EnumDecl, trait_name: &str, span: Span) -> Result<Item, 
                         en.name, dv.name
                     ),
                     dv.span,
-                ));
+                )
+                .with_code("D0006")
+                .with_label(format!("variant `{}` has fields and cannot be the `#[default]` variant", dv.name))
+                .with_help(format!(
+                    "move `#[default]` to a variant with no fields, or write `impl Default for {}` manually",
+                    en.name
+                )));
             }
             let ctor = variant_ctor_expr(&en.name, dv, Vec::new(), span);
             pub_method(
@@ -1176,10 +1211,7 @@ fn derive_for_enum(en: &EnumDecl, trait_name: &str, span: Span) -> Result<Item, 
             )
         }
         _ => {
-            return Err(Diagnostic::new(
-                format!("unsupported derive trait `{trait_name}`"),
-                span,
-            ));
+            return Err(unknown_derive_diag(trait_name, span));
         }
     };
 

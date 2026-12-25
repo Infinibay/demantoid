@@ -271,10 +271,17 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     if self.pos == name_start {
-                        self.errors.push(Diagnostic::new(
-                            "expected field name after `@`",
-                            Span::new(start, self.pos),
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                "expected field name after `@`",
+                                Span::new(start, self.pos),
+                            )
+                            .with_code("L0001")
+                            .with_label("missing field identifier after `@`")
+                            .with_help(
+                                "write `@field_name` to access a struct field inside an `impl` method",
+                            ),
+                        );
                     } else {
                         let name = self.src[name_start..self.pos].to_string();
                         tokens.push(Token {
@@ -331,10 +338,15 @@ impl<'a> Lexer<'a> {
         }
 
         for (_, open_span) in self.interp_stack.drain(..) {
-            self.errors.push(Diagnostic::new(
-                "unterminated string interpolation",
-                open_span.merge(Span::new(self.pos, self.pos)),
-            ));
+            self.errors.push(
+                Diagnostic::new(
+                    "unterminated string interpolation",
+                    open_span.merge(Span::new(self.pos, self.pos)),
+                )
+                .with_code("L0002")
+                .with_label("interpolation `#{` started here without a closing `}`")
+                .with_help("close the interpolated expression with `}` before ending the string"),
+            );
         }
 
         tokens.push(Token {
@@ -402,27 +414,42 @@ impl<'a> Lexer<'a> {
                                         if let Ok(val) = u8::from_str_radix(hex, 16) {
                                             self.pos += 2;
                                             if val > 0x7F {
-                                                self.errors.push(Diagnostic::new(
-                                                    format!(
-                                                        "out-of-range ASCII hex escape `\\x{hex}` in UTF-8 string (must be <= 0x7F)"
-                                                    ),
-                                                    Span::new(esc_start, self.pos),
-                                                ));
+                                                self.errors.push(
+                                                    Diagnostic::new(
+                                                        format!(
+                                                            "out-of-range ASCII hex escape `\\x{hex}` in UTF-8 string (must be <= 0x7F)"
+                                                        ),
+                                                        Span::new(esc_start, self.pos),
+                                                    )
+                                                    .with_code("L0003")
+                                                    .with_label("hex escape exceeds 7-bit ASCII (`0x7F`)")
+                                                    .with_help("use a literal UTF-8 character or an ASCII escape `\\x00`..`\\x7F`"),
+                                                );
                                             } else {
                                                 out.push(val as char);
                                             }
                                         }
                                     } else {
-                                        self.errors.push(Diagnostic::new(
-                                            "invalid hex escape sequence `\\x`: expected two hex digits",
-                                            Span::new(esc_start, self.pos),
-                                        ));
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                "invalid hex escape sequence `\\x`: expected two hex digits",
+                                                Span::new(esc_start, self.pos),
+                                            )
+                                            .with_code("L0004")
+                                            .with_label("incomplete or non-hex escape sequence")
+                                            .with_help("write two hexadecimal digits after `\\x` (e.g. `\\x0A` or `\\x7F`)"),
+                                        );
                                     }
                                 } else {
-                                    self.errors.push(Diagnostic::new(
-                                        "invalid hex escape sequence `\\x`: expected two hex digits",
-                                        Span::new(esc_start, self.pos),
-                                    ));
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            "invalid hex escape sequence `\\x`: expected two hex digits",
+                                            Span::new(esc_start, self.pos),
+                                        )
+                                        .with_code("L0004")
+                                        .with_label("incomplete or non-hex escape sequence")
+                                        .with_help("write two hexadecimal digits after `\\x` (e.g. `\\x0A` or `\\x7F`)"),
+                                    );
                                 }
                             }
                             other => {
@@ -440,10 +467,12 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        self.errors.push(Diagnostic::new(
-            "unterminated string literal",
-            Span::new(start, self.pos),
-        ));
+        self.errors.push(
+            Diagnostic::new("unterminated string literal", Span::new(start, self.pos))
+                .with_code("L0005")
+                .with_label("string literal starts here and reaches end of file")
+                .with_help("add a closing `\"` at the end of the string"),
+        );
         Token {
             kind: if opening {
                 TokenKind::StringLit(out)
@@ -497,10 +526,15 @@ impl<'a> Lexer<'a> {
         }
 
         let content = self.src[content_start..self.pos].to_string();
-        self.errors.push(Diagnostic::new(
-            "unterminated raw string literal",
-            Span::new(start, self.pos),
-        ));
+        self.errors.push(
+            Diagnostic::new(
+                "unterminated raw string literal",
+                Span::new(start, self.pos),
+            )
+            .with_code("L0005")
+            .with_label("raw string literal starts here without matching closing delimiter")
+            .with_help("close the raw string with `\"` followed by the same number of `#` characters"),
+        );
         Token {
             kind: TokenKind::StringLit(content),
             span: Span::new(start, self.pos),
@@ -512,20 +546,27 @@ impl<'a> Lexer<'a> {
         self.pos += 1; // opening `'`
         if self.peek() == Some(b'\'') {
             self.pos += 1;
-            self.errors.push(Diagnostic::new(
-                "empty character literal",
-                Span::new(start, self.pos),
-            ));
+            self.errors.push(
+                Diagnostic::new("empty character literal", Span::new(start, self.pos))
+                    .with_code("L0006")
+                    .with_label("character literal must contain exactly one character")
+                    .with_help("put a single character inside single quotes (e.g. `'a'` or `'\\0'`), or use `\"\"` for an empty string"),
+            );
             return Token {
                 kind: TokenKind::CharLit('\0'),
                 span: Span::new(start, self.pos),
             };
         }
         if matches!(self.peek(), None | Some(b'\n')) {
-            self.errors.push(Diagnostic::new(
-                "unterminated character literal",
-                Span::new(start, self.pos),
-            ));
+            self.errors.push(
+                Diagnostic::new(
+                    "unterminated character literal",
+                    Span::new(start, self.pos),
+                )
+                .with_code("L0007")
+                .with_label("missing closing `'` for character literal")
+                .with_help("character literals hold a single character and must be closed with `'` (use `\"...\"` for strings)"),
+            );
             return Token {
                 kind: TokenKind::CharLit('\0'),
                 span: Span::new(start, self.pos),
@@ -550,12 +591,17 @@ impl<'a> Lexer<'a> {
                             if let Ok(val) = u8::from_str_radix(hex, 16) {
                                 self.pos += 2;
                                 if val > 0x7F {
-                                    self.errors.push(Diagnostic::new(
-                                        format!(
-                                            "out-of-range ASCII hex escape `\\x{hex}` in char literal (must be <= 0x7F)"
-                                        ),
-                                        Span::new(esc_start, self.pos),
-                                    ));
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "out-of-range ASCII hex escape `\\x{hex}` in char literal (must be <= 0x7F)"
+                                            ),
+                                            Span::new(esc_start, self.pos),
+                                        )
+                                        .with_code("L0003")
+                                        .with_label("hex escape exceeds 7-bit ASCII (`0x7F`)")
+                                        .with_help("use a literal UTF-8 character or an ASCII escape `\\x00`..`\\x7F`"),
+                                    );
                                     '\0'
                                 } else {
                                     val as char
@@ -564,25 +610,40 @@ impl<'a> Lexer<'a> {
                                 '\0'
                             }
                         } else {
-                            self.errors.push(Diagnostic::new(
-                                "invalid hex escape sequence `\\x`: expected two hex digits",
-                                Span::new(esc_start, self.pos),
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    "invalid hex escape sequence `\\x`: expected two hex digits",
+                                    Span::new(esc_start, self.pos),
+                                )
+                                .with_code("L0004")
+                                .with_label("incomplete or non-hex escape sequence")
+                                .with_help("write two hexadecimal digits after `\\x` (e.g. `\\x0A` or `\\x7F`)"),
+                            );
                             '\0'
                         }
                     } else {
-                        self.errors.push(Diagnostic::new(
-                            "invalid hex escape sequence `\\x`: expected two hex digits",
-                            Span::new(esc_start, self.pos),
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                "invalid hex escape sequence `\\x`: expected two hex digits",
+                                Span::new(esc_start, self.pos),
+                            )
+                            .with_code("L0004")
+                            .with_label("incomplete or non-hex escape sequence")
+                            .with_help("write two hexadecimal digits after `\\x` (e.g. `\\x0A` or `\\x7F`)"),
+                        );
                         '\0'
                     }
                 }
                 Some('\n' | '\r') => {
-                    self.errors.push(Diagnostic::new(
-                        "unterminated character escape before newline",
-                        Span::new(esc_start, self.pos),
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "unterminated character escape before newline",
+                            Span::new(esc_start, self.pos),
+                        )
+                        .with_code("L0007")
+                        .with_label("escape sequence interrupted by newline")
+                        .with_help("use `'\\n'` to represent a newline character"),
+                    );
                     '\0'
                 }
                 Some(c) => c,
@@ -595,10 +656,15 @@ impl<'a> Lexer<'a> {
         if self.peek() == Some(b'\'') {
             self.pos += 1;
         } else {
-            self.errors.push(Diagnostic::new(
-                "unterminated character literal",
-                Span::new(start, self.pos),
-            ));
+            self.errors.push(
+                Diagnostic::new(
+                    "unterminated character literal",
+                    Span::new(start, self.pos),
+                )
+                .with_code("L0007")
+                .with_label("missing closing `'` for character literal")
+                .with_help("character literals hold a single character and must be closed with `'` (use `\"...\"` for multi-character strings)"),
+            );
         }
 
         Token {
@@ -636,10 +702,15 @@ impl<'a> Lexer<'a> {
                         } else if c == b'_' {
                             self.pos += 1;
                         } else if c.is_ascii_hexdigit() {
-                            self.errors.push(Diagnostic::new(
-                                format!("invalid binary digit `{}`", c as char),
-                                Span::new(self.pos, self.pos + 1),
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("invalid binary digit `{}`", c as char),
+                                    Span::new(self.pos, self.pos + 1),
+                                )
+                                .with_code("L0008")
+                                .with_label("not a valid binary digit")
+                                .with_help("binary literals (`0b...`) only allow `0`, `1`, and `_`"),
+                            );
                             self.pos += 1;
                         } else {
                             break;
@@ -654,10 +725,15 @@ impl<'a> Lexer<'a> {
                         } else if c == b'_' {
                             self.pos += 1;
                         } else if c.is_ascii_digit() {
-                            self.errors.push(Diagnostic::new(
-                                format!("invalid octal digit `{}`", c as char),
-                                Span::new(self.pos, self.pos + 1),
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("invalid octal digit `{}`", c as char),
+                                    Span::new(self.pos, self.pos + 1),
+                                )
+                                .with_code("L0008")
+                                .with_label("not a valid octal digit")
+                                .with_help("octal literals (`0o...`) only allow digits `0`..`7` and `_`"),
+                            );
                             self.pos += 1;
                         } else {
                             break;
@@ -667,13 +743,21 @@ impl<'a> Lexer<'a> {
                 _ => unreachable!(),
             }
             if !has_digit {
-                self.errors.push(Diagnostic::new(
-                    format!(
-                        "invalid numeric literal: expected digits after `0{}`",
+                self.errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "invalid numeric literal: expected digits after `0{}`",
+                            radix_ch as char
+                        ),
+                        Span::new(start, self.pos),
+                    )
+                    .with_code("L0009")
+                    .with_label("missing digits after base prefix")
+                    .with_help(format!(
+                        "add at least one digit after `0{}` (e.g. `0xFF`, `0b1010`, `0o755`)",
                         radix_ch as char
-                    ),
-                    Span::new(start, self.pos),
-                ));
+                    )),
+                );
             }
             self.consume_num_suffix();
             return Token {
@@ -726,10 +810,15 @@ impl<'a> Lexer<'a> {
                 }
             }
             if !has_exp_digit {
-                self.errors.push(Diagnostic::new(
-                    "expected digits in float exponent",
-                    Span::new(exp_start, self.pos),
-                ));
+                self.errors.push(
+                    Diagnostic::new(
+                        "expected digits in float exponent",
+                        Span::new(exp_start, self.pos),
+                    )
+                    .with_code("L0010")
+                    .with_label("exponent has no digits")
+                    .with_help("add at least one digit after `e`/`E` (e.g. `1e10` or `1.5e-3`)"),
+                );
             }
         }
 
@@ -923,10 +1012,19 @@ impl<'a> Lexer<'a> {
             _ => {
                 let ch = self.src[self.pos..].chars().next().unwrap();
                 self.pos += ch.len_utf8();
-                self.errors.push(Diagnostic::new(
-                    format!("unexpected character `{ch}`"),
-                    Span::new(start, self.pos),
-                ));
+                let help = match ch {
+                    ';' => "Demantoid uses newlines instead of semicolons to terminate statements",
+                    '~' => "Demantoid does not have a `~` operator; use `x ^ -1` or `x ^ UInt64::MAX` for bitwise NOT",
+                    '$' => "remove `$`; local variables do not use `$`, and string interpolation uses `#{expr}`",
+                    '`' => "use `\"...\"` for strings (with `#{expr}` interpolation) or `r\"...\"` for raw strings",
+                    _ => "remove or replace this unexpected character",
+                };
+                self.errors.push(
+                    Diagnostic::new(format!("unexpected character `{ch}`"), Span::new(start, self.pos))
+                        .with_code("L0011")
+                        .with_label("not a valid token in Demantoid")
+                        .with_help(help),
+                );
                 return None;
             }
         };

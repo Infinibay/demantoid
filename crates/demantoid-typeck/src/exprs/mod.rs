@@ -20,10 +20,15 @@ impl Checker {
         if self.depth >= MAX_TYPECK_DEPTH {
             if !self.depth_exceeded {
                 self.depth_exceeded = true;
-                self.errors.push(Diagnostic::new(
-                    format!("maximum nesting depth ({MAX_TYPECK_DEPTH}) exceeded during type checking"),
-                    expr.span,
-                ));
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("maximum nesting depth ({MAX_TYPECK_DEPTH}) exceeded during type checking"),
+                        expr.span,
+                    )
+                    .with_code("T0012")
+                    .with_label("expression nesting is too deep")
+                    .with_help("split deeply nested expressions into local variables or helper functions"),
+                );
             }
             return (Ty::Unknown, Origin::LocalOwned);
         }
@@ -118,20 +123,31 @@ impl Checker {
         {
             if matches!(exp_elem.base_ty(), Ty::Fn { .. }) {
                 if self.no_alloc {
-                    self.errors.push(Diagnostic::new(
-                        "dynamic array literal `[...]` allocates on the heap, which is forbidden in a `no_alloc` module; use `FixedArray`",
-                        expr.span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "dynamic array literal `[...]` allocates on the heap, which is forbidden in a `no_alloc` module; use `FixedArray`",
+                            expr.span,
+                        )
+                        .with_code("N0001")
+                        .with_label("heap allocation forbidden in `no_alloc`")
+                        .with_help("use `FixedArray[T, N]` (stack-allocated) instead of a dynamic `[...]` literal"),
+                    );
                 }
                 for e in elems {
                     let (t, _) = self.check_expr_with_expected(e, Some(exp_elem), env, ctx);
                     if !t.can_coerce_to(exp_elem) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "type mismatch in array literal: expected `{exp_elem:?}`, found `{t:?}`"
-                            ),
-                            e.span,
-                        ));
+                        let exp_s = exp_elem.display_name();
+                        let got_s = t.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "type mismatch in array literal: expected `{exp_s}`, found `{got_s}`"
+                                ),
+                                e.span,
+                            )
+                            .with_code("T0001")
+                            .with_label(format!("expected `{exp_s}`, found `{got_s}`")),
+                        );
                     }
                 }
                 return (Ty::Array(exp_elem.clone()), Origin::LocalOwned);
@@ -157,10 +173,15 @@ impl Checker {
             ExprKind::Symbol(_) => (Ty::Str, Origin::StaticLit),
             ExprKind::InterpolatedString(parts) => {
                 if self.no_alloc {
-                    self.errors.push(Diagnostic::new(
-                        "string interpolation allocates dynamic memory, which is forbidden in a `no_alloc` module",
-                        expr.span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "string interpolation allocates dynamic memory, which is forbidden in a `no_alloc` module",
+                            expr.span,
+                        )
+                        .with_code("N0001")
+                        .with_label("`#{...}` allocates a heap `String`")
+                        .with_help("use static `StrView` literals or write directly into a fixed `Bytes` buffer"),
+                    );
                 }
                 for p in parts {
                     if let StringPart::Expr(e) = p {
@@ -168,12 +189,18 @@ impl Checker {
                         if matches!(ety.base_ty(), Ty::Struct { .. })
                             && self.resolve_operator_method(&ety, "to_s").is_none()
                         {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "cannot interpolate `{ety:?}` in string: type does not implement `Printable` (`to_s`)"
-                                ),
-                                e.span,
-                            ));
+                            let ety_s = ety.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot interpolate `{ety_s}` in string: type does not implement `Printable` (`to_s`)"
+                                    ),
+                                    e.span,
+                                )
+                                .with_code("T0007")
+                                .with_label(format!("`{ety_s}` does not implement `Printable`"))
+                                .with_help(format!("add `#[derive(Printable)]` or `impl Printable for {ety_s}`")),
+                            );
                         }
                     }
                 }
@@ -259,10 +286,15 @@ impl Checker {
             }
             ExprKind::ArrayLit(elems) => {
                 if self.no_alloc {
-                    self.errors.push(Diagnostic::new(
-                        "dynamic array literal `[...]` allocates on the heap, which is forbidden in a `no_alloc` module; use `FixedArray`",
-                        expr.span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "dynamic array literal `[...]` allocates on the heap, which is forbidden in a `no_alloc` module; use `FixedArray`",
+                            expr.span,
+                        )
+                        .with_code("N0001")
+                        .with_label("heap allocation forbidden in `no_alloc`")
+                        .with_help("use `FixedArray[T, N]` (stack-allocated) instead of a dynamic `[...]` literal"),
+                    );
                 }
                 let mut elem_ty = Ty::Unknown;
                 for e in elems {
@@ -272,12 +304,18 @@ impl Checker {
                             Ty::Array(et) | Ty::FixedArray(et, _) => (**et).clone(),
                             Ty::Unknown | Ty::TypeParam(_) => Ty::Unknown,
                             other => {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "cannot spread non-array type `{other:?}` inside array literal"
-                                    ),
-                                    e.span,
-                                ));
+                                let other_s = other.display_name();
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "cannot spread non-array type `{other_s}` inside array literal"
+                                        ),
+                                        e.span,
+                                    )
+                                    .with_code("T0009")
+                                    .with_label(format!("`{other_s}` cannot be spread with `*`"))
+                                    .with_help("only `Array[T]` and `FixedArray[T, N]` can be spread inside `[...]`"),
+                                );
                                 Ty::Unknown
                             }
                         }
@@ -285,10 +323,15 @@ impl Checker {
                         self.check_expr(e, env, ctx).0
                     };
                     if t.contains_view() {
-                        self.errors.push(Diagnostic::new(
-                            "cannot store second-class view inside dynamic `Array` (MVS rule: views never escape into heap containers)",
-                            e.span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                "cannot store second-class view inside dynamic `Array` (MVS rule: views never escape into heap containers)",
+                                e.span,
+                            )
+                            .with_code("M0005")
+                            .with_label("view cannot be stored in heap-allocated `Array`")
+                            .with_help("convert the view to an owned value (e.g. `.to_string`) before storing it"),
+                        );
                     }
                     if matches!(elem_ty, Ty::Unknown) {
                         elem_ty = t;
@@ -301,12 +344,19 @@ impl Checker {
                         ) {
                             elem_ty = Ty::Unknown;
                         } else {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "type mismatch in array literal: expected `{elem_ty:?}`, found `{t:?}`"
-                                ),
-                                e.span,
-                            ));
+                            let exp_s = elem_ty.display_name();
+                            let got_s = t.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "type mismatch in array literal: expected `{exp_s}`, found `{got_s}`"
+                                    ),
+                                    e.span,
+                                )
+                                .with_code("T0001")
+                                .with_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                                .with_help("all elements in an array literal must have the same type"),
+                            );
                         }
                     }
                 }
@@ -352,12 +402,20 @@ impl Checker {
                             }
                             if let ExprKind::Ident(root) = &cur.kind {
                                 if !env.contains_key(root) {
-                                    self.errors.push(Diagnostic::new(
+                                    let mut diag = Diagnostic::new(
                                         format!(
                                             "cannot pass undeclared variable `{root}` as `mut` argument"
                                         ),
                                         inner.span,
-                                    ));
+                                    )
+                                    .with_code("T0002")
+                                    .with_label(format!("`{root}` is not declared in this scope"));
+                                    if let Some(cand) = Self::closest_match(root, env.keys().map(String::as_str)) {
+                                        diag = diag.with_help(format!("did you mean `{cand}`?"));
+                                    } else {
+                                        diag = diag.with_help(format!("declare `{root}` before passing `mut {root}`"));
+                                    }
+                                    self.errors.push(diag);
                                 }
                             }
                         }
@@ -368,18 +426,29 @@ impl Checker {
                         let tb = ty.base_ty();
                         if let Ty::SimdVec(elem, n) = tb {
                             if !matches!(elem.base_ty(), Ty::Bool) && !elem.is_unresolved() {
-                                self.errors.push(Diagnostic::new(
-                                    format!("cannot apply `!` to `{ty:?}` (expected `Bool` or SIMD bool mask)"),
-                                    expr.span,
-                                ));
+                                let ty_s = ty.display_name();
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!("cannot apply `!` to `{ty_s}` (expected `Bool` or SIMD bool mask)"),
+                                        expr.span,
+                                    )
+                                    .with_code("T0009")
+                                    .with_label(format!("expected `Bool` or SIMD bool mask, found `{ty_s}`")),
+                                );
                             }
                             (Ty::SimdVec(Box::new(Ty::Bool), *n), Origin::StaticLit)
                         } else {
                             if !matches!(tb, Ty::Bool) && !ty.is_unresolved() {
-                                self.errors.push(Diagnostic::new(
-                                    format!("cannot apply `!` to `{ty:?}` (expected `Bool`)"),
-                                    expr.span,
-                                ));
+                                let ty_s = ty.display_name();
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!("cannot apply `!` to `{ty_s}` (expected `Bool`)"),
+                                        expr.span,
+                                    )
+                                    .with_code("T0009")
+                                    .with_label(format!("expected `Bool`, found `{ty_s}`"))
+                                    .with_help("for bitwise inversion of integers, use `x ^ 0xFF` (XOR mask); for booleans, use `!cond`"),
+                                );
                             }
                             (Ty::Bool, Origin::StaticLit)
                         }
@@ -397,10 +466,16 @@ impl Checker {
                         } else if let Some(sig) = self.resolve_operator_method(&ty, "neg") {
                             (sig.ret, Origin::StaticLit)
                         } else {
-                            self.errors.push(Diagnostic::new(
-                                format!("cannot apply unary `-` to non-numeric type `{ty:?}` (implement `Neg` trait to overload `-`)"),
-                                expr.span,
-                            ));
+                            let ty_s = ty.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("cannot apply unary `-` to non-numeric type `{ty_s}` (implement `Neg` trait to overload `-`)"),
+                                    expr.span,
+                                )
+                                .with_code("T0009")
+                                .with_label(format!("`{ty_s}` does not support unary `-`"))
+                                .with_help(format!("implement `impl Neg for {ty_s}` or convert to a signed numeric type")),
+                            );
                             (ty, Origin::StaticLit)
                         }
                     }
@@ -465,12 +540,17 @@ impl Checker {
                             | Ty::Unknown
                     );
                     if !rhs_ok {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "right-hand side of `in` must be a Range, Tuple, Array, Map, Set, or Str; found `{rt:?}`"
-                            ),
-                            right.span,
-                        ));
+                        let rt_s = rt.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "right-hand side of `in` must be a Range, Tuple, Array, Map, Set, or Str; found `{rt_s}`"
+                                ),
+                                right.span,
+                            )
+                            .with_code("T0009")
+                            .with_label(format!("cannot check membership in `{rt_s}`")),
+                        );
                     }
                 }
                 if self.no_alloc
@@ -478,19 +558,30 @@ impl Checker {
                     && (matches!(lt.base_ty(), Ty::String | Ty::Str)
                         || matches!(rt.base_ty(), Ty::String | Ty::Str))
                 {
-                    self.errors.push(Diagnostic::new(
-                        "string concatenation (`+`) allocates on the heap, which is forbidden in a `no_alloc` module",
-                        expr.span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "string concatenation (`+`) allocates on the heap, which is forbidden in a `no_alloc` module",
+                            expr.span,
+                        )
+                        .with_code("N0001")
+                        .with_label("`+` on strings allocates a new heap `String`")
+                        .with_help("write into a fixed stack buffer (`FixedArray[UInt8, N]`) instead of concatenating strings"),
+                    );
                 }
                 if *op == BinOp::Shl && matches!(lt.base_ty(), Ty::String) {
                     if self.no_alloc {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "operator `<<` on `{lt:?}` may allocate on the heap, which is forbidden in a `no_alloc` module"
-                            ),
-                            expr.span,
-                        ));
+                        let lt_s = lt.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "operator `<<` on `{lt_s}` may allocate on the heap, which is forbidden in a `no_alloc` module"
+                                ),
+                                expr.span,
+                            )
+                            .with_code("N0001")
+                            .with_label("`<<` may grow heap capacity in `no_alloc`")
+                            .with_help("use a fixed-capacity buffer in `no_alloc` code"),
+                        );
                     }
                     self.check_string_receiver_mutable(left, "`<<`", expr.span, env, ctx);
                 }
@@ -511,43 +602,68 @@ impl Checker {
                             _ => "==",
                         };
                         if !Self::tys_comparable(&lt, &rt) {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "cannot compare incompatible types `{lt:?}` and `{rt:?}` with `{op_str}`"
-                                ),
-                                expr.span,
-                            ));
+                            let lt_s = lt.display_name();
+                            let rt_s = rt.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot compare incompatible types `{lt_s}` and `{rt_s}` with `{op_str}`"
+                                    ),
+                                    expr.span,
+                                )
+                                .with_code("T0009")
+                                .with_label(format!("cannot compare `{lt_s}` with `{rt_s}`"))
+                                .with_help("convert both sides to the same type before comparing"),
+                            );
                         } else if matches!(lt.base_ty(), Ty::Struct { .. })
                             && matches!(rt.base_ty(), Ty::Struct { .. })
                         {
                             if matches!(op, BinOp::Eq | BinOp::Ne) {
                                 if self.resolve_operator_method(&lt, "equals?").is_none() {
-                                    self.errors.push(Diagnostic::new(
-                                        format!(
-                                            "cannot compare `{lt:?}` with `{op_str}`: type does not implement `Equatable` (add `#[derive(Equatable)]` or `impl Equatable`)"
-                                        ),
-                                        expr.span,
-                                    ));
+                                    let lt_s = lt.display_name();
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "cannot compare `{lt_s}` with `{op_str}`: type does not implement `Equatable` (add `#[derive(Equatable)]` or `impl Equatable`)"
+                                            ),
+                                            expr.span,
+                                        )
+                                        .with_code("T0007")
+                                        .with_label(format!("`{lt_s}` does not implement `Equatable`"))
+                                        .with_help(format!("add `#[derive(Equatable)]` above `struct {lt_s}`")),
+                                    );
                                 }
                             } else if self.resolve_operator_method(&lt, "compare").is_none() {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "cannot order `{lt:?}` with `{op_str}`: type does not implement `Comparable` (add `#[derive(Comparable)]` or `impl Comparable`)"
-                                    ),
-                                    expr.span,
-                                ));
+                                let lt_s = lt.display_name();
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "cannot order `{lt_s}` with `{op_str}`: type does not implement `Comparable` (add `#[derive(Comparable)]` or `impl Comparable`)"
+                                        ),
+                                        expr.span,
+                                    )
+                                    .with_code("T0007")
+                                    .with_label(format!("`{lt_s}` does not implement `Comparable`"))
+                                    .with_help(format!("add `#[derive(Comparable)]` above `struct {lt_s}`")),
+                                );
                             }
                         } else if matches!(lt.base_ty(), Ty::Enum(_))
                             && matches!(rt.base_ty(), Ty::Enum(_))
                             && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
                             && self.resolve_operator_method(&lt, "compare").is_none()
                         {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "cannot order `{lt:?}` with `{op_str}`: type does not implement `Comparable` (add `#[derive(Comparable)]` or `impl Comparable`)"
-                                ),
-                                expr.span,
-                            ));
+                            let lt_s = lt.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot order `{lt_s}` with `{op_str}`: type does not implement `Comparable` (add `#[derive(Comparable)]` or `impl Comparable`)"
+                                    ),
+                                    expr.span,
+                                )
+                                .with_code("T0007")
+                                .with_label(format!("`{lt_s}` does not implement `Comparable`"))
+                                .with_help(format!("add `#[derive(Comparable)]` above `enum {lt_s}`")),
+                            );
                         }
                         if let Ty::SimdVec(_, n) = lt.base_ty() {
                             Ty::SimdVec(Box::new(Ty::Bool), *n)
@@ -563,20 +679,26 @@ impl Checker {
                             _ => "==>",
                         };
                         if !matches!(lt.base_ty(), Ty::Bool) && !lt.is_unresolved() {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "left-hand side of `{op_str}` must be `Bool`, found `{lt:?}`"
-                                ),
-                                left.span,
-                            ));
+                            let lt_s = lt.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("left-hand side of `{op_str}` must be `Bool`, found `{lt_s}`"),
+                                    left.span,
+                                )
+                                .with_code("T0009")
+                                .with_label(format!("expected `Bool`, found `{lt_s}`")),
+                            );
                         }
                         if !matches!(rt.base_ty(), Ty::Bool) && !rt.is_unresolved() {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "right-hand side of `{op_str}` must be `Bool`, found `{rt:?}`"
-                                ),
-                                right.span,
-                            ));
+                            let rt_s = rt.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("right-hand side of `{op_str}` must be `Bool`, found `{rt_s}`"),
+                                    right.span,
+                                )
+                                .with_code("T0009")
+                                .with_label(format!("expected `Bool`, found `{rt_s}`")),
+                            );
                         }
                         Ty::Bool
                     }
@@ -587,24 +709,37 @@ impl Checker {
                             } else {
                                 let opt_lt = Ty::Option(inner.clone());
                                 if !rt.can_coerce_to(&inner) && !rt.can_coerce_to(&opt_lt) {
-                                    self.errors.push(Diagnostic::new(
-                                        format!(
-                                            "type mismatch in `??` fallback: expected `{inner:?}`, found `{rt:?}`"
-                                        ),
-                                        right.span,
-                                    ));
+                                    let inner_s = inner.display_name();
+                                    let rt_s = rt.display_name();
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "type mismatch in `??` fallback: expected `{inner_s}`, found `{rt_s}`"
+                                            ),
+                                            right.span,
+                                        )
+                                        .with_code("T0001")
+                                        .with_label(format!("expected `{inner_s}`, found `{rt_s}`"))
+                                        .with_help(format!("provide a fallback value of type `{inner_s}`")),
+                                    );
                                 }
                                 *inner
                             }
                         }
                         other => {
                             if !other.is_unresolved() {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "left-hand side of `??` must be an `Option[T]`, found `{other:?}`"
-                                    ),
-                                    left.span,
-                                ));
+                                let other_s = other.display_name();
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "left-hand side of `??` must be an `Option[T]`, found `{other_s}`"
+                                        ),
+                                        left.span,
+                                    )
+                                    .with_code("T0008")
+                                    .with_label(format!("expected `Option[T]`, found `{other_s}`"))
+                                    .with_help("`??` unwraps an `Option[T]` with a default value"),
+                                );
                             }
                             other
                         }
@@ -631,18 +766,28 @@ impl Checker {
                 };
                 if let Some((ref t, sp)) = st {
                     if !valid_bound(t) {
-                        self.errors.push(Diagnostic::new(
-                            format!("range start must be an integer or `Char`, found `{t:?}`"),
-                            sp,
-                        ));
+                        let t_s = t.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("range start must be an integer or `Char`, found `{t_s}`"),
+                                sp,
+                            )
+                            .with_code("T0009")
+                            .with_label(format!("expected integer or `Char`, found `{t_s}`")),
+                        );
                     }
                 }
                 if let Some((ref t, sp)) = et {
                     if !valid_bound(t) {
-                        self.errors.push(Diagnostic::new(
-                            format!("range end must be an integer or `Char`, found `{t:?}`"),
-                            sp,
-                        ));
+                        let t_s = t.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("range end must be an integer or `Char`, found `{t_s}`"),
+                                sp,
+                            )
+                            .with_code("T0009")
+                            .with_label(format!("expected integer or `Char`, found `{t_s}`")),
+                        );
                     }
                 }
                 if let (Some((ref s_ty, _)), Some((ref e_ty, _))) = (&st, &et) {
@@ -652,12 +797,18 @@ impl Checker {
                         && valid_bound(e_ty)
                         && s_ty.is_int() != e_ty.is_int()
                     {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "range bounds must have compatible types, found `{s_ty:?}` and `{e_ty:?}`"
-                            ),
-                            expr.span,
-                        ));
+                        let s_s = s_ty.display_name();
+                        let e_s = e_ty.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "range bounds must have compatible types, found `{s_s}` and `{e_s}`"
+                                ),
+                                expr.span,
+                            )
+                            .with_code("T0009")
+                            .with_label(format!("incompatible range bounds `{s_s}` and `{e_s}`")),
+                        );
                     }
                 }
                 (Ty::Unknown, Origin::StaticLit)
@@ -710,10 +861,18 @@ impl Checker {
                         if !variants.iter().any(|v| v == member)
                             && !self.methods.contains_key(&(ename.clone(), member.clone()))
                         {
-                            self.errors.push(Diagnostic::new(
+                            let mut diag = Diagnostic::new(
                                 format!("unknown variant `{member}` for enum `{ename}`"),
                                 expr.span,
-                            ));
+                            )
+                            .with_code("T0006")
+                            .with_label(format!("no variant `{member}` on `{ename}`"));
+                            if let Some(cand) = Self::closest_match(member, variants.iter().map(String::as_str)) {
+                                diag = diag.with_help(format!("did you mean `{ename}::{cand}`?"));
+                            } else {
+                                diag = diag.with_help(format!("available variants: {}", variants.join(", ")));
+                            }
+                            self.errors.push(diag);
                         }
                     }
                 }
@@ -776,19 +935,30 @@ impl Checker {
                         | Ty::String
                         | Ty::SimdVec(_, _) => {
                             if !ity.is_int() && !ity.is_unresolved() {
-                                self.errors.push(Diagnostic::new(
-                                    format!("index must be an integer, found `{ity:?}`"),
-                                    index.span,
-                                ));
+                                let ity_s = ity.display_name();
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!("index must be an integer, found `{ity_s}`"),
+                                        index.span,
+                                    )
+                                    .with_code("T0009")
+                                    .with_label(format!("expected integer index, found `{ity_s}`")),
+                                );
                             }
                         }
                         Ty::Map(k, _) if !Self::tys_comparable(&ity, k) => {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "map index type mismatch: expected `{k:?}`, found `{ity:?}`"
-                                ),
-                                index.span,
-                            ));
+                            let k_s = k.display_name();
+                            let ity_s = ity.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "map index type mismatch: expected `{k_s}`, found `{ity_s}`"
+                                    ),
+                                    index.span,
+                                )
+                                .with_code("T0001")
+                                .with_label(format!("expected key type `{k_s}`, found `{ity_s}`")),
+                            );
                         }
                         _ => {}
                     }
@@ -811,12 +981,19 @@ impl Checker {
                         {
                             if let Some((_, _, kty)) = sig.params.first() {
                                 if !ity.can_coerce_to(kty) && !kty.is_unresolved() && !ity.is_unresolved() {
-                                    self.errors.push(Diagnostic::new(
-                                        format!(
-                                            "index type mismatch on `{bty:?}`: expected `{kty:?}`, found `{ity:?}`"
-                                        ),
-                                        index.span,
-                                    ));
+                                    let bty_s = bty.display_name();
+                                    let kty_s = kty.display_name();
+                                    let ity_s = ity.display_name();
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "index type mismatch on `{bty_s}`: expected `{kty_s}`, found `{ity_s}`"
+                                            ),
+                                            index.span,
+                                        )
+                                        .with_code("T0001")
+                                        .with_label(format!("expected `{kty_s}`, found `{ity_s}`")),
+                                    );
                                 }
                             }
                             sig.ret
@@ -937,12 +1114,19 @@ impl Checker {
                                         && !t.can_coerce_to(&res_ty)
                                         && !res_ty.can_coerce_to(&t)
                                     {
-                                        self.errors.push(Diagnostic::new(
-                                            format!(
-                                                "type mismatch between `if`/`elsif` branches: expected `{res_ty:?}`, found `{t:?}`"
-                                            ),
-                                            e.span,
-                                        ));
+                                        let exp_s = res_ty.display_name();
+                                        let got_s = t.display_name();
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "type mismatch between `if`/`elsif` branches: expected `{exp_s}`, found `{got_s}`"
+                                                ),
+                                                e.span,
+                                            )
+                                            .with_code("T0001")
+                                            .with_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                                            .with_help("all `if`/`elsif`/`else` branches used as an expression must evaluate to the same type"),
+                                        );
                                     }
                                     res_orig = Self::merge_origin(res_orig, o);
                                 }
@@ -978,12 +1162,19 @@ impl Checker {
                                         && !t.can_coerce_to(&res_ty)
                                         && !res_ty.can_coerce_to(&t)
                                     {
-                                        self.errors.push(Diagnostic::new(
-                                            format!(
-                                                "type mismatch between `if` and `else` branches: expected `{res_ty:?}`, found `{t:?}`"
-                                            ),
-                                            e.span,
-                                        ));
+                                        let exp_s = res_ty.display_name();
+                                        let got_s = t.display_name();
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "type mismatch between `if` and `else` branches: expected `{exp_s}`, found `{got_s}`"
+                                                ),
+                                                e.span,
+                                            )
+                                            .with_code("T0001")
+                                            .with_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                                            .with_help("ensure both `if` and `else` branches return compatible types"),
+                                        );
                                     }
                                     res_orig = Self::merge_origin(res_orig, o);
                                 }
@@ -1034,12 +1225,19 @@ impl Checker {
                                         && !t.can_coerce_to(&res_ty)
                                         && !res_ty.can_coerce_to(&t)
                                     {
-                                        self.errors.push(Diagnostic::new(
-                                            format!(
-                                                "type mismatch between `match` arms: expected `{res_ty:?}`, found `{t:?}`"
-                                            ),
-                                            e.span,
-                                        ));
+                                        let exp_s = res_ty.display_name();
+                                        let got_s = t.display_name();
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "type mismatch between `match` arms: expected `{exp_s}`, found `{got_s}`"
+                                                ),
+                                                e.span,
+                                            )
+                                            .with_code("T0001")
+                                            .with_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                                            .with_help("all `when` arms in a `match` expression must evaluate to compatible types"),
+                                        );
                                     }
                                     res_orig = Self::merge_origin(res_orig, o);
                                 }
@@ -1109,18 +1307,29 @@ impl Checker {
                             } else {
                                 "next"
                             };
-                            self.errors.push(Diagnostic::new(
-                                format!("cannot use `{kw}` outside of a loop"),
-                                expr.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("cannot use `{kw}` outside of a loop"),
+                                    expr.span,
+                                )
+                                .with_code("T0012")
+                                .with_label(format!("`{kw}` is only valid inside a loop"))
+                                .with_help("use `return` to exit a function early"),
+                            );
                         }
                     }
                     OrFallback::Return(None) => {
                         if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) {
-                            self.errors.push(Diagnostic::new(
-                                format!("missing return value: expected `{:?}`", ctx.ret_ty),
-                                expr.span,
-                            ));
+                            let ret_s = ctx.ret_ty.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("missing return value: expected `{ret_s}`"),
+                                    expr.span,
+                                )
+                                .with_code("T0012")
+                                .with_label(format!("expected `{ret_s}` after `return`"))
+                                .with_help(format!("write `or return <expr>` returning `{ret_s}`")),
+                            );
                         }
                     }
                 }
@@ -1204,13 +1413,18 @@ impl Checker {
                 for arm in arms {
                     for feat in &arm.features {
                         if cpu_feature_bit(&arm.arch, feat).is_none() {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "unknown CPU feature `{feat}` for architecture `{}` in `dispatch cpu`",
-                                    arm.arch
-                                ),
-                                arm.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "unknown CPU feature `{feat}` for architecture `{}` in `dispatch cpu`",
+                                        arm.arch
+                                    ),
+                                    arm.span,
+                                )
+                                .with_code("T0010")
+                                .with_label(format!("unsupported CPU feature `{feat}` for `{}`", arm.arch))
+                                .with_help("check valid feature names (e.g. `avx2`, `avx512f`, `fma` on x86_64; `neon`, `sve`, `dotprod` on aarch64)"),
+                            );
                         }
                     }
                     let mut inner = env.clone();
@@ -1260,19 +1474,28 @@ impl Checker {
                             lc.as_str(),
                             "cuda" | "rocm" | "hip" | "intel" | "sycl" | "level_zero" | "nvidia" | "amd"
                         ) {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "`dispatch gpu` is strictly vendor-neutral: do not match vendor `{cap}`; dispatch on hardware capabilities such as `matrix_bf16`, `fp8`, `fp4`, `subgroup_shuffle`, or `hardware_gpu`"
-                                ),
-                                arm.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "`dispatch gpu` is strictly vendor-neutral: do not match vendor `{cap}`; dispatch on hardware capabilities such as `matrix_bf16`, `fp8`, `fp4`, `subgroup_shuffle`, or `hardware_gpu`"
+                                    ),
+                                    arm.span,
+                                )
+                                .with_code("T0010")
+                                .with_label("vendor names are forbidden in `dispatch gpu`")
+                                .with_help("match portable capabilities like `matrix_bf16`, `fp8`, `subgroup_shuffle`, or `hardware_gpu`"),
+                            );
                         } else if gpu_capability_bit(cap).is_none() {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "unknown GPU capability `{cap}` in `dispatch gpu` (supported: f16, bf16, fp8, fp4, f64, matrix_f16, matrix_bf16, matrix_fp8, matrix_fp4, subgroup_shuffle, async_copy, graph_capture, hardware_gpu, shared_mem, atomics_f32)"
-                                ),
-                                arm.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "unknown GPU capability `{cap}` in `dispatch gpu` (supported: f16, bf16, fp8, fp4, f64, matrix_f16, matrix_bf16, matrix_fp8, matrix_fp4, subgroup_shuffle, async_copy, graph_capture, hardware_gpu, shared_mem, atomics_f32)"
+                                    ),
+                                    arm.span,
+                                )
+                                .with_code("T0010")
+                                .with_label(format!("unknown GPU capability `{cap}`")),
+                            );
                         }
                     }
                     let mut inner = env.clone();
@@ -1331,21 +1554,33 @@ impl Checker {
                             if let Some(st) = &st_opt {
                                 match st.field_map.get(fname) {
                                     None => {
-                                        self.errors.push(Diagnostic::new(
+                                        let mut diag = Diagnostic::new(
                                             format!(
                                                 "unknown field `{fname}` in struct update for `{name}`"
                                             ),
                                             fexpr.span,
-                                        ));
+                                        )
+                                        .with_code("T0003")
+                                        .with_label(format!("no field `{fname}` on `{name}`"));
+                                        if let Some(cand) = Self::closest_match(fname, st.field_map.keys().map(String::as_str)) {
+                                            diag = diag.with_help(format!("did you mean `{cand}`?"));
+                                        }
+                                        self.errors.push(diag);
                                     }
                                     Some(expected_ty) => {
                                         if !vty.can_coerce_to(expected_ty) {
-                                            self.errors.push(Diagnostic::new(
-                                                format!(
-                                                    "type mismatch for field `{fname}` in struct update for `{name}`: expected `{expected_ty:?}`, found `{vty:?}`"
-                                                ),
-                                                fexpr.span,
-                                            ));
+                                            let exp_s = expected_ty.display_name();
+                                            let vty_s = vty.display_name();
+                                            self.errors.push(
+                                                Diagnostic::new(
+                                                    format!(
+                                                        "type mismatch for field `{fname}` in struct update for `{name}`: expected `{exp_s}`, found `{vty_s}`"
+                                                    ),
+                                                    fexpr.span,
+                                                )
+                                                .with_code("T0001")
+                                                .with_label(format!("expected `{exp_s}`, found `{vty_s}`")),
+                                            );
                                         }
                                     }
                                 }
@@ -1371,12 +1606,17 @@ impl Checker {
                         (bty, Origin::LocalOwned)
                     }
                     other => {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "struct update `with` requires a struct base, found `{other:?}`"
-                            ),
-                            base.span,
-                        ));
+                        let other_s = other.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "struct update `with` requires a struct base, found `{other_s}`"
+                                ),
+                                base.span,
+                            )
+                            .with_code("T0011")
+                            .with_label(format!("`{other_s}` is not a struct")),
+                        );
                         for (_, v) in updates {
                             self.check_expr(v, env, ctx);
                         }
@@ -1386,10 +1626,15 @@ impl Checker {
             }
             ExprKind::MapLit(entries) => {
                 if self.no_alloc {
-                    self.errors.push(Diagnostic::new(
-                        "map literal `{ ... => ... }` allocates on the heap, which is forbidden in a `no_alloc` module",
-                        expr.span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "map literal `{ ... => ... }` allocates on the heap, which is forbidden in a `no_alloc` module",
+                            expr.span,
+                        )
+                        .with_code("N0001")
+                        .with_label("heap allocation forbidden in `no_alloc`")
+                        .with_help("use a `FixedArray` lookup table or `match` expression in `no_alloc` code"),
+                    );
                 }
                 let mut key_ty = Ty::Unknown;
                 let mut val_ty = Ty::Unknown;
@@ -1397,36 +1642,58 @@ impl Checker {
                     let (kt, _) = self.check_expr(k, env, ctx);
                     let (vt, _) = self.check_expr(v, env, ctx);
                     if kt.contains_view() {
-                        self.errors.push(Diagnostic::new(
-                            "cannot store second-class view as key inside dynamic `Map` (MVS rule: views never escape into heap containers)",
-                            k.span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                "cannot store second-class view as key inside dynamic `Map` (MVS rule: views never escape into heap containers)",
+                                k.span,
+                            )
+                            .with_code("M0005")
+                            .with_label("view cannot be stored as a `Map` key")
+                            .with_help("convert the key to an owned `String` (`.to_string`)"),
+                        );
                     }
                     if vt.contains_view() {
-                        self.errors.push(Diagnostic::new(
-                            "cannot store second-class view as value inside dynamic `Map` (MVS rule: views never escape into heap containers)",
-                            v.span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                "cannot store second-class view as value inside dynamic `Map` (MVS rule: views never escape into heap containers)",
+                                v.span,
+                            )
+                            .with_code("M0005")
+                            .with_label("view cannot be stored as a `Map` value")
+                            .with_help("convert the value to an owned type (e.g. `.to_string`)"),
+                        );
                     }
                     if matches!(key_ty, Ty::Unknown) {
                         key_ty = kt;
                     } else if !kt.can_coerce_to(&key_ty) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "type mismatch in map literal key: expected `{key_ty:?}`, found `{kt:?}`"
-                            ),
-                            k.span,
-                        ));
+                        let exp_s = key_ty.display_name();
+                        let got_s = kt.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "type mismatch in map literal key: expected `{exp_s}`, found `{got_s}`"
+                                ),
+                                k.span,
+                            )
+                            .with_code("T0001")
+                            .with_label(format!("expected `{exp_s}`, found `{got_s}`")),
+                        );
                     }
                     if matches!(val_ty, Ty::Unknown) {
                         val_ty = vt;
                     } else if !vt.can_coerce_to(&val_ty) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "type mismatch in map literal value: expected `{val_ty:?}`, found `{vt:?}`"
-                            ),
-                            v.span,
-                        ));
+                        let exp_s = val_ty.display_name();
+                        let got_s = vt.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "type mismatch in map literal value: expected `{exp_s}`, found `{got_s}`"
+                                ),
+                                v.span,
+                            )
+                            .with_code("T0001")
+                            .with_label(format!("expected `{exp_s}`, found `{got_s}`")),
+                        );
                     }
                 }
                 (
@@ -1449,10 +1716,15 @@ impl Checker {
                 (elem, Origin::LocalOwned)
             }
             ExprKind::MethodRef { .. } => {
-                self.errors.push(Diagnostic::new(
-                    "`Type#method` method references can only be used as targets in `allow(...)`, `expect_call(...)`, `expect_no_call(...)`, or `spy(...)`",
-                    expr.span,
-                ));
+                self.errors.push(
+                    Diagnostic::new(
+                        "`Type#method` method references can only be used as targets in `allow(...)`, `expect_call(...)`, `expect_no_call(...)`, or `spy(...)`",
+                        expr.span,
+                    )
+                    .with_code("T0014")
+                    .with_label("`Type#method` is only valid in mocking/spying DSL calls")
+                    .with_help("use `allow(Type#method).to_return(...)` or call `obj.method(...)` directly"),
+                );
                 (Ty::Unknown, Origin::StaticLit)
             }
         }

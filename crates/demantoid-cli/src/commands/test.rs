@@ -9,7 +9,7 @@ use demantoid_codegen_llvm::{
 use demantoid_typeck::load_and_check_with_cfg;
 
 use crate::args::{parse_flag_value, OptOverrides};
-use crate::util::{make_unique_temp_bin, render_errors, CliTempFile};
+use crate::util::{cli_error, make_unique_temp_bin, render_errors, CliTempFile};
 
 // ============================================================================
 // `dm test [path]` — Native Test Runner
@@ -17,7 +17,11 @@ use crate::util::{make_unique_temp_bin, render_errors, CliTempFile};
 
 pub(crate) fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
     let Some(rt) = rt_path else {
-        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
+        cli_error(
+            "C0004",
+            "cannot locate or build Rust runtime `libdemantoid_rt.a`",
+            Some("build the runtime with `cargo build -p demantoid-rt --release` or run `dm` from the Demantoid workspace root"),
+        );
         return ExitCode::FAILURE;
     };
 
@@ -82,13 +86,17 @@ pub(crate) fn cmd_test(args: &[String], std_root: Option<&Path>, rt_path: Option
     }
 
     if test_files.is_empty() {
-        eprintln!(
-            "error: no `*_test.dm` or `*_spec.dm` files found under `{}`{}",
-            target.display(),
-            filter
-                .as_deref()
-                .map(|f| format!(" matching filter `{f}`"))
-                .unwrap_or_default()
+        cli_error(
+            "C0008",
+            &format!(
+                "no `*_test.dm` or `*_spec.dm` files found under `{}`{}",
+                target.display(),
+                filter
+                    .as_deref()
+                    .map(|f| format!(" matching filter `{f}`"))
+                    .unwrap_or_default()
+            ),
+            Some("name test files `*_test.dm` or `*_spec.dm` (e.g. `tests/math_test.dm`), or pass a `.dm` file path directly"),
         );
         return ExitCode::FAILURE;
     }

@@ -142,8 +142,31 @@ impl Parser {
             TokenKind::KwMatch | TokenKind::KwCase => self.parse_match_expr(),
             TokenKind::KwYield => self.parse_yield_expr(),
             _ => {
-                let found = crate::parser::display_token(&tok.kind);
-                self.error(format!("expected expression, found {found}"), tok.span);
+                let prev_is_eqeq = self
+                    .pos
+                    .checked_sub(1)
+                    .and_then(|i| self.tokens.get(i))
+                    .is_some_and(|t| t.kind == TokenKind::EqEq);
+                if matches!(tok.kind, TokenKind::Eq) && prev_is_eqeq {
+                    self.errors.push(
+                        Diagnostic::new("Demantoid uses `==` for equality, not `===`", tok.span)
+                            .with_code("P0020")
+                            .with_label("unexpected extra `=`")
+                            .with_help("replace `===` with `==`"),
+                    );
+                } else {
+                    let found = crate::parser::display_token(&tok.kind);
+                    let mut diag = Diagnostic::new(
+                        format!("expected expression, found {found}"),
+                        tok.span,
+                    )
+                    .with_code("P0008")
+                    .with_label("expected an expression here");
+                    if matches!(tok.kind, TokenKind::KwEnd | TokenKind::Eof) {
+                        diag = diag.with_help("check for an incomplete expression or missing operand before this");
+                    }
+                    self.errors.push(diag);
+                }
                 Err(())
             }
         }
@@ -375,9 +398,14 @@ impl Parser {
             let eq_span = self.bump().span;
             let _ = self.parse_expr()?;
             let end = self.expect(TokenKind::RParen, "`)`")?.span;
-            self.error(
-                "assignment `=` is not allowed inside parentheses; use `==` for equality or a statement block for assignment",
-                eq_span,
+            self.errors.push(
+                Diagnostic::new(
+                    "assignment `=` is not allowed inside parentheses; use `==` for equality or a statement block for assignment",
+                    eq_span,
+                )
+                .with_code("P0009")
+                .with_label("`=` is assignment, not comparison")
+                .with_help("use `==` to compare values, or move the assignment into its own statement"),
             );
             return Ok(Expr {
                 kind: ExprKind::Tuple(Vec::new()),
@@ -530,9 +558,14 @@ impl Parser {
                 }
                 other => {
                     let found = crate::parser::display_token(&other.kind);
-                    self.error(
-                        format!("expected closing `}}` in string interpolation, found {found}"),
-                        other.span,
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("expected closing `}}` in string interpolation, found {found}"),
+                            other.span,
+                        )
+                        .with_code("P0010")
+                        .with_label("expected `}` to close `#{...}` interpolation")
+                        .with_help("close every `#{expr}` interpolation inside a string with `}`"),
                     );
                     return Err(());
                 }
@@ -631,7 +664,12 @@ impl Parser {
             self.bump().span
         } else {
             let found = crate::parser::display_token(self.peek_kind());
-            self.error_here(format!("expected `match` or `case`, found {found}"));
+            let span = self.peek().span;
+            self.errors.push(
+                Diagnostic::new(format!("expected `match` or `case`, found {found}"), span)
+                    .with_code("P0006")
+                    .with_label("expected `match` or `case` here"),
+            );
             return Err(());
         };
         let scrutinee = self.parse_expr()?;

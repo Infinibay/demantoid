@@ -127,9 +127,16 @@ impl Parser {
         if self.depth >= MAX_PARSE_DEPTH {
             if !self.depth_exceeded {
                 self.depth_exceeded = true;
-                self.error_here(format!(
-                    "maximum nesting depth ({MAX_PARSE_DEPTH}) exceeded"
-                ));
+                let span = self.peek().span;
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("maximum nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                        span,
+                    )
+                    .with_code("P0019")
+                    .with_label("nesting limit reached here")
+                    .with_help("simplify deeply nested expressions or split them into helper functions"),
+                );
             }
             return false;
         }
@@ -193,7 +200,29 @@ impl Parser {
             Ok(self.bump())
         } else {
             let found = display_token(self.peek_kind());
-            self.error_here(format!("expected {label}, found {found}"));
+            let span = self.peek().span;
+            let diag = match expected {
+                TokenKind::KwEnd => Diagnostic::new(
+                    format!("expected {label}, found {found}"),
+                    span,
+                )
+                .with_code("P0004")
+                .with_label(format!("expected {label} here"))
+                .with_help(
+                    "every `def`, `if`, `while`, `for`, `match`, `struct`, `trait`, `impl`, `extend`, `extern_spec`, and `do` block must be closed with `end`",
+                ),
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => Diagnostic::new(
+                    format!("expected {label}, found {found}"),
+                    span,
+                )
+                .with_code("P0005")
+                .with_label(format!("expected closing {label} here"))
+                .with_help(format!("check for a missing {label} or an extra token before it")),
+                _ => Diagnostic::new(format!("expected {label}, found {found}"), span)
+                    .with_code("P0006")
+                    .with_label(format!("expected {label} here")),
+            };
+            self.errors.push(diag);
             Err(())
         }
     }
@@ -209,7 +238,11 @@ impl Parser {
             }
             other => {
                 let found = display_token(&other.kind);
-                self.error(format!("expected {label}, found {found}"), other.span);
+                self.errors.push(
+                    Diagnostic::new(format!("expected {label}, found {found}"), other.span)
+                        .with_code("P0006")
+                        .with_label(format!("expected {label} here")),
+                );
                 Err(())
             }
         }
@@ -224,7 +257,11 @@ impl Parser {
             Ok((name, span))
         } else {
             let found = display_token(&tok.kind);
-            self.error(format!("expected {label}, found {found}"), tok.span);
+            self.errors.push(
+                Diagnostic::new(format!("expected {label}, found {found}"), tok.span)
+                    .with_code("P0006")
+                    .with_label(format!("expected {label} here")),
+            );
             Err(())
         }
     }
@@ -240,19 +277,15 @@ impl Parser {
             }
             other => {
                 let found = display_token(&other.kind);
-                self.error(format!("expected `@field`, found {found}"), other.span);
+                self.errors.push(
+                    Diagnostic::new(format!("expected `@field`, found {found}"), other.span)
+                        .with_code("P0006")
+                        .with_label("expected a struct field reference like `@name`")
+                        .with_help("prefix struct field references with `@` (e.g. `@count`)"),
+                );
                 Err(())
             }
         }
-    }
-
-    pub(crate) fn error(&mut self, msg: impl Into<String>, span: Span) {
-        self.errors.push(Diagnostic::new(msg, span));
-    }
-
-    pub(crate) fn error_here(&mut self, msg: impl Into<String>) {
-        let span = self.peek().span;
-        self.error(msg, span);
     }
 
     pub(crate) fn sync_to_newline(&mut self) {

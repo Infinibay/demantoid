@@ -20,10 +20,15 @@ impl Checker {
         if let ExprKind::Ident(bname) = &base.kind {
             if !env.contains_key(bname) {
                 if bname == "StringBuf" {
-                    self.errors.push(Diagnostic::new(
-                        "StringBuf has been removed; use mutable String (`mut s = String.new` or `String.with_capacity(...)`)",
-                        span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "StringBuf has been removed; use mutable String (`mut s = String.new` or `String.with_capacity(...)`)",
+                            span,
+                        )
+                        .with_code("T0010")
+                        .with_label("`StringBuf` no longer exists")
+                        .with_help("use `mut s = String.new` or `String.with_capacity(n)`"),
+                    );
                     return (Ty::String, Origin::LocalOwned, None);
                 }
                 if self.no_alloc {
@@ -32,12 +37,17 @@ impl Checker {
                         "Array" | "String" | "Map" | "Hash" | "Pool" | "Shared"
                     ) && matches!(field, "new" | "with_capacity" | "filled")
                     {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "`{bname}.{field}` allocates on the heap, which is forbidden in a `no_alloc` module"
-                            ),
-                            span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`{bname}.{field}` allocates on the heap, which is forbidden in a `no_alloc` module"
+                                ),
+                                span,
+                            )
+                            .with_code("N0001")
+                            .with_label("heap allocation forbidden in `no_alloc`")
+                            .with_help("use stack/fixed-capacity types (`FixedArray[T, N]`, `StrView`, `Bytes`, `std.core.*`) or remove `no_alloc`"),
+                        );
                     } else if (bname == "Math" && field == "fmt_f64")
                         || (bname == "Env" && matches!(field, "arg" | "get"))
                         || (bname == "Ffi"
@@ -49,12 +59,17 @@ impl Checker {
                                 "read" | "write" | "exists?" | "append" | "remove" | "size"
                             ))
                     {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "`{bname}.{field}` may allocate on the heap, which is forbidden in a `no_alloc` module"
-                            ),
-                            span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`{bname}.{field}` may allocate on the heap, which is forbidden in a `no_alloc` module"
+                                ),
+                                span,
+                            )
+                            .with_code("N0001")
+                            .with_label("heap-allocating OS/IO helper forbidden in `no_alloc`")
+                            .with_help("use `no_alloc`-compatible primitives in `std.core.*` or move I/O outside the `no_alloc` module"),
+                        );
                     }
                 }
                 let static_builtin_ty: Option<(Ty, Option<FnSig>)> = match (bname.as_str(), field) {
@@ -379,12 +394,17 @@ impl Checker {
                         "Array" | "String" | "Map" | "Hash" | "Pool" | "Shared"
                     ) && matches!(field, "new" | "with_capacity" | "filled")
                     {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "`{root}.{field}` allocates on the heap, which is forbidden in a `no_alloc` module"
-                            ),
-                            span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`{root}.{field}` allocates on the heap, which is forbidden in a `no_alloc` module"
+                                ),
+                                span,
+                            )
+                            .with_code("N0001")
+                            .with_label("heap allocation forbidden in `no_alloc`")
+                            .with_help("use `FixedArray[T, N]`, `StrView`, `Bytes`, or `std.core.*` instead"),
+                        );
                     }
                 }
             }
@@ -488,10 +508,15 @@ impl Checker {
                 _ => false,
             };
             if allocates {
-                self.errors.push(Diagnostic::new(
-                    format!("method `.{field}` may allocate on the heap, which is forbidden in a `no_alloc` module"),
-                    span,
-                ));
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("method `.{field}` may allocate on the heap, which is forbidden in a `no_alloc` module"),
+                        span,
+                    )
+                    .with_code("N0001")
+                    .with_label(format!("`.{field}` allocates on the heap"))
+                    .with_help("use non-allocating views (`StrView`, `Bytes`), `FixedArray[T, N]`, or pre-allocated buffers"),
+                );
             }
         }
         let mut resolved_sig: Option<FnSig> = None;
@@ -757,10 +782,15 @@ impl Checker {
                 "trim" | "as_str" | "take_chars" | "strip_prefix"
                 | "strip_suffix" | "slice" | "slice_bytes" => Ty::Str,
                 "take_graphemes" => {
-                    self.errors.push(Diagnostic::new(
-                        "built-in `.take_graphemes` has been removed; use `std.text.unicode` `.graphemes` for UAX #29 graphemes or `.take_chars` for UTF-8 scalars",
-                        span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "built-in `.take_graphemes` has been removed; use `std.text.unicode` `.graphemes` for UAX #29 graphemes or `.take_chars` for UTF-8 scalars",
+                            span,
+                        )
+                        .with_code("T0004")
+                        .with_label("`.take_graphemes` was removed")
+                        .with_help("import `std.text.unicode` and use `.graphemes`, or call `.take_chars` for Unicode scalar values"),
+                    );
                     Ty::Str
                 }
                 "to_string" | "clone" | "upcase" | "downcase" => Ty::String,
@@ -768,10 +798,15 @@ impl Checker {
                 "to_array" => Ty::Array(Box::new(Ty::UInt8)),
                 "as_cstr" => {
                     if matches!(bty.base_ty(), Ty::Str) {
-                        self.errors.push(Diagnostic::new(
-                            "cannot call `.as_cstr` on a `StrView` slice (not guaranteed NUL-terminated); use `.to_string.as_cstr` or an owned `String`",
-                            span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                "cannot call `.as_cstr` on a `StrView` slice (not guaranteed NUL-terminated); use `.to_string.as_cstr` or an owned `String`",
+                                span,
+                            )
+                            .with_code("F0004")
+                            .with_label("`StrView` is not guaranteed NUL-terminated")
+                            .with_help("materialize an owned string first: `view.to_string.as_cstr` (or `CString.try_new(view)`)"),
+                        );
                     }
                     Ty::CStr
                 }
@@ -802,12 +837,17 @@ impl Checker {
                 "push!" | "push_str!" | "push_byte!" | "push_char!" | "clear!" | "reserve!"
                 | "truncate!" => {
                     if matches!(bty.base_ty(), Ty::Str) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "cannot mutate borrowed `StrView` via `.{field}` (convert to owned `String` first)"
-                            ),
-                            span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "cannot mutate borrowed `StrView` via `.{field}` (convert to owned `String` first)"
+                                ),
+                                span,
+                            )
+                            .with_code("M0002")
+                            .with_label("`StrView` is an immutable borrowed view")
+                            .with_help("convert to an owned mutable string first: `s = view.to_string`"),
+                        );
                     } else {
                         self.check_string_receiver_mutable(
                             base,
@@ -881,10 +921,15 @@ impl Checker {
                 "to_array" => Ty::Array(Box::new(Ty::UInt8)),
                 "as_ptr" => Ty::RawPtr,
                 "as_cstr" => {
-                    self.errors.push(Diagnostic::new(
-                        "cannot call `.as_cstr` on a `Bytes` slice (not guaranteed NUL-terminated); use an owned `String`",
-                        span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "cannot call `.as_cstr` on a `Bytes` slice (not guaranteed NUL-terminated); use an owned `String`",
+                            span,
+                        )
+                        .with_code("F0004")
+                        .with_label("`Bytes` is not guaranteed NUL-terminated")
+                        .with_help("convert to an owned `String` or `CString` before calling `.as_cstr`"),
+                    );
                     Ty::CStr
                 }
                 _ => self
@@ -911,12 +956,18 @@ impl Checker {
                 "extend_bytes!" => {
                     self.check_array_receiver_mutable(base, "`.extend_bytes!`", span, env, ctx);
                     if !matches!(elem.base_ty(), Ty::UInt8) && !elem.is_unresolved() {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "`.extend_bytes!` is only supported on `Array[UInt8]`, found `Array[{elem:?}]`"
-                            ),
-                            span,
-                        ));
+                        let elem_s = elem.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`.extend_bytes!` is only supported on `Array[UInt8]`, found `Array[{elem_s}]`"
+                                ),
+                                span,
+                            )
+                            .with_code("T0004")
+                            .with_label(format!("requires `Array[UInt8]`, found `Array[{elem_s}]`"))
+                            .with_help("use `.push!` in a loop for non-byte arrays"),
+                        );
                     }
                     Ty::Unit
                 }
@@ -967,10 +1018,16 @@ impl Checker {
                         inner_ty = opt_inner;
                     }
                     "ok?" | "is_ok?" | "err?" | "is_err?" | "unwrap_err" => {
-                        self.errors.push(Diagnostic::new(
-                            format!("cannot call `.{field}` on non-Result type `Option({opt_inner:?})`"),
-                            span,
-                        ));
+                        let inner_s = opt_inner.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("cannot call `.{field}` on non-Result type `Option[{inner_s}]`"),
+                                span,
+                            )
+                            .with_code("T0008")
+                            .with_label(format!("`.{field}` is only available on `Result[T, E]`"))
+                            .with_help("use `.some?`, `.none?`, or `match` on `Option` values"),
+                        );
                     }
                     _ => {}
                 }
@@ -1000,26 +1057,44 @@ impl Checker {
                         "unwrap" | "unwrap_or"
                             if !matches!(recv_ty, Ty::Option(_) | Ty::Result(_, _)) =>
                         {
-                            self.errors.push(Diagnostic::new(
-                                format!("cannot call `.{field}` on non-Option/Result type `{recv_ty:?}`"),
-                                span,
-                            ));
+                            let r_s = recv_ty.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("cannot call `.{field}` on non-Option/Result type `{r_s}`"),
+                                    span,
+                                )
+                                .with_code("T0008")
+                                .with_label(format!("`{r_s}` is neither `Option` nor `Result`"))
+                                .with_help("use the value directly without calling `.unwrap`"),
+                            );
                         }
                         "some?" | "is_some?" | "none?" | "is_none?"
                             if !matches!(recv_ty, Ty::Option(_)) =>
                         {
-                            self.errors.push(Diagnostic::new(
-                                format!("cannot call `.{field}` on non-Option type `{recv_ty:?}`"),
-                                span,
-                            ));
+                            let r_s = recv_ty.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("cannot call `.{field}` on non-Option type `{r_s}`"),
+                                    span,
+                                )
+                                .with_code("T0008")
+                                .with_label(format!("`.{field}` requires `Option[T]`, found `{r_s}`"))
+                                .with_help("if this is a `Result`, use `.ok?` / `.err?` instead"),
+                            );
                         }
                         "ok?" | "is_ok?" | "err?" | "is_err?" | "unwrap_err"
                             if !matches!(recv_ty, Ty::Result(_, _)) =>
                         {
-                            self.errors.push(Diagnostic::new(
-                                format!("cannot call `.{field}` on non-Result type `{recv_ty:?}`"),
-                                span,
-                            ));
+                            let r_s = recv_ty.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("cannot call `.{field}` on non-Result type `{r_s}`"),
+                                    span,
+                                )
+                                .with_code("T0008")
+                                .with_label(format!("`.{field}` requires `Result[T, E]`, found `{r_s}`"))
+                                .with_help("if this is an `Option`, use `.some?` / `.none?` instead"),
+                            );
                         }
                         _ => {}
                     }

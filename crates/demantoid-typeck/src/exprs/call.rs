@@ -49,26 +49,41 @@ impl Checker {
                 } => {
                     if let Some(root) = Self::extract_root_key(inner) {
                         if mut_roots.contains_key(&root) {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "cannot pass `mut {root}` more than once in the same call (mutable aliasing violates MVS exclusive mutability)"
-                                ),
-                                arg.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot pass `mut {root}` more than once in the same call (mutable aliasing violates MVS exclusive mutability)"
+                                    ),
+                                    arg.span,
+                                )
+                                .with_code("M0004")
+                                .with_label(format!("second mutable access to `{root}` in this call"))
+                                .with_help("MVS requires exclusive mutable access: copy/clone one value or split into two separate calls"),
+                            );
                         } else if borrow_roots.contains_key(&root) {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "cannot pass `mut {root}` while `{root}` is also borrowed in the same call (MVS rule)"
-                                ),
-                                arg.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot pass `mut {root}` while `{root}` is also borrowed in the same call (MVS rule)"
+                                    ),
+                                    arg.span,
+                                )
+                                .with_code("M0004")
+                                .with_label(format!("mutable access conflicts with read of `{root}`"))
+                                .with_help(format!("read/clone the value from `{root}` into a local variable before this call")),
+                            );
                         } else if take_roots.contains_key(&root) {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "cannot pass `mut {root}` while `{root}` is also moved via `take` in the same call (MVS rule)"
-                                ),
-                                arg.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot pass `mut {root}` while `{root}` is also moved via `take` in the same call (MVS rule)"
+                                    ),
+                                    arg.span,
+                                )
+                                .with_code("M0004")
+                                .with_label(format!("mutable access conflicts with `take {root}`"))
+                                .with_help("pass a `.clone` for one of the arguments or split the operation"),
+                            );
                         }
                         mut_roots.insert(root, arg.span);
                     }
@@ -82,19 +97,29 @@ impl Checker {
                             && env.get(&root).is_some_and(|v| v.ty.is_copy());
                         if !is_copy {
                             if mut_roots.contains_key(&root) {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "cannot move `take {root}` while `{root}` is also passed as `mut` in the same call (MVS rule)"
-                                    ),
-                                    arg.span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "cannot move `take {root}` while `{root}` is also passed as `mut` in the same call (MVS rule)"
+                                        ),
+                                        arg.span,
+                                    )
+                                    .with_code("M0004")
+                                    .with_label(format!("`take {root}` conflicts with `mut {root}`"))
+                                    .with_help(format!("clone `{root}` or separate the mutation from the move")),
+                                );
                             } else if borrow_roots.contains_key(&root) {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "cannot move `take {root}` while `{root}` is also borrowed in the same call (MVS rule)"
-                                    ),
-                                    arg.span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "cannot move `take {root}` while `{root}` is also borrowed in the same call (MVS rule)"
+                                        ),
+                                        arg.span,
+                                    )
+                                    .with_code("M0004")
+                                    .with_label(format!("`take {root}` conflicts with borrow of `{root}`"))
+                                    .with_help(format!("copy/extract what you need from `{root}` into a local variable before moving it")),
+                                );
                             }
                             take_roots.insert(root, arg.span);
                         }
@@ -103,19 +128,29 @@ impl Checker {
                 _ => {
                     if let Some(root) = Self::extract_root_key(&arg.value) {
                         if mut_roots.contains_key(&root) {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "cannot borrow `{root}` while it is also passed as `mut {root}` in the same call (MVS rule)"
-                                ),
-                                arg.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot borrow `{root}` while it is also passed as `mut {root}` in the same call (MVS rule)"
+                                    ),
+                                    arg.span,
+                                )
+                                .with_code("M0004")
+                                .with_label(format!("read of `{root}` conflicts with `mut {root}`"))
+                                .with_help(format!("bind `{root}` (or a copy of it) to a temporary before the call")),
+                            );
                         } else if take_roots.contains_key(&root) {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "cannot borrow `{root}` while it is also moved via `take {root}` in the same call (MVS rule)"
-                                ),
-                                arg.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot borrow `{root}` while it is also moved via `take {root}` in the same call (MVS rule)"
+                                    ),
+                                    arg.span,
+                                )
+                                .with_code("M0004")
+                                .with_label(format!("read of `{root}` conflicts with `take {root}`"))
+                                .with_help(format!("extract values from `{root}` before moving it with `take {root}`")),
+                            );
                         }
                         borrow_roots.insert(root, arg.span);
                     }
@@ -307,22 +342,32 @@ impl Checker {
                     if let ExprKind::Ident(vname) = &arg.value.kind {
                         if let Some(info) = env.get_mut(vname) {
                             if info.origin == Origin::Param {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "cannot move non-Copy `Drop` value `{vname}` out of borrowed parameter"
-                                    ),
-                                    arg.span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "cannot move non-Copy `Drop` value `{vname}` out of borrowed parameter"
+                                        ),
+                                        arg.span,
+                                    )
+                                    .with_code("M0006")
+                                    .with_label(format!("`{vname}` is a borrowed parameter"))
+                                    .with_help(format!("declare the parameter as `take {vname}: ...` to transfer ownership")),
+                                );
                             } else {
                                 info.moved = true;
                                 info.moved_span = Some(arg.span);
                             }
                         }
                     } else if matches!(arg.value.kind, ExprKind::FieldRef(_)) {
-                        self.errors.push(Diagnostic::new(
-                            "cannot move non-Copy `Drop` value out of struct field",
-                            arg.span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                "cannot move non-Copy `Drop` value out of struct field",
+                                arg.span,
+                            )
+                            .with_code("M0006")
+                            .with_label("cannot move owned `Drop` resource out of `@field`")
+                            .with_help("borrow the field instead, or replace it with a sentinel/Option via `.take!`"),
+                        );
                     }
                 }
             }
@@ -419,12 +464,17 @@ impl Checker {
                                     && (matches!(info.ty.base_ty(), Ty::String)
                                         || matches!(arg_ty.base_ty(), Ty::String))
                                 {
-                                    self.errors.push(Diagnostic::new(
-                                        format!(
-                                            "cannot pass immutable parameter `{root}` as `mut` (MVS rule: declare parameter as `mut {root}`)"
-                                        ),
-                                        arg.span,
-                                    ));
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "cannot pass immutable parameter `{root}` as `mut` (MVS rule: declare parameter as `mut {root}`)"
+                                            ),
+                                            arg.span,
+                                        )
+                                        .with_code("M0003")
+                                        .with_label(format!("`{root}` is immutable"))
+                                        .with_help(format!("change the parameter declaration to `mut {root}`")),
+                                    );
                                 }
                             }
                         }
@@ -473,19 +523,29 @@ impl Checker {
                                     if sig_mut_roots.contains_key(&root)
                                         || mut_roots.contains_key(&root)
                                     {
-                                        self.errors.push(Diagnostic::new(
-                                            format!(
-                                                "cannot pass `{root}` to multiple `mut` parameters in the same call (MVS exclusive mutability)"
-                                            ),
-                                            arg.span,
-                                        ));
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "cannot pass `{root}` to multiple `mut` parameters in the same call (MVS exclusive mutability)"
+                                                ),
+                                                arg.span,
+                                            )
+                                            .with_code("M0004")
+                                            .with_label(format!("`{root}` is already passed as `mut`"))
+                                            .with_help("pass a `.clone` or split into separate calls"),
+                                        );
                                     } else if sig_borrow_roots.contains_key(&root) {
-                                        self.errors.push(Diagnostic::new(
-                                            format!(
-                                                "cannot pass `{root}` as `mut` while `{root}` is also borrowed in the same call (MVS rule)"
-                                            ),
-                                            arg.span,
-                                        ));
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "cannot pass `{root}` as `mut` while `{root}` is also borrowed in the same call (MVS rule)"
+                                                ),
+                                                arg.span,
+                                            )
+                                            .with_code("M0004")
+                                            .with_label(format!("`mut` conflicts with borrow of `{root}`"))
+                                            .with_help(format!("copy the borrowed value from `{root}` into a local before this call")),
+                                        );
                                     }
                                     sig_mut_roots.insert(root, arg.span);
                                 }
@@ -505,12 +565,17 @@ impl Checker {
                                 }
                                 _ => {
                                     if sig_mut_roots.contains_key(&root) {
-                                        self.errors.push(Diagnostic::new(
-                                            format!(
-                                                "cannot borrow `{root}` while it is also passed to a `mut` parameter in the same call (MVS rule)"
-                                            ),
-                                            arg.span,
-                                        ));
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "cannot borrow `{root}` while it is also passed to a `mut` parameter in the same call (MVS rule)"
+                                                ),
+                                                arg.span,
+                                            )
+                                            .with_code("M0004")
+                                            .with_label(format!("borrow conflicts with `mut {root}`"))
+                                            .with_help(format!("extract a local copy from `{root}` before calling this function")),
+                                        );
                                     }
                                     sig_borrow_roots.insert(root, arg.span);
                                 }
@@ -623,12 +688,16 @@ impl Checker {
                     if name == "assert"
                         && matches!(first_arg_ty.base_ty(), Ty::SimdVec(_, _))
                     {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "`assert` condition must be `Bool`, found `{first_arg_ty:?}`"
-                            ),
-                            args.first().map(|a| a.span).unwrap_or(span),
-                        ));
+                        let got_s = first_arg_ty.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("`assert` condition must be `Bool`, found `{got_s}`"),
+                                args.first().map(|a| a.span).unwrap_or(span),
+                            )
+                            .with_code("T0001")
+                            .with_label(format!("expected `Bool`, found `{got_s}`"))
+                            .with_help("reduce SIMD comparison masks to `Bool` with `.all?` or `.any?`"),
+                        );
                     }
                     Ty::Unit
                 } else if name == "Ok" {
@@ -681,49 +750,71 @@ impl Checker {
                 if field == "filled" {
                     if let Ty::Array(elem_ty) = ctor_ty.base_ty() {
                         if args.len() != 2 {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "`Array.filled` expects 2 arguments `(n, val)`, found {}",
-                                    args.len()
-                                ),
-                                span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "`Array.filled` expects 2 arguments `(n, val)`, found {}",
+                                        args.len()
+                                    ),
+                                    span,
+                                )
+                                .with_code("T0005")
+                                .with_label(format!("expected 2 arguments, found {}", args.len()))
+                                .with_help("call `Array.filled(count, initial_value)`"),
+                            );
                             ctor_ty
                         } else {
                             let n_ty = &arg_tys[0];
                             if !matches!(n_ty.base_ty(), Ty::Int64 | Ty::UInt64)
                                 && !n_ty.is_unresolved()
                             {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "`Array.filled` length must be `Int64` or `UInt64`, found `{n_ty:?}`"
-                                    ),
-                                    args[0].span,
-                                ));
+                                let n_s = n_ty.display_name();
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "`Array.filled` length must be `Int64` or `UInt64`, found `{n_s}`"
+                                        ),
+                                        args[0].span,
+                                    )
+                                    .with_code("T0001")
+                                    .with_label(format!("expected `Int64` or `UInt64`, found `{n_s}`")),
+                                );
                             }
                             let val_ty = &arg_tys[1];
                             let effective_elem = if elem_ty.is_unresolved() {
                                 val_ty.clone()
                             } else {
                                 if !val_ty.can_coerce_to(elem_ty) {
-                                    self.errors.push(Diagnostic::new(
-                                        format!(
-                                            "`Array.filled` value type mismatch: expected `{elem_ty:?}`, found `{val_ty:?}`"
-                                        ),
-                                        args[1].span,
-                                    ));
+                                    let exp_s = elem_ty.display_name();
+                                    let got_s = val_ty.display_name();
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "`Array.filled` value type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                            ),
+                                            args[1].span,
+                                        )
+                                        .with_code("T0001")
+                                        .with_label(format!("expected `{exp_s}`, found `{got_s}`")),
+                                    );
                                 }
                                 (**elem_ty).clone()
                             };
                             if !effective_elem.is_unresolved()
                                 && self.is_droppable_ty(&effective_elem)
                             {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "`Array.filled` requires a copyable (non-droppable) element type, found `{effective_elem:?}`"
-                                    ),
-                                    args[1].span,
-                                ));
+                                let elem_s = effective_elem.display_name();
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "`Array.filled` requires a copyable (non-droppable) element type, found `{elem_s}`"
+                                        ),
+                                        args[1].span,
+                                    )
+                                    .with_code("M0006")
+                                    .with_label(format!("`{elem_s}` is not Copy"))
+                                    .with_help("populate non-Copy elements in a loop with `.push!` instead of `Array.filled`"),
+                                );
                             }
                             if elem_ty.is_unresolved() && !effective_elem.is_unresolved() {
                                 Ty::Array(Box::new(effective_elem))
@@ -740,24 +831,35 @@ impl Checker {
             }
             ExprKind::FieldAccess { field, .. } if field == "extend_bytes!" => {
                 if args.len() != 1 {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "`Array[UInt8].extend_bytes!` expects 1 argument, found {}",
-                            args.len()
-                        ),
-                        span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`Array[UInt8].extend_bytes!` expects 1 argument, found {}",
+                                args.len()
+                            ),
+                            span,
+                        )
+                        .with_code("T0005")
+                        .with_label(format!("expected 1 argument, found {}", args.len()))
+                        .with_help("pass a `StrView`, `String`, or `Bytes` slice to `.extend_bytes!(src)`"),
+                    );
                 } else {
                     let src_ty = &arg_tys[0];
                     if !matches!(src_ty.base_ty(), Ty::Str | Ty::String | Ty::Bytes)
                         && !src_ty.is_unresolved()
                     {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "`Array[UInt8].extend_bytes!` expects `StrView`, `String`, or `Bytes`, found `{src_ty:?}`"
-                            ),
-                            args[0].span,
-                        ));
+                        let src_s = src_ty.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`Array[UInt8].extend_bytes!` expects `StrView`, `String`, or `Bytes`, found `{src_s}`"
+                                ),
+                                args[0].span,
+                            )
+                            .with_code("T0001")
+                            .with_label(format!("expected `StrView`, `String`, or `Bytes`, found `{src_s}`"))
+                            .with_help("convert the source to bytes (e.g. `.as_bytes`)"),
+                        );
                     }
                 }
                 Ty::Unit
@@ -807,10 +909,15 @@ impl Checker {
                 continue;
             };
             if !seen.insert(fname.clone()) {
-                self.errors.push(Diagnostic::new(
-                    format!("duplicate field `{fname}` in constructor for `{}`", st.name),
-                    arg.span,
-                ));
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("duplicate field `{fname}` in constructor for `{}`", st.name),
+                        arg.span,
+                    )
+                    .with_code("T0011")
+                    .with_label(format!("`{fname}` was already provided"))
+                    .with_help(format!("remove the duplicate `{fname}:` argument")),
+                );
             }
             if let Some(expected) = st.field_map.get(fname) {
                 if !arg_ty.can_coerce_to(expected) {
@@ -828,7 +935,9 @@ impl Checker {
                 let mut diag = Diagnostic::new(
                     format!("unknown field `{fname}` in constructor for `{}`", st.name),
                     arg.span,
-                );
+                )
+                .with_code("T0003")
+                .with_label(format!("no field `{fname}` on `{}`", st.name));
                 if let Some(cand) =
                     Self::closest_match(fname, st.field_map.keys().map(String::as_str))
                 {
@@ -865,13 +974,18 @@ impl Checker {
                     });
                 if let Some(idx) = matched_idx {
                     if provided[idx] {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "duplicate argument `{aname}` in call to `{}`",
-                                sig.name
-                            ),
-                            arg.span,
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "duplicate argument `{aname}` in call to `{}`",
+                                    sig.name
+                                ),
+                                arg.span,
+                            )
+                            .with_code("T0005")
+                            .with_label(format!("`{aname}` was already supplied"))
+                            .with_help(format!("remove the duplicate `{aname}:` argument")),
+                        );
                     }
                     provided[idx] = true;
                     let expected = &sig.params[idx].2;
@@ -890,7 +1004,9 @@ impl Checker {
                     let mut diag = Diagnostic::new(
                         format!("unknown named argument `{aname}` in call to `{}`", sig.name),
                         arg.span,
-                    );
+                    )
+                    .with_code("T0005")
+                    .with_label(format!("`{}` has no parameter named `{aname}`", sig.name));
                     if let Some(cand) = Self::closest_match(
                         aname,
                         sig.params.iter().map(|(_, p, _)| p.as_str()),
@@ -919,14 +1035,19 @@ impl Checker {
                     }
                     pos_idx += 1;
                 } else {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "too many arguments in call to `{}`: expected at most {n_params}, got {}",
-                            sig.name,
-                            args.len()
-                        ),
-                        arg.span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "too many arguments in call to `{}`: expected at most {n_params}, got {}",
+                                sig.name,
+                                args.len()
+                            ),
+                            arg.span,
+                        )
+                        .with_code("T0005")
+                        .with_label(format!("unexpected extra argument ({} of max {n_params})", args.len()))
+                        .with_help(format!("remove the extra argument(s); `{}` accepts at most {n_params}", sig.name)),
+                    );
                     break;
                 }
             }
@@ -940,13 +1061,18 @@ impl Checker {
                     .is_some_and(|d| d.is_some());
                 let is_optional = *mode == ParamMode::Using || has_default;
                 if !is_optional {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "missing required argument `{pname}` in call to `{}`",
-                            sig.name
-                        ),
-                        call_span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "missing required argument `{pname}` in call to `{}`",
+                                sig.name
+                            ),
+                            call_span,
+                        )
+                        .with_code("T0005")
+                        .with_label(format!("missing `{pname}`"))
+                        .with_help(format!("pass `{pname}` positionally or as `{pname}: <value>`")),
+                    );
                 }
             }
         }

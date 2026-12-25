@@ -2,6 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::util::cli_error;
+
 // ============================================================================
 // `dm init <dir>` — Project Scaffolder
 // ============================================================================
@@ -41,7 +43,11 @@ pub(crate) fn cmd_init(args: &[String]) -> ExitCode {
         dir_arg = Some(a.as_str());
     }
     let Some(dir_arg) = dir_arg else {
-        eprintln!("error: `dm init` requires a target directory");
+        cli_error(
+            "C0002",
+            "`dm init` requires a target directory",
+            Some("usage: `dm init <dir> [--force]`"),
+        );
         return ExitCode::FAILURE;
     };
     let root = PathBuf::from(dir_arg);
@@ -86,9 +92,10 @@ pub(crate) fn cmd_init(args: &[String]) -> ExitCode {
     if !force {
         for (path, _) in &files {
             if path.exists() {
-                eprintln!(
-                    "error: `{}` already exists (pass `--force` to overwrite)",
-                    path.display()
+                cli_error(
+                    "C0009",
+                    &format!("`{}` already exists (pass `--force` to overwrite)", path.display()),
+                    Some(&format!("re-run with `dm init {dir_arg} --force` to overwrite existing scaffold files")),
                 );
                 return ExitCode::FAILURE;
             }

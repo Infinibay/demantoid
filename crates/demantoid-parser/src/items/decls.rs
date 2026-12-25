@@ -208,7 +208,13 @@ impl Parser {
             }
         }
         if !self.at_ident("to") {
-            self.error_here("expected `to:` in `delegate` declaration");
+            let span = self.peek().span;
+            self.errors.push(
+                Diagnostic::new("expected `to:` in `delegate` declaration", span)
+                    .with_code("P0014")
+                    .with_label("missing `to: @field` target")
+                    .with_help("example: `delegate :read, :write, to: @inner`"),
+            );
             return Err(());
         }
         self.bump();
@@ -259,9 +265,14 @@ impl Parser {
                                 }
                                 other => {
                                     let found = crate::parser::display_token(&other.kind);
-                                    self.error(
-                                        format!("expected destructor symbol string for `free:`, found {found}"),
-                                        other.span,
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!("expected destructor symbol string for `free:`, found {found}"),
+                                            other.span,
+                                        )
+                                        .with_code("P0012")
+                                        .with_label("expected a quoted C symbol name")
+                                        .with_help("example: `allocator: :custom(free: \"sqlite3_free\")`"),
                                     );
                                     return Err(());
                                 }
@@ -272,9 +283,14 @@ impl Parser {
                         } else {
                             let other = self.peek().clone();
                             let found = crate::parser::display_token(&other.kind);
-                            self.error(
-                                format!("expected `free: \"sym\"` or symbol string in `:custom(...)`, found {found}"),
-                                other.span,
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("expected `free: \"sym\"` or symbol string in `:custom(...)`, found {found}"),
+                                    other.span,
+                                )
+                                .with_code("P0012")
+                                .with_label("invalid `:custom(...)` argument")
+                                .with_help("example: `allocator: :custom(free: \"my_free\")`"),
                             );
                             return Err(());
                         }
@@ -290,9 +306,14 @@ impl Parser {
                 Ok(ExternAllocator::Custom { free_sym })
             }
             other => {
-                self.error(
-                    format!("unknown extern_spec allocator `:{other}`; expected `:libc`, `:dme`, `:custom`, or `:none`"),
-                    span,
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("unknown extern_spec allocator `:{other}`; expected `:libc`, `:dme`, `:custom`, or `:none`"),
+                        span,
+                    )
+                    .with_code("P0012")
+                    .with_label("unknown allocator kind")
+                    .with_help("valid allocators: `:libc`, `:dme`, `:custom(free: \"sym\")`, `:none`"),
                 );
                 Err(())
             }
@@ -312,9 +333,14 @@ impl Parser {
             }
             other => {
                 let found = crate::parser::display_token(&other.kind);
-                self.error(
-                    format!("expected library name string, found {found}"),
-                    other.span,
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("expected library name string, found {found}"),
+                        other.span,
+                    )
+                    .with_code("P0012")
+                    .with_label("expected a quoted library namespace")
+                    .with_help("example: `extern_spec(\"libc\", allocator: :libc)`"),
                 );
                 return Err(());
             }
@@ -341,9 +367,14 @@ impl Parser {
                     }
                     other => {
                         let found = crate::parser::display_token(&other.kind);
-                        self.error(
-                            format!("expected link library string, found {found}"),
-                            other.span,
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("expected link library string, found {found}"),
+                                other.span,
+                            )
+                            .with_code("P0012")
+                            .with_label("expected a quoted library name")
+                            .with_help("example: `extern_spec(\"sqlite3\", link: \"sqlite3\")`"),
                         );
                         return Err(());
                     }
@@ -362,9 +393,14 @@ impl Parser {
                     "wasm" => ExternSandbox::Wasm,
                     "process" => ExternSandbox::Process,
                     other => {
-                        self.error(
-                            format!("unknown extern_spec sandbox `:{other}`; expected `:none`, `:wasm`, or `:process`"),
-                            span,
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("unknown extern_spec sandbox `:{other}`; expected `:none`, `:wasm`, or `:process`"),
+                                span,
+                            )
+                            .with_code("P0012")
+                            .with_label("unknown sandbox mode")
+                            .with_help("valid sandbox modes: `:none`, `:wasm`, `:process`"),
                         );
                         return Err(());
                     }
@@ -372,9 +408,14 @@ impl Parser {
             } else {
                 let other = self.peek().clone();
                 let found = crate::parser::display_token(&other.kind);
-                self.error(
-                    format!("unknown extern_spec option {found}; expected `link:`, `allocator:`, or `sandbox:`"),
-                    other.span,
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("unknown extern_spec option {found}; expected `link:`, `allocator:`, or `sandbox:`"),
+                        other.span,
+                    )
+                    .with_code("P0012")
+                    .with_label("unknown `extern_spec` option")
+                    .with_help("supported options: `link: \"lib\"`, `allocator: :libc | :dme | :custom(...) | :none`, `sandbox: :none | :wasm | :process`"),
                 );
                 return Err(());
             }
@@ -427,7 +468,13 @@ impl Parser {
                     parent = Some(pname);
                 }
             } else {
-                self.error_here("expected `parent:` option in `factory` declaration");
+                let span = self.peek().span;
+                self.errors.push(
+                    Diagnostic::new("expected `parent:` option in `factory` declaration", span)
+                        .with_code("P0014")
+                        .with_label("unexpected option in `factory` header")
+                        .with_help("example: `factory :admin, User, parent: :base do ... end`"),
+                );
                 return Err(());
             }
         }
@@ -489,7 +536,15 @@ impl Parser {
                         span: tstart.merge(tend),
                     });
                 } else {
-                    self.error("nested `trait` inside a factory trait is not allowed", tstart.merge(tend));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "nested `trait` inside a factory trait is not allowed",
+                            tstart.merge(tend),
+                        )
+                        .with_code("P0014")
+                        .with_label("factory traits cannot be nested")
+                        .with_help("define traits directly at the top level of the `factory` block"),
+                    );
                 }
             } else if self.at_ident("transient") && matches!(self.peek_at(1).kind, TokenKind::KwDo) {
                 self.bump(); // `transient`

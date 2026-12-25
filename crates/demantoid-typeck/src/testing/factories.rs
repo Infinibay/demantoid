@@ -5,6 +5,64 @@ use demantoid_ast::*;
 use crate::{Checker, FnCtx, FnSig, Origin, StructInfo, Ty, VarInfo};
 
 impl Checker {
+    pub(crate) fn push_testing_error(&mut self, msg: impl Into<String>, span: Span) {
+        let message = msg.into();
+        let (code, label, help) = if (message.contains("expects `") && message.contains(", got `"))
+            || (message.contains("requires ") && message.contains(", got `"))
+            || (message.contains("must be ") && message.contains(", got `"))
+            || (message.contains("must return ") && message.contains(", got `"))
+        {
+            (
+                "T0001",
+                "type mismatch in test/factory/mock expression",
+                Some("ensure the value matches the expected type of the factory field, mock target, or expectation matcher"),
+            )
+        } else if message.contains("unknown expectation matcher")
+            || message.contains("unknown method")
+            || message.contains("no method")
+            || message.contains("unknown trait")
+            || message.contains("unknown factory")
+            || message.contains("unknown field")
+        {
+            (
+                "T0004",
+                "unknown symbol in test/factory/mock DSL",
+                Some("check the spelling of the factory, field, trait, method, or expectation matcher"),
+            )
+        } else if message.contains("expects 0")
+            || message.contains("expects 1")
+            || message.contains("expects 2")
+            || message.contains("expects at least")
+            || message.contains("wrong number of arguments")
+            || message.contains("too many arguments")
+        {
+            (
+                "T0005",
+                "invalid argument count in test/factory/mock call",
+                Some("check the required arguments for this testing DSL call"),
+            )
+        } else if message.contains("#[cfg(test)]") || message.contains("only allowed inside") {
+            (
+                "T0014",
+                "test-only DSL construct used outside test context",
+                Some("guard test helpers with `#[cfg(test)]` or run inside a `*_test.dm` / `*_spec.dm` file"),
+            )
+        } else {
+            (
+                "T0014",
+                "invalid factory/mock/spec DSL usage",
+                None,
+            )
+        };
+        let mut diag = Diagnostic::new(message, span)
+            .with_code(code)
+            .with_label(label);
+        if let Some(h) = help {
+            diag = diag.with_help(h);
+        }
+        self.errors.push(diag);
+    }
+
     // ========================================================================
     // 1. Factory Collection & Validation
     // ========================================================================
@@ -28,10 +86,10 @@ impl Checker {
         let mut cur = Some(name.to_string());
         while let Some(n) = cur {
             if !seen.insert(n.clone()) {
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     format!("cyclic `parent:` inheritance in factory `{name}`"),
                     span,
-                ));
+                );
                 break;
             }
             if let Some(fac) = self.factories.get(&n).cloned() {
@@ -39,10 +97,10 @@ impl Checker {
                 chain.push(fac);
             } else {
                 if !chain.is_empty() {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         format!("unknown parent factory `{n}` referenced by factory `{name}`"),
                         span,
-                    ));
+                    );
                 }
                 break;
             }
@@ -58,26 +116,26 @@ impl Checker {
                 continue;
             };
             let Some(st_info) = self.structs.get(&fac.target_struct).cloned() else {
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     format!(
                         "factory `{}` targets unknown struct `{}`",
                         fac.name, fac.target_struct
                     ),
                     fac.span,
-                ));
+                );
                 continue;
             };
 
             let chain = self.factory_chain(&fname, fac.span);
             for anc in &chain {
                 if anc.target_struct != fac.target_struct {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         format!(
                             "factory `{}` targets struct `{}`, incompatible with parent factory `{}` targeting `{}`",
                             fac.name, fac.target_struct, anc.name, anc.target_struct
                         ),
                         fac.span,
-                    ));
+                    );
                 }
             }
 
@@ -151,13 +209,13 @@ impl Checker {
         };
         for f in fields {
             let Some(expected_ty) = st_info.field_map.get(&f.name).cloned() else {
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     format!(
                         "factory `{factory_name}` defines unknown field `{}` (not present on struct `{}`)",
                         f.name, st_info.name
                     ),
                     f.span,
-                ));
+                );
                 continue;
             };
             match &f.kind {
@@ -166,13 +224,11 @@ impl Checker {
                     let (vty, _) =
                         self.check_expr_with_expected(e, Some(&expected_ty), &mut env, &base_ctx);
                     if !vty.can_coerce_to(&expected_ty) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "factory `{factory_name}` field `{}` expects `{expected_ty:?}`, got `{vty:?}`",
-                                f.name
-                            ),
+                        self.push_testing_error(
+                            format!("factory `{factory_name}` field `{}` expects `{}`, got `{}`",
+                                f.name, expected_ty.display_name(), vty.display_name()),
                             e.span,
-                        ));
+                        );
                     }
                 }
                 FactoryFieldKind::LazyBlock(blk) => {
@@ -189,13 +245,11 @@ impl Checker {
                     };
                     let vty = self.check_block_value(&blk.body, Some(&expected_ty), &mut env, &blk_ctx);
                     if !vty.can_coerce_to(&expected_ty) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "factory `{factory_name}` lazy field `{}` expects `{expected_ty:?}`, got `{vty:?}`",
-                                f.name
-                            ),
+                        self.push_testing_error(
+                            format!("factory `{factory_name}` lazy field `{}` expects `{}`, got `{}`",
+                                f.name, expected_ty.display_name(), vty.display_name()),
                             blk.span,
-                        ));
+                        );
                     }
                 }
                 FactoryFieldKind::Sequence(blk) => {
@@ -215,13 +269,11 @@ impl Checker {
                     };
                     let vty = self.check_block_value(&blk.body, Some(&expected_ty), &mut env, &blk_ctx);
                     if !vty.can_coerce_to(&expected_ty) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "factory `{factory_name}` sequence `{}` expects `{expected_ty:?}`, got `{vty:?}`",
-                                f.name
-                            ),
+                        self.push_testing_error(
+                            format!("factory `{factory_name}` sequence `{}` expects `{}`, got `{}`",
+                                f.name, expected_ty.display_name(), vty.display_name()),
                             blk.span,
-                        ));
+                        );
                     }
                 }
             }
@@ -292,10 +344,10 @@ impl Checker {
                         return Some((Ty::Unknown, Origin::StaticLit, None));
                     }
                     _ => {
-                        self.errors.push(Diagnostic::new(
+                        self.push_testing_error(
                             format!("unknown method `Factory.{field}`"),
                             span,
-                        ));
+                        );
                         return Some((Ty::Unknown, Origin::StaticLit, None));
                     }
                 }
@@ -324,10 +376,10 @@ impl Checker {
         // Case 1: `Factory.reset_sequences!()`
         if bname == "Factory" && field == "reset_sequences!" {
             if !args.is_empty() {
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     "`Factory.reset_sequences!` takes 0 arguments",
                     span,
-                ));
+                );
             }
             return Some((Ty::Unit, Origin::StaticLit));
         }
@@ -335,35 +387,35 @@ impl Checker {
         // Case 2: `Factory.build(Target, ...)` / `Factory.build_list(Target, count, ...)` / `Factory.build_pair(Target, ...)`
         if bname == "Factory" && matches!(field.as_str(), "build" | "build_list" | "build_pair") {
             let Some(first) = args.first() else {
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     format!("`Factory.{field}` requires a factory target (struct or `:alias`)"),
                     span,
-                ));
+                );
                 return Some((Ty::Unknown, Origin::LocalOwned));
             };
             let Some(factory_name) = Self::extract_factory_target_name(&first.value) else {
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     format!(
                         "`Factory.{field}` first argument must be a struct name or `:factory_alias`"
                     ),
                     first.span,
-                ));
+                );
                 return Some((Ty::Unknown, Origin::LocalOwned));
             };
             let rest_start = if field == "build_list" {
                 let Some(cnt_arg) = args.get(1) else {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         "`Factory.build_list` requires a count as its second argument",
                         span,
-                    ));
+                    );
                     return Some((Ty::Unknown, Origin::LocalOwned));
                 };
                 let (cty, _) = self.check_expr(&cnt_arg.value, env, ctx);
                 if !cty.is_numeric() && !matches!(cty, Ty::Unknown) {
-                    self.errors.push(Diagnostic::new(
-                        format!("`Factory.build_list` count must be an integer, got `{cty:?}`"),
+                    self.push_testing_error(
+                        format!("`Factory.build_list` count must be an integer, got `{}`", cty.display_name()),
                         cnt_arg.span,
-                    ));
+                    );
                 }
                 2
             } else {
@@ -405,10 +457,10 @@ impl Checker {
         ctx: &FnCtx,
     ) -> Ty {
         let Some(fac) = self.factories.get(factory_name).cloned() else {
-            self.errors.push(Diagnostic::new(
+            self.push_testing_error(
                 format!("unknown factory `{factory_name}` (declare with `factory {factory_name} do ... end`)"),
                 span,
-            ));
+            );
             return Ty::Unknown;
         };
         let Some(st_info) = self.structs.get(&fac.target_struct).cloned() else {
@@ -444,12 +496,10 @@ impl Checker {
                         ctx,
                     );
                     if !vty.can_coerce_to(&expected_ty) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "factory `{factory_name}` override `{aname}` expects `{expected_ty:?}`, got `{vty:?}`"
-                            ),
+                        self.push_testing_error(
+                            format!("factory `{factory_name}` override `{aname}` expects `{}`, got `{}`", expected_ty.display_name(), vty.display_name()),
                             arg.span,
-                        ));
+                        );
                     }
                 } else if let Some(expected_ty) = transient_tys.get(aname).cloned() {
                     let (vty, _) = self.check_expr_with_expected(
@@ -459,21 +509,19 @@ impl Checker {
                         ctx,
                     );
                     if !vty.can_coerce_to(&expected_ty) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "factory `{factory_name}` transient `{aname}` expects `{expected_ty:?}`, got `{vty:?}`"
-                            ),
+                        self.push_testing_error(
+                            format!("factory `{factory_name}` transient `{aname}` expects `{}`, got `{}`", expected_ty.display_name(), vty.display_name()),
                             arg.span,
-                        ));
+                        );
                     }
                 } else {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         format!(
                             "factory `{factory_name}` has no field or transient parameter `{aname}` on struct `{}`",
                             st_info.name
                         ),
                         arg.span,
-                    ));
+                    );
                 }
             } else if let ExprKind::Symbol(tname) = &arg.value.kind {
                 if let Some(tr) = available_traits.get(tname) {
@@ -481,31 +529,31 @@ impl Checker {
                         provided_fields.insert(f.name.clone());
                     }
                 } else {
-                    self.errors.push(Diagnostic::new(
+                    self.push_testing_error(
                         format!("factory `{factory_name}` has no trait `:{tname}`"),
                         arg.span,
-                    ));
+                    );
                 }
             } else {
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     format!(
                         "factory `{factory_name}` arguments must be trait symbols (`:trait`) or named overrides (`field: value`)"
                     ),
                     arg.span,
-                ));
+                );
             }
         }
 
         // Verify all struct fields are covered
         for (fname, _, _) in &st_info.fields {
             if !provided_fields.contains(fname) && !caller_overrides.contains(fname) {
-                self.errors.push(Diagnostic::new(
+                self.push_testing_error(
                     format!(
                         "factory `{factory_name}` is missing required field `{fname}` of struct `{}`",
                         st_info.name
                     ),
                     span,
-                ));
+                );
             }
         }
 

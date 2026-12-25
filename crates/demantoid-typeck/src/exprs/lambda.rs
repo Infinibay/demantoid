@@ -47,12 +47,19 @@ impl Checker {
             Self::find_captured_in_expr(body, &bound, outer_env, &mut captured);
         }
         for (cname, cspan) in captured {
-            self.errors.push(Diagnostic::new(
-                format!(
-                    "cannot capture local variable `{cname}` inside a `Fn` lambda (lambdas compile to zero-allocation function pointers; pass context explicitly as a parameter)"
-                ),
-                cspan,
-            ));
+            self.errors.push(
+                Diagnostic::new(
+                    format!(
+                        "cannot capture local variable `{cname}` inside a `Fn` lambda (lambdas compile to zero-allocation function pointers; pass context explicitly as a parameter)"
+                    ),
+                    cspan,
+                )
+                .with_code("T0012")
+                .with_label(format!("`{cname}` is captured from outer scope"))
+                .with_help(format!(
+                    "pass `{cname}` explicitly as a parameter to the lambda instead of capturing it"
+                )),
+            );
         }
 
         let declared_ret = ret_ty

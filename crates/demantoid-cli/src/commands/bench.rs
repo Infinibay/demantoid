@@ -254,11 +254,19 @@ pub(crate) fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Optio
     }
 
     let Some(path) = file else {
-        eprintln!("error: `dm bench` requires a `.dm` file");
+        crate::util::cli_error(
+            "C0002",
+            "`dm bench` requires a `.dm` file",
+            Some("usage: `dm bench <file.dm> [--levels O0,O2,O3] [--runs <k>] [--verified]`"),
+        );
         return ExitCode::FAILURE;
     };
     let Some(rt) = rt_path else {
-        eprintln!("error: cannot locate or build Rust runtime `libdemantoid_rt.a`");
+        crate::util::cli_error(
+            "C0004",
+            "cannot locate or build Rust runtime `libdemantoid_rt.a`",
+            Some("build the runtime with `cargo build -p demantoid-rt --release` or run `dm` from the Demantoid workspace root"),
+        );
         return ExitCode::FAILURE;
     };
 
@@ -287,8 +295,14 @@ pub(crate) fn cmd_bench(args: &[String], std_root: Option<&Path>, rt_path: Optio
                 );
             }
             Err(diags) => {
+                let count = diags.len();
                 render_errors(&path, &diags);
-                eprintln!("BENCH ABORTED (--verified gate rejected unproved obligations)");
+                eprintln!(
+                    "BENCH ABORTED (--verified gate rejected {count} unproved obligation(s))"
+                );
+                eprintln!(
+                    "  = help: run `dm verify {path}` to inspect the failing contract(s) before benchmarking"
+                );
                 return ExitCode::FAILURE;
             }
         }

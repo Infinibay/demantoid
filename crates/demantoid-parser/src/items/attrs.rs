@@ -115,23 +115,33 @@ impl Parser {
                 "any" => Ok(CfgPredicate::Any(sub)),
                 "not" => {
                     if sub.len() != 1 {
-                        self.error(
-                            format!(
-                                "`not(...)` in `#[cfg(...)]` requires exactly 1 predicate, found {}",
-                                sub.len()
-                            ),
-                            ident_span,
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`not(...)` in `#[cfg(...)]` requires exactly 1 predicate, found {}",
+                                    sub.len()
+                                ),
+                                ident_span,
+                            )
+                            .with_code("P0013")
+                            .with_label("`not(...)` takes exactly one argument")
+                            .with_help("example: `#[cfg(not(windows))]` or `#[cfg(not(any(unix, windows)))]`"),
                         );
                         return Err(());
                     }
                     Ok(CfgPredicate::Not(Box::new(sub.pop().unwrap())))
                 }
                 other => {
-                    self.error(
-                        format!(
-                            "unknown cfg combinator `{other}` (expected `all`, `any`, or `not`)"
-                        ),
-                        ident_span,
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "unknown cfg combinator `{other}` (expected `all`, `any`, or `not`)"
+                            ),
+                            ident_span,
+                        )
+                        .with_code("P0013")
+                        .with_label("unknown `#[cfg(...)]` combinator")
+                        .with_help("use `all(...)`, `any(...)`, or `not(...)`"),
                     );
                     Err(())
                 }
@@ -152,11 +162,16 @@ impl Parser {
                 }
                 other => {
                     let found = crate::parser::display_token(&other.kind);
-                    self.error(
-                        format!(
-                            "expected string literal value in `#[cfg({ident} = ...)]`, found {found}"
-                        ),
-                        other.span,
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "expected string literal value in `#[cfg({ident} = ...)]`, found {found}"
+                            ),
+                            other.span,
+                        )
+                        .with_code("P0013")
+                        .with_label("expected a quoted string value")
+                        .with_help(format!("example: `#[cfg({ident} = \"linux\")]`")),
                     );
                     Err(())
                 }

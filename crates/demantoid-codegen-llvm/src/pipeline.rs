@@ -482,37 +482,133 @@ fn validate_link_inputs(link_cfg: &LinkConfig) -> Result<(), Vec<Diagnostic>> {
             || lib.contains('\0')
             || lib.chars().any(char::is_whitespace)
         {
-            return Err(diag(format!(
-                "invalid library name `{lib}` (must not start with `-` or contain whitespace)"
-            )));
+            return Err(diag_coded(
+                "G0005",
+                format!(
+                    "invalid library name `{lib}` (must not be empty, start with `-`, or contain whitespace)"
+                ),
+                "pass a bare library name without a leading `-` (e.g. `-l sqlite3` or `extern_spec(\"sqlite3\", link: \"sqlite3\")`)",
+            ));
         }
     }
     for dir in &link_cfg.link_dirs {
         if dir.is_empty() || dir.starts_with('-') || dir.contains('\0') {
-            return Err(diag(format!(
-                "invalid library search directory `{dir}` (must not start with `-`)"
-            )));
+            return Err(diag_coded(
+                "G0005",
+                format!("invalid library search directory `{dir}` (must not be empty or start with `-`)"),
+                "pass a directory path without a leading `-` (e.g. `-L /usr/local/lib`)",
+            ));
         }
     }
     for src in &link_cfg.c_sources {
         let s = src.to_string_lossy();
         if s.starts_with('-') || s.contains('\0') {
-            return Err(diag(format!(
-                "invalid C/object input path `{s}` (must not start with `-`)"
-            )));
+            return Err(diag_coded(
+                "G0005",
+                format!("invalid C/object input path `{s}` (must not start with `-`)"),
+                "pass a valid C or object file path without a leading `-` (e.g. `--c-src helper.c`)",
+            ));
         }
     }
     Ok(())
 }
 
 fn diag(msg: impl Into<String>) -> Vec<Diagnostic> {
-    vec![Diagnostic::new(msg, Span::default())]
+    vec![Diagnostic::new(msg, Span::default())
+        .with_code("G0009")
+        .with_help("check that the output directory exists and is writable")]
+}
+
+fn diag_coded(
+    code: &'static str,
+    msg: impl Into<String>,
+    help: impl Into<String>,
+) -> Vec<Diagnostic> {
+    vec![Diagnostic::new(msg, Span::default())
+        .with_code(code)
+        .with_help(help)]
+}
+
+fn extract_missing_lib(details: &str) -> Option<String> {
+    for line in details.lines() {
+        for marker in [
+            "cannot find -l",
+            "unable to find library -l",
+            "library not found for -l",
+        ] {
+            if let Some(pos) = line.find(marker) {
+                let rest = &line[pos + marker.len()..];
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && !matches!(c, ':' | ',' | '\'' | '"'))
+                    .collect();
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+        if let Some(pos) = line.find("library '") {
+            let rest = &line[pos + "library '".len()..];
+            if let Some(end) = rest.find("' not found") {
+                let name = rest[..end].trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_undefined_symbols(details: &str) -> Vec<String> {
+    let mut syms = Vec::new();
+    for line in details.lines() {
+        let candidate = if let Some(pos) = line.find("undefined reference to `") {
+            let rest = &line[pos + "undefined reference to `".len()..];
+            rest.split('\'').next()
+        } else if let Some(pos) = line.find("undefined reference to '") {
+            let rest = &line[pos + "undefined reference to '".len()..];
+            rest.split('\'').next()
+        } else if let Some(pos) = line.find("undefined symbol: ") {
+            let rest = &line[pos + "undefined symbol: ".len()..];
+            Some(rest.trim())
+        } else if let Some(pos) = line.find("unresolved external symbol ") {
+            let rest = &line[pos + "unresolved external symbol ".len()..];
+            rest.split_whitespace().next()
+        } else {
+            None
+        };
+        if let Some(sym) = candidate {
+            let cleaned = sym.trim_matches(|c| matches!(c, '\'' | '`' | '"'));
+            if !cleaned.is_empty() && !syms.iter().any(|s| s == cleaned) {
+                syms.push(cleaned.to_string());
+                if syms.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    syms
 }
 
 fn run_tool(tool: &str, cmd: &mut Command, context: &str) -> Result<Output, Vec<Diagnostic>> {
-    let out = cmd
-        .output()
-        .map_err(|e| diag(format!("failed to invoke `{tool}` ({context}): {e}")))?;
+    let out = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            diag_coded(
+                "G0001",
+                format!("required toolchain binary `{tool}` was not found on PATH ({context})"),
+                format!(
+                    "install LLVM/Clang so `{tool}` is available on your PATH (e.g. `clang`, `opt`, `llc`, `llvm-link`)"
+                ),
+            )
+        } else {
+            diag_coded(
+                "G0001",
+                format!("failed to invoke `{tool}` ({context}): {e}"),
+                format!("check that `{tool}` is executable and has valid permissions"),
+            )
+        }
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -521,10 +617,49 @@ fn run_tool(tool: &str, cmd: &mut Command, context: &str) -> Result<Output, Vec<
         } else {
             stderr.trim()
         };
-        return Err(diag(format!(
-            "`{tool}` failed ({context}, status {}):\n{details}",
-            out.status
-        )));
+        if tool == "clang" && context.contains("link") {
+            if let Some(lib) = extract_missing_lib(details) {
+                return Err(diag_coded(
+                    "G0002",
+                    format!(
+                        "linker could not find library `-l{lib}` while {context} (status {}):\n{details}",
+                        out.status
+                    ),
+                    format!(
+                        "install the development package for `lib{lib}`, pass `-L <dir>` pointing to its directory, or verify `extern_spec(..., link: \"{lib}\")`"
+                    ),
+                ));
+            }
+            let undef = extract_undefined_symbols(details);
+            if !undef.is_empty() {
+                let list = undef.join(", ");
+                let help = if undef.iter().any(|s| s == "main" || s == "_main") {
+                    "define an entry point `def main -> Int64` in your `.dm` file".to_string()
+                } else {
+                    "link the library defining these symbols via `-l <lib>` or `extern_spec(\"name\", link: \"<lib>\")`, or pass a C source file with `--c-src <file.c>`".to_string()
+                };
+                return Err(diag_coded(
+                    "G0003",
+                    format!(
+                        "linker found undefined symbol(s): {list} ({context}, status {}):\n{details}",
+                        out.status
+                    ),
+                    help,
+                ));
+            }
+        }
+        let help = if tool == "clang" {
+            "check the linker/C compiler diagnostics above; pass `-l <lib>` / `-L <dir>` for external libraries or verify files passed to `--c-src`"
+        } else if tool == "llvm-profdata" {
+            "ensure the `.profraw` file was generated by a matching `--pgo-gen` build and is not corrupted"
+        } else {
+            "run `dm build --emit-llvm out.ll <file.dm>` to inspect the generated LLVM IR"
+        };
+        return Err(diag_coded(
+            "G0004",
+            format!("`{tool}` failed ({context}, status {}):\n{details}", out.status),
+            help,
+        ));
     }
     Ok(out)
 }
@@ -602,10 +737,11 @@ fn resolve_pgo_profile_file(
     temps: &mut TempFileGuard,
 ) -> Result<PathBuf, Vec<Diagnostic>> {
     if !path.is_file() {
-        return Err(diag(format!(
-            "PGO profile file `{}` does not exist",
-            path.display()
-        )));
+        return Err(diag_coded(
+            "G0006",
+            format!("PGO profile file `{}` does not exist", path.display()),
+            "generate a profile first by building with `--pgo-gen`, running the binary to produce a `.profraw` file, and passing `--pgo-use <file.profraw>`",
+        ));
     }
     let is_profraw = path
         .extension()
@@ -853,7 +989,11 @@ fn compile_c_sources_to_bc_parallel(
             .into_iter()
             .map(|h| match h.join() {
                 Ok(res) => res,
-                Err(_) => Err(diag("parallel C bitcode compilation thread panicked")),
+                Err(_) => Err(diag_coded(
+                    "G0007",
+                    "internal compiler error: parallel C bitcode compilation worker panicked",
+                    "verify the C source files passed via `--c-src`; if the issue persists, please report a compiler bug",
+                )),
             })
             .collect()
     });
@@ -1724,5 +1864,29 @@ exit:
             .expect("execute PGO-optimized binary from .profdata");
         assert!(run_use_data.status.success());
         assert_eq!(String::from_utf8_lossy(&run_use_data.stdout).trim(), "5049");
+    }
+
+    #[test]
+    fn linker_error_extractors_identify_missing_libs_and_symbols() {
+        assert_eq!(
+            extract_missing_lib("/usr/bin/ld: cannot find -lsqlite3: No such file or directory"),
+            Some("sqlite3".to_string())
+        );
+        assert_eq!(
+            extract_missing_lib("ld.lld: error: unable to find library -lzstd"),
+            Some("zstd".to_string())
+        );
+        assert_eq!(
+            extract_missing_lib("ld: library 'crypto' not found"),
+            Some("crypto".to_string())
+        );
+        assert_eq!(
+            extract_undefined_symbols("ld.lld: error: undefined symbol: sqlite3_open_v2\nld.lld: error: undefined symbol: sqlite3_close_v2"),
+            vec!["sqlite3_open_v2".to_string(), "sqlite3_close_v2".to_string()]
+        );
+        assert_eq!(
+            extract_undefined_symbols("main.o: undefined reference to `ZSTD_compress'"),
+            vec!["ZSTD_compress".to_string()]
+        );
     }
 }

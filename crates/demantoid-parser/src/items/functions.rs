@@ -275,15 +275,26 @@ impl Parser {
                         if k == "reason" {
                             reason = s;
                         } else {
-                            self.error(
-                                format!("unknown `trusted(...)` argument `{k}`; expected `reason:`"),
-                                self.tokens[self.pos.saturating_sub(1)].span,
+                            let span = self.tokens[self.pos.saturating_sub(1)].span;
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!("unknown `trusted(...)` argument `{k}`; expected `reason:`"),
+                                    span,
+                                )
+                                .with_code("P0011")
+                                .with_label("expected `reason: \"...\"`")
+                                .with_help("example: `trusted(reason: \"pointer verified non-null\") do ... end`"),
                             );
                         }
                     } else {
                         let bad_span = self.peek().span;
                         let _ = self.parse_expr()?;
-                        self.error("expected string literal for `trusted(reason: ...)`", bad_span);
+                        self.errors.push(
+                            Diagnostic::new("expected string literal for `trusted(reason: ...)`", bad_span)
+                                .with_code("P0011")
+                                .with_label("expected a quoted string explaining why this block is safe")
+                                .with_help("example: `trusted(reason: \"bounds checked before FFI call\")`"),
+                        );
                     }
                 } else if let TokenKind::StringLit(s) = self.peek_kind().clone() {
                     self.bump();
@@ -291,7 +302,15 @@ impl Parser {
                 } else {
                     let bad_span = self.peek().span;
                     let _ = self.parse_expr()?;
-                    self.error("expected string literal or `reason: \"...\"` in `trusted(...)`", bad_span);
+                    self.errors.push(
+                        Diagnostic::new(
+                            "expected string literal or `reason: \"...\"` in `trusted(...)`",
+                            bad_span,
+                        )
+                        .with_code("P0011")
+                        .with_label("expected `reason: \"...\"`")
+                        .with_help("example: `trusted(reason: \"why this FFI call is safe\") do ... end`"),
+                    );
                 }
                 if matches!(self.peek_kind(), TokenKind::Comma) {
                     self.bump();
@@ -437,7 +456,15 @@ impl Parser {
                             allocator = Some(self.parse_extern_allocator()?);
                         } else {
                             let bad = self.peek().span;
-                            self.error("expected `allocator: :libc | :dme | :custom(...)` in `consumes(...)`", bad);
+                            self.errors.push(
+                                Diagnostic::new(
+                                    "expected `allocator: :libc | :dme | :custom(...)` in `consumes(...)`",
+                                    bad,
+                                )
+                                .with_code("P0012")
+                                .with_label("invalid `consumes(...)` option")
+                                .with_help("example: `consumes(allocator: :libc) p: RawPtr`"),
+                            );
                             return Err(());
                         }
                         if matches!(self.peek_kind(), TokenKind::Comma) {
@@ -476,7 +503,13 @@ impl Parser {
                                 TokenKind::KwTrue => { self.bump(); nullable = true; }
                                 TokenKind::KwFalse => { self.bump(); nullable = false; }
                                 _ => {
-                                    self.error_here("expected `true` or `false` after `nullable:`");
+                                    let span = self.peek().span;
+                                    self.errors.push(
+                                        Diagnostic::new("expected `true` or `false` after `nullable:`", span)
+                                            .with_code("P0012")
+                                            .with_label("expected boolean literal")
+                                            .with_help("write `nullable: true` or `nullable: false`"),
+                                    );
                                     return Err(());
                                 }
                             }
@@ -487,11 +520,26 @@ impl Parser {
                                 self.bump();
                                 destructor = Some(s);
                             } else {
-                                self.error_here("expected string literal after `destructor:`");
+                                let span = self.peek().span;
+                                self.errors.push(
+                                    Diagnostic::new("expected string literal after `destructor:`", span)
+                                        .with_code("P0012")
+                                        .with_label("expected quoted C destructor symbol")
+                                        .with_help("example: `destructor: \"sqlite3_close_v2\"`"),
+                                );
                                 return Err(());
                             }
                         } else {
-                            self.error_here("unknown option in `out_owned(...)`; expected `non_null`, `on:`, `nullable:`, or `destructor:`");
+                            let span = self.peek().span;
+                            self.errors.push(
+                                Diagnostic::new(
+                                    "unknown option in `out_owned(...)`; expected `non_null`, `on:`, `nullable:`, or `destructor:`",
+                                    span,
+                                )
+                                .with_code("P0012")
+                                .with_label("unknown `out_owned(...)` option")
+                                .with_help("example: `out_owned(non_null, destructor: \"sqlite3_close_v2\") mut db: RawPtr`"),
+                            );
                             return Err(());
                         }
                         if matches!(self.peek_kind(), TokenKind::Comma) {
@@ -547,7 +595,13 @@ impl Parser {
                                 self.bump();
                                 destructor = Some(s);
                             } else {
-                                self.error_here("expected string literal after `destructor:`");
+                                let span = self.peek().span;
+                                self.errors.push(
+                                    Diagnostic::new("expected string literal after `destructor:`", span)
+                                        .with_code("P0012")
+                                        .with_label("expected quoted C destructor symbol")
+                                        .with_help("example: `destructor: \"X509_free\"`"),
+                                );
                                 return Err(());
                             }
                         } else if self.at_ident("nullable") && matches!(self.peek_at(1).kind, TokenKind::Colon) {
@@ -557,12 +611,27 @@ impl Parser {
                                 TokenKind::KwTrue => { self.bump(); nullable = true; }
                                 TokenKind::KwFalse => { self.bump(); nullable = false; }
                                 _ => {
-                                    self.error_here("expected `true` or `false` after `nullable:`");
+                                    let span = self.peek().span;
+                                    self.errors.push(
+                                        Diagnostic::new("expected `true` or `false` after `nullable:`", span)
+                                            .with_code("P0012")
+                                            .with_label("expected boolean literal")
+                                            .with_help("write `nullable: true` or `nullable: false`"),
+                                    );
                                     return Err(());
                                 }
                             }
                         } else {
-                            self.error_here("unknown option in `returns_owned(...)`; expected `allocator:`, `destructor:`, or `nullable:`");
+                            let span = self.peek().span;
+                            self.errors.push(
+                                Diagnostic::new(
+                                    "unknown option in `returns_owned(...)`; expected `allocator:`, `destructor:`, or `nullable:`",
+                                    span,
+                                )
+                                .with_code("P0012")
+                                .with_label("unknown `returns_owned(...)` option")
+                                .with_help("example: `returns_owned(allocator: :libc, nullable: true)`"),
+                            );
                             return Err(());
                         }
                         if matches!(self.peek_kind(), TokenKind::Comma) {

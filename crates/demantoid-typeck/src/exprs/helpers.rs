@@ -120,10 +120,13 @@ impl Checker {
 
     pub(crate) fn check_bool_cond(&mut self, ty: &Ty, span: Span, context: &str) {
         if !matches!(ty.base_ty(), Ty::Bool) && !ty.is_unresolved() {
-            self.errors.push(Diagnostic::new(
-                format!("{context} must be `Bool`, found `{ty:?}`"),
-                span,
-            ));
+            let got = ty.display_name();
+            self.errors.push(
+                Diagnostic::new(format!("{context} must be `Bool`, found `{got}`"), span)
+                    .with_code("T0001")
+                    .with_label(format!("expected `Bool`, found `{got}`"))
+                    .with_help("use a boolean comparison (e.g. `x != 0`, `opt.some?`, `!s.empty?`)"),
+            );
         }
     }
 
@@ -234,12 +237,22 @@ impl Checker {
                             BinOp::Rem => "%",
                             _ => "+",
                         };
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "operator `{op_str}` on `{lt:?}` expects `{pty:?}`, found `{rt:?}`"
-                            ),
-                            span,
-                        ));
+                        let lt_s = lt.display_name();
+                        let pty_s = pty.display_name();
+                        let rt_s = rt.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "operator `{op_str}` on `{lt_s}` expects `{pty_s}`, found `{rt_s}`"
+                                ),
+                                span,
+                            )
+                            .with_code("T0009")
+                            .with_label(format!("expected `{pty_s}`, found `{rt_s}`"))
+                            .with_help(format!(
+                                "convert the right-hand operand to `{pty_s}` before applying `{op_str}`"
+                            )),
+                        );
                     }
                 }
                 return sig.ret;
@@ -253,10 +266,17 @@ impl Checker {
             BinOp::Rem => "%",
             _ => "+",
         };
-        self.errors.push(Diagnostic::new(
-            format!("cannot apply `{op_str}` to incompatible types `{lt:?}` and `{rt:?}`"),
-            span,
-        ));
+        let lt_s = lt.display_name();
+        let rt_s = rt.display_name();
+        self.errors.push(
+            Diagnostic::new(
+                format!("cannot apply `{op_str}` to incompatible types `{lt_s}` and `{rt_s}`"),
+                span,
+            )
+            .with_code("T0009")
+            .with_label(format!("invalid operands `{lt_s}` {op_str} `{rt_s}`"))
+            .with_help("convert both operands to the same numeric type (e.g. `.to_i64`, `.to_f64`) or implement the operator trait"),
+        );
         lt.clone()
     }
 
@@ -289,12 +309,19 @@ impl Checker {
         if let Some(root) = Self::extract_mut_target_ident(receiver) {
             if let Some(info) = env.get(root) {
                 if info.is_immutable_param {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "cannot mutate immutable parameter `{root}` via {op_desc} (MVS rule: declare parameter as `mut {root}: String` or `take {root}: String`)"
-                        ),
-                        span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "cannot mutate immutable parameter `{root}` via {op_desc} (MVS rule: declare parameter as `mut {root}: String` or `take {root}: String`)"
+                            ),
+                            span,
+                        )
+                        .with_code("M0002")
+                        .with_label(format!("`{root}` is an immutable parameter"))
+                        .with_help(format!(
+                            "declare the parameter as `mut {root}: String` (or `take {root}: String`)"
+                        )),
+                    );
                 }
             }
         }
@@ -314,12 +341,19 @@ impl Checker {
         if let Some(root) = Self::extract_mut_target_ident(receiver) {
             if let Some(info) = env.get(root) {
                 if info.is_immutable_param {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "cannot mutate immutable parameter `{root}` via {op_desc} (MVS rule: declare parameter as `mut {root}: Array[...]` or `take {root}: Array[...]`)"
-                        ),
-                        span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "cannot mutate immutable parameter `{root}` via {op_desc} (MVS rule: declare parameter as `mut {root}: Array[...]` or `take {root}: Array[...]`)"
+                            ),
+                            span,
+                        )
+                        .with_code("M0002")
+                        .with_label(format!("`{root}` is an immutable parameter"))
+                        .with_help(format!(
+                            "declare the parameter as `mut {root}: Array[...]` (or `take {root}: Array[...]`)"
+                        )),
+                    );
                 }
             }
         }
@@ -417,12 +451,22 @@ impl Checker {
                             BinOp::Shr => ">>",
                             _ => "&",
                         };
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "operator `{op_str}` on `{lt:?}` expects `{pty:?}`, found `{rt:?}`"
-                            ),
-                            span,
-                        ));
+                        let lt_s = lt.display_name();
+                        let pty_s = pty.display_name();
+                        let rt_s = rt.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "operator `{op_str}` on `{lt_s}` expects `{pty_s}`, found `{rt_s}`"
+                                ),
+                                span,
+                            )
+                            .with_code("T0009")
+                            .with_label(format!("expected `{pty_s}`, found `{rt_s}`"))
+                            .with_help(format!(
+                                "convert the right-hand operand to `{pty_s}` before applying `{op_str}`"
+                            )),
+                        );
                     }
                 }
                 return sig.ret;
@@ -436,12 +480,19 @@ impl Checker {
             BinOp::Shr => ">>",
             _ => "&",
         };
-        self.errors.push(Diagnostic::new(
-            format!(
-                "bitwise/shift operator `{op_str}` requires integer operands, found `{lt:?}` and `{rt:?}`"
-            ),
-            span,
-        ));
+        let lt_s = lt.display_name();
+        let rt_s = rt.display_name();
+        self.errors.push(
+            Diagnostic::new(
+                format!(
+                    "bitwise/shift operator `{op_str}` requires integer operands, found `{lt_s}` and `{rt_s}`"
+                ),
+                span,
+            )
+            .with_code("T0009")
+            .with_label(format!("non-integer operands `{lt_s}` {op_str} `{rt_s}`"))
+            .with_help("convert operands to an integer type (e.g. `Int64`, `UInt64`, `UInt32`)"),
+        );
         lt.clone()
     }
 
@@ -463,12 +514,19 @@ impl Checker {
                 last.message = format!("type mismatch in compound assignment: {}", last.message);
             }
         } else if !res_ty.can_coerce_to(lhs_ty) {
-            self.errors.push(Diagnostic::new(
-                format!(
-                    "type mismatch in compound assignment: left side has `{lhs_ty:?}`, result has `{res_ty:?}`"
-                ),
-                span,
-            ));
+            let lhs_s = lhs_ty.display_name();
+            let res_s = res_ty.display_name();
+            self.errors.push(
+                Diagnostic::new(
+                    format!(
+                        "type mismatch in compound assignment: left side has `{lhs_s}`, result has `{res_s}`"
+                    ),
+                    span,
+                )
+                .with_code("T0001")
+                .with_label(format!("expected `{lhs_s}`, found `{res_s}`"))
+                .with_help(format!("convert the right-hand side to `{lhs_s}`")),
+            );
         }
     }
 

@@ -5,7 +5,7 @@ use demantoid_codegen_llvm::{TargetOs, TargetSpec};
 use demantoid_typeck::load_and_check_with_cfg;
 
 use crate::args::{resolve_target_spec, try_parse_bench_flag, try_parse_target_arg};
-use crate::util::render_errors;
+use crate::util::{cli_error, render_errors};
 
 pub(crate) fn cmd_check(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut files: Vec<String> = Vec::new();
@@ -51,7 +51,11 @@ pub(crate) fn cmd_check(args: &[String], std_root: Option<&Path>) -> ExitCode {
     }
 
     if files.is_empty() {
-        eprintln!("error: `dm check` requires at least one `.dm` file");
+        cli_error(
+            "C0002",
+            "`dm check` requires at least one `.dm` file",
+            Some("usage: `dm check <file.dm>... [--target <triple>] [--test]`"),
+        );
         return ExitCode::FAILURE;
     }
 

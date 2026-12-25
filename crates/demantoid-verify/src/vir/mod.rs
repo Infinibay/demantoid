@@ -462,20 +462,38 @@ impl<'a> VirLowerer<'a> {
             for (callee, span) in callees {
                 if callee == fn_name {
                     if !has_decreases {
-                        diagnostics.push(Diagnostic::new(
-                            format!(
-                                "recursive verified/total/spec function `{fn_name}` requires a `decreases` termination measure"
-                            ),
-                            *span,
-                        ));
+                        diagnostics.push(
+                            Diagnostic::new(
+                                format!(
+                                    "recursive verified/total/spec function `{fn_name}` requires a `decreases` termination measure"
+                                ),
+                                *span,
+                            )
+                            .with_code("V0011")
+                            .with_label(format!(
+                                "recursive call to `{fn_name}` without a `decreases` clause"
+                            ))
+                            .with_help(format!(
+                                "add `decreases <expr>` to `{fn_name}` (e.g. `decreases n`) where `<expr>` stays >= 0 and strictly decreases on each recursive call"
+                            )),
+                        );
                     }
                 } else if can_reach(&call_graph, callee, fn_name, &mut HashSet::new()) {
-                    diagnostics.push(Diagnostic::new(
-                        format!(
-                            "mutually recursive verified/total/spec cycle between `{fn_name}` and `{callee}` lacks a termination proof"
+                    diagnostics.push(
+                        Diagnostic::new(
+                            format!(
+                                "mutually recursive verified/total/spec cycle between `{fn_name}` and `{callee}` lacks a termination proof"
+                            ),
+                            *span,
+                        )
+                        .with_code("V0012")
+                        .with_label(format!(
+                            "mutual recursion cycle `{fn_name}` -> `{callee}` -> `{fn_name}`"
+                        ))
+                        .with_help(
+                            "refactor the mutual recursion into a single self-recursive function with a `decreases` measure, or into a `while` loop with `invariant` and `decreases`",
                         ),
-                        *span,
-                    ));
+                    );
                 }
             }
         }

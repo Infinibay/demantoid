@@ -3,11 +3,15 @@ use std::process::ExitCode;
 
 use demantoid_parser::parse_str;
 
-use crate::util::render_errors;
+use crate::util::{cli_error, render_errors};
 
 pub(crate) fn cmd_parse(args: &[String]) -> ExitCode {
     if args.is_empty() {
-        eprintln!("error: `dm parse` requires at least one `.dm` file");
+        cli_error(
+            "C0002",
+            "`dm parse` requires at least one `.dm` file",
+            Some("usage: `dm parse <file.dm>...`"),
+        );
         return ExitCode::FAILURE;
     }
     let mut failed = false;
@@ -31,7 +35,11 @@ pub(crate) fn cmd_parse(args: &[String]) -> ExitCode {
             },
             Err(err) => {
                 failed = true;
-                eprintln!("error: cannot read `{path}`: {err}");
+                cli_error(
+                    "C0003",
+                    &format!("cannot read `{path}`: {err}"),
+                    Some("check that the file path exists and is readable"),
+                );
             }
         }
     }

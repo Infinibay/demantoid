@@ -98,7 +98,9 @@ impl Checker {
                                         u.field
                                     ),
                                     u.span,
-                                );
+                                )
+                                .with_code("T0003")
+                                .with_label(format!("no field `@{}` on `{sname}`", u.field));
                                 if let Some(cand) = Self::closest_match(
                                     &u.field,
                                     st.field_map.keys().map(String::as_str),
@@ -186,12 +188,19 @@ impl Checker {
                 if let Some(def_expr) = default {
                     let (dty, _) = self.check_expr(def_expr, &mut env, &ctx);
                     if !dty.can_coerce_to(&rty) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "default value for parameter `{name}` has type `{dty:?}`, expected `{rty:?}`"
-                            ),
-                            def_expr.span,
-                        ));
+                        let dty_s = dty.display_name();
+                        let rty_s = rty.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "default value for parameter `{name}` has type `{dty_s}`, expected `{rty_s}`"
+                                ),
+                                def_expr.span,
+                            )
+                            .with_code("T0001")
+                            .with_label(format!("expected `{rty_s}`, found `{dty_s}`"))
+                            .with_help(format!("change the default value for `{name}` to type `{rty_s}`")),
+                        );
                     }
                 }
                 let is_immutable = *mode == ParamMode::Borrow;
@@ -232,10 +241,15 @@ impl Checker {
             && origin == Origin::LocalOwned
             && (ty.is_view() || matches!(ty.base_ty(), Ty::String | Ty::Unknown))
         {
-            self.errors.push(Diagnostic::new(
-                "cannot return second-class view derived from a local variable dropped at end of scope (MVS view escape rule); return owned `String`/struct or borrow from a parameter",
-                span,
-            ));
+            self.errors.push(
+                Diagnostic::new(
+                    "cannot return second-class view derived from a local variable dropped at end of scope (MVS view escape rule); return owned `String`/struct or borrow from a parameter",
+                    span,
+                )
+                .with_code("M0005")
+                .with_label("view derived from local variable cannot escape this function")
+                .with_help("return an owned `String` (`.to_string`) or return a view borrowed from a function parameter"),
+            );
         }
         if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) && !ty.can_coerce_to(&ctx.ret_ty) {
             self.errors.push(Self::type_mismatch_diag(
@@ -264,10 +278,15 @@ impl Checker {
         if self.depth >= MAX_TYPECK_DEPTH {
             if !self.depth_exceeded {
                 self.depth_exceeded = true;
-                self.errors.push(Diagnostic::new(
-                    format!("maximum nesting depth ({MAX_TYPECK_DEPTH}) exceeded during type checking"),
-                    stmt.span,
-                ));
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("maximum nesting depth ({MAX_TYPECK_DEPTH}) exceeded during type checking"),
+                        stmt.span,
+                    )
+                    .with_code("T0012")
+                    .with_label("statement nesting is too deep")
+                    .with_help("extract deeply nested blocks into helper functions"),
+                );
             }
             return;
         }
@@ -361,12 +380,20 @@ impl Checker {
                                     match slot_ty.base_ty() {
                                         Ty::Option(inner) => {
                                             if !val_ty.can_coerce_to(&slot_ty) {
-                                                self.errors.push(Diagnostic::new(
-                                                    format!(
-                                                        "type mismatch in `??=` for `{name}`: expected `{inner:?}` or `{slot_ty:?}`, found `{val_ty:?}`"
-                                                    ),
-                                                    value.span,
-                                                ));
+                                                let inner_s = inner.display_name();
+                                                let slot_s = slot_ty.display_name();
+                                                let val_s = val_ty.display_name();
+                                                self.errors.push(
+                                                    Diagnostic::new(
+                                                        format!(
+                                                            "type mismatch in `??=` for `{name}`: expected `{inner_s}` or `{slot_s}`, found `{val_s}`"
+                                                        ),
+                                                        value.span,
+                                                    )
+                                                    .with_code("T0001")
+                                                    .with_label(format!("expected `{inner_s}` or `{slot_s}`, found `{val_s}`"))
+                                                    .with_help(format!("provide a fallback of type `{inner_s}` or `{slot_s}`")),
+                                                );
                                             }
                                             let refined_ty = if matches!(inner.as_ref(), Ty::Unknown) {
                                                 match &val_ty {
@@ -398,19 +425,27 @@ impl Checker {
                                             );
                                         }
                                         other => {
-                                            self.errors.push(Diagnostic::new(
-                                                format!(
-                                                    "operator `??=` requires an `Option[T]` target, found `{other:?}`"
-                                                ),
-                                                lhs.span,
-                                            ));
+                                            let other_s = other.display_name();
+                                            self.errors.push(
+                                                Diagnostic::new(
+                                                    format!(
+                                                        "operator `??=` requires an `Option[T]` target, found `{other_s}`"
+                                                    ),
+                                                    lhs.span,
+                                                )
+                                                .with_code("T0008")
+                                                .with_label(format!("expected `Option[T]`, found `{other_s}`"))
+                                                .with_help("use `=` for non-optional variables, or declare this variable as `Option[T]`"),
+                                            );
                                         }
                                     }
                                 } else {
                                     let mut diag = Diagnostic::new(
                                         format!("cannot apply `??=` to undefined variable `{name}`"),
                                         lhs.span,
-                                    );
+                                    )
+                                    .with_code("T0002")
+                                    .with_label(format!("`{name}` is not defined in this scope"));
                                     if let Some(cand) =
                                         Self::closest_match(name, env.keys().map(String::as_str))
                                     {
@@ -431,21 +466,32 @@ impl Checker {
                                         match fty.base_ty() {
                                             Ty::Option(_) | Ty::Unknown | Ty::TypeParam(_) => {
                                                 if !val_ty.can_coerce_to(&fty) {
-                                                    self.errors.push(Diagnostic::new(
-                                                        format!(
-                                                            "type mismatch in `??=` for `@{field}`: expected `{fty:?}`, found `{val_ty:?}`"
-                                                        ),
-                                                        value.span,
-                                                    ));
+                                                    let fty_s = fty.display_name();
+                                                    let val_s = val_ty.display_name();
+                                                    self.errors.push(
+                                                        Diagnostic::new(
+                                                            format!(
+                                                                "type mismatch in `??=` for `@{field}`: expected `{fty_s}`, found `{val_s}`"
+                                                            ),
+                                                            value.span,
+                                                        )
+                                                        .with_code("T0001")
+                                                        .with_label(format!("expected `{fty_s}`, found `{val_s}`")),
+                                                    );
                                                 }
                                             }
                                             other => {
-                                                self.errors.push(Diagnostic::new(
-                                                    format!(
-                                                        "operator `??=` requires an `Option[T]` target, found `{other:?}`"
-                                                    ),
-                                                    lhs.span,
-                                                ));
+                                                let other_s = other.display_name();
+                                                self.errors.push(
+                                                    Diagnostic::new(
+                                                        format!(
+                                                            "operator `??=` requires an `Option[T]` target, found `{other_s}`"
+                                                        ),
+                                                        lhs.span,
+                                                    )
+                                                    .with_code("T0008")
+                                                    .with_label(format!("expected `Option[T]`, found `{other_s}`")),
+                                                );
                                             }
                                         }
                                     }
@@ -456,30 +502,46 @@ impl Checker {
                                 match lhs_ty.base_ty() {
                                     Ty::Option(_) | Ty::Unknown | Ty::TypeParam(_) => {
                                         if !val_ty.can_coerce_to(&lhs_ty) {
-                                            self.errors.push(Diagnostic::new(
-                                                format!(
-                                                    "type mismatch in `??=`: expected `{lhs_ty:?}`, found `{val_ty:?}`"
-                                                ),
-                                                value.span,
-                                            ));
+                                            let lhs_s = lhs_ty.display_name();
+                                            let val_s = val_ty.display_name();
+                                            self.errors.push(
+                                                Diagnostic::new(
+                                                    format!(
+                                                        "type mismatch in `??=`: expected `{lhs_s}`, found `{val_s}`"
+                                                    ),
+                                                    value.span,
+                                                )
+                                                .with_code("T0001")
+                                                .with_label(format!("expected `{lhs_s}`, found `{val_s}`")),
+                                            );
                                         }
                                     }
                                     other => {
-                                        self.errors.push(Diagnostic::new(
-                                            format!(
-                                                "operator `??=` requires an `Option[T]` target, found `{other:?}`"
-                                            ),
-                                            lhs.span,
-                                        ));
+                                        let other_s = other.display_name();
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "operator `??=` requires an `Option[T]` target, found `{other_s}`"
+                                                ),
+                                                lhs.span,
+                                            )
+                                            .with_code("T0008")
+                                            .with_label(format!("expected `Option[T]`, found `{other_s}`")),
+                                        );
                                     }
                                 }
                             }
                         },
                         _ => {
-                            self.errors.push(Diagnostic::new(
-                                "operator `??=` requires a single assignable target",
-                                stmt.span,
-                            ));
+                            self.errors.push(
+                                Diagnostic::new(
+                                    "operator `??=` requires a single assignable target",
+                                    stmt.span,
+                                )
+                                .with_code("T0008")
+                                .with_label("cannot use `??=` with destructuring assignment")
+                                .with_help("apply `??=` to a single variable or `@field`"),
+                            );
                         }
                     }
                     return;
@@ -489,14 +551,19 @@ impl Checker {
                     AssignTarget::Tuple(names) => {
                         if let Ty::Tuple(ts) = &val_ty {
                             if ts.len() != names.len() {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "tuple assignment arity mismatch: {} target(s) on LHS, but {} value(s) on RHS",
-                                        names.len(),
-                                        ts.len()
-                                    ),
-                                    stmt.span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "tuple assignment arity mismatch: {} target(s) on LHS, but {} value(s) on RHS",
+                                            names.len(),
+                                            ts.len()
+                                        ),
+                                        stmt.span,
+                                    )
+                                    .with_code("T0005")
+                                    .with_label(format!("expected {} target(s), found {}", ts.len(), names.len()))
+                                    .with_help("match the number of variables on the left side with the tuple elements (use `_` to ignore values)"),
+                                );
                             }
                         }
                         for (idx, name) in names.iter().enumerate() {
@@ -564,12 +631,18 @@ impl Checker {
                                 {
                                     if *op == AssignOp::Assign {
                                         if !val_ty.can_coerce_to(&fty) {
-                                            self.errors.push(Diagnostic::new(
-                                                format!(
-                                                    "type mismatch in assignment to `@{field}`: expected `{fty:?}`, found `{val_ty:?}`"
-                                                ),
-                                                value.span,
-                                            ));
+                                            let fty_s = fty.display_name();
+                                            let val_s = val_ty.display_name();
+                                            self.errors.push(
+                                                Diagnostic::new(
+                                                    format!(
+                                                        "type mismatch in assignment to `@{field}`: expected `{fty_s}`, found `{val_s}`"
+                                                    ),
+                                                    value.span,
+                                                )
+                                                .with_code("T0001")
+                                                .with_label(format!("expected `{fty_s}`, found `{val_s}`")),
+                                            );
                                         }
                                     } else {
                                         self.check_compound_assign_op(
@@ -598,12 +671,17 @@ impl Checker {
                                                 if let Some(root) = Self::extract_root_ident(base) {
                                                     if let Some(info) = env.get(root) {
                                                         if info.is_immutable_param {
-                                                            self.errors.push(Diagnostic::new(
-                                                                format!(
-                                                                    "cannot mutate immutable parameter `{root}` via index assignment (`index_set!`); declare parameter as `mut {root}`"
-                                                                ),
-                                                                lhs.span,
-                                                            ));
+                                                            self.errors.push(
+                                                                Diagnostic::new(
+                                                                    format!(
+                                                                        "cannot mutate immutable parameter `{root}` via index assignment (`index_set!`); declare parameter as `mut {root}`"
+                                                                    ),
+                                                                    lhs.span,
+                                                                )
+                                                                .with_code("M0002")
+                                                                .with_label(format!("`{root}` is an immutable parameter"))
+                                                                .with_help(format!("declare the parameter as `mut {root}`")),
+                                                            );
                                                         }
                                                     }
                                                 }
@@ -612,12 +690,19 @@ impl Checker {
                                                         && !kty.is_unresolved()
                                                         && !ity.is_unresolved()
                                                     {
-                                                        self.errors.push(Diagnostic::new(
-                                                            format!(
-                                                                "index assignment key mismatch on `{bty:?}`: expected `{kty:?}`, found `{ity:?}`"
-                                                            ),
-                                                            index.span,
-                                                        ));
+                                                        let bty_s = bty.display_name();
+                                                        let kty_s = kty.display_name();
+                                                        let ity_s = ity.display_name();
+                                                        self.errors.push(
+                                                            Diagnostic::new(
+                                                                format!(
+                                                                    "index assignment key mismatch on `{bty_s}`: expected `{kty_s}`, found `{ity_s}`"
+                                                                ),
+                                                                index.span,
+                                                            )
+                                                            .with_code("T0001")
+                                                            .with_label(format!("expected key type `{kty_s}`, found `{ity_s}`")),
+                                                        );
                                                     }
                                                 }
                                                 if let Some((_, _, vty)) = sig.params.get(1) {
@@ -625,12 +710,19 @@ impl Checker {
                                                         && !vty.is_unresolved()
                                                         && !val_ty.is_unresolved()
                                                     {
-                                                        self.errors.push(Diagnostic::new(
-                                                            format!(
-                                                                "index assignment value mismatch on `{bty:?}`: expected `{vty:?}`, found `{val_ty:?}`"
-                                                            ),
-                                                            value.span,
-                                                        ));
+                                                        let bty_s = bty.display_name();
+                                                        let vty_s = vty.display_name();
+                                                        let val_s = val_ty.display_name();
+                                                        self.errors.push(
+                                                            Diagnostic::new(
+                                                                format!(
+                                                                    "index assignment value mismatch on `{bty_s}`: expected `{vty_s}`, found `{val_s}`"
+                                                                ),
+                                                                value.span,
+                                                            )
+                                                            .with_code("T0001")
+                                                            .with_label(format!("expected value type `{vty_s}`, found `{val_s}`")),
+                                                        );
                                                     }
                                                 }
                                                 handled_index_mut = true;
@@ -642,12 +734,18 @@ impl Checker {
                                     let (lhs_ty, _) = self.check_expr(lhs, env, ctx);
                                     if *op == AssignOp::Assign {
                                         if !matches!(lhs_ty, Ty::Unknown) && !val_ty.can_coerce_to(&lhs_ty) {
-                                            self.errors.push(Diagnostic::new(
-                                                format!(
-                                                    "type mismatch in assignment: expected `{lhs_ty:?}`, found `{val_ty:?}`"
-                                                ),
-                                                value.span,
-                                            ));
+                                            let lhs_s = lhs_ty.display_name();
+                                            let val_s = val_ty.display_name();
+                                            self.errors.push(
+                                                Diagnostic::new(
+                                                    format!(
+                                                        "type mismatch in assignment: expected `{lhs_s}`, found `{val_s}`"
+                                                    ),
+                                                    value.span,
+                                                )
+                                                .with_code("T0001")
+                                                .with_label(format!("expected `{lhs_s}`, found `{val_s}`")),
+                                            );
                                         }
                                     } else {
                                         self.check_compound_assign_op(*op, &lhs_ty, &val_ty, value.span);
@@ -659,14 +757,19 @@ impl Checker {
                     AssignTarget::Multi(targets) => {
                         if let Ty::Tuple(ts) = &val_ty {
                             if ts.len() != targets.len() {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "multi-assignment arity mismatch: {} target(s) on LHS, but {} value(s) on RHS",
-                                        targets.len(),
-                                        ts.len()
-                                    ),
-                                    stmt.span,
-                                ));
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "multi-assignment arity mismatch: {} target(s) on LHS, but {} value(s) on RHS",
+                                            targets.len(),
+                                            ts.len()
+                                        ),
+                                        stmt.span,
+                                    )
+                                    .with_code("T0005")
+                                    .with_label(format!("expected {} target(s), found {}", ts.len(), targets.len()))
+                                    .with_help("ensure the number of assignment targets matches the tuple on the right-hand side"),
+                                );
                             }
                         }
                         for (idx, t) in targets.iter().enumerate() {
@@ -706,12 +809,21 @@ impl Checker {
                                     if let Some(t) = st.field_map.get(field_name) {
                                         t.clone()
                                     } else {
-                                        self.errors.push(Diagnostic::new(
+                                        let mut diag = Diagnostic::new(
                                             format!(
                                                 "unknown field `{field_name}` in struct destructuring of `{name}`"
                                             ),
                                             stmt.span,
-                                        ));
+                                        )
+                                        .with_code("T0003")
+                                        .with_label(format!("no field `{field_name}` on `{name}`"));
+                                        if let Some(cand) = Self::closest_match(
+                                            field_name,
+                                            st.field_map.keys().map(String::as_str),
+                                        ) {
+                                            diag = diag.with_help(format!("did you mean `{cand}`?"));
+                                        }
+                                        self.errors.push(diag);
                                         Ty::Unknown
                                     }
                                 } else {
@@ -740,12 +852,18 @@ impl Checker {
                             }
                         }
                         other => {
-                            self.errors.push(Diagnostic::new(
-                                format!(
-                                    "cannot destructure struct fields from non-struct type `{other:?}`"
-                                ),
-                                value.span,
-                            ));
+                            let other_s = other.display_name();
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot destructure struct fields from non-struct type `{other_s}`"
+                                    ),
+                                    value.span,
+                                )
+                                .with_code("T0011")
+                                .with_label(format!("`{other_s}` is not a struct"))
+                                .with_help("use a regular binding or tuple destructuring for non-struct values"),
+                            );
                             for (_, binding) in fields {
                                 if binding != "_" {
                                     env.insert(
@@ -792,10 +910,16 @@ impl Checker {
                         );
                         self.check_return_safety(&ty, origin, v.span, ctx);
                     } else if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) {
-                        self.errors.push(Diagnostic::new(
-                            format!("missing return value: expected `{:?}`", ctx.ret_ty),
-                            stmt.span,
-                        ));
+                        let ret_s = ctx.ret_ty.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("missing return value: expected `{ret_s}`"),
+                                stmt.span,
+                            )
+                            .with_code("T0012")
+                            .with_label(format!("expected a `{ret_s}` value after `return`"))
+                            .with_help(format!("write `return <expr>` returning a `{ret_s}`")),
+                        );
                     }
                     // After a guarded return, execution only continues when guard was NOT taken!
                     let fallthrough_narrow = if is_unless {
@@ -819,10 +943,16 @@ impl Checker {
                     );
                     self.check_return_safety(&ty, origin, v.span, ctx);
                 } else if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) {
-                    self.errors.push(Diagnostic::new(
-                        format!("missing return value: expected `{:?}`", ctx.ret_ty),
-                        stmt.span,
-                    ));
+                    let ret_s = ctx.ret_ty.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("missing return value: expected `{ret_s}`"),
+                            stmt.span,
+                        )
+                        .with_code("T0012")
+                        .with_label(format!("expected a `{ret_s}` value after `return`"))
+                        .with_help(format!("write `return <expr>` returning a `{ret_s}`")),
+                    );
                 }
             }
             StmtKind::Break { guard } | StmtKind::Next { guard } => {
@@ -832,10 +962,15 @@ impl Checker {
                     } else {
                         "next"
                     };
-                    self.errors.push(Diagnostic::new(
-                        format!("cannot use `{kw}` outside of a loop"),
-                        stmt.span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("cannot use `{kw}` outside of a loop"),
+                            stmt.span,
+                        )
+                        .with_code("T0012")
+                        .with_label(format!("`{kw}` is only valid inside `while`, `loop`, or `for`"))
+                        .with_help("use `return` to exit a function early"),
+                    );
                 }
                 if let Some(g) = guard {
                     let (cond_expr, is_unless) = match g {
@@ -925,12 +1060,18 @@ impl Checker {
             if let Some(orig_opt_ty) = existing.original_option_ty {
                 if matches!(val_ty.base_ty(), Ty::Option(_)) {
                     if !val_ty.can_coerce_to(&orig_opt_ty) {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "type mismatch in reassignment to `{name}`: expected `{orig_opt_ty:?}`, found `{val_ty:?}`"
-                            ),
-                            span,
-                        ));
+                        let exp_s = orig_opt_ty.display_name();
+                        let val_s = val_ty.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "type mismatch in reassignment to `{name}`: expected `{exp_s}`, found `{val_s}`"
+                                ),
+                                span,
+                            )
+                            .with_code("T0001")
+                            .with_label(format!("expected `{exp_s}`, found `{val_s}`")),
+                        );
                     }
                     env.insert(name.to_string(), VarInfo::new(orig_opt_ty, var_origin));
                     return;
@@ -1004,12 +1145,19 @@ impl Checker {
             if !outer_info.moved && !outer_info.ty.is_copy() {
                 if let Some(inner_info) = inner.get(name) {
                     if inner_info.moved {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "use of moved value `{name}` in loop: `{name}` is moved inside loop body without being reassigned before the next iteration"
-                            ),
-                            inner_info.moved_span.unwrap_or_default(),
-                        ));
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "use of moved value `{name}` in loop: `{name}` is moved inside loop body without being reassigned before the next iteration"
+                                ),
+                                inner_info.moved_span.unwrap_or_default(),
+                            )
+                            .with_code("M0001")
+                            .with_label(format!("`{name}` is moved here on the first iteration"))
+                            .with_help(format!(
+                                "pass `{name}.clone` inside the loop, borrow it without `take`, or reassign `{name}` before the loop repeats"
+                            )),
+                        );
                     }
                 }
             }
@@ -1320,30 +1468,48 @@ impl Checker {
         if let Some(st_name) = &ctx.self_struct {
             if let Some(st) = self.structs.get(st_name) {
                 if !st.field_map.contains_key(field) {
-                    self.errors.push(Diagnostic::new(
+                    let mut diag = Diagnostic::new(
                         format!("unknown field `@{field}` on struct `{st_name}`"),
                         span,
-                    ));
+                    )
+                    .with_code("T0003")
+                    .with_label(format!("no field `@{field}` on `{st_name}`"));
+                    if let Some(cand) = Self::closest_match(field, st.field_map.keys().map(String::as_str)) {
+                        diag = diag.with_help(format!("did you mean `@{cand}`?"));
+                    }
+                    self.errors.push(diag);
                 }
             }
         }
         if let Some(uses) = &ctx.uses_clause {
             match uses.get(field) {
                 None => {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "cannot access `@{field}` because method declares explicit `uses(...)` clause without `@{field}`"
-                        ),
-                        span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "cannot access `@{field}` because method declares explicit `uses(...)` clause without `@{field}`"
+                            ),
+                            span,
+                        )
+                        .with_code("M0002")
+                        .with_label(format!("`@{field}` is not listed in `uses(...)`"))
+                        .with_help(format!(
+                            "add `@{field}` (or `mut @{field}` for writes) to the method's `uses(...)` clause"
+                        )),
+                    );
                 }
                 Some(false) if is_write => {
-                    self.errors.push(Diagnostic::new(
-                        format!(
-                            "cannot mutate `@{field}`: declared read-only in `uses(...)`; use `uses(mut @{field})`"
-                        ),
-                        span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "cannot mutate `@{field}`: declared read-only in `uses(...)`; use `uses(mut @{field})`"
+                            ),
+                            span,
+                        )
+                        .with_code("M0002")
+                        .with_label(format!("`@{field}` is read-only in `uses(...)`"))
+                        .with_help(format!("change `@{field}` to `mut @{field}` in `uses(...)`")),
+                    );
                 }
                 _ => {}
             }

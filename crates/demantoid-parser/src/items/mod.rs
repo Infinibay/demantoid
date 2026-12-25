@@ -74,9 +74,14 @@ impl Parser {
             });
             if has_main {
                 let sp = top_level_specs[0].span;
-                self.error(
-                    "cannot mix top-level `describe` spec blocks with an explicit `def main`",
-                    sp,
+                self.errors.push(
+                    Diagnostic::new(
+                        "cannot mix top-level `describe` spec blocks with an explicit `def main`",
+                        sp,
+                    )
+                    .with_code("P0017")
+                    .with_label("top-level `describe` generates its own test entry point")
+                    .with_help("remove `def main` or move `describe` specs into a dedicated `*_spec.dm` file"),
                 );
             } else {
                 let first_span = top_level_specs.first().unwrap().span;
@@ -192,7 +197,13 @@ impl Parser {
                 span: start.merge(end),
             });
         }
-        self.error_here("expected directive");
+        let span = self.peek().span;
+        self.errors.push(
+            Diagnostic::new("expected module directive", span)
+                .with_code("P0018")
+                .with_label("unexpected token in directive position")
+                .with_help("valid directives are `no_alloc`, `import path.to.mod`, and `using ...`"),
+        );
         Err(())
     }
 
@@ -257,9 +268,46 @@ impl Parser {
                 }
             }
             _ if self.looks_like_fn_start() => ItemKind::Fn(self.parse_fn(false)?),
+            TokenKind::Ident(kw)
+                if matches!(kw.as_str(), "fn" | "function")
+                    && matches!(self.peek_at(1).kind, TokenKind::Ident(_)) =>
+            {
+                let kw = kw.clone();
+                let fn_name = match &self.peek_at(1).kind {
+                    TokenKind::Ident(n) => n.clone(),
+                    _ => "foo".to_string(),
+                };
+                let span = self.peek().span;
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("Demantoid uses `def`, not `{kw}`, to declare functions"),
+                        span,
+                    )
+                    .with_code("P0003")
+                    .with_label(format!("replace `{kw}` with `def`"))
+                    .with_help(format!("write `def {fn_name}(...) ... end`")),
+                );
+                return Err(());
+            }
             _ => {
                 let found = crate::parser::display_token(self.peek_kind());
-                self.error_here(format!("expected top-level declaration, found {found}"));
+                let span = self.peek().span;
+                let mut diag = Diagnostic::new(
+                    format!("expected top-level declaration, found {found}"),
+                    span,
+                )
+                .with_code("P0007")
+                .with_label("expected a top-level item here");
+                if let TokenKind::Ident(s) = self.peek_kind() {
+                    if s == "class" {
+                        diag = diag.with_help("Demantoid uses `struct` and `impl`, not `class`");
+                    } else if matches!(s.as_str(), "let" | "var") {
+                        diag = diag.with_help("use `const NAME: Type = value` for module constants, or place local variables inside `def`");
+                    } else {
+                        diag = diag.with_help("valid top-level items: `def`, `struct`, `enum`, `trait`, `impl`, `extend`, `const`, `type`, `extern_spec`, `module`");
+                    }
+                }
+                self.errors.push(diag);
                 return Err(());
             }
         };

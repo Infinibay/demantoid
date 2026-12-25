@@ -282,13 +282,20 @@ impl Checker {
                                 .any(|(_, _, t)| Self::ty_contains_raw_ffi_ptr(t))
                                 || Self::ty_contains_raw_ffi_ptr(&sig.ret);
                             if has_raw_ptr {
-                                self.errors.push(Diagnostic::new(
-                                    format!(
-                                        "`safe def {}` in `extern_spec(\"{}\")` cannot accept or return `RawPtr` or `CStr`",
-                                        m.name, es.lib_name
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "`safe def {}` in `extern_spec(\"{}\")` cannot accept or return `RawPtr` or `CStr`",
+                                            m.name, es.lib_name
+                                        ),
+                                        m.span,
+                                    )
+                                    .with_code("F0003")
+                                    .with_label("pointer types are forbidden in `safe def`")
+                                    .with_help(
+                                        "declare this binding as `def` (requiring `trusted(...)` at call sites) or remove `RawPtr`/`CStr` from its signature",
                                     ),
-                                    m.span,
-                                ));
+                                );
                             }
                         }
                         self.methods

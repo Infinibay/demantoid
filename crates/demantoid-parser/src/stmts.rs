@@ -197,6 +197,34 @@ impl Parser {
             return self.maybe_wrap_postfix_guard(stmt);
         }
 
+        // Helpful diagnostic for Rust/JS-style `let x = ...` or `var x = ...` local bindings
+        if matches!(self.peek_kind(), TokenKind::Ident(k) if matches!(k.as_str(), "let" | "var"))
+            && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+            && matches!(self.peek_at(2).kind, TokenKind::Eq | TokenKind::Colon)
+        {
+            let kw = match self.peek_kind() {
+                TokenKind::Ident(k) => k.clone(),
+                _ => String::new(),
+            };
+            let var_name = match &self.peek_at(1).kind {
+                TokenKind::Ident(s) => s.clone(),
+                _ => String::new(),
+            };
+            let kw_span = self.peek().span;
+            self.errors.push(
+                Diagnostic::new(
+                    format!("Demantoid does not use `{kw}` for local variables"),
+                    kw_span,
+                )
+                .with_code("P0002")
+                .with_label(format!("remove `{kw}` here"))
+                .with_help(format!(
+                    "declare local variables directly: `{var_name} = ...` or `{var_name}: Type = ...`"
+                )),
+            );
+            return Err(());
+        }
+
         // Helpful diagnostic for Rust-style `mut x: Type = expr` typed local declaration
         if matches!(self.peek_kind(), TokenKind::KwMut)
             && matches!(self.peek_at(1).kind, TokenKind::Ident(_))

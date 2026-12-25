@@ -59,8 +59,13 @@ fn main() -> ExitCode {
         }
         "lsp" => cmd_lsp(std_root),
         other => {
-            eprintln!("error: unknown subcommand `{other}`");
-            print_usage();
+            let help = match util::suggest_subcommand(other) {
+                Some(suggestion) => format!(
+                    "did you mean `dm {suggestion}`? Run `dm --help` to see all subcommands"
+                ),
+                None => "run `dm --help` to see all available subcommands".to_string(),
+            };
+            util::cli_error("C0001", &format!("unknown subcommand `{other}`"), Some(&help));
             ExitCode::FAILURE
         }
     }

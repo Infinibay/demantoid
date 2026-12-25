@@ -1012,4 +1012,39 @@ fn parser_diagnostics_use_human_token_names_and_helpful_mut_local_hint() {
     assert_eq!(errs[0].code.as_deref(), Some("P0001"));
     assert!(errs[0].message.contains("local variables do not use `mut`"), "{errs:?}");
     assert!(errs[0].helps.iter().any(|h| h.contains("x: Type = ...")), "{errs:?}");
+
+    // 3. `let x = 1` / `var x = 1` -> P0002
+    let bad_let = "def f -> Int64\n  let x = 1\n  x\nend\n";
+    let errs = parse_str(bad_let).expect_err("`let x = 1` must fail with P0002");
+    assert_eq!(errs[0].code.as_deref(), Some("P0002"));
+    assert!(errs[0].helps.iter().any(|h| h.contains("x = ...")), "{errs:?}");
+
+    // 4. `fn foo` -> P0003
+    let bad_fn = "fn foo(x: Int64) -> Int64\n  x\nend\n";
+    let errs = parse_str(bad_fn).expect_err("`fn foo` must fail with P0003");
+    assert_eq!(errs[0].code.as_deref(), Some("P0003"));
+    assert!(errs[0].helps.iter().any(|h| h.contains("def foo")), "{errs:?}");
+
+    // 5. Missing `end` -> P0004
+    let bad_end = "def f -> Int64\n  1\n";
+    let errs = parse_str(bad_end).expect_err("missing end must fail with P0004");
+    assert_eq!(errs[0].code.as_deref(), Some("P0004"));
+    assert!(!errs[0].helps.is_empty(), "{errs:?}");
+
+    // 6. Angle-bracket generics `<T>` -> P0016
+    let bad_gen = "struct Box<T>\n  v: T\nend\n";
+    let errs = parse_str(bad_gen).expect_err("`struct Box<T>` must fail with P0016");
+    assert_eq!(errs[0].code.as_deref(), Some("P0016"));
+    assert!(errs[0].helps.iter().any(|h| h.contains("struct Box[T]")), "{errs:?}");
+
+    let bad_ty_gen = "def f(a: Array<Int64>) -> Int64\n  0\nend\n";
+    let errs = parse_str(bad_ty_gen).expect_err("`Array<Int64>` must fail with P0016");
+    assert_eq!(errs[0].code.as_deref(), Some("P0016"));
+    assert!(errs[0].helps.iter().any(|h| h.contains("Array[Int64]")), "{errs:?}");
+
+    // 7. JS/TS `===` -> P0020
+    let bad_eq = "def f(a: Int64, b: Int64) -> Bool\n  a === b\nend\n";
+    let errs = parse_str(bad_eq).expect_err("`a === b` must fail with P0020");
+    assert_eq!(errs[0].code.as_deref(), Some("P0020"));
+    assert!(errs[0].helps.iter().any(|h| h.contains("replace `===` with `==`")), "{errs:?}");
 }

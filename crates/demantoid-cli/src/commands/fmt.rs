@@ -5,6 +5,8 @@ use std::process::ExitCode;
 use demantoid_ast::{FnBody, Item, ItemKind};
 use demantoid_parser::parse_str;
 
+use crate::util::cli_error;
+
 // ============================================================================
 // `dm fmt` — Canonical 2-Space Ruby-Style Formatter for `.dm`
 // ============================================================================
@@ -23,7 +25,11 @@ pub(crate) fn cmd_fmt(args: &[String]) -> ExitCode {
         }
     }
     if files.is_empty() {
-        eprintln!("error: `dm fmt` requires at least one `.dm` file");
+        cli_error(
+            "C0002",
+            "`dm fmt` requires at least one `.dm` file",
+            Some("usage: `dm fmt <file.dm>... [--check]`"),
+        );
         return ExitCode::FAILURE;
     }
 
@@ -33,7 +39,11 @@ pub(crate) fn cmd_fmt(args: &[String]) -> ExitCode {
         let src = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("error: cannot read `{path}`: {e}");
+                cli_error(
+                    "C0003",
+                    &format!("cannot read `{path}`: {e}"),
+                    Some("check that the file path exists and is readable"),
+                );
                 had_err = true;
                 continue;
             }
@@ -44,7 +54,11 @@ pub(crate) fn cmd_fmt(args: &[String]) -> ExitCode {
                 println!("DIFF {path}");
                 needs_fmt = true;
             } else if let Err(e) = fs::write(path, &formatted) {
-                eprintln!("error: cannot write `{path}`: {e}");
+                cli_error(
+                    "C0003",
+                    &format!("cannot write `{path}`: {e}"),
+                    Some("check file permissions and available disk space"),
+                );
                 had_err = true;
             } else {
                 println!("FMT  {path}");
