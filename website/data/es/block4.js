@@ -515,83 +515,133 @@ window.DEMANTOID_BLOCK4_ES = [
     level: "Avanzado",
     readMinutes: 16,
     cardSummary:
-      "Llama a bibliotecas C11 sin sobrecoste usando `extern_spec(\"lib\", link: \"...\")` con alias `as \"c_symbol\"`, bloques `trusted(reason: \"...\")` justificados, `String.as_cstr` zero-alloc, envoltorios RAII con `impl Drop`/`defer` y `dm audit --json`.",
+      "Llama a bibliotecas C11 sin sobrecoste con `extern_spec(\"lib\", allocator: ...)` y anotaciones de ownership (`safe def`, `borrows`, `consumes`, `returns_owned`), aislamiento `trusted(reason: \"...\")`, wrappers RAII (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`), callbacks `#[extern_c(no_unwind)]`, `sandbox: :process` y `dm audit --strict-ffi`.",
     summary:
-      "Demantoid aísla toda frontera FFI con C detrás de dos mecanismos auditables por máquina —`extern_spec` y `trusted(reason: \"...\")`— manteniendo interoperabilidad C11 a coste cero mediante `#[repr(C)]`, `String.as_cstr` sin asignaciones, `std.os.ffi`, enlazado `--c-src`/`-L`/`-l` y reportes TCB con `dm audit`.",
-    badges: ["extern_spec", "trusted", "std.os.ffi", "impl Drop", "dm audit --json"],
+      "Demantoid separa de forma explícita su allocator nativo (DME) de `libc` y de los allocators propios de cada biblioteca C mediante `extern_spec` con metadatos de ownership, aislamiento obligatorio en `trusted(reason: \"...\")`, wrappers RAII tipados por allocator en `std.os.ffi`, trampas deterministas en runtime, aislamiento opcional `sandbox: :process` y auditoría TCB con `dm audit --strict-ffi`.",
+    badges: ["extern_spec", "trusted", "std.os.ffi", "DME vs libc", "sandbox: :process", "dm audit --strict-ffi"],
     sections: [
       {
         id: "extern-spec-and-trusted-tcb",
-        title: "La Frontera TCB Auditable: `extern_spec` y `trusted(reason: \"...\")`",
+        title: "La Frontera TCB: `extern_spec`, Allocators (DME vs `libc`) y `trusted`",
         blocks: [
           {
             type: "concept",
-            why: "Las bibliotecas C externas viven fuera de la seguridad de memoria MVS y del verificador formal de Demantoid. Mezclar llamadas crudas a C por toda la aplicación vuelve imposibles las auditorías de seguridad.",
-            when: "Declara cada función C dentro de un bloque `extern_spec(\"namespace\", link: \"...\")` y envuelve solo el punto exacto de llamada dentro de `trusted(reason: \"...\") do ... end` (o `trusted(reason: \"...\") def`) con una justificación concreta de seguridad.",
-            how: "`as \"c_symbol\"` mapea nombres idiomáticos `?`/`!` de Demantoid hacia símbolos reales del enlazador C; `link: \"m\"` auto-enlaza `-lm` solo cuando ese módulo se importa; las cláusulas opcionales `ensures` alimentan postcondiciones de C hacia la [verificación formal](#guide/formal-verification-1)."
+            why: "Los objetos de Demantoid viven en **DME** (el allocator propio del runtime), mientras que las bibliotecas C reservan en `libc` (`malloc`/`free`) o en sus propios allocators (`sqlite3_free`, `OPENSSL_free`). Mezclar punteros entre allocators corrompe el heap, y dispersar llamadas crudas a C impide auditar la seguridad.",
+            when: "Declara cada función C dentro de `extern_spec(\"lib\", link: \"...\", allocator: :libc | :dme | :custom(free: \"...\") | :none)` especificando el ownership de parámetros y retornos. Envuelve toda llamada FFI no-`safe` dentro de `trusted(reason: \"...\") do ... end` y marca con `pub trusted def` cualquier API pública que exponga `RawPtr`.",
+            how: "`dm check` exige estar dentro de `trusted` para llamar a símbolos de `extern_spec`, salvo en funciones puras sin punteros marcadas `safe def` o en bloques `sandbox: :process` / `:wasm`. Los parámetros `consumes` aplican semántica de movimiento (`take`) y bloquean el double-free en tiempo de compilación."
           },
           {
             type: "p",
-            text: "De forma crucial, `trusted` **nunca desactiva el comprobador de tipos ni la exclusividad MVS**. Incluso dentro de un bloque `trusted`, `dm check` rechaza pasar un `String` donde se espera `ffi.CStr` y rechaza pasar `mut v` dos veces a C (`mutable aliasing violates MVS exclusive mutability`). `trusted` marca estrictamente la frontera revisada por humanos donde el código externo entra en la Base de Confianza (TCB):"
+            text: "De forma crucial, `trusted` **nunca desactiva el comprobador de tipos ni la exclusividad MVS**. Incluso dentro de un bloque `trusted`, `dm check` rechaza pasar un `String` donde se espera `ffi.CStr`, rechaza el aliasing mutable (`mut v` pasado dos veces) y rechaza volver a usar un puntero tras una llamada `consumes`."
+          },
+          {
+            type: "table",
+            headers: ["Anotación en `extern_spec`", "Significado de ownership / ABI", "Ejemplo real"],
+            rows: [
+              ["`allocator: :libc | :dme | :custom(free: \"...\") | :none`", "Declara qué allocator gestiona los recursos de la biblioteca (sellado en `specs.lock`).", "`extern_spec(\"sqlite3\", link: \"sqlite3\", allocator: :custom(free: \"sqlite3_free\"))`"],
+              ["`safe def`", "Función C pura sin `RawPtr` ni `CStr`; invocable directamente sin bloque `trusted`.", "`safe def c_abs(x: Int32) -> Int32 as \"abs\"`"],
+              ["`borrows` / `borrows_mut`", "C lee o escribe el búfer durante la llamada sin tomar ownership del puntero.", "`def memmove(borrows_mut dst: RawPtr, borrows src: RawPtr, n: Size)`"],
+              ["`consumes`", "Transfiere ownership a C (semántica *move*): reusar el argumento tras la llamada es error de compilación.", "`def c_free(consumes(allocator: :libc) ptr: RawPtr) as \"free\"`"],
+              ["`out_owned` / `returns_owned`", "C reserva y transfiere ownership al llamador (vía parámetro de salida `T**` o retorno).", "`def c_strdup(borrows s: CStr) -> returns_owned(allocator: :libc, nullable: true) RawPtr`"],
+              ["`borrows_from(p)` / `borrows_static`", "Puntero prestado ligado al tiempo de vida de `p` o estático inmortal (nunca liberar).", "`def c_errmsg(db: RawPtr) -> borrows_from(db) CStr as \"sqlite3_errmsg\"`"],
+              ["`#[extern_c(no_unwind)]`", "Atributo para callbacks Demantoid invocados desde C (`qsort`, OpenSSL ALPN, Expat); garantiza `nounwind` en LLVM.", "`#[extern_c(no_unwind)] def cmp_i32(a: RawPtr, b: RawPtr) -> Int32`"]
+            ]
           },
           {
             type: "compare",
-            leftTitle: "Cabecera C11 (`programs/c_lib_demo/counter_c.c`)",
+            leftTitle: "Cabecera C11 (`libc` + `libm`)",
             leftLang: "c",
-            leftCode: "typedef struct DmDemoVec2 {\n  double x;\n  double y;\n} DmDemoVec2;\n\ndouble vec2_dot(const DmDemoVec2 *a, const DmDemoVec2 *b);\nvoid   vec2_scale(DmDemoVec2 *v, double factor);\nDmDemoVec2 vec2_add(const DmDemoVec2 *a, const DmDemoVec2 *b);",
-            rightTitle: "`extern_spec` en Demantoid con alias `as` y auto-link",
+            leftCode: "int    abs(int x);\nsize_t strlen(const char *s);\nchar  *strdup(const char *s);\nvoid   free(void *ptr);\ndouble hypot(double x, double y);",
+            rightTitle: "`extern_spec` en Demantoid con allocators, `safe def` y ownership",
             rightLang: "dm",
-            rightCode: "#[repr(C)]\nstruct Vec2C\n  x: Float64\n  y: Float64\nend\n\nextern_spec(\"counter_c\")\n  def dot(a: Vec2C, b: Vec2C) -> Float64 as \"vec2_dot\"\n  def scale!(mut v: Vec2C, factor: Float64) as \"vec2_scale\"\n  def add_vec(a: Vec2C, b: Vec2C) -> Vec2C as \"vec2_add\"\nend\n\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
+            rightCode: "extern_spec(\"libc\", allocator: :libc)\n  safe def c_abs(x: Int32) -> Int32 as \"abs\"\n  def c_strlen(borrows s: CStr) -> Size as \"strlen\"\n  def c_strdup(borrows s: CStr) -> returns_owned(allocator: :libc, nullable: true) RawPtr as \"strdup\"\n  def c_free(consumes(allocator: :libc) ptr: RawPtr) as \"free\"\nend\n\nextern_spec(\"libm\", link: \"m\", allocator: :none)\n  safe def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
           }
         ]
       },
       {
         id: "std-os-ffi-and-raii-handles",
-        title: "`std.os.ffi`, `String.as_cstr` Zero-Alloc y Envoltorios RAII Seguros",
+        title: "`std.os.ffi`: Wrappers RAII por Allocator (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`, `CString`)",
         blocks: [
           {
             type: "concept",
-            why: "Exponer `RawPtr` en APIs públicas provoca desreferencias nulas, fugas de memoria en retornos tempranos o `try`, y errores de doble liberación. Asimismo, pasar vistas sin terminador NUL a C causa lecturas fuera de límites.",
-            when: "Usa `String.as_cstr` (O(1), 0 asignaciones) en valores `String` propios, convierte `StrView` prestados mediante `.to_string.as_cstr`, comprueba `ffi.null?(ptr)` antes de cada llamada C, lee cadenas C de forma segura con `ffi.from_cstr` y envuelve todo handle C en un struct con `impl Drop` (o `defer` para handles locales).",
-            how: "Todo `String` propio (SSO inline, `.rodata` estático, heap COW o región) mantiene un byte `\\0` final nativo. Encapsular `raw: RawPtr` en un struct con un `close!` idempotente (que asigna `@raw = ffi.null` tras liberar) llamado desde `impl Drop` garantiza cero fugas y cero double-free."
+            why: "Usar `RawPtr` directamente en código de aplicación provoca fugas en caminos de error, double-free y mezcla accidental de punteros DME con `libc::free`. Además, pasar vistas sin terminador NUL a C causa lecturas fuera de límites.",
+            when: "Usa `CAllocBuf` para búferes del heap `libc`, `DmeRawBuf` para búferes crudos en DME, `CString` para cadenas validadas sin NUL interno, `ForeignHandle` para handles opacos con destructor propio (`X509_free`, `sqlite3_close_v2`) y `OutSlot` para parámetros de salida `T**`.",
+            how: "`CAllocBuf` y `DmeRawBuf` son tipos disjuntos con `impl Drop` que nulifican `@ptr` al liberar o en `into_raw!`. `ForeignHandle.transfer_if!(ok)` soporta transferencias condicionales de ownership a C (como `SSL_CTX_add_extra_chain_cert`), desarmando `Drop` solo si C aceptó la propiedad."
+          },
+          {
+            type: "table",
+            headers: ["Tipo en `std.os.ffi`", "Allocator / Rol", "Operaciones principales"],
+            rows: [
+              ["`CAllocBuf`", "Heap `:libc` (RAII `Drop` → `Ffi.free`)", "`alloc`, `from_raw` (rechaza punteros DME), `realloc!`, `as_ptr`, `into_raw!`, `free!`"],
+              ["`DmeRawBuf`", "Heap `:dme` (RAII `Drop` → `dm_rt_dme_free`)", "`alloc`, `from_raw` (exige `dme_owns_ptr?`), `realloc!`, `usable_size`, `as_ptr`, `into_raw!`"],
+              ["`CString`", "Cadena C validada (0 bytes `\\0` internos)", "`try_new(s)` → `Result[CString, String]`, `as_cstr`, `as_str`, `len`"],
+              ["`ForeignHandle`", "Handle C con destructor `Fn(RawPtr)`", "`from_raw(ptr, dtor)`, `as_ptr`, `into_raw!`, `transfer_if!(ok)`, `close!`"],
+              ["`OutSlot`", "Contenedor inicializado en `NULL` para `T**`", "`empty`, `null?`, `get`, `set!`, `take_raw!`"]
+            ]
           },
           {
             type: "code",
             lang: "dm",
-            title: "Ejemplo FFI seguro completo: `#[repr(C)]`, auto-link `extern_spec`, `trusted`, `impl Drop` y `defer`",
+            title: "Ejemplo FFI seguro con `safe def`, `CAllocBuf`, `DmeRawBuf`, `CString` y `trusted`",
             doctest: true,
-            code: "module SafeFfiAuditDemo\n\nimport std.os.ffi\n\n#[repr(C)]\nstruct Vec2C\n  x: Float64\n  y: Float64\nend\n\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\nstruct RawBuffer\n  ptr: RawPtr\n  len: Size\nend\n\nimpl Drop for RawBuffer\n  def drop!\n    close!\n  end\nend\n\nimpl RawBuffer\n  pub def alloc(len: Size) -> RawBuffer\n    RawBuffer.new(ptr: ffi.alloc(len), len: len)\n  end\n\n  pub def valid? -> Bool = !ffi.null?(@ptr)\n\n  pub def close!\n    if !ffi.null?(@ptr)\n      ffi.free(@ptr)\n      @ptr = ffi.null\n      @len = 0_u64\n    end\n  end\nend\n\npub def vec_length(v: Vec2C) -> Float64\n  trusted(reason: \"libm hypot is pure IEEE-754 arithmetic with no pointer dereferences\") do\n    libm.c_hypot(v.x, v.y)\n  end\nend\n\ndef main -> Int64\n  v = Vec2C.new(x: 3.0, y: 4.0)\n  assert vec_length(v) == 5.0\n\n  buf = RawBuffer.alloc(64_u64)\n  defer { buf.close! }\n  assert buf.valid?\n  assert ffi.c_strlen(\"Demantoid\") == 9_u64\n  0\nend",
-            caption: "Verificado con `dm check`. Como `close!` asigna `@ptr = ffi.null`, llamar a `close!` vía `defer` seguido de `impl Drop` es 100% idempotente."
+            code: "module SafeFfiRaiiDemo\n\nimport std.os.ffi\n\nextern_spec(\"libm\", link: \"m\", allocator: :none)\n  safe def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\ndef main -> Int64\n  # 1. `safe def` sin punteros se invoca directamente sin `trusted`\n  assert libm.c_hypot(3.0, 4.0) == 5.0\n  assert ffi.c_abs(-42_i32) == 42_i32\n\n  # 2. CString rechaza bytes NUL internos; `String.as_cstr` es O(1) sin asignaciones\n  cstr = CString.try_new(\"Demantoid\").unwrap\n  assert ffi.c_strlen(cstr.as_str) == 9_u64\n\n  # 3. CAllocBuf (:libc) y DmeRawBuf (:dme) son tipos disjuntos con RAII Drop\n  cbuf = CAllocBuf.alloc(64_u64).unwrap\n  assert !ffi.dme_owns_ptr?(cbuf.as_ptr)\n\n  dbuf = DmeRawBuf.alloc(128_u64).unwrap\n  assert ffi.dme_owns_ptr?(dbuf.as_ptr)\n  trusted(reason: \"writing 4 bytes inside live 128-byte DmeRawBuf\") do\n    ffi.write_u32!(dbuf.as_ptr, 0_u64, 0xCAFE_BABE_u32)\n    assert ffi.read_u32(dbuf.as_ptr, 0_u64) == 0xCAFE_BABE_u32\n  end\n  0\nend",
+            caption: "Verificado con `dm check`. `CAllocBuf` libera en `libc` y `DmeRawBuf` libera en DME automáticamente al salir de ámbito."
           },
           {
             type: "callout",
             kind: "warning",
             title: "Nunca llames a `.as_cstr` sobre un `StrView` prestado",
-            text: "Un `StrView` puede ser una sub-vista que termina a mitad de un buffer sin byte `\\0`. `dm check` rechaza `view.as_cstr` en tiempo de compilación: materializa siempre una cadena propia mediante `view.to_string.as_cstr` (ver [Strings y Vistas](#guide/strings-and-views))."
+            text: "Un `StrView` puede ser una sub-vista que termina a mitad de un buffer sin byte `\\0`. `dm check` rechaza `view.as_cstr` en tiempo de compilación: materializa siempre una cadena propia con `view.to_string.as_cstr` o `CString.try_new(view)` (ver [Strings y Vistas](#guide/strings-and-views))."
+          }
+        ]
+      },
+      {
+        id: "callbacks-dme-hooks-and-sandbox",
+        title: "Callbacks `#[extern_c(no_unwind)]`, Hooks DME, Trampas de Runtime y `sandbox: :process`",
+        blocks: [
+          {
+            type: "concept",
+            why: "Las bibliotecas C reales invocan callbacks de vuelta a Demantoid (`qsort`, OpenSSL, Expat), aceptan hooks de allocator personalizados (`zlib`, `expat`, `sqlite3`) y, cuando procesan datos no confiables, pueden sufrir crashes (`SIGSEGV`) o bucles infinitos que no deben derribar el proceso host.",
+            when: "Anota todo callback C → Demantoid con `#[extern_c(no_unwind)]`; inyecta `dm_rt_dme_malloc`/`zalloc`/`free` dentro de `DmeScopedCTracker` para verificar cero fugas en librerías C; activa `DM_ALLOC_DEBUG=1` en pruebas; y usa `extern_spec(..., sandbox: :process)` o `ffi.run_process_sandbox` para código C no confiable.",
+            how: "El registro radix O(1) de DME (`dme_owns_ptr?`) atrapa inmediatamente cualquier `libc::free(dme_ptr)` con `[DME FFI TRAP]`, y `DM_ALLOC_DEBUG=1` activa detección de double-free, poisoning (`0xCD`/`0xDD`) y quarantine por hilo. `run_process_sandbox` aísla el worker C en un subproceso (`fork` + `pipe` + `RLIMIT_AS`/`RLIMIT_CPU` + `poll`/`SIGKILL`) y devuelve los bytes en `TaintedBytes` (copy-on-verify)."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Callback `#[extern_c(no_unwind)]`, `DmeScopedCTracker` y aislamiento con `run_process_sandbox`",
+            doctest: true,
+            code: "module CallbacksTrackerSandboxDemo\n\nimport std.os.ffi\n\n#[extern_c(no_unwind)]\ndef compare_i32(a: RawPtr, b: RawPtr) -> Int32\n  va = trusted(reason: \"qsort passes valid aligned Int32 pointers\") do\n    ffi.read_u32(a, 0_u64).to_i32\n  end\n  vb = trusted(reason: \"qsort passes valid aligned Int32 pointers\") do\n    ffi.read_u32(b, 0_u64).to_i32\n  end\n  if va < vb then -1_i32 elsif va > vb then 1_i32 else 0_i32 end\nend\n\ndef run_untrusted_parser(worker_fn: RawPtr, payload: Bytes) -> Result[Array[UInt8], String]\n  res = trusted(reason: \"worker_fn follows DmSandboxWorkerFn C ABI and executes in isolated child process\") do\n    ffi.run_process_sandbox(worker_fn, payload, 65536_u64, 500_u32, 64_u32, 1_u32)\n  end\n  match res\n    when SandboxResult::Ok(tainted, rc) then\n      return Err(\"worker returned error #{rc}\") if rc != 0_i32\n      tainted.verify_non_empty(65536)\n    when SandboxResult::Crashed    then Err(\"el worker C falló (SIGSEGV/SIGABRT); proceso padre intacto\")\n    when SandboxResult::Timeout    then Err(\"el worker C excedió el límite de tiempo y fue terminado\")\n    when SandboxResult::SpawnError then Err(\"no se pudo crear el subproceso sandbox\")\n  end\nend\n\ndef main -> Int64\n  tracker = DmeScopedCTracker.begin\n  buf = DmeRawBuf.alloc(256_u64).unwrap\n  assert tracker.live_count >= 1\n  buf.free!\n  assert tracker.finish! == 0\n  0\nend",
+            caption: "Verificado con `dm check`. `DmeScopedCTracker` contabiliza asignaciones DME reales (incluyendo hooks `dm_rt_dme_zalloc`/`malloc`/`free` usados por `zlib` o `expat`), y `run_process_sandbox` aísla fallos de memoria o timeouts de C sin comprometer el proceso padre."
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Trampas deterministas en runtime (`[DME FFI TRAP]` y `DM_ALLOC_DEBUG=1`)",
+            text: "Incluso en compilaciones `--release`, `ffi.free` verifica `dm_rt_dme_owns_ptr(ptr)` en O(1) y aborta con `[DME FFI TRAP]` si recibe un puntero de DME. Al ejecutar con `DM_ALLOC_DEBUG=1`, DME añade bitmaps anti-double-free, poisoning de memoria y quarantine FIFO por hilo para detectar corrupciones de forma determinista."
           }
         ]
       },
       {
         id: "linking-c-and-dm-audit",
-        title: "Enlazado de Código C (`--c-src`, `-L`, `-l`) y Auditoría TCB (`dm audit`)",
+        title: "Enlazado de Código C (`--c-src`, `-L`, `-l`) y Auditoría TCB (`dm audit --strict-ffi`)",
         blocks: [
           {
             type: "concept",
-            why: "Los equipos críticos en seguridad necesitan una forma determinista de compilar fuentes C junto con módulos Demantoid y verificar en CI que ningún bloque `trusted` sin revisar ni símbolo C inesperado haya entrado en una versión.",
-            when: "Pasa `--c-src <archivo.c>` para compilar y enlazar código C11 directamente con `dm build` o `dm run`, `-L <dir>` y `-l <lib>` para bibliotecas precompiladas, y ejecuta `dm audit <archivo.dm> [--json]` en CI.",
-            how: "`dm audit` recorre todo el grafo transitivo de importaciones, enumera cada símbolo `extern_spec`, biblioteca enlazada y bloque `trusted` (marcando los que omiten justificación como `<unspecified>`), y genera una huella SHA-256 determinista `specs_hash`."
+            why: "Los equipos críticos en seguridad necesitan compilar fuentes C junto con módulos Demantoid y verificar en CI que la superficie TCB esté controlada, sin fugas de `RawPtr` en APIs públicas y sellada frente a cambios no revisados.",
+            when: "Pasa `--c-src <archivo.c>` para compilar y enlazar C11 directamente con `dm build`/`dm run`, `-L <dir>` y `-l <lib>` para bibliotecas precompiladas, y ejecuta `dm audit --strict-ffi [--json]` junto con `dm verify --check-lock specs.lock` en CI.",
+            how: "`dm audit --strict-ffi` desglosa los bloques `extern_spec` (`in_process` vs `sandboxed`, con su `allocator`), las funciones `trusted def` y los bloques `trusted(...)`, falla si algún `pub def` no-`trusted` expone `RawPtr` en su firma pública, y `specs.lock` incluye un hash SHA-256 determinista sobre todos los contratos y metadatos FFI."
           },
           {
             type: "code",
             lang: "bash",
-            title: "Compilando fuentes C11 y ejecutando una auditoría TCB",
-            code: "# Compilar y ejecutar Demantoid junto con un archivo fuente C11\ndm run --c-src programs/c_lib_demo/counter_c.c programs/16_c_ffi_library.dm\n\n# Enlazar contra una biblioteca precompilada en /opt/vendor/lib\ndm build -O2 -L /opt/vendor/lib -l mycodec src/main.dm -o bin/app\n\n# Reporte TCB legible para humanos\ndm audit programs/16_c_ffi_library.dm\n\n# Reporte JSON legible por máquina para compuertas de seguridad en CI\ndm audit programs/16_c_ffi_library.dm --json"
+            title: "Enlazado C11, modo debug DME y auditoría estricta en CI",
+            code: "# Compilar y ejecutar Demantoid junto con código C11\ndm run --c-src programs/c_lib_demo/counter_c.c programs/16_c_ffi_library.dm\n\n# Ejecutar con trampas de debug DME (double-free + poisoning + quarantine)\nDM_ALLOC_DEBUG=1 dm run src/main.dm\n\n# Enlazar contra una biblioteca precompilada en /opt/vendor/lib\ndm build -O2 -L /opt/vendor/lib -l mycodec src/main.dm -o bin/app\n\n# Auditoría estricta FFI (falla si algún `pub def` no-`trusted` expone `RawPtr`)\ndm audit --strict-ffi std/os/ffi.dm\n\n# Reporte JSON para CI + verificación del sello `specs.lock`\ndm audit --strict-ffi --json src/main.dm > artifacts/tcb.json\ndm verify src/main.dm --check-lock specs/specs.lock"
           },
           {
             type: "code",
             lang: "text",
-            title: "Salida de ejemplo de `dm audit programs/16_c_ffi_library.dm`",
-            code: "TCB Audit Report for programs/16_c_ffi_library.dm (module=CFfiLibraryDemo)\n  trusted/extern TCB: 19 entries\n    - [extern_spec] counter_c::create: external C/FFI contract from `counter_c` (alias `dm_demo_counter_create`)\n    - [extern_spec] libm::c_hypot: external C/FFI contract from `libm` (alias `hypot`), link: -lm\n    - [trusted_block] Counter::open: dm_demo_counter_create allocates a DmDemoCounter with a copied C string label\n    - [trusted_block] Vec2::length: pure libm hypot on finite IEEE-754 Float64 coordinates\n  specs_hash: sha256:..."
+            title: "Salida de ejemplo de `dm audit --strict-ffi std/os/ffi.dm`",
+            code: "TCB Audit Report for std/os/ffi.dm (module=StdOsFfi)\n  verified functions: 2\n  total functions:    2\n  specs.lock hash:    dbaf50a5f8e370fd7d6b67114e200daff38c4747264cf8f7d8ead64ba8b4ee62\n  trusted/extern TCB: 80 entries\n  FFI breakdown:      in_process=34 sandboxed=0 trusted_fn=36 trusted_block=10\n    - [extern_spec] libc::ffi_c_abs: external C/FFI contract from `libc` (alias `abs`), allocator: :libc, safe\n    - [extern_spec] libc::ffi_c_strlen: external C/FFI contract from `libc` (alias `strlen`), allocator: :libc\n    - [extern_spec] dm_rt::ffi_rt_dme_free: external C/FFI contract from `dm_rt` (alias `dm_rt_dme_free`), allocator: :dme\n    - [trusted_block] CAllocBuf.free!: CAllocBuf::free! releases owned libc pointer exactly once"
           }
         ]
       }

@@ -2626,17 +2626,28 @@ window.DEMANTOID_I18N.en.stdlib = {
       "sourceFile": "std/os/ffi.dm",
       "noAlloc": false,
       "verified": true,
-      "shortDesc": "NULL-safe C FFI pointer/CStr helpers, typed raw memory access, libc wrappers, and verified alignment kernels.",
-      "summary": "Provides NULL-safe helpers for interoperating with C libraries alongside `#[repr(C)]`, `extern_spec`, and auditable `trusted(reason: \"...\")` blocks: raw allocation (`alloc`/`free`), C-string and byte-buffer conversions (`from_cstr`, `bytes_from_ptr`, `string_from_ptr`), pointer arithmetic, typed unaligned memory reads/writes, bulk `memmove!`/`memset!`, safe `libc` wrappers, and verified buffer alignment/bounds kernels.",
-      "why": "Interfacing with C ABI libraries introduces null-pointer dereferences, missing NUL terminators, misaligned buffer lengths, and memory leaks. `std.os.ffi` provides defensive primitives so wrappers can keep their `trusted` surface minimal and auditable with `dm audit`.",
-      "when": "Import `std.os.ffi` when writing Demantoid bindings over C libraries (via `extern_spec` and `#[repr(C)]`), converting owned `String.as_cstr` or C-returned `RawPtr`/`CStr` values, or manipulating C-allocated buffers paired with `defer` or `impl Drop`.",
-      "how": "Remember Demantoid's rule: call `.as_cstr` only on owned `String` (converting a `StrView` via `.to_string.as_cstr`), because `String` maintains a trailing NUL byte while `StrView` slices may not. All pointer reads/writes guard against null base pointers, and `ffi_align_size` and `ffi_offset_in_bounds?` are formally verified total kernels.",
-      "types": [],
+      "shortDesc": "Allocator-typed RAII FFI wrappers (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`, `CString`), DME leak tracking, process sandboxing, and `trusted` raw memory primitives.",
+      "summary": "Provides allocator-typed RAII wrappers (`CAllocBuf` for `libc`, `DmeRawBuf` for DME, `CString`, `ForeignHandle`, `OutSlot`), runtime allocator ownership inspection (`dme_owns_ptr?`, `DmeScopedCTracker`), process-level C sandboxing (`run_process_sandbox`, `TaintedBytes`, `SandboxResult`), safe `libc` helpers (`c_strlen`, `c_atoi`, `c_abs`, `c_getpid`, `c_memcmp`), verified alignment/bounds kernels, and `pub trusted def` raw memory primitives.",
+      "why": "Interfacing with C ABI libraries introduces allocator mismatches (`libc::free` on DME pointers or vice versa), double-frees, null-pointer dereferences, interior NUL truncation, and leaks on error paths. `std.os.ffi` separates allocator namespaces at the type level and isolates raw pointer operations behind `pub trusted def` so every boundary stays minimal and auditable with `dm audit --strict-ffi`.",
+      "when": "Import `std.os.ffi` when writing Demantoid bindings over C libraries (via `extern_spec` and `#[repr(C)]`), owning `libc` or DME raw buffers (`CAllocBuf` / `DmeRawBuf`), wrapping custom C handles (`ForeignHandle`), tracking C allocations routed through DME hooks (`DmeScopedCTracker`), or isolating untrusted C code (`run_process_sandbox`).",
+      "how": "Use `CAllocBuf` for `libc`-owned buffers and `DmeRawBuf` for DME-owned buffers so allocator mismatches are compile-time errors. Validate NUL-free C strings with `CString.try_new` (or `.to_string.as_cstr` on owned `String`), wrap custom C destructors in `ForeignHandle` (using `transfer_if!` for conditional C ownership transfer), and keep any low-level `ffi.read_*`/`write_*`/`alloc`/`free` calls inside `trusted(reason: \"...\") do ... end`.",
+      "types": [
+        "CAllocBuf",
+        "DmeRawBuf",
+        "CString",
+        "ForeignHandle",
+        "OutSlot",
+        "DmeScopedCTracker",
+        "TaintedBytes",
+        "SandboxResult"
+      ],
       "functions": [
         "ffi_align_size",
         "ffi_offset_in_bounds?",
         "null",
         "null?",
+        "dme_owns_ptr?",
+        "dme_ptr_kind",
         "from_cstr",
         "bytes_from_ptr",
         "string_from_ptr",
@@ -2646,8 +2657,6 @@ window.DEMANTOID_I18N.en.stdlib = {
         "c_strlen",
         "c_atoi",
         "c_abs",
-        "c_getpid",
-        "c_getpid",
         "c_getpid",
         "c_memcmp",
         "ptr_to_u64",
@@ -2662,43 +2671,56 @@ window.DEMANTOID_I18N.en.stdlib = {
         "write_u32!",
         "write_u64!",
         "memmove!",
-        "memset!"
+        "memset!",
+        "run_process_sandbox"
       ],
-      "typeDocs": {},
+      "typeDocs": {
+        "CAllocBuf": "Move-only RAII buffer backed by `libc` (`calloc`/`realloc`/`free`). Disjoint from `DmeRawBuf` at the type level; `from_raw` rejects null and DME-owned pointers.",
+        "DmeRawBuf": "Move-only RAII buffer backed by Demantoid's DME allocator (`dm_rt_dme_*`). Disjoint from `CAllocBuf`; supports `realloc!`, `usable_size`, and `into_raw!`.",
+        "CString": "Validated NUL-terminated string guaranteed to contain no interior `\\0` bytes (`CString.try_new`).",
+        "ForeignHandle": "Move-only RAII wrapper pairing an opaque C `RawPtr` with a custom destructor `Fn(RawPtr)`; supports `into_raw!` and `transfer_if!` for conditional ownership transfer.",
+        "OutSlot": "Null-initialized slot for C out-parameters (`T** out_ptr`) with `null?`, `get`, `set!`, and `take_raw!`.",
+        "DmeScopedCTracker": "RAII leak-checking scope (`begin`, `live_count`, `live_bytes`, `finish!`) for C libraries configured with DME allocator hooks.",
+        "TaintedBytes": "Untrusted byte buffer copied out of a sandbox (copy-on-verify); requires `verify_max_len` or `verify_non_empty` before consumption.",
+        "SandboxResult": "Typed outcome of `run_process_sandbox`: `Ok(TaintedBytes, Int32) | Crashed | Timeout | SpawnError`."
+      },
       "fnDocs": {
         "ffi_align_size": "Formally verified kernel rounding buffer size `len` up to a power-of-two alignment `align`.",
         "ffi_offset_in_bounds?": "Formally verified kernel proving `[offset, offset + elem_size)` fits within `total_len` without overflow.",
         "null": "Returns a typed null `RawPtr`.",
         "null?": "Returns `true` if `ptr` is null.",
-        "alloc": "Allocates `bytes` of raw C-heap memory (pair with `defer { ffi.free(ptr) }` or `impl Drop`).",
-        "free": "Releases memory previously allocated via `ffi.alloc` (no-op on null).",
-        "from_cstr": "Copies a NUL-terminated C string (`CStr`) into an owned Demantoid `String` (empty string if null).",
-        "bytes_from_ptr": "Copies `len` bytes starting at `ptr` into a `Bytes` buffer (empty if null).",
-        "string_from_ptr": "Copies `len` bytes starting at `ptr` into an owned `String` (empty if null).",
-        "ptr_add": "Computes `base + offset` in bytes using wrap-safe pointer-integer arithmetic.",
-        "read_u32": "Reads an unaligned host-endian `UInt32` at `base + offset` (returns `0` if `base` is null).",
-        "read_u64": "Reads an unaligned host-endian `UInt64` at `base + offset` (returns `0` if `base` is null).",
-        "write_u32!": "Writes a host-endian `UInt32` at `base + offset` (no-op if `base` is null).",
-        "write_u64!": "Writes a host-endian `UInt64` at `base + offset` (no-op if `base` is null).",
-        "memmove!": "Copies `len` bytes from `src` to `dst` safely even when regions overlap.",
-        "memset!": "Fills `len` bytes starting at `dst` with byte value `byte`.",
+        "dme_owns_ptr?": "O(1) lock-free query returning `true` when `ptr` belongs to Demantoid's DME allocator.",
+        "dme_ptr_kind": "Returns DME segment classification (`0=FOREIGN`, `1=NORMAL`, `2=HUGE_HEAD`, `3=HUGE_CONT`).",
+        "alloc": "`trusted def` allocating `bytes` of zeroed `libc` memory (prefer `CAllocBuf.alloc`).",
+        "free": "`trusted def` releasing `libc` memory; traps with `[DME FFI TRAP]` if passed a DME pointer.",
+        "from_cstr": "`trusted def` copying a NUL-terminated `CStr` into an owned `String` (empty if null).",
+        "bytes_from_ptr": "`trusted def` viewing `len` bytes starting at `ptr` (empty if null).",
+        "string_from_ptr": "`trusted def` copying `len` bytes starting at `ptr` into an owned `String` (empty if null).",
+        "ptr_add": "`trusted def` computing `base + offset` in bytes using wrap-safe pointer-integer arithmetic.",
+        "read_u32": "`trusted def` reading an unaligned host-endian `UInt32` at `base + offset` (returns `0` if null).",
+        "read_u64": "`trusted def` reading an unaligned host-endian `UInt64` at `base + offset` (returns `0` if null).",
+        "write_u32!": "`trusted def` writing a host-endian `UInt32` at `base + offset` (no-op if null).",
+        "write_u64!": "`trusted def` writing a host-endian `UInt64` at `base + offset` (no-op if null).",
+        "memmove!": "`trusted def` copying `len` bytes from `src` to `dst` safely even when regions overlap.",
+        "memset!": "`trusted def` filling `len` bytes starting at `dst` with `byte`.",
         "c_strlen": "Safe wrapper around `libc` `strlen`.",
         "c_memcmp": "Safe wrapper comparing `n` bytes of two `Bytes` views via `memcmp`.",
-        "c_getpid": "Returns the current OS process ID as `Int32`."
+        "c_getpid": "Returns the current OS process ID as `Int32`.",
+        "run_process_sandbox": "`trusted def` executing a C worker in an isolated child process with memory/CPU/timeout limits and copy-on-verify output."
       },
       "examples": [
         {
-          "title": "Bounds-Verified C Buffer Allocation with Defer Cleanup",
-          "caption": "Aligns a buffer size with `ffi_align_size`, allocates raw memory paired with `defer { ffi.free(buf) }`, verifies offsets with `ffi_offset_in_bounds?`, and reads/writes typed fields.",
-          "code": "import std.os.ffi\n\ndef demo_verified_c_buffer -> UInt64\n  total = ffi.ffi_align_size(24_u64, 8_u64)\n  buf = ffi.alloc(total)\n  return 0_u64 if ffi.null?(buf)\n  defer { ffi.free(buf) }\n\n  ffi.memset!(buf, 0_u8, total)\n  if ffi.ffi_offset_in_bounds?(0_u64, 4_u64, total) && ffi.ffi_offset_in_bounds?(8_u64, 8_u64, total)\n    ffi.write_u32!(buf, 0_u64, 0xCAFE_BABE_u32)\n    ffi.write_u64!(buf, 8_u64, 987_654_321_u64)\n  end\n  hdr = ffi.read_u32(buf, 0_u64)\n  val = ffi.read_u64(buf, 8_u64)\n  puts \"hdr=#{hdr} val=#{val} pid=#{ffi.c_getpid}\"\n  val\nend"
+          "title": "Allocator-Typed `CAllocBuf` with Verified Bounds & `trusted` Access",
+          "caption": "Allocates a `libc` buffer with `CAllocBuf.alloc` (automatic `Drop` cleanup), verifies offsets with `ffi_offset_in_bounds?`, and isolates raw pointer writes inside `trusted(reason: \"...\")`.",
+          "code": "import std.os.ffi\n\ndef demo_verified_c_buffer -> UInt64\n  total = ffi.ffi_align_size(24_u64, 8_u64)\n  match CAllocBuf.alloc(total)\n    when None then 0_u64\n    when Some(buf)\n      assert !ffi.dme_owns_ptr?(buf.as_ptr)\n      val = trusted(reason: \"offsets 0..4 and 8..16 are verified within total\") do\n        p = buf.as_ptr\n        ffi.memset!(p, 0_u8, total)\n        if ffi.ffi_offset_in_bounds?(0_u64, 4_u64, total) && ffi.ffi_offset_in_bounds?(8_u64, 8_u64, total)\n          ffi.write_u32!(p, 0_u64, 0xCAFE_BABE_u32)\n          ffi.write_u64!(p, 8_u64, 987_654_321_u64)\n        end\n        hdr = ffi.read_u32(p, 0_u64)\n        v = ffi.read_u64(p, 8_u64)\n        puts \"hdr=#{hdr} val=#{v} pid=#{ffi.c_getpid}\"\n        v\n      end\n      val\n  end\nend"
         },
         {
-          "title": "Safe RAII Wrapper Struct Over a C-Heap Buffer",
-          "caption": "Demonstrates the idiomatic Demantoid FFI pattern: wrapping `RawPtr` in a struct with `impl Drop` and copying out safely via `string_from_ptr`.",
-          "code": "import std.os.ffi\n\nstruct CScratchBuf\n  ptr: RawPtr\n  cap: UInt64\nend\n\nimpl Drop for CScratchBuf\n  def drop!\n    if !ffi.null?(@ptr)\n      ffi.free(@ptr)\n      @ptr = ffi.null\n    end\n  end\nend\n\nimpl CScratchBuf\n  pub def create(size: UInt64) -> Option[CScratchBuf]\n    aligned = ffi.ffi_align_size(size, 16_u64)\n    p = ffi.alloc(aligned)\n    return None if ffi.null?(p)\n    ffi.memset!(p, 65_u8, aligned)\n    Some(CScratchBuf.new(ptr: p, cap: aligned))\n  end\n\n  pub def preview(n: UInt64) -> String\n    take_n = if n < @cap then n else @cap end\n    ffi.string_from_ptr(@ptr, take_n)\n  end\nend\n\ndef demo_raii_c_buf\n  match CScratchBuf.create(32_u64)\n    when Some(b) then puts \"preview=#{b.preview(8_u64)} strlen=#{ffi.c_strlen(\"ok\")}\"\n    when None    then puts \"alloc failed\"\n  end\nend"
+          "title": "Disjoint `DmeRawBuf`, Validated `CString`, and `DmeScopedCTracker`",
+          "caption": "Demonstrates separating DME-owned memory (`DmeRawBuf`) from `libc` memory (`CAllocBuf`), validating NUL-free strings with `CString.try_new`, and verifying zero DME leaks with `DmeScopedCTracker`.",
+          "code": "import std.os.ffi\n\ndef demo_dme_buf_and_cstring -> Bool\n  tracker = DmeScopedCTracker.begin\n  match DmeRawBuf.alloc(64_u64)\n    when None then false\n    when Some(dbuf)\n      assert ffi.dme_owns_ptr?(dbuf.as_ptr)\n      assert dbuf.realloc!(128_u64)\n      dbuf.free!\n      match CString.try_new(\"demantoid\")\n        when Ok(cs)\n          assert cs.len == 9_u64\n          assert ffi.c_strlen(cs.as_str) == 9_u64\n          tracker.finish! == 0\n        when Err(_) then false\n      end\n  end\nend"
         }
       ],
-      "snippet": "import std.os.ffi\n\ndef demo_verified_c_buffer -> UInt64\n  total = ffi.ffi_align_size(24_u64, 8_u64)\n  buf = ffi.alloc(total)\n  return 0_u64 if ffi.null?(buf)\n  defer { ffi.free(buf) }\n\n  ffi.memset!(buf, 0_u8, total)\n  if ffi.ffi_offset_in_bounds?(0_u64, 4_u64, total) && ffi.ffi_offset_in_bounds?(8_u64, 8_u64, total)\n    ffi.write_u32!(buf, 0_u64, 0xCAFE_BABE_u32)\n    ffi.write_u64!(buf, 8_u64, 987_654_321_u64)\n  end\n  hdr = ffi.read_u32(buf, 0_u64)\n  val = ffi.read_u64(buf, 8_u64)\n  puts \"hdr=#{hdr} val=#{val} pid=#{ffi.c_getpid}\"\n  val\nend"
+      "snippet": "import std.os.ffi\n\ndef demo_verified_c_buffer -> UInt64\n  total = ffi.ffi_align_size(24_u64, 8_u64)\n  match CAllocBuf.alloc(total)\n    when None then 0_u64\n    when Some(buf)\n      assert !ffi.dme_owns_ptr?(buf.as_ptr)\n      trusted(reason: \"offsets 0..4 and 8..16 are verified within total\") do\n        p = buf.as_ptr\n        ffi.memset!(p, 0_u8, total)\n        if ffi.ffi_offset_in_bounds?(0_u64, 4_u64, total) && ffi.ffi_offset_in_bounds?(8_u64, 8_u64, total)\n          ffi.write_u32!(p, 0_u64, 0xCAFE_BABE_u32)\n          ffi.write_u64!(p, 8_u64, 987_654_321_u64)\n        end\n        ffi.read_u64(p, 8_u64)\n      end\n  end\nend"
     },
     {
       "name": "std.sync.atomic",

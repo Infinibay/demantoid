@@ -77,10 +77,10 @@ window.DEMANTOID_I18N.es.guide = {
     },
     {
       cmd: "dm audit",
-      usage: "dm audit <archivo.dm> [--json]",
-      example: "dm audit examples/06_slab_allocator_and_ffi.dm --json",
+      usage: "dm audit <archivo.dm> [--strict-ffi] [--json]",
+      example: "dm audit std/os/ffi.dm --strict-ffi --json",
       summary:
-        "Audita la Trusted Computing Base (TCB): enumera cada `trusted(reason: ...)`, símbolo `extern_spec`, biblioteca enlazada y hash SHA-256.",
+        "Audita la Trusted Computing Base (TCB): enumera cada `extern_spec` (`in_process` vs `sandboxed`, `allocator`), funciones `trusted def` y bloques `trusted(reason: ...)`, rechaza `pub def` no-`trusted` con `RawPtr` bajo `--strict-ffi` y sella `specs.lock` con SHA-256.",
       chapterSlug: "c-ffi-and-audit"
     },
     {

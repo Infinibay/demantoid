@@ -2626,17 +2626,28 @@ window.DEMANTOID_I18N.es.stdlib = {
       "sourceFile": "std/os/ffi.dm",
       "noAlloc": false,
       "verified": true,
-      "shortDesc": "Utilidades C FFI seguras frente a NULL, acceso tipado a memoria cruda, libc y kernels de alineación.",
-      "summary": "Proporciona utilidades seguras frente a NULL para interoperar con librerías C junto a `#[repr(C)]`, `extern_spec` y bloques auditables `trusted(reason: \"...\")`: reserva cruda (`alloc`/`free`), conversiones de cadenas C y bytes (`from_cstr`, `bytes_from_ptr`, `string_from_ptr`), aritmética de punteros, lecturas/escrituras tipadas, `memmove!`/`memset!`, envoltorios seguros de `libc` y kernels verificados de alineación y límites.",
-      "why": "Interactuar con la ABI de C introduce desreferencias nulas, cadenas sin terminador NUL, longitudes desalineadas y fugas de memoria. `std.os.ffi` aporta primitivas defensivas para mantener mínima y auditable la superficie `trusted` mediante `dm audit`.",
-      "when": "Importa `std.os.ffi` al escribir enlaces Demantoid sobre librerías C (con `extern_spec` y `#[repr(C)]`), convertir `String.as_cstr` o punteros `RawPtr`/`CStr` devueltos por C, o manipular búferes reservados en C junto con `defer` o `impl Drop`.",
-      "how": "Recuerda la regla de Demantoid: invoca `.as_cstr` solo sobre `String` propietario (convirtiendo `StrView` vía `.to_string.as_cstr`), ya que `String` mantiene un terminador NUL mientras un corte `StrView` puede no tenerlo. Todas las lecturas/escrituras protegen contra punteros base nulos, y `ffi_align_size` y `ffi_offset_in_bounds?` están verificados formalmente.",
-      "types": [],
+      "shortDesc": "Wrappers RAII por allocator (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`), `CString`, `DmeScopedCTracker`, `sandbox: :process` y primitivas `trusted` C FFI.",
+      "summary": "Proporciona la capa idiomática para interoperar con bibliotecas C junto a `#[repr(C)]`, `extern_spec` y `trusted(reason: \"...\")`: wrappers RAII disjuntos por allocator (`CAllocBuf` en `:libc`, `DmeRawBuf` en `:dme`, `ForeignHandle` con destructores propios, `OutSlot`, `CString`), rastreo de fugas DME (`DmeScopedCTracker`, `dme_owns_ptr?`), aislamiento por proceso (`run_process_sandbox`, `TaintedBytes`, `SandboxResult`), primitivas `trusted` de memoria cruda y kernels verificados de alineación y límites.",
+      "why": "Interactuar con la ABI de C introduce desreferencias nulas, mezcla de allocators (DME vs `libc` vs allocators propios de librerías C), cadenas sin terminador NUL y fugas en caminos de error. `std.os.ffi` separa los heaps en el sistema de tipos, atrapa cruces ilegales en O(1) (`[DME FFI TRAP]`) y mantiene auditable la superficie `trusted` con `dm audit --strict-ffi`.",
+      "when": "Importa `std.os.ffi` al escribir enlaces sobre bibliotecas C, gestionar búferes `:libc` (`CAllocBuf`) o `:dme` (`DmeRawBuf`), encapsular handles opacos (`ForeignHandle`), validar cadenas C (`CString`), auditar hooks DME (`DmeScopedCTracker`) o aislar código C no confiable (`run_process_sandbox`).",
+      "how": "Todas las funciones que manipulan `RawPtr` crudo (`alloc`, `free`, `read_*`, `write_*!`, `memmove!`, `memset!`, `from_cstr`, `bytes_from_ptr`, `string_from_ptr`) están marcadas `pub trusted def` y requieren un bloque `trusted(reason: \"...\")` en el llamador. Los wrappers RAII (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`, `CString`, `DmeScopedCTracker`) encapsulan la limpieza determinista vía `impl Drop`.",
+      "types": [
+        "CAllocBuf",
+        "DmeRawBuf",
+        "CString",
+        "ForeignHandle",
+        "OutSlot",
+        "DmeScopedCTracker",
+        "TaintedBytes",
+        "SandboxResult"
+      ],
       "functions": [
         "ffi_align_size",
         "ffi_offset_in_bounds?",
         "null",
         "null?",
+        "dme_owns_ptr?",
+        "dme_ptr_kind",
         "from_cstr",
         "bytes_from_ptr",
         "string_from_ptr",
@@ -2646,8 +2657,6 @@ window.DEMANTOID_I18N.es.stdlib = {
         "c_strlen",
         "c_atoi",
         "c_abs",
-        "c_getpid",
-        "c_getpid",
         "c_getpid",
         "c_memcmp",
         "ptr_to_u64",
@@ -2662,43 +2671,56 @@ window.DEMANTOID_I18N.es.stdlib = {
         "write_u32!",
         "write_u64!",
         "memmove!",
-        "memset!"
+        "memset!",
+        "run_process_sandbox"
       ],
-      "typeDocs": {},
+      "typeDocs": {
+        "CAllocBuf": "Búfer RAII (`impl Drop`) en el heap `libc` (`alloc`, `from_raw`, `realloc!`, `as_ptr`, `into_raw!`, `free!`). Disjunto de `DmeRawBuf`; `from_raw` rechaza punteros DME.",
+        "DmeRawBuf": "Búfer RAII (`impl Drop`) en el allocator DME (`alloc`, `from_raw`, `realloc!`, `usable_size`, `as_ptr`, `into_raw!`, `free!`).",
+        "CString": "Cadena C validada sin bytes `\\0` interiores (`try_new`, `as_cstr`, `as_str`, `len`).",
+        "ForeignHandle": "Handle RAII opaco con destructor `Fn(RawPtr)` (`from_raw`, `as_ptr`, `into_raw!`, `transfer_if!`, `close!`).",
+        "OutSlot": "Ranura inicializada en `NULL` para parámetros de salida C `T**` (`empty`, `null?`, `get`, `set!`, `take_raw!`).",
+        "DmeScopedCTracker": "Rastreador RAII de asignaciones activas en DME para bibliotecas C con hooks `dm_rt_dme_*` (`begin`, `live_count`, `live_bytes`, `finish!`).",
+        "TaintedBytes": "Bytes copiados desde un sandbox aislado (copy-on-verify) que requieren validación explícita (`verify_max_len`, `verify_non_empty`).",
+        "SandboxResult": "Resultado tipado de `run_process_sandbox`: `Ok(TaintedBytes, Int32) | Crashed | Timeout | SpawnError`."
+      },
       "fnDocs": {
         "ffi_align_size": "Kernel verificado que redondea el tamaño `len` hacia arriba a una alineación potencia de dos `align`.",
         "ffi_offset_in_bounds?": "Kernel verificado que prueba que `[offset, offset + elem_size)` cabe en `total_len` sin desbordamiento.",
         "null": "Devuelve un `RawPtr` nulo tipado.",
         "null?": "Devuelve `true` si `ptr` es nulo.",
-        "alloc": "Reserva `bytes` en el heap de C (emparejar siempre con `defer { ffi.free(ptr) }` o `impl Drop`).",
-        "free": "Libera memoria previamente reservada con `ffi.alloc` (no-op si es nulo).",
-        "from_cstr": "Copia una cadena C terminada en NUL (`CStr`) a un `String` propietario (vacío si es nulo).",
-        "bytes_from_ptr": "Copia `len` bytes desde `ptr` en un `Bytes` (vacío si es nulo).",
-        "string_from_ptr": "Copia `len` bytes desde `ptr` en un `String` propietario (vacío si es nulo).",
-        "ptr_add": "Calcula `base + offset` en bytes usando aritmética puntero-entero segura.",
-        "read_u32": "Lee un `UInt32` no alineado en endianness del host en `base + offset` (devuelve `0` si `base` es nulo).",
-        "read_u64": "Lee un `UInt64` no alineado en endianness del host en `base + offset` (devuelve `0` si `base` es nulo).",
-        "write_u32!": "Escribe un `UInt32` en endianness del host en `base + offset` (no-op si `base` es nulo).",
-        "write_u64!": "Escribe un `UInt64` en endianness del host en `base + offset` (no-op si `base` es nulo).",
-        "memmove!": "Copia `len` bytes de `src` a `dst` de forma segura incluso si las regiones se solapan.",
-        "memset!": "Rellena `len` bytes a partir de `dst` con el valor `byte`.",
+        "dme_owns_ptr?": "Consulta O(1) lock-free en el registro de segmentos DME: devuelve `true` si `p` pertenece a DME.",
+        "dme_ptr_kind": "Devuelve el tipo de segmento DME: `0=FOREIGN`, `1=NORMAL`, `2=HUGE_HEAD`, `3=HUGE_CONT`.",
+        "alloc": "`trusted`: reserva `bytes` inicializados a cero en el heap `libc` (`calloc`).",
+        "free": "`trusted`: libera un puntero de `libc` (aborta con `[DME FFI TRAP]` si `ptr` pertenece a DME).",
+        "from_cstr": "`trusted`: copia una cadena C terminada en NUL (`CStr`) a un `String` propietario (vacío si es nulo).",
+        "bytes_from_ptr": "`trusted`: construye una vista `Bytes` zero-copy de `len` bytes sobre `ptr` (el llamador garantiza la validez de `ptr`).",
+        "string_from_ptr": "`trusted`: copia `len` bytes desde `ptr` en un `String` propietario (vacío si es nulo).",
+        "ptr_add": "`trusted`: calcula `base + offset` en bytes usando aritmética puntero-entero segura.",
+        "read_u32": "`trusted`: lee un `UInt32` no alineado en endianness del host en `base + offset` (devuelve `0` si `base` es nulo).",
+        "read_u64": "`trusted`: lee un `UInt64` no alineado en endianness del host en `base + offset` (devuelve `0` si `base` es nulo).",
+        "write_u32!": "`trusted`: escribe un `UInt32` en endianness del host en `base + offset` (no-op si `base` es nulo).",
+        "write_u64!": "`trusted`: escribe un `UInt64` en endianness del host en `base + offset` (no-op si `base` es nulo).",
+        "memmove!": "`trusted`: copia `len` bytes de `src` a `dst` de forma segura incluso si las regiones se solapan.",
+        "memset!": "`trusted`: rellena `len` bytes a partir de `dst` con el valor `byte`.",
         "c_strlen": "Envoltorio seguro sobre `strlen` de `libc`.",
         "c_memcmp": "Envoltorio seguro que compara `n` bytes de dos vistas `Bytes` mediante `memcmp`.",
-        "c_getpid": "Devuelve el identificador de proceso del SO actual como `Int32`."
+        "c_getpid": "Devuelve el identificador de proceso del SO actual como `Int32`.",
+        "run_process_sandbox": "`trusted`: ejecuta un worker C en un proceso hijo aislado con límites de memoria/CPU y timeout, devolviendo `SandboxResult`."
       },
       "examples": [
         {
-          "title": "Reserva de búfer C con alineación y límites verificados + defer",
-          "caption": "Alinea el tamaño con `ffi_align_size`, reserva memoria cruda emparejada con `defer { ffi.free(buf) }`, verifica desplazamientos con `ffi_offset_in_bounds?` y lee/escribe campos tipados.",
-          "code": "import std.os.ffi\n\n# Reserva un búfer alineado con liberación garantizada y acceso verificado\ndef demo_verified_c_buffer -> UInt64\n  total = ffi.ffi_align_size(24_u64, 8_u64)\n  buf = ffi.alloc(total)\n  return 0_u64 if ffi.null?(buf)\n  defer { ffi.free(buf) }\n\n  ffi.memset!(buf, 0_u8, total)\n  if ffi.ffi_offset_in_bounds?(0_u64, 4_u64, total) && ffi.ffi_offset_in_bounds?(8_u64, 8_u64, total)\n    ffi.write_u32!(buf, 0_u64, 0xCAFE_BABE_u32)\n    ffi.write_u64!(buf, 8_u64, 987_654_321_u64)\n  end\n  hdr = ffi.read_u32(buf, 0_u64)\n  val = ffi.read_u64(buf, 8_u64)\n  puts \"cab=#{hdr} val=#{val} pid=#{ffi.c_getpid}\"\n  val\nend"
+          "title": "Búfer RAII `CAllocBuf` con alineación y límites verificados + acceso `trusted`",
+          "caption": "Alinea el tamaño con `ffi_align_size`, reserva en `libc` mediante `CAllocBuf` (con `impl Drop`), verifica desplazamientos con `ffi_offset_in_bounds?` y aísla las lecturas/escrituras crudas en `trusted(reason: \"...\")`.",
+          "code": "import std.os.ffi\n\n# Reserva un búfer `:libc` con limpieza RAII y acceso verificado dentro de `trusted`\ndef demo_verified_c_buffer -> UInt64\n  total = ffi.ffi_align_size(24_u64, 8_u64)\n  match CAllocBuf.alloc(total)\n    when None then 0_u64\n    when Some(buf) then\n      assert !ffi.dme_owns_ptr?(buf.as_ptr)\n      val = trusted(reason: \"offsets 0..4 and 8..16 are verified in bounds of live CAllocBuf\") do\n        ffi.memset!(buf.as_ptr, 0_u8, total)\n        if ffi.ffi_offset_in_bounds?(0_u64, 4_u64, total) && ffi.ffi_offset_in_bounds?(8_u64, 8_u64, total)\n          ffi.write_u32!(buf.as_ptr, 0_u64, 0xCAFE_BABE_u32)\n          ffi.write_u64!(buf.as_ptr, 8_u64, 987_654_321_u64)\n        end\n        hdr = ffi.read_u32(buf.as_ptr, 0_u64)\n        v = ffi.read_u64(buf.as_ptr, 8_u64)\n        puts \"cab=#{hdr} val=#{v} pid=#{ffi.c_getpid}\"\n        v\n      end\n      val\n  end\nend"
         },
         {
-          "title": "Envoltorio RAII seguro sobre un búfer del heap de C",
-          "caption": "Muestra el patrón idiomático FFI de Demantoid: encapsular `RawPtr` en un struct con `impl Drop` y extraer datos con `string_from_ptr`.",
-          "code": "import std.os.ffi\n\n# Encapsula un búfer del heap C con limpieza determinista RAII\nstruct CScratchBuf\n  ptr: RawPtr\n  cap: UInt64\nend\n\nimpl Drop for CScratchBuf\n  def drop!\n    if !ffi.null?(@ptr)\n      ffi.free(@ptr)\n      @ptr = ffi.null\n    end\n  end\nend\n\nimpl CScratchBuf\n  pub def create(size: UInt64) -> Option[CScratchBuf]\n    aligned = ffi.ffi_align_size(size, 16_u64)\n    p = ffi.alloc(aligned)\n    return None if ffi.null?(p)\n    ffi.memset!(p, 65_u8, aligned)\n    Some(CScratchBuf.new(ptr: p, cap: aligned))\n  end\n\n  pub def preview(n: UInt64) -> String\n    take_n = if n < @cap then n else @cap end\n    ffi.string_from_ptr(@ptr, take_n)\n  end\nend\n\ndef demo_raii_c_buf\n  match CScratchBuf.create(32_u64)\n    when Some(b) then puts \"vista=#{b.preview(8_u64)} strlen=#{ffi.c_strlen(\"ok\")}\"\n    when None    then puts \"reserva fallida\"\n  end\nend"
+          "title": "`DmeRawBuf`, `CString` y `DmeScopedCTracker` (0 fugas verificadas)",
+          "caption": "Combina `DmeRawBuf` (`:dme`), `CString` (sin NUL interno) y `DmeScopedCTracker` para comprobar que las asignaciones DME se liberan por completo.",
+          "code": "import std.os.ffi\n\ndef demo_dme_buf_and_tracker\n  cstr = CString.try_new(\"ok\").unwrap\n  tracker = DmeScopedCTracker.begin\n  match DmeRawBuf.alloc(32_u64)\n    when Some(b) then\n      assert ffi.dme_owns_ptr?(b.as_ptr)\n      preview = trusted(reason: \"filling and reading 8 bytes inside live 32-byte DmeRawBuf\") do\n        ffi.memset!(b.as_ptr, 65_u8, 32_u64)\n        ffi.string_from_ptr(b.as_ptr, 8_u64)\n      end\n      puts \"vista=#{preview} strlen=#{ffi.c_strlen(cstr.as_str)}\"\n      b.free!\n    when None then puts \"reserva fallida\"\n  end\n  assert tracker.finish! == 0\nend"
         }
       ],
-      "snippet": "import std.os.ffi\n\n# Reserva un búfer alineado con liberación garantizada y acceso verificado\ndef demo_verified_c_buffer -> UInt64\n  total = ffi.ffi_align_size(24_u64, 8_u64)\n  buf = ffi.alloc(total)\n  return 0_u64 if ffi.null?(buf)\n  defer { ffi.free(buf) }\n\n  ffi.memset!(buf, 0_u8, total)\n  if ffi.ffi_offset_in_bounds?(0_u64, 4_u64, total) && ffi.ffi_offset_in_bounds?(8_u64, 8_u64, total)\n    ffi.write_u32!(buf, 0_u64, 0xCAFE_BABE_u32)\n    ffi.write_u64!(buf, 8_u64, 987_654_321_u64)\n  end\n  hdr = ffi.read_u32(buf, 0_u64)\n  val = ffi.read_u64(buf, 8_u64)\n  puts \"cab=#{hdr} val=#{val} pid=#{ffi.c_getpid}\"\n  val\nend"
+      "snippet": "import std.os.ffi\n\n# Reserva un búfer `:libc` con limpieza RAII y acceso verificado dentro de `trusted`\ndef demo_verified_c_buffer -> UInt64\n  total = ffi.ffi_align_size(24_u64, 8_u64)\n  match CAllocBuf.alloc(total)\n    when None then 0_u64\n    when Some(buf) then\n      assert !ffi.dme_owns_ptr?(buf.as_ptr)\n      trusted(reason: \"offsets 0..4 and 8..16 are verified in bounds of live CAllocBuf\") do\n        ffi.memset!(buf.as_ptr, 0_u8, total)\n        if ffi.ffi_offset_in_bounds?(0_u64, 4_u64, total) && ffi.ffi_offset_in_bounds?(8_u64, 8_u64, total)\n          ffi.write_u32!(buf.as_ptr, 0_u64, 0xCAFE_BABE_u32)\n          ffi.write_u64!(buf.as_ptr, 8_u64, 987_654_321_u64)\n        end\n        ffi.read_u64(buf.as_ptr, 8_u64)\n      end\n  end\nend"
     },
     {
       "name": "std.sync.atomic",
