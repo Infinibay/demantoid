@@ -276,7 +276,8 @@ window.DEMANTOID_I18N.es.stdlib = {
         "expect_opt",
         "expect_res",
         "run_specs!",
-        "describe"
+        "describe",
+        "expect_snapshot!"
       ],
       "typeDocs": {
         "Matcher": "Trait genérico extensible (`matches?`, `failure_message`, `negated_failure_message`) para predicados de prueba personalizados.",
@@ -298,6 +299,7 @@ window.DEMANTOID_I18N.es.stdlib = {
         "ne!": "Comprueba que `actual` sea distinto de `unexpected`.",
         "approx!": "Comprueba que dos `Float64` no sean NaN y difieran como máximo en `eps`.",
         "ok!": "Extrae el valor `Ok(v)` de `Result[T, E]` o aborta mostrando el error formateado.",
+        "expect_snapshot!": "Compara `actual` contra `__snapshots__/<name>.snap`; crea o actualiza el archivo cuando `DM_UPDATE_SNAPSHOTS=1` (`dm test --update-snapshots`) está activo.",
         "err!": "Extrae el valor `Err(e)` de `Result[T, E]` o aborta si el resultado fue `Ok`.",
         "some!": "Extrae el valor de `Option[T]` si es `Some(v)` o aborta si es `None`.",
         "none!": "Comprueba que un `Option[T]` sea `None`.",
@@ -2580,6 +2582,16 @@ window.DEMANTOID_I18N.es.stdlib = {
         "level_name",
         "should_emit?",
         "field",
+        "kv",
+        "default_logger",
+        "debug!",
+        "info!",
+        "warn!",
+        "error!",
+        "debug_kv!",
+        "info_kv!",
+        "warn_kv!",
+        "error_kv!",
         "write_entry!",
         "write_entry_fields!"
       ],
@@ -2594,6 +2606,10 @@ window.DEMANTOID_I18N.es.stdlib = {
         "level_name": "Función total que devuelve la etiqueta canónica en mayúsculas (`\"DEBUG\"`, `\"INFO\"`, `\"WARN\"`, `\"ERROR\"`).",
         "should_emit?": "Devuelve `true` si un mensaje de nivel `lvl` debe emitirse bajo el umbral `min_lvl`.",
         "field": "Construye un par estructurado clave-valor `LogField`.",
+        "kv": "Alias conciso de `field(key, value)` para entradas de log estructuradas.",
+        "default_logger": "Construye el logger por defecto leyendo `DM_LOG` (`debug|info|warn|error`) y `DM_LOG_FORMAT=json`.",
+        "info!": "Emite un mensaje `Info` usando `default_logger` (existen también `debug!`, `warn!` y `error!`).",
+        "info_kv!": "Emite un mensaje `Info` con `Array[LogField]` usando `default_logger` (existen también `debug_kv!`, `warn_kv!` y `error_kv!`).",
         "write_entry!": "Formatea y escribe una línea de log (si cumple `logger.min_level`) en cualquier destino `W: Writer`.",
         "write_entry_fields!": "Formatea y escribe una línea estructurada con metadatos `LogField` en cualquier destino `W: Writer`.",
         "Logger#new": "Crea un `Logger` en modo texto con nombre `name` y nivel por defecto `Info`.",
@@ -2881,7 +2897,8 @@ window.DEMANTOID_I18N.es.stdlib = {
       ],
       "functions": [
         "spsc_next",
-        "spsc_len"
+        "spsc_len",
+        "select_first"
       ],
       "typeDocs": {
         "Channel": "Canal MPMC genérico seguro entre hilos (`Channel[T]`) con contrapresión acotada, modo no acotado y vaciado limpio al cerrar.",
@@ -2898,6 +2915,8 @@ window.DEMANTOID_I18N.es.stdlib = {
         "Channel#try_send!": "Intenta encolar `v` sin bloquear, devolviendo `Err(IoError)` si está lleno o cerrado.",
         "Channel#recv!": "Bloquea hasta recibir un elemento devolviendo `Some(v)`, o `None` cuando el canal se cierra y vacía por completo.",
         "Channel#try_recv!": "Recepción no bloqueante que devuelve `Some(v)` si hay datos disponibles o `None` si está vacío.",
+        "Channel#recv_timeout!": "Recepción bloqueante con límite de tiempo en milisegundos (`Option[T]`).",
+        "select_first": "Espera sobre dos canales `a` y `b` devolviendo el primer elemento disponible antes de `timeout_ms` (o `None`).",
         "Channel#close!": "Marca el canal como cerrado y despierta a emisores y receptores bloqueados para drenar los elementos pendientes.",
         "ChannelI64#bounded": "Crea un canal `Int64` acotado respaldado por pthread nativo con capacidad `cap`.",
         "ChannelStr#send!": "Envía un `StrView` al canal nativo de cadenas, copiándolo en la cola interna.",
@@ -3001,7 +3020,8 @@ window.DEMANTOID_I18N.es.stdlib = {
         "max_i64_with_threads",
         "max_i64",
         "scale_f64_with_threads!",
-        "scale_f64!"
+        "scale_f64!",
+        "try_map"
       ],
       "typeDocs": {},
       "fnDocs": {
@@ -3017,7 +3037,8 @@ window.DEMANTOID_I18N.es.stdlib = {
         "min_i64": "Encuentra el elemento mínimo de un `Array[Int64]` en paralelo, devolviendo `None` si está vacío.",
         "max_i64": "Encuentra el elemento máximo de un `Array[Int64]` en paralelo, devolviendo `None` si está vacío.",
         "scale_f64!": "Multiplica cada elemento de `mut arr` por `factor` en sitio usando trabajadores paralelos.",
-        "scale_f64_with_threads!": "Escala `mut arr` en sitio por `factor` usando explícitamente `req_threads` hilos."
+        "scale_f64_with_threads!": "Escala `mut arr` en sitio por `factor` usando explícitamente `req_threads` hilos.",
+        "try_map": "Aplica `f: Fn(T) -> Result[U, E]` sobre un arreglo propagando el primer `Err(e)`."
       },
       "examples": [
         {
@@ -3700,6 +3721,7 @@ window.DEMANTOID_I18N.es.stdlib = {
         "HttpClient",
         "HttpRouteMatch",
         "HttpRouter",
+        "StatefulRouter",
         "HttpServer",
         "HttpsServer"
       ],
@@ -3747,12 +3769,14 @@ window.DEMANTOID_I18N.es.stdlib = {
         "strip_redirect_headers!",
         "get",
         "post",
+        "get_json",
         "serve_connection!"
       ],
       "typeDocs": {
         "HttpReqLine": "`view struct` sin copias con vistas prestadas `method`, `target` y `version` de una línea de solicitud HTTP.",
         "HttpHeader": "Par propio `(name, value)` que representa una cabecera HTTP individual.",
-        "HttpHeaders": "Colección de cabeceras HTTP indexada en O(1) insensible a mayúsculas, con soporte multivalor y mutación verificada anti-CRLF (`set_checked!`).",
+        "HttpHeaders": "Colección de cabeceras HTTP indexada en O(1) insensible a mayúsculas (`get_opt`), con soporte multivalor y mutación verificada anti-CRLF (`set_checked!`).",
+        "StatefulRouter": "Router HTTP genérico `StatefulRouter[S]` que pasa estado de aplicación `S` a cada handler `Fn(HttpRequest, S) -> HttpResponse` y middleware, con soporte de parámetros `:id` (`req.param_opt`), `HEAD -> GET` y `405 Allow`.",
         "MultipartPart": "Campo o archivo subido parseado desde un cuerpo `multipart/form-data`.",
         "MultipartBuilder": "Constructor seguro para datos binarios de cuerpos `multipart/form-data` RFC 7578 con campos y archivos.",
         "SseEvent": "Evento Server-Sent Events (`text/event-stream`) con tipo `event`, `id`, `retry_ms` y carga `data` opcionales.",
@@ -3924,7 +3948,11 @@ window.DEMANTOID_I18N.es.stdlib = {
         "ValueArena#object_get": "Realiza una búsqueda O(1) de `key` en el objeto `id` y devuelve `Option[Int64]`.",
         "ValueArena#object_has?": "Devuelve `true` si el objeto `id` contiene la clave `key`.",
         "ValueArena#object_keys": "Devuelve la lista ordenada de claves presentes en el objeto `id`.",
-        "ValueArena#path": "Recorre una ruta separada por puntos (p. ej. `\"db.replicas.0\"`) desde `id` y devuelve el ID destino."
+        "ValueArena#path": "Recorre una ruta separada por puntos (p. ej. `\"db.replicas.0\"`) desde `id` y devuelve el ID destino.",
+        "ValueArena#len": "Alias de `ValueArena#size`: devuelve el número total de nodos en la arena.",
+        "ValueArena#null?": "Alias idiomático de `ValueArena#is_null?`.",
+        "ValueArena#obj_set_str!": "Crea un nodo de texto y lo asigna a `key` en el objeto `obj_id` (existen también `obj_set_int!`, `obj_set_float!`, `obj_set_bool!`, `obj_set_null!`).",
+        "ValueArena#obj_get_str": "Lee `key` del objeto `obj_id` como `Option[String]` (existen también `obj_get_int`, `obj_get_float`, `obj_get_bool`)."
       },
       "examples": [
         {

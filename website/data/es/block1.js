@@ -85,7 +85,7 @@ window.DEMANTOID_BLOCK1_ES = [
         blocks: [
           {
             type: "p",
-            text: "Los literales numéricos admiten separadores visuales `_`, cuatro bases enteras (`10_000`, `0xFF_u8`, `0b1010_u64`, `0o755`), notación científica (`1.5e-6_f64`) y sufijos de ancho explícito (`_i8`..`_i128`, `_u8`..`_u128`, `_f16`, `_bf16`, `_f32`, `_f64`). Los enteros sin sufijo infieren `Int64` y los flotantes sin sufijo infieren `Float64`."
+            text: "Los literales numéricos admiten separadores visuales `_`, cuatro bases enteras (`10_000`, `0xFF_u8`, `0b1010_u64`, `0o755`), notación científica (`1.5e-6_f64`) y sufijos de ancho explícito (`_i8`..`_i128`, `_u8`..`_u128`, `_f16`, `_bf16`, `_f32`, `_f64`). Los literales sin sufijo utilizan **inferencia bidireccional**: adoptan el tipo esperado en declaraciones (`energia: UInt64 = 100`), comparaciones (`energia > 0`), aritmética (`energia -= 10`) y argumentos sin necesidad de sufijos repetitivos; sin contexto esperado, los enteros toman `Int64` y los flotantes `Float64`. Entre variables ya tipadas, las conversiones `Float <-> Int` son siempre explícitas."
           },
           {
             type: "callout",
@@ -206,7 +206,7 @@ window.DEMANTOID_BLOCK1_ES = [
             type: "list",
             ordered: false,
             items: [
-              "**Condición de enlace `if v = opt`:** desenvuelve un `Option[T]` (`T?`) directamente en `v: T` dentro de la rama `if` sin escribir un `match` completo.",
+              "**Condiciones de enlace `if v = opt` / `if Some(x) = opt` / `if Ok(v) = res`:** desenvuelven un `Option[T]` o `Result[T, E]` directamente dentro de la rama `if` sin escribir un `match` completo.",
               "**Operador ternario:** `cond ? expr_si : expr_no` para expresiones concisas en línea.",
               "**Comparaciones encadenadas:** `0 <= x <= 8` y `100 <= code <= 599` se desazucaran a `(lo <= x) && (x <= hi)` sin evaluar `x` dos veces.",
               "**Operadores de pertenencia:** `x in 0..9`, `port not in (3306, 5432)`, `port !in 0..1023`, `\"bar\" in \"foobar\"` y `clave in map`."
@@ -255,7 +255,7 @@ window.DEMANTOID_BLOCK1_ES = [
         blocks: [
           {
             type: "p",
-            text: "Demantoid ofrece `while cond ... end` para bucles condicionales y `for pat in iterable ... end` para iteración sin overhead sobre rangos, `Array[T]`, `FixedArray[T, N]`, `StrView`/`Bytes`, `Map[K, V]` (`for (k, v) in map`) y cualquier tipo que implemente `Iterator[T]` o `Enumerable[T]` ([Cap. 2.5](#guide/generics-traits-extend)). Dentro de cualquier bucle, `break` sale del bucle y `next` pasa a la siguiente iteración."
+            text: "Demantoid ofrece `while cond ... end` (incluyendo enlaces por patrón `while Some(x) = iter.next! ... end`) y `for pat in iterable ... end` para iteración sin overhead sobre rangos, `Array[T]`, `FixedArray[T, N]`, `StrView`/`Bytes`, `Map[K, V]` (`for (k, v) in map`) y cualquier tipo que implemente `Iterator[T]` o `Enumerable[T]` ([Cap. 2.5](#guide/generics-traits-extend)). Dentro de cualquier bucle, `break` sale del bucle y `next` pasa a la siguiente iteración."
           },
           {
             type: "p",
@@ -594,7 +594,7 @@ window.DEMANTOID_BLOCK1_ES = [
           },
           {
             type: "p",
-            text: "Al no existir GC en Demantoid, los valores `Fn(...)` son **punteros a función no capturantes**. Si intentas capturar una variable local externa dentro de una lambda `Fn(...)`, `dm check` lo rechaza estáticamente, guiándote a pasar el estado como parámetro explícito o a usar un bloque inline zero-GC:"
+            text: "Al no existir GC en Demantoid, las lambdas que **escapan** de su ámbito (almacenadas en structs o pasadas como `Fn(...)`) son punteros a función no capturantes. En cambio, las lambdas pasadas directamente a métodos iteradores no-escapantes (`map`, `filter`, `select`, `reject`, `each`, `find`, `any?`, `all?`, `reduce`, `sort_by`) admiten **capturas de solo lectura ligadas al ámbito** (`nums.filter(|x| x > threshold)`), sin asignar en el heap. Si intentas capturar una variable local en una lambda `Fn(...)` escapante, `dm check` lo rechaza con `T0012`:"
           },
           {
             type: "compare",

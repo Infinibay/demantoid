@@ -275,6 +275,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         "expect_str",
         "expect_opt",
         "expect_res",
+        "expect_snapshot!",
         "run_specs!",
         "describe"
       ],
@@ -2580,6 +2581,13 @@ window.DEMANTOID_I18N.en.stdlib = {
         "level_name",
         "should_emit?",
         "field",
+        "info!",
+        "warn!",
+        "error!",
+        "debug!",
+        "info_kv!",
+        "warn_kv!",
+        "error_kv!",
         "write_entry!",
         "write_entry_fields!"
       ],
@@ -2594,6 +2602,13 @@ window.DEMANTOID_I18N.en.stdlib = {
         "level_name": "Total function returning the canonical uppercase label (`\"DEBUG\"`, `\"INFO\"`, `\"WARN\"`, `\"ERROR\"`).",
         "should_emit?": "Returns `true` if a message at `lvl` should be emitted under threshold `min_lvl`.",
         "field": "Constructs a structured `LogField` key-value pair.",
+        "info!": "Emits an `Info`-level log message directly via the default logger.",
+        "warn!": "Emits a `Warn`-level log message directly via the default logger.",
+        "error!": "Emits an `Error`-level log message directly via the default logger.",
+        "debug!": "Emits a `Debug`-level log message directly via the default logger.",
+        "info_kv!": "Emits an `Info`-level structured log entry with inline key-value pairs.",
+        "warn_kv!": "Emits a `Warn`-level structured log entry with inline key-value pairs.",
+        "error_kv!": "Emits an `Error`-level structured log entry with inline key-value pairs.",
         "write_entry!": "Formats and writes a log line (if enabled by `logger.min_level`) to any `W: Writer` sink.",
         "write_entry_fields!": "Formats and writes a structured log line with `LogField` metadata to any `W: Writer` sink.",
         "Logger#new": "Creates a text-mode `Logger` with component `name` and default level `Info`.",
@@ -2881,7 +2896,8 @@ window.DEMANTOID_I18N.en.stdlib = {
       ],
       "functions": [
         "spsc_next",
-        "spsc_len"
+        "spsc_len",
+        "select_first"
       ],
       "typeDocs": {
         "Channel": "Generic thread-safe MPMC channel (`Channel[T]`) supporting bounded backpressure, unbounded queuing, and clean `close!` draining.",
@@ -2898,6 +2914,8 @@ window.DEMANTOID_I18N.en.stdlib = {
         "Channel#try_send!": "Attempts to enqueue `v` without blocking, returning `Err(IoError)` if full or closed.",
         "Channel#recv!": "Blocks until an item arrives and returns `Some(v)`, or `None` once closed and fully drained.",
         "Channel#try_recv!": "Non-blocking receive returning `Some(v)` if available, or `None` if currently empty.",
+        "Channel#recv_timeout!": "Blocks up to `timeout_ms` milliseconds waiting for an item, returning `Some(v)` or `None` on timeout/close.",
+        "select_first": "Polls two channels (`a`, `b`) up to `timeout_ms` and returns the first ready message with its channel index.",
         "Channel#close!": "Marks the channel closed and wakes all blocked senders and receivers so consumers drain remaining items cleanly.",
         "ChannelI64#bounded": "Creates a native pthread-backed bounded `Int64` channel with capacity `cap`.",
         "ChannelStr#send!": "Sends a `StrView` into the native string channel, copying it into the queue.",
@@ -3001,7 +3019,8 @@ window.DEMANTOID_I18N.en.stdlib = {
         "max_i64_with_threads",
         "max_i64",
         "scale_f64_with_threads!",
-        "scale_f64!"
+        "scale_f64!",
+        "try_map"
       ],
       "typeDocs": {},
       "fnDocs": {
@@ -3017,7 +3036,8 @@ window.DEMANTOID_I18N.en.stdlib = {
         "min_i64": "Finds the minimum element of an `Array[Int64]` in parallel, returning `None` for an empty array.",
         "max_i64": "Finds the maximum element of an `Array[Int64]` in parallel, returning `None` for an empty array.",
         "scale_f64!": "Multiplies every element of `mut arr` by `factor` in place across parallel workers.",
-        "scale_f64_with_threads!": "Scales `mut arr` in place by `factor` using an explicit `req_threads` fan-out."
+        "scale_f64_with_threads!": "Scales `mut arr` in place by `factor` using an explicit `req_threads` fan-out.",
+        "try_map": "Maps a fallible function `Fn(T) -> Result[U, E]` across `Array[T]` in parallel, returning `Ok(Array[U])` or the first `Err(E)`."
       },
       "examples": [
         {
@@ -3700,6 +3720,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         "HttpClient",
         "HttpRouteMatch",
         "HttpRouter",
+        "StatefulRouter",
         "HttpServer",
         "HttpsServer"
       ],
@@ -3746,6 +3767,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         "write_response_to!",
         "strip_redirect_headers!",
         "get",
+        "get_json",
         "post",
         "serve_connection!"
       ],
@@ -3763,6 +3785,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         "HttpClient": "High-level HTTP/HTTPS client supporting timeouts, safe redirects, default headers, custom `TlsConfig`, automatic gzip/deflate, and multipart uploads.",
         "HttpRouteMatch": "Result of matching a method and path against `HttpRouter`, carrying extracted `:param` and `*wild` values.",
         "HttpRouter": "First-class HTTP router supporting `:param`/`*wild` patterns, closure handlers (`get!`, `post!`, etc.), `use_before!`/`use_after!` middleware, `405 Allow`, and `HEAD` fallback.",
+        "StatefulRouter": "Generic `StatefulRouter[S]` passing typed application state `S` into every route handler (`Fn(HttpRequest, S) -> HttpResponse`) and middleware cleanly under MVS.",
         "HttpServer": "RAII HTTP/1.1 server over `TcpListener` supporting single-shot, bounded, concurrent, and `serve_until!` graceful shutdown loops.",
         "HttpsServer": "RAII HTTPS server combining `TcpListener` with a shared `TlsAcceptor` (`SSL_CTX`) and full `HttpServerConfig` hardening."
       },
@@ -3770,6 +3793,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         "status_class": "Formally verified total kernel mapping an HTTP status code to its class (`1`..`5`, or `0` if out of range).",
         "clamp_redirects": "Formally verified kernel clamping maximum redirect hops safely to prevent infinite redirect loops.",
         "get": "Convenience one-shot HTTP/HTTPS `GET` request returning `Result[HttpResponse, IoError]`.",
+        "get_json": "One-shot HTTP/HTTPS `GET` with `Accept: application/json` that parses the response body directly into a `ValueArena` (`Result[ValueArena, IoError]`).",
         "post": "Convenience one-shot HTTP/HTTPS `POST` request with `content_type` and string `body`.",
         "parse_multipart": "Parses a binary `multipart/form-data` payload using the boundary from `Content-Type`.",
         "bearer_auth": "Formats a `Bearer <token>` HTTP `Authorization` header value.",
@@ -3911,6 +3935,15 @@ window.DEMANTOID_I18N.en.stdlib = {
         "ValueArena#add_object!": "Appends an empty object container node and returns its `Int64` node ID.",
         "ValueArena#array_push!": "Appends `child_id` to the end of the array node identified by `arr_id`.",
         "ValueArena#object_set!": "Inserts or updates `key` with `val_id` on the object node `obj_id` in O(1) average time.",
+        "ValueArena#obj_set_str!": "Convenience helper appending a string node and binding `key` on `obj_id` in one call (used by `#[derive(Serialize)]`).",
+        "ValueArena#obj_set_int!": "Convenience helper appending an `Int64` node and binding `key` on `obj_id` in one call.",
+        "ValueArena#obj_set_float!": "Convenience helper appending a `Float64` node and binding `key` on `obj_id` in one call.",
+        "ValueArena#obj_set_bool!": "Convenience helper appending a `Bool` node and binding `key` on `obj_id` in one call.",
+        "ValueArena#obj_set_null!": "Convenience helper appending a `Null` node and binding `key` on `obj_id` in one call.",
+        "ValueArena#obj_get_str": "Looks up `key` on `obj_id` and returns `Option[String]` (used by `#[derive(Deserialize)]`).",
+        "ValueArena#obj_get_int": "Looks up `key` on `obj_id` and returns `Option[Int64]`.",
+        "ValueArena#obj_get_float": "Looks up `key` on `obj_id` and returns `Option[Float64]`.",
+        "ValueArena#obj_get_bool": "Looks up `key` on `obj_id` and returns `Option[Bool]`.",
         "ValueArena#kind": "Returns the `ValueKind` tag of node `id` (or `ValueKind::Null` if out of bounds).",
         "ValueArena#is_null?": "Returns `true` if node `id` has kind `ValueKind::Null` or is out of bounds.",
         "ValueArena#as_bool": "Extracts `Some(Bool)` if node `id` is a boolean, or `None` otherwise.",

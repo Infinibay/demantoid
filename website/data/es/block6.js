@@ -487,8 +487,8 @@ window.DEMANTOID_BLOCK6_ES = [
               ],
               [
                 "[std.net.http](#stdlib/std.net.http)",
-                "`HttpClient`, `HttpRouter`, `HttpServer`, `HttpsServer`, `HttpRequest`, `HttpResponse`, `HttpHeaders`",
-                "Cabeceras case-insensitive O(1), guardas contra CRLF/request-smuggling, transferencia chunked, **descompresión Gzip automática** vía `std.io.compress`, multipart y Server-Sent Events (SSE)."
+                "`HttpClient`, `HttpRouter`, `StatefulRouter[S]`, `http.get_json`, `HttpServer`, `HttpsServer`, `HttpRequest`, `HttpResponse`, `HttpHeaders`",
+                "Cabeceras case-insensitive O(1) (`get_opt`), rutas con estado `StatefulRouter[S]` (`Fn(HttpRequest, S) -> HttpResponse`) y parámetros `:id` (`req.param_opt`), guardas contra CRLF/request-smuggling, transferencia chunked, **descompresión Gzip automática**, multipart y SSE."
               ],
               [
                 "[std.net.ws](#stdlib/std.net.ws)",
@@ -533,7 +533,7 @@ window.DEMANTOID_BLOCK6_ES = [
             type: "concept",
             why: "Los DOM tradicionales de JSON/YAML reservan un nodo en heap por valor y forman árboles recursivos de punteros que presionan al asignador y complican la propiedad sin GC.",
             when: "Usa `ValueArena` siempre que parsees archivos de configuración, payloads REST o conviertas entre JSON, TOML y YAML.",
-            how: "`std.data.json`, `std.data.toml` y `std.data.yaml` parsean todos en el mismo `ValueArena` plano e indexado de `std.data.value` — cero GC, cero ciclos de punteros, indexación O(1), `ParseError(line, col)` estructurado y serialización cruzada instantánea (`json.stringify(toml_arena)`)."
+            how: "`std.data.json`, `std.data.toml` y `std.data.yaml` parsean todos en el mismo `ValueArena` plano e indexado de `std.data.value` (con helpers `obj_set_*!`/`obj_get_*` usados también por `#[derive(Serialize, Deserialize)]`) — cero GC, cero ciclos de punteros, indexación O(1), `ParseError(line, col)` estructurado y serialización cruzada instantánea (`json.stringify(toml_arena)`)."
           },
           {
             type: "p",

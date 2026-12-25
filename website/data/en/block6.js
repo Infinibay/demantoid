@@ -353,8 +353,8 @@ window.DEMANTOID_BLOCK6_EN = [
               ],
               [
                 "[std.os.log](#stdlib/std.os.log)",
-                "`LogLevel`, `LogRecord`, `Logger`, generic `log.write_entry![W: Writer]`",
-                "Structured text and JSON logging that writes to stderr, files, or an in-memory `Cursor`."
+                "`LogLevel`, `LogRecord`, `Logger`, `log.info!` / `log.info_kv!`, generic `log.write_entry![W: Writer]`",
+                "Structured text and JSON logging with zero-ceremony module-level helpers (`log.info!`, `log.info_kv!`) and generic `Writer` sinks."
               ],
               [
                 "[std.os.ffi](#stdlib/std.os.ffi)",
@@ -487,8 +487,8 @@ window.DEMANTOID_BLOCK6_EN = [
               ],
               [
                 "[std.net.http](#stdlib/std.net.http)",
-                "`HttpClient`, `HttpRouter`, `HttpServer`, `HttpsServer`, `HttpRequest`, `HttpResponse`, `HttpHeaders`",
-                "O(1) case-insensitive headers, CRLF/request-smuggling guards, chunked transfer encoding, **automatic Gzip decompression** via `std.io.compress`, multipart, and Server-Sent Events (SSE)."
+                "`HttpClient`, `http.get_json`, `HttpRouter`, `StatefulRouter[S]`, `HttpServer`, `HttpsServer`, `HttpRequest`, `HttpResponse`, `HttpHeaders`",
+                "O(1) case-insensitive headers, typed stateful routing (`StatefulRouter[S]`), one-shot JSON fetches (`http.get_json`), CRLF/request-smuggling guards, chunked transfer encoding, **automatic Gzip decompression** via `std.io.compress`, multipart, and Server-Sent Events (SSE)."
               ],
               [
                 "[std.net.ws](#stdlib/std.net.ws)",
@@ -533,7 +533,7 @@ window.DEMANTOID_BLOCK6_EN = [
             type: "concept",
             why: "Traditional JSON/YAML DOMs allocate one heap node per value and form recursive pointer trees that pressure allocators and complicate ownership without a GC.",
             when: "Use `ValueArena` whenever you parse configuration files, REST payloads, or convert between JSON, TOML, and YAML.",
-            how: "`std.data.json`, `std.data.toml`, and `std.data.yaml` all parse into the exact same flat, indexed `ValueArena` from `std.data.value` — zero GC, zero pointer cycles, O(1) node indexing, structured `ParseError(line, col)`, and instant cross-format serialization (`json.stringify(toml_arena)`)."
+            how: "`std.data.json`, `std.data.toml`, and `std.data.yaml` all parse into the exact same flat, indexed `ValueArena` from `std.data.value` — zero GC, zero pointer cycles, O(1) node indexing, typed object helpers (`obj_set_*`/`obj_get_*`), `#[derive(Serialize, Deserialize)]` integration, structured `ParseError(line, col)`, and instant cross-format serialization (`json.stringify(toml_arena)`)."
           },
           {
             type: "p",

@@ -980,11 +980,11 @@ window.DEMANTOID_BLOCK2_EN = [
         blocks: [
           {
             type: "p",
-            text: "Demantoid provides **deterministic, compiler-built AST derivation** for the 6 most common structural traits — zero proc-macro compile-time tax and 100% predictable field-order semantics:"
+            text: "Demantoid provides **deterministic, compiler-built AST derivation** for 8 structural and serialization traits — zero proc-macro compile-time tax and 100% predictable field-order semantics:"
           },
           {
             type: "table",
-            caption: "All 6 `#[derive(...)]` traits in Demantoid",
+            caption: "All 8 `#[derive(...)]` traits in Demantoid",
             headers: ["Derived Trait", "Generated Implementation", "`no_alloc` Safe?"],
             rows: [
               ["`Equatable`", "Field-by-field `equals?` (unlocks `==` and `!=`).", "**Yes**"],
@@ -992,7 +992,9 @@ window.DEMANTOID_BLOCK2_EN = [
               ["`Hashable`", "Deterministic 64-bit FNV-1a / golden-ratio hash combining all fields.", "**Yes**"],
               ["`Default`", "Calls `.default` on every field. On `enum`s, requires marking one unit variant with `#[default]`.", "**Yes** (if fields are)"],
               ["`Clone`", "Calls `.clone` on owned fields and copies `Copy` fields.", "**Yes** (for `Copy` fields)"],
-              ["`Debug`", "Generates `def inspect -> String` (`TypeName(field: val, ...)`).", "**No** (allocates `String`)"]
+              ["`Debug`", "Generates `def inspect -> String` (`TypeName(field: val, ...)`).", "**No** (allocates `String`)"],
+              ["`Serialize`", "Generates `to_value(mut arena: ValueArena) -> Int64` and `to_json -> String` for structs (via `std.data.value` & `std.data.json`).", "**No** (allocates `ValueArena`/`String`)"],
+              ["`Deserialize`", "Generates `from_value(arena: ValueArena, id: Int64) -> Result[Self, String]` and `from_json(raw: StrView) -> Result[Self, String]` for structs.", "**No** (allocates `ValueArena`/`String`)"]
             ]
           },
           {
@@ -1038,7 +1040,7 @@ window.DEMANTOID_BLOCK2_EN = [
         blocks: [
           {
             type: "p",
-            text: "Running `dm init my_service` creates a minimal, declarative `demantoid.toml` at the project root. Beyond package metadata (`[package]`), the `[verify]` table lets teams enforce formal verification gates and anti-spec-gaming SHA-256 contract locks (`specs.lock`) across CI:"
+            text: "`demantoid.toml` is **100% optional** — single `.dm` scripts run directly with `dm run file.dm` without any manifest. For multi-file projects, `dm init my_service` scaffolds a declarative `demantoid.toml` at the project root so `dm run`, `dm build`, `dm check`, `dm test`, and `dm verify` resolve the entry point (`src/main.dm`) automatically without passing paths. The `[verify]` table also lets teams enforce formal verification gates and anti-spec-gaming SHA-256 contract locks (`specs.lock`) across CI:"
           },
           {
             type: "code",

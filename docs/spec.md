@@ -8,7 +8,7 @@
 
 ## 1. Philosophy and Design Principles
 
-1. **Ruby readability + TypeScript ergonomics:** `def ... end` blocks (and short form `= expr`), `@field` for `struct` state access, `"#{expr}"` interpolation, raw strings `r"..."`/`r#"..."#`, `name?` predicates, explicit `name!` mutation, zero-GC inlined blocks `do |x| ... end` / `{ it * 2 }` / `&:method`, default parameters, `Option[T]` narrowing, `cfg with { ... }`, `{ a, b } = s`, `[...a, ...b]`, and `|>`.
+1. **Ruby readability + TypeScript ergonomics:** `def ... end` blocks (and short form `= expr`), `@field` for `struct` state access, `"#{expr}"` interpolation, raw strings `r"..."`/`r#"..."#`, bidirectional numeric literal inference, `if Some(x) = expr` / `while Some(x) = expr` pattern binding, `name?` predicates, explicit `name!` mutation, zero-GC inlined blocks `do |x| ... end` / `{ it * 2 }` / `&:method`, scoped read-only lambda captures (`arr.filter(|x| x > threshold)`), `#[derive(Serialize, Deserialize)]`, default parameters, `Option[T]` narrowing, `cfg with { ... }`, `{ a, b } = s`, `[...a, ...b]`, and `|>`.
 2. **Deterministic memory without GC or `<'a>`:** 5-layer *Mutable Value Semantics* (MVS) + deterministic RAII (`impl Drop` LIFO):
    - Layer 1: `struct` owns its fields (no stored borrowed references), immutable borrow by default, exclusive `mut`, `take` to transfer ownership, `uses(@field)` for partial borrows.
    - Layer 2: 2nd-class views (`StrView`, `Bytes`/`Slice[T]`, `view struct`, `view def`) that live exclusively on the stack/in registers and never escape into a regular `struct`.
@@ -57,8 +57,8 @@ task_scope (in `task_scope do |s| ... end`)
 - **Lexical symbol:** `:ident` (`delegate :info, :warn to: @logger`) and *symbol-to-proc* `&:ident` (`words.map(&:size)`).
 
 ### 2.4 Literals
-- **Integers:** decimal (`42`, `10_000`), hexadecimal (`0x0800`), binary (`0b1010`), octal (`0o755`), with optional suffix `_i8`, `_i16`, `_i32`, `_i64`, `_i128`, `_u8`, `_u16`, `_u32`, `_u64`, `_u128`, `_isize`, `_usize`, `_size`.
-- **Floating-point:** `3.14`, `1.5e-6`, `1.0_f32`, `1.5_f16`, `2.0_bf16`, `3.14_f64`.
+- **Integers:** decimal (`42`, `10_000`), hexadecimal (`0x0800`), binary (`0b1010`), octal (`0o755`), with optional suffix `_i8`, `_i16`, `_i32`, `_i64`, `_i128`, `_u8`, `_u16`, `_u32`, `_u64`, `_u128`, `_isize`, `_usize`, `_size`. Unsuffixed integer literals use **bidirectional type inference**: they adopt the expected integer type from type annotations, function parameters, return types, struct fields, or typed binary operands (range-checked at compile time), defaulting to `Int64` when unconstrained.
+- **Floating-point:** `3.14`, `1.5e-6`, `1.0_f32`, `1.5_f16`, `2.0_bf16`, `3.14_f64`. Unsuffixed float literals bidirectionally infer `Float32`/`Float64`/`Float16`/`BFloat16` from context, defaulting to `Float64` when unconstrained.
 - **Characters:** `'a'`, `'é'`, `'\n'`, `'\0'`, `'\x41'`.
 - **Strings and Interpolation:** `"text #{expr} more text"` (escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\#`, `\0`, `\xNN`).
 - **Raw Strings:** `r"no\nescapes"`, `r#"contains "quotes" and #{no_interp}"#`.
@@ -92,6 +92,8 @@ TopItem        ::= Attribute* (
 
 Attribute      ::= "#[" Ident ("(" AttrArgs? ")")? "]" Term?
 (* Examples: #[repr(C)], #[repr(C, align(16))], #[align(64)],
+             #[derive(Equatable, Comparable, Hashable, Printable, Clone, Default, Serialize, Deserialize)],
+             #[extern_c(no_unwind)],
              #[cfg(all(target_os = "linux", not(test)))],
              #[target_feature("avx2,fma")],
              #[multiversion("x86_64:avx2,fma", "x86_64:sse4.2", "aarch64:neon")] *)
@@ -123,8 +125,10 @@ ImplMember     ::= Attribute* (DelegateDecl | FnDecl)
 DelegateDecl   ::= "delegate" Symbol ("," Symbol)* "to" ":" FieldRef Term
 
 ExtendDecl     ::= "extend" Type Term FnDecl* "end" Term
-ExternSpecDecl ::= "extern_spec" "(" StringLit ("," "link" ":" StringLit)? ")" Term
-                   FnDecl* "end" Term
+ExternSpecDecl ::= "extern_spec" "(" StringLit ("," ExternSpecOpt)* ")" Term
+                   (Attribute* ExternFnDecl)* "end" Term
+ExternSpecOpt  ::= ("link" | "allocator" | "sandbox") ":" StringLit
+ExternFnDecl   ::= "safe"? FnDecl  (* parameters accept `borrows`, `borrows_mut`, `consumes`, `out_owned`; returns accept `returns_owned` *)
 
 FnDecl         ::= FnModifier* "def" Ident GenericParams? ParamList?
                    ("->" ReturnSpec)? ("as" StringLit)?
@@ -133,7 +137,7 @@ FnDecl         ::= FnModifier* "def" Ident GenericParams? ParamList?
                    | Term                  (* abstract signature in trait / extern_spec *)
                    )
 
-FnModifier     ::= "pub" | "verified" | "total" | "pure" | "spec" | "view"
+FnModifier     ::= "pub" | "verified" | "total" | "pure" | "spec" | "view" | "safe"
                  | "trusted" ("(" NamedArgList? ")")?
 
 ParamList      ::= "(" (Param ("," Param)* ","?)? ")"
@@ -187,6 +191,11 @@ DispatchCpuExpr::= "dispatch" "cpu" Term
 | 17 | `*`, `/`, `%` | Left |
 | 18 | Prefix: `!`, `-`, `try`, `take`, `mut` | Right |
 | 19 | Postfix: `.m`, `?.m`, `&.m`, `(args)`, `[idx]`, `::Item`, `with { ... }`, blocks `do \|p\| ... end` / `{ \|p\| ... }` | Left |
+
+### 3.2 Control-Flow Pattern Binding, Derives, and Refinement Constructors
+- **Pattern-binding `if` / `while`:** `if Some(x) = expr ... else ... end`, `if Ok(v) = expr ... end`, `if Err(e) = expr ... end`, and `while Some(x) = iter.next ... end` destructure `Option[T]` / `Result[T, E]` / enum variants directly in the condition, scoping bound identifiers to the loop or branch body.
+- **Derive macros (`#[derive(...)]`):** `Equatable`, `Comparable`, `Hashable`, `Printable`, `Clone`, `Default`, `Serialize` (emits `to_json -> String`), and `Deserialize` (emits `from_json(raw: StrView) -> Result[Self, ParseError]`).
+- **Refinement type constructors (`Type.try_new`):** Every refinement type alias `type Name = Base where pred` synthesizes `pub def try_new(val: Base) -> Result[Name, String]` (unless user-defined), evaluating `pred` at runtime and returning `Ok(val)` or a descriptive `Err(...)`.
 
 ---
 
@@ -252,7 +261,7 @@ See [docs/gpu.md](gpu.md) for the complete GPU & ML guide.
    - `mut x: T`: exclusive mutable borrow (two `mut` arguments may never alias → LLVM `noalias` attribute).
    - `take x: T`: transfers ownership to the callee (the caller can no longer use `x`).
 3. **2nd-class views (`view struct`, `StrView`, `Bytes`, `view def`):** lexically bounded to the intersection of their borrowed sources, without `<'a>` annotations.
-4. **Blocks vs. Closures:** `do |x| ... end` and `{ |x| ... }` are **non-escaping inlined blocks** by default (0 heap, supporting `break`/`next`/`return`/`try` with RAII). Lambdas `|x: T| expr` and `Fn(...) -> R` types enable typed callbacks.
+4. **Blocks vs. Scoped Lambdas:** `do |x| ... end` and `{ |x| ... }` are **non-escaping inlined blocks** by default (0 heap, supporting `break`/`next`/`return`/`try` with RAII). Lambdas `|x| expr` / `|x: T| expr` passed to array/iterator methods (`filter`, `select`, `map`, `reduce`, `each`, `any?`, `all?`, `find`, etc.) support **scoped read-only captures** of outer locals (e.g., `arr.filter(|x| x > threshold)`), inlined directly into the enclosing stack frame with zero heap allocation and full MVS safety. Non-capturing `Fn(...) -> R` types enable typed function-pointer callbacks.
 5. **Independent lexical scoping per branch:** local variables introduced in `if`/`elsif`/`else` or `match` branches do not leak their type or shadow/truncate identically named variables in sibling branches.
 
 ### 5.2 ABI Memory Layout
@@ -262,13 +271,42 @@ See [docs/gpu.md](gpu.md) for the complete GPU & ML guide.
 - **`Option[T]` / `Result[T, E]`:** unboxed `{ i8, T }` and `{ i8, T, E }`.
 - **`no_alloc`:** statically forbids any invocation or type that requires the global heap allocator (`StrView` and `Bytes` remain 100% `no_alloc`; `String` constructors/mutators/`clone`/concat/interpolation are statically forbidden in `no_alloc`).
 
-### 5.3 Formal Verification (3 Profiles)
-- **Dev (`dm run` / `dm build`):** contracts compiled as runtime assertions (< 200 ms).
-- **Verify (`dm verify`):** Native pure-Rust formal verifier (`demantoid-verify`: LIA + GMI + bitwise + 8..128-bit integers + `DivSafe` + `ExactCast` + `CallRequires` + `GpuBoundsSafe` + `while`/`forall`/`decreases` + `spec def`/`proof` + concrete counterexamples) and optional `.vir.txt` certificates (`--emit-cert`).
-- **Release Verified (`dm build --verified -O2|-O3`):** requires full verification, validates `specs.lock`, and reports TCB via `dm audit --json`; eliminates redundant runtime checks and injects `@llvm.assume`, `range(...)`, `nsw`/`nuw`, and `willreturn`.
+### 5.3 Formal Verification and Runtime Contracts (`--contracts`)
+- **Runtime Contracts on Regular `def` (`--contracts=always|debug|off`):**
+  - `always` (default): `requires` and `ensures` on non-`verified` `def` functions are checked at runtime at every optimization level.
+  - `debug`: checks are emitted at `-O0` and elided at `-O1` and above.
+  - `off`: runtime contract checks on non-`verified` `def` functions are elided.
+- **Verify (`dm verify [--suggest]`):** Native pure-Rust formal verifier (`demantoid-verify`: LIA + GMI + bitwise + 8..128-bit integers + `DivSafe` + `ExactCast` + `CallRequires` + `GpuBoundsSafe` + `while`/`forall`/`decreases` + `spec def`/`proof` + concrete counterexamples) and optional `.vir.txt` certificates (`--emit-cert`). Simple monotonic counter `while` loops automatically infer `decreases` variants and basic loop invariants. Failed loop obligations are grouped by root cause with secondary labels, and `--suggest` proposes concrete `requires`/`invariant` clauses from counterexamples.
+- **Release Verified (`dm build --verified -O2|-O3`):** requires full verification, validates `specs.lock`, and reports TCB via `dm audit --strict-ffi --json`; eliminates redundant runtime checks in `verified def` functions and injects `@llvm.assume`, `range(...)`, `nsw`/`nuw`, and `willreturn`.
 
-### 5.4 Native Testing: RSpec BDD DSL, Typed Factories, and Zero-Overhead Mocks (`dm test`)
-- **Discovery & RSpec DSL:** `dm test [path] [--filter <substr>]` discovers `*_test.dm` and `*_spec.dm` files under `tests/` and `spec/` with `#[cfg(test)]` active. Specs support Ruby-style `describe "..." do`, `context "..." do`, `it "..." do`, `xit`, `pending`, lifecycle hooks (`before_all`, `after_all`, `before_each`, `after_each`), unified fluent `expect(val)` matchers (`to_eq`, `not_to_eq`, `to_be_gt/ge/lt/le`, `to_be_between`, `to_be_true/false`, `to_approx`, `to_contain`, `to_start_with`, `to_end_with`, `to_be_empty`, `to_have_len`, `to_include`, `to_be_some/none/some_eq`, `to_be_ok/err/ok_eq`, `to_satisfy`), plus explicit `SpecSuite` and custom `trait Matcher[T]`.
+### 5.4 C FFI & Allocator Boundary (DME ↔ `libc`)
+- **Disjoint Allocator Domains:** Demantoid heap objects (`String`, `Array`, `Pool`, `Region`) live in the **Demantoid Memory Engine (DME)**, completely separate from `libc` `malloc`/`free` and third-party C library heaps (`sqlite3_free`, `OPENSSL_free`, Windows DLL CRTs). Cross-allocator frees are prevented statically by ownership wrappers and trapped dynamically in debug mode (`DM_ALLOC_DEBUG=1` / `dm test --ffi-debug`) via DME's O(1) 2-bit radix segment registry (`dme_owns_ptr`) and quarantine poisoning.
+- **Extended `extern_spec` & `pub trusted def`:**
+  - `extern_spec("lib", link: "...", allocator: "libc"|"dme"|"custom", sandbox: "none"|"process")` declares the C library's memory domain and isolation policy.
+  - `safe def` marks total/pure C functions callable without a `trusted` block; `#[extern_c(no_unwind)]` guarantees no unwinding crosses the C ABI boundary; `pub trusted def` encapsulates a vetted safe API over internal `trusted` calls.
+  - Parameter and return ownership annotations (`borrows`, `borrows_mut`, `consumes`, `out_owned`, `returns_owned`) document and check pointer transfer semantics across the FFI boundary.
+- **RAII Wrappers (`std.os.ffi`) & Strict Auditing:** `CAllocBuf`, `DmeRawBuf`, `CString`, `ForeignHandle`, `OutSlot`, `DmeScopedCTracker`, `TaintedBytes`, and `run_process_sandbox` enforce deterministic ownership and cleanup. `dm audit --strict-ffi` verifies that every `extern_spec` boundary declares explicit ownership/allocator contracts and emits a machine-readable TCB report (`--json`).
+
+### 5.5 Structured Diagnostic Codes & Runtime Backtraces
+All compiler diagnostics carry a stable phase prefix and 4-digit code rendered with ANSI colors (`--color=auto|always|never`), source snippets, secondary labels, and actionable hints:
+
+| Prefix | Compiler Phase | Examples |
+| :---: | :--- | :--- |
+| **`L`** | Lexer (`demantoid-lexer`) | Unterminated string/interpolation, invalid numeric literal or escape (`L0001`–`L0011`) |
+| **`P`** | Parser (`demantoid-parser`) | Unexpected token, missing `end`, malformed contract or pattern |
+| **`D`** | Derive (`demantoid-ast`) | Unsupported `#[derive(...)]` target or field trait requirement (`D0001`–`D0006`) |
+| **`T`** | Type Checker (`demantoid-typeck`) | Type mismatch, undefined symbol (`T0002`), trait bound violation, non-exhaustive `match` |
+| **`M`** | MVS & Views (`demantoid-typeck`) | Use-after-move, mutable aliasing, escaping 2nd-class view |
+| **`N`** | `no_alloc` (`demantoid-typeck`) | Heap-allocating type or call inside a `no_alloc` module or GPU kernel |
+| **`F`** | FFI Safety (`demantoid-typeck`) | Unwrapped `extern_spec` call outside `trusted`, invalid FFI ABI or ownership annotation |
+| **`V`** | Formal Verifier (`demantoid-verify`) | Unproved `requires`/`ensures`/`invariant`/`decreases`, division safety, counterexample (`V0001`–`V0013`) |
+| **`G`** | GPU (`demantoid-typeck` / `verify`) | Vendor-specific `dispatch gpu`, unproved `GpuBoundsSafe`, non-kernel launch |
+| **`C`** | Codegen (`demantoid-codegen-llvm`) | Target ABI/linking error, unsupported target feature |
+
+In `-O0` debug builds, LLVM emits DWARF (`-g`) and routes panics, array bounds failures, and contract failures through `dm_rt_panic_at`, `dm_rt_oob_abort_at`, and `dm_rt_contract_fail_at` (reporting `file:line`, exiting with code `101`, and printing native stack frames when `DM_BACKTRACE=1`).
+
+### 5.6 Native Testing: RSpec BDD DSL, Typed Factories, Snapshots & Zero-Overhead Mocks (`dm test`)
+- **Discovery & RSpec DSL:** `dm test [path] [--filter <substr>] [--ffi-debug] [--update-snapshots]` discovers and executes `*_test.dm` and `*_spec.dm` files in parallel under `tests/` and `spec/` with `#[cfg(test)]` active. Specs support Ruby-style `describe "..." do`, `context "..." do`, `it "..." do`, `xit`, `pending`, lifecycle hooks (`before_all`, `after_all`, `before_each`, `after_each`), snapshot testing (`expect_snapshot!`), unified fluent `expect(val)` matchers (`to_eq`, `not_to_eq`, `to_be_gt/ge/lt/le`, `to_be_between`, `to_be_true/false`, `to_approx`, `to_contain`, `to_start_with`, `to_end_with`, `to_be_empty`, `to_have_len`, `to_include`, `to_be_some/none/some_eq`, `to_be_ok/err/ok_eq`, `to_satisfy`), plus explicit `SpecSuite` and custom `trait Matcher[T]`.
 - **Typed Factories (`factory T do ... end`):** Compile-time checked FactoryBot-style builders supporting `sequence(:field) { |n| ... }`, `transient do ... end` parameters, composable `trait :name do ... end`, lazy association blocks (`org { Factory.build(Org) }`), `after_build` hooks, `parent:` inheritance aliases (`factory :alias, T, parent: T`), `Factory.build`, `Factory.build_list`, `Factory.build_pair`, `T.factory(...)`, and `Factory.reset_sequences!`.
 - **Zero-Overhead Stubs, Mocks, Spies & Trait Doubles (`#[cfg(test)]` only):**
   - Strictly statically type-checked (`allow`, `expect_call`, `expect_no_call`, `spy`, `mock(Trait)`, `with_mocks`, `in_order`).
@@ -289,7 +327,7 @@ crates/
 ├── demantoid-verify/       # Native pure-Rust formal verifier (VIR + LIA/GMI/Bitwise/128-bit/MVS/GPU bounds) + `specs.lock` + audit
 ├── demantoid-opt/          # Purity analysis, range analysis, vectorization, auto-parallelization, and `--opt-report` reports
 ├── demantoid-codegen-llvm/ # LLVM 23 IR emitter (6 CPU archs + NVPTX/AMDGCN/SPIR-V GPU kernels, LTO, SIMD, C FFI)
-├── demantoid-rt/           # Rust runtime (`no_std`-friendly C ABI: String/Array/Pool/Region/Task/IO/Crypto/CPU/GPU HAL/FP8-FP4)
-├── demantoid-lsp/          # Stdio JSON-RPC 2.0 Language Server (zero-dependency)
-└── demantoid-cli/          # `dm` binary (11 subcommands: init, parse, check, verify, build, run, bench, audit, test, fmt, lsp)
+├── demantoid-rt/           # Rust runtime (DME allocator + radix registry, `no_std`-friendly C ABI: String/Array/Pool/Region/Task/IO/Crypto/CPU/GPU HAL/FP8-FP4)
+├── demantoid-lsp/          # Stdio JSON-RPC 2.0 semantic Language Server (zero-dependency)
+└── demantoid-cli/          # `dm` binary (14 subcommands: init, parse, check, verify, build, run, bench, audit, test, fmt, fix, repl, doc, lsp)
 ```

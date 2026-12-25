@@ -45,26 +45,26 @@ window.DEMANTOID_I18N.es.guide = {
     },
     {
       cmd: "dm verify",
-      usage: "dm verify <archivo.dm> [--emit-cert <dir>] [--lock-specs <f>] [--check-lock <f>]",
-      example: "dm verify src/ledger.dm --check-lock specs/specs.lock",
+      usage: "dm verify <archivo.dm> [--suggest] [--emit-cert <dir>] [--lock-specs <f>] [--check-lock <f>] [--color=auto|always|never]",
+      example: "dm verify src/ledger.dm --suggest --check-lock specs/specs.lock",
       summary:
-        "Demuestra matemáticamente los contratos `verified`/`total` con el verificador nativo en Rust puro (0 deps externas), certificados VIR y bloqueo SHA-256 `specs.lock`.",
+        "Demuestra matemáticamente los contratos `verified`/`total` con el verificador nativo en Rust puro (0 deps externas), agrupa fallos por causa raíz, propone cláusulas con `--suggest`, emite certificados VIR y sella `specs.lock`.",
       chapterSlug: "formal-verification-1"
     },
     {
       cmd: "dm build",
-      usage: "dm build <archivo.dm> [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Oz|-Ofast] [--verified] [--lto thin|full] [--alloc-profile <p>] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>]",
+      usage: "dm build [archivo.dm] [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Oz|-Ofast] [--verified] [--contracts=always|debug|off] [--lto thin|full] [--alloc-profile <p>] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>] [--color=auto|always|never]",
       example: "dm build --verified -O3 --lto full --opt-report src/main.dm -o bin/app",
       summary:
-        "Compila nativamente vía LLVM 23 (`-O2` por defecto, 6 arquitecturas). Con `--verified` bloquea la compilación si falla alguna prueba e inyecta `@llvm.assume`, `range(...)` y `willreturn`.",
+        "Compila nativamente vía LLVM 23 (`-O2` por defecto, caché `.dm-cache/`, lee `demantoid.toml` opcional si se omite el archivo). Con `--verified` bloquea la compilación si falla alguna prueba e inyecta `@llvm.assume`, `range(...)` y `willreturn`.",
       chapterSlug: "llvm-proof-optimization"
     },
     {
       cmd: "dm run",
-      usage: "dm run <archivo.dm> [-O0..-O3|-Ofast] [--verified] [--c-src <f.c>] [-L <dir>] [-l <lib>] [-- <args>...]",
+      usage: "dm run [archivo.dm] [-O0..-O3|-Ofast] [--verified] [--contracts=always|debug|off] [--c-src <f.c>] [-L <dir>] [-l <lib>] [-- <args>...]",
       example: "dm run --verified src/main.dm -- --verbose",
       summary:
-        "Compila nativamente (`-O1` por defecto para iteración rápida) y ejecuta el binario inmediatamente reenviando argumentos tras `--`.",
+        "Compila nativamente (`-O1` por defecto con caché `.dm-cache/`, leyendo `demantoid.toml` opcional cuando no se pasa archivo) y ejecuta el binario inmediatamente reenviando argumentos tras `--`.",
       chapterSlug: "install-and-tour"
     },
     {
@@ -85,10 +85,10 @@ window.DEMANTOID_I18N.es.guide = {
     },
     {
       cmd: "dm test",
-      usage: "dm test [ruta] [--filter <patron>] [-O0..-O3] [--opt-report]",
-      example: "dm test tests/ --filter math -O2",
+      usage: "dm test [ruta] [--filter <patron>] [-O0..-O3] [--verified] [--contracts=always|debug|off] [--ffi-debug] [--update-snapshots] [-L <dir>] [-l <lib>] [--c-src <f.c>]",
+      example: "dm test tests/ --filter math --ffi-debug -O2",
       summary:
-        "Descubre y ejecuta nativamente todas las suites `*_test.dm` y `*_spec.dm` (RSpec BDD, factories, mocks de costo cero) con `#[cfg(test)]` habilitado.",
+        "Descubre y ejecuta en paralelo las suites `*_test.dm` y `*_spec.dm` (RSpec BDD, factories, snapshots, mocks de costo cero) con `#[cfg(test)]` y `DM_BACKTRACE=1` habilitados.",
       chapterSlug: "testing-bdd-factories-mocks"
     },
     {
@@ -100,11 +100,35 @@ window.DEMANTOID_I18N.es.guide = {
       chapterSlug: "tooling-bench-fmt-lsp"
     },
     {
+      cmd: "dm fix",
+      usage: "dm fix <archivo.dm> [--dry-run]",
+      example: "dm fix src/main.dm",
+      summary:
+        "Aplica automáticamente los arreglos seguros (`FixIt`) reportados por el parser y el comprobador de tipos sobre un archivo `.dm`.",
+      chapterSlug: "tooling-bench-fmt-lsp"
+    },
+    {
+      cmd: "dm repl",
+      usage: "dm repl",
+      example: "dm repl",
+      summary:
+        "Inicia una sesión interactiva para evaluar expresiones y definiciones Demantoid compiladas de forma nativa (`:help`, `:clear`, `:quit`).",
+      chapterSlug: "tooling-bench-fmt-lsp"
+    },
+    {
+      cmd: "dm doc",
+      usage: "dm doc <archivo.dm|dir> [--out <dir>]",
+      example: "dm doc std/os/ffi.dm --out docs/api",
+      summary:
+        "Extrae comentarios `#`, firmas públicas (`pub def`, `pub struct`, `pub enum`, `pub trait`) y contratos `requires`/`ensures` en documentación Markdown.",
+      chapterSlug: "tooling-bench-fmt-lsp"
+    },
+    {
       cmd: "dm lsp",
       usage: "dm lsp",
       example: "dm lsp",
       summary:
-        "Inicia el Language Server JSON-RPC 2.0 sin dependencias externas para Antigravity IDE y VS Code (diagnósticos MVS en vivo, hover con contratos y completado).",
+        "Inicia el Language Server JSON-RPC 2.0 sin dependencias externas para Antigravity IDE y VS Code (diagnósticos con códigos y Quick Fixes `codeAction`, `inlayHint`, `formatting`, verificación en `didSave`, `documentSymbol`, `signatureHelp`, `references` y `rename`).",
       chapterSlug: "tooling-bench-fmt-lsp"
     }
   ],

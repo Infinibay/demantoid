@@ -46,8 +46,8 @@ Follow this strict order whenever writing, editing, or debugging `.dm` programs 
 - String interpolation & raw strings:
   - Interpolated: `"user=#{name}, total=#{a + b}"` (escapes: `\n`, `\r`, `\t`, `\\`, `\"`, `\#`, `\0`, `\xNN`).
   - Raw strings (no escape processing, no interpolation): `r"a\nb#{x}"`, `r#"say "hi""#`.
-- Inline zero-GC blocks (non-escaping, support `break`/`next`/`return`/`try`):
-  - `items.select { |x| x > 0 }`, `10.times do |i| ... end`, implicit `it` parameter (`nums.map { it * 2 }`), and symbol-to-proc (`words.map(&:size)`).
+- Inline zero-GC blocks & scoped lambdas (non-escaping, support `break`/`next`/`return`/`try` and read-only captures of outer locals on the stack with zero heap allocation):
+  - `items.filter(|x| x > threshold)`, `items.select { |x| x > 0 }`, `10.times do |i| ... end`, implicit `it` parameter (`nums.map { it * 2 }`), and symbol-to-proc (`words.map(&:size)`).
 - Control flow & branching sugar:
   - Ternary: `a < b ? a : b`
   - Chained comparisons: `0 <= x <= 8`, `1 <= m <= 12`
@@ -64,7 +64,7 @@ Follow this strict order whenever writing, editing, or debugging `.dm` programs 
   - Map literals & indexing: `m = { "a" => 10, "b" => 20 }`, `m["a"]`, `m["c"] = 30`, `"a" in m` (heterogeneous `Map[String, V]` lookup accepts `StrView` keys directly: `m[key_view]`, `m.get(key_view)`, `key_view in m`).
   - `for ... in` loops over ranges (`for i in 1..10`, `for i in 0...n`), arrays, strings, `Iterator[T]`, and `Enumerable[T]` (including tuple destructuring `for (k, v) in map`).
   - **Ruby-style range inclusivity** (applies everywhere — `for`, `in`, `forall`, slicing): `a..b` and `a..=b` are **inclusive** (`[a, b]`); `a...b` is **exclusive / half-open** (`[a, b)`). Always use `0...i` (not `0..i`) for half-open loop/quantifier invariants and slices.
-- Numeric literals & suffixes: `10_000`, `0xFF_u8`, `0b1010_u64`, `42_i32`, `100_i128`, `0x1_0000_0000_0000_0000_u128`, `1.5_f16`, `2.0_bf16`, `3.14`.
+- Numeric literals & bidirectional inference: unsuffixed integer and float literals (`0`, `10`, `100`, `3.14`) adopt the expected numeric type in typed bindings, comparisons, arithmetic, and arguments (`energy: UInt64 = 100; while energy > 0; energy -= 10` requires no `_u64` suffix). Explicit suffixes remain available when disambiguating: `10_000`, `0xFF_u8`, `0b1010_u64`, `42_i32`, `100_i128`, `0x1_0000_0000_0000_0000_u128`, `1.5_f16`, `2.0_bf16`.
 - **Parenthesized & bare tuple destructuring**: both `lo, hi = a.widening_mul(b)` and `(lo, hi) = a.widening_mul(b)` work uniformly.
 - **No unary bitwise NOT `~`**: use XOR masks (`x ^ 0xFFFFFFFF_u32`, `x ^ 255_u8`, `x ^ 0xFFFFFFFFFFFFFFFF_u64`). Binary `&`, `|`, `^`, `<<`, `>>` work on all integer widths (8..128 bits).
 
@@ -101,11 +101,11 @@ Follow this strict order whenever writing, editing, or debugging `.dm` programs 
 - **`Option[T]` / `T?`**:
   - Constructors: `Some(val)` and `None` / `nil`.
   - Methods: `.some?`, `.none?`, `.unwrap`, `.unwrap_or(fallback)`.
-  - Operators & flow: `opt ?? fallback` (lazy), `opt ??= init`, `opt?.field` / `opt&.method`, `if v = opt ... else ... end`, `opt or return ...`, `opt or do ... end`, `match opt when Some(v) ... when None ... end`.
+  - Operators & flow: `opt ?? fallback` (lazy), `opt ??= init`, `opt?.field` / `opt&.method`, `try opt` (inside `Option`-returning functions), `if Some(v) = opt ... end`, `while Some(v) = iter.next! ... end`, `if v = opt ... else ... end`, `opt or return ...`, `opt or do ... end`, `match opt when Some(v) ... when None ... end`.
 - **`Result[T, E]`**:
   - Constructors: `Ok(val)` and `Err(err)`.
   - Methods: `.ok?`, `.err?`, `.unwrap`, `.unwrap_or(fallback)`.
-  - Prefix propagation: `val = try parse_config(raw)` (early-returns `Err(e)` running `defer` & RAII drops).
+  - Prefix propagation & binding: `val = try parse_config(raw)` (early-returns `Err(e)` running `defer` & RAII drops), `if Ok(v) = res ... end`.
   - Fallback control: `res or return Err(e)`, `res or next`, `res or break`, `res or fallback`, `res or do ... end`, or `match res when Ok(v) ... when Err(e) ... end`.
 - **Enums with payloads**:
   ```ruby
@@ -131,6 +131,8 @@ Follow this strict order whenever writing, editing, or debugging `.dm` programs 
 - **Unit extensions via `extend`**:
   - `import std.os.time` enables `500.ms`, `5.seconds`, `2.minutes`, `1.hour`, `7.days` (returning `Duration`).
   - `import std.core.mem` enables `64.kb`, `16.mb`, `2.gb` on `Int64` and `UInt64` (`no_alloc`).
+- **Derives (`#[derive(...)]`)**: supports `Eq`, `Ord`, `Hash`, `Show`, `Default`, `Clone`, and **`Serialize`, `Deserialize`** (generates `to_value`, `from_value`, `to_json`, `from_json` over `std.data.value.ValueArena` and `std.data.json`).
+- **Refinement type constructors**: every refined type alias (`type PositiveU64 = UInt64 where self > 0`) automatically provides `PositiveU64.try_new(val) -> Result[PositiveU64, String]` for fallible runtime validation in regular code.
 - Zero-boilerplate delegation: `impl Auditable for Invoice via @audit` or `delegate :audit_tag, :bump_rev! to: @audit`.
 - Dynamic dispatch when needed: `any Printable`.
 
@@ -160,16 +162,16 @@ Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as 
 
 | Domain | Modules | Highlights |
 | :--- | :--- | :--- |
-| **Root (3)** | `std.prelude`, `std.error`, `std.test` | Core traits (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) + primitive impls; `IoError`, `ParseError`, `CryptoError`, `TlsError`, `DbError`; `std.test` assertions + `BenchTimer`. |
+| **Root (3)** | `std.prelude`, `std.error`, `std.test` | Core traits (`Equatable`, `Comparable`, `Hashable`, `Printable`, `Default`, `Clone`, `Error`) + primitive impls; `IoError`, `ParseError`, `CryptoError`, `TlsError`, `DbError`; `std.test` BDD assertions, `expect_snapshot!(name, actual)` (`--update-snapshots`), and `BenchTimer`. |
 | **`std.core.*` (7 · `no_alloc`)** | `bits`, `cpu`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc`; `bits` (`rotl`/`rotr`, `bit_reverse`, BMI2 `pext`/`pdep`, `clmul64`, `widening_mul64`/`carrying_add64`/`borrowing_sub64`/`div_rem_u128_u64`), `cpu` (`Cpu.has_feature?`/`spin_hint`/`cycles`, `backoff_next`), `ByteReader`, hardware CRC32C (`dispatch cpu`), `mem` (`.kb`/`.mb`/`.gb`, `prefetch_*`, `stream_store_*`, `stream_copy!`), `MmioReg32/64`, native SIMD `Vec[T, N]` (`saturating do`, `.bitmask`, `.shuffle`, `.dot_i8x16`). |
 | **`std.col.*` (7 · generic)** | `iter`, `map`, `set`, `deque`, `array`, `algo`, `range` | `Iterator[T]`, `Enumerable[T]` zero-GC default methods, lazy adapters (`TakeIter`, `DropIter`, `StepByIter`, `ZipIter`, `EnumerateIter`), `RangeIter`, `ArrayIter[T]`, `Map[K, V]` (`for (k, v) in map`, `tally`, `group_by`), `Set[T]`, `Deque[T]`, `BinaryHeap[T]`, `LruCache[K, V]`, `array.chunks`/`windows`/`flatten`, `algo.sort![T]`, `IntRange`. |
 | **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | Ruby string helpers (29 `extend StrView` methods auto-dispatched on `String`), UTF-8/case folding/NFC/NFD/UAX #29 graphemes (8 `extend StrView` methods), Unicode-aware `fmt`, Thompson NFA `regex`, iterative ReDoS-free `glob`. |
 | **`std.io` / `std.io.*` (5)** | `std.io`, `bytes`, `fs`, `path`, `compress` | `Reader`/`Writer`/`Seeker`, `BufReader[R]`/`BufWriter[W]`/`Cursor`, `ByteBuf`, `File` RAII, path traversal guards, DEFLATE (Dynamic Huffman)/Gzip/Zlib/LZ4/TAR. |
-| **`std.os` / `std.os.*` (8)** | `std.os`, `sys`, `process`, `time`, `cli`, `term`, `log`, `ffi` | Env/args/cwd/pid, `OwnedFd`/`Pipe`/`Mmap`, `Command`/`Child`, `Duration` + `extend Int64` (`.ns`/`.us`/`.ms`/`.seconds`/`.minutes`/`.hours`/`.days`), `Instant`, `DateTime` + TZif, `CliSpec`, `TableBuilder`, `Logger`, `std.ffi`. |
-| **`std.sync.*` (6)** | `atomic`, `mutex`, `channel`, `thread`, `par`, `reactor` | `AtomicI64/Bool`, `AtomicU128` (`CMPXCHG16B`/`CASP`), `Mutex`/`RwLock`/`Locked[T]`/`OnceCell[T]`, `Channel[T]`, `PollSet` + `TimerQueue` + `CancelToken`. |
+| **`std.os` / `std.os.*` (8)** | `std.os`, `sys`, `process`, `time`, `cli`, `term`, `log`, `ffi` | Env/args/cwd/pid, `OwnedFd`/`Pipe`/`Mmap`, `Command`/`Child`, `Duration` + `extend Int64` (`.ns`/`.us`/`.ms`/`.seconds`/`.minutes`/`.hours`/`.days`), `Instant`, `DateTime` + TZif, `CliSpec`, `TableBuilder`, `log.info!`/`warn!`/`error!`/`debug!`/`info_kv!` (`DM_LOG`, `DM_LOG_FORMAT=json`), `std.os.ffi` RAII wrappers (`CAllocBuf`, `DmeRawBuf`, `CString`, `ForeignHandle`, `OutSlot`, `DmeScopedCTracker`, `TaintedBytes`, `run_process_sandbox`). |
+| **`std.sync.*` (6)** | `atomic`, `mutex`, `channel`, `thread`, `par`, `reactor` | `AtomicI64/Bool`, `AtomicU128` (`CMPXCHG16B`/`CASP`), `Mutex`/`RwLock`/`Locked[T]`/`OnceCell[T]`, `Channel[T]` (`recv_timeout!`, `select_first`), `par.try_map`, `PollSet` + `TimerQueue` + `CancelToken`. |
 | **`std.crypto` / `std.crypto.*` (4)** | `std.crypto`, `rand`, `encoding`, `uuid` | SHA-2/3, BLAKE2s, HMAC/HKDF/PBKDF2, ChaCha20-Poly1305, AES-256-GCM (hardware AES-NI/ARMv8-AES via `dispatch cpu` + constant-time fallback), X25519, Ed25519, volatile `zeroize!`, `ct_eq?`, CSPRNG, Hex/Base64/Base32, UUID v4/v5/v7. |
-| **`std.net` / `std.net.*` (6)** | `std.net`, `dns`, `tls`, `url`, `http`, `ws` | IPv4/IPv6/TCP/UDP/Unix, DNS, OpenSSL TLS 1.2/1.3 `TlsStream`, `UrlParts`, HTTP/HTTPS client & server, WebSocket RFC 6455. |
-| **`std.data.*` (7)** | `value`, `json`, `toml`, `yaml`, `csv`, `envfile`, `sqlite` | Unified `ValueArena` DOM for JSON/TOML/YAML, streaming CSV, `.env`/`.ini`, SQLite3 (`SqlValue`, `PreparedStmt`). |
+| **`std.net` / `std.net.*` (6)** | `std.net`, `dns`, `tls`, `url`, `http`, `ws` | IPv4/IPv6/TCP/UDP/Unix, DNS, OpenSSL TLS 1.2/1.3 `TlsStream`, `UrlParts`, HTTP/HTTPS client & server (`StatefulRouter[S]`, `HttpResponse.json`, `http.get_json`), WebSocket RFC 6455. |
+| **`std.data.*` (7)** | `value`, `json`, `toml`, `yaml`, `csv`, `envfile`, `sqlite` | Unified `ValueArena` DOM (`obj_set_*`/`obj_get_*`, `null?`) for JSON/TOML/YAML, streaming CSV, `.env`/`.ini`, SQLite3 (`SqlValue`, `PreparedStmt`, refcounted `Transaction`). |
 | **`std.math` / `std.math.*` (5)** | `std.math`, `decimal`, `bigint`, `stats`, `linalg` | Verified integer kernels + `Float64` math + `Complex`, `no_alloc` `Decimal`, `BigInt`, `WelfordStats`/OLS, SIMD `Matrix`/LU/QR/Cholesky/FFT. |
 | **`std.gpu` / `std.ml` (2 · verified)** | `std.gpu`, `std.ml` | Vendor-neutral GPU HAL (`dlopen` CUDA/ROCm/Level Zero + CPU fallback), RAII `GpuBufF32`/`GpuBufI32`, verified grid sizing, OCP FP8/FP4x2 helpers, and verified GPU LLM primitives (`silu`, `gelu`, `relu`, `relu2`, `quick_gelu`, `swiglu`, `geglu`, `softcap`, `matmul`, `rms_norm`, `layer_norm`, `softmax`, `rope_apply!`, `argmax`, `adamw_step!`, `gqa_kv_head`). |
 
@@ -190,21 +192,23 @@ Import with `import std.<domain>.<module>` (or `import std.<domain>.<module> as 
   - Membership predicates (`x in 0..9`, `b not in (0, -1)`).
   - MVS `mut` struct transforms with `old(field)`, functional struct update (`cfg with { port: 443 }`), struct field destructuring (`{ a, b } = pair`), and **direct + nested `struct` `invariant`s** (assumed on entry, verified on exit).
   - **Field-granular array indexing & updates** (`@data[tail] = byte`, `@accounts[i].balance = ...`) modeled with McCarthy Read-Over-Write (`Select`/`Store`) axioms and EUF congruence.
-  - **`while` loops with `invariant`, `decreases`, bounded `forall k in lo...hi`**, and early `return`/`break`/`next` (remember: `0...i` is half-open `[0, i)`, while `0..i` is inclusive `[0, i]`).
+  - **`while` loops with automatic & manual invariants/decreases**: simple monotonic counter loops (`i = 0; while i < n; i += 1` or `while x > 0; x -= k`) automatically infer `decreases` and basic counter/frame invariants; complex loops use explicit `invariant`, `decreases`, and bounded `forall k in lo...hi` (remember: `0...i` is half-open `[0, i)`, while `0..i` is inclusive `[0, i]`).
   - **Recursive `verified`/`total` functions** with mandatory `decreases` termination measures (`0 <= m_call < m`).
   - **`spec def` pure models & `proof` lemmas**: `.view.count(|u| !u)` / `.view.map(|a| a.field.to_int).sum` and `proof { Seq.lemma_sum_two_updates(...) }` (verified for bounds, `i != j`, and exact deltas).
   - **Call-site `requires` verification**: calling another `verified` function or `impl`/`extend` method automatically proves its `requires` at the call site.
+- **Runtime contracts on regular `def`s**: `requires`/`ensures` clauses on non-`verified` functions execute as runtime checks controlled by `--contracts=always|debug|off` (default `always`; `debug` checks only at `-O0`; `off` elides them). In `-O0` debug builds, failures report exact `file:line` via `dm_rt_contract_fail_at`.
 - **Division & cast safety**: Every `/` or `%` automatically generates a width-aware division-safety obligation (`rhs != 0 && !(lhs == IntN::MIN && rhs == -1)`), and `.to_u64_exact`/`.to_i64_exact` check target range bounds.
-- **Concrete counterexamples**: Failed obligations report concrete variable assignments showing why the contract or safety guard can fail.
+- **Concrete counterexamples & suggestions**: Failed obligations report concrete variable assignments, `secondary_labels` pointing to offending loop-body lines, explicit notes when an expression was treated as `Opaque`, and copyable contract suggestions via `dm verify --suggest`.
 
 ### Outside `verified total def`
-- Keep `Float64`/`Float32`, `StrView`/`String` heap operations, and unannotated loops (without `invariant`/`decreases`, which are soundly havoced) outside verified proofs.
+- Keep `Float64`/`Float32`, `StrView`/`String` heap operations, and non-trivial unannotated loops outside verified proofs.
 
 ### Contract-Driven LLVM Optimizations
-- Building verified code with `dm build --verified --no-runtime-contracts -O2` (or `-O3`/`-Ofast`) erases runtime contract checks and emits `@llvm.assume(i1 ...)` for verified `requires` clauses (without `forall`), alongside `willreturn` for `total` functions, `memory(none)`/`memory(read)` from purity analysis, and `noalias`/`readonly` from MVS.
+- Building verified code with `dm build --verified -O2` (or `-O3`/`-Ofast`) elides proved runtime contract checks and emits `@llvm.assume(i1 ...)` for verified `requires` clauses (without `forall`), alongside `willreturn` for `total` functions, `memory(none)`/`memory(read)` from purity analysis, and `noalias`/`readonly` from MVS.
 
 ### Anti-Spec-Gaming (`specs.lock`) & Verified Build Gate
 ```bash
+dm verify app.dm --suggest                        # Proves natively & prints copyable fix clauses on failure
 dm verify app.dm --lock-specs specs.lock          # Proves natively & writes SHA-256 contract hash
 dm verify app.dm --check-lock specs.lock          # Fails immediately if any contract/TCB changed
 dm verify app.dm --emit-cert /tmp/certs           # Inspect generated .vir.txt verification certificate
@@ -213,40 +217,53 @@ dm build --verified app.dm -o app                 # Refuses to emit binary unles
 
 ---
 
-## 4. First-Class C FFI Library Wrapping
+## 4. First-Class C FFI & DME↔`libc` Safety Boundary
 
 Follow this 4-step pattern (see [references/verification-and-ffi.md](./references/verification-and-ffi.md) for a full template):
 1. **Match C ABI structs** with `#[repr(C)]`.
-2. **Declare C symbols** with `extern_spec("lib", link: "libname")` and optional symbol aliasing `as "c_symbol"`.
-3. **Wrap `RawPtr`/`ffi.CStr` in safe Demantoid structs**: isolate calls inside minimal `trusted(reason: "...") do ... end` blocks, check `!ffi.null?(@raw)`, convert owned `String` values to C strings with `owned.as_cstr` (convert `StrView` via `owned = label.to_string; owned.as_cstr`) and read back with `ffi.from_cstr(ptr)`, and guarantee single release via `defer { handle.close! }` or `impl Drop`.
+2. **Declare C symbols** with `extern_spec("lib", link: "libname", allocator: :libc | :dme | :custom(free: "sym") | :none, sandbox: :none | :wasm | :process)`:
+   - Mark pure scalar/POD C functions as `safe def` (callable without `trusted`).
+   - Annotate parameter and return ownership: `borrows`, `borrows_mut`, `consumes`, `out_owned`, `returns_owned`, `borrows_from(param)`, `borrows_static`.
+   - Annotate Demantoid callbacks passed to C with `#[extern_c(no_unwind)]`.
+3. **Wrap `RawPtr`/`ffi.CStr` in safe RAII types from `std.os.ffi`**:
+   - Isolate raw calls inside `trusted(reason: "...") do ... end` blocks; mark raw-pointer public APIs as `pub trusted def`.
+   - Use disjoint allocator wrappers so `libc` and DME pointers cannot mix: **`CAllocBuf`** (`:libc`), **`DmeRawBuf`** (`:dme`), **`CString`**, **`ForeignHandle`** (with `transfer_if!`), **`OutSlot`**, **`DmeScopedCTracker`** (leak verification on DME C hooks), and **`TaintedBytes` / `SandboxResult` / `run_process_sandbox`** for process-isolated C libraries.
+   - At runtime, `ffi.free(dme_ptr)` triggers a deterministic `[DME FFI TRAP]` abort via O(1) `dme_owns_ptr`; running with `DM_ALLOC_DEBUG=1` (or `dm test --ffi-debug`) enables double-free bitmap checks, poisoning, and quarantine (`[DME DEBUG TRAP]`).
 4. **Build & audit**:
    ```bash
    dm run --c-src path/to/lib.c app.dm
    dm build -L /usr/local/lib -l mylib app.dm -o app
-   dm audit app.dm --json
+   dm audit --strict-ffi app.dm --json
    ```
 
 ---
 
-## 5. Full `dm` CLI Workflow
+## 5. Full `dm` CLI, Manifest & Semantic LSP Workflow
+
+Demantoid projects use an **optional `demantoid.toml`** manifest (`[package]` `name`/`entry`, `[link]` `libs`/`dirs`/`c_sources`, `[verify]` `verify_gate`/`specs_lock`, `[dependencies]` `path`). Inside a project directory, `dm run`, `dm build`, `dm check`, `dm verify`, and `dm test` resolve `src/main.dm` and link/verify settings automatically (`dm init app && cd app && dm run && dm test`); standalone `.dm` files run directly without a manifest. Incremental native binaries are cached in `.dm-cache/`.
+
+Diagnostics carry structured error codes (`L` lexer, `P` parser, `D` derive, `T` typeck, `M` MVS, `N` `no_alloc`, `F` FFI, `V` verifier, `G` codegen/linker, `C` CLI), `secondary_labels`, `FixIt` suggestions, and ANSI colors (`--color=auto|always|never`, respecting `NO_COLOR`).
 
 | Command | Purpose |
 | :--- | :--- |
-| `dm init [name]` | Scaffold a new Demantoid project (`demantoid.toml`, `src/main.dm`, `tests/`, `specs/`). |
+| `dm init <dir> [--force]` | Scaffold a Demantoid project (`demantoid.toml`, `src/main.dm`, `tests/`, `specs/`). |
 | `dm parse <file.dm>...` | Lex + parse and print AST summary. |
-| `dm check <file.dm>...` | Type check + MVS + view + trait + `no_alloc` verification. |
-| `dm verify <file.dm> [--emit-cert dir] [--lock-specs f] [--check-lock f]` | Run native pure-Rust formal verifier (`verifier=PASS`) and check/write `specs.lock`. |
-| `dm run <file.dm> [--verified] [-O0..-O3] [-l lib] [-L dir] [--c-src f.c] [-- <args>...]` | Compile native binary via LLVM and execute. |
-| `dm build <file.dm> [-o out] [--target x86_64\|x86\|arm64\|arm32\|riscv64\|wasm32] [--verified] [-O0..-O3\|-Os\|-Oz\|-Ofast] [--emit-llvm f.ll] [--emit-asm f.s] [-l lib] [-L dir] [--c-src f.c]` | Build native or cross-compiled binary/object/IR/asm. |
+| `dm check [file.dm...]` | Type check + MVS + view + trait + `no_alloc` verification. |
+| `dm verify [file.dm] [--suggest] [--emit-cert dir] [--lock-specs f] [--check-lock f]` | Run native pure-Rust formal verifier (`verifier=PASS`) and check/write `specs.lock`. |
+| `dm run [file.dm] [--verified] [--contracts=always\|debug\|off] [-O0..-O3] [-l lib] [-L dir] [--c-src f.c] [-- <args>...]` | Compile native binary via LLVM (using `.dm-cache/`) and execute. |
+| `dm build [file.dm] [-o out] [--target ...] [--verified] [--contracts=always\|debug\|off] [-O0..-O3\|-Os\|-Oz\|-Ofast] [-l lib] [-L dir] [--c-src f.c]` | Build native or cross-compiled binary/object/IR/asm (`-O0` emits DWARF `-g` and `file:line` runtime hooks). |
 | `dm bench <file.dm> [--levels O0,O1,O2,O3,Ofast] [--runs k] [--verified]` | Parallel multi-tier compile & sequential runtime benchmark. |
-| `dm audit <file.dm> [--json]` | Emit TCB report (`trusted` blocks, `extern_spec` entries, `specs.lock` SHA-256). |
-| `dm test [path]` | Discover and run `*_test.dm` test suites natively. |
+| `dm audit <file.dm> [--strict-ffi] [--json]` | Emit TCB report (`trusted` blocks, `extern_spec` in-process vs sandboxed, `specs.lock` SHA-256) and enforce `--strict-ffi`. |
+| `dm test [path] [--filter s] [--verified] [--ffi-debug] [--update-snapshots] [-l lib] [-L dir] [--c-src f.c]` | Discover and run `*_test.dm`/`*_spec.dm` suites in parallel with `DM_BACKTRACE=1`. |
 | `dm fmt [--check] <file.dm>...` | Format `.dm` files canonically (or verify formatting in CI). |
-| `dm lsp` | Start stdio JSON-RPC 2.0 Language Server (diagnostics, hover, completion, go-to-definition). |
+| `dm fix [--dry-run] <file.dm>...` | Automatically apply non-overlapping `FixIt` suggestions from parser & typeck. |
+| `dm doc <file.dm\|dir> [--out dir]` | Generate Markdown documentation from `#` comments, public signatures, and `requires`/`ensures` contracts. |
+| `dm repl` | Start interactive Demantoid REPL (`:help`, `:clear`, `:defs`, `:quit`). |
+| `dm lsp` | Start stdio JSON-RPC 2.0 Language Server (coded diagnostics, `didSave` verification, hover with inferred types, `inlayHint`, `codeAction` quick-fixes, `formatting`, `documentSymbol`, `signatureHelp`, `references`, `rename`, completion, go-to-definition). |
 
 ### Standard Verification Loop
 1. Write or edit `.dm` code using `std/` modules, Ruby/TS sugar, and MVS idioms.
-2. Run `dm check <file.dm>` (fix all type/MVS/`no_alloc` diagnostics).
-3. If contracts exist, run `dm verify <file.dm>` (confirm `verifier=PASS`).
-4. If `extern_spec` or `trusted` exists, run `dm audit <file.dm>` to verify TCB hygiene.
-5. Run `dm run <file.dm>` (or `dm run --verified <file.dm>` / `dm test`).
+2. Run `dm check <file.dm>` (or `dm fix <file.dm>` to auto-apply mechanical `FixIt`s).
+3. If contracts exist, run `dm verify <file.dm> --suggest` (confirm `verifier=PASS`).
+4. If `extern_spec` or `trusted` exists, run `dm audit --strict-ffi <file.dm>` to verify TCB hygiene.
+5. Run `dm run [file.dm]` (or `dm run --verified` / `dm test --ffi-debug`).

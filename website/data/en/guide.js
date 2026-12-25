@@ -22,9 +22,9 @@ window.DEMANTOID_I18N.en.guide = {
     {
       cmd: "dm init",
       usage: "dm init <dir> [--force]",
-      example: "dm init my_app && cd my_app && dm run src/main.dm",
+      example: "dm init my_app && cd my_app && dm run",
       summary:
-        "Scaffolds a new project with `demantoid.toml`, `src/main.dm`, `tests/main_test.dm`, and `specs/`.",
+        "Scaffolds a project with an optional `demantoid.toml` manifest, `src/main.dm`, `tests/main_test.dm`, and `specs/`. Single `.dm` files also run without any manifest.",
       chapterSlug: "install-and-tour"
     },
     {
@@ -37,39 +37,39 @@ window.DEMANTOID_I18N.en.guide = {
     },
     {
       cmd: "dm check",
-      usage: "dm check <file.dm>... [--test] [--bench[=<name>]] [--target <triple|arch>] [--os <os>]",
+      usage: "dm check [file.dm]... [--test] [--bench[=<name>]] [--target <triple|arch>] [--os <os>] [--color auto|always|never]",
       example: "dm check src/main.dm --target arm64",
       summary:
-        "Resolves imports and validates types, MVS exclusivity (`mut`/`take`/`uses`), second-class views, exhaustive `match`, traits, `#[cfg]`, and `no_alloc` rules.",
+        "Resolves imports and validates types, MVS exclusivity (`mut`/`take`/`uses`), second-class views, exhaustive `match`, traits, `#[cfg]`, and `no_alloc` rules with structured `L`/`P`/`D`/`T`/`M`/`N`/`F`/`V`/`G`/`C` diagnostics.",
       chapterSlug: "install-and-tour"
     },
     {
       cmd: "dm verify",
-      usage: "dm verify <file.dm> [--emit-cert <dir>] [--lock-specs <f>] [--check-lock <f>]",
-      example: "dm verify src/ledger.dm --check-lock specs/specs.lock",
+      usage: "dm verify [file.dm] [--suggest] [--emit-cert <dir>] [--lock-specs <f>] [--check-lock <f>] [--color auto|always|never]",
+      example: "dm verify src/ledger.dm --suggest --check-lock specs/specs.lock",
       summary:
-        "Mathematically proves all `verified`/`total` contracts with the native pure-Rust verifier (0 external deps), emitting VIR certificates and SHA-256 `specs.lock` checks.",
+        "Mathematically proves all `verified`/`total` contracts with the native pure-Rust verifier (0 external deps), emitting VIR certificates, concrete counterexamples, `--suggest` contract fixes, and SHA-256 `specs.lock` checks.",
       chapterSlug: "formal-verification-1"
     },
     {
       cmd: "dm build",
-      usage: "dm build <file.dm> [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Oz|-Ofast] [--verified] [--lto thin|full] [--alloc-profile <p>] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>]",
-      example: "dm build --verified -O3 --lto full --opt-report src/main.dm -o bin/app",
+      usage: "dm build [file.dm] [-o <out>] [--target <arch>] [-O0..-O3|-Os|-Oz|-Ofast] [--verified] [--contracts=always|debug|off] [--ffi-debug] [--lto thin|full] [--alloc-profile <p>] [--opt-report] [--c-src <f.c>] [-L <dir>] [-l <lib>]",
+      example: "dm build --verified --contracts=always -O3 --lto full --opt-report src/main.dm -o bin/app",
       summary:
-        "Compiles natively via LLVM 23 (default `-O2`, 6 targets). With `--verified`, blocks codegen on failed proofs and injects `@llvm.assume`, `range(...)`, and `willreturn`.",
+        "Compiles natively via LLVM 23 (default `-O2`, 6 targets). Controls runtime contract checks via `--contracts=always|debug|off`, FFI allocator/leak tracing via `--ffi-debug`, and proof-guided `@llvm.assume` with `--verified`.",
       chapterSlug: "llvm-proof-optimization"
     },
     {
       cmd: "dm run",
-      usage: "dm run <file.dm> [-O0..-O3|-Ofast] [--verified] [--c-src <f.c>] [-L <dir>] [-l <lib>] [-- <args>...]",
+      usage: "dm run [file.dm] [-O0..-O3|-Ofast] [--verified] [--contracts=always|debug|off] [--ffi-debug] [--c-src <f.c>] [-L <dir>] [-l <lib>] [-- <args>...]",
       example: "dm run --verified src/main.dm -- --verbose",
       summary:
-        "Compiles natively (default `-O1` for fast iteration) and immediately runs the binary, forwarding CLI arguments after `--`.",
+        "Compiles natively (default `-O1`, cached incrementally in `.dm-cache/`) and runs the binary immediately, resolving the entry point from `demantoid.toml` when no file is passed.",
       chapterSlug: "install-and-tour"
     },
     {
       cmd: "dm bench",
-      usage: "dm bench <file.dm> [--name <bench> | --filter <bench>] [--levels O0,O1,O2,O3,Ofast] [--runs <k>] [--verified] [--opt-report]",
+      usage: "dm bench [file.dm] [--name <bench> | --filter <bench>] [--levels O0,O1,O2,O3,Ofast] [--runs <k>] [--verified] [--contracts=always|debug|off] [--opt-report]",
       example: "dm bench --name sort --verified --levels O0,O2,O3,Ofast --runs 5 programs/17_stdlib_benchmarks.dm",
       summary:
         "Enables `#[cfg(bench)]` (and optionally `#[cfg(bench = \"name\")]`), compiles optimization tiers in parallel, averages `--runs k` executions, and prints speedup, binary size, and IR line counts.",
@@ -77,7 +77,7 @@ window.DEMANTOID_I18N.en.guide = {
     },
     {
       cmd: "dm audit",
-      usage: "dm audit <file.dm> [--strict-ffi] [--json]",
+      usage: "dm audit [file.dm] [--strict-ffi] [--json]",
       example: "dm audit --strict-ffi std/os/ffi.dm --json",
       summary:
         "Audits the Trusted Computing Base (TCB): classifies `extern_spec` symbols (in-process vs sandboxed, with allocator metadata), `trusted` functions/blocks, and SHA-256 `specs.lock` hashes (`--strict-ffi` rejects public non-`trusted` functions exposing `RawPtr`).",
@@ -85,10 +85,10 @@ window.DEMANTOID_I18N.en.guide = {
     },
     {
       cmd: "dm test",
-      usage: "dm test [path] [--filter <pattern>] [-O0..-O3] [--opt-report]",
+      usage: "dm test [path] [--filter <pattern>] [--update-snapshots] [--contracts=always|debug|off] [-O0..-O3] [--opt-report]",
       example: "dm test tests/ --filter math -O2",
       summary:
-        "Recursively discovers and natively runs all `*_test.dm` and `*_spec.dm` suites (RSpec BDD, factories, zero-overhead mocks) with `#[cfg(test)]` enabled.",
+        "Recursively discovers and runs `*_test.dm` and `*_spec.dm` suites in parallel (RSpec BDD, factories, zero-overhead mocks, `expect_snapshot!` with `--update-snapshots`) with `#[cfg(test)]` enabled.",
       chapterSlug: "testing-bdd-factories-mocks"
     },
     {
@@ -100,11 +100,35 @@ window.DEMANTOID_I18N.en.guide = {
       chapterSlug: "tooling-bench-fmt-lsp"
     },
     {
+      cmd: "dm fix",
+      usage: "dm fix <file.dm>... [--dry-run]",
+      example: "dm fix --dry-run src/main.dm",
+      summary:
+        "Applies machine-applicable compiler `FixIt` suggestions (redundant `mut` on locals, typo replacements, syntax fixes) in place, or previews diffs with `--dry-run`.",
+      chapterSlug: "tooling-bench-fmt-lsp"
+    },
+    {
+      cmd: "dm repl",
+      usage: "dm repl",
+      example: "dm repl",
+      summary:
+        "Launches an interactive native REPL with `:help`, `:defs`, `:clear`, `:quit`, imports, multi-line `def`/`struct`/`enum` blocks, and fast `-O0` evaluation.",
+      chapterSlug: "tooling-bench-fmt-lsp"
+    },
+    {
+      cmd: "dm doc",
+      usage: "dm doc <file.dm|dir> [--out <dir>]",
+      example: "dm doc std/os/ffi.dm --out docs/api",
+      summary:
+        "Extracts doc comments, `pub` declarations (`struct`, `enum`, `trait`, `def` with `verified`/`total`/`trusted` modifiers), and `requires`/`ensures` clauses into Markdown.",
+      chapterSlug: "tooling-bench-fmt-lsp"
+    },
+    {
       cmd: "dm lsp",
       usage: "dm lsp",
       example: "dm lsp",
       summary:
-        "Starts the zero-dependency JSON-RPC 2.0 Language Server for Antigravity IDE and VS Code (live MVS diagnostics, contract hover, completions, go-to-definition).",
+        "Starts the zero-dependency JSON-RPC 2.0 semantic Language Server (live MVS/verify diagnostics, inferred-type hover, inlay hints, code actions, formatting, document symbols, signature help, references, rename, and go-to-definition).",
       chapterSlug: "tooling-bench-fmt-lsp"
     }
   ],

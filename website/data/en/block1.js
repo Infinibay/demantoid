@@ -85,7 +85,7 @@ window.DEMANTOID_BLOCK1_EN = [
         blocks: [
           {
             type: "p",
-            text: "Numeric literals accept `_` visual separators, four integer bases (`10_000`, `0xFF_u8`, `0b1010_u64`, `0o755`), scientific notation (`1.5e-6_f64`), and explicit width suffixes (`_i8`..`_i128`, `_u8`..`_u128`, `_f16`, `_bf16`, `_f32`, `_f64`). Unannotated integer literals default to `Int64`; unannotated floats default to `Float64`."
+            text: "Numeric literals accept `_` visual separators, four integer bases (`10_000`, `0xFF_u8`, `0b1010_u64`, `0o755`), scientific notation (`1.5e-6_f64`), and optional width suffixes (`_i8`..`_i128`, `_u8`..`_u128`, `_f16`, `_bf16`, `_f32`, `_f64`). **Bidirectional literal inference** lets unsuffixed numeric literals adopt the expected numeric type in typed bindings, assignments, binary operations, and call arguments (e.g., `energy: UInt64 = 100`, `energy -= 10`, `ratio: Float32 = 0.5`). When no expected type is present, integer literals default to `Int64` and floating-point literals default to `Float64`. Silent `Float <-> Int` coercions between typed variables are rejected at compile time."
           },
           {
             type: "callout",
@@ -206,7 +206,7 @@ window.DEMANTOID_BLOCK1_EN = [
             type: "list",
             ordered: false,
             items: [
-              "**`if v = opt` binding conditions:** unwraps an `Option[T]` (`T?`) directly into `v: T` inside the `if` branch without a separate `match`.",
+              "**`if v = opt` / `if Some(x) = opt` / `if Ok(v) = res` binding conditions:** unwraps `Option[T]` (`T?`), `Result[T, E]`, or enum variants directly into scoped bindings inside the `if` branch without a separate `match`.",
               "**Ternary operator:** `cond ? then_expr : else_expr` for concise inline expressions.",
               "**Chained comparisons:** `0 <= x <= 8` and `100 <= code <= 599` desugar directly to `(lo <= x) && (x <= hi)` without evaluating `x` twice.",
               "**Membership operators:** `x in 0..9`, `port not in (3306, 5432)`, `port !in 0..1023`, `\"bar\" in \"foobar\"`, and `key in map`."
@@ -255,7 +255,7 @@ window.DEMANTOID_BLOCK1_EN = [
         blocks: [
           {
             type: "p",
-            text: "Demantoid provides `while cond ... end` for condition-driven loops and `for pat in iterable ... end` for zero-overhead iteration over ranges, `Array[T]`, `FixedArray[T, N]`, `StrView`/`Bytes`, `Map[K, V]` (`for (k, v) in map`), and any type implementing `Iterator[T]` or `Enumerable[T]` ([Ch. 2.5](#guide/generics-traits-extend)). Inside any loop, `break` exits the loop and `next` advances to the next iteration."
+            text: "Demantoid provides `while cond ... end` and pattern-binding **`while Some(x) = expr ... end`** (and `while Ok(v) = expr ... end`) for condition-driven loops, plus `for pat in iterable ... end` for zero-overhead iteration over ranges, `Array[T]`, `FixedArray[T, N]`, `StrView`/`Bytes`, `Map[K, V]` (`for (k, v) in map`), and any type implementing `Iterator[T]` or `Enumerable[T]` ([Ch. 2.5](#guide/generics-traits-extend)). Inside any loop, `break` exits the loop and `next` advances to the next iteration."
           },
           {
             type: "p",
@@ -594,7 +594,7 @@ window.DEMANTOID_BLOCK1_EN = [
           },
           {
             type: "p",
-            text: "Because Demantoid has no GC, `Fn(...)` values are **non-capturing function pointers**. If you try to capture an outer local variable in a `Fn(...)` lambda, `dm check` rejects it statically — guiding you either to pass explicit state as a parameter or to use a zero-GC inline block:"
+            text: "When a lambda is passed directly to a **non-escaping collection/iterator method** (`filter`, `select`, `reject`, `map`, `each`, `find`, `any?`, `all?`, `reduce`, `sort_by`), Demantoid inlines it on the caller's stack frame with **zero-heap read-only scoped captures** — so `nums.filter(|x| x > threshold)` and `nums.map(|x| x + offset)` work directly without GC or heap closures. By contrast, escaping **`Fn(...)` values** stored in structs or returned from functions are strictly **non-capturing function pointers**; attempting to capture an outer local variable in an escaping `Fn(...)` lambda is rejected statically by `dm check`:"
           },
           {
             type: "compare",

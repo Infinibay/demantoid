@@ -32,7 +32,7 @@ window.DEMANTOID_BLOCK7_ES = [
           },
           {
             type: "p",
-            text: "`dm test` recorre `tests/` (o cualquier directorio/archivo pasado por CLI), ignorando automáticamente `target/`, `.git` y `node_modules`. Compila cada suite nativamente con LLVM 23 en `-O1` por defecto (configurable con `-O0`..`-O3`), soporta `--filter <patrón>` (propagado como `DM_TEST_FILTER`) y captura `stdout`/`stderr` ante fallos de aserción. Cuando solo necesitas validar tipos y MVS en código de test, usa `dm check --test`."
+            text: "`dm test` recorre `tests/` (o cualquier directorio/archivo pasado por CLI, o el manifiesto opcional `demantoid.toml`), ignorando automáticamente `target/`, `.git` y `node_modules`. Compila y ejecuta cada suite **en paralelo** con LLVM 23 en `-O1` por defecto (caché `.dm-cache/`, `DM_BACKTRACE=1` activo por defecto para stack traces con archivo:línea), soporta `--filter <patrón>`, `--verified`, `--contracts=always|debug|off`, `--ffi-debug` (`DM_ALLOC_DEBUG=1`), `--update-snapshots` (`DM_UPDATE_SNAPSHOTS=1`), `-L`/`-l`/`--c-src` y `test.expect_snapshot!(name, actual)`."
           },
           {
             type: "table",
@@ -47,7 +47,8 @@ window.DEMANTOID_BLOCK7_ES = [
               ["`test.ok!`", "`ok![T, E: Printable](res: Result[T, E]) -> T`", "Devuelve `v` si es `Ok(v)` o falla imprimiendo `Err(e.to_s)`."],
               ["`test.err!`", "`err![T, E](res: Result[T, E]) -> E`", "Devuelve `e` si es `Err(e)` o falla si recibe `Ok`."],
               ["`test.some!`", "`some![T](opt: Option[T]) -> T`", "Devuelve `v` si es `Some(v)` o falla con `None`."],
-              ["`test.none!`", "`none![T](opt: Option[T])`", "Verifica `opt.none?` y falla si recibe `Some(...)`."]
+              ["`test.none!`", "`none![T](opt: Option[T])`", "Verifica `opt.none?` y falla si recibe `Some(...)`."],
+              ["`test.expect_snapshot!`", "`expect_snapshot!(name: StrView, actual: StrView)`", "Compara contra `__snapshots__/<name>.snap` y actualiza con `--update-snapshots` (`DM_UPDATE_SNAPSHOTS=1`)."]
             ]
           },
           {
@@ -61,7 +62,7 @@ window.DEMANTOID_BLOCK7_ES = [
             type: "code",
             lang: "bash",
             title: "Ejecutar, filtrar y verificar tipos en suites de pruebas",
-            code: "# Descubrir y ejecutar todos los *_test.dm y *_spec.dm en tests/\ndm test tests/\n\n# Ejecutar solo ejemplos que coincidan con un filtro (define DM_TEST_FILTER)\ndm test examples/07_rspec_factories_and_mocks_spec.dm --filter \"Factories\"\n\n# Ejecutar la suite completa en -O2 o validar código #[cfg(test)] sin enlazar\ndm test -O2\ndm check --test src/billing.dm"
+            code: "# Descubrir y ejecutar en paralelo todos los *_test.dm y *_spec.dm en tests/\ndm test tests/\n\n# Ejecutar con trampas DME FFI (`DM_ALLOC_DEBUG=1`) o actualizar snapshots\ndm test tests/ --ffi-debug\ndm test tests/ --update-snapshots\n\n# Filtrar ejemplos, activar verificación o validar código #[cfg(test)] sin enlazar\ndm test examples/07_rspec_factories_and_mocks_spec.dm --filter \"Factories\"\ndm check --test src/billing.dm"
           }
         ]
       },
@@ -302,8 +303,8 @@ window.DEMANTOID_BLOCK7_ES = [
           {
             type: "code",
             lang: "bash",
-            title: "Formateo local y verificación canónica en CI",
-            code: "# Formatear archivos en sitio (imprime `FMT  <ruta>` por cada archivo modificado)\ndm fmt src/*.dm tests/*_test.dm tests/*_spec.dm\n\n# Verificación de solo lectura en CI (falla ante cualquier diferencia)\ndm fmt --check src/*.dm tests/*_test.dm tests/*_spec.dm\n# OK   src/main.dm\n# OK   tests/billing_spec.dm"
+            title: "Formateo, Quick Fixes (`dm fix`), REPL (`dm repl`) y Documentación (`dm doc`)",
+            code: "# Formatear archivos en sitio o verificar estilo en CI\ndm fmt src/*.dm tests/*_test.dm tests/*_spec.dm\ndm fmt --check src/*.dm\n\n# Aplicar automáticamente FixIts seguros del parser y typechecker\ndm fix src/main.dm\n\n# Sesiones interactivas y generación de documentación Markdown desde `#` + contratos\ndm repl\ndm doc std/os/ffi.dm --out docs/api"
           }
         ]
       },
@@ -322,10 +323,10 @@ window.DEMANTOID_BLOCK7_ES = [
             caption: "Capacidades en vivo ofrecidas por `dm lsp`",
             headers: ["Capacidad LSP", "Método / Disparador", "Qué obtienes en el editor"],
             rows: [
-              ["**Diagnósticos en vivo**", "`didOpen`, `didChange`, `didSave`, `didClose`", "Errores inmediatos de sintaxis, tipos, MVS (`mut`/`take`/`uses`), vistas de 2ª clase y `no_alloc`; activa automáticamente `#[cfg(test)]` en `*_test.dm`/`*_spec.dm` y `#[cfg(bench)]` en `*_bench.dm`."],
-              ["**Hover con contratos**", "`textDocument/hover`", "Tipos inferidos, firmas completas, estado `verified total` y contratos `requires`/`ensures`."],
-              ["**Autocompletado**", "`textDocument/completion` (`.`, `@`, `:`)", "`@campos`, métodos de structs/traits/`extend`, palabras clave y los 65 módulos `std.*`."],
-              ["**Ir a Definición**", "`textDocument/definition`", "Salto instantáneo a símbolos locales y directo a las fuentes `std/<dominio>/<mod>.dm`."]
+              ["**Diagnósticos con códigos y verificación en `didSave`**", "`didOpen`, `didChange`, `didSave`, `didClose`", "Publica códigos estructurados (`L`/`P`/`D`/`T`/`M`/`N`/`F`/`V`/`G`/`C`), `Severity::Warning`, `label`, `notes` y `helps`; expande `#[derive(...)]`, lee buffers abiertos en imports locales y corre `demantoid-verify` al guardar (`didSave`)."],
+              ["**Quick Fixes y Formateo**", "`textDocument/codeAction`, `textDocument/formatting`", "Aplica `FixIt` en 1 clic (`Ctrl+.`) y formatea con `dm fmt` directamente en el editor."],
+              ["**Hover e Inlay Hints semánticos**", "`textDocument/hover`, `textDocument/inlayHint`, `textDocument/signatureHelp`", "Tipos inferidos en variables locales y firmas, estado `verified total` y contratos `requires`/`ensures`."],
+              ["**Navegación y Refactoring**", "`definition`, `documentSymbol`, `references`, `rename`, `completion`", "Salto a definiciones locales y `std/`, esquema de símbolos (`Ctrl+Shift+O`), referencias, renombrado y autocompletado."]
             ]
           },
           {

@@ -77,7 +77,7 @@ window.DEMANTOID_BLOCK5_ES = [
           },
           {
             type: "p",
-            text: "En fronteras de entrada no confiables (CLI, sockets, JSON), aplica **Parse, Don't Validate**: valida el texto una sola vez bajo un `if` normal dentro de `verified def` (como `parse_positive_amount` en `examples/02_verified_ledger.dm`). Como `dm verify` rastrea las guardas de rama, `PositiveU64.from(val)` pasa con **cero código `trusted`** y toda función aguas abajo hereda la prueba estáticamente."
+            text: "En fronteras de entrada no confiables (CLI, sockets, JSON), aplica **Parse, Don't Validate**: todo refinement type (`type PositiveU64 = UInt64 where self > 0`) sintetiza automáticamente un constructor fallible **`PositiveU64.try_new(val) -> Result[PositiveU64, String]`** utilizable en código cotidiano sin pruebas formales, mientras que dentro de `verified def` las guardas de rama permiten `PositiveU64.from(val)` con **cero código `trusted`**. Además, las cláusulas `requires`/`ensures` en funciones `def` normales (no-`verified`) se compilan como chequeos en tiempo de ejecución controlables vía `--contracts=always|debug|off`."
           }
         ]
       },
@@ -199,7 +199,7 @@ window.DEMANTOID_BLOCK5_ES = [
             type: "concept",
             why: "Los bucles y la recursión pueden ejecutarse millones de veces —o colgarse para siempre—, mientras que escribir `arr[i] = v` debe demostrarse sin pisar `arr[j]` cuando los índices difieren.",
             when: "Anota todo bucle `while` dentro de `verified total def` con `invariant` y `decreases`, añade `decreases` a funciones recursivas verificadas y exige `i != j` al probar no interferencia sobre un mismo array.",
-            how: "`dm verify` prueba los bucles por **inducción matemática** (`LoopInvariantInit`, `LoopInvariantPreserve`, `LoopDecreases`), modela arrays con el axioma Read-Over-Write de McCarthy (`select(store(a, i, v), j) == ite(i == j, v, select(a, j))`) y verifica cada `requires` en los sitios de llamada (`CallRequires`)."
+            how: "`dm verify` prueba los bucles por **inducción matemática** (`LoopInvariantInit`, `LoopInvariantPreserve`, `LoopDecreases`), infiere automáticamente `decreases` e invariantes obvios en bucles contador simples (`while i < n` con `i += 1`, preservación de variables no modificadas), modela arrays con McCarthy ROW y verifica cada `requires` en llamadas (`CallRequires`). Si un constructo cae en un nodo opaco (`Opaque`), emite una nota explícita explicando qué expresión fue tratada como desconocida."
           },
           {
             type: "callout",
@@ -250,7 +250,7 @@ window.DEMANTOID_BLOCK5_ES = [
           {
             type: "concept",
             why: "En equipos grandes y flujos asistidos por IA existe el riesgo de ***spec gaming***: «arreglar» una prueba fallida debilitando un `ensures` o escondiendo código bajo `trusted`.",
-            when: "Emite certificados `.vir.txt` (`--emit-cert`) para auditorías y bloquea CI con `dm verify --check-lock specs.lock` siempre que los contratos no deban cambiar sin revisión explícita.",
+            when: "Emite certificados `.vir.txt` (`--emit-cert`) para auditorías, usa `dm verify --suggest` para recibir cláusulas copiables (`requires`/`decreases`/`invariant`) ante fallos agrupados por causa raíz con `secondary_labels`, y bloquea CI con `dm verify --check-lock specs.lock`.",
             how: "`--lock-specs` calcula el hash SHA-256 canónico de cada contrato, invariante de struct y frontera `trusted`/`extern_spec`. `--check-lock` verifica esa huella **antes** de ejecutar el solver."
           },
           {

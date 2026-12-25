@@ -980,11 +980,11 @@ window.DEMANTOID_BLOCK2_ES = [
         blocks: [
           {
             type: "p",
-            text: "Demantoid integra **derivación determinista directamente en el AST** para los 6 traits estructurales más usados — sin sobrecarga de macros procedurales en compilación y con semántica 100% predecible por orden de campos:"
+            text: "Demantoid integra **derivación determinista directamente en el AST** para los traits estructurales y de serialización más usados — sin sobrecarga de macros procedurales en compilación y con semántica 100% predecible por orden de campos:"
           },
           {
             type: "table",
-            caption: "Los 6 traits soportados por `#[derive(...)]` en Demantoid",
+            caption: "Traits soportados por `#[derive(...)]` en Demantoid",
             headers: ["Trait derivado", "Implementación generada", "¿Apto para `no_alloc`?"],
             rows: [
               ["`Equatable`", "`equals?` campo por campo (desbloquea `==` y `!=`).", "**Sí**"],
@@ -992,7 +992,9 @@ window.DEMANTOID_BLOCK2_ES = [
               ["`Hashable`", "Hash determinista de 64 bits combinando todos los campos.", "**Sí**"],
               ["`Default`", "Invoca `.default` en cada campo. En `enum`, exige marcar una variante unitaria con `#[default]`.", "**Sí** (si los campos lo son)"],
               ["`Clone`", "Invoca `.clone` en campos propietarios y copia campos `Copy`.", "**Sí** (para campos `Copy`)"],
-              ["`Debug`", "Genera `def inspect -> String` (`Tipo(campo: val, ...)`).", "**No** (asigna `String`)"]
+              ["`Debug`", "Genera `def inspect -> String` (`Tipo(campo: val, ...)`).", "**No** (asigna `String`)"],
+              ["`Serialize`", "Genera `to_value(mut arena: ValueArena) -> Int64` y `to_json -> String` sobre `std.data.value` y `std.data.json`.", "**No** (asigna `String`/`ValueArena`)"],
+              ["`Deserialize`", "Genera `from_value(arena: ValueArena, id: Int64) -> Result[Self, String]` y `from_json(raw: StrView) -> Result[Self, String]`.", "**No** (asigna `ValueArena`)"]
             ]
           },
           {
@@ -1038,13 +1040,13 @@ window.DEMANTOID_BLOCK2_ES = [
         blocks: [
           {
             type: "p",
-            text: "Ejecutar `dm init mi_servicio` crea un `demantoid.toml` mínimo y declarativo en la raíz del proyecto. Más allá de los metadatos del paquete (`[package]`), la tabla `[verify]` permite exigir puertas de verificación formal y bloqueos SHA-256 anti-spec-gaming (`specs.lock`) en CI:"
+            text: "`demantoid.toml` es **100% opcional**: un archivo `.dm` suelto siempre se ejecuta directamente con `dm run archivo.dm`. En proyectos multi-archivo, `dm init mi_servicio` crea un manifiesto declarativo leído automáticamente por `dm run`, `dm build`, `dm check`, `dm verify` y `dm test` (permitiendo ejecutar `dm run` o `dm test` sin repetir rutas ni flags `-l`):"
           },
           {
             type: "code",
             lang: "toml",
             title: "demantoid.toml",
-            code: "[package]\nname = \"ledger_service\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[verify]\nverify_gate = true\nspecs_lock = \"specs/specs.lock\""
+            code: "[package]\nname = \"ledger_service\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.dm\"\n\n[link]\nlibs = [\"sqlite3\"]\ndirs = []\nc_sources = []\n\n[verify]\nverify_gate = true\nspecs_lock = \"specs/specs.lock\"\n\n[dependencies]\n# shared = { path = \"../shared\" }"
           },
           {
             type: "callout",

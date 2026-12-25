@@ -29,7 +29,7 @@ window.DEMANTOID_BLOCK5_EN = [
             type: "concept",
             why: "Unit tests only probe the handful of inputs you think to write. A single `Int64` has `2^64` values, leaving hardware traps like `Int64::MIN / -1`, off-by-one masks, or missed upper bounds hidden until production.",
             when: "Use `verified total def` for high-stakes invariants: financial/fee arithmetic, buffer bounds and framing, alignment masks, ring buffers, and state-machine transitions. Leave I/O, formatting, and orchestration in regular `def` functions.",
-            how: "`demantoid-verify` compiles AST into pure functional Verification IR (VIR) and solves `assumptions ∧ ¬goal` in pure Rust with **zero external SMT dependencies**—combining arbitrary-precision rational Simplex, Gomory Mixed-Integer (GMI) cuts, bitwise reasoning, EUF congruence, and concrete counterexamples."
+            how: "`demantoid-verify` compiles AST into pure functional Verification IR (VIR) and solves `assumptions ∧ ¬goal` in pure Rust with **zero external SMT dependencies**—combining arbitrary-precision rational Simplex, Gomory Mixed-Integer (GMI) cuts, bitwise reasoning, EUF congruence, root-cause grouped diagnostics with `secondary_labels`, and concrete counterexamples. Pass `dm verify --suggest` to print candidate `requires`/`invariant`/`decreases` clauses for failing obligations."
           },
           {
             type: "p",
@@ -77,7 +77,7 @@ window.DEMANTOID_BLOCK5_EN = [
           },
           {
             type: "p",
-            text: "At untrusted I/O boundaries (CLI, sockets, JSON), apply **Parse, Don't Validate**: check raw input once under a plain `if` inside a `verified def` (as in `examples/02_verified_ledger.dm`'s `parse_positive_amount`). Because `dm verify` tracks branch guards, `PositiveU64.from(val)` succeeds with **zero `trusted` code**, and every downstream function inherits the proof statically."
+            text: "At untrusted I/O boundaries (CLI, sockets, JSON), apply **Parse, Don't Validate**: every refinement alias `type Name = Base where <pred>` automatically synthesizes a safe constructor **`Name.try_new(val: Base) -> Result[Name, String]`** (for example, `PositiveU64.try_new(10)` returns `Ok(10)` and `PositiveU64.try_new(0)` returns `Err(...)`). Inside regular (non-`verified`) `def` functions, `requires` and `ensures` clauses execute as runtime checks controlled by `--contracts=always|debug|off` (default `always`), whereas `verified def` proves them mathematically at compile time and elides them in `--verified` release builds."
           }
         ]
       },
@@ -199,7 +199,7 @@ window.DEMANTOID_BLOCK5_EN = [
             type: "concept",
             why: "Loops and recursion can execute millions of times—or hang forever—while writing `arr[i] = v` must be proven not to clobber `arr[j]` when indices differ.",
             when: "Annotate every `while` loop inside `verified total def` with `invariant` and `decreases`, attach `decreases` to recursive verified functions, and supply `i != j` when proving non-interference across array indices.",
-            how: "`dm verify` checks loops by **mathematical induction** (`LoopInvariantInit`, `LoopInvariantPreserve`, `LoopDecreases`), models arrays via McCarthy's Read-Over-Write axiom (`select(store(a, i, v), j) == ite(i == j, v, select(a, j))`), and verifies every callee's `requires` at call sites (`CallRequires`)."
+            how: "`dm verify` checks loops by **mathematical induction** (`LoopInvariantInit`, `LoopInvariantPreserve`, `LoopDecreases`), automatically infers `decreases` measures and simple counter `invariant`s for monotonic `while` loops (such as `i = 0; while i < n; i += 1` or `while x > 0; x -= k`, still formally proved by the solver), models arrays via McCarthy's Read-Over-Write axiom (`select(store(a, i, v), j) == ite(i == j, v, select(a, j))`), and verifies every callee's `requires` at call sites (`CallRequires`)."
           },
           {
             type: "callout",

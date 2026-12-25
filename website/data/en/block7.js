@@ -32,7 +32,7 @@ window.DEMANTOID_BLOCK7_EN = [
           },
           {
             type: "p",
-            text: "`dm test` walks `tests/` (or any directory/file passed on the CLI), automatically ignoring `target/`, `.git`, and `node_modules`. It compiles each suite natively via LLVM 23 at `-O1` by default (configurable with `-O0`..`-O3`), supports `--filter <pattern>` (propagated as `DM_TEST_FILTER`), and captures `stdout`/`stderr` on assertion failures. When you only need fast type and MVS validation of test code, pass `dm check --test`."
+            text: "`dm test` walks `tests/` (or any directory/file passed on the CLI, defaulting to the project layout in optional `demantoid.toml`), automatically ignoring `target/`, `.git`, and `node_modules`. Suites compile and execute **in parallel** via LLVM 23 at `-O1` by default (configurable with `-O0`..`-O3` and `--contracts=always|debug|off`), support `--filter <pattern>` (`DM_TEST_FILTER`) and snapshot testing (`test.expect_snapshot!` with `--update-snapshots`), and capture `stdout`/`stderr` on failure (set `DM_BACKTRACE=1` for native panic stack traces). When you only need fast type and MVS validation of test code, pass `dm check --test`."
           },
           {
             type: "table",
@@ -47,7 +47,8 @@ window.DEMANTOID_BLOCK7_EN = [
               ["`test.ok!`", "`ok![T, E: Printable](res: Result[T, E]) -> T`", "Returns `v` on `Ok(v)` or fails printing `Err(e.to_s)`."],
               ["`test.err!`", "`err![T, E](res: Result[T, E]) -> E`", "Returns `e` on `Err(e)` or fails if given `Ok`."],
               ["`test.some!`", "`some![T](opt: Option[T]) -> T`", "Returns `v` on `Some(v)` or fails on `None`."],
-              ["`test.none!`", "`none![T](opt: Option[T])`", "Asserts `opt.none?` and fails if `Some(...)`."]
+              ["`test.none!`", "`none![T](opt: Option[T])`", "Asserts `opt.none?` and fails if `Some(...)`."],
+              ["`test.expect_snapshot!`", "`expect_snapshot!(name: StrView, actual: StrView)`", "Compares `actual` against `snapshots/<name>.snap` (creates or updates baselines with `dm test --update-snapshots`)."]
             ]
           },
           {
@@ -296,7 +297,8 @@ window.DEMANTOID_BLOCK7_EN = [
             items: [
               "**AST-aware indentation:** cleanly distinguishes file-level `module Foo` headers from block-scoped `module Foo ... end` and abstract `trait`/`extern_spec` signatures from default method bodies.",
               "**Zero data loss:** never rewrites or drops comments, `#[repr(C, align(N))]` attributes, or `requires`/`ensures`/`invariant` clauses.",
-              "**Fast CI gate (`--check`):** prints `OK   <path>` or `DIFF <path>` without modifying files and exits non-zero if any file diverges."
+              "**Fast CI gate (`--check`):** prints `OK   <path>` or `DIFF <path>` without modifying files and exits non-zero if any file diverges.",
+              "**Daily workflow tools (`dm fix`, `dm repl`, `dm doc`, `.dm-cache/`):** `dm fix [--dry-run]` applies compiler `FixIt` suggestions automatically; `dm repl` provides an interactive `-O0` session; `dm doc <path> [--out <dir>]` generates Markdown API docs from `pub` signatures and contracts; `dm run` reuses incremental artifacts in `.dm-cache/` across unchanged runs. All compiler errors carry stable domain codes (`L` lexer, `P` parser, `D` derive, `T` typeck, `M` MVS/ownership, `N` `no_alloc`, `F` FFI, `V` verifier, `G` codegen, `C` CLI) and support `DM_BACKTRACE=1` at runtime."
             ]
           },
           {
@@ -322,10 +324,11 @@ window.DEMANTOID_BLOCK7_EN = [
             caption: "Live capabilities provided by `dm lsp`",
             headers: ["LSP Feature", "Protocol Method / Trigger", "What You Get in the Editor"],
             rows: [
-              ["**Live Diagnostics**", "`didOpen`, `didChange`, `didSave`, `didClose`", "Real-time syntax, type, MVS (`mut`/`take`/`uses`), second-class view, and `no_alloc` diagnostics; auto-enables `#[cfg(test)]` on `*_test.dm`/`*_spec.dm` and `#[cfg(bench)]` on `*_bench.dm`."],
-              ["**Contract-Aware Hover**", "`textDocument/hover`", "Inferred types, full method signatures, `verified total` status, and `requires`/`ensures` contracts."],
-              ["**Completions**", "`textDocument/completion` (`.`, `@`, `:`)", "`@fields`, struct/trait/extend methods, keywords, and all 65 `std.*` modules."],
-              ["**Go-to-Definition**", "`textDocument/definition`", "Instant jump to local symbols and directly into `std/<domain>/<mod>.dm` sources."]
+              ["**Live Diagnostics & Save-Verify**", "`didOpen`, `didChange`, `didSave`, `didClose`", "Real-time syntax, type, MVS (`mut`/`take`/`uses`), second-class view, and `no_alloc` diagnostics; runs `demantoid-verify` on `didSave` for `verified` functions; auto-enables `#[cfg(test)]` on `*_test.dm`/`*_spec.dm` and `#[cfg(bench)]` on `*_bench.dm`."],
+              ["**Semantic Hover & Inlay Hints**", "`textDocument/hover`, `textDocument/inlayHint`", "Inferred types on unannotated locals, inline `: Type` inlay hints, full method signatures, `verified total` status, and `requires`/`ensures` contracts."],
+              ["**Code Actions & Formatting**", "`textDocument/codeAction`, `textDocument/formatting`", "One-click quick fixes from compiler `FixIt` suggestions and canonical `dm fmt` formatting on save."],
+              ["**Completions & Signature Help**", "`textDocument/completion`, `textDocument/signatureHelp`", "`@fields`, struct/trait/extend methods, keywords, all 65 `std.*` modules, and live parameter signatures with `activeParameter` tracking."],
+              ["**Navigation, Symbols & Rename**", "`documentSymbol`, `definition`, `references`, `rename`", "Full file outline, go-to-definition into local and `std/` sources, find-all-references, and document-wide symbol rename."]
             ]
           },
           {
