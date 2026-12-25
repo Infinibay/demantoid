@@ -324,14 +324,16 @@ extern_spec("sqlite3", link: "sqlite3", allocator: :custom(free: "sqlite3_free")
   end
 end
 
-# Shared atomic refcounted control block [alive: AtomicI64, ref_count: AtomicI64] preventing UAF/data races
-# when DB closes while PreparedStmt or Transaction handles still exist (paired with sqlite3_close_v2).
-def ctrl_alloc -> RawPtr
-  p = Ffi.alloc(16_u64)
+# Shared atomic refcounted control block [alive: AtomicI64, ref_count: AtomicI64, db_raw: UInt64]
+# preventing UAF/TOCTOU races when `SqliteDb.close!` runs while `PreparedStmt` or `Transaction`
+# handles still exist: `sqlite3_close_v2` is deferred until the last control-block reference drops.
+def ctrl_alloc(db_raw: RawPtr) -> RawPtr
+  p = Ffi.alloc(24_u64)
   if !Ffi.null?(p)
-    trusted(reason: "ctrl block allocated for 16 bytes (8-byte aligned): offset 0 = alive(1), offset 8 = ref_count(1)") do
+    trusted(reason: "ctrl block allocated for 24 bytes (8-byte aligned): offset 0 = alive(1), offset 8 = ref_count(1), offset 16 = db_raw") do
       dm_rt.sq_rt_atomic_store(p, 1, 3_i32)
       dm_rt.sq_rt_atomic_store(ffi.ptr_add(p, 8_u64), 1, 3_i32)
+      dm_rt.sq_rt_write_u64(p, 16_u64, ffi.ptr_to_u64(db_raw))
     end
   end
   p
@@ -361,12 +363,19 @@ end
 
 def ctrl_release!(ctrl: RawPtr)
   return if Ffi.null?(ctrl)
-  should_free = trusted(reason: "atomic AcqRel fetch_sub decrementing ref_count at offset 8 of valid 16-byte ctrl block") do
+  should_free = trusted(reason: "atomic AcqRel fetch_sub decrementing ref_count at offset 8 of valid 24-byte ctrl block") do
     prev = dm_rt.sq_rt_atomic_fetch_sub(ffi.ptr_add(ctrl, 8_u64), 1, 4_i32)
     prev <= 1
   end
   if should_free
-    Ffi.free(ctrl)
+    trusted(reason: "last reference dropped: close owned sqlite3* via sqlite3_close_v2 and free ctrl block") do
+      raw_addr = dm_rt.sq_rt_read_u64(ctrl, 16_u64)
+      db_ptr = ffi.u64_to_ptr(raw_addr)
+      if !Ffi.null?(db_ptr)
+        _ = sqlite3.c_close_v2(db_ptr)
+      end
+      Ffi.free(ctrl)
+    end
   end
 end
 
@@ -441,6 +450,10 @@ impl SqliteRow
       when SqlValue::Null then true
       when _ then false
     end
+  end
+
+  pub def null?(idx: Int64) -> Bool
+    is_null?(idx)
   end
 
   pub def get_text(idx: Int64) -> Option[String]
@@ -898,6 +911,11 @@ impl Transaction
     res = exec_raw_sql(@db_raw, "COMMIT")
     if res.ok?
       @active = false
+      if !Ffi.null?(@ctrl)
+        ctrl_release!(@ctrl)
+        @ctrl = Ffi.null
+      end
+      @db_raw = Ffi.null
     end
     res
   end
@@ -905,8 +923,17 @@ impl Transaction
   pub def rollback! -> Result[Unit, DbError]
     return Ok(Unit) if !@active
     @active = false
-    return Err(DbError.of(21, "database is closed")) if Ffi.null?(@db_raw) || !ctrl_alive?(@ctrl)
-    exec_raw_sql(@db_raw, "ROLLBACK")
+    res = if Ffi.null?(@db_raw) || !ctrl_alive?(@ctrl)
+      Err(DbError.of(21, "database is closed"))
+    else
+      exec_raw_sql(@db_raw, "ROLLBACK")
+    end
+    if !Ffi.null?(@ctrl)
+      ctrl_release!(@ctrl)
+      @ctrl = Ffi.null
+    end
+    @db_raw = Ffi.null
+    res
   end
 end
 
@@ -945,7 +972,7 @@ impl SqliteDb
       end
       return Err(DbError.of(rc, err_msg))
     end
-    ctrl = ctrl_alloc
+    ctrl = ctrl_alloc(db_ptr)
     if Ffi.null?(ctrl)
       trusted(reason: "closing sqlite3 handle on ctrl_alloc OOM to prevent handle leak") do
         sqlite3.c_close_v2(db_ptr)
@@ -976,9 +1003,9 @@ impl SqliteDb
       ctrl_mark_closed!(@ctrl)
       ctrl_release!(@ctrl)
       @ctrl = Ffi.null
-    end
-    if !Ffi.null?(@raw)
-      trusted(reason: "sqlite3_close_v2 safely defers handle teardown until all prepared statements are finalized") do
+      @raw = Ffi.null
+    elsif !Ffi.null?(@raw)
+      trusted(reason: "sqlite3_close_v2 closes unguarded handle when ctrl block is absent") do
         sqlite3.c_close_v2(@raw)
       end
       @raw = Ffi.null

@@ -225,13 +225,26 @@ impl ThreadHeap {
             }
             break;
         }
-        let seg = self.acquire_segment();
-        if seg.is_null() {
-            return None;
+        loop {
+            let seg = self.acquire_segment();
+            if seg.is_null() {
+                return None;
+            }
+            if let Some(start) = (*seg).find_free_slices(count) {
+                let mask = ((1u32 << count) - 1) << start;
+                if ((*seg).decommitted_bitmap & mask) != 0 {
+                    let base = SegmentHeader::slice_base(seg, start);
+                    if !os_commit(base, count * SLICE_SIZE) {
+                        return None;
+                    }
+                    (*seg).decommitted_bitmap &= !mask;
+                }
+                (*seg).mark_slices_used(start, count);
+                return Some((seg, start));
+            }
+            // Acquired an abandoned segment without `count` contiguous free slices;
+            // retain it in `self.segments` and try the next segment (or a fresh OS segment).
         }
-        let start = (*seg).find_free_slices(count)?;
-        (*seg).mark_slices_used(start, count);
-        Some((seg, start))
     }
 
     #[inline(always)]
@@ -676,39 +689,43 @@ impl Drop for ThreadHeap {
         if self.segments.is_empty() {
             return;
         }
-        let mut to_abandon: OsVec<usize> = OsVec::new();
-        while let Some(seg) = unsafe { self.segments.pop() } {
-            unsafe {
-                // Transition owner to ABANDONED_TID with SeqCst before final drain so any
-                // concurrent `dme_free_slow` sees ABANDONED_TID.
-                (*seg).owner_tid.store(ABANDONED_TID, Ordering::SeqCst);
-                drain_segment_remote_frees(seg);
-                // Reclaim empty active pages before checking `used_slices`.
-                for slice_idx in 1..SLICES_PER_SEGMENT {
-                    if ((*seg).slice_bitmap & (1u32 << slice_idx)) != 0 {
-                        let page = &mut (*seg).pages[slice_idx];
-                        if page.span_slices == 1 && page.used == 0 {
-                            page.local_free = ptr::null_mut();
-                            page.bump_offset = 0;
-                            page.block_size = 0;
-                            page.span_slices = 0;
-                            page.is_active = false;
-                            (*seg).mark_slices_free(slice_idx, 1);
+        let mut to_release: OsVec<*mut SegmentHeader> = OsVec::new();
+        {
+            // Hold `ABANDONED_SEGMENTS` BEFORE publishing `ABANDONED_TID` so no concurrent
+            // `free_abandoned` can mutate or unmap `seg` while we drain it.
+            let mut guard = ABANDONED_SEGMENTS.lock();
+            while let Some(seg) = unsafe { self.segments.pop() } {
+                unsafe {
+                    (*seg).owner_tid.store(ABANDONED_TID, Ordering::SeqCst);
+                    drain_segment_remote_frees(seg);
+                    // Reclaim empty active pages before checking `used_slices`.
+                    for slice_idx in 1..SLICES_PER_SEGMENT {
+                        if ((*seg).slice_bitmap & (1u32 << slice_idx)) != 0 {
+                            let page = &mut (*seg).pages[slice_idx];
+                            if page.span_slices == 1 && page.used == 0 {
+                                page.local_free = ptr::null_mut();
+                                page.bump_offset = 0;
+                                page.block_size = 0;
+                                page.span_slices = 0;
+                                page.is_active = false;
+                                (*seg).mark_slices_free(slice_idx, 1);
+                            }
                         }
                     }
-                }
-                if (*seg).used_slices == 0 {
-                    let allow_recycle = !dme_get_profile().release_last_empty_segment();
-                    recycle_or_release_segment(seg, allow_recycle);
-                } else {
-                    let _ = to_abandon.push(seg as usize);
+                    if (*seg).used_slices == 0 {
+                        let _ = to_release.push(seg);
+                    } else {
+                        let _ = guard.push(seg as usize);
+                    }
                 }
             }
         }
-        if !to_abandon.is_empty() {
-            let mut guard = ABANDONED_SEGMENTS.lock();
-            while let Some(addr) = unsafe { to_abandon.pop() } {
-                let _ = unsafe { guard.push(addr) };
+        // Recycle or release empty segments AFTER dropping `ABANDONED_SEGMENTS` to preserve
+        // strict lock ordering (`ABANDONED_SEGMENTS -> RECYCLED_SEGMENTS`).
+        let allow_recycle = !dme_get_profile().release_last_empty_segment();
+        while let Some(seg) = unsafe { to_release.pop() } {
+            unsafe {
+                recycle_or_release_segment(seg, allow_recycle);
             }
         }
     }

@@ -13,8 +13,8 @@ use std::collections::HashSet;
 use crate::{
     Arg, BinOp, Diagnostic, EnumDecl, EnumVariant, Expr, ExprKind, FnBody, FnDecl,
     FnModifiers, GenericParam, ImplDecl, Item, ItemKind, MatchArm, Param, ParamMode, Pattern,
-    PostfixGuard, Program, ReturnSpec, Span, Stmt, StmtKind, StringPart, StructDecl, TypeArg,
-    TypeExpr, TypeKind,
+    PostfixGuard, Program, ReturnSpec, Span, Stmt, StmtKind, StringPart, StructDecl,
+    TypeAliasDecl, TypeArg, TypeExpr, TypeKind,
 };
 
 const SUPPORTED_DERIVES: &[&str] = &[
@@ -24,6 +24,8 @@ const SUPPORTED_DERIVES: &[&str] = &[
     "Debug",
     "Default",
     "Clone",
+    "Serialize",
+    "Deserialize",
 ];
 
 /// Expands all `#[derive(...)]` attributes in `program` (recursively into nested modules)
@@ -38,6 +40,21 @@ pub fn expand_derives(program: &mut Program) -> Vec<Diagnostic> {
 }
 
 fn expand_items(items: &mut Vec<Item>, errors: &mut Vec<Diagnostic>) {
+    // Track types that already define an inherent `try_new` method so
+    // refinement `try_new` synthesis never collides with user code and stays idempotent.
+    let mut existing_try_new: HashSet<String> = HashSet::new();
+    for item in items.iter() {
+        if let ItemKind::Impl(imp) = &item.kind {
+            if imp.trait_ty.is_none() && imp.methods.iter().any(|m| m.name == "try_new") {
+                if let TypeKind::Named { path, .. } = &imp.target_ty.kind {
+                    if let Some(name) = path.last() {
+                        existing_try_new.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(items.len());
     for mut item in items.drain(..) {
         if let ItemKind::Module(ref mut m) = item.kind {
@@ -54,6 +71,18 @@ fn expand_items(items: &mut Vec<Item>, errors: &mut Vec<Diagnostic>) {
             }
         }
         item.attrs = kept_attrs;
+
+        // Auto-synthesize `Type.try_new(val: Base) -> Result[Type, String]` for refinement type aliases.
+        if let ItemKind::TypeAlias(ta) = &item.kind {
+            if let Some(pred) = &ta.refinement {
+                if derive_attrs.is_empty() && existing_try_new.insert(ta.name.clone()) {
+                    let synth = synthesize_refinement_try_new(ta, pred, item.span);
+                    out.push(item);
+                    out.push(synth);
+                    continue;
+                }
+            }
+        }
 
         if derive_attrs.is_empty() {
             out.push(item);
@@ -753,10 +782,505 @@ fn derive_for_struct(st: &StructDecl, trait_name: &str, span: Span) -> Option<It
                 span,
             )
         }
+        "Serialize" => {
+            return Some(derive_serialize_for_struct(st, generics, target, span));
+        }
+        "Deserialize" => {
+            return Some(derive_deserialize_for_struct(st, generics, target, span));
+        }
         _ => return None,
     };
 
     Some(make_impl_item(generics, trait_name, target, method, span))
+}
+
+fn derive_serialize_for_struct(
+    st: &StructDecl,
+    generics: Vec<GenericParam>,
+    target: TypeExpr,
+    span: Span,
+) -> Item {
+    let mut to_val_stmts: Vec<Stmt> = Vec::new();
+    // obj = arena.add_object!
+    to_val_stmts.push(assign_ident(
+        "obj",
+        method_call(ident("arena", span), "add_object!", Vec::new(), span),
+        span,
+    ));
+    for f in &st.fields {
+        let key_lit = str_lit(&f.name, span);
+        let fref = field_ref(&f.name, span);
+        let stmt_expr = match simple_type_name(&f.ty) {
+            Some("String" | "StrView") => method_call(
+                ident("arena", span),
+                "obj_set_str!",
+                vec![ident("obj", span), key_lit, fref],
+                span,
+            ),
+            Some("Bool") => method_call(
+                ident("arena", span),
+                "obj_set_bool!",
+                vec![ident("obj", span), key_lit, fref],
+                span,
+            ),
+            Some("Int64" | "Int") => method_call(
+                ident("arena", span),
+                "obj_set_int!",
+                vec![ident("obj", span), key_lit, fref],
+                span,
+            ),
+            Some("Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Size" | "USize") => {
+                let as_i64 = method_call(fref, "to_i64", Vec::new(), span);
+                method_call(
+                    ident("arena", span),
+                    "obj_set_int!",
+                    vec![ident("obj", span), key_lit, as_i64],
+                    span,
+                )
+            }
+            Some("Float64") => method_call(
+                ident("arena", span),
+                "obj_set_float!",
+                vec![ident("obj", span), key_lit, fref],
+                span,
+            ),
+            Some("Float32") => {
+                let as_f64 = method_call(fref, "to_f64", Vec::new(), span);
+                method_call(
+                    ident("arena", span),
+                    "obj_set_float!",
+                    vec![ident("obj", span), key_lit, as_f64],
+                    span,
+                )
+            }
+            _ => {
+                let child_id = method_call(
+                    fref,
+                    "to_value",
+                    vec![expr(
+                        ExprKind::Unary {
+                            op: crate::UnaryOp::Mut,
+                            expr: Box::new(ident("arena", span)),
+                        },
+                        span,
+                    )],
+                    span,
+                );
+                method_call(
+                    ident("arena", span),
+                    "object_set!",
+                    vec![ident("obj", span), key_lit, child_id],
+                    span,
+                )
+            }
+        };
+        to_val_stmts.push(stmt(StmtKind::Expr(stmt_expr), span));
+    }
+    to_val_stmts.push(stmt(StmtKind::Expr(ident("obj", span)), span));
+
+    let to_value_fn = pub_method(
+        "to_value",
+        vec![Param::Regular {
+            mode: ParamMode::Mut,
+            ffi_ownership: None,
+            name: "arena".to_string(),
+            ty: named_ty("ValueArena", span),
+            default: None,
+            span,
+        }],
+        named_ty("Int64", span),
+        to_val_stmts,
+        span,
+    );
+
+    // pub def to_json -> String
+    let to_json_stmts = vec![
+        assign_ident(
+            "arena",
+            method_call(ident("ValueArena", span), "new", Vec::new(), span),
+            span,
+        ),
+        assign_ident(
+            "root",
+            expr(
+                ExprKind::Call {
+                    callee: Box::new(ident("to_value", span)),
+                    type_args: Vec::new(),
+                    args: vec![Arg {
+                        name: None,
+                        value: expr(
+                            ExprKind::Unary {
+                                op: crate::UnaryOp::Mut,
+                                expr: Box::new(ident("arena", span)),
+                            },
+                            span,
+                        ),
+                        span,
+                    }],
+                    block: None,
+                },
+                span,
+            ),
+            span,
+        ),
+        stmt(
+            StmtKind::Expr(method_call(
+                ident("arena", span),
+                "set_root!",
+                vec![ident("root", span)],
+                span,
+            )),
+            span,
+        ),
+        stmt(
+            StmtKind::Expr(method_call(
+                ident("json", span),
+                "stringify",
+                vec![ident("arena", span)],
+                span,
+            )),
+            span,
+        ),
+    ];
+    let to_json_fn = pub_method(
+        "to_json",
+        Vec::new(),
+        named_ty("String", span),
+        to_json_stmts,
+        span,
+    );
+
+    Item {
+        attrs: Vec::new(),
+        kind: ItemKind::Impl(ImplDecl {
+            generics,
+            trait_ty: None,
+            target_ty: target,
+            via: None,
+            delegates: Vec::new(),
+            methods: vec![to_value_fn, to_json_fn],
+        }),
+        span,
+    }
+}
+
+fn derive_deserialize_for_struct(
+    st: &StructDecl,
+    generics: Vec<GenericParam>,
+    target: TypeExpr,
+    span: Span,
+) -> Item {
+    let mut from_val_stmts: Vec<Stmt> = Vec::new();
+    let mut ctor_args: Vec<Arg> = Vec::new();
+
+    for f in &st.fields {
+        let local_name = format!("__f_{}", f.name);
+        let key_lit = str_lit(&f.name, span);
+        let err_expr = expr(
+            ExprKind::Call {
+                callee: Box::new(ident("Err", span)),
+                type_args: Vec::new(),
+                args: vec![Arg {
+                    name: None,
+                    value: str_lit(&format!("missing or invalid field `{}`", f.name), span),
+                    span,
+                }],
+                block: None,
+            },
+            span,
+        );
+        let ret_err = Stmt {
+            attrs: Vec::new(),
+            kind: StmtKind::Return {
+                value: Some(err_expr),
+                guard: None,
+            },
+            span,
+        };
+        let unwrap_opt = |opt_call: Expr| -> Expr {
+            expr(
+                ExprKind::Match {
+                    scrutinee: Box::new(opt_call),
+                    arms: vec![
+                        MatchArm {
+                            attrs: Vec::new(),
+                            pattern: Pattern::Variant {
+                                path: vec!["Some".to_string()],
+                                args: vec![Pattern::Ident("__v".to_string())],
+                            },
+                            body: vec![stmt(StmtKind::Expr(ident("__v", span)), span)],
+                            span,
+                        },
+                        MatchArm {
+                            attrs: Vec::new(),
+                            pattern: Pattern::Wildcard,
+                            body: vec![ret_err.clone()],
+                            span,
+                        },
+                    ],
+                },
+                span,
+            )
+        };
+
+        let val_expr = match simple_type_name(&f.ty) {
+            Some("String") => unwrap_opt(method_call(
+                ident("arena", span),
+                "obj_get_str",
+                vec![ident("id", span), key_lit],
+                span,
+            )),
+            Some("Bool") => unwrap_opt(method_call(
+                ident("arena", span),
+                "obj_get_bool",
+                vec![ident("id", span), key_lit],
+                span,
+            )),
+            Some("Int64" | "Int") => unwrap_opt(method_call(
+                ident("arena", span),
+                "obj_get_int",
+                vec![ident("id", span), key_lit],
+                span,
+            )),
+            Some(
+                int_name @ ("Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" | "UInt64"
+                | "Size" | "USize"),
+            ) => {
+                let raw_i64 = unwrap_opt(method_call(
+                    ident("arena", span),
+                    "obj_get_int",
+                    vec![ident("id", span), key_lit],
+                    span,
+                ));
+                let cast_m = match int_name {
+                    "Int8" => "to_i8",
+                    "Int16" => "to_i16",
+                    "Int32" => "to_i32",
+                    "UInt8" => "to_u8",
+                    "UInt16" => "to_u16",
+                    "UInt32" => "to_u32",
+                    _ => "to_u64",
+                };
+                method_call(raw_i64, cast_m, Vec::new(), span)
+            }
+            Some("Float64") => unwrap_opt(method_call(
+                ident("arena", span),
+                "obj_get_float",
+                vec![ident("id", span), key_lit],
+                span,
+            )),
+            Some("Float32") => {
+                let raw_f64 = unwrap_opt(method_call(
+                    ident("arena", span),
+                    "obj_get_float",
+                    vec![ident("id", span), key_lit],
+                    span,
+                ));
+                method_call(raw_f64, "to_f32", Vec::new(), span)
+            }
+            Some(nested_ty) => {
+                let cid = unwrap_opt(method_call(
+                    ident("arena", span),
+                    "object_get",
+                    vec![ident("id", span), key_lit],
+                    span,
+                ));
+                expr(
+                    ExprKind::Unary {
+                        op: crate::UnaryOp::Try,
+                        expr: Box::new(method_call(
+                            ident(nested_ty, span),
+                            "from_value",
+                            vec![ident("arena", span), cid],
+                            span,
+                        )),
+                    },
+                    span,
+                )
+            }
+            None => unwrap_opt(method_call(
+                ident("arena", span),
+                "obj_get_str",
+                vec![ident("id", span), key_lit],
+                span,
+            )),
+        };
+
+        from_val_stmts.push(assign_ident(&local_name, val_expr, span));
+        ctor_args.push(Arg {
+            name: Some(f.name.clone()),
+            value: ident(&local_name, span),
+            span,
+        });
+    }
+
+    let ctor = expr(
+        ExprKind::Call {
+            callee: Box::new(expr(
+                ExprKind::FieldAccess {
+                    base: Box::new(ident(&st.name, span)),
+                    field: "new".to_string(),
+                    safe_nav: false,
+                },
+                span,
+            )),
+            type_args: Vec::new(),
+            args: ctor_args,
+            block: None,
+        },
+        span,
+    );
+    let ok_ret = expr(
+        ExprKind::Call {
+            callee: Box::new(ident("Ok", span)),
+            type_args: Vec::new(),
+            args: vec![Arg {
+                name: None,
+                value: ctor,
+                span,
+            }],
+            block: None,
+        },
+        span,
+    );
+    from_val_stmts.push(stmt(StmtKind::Expr(ok_ret), span));
+
+    let res_ty = TypeExpr {
+        kind: TypeKind::Named {
+            path: vec!["Result".to_string()],
+            args: vec![
+                TypeArg::Type(named_ty(&st.name, span)),
+                TypeArg::Type(named_ty("String", span)),
+            ],
+        },
+        span,
+    };
+
+    let from_value_fn = pub_method(
+        "from_value",
+        vec![
+            Param::Regular {
+                mode: ParamMode::Borrow,
+                ffi_ownership: None,
+                name: "arena".to_string(),
+                ty: named_ty("ValueArena", span),
+                default: None,
+                span,
+            },
+            Param::Regular {
+                mode: ParamMode::Borrow,
+                ffi_ownership: None,
+                name: "id".to_string(),
+                ty: named_ty("Int64", span),
+                default: None,
+                span,
+            },
+        ],
+        res_ty.clone(),
+        from_val_stmts,
+        span,
+    );
+
+    // pub def from_json(raw: StrView) -> Result[S, String]
+    let from_json_match = expr(
+        ExprKind::Match {
+            scrutinee: Box::new(method_call(
+                ident("json", span),
+                "parse",
+                vec![ident("raw", span)],
+                span,
+            )),
+            arms: vec![
+                MatchArm {
+                    attrs: Vec::new(),
+                    pattern: Pattern::Variant {
+                        path: vec!["Ok".to_string()],
+                        args: vec![Pattern::Ident("__arena".to_string())],
+                    },
+                    body: vec![stmt(
+                        StmtKind::Expr(method_call(
+                            ident(&st.name, span),
+                            "from_value",
+                            vec![
+                                ident("__arena", span),
+                                expr(
+                                    ExprKind::FieldAccess {
+                                        base: Box::new(ident("__arena", span)),
+                                        field: "root".to_string(),
+                                        safe_nav: false,
+                                    },
+                                    span,
+                                ),
+                            ],
+                            span,
+                        )),
+                        span,
+                    )],
+                    span,
+                },
+                MatchArm {
+                    attrs: Vec::new(),
+                    pattern: Pattern::Variant {
+                        path: vec!["Err".to_string()],
+                        args: vec![Pattern::Ident("__e".to_string())],
+                    },
+                    body: vec![stmt(
+                        StmtKind::Expr(expr(
+                            ExprKind::Call {
+                                callee: Box::new(ident("Err", span)),
+                                type_args: Vec::new(),
+                                args: vec![Arg {
+                                    name: None,
+                                    value: expr(
+                                        ExprKind::FieldAccess {
+                                            base: Box::new(ident("__e", span)),
+                                            field: "message".to_string(),
+                                            safe_nav: false,
+                                        },
+                                        span,
+                                    ),
+                                    span,
+                                }],
+                                block: None,
+                            },
+                            span,
+                        )),
+                        span,
+                    )],
+                    span,
+                },
+            ],
+        },
+        span,
+    );
+
+    let from_json_fn = pub_method(
+        "from_json",
+        vec![Param::Regular {
+            mode: ParamMode::Borrow,
+            ffi_ownership: None,
+            name: "raw".to_string(),
+            ty: named_ty("StrView", span),
+            default: None,
+            span,
+        }],
+        res_ty,
+        vec![stmt(StmtKind::Expr(from_json_match), span)],
+        span,
+    );
+
+    Item {
+        attrs: Vec::new(),
+        kind: ItemKind::Impl(ImplDecl {
+            generics,
+            trait_ty: None,
+            target_ty: target,
+            via: None,
+            delegates: Vec::new(),
+            methods: vec![from_value_fn, from_json_fn],
+        }),
+        span,
+    }
 }
 
 // ============================================================
@@ -1210,12 +1734,177 @@ fn derive_for_enum(en: &EnumDecl, trait_name: &str, span: Span) -> Result<Item, 
                 span,
             )
         }
+        "Serialize" | "Deserialize" => {
+            return Err(Diagnostic::new(
+                format!(
+                    "`#[derive({trait_name})]` is currently supported only on `struct` declarations, not `enum {}`",
+                    en.name
+                ),
+                span,
+            )
+            .with_code("D0006")
+            .with_label(format!("`{trait_name}` cannot be derived for enums yet"))
+            .with_help(format!(
+                "implement `to_value` / `from_value` manually for `enum {}`",
+                en.name
+            )));
+        }
         _ => {
             return Err(unknown_derive_diag(trait_name, span));
         }
     };
 
     Ok(make_impl_item(generics, trait_name, target, method, span))
+}
+
+fn subst_self_in_expr(e: &Expr, var_name: &str) -> Expr {
+    let kind = match &e.kind {
+        ExprKind::Ident(n) if n == "self" => ExprKind::Ident(var_name.to_string()),
+        ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(subst_self_in_expr(inner, var_name)),
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op: *op,
+            left: Box::new(subst_self_in_expr(left, var_name)),
+            right: Box::new(subst_self_in_expr(right, var_name)),
+        },
+        ExprKind::FieldAccess {
+            base,
+            field,
+            safe_nav,
+        } => ExprKind::FieldAccess {
+            base: Box::new(subst_self_in_expr(base, var_name)),
+            field: field.clone(),
+            safe_nav: *safe_nav,
+        },
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+            block,
+        } => ExprKind::Call {
+            callee: Box::new(subst_self_in_expr(callee, var_name)),
+            type_args: type_args.clone(),
+            args: args
+                .iter()
+                .map(|a| Arg {
+                    name: a.name.clone(),
+                    value: subst_self_in_expr(&a.value, var_name),
+                    span: a.span,
+                })
+                .collect(),
+            block: block.clone(),
+        },
+        ExprKind::Index { base, index } => ExprKind::Index {
+            base: Box::new(subst_self_in_expr(base, var_name)),
+            index: Box::new(subst_self_in_expr(index, var_name)),
+        },
+        ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => ExprKind::Range {
+            start: start.as_ref().map(|s| Box::new(subst_self_in_expr(s, var_name))),
+            end: end.as_ref().map(|s| Box::new(subst_self_in_expr(s, var_name))),
+            inclusive: *inclusive,
+        },
+        ExprKind::Tuple(elems) => ExprKind::Tuple(
+            elems
+                .iter()
+                .map(|el| subst_self_in_expr(el, var_name))
+                .collect(),
+        ),
+        ExprKind::ArrayLit(elems) => ExprKind::ArrayLit(
+            elems
+                .iter()
+                .map(|el| subst_self_in_expr(el, var_name))
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    Expr { kind, span: e.span }
+}
+
+fn synthesize_refinement_try_new(ta: &TypeAliasDecl, pred: &Expr, span: Span) -> Item {
+    let target_ty = target_ty_expr(&ta.name, &ta.generics, span);
+    let cond_expr = subst_self_in_expr(pred, "val");
+
+    let ok_expr = expr(
+        ExprKind::Call {
+            callee: Box::new(ident("Ok", span)),
+            type_args: Vec::new(),
+            args: vec![Arg {
+                name: None,
+                value: ident("val", span),
+                span,
+            }],
+            block: None,
+        },
+        span,
+    );
+    let err_expr = expr(
+        ExprKind::Call {
+            callee: Box::new(ident("Err", span)),
+            type_args: Vec::new(),
+            args: vec![Arg {
+                name: None,
+                value: str_lit(&format!("{} constraint failed", ta.name), span),
+                span,
+            }],
+            block: None,
+        },
+        span,
+    );
+
+    let if_expr = expr(
+        ExprKind::If {
+            cond: Box::new(crate::IfCond::Expr(cond_expr)),
+            then_branch: vec![stmt(StmtKind::Expr(ok_expr), span)],
+            elsifs: Vec::new(),
+            else_branch: Some(vec![stmt(StmtKind::Expr(err_expr), span)]),
+        },
+        span,
+    );
+
+    let ret_ty = TypeExpr {
+        kind: TypeKind::Named {
+            path: vec!["Result".to_string()],
+            args: vec![
+                TypeArg::Type(target_ty.clone()),
+                TypeArg::Type(named_ty("String", span)),
+            ],
+        },
+        span,
+    };
+
+    let try_new_fn = pub_method(
+        "try_new",
+        vec![Param::Regular {
+            mode: ParamMode::Borrow,
+            ffi_ownership: None,
+            name: "val".to_string(),
+            ty: ta.target.clone(),
+            default: None,
+            span,
+        }],
+        ret_ty,
+        vec![stmt(StmtKind::Expr(if_expr), span)],
+        span,
+    );
+
+    Item {
+        attrs: Vec::new(),
+        kind: ItemKind::Impl(ImplDecl {
+            generics: ta.generics.clone(),
+            trait_ty: None,
+            target_ty,
+            via: None,
+            delegates: Vec::new(),
+            methods: vec![try_new_fn],
+        }),
+        span,
+    }
 }
 
 #[cfg(test)]
@@ -1520,5 +2209,91 @@ mod tests {
         };
         let errs = expand_derives(&mut prog);
         assert_eq!(errs.len(), 4, "expected 4 errors, got: {errs:?}");
+    }
+
+    #[test]
+    fn expands_serialize_and_deserialize_derives_on_struct_and_rejects_enum() {
+        let mut prog = sample_struct(vec!["Serialize", "Deserialize"]);
+        let errs = expand_derives(&mut prog);
+        assert!(errs.is_empty(), "expected no errors, got: {errs:?}");
+
+        let mut method_names: Vec<String> = Vec::new();
+        for item in &prog.items {
+            if let ItemKind::Impl(imp) = &item.kind {
+                for m in &imp.methods {
+                    method_names.push(m.name.clone());
+                }
+            }
+        }
+        for expected in ["to_value", "to_json", "from_value", "from_json"] {
+            assert!(
+                method_names.iter().any(|n| n == expected),
+                "expected derived method `{expected}`, found: {method_names:?}"
+            );
+        }
+
+        // Deriving Serialize on an enum must produce a clear D0006 diagnostic
+        let sp = Span::new(0, 10);
+        let mut enum_prog = Program {
+            module: Some("Test".to_string()),
+            directives: Vec::new(),
+            items: vec![Item {
+                attrs: vec![Attribute {
+                    name: "derive".to_string(),
+                    args: vec!["Serialize".to_string()],
+                    cfg: None,
+                    span: sp,
+                }],
+                kind: ItemKind::Enum(EnumDecl {
+                    is_pub: true,
+                    name: "Color".to_string(),
+                    generics: Vec::new(),
+                    variants: vec![EnumVariant {
+                        attrs: Vec::new(),
+                        name: "Red".to_string(),
+                        fields: Vec::new(),
+                        span: sp,
+                    }],
+                }),
+                span: sp,
+            }],
+        };
+        let enum_errs = expand_derives(&mut enum_prog);
+        assert_eq!(enum_errs.len(), 1);
+        assert_eq!(enum_errs[0].code.as_deref(), Some("D0006"));
+    }
+
+    #[test]
+    fn synthesizes_refinement_try_new_idempotently() {
+        let sp = Span::new(0, 10);
+        let mut prog = Program {
+            module: Some("RefinedTest".to_string()),
+            directives: Vec::new(),
+            items: vec![Item {
+                attrs: Vec::new(),
+                kind: ItemKind::TypeAlias(TypeAliasDecl {
+                    is_pub: true,
+                    name: "PositiveU64".to_string(),
+                    generics: Vec::new(),
+                    target: named_ty("UInt64", sp),
+                    refinement: Some(binop(BinOp::Gt, ident("self", sp), int_lit("0", sp), sp)),
+                }),
+                span: sp,
+            }],
+        };
+
+        let errs = expand_derives(&mut prog);
+        assert!(errs.is_empty(), "expected no errors, got: {errs:?}");
+        assert_eq!(prog.items.len(), 2, "expected synthesized impl for PositiveU64");
+        let ItemKind::Impl(imp) = &prog.items[1].kind else {
+            panic!("expected synthesized impl item");
+        };
+        assert_eq!(imp.methods.len(), 1);
+        assert_eq!(imp.methods[0].name, "try_new");
+
+        // Re-running expand_derives must be idempotent
+        let errs2 = expand_derives(&mut prog);
+        assert!(errs2.is_empty());
+        assert_eq!(prog.items.len(), 2, "expand_derives must stay idempotent");
     }
 }

@@ -101,11 +101,7 @@ impl LlvmCodegen {
         )
         .unwrap();
         writeln!(self.body_ir, "{oob_lbl}:").unwrap();
-        writeln!(
-            self.body_ir,
-            "  call void @dm_rt_array_oob_abort({sz} {iv_reg}, {sz} {len_val})"
-        )
-        .unwrap();
+        self.emit_oob_abort_call(iv_reg, &len_val, "index");
         writeln!(self.body_ir, "  unreachable").unwrap();
         writeln!(self.body_ir, "{ok_lbl}:").unwrap();
         let data_ptr = self.fresh_tmp();
@@ -488,11 +484,7 @@ impl LlvmCodegen {
             )
             .unwrap();
             writeln!(self.body_ir, "{oob_lbl}:").unwrap();
-            writeln!(
-                self.body_ir,
-                "  call void @dm_rt_array_oob_abort({sz} {sum}, {sz} {len_val})"
-            )
-            .unwrap();
+            self.emit_oob_abort_call(&sum, &len_val, &fctx.fn_name);
             writeln!(self.body_ir, "  unreachable").unwrap();
             writeln!(self.body_ir, "{ok_lbl}:").unwrap();
             let data_ptr = self.fresh_tmp();
@@ -554,11 +546,7 @@ impl LlvmCodegen {
         )
         .unwrap();
         writeln!(self.body_ir, "{oob_lbl}:").unwrap();
-        writeln!(
-            self.body_ir,
-            "  call void @dm_rt_array_oob_abort({sz} {iv_reg}, {sz} {len_val})"
-        )
-        .unwrap();
+        self.emit_oob_abort_call(iv_reg, &len_val, "index");
         writeln!(self.body_ir, "  unreachable").unwrap();
         writeln!(self.body_ir, "{ok_lbl}:").unwrap();
         let data_ptr = self.fresh_tmp();
@@ -1731,4 +1719,35 @@ impl LlvmCodegen {
         out_arr
     }
 
+    pub(crate) fn emit_oob_abort_call(&mut self, idx_reg: &str, len_reg: &str, fn_name: &str) {
+        let sz = self.opts.target.size_ty();
+        if self.opts.debug_info {
+            let (f_sym, _) = self.intern_cstring(fn_name);
+            let idx_i64 = if sz == "i64" {
+                idx_reg.to_string()
+            } else {
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = zext {sz} {idx_reg} to i64").unwrap();
+                t
+            };
+            let len_i64 = if sz == "i64" {
+                len_reg.to_string()
+            } else {
+                let t = self.fresh_tmp();
+                writeln!(self.body_ir, "  {t} = zext {sz} {len_reg} to i64").unwrap();
+                t
+            };
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_oob_abort_at(i64 {idx_i64}, i64 {len_i64}, ptr {f_sym}, i32 0)"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_array_oob_abort({sz} {idx_reg}, {sz} {len_reg})"
+            )
+            .unwrap();
+        }
+    }
 }

@@ -1553,7 +1553,7 @@ impl LlvmCodegen {
         };
 
         // Check `ensures` contracts before returning (save & restore ret_binding/result so early returns don't leak locals)
-        if self.opts.runtime_contracts && !fctx.contracts.is_empty() {
+        if self.should_emit_runtime_contracts(fctx.is_verified) && !fctx.contracts.is_empty() {
             let saved_ret_binding = fctx.locals.get(&fctx.ret_binding).cloned();
             let saved_result = fctx.locals.get("result").cloned();
             let saved_ret_narrow = fctx.narrowed_option_origins.remove(&fctx.ret_binding);

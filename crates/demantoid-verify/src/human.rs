@@ -595,3 +595,150 @@ pub fn has_visible_counterexample(cex: &[(String, String)]) -> bool {
     }
     !seen.is_empty() || !cex.is_empty()
 }
+
+/// Scans `assumptions` and `goal` for any `VirExpr::Opaque(tag)` nodes and returns
+/// deduplicated, human-readable explanations of what the verifier treated as opaque/unknown.
+pub fn collect_opaque_reasons(assumptions: &[VirExpr], goal: &VirExpr) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut seen = HashSet::new();
+    for a in assumptions {
+        collect_opaque_tags(a, &mut tags);
+    }
+    collect_opaque_tags(goal, &mut tags);
+
+    let mut reasons = Vec::new();
+    for tag in tags {
+        let desc = describe_opaque_tag(&tag);
+        if seen.insert(desc.clone()) {
+            reasons.push(desc);
+        }
+    }
+    reasons
+}
+
+fn describe_opaque_tag(tag: &str) -> String {
+    let base = tag.strip_prefix("__").unwrap_or(tag);
+    if let Some(rest) = base
+        .strip_prefix("post_while_")
+        .or_else(|| base.strip_prefix("while_"))
+        .or_else(|| base.strip_prefix("loop_"))
+    {
+        let var = strip_numeric_suffix(rest);
+        if matches!(var, "ret" | "brk" | "nxt") {
+            return "early `return`/`break`/`next` inside a loop".to_string();
+        }
+        return format!("loop-modified variable `{var}` (unannotated `while` loop)");
+    }
+    if let Some(rest) = base.strip_prefix("cond_mut_") {
+        let var = strip_numeric_suffix(rest);
+        return format!("mutation of `{var}` inside a loop condition");
+    }
+    if base == "in" || base.starts_with("in_") {
+        return "membership check (`in`)".to_string();
+    }
+    if base == "coalesce" || base.starts_with("coalesce_") {
+        return "null-coalescing assignment (`??=`)".to_string();
+    }
+    if base == "if_bind" || base.starts_with("if_bind_") {
+        return "pattern-binding condition (`if let`)".to_string();
+    }
+    if base == "pat_match" || base.starts_with("pat_match_") {
+        return "unsupported pattern match arm".to_string();
+    }
+    if base.starts_with("for_ret") || base.starts_with("expr_ret") || base.starts_with("sub_ret") {
+        return "early `return` inside a loop or sub-expression".to_string();
+    }
+    if base.starts_with("expr_brk")
+        || base.starts_with("expr_nxt")
+        || base.starts_with("sub_brk")
+        || base.starts_with("sub_nxt")
+    {
+        return "`break`/`next` control flow inside a sub-expression".to_string();
+    }
+    if base == "or_ok" || base.starts_with("or_ok_") {
+        return "`or` fallback expression".to_string();
+    }
+    if let Some(rest) = base.strip_prefix("merge_") {
+        let var = strip_numeric_suffix(rest);
+        return format!("merged branch value for `{var}`");
+    }
+    format!("unmodeled expression (`{base}`)")
+}
+
+fn collect_opaque_tags(e: &VirExpr, out: &mut Vec<String>) {
+    match e {
+        VirExpr::Opaque(tag) => out.push(tag.clone()),
+        VirExpr::Int(_) | VirExpr::Bool(_) | VirExpr::Unit | VirExpr::Var(_) => {}
+        VirExpr::Neg(a)
+        | VirExpr::Not(a)
+        | VirExpr::Field { base: a, .. }
+        | VirExpr::IsVariant { expr: a, .. }
+        | VirExpr::CtorArg { expr: a, .. } => collect_opaque_tags(a, out),
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b)
+        | VirExpr::Select { array: a, index: b } => {
+            collect_opaque_tags(a, out);
+            collect_opaque_tags(b, out);
+        }
+        VirExpr::Ite(c, t, f) => {
+            collect_opaque_tags(c, out);
+            collect_opaque_tags(t, out);
+            collect_opaque_tags(f, out);
+        }
+        VirExpr::Let { val, body, .. } => {
+            collect_opaque_tags(val, out);
+            collect_opaque_tags(body, out);
+        }
+        VirExpr::Store {
+            array,
+            index,
+            value,
+        } => {
+            collect_opaque_tags(array, out);
+            collect_opaque_tags(index, out);
+            collect_opaque_tags(value, out);
+        }
+        VirExpr::StructUpdate { base, updates } => {
+            collect_opaque_tags(base, out);
+            for (_, v) in updates {
+                collect_opaque_tags(v, out);
+            }
+        }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_opaque_tags(v, out);
+            }
+        }
+        VirExpr::Ctor { args, .. } | VirExpr::FnCall { args, .. } => {
+            for a in args {
+                collect_opaque_tags(a, out);
+            }
+        }
+        VirExpr::ForallRange { lo, hi, body, .. } => {
+            collect_opaque_tags(lo, out);
+            collect_opaque_tags(hi, out);
+            collect_opaque_tags(body, out);
+        }
+        VirExpr::CountBool { array, len, .. } | VirExpr::SeqSum { array, len, .. } => {
+            collect_opaque_tags(array, out);
+            collect_opaque_tags(len, out);
+        }
+    }
+}

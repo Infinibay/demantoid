@@ -1,5 +1,7 @@
 mod args;
+mod cache;
 mod commands;
+mod manifest;
 mod util;
 
 use std::env;
@@ -12,16 +14,73 @@ use commands::bench::cmd_bench;
 use commands::build::cmd_build;
 use commands::check::cmd_check;
 use commands::cmd_lsp;
+use commands::doc::cmd_doc;
+use commands::fix::cmd_fix;
 use commands::fmt::cmd_fmt;
 use commands::init::cmd_init;
 use commands::parse::cmd_parse;
+use commands::repl::cmd_repl;
 use commands::run::cmd_run;
 use commands::test::cmd_test;
 use commands::verify::cmd_verify;
 use util::find_project_subdir;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+    let mut passthrough = false;
+    while i < raw_args.len() {
+        let a = &raw_args[i];
+        if a == "--" {
+            passthrough = true;
+            args.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if !passthrough {
+            if let Some(val) = a.strip_prefix("--color=") {
+                match parse_color_choice(val) {
+                    Some(c) => util::set_color_choice(c),
+                    None => {
+                        util::cli_error(
+                            "C0001",
+                            &format!("invalid `--color` value `{val}`"),
+                            Some("use `--color=auto`, `--color=always`, or `--color=never`"),
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if a == "--color" {
+                if i + 1 >= raw_args.len() {
+                    util::cli_error(
+                        "C0001",
+                        "option `--color` requires a value",
+                        Some("use `--color auto`, `--color always`, or `--color never`"),
+                    );
+                    return ExitCode::FAILURE;
+                }
+                match parse_color_choice(&raw_args[i + 1]) {
+                    Some(c) => util::set_color_choice(c),
+                    None => {
+                        util::cli_error(
+                            "C0001",
+                            &format!("invalid `--color` value `{}`", raw_args[i + 1]),
+                            Some("use `--color auto`, `--color always`, or `--color never`"),
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        }
+        args.push(a.clone());
+        i += 1;
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         print_usage();
         return ExitCode::SUCCESS;
@@ -52,6 +111,12 @@ fn main() -> ExitCode {
             cmd_bench(&args[1..], std_root.as_deref(), rt_path.as_deref())
         }
         "fmt" => cmd_fmt(&args[1..]),
+        "fix" => cmd_fix(&args[1..], std_root.as_deref()),
+        "doc" => cmd_doc(&args[1..]),
+        "repl" => {
+            let rt_path = resolve_rt();
+            cmd_repl(std_root.as_deref(), rt_path.as_deref())
+        }
         "init" => cmd_init(&args[1..]),
         "test" => {
             let rt_path = resolve_rt();
@@ -109,9 +174,22 @@ fn print_usage() {
     println!("  dm audit  <file.dm> [--target <triple|arch|os>] [--os <os>] [--test] [--bench[=<name>]] [--strict-ffi] [--json]");
     println!("                                              Audit TCB (trusted / extern_spec / hash)");
     println!("  dm fmt    <file.dm>... [--check]            Format `.dm` files (canonical 2-space style)");
+    println!("  dm fix    <file.dm>... [--dry-run]          Apply deterministic FixIt suggestions automatically");
+    println!("  dm doc    <file.dm|dir> [--out <dir>]       Generate Markdown docs from `#` comments & contracts");
+    println!("  dm repl                                     Start interactive Demantoid REPL");
     println!("  dm init   <dir>                             Scaffold a new Demantoid project");
     println!("  dm test   [path] [--filter <substr>] [-O0..-O3|-Os|-Oz|-Ofast]");
     println!("                                              Discover & run `*_test.dm` / `*_spec.dm` suites natively with #[cfg(test)] (default -O1)");
     println!("  dm lsp                                      Start the stdio JSON-RPC 2.0 Language Server");
     println!("  dm --version | -V                           Print compiler version");
+    println!("  Global options: --color=auto|always|never");
+}
+
+fn parse_color_choice(val: &str) -> Option<util::ColorChoice> {
+    match val {
+        "auto" => Some(util::ColorChoice::Auto),
+        "always" => Some(util::ColorChoice::Always),
+        "never" => Some(util::ColorChoice::Never),
+        _ => None,
+    }
 }

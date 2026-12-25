@@ -246,29 +246,40 @@ impl<'a> VirLowerer<'a> {
                 contracts,
                 body,
             } => {
-                let invariants: Vec<&Expr> = contracts
+                let mut iter_mod = HashSet::new();
+                let mut break_mod = HashSet::new();
+                collect_modified_vars_in_expr_with_muts(
+                    cond,
+                    Some(&self.mutating_self_fns),
+                    &mut iter_mod,
+                );
+                let (_, body_has_break) = collect_backedge_modified_vars_with_muts(
+                    body,
+                    Some(&self.mutating_self_fns),
+                    &self.consts,
+                    &mut iter_mod,
+                    &mut break_mod,
+                );
+                let (cond_has_break, _) = expr_scan_loop_ctrl(cond);
+                let has_break = body_has_break || cond_has_break;
+
+                let inferred = loop_infer::infer_while_contracts(
+                    cond,
+                    contracts,
+                    body,
+                    env,
+                    var_types,
+                    &iter_mod,
+                    has_break,
+                );
+                let mut invariants: Vec<&Expr> = contracts
                     .iter()
                     .filter(|c| matches!(c.kind, ContractKind::Invariant))
                     .map(|c| &c.expr)
                     .collect();
+                invariants.extend(inferred.invariants.iter().map(|c| &c.expr));
 
                 if !invariants.is_empty() {
-                    let mut iter_mod = HashSet::new();
-                    let mut break_mod = HashSet::new();
-                    collect_modified_vars_in_expr_with_muts(
-                        cond,
-                        Some(&self.mutating_self_fns),
-                        &mut iter_mod,
-                    );
-                    let (_, body_has_break) = collect_backedge_modified_vars_with_muts(
-                        body,
-                        Some(&self.mutating_self_fns),
-                        &self.consts,
-                        &mut iter_mod,
-                        &mut break_mod,
-                    );
-                    let (cond_has_break, _) = expr_scan_loop_ctrl(cond);
-                    let has_break = body_has_break || cond_has_break;
 
                     // Build normal-exit environment and post-loop assumptions
                     let (exit_env, exit_hyps) = if !has_break {

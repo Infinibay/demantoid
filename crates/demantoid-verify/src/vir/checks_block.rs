@@ -177,32 +177,44 @@ impl<'a> VirLowerer<'a> {
                     contracts,
                     body,
                 } => {
-                    let invariants: Vec<&ContractClause> = contracts
+                    let mut iter_mod = HashSet::new();
+                    let mut break_mod = HashSet::new();
+                    collect_modified_vars_in_expr_with_muts(
+                        cond,
+                        Some(&self.mutating_self_fns),
+                        &mut iter_mod,
+                    );
+                    let (_, body_has_break) = collect_backedge_modified_vars_with_muts(
+                        body,
+                        Some(&self.mutating_self_fns),
+                        &self.consts,
+                        &mut iter_mod,
+                        &mut break_mod,
+                    );
+                    let (cond_has_break, cond_has_next) = expr_scan_loop_ctrl(cond);
+                    let has_break = body_has_break || cond_has_break;
+
+                    let inferred = loop_infer::infer_while_contracts(
+                        cond,
+                        contracts,
+                        body,
+                        local_env,
+                        local_types,
+                        &iter_mod,
+                        has_break,
+                    );
+                    let mut invariants: Vec<&ContractClause> = contracts
                         .iter()
                         .filter(|c| matches!(c.kind, ContractKind::Invariant))
                         .collect();
-                    let decreases_clauses: Vec<&ContractClause> = contracts
+                    invariants.extend(inferred.invariants.iter());
+                    let mut decreases_clauses: Vec<&ContractClause> = contracts
                         .iter()
                         .filter(|c| matches!(c.kind, ContractKind::Decreases))
                         .collect();
+                    decreases_clauses.extend(inferred.decreases.iter());
 
                     if !invariants.is_empty() || !decreases_clauses.is_empty() {
-                        let mut iter_mod = HashSet::new();
-                        let mut break_mod = HashSet::new();
-                        collect_modified_vars_in_expr_with_muts(
-                            cond,
-                            Some(&self.mutating_self_fns),
-                            &mut iter_mod,
-                        );
-                        let (_, body_has_break) = collect_backedge_modified_vars_with_muts(
-                            body,
-                            Some(&self.mutating_self_fns),
-                            &self.consts,
-                            &mut iter_mod,
-                            &mut break_mod,
-                        );
-                        let (cond_has_break, cond_has_next) = expr_scan_loop_ctrl(cond);
-                        let has_break = body_has_break || cond_has_break;
 
                         // 1. Loop invariant initiation: each invariant must hold on entry
                         for inv in &invariants {

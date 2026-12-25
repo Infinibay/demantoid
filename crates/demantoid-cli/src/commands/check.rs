@@ -5,6 +5,7 @@ use demantoid_codegen_llvm::{TargetOs, TargetSpec};
 use demantoid_typeck::load_and_check_with_cfg;
 
 use crate::args::{resolve_target_spec, try_parse_bench_flag, try_parse_target_arg};
+use crate::manifest::discover_manifest;
 use crate::util::{cli_error, render_errors};
 
 pub(crate) fn cmd_check(args: &[String], std_root: Option<&Path>) -> ExitCode {
@@ -51,9 +52,18 @@ pub(crate) fn cmd_check(args: &[String], std_root: Option<&Path>) -> ExitCode {
     }
 
     if files.is_empty() {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        if let Some(m) = discover_manifest(&cwd) {
+            let entry = m.resolved_entry();
+            if entry.is_file() {
+                files.push(entry.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if files.is_empty() {
         cli_error(
             "C0002",
-            "`dm check` requires at least one `.dm` file",
+            "`dm check` requires at least one `.dm` file (or a `demantoid.toml` project manifest)",
             Some("usage: `dm check <file.dm>... [--target <triple>] [--test]`"),
         );
         return ExitCode::FAILURE;

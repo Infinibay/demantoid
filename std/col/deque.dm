@@ -189,6 +189,10 @@ impl[T] Deque[T]
     @len
   end
 
+  pub def len -> Int64
+    @len
+  end
+
   pub def empty? -> Bool
     @len == 0
   end
@@ -589,6 +593,10 @@ impl[K: Hashable + Equatable, V] LruCache[K, V]
   end
 
   pub def size -> Int64
+    @len
+  end
+
+  pub def len -> Int64
     @len
   end
 

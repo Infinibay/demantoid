@@ -21,7 +21,29 @@ impl Parser {
             )
             && !self.looks_like_attributed_when()
         {
-            stmts.push(self.parse_stmt()?);
+            let before_pos = self.pos;
+            match self.parse_stmt() {
+                Ok(s) => stmts.push(s),
+                Err(()) => {
+                    if self.depth_exceeded {
+                        return Err(());
+                    }
+                    self.sync_to_stmt_boundary();
+                    if self.pos == before_pos
+                        && !matches!(
+                            self.peek_kind(),
+                            TokenKind::KwEnd
+                                | TokenKind::KwElse
+                                | TokenKind::KwElsif
+                                | TokenKind::KwWhen
+                                | TokenKind::RBrace
+                                | TokenKind::Eof
+                        )
+                    {
+                        self.bump();
+                    }
+                }
+            }
             self.skip_newlines();
         }
         if self.depth_exceeded {
@@ -123,20 +145,72 @@ impl Parser {
 
     pub(crate) fn parse_while_stmt(&mut self, start: Span) -> Result<Stmt, ()> {
         self.bump();
-        let cond = self.parse_expr()?;
+        let if_cond = self.parse_if_cond()?;
         self.skip_newlines();
         let contracts = self.parse_contract_clauses()?;
         let body = self.parse_block_until_end()?;
         let end = self.expect(TokenKind::KwEnd, "`end` for while")?.span;
-        Ok(Stmt {
-            attrs: Vec::new(),
-            kind: StmtKind::While {
-                cond,
-                contracts,
-                body,
-            },
-            span: start.merge(end),
-        })
+        let full_span = start.merge(end);
+        match if_cond {
+            IfCond::Expr(cond) => Ok(Stmt {
+                attrs: Vec::new(),
+                kind: StmtKind::While {
+                    cond,
+                    contracts,
+                    body,
+                },
+                span: full_span,
+            }),
+            IfCond::Binding { pattern, value } => {
+                // Desugar `while Some(x) = expr ... end` to:
+                //   while true
+                //     match expr
+                //       when Some(x) => <body>
+                //       when _       => break
+                //     end
+                //   end
+                let match_expr = Expr {
+                    kind: ExprKind::Match {
+                        scrutinee: Box::new(value),
+                        arms: vec![
+                            MatchArm {
+                                attrs: Vec::new(),
+                                pattern,
+                                body,
+                                span: full_span,
+                            },
+                            MatchArm {
+                                attrs: Vec::new(),
+                                pattern: Pattern::Wildcard,
+                                body: vec![Stmt {
+                                    attrs: Vec::new(),
+                                    kind: StmtKind::Break { guard: None },
+                                    span: end,
+                                }],
+                                span: end,
+                            },
+                        ],
+                    },
+                    span: full_span,
+                };
+                Ok(Stmt {
+                    attrs: Vec::new(),
+                    kind: StmtKind::While {
+                        cond: Expr {
+                            kind: ExprKind::BoolLit(true),
+                            span: start,
+                        },
+                        contracts,
+                        body: vec![Stmt {
+                            attrs: Vec::new(),
+                            kind: StmtKind::Expr(match_expr),
+                            span: full_span,
+                        }],
+                    },
+                    span: full_span,
+                })
+            }
+        }
     }
 
     pub(crate) fn parse_for_stmt(&mut self, start: Span) -> Result<Stmt, ()> {
@@ -210,6 +284,7 @@ impl Parser {
                 TokenKind::Ident(s) => s.clone(),
                 _ => String::new(),
             };
+            let var_span = self.peek_at(1).span;
             let kw_span = self.peek().span;
             self.errors.push(
                 Diagnostic::new(
@@ -220,30 +295,47 @@ impl Parser {
                 .with_label(format!("remove `{kw}` here"))
                 .with_help(format!(
                     "declare local variables directly: `{var_name} = ...` or `{var_name}: Type = ...`"
-                )),
+                ))
+                .with_fix_it(
+                    Span::new(kw_span.start, var_span.start),
+                    "",
+                    format!("remove `{kw}`"),
+                ),
             );
             return Err(());
         }
 
-        // Helpful diagnostic for Rust-style `mut x: Type = expr` typed local declaration
+        // Decision B: accept `mut x: Type = expr` and `mut x = expr` as valid local bindings
+        // while emitting an actionable `W0001` warning + 1-click `FixIt` to remove redundant `mut`.
         if matches!(self.peek_kind(), TokenKind::KwMut)
             && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
-            && matches!(self.peek_at(2).kind, TokenKind::Colon)
+            && matches!(self.peek_at(2).kind, TokenKind::Colon | TokenKind::Eq)
         {
-            let mut_span = self.peek().span;
-            let var_name = match &self.peek_at(1).kind {
+            let mut_span = self.bump().span;
+            let var_tok = self.peek().clone();
+            let var_name = match &var_tok.kind {
                 TokenKind::Ident(s) => s.clone(),
                 _ => String::new(),
             };
-            self.errors.push(
-                Diagnostic::new("local variables do not use `mut`", mut_span)
-                    .with_code("P0001")
-                    .with_label("remove `mut` here")
+            let is_typed = matches!(self.peek_at(1).kind, TokenKind::Colon);
+            let example = if is_typed {
+                format!("{var_name}: Type = ...")
+            } else {
+                format!("{var_name} = ...")
+            };
+            self.warnings.push(
+                Diagnostic::warning("local variables do not need `mut`", mut_span)
+                    .with_code("W0001")
+                    .with_label("redundant `mut` on local variable")
                     .with_help(format!(
-                        "local variables are mutable by default; write `{var_name}: Type = ...` (use `mut` only on function parameters or mut-borrows)"
-                    )),
+                        "local variables are mutable by default; write `{example}` (use `mut` only on function parameters or mut-borrows)"
+                    ))
+                    .with_fix_it(
+                        Span::new(mut_span.start, var_tok.span.start),
+                        "",
+                        "remove redundant `mut`",
+                    ),
             );
-            return Err(());
         }
 
         // Typed local binding: `name: Type = expr`

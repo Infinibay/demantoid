@@ -150,6 +150,10 @@ impl ValueArena
     @nodes.size.to_int
   end
 
+  pub def len -> Int64
+    @nodes.size.to_int
+  end
+
   pub def empty? -> Bool
     @nodes.empty?
   end
@@ -275,6 +279,10 @@ impl ValueArena
       when ValueKind::Null then true
       when _ then false
     end
+  end
+
+  pub def null?(id: Int64) -> Bool
+    is_null?(id)
   end
 
   pub def as_bool(id: Int64) -> Option[Bool]
@@ -415,5 +423,61 @@ impl ValueArena
       end
     end
     Some(cur)
+  end
+
+  # --- Ergonomic Field Helpers (used by `#[derive(Serialize, Deserialize)]` & app code) ---
+
+  pub def obj_set_str!(obj_id: Int64, key: StrView, val: StrView)
+    vid = add_str!(val)
+    object_set!(obj_id, key, vid)
+  end
+
+  pub def obj_set_int!(obj_id: Int64, key: StrView, val: Int64)
+    vid = add_int!(val)
+    object_set!(obj_id, key, vid)
+  end
+
+  pub def obj_set_float!(obj_id: Int64, key: StrView, val: Float64)
+    vid = add_float!(val)
+    object_set!(obj_id, key, vid)
+  end
+
+  pub def obj_set_bool!(obj_id: Int64, key: StrView, val: Bool)
+    vid = add_bool!(val)
+    object_set!(obj_id, key, vid)
+  end
+
+  pub def obj_set_null!(obj_id: Int64, key: StrView)
+    vid = add_null!
+    object_set!(obj_id, key, vid)
+  end
+
+  pub def obj_get_str(obj_id: Int64, key: StrView) -> Option[String]
+    id_opt = object_get(obj_id, key)
+    return None if id_opt.none?
+    s_opt = as_str(id_opt.unwrap)
+    if s_opt.some?
+      Some(s_opt.unwrap.to_string)
+    else
+      None
+    end
+  end
+
+  pub def obj_get_int(obj_id: Int64, key: StrView) -> Option[Int64]
+    id_opt = object_get(obj_id, key)
+    return None if id_opt.none?
+    as_int(id_opt.unwrap)
+  end
+
+  pub def obj_get_float(obj_id: Int64, key: StrView) -> Option[Float64]
+    id_opt = object_get(obj_id, key)
+    return None if id_opt.none?
+    as_number(id_opt.unwrap)
+  end
+
+  pub def obj_get_bool(obj_id: Int64, key: StrView) -> Option[Bool]
+    id_opt = object_get(obj_id, key)
+    return None if id_opt.none?
+    as_bool(id_opt.unwrap)
   end
 end

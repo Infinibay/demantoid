@@ -190,6 +190,10 @@ impl[T: Hashable + Equatable] Set[T]
     @len
   end
 
+  pub def len -> Int64
+    @len
+  end
+
   pub def empty? -> Bool
     @len == 0
   end

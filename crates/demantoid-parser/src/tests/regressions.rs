@@ -1006,12 +1006,23 @@ fn parser_diagnostics_use_human_token_names_and_helpful_mut_local_hint() {
     let joined: String = errs.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join("\n");
     assert!(!joined.contains("KwEnd") && !joined.contains("Eof"), "raw debug token leaked: {joined}");
 
-    // 2. Rust-style `mut x: UInt64 = 100` gives actionable P0001 help
-    let bad_mut = "def f -> UInt64\n  mut x: UInt64 = 100_u64\n  x\nend\n";
-    let errs = parse_str(bad_mut).expect_err("`mut x: UInt64 = ...` must fail with helpful hint");
-    assert_eq!(errs[0].code.as_deref(), Some("P0001"));
-    assert!(errs[0].message.contains("local variables do not use `mut`"), "{errs:?}");
-    assert!(errs[0].helps.iter().any(|h| h.contains("x: Type = ...")), "{errs:?}");
+    // 2. Rust-style `mut x: UInt64 = 100` and `mut y = 10` parse cleanly with W0001 warning + FixIt
+    let warn_mut = "def f -> UInt64\n  mut x: UInt64 = 100_u64\n  mut y = 10_u64\n  x + y\nend\n";
+    let (_prog, warns) = crate::parse_str_with_warnings(warn_mut)
+        .expect("`mut` local declarations should parse with W0001 warnings");
+    assert_eq!(warns.len(), 2, "expected 2 W0001 warnings, got: {warns:?}");
+    assert!(warns.iter().all(|w| w.is_warning() && w.code.as_deref() == Some("W0001")));
+    assert!(warns.iter().all(|w| w.fix_its.len() == 1 && w.fix_its[0].replacement.is_empty()));
+
+    // 2b. Error recovery inside a function body does NOT cascade into top-level errors!
+    let single_bad_stmt = "def f -> Int64\n  let x = 1\n  y = 2\n  y + 3\nend\n";
+    let errs = parse_str(single_bad_stmt).expect_err("`let x = 1` must fail");
+    assert_eq!(
+        errs.len(),
+        1,
+        "error recovery in parse_block_until_end must emit 1 error (no cascade), got: {errs:?}"
+    );
+    assert_eq!(errs[0].code.as_deref(), Some("P0002"));
 
     // 3. `let x = 1` / `var x = 1` -> P0002
     let bad_let = "def f -> Int64\n  let x = 1\n  x\nend\n";
@@ -1047,4 +1058,39 @@ fn parser_diagnostics_use_human_token_names_and_helpful_mut_local_hint() {
     let errs = parse_str(bad_eq).expect_err("`a === b` must fail with P0020");
     assert_eq!(errs[0].code.as_deref(), Some("P0020"));
     assert!(errs[0].helps.iter().any(|h| h.contains("replace `===` with `==`")), "{errs:?}");
+}
+
+#[test]
+fn parses_while_pattern_binding_desugaring() {
+    let src = r#"
+def drain(mut xs: Array[Int64]) -> Int64
+  total = 0
+  while Some(v) = xs.pop!
+    total += v
+  end
+  total
+end
+"#;
+    let prog = parse_str(src).expect("`while Some(v) = expr` must parse and desugar");
+    let ItemKind::Fn(f) = &prog.items[0].kind else {
+        panic!("expected fn");
+    };
+    let Some(FnBody::Block(stmts)) = &f.body else {
+        panic!("expected block body");
+    };
+    assert!(
+        matches!(
+            &stmts[1].kind,
+            StmtKind::While {
+                cond: Expr { kind: ExprKind::BoolLit(true), .. },
+                body,
+                ..
+            } if body.len() == 1 && matches!(
+                &body[0].kind,
+                StmtKind::Expr(Expr { kind: ExprKind::Match { arms, .. }, .. }) if arms.len() == 2
+            )
+        ),
+        "expected desugared `while true; match ... when Some(v) => ... when _ => break end; end`, got: {:?}",
+        stmts[1].kind
+    );
 }

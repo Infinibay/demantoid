@@ -179,6 +179,7 @@ fn fuzz_full_pipeline_no_panic(src: &str) {
             &VerifyOptions {
                 emit_cert_dir: None,
                 run_verifier: true,
+                suggest: false,
             },
         );
     }
@@ -3257,6 +3258,7 @@ end
         &VerifyOptions {
             emit_cert_dir: None,
             run_verifier: true,
+            suggest: false,
         },
     );
     assert!(

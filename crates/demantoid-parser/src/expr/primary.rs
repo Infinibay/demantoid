@@ -152,7 +152,8 @@ impl Parser {
                         Diagnostic::new("Demantoid uses `==` for equality, not `===`", tok.span)
                             .with_code("P0020")
                             .with_label("unexpected extra `=`")
-                            .with_help("replace `===` with `==`"),
+                            .with_help("replace `===` with `==`")
+                            .with_fix_it(tok.span, "", "remove extra `=`"),
                     );
                 } else {
                     let found = crate::parser::display_token(&tok.kind);
@@ -648,6 +649,21 @@ impl Parser {
                 return Ok(IfCond::Binding { pattern, value });
             }
             self.pos = saved;
+        }
+        // Try `if Some(x) = expr`, `if Ok(v) = expr`, `if Enum::Variant(x) = expr`
+        if matches!(self.peek_kind(), TokenKind::Ident(_))
+            && matches!(self.peek_at(1).kind, TokenKind::LParen | TokenKind::ColonColon)
+        {
+            let saved_errs = self.errors.len();
+            if let Ok(pattern) = self.parse_pattern() {
+                if matches!(self.peek_kind(), TokenKind::Eq) {
+                    self.bump();
+                    let value = self.parse_expr()?;
+                    return Ok(IfCond::Binding { pattern, value });
+                }
+            }
+            self.pos = saved;
+            self.errors.truncate(saved_errs);
         }
         Ok(IfCond::Expr(self.parse_expr()?))
     }

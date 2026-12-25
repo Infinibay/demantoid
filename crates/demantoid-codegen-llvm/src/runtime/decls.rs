@@ -59,6 +59,8 @@ declare void @dm_rt_array_grow_one(ptr captures(none)) #13
 declare i1 @dm_array_pop(ptr captures(none), ptr captures(none)) #7
 declare ptr @dm_array_get_ptr(ptr captures(none), {sz}) #10
 declare void @dm_rt_array_oob_abort({sz}, {sz}) #11
+declare void @dm_rt_oob_abort_at(i64, i64, ptr, i32) #11
+declare void @dm_rt_panic_at(ptr, ptr, i32) #11
 declare {sz} @dm_array_len(ptr captures(none)) #2
 declare void @dm_array_reverse(ptr captures(none)) #0
 declare void @dm_array_free(ptr captures(none)) #9
@@ -181,6 +183,7 @@ declare i64 @dm_combine_mul_i64(i64, i64) #1
 declare double @dm_combine_add_f64(double, double) #1
 declare double @dm_combine_mul_f64(double, double) #1
 declare void @dm_contract_fail(ptr, ptr, ptr) #11
+declare void @dm_rt_contract_fail_at(ptr, ptr, ptr, i32) #11
 declare void @llvm.memcpy.p0.p0.{sz}(ptr, ptr, {sz}, i1)
 declare i32 @memcmp(ptr, ptr, {sz}) #5
 declare void @llvm.memset.p0.{sz}(ptr, i8, {sz}, i1)

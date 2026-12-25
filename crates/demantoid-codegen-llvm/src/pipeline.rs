@@ -1307,6 +1307,9 @@ pub fn run_llvm_pipeline_with_options(
 
         let mut link_cmd = Command::new("clang");
         link_cmd.arg(format!("--target={}", spec.triple()));
+        if opt_cfg.level == OptLevel::O0 {
+            link_cmd.arg("-g");
+        }
         if matches!(spec.os, TargetOs::Linux | TargetOs::Freebsd) && has_lld() {
             link_cmd.arg("-fuse-ld=lld");
         }

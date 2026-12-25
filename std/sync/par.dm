@@ -351,3 +351,19 @@ end
 pub def scale_f64!(mut arr: Array[Float64], factor: Float64)
   scale_f64_with_threads!(mut arr, factor, num_threads)
 end
+
+# Fallible map over `arr`, propagating the first `Err(e)` returned by `f`.
+pub def try_map[T, U, E](arr: Array[T], f: Fn(T) -> Result[U, E]) -> Result[Array[U], E]
+  n = arr.size.to_int
+  out = Array[U].with_capacity(arr.size)
+  i = 0
+  while i < n
+    res = f(arr[i])
+    if res.err?
+      return Err(res.unwrap_err)
+    end
+    out.push!(res.unwrap)
+    i += 1
+  end
+  Ok(out)
+end

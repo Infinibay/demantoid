@@ -21,7 +21,7 @@ pub use demantoid_opt::{
 };
 pub use emit::{
     compile_to_native, compile_to_native_full, emit_llvm_ir, emit_llvm_ir_with_stats,
-    CodegenOptions,
+    CodegenOptions, ContractMode,
 };
 pub use pipeline::{resolve_rust_runtime_lib, EmitTargets, LinkConfig};
 

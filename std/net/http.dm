@@ -18,6 +18,8 @@ import std.io.compress
 import std.io.fs
 import std.io.path
 import std.col.map
+import std.data.value
+import std.data.json
 import std.crypto.encoding
 import std.crypto.rand
 import std.net
@@ -1454,6 +1456,18 @@ impl HttpRequest
     ""
   end
 
+  pub def param_opt(name: StrView) -> Option[String]
+    n = @param_keys.size.to_int
+    i = 0
+    while i < n
+      if @param_keys[i] == name
+        return Some(@param_vals[i].clone)
+      end
+      i += 1
+    end
+    None
+  end
+
   pub def query(name: StrView) -> String
     url.query_get(@raw_query, name).unwrap_or("")
   end
@@ -1641,6 +1655,10 @@ impl HttpResponse
       headers: take hdrs,
       body_bytes: str_to_byte_array(body)
     )
+  end
+
+  pub def json_ok(body: StrView) -> HttpResponse
+    HttpResponse.json(200, body)
   end
 
   pub def html(status: Int64, body: StrView) -> HttpResponse
@@ -3413,6 +3431,21 @@ pub def post(target_url: StrView, content_type: StrView, body: StrView) -> Resul
   client.post(target_url, content_type, body)
 end
 
+# Performs an HTTP GET request and parses the JSON response body into a `ValueArena`.
+pub def get_json(target_url: StrView) -> Result[ValueArena, IoError]
+  resp = try get(target_url)
+  if !resp.ok?
+    return Err(IoError.other("HTTP GET #{target_url} failed with status #{resp.status}"))
+  end
+  body = resp.body_str
+  parsed = json.parse(body)
+  if parsed.ok?
+    Ok(parsed.unwrap)
+  else
+    Err(IoError.invalid("HTTP GET #{target_url}: invalid JSON response: #{parsed.unwrap_err.detail}"))
+  end
+end
+
 # ============================================================
 # 11. HttpRouter (`Fn(HttpRequest) -> HttpResponse`, Middleware, 405 Allow, HEAD Fallback)
 # ============================================================
@@ -3436,6 +3469,18 @@ impl HttpRouteMatch
       i += 1
     end
     ""
+  end
+
+  pub def param_opt(name: StrView) -> Option[String]
+    n = @param_keys.size.to_int
+    i = 0
+    while i < n
+      if @param_keys[i] == name
+        return Some(@param_vals[i].clone)
+      end
+      i += 1
+    end
+    None
   end
 end
 
@@ -3873,6 +3918,193 @@ impl HttpRouter
     end
 
     # RFC 9110 §9.3.2: HEAD responses carry identical headers (including Content-Length) with empty body
+    if is_head
+      if !resp.headers.has?("Content-Length") && !resp.headers.has?("Transfer-Encoding")
+        resp.set_header!("Content-Length", "#{resp.body_bytes.size.to_int}")
+      end
+      resp.body_bytes.clear!
+    end
+    resp
+  end
+end
+
+# Generic stateful HTTP router passing application state `S` (e.g. DB handle, config, cache)
+# cleanly to every route handler and middleware without needing capturing closures.
+pub struct StatefulRouter[S]
+  methods: Array[String]
+  patterns: Array[String]
+  handlers: Array[Fn(HttpRequest, S) -> HttpResponse]
+  before_mw: Array[Fn(HttpRequest, S) -> Option[HttpResponse]]
+  after_mw: Array[Fn(HttpRequest, HttpResponse, S) -> HttpResponse]
+end
+
+impl[S] StatefulRouter[S]
+  pub def new -> StatefulRouter[S]
+    StatefulRouter[S].new(
+      methods: Array[String].new,
+      patterns: Array[String].new,
+      handlers: Array[Fn(HttpRequest, S) -> HttpResponse].new,
+      before_mw: Array[Fn(HttpRequest, S) -> Option[HttpResponse]].new,
+      after_mw: Array[Fn(HttpRequest, HttpResponse, S) -> HttpResponse].new
+    )
+  end
+
+  pub def route!(method: StrView, pattern: StrView, handler: Fn(HttpRequest, S) -> HttpResponse)
+    @methods.push!(method.to_string)
+    @patterns.push!(pattern.to_string)
+    @handlers.push!(handler)
+  end
+
+  pub def get!(pattern: StrView, handler: Fn(HttpRequest, S) -> HttpResponse)
+    route!("GET", pattern, handler)
+  end
+
+  pub def post!(pattern: StrView, handler: Fn(HttpRequest, S) -> HttpResponse)
+    route!("POST", pattern, handler)
+  end
+
+  pub def put!(pattern: StrView, handler: Fn(HttpRequest, S) -> HttpResponse)
+    route!("PUT", pattern, handler)
+  end
+
+  pub def patch!(pattern: StrView, handler: Fn(HttpRequest, S) -> HttpResponse)
+    route!("PATCH", pattern, handler)
+  end
+
+  pub def delete!(pattern: StrView, handler: Fn(HttpRequest, S) -> HttpResponse)
+    route!("DELETE", pattern, handler)
+  end
+
+  pub def use_before!(mw: Fn(HttpRequest, S) -> Option[HttpResponse])
+    @before_mw.push!(mw)
+  end
+
+  pub def use_after!(mw: Fn(HttpRequest, HttpResponse, S) -> HttpResponse)
+    @after_mw.push!(mw)
+  end
+
+  def find_route_idx(method: StrView, p: StrView, mut pkeys: Array[String], mut pvals: Array[String]) -> Int64
+    n = @methods.size.to_int
+    i = 0
+    while i < n
+      if @methods[i].casecmp?(method)
+        pkeys.clear!
+        pvals.clear!
+        if match_pattern(@patterns[i].as_str, p, mut pkeys, mut pvals)
+          return i
+        end
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def allowed_methods_for(p: StrView) -> Array[String]
+    allowed = Array[String].new
+    pkeys = Array[String].new
+    pvals = Array[String].new
+    n = @methods.size.to_int
+    has_get = false
+    has_head = false
+    i = 0
+    while i < n
+      pkeys.clear!
+      pvals.clear!
+      if match_pattern(@patterns[i].as_str, p, mut pkeys, mut pvals)
+        m = @methods[i].as_str
+        if m.casecmp?("GET")
+          has_get = true
+        elsif m.casecmp?("HEAD")
+          has_head = true
+        end
+        dup = false
+        j = 0
+        while j < allowed.size.to_int
+          if allowed[j].casecmp?(m)
+            dup = true
+            break
+          end
+          j += 1
+        end
+        if !dup
+          allowed.push!(m.to_string)
+        end
+      end
+      i += 1
+    end
+    if has_get && !has_head
+      allowed.push!("HEAD")
+    end
+    allowed
+  end
+
+  pub def dispatch(req: HttpRequest, state: S) -> HttpResponse
+    pkeys = Array[String].new
+    pvals = Array[String].new
+    is_head = req.method.casecmp?("HEAD")
+
+    idx = find_route_idx(req.method, req.path, mut pkeys, mut pvals)
+    if idx < 0 && is_head
+      idx = find_route_idx("GET", req.path, mut pkeys, mut pvals)
+    end
+
+    req_ctx = req.clone
+    if idx >= 0
+      req_ctx.param_keys = Array[String].with_capacity(pkeys.size)
+      req_ctx.param_vals = Array[String].with_capacity(pvals.size)
+      pi = 0
+      while pi < pkeys.size.to_int
+        req_ctx.param_keys.push!(pkeys[pi].clone)
+        req_ctx.param_vals.push!(pvals[pi].clone)
+        pi += 1
+      end
+    end
+
+    bi = 0
+    while bi < @before_mw.size.to_int
+      bf = @before_mw[bi]
+      if early = bf(req_ctx, state)
+        if is_head
+          if !early.headers.has?("Content-Length") && !early.headers.has?("Transfer-Encoding")
+            early.set_header!("Content-Length", "#{early.body_bytes.size.to_int}")
+          end
+          early.body_bytes.clear!
+        end
+        return early
+      end
+      bi += 1
+    end
+
+    resp = if idx < 0
+      allowed = allowed_methods_for(req_ctx.path)
+      if !allowed.empty?
+        mut sb = String.with_capacity(32)
+        ai = 0
+        while ai < allowed.size.to_int
+          if ai > 0
+            sb << ", "
+          end
+          sb << allowed[ai]
+          ai += 1
+        end
+        r405 = HttpResponse.text(405, "Method Not Allowed")
+        r405.set_header!("Allow", sb)
+        r405
+      else
+        HttpResponse.text(404, "Not Found")
+      end
+    else
+      h = @handlers[idx]
+      h(req_ctx, state)
+    end
+
+    ai = 0
+    while ai < @after_mw.size.to_int
+      af = @after_mw[ai]
+      resp = af(req_ctx, take resp, state)
+      ai += 1
+    end
+
     if is_head
       if !resp.headers.has?("Content-Length") && !resp.headers.has?("Transfer-Encoding")
         resp.set_header!("Content-Length", "#{resp.body_bytes.size.to_int}")

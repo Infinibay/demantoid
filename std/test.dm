@@ -12,6 +12,7 @@ module StdTest
 
 import std.prelude
 import std.os
+import std.io.fs
 
 #[cfg(test)]
 extern_spec("dm_rt", allocator: :none)
@@ -912,5 +913,29 @@ impl BenchTimer
     ms = elapsed_ms
     npo = ns_per_op
     puts "  [BENCH] #{@name}: #{Math.fmt_f64(ms, 3_i32)} ms (#{@iters} iters, #{Math.fmt_f64(npo, 1_i32)} ns/op)"
+  end
+end
+
+# ============================================================
+# 7. Snapshot Testing (`expect_snapshot!`)
+# ============================================================
+
+# Compares `actual` against `__snapshots__/<name>.snap`.
+# Creates or overwrites the snapshot when `DM_UPDATE_SNAPSHOTS=1` (or `dm test --update-snapshots`)
+# is set, or when the snapshot file does not exist yet.
+pub def expect_snapshot!(name: StrView, actual: StrView)
+  dir = "__snapshots__"
+  snap_path = "#{dir}/#{name}.snap"
+  updating = Env.has?("DM_UPDATE_SNAPSHOTS") && Env.get("DM_UPDATE_SNAPSHOTS") == "1"
+  if updating || !File.exists?(snap_path)
+    _ = fs.mkdir_all(dir, 493_i32)
+    File.write(snap_path, actual)
+    return
+  end
+  expected = File.read(snap_path)
+  if expected != actual
+    fail_expectation!(
+      "snapshot mismatch for '#{name}' (#{snap_path}):\n  expected: #{expected}\n  actual:   #{actual}\n  help: run with `DM_UPDATE_SNAPSHOTS=1` (or `dm test --update-snapshots`) to update"
+    )
   end
 end

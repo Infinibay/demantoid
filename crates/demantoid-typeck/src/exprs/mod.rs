@@ -117,6 +117,47 @@ impl Checker {
                 }
             }
         }
+        // Bidirectional literal inference: unsuffixed `10` / `0.5` adopt the expected numeric type!
+        if let Some(exp) = expected.map(Ty::base_ty) {
+            if Self::is_unsuffixed_int_lit(expr) && exp.is_int() {
+                return (exp.clone(), Origin::StaticLit);
+            }
+            if Self::is_unsuffixed_float_lit(expr) && exp.is_float() {
+                return (exp.clone(), Origin::StaticLit);
+            }
+            if let (ExprKind::ArrayLit(elems), Ty::Array(exp_elem)) = (&expr.kind, exp) {
+                if elems.is_empty() {
+                    if self.no_alloc {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "dynamic array literal `[...]` allocates on the heap, which is forbidden in a `no_alloc` module; use `FixedArray`",
+                                expr.span,
+                            )
+                            .with_code("N0001")
+                            .with_label("heap allocation forbidden in `no_alloc`")
+                            .with_help("use `FixedArray[T, N]` (stack-allocated) instead of a dynamic `[...]` literal"),
+                        );
+                    }
+                    return (Ty::Array(exp_elem.clone()), Origin::LocalOwned);
+                }
+            }
+            if let (ExprKind::MapLit(entries), Ty::Map(ek, ev)) = (&expr.kind, exp) {
+                if entries.is_empty() {
+                    if self.no_alloc {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "map literal `{...}` allocates on the heap, which is forbidden in a `no_alloc` module",
+                                expr.span,
+                            )
+                            .with_code("N0001")
+                            .with_label("heap allocation forbidden in `no_alloc`")
+                            .with_help("avoid map literals in `no_alloc` modules"),
+                        );
+                    }
+                    return (Ty::Map(ek.clone(), ev.clone()), Origin::LocalOwned);
+                }
+            }
+        }
         // Propagate expected `Array[Fn(...)]` element type into array literal elements!
         if let (ExprKind::ArrayLit(elems), Some(Ty::Array(exp_elem))) =
             (&expr.kind, expected.map(Ty::base_ty))
@@ -209,22 +250,29 @@ impl Checker {
             ExprKind::Ident(name) => {
                 if let Some(info) = env.get(name).cloned() {
                     if info.moved {
-                        self.errors.push(
-                            Diagnostic::new(
-                                format!(
-                                    "use of moved value `{name}` (ownership was already transferred via `take`)"
-                                ),
-                                expr.span,
-                            )
-                            .with_code("M0001")
-                            .with_label(format!("`{name}` used here after move"))
-                            .with_help(
-                                "ownership of this value was already transferred (via `take` or `consumes`); pass by borrow or `.clone` first if you need to reuse it",
+                        let mut diag = Diagnostic::new(
+                            format!(
+                                "use of moved value `{name}` (ownership was already transferred via `take`)"
                             ),
+                            expr.span,
+                        )
+                        .with_code("M0001")
+                        .with_label(format!("`{name}` used here after move"))
+                        .with_help(
+                            "ownership of this value was already transferred (via `take` or `consumes`); pass by borrow or `.clone` first if you need to reuse it",
                         );
+                        if let Some(mspan) = info.moved_span {
+                            diag = diag.with_secondary_label(mspan, format!("`{name}` was moved here"));
+                        }
+                        self.errors.push(diag);
                     }
                     (info.ty, info.origin)
-                } else if let Some(cty) = self.consts.get(name) {
+                } else if let Some(cty) = self.consts.get(name).or_else(|| {
+                    self.module_pub_consts
+                        .iter()
+                        .find(|((_, c), _)| c == name)
+                        .map(|(_, t)| t)
+                }) {
                     (cty.clone(), Origin::StaticLit)
                 } else if let Some(st) = self.structs.get(name) {
                     (
@@ -236,12 +284,54 @@ impl Checker {
                     )
                 } else if name == "None" {
                     (Ty::Option(Box::new(Ty::Unknown)), Origin::StaticLit)
+                } else if name == "Unit" {
+                    (Ty::Unit, Origin::StaticLit)
                 } else if self.enums.contains_key(name) {
                     (Ty::Enum(name.clone()), Origin::StaticLit)
-                } else if let Some(sig) = ctx
-                    .self_struct
-                    .as_ref()
-                    .and_then(|s| self.methods.get(&(s.clone(), name.clone())))
+                } else if let Some(sig) = ctx.self_struct.as_ref().and_then(|s| {
+                    self.methods
+                        .get(&(s.clone(), name.clone()))
+                        .or_else(|| self.traits.get(s).and_then(|t| t.method_sigs.get(name)))
+                        .or_else(|| {
+                            self.trait_impls.get(s).and_then(|impld| {
+                                impld
+                                    .iter()
+                                    .find_map(|tr| self.traits.get(tr).and_then(|t| t.method_sigs.get(name)))
+                            })
+                        })
+                })
+                .cloned()
+                {
+                    if sig.params.is_empty() {
+                        self.check_trusted_call_requirement(&sig, expr.span, ctx);
+                        (sig.ret.clone(), Origin::StaticLit)
+                    } else {
+                        (
+                            Ty::Fn {
+                                params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
+                                ret: Box::new(sig.ret.clone()),
+                            },
+                            Origin::StaticLit,
+                        )
+                    }
+                } else if ctx.self_struct.as_ref().is_some_and(|s| {
+                    self.traits.get(s).is_some_and(|t| t.all_methods.contains(name))
+                        || self.trait_impls.get(s).is_some_and(|impld| {
+                            impld.iter().any(|tr| {
+                                self.traits.get(tr).is_some_and(|t| t.all_methods.contains(name))
+                            })
+                        })
+                }) {
+                    (Ty::Unknown, Origin::StaticLit)
+                } else if let Some(sig) = self
+                    .functions
+                    .get(name)
+                    .or_else(|| {
+                        self.module_pub_fns
+                            .iter()
+                            .find(|((_, f), _)| f == name)
+                            .map(|(_, sig)| sig)
+                    })
                     .cloned()
                 {
                     if sig.params.is_empty() {
@@ -256,20 +346,166 @@ impl Checker {
                             Origin::StaticLit,
                         )
                     }
-                } else if let Some(sig) = self.functions.get(name).cloned() {
-                    if sig.params.is_empty() {
-                        self.check_trusted_call_requirement(&sig, expr.span, ctx);
-                        (sig.ret.clone(), Origin::StaticLit)
-                    } else {
-                        (
-                            Ty::Fn {
-                                params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
-                                ret: Box::new(sig.ret.clone()),
-                            },
-                            Origin::StaticLit,
-                        )
-                    }
+                } else if self.traits.contains_key(name)
+                    || self.type_aliases.contains_key(name)
+                    || self.import_aliases.contains_key(name)
+                    || self.extern_libs.contains(name)
+                    || self.factories.contains_key(name)
+                    || self.active_type_params.contains(name)
+                    || self.module_pub_fns.keys().any(|(m, _)| m == name)
+                    || self.module_pub_consts.keys().any(|(m, _)| m == name)
+                    || matches!(
+                        name.as_str(),
+                        "puts"
+                            | "print"
+                            | "eprint"
+                            | "eputs"
+                            | "assert"
+                            | "panic"
+                            | "Some"
+                            | "Ok"
+                            | "Err"
+                            | "task_scope"
+                            | "spawn_detached"
+                            | "region"
+                            | "describe"
+                            | "context"
+                            | "it"
+                            | "before"
+                            | "after"
+                            | "expect"
+                            | "mock"
+                            | "spy"
+                            | "expect_call"
+                            | "expect_no_call"
+                            | "any_arg"
+                            | "in_range"
+                            | "matching"
+                            | "old"
+                            | "forall"
+                            | "exists"
+                            | "Factory"
+                            | "Ptr"
+                            | "Simd"
+                            | "Array"
+                            | "String"
+                            | "Map"
+                            | "Hash"
+                            | "Set"
+                            | "Deque"
+                            | "Pool"
+                            | "Handle"
+                            | "Shared"
+                            | "FixedArray"
+                            | "Result"
+                            | "Option"
+                            | "Vec"
+                            | "GpuSlice"
+                            | "AtomicI64"
+                            | "AtomicU64"
+                            | "AtomicI32"
+                            | "AtomicU32"
+                            | "AtomicBool"
+                            | "BitOnesIter"
+                            | "Range"
+                            | "Bool"
+                            | "Char"
+                            | "Int"
+                            | "Int8"
+                            | "Int16"
+                            | "Int32"
+                            | "Int64"
+                            | "Int128"
+                            | "I8"
+                            | "I16"
+                            | "I32"
+                            | "I64"
+                            | "I128"
+                            | "ISize"
+                            | "UInt"
+                            | "UInt8"
+                            | "UInt16"
+                            | "UInt32"
+                            | "UInt64"
+                            | "UInt128"
+                            | "U8"
+                            | "U16"
+                            | "U32"
+                            | "U64"
+                            | "U128"
+                            | "Byte"
+                            | "Size"
+                            | "USize"
+                            | "Float"
+                            | "Float16"
+                            | "BFloat16"
+                            | "Float32"
+                            | "Float64"
+                            | "Float8E4M3"
+                            | "Float8E5M2"
+                            | "Float4E2M1"
+                            | "Float4x2"
+                            | "FP4x2"
+                            | "F32"
+                            | "F64"
+                            | "u8x16"
+                            | "u8x32"
+                            | "i8x16"
+                            | "i32x4"
+                            | "i32x8"
+                            | "u32x4"
+                            | "u64x2"
+                            | "u64x4"
+                            | "f16x8"
+                            | "bf16x8"
+                            | "f32x4"
+                            | "f32x8"
+                            | "f64x2"
+                            | "f64x4"
+                            | "StrView"
+                            | "Bytes"
+                            | "CStr"
+                            | "RawPtr"
+                            | "Path"
+                            | "Region"
+                            | "Math"
+                            | "Bits"
+                            | "Cpu"
+                            | "Gpu"
+                            | "gpu"
+                            | "Clock"
+                            | "Env"
+                            | "File"
+                            | "Ffi"
+                            | "Html"
+                            | "CryptoHw"
+                            | "CryptoRt"
+                            | "Seq"
+                            | "Target"
+                            | "Mem"
+                            | "Atomic"
+                            | "self"
+                    )
+                {
+                    (Ty::Unknown, Origin::StaticLit)
                 } else {
+                    let mut diag = Diagnostic::new(
+                        format!("undefined variable or symbol `{name}`"),
+                        expr.span,
+                    )
+                    .with_code("T0002")
+                    .with_label(format!("`{name}` is not defined in this scope"));
+                    let candidates = env
+                        .keys()
+                        .chain(self.consts.keys())
+                        .chain(self.functions.keys())
+                        .map(String::as_str);
+                    if let Some(cand) = Self::closest_match(name, candidates) {
+                        diag = diag
+                            .with_help(format!("did you mean `{cand}`?"))
+                            .with_fix_it(expr.span, cand, format!("replace with `{cand}`"));
+                    }
+                    self.errors.push(diag);
                     (Ty::Unknown, Origin::StaticLit)
                 }
             }
@@ -381,8 +617,12 @@ impl Checker {
                     UnaryOp::Take => {
                         let (ty, _) = self.check_expr(inner, env, ctx);
                         if let ExprKind::Ident(name) = &inner.kind {
-                            if let Some(v) = env.get_mut(name) {
-                                if !v.ty.is_copy() {
+                            let is_copy = env
+                                .get(name)
+                                .map(|v| self.is_ty_copy(&v.ty))
+                                .unwrap_or(true);
+                            if !is_copy {
+                                if let Some(v) = env.get_mut(name) {
                                     v.moved = true;
                                     v.moved_span = Some(expr.span);
                                 }
@@ -491,11 +731,11 @@ impl Checker {
                 }
             }
             ExprKind::Binary { op, left, right } => {
-                let (lt, lo) = self.check_expr(left, env, ctx);
-                let (rt, ro) = match op {
+                let (lt, lo, rt, ro) = match op {
                     BinOp::And | BinOp::Implies => {
+                        let (lt, lo) = self.check_expr(left, env, ctx);
                         let narrows = Self::extract_narrowings_when_true(left);
-                        if narrows.is_empty() {
+                        let (rt, ro) = if narrows.is_empty() {
                             self.check_expr(right, env, ctx)
                         } else {
                             let mut r_env = env.clone();
@@ -505,11 +745,13 @@ impl Checker {
                             let res = self.check_expr(right, &mut r_env, ctx);
                             Self::propagate_moves(env, &r_env);
                             res
-                        }
+                        };
+                        (lt, lo, rt, ro)
                     }
                     BinOp::Or => {
+                        let (lt, lo) = self.check_expr(left, env, ctx);
                         let narrows = Self::extract_narrowings_when_false(left);
-                        if narrows.is_empty() {
+                        let (rt, ro) = if narrows.is_empty() {
                             self.check_expr(right, env, ctx)
                         } else {
                             let mut r_env = env.clone();
@@ -519,9 +761,19 @@ impl Checker {
                             let res = self.check_expr(right, &mut r_env, ctx);
                             Self::propagate_moves(env, &r_env);
                             res
-                        }
+                        };
+                        (lt, lo, rt, ro)
                     }
-                    _ => self.check_expr(right, env, ctx),
+                    _ if Self::is_unsuffixed_int_lit(left) || Self::is_unsuffixed_float_lit(left) => {
+                        let (rt, ro) = self.check_expr(right, env, ctx);
+                        let (lt, lo) = self.check_expr_with_expected(left, Some(&rt), env, ctx);
+                        (lt, lo, rt, ro)
+                    }
+                    _ => {
+                        let (lt, lo) = self.check_expr(left, env, ctx);
+                        let (rt, ro) = self.check_expr_with_expected(right, Some(&lt), env, ctx);
+                        (lt, lo, rt, ro)
+                    }
                 };
                 if *op == BinOp::In && !matches!(right.kind, ExprKind::Range { .. }) {
                     let rhs_ok = matches!(

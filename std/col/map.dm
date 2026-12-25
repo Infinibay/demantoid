@@ -243,6 +243,10 @@ impl[K: Hashable + Equatable, V] Map[K, V]
     @len
   end
 
+  pub def len -> Int64
+    @len
+  end
+
   pub def empty? -> Bool
     @len == 0
   end

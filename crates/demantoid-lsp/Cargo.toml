@@ -8,3 +8,4 @@ license.workspace = true
 demantoid-ast = { path = "../demantoid-ast" }
 demantoid-parser = { path = "../demantoid-parser" }
 demantoid-typeck = { path = "../demantoid-typeck" }
+demantoid-verify = { path = "../demantoid-verify" }

@@ -105,6 +105,7 @@ pub(crate) struct Parser {
     pub(crate) tokens: Vec<Token>,
     pub(crate) pos: usize,
     pub(crate) errors: Vec<Diagnostic>,
+    pub(crate) warnings: Vec<Diagnostic>,
     pub(crate) depth: usize,
     pub(crate) depth_exceeded: bool,
     pub(crate) forbid_trailing_block: bool,
@@ -116,6 +117,7 @@ impl Parser {
             tokens,
             pos: 0,
             errors: Vec::new(),
+            warnings: Vec::new(),
             depth: 0,
             depth_exceeded: false,
             forbid_trailing_block: false,
@@ -293,5 +295,20 @@ impl Parser {
             self.pos += 1;
         }
         self.skip_newlines();
+    }
+
+    pub(crate) fn sync_to_stmt_boundary(&mut self) {
+        while !self.at_term()
+            && !matches!(
+                self.peek_kind(),
+                TokenKind::KwEnd
+                    | TokenKind::KwElse
+                    | TokenKind::KwElsif
+                    | TokenKind::KwWhen
+                    | TokenKind::RBrace
+            )
+        {
+            self.pos += 1;
+        }
     }
 }

@@ -15,12 +15,26 @@ use demantoid_typeck::CheckedProgram;
 use crate::pipeline::{self, EmitTargets, LinkConfig};
 use crate::*;
 
+/// Controls runtime enforcement of `requires`/`ensures` contracts in non-`verified` functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContractMode {
+    /// Enforce `requires`/`ensures` at runtime in non-`verified` functions (default).
+    #[default]
+    Always,
+    /// Enforce `requires`/`ensures` at runtime only in `-O0` / debug builds.
+    Debug,
+    /// Disable runtime contract checks in non-`verified` functions.
+    Off,
+}
+
 #[derive(Debug, Clone)]
 pub struct CodegenOptions {
     pub target: TargetArch,
     pub target_os: TargetOs,
     pub target_abi: TargetAbi,
     pub runtime_contracts: bool,
+    pub contract_mode: ContractMode,
+    pub debug_info: bool,
     pub opt_level: OptLevel,
     pub cpu: Option<String>,
     pub features: Vec<String>,
@@ -47,6 +61,8 @@ impl CodegenOptions {
             target_os: cfg.target_os,
             target_abi: cfg.target_abi,
             runtime_contracts: cfg.runtime_contracts,
+            contract_mode: ContractMode::Always,
+            debug_info: level == OptLevel::O0,
             opt_level: cfg.level,
             cpu: cfg.cpu,
             features: cfg.features,

@@ -310,8 +310,10 @@ impl Checker {
     pub(crate) fn push_generic_params(&mut self, generics: &[GenericParam]) -> HashSet<String> {
         let prev = self.active_type_params.clone();
         for g in generics {
-            if let GenericParam::Type { name, .. } = g {
-                self.active_type_params.insert(name.clone());
+            match g {
+                GenericParam::Type { name, .. } | GenericParam::Const { name, .. } => {
+                    self.active_type_params.insert(name.clone());
+                }
             }
         }
         prev

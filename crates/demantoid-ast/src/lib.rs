@@ -27,15 +27,32 @@ impl Span {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Severity {
+    #[default]
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixIt {
+    pub span: Span,
+    pub replacement: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub message: String,
     pub span: Span,
     pub file: Option<std::path::PathBuf>,
+    pub severity: Severity,
     pub code: Option<String>,
     pub label: Option<String>,
+    pub secondary_labels: Vec<(Span, String)>,
     pub notes: Vec<String>,
     pub helps: Vec<String>,
+    pub fix_its: Vec<FixIt>,
 }
 
 impl Diagnostic {
@@ -44,11 +61,27 @@ impl Diagnostic {
             message: message.into(),
             span,
             file: None,
+            severity: Severity::Error,
             code: None,
             label: None,
+            secondary_labels: Vec::new(),
             notes: Vec::new(),
             helps: Vec::new(),
+            fix_its: Vec::new(),
         }
+    }
+
+    pub fn warning(message: impl Into<String>, span: Span) -> Self {
+        Self::new(message, span).with_severity(Severity::Warning)
+    }
+
+    pub fn with_severity(mut self, severity: Severity) -> Self {
+        self.severity = severity;
+        self
+    }
+
+    pub fn is_warning(&self) -> bool {
+        self.severity == Severity::Warning
     }
 
     pub fn with_file(mut self, file: impl Into<std::path::PathBuf>) -> Self {
@@ -68,6 +101,11 @@ impl Diagnostic {
         self
     }
 
+    pub fn with_secondary_label(mut self, span: Span, label: impl Into<String>) -> Self {
+        self.secondary_labels.push((span, label.into()));
+        self
+    }
+
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
         self
@@ -78,13 +116,25 @@ impl Diagnostic {
         self
     }
 
-    pub fn render(&self, filename: &str, source: &str) -> String {
-        use std::fmt::Write as _;
+    pub fn with_fix_it(
+        mut self,
+        span: Span,
+        replacement: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        self.fix_its.push(FixIt {
+            span,
+            replacement: replacement.into(),
+            message: message.into(),
+        });
+        self
+    }
 
+    fn locate_span(span: Span, source: &str) -> (usize, usize, &str, usize) {
         let mut line = 1usize;
         let mut col = 1usize;
         let mut line_start = 0usize;
-        let target = self.span.start.min(source.len());
+        let target = span.start.min(source.len());
 
         for (idx, ch) in source.char_indices() {
             if idx >= target {
@@ -104,42 +154,111 @@ impl Diagnostic {
             .map(|o| line_start + o)
             .unwrap_or(source.len());
         let snippet = source[line_start..line_end].trim_end_matches('\r');
-        let caret_pad = " ".repeat(col.saturating_sub(1));
-        let end_clamped = self.span.end.min(line_end).max(target);
+        let end_clamped = span.end.min(line_end).max(target);
         let width = if source.is_char_boundary(target) && source.is_char_boundary(end_clamped) {
             source[target..end_clamped].chars().count().max(1)
         } else {
-            self.span.end.saturating_sub(self.span.start).max(1)
+            span.end.saturating_sub(span.start).max(1)
         };
         let snippet_chars = snippet.chars().count();
-        let carets = "^".repeat(width.min(snippet_chars.saturating_sub(col.saturating_sub(1)).max(1)));
+        let clamped_w = width.min(snippet_chars.saturating_sub(col.saturating_sub(1)).max(1));
+        (line, col, snippet, clamped_w)
+    }
 
-        let gutter = line.to_string().len().max(2);
+    pub fn render(&self, filename: &str, source: &str) -> String {
+        self.render_colored(filename, source, false)
+    }
+
+    pub fn render_colored(&self, filename: &str, source: &str, use_color: bool) -> String {
+        use std::fmt::Write as _;
+
+        let (line, col, snippet, width) = Self::locate_span(self.span, source);
+        let sec_locs: Vec<(usize, usize, &str, usize, &str)> = self
+            .secondary_labels
+            .iter()
+            .map(|(sp, lbl)| {
+                let (sl, sc, ssnip, sw) = Self::locate_span(*sp, source);
+                (sl, sc, ssnip, sw, lbl.as_str())
+            })
+            .collect();
+
+        let max_line = sec_locs.iter().map(|(l, ..)| *l).fold(line, usize::max);
+        let gutter = max_line.to_string().len().max(2);
         let pad = " ".repeat(gutter);
+
+        let (sev_word, sev_c, bold, blue, cyan, green, rst) = if use_color {
+            let sc = match self.severity {
+                Severity::Error => "\x1b[1;31m",
+                Severity::Warning => "\x1b[1;33m",
+            };
+            (
+                match self.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                },
+                sc,
+                "\x1b[1m",
+                "\x1b[1;34m",
+                "\x1b[1;36m",
+                "\x1b[1;32m",
+                "\x1b[0m",
+            )
+        } else {
+            (
+                match self.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                },
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+            )
+        };
 
         let mut out = String::new();
         match &self.code {
-            Some(c) => writeln!(out, "error[{c}]: {}", self.message).unwrap(),
-            None => writeln!(out, "error: {}", self.message).unwrap(),
+            Some(c) => writeln!(out, "{sev_c}{sev_word}[{c}]{rst}{bold}: {}{rst}", self.message).unwrap(),
+            None => writeln!(out, "{sev_c}{sev_word}{rst}{bold}: {}{rst}", self.message).unwrap(),
         }
-        writeln!(out, "{pad}--> {filename}:{line}:{col}").unwrap();
-        writeln!(out, "{pad} |").unwrap();
-        writeln!(out, "{line:>gutter$} | {snippet}").unwrap();
+        writeln!(out, "{pad}{blue}-->{rst} {filename}:{line}:{col}").unwrap();
+        writeln!(out, "{pad} {blue}|{rst}").unwrap();
+
+        let caret_pad = " ".repeat(col.saturating_sub(1));
+        let carets = "^".repeat(width);
+        writeln!(out, "{blue}{line:>gutter$} |{rst} {snippet}").unwrap();
         match &self.label {
             Some(lbl) if !lbl.is_empty() => {
-                write!(out, "{pad} | {caret_pad}{carets} {lbl}").unwrap();
+                write!(out, "{pad} {blue}|{rst} {caret_pad}{sev_c}{carets} {lbl}{rst}").unwrap();
             }
             _ => {
-                write!(out, "{pad} | {caret_pad}{carets}").unwrap();
+                write!(out, "{pad} {blue}|{rst} {caret_pad}{sev_c}{carets}{rst}").unwrap();
             }
         }
+
+        for (sl, sc, ssnip, sw, slbl) in &sec_locs {
+            let spad = " ".repeat(sc.saturating_sub(1));
+            let dashes = "-".repeat(*sw);
+            if *sl != line {
+                write!(out, "\n{blue}...{rst}").unwrap();
+                write!(out, "\n{blue}{sl:>gutter$} |{rst} {ssnip}").unwrap();
+            }
+            if slbl.is_empty() {
+                write!(out, "\n{pad} {blue}|{rst} {spad}{blue}{dashes}{rst}").unwrap();
+            } else {
+                write!(out, "\n{pad} {blue}|{rst} {spad}{blue}{dashes} {slbl}{rst}").unwrap();
+            }
+        }
+
         if !self.notes.is_empty() || !self.helps.is_empty() {
-            write!(out, "\n{pad} |").unwrap();
+            write!(out, "\n{pad} {blue}|{rst}").unwrap();
             for n in &self.notes {
-                write!(out, "\n{pad} = note: {n}").unwrap();
+                write!(out, "\n{pad} {cyan}= note:{rst} {n}").unwrap();
             }
             for h in &self.helps {
-                write!(out, "\n{pad} = help: {h}").unwrap();
+                write!(out, "\n{pad} {green}= help:{rst} {h}").unwrap();
             }
         }
         out
@@ -1101,6 +1220,21 @@ mod tests {
         assert!(rendered.contains("^^^^^^^^^^^^^^^^^^^^^^^^^ not preserved after loop body"), "{rendered}");
         assert!(rendered.contains("= note: counterexample: energia = 10"), "{rendered}");
         assert!(rendered.contains("= help: strengthen the loop condition"), "{rendered}");
+
+        // Warning + secondary label + FixIt + ANSI color
+        let warn = Diagnostic::warning("redundant `mut` on local variable", Span::new(0, 3))
+            .with_code("W0001")
+            .with_label("remove `mut`")
+            .with_secondary_label(Span::new(start, end), "declared here")
+            .with_fix_it(Span::new(0, 4), "", "remove redundant `mut`");
+        assert!(warn.is_warning());
+        assert_eq!(warn.fix_its.len(), 1);
+        let plain = warn.render("file.dm", src);
+        assert!(plain.contains("warning[W0001]: redundant `mut` on local variable"), "{plain}");
+        assert!(plain.contains("--- declared here"), "{plain}");
+        assert!(!plain.contains("\x1b["), "plain render must not emit ANSI: {plain}");
+        let colored = warn.render_colored("file.dm", src, true);
+        assert!(colored.contains("\x1b[1;33mwarning[W0001]\x1b[0m"), "{colored}");
     }
 
     #[test]

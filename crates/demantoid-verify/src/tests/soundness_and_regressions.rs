@@ -652,7 +652,7 @@ my_sys.MAGIC + 1
 end
 "#;
     let mod_prog = check_str(mod_src).unwrap().program;
-    let main_prog = check_str(main_mod_ok).unwrap().program;
+    let main_prog = demantoid_parser::parse_str(main_mod_ok).unwrap();
     let mut aliases = HashMap::new();
     aliases.insert("my_sys".to_string(), "MySysConsts".to_string());
     let checked_mod =
@@ -796,7 +796,7 @@ my_sys.MAGIC
 end
 "#;
     let checked_mod_bad = check_with_imports_and_aliases(
-        check_str(main_mod_bad).unwrap().program,
+        demantoid_parser::parse_str(main_mod_bad).unwrap(),
         vec![mod_prog],
         aliases,
     )

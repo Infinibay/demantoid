@@ -17,6 +17,57 @@ impl Checker {
         outer_env: &HashMap<String, VarInfo>,
         outer_ctx: &FnCtx,
     ) -> (Ty, Origin) {
+        self.check_lambda_inner(
+            params,
+            param_types,
+            ret_ty,
+            body,
+            block_body,
+            expected,
+            outer_env,
+            outer_ctx,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_lambda_scoped(
+        &mut self,
+        params: &[String],
+        param_types: &[Option<TypeExpr>],
+        ret_ty: Option<&TypeExpr>,
+        body: &Expr,
+        block_body: Option<&[Stmt]>,
+        expected: Option<&Ty>,
+        outer_env: &HashMap<String, VarInfo>,
+        outer_ctx: &FnCtx,
+    ) -> (Ty, Origin) {
+        self.check_lambda_inner(
+            params,
+            param_types,
+            ret_ty,
+            body,
+            block_body,
+            expected,
+            outer_env,
+            outer_ctx,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_lambda_inner(
+        &mut self,
+        params: &[String],
+        param_types: &[Option<TypeExpr>],
+        ret_ty: Option<&TypeExpr>,
+        body: &Expr,
+        block_body: Option<&[Stmt]>,
+        expected: Option<&Ty>,
+        outer_env: &HashMap<String, VarInfo>,
+        outer_ctx: &FnCtx,
+        allow_scoped_captures: bool,
+    ) -> (Ty, Origin) {
         let (exp_params, exp_ret): (Option<&[Ty]>, Option<&Ty>) = match expected.map(Ty::base_ty) {
             Some(Ty::Fn {
                 params: ep,
@@ -39,27 +90,38 @@ impl Checker {
         }
 
         // Detect attempts to capture outer local variables (lambdas compile to zero-alloc fn ptrs)
-        let mut bound: HashSet<String> = params.iter().cloned().collect();
-        let mut captured: Vec<(String, Span)> = Vec::new();
-        if let Some(stmts) = block_body {
-            Self::find_captured_in_stmts(stmts, &mut bound, outer_env, &mut captured);
+        // Scoped iterator/collection methods allow read-only borrowed captures without escaping!
+        if allow_scoped_captures {
+            for (k, v) in outer_env {
+                if !inner_env.contains_key(k) {
+                    let mut ro = v.clone();
+                    ro.is_immutable_param = true;
+                    inner_env.insert(k.clone(), ro);
+                }
+            }
         } else {
-            Self::find_captured_in_expr(body, &bound, outer_env, &mut captured);
-        }
-        for (cname, cspan) in captured {
-            self.errors.push(
-                Diagnostic::new(
-                    format!(
-                        "cannot capture local variable `{cname}` inside a `Fn` lambda (lambdas compile to zero-allocation function pointers; pass context explicitly as a parameter)"
-                    ),
-                    cspan,
-                )
-                .with_code("T0012")
-                .with_label(format!("`{cname}` is captured from outer scope"))
-                .with_help(format!(
-                    "pass `{cname}` explicitly as a parameter to the lambda instead of capturing it"
-                )),
-            );
+            let mut bound: HashSet<String> = params.iter().cloned().collect();
+            let mut captured: Vec<(String, Span)> = Vec::new();
+            if let Some(stmts) = block_body {
+                Self::find_captured_in_stmts(stmts, &mut bound, outer_env, &mut captured);
+            } else {
+                Self::find_captured_in_expr(body, &bound, outer_env, &mut captured);
+            }
+            for (cname, cspan) in captured {
+                self.errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "cannot capture local variable `{cname}` inside a `Fn` lambda (lambdas compile to zero-allocation function pointers; pass context explicitly as a parameter)"
+                        ),
+                        cspan,
+                    )
+                    .with_code("T0012")
+                    .with_label(format!("`{cname}` is captured from outer scope"))
+                    .with_help(format!(
+                        "pass `{cname}` explicitly as a parameter to the lambda instead of capturing it"
+                    )),
+                );
+            }
         }
 
         let declared_ret = ret_ty

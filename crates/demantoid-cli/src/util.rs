@@ -1,12 +1,39 @@
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use demantoid_ast::Diagnostic;
+use demantoid_ast::{Diagnostic, Severity};
 
 static CLI_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+// 0 = Auto (TTY + !NO_COLOR), 1 = Always, 2 = Never
+static COLOR_MODE: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+pub(crate) fn set_color_choice(choice: ColorChoice) {
+    let val = match choice {
+        ColorChoice::Auto => 0,
+        ColorChoice::Always => 1,
+        ColorChoice::Never => 2,
+    };
+    COLOR_MODE.store(val, Ordering::Relaxed);
+}
+
+pub(crate) fn should_use_color() -> bool {
+    match COLOR_MODE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal(),
+    }
+}
 
 pub(crate) struct CliTempFile(pub(crate) PathBuf);
 
@@ -84,15 +111,23 @@ pub(crate) fn find_project_subdir(name: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn cli_error(code: &str, msg: &str, help: Option<&str>) {
-    eprintln!("error[{code}]: {msg}");
-    if let Some(h) = help {
-        eprintln!("  = help: {h}");
+    if should_use_color() {
+        eprintln!("\x1b[1;31merror[{code}]\x1b[0m\x1b[1m: {msg}\x1b[0m");
+        if let Some(h) = help {
+            eprintln!("  \x1b[1;32m= help:\x1b[0m {h}");
+        }
+    } else {
+        eprintln!("error[{code}]: {msg}");
+        if let Some(h) = help {
+            eprintln!("  = help: {h}");
+        }
     }
 }
 
 pub(crate) fn suggest_subcommand(unknown: &str) -> Option<&'static str> {
     const SUBCOMMANDS: &[&str] = &[
-        "parse", "check", "verify", "audit", "build", "run", "bench", "fmt", "init", "test", "lsp",
+        "parse", "check", "verify", "audit", "build", "run", "bench", "fmt", "fix", "doc", "repl",
+        "init", "test", "lsp",
     ];
     let mut best: Option<(&'static str, usize)> = None;
     for &cand in SUBCOMMANDS {
@@ -121,6 +156,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 pub(crate) fn render_errors(path: &str, diags: &[Diagnostic]) {
+    let use_color = should_use_color();
     let default_src = fs::read_to_string(path).unwrap_or_default();
     for d in diags {
         let (eff_path_owned, eff_src_owned);
@@ -132,23 +168,45 @@ pub(crate) fn render_errors(path: &str, diags: &[Diagnostic]) {
             (path, &default_src)
         };
         if eff_src.is_empty() || (d.span.start == 0 && d.span.end == 0) {
-            let header = match d.code.as_deref() {
-                Some(code) => format!("error[{code}]"),
-                None => "error".to_string(),
+            let kind = match d.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
             };
-            if let Some(ref f) = d.file {
-                eprintln!("{header} in {}: {}", f.display(), d.message);
+            let header = match d.code.as_deref() {
+                Some(code) => format!("{kind}[{code}]"),
+                None => kind.to_string(),
+            };
+            if use_color {
+                let color = match d.severity {
+                    Severity::Error => "\x1b[1;31m",
+                    Severity::Warning => "\x1b[1;33m",
+                };
+                if let Some(ref f) = d.file {
+                    eprintln!("{color}{header}\x1b[0m in {}: \x1b[1m{}\x1b[0m", f.display(), d.message);
+                } else {
+                    eprintln!("{color}{header}\x1b[0m\x1b[1m: {}\x1b[0m", d.message);
+                }
+                for note in &d.notes {
+                    eprintln!("  \x1b[1;36m= note:\x1b[0m {note}");
+                }
+                for help in &d.helps {
+                    eprintln!("  \x1b[1;32m= help:\x1b[0m {help}");
+                }
             } else {
-                eprintln!("{header}: {}", d.message);
-            }
-            for note in &d.notes {
-                eprintln!("  = note: {note}");
-            }
-            for help in &d.helps {
-                eprintln!("  = help: {help}");
+                if let Some(ref f) = d.file {
+                    eprintln!("{header} in {}: {}", f.display(), d.message);
+                } else {
+                    eprintln!("{header}: {}", d.message);
+                }
+                for note in &d.notes {
+                    eprintln!("  = note: {note}");
+                }
+                for help in &d.helps {
+                    eprintln!("  = help: {help}");
+                }
             }
         } else {
-            eprintln!("{}", d.render(eff_path, eff_src));
+            eprintln!("{}", d.render_colored(eff_path, eff_src, use_color));
         }
     }
 }

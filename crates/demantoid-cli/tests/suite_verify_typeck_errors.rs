@@ -2779,13 +2779,13 @@ fn err_verify_restriction_unannotated_while_loop_in_verified_def() {
 module VerifyRestrictUnannotatedLoop
 
 verified total def unannotated_loop(n: Int64) -> res: Int64
-  requires n >= 0 && n <= 100
-  ensures  res == n
-  i = 0
-  while i < n
-    i += 1
+  requires n >= 1 && n <= 100
+  ensures  res == 0
+  x = n
+  while x > 0
+    x = x / 2
   end
-  i
+  x
 end
 "##;
     assert_verify_fail("restrict_unannotated_loop", src, Some("error[V00"));
@@ -2898,4 +2898,37 @@ def main -> Int64
 end
 "##;
     assert_check_fail("type_undeclared_mut", src, "ghost_var");
+}
+
+#[test]
+fn refinement_type_try_new_runtime_ok_and_err() {
+    let src = r##"
+module RefinedTryNewRt
+
+pub type PositiveU64 = UInt64 where self > 0
+
+def main -> Int64
+  ok_val = match PositiveU64.try_new(10)
+    when Ok(v) then v.to_int
+    when Err(_) then -1
+  end
+  err_ok = match PositiveU64.try_new(0)
+    when Ok(_) then 0
+    when Err(_) then 1
+  end
+  puts "#{ok_val},#{err_ok}"
+  0
+end
+"##;
+    let f = write_dm("refined_try_new_rt", src);
+    let out = run_dm(&["run", f.as_str()]);
+    assert_no_ice(&out, "refined_try_new_rt");
+    assert!(
+        out.status.success(),
+        "dm run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim(), "10,1");
 }

@@ -1645,3 +1645,199 @@ fn typeck_diagnostics_provide_actionable_helps_and_did_you_mean() {
     assert_eq!(errs[0].code.as_deref(), Some("F0001"));
     assert!(errs[0].helps.iter().any(|h| h.contains("trusted(reason:")), "{errs:?}");
 }
+
+#[test]
+fn ola2_undefined_ident_t0002_did_you_mean_and_fixit() {
+    let src = r#"
+def compute(energia: UInt64) -> UInt64
+  enrgia + 1
+end
+"#;
+    let errs = check_str(src).expect_err("undefined ident must emit T0002");
+    let diag = errs
+        .iter()
+        .find(|e| e.code.as_deref() == Some("T0002"))
+        .unwrap_or_else(|| panic!("expected T0002, got: {errs:?}"));
+    assert!(
+        diag.helps.iter().any(|h| h.contains("did you mean `energia`")),
+        "expected did-you-mean help, got: {diag:?}"
+    );
+    assert!(
+        diag.fix_its.iter().any(|f| f.replacement == "energia"),
+        "expected FixIt replacing with `energia`, got: {diag:?}"
+    );
+}
+
+#[test]
+fn ola2_payload_enum_non_copy_move_with_secondary_label() {
+    // 1. Unit-only enum is Copy -> reuse after `take` is allowed
+    let unit_enum_ok = r#"
+enum Direction = North | South
+def consume_dir(take d: Direction) -> Int64
+  0
+end
+def ok -> Int64
+  d = Direction::North
+  consume_dir(take d)
+  consume_dir(take d)
+end
+"#;
+    check_str(unit_enum_ok).expect("unit-only enum must be Copy");
+
+    // 2. Payload enum holding String is NOT Copy -> reuse after `take` emits M0001 with secondary_labels
+    let payload_enum_err = r#"
+enum Packet = Ping | Text(String)
+def consume_pkt(take p: Packet) -> Int64
+  0
+end
+def bad -> Int64
+  p = Packet::Text("hola")
+  consume_pkt(take p)
+  consume_pkt(take p)
+end
+"#;
+    let errs = check_str(payload_enum_err)
+        .expect_err("non-Copy payload enum reuse after `take` must fail with M0001");
+    let m0001 = errs
+        .iter()
+        .find(|e| e.code.as_deref() == Some("M0001"))
+        .unwrap_or_else(|| panic!("expected M0001, got: {errs:?}"));
+    assert!(
+        !m0001.secondary_labels.is_empty(),
+        "M0001 must attach secondary label pointing to move site, got: {m0001:?}"
+    );
+}
+
+#[test]
+fn ola2_bidirectional_literals_empty_collections_and_float_int_rejection() {
+    // 1. Unsuffixed int/float literals adopt expected numeric types cleanly
+    let numeric_ok = r#"
+def mission -> UInt64
+  energia: UInt64 = 100
+  while energia > 0
+    energia -= 10
+  end
+  f: Float32 = 0.5
+  g: Float32 = f + 1.5
+  _ = g
+  energia
+end
+"#;
+    check_str(numeric_ok).expect("unsuffixed int/float literals must adopt expected numeric types");
+
+    // 2. Empty [] and {} infer types from expected annotations and first .push!/.set!
+    let empty_col_ok = r#"
+def cols -> Array[String]
+  xs: Array[String] = []
+  xs.push!("hola")
+  ys = []
+  ys.push!(42)
+  m = {}
+  m.set!("k", 10)
+  xs
+end
+"#;
+    check_str(empty_col_ok).expect("empty [] and {} must infer element/entry types");
+
+    // 3. Silent Float64 -> Int64 coercion between typed variables is rejected
+    let float_to_int_bad = r#"
+def bad(x: Float64) -> Int64
+  y: Int64 = x
+  y
+end
+"#;
+    let errs = check_str(float_to_int_bad)
+        .expect_err("silent Float64 -> Int64 coercion must be rejected");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0001")),
+        "expected T0001, got: {errs:?}"
+    );
+}
+
+#[test]
+fn ola2_scoped_lambda_captures_and_while_some_typecheck() {
+    // 1. Read-only outer capture in non-escaping iterator methods is allowed
+    let scoped_ok = r#"
+def filter_above(xs: Array[Int64], threshold: Int64) -> Array[Int64]
+  xs.filter(|x| x > threshold)
+end
+
+def drain(mut xs: Array[Int64]) -> Int64
+  total = 0
+  while Some(v) = xs.pop!
+    total += v
+  end
+  total
+end
+"#;
+    check_str(scoped_ok)
+        .expect("scoped read-only lambda capture and `while Some(v) = ...` must typecheck");
+
+    // 2. Escaping lambda capturing outer variable is STILL rejected
+    let escaping_bad = r#"
+def make_adder(offset: Int64) -> Fn(Int64) -> Int64
+  |x: Int64| x + offset
+end
+"#;
+    let errs = check_str(escaping_bad)
+        .expect_err("escaping lambda capturing outer variable must still be rejected");
+    assert!(
+        errs.iter().any(|e| e.message.contains("cannot capture")),
+        "expected capture rejection, got: {errs:?}"
+    );
+}
+
+#[test]
+fn ola2_derive_serialize_deserialize_typechecks_with_std_data() {
+    let std_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("std");
+    let src = r#"
+module SerdeDeriveTest
+
+import std.data.value
+import std.data.json
+
+#[derive(Serialize, Deserialize)]
+struct User
+  name: String
+  age: Int64
+  active: Bool
+end
+
+def roundtrip -> Result[User, String]
+  u = User.new(name: "Ada", age: 36, active: true)
+  raw = u.to_json
+  User.from_json(raw.as_str)
+end
+"#;
+    let tmp = std::env::temp_dir().join("demantoid_ola2_serde_derive_test.dm");
+    std::fs::write(&tmp, src).expect("write temp .dm");
+    let res = load_and_check(&tmp, Some(&std_root));
+    let _ = std::fs::remove_file(&tmp);
+    if let Err(errs) = res {
+        let rendered: Vec<_> = errs.iter().map(|e| e.render("serde_test.dm", src)).collect();
+        panic!(
+            "#[derive(Serialize, Deserialize)] roundtrip must typecheck:\n{}",
+            rendered.join("\n\n")
+        );
+    }
+}
+
+#[test]
+fn ola3_refinement_type_auto_synthesizes_try_new() {
+    let src = r#"
+module RefinedTryNewTest
+
+pub type PositiveU64 = UInt64 where self > 0
+pub type BoundedPct = Int64 where self >= 0 && self <= 100
+
+def check_refined -> Result[PositiveU64, String]
+  p = try PositiveU64.try_new(10)
+  _ = BoundedPct.try_new(50)
+  Ok(p)
+end
+"#;
+    check_str(src).expect("auto-synthesized `PositiveU64.try_new` and `BoundedPct.try_new` must typecheck");
+}

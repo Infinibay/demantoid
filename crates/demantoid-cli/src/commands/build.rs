@@ -7,6 +7,7 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{verify_program, VerifyOptions};
 
 use crate::args::{resolve_target_spec, try_parse_bench_flag, try_parse_target_arg, OptOverrides};
+use crate::manifest::discover_manifest;
 use crate::util::{cli_error, render_errors};
 
 pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
@@ -116,14 +117,53 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
         }
     }
 
-    let Some(path) = file else {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let manifest = file
+        .as_deref()
+        .and_then(|p| discover_manifest(Path::new(p)))
+        .or_else(|| discover_manifest(&cwd));
+
+    let path = if let Some(p) = file {
+        p
+    } else if let Some(ref m) = manifest {
+        let entry = m.resolved_entry();
+        if !entry.is_file() {
+            cli_error(
+                "C0002",
+                &format!("manifest entry file `{}` does not exist", entry.display()),
+                Some("create `src/main.dm`, set `entry = \"...\"` under `[package]` in `demantoid.toml`, or pass a `.dm` file explicitly"),
+            );
+            return ExitCode::FAILURE;
+        }
+        entry.to_string_lossy().into_owned()
+    } else {
         cli_error(
             "C0002",
-            "`dm build` requires a `.dm` file",
+            "`dm build` requires a `.dm` file (or a `demantoid.toml` project manifest)",
             Some("usage: `dm build <file.dm> [-o <out>] [-O0..-O3] [--verified] [-l <lib>]`"),
         );
         return ExitCode::FAILURE;
     };
+    if let Some(ref m) = manifest {
+        for lib in &m.link_libs {
+            if !link_libs.contains(lib) {
+                link_libs.push(lib.clone());
+            }
+        }
+        for dir in &m.link_dirs {
+            if !link_dirs.contains(dir) {
+                link_dirs.push(dir.clone());
+            }
+        }
+        for csrc in m.resolved_c_sources() {
+            if !c_sources.contains(&csrc) {
+                c_sources.push(csrc);
+            }
+        }
+        if m.verify_gate {
+            verified_gate = true;
+        }
+    }
     let Some(rt) = rt_path else {
         cli_error(
             "C0004",

@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 demantoid-ast = { path = "../demantoid-ast" }
 demantoid-typeck = { path = "../demantoid-typeck" }
+
+[dev-dependencies]
+demantoid-parser = { path = "../demantoid-parser" }

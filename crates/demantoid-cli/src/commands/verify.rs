@@ -7,6 +7,7 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{audit_program, verify_program, VerifyOptions};
 
 use crate::args::{parse_flag_value, resolve_target_spec, try_parse_bench_flag, try_parse_target_arg};
+use crate::manifest::discover_manifest;
 use crate::util::{cli_error, render_errors};
 
 pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
@@ -14,6 +15,7 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut emit_cert_dir: Option<PathBuf> = None;
     let mut lock_specs: Option<PathBuf> = None;
     let mut check_lock: Option<PathBuf> = None;
+    let mut suggest = false;
     let mut target_spec = TargetSpec::host();
     let mut os_override: Option<TargetOs> = None;
     let mut cfg_test = false;
@@ -32,6 +34,11 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
         if args[i] == "--test" {
             cfg_test = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--suggest" {
+            suggest = true;
             i += 1;
             continue;
         }
@@ -95,14 +102,42 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
     }
 
-    let Some(path) = file else {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let manifest = file
+        .as_deref()
+        .and_then(|p| discover_manifest(Path::new(p)))
+        .or_else(|| discover_manifest(&cwd));
+
+    let path = if let Some(p) = file {
+        p
+    } else if let Some(ref m) = manifest {
+        let entry = m.resolved_entry();
+        if !entry.is_file() {
+            cli_error(
+                "C0002",
+                &format!("manifest entry file `{}` does not exist", entry.display()),
+                Some("create `src/main.dm`, set `entry = \"...\"` under `[package]` in `demantoid.toml`, or pass a `.dm` file explicitly"),
+            );
+            return ExitCode::FAILURE;
+        }
+        entry.to_string_lossy().into_owned()
+    } else {
         cli_error(
             "C0002",
-            "`dm verify` requires a `.dm` file",
+            "`dm verify` requires a `.dm` file (or a `demantoid.toml` project manifest)",
             Some("usage: `dm verify <file.dm> [--lock-specs <file>] [--check-lock <file>]`"),
         );
         return ExitCode::FAILURE;
     };
+    if check_lock.is_none() && lock_specs.is_none() {
+        if let Some(ref m) = manifest {
+            if let Some(lock_p) = m.resolved_specs_lock() {
+                if lock_p.is_file() {
+                    check_lock = Some(lock_p);
+                }
+            }
+        }
+    }
 
     let resolved_target = resolve_target_spec(target_spec, os_override);
     let cfg = resolved_target
@@ -152,6 +187,7 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let opts = VerifyOptions {
         emit_cert_dir,
         run_verifier: true,
+        suggest,
     };
 
     match verify_program(&checked, &opts) {
@@ -176,6 +212,27 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
         Err(diags) => {
             render_errors(&path, &diags);
+            if suggest {
+                let mut printed_header = false;
+                for d in &diags {
+                    for fix in &d.fix_its {
+                        if !printed_header {
+                            println!("\nSuggested contract fixes (`dm verify --suggest`):");
+                            printed_header = true;
+                        }
+                        println!("  - {}: `{}`", fix.message, fix.replacement.trim());
+                    }
+                    if d.fix_its.is_empty() {
+                        for h in &d.helps {
+                            if !printed_header {
+                                println!("\nSuggested contract fixes (`dm verify --suggest`):");
+                                printed_header = true;
+                            }
+                            println!("  - {h}");
+                        }
+                    }
+                }
+            }
             ExitCode::FAILURE
         }
     }

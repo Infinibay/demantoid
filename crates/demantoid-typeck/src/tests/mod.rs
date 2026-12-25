@@ -163,10 +163,14 @@ fn typechecks_all_six_example_files() {
         .collect();
     entries.sort();
     assert!(entries.len() >= 6);
+    let std_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("std");
     for path in entries {
         let src = std::fs::read_to_string(&path).unwrap();
         let name = path.file_name().unwrap().to_string_lossy();
-        if let Err(errs) = check_str(&src) {
+        if let Err(errs) = load_and_check(&path, Some(&std_root)) {
             let rendered: Vec<_> = errs.iter().map(|e| e.render(&name, &src)).collect();
             panic!("Typecheck failed for {name}:\n{}", rendered.join("\n\n"));
         }

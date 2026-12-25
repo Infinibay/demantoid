@@ -254,3 +254,70 @@ pub def write_entry_fields![W: Writer](
   try io.write_all!(mut w, line.as_bytes)
   Ok(Unit)
 end
+
+# ============================================================
+# Ergonomic Module-Level Logging (respects `DM_LOG` & `DM_LOG_FORMAT`)
+# ============================================================
+
+# Short alias for `field(key, value)` to keep structured log calls concise.
+pub def kv(key: StrView, value: StrView) -> LogField
+  LogField.of(key, value)
+end
+
+def env_log_level -> LogLevel
+  if !Env.has?("DM_LOG")
+    return LogLevel::Info
+  end
+  raw = Env.get("DM_LOG")
+  if raw == "debug" || raw == "DEBUG"
+    LogLevel::Debug
+  elsif raw == "warn" || raw == "WARN" || raw == "warning" || raw == "WARNING"
+    LogLevel::Warn
+  elsif raw == "error" || raw == "ERROR"
+    LogLevel::Error
+  else
+    LogLevel::Info
+  end
+end
+
+pub def default_logger -> Logger
+  lvl = env_log_level
+  is_json = Env.has?("DM_LOG_FORMAT") && (Env.get("DM_LOG_FORMAT") == "json" || Env.get("DM_LOG_FORMAT") == "JSON")
+  if is_json
+    Logger.json("app", lvl)
+  else
+    Logger.text("app", lvl)
+  end
+end
+
+pub def debug!(msg: StrView)
+  default_logger.debug!(msg)
+end
+
+pub def info!(msg: StrView)
+  default_logger.info!(msg)
+end
+
+pub def warn!(msg: StrView)
+  default_logger.warn!(msg)
+end
+
+pub def error!(msg: StrView)
+  default_logger.error!(msg)
+end
+
+pub def debug_kv!(msg: StrView, fields: Array[LogField])
+  default_logger.log_fields!(LogLevel::Debug, msg, fields)
+end
+
+pub def info_kv!(msg: StrView, fields: Array[LogField])
+  default_logger.log_fields!(LogLevel::Info, msg, fields)
+end
+
+pub def warn_kv!(msg: StrView, fields: Array[LogField])
+  default_logger.log_fields!(LogLevel::Warn, msg, fields)
+end
+
+pub def error_kv!(msg: StrView, fields: Array[LogField])
+  default_logger.log_fields!(LogLevel::Error, msg, fields)
+end

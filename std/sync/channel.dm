@@ -7,6 +7,7 @@ module StdSyncChannel
 import std.error
 import std.col.deque
 import std.sync.mutex
+import std.sync.thread
 
 extern_spec("dm_rt")
   def dm_chan_i64_new(cap: Int64) -> RawPtr as "dm_chan_i64_new"
@@ -173,6 +174,31 @@ impl[T] Channel[T]
     val
   end
 
+  # Blocking receive with a wall-clock timeout in milliseconds.
+  # Returns `Some(v)` if an item arrives before `ms` elapses, else `None` (timeout or closed & empty).
+  pub def recv_timeout!(ms: Int64) -> Option[T]
+    return try_recv! if ms <= 0
+    deadline_ns = Clock.monotonic_ns + (ms * 1000000)
+    @mtx.lock!
+    while @state[0].buf.empty? && !@state[0].closed
+      now_ns = Clock.monotonic_ns
+      if now_ns >= deadline_ns
+        @mtx.unlock!
+        return None
+      end
+      rem_ms = ((deadline_ns - now_ns) + 999999) / 1000000
+      _ = @not_empty.wait_timeout_ms!(@mtx, rem_ms)
+    end
+    if @state[0].buf.empty?
+      @mtx.unlock!
+      return None
+    end
+    val = @state[0].buf.pop_front!
+    @not_full.notify_one!
+    @mtx.unlock!
+    val
+  end
+
   pub def close!
     @mtx.lock!
     @state[0].closed = true
@@ -202,6 +228,30 @@ impl[T] Channel[T]
   pub def capacity -> Int64
     @state[0].cap
   end
+end
+
+# Polls two channels `a` and `b` until either yields an item or `timeout_ms` elapses.
+# Returns `None` if both channels are closed and empty, or on timeout.
+pub def select_first[T](mut a: Channel[T], mut b: Channel[T], timeout_ms: Int64) -> Option[T]
+  deadline_ns = if timeout_ms > 0 then Clock.monotonic_ns + (timeout_ms * 1000000) else 0 end
+  while true
+    va = a.try_recv!
+    if va.some?
+      return va
+    end
+    vb = b.try_recv!
+    if vb.some?
+      return vb
+    end
+    if a.closed? && b.closed?
+      return None
+    end
+    if timeout_ms <= 0 || Clock.monotonic_ns >= deadline_ns
+      return None
+    end
+    thread.sleep_ms(1)
+  end
+  None
 end
 
 # ============================================================================

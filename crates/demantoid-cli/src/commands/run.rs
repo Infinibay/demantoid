@@ -7,6 +7,8 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{verify_program, VerifyOptions};
 
 use crate::args::{try_parse_bench_flag, OptOverrides};
+use crate::cache::{cache_bin_path, compute_build_key, store_cached_binary};
+use crate::manifest::discover_manifest;
 use crate::util::{cli_error, make_unique_temp_bin, nonzero_exit_code, render_errors, CliTempFile};
 
 pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
@@ -101,14 +103,53 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
             }
         }
     }
-    let Some(path) = file else {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let manifest = file
+        .as_deref()
+        .and_then(|p| discover_manifest(Path::new(p)))
+        .or_else(|| discover_manifest(&cwd));
+
+    let path = if let Some(p) = file {
+        p
+    } else if let Some(ref m) = manifest {
+        let entry = m.resolved_entry();
+        if !entry.is_file() {
+            cli_error(
+                "C0002",
+                &format!("manifest entry file `{}` does not exist", entry.display()),
+                Some("create `src/main.dm`, set `entry = \"...\"` under `[package]` in `demantoid.toml`, or pass a `.dm` file explicitly"),
+            );
+            return ExitCode::FAILURE;
+        }
+        entry.to_string_lossy().into_owned()
+    } else {
         cli_error(
             "C0002",
-            "`dm run` requires a `.dm` file",
+            "`dm run` requires a `.dm` file (or a `demantoid.toml` project manifest)",
             Some("usage: `dm run <file.dm> [--verified] [-l <lib>] [-- <program args>...]`"),
         );
         return ExitCode::FAILURE;
     };
+    if let Some(ref m) = manifest {
+        for lib in &m.link_libs {
+            if !link_libs.contains(lib) {
+                link_libs.push(lib.clone());
+            }
+        }
+        for dir in &m.link_dirs {
+            if !link_dirs.contains(dir) {
+                link_dirs.push(dir.clone());
+            }
+        }
+        for csrc in m.resolved_c_sources() {
+            if !c_sources.contains(&csrc) {
+                c_sources.push(csrc);
+            }
+        }
+        if m.verify_gate {
+            verified_gate = true;
+        }
+    }
     let Some(rt) = rt_path else {
         cli_error(
             "C0004",
@@ -149,8 +190,6 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
         }
     }
 
-    let tmp_guard = CliTempFile(make_unique_temp_bin("dm_run"));
-    let tmp_bin = tmp_guard.0.clone();
     let opts = opt_overrides.to_codegen_options(
         OptLevel::O1,
         host_target,
@@ -159,6 +198,48 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
         link_dirs,
         c_sources,
     );
+
+    // Fast incremental path: reuse cached native binary from `.dm-cache/` when unchanged
+    let cache_root = manifest
+        .as_ref()
+        .map(|m| m.root_dir.clone())
+        .unwrap_or_else(std::env::temp_dir);
+    let can_use_cache = !opts.emit_opt_report
+        && opt_overrides.emit_asm.is_none()
+        && !cfg_test
+        && !cfg_bench;
+    let cache_key = if can_use_cache {
+        compute_build_key(
+            Path::new(&path),
+            opts.opt_level.as_flag(),
+            host_target.triple(),
+            verified_gate,
+            opts.runtime_contracts,
+            &opts.link_libs,
+            &opts.link_dirs,
+            &opts.c_sources,
+            rt,
+        )
+    } else {
+        None
+    };
+
+    if let Some(ref key) = cache_key {
+        let cached = cache_bin_path(&cache_root, key);
+        if cached.is_file() {
+            return match Command::new(&cached).args(&pass_args).status() {
+                Ok(st) if st.success() => ExitCode::SUCCESS,
+                Ok(st) => nonzero_exit_code(st.code()),
+                Err(e) => {
+                    eprintln!("error: failed to run cached binary: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
+
+    let tmp_guard = CliTempFile(make_unique_temp_bin("dm_run"));
+    let tmp_bin = tmp_guard.0.clone();
     let emit = opt_overrides.emit_targets(&tmp_bin);
     let pipeline_opts = opt_overrides.to_pipeline_options();
 
@@ -171,6 +252,9 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
             return ExitCode::FAILURE;
         }
     };
+    if let Some(ref key) = cache_key {
+        store_cached_binary(&cache_root, key, &tmp_bin);
+    }
     if opts.emit_opt_report {
         print!("{}", stats.format_report(&opts.to_opt_config()));
     }

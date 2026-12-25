@@ -367,7 +367,23 @@ impl Checker {
                 env.insert(name.clone(), VarInfo::new(declared, final_origin));
             }
             StmtKind::Assign { target, op, value } => {
-                let (val_ty, origin) = self.check_expr(value, env, ctx);
+                // Propagate the LHS variable/field type as expected type for unsuffixed literals
+                // and empty collections (`energia -= 10`, `x = []`, `@count = 0`).
+                let lhs_expected: Option<Ty> = match target {
+                    AssignTarget::Expr(lhs) => match &lhs.kind {
+                        ExprKind::Ident(name) => env.get(name).map(|i| i.ty.clone()),
+                        ExprKind::FieldRef(field) => ctx
+                            .self_struct
+                            .as_ref()
+                            .and_then(|s| self.structs.get(s))
+                            .and_then(|st| st.field_map.get(field))
+                            .cloned(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (val_ty, origin) =
+                    self.check_expr_with_expected(value, lhs_expected.as_ref(), env, ctx);
                 if *op == AssignOp::CoalesceAssign {
                     match target {
                         AssignTarget::Expr(lhs) => match &lhs.kind {
@@ -1142,7 +1158,7 @@ impl Checker {
             return;
         }
         for (name, outer_info) in outer {
-            if !outer_info.moved && !outer_info.ty.is_copy() {
+            if !outer_info.moved && !self.is_ty_copy(&outer_info.ty) {
                 if let Some(inner_info) = inner.get(name) {
                     if inner_info.moved {
                         self.errors.push(

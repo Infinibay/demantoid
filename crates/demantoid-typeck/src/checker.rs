@@ -47,9 +47,27 @@ impl Checker {
         program: Program,
         imported_programs: Vec<Program>,
         imported_paths: Vec<Option<PathBuf>>,
-        import_aliases: HashMap<String, String>,
+        mut import_aliases: HashMap<String, String>,
         cfg: CfgContext,
     ) -> Self {
+        for p in std::iter::once(&program).chain(imported_programs.iter()) {
+            for dir in &p.directives {
+                if let Directive::Import { path, alias, .. } = dir {
+                    if let Some(a) = alias {
+                        import_aliases
+                            .entry(a.clone())
+                            .or_insert_with(|| path.join("."));
+                    } else if let Some(last) = path.last() {
+                        import_aliases
+                            .entry(last.clone())
+                            .or_insert_with(|| path.join("."));
+                    }
+                }
+            }
+            if let Some(m) = &p.module {
+                import_aliases.entry(m.clone()).or_insert_with(|| m.clone());
+            }
+        }
         let no_alloc = program
             .directives
             .iter()

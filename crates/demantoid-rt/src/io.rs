@@ -175,40 +175,150 @@ pub unsafe extern "C" fn dm_rt_stdin_read_all(out: *mut DmString) {
     }
 }
 
+#[inline]
+unsafe fn cstr_to_str(p: *const c_char, fallback: &str) -> &str {
+    if p.is_null() {
+        fallback
+    } else {
+        CStr::from_ptr(p).to_str().unwrap_or(fallback)
+    }
+}
+
+#[inline(never)]
+#[cold]
+pub(crate) fn maybe_print_backtrace() {
+    let mut stderr = std::io::stderr();
+    let mode = std::env::var("DM_BACKTRACE").unwrap_or_default();
+    let trimmed = mode.trim();
+    if matches!(
+        trimmed,
+        "1" | "full" | "FULL" | "true" | "TRUE" | "yes" | "YES"
+    ) {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let _ = writeln!(stderr, "stack backtrace:\n{bt}");
+    } else {
+        let _ = writeln!(
+            stderr,
+            "note: run with `DM_BACKTRACE=1` environment variable to display a backtrace"
+        );
+    }
+}
+
 #[no_mangle]
+#[cold]
 pub unsafe extern "C" fn dm_contract_fail(
     kind: *const c_char,
     fn_name: *const c_char,
     expr: *const c_char,
 ) -> ! {
-    let k = if kind.is_null() {
-        ""
-    } else {
-        CStr::from_ptr(kind).to_str().unwrap_or("")
-    };
-    let f = if fn_name.is_null() {
-        ""
-    } else {
-        CStr::from_ptr(fn_name).to_str().unwrap_or("")
-    };
-    let e = if expr.is_null() {
-        ""
-    } else {
-        CStr::from_ptr(expr).to_str().unwrap_or("")
-    };
-    eprintln!("CONTRACT VIOLATION [{k}] in `{f}`: {e}");
+    let k = cstr_to_str(kind, "");
+    let f = cstr_to_str(fn_name, "");
+    let e = cstr_to_str(expr, "");
+    let _ = writeln!(std::io::stderr(), "CONTRACT VIOLATION [{k}] in `{f}`: {e}");
+    maybe_print_backtrace();
     std::process::exit(101);
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn dm_panic(msg: *const c_char) -> ! {
-    let m = if msg.is_null() {
-        "panic"
+#[cold]
+pub unsafe extern "C" fn dm_rt_contract_fail_at(
+    kind: *const c_char,
+    expr: *const c_char,
+    file: *const c_char,
+    line: u32,
+) -> ! {
+    let k = cstr_to_str(kind, "contract");
+    let e = cstr_to_str(expr, "");
+    let f = cstr_to_str(file, "");
+    if !f.is_empty() && line > 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "contract violation ({k}) at {f}:{line}: {e}"
+        );
     } else {
-        CStr::from_ptr(msg).to_str().unwrap_or("panic")
+        let _ = writeln!(std::io::stderr(), "contract violation ({k}): {e}");
+    }
+    maybe_print_backtrace();
+    std::process::exit(101);
+}
+
+#[no_mangle]
+#[cold]
+pub unsafe extern "C" fn dm_panic(msg: *const c_char) -> ! {
+    let m = cstr_to_str(msg, "panic");
+    let _ = writeln!(std::io::stderr(), "demantoid panic: {m}");
+    maybe_print_backtrace();
+    std::process::exit(101);
+}
+
+#[no_mangle]
+#[cold]
+pub unsafe extern "C" fn dm_rt_panic(msg: *const DmStr) -> ! {
+    let text = if msg.is_null() {
+        String::from("panic")
+    } else {
+        String::from_utf8_lossy((*msg).as_slice()).into_owned()
     };
-    eprintln!("demantoid panic: {m}");
-    std::process::abort();
+    let _ = writeln!(std::io::stderr(), "panic: {text}");
+    maybe_print_backtrace();
+    std::process::exit(101);
+}
+
+#[no_mangle]
+#[cold]
+pub unsafe extern "C" fn dm_rt_panic_at(
+    msg: *const DmStr,
+    file: *const c_char,
+    line: u32,
+) -> ! {
+    let text = if msg.is_null() {
+        String::from("panic")
+    } else {
+        String::from_utf8_lossy((*msg).as_slice()).into_owned()
+    };
+    let f = cstr_to_str(file, "");
+    if !f.is_empty() && line > 0 {
+        let _ = writeln!(std::io::stderr(), "panic at {f}:{line}: {text}");
+    } else {
+        let _ = writeln!(std::io::stderr(), "panic: {text}");
+    }
+    maybe_print_backtrace();
+    std::process::exit(101);
+}
+
+#[no_mangle]
+#[cold]
+pub extern "C" fn dm_rt_oob_abort(index: i64, len: i64) -> ! {
+    let _ = writeln!(
+        std::io::stderr(),
+        "index out of bounds: index {index} is outside 0...{len}"
+    );
+    maybe_print_backtrace();
+    std::process::exit(101);
+}
+
+#[no_mangle]
+#[cold]
+pub unsafe extern "C" fn dm_rt_oob_abort_at(
+    index: i64,
+    len: i64,
+    file: *const c_char,
+    line: u32,
+) -> ! {
+    let f = cstr_to_str(file, "");
+    if !f.is_empty() && line > 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "index out of bounds at {f}:{line}: index {index} is outside 0...{len}"
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "index out of bounds: index {index} is outside 0...{len}"
+        );
+    }
+    maybe_print_backtrace();
+    std::process::exit(101);
 }
 
 #[no_mangle]

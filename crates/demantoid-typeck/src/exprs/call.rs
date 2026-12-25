@@ -94,7 +94,7 @@ impl Checker {
                 } => {
                     if let Some(root) = Self::extract_root_key(inner) {
                         let is_copy = !root.starts_with('@')
-                            && env.get(&root).is_some_and(|v| v.ty.is_copy());
+                            && env.get(&root).is_some_and(|v| self.is_ty_copy(&v.ty));
                         if !is_copy {
                             if mut_roots.contains_key(&root) {
                                 self.errors.push(
@@ -282,6 +282,36 @@ impl Checker {
             _ => None,
         };
 
+        let is_scoped_iter_call = matches!(
+            &callee.kind,
+            ExprKind::FieldAccess { field, .. }
+                if matches!(
+                    field.as_str(),
+                    "map"
+                        | "filter"
+                        | "select"
+                        | "reject"
+                        | "each"
+                        | "each_with_index"
+                        | "find"
+                        | "any?"
+                        | "all?"
+                        | "none?"
+                        | "count"
+                        | "reduce"
+                        | "fold"
+                        | "flat_map"
+                        | "sort_by"
+                        | "min_by"
+                        | "max_by"
+                        | "take_while"
+                        | "drop_while"
+                        | "partition"
+                        | "group_by"
+                        | "times"
+                )
+        );
+
         let mut arg_origin = callee_origin;
         let mut arg_tys = Vec::with_capacity(args.len() + usize::from(block.is_some()));
         for (arg_idx, arg) in args.iter().enumerate() {
@@ -302,13 +332,62 @@ impl Checker {
                     .as_ref()
                     .and_then(|sig| sig.params.get(arg_idx).map(|(_, _, t)| t.clone()))
             };
-            let (t, o) =
-                self.check_expr_with_expected(&arg.value, expected_arg_ty.as_ref(), env, ctx);
+            let (t, o) = if is_scoped_iter_call {
+                if let ExprKind::Lambda {
+                    params,
+                    param_types,
+                    ret_ty,
+                    body,
+                    block_body,
+                } = &arg.value.kind
+                {
+                    self.check_lambda_scoped(
+                        params,
+                        param_types,
+                        ret_ty.as_ref(),
+                        body,
+                        block_body.as_deref(),
+                        expected_arg_ty.as_ref(),
+                        env,
+                        ctx,
+                    )
+                } else {
+                    self.check_expr_with_expected(&arg.value, expected_arg_ty.as_ref(), env, ctx)
+                }
+            } else {
+                self.check_expr_with_expected(&arg.value, expected_arg_ty.as_ref(), env, ctx)
+            };
             arg_tys.push(t);
             if o == Origin::LocalOwned {
                 arg_origin = Origin::LocalOwned;
             } else if o == Origin::Param && arg_origin == Origin::StaticLit {
                 arg_origin = Origin::Param;
+            }
+        }
+
+        // First-use element/entry type inference for empty `[]` / `{}` on `.push!(v)` / `.set!(k, v)`
+        if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+            if let ExprKind::Ident(vname) = &base.kind {
+                if field == "push!" && !arg_tys.is_empty() && !matches!(arg_tys[0], Ty::Unknown) {
+                    if let Some(info) = env.get_mut(vname) {
+                        if matches!(&info.ty, Ty::Array(elem) if matches!(elem.as_ref(), Ty::Unknown)) {
+                            info.ty = Ty::Array(Box::new(arg_tys[0].clone()));
+                        }
+                    }
+                } else if field == "set!"
+                    && arg_tys.len() >= 2
+                    && !matches!(arg_tys[0], Ty::Unknown)
+                    && !matches!(arg_tys[1], Ty::Unknown)
+                {
+                    if let Some(info) = env.get_mut(vname) {
+                        if matches!(&info.ty, Ty::Map(k, v) if matches!(k.as_ref(), Ty::Unknown) && matches!(v.as_ref(), Ty::Unknown)) {
+                            info.ty = Ty::Map(
+                                Box::new(arg_tys[0].clone()),
+                                Box::new(arg_tys[1].clone()),
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -555,8 +634,12 @@ impl Checker {
                                             sig.ffi_param_ownership.get(i),
                                             Some(Some(FfiParamOwnership::Consumes { .. }))
                                         );
-                                        if let Some(info) = env.get_mut(&root) {
-                                            if is_ffi_consumes || !info.ty.is_copy() {
+                                        let should_move = is_ffi_consumes
+                                            || env
+                                                .get(&root)
+                                                .is_some_and(|info| !self.is_ty_copy(&info.ty));
+                                        if should_move {
+                                            if let Some(info) = env.get_mut(&root) {
                                                 info.moved = true;
                                                 info.moved_span = Some(arg.span);
                                             }

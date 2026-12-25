@@ -1,16 +1,23 @@
 pub mod analysis;
+pub mod format;
 pub mod json;
+pub mod semantic;
 pub mod text;
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use demantoid_ast::Diagnostic;
+use demantoid_ast::{Diagnostic, Severity};
 
 use crate::analysis::{compute_completion, compute_definition, compute_hover, DocState, StdCatalog};
+use crate::format::format_demantoid;
 use crate::json::{parse_json, JsonValue};
-use crate::text::{uri_to_path, Position};
+use crate::semantic::{
+    compute_document_symbols, compute_inlay_hints, compute_references, compute_rename,
+    compute_signature_help,
+};
+use crate::text::{uri_to_path, Position, Range};
 
 pub struct LspServer {
     docs: HashMap<String, DocState>,
@@ -98,6 +105,19 @@ impl LspServer {
                             ("textDocumentSync", 1i64.into()),
                             ("hoverProvider", true.into()),
                             ("definitionProvider", true.into()),
+                            ("codeActionProvider", true.into()),
+                            ("documentFormattingProvider", true.into()),
+                            ("inlayHintProvider", true.into()),
+                            ("documentSymbolProvider", true.into()),
+                            ("referencesProvider", true.into()),
+                            ("renameProvider", true.into()),
+                            (
+                                "signatureHelpProvider",
+                                JsonValue::obj(vec![(
+                                    "triggerCharacters",
+                                    JsonValue::Array(vec!["(".into(), ",".into()]),
+                                )]),
+                            ),
                             (
                                 "completionProvider",
                                 JsonValue::obj(vec![(
@@ -137,8 +157,9 @@ impl LspServer {
                         td.get("text").and_then(|v| v.as_str()),
                     ) {
                         self.try_discover_std_from_uri(uri);
+                        let open_buffers = self.open_buffers_snapshot();
                         let mut doc = DocState::new(uri.to_string(), text.to_string());
-                        let diags = doc.analyze(&self.catalog);
+                        let diags = doc.analyze_with_context(&self.catalog, &open_buffers, false);
                         publish_diagnostics(writer, &doc, &diags)?;
                         self.docs.insert(uri.to_string(), doc);
                     }
@@ -160,12 +181,13 @@ impl LspServer {
                         .and_then(|v| v.as_str())
                     {
                         self.try_discover_std_from_uri(uri);
+                        let open_buffers = self.open_buffers_snapshot();
                         let doc = self
                             .docs
                             .entry(uri.to_string())
                             .or_insert_with(|| DocState::new(uri.to_string(), String::new()));
                         doc.update_text(new_text.to_string());
-                        let diags = doc.analyze(&self.catalog);
+                        let diags = doc.analyze_with_context(&self.catalog, &open_buffers, false);
                         publish_diagnostics(writer, doc, &diags)?;
                     }
                 }
@@ -180,11 +202,12 @@ impl LspServer {
                         .and_then(|p| p.get("text"))
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
+                    let open_buffers = self.open_buffers_snapshot();
                     if let Some(doc) = self.docs.get_mut(uri) {
                         if let Some(t) = saved_text {
                             doc.update_text(t);
                         }
-                        let diags = doc.analyze(&self.catalog);
+                        let diags = doc.analyze_with_context(&self.catalog, &open_buffers, true);
                         publish_diagnostics(writer, doc, &diags)?;
                     }
                 }
@@ -242,6 +265,94 @@ impl LspServer {
                     write_rpc_response(writer, req_id, result)?;
                 }
             }
+            "textDocument/codeAction" => {
+                let result = extract_uri_and_range(params)
+                    .and_then(|(uri, range)| {
+                        self.docs
+                            .get(uri)
+                            .map(|doc| compute_code_actions(doc, range))
+                    })
+                    .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            "textDocument/formatting" => {
+                let result = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|uri| self.docs.get(uri))
+                    .map(compute_formatting)
+                    .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            "textDocument/inlayHint" => {
+                let result = extract_uri_and_range(params)
+                    .and_then(|(uri, range)| {
+                        self.docs
+                            .get(uri)
+                            .map(|doc| compute_inlay_hints(doc, range))
+                    })
+                    .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            "textDocument/documentSymbol" => {
+                let result = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|uri| self.docs.get(uri))
+                    .map(compute_document_symbols)
+                    .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            "textDocument/signatureHelp" => {
+                let result = extract_uri_and_pos(params)
+                    .and_then(|(uri, pos)| {
+                        self.docs
+                            .get(uri)
+                            .and_then(|doc| compute_signature_help(doc, pos, &self.catalog))
+                    })
+                    .unwrap_or(JsonValue::Null);
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            "textDocument/references" => {
+                let result = extract_uri_and_pos(params)
+                    .and_then(|(uri, pos)| {
+                        self.docs
+                            .get(uri)
+                            .map(|doc| compute_references(doc, pos))
+                    })
+                    .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
+            "textDocument/rename" => {
+                let new_name = params
+                    .and_then(|p| p.get("newName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let result = extract_uri_and_pos(params)
+                    .and_then(|(uri, pos)| {
+                        self.docs
+                            .get(uri)
+                            .and_then(|doc| compute_rename(doc, pos, new_name))
+                    })
+                    .unwrap_or(JsonValue::Null);
+                if let Some(req_id) = id {
+                    write_rpc_response(writer, req_id, result)?;
+                }
+            }
             _ => {
                 if let Some(req_id) = id {
                     write_rpc_error(writer, req_id, -32601, &format!("method not found: {method}"))?;
@@ -249,6 +360,18 @@ impl LspServer {
             }
         }
         Ok(false)
+    }
+
+    fn open_buffers_snapshot(&self) -> HashMap<PathBuf, String> {
+        let mut map = HashMap::new();
+        for doc in self.docs.values() {
+            if let Some(ref p) = doc.path {
+                let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+                map.insert(canon, doc.text.clone());
+                map.insert(p.clone(), doc.text.clone());
+            }
+        }
+        map
     }
 
     fn try_discover_std_from_uri(&mut self, uri: &str) {
@@ -286,6 +409,78 @@ fn extract_uri_and_pos(params: Option<&JsonValue>) -> Option<(&str, Position)> {
     Some((uri, Position { line, character }))
 }
 
+fn extract_uri_and_range(params: Option<&JsonValue>) -> Option<(&str, Range)> {
+    let p = params?;
+    let uri = p.get("textDocument")?.get("uri")?.as_str()?;
+    let range_obj = p.get("range")?;
+    let start_obj = range_obj.get("start")?;
+    let end_obj = range_obj.get("end")?;
+    let start = Position {
+        line: start_obj.get("line")?.as_usize()?,
+        character: start_obj.get("character")?.as_usize()?,
+    };
+    let end = Position {
+        line: end_obj.get("line")?.as_usize()?,
+        character: end_obj.get("character")?.as_usize()?,
+    };
+    Some((uri, Range { start, end }))
+}
+
+fn ranges_overlap(a: Range, b: Range) -> bool {
+    let a_before_b =
+        a.end.line < b.start.line || (a.end.line == b.start.line && a.end.character < b.start.character);
+    let b_before_a =
+        b.end.line < a.start.line || (b.end.line == a.start.line && b.end.character < a.start.character);
+    !(a_before_b || b_before_a)
+}
+
+fn compute_code_actions(doc: &DocState, req_range: Range) -> JsonValue {
+    let mut actions = Vec::new();
+    for d in &doc.last_diags {
+        if d.fix_its.is_empty() {
+            continue;
+        }
+        let diag_range = doc.line_index.span_to_range(&doc.text, d.span);
+        if !ranges_overlap(diag_range, req_range) {
+            continue;
+        }
+        for fix in &d.fix_its {
+            let edit_range = doc.line_index.span_to_range(&doc.text, fix.span);
+            let text_edit = JsonValue::obj(vec![
+                ("range", edit_range.to_json()),
+                ("newText", fix.replacement.clone().into()),
+            ]);
+            let changes = JsonValue::obj(vec![(&doc.uri, JsonValue::Array(vec![text_edit]))]);
+            actions.push(JsonValue::obj(vec![
+                ("title", fix.message.clone().into()),
+                ("kind", "quickfix".into()),
+                ("isPreferred", true.into()),
+                ("edit", JsonValue::obj(vec![("changes", changes)])),
+            ]));
+        }
+    }
+    JsonValue::Array(actions)
+}
+
+fn compute_formatting(doc: &DocState) -> JsonValue {
+    let formatted = format_demantoid(&doc.text);
+    if formatted == doc.text {
+        return JsonValue::Array(Vec::new());
+    }
+    let end_pos = doc.line_index.offset_to_position(&doc.text, doc.text.len());
+    let full_range = Range {
+        start: Position {
+            line: 0,
+            character: 0,
+        },
+        end: end_pos,
+    };
+    JsonValue::Array(vec![JsonValue::obj(vec![
+        ("range", full_range.to_json()),
+        ("newText", formatted.into()),
+    ])])
+}
+
 fn publish_diagnostics<W: Write>(
     writer: &mut W,
     doc: &DocState,
@@ -295,12 +490,32 @@ fn publish_diagnostics<W: Write>(
         .iter()
         .map(|d| {
             let range = doc.line_index.span_to_range(&doc.text, d.span);
-            JsonValue::obj(vec![
+            let severity: i64 = match d.severity {
+                Severity::Error => 1,
+                Severity::Warning => 2,
+            };
+            let mut full_msg = d.message.clone();
+            if let Some(ref lbl) = d.label {
+                if !lbl.is_empty() && lbl != &d.message {
+                    full_msg.push_str(&format!("\n({lbl})"));
+                }
+            }
+            for note in &d.notes {
+                full_msg.push_str(&format!("\nnote: {note}"));
+            }
+            for help in &d.helps {
+                full_msg.push_str(&format!("\nhelp: {help}"));
+            }
+            let mut fields = vec![
                 ("range", range.to_json()),
-                ("severity", 1i64.into()), // DiagnosticSeverity::Error
+                ("severity", severity.into()),
                 ("source", "demantoid".into()),
-                ("message", d.message.clone().into()),
-            ])
+                ("message", full_msg.into()),
+            ];
+            if let Some(ref code) = d.code {
+                fields.push(("code", code.clone().into()));
+            }
+            JsonValue::obj(fields)
         })
         .collect();
 
@@ -1474,5 +1689,275 @@ end
             .as_array()
             .unwrap();
         assert!(diags.is_empty(), "expected 0 diagnostics for aliased import, got {diags:?}");
+    }
+
+    #[test]
+    fn test_lsp_diagnostics_code_help_derives_formatting_code_action_and_verify_on_save() {
+        // 1. Derive error (`D0002`) is published with `code` and `help` (no longer silenced)
+        let derive_uri = "file:///tmp/bad_derive.dm";
+        let derive_src = "module BadDerive\n#[derive(PartialEq)]\nstruct Pt\n  x: Int64\nend\n";
+        let replies = run_session(vec![init_msg(1), did_open_msg(derive_uri, derive_src)]);
+        let caps = replies[0].get("result").unwrap().get("capabilities").unwrap();
+        assert_eq!(caps.get("codeActionProvider"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            caps.get("documentFormattingProvider"),
+            Some(&JsonValue::Bool(true))
+        );
+        let diags = replies[1]
+            .get("params")
+            .unwrap()
+            .get("diagnostics")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(!diags.is_empty(), "expected derive diagnostic D0002");
+        assert_eq!(
+            diags[0].get("code").and_then(|v| v.as_str()),
+            Some("D0002"),
+            "expected D0002 code, got {:?}",
+            diags[0]
+        );
+        let msg = diags[0].get("message").and_then(|v| v.as_str()).unwrap();
+        assert!(msg.contains("help:"), "expected help in LSP message:\n{msg}");
+
+        // 2. `textDocument/formatting` formats unindented Demantoid source
+        let fmt_uri = "file:///tmp/unfmt.dm";
+        let fmt_src = "module M\ndef foo -> Int64\n42\nend\n";
+        let fmt_replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(fmt_uri, fmt_src),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "textDocument/formatting".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![(
+                        "textDocument",
+                        JsonValue::obj(vec![("uri", fmt_uri.into())]),
+                    )]),
+                ),
+            ]),
+        ]);
+        let edits = fmt_replies[2].get("result").unwrap().as_array().unwrap();
+        assert_eq!(edits.len(), 1);
+        let new_text = edits[0].get("newText").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            new_text.contains("  42\nend\n"),
+            "expected formatted indentation, got:\n{new_text}"
+        );
+
+        // 3. `textDocument/didSave` runs `demantoid-verify` on `verified` functions
+        let ver_uri = "file:///tmp/ver_fail.dm";
+        let ver_src = "module VerFail\nverified total def bad(x: Int64) -> res: Int64\n  ensures res > 0\n  x\nend\n";
+        let ver_replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(ver_uri, ver_src),
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("method", "textDocument/didSave".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![(
+                        "textDocument",
+                        JsonValue::obj(vec![("uri", ver_uri.into())]),
+                    )]),
+                ),
+            ]),
+        ]);
+        let open_diags = ver_replies[1]
+            .get("params")
+            .unwrap()
+            .get("diagnostics")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(open_diags.is_empty(), "didOpen should stay fast without running verifier");
+        let save_diags = ver_replies[2]
+            .get("params")
+            .unwrap()
+            .get("diagnostics")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(
+            !save_diags.is_empty(),
+            "expected verifier diagnostic on didSave"
+        );
+        let vcode = save_diags[0].get("code").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            vcode.starts_with('V'),
+            "expected V-series verifier code, got {:?}",
+            save_diags[0]
+        );
+
+        // 4. `textDocument/codeAction` returns Quick Fix from Diagnostic.fix_its
+        let mut doc = DocState::new("file:///tmp/fix.dm".to_string(), "let x = 1\n".to_string());
+        doc.last_diags = vec![Diagnostic::new("remove `let`", demantoid_ast::Span::new(0, 3))
+            .with_fix_it(demantoid_ast::Span::new(0, 4), "", "remove `let`")];
+        let actions = compute_code_actions(
+            &doc,
+            Range {
+                start: Position { line: 0, character: 0 },
+                end: Position { line: 0, character: 3 },
+            },
+        );
+        let arr = actions.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0].get("title").and_then(|v| v.as_str()),
+            Some("remove `let`")
+        );
+    }
+
+    #[test]
+    fn test_lsp_semantic_v2_inlay_symbols_sighelp_refs_rename_and_local_hover() {
+        let uri = "file:///tmp/sem_v2.dm";
+        let src = concat!(
+            "module SemV2\n",
+            "struct Point\n",
+            "  x: Int64\n",
+            "end\n",
+            "def add_nums(a: Int64, b: Int64) -> Int64\n",
+            "  a + b\n",
+            "end\n",
+            "def main -> Int64\n",
+            "  total = add_nums(10, 32)\n",
+            "  total\n",
+            "end\n",
+        );
+        let replies = run_session(vec![
+            init_msg(1),
+            did_open_msg(uri, src),
+            // 2: inlayHint on whole doc
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 2i64.into()),
+                ("method", "textDocument/inlayHint".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        (
+                            "range",
+                            Range {
+                                start: Position { line: 0, character: 0 },
+                                end: Position { line: 12, character: 0 },
+                            }
+                            .to_json(),
+                        ),
+                    ]),
+                ),
+            ]),
+            // 3: documentSymbol
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 3i64.into()),
+                ("method", "textDocument/documentSymbol".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![(
+                        "textDocument",
+                        JsonValue::obj(vec![("uri", uri.into())]),
+                    )]),
+                ),
+            ]),
+            // 4: signatureHelp at `add_nums(10, |32)` -> line 8, char 23 (2nd arg)
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 4i64.into()),
+                ("method", "textDocument/signatureHelp".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        ("position", Position { line: 8, character: 23 }.to_json()),
+                    ]),
+                ),
+            ]),
+            // 5: references on `total` (line 9, char 3) -> 2 locations
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 5i64.into()),
+                ("method", "textDocument/references".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        ("position", Position { line: 9, character: 3 }.to_json()),
+                    ]),
+                ),
+            ]),
+            // 6: rename `total` -> `sum`
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 6i64.into()),
+                ("method", "textDocument/rename".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        ("position", Position { line: 9, character: 3 }.to_json()),
+                        ("newName", "sum".into()),
+                    ]),
+                ),
+            ]),
+            // 7: hover on inferred local `total` (line 9, char 3) -> `total: Int64`
+            JsonValue::obj(vec![
+                ("jsonrpc", "2.0".into()),
+                ("id", 7i64.into()),
+                ("method", "textDocument/hover".into()),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("textDocument", JsonValue::obj(vec![("uri", uri.into())])),
+                        ("position", Position { line: 9, character: 3 }.to_json()),
+                    ]),
+                ),
+            ]),
+        ]);
+
+        let hints = replies[2].get("result").unwrap().as_array().unwrap();
+        assert!(!hints.is_empty(), "expected inlay hint for `total`");
+        assert_eq!(
+            hints[0].get("label").and_then(|v| v.as_str()),
+            Some(": Int64")
+        );
+
+        let syms = replies[3].get("result").unwrap().as_array().unwrap();
+        let sym_names: Vec<&str> = syms
+            .iter()
+            .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert!(sym_names.contains(&"Point"), "got {sym_names:?}");
+        assert!(sym_names.contains(&"add_nums"), "got {sym_names:?}");
+        assert!(sym_names.contains(&"main"), "got {sym_names:?}");
+
+        let sig_res = replies[4].get("result").unwrap();
+        assert_eq!(sig_res.get("activeParameter").and_then(|v| v.as_i64()), Some(1));
+
+        let refs = replies[5].get("result").unwrap().as_array().unwrap();
+        assert_eq!(refs.len(), 2, "expected 2 references for `total`");
+
+        let rename_edits = replies[6]
+            .get("result")
+            .unwrap()
+            .get("changes")
+            .unwrap()
+            .get(uri)
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(rename_edits.len(), 2);
+
+        let hover_val = replies[7]
+            .get("result")
+            .unwrap()
+            .get("contents")
+            .unwrap()
+            .get("value")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(hover_val.contains("total: Int64"), "got {hover_val}");
     }
 }

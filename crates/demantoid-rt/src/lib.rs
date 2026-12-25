@@ -902,4 +902,69 @@ mod tests {
             dm_string_drop(&mut s);
         }
     }
+
+    #[test]
+    fn test_panic_oob_and_contract_fail_at_exit_101() {
+        use crate::io::{dm_rt_contract_fail_at, dm_rt_oob_abort_at, dm_rt_panic_at};
+
+        if let Ok(mode) = std::env::var("DM_RT_PANIC_CHILD") {
+            unsafe {
+                match mode.as_str() {
+                    "1" => {
+                        let msg = mk_dmstr("boom");
+                        dm_rt_panic_at(&msg, c"app.dm".as_ptr(), 42);
+                    }
+                    "2" => {
+                        dm_rt_oob_abort_at(5, 3, c"vec.dm".as_ptr(), 19);
+                    }
+                    "3" => {
+                        dm_rt_contract_fail_at(
+                            c"requires".as_ptr(),
+                            c"amount > 0".as_ptr(),
+                            c"bank.dm".as_ptr(),
+                            12,
+                        );
+                    }
+                    _ => unreachable!("unexpected DM_RT_PANIC_CHILD={mode}"),
+                }
+            }
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let run_case = |mode: &str, backtrace: bool| -> (Option<i32>, String) {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "tests::test_panic_oob_and_contract_fail_at_exit_101",
+                "--nocapture",
+            ])
+            .env("DM_RT_PANIC_CHILD", mode);
+            if backtrace {
+                cmd.env("DM_BACKTRACE", "1");
+            } else {
+                cmd.env_remove("DM_BACKTRACE");
+            }
+            let out = cmd.output().expect("spawn child test");
+            (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+
+        let (code1, err1) = run_case("1", false);
+        assert_eq!(code1, Some(101));
+        assert!(err1.contains("panic at app.dm:42: boom"), "{err1}");
+
+        let (code2, err2) = run_case("2", false);
+        assert_eq!(code2, Some(101));
+        assert!(
+            err2.contains("index out of bounds at vec.dm:19: index 5 is outside 0...3"),
+            "{err2}"
+        );
+
+        let (code3, err3) = run_case("3", true);
+        assert_eq!(code3, Some(101));
+        assert!(
+            err3.contains("contract violation (requires) at bank.dm:12: amount > 0"),
+            "{err3}"
+        );
+        assert!(err3.contains("stack backtrace:"), "{err3}");
+    }
 }

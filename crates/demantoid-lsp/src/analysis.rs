@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use demantoid_ast::*;
 use demantoid_parser::parse_str;
-use demantoid_typeck::check_with_imports_and_cfg;
+use demantoid_typeck::{check_with_imports_and_cfg, CheckedProgram};
+use demantoid_verify::{verify_program, VerifyOptions};
 
 use crate::json::JsonValue;
 use crate::text::{path_to_uri, uri_to_path, word_at_offset, LineIndex, Position, Range};
@@ -131,6 +132,8 @@ pub struct DocState {
     pub ast_source: String,
     pub ast_line_index: LineIndex,
     pub imported: Vec<ImportedFile>,
+    pub last_diags: Vec<Diagnostic>,
+    pub checked: Option<CheckedProgram>,
 }
 
 impl DocState {
@@ -146,6 +149,8 @@ impl DocState {
             line_index,
             ast: None,
             imported: Vec::new(),
+            last_diags: Vec::new(),
+            checked: None,
         }
     }
 
@@ -156,9 +161,23 @@ impl DocState {
 
     /// Parse & typecheck this document in memory (resolving `std/` from cached `StdCatalog` and local imports).
     pub fn analyze(&mut self, catalog: &StdCatalog) -> Vec<Diagnostic> {
+        let empty = HashMap::new();
+        self.analyze_with_context(catalog, &empty, false)
+    }
+
+    /// Full analysis with open-editor buffers for local imports and optional formal verification on save.
+    pub fn analyze_with_context(
+        &mut self,
+        catalog: &StdCatalog,
+        open_buffers: &HashMap<PathBuf, String>,
+        run_verifier: bool,
+    ) -> Vec<Diagnostic> {
         let program = match parse_str(&self.text) {
             Ok(p) => p,
-            Err(diags) => return diags,
+            Err(diags) => {
+                self.last_diags = diags.clone();
+                return diags;
+            }
         };
 
         let mut expanded_ast = program.clone();
@@ -191,7 +210,7 @@ impl DocState {
 
         let mut filtered_program = program.clone();
         filter_cfg(&mut filtered_program, &cfg);
-        let _ = expand_derives(&mut filtered_program);
+        let mut all_diags = expand_derives(&mut filtered_program);
 
         let mut visited = HashSet::new();
         let mut imported_files = Vec::new();
@@ -200,31 +219,59 @@ impl DocState {
             &filtered_program,
             base_dir,
             catalog,
+            open_buffers,
             &cfg,
             &mut visited,
             &mut imported_files,
             &mut import_aliases,
         ) {
             self.imported = imported_files;
-            return diags;
+            all_diags.extend(diags);
+            self.last_diags = all_diags.clone();
+            return all_diags;
         }
 
         let imported_programs: Vec<Program> =
             imported_files.iter().map(|f| f.program.clone()).collect();
         self.imported = imported_files;
 
+        let has_verified_items = filtered_program.items.iter().any(item_has_verified);
+
         match check_with_imports_and_cfg(filtered_program, imported_programs, import_aliases, &cfg)
         {
-            Ok(_) => Vec::new(),
-            Err(diags) => diags,
+            Ok(checked) => {
+                if run_verifier && has_verified_items && all_diags.is_empty() {
+                    if let Err(v_diags) = verify_program(&checked, &VerifyOptions::default()) {
+                        all_diags.extend(v_diags);
+                    }
+                }
+                self.checked = Some(checked);
+            }
+            Err(diags) => all_diags.extend(diags),
         }
+        self.last_diags = all_diags.clone();
+        all_diags
     }
 }
 
+fn item_has_verified(item: &Item) -> bool {
+    match &item.kind {
+        ItemKind::Fn(f) => f.modifiers.is_verified || f.modifiers.is_total,
+        ItemKind::Impl(imp) => imp
+            .methods
+            .iter()
+            .any(|m| m.modifiers.is_verified || m.modifiers.is_total),
+        ItemKind::Module(m) => m.items.iter().any(item_has_verified),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_imports_for_lsp(
     program: &Program,
     base_dir: &Path,
     catalog: &StdCatalog,
+    open_buffers: &HashMap<PathBuf, String>,
     cfg: &CfgContext,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<ImportedFile>,
@@ -258,7 +305,7 @@ fn collect_imports_for_lsp(
 
             let canon = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
             let canonical_mod_name: String;
-            if visited.insert(canon) {
+            if visited.insert(canon.clone()) {
                 let (src, line_index, uri, mut parsed) = if let Some(info) = cached_std {
                     (
                         info.source.clone(),
@@ -267,12 +314,19 @@ fn collect_imports_for_lsp(
                         info.program.clone(),
                     )
                 } else {
-                    let src = fs::read_to_string(&file_path).map_err(|e| {
-                        vec![Diagnostic::new(
-                            format!("failed to read import `{}`: {e}", file_path.display()),
-                            *span,
-                        )]
-                    })?;
+                    let src = if let Some(buf) = open_buffers
+                        .get(&canon)
+                        .or_else(|| open_buffers.get(&file_path))
+                    {
+                        buf.clone()
+                    } else {
+                        fs::read_to_string(&file_path).map_err(|e| {
+                            vec![Diagnostic::new(
+                                format!("failed to read import `{}`: {e}", file_path.display()),
+                                *span,
+                            )]
+                        })?
+                    };
                     let parsed = parse_str(&src).map_err(|errs| {
                         errs.into_iter()
                             .map(|d| {
@@ -294,7 +348,16 @@ fn collect_imports_for_lsp(
                     .clone()
                     .unwrap_or_else(|| path.last().cloned().unwrap_or_default());
                 let sub_dir = file_path.parent().unwrap_or(base_dir);
-                collect_imports_for_lsp(&parsed, sub_dir, catalog, cfg, visited, out, aliases)?;
+                collect_imports_for_lsp(
+                    &parsed,
+                    sub_dir,
+                    catalog,
+                    open_buffers,
+                    cfg,
+                    visited,
+                    out,
+                    aliases,
+                )?;
                 out.push(ImportedFile {
                     path: file_path,
                     uri,
@@ -788,6 +851,10 @@ pub fn compute_hover(doc: &DocState, pos: Position, catalog: &StdCatalog) -> Opt
 
         // 6. Search local AST items (fn, struct, enum, trait, type alias, const, impl/extern methods)
         if let Some(md) = find_hover_in_items(&ast.items, &doc.ast_source, &cw.word, None) {
+            return Some(make_hover_json(md, Some(hover_range)));
+        }
+        // 6b. Inferred local variable type hover (LSP v2)
+        if let Some(md) = crate::semantic::hover_inferred_local(doc, &cw.word) {
             return Some(make_hover_json(md, Some(hover_range)));
         }
     }

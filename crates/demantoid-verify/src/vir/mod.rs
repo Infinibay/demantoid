@@ -3,6 +3,7 @@ mod checks_block;
 mod checks_expr;
 mod havoc;
 mod ir;
+mod loop_infer;
 mod lower_ctrl;
 mod lower_expr;
 mod lower_stmt;

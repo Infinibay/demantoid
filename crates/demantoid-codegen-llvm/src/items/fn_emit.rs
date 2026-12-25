@@ -73,6 +73,7 @@ impl LlvmCodegen {
                     || (!self.structs.contains_key(&target)
                         && !self.enums.contains_key(&target)
                         && !self.payload_enums.contains_key(&target)
+                        && !self.type_aliases.contains_key(&target)
                         && !Self::is_builtin_impl_target(&target))
                 {
                     return Ok(());
@@ -135,6 +136,7 @@ impl LlvmCodegen {
                     || (!self.structs.contains_key(&target)
                         && !self.enums.contains_key(&target)
                         && !self.payload_enums.contains_key(&target)
+                        && !self.type_aliases.contains_key(&target)
                         && !Self::is_builtin_impl_target(&target))
                 {
                     return Ok(());
@@ -1154,7 +1156,8 @@ impl LlvmCodegen {
         // Emit runtime `requires` checks & capture `old(...)` snapshots, OR emit
         // sound `@llvm.assume` hints from formally verified `requires`, named `where`
         // refinements, and struct `invariant`s when `!runtime_contracts` at O2+!
-        if self.opts.runtime_contracts && !f.contracts.is_empty() {
+        let emit_rt_contracts = self.should_emit_runtime_contracts(f.modifiers.is_verified);
+        if emit_rt_contracts && !f.contracts.is_empty() {
             for c in &f.contracts {
                 if matches!(c.kind, ContractKind::Requires) {
                     let v = self.emit_expr(&c.expr, &mut fctx);
@@ -1430,6 +1433,19 @@ impl LlvmCodegen {
         }
     }
 
+    #[inline]
+    pub(crate) fn should_emit_runtime_contracts(&self, is_verified: bool) -> bool {
+        if is_verified {
+            self.opts.runtime_contracts
+        } else {
+            match self.opts.contract_mode {
+                ContractMode::Always => true,
+                ContractMode::Debug => self.opts.opt_level == OptLevel::O0,
+                ContractMode::Off => false,
+            }
+        }
+    }
+
     pub(crate) fn emit_contract_assert(&mut self, kind: &str, fn_name: &str, cond: &Val) {
         let cond_i1 = self.coerce_to_i1(cond);
         let ok_lbl = self.fresh_lbl("contract_ok");
@@ -1444,11 +1460,19 @@ impl LlvmCodegen {
         let (k_sym, _) = self.intern_cstring(kind);
         let (f_sym, _) = self.intern_cstring(fn_name);
         let (m_sym, _) = self.intern_cstring("contract condition evaluated to false");
-        writeln!(
-            self.body_ir,
-            "  call void @dm_contract_fail(ptr {k_sym}, ptr {f_sym}, ptr {m_sym})"
-        )
-        .unwrap();
+        if self.opts.debug_info {
+            writeln!(
+                self.body_ir,
+                "  call void @dm_rt_contract_fail_at(ptr {k_sym}, ptr {m_sym}, ptr {f_sym}, i32 0)"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.body_ir,
+                "  call void @dm_contract_fail(ptr {k_sym}, ptr {f_sym}, ptr {m_sym})"
+            )
+            .unwrap();
+        }
         writeln!(self.body_ir, "  unreachable").unwrap();
         writeln!(self.body_ir, "{ok_lbl}:").unwrap();
     }

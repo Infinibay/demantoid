@@ -801,9 +801,9 @@ fn lifecycle_post_shutdown_requests_rejected_notifications_ignored() {
 #[test]
 fn lifecycle_unknown_method_returns_method_not_found() {
     let methods = [
-        "textDocument/rename",
-        "textDocument/formatting",
-        "textDocument/references",
+        "textDocument/nonExistentC",
+        "textDocument/nonExistentA",
+        "textDocument/nonExistentB",
         "workspace/symbol",
         "custom/nonexistent",
     ];
@@ -2560,7 +2560,7 @@ fn subprocess_dm_lsp_unknown_method_and_post_shutdown_errors() {
         JsonValue::obj(vec![
             ("jsonrpc", "2.0".into()),
             ("id", 2i64.into()),
-            ("method", "textDocument/codeAction".into()),
+            ("method", "textDocument/nonExistentMethod".into()),
             ("params", JsonValue::obj(vec![])),
         ]),
         req_shutdown(3),

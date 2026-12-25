@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use demantoid_codegen_llvm::pipeline::{PgoMode, PipelineOptions};
 use demantoid_codegen_llvm::{
-    AllocProfile, CodegenOptions, EmitTargets, LtoMode, OptLevel, TargetOs, TargetSpec,
+    AllocProfile, CodegenOptions, ContractMode, EmitTargets, LtoMode, OptLevel, TargetOs,
+    TargetSpec,
 };
 
 pub(crate) fn try_parse_bench_flag(
@@ -91,6 +92,7 @@ pub(crate) struct OptOverrides {
     auto_parallel: Option<bool>,
     parallel_threshold: Option<i64>,
     runtime_contracts: Option<bool>,
+    contract_mode: Option<ContractMode>,
     alloc_profile: Option<AllocProfile>,
     emit_opt_report: bool,
     emit_llvm: Option<PathBuf>,
@@ -134,11 +136,13 @@ impl OptOverrides {
             }
             "--runtime-contracts" => {
                 self.runtime_contracts = Some(true);
+                self.contract_mode = Some(ContractMode::Always);
                 *i += 1;
                 return Ok(true);
             }
             "--no-runtime-contracts" => {
                 self.runtime_contracts = Some(false);
+                self.contract_mode = Some(ContractMode::Off);
                 *i += 1;
                 return Ok(true);
             }
@@ -194,6 +198,29 @@ impl OptOverrides {
                 let trimmed = feat.trim();
                 if !trimmed.is_empty() {
                     self.features.push(trimmed.to_string());
+                }
+            }
+            return Ok(true);
+        }
+
+        if let Some(val) = parse_flag_value(args, i, "--contracts")? {
+            match val {
+                "always" => {
+                    self.runtime_contracts = Some(true);
+                    self.contract_mode = Some(ContractMode::Always);
+                }
+                "off" => {
+                    self.runtime_contracts = Some(false);
+                    self.contract_mode = Some(ContractMode::Off);
+                }
+                "debug" => {
+                    self.runtime_contracts = None;
+                    self.contract_mode = Some(ContractMode::Debug);
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported `--contracts` mode `{val}` (use always, debug, off)"
+                    ));
                 }
             }
             return Ok(true);
@@ -280,9 +307,15 @@ impl OptOverrides {
         // automatically elide redundant runtime contract checks & unlock full `@llvm.assume` /
         // `range` / `willreturn` / `nofree` / `nsw`/`nuw` optimizations unless `--runtime-contracts`
         // was explicitly requested.
-        opts.runtime_contracts = self
-            .runtime_contracts
-            .unwrap_or(!(verified_gate && level.llvm_numeric() >= 2));
+        if let Some(cm) = self.contract_mode {
+            opts.contract_mode = cm;
+        }
+        opts.runtime_contracts = if self.contract_mode == Some(ContractMode::Debug) {
+            level == OptLevel::O0
+        } else {
+            self.runtime_contracts
+                .unwrap_or(!(verified_gate && level.llvm_numeric() >= 2))
+        };
         if let Some(ref cpu) = self.cpu {
             opts.cpu = Some(cpu.clone());
         }

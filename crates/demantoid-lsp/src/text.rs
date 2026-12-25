@@ -10,6 +10,15 @@ pub struct Position {
     pub character: usize,
 }
 
+impl Position {
+    pub fn to_json(self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("line", self.line.into()),
+            ("character", self.character.into()),
+        ])
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     pub start: Position,

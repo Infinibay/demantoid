@@ -74,6 +74,54 @@ impl Checker {
         }
     }
 
+    pub(crate) fn is_ty_copy(&self, ty: &Ty) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_ty_copy_inner(ty, &mut visiting)
+    }
+
+    fn is_ty_copy_inner(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
+        match ty {
+            Ty::Enum(ename) => {
+                if !visiting.insert(ename.clone()) {
+                    return true;
+                }
+                let Some(variants) = self.enums.get(ename) else {
+                    return true;
+                };
+                for vname in variants {
+                    if let Some(fields) = self.enum_variants.get(&(ename.clone(), vname.clone())) {
+                        if !fields.iter().all(|f| self.is_ty_copy_inner(f, visiting)) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Ty::Refined { base, .. } | Ty::Option(base) => self.is_ty_copy_inner(base, visiting),
+            Ty::Tuple(elems) => elems.iter().all(|t| self.is_ty_copy_inner(t, visiting)),
+            other => other.is_copy(),
+        }
+    }
+
+    pub(crate) fn is_unsuffixed_int_lit(expr: &Expr) -> bool {
+        matches!(
+            &expr.kind,
+            ExprKind::IntLit(raw)
+                if !raw.contains("_i") && !raw.contains("_u")
+        )
+    }
+
+    pub(crate) fn is_unsuffixed_float_lit(expr: &Expr) -> bool {
+        matches!(
+            &expr.kind,
+            ExprKind::FloatLit(raw)
+                if !raw.ends_with("_f32")
+                    && !raw.ends_with("_f64")
+                    && !raw.ends_with("_f16")
+                    && !raw.ends_with("_bf16")
+        )
+    }
+
     pub(crate) fn contains_custom_drop(&self, ty: &Ty) -> bool {
         let mut visiting = HashSet::new();
         self.contains_custom_drop_inner(ty, &mut visiting)

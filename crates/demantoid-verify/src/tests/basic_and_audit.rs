@@ -162,12 +162,26 @@ def main -> Int32
   safe_pid
 end
 "#;
+    let main_only_src = r#"
+module App
+
+verified total def inc(x: Int64) -> res: Int64
+  requires x < Int64::MAX
+  ensures  res == x + 1
+  x + 1
+end
+
+def main -> Int32
+  0_i32
+end
+"#;
     let imp_checked = check_str(imp_src).expect("imp typecheck ok");
-    let main_only = check_str(main_src).expect("main typecheck ok");
+    let main_only = check_str(main_only_src).expect("main_only typecheck ok");
     let main_only_hash = audit_program(&main_only).specs_hash;
 
+    let main_prog = demantoid_parser::parse_str(main_src).expect("main parse ok");
     let combined = demantoid_typeck::check_with_imports(
-        main_only.program,
+        main_prog,
         vec![imp_checked.program],
     )
     .expect("combined typecheck ok");
@@ -901,6 +915,115 @@ end
     assert!(
         rendered.contains("counterexample:"),
         "expected clean counterexample:\n{rendered}"
+    );
+    assert!(
+        !errs[0].secondary_labels.is_empty(),
+        "expected secondary_labels pointing to the failing body line:\n{rendered}"
+    );
+}
+
+#[test]
+fn wave2_auto_loop_inference_opaque_notes_and_suggestions() {
+    // 1. Positive: simple counting loop with NO manual invariant/decreases proves automatically!
+    let auto_up = r#"
+module AutoLoopUp
+
+verified total def count_to(n: Int64) -> res: Int64
+  requires n >= 0 && n <= 1000
+  ensures  res == n
+  i = 0
+  while i < n
+    i += 1
+  end
+  i
+end
+"#;
+    let outcome_up = verify_program(&check_str(auto_up).unwrap(), &VerifyOptions::default())
+        .expect("simple counting while loop should auto-infer invariant + decreases");
+    assert!(outcome_up.is_verified());
+
+    // 2. Positive: simple countdown loop with NO manual invariant/decreases proves automatically!
+    let auto_down = r#"
+module AutoLoopDown
+
+verified total def countdown(n: Int64) -> res: Int64
+  requires n >= 0 && n <= 1000
+  ensures  res == 0
+  x = n
+  while x > 0
+    x -= 1
+  end
+  x
+end
+"#;
+    let outcome_down = verify_program(&check_str(auto_down).unwrap(), &VerifyOptions::default())
+        .expect("simple countdown while loop should auto-infer invariant + decreases");
+    assert!(outcome_down.is_verified());
+
+    // 3. Negative + honest Opaque note: non-obvious unannotated loop still fails with clear explanation
+    let non_obvious = r#"
+module NonObviousLoop
+
+verified total def bad_sum(n: Int64) -> res: Int64
+  requires n >= 0 && n <= 10
+  ensures  res == n * 2
+  x = 0
+  while x < n
+    x = x + 3
+  end
+  x
+end
+"#;
+    let errs_non_obvious = verify_program(&check_str(non_obvious).unwrap(), &VerifyOptions::default())
+        .expect_err("non-obvious step-3 loop must fail ensures x == n * 2");
+    assert_eq!(errs_non_obvious[0].code.as_deref(), Some("V0007"));
+
+    // 3b. Truly unannotated non-monotonic loop triggers explicit Opaque note
+    let opaque_loop = r#"
+module OpaqueLoop
+
+verified total def weird(n: Int64) -> res: Int64
+  requires n >= 0 && n <= 10
+  ensures  res == 0
+  x = n
+  while x > 0
+    x = x / 2
+  end
+  x
+end
+"#;
+    let errs_opaque = verify_program(&check_str(opaque_loop).unwrap(), &VerifyOptions::default())
+        .expect_err("unannotated non-linear loop must fail");
+    let opaque_rendered = errs_opaque[0].render("opaque.dm", opaque_loop);
+    assert!(
+        opaque_rendered.contains("opaque/unconstrained"),
+        "expected honest opaque explanation:\n{opaque_rendered}"
+    );
+
+    // 4. Suggestion generator (`VerifyOptions { suggest: true, .. }`)
+    let call_fail = r#"
+module SuggestCall
+
+verified total def positive_only(x: Int64) -> res: Int64
+  requires x > 0
+  ensures  res >= 1
+  x
+end
+
+verified total def caller(n: Int64) -> res: Int64
+  positive_only(n)
+end
+"#;
+    let opts = VerifyOptions {
+        suggest: true,
+        ..VerifyOptions::default()
+    };
+    let errs_suggest = verify_program(&check_str(call_fail).unwrap(), &opts)
+        .expect_err("missing precondition should fail");
+    let suggest_rendered = errs_suggest[0].render("suggest.dm", call_fail);
+    assert!(
+        suggest_rendered.contains("suggested clause: `requires n > 0`"),
+        "expected copyable suggested clause:\n{suggest_rendered}"
     );
 }
 

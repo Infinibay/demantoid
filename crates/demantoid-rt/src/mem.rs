@@ -23,15 +23,17 @@ pub(crate) fn dm_oom_abort(what: &str) -> ! {
 #[inline(never)]
 #[cold]
 pub(crate) fn dm_str_oob_abort(idx: usize, len: usize) -> ! {
-    eprintln!("demantoid: byte index {idx} out of bounds (len={len})");
-    std::process::abort();
+    eprintln!("index out of bounds: byte index {idx} is outside 0...{len}");
+    crate::io::maybe_print_backtrace();
+    std::process::exit(101);
 }
 
 #[inline(never)]
 #[cold]
 pub(crate) fn dm_array_oob_abort(idx: usize, len: usize) -> ! {
-    eprintln!("demantoid: Array index {idx} out of bounds (size={len})");
-    std::process::abort();
+    eprintln!("index out of bounds: array index {idx} is outside 0...{len}");
+    crate::io::maybe_print_backtrace();
+    std::process::exit(101);
 }
 
 #[no_mangle]

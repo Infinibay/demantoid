@@ -16,9 +16,9 @@ use std::time::Instant;
 use demantoid_ast::*;
 use demantoid_typeck::CheckedProgram;
 
-use crate::human::format_vir_human;
+use crate::human::{collect_opaque_reasons, format_vir_human};
 use crate::solver::{format_counterexample, prove_obligation, ProofResult};
-use crate::vir::{ObligationKind, VirLowerer, VirObligation};
+use crate::vir::{ObligationKind, VirExpr, VirLowerer, VirObligation};
 
 pub use crate::audit::{audit_program, AuditEntry, AuditReport};
 pub use crate::specs_hash::{compute_specs_hash, compute_specs_hash_checked};
@@ -27,6 +27,7 @@ pub use crate::specs_hash::{compute_specs_hash, compute_specs_hash_checked};
 pub struct VerifyOptions {
     pub emit_cert_dir: Option<PathBuf>,
     pub run_verifier: bool,
+    pub suggest: bool,
 }
 
 impl Default for VerifyOptions {
@@ -34,6 +35,7 @@ impl Default for VerifyOptions {
         Self {
             emit_cert_dir: None,
             run_verifier: true,
+            suggest: false,
         }
     }
 }
@@ -171,7 +173,7 @@ pub fn verify_program(
         }
     }
 
-    let failures = group_and_build_diagnostics(&raw_failures);
+    let failures = group_and_build_diagnostics(&raw_failures, opts.suggest);
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     writeln!(
@@ -247,9 +249,64 @@ fn short_related_summary(f: &FailedObligation<'_>, primary_cex: Option<&str>) ->
     format!("  - {kind_tag}: `{human_goal}`{cex_suffix}")
 }
 
+/// Generates copyable contract clause suggestions (e.g. `requires n > 0`, `decreases energia`)
+/// for a failed verification obligation, used by `dm verify --suggest` and LSP quick fixes.
+pub fn suggest_fixes_for_failure(ob: &VirObligation) -> Vec<String> {
+    let human_goal = format_vir_human(&ob.goal);
+    match &ob.kind {
+        ObligationKind::CallRequires { .. } => {
+            vec![format!("requires {human_goal}")]
+        }
+        ObligationKind::DivSafe | ObligationKind::ExactCast => {
+            vec![format!("requires {human_goal}")]
+        }
+        ObligationKind::LoopInvariantInit | ObligationKind::LoopInvariantPreserve => {
+            vec![format!("invariant {human_goal}")]
+        }
+        ObligationKind::LoopDecreases | ObligationKind::Decreases { .. } => {
+            // Goal is `(0 <= m_next) && (m_next < m_old)` -> suggest `decreases m_old`
+            if let VirExpr::And(_, rhs) = &ob.goal {
+                if let VirExpr::Lt(_, old_m) = rhs.as_ref() {
+                    let measure = format_vir_human(old_m);
+                    return vec![format!("decreases {measure}")];
+                }
+            }
+            vec![format!("decreases {human_goal}")]
+        }
+        ObligationKind::Ensures => {
+            vec![format!("ensures {human_goal}")]
+        }
+        ObligationKind::StructInvariant { .. } => {
+            vec![format!("invariant {human_goal}")]
+        }
+        ObligationKind::GpuBoundsSafe => {
+            vec![format!("requires {human_goal}")]
+        }
+        ObligationKind::ProofLemma { .. } => Vec::new(),
+    }
+}
+
+fn short_secondary_label(f: &FailedObligation<'_>) -> String {
+    match &f.ob.kind {
+        ObligationKind::ExactCast => "may overflow/underflow here".to_string(),
+        ObligationKind::DivSafe => "possible division by zero here".to_string(),
+        ObligationKind::LoopDecreases => "`decreases` measure may fail here".to_string(),
+        ObligationKind::LoopInvariantPreserve => "loop invariant may fail here".to_string(),
+        ObligationKind::LoopInvariantInit => "loop invariant may fail on entry here".to_string(),
+        ObligationKind::CallRequires { callee } => {
+            format!("precondition for `{callee}` not guaranteed here")
+        }
+        ObligationKind::Ensures => "postcondition may fail here".to_string(),
+        _ => "related check failed here".to_string(),
+    }
+}
+
 /// Groups multiple related loop failures within the same function into a single cohesive
 /// root-cause `Diagnostic`, while keeping single failures clean and concise.
-fn group_and_build_diagnostics(raw_failures: &[FailedObligation<'_>]) -> Vec<Diagnostic> {
+fn group_and_build_diagnostics(
+    raw_failures: &[FailedObligation<'_>],
+    include_suggestions: bool,
+) -> Vec<Diagnostic> {
     let mut fn_order: Vec<&str> = Vec::new();
     for f in raw_failures {
         if !fn_order.contains(&f.ob.fn_name.as_str()) {
@@ -266,14 +323,24 @@ fn group_and_build_diagnostics(raw_failures: &[FailedObligation<'_>]) -> Vec<Dia
 
         if group.len() == 1 {
             let f = group[0];
-            out.push(build_failure_diagnostic(f.ob, &f.reason, f.cex_str.as_deref()));
+            out.push(build_failure_diagnostic(
+                f.ob,
+                &f.reason,
+                f.cex_str.as_deref(),
+                include_suggestions,
+            ));
             continue;
         }
 
         let has_loop_failure = group.iter().any(|f| is_loop_kind(&f.ob.kind));
         if !has_loop_failure {
             for f in group {
-                out.push(build_failure_diagnostic(f.ob, &f.reason, f.cex_str.as_deref()));
+                out.push(build_failure_diagnostic(
+                    f.ob,
+                    &f.reason,
+                    f.cex_str.as_deref(),
+                    include_suggestions,
+                ));
             }
             continue;
         }
@@ -315,9 +382,23 @@ fn group_and_build_diagnostics(raw_failures: &[FailedObligation<'_>]) -> Vec<Dia
             primary.ob,
             &primary.reason,
             primary.cex_str.as_deref(),
+            include_suggestions,
         );
         let plural = if extra_count == 1 { "check" } else { "checks" };
         diag.message = format!("{} ({extra_count} related {plural} failed)", diag.message);
+        // Attach secondary source labels for distinct spans in the loop body (up to 3).
+        let mut added_spans = Vec::new();
+        for sec in &secondary {
+            let sp = sec.ob.span;
+            if sp != primary.ob.span
+                && sp != Span::default()
+                && !added_spans.contains(&sp)
+                && added_spans.len() < 3
+            {
+                added_spans.push(sp);
+                diag = diag.with_secondary_label(sp, short_secondary_label(sec));
+            }
+        }
         diag = diag.with_note(related_note);
         diag.helps.clear();
         diag = diag.with_help(
@@ -333,6 +414,7 @@ fn build_failure_diagnostic(
     ob: &VirObligation,
     reason: &str,
     cex_str: Option<&str>,
+    include_suggestions: bool,
 ) -> Diagnostic {
     let human_goal = format_vir_human(&ob.goal);
     let fn_name = &ob.fn_name;
@@ -427,6 +509,27 @@ fn build_failure_diagnostic(
         diag = diag.with_note(format!("counterexample: {cex}"));
     } else if !reason.is_empty() && reason != "postcondition or safety obligation is not entailed on a reachable branch" {
         diag = diag.with_note(format!("reason: {reason}"));
+    }
+    let opaques = collect_opaque_reasons(&ob.assumptions, &ob.goal);
+    if !opaques.is_empty() {
+        diag = diag.with_note(format!(
+            "verification treated {} as an opaque/unconstrained value",
+            opaques.join(", ")
+        ));
+        if opaques.iter().any(|o| o.contains("unannotated `while` loop")) {
+            diag = diag.with_help(
+                "add an explicit `invariant ...` to the `while` loop so the verifier can track modified variables across iterations",
+            );
+        } else {
+            diag = diag.with_help(
+                "rewrite the opaque construct using simple arithmetic/control flow, or move this logic outside `verified`",
+            );
+        }
+    }
+    if include_suggestions {
+        for clause in suggest_fixes_for_failure(ob) {
+            diag = diag.with_note(format!("suggested clause: `{clause}`"));
+        }
     }
     diag.with_help(help)
 }

@@ -2033,33 +2033,33 @@ impl LlvmCodegen {
                     return self.emit_array_sum(&bval.reg, &elem_ty);
                 }
                 "each" | "each_with_index" | "each_mut" => {
-                    if let Some(blk) = block {
-                        return self.emit_array_each(&bval.reg, &elem_ty, field, blk, fctx);
+                    if let Some(blk) = Self::block_or_lambda_arg(block, args, 0) {
+                        return self.emit_array_each(&bval.reg, &elem_ty, field, &blk, fctx);
                     }
                 }
                 "map" => {
-                    if let Some(blk) = block {
-                        return self.emit_array_map(&bval.reg, &elem_ty, blk, fctx);
+                    if let Some(blk) = Self::block_or_lambda_arg(block, args, 0) {
+                        return self.emit_array_map(&bval.reg, &elem_ty, &blk, fctx);
                     }
                 }
                 "flat_map" => {
-                    if let Some(blk) = block {
-                        return self.emit_array_flat_map(&bval.reg, &elem_ty, blk, fctx);
+                    if let Some(blk) = Self::block_or_lambda_arg(block, args, 0) {
+                        return self.emit_array_flat_map(&bval.reg, &elem_ty, &blk, fctx);
                     }
                 }
-                "select" => {
-                    if let Some(blk) = block {
-                        return self.emit_array_filter(&bval.reg, &elem_ty, true, blk, fctx);
+                "select" | "filter" => {
+                    if let Some(blk) = Self::block_or_lambda_arg(block, args, 0) {
+                        return self.emit_array_filter(&bval.reg, &elem_ty, true, &blk, fctx);
                     }
                 }
                 "reject" => {
-                    if let Some(blk) = block {
-                        return self.emit_array_filter(&bval.reg, &elem_ty, false, blk, fctx);
+                    if let Some(blk) = Self::block_or_lambda_arg(block, args, 0) {
+                        return self.emit_array_filter(&bval.reg, &elem_ty, false, &blk, fctx);
                     }
                 }
                 "count" => {
-                    if let Some(blk) = block {
-                        return self.emit_array_pred(&bval.reg, &elem_ty, "count", blk, fctx);
+                    if let Some(blk) = Self::block_or_lambda_arg(block, args, 0) {
+                        return self.emit_array_pred(&bval.reg, &elem_ty, "count", &blk, fctx);
                     } else {
                         let len_gep = self.fresh_tmp();
                         let len = self.fresh_tmp();
@@ -2075,18 +2075,23 @@ impl LlvmCodegen {
                     }
                 }
                 "any?" | "all?" | "none?" => {
-                    if let Some(blk) = block {
-                        return self.emit_array_pred(&bval.reg, &elem_ty, field, blk, fctx);
+                    if let Some(blk) = Self::block_or_lambda_arg(block, args, 0) {
+                        return self.emit_array_pred(&bval.reg, &elem_ty, field, &blk, fctx);
                     }
                 }
                 "find" => {
-                    if let Some(blk) = block {
-                        return self.emit_array_find(&bval.reg, &elem_ty, blk, fctx);
+                    if let Some(blk) = Self::block_or_lambda_arg(block, args, 0) {
+                        return self.emit_array_find(&bval.reg, &elem_ty, &blk, fctx);
                     }
                 }
                 "reduce" | "inject" => {
-                    if let Some(blk) = block {
-                        return self.emit_array_reduce(&bval.reg, &elem_ty, args, blk, fctx);
+                    if let Some(blk) = Self::block_or_lambda_arg(block, args, 1) {
+                        let reduce_args = if block.is_none() && args.len() > 1 {
+                            &args[..1]
+                        } else {
+                            args
+                        };
+                        return self.emit_array_reduce(&bval.reg, &elem_ty, reduce_args, &blk, fctx);
                     }
                 }
                 "take" if !args.is_empty() => {
@@ -2600,4 +2605,35 @@ impl LlvmCodegen {
         }
     }
 
+    /// Extracts an inline `Block` either from a trailing `do |...| ... end` block OR from a
+    /// scoped lambda argument (`arr.filter(|x| x > threshold)`), allowing zero-heap read-only
+    /// captures of enclosing local variables inside iterator loops.
+    fn block_or_lambda_arg(block: Option<&Block>, args: &[Arg], arg_idx: usize) -> Option<Block> {
+        if let Some(b) = block {
+            return Some(b.clone());
+        }
+        let arg = args.get(arg_idx)?;
+        if let ExprKind::Lambda {
+            params,
+            body,
+            block_body,
+            ..
+        } = &arg.value.kind
+        {
+            let stmts = match block_body {
+                Some(stmts) => stmts.clone(),
+                None => vec![Stmt {
+                    attrs: Vec::new(),
+                    kind: StmtKind::Expr((**body).clone()),
+                    span: body.span,
+                }],
+            };
+            return Some(Block {
+                params: params.clone(),
+                body: stmts,
+                span: arg.value.span,
+            });
+        }
+        None
+    }
 }

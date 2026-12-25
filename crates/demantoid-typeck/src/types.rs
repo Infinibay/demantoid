@@ -277,9 +277,15 @@ impl Ty {
         if matches!(self, Ty::TypeParam(_)) {
             return true;
         }
-        // Refined type coerces to its base type
+        // Refined type coerces to/from its base type (refinement predicates are checked
+        // by `demantoid-verify` or via the auto-generated `Type.try_new` constructor).
         if let Ty::Refined { base, .. } = self {
             if base.can_coerce_to(target) {
+                return true;
+            }
+        }
+        if let Ty::Refined { base, .. } = target {
+            if self.can_coerce_to(base) {
                 return true;
             }
         }
@@ -298,8 +304,9 @@ impl Ty {
         if matches!(self, Ty::Fn { .. }) && matches!(target, Ty::RawPtr) {
             return true;
         }
-        // Automatic Int64 literal / Size compatibility
-        if self.is_numeric() && target.is_numeric() {
+        // Numeric compatibility: forbid silent Float <-> Int coercions between typed values;
+        // unsuffixed integer/float literals are resolved bidirectionally in `check_expr_with_expected`.
+        if (self.is_int() && target.is_int()) || (self.is_float() && target.is_float()) {
             return true;
         }
         // T coerces to T?

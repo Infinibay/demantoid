@@ -964,6 +964,18 @@ pub def is_null?(json: StrView, key: StrView) -> Bool
   get_raw_inner(json, key) == "null"
 end
 
+pub def null?(json: StrView, key: StrView) -> Bool
+  is_null?(json, key)
+end
+
+pub def to_json_string(arena: ValueArena) -> String
+  stringify(arena)
+end
+
+pub def parse_json(raw: StrView) -> Result[ValueArena, ParseError]
+  parse(raw)
+end
+
 pub def get_str(json: StrView, key: StrView) -> Option[String]
   raw = get_raw_inner(json, key)
   return None if raw.empty? || raw.byte_at(0) != 34_u8

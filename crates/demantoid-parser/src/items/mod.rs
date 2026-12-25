@@ -285,7 +285,8 @@ impl Parser {
                     )
                     .with_code("P0003")
                     .with_label(format!("replace `{kw}` with `def`"))
-                    .with_help(format!("write `def {fn_name}(...) ... end`")),
+                    .with_help(format!("write `def {fn_name}(...) ... end`"))
+                    .with_fix_it(span, "def", format!("replace `{kw}` with `def`")),
                 );
                 return Err(());
             }

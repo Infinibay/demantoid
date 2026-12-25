@@ -989,6 +989,88 @@ end
 }
 
 #[test]
+fn wave3_scoped_lambda_captures_contract_modes_and_debug_hooks() {
+    // 1. Native execution of scoped read-only lambda captures (`filter`, `map`, `reduce`)
+    let dm_src = r#"
+module Wave3ScopedLambdaTest
+
+def run_pipeline(threshold: Int64, bias: Int64, scale: Int64) -> Int64
+  nums = [1, 2, 3, 4, 5, 6]
+  filtered = nums.filter(|x| x > threshold)
+  shifted = filtered.map(|x| x + bias)
+  shifted.reduce(0, |acc, x| acc + x * scale)
+end
+
+def main -> Int64
+  # threshold=3 -> [4, 5, 6]; bias=10 -> [14, 15, 16]; scale=2 -> (14+15+16)*2 = 90
+  res = run_pipeline(3, 10, 2)
+  assert(res == 90)
+  puts "SCOPED_LAMBDA_OK"
+  0
+end
+"#;
+    let stdout = compile_and_run_v02(dm_src, CodegenOptions::default());
+    assert_eq!(stdout, "SCOPED_LAMBDA_OK");
+
+    // 2. ContractMode::Always vs Debug vs Off on non-verified def, and elision on verified def at O2
+    let contract_src = r#"
+module Wave3ContractModeTest
+
+def plain_pos(x: Int64) -> Int64
+  requires x > 0
+  x + 1
+end
+
+verified total def verified_pos(x: Int64) -> res: Int64
+  requires x > 0 && x < 1000
+  ensures  res > 1
+  x + 1
+end
+
+def main -> Int64
+  plain_pos(5) + verified_pos(5)
+end
+"#;
+    let checked = demantoid_typeck::check_str(contract_src).expect("typecheck ok");
+
+    // Always (default) at O2 with `--verified` (`runtime_contracts: false`):
+    // non-verified def STILL checks at runtime, while verified def elides checks!
+    let opts_always = CodegenOptions {
+        runtime_contracts: false,
+        contract_mode: ContractMode::Always,
+        ..Default::default()
+    };
+    let ir_always = emit_llvm_ir(&checked, &opts_always).expect("emit ir always");
+    let unv_sec = ir_always.split("plain_pos(").nth(1).unwrap().split("define ").next().unwrap();
+    let ver_sec = ir_always.split("verified_pos(").nth(1).unwrap().split("define ").next().unwrap();
+    assert!(unv_sec.contains("@dm_contract_fail"), "Always must check non-verified requires:\n{unv_sec}");
+    assert!(!ver_sec.contains("@dm_contract_fail"), "verified def must elide checks at O2:\n{ver_sec}");
+
+    // Debug at O2: elides non-verified checks; Debug at O0: emits @dm_rt_contract_fail_at!
+    let opts_debug_o2 = CodegenOptions {
+        contract_mode: ContractMode::Debug,
+        ..Default::default()
+    };
+    let ir_debug_o2 = emit_llvm_ir(&checked, &opts_debug_o2).expect("emit ir debug o2");
+    let unv_dbg_o2 = ir_debug_o2.split("plain_pos(").nth(1).unwrap().split("define ").next().unwrap();
+    assert!(!unv_dbg_o2.contains("@dm_contract_fail"), "Debug at O2 must elide non-verified checks:\n{unv_dbg_o2}");
+
+    // Off at O2: non-verified also elides!
+    let opts_off = CodegenOptions {
+        contract_mode: ContractMode::Off,
+        ..Default::default()
+    };
+    let ir_off = emit_llvm_ir(&checked, &opts_off).expect("emit ir off");
+    let unv_off = ir_off.split("plain_pos(").nth(1).unwrap().split("define ").next().unwrap();
+    assert!(!unv_off.contains("@dm_contract_fail"), "Off must elide non-verified checks:\n{unv_off}");
+
+    // O0 (debug_info == true): uses dm_rt_contract_fail_at
+    let opts_o0 = CodegenOptions::for_level(OptLevel::O0, TargetArch::host());
+    let ir_o0 = emit_llvm_ir(&checked, &opts_o0).expect("emit ir o0");
+    assert!(ir_o0.contains("@dm_rt_contract_fail_at"), "O0 debug build must use dm_rt_contract_fail_at");
+}
+
+#[test]
 fn sugar_match_in_coalesce_or_block_swap_with_spread_destructure_native() {
     let dm_src = r##"
 module SugarAllCoreTest
