@@ -449,7 +449,12 @@ impl LlvmCodegen {
         if let Some((base_name, base_subst)) = self.struct_generics_origin.get(owner).cloned() {
             if let Some(impls) = self.generic_impls.get(&base_name).cloned() {
                 for (im_mod, im) in &impls {
-                    if let Some(m) = im.methods.iter().find(|m| m.name == method_name) {
+                    if let Some(m) = im.methods.iter().find(|m| {
+                        m.name == method_name
+                            || m.attrs
+                                .iter()
+                                .any(|a| a.name == "alias" && a.args.iter().any(|al| al == method_name))
+                    }) {
                         if Self::fn_has_yield(m) {
                             return Some((im_mod.clone(), m.clone(), base_subst));
                         } else {
@@ -530,7 +535,12 @@ impl LlvmCodegen {
         let impls = self.generic_impls.get(&base_name)?.clone();
         // Pass 1: explicit impl methods (overrides win!)
         for (im_mod, im) in &impls {
-            if let Some(m) = im.methods.iter().find(|m| m.name == method_name) {
+            if let Some(m) = im.methods.iter().find(|m| {
+                m.name == method_name
+                    || m.attrs
+                        .iter()
+                        .any(|a| a.name == "alias" && a.args.iter().any(|al| al == method_name))
+            }) {
                 if Self::fn_has_yield(m) {
                     return None;
                 }
@@ -538,6 +548,10 @@ impl LlvmCodegen {
                 let meta = self.build_fn_meta(m, Some(mangled_struct), Some(&mono_fn), &subst);
                 self.method_metas
                     .insert((mangled_struct.to_string(), m.name.clone()), meta.clone());
+                if method_name != m.name {
+                    self.method_metas
+                        .insert((mangled_struct.to_string(), method_name.to_string()), meta.clone());
+                }
                 if m.body.is_some() && self.monomorphized.insert(mono_fn.clone()) {
                     self.pending_monos.push((
                         mono_fn,
@@ -800,6 +814,7 @@ impl LlvmCodegen {
             param_defaults,
             ret,
             is_method_of: owner.map(|s| s.to_string()),
+            is_async: f.modifiers.is_async,
         }
     }
 

@@ -744,51 +744,33 @@ impl PreparedStmt
   end
 
   pub def bind_named_null!(name: StrView) -> Result[Unit, DbError]
-    idx = param_index(name)
-    if idx.none?
-      return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
-    end
-    bind_null!(idx.unwrap)
+    idx = param_index(name) or return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
+    bind_null!(idx)
   end
 
   pub def bind_named_int!(name: StrView, val: Int64) -> Result[Unit, DbError]
-    idx = param_index(name)
-    if idx.none?
-      return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
-    end
-    bind_int!(idx.unwrap, val)
+    idx = param_index(name) or return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
+    bind_int!(idx, val)
   end
 
   pub def bind_named_real!(name: StrView, val: Float64) -> Result[Unit, DbError]
-    idx = param_index(name)
-    if idx.none?
-      return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
-    end
-    bind_real!(idx.unwrap, val)
+    idx = param_index(name) or return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
+    bind_real!(idx, val)
   end
 
   pub def bind_named_text!(name: StrView, val: StrView) -> Result[Unit, DbError]
-    idx = param_index(name)
-    if idx.none?
-      return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
-    end
-    bind_text!(idx.unwrap, val)
+    idx = param_index(name) or return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
+    bind_text!(idx, val)
   end
 
   pub def bind_named_blob!(name: StrView, data: Bytes) -> Result[Unit, DbError]
-    idx = param_index(name)
-    if idx.none?
-      return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
-    end
-    bind_blob!(idx.unwrap, data)
+    idx = param_index(name) or return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
+    bind_blob!(idx, data)
   end
 
   pub def bind_named_value!(name: StrView, val: SqlValue) -> Result[Unit, DbError]
-    idx = param_index(name)
-    if idx.none?
-      return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
-    end
-    bind_value!(idx.unwrap, val)
+    idx = param_index(name) or return Err(DbError.of(25, "unknown SQL named parameter: #{name}"))
+    bind_value!(idx, val)
   end
 
   pub def step_row! -> Result[Option[SqliteRow], DbError]
@@ -1094,11 +1076,8 @@ impl SqliteDb
     end
     rows = Array[SqliteRow].new
     while true
-      row_opt = try stmt.step_row!
-      if row_opt.none?
-        break
-      end
-      rows.push!(row_opt.unwrap)
+      row = (try stmt.step_row!) or break
+      rows.push!(row)
     end
     Ok(rows)
   end

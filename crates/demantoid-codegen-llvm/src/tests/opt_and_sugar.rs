@@ -388,7 +388,7 @@ def test_option_drop_and_unwrap
   assert(opt_none.none?)
 
   opt_unwrap = make_opt_some(11)
-  unwrapped = opt_unwrap.unwrap
+  unwrapped = opt_unwrap or return
   assert(unwrapped.id == 11)
   puts "before_option_drop"
 end
@@ -899,7 +899,7 @@ it_sum += n
   assert(evens[0] == 2 && evens[1] == 4 && evens[2] == 6)
 
   found = sr.find_val { |x| x > 3 }
-  assert(found.some? && found.unwrap == 4)
+  assert(found.some? && found == 4)
   missing = sr.find_val { |x| x > 100 }
   assert(missing.none?)
 
@@ -956,7 +956,7 @@ def main -> Int64
   # find
   f1 = nums.find { it > 4 }
   f2 = nums.find { it > 99 }
-  assert(f1.some? && f1.unwrap == 5)
+  assert(f1.some? && f1 == 5)
   assert(f2.none?)
 
   # any?, all?, none?, count
@@ -1094,7 +1094,7 @@ impl LazyBox
 
   def get_or_init! -> Int64
 @val ??= self.compute!
-@val.unwrap
+@val ?? -1
   end
 end
 
@@ -1180,7 +1180,7 @@ def main -> Int64
   opt: Option[Int64] = None
   opt ??= 42
   opt ??= 99
-  assert(opt.unwrap == 42)
+  assert((opt ?? -1) == 42)
   lb = LazyBox.new(val: None, calls: 0)
   assert(lb.get_or_init! == 77)
   assert(lb.get_or_init! == 77)
@@ -1486,7 +1486,7 @@ def main -> Int64
   assert(sum == 21)
 
   f = sp.find { it > 4 }
-  assert(f.some? && f.unwrap == 5)
+  assert(f.some? && f == 5)
   assert(sp.any? { it == 3 })
   assert(sp.all? { it > 0 })
   assert(sp.none? { it < 0 })
@@ -1518,9 +1518,9 @@ weighted += x * idx
   assert(m.size == 2)
   assert("a" in m)
   assert("z" not in m)
-  assert(m["b"].unwrap == 20)
+  assert((m["b"] ?? -1) == 20)
   m["c"] = 30
-  assert(m.size == 3 && m["c"].unwrap == 30)
+  assert(m.size == 3 && (m["c"] ?? -1) == 30)
 
   puts "DEFAULT_TRAITS_AND_MAP_OK"
   0
@@ -1651,14 +1651,14 @@ best: Option[T] = None
 best_key: Option[K] = None
 each do |x|
   k = yield(x)
-  if best_key.none?
-    best = Some(x)
-    best_key = Some(k)
-  else
-    if k < best_key.unwrap
+  if bk = best_key
+    if k < bk
       best = Some(x)
       best_key = Some(k)
     end
+  else
+    best = Some(x)
+    best_key = Some(k)
   end
 end
 best
@@ -1669,14 +1669,14 @@ best: Option[T] = None
 best_key: Option[K] = None
 each do |x|
   k = yield(x)
-  if best_key.none?
-    best = Some(x)
-    best_key = Some(k)
-  else
-    if k > best_key.unwrap
+  if bk = best_key
+    if k > bk
       best = Some(x)
       best_key = Some(k)
     end
+  else
+    best = Some(x)
+    best_key = Some(k)
   end
 end
 best
@@ -1782,8 +1782,8 @@ s2 += k + v
 
   mn = sp.min_by { |x| (x - 3) * (x - 3) }
   mx = sp.max_by { |x| x * 2 }
-  assert(mn.some? && mn.unwrap == 3)
-  assert(mx.some? && mx.unwrap == 5)
+  assert(mn.some? && mn == 3)
+  assert(mx.some? && mx == 5)
 
   # 3. Override wins over default trait method
   assert(sp.size_hint == 999)

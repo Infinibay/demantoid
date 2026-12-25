@@ -80,6 +80,9 @@ pub(crate) fn cmd_check(args: &[String], std_root: Option<&Path>) -> ExitCode {
     for path in &files {
         match load_and_check_with_cfg(Path::new(path), std_root, &cfg) {
             Ok(checked) => {
+                if !checked.warnings.is_empty() {
+                    render_errors(path, &checked.warnings);
+                }
                 let mod_name = checked.program.module.as_deref().unwrap_or("<anonymous>");
                 let na = if checked.no_alloc { " [no_alloc]" } else { "" };
                 println!(

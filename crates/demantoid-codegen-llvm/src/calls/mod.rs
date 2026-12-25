@@ -403,6 +403,115 @@ impl LlvmCodegen {
         }
     }
 
+    pub(crate) fn try_emit_locked_block(
+        &mut self,
+        callee: &Expr,
+        args: &[Arg],
+        block: Option<&Block>,
+        fctx: &mut FnEmitCtx,
+    ) -> Option<Val> {
+        let ExprKind::FieldAccess { base, field, .. } = &callee.kind else {
+            return None;
+        };
+        if field != "lock!" || !args.is_empty() {
+            return None;
+        }
+        let blk = block?;
+
+        // Check receiver type without emitting unless it is a `Locked[T]` struct.
+        let env_tys: HashMap<String, CgTy> = fctx
+            .locals
+            .iter()
+            .map(|(k, v)| (k.clone(), v.ty.clone()))
+            .collect();
+        let recv_ty = self.infer_expr_cgty(base, &env_tys, &fctx.subst, fctx.owner.as_deref())?;
+        let CgTy::Struct(sname) = &recv_ty else {
+            return None;
+        };
+        if !sname.starts_with("Locked__") && sname != "Locked" {
+            return None;
+        }
+        let layout = self.structs.get(sname)?.clone();
+        if layout.fields.len() < 2 {
+            return None;
+        }
+        let mtx_ty = layout.fields[0].1.clone();
+        let slot_ty = layout.fields[1].1.clone();
+        let CgTy::DmArray(elem_ty) = slot_ty.clone() else {
+            return None;
+        };
+
+        let recv_val = self.emit_expr(base, fctx);
+        let struct_lt = recv_val.ty.llvm_name(self.opts.target);
+        let mtx_idx = layout.llvm_field_indices.first().copied().unwrap_or(0);
+        let slot_idx = layout.llvm_field_indices.get(1).copied().unwrap_or(1);
+
+        let mtx_val = self.load_agg_field(&struct_lt, &recv_val.reg, mtx_idx, &mtx_ty);
+        let mtx_lt = mtx_ty.llvm_name(self.opts.target);
+        let mtx_ptr_val = self.load_agg_field(&mtx_lt, &mtx_val.reg, 0, &CgTy::RawPtr);
+
+        let slot_val = self.load_agg_field(&struct_lt, &recv_val.reg, slot_idx, &slot_ty);
+        let data_ptr = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {data_ptr} = load ptr, ptr {}",
+            slot_val.reg
+        )
+        .unwrap();
+
+        writeln!(
+            self.body_ir,
+            "  call void @dm_sync_mutex_lock(ptr {})",
+            mtx_ptr_val.reg
+        )
+        .unwrap();
+
+        let drop_depth = fctx.drop_scopes.len();
+        fctx.drop_scopes.push(Vec::new());
+        let bound_param_name = blk
+            .params
+            .first()
+            .filter(|p| p.as_str() != "_")
+            .cloned();
+        fctx.lock_guards
+            .push((mtx_ptr_val.reg.clone(), drop_depth, bound_param_name));
+
+        let mut saved_local: Option<(String, Option<LocalSlot>)> = None;
+        if let Some(pname) = blk.params.first() {
+            if pname != "_" {
+                let prev = fctx.locals.insert(
+                    pname.clone(),
+                    LocalSlot {
+                        ptr: data_ptr,
+                        ty: (*elem_ty).clone(),
+                    },
+                );
+                saved_local = Some((pname.clone(), prev));
+            }
+        }
+
+        let res_val = self.emit_branch_stmts(&blk.body, fctx);
+
+        if let Some((pname, prev)) = saved_local {
+            if let Some(old_slot) = prev {
+                fctx.locals.insert(pname, old_slot);
+            } else {
+                fctx.locals.remove(&pname);
+            }
+        }
+
+        let blk_drops = fctx.drop_scopes.pop().unwrap_or_default();
+        let popped_guard = fctx.lock_guards.pop();
+        if !fctx.terminated {
+            self.emit_drop_scope_vars(&blk_drops);
+            if let Some((mp, _, _)) = popped_guard {
+                writeln!(self.body_ir, "  call void @dm_sync_mutex_unlock(ptr {mp})").unwrap();
+            }
+        }
+
+        Some(res_val)
+    }
+
     pub(crate) fn emit_call(
         &mut self,
         callee: &Expr,
@@ -415,6 +524,9 @@ impl LlvmCodegen {
             return v;
         }
         if let Some(v) = self.try_emit_testing_call(callee, args, block, fctx) {
+            return v;
+        }
+        if let Some(v) = self.try_emit_locked_block(callee, args, block, fctx) {
             return v;
         }
         // 0. Payload enum variant constructor: `Shape::Circle(2.5)` / `mod.Shape::Rect(3.0, 4.0)`
@@ -569,7 +681,14 @@ impl LlvmCodegen {
             // `task_scope do |s| ... end` (Real POSIX pthreads structured concurrency!)
             if name == "task_scope" {
                 if let Some(blk) = block {
-                    return self.emit_task_scope(blk, fctx);
+                    return self.emit_task_scope(blk, false, fctx);
+                }
+            }
+
+            // `io_scope do |io| ... end` (Cooperative single-threaded executor — zero extra OS threads!)
+            if name == "io_scope" {
+                if let Some(blk) = block {
+                    return self.emit_task_scope(blk, true, fctx);
                 }
             }
 

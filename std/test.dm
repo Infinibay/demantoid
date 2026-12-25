@@ -89,24 +89,31 @@ pub def ok![T, E: Printable](res: Result[T, E]) -> T
     when Err(e)
       eputs "FAIL test.ok!: unexpected Err(#{e.to_s})"
       assert(false)
-      res.unwrap
+      while true
+      end
   end
 end
 
 pub def err![T, E](res: Result[T, E]) -> E
-  if res.ok?
-    eputs "FAIL test.err!: expected Err, got Ok"
-    assert(false)
+  match res
+    when Err(e) then e
+    when Ok(_)
+      eputs "FAIL test.err!: expected Err, got Ok"
+      assert(false)
+      while true
+      end
   end
-  res.unwrap_err
 end
 
 pub def some![T](opt: Option[T]) -> T
-  if opt.none?
-    eputs "FAIL test.some!: expected Some, got None"
-    assert(false)
+  match opt
+    when Some(v) then v
+    when None
+      eputs "FAIL test.some!: expected Some, got None"
+      assert(false)
+      while true
+      end
   end
-  opt.unwrap
 end
 
 pub def none![T](opt: Option[T])
@@ -477,13 +484,13 @@ impl OptionExpectation[T]
   end
 
   pub def to_be_some_eq(expected: T) -> OptionExpectation[T]
-    if @actual.none?
-      fail_expectation!("expected Some(#{expected.to_s}), got None")
-    else
-      v = @actual.unwrap
-      if !v.equals?(expected)
-        fail_expectation!("expected Some(#{expected.to_s}), got Some(#{v.to_s})")
-      end
+    match @actual
+      when Some(v)
+        if !v.equals?(expected)
+          fail_expectation!("expected Some(#{expected.to_s}), got Some(#{v.to_s})")
+        end
+      when None
+        fail_expectation!("expected Some(#{expected.to_s}), got None")
     end
     OptionExpectation[T].new(actual: @actual)
   end
@@ -514,13 +521,13 @@ impl ResultExpectation[T, E]
   end
 
   pub def to_be_ok_eq(expected: T) -> ResultExpectation[T, E]
-    if @actual.err?
-      fail_expectation!("expected Ok(#{expected.to_s}), got Err(...)")
-    else
-      v = @actual.unwrap
-      if !v.equals?(expected)
-        fail_expectation!("expected Ok(#{expected.to_s}), got Ok(#{v.to_s})")
-      end
+    match @actual
+      when Ok(v)
+        if !v.equals?(expected)
+          fail_expectation!("expected Ok(#{expected.to_s}), got Ok(#{v.to_s})")
+        end
+      when Err(_)
+        fail_expectation!("expected Ok(#{expected.to_s}), got Err(...)")
     end
     ResultExpectation[T, E].new(actual: @actual)
   end

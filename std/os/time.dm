@@ -1218,12 +1218,10 @@ impl TimeZone
     last_err = IoError.new_kind(IoErrorKind::NotFound, "zoneinfo not found for #{iana_name}")
     while i < n
       full_path = "#{dirs[i]}/#{iana_name}"
-      res = fs.read_bytes(full_path)
-      if res.ok?
-        raw = res.unwrap
-        return tz_from_bytes_impl(iana_name, raw.as_bytes)
+      match fs.read_bytes(full_path)
+        when Ok(raw) then return tz_from_bytes_impl(iana_name, raw.as_bytes)
+        when Err(e) then last_err = e
       end
-      last_err = res.unwrap_err
       i += 1
     end
     Err(last_err)

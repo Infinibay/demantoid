@@ -63,27 +63,25 @@ def https_server_worker(
     key_path: StrView,
     plain_body: StrView
   ) -> Result[String, String]
-  tcp_res = listener.accept!
-  if tcp_res.err?
-    return Err("accept failed: #{tcp_res.unwrap_err.to_s}")
+  stream, _peer = match listener.accept!
+    when Ok(v) then v
+    when Err(e) then return Err("accept failed: #{e.to_s}")
   end
-  stream, _peer = tcp_res.unwrap
   _ = stream.set_timeouts!(5000, 5000)
   _ = stream.set_nodelay!(true)
 
-  tls_res = TlsStream.accept_stream(take stream, cert_path, key_path)
-  if tls_res.err?
-    return Err("TLS accept failed: #{tls_res.unwrap_err.to_s}")
+  tstream = match TlsStream.accept_stream(take stream, cert_path, key_path)
+    when Ok(v) then v
+    when Err(e) then return Err("TLS accept failed: #{e.to_s}")
   end
-  tstream = tls_res.unwrap
   proto = tstream.protocol_version
 
-  req_res = http.read_request_from!(mut tstream)
-  if req_res.err?
-    tstream.close!
-    return Err("read_request_from failed: #{req_res.unwrap_err.to_s}")
+  req = match http.read_request_from!(mut tstream)
+    when Ok(v) then v
+    when Err(e)
+      tstream.close!
+      return Err("read_request_from failed: #{e.to_s}")
   end
-  req = req_res.unwrap
   if req.path != "/api"
     tstream.close!
     return Err("unexpected request path: #{req.path}")
@@ -97,8 +95,8 @@ def https_server_worker(
 
   w_res = http.write_response_to!(mut tstream, resp)
   tstream.close!
-  if w_res.err?
-    return Err("write_response_to failed: #{w_res.unwrap_err.to_s}")
+  if Err(e) = w_res
+    return Err("write_response_to failed: #{e.to_s}")
   end
   Ok(proto)
 end

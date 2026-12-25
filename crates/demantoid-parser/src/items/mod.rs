@@ -331,7 +331,15 @@ impl Parser {
             TokenKind::Ident(s)
                 if matches!(
                     s.as_str(),
-                    "verified" | "total" | "pure" | "spec" | "view" | "trusted" | "gpu" | "kernel"
+                    "verified"
+                        | "total"
+                        | "pure"
+                        | "spec"
+                        | "view"
+                        | "trusted"
+                        | "gpu"
+                        | "kernel"
+                        | "async"
                 ) =>
             {
                 true

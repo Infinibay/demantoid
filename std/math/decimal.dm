@@ -393,11 +393,9 @@ impl Decimal
     end
     if target > sc
       factor = pow10(target - sc)
-      scaled = checked_mul_i64_pow10(@mantissa, factor)
-      if scaled.ok?
-        return Decimal.new(mantissa: scaled.unwrap, scale: target)
-      else
-        return Decimal.new(mantissa: if @mantissa < 0 then Int64::MIN else Int64::MAX end, scale: target)
+      match checked_mul_i64_pow10(@mantissa, factor)
+        when Ok(v) then return Decimal.new(mantissa: v, scale: target)
+        when Err(_) then return Decimal.new(mantissa: if @mantissa < 0 then Int64::MIN else Int64::MAX end, scale: target)
       end
     end
     factor = pow10(sc - target)
@@ -491,9 +489,9 @@ impl Decimal
   end
 
   pub def mul(other: Decimal) -> Decimal
-    res = self.checked_mul(other)
-    if res.ok?
-      return res.unwrap
+    match self.checked_mul(other)
+      when Ok(v) then return v
+      when Err(_) then
     end
     sa = clamp_scale(@scale)
     sb = clamp_scale(other.scale)

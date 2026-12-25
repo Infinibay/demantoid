@@ -326,7 +326,7 @@ def main -> Int64
 
   # Build valid archive first, then corrupt header fields
   entries = [TarEntry.text_file("safe/file.txt", "hello-tar")]
-  valid = compress.tar_pack(entries).unwrap
+  valid = compress.tar_pack(entries) or return 1
 
   # 2. Bad header checksum (flip byte in filename without updating checksum)
   bad_chk = valid
@@ -385,7 +385,7 @@ def main -> Int64
   assert compress.targz_unpack([0x1F_u8, 0x8B_u8, 0xFF_u8, 0x00_u8], 65536).err?
 
   # Valid TAR.GZ with tiny max_out rejected
-  ok_tgz = compress.targz_pack([TarEntry.text_file("a.txt", "content")]).unwrap
+  ok_tgz = compress.targz_pack([TarEntry.text_file("a.txt", "content")]) or return 1
   assert compress.targz_unpack(ok_tgz, 128).err?
 
   puts "MALFORMED_ZIPSLIP_OK"
@@ -577,7 +577,7 @@ def main -> Int64
   assert csv.parse_rows("a,b\n1,\"unclosed").err?
   assert csv.parse_rows("a,b\n\"bad\"extra,2").err?
   # Empty input returns empty rows cleanly
-  empty_rows = csv.parse_rows("").unwrap
+  empty_rows = csv.parse_rows("") or return 1
   assert empty_rows.empty?
 
   puts "MALFORMED_CSV_OK"
@@ -620,7 +620,7 @@ fn malformed_sqlite_syntax_error_missing_table_and_bind_oob() {
 import std.data.sqlite
 
 def main -> Int64
-  db = SqliteDb.open_memory.unwrap
+  db = SqliteDb.open_memory or return 1
 
   # Invalid SQL syntax
   assert db.exec!("SELEKT * FORM nowhere").err?
@@ -630,8 +630,8 @@ def main -> Int64
   assert db.prepare("INSERT INTO ghost VALUES (?)").err?
 
   # Valid table + out-of-bounds parameter index bind error
-  _ = db.exec!("CREATE TABLE t (id INTEGER)").unwrap
-  stmt = db.prepare("INSERT INTO t (id) VALUES (?)").unwrap
+  assert db.exec!("CREATE TABLE t (id INTEGER)").ok?
+  stmt = db.prepare("INSERT INTO t (id) VALUES (?)") or return 1
   assert stmt.bind_int!(0, 1).err?
   assert stmt.bind_int!(99, 1).err?
   assert stmt.bind_named_int!(":nonexistent", 1).err?
@@ -661,9 +661,9 @@ fn malformed_sqlite_unique_constraint_check_violation_and_readonly_write() {
 import std.data.sqlite
 
 def main -> Int64
-  db = SqliteDb.open("{db_str}").unwrap
-  _ = db.exec!("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, age INTEGER CHECK(age >= 0))").unwrap
-  _ = db.exec!("INSERT INTO users (id, email, age) VALUES (1, 'a@b.c', 25)").unwrap
+  db = SqliteDb.open("{db_str}") or return 1
+  assert db.exec!("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, age INTEGER CHECK(age >= 0))").ok?
+  assert db.exec!("INSERT INTO users (id, email, age) VALUES (1, 'a@b.c', 25)").ok?
 
   # UNIQUE violation
   assert db.exec!("INSERT INTO users (id, email, age) VALUES (2, 'a@b.c', 30)").err?
@@ -674,10 +674,10 @@ def main -> Int64
   db.close!
 
   # Open read-only and verify writes fail cleanly
-  ro = SqliteDb.open_readonly("{db_str}").unwrap
+  ro = SqliteDb.open_readonly("{db_str}") or return 1
   assert ro.exec!("INSERT INTO users (id, email, age) VALUES (5, 'ro@x.y', 10)").err?
-  rows = ro.query_sql!("SELECT COUNT(*) FROM users").unwrap
-  assert rows[0].get_int(0).unwrap == 1
+  rows = ro.query_sql!("SELECT COUNT(*) FROM users") or return 1
+  assert (rows[0].get_int(0) ?? 0) == 1
   ro.close!
 
   puts "MALFORMED_SQLITE_CONSTRAINTS_OK"
@@ -768,7 +768,8 @@ def main -> Int64
   assert Regex.compile("[]").err?
 
   # Valid pattern against pathological input completes in linear time (Thompson NFA)
-  re = Regex.compile("(a?){15}a{15}").unwrap_or(Regex.compile("a*a*a*a*b").unwrap)
+  re_fb = Regex.compile("a*a*a*a*b") or return 1
+  re = Regex.compile("(a?){15}a{15}").unwrap_or(re_fb)
   assert !re.is_match?("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
   puts "MALFORMED_REGEX_OK"
@@ -1251,7 +1252,7 @@ import std.io.bytes
 def main -> Int64
   p = "{file_path}"
   assert fs.write_string(p, "abcde").ok?
-  f = File.open(p).unwrap
+  f = File.open(p) or return 1
   assert f.seek!(SeekFrom::Start(-10)).err?
   assert f.close!.ok?
 
@@ -1293,7 +1294,7 @@ def main -> Int64
   while i < 250
     msg = "cycle-#{{i}}"
     assert fs.write_string(target.as_str, msg.as_str).ok?
-    got = fs.read_string(target.as_str).unwrap
+    got = fs.read_string(target.as_str) or return 1
     assert got == msg
     total_bytes += got.size.to_int
     i += 1
@@ -1322,7 +1323,7 @@ def main -> Int64
   while i < 100
     tf_p = ""
     if true
-      tf = TempFile.create("dm_churn_f_").unwrap
+      tf = TempFile.create("dm_churn_f_") or return 1
       tf_p = tf.file_path.to_string
       assert tf.write_str!("data").ok?
     end
@@ -1334,7 +1335,7 @@ def main -> Int64
   while j < 50
     td_p = ""
     if true
-      td = TempDir.create("dm_churn_d_").unwrap
+      td = TempDir.create("dm_churn_d_") or return 1
       td_p = td.dir_path.to_string
       assert fs.write_string(td.child_path("k.txt").as_str, "v").ok?
     end
@@ -1359,16 +1360,16 @@ fn os_sys_pipe_closed_write_and_nonblocking_would_block() {
 import std.os.sys
 
 def main -> Int64
-  p = Pipe.create.unwrap
+  p = Pipe.create or return 1
   assert p.set_nonblocking!(true).ok?
   # Non-blocking read on empty pipe returns Err (EAGAIN/WouldBlock)
   assert p.read_string!(16).err?
 
   # Write, close writer, read payload, then read EOF (empty string)
-  assert p.write_str!("ok").unwrap == 2
+  assert p.write_str!("ok").unwrap_or(-1) == 2
   assert p.close_write!.ok?
-  assert p.read_string!(16).unwrap == "ok"
-  eof_s = p.read_string!(16).unwrap
+  assert p.read_string!(16).unwrap_or("") == "ok"
+  eof_s = p.read_string!(16) or return 1
   assert eof_s.empty?
   p.close!
 
@@ -1400,7 +1401,7 @@ def main -> Int64
   c = Command.new("sh")
   c.arg!("-c")
   c.arg!("echo out_line; echo err_line >&2; exit 42")
-  res = c.output!.unwrap
+  res = c.output! or return 1
   assert !res.success? && res.exit_code == 42_i32
   assert res.stdout.as_str.trim == "out_line"
   assert res.stderr.as_str.trim == "err_line"
@@ -1423,14 +1424,14 @@ import std.os.process
 
 def main -> Int64
   # Empty stdout
-  r_empty = Command.new("true").output!.unwrap
+  r_empty = Command.new("true").output! or return 1
   assert r_empty.ok? && r_empty.stdout.empty? && r_empty.stderr.empty?
 
   # Generate >128KB (131,072 bytes) on stdout to exceed Linux 64KB pipe buffer
   c = Command.new("sh")
   c.arg!("-c")
   c.arg!("dd if=/dev/zero bs=1024 count=130 2>/dev/null | tr '\\0' 'A'")
-  r_big = c.output!.unwrap
+  r_big = c.output! or return 1
   assert r_big.ok?
   assert r_big.stdout.size.to_int == 133120
   assert r_big.stdout.as_str.byte_at(0) == 65_u8
@@ -1466,7 +1467,7 @@ def main -> Int64
 
   c = Command.new("cat")
   c.stdin_str!(payload.as_str)
-  res = c.output!.unwrap
+  res = c.output! or return 1
   assert res.ok?
   assert res.stdout.size == payload.size
   assert crypto.sha256_hex(res.stdout.as_bytes) == crypto.sha256_hex(payload.as_bytes)
@@ -1500,7 +1501,7 @@ def main -> Int64
   # Option missing its value
   assert spec.parse(["--port".to_string]).err?
   # Non-integer value for get_opt_i64
-  ok_parsed = spec.parse(["--port".to_string, "not_int".to_string, "a.dm".to_string]).unwrap
+  ok_parsed = spec.parse(["--port".to_string, "not_int".to_string, "a.dm".to_string]) or return 1
   assert ok_parsed.get_opt_i64("port").err?
 
   puts "CLI_ERRS_OK"
@@ -1521,8 +1522,8 @@ import std.net
 
 def main -> Int64
   # Bind ephemeral port 0, capture port, close immediately so port is closed
-  l = TcpListener.bind("127.0.0.1", 0).unwrap
-  closed_port = l.local_port.unwrap
+  l = TcpListener.bind("127.0.0.1", 0) or return 1
+  closed_port = l.local_port or return 1
   l.close!
 
   res = TcpStream.connect_timeout("127.0.0.1", closed_port, 500)
@@ -1545,7 +1546,7 @@ fn net_tcp_peer_early_close_and_partial_read_handling() {
 import std.net
 
 def client_expect_eof(port: Int64) -> Bool
-  s = TcpStream.connect("127.0.0.1", port).unwrap
+  s = TcpStream.connect("127.0.0.1", port) or return false
   _ = s.set_timeouts!(2000, 2000)
   # Server only sends 5 bytes then closes; requesting 100 exact bytes must return Err
   r = s.read_exact!(100)
@@ -1554,13 +1555,18 @@ def client_expect_eof(port: Int64) -> Bool
 end
 
 def main -> Int64
-  l = TcpListener.bind("127.0.0.1", 0).unwrap
-  port = l.local_port.unwrap
+  l = TcpListener.bind("127.0.0.1", 0) or return 1
+  port = l.local_port or return 1
   got_err = task_scope do |s|
     cli = s.spawn { client_expect_eof(port) }
-    conn, _peer = l.accept!.unwrap
-    _ = conn.write_all_str!("short").unwrap
-    conn.close!
+    match l.accept!
+    when Ok(pair)
+      conn, _peer = pair
+      assert conn.write_all_str!("short").ok?
+      conn.close!
+    when Err(_)
+      assert false
+    end
     cli.join
   end
   l.close!
@@ -1595,30 +1601,39 @@ end
 
 def client_send_and_hash(port: Int64) -> String
   data = make_payload_256k
-  s = TcpStream.connect("127.0.0.1", port).unwrap
+  s = TcpStream.connect("127.0.0.1", port) or return ""
   _ = s.set_timeouts!(5000, 5000)
-  _ = s.write_all!(data.as_bytes).unwrap
+  assert s.write_all!(data.as_bytes).ok?
   _ = s.shutdown!(SHUTDOWN_WRITE)
-  reply = s.read_all_str!.unwrap
+  reply = s.read_all_str! or return ""
   s.close!
   reply
 end
 
 def main -> Int64
   expected_hash = crypto.sha256_hex(make_payload_256k.as_bytes)
-  l = TcpListener.bind("127.0.0.1", 0).unwrap
-  port = l.local_port.unwrap
+  l = TcpListener.bind("127.0.0.1", 0) or return 1
+  port = l.local_port or return 1
 
   got_hash = task_scope do |s|
     cli = s.spawn { client_send_and_hash(port) }
-    conn, _peer = l.accept!.unwrap
-    _ = conn.set_timeouts!(5000, 5000)
-    received = conn.read_all!.unwrap
-    assert received.size.to_int == 262144
-    h = crypto.sha256_hex(received.as_bytes)
-    _ = conn.write_all_str!(h.as_str).unwrap
-    _ = conn.shutdown!(SHUTDOWN_WRITE)
-    conn.close!
+    match l.accept!
+    when Ok(pair)
+      conn, _peer = pair
+      _ = conn.set_timeouts!(5000, 5000)
+      match conn.read_all!
+      when Ok(received)
+        assert received.size.to_int == 262144
+        h = crypto.sha256_hex(received.as_bytes)
+        assert conn.write_all_str!(h.as_str).ok?
+        _ = conn.shutdown!(SHUTDOWN_WRITE)
+      when Err(_)
+        assert false
+      end
+      conn.close!
+    when Err(_)
+      assert false
+    end
     cli.join
   end
   l.close!
@@ -1643,8 +1658,8 @@ import std.net
 import std.io.bytes
 
 def main -> Int64
-  srv = UdpSocket.bind("127.0.0.1", 0).unwrap
-  srv_port = srv.local_port.unwrap
+  srv = UdpSocket.bind("127.0.0.1", 0) or return 1
+  srv_port = srv.local_port or return 1
   assert srv.set_nonblocking!(true).ok?
   # Non-blocking recv on empty UDP socket returns Err
   assert srv.recv_from!(64).err?
@@ -1653,14 +1668,15 @@ def main -> Int64
   assert srv.set_nonblocking!(false).ok?
   _ = srv.set_timeouts!(3000, 3000)
 
-  cli = UdpSocket.bind("127.0.0.1", 0).unwrap
+  cli = UdpSocket.bind("127.0.0.1", 0) or return 1
   _ = cli.set_timeouts!(3000, 3000)
 
   i = 0
   while i < 50
     msg = "dgram-#{i}"
-    assert cli.send_to!(msg.as_bytes, "127.0.0.1", srv_port).unwrap == msg.size.to_int
-    got, _from = srv.recv_from!(64).unwrap
+    assert cli.send_to!(msg.as_bytes, "127.0.0.1", srv_port).unwrap_or(-1) == msg.size.to_int
+    got_pair = srv.recv_from!(64) or return 1
+    got, _from = got_pair
     assert bytes.to_string(got.as_bytes) == msg
     i += 1
   end
@@ -1694,13 +1710,13 @@ def make_64k_body -> String
 end
 
 def run_clients(port: Int64) -> (Int64, Int64, Int64)
-  c1 = HttpConnection.connect("127.0.0.1", port, 3000).unwrap
-  r1 = c1.get!("/does-not-exist").unwrap
+  c1 = HttpConnection.connect("127.0.0.1", port, 3000) or return (-1, -1, -1)
+  r1 = c1.get!("/does-not-exist") or return (-1, -1, -1)
   st1 = r1.status
   c1.close!
 
-  c2 = HttpConnection.connect("127.0.0.1", port, 3000).unwrap
-  r2 = c2.get!("/big").unwrap
+  c2 = HttpConnection.connect("127.0.0.1", port, 3000) or return (-1, -1, -1)
+  r2 = c2.get!("/big") or return (-1, -1, -1)
   st2 = r2.status
   len2 = r2.body_str.size.to_int
   c2.close!
@@ -1714,13 +1730,13 @@ def main -> Int64
     HttpResponse.chunked(200, "text/plain", body.as_bytes)
   end
 
-  srv = HttpServer.bind("127.0.0.1", 0).unwrap
-  port = srv.local_port.unwrap
+  srv = HttpServer.bind("127.0.0.1", 0) or return 1
+  port = srv.local_port or return 1
   srv.set_timeout!(4000)
 
   st1, st2, len2 = task_scope do |s|
     cli = s.spawn { run_clients(port) }
-    assert srv.serve_n!(router, 2).unwrap == 2
+    assert srv.serve_n!(router, 2).unwrap_or(-1) == 2
     cli.join
   end
   srv.close!
@@ -1780,9 +1796,8 @@ def consume_all(ch: Channel[Int64]) -> (Int64, Int64)
   cnt = 0
   acc = 0
   while true
-    v = ch.recv!
-    break if v.none?
-    acc += v.unwrap
+    v = ch.recv! or break
+    acc += v
     cnt += 1
   end
   (cnt, acc)
@@ -1886,9 +1901,8 @@ def main -> Int64
       c = 0
       a = 0
       while true
-        v = ch.recv!
-        break if v.none?
-        a += v.unwrap
+        v = ch.recv! or break
+        a += v
         c += 1
       end
       (c, a)
@@ -1897,9 +1911,8 @@ def main -> Int64
       c = 0
       a = 0
       while true
-        v = ch.recv!
-        break if v.none?
-        a += v.unwrap
+        v = ch.recv! or break
+        a += v
         c += 1
       end
       (c, a)
@@ -1945,9 +1958,7 @@ def recv_strings(ch: Channel[String]) -> (Int64, Int64)
   cnt = 0
   total_len = 0
   while true
-    v = ch.recv!
-    break if v.none?
-    s = v.unwrap
+    s = ch.recv! or break
     assert s.size > 24_u64
     total_len += s.size.to_int
     cnt += 1
@@ -1999,15 +2010,15 @@ def main -> Int64
   # ChannelI64 try_send full & try_recv empty & closed send Err
   ci = ChannelI64.bounded(2)
   assert ci.try_recv!.none?
-  assert ci.try_send!(10).unwrap
-  assert ci.try_send!(20).unwrap
-  assert !ci.try_send!(30).unwrap # full -> Ok(false)
+  assert ci.try_send!(10).unwrap_or(false)
+  assert ci.try_send!(20).unwrap_or(false)
+  assert !ci.try_send!(30).unwrap_or(true) # full -> Ok(false)
   assert ci.size == 2
-  assert ci.try_recv!.unwrap == 10
+  assert (ci.try_recv! ?? -1) == 10
   ci.close!
   assert ci.closed?
   assert ci.send!(99).err?
-  assert ci.recv!.unwrap == 20 # buffered item still drained after close!
+  assert (ci.recv! ?? -1) == 20 # buffered item still drained after close!
   assert ci.recv!.none?
 
   # ChannelStr bounded + multi-thread drain
@@ -2059,9 +2070,8 @@ def main -> Int64
   final_val = task_scope do |s|
     worker = s.spawn do
       while true
-        v = ping.recv!
-        break if v.none?
-        assert pong.send!(v.unwrap + 1).ok?
+        v = ping.recv! or break
+        assert pong.send!(v + 1).ok?
       end
       0
     end
@@ -2070,7 +2080,7 @@ def main -> Int64
     i = 0
     while i < 1000
       assert ping.send!(cur).ok?
-      cur = pong.recv!.unwrap
+      cur = pong.recv! ?? -1
       i += 1
     end
     ping.close!
@@ -2114,9 +2124,7 @@ def main -> Int64
     end
     # Pop all currently buffered items and verify strict FIFO ordering
     while true
-      v = ring.pop!
-      break if v.none?
-      val = v.unwrap
+      val = ring.pop! or break
       assert val == expected_next
       expected_next += 1
       acc += val
@@ -2388,10 +2396,10 @@ import std.sync.mutex
 def swap_worker(box: Locked[String], id: Int64, iters: Int64) -> Int64
   i = 0
   while i < iters
-    cur = box.get_copy
-    assert !cur.empty?
-    prev = box.swap!("thread_#{id}_heap_string_iteration_#{i}".to_string)
-    assert !prev.empty?
+    box.lock! do |mut cur|
+      assert !cur.empty?
+      cur = "thread_#{id}_heap_string_iteration_#{i}"
+    end
     i += 1
   end
   iters
@@ -2408,7 +2416,7 @@ def main -> Int64
     t6 = s.spawn { swap_worker(box, 6, 250) }
     t1.join + t2.join + t3.join + t4.join + t5.join + t6.join
   end
-  assert total == 1500 && !box.get_copy.empty?
+  assert total == 1500 && box.lock! { |s| !s.empty? }
 
   puts "LOCKED_STR_OK:#{total}"
   0
@@ -2698,8 +2706,8 @@ def main -> Int64
   s4 = par.sum_i64_with_threads(ints, 4)
   s8 = par.sum_i64_with_threads(ints, 8)
   assert s4 == 200010000 && s8 == 200010000
-  assert par.min_i64_with_threads(ints, 4).unwrap == 1
-  assert par.max_i64_with_threads(ints, 4).unwrap == 20000
+  assert (par.min_i64_with_threads(ints, 4) ?? 0) == 1
+  assert (par.max_i64_with_threads(ints, 4) ?? 0) == 20000
 
   assert math.approx_eq?(par.sum_f64_with_threads(fa, 4), 30000.0, 0.001)
   assert math.approx_eq?(par.dot_f64_with_threads(fa, fb, 4), 60000.0, 0.001)
@@ -2736,10 +2744,10 @@ import std.sync.thread
 
 def main -> Int64
   # Multiplex 4 POSIX pipes with PollSet
-  p1 = Pipe.create.unwrap
-  p2 = Pipe.create.unwrap
-  p3 = Pipe.create.unwrap
-  p4 = Pipe.create.unwrap
+  p1 = Pipe.create or return 1
+  p2 = Pipe.create or return 1
+  p3 = Pipe.create or return 1
+  p4 = Pipe.create or return 1
 
   ps = PollSet.new
   ps.register!(p1.read_fd, POLL_IN)
@@ -2750,12 +2758,12 @@ def main -> Int64
 
   assert p1.write_str!("a").ok?
   assert p3.write_str!("c").ok?
-  evs = ps.poll!(50).unwrap
+  evs = ps.poll!(50) or return 1
   assert evs.size == 2_u64
 
   assert p2.write_str!("b").ok?
   assert p4.write_str!("d").ok?
-  evs2 = ps.poll!(50).unwrap
+  evs2 = ps.poll!(50) or return 1
   assert evs2.size == 4_u64
 
   p1.close!
@@ -2965,7 +2973,7 @@ def main -> Int64
   i = 0
   while i < 2000
     if i % 2 == 0
-      assert m.delete!("key_number_#{i}").unwrap == i * 5
+      assert (m.delete!("key_number_#{i}") ?? -1) == i * 5
     end
     i += 1
   end
@@ -2984,7 +2992,7 @@ def main -> Int64
   sum = 0
   i = 0
   while i < 2000
-    got = m.get("key_number_#{i}").unwrap
+    got = m.get("key_number_#{i}") or return 1
     expected = if i % 2 == 0 then i * 7 else i * 5 end
     assert got == expected
     sum += got
@@ -3072,15 +3080,13 @@ def main -> Int64
     j += 1
   end
   assert h.size == 2000
-  prev = h.pop!.unwrap
-  second = h.pop!.unwrap
+  prev = h.pop! or return 1
+  second = h.pop! or return 1
   asc = prev <= second
   prev = second
   popped = 2
   while true
-    nxt = h.pop!
-    break if nxt.none?
-    cur = nxt.unwrap
+    cur = h.pop! or break
     if asc
       assert cur >= prev
     else
@@ -3120,15 +3126,15 @@ def main -> Int64
     assert lru.size <= 32
     # Keep key 0 hot on every 10th step once inserted
     if i > 0 && i % 10 == 0
-      assert lru.get!("cache_key_long_prefix_0".to_string).unwrap == "cache_val_heap_payload_number_0"
+      assert (lru.get!("cache_key_long_prefix_0".to_string) ?? "") == "cache_val_heap_payload_number_0"
     end
     i += 1
   end
   assert lru.size == 32
   # Key 0 was refreshed every 10 ops (< cap 32), so it must still be resident and uncorrupted!
-  assert lru.get!("cache_key_long_prefix_0".to_string).unwrap == "cache_val_heap_payload_number_0"
+  assert (lru.get!("cache_key_long_prefix_0".to_string) ?? "") == "cache_val_heap_payload_number_0"
   # Key 1999 (most recent) must be resident; key 1 must have been evicted
-  assert lru.get!("cache_key_long_prefix_1999".to_string).unwrap == "cache_val_heap_payload_number_1999"
+  assert (lru.get!("cache_key_long_prefix_1999".to_string) ?? "") == "cache_val_heap_payload_number_1999"
   assert !lru.has?("cache_key_long_prefix_1".to_string)
 
   # Also verify LruCache[String, Int64] heap String key evictions & drop
@@ -3138,7 +3144,7 @@ def main -> Int64
     lru_si.put!("si_heap_key_prefix_#{j}", j * 3)
     j += 1
   end
-  assert lru_si.size == 16 && lru_si.get!("si_heap_key_prefix_499".to_string).unwrap == 1497
+  assert lru_si.size == 16 && (lru_si.get!("si_heap_key_prefix_499".to_string) ?? -1) == 1497
 
   puts "LRU_CHURN_OK:#{lru.size}:#{lru_si.size}"
   0
@@ -3265,8 +3271,9 @@ def main -> Int64
   i = 0
   while i < 500
     doc = "{\"id\":#{i},\"nested\":{\"tags\":[\"alpha\",\"beta\",\"gamma\"],\"flag\":true},\"label\":\"payload_#{i}\"}"
-    arena = json.parse(doc.as_str).unwrap
-    id_v = arena.as_int(arena.path(arena.root, "id").unwrap).unwrap
+    arena = json.parse(doc.as_str) or return 1
+    id_node = arena.path(arena.root, "id") or return 1
+    id_v = arena.as_int(id_node) or return 1
     assert id_v == i
     rt = json.stringify(arena)
     assert rt.size > 40_u64
@@ -3306,15 +3313,16 @@ def heap_worker(tid: Int64, rounds: Int64) -> Int64
       m.set!("t#{tid}_r#{r}_k#{k}", k + tid)
       k += 1
     end
-    acc += m.get("t#{tid}_r#{r}_k10").unwrap
+    acc += m.get("t#{tid}_r#{r}_k10") ?? 0
 
     doc = "{\"t\":#{tid},\"r\":#{r},\"arr\":[1,2,3]}"
-    a = json.parse(doc.as_str).unwrap
-    assert a.as_int(a.path(a.root, "t").unwrap).unwrap == tid
+    a = json.parse(doc.as_str) or return -1
+    t_node = a.path(a.root, "t") or return -1
+    assert (a.as_int(t_node) ?? -1) == tid
 
     raw = "mt_compress_payload_thread_#{tid}_round_#{r}_repeat_repeat".as_bytes.to_array
     gz = compress.gzip_compress(raw)
-    back = compress.gzip_decompress(gz, 4096).unwrap
+    back = compress.gzip_decompress(gz, 4096) or return -1
     assert back.size == raw.size
     r += 1
   end

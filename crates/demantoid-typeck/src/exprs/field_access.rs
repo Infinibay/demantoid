@@ -606,13 +606,48 @@ impl Checker {
             },
             Ty::Option(inner) => match field {
                 "some?" | "is_some?" | "none?" | "is_none?" => Ty::Bool,
-                "unwrap" | "unwrap_or" => inner.as_ref().clone(),
+                "unwrap_or" => inner.as_ref().clone(),
+                "unwrap" => {
+                    self.errors.push(
+                        Diagnostic::new(
+                            "`.unwrap` is forbidden in Demantoid (no-panic language)".to_string(),
+                            span,
+                        )
+                        .with_code("T0020")
+                        .with_label("panicking unwrap is disallowed")
+                        .with_help(
+                            "handle `Option` without panicking using `try`, `?? fallback`, `or return ...`, `if Some(v) = ...`, or `match`",
+                        ),
+                    );
+                    inner.as_ref().clone()
+                }
                 _ => Ty::Unknown,
             },
             Ty::Result(ok, err) => match field {
                 "ok?" | "is_ok?" | "err?" | "is_err?" => Ty::Bool,
-                "unwrap" | "unwrap_or" => ok.as_ref().clone(),
-                "unwrap_err" => err.as_ref().clone(),
+                "unwrap_or" => ok.as_ref().clone(),
+                "unwrap" | "unwrap_err" => {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("`.{field}` is forbidden in Demantoid (no-panic language)"),
+                            span,
+                        )
+                        .with_code("T0020")
+                        .with_label("panicking unwrap is disallowed")
+                        .with_help(
+                            "handle `Result` without panicking using `try`, `or return ...`, `if Ok(v) = ...`, `if Err(e) = ...`, or `match`",
+                        ),
+                    );
+                    if field == "unwrap" {
+                        ok.as_ref().clone()
+                    } else {
+                        err.as_ref().clone()
+                    }
+                }
+                _ => Ty::Unknown,
+            },
+            Ty::Task(inner) => match field {
+                "wait" | "await" | "join" => inner.as_ref().clone(),
                 _ => Ty::Unknown,
             },
             Ty::Float64
@@ -1014,7 +1049,21 @@ impl Checker {
                     "some?" | "is_some?" | "none?" | "is_none?" => {
                         inner_ty = Ty::Bool;
                     }
-                    "unwrap" | "unwrap_or" => {
+                    "unwrap_or" => {
+                        inner_ty = opt_inner;
+                    }
+                    "unwrap" => {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "`.unwrap` is forbidden in Demantoid (no-panic language)".to_string(),
+                                span,
+                            )
+                            .with_code("T0020")
+                            .with_label("panicking unwrap is disallowed")
+                            .with_help(
+                                "this `Option` is already narrowed — use it directly, or handle with `if Some(v) = ...` / `match`",
+                            ),
+                        );
                         inner_ty = opt_inner;
                     }
                     "ok?" | "is_ok?" | "err?" | "is_err?" | "unwrap_err" => {

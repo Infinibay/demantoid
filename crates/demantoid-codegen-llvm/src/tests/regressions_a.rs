@@ -159,7 +159,7 @@ nested_struct_copy(w)
   assert(classify_opt(Some(12)) == 12)
   assert(classify_opt(None) == -1)
   assert(match_none_first(0).none?)
-  assert(match_none_first(4).unwrap == 40)
+  assert((match_none_first(4) ?? -1) == 40)
 
   # Check inclusive string/str slicing `..=` and `String` indexing
   s_owned: String = "abcdef".to_string
@@ -1145,11 +1145,11 @@ lbl = dev.transport.label
 lbl.size
   end
 
-  # Binding `.unwrap` on a borrowed `@opt_dev` and nested `@devices[didx].extra.unwrap.queues`!
+  # Binding `or return` on a borrowed `@opt_dev` and nested `@devices[didx].extra`!
   def read_opt_vectors(didx: Size) -> UInt16
-d = @opt_dev.unwrap
+d = @opt_dev or return 0_u16
 q1 = d.transport.queues
-q2 = @devices[didx].extra.unwrap.queues
+q2 = (@devices[didx].extra or return 0_u16).queues
 q3 = (@opt_dev or return 0_u16).transport.queues
 q4 = @devices.first.transport.queues
 q1[0].vector + q2[0].vector + q3[0].vector + q4[0].vector
@@ -1168,9 +1168,9 @@ assert(v.read_device_label_size(0_u64) > 24_u64)
 assert(v.read_opt_vectors(0_u64) == 62_u16)
 i += 1
   end
-  # Also verify owned Option.unwrap STILL drops exactly once!
+  # Also verify owned Option `or return` STILL drops exactly once!
   owned_opt: Option[DropToken] = Some(DropToken.new(id: 99))
-  u = owned_opt.unwrap
+  u = owned_opt or return
   assert(u.id == 99)
   puts "before_vmm_drop"
 end

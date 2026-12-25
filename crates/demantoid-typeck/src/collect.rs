@@ -126,20 +126,28 @@ impl Checker {
                     let prev_tp = self.push_generic_params(&f.generics);
                     let sig = self.fn_to_sig(f);
                     self.active_type_params = prev_tp;
-                    if let Some(m) = mod_name {
-                        if !is_imported || f.modifiers.is_pub {
-                            self.module_pub_fns
-                                .insert((m.to_string(), f.name.clone()), sig.clone());
-                            if !f.generics.is_empty() {
-                                self.module_fn_generics
-                                    .insert((m.to_string(), f.name.clone()), f.generics.clone());
-                            }
+                    let mut all_names = vec![f.name.clone()];
+                    for attr in item.attrs.iter().chain(f.attrs.iter()) {
+                        if attr.name == "alias" {
+                            all_names.extend(attr.args.iter().cloned());
                         }
                     }
-                    if !is_imported || f.modifiers.is_pub {
-                        self.functions.insert(f.name.clone(), sig);
-                        if !f.generics.is_empty() {
-                            self.fn_generics.insert(f.name.clone(), f.generics.clone());
+                    for name in all_names {
+                        if let Some(m) = mod_name {
+                            if !is_imported || f.modifiers.is_pub {
+                                self.module_pub_fns
+                                    .insert((m.to_string(), name.clone()), sig.clone());
+                                if !f.generics.is_empty() {
+                                    self.module_fn_generics
+                                        .insert((m.to_string(), name.clone()), f.generics.clone());
+                                }
+                            }
+                        }
+                        if !is_imported || f.modifiers.is_pub {
+                            self.functions.insert(name.clone(), sig.clone());
+                            if !f.generics.is_empty() {
+                                self.fn_generics.insert(name, f.generics.clone());
+                            }
                         }
                     }
                 }
@@ -182,11 +190,19 @@ impl Checker {
                             *pty = pty.subst(&self_subst);
                         }
                         sig.ret = sig.ret.subst(&self_subst);
-                        self.methods
-                            .insert((target_name.clone(), m.name.clone()), sig);
-                        if !m.generics.is_empty() {
-                            self.method_generics
-                                .insert((target_name.clone(), m.name.clone()), m.generics.clone());
+                        let mut m_names = vec![m.name.clone()];
+                        for attr in &m.attrs {
+                            if attr.name == "alias" {
+                                m_names.extend(attr.args.iter().cloned());
+                            }
+                        }
+                        for mn in m_names {
+                            self.methods
+                                .insert((target_name.clone(), mn.clone()), sig.clone());
+                            if !m.generics.is_empty() {
+                                self.method_generics
+                                    .insert((target_name.clone(), mn), m.generics.clone());
+                            }
                         }
                     }
 
@@ -238,6 +254,7 @@ impl Checker {
                                     is_verified: false,
                                     is_total: false,
                                     is_view: false,
+                                    is_async: false,
                                     is_trusted: false,
                                     requires_caller_trusted: false,
                                     is_extern: false,
@@ -254,7 +271,15 @@ impl Checker {
                     for m in &ex.methods {
                         let sig = self.fn_to_sig(m);
                         self.methods
-                            .insert((target_name.clone(), m.name.clone()), sig);
+                            .insert((target_name.clone(), m.name.clone()), sig.clone());
+                        for attr in &m.attrs {
+                            if attr.name == "alias" {
+                                for alias in &attr.args {
+                                    self.methods
+                                        .insert((target_name.clone(), alias.clone()), sig.clone());
+                                }
+                            }
+                        }
                     }
                 }
                 ItemKind::Trait(tr) => {
@@ -370,6 +395,7 @@ impl Checker {
             is_verified: f.modifiers.is_verified,
             is_total: f.modifiers.is_total,
             is_view: f.modifiers.is_view,
+            is_async: f.modifiers.is_async,
             is_trusted: f.modifiers.trusted_reason.is_some(),
             requires_caller_trusted: f.modifiers.trusted_reason.as_deref() == Some(""),
             is_extern: false,

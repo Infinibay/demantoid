@@ -129,7 +129,6 @@ def test_option
 
   assert present.some?
   assert !present.none?
-  assert present.unwrap == 40
   assert present.unwrap_or(0) == 40
 
   assert missing.none?
@@ -249,7 +248,7 @@ def test_result
 
   assert ok_res.ok?
   assert !ok_res.err?
-  assert ok_res.unwrap == 25
+  assert ok_res.unwrap_or(0) == 25
 
   assert err_res.err?
   assert !err_res.ok?
@@ -258,7 +257,7 @@ def test_result
   # Multi-step `try` propagation: success & each error path
   p_ok = compute_pipeline(120, 3, 4, 5)
   assert p_ok.ok?
-  assert p_ok.unwrap == 51
+  assert p_ok.unwrap_or(0) == 51
 
   p_div0 = compute_pipeline(120, 0, 4, 5)
   p_neg = compute_pipeline(-12, 3, 4, 5)
@@ -274,7 +273,7 @@ def test_result
   fallback_val = safe_div(-8, 2) or 404
   assert fallback_val == 404
 
-  puts "  [OK] Result[T, E]: try pipeline=#{p_ok.unwrap}, err codes=(#{err_code(p_div0)}, #{err_code(p_neg)}, #{err_code(p_ovf)}), fallback=#{fallback_val}"
+  puts "  [OK] Result[T, E]: try pipeline=#{p_ok.unwrap_or(0)}, err codes=(#{err_code(p_div0)}, #{err_code(p_neg)}, #{err_code(p_ovf)}), fallback=#{fallback_val}"
 end
 
 # ---------------------------------------------------------------------------

@@ -260,7 +260,7 @@ def main -> Int64
   r1 = workflow(-1)
   assert r1.ok?
   # g_outer.tag(1) + 10*(11+13 + 21+23 + 31+33) = 1 + 10*(24+44+64) = 1 + 1320 = 1321
-  assert r1.unwrap == 1321
+  assert r1.unwrap_or(0) == 1321
   puts "=== ERROR ==="
   r2 = workflow(23)
   assert r2.err?
@@ -510,8 +510,10 @@ def main -> Int64
   # Option & Result holding CacheCell
   opt: Option[CacheCell] = Some(CacheCell.new(val: 333_u64))
   res: Result[CacheCell, UInt8] = Ok(CacheCell.new(val: 444_u64))
-  assert opt.unwrap.val == 333_u64
-  assert res.unwrap.val == 444_u64
+  opt_v = opt or return 1
+  res_v = res or return 1
+  assert opt_v.val == 333_u64
+  assert res_v.val == 444_u64
   puts "COMBO05_OK"
   0
 end
@@ -705,14 +707,14 @@ def main -> Int64
 
   with_indexed_pairs(4) do |item|
     out_arr.push!(item.idx * 1000 + item.a + item.b)
-    totals.set!("sum_a", totals.get("sum_a").unwrap + item.a)
-    totals.set!("sum_b", totals.get("sum_b").unwrap + item.b)
+    totals.set!("sum_a", (totals.get("sum_a") ?? 0) + item.a)
+    totals.set!("sum_b", (totals.get("sum_b") ?? 0) + item.b)
   end
 
   assert out_arr.size == 4_u64
   assert out_arr[0] == 110 && out_arr[1] == 1115 && out_arr[2] == 2120 && out_arr[3] == 3125
-  assert totals.get("sum_a").unwrap == 28
-  assert totals.get("sum_b").unwrap == 442
+  assert (totals.get("sum_a") ?? 0) == 28
+  assert (totals.get("sum_b") ?? 0) == 442
   puts "COMBO09_OK"
   0
 end
@@ -1099,7 +1101,7 @@ end
 
 def main -> Int64
   r1 = run_eval(5)
-  assert r1.ok? && r1.unwrap == 6
+  assert r1.ok? && r1.unwrap_or(0) == 6
   r2 = run_eval(0)
   assert r2.err?
   puts "COMBO16_OK"
@@ -1283,8 +1285,8 @@ def main -> Int64
   s2 = Store[Int64].new(has_item: false, item: 0, locked: false)
   s3 = Store[Int64].new(has_item: true, item: 7, locked: true)
 
-  assert read_or_default(s1).unwrap == 42
-  assert read_or_default(s2).unwrap == 999
+  assert read_or_default(s1).unwrap_or(0) == 42
+  assert read_or_default(s2).unwrap_or(0) == 999
   assert read_or_default(s3).err?
   puts "COMBO20_OK"
   0
@@ -1801,7 +1803,7 @@ def main -> Int64
   assert set_sum == 150
 
   tallied = map.tally([1, 2, 1, 3, 1, 2])
-  assert tallied.get(1).unwrap == 3 && tallied.get(2).unwrap == 2 && tallied.get(3).unwrap == 1
+  assert (tallied.get(1) ?? 0) == 3 && (tallied.get(2) ?? 0) == 2 && (tallied.get(3) ?? 0) == 1
   puts "COMBO29_OK"
   0
 end
@@ -2003,20 +2005,17 @@ end
 
 def main -> Int64
   r1 = chain(5)
-  test.ok!(r1)
-  opt1 = r1.unwrap
-  test.some!(opt1)
-  test.eq!(opt1.unwrap, 11)
+  opt1 = test.ok!(r1)
+  test.eq!(test.some!(opt1), 11)
 
   r2 = chain(0)
-  test.ok!(r2)
-  test.none!(r2.unwrap)
+  test.none!(test.ok!(r2))
 
   r3 = chain(-3)
   test.err!(r3)
 
   h = Holder[Result[Int64, StrView]].new(inner: Result::Ok(99))
-  test.eq!(h.inner.unwrap, 99)
+  test.eq!(h.inner.unwrap_or(0), 99)
   puts "COMBO34_OK"
   0
 end
@@ -2159,8 +2158,8 @@ def main -> Int64
   p = SlotPool.new(used: FixedArray.filled(false), free_count: 4)
   s0 = p.alloc_first!
   s1 = p.alloc_first!
-  assert s0.unwrap == 0 && s1.unwrap == 1 && p.free_count == 2
-  assert safe_add_u64(10_u64, 20_u64).unwrap == 30_u64
+  assert (s0 ?? -1) == 0 && (s1 ?? -1) == 1 && p.free_count == 2
+  assert (safe_add_u64(10_u64, 20_u64) ?? 0_u64) == 30_u64
   assert safe_add_u64(UInt64::MAX, 1_u64).none?
   puts "COMBO37_OK"
   0
@@ -2185,10 +2184,12 @@ import std.crypto
 def main -> Int64
   raw_json = "{\"service\":\"demantoid\",\"version\":2,\"ok\":true}"
   # 1. Parse JSON into ValueArena
-  arena = json.parse(raw_json).unwrap
+  arena = json.parse(raw_json) or return 1
   root = arena.root
-  assert arena.as_str(arena.object_get(root, "service").unwrap).unwrap == "demantoid"
-  assert arena.as_int(arena.object_get(root, "version").unwrap).unwrap == 2
+  svc_node = arena.object_get(root, "service") or return 1
+  assert (arena.as_str(svc_node) ?? "") == "demantoid"
+  ver_node = arena.object_get(root, "version") or return 1
+  assert (arena.as_int(ver_node) ?? 0) == 2
 
   # 2. Compress with Gzip + authenticate with HMAC-SHA256 & BLAKE2s
   raw_arr = Array[UInt8].new
@@ -2206,12 +2207,13 @@ def main -> Int64
   # 3. Decompress and verify MAC + JSON roundtrip
   mac2 = crypto.hmac_sha256_hex(key.bytes, gz_view)
   assert crypto.ct_eq?(mac1.bytes, mac2.bytes)
-  dec_arr = compress.gzip_decompress(gz, 65536).unwrap
+  dec_arr = compress.gzip_decompress(gz, 65536) or return 1
   dec_str = Ffi.string_from_ptr(dec_arr.as_ptr, dec_arr.size)
   assert dec_str == raw_json
 
-  arena2 = json.parse(dec_str).unwrap
-  assert arena2.as_bool(arena2.object_get(arena2.root, "ok").unwrap).unwrap
+  arena2 = json.parse(dec_str) or return 1
+  ok_node = arena2.object_get(arena2.root, "ok") or return 1
+  assert (arena2.as_bool(ok_node) ?? false)
   puts "COMBO38_OK"
   0
 end

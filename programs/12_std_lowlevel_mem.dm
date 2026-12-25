@@ -23,7 +23,7 @@ def test_bytes
   assert bytes.ends_with?(a, "toid".bytes)
   assert !bytes.ends_with?(a, "xyz".bytes)
 
-  assert bytes.index_of(a, 109_u8).unwrap == 2   # 'm'
+  assert bytes.index_of(a, 109_u8).unwrap_or(-1) == 2   # 'm'
   assert bytes.index_of(a, 122_u8).none?          # 'z'
   assert bytes.count("banana".bytes, 97_u8) == 3  # 'a'
 
@@ -41,9 +41,9 @@ def test_bytes
   bb.push_be_u16!(0x444D_u16)
   bb.push_le_u32!(123456_u32)
   bb.push_varint!(300_u64)
-  assert bb.read_be_u16!.unwrap == 0x444D_u16
-  assert bb.read_le_u32!.unwrap == 123456_u32
-  assert bb.read_varint!.unwrap == 300_u64
+  assert bb.read_be_u16!.unwrap_or(0_u16) == 0x444D_u16
+  assert bb.read_le_u32!.unwrap_or(0_u32) == 123456_u32
+  assert bb.read_varint!.unwrap_or(0_u64) == 300_u64
   assert bb.eof?
 end
 

@@ -1063,10 +1063,7 @@ pub def parse_multipart(content_type: StrView, body: Bytes) -> Result[Array[Mult
     return Err(IoError.invalid("multipart: Content-Type is not multipart/*"))
   end
   b_opt = extract_header_param(content_type, "boundary")
-  if b_opt.none?
-    return Err(IoError.invalid("multipart: missing boundary parameter in Content-Type"))
-  end
-  boundary = b_opt.unwrap
+  boundary = b_opt or return Err(IoError.invalid("multipart: missing boundary parameter in Content-Type"))
   blen = boundary.size
   if blen == 0 || blen > 70 || !header_safe?(boundary)
     return Err(IoError.invalid("multipart: invalid boundary length or characters"))
@@ -1577,9 +1574,8 @@ def parse_byte_range(range_hdr: StrView, total_len: Int64) -> (Int64, Int64, Int
   if spec.find_char(',').some?
     return (200, 0, total_len - 1)
   end
-  dash_opt = spec.find_char('-')
-  return (416, 0, 0) if dash_opt.none? || total_len <= 0
-  dash = dash_opt.unwrap
+  return (416, 0, 0) if total_len <= 0
+  dash = spec.find_char('-') or return (416, 0, 0)
   left = spec.slice(0, dash).trim
   right = spec.slice(dash + 1, spec.size).trim
   if left.empty?
@@ -1727,10 +1723,7 @@ impl HttpResponse
   pub def file_with_range(root_dir: StrView, rel_path: StrView, range_hdr: StrView, if_none_match: StrView) -> HttpResponse
     return HttpResponse.text(403, "Forbidden") if root_dir.empty?
     dec_res = url.decode(rel_path)
-    if dec_res.err?
-      return HttpResponse.text(400, "Bad Request")
-    end
-    decoded = dec_res.unwrap
+    decoded = dec_res or return HttpResponse.text(400, "Bad Request")
     # Reject NUL bytes and backslashes
     i = 0
     while i < decoded.size
@@ -1758,10 +1751,7 @@ impl HttpResponse
     end
 
     root_real_res = fs.realpath(root_dir)
-    if root_real_res.err?
-      return HttpResponse.text(404, "Not Found")
-    end
-    root_real = root_real_res.unwrap
+    root_real = root_real_res or return HttpResponse.text(404, "Not Found")
 
     candidate = path.join(root_real, rel_final)
     if fs.is_dir?(candidate)
@@ -1769,20 +1759,14 @@ impl HttpResponse
     end
 
     file_real_res = fs.realpath(candidate)
-    if file_real_res.err?
-      return HttpResponse.text(404, "Not Found")
-    end
-    file_real = file_real_res.unwrap
+    file_real = file_real_res or return HttpResponse.text(404, "Not Found")
     # Re-verify canonical realpath stays inside root_real (blocks symlink escape!)
     if !path.is_within_root?(root_real, file_real)
       return HttpResponse.text(403, "Forbidden")
     end
 
     meta_res = fs.stat(file_real)
-    if meta_res.err?
-      return HttpResponse.text(404, "Not Found")
-    end
-    meta = meta_res.unwrap
+    meta = meta_res or return HttpResponse.text(404, "Not Found")
     if !meta.is_file?
       return HttpResponse.text(404, "Not Found")
     end
@@ -1798,10 +1782,7 @@ impl HttpResponse
     end
 
     raw_res = fs.read_bytes(file_real)
-    if raw_res.err?
-      return HttpResponse.text(500, "Internal Server Error")
-    end
-    raw = raw_res.unwrap
+    raw = raw_res or return HttpResponse.text(500, "Internal Server Error")
     total = raw.size.to_int
 
     if !range_hdr.empty?
@@ -2179,17 +2160,15 @@ pub def parse_response_bytes(raw: Array[UInt8], auto_decompress: Bool) -> Result
     return Err(IoError.invalid("HTTP invalid status code: #{code_str}"))
   end
 
-  hdrs_res = parse_header_block(hdr_block)
-  if hdrs_res.err?
-    return Err(IoError.invalid(hdrs_res.unwrap_err.detail))
+  hdrs = match parse_header_block(hdr_block)
+    when Ok(h) then h
+    when Err(e) then return Err(IoError.invalid(e.detail))
   end
-  hdrs = hdrs_res.unwrap
 
-  framed_res = decode_framed_body_bytes(hdrs, raw, sep + 4)
-  if framed_res.err?
-    return Err(IoError.invalid(framed_res.unwrap_err.detail))
+  framed = match decode_framed_body_bytes(hdrs, raw, sep + 4)
+    when Ok(f) then f
+    when Err(e) then return Err(IoError.invalid(e.detail))
   end
-  framed = framed_res.unwrap
   body = try maybe_decompress_body(hdrs, framed, auto_decompress)
 
   Ok(HttpResponse.new(
@@ -2377,11 +2356,11 @@ def read_chunked_body_incremental![R: Reader](
       if buf.size.to_int - pos > 4096
         return Err(HttpReadErr.new(status: 400, detail: "HTTP chunk size line too long"))
       end
-      r = read_more_into!(mut stream, mut buf, 4096)
-      if r.err?
-        return Err(HttpReadErr.new(status: 400, detail: r.unwrap_err.detail.clone))
+      n = match read_more_into!(mut stream, mut buf, 4096)
+        when Ok(v) then v
+        when Err(e) then return Err(HttpReadErr.new(status: 400, detail: e.detail.clone))
       end
-      if r.unwrap == 0
+      if n == 0
         return Err(HttpReadErr.new(status: 400, detail: "HTTP unexpected EOF reading chunk size"))
       end
       crlf = find_crlf_from(buf, pos)
@@ -2404,11 +2383,11 @@ def read_chunked_body_incremental![R: Reader](
           if trailer_bytes + (buf.size.to_int - pos) > max_t
             return Err(HttpReadErr.new(status: 431, detail: "HTTP chunked trailer section too large"))
           end
-          r = read_more_into!(mut stream, mut buf, 4096)
-          if r.err?
-            return Err(HttpReadErr.new(status: 400, detail: r.unwrap_err.detail.clone))
+          n = match read_more_into!(mut stream, mut buf, 4096)
+            when Ok(v) then v
+            when Err(e) then return Err(HttpReadErr.new(status: 400, detail: e.detail.clone))
           end
-          if r.unwrap == 0
+          if n == 0
             return Err(HttpReadErr.new(status: 400, detail: "HTTP unexpected EOF in chunked trailers"))
           end
           tcrlf = find_crlf_from(buf, pos)
@@ -2436,11 +2415,11 @@ def read_chunked_body_incremental![R: Reader](
     while buf.size.to_int - pos < need
       rem_need = need - (buf.size.to_int - pos)
       to_read = if rem_need > 16384 then 16384 elsif rem_need < 4096 then 4096 else rem_need end
-      r = read_more_into!(mut stream, mut buf, to_read)
-      if r.err?
-        return Err(HttpReadErr.new(status: 400, detail: r.unwrap_err.detail.clone))
+      n = match read_more_into!(mut stream, mut buf, to_read)
+        when Ok(v) then v
+        when Err(e) then return Err(HttpReadErr.new(status: 400, detail: e.detail.clone))
       end
-      if r.unwrap == 0
+      if n == 0
         return Err(HttpReadErr.new(status: 400, detail: "HTTP unexpected EOF reading chunk payload"))
       end
     end
@@ -2515,14 +2494,15 @@ def read_request_headers_into![R: Reader](
     if buf.size.to_int > max_h
       return read_outcome_err(431, "HTTP request headers exceed max_header_bytes (#{max_h})")
     end
-    r = read_more_into!(mut stream, mut buf, 4096)
-    if r.err?
-      if buf.empty?
-        return read_outcome_eof
-      end
-      return read_outcome_err(400, r.unwrap_err.detail)
+    n = match read_more_into!(mut stream, mut buf, 4096)
+      when Ok(v) then v
+      when Err(e)
+        if buf.empty?
+          return read_outcome_eof
+        end
+        return read_outcome_err(400, e.detail)
     end
-    if r.unwrap == 0
+    if n == 0
       if buf.empty?
         return read_outcome_eof
       end
@@ -2551,20 +2531,18 @@ def read_request_headers_into![R: Reader](
     return read_outcome_err(400, "HTTP unsupported version")
   end
 
-  hdrs_res = parse_header_block_limit(hdr_block, max_hc)
-  if hdrs_res.err?
-    msg = hdrs_res.unwrap_err.detail
-    st = if msg.contains?("count exceeds") then 431 else 400 end
-    return read_outcome_err(st, msg)
+  hdrs = match parse_header_block_limit(hdr_block, max_hc)
+    when Ok(h) then h
+    when Err(e)
+      msg = e.detail
+      st = if msg.contains?("count exceeds") then 431 else 400 end
+      return read_outcome_err(st, msg)
   end
-  hdrs = hdrs_res.unwrap
 
-  frame_res = inspect_body_framing(hdrs, cfg.max_body_bytes)
-  if frame_res.err?
-    fe = frame_res.unwrap_err
-    return read_outcome_err(fe.status, fe.detail)
+  is_chunked, content_len = match inspect_body_framing(hdrs, cfg.max_body_bytes)
+    when Ok(v) then v
+    when Err(fe) then return read_outcome_err(fe.status, fe.detail)
   end
-  is_chunked, content_len = frame_res.unwrap
 
   q = rl.target.find_char('?')
   p = if qi = q then rl.target.slice(0, qi) else rl.target end
@@ -2600,12 +2578,10 @@ def finish_request_body_into![R: Reader](
   pos = body_off
   body_out.clear!
   if is_chunked
-    ch_res = read_chunked_body_incremental!(mut stream, mut buf, mut pos, cfg.max_body_bytes, cfg.max_header_bytes)
-    if ch_res.err?
-      ce = ch_res.unwrap_err
-      return (ce.status, ce.detail)
+    decoded = match read_chunked_body_incremental!(mut stream, mut buf, mut pos, cfg.max_body_bytes, cfg.max_header_bytes)
+      when Ok(d) then d
+      when Err(ce) then return (ce.status, ce.detail)
     end
-    decoded = ch_res.unwrap
     k = 0
     while k < decoded.size.to_int
       body_out.push!(decoded[k])
@@ -2619,11 +2595,11 @@ def finish_request_body_into![R: Reader](
     while buf.size.to_int - pos < content_len
       rem = content_len - (buf.size.to_int - pos)
       to_read = if rem > 16384 then 16384 elsif rem < 4096 then 4096 else rem end
-      r = read_more_into!(mut stream, mut buf, to_read)
-      if r.err?
-        return (400, r.unwrap_err.detail.clone)
+      n = match read_more_into!(mut stream, mut buf, to_read)
+        when Ok(v) then v
+        when Err(e) then return (400, e.detail.clone)
       end
-      if r.unwrap == 0
+      if n == 0
         return (400, "HTTP unexpected EOF reading request body")
       end
     end
@@ -2757,11 +2733,10 @@ pub def read_response_from![R: Reader](
       next
     end
 
-    hdrs_res = parse_header_block_limit(hdr_block, 256)
-    if hdrs_res.err?
-      return Err(IoError.invalid(hdrs_res.unwrap_err.detail))
+    hdrs = match parse_header_block_limit(hdr_block, 256)
+      when Ok(h) then h
+      when Err(e) then return Err(IoError.invalid(e.detail))
     end
-    hdrs = hdrs_res.unwrap
 
     framed = Array[UInt8].new
     no_body = head_method || code == 204 || code == 304 || (code >= 100 && code <= 199)
@@ -2775,11 +2750,10 @@ pub def read_response_from![R: Reader](
         if !te_is_valid_chunked?(hdrs)
           return Err(IoError.invalid("HTTP response unsupported or invalid Transfer-Encoding"))
         end
-        ch_res = read_chunked_body_incremental!(mut stream, mut buf, mut pos, max_b, max_h)
-        if ch_res.err?
-          return Err(IoError.invalid(ch_res.unwrap_err.detail))
+        framed = match read_chunked_body_incremental!(mut stream, mut buf, mut pos, max_b, max_h)
+          when Ok(f) then f
+          when Err(e) then return Err(IoError.invalid(e.detail))
         end
-        framed = ch_res.unwrap
       elsif has_cl
         cls = hdrs.get_all("Content-Length")
         cl_val = parse_nonneg_dec(cls[0])
@@ -2950,19 +2924,20 @@ impl HttpConnection
     if @is_tls
       if ts = @tls
         @tls = None
-        w_res = ts.write_all!(wire.as_bytes)
-        if w_res.err?
-          ts.close!
-          @closed = true
-          return Err(w_res.unwrap_err)
+        match ts.write_all!(wire.as_bytes)
+          when Ok(_) then
+          when Err(e)
+            ts.close!
+            @closed = true
+            return Err(e)
         end
-        r_res = read_response_from!(mut ts, mut @leftover, is_head, @auto_decompress)
-        if r_res.err?
-          ts.close!
-          @closed = true
-          return Err(r_res.unwrap_err)
+        resp = match read_response_from!(mut ts, mut @leftover, is_head, @auto_decompress)
+          when Ok(r) then r
+          when Err(e)
+            ts.close!
+            @closed = true
+            return Err(e)
         end
-        resp = r_res.unwrap
         conn_hdr = ascii_lower(resp.header("Connection"))
         if conn_hdr.contains?("close")
           ts.close!
@@ -2977,19 +2952,20 @@ impl HttpConnection
     else
       if s = @tcp
         @tcp = None
-        w_res = s.write_all!(wire.as_bytes)
-        if w_res.err?
-          s.close!
-          @closed = true
-          return Err(w_res.unwrap_err)
+        match s.write_all!(wire.as_bytes)
+          when Ok(_) then
+          when Err(e)
+            s.close!
+            @closed = true
+            return Err(e)
         end
-        r_res = read_response_from!(mut s, mut @leftover, is_head, @auto_decompress)
-        if r_res.err?
-          s.close!
-          @closed = true
-          return Err(r_res.unwrap_err)
+        resp = match read_response_from!(mut s, mut @leftover, is_head, @auto_decompress)
+          when Ok(r) then r
+          when Err(e)
+            s.close!
+            @closed = true
+            return Err(e)
         end
-        resp = r_res.unwrap
         conn_hdr = ascii_lower(resp.header("Connection"))
         if conn_hdr.contains?("close")
           s.close!
@@ -3116,11 +3092,11 @@ def request_once(
       when Err(te) then
         Err(IoError.other(te.to_s))
       when Ok(tstream) then
-        w_res = tstream.write_all!(raw_req.as_bytes)
-        if w_res.err?
-          tstream.close!
-          Err(w_res.unwrap_err)
-        else
+        match tstream.write_all!(raw_req.as_bytes)
+          when Err(e)
+            tstream.close!
+            Err(e)
+          when Ok(_)
           r_res = read_response_from!(mut tstream, mut leftover, is_head, auto_decompress)
           tstream.close!
           r_res
@@ -3438,11 +3414,9 @@ pub def get_json(target_url: StrView) -> Result[ValueArena, IoError]
     return Err(IoError.other("HTTP GET #{target_url} failed with status #{resp.status}"))
   end
   body = resp.body_str
-  parsed = json.parse(body)
-  if parsed.ok?
-    Ok(parsed.unwrap)
-  else
-    Err(IoError.invalid("HTTP GET #{target_url}: invalid JSON response: #{parsed.unwrap_err.detail}"))
+  match json.parse(body)
+    when Ok(v) then Ok(v)
+    when Err(e) then Err(IoError.invalid("HTTP GET #{target_url}: invalid JSON response: #{e.detail}"))
   end
 end
 
@@ -3529,8 +3503,7 @@ def match_pattern(pattern: StrView, p: StrView, mut out_keys: Array[String], mut
     ts = tsegs[i].as_str
     if ps.starts_with?(":")
       out_keys.push!(ps.slice(1, ps.size).to_string)
-      dec = url.decode(ts)
-      out_vals.push!(if dec.ok? then dec.unwrap else ts.to_string end)
+      out_vals.push!(url.decode(ts).unwrap_or(ts.to_string))
     elsif ps != ts
       return false
     end
@@ -4170,10 +4143,7 @@ pub def serve_connection![S: Reader + Writer](
       resp.set_header!("Connection", "close")
     end
 
-    w_res = write_response_to!(mut stream, resp)
-    if w_res.err?
-      return Err(w_res.unwrap_err)
-    end
+    _ = try write_response_to!(mut stream, resp)
     handled += 1
     break if !keep
   end
@@ -4209,15 +4179,15 @@ def http_worker_loop(
   ) -> Int64
   local_handled = 0
   while served.load < max_requests
-    acc = accept_raw_fd(listen_fd)
-    if acc.err?
-      e = acc.unwrap_err
-      if e.would_block? || e.timed_out?
-        next
-      end
-      break
+    cfd = match accept_raw_fd(listen_fd)
+      when Ok(fd) then fd
+      when Err(e)
+        if e.would_block? || e.timed_out?
+          next
+        end
+        break
     end
-    stream = TcpStream.from_fd(acc.unwrap)
+    stream = TcpStream.from_fd(cfd)
     if cfg.read_timeout_ms > 0 || cfg.write_timeout_ms > 0
       _ = stream.set_timeouts!(cfg.read_timeout_ms, cfg.write_timeout_ms)
     end
@@ -4225,8 +4195,7 @@ def http_worker_loop(
     res = serve_connection!(mut stream, router, cfg)
     _ = stream.shutdown!(SHUTDOWN_WRITE)
     stream.close!
-    if res.ok?
-      n = res.unwrap
+    if Ok(n) = res
       if n > 0
         local_handled += n
         _ = served.fetch_add!(n)
@@ -4266,15 +4235,14 @@ def https_worker_loop(
   ) -> Int64
   local_handled = 0
   while served.load < max_requests
-    acc = accept_raw_fd(listen_fd)
-    if acc.err?
-      e = acc.unwrap_err
-      if e.would_block? || e.timed_out?
-        next
-      end
-      break
+    cfd = match accept_raw_fd(listen_fd)
+      when Ok(fd) then fd
+      when Err(e)
+        if e.would_block? || e.timed_out?
+          next
+        end
+        break
     end
-    cfd = acc.unwrap
     tls_res = trusted(reason: "shared_ctx is borrowed from live HttpsServer::acceptor outliving this task_scope worker") do
       TlsAcceptor.accept_fd_shared(shared_ctx, handshake_timeout_ms, cfd)
     end
@@ -4287,8 +4255,7 @@ def https_worker_loop(
         end
         res = serve_connection!(mut tstream, router, cfg)
         tstream.close!
-        if res.ok?
-          n = res.unwrap
+        if Ok(n) = res
           if n > 0
             local_handled += n
             _ = served.fetch_add!(n)
@@ -4344,11 +4311,10 @@ impl HttpServer
   end
 
   pub def bind_addr(addr: StrView, config: HttpServerConfig) -> Result[HttpServer, IoError]
-    sa_res = SocketAddr.parse(addr)
-    if sa_res.err?
-      return Err(IoError.invalid(sa_res.unwrap_err.detail))
+    sa = match SocketAddr.parse(addr)
+      when Ok(v) then v
+      when Err(e) then return Err(IoError.invalid(e.detail))
     end
-    sa = sa_res.unwrap
     HttpServer.bind_with_config(sa.host, sa.port, config)
   end
 
@@ -4387,10 +4353,10 @@ impl HttpServer
     res = serve_connection!(mut stream, router, @config)
     _ = stream.shutdown!(SHUTDOWN_WRITE)
     stream.close!
-    if res.err?
-      return Ok(false)
+    match res
+      when Ok(n) then Ok(n > 0)
+      when Err(_) then Ok(false)
     end
-    Ok(res.unwrap > 0)
   end
 
   pub def serve_n!(router: HttpRouter, count: Int64) -> Result[Int64, IoError]
@@ -4404,8 +4370,7 @@ impl HttpServer
       res = serve_connection!(mut stream, router, @config)
       _ = stream.shutdown!(SHUTDOWN_WRITE)
       stream.close!
-      if res.ok?
-        n = res.unwrap
+      if Ok(n) = res
         served += if n > 0 then n else 1 end
       else
         served += 1
@@ -4418,15 +4383,15 @@ impl HttpServer
   pub def serve!(router: HttpRouter) -> Result[Int64, IoError]
     served = 0
     while @listener.open?
-      acc = accept_raw_fd(@listener.fd)
-      if acc.err?
-        e = acc.unwrap_err
-        if e.would_block? || e.timed_out?
-          next
-        end
-        return Ok(served)
+      cfd = match accept_raw_fd(@listener.fd)
+        when Ok(fd) then fd
+        when Err(e)
+          if e.would_block? || e.timed_out?
+            next
+          end
+          return Ok(served)
       end
-      stream = TcpStream.from_fd(acc.unwrap)
+      stream = TcpStream.from_fd(cfd)
       if @config.read_timeout_ms > 0 || @config.write_timeout_ms > 0
         _ = stream.set_timeouts!(@config.read_timeout_ms, @config.write_timeout_ms)
       end
@@ -4434,8 +4399,8 @@ impl HttpServer
       res = serve_connection!(mut stream, router, @config)
       _ = stream.shutdown!(SHUTDOWN_WRITE)
       stream.close!
-      if res.ok?
-        served += res.unwrap
+      if Ok(n) = res
+        served += n
       end
     end
     Ok(served)
@@ -4446,15 +4411,15 @@ impl HttpServer
     configure_listener_poll!(@listener.fd, 150)
     served = 0
     while !stop_flag.load && @listener.open?
-      acc = accept_raw_fd(@listener.fd)
-      if acc.err?
-        e = acc.unwrap_err
-        if e.would_block? || e.timed_out?
-          next
-        end
-        break
+      cfd = match accept_raw_fd(@listener.fd)
+        when Ok(fd) then fd
+        when Err(e)
+          if e.would_block? || e.timed_out?
+            next
+          end
+          break
       end
-      stream = TcpStream.from_fd(acc.unwrap)
+      stream = TcpStream.from_fd(cfd)
       if @config.read_timeout_ms > 0 || @config.write_timeout_ms > 0
         _ = stream.set_timeouts!(@config.read_timeout_ms, @config.write_timeout_ms)
       end
@@ -4462,8 +4427,8 @@ impl HttpServer
       res = serve_connection!(mut stream, router, @config)
       _ = stream.shutdown!(SHUTDOWN_WRITE)
       stream.close!
-      if res.ok?
-        served += res.unwrap
+      if Ok(n) = res
+        served += n
       end
     end
     Ok(served)
@@ -4514,15 +4479,14 @@ impl HttpsServer
       when Err(te) then
         Err(IoError.other(te.to_s))
       when Ok(acc) then
-        ln_res = TcpListener.bind(host, port)
-        if ln_res.err?
-          acc.close!
-          Err(ln_res.unwrap_err)
-        else
-          ln = ln_res.unwrap
-          Ok(HttpsServer.new(
-            listener: take ln,
-            acceptor: take acc,
+        match TcpListener.bind(host, port)
+          when Err(e)
+            acc.close!
+            Err(e)
+          when Ok(ln)
+            Ok(HttpsServer.new(
+              listener: take ln,
+              acceptor: take acc,
             config: http_config.clone,
             handshake_timeout_ms: tls_config.handshake_timeout_ms
           ))
@@ -4539,11 +4503,10 @@ impl HttpsServer
   end
 
   pub def bind_addr(addr: StrView, tls_config: TlsServerConfig, http_config: HttpServerConfig) -> Result[HttpsServer, IoError]
-    sa_res = SocketAddr.parse(addr)
-    if sa_res.err?
-      return Err(IoError.invalid(sa_res.unwrap_err.detail))
+    sa = match SocketAddr.parse(addr)
+      when Ok(v) then v
+      when Err(e) then return Err(IoError.invalid(e.detail))
     end
-    sa = sa_res.unwrap
     HttpsServer.bind_with_config(sa.host, sa.port, tls_config, http_config)
   end
 
@@ -4567,10 +4530,9 @@ impl HttpsServer
         end
         res = serve_connection!(mut tstream, router, @config)
         tstream.close!
-        if res.err?
-          Ok(false)
-        else
-          Ok(res.unwrap > 0)
+        match res
+          when Ok(n) then Ok(n > 0)
+          when Err(_) then Ok(false)
         end
     end
   end
@@ -4588,8 +4550,7 @@ impl HttpsServer
           end
           res = serve_connection!(mut tstream, router, @config)
           tstream.close!
-          if res.ok?
-            n = res.unwrap
+          if Ok(n) = res
             served += if n > 0 then n else 1 end
           else
             served += 1
@@ -4602,15 +4563,14 @@ impl HttpsServer
   pub def serve!(router: HttpRouter) -> Result[Int64, IoError]
     served = 0
     while @listener.open? && @acceptor.open?
-      acc = accept_raw_fd(@listener.fd)
-      if acc.err?
-        e = acc.unwrap_err
-        if e.would_block? || e.timed_out?
-          next
-        end
-        return Ok(served)
+      cfd = match accept_raw_fd(@listener.fd)
+        when Ok(fd) then fd
+        when Err(e)
+          if e.would_block? || e.timed_out?
+            next
+          end
+          return Ok(served)
       end
-      cfd = acc.unwrap
       match @acceptor.accept_fd(cfd)
         when Err(_) then
           next
@@ -4620,8 +4580,8 @@ impl HttpsServer
           end
           res = serve_connection!(mut tstream, router, @config)
           tstream.close!
-          if res.ok?
-            served += res.unwrap
+          if Ok(n) = res
+            served += n
           end
       end
     end
@@ -4632,15 +4592,14 @@ impl HttpsServer
     configure_listener_poll!(@listener.fd, 150)
     served = 0
     while !stop_flag.load && @listener.open? && @acceptor.open?
-      acc = accept_raw_fd(@listener.fd)
-      if acc.err?
-        e = acc.unwrap_err
-        if e.would_block? || e.timed_out?
-          next
-        end
-        break
+      cfd = match accept_raw_fd(@listener.fd)
+        when Ok(fd) then fd
+        when Err(e)
+          if e.would_block? || e.timed_out?
+            next
+          end
+          break
       end
-      cfd = acc.unwrap
       match @acceptor.accept_fd(cfd)
         when Err(_) then
           next
@@ -4650,8 +4609,8 @@ impl HttpsServer
           end
           res = serve_connection!(mut tstream, router, @config)
           tstream.close!
-          if res.ok?
-            served += res.unwrap
+          if Ok(n) = res
+            served += n
           end
       end
     end

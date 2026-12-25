@@ -345,7 +345,7 @@ def main
   r1: Result[File, StrView] = File.open("a.txt")
   r2: Result[File, StrView] = File.create("b.txt")
   r3: Result[File, StrView] = File.open_with("c.txt", 0)
-  f1: File = r1.unwrap
+  f1: File = r1 or return
   buf = Array[UInt8].new
   n1: Int64 = f1.read!(mut buf)
   n2: Int64 = f0.write!("hi")

@@ -513,7 +513,14 @@ impl LlvmCodegen {
 
     // ==================== Structured Concurrency (`task_scope` on pthreads) ====================
 
-    pub(crate) fn emit_task_scope(&mut self, blk: &Block, fctx: &mut FnEmitCtx) -> Val {
+    pub(crate) fn emit_task_scope(
+        &mut self,
+        blk: &Block,
+        is_io: bool,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let prev_io = fctx.in_io_scope;
+        fctx.in_io_scope = is_io;
         let sz = self.opts.target.size_ty();
         let ptr_sz = self.opts.target.ptr_bytes();
         let scope_arr = self.fresh_tmp();
@@ -566,16 +573,45 @@ impl LlvmCodegen {
             self.emit_join_and_free_task_scope(&popped_arr);
             self.emit_drop_scope_vars(&scope_drops);
         }
+        fctx.in_io_scope = prev_io;
         last
     }
 
-    pub(crate) fn emit_task_spawn(&mut self, blk: &Block, fctx: &mut FnEmitCtx) -> Val {
+    pub(crate) fn emit_task_spawn(&mut self, args: &[Arg], blk: &Block, fctx: &mut FnEmitCtx) -> Val {
+        // Explicit `take` move arguments: `s.spawn(take buf) do |mut b| ... end`
+        let mut explicit_moves: Vec<(String, Val)> = Vec::new();
+        let mut explicit_param_names: HashSet<String> = HashSet::new();
+        for (idx, arg) in args.iter().enumerate() {
+            let inner_expr = match &arg.value.kind {
+                ExprKind::Unary {
+                    op: UnaryOp::Take | UnaryOp::Mut,
+                    expr: inner,
+                } => inner.as_ref(),
+                _ => &arg.value,
+            };
+            let pname = blk
+                .params
+                .get(idx)
+                .cloned()
+                .or_else(|| match &inner_expr.kind {
+                    ExprKind::Ident(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| format!("__task_arg_{idx}"));
+            let val = self.emit_expr(inner_expr, fctx);
+            self.mark_expr_escaped(inner_expr, fctx);
+            self.mark_ptr_moved(&val.reg, fctx);
+            explicit_param_names.insert(pname.clone());
+            explicit_moves.push((pname, val));
+        }
+
         let mut ref_names: HashSet<String> = HashSet::new();
         for s in &blk.body {
             Self::collect_stmt_idents(s, &mut ref_names);
         }
         let mut captures: Vec<(String, LocalSlot)> = ref_names
             .into_iter()
+            .filter(|n| !explicit_param_names.contains(n))
             .filter_map(|n| {
                 let slot = fctx.locals.get(&n)?;
                 if matches!(slot.ty, CgTy::TaskScope | CgTy::TaskHandle(_) | CgTy::Void) {
@@ -614,6 +650,8 @@ impl LlvmCodegen {
             defers: Vec::new(),
             drop_scopes: vec![Vec::new()],
             task_scopes: Vec::new(),
+            in_io_scope: false,
+            lock_guards: Vec::new(),
             loop_stack: Vec::new(),
             yield_stack: Vec::new(),
             inline_ret_stack: Vec::new(),
@@ -634,12 +672,30 @@ impl LlvmCodegen {
             container_alloc_hints: HashMap::new(),
         };
 
-        for (i, (cname, slot)) in captures.iter().enumerate() {
+        for (i, (pname, val)) in explicit_moves.iter().enumerate() {
             let gep = self.fresh_tmp();
             writeln!(
                 self.body_ir,
                 "  {gep} = getelementptr inbounds {env_ty_name}, ptr %env, i32 0, i32 {}",
                 i + 1
+            )
+            .unwrap();
+            let move_slot = LocalSlot {
+                ptr: gep,
+                ty: val.ty.clone(),
+            };
+            if self.is_droppable(&val.ty) {
+                self.register_owned_local(pname, &move_slot, &mut task_fctx);
+            }
+            task_fctx.locals.insert(pname.clone(), move_slot);
+        }
+        let move_count = explicit_moves.len();
+        for (i, (cname, slot)) in captures.iter().enumerate() {
+            let gep = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {gep} = getelementptr inbounds {env_ty_name}, ptr %env, i32 0, i32 {}",
+                move_count + i + 1
             )
             .unwrap();
             let cap_slot = LocalSlot {
@@ -697,6 +753,9 @@ impl LlvmCodegen {
         let task_allocas = std::mem::replace(&mut self.entry_allocas, parent_allocas);
 
         let mut env_fields = vec![res_ty.llvm_slot_name(self.opts.target)];
+        for (_, val) in &explicit_moves {
+            env_fields.push(val.ty.llvm_slot_name(self.opts.target));
+        }
         for (_, slot) in &captures {
             env_fields.push(slot.ty.llvm_slot_name(self.opts.target));
         }
@@ -747,12 +806,22 @@ impl LlvmCodegen {
             "  {env_ptr} = getelementptr inbounds {node_ty_name}, ptr {node_ptr}, i32 0, i32 1"
         )
         .unwrap();
+        for (i, (_, val)) in explicit_moves.iter().enumerate() {
+            let mgep = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {mgep} = getelementptr inbounds {env_ty_name}, ptr {env_ptr}, i32 0, i32 {}",
+                i + 1
+            )
+            .unwrap();
+            self.store_into_ptr(&mgep, val);
+        }
         for (i, (_, slot)) in captures.iter().enumerate() {
             let cgep = self.fresh_tmp();
             writeln!(
                 self.body_ir,
                 "  {cgep} = getelementptr inbounds {env_ty_name}, ptr {env_ptr}, i32 0, i32 {}",
-                i + 1
+                move_count + i + 1
             )
             .unwrap();
             if self.is_droppable(&slot.ty) && !self.contains_custom_drop(&slot.ty) {
@@ -763,14 +832,24 @@ impl LlvmCodegen {
             }
         }
 
-        let spawned = self.fresh_tmp();
-        writeln!(
-            self.body_ir,
-            "  {spawned} = call ptr @dm_task_spawn(ptr @{task_fn_name}, ptr {env_ptr})"
-        )
-        .unwrap();
-        // Field 0 of %task_node_N is `ptr` (the task handle slot)
-        writeln!(self.body_ir, "  store ptr {spawned}, ptr {node_ptr}").unwrap();
+        if fctx.in_io_scope {
+            // Cooperative single-threaded execution: run inline on current thread, zero pthread_create!
+            writeln!(
+                self.body_ir,
+                "  call ptr @{task_fn_name}(ptr {env_ptr})"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  store ptr null, ptr {node_ptr}").unwrap();
+        } else {
+            let spawned = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {spawned} = call ptr @dm_task_spawn(ptr @{task_fn_name}, ptr {env_ptr})"
+            )
+            .unwrap();
+            // Field 0 of %task_node_N is `ptr` (the task handle slot)
+            writeln!(self.body_ir, "  store ptr {spawned}, ptr {node_ptr}").unwrap();
+        }
 
         if let Some((scope_arr, _)) = fctx.task_scopes.last().cloned() {
             let nslot = self.store_to_slot(&Val {

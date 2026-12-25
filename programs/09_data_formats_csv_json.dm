@@ -9,13 +9,13 @@ def main -> Int64
   puts "=== STD.DATA.CSV — RFC 4180 PARSING AND GENERATION ==="
 
   csv_doc = "id,name,city,notes\n1,Ana,\"New York, NY\",\"Client \"\"VIP\"\"\"\n2,Luis,London,Regular\n"
-  rows = csv.parse_rows(csv_doc).unwrap
+  rows = csv.parse_rows(csv_doc) or return 1
   puts "  CSV rows: #{rows.size}"
   assert rows.size == 3
 
-  city_ana  = csv.get_by_header(csv_doc, 0, "city").unwrap
-  notes_ana = csv.get_by_header(csv_doc, 0, "notes").unwrap
-  name_luis = csv.get_by_header(csv_doc, 1, "name").unwrap
+  city_ana  = csv.get_by_header(csv_doc, 0, "city") or return 1
+  notes_ana = csv.get_by_header(csv_doc, 0, "notes") or return 1
+  name_luis = csv.get_by_header(csv_doc, 1, "name") or return 1
   puts "  Ana -> city:  #{city_ana}"
   puts "  Ana -> notes: #{notes_ana}"
   puts "  Luis -> name: #{name_luis}"
@@ -42,13 +42,15 @@ def main -> Int64
   assert json.has?(json_doc, "app")
   assert !json.has?(json_doc, "missing")
 
-  app_name = json.get_str(json_doc, "app").unwrap
-  ver = json.get_i64(json_doc, "version").unwrap
-  is_ver = json.get_bool(json_doc, "verified").unwrap
-  port = json.path_raw(json_doc, "server.port").unwrap.to_i64
-  targets_raw = json.get_raw(json_doc, "targets").unwrap
+  app_name = json.get_str(json_doc, "app") or return 1
+  ver = json.get_i64(json_doc, "version") or return 1
+  is_ver = json.get_bool(json_doc, "verified") or return 1
+  port_raw = json.path_raw(json_doc, "server.port") or return 1
+  port = port_raw.to_i64
+  targets_raw = json.get_raw(json_doc, "targets") or return 1
   t_len = json.array_len(targets_raw)
-  t1 = json.unescape(json.array_get(targets_raw, 1).unwrap)
+  t1_raw = json.array_get(targets_raw, 1) or return 1
+  t1 = json.unescape(t1_raw)
 
   puts "  app:         #{app_name}"
   puts "  version:     #{ver}"
@@ -73,9 +75,9 @@ def main -> Int64
   built_json = jb.finish_object!
   puts "  Built JSON: #{built_json}"
   assert json.valid?(built_json)
-  assert json.get_str(built_json, "quote").unwrap == "Ruby + \"Rust\""
-  assert json.get_i64(built_json, "year").unwrap == 2026
-  assert json.get_bool(built_json, "zero_gc").unwrap
+  assert json.get_str(built_json, "quote").unwrap_or("") == "Ruby + \"Rust\""
+  assert json.get_i64(built_json, "year").unwrap_or(0) == 2026
+  assert json.get_bool(built_json, "zero_gc").unwrap_or(false)
 
   # === 3. URL & Query Strings ===
   puts "=== STD.NET.URL — ZERO-COPY PARSING AND PERCENT-ENCODING ==="
@@ -85,20 +87,20 @@ def main -> Int64
   puts "  scheme:   #{url.scheme(u)}"
   puts "  host:     #{url.host(u)}"
   puts "  path:     #{url.path(u)}"
-  puts "  query q:  #{url.query_get(qs, "q").unwrap}"
+  puts "  query q:  #{url.query_get(qs, "q").unwrap_or("")}"
   puts "  fragment: #{url.fragment(u)}"
 
   assert url.scheme(u) == "https"
   assert url.host(u) == "api.demantoid.dev:8443"
   assert url.path(u) == "/v1/search"
-  assert url.query_get(qs, "page").unwrap == "2"
-  assert url.query_get(qs, "q").unwrap == "ruby rust"
+  assert url.query_get(qs, "page").unwrap_or("") == "2"
+  assert url.query_get(qs, "q").unwrap_or("") == "ruby rust"
   assert url.fragment(u) == "top"
 
   encoded = url.encode("hello world/100%")
   puts "  url.encode: #{encoded}"
   assert encoded == "hello%20world%2F100%25"
-  assert url.decode(encoded).unwrap == "hello world/100%"
+  assert url.decode(encoded).unwrap_or("") == "hello world/100%"
 
   0
 end

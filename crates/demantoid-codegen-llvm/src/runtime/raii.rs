@@ -971,6 +971,20 @@ impl LlvmCodegen {
         }
     }
 
+    pub(crate) fn emit_unlock_guards_from(&mut self, fctx: &FnEmitCtx, start_drop_depth: usize) {
+        for (mtx_ptr, drop_depth, _) in fctx.lock_guards.iter().rev() {
+            if *drop_depth >= start_drop_depth {
+                writeln!(self.body_ir, "  call void @dm_sync_mutex_unlock(ptr {mtx_ptr})").unwrap();
+            }
+        }
+    }
+
+    pub(crate) fn emit_unlock_all_guards(&mut self, fctx: &FnEmitCtx) {
+        for (mtx_ptr, _, _) in fctx.lock_guards.iter().rev() {
+            writeln!(self.body_ir, "  call void @dm_sync_mutex_unlock(ptr {mtx_ptr})").unwrap();
+        }
+    }
+
     pub(crate) fn register_owned_local(&mut self, name: &str, slot: &LocalSlot, fctx: &mut FnEmitCtx) {
         if !self.is_droppable(&slot.ty) {
             return;
@@ -1504,6 +1518,7 @@ impl LlvmCodegen {
                     self.store_into_ptr(&rslot.ptr, &c);
                 }
             }
+            self.emit_unlock_guards_from(fctx, frame.base_drop_depth);
             self.emit_auto_join_task_scopes_from(fctx, frame.base_drop_depth);
             self.emit_drop_scopes_from(fctx, frame.base_drop_depth);
             writeln!(self.body_ir, "  br label %{}", frame.end_lbl).unwrap();
@@ -1517,6 +1532,9 @@ impl LlvmCodegen {
 
         // Run dynamically-activated defers in LIFO order
         self.emit_run_defers(fctx);
+
+        // Release any active scoped `Locked[T].lock!` guards before joining scopes / dropping locals
+        self.emit_unlock_all_guards(fctx);
 
         // Auto-join any active structured concurrency scopes before locals are dropped
         self.emit_auto_join_all_task_scopes(fctx);

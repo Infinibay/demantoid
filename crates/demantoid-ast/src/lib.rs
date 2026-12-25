@@ -541,6 +541,7 @@ pub struct FnModifiers {
     pub is_view: bool,
     pub is_gpu: bool,
     pub is_gpu_kernel: bool,
+    pub is_async: bool,
     pub trusted_reason: Option<String>,
 }
 

@@ -47,17 +47,17 @@ def test_net_ipv4_ipv6_and_cidr
   assert net.cidr_prefix_mask(32) == 4294967295
 
   # IPv4
-  lo = Ipv4Addr.parse("127.0.0.1").unwrap
+  lo = Ipv4Addr.parse("127.0.0.1") or return
   assert lo.format == "127.0.0.1" && lo.loopback? && !lo.private?
 
-  priv1 = Ipv4Addr.parse("10.20.30.40").unwrap
-  priv2 = Ipv4Addr.parse("172.16.5.1").unwrap
-  priv3 = Ipv4Addr.parse("192.168.1.99").unwrap
-  pub_ip = Ipv4Addr.parse("8.8.8.8").unwrap
+  priv1 = Ipv4Addr.parse("10.20.30.40") or return
+  priv2 = Ipv4Addr.parse("172.16.5.1") or return
+  priv3 = Ipv4Addr.parse("192.168.1.99") or return
+  pub_ip = Ipv4Addr.parse("8.8.8.8") or return
   assert priv1.private? && priv2.private? && priv3.private? && !pub_ip.private?
 
-  net24 = Ipv4Addr.parse("192.168.1.0").unwrap
-  other = Ipv4Addr.parse("192.168.2.99").unwrap
+  net24 = Ipv4Addr.parse("192.168.1.0") or return
+  other = Ipv4Addr.parse("192.168.2.99") or return
   assert priv3.in_cidr?(net24, 24)
   assert !other.in_cidr?(net24, 24)
   assert other.in_cidr?(net24, 16)
@@ -67,57 +67,60 @@ def test_net_ipv4_ipv6_and_cidr
   assert Ipv4Addr.parse("1.2.3").err?
 
   # IPv6 (full, :: compression, RFC 5952 formatting, IPv4-mapped)
-  v6_lo = Ipv6Addr.parse("::1").unwrap
+  v6_lo = Ipv6Addr.parse("::1") or return
   assert v6_lo.is_loopback? && v6_lo.format == "::1" && v6_lo.equals?(Ipv6Addr.localhost)
 
-  v6_full = Ipv6Addr.parse("2001:0db8:0000:0000:0000:ff00:0042:8329").unwrap
+  v6_full = Ipv6Addr.parse("2001:0db8:0000:0000:0000:ff00:0042:8329") or return
   assert v6_full.format == "2001:db8::ff00:42:8329"
-  assert v6_full.equals?(Ipv6Addr.parse("2001:db8::ff00:42:8329").unwrap)
+  v6_short = Ipv6Addr.parse("2001:db8::ff00:42:8329") or return
+  assert v6_full.equals?(v6_short)
 
-  v6_mapped = Ipv6Addr.parse("::ffff:192.0.2.128").unwrap
+  v6_mapped = Ipv6Addr.parse("::ffff:192.0.2.128") or return
   assert v6_mapped.format == "::ffff:c000:280"
-  assert Ipv6Addr.parse("fe80::1").unwrap.is_link_local?
-  assert Ipv6Addr.parse("ff02::1").unwrap.is_multicast?
+  v6_ll = Ipv6Addr.parse("fe80::1") or return
+  assert v6_ll.is_link_local?
+  v6_mc = Ipv6Addr.parse("ff02::1") or return
+  assert v6_mc.is_multicast?
   assert Ipv6Addr.parse("2001::db8::1").err?
   assert Ipv6Addr.parse("2001:db8:::1").err?
 
   # IpAddr enum
-  ip4 = net.parse_ip("127.0.0.1").unwrap
-  ip6 = net.parse_ip("::1").unwrap
+  ip4 = net.parse_ip("127.0.0.1") or return
+  ip6 = net.parse_ip("::1") or return
   assert net.ip_is_v4?(ip4) && net.ip_is_loopback?(ip4)
   assert net.ip_is_v6?(ip6) && net.ip_is_loopback?(ip6)
   assert !net.ip_equals?(ip4, ip6)
 
   # SocketAddr (IPv4 & bracketed IPv6)
-  sa = SocketAddr.parse("127.0.0.1:8080").unwrap
+  sa = SocketAddr.parse("127.0.0.1:8080") or return
   assert sa.host == "127.0.0.1" && sa.port == 8080 && sa.format == "127.0.0.1:8080"
-  sa6 = SocketAddr.parse("[::1]:9090").unwrap
+  sa6 = SocketAddr.parse("[::1]:9090") or return
   assert sa6.host == "::1" && sa6.port == 9090 && sa6.format == "[::1]:9090"
   assert SocketAddr.parse("127.0.0.1:70000").err?
   puts "  [OK] std.net: IPv4/IPv6 (RFC 5952)/CIDR/SocketAddr"
 end
 
 def test_udp_loopback
-  srv = UdpSocket.bind("127.0.0.1", 0).unwrap
-  cli = UdpSocket.bind("127.0.0.1", 0).unwrap
-  srv_port = srv.local_port.unwrap
+  srv = UdpSocket.bind("127.0.0.1", 0) or return
+  cli = UdpSocket.bind("127.0.0.1", 0) or return
+  srv_port = srv.local_port or return
   assert srv_port > 0
 
   _ = srv.set_timeouts!(3000, 3000)
   _ = cli.set_timeouts!(3000, 3000)
 
-  sent = cli.send_to!("ping-udp-demantoid".as_bytes, "127.0.0.1", srv_port).unwrap
+  sent = cli.send_to!("ping-udp-demantoid".as_bytes, "127.0.0.1", srv_port) or return
   assert sent == 18
 
-  raw_msg, peer = srv.recv_from!(256).unwrap
+  raw_msg, peer = srv.recv_from!(256) or return
   assert bytes_to_str(raw_msg) == "ping-udp-demantoid"
-  peer_sa = SocketAddr.parse(peer).unwrap
+  peer_sa = SocketAddr.parse(peer) or return
   assert peer_sa.host == "127.0.0.1" && peer_sa.port > 0
 
-  _ = srv.send_to!("pong-udp-ok".as_bytes, peer_sa.host, peer_sa.port).unwrap
-  raw_reply, r_peer = cli.recv_from!(256).unwrap
+  _ = srv.send_to!("pong-udp-ok".as_bytes, peer_sa.host, peer_sa.port) or return
+  raw_reply, r_peer = cli.recv_from!(256) or return
   assert bytes_to_str(raw_reply) == "pong-udp-ok"
-  r_sa = SocketAddr.parse(r_peer).unwrap
+  r_sa = SocketAddr.parse(r_peer) or return
   assert r_sa.host == "127.0.0.1" && r_sa.port == srv_port
 
   puts "  [OK] std.net: real UDP loopback (port=#{srv_port})"
@@ -135,15 +138,15 @@ end
 def test_unix_domain_sockets
   sock_path = "/tmp/demantoid_test_24_unix.sock"
   _ = fs.remove_file(sock_path)
-  ul = UnixListener.bind(sock_path).unwrap
+  ul = UnixListener.bind(sock_path) or return
 
   cli_ok = task_scope do |s|
     t = s.spawn { unix_client_worker(sock_path) }
-    conn = ul.accept!.unwrap
+    conn = ul.accept! or return
     _ = conn.set_timeouts!(3000, 3000)
-    req = conn.read_all_str!.unwrap
+    req = conn.read_all_str! or return
     assert req == "hello-unix-ipc"
-    _ = conn.write_all!("ack:#{req}".as_bytes).unwrap
+    _ = conn.write_all!("ack:#{req}".as_bytes) or return
     _ = conn.shutdown!(SHUTDOWN_WRITE)
     conn.close!
     t.join
@@ -155,7 +158,7 @@ def test_unix_domain_sockets
 end
 
 def test_dns
-  ips = dns.lookup("localhost").unwrap
+  ips = dns.lookup("localhost") or return
   assert !ips.empty?
   has_loopback = false
   i = 0
@@ -169,13 +172,13 @@ def test_dns
   assert has_loopback
 
   # RFC 1035 query wire roundtrip
-  pkt = dns.build_query(0x1234_u16, "api.demantoid.dev", TYPE_A).unwrap
-  hdr = dns.parse_header(pkt).unwrap
+  pkt = dns.build_query(0x1234_u16, "api.demantoid.dev", TYPE_A) or return
+  hdr = dns.parse_header(pkt) or return
   assert hdr.id == 0x1234_u16
   assert !hdr.is_response? && hdr.recursion_desired?
   assert hdr.qdcount == 1_u16 && hdr.ancount == 0_u16
 
-  decoded_name, next_off = dns.decode_name(pkt, 12).unwrap
+  decoded_name, next_off = dns.decode_name(pkt, 12) or return
   assert decoded_name == "api.demantoid.dev"
   assert next_off + 4 == pkt.size.to_int
   puts "  [OK] std.net.dns: real dns.lookup('localhost')=#{ips[0]} + RFC 1035 wire codec"
@@ -188,21 +191,21 @@ def test_tls_framing
   cfg.with_alpn!("h2")
   assert cfg.valid? && cfg.verify_peer
 
-  enc = tls.encode_record_header(22_u8, 0x0303_u16, 512_u16).unwrap
-  rh = tls.parse_record_header(enc, 0).unwrap
+  enc = tls.encode_record_header(22_u8, 0x0303_u16, 512_u16) or return
+  rh = tls.parse_record_header(enc, 0) or return
   assert rh.content_type == 22_u8
   assert rh.content_type_name == "Handshake"
   assert rh.version_name == "TLS 1.2"
   assert rh.length == 512_u16 && rh.total_size == 517
 
-  sni_ext = tls.encode_sni_extension("api.demantoid.dev").unwrap
+  sni_ext = tls.encode_sni_extension("api.demantoid.dev") or return
   assert sni_ext.size.to_int == 9 + 17
   puts "  [OK] std.net.tls: TlsConfig + RFC 8446 record layer + SNI extension"
 end
 
 def test_url
   u = "https://alice:s3cr3t@api.example.com:8443/v1/docs/c++/../guide.html?tag=a&tag=b#top"
-  parts = url.parse_strict(u).unwrap
+  parts = url.parse_strict(u) or return
   assert parts.scheme == "https" && parts.host == "api.example.com:8443"
   assert parts.fragment == "top"
   assert url.userinfo(u) == "alice:s3cr3t"
@@ -218,8 +221,8 @@ def test_url
   assert url.safe_scheme?("https://demantoid.dev")
   assert !url.safe_scheme?("\tjava\nscript:alert(1)")
 
-  assert url.decode("c++%20guide").unwrap == "c++ guide"
-  assert url.form_decode("c++%20guide").unwrap == "c   guide"
+  assert url.decode("c++%20guide").unwrap_or("") == "c++ guide"
+  assert url.form_decode("c++%20guide").unwrap_or("") == "c   guide"
   assert url.decode("bad%ZZ").err?
 
   tags = url.query_get_all("tag=rust&tag=ruby+lang", "tag")
@@ -249,7 +252,7 @@ def test_http_pure_protocol
 
   # Chunked encode/decode roundtrip
   chunked = http.chunked_encode_sized("Hello Demantoid Chunked World!", 7)
-  assert http.chunked_decode(chunked).unwrap == "Hello Demantoid Chunked World!"
+  assert http.chunked_decode(chunked).unwrap_or("") == "Hello Demantoid Chunked World!"
 
   # Request smuggling guard: CL + TE simultaneously MUST fail!
   smuggled = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
@@ -320,8 +323,8 @@ def http_client_e2e_worker(port: Int64) -> Bool
 end
 
 def test_http_e2e_server_and_client
-  server = HttpServer.bind("127.0.0.1", 0).unwrap
-  port = server.local_port.unwrap
+  server = HttpServer.bind("127.0.0.1", 0) or return
+  port = server.local_port or return
   assert port > 0
 
   router = HttpRouter.new
@@ -334,7 +337,7 @@ def test_http_e2e_server_and_client
 
   ok = task_scope do |s|
     cli_task = s.spawn { http_client_e2e_worker(port) }
-    served = server.serve_n!(router, 8).unwrap
+    served = server.serve_n!(router, 8) or return
     assert served == 8
     cli_task.join
   end
@@ -360,8 +363,8 @@ def test_websocket
 
   # Masked text frame roundtrip
   tf = ws.text_frame("Hello WebSocket RFC 6455!", true, mk)
-  wire1 = ws.encode_frame(tf).unwrap
-  dec1, off1 = ws.decode_frame(wire1, 0).unwrap
+  wire1 = ws.encode_frame(tf) or return
+  dec1, off1 = ws.decode_frame(wire1, 0) or return
   assert off1 == wire1.size.to_int
   assert dec1.fin && dec1.opcode == OP_TEXT && dec1.masked
   assert dec1.payload_str == "Hello WebSocket RFC 6455!"
@@ -373,11 +376,11 @@ def test_websocket
   assert ws.write_frame!(mut cur, ws.close_frame(CLOSE_NORMAL, "bye", false, mk)).ok?
   cur.rewind!
 
-  f1 = ws.read_frame!(mut cur).unwrap
+  f1 = ws.read_frame!(mut cur) or return
   assert f1.opcode == OP_TEXT && f1.payload_str == "Hello WebSocket RFC 6455!"
-  f2 = ws.read_frame!(mut cur).unwrap
+  f2 = ws.read_frame!(mut cur) or return
   assert f2.opcode == OP_PING && f2.payload_str == "hb"
-  f3 = ws.read_frame!(mut cur).unwrap
+  f3 = ws.read_frame!(mut cur) or return
   assert f3.opcode == OP_CLOSE && f3.close_code == 1000
 
   # 16-bit extended length payload (>125 bytes) masked roundtrip
@@ -388,9 +391,9 @@ def test_websocket
     i += 1
   end
   tf_big = ws.text_frame(big_str, true, mk)
-  wire_big = ws.encode_frame(tf_big).unwrap
+  wire_big = ws.encode_frame(tf_big) or return
   assert wire_big.size.to_int == 200 + 8
-  dec_big, off_big = ws.decode_frame(wire_big, 0).unwrap
+  dec_big, off_big = ws.decode_frame(wire_big, 0) or return
   assert off_big == wire_big.size.to_int && dec_big.payload_str == big_str
   puts "  [OK] std.net.ws: RFC 6455 handshake (std.crypto.sha1) + masked/16-bit/generic Cursor stream"
 end

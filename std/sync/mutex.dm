@@ -478,49 +478,36 @@ impl Semaphore
 end
 
 # ============================================================================
-# Locked[T: Clone] (Generic Mutex-Protected Heap Value Safe Across `task_scope`)
+# Locked[T] (Generic Mutex-Protected Heap Value Safe Across `task_scope`)
 # ============================================================================
 # Backed by a fixed 1-element heap slot so copies captured into `task_scope` threads
 # synchronize through the exact same Mutex and underlying storage.
+# Use `locked.lock! do |mut v| ... end` for zero-copy, atomic in-place access.
 
-pub struct Locked[T: Clone]
+pub struct Locked[T]
   mtx: Mutex
   slot: Array[T]
 end
 
-impl[T: Clone] Drop for Locked[T]
+impl[T] Drop for Locked[T]
   def drop!
     @mtx.close!
   end
 end
 
-impl[T: Clone] Locked[T]
+impl[T] Locked[T]
   pub def new(take val: T) -> Locked[T]
     buf = Array[T].with_capacity(1_u64)
     buf.push!(take val)
     Locked[T].new(mtx: Mutex.new, slot: take buf)
   end
 
-  pub def get_copy -> T
+  # Acquires the lock, yields direct mutable access to the inner `T`, and releases
+  # the lock deterministically on block exit (including `return`/`try`/`break`).
+  pub def lock!
     @mtx.lock!
-    v = @slot[0].clone
-    @mtx.unlock!
-    v
-  end
-
-  pub def set!(take val: T)
-    @mtx.lock!
-    _old = @slot[0]
-    @slot[0] = take val
-    @mtx.unlock!
-  end
-
-  pub def swap!(take val: T) -> T
-    @mtx.lock!
-    old = @slot[0]
-    @slot[0] = take val
-    @mtx.unlock!
-    old
+    defer { @mtx.unlock! }
+    yield @slot[0]
   end
 end
 

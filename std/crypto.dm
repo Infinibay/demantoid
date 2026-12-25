@@ -1994,7 +1994,7 @@ end
 
 pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Bytes, out_len: Int64) -> Array[UInt8]
   res = try_hkdf_sha256_expand(prk, info, out_len)
-  if res.ok? then res.unwrap else Array[UInt8].new end
+  res.unwrap_or(Array[UInt8].new)
 end
 
 pub def try_hkdf_sha256(salt: Bytes, ikm: Bytes, info: Bytes, out_len: Int64) -> Result[Array[UInt8], CryptoError]
@@ -2073,7 +2073,7 @@ end
 
 pub def pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> Array[UInt8]
   res = try_pbkdf2_sha256(password, salt, iterations, dk_len)
-  if res.ok? then res.unwrap else Array[UInt8].new end
+  res.unwrap_or(Array[UInt8].new)
 end
 
 pub def pbkdf2_sha256_hex(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> String

@@ -9,10 +9,10 @@ def main -> Int64
   log_path = "/tmp/demantoid_sample.log"
   sample = "INFO:server_started\nWARN:high_latency\nERROR:db_timeout\nINFO:req_ok\nERROR:disk_full\n"
 
-  _ = fs.write_string(log_path, sample).unwrap
+  _ = fs.write_string(log_path, sample) or return 1
   assert fs.exists?(log_path)
 
-  content = fs.read_string(log_path).unwrap
+  content = fs.read_string(log_path) or return 1
   lines_n = string.count_char(content, '\n')
   puts "  File:       #{log_path}"
   puts "  Bytes read: #{content.size}"

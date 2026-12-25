@@ -144,7 +144,7 @@ def bench_matmul -> Int64
   end
 
   t0 = Instant.now
-  c_mat = linalg.matmul(a, b).unwrap
+  c_mat = linalg.matmul(a, b) or return 0
   us = t0.elapsed.as_us
 
   tr = c_mat.trace
@@ -285,7 +285,7 @@ def bench_compress -> Int64
   while i < 25
     gz = compress.gzip_compress(raw_bytes)
     gz_len = gz.size.to_int
-    back = compress.gzip_decompress(gz, 8192).unwrap
+    back = compress.gzip_decompress(gz, 8192) or return 0
     if back.size == raw_bytes.size && bytes.eq?(back.as_bytes, raw_bytes.as_bytes)
       ok_count += 1
     end

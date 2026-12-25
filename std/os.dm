@@ -453,36 +453,24 @@ end
 # - Windows: `%APPDATA%` or `%USERPROFILE%\AppData\Roaming`
 #[cfg(os = "macos")]
 pub def config_dir -> Option[String]
-  h = home_dir
-  if h.some?
-    Some("#{h.unwrap}/Library/Application Support")
-  else
-    None
-  end
+  h = try home_dir
+  Some("#{h}/Library/Application Support")
 end
 
 #[cfg(windows)]
 pub def config_dir -> Option[String]
   v = env_non_empty("APPDATA")
   return v if v.some?
-  h = home_dir
-  if h.some?
-    Some("#{h.unwrap}\\AppData\\Roaming")
-  else
-    None
-  end
+  h = try home_dir
+  Some("#{h}\\AppData\\Roaming")
 end
 
 #[cfg(not(any(os = "macos", windows)))]
 pub def config_dir -> Option[String]
   v = env_non_empty("XDG_CONFIG_HOME")
   return v if v.some?
-  h = home_dir
-  if h.some?
-    Some("#{h.unwrap}/.config")
-  else
-    None
-  end
+  h = try home_dir
+  Some("#{h}/.config")
 end
 
 # User cache directory:
@@ -491,36 +479,24 @@ end
 # - Windows: `%LOCALAPPDATA%` or `%USERPROFILE%\AppData\Local`
 #[cfg(os = "macos")]
 pub def cache_dir -> Option[String]
-  h = home_dir
-  if h.some?
-    Some("#{h.unwrap}/Library/Caches")
-  else
-    None
-  end
+  h = try home_dir
+  Some("#{h}/Library/Caches")
 end
 
 #[cfg(windows)]
 pub def cache_dir -> Option[String]
   v = env_non_empty("LOCALAPPDATA")
   return v if v.some?
-  h = home_dir
-  if h.some?
-    Some("#{h.unwrap}\\AppData\\Local")
-  else
-    None
-  end
+  h = try home_dir
+  Some("#{h}\\AppData\\Local")
 end
 
 #[cfg(not(any(os = "macos", windows)))]
 pub def cache_dir -> Option[String]
   v = env_non_empty("XDG_CACHE_HOME")
   return v if v.some?
-  h = home_dir
-  if h.some?
-    Some("#{h.unwrap}/.cache")
-  else
-    None
-  end
+  h = try home_dir
+  Some("#{h}/.cache")
 end
 
 # User application data directory:
@@ -529,36 +505,24 @@ end
 # - Windows: `%APPDATA%` or `%USERPROFILE%\AppData\Roaming`
 #[cfg(os = "macos")]
 pub def data_dir -> Option[String]
-  h = home_dir
-  if h.some?
-    Some("#{h.unwrap}/Library/Application Support")
-  else
-    None
-  end
+  h = try home_dir
+  Some("#{h}/Library/Application Support")
 end
 
 #[cfg(windows)]
 pub def data_dir -> Option[String]
   v = env_non_empty("APPDATA")
   return v if v.some?
-  h = home_dir
-  if h.some?
-    Some("#{h.unwrap}\\AppData\\Roaming")
-  else
-    None
-  end
+  h = try home_dir
+  Some("#{h}\\AppData\\Roaming")
 end
 
 #[cfg(not(any(os = "macos", windows)))]
 pub def data_dir -> Option[String]
   v = env_non_empty("XDG_DATA_HOME")
   return v if v.some?
-  h = home_dir
-  if h.some?
-    Some("#{h.unwrap}/.local/share")
-  else
-    None
-  end
+  h = try home_dir
+  Some("#{h}/.local/share")
 end
 
 pub def exit!(code: Int32)

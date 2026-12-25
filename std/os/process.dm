@@ -450,9 +450,8 @@ end
 
 #[cfg(windows)]
 def win_pathext -> Array[String]
-  raw = os.env("PATHEXT")
-  if raw.some?
-    parts = os.split_paths(raw.unwrap)
+  if Some(raw) = os.env("PATHEXT")
+    parts = os.split_paths(raw)
     return parts if !parts.empty?
   end
   exts = Array[String].with_capacity(4_u64)

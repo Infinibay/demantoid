@@ -258,6 +258,7 @@ impl Checker {
                     is_verified: false,
                     is_total: false,
                     is_view: false,
+                    is_async: false,
                     is_trusted: false,
                     requires_caller_trusted: false,
                     is_extern: false,
@@ -732,32 +733,102 @@ impl Checker {
             }
         }
 
+        let mut locked_block_ret_ty: Option<Ty> = None;
+        let mut task_scope_handled = false;
         if !block_used_as_fn_arg {
             if let Some(blk) = block {
-                let mut inner = env.clone();
-                for p in &blk.params {
-                    inner.insert(p.clone(), VarInfo::new(Ty::Unknown, Origin::Param));
+                if matches!(&callee.kind, ExprKind::Ident(n) if n == "task_scope" || n == "io_scope") {
+                    self.check_task_scope_block(blk, env, ctx);
+                    task_scope_handled = true;
                 }
-                let blk_ctx = FnCtx {
-                    in_loop: true,
-                    ..ctx.clone()
+            }
+        }
+        if !block_used_as_fn_arg && !task_scope_handled {
+            if let Some(blk) = block {
+                // `Locked[T].lock! do |mut e| ... end`: bind `e` to `T` and infer return type from block body.
+                let locked_inner_ty: Option<Ty> = if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if field == "lock!" {
+                        let (rty, _) = self.check_expr(base, env, ctx);
+                        if let Ty::Struct { name, .. } = rty.base_ty() {
+                            if name == "Locked" || name.starts_with("Locked[") {
+                                let inner = self
+                                    .structs
+                                    .get(name)
+                                    .and_then(|st| st.field_map.get("slot"))
+                                    .and_then(|slot_ty| match slot_ty.base_ty() {
+                                        Ty::Array(elem) if !matches!(elem.base_ty(), Ty::TypeParam(_)) => {
+                                            Some((**elem).clone())
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or(Ty::Unknown);
+                                Some(inner)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
-                for s in &blk.body {
-                    self.check_stmt(s, &mut inner, &blk_ctx, false);
+                if let Some(inner_t) = locked_inner_ty {
+                    let mut inner = env.clone();
+                    for p in &blk.params {
+                        inner.insert(p.clone(), VarInfo::new(inner_t.clone(), Origin::LocalOwned));
+                    }
+                    let mut blk_ret = Ty::Unit;
+                    let len = blk.body.len();
+                    for (idx, s) in blk.body.iter().enumerate() {
+                        if idx + 1 == len {
+                            if let StmtKind::Expr(e) = &s.kind {
+                                let (t, _) = self.check_expr(e, &mut inner, ctx);
+                                blk_ret = t;
+                                continue;
+                            }
+                        }
+                        self.check_stmt(s, &mut inner, ctx, false);
+                    }
+                    Self::propagate_moves(env, &inner);
+                    Self::propagate_unnarrowings(env, &inner);
+                    locked_block_ret_ty = Some(blk_ret);
+                } else {
+                    let mut inner = env.clone();
+                    for p in &blk.params {
+                        inner.insert(p.clone(), VarInfo::new(Ty::Unknown, Origin::Param));
+                    }
+                    let blk_ctx = FnCtx {
+                        in_loop: true,
+                        ..ctx.clone()
+                    };
+                    for s in &blk.body {
+                        self.check_stmt(s, &mut inner, &blk_ctx, false);
+                    }
+                    self.check_loop_moved_outer_vars(env, &inner, &blk.body);
+                    Self::propagate_moves(env, &inner);
+                    Self::propagate_unnarrowings(env, &inner);
                 }
-                self.check_loop_moved_outer_vars(env, &inner, &blk.body);
-                Self::propagate_moves(env, &inner);
-                Self::propagate_unnarrowings(env, &inner);
             }
         }
 
-        let ret_ty = match &callee.kind {
+        let ret_ty = if let Some(lret) = locked_block_ret_ty {
+            lret
+        } else {
+            match &callee.kind {
             ExprKind::Ident(name) => {
                 if let Some(sig) = &call_sig {
-                    if generic_subst.is_empty() {
+                    let base_ret = if generic_subst.is_empty() {
                         sig.ret.clone()
                     } else {
                         sig.ret.subst(&generic_subst)
+                    };
+                    if sig.is_async {
+                        Ty::Task(Box::new(base_ret))
+                    } else {
+                        base_ret
                     }
                 } else if let Some(st) = self.structs.get(name) {
                     Ty::Struct {
@@ -967,6 +1038,7 @@ impl Checker {
                     callee_ty.subst(&generic_subst)
                 }
             }
+        }
         };
 
         let res_origin = if ret_ty.is_copy() && !ret_ty.is_view() {
@@ -1196,6 +1268,511 @@ impl Checker {
         }
     }
 
+    fn is_thread_safe_sync_ty(ty: &Ty) -> bool {
+        match ty.base_ty() {
+            Ty::Struct { name, .. } => {
+                let base = name.split('[').next().unwrap_or(name.as_str());
+                matches!(
+                    base,
+                    "AtomicI64"
+                        | "AtomicU64"
+                        | "AtomicI32"
+                        | "AtomicU32"
+                        | "AtomicBool"
+                        | "AtomicU128"
+                        | "Mutex"
+                        | "MutexI64"
+                        | "RwLock"
+                        | "Condvar"
+                        | "Barrier"
+                        | "OnceFlag"
+                        | "Semaphore"
+                        | "Locked"
+                        | "OnceCell"
+                        | "Channel"
+                        | "ChannelI64"
+                        | "ChannelStr"
+                        | "SpscRingI64"
+                        | "CancelToken"
+                        | "PollSet"
+                        | "TimerQueue"
+                        | "Pipe"
+                        | "TcpListener"
+                        | "TcpStream"
+                        | "UdpSocket"
+                        | "UnixListener"
+                        | "UnixStream"
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn collect_mutated_idents_in_stmts(stmts: &[Stmt], out: &mut Vec<(String, Span)>) {
+        for s in stmts {
+            Self::collect_mutated_idents_in_stmt(s, out);
+        }
+    }
+
+    fn collect_mutated_idents_in_if_cond(cond: &IfCond, out: &mut Vec<(String, Span)>) {
+        match cond {
+            IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                Self::collect_mutated_idents_in_expr(e, out);
+            }
+        }
+    }
+
+    fn collect_read_idents_in_if_cond(cond: &IfCond, out: &mut HashSet<String>) {
+        match cond {
+            IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                Self::collect_read_idents_in_expr(e, out);
+            }
+        }
+    }
+
+    fn collect_mutated_idents_in_stmt(stmt: &Stmt, out: &mut Vec<(String, Span)>) {
+        match &stmt.kind {
+            StmtKind::Assign { target, value, .. } => {
+                match target {
+                    AssignTarget::Expr(e) => {
+                        if let Some(root) = Self::extract_root_ident(e) {
+                            out.push((root.to_string(), e.span));
+                        }
+                    }
+                    AssignTarget::Multi(targets) => {
+                        for e in targets {
+                            if let Some(root) = Self::extract_root_ident(e) {
+                                out.push((root.to_string(), e.span));
+                            }
+                        }
+                    }
+                    AssignTarget::Tuple(names) => {
+                        for n in names {
+                            out.push((n.clone(), stmt.span));
+                        }
+                    }
+                    AssignTarget::StructFields(fields) => {
+                        for (_, binding) in fields {
+                            out.push((binding.clone(), stmt.span));
+                        }
+                    }
+                }
+                Self::collect_mutated_idents_in_expr(value, out);
+            }
+            StmtKind::Expr(e) | StmtKind::Return { value: Some(e), .. } => {
+                Self::collect_mutated_idents_in_expr(e, out);
+            }
+            StmtKind::TypedLet { value, .. } => {
+                Self::collect_mutated_idents_in_expr(value, out);
+            }
+            StmtKind::While { cond, body, .. } => {
+                Self::collect_mutated_idents_in_expr(cond, out);
+                Self::collect_mutated_idents_in_stmts(body, out);
+            }
+            StmtKind::For { iter, body, .. } => {
+                Self::collect_mutated_idents_in_expr(iter, out);
+                Self::collect_mutated_idents_in_stmts(body, out);
+            }
+            StmtKind::Defer(body) => Self::collect_mutated_idents_in_stmts(body, out),
+            _ => {}
+        }
+    }
+
+    fn collect_mutated_idents_in_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
+        match &expr.kind {
+            ExprKind::Call {
+                callee,
+                args,
+                block,
+                ..
+            } => {
+                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if field.ends_with('!') {
+                        if let Some(root) = Self::extract_root_ident(base) {
+                            out.push((root.to_string(), expr.span));
+                        }
+                    }
+                    Self::collect_mutated_idents_in_expr(base, out);
+                } else {
+                    Self::collect_mutated_idents_in_expr(callee, out);
+                }
+                for a in args {
+                    if let ExprKind::Unary {
+                        op: UnaryOp::Mut,
+                        expr: inner,
+                    } = &a.value.kind
+                    {
+                        if let Some(root) = Self::extract_root_ident(inner) {
+                            out.push((root.to_string(), a.span));
+                        }
+                    }
+                    Self::collect_mutated_idents_in_expr(&a.value, out);
+                }
+                if let Some(blk) = block {
+                    Self::collect_mutated_idents_in_stmts(&blk.body, out);
+                }
+            }
+            ExprKind::Binary { left, op, right } => {
+                if matches!(op, BinOp::Shl) {
+                    if let Some(root) = Self::extract_root_ident(left) {
+                        out.push((root.to_string(), expr.span));
+                    }
+                }
+                Self::collect_mutated_idents_in_expr(left, out);
+                Self::collect_mutated_idents_in_expr(right, out);
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                elsifs,
+                else_branch,
+            } => {
+                Self::collect_mutated_idents_in_if_cond(cond, out);
+                Self::collect_mutated_idents_in_stmts(then_branch, out);
+                for (ec, eb) in elsifs {
+                    Self::collect_mutated_idents_in_if_cond(ec, out);
+                    Self::collect_mutated_idents_in_stmts(eb, out);
+                }
+                if let Some(eb) = else_branch {
+                    Self::collect_mutated_idents_in_stmts(eb, out);
+                }
+            }
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
+                Self::collect_mutated_idents_in_expr(scrutinee, out);
+                for arm in arms {
+                    Self::collect_mutated_idents_in_stmts(&arm.body, out);
+                }
+            }
+            ExprKind::TrustedBlock { body: stmts, .. }
+            | ExprKind::SaturatingBlock { body: stmts } => {
+                Self::collect_mutated_idents_in_stmts(stmts, out);
+            }
+            ExprKind::Unary { expr: e, .. } | ExprKind::FieldAccess { base: e, .. } => {
+                Self::collect_mutated_idents_in_expr(e, out);
+            }
+            ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
+                for e in es {
+                    Self::collect_mutated_idents_in_expr(e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_read_idents_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Expr(e) | StmtKind::Return { value: Some(e), .. } => {
+                    Self::collect_read_idents_in_expr(e, out);
+                }
+                StmtKind::TypedLet { value, .. } => Self::collect_read_idents_in_expr(value, out),
+                StmtKind::Assign { target, value, .. } => {
+                    if let AssignTarget::Expr(e) = target {
+                        Self::collect_read_idents_in_expr(e, out);
+                    }
+                    Self::collect_read_idents_in_expr(value, out);
+                }
+                StmtKind::While { cond, body, .. } => {
+                    Self::collect_read_idents_in_expr(cond, out);
+                    Self::collect_read_idents_in_stmts(body, out);
+                }
+                StmtKind::For { iter, body, .. } => {
+                    Self::collect_read_idents_in_expr(iter, out);
+                    Self::collect_read_idents_in_stmts(body, out);
+                }
+                StmtKind::Defer(body) => Self::collect_read_idents_in_stmts(body, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_read_idents_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+        match &expr.kind {
+            ExprKind::Ident(n) => {
+                out.insert(n.clone());
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                block,
+                ..
+            } => {
+                Self::collect_read_idents_in_expr(callee, out);
+                for a in args {
+                    Self::collect_read_idents_in_expr(&a.value, out);
+                }
+                if let Some(blk) = block {
+                    Self::collect_read_idents_in_stmts(&blk.body, out);
+                }
+            }
+            ExprKind::FieldAccess { base, .. } | ExprKind::Unary { expr: base, .. } => {
+                Self::collect_read_idents_in_expr(base, out);
+            }
+            ExprKind::Binary {
+                left: lhs,
+                right: rhs,
+                ..
+            }
+            | ExprKind::Index {
+                base: lhs,
+                index: rhs,
+            } => {
+                Self::collect_read_idents_in_expr(lhs, out);
+                Self::collect_read_idents_in_expr(rhs, out);
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                elsifs,
+                else_branch,
+            } => {
+                Self::collect_read_idents_in_if_cond(cond, out);
+                Self::collect_read_idents_in_stmts(then_branch, out);
+                for (ec, eb) in elsifs {
+                    Self::collect_read_idents_in_if_cond(ec, out);
+                    Self::collect_read_idents_in_stmts(eb, out);
+                }
+                if let Some(eb) = else_branch {
+                    Self::collect_read_idents_in_stmts(eb, out);
+                }
+            }
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
+                Self::collect_read_idents_in_expr(scrutinee, out);
+                for arm in arms {
+                    Self::collect_read_idents_in_stmts(&arm.body, out);
+                }
+            }
+            ExprKind::InterpolatedString(parts) => {
+                for p in parts {
+                    if let StringPart::Expr(e) = p {
+                        Self::collect_read_idents_in_expr(e, out);
+                    }
+                }
+            }
+            ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
+                for e in es {
+                    Self::collect_read_idents_in_expr(e, out);
+                }
+            }
+            ExprKind::TrustedBlock { body: stmts, .. }
+            | ExprKind::SaturatingBlock { body: stmts } => {
+                Self::collect_read_idents_in_stmts(stmts, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_spawn_call<'a>(expr: &'a Expr, scope_var: &str) -> Option<(&'a [Arg], &'a Block)> {
+        if let ExprKind::Call {
+            callee,
+            args,
+            block: Some(blk),
+            ..
+        } = &expr.kind
+        {
+            if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                if field == "spawn" {
+                    if let ExprKind::Ident(b) = &base.kind {
+                        if b == scope_var {
+                            return Some((args.as_slice(), blk));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn check_task_scope_block(
+        &mut self,
+        blk: &Block,
+        env: &mut HashMap<String, VarInfo>,
+        ctx: &FnCtx,
+    ) {
+        let scope_var = blk.params.first().cloned().unwrap_or_default();
+        let mut inner = env.clone();
+        for p in &blk.params {
+            inner.insert(p.clone(), VarInfo::new(Ty::Unknown, Origin::Param));
+        }
+        let mut borrowed_by_spawn: HashSet<String> = HashSet::new();
+        let mut spawned_handles: HashMap<String, Span> = HashMap::new();
+        let mut used_handles: HashSet<String> = HashSet::new();
+
+        for stmt in &blk.body {
+            let spawn_info: Option<(Option<String>, &[Arg], &Block, Span)> = match &stmt.kind {
+                StmtKind::Assign {
+                    target: AssignTarget::Expr(lhs_expr),
+                    value,
+                    ..
+                } => {
+                    if let ExprKind::Ident(lhs) = &lhs_expr.kind {
+                        Self::extract_spawn_call(value, &scope_var)
+                            .map(|(a, b)| (Some(lhs.clone()), a, b, stmt.span))
+                    } else {
+                        None
+                    }
+                }
+                StmtKind::TypedLet { name, value, .. } => {
+                    Self::extract_spawn_call(value, &scope_var)
+                        .map(|(a, b)| (Some(name.clone()), a, b, stmt.span))
+                }
+                StmtKind::Expr(e) => Self::extract_spawn_call(e, &scope_var)
+                    .map(|(a, b)| (None, a, b, stmt.span)),
+                _ => None,
+            };
+
+            if let Some((lhs_name, spawn_args, spawn_blk, sp_span)) = spawn_info {
+                let mut spawn_env = inner.clone();
+                let mut moved_params: HashSet<String> = HashSet::new();
+                for (idx, a) in spawn_args.iter().enumerate() {
+                    let (inner_expr, is_take) = match &a.value.kind {
+                        ExprKind::Unary {
+                            op: UnaryOp::Take,
+                            expr: inner_e,
+                        } => (inner_e.as_ref(), true),
+                        _ => (&a.value, false),
+                    };
+                    let (aty, _) = self.check_expr(inner_expr, &mut inner, ctx);
+                    if is_take {
+                        if let ExprKind::Ident(src_name) = &inner_expr.kind {
+                            if let Some(vi) = inner.get_mut(src_name) {
+                                if !vi.ty.is_copy() {
+                                    vi.moved = true;
+                                    vi.moved_span = Some(a.span);
+                                }
+                            }
+                        }
+                    }
+                    let pname = spawn_blk
+                        .params
+                        .get(idx)
+                        .cloned()
+                        .or_else(|| match &inner_expr.kind {
+                            ExprKind::Ident(id) => Some(id.clone()),
+                            _ => None,
+                        });
+                    if let Some(pn) = pname {
+                        moved_params.insert(pn.clone());
+                        spawn_env.insert(pn, VarInfo::new(aty, Origin::LocalOwned));
+                    }
+                }
+
+                // Forbid mutating outer non-sync locals inside `s.spawn`
+                let mut mutated = Vec::new();
+                Self::collect_mutated_idents_in_stmts(&spawn_blk.body, &mut mutated);
+                let mut reported: HashSet<String> = HashSet::new();
+                for (mname, mspan) in mutated {
+                    if moved_params.contains(&mname) || mname == scope_var {
+                        continue;
+                    }
+                    if let Some(vi) = inner.get(&mname) {
+                        if !Self::is_thread_safe_sync_ty(&vi.ty) && reported.insert(mname.clone()) {
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot mutate captured local `{mname}` inside `task_scope` spawn (potential data race)"
+                                    ),
+                                    mspan,
+                                )
+                                .with_code("M0010")
+                                .with_label(format!("`{mname}` is borrowed from the enclosing scope"))
+                                .with_help(format!(
+                                    "transfer ownership via `{scope_var}.spawn(take {mname}) do |mut {mname}| ... end`, or wrap shared mutable state in `Locked[T]`, `Atomic*`, or `Channel[T]`"
+                                )),
+                            );
+                        }
+                    }
+                }
+
+                // Record non-sync outer locals captured by this spawn
+                let mut reads = HashSet::new();
+                Self::collect_read_idents_in_stmts(&spawn_blk.body, &mut reads);
+                for r in reads {
+                    if moved_params.contains(&r) || r == scope_var {
+                        continue;
+                    }
+                    if let Some(vi) = inner.get(&r) {
+                        if !Self::is_thread_safe_sync_ty(&vi.ty) && !vi.ty.is_copy() {
+                            borrowed_by_spawn.insert(r);
+                        }
+                    }
+                }
+
+                let spawn_ctx = FnCtx {
+                    in_loop: false,
+                    ..ctx.clone()
+                };
+                for bs in &spawn_blk.body {
+                    self.check_stmt(bs, &mut spawn_env, &spawn_ctx, false);
+                }
+
+                if let Some(hname) = lhs_name {
+                    inner.insert(hname.clone(), VarInfo::new(Ty::Unknown, Origin::LocalOwned));
+                    if !hname.starts_with('_') {
+                        spawned_handles.insert(hname, sp_span);
+                    }
+                }
+                continue;
+            }
+
+            // Forbid mutating any local borrowed by an active spawn in the parent body
+            let mut parent_muts = Vec::new();
+            Self::collect_mutated_idents_in_stmt(stmt, &mut parent_muts);
+            for (mname, mspan) in parent_muts {
+                if borrowed_by_spawn.contains(&mname) {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "cannot mutate local `{mname}` while borrowed by an active `task_scope` task"
+                            ),
+                            mspan,
+                        )
+                        .with_code("M0010")
+                        .with_label(format!("`{mname}` is concurrently read by a spawned task"))
+                        .with_help(
+                            "wait until `task_scope` finishes before mutating, or use `Locked[T]`",
+                        ),
+                    );
+                }
+            }
+
+            let mut stmt_reads = HashSet::new();
+            Self::collect_read_idents_in_stmts(std::slice::from_ref(stmt), &mut stmt_reads);
+            for r in stmt_reads {
+                if spawned_handles.contains_key(&r) {
+                    used_handles.insert(r);
+                }
+            }
+
+            self.check_stmt(stmt, &mut inner, ctx, false);
+        }
+
+        for (hname, hspan) in spawned_handles {
+            if !used_handles.contains(&hname) {
+                self.warnings.push(
+                    Diagnostic::warning(
+                        format!(
+                            "unused task handle `{hname}` in `task_scope` (auto-joined on scope exit; return value discarded)"
+                        ),
+                        hspan,
+                    )
+                    .with_code("W0001")
+                    .with_label("never joined")
+                    .with_help(format!(
+                        "call `{hname}.join` to retrieve the result, or rename to `_{hname}` if fire-and-forget is intentional"
+                    )),
+                );
+            }
+        }
+
+        Self::propagate_moves(env, &inner);
+        Self::propagate_unnarrowings(env, &inner);
+    }
+
     pub(crate) fn builtin_sig(name: &str, params: Vec<(&str, Ty)>, ret: Ty) -> FnSig {
         let n = params.len();
         FnSig {
@@ -1210,6 +1787,7 @@ impl Checker {
             is_verified: false,
             is_total: false,
             is_view: false,
+            is_async: false,
             is_trusted: false,
             requires_caller_trusted: false,
             is_extern: false,

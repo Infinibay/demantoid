@@ -106,12 +106,12 @@ def test_array
   assert array.max(empty_i).none?
 
   xs = [5, 2, 9, 2, 7, 5, 1]
-  assert array.min(xs).unwrap == 1
-  assert array.max(xs).unwrap == 9
+  assert array.min(xs).unwrap_or(-1) == 1
+  assert array.max(xs).unwrap_or(-1) == 9
   assert array.product_i64([2, 3, 4, 5]) == 120
   assert array.contains?(xs, 9)
   assert !array.contains?(xs, 42)
-  assert array.index_of(xs, 9).unwrap == 2
+  assert array.index_of(xs, 9).unwrap_or(-1) == 2
   assert array.index_of(xs, 99).none?
 
   taken = array.take(xs, 3)
@@ -135,7 +135,7 @@ def test_array
   strs.push!("ruby")
   strs.push!("lean")
   assert array.contains?(strs, "lean")
-  assert array.index_of(strs, "rust").unwrap == 1
+  assert array.index_of(strs, "rust").unwrap_or(-1) == 1
   assert array.index_of(strs, "go").none?
   us = array.uniq(strs)
   assert array.join(us, " | ") == "ruby | rust | lean"
@@ -144,8 +144,8 @@ def test_array
   assert math.approx_eq?(array.sum_f64(fs), 10.0, 0.000001)
   ls = array.linspace(0.0, 1.0, 5)
   assert ls.size.to_int == 5
-  assert math.approx_eq?(array.min(ls).unwrap, 0.0, 0.000001)
-  assert math.approx_eq?(array.max(ls).unwrap, 1.0, 0.000001)
+  assert math.approx_eq?(array.min(ls).unwrap_or(-1.0), 0.0, 0.000001)
+  assert math.approx_eq?(array.max(ls).unwrap_or(-1.0), 1.0, 0.000001)
   assert math.approx_eq?(ls[2], 0.5, 0.000001)
 
   puts "      std.col.array PASS"
@@ -157,7 +157,7 @@ def test_csv_and_stats
   # Multiline RFC 4180 CSV with quoted embedded newlines, commas & escaped quotes
   csv_doc = "id,label,x,y,note\n1,\"alpha, 1\",1.0,3.5,\"Line 1\nLine 2\"\n2,beta,2.0,6.0,\"Quoted \"\"ok\"\"\"\n3,gamma,3.0,8.5,plain\n4,delta,4.0,11.0,plain\n5,epsilon,5.0,13.5,last\n"
 
-  rows = csv.parse_rows(csv_doc).unwrap
+  rows = csv.parse_rows(csv_doc) or return 1
   assert rows.size.to_int == 6
   assert csv.row_count(csv_doc) == 6
 
@@ -168,11 +168,11 @@ def test_csv_and_stats
   assert hdrs[4] == "note"
 
   # Lookups
-  assert csv.cell(csv_doc, 1, 1).unwrap == "alpha, 1"
-  assert csv.cell(csv_doc, 1, 4).unwrap == "Line 1\nLine 2"
-  assert csv.get_by_header(csv_doc, 0, "note").unwrap == "Line 1\nLine 2"
-  assert csv.get_by_header(csv_doc, 1, "note").unwrap == "Quoted \"ok\""
-  assert csv.get_by_header(csv_doc, 4, "label").unwrap == "epsilon"
+  assert csv.cell(csv_doc, 1, 1).unwrap_or("") == "alpha, 1"
+  assert csv.cell(csv_doc, 1, 4).unwrap_or("") == "Line 1\nLine 2"
+  assert csv.get_by_header(csv_doc, 0, "note").unwrap_or("") == "Line 1\nLine 2"
+  assert csv.get_by_header(csv_doc, 1, "note").unwrap_or("") == "Quoted \"ok\""
+  assert csv.get_by_header(csv_doc, 4, "label").unwrap_or("") == "epsilon"
 
   # Typed column extraction
   ids = csv.column_i64(csv_doc, "id")
@@ -196,8 +196,8 @@ def test_csv_and_stats
   cb.row!(r1)
   built = cb.build!
   assert csv.row_count(built) == 2
-  assert csv.get_by_header(built, 0, "name").unwrap == "Ada, Lovelace"
-  assert csv.get_by_header(built, 0, "bio").unwrap == "First \"programmer\"\n1843"
+  assert csv.get_by_header(built, 0, "name").unwrap_or("") == "Ada, Lovelace"
+  assert csv.get_by_header(built, 0, "bio").unwrap_or("") == "First \"programmer\"\n1843"
   assert csv.join_row_with(r0, ";") == "name;bio"
   assert csv.quote("plain") == "plain"
   assert csv.quote("a,b") == "\"a,b\""
@@ -337,7 +337,7 @@ def test_algo
 
   # Binary search, lower_bound, upper_bound, dedup!
   s = [1, 2, 2, 2, 5, 7, 7, 10]
-  assert algo.binary_search(s, 5).unwrap == 4
+  assert algo.binary_search(s, 5).unwrap_or(-1) == 4
   assert algo.binary_search(s, 6).none?
   assert algo.lower_bound(s, 2) == 1
   assert algo.upper_bound(s, 2) == 4
@@ -409,7 +409,7 @@ def test_linalg
   # Dense Matrix operations
   a = Matrix.from_data(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
   b = Matrix.from_data(3, 2, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
-  c = linalg.matmul(a, b).unwrap
+  c = linalg.matmul(a, b) or return 1
   assert c.rows == 2 && c.cols == 2
   assert math.approx_eq?(c.get(0, 0), 58.0, 0.000001)
   assert math.approx_eq?(c.get(0, 1), 64.0, 0.000001)
@@ -421,7 +421,7 @@ def test_linalg
   # Identity multiplication: A * I3 == A
   eye3 = Matrix.identity(3)
   assert math.approx_eq?(eye3.trace, 3.0, 0.000001)
-  ai = linalg.matmul(a, eye3).unwrap
+  ai = linalg.matmul(a, eye3) or return 1
   assert math.approx_eq?(ai.get(0, 2), 3.0, 0.000001)
   assert math.approx_eq?(ai.get(1, 0), 4.0, 0.000001)
 
@@ -431,7 +431,7 @@ def test_linalg
   assert math.approx_eq?(at.get(2, 0), 3.0, 0.000001)
   assert math.approx_eq?(at.get(1, 1), 5.0, 0.000001)
 
-  mv = linalg.matvec(a, [1.0, 0.0, -1.0]).unwrap
+  mv = linalg.matvec(a, [1.0, 0.0, -1.0]) or return 1
   assert math.approx_eq?(mv[0], -2.0, 0.000001)
   assert math.approx_eq?(mv[1], -2.0, 0.000001)
 
@@ -439,7 +439,7 @@ def test_linalg
   m2.set!(0, 0, 3.0)
   m2.set!(1, 1, 4.0)
   assert math.approx_eq?(m2.frobenius_norm, 5.0, 0.000001)
-  m2_sum = m2.add(m2.scale(2.0)).unwrap
+  m2_sum = m2.add(m2.scale(2.0)) or return 1
   assert math.approx_eq?(m2_sum.get(0, 0), 9.0, 0.000001)
   assert math.approx_eq?(m2_sum.get(1, 1), 12.0, 0.000001)
 

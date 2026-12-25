@@ -633,12 +633,12 @@ def main -> Int64
   assert endian.read_be_i64(raw, 16_u64) == -42
 
   rd = ByteReader.from_bytes(raw)
-  assert rd.try_read_be_u16!.unwrap == 0x1234_u16
-  assert rd.try_read_le_u16!.unwrap == 0x1234_u16
-  assert rd.try_read_be_u32!.unwrap == 0xDEADBEEF_u32
-  assert rd.try_read_le_u64!.unwrap == 0x0102030405060708_u64
-  assert rd.try_read_be_i64!.unwrap == -42
-  assert rd.try_read_varint!.unwrap == 300_u64
+  assert (rd.try_read_be_u16! ?? 0_u16) == 0x1234_u16
+  assert (rd.try_read_le_u16! ?? 0_u16) == 0x1234_u16
+  assert (rd.try_read_be_u32! ?? 0_u32) == 0xDEADBEEF_u32
+  assert (rd.try_read_le_u64! ?? 0_u64) == 0x0102030405060708_u64
+  assert (rd.try_read_be_i64! ?? 0) == -42
+  assert (rd.try_read_varint! ?? 0_u64) == 300_u64
   assert rd.eof?
 
   puts "ENDIAN_OK"
@@ -735,19 +735,19 @@ def main -> Int64
 
   # FixedPool64
   fp = FixedPool64.new
-  s0 = fp.alloc!(111).unwrap
-  s1 = fp.alloc!(222).unwrap
-  assert fp.used_count == 2_u64 && fp.get(s0).unwrap == 111 && fp.get(s1).unwrap == 222
-  assert fp.set!(s0, 333) && fp.get(s0).unwrap == 333
+  s0 = fp.alloc!(111) or return 1
+  s1 = fp.alloc!(222) or return 1
+  assert fp.used_count == 2_u64 && (fp.get(s0) ?? 0) == 111 && (fp.get(s1) ?? 0) == 222
+  assert fp.set!(s0, 333) && (fp.get(s0) ?? 0) == 333
   assert fp.free!(s0) && !fp.is_allocated?(s0) && fp.used_count == 1_u64
   _ = fp.clear_secure!
   assert fp.empty?
 
   # BumpArena256
   arena = BumpArena256.new
-  off1 = arena.alloc_aligned!(16_u64, 8_u64).unwrap
+  off1 = arena.alloc_aligned!(16_u64, 8_u64) or return 1
   assert arena.write_byte!(off1, 0xAB_u8)
-  assert arena.read_byte(off1).unwrap == 0xAB_u8
+  assert (arena.read_byte(off1) ?? 0_u8) == 0xAB_u8
   _ = arena.reset_secure!
   assert arena.used == 0_u64
 
@@ -911,7 +911,7 @@ def main -> Int64
   assert arr.size == 10_u64 && arr[0] == 1 && arr[9] == 10
 
   ai = iter.array_iter(arr)
-  assert ai.first.unwrap == 1
+  assert (ai.first ?? 0) == 1
   ai.reset!
   assert ai.count == 10
   ai.reset!
@@ -923,7 +923,7 @@ def main -> Int64
   ai.reset!
   assert ai.none? { |x| x < 0 }
   ai.reset!
-  assert ai.find { |x| x * x > 40 }.unwrap == 7
+  assert (ai.find { |x| x * x > 40 } ?? 0) == 7
 
   ai.reset!
   evens = ai.select { |x| x % 2 == 0 }
@@ -952,9 +952,9 @@ def main -> Int64
   assert after7.size == 3_u64 && after7[0] == 8
 
   ai.reset!
-  min_v = ai.min_by { |x| (x - 6) * (x - 6) }.unwrap
+  min_v = ai.min_by { |x| (x - 6) * (x - 6) } or return 1
   ai.reset!
-  max_v = ai.max_by { |x| x }.unwrap
+  max_v = ai.max_by { |x| x } or return 1
   assert min_v == 6 && max_v == 10
 
   ai.reset!
@@ -995,9 +995,8 @@ def main -> Int64
   z = iter.zip_iter(iter.range_iter(1, 5), iter.range_iter(10, 14))
   z_sum = 0
   while true
-    nxt = z.next!
-    break if nxt.none?
-    a, b = nxt.unwrap
+    nxt_v = z.next! or break
+    a, b = nxt_v
     z_sum += a * b
   end
   # 1*10 + 2*11 + 3*12 + 4*13 = 10 + 22 + 36 + 52 = 120
@@ -1007,9 +1006,8 @@ def main -> Int64
   en = iter.enumerate_iter(iter.range_iter(100, 104))
   e_sum = 0
   while true
-    nxt = en.next!
-    break if nxt.none?
-    idx, val = nxt.unwrap
+    nxt_v = en.next! or break
+    idx, val = nxt_v
     e_sum += idx + val
   end
   # (0+100) + (1+101) + (2+102) + (3+103) = 412
@@ -1039,45 +1037,46 @@ def main -> Int64
   m.set!("beta".to_string, 20)
   m.set!("gamma".to_string, 30)
   assert m.size == 3 && m.has?("beta".to_string)
-  assert m.get("beta".to_string).unwrap == 20
+  assert (m.get("beta".to_string) ?? 0) == 20
   assert m.get_or("missing".to_string, -1) == -1
 
   # Update existing key
   m.set!("beta".to_string, 25)
-  assert m.get("beta".to_string).unwrap == 25 && m.size == 3
+  assert (m.get("beta".to_string) ?? 0) == 25 && m.size == 3
 
   # Iterate via .iter and sum values
   it = m.iter
   val_sum = 0
   while true
-    nxt = it.next!
-    break if nxt.none?
-    _k, v = nxt.unwrap
+    nxt_v = it.next! or break
+    _k, v = nxt_v
     val_sum += v
   end
   assert val_sum == 65
 
   # Delete
   removed = m.delete!("alpha".to_string)
-  assert removed.unwrap == 10 && !m.has?("alpha".to_string) && m.size == 2
+  assert (removed ?? 0) == 10 && !m.has?("alpha".to_string) && m.size == 2
 
   # tally
   words = ["a".to_string, "b".to_string, "a".to_string, "c".to_string, "a".to_string, "b".to_string]
   counts = map.tally(words)
-  assert counts.get("a".to_string).unwrap == 3
-  assert counts.get("b".to_string).unwrap == 2
-  assert counts.get("c".to_string).unwrap == 1
+  assert (counts.get("a".to_string) ?? 0) == 3
+  assert (counts.get("b".to_string) ?? 0) == 2
+  assert (counts.get("c".to_string) ?? 0) == 1
 
   # group_by parity
   nums = [1, 2, 3, 4, 5, 6]
   grouped = map.group_by(nums) { |n| n % 2 }
-  assert grouped.get(0).unwrap.size == 3_u64
-  assert grouped.get(1).unwrap.size == 3_u64
+  g0 = grouped.get(0) or return 1
+  g1 = grouped.get(1) or return 1
+  assert g0.size == 3_u64
+  assert g1.size == 3_u64
 
   m.clear!
   assert m.empty?
 
-  puts "MAP_OK:#{val_sum}:#{counts.get("a".to_string).unwrap}"
+  puts "MAP_OK:#{val_sum}:#{counts.get("a".to_string) ?? 0}"
   0
 end
 "#,
@@ -1147,13 +1146,13 @@ def main -> Int64
   d.push_front!(10)
   d.push_front!(5)
   assert d.size == 4
-  assert d.front.unwrap == 5 && d.back.unwrap == 30
-  assert d.get(1).unwrap == 10 && d.get(2).unwrap == 20
+  assert (d.front ?? 0) == 5 && (d.back ?? 0) == 30
+  assert (d.get(1) ?? 0) == 10 && (d.get(2) ?? 0) == 20
 
   dsum = d.reduce(0) { |acc, x| acc + x }
   assert dsum == 65
-  assert d.pop_front!.unwrap == 5
-  assert d.pop_back!.unwrap == 30
+  assert (d.pop_front! ?? 0) == 5
+  assert (d.pop_back! ?? 0) == 30
   assert d.size == 2
 
   # BinaryHeap pops in monotonic order
@@ -1164,11 +1163,11 @@ def main -> Int64
   h.push!(15)
   h.push!(3)
   assert h.size == 5
-  first = h.pop!.unwrap
-  second = h.pop!.unwrap
-  third = h.pop!.unwrap
-  fourth = h.pop!.unwrap
-  fifth = h.pop!.unwrap
+  first = h.pop! or return 1
+  second = h.pop! or return 1
+  third = h.pop! or return 1
+  fourth = h.pop! or return 1
+  fifth = h.pop! or return 1
   assert h.empty?
   # Support either max-heap or min-heap ordering while verifying strict monotonicity & exact multiset
   is_desc = first == 99 && second == 42 && third == 15 && fourth == 7 && fifth == 3
@@ -1199,7 +1198,7 @@ def main -> Int64
   lru.put!("b".to_string, 2)
   assert lru.size == 2
   # Access "a" so "b" becomes LRU
-  assert lru.get!("a".to_string).unwrap == 1
+  assert (lru.get!("a".to_string) ?? 0) == 1
   lru.put!("c".to_string, 3)
   assert lru.size == 2
   assert lru.has?("a".to_string) && lru.has?("c".to_string) && !lru.has?("b".to_string)
@@ -1250,12 +1249,12 @@ import std.col.array
 
 def main -> Int64
   nums = [1, 2, 3, 4, 5]
-  assert array.first(nums).unwrap == 1
-  assert array.last(nums).unwrap == 5
-  assert array.min(nums).unwrap == 1
-  assert array.max(nums).unwrap == 5
+  assert (array.first(nums) ?? 0) == 1
+  assert (array.last(nums) ?? 0) == 5
+  assert (array.min(nums) ?? 0) == 1
+  assert (array.max(nums) ?? 0) == 5
   assert array.contains?(nums, 3) && !array.contains?(nums, 9)
-  assert array.index_of(nums, 4).unwrap == 3
+  assert (array.index_of(nums, 4) ?? -1) == 3
   assert array.sum_i64(nums) == 15
   assert array.product_i64(nums) == 120
 
@@ -1308,7 +1307,7 @@ def main -> Int64
   assert algo.sorted?(arr)
   assert arr[0] == 1 && arr[8] == 9
 
-  assert algo.binary_search(arr, 7).unwrap == 6
+  assert (algo.binary_search(arr, 7) ?? -1) == 6
   assert algo.binary_search(arr, 4).none?
   assert algo.lower_bound(arr, 2) == 1
   assert algo.upper_bound(arr, 2) == 4
@@ -1355,7 +1354,7 @@ def main -> Int64
   assert exc.size == 10 && exc.contains?(5) && !exc.contains?(15)
   assert inc.overlap?(exc)
 
-  ov = range.intersect(inc, exc).unwrap
+  ov = range.intersect(inc, exc) or return 1
   assert ov.size == 6 && ov.contains?(5) && ov.contains?(10)
 
   stepped = inc.step_array(3)
@@ -1408,8 +1407,8 @@ def main -> Int64
   assert string.replace("foo bar foo", "foo", "baz") == "baz bar baz"
   assert string.replace_first("foo bar foo", "foo", "baz") == "baz bar foo"
 
-  assert string.index_of("abcdef", "cd").unwrap == 2
-  assert string.rindex_of("ababa", "ba").unwrap == 3
+  assert (string.index_of("abcdef", "cd") ?? -1) == 2
+  assert (string.rindex_of("ababa", "ba") ?? -1) == 3
   assert string.count_substr("banana", "an") == 2
   assert string.repeat("ab", 3) == "ababab"
   assert string.reverse("demantoid") == "diotnamed"
@@ -1458,10 +1457,11 @@ def main -> Int64
   rebuilt = unicode.from_codepoints(cps)
   assert rebuilt == s
 
-  cp, step = unicode.decode_at(s, 3).unwrap
+  dec_pair = unicode.decode_at(s, 3) or return 1
+  cp, step = dec_pair
   assert cp == 0x65E5 && step == 3
 
-  enc = unicode.encode_char(0x03B1).unwrap # Greek alpha
+  enc = unicode.encode_char(0x03B1) or return 1 # Greek alpha
   assert enc == "α"
   assert unicode.encode_char(0xD800).err? # surrogate rejected
 
@@ -1564,19 +1564,19 @@ import std.text.regex
 
 def main -> Int64
   # Anchors & character classes & quantifiers
-  re_id = Regex.compile("^[a-z_][a-z0-9_]*$").unwrap
+  re_id = Regex.compile("^[a-z_][a-z0-9_]*$") or return 1
   assert re_id.is_match?("hello_42")
   assert !re_id.is_match?("42_bad")
 
   # Alternation & grouping & optional quantifier
-  re_alt = Regex.compile("(cat|dog)s?").unwrap
+  re_alt = Regex.compile("(cat|dog)s?") or return 1
   assert re_alt.is_match?("cat")
   assert re_alt.is_match?("dogs")
   assert !re_alt.is_match?("bird")
 
   # find & find_all
-  re_num = Regex.compile("[0-9]+").unwrap
-  m0 = re_num.find("id=104, port=8080").unwrap
+  re_num = Regex.compile("[0-9]+") or return 1
+  m0 = re_num.find("id=104, port=8080") or return 1
   assert m0.as_str == "104" && m0.start == 3 && m0.finish == 6 && m0.len == 3
 
   all = re_num.find_all("a12 b345 c6")
@@ -1584,7 +1584,7 @@ def main -> Int64
   assert all[0].as_str == "12" && all[1].as_str == "345" && all[2].as_str == "6"
 
   # Negated class + plus
-  re_nonspace = Regex.compile("[^ ]+").unwrap
+  re_nonspace = Regex.compile("[^ ]+") or return 1
   toks = re_nonspace.find_all("one two three")
   assert toks.size == 3_u64 && toks[1].as_str == "two"
 
@@ -1605,11 +1605,11 @@ fn text_regex_replace_split_and_invalid_pattern_error() {
 import std.text.regex
 
 def main -> Int64
-  re = Regex.compile("[0-9]+").unwrap
+  re = Regex.compile("[0-9]+") or return 1
   assert re.replace("x=10, y=20", "NUM") == "x=NUM, y=20"
   assert re.replace_all("x=10, y=20", "NUM") == "x=NUM, y=NUM"
 
-  re_sep = Regex.compile("[,; ]+").unwrap
+  re_sep = Regex.compile("[,; ]+") or return 1
   parts = re_sep.split("a, b;  c")
   assert parts.size == 3_u64 && parts[0] == "a" && parts[1] == "b" && parts[2] == "c"
 
@@ -1679,24 +1679,24 @@ def main -> Int64
   assert cur.len == 17 && cur.position == 17 && cur.eof?
 
   # Seek back to start and read exact 5 bytes
-  assert cur.seek!(SeekFrom::Start(0)).unwrap == 0
-  first5 = io.read_exact!(mut cur, 5).unwrap
+  assert cur.seek!(SeekFrom::Start(0)).unwrap_or(-1) == 0
+  first5 = io.read_exact!(mut cur, 5) or return 1
   assert first5.size == 5_u64 && first5[0] == 72_u8
 
   # Seek Current(+2) to skip ", " and read rest as string
-  assert cur.seek!(SeekFrom::Current(2)).unwrap == 7
-  rest = io.read_to_string!(mut cur).unwrap
+  assert cur.seek!(SeekFrom::Current(2)).unwrap_or(-1) == 7
+  rest = io.read_to_string!(mut cur) or return 1
   assert rest == "Demantoid!"
 
   # Seek End(-1) to inspect '!'
-  assert cur.seek!(SeekFrom::End(-1)).unwrap == 16
-  last1 = io.read_exact!(mut cur, 1).unwrap
+  assert cur.seek!(SeekFrom::End(-1)).unwrap_or(-1) == 16
+  last1 = io.read_exact!(mut cur, 1) or return 1
   assert last1[0] == 33_u8
 
   # Generic copy! from Cursor to Cursor
   cur.rewind!
   dst = Cursor.new
-  copied = io.copy!(mut cur, mut dst).unwrap
+  copied = io.copy!(mut cur, mut dst) or return 1
   assert copied == 17 && dst.to_string == "Hello, Demantoid!"
 
   puts "IO_CURSOR_OK:#{copied}:#{rest}"
@@ -1718,20 +1718,22 @@ import std.io
 def main -> Int64
   src = Cursor.from_str("line1\nline2\nline3")
   br = BufReader[Cursor].with_capacity(take src, 8)
-  lines = br.read_all_lines!.unwrap
+  lines = br.read_all_lines! or return 1
   assert lines.size == 3_u64
   assert lines[0] == "line1" && lines[1] == "line2" && lines[2] == "line3"
 
   src2 = Cursor.from_str("A:B:C")
   br2 = BufReader[Cursor].new(take src2)
-  assert br2.read_byte!.unwrap.unwrap == 65_u8
-  chunk = br2.read_until!(58_u8).unwrap.unwrap
+  b_opt = br2.read_byte! or return 1
+  assert (b_opt ?? 0_u8) == 65_u8
+  chunk_opt = br2.read_until!(58_u8) or return 1
+  chunk = chunk_opt or return 1
   assert chunk.size == 1_u64 && chunk[0] == 58_u8
 
   # BufWriter writing to Cursor
   bw = BufWriter[Cursor].with_capacity(Cursor.new, 64)
-  _ = bw.write_line!("hello").unwrap
-  _ = bw.write_str!("world").unwrap
+  assert bw.write_line!("hello").ok?
+  assert bw.write_str!("world").ok?
   assert bw.buffered == 11
   assert bw.flush!.ok?
   assert bw.buffered == 0
@@ -1757,7 +1759,7 @@ def main -> Int64
   assert bytes.eq?(b, "demantoid-bytes".as_bytes)
   assert bytes.starts_with?(b, "demantoid".as_bytes)
   assert bytes.ends_with?(b, "bytes".as_bytes)
-  assert bytes.index_of(b, 45_u8).unwrap == 9
+  assert (bytes.index_of(b, 45_u8) ?? -1) == 9
   assert bytes.count(b, 101_u8) == 2 # 'e'
   assert !bytes.hexdump(b, 8).empty?
 
@@ -1775,13 +1777,13 @@ def main -> Int64
   bb.push_varint_i64!(-4242)
   bb.push_str!("OK!")
 
-  assert bb.read_u8!.unwrap == 0x7F_u8
-  assert bb.read_be_u16!.unwrap == 0x1234_u16
-  assert bb.read_le_u32!.unwrap == 0x89ABCDEF_u32
-  assert bb.read_be_i64!.unwrap == -9999999999
-  assert bb.read_varint!.unwrap == 16384_u64
-  assert bb.read_varint_i64!.unwrap == -4242
-  assert bb.read_string!(3).unwrap == "OK!"
+  assert bb.read_u8!.unwrap_or(0_u8) == 0x7F_u8
+  assert bb.read_be_u16!.unwrap_or(0_u16) == 0x1234_u16
+  assert bb.read_le_u32!.unwrap_or(0_u32) == 0x89ABCDEF_u32
+  assert bb.read_be_i64!.unwrap_or(0) == -9999999999
+  assert bb.read_varint!.unwrap_or(0_u64) == 16384_u64
+  assert bb.read_varint_i64!.unwrap_or(0) == -4242
+  assert bb.read_string!(3).unwrap_or("") == "OK!"
   assert bb.eof?
 
   puts "IO_BYTES_OK:#{bb.len}"
@@ -1812,24 +1814,24 @@ def main -> Int64
   assert fs.write_string(f1.as_str, "hello").ok?
   assert fs.exists?(f1.as_str) && fs.is_file?(f1.as_str) && !fs.is_dir?(f1.as_str)
   assert fs.append_string(f1.as_str, " world").ok?
-  assert fs.read_string(f1.as_str).unwrap == "hello world"
+  assert fs.read_string(f1.as_str).unwrap_or("") == "hello world"
 
-  meta = fs.stat(f1.as_str).unwrap
+  meta = fs.stat(f1.as_str) or return 1
   assert meta.is_file? && meta.size == 11
 
-  copied = fs.copy_file(f1.as_str, f2.as_str).unwrap
+  copied = fs.copy_file(f1.as_str, f2.as_str) or return 1
   assert copied == 11
   assert fs.rename(f2.as_str, f3.as_str).ok?
-  assert !fs.exists?(f2.as_str) && fs.read_string(f3.as_str).unwrap == "hello world"
+  assert !fs.exists?(f2.as_str) && fs.read_string(f3.as_str).unwrap_or("") == "hello world"
 
   assert fs.write_str_atomic(f3.as_str, "atomic-v2").ok?
-  assert fs.read_string(f3.as_str).unwrap == "atomic-v2"
+  assert fs.read_string(f3.as_str).unwrap_or("") == "atomic-v2"
 
   # Direct RAII File + Seek + Truncate
-  fh = File.open_options(f1.as_str, OpenOptions.new.read(true).write(true)).unwrap
-  assert fh.seek!(SeekFrom::Start(0)).unwrap == 0
+  fh = File.open_options(f1.as_str, OpenOptions.new.read(true).write(true)) or return 1
+  assert fh.seek!(SeekFrom::Start(0)).unwrap_or(-1) == 0
   assert fh.truncate!(5).ok?
-  assert fh.read_to_string!.unwrap == "hello"
+  assert fh.read_to_string!.unwrap_or("") == "hello"
   assert fh.close!.ok?
 
   assert fs.remove_file(f1.as_str).ok?
@@ -1868,28 +1870,28 @@ def main -> Int64
   lnk = path.join(root, "leaf_link")
   assert fs.symlink(leaf.as_str, lnk.as_str).ok?
   assert fs.is_symlink?(lnk.as_str)
-  assert fs.read_link(lnk.as_str).unwrap == leaf
+  assert fs.read_link(lnk.as_str).unwrap_or("") == leaf
 
   # read_dir & walk
-  entries = fs.read_dir(root).unwrap
+  entries = fs.read_dir(root) or return 1
   assert entries.size >= 2_u64
-  walked = fs.walk(root, 4).unwrap
+  walked = fs.walk(root, 4) or return 1
   assert walked.size >= 3_u64
 
   # RAII TempFile & TempDir clean up on drop
   tf_path = ""
   if true
-    tf = TempFile.create("dm_e2e_tf_").unwrap
+    tf = TempFile.create("dm_e2e_tf_") or return 1
     tf_path = tf.file_path.to_string
     assert tf.write_str!("temp-payload").ok?
     assert tf.rewind!.ok?
-    assert tf.read_to_string!.unwrap == "temp-payload"
+    assert tf.read_to_string!.unwrap_or("") == "temp-payload"
   end
   assert !fs.exists?(tf_path.as_str)
 
   td_path = ""
   if true
-    td = TempDir.create("dm_e2e_td_").unwrap
+    td = TempDir.create("dm_e2e_td_") or return 1
     td_path = td.dir_path.to_string
     assert fs.is_dir?(td_path.as_str)
     child = td.child_path("inside.txt")
@@ -1937,7 +1939,7 @@ def main -> Int64
   assert !path.is_within_root?("/srv/public", "/srv/public/../../etc/passwd")
   assert !path.is_within_root?("/srv/public", "/srv/public_evil/secret")
 
-  rel = path.relative_to("/a/b", "/a/b/c/d.dm").unwrap
+  rel = path.relative_to("/a/b", "/a/b/c/d.dm") or return 1
   assert rel == "c/d.dm"
 
   fp = FilePath.of("/var/log").join("app.log").normalize
@@ -1973,18 +1975,19 @@ def main -> Int64
 
   # RLE round-trip
   rle_c = compress.rle_compress(payload)
-  rle_d = compress.rle_decompress(rle_c, 65536).unwrap
+  rle_d = compress.rle_decompress(rle_c, 65536) or return 1
   assert bytes.eq?(rle_d.as_bytes, payload.as_bytes)
 
   # LZ4 round-trip & actual compression ratio
   lz4_c = compress.lz4_compress(payload)
   assert lz4_c.size < payload.size
-  lz4_d = compress.lz4_decompress(lz4_c, 65536).unwrap
+  lz4_d = compress.lz4_decompress(lz4_c, 65536) or return 1
   assert bytes.eq?(lz4_d.as_bytes, payload.as_bytes)
 
   # Empty payload round-trip
   empty = Array[UInt8].new
-  assert compress.lz4_decompress(compress.lz4_compress(empty), 1024).unwrap.empty?
+  lz4_empty = compress.lz4_decompress(compress.lz4_compress(empty), 1024) or return 1
+  assert lz4_empty.empty?
 
   puts "RLE_LZ4_OK:#{payload.size}:#{lz4_c.size}"
   0
@@ -2015,17 +2018,17 @@ def main -> Int64
   # DEFLATE dynamic + stored
   dc = compress.deflate_compress(payload)
   assert dc.size < payload.size
-  dd = compress.deflate_decompress(dc, 65536).unwrap
+  dd = compress.deflate_decompress(dc, 65536) or return 1
   assert bytes.eq?(dd.as_bytes, payload.as_bytes)
 
   ds = compress.deflate_store(payload)
-  dsd = compress.deflate_decompress(ds, 65536).unwrap
+  dsd = compress.deflate_decompress(ds, 65536) or return 1
   assert bytes.eq?(dsd.as_bytes, payload.as_bytes)
 
   # Gzip round-trip + CRC tamper rejection
   gz = compress.gzip_compress(payload)
   assert gz[0] == 0x1F_u8 && gz[1] == 0x8B_u8
-  gzd = compress.gzip_decompress(gz, 65536).unwrap
+  gzd = compress.gzip_decompress(gz, 65536) or return 1
   assert bytes.eq?(gzd.as_bytes, payload.as_bytes)
   bad_gz = gz
   last = bad_gz.size.to_int - 1
@@ -2034,7 +2037,7 @@ def main -> Int64
 
   # Zlib round-trip + Adler32 tamper rejection
   zl = compress.zlib_compress(payload)
-  zld = compress.zlib_decompress(zl, 65536).unwrap
+  zld = compress.zlib_decompress(zl, 65536) or return 1
   assert bytes.eq?(zld.as_bytes, payload.as_bytes)
   bad_zl = zl
   zlast = bad_zl.size.to_int - 1
@@ -2069,19 +2072,19 @@ def main -> Int64
   entries.push!(TarEntry.text_file("pkg/hello.txt", "hello tar world"))
   entries.push!(TarEntry.text_file("pkg/num.txt", "42"))
 
-  archive = compress.tar_pack(entries).unwrap
-  names = compress.tar_list(archive).unwrap
+  archive = compress.tar_pack(entries) or return 1
+  names = compress.tar_list(archive) or return 1
   assert names.size == 3_u64 && names[1] == "pkg/hello.txt"
 
-  extracted = compress.tar_extract_entry(archive, "pkg/hello.txt").unwrap
+  extracted = compress.tar_extract_entry(archive, "pkg/hello.txt") or return 1
   assert extracted.data_as_string == "hello tar world"
 
-  unpacked = compress.tar_unpack(archive).unwrap
+  unpacked = compress.tar_unpack(archive) or return 1
   assert unpacked.size == 3_u64 && unpacked[0].is_dir? && unpacked[2].data_as_string == "42"
 
   # TAR.GZ round-trip
-  tgz = compress.targz_pack(entries).unwrap
-  tgz_entries = compress.targz_unpack(tgz, 131072).unwrap
+  tgz = compress.targz_pack(entries) or return 1
+  tgz_entries = compress.targz_unpack(tgz, 131072) or return 1
   assert tgz_entries.size == 3_u64 && tgz_entries[1].data_as_string == "hello tar world"
 
   puts "TAR_OK:#{tgz_entries.size}"
@@ -2107,14 +2110,14 @@ import std.os
 def main -> Int64
   # Env passed from parent process
   assert os.env_has?("DM_E2E_KEY")
-  assert os.env("DM_E2E_KEY").unwrap == "hello_env"
-  assert os.env_i64("DM_E2E_NUM").unwrap == 1234
-  assert os.env_bool("DM_E2E_BOOL").unwrap
+  assert (os.env("DM_E2E_KEY") ?? "") == "hello_env"
+  assert (os.env_i64("DM_E2E_NUM") ?? 0) == 1234
+  assert (os.env_bool("DM_E2E_BOOL") ?? false)
   assert os.env_or("DM_E2E_ABSENT_XYZ", "fallback") == "fallback"
 
   # Runtime set_env! & remove_env!
   assert os.set_env!("DM_E2E_DYNAMIC", "set_ok").ok?
-  assert os.env("DM_E2E_DYNAMIC").unwrap == "set_ok"
+  assert (os.env("DM_E2E_DYNAMIC") ?? "") == "set_ok"
   assert os.remove_env!("DM_E2E_DYNAMIC").ok?
   assert !os.env_has?("DM_E2E_DYNAMIC")
 
@@ -2127,7 +2130,7 @@ def main -> Int64
   # Process & host metadata
   assert os.pid > 0 && os.ppid > 0
   assert os.page_size >= 4096 && os.cpu_count >= 1
-  cwd = os.cwd.unwrap
+  cwd = os.cwd or return 1
   assert !cwd.empty?
   parts = os.split_paths("/usr/bin:/bin:/opt/dm")
   assert parts.size == 3_u64 && parts[2] == "/opt/dm"
@@ -2161,18 +2164,18 @@ def main -> Int64
   assert !sys.prot_is_wx?(PROT_READ | PROT_WRITE)
 
   # Pipe write -> poll_readable -> read_string
-  p = Pipe.create.unwrap
+  p = Pipe.create or return 1
   assert p.read_open? && p.write_open?
-  assert p.write_str!("pipe-msg").unwrap == 8
-  assert p.poll_readable(100_i32).unwrap
-  got = p.read_string!(64).unwrap
+  assert p.write_str!("pipe-msg").unwrap_or(-1) == 8
+  assert p.poll_readable(100_i32).unwrap_or(false)
+  got = p.read_string!(64) or return 1
   assert got == "pipe-msg"
   p.close!
 
   # Anonymous Mmap + mprotect
-  mm = Mmap.anon_rw(4096).unwrap
+  mm = Mmap.anon_rw(4096) or return 1
   assert mm.valid? && mm.readable? && mm.writable?
-  assert mm.write_str!("mmap-data").unwrap == 9
+  assert mm.write_str!("mmap-data").unwrap_or(-1) == 9
   assert mm.equals_bytes?("mmap-data".as_bytes)
   assert mm.mprotect!(PROT_READ).ok?
   assert mm.readable? && !mm.writable?
@@ -2205,29 +2208,29 @@ def main -> Int64
   # echo via Command
   c = Command.new("echo")
   c.arg!("hello-from-child")
-  res = c.output!.unwrap
+  res = c.output! or return 1
   assert res.success? && res.exit_code == 0_i32
   assert res.stdout.as_str.trim == "hello-from-child"
 
   # true / false exit codes
-  assert Command.new("true").status!.unwrap == 0_i32
-  assert Command.new("false").status!.unwrap != 0_i32
+  assert Command.new("true").status!.unwrap_or(-1_i32) == 0_i32
+  assert Command.new("false").status!.unwrap_or(0_i32) != 0_i32
 
   # stdin piping into cat
   cat_cmd = Command.new("cat")
   cat_cmd.stdin_str!("piped-into-cat")
-  cat_out = cat_cmd.output!.unwrap
+  cat_out = cat_cmd.output! or return 1
   assert cat_out.ok? && cat_out.stdout == "piped-into-cat"
 
   # process.run & process.which
-  r = process.run("echo", ["run-ok".to_string]).unwrap
+  r = process.run("echo", ["run-ok".to_string]) or return 1
   assert r.stdout.as_str.trim == "run-ok"
   assert process.which("echo").some?
 
   # Shell quoting & splitting
   q = process.quote_arg("hello world")
   assert q.as_str.contains?("hello world")
-  toks = process.split_shell("dm build 'my file.dm' -O2").unwrap
+  toks = process.split_shell("dm build 'my file.dm' -O2") or return 1
   assert toks.size == 4_u64 && toks[2] == "my file.dm"
 
   puts "PROCESS_OK:#{cat_out.stdout}"
@@ -2297,7 +2300,7 @@ def main -> Int64
   assert epoch.year == 1970 && epoch.month == 1 && epoch.day == 1
   assert epoch.to_unix == 0
 
-  dt = DateTime.parse_iso8601("2026-07-04T15:30:45Z").unwrap
+  dt = DateTime.parse_iso8601("2026-07-04T15:30:45Z") or return 1
   assert dt.year == 2026 && dt.month == 7 && dt.day == 4
   assert dt.hour == 15 && dt.min == 30 && dt.sec == 45
   assert dt.to_iso8601 == "2026-07-04T15:30:45Z"
@@ -2346,21 +2349,21 @@ def main -> Int64
     "std".to_string,
     "app.dm".to_string,
   ]
-  parsed = spec.parse(argv).unwrap
-  assert parsed.subcommand.unwrap == "build"
+  parsed = spec.parse(argv) or return 1
+  assert (parsed.subcommand ?? "") == "build"
   assert parsed.has_flag?("release")
   assert parsed.flag_count("verbose") == 2
-  assert parsed.get_opt_i64("jobs").unwrap == 8
+  assert parsed.get_opt_i64("jobs").unwrap_or(0) == 8
   incs = parsed.get_all("include")
   assert incs.size == 2_u64 && incs[0] == "src" && incs[1] == "std"
-  assert parsed.pos_by_name("input").unwrap == "app.dm"
+  assert (parsed.pos_by_name("input") ?? "") == "app.dm"
 
   # Unknown flag typo produces ParseError with suggestion
   bad = spec.parse(["--releas".to_string, "a.dm".to_string])
   assert bad.err?
   assert !spec.help_text.empty? && spec.version_text.as_str.contains?("1.2.3")
 
-  puts "CLI_OK:#{parsed.get_opt_i64("jobs").unwrap}:#{parsed.flag_count("verbose")}"
+  puts "CLI_OK:#{parsed.get_opt_i64("jobs").unwrap_or(0)}:#{parsed.flag_count("verbose")}"
   0
 end
 "#,
@@ -2634,11 +2637,17 @@ import std.sync.mutex
 
 def main -> Int64
   box = Locked[String].new("v0".to_string)
-  assert box.get_copy == "v0"
-  prev = box.swap!("v1".to_string)
-  assert prev == "v0" && box.get_copy == "v1"
-  box.set!("v2".to_string)
-  assert box.get_copy == "v2"
+  assert box.lock! { |s| s == "v0" }
+  prev = box.lock! do |mut s|
+    old = s.clone
+    s = "v1"
+    old
+  end
+  assert prev == "v0" && box.lock! { |s| s == "v1" }
+  box.lock! do |mut s|
+    s = "v2"
+  end
+  assert box.lock! { |s| s == "v2" }
 
   cell = OnceCell[String].new
   assert !cell.is_init? && cell.get.none?
@@ -2651,12 +2660,13 @@ def main -> Int64
   assert winners == 1
   assert cell.is_init?
   val = cell.get_or_init!("never".to_string)
-  assert val == cell.get.unwrap
+  assert val == (cell.get ?? -1)
 
   of = OnceFlag.new
   assert !of.completed? && of.try_claim! && of.completed? && !of.try_claim!
 
-  puts "LOCKED_ONCE_OK:#{winners}:#{box.get_copy}"
+  final_val = box.lock! { |s| s.clone }
+  puts "LOCKED_ONCE_OK:#{winners}:#{final_val}"
   0
 end
 "#,
@@ -2695,18 +2705,16 @@ def main -> Int64
     c1 = s.spawn do
       acc = 0
       while true
-        v = ch.recv!
-        break if v.none?
-        acc += v.unwrap
+        v = ch.recv! or break
+        acc += v
       end
       acc
     end
     c2 = s.spawn do
       acc = 0
       while true
-        v = ch.recv!
-        break if v.none?
-        acc += v.unwrap
+        v = ch.recv! or break
+        acc += v
       end
       acc
     end
@@ -2720,15 +2728,15 @@ def main -> Int64
   # ChannelStr
   cs = ChannelStr.unbounded
   assert cs.send!("alpha").ok? && cs.send!("beta").ok?
-  assert cs.recv!.unwrap == "alpha" && cs.recv!.unwrap == "beta"
+  assert (cs.recv! ?? "") == "alpha" && (cs.recv! ?? "") == "beta"
   cs.close!
   assert cs.closed?
 
   # SpscRingI64
   ring = SpscRingI64.new
   assert ring.empty? && ring.push!(11) && ring.push!(22)
-  assert ring.peek.unwrap == 11
-  assert ring.pop!.unwrap == 11 && ring.pop!.unwrap == 22 && ring.empty?
+  assert (ring.peek ?? 0) == 11
+  assert (ring.pop! ?? 0) == 11 && (ring.pop! ?? 0) == 22 && ring.empty?
 
   puts "CHANNEL_OK:#{total}"
   0
@@ -2805,8 +2813,8 @@ def main -> Int64
     i += 1
   end
   assert par.sum_i64_with_threads(ints, 4) == 80200
-  assert par.min_i64(ints).unwrap == 1
-  assert par.max_i64(ints).unwrap == 400
+  assert (par.min_i64(ints) ?? 0) == 1
+  assert (par.max_i64(ints) ?? 0) == 400
 
   a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
   b = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
@@ -2844,19 +2852,19 @@ def main -> Int64
   assert !ct.cancelled?
 
   # PollSet over real POSIX pipe
-  p = Pipe.create.unwrap
+  p = Pipe.create or return 1
   ps = PollSet.new
   ps.register!(p.read_fd, POLL_IN)
   assert ps.count == 1
   # Not yet readable with 0ms poll
-  evs0 = ps.poll!(0).unwrap
+  evs0 = ps.poll!(0) or return 1
   assert evs0.empty?
 
   # Write to pipe -> PollSet detects POLL_IN
-  assert p.write_str!("wake").unwrap == 4
-  evs1 = ps.poll!(50).unwrap
+  assert p.write_str!("wake").unwrap_or(-1) == 4
+  evs1 = ps.poll!(50) or return 1
   assert evs1.size == 1_u64 && evs1[0].readable?
-  assert p.read_string!(16).unwrap == "wake"
+  assert p.read_string!(16).unwrap_or("") == "wake"
   assert ps.deregister!(p.read_fd) && ps.empty?
   p.close!
 
@@ -2977,9 +2985,9 @@ def main -> Int64
   assert crypto.hmac_sha512_hex("Jefe".as_bytes, "what do ya want for nothing?".as_bytes) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
 
   # RFC 5869 Test Case 1: HKDF-SHA256
-  ikm = encoding.hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b").unwrap
-  salt = encoding.hex_decode("000102030405060708090a0b0c").unwrap
-  info = encoding.hex_decode("f0f1f2f3f4f5f6f7f8f9").unwrap
+  ikm = encoding.hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b") or return 1
+  salt = encoding.hex_decode("000102030405060708090a0b0c") or return 1
+  info = encoding.hex_decode("f0f1f2f3f4f5f6f7f8f9") or return 1
   prk = crypto.hkdf_sha256_extract(salt.as_bytes, ikm.as_bytes)
   assert crypto.fixed32_to_hex(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
   assert crypto.hkdf_sha256_hex(salt.as_bytes, ikm.as_bytes, info.as_bytes, 42) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
@@ -3006,8 +3014,8 @@ import std.crypto
 import std.crypto.encoding
 
 def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
-  arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  arr = encoding.hex_decode(hex) or return out
   i = 0
   while i < 32
     out[i] = arr[i]
@@ -3017,8 +3025,8 @@ def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
 end
 
 def fixed12_from_hex(hex: StrView) -> FixedArray[UInt8, 12]
-  arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 12] = FixedArray.filled(0_u8)
+  arr = encoding.hex_decode(hex) or return out
   i = 0
   while i < 12
     out[i] = arr[i]
@@ -3031,13 +3039,13 @@ def main -> Int64
   # RFC 8439 Section 2.8.2 Sunscreen vector
   key = fixed32_from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
   nonce = fixed12_from_hex("070000004041424344454647")
-  aad = encoding.hex_decode("50515253c0c1c2c3c4c5c6c7").unwrap
+  aad = encoding.hex_decode("50515253c0c1c2c3c4c5c6c7") or return 1
   pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
 
   enc = crypto.chacha20_poly1305_encrypt(key, nonce, aad.as_bytes, pt.as_bytes)
   assert crypto.fixed16_to_hex(enc.tag) == "1ae10b594f09e26a7e902ecbd0600691"
 
-  dec = crypto.chacha20_poly1305_decrypt(key, nonce, aad.as_bytes, enc.ciphertext.as_bytes, enc.tag).unwrap
+  dec = crypto.chacha20_poly1305_decrypt(key, nonce, aad.as_bytes, enc.ciphertext.as_bytes, enc.tag) or return 1
   assert crypto.ct_eq?(dec.as_bytes, pt.as_bytes)
 
   # Tampered ciphertext, tampered tag, tampered AAD MUST all fail authentication
@@ -3069,8 +3077,8 @@ import std.crypto
 import std.crypto.encoding
 
 def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
-  arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  arr = encoding.hex_decode(hex) or return out
   i = 0
   while i < 32
     out[i] = arr[i]
@@ -3080,8 +3088,8 @@ def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
 end
 
 def fixed12_from_hex(hex: StrView) -> FixedArray[UInt8, 12]
-  arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 12] = FixedArray.filled(0_u8)
+  arr = encoding.hex_decode(hex) or return out
   i = 0
   while i < 12
     out[i] = arr[i]
@@ -3097,7 +3105,7 @@ def main -> Int64
   pt = "AES-256-GCM confidential payload with authentication tag!"
 
   enc = crypto.aes256_gcm_encrypt(key, nonce, aad.as_bytes, pt.as_bytes)
-  dec = crypto.aes256_gcm_decrypt(key, nonce, aad.as_bytes, enc.ciphertext.as_bytes, enc.tag).unwrap
+  dec = crypto.aes256_gcm_decrypt(key, nonce, aad.as_bytes, enc.ciphertext.as_bytes, enc.tag) or return 1
   assert crypto.ct_eq?(dec.as_bytes, pt.as_bytes)
 
   # Tamper ciphertext
@@ -3131,8 +3139,8 @@ import std.crypto
 import std.crypto.encoding
 
 def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
-  arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  arr = encoding.hex_decode(hex) or return out
   i = 0
   while i < 32
     out[i] = arr[i]
@@ -3151,8 +3159,8 @@ def main -> Int64
   assert crypto.fixed32_to_hex(alice_pub) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
   assert crypto.fixed32_to_hex(bob_pub) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
 
-  shared_a = crypto.try_x25519(alice_priv, bob_pub).unwrap
-  shared_b = crypto.try_x25519(bob_priv, alice_pub).unwrap
+  shared_a = crypto.try_x25519(alice_priv, bob_pub) or return 1
+  shared_b = crypto.try_x25519(bob_priv, alice_pub) or return 1
   assert crypto.x25519_valid_shared?(shared_a)
   assert crypto.ct_eq_fixed32?(shared_a, shared_b)
   assert crypto.fixed32_to_hex(shared_a) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
@@ -3179,8 +3187,8 @@ import std.crypto
 import std.crypto.encoding
 
 def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
-  arr = encoding.hex_decode(hex).unwrap
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  arr = encoding.hex_decode(hex) or return out
   i = 0
   while i < 32
     out[i] = arr[i]
@@ -3297,24 +3305,29 @@ def main -> Int64
   assert encoding.hex_encode("Hi!".as_bytes) == "486921"
   assert encoding.hex_encode_upper("Hi!".as_bytes) == "486921"
   assert encoding.hex_valid?("deadBEEF") && !encoding.hex_valid?("zz")
-  assert bytes.eq?(encoding.hex_decode("486921").unwrap.as_bytes, "Hi!".as_bytes)
+  h_dec = encoding.hex_decode("486921") or return 1
+  assert bytes.eq?(h_dec.as_bytes, "Hi!".as_bytes)
 
   # Base64 & Base64URL & Base32 (RFC 4648 vectors)
   assert encoding.base64_encode("foobar".as_bytes) == "Zm9vYmFy"
-  assert bytes.eq?(encoding.base64_decode_strict("Zm9vYmFy").unwrap.as_bytes, "foobar".as_bytes)
+  b64_dec = encoding.base64_decode_strict("Zm9vYmFy") or return 1
+  assert bytes.eq?(b64_dec.as_bytes, "foobar".as_bytes)
   assert encoding.base64_decode_strict("Zm9").err?
 
   b64u = encoding.base64url_encode("a?b/c+d".as_bytes)
-  assert bytes.eq?(encoding.base64url_decode(b64u.as_str).unwrap.as_bytes, "a?b/c+d".as_bytes)
+  b64u_dec = encoding.base64url_decode(b64u.as_str) or return 1
+  assert bytes.eq?(b64u_dec.as_bytes, "a?b/c+d".as_bytes)
 
   assert encoding.base32_encode("foobar".as_bytes) == "MZXW6YTBOI======"
-  assert bytes.eq?(encoding.base32_decode("MZXW6YTBOI======").unwrap.as_bytes, "foobar".as_bytes)
+  b32_dec = encoding.base32_decode("MZXW6YTBOI======") or return 1
+  assert bytes.eq?(b32_dec.as_bytes, "foobar".as_bytes)
 
   # UUID v4, v5 (RFC 4122 DNS "python.org"), v7 & parser
   u4a = Uuid.v4
   u4b = Uuid.v4
   assert u4a.version == 4 && !u4a.equals?(u4b)
-  assert Uuid.parse(u4a.to_s.as_str).unwrap.equals?(u4a)
+  u4a_p = Uuid.parse(u4a.to_s.as_str) or return 1
+  assert u4a_p.equals?(u4a)
 
   u5 = Uuid.v5(Uuid.namespace_dns, "python.org")
   assert u5.version == 5 && u5.to_s == "886313e1-3b8a-5372-9b90-0c9aee199e5d"
@@ -3322,7 +3335,7 @@ def main -> Int64
   gen = UuidV7Generator.new
   u7a = gen.next_with_ts!(1700000000000_u64)
   u7b = gen.next_with_ts!(1700000000000_u64)
-  assert u7a.version == 7 && u7a.v7_timestamp_ms.unwrap == 1700000000000_u64
+  assert u7a.version == 7 && (u7a.v7_timestamp_ms ?? 0_u64) == 1700000000000_u64
   assert u7a.compare(u7b) < 0
 
   puts "ENC_UUID_OK:#{u5.to_s}"
@@ -3346,26 +3359,29 @@ fn net_ip_parsing_v4_v6_cidr_and_socket_addr() {
 import std.net
 
 def main -> Int64
-  v4 = Ipv4Addr.parse("192.168.1.42").unwrap
+  v4 = Ipv4Addr.parse("192.168.1.42") or return 1
   assert v4.format == "192.168.1.42"
   assert v4.private? && !v4.loopback?
-  assert v4.in_cidr?(Ipv4Addr.parse("192.168.1.0").unwrap, 24)
-  assert !v4.in_cidr?(Ipv4Addr.parse("10.0.0.0").unwrap, 8)
+  cidr24 = Ipv4Addr.parse("192.168.1.0") or return 1
+  cidr8 = Ipv4Addr.parse("10.0.0.0") or return 1
+  assert v4.in_cidr?(cidr24, 24)
+  assert !v4.in_cidr?(cidr8, 8)
   assert Ipv4Addr.localhost.loopback?
   assert Ipv4Addr.parse("999.0.0.1").err?
 
-  v6_lo = Ipv6Addr.parse("::1").unwrap
+  v6_lo = Ipv6Addr.parse("::1") or return 1
   assert v6_lo.is_loopback? && v6_lo.equals?(Ipv6Addr.localhost)
-  v6_doc = Ipv6Addr.parse("2001:db8::1").unwrap
+  v6_doc = Ipv6Addr.parse("2001:db8::1") or return 1
   assert !v6_doc.is_loopback? && !v6_doc.is_unspecified?
-  assert Ipv6Addr.parse("ff02::1").unwrap.is_multicast?
+  v6_mc = Ipv6Addr.parse("ff02::1") or return 1
+  assert v6_mc.is_multicast?
 
-  ip4 = net.parse_ip("127.0.0.1").unwrap
-  ip6 = net.parse_ip("::1").unwrap
+  ip4 = net.parse_ip("127.0.0.1") or return 1
+  ip6 = net.parse_ip("::1") or return 1
   assert net.ip_is_v4?(ip4) && net.ip_is_loopback?(ip4)
   assert net.ip_is_v6?(ip6) && net.ip_is_loopback?(ip6)
 
-  sa = SocketAddr.parse("127.0.0.1:8080").unwrap
+  sa = SocketAddr.parse("127.0.0.1:8080") or return 1
   assert sa.format == "127.0.0.1:8080"
 
   puts "NET_IP_OK:#{v4.format}:#{sa.format}"
@@ -3385,29 +3401,38 @@ fn net_tcp_loopback_echo_server_and_client_threads() {
 import std.net
 
 def tcp_client(port: Int64) -> String
-  s = TcpStream.connect("127.0.0.1", port).unwrap
+  s = TcpStream.connect("127.0.0.1", port) or return ""
   _ = s.set_timeouts!(3000, 3000)
   _ = s.set_nodelay!(true)
-  _ = s.write_all_str!("ping-tcp-loopback").unwrap
+  assert s.write_all_str!("ping-tcp-loopback").ok?
   _ = s.shutdown!(SHUTDOWN_WRITE)
-  resp = s.read_all_str!.unwrap
+  resp = s.read_all_str! or return ""
   s.close!
   resp
 end
 
 def main -> Int64
-  listener = TcpListener.bind("127.0.0.1", 0).unwrap
-  port = listener.local_port.unwrap
+  listener = TcpListener.bind("127.0.0.1", 0) or return 1
+  port = listener.local_port or return 1
   assert port > 0
 
   reply = task_scope do |s|
     cli = s.spawn { tcp_client(port) }
-    conn, _peer = listener.accept!.unwrap
-    _ = conn.set_timeouts!(3000, 3000)
-    req = conn.read_all_str!.unwrap
-    _ = conn.write_all_str!("echo:#{req}").unwrap
-    _ = conn.shutdown!(SHUTDOWN_WRITE)
-    conn.close!
+    match listener.accept!
+    when Ok(pair)
+      conn, _peer = pair
+      _ = conn.set_timeouts!(3000, 3000)
+      match conn.read_all_str!
+      when Ok(req)
+        assert conn.write_all_str!("echo:#{req}").ok?
+        _ = conn.shutdown!(SHUTDOWN_WRITE)
+      when Err(_)
+        assert false
+      end
+      conn.close!
+    when Err(_)
+      assert false
+    end
     cli.join
   end
   listener.close!
@@ -3431,22 +3456,24 @@ import std.net
 import std.io.bytes
 
 def main -> Int64
-  srv = UdpSocket.bind("127.0.0.1", 0).unwrap
-  srv_port = srv.local_port.unwrap
+  srv = UdpSocket.bind("127.0.0.1", 0) or return 1
+  srv_port = srv.local_port or return 1
   _ = srv.set_timeouts!(3000, 3000)
 
-  cli = UdpSocket.bind("127.0.0.1", 0).unwrap
-  cli_port = cli.local_port.unwrap
+  cli = UdpSocket.bind("127.0.0.1", 0) or return 1
+  cli_port = cli.local_port or return 1
   _ = cli.set_timeouts!(3000, 3000)
 
-  sent = cli.send_to!("udp-hello".as_bytes, "127.0.0.1", srv_port).unwrap
+  sent = cli.send_to!("udp-hello".as_bytes, "127.0.0.1", srv_port) or return 1
   assert sent == 9
 
-  pkt, _from = srv.recv_from!(128).unwrap
+  pkt_pair = srv.recv_from!(128) or return 1
+  pkt, _from = pkt_pair
   assert bytes.eq?(pkt.as_bytes, "udp-hello".as_bytes)
 
-  _ = srv.send_to!("udp-pong".as_bytes, "127.0.0.1", cli_port).unwrap
-  reply, _from2 = cli.recv_from!(128).unwrap
+  assert srv.send_to!("udp-pong".as_bytes, "127.0.0.1", cli_port).ok?
+  reply_pair = cli.recv_from!(128) or return 1
+  reply, _from2 = reply_pair
   assert bytes.eq?(reply.as_bytes, "udp-pong".as_bytes)
 
   cli.close!
@@ -3471,26 +3498,34 @@ fn net_unix_socket_loopback_ipc() {
 import std.net
 
 def unix_cli(p: StrView) -> String
-  c = UnixStream.connect(p).unwrap
+  c = UnixStream.connect(p) or return ""
   _ = c.set_timeouts!(3000, 3000)
-  _ = c.write_all!("unix-hi".as_bytes).unwrap
+  assert c.write_all!("unix-hi".as_bytes).ok?
   _ = c.shutdown!(SHUTDOWN_WRITE)
-  r = c.read_all_str!.unwrap
+  r = c.read_all_str! or return ""
   c.close!
   r
 end
 
 def main -> Int64
   sp = "{sock_str}"
-  ul = UnixListener.bind(sp).unwrap
+  ul = UnixListener.bind(sp) or return 1
   got = task_scope do |s|
     t = s.spawn {{ unix_cli(sp) }}
-    conn = ul.accept!.unwrap
-    _ = conn.set_timeouts!(3000, 3000)
-    msg = conn.read_all_str!.unwrap
-    _ = conn.write_all!("ack:#{{msg}}".as_bytes).unwrap
-    _ = conn.shutdown!(SHUTDOWN_WRITE)
-    conn.close!
+    match ul.accept!
+    when Ok(conn)
+      _ = conn.set_timeouts!(3000, 3000)
+      match conn.read_all_str!
+      when Ok(msg)
+        assert conn.write_all!("ack:#{{msg}}".as_bytes).ok?
+        _ = conn.shutdown!(SHUTDOWN_WRITE)
+      when Err(_)
+        assert false
+      end
+      conn.close!
+    when Err(_)
+      assert false
+    end
     t.join
   end
   ul.close!
@@ -3516,22 +3551,23 @@ import std.net.tls
 
 def main -> Int64
   # Offline RFC 1035 DNS packet build & decode
-  pkt = dns.build_query(0xBEEF_u16, "svc.example.local", TYPE_A).unwrap
-  hdr = dns.parse_header(pkt).unwrap
+  pkt = dns.build_query(0xBEEF_u16, "svc.example.local", TYPE_A) or return 1
+  hdr = dns.parse_header(pkt) or return 1
   assert hdr.id == 0xBEEF_u16 && !hdr.is_response? && hdr.recursion_desired?
   assert hdr.qdcount == 1_u16 && hdr.ancount == 0_u16
-  qname, next_off = dns.decode_name(pkt, 12).unwrap
+  dn_pair = dns.decode_name(pkt, 12) or return 1
+  qname, next_off = dn_pair
   assert qname == "svc.example.local" && next_off + 4 == pkt.size.to_int
 
   # Offline RFC 8446 TLS record header & SNI extension codec
   assert tls.record_total_size(256) == 261
-  rec_bytes = tls.encode_record_header(22_u8, 0x0303_u16, 128_u16).unwrap
-  rec = tls.parse_record_header(rec_bytes, 0).unwrap
+  rec_bytes = tls.encode_record_header(22_u8, 0x0303_u16, 128_u16) or return 1
+  rec = tls.parse_record_header(rec_bytes, 0) or return 1
   assert rec.total_size == 133
   assert rec.content_type_name == "Handshake"
   assert rec.version_name == "TLS 1.2"
 
-  sni = tls.encode_sni_extension("api.local").unwrap
+  sni = tls.encode_sni_extension("api.local") or return 1
   assert sni.size > 9_u64
 
   cfg = TlsConfig.default("api.local")
@@ -3556,7 +3592,7 @@ import std.net.url
 
 def main -> Int64
   u = "https://alice:secret@api.example.local:8443/v1/items?tag=a&tag=b&q=hello+world#top"
-  parts = url.parse_strict(u).unwrap
+  parts = url.parse_strict(u) or return 1
   assert parts.scheme == "https"
   assert parts.path == "/v1/items"
   assert parts.fragment == "top"
@@ -3572,11 +3608,11 @@ def main -> Int64
   assert url.join("https://example.local/a/b", "c") == "https://example.local/a/c"
 
   enc = url.encode("hello world/100%")
-  assert url.decode(enc.as_str).unwrap == "hello world/100%"
-  assert url.form_decode("hello+world%21").unwrap == "hello world!"
+  assert url.decode(enc.as_str).unwrap_or("") == "hello world/100%"
+  assert url.form_decode("hello+world%21").unwrap_or("") == "hello world!"
 
   qs = url.query(u)
-  assert url.query_get(qs, "q").unwrap == "hello world"
+  assert (url.query_get(qs, "q") ?? "") == "hello world"
   tags = url.query_get_all(qs, "tag")
   assert tags.size == 2_u64 && tags[0] == "a" && tags[1] == "b"
 
@@ -3603,8 +3639,8 @@ fn net_http_request_response_chunked_router_and_loopback_server() {
 import std.net.http
 
 def http_client_get(port: Int64) -> (Int64, String)
-  conn = HttpConnection.connect("127.0.0.1", port, 3000).unwrap
-  res = conn.get!("/greet/demantoid").unwrap
+  conn = HttpConnection.connect("127.0.0.1", port, 3000) or return (-1, "")
+  res = conn.get!("/greet/demantoid") or return (-1, "")
   code = res.status
   body = res.body_str
   conn.close!
@@ -3614,24 +3650,24 @@ end
 def main -> Int64
   # Request & Response parsing
   raw_req = "POST /api/v1/echo?lang=dm HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"
-  req = http.parse_request(raw_req).unwrap
+  req = http.parse_request(raw_req) or return 1
   assert req.method == "POST" && req.path == "/api/v1/echo"
   assert req.query("lang") == "dm" && req.body_str == "hello"
 
   raw_res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
-  res = http.parse_response(raw_res).unwrap
+  res = http.parse_response(raw_res) or return 1
   assert res.ok? && res.status == 200 && res.body_str == "{\"ok\":true}"
 
   # Chunked transfer encoding round-trip
   chunked = http.chunked_encode_sized("hello chunked world", 5)
-  assert http.chunked_decode(chunked.as_str).unwrap == "hello chunked world"
+  assert http.chunked_decode(chunked.as_str).unwrap_or("") == "hello chunked world"
 
   # Multipart builder & parser
   mb = MultipartBuilder.with_boundary("dm_bound_42")
   mb.field!("title", "demo")
   mb.file!("upload", "note.txt", "text/plain", "file-body")
   mp_bytes = mb.build
-  parts = http.parse_multipart(mb.content_type.as_str, mp_bytes.as_bytes).unwrap
+  parts = http.parse_multipart(mb.content_type.as_str, mp_bytes.as_bytes) or return 1
   assert parts.size == 2_u64 && parts[0].data_str == "demo" && parts[1].is_file? && parts[1].data_str == "file-body"
 
   # Loopback HttpServer + HttpRouter + HttpConnection
@@ -3640,13 +3676,13 @@ def main -> Int64
     HttpResponse.text(200, "hi #{r.param("name")}")
   end
 
-  srv = HttpServer.bind("127.0.0.1", 0).unwrap
-  port = srv.local_port.unwrap
+  srv = HttpServer.bind("127.0.0.1", 0) or return 1
+  port = srv.local_port or return 1
   srv.set_timeout!(3000)
 
   code, body = task_scope do |s|
     cli = s.spawn { http_client_get(port) }
-    assert srv.serve_one!(router).unwrap
+    assert srv.serve_one!(router).unwrap_or(false)
     cli.join
   end
   srv.close!
@@ -3682,8 +3718,9 @@ def main -> Int64
   # Masked text frame encode/decode
   mk = ws.mask_key(0x37_u8, 0xFA_u8, 0x21_u8, 0x3D_u8)
   f_txt = ws.text_frame("Hello WebSocket!", true, mk)
-  wire = ws.encode_frame(f_txt).unwrap
-  dec, consumed = ws.decode_frame(wire, 0).unwrap
+  wire = ws.encode_frame(f_txt) or return 1
+  dec_pair = ws.decode_frame(wire, 0) or return 1
+  dec, consumed = dec_pair
   assert consumed == wire.size.to_int
   assert dec.opcode == OP_TEXT && dec.fin && dec.masked && dec.payload_str == "Hello WebSocket!"
 
@@ -3692,7 +3729,7 @@ def main -> Int64
   cur = Cursor.new
   assert ws.write_frame!(mut cur, f_close).ok?
   cur.rewind!
-  dec_close = ws.read_frame!(mut cur).unwrap
+  dec_close = ws.read_frame!(mut cur) or return 1
   assert dec_close.opcode == OP_CLOSE && dec_close.close_code == 1000
 
   puts "WS_OK:#{dec.payload_str}:#{dec_close.close_code}"
@@ -3740,13 +3777,17 @@ def main -> Int64
   arena.object_set!(root, "empty", v_nil)
 
   assert arena.object_has?(root, "meta")
-  assert arena.is_null?(arena.object_get(root, "empty").unwrap)
-  assert arena.as_bool(arena.object_get(root, "ok").unwrap).unwrap
-  assert arena.as_str(arena.path(root, "meta.name").unwrap).unwrap == "demantoid"
+  empty_id = arena.object_get(root, "empty") or return 1
+  assert arena.is_null?(empty_id)
+  ok_id = arena.object_get(root, "ok") or return 1
+  assert (arena.as_bool(ok_id) ?? false)
+  mname_id = arena.path(root, "meta.name") or return 1
+  assert (arena.as_str(mname_id) ?? "") == "demantoid"
 
-  nums_id = arena.path(root, "meta.nums").unwrap
+  nums_id = arena.path(root, "meta.nums") or return 1
   assert arena.array_len(nums_id) == 2
-  assert arena.as_int(arena.array_at(nums_id, 1).unwrap).unwrap == 20
+  n1_id = arena.array_at(nums_id, 1) or return 1
+  assert (arena.as_int(n1_id) ?? 0) == 20
 
   puts "VALUE_ARENA_OK:#{arena.size}"
   0
@@ -3768,19 +3809,22 @@ import std.data.value
 def main -> Int64
   raw = "{\"user\":{\"name\":\"Ada \\\"Lovelace\\\"\\n\\u0041\",\"scores\":[10,20,30]},\"active\":true,\"nil\":null}"
   assert json.valid?(raw)
-  arena = json.parse(raw).unwrap
-  name_id = arena.path(arena.root, "user.name").unwrap
-  assert arena.as_str(name_id).unwrap == "Ada \"Lovelace\"\nA"
-  assert arena.as_bool(arena.path(arena.root, "active").unwrap).unwrap
-  assert arena.is_null?(arena.path(arena.root, "nil").unwrap)
+  arena = json.parse(raw) or return 1
+  name_id = arena.path(arena.root, "user.name") or return 1
+  assert (arena.as_str(name_id) ?? "") == "Ada \"Lovelace\"\nA"
+  active_id = arena.path(arena.root, "active") or return 1
+  assert (arena.as_bool(active_id) ?? false)
+  nil_id = arena.path(arena.root, "nil") or return 1
+  assert arena.is_null?(nil_id)
 
   # Round-trip stringify -> re-parse
   rt = json.stringify(arena)
-  arena2 = json.parse(rt.as_str).unwrap
-  assert arena2.as_str(arena2.path(arena2.root, "user.name").unwrap).unwrap == "Ada \"Lovelace\"\nA"
+  arena2 = json.parse(rt.as_str) or return 1
+  uname2_id = arena2.path(arena2.root, "user.name") or return 1
+  assert (arena2.as_str(uname2_id) ?? "") == "Ada \"Lovelace\"\nA"
 
   # JSON Pointer (RFC 6901) & minify & pretty
-  assert json.pointer(raw, "/user/scores/1").unwrap == "20"
+  assert (json.pointer(raw, "/user/scores/1") ?? "") == "20"
   assert !json.pretty(raw, 2).empty?
   assert !json.minify(" { \"a\" : 1 } ").as_str.contains?(" ")
 
@@ -3793,8 +3837,8 @@ def main -> Int64
   jb.kv_raw!("xs", ab.finish!.as_str)
   jb.kv_bool!("fast", true)
   built = jb.finish_object!
-  assert json.get_str(built.as_str, "lang").unwrap == "dm"
-  assert json.get_bool(built.as_str, "fast").unwrap
+  assert (json.get_str(built.as_str, "lang") ?? "") == "dm"
+  assert (json.get_bool(built.as_str, "fast") ?? false)
 
   # Invalid JSON returns Err(ParseError)
   assert json.parse("{\"bad\": [1, 2,}").err?
@@ -3819,21 +3863,24 @@ import std.data.value
 def main -> Int64
   doc = "title = \"demantoid\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 8080\ntls = true\ntags = [\"fast\", \"safe\"]\n\n[[workers]]\nname = \"w1\"\nthreads = 4\n\n[[workers]]\nname = \"w2\"\nthreads = 8\n"
 
-  arena = toml.parse(doc).unwrap
-  assert arena.as_str(arena.path(arena.root, "title").unwrap).unwrap == "demantoid"
-  assert arena.as_int(arena.path(arena.root, "server.port").unwrap).unwrap == 8080
-  assert arena.as_bool(arena.path(arena.root, "server.tls").unwrap).unwrap
+  arena = toml.parse(doc) or return 1
+  t_id = arena.path(arena.root, "title") or return 1
+  assert (arena.as_str(t_id) ?? "") == "demantoid"
+  sp_id = arena.path(arena.root, "server.port") or return 1
+  assert (arena.as_int(sp_id) ?? 0) == 8080
+  st_id = arena.path(arena.root, "server.tls") or return 1
+  assert (arena.as_bool(st_id) ?? false)
   assert !toml.stringify(arena).empty?
 
-  assert toml.get_str(doc, "server", "host").unwrap == "127.0.0.1"
-  assert toml.get_i64(doc, "server", "port").unwrap == 8080
-  assert toml.get_bool(doc, "server", "tls").unwrap
+  assert (toml.get_str(doc, "server", "host") ?? "") == "127.0.0.1"
+  assert (toml.get_i64(doc, "server", "port") ?? 0) == 8080
+  assert (toml.get_bool(doc, "server", "tls") ?? false)
   tags = toml.get_array(doc, "server", "tags")
   assert tags.size == 2_u64 && tags[0] == "fast" && tags[1] == "safe"
 
   assert toml.array_table_count(doc, "workers") == 2
-  assert toml.array_table_get_str(doc, "workers", 1, "name").unwrap == "w2"
-  assert toml.array_table_get_i64(doc, "workers", 1, "threads").unwrap == 8
+  assert (toml.array_table_get_str(doc, "workers", 1, "name") ?? "") == "w2"
+  assert (toml.array_table_get_i64(doc, "workers", 1, "threads") ?? 0) == 8
 
   tb = TomlBuilder.new
   tb.table!("pkg")
@@ -3841,9 +3888,9 @@ def main -> Int64
   tb.set_i64!("ver", 2)
   tb.set_bool!("ok", true)
   built = tb.build!
-  assert toml.get_str(built.as_str, "pkg", "name").unwrap == "app"
+  assert (toml.get_str(built.as_str, "pkg", "name") ?? "") == "app"
 
-  puts "TOML_OK:#{toml.get_i64(doc, "server", "port").unwrap}"
+  puts "TOML_OK:#{toml.get_i64(doc, "server", "port") ?? 0}"
   0
 end
 "#,
@@ -3863,15 +3910,18 @@ import std.data.value
 def main -> Int64
   doc = "app: demantoid\ndatabase:\n  host: localhost\n  port: 5432\n  ssl: true\nitems:\n  - alpha\n  - beta\n  - gamma\n"
 
-  arena = yaml.parse(doc).unwrap
-  assert arena.as_str(arena.path(arena.root, "app").unwrap).unwrap == "demantoid"
-  assert arena.as_int(arena.path(arena.root, "database.port").unwrap).unwrap == 5432
-  assert arena.as_bool(arena.path(arena.root, "database.ssl").unwrap).unwrap
+  arena = yaml.parse(doc) or return 1
+  app_id = arena.path(arena.root, "app") or return 1
+  assert (arena.as_str(app_id) ?? "") == "demantoid"
+  dp_id = arena.path(arena.root, "database.port") or return 1
+  assert (arena.as_int(dp_id) ?? 0) == 5432
+  ds_id = arena.path(arena.root, "database.ssl") or return 1
+  assert (arena.as_bool(ds_id) ?? false)
   assert !yaml.stringify(arena).empty?
 
-  assert yaml.get_str(doc, "database", "host").unwrap == "localhost"
-  assert yaml.get_i64(doc, "database", "port").unwrap == 5432
-  assert yaml.get_path(doc, "database.host").unwrap == "localhost"
+  assert (yaml.get_str(doc, "database", "host") ?? "") == "localhost"
+  assert (yaml.get_i64(doc, "database", "port") ?? 0) == 5432
+  assert (yaml.get_path(doc, "database.host") ?? "") == "localhost"
 
   list = yaml.get_list(doc, "items")
   assert list.size == 3_u64 && list[0] == "alpha" && list[2] == "gamma"
@@ -3881,7 +3931,7 @@ def main -> Int64
   yb.section!("limits")
   yb.nested_kv!("max", "100")
   built = yb.build!
-  assert yaml.get_str(built.as_str, "limits", "max").unwrap == "100"
+  assert (yaml.get_str(built.as_str, "limits", "max") ?? "") == "100"
 
   puts "YAML_OK:#{list.size}"
   0
@@ -3903,10 +3953,10 @@ import std.data.envfile
 def main -> Int64
   # RFC 4180 CSV with quoted commas and escaped double quotes
   text = "id,name,score\n1,\"Ada, \"\"The First\"\"\",95\n2,Bob,88\n"
-  rows = csv.parse_rows(text).unwrap
+  rows = csv.parse_rows(text) or return 1
   assert rows.size == 3_u64
   assert rows[1][1] == "Ada, \"The First\""
-  assert csv.get_by_header(text, 1, "name").unwrap == "Bob"
+  assert (csv.get_by_header(text, 1, "name") ?? "") == "Bob"
   scores = csv.column_i64(text, "score")
   assert scores.size == 2_u64 && scores[0] == 95 && scores[1] == 88
 
@@ -3918,9 +3968,9 @@ def main -> Int64
 
   # dotenv & INI
   env_txt = "# config\nAPP_HOST=127.0.0.1\nAPP_PORT=9000\nENABLE_CACHE=true\n"
-  m = envfile.dotenv_parse(env_txt).unwrap
-  assert m.get("APP_HOST".to_string).unwrap == "127.0.0.1"
-  assert envfile.dotenv_get_i64(env_txt, "APP_PORT").unwrap == 9000
+  m = envfile.dotenv_parse(env_txt) or return 1
+  assert (m.get("APP_HOST".to_string) ?? "") == "127.0.0.1"
+  assert (envfile.dotenv_get_i64(env_txt, "APP_PORT") ?? 0) == 9000
   assert envfile.dotenv_get_bool?(env_txt, "ENABLE_CACHE")
 
   ib = IniBuilder.new
@@ -3929,11 +3979,11 @@ def main -> Int64
   ib.set_i64!("port", 443)
   ib.set_bool!("tls", true)
   ini_txt = ib.build!
-  assert envfile.ini_get(ini_txt.as_str, "net", "host").unwrap == "localhost"
-  assert envfile.ini_get_i64(ini_txt.as_str, "net", "port").unwrap == 443
+  assert (envfile.ini_get(ini_txt.as_str, "net", "host") ?? "") == "localhost"
+  assert (envfile.ini_get_i64(ini_txt.as_str, "net", "port") ?? 0) == 443
   assert envfile.ini_get_bool?(ini_txt.as_str, "net", "tls")
 
-  puts "CSV_ENV_OK:#{scores[0]}:#{envfile.ini_get_i64(ini_txt.as_str, "net", "port").unwrap}"
+  puts "CSV_ENV_OK:#{scores[0]}:#{envfile.ini_get_i64(ini_txt.as_str, "net", "port") ?? 0}"
   0
 end
 "##,
@@ -3952,18 +4002,18 @@ import std.io.bytes
 
 def main -> Int64
   assert !sqlite.libversion.empty?
-  db = SqliteDb.open_memory.unwrap
+  db = SqliteDb.open_memory or return 1
   assert db.open?
-  _ = db.exec!("CREATE TABLE records (id INTEGER PRIMARY KEY, note TEXT, ratio REAL, raw BLOB)").unwrap
+  assert db.exec!("CREATE TABLE records (id INTEGER PRIMARY KEY, note TEXT, ratio REAL, raw BLOB)").ok?
 
   # PreparedStmt with all 5 SqlValue types: Null, Int, Real, Text, Blob
   blob = [0x00_u8, 0xCA_u8, 0xFE_u8, 0xBA_u8, 0xBE_u8]
-  stmt = db.prepare("INSERT INTO records (id, note, ratio, raw) VALUES (:id, :note, :ratio, :raw)").unwrap
+  stmt = db.prepare("INSERT INTO records (id, note, ratio, raw) VALUES (:id, :note, :ratio, :raw)") or return 1
   assert stmt.bind_named_int!(":id", 1).ok?
   assert stmt.bind_named_null!(":note").ok?
   assert stmt.bind_named_real!(":ratio", 3.5).ok?
   assert stmt.bind_named_blob!(":raw", blob.as_bytes).ok?
-  assert stmt.exec_step!.unwrap == 1
+  assert stmt.exec_step!.unwrap_or(-1) == 1
 
   assert stmt.reset!.ok?
   assert stmt.clear_bindings!.ok?
@@ -3971,39 +4021,47 @@ def main -> Int64
   assert stmt.bind_named_value!(":note", SqlValue::Text("hello-sql".to_string)).ok?
   assert stmt.bind_named_value!(":ratio", SqlValue::Real(-1.25)).ok?
   assert stmt.bind_named_value!(":raw", SqlValue::Null).ok?
-  assert stmt.exec_step!.unwrap == 1
+  assert stmt.exec_step!.unwrap_or(-1) == 1
   stmt.close!
 
   # Transaction rollback leaves count unchanged; commit persists
-  tx_rb = db.transaction!.unwrap
+  tx_rb = db.transaction! or return 1
   assert tx_rb.exec!("INSERT INTO records (id, note, ratio, raw) VALUES (3, 'temp', 0.0, NULL)").ok?
   assert tx_rb.rollback!.ok?
 
-  tx_ok = db.transaction!.unwrap
+  tx_ok = db.transaction! or return 1
   assert tx_ok.exec!("INSERT INTO records (id, note, ratio, raw) VALUES (4, 'committed', 9.0, NULL)").ok?
   assert tx_ok.commit!.ok?
 
   # Step through rows via PreparedStmt.step_row!
-  sel = db.prepare("SELECT id, note, ratio, raw FROM records ORDER BY id ASC").unwrap
-  r1 = sel.step_row!.unwrap.unwrap
-  assert r1.get_int(0).unwrap == 1
+  sel = db.prepare("SELECT id, note, ratio, raw FROM records ORDER BY id ASC") or return 1
+  r1_opt = sel.step_row! or return 1
+  r1 = r1_opt or return 1
+  assert (r1.get_int(0) ?? 0) == 1
   assert r1.is_null?(1)
-  match r1.get(1).unwrap
+  r1_v1 = r1.get(1) or return 1
+  match r1_v1
     when SqlValue::Null then assert true
     when _ then assert false
   end
-  assert r1.get_real(2).unwrap > 3.49 && r1.get_real(2).unwrap < 3.51
-  assert bytes.eq?(r1.get_blob(3).unwrap.as_bytes, blob.as_bytes)
+  r1_real = r1.get_real(2) or return 1
+  assert r1_real > 3.49 && r1_real < 3.51
+  r1_blob = r1.get_blob(3) or return 1
+  assert bytes.eq?(r1_blob.as_bytes, blob.as_bytes)
 
-  r2 = sel.step_row!.unwrap.unwrap
-  match r2.get_by_name("note").unwrap
+  r2_opt = sel.step_row! or return 1
+  r2 = r2_opt or return 1
+  r2_note = r2.get_by_name("note") or return 1
+  match r2_note
     when SqlValue::Text(s) then assert s == "hello-sql"
     when _ then assert false
   end
 
-  r3 = sel.step_row!.unwrap.unwrap
-  assert r3.get_int(0).unwrap == 4 && r3.get_text(1).unwrap == "committed"
-  assert sel.step_row!.unwrap.none?
+  r3_opt = sel.step_row! or return 1
+  r3 = r3_opt or return 1
+  assert (r3.get_int(0) ?? 0) == 4 && (r3.get_text(1) ?? "") == "committed"
+  r4_opt = sel.step_row! or return 1
+  assert r4_opt.none?
   sel.close!
   db.close!
 
@@ -4073,9 +4131,9 @@ import std.math.decimal
 
 def main -> Int64
   # Exact base-10 arithmetic: 0.1 + 0.2 == 0.3 (ZERO binary float drift!)
-  a = Decimal.parse("0.1").unwrap
-  b = Decimal.parse("0.2").unwrap
-  c = Decimal.parse("0.3").unwrap
+  a = Decimal.parse("0.1") or return 1
+  b = Decimal.parse("0.2") or return 1
+  c = Decimal.parse("0.3") or return 1
   s = a.add(b)
   assert s.equals?(c)
   assert s.format.eq_str?("0.3")
@@ -4084,18 +4142,23 @@ def main -> Int64
   price = Decimal.from_cents(1999)
   sub = price.mul(Decimal.from_int(3))
   assert sub.format.eq_str?("59.97")
-  tax = sub.mul(Decimal.parse("0.0825").unwrap).round(2)
+  tax_rate = Decimal.parse("0.0825") or return 1
+  tax = sub.mul(tax_rate).round(2)
   assert tax.format.eq_str?("4.95")
-  grand = sub.checked_add(tax).unwrap
+  grand = sub.checked_add(tax) or return 1
   assert grand.format.eq_str?("64.92")
-  assert grand.checked_sub(tax).unwrap.equals?(sub)
+  grand_sub = grand.checked_sub(tax) or return 1
+  assert grand_sub.equals?(sub)
 
   # Banker's rounding (round half to even)
-  assert Decimal.parse("2.5").unwrap.round_half_even(0).format.eq_str?("2")
-  assert Decimal.parse("3.5").unwrap.round_half_even(0).format.eq_str?("4")
+  d25 = Decimal.parse("2.5") or return 1
+  d35 = Decimal.parse("3.5") or return 1
+  assert d25.round_half_even(0).format.eq_str?("2")
+  assert d35.round_half_even(0).format.eq_str?("4")
 
   # Division & division-by-zero rejection
-  assert Decimal.from_int(10).div(Decimal.from_int(3), 4).unwrap.format.eq_str?("3.3333")
+  d_div = Decimal.from_int(10).div(Decimal.from_int(3), 4) or return 1
+  assert d_div.format.eq_str?("3.3333")
   assert Decimal.from_int(1).div(Decimal.zero, 2).err?
   assert decimal.transfer_conserved?(1000, 500, 250)
 
@@ -4124,9 +4187,10 @@ def main -> Int64
   assert p512.equals?(BigInt.from_i64(2).pow(512))
 
   # Add, sub, mul, div_rem on 512-bit operands
-  big_a = p512.add(BigInt.parse("1234567890123456789012345678901234567890").unwrap)
+  big_parsed = BigInt.parse("1234567890123456789012345678901234567890") or return 1
+  big_a = p512.add(big_parsed)
   big_d = p256.add(BigInt.from_i64(97))
-  dr = big_a.div_rem(big_d).unwrap
+  dr = big_a.div_rem(big_d) or return 1
   assert dr.quot.mul(big_d).add(dr.rem).equals?(big_a)
   assert dr.rem.compare(BigInt.zero) >= 0 && dr.rem.compare(big_d) < 0
   assert big_a.sub(big_d).add(big_d).equals?(big_a)
@@ -4136,7 +4200,7 @@ def main -> Int64
   assert g.equals?(p256.mul(BigInt.from_i64(6)))
 
   # Modular exponentiation
-  mp = BigInt.from_i64(2).mod_pow(BigInt.from_i64(100), BigInt.from_i64(1000000007)).unwrap
+  mp = BigInt.from_i64(2).mod_pow(BigInt.from_i64(100), BigInt.from_i64(1000000007)) or return 1
   assert mp.to_s == "976371285"
   assert big_a.div_rem(BigInt.zero).err?
 
@@ -4221,25 +4285,25 @@ def main -> Int64
 
   # Matrix LU solve, det, inverse
   a = Matrix.from_data(3, 3, [0.0, 2.0, 1.0, 1.0, -2.0, -3.0, -1.0, 1.0, 2.0])
-  sol = linalg.lu_solve(a, [3.0, 0.0, -1.0]).unwrap
+  sol = linalg.lu_solve(a, [3.0, 0.0, -1.0]) or return 1
   assert math.approx_eq?(sol[0], 1.0, 0.000001)
   assert math.approx_eq?(sol[1], 2.0, 0.000001)
   assert math.approx_eq?(sol[2], -1.0, 0.000001)
 
-  inv = linalg.inverse(a).unwrap
-  prod = a.matmul(inv).unwrap
+  inv = linalg.inverse(a) or return 1
+  prod = a.matmul(inv) or return 1
   assert math.approx_eq?(prod.trace, 3.0, 0.0001)
   assert math.approx_eq?(linalg.det(Matrix.identity(3)), 1.0, 0.000001)
 
   # QR decomposition: Q * R == A
-  qr = linalg.qr_decomp(a).unwrap
-  rebuilt = qr.q.matmul(qr.r).unwrap
+  qr = linalg.qr_decomp(a) or return 1
+  rebuilt = qr.q.matmul(qr.r) or return 1
   assert math.approx_eq?(rebuilt.get(0, 1), 2.0, 0.0001)
 
   # Cholesky on SPD 2x2 [[4, 2], [2, 3]] -> L * L^T == SPD
   spd = Matrix.from_data(2, 2, [4.0, 2.0, 2.0, 3.0])
-  chol = linalg.cholesky(spd).unwrap
-  spd_rt = chol.matmul(chol.transpose).unwrap
+  chol = linalg.cholesky(spd) or return 1
+  spd_rt = chol.matmul(chol.transpose) or return 1
   assert math.approx_eq?(spd_rt.get(1, 1), 3.0, 0.0001)
 
   # Radix-2 FFT / IFFT round-trip
@@ -4633,4 +4697,128 @@ end
         "expected filtered dm test pass:\nstdout:\n{filt_stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&t_filt.stderr)
     );
+}
+
+#[test]
+fn concurrency_alias_locked_take_spawn_and_async_dual_executors_e2e() {
+    let out = build_and_run(
+        "concurrency_v2_e2e",
+        r##"module ConcurrencyV2E2e
+
+import std.prelude
+import std.sync.mutex
+import std.sync.thread
+
+struct Estado
+  procesados: Int64
+  ultimo_msg: String
+end
+
+#[alias("to_s")]
+def saludar(nombre: StrView) -> String
+  "hola #{nombre}"
+end
+
+impl Estado
+  #[alias("summary", "to_s")]
+  pub def describe -> String
+    "#{@procesados}:#{@ultimo_msg}"
+  end
+end
+
+async def compute_async(x: UInt64) -> Result[UInt64, String]
+  if x == 0
+    return Err("zero".to_string)
+  end
+  Ok(x * 2)
+end
+
+async def get_tid -> UInt64
+  thread.current_id
+end
+
+def main -> Int64
+  # 1. #[alias(...)] on top-level fn & impl method
+  assert to_s("mundo") == "hola mundo"
+  st0 = Estado.new(procesados: 7, ultimo_msg: "ok")
+  assert st0.summary == "7:ok" && st0.to_s == "7:ok"
+
+  # 2. Locked[Estado].lock! do |mut e| ... end (no Clone required!)
+  caja = Locked[Estado].new(Estado.new(procesados: 0, ultimo_msg: "inicio"))
+  task_scope do |s|
+    t1 = s.spawn do
+      caja.lock! do |mut e|
+        e.procesados += 10
+        e.ultimo_msg = "t1"
+      end
+      0
+    end
+    t2 = s.spawn do
+      caja.lock! do |mut e|
+        e.procesados += 20
+        e.ultimo_msg = "t2"
+      end
+      0
+    end
+    _ = t1.join + t2.join
+  end
+  total = caja.lock! { |e| e.procesados }
+  assert total == 30
+
+  # 3. task_scope with explicit `s.spawn(take buf) do |mut b| ... end`
+  buf = "base".to_string
+  moved_res = task_scope do |s|
+    tw = s.spawn(take buf) do |mut b|
+      b << "-worker"
+      b
+    end
+    tw.join
+  end
+  assert moved_res == "base-worker"
+
+  # 4. async def + .wait / .await (concurrent OS threads)
+  res1: Result[UInt64, String] = compute_async(21).wait
+  val1 = match res1
+    when Ok(v) then v
+    when Err(_) then 0_u64
+  end
+  assert val1 == 42_u64
+
+  res_err = compute_async(0).await
+  assert res_err.err?
+
+  # Parallel async tasks
+  ta = compute_async(10)
+  tb = compute_async(15)
+  va = match ta.wait
+    when Ok(v) then v
+    when Err(_) then 0_u64
+  end
+  vb = match tb.await
+    when Ok(v) then v
+    when Err(_) then 0_u64
+  end
+  assert va + vb == 50_u64
+
+  # 5. Dual executors: default/task_scope uses a worker OS thread, io_scope runs cooperatively on main thread!
+  main_tid = thread.current_id
+  bg_tid = get_tid().wait
+  assert bg_tid != main_tid
+
+  coop_tid = io_scope do |io|
+    t_io = io.spawn { thread.current_id }
+    t_async_io = get_tid()
+    id1 = t_io.wait
+    id2 = t_async_io.await
+    assert id1 == main_tid && id2 == main_tid
+    id1
+  end
+  assert coop_tid == main_tid
+
+  puts "CONCURRENCY_V2_OK:#{total}:#{moved_res}:#{val1}:#{va + vb}"
+  0
+end
+"##,
+    );
+    assert_eq!(out, "CONCURRENCY_V2_OK:30:base-worker:42:50");
 }

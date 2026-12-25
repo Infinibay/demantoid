@@ -358,11 +358,8 @@ pub def try_map[T, U, E](arr: Array[T], f: Fn(T) -> Result[U, E]) -> Result[Arra
   out = Array[U].with_capacity(arr.size)
   i = 0
   while i < n
-    res = f(arr[i])
-    if res.err?
-      return Err(res.unwrap_err)
-    end
-    out.push!(res.unwrap)
+    v = try f(arr[i])
+    out.push!(v)
     i += 1
   end
   Ok(out)

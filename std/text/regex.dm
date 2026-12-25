@@ -694,11 +694,7 @@ impl Regex
     tlen = text.size
     pos = 0
     while pos <= tlen
-      m = find_from(text, pos)
-      if m.none?
-        break
-      end
-      s, e = m.unwrap
+      s, e = find_from(text, pos) or break
       out.push!(RegexMatch.new(start: s, finish: e, text: text.slice(s, e).to_string))
       pos = next_search_pos(pos, s, e)
     end
@@ -706,9 +702,7 @@ impl Regex
   end
 
   pub def replace(text: StrView, repl: StrView) -> String
-    m = find_from(text, 0)
-    return text.to_string if m.none?
-    s, e = m.unwrap
+    s, e = find_from(text, 0) or return text.to_string
     tlen = text.size
     mut buf = String.with_capacity(tlen + repl.size)
     buf << text.slice(0, s)
@@ -723,11 +717,7 @@ impl Regex
     pos = 0
     last_emit = 0
     while pos <= tlen
-      m = find_from(text, pos)
-      if m.none?
-        break
-      end
-      s, e = m.unwrap
+      s, e = find_from(text, pos) or break
       if s > last_emit
         buf << text.slice(last_emit, s)
       end
@@ -755,11 +745,7 @@ impl Regex
     pos = 0
     last_emit = 0
     while pos <= tlen
-      m = find_from(text, pos)
-      if m.none?
-        break
-      end
-      s, e = m.unwrap
+      s, e = find_from(text, pos) or break
       out.push!(text.slice(last_emit, s).to_string)
       last_emit = e
       pos = next_search_pos(pos, s, e)

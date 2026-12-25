@@ -628,8 +628,9 @@ def calls_contracted(x: Int64) -> Int64
   with_rt_contract(x)
 end
 
-def unwraps_opt(o: Option[Int64]) -> Int64
-  o.unwrap
+def asserts_opt(o: Option[Int64]) -> Int64
+  assert o.some?
+  o.unwrap_or(0)
 end
 
 def div_fn(a: Int64, b: Int64) -> Int64
@@ -715,9 +716,9 @@ end
     assert_eq!(analysis.fn_info["with_rt_contract"].purity, Purity::Impure);
     assert_eq!(analysis.fn_info["calls_contracted"].purity, Purity::Impure);
 
-    // `.unwrap` traps and is Impure / not will_return; integer division is not will_return.
-    assert_eq!(analysis.fn_info["unwraps_opt"].purity, Purity::Impure);
-    assert!(!analysis.fn_info["unwraps_opt"].will_return);
+    // `assert` traps and is Impure / not will_return; integer division is not will_return.
+    assert_eq!(analysis.fn_info["asserts_opt"].purity, Purity::Impure);
+    assert!(!analysis.fn_info["asserts_opt"].will_return);
     assert!(!analysis.fn_info["div_fn"].will_return);
 
     // Disjoint calls preserve `noalias` (including named args), while aliased calls

@@ -526,11 +526,8 @@ impl BigInt
     x = self.abs
     y = other.abs
     while !y.zero?
-      dr = x.div_rem(y)
-      if dr.err?
-        return x
-      end
-      r = dr.unwrap.rem.abs
+      dr = x.div_rem(y) or return x
+      r = dr.rem.abs
       x = take y
       y = take r
     end
@@ -549,11 +546,8 @@ impl BigInt
     end
 
     # Reduce base modulo `modulus` into [0, modulus - 1]
-    base_dr = self.div_rem(modulus)
-    if base_dr.err?
-      return Err(base_dr.unwrap_err)
-    end
-    b = base_dr.unwrap.rem.clone
+    base_dr = try self.div_rem(modulus)
+    b = base_dr.rem.clone
     if b.neg?
       b = b.add(modulus)
     end
@@ -563,20 +557,14 @@ impl BigInt
     while !e.zero?
       if e.odd?
         prod = result.mul(b)
-        pdr = prod.div_rem(modulus)
-        if pdr.err?
-          return Err(pdr.unwrap_err)
-        end
-        result = pdr.unwrap.rem.clone
+        pdr = try prod.div_rem(modulus)
+        result = pdr.rem.clone
       end
       e = normalize_limbs(false, div2_mag(e.limbs))
       if !e.zero?
         sq = b.mul(b)
-        sdr = sq.div_rem(modulus)
-        if sdr.err?
-          return Err(sdr.unwrap_err)
-        end
-        b = sdr.unwrap.rem.clone
+        sdr = try sq.div_rem(modulus)
+        b = sdr.rem.clone
       end
     end
     Ok(result)

@@ -380,9 +380,7 @@ pub def safe_scheme?(u: StrView) -> Bool
   end
   return true if clean.empty?
   return true if clean.starts_with?("/") || clean.starts_with?("#") || clean.starts_with?("?")
-  colon_opt = clean.find_char(':')
-  return true if colon_opt.none?
-  colon = colon_opt.unwrap
+  colon = clean.find_char(':') or return true
   if slash = clean.find_char('/')
     return true if slash < colon
   end

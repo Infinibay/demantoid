@@ -633,12 +633,10 @@ impl TlsStream
       return Err(TlsError.of("TLS invalid target port: #{port}"))
     end
 
-    tcp_res = TcpStream.connect_timeout(host, port, config.timeout_ms)
-    if tcp_res.err?
-      e = tcp_res.unwrap_err
-      return Err(TlsError.with_code(e.os_code.to_i64, "TLS TCP connect failed: #{e.detail}"))
+    tcp = match TcpStream.connect_timeout(host, port, config.timeout_ms)
+      when Ok(s) then s
+      when Err(e) then return Err(TlsError.with_code(e.os_code.to_i64, "TLS TCP connect failed: #{e.detail}"))
     end
-    tcp = tcp_res.unwrap
     if config.timeout_ms > 0
       _ = tcp.set_timeouts!(config.timeout_ms, config.timeout_ms)
     end
@@ -745,13 +743,13 @@ impl TlsStream
     end
 
     if !config.alpn.empty?
-      alpn_res = encode_alpn_wire(config.alpn)
-      if alpn_res.err?
-        trusted(reason: "freeing SSL_CTX on ALPN encode error") do ssl.ssl_ctx_free(ctx) end
-        close_fd_raw!(raw_fd)
-        return Err(alpn_res.unwrap_err)
+      wire = match encode_alpn_wire(config.alpn)
+        when Ok(w) then w
+        when Err(e)
+          trusted(reason: "freeing SSL_CTX on ALPN encode error") do ssl.ssl_ctx_free(ctx) end
+          close_fd_raw!(raw_fd)
+          return Err(e)
       end
-      wire = alpn_res.unwrap
       rc_alpn = trusted(reason: "SSL_CTX_set_alpn_protos reads wire.size valid bytes from wire.as_ptr") do
         ssl.ssl_ctx_set_alpn_protos(ctx, wire.as_ptr, wire.size.to_u32)
       end
@@ -993,12 +991,9 @@ impl TlsStream
 
   # Reads from the TLS stream, returning typed `TlsError` on truncation or protocol error.
   pub def read_tls!(mut buf: Array[UInt8], max_len: Int64) -> Result[Int64, TlsError]
-    res = read!(mut buf, max_len)
-    if res.ok?
-      Ok(res.unwrap)
-    else
-      e = res.unwrap_err
-      Err(TlsError.with_code(e.os_code.to_i64, e.detail))
+    match read!(mut buf, max_len)
+      when Ok(n) then Ok(n)
+      when Err(e) then Err(TlsError.with_code(e.os_code.to_i64, e.detail))
     end
   end
 
@@ -1371,10 +1366,9 @@ impl TlsAcceptor
     end
 
     if !config.cert_pem.empty? && !config.key_pem.empty?
-      mem_res = load_pem_memory_into_ctx(ctx, config.cert_pem, config.key_pem)
-      if mem_res.err?
+      if Err(e) = load_pem_memory_into_ctx(ctx, config.cert_pem, config.key_pem)
         trusted(reason: "freeing SSL_CTX after PEM memory load error") do ssl.ssl_ctx_free(ctx) end
-        return Err(mem_res.unwrap_err)
+        return Err(e)
       end
     else
       rc_cert = trusted(reason: "SSL_CTX_use_certificate_chain_file loads server PEM cert chain") do

@@ -52,6 +52,13 @@ impl<'a> DfeCollector<'a> {
                 ItemKind::Module(m) => self.collect(&m.items),
                 ItemKind::Fn(f) => {
                     self.free_fns.entry(f.name.clone()).or_default().push(f);
+                    for attr in item.attrs.iter().chain(f.attrs.iter()) {
+                        if attr.name == "alias" {
+                            for alias in &attr.args {
+                                self.free_fns.entry(alias.clone()).or_default().push(f);
+                            }
+                        }
+                    }
                 }
                 ItemKind::Struct(st) => {
                     self.structs.entry(st.name.clone()).or_default().push(st);
@@ -638,7 +645,14 @@ fn prune_dead_free_fns(
             true
         }
         ItemKind::Fn(f) => {
-            if f.name == "main" || reachable_fns.contains(&f.name) {
+            let alias_reachable = item
+                .attrs
+                .iter()
+                .chain(f.attrs.iter())
+                .filter(|a| a.name == "alias")
+                .flat_map(|a| a.args.iter())
+                .any(|al| reachable_fns.contains(al));
+            if f.name == "main" || reachable_fns.contains(&f.name) || alias_reachable {
                 true
             } else {
                 eliminated_names.insert(f.name.clone());

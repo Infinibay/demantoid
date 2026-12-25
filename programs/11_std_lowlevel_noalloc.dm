@@ -217,16 +217,16 @@ def test_mem_ringbuf
   # Stack FixedPool64 & BumpArena256
   fp = FixedPool64.new
   assert fp.empty?
-  s0 = fp.alloc!(42).unwrap
-  assert fp.get(s0).unwrap == 42
+  s0 = fp.alloc!(42) or return
+  assert fp.get(s0).unwrap_or(-1) == 42
   assert fp.free!(s0)
   assert fp.empty?
 
   ba = BumpArena256.new
-  off = ba.alloc_aligned!(16_u64, 8_u64).unwrap
+  off = ba.alloc_aligned!(16_u64, 8_u64) or return
   assert off == 0_u64
   assert ba.write_byte!(0_u64, 0xAB_u8)
-  assert ba.read_byte(0_u64).unwrap == 0xAB_u8
+  assert ba.read_byte(0_u64).unwrap_or(0_u8) == 0xAB_u8
   _ = ba.reset_secure!
   assert ba.used == 0_u64
 end

@@ -557,11 +557,9 @@ pub def column_str_with(text: StrView, col_name: StrView, sep_byte: UInt8) -> Ar
         return out if target_col < 0
         found_header = true
       else
-        opt = extract_field_opt(line, target_col, sep_byte)
-        if opt.some?
-          out.push!(opt.unwrap)
-        else
-          out.push!("")
+        match extract_field_opt(line, target_col, sep_byte)
+          when Some(val) then out.push!(val)
+          when None then out.push!("")
         end
       end
     end
@@ -592,11 +590,9 @@ pub def column_i64(text: StrView, col_name: StrView) -> Array[Int64]
         return out if target_col < 0
         found_header = true
       else
-        opt = extract_field_opt(line, target_col, 44_u8)
-        if opt.some?
-          out.push!(opt.unwrap.trim.to_i64)
-        else
-          out.push!(0)
+        match extract_field_opt(line, target_col, 44_u8)
+          when Some(val) then out.push!(val.trim.to_i64)
+          when None then out.push!(0)
         end
       end
     end
@@ -623,11 +619,9 @@ pub def column_f64(text: StrView, col_name: StrView) -> Array[Float64]
         return out if target_col < 0
         found_header = true
       else
-        opt = extract_field_opt(line, target_col, 44_u8)
-        if opt.some?
-          out.push!(opt.unwrap.trim.to_f64)
-        else
-          out.push!(0.0)
+        match extract_field_opt(line, target_col, 44_u8)
+          when Some(val) then out.push!(val.trim.to_f64)
+          when None then out.push!(0.0)
         end
       end
     end

@@ -210,12 +210,15 @@ pub trait Enumerable[T]
     best_key: Option[K] = None
     each do |x|
       k = yield(x)
-      if best_key.none?
-        best = Some(x)
-        best_key = Some(k)
-      elsif k.compare(best_key.unwrap) < 0
-        best = Some(x)
-        best_key = Some(k)
+      match best_key
+        when Some(bk)
+          if k.compare(bk) < 0
+            best = Some(x)
+            best_key = Some(k)
+          end
+        when None
+          best = Some(x)
+          best_key = Some(k)
       end
     end
     best
@@ -226,12 +229,15 @@ pub trait Enumerable[T]
     best_key: Option[K] = None
     each do |x|
       k = yield(x)
-      if best_key.none?
-        best = Some(x)
-        best_key = Some(k)
-      elsif k.compare(best_key.unwrap) > 0
-        best = Some(x)
-        best_key = Some(k)
+      match best_key
+        when Some(bk)
+          if k.compare(bk) > 0
+            best = Some(x)
+            best_key = Some(k)
+          end
+        when None
+          best = Some(x)
+          best_key = Some(k)
       end
     end
     best

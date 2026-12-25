@@ -28,16 +28,18 @@ def main -> Int64
   # 1. std.io & std.io.fs
   # =========================================================================
   tmp_path = "/tmp/dm_std_systems_test_io.txt"
-  _ = fs.write_string(tmp_path, "line1\n").unwrap
+  _ = fs.write_string(tmp_path, "line1\n") or return 1
   assert fs.exists?(tmp_path)
-  assert fs.stat(tmp_path).unwrap.size == 6
-  _ = fs.append_string(tmp_path, "line2\n").unwrap
-  assert fs.stat(tmp_path).unwrap.size == 12
-  assert fs.read_string(tmp_path).unwrap == "line1\nline2\n"
+  st1 = fs.stat(tmp_path) or return 1
+  assert st1.size == 6
+  _ = fs.append_string(tmp_path, "line2\n") or return 1
+  st2 = fs.stat(tmp_path) or return 1
+  assert st2.size == 12
+  assert fs.read_string(tmp_path).unwrap_or("") == "line1\nline2\n"
 
-  f_read = File.open(tmp_path).unwrap
+  f_read = File.open(tmp_path) or return 1
   br = BufReader[File].new(take f_read)
-  lines = br.read_all_lines!.unwrap
+  lines = br.read_all_lines! or return 1
   assert lines.size == 2
   assert lines[0] == "line1"
   assert lines[1] == "line2"
@@ -45,11 +47,11 @@ def main -> Int64
   # Cursor + generic io.copy!
   src_cur = Cursor.from_str("alpha\nbeta\ngamma\n")
   dst_cur = Cursor.new
-  copied = io.copy!(mut src_cur, mut dst_cur).unwrap
+  copied = io.copy!(mut src_cur, mut dst_cur) or return 1
   assert copied == 17
   assert dst_cur.to_string == "alpha\nbeta\ngamma\n"
 
-  _ = fs.remove_file(tmp_path).unwrap
+  _ = fs.remove_file(tmp_path) or return 1
   assert !fs.exists?(tmp_path)
   puts "  std.io + std.io.fs: PASS"
 
@@ -57,8 +59,8 @@ def main -> Int64
   # 2. std.data.envfile
   # =========================================================================
   conf_doc = "# Config\nexport APP_MODE=\"staging\"\nexport WORKERS=8\nexport DEBUG=On\nEMPTY_KEY=\"\"\n\n[server]\nhost = \"127.0.0.1\" # local\nport = 9090\ntls = TRUE\nblank = \"\"\n\n[db]\nurl = 'postgres://localhost/app'\n"
-  assert envfile.dotenv_get(conf_doc, "APP_MODE").unwrap == "staging"
-  assert envfile.dotenv_get_i64(conf_doc, "WORKERS").unwrap == 8
+  assert envfile.dotenv_get(conf_doc, "APP_MODE").unwrap_or("") == "staging"
+  assert envfile.dotenv_get_i64(conf_doc, "WORKERS").unwrap_or(-1) == 8
   assert envfile.dotenv_get_bool?(conf_doc, "DEBUG")
   assert envfile.ini_has?(conf_doc, "", "EMPTY_KEY")
   assert envfile.ini_has?(conf_doc, "server", "blank")
@@ -83,8 +85,8 @@ def main -> Int64
   ib.set_i64!("timeout", 30)
   ib.set_bool!("strict", true)
   built_conf = ib.build!
-  assert envfile.ini_get(built_conf, "auth", "provider").unwrap == "oauth2"
-  assert envfile.ini_get_i64(built_conf, "auth", "timeout").unwrap == 30
+  assert envfile.ini_get(built_conf, "auth", "provider").unwrap_or("") == "oauth2"
+  assert envfile.ini_get_i64(built_conf, "auth", "timeout").unwrap_or(-1) == 30
   assert envfile.ini_get_bool?(built_conf, "auth", "strict")
   puts "  std.data.envfile:   PASS"
 
@@ -92,11 +94,11 @@ def main -> Int64
   # 3. std.data.toml
   # =========================================================================
   toml_doc = "title = \"Demantoid\"\n\n[build]\nopt = 3\nratio = 0.75\nflags = [\"-O2\", \"say \\\"hi\\\", ok\", 'raw']\n\n[net.http]\nport = 8_080\n"
-  assert toml.get_str(toml_doc, "", "title").unwrap == "Demantoid"
+  assert toml.get_str(toml_doc, "", "title").unwrap_or("") == "Demantoid"
   assert toml.get_str(toml_doc, "", "missing").none?
-  assert toml.get_f64(toml_doc, "build", "ratio").unwrap == 0.75
+  assert toml.get_f64(toml_doc, "build", "ratio").unwrap_or(0.0) == 0.75
   assert toml.get_f64(toml_doc, "build", "missing").none?
-  assert toml.get_i64(toml_doc, "net.http", "port").unwrap == 8080
+  assert toml.get_i64(toml_doc, "net.http", "port").unwrap_or(-1) == 8080
 
   t_arr = toml.get_array(toml_doc, "build", "flags")
   assert t_arr.size == 3
@@ -121,21 +123,21 @@ def main -> Int64
   tb.set_i64!("retries", 5)
   tb.set_bool!("enabled", true)
   built_toml = tb.build!
-  assert toml.get_str(built_toml, "", "msg").unwrap == "hello \"world\"\npath\\to\\file"
-  assert toml.get_f64(built_toml, "metrics", "threshold").unwrap == 99.5
-  assert toml.get_bool(built_toml, "metrics", "enabled").unwrap
+  assert toml.get_str(built_toml, "", "msg").unwrap_or("") == "hello \"world\"\npath\\to\\file"
+  assert toml.get_f64(built_toml, "metrics", "threshold").unwrap_or(0.0) == 99.5
+  assert toml.get_bool(built_toml, "metrics", "enabled").unwrap_or(false)
   puts "  std.data.toml:      PASS"
 
   # =========================================================================
   # 4. std.data.yaml
   # =========================================================================
   yaml_doc = "app: demantoid\nquote_msg: \"line1\\n\\\"quoted\\\"\\tend\"\nserver:\n  host: 0.0.0.0\n  port: 4000\n  rate: 2.5\n  tls: YES\ntargets:\n  - x86_64\n  - arm64\n"
-  assert yaml.get_str(yaml_doc, "", "app").unwrap == "demantoid"
-  assert yaml.get_str(yaml_doc, "", "quote_msg").unwrap == "line1\n\"quoted\"\tend"
+  assert yaml.get_str(yaml_doc, "", "app").unwrap_or("") == "demantoid"
+  assert yaml.get_str(yaml_doc, "", "quote_msg").unwrap_or("") == "line1\n\"quoted\"\tend"
   assert yaml.get_str(yaml_doc, "server", "missing").none?
-  assert yaml.get_i64(yaml_doc, "server", "port").unwrap == 4000
-  assert yaml.get_f64(yaml_doc, "server", "rate").unwrap == 2.5
-  assert yaml.get_bool(yaml_doc, "server", "tls").unwrap
+  assert yaml.get_i64(yaml_doc, "server", "port").unwrap_or(-1) == 4000
+  assert yaml.get_f64(yaml_doc, "server", "rate").unwrap_or(0.0) == 2.5
+  assert yaml.get_bool(yaml_doc, "server", "tls").unwrap_or(false)
 
   ylist = yaml.get_list(yaml_doc, "targets")
   assert ylist.size == 2
@@ -146,9 +148,9 @@ def main -> Int64
   yb.set_i64!("replicas", 4)
   yb.set_bool!("autoscale", true)
   built_yaml = yb.build!
-  assert yaml.get_str(built_yaml, "", "service").unwrap == "api"
-  assert yaml.get_i64(built_yaml, "", "replicas").unwrap == 4
-  assert yaml.get_bool(built_yaml, "", "autoscale").unwrap
+  assert yaml.get_str(built_yaml, "", "service").unwrap_or("") == "api"
+  assert yaml.get_i64(built_yaml, "", "replicas").unwrap_or(-1) == 4
+  assert yaml.get_bool(built_yaml, "", "autoscale").unwrap_or(false)
   puts "  std.data.yaml:      PASS"
 
   # =========================================================================
@@ -203,7 +205,8 @@ def main -> Int64
 
   assert encoding.hex_encode_upper("Hello".bytes) == "48656C6C6F"
   assert encoding.hex_encode("Hello".bytes) == "48656c6c6f"
-  assert bytes.to_string(encoding.hex_decode("48656c6C6f").unwrap.as_bytes) == "Hello"
+  hex_hello = encoding.hex_decode("48656c6C6f") or return 1
+  assert bytes.to_string(hex_hello.as_bytes) == "Hello"
   assert encoding.hex_valid?("deadBEEF0123")
   assert !encoding.hex_valid?("abc")
   assert !encoding.hex_valid?("zzzz")
@@ -217,21 +220,30 @@ def main -> Int64
   assert encoding.base64_encode("fooba".bytes) == "Zm9vYmE="
   assert encoding.base64_encode("foobar".bytes) == "Zm9vYmFy"
 
-  assert bytes.to_string(encoding.base64_decode("").unwrap.as_bytes) == ""
-  assert bytes.to_string(encoding.base64_decode("Zg==").unwrap.as_bytes) == "f"
-  assert bytes.to_string(encoding.base64_decode("Zm8=").unwrap.as_bytes) == "fo"
-  assert bytes.to_string(encoding.base64_decode("Zm9v").unwrap.as_bytes) == "foo"
-  assert bytes.to_string(encoding.base64_decode("Zm9vYg==").unwrap.as_bytes) == "foob"
-  assert bytes.to_string(encoding.base64_decode("Zm9vYmE=").unwrap.as_bytes) == "fooba"
-  assert bytes.to_string(encoding.base64_decode("Zm9vYmFy").unwrap.as_bytes) == "foobar"
+  b64_0 = encoding.base64_decode("") or return 1
+  b64_1 = encoding.base64_decode("Zg==") or return 1
+  b64_2 = encoding.base64_decode("Zm8=") or return 1
+  b64_3 = encoding.base64_decode("Zm9v") or return 1
+  b64_4 = encoding.base64_decode("Zm9vYg==") or return 1
+  b64_5 = encoding.base64_decode("Zm9vYmE=") or return 1
+  b64_6 = encoding.base64_decode("Zm9vYmFy") or return 1
+  assert bytes.to_string(b64_0.as_bytes) == ""
+  assert bytes.to_string(b64_1.as_bytes) == "f"
+  assert bytes.to_string(b64_2.as_bytes) == "fo"
+  assert bytes.to_string(b64_3.as_bytes) == "foo"
+  assert bytes.to_string(b64_4.as_bytes) == "foob"
+  assert bytes.to_string(b64_5.as_bytes) == "fooba"
+  assert bytes.to_string(b64_6.as_bytes) == "foobar"
 
   # Base64url (no padding, '-' and '_' instead of '+' and '/')
-  url_raw = encoding.hex_decode("fbfffe").unwrap
+  url_raw = encoding.hex_decode("fbfffe") or return 1
   assert encoding.base64_encode(url_raw.as_bytes) == "+//+"
   assert encoding.base64url_encode(url_raw.as_bytes) == "-__-"
-  assert encoding.hex_encode(encoding.base64url_decode("-__-").unwrap.as_bytes) == "fbfffe"
+  url_dec1 = encoding.base64url_decode("-__-") or return 1
+  assert encoding.hex_encode(url_dec1.as_bytes) == "fbfffe"
   assert encoding.base64url_encode("fooba".bytes) == "Zm9vYmE"
-  assert bytes.to_string(encoding.base64url_decode("Zm9vYmE").unwrap.as_bytes) == "fooba"
+  url_dec2 = encoding.base64url_decode("Zm9vYmE") or return 1
+  assert bytes.to_string(url_dec2.as_bytes) == "fooba"
   puts "  std.crypto.encoding: PASS (RFC 4648 vectors verified)"
 
   # =========================================================================
@@ -258,7 +270,7 @@ def main -> Int64
   assert crypto.sha256_hex("The quick brown fox jumps over the lazy dog".bytes) == "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
 
   # RFC 4231 HMAC-SHA256 Test Case 1 (20 bytes of 0x0b)
-  key_tc1 = encoding.hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b").unwrap
+  key_tc1 = encoding.hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b") or return 1
   assert crypto.hmac_sha256_hex(key_tc1.as_bytes, "Hi There".bytes) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
 
   # RFC 4231 HMAC-SHA256 Test Case 2 (key = "Jefe")
@@ -321,7 +333,7 @@ def main -> Int64
   assert u1.variant == 1
   assert u1.to_s.size == 36
   assert !u1.equals?(u2)
-  u_parsed = Uuid.parse(u1.to_s).unwrap
+  u_parsed = Uuid.parse(u1.to_s) or return 1
   assert u_parsed.equals?(u1)
   u7 = Uuid.v7
   assert u7.version == 7
@@ -391,7 +403,7 @@ def main -> Int64
   # 10. std.os & std.os.cli
   # =========================================================================
   assert os.env_has?("PATH")
-  assert !os.env("PATH").unwrap.empty?
+  assert !os.env("PATH").unwrap_or("").empty?
   assert os.env_or("DM_UNSET_ENV_VAR_XYZ_999", "fallback_env") == "fallback_env"
   _raw = os.args
 
@@ -406,21 +418,21 @@ def main -> Int64
   sample_argv.push!("--literal-arg")
   sample_argv.push!("output.o")
 
-  parsed = cli.parse(sample_argv).unwrap
+  parsed = cli.parse(sample_argv) or return 1
   assert parsed.has_flag?("verbose")
   assert parsed.has_flag?("--verbose")
   assert parsed.has_flag?("d")
   assert parsed.has_flag?("x")
   assert !parsed.has_flag?("quiet")
-  assert parsed.get_opt("port").unwrap == "8080"
-  assert parsed.get_opt_i64("port").unwrap == 8080
+  assert parsed.get_opt("port").unwrap_or("") == "8080"
+  assert parsed.get_opt_i64("port").unwrap_or(-1) == 8080
   assert parsed.get_opt_i64("missing").err?
-  assert parsed.get_opt("mode").unwrap == "turbo"
+  assert parsed.get_opt("mode").unwrap_or("") == "turbo"
   assert parsed.get_opt_or("host", "0.0.0.0") == "0.0.0.0"
   assert parsed.pos_count == 3
-  assert parsed.pos(0).unwrap == "input.dm"
-  assert parsed.pos(1).unwrap == "--literal-arg"
-  assert parsed.pos(2).unwrap == "output.o"
+  assert parsed.pos(0).unwrap_or("") == "input.dm"
+  assert parsed.pos(1).unwrap_or("") == "--literal-arg"
+  assert parsed.pos(2).unwrap_or("") == "output.o"
   assert parsed.pos(99).none?
   puts "  std.os.cli:         PASS"
 
@@ -448,7 +460,7 @@ def main -> Int64
 
   # Timestamped entry via default Logger + Writer sink
   ts_cur = Cursor.new
-  _ = log.write_entry!(mut ts_cur, Logger.new("server"), LogLevel::Info, "booted").unwrap
+  _ = log.write_entry!(mut ts_cur, Logger.new("server"), LogLevel::Info, "booted") or return 1
   assert ts_cur.to_string.contains?("[INFO] [server] booted")
 
   # Filtered emission (debug/info suppressed when min_level=Warn)

@@ -850,7 +850,7 @@ impl LazyCache
 
   def get_or_init! -> Int64
     @val ??= self.compute!
-    @val.unwrap
+    @val ?? 0
   end
 end
 
@@ -920,7 +920,7 @@ def main -> Int64
   slot: Option[Int64] = None
   slot ??= 15
   slot ??= 77
-  assert slot.unwrap == 15
+  assert (slot ?? 0) == 15
   cache = LazyCache.new(val: None, computations: 0)
   assert cache.get_or_init! == 99
   assert cache.get_or_init! == 99
@@ -966,9 +966,9 @@ def main -> Int64
   # 10. Map literals `{ "a" => 1 }`
   m = { "a" => 1, "b" => 2 }
   assert m.size == 2 && "a" in m && "z" not in m
-  assert m["a"].unwrap == 1
+  assert (m["a"] ?? 0) == 1
   m["c"] = 3
-  assert m["c"].unwrap == 3
+  assert (m["c"] ?? 0) == 3
 
   # 11. `it` & `&:method`
   doubled = [1, 2, 3].map { it * 2 }
@@ -1206,8 +1206,10 @@ def main -> Int64
   assert m_count == 3 && m_sum == 60
 
   grouped = map.group_by([1, 2, 3, 4, 5, 6]) { it % 2 }
-  assert grouped.get(0).unwrap.size == 3_u64
-  assert grouped.get(1).unwrap.size == 3_u64
+  g0 = grouped.get(0) or return 1
+  assert g0.size == 3_u64
+  g1 = grouped.get(1) or return 1
+  assert g1.size == 3_u64
 
   # 6. Set[T] + Enumerable[T] + for-in
   s = Set[Int64].new
@@ -1563,7 +1565,8 @@ def main -> Int64
   cmd.stdin_str!(big_stdin.as_str)
   res = cmd.output!
   assert res.ok?
-  assert res.unwrap.exit_code == 0_i32
+  res_v = res or return 1
+  assert res_v.exit_code == 0_i32
 
   # 4. Condvar wait_timeout_ms! returns false on timeout
   mtx = Mutex.new
@@ -1821,12 +1824,13 @@ def main -> Int64
   assert encoding.base32_decode("MZXW6=======").err?
   b32_ok = encoding.base32_decode("MZXW6===")
   assert b32_ok.ok?
-  assert b32_ok.unwrap.size == 3_u64
+  b32_v = b32_ok or return 1
+  assert b32_v.size == 3_u64
 
   # 4. sqlite placeholder_count mixed ?1, ? and empty prepare error
   assert sqlite.placeholder_count("SELECT ?1, ?") == 2
   assert sqlite.placeholder_count("SELECT ?3, ?") == 4
-  db = SqliteDb.open_memory.unwrap
+  db = SqliteDb.open_memory or return 1
   assert db.prepare("").err?
   assert db.prepare("   -- just a comment").err?
   _ = db.exec!("CREATE TABLE t (s TEXT, b BLOB)")
@@ -1838,10 +1842,11 @@ def main -> Int64
   blob_in.push!(2_u8)
   q.bind_blob_array!(blob_in)
   assert db.exec_query!(q).ok?
-  rows = db.query_sql!("SELECT s, b FROM t").unwrap
+  rows = db.query_sql!("SELECT s, b FROM t") or return 1
   assert rows.size == 1_u64
-  assert rows[0].get_text(0).unwrap == "hello"
-  assert rows[0].get_blob(1).unwrap.size == 3_u64
+  assert (rows[0].get_text(0) ?? "") == "hello"
+  b_out = rows[0].get_blob(1) or return 1
+  assert b_out.size == 3_u64
   db.close!
 
   # 5. compress lz4_decompress overflow check with large max_out
@@ -2204,33 +2209,33 @@ def main
   assert ffi.read_u64(buf, 12_u64) == 0x0123456789ABCDEF_u64
 
   # 3. std.os.sys eventfd + memfd_create + madvise_dontneed + ioctl_ptr
-  efd = sys.eventfd(3_u32, sys.EFD_CLOEXEC | sys.EFD_NONBLOCK).unwrap
+  efd = sys.eventfd(3_u32, sys.EFD_CLOEXEC | sys.EFD_NONBLOCK) or return 1
   assert efd.valid?
   val_buf = ffi.alloc(8_u64)
   defer do
     ffi.free(val_buf)
   end
-  n_read = efd.read_raw!(val_buf, 8).unwrap
+  n_read = efd.read_raw!(val_buf, 8) or return 1
   assert n_read == 8
   assert ffi.read_u64(val_buf, 0_u64) == 3_u64
 
-  mfd = sys.memfd_create("dm_test_memfd", sys.MFD_CLOEXEC).unwrap
+  mfd = sys.memfd_create("dm_test_memfd", sys.MFD_CLOEXEC) or return 1
   assert mfd.valid?
 
-  mm = sys.mmap_anon_rw(4096).unwrap
+  mm = sys.mmap_anon_rw(4096) or return 1
   ffi.write_u64!(mm.as_ptr, 0_u64, 0xDEADBEEF_u64)
   assert ffi.read_u64(mm.as_ptr, 0_u64) == 0xDEADBEEF_u64
-  _ = sys.madvise_dontneed(mm.as_ptr, 4096).unwrap
+  assert sys.madvise_dontneed(mm.as_ptr, 4096).ok?
   assert ffi.read_u64(mm.as_ptr, 0_u64) == 0_u64
 
   # ioctl_ptr with FIONREAD (0x541B) on a pipe with 5 bytes queued
-  p = sys.pipe.unwrap
-  _ = p.write_str!("hello").unwrap
+  p = sys.pipe or return 1
+  assert p.write_str!("hello").ok?
   avail_buf = ffi.alloc(4_u64)
   defer do
     ffi.free(avail_buf)
   end
-  rc = sys.ioctl_ptr(p.read_fd, 0x541B_u64, avail_buf).unwrap
+  rc = sys.ioctl_ptr(p.read_fd, 0x541B_u64, avail_buf) or return 1
   assert rc == 0_i32
   assert ffi.read_u32(avail_buf, 0_u64) == 5_u32
 

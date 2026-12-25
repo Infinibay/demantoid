@@ -453,31 +453,23 @@ impl ValueArena
   end
 
   pub def obj_get_str(obj_id: Int64, key: StrView) -> Option[String]
-    id_opt = object_get(obj_id, key)
-    return None if id_opt.none?
-    s_opt = as_str(id_opt.unwrap)
-    if s_opt.some?
-      Some(s_opt.unwrap.to_string)
-    else
-      None
-    end
+    id = try object_get(obj_id, key)
+    s = try as_str(id)
+    Some(s.to_string)
   end
 
   pub def obj_get_int(obj_id: Int64, key: StrView) -> Option[Int64]
-    id_opt = object_get(obj_id, key)
-    return None if id_opt.none?
-    as_int(id_opt.unwrap)
+    id = try object_get(obj_id, key)
+    as_int(id)
   end
 
   pub def obj_get_float(obj_id: Int64, key: StrView) -> Option[Float64]
-    id_opt = object_get(obj_id, key)
-    return None if id_opt.none?
-    as_number(id_opt.unwrap)
+    id = try object_get(obj_id, key)
+    as_number(id)
   end
 
   pub def obj_get_bool(obj_id: Int64, key: StrView) -> Option[Bool]
-    id_opt = object_get(obj_id, key)
-    return None if id_opt.none?
-    as_bool(id_opt.unwrap)
+    id = try object_get(obj_id, key)
+    as_bool(id)
   end
 end

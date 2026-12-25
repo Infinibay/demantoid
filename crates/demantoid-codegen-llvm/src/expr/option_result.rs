@@ -520,6 +520,7 @@ impl LlvmCodegen {
             }
             OrFallback::Break => {
                 if let Some((break_lbl, drop_depth, _, _)) = fctx.loop_stack.last().cloned() {
+                    self.emit_unlock_guards_from(fctx, drop_depth);
                     self.emit_auto_join_task_scopes_from(fctx, drop_depth);
                     self.emit_drop_scopes_from(fctx, drop_depth);
                     writeln!(self.body_ir, "  br label %{break_lbl}").unwrap();
@@ -528,6 +529,7 @@ impl LlvmCodegen {
             }
             OrFallback::Next => {
                 if let Some((_, _, cont_lbl, drop_depth)) = fctx.loop_stack.last().cloned() {
+                    self.emit_unlock_guards_from(fctx, drop_depth);
                     self.emit_auto_join_task_scopes_from(fctx, drop_depth);
                     self.emit_drop_scopes_from(fctx, drop_depth);
                     writeln!(self.body_ir, "  br label %{cont_lbl}").unwrap();

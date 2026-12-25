@@ -1391,7 +1391,10 @@ def main -> Int64
   assert !r_err.ok? && r_err.err?
   v1 = r_ok.unwrap_or(-1)
   v2 = r_err.unwrap_or(99)
-  e_msg = r_err.unwrap_err
+  e_msg = match r_err
+  when Ok(_) then "".to_string
+  when Err(e) then e
+  end
 
   m_ok = match parse_pair(5)
   when Ok(s) then s.size.to_i64
@@ -1468,25 +1471,25 @@ def main -> Int64
   b_t: Option[Bool] = Some(true)
   b_f: Option[Bool] = Some(false)
   b_n: Option[Bool] = None
-  assert b_t.some? && !b_t.none? && b_t.unwrap == true
-  assert b_f.some? && !b_f.none? && b_f.unwrap == false
+  assert b_t.some? && !b_t.none? && b_t == true
+  assert b_f.some? && !b_f.none? && b_f == false
   assert !b_n.some? && b_n.none? && b_n.unwrap_or(true) == true
   assert b_t == Some(true) && b_f == Some(false) && b_t != b_f && b_f != b_n && b_n == None
   assert bool_code(b_t) == 10 && bool_code(b_f) == 20 && bool_code(b_n) == 30
-  assert try_bool(b_f).unwrap == true
+  assert (try_bool(b_f) ?? false) == true
   assert try_bool(b_n).none?
 
   ca: Option[Bool] = None
   ca ??= false
-  assert ca.some? && ca.unwrap == false
+  assert ca.some? && ca == false
   ca ??= true
-  assert ca.unwrap == false
+  assert (ca ?? true) == false
 
   c_r: Option[Color] = Some(Color::Red)
   c_b: Option[Color] = Some(Color::Blue)
   c_n: Option[Color] = None
-  assert c_r.some? && !c_r.none? && c_r.unwrap == Color::Red
-  assert c_b.some? && c_b.unwrap == Color::Blue
+  assert c_r.some? && !c_r.none? && c_r == Color::Red
+  assert c_b.some? && c_b == Color::Blue
   assert c_n.none? && c_n.unwrap_or(Color::Green) == Color::Green
   assert c_r == Some(Color::Red) && c_r != c_b && c_r != c_n && c_n == None
   assert color_code(c_r) == 1 && color_code(c_b) == 3 && color_code(c_n) == 0

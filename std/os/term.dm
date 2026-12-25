@@ -101,13 +101,11 @@ pub def isatty_stderr? -> Bool = isatty?(2_i32)
 
 # Follows https://no-color.org/ and TERM=dumb convention.
 pub def no_color? -> Bool
-  nc = os.env("NO_COLOR")
-  if nc.some? && !nc.unwrap.empty?
-    return true
+  if Some(nc) = os.env("NO_COLOR")
+    return true if !nc.empty?
   end
-  t = os.env("TERM")
-  if t.some? && t.unwrap == "dumb"
-    return true
+  if Some(t) = os.env("TERM")
+    return true if t == "dumb"
   end
   false
 end

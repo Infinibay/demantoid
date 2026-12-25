@@ -1235,14 +1235,14 @@ def ok_option(o: Option[Int64]) -> Int64
   c: Bool = o.none?
   d: Bool = o.is_none?
   v1: Int64 = o.unwrap_or(0)
-  v2: Int64 = if o.some? then o.unwrap else 0 end
+  v2: Int64 = if Some(v) = o then v else 0 end
   _ = (a, b, c, d)
   v1 + v2
 end
 
 def ok_option_guard(o: Option[Int64]) -> Int64
   return 0 if o.none?
-  o.unwrap
+  o
 end
 
 def ok_result(r: Result[Int64, String]) -> Int64
@@ -1251,11 +1251,10 @@ def ok_result(r: Result[Int64, String]) -> Int64
   c: Bool = r.err?
   d: Bool = r.is_err?
   _ = (a, b, c, d)
-  if r.err?
-_e: String = r.unwrap_err
-return r.unwrap_or(0)
+  match r
+    when Ok(v) then v
+    when Err(_e) then r.unwrap_or(0)
   end
-  r.unwrap
 end
 
 def ok_array_pop_and_none(mut xs: Array[Int64]) -> Int64
@@ -1840,4 +1839,113 @@ def check_refined -> Result[PositiveU64, String]
 end
 "#;
     check_str(src).expect("auto-synthesized `PositiveU64.try_new` and `BoundedPct.try_new` must typecheck");
+}
+
+#[test]
+fn task_scope_mvs_data_race_rejection_and_unused_handle_warning() {
+    // 1. Mutating an outer non-sync local inside `s.spawn` is rejected with M0010
+    let race_in_spawn = r#"
+def bad_spawn_mut -> Int64
+  buf = "hello".to_string
+  task_scope do |s|
+    t = s.spawn do
+      buf << "!"
+      0
+    end
+    t.join
+  end
+end
+"#;
+    let errs = check_str(race_in_spawn).expect_err("mutating captured local in spawn must fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0010")),
+        "expected M0010, got: {errs:?}"
+    );
+
+    // 2. Mutating a local in parent while borrowed by an active spawn is rejected with M0010
+    let race_in_parent = r#"
+def bad_parent_mut -> Int64
+  buf = "hello".to_string
+  task_scope do |s|
+    t = s.spawn { buf.size }
+    buf << "!"
+    t.join
+  end
+end
+"#;
+    let errs = check_str(race_in_parent).expect_err("mutating local borrowed by spawn must fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0010")),
+        "expected M0010, got: {errs:?}"
+    );
+
+    // 3. Explicit `take` move into `s.spawn(take buf)` is allowed, and parent use-after-move is rejected (M0001)
+    let take_uam = r#"
+def bad_take_uam -> Int64
+  buf = "hello".to_string
+  task_scope do |s|
+    t = s.spawn(take buf) do |mut b|
+      b << "!"
+      b.size
+    end
+    _ = buf.size
+    t.join
+  end
+end
+"#;
+    let errs = check_str(take_uam).expect_err("use after take-move into spawn must fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0001")),
+        "expected M0001, got: {errs:?}"
+    );
+
+    // 4. Unused task handle emits W0001 warning, while `_bg` does not
+    let unused_warn = r#"
+def warn_unused -> Int64
+  task_scope do |s|
+    t = s.spawn { 42 }
+    _bg = s.spawn { 99 }
+    0
+  end
+end
+"#;
+    let checked = check_str(unused_warn).expect("unused handle should warn, not error");
+    assert_eq!(checked.warnings.len(), 1, "expected 1 W0001 warning, got: {:?}", checked.warnings);
+    assert_eq!(checked.warnings[0].code.as_deref(), Some("W0001"));
+}
+
+#[test]
+fn no_panic_forbids_unwrap_and_unwrap_err() {
+    let opt_unwrap = r#"
+def bad_opt(o: Option[Int64]) -> Int64
+  o.unwrap
+end
+"#;
+    let errs = check_str(opt_unwrap).expect_err("Option.unwrap must be rejected");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0020")),
+        "expected T0020, got: {errs:?}"
+    );
+
+    let res_unwrap = r#"
+def bad_res(r: Result[Int64, String]) -> Int64
+  r.unwrap
+end
+"#;
+    let errs = check_str(res_unwrap).expect_err("Result.unwrap must be rejected");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0020")),
+        "expected T0020, got: {errs:?}"
+    );
+
+    let res_unwrap_err = r#"
+def bad_res_err(r: Result[Int64, String]) -> String
+  r.unwrap_err
+end
+"#;
+    let errs = check_str(res_unwrap_err).expect_err("Result.unwrap_err must be rejected");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0020")),
+        "expected T0020, got: {errs:?}"
+    );
 }

@@ -15,8 +15,8 @@ def main -> Int64
   curved  = passing.map { |s| s + 5 }
   high_n  = scores.count { |s| s >= 80 }
 
-  min_v = array.min(scores).unwrap
-  max_v = array.max(scores).unwrap
+  min_v = array.min(scores) or return 1
+  max_v = array.max(scores) or return 1
   avg_v = scores.sum.to_f64 / scores.size.to_f64
 
   puts "Passing:   [#{array.join(passing, ", ")}]"

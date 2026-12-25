@@ -416,26 +416,37 @@ impl LlvmCodegen {
                                             }
                                             let c = self.coerce_val(rhs_val, &existing.ty);
                                             // Copy into temp if needed before dropping old value (handles `s = s + "a"`)
+                                            let is_locked_borrowed = fctx
+                                                .lock_guards
+                                                .iter()
+                                                .any(|(_, _, bp)| bp.as_deref() == Some(name.as_str()));
                                             let existing_dv = self.find_drop_var(name, fctx);
-                                            if let Some(ref dv) = existing_dv {
-                                                if c.reg != dv.ptr {
-                                                    self.emit_drop_var_if_live(dv);
+                                            if is_locked_borrowed {
+                                                if c.reg != existing.ptr && self.is_droppable(&existing.ty) {
+                                                    self.emit_drop_call(&existing.ptr, &existing.ty);
                                                 }
-                                            }
-                                            self.store_into_ptr(&existing.ptr, &c);
-                                            if let Some(ref dv) = existing_dv {
-                                                if owned {
-                                                    writeln!(
-                                                        self.body_ir,
-                                                        "  store i1 true, ptr {}",
-                                                        dv.flag_ptr
-                                                    )
-                                                    .unwrap();
+                                                self.store_into_ptr(&existing.ptr, &c);
+                                            } else {
+                                                if let Some(ref dv) = existing_dv {
+                                                    if c.reg != dv.ptr {
+                                                        self.emit_drop_var_if_live(dv);
+                                                    }
                                                 }
-                                            } else if owned {
-                                                self.register_owned_local_in_fn_scope(
-                                                    name, &existing, fctx,
-                                                );
+                                                self.store_into_ptr(&existing.ptr, &c);
+                                                if let Some(ref dv) = existing_dv {
+                                                    if owned {
+                                                        writeln!(
+                                                            self.body_ir,
+                                                            "  store i1 true, ptr {}",
+                                                            dv.flag_ptr
+                                                        )
+                                                        .unwrap();
+                                                    }
+                                                } else if owned {
+                                                    self.register_owned_local_in_fn_scope(
+                                                        name, &existing, fctx,
+                                                    );
+                                                }
                                             }
                                         }
                                     } else {
@@ -654,6 +665,7 @@ impl LlvmCodegen {
                 if let Some((break_lbl, drop_depth, _, _)) = fctx.loop_stack.last().cloned() {
                     if let Some(g) = guard {
                         self.emit_guarded(g, fctx, |cg, fctx| {
+                            cg.emit_unlock_guards_from(fctx, drop_depth);
                             cg.emit_auto_join_task_scopes_from(fctx, drop_depth);
                             cg.emit_drop_scopes_from(fctx, drop_depth);
                             writeln!(cg.body_ir, "  br label %{break_lbl}").unwrap();
@@ -661,6 +673,7 @@ impl LlvmCodegen {
                         });
                         self.apply_post_exit_guard_narrowing(g, fctx);
                     } else {
+                        self.emit_unlock_guards_from(fctx, drop_depth);
                         self.emit_auto_join_task_scopes_from(fctx, drop_depth);
                         self.emit_drop_scopes_from(fctx, drop_depth);
                         writeln!(self.body_ir, "  br label %{break_lbl}").unwrap();
@@ -672,6 +685,7 @@ impl LlvmCodegen {
                 if let Some((_, _, cont_lbl, drop_depth)) = fctx.loop_stack.last().cloned() {
                     if let Some(g) = guard {
                         self.emit_guarded(g, fctx, |cg, fctx| {
+                            cg.emit_unlock_guards_from(fctx, drop_depth);
                             cg.emit_auto_join_task_scopes_from(fctx, drop_depth);
                             cg.emit_drop_scopes_from(fctx, drop_depth);
                             writeln!(cg.body_ir, "  br label %{cont_lbl}").unwrap();
@@ -679,6 +693,7 @@ impl LlvmCodegen {
                         });
                         self.apply_post_exit_guard_narrowing(g, fctx);
                     } else {
+                        self.emit_unlock_guards_from(fctx, drop_depth);
                         self.emit_auto_join_task_scopes_from(fctx, drop_depth);
                         self.emit_drop_scopes_from(fctx, drop_depth);
                         writeln!(self.body_ir, "  br label %{cont_lbl}").unwrap();

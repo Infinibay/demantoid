@@ -267,11 +267,7 @@ impl[R: Reader] BufReader[R]
 
   # Reads a line stripping trailing `\n` or `\r\n`. Returns `Ok(None)` at EOF.
   pub def read_line! -> Result[Option[String], IoError]
-    raw_opt = try read_until!(10_u8)
-    if raw_opt.none?
-      return Ok(None)
-    end
-    raw = raw_opt.unwrap
+    raw = (try read_until!(10_u8)) or return Ok(None)
     end_idx = raw.size.to_i64
     if end_idx > 0 && raw[end_idx - 1] == 10_u8
       end_idx -= 1

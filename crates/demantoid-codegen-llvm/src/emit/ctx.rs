@@ -59,6 +59,8 @@ pub(crate) struct FnEmitCtx {
     pub(crate) defers: Vec<(String, Vec<Stmt>)>,
     pub(crate) drop_scopes: Vec<Vec<DropVar>>,
     pub(crate) task_scopes: Vec<(String, usize)>,
+    pub(crate) in_io_scope: bool,
+    pub(crate) lock_guards: Vec<(String, usize, Option<String>)>,
     pub(crate) loop_stack: Vec<(String, usize, String, usize)>, // (break_lbl, break_drop_depth, cont_lbl, cont_drop_depth)
     pub(crate) yield_stack: Vec<YieldTarget>,
     pub(crate) inline_ret_stack: Vec<InlineRetFrame>,

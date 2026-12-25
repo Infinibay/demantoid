@@ -82,9 +82,9 @@ end
 def test_decimal
   puts "  [2/8] Testing std.math.decimal (no_alloc exact financial math) ..."
 
-  d1 = Decimal.parse("0.10").unwrap
-  d2 = Decimal.parse("0.20").unwrap
-  d3 = Decimal.parse("0.30").unwrap
+  d1 = Decimal.parse("0.10") or return
+  d2 = Decimal.parse("0.20") or return
+  d3 = Decimal.parse("0.30") or return
   sum12 = d1.add(d2)
   assert sum12.equals?(d3) && sum12.format.eq_str?("0.30")
 
@@ -92,17 +92,22 @@ def test_decimal
   assert price.format.eq_str?("19.99")
   subtotal = price.mul(Decimal.from_int(3))
   assert subtotal.format.eq_str?("59.97")
-  tax_cents = subtotal.mul(Decimal.parse("0.0825").unwrap).round(2)
+  tax_rate = Decimal.parse("0.0825") or return
+  tax_cents = subtotal.mul(tax_rate).round(2)
   assert tax_cents.format.eq_str?("4.95")
   assert subtotal.add(tax_cents).format.eq_str?("64.92")
 
-  assert Decimal.from_int(10).div(Decimal.from_int(3), 4).unwrap.format.eq_str?("3.3333")
-  assert Decimal.from_int(2).div(Decimal.from_int(3), 4).unwrap.format.eq_str?("0.6667")
+  q10_3 = Decimal.from_int(10).div(Decimal.from_int(3), 4) or return
+  assert q10_3.format.eq_str?("3.3333")
+  q2_3 = Decimal.from_int(2).div(Decimal.from_int(3), 4) or return
+  assert q2_3.format.eq_str?("0.6667")
   assert Decimal.from_int(1).div(Decimal.zero, 2).err?
 
-  neg_small = Decimal.parse("-0.05").unwrap
+  neg_small = Decimal.parse("-0.05") or return
   assert neg_small.format.eq_str?("-0.05") && neg_small.compare(Decimal.zero) == -1
-  assert Decimal.parse("1.5").unwrap.compare(Decimal.parse("1.500").unwrap) == 0
+  d_15 = Decimal.parse("1.5") or return
+  d_1500 = Decimal.parse("1.500") or return
+  assert d_15.compare(d_1500) == 0
   assert Decimal.parse("12abc").err?
 
   puts "        PASS"
@@ -122,22 +127,22 @@ def test_bigint
   end
   assert fact50.to_s == "30414093201713378043612608166064768844377641568960512000000000000"
 
-  dr = fact50.div_rem(p128).unwrap
+  dr = fact50.div_rem(p128) or return
   assert dr.quot.mul(p128).add(dr.rem).equals?(fact50)
   assert dr.rem.compare(BigInt.zero) >= 0 && dr.rem.compare(p128) < 0
 
-  big_a = BigInt.parse("123456789012345678901234567890").unwrap
-  big_b = BigInt.parse("-98765432109876543210").unwrap
+  big_a = BigInt.parse("123456789012345678901234567890") or return
+  big_b = BigInt.parse("-98765432109876543210") or return
   s_ab = big_a.add(big_b)
   assert s_ab.to_s == "123456788913580246791358024680"
   assert s_ab.sub(big_b).equals?(big_a)
   assert BigInt.from_i64(Int64::MIN).to_s == "-9223372036854775808"
 
-  g_base = BigInt.parse("99999999999999999999999").unwrap
+  g_base = BigInt.parse("99999999999999999999999") or return
   g_res = g_base.mul(BigInt.from_i64(48)).gcd(g_base.mul(BigInt.from_i64(18)))
   assert g_res.equals?(g_base.mul(BigInt.from_i64(6)))
 
-  mp = BigInt.from_i64(2).mod_pow(BigInt.from_i64(100), BigInt.from_i64(1000000007)).unwrap
+  mp = BigInt.from_i64(2).mod_pow(BigInt.from_i64(100), BigInt.from_i64(1000000007)) or return
   assert mp.to_s == "976371285"
   assert big_a.div_rem(BigInt.zero).err?
 
@@ -243,7 +248,7 @@ def test_linalg_and_fft
   assert math.approx_eq?(linalg.dot([1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 3.0, 4.0, 5.0, 6.0]), 70.0, 0.000001)
 
   a3 = Matrix.from_data(3, 3, [0.0, 2.0, 1.0, 1.0, -2.0, -3.0, -1.0, 1.0, 2.0])
-  sol3 = linalg.lu_solve(a3, [3.0, 0.0, -1.0]).unwrap
+  sol3 = linalg.lu_solve(a3, [3.0, 0.0, -1.0]) or return
   assert math.approx_eq?(sol3[0], 1.0, 0.000001)
   assert math.approx_eq?(sol3[1], 2.0, 0.000001)
   assert math.approx_eq?(sol3[2], -1.0, 0.000001)
@@ -258,8 +263,8 @@ def test_linalg_and_fft
       3.0, 4.0, 2.0, 1.0
   ])
   assert math.approx_eq?(linalg.det(m4), 5.0, 0.000001)
-  inv4 = linalg.inverse(m4).unwrap
-  prod4 = linalg.matmul(m4, inv4).unwrap
+  inv4 = linalg.inverse(m4) or return
+  prod4 = linalg.matmul(m4, inv4) or return
   r = 0
   while r < 4
     c = 0
@@ -272,9 +277,9 @@ def test_linalg_and_fft
   end
 
   # QR decomposition: Q * R == A and Q^T * Q == I
-  qr = linalg.qr_decomp(a3).unwrap
-  qr_prod = linalg.matmul(qr.q, qr.r).unwrap
-  qt_q = linalg.matmul(qr.q.transpose, qr.q).unwrap
+  qr = linalg.qr_decomp(a3) or return
+  qr_prod = linalg.matmul(qr.q, qr.r) or return
+  qt_q = linalg.matmul(qr.q.transpose, qr.q) or return
   r = 0
   while r < 3
     c = 0
@@ -288,8 +293,8 @@ def test_linalg_and_fft
 
   # Cholesky: SPD A == L * L^T
   spd = Matrix.from_data(3, 3, [4.0, 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0])
-  chol = linalg.cholesky(spd).unwrap
-  recon = linalg.matmul(chol, chol.transpose).unwrap
+  chol = linalg.cholesky(spd) or return
+  recon = linalg.matmul(chol, chol.transpose) or return
   assert math.approx_eq?(recon.get(2, 2), 98.0, 0.000001)
   assert linalg.cholesky(Matrix.from_data(2, 2, [1.0, 0.0, 0.0, -1.0])).err?
 

@@ -42,6 +42,7 @@ pub enum Ty {
     Handle(Box<Ty>),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
+    Task(Box<Ty>),
     Tuple(Vec<Ty>),
     Struct {
         name: String,
@@ -113,6 +114,7 @@ impl Ty {
             Ty::Handle(inner) => format!("Handle[{}]", inner.display_name()),
             Ty::Option(inner) => format!("Option[{}]", inner.display_name()),
             Ty::Result(ok, err) => format!("Result[{}, {}]", ok.display_name(), err.display_name()),
+            Ty::Task(t) => format!("Task[{}]", t.display_name()),
             Ty::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(Ty::display_name).collect();
                 format!("({})", parts.join(", "))
@@ -137,6 +139,7 @@ impl Ty {
             Ty::Struct { is_view, .. } => *is_view,
             Ty::Option(inner) => inner.is_view(),
             Ty::Result(ok, err) => ok.is_view() || err.is_view(),
+            Ty::Task(t) => t.is_view(),
             Ty::Tuple(elems) => elems.iter().any(|t| t.is_view()),
             Ty::Refined { base, .. } => base.is_view(),
             _ => false,
@@ -153,6 +156,7 @@ impl Ty {
             | Ty::Option(inner) => inner.contains_view(),
             Ty::Map(k, v) => k.contains_view() || v.contains_view(),
             Ty::Result(ok, err) => ok.contains_view() || err.contains_view(),
+            Ty::Task(t) => t.contains_view(),
             Ty::Tuple(elems) => elems.iter().any(|t| t.contains_view()),
             Ty::Refined { base, .. } => base.contains_view(),
             _ => false,
@@ -331,6 +335,7 @@ impl Ty {
             (Ty::Result(ok1, e1), Ty::Result(ok2, e2)) => {
                 ok1.can_coerce_to(ok2) && e1.can_coerce_to(e2)
             }
+            (Ty::Task(a), Ty::Task(b)) => a.can_coerce_to(b),
             (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
                 a.iter().zip(b.iter()).all(|(x, y)| x.can_coerce_to(y))
             }
@@ -364,6 +369,7 @@ impl Ty {
             Ty::Handle(inner) => Ty::Handle(Box::new(inner.subst(map))),
             Ty::Option(inner) => Ty::Option(Box::new(inner.subst(map))),
             Ty::Result(ok, err) => Ty::Result(Box::new(ok.subst(map)), Box::new(err.subst(map))),
+            Ty::Task(t) => Ty::Task(Box::new(t.subst(map))),
             Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(|t| t.subst(map)).collect()),
             Ty::Refined { name, base } => Ty::Refined {
                 name: name.clone(),
@@ -407,6 +413,7 @@ pub struct FnSig {
     pub is_verified: bool,
     pub is_total: bool,
     pub is_view: bool,
+    pub is_async: bool,
     pub is_trusted: bool,
     pub requires_caller_trusted: bool,
     pub is_extern: bool,
@@ -436,6 +443,7 @@ pub struct CheckedProgram {
     pub instance_mocked_structs: HashSet<String>,
     pub mocked_traits: HashSet<String>,
     pub local_user_fns: HashSet<String>,
+    pub warnings: Vec<Diagnostic>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

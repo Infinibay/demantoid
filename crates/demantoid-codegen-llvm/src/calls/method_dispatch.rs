@@ -2338,14 +2338,14 @@ impl LlvmCodegen {
             }
         }
 
-        // 8d. Structured concurrency: TaskScope.spawn { ... } and TaskHandle.join
+        // 8d. Structured concurrency: TaskScope.spawn { ... } and TaskHandle.join / .wait / .await
         if matches!(bval.ty, CgTy::TaskScope) && field == "spawn" {
             if let Some(blk) = block {
-                return self.emit_task_spawn(blk, fctx);
+                return self.emit_task_spawn(args, blk, fctx);
             }
         }
         if let CgTy::TaskHandle(res_ty) = bval.ty.clone() {
-            if field == "join" {
+            if matches!(field, "join" | "wait" | "await") {
                 let g0 = self.fresh_tmp();
                 let tptr_slot = self.fresh_tmp();
                 let g1 = self.fresh_tmp();

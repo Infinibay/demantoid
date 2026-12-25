@@ -207,20 +207,18 @@ end
 
 # Infallible OS CSPRNG 64-bit word (aborts fail-closed if OS entropy fails; never returns silent zeros).
 pub def csprng_u64 -> UInt64
-  res = try_u64
-  if res.ok?
-    res.unwrap
-  else
-    csprng_fatal_abort(res.unwrap_err)
-    0_u64
+  match try_u64
+    when Ok(v) then v
+    when Err(e)
+      csprng_fatal_abort(e)
+      0_u64
   end
 end
 
 # Infallible OS CSPRNG buffer fill (aborts fail-closed if OS entropy fails; never leaves silent zeros).
 pub def csprng_fill!(mut buf: Array[UInt8])
-  res = try_fill!(mut buf)
-  if res.err?
-    csprng_fatal_abort(res.unwrap_err)
+  if Err(e) = try_fill!(mut buf)
+    csprng_fatal_abort(e)
   end
 end
 
@@ -228,12 +226,11 @@ end
 pub def csprng_bytes(n: Int64) -> Array[UInt8]
   count = clamp_count(n)
   return Array[UInt8].new if count == 0
-  res = try_bytes(count)
-  if res.ok?
-    res.unwrap
-  else
-    csprng_fatal_abort(res.unwrap_err)
-    Array[UInt8].new
+  match try_bytes(count)
+    when Ok(v) then v
+    when Err(e)
+      csprng_fatal_abort(e)
+      Array[UInt8].new
   end
 end
 

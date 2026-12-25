@@ -848,7 +848,7 @@ def main -> Int64
   assert double_opt(None) == -100
 
   r1 = check_res_or_ret(Ok(10))
-  assert r1.ok? && r1.unwrap == 15
+  assert r1.ok? && r1.unwrap_or(0) == 15
   r2 = check_res_or_ret(Err("boom"))
   assert r2.err?
 
@@ -968,7 +968,7 @@ def main -> Int64
   slot: Option[Int64] = None
   slot ??= 42
   slot ??= 88
-  assert slot.unwrap == 42
+  assert (slot ?? 0) == 42
 
   # if v = opt binding
   got = 0
@@ -1125,7 +1125,7 @@ def main -> Int64
   r1 = try_defer_demo(0)
   assert r1.err?
   r2 = try_defer_demo(5)
-  assert r2.ok? && r2.unwrap == 21
+  assert r2.ok? && r2.unwrap_or(0) == 21
   0
 end
 "#,
@@ -1996,8 +1996,8 @@ def main -> Int64
   assert c2.host == "prod.example.org" && c2.port == 443
 
   assert select_opt_str(0).none?
-  assert select_opt_str(1).unwrap == "alpha_heap_string_exceeding_sso_limit"
-  assert select_opt_str(2).unwrap == "beta"
+  assert (select_opt_str(1) ?? "") == "alpha_heap_string_exceeding_sso_limit"
+  assert (select_opt_str(2) ?? "") == "beta"
   puts "PAT39_OK"
   0
 end
@@ -2854,8 +2854,8 @@ def main -> Int64
   assert Mem.size_of[Result[Int64, UInt8]]() == 16_u64
   assert Mem.align_of[Result[Int64, UInt8]]() == 8_u64
 
-  assert wrap_opt(77).unwrap == 77
-  assert wrap_res(88).unwrap == 88
+  assert (wrap_opt(77) ?? 0) == 77
+  assert wrap_res(88).unwrap_or(0) == 88
   puts "LAYOUT55_OK"
   0
 end
@@ -3552,7 +3552,7 @@ def main -> Int64
   arr = seq.to_a
   assert arr.size == 6_u64 && arr[0] == 2 && arr[5] == 17
 
-  assert seq.first.unwrap == 2
+  assert (seq.first ?? 0) == 2
   assert seq.count == 6
   assert seq.count_if { it > 10 } == 3
 
@@ -3570,7 +3570,7 @@ def main -> Int64
   assert sum == 57
 
   found = seq.find { it > 9 }
-  assert found.unwrap == 11
+  assert (found ?? 0) == 11
   assert seq.any? { it == 14 }
   assert seq.all? { it > 0 }
   assert seq.none? { it < 0 }

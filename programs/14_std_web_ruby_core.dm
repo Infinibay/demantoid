@@ -86,7 +86,7 @@ def main -> Int64
   sm.set!("lang", "Demantoid v1")
   assert sm.size == 2
   assert sm.has?("lang") && !sm.has?("missing")
-  assert sm.get("lang").unwrap == "Demantoid v1"
+  assert sm.get("lang").unwrap_or("") == "Demantoid v1"
   assert sm.get_or("missing", "fallback") == "fallback"
 
   # Stress growth + delete + tombstone reuse over 120 keys
@@ -96,8 +96,8 @@ def main -> Int64
     i += 1
   end
   assert sm.size == 122
-  assert sm.get("key_0").unwrap == "val_0"
-  assert sm.get("key_119").unwrap == "val_119"
+  assert sm.get("key_0").unwrap_or("") == "val_0"
+  assert sm.get("key_119").unwrap_or("") == "val_119"
 
   # Delete half (even keys) to exercise tombstones
   i = 0
@@ -110,7 +110,7 @@ def main -> Int64
   assert sm.delete!("key_0").none?
   assert sm.size == 62
   assert !sm.has?("key_42")
-  assert sm.has?("key_43") && sm.get("key_43").unwrap == "val_43"
+  assert sm.has?("key_43") && sm.get("key_43").unwrap_or("") == "val_43"
 
   # Re-insert deleted keys (tombstone reuse)
   i = 0
@@ -119,8 +119,8 @@ def main -> Int64
     i += 1
   end
   assert sm.size == 102
-  assert sm.get("key_0").unwrap == "reborn_0"
-  assert sm.get("key_78").unwrap == "reborn_78"
+  assert sm.get("key_0").unwrap_or("") == "reborn_0"
+  assert sm.get("key_78").unwrap_or("") == "reborn_78"
   assert sm.keys.size == 102 && sm.values.size == 102
 
   sm.clear!
@@ -129,12 +129,12 @@ def main -> Int64
   # Generic map.tally on String words
   corpus = string.words("ruby rust lean ruby demantoid ruby rust")
   im = map.tally(corpus)
-  assert im.get("ruby").unwrap == 3
-  assert im.get("rust").unwrap == 2
-  assert im.get("lean").unwrap == 1
-  assert im.get("demantoid").unwrap == 1
+  assert im.get("ruby").unwrap_or(-1) == 3
+  assert im.get("rust").unwrap_or(-1) == 2
+  assert im.get("lean").unwrap_or(-1) == 1
+  assert im.get("demantoid").unwrap_or(-1) == 1
   assert im.get_or("missing", -1) == -1
-  assert im.delete!("lean").unwrap == 1 && !im.has?("lean")
+  assert im.delete!("lean").unwrap_or(-1) == 1 && !im.has?("lean")
 
   # Map[String, Int64] growth test
   k = 0
@@ -142,7 +142,7 @@ def main -> Int64
     im.set!("n_#{k}", k * 10)
     k += 1
   end
-  assert im.get("n_79").unwrap == 790
+  assert im.get("n_79").unwrap_or(-1) == 790
   assert im.size == 83
   im.clear!
   assert im.empty?
@@ -279,7 +279,7 @@ def main -> Int64
   arr_json = jab.finish!
   assert json.valid?(arr_json)
   assert json.array_len(arr_json) == 5
-  assert json.unescape(json.array_get(arr_json, 0).unwrap) == "x\"y"
+  assert json.unescape(json.array_get(arr_json, 0).unwrap_or("")) == "x\"y"
 
   jb = JsonBuilder.object
   jb.kv_str!("name", "Demantoid")
@@ -290,11 +290,11 @@ def main -> Int64
   jb.kv_raw!("items", arr_json)
   obj_json = jb.finish_object!
   assert json.valid?(obj_json)
-  assert json.get_str(obj_json, "name").unwrap == "Demantoid"
+  assert json.get_str(obj_json, "name").unwrap_or("") == "Demantoid"
   assert json.get_str(obj_json, "missing").none?
-  assert json.get_i64(obj_json, "port").unwrap == 8080
+  assert json.get_i64(obj_json, "port").unwrap_or(-1) == 8080
   assert json.get_i64(obj_json, "missing").none?
-  pi_v = json.get_f64(obj_json, "pi").unwrap
+  pi_v = json.get_f64(obj_json, "pi").unwrap_or(0.0)
   assert pi_v > 3.13 && pi_v < 3.15
   assert json.get_f64(obj_json, "missing").none?
   assert json.is_null?(obj_json, "gc") && !json.is_null?(obj_json, "name")
@@ -321,8 +321,8 @@ def main -> Int64
   assert up.path == "/v1/items"
   assert up.query == "q=hello+world&tag=a%2Fb"
   assert up.fragment == "sec2"
-  assert url.query_get(up.query, "q").unwrap == "hello world"
-  assert url.query_get(up.query, "tag").unwrap == "a/b"
+  assert url.query_get(up.query, "q").unwrap_or("") == "hello world"
+  assert url.query_get(up.query, "tag").unwrap_or("") == "a/b"
 
   up2 = url.parse("https://x.com#top")
   assert up2.scheme == "https" && up2.host == "x.com" && up2.path == "/" && up2.query == "" && up2.fragment == "top"
@@ -335,7 +335,7 @@ def main -> Int64
   qb.add_i64!("page", 3)
   qs_built = qb.build!
   assert qs_built == "q=ruby%20%26%20rust&page=3"
-  assert url.query_get(qs_built, "q").unwrap == "ruby & rust"
+  assert url.query_get(qs_built, "q").unwrap_or("") == "ruby & rust"
   puts "std.net.url OK"
 
   # ============================================================

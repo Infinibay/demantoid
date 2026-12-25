@@ -60,6 +60,10 @@ impl Parser {
                     modifiers.is_gpu = true;
                     modifiers.is_gpu_kernel = true;
                 }
+                TokenKind::Ident(s) if s == "async" => {
+                    self.bump();
+                    modifiers.is_async = true;
+                }
                 TokenKind::Ident(s) if s == "trusted" => {
                     self.bump();
                     let reason = self.parse_opt_trusted_reason()?;

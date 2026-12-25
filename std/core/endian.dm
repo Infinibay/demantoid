@@ -116,29 +116,25 @@ pub def try_read_le_u64(b: Bytes, off: Size) -> Option[UInt64]
 end
 
 pub def try_read_le_i32(b: Bytes, off: Size) -> Option[Int32]
-  opt = try_read_le_u32(b, off)
-  return None if opt.none?
-  res: Int32 = opt.unwrap.to_i64
+  v = try try_read_le_u32(b, off)
+  res: Int32 = v.to_i64
   Some(res)
 end
 
 pub def try_read_be_i32(b: Bytes, off: Size) -> Option[Int32]
-  opt = try_read_be_u32(b, off)
-  return None if opt.none?
-  res: Int32 = opt.unwrap.to_i64
+  v = try try_read_be_u32(b, off)
+  res: Int32 = v.to_i64
   Some(res)
 end
 
 pub def try_read_le_i64(b: Bytes, off: Size) -> Option[Int64]
-  opt = try_read_le_u64(b, off)
-  return None if opt.none?
-  Some(opt.unwrap.to_i64)
+  v = try try_read_le_u64(b, off)
+  Some(v.to_i64)
 end
 
 pub def try_read_be_i64(b: Bytes, off: Size) -> Option[Int64]
-  opt = try_read_be_u64(b, off)
-  return None if opt.none?
-  Some(opt.unwrap.to_i64)
+  v = try try_read_be_u64(b, off)
+  Some(v.to_i64)
 end
 
 pub def read_be_u16(b: Bytes, off: Size) -> UInt16
@@ -377,29 +373,25 @@ impl ByteReader
   end
 
   pub def try_read_le_i32! -> Option[Int32]
-    opt = try_read_le_u32!
-    return None if opt.none?
-    res: Int32 = opt.unwrap.to_i64
+    v = try try_read_le_u32!
+    res: Int32 = v.to_i64
     Some(res)
   end
 
   pub def try_read_be_i32! -> Option[Int32]
-    opt = try_read_be_u32!
-    return None if opt.none?
-    res: Int32 = opt.unwrap.to_i64
+    v = try try_read_be_u32!
+    res: Int32 = v.to_i64
     Some(res)
   end
 
   pub def try_read_le_i64! -> Option[Int64]
-    opt = try_read_le_u64!
-    return None if opt.none?
-    Some(opt.unwrap.to_i64)
+    v = try try_read_le_u64!
+    Some(v.to_i64)
   end
 
   pub def try_read_be_i64! -> Option[Int64]
-    opt = try_read_be_u64!
-    return None if opt.none?
-    Some(opt.unwrap.to_i64)
+    v = try try_read_be_u64!
+    Some(v.to_i64)
   end
 
   pub def read_u8! -> UInt8
@@ -508,8 +500,7 @@ impl ByteReader
   end
 
   pub def read_varint! -> UInt64
-    opt = try_read_varint!
-    if opt.some? then opt.unwrap else 0_u64 end
+    try_read_varint!.unwrap_or(0_u64)
   end
 end
 

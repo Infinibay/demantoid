@@ -206,22 +206,21 @@ def dotenv_expand(val: StrView, parsed: Map[String, String], depth: Int64) -> St
         resolved = String.new
         found = false
         if !var_name.empty?
-          p_opt = parsed.get(var_name)
-          if p_opt.some?
-            pv = p_opt.unwrap
-            if !pv.empty? || !has_default
-              resolved = pv
-              found = true
-            end
-          else
-            e_opt = os.env(var_name)
-            if e_opt.some?
-              ev = e_opt.unwrap
-              if !ev.empty? || !has_default
-                resolved = ev
+          match parsed.get(var_name)
+            when Some(pv)
+              if !pv.empty? || !has_default
+                resolved = pv
                 found = true
               end
-            end
+            when None
+              match os.env(var_name)
+                when Some(ev)
+                  if !ev.empty? || !has_default
+                    resolved = ev
+                    found = true
+                  end
+                when None
+              end
           end
         end
         if found
@@ -316,9 +315,9 @@ def dotenv_load_impl!(text: StrView, override_existing: Bool) -> Result[Int64, I
   out = Map[String, String].new
   keys = Array[String].new
   vals = Array[String].new
-  pr = dotenv_parse_entries(text, mut out, mut keys, mut vals)
-  if pr.err?
-    return Err(IoError.invalid(pr.unwrap_err.message))
+  match dotenv_parse_entries(text, mut out, mut keys, mut vals)
+    when Ok(_) then
+    when Err(err) then return Err(IoError.invalid(err.message))
   end
   loaded: Int64 = 0
   n = keys.size.to_int
@@ -413,22 +412,14 @@ pub def dotenv_get(text: StrView, key: StrView) -> Option[String]
 end
 
 pub def dotenv_get_i64(text: StrView, key: StrView) -> Option[Int64]
-  opt = dotenv_get(text, key)
-  if opt.some?
-    v = opt.unwrap
-    parse_i64_strict(v)
-  else
-    None
-  end
+  v = try dotenv_get(text, key)
+  parse_i64_strict(v)
 end
 
 pub def dotenv_get_bool?(text: StrView, key: StrView) -> Bool
-  opt = dotenv_get(text, key)
-  if opt.some?
-    v = opt.unwrap
-    v.casecmp?("true") || v.casecmp?("yes") || v == "1" || v.casecmp?("on")
-  else
-    false
+  match dotenv_get(text, key)
+    when Some(v) then v.casecmp?("true") || v.casecmp?("yes") || v == "1" || v.casecmp?("on")
+    when None then false
   end
 end
 
@@ -505,13 +496,8 @@ pub def ini_get(text: StrView, section: StrView, key: StrView) -> Option[String]
 end
 
 pub def ini_get_unescaped(text: StrView, section: StrView, key: StrView) -> Option[String]
-  opt = ini_get(text, section, key)
-  if opt.some?
-    raw = opt.unwrap
-    Some(unescape_dq(raw))
-  else
-    None
-  end
+  raw = try ini_get(text, section, key)
+  Some(unescape_dq(raw))
 end
 
 def interpolate_depth(text: StrView, section: StrView, val: StrView, depth: Int64) -> String
@@ -524,18 +510,14 @@ def interpolate_depth(text: StrView, section: StrView, val: StrView, depth: Int6
       if close = val.slice(i + 2, len).find_char('}')
         if close > 0
           var_name = val.slice(i + 2, i + 2 + close).trim
-          o1 = ini_get_unescaped(text, section, var_name)
-          resolved = if o1.some?
-            o1.unwrap
-          elsif !section.empty?
-            o2 = ini_get_unescaped(text, "", var_name)
-            if o2.some?
-              o2.unwrap
-            else
-              String.new
-            end
-          else
-            String.new
+          resolved = match ini_get_unescaped(text, section, var_name)
+            when Some(v1) then v1
+            when None
+              if !section.empty?
+                ini_get_unescaped(text, "", var_name).unwrap_or(String.new)
+              else
+                String.new
+              end
           end
           buf << interpolate_depth(text, section, resolved, depth + 1)
           i = i + 2 + close + 1
@@ -550,32 +532,19 @@ def interpolate_depth(text: StrView, section: StrView, val: StrView, depth: Int6
 end
 
 pub def ini_get_interpolated(text: StrView, section: StrView, key: StrView) -> Option[String]
-  opt = ini_get_unescaped(text, section, key)
-  if opt.some?
-    unesc = opt.unwrap
-    Some(interpolate_depth(text, section, unesc, 0))
-  else
-    None
-  end
+  unesc = try ini_get_unescaped(text, section, key)
+  Some(interpolate_depth(text, section, unesc, 0))
 end
 
 pub def ini_get_i64(text: StrView, section: StrView, key: StrView) -> Option[Int64]
-  opt = ini_get(text, section, key)
-  if opt.some?
-    v = opt.unwrap
-    parse_i64_strict(v)
-  else
-    None
-  end
+  v = try ini_get(text, section, key)
+  parse_i64_strict(v)
 end
 
 pub def ini_get_bool?(text: StrView, section: StrView, key: StrView) -> Bool
-  opt = ini_get(text, section, key)
-  if opt.some?
-    v = opt.unwrap
-    v.casecmp?("true") || v.casecmp?("yes") || v == "1" || v.casecmp?("on")
-  else
-    false
+  match ini_get(text, section, key)
+    when Some(v) then v.casecmp?("true") || v.casecmp?("yes") || v == "1" || v.casecmp?("on")
+    when None then false
   end
 end
 

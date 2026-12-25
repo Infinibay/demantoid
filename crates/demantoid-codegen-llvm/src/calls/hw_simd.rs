@@ -199,6 +199,8 @@ impl LlvmCodegen {
                     defers: Vec::new(),
                     drop_scopes: vec![Vec::new()],
                     task_scopes: Vec::new(),
+                    in_io_scope: false,
+                    lock_guards: Vec::new(),
                     loop_stack: Vec::new(),
                     yield_stack: Vec::new(),
                     inline_ret_stack: Vec::new(),

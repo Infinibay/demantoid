@@ -71,6 +71,8 @@ impl LlvmCodegen {
             defers: Vec::new(),
             drop_scopes: vec![Vec::new()],
             task_scopes: Vec::new(),
+            in_io_scope: false,
+            lock_guards: Vec::new(),
             loop_stack: Vec::new(),
             yield_stack: Vec::new(),
             inline_ret_stack: Vec::new(),
@@ -737,7 +739,272 @@ impl LlvmCodegen {
                 arg_vals.push((self.zero_val(pty), false));
             }
         }
+        if meta.is_async {
+            return self.emit_async_fn_spawn(meta, self_ptr, arg_vals, fctx);
+        }
         self.emit_direct_call_with_lvalue_vals(meta, self_ptr, arg_vals, fctx)
+    }
+
+    pub(crate) fn emit_async_fn_spawn(
+        &mut self,
+        meta: &FnMeta,
+        self_ptr: Option<&str>,
+        arg_vals: Vec<(Val, bool)>,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let task_id = self.task_counter;
+        self.task_counter += 1;
+        let env_ty_name = format!("%async_env_{task_id}");
+        let node_ty_name = format!("%async_node_{task_id}");
+        let tramp_name = format!("dm_async_tramp_{task_id}");
+
+        let res_ty = meta.ret.clone();
+        let mut coerced_args: Vec<(Val, CgTy)> = Vec::with_capacity(arg_vals.len());
+        for (i, (val, _is_lv)) in arg_vals.into_iter().enumerate() {
+            let pty = meta
+                .params
+                .get(i)
+                .map(|(_, _, t)| t.clone())
+                .unwrap_or_else(|| val.ty.clone());
+            let cv = self.coerce_val(val, &pty);
+            coerced_args.push((cv, pty));
+        }
+
+        // Build %async_env_N = type { <ret_slot>, [ptr self,] <arg0>, <arg1>, ... }
+        let mut env_fields = vec![res_ty.llvm_slot_name(self.opts.target)];
+        let has_self = self_ptr.is_some();
+        if has_self {
+            env_fields.push("ptr".to_string());
+        }
+        for (_, pty) in &coerced_args {
+            env_fields.push(pty.llvm_slot_name(self.opts.target));
+        }
+        self.extra_types
+            .push(format!("{env_ty_name} = type {{ {} }}", env_fields.join(", ")));
+        self.extra_types
+            .push(format!("{node_ty_name} = type {{ ptr, {env_ty_name} }}"));
+
+        // Emit outlined trampoline `@dm_async_tramp_N(ptr %env) -> ptr`
+        let parent_body = std::mem::take(&mut self.body_ir);
+        let parent_allocas = std::mem::take(&mut self.entry_allocas);
+
+        let mut tramp_fctx = FnEmitCtx {
+            fn_name: tramp_name.clone(),
+            llvm_name: tramp_name.clone(),
+            is_tail_recursive: false,
+            is_verified: false,
+            in_trusted_block: false,
+            saturating_mode: false,
+            active_cpu_features: Vec::new(),
+            task_env_ty: Some(env_ty_name.clone()),
+            immutable_param_bounds: HashMap::new(),
+            owner: None,
+            ret_ty: CgTy::Void,
+            ret_binding: "result".to_string(),
+            locals: HashMap::new(),
+            old_snapshots: HashMap::new(),
+            contracts: Vec::new(),
+            defers: Vec::new(),
+            drop_scopes: vec![Vec::new()],
+            task_scopes: Vec::new(),
+            in_io_scope: false,
+            lock_guards: Vec::new(),
+            loop_stack: Vec::new(),
+            yield_stack: Vec::new(),
+            inline_ret_stack: Vec::new(),
+            narrowed_option_origins: HashMap::new(),
+            terminated: false,
+            subst: HashMap::new(),
+            expected_ty: None,
+            mock_builders: HashMap::new(),
+            coalesced_array_bounds: HashMap::new(),
+            unchecked_arrays: HashMap::new(),
+            in_versioned_loop: false,
+            ret_by_val: false,
+            rvo_dest: None,
+            allow_verified_opts: false,
+            verified_in_bounds: HashSet::new(),
+            stack_promoted_arrays: HashMap::new(),
+            active_stack_promoted_arrays: HashSet::new(),
+            container_alloc_hints: HashMap::new(),
+        };
+
+        let tramp_self_ptr = if has_self {
+            let sgep = self.fresh_tmp();
+            let sptr = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {sgep} = getelementptr inbounds {env_ty_name}, ptr %env, i32 0, i32 1"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {sptr} = load ptr, ptr {sgep}").unwrap();
+            Some(sptr)
+        } else {
+            None
+        };
+        let arg_base_idx = if has_self { 2 } else { 1 };
+        let mut call_vals: Vec<(Val, bool)> = Vec::with_capacity(coerced_args.len());
+        let mut arg_slots_to_drop: Vec<(String, CgTy)> = Vec::new();
+        for (i, (_, pty)) in coerced_args.iter().enumerate() {
+            let agep = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {agep} = getelementptr inbounds {env_ty_name}, ptr %env, i32 0, i32 {}",
+                arg_base_idx + i
+            )
+            .unwrap();
+            let v = self.load_slot(&LocalSlot {
+                ptr: agep.clone(),
+                ty: pty.clone(),
+            });
+            if self.is_droppable(pty) && !self.contains_custom_drop(pty) {
+                arg_slots_to_drop.push((agep, pty.clone()));
+            }
+            call_vals.push((v, false));
+        }
+
+        let mut sync_meta = meta.clone();
+        sync_meta.is_async = false;
+        let call_res = self.emit_direct_call_with_lvalue_vals(
+            &sync_meta,
+            tramp_self_ptr.as_deref(),
+            call_vals,
+            &tramp_fctx,
+        );
+        if !matches!(res_ty, CgTy::Void) {
+            let rgep = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {rgep} = getelementptr inbounds {env_ty_name}, ptr %env, i32 0, i32 0"
+            )
+            .unwrap();
+            let rv = self.coerce_val(call_res, &res_ty);
+            self.store_into_ptr(&rgep, &rv);
+        }
+        for (ptr, ty) in &arg_slots_to_drop {
+            self.emit_drop_call(ptr, ty);
+        }
+        writeln!(self.body_ir, "  ret ptr null").unwrap();
+
+        let tramp_body = std::mem::replace(&mut self.body_ir, parent_body);
+        let tramp_allocas = std::mem::replace(&mut self.entry_allocas, parent_allocas);
+        writeln!(
+            self.outlined_fns,
+            "\ndefine internal ptr @{tramp_name}(ptr %env) #0 {{"
+        )
+        .unwrap();
+        writeln!(self.outlined_fns, "entry:").unwrap();
+        self.outlined_fns.push_str(&tramp_allocas);
+        self.outlined_fns.push_str(&tramp_body);
+        writeln!(self.outlined_fns, "}}").unwrap();
+
+        // Caller side: allocate %async_node_N, populate args, spawn (OS thread or cooperative io_scope)
+        let sz = self.opts.target.size_ty();
+        let node_sz_ptr = self.fresh_tmp();
+        let node_sz = self.fresh_tmp();
+        let node_ptr = self.fresh_tmp();
+        let env_ptr = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {node_sz_ptr} = getelementptr {node_ty_name}, ptr null, i32 1"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {node_sz} = ptrtoint ptr {node_sz_ptr} to {sz}"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {node_ptr} = call ptr @dm_rt_ffi_alloc({sz} {node_sz})"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  call void @llvm.memset.p0.{sz}(ptr {node_ptr}, i8 0, {sz} {node_sz}, i1 false)"
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  {env_ptr} = getelementptr inbounds {node_ty_name}, ptr {node_ptr}, i32 0, i32 1"
+        )
+        .unwrap();
+        if let Some(sp) = self_ptr {
+            let sgep = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {sgep} = getelementptr inbounds {env_ty_name}, ptr {env_ptr}, i32 0, i32 1"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  store ptr {sp}, ptr {sgep}").unwrap();
+        }
+        for (i, (cv, pty)) in coerced_args.iter().enumerate() {
+            let agep = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {agep} = getelementptr inbounds {env_ty_name}, ptr {env_ptr}, i32 0, i32 {}",
+                arg_base_idx + i
+            )
+            .unwrap();
+            if self.is_droppable(pty) && !self.contains_custom_drop(pty) {
+                self.emit_clone_into_ptr(&agep, &cv.reg, pty);
+            } else {
+                self.store_into_ptr(&agep, cv);
+            }
+        }
+
+        if fctx.in_io_scope {
+            // Cooperative single-threaded execution inside `io_scope`
+            writeln!(
+                self.body_ir,
+                "  call ptr @{tramp_name}(ptr {env_ptr})"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  store ptr null, ptr {node_ptr}").unwrap();
+        } else {
+            // Concurrent OS-thread execution (default & inside `task_scope`)
+            let spawned = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {spawned} = call ptr @dm_task_spawn(ptr @{tramp_name}, ptr {env_ptr})"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  store ptr {spawned}, ptr {node_ptr}").unwrap();
+        }
+
+        if let Some((scope_arr, _)) = fctx.task_scopes.last().cloned() {
+            let nslot = self.store_to_slot(&Val {
+                reg: node_ptr.clone(),
+                ty: CgTy::RawPtr,
+            });
+            writeln!(
+                self.body_ir,
+                "  call void @dm_array_push(ptr {scope_arr}, ptr {})",
+                nslot.ptr
+            )
+            .unwrap();
+        }
+
+        let handle_ty = CgTy::TaskHandle(Box::new(res_ty));
+        let handle = self.alloc_agg(&handle_ty);
+        let h0 = self.fresh_tmp();
+        let h1 = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {h0} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 0",
+            handle.reg
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  store ptr {node_ptr}, ptr {h0}").unwrap();
+        writeln!(
+            self.body_ir,
+            "  {h1} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 1",
+            handle.reg
+        )
+        .unwrap();
+        writeln!(self.body_ir, "  store ptr {env_ptr}, ptr {h1}").unwrap();
+        let _ = &mut tramp_fctx;
+        handle
     }
 
     pub(crate) fn emit_direct_call_with_vals(

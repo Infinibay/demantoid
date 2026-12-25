@@ -42,15 +42,15 @@ def test_generic_collections
   m.set!("gc", "zero")
   m.set!("verifier", "native")
   assert m.size == 3 && m.has?("lang")
-  assert m.get("lang").unwrap == "demantoid"
+  assert m.get("lang").unwrap_or("") == "demantoid"
   assert m.get_or("missing", "default") == "default"
-  assert m.delete!("gc").unwrap == "zero"
+  assert m.delete!("gc").unwrap_or("") == "zero"
   assert m.size == 2 && m.get("gc").none?
 
   im = Map[Int64, Int64].new
   im.set!(1000, 42)
   im.set!(-50, 99)
-  assert im.get(1000).unwrap == 42 && im.get(-50).unwrap == 99
+  assert im.get(1000).unwrap_or(-1) == 42 && im.get(-50).unwrap_or(-1) == 99
 
   # map.tally[String]
   words = Array[String].new
@@ -60,8 +60,8 @@ def test_generic_collections
   words.push!("demantoid")
   words.push!("ruby")
   counts = map.tally(words)
-  assert counts.get("ruby").unwrap == 3
-  assert counts.get("rust").unwrap == 1
+  assert counts.get("ruby").unwrap_or(-1) == 3
+  assert counts.get("rust").unwrap_or(-1) == 1
 
   # Generic Set[String] & Set[Int64]
   s1 = Set[String].new
@@ -92,15 +92,15 @@ def test_generic_collections
     end
     i += 1
   end
-  assert dq.size == 20 && dq.front.unwrap == 19 && dq.back.unwrap == 18
-  assert dq.pop_front!.unwrap == 19 && dq.pop_back!.unwrap == 18 && dq.size == 18
+  assert dq.size == 20 && dq.front.unwrap_or(-1) == 19 && dq.back.unwrap_or(-1) == 18
+  assert dq.pop_front!.unwrap_or(-1) == 19 && dq.pop_back!.unwrap_or(-1) == 18 && dq.size == 18
 
   dqs = Deque[String].new
   dqs.push_back!("mid".to_string)
   dqs.push_front!("first".to_string)
   dqs.push_back!("last".to_string)
-  assert dqs.get(0).unwrap == "first" && dqs.get(2).unwrap == "last"
-  assert dqs.pop_front!.unwrap == "first" && dqs.pop_back!.unwrap == "last"
+  assert dqs.get(0).unwrap_or("") == "first" && dqs.get(2).unwrap_or("") == "last"
+  assert dqs.pop_front!.unwrap_or("") == "first" && dqs.pop_back!.unwrap_or("") == "last"
 
   # Generic BinaryHeap[Int64] (min-heap)
   heap = BinaryHeap[Int64].new
@@ -110,10 +110,10 @@ def test_generic_collections
     heap.push!(vals[i])
     i += 1
   end
-  assert heap.peek.unwrap == -3
+  assert heap.peek.unwrap_or(-999) == -3
   sorted_out = Array[Int64].new
-  while !heap.empty?
-    sorted_out.push!(heap.pop!.unwrap)
+  while Some(v) = heap.pop!
+    sorted_out.push!(v)
   end
   assert array.join(sorted_out, ",") == "-3,0,7,7,15,19,42,100"
 
@@ -123,7 +123,7 @@ def test_generic_collections
   lru.put!("b".to_string, 2)
   lru.put!("c".to_string, 3)
   assert lru.size == 3
-  assert lru.get!("a".to_string).unwrap == 1
+  assert lru.get!("a".to_string).unwrap_or(-1) == 1
   lru.put!("d".to_string, 4) # evicts LRU "b"
   assert !lru.has?("b".to_string)
   assert lru.has?("a".to_string) && lru.has?("c".to_string) && lru.has?("d".to_string)
@@ -157,12 +157,12 @@ def test_iter_array_algo_range
   ri = iter.range_iter_step(0, 10, 2)
   assert ri.sum! == 20 # 0 + 2 + 4 + 6 + 8
   ai = iter.array_iter([10, 20, 30])
-  assert ai.peek.unwrap == 10 && ai.next!.unwrap == 10 && ai.remaining == 2
+  assert ai.peek.unwrap_or(-1) == 10 && ai.next!.unwrap_or(-1) == 10 && ai.remaining == 2
 
   # Generic array helpers
-  assert array.min([9, -4, 7]).unwrap == -4
-  assert array.max([9, -4, 7]).unwrap == 9
-  assert array.contains?([1, 2, 3], 2) && array.index_of([1, 2, 3], 3).unwrap == 2
+  assert array.min([9, -4, 7]).unwrap_or(0) == -4
+  assert array.max([9, -4, 7]).unwrap_or(0) == 9
+  assert array.contains?([1, 2, 3], 2) && array.index_of([1, 2, 3], 3).unwrap_or(-1) == 2
   assert array.join(array.uniq([3, 1, 3, 2, 1, 4]), ",") == "3,1,2,4"
   z = array.zip([1, 2, 3], [10, 20])
   assert z.size == 2_u64
@@ -175,7 +175,7 @@ def test_iter_array_algo_range
   algo.sort!(mut nums)
   assert algo.sorted?(nums)
   assert array.join(nums, ",") == "-100,-5,0,3,7,7,19,42"
-  assert algo.binary_search(nums, 19).unwrap == 6
+  assert algo.binary_search(nums, 19).unwrap_or(-1) == 6
   assert algo.binary_search(nums, 18).none?
   assert algo.lower_bound(nums, 7) == 4 && algo.upper_bound(nums, 7) == 6
   algo.dedup!(mut nums)
@@ -189,13 +189,13 @@ def test_iter_array_algo_range
   algo.sort!(mut names)
   assert algo.sorted?(names)
   assert names[0] == "alpha" && names[3] == "zeta"
-  assert algo.binary_search(names, "mu".to_string).unwrap == 2
+  assert algo.binary_search(names, "mu".to_string).unwrap_or(-1) == 2
   assert algo.levenshtein("kitten", "sitting") == 3
 
   # IntRange & range.intersect
   r1 = IntRange.inclusive(0, 10)
   assert array.join(r1.step_array(3), ",") == "0,3,6,9"
-  inter = range.intersect(IntRange.inclusive(2, 8), IntRange.exclusive(5, 12)).unwrap
+  inter = range.intersect(IntRange.inclusive(2, 8), IntRange.exclusive(5, 12)) or return
   assert array.join(inter.to_array, ",") == "5,6,7,8"
   assert range.intersect(IntRange.inclusive(2, 8), IntRange.exclusive(10, 15)).none?
 
@@ -224,7 +224,7 @@ def test_unicode
   # Display width: ASCII=1, CJK=2, Emoji=2, Combining acute (U+0301)=0
   assert unicode.display_width("日本語") == 6
   assert unicode.display_width("🚀💎") == 4
-  e_decomposed = "e" + unicode.encode_char(0x0301).unwrap # 'e' + COMBINING ACUTE ACCENT
+  e_decomposed = "e" + unicode.encode_char(0x0301).unwrap_or("") # 'e' + COMBINING ACUTE ACCENT
   e_precomposed = "é"                                    # U+00E9
   assert unicode.display_width(e_decomposed) == 1
 
@@ -301,28 +301,31 @@ def test_regex
   puts "  [5/6] Testing std.text.regex (Thompson NFA + ParseError + ReDoS resistance) ..."
 
   # Compile errors return structured ParseError
-  bad = Regex.compile("(abc")
-  assert bad.err? && !bad.unwrap_err.message.empty?
+  if Err(e_bad) = Regex.compile("(abc")
+    assert !e_bad.message.empty?
+  else
+    assert false
+  end
   assert Regex.compile("abc)").err?
   assert Regex.compile("[a-z").err?
   assert Regex.compile("[z-a]").err?
   assert Regex.compile("*abc").err?
   assert Regex.compile("abc\\").err?
 
-  re_anchor = Regex.compile("^hello.*world$").unwrap
+  re_anchor = Regex.compile("^hello.*world$") or return
   assert re_anchor.is_match?("hello demantoid world")
   assert !re_anchor.is_match?("say hello world")
 
-  re_email = Regex.compile("[a-zA-Z0-9._-]+@[a-z0-9-]+\\.[a-z]+").unwrap
-  m_email = re_email.find("contact: dev_team@demantoid-lang.org today!").unwrap
+  re_email = Regex.compile("[a-zA-Z0-9._-]+@[a-z0-9-]+\\.[a-z]+") or return
+  m_email = re_email.find("contact: dev_team@demantoid-lang.org today!") or return
   assert m_email.as_str == "dev_team@demantoid-lang.org"
 
-  re_num = Regex.compile("\\d+").unwrap
+  re_num = Regex.compile("\\d+") or return
   all_nums = re_num.find_all("a=10, b=205, c=3")
   assert all_nums.size == 3_u64
   assert all_nums[0].as_str == "10" && all_nums[1].as_str == "205" && all_nums[2].as_str == "3"
 
-  re_ws = Regex.compile("\\s+").unwrap
+  re_ws = Regex.compile("\\s+") or return
   assert re_ws.replace("a   b\t\tc", "-") == "a-b\t\tc"
   assert re_ws.replace_all("a   b\t\tc  d", "-") == "a-b-c-d"
   parts = re_ws.split("one  two\tthree\nfour")
@@ -330,10 +333,10 @@ def test_regex
 
   # ReDoS pathological test: (a+)+b against 60 'a's + 'c' (linear time!)
   t0 = Clock.monotonic_ns
-  re_redos = Regex.compile("(a+)+b").unwrap
+  re_redos = Regex.compile("(a+)+b") or return
   assert !re_redos.is_match?(string.repeat("a", 60) + "c")
   assert re_redos.is_match?(string.repeat("a", 60) + "b")
-  re_cox = Regex.compile(string.repeat("a?", 25) + string.repeat("a", 25)).unwrap
+  re_cox = Regex.compile(string.repeat("a?", 25) + string.repeat("a", 25)) or return
   assert re_cox.is_match?(string.repeat("a", 25))
   assert !re_cox.is_match?(string.repeat("a", 24))
   elapsed_ms = (Clock.monotonic_ns - t0) / 1000000

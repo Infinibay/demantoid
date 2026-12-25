@@ -44,16 +44,16 @@ def test_sys_verified_and_pipe
 
   # Pipe + poll + read/write + non-blocking + RAII OwnedFd Drop
   if true
-    p = sys.pipe.unwrap
+    p = sys.pipe or return
     assert p.read_open? && p.write_open?
     assert p.read_fd >= 0_i32 && p.write_fd >= 0_i32
 
-    assert p.poll_writable(100_i32).unwrap
-    assert !p.poll_readable(0_i32).unwrap
+    assert p.poll_writable(100_i32).unwrap_or(false)
+    assert !p.poll_readable(0_i32).unwrap_or(true)
 
-    assert p.write_str!("hello-demantoid-pipe").unwrap == 20
-    assert p.poll_readable(100_i32).unwrap
-    assert p.read_string!(64).unwrap == "hello-demantoid-pipe"
+    assert p.write_str!("hello-demantoid-pipe").unwrap_or(-1) == 20
+    assert p.poll_readable(100_i32).unwrap_or(false)
+    assert p.read_string!(64).unwrap_or("") == "hello-demantoid-pipe"
 
     assert p.set_nonblocking!(true).ok?
     # OwnedFd impl Drop closes both pipe ends deterministically on scope exit
@@ -68,19 +68,19 @@ def test_sys_mmap_and_signals
 
   # Scope-managed RAII Mmap
   if true
-    m = Mmap.anon_rw(page).unwrap
+    m = Mmap.anon_rw(page) or return
     assert m.valid? && m.size == page
     assert m.readable? && m.writable?
 
-    assert m.write_str!("Demantoid Mmap Region!").unwrap == 22
-    assert m.read_cstr.unwrap == "Demantoid Mmap Region!"
+    assert m.write_str!("Demantoid Mmap Region!").unwrap_or(-1) == 22
+    assert m.read_cstr.unwrap_or("") == "Demantoid Mmap Region!"
     assert m.equals_bytes?("Demantoid Mmap Region!".as_bytes)
 
     # Switch mapping to read-only via mprotect!
     assert m.mprotect!(PROT_READ).ok?
     assert m.readable? && !m.writable?
 
-    assert m.read_cstr.unwrap == "Demantoid Mmap Region!"
+    assert m.read_cstr.unwrap_or("") == "Demantoid Mmap Region!"
     assert m.fill!(0xAA_u8).err?
 
     # Restore RW and fill
@@ -91,7 +91,7 @@ def test_sys_mmap_and_signals
   end
 
   # Explicit unmap! is idempotent with Drop
-  m2 = sys.mmap_anon_rw(page).unwrap
+  m2 = sys.mmap_anon_rw(page) or return
   assert m2.unmap!.ok?
   assert !m2.valid?
   assert m2.unmap!.ok?
@@ -142,7 +142,7 @@ def test_os_and_env
   page = os.page_size
   cpus = os.cpu_count
   host = os.hostname
-  orig_cwd = os.cwd.unwrap
+  orig_cwd = os.cwd or return
   tmp = os.temp_dir
   home = os.home_dir
 
@@ -152,9 +152,9 @@ def test_os_and_env
 
   # chdir! to temp_dir and back
   assert os.chdir!(tmp).ok?
-  assert !os.cwd.unwrap.empty?
+  assert !os.cwd.unwrap_or("").empty?
   assert os.chdir!(orig_cwd).ok?
-  assert os.cwd.unwrap == orig_cwd
+  assert os.cwd.unwrap_or("") == orig_cwd
   assert os.chdir!("/demantoid_nonexistent_dir_xyz_99999").err?
 
   # Consolidated env & args API
@@ -166,7 +166,7 @@ def test_os_and_env
 
   assert os.set_env!(key, "emerald_42").ok?
   assert os.env_has?(key)
-  assert os.env(key).unwrap == "emerald_42"
+  assert os.env(key).unwrap_or("") == "emerald_42"
   assert os.env_or(key, "fallback_val") == "emerald_42"
   assert os.remove_env!(key).ok?
   assert !os.env_has?(key)
@@ -295,12 +295,12 @@ def test_mem_no_alloc
   s0 = pool.alloc!(1000)
   s1 = pool.alloc!(2000)
   s2 = pool.alloc!(3000)
-  assert s0.unwrap == 0_u64 && s1.unwrap == 1_u64 && s2.unwrap == 2_u64
+  assert s0.unwrap_or(999_u64) == 0_u64 && s1.unwrap_or(999_u64) == 1_u64 && s2.unwrap_or(999_u64) == 2_u64
   assert pool.used_count == 3_u64
-  assert pool.set!(1_u64, 2500) && pool.get(1_u64).unwrap == 2500
+  assert pool.set!(1_u64, 2500) && pool.get(1_u64).unwrap_or(-1) == 2500
   assert pool.free!(1_u64) && pool.get(1_u64).none?
-  assert pool.alloc!(9999).unwrap == 1_u64
-  assert pool.get(1_u64).unwrap == 9999
+  assert pool.alloc!(9999).unwrap_or(999_u64) == 1_u64
+  assert pool.get(1_u64).unwrap_or(-1) == 9999
 
   k = 0
   while k < 61
@@ -322,11 +322,11 @@ def test_mem_no_alloc
 
   # BumpArena256 & RingBuf64
   arena = BumpArena256.new
-  assert arena.alloc_aligned!(5_u64, 1_u64).unwrap == 0_u64
-  assert arena.alloc_aligned!(16_u64, 8_u64).unwrap == 8_u64
+  assert arena.alloc_aligned!(5_u64, 1_u64).unwrap_or(999_u64) == 0_u64
+  assert arena.alloc_aligned!(16_u64, 8_u64).unwrap_or(999_u64) == 8_u64
   assert arena.used == 24_u64
   assert arena.write_byte!(8_u64, 0x7F_u8)
-  assert arena.read_byte(8_u64).unwrap == 0x7F_u8
+  assert arena.read_byte(8_u64).unwrap_or(0_u8) == 0x7F_u8
   assert arena.reset_secure! == 0_u8 && arena.used == 0_u64
 
   rb = RingBuf64.new

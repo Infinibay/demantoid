@@ -793,8 +793,8 @@ describe "Sibling A" do
     vm = VmTypeA.new(vcpus: 4)
     expect(vm.vcpus).to_eq(4)
 
-    # Bug #1: Option[Big96].unwrap & test.ok! return intact struct fields at -O1
-    b1 = make_opt_big().unwrap
+    # Bug #1: Option[Big96] unwrap via test.some! & test.ok! return intact struct fields at -O1
+    b1 = test.some!(make_opt_big())
     expect(b1.f0).to_eq(11_u64)
     expect(b1.f11).to_eq(122_u64)
 

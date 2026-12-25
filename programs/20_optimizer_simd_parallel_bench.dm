@@ -125,7 +125,7 @@ def optbench_simd_dot_and_matmul -> Int64
   end
 
   t1 = Instant.now
-  prod = linalg.matmul(m1, m2).unwrap
+  prod = linalg.matmul(m1, m2) or return 0
   mm_us = t1.elapsed.as_us
   tr = prod.trace
   if dot <= 0.0 || tr <= 0.0

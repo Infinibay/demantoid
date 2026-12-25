@@ -524,6 +524,7 @@ pub(crate) struct FnMeta {
     pub(crate) param_defaults: Vec<Option<Expr>>,
     pub(crate) ret: CgTy,
     pub(crate) is_method_of: Option<String>,
+    pub(crate) is_async: bool,
 }
 
 #[derive(Debug, Clone)]

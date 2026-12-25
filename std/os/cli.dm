@@ -577,20 +577,13 @@ impl CliArgs
   end
 
   pub def get_opt_or(name: StrView, fallback: StrView) -> String
-    opt = lookup_opt(@opt_names, @opt_present, @opt_vals, name)
-    if opt.some?
-      opt.unwrap
-    else
-      fallback.to_string
-    end
+    lookup_opt(@opt_names, @opt_present, @opt_vals, name).unwrap_or(fallback.to_string)
   end
 
   pub def get_opt_i64(name: StrView) -> Result[Int64, ParseError]
-    opt = lookup_opt(@opt_names, @opt_present, @opt_vals, name)
-    if opt.some?
-      parse_strict_i64(opt.unwrap)
-    else
-      Err(ParseError.simple("option '#{name}' was not provided"))
+    match lookup_opt(@opt_names, @opt_present, @opt_vals, name)
+      when Some(v) then parse_strict_i64(v)
+      when None then Err(ParseError.simple("option '#{name}' was not provided"))
     end
   end
 
@@ -853,9 +846,8 @@ impl CliSpec
 
       if arg.starts_with?("--") && arg.size > 2
         rest = arg.strip_prefix("--")
-        eq_opt = rest.find_char('=')
-        if eq_opt.some? && eq_opt.unwrap > 0
-          eq = eq_opt.unwrap
+        eq = rest.find_char('=').unwrap_or(-1)
+        if eq > 0
           k = rest.slice(0, eq)
           v = rest.slice(eq + 1, rest.size)
           oidx = find_str(@opt_longs, k)
@@ -900,8 +892,7 @@ impl CliSpec
         end
       elsif arg.starts_with?("-") && arg.size > 1
         rest = arg.strip_prefix("-")
-        eq_opt = rest.find_char('=')
-        if eq_opt.some? && eq_opt.unwrap == 1
+        if rest.find_char('=').unwrap_or(-1) == 1
           sk = rest.slice(0, 1)
           v = rest.slice(2, rest.size)
           oidx = find_str(@opt_shorts, sk)
@@ -980,10 +971,11 @@ impl CliSpec
     while i < no
       if !opt_present[i]
         if !@opt_envs[i].empty?
-          ev = os.env(@opt_envs[i])
-          if ev.some?
-            opt_vals[i] = ev.unwrap
-            opt_present[i] = true
+          match os.env(@opt_envs[i])
+            when Some(ev)
+              opt_vals[i] = ev
+              opt_present[i] = true
+            when None
           end
         end
         if !opt_present[i] && !@opt_defaults[i].empty?

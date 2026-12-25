@@ -366,6 +366,7 @@ impl Checker {
                             | "Ok"
                             | "Err"
                             | "task_scope"
+                            | "io_scope"
                             | "spawn_detached"
                             | "region"
                             | "describe"

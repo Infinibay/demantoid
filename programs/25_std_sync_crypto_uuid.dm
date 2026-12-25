@@ -30,7 +30,7 @@ import std.sync.reactor
 import std.os.sys
 
 def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
-  arr = encoding.hex_decode(hex).unwrap
+  arr = encoding.hex_decode(hex).unwrap_or(Array[UInt8].new)
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
   i = 0
   while i < 32
@@ -41,7 +41,7 @@ def fixed32_from_hex(hex: StrView) -> FixedArray[UInt8, 32]
 end
 
 def fixed12_from_hex(hex: StrView) -> FixedArray[UInt8, 12]
-  arr = encoding.hex_decode(hex).unwrap
+  arr = encoding.hex_decode(hex).unwrap_or(Array[UInt8].new)
   out: FixedArray[UInt8, 12] = FixedArray.filled(0_u8)
   i = 0
   while i < 12
@@ -76,9 +76,9 @@ def test_crypto_rfc_vectors
 
   # HMAC-SHA512 (RFC 4231), HKDF-SHA256 (RFC 5869), PBKDF2-HMAC-SHA256
   assert crypto.hmac_sha512_hex("Jefe".as_bytes, "what do ya want for nothing?".as_bytes) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
-  ikm = encoding.hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b").unwrap
-  salt = encoding.hex_decode("000102030405060708090a0b0c").unwrap
-  info = encoding.hex_decode("f0f1f2f3f4f5f6f7f8f9").unwrap
+  ikm = encoding.hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b") or return
+  salt = encoding.hex_decode("000102030405060708090a0b0c") or return
+  info = encoding.hex_decode("f0f1f2f3f4f5f6f7f8f9") or return
   prk = crypto.hkdf_sha256_extract(salt.as_bytes, ikm.as_bytes)
   assert crypto.fixed32_to_hex(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
   assert crypto.hkdf_sha256_hex(salt.as_bytes, ikm.as_bytes, info.as_bytes, 42) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
@@ -87,13 +87,13 @@ def test_crypto_rfc_vectors
   # ChaCha20-Poly1305 AEAD (RFC 8439 Sunscreen Vector)
   aead_key = fixed32_from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
   aead_nonce = fixed12_from_hex("070000004041424344454647")
-  aead_aad = encoding.hex_decode("50515253c0c1c2c3c4c5c6c7").unwrap
+  aead_aad = encoding.hex_decode("50515253c0c1c2c3c4c5c6c7") or return
   pt_str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
 
   enc = crypto.chacha20_poly1305_encrypt(aead_key, aead_nonce, aead_aad.as_bytes, pt_str.as_bytes)
   assert crypto.bytes_to_hex(enc.ciphertext.as_bytes) == "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
   assert crypto.fixed16_to_hex(enc.tag) == "1ae10b594f09e26a7e902ecbd0600691"
-  dec = crypto.chacha20_poly1305_decrypt(aead_key, aead_nonce, aead_aad.as_bytes, enc.ciphertext.as_bytes, enc.tag).unwrap
+  dec = crypto.chacha20_poly1305_decrypt(aead_key, aead_nonce, aead_aad.as_bytes, enc.ciphertext.as_bytes, enc.tag) or return
   assert crypto.ct_eq?(dec.as_bytes, pt_str.as_bytes)
 
   # AES-256-GCM AEAD (NIST SP 800-38D roundtrip + tamper rejection)
@@ -102,7 +102,7 @@ def test_crypto_rfc_vectors
   gcm_aad = "header-aad-v1"
   gcm_pt = "Demantoid AES-256-GCM authenticated payload!"
   gcm_enc = crypto.aes256_gcm_encrypt(gcm_key, gcm_nonce, gcm_aad.as_bytes, gcm_pt.as_bytes)
-  gcm_dec = crypto.aes256_gcm_decrypt(gcm_key, gcm_nonce, gcm_aad.as_bytes, gcm_enc.ciphertext.as_bytes, gcm_enc.tag).unwrap
+  gcm_dec = crypto.aes256_gcm_decrypt(gcm_key, gcm_nonce, gcm_aad.as_bytes, gcm_enc.ciphertext.as_bytes, gcm_enc.tag) or return
   assert crypto.ct_eq?(gcm_dec.as_bytes, gcm_pt.as_bytes)
   bad_tag = gcm_enc.tag
   bad_tag[0] = bad_tag[0] ^ 1_u8
@@ -188,8 +188,10 @@ def test_rand_and_uuid
   u4b = Uuid.v4
   assert !u4a.nil? && u4a.version == 4 && u4a.variant == 1
   assert !u4a.equals?(u4b)
-  assert Uuid.parse(u4a.to_s).unwrap.equals?(u4a)
-  assert Uuid.parse(u4a.to_urn).unwrap.equals?(u4a)
+  u4a_parsed = Uuid.parse(u4a.to_s) or return
+  assert u4a_parsed.equals?(u4a)
+  u4a_urn = Uuid.parse(u4a.to_urn) or return
+  assert u4a_urn.equals?(u4a)
   assert Uuid.parse("not-a-uuid").err?
 
   u7_early = Uuid.v7_with_ts(1700000000000_u64)
@@ -275,9 +277,11 @@ def test_atomics_mutex_oncecell
 
   # Generic Locked[String] & OnceCell[String] across threads!
   shared_box = Locked[String].new("initial".to_string)
-  assert shared_box.get_copy == "initial"
-  _old = shared_box.swap!("updated".to_string)
-  assert shared_box.get_copy == "updated"
+  assert shared_box.lock! { |s| s == "initial" }
+  shared_box.lock! do |mut s|
+    s = "updated"
+  end
+  assert shared_box.lock! { |s| s == "updated" }
 
   cell = OnceCell[String].new
   assert !cell.is_init? && cell.get.none?
@@ -290,7 +294,7 @@ def test_atomics_mutex_oncecell
   assert winners == 1
   assert cell.is_init? && cell.get.some?
   got = cell.get_or_init!("fallback".to_string)
-  assert got == cell.get.unwrap
+  assert got == cell.get.unwrap_or("")
 
   puts "  [OK] std.sync.atomic + mutex: AtomicI64, MutexI64, Barrier, Locked[String] & OnceCell[String]"
 end
@@ -320,18 +324,16 @@ def test_generic_channel_par_and_reactor
     c1 = s.spawn do
       acc = 0
       while true
-        v = ch.recv!
-        break if v.none?
-        acc += v.unwrap
+        v = ch.recv! or break
+        acc += v
       end
       acc
     end
     c2 = s.spawn do
       acc = 0
       while true
-        v = ch.recv!
-        break if v.none?
-        acc += v.unwrap
+        v = ch.recv! or break
+        acc += v
       end
       acc
     end
@@ -348,14 +350,14 @@ def test_generic_channel_par_and_reactor
   assert sch.send!("alpha".to_string).ok?
   assert sch.send!("beta".to_string).ok?
   sch.close!
-  assert sch.recv!.unwrap == "alpha"
-  assert sch.recv!.unwrap == "beta"
+  assert sch.recv!.unwrap_or("") == "alpha"
+  assert sch.recv!.unwrap_or("") == "beta"
   assert sch.recv!.none?
 
   # Zero-alloc SpscRingI64
   ring = SpscRingI64.new
   assert ring.push!(10) && ring.push!(20) && ring.size == 2_u64
-  assert ring.pop!.unwrap == 10 && ring.pop!.unwrap == 20 && ring.empty?
+  assert ring.pop!.unwrap_or(-1) == 10 && ring.pop!.unwrap_or(-1) == 20 && ring.empty?
 
   # CancelToken across threads + thread/Deadline
   assert thread.available_parallelism >= 1
@@ -381,19 +383,20 @@ def test_generic_channel_par_and_reactor
   assert dl.expired? && dl.remaining_ns == 0
 
   # Multi-FD PollSet over 2 real POSIX pipes!
-  pipe_a = Pipe.create.unwrap
-  pipe_b = Pipe.create.unwrap
+  pipe_a = Pipe.create or return
+  pipe_b = Pipe.create or return
   pset = PollSet.new
   pset.register!(pipe_a.read_fd, POLL_IN)
   pset.register!(pipe_b.read_fd, POLL_IN)
   assert pset.count == 2
   # Initially neither pipe is readable
-  assert pset.poll!(0).unwrap.empty?
+  init_evts = pset.poll!(0) or return
+  assert init_evts.empty?
   # Write to pipe_b -> PollSet reports ONLY pipe_b.read_fd readable!
-  assert pipe_b.write_str!("wake-p2").unwrap == 7
-  evts = pset.poll!(100).unwrap
+  assert pipe_b.write_str!("wake-p2").unwrap_or(-1) == 7
+  evts = pset.poll!(100) or return
   assert evts.size == 1_u64 && evts[0].fd == pipe_b.read_fd && evts[0].readable?
-  assert pipe_b.read_string!(32).unwrap == "wake-p2"
+  assert pipe_b.read_string!(32).unwrap_or("") == "wake-p2"
   assert pset.deregister!(pipe_a.read_fd) && pset.count == 1
 
   # O(log N) TimerQueue with automatic cancelled-entry pruning (zero leaks!)
@@ -414,7 +417,7 @@ def test_generic_channel_par_and_reactor
   assert tq.cancel!(t_slow)
   assert tq.active_count == 1
   fired = tq.wait_next!
-  assert fired.some? && fired.unwrap == t_fast
+  assert fired.unwrap_or(-1) == t_fast
   assert tq.empty? && tq.heap_size == 0
 
   # Parallel reductions (std.sync.par)
@@ -430,8 +433,8 @@ def test_generic_channel_par_and_reactor
     i += 1
   end
   assert par.sum_i64(iarr) == (n * (n + 1)) / 2
-  assert par.min_i64(iarr).unwrap == 1
-  assert par.max_i64(iarr).unwrap == n
+  assert par.min_i64(iarr).unwrap_or(-1) == 1
+  assert par.max_i64(iarr).unwrap_or(-1) == n
   sf = par.sum_f64(fa)
   assert sf > 29999.9 && sf < 30000.1
   df = par.dot_f64(fa, fb)

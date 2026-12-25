@@ -60,33 +60,33 @@ def test_bytes_and_bytebuf
   assert bytes.starts_with?(view, view.slice(0_u64, 5_u64))
   assert bytes.ends_with?(view, "world".as_bytes)
   assert bytes.index_of(view, 10_u8).some?
-  assert b.get(0).unwrap == 0xAB_u8
+  assert b.get(0).unwrap_or(0_u8) == 0xAB_u8
   assert b.get(-1).none?
   assert b.get(99999).none?
 
   # Sequential decode via ByteBuf read cursor
   assert b.read_pos == 0
-  assert b.peek_u8.unwrap == 0xAB_u8
-  assert b.read_u8!.unwrap == 0xAB_u8
-  assert b.read_be_u16!.unwrap == 0x1234_u16
-  assert b.read_le_u16!.unwrap == 0x5678_u16
-  assert b.read_be_u32!.unwrap == 0xDEADBEEF_u32
-  assert b.read_le_u32!.unwrap == 0x01020304_u32
-  assert b.read_be_u64!.unwrap == 0x0123456789ABCDEF_u64
-  assert b.read_le_u64!.unwrap == 0xFEDCBA9876543210_u64
-  assert b.read_be_i64!.unwrap == -1234567890123
-  assert b.read_le_i64!.unwrap == -42
+  assert b.peek_u8.unwrap_or(0_u8) == 0xAB_u8
+  assert b.read_u8!.unwrap_or(0_u8) == 0xAB_u8
+  assert b.read_be_u16!.unwrap_or(0_u16) == 0x1234_u16
+  assert b.read_le_u16!.unwrap_or(0_u16) == 0x5678_u16
+  assert b.read_be_u32!.unwrap_or(0_u32) == 0xDEADBEEF_u32
+  assert b.read_le_u32!.unwrap_or(0_u32) == 0x01020304_u32
+  assert b.read_be_u64!.unwrap_or(0_u64) == 0x0123456789ABCDEF_u64
+  assert b.read_le_u64!.unwrap_or(0_u64) == 0xFEDCBA9876543210_u64
+  assert b.read_be_i64!.unwrap_or(0) == -1234567890123
+  assert b.read_le_i64!.unwrap_or(0) == -42
 
-  assert b.read_varint!.unwrap == 0_u64
-  assert b.read_varint!.unwrap == 300_u64
-  assert b.read_varint!.unwrap == 0xFFFFFFFFFFFFFFFF_u64
-  assert b.read_varint_i64!.unwrap == -1
-  assert b.read_varint_i64!.unwrap == 1000000
-  assert b.read_varint_i64!.unwrap == -9876543210
+  assert b.read_varint!.unwrap_or(999_u64) == 0_u64
+  assert b.read_varint!.unwrap_or(0_u64) == 300_u64
+  assert b.read_varint!.unwrap_or(0_u64) == 0xFFFFFFFFFFFFFFFF_u64
+  assert b.read_varint_i64!.unwrap_or(0) == -1
+  assert b.read_varint_i64!.unwrap_or(0) == 1000000
+  assert b.read_varint_i64!.unwrap_or(0) == -9876543210
 
   assert bytes.eq?(b.unread_bytes, "hello\nworld".as_bytes)
-  assert b.read_string!(6).unwrap == "hello\n"
-  assert b.read_string!(5).unwrap == "world"
+  assert b.read_string!(6).unwrap_or("") == "hello\n"
+  assert b.read_string!(5).unwrap_or("") == "world"
   assert b.eof?
   assert b.read_u8!.err?
   match b.read_exact!(1)
@@ -173,9 +173,9 @@ def test_path
   assert !path.is_within_root?("/srv/app", "")
 
   # relative_to & expand_tilde
-  assert path.relative_to("/srv/app", "/srv/app/static/a.js").unwrap == "static/a.js"
-  assert path.relative_to("/srv/app/a/b", "/srv/app/c/d.txt").unwrap == "../../c/d.txt"
-  assert path.relative_to("/srv/app", "/srv/app").unwrap == "."
+  assert path.relative_to("/srv/app", "/srv/app/static/a.js").unwrap_or("") == "static/a.js"
+  assert path.relative_to("/srv/app/a/b", "/srv/app/c/d.txt").unwrap_or("") == "../../c/d.txt"
+  assert path.relative_to("/srv/app", "/srv/app").unwrap_or("") == "."
   assert path.relative_to("/srv/app", "rel/file").none?
   assert path.expand_tilde("~/docs/readme.md", "/home/alice") == "/home/alice/docs/readme.md"
 
@@ -211,12 +211,12 @@ def test_cursor_and_generic_io
   # Cursor implements Reader, Writer, Seeker
   src = Cursor.from_str("0123456789ABCDEF")
   assert src.len == 16 && src.position == 0 && !src.eof?
-  head4 = io.read_exact!(mut src, 4).unwrap
+  head4 = io.read_exact!(mut src, 4) or return
   assert bytes.to_string(head4.as_bytes) == "0123"
-  assert src.seek!(SeekFrom::Start(4)).unwrap == 4
-  _ = src.write!("XXXX".as_bytes).unwrap
-  assert src.seek!(SeekFrom::Start(0)).unwrap == 0
-  assert io.read_to_string!(mut src).unwrap == "0123XXXX89ABCDEF"
+  assert src.seek!(SeekFrom::Start(4)).unwrap_or(-1) == 4
+  _ = src.write!("XXXX".as_bytes) or return
+  assert src.seek!(SeekFrom::Start(0)).unwrap_or(-1) == 0
+  assert io.read_to_string!(mut src).unwrap_or("") == "0123XXXX89ABCDEF"
   assert src.eof?
   assert src.seek!(SeekFrom::Start(-1)).err?
   assert src.seek!(SeekFrom::End(1)).err?
@@ -224,15 +224,17 @@ def test_cursor_and_generic_io
   # Generic io.copy! from Cursor -> Cursor
   src.rewind!
   dst = Cursor.new
-  copied = io.copy!(mut src, mut dst).unwrap
+  copied = io.copy!(mut src, mut dst) or return
   assert copied == 16
   assert dst.to_string == "0123XXXX89ABCDEF"
 
   # Generic BufReader[Cursor] & BufWriter[Cursor]
   src.rewind!
   br_c = BufReader[Cursor].with_capacity(take src, 64)
-  assert br_c.read_line!.unwrap.unwrap == "0123XXXX89ABCDEF"
-  assert br_c.read_line!.unwrap.none?
+  line1_opt = br_c.read_line! or return
+  assert line1_opt.unwrap_or("") == "0123XXXX89ABCDEF"
+  line2_opt = br_c.read_line! or return
+  assert line2_opt.none?
 
   puts "  [OK] std.io: Cursor, Reader/Writer/Seeker traits, io.copy! & BufReader[Cursor]"
 end
@@ -263,37 +265,37 @@ def test_fs_and_buffered_files
   assert fs.clamp_mode(9999) == 4095
 
   # TempDir workspace auto-cleans on Drop
-  ws = TempDir.create("dm_test_p21_").unwrap
+  ws = TempDir.create("dm_test_p21_") or return
   root = ws.dir_path.to_string
   assert fs.is_dir?(root)
 
   # --- A. File RAII, OpenOptions, Seek/Tell/Truncate/Flock/Metadata ---
   raii_path = ws.child_path("raii.txt")
   assert write_with_early_drop(raii_path).ok?
-  assert fs.read_string(raii_path).unwrap == "RAII-closed-automatically!"
+  assert fs.read_string(raii_path).unwrap_or("") == "RAII-closed-automatically!"
 
   rw_path = ws.child_path("rw.bin")
-  rw = OpenOptions.new.read(true).write(true).create(true).truncate(true).open(rw_path).unwrap
+  rw = OpenOptions.new.read(true).write(true).create(true).truncate(true).open(rw_path) or return
   assert rw.lock_exclusive!.ok?
-  assert rw.write_str!("0123456789ABCDEF").unwrap == 16
-  assert rw.tell!.unwrap == 16
-  assert rw.seek!(SeekFrom::Start(4)).unwrap == 4
-  assert rw.write_str!("XXXX").unwrap == 4
+  assert rw.write_str!("0123456789ABCDEF").unwrap_or(-1) == 16
+  assert rw.tell!.unwrap_or(-1) == 16
+  assert rw.seek!(SeekFrom::Start(4)).unwrap_or(-1) == 4
+  assert rw.write_str!("XXXX").unwrap_or(-1) == 4
   assert rw.flush!.ok?
-  assert rw.seek!(SeekFrom::Start(0)).unwrap == 0
-  assert rw.read_to_string!.unwrap == "0123XXXX89ABCDEF"
+  assert rw.seek!(SeekFrom::Start(0)).unwrap_or(-1) == 0
+  assert rw.read_to_string!.unwrap_or("") == "0123XXXX89ABCDEF"
 
   # Truncate & generic io.read_exact! on File
   assert rw.truncate!(8).ok?
-  assert rw.seek!(SeekFrom::Start(0)).unwrap == 0
-  exact = io.read_exact!(mut rw, 8).unwrap
+  assert rw.seek!(SeekFrom::Start(0)).unwrap_or(-1) == 0
+  exact = io.read_exact!(mut rw, 8) or return
   assert exact.size == 8_u64
   assert exact[4] == 88_u8 # 'X'
   match io.read_exact!(mut rw, 1)
     when Err(e) then assert e.unexpected_eof?
     when Ok(_) then assert false
   end
-  meta_rw = rw.metadata.unwrap
+  meta_rw = rw.metadata or return
   assert meta_rw.is_file? && meta_rw.size == 8
   assert rw.unlock!.ok?
   assert rw.close!.ok?
@@ -316,9 +318,9 @@ def test_fs_and_buffered_files
   buf_path = ws.child_path("buffered.txt")
   assert write_with_bufwriter_autoflush(buf_path).ok?
 
-  f_read = File.open(buf_path).unwrap
+  f_read = File.open(buf_path) or return
   br = BufReader[File].new(take f_read)
-  lines = br.read_all_lines!.unwrap
+  lines = br.read_all_lines! or return
   assert lines.size == 3_u64
   assert lines[0] == "first buffered line"
   assert lines[1] == "second buffered line"
@@ -327,13 +329,13 @@ def test_fs_and_buffered_files
   # --- C. Generic io.copy! directly from Cursor -> File -> Cursor ---
   stream_path = ws.child_path("streamed.bin")
   mem_src = Cursor.from_str("streaming-via-io-copy!")
-  f_dst = File.create(stream_path).unwrap
-  assert io.copy!(mut mem_src, mut f_dst).unwrap == 22
+  f_dst = File.create(stream_path) or return
+  assert io.copy!(mut mem_src, mut f_dst).unwrap_or(-1) == 22
   assert f_dst.close!.ok?
 
-  f_src = File.open(stream_path).unwrap
+  f_src = File.open(stream_path) or return
   mem_dst = Cursor.new
-  assert io.copy!(mut f_src, mut mem_dst).unwrap == 22
+  assert io.copy!(mut f_src, mut mem_dst).unwrap_or(-1) == 22
   assert mem_dst.to_string == "streaming-via-io-copy!"
 
   # --- D. Binary read_bytes/write_bytes & console flush helpers ---
@@ -344,7 +346,7 @@ def test_fs_and_buffered_files
   raw_buf.push_u8!(255_u8)
   raw_buf.push_u8!(42_u8)
   assert fs.write_bytes(bin_path, raw_buf.as_bytes).ok?
-  got_bytes = fs.read_bytes(bin_path).unwrap
+  got_bytes = fs.read_bytes(bin_path) or return
   assert bytes.eq?(got_bytes.as_bytes, raw_buf.as_bytes)
   io.stdout_flush!
   io.stderr_flush!
@@ -358,8 +360,8 @@ def test_fs_and_buffered_files
   src_file = path.join(nested, "hello.txt")
   assert fs.write_string(src_file, "demantoid-fs-copy-test").ok?
   copied_file = ws.child_path("a/copied.txt")
-  assert fs.copy_file(src_file, copied_file).unwrap == 22
-  assert fs.read_string(copied_file).unwrap == "demantoid-fs-copy-test"
+  assert fs.copy_file(src_file, copied_file).unwrap_or(-1) == 22
+  assert fs.read_string(copied_file).unwrap_or("") == "demantoid-fs-copy-test"
 
   moved_file = ws.child_path("a/moved.txt")
   assert fs.rename(copied_file, moved_file).ok?
@@ -367,28 +369,32 @@ def test_fs_and_buffered_files
   assert fs.is_file?(moved_file)
 
   assert fs.chmod(moved_file, 384_i32).ok?
-  st_moved = fs.stat(moved_file).unwrap
+  st_moved = fs.stat(moved_file) or return
   assert st_moved.permissions == 384
   assert !st_moved.readonly?
 
   link_path = ws.child_path("a/link_to_moved")
   assert fs.symlink(moved_file, link_path).ok?
   assert fs.is_symlink?(link_path)
-  assert fs.read_link(link_path).unwrap == moved_file
-  assert fs.lstat(link_path).unwrap.is_symlink?
-  assert fs.stat(link_path).unwrap.is_file?
-  assert fs.realpath(link_path).unwrap == fs.realpath(moved_file).unwrap
+  assert fs.read_link(link_path).unwrap_or("") == moved_file
+  ls_link = fs.lstat(link_path) or return
+  assert ls_link.is_symlink?
+  st_link = fs.stat(link_path) or return
+  assert st_link.is_file?
+  rp_link = fs.realpath(link_path) or return
+  rp_moved = fs.realpath(moved_file) or return
+  assert rp_link == rp_moved
 
   # Symlink cycle safety: walk must NOT loop!
   cycle_link = path.join(nested, "loop_to_root")
   assert fs.symlink(root, cycle_link).ok?
 
-  a_entries = fs.read_dir(ws.child_path("a")).unwrap
+  a_entries = fs.read_dir(ws.child_path("a")) or return
   assert a_entries.size == 3_u64
 
-  all_walk = fs.walk(ws.child_path("a"), -1).unwrap
+  all_walk = fs.walk(ws.child_path("a"), -1) or return
   assert all_walk.size >= 6_u64
-  shallow_walk = fs.walk(ws.child_path("a"), 0).unwrap
+  shallow_walk = fs.walk(ws.child_path("a"), 0) or return
   assert shallow_walk.size == 3_u64
 
   assert fs.remove_dir_all(ws.child_path("a")).ok?
@@ -398,18 +404,18 @@ def test_fs_and_buffered_files
   # --- F. TempFile & TempDir RAII Auto-Cleanup ---
   saved_tmp_file = ""
   if true
-    tf = TempFile.create("dm_raii_file_").unwrap
+    tf = TempFile.create("dm_raii_file_") or return
     saved_tmp_file = tf.file_path.to_string
     assert fs.is_file?(saved_tmp_file)
     assert tf.write_str!("ephemeral secret").ok?
-    assert tf.rewind!.unwrap == 0
-    assert tf.read_to_string!.unwrap == "ephemeral secret"
+    assert tf.rewind!.unwrap_or(-1) == 0
+    assert tf.read_to_string!.unwrap_or("") == "ephemeral secret"
   end
   assert !fs.exists?(saved_tmp_file)
 
   saved_tmp_dir = ""
   if true
-    td = TempDir.create("dm_raii_dir_").unwrap
+    td = TempDir.create("dm_raii_dir_") or return
     saved_tmp_dir = td.dir_path.to_string
     assert fs.is_dir?(saved_tmp_dir)
     assert fs.write_string(td.child_path("nested.txt"), "gone soon").ok?
@@ -419,7 +425,7 @@ def test_fs_and_buffered_files
 
   kept_file = ""
   if true
-    tfk = TempFile.create("dm_kept_").unwrap
+    tfk = TempFile.create("dm_kept_") or return
     kept_file = tfk.file_path.to_string
     assert tfk.write_str!("kept").ok?
     tfk.keep!

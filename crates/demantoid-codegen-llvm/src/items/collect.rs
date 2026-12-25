@@ -245,19 +245,29 @@ impl LlvmCodegen {
             for item in mod_items {
                 match &item.kind {
                     ItemKind::Fn(f) => {
+                        let mut all_names = vec![f.name.clone()];
+                        for attr in item.attrs.iter().chain(f.attrs.iter()) {
+                            if attr.name == "alias" {
+                                all_names.extend(attr.args.iter().cloned());
+                            }
+                        }
                         if Self::fn_has_yield(f) {
-                            self.module_block_fns
-                                .insert((mod_name.clone(), f.name.clone()), f.clone());
-                            if !is_imported || f.modifiers.is_pub {
-                                self.block_fns
-                                    .insert(f.name.clone(), (mod_name.clone(), f.clone()));
+                            for name in all_names {
+                                self.module_block_fns
+                                    .insert((mod_name.clone(), name.clone()), f.clone());
+                                if !is_imported || f.modifiers.is_pub {
+                                    self.block_fns
+                                        .insert(name, (mod_name.clone(), f.clone()));
+                                }
                             }
                         } else if !f.generics.is_empty() || self.fn_has_trait_param(f) {
-                            self.module_generic_fns
-                                .insert((mod_name.clone(), f.name.clone()), f.clone());
-                            if !is_imported || f.modifiers.is_pub {
-                                self.generic_fns
-                                    .insert(f.name.clone(), (mod_name.clone(), f.clone()));
+                            for name in all_names {
+                                self.module_generic_fns
+                                    .insert((mod_name.clone(), name.clone()), f.clone());
+                                if !is_imported || f.modifiers.is_pub {
+                                    self.generic_fns
+                                        .insert(name, (mod_name.clone(), f.clone()));
+                                }
                             }
                         } else {
                             let ov_name = if *is_imported && f.name != "main" {
@@ -274,10 +284,12 @@ impl LlvmCodegen {
                             if item.attrs.iter().any(|a| a.name == "multiversion") {
                                 self.no_direct_reg_fns.insert(meta.llvm_name.clone());
                             }
-                            self.module_fn_metas
-                                .insert((mod_name.clone(), f.name.clone()), meta.clone());
-                            if !is_imported || f.modifiers.is_pub {
-                                self.fn_metas.insert(f.name.clone(), meta);
+                            for name in all_names {
+                                self.module_fn_metas
+                                    .insert((mod_name.clone(), name.clone()), meta.clone());
+                                if !is_imported || f.modifiers.is_pub {
+                                    self.fn_metas.insert(name, meta.clone());
+                                }
                             }
                         }
                     }
@@ -311,16 +323,26 @@ impl LlvmCodegen {
                             self.drop_impls.insert(target.clone());
                         }
                         for m in &im.methods {
+                            let mut m_names = vec![m.name.clone()];
+                            for attr in &m.attrs {
+                                if attr.name == "alias" {
+                                    m_names.extend(attr.args.iter().cloned());
+                                }
+                            }
                             if Self::fn_has_yield(m) {
-                                self.block_methods.insert(
-                                    (target.clone(), m.name.clone()),
-                                    (mod_name.clone(), m.clone()),
-                                );
+                                for mn in m_names {
+                                    self.block_methods.insert(
+                                        (target.clone(), mn),
+                                        (mod_name.clone(), m.clone()),
+                                    );
+                                }
                             } else {
                                 let meta =
                                     self.build_fn_meta(m, Some(&target), None, &HashMap::new());
-                                self.method_metas
-                                    .insert((target.clone(), m.name.clone()), meta);
+                                for mn in m_names {
+                                    self.method_metas
+                                        .insert((target.clone(), mn), meta.clone());
+                                }
                             }
                         }
                         // Inherit non-overridden default trait methods for non-generic impls
@@ -430,11 +452,19 @@ impl LlvmCodegen {
                             ));
                         } else {
                             for m in &ex.methods {
+                                let mut m_names = vec![m.name.clone()];
+                                for attr in &m.attrs {
+                                    if attr.name == "alias" {
+                                        m_names.extend(attr.args.iter().cloned());
+                                    }
+                                }
                                 if Self::fn_has_yield(m) {
-                                    self.block_methods.insert(
-                                        (target.clone(), m.name.clone()),
-                                        (mod_name.clone(), m.clone()),
-                                    );
+                                    for mn in m_names {
+                                        self.block_methods.insert(
+                                            (target.clone(), mn),
+                                            (mod_name.clone(), m.clone()),
+                                        );
+                                    }
                                 } else {
                                     let meta = self.build_fn_meta(
                                         m,
@@ -442,8 +472,10 @@ impl LlvmCodegen {
                                         None,
                                         &HashMap::new(),
                                     );
-                                    self.method_metas
-                                        .insert((target.clone(), m.name.clone()), meta);
+                                    for mn in m_names {
+                                        self.method_metas
+                                            .insert((target.clone(), mn), meta.clone());
+                                    }
                                 }
                             }
                         }

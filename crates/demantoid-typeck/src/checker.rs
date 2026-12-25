@@ -40,6 +40,7 @@ pub(crate) struct Checker {
     pub(crate) depth: usize,
     pub(crate) depth_exceeded: bool,
     pub(crate) errors: Vec<Diagnostic>,
+    pub(crate) warnings: Vec<Diagnostic>,
 }
 
 impl Checker {
@@ -107,6 +108,7 @@ impl Checker {
             depth: 0,
             depth_exceeded: false,
             errors: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -202,6 +204,7 @@ impl Checker {
                 instance_mocked_structs: self.instance_mocked_structs,
                 mocked_traits: self.mocked_traits,
                 local_user_fns: self.local_user_fns,
+                warnings: self.warnings,
             })
         } else {
             Err(self.errors)
