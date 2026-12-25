@@ -258,8 +258,9 @@ impl Parser {
                                     free_sym = Some(s);
                                 }
                                 other => {
+                                    let found = crate::parser::display_token(&other.kind);
                                     self.error(
-                                        format!("expected destructor symbol string for `free:`, found {:?}", other.kind),
+                                        format!("expected destructor symbol string for `free:`, found {found}"),
                                         other.span,
                                     );
                                     return Err(());
@@ -270,8 +271,9 @@ impl Parser {
                             free_sym = Some(s);
                         } else {
                             let other = self.peek().clone();
+                            let found = crate::parser::display_token(&other.kind);
                             self.error(
-                                format!("expected `free: \"sym\"` or symbol string in `:custom(...)`, found {:?}", other.kind),
+                                format!("expected `free: \"sym\"` or symbol string in `:custom(...)`, found {found}"),
                                 other.span,
                             );
                             return Err(());
@@ -309,8 +311,9 @@ impl Parser {
                 s
             }
             other => {
+                let found = crate::parser::display_token(&other.kind);
                 self.error(
-                    format!("expected library name string, found {:?}", other.kind),
+                    format!("expected library name string, found {found}"),
                     other.span,
                 );
                 return Err(());
@@ -337,8 +340,9 @@ impl Parser {
                         link_lib = Some(s);
                     }
                     other => {
+                        let found = crate::parser::display_token(&other.kind);
                         self.error(
-                            format!("expected link library string, found {:?}", other.kind),
+                            format!("expected link library string, found {found}"),
                             other.span,
                         );
                         return Err(());
@@ -367,8 +371,9 @@ impl Parser {
                 };
             } else {
                 let other = self.peek().clone();
+                let found = crate::parser::display_token(&other.kind);
                 self.error(
-                    format!("unknown extern_spec option `{:?}`; expected `link:`, `allocator:`, or `sandbox:`", other.kind),
+                    format!("unknown extern_spec option {found}; expected `link:`, `allocator:`, or `sandbox:`"),
                     other.span,
                 );
                 return Err(());

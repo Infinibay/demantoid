@@ -222,10 +222,7 @@ pub fn prove_obligation(module: &VirModule, ob: &VirObligation) -> ProofResult {
 
 
 pub fn format_counterexample(cex: &[(String, String)]) -> String {
-    cex.iter()
-        .map(|(k, v)| format!("{k} = {v}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    crate::human::format_counterexample_human(cex)
 }
 
 impl fmt::Display for ProofResult {

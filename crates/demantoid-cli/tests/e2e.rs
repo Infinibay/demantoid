@@ -1493,7 +1493,7 @@ def main -> Int64 = bad_caller(10)
     let bad_v_err = String::from_utf8_lossy(&bad_verify.stderr);
     assert!(!bad_verify.status.success(), "false contracts MUST fail dm verify");
     assert!(
-        bad_v_err.contains("Demantoid native verifier") && bad_v_err.contains("counterexample:"),
+        bad_v_err.contains("error[V00") && bad_v_err.contains("counterexample:"),
         "expected native verifier diagnostic with counterexample:\n{bad_v_err}"
     );
     assert!(

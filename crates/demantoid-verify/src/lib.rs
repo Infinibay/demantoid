@@ -1,5 +1,6 @@
 mod audit;
 pub mod bigint;
+pub mod human;
 pub mod simplex;
 pub mod solver;
 mod specs_hash;
@@ -15,8 +16,9 @@ use std::time::Instant;
 use demantoid_ast::*;
 use demantoid_typeck::CheckedProgram;
 
+use crate::human::format_vir_human;
 use crate::solver::{format_counterexample, prove_obligation, ProofResult};
-use crate::vir::{ObligationKind, VirLowerer};
+use crate::vir::{ObligationKind, VirLowerer, VirObligation};
 
 pub use crate::audit::{audit_program, AuditEntry, AuditReport};
 pub use crate::specs_hash::{compute_specs_hash, compute_specs_hash_checked};
@@ -112,7 +114,7 @@ pub fn verify_program(
     }
 
     let mut proved = 0usize;
-    let mut failures: Vec<Diagnostic> = Vec::new();
+    let mut raw_failures: Vec<FailedObligation<'_>> = Vec::new();
 
     for ob in &vir_mod.obligations {
         let kind_label = match &ob.kind {
@@ -151,23 +153,25 @@ pub fn verify_program(
                 reason,
                 counterexample,
             } => {
-                let cex_note = match counterexample {
-                    Some(ref cex) if !cex.is_empty() => {
-                        format!("\n  counterexample: {}", format_counterexample(cex))
-                    }
-                    _ => String::new(),
+                let cex_str = counterexample
+                    .as_ref()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| format_counterexample(c));
+                let cex_note = match &cex_str {
+                    Some(s) => format!("\n  counterexample: {s}"),
+                    None => String::new(),
                 };
                 writeln!(cert, "[FAILED] {} ({kind_label}): {reason}{cex_note}", ob.name).unwrap();
-                failures.push(Diagnostic::new(
-                    format!(
-                        "formal verification failed in Demantoid native verifier (module `{module}`, fn `{}`, obligation `{}` [{kind_label}]): {reason}\n  goal: {}{cex_note}",
-                        ob.fn_name, ob.name, ob.goal
-                    ),
-                    ob.span,
-                ));
+                raw_failures.push(FailedObligation {
+                    ob,
+                    reason,
+                    cex_str,
+                });
             }
         }
     }
+
+    let failures = group_and_build_diagnostics(&raw_failures);
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     writeln!(
@@ -192,6 +196,239 @@ pub fn verify_program(
         verified: true,
         audit,
     })
+}
+
+struct FailedObligation<'a> {
+    ob: &'a VirObligation,
+    reason: String,
+    cex_str: Option<String>,
+}
+
+fn is_loop_kind(kind: &ObligationKind) -> bool {
+    matches!(
+        kind,
+        ObligationKind::LoopInvariantPreserve
+            | ObligationKind::LoopInvariantInit
+            | ObligationKind::LoopDecreases
+    )
+}
+
+fn loop_root_cause_priority(kind: &ObligationKind) -> u8 {
+    match kind {
+        ObligationKind::LoopInvariantPreserve => 0,
+        ObligationKind::LoopInvariantInit => 1,
+        ObligationKind::ExactCast | ObligationKind::DivSafe => 2,
+        ObligationKind::LoopDecreases => 3,
+        _ => 4,
+    }
+}
+
+fn short_related_summary(f: &FailedObligation<'_>, primary_cex: Option<&str>) -> String {
+    let human_goal = format_vir_human(&f.ob.goal);
+    let kind_tag = match &f.ob.kind {
+        ObligationKind::DivSafe => "division safety".to_string(),
+        ObligationKind::ExactCast => "integer overflow/underflow".to_string(),
+        ObligationKind::LoopInvariantInit => "loop invariant initiation".to_string(),
+        ObligationKind::LoopInvariantPreserve => "loop invariant preservation".to_string(),
+        ObligationKind::LoopDecreases => "loop termination".to_string(),
+        ObligationKind::Decreases { callee } => format!("recursion termination (`{callee}`)"),
+        ObligationKind::CallRequires { callee } => format!("call precondition (`{callee}`)"),
+        ObligationKind::Ensures => "postcondition".to_string(),
+        ObligationKind::StructInvariant { struct_name } => {
+            format!("struct invariant (`{struct_name}`)")
+        }
+        ObligationKind::ProofLemma { lemma } => format!("proof lemma (`{lemma}`)"),
+        ObligationKind::GpuBoundsSafe => "GPU bounds safety".to_string(),
+    };
+    let cex_suffix = match f.cex_str.as_deref() {
+        Some(cex) if Some(cex) != primary_cex => format!(" (counterexample: {cex})"),
+        _ => String::new(),
+    };
+    format!("  - {kind_tag}: `{human_goal}`{cex_suffix}")
+}
+
+/// Groups multiple related loop failures within the same function into a single cohesive
+/// root-cause `Diagnostic`, while keeping single failures clean and concise.
+fn group_and_build_diagnostics(raw_failures: &[FailedObligation<'_>]) -> Vec<Diagnostic> {
+    let mut fn_order: Vec<&str> = Vec::new();
+    for f in raw_failures {
+        if !fn_order.contains(&f.ob.fn_name.as_str()) {
+            fn_order.push(f.ob.fn_name.as_str());
+        }
+    }
+
+    let mut out = Vec::new();
+    for fn_name in fn_order {
+        let group: Vec<&FailedObligation<'_>> = raw_failures
+            .iter()
+            .filter(|f| f.ob.fn_name == fn_name)
+            .collect();
+
+        if group.len() == 1 {
+            let f = group[0];
+            out.push(build_failure_diagnostic(f.ob, &f.reason, f.cex_str.as_deref()));
+            continue;
+        }
+
+        let has_loop_failure = group.iter().any(|f| is_loop_kind(&f.ob.kind));
+        if !has_loop_failure {
+            for f in group {
+                out.push(build_failure_diagnostic(f.ob, &f.reason, f.cex_str.as_deref()));
+            }
+            continue;
+        }
+
+        // Select the primary root cause: LoopInvariantPreserve > LoopInvariantInit >
+        // ExactCast/DivSafe > LoopDecreases > others, preferring one with a counterexample.
+        let (primary_idx, _) = group
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, f)| {
+                (
+                    loop_root_cause_priority(&f.ob.kind),
+                    u8::from(f.cex_str.is_none()),
+                    f.ob.span.start,
+                )
+            })
+            .expect("group is non-empty");
+        let primary = group[primary_idx];
+        let extra_count = group.len() - 1;
+
+        let mut secondary: Vec<&FailedObligation<'_>> = group
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != primary_idx)
+            .map(|(_, f)| *f)
+            .collect();
+        secondary.sort_by_key(|f| f.ob.span.start);
+
+        let related_lines: Vec<String> = secondary
+            .iter()
+            .map(|f| short_related_summary(f, primary.cex_str.as_deref()))
+            .collect();
+        let related_note = format!(
+            "related checks in `{fn_name}`:\n{}",
+            related_lines.join("\n")
+        );
+
+        let mut diag = build_failure_diagnostic(
+            primary.ob,
+            &primary.reason,
+            primary.cex_str.as_deref(),
+        );
+        let plural = if extra_count == 1 { "check" } else { "checks" };
+        diag.message = format!("{} ({extra_count} related {plural} failed)", diag.message);
+        diag = diag.with_note(related_note);
+        diag.helps.clear();
+        diag = diag.with_help(
+            "strengthen the loop condition (e.g. guard against underflow/overflow before mutating loop variables) or update the loop invariant so all loop checks hold together",
+        );
+        out.push(diag);
+    }
+
+    out
+}
+
+fn build_failure_diagnostic(
+    ob: &VirObligation,
+    reason: &str,
+    cex_str: Option<&str>,
+) -> Diagnostic {
+    let human_goal = format_vir_human(&ob.goal);
+    let fn_name = &ob.fn_name;
+
+    let (code, message, label, required_note, help) = match &ob.kind {
+        ObligationKind::DivSafe => (
+            "V0001",
+            format!("division safety check failed in `{fn_name}`: possible division by zero or signed overflow"),
+            "denominator may be zero or trigger signed `MIN / -1` overflow".to_string(),
+            Some(format!("required: {human_goal}")),
+            "guard the division before dividing (e.g. add `requires <divisor> != 0` or check the divisor)".to_string(),
+        ),
+        ObligationKind::ExactCast => (
+            "V0002",
+            format!("possible integer overflow/underflow or exact integer cast out of bounds in `{fn_name}`"),
+            "result may fall outside the valid integer range".to_string(),
+            Some(format!("required: {human_goal}")),
+            "guard the operation before adding/subtracting/casting (e.g. check bounds or use saturating arithmetic)".to_string(),
+        ),
+        ObligationKind::LoopInvariantInit => (
+            "V0003",
+            format!("loop invariant initiation failed in `{fn_name}`"),
+            "loop invariant may not hold before entering the loop".to_string(),
+            Some(format!("required: {human_goal}")),
+            "ensure variables satisfy this invariant before the loop starts, or weaken the invariant".to_string(),
+        ),
+        ObligationKind::LoopInvariantPreserve => (
+            "V0004",
+            format!("loop invariant preservation failed in `{fn_name}`"),
+            "this invariant may fail after an iteration of the loop body".to_string(),
+            Some(format!("required: {human_goal}")),
+            "strengthen the loop condition or update the invariant so it holds after each iteration".to_string(),
+        ),
+        ObligationKind::LoopDecreases => (
+            "V0005",
+            format!("loop termination check failed in `{fn_name}`"),
+            "`decreases` measure may become negative or fail to strictly decrease".to_string(),
+            Some(format!("required: {human_goal}")),
+            "ensure the loop condition prevents underflow and every iteration strictly decreases this measure".to_string(),
+        ),
+        ObligationKind::Decreases { callee } => (
+            "V0005",
+            format!("termination check failed for recursive call to `{callee}` in `{fn_name}`"),
+            "`decreases` measure may become negative or fail to strictly decrease".to_string(),
+            Some(format!("required: {human_goal}")),
+            "ensure every recursive call strictly decreases the `decreases` measure while staying >= 0".to_string(),
+        ),
+        ObligationKind::CallRequires { callee } => (
+            "V0006",
+            format!("call precondition for `{callee}` is not guaranteed in `{fn_name}`"),
+            format!("cannot prove `{human_goal}` at this call"),
+            None,
+            format!("check `{human_goal}` before calling `{callee}`, or add `requires {human_goal}` to `{fn_name}`"),
+        ),
+        ObligationKind::Ensures => (
+            "V0007",
+            format!("postcondition may be violated in `{fn_name}`"),
+            "return value may not satisfy the function's `ensures` contract".to_string(),
+            Some(format!("required: {human_goal}")),
+            format!("strengthen `{fn_name}`'s `requires` preconditions or fix the returned value"),
+        ),
+        ObligationKind::StructInvariant { struct_name } => (
+            "V0008",
+            format!("struct invariant for `{struct_name}` may not hold in `{fn_name}`"),
+            format!("invariant of `{struct_name}` is not guaranteed here"),
+            Some(format!("required: {human_goal}")),
+            format!("ensure all fields of `{struct_name}` satisfy its invariant before returning"),
+        ),
+        ObligationKind::ProofLemma { lemma } => (
+            "V0009",
+            format!("proof lemma `{lemma}` could not be proved in `{fn_name}`"),
+            "assertion is not entailed on all reachable paths".to_string(),
+            Some(format!("required: {human_goal}")),
+            "add intermediate assertions or strengthen preconditions/invariants".to_string(),
+        ),
+        ObligationKind::GpuBoundsSafe => (
+            "V0010",
+            format!("GPU buffer index may be out of bounds in `{fn_name}`"),
+            "cannot prove `0 <= idx < len` for this buffer access".to_string(),
+            Some(format!("required: {human_goal}")),
+            "guard the GPU buffer access with a bounds check before indexing".to_string(),
+        ),
+    };
+
+    let mut diag = Diagnostic::new(message, ob.span)
+        .with_code(code)
+        .with_label(label);
+    if let Some(req) = required_note {
+        diag = diag.with_note(req);
+    }
+    if let Some(cex) = cex_str {
+        diag = diag.with_note(format!("counterexample: {cex}"));
+    } else if !reason.is_empty() && reason != "postcondition or safety obligation is not entailed on a reachable branch" {
+        diag = diag.with_note(format!("reason: {reason}"));
+    }
+    diag.with_help(help)
 }
 
 fn write_certificate_file(dir: &std::path::Path, module: &str, cert: &str) -> Result<(), Vec<Diagnostic>> {

@@ -472,6 +472,110 @@ impl Checker {
         }
     }
 
+    pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
+        let a_chars: Vec<char> = a.chars().collect();
+        let b_chars: Vec<char> = b.chars().collect();
+        let m = a_chars.len();
+        let n = b_chars.len();
+        let mut prev: Vec<usize> = (0..=n).collect();
+        let mut curr = vec![0usize; n + 1];
+        for i in 1..=m {
+            curr[0] = i;
+            for j in 1..=n {
+                let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+                curr[j] = (prev[j] + 1)
+                    .min(curr[j - 1] + 1)
+                    .min(prev[j - 1] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        prev[n]
+    }
+
+    pub(crate) fn closest_match<'a>(
+        needle: &str,
+        candidates: impl IntoIterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        let max_dist = if needle.len() <= 2 { 1 } else { 2 };
+        let mut best: Option<(&'a str, usize)> = None;
+        for cand in candidates {
+            if cand == needle || cand.is_empty() {
+                continue;
+            }
+            let d = Self::edit_distance(needle, cand);
+            if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((cand, d));
+            }
+        }
+        best.map(|(s, _)| s)
+    }
+
+    pub(crate) fn type_mismatch_diag(
+        msg: impl Into<String>,
+        expected: &Ty,
+        found: &Ty,
+        span: Span,
+    ) -> Diagnostic {
+        let exp_s = expected.display_name();
+        let fnd_s = found.display_name();
+        let mut diag = Diagnostic::new(msg, span)
+            .with_code("T0001")
+            .with_label(format!("expected `{exp_s}`, found `{fnd_s}`"));
+
+        let help = match (expected.base_ty(), found.base_ty()) {
+            (Ty::UInt64, Ty::Int64 | Ty::Int32 | Ty::UInt32 | Ty::UInt16 | Ty::UInt8) => {
+                Some("use a `UInt64` literal suffix (e.g. `0_u64`) or convert with `.to_u64`".to_string())
+            }
+            (Ty::UInt32, Ty::Int64 | Ty::Int32 | Ty::UInt64) => {
+                Some("use a `UInt32` literal suffix (e.g. `0_u32`) or convert with `.to_u32`".to_string())
+            }
+            (Ty::UInt16, Ty::Int64 | Ty::Int32 | Ty::UInt64 | Ty::UInt32) => {
+                Some("use a `UInt16` literal suffix (e.g. `0_u16`) or convert with `.to_u16`".to_string())
+            }
+            (Ty::UInt8, Ty::Int64 | Ty::Int32 | Ty::UInt64 | Ty::UInt32) => {
+                Some("use a `UInt8` literal suffix (e.g. `0_u8`) or convert with `.to_u8`".to_string())
+            }
+            (Ty::Int32, Ty::Int64 | Ty::UInt64 | Ty::UInt32) => {
+                Some("use an `Int32` literal suffix (e.g. `0_i32`) or convert with `.to_i32`".to_string())
+            }
+            (Ty::Int64, Ty::UInt64 | Ty::Int32 | Ty::UInt32 | Ty::UInt16 | Ty::UInt8) => {
+                Some("convert to `Int64` explicitly with `.to_i64`".to_string())
+            }
+            (Ty::Float64, Ty::Int64 | Ty::UInt64 | Ty::Float32) => {
+                Some("use a float literal (e.g. `0.0`) or convert with `.to_f64`".to_string())
+            }
+            (Ty::String, Ty::Str) => {
+                Some("convert the borrowed `StrView` to an owned `String` with `.to_string`".to_string())
+            }
+            (Ty::Str, Ty::String) => {
+                Some("borrow the `String` as a `StrView` with `.as_str`".to_string())
+            }
+            (Ty::CStr, Ty::String) => {
+                Some("obtain a NUL-terminated `CStr` with `.as_cstr` (or `CString.try_new`)".to_string())
+            }
+            (Ty::CStr, Ty::Str) => {
+                Some("materialize a NUL-terminated string first: `.to_string.as_cstr` (or `CString.try_new`)".to_string())
+            }
+            (Ty::Option(inner), f) if f.can_coerce_to(inner) => {
+                Some("wrap the value in `Some(...)`".to_string())
+            }
+            (e, Ty::Option(inner)) if inner.can_coerce_to(e) => {
+                Some("unwrap the `Option` with `match`, `if x`, or `.unwrap_or(default)`".to_string())
+            }
+            (Ty::Result(ok, _), f) if f.can_coerce_to(ok) => {
+                Some("wrap the value in `Ok(...)`".to_string())
+            }
+            (e, Ty::Result(ok, _)) if ok.can_coerce_to(e) => {
+                Some("propagate the error with `try` or handle both cases with `match`".to_string())
+            }
+            _ => None,
+        };
+        if let Some(h) = help {
+            diag = diag.with_help(h);
+        }
+        diag
+    }
+
     pub(crate) fn extract_type_expr_ident(expr: &Expr) -> Option<&str> {
         match &expr.kind {
             ExprKind::Ident(s) => Some(s.as_str()),

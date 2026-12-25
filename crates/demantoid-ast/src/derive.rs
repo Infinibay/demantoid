@@ -791,6 +791,7 @@ fn variant_ctor_expr(enum_name: &str, v: &EnumVariant, args: Vec<Expr>, span: Sp
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn derive_for_enum(en: &EnumDecl, trait_name: &str, span: Span) -> Result<Item, Diagnostic> {
     let generics = bounded_generics(&en.generics, trait_name, span);
     let target = target_ty_expr(&en.name, &en.generics, span);

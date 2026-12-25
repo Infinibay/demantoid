@@ -258,10 +258,8 @@ impl Parser {
             }
             _ if self.looks_like_fn_start() => ItemKind::Fn(self.parse_fn(false)?),
             _ => {
-                self.error_here(format!(
-                    "expected top-level declaration, found {:?}",
-                    self.peek_kind()
-                ));
+                let found = crate::parser::display_token(self.peek_kind());
+                self.error_here(format!("expected top-level declaration, found {found}"));
                 return Err(());
             }
         };

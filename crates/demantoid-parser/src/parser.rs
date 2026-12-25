@@ -3,6 +3,104 @@ use demantoid_lexer::{Token, TokenKind};
 
 const MAX_PARSE_DEPTH: usize = 64;
 
+pub(crate) fn display_token(kind: &TokenKind) -> String {
+    match kind {
+        TokenKind::Newline => "newline".to_string(),
+        TokenKind::Semi => "`;`".to_string(),
+        TokenKind::Eof => "end of file".to_string(),
+        TokenKind::Ident(s) => format!("`{s}`"),
+        TokenKind::FieldRef(s) => format!("`@{s}`"),
+        TokenKind::IntLit(s) => format!("`{s}`"),
+        TokenKind::FloatLit(s) => format!("`{s}`"),
+        TokenKind::CharLit(c) => format!("`'{c}'`"),
+        TokenKind::StringLit(_) => "string literal".to_string(),
+        TokenKind::StringStart(_) => "interpolated string".to_string(),
+        TokenKind::StringMid(_) | TokenKind::StringEnd(_) => "string interpolation".to_string(),
+        TokenKind::KwModule => "`module`".to_string(),
+        TokenKind::KwEnd => "`end`".to_string(),
+        TokenKind::KwDef => "`def`".to_string(),
+        TokenKind::KwPub => "`pub`".to_string(),
+        TokenKind::KwStruct => "`struct`".to_string(),
+        TokenKind::KwEnum => "`enum`".to_string(),
+        TokenKind::KwTrait => "`trait`".to_string(),
+        TokenKind::KwImpl => "`impl`".to_string(),
+        TokenKind::KwFor => "`for`".to_string(),
+        TokenKind::KwIn => "`in`".to_string(),
+        TokenKind::KwConst => "`const`".to_string(),
+        TokenKind::KwType => "`type`".to_string(),
+        TokenKind::KwWhere => "`where`".to_string(),
+        TokenKind::KwMut => "`mut`".to_string(),
+        TokenKind::KwTake => "`take`".to_string(),
+        TokenKind::KwIf => "`if`".to_string(),
+        TokenKind::KwElsif => "`elsif`".to_string(),
+        TokenKind::KwElse => "`else`".to_string(),
+        TokenKind::KwThen => "`then`".to_string(),
+        TokenKind::KwUnless => "`unless`".to_string(),
+        TokenKind::KwWhile => "`while`".to_string(),
+        TokenKind::KwMatch => "`match`".to_string(),
+        TokenKind::KwCase => "`case`".to_string(),
+        TokenKind::KwWhen => "`when`".to_string(),
+        TokenKind::KwReturn => "`return`".to_string(),
+        TokenKind::KwBreak => "`break`".to_string(),
+        TokenKind::KwNext => "`next`".to_string(),
+        TokenKind::KwYield => "`yield`".to_string(),
+        TokenKind::KwDo => "`do`".to_string(),
+        TokenKind::KwTry => "`try`".to_string(),
+        TokenKind::KwOr => "`or`".to_string(),
+        TokenKind::KwTrue => "`true`".to_string(),
+        TokenKind::KwFalse => "`false`".to_string(),
+        TokenKind::KwNil => "`nil`".to_string(),
+        TokenKind::LParen => "`(`".to_string(),
+        TokenKind::RParen => "`)`".to_string(),
+        TokenKind::LBracket => "`[`".to_string(),
+        TokenKind::RBracket => "`]`".to_string(),
+        TokenKind::LBrace => "`{`".to_string(),
+        TokenKind::RBrace => "`}`".to_string(),
+        TokenKind::HashBracket => "`#[`".to_string(),
+        TokenKind::Hash => "`#`".to_string(),
+        TokenKind::Comma => "`,`".to_string(),
+        TokenKind::Dot => "`.`".to_string(),
+        TokenKind::DotDot => "`..`".to_string(),
+        TokenKind::DotDotEq => "`..=`".to_string(),
+        TokenKind::DotDotDot => "`...`".to_string(),
+        TokenKind::Colon => "`:`".to_string(),
+        TokenKind::ColonColon => "`::`".to_string(),
+        TokenKind::Arrow => "`->`".to_string(),
+        TokenKind::FatArrow => "`=>`".to_string(),
+        TokenKind::Implies => "`==>`".to_string(),
+        TokenKind::AmpDot => "`&.`".to_string(),
+        TokenKind::QuestionDot => "`?.`".to_string(),
+        TokenKind::QuestionQ => "`??`".to_string(),
+        TokenKind::QuestionQEq => "`??=`".to_string(),
+        TokenKind::Question => "`?`".to_string(),
+        TokenKind::Eq => "`=`".to_string(),
+        TokenKind::EqEq => "`==`".to_string(),
+        TokenKind::Bang => "`!`".to_string(),
+        TokenKind::BangEq => "`!=`".to_string(),
+        TokenKind::Lt => "`<`".to_string(),
+        TokenKind::Le => "`<=`".to_string(),
+        TokenKind::Gt => "`>`".to_string(),
+        TokenKind::Ge => "`>=`".to_string(),
+        TokenKind::Shl => "`<<`".to_string(),
+        TokenKind::Shr => "`>>`".to_string(),
+        TokenKind::Plus => "`+`".to_string(),
+        TokenKind::PlusEq => "`+=`".to_string(),
+        TokenKind::Minus => "`-`".to_string(),
+        TokenKind::MinusEq => "`-=`".to_string(),
+        TokenKind::Star => "`*`".to_string(),
+        TokenKind::StarEq => "`*=`".to_string(),
+        TokenKind::Slash => "`/`".to_string(),
+        TokenKind::SlashEq => "`/=`".to_string(),
+        TokenKind::Percent => "`%`".to_string(),
+        TokenKind::Amp => "`&`".to_string(),
+        TokenKind::AmpAmp => "`&&`".to_string(),
+        TokenKind::Pipe => "`|`".to_string(),
+        TokenKind::PipePipe => "`||`".to_string(),
+        TokenKind::PipeGt => "`|>`".to_string(),
+        TokenKind::Caret => "`^`".to_string(),
+    }
+}
+
 pub(crate) struct Parser {
     pub(crate) tokens: Vec<Token>,
     pub(crate) pos: usize,
@@ -94,7 +192,8 @@ impl Parser {
         if *self.peek_kind() == expected {
             Ok(self.bump())
         } else {
-            self.error_here(format!("expected {label}, found {:?}", self.peek_kind()));
+            let found = display_token(self.peek_kind());
+            self.error_here(format!("expected {label}, found {found}"));
             Err(())
         }
     }
@@ -109,10 +208,8 @@ impl Parser {
                 Ok((s, span))
             }
             other => {
-                self.error(
-                    format!("expected {label}, found {:?}", other.kind),
-                    other.span,
-                );
+                let found = display_token(&other.kind);
+                self.error(format!("expected {label}, found {found}"), other.span);
                 Err(())
             }
         }
@@ -126,7 +223,8 @@ impl Parser {
             self.pos += 1;
             Ok((name, span))
         } else {
-            self.error(format!("expected {label}, found {:?}", tok.kind), tok.span);
+            let found = display_token(&tok.kind);
+            self.error(format!("expected {label}, found {found}"), tok.span);
             Err(())
         }
     }
@@ -141,10 +239,8 @@ impl Parser {
                 Ok((s, span))
             }
             other => {
-                self.error(
-                    format!("expected `@field`, found {:?}", other.kind),
-                    other.span,
-                );
+                let found = display_token(&other.kind);
+                self.error(format!("expected `@field`, found {found}"), other.span);
                 Err(())
             }
         }

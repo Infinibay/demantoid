@@ -1344,7 +1344,7 @@ verified total def naive_u64_midpoint(lo: UInt64, hi: UInt64) -> mid: UInt64
   (lo + hi) / 2_u64
 end
 "##;
-    assert_verify_fail("solver_64_overflow", src, Some("Demantoid native verifier"));
+    assert_verify_fail("solver_64_overflow", src, Some("error[V00"));
 }
 
 #[test]
@@ -1382,7 +1382,7 @@ verified total def bad_neg128(x: Int128) -> res: Int128
   -x
 end
 "##;
-    assert_verify_fail("solver_128_negmin", src_neg, Some("Demantoid native verifier"));
+    assert_verify_fail("solver_128_negmin", src_neg, Some("error[V00"));
 
     let src_add = r##"
 module Solver128AddOv
@@ -1392,7 +1392,7 @@ verified total def bad_add128(x: Int128) -> res: Int128
   x + 1_i128
 end
 "##;
-    assert_verify_fail("solver_128_addov", src_add, Some("Demantoid native verifier"));
+    assert_verify_fail("solver_128_addov", src_add, Some("error[V00"));
 }
 
 #[test]
@@ -1701,7 +1701,7 @@ verified total def bad_capture(k: Size) -> Size
   i
 end
 "##;
-    assert_verify_fail("solver_forall_capture", src_capture, Some("Demantoid native verifier"));
+    assert_verify_fail("solver_forall_capture", src_capture, Some("error[V00"));
 
     let src_diag = r##"
 module SolverForallDiag
@@ -1919,7 +1919,7 @@ verified total def bad_roundtrip(x: UInt64) -> res: UInt64
   (x << 3) >> 3
 end
 "##;
-    assert_verify_fail("solver_bit_rt_bad", src_rt, Some("Demantoid native verifier"));
+    assert_verify_fail("solver_bit_rt_bad", src_rt, Some("error[V00"));
 
     let src_shr64 = r##"
 module SolverBitShr64Bad
@@ -1927,7 +1927,7 @@ verified total def bad_shr64(x: UInt64) -> res: UInt64
   x >> 64
 end
 "##;
-    assert_verify_fail("solver_bit_shr64_bad", src_shr64, Some("Demantoid native verifier"));
+    assert_verify_fail("solver_bit_shr64_bad", src_shr64, Some("error[V00"));
 }
 
 #[test]

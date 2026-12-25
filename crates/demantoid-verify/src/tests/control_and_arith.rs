@@ -908,7 +908,11 @@ end
 "#;
     let err32 = verify_program(&check_str(bad_i32_div).unwrap(), &VerifyOptions::default())
         .expect_err("Int32::MIN / -1 MUST fail division safety!");
-    assert!(err32[0].message.contains("-2147483648"));
+    assert!(
+        err32[0].render("bad_i32_div.dm", bad_i32_div).contains("-2147483648"),
+        "{}",
+        err32[0].render("bad_i32_div.dm", bad_i32_div)
+    );
 
     let bad_i8_div = r#"
 module BadI8Div
@@ -920,7 +924,11 @@ end
 "#;
     let err8 = verify_program(&check_str(bad_i8_div).unwrap(), &VerifyOptions::default())
         .expect_err("Int8::MIN / -1 MUST fail division safety!");
-    assert!(err8[0].message.contains("-128"));
+    assert!(
+        err8[0].render("bad_i8_div.dm", bad_i8_div).contains("-128"),
+        "{}",
+        err8[0].render("bad_i8_div.dm", bad_i8_div)
+    );
 
     // Positive: guarded Int32 division + refined UInt8 bounds + module const!
     let ok_narrow_const = r#"

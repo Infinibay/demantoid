@@ -1617,3 +1617,31 @@ end
         "unexpected diagnostics: {errs:?}"
     );
 }
+
+#[test]
+fn typeck_diagnostics_provide_actionable_helps_and_did_you_mean() {
+    // 1. Option[Int64] -> Int64 mismatch suggests `match` / `unwrap_or`
+    let bad_opt = "def f(v: Option[Int64]) -> Int64\n  x: Int64 = v\n  x\nend\n";
+    let errs = check_str(bad_opt).expect_err("Option[Int64] -> Int64 must fail");
+    assert_eq!(errs[0].code.as_deref(), Some("T0001"));
+    assert!(errs[0].helps.iter().any(|h| h.contains("unwrap_or")), "{errs:?}");
+
+    // 2. StrView -> String mismatch suggests `.to_string`
+    let bad_str = "def f(s: StrView) -> String\n  s\nend\n";
+    let errs = check_str(bad_str).expect_err("StrView -> String must fail");
+    assert!(errs[0].helps.iter().any(|h| h.contains(".to_string")), "{errs:?}");
+
+    // 3. Unknown struct field suggests closest match ("did you mean `energy`?")
+    let bad_field = "struct Ship\n  energy: UInt64\nend\ndef f -> Ship\n  Ship.new(enrgy: 10_u64)\nend\n";
+    let errs = check_str(bad_field).expect_err("typo in field name must fail");
+    assert!(
+        errs.iter().any(|e| e.helps.iter().any(|h| h.contains("did you mean `energy`"))),
+        "{errs:?}"
+    );
+
+    // 4. extern_spec outside trusted includes code F0001 and `trusted(...)` help
+    let bad_ffi = "extern_spec(\"libc\")\n  def c_strlen(s: CStr) -> Size as \"strlen\"\nend\ndef f(s: String) -> Size\n  libc.c_strlen(s.as_cstr)\nend\n";
+    let errs = check_str(bad_ffi).expect_err("untrusted extern_spec must fail");
+    assert_eq!(errs[0].code.as_deref(), Some("F0001"));
+    assert!(errs[0].helps.iter().any(|h| h.contains("trusted(reason:")), "{errs:?}");
+}

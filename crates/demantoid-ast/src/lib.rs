@@ -32,6 +32,10 @@ pub struct Diagnostic {
     pub message: String,
     pub span: Span,
     pub file: Option<std::path::PathBuf>,
+    pub code: Option<String>,
+    pub label: Option<String>,
+    pub notes: Vec<String>,
+    pub helps: Vec<String>,
 }
 
 impl Diagnostic {
@@ -40,6 +44,10 @@ impl Diagnostic {
             message: message.into(),
             span,
             file: None,
+            code: None,
+            label: None,
+            notes: Vec::new(),
+            helps: Vec::new(),
         }
     }
 
@@ -50,7 +58,29 @@ impl Diagnostic {
         self
     }
 
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
+    }
+
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.helps.push(help.into());
+        self
+    }
+
     pub fn render(&self, filename: &str, source: &str) -> String {
+        use std::fmt::Write as _;
+
         let mut line = 1usize;
         let mut col = 1usize;
         let mut line_start = 0usize;
@@ -84,10 +114,35 @@ impl Diagnostic {
         let snippet_chars = snippet.chars().count();
         let carets = "^".repeat(width.min(snippet_chars.saturating_sub(col.saturating_sub(1)).max(1)));
 
-        format!(
-            "error: {}\n  --> {}:{}:{}\n   |\n{:>3}| {}\n   | {}{}",
-            self.message, filename, line, col, line, snippet, caret_pad, carets
-        )
+        let gutter = line.to_string().len().max(2);
+        let pad = " ".repeat(gutter);
+
+        let mut out = String::new();
+        match &self.code {
+            Some(c) => writeln!(out, "error[{c}]: {}", self.message).unwrap(),
+            None => writeln!(out, "error: {}", self.message).unwrap(),
+        }
+        writeln!(out, "{pad}--> {filename}:{line}:{col}").unwrap();
+        writeln!(out, "{pad} |").unwrap();
+        writeln!(out, "{line:>gutter$} | {snippet}").unwrap();
+        match &self.label {
+            Some(lbl) if !lbl.is_empty() => {
+                write!(out, "{pad} | {caret_pad}{carets} {lbl}").unwrap();
+            }
+            _ => {
+                write!(out, "{pad} | {caret_pad}{carets}").unwrap();
+            }
+        }
+        if !self.notes.is_empty() || !self.helps.is_empty() {
+            write!(out, "\n{pad} |").unwrap();
+            for n in &self.notes {
+                write!(out, "\n{pad} = note: {n}").unwrap();
+            }
+            for h in &self.helps {
+                write!(out, "\n{pad} = help: {h}").unwrap();
+            }
+        }
+        out
     }
 }
 
@@ -1028,6 +1083,24 @@ mod tests {
         assert!(rendered.contains("^^^^^^^"), "rendered:\n{rendered}");
         assert!(!rendered.contains("^^^^^^^^"), "rendered:\n{rendered}");
         assert!(!rendered.contains('\r'), "rendered should strip CR:\n{rendered}");
+    }
+
+    #[test]
+    fn diagnostic_render_supports_code_label_notes_and_helps() {
+        let src = "def f\n  invariant energia > 0_u64\nend\n";
+        let start = src.find("invariant").unwrap();
+        let end = start + "invariant energia > 0_u64".len();
+        let diag = Diagnostic::new("loop invariant `energia > 0` may fail", Span::new(start, end))
+            .with_code("V0002")
+            .with_label("not preserved after loop body")
+            .with_note("counterexample: energia = 10")
+            .with_help("strengthen the loop condition");
+        let rendered = diag.render("file.dm", src);
+        assert!(rendered.contains("error[V0002]: loop invariant `energia > 0` may fail"), "{rendered}");
+        assert!(rendered.contains("--> file.dm:2:3"), "{rendered}");
+        assert!(rendered.contains("^^^^^^^^^^^^^^^^^^^^^^^^^ not preserved after loop body"), "{rendered}");
+        assert!(rendered.contains("= note: counterexample: energia = 10"), "{rendered}");
+        assert!(rendered.contains("= help: strengthen the loop condition"), "{rendered}");
     }
 
     #[test]

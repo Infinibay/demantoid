@@ -814,19 +814,27 @@ impl Checker {
             }
             if let Some(expected) = st.field_map.get(fname) {
                 if !arg_ty.can_coerce_to(expected) {
-                    self.errors.push(Diagnostic::new(
+                    self.errors.push(Self::type_mismatch_diag(
                         format!(
                             "type mismatch for field `{fname}` in `{}`: expected `{expected:?}`, found `{arg_ty:?}`",
                             st.name
                         ),
+                        expected,
+                        arg_ty,
                         arg.span,
                     ));
                 }
             } else {
-                self.errors.push(Diagnostic::new(
+                let mut diag = Diagnostic::new(
                     format!("unknown field `{fname}` in constructor for `{}`", st.name),
                     arg.span,
-                ));
+                );
+                if let Some(cand) =
+                    Self::closest_match(fname, st.field_map.keys().map(String::as_str))
+                {
+                    diag = diag.with_help(format!("did you mean `{cand}`?"));
+                }
+                self.errors.push(diag);
             }
         }
     }
@@ -868,19 +876,28 @@ impl Checker {
                     provided[idx] = true;
                     let expected = &sig.params[idx].2;
                     if !arg_ty.can_coerce_to(expected) {
-                        self.errors.push(Diagnostic::new(
+                        self.errors.push(Self::type_mismatch_diag(
                             format!(
                                 "type mismatch for argument `{aname}` in call to `{}`: expected `{expected:?}`, found `{arg_ty:?}`",
                                 sig.name
                             ),
+                            expected,
+                            arg_ty,
                             arg.span,
                         ));
                     }
                 } else {
-                    self.errors.push(Diagnostic::new(
+                    let mut diag = Diagnostic::new(
                         format!("unknown named argument `{aname}` in call to `{}`", sig.name),
                         arg.span,
-                    ));
+                    );
+                    if let Some(cand) = Self::closest_match(
+                        aname,
+                        sig.params.iter().map(|(_, p, _)| p.as_str()),
+                    ) {
+                        diag = diag.with_help(format!("did you mean `{cand}:`?"));
+                    }
+                    self.errors.push(diag);
                 }
             } else {
                 while pos_idx < n_params && provided[pos_idx] {
@@ -890,11 +907,13 @@ impl Checker {
                     provided[pos_idx] = true;
                     let expected = &sig.params[pos_idx].2;
                     if !arg_ty.can_coerce_to(expected) {
-                        self.errors.push(Diagnostic::new(
+                        self.errors.push(Self::type_mismatch_diag(
                             format!(
                                 "type mismatch for argument `{}` in call to `{}`: expected `{expected:?}`, found `{arg_ty:?}`",
                                 sig.params[pos_idx].1, sig.name
                             ),
+                            expected,
+                            arg_ty,
                             arg.span,
                         ));
                     }
@@ -938,21 +957,33 @@ impl Checker {
             return;
         }
         if sig.is_extern && !sig.is_safe_extern && sig.extern_sandbox == ExternSandbox::None {
-            self.errors.push(Diagnostic::new(
-                format!(
-                    "cannot call `extern_spec` function `{}` outside a `trusted(reason: \"...\")` block or `trusted def`",
-                    sig.name
+            self.errors.push(
+                Diagnostic::new(
+                    format!(
+                        "cannot call `extern_spec` function `{}` outside a `trusted(reason: \"...\")` block or `trusted def`",
+                        sig.name
+                    ),
+                    span,
+                )
+                .with_code("F0001")
+                .with_label("FFI call requires a `trusted` context")
+                .with_help(
+                    "wrap this call in `trusted(reason: \"...\") do ... end` (or mark pointer-free C functions `safe def`)",
                 ),
-                span,
-            ));
+            );
         } else if sig.requires_caller_trusted {
-            self.errors.push(Diagnostic::new(
-                format!(
-                    "cannot call `trusted def` function `{}` outside a `trusted(reason: \"...\")` block or `trusted` function",
-                    sig.name
-                ),
-                span,
-            ));
+            self.errors.push(
+                Diagnostic::new(
+                    format!(
+                        "cannot call `trusted def` function `{}` outside a `trusted(reason: \"...\")` block or `trusted` function",
+                        sig.name
+                    ),
+                    span,
+                )
+                .with_code("F0002")
+                .with_label("`trusted def` requires a `trusted` caller")
+                .with_help("wrap this call in `trusted(reason: \"...\") do ... end`"),
+            );
         }
     }
 

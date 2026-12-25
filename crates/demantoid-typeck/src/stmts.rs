@@ -33,11 +33,13 @@ impl Checker {
                     };
                     let (vty, _) = self.check_expr(&c.value, &mut env, &ctx);
                     if !vty.can_coerce_to(&declared) {
-                        self.errors.push(Diagnostic::new(
+                        self.errors.push(Self::type_mismatch_diag(
                             format!(
                                 "type mismatch in const `{}`: expected `{declared:?}`, found `{vty:?}`",
                                 c.name
                             ),
+                            &declared,
+                            &vty,
                             c.value.span,
                         ));
                     }
@@ -90,13 +92,20 @@ impl Checker {
                     if let Some(sname) = self_struct {
                         if let Some(st) = self.structs.get(sname) {
                             if !st.field_map.contains_key(&u.field) {
-                                self.errors.push(Diagnostic::new(
+                                let mut diag = Diagnostic::new(
                                     format!(
                                         "unknown field `@{}` in `uses(...)` clause on struct `{sname}`",
                                         u.field
                                     ),
                                     u.span,
-                                ));
+                                );
+                                if let Some(cand) = Self::closest_match(
+                                    &u.field,
+                                    st.field_map.keys().map(String::as_str),
+                                ) {
+                                    diag = diag.with_help(format!("did you mean `@{cand}`?"));
+                                }
+                                self.errors.push(diag);
                             }
                         }
                     }
@@ -229,11 +238,13 @@ impl Checker {
             ));
         }
         if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) && !ty.can_coerce_to(&ctx.ret_ty) {
-            self.errors.push(Diagnostic::new(
+            self.errors.push(Self::type_mismatch_diag(
                 format!(
                     "return type mismatch: expected `{:?}`, found `{ty:?}`",
                     ctx.ret_ty
                 ),
+                &ctx.ret_ty,
+                ty,
                 span,
             ));
         }
@@ -320,8 +331,10 @@ impl Checker {
                 let (val_ty, origin) =
                     self.check_expr_with_expected(value, Some(&declared), env, ctx);
                 if !val_ty.can_coerce_to(&declared) {
-                    self.errors.push(Diagnostic::new(
+                    self.errors.push(Self::type_mismatch_diag(
                         format!("type mismatch in binding `{name}`: expected `{declared:?}`, found `{val_ty:?}`"),
+                        &declared,
+                        &val_ty,
                         value.span,
                     ));
                 }
@@ -394,10 +407,16 @@ impl Checker {
                                         }
                                     }
                                 } else {
-                                    self.errors.push(Diagnostic::new(
+                                    let mut diag = Diagnostic::new(
                                         format!("cannot apply `??=` to undefined variable `{name}`"),
                                         lhs.span,
-                                    ));
+                                    );
+                                    if let Some(cand) =
+                                        Self::closest_match(name, env.keys().map(String::as_str))
+                                    {
+                                        diag = diag.with_help(format!("did you mean `{cand}`?"));
+                                    }
+                                    self.errors.push(diag);
                                 }
                             }
                             ExprKind::FieldRef(field) => {

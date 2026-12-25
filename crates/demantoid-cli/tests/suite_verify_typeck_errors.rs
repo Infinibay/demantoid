@@ -1444,7 +1444,7 @@ impl[const N: Size] Buf[N]
   end
 end
 "##;
-    assert_verify_fail("neg_forall_offby1", src, Some("Demantoid native verifier"));
+    assert_verify_fail("neg_forall_offby1", src, Some("error[V00"));
 }
 
 #[test]
@@ -1488,7 +1488,7 @@ impl[const CAP: Size] Slab[CAP]
   end
 end
 "##;
-    assert_verify_fail("neg_loop_offby1", src, Some("Demantoid native verifier"));
+    assert_verify_fail("neg_loop_offby1", src, Some("error[V00"));
 }
 
 #[test]
@@ -1541,7 +1541,7 @@ verified total def bad_div128(a: Int128, b: Int128) -> res: Int128
   a / b
 end
 "##;
-    assert_verify_fail("neg_i128_min_div", src, Some("Demantoid native verifier"));
+    assert_verify_fail("neg_i128_min_div", src, Some("error[V00"));
 }
 
 #[test]
@@ -1554,7 +1554,7 @@ verified total def bad_u8_add -> res: Bool
   (200_u8 + 100_u8) > 200_u8
 end
 "##;
-    assert_verify_fail("neg_u8_overflow", src, Some("Demantoid native verifier"));
+    assert_verify_fail("neg_u8_overflow", src, Some("error[V00"));
 }
 
 #[test]
@@ -1567,7 +1567,7 @@ verified total def bad_sub(a: UInt64, b: UInt64) -> res: UInt64
   a - b
 end
 "##;
-    assert_verify_fail("neg_u64_underflow", src, Some("Demantoid native verifier"));
+    assert_verify_fail("neg_u64_underflow", src, Some("error[V00"));
 }
 
 #[test]
@@ -1581,7 +1581,7 @@ verified total def bad_neg(x: Int64) -> res: Int64
   -x
 end
 "##;
-    assert_verify_fail("neg_unary_min", src, Some("Demantoid native verifier"));
+    assert_verify_fail("neg_unary_min", src, Some("error[V00"));
 }
 
 #[test]
@@ -1874,7 +1874,7 @@ verified total def bad_u8_shl -> res: UInt8
   1_u8 << 8_u8
 end
 "##;
-    assert_verify_fail("neg_shift_width", src, Some("Demantoid native verifier"));
+    assert_verify_fail("neg_shift_width", src, Some("error[V00"));
 }
 
 #[test]
@@ -1984,7 +1984,7 @@ impl Ledger
   end
 end
 "##;
-    assert_verify_fail("neg_false_proof", src, Some("Demantoid native verifier"));
+    assert_verify_fail("neg_false_proof", src, Some("error[V00"));
 }
 
 #[test]
@@ -2074,7 +2074,7 @@ verified total def bad_to_int(x: UInt64) -> res: Int64
   x.to_int
 end
 "##;
-    assert_verify_fail("neg_u64_to_int", src_to_int, Some("Demantoid native verifier"));
+    assert_verify_fail("neg_u64_to_int", src_to_int, Some("error[V00"));
 }
 
 #[test]
@@ -2160,7 +2160,7 @@ def main -> Int64 = wrong_inc(5)
     assert!(!out.status.success(), "dm build --verified MUST reject false contract");
     assert!(!bin.path().exists(), "no binary may be emitted on verification failure");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Demantoid native verifier"), "{stderr}");
+    assert!(stderr.contains("error[V00"), "{stderr}");
 }
 
 // ============================================================================
@@ -2759,7 +2759,7 @@ verified total def bad_float_proof(x: Float64) -> res: Float64
   x + 1.0
 end
 "##;
-    assert_verify_fail("restrict_float", src_float, Some("Demantoid native verifier"));
+    assert_verify_fail("restrict_float", src_float, Some("error[V00"));
 
     let src_heap_str = r##"
 module VerifyRestrictHeapStr
@@ -2770,7 +2770,7 @@ verified total def bad_string_proof(s: String) -> res: Size
   t.size
 end
 "##;
-    assert_verify_fail("restrict_heap_str", src_heap_str, Some("Demantoid native verifier"));
+    assert_verify_fail("restrict_heap_str", src_heap_str, Some("error[V00"));
 }
 
 #[test]
@@ -2788,7 +2788,7 @@ verified total def unannotated_loop(n: Int64) -> res: Int64
   i
 end
 "##;
-    assert_verify_fail("restrict_unannotated_loop", src, Some("Demantoid native verifier"));
+    assert_verify_fail("restrict_unannotated_loop", src, Some("error[V00"));
 }
 
 #[test]

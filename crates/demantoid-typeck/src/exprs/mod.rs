@@ -182,12 +182,19 @@ impl Checker {
             ExprKind::Ident(name) => {
                 if let Some(info) = env.get(name).cloned() {
                     if info.moved {
-                        self.errors.push(Diagnostic::new(
-                            format!(
-                                "use of moved value `{name}` (ownership was already transferred via `take`)"
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "use of moved value `{name}` (ownership was already transferred via `take`)"
+                                ),
+                                expr.span,
+                            )
+                            .with_code("M0001")
+                            .with_label(format!("`{name}` used here after move"))
+                            .with_help(
+                                "ownership of this value was already transferred (via `take` or `consumes`); pass by borrow or `.clone` first if you need to reuse it",
                             ),
-                            expr.span,
-                        ));
+                        );
                     }
                     (info.ty, info.origin)
                 } else if let Some(cty) = self.consts.get(name) {

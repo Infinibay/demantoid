@@ -72,6 +72,65 @@ pub enum Ty {
 }
 
 impl Ty {
+    pub fn display_name(&self) -> String {
+        match self {
+            Ty::Int128 => "Int128".to_string(),
+            Ty::Int64 => "Int64".to_string(),
+            Ty::Int32 => "Int32".to_string(),
+            Ty::Int16 => "Int16".to_string(),
+            Ty::Int8 => "Int8".to_string(),
+            Ty::UInt128 => "UInt128".to_string(),
+            Ty::UInt64 => "UInt64".to_string(),
+            Ty::UInt32 => "UInt32".to_string(),
+            Ty::UInt16 => "UInt16".to_string(),
+            Ty::UInt8 => "UInt8".to_string(),
+            Ty::Float64 => "Float64".to_string(),
+            Ty::Float32 => "Float32".to_string(),
+            Ty::Float16 => "Float16".to_string(),
+            Ty::BFloat16 => "BFloat16".to_string(),
+            Ty::Float8E4M3 => "Float8E4M3".to_string(),
+            Ty::Float8E5M2 => "Float8E5M2".to_string(),
+            Ty::Float4E2M1 => "Float4E2M1".to_string(),
+            Ty::Float4x2 => "Float4x2".to_string(),
+            Ty::GpuSlice(inner) => format!("GpuSlice[{}]", inner.display_name()),
+            Ty::SimdVec(inner, n) => format!("Vec[{}, {n}]", inner.display_name()),
+            Ty::BitOnesIter => "BitOnesIter".to_string(),
+            Ty::Bool => "Bool".to_string(),
+            Ty::Char => "Char".to_string(),
+            Ty::Unit => "Unit".to_string(),
+            Ty::String => "String".to_string(),
+            Ty::Str => "StrView".to_string(),
+            Ty::Bytes => "Bytes".to_string(),
+            Ty::Path => "Path".to_string(),
+            Ty::CStr => "CStr".to_string(),
+            Ty::RawPtr => "RawPtr".to_string(),
+            Ty::Region => "Region".to_string(),
+            Ty::Array(inner) => format!("Array[{}]", inner.display_name()),
+            Ty::FixedArray(inner, Some(n)) => format!("FixedArray[{}, {n}]", inner.display_name()),
+            Ty::FixedArray(inner, None) => format!("FixedArray[{}]", inner.display_name()),
+            Ty::Map(k, v) => format!("Map[{}, {}]", k.display_name(), v.display_name()),
+            Ty::Pool(inner) => format!("Pool[{}]", inner.display_name()),
+            Ty::Handle(inner) => format!("Handle[{}]", inner.display_name()),
+            Ty::Option(inner) => format!("Option[{}]", inner.display_name()),
+            Ty::Result(ok, err) => format!("Result[{}, {}]", ok.display_name(), err.display_name()),
+            Ty::Tuple(elems) => {
+                let parts: Vec<String> = elems.iter().map(Ty::display_name).collect();
+                format!("({})", parts.join(", "))
+            }
+            Ty::Struct { name, .. } | Ty::Enum(name) | Ty::Trait(name) | Ty::TypeParam(name) => {
+                name.clone()
+            }
+            Ty::AnyTrait(name) => format!("any {name}"),
+            Ty::Refined { name, .. } => name.clone(),
+            Ty::Fn { params, ret } => {
+                let parts: Vec<String> = params.iter().map(Ty::display_name).collect();
+                format!("Fn({}) -> {}", parts.join(", "), ret.display_name())
+            }
+            Ty::Unknown => "_".to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+
     pub fn is_view(&self) -> bool {
         match self {
             Ty::Str | Ty::Bytes | Ty::GpuSlice(_) => true,

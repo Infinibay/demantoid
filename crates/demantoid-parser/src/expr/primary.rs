@@ -142,10 +142,8 @@ impl Parser {
             TokenKind::KwMatch | TokenKind::KwCase => self.parse_match_expr(),
             TokenKind::KwYield => self.parse_yield_expr(),
             _ => {
-                self.error(
-                    format!("expected expression, found {:?}", tok.kind),
-                    tok.span,
-                );
+                let found = crate::parser::display_token(&tok.kind);
+                self.error(format!("expected expression, found {found}"), tok.span);
                 Err(())
             }
         }
@@ -531,11 +529,9 @@ impl Parser {
                     });
                 }
                 other => {
+                    let found = crate::parser::display_token(&other.kind);
                     self.error(
-                        format!(
-                            "expected closing `}}` in string interpolation, found {:?}",
-                            other.kind
-                        ),
+                        format!("expected closing `}}` in string interpolation, found {found}"),
                         other.span,
                     );
                     return Err(());
@@ -634,10 +630,8 @@ impl Parser {
         let start = if matches!(self.peek_kind(), TokenKind::KwMatch | TokenKind::KwCase) {
             self.bump().span
         } else {
-            self.error_here(format!(
-                "expected `match` or `case`, found {:?}",
-                self.peek_kind()
-            ));
+            let found = crate::parser::display_token(self.peek_kind());
+            self.error_here(format!("expected `match` or `case`, found {found}"));
             return Err(());
         };
         let scrutinee = self.parse_expr()?;

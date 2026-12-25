@@ -83,8 +83,10 @@ end
     let checked = check_str(src).expect("typecheck ok");
     let err = verify_program(&checked, &VerifyOptions::default())
         .expect_err("native verifier MUST reject Int64::MIN / -1 trap!");
-    assert!(err[0].message.contains("Demantoid native verifier"));
-    assert!(err[0].message.contains("-9223372036854775808"));
+    assert_eq!(err[0].code.as_deref(), Some("V0001"));
+    assert!(err[0].message.contains("division safety"));
+    let rendered = err[0].render("test.dm", src);
+    assert!(rendered.contains("-9223372036854775808"), "{rendered}");
 }
 
 #[test]
@@ -102,8 +104,10 @@ end
     let checked = check_str(src).expect("typecheck ok");
     let err = verify_program(&checked, &VerifyOptions::default())
         .expect_err("native verifier MUST reject false postcondition!");
-    assert!(err[0].message.contains("Demantoid native verifier"));
-    assert!(err[0].message.contains("broken_inc"));
+    assert!(
+        err.iter().any(|d| d.code.as_deref() == Some("V0007") && d.message.contains("broken_inc")),
+        "expected V0007 postcondition diagnostic for broken_inc: {err:?}"
+    );
 }
 
 #[test]
@@ -583,8 +587,9 @@ end
     let checked = check_str(src).expect("typecheck ok");
     let err = verify_program(&checked, &VerifyOptions::default())
         .expect_err("native verifier MUST reject division when early return only guards b == 1!");
-    assert!(err[0].message.contains("Demantoid native verifier"));
-    assert!(err[0].message.contains("b = 0"));
+    assert_eq!(err[0].code.as_deref(), Some("V0001"));
+    let rendered = err[0].render("test.dm", src);
+    assert!(rendered.contains("b = 0"), "{rendered}");
 }
 
 #[test]
@@ -606,8 +611,9 @@ end
     let checked = check_str(src).expect("typecheck ok");
     let err = verify_program(&checked, &VerifyOptions::default())
         .expect_err("native verifier MUST reject division in wildcard arm when 0 is not excluded!");
-    assert!(err[0].message.contains("Demantoid native verifier"));
-    assert!(err[0].message.contains("b = 0"));
+    assert_eq!(err[0].code.as_deref(), Some("V0001"));
+    let rendered = err[0].render("test.dm", src);
+    assert!(rendered.contains("b = 0"), "{rendered}");
 }
 
 #[test]
@@ -797,8 +803,105 @@ end
     let checked = check_str(src).expect("typecheck ok");
     let err = verify_program(&checked, &VerifyOptions::default())
         .expect_err("native verifier MUST reject division in wildcard arm when `when 1..10` does not exclude 0!");
-    assert!(err[0].message.contains("Demantoid native verifier"));
-    assert!(err[0].message.contains("b = 0"));
+    assert_eq!(err[0].code.as_deref(), Some("V0001"));
+    let rendered = err[0].render("test.dm", src);
+    assert!(rendered.contains("b = 0"), "{rendered}");
+}
+
+#[test]
+fn human_verifier_diagnostics_demangle_ssa_and_inline_lets() {
+    use crate::bigint::BigInt;
+    use crate::human::{demangle_var_name, format_counterexample_human, format_vir_human};
+    use crate::vir::VirExpr;
+
+    // 1. Demangling rules
+    assert_eq!(demangle_var_name("__while_energia_1").as_deref(), Some("energia"));
+    assert_eq!(demangle_var_name("__while_max_val_23").as_deref(), Some("max_val"));
+    assert_eq!(demangle_var_name("__old_balance").as_deref(), Some("old(balance)"));
+    assert_eq!(demangle_var_name("__param_x").as_deref(), Some("x"));
+    assert_eq!(demangle_var_name("__ret").as_deref(), Some("result"));
+    assert_eq!(demangle_var_name("__let_2"), None);
+
+    // 2. Inline synthetic lets + demangle
+    let let_expr = VirExpr::Let {
+        name: "__let_2".to_string(),
+        val: Box::new(VirExpr::sub(
+            VirExpr::Var("__while_energia_1".to_string()),
+            VirExpr::int(10),
+        )),
+        body: Box::new(VirExpr::gt(VirExpr::Var("__let_2".to_string()), VirExpr::int(0))),
+    };
+    assert_eq!(format_vir_human(&let_expr), "energia - 10 > 0");
+
+    // 3. Simplify integer range bounds
+    let diff = VirExpr::sub(
+        VirExpr::Var("__while_energia_1".to_string()),
+        VirExpr::int(10),
+    );
+    let u64_range = VirExpr::and(
+        VirExpr::le(VirExpr::int(0), diff.clone()),
+        VirExpr::le(diff, VirExpr::Int(BigInt::from_u128(u64::MAX as u128))),
+    );
+    assert_eq!(
+        format_vir_human(&u64_range),
+        "energia - 10 within UInt64 (0..=UInt64::MAX)"
+    );
+
+    // 4. Counterexample demangling & filtering
+    let cex = vec![
+        ("__let_2".to_string(), "0".to_string()),
+        ("__while_energia_1".to_string(), "10".to_string()),
+    ];
+    assert_eq!(format_counterexample_human(&cex), "energia = 10");
+
+    // 5. End-to-end failing loop renders without internal SSA names
+    let src = r#"
+module LoopHumanDiag
+
+verified total def drain(n: UInt64) -> res: UInt64
+  requires n >= 10_u64
+
+  energia: UInt64 = n
+  while energia > 0_u64
+    invariant energia > 0_u64
+    decreases energia
+    energia = energia - 10_u64
+  end
+  energia
+end
+"#;
+    let checked = check_str(src).expect("typecheck ok");
+    let errs = verify_program(&checked, &VerifyOptions::default())
+        .expect_err("loop invariant/underflow should fail");
+    // Multiple related loop failures (ExactCast + LoopInvariantPreserve + LoopDecreases)
+    // must be grouped into a single cohesive root-cause Diagnostic!
+    assert_eq!(
+        errs.len(),
+        1,
+        "expected 1 grouped root-cause diagnostic for failing loop, got {}: {errs:?}",
+        errs.len()
+    );
+    let rendered = errs[0].render("loop.dm", src);
+    assert!(
+        !rendered.contains("__while_") && !rendered.contains("__let_"),
+        "rendered diagnostic leaked internal SSA names:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("error[V0004]"),
+        "expected V0004 primary loop invariant preservation code:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("related checks"),
+        "expected grouped related checks summary:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("= help:"),
+        "expected unified actionable help suggestion:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("counterexample:"),
+        "expected clean counterexample:\n{rendered}"
+    );
 }
 
 #[test]

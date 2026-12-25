@@ -197,6 +197,27 @@ impl Parser {
             return self.maybe_wrap_postfix_guard(stmt);
         }
 
+        // Helpful diagnostic for Rust-style `mut x: Type = expr` typed local declaration
+        if matches!(self.peek_kind(), TokenKind::KwMut)
+            && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+            && matches!(self.peek_at(2).kind, TokenKind::Colon)
+        {
+            let mut_span = self.peek().span;
+            let var_name = match &self.peek_at(1).kind {
+                TokenKind::Ident(s) => s.clone(),
+                _ => String::new(),
+            };
+            self.errors.push(
+                Diagnostic::new("local variables do not use `mut`", mut_span)
+                    .with_code("P0001")
+                    .with_label("remove `mut` here")
+                    .with_help(format!(
+                        "local variables are mutable by default; write `{var_name}: Type = ...` (use `mut` only on function parameters or mut-borrows)"
+                    )),
+            );
+            return Err(());
+        }
+
         // Typed local binding: `name: Type = expr`
         if matches!(self.peek_kind(), TokenKind::Ident(_))
             && matches!(self.peek_at(1).kind, TokenKind::Colon)

@@ -151,10 +151,10 @@ impl Parser {
                     })
                 }
                 other => {
+                    let found = crate::parser::display_token(&other.kind);
                     self.error(
                         format!(
-                            "expected string literal value in `#[cfg({ident} = ...)]`, found {:?}",
-                            other.kind
+                            "expected string literal value in `#[cfg({ident} = ...)]`, found {found}"
                         ),
                         other.span,
                     );

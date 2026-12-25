@@ -997,3 +997,19 @@ end
         .iter()
         .any(|a| a.name == "extern_c" && a.args == vec!["no_unwind"]));
 }
+
+#[test]
+fn parser_diagnostics_use_human_token_names_and_helpful_mut_local_hint() {
+    // 1. No raw Debug token names (`KwEnd`, `Comma`, `Ident(...)`, `Eof`) in parse errors
+    let bad_tok = "def f(a: Int64, ) -> Int64\n  if true\n    1\n";
+    let errs = parse_str(bad_tok).expect_err("unclosed if must fail");
+    let joined: String = errs.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join("\n");
+    assert!(!joined.contains("KwEnd") && !joined.contains("Eof"), "raw debug token leaked: {joined}");
+
+    // 2. Rust-style `mut x: UInt64 = 100` gives actionable P0001 help
+    let bad_mut = "def f -> UInt64\n  mut x: UInt64 = 100_u64\n  x\nend\n";
+    let errs = parse_str(bad_mut).expect_err("`mut x: UInt64 = ...` must fail with helpful hint");
+    assert_eq!(errs[0].code.as_deref(), Some("P0001"));
+    assert!(errs[0].message.contains("local variables do not use `mut`"), "{errs:?}");
+    assert!(errs[0].helps.iter().any(|h| h.contains("x: Type = ...")), "{errs:?}");
+}
