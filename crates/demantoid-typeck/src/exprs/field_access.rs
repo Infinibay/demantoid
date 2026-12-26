@@ -234,6 +234,7 @@ impl Checker {
                     ("Mem", "volatile_read_u16") => Some((Ty::UInt16, None)),
                     ("Mem", "volatile_read_u32") => Some((Ty::UInt32, None)),
                     ("Mem", "volatile_read_u64") => Some((Ty::UInt64, None)),
+                    ("Mem", "linker_symbol") => Some((Ty::UInt64, None)),
                     ("Mem", "read_f64") => Some((Ty::Float64, None)),
                     (
                         "Mem",

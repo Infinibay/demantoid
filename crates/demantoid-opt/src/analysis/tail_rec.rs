@@ -329,6 +329,13 @@ fn count_self_calls_expr(
         ExprKind::Spread(inner) => {
             count_self_calls_expr(inner, fn_name, is_method, false, tail_calls, non_tail_calls);
         }
+        ExprKind::InlineAsm(asm) => {
+            for op in &asm.operands {
+                if let AsmOperand::In { expr, .. } = op {
+                    count_self_calls_expr(expr, fn_name, is_method, false, tail_calls, non_tail_calls);
+                }
+            }
+        }
         ExprKind::MethodRef { receiver, .. } => {
             count_self_calls_expr(receiver, fn_name, is_method, false, tail_calls, non_tail_calls);
         }

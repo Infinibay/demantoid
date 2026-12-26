@@ -297,6 +297,18 @@ impl LlvmCodegen {
                 if let Some(cv) = self.emit_const_ident_val(name, fctx) {
                     return cv;
                 }
+                if let Some((sym, sty, _)) = self.statics.get(name).cloned() {
+                    if sty.is_aggregate() {
+                        return Val {
+                            reg: format!("@{sym}"),
+                            ty: sty,
+                        };
+                    }
+                    let lt = sty.llvm_name(self.opts.target);
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = load {lt}, ptr @{sym}").unwrap();
+                    return Val { reg: t, ty: sty };
+                }
                 // 0-arg method on `self`
                 if let Some(owner) = fctx.owner.clone() {
                     let self_ptr = fctx
@@ -1477,6 +1489,93 @@ impl LlvmCodegen {
                 block_body.as_deref(),
                 fctx,
             ),
+            ExprKind::InlineAsm(asm) => {
+                // Separate outputs first (LLVM convention), then inputs.
+                let mut out_spec: Option<(String, String, CgTy)> = None;
+                let mut in_specs: Vec<(String, String, Val)> = Vec::new();
+                for op in &asm.operands {
+                    match op {
+                        AsmOperand::Out { name, reg, ty } => {
+                            let cty = self.lower_type(ty, &fctx.subst);
+                            out_spec = Some((name.clone(), reg.clone(), cty));
+                        }
+                        AsmOperand::In { name, reg, expr: in_e } => {
+                            let v = self.emit_expr(in_e, fctx);
+                            in_specs.push((name.clone(), reg.clone(), v));
+                        }
+                    }
+                }
+
+                let mut constraints: Vec<String> = Vec::new();
+                // Escape literal `$` (e.g. AT&T immediates like `$1`) as `$$` BEFORE substituting `{name}` -> `$0`!
+                let mut rendered_tmpl = asm.template.replace('$', "$$");
+                let mut arg_strs: Vec<String> = Vec::new();
+                let mut op_idx = 0usize;
+
+                if let Some((ref name, ref reg, _)) = out_spec {
+                    let c = if reg == "reg" {
+                        "=r".to_string()
+                    } else {
+                        format!("={{{reg}}}")
+                    };
+                    constraints.push(c);
+                    rendered_tmpl = rendered_tmpl.replace(&format!("{{{name}}}"), &format!("${op_idx}"));
+                    op_idx += 1;
+                }
+
+                for (name, reg, val) in &in_specs {
+                    let c = if reg == "reg" {
+                        "r".to_string()
+                    } else {
+                        format!("{{{reg}}}")
+                    };
+                    constraints.push(c);
+                    rendered_tmpl = rendered_tmpl.replace(&format!("{{{name}}}"), &format!("${op_idx}"));
+                    let lt = val.ty.llvm_name(self.opts.target);
+                    arg_strs.push(format!("{lt} {}", val.reg));
+                    op_idx += 1;
+                }
+
+                for clob in &asm.clobbers {
+                    constraints.push(format!("~{{{clob}}}"));
+                }
+
+                let escaped_tmpl = rendered_tmpl
+                    .replace('\\', "\\5C")
+                    .replace('"', "\\22")
+                    .replace('\n', "\\0A");
+                let dialect = if !asm.att_syntax
+                    && matches!(self.opts.target, TargetArch::X86_64 | TargetArch::X86)
+                {
+                    " inteldialect"
+                } else {
+                    ""
+                };
+                let sideeffect = if asm.volatile { " sideeffect" } else { "" };
+                let cstr = constraints.join(",");
+                let args_joined = arg_strs.join(", ");
+
+                if let Some((_, _, out_ty)) = out_spec {
+                    let ret_ll = out_ty.llvm_name(self.opts.target);
+                    let t = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call {ret_ll} asm{sideeffect}{dialect} \"{escaped_tmpl}\", \"{cstr}\"({args_joined})"
+                    )
+                    .unwrap();
+                    Val { reg: t, ty: out_ty }
+                } else {
+                    writeln!(
+                        self.body_ir,
+                        "  call void asm{sideeffect}{dialect} \"{escaped_tmpl}\", \"{cstr}\"({args_joined})"
+                    )
+                    .unwrap();
+                    Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    }
+                }
+            }
             ExprKind::TrustedBlock { body, .. } => {
                 let prev_trusted = fctx.in_trusted_block;
                 fctx.in_trusted_block = true;

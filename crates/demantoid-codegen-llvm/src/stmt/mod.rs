@@ -775,6 +775,9 @@ impl LlvmCodegen {
             } else if owned {
                 self.register_owned_local_in_fn_scope(name, &existing, fctx);
             }
+        } else if let Some((sym, sty, _)) = self.statics.get(name).cloned() {
+            let c = self.coerce_val(ev_val, &sty);
+            self.store_into_ptr(&format!("@{sym}"), &c);
         } else {
             let slot = self.alloc_and_init_slot(&ev_val);
             if owned {

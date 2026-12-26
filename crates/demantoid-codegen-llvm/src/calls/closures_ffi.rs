@@ -429,14 +429,24 @@ impl LlvmCodegen {
             }
             "alloc" if !args.is_empty() => {
                 let v = self.emit_expr(&args[0].value, fctx);
-                let n = self.coerce_size(v);
                 let t = self.fresh_tmp();
-                writeln!(
-                    self.body_ir,
-                    "  {t} = call ptr @dm_rt_ffi_alloc({sz} {})",
-                    n.reg
-                )
-                .unwrap();
+                if self.freestanding && self.alloc_handler_sym.is_some() {
+                    let n64 = self.coerce_val(v, &CgTy::U64);
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call ptr @dm_kernel_alloc(i64 {}, i64 16)",
+                        n64.reg
+                    )
+                    .unwrap();
+                } else {
+                    let n = self.coerce_size(v);
+                    writeln!(
+                        self.body_ir,
+                        "  {t} = call ptr @dm_rt_ffi_alloc({sz} {})",
+                        n.reg
+                    )
+                    .unwrap();
+                }
                 Val {
                     reg: t,
                     ty: CgTy::RawPtr,
@@ -445,7 +455,16 @@ impl LlvmCodegen {
             "free" if !args.is_empty() => {
                 let v = self.emit_expr(&args[0].value, fctx);
                 let p = self.coerce_val(v, &CgTy::RawPtr);
-                writeln!(self.body_ir, "  call void @dm_rt_ffi_free(ptr {})", p.reg).unwrap();
+                if self.freestanding && self.free_handler_sym.is_some() {
+                    writeln!(
+                        self.body_ir,
+                        "  call void @dm_kernel_free(ptr {}, i64 0, i64 16)",
+                        p.reg
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(self.body_ir, "  call void @dm_rt_ffi_free(ptr {})", p.reg).unwrap();
+                }
                 Val {
                     reg: "0".to_string(),
                     ty: CgTy::Void,

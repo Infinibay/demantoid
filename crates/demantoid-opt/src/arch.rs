@@ -301,6 +301,7 @@ pub enum TargetAbi {
     Msvc,
     Musl,
     Eabihf,
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -467,7 +468,12 @@ impl TargetSpec {
                 p if p == "msvc" || p.starts_with("msvc") => abi = TargetAbi::Msvc,
                 "musl" => abi = TargetAbi::Musl,
                 "gnueabihf" | "eabihf" => abi = TargetAbi::Eabihf,
-                "unknown" | "none" => saw_unknown_os = true,
+                "elf" => abi = TargetAbi::None,
+                "unknown" => saw_unknown_os = true,
+                "none" => {
+                    saw_unknown_os = true;
+                    abi = TargetAbi::None;
+                }
                 "pc" | "apple" | "w64" => {}
                 _ => return None,
             }
@@ -510,6 +516,11 @@ impl TargetSpec {
             (TargetArch::Riscv64, TargetOs::Freebsd, _) => "riscv64-unknown-freebsd",
             (TargetArch::Wasm32, TargetOs::Wasi, _) => "wasm32-unknown-wasi",
             (TargetArch::Wasm32, _, _) => "wasm32-unknown-unknown",
+            (TargetArch::X86_64, TargetOs::Unknown, TargetAbi::None) => "x86_64-unknown-none-elf",
+            (TargetArch::X86, TargetOs::Unknown, TargetAbi::None) => "i686-unknown-none-elf",
+            (TargetArch::Arm64, TargetOs::Unknown, TargetAbi::None) => "aarch64-unknown-none-elf",
+            (TargetArch::Arm32, TargetOs::Unknown, TargetAbi::None) => "armv7-unknown-none-eabi",
+            (TargetArch::Riscv64, TargetOs::Unknown, TargetAbi::None) => "riscv64-unknown-none-elf",
             _ => self.arch.triple(),
         }
     }
@@ -547,8 +558,12 @@ impl TargetSpec {
         self.arch == TargetArch::Wasm32 || self.os == TargetOs::Wasi
     }
 
+    pub fn is_bare_metal(self) -> bool {
+        !self.is_wasm() && self.os == TargetOs::Unknown && self.abi == TargetAbi::None
+    }
+
     pub fn supports_native_host_link(self) -> bool {
-        self.arch == TargetArch::host() && self.os == TargetOs::host()
+        !self.is_bare_metal() && self.arch == TargetArch::host() && self.os == TargetOs::host()
     }
 
     pub fn supports_pthreads(self) -> bool {
@@ -569,5 +584,6 @@ impl TargetSpec {
 
     pub fn cfg_context(self, no_alloc: bool) -> CfgContext {
         CfgContext::new(self.os, self.arch.as_cfg_str(), no_alloc)
+            .with_freestanding(self.is_bare_metal())
     }
 }

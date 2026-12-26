@@ -274,6 +274,19 @@ impl Checker {
                         .map(|(_, t)| t)
                 }) {
                     (cty.clone(), Origin::StaticLit)
+                } else if let Some((sty, is_mut)) = self.statics.get(name).cloned() {
+                    if is_mut && !ctx.in_trusted {
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "accessing `static mut` `{name}` requires a `trusted(reason: \"...\")` block"
+                                ),
+                                expr.span,
+                            )
+                            .with_code("K0006"),
+                        );
+                    }
+                    (sty, Origin::StaticLit)
                 } else if let Some(st) = self.structs.get(name) {
                     (
                         Ty::Struct {
@@ -632,6 +645,23 @@ impl Checker {
                         (ty, Origin::LocalOwned)
                     }
                     UnaryOp::Mut => {
+                        if let ExprKind::FieldAccess { base, field, .. } = &inner.kind {
+                            let (bty, _) = self.check_expr(base, env, ctx);
+                            if let Ty::Struct { name: sname, .. } = bty.base_ty() {
+                                if self.structs.get(sname).is_some_and(|st| st.is_packed) {
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "cannot take mutable reference to field `{field}` of `#[repr(packed)]` struct `{sname}`"
+                                            ),
+                                            expr.span,
+                                        )
+                                        .with_code("K0008")
+                                        .with_help("copy the field by value into a local variable instead"),
+                                    );
+                                }
+                            }
+                        }
                         if let Some(root_field) = Self::extract_root_field_ref(inner) {
                             self.check_field_access_uses(root_field, true, expr.span, ctx);
                         } else {
@@ -1609,6 +1639,41 @@ impl Checker {
                 env,
                 ctx,
             ),
+            ExprKind::InlineAsm(asm) => {
+                if !ctx.in_trusted {
+                    self.errors.push(
+                        Diagnostic::new(
+                            "inline `asm(...)` requires a `trusted(reason: \"...\")` block",
+                            expr.span,
+                        )
+                        .with_code("K0010")
+                        .with_help("wrap `asm(...)` inside `trusted(reason: \"...\") do ... end` so `dm audit` can track it"),
+                    );
+                }
+                let mut out_ty = Ty::Unit;
+                let mut out_count = 0usize;
+                for op in &asm.operands {
+                    match op {
+                        AsmOperand::In { expr: in_e, .. } => {
+                            let _ = self.check_expr(in_e, env, ctx);
+                        }
+                        AsmOperand::Out { ty, .. } => {
+                            out_count += 1;
+                            out_ty = self.resolve_type(ty);
+                        }
+                    }
+                }
+                if out_count > 1 {
+                    self.errors.push(
+                        Diagnostic::new(
+                            "`asm(...)` currently supports at most one `out(...)` operand",
+                            expr.span,
+                        )
+                        .with_code("K0010"),
+                    );
+                }
+                (out_ty, Origin::StaticLit)
+            }
             ExprKind::TrustedBlock { body, .. } => {
                 let mut inner = env.clone();
                 let trusted_ctx = FnCtx {

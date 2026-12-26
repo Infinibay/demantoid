@@ -460,6 +460,7 @@ pub(crate) struct StructLayout {
     pub(crate) size: usize,
     pub(crate) align: usize,
     pub(crate) repr_c: bool,
+    pub(crate) packed: bool,
     pub(crate) explicit_align: Option<usize>,
 }
 

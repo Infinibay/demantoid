@@ -73,6 +73,152 @@ impl Parser {
                 })
             }
             TokenKind::Ident(ref s)
+                if s == "asm" && matches!(self.peek_at(1).kind, TokenKind::LParen) =>
+            {
+                let start = tok.span;
+                self.bump(); // `asm`
+                self.expect(TokenKind::LParen, "`(` after `asm`")?;
+                self.skip_only_newlines();
+                let template = match self.peek_kind().clone() {
+                    TokenKind::StringLit(t) => {
+                        self.bump();
+                        t
+                    }
+                    _ => {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "`asm(...)` expects a string literal instruction template as its first argument",
+                                self.peek().span,
+                            )
+                            .with_code("P0020"),
+                        );
+                        return Err(());
+                    }
+                };
+                let mut operands = Vec::new();
+                let mut clobbers = Vec::new();
+                let mut att_syntax = false;
+                let mut volatile = true;
+
+                self.skip_only_newlines();
+                while matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                    self.skip_only_newlines();
+                    if matches!(self.peek_kind(), TokenKind::RParen) {
+                        break;
+                    }
+                    if matches!(self.peek_kind(), TokenKind::KwIn) || self.at_ident("in") {
+                        self.bump();
+                        self.expect(TokenKind::LParen, "`(` after `in`")?;
+                        let reg = match self.peek_kind().clone() {
+                            TokenKind::Ident(r) | TokenKind::StringLit(r) => {
+                                self.bump();
+                                r
+                            }
+                            _ => {
+                                self.errors.push(
+                                    Diagnostic::new("expected register class (`reg`) or register name (`\"dx\"`)", self.peek().span)
+                                        .with_code("P0020"),
+                                );
+                                return Err(());
+                            }
+                        };
+                        self.expect(TokenKind::RParen, "`)` after register spec")?;
+                        let (name, _) = self.expect_ident("operand name")?;
+                        self.expect(TokenKind::Colon, "`:` after operand name")?;
+                        let expr = self.parse_expr()?;
+                        operands.push(AsmOperand::In { name, reg, expr });
+                    } else if self.at_ident("out") {
+                        self.bump();
+                        self.expect(TokenKind::LParen, "`(` after `out`")?;
+                        let reg = match self.peek_kind().clone() {
+                            TokenKind::Ident(r) | TokenKind::StringLit(r) => {
+                                self.bump();
+                                r
+                            }
+                            _ => {
+                                self.errors.push(
+                                    Diagnostic::new("expected register class (`reg`) or register name (`\"al\"`)", self.peek().span)
+                                        .with_code("P0020"),
+                                );
+                                return Err(());
+                            }
+                        };
+                        self.expect(TokenKind::RParen, "`)` after register spec")?;
+                        let (name, _) = self.expect_ident("output operand name")?;
+                        self.expect(TokenKind::Colon, "`:` before output operand type")?;
+                        let ty = self.parse_type()?;
+                        operands.push(AsmOperand::Out { name, reg, ty });
+                    } else if self.at_ident("clobbers") {
+                        self.bump();
+                        self.expect(TokenKind::Colon, "`:` after `clobbers`")?;
+                        self.expect(TokenKind::LBracket, "`[` for clobbers list")?;
+                        while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
+                            if matches!(self.peek_kind(), TokenKind::Colon) {
+                                self.bump();
+                            }
+                            match self.peek_kind().clone() {
+                                TokenKind::StringLit(c) | TokenKind::Ident(c) => {
+                                    self.bump();
+                                    clobbers.push(c);
+                                }
+                                _ => break,
+                            }
+                            if matches!(self.peek_kind(), TokenKind::Comma) {
+                                self.bump();
+                            }
+                        }
+                        self.expect(TokenKind::RBracket, "`]` after clobbers list")?;
+                    } else if self.at_ident("options") {
+                        self.bump();
+                        self.expect(TokenKind::Colon, "`:` after `options`")?;
+                        self.expect(TokenKind::LBracket, "`[` for options list")?;
+                        while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
+                            if matches!(self.peek_kind(), TokenKind::Colon) {
+                                self.bump();
+                            }
+                            match self.peek_kind().clone() {
+                                TokenKind::StringLit(opt) | TokenKind::Ident(opt) => {
+                                    self.bump();
+                                    match opt.as_str() {
+                                        "att_syntax" => att_syntax = true,
+                                        "intel_syntax" => att_syntax = false,
+                                        "pure" | "nomem" => volatile = false,
+                                        _ => {}
+                                    }
+                                }
+                                _ => break,
+                            }
+                            if matches!(self.peek_kind(), TokenKind::Comma) {
+                                self.bump();
+                            }
+                        }
+                        self.expect(TokenKind::RBracket, "`]` after options list")?;
+                    } else {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "expected `in(...)`, `out(...)`, `clobbers: [...]`, or `options: [...]` in `asm(...)`",
+                                self.peek().span,
+                            )
+                            .with_code("P0020"),
+                        );
+                        return Err(());
+                    }
+                    self.skip_only_newlines();
+                }
+                let end = self.expect(TokenKind::RParen, "`)` closing `asm(...)`")?.span;
+                Ok(Expr {
+                    kind: ExprKind::InlineAsm(InlineAsmExpr {
+                        template,
+                        operands,
+                        clobbers,
+                        att_syntax,
+                        volatile,
+                    }),
+                    span: start.merge(end),
+                })
+            }
+            TokenKind::Ident(ref s)
                 if s == "saturating"
                     && matches!(self.peek_at(1).kind, TokenKind::LBrace | TokenKind::KwDo) =>
             {

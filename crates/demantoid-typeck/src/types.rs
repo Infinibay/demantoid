@@ -28,6 +28,7 @@ pub enum Ty {
     Bool,
     Char,
     Unit,
+    Never,
     String,
     Str,
     Bytes,
@@ -99,6 +100,7 @@ impl Ty {
             Ty::Bool => "Bool".to_string(),
             Ty::Char => "Char".to_string(),
             Ty::Unit => "Unit".to_string(),
+            Ty::Never => "Never".to_string(),
             Ty::String => "String".to_string(),
             Ty::Str => "StrView".to_string(),
             Ty::Bytes => "Bytes".to_string(),
@@ -189,6 +191,7 @@ impl Ty {
             | Ty::Bool
             | Ty::Char
             | Ty::Unit
+            | Ty::Never
             | Ty::Str
             | Ty::Bytes
             | Ty::CStr
@@ -272,7 +275,10 @@ impl Ty {
     }
 
     pub fn can_coerce_to(&self, target: &Ty) -> bool {
-        if self == target || matches!(self, Ty::Unknown) || matches!(target, Ty::Unknown) {
+        if self == target
+            || matches!(self, Ty::Unknown | Ty::Never)
+            || matches!(target, Ty::Unknown)
+        {
             return true;
         }
         if matches!(target, Ty::TypeParam(_) | Ty::Trait(_) | Ty::AnyTrait(_)) {
@@ -388,6 +394,7 @@ impl Ty {
 pub struct StructInfo {
     pub name: String,
     pub is_view: bool,
+    pub is_packed: bool,
     pub fields: Vec<(String, Ty, Span)>,
     pub field_map: HashMap<String, Ty>,
 }
@@ -448,6 +455,8 @@ pub struct CheckedProgram {
     pub functions: HashMap<String, FnSig>,
     pub type_aliases: HashMap<String, Ty>,
     pub no_alloc: bool,
+    pub freestanding: bool,
+    pub has_alloc_hooks: bool,
     pub is_test: bool,
     pub cfg: CfgContext,
     pub factories: HashMap<String, FactoryDecl>,

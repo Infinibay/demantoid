@@ -142,6 +142,7 @@ pub struct CfgContext {
     pub os: TargetOs,
     pub arch: String,
     pub no_alloc: bool,
+    pub freestanding: bool,
     pub test: bool,
     pub bench: bool,
     pub bench_name: Option<String>,
@@ -159,6 +160,7 @@ impl CfgContext {
             os: TargetOs::host(),
             arch: host_arch_str().to_string(),
             no_alloc: false,
+            freestanding: false,
             test: false,
             bench: false,
             bench_name: None,
@@ -170,6 +172,7 @@ impl CfgContext {
             os,
             arch: normalize_arch(arch),
             no_alloc,
+            freestanding: false,
             test: false,
             bench: false,
             bench_name: None,
@@ -181,6 +184,19 @@ impl CfgContext {
             os: self.os,
             arch: self.arch.clone(),
             no_alloc,
+            freestanding: self.freestanding,
+            test: self.test,
+            bench: self.bench,
+            bench_name: self.bench_name.clone(),
+        }
+    }
+
+    pub fn with_freestanding(&self, freestanding: bool) -> Self {
+        Self {
+            os: self.os,
+            arch: self.arch.clone(),
+            no_alloc: self.no_alloc || freestanding,
+            freestanding,
             test: self.test,
             bench: self.bench,
             bench_name: self.bench_name.clone(),
@@ -192,6 +208,7 @@ impl CfgContext {
             os: self.os,
             arch: self.arch.clone(),
             no_alloc: self.no_alloc,
+            freestanding: self.freestanding,
             test,
             bench: self.bench,
             bench_name: self.bench_name.clone(),
@@ -203,6 +220,7 @@ impl CfgContext {
             os: self.os,
             arch: self.arch.clone(),
             no_alloc: self.no_alloc,
+            freestanding: self.freestanding,
             test: self.test,
             bench,
             bench_name: if bench { self.bench_name.clone() } else { None },
@@ -217,6 +235,7 @@ impl CfgContext {
             os: self.os,
             arch: self.arch.clone(),
             no_alloc: self.no_alloc,
+            freestanding: self.freestanding,
             test: self.test,
             bench: self.bench || normalized.is_some(),
             bench_name: normalized,
@@ -256,6 +275,7 @@ impl CfgContext {
                 "wasi" => self.os == TargetOs::Wasi,
                 "wasm" => self.is_wasm(),
                 "no_alloc" => self.no_alloc,
+                "freestanding" => self.freestanding,
                 "test" => self.test,
                 "bench" => self.bench,
                 _ => false,
@@ -296,19 +316,25 @@ pub fn filter_cfg(program: &mut Program, ctx: &CfgContext) {
     // Evaluate `no_alloc` directives under `ctx` first so `#[cfg(not(no_alloc))] no_alloc`
     // is never self-contradictorily stripped after setting `prog_no_alloc = true`.
     let mut prog_no_alloc = ctx.no_alloc;
+    let mut prog_freestanding = ctx.freestanding;
     let mut kept_no_alloc = Vec::with_capacity(program.directives.len());
     for d in &program.directives {
-        if matches!(d, Directive::NoAlloc { .. }) {
+        if matches!(d, Directive::NoAlloc { .. } | Directive::Freestanding { .. }) {
             let active = attrs_active(d.attrs(), ctx);
             if active {
                 prog_no_alloc = true;
+                if matches!(d, Directive::Freestanding { .. }) {
+                    prog_freestanding = true;
+                }
             }
             kept_no_alloc.push(Some(active));
         } else {
             kept_no_alloc.push(None);
         }
     }
-    let prog_ctx = ctx.with_no_alloc(prog_no_alloc);
+    let prog_ctx = ctx
+        .with_no_alloc(prog_no_alloc)
+        .with_freestanding(prog_freestanding);
 
     let mut idx = 0usize;
     program.directives.retain(|d| {
@@ -333,19 +359,25 @@ fn filter_items(items: &mut Vec<Item>, ctx: &CfgContext) {
         match &mut item.kind {
             ItemKind::Module(m) => {
                 let mut mod_no_alloc = ctx.no_alloc;
+                let mut mod_freestanding = ctx.freestanding;
                 let mut kept_no_alloc = Vec::with_capacity(m.directives.len());
                 for d in &m.directives {
-                    if matches!(d, Directive::NoAlloc { .. }) {
+                    if matches!(d, Directive::NoAlloc { .. } | Directive::Freestanding { .. }) {
                         let active = attrs_active(d.attrs(), ctx);
                         if active {
                             mod_no_alloc = true;
+                            if matches!(d, Directive::Freestanding { .. }) {
+                                mod_freestanding = true;
+                            }
                         }
                         kept_no_alloc.push(Some(active));
                     } else {
                         kept_no_alloc.push(None);
                     }
                 }
-                let mod_ctx = ctx.with_no_alloc(mod_no_alloc);
+                let mod_ctx = ctx
+                    .with_no_alloc(mod_no_alloc)
+                    .with_freestanding(mod_freestanding);
                 let mut idx = 0usize;
                 m.directives.retain(|d| {
                     let keep = match kept_no_alloc[idx] {
@@ -360,6 +392,12 @@ fn filter_items(items: &mut Vec<Item>, ctx: &CfgContext) {
             ItemKind::Const(c) => {
                 filter_expr(&mut c.value, ctx);
             }
+            ItemKind::Static(s) => {
+                if let Some(ref mut v) = s.value {
+                    filter_expr(v, ctx);
+                }
+            }
+            ItemKind::GlobalAsm(_) => {}
             ItemKind::TypeAlias(ta) => {
                 if let Some(ref mut r) = ta.refinement {
                     filter_expr(r, ctx);
@@ -635,6 +673,13 @@ fn filter_expr(expr: &mut Expr, ctx: &CfgContext) {
             filter_expr(body, ctx);
             if let Some(stmts) = block_body {
                 filter_stmts(stmts, ctx);
+            }
+        }
+        ExprKind::InlineAsm(asm) => {
+            for op in &mut asm.operands {
+                if let crate::AsmOperand::In { expr, .. } = op {
+                    filter_expr(expr, ctx);
+                }
             }
         }
         ExprKind::TrustedBlock { body, .. }

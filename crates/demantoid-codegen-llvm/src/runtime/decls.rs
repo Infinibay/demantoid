@@ -58,9 +58,6 @@ declare void @dm_array_push(ptr captures(none), ptr readonly captures(none)) #12
 declare void @dm_rt_array_grow_one(ptr captures(none)) #13
 declare i1 @dm_array_pop(ptr captures(none), ptr captures(none)) #7
 declare ptr @dm_array_get_ptr(ptr captures(none), {sz}) #10
-declare void @dm_rt_array_oob_abort({sz}, {sz}) #11
-declare void @dm_rt_oob_abort_at(i64, i64, ptr, i32) #11
-declare void @dm_rt_panic_at(ptr, ptr, i32) #11
 declare {sz} @dm_array_len(ptr captures(none)) #2
 declare void @dm_array_reverse(ptr captures(none)) #0
 declare void @dm_array_free(ptr captures(none)) #9
@@ -182,10 +179,7 @@ declare i64 @dm_combine_add_i64(i64, i64) #1
 declare i64 @dm_combine_mul_i64(i64, i64) #1
 declare double @dm_combine_add_f64(double, double) #1
 declare double @dm_combine_mul_f64(double, double) #1
-declare void @dm_contract_fail(ptr, ptr, ptr) #11
-declare void @dm_rt_contract_fail_at(ptr, ptr, ptr, i32) #11
 declare void @llvm.memcpy.p0.p0.{sz}(ptr, ptr, {sz}, i1)
-declare i32 @memcmp(ptr, ptr, {sz}) #5
 declare void @llvm.memset.p0.{sz}(ptr, i8, {sz}, i1)
 declare i64 @llvm.ctpop.i64(i64)
 declare i64 @llvm.ctlz.i64(i64, i1 immarg)
@@ -225,6 +219,22 @@ declare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)
 declare void @llvm.assume(i1)"#
         );
         let mut declared = HashSet::new();
+        if !self.freestanding {
+            writeln!(out, "declare i32 @memcmp(ptr, ptr, {sz}) #5").unwrap();
+            declared.insert("memcmp".to_string());
+        }
+        if !(self.freestanding && self.panic_handler_sym.is_some()) {
+            writeln!(out, "declare void @dm_rt_array_oob_abort({sz}, {sz}) #11").unwrap();
+            writeln!(out, "declare void @dm_rt_oob_abort_at(i64, i64, ptr, i32) #11").unwrap();
+            writeln!(out, "declare void @dm_rt_panic_at(ptr, ptr, i32) #11").unwrap();
+            writeln!(out, "declare void @dm_contract_fail(ptr, ptr, ptr) #11").unwrap();
+            writeln!(out, "declare void @dm_rt_contract_fail_at(ptr, ptr, ptr, i32) #11").unwrap();
+            declared.insert("dm_rt_array_oob_abort".to_string());
+            declared.insert("dm_rt_oob_abort_at".to_string());
+            declared.insert("dm_rt_panic_at".to_string());
+            declared.insert("dm_contract_fail".to_string());
+            declared.insert("dm_rt_contract_fail_at".to_string());
+        }
         for line in decls.lines() {
             if let Some(at_pos) = line.find('@') {
                 let rest = &line[at_pos + 1..];

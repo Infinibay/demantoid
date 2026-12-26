@@ -19,6 +19,8 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
     let mut cfg_bench = false;
     let mut cfg_bench_name: Option<String> = None;
     let mut verified_gate = false;
+    let mut freestanding_flag = false;
+    let mut linker_script: Option<PathBuf> = None;
     let mut opt_overrides = OptOverrides::default();
     let mut link_libs: Vec<String> = Vec::new();
     let mut link_dirs: Vec<String> = Vec::new();
@@ -80,6 +82,18 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
             "--verified" => {
                 verified_gate = true;
                 i += 1;
+            }
+            "--freestanding" => {
+                freestanding_flag = true;
+                i += 1;
+            }
+            "--linker-script" | "-T" if i + 1 < args.len() => {
+                linker_script = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--linker-script" | "-T" => {
+                eprintln!("error: option `{}` requires a linker script path", args[i]);
+                return ExitCode::FAILURE;
             }
             "--test" => {
                 cfg_test = true;
@@ -164,18 +178,10 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
             verified_gate = true;
         }
     }
-    let Some(rt) = rt_path else {
-        cli_error(
-            "C0004",
-            "cannot locate or build Rust runtime `libdemantoid_rt.a`",
-            Some("build the runtime with `cargo build -p demantoid-rt --release` or run `dm` from the Demantoid workspace root"),
-        );
-        return ExitCode::FAILURE;
-    };
-
     let target = resolve_target_spec(target_spec, os_override);
     let cfg = target
         .cfg_context(false)
+        .with_freestanding(freestanding_flag || target.is_bare_metal())
         .with_test(cfg_test)
         .with_bench(cfg_bench)
         .with_bench_name(cfg_bench_name);
@@ -186,6 +192,21 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
             render_errors(&path, &diags);
             return ExitCode::FAILURE;
         }
+    };
+
+    let is_freestanding = freestanding_flag || target.is_bare_metal() || checked.freestanding;
+    let empty_rt = PathBuf::new();
+    let rt: &Path = if is_freestanding {
+        rt_path.unwrap_or(&empty_rt)
+    } else if let Some(p) = rt_path {
+        p
+    } else {
+        cli_error(
+            "C0004",
+            "cannot locate or build Rust runtime `libdemantoid_rt.a`",
+            Some("build the runtime with `cargo build -p demantoid-rt --release` or run `dm` from the Demantoid workspace root"),
+        );
+        return ExitCode::FAILURE;
     };
 
     // Iron Rule: if `--verified`, the native verifier MUST prove all obligations before emitting a binary!
@@ -219,7 +240,13 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("a.out");
-        if target.supports_native_host_link() {
+        if is_freestanding {
+            if linker_script.is_some() {
+                PathBuf::from(format!("{stem}.elf"))
+            } else {
+                PathBuf::from(format!("{stem}.o"))
+            }
+        } else if target.supports_native_host_link() {
             if target.os == TargetOs::Windows {
                 PathBuf::from(format!("{stem}.exe"))
             } else {
@@ -230,7 +257,7 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
         }
     });
 
-    let opts = opt_overrides.to_codegen_options(
+    let mut opts = opt_overrides.to_codegen_options(
         OptLevel::O2,
         target,
         verified_gate,
@@ -238,6 +265,8 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
         link_dirs,
         c_sources,
     );
+    opts.freestanding = is_freestanding;
+    opts.linker_script = linker_script;
     let emit = opt_overrides.emit_targets(&out_path);
     let pipeline_opts = opt_overrides.to_pipeline_options();
 

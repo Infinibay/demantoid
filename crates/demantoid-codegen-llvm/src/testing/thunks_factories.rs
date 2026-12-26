@@ -685,7 +685,7 @@ impl LlvmCodegen {
             }
             let ctx_sname = format!("__DmFacCtx_{}_{}", factory_name, self.mock_helper_counter);
             self.mock_helper_counter += 1;
-            let ctx_layout = self.compute_struct_layout(ctx_fields, None, false);
+            let ctx_layout = self.compute_struct_layout(ctx_fields, None, false, false);
             self.structs.insert(ctx_sname.clone(), ctx_layout.clone());
             let ctx_ty = CgTy::Struct(ctx_sname.clone());
             let out_ctx = self.zero_val(&ctx_ty);

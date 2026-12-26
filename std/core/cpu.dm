@@ -61,3 +61,45 @@ pub def spin_pause(count: UInt64)
     i += 1_u64
   end
 end
+
+# ============================================================
+# Bare-Metal Privileged CPU Control (Trusted Inline Assembly)
+# ============================================================
+
+# Halts the CPU until the next interrupt (`hlt` on x86/x86_64, `wfi` on ARM64/RISC-V).
+#[cfg(any(arch = "x86_64", arch = "x86"))]
+pub def halt
+  trusted(reason: "Halt x86 CPU until next interrupt") do
+    asm("hlt")
+  end
+end
+
+#[cfg(any(arch = "aarch64", arch = "riscv64"))]
+pub def halt
+  trusted(reason: "Wait for interrupt on ARM64/RISC-V") do
+    asm("wfi")
+  end
+end
+
+# Permanently halts the CPU (useful in `#[panic_handler]` and `#[entry]` tails).
+pub def halt_forever -> Never
+  while true
+    halt
+  end
+end
+
+# Disables hardware interrupts on the current CPU core (`cli` on x86/x86_64).
+#[cfg(any(arch = "x86_64", arch = "x86"))]
+pub def disable_irq!
+  trusted(reason: "Clear interrupt flag (CLI) on x86 CPU") do
+    asm("cli", clobbers: [:memory])
+  end
+end
+
+# Enables hardware interrupts on the current CPU core (`sti` on x86/x86_64).
+#[cfg(any(arch = "x86_64", arch = "x86"))]
+pub def enable_irq!
+  trusted(reason: "Set interrupt flag (STI) on x86 CPU") do
+    asm("sti", clobbers: [:memory])
+  end
+end

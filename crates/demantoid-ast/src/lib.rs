@@ -284,6 +284,10 @@ pub enum Directive {
         attrs: Vec<Attribute>,
         span: Span,
     },
+    Freestanding {
+        attrs: Vec<Attribute>,
+        span: Span,
+    },
     Using {
         attrs: Vec<Attribute>,
         path: Vec<String>,
@@ -301,6 +305,7 @@ impl Directive {
     pub fn attrs(&self) -> &[Attribute] {
         match self {
             Directive::NoAlloc { attrs, .. }
+            | Directive::Freestanding { attrs, .. }
             | Directive::Using { attrs, .. }
             | Directive::Import { attrs, .. } => attrs,
         }
@@ -327,6 +332,8 @@ pub struct Item {
 pub enum ItemKind {
     Module(ModuleBlock),
     Const(ConstDecl),
+    Static(StaticDecl),
+    GlobalAsm(GlobalAsmDecl),
     TypeAlias(TypeAliasDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
@@ -351,6 +358,44 @@ pub struct ConstDecl {
     pub name: String,
     pub ty: TypeExpr,
     pub value: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticDecl {
+    pub is_pub: bool,
+    pub is_mut: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub value: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalAsmDecl {
+    pub template: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InlineAsmExpr {
+    pub template: String,
+    pub operands: Vec<AsmOperand>,
+    pub clobbers: Vec<String>,
+    pub att_syntax: bool,
+    pub volatile: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum AsmOperand {
+    In {
+        name: String,
+        reg: String,
+        expr: Expr,
+    },
+    Out {
+        name: String,
+        reg: String,
+        ty: TypeExpr,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -748,6 +793,7 @@ pub enum ExprKind {
     Symbol(String),
     Ident(String),
     FieldRef(String),
+    InlineAsm(InlineAsmExpr),
     ArrayLit(Vec<Expr>),
     Tuple(Vec<Expr>),
     Unary {
@@ -954,6 +1000,7 @@ pub enum BinOp {
 pub struct ProgramSummary {
     pub module: Option<String>,
     pub no_alloc: bool,
+    pub freestanding: bool,
     pub structs: usize,
     pub view_structs: usize,
     pub enums: usize,
@@ -973,8 +1020,13 @@ impl Program {
             ..Default::default()
         };
         for d in &self.directives {
-            if matches!(d, Directive::NoAlloc { .. }) {
-                s.no_alloc = true;
+            match d {
+                Directive::NoAlloc { .. } => s.no_alloc = true,
+                Directive::Freestanding { .. } => {
+                    s.freestanding = true;
+                    s.no_alloc = true;
+                }
+                _ => {}
             }
         }
         Self::count_items(&self.items, &mut s);
@@ -1000,8 +1052,13 @@ impl Program {
             match &item.kind {
                 ItemKind::Module(m) => {
                     for d in &m.directives {
-                        if matches!(d, Directive::NoAlloc { .. }) {
-                            s.no_alloc = true;
+                        match d {
+                            Directive::NoAlloc { .. } => s.no_alloc = true,
+                            Directive::Freestanding { .. } => {
+                                s.freestanding = true;
+                                s.no_alloc = true;
+                            }
+                            _ => {}
                         }
                     }
                     Self::count_items(&m.items, s);
@@ -1038,7 +1095,11 @@ impl Program {
                     }
                 }
                 ItemKind::Fn(f) => Self::count_fn(f, s),
-                ItemKind::Factory(_) | ItemKind::Const(_) | ItemKind::TypeAlias(_) => {}
+                ItemKind::Factory(_)
+                | ItemKind::Const(_)
+                | ItemKind::Static(_)
+                | ItemKind::GlobalAsm(_)
+                | ItemKind::TypeAlias(_) => {}
             }
         }
     }

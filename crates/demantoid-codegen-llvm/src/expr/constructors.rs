@@ -601,7 +601,13 @@ impl LlvmCodegen {
                         out.reg
                     )
                     .unwrap();
-                    self.store_into_ptr(&gep, &c);
+                    if layout.packed && !c.ty.is_aggregate() {
+                        let lt = c.ty.llvm_name(self.opts.target);
+                        writeln!(self.body_ir, "  store {lt} {}, ptr {gep}, align 1", c.reg)
+                            .unwrap();
+                    } else {
+                        self.store_into_ptr(&gep, &c);
+                    }
                 }
             }
         }
@@ -653,7 +659,13 @@ impl LlvmCodegen {
                         out.reg
                     )
                     .unwrap();
-                    self.store_into_ptr(&gep, &c);
+                    if layout.packed && !c.ty.is_aggregate() {
+                        let lt = c.ty.llvm_name(self.opts.target);
+                        writeln!(self.body_ir, "  store {lt} {}, ptr {gep}, align 1", c.reg)
+                            .unwrap();
+                    } else {
+                        self.store_into_ptr(&gep, &c);
+                    }
                 }
             }
         }

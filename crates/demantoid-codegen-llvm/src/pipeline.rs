@@ -390,6 +390,8 @@ pub struct LinkConfig {
     pub link_libs: Vec<String>,
     pub link_dirs: Vec<String>,
     pub auto_libs: Vec<String>,
+    pub freestanding: bool,
+    pub linker_script: Option<PathBuf>,
 }
 
 /// Output artifact paths produced by the LLVM pipeline.
@@ -1072,12 +1074,22 @@ pub fn run_llvm_pipeline_with_options(
     let cpu = opt_cfg
         .target
         .resolved_cpu(opt_cfg.cpu.as_deref(), opt_cfg.level);
-    let features = normalize_features(
-        opt_cfg.target,
-        opt_cfg
-            .target
-            .resolved_features(opt_cfg.cpu.as_deref(), &opt_cfg.features, opt_cfg.level),
-    );
+    let mut raw_features = opt_cfg
+        .target
+        .resolved_features(opt_cfg.cpu.as_deref(), &opt_cfg.features, opt_cfg.level);
+    // In bare-metal x86_64 kernel mode, disable MMX/SSE/SSE2 by default unless
+    // the caller explicitly enabled SSE/AVX features, preventing unexpected XMM
+    // register spills before the kernel enables CR0/CR4 SSE support.
+    if (link_cfg.freestanding || opt_cfg.target_spec().is_bare_metal())
+        && opt_cfg.target == TargetArch::X86_64
+        && opt_cfg.features.is_empty()
+    {
+        raw_features.clear();
+        raw_features.push("-mmx".to_string());
+        raw_features.push("-sse".to_string());
+        raw_features.push("-sse2".to_string());
+    }
+    let features = normalize_features(opt_cfg.target, raw_features);
     let mattr_arg = if features.is_empty() {
         None
     } else {
@@ -1129,6 +1141,7 @@ pub fn run_llvm_pipeline_with_options(
     // Optional cross-language bitcode LTO with `libdemantoid_rt.bc` when enabled and
     // LLVM major versions match; automatically falls back to native `libdemantoid_rt.a`.
     if pipeline_opts.rt_bitcode_lto
+        && !link_cfg.freestanding
         && opt_cfg.target_spec().supports_native_host_link()
         && opt_cfg.lto != LtoMode::None
         && opt_cfg.level != OptLevel::O0
@@ -1163,7 +1176,8 @@ pub fn run_llvm_pipeline_with_options(
 
     let has_main = ir_defines_main(raw_ir);
     let has_unlinked_c_sources = c_sources_linked_in_ir.iter().any(|&linked| !linked);
-    let can_internalize = opt_cfg.target_spec().supports_native_host_link()
+    let can_internalize = !link_cfg.freestanding
+        && opt_cfg.target_spec().supports_native_host_link()
         && opt_cfg.lto != LtoMode::None
         && opt_cfg.level != OptLevel::O0
         && has_main
@@ -1289,7 +1303,69 @@ pub fn run_llvm_pipeline_with_options(
         }
     }
 
-    if spec.supports_native_host_link() {
+    if link_cfg.freestanding {
+        let wants_obj_only = link_cfg.linker_script.is_none()
+            && emit
+                .output_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("o"));
+
+        if wants_obj_only {
+            let mut llc_cmd = Command::new("llc");
+            llc_cmd
+                .args(&backend_args)
+                .arg("-filetype=obj")
+                .arg(&codegen_input_path)
+                .arg("-o")
+                .arg(emit.output_path);
+
+            run_tool(
+                "llc",
+                &mut llc_cmd,
+                &format!("emit freestanding object for {}", spec.triple()),
+            )?;
+        } else {
+            let obj_path = temps.make_temp("dm_freestanding", "o");
+            let mut llc_cmd = Command::new("llc");
+            llc_cmd
+                .args(&backend_args)
+                .arg("-filetype=obj")
+                .arg(&codegen_input_path)
+                .arg("-o")
+                .arg(&obj_path);
+
+            run_tool(
+                "llc",
+                &mut llc_cmd,
+                &format!("emit freestanding object for {}", spec.triple()),
+            )?;
+
+            let mut link_cmd = Command::new("ld.lld");
+            if let Some(ref script) = link_cfg.linker_script {
+                link_cmd.arg("-T").arg(script);
+            }
+            link_cmd.arg(&obj_path);
+            for (idx, c_src) in link_cfg.c_sources.iter().enumerate() {
+                if !c_sources_linked_in_ir.get(idx).copied().unwrap_or(false) {
+                    link_cmd.arg(c_src);
+                }
+            }
+            for dir in &link_cfg.link_dirs {
+                link_cmd.arg(format!("-L{dir}"));
+            }
+            for lib in &link_cfg.link_libs {
+                link_cmd.arg(format!("-l{lib}"));
+            }
+            link_cmd.arg("-o").arg(emit.output_path);
+
+            run_tool(
+                "ld.lld",
+                &mut link_cmd,
+                &format!("freestanding link for {}", spec.triple()),
+            )?;
+        }
+    } else if spec.supports_native_host_link() {
         let obj_path = temps.make_temp("dm_obj", "o");
         let mut llc_cmd = Command::new("llc");
         llc_cmd
@@ -1412,6 +1488,8 @@ mod tests {
             link_libs: Vec::new(),
             link_dirs: Vec::new(),
             auto_libs: Vec::new(),
+            freestanding: false,
+            linker_script: None,
         }
     }
 

@@ -312,7 +312,20 @@ fn collect_audit_items(
                     collect_trusted_expr(pred, &ta_name, imported_from, false, entries);
                 }
             }
-            ItemKind::Enum(_) | ItemKind::Factory(_) => {}
+            ItemKind::GlobalAsm(ga) => {
+                entries.push(AuditEntry {
+                    kind: "global_asm".to_string(),
+                    name: imported_from
+                        .map(|m| format!("{m}::global_asm"))
+                        .unwrap_or_else(|| "global_asm".to_string()),
+                    reason: ga
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "module-level assembly".to_string()),
+                    span: item.span,
+                });
+            }
+            ItemKind::Enum(_) | ItemKind::Factory(_) | ItemKind::Static(_) => {}
         }
     }
 }
@@ -696,6 +709,13 @@ pub(crate) fn collect_trusted_expr(
         }
         ExprKind::Spread(inner) => {
             collect_trusted_expr(inner, fn_name, imported_from, in_trusted, entries);
+        }
+        ExprKind::InlineAsm(asm) => {
+            for op in &asm.operands {
+                if let AsmOperand::In { expr, .. } = op {
+                    collect_trusted_expr(expr, fn_name, imported_from, in_trusted, entries);
+                }
+            }
         }
         ExprKind::MethodRef { receiver, .. } => {
             collect_trusted_expr(receiver, fn_name, imported_from, in_trusted, entries);

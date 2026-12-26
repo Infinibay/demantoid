@@ -41,6 +41,13 @@ impl Checker {
                     self.check_removed_string_type_expr(&c.ty);
                     self.check_removed_string_types_in_expr(&c.value);
                 }
+                ItemKind::Static(s) => {
+                    self.check_removed_string_type_expr(&s.ty);
+                    if let Some(ref val) = s.value {
+                        self.check_removed_string_types_in_expr(val);
+                    }
+                }
+                ItemKind::GlobalAsm(_) => {}
                 ItemKind::Fn(f) => {
                     self.check_removed_string_types_in_fn(f);
                 }
@@ -266,6 +273,18 @@ impl Checker {
                     self.check_removed_string_types_in_stmts(stmts);
                 } else {
                     self.check_removed_string_types_in_expr(body);
+                }
+            }
+            ExprKind::InlineAsm(asm) => {
+                for op in &asm.operands {
+                    match op {
+                        AsmOperand::In { expr, .. } => {
+                            self.check_removed_string_types_in_expr(expr);
+                        }
+                        AsmOperand::Out { ty, .. } => {
+                            self.check_removed_string_type_expr(ty);
+                        }
+                    }
                 }
             }
             ExprKind::TrustedBlock { body, .. }

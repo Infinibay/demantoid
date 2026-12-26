@@ -1073,6 +1073,7 @@ impl<'a> FnWalker<'a> {
             | ExprKind::MapLit(_)
             | ExprKind::Yield(_)
             | ExprKind::Spread(_)
+            | ExprKind::InlineAsm(_)
             | ExprKind::MethodRef { .. } => false,
         }
     }

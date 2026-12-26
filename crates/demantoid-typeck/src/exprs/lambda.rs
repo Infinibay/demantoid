@@ -430,6 +430,13 @@ impl Checker {
                     Self::find_captured_in_expr(body, &inner, outer_env, out);
                 }
             }
+            ExprKind::InlineAsm(asm) => {
+                for op in &asm.operands {
+                    if let AsmOperand::In { expr, .. } = op {
+                        Self::find_captured_in_expr(expr, bound, outer_env, out);
+                    }
+                }
+            }
             ExprKind::TrustedBlock { body, .. }
             | ExprKind::SaturatingBlock { body }
             | ExprKind::FastMathBlock { body } => {

@@ -276,6 +276,10 @@ fn expr_references_unbound_it(expr: &Expr) -> bool {
                         .as_ref()
                         .is_some_and(|s| block_references_unbound_it(s)))
         }
+        ExprKind::InlineAsm(asm) => asm.operands.iter().any(|op| match op {
+            AsmOperand::In { expr, .. } => expr_references_unbound_it(expr),
+            AsmOperand::Out { .. } => false,
+        }),
         ExprKind::TrustedBlock { body, .. }
         | ExprKind::SaturatingBlock { body }
         | ExprKind::FastMathBlock { body } => {

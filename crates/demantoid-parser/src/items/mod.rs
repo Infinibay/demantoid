@@ -38,7 +38,11 @@ impl Parser {
                 self.skip_newlines();
                 continue;
             };
-            if self.at_ident("no_alloc") || self.at_ident("using") || self.at_ident("import") {
+            if self.at_ident("no_alloc")
+                || self.at_ident("freestanding")
+                || self.at_ident("using")
+                || self.at_ident("import")
+            {
                 if let Ok(d) = self.parse_directive(attrs) {
                     directives.push(d);
                 } else {
@@ -51,6 +55,15 @@ impl Parser {
                 if let Ok(mut stmt) = self.parse_stmt() {
                     stmt.attrs = attrs;
                     top_level_specs.push(stmt);
+                } else {
+                    if self.depth_exceeded {
+                        break;
+                    }
+                    self.sync_to_newline();
+                }
+            } else if self.looks_like_bitfield_struct() {
+                if let Ok(bf_items) = self.parse_bitfield_struct(attrs) {
+                    items.extend(bf_items);
                 } else {
                     if self.depth_exceeded {
                         break;
@@ -154,6 +167,11 @@ impl Parser {
             let span = attr_start.map_or(tok.span, |s| s.merge(tok.span));
             return Ok(Directive::NoAlloc { attrs, span });
         }
+        if self.at_ident("freestanding") {
+            let tok = self.bump();
+            let span = attr_start.map_or(tok.span, |s| s.merge(tok.span));
+            return Ok(Directive::Freestanding { attrs, span });
+        }
         if self.at_ident("using") {
             let start = attr_start.unwrap_or_else(|| self.peek().span);
             self.bump();
@@ -202,7 +220,9 @@ impl Parser {
             Diagnostic::new("expected module directive", span)
                 .with_code("P0018")
                 .with_label("unexpected token in directive position")
-                .with_help("valid directives are `no_alloc`, `import path.to.mod`, and `using ...`"),
+                .with_help(
+                    "valid directives are `no_alloc`, `freestanding`, `import path.to.mod`, and `using ...`",
+                ),
         );
         Err(())
     }
@@ -217,6 +237,8 @@ impl Parser {
         let kind = match self.peek_kind() {
             TokenKind::KwModule => ItemKind::Module(self.parse_module_block()?),
             TokenKind::KwConst => ItemKind::Const(self.parse_const(false)?),
+            TokenKind::Ident(s) if s == "static" => ItemKind::Static(self.parse_static(false)?),
+            TokenKind::Ident(s) if s == "global_asm" => ItemKind::GlobalAsm(self.parse_global_asm()?),
             TokenKind::KwType => ItemKind::TypeAlias(self.parse_type_alias(false)?),
             TokenKind::KwStruct => ItemKind::Struct(self.parse_struct(false, false)?),
             TokenKind::KwEnum => ItemKind::Enum(self.parse_enum(false)?),
@@ -236,6 +258,10 @@ impl Parser {
                     TokenKind::KwConst => {
                         self.bump();
                         ItemKind::Const(self.parse_const(true)?)
+                    }
+                    TokenKind::Ident(s) if s == "static" => {
+                        self.bump();
+                        ItemKind::Static(self.parse_static(true)?)
                     }
                     TokenKind::KwType => {
                         self.bump();
@@ -366,8 +392,14 @@ impl Parser {
         let mut items = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
             let attrs = self.parse_attributes()?;
-            if self.at_ident("no_alloc") || self.at_ident("using") || self.at_ident("import") {
+            if self.at_ident("no_alloc")
+                || self.at_ident("freestanding")
+                || self.at_ident("using")
+                || self.at_ident("import")
+            {
                 directives.push(self.parse_directive(attrs)?);
+            } else if self.looks_like_bitfield_struct() {
+                items.extend(self.parse_bitfield_struct(attrs)?);
             } else {
                 items.push(self.parse_item_with_attrs(attrs)?);
             }
@@ -379,6 +411,208 @@ impl Parser {
             directives,
             items,
         })
+    }
+
+    pub(crate) fn looks_like_bitfield_struct(&self) -> bool {
+        if self.at_ident("bitfield") && matches!(self.peek_at(1).kind, TokenKind::KwStruct) {
+            return true;
+        }
+        matches!(self.peek_kind(), TokenKind::KwPub)
+            && matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "bitfield")
+            && matches!(self.peek_at(2).kind, TokenKind::KwStruct)
+    }
+
+    pub(crate) fn parse_bitfield_struct(&mut self, attrs: Vec<Attribute>) -> Result<Vec<Item>, ()> {
+        let is_pub = if matches!(self.peek_kind(), TokenKind::KwPub) {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let start = attrs
+            .first()
+            .map(|a| a.span)
+            .unwrap_or_else(|| self.peek().span);
+        // Consume `bitfield` and `struct`
+        self.bump();
+        self.expect(TokenKind::KwStruct, "`struct` after `bitfield`")?;
+        let (name, _) = self.expect_ident("bitfield struct name")?;
+        self.skip_newlines();
+
+        // Determine backing unsigned integer type from `#[repr(u8|u16|u32|u64)]` (default: u64)
+        let mut bits: u32 = 64;
+        for a in &attrs {
+            if a.name == "repr" {
+                for arg in &a.args {
+                    match arg.as_str() {
+                        "u8" | "UInt8" => bits = 8,
+                        "u16" | "UInt16" => bits = 16,
+                        "u32" | "UInt32" => bits = 32,
+                        "u64" | "UInt64" => bits = 64,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let (ty_name, suf, all_ones): (&str, &str, u64) = match bits {
+            8 => ("UInt8", "_u8", 0xFF),
+            16 => ("UInt16", "_u16", 0xFFFF),
+            32 => ("UInt32", "_u32", 0xFFFF_FFFF),
+            _ => ("UInt64", "_u64", u64::MAX),
+        };
+
+        let mut fields: Vec<(String, u32, u32, Span)> = Vec::new(); // (name, lsb, width, span)
+        let mut cursor: u32 = 0;
+
+        while !matches!(self.peek_kind(), TokenKind::KwEnd | TokenKind::Eof) {
+            let (fname, fspan) = self.expect_ident("bitfield field name")?;
+            self.expect(TokenKind::Colon, "`:`")?;
+            let width_tok = self.peek().clone();
+            let width: u32 = match &width_tok.kind {
+                TokenKind::IntLit(s) => {
+                    self.bump();
+                    let cleaned = s.replace('_', "");
+                    cleaned.parse::<u32>().unwrap_or(0)
+                }
+                _ => {
+                    self.errors.push(
+                        Diagnostic::new("expected positive integer bit width", width_tok.span)
+                            .with_code("K0009"),
+                    );
+                    return Err(());
+                }
+            };
+            if width == 0 || width > bits {
+                self.errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "bitfield `{name}.{fname}` width {width} must be between 1 and {bits}"
+                        ),
+                        width_tok.span,
+                    )
+                    .with_code("K0009"),
+                );
+                return Err(());
+            }
+            if cursor + width > bits {
+                self.errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "bitfield `{name}` total width {} exceeds backing type `{ty_name}` ({bits} bits)",
+                            cursor + width
+                        ),
+                        fspan.merge(width_tok.span),
+                    )
+                    .with_code("K0009"),
+                );
+                return Err(());
+            }
+            fields.push((fname, cursor, width, fspan));
+            cursor += width;
+            self.skip_newlines();
+        }
+        self.expect(TokenKind::KwEnd, "`end` for bitfield struct")?;
+
+        let pub_kw = if is_pub { "pub " } else { "" };
+        let mut code = String::new();
+        use std::fmt::Write as _;
+        let _ = writeln!(code, "#[repr(C)]");
+        let _ = writeln!(code, "{pub_kw}struct {name}");
+        let _ = writeln!(code, "  raw: {ty_name}");
+        let _ = writeln!(code, "end");
+        let _ = writeln!(code, "impl {name}");
+        let _ = writeln!(
+            code,
+            "  pub def from_raw(raw: {ty_name}) -> {name} = {name}.new(raw: raw)"
+        );
+        let _ = writeln!(
+            code,
+            "  pub def zero -> {name} = {name}.new(raw: 0{suf})"
+        );
+        let _ = writeln!(code, "  pub def raw -> {ty_name} = @raw");
+
+        for (fname, lsb, width, _) in &fields {
+            if fname.starts_with('_') {
+                continue;
+            }
+            let raw_mask: u64 = if *width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << *width) - 1
+            };
+            let inv_mask: u64 = all_ones ^ (raw_mask.wrapping_shl(*lsb) & all_ones);
+            if *width == 1 {
+                let _ = writeln!(
+                    code,
+                    "  pub def {fname} -> Bool = ((@raw >> {lsb}{suf}) & 1{suf}) != 0{suf}"
+                );
+                let _ = writeln!(code, "  pub def set_{fname}!(v: Bool)");
+                let _ = writeln!(code, "    bit = if v");
+                let _ = writeln!(code, "      1{suf}");
+                let _ = writeln!(code, "    else");
+                let _ = writeln!(code, "      0{suf}");
+                let _ = writeln!(code, "    end");
+                let _ = writeln!(
+                    code,
+                    "    @raw = (@raw & 0x{inv_mask:X}{suf}) | (bit << {lsb}{suf})"
+                );
+                let _ = writeln!(code, "  end");
+                let _ = writeln!(code, "  pub def with_{fname}(v: Bool) -> {name}");
+                let _ = writeln!(code, "    bit = if v");
+                let _ = writeln!(code, "      1{suf}");
+                let _ = writeln!(code, "    else");
+                let _ = writeln!(code, "      0{suf}");
+                let _ = writeln!(code, "    end");
+                let _ = writeln!(
+                    code,
+                    "    {name}.new(raw: (@raw & 0x{inv_mask:X}{suf}) | (bit << {lsb}{suf}))"
+                );
+                let _ = writeln!(code, "  end");
+            } else {
+                let _ = writeln!(
+                    code,
+                    "  pub def {fname} -> {ty_name} = (@raw >> {lsb}{suf}) & 0x{raw_mask:X}{suf}"
+                );
+                let _ = writeln!(code, "  pub def set_{fname}!(v: {ty_name})");
+                let _ = writeln!(
+                    code,
+                    "    @raw = (@raw & 0x{inv_mask:X}{suf}) | ((v & 0x{raw_mask:X}{suf}) << {lsb}{suf})"
+                );
+                let _ = writeln!(code, "  end");
+                let _ = writeln!(code, "  pub def with_{fname}(v: {ty_name}) -> {name}");
+                let _ = writeln!(
+                    code,
+                    "    {name}.new(raw: (@raw & 0x{inv_mask:X}{suf}) | ((v & 0x{raw_mask:X}{suf}) << {lsb}{suf}))"
+                );
+                let _ = writeln!(code, "  end");
+            }
+        }
+        let _ = writeln!(code, "end");
+
+        match crate::parse_str(&code) {
+            Ok(prog) => {
+                let mut out = prog.items;
+                // Preserve any extra user attributes (e.g. `#[cfg(...)]`, `#[align(...)]`) on the struct item
+                if let Some(first) = out.first_mut() {
+                    for a in attrs {
+                        if a.name != "repr" {
+                            first.attrs.push(a);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            Err(_) => {
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("internal error lowering `bitfield struct {name}`"),
+                        start,
+                    )
+                    .with_code("K0009"),
+                );
+                Err(())
+            }
+        }
     }
 
     pub(crate) fn parse_const(&mut self, is_pub: bool) -> Result<ConstDecl, ()> {
@@ -395,6 +629,70 @@ impl Parser {
             ty,
             value,
         })
+    }
+
+    pub(crate) fn parse_static(&mut self, is_pub: bool) -> Result<StaticDecl, ()> {
+        // Consume contextual `static` keyword
+        self.bump();
+        let is_mut = if matches!(self.peek_kind(), TokenKind::KwMut) {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let (name, _) = self.expect_ident("static variable name")?;
+        self.expect(TokenKind::Colon, "`:`")?;
+        let ty = self.parse_type()?;
+        let value = if matches!(self.peek_kind(), TokenKind::Eq) {
+            self.bump();
+            self.skip_only_newlines();
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(StaticDecl {
+            is_pub,
+            is_mut,
+            name,
+            ty,
+            value,
+        })
+    }
+
+    pub(crate) fn parse_global_asm(&mut self) -> Result<GlobalAsmDecl, ()> {
+        self.bump(); // `global_asm`
+        self.expect(TokenKind::LParen, "`(` after `global_asm`")?;
+        self.skip_only_newlines();
+        let template = match self.peek_kind().clone() {
+            TokenKind::StringLit(s) => {
+                self.bump();
+                s
+            }
+            _ => {
+                self.errors.push(
+                    Diagnostic::new("`global_asm(...)` expects a string literal template", self.peek().span)
+                        .with_code("P0019"),
+                );
+                return Err(());
+            }
+        };
+        let mut reason = None;
+        self.skip_only_newlines();
+        if matches!(self.peek_kind(), TokenKind::Comma) {
+            self.bump();
+            self.skip_only_newlines();
+            if self.at_ident("reason") {
+                self.bump();
+                self.expect(TokenKind::Colon, "`:` after `reason`")?;
+                if let TokenKind::StringLit(r) = self.peek_kind().clone() {
+                    self.bump();
+                    reason = Some(r);
+                }
+            }
+        }
+        self.skip_only_newlines();
+        self.expect(TokenKind::RParen, "`)` after `global_asm`")?;
+        Ok(GlobalAsmDecl { template, reason })
     }
 
     pub(crate) fn parse_type_alias(&mut self, is_pub: bool) -> Result<TypeAliasDecl, ()> {

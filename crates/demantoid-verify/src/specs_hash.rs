@@ -163,7 +163,7 @@ fn write_canonical_items(items: &[Item], prefix: &str, out: &mut String) {
                 }
                 writeln!(out, "}}").unwrap();
             }
-            ItemKind::Factory(_) => {}
+            ItemKind::Factory(_) | ItemKind::Static(_) | ItemKind::GlobalAsm(_) => {}
         }
     }
 }
@@ -891,6 +891,9 @@ fn write_canonical_expr(expr: &Expr, out: &mut String) {
         ExprKind::Spread(inner) => {
             write!(out, "...").unwrap();
             write_canonical_expr(inner, out);
+        }
+        ExprKind::InlineAsm(asm) => {
+            write!(out, "asm({:?})", asm.template).unwrap();
         }
         ExprKind::MethodRef { receiver, method } => {
             write_canonical_expr(receiver, out);

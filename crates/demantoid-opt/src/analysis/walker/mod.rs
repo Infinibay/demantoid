@@ -1397,6 +1397,17 @@ impl<'a> FnWalker<'a> {
                 self.purity = self.purity.meet(Purity::ReadOnly);
                 self.walk_expr(inner);
             }
+            ExprKind::InlineAsm(asm) => {
+                // Inline assembly can have arbitrary side effects, synchronization, and memory accesses.
+                self.purity = Purity::Impure;
+                self.has_sync_or_io_call = true;
+                for op in &asm.operands {
+                    if let AsmOperand::In { expr, .. } = op {
+                        self.mark_expr_captured(expr);
+                        self.walk_expr(expr);
+                    }
+                }
+            }
             ExprKind::MethodRef { receiver, method } => {
                 self.mark_expr_captured(receiver);
                 if let Some(candidates) = self.index.methods_by_name.get(method) {

@@ -524,6 +524,7 @@ pub(super) fn is_non_growing_mut_param(f: &FnDecl, pname: &str) -> bool {
             ExprKind::TrustedBlock { body, .. }
             | ExprKind::SaturatingBlock { body }
             | ExprKind::FastMathBlock { body } => body.iter().all(|s| check_stmt(s, pname)),
+            ExprKind::InlineAsm(_) => false,
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
@@ -1020,6 +1021,13 @@ fn check_stack_promotable_array(
             }
             ExprKind::Path { base, .. } | ExprKind::MethodRef { receiver: base, .. } => {
                 scan_expr(base, ctx);
+            }
+            ExprKind::InlineAsm(asm) => {
+                for op in &asm.operands {
+                    if let AsmOperand::In { expr, .. } = op {
+                        scan_expr(expr, ctx);
+                    }
+                }
             }
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)

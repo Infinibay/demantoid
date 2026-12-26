@@ -48,7 +48,26 @@ impl LlvmCodegen {
                     && f.generics.is_empty()
                     && f.body.is_some()
                 {
-                    let ov = if is_imported && f.name != "main" {
+                    let combined_attrs: Vec<Attribute> = item
+                        .attrs
+                        .iter()
+                        .chain(f.attrs.iter())
+                        .cloned()
+                        .collect();
+                    let ov = if let Some(exp) = combined_attrs
+                        .iter()
+                        .find(|a| a.name == "export")
+                        .and_then(|a| a.args.first())
+                    {
+                        Some(exp.clone())
+                    } else if let Some(ea) = combined_attrs.iter().find(|a| a.name == "entry") {
+                        Some(
+                            ea.args
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "_start".to_string()),
+                        )
+                    } else if is_imported && f.name != "main" {
                         Some(format!(
                             "dm_mod_{}__{}",
                             sanitize_sym(mod_name),
@@ -61,7 +80,9 @@ impl LlvmCodegen {
                         self.emit_multiversion_fn(f, &mv_attr.args, None, ov.as_deref(), &HashMap::new())?;
                     } else {
                         let tf = self.extract_target_features_from_attrs(&item.attrs);
-                        self.emit_fn_decl_with_features(f, None, ov.as_deref(), &HashMap::new(), &tf)?;
+                        let mut f_with_attrs = f.clone();
+                        f_with_attrs.attrs = combined_attrs;
+                        self.emit_fn_decl_with_features(&f_with_attrs, None, ov.as_deref(), &HashMap::new(), &tf)?;
                     }
                 }
             }
@@ -935,12 +956,44 @@ impl LlvmCodegen {
             }
         }
 
-        let linkage = if opt_enabled && self.fn_metas.contains_key("main") {
+        let is_exported_sym = self.exported_fn_syms.contains(&meta.llvm_name);
+        let is_interrupt = f.attrs.iter().any(|a| a.name == "interrupt");
+        let is_naked = f.attrs.iter().any(|a| a.name == "naked");
+        let is_never_ret = f
+            .ret
+            .as_ref()
+            .is_some_and(|r| self.type_ident(&r.ty) == "Never");
+        let section_clause = f
+            .attrs
+            .iter()
+            .find(|a| a.name == "section")
+            .and_then(|a| a.args.first())
+            .map(|s| format!("section \"{s}\" "))
+            .unwrap_or_default();
+
+        let linkage = if !is_exported_sym && opt_enabled && self.fn_metas.contains_key("main") {
             "internal "
         } else {
             ""
         };
-        let cc = if use_fastcc { "fastcc " } else { "" };
+        let cc = if is_interrupt && matches!(self.opts.target, TargetArch::X86_64 | TargetArch::X86)
+        {
+            if let Some((_, first_pname, first_pty)) = meta.params.first() {
+                if !sig_parts.is_empty() {
+                    let byval_ty = if first_pty.is_aggregate() {
+                        first_pty.llvm_name(self.opts.target)
+                    } else {
+                        "i64".to_string()
+                    };
+                    sig_parts[0] = format!("ptr byval({byval_ty}) %arg_{first_pname}");
+                }
+            }
+            "x86_intrcc "
+        } else if use_fastcc && !is_exported_sym {
+            "fastcc "
+        } else {
+            ""
+        };
         let arch_str = self.opts.target.as_cfg_str();
         let llvm_feat_tokens: Vec<&str> = target_features
             .iter()
@@ -954,7 +1007,7 @@ impl LlvmCodegen {
         let mut fn_attrs: Vec<String> = vec![base_attr_grp];
         if opt_enabled {
             if let Some(ref info) = opt_info {
-                if info.will_return && !has_rt_contracts {
+                if info.will_return && !has_rt_contracts && !is_never_ret {
                     fn_attrs.push("willreturn".to_string());
                 }
                 if info.is_nofree && !has_rt_contracts {
@@ -1002,13 +1055,24 @@ impl LlvmCodegen {
         if has_extern_c_no_unwind {
             fn_attrs.push("nounwind".to_string());
         }
+        if is_naked {
+            fn_attrs.push("naked".to_string());
+        }
+        if is_never_ret {
+            fn_attrs.push("noreturn".to_string());
+        }
 
         writeln!(
             self.body_ir,
-            "\ndefine {linkage}{cc}{ret_ll} @{}({}) {} {{",
+            "\ndefine {linkage}{cc}{ret_ll} @{}({}) {}{} {{",
             meta.llvm_name,
             sig_parts.join(", "),
-            fn_attrs.join(" ")
+            fn_attrs.join(" "),
+            if section_clause.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", section_clause.trim_end())
+            }
         )
         .unwrap();
         writeln!(self.body_ir, "entry:").unwrap();

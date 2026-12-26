@@ -12,6 +12,9 @@ use crate::*;
 impl LlvmCodegen {
     pub(crate) fn write_attribute_groups(&self, out: &mut String) {
         let mut attr0 = vec!["nounwind"];
+        if self.freestanding && self.opts.target == TargetArch::X86_64 {
+            attr0.push("noredzone");
+        }
         if self.opts.opt_level.is_minsize() {
             attr0.push("minsize");
             attr0.push("optsize");
@@ -75,6 +78,19 @@ impl LlvmCodegen {
             "attributes #13 = {{ cold noinline nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }}"
         )
         .unwrap();
+        if self.freestanding && self.opts.target == TargetArch::X86_64 {
+            writeln!(
+                out,
+                "attributes #14 = {{ nounwind nobuiltin noredzone \"no-builtin-memcpy\" \"no-builtin-memset\" \"no-builtin-memmove\" \"no-builtin-memcmp\" \"no-builtin-strlen\" }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "attributes #14 = {{ nounwind nobuiltin \"no-builtin-memcpy\" \"no-builtin-memset\" \"no-builtin-memmove\" \"no-builtin-memcmp\" \"no-builtin-strlen\" }}"
+            )
+            .unwrap();
+        }
         for (idx, body) in self.extra_attr_groups.iter().enumerate() {
             writeln!(out, "attributes #{} = {{ {body} }}", 20 + idx).unwrap();
         }

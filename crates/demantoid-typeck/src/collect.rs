@@ -15,6 +15,9 @@ impl Checker {
                         StructInfo {
                             name: st.name.clone(),
                             is_view: st.is_view,
+                            is_packed: item.attrs.iter().any(|a| {
+                                a.name == "repr" && a.args.iter().any(|arg| arg == "packed")
+                            }),
                             fields: Vec::new(),
                             field_map: HashMap::new(),
                         },
@@ -91,11 +94,16 @@ impl Checker {
                         field_map.insert(f.name.clone(), ty);
                     }
                     self.active_type_params = prev_tp;
+                    let is_packed = item
+                        .attrs
+                        .iter()
+                        .any(|a| a.name == "repr" && a.args.iter().any(|arg| arg == "packed"));
                     self.structs.insert(
                         st.name.clone(),
                         StructInfo {
                             name: st.name.clone(),
                             is_view: st.is_view,
+                            is_packed,
                             fields,
                             field_map,
                         },
@@ -120,6 +128,12 @@ impl Checker {
                     }
                     if !is_imported || c.is_pub {
                         self.consts.insert(c.name.clone(), ty);
+                    }
+                }
+                ItemKind::Static(s) => {
+                    let ty = self.resolve_type(&s.ty);
+                    if !is_imported || s.is_pub {
+                        self.statics.insert(s.name.clone(), (ty, s.is_mut));
                     }
                 }
                 ItemKind::Fn(f) => {
@@ -498,6 +512,7 @@ impl Checker {
                     "Bool" => Ty::Bool,
                     "Char" => Ty::Char,
                     "Unit" | "Void" => Ty::Unit,
+                    "Never" => Ty::Never,
                     "String" => Ty::String,
                     "StrView" => Ty::Str,
                     "Bytes" => Ty::Bytes,

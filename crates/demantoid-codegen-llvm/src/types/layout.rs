@@ -43,9 +43,10 @@ impl LlvmCodegen {
         fields: Vec<(String, CgTy)>,
         explicit_align: Option<usize>,
         repr_c: bool,
+        packed: bool,
     ) -> StructLayout {
         let mut order: Vec<usize> = (0..fields.len()).collect();
-        if !repr_c {
+        if !repr_c && !packed {
             order.sort_by_key(|&idx| {
                 let t = &fields[idx].1;
                 let a = t
@@ -56,37 +57,46 @@ impl LlvmCodegen {
             });
         }
         let mut offset = 0usize;
-        let mut max_align = explicit_align.unwrap_or(1).max(1);
+        let mut max_align = if packed { 1 } else { explicit_align.unwrap_or(1).max(1) };
         let mut llvm_fields = Vec::new();
         let mut llvm_field_indices = vec![0usize; fields.len()];
         let mut llvm_offset = 0usize;
         let mut max_llvm_align = 1usize;
         for &orig_idx in &order {
             let (_, t) = &fields[orig_idx];
-            let a = t
-                .align_of(self.opts.target, &self.structs, &self.payload_enums)
-                .max(1);
             let s = t.slot_size(self.opts.target, &self.structs, &self.payload_enums);
-            let la = t
-                .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
-                .max(1);
-            offset = (offset + a - 1) & !(a - 1);
-            let natural_off = (llvm_offset + la - 1) & !(la - 1);
-            if natural_off < offset {
-                let pad = offset - llvm_offset;
-                llvm_fields.push(format!("[{pad} x i8]"));
-                llvm_offset += pad;
+            if packed {
+                llvm_field_indices[orig_idx] = llvm_fields.len();
+                llvm_fields.push(t.llvm_slot_name(self.opts.target));
+                llvm_offset += s;
+                offset += s;
             } else {
-                llvm_offset = natural_off;
+                let a = t
+                    .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                let la = t
+                    .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .max(1);
+                offset = (offset + a - 1) & !(a - 1);
+                let natural_off = (llvm_offset + la - 1) & !(la - 1);
+                if natural_off < offset {
+                    let pad = offset - llvm_offset;
+                    llvm_fields.push(format!("[{pad} x i8]"));
+                    llvm_offset += pad;
+                } else {
+                    llvm_offset = natural_off;
+                }
+                llvm_field_indices[orig_idx] = llvm_fields.len();
+                llvm_fields.push(t.llvm_slot_name(self.opts.target));
+                llvm_offset += s;
+                offset += s;
+                max_align = max_align.max(a);
+                max_llvm_align = max_llvm_align.max(la);
             }
-            llvm_field_indices[orig_idx] = llvm_fields.len();
-            llvm_fields.push(t.llvm_slot_name(self.opts.target));
-            llvm_offset += s;
-            offset += s;
-            max_align = max_align.max(a);
-            max_llvm_align = max_llvm_align.max(la);
         }
-        let size = if offset == 0 {
+        let size = if packed {
+            offset.max(1)
+        } else if offset == 0 {
             explicit_align.unwrap_or(1)
         } else {
             (offset + max_align - 1) & !(max_align - 1)
@@ -97,7 +107,7 @@ impl LlvmCodegen {
             } else {
                 llvm_fields.push("i8".to_string());
             }
-        } else {
+        } else if !packed {
             let natural_total = (llvm_offset + max_llvm_align - 1) & !(max_llvm_align - 1);
             if natural_total < size {
                 let tail_pad = size - llvm_offset;
@@ -112,6 +122,7 @@ impl LlvmCodegen {
             size,
             align: max_align,
             repr_c,
+            packed,
             explicit_align,
         }
     }
@@ -232,6 +243,7 @@ impl LlvmCodegen {
                 size: 1,
                 align: 1,
                 repr_c: false,
+                packed: false,
                 explicit_align: None,
             },
         );
@@ -246,7 +258,7 @@ impl LlvmCodegen {
             .map(|f| (f.name.clone(), self.lower_type(&f.ty, &subst)))
             .collect();
         let repr_c = self.generic_struct_repr_c.contains(base_name);
-        let layout = self.compute_struct_layout(fields, None, repr_c);
+        let layout = self.compute_struct_layout(fields, None, repr_c, false);
         self.structs.insert(mangled.clone(), layout);
         mangled
     }
@@ -951,7 +963,7 @@ impl LlvmCodegen {
                         CgTy::SimdVec(Box::new(inner), len)
                     }
                     "Bool" => CgTy::I1,
-                    "Unit" | "Void" => CgTy::Void,
+                    "Unit" | "Void" | "Never" => CgTy::Void,
                     "String" | "Path" => CgTy::DmString,
                     "StrView" => CgTy::DmStr,
                     "CStr" | "RawPtr" | "Ptr" => CgTy::RawPtr,

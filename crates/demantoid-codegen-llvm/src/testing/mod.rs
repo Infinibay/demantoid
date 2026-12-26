@@ -109,6 +109,7 @@ declare void @free(ptr) #0
                 vec![("__dm_mock_id".to_string(), CgTy::U64)],
                 None,
                 false,
+                false,
             );
             self.structs.insert(mock_struct.clone(), layout);
 

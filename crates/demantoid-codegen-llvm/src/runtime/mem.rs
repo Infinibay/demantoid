@@ -271,7 +271,15 @@ impl LlvmCodegen {
 
     pub(crate) fn emit_lvalue_ptr(&mut self, expr: &Expr, fctx: &mut FnEmitCtx) -> Option<(String, CgTy)> {
         match &expr.kind {
-            ExprKind::Ident(name) => fctx.locals.get(name).map(|s| (s.ptr.clone(), s.ty.clone())),
+            ExprKind::Ident(name) => fctx
+                .locals
+                .get(name)
+                .map(|s| (s.ptr.clone(), s.ty.clone()))
+                .or_else(|| {
+                    self.statics
+                        .get(name)
+                        .map(|(sym, ty, _)| (format!("@{sym}"), ty.clone()))
+                }),
             ExprKind::FieldRef(field) => {
                 let owner = fctx.owner.clone()?;
                 let layout = self.structs.get(&owner)?.clone();

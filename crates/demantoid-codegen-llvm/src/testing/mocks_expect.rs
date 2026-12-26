@@ -1088,7 +1088,7 @@ impl LlvmCodegen {
         let id = self.mock_helper_counter;
         self.mock_helper_counter += 1;
         let env_sname = format!("__DmMockEnv_{id}");
-        let layout = self.compute_struct_layout(captures.to_vec(), None, false);
+        let layout = self.compute_struct_layout(captures.to_vec(), None, false, false);
         let env_sz = layout.size.max(8);
         self.structs.insert(env_sname.clone(), layout.clone());
 

@@ -47,6 +47,8 @@ pub struct CodegenOptions {
     pub link_libs: Vec<String>,
     pub link_dirs: Vec<String>,
     pub c_sources: Vec<PathBuf>,
+    pub freestanding: bool,
+    pub linker_script: Option<PathBuf>,
 }
 
 impl CodegenOptions {
@@ -75,6 +77,8 @@ impl CodegenOptions {
             link_libs: Vec::new(),
             link_dirs: Vec::new(),
             c_sources: Vec::new(),
+            freestanding: spec.is_bare_metal(),
+            linker_script: None,
         }
     }
 
@@ -151,12 +155,15 @@ pub fn compile_to_native_full(
     }
     collect_extern_link_libs(&checked.program.items, &cfg_ctx, &mut auto_libs);
 
+    let is_freestanding = checked.freestanding || opts.freestanding || opts.target_spec().is_bare_metal();
     let link_cfg = LinkConfig {
         runtime_c_path: runtime_c_path.to_path_buf(),
         c_sources: opts.c_sources.clone(),
         link_libs: opts.link_libs.clone(),
         link_dirs: opts.link_dirs.clone(),
         auto_libs,
+        freestanding: is_freestanding,
+        linker_script: opts.linker_script.clone(),
     };
 
     pipeline::run_llvm_pipeline(&raw_ir, &opts.to_opt_config(), &link_cfg, emit, &mut stats)?;
@@ -190,9 +197,13 @@ pub(crate) fn collect_extern_link_libs(items: &[Item], cfg: &CfgContext, out: &m
         match &item.kind {
             ItemKind::Module(m) => {
                 let mod_no_alloc = cfg.no_alloc
-                    || m.directives
-                        .iter()
-                        .any(|d| matches!(d, Directive::NoAlloc { attrs, .. } if attrs_active(attrs, cfg)));
+                    || m.directives.iter().any(|d| {
+                        matches!(
+                            d,
+                            Directive::NoAlloc { attrs, .. } | Directive::Freestanding { attrs, .. }
+                                if attrs_active(attrs, cfg)
+                        )
+                    });
                 let mod_cfg = cfg.with_no_alloc(mod_no_alloc);
                 collect_extern_link_libs(&m.items, &mod_cfg, out);
             }
@@ -226,6 +237,7 @@ pub(crate) struct LlvmCodegen {
     pub(crate) import_aliases: HashMap<String, String>,     // alias -> mod_name
     pub(crate) current_module: String,
     pub(crate) consts: HashMap<String, i64>,
+    pub(crate) statics: HashMap<String, (String, CgTy, bool)>,
     pub(crate) const_decls: HashMap<String, (TypeExpr, Expr)>,
     pub(crate) module_consts: HashMap<(String, String), i64>,
     pub(crate) module_const_decls: HashMap<(String, String), (TypeExpr, Expr)>,
@@ -281,6 +293,14 @@ pub(crate) struct LlvmCodegen {
     pub(crate) par_counter: usize,
     pub(crate) lambda_counter: usize,
     pub(crate) in_fast_math: bool,
+    pub(crate) freestanding: bool,
+    pub(crate) exported_fn_syms: HashSet<String>,
+    pub(crate) entry_sym: Option<String>,
+    pub(crate) panic_handler_sym: Option<String>,
+    pub(crate) alloc_handler_sym: Option<String>,
+    pub(crate) free_handler_sym: Option<String>,
+    pub(crate) realloc_handler_sym: Option<String>,
+    pub(crate) oom_handler_sym: Option<String>,
     pub(crate) gpu_kernels: HashMap<String, gpu_codegen::CompiledGpuKernel>,
     pub(crate) is_test: bool,
     pub(crate) factories: HashMap<String, FactoryDecl>,
@@ -377,6 +397,8 @@ impl LlvmCodegen {
             &mut known_module_names,
         );
         all_modules.push((main_mod.clone(), false, main_items));
+        let is_freestanding =
+            checked.freestanding || opts.freestanding || opts.target_spec().is_bare_metal();
         Self {
             opts,
             analysis,
@@ -386,6 +408,7 @@ impl LlvmCodegen {
             import_aliases: checked.import_aliases.clone(),
             current_module: main_mod,
             consts: HashMap::new(),
+            statics: HashMap::new(),
             const_decls,
             module_consts: HashMap::new(),
             module_const_decls,
@@ -440,6 +463,14 @@ impl LlvmCodegen {
             par_counter: 0,
             lambda_counter: 0,
             in_fast_math: false,
+            freestanding: is_freestanding,
+            exported_fn_syms: HashSet::new(),
+            entry_sym: None,
+            panic_handler_sym: None,
+            alloc_handler_sym: None,
+            free_handler_sym: None,
+            realloc_handler_sym: None,
+            oom_handler_sym: None,
             gpu_kernels: HashMap::new(),
             is_test: checked.is_test,
             factories: checked.factories.clone(),
@@ -544,8 +575,9 @@ impl LlvmCodegen {
             self.emit_fn_decl(&fdecl, owner.as_deref(), Some(&mono_name), &subst)?;
         }
 
-        // Emit C `main(argc, argv)` wrapper if Demantoid defines `def main`
-        if let Some(main_meta) = self.fn_metas.get("main").cloned() {
+        // Emit C `main(argc, argv)` wrapper if Demantoid defines `def main` (hosted mode only)
+        if !self.freestanding {
+            if let Some(main_meta) = self.fn_metas.get("main").cloned() {
             writeln!(
                 self.body_ir,
                 "\ndefine i32 @main(i32 %argc, ptr %argv) #0 {{"
@@ -626,6 +658,10 @@ impl LlvmCodegen {
                 }
             }
             writeln!(self.body_ir, "}}").unwrap();
+            }
+        } else {
+            self.emit_freestanding_builtins();
+            self.emit_freestanding_hooks();
         }
 
         if !self.errors.is_empty() {
@@ -657,7 +693,11 @@ impl LlvmCodegen {
             } else {
                 layout.llvm_fields.join(", ")
             };
-            writeln!(full, "%struct.{name} = type {{ {body} }}").unwrap();
+            if layout.packed {
+                writeln!(full, "%struct.{name} = type <{{ {body} }}>").unwrap();
+            } else {
+                writeln!(full, "%struct.{name} = type {{ {body} }}").unwrap();
+            }
         }
         // Payload enum type declarations
         let mut penum_names: Vec<_> = self.payload_enums.keys().cloned().collect();
@@ -749,6 +789,355 @@ impl LlvmCodegen {
         }
 
         Ok(full)
+    }
+
+    pub(crate) fn emit_freestanding_builtins(&mut self) {
+        let sz = if matches!(
+            self.opts.target,
+            TargetArch::X86 | TargetArch::Arm32 | TargetArch::Wasm32
+        ) {
+            "i32"
+        } else {
+            "i64"
+        };
+
+        // Weak freestanding `memcpy`, `memset`, `memmove`, `memcmp` with `nobuiltin` (#14)
+        // so LLVM satisfies implicit aggregate-copy/zero-init lowering without libc while
+        // letting user kernels override any symbol via `#[export("memcpy")]`.
+        let user_syms: HashSet<String> = self
+            .fn_metas
+            .values()
+            .map(|m| m.llvm_name.clone())
+            .collect();
+
+        if !user_syms.contains("memcpy") {
+            let _ = write!(
+                self.body_ir,
+                r#"
+define weak ptr @memcpy(ptr %dst, ptr %src, {sz} %n) #14 {{
+entry:
+  br label %loop
+loop:
+  %i = phi {sz} [ 0, %entry ], [ %next, %body ]
+  %cond = icmp ult {sz} %i, %n
+  br i1 %cond, label %body, label %done
+body:
+  %sp = getelementptr inbounds i8, ptr %src, {sz} %i
+  %dp = getelementptr inbounds i8, ptr %dst, {sz} %i
+  %b = load i8, ptr %sp, align 1
+  store i8 %b, ptr %dp, align 1
+  %next = add {sz} %i, 1
+  br label %loop
+done:
+  ret ptr %dst
+}}
+"#
+            );
+        }
+
+        if !user_syms.contains("memset") {
+            let _ = write!(
+                self.body_ir,
+                r#"
+define weak ptr @memset(ptr %dst, i32 %val, {sz} %n) #14 {{
+entry:
+  %b = trunc i32 %val to i8
+  br label %loop
+loop:
+  %i = phi {sz} [ 0, %entry ], [ %next, %body ]
+  %cond = icmp ult {sz} %i, %n
+  br i1 %cond, label %body, label %done
+body:
+  %dp = getelementptr inbounds i8, ptr %dst, {sz} %i
+  store i8 %b, ptr %dp, align 1
+  %next = add {sz} %i, 1
+  br label %loop
+done:
+  ret ptr %dst
+}}
+"#
+            );
+        }
+
+        if !user_syms.contains("memmove") {
+            let _ = write!(
+                self.body_ir,
+                r#"
+define weak ptr @memmove(ptr %dst, ptr %src, {sz} %n) #14 {{
+entry:
+  %d_int = ptrtoint ptr %dst to {sz}
+  %s_int = ptrtoint ptr %src to {sz}
+  %fwd = icmp ule {sz} %d_int, %s_int
+  br i1 %fwd, label %fwd_loop, label %bwd_loop
+fwd_loop:
+  %fi = phi {sz} [ 0, %entry ], [ %fnext, %fwd_body ]
+  %fcond = icmp ult {sz} %fi, %n
+  br i1 %fcond, label %fwd_body, label %done
+fwd_body:
+  %fsp = getelementptr inbounds i8, ptr %src, {sz} %fi
+  %fdp = getelementptr inbounds i8, ptr %dst, {sz} %fi
+  %fb = load i8, ptr %fsp, align 1
+  store i8 %fb, ptr %fdp, align 1
+  %fnext = add {sz} %fi, 1
+  br label %fwd_loop
+bwd_loop:
+  %bi = phi {sz} [ %n, %entry ], [ %bprev, %bwd_body ]
+  %bcond = icmp ugt {sz} %bi, 0
+  br i1 %bcond, label %bwd_body, label %done
+bwd_body:
+  %bprev = sub {sz} %bi, 1
+  %bsp = getelementptr inbounds i8, ptr %src, {sz} %bprev
+  %bdp = getelementptr inbounds i8, ptr %dst, {sz} %bprev
+  %bb = load i8, ptr %bsp, align 1
+  store i8 %bb, ptr %bdp, align 1
+  br label %bwd_loop
+done:
+  ret ptr %dst
+}}
+"#
+            );
+        }
+
+        if !user_syms.contains("memcmp") {
+            let _ = write!(
+                self.body_ir,
+                r#"
+define weak i32 @memcmp(ptr %a, ptr %b, {sz} %n) #14 {{
+entry:
+  br label %loop
+loop:
+  %i = phi {sz} [ 0, %entry ], [ %next, %cont ]
+  %cond = icmp ult {sz} %i, %n
+  br i1 %cond, label %body, label %eq
+body:
+  %ap = getelementptr inbounds i8, ptr %a, {sz} %i
+  %bp = getelementptr inbounds i8, ptr %b, {sz} %i
+  %av = load i8, ptr %ap, align 1
+  %bv = load i8, ptr %bp, align 1
+  %same = icmp eq i8 %av, %bv
+  br i1 %same, label %cont, label %diff
+cont:
+  %next = add {sz} %i, 1
+  br label %loop
+diff:
+  %az = zext i8 %av to i32
+  %bz = zext i8 %bv to i32
+  %res = sub i32 %az, %bz
+  ret i32 %res
+eq:
+  ret i32 0
+}}
+"#
+            );
+        }
+    }
+
+    pub(crate) fn emit_freestanding_hooks(&mut self) {
+        let sz = self.opts.target.size_ty();
+        if let Some(ref panic_sym) = self.panic_handler_sym.clone() {
+            // Emit a small internal C-string -> %DmStr helper + panic/OOB/contract bridges
+            // so all runtime failure paths forward directly to the user's `#[panic_handler]`.
+            let _ = write!(
+                self.body_ir,
+                r#"
+define internal %DmStr @__dm_fs_cstr_to_view(ptr %s) #14 {{
+entry:
+  %is_null = icmp eq ptr %s, null
+  br i1 %is_null, label %empty, label %loop
+empty:
+  ret %DmStr zeroinitializer
+loop:
+  %i = phi {sz} [ 0, %entry ], [ %next, %cont ]
+  %p = getelementptr inbounds i8, ptr %s, {sz} %i
+  %c = load i8, ptr %p, align 1
+  %z = icmp eq i8 %c, 0
+  br i1 %z, label %done, label %cont
+cont:
+  %next = add {sz} %i, 1
+  br label %loop
+done:
+  %v0 = insertvalue %DmStr undef, ptr %s, 0
+  %v1 = insertvalue %DmStr %v0, {sz} %i, 1
+  ret %DmStr %v1
+}}
+
+define internal void @dm_rt_panic_at(ptr %msg, ptr %file, i32 %line) #11 {{
+entry:
+  %m = call %DmStr @__dm_fs_cstr_to_view(ptr %msg)
+  %f = call %DmStr @__dm_fs_cstr_to_view(ptr %file)
+  %ma = alloca %DmStr
+  %fa = alloca %DmStr
+  store %DmStr %m, ptr %ma
+  store %DmStr %f, ptr %fa
+  call void @{panic_sym}(ptr %ma, ptr %fa, i32 %line)
+  unreachable
+}}
+
+@.dm_fs_oob_msg = private unnamed_addr constant [20 x i8] c"index out of bounds\00", align 1
+
+define internal void @dm_rt_array_oob_abort({sz} %idx, {sz} %len) #11 {{
+entry:
+  %m0 = insertvalue %DmStr undef, ptr @.dm_fs_oob_msg, 0
+  %m1 = insertvalue %DmStr %m0, {sz} 19, 1
+  %ma = alloca %DmStr
+  %fa = alloca %DmStr
+  store %DmStr %m1, ptr %ma
+  store %DmStr zeroinitializer, ptr %fa
+  call void @{panic_sym}(ptr %ma, ptr %fa, i32 0)
+  unreachable
+}}
+
+define internal void @dm_rt_oob_abort_at(i64 %idx, i64 %len, ptr %fn_name, i32 %line) #11 {{
+entry:
+  %m0 = insertvalue %DmStr undef, ptr @.dm_fs_oob_msg, 0
+  %m1 = insertvalue %DmStr %m0, {sz} 19, 1
+  %f = call %DmStr @__dm_fs_cstr_to_view(ptr %fn_name)
+  %ma = alloca %DmStr
+  %fa = alloca %DmStr
+  store %DmStr %m1, ptr %ma
+  store %DmStr %f, ptr %fa
+  call void @{panic_sym}(ptr %ma, ptr %fa, i32 %line)
+  unreachable
+}}
+
+define internal void @dm_contract_fail(ptr %kind, ptr %fn_name, ptr %msg) #11 {{
+entry:
+  %m = call %DmStr @__dm_fs_cstr_to_view(ptr %msg)
+  %f = call %DmStr @__dm_fs_cstr_to_view(ptr %fn_name)
+  %ma = alloca %DmStr
+  %fa = alloca %DmStr
+  store %DmStr %m, ptr %ma
+  store %DmStr %f, ptr %fa
+  call void @{panic_sym}(ptr %ma, ptr %fa, i32 0)
+  unreachable
+}}
+
+define internal void @dm_rt_contract_fail_at(ptr %kind, ptr %msg, ptr %fn_name, i32 %line) #11 {{
+entry:
+  %m = call %DmStr @__dm_fs_cstr_to_view(ptr %msg)
+  %f = call %DmStr @__dm_fs_cstr_to_view(ptr %fn_name)
+  %ma = alloca %DmStr
+  %fa = alloca %DmStr
+  store %DmStr %m, ptr %ma
+  store %DmStr %f, ptr %fa
+  call void @{panic_sym}(ptr %ma, ptr %fa, i32 %line)
+  unreachable
+}}
+"#
+            );
+        }
+
+        if let (Some(alloc_sym), Some(free_sym)) = (
+            self.alloc_handler_sym.clone(),
+            self.free_handler_sym.clone(),
+        ) {
+            let sz = if matches!(
+                self.opts.target,
+                TargetArch::X86 | TargetArch::Arm32 | TargetArch::Wasm32
+            ) {
+                "i32"
+            } else {
+                "i64"
+            };
+            let oom_body = if let Some(ref oom_sym) = self.oom_handler_sym {
+                format!("  call void @{oom_sym}(i64 %size, i64 %align)\n  unreachable")
+            } else if let Some(ref panic_sym) = self.panic_handler_sym {
+                format!(
+                    "  %m0 = insertvalue %DmStr undef, ptr @.dm_fs_oom_msg, 0\n  \
+                     %m1 = insertvalue %DmStr %m0, {sz} 13, 1\n  \
+                     %ma = alloca %DmStr\n  \
+                     %fa = alloca %DmStr\n  \
+                     store %DmStr %m1, ptr %ma\n  \
+                     store %DmStr zeroinitializer, ptr %fa\n  \
+                     call void @{panic_sym}(ptr %ma, ptr %fa, i32 0)\n  \
+                     unreachable"
+                )
+            } else {
+                "  call void @llvm.trap()\n  unreachable".to_string()
+            };
+
+            if self.oom_handler_sym.is_none() && self.panic_handler_sym.is_some() {
+                let _ = writeln!(
+                    self.globals,
+                    "@.dm_fs_oom_msg = private unnamed_addr constant [14 x i8] c\"out of memory\\00\", align 1"
+                );
+            } else if self.oom_handler_sym.is_none() && self.panic_handler_sym.is_none() {
+                self.declare_intrinsic("declare void @llvm.trap()");
+            }
+
+            let _ = write!(
+                self.body_ir,
+                r#"
+define internal ptr @dm_kernel_alloc(i64 %size, i64 %align) #0 {{
+entry:
+  %p = call ptr @{alloc_sym}(i64 %size, i64 %align)
+  %is_null = icmp eq ptr %p, null
+  br i1 %is_null, label %oom, label %ok
+oom:
+{oom_body}
+ok:
+  ret ptr %p
+}}
+
+define internal void @dm_kernel_free(ptr %p, i64 %size, i64 %align) #0 {{
+entry:
+  %is_null = icmp eq ptr %p, null
+  br i1 %is_null, label %done, label %do_free
+do_free:
+  call void @{free_sym}(ptr %p, i64 %size, i64 %align)
+  br label %done
+done:
+  ret void
+}}
+"#
+            );
+
+            if let Some(ref realloc_sym) = self.realloc_handler_sym {
+                let _ = write!(
+                    self.body_ir,
+                    r#"
+define internal ptr @dm_kernel_realloc(ptr %p, i64 %old_sz, i64 %new_sz, i64 %align) #0 {{
+entry:
+  %np = call ptr @{realloc_sym}(ptr %p, i64 %old_sz, i64 %new_sz, i64 %align)
+  %is_null = icmp eq ptr %np, null
+  br i1 %is_null, label %oom, label %ok
+oom:
+  %size = add i64 %new_sz, 0
+{oom_body}
+ok:
+  ret ptr %np
+}}
+"#
+                );
+            } else {
+                // Synthesize `alloc + memcpy + free` when user didn't define `#[realloc]`
+                let copy_len = if sz == "i32" {
+                    "%min_sz = trunc i64 %min64 to i32"
+                } else {
+                    "%min_sz = add i64 %min64, 0"
+                };
+                let _ = write!(
+                    self.body_ir,
+                    r#"
+define internal ptr @dm_kernel_realloc(ptr %p, i64 %old_sz, i64 %new_sz, i64 %align) #0 {{
+entry:
+  %np = call ptr @dm_kernel_alloc(i64 %new_sz, i64 %align)
+  %old_is_null = icmp eq ptr %p, null
+  br i1 %old_is_null, label %done, label %copy
+copy:
+  %lt = icmp ult i64 %old_sz, %new_sz
+  %min64 = select i1 %lt, i64 %old_sz, i64 %new_sz
+  {copy_len}
+  call ptr @memcpy(ptr %np, ptr %p, {sz} %min_sz)
+  call void @dm_kernel_free(ptr %p, i64 %old_sz, i64 %align)
+  br label %done
+done:
+  ret ptr %np
+}}
+"#
+                );
+            }
+        }
     }
 
 }

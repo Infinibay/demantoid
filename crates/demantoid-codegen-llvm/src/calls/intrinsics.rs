@@ -274,6 +274,22 @@ impl LlvmCodegen {
         fctx: &mut FnEmitCtx,
     ) -> Val {
         match method {
+            "linker_symbol" if !args.is_empty() => {
+                if let ExprKind::StringLit(sym) = &args[0].value.kind {
+                    self.declare_intrinsic(&format!("@{sym} = external global i8"));
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = ptrtoint ptr @{sym} to i64").unwrap();
+                    Val {
+                        reg: t,
+                        ty: CgTy::U64,
+                    }
+                } else {
+                    Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::U64,
+                    }
+                }
+            }
             "volatile_read_u8" if !args.is_empty() => {
                 let p = self.emit_addr_arg_to_ptr(&args[0].value, fctx);
                 let t = self.fresh_tmp();

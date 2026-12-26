@@ -2395,6 +2395,15 @@ impl LlvmCodegen {
                         bval.reg
                     )
                     .unwrap();
+                    if layout.packed && !fty.is_aggregate() {
+                        let lt = fty.llvm_name(self.opts.target);
+                        let t = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {t} = load {lt}, ptr {gep}, align 1").unwrap();
+                        return Val {
+                            reg: t,
+                            ty: fty.clone(),
+                        };
+                    }
                     let range_md = self.struct_field_range_md(&sname, field, fty, fctx);
                     return self.load_slot_with_range(
                         &LocalSlot {

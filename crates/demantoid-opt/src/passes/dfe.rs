@@ -76,7 +76,7 @@ impl<'a> DfeCollector<'a> {
                 ItemKind::TypeAlias(ta) => {
                     self.aliases.entry(ta.name.clone()).or_default().push(ta);
                 }
-                ItemKind::Factory(_) => {}
+                ItemKind::Factory(_) | ItemKind::Static(_) | ItemKind::GlobalAsm(_) => {}
             }
         }
     }

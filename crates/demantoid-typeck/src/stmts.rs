@@ -12,10 +12,9 @@ impl Checker {
             match &item.kind {
                 ItemKind::Module(m) => {
                     let prev_no_alloc = self.no_alloc;
-                    if m.directives
-                        .iter()
-                        .any(|d| matches!(d, Directive::NoAlloc { .. }))
-                    {
+                    if m.directives.iter().any(|d| {
+                        matches!(d, Directive::NoAlloc { .. } | Directive::Freestanding { .. })
+                    }) {
                         self.no_alloc = true;
                     }
                     self.check_items_bodies(&m.items, None);
@@ -44,7 +43,45 @@ impl Checker {
                         ));
                     }
                 }
-                ItemKind::Fn(f) => self.check_fn_body(f, self_struct),
+                ItemKind::Static(s) => {
+                    let declared = self.resolve_type(&s.ty);
+                    if let Some(ref val) = s.value {
+                        let mut env = HashMap::new();
+                        let ctx = FnCtx {
+                            self_struct: None,
+                            ret_ty: declared.clone(),
+                            uses_clause: None,
+                            in_loop: false,
+                            in_trusted: false,
+                        };
+                        let (vty, _) = self.check_expr(val, &mut env, &ctx);
+                        if !vty.can_coerce_to(&declared) {
+                            self.errors.push(Self::type_mismatch_diag(
+                                format!(
+                                    "type mismatch in static `{}`: expected `{declared:?}`, found `{vty:?}`",
+                                    s.name
+                                ),
+                                &declared,
+                                &vty,
+                                val.span,
+                            ));
+                        }
+                    }
+                }
+                ItemKind::Fn(f) => {
+                    let prev_no_alloc = self.no_alloc;
+                    let is_no_alloc_hook = item.attrs.iter().chain(f.attrs.iter()).any(|a| {
+                        matches!(
+                            a.name.as_str(),
+                            "alloc" | "free" | "realloc" | "oom_handler" | "panic_handler"
+                        )
+                    });
+                    if is_no_alloc_hook {
+                        self.no_alloc = true;
+                    }
+                    self.check_fn_body(f, self_struct);
+                    self.no_alloc = prev_no_alloc;
+                }
                 ItemKind::Trait(tr) => {
                     let prev_tp = self.push_generic_params(&tr.generics);
                     self.active_type_params.insert("Self".to_string());
@@ -371,7 +408,10 @@ impl Checker {
                 // and empty collections (`energia -= 10`, `x = []`, `@count = 0`).
                 let lhs_expected: Option<Ty> = match target {
                     AssignTarget::Expr(lhs) => match &lhs.kind {
-                        ExprKind::Ident(name) => env.get(name).map(|i| i.ty.clone()),
+                        ExprKind::Ident(name) => env
+                            .get(name)
+                            .map(|i| i.ty.clone())
+                            .or_else(|| self.statics.get(name).map(|(t, _)| t.clone())),
                         ExprKind::FieldRef(field) => ctx
                             .self_struct
                             .as_ref()
@@ -603,6 +643,47 @@ impl Checker {
                     AssignTarget::Expr(lhs) => {
                         match (&lhs.kind, op) {
                             (ExprKind::Ident(name), AssignOp::Assign) => {
+                                if !env.contains_key(name) {
+                                    if let Some((sty, is_mut)) = self.statics.get(name).cloned() {
+                                        if !is_mut {
+                                            self.errors.push(
+                                                Diagnostic::new(
+                                                    format!(
+                                                        "cannot assign to immutable `static` `{name}`"
+                                                    ),
+                                                    lhs.span,
+                                                )
+                                                .with_code("K0007")
+                                                .with_help(
+                                                    "declare as `static mut` or use interior mutability (`Atomic*` / `SpinLock[T]`)",
+                                                ),
+                                            );
+                                        } else if !ctx.in_trusted {
+                                            self.errors.push(
+                                                Diagnostic::new(
+                                                    format!(
+                                                        "mutating `static mut` `{name}` requires a `trusted(reason: \"...\")` block"
+                                                    ),
+                                                    lhs.span,
+                                                )
+                                                .with_code("K0006"),
+                                            );
+                                        }
+                                        if !val_ty.can_coerce_to(&sty) {
+                                            self.errors.push(Self::type_mismatch_diag(
+                                                format!(
+                                                    "type mismatch assigning to static `{name}`: expected `{}`, found `{}`",
+                                                    sty.display_name(),
+                                                    val_ty.display_name()
+                                                ),
+                                                &sty,
+                                                &val_ty,
+                                                value.span,
+                                            ));
+                                        }
+                                        return;
+                                    }
+                                }
                                 let var_origin = if val_ty.is_copy() && !val_ty.is_view() {
                                     Origin::StaticLit
                                 } else if val_ty.is_view() || matches!(val_ty, Ty::Unknown) {
@@ -611,6 +692,35 @@ impl Checker {
                                     Origin::LocalOwned
                                 };
                                 self.assign_ident_in_env(env, name, val_ty, var_origin, value.span);
+                            }
+                            (ExprKind::Ident(name), _) if !env.contains_key(name) && self.statics.contains_key(name) => {
+                                if let Some((sty, is_mut)) = self.statics.get(name).cloned() {
+                                    if !is_mut {
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "cannot assign to immutable `static` `{name}`"
+                                                ),
+                                                lhs.span,
+                                            )
+                                            .with_code("K0007")
+                                            .with_help(
+                                                "declare as `static mut` or use interior mutability (`Atomic*` / `SpinLock[T]`)",
+                                            ),
+                                        );
+                                    } else if !ctx.in_trusted {
+                                        self.errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "mutating `static mut` `{name}` requires a `trusted(reason: \"...\")` block"
+                                                ),
+                                                lhs.span,
+                                            )
+                                            .with_code("K0006"),
+                                        );
+                                    }
+                                    self.check_compound_assign_op(*op, &sty, &val_ty, value.span);
+                                }
                             }
                             (
                                 ExprKind::Unary {

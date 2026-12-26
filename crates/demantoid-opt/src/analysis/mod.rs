@@ -59,7 +59,7 @@ pub fn analyze_program(
             || prog
                 .directives
                 .iter()
-                .any(|d| matches!(d, Directive::NoAlloc { .. }));
+                .any(|d| matches!(d, Directive::NoAlloc { .. } | Directive::Freestanding { .. }));
         collect_program_items(
             &prog.items,
             prog_no_alloc,
@@ -908,7 +908,7 @@ fn collect_program_items<'a>(
                 let mod_no_alloc = no_alloc
                     || m.directives
                         .iter()
-                        .any(|d| matches!(d, Directive::NoAlloc { .. }));
+                        .any(|d| matches!(d, Directive::NoAlloc { .. } | Directive::Freestanding { .. }));
                 collect_program_items(
                     &m.items,
                     mod_no_alloc,

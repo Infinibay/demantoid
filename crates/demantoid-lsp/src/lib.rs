@@ -1033,11 +1033,12 @@ end
         ]);
 
         let std_items = replies[2].get("result").unwrap().as_array().unwrap();
-        assert_eq!(std_items.len(), 65, "expected all 65 std.* modules");
+        assert!(std_items.len() >= 66, "expected at least 66 std.* modules, got {}", std_items.len());
         let std_labels: Vec<&str> = std_items
             .iter()
             .filter_map(|i| i.get("label").and_then(|l| l.as_str()))
             .collect();
+        assert!(std_labels.contains(&"core.sync"));
         assert!(std_labels.contains(&"math"));
         assert!(std_labels.contains(&"gpu"));
         assert!(std_labels.contains(&"ml"));

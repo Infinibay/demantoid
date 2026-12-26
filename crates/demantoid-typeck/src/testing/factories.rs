@@ -174,6 +174,7 @@ impl Checker {
                 StructInfo {
                     name: ctx_struct_name.clone(),
                     is_view: false,
+                    is_packed: false,
                     fields: ctx_fields,
                     field_map: transient_tys.clone(),
                 },

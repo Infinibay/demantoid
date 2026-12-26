@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use demantoid_ast::*;
 use demantoid_opt::OptLevel;
@@ -52,6 +53,10 @@ impl LlvmCodegen {
                         .attrs
                         .iter()
                         .any(|a| a.name == "repr" && a.args.iter().any(|arg| arg == "C"));
+                    let is_packed = item
+                        .attrs
+                        .iter()
+                        .any(|a| a.name == "repr" && a.args.iter().any(|arg| arg == "packed"));
                     if !st.generics.is_empty() {
                         if is_repr_c {
                             self.generic_struct_repr_c.insert(st.name.clone());
@@ -66,8 +71,13 @@ impl LlvmCodegen {
                                 llvm_field_indices: Vec::new(),
                                 llvm_align: 1,
                                 size: 1,
-                                align: attr_explicit_align(&item.attrs).unwrap_or(1),
+                                align: if is_packed {
+                                    1
+                                } else {
+                                    attr_explicit_align(&item.attrs).unwrap_or(1)
+                                },
                                 repr_c: is_repr_c,
+                                packed: is_packed,
                                 explicit_align: attr_explicit_align(&item.attrs),
                             },
                         );
@@ -167,17 +177,22 @@ impl LlvmCodegen {
                     .attrs
                     .iter()
                     .any(|a| a.name == "repr" && a.args.iter().any(|arg| arg == "C"));
+                let packed = item
+                    .attrs
+                    .iter()
+                    .any(|a| a.name == "repr" && a.args.iter().any(|arg| arg == "packed"));
                 // Inject hidden `__dm_mock_id: UInt64` ONLY under `#[cfg(test)]` on non-`#[repr(C)]`,
                 // non-view structs that have instance-level mocks (`allow(inst.method)`).
                 if self.is_test
                     && !repr_c
+                    && !packed
                     && !st.is_view
                     && self.instance_mocked_structs.contains(&st.name)
                 {
                     fields.push(("__dm_mock_id".to_string(), CgTy::U64));
                 }
                 let explicit_align = attr_explicit_align(&item.attrs);
-                let layout = self.compute_struct_layout(fields, explicit_align, repr_c);
+                let layout = self.compute_struct_layout(fields, explicit_align, repr_c, packed);
                 self.structs.insert(st.name.clone(), layout);
             }
         }
@@ -209,8 +224,12 @@ impl LlvmCodegen {
             let struct_names: Vec<String> = self.structs.keys().cloned().collect();
             for sname in struct_names {
                 let old = self.structs[&sname].clone();
-                let recomputed =
-                    self.compute_struct_layout(old.fields.clone(), old.explicit_align, old.repr_c);
+                let recomputed = self.compute_struct_layout(
+                    old.fields.clone(),
+                    old.explicit_align,
+                    old.repr_c,
+                    old.packed,
+                );
                 if recomputed.size != old.size
                     || recomputed.align != old.align
                     || recomputed.llvm_align != old.llvm_align
@@ -237,6 +256,62 @@ impl LlvmCodegen {
             }
             if !changed {
                 break;
+            }
+        }
+        // Pass 2b: static & static mut globals + global_asm (after struct/enum layouts are finalized)
+        for item in &items {
+            if let ItemKind::GlobalAsm(ga) = &item.kind {
+                let escaped = ga
+                    .template
+                    .replace('\\', "\\5C")
+                    .replace('"', "\\22")
+                    .replace('\n', "\\0A");
+                let _ = writeln!(self.globals, "module asm \"{escaped}\"");
+            }
+            if let ItemKind::Static(s) = &item.kind {
+                let cty = self.lower_type(&s.ty, &HashMap::new());
+                let sym = item
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "export")
+                    .and_then(|a| a.args.first())
+                    .cloned()
+                    .unwrap_or_else(|| format!("dm_static_{}", sanitize_sym(&s.name)));
+                let section = item
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "section")
+                    .and_then(|a| a.args.first())
+                    .map(|sec| format!(", section \"{sec}\""))
+                    .unwrap_or_default();
+                let align = attr_explicit_align(&item.attrs).unwrap_or_else(|| {
+                    cty.align_of(self.opts.target, &self.structs, &self.payload_enums)
+                        .max(1)
+                });
+                let lt = cty.llvm_name(self.opts.target);
+                let init = match &s.value {
+                    None => "zeroinitializer".to_string(),
+                    Some(expr) => {
+                        if cty.is_int() {
+                            self.eval_const_i64_in_mod(expr, None)
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "0".to_string())
+                        } else if matches!(cty, CgTy::I1) {
+                            match &expr.kind {
+                                ExprKind::BoolLit(true) => "true".to_string(),
+                                _ => "false".to_string(),
+                            }
+                        } else {
+                            "zeroinitializer".to_string()
+                        }
+                    }
+                };
+                let kw = if s.is_mut { "global" } else { "constant" };
+                let _ = writeln!(
+                    self.globals,
+                    "@{sym} = {kw} {lt} {init}{section}, align {align}"
+                );
+                self.statics.insert(s.name.clone(), (sym, cty, s.is_mut));
             }
         }
         // Pass 3: function and method signatures (module-scoped to guarantee zero symbol collisions!)
@@ -270,7 +345,38 @@ impl LlvmCodegen {
                                 }
                             }
                         } else {
-                            let ov_name = if *is_imported && f.name != "main" {
+                            let combined_attrs: Vec<&Attribute> =
+                                item.attrs.iter().chain(f.attrs.iter()).collect();
+                            let export_name = combined_attrs
+                                .iter()
+                                .find(|a| a.name == "export")
+                                .and_then(|a| a.args.first())
+                                .cloned();
+                            let entry_attr = combined_attrs.iter().find(|a| a.name == "entry");
+                            let is_kernel_hook = combined_attrs.iter().any(|a| {
+                                matches!(
+                                    a.name.as_str(),
+                                    "entry"
+                                        | "export"
+                                        | "interrupt"
+                                        | "naked"
+                                        | "panic_handler"
+                                        | "alloc"
+                                        | "free"
+                                        | "realloc"
+                                        | "oom_handler"
+                                )
+                            });
+                            let ov_name = if let Some(exp) = export_name {
+                                Some(exp)
+                            } else if let Some(ea) = entry_attr {
+                                Some(
+                                    ea.args
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| "_start".to_string()),
+                                )
+                            } else if *is_imported && f.name != "main" {
                                 Some(format!(
                                     "dm_mod_{}__{}",
                                     sanitize_sym(mod_name),
@@ -283,6 +389,28 @@ impl LlvmCodegen {
                                 self.build_fn_meta(f, None, ov_name.as_deref(), &HashMap::new());
                             if item.attrs.iter().any(|a| a.name == "multiversion") {
                                 self.no_direct_reg_fns.insert(meta.llvm_name.clone());
+                            }
+                            if is_kernel_hook {
+                                self.exported_fn_syms.insert(meta.llvm_name.clone());
+                                self.no_direct_reg_fns.insert(meta.llvm_name.clone());
+                                if entry_attr.is_some() {
+                                    self.entry_sym = Some(meta.llvm_name.clone());
+                                }
+                                if combined_attrs.iter().any(|a| a.name == "panic_handler") {
+                                    self.panic_handler_sym = Some(meta.llvm_name.clone());
+                                }
+                                if combined_attrs.iter().any(|a| a.name == "alloc") {
+                                    self.alloc_handler_sym = Some(meta.llvm_name.clone());
+                                }
+                                if combined_attrs.iter().any(|a| a.name == "free") {
+                                    self.free_handler_sym = Some(meta.llvm_name.clone());
+                                }
+                                if combined_attrs.iter().any(|a| a.name == "realloc") {
+                                    self.realloc_handler_sym = Some(meta.llvm_name.clone());
+                                }
+                                if combined_attrs.iter().any(|a| a.name == "oom_handler") {
+                                    self.oom_handler_sym = Some(meta.llvm_name.clone());
+                                }
                             }
                             for name in all_names {
                                 self.module_fn_metas
@@ -662,6 +790,13 @@ impl LlvmCodegen {
                         }
                     }
                 }
+                ExprKind::InlineAsm(asm) => {
+                    for op in &asm.operands {
+                        if let AsmOperand::In { expr, .. } = op {
+                            visit_expr(expr, false, out);
+                        }
+                    }
+                }
                 ExprKind::TrustedBlock { body, .. }
                 | ExprKind::SaturatingBlock { body }
                 | ExprKind::FastMathBlock { body } => {
@@ -817,6 +952,9 @@ impl LlvmCodegen {
             return false;
         }
         if llvm_name == "dm_fn_main" || raw_fn_name == "main" {
+            return false;
+        }
+        if self.exported_fn_syms.contains(llvm_name) {
             return false;
         }
         if owner.is_some_and(|o| o.starts_with("__dm_mock_")) {

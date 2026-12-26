@@ -234,6 +234,7 @@ impl Checker {
                 StructInfo {
                     name: mock_struct_name.clone(),
                     is_view: false,
+                    is_packed: false,
                     fields: vec![("__dm_mock_id".to_string(), Ty::UInt64, span)],
                     field_map,
                 },
