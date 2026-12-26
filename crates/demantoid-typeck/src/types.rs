@@ -422,6 +422,18 @@ pub struct FnSig {
     pub is_delegate_stub: bool,
 }
 
+impl FnSig {
+    /// Returns the effective return type of a call to this function/method:
+    /// wraps `self.ret` in `Ty::Task(...)` for `async def` functions and methods.
+    pub fn effective_ret(&self) -> Ty {
+        if self.is_async {
+            Ty::Task(Box::new(self.ret.clone()))
+        } else {
+            self.ret.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
     pub program: Program,

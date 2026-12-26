@@ -37,7 +37,7 @@
     en: {
       siteTitle: "Demantoid — Official Tutorial & Documentation",
       siteDescription:
-        "Interactive tutorial, language reference, and complete 65-module standard library explorer for Demantoid: zero-GC MVS memory safety, native formal verification, vendor-neutral GPU compute, and LLVM 23.",
+        "Interactive tutorial, language reference, and complete 67-module standard library explorer for Demantoid: zero-GC MVS memory safety, native formal verification, vendor-neutral GPU compute, and LLVM 23.",
       openNavAria: "Open navigation",
       brandHomeAria: "Demantoid Home",
       mainNavAria: "Main navigation",
@@ -66,6 +66,10 @@
       defaultExampleFile: "example.dm",
       copy: "Copy",
       copied: "✓ Copied",
+      codeBadgeTested: "✓ Tested",
+      codeBadgeTestedTitle: "Checked with dm check in CI",
+      codeBadgeVerified: "✓ Verified",
+      codeBadgeVerifiedTitle: "Mathematically proved with dm verify",
       copyImport: "Copy import",
       toastCopied: "Copied to clipboard",
       toastCopyFailed: "Could not copy automatically",
@@ -97,13 +101,51 @@
       heroCtaContinue: function (num) { return "Continue Ch. " + num + " →"; },
       heroCtaStdlib: function (n) { return "Explore " + n + " std/ modules"; },
       heroCtaCli: "CLI Reference",
-      heroSnippetComment: "# Verified non-aliasing transfer (MVS + Native Verifier)",
-      heroSnippetCaption:
+      heroTabsTitle: "Demantoid at a glance",
+      heroTabEveryday: "Everyday Syntax",
+      heroTabMvs: "Zero-GC MVS",
+      heroTabProofs: "Formal Proofs",
+      heroTabGpu: "GPU Kernel",
+      heroTabEverydayCaption:
+        "Ruby + TypeScript ergonomics with static typing, `with` updates, `{ a, b }` destructuring, and zero-GC inline blocks.",
+      heroTabMvsCaption:
+        "Exclusive `mut` borrows, 2nd-class `StrView`, and deterministic RAII (`defer` / `Drop`) — zero GC pauses and zero `<'a>` lifetimes.",
+      heroTabProofsCaption:
         "MVS guarantees `mut from` and `mut to` never alias: `dm verify` proves balance conservation and `dm build --verified -O3` emits `noalias` + `willreturn`.",
+      heroTabGpuCaption:
+        "Write one `verified gpu kernel def` and compile via LLVM 23 to NVIDIA PTX, AMD AMDGCN, Vulkan/OpenCL SPIR-V, or CPU fallback.",
+      startStripTitle: "Choose Your Starting Point",
+      startCards: [
+        {
+          eyebrow: "New to Demantoid",
+          title: "Install & 15-Minute Tour",
+          desc: "Get `dm` running, write Hello World, and walk through structs, ranges, `try`, and your first verified function.",
+          cta: "Start the tour →",
+          href: "#guide/install-and-tour"
+        },
+        {
+          eyebrow: "Experienced Engineer",
+          title: "Coming from Rust, Go, Ruby, TS or C++",
+          desc: "Side-by-side mental-model bridges, idiom translation matrix, and the Top 6 Gotchas to skip day-one friction.",
+          cta: "Map your instincts →",
+          href: "#guide/coming-from-other-languages"
+        },
+        {
+          eyebrow: "API Reference",
+          title: "Explore the 67-Module Stdlib",
+          desc: "Browse all 12 domains — `no_alloc` core, collections, crypto, HTTP/TLS, SQLite, SIMD, and `std.ml` GPU kernels.",
+          cta: "Open std/ explorer →",
+          href: "#stdlib"
+        }
+      ],
       homePipelineTitle: "How Your Formal Proofs Accelerate LLVM 23",
       roadmapTitle: "Interactive Learning Path",
       roadmapSubtitle: "Progress step by step, solve mini-challenges, and keep your progress saved locally in the browser.",
       roadmapBadge: function (done, total, pct) { return done + "/" + total + " completed (" + pct + "%)"; },
+      roadmapFilterAll: "All",
+      roadmapFilterBeginner: "Beginner",
+      roadmapFilterIntermediate: "Intermediate",
+      roadmapFilterAdvanced: "Advanced",
       chapterCardNum: function (n) { return "CHAPTER " + String(n || "").padStart(2, "0"); },
       chapterDoneBadge: "✓ Completed",
       chapterDefaultLevel: "Guide",
@@ -147,7 +189,7 @@
       stdlibInvariantsLabel: "Struct Invariants",
       stdlibMethodsCount: function (n) { return n + (n === 1 ? " method" : " methods"); },
       stdlibReferenceLink: "Reference →",
-      stdlibAllModulesLink: "← All 65 modules",
+      stdlibAllModulesLink: "← All 67 modules",
       conceptWhy: "Why it exists",
       conceptWhen: "When to use it",
       conceptHow: "How it works",
@@ -196,6 +238,10 @@
       defaultExampleFile: "ejemplo.dm",
       copy: "Copiar",
       copied: "✓ Copiado",
+      codeBadgeTested: "✓ Probado",
+      codeBadgeTestedTitle: "Comprobado con dm check en CI",
+      codeBadgeVerified: "✓ Verificado",
+      codeBadgeVerifiedTitle: "Demostrado matemáticamente con dm verify",
       copyImport: "Copiar import",
       toastCopied: "Copiado al portapapeles",
       toastCopyFailed: "No se pudo copiar automáticamente",
@@ -227,13 +273,51 @@
       heroCtaContinue: function (num) { return "Continuar Cap. " + num + " →"; },
       heroCtaStdlib: function (n) { return "Explorar " + n + " módulos std/"; },
       heroCtaCli: "Referencia CLI",
-      heroSnippetComment: "# Transferencia verificada sin aliasing (MVS + Verificador Nativo)",
-      heroSnippetCaption:
+      heroTabsTitle: "Demantoid de un vistazo",
+      heroTabEveryday: "Sintaxis Diaria",
+      heroTabMvs: "MVS sin GC",
+      heroTabProofs: "Pruebas Formales",
+      heroTabGpu: "Kernel GPU",
+      heroTabEverydayCaption:
+        "Ergonomía Ruby + TypeScript con tipado estático, actualizaciones `with`, desestructuración `{ a, b }` y bloques inline sin GC.",
+      heroTabMvsCaption:
+        "Préstamos `mut` exclusivos, `StrView` de 2ª clase y RAII determinista (`defer` / `Drop`) — cero pausas de GC y cero lifetimes `<'a>`.",
+      heroTabProofsCaption:
         "MVS garantiza que `mut from` y `mut to` nunca hacen aliasing: `dm verify` prueba la conservación y `dm build --verified -O3` emite `noalias` + `willreturn`.",
+      heroTabGpuCaption:
+        "Escribe un `verified gpu kernel def` y compila vía LLVM 23 a NVIDIA PTX, AMD AMDGCN, SPIR-V o respaldo CPU.",
+      startStripTitle: "Elige Tu Punto de Partida",
+      startCards: [
+        {
+          eyebrow: "Nuevo en Demantoid",
+          title: "Instalación y Tour de 15 Minutos",
+          desc: "Instala `dm`, escribe tu Hola Mundo y recorre structs, rangos, `try` y tu primera función verificada.",
+          cta: "Empezar el tour →",
+          href: "#guide/install-and-tour"
+        },
+        {
+          eyebrow: "Ingeniero con Experiencia",
+          title: "Desde Rust, Go, Ruby, TS o C++",
+          desc: "Puentes de modelo mental lado a lado, matriz de modismos y los 6 tropiezos para evitar fricción el día uno.",
+          cta: "Traducir mis hábitos →",
+          href: "#guide/coming-from-other-languages"
+        },
+        {
+          eyebrow: "Referencia de API",
+          title: "Explorar los 67 Módulos de std/",
+          desc: "Navega los 12 dominios: núcleo `no_alloc`, colecciones, criptografía, HTTP/TLS, SQLite, SIMD y kernels `std.ml`.",
+          cta: "Abrir explorador std/ →",
+          href: "#stdlib"
+        }
+      ],
       homePipelineTitle: "Cómo tus pruebas formales aceleran LLVM 23",
       roadmapTitle: "Ruta de Aprendizaje Interactiva",
       roadmapSubtitle: "Avanza paso a paso, resuelve mini-retos y guarda tu progreso localmente en el navegador.",
       roadmapBadge: function (done, total, pct) { return done + "/" + total + " completados (" + pct + "%)"; },
+      roadmapFilterAll: "Todos",
+      roadmapFilterBeginner: "Básico",
+      roadmapFilterIntermediate: "Intermedio",
+      roadmapFilterAdvanced: "Avanzado",
       chapterCardNum: function (n) { return "CAPÍTULO " + String(n || "").padStart(2, "0"); },
       chapterDoneBadge: "✓ Completado",
       chapterDefaultLevel: "Guía",
@@ -520,8 +604,8 @@
       tagline:
         "Deterministic MVS memory safety without GC or <'a>, native LLVM 23 compilation, and a built-in mathematical contract verifier.",
       stats: [
-        { value: "65", label: "std/ Modules" },
-        { value: "319+", label: "Native Theorems" },
+        { value: "67", label: "std/ Modules" },
+        { value: "350+", label: "Native Theorems" },
         { value: "0 GC", label: "MVS + RAII" },
         { value: "LLVM 23", label: "6 Targets" }
       ]
@@ -573,6 +657,7 @@
       preset: "all",
       stageIdx: 0
     },
+    roadmapLevel: "all",
     search: {
       open: false,
       query: "",
@@ -847,9 +932,16 @@
     html += '<span class="code-title">' + renderInlineMarkdown(title, { noLinks: true }) + "</span>";
     html += '<span class="code-lang-tag">' + escapeHtml(langLabel) + "</span>";
     html += "</div>";
+    html += '<div class="code-header-right">';
+    if (opts.verify) {
+      html += '<span class="code-status-badge code-status-verified" title="' + escapeHtml(t.codeBadgeVerifiedTitle) + '">' + escapeHtml(t.codeBadgeVerified) + "</span>";
+    } else if (opts.doctest) {
+      html += '<span class="code-status-badge code-status-tested" title="' + escapeHtml(t.codeBadgeTestedTitle) + '">' + escapeHtml(t.codeBadgeTested) + "</span>";
+    }
     html += '<button type="button" class="copy-btn" data-copy="' + encodeCopyPayload(opts.code) + '">';
     html += '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
     html += "<span>" + escapeHtml(t.copy) + "</span></button>";
+    html += "</div>";
     html += "</div>";
     html += '<pre class="code-pre"><code>' + highlighted + "</code></pre>";
     if (opts.caption) {
@@ -997,7 +1089,9 @@
           lang: tab.lang || "dm",
           title: tab.title || tab.label || "",
           code: tab.code,
-          caption: tab.caption
+          caption: tab.caption,
+          doctest: tab.doctest,
+          verify: tab.verify
         });
       }
       html += "</div>";
@@ -1114,7 +1208,7 @@
       ? guide.parts
       : [{ id: "__all__", title: t.navGuide }];
     var chapters = guide.chapters || [];
-    var modCount = (stdlib.modules && stdlib.modules.length) || 65;
+    var modCount = (stdlib.modules && stdlib.modules.length) || 67;
 
     var html = '<aside class="sidebar' + (state.drawerOpen ? " open" : "") + '" id="site-sidebar" aria-label="' + escapeHtml(t.sidebarAria) + '">';
     html += '<div class="sidebar-progress">';
@@ -1181,87 +1275,30 @@
     return chapters[0] || null;
   }
 
-  function renderHomeView() {
+  function getChapterLevelBucket(ch) {
+    var norm = normalizeText((ch && ch.level) || "");
+    if (norm === "beginner" || norm === "basico" || norm === "principiante") return "beginner";
+    if (norm === "intermediate" || norm === "intermedio") return "intermediate";
+    if (norm === "advanced" || norm === "avanzado") return "advanced";
+    return "intermediate";
+  }
+
+  function renderRoadmapChaptersHtml() {
     var t = ui();
     var guide = getGuide();
-    var stdlib = getStdlib();
-    var meta = guide.meta || FALLBACK_GUIDE.meta;
-    var stats = Array.isArray(meta.stats) && meta.stats.length ? meta.stats : FALLBACK_GUIDE.meta.stats;
-    var nextCh = getNextChapterForUser();
-    var prog = getProgressStats();
-    var ctaLabel = prog.done > 0 && nextCh
-      ? t.heroCtaContinue(nextCh.number || "")
-      : t.heroCtaStart;
-    var ctaHref = nextCh ? "#guide/" + encodeURIComponent(nextCh.slug) : "#guide";
-
-    var heroSnippet = [
-      t.heroSnippetComment,
-      "type PositiveU64 = UInt64 where self > 0",
-      "",
-      "verified total def transfer!(",
-      "  mut from: Account,",
-      "  mut to: Account,",
-      "  amount: PositiveU64",
-      ") -> res: Result[Unit, TransferError]",
-      "  ensures match res",
-      "    when Ok(_)",
-      "      from.balance + to.balance ==",
-      "        old(from.balance) + old(to.balance)",
-      "    when Err(_)",
-      "      from == old(from) && to == old(to)",
-      "  end",
-      "",
-      "  return Err(TransferError::InsufficientFunds) if from.balance < amount",
-      "  from.balance -= amount",
-      "  to.balance   += amount",
-      "  Ok(Unit)",
-      "end"
-    ].join("\n");
-
-    var html = '<div class="wide-layout">';
-    if (!hasRealDataForLang(state.lang)) {
-      html += '<div class="fallback-banner">' + t.fallbackBannerHtml + "</div>";
-    }
-
-    html += '<section class="hero-grid">';
-    html += "<div>";
-    html += '<div class="hero-eyebrow"><span>◆</span><span>' + escapeHtml(t.heroEyebrow) + "</span></div>";
-    html += '<h1 class="hero-title">' + t.heroTitleHtml + "</h1>";
-    html += '<p class="hero-lead">' + renderInlineMarkdown(meta.tagline || FALLBACK_GUIDE.meta.tagline) + "</p>";
-    html += '<div class="hero-ctas">';
-    html += '<a href="' + ctaHref + '" class="btn btn-primary">' + escapeHtml(ctaLabel) + "</a>";
-    html += '<a href="#stdlib" class="btn btn-secondary">' + escapeHtml(t.heroCtaStdlib(stdlib.modules ? stdlib.modules.length : 65)) + "</a>";
-    html += '<a href="#cli" class="btn btn-secondary">' + escapeHtml(t.heroCtaCli) + "</a>";
-    html += "</div>";
-    html += "</div>";
-    html += "<div>" + renderCodeBlock({
-      lang: "dm",
-      title: "examples/02_verified_ledger.dm",
-      code: heroSnippet,
-      caption: t.heroSnippetCaption
-    }) + "</div>";
-    html += "</section>";
-
-    html += '<section class="stats-strip">';
-    stats.forEach(function (st) {
-      html += '<div class="stat-card"><div class="stat-value">' + escapeHtml(st.value) + '</div><div class="stat-label">' + escapeHtml(st.label) + "</div></div>";
-    });
-    html += "</section>";
-
-    html += renderPipelineWidget(t.homePipelineTitle);
-
-    html += '<div class="section-heading">';
-    html += "<div><h2>" + escapeHtml(t.roadmapTitle) + "</h2><p>" + escapeHtml(t.roadmapSubtitle) + "</p></div>";
-    html += '<span class="badge badge-emerald">' + escapeHtml(t.roadmapBadge(prog.done, prog.total, prog.pct)) + "</span>";
-    html += "</div>";
-
     var parts = Array.isArray(guide.parts) && guide.parts.length
       ? guide.parts
       : [{ id: "__all__", title: t.navGuide }];
     var chapters = guide.chapters || [];
+    var levelFilter = state.roadmapLevel || "all";
+    var html = "";
+
     parts.forEach(function (part) {
       var list = chapters.filter(function (c) {
-        return part.id === "__all__" || c.part === part.id;
+        var inPart = part.id === "__all__" || c.part === part.id;
+        if (!inPart) return false;
+        if (levelFilter === "all") return true;
+        return getChapterLevelBucket(c) === levelFilter;
       });
       if (!list.length) return;
       html += '<div class="roadmap-part">';
@@ -1288,6 +1325,191 @@
       });
       html += "</section></div>";
     });
+
+    return html;
+  }
+
+  function renderHomeView() {
+    var t = ui();
+    var guide = getGuide();
+    var stdlib = getStdlib();
+    var meta = guide.meta || FALLBACK_GUIDE.meta;
+    var stats = Array.isArray(meta.stats) && meta.stats.length ? meta.stats : FALLBACK_GUIDE.meta.stats;
+    var nextCh = getNextChapterForUser();
+    var prog = getProgressStats();
+    var ctaLabel = prog.done > 0 && nextCh
+      ? t.heroCtaContinue(nextCh.number || "")
+      : t.heroCtaStart;
+    var ctaHref = nextCh ? "#guide/" + encodeURIComponent(nextCh.slug) : "#guide";
+
+    var heroEverydayCode = [
+      "struct Server",
+      "  host: String",
+      "  port: Int64",
+      "end",
+      "",
+      "def main",
+      "  base = Server.new(host: \"localhost\", port: 8080)",
+      "  prod = base with { port: 443 }",
+      "  { host, port } = prod",
+      "  scores = [72, 95, 88, 100]",
+      "  top = scores.select { it >= 85 }.map { it + 5 }",
+      "  puts \"#{host}:#{port} (top=#{top.size})\"",
+      "end"
+    ].join("\n");
+
+    var heroMvsCode = [
+      "def append_line!(mut buf: String, line: StrView)",
+      "  buf << line << \"\\n\"",
+      "end",
+      "",
+      "def main",
+      "  # Deterministic LIFO cleanup, 0 GC pauses, 0 <'a>",
+      "  defer { puts \"scope closed cleanly\" }",
+      "  log = String.with_capacity(64)",
+      "  append_line!(mut log, \"ready\")",
+      "  copy = log.clone   # O(1) ARC clone, COW on mutate",
+      "  puts copy",
+      "end"
+    ].join("\n");
+
+    var heroProofsCode = [
+      "type PositiveU64 = UInt64 where self > 0",
+      "",
+      "verified total def transfer!(",
+      "  mut from: Account, mut to: Account, amount: PositiveU64",
+      ") -> res: Result[Unit, TransferError]",
+      "  ensures match res",
+      "    when Ok(_)  then from.balance.to_int + to.balance.to_int ==",
+      "                       old(from.balance).to_int + old(to.balance).to_int",
+      "    when Err(_) then from == old(from) && to == old(to)",
+      "  end",
+      "  return Err(TransferError::InsufficientFunds) if from.balance < amount",
+      "  new_to = to.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)",
+      "  from.balance -= amount; to.balance = new_to; Ok(Unit)",
+      "end"
+    ].join("\n");
+
+    var heroGpuCode = [
+      "verified gpu kernel def saxpy(",
+      "  a: Float32, x: GpuSlice[Float32], mut y: GpuSlice[Float32], n: Int64",
+      ")",
+      "  requires n >= 0 && x.len >= n && y.len >= n",
+      "",
+      "  i = gpu.global_id_x",
+      "  if i < n",
+      "    fast_math do",
+      "      y[i] = a * x[i] + y[i]",
+      "    end",
+      "  end",
+      "end"
+    ].join("\n");
+
+    var heroTabsBlock = {
+      type: "tabs",
+      title: t.heroTabsTitle,
+      tabs: [
+        {
+          label: t.heroTabEveryday,
+          lang: "dm",
+          title: "everyday.dm",
+          doctest: true,
+          code: heroEverydayCode,
+          caption: t.heroTabEverydayCaption
+        },
+        {
+          label: t.heroTabMvs,
+          lang: "dm",
+          title: "mvs_raii.dm",
+          doctest: true,
+          code: heroMvsCode,
+          caption: t.heroTabMvsCaption
+        },
+        {
+          label: t.heroTabProofs,
+          lang: "dm",
+          title: "examples/02_verified_ledger.dm",
+          verify: true,
+          code: heroProofsCode,
+          caption: t.heroTabProofsCaption
+        },
+        {
+          label: t.heroTabGpu,
+          lang: "dm",
+          title: "saxpy_kernel.dm",
+          verify: true,
+          code: heroGpuCode,
+          caption: t.heroTabGpuCaption
+        }
+      ]
+    };
+
+    var html = '<div class="wide-layout">';
+    if (!hasRealDataForLang(state.lang)) {
+      html += '<div class="fallback-banner">' + t.fallbackBannerHtml + "</div>";
+    }
+
+    html += '<section class="hero-grid">';
+    html += "<div>";
+    html += '<div class="hero-eyebrow"><span>◆</span><span>' + escapeHtml(t.heroEyebrow) + "</span></div>";
+    html += '<h1 class="hero-title">' + t.heroTitleHtml + "</h1>";
+    html += '<p class="hero-lead">' + renderInlineMarkdown(meta.tagline || FALLBACK_GUIDE.meta.tagline) + "</p>";
+    html += '<div class="hero-ctas">';
+    html += '<a href="' + ctaHref + '" class="btn btn-primary">' + escapeHtml(ctaLabel) + "</a>";
+    html += '<a href="#stdlib" class="btn btn-secondary">' + escapeHtml(t.heroCtaStdlib(stdlib.modules ? stdlib.modules.length : 67)) + "</a>";
+    html += '<a href="#cli" class="btn btn-secondary">' + escapeHtml(t.heroCtaCli) + "</a>";
+    html += "</div>";
+    html += "</div>";
+    html += '<div class="hero-code-tabs">' + renderCodeTabs(heroTabsBlock) + "</div>";
+    html += "</section>";
+
+    html += '<section class="stats-strip">';
+    stats.forEach(function (st) {
+      html += '<div class="stat-card"><div class="stat-value">' + escapeHtml(st.value) + '</div><div class="stat-label">' + escapeHtml(st.label) + "</div></div>";
+    });
+    html += "</section>";
+
+    html += '<section class="start-strip" aria-label="' + escapeHtml(t.startStripTitle) + '">';
+    html += '<h2 class="start-strip-heading">' + escapeHtml(t.startStripTitle) + "</h2>";
+    html += '<div class="start-strip-grid">';
+    (t.startCards || []).forEach(function (card) {
+      html += '<a href="' + escapeHtml(card.href) + '" class="start-card">';
+      html += '<span class="start-card-eyebrow">' + escapeHtml(card.eyebrow) + "</span>";
+      html += '<h3 class="start-card-title">' + escapeHtml(card.title) + "</h3>";
+      html += '<p class="start-card-desc">' + renderInlineMarkdown(card.desc, { noLinks: true }) + "</p>";
+      html += '<span class="start-card-cta">' + escapeHtml(card.cta) + "</span>";
+      html += "</a>";
+    });
+    html += "</div></section>";
+
+    html += renderPipelineWidget(t.homePipelineTitle);
+
+    var chapters = guide.chapters || [];
+    var levelCounts = { all: chapters.length, beginner: 0, intermediate: 0, advanced: 0 };
+    chapters.forEach(function (c) {
+      var b = getChapterLevelBucket(c);
+      if (levelCounts[b] != null) levelCounts[b]++;
+    });
+    var levelPills = [
+      { id: "all", label: t.roadmapFilterAll, count: levelCounts.all },
+      { id: "beginner", label: t.roadmapFilterBeginner, count: levelCounts.beginner },
+      { id: "intermediate", label: t.roadmapFilterIntermediate, count: levelCounts.intermediate },
+      { id: "advanced", label: t.roadmapFilterAdvanced, count: levelCounts.advanced }
+    ];
+
+    html += '<div class="section-heading">';
+    html += "<div><h2>" + escapeHtml(t.roadmapTitle) + "</h2><p>" + escapeHtml(t.roadmapSubtitle) + "</p></div>";
+    html += '<span class="badge badge-emerald">' + escapeHtml(t.roadmapBadge(prog.done, prog.total, prog.pct)) + "</span>";
+    html += "</div>";
+
+    html += '<div class="roadmap-filter-pills" role="group" aria-label="' + escapeHtml(t.roadmapTitle) + '">';
+    levelPills.forEach(function (pill) {
+      var isAct = (state.roadmapLevel || "all") === pill.id;
+      html += '<button type="button" class="domain-pill' + (isAct ? " active" : "") + '" data-roadmap-level="' + pill.id + '" aria-pressed="' + (isAct ? "true" : "false") + '">' + escapeHtml(pill.label) + ' <span class="domain-count">' + pill.count + "</span></button>";
+    });
+    html += "</div>";
+
+    html += '<div id="roadmap-chapters-host">' + renderRoadmapChaptersHtml() + "</div>";
 
     html += "</div>";
     html += '<div class="mobile-only-sidebar">' + renderSidebarHtml("") + "</div>";
@@ -1589,7 +1811,7 @@
 
     var html = '<aside class="sidebar stdlib-sidebar' + (state.drawerOpen ? " open" : "") + '" id="site-sidebar" aria-label="' + escapeHtml(t.sidebarStdlibLabel) + '">';
     html += '<div class="std-sidebar-controls">';
-    html += '<a href="#stdlib" class="sidebar-item' + (!activeModName ? " active" : "") + '" style="margin-bottom:4px"><span class="sidebar-num">65</span><span class="sidebar-label">' + escapeHtml(t.stdlibHeading) + "</span></a>";
+    html += '<a href="#stdlib" class="sidebar-item' + (!activeModName ? " active" : "") + '" style="margin-bottom:4px"><span class="sidebar-num">' + ((stdlib.modules && stdlib.modules.length) || 67) + '</span><span class="sidebar-label">' + escapeHtml(t.stdlibHeading) + "</span></a>";
     html += '<input type="search" id="stdlib-sidebar-search" class="std-sidebar-search" value="' + escapeHtml(state.stdlibFilter.query) + '" placeholder="' + escapeHtml(t.stdlibSearchPlaceholder) + '">';
     html += '<div class="std-sidebar-toggles">';
     html += '<button type="button" class="std-mini-toggle' + (state.stdlibFilter.onlyNoAlloc ? " active" : "") + '" data-std-toggle="noalloc">' + escapeHtml(t.stdlibOnlyNoAlloc) + "</button>";
@@ -2508,6 +2730,19 @@
         if (rootEl) {
           rootEl.outerHTML = renderPipelineWidget(rootEl.getAttribute("data-pipeline-title") || undefined);
         }
+        return;
+      }
+
+      var roadmapPill = target.closest("[data-roadmap-level]");
+      if (roadmapPill) {
+        state.roadmapLevel = roadmapPill.getAttribute("data-roadmap-level") || "all";
+        document.querySelectorAll("[data-roadmap-level]").forEach(function (el) {
+          var isAct = el.getAttribute("data-roadmap-level") === state.roadmapLevel;
+          el.classList.toggle("active", isAct);
+          el.setAttribute("aria-pressed", isAct ? "true" : "false");
+        });
+        var rmHost = document.getElementById("roadmap-chapters-host");
+        if (rmHost) rmHost.innerHTML = renderRoadmapChaptersHtml();
         return;
       }
 

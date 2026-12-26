@@ -141,14 +141,65 @@ window.DEMANTOID_BLOCK3_ES = [
           },
           {
             type: "p",
-            text: "Observa cómo cada llamada se lee como documentación: `transfer!(mut alice, mut bob, 150)` muta visiblemente ambas cuentas, `close_account(take alice)` consume visiblemente `alice` y `apply_fee(uses(@fee_bps), mut amt)` demuestra que `@fee_bps` es disjunto de `@balances`:"
+            text: "Observa cómo cada llamada se lee como documentación: `transfer!(mut alice, mut bob, 150)` muta visiblemente ambas cuentas, `close_account(take alice)` consume visiblemente `alice`, y `apply_fee!(mut @balances)` toma prestado `@fee_bps` en solo lectura mediante `uses(@fee_bps)` mientras muta el campo disjunto `@balances`:"
           },
           {
             type: "code",
             lang: "dm",
             title: "mvs_modes_demo.dm",
             doctest: true,
-            code: "module MvsModesDemo\n\nstruct Account\n  owner: String\n  balance: Int64\nend\n\nstruct Ledger\n  fee_bps: Int64\n  balances: Array[Int64]\nend\n\nimpl Ledger\n  # Préstamo parcial de campo: solo lee `@fee_bps`, disjunto de `@balances`\n  pub def apply_fee(uses(@fee_bps), mut amount: Int64)\n    amount = amount - (amount * @fee_bps) / 10_000\n  end\n\n  pub def settle_all!\n    n = @balances.size.to_i64\n    for i in 0...n\n      amt = @balances[i]\n      apply_fee(mut amt)\n      @balances[i] = amt\n    end\n  end\nend\n\n# Préstamos mutables exclusivos -> LLVM `noalias`\ndef transfer!(mut src: Account, mut dst: Account, amount: Int64) -> Bool\n  return false if amount <= 0 || src.balance < amount\n  src.balance -= amount\n  dst.balance += amount\n  true\nend\n\n# Transferencia de propiedad (`take`): el llamador ya no puede usar `acc`\ndef close_account(take acc: Account) -> Int64\n  acc.balance\nend\n\ndef main -> Int64\n  mut alice = Account.new(owner: \"Alice\".to_string, balance: 500)\n  mut bob   = Account.new(owner: \"Bob\".to_string,   balance: 200)\n\n  ok = transfer!(mut alice, mut bob, 150)\n  assert ok && alice.balance == 350 && bob.balance == 350\n\n  mut ledger = Ledger.new(fee_bps: 100, balances: [10_000, 20_000])\n  ledger.settle_all!\n  assert ledger.balances[0] == 9_900\n\n  final_bal = close_account(take alice)\n  puts \"Closed Alice (#{final_bal}), Bob=#{bob.balance}\"\n  0\nend"
+            code: "module MvsModesDemo\n\nstruct Account\n  owner: String\n  balance: Int64\nend\n\nstruct Ledger\n  fee_bps: Int64\n  balances: Array[Int64]\nend\n\nimpl Ledger\n  # Préstamo parcial de campo: solo lee `@fee_bps`, disjunto de `@balances`\n  pub def apply_fee!(uses(@fee_bps), mut target: Array[Int64])\n    n = target.size.to_i64\n    for i in 0...n\n      amt = target[i]\n      target[i] = amt - (amt * @fee_bps) / 10_000\n    end\n  end\n\n  pub def settle_all!\n    # Presta `@fee_bps` en solo lectura mientras muta el campo disjunto `@balances`\n    apply_fee!(mut @balances)\n  end\nend\n\n# Préstamos mutables exclusivos -> LLVM `noalias`\ndef transfer!(mut src: Account, mut dst: Account, amount: Int64) -> Bool\n  return false if amount <= 0 || src.balance < amount\n  src.balance -= amount\n  dst.balance += amount\n  true\nend\n\n# Transferencia de propiedad (`take`): el llamador ya no puede usar `acc`\ndef close_account(take acc: Account) -> Int64\n  acc.balance\nend\n\ndef main -> Int64\n  # Las variables locales son mutables por defecto; `mut` solo se exige en parámetros y llamadas\n  alice = Account.new(owner: \"Alice\".to_string, balance: 500)\n  bob   = Account.new(owner: \"Bob\".to_string,   balance: 200)\n\n  ok = transfer!(mut alice, mut bob, 150)\n  assert ok && alice.balance == 350 && bob.balance == 350\n\n  ledger = Ledger.new(fee_bps: 100, balances: [10_000, 20_000])\n  ledger.settle_all!\n  assert ledger.balances[0] == 9_900 && ledger.balances[1] == 19_800\n\n  final_bal = close_account(take alice)\n  puts \"Closed Alice (#{final_bal}), Bob=#{bob.balance}\"\n  0\nend"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "`mut` en Locales vs `mut` en Parámetros",
+            text: "Las variables locales (`alice = Account.new(...)`) son **mutables por defecto**—escribir `mut` en una local es opcional y `dm fix` lo elimina automáticamente. En cambio, **los parámetros de función son préstamos inmutables por defecto** (`M0002` / `M0003`): para mutar un parámetro in-place debes escribir `mut` tanto en la firma (`def edit!(mut x: T)`) como en la llamada (`edit!(mut val)`), garantizando exclusividad (`noalias`)."
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 3.1.3 Hoja de Referencia Diaria y Taxonomía de Valores en 3 Categorías
+      // -----------------------------------------------------------------------
+      {
+        id: "value-taxonomy-cheat-sheet",
+        title: "Hoja de Referencia Diaria y Taxonomía de Valores en 3 Categorías",
+        blocks: [
+          {
+            type: "p",
+            text: "Todo valor en Demantoid pertenece exactamente a una de **3 categorías de propiedad**. Saber en qué categoría cae un tipo te dice de inmediato si asignar copia, clona o mueve—y cuándo `take` evita una reserva O(N):"
+          },
+          {
+            type: "table",
+            caption: "La taxonomía de valores en 3 categorías de Demantoid",
+            headers: ["Categoría", "Tipos", "Asignación / Push / Construcción (`b = a`, `arr.push!(a)`, `S.new(f: a)`)", "Semántica de `take a` / `return`"],
+            rows: [
+              [
+                "**1. `Copy`** *(stack/registros)*",
+                "Escalares (`Int8..128`, `UInt8..128`, `Float16/32/64`, `Bool`, `Char`), `Handle[T]`, `StrView`, `Bytes`, `RawPtr`, `struct`s POD",
+                "**Copia bit a bit** (0 reservas en heap); `a` sigue siendo válido.",
+                "Siempre copia bit a bit trivial (0 heap)."
+              ],
+              [
+                "**2. Propietario Clonable** *(RAII)*",
+                "`String` (**COW O(1) + SSO 23B**), `Array[T]` (**copia profunda O(N) — ¡NO es COW!**), `Map[K, V]`, `Set[T]`, `struct`s normales que los contengan",
+                "**Clona `a` implícitamente** (`a` sigue siendo válido). Clonar `String` es un incremento atómico O(1); clonar `Array[T]`/`Map`/`Set` reserva y copia todos los elementos.",
+                "`take a` realiza un **movimiento 0-copia** (`M0001` si se reutiliza). `return local` es un **movimiento 0-copia**; `return param` / `return @campo` clona."
+              ],
+              [
+                "**3. Recursos Solo-Movimiento**",
+                "`struct` con `impl Drop`, `Pool[T]`, `DmRegion`, `File`, handles FFI (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`)",
+                "**Siempre movidos**, nunca clonados implícitamente (`M0001` al reutilizar, `M0006` si se mueve desde un parámetro prestado o `@campo`).",
+                "Un único dueño determinista; `drop!` corre exactamente una vez."
+              ]
+            ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Trampa de Rendimiento #1: `String` es COW O(1), `Array[T]` es Copia Profunda O(N)",
+            text: "`String` usa Copy-on-Write (COW) + SSO de 23 bytes, por lo que clonar un `String` cuesta O(1). **`Array[T]` tiene propietario único y NO es COW**—pasar o guardar un `Array[T]` sin `take` ejecuta una **copia profunda O(N)** de todo el buffer. Usa siempre `take` al transferir un `Array[T]` local a un struct o colección:<br>• `User.new(tags: tags)` → **clonado profundo O(N)** (`tags` sigue válido)<br>• `User.new(tags: take tags)` → **movimiento zero-copy O(1)** (`tags` queda movido; reutilizarlo dispara `M0001`)"
           }
         ]
       },
@@ -176,6 +227,20 @@ window.DEMANTOID_BLOCK3_ES = [
             rightTitle: "Salida real de `dm check`",
             rightLang: "text",
             rightCode: "$ dm check err_layer1.dm\nerror: cannot mutate `@balance`: declared read-only in `uses(...)`; use `uses(mut @balance)`\n  --> err_layer1.dm:10:5\n   |\n 10|     @balance = 99\n   |     ^^^^^^^^\nerror: cannot pass immutable parameter `v` as `mut` (MVS rule: declare parameter as `mut v`)\n  --> err_layer1.dm:19:11\n   |\n 19|   rename!(mut v.name)\n   |           ^^^^^^^^^^\nerror: cannot pass `mut v1` more than once in the same call (mutable aliasing violates MVS exclusive mutability)\n  --> err_layer1.dm:31:21\n   |\n 31|   transfer!(mut v1, mut v1)\n   |                     ^^^^^^\nerror: use of moved value `v1` (ownership was already transferred via `take`)\n  --> err_layer1.dm:33:8\n   |\n 33|   puts v1.name\n   |        ^^"
+          },
+          {
+            type: "table",
+            caption: "Referencia rápida de diagnósticos MVS (`M0001`–`M0006` y `M0010`)",
+            headers: ["Código", "Violación", "Cómo Corregirlo"],
+            rows: [
+              ["`M0001`", "Uso de un valor movido (tras `take`, mover un recurso `Drop` o `s.spawn(take x)`).", "No reutilices la variable tras moverla, o haz `.clone` antes de transferirla si necesitas una copia."],
+              ["`M0002`", "Mutar un parámetro inmutable o un campo `uses(@campo)` de solo lectura.", "Declara el parámetro `mut x: T` o cambia `uses(@f)` a `uses(mut @f)`."],
+              ["`M0003`", "Pasar un parámetro inmutable (o un campo proyectado `mut v.name`) como `mut`.", "Declara el parámetro contenedor como `mut v: T` (o trabaja sobre una copia local)."],
+              ["`M0004`", "Aliasing mutable en la misma llamada (`mut a, mut a`, `mut a` + lectura de `a`, o `mut a` + `take a`).", "Separa en dos sentencias o pasa un valor/clon independiente."],
+              ["`M0005`", "Escape de vista de 2ª clase: guardar `StrView`/`Bytes`/`Slice[T]`/`view struct` en un `struct` normal o retornar una vista de una local destruida.", "Guarda `String`/offsets/`Handle[T]`, marca el struct como `view struct` o toma prestado de un parámetro ([Cap. 3.2](#guide/second-class-views))."],
+              ["`M0006`", "Mover un recurso `Drop` solo-movimiento fuera de un parámetro prestado o de `@campo`.", "Recibe el parámetro como `take x: T`, préstalo o extráelo mediante `Option`."],
+              ["`M0010`", "Violación MVS concurrente en `task_scope`: mutar una local externa no-sync dentro de `s.spawn` o mutar una local en el padre mientras la lee una tarea activa.", "Transfiere propiedad con `s.spawn(take x) do |mut x|`, espera a que termine `task_scope` o sincroniza con `Locked[T]` / `Atomic*` / `Channel[T]` ([Cap. 4.1](#guide/concurrency-task-scope))."]
+            ]
           }
         ]
       },
@@ -368,6 +433,48 @@ window.DEMANTOID_BLOCK3_ES = [
           {
             type: "p",
             text: "Dado que `String` coacciona automáticamente a `StrView` en los puntos de llamada (y los métodos `extend StrView` también se despachan automáticamente sobre `String`), casi siempre conviene aceptar `StrView` o `Bytes` en funciones de solo lectura. Quien llama puede pasar literales (`.rodata`), `String`s propietarios o slices `raw[a...b]` indistintamente sin ninguna ceremonia."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "`view def` vs `def` normal retornando `StrView` / `view struct`",
+            text: "Un `def` normal que retorna `StrView`, `Bytes`, `Slice[T]` o un `view struct` ya aplica la Regla MVS 2 automáticamente (prohibiendo el escape de vistas locales con `M0005`). Añadir el modificador `view def` es un contrato explícito y autodocumentado en la firma que indica que el valor retornado es un préstamo zero-copy ligado a sus entradas."
+          },
+          {
+            type: "p",
+            text: "Dos garantías del compilador hacen que retornar vistas sea trivial y sin ninguna reserva: (1) retornar `StrView` directamente desde `@campo` (`def host_view -> StrView = @host`) presta directamente del campo del receptor sin copiar a un slot SSO local (sin punteros colgantes incluso en `-O0`), y (2) las expresiones `if`/`match` que mezclan ramas de `String` propietario y `StrView` amplían automáticamente el tipo a `StrView` con **0 reservas en heap**:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "view_return_and_widen.dm",
+            doctest: true,
+            code: "module ViewReturnAndWiden\n\nstruct Endpoint\n  host: String\n  fallback: String\nend\n\nimpl Endpoint\n  # Retorna `StrView` directo desde `@host` (presta del campo receptor, 0 copias, sin SSO colgante)\n  pub view def host_view -> StrView = @host\n\n  # Ramas mixtas de `String` propietario (`@host`) y `StrView` (`\"localhost\"`)\n  # se amplían automáticamente a `StrView` con 0 reservas en heap\n  pub def effective_host(use_local: Bool) -> StrView\n    if use_local\n      \"localhost\"\n    else\n      @host\n    end\n  end\nend\n\ndef pick_label(custom: String, use_default: Bool) -> StrView\n  # `match` / `if` con `String` + `StrView` amplía a `StrView` (0 alloc)\n  match use_default\n  when true  then \"default\"\n  when false then custom\n  end\nend\n\ndef main -> Int64\n  ep = Endpoint.new(host: \"api.demantoid.dev\".to_string, fallback: \"127.0.0.1\".to_string)\n  assert ep.host_view == \"api.demantoid.dev\"\n  assert ep.effective_host(true) == \"localhost\"\n  assert ep.effective_host(false) == \"api.demantoid.dev\"\n\n  custom = \"prod-eu-1\".to_string\n  assert pick_label(custom, false) == \"prod-eu-1\"\n  assert pick_label(custom, true) == \"default\"\n  puts \"host=#{ep.host_view} label=#{pick_label(custom, false)}\"\n  0\nend"
+          },
+          {
+            type: "table",
+            caption: "`Bytes` vs `Array[UInt8]` vs `FixedArray[UInt8, N]` — elección y conversiones",
+            headers: ["Tipo", "Almacenamiento y Propiedad", "¿`no_alloc`?", "Conversiones y Uso Típico"],
+            rows: [
+              [
+                "`Bytes`",
+                "Vista de 2ª clase `Copy` de 16 B `(ptr, len)` (solo lectura)",
+                "**Sí**",
+                "Toma prestado con `arr.as_bytes` o `str.as_bytes`; sub-slice con `b.slice(a, len)`; materializa copia propietaria con `b.to_array`."
+              ],
+              [
+                "`Array[UInt8]`",
+                "Buffer dinámico propietario en heap (dueño único, copia profunda O(N) salvo `take`)",
+                "No",
+                "Construye dinámicamente con `Array[UInt8].with_capacity(n)`, `.push!`, `.extend_bytes!(b)`, `.clear!`; presta zero-copy con `arr.as_bytes`."
+              ],
+              [
+                "`FixedArray[UInt8, N]`",
+                "Valor inline de `N` bytes en stack o dentro de un `struct` (0 heap)",
+                "**Sí**",
+                "Construye con `FixedArray.filled(0_u8)`; puntero crudo vía `.as_ptr` / `.as_mut_ptr`. Ideal para cabeceras de paquetes, ring buffers y claves criptográficas."
+              ]
+            ]
           }
         ]
       },
@@ -479,7 +586,7 @@ window.DEMANTOID_BLOCK3_ES = [
             type: "concept",
             why: "Servidores, motores gráficos y compiladores operan en fases discretas (una petición HTTP, un frame de render, una pasada de análisis) que reservan cientos de strings efímeros y los descartan todos a la vez. Hacer `malloc`/`free` individual fragmenta el heap y quema CPU en metadatos del asignador.",
             when: "Envuelve una fase acotada en `region do |arena| ... end` siempre que muchos strings temporales compartan exactamente el mismo tiempo de vida léxico y puedan liberarse de golpe en O(1).",
-            how: "`arena.alloc_string(...)` avanza un puntero lineal contiguo en O(1) con excelente localidad en caché L1/L2. Los strings de región llevan la etiqueta `DM_TAG_REGION` (sin cabecera ARC por objeto), y al salir del bloque `region`—incluso por `return` o `try`—toda la arena se reclama en O(1)."
+            how: "`arena.alloc_string(...)` avanza un puntero lineal contiguo en O(1) con excelente localidad en caché L1/L2. Actualmente `region do |arena| ... end` expone reserva de strings en arena (`arena.alloc_string` y `arena.used`). Los strings de región llevan la etiqueta `DM_TAG_REGION` (sin cabecera ARC por objeto), y al salir del bloque `region`—incluso por `return` o `try`—toda la arena se reclama en O(1)."
           },
           {
             type: "list",
@@ -489,6 +596,12 @@ window.DEMANTOID_BLOCK3_ES = [
               "**Telemetría en vivo:** `arena.used` devuelve el total exacto de bytes consumidos en la fase activa (`UInt64`), combinable con utilidades de `std.core.mem` como `mem.align16_up`.",
               "**Liberación masiva determinista O(1):** Al llegar a `end`, toda la arena se libera en un solo paso—cero bucles de `free()` individuales y cero pausas de GC."
             ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Nunca escapes un string `DM_TAG_REGION` fuera de su bloque `region`",
+            text: "Como `region` libera todo su slab en O(1) al llegar a `end`, un string `DM_TAG_REGION` **nunca** debe sobrevivir a su bloque `region`. Si un valor calculado dentro de la arena necesita retornarse o guardarse en un struct/colección exterior, promuévelo primero a un `String` propietario en heap con `.to_string` (o cópialo/desacóplalo) antes de salir del bloque."
           },
           {
             type: "code",
@@ -526,11 +639,17 @@ window.DEMANTOID_BLOCK3_ES = [
             rows: [
               ["`pool = Pool[T].new`", "O(1)", "Crea un pool generacional contiguo vacío (se libera automáticamente por RAII `Drop`)."],
               ["`h = pool.insert!(val)`", "O(1) amortizado", "Guarda `val` (reutilizando ranuras libres) y devuelve un `Handle[T]` `Copy` de 8 bytes."],
-              ["`pool[h]` / `pool[h].campo = ...`", "O(1)", "Lectura o mutación directa in-place verificada por generación."],
+              ["`pool[h]` / `pool[h].campo = ...`", "O(1)", "Lectura o mutación directa in-place verificada por generación (**aborta inmediatamente si el handle es obsoleto o inválido**)."],
+              ["`pool.contains?(h)` / consulta segura `Option` (`pool.get(h)`)", "O(1)", "Comprueba ocupación de `h.idx` Y `slot.gen == h.gen` sin abortar. Protege `pool[h]` con `pool.contains?(h)` cuando el handle pueda estar obsoleto (o usa `FixedPool64.get(idx) -> Option[Int64]` en `std.core.mem`)."],
               ["`pool.remove!(h) -> Bool`", "O(1)", "Destruye el nodo, añade la ranura a la lista libre e incrementa su generación."],
-              ["`pool.contains?(h) -> Bool`", "O(1)", "Retorna `true` si y solo si `h.idx` está ocupado Y `slot.gen == h.gen` (detecta handles obsoletos)."],
               ["`h.idx`, `h.gen`, `pool.size`", "O(1)", "Inspecciona el índice de 32 bits, la generación de 32 bits y el conteo de nodos activos."]
             ]
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Consulta segura con `Option` vs `pool[h]`",
+            text: "Indexar `pool[h]` afirma que `h` sigue vivo y **aborta** ante un handle obsoleto o fuera de rango—ideal cuando tu algoritmo garantiza el invariante del grafo. Si un handle pudo haberse eliminado en otro punto, comprueba antes `pool.contains?(h)` (devolviendo `Option[T]` con `if pool.contains?(h) then Some(pool[h]) else None end`, o `.get(idx)` en `std.core.mem.FixedPool64`) en lugar de indexar a ciegas."
           },
           {
             type: "code",
@@ -543,7 +662,7 @@ window.DEMANTOID_BLOCK3_ES = [
       },
 
       // -----------------------------------------------------------------------
-      // 3.3.3 Compartición Inmutable Acíclica con Shared[T]
+      // 3.3.3 Compartición Inmutable Acíclica con Shared[T] (Roadmap y Patrones Actuales)
       // -----------------------------------------------------------------------
       {
         id: "shared-acyclic-rc",
@@ -551,27 +670,28 @@ window.DEMANTOID_BLOCK3_ES = [
         blocks: [
           {
             type: "concept",
-            why: "A veces una instantánea inmutable de configuración, una tabla de rutas o un evento de telemetría debe entregarse a múltiples lectores o tareas desacopladas (como `audit_log` en `examples/01_http_mini_server.dm`) sin clonar el payload completo.",
-            when: "Envuelve valores inmutables de solo lectura en `Shared.new(val)` cuando la propiedad deba compartirse entre alcances independientes o tareas en segundo plano.",
-            how: "`Shared[T]` utiliza conteo de referencias atómico (ARC) para compartir en O(1) y destruir determinísticamente al caer el último handle. Como `Shared[T]` solo expone acceso **inmutable**, es imposible enlazar dos objetos `Shared[T]` en un ciclo mutable—garantizando liberación acíclica sin fugas."
+            why: "A veces una instantánea inmutable de configuración, una tabla de rutas o un evento de telemetría debe compartirse entre múltiples lectores o tareas en segundo plano sin clonar el payload completo.",
+            when: "`Shared[T]` forma parte del diseño acíclico-RC de Capa 4 de Demantoid para compartición inmutable entre múltiples dueños. Hoy en día, `Shared[T]` es reconocido por el verificador de tipos y figura en el **roadmap de codegen y runtime**.",
+            how: "Por diseño, `Shared[T]` expone únicamente acceso **inmutable** con conteo de referencias atómico (ARC), haciendo imposibles los ciclos mutables por construcción. Mientras se completa el soporte de codegen/runtime de `Shared[T]`, Demantoid ya ofrece tres alternativas zero-GC en producción para compartir datos entre workers de `task_scope`."
           },
           {
             type: "callout",
             kind: "info",
-            title: "¿Necesitas estado compartido *mutable* entre hilos?",
-            text: "`Shared[T]` es estrictamente para datos inmutables. Cuando varios hilos del SO deban mutar estado compartido de forma concurrente, usa las primitivas de Capa 5 en `std.sync.*`: `Locked[T]`, `Channel[T]`, `OnceCell[T]` o `AtomicI64` ([Cap. 4.1](#guide/concurrency-task-scope))."
+            title: "Estado Actual y Qué Usar Hoy Entre Workers de `task_scope`",
+            text: "`Shared[T]` está reconocido en el typechecker como parte del diseño de Capa 4 y está en el roadmap de codegen/runtime. Hoy, para compartir datos entre workers de `task_scope` ([Cap. 4.1](#guide/concurrency-task-scope)), utiliza:<br>1. **`String` COW O(1)** para instantáneas de texto inmutables (clonar incrementa un refcount atómico en O(1)),<br>2. **`s.spawn(take x) do |mut x| ... end`** para transferir propiedad de `Array[T]` o structs en O(1) sin copias a un worker, o<br>3. **`Locked[T].lock!`** (`std.sync.mutex`) para estado compartido mutable sincronizado sin exigir restricción `Clone`."
           },
           {
             type: "table",
-            caption: "Matriz rápida de decisión: eligiendo la capa MVS adecuada",
+            caption: "Matriz de decisión arquitectónica: eligiendo la estrategia de memoria adecuada",
             headers: ["Patrón / Requisito", "Usa Esta Primitiva", "Por qué"],
             rows: [
-              ["Structs por defecto, archivos, sockets, colecciones locales", "**Capa 1:** `T`, `mut T`, `take T`, `impl Drop`", "Costo cero, LLVM `noalias`, RAII LIFO determinista."],
-              ["Parsing zero-copy, slicing, parámetros string de solo lectura", "**Capa 2:** `StrView`, `Bytes`, `view struct`", "0 reservas en heap, 0 copias, 0 lifetimes `<'a>`."],
-              ["Muchos strings efímeros en una petición/frame/pasada", "**Capa 3:** `region do |arena|`", "Bump O(1) + liberación masiva O(1), cero fragmentación."],
-              ["Grafos, punteros al padre, ASTs, entidades ECS", "**Capa 4:** `Pool[T]` + `Handle[T]`", "Contiguo en caché, cero ciclos, checks generacionales O(1)."],
-              ["Configs/telemetría inmutables compartidas entre tareas", "**Capa 4:** `Shared[T]`", "Refcount atómico O(1), acíclico por construcción."],
-              ["Tiempo real estricto, IRQs, kernels, Wasm32", "**Bare-Metal:** `no_alloc` + `FixedArray`", "Prueba en compilación de 0 reservas en heap."]
+              ["Structs por defecto, archivos, sockets, colecciones locales", "**Capa 1 (MVS Normal):** `T`, `mut T`, `take T`, `impl Drop`", "Costo cero, LLVM `noalias`, RAII LIFO determinista."],
+              ["Parsing zero-copy, slicing, parámetros string de solo lectura", "**Capa 2 (Vistas):** `StrView`, `Bytes`, `view struct`", "0 reservas en heap, 0 copias, 0 lifetimes `<'a>`."],
+              ["Muchos strings efímeros en una petición/frame/pasada", "**Capa 3 (`region`):** `region do |arena|`", "Bump O(1) + liberación masiva O(1), cero fragmentación."],
+              ["Grafos, punteros al padre, ASTs, entidades ECS", "**Capa 4 (`Pool[T]`):** `Pool[T]` + `Handle[T]`", "Contiguo en caché, cero ciclos, checks generacionales O(1)."],
+              ["Árboles dinámicos JSON/TOML/YAML sin churn por nodo", "**Arena (`std.data.value`):** `ValueArena`", "Arena plana indexada en O(1) para documentos heterogéneos; se libera de una sola vez."],
+              ["Estado compartido entre hilos de `task_scope`", "**Capa 5 (`std.sync`):** `String` COW, `s.spawn(take x)`, `Locked[T].lock!`, `Channel[T]`", "Concurrencia multinúcleo libre de data races (`M0010`) hoy; `Shared[T]` ARC está en roadmap."],
+              ["Tiempo real estricto, IRQs, kernels, Wasm32", "**Bare-Metal (`no_alloc`):** `no_alloc` + `FixedArray`", "Prueba en compilación de 0 reservas en heap."]
             ]
           }
         ]
@@ -747,7 +867,7 @@ window.DEMANTOID_BLOCK3_ES = [
             type: "concept",
             why: "Ningún ajuste único del asignador sirve para toda carga: un CLI efímero o un contenedor con límite de memoria busca el mínimo RSS, un servidor analítico prefiere Transparent Huge Pages y cachés grandes, y un bucle de baja latencia o audio no tolera picos de minor page faults.",
             when: "Mantén el perfil `balanced` por defecto para aplicaciones generales, o pasa `--alloc-profile <perfil>` a `dm build` (o define `DM_ALLOC_PROFILE=<perfil>` en ejecución) según el presupuesto de memoria y latencia de tu despliegue.",
-            how: "DME (`crates/demantoid-rt`) es el asignador por slabs y segmentos de Demantoid escrito en Rust puro. El perfil elegido ajusta la caché de slices libres calientes, segmentos en caché, agresividad de decommit al SO, sugerencias de Huge Pages (`MADV_HUGEPAGE`) y pre-faulting de escritura (`MADV_POPULATE_WRITE`)."
+            how: "DME (`crates/demantoid-rt`) es el asignador por slabs y segmentos de Demantoid escrito en Rust puro, basado en **slabs por hilo sin locks (lock-free)**, **`AllocHint`s** de carga de trabajo y un **registro de segmentos radix de 2 bits en O(1) (`dme_owns_ptr`)** que distingue en una sola consulta la memoria de DME frente a los heaps de `libc` o librerías C. El perfil elegido ajusta la caché de slices libres calientes, segmentos en caché, agresividad de decommit al SO, sugerencias de Huge Pages (`MADV_HUGEPAGE`) y pre-faulting de escritura (`MADV_POPULATE_WRITE`)."
           },
           {
             type: "table",
@@ -787,8 +907,35 @@ window.DEMANTOID_BLOCK3_ES = [
           {
             type: "code",
             lang: "bash",
-            title: "Selección de perfil DME en compilación o ejecución",
-            code: "# Fija un perfil al compilar el binario\ndm build -O3 --alloc-profile low-footprint src/cli.dm -o bin/cli\ndm build -O3 --alloc-profile throughput    src/server.dm -o bin/server\ndm build -O3 --alloc-profile realtime      src/engine.dm -o bin/engine\n\n# O sobreescribe el perfil `balanced` en ejecución vía variable de entorno\nDM_ALLOC_PROFILE=low-footprint ./bin/app"
+            title: "Selección de perfil DME y activación de trampas de depuración FFI",
+            code: "# Fija un perfil al compilar el binario\ndm build -O3 --alloc-profile low-footprint src/cli.dm -o bin/cli\ndm build -O3 --alloc-profile throughput    src/server.dm -o bin/server\ndm build -O3 --alloc-profile realtime      src/engine.dm -o bin/engine\n\n# O sobreescribe el perfil `balanced` en ejecución vía variable de entorno\nDM_ALLOC_PROFILE=low-footprint ./bin/app\n\n# Activa cuarentena DME + comprobaciones `[DME FFI TRAP]` entre asignadores\nDM_ALLOC_DEBUG=1 ./bin/app\ndm test --ffi-debug"
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Aislamiento de Asignadores y `[DME FFI TRAP]` (`DM_ALLOC_DEBUG=1` / `--ffi-debug`)",
+            text: "La memoria de DME es completamente disjunta de `malloc`/`free` de `libc` y de heaps C de terceros (`sqlite3_free`, `OPENSSL_free`). Activar `DM_ALLOC_DEBUG=1` (o ejecutar `dm test --ffi-debug`) habilita cuarentena con envenenamiento de bloques liberados y validación O(1) con `dme_owns_ptr`—abortando de inmediato con `[DME FFI TRAP]` si memoria C externa se pasa a DME o viceversa. Consulta [Cap. 4.3 — C FFI y Auditoría](#guide/c-ffi-and-audit) para los envoltorios RAII (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`)."
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 3.4.5 Patrones de Bucles Calientes con Cero Reservas
+      // -----------------------------------------------------------------------
+      {
+        id: "zero-alloc-hot-loops",
+        title: "Patrones de Bucles Calientes con Cero Reservas",
+        blocks: [
+          {
+            type: "p",
+            text: "Incluso fuera de módulos `no_alloc`, combinar las primitivas de Capas 1–3 permite que tus bucles calientes corran con **0 reservas en heap por iteración**. Seis patrones idiomáticos cubren casi todo bucle crítico: (1) pre-reservar con `String.with_capacity(n)` / `Array.with_capacity(n)` fuera del bucle y reiniciar con `.clear!`, (2) consultar `Map[String, V]` con `StrView` (búsqueda heterogénea), (3) mantener acumuladores acotados en stack con `FixedArray`, (4) aislar strings temporales en una `region`, (5) encadenar iteradores perezosos de `std.col.iter` y (6) transferir buffers terminados en O(1) con `take`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "zero_alloc_hot_loops.dm",
+            doctest: true,
+            code: "module ZeroAllocHotLoops\nimport std.col.map\nimport std.col.iter\n\nstruct Batch\n  items: Array[Int64]\nend\n\ndef main -> Int64\n  # 1. Pre-reserva + `.clear!` para reutilizar capacidad en heap (0 reallocs)\n  line_buf = String.with_capacity(64_u64)\n  scratch  = Array[Int64].with_capacity(16_u64)\n\n  # 2. Búsqueda heterogénea en `Map[String, Int64]` con `StrView` (0 reservas de String)\n  routes = Map[String, Int64].new\n  routes.set!(\"/health\".to_string, 200)\n  routes.set!(\"/metrics\".to_string, 200)\n\n  # 3. `FixedArray` solo en stack para acumuladores acotados\n  counts: FixedArray[Int64, 4] = FixedArray.filled(0)\n\n  for i in 0...3\n    line_buf.clear!\n    line_buf << \"/health\"\n    view: StrView = line_buf\n    status = routes.get(view) ?? 404\n    assert status == 200\n\n    scratch.clear!\n    scratch.push!(i + 1)\n    scratch.push!((i + 1) * 10)\n    counts[i] = scratch[0] + scratch[1]\n\n    # 4. `region` léxica para strings temporales por iteración (bump O(1) + free O(1))\n    region do |arena|\n      tag = arena.alloc_string(\"iter_#{i}\")\n      assert tag.size > 0\n    end\n  end\n\n  # 5. Iterador perezoso (`std.col.iter.TakeIter`): 0 `Array`s intermedios\n  taken = iter.TakeIter[iter.RangeIter, Int64].from_iter(iter.range_iter(1, 10), 5)\n  total = 0\n  while Some(x) = taken.next!\n    total += x\n  end\n  assert total == 15\n\n  # 6. `take` mueve `Array[Int64]` en O(1) en lugar de clonar en profundidad O(N)\n  batch = Batch.new(items: take scratch)\n  assert batch.items.size == 2_u64 && counts[2] == 33\n  puts \"hot_loop ok: total=#{total} batch=#{batch.items.size}\"\n  0\nend"
           }
         ]
       }

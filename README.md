@@ -11,7 +11,7 @@ A natively compiled systems & application programming language combining **Ruby 
 [![Backend: LLVM 19–23](https://img.shields.io/badge/Backend-LLVM%2019%E2%80%9323-3b82f6.svg)](#proof-guided-llvm-23-compilation--benchmarks)
 [![Targets](https://img.shields.io/badge/Targets-x86__64%20%7C%20ARM64%20%7C%20RISC--V%20%7C%20Wasm32%20%7C%20PTX%2FAMDGCN%2FSPIR--V-6366f1.svg)](#the-dm-toolchain)
 [![Verifier](https://img.shields.io/badge/Formal%20Verifier-Pure%20Rust%20%280%20SMT%20deps%29-059669.svg)](#native-formal-verification-dm-verify)
-[![Stdlib](https://img.shields.io/badge/std%2F-65%20Modules%20%C2%B7%20350%2B%20Theorems-0ea5e9.svg)](#hierarchical-standard-library-std)
+[![Stdlib](https://img.shields.io/badge/std%2F-67%20Modules%20%C2%B7%20350%2B%20Theorems-0ea5e9.svg)](#hierarchical-standard-library-std)
 
 [Interactive Docs (EN / ES)](https://infinibay.github.io/demantoid/) · [Local Docs Guide](website/README.md) · [Language Specification](docs/spec.md) · [GPU & ML Guide](docs/gpu.md) · [VS Code / Antigravity Extension](editors/demantoid-vscode/README.md)
 
@@ -23,15 +23,15 @@ A natively compiled systems & application programming language combining **Ruby 
 
 Most languages force a trade-off between **expressive ergonomics**, **predictable memory safety**, **bare-metal performance**, and **mathematical correctness**. Demantoid is designed from the ground up so these properties reinforce each other:
 
-- **Ruby + TypeScript Ergonomics** — Clean `def ... end` blocks, `@field` access, `"#{expr}"` interpolation, raw strings `r#"..."#`, bidirectional numeric literal inference (no `_u64`/`_i32` suffixes when context specifies the type), chained comparisons (`0 <= x <= 8`), `if Some(x) = expr` / `while Some(x) = expr` pattern binding, multi-pattern & range `match`/`case`, `in`/`not in`, `??=`, postfix `if`/`unless`, `or do ... end`, parallel swap (`a, b = b, a`), functional struct updates (`cfg with { port: 443 }`), field destructuring (`{ host, port } = cfg`), default parameters, array spread (`[...a, 99, ...b]`), control-flow `Option[T]` narrowing, pipelines `|>`, zero-GC inline blocks (`{ it * 2 }`, `&:size`), scoped read-only lambda captures (`arr.filter(|x| x > threshold)`), `#[derive(Serialize, Deserialize)]`, `for ... in`, and lexical `extend` units (`5.seconds`, `64.kb`).
+- **Ruby + TypeScript Ergonomics** — Clean `def ... end` blocks, `@field` access, `"#{expr}"` interpolation, raw strings `r#"..."#`, bidirectional numeric literal inference (no `_u64`/`_i32` suffixes when context specifies the type), chained comparisons (`0 <= x <= 8`), `if Some(x) = expr` / `while Some(x) = expr` pattern binding, multi-pattern & range `match`/`case`, `in`/`not in`, `??=`, postfix `if`/`unless`, `or do ... end`, parallel swap (`a, b = b, a`), functional struct updates (`cfg with { port: 443 }`), field destructuring (`{ host, port } = cfg`), default parameters, array spread (`[...a, 99, ...b]`), control-flow `Option[T]` narrowing, pipelines `|>`, zero-GC inline blocks (`{ it * 2 }`, `&:size`), scoped read-only lambda captures (`arr.filter(|x| x > threshold)`), `#[alias]` method aliases, `#[derive(Serialize, Deserialize)]`, `for ... in`, and lexical `extend` units (`5.seconds`, `64.kb`).
 - **Deterministic Memory Safety Without GC or `<'a>`** — 5-layer **Mutable Value Semantics (MVS)** + lexical **RAII (`impl Drop`)** in LIFO order:
   1. Owned structs & exclusive `mut` / `take` / `uses(@field)` borrows (zero mutable aliasing by construction).
   2. Second-class zero-copy views (`StrView`, `Bytes`, `view struct`, `view def`) statically confined to the stack/registers.
   3. Lexical bump arenas (`region do |arena| ... end`) with deterministic phase-end reclamation.
   4. Generational pools (`Pool[T]` + `Handle[T]`) for safe graphs, trees, and parent pointers with zero reference cycles.
-  5. Structured OS-thread concurrency (`task_scope`) over POSIX `pthreads` with guaranteed auto-join.
-  - Plus module-level **`no_alloc`** statically forbidding all heap allocations for kernels, firmware, and embedded targets.
-- **Native Pure-Rust Formal Verification (`dm verify`)** — Write `verified total def`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, `where` refinements (with automatic `Type.try_new(val) -> Result[Type, String]` constructors), `spec def`, and `proof` blocks. The built-in verifier (exact arbitrary-precision LIA + Gomory Mixed-Integer cuts + bitwise reasoning + McCarthy ROW arrays + automatic `decreases`/invariant inference for simple loops + concrete counterexamples + `--suggest` contract fix proposals) proves **350+ non-trivial theorems across 47 `std/` modules** with **zero external SMT solvers**, guards against spec drift via `specs.lock`, enforces runtime contracts on regular `def` functions (`--contracts=always|debug|off`), and feeds proved facts directly to LLVM 23.
+  5. Structured concurrency via dual executors: **`task_scope`** for CPU-bound OS threads (`pthreads`) and **`async def` + `io_scope`** for non-blocking I/O, plus `Locked[T].lock! do |mut v| ... end` scoped locks with guaranteed auto-join and zero deadlock leaks.
+  - Plus module-level **`no_alloc`** statically forbidding all heap allocations for kernels, firmware, and embedded targets, and the **`T0020` `.unwrap` ban** requiring panic-free `try`, `or return`, `??`, `if Some(v) = ...`, or `match` error handling.
+- **Native Pure-Rust Formal Verification (`dm verify`)** — Write `verified total def`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, `where` refinements (with automatic `Type.try_new(val) -> Result[Type, String]` constructors), `spec def`, and `proof` blocks. The built-in verifier (exact arbitrary-precision LIA + Gomory Mixed-Integer cuts + bitwise reasoning + McCarthy ROW arrays + automatic `decreases`/invariant inference for simple loops + concrete counterexamples + `--suggest` contract fix proposals) proves **350+ non-trivial theorems across 67/67 verified `std/` modules** with **zero external SMT solvers**, guards against spec drift via `specs.lock`, enforces runtime contracts on regular `def` functions (`--contracts=always|debug|off`), and feeds proved facts directly to LLVM 23.
 - **Modern CPU & Vendor-Neutral GPU Hardware as First-Class Citizens** — Native `Int128`/`UInt128`, `Float16`/`BFloat16`, **OCP `Float8E4M3`/`Float8E5M2` & `Float4E2M1`/`Float4x2`**, native SIMD `Vec[T, N]` (`u8x16`..`f64x4`), `saturating do` / `fast_math do`, dynamic `dispatch cpu` / `#[multiversion]`, and **first-class vendor-neutral GPU kernels (`verified gpu kernel def` + `GpuSlice[T]` + capability-based `dispatch gpu`)** compiled via LLVM 23 directly to **NVIDIA PTX, AMD AMDGCN, Intel SPIR-V, and host CPU fallback** with zero `nvcc`/`hipcc`/`icpx` compile-time dependencies (`dlopen` driver HAL + RAII VRAM buffers in `std.gpu` and ready-to-use LLM kernels in `std.ml`). See [docs/gpu.md](docs/gpu.md).
 - **Composition Over Inheritance & Zero-Cost Generics** — Monomorphized generics with compound trait bounds (`Map[K: Hashable + Equatable, V]`, `BinaryHeap[T: Comparable]`, `BufReader[R: Reader]`), traits on primitives, `impl Trait via @field`, `delegate :m to: @field`, payload `enum`s with exhaustive `match`, `Option[T]`/`T?`, and `Result[T, E]`.
 - **First-Class Auditable C FFI & DME↔`libc` Allocator Boundary** — `extern_spec("lib", link: "...", allocator: ..., sandbox: ...)` with `safe def`, ownership annotations (`borrows`/`borrows_mut`/`consumes`/`out_owned`/`returns_owned`), `#[extern_c(no_unwind)]`, idiomatic symbol aliasing (`as "c_symbol"`), `#[repr(C)]`, scoped `trusted(reason: "...")` blocks and `pub trusted def`, RAII wrappers in `std.os.ffi` (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`, `DmeScopedCTracker`, `TaintedBytes`, `run_process_sandbox`), deterministic `defer` / `Drop`, `DM_ALLOC_DEBUG=1` cross-allocator trap detection, and machine-readable TCB auditing via `dm audit --strict-ffi --json`.
@@ -40,6 +40,16 @@ Most languages force a trade-off between **expressive ergonomics**, **predictabl
 ---
 
 ## A Taste of Demantoid
+
+### Hello, World!
+
+```ruby
+def greet(name: StrView = "Demantoid") -> String = "Hello, #{name}!"
+
+def main
+  puts greet
+end
+```
 
 ### 1. Formally Verified MVS Transfer (Zero Aliasing, Zero Runtime Checks)
 
@@ -221,8 +231,8 @@ dm audit programs/16_c_ffi_library.dm
 # Build the pure-Rust runtime and compiler CLI (`dm`)
 cargo build --release -p demantoid-cli -p demantoid-rt
 
-# Run the entire workspace test suite (unit tests, LSP, 63 std checks,
-# 319+ native formal theorems, 29 runnable programs, x86_64/ARM64 asm, and 6-target cross-compile)
+# Run the entire workspace test suite (unit tests, LSP, 67/67 verified std modules,
+# 350+ native formal theorems, 32 runnable programs, x86_64/ARM64 asm, and 6-target cross-compile)
 cargo test --workspace
 
 # Optional: add `dm` to your PATH and check the version
@@ -323,7 +333,7 @@ end
 
 ## Hierarchical Standard Library (`std/`)
 
-**65 hierarchical modules** across 11 domains + root — **47 formally verified modules** proving **350+ non-trivial theorems** natively:
+**67 hierarchical modules** across 11 domains + root — **67/67 formally verified modules** proving **350+ non-trivial theorems** natively:
 
 | Domain | Modules | Highlights |
 | :--- | :--- | :--- |
@@ -331,10 +341,10 @@ end
 | **`std.core.*` (7 · `no_alloc`)** | `bits`, `cpu`, `endian`, `checksum`, `mem`, `mmio`, `simd` | 100% `no_alloc` across all 6 targets; **85+ proved theorems**; `bits` (`rotl`/`rotr`, `bit_reverse`, BMI2 `pext`/`pdep`, `clmul64`, 128-bit widening/carrying ops), `cpu` (`has_feature?`, `spin_hint`, `cycles`), hardware CRC32C (`dispatch cpu`), `mem` (`.kb`/`.mb`/`.gb`, `prefetch_*`, `stream_store_*`), `MmioReg32/64`, and native SIMD `Vec[T, N]` (`saturating do`, `.bitmask`, `.shuffle`, `.dot_i8x16`). |
 | **`std.col.*` (7 · generic)** | `iter`, `map`, `set`, `deque`, `array`, `algo`, `range` | Monomorphized generics: `Iterator[T]`, **`Enumerable[T]`** (zero-GC default methods + lazy `TakeIter`/`DropIter`/`StepByIter`/`ZipIter`/`EnumerateIter`), `Map[K, V]` (`for (k, v) in map`, `tally`, `group_by`), `Set[T]`, `Deque[T]`, `BinaryHeap[T: Comparable]`, `LruCache[K, V]`, `BitVec`, `UnionFind`, `algo.sort![T]`, `binary_search[T]`, `IntRange`. |
 | **`std.text.*` (5)** | `string`, `unicode`, `fmt`, `regex`, `glob` | Clean Ruby string API (29 methods via `extend StrView`, auto-dispatched on `String` too); UTF-8 RFC 3629 with 8 `extend StrView` methods (case folding, NFC/NFD normalization, UAX #29 grapheme clusters); Unicode-width-aware `fmt`; Thompson NFA O(N·M) `regex`; ReDoS-free iterative `glob`. |
-| **`std.io` / `std.io.*` (5)** | `std.io`, `bytes`, `fs`, `path`, `compress` | Composable `Reader`/`Writer`/`Seeker` traits + `BufReader[R]`/`BufWriter[W]`/`Cursor`; RAII `File` with portable `IoError`; zero-copy `ByteBuf.as_bytes`; DEFLATE with Dynamic Huffman (`btype=2`), Gzip, Zlib, LZ4, and TAR.GZ interoperable byte-for-byte with `gzip -9`. |
+| **`std.io` / `std.io.*` (5)** | `std.io`, `bytes`, `fs`, `path`, `compress` | Composable `Reader`/`Writer`/`Seeker` traits + `BufReader[R]`/`BufWriter[W]`/`Cursor`; RAII `File` with portable `IoError`; zero-copy `ByteBuf.as_bytes`; 100% pure-Demantoid DEFLATE (Dynamic Huffman), Gzip, Zlib, LZ4, ZIP (`zip_pack`/`zip_unpack`), Bzip2 (`bzip2_*`/`tarbz2_*`), Zstd (`zstd_*`/`tarzst_*`), `xxh64`, and TAR. |
 | **`std.os` / `std.os.*` (8)** | `std.os`, `sys`, `process`, `time`, `cli`, `term`, `log`, `ffi` | Unified `os.env`/`args`/`cwd`/`pid`; `OwnedFd`/`Pipe`/`Mmap`/signals; RAII `Command`/`Child` + `quote_arg`; `Duration` (`.ns`..`.days`) + `Instant` + `DateTime` UTC/local + binary TZif parser (`/usr/share/zoneinfo`); `CliSpec`; UTF-8 `TableBuilder`; structured `Logger` (`log.info!`/`info_kv!`) over `Writer`; safe FFI RAII wrappers (`CAllocBuf`, `DmeRawBuf`, `CString`, `ForeignHandle`, `OutSlot`, `DmeScopedCTracker`, `TaintedBytes`, `run_process_sandbox`). |
-| **`std.sync.*` (6)** | `atomic`, `mutex`, `channel`, `thread`, `par`, `reactor` | `AtomicI64`/`Bool`, `AtomicU128` (`#[repr(C, align(16))]` → `CMPXCHG16B`/`CASP`), `Mutex`/`RwLock`/`Barrier`/`Semaphore`/`Locked[T]`/`OnceCell[T]`, generic `Channel[T]` (`recv_timeout!`, `select_first`) over `task_scope`, parallel `par.try_map`, and `PollSet` multi-fd + O(log N) `TimerQueue` + `CancelToken`. |
-| **`std.crypto` / `std.crypto.*` (4)** | `std.crypto`, `rand`, `encoding`, `uuid` | Volatile `zeroize!` + constant-time `ct_eq?`; SHA-2/3, BLAKE2s, HMAC/HKDF/PBKDF2, ChaCha20-Poly1305, AES-256-GCM (hardware AES-NI / ARMv8-AES via `dispatch cpu` + constant-time fallback), pure X25519 & Ed25519; CSPRNG + `shuffle![T]`; Hex/Base64/Base32; UUID v4/v5/v7. |
+| **`std.sync.*` (6)** | `atomic`, `mutex`, `channel`, `thread`, `par`, `reactor` | `AtomicI64`/`Bool`, `AtomicU128` (`#[repr(C, align(16))]` → `CMPXCHG16B`/`CASP`), `Mutex`/`RwLock`/`Barrier`/`Semaphore`/`Locked[T]` (`locked.lock! do |mut v| ... end`)/`OnceCell[T]`, generic `Channel[T]` (`recv_timeout!`, `select_first`) over `task_scope` & `io_scope`, parallel `par.try_map`, and `PollSet` multi-fd + O(log N) `TimerQueue` + `CancelToken`. |
+| **`std.crypto` / `std.crypto.*` (6)** | `std.crypto`, `tls`, `x509`, `rand`, `encoding`, `uuid` | Volatile `zeroize!` + constant-time `ct_eq?`; SHA-256/384/512/SHA-3, BLAKE2s, HMAC/HKDF/PBKDF2, ChaCha20-Poly1305, AES-128/256-GCM (hardware AES-NI / ARMv8-AES via `dispatch cpu` + constant-time fallback), X25519, Ed25519, ECDSA/ECDH P-256, RSA PKCS#1 v1.5 & RSA-PSS; **pure-Demantoid native TLS 1.3 (`std.crypto.tls`) & X.509/ASN.1 DER/PEM (`std.crypto.x509`)**; CSPRNG + `shuffle![T]`; Hex/Base64/Base32; UUID v4/v5/v7. |
 | **`std.net` / `std.net.*` (6)** | `std.net`, `dns`, `tls`, `url`, `http`, `ws` | IPv4 + IPv6 (`IpAddr`, `TcpStream`/`UnixStream: Reader + Writer + Drop`); DNS RFC 1035; real OpenSSL TLS 1.2/1.3 (`TlsStream`) with isolated auto-link; HTTP/HTTPS client (`http.get_json`, chunked + gzip) & `StatefulRouter[S]`/server; WebSocket RFC 6455. |
 | **`std.data.*` (7)** | `value`, `json`, `toml`, `yaml`, `csv`, `envfile`, `sqlite` | Unified O(1) `ValueArena` DOM (`obj_set_*`/`obj_get_*`) shared across JSON/TOML/YAML with line/column `ParseError`; streaming RFC 4180 CSV; `.env`/`.ini`; SQLite3 with `SqlValue` (`Null`/`Int`/`Real`/`Text`/`Blob`), RAII `PreparedStmt`, and transactions. |
 | **`std.math` / `std.math.*` (5)** | `std.math`, `decimal`, `bigint`, `stats`, `linalg` | Verified integer kernels + `Float64` math + `Complex`; `no_alloc` `Decimal`; `BigInt`; `WelfordStats`/OLS/Welch; SIMD-accelerated `Matrix`, LU/QR/Cholesky, and FFT. |
@@ -375,7 +385,7 @@ Median of 3 runs of [programs/17_stdlib_benchmarks.dm](programs/17_stdlib_benchm
 
 ### Bilingual Interactive Documentation (`website/`)
 
-Demantoid includes a **zero-dependency** interactive documentation portal with full **English (default) and Spanish (`EN` / `ES`)** translation, interactive chapter quizzes, local progress persistence, instant `Ctrl+K` search, a 63-module `std/` explorer, and a live **Verifier → LLVM 23** pipeline visualizer:
+Demantoid includes a **zero-dependency** interactive documentation portal with full **English (default) and Spanish (`EN` / `ES`)** translation, interactive chapter quizzes, local progress persistence, instant `Ctrl+K` search, a 67-module `std/` explorer, and a live **Verifier → LLVM 23** pipeline visualizer:
 
 ```bash
 ./website/serve.sh          # Serves at http://localhost:8080
@@ -394,16 +404,16 @@ Demantoid includes a **zero-dependency** interactive documentation portal with f
 
 ---
 
-## Runnable Programs (`programs/` — 29 Programs) & Design Examples (`examples/` — 6 Specs)
+## Runnable Programs (`programs/` — 32 Programs) & Design Examples (`examples/` — 8 Specs)
 
-All 29 programs in `programs/` compile and execute natively in CI (`cargo test --workspace`):
+All 32 programs in `programs/` compile and execute natively in CI (`cargo test --workspace`):
 
 | Category | Programs | Highlights |
 | :--- | :--- | :--- |
 | **Core Ergonomics & MVS** | [01_hello_ruby_style.dm](programs/01_hello_ruby_style.dm) – [08_region_arena_demo.dm](programs/08_region_arena_demo.dm) | Ruby ergonomics, formally verified banking (`--verified`), trait delegation (`via`/`delegate`), inline blocks, generational `Pool[T]`/`Handle[T]`, `no_alloc` `RingBuf` + zero-copy `view struct`, CLI log analyzer, lexical `region` arenas. |
 | **Data Formats & Low-Level Suites** | [09_data_formats_csv_json.dm](programs/09_data_formats_csv_json.dm) – [15_std_datasci_algo.dm](programs/15_std_datasci_algo.dm) | RFC 4180 CSV, JSON, `.env`/`.ini`/TOML/YAML, unified `ValueArena`, `no_alloc` cross-compile suite, systems/DevOps suite, web/Ruby-core suite, data science & `Matrix` suite. |
 | **C FFI, Benchmarks & v0.2 Features** | [16_c_ffi_library.dm](programs/16_c_ffi_library.dm) – [20_optimizer_simd_parallel_bench.dm](programs/20_optimizer_simd_parallel_bench.dm) | Real C11 library wrapping (`programs/c_lib_demo/counter_c.c`), stdlib micro-benchmarks, monomorphized generics + `Option`/`Result` + payload enums, LIFO RAII `Drop` + `task_scope` pthreads, SIMD/auto-parallel optimizer benchmarks. |
-| **Full Stdlib Domain Suites** | [21_std_fs_io_buf.dm](programs/21_std_fs_io_buf.dm) – [29_std_https_tls_gzip.dm](programs/29_std_https_tls_gzip.dm) | Buffered I/O & `fs`, OS/kernel primitives, `process`/`cli`, TCP/HTTP/WebSocket, `sync`/crypto/UUID, generic collections/`regex`/`unicode`, compression (DEFLATE/Gzip/LZ4/TAR) & SQLite3, numeric/SIMD/hashes, and real OpenSSL HTTPS + Gzip. |
+| **Full Stdlib Domain Suites** | [21_std_fs_io_buf.dm](programs/21_std_fs_io_buf.dm) – [33_std_native_tls13_test.dm](programs/33_std_native_tls13_test.dm) | Buffered I/O & `fs`, OS/kernel primitives, `process`/`cli`, TCP/HTTP/WebSocket, `sync`/crypto/UUID, generic collections/`regex`/`unicode`, compression (DEFLATE/Gzip/LZ4/ZIP/Bzip2/Zstd/TAR) & SQLite3, numeric/SIMD/hashes, OpenSSL HTTPS + Gzip, full crypto (SHA-384/P-256/RSA-PSS), and pure-Demantoid native TLS 1.3 + X.509. |
 | **Design Specifications (`examples/`)** | [01_http_mini_server.dm](examples/01_http_mini_server.dm) – [06_slab_allocator_and_ffi.dm](examples/06_slab_allocator_and_ffi.dm), [gpu_llm_demo.dm](examples/gpu_llm_demo.dm) | Zero-copy HTTP parser, formally verified financial ledger, UI trait composition + scene graph, bare-metal ARM32/x86 UART driver (`no_alloc`), zero-copy Ethernet/IPv4/UDP packet parser, custom slab allocator + C FFI, and verified vendor-neutral GPU + LLM demo. |
 
 ---
@@ -417,7 +427,7 @@ All 29 programs in `programs/` compile and execute natively in CI (`cargo test -
 │   ├── gpu.md                       # Vendor-neutral GPU compute, FP8/FP4, `std.gpu`, and `std.ml` guide
 │   ├── stdlib_design.md             # Historical Phase 1 stdlib blueprint (archived design reference)
 │   └── stdlib_expansion_plan.md     # Historical stdlib expansion plan (archived design reference)
-├── std/                             # Hierarchical standard library (65 modules · 47 verified)
+├── std/                             # Hierarchical standard library (67 modules · 67/67 verified)
 ├── crates/
 │   ├── demantoid-ast/               # AST, spans, attributes (#[cfg], #[repr], #[multiversion]), diagnostics
 │   ├── demantoid-lexer/             # Lexer (interpolation `#{...}`, raw strings, 128b/f16/bf16/f8/f4 suffixes, `?`/`!`, `@field`)
@@ -431,9 +441,9 @@ All 29 programs in `programs/` compile and execute natively in CI (`cargo test -
 │   └── demantoid-cli/               # `dm` CLI binary (14 commands) + comprehensive E2E & fuzz suites
 ├── editors/demantoid-vscode/        # Antigravity IDE / VS Code extension (TextMate, snippets, `dm lsp` client)
 ├── .agents/plugins/demantoid/       # Antigravity Agent Plugin (`demantoid-dev` skill + workspace rules)
-├── website/                         # Bilingual (EN / ES) zero-build interactive docs & 63-module std/ explorer
-├── programs/                        # 29 natively runnable programs + C11 FFI demo & benchmarks
-└── examples/                        # 6 high-level and bare-metal architecture & verification examples
+├── website/                         # Bilingual (EN / ES) zero-build interactive docs & 67-module std/ explorer
+├── programs/                        # 32 natively runnable programs + C11 FFI demo & benchmarks
+└── examples/                        # 8 high-level, testing, GPU/LLM, and bare-metal architecture & verification examples
 ```
 
 ---

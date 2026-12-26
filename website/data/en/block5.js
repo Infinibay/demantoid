@@ -77,7 +77,16 @@ window.DEMANTOID_BLOCK5_EN = [
           },
           {
             type: "p",
-            text: "At untrusted I/O boundaries (CLI, sockets, JSON), apply **Parse, Don't Validate**: every refinement alias `type Name = Base where <pred>` automatically synthesizes a safe constructor **`Name.try_new(val: Base) -> Result[Name, String]`** (for example, `PositiveU64.try_new(10)` returns `Ok(10)` and `PositiveU64.try_new(0)` returns `Err(...)`). Inside regular (non-`verified`) `def` functions, `requires` and `ensures` clauses execute as runtime checks controlled by `--contracts=always|debug|off` (default `always`), whereas `verified def` proves them mathematically at compile time and elides them in `--verified` release builds."
+            text: "At untrusted I/O boundaries (CLI, sockets, JSON), apply **Parse, Don't Validate**: every refinement alias `type Name = Base where <pred>` automatically synthesizes a safe constructor **`Name.try_new(val: Base) -> Result[Name, String]`** (for example, `PositiveU64.try_new(10)` returns `Ok(10)` and `PositiveU64.try_new(0)` returns `Err(...)`). Inside regular (non-`verified`) `def` functions, `requires` and `ensures` clauses execute as runtime checks controlled by `--contracts=always|debug|off` (default `always`), whereas `verified def` proves them mathematically at compile time and elides them in `--verified` release builds:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "ch51_try_new.dm — Parsing untrusted runtime input via `Type.try_new` into `verified total def`",
+            doctest: true,
+            verify: true,
+            code: "module Ch51TryNewDemo\n\ntype PositiveU64 = UInt64 where self > 0\ntype BasisPoints = UInt64 where self <= 10_000\n\nverified total def compute_fee(amount: PositiveU64, bps: BasisPoints) -> fee: UInt64\n  ensures fee <= amount\n  wide = (amount.to_u128 * bps.to_u128) / 10_000_u128\n  wide.to_u64_exact\nend\n\n# Boundary parser: validate untrusted runtime input once via `try_new`\ndef quote_fee(raw_amount: UInt64, raw_bps: UInt64) -> Result[UInt64, String]\n  amount = try PositiveU64.try_new(raw_amount)\n  bps    = try BasisPoints.try_new(raw_bps)\n  Ok(compute_fee(amount, bps))\nend\n\ndef main -> Int64\n  assert quote_fee(0_u64, 250_u64).err?\n  assert quote_fee(1000_u64, 15_000_u64).err?\n  match quote_fee(10_000_u64, 250_u64)\n    when Ok(fee) then assert fee == 250_u64\n    when Err(_)  then return 1\n  end\n  0\nend",
+            caption: "Verified with `dm verify` (`theorems=4/4, verifier=PASS, tcb_entries=0`). Untrusted inputs are parsed once at the boundary via `try_new`, then handed to the verified core."
           }
         ]
       },
@@ -261,6 +270,12 @@ window.DEMANTOID_BLOCK5_EN = [
             rightTitle: "Anti-spec-gaming CI gate (`specs.lock`)",
             rightLang: "bash",
             rightCode: "# 1. Freeze reviewed contracts into specs.lock:\n$ dm verify src/ledger.dm --lock-specs specs/ledger.lock\nLOCKED specs.lock -> specs/ledger.lock (972f56bb...336567)\n\n# 2. Enforce in CI (fails immediately if any contract or TCB changed):\n$ dm verify src/ledger.dm --check-lock specs/ledger.lock\nerror: specs.lock mismatch! Contracts or trusted boundaries changed.\n  expected: 972f56bb387f9ffec9c00866ec552e0e...\n  actual:   98143cd56c5404c0c90b5cfae6794c10..."
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Day-to-day CLI & CI workflow: `dm verify --suggest` and `--check-lock specs.lock`",
+            code: "# Local iteration: print copy-pasteable `requires`/`invariant`/`decreases` hints for failing obligations\ndm verify --suggest src/ledger.dm\n\n# CI gate: ensure contracts & TCB match the reviewed lockfile before proving all theorems\ndm verify --check-lock specs.lock src/ledger.dm"
           },
           {
             type: "h3",
@@ -629,6 +644,14 @@ window.DEMANTOID_BLOCK5_EN = [
             title: "ch54_ml_fp8.dm — Verified `std.ml` LLM blocks + OCP FP8/FP4 (grounded in `examples/gpu_llm_demo.dm`)",
             doctest: true,
             code: "module Ch54MlFp8\n\nimport std.gpu\nimport std.ml\n\ndef main -> Int64\n  gate = [1.0_f32, 0.0_f32, -1.0_f32, 2.0_f32]\n  up   = [2.0_f32, 2.0_f32,  2.0_f32, 2.0_f32]\n  ffn  = ml.swiglu(gate, up)\n  normed = ml.rms_norm([3.0_f32, 4.0_f32], [1.0_f32, 1.0_f32])\n  mm     = ml.matmul([1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32], [5.0_f32, 6.0_f32, 7.0_f32, 8.0_f32], 2, 2, 2)\n  probs  = ml.softmax([1.0_f32, 2.0_f32, 3.0_f32])\n  kv     = ml.gqa_kv_head(5, 8, 2)\n\n  f8: Float8E4M3    = 1.5_f8\n  f8_e5: Float8E5M2 = 2.5_f8e5m2\n  p4: Float4x2      = Float4x2.pack(1.5_f4, -4.0_f4)\n\n  puts \"ffn[0]=#{ffn[0]} rms[0]=#{normed[0]} mm[0]=#{mm[0]} top=#{ml.argmax(probs)} kv=#{kv} fp8=#{f8} e5=#{f8_e5} fp4=(#{p4.lo}, #{p4.hi})\"\n  0\nend"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "ch54_quant_dispatch.dm — Capability-based `dispatch gpu` fallback + `Float8E4M3` / `Float4x2` quantization",
+            doctest: true,
+            code: "module Ch54QuantDispatchDemo\n\nimport std.gpu\nimport std.ml\n\ndef select_weight_format -> StrView\n  dispatch gpu\n    when cap(\"matrix_fp4\") then \"fp4x2\"\n    when cap(\"matrix_fp8\") then \"fp8_e4m3\"\n    else \"fp32_fallback\"\n  end\nend\n\ndef main -> Int64\n  weights = [1.5_f32, -2.0_f32, 0.5_f32, 4.0_f32]\n  fmt = select_weight_format\n\n  # Quantize FP32 weights to OCP FP8 (1 byte/weight) and packed FP4x2 (2 weights/byte)\n  q8 = ml.quantize_fp8_e4m3(weights)\n  r8 = ml.dequantize_fp8_e4m3(q8)\n  q4 = ml.quantize_fp4x2(weights)\n  r4 = ml.dequantize_fp4x2(q4, 4)\n\n  assert q8.size == 4_u64 && r8.size == 4_u64\n  assert q4.size == 2_u64 && r4.size == 4_u64\n  puts \"format=#{fmt} q8_bytes=#{q8.size} q4_bytes=#{q4.size}\"\n  0\nend",
+            caption: "Verified with `dm check`. Selects the optimal quantization format via capability-only `dispatch gpu` and round-trips FP32 weights through OCP `Float8E4M3` (4× smaller) and `Float4x2` (8× smaller)."
           },
           {
             type: "code",

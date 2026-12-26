@@ -56,13 +56,13 @@ window.DEMANTOID_BLOCK7_EN = [
             lang: "dm",
             doctest: true,
             title: "Lean unit test with classic `std.test` assertions (`tests/math_suite_test.dm`)",
-            code: "module MathSuiteTest\n\nimport std.test\nimport std.math\n\ndef parse_port(raw: StrView) -> Result[Int64, String]\n  if raw == \"8080\"\n    Ok(8080)\n  else\n    Err(\"unsupported port: #{raw}\")\n  end\nend\n\ndef main\n  test.eq!(math.gcd(48, 18), 6)\n  test.ne!(math.clamp_i64(150, 0, 100), 150)\n  test.approx!(math.sqrt(2.0), 1.41421356, 1.0e-6)\n  test.true!(math.is_prime?(97), \"97 must be prime\")\n  test.false!(math.is_prime?(98), \"98 is composite\")\n\n  port = test.ok!(parse_port(\"8080\"))\n  test.eq!(port, 8080)\n  err_msg = test.err!(parse_port(\"9999\"))\n  test.true!(err_msg.contains?(\"9999\"), \"error includes bad port\")\n\n  val = test.some!(Some(42))\n  test.eq!(val, 42)\n  test.none!(None)\nend"
+            code: "module MathSuiteTest\n\nimport std.test\nimport std.math\n\ndef parse_port(raw: StrView) -> Result[Int64, String]\n  if raw == \"8080\"\n    Ok(8080)\n  else\n    Err(\"unsupported port: #{raw}\")\n  end\nend\n\ndef main\n  test.eq!(math.gcd(48, 18), 6)\n  test.ne!(math.clamp_i64(150, 0, 100), 150)\n  test.approx!(math.sqrt(2.0), 1.41421356, 1.0e-6)\n  test.true!(math.is_prime?(97), \"97 must be prime\")\n  test.false!(math.is_prime?(98), \"98 is composite\")\n\n  port = test.ok!(parse_port(\"8080\"))\n  test.eq!(port, 8080)\n  err_msg = test.err!(parse_port(\"9999\"))\n  test.true!(err_msg.contains?(\"9999\"), \"error includes bad port\")\n\n  val = test.some!(Some(42))\n  test.eq!(val, 42)\n  test.none!(None)\n\n  # Snapshot testing (creates/updates snapshots/port_report.snap with --update-snapshots)\n  test.expect_snapshot!(\"port_report\", \"port=#{port} status=ok\")\nend"
           },
           {
             type: "code",
             lang: "bash",
             title: "Running, filtering, and type-checking test suites",
-            code: "# Discover and run every *_test.dm and *_spec.dm under tests/\ndm test tests/\n\n# Run only examples matching a substring (sets DM_TEST_FILTER)\ndm test examples/07_rspec_factories_and_mocks_spec.dm --filter \"Factories\"\n\n# Run the full suite at -O2 or type-check #[cfg(test)] code without linking\ndm test -O2\ndm check --test src/billing.dm"
+            code: "# Discover and run every *_test.dm and *_spec.dm under tests/\ndm test tests/\n\n# Run only examples matching a substring (sets DM_TEST_FILTER)\ndm test examples/07_rspec_factories_and_mocks_spec.dm --filter \"Factories\"\n\n# Run the full suite at -O2, update snapshots, or type-check #[cfg(test)] code\ndm test -O2\ndm test --update-snapshots\ndm check --test src/billing.dm"
           }
         ]
       },
@@ -304,8 +304,8 @@ window.DEMANTOID_BLOCK7_EN = [
           {
             type: "code",
             lang: "bash",
-            title: "Formatting locally and enforcing canonical style in CI",
-            code: "# Format files in place (prints `FMT  <path>` for modified files)\ndm fmt src/*.dm tests/*_test.dm tests/*_spec.dm\n\n# Non-mutating CI check (exits non-zero on any formatting diff)\ndm fmt --check src/*.dm tests/*_test.dm tests/*_spec.dm\n# OK   src/main.dm\n# OK   tests/billing_spec.dm"
+            title: "Formatting, Quick Fixes (`dm fix`), REPL (`dm repl`) & Docs (`dm doc`)",
+            code: "# Format files in place or enforce canonical style in CI\ndm fmt src/*.dm tests/*_test.dm tests/*_spec.dm\ndm fmt --check src/*.dm tests/*_test.dm tests/*_spec.dm\n\n# Apply safe mechanical FixIt suggestions (--dry-run previews without editing)\ndm fix --dry-run src/main.dm\ndm fix src/main.dm\n\n# Interactive -O0 REPL and Markdown API doc generation from pub signatures + contracts\ndm repl\ndm doc std/os/ffi.dm --out docs/api"
           }
         ]
       },
@@ -327,7 +327,7 @@ window.DEMANTOID_BLOCK7_EN = [
               ["**Live Diagnostics & Save-Verify**", "`didOpen`, `didChange`, `didSave`, `didClose`", "Real-time syntax, type, MVS (`mut`/`take`/`uses`), second-class view, and `no_alloc` diagnostics; runs `demantoid-verify` on `didSave` for `verified` functions; auto-enables `#[cfg(test)]` on `*_test.dm`/`*_spec.dm` and `#[cfg(bench)]` on `*_bench.dm`."],
               ["**Semantic Hover & Inlay Hints**", "`textDocument/hover`, `textDocument/inlayHint`", "Inferred types on unannotated locals, inline `: Type` inlay hints, full method signatures, `verified total` status, and `requires`/`ensures` contracts."],
               ["**Code Actions & Formatting**", "`textDocument/codeAction`, `textDocument/formatting`", "One-click quick fixes from compiler `FixIt` suggestions and canonical `dm fmt` formatting on save."],
-              ["**Completions & Signature Help**", "`textDocument/completion`, `textDocument/signatureHelp`", "`@fields`, struct/trait/extend methods, keywords, all 65 `std.*` modules, and live parameter signatures with `activeParameter` tracking."],
+              ["**Completions & Signature Help**", "`textDocument/completion`, `textDocument/signatureHelp`", "`@fields`, struct/trait/extend methods, keywords, all 67 `std.*` modules, and live parameter signatures with `activeParameter` tracking."],
               ["**Navigation, Symbols & Rename**", "`documentSymbol`, `definition`, `references`, `rename`", "Full file outline, go-to-definition into local and `std/` sources, find-all-references, and document-wide symbol rename."]
             ]
           },
@@ -423,21 +423,21 @@ window.DEMANTOID_BLOCK7_EN = [
   },
 
   // ===========================================================================
-  // CHAPTER 7.3: COOKBOOK RECIPES & WALKTHROUGH OF THE 8 EXAMPLES AND 29 PROGRAMS
+  // CHAPTER 7.3: COOKBOOK RECIPES & WALKTHROUGH OF THE 8 EXAMPLES AND 32 PROGRAMS
   // ===========================================================================
   {
     slug: "cookbook-and-examples",
     part: "bloque-7",
     number: "7.3",
-    title: "Cookbook Recipes & Walkthrough of the 8 `examples/` and 29 `programs/`",
+    title: "Cookbook Recipes & Walkthrough of the 8 `examples/` and 32 `programs/`",
     shortTitle: "Cookbook & Examples",
     level: "Intermediate",
     readMinutes: 18,
     cardSummary:
-      "Copy-ready production recipes (ValueArena JSON/TOML, verified no_alloc Decimal, Ed25519, task_scope + Channel, safe C FFI) plus a full architectural map of all 8 examples and 29 programs.",
+      "Copy-ready production recipes (ValueArena JSON/TOML, verified no_alloc Decimal, Ed25519, task_scope + Channel, safe C FFI) plus a full architectural map of all 8 examples and 32 programs.",
     summary:
-      "Actionable Demantoid cookbook of 5 self-contained production recipes verified with `dm check`, followed by the complete architectural map of all 8 official projects in `examples/` (52 formally proved theorems, including RSpec factories/mocks and vendor-neutral GPU/LLM) and the categorized catalog of all 29 runnable programs in `programs/`.",
-    badges: ["Cookbook", "8 Examples", "29 Programs", "52 Theorems"],
+      "Actionable Demantoid cookbook of 5 self-contained production recipes verified with `dm check`, followed by the complete architectural map of all 8 official projects in `examples/` (52 formally proved theorems, including RSpec factories/mocks and vendor-neutral GPU/LLM) and the categorized catalog of all 32 runnable programs in `programs/`.",
+    badges: ["Cookbook", "8 Examples", "32 Programs", "52 Theorems"],
     sections: [
       {
         id: "production-cookbook",
@@ -458,28 +458,28 @@ window.DEMANTOID_BLOCK7_EN = [
                 lang: "dm",
                 title: "Parse JSON & TOML into unified `ValueArena` and query safely (`std.data.{value,json,toml}`)",
                 intro: "Parse both JSON and TOML into the exact same O(1) `ValueArena` DOM, query nested paths safely, and even convert TOML directly to JSON with zero intermediate structs (see [Networking, Crypto & Data](#guide/std-net-crypto-and-data)).",
-                code: "module RecipeValueArena\n\nimport std.data.value\nimport std.data.json\nimport std.data.toml\n\ndef main -> Int64\n  # 1. Parse JSON into an O(1) ValueArena and query nested paths safely\n  raw_json = \"{\\\"service\\\":{\\\"name\\\":\\\"billing\\\",\\\"port\\\":8080,\\\"replicas\\\":3}}\"\n  ja = json.parse(raw_json).unwrap\n  name_id = ja.path(ja.root, \"service.name\").unwrap\n  port_id = ja.path(ja.root, \"service.port\").unwrap\n  puts \"JSON service=#{ja.as_str(name_id).unwrap} port=#{ja.as_int(port_id).unwrap}\"\n\n  # 2. Parse TOML into the exact same ValueArena and convert TOML -> JSON\n  raw_toml = \"port = 9090\\n[server]\\nhost = \\\"127.0.0.1\\\"\\n\"\n  ta = toml.parse(raw_toml).unwrap\n  host_id = ta.path(ta.root, \"server.host\").unwrap\n  puts \"TOML host=#{ta.as_str(host_id).unwrap} as JSON: #{json.stringify(ta)}\"\n  0\nend"
+                code: "module RecipeValueArena\n\nimport std.data.value\nimport std.data.json\nimport std.data.toml\n\ndef main -> Int64\n  # 1. Parse JSON into an O(1) ValueArena and query nested paths safely\n  raw_json = \"{\\\"service\\\":{\\\"name\\\":\\\"billing\\\",\\\"port\\\":8080,\\\"replicas\\\":3}}\"\n  ja = json.parse(raw_json) or return 1\n  name_id = ja.path(ja.root, \"service.name\") or return 1\n  port_id = ja.path(ja.root, \"service.port\") or return 1\n  puts \"JSON service=#{ja.as_str(name_id) ?? \"\"} port=#{ja.as_int(port_id) ?? 0}\"\n\n  # 2. Parse TOML into the exact same ValueArena and convert TOML -> JSON\n  raw_toml = \"port = 9090\\n[server]\\nhost = \\\"127.0.0.1\\\"\\n\"\n  ta = toml.parse(raw_toml) or return 1\n  host_id = ta.path(ta.root, \"server.host\") or return 1\n  puts \"TOML host=#{ta.as_str(host_id) ?? \"\"} as JSON: #{json.stringify(ta)}\"\n  0\nend"
               },
               {
                 label: "2. Verified no_alloc Decimal",
                 lang: "dm",
                 title: "Verified `no_alloc` financial math with `std.math.decimal` (`dm verify` → 4/4 PROVED)",
                 intro: "Combine `no_alloc`, a formally verified basis-point discount helper (`dm verify` proves 0 overflow and exact bounds), and `std.math.decimal` for exact base-10 rounding with zero floating-point drift (see [Math, Decimal & Linear Algebra](#guide/std-math-decimal-linalg)).",
-                code: "module RecipeFinancialDecimal\n  no_alloc\n\nimport std.math.decimal\n\nverified total def apply_discount_bps(cents: Int64, bps: Int64) -> res: Int64\n  requires cents >= 0 && cents <= 1_000_000_000\n  requires bps >= 0 && bps <= 10_000\n  ensures  res >= 0 && res <= cents\n\n  discount = (cents * bps) / 10_000\n  cents - discount\nend\n\ndef main -> Int64\n  unit_price = Decimal.from_cents(apply_discount_bps(1999, 1000))\n  subtotal   = unit_price.mul(Decimal.from_int(3))\n  tax        = subtotal.mul(Decimal.parse(\"0.0825\").unwrap).round(2)\n  total      = subtotal.add(tax)\n  assert total.format.eq_str?(\"58.42\")\n  0\nend"
+                code: "module RecipeFinancialDecimal\n  no_alloc\n\nimport std.math.decimal\n\nverified total def apply_discount_bps(cents: Int64, bps: Int64) -> res: Int64\n  requires cents >= 0 && cents <= 1_000_000_000\n  requires bps >= 0 && bps <= 10_000\n  ensures  res >= 0 && res <= cents\n\n  discount = (cents * bps) / 10_000\n  cents - discount\nend\n\ndef main -> Int64\n  unit_price = Decimal.from_cents(apply_discount_bps(1999, 1000))\n  subtotal   = unit_price.mul(Decimal.from_int(3))\n  rate       = Decimal.parse(\"0.0825\") or return 1\n  tax        = subtotal.mul(rate).round(2)\n  total      = subtotal.add(tax)\n  assert total.format.eq_str?(\"58.42\")\n  0\nend"
               },
               {
                 label: "3. Ed25519 Sign & Verify",
                 lang: "dm",
                 title: "Sign & verify messages with Ed25519 + volatile `zeroize!` (`std.crypto`)",
                 intro: "Derive an Ed25519 public key from a 32-byte seed, sign and verify payloads per RFC 8032, and wipe secret key material from memory using volatile `crypto.zeroize_fixed32!`.",
-                code: "module RecipeEd25519\n\nimport std.crypto\nimport std.crypto.encoding\n\ndef seed_from_hex(hex: StrView) -> FixedArray[UInt8, 32]\n  raw = encoding.hex_decode(hex).unwrap\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  out\nend\n\ndef main -> Int64\n  mut seed = seed_from_hex(\"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\")\n  pub_key  = crypto.ed25519_public_key(seed)\n  payload  = \"release-v0.2.0:sha256=abcdef\"\n\n  sig = crypto.ed25519_sign(seed, payload.as_bytes)\n  assert crypto.ed25519_verify(pub_key, payload.as_bytes, sig)\n  assert !crypto.ed25519_verify(pub_key, \"tampered\".as_bytes, sig)\n\n  # Scrub secret key material with volatile writes\n  crypto.zeroize_fixed32!(mut seed)\n  0\nend"
+                code: "module RecipeEd25519\n\nimport std.crypto\nimport std.crypto.encoding\n\ndef seed_from_hex(hex: StrView) -> Result[FixedArray[UInt8, 32], ParseError]\n  raw = try encoding.hex_decode(hex)\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  Ok(out)\nend\n\ndef main -> Int64\n  mut seed = seed_from_hex(\"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\") or return 1\n  pub_key  = crypto.ed25519_public_key(seed)\n  payload  = \"release-v0.2.0:sha256=abcdef\"\n\n  sig = crypto.ed25519_sign(seed, payload.as_bytes)\n  assert crypto.ed25519_verify(pub_key, payload.as_bytes, sig)\n  assert !crypto.ed25519_verify(pub_key, \"tampered\".as_bytes, sig)\n\n  # Scrub secret key material with volatile writes\n  crypto.zeroize_fixed32!(mut seed)\n  0\nend"
               },
               {
                 label: "4. task_scope + Channel",
                 lang: "dm",
                 title: "Structured parallel producer/consumer with `task_scope` & `Channel[T]`",
                 intro: "Fan out work across real OS threads with `task_scope` (auto-joining before scope exit) and coordinate backpressure via a bounded generic `Channel[Int64]` (see [Structured Concurrency](#guide/concurrency-task-scope)).",
-                code: "module RecipeTaskChannel\n\nimport std.sync.channel\n\ndef main -> Int64\n  ch = Channel[Int64].bounded(16)\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = ch.send!(i * i)\n        i += 1\n      end\n      ch.close!\n      0\n    end\n    cons = s.spawn do\n      acc = 0\n      while true\n        item = ch.recv!\n        break if item.none?\n        acc += item.unwrap\n      end\n      acc\n    end\n    _ = prod.join\n    cons.join\n  end\n  puts \"Sum of squares 1..50 = #{total}\"\n  0\nend"
+                code: "module RecipeTaskChannel\n\nimport std.sync.channel\n\ndef main -> Int64\n  ch = Channel[Int64].bounded(16)\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = ch.send!(i * i)\n        i += 1\n      end\n      ch.close!\n      0\n    end\n    cons = s.spawn do\n      acc = 0\n      while Some(item) = ch.recv!\n        acc += item\n      end\n      acc\n    end\n    _ = prod.join\n    cons.join\n  end\n  puts \"Sum of squares 1..50 = #{total}\"\n  0\nend"
               },
               {
                 label: "5. Safe C FFI + Drop",
@@ -525,15 +525,15 @@ window.DEMANTOID_BLOCK7_EN = [
       },
       {
         id: "twenty-nine-programs-catalog",
-        title: "Categorized Reference Table of All 29 `programs/`",
+        title: "Categorized Reference Table of All 32 `programs/`",
         blocks: [
           {
             type: "p",
-            text: "Every one of the **29 runnable programs** in `programs/` exercises real end-to-end features across the compiler and all 65 `std/` modules. Run any program directly with `dm run` or benchmark it with `dm bench`:"
+            text: "Every one of the **32 runnable programs** in `programs/` exercises real end-to-end features across the compiler and all 67 `std/` modules. Run any program directly with `dm run` or benchmark it with `dm bench`:"
           },
           {
             type: "table",
-            caption: "Complete catalog of the 29 runnable programs in `programs/`",
+            caption: "Complete catalog of the 32 runnable programs in `programs/`",
             headers: ["Category", "Program", "What It Demonstrates / Key Modules", "Recommended Command"],
             rows: [
               ["**Fundamentals**", "`01_hello_ruby_style.dm`", "Strings, `StrView`, interpolation, zero-GC blocks, and `defer`.", "`dm run programs/01_hello_ruby_style.dm`"],
@@ -559,19 +559,22 @@ window.DEMANTOID_BLOCK7_EN = [
               ["**Net / Crypto / Sync**", "`24_std_net_http_ws.dm`", "IPv4/IPv6 sockets, DNS, TLS, URL, HTTP/1.1 client+server, and WebSockets.", "`dm run programs/24_std_net_http_ws.dm`"],
               ["**Net / Crypto / Sync**", "`25_std_sync_crypto_uuid.dm`", "SHA3-256, AES-256-GCM, X25519, Ed25519, CSPRNG/UUID, `Mutex`/`Channel`/`PollSet`/`TimerQueue`.", "`dm run programs/25_std_sync_crypto_uuid.dm`"],
               ["**Net / Crypto / Sync**", "`29_std_https_tls_gzip.dm`", "Flagship demo: HTTPS (OpenSSL TLS 1.3) + Auto-Gzip, Ed25519+X25519+AES-GCM, and typed SQLite.", "`dm run programs/29_std_https_tls_gzip.dm`"],
+              ["**Net / Crypto / Sync**", "`32_std_crypto_full_test.dm`", "Full `std.crypto` + `std.crypto.x509` suite: SHA-384, AES-128-GCM, NIST P-256 ECDH/ECDSA, RSA PKCS#1 v1.5 & RSA-PSS, DER/PEM.", "`dm run programs/32_std_crypto_full_test.dm`"],
+              ["**Net / Crypto / Sync**", "`33_std_native_tls13_test.dm`", "100% pure-Demantoid native TLS 1.3 (`std.crypto.tls` + `std.crypto.x509`) client/server handshake with zero OpenSSL.", "`dm run programs/33_std_native_tls13_test.dm`"],
               ["**Data / Col / Math**", "`09_data_formats_csv_json.dm`", "Data formats: RFC 4180 CSV, JSON, and URLs.", "`dm run programs/09_data_formats_csv_json.dm`"],
               ["**Data / Col / Math**", "`10_configs_and_markdown.dm`", "Config loaders (`.env`/`.ini`/`.toml`/`.yaml`) and unified `std.data.value` DOM.", "`dm run programs/10_configs_and_markdown.dm`"],
               ["**Data / Col / Math**", "`15_std_datasci_algo.dm`", "Data science and algorithms: `std.math`, `stats`, `linalg`, `col.algo`, `col.array`, `csv`.", "`dm run programs/15_std_datasci_algo.dm`"],
               ["**Data / Col / Math**", "`26_std_collections_regex_unicode.dm`", "Generic collections, Unicode NFC/NFD/graphemes, formatting, Thompson NFA regex, and glob.", "`dm run programs/26_std_collections_regex_unicode.dm`"],
               ["**Data / Col / Math**", "`27_std_formats_compress_db.dm`", "Compression/TAR, unified `ValueArena` (JSON/TOML/YAML), CSV/Env, and SQLite (`SqlValue`, Blob, transactions).", "`dm run programs/27_std_formats_compress_db.dm`"],
-              ["**Data / Col / Math**", "`28_std_numeric_simd_hashes.dm`", "LLVM SIMD, `std.math.decimal` (`no_alloc`), `BigInt`, `Complex`, `stats`, `linalg`, and Radix-2 FFT.", "`dm run programs/28_std_numeric_simd_hashes.dm`"]
+              ["**Data / Col / Math**", "`28_std_numeric_simd_hashes.dm`", "LLVM SIMD, `std.math.decimal` (`no_alloc`), `BigInt`, `Complex`, `stats`, `linalg`, and Radix-2 FFT.", "`dm run programs/28_std_numeric_simd_hashes.dm`"],
+              ["**Data / Col / Math**", "`31_std_compress_full_test.dm`", "Full pure-Demantoid `std.io.compress` suite: ZIP (`ZipEntry`), Bzip2 (`tarbz2_*`), Zstd (`tarzst_*`), and `xxh64`.", "`dm run programs/31_std_compress_full_test.dm`"]
             ]
           },
           {
             type: "callout",
             kind: "tip",
             title: "Audit and explore the entire catalog in one command",
-            text: "Run `dm check programs/*.dm` to validate all 29 programs at once, or `dm audit programs/29_std_https_tls_gzip.dm` to inspect dynamic link dependencies (`-lssl`, `-lcrypto`, `-lsqlite3`, `-lz`) and TCB entries."
+            text: "Run `dm check programs/*.dm` to validate all 32 programs at once, or `dm audit programs/29_std_https_tls_gzip.dm` to inspect dynamic link dependencies (`-lssl`, `-lcrypto`, `-lsqlite3`, `-lz`) and TCB entries."
           }
         ]
       }

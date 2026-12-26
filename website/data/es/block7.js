@@ -56,7 +56,7 @@ window.DEMANTOID_BLOCK7_ES = [
             lang: "dm",
             doctest: true,
             title: "Test unitario ligero con aserciones clásicas de `std.test` (`tests/math_suite_test.dm`)",
-            code: "module MathSuiteTest\n\nimport std.test\nimport std.math\n\ndef parse_port(raw: StrView) -> Result[Int64, String]\n  if raw == \"8080\"\n    Ok(8080)\n  else\n    Err(\"unsupported port: #{raw}\")\n  end\nend\n\ndef main\n  test.eq!(math.gcd(48, 18), 6)\n  test.ne!(math.clamp_i64(150, 0, 100), 150)\n  test.approx!(math.sqrt(2.0), 1.41421356, 1.0e-6)\n  test.true!(math.is_prime?(97), \"97 must be prime\")\n  test.false!(math.is_prime?(98), \"98 is composite\")\n\n  port = test.ok!(parse_port(\"8080\"))\n  test.eq!(port, 8080)\n  err_msg = test.err!(parse_port(\"9999\"))\n  test.true!(err_msg.contains?(\"9999\"), \"error includes bad port\")\n\n  val = test.some!(Some(42))\n  test.eq!(val, 42)\n  test.none!(None)\nend"
+            code: "module MathSuiteTest\n\nimport std.test\nimport std.math\n\ndef parse_port(raw: StrView) -> Result[Int64, String]\n  if raw == \"8080\"\n    Ok(8080)\n  else\n    Err(\"unsupported port: #{raw}\")\n  end\nend\n\ndef main\n  test.eq!(math.gcd(48, 18), 6)\n  test.ne!(math.clamp_i64(150, 0, 100), 150)\n  test.approx!(math.sqrt(2.0), 1.41421356, 1.0e-6)\n  test.true!(math.is_prime?(97), \"97 must be prime\")\n  test.false!(math.is_prime?(98), \"98 is composite\")\n\n  port = test.ok!(parse_port(\"8080\"))\n  test.eq!(port, 8080)\n  err_msg = test.err!(parse_port(\"9999\"))\n  test.true!(err_msg.contains?(\"9999\"), \"error includes bad port\")\n\n  val = test.some!(Some(42))\n  test.eq!(val, 42)\n  test.none!(None)\n\n  # Pruebas de snapshot (crea/actualiza __snapshots__/port_report.snap con --update-snapshots)\n  test.expect_snapshot!(\"port_report\", \"port=#{port} status=ok\")\nend"
           },
           {
             type: "code",
@@ -421,21 +421,21 @@ window.DEMANTOID_BLOCK7_ES = [
   },
 
   // ===========================================================================
-  // CAPÍTULO 7.3: RECETARIO PRÁCTICO Y RECORRIDO POR LOS 8 EXAMPLES/ Y 29 PROGRAMS/
+  // CAPÍTULO 7.3: RECETARIO PRÁCTICO Y RECORRIDO POR LOS 8 EXAMPLES/ Y 32 PROGRAMS/
   // ===========================================================================
   {
     slug: "cookbook-and-examples",
     part: "bloque-7",
     number: "7.3",
-    title: "Recetario Práctico y Recorrido por los 8 `examples/` y 29 `programs/`",
+    title: "Recetario Práctico y Recorrido por los 8 `examples/` y 32 `programs/`",
     shortTitle: "Cookbook y Ejemplos",
     level: "Intermedio",
     readMinutes: 18,
     cardSummary:
-      "Recetas de producción listas para usar (ValueArena JSON/TOML, Decimal verificado no_alloc, Ed25519, task_scope + Channel, C FFI seguro) más el mapa completo de los 8 ejemplos y 29 programas.",
+      "Recetas de producción listas para usar (ValueArena JSON/TOML, Decimal verificado no_alloc, Ed25519, task_scope + Channel, C FFI seguro) más el mapa completo de los 8 ejemplos y 32 programas.",
     summary:
-      "Recetario práctico de Demantoid con 5 recetas autocontenidas verificadas con `dm check`, seguido del mapa arquitectónico completo de los 8 proyectos oficiales en `examples/` (52 teoremas demostrados formalmente, incluyendo RSpec/factories/mocks y GPU/LLM agnóstico de proveedor) y el catálogo categorizado de los 29 programas ejecutables en `programs/`.",
-    badges: ["Cookbook", "8 Ejemplos", "29 Programas", "52 Teoremas"],
+      "Recetario práctico de Demantoid con 5 recetas autocontenidas verificadas con `dm check`, seguido del mapa arquitectónico completo de los 8 proyectos oficiales en `examples/` (52 teoremas demostrados formalmente, incluyendo RSpec/factories/mocks y GPU/LLM agnóstico de proveedor) y el catálogo categorizado de los 32 programas ejecutables en `programs/`.",
+    badges: ["Cookbook", "8 Ejemplos", "32 Programas", "52 Teoremas"],
     sections: [
       {
         id: "production-cookbook",
@@ -456,28 +456,28 @@ window.DEMANTOID_BLOCK7_ES = [
                 lang: "dm",
                 title: "Parsear JSON y TOML en un `ValueArena` unificado y consultar con seguridad (`std.data.{value,json,toml}`)",
                 intro: "Parsea tanto JSON como TOML en exactamente el mismo DOM O(1) `ValueArena`, consulta rutas anidadas de forma segura y convierte TOML directamente a JSON sin structs intermedios (ver [Redes, Criptografía y Datos](#guide/std-net-crypto-and-data)).",
-                code: "module RecipeValueArena\n\nimport std.data.value\nimport std.data.json\nimport std.data.toml\n\ndef main -> Int64\n  # 1. Parsear JSON en un ValueArena O(1) y consultar rutas anidadas con seguridad\n  raw_json = \"{\\\"service\\\":{\\\"name\\\":\\\"billing\\\",\\\"port\\\":8080,\\\"replicas\\\":3}}\"\n  ja = json.parse(raw_json).unwrap\n  name_id = ja.path(ja.root, \"service.name\").unwrap\n  port_id = ja.path(ja.root, \"service.port\").unwrap\n  puts \"JSON service=#{ja.as_str(name_id).unwrap} port=#{ja.as_int(port_id).unwrap}\"\n\n  # 2. Parsear TOML en el mismo ValueArena y convertir TOML -> JSON\n  raw_toml = \"port = 9090\\n[server]\\nhost = \\\"127.0.0.1\\\"\\n\"\n  ta = toml.parse(raw_toml).unwrap\n  host_id = ta.path(ta.root, \"server.host\").unwrap\n  puts \"TOML host=#{ta.as_str(host_id).unwrap} as JSON: #{json.stringify(ta)}\"\n  0\nend"
+                code: "module RecipeValueArena\n\nimport std.data.value\nimport std.data.json\nimport std.data.toml\n\ndef main -> Int64\n  # 1. Parsear JSON en un ValueArena O(1) y consultar rutas anidadas con seguridad\n  raw_json = \"{\\\"service\\\":{\\\"name\\\":\\\"billing\\\",\\\"port\\\":8080,\\\"replicas\\\":3}}\"\n  ja = json.parse(raw_json) or return 1\n  name_id = ja.path(ja.root, \"service.name\") or return 1\n  port_id = ja.path(ja.root, \"service.port\") or return 1\n  puts \"JSON service=#{ja.as_str(name_id) ?? \"\"} port=#{ja.as_int(port_id) ?? 0}\"\n\n  # 2. Parsear TOML en el mismo ValueArena y convertir TOML -> JSON\n  raw_toml = \"port = 9090\\n[server]\\nhost = \\\"127.0.0.1\\\"\\n\"\n  ta = toml.parse(raw_toml) or return 1\n  host_id = ta.path(ta.root, \"server.host\") or return 1\n  puts \"TOML host=#{ta.as_str(host_id) ?? \"\"} as JSON: #{json.stringify(ta)}\"\n  0\nend"
               },
               {
                 label: "2. Decimal no_alloc Verificado",
                 lang: "dm",
                 title: "Matemática financiera `no_alloc` verificada con `std.math.decimal` (`dm verify` → 4/4 PROVED)",
                 intro: "Combina `no_alloc`, un helper de descuento en puntos básicos demostrado formalmente (`dm verify` prueba 0 overflow y cotas exactas) y `std.math.decimal` para redondeo base-10 exacto sin deriva flotante (ver [Matemáticas, Decimal y Álgebra Lineal](#guide/std-math-decimal-linalg)).",
-                code: "module RecipeFinancialDecimal\n  no_alloc\n\nimport std.math.decimal\n\nverified total def apply_discount_bps(cents: Int64, bps: Int64) -> res: Int64\n  requires cents >= 0 && cents <= 1_000_000_000\n  requires bps >= 0 && bps <= 10_000\n  ensures  res >= 0 && res <= cents\n\n  discount = (cents * bps) / 10_000\n  cents - discount\nend\n\ndef main -> Int64\n  unit_price = Decimal.from_cents(apply_discount_bps(1999, 1000))\n  subtotal   = unit_price.mul(Decimal.from_int(3))\n  tax        = subtotal.mul(Decimal.parse(\"0.0825\").unwrap).round(2)\n  total      = subtotal.add(tax)\n  assert total.format.eq_str?(\"58.42\")\n  0\nend"
+                code: "module RecipeFinancialDecimal\n  no_alloc\n\nimport std.math.decimal\n\nverified total def apply_discount_bps(cents: Int64, bps: Int64) -> res: Int64\n  requires cents >= 0 && cents <= 1_000_000_000\n  requires bps >= 0 && bps <= 10_000\n  ensures  res >= 0 && res <= cents\n\n  discount = (cents * bps) / 10_000\n  cents - discount\nend\n\ndef main -> Int64\n  unit_price = Decimal.from_cents(apply_discount_bps(1999, 1000))\n  subtotal   = unit_price.mul(Decimal.from_int(3))\n  rate       = Decimal.parse(\"0.0825\") or return 1\n  tax        = subtotal.mul(rate).round(2)\n  total      = subtotal.add(tax)\n  assert total.format.eq_str?(\"58.42\")\n  0\nend"
               },
               {
                 label: "3. Firma y Verificación Ed25519",
                 lang: "dm",
                 title: "Firmar y verificar mensajes con Ed25519 + `zeroize!` volátil (`std.crypto`)",
                 intro: "Deriva una clave pública Ed25519 a partir de una semilla de 32 bytes, firma y verifica payloads según RFC 8032 y borra el material secreto de memoria con escrituras volátiles `crypto.zeroize_fixed32!`.",
-                code: "module RecipeEd25519\n\nimport std.crypto\nimport std.crypto.encoding\n\ndef seed_from_hex(hex: StrView) -> FixedArray[UInt8, 32]\n  raw = encoding.hex_decode(hex).unwrap\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  out\nend\n\ndef main -> Int64\n  mut seed = seed_from_hex(\"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\")\n  pub_key  = crypto.ed25519_public_key(seed)\n  payload  = \"release-v0.2.0:sha256=abcdef\"\n\n  sig = crypto.ed25519_sign(seed, payload.as_bytes)\n  assert crypto.ed25519_verify(pub_key, payload.as_bytes, sig)\n  assert !crypto.ed25519_verify(pub_key, \"tampered\".as_bytes, sig)\n\n  # Borrar material secreto con escrituras volátiles\n  crypto.zeroize_fixed32!(mut seed)\n  0\nend"
+                code: "module RecipeEd25519\n\nimport std.crypto\nimport std.crypto.encoding\n\ndef seed_from_hex(hex: StrView) -> Result[FixedArray[UInt8, 32], ParseError]\n  raw = try encoding.hex_decode(hex)\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  Ok(out)\nend\n\ndef main -> Int64\n  mut seed = seed_from_hex(\"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\") or return 1\n  pub_key  = crypto.ed25519_public_key(seed)\n  payload  = \"release-v0.2.0:sha256=abcdef\"\n\n  sig = crypto.ed25519_sign(seed, payload.as_bytes)\n  assert crypto.ed25519_verify(pub_key, payload.as_bytes, sig)\n  assert !crypto.ed25519_verify(pub_key, \"tampered\".as_bytes, sig)\n\n  # Borrar material secreto con escrituras volátiles\n  crypto.zeroize_fixed32!(mut seed)\n  0\nend"
               },
               {
                 label: "4. task_scope + Channel",
                 lang: "dm",
                 title: "Productor/consumidor paralelo estructurado con `task_scope` y `Channel[T]`",
                 intro: "Distribuye trabajo entre hilos reales del SO con `task_scope` (con auto-join garantizado al salir del bloque) y coordina contrapresión mediante un `Channel[Int64]` acotado (ver [Concurrencia Estructurada](#guide/concurrency-task-scope)).",
-                code: "module RecipeTaskChannel\n\nimport std.sync.channel\n\ndef main -> Int64\n  ch = Channel[Int64].bounded(16)\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = ch.send!(i * i)\n        i += 1\n      end\n      ch.close!\n      0\n    end\n    cons = s.spawn do\n      acc = 0\n      while true\n        item = ch.recv!\n        break if item.none?\n        acc += item.unwrap\n      end\n      acc\n    end\n    _ = prod.join\n    cons.join\n  end\n  puts \"Sum of squares 1..50 = #{total}\"\n  0\nend"
+                code: "module RecipeTaskChannel\n\nimport std.sync.channel\n\ndef main -> Int64\n  ch = Channel[Int64].bounded(16)\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = ch.send!(i * i)\n        i += 1\n      end\n      ch.close!\n      0\n    end\n    cons = s.spawn do\n      acc = 0\n      while Some(item) = ch.recv!\n        acc += item\n      end\n      acc\n    end\n    _ = prod.join\n    cons.join\n  end\n  puts \"Sum of squares 1..50 = #{total}\"\n  0\nend"
               },
               {
                 label: "5. C FFI Seguro + Drop",
@@ -523,15 +523,15 @@ window.DEMANTOID_BLOCK7_ES = [
       },
       {
         id: "twenty-nine-programs-catalog",
-        title: "Tabla de Referencia Categorizada de los 29 `programs/`",
+        title: "Tabla de Referencia Categorizada de los 32 `programs/`",
         blocks: [
           {
             type: "p",
-            text: "Cada uno de los **29 programas ejecutables** en `programs/` ejercita de extremo a extremo el compilador y los 65 módulos de `std/`. Ejecuta cualquiera directamente con `dm run` o mídelo con `dm bench`:"
+            text: "Cada uno de los **32 programas ejecutables** en `programs/` ejercita de extremo a extremo el compilador y los 67 módulos de `std/`. Ejecuta cualquiera directamente con `dm run` o mídelo con `dm bench`:"
           },
           {
             type: "table",
-            caption: "Catálogo completo de los 29 programas ejecutables en `programs/`",
+            caption: "Catálogo completo de los 32 programas ejecutables en `programs/`",
             headers: ["Categoría", "Programa", "Qué demuestra / Módulos clave", "Comando recomendado"],
             rows: [
               ["**Fundamentos**", "`01_hello_ruby_style.dm`", "Strings, `StrView`, interpolación, bloques zero-GC y `defer`.", "`dm run programs/01_hello_ruby_style.dm`"],
@@ -557,19 +557,22 @@ window.DEMANTOID_BLOCK7_ES = [
               ["**Redes / Crypto / Sync**", "`24_std_net_http_ws.dm`", "Sockets IPv4/IPv6, DNS, TLS, URL, cliente+servidor HTTP/1.1 y WebSockets.", "`dm run programs/24_std_net_http_ws.dm`"],
               ["**Redes / Crypto / Sync**", "`25_std_sync_crypto_uuid.dm`", "SHA3-256, AES-256-GCM, X25519, Ed25519, CSPRNG/UUID, `Mutex`/`Channel`/`PollSet`/`TimerQueue`.", "`dm run programs/25_std_sync_crypto_uuid.dm`"],
               ["**Redes / Crypto / Sync**", "`29_std_https_tls_gzip.dm`", "Demo insignia: HTTPS (OpenSSL TLS 1.3) + Auto-Gzip, Ed25519+X25519+AES-GCM y SQLite tipado.", "`dm run programs/29_std_https_tls_gzip.dm`"],
+              ["**Redes / Crypto / Sync**", "`32_std_crypto_full_test.dm`", "Suite completa `std.crypto` + `std.crypto.x509`: SHA-384, AES-128-GCM, NIST P-256 ECDH/ECDSA, RSA PKCS#1 v1.5 y RSA-PSS, DER/PEM.", "`dm run programs/32_std_crypto_full_test.dm`"],
+              ["**Redes / Crypto / Sync**", "`33_std_native_tls13_test.dm`", "TLS 1.3 nativo 100% en Demantoid puro (`std.crypto.tls` + `std.crypto.x509`) cliente/servidor sin OpenSSL.", "`dm run programs/33_std_native_tls13_test.dm`"],
               ["**Datos / Col / Mat.**", "`09_data_formats_csv_json.dm`", "Formatos de datos: CSV RFC 4180, JSON y URLs.", "`dm run programs/09_data_formats_csv_json.dm`"],
               ["**Datos / Col / Mat.**", "`10_configs_and_markdown.dm`", "Cargadores de configuración (`.env`/`.ini`/`.toml`/`.yaml`) y DOM unificado `std.data.value`.", "`dm run programs/10_configs_and_markdown.dm`"],
               ["**Datos / Col / Mat.**", "`15_std_datasci_algo.dm`", "Ciencia de datos y algoritmos: `std.math`, `stats`, `linalg`, `col.algo`, `col.array`, `csv`.", "`dm run programs/15_std_datasci_algo.dm`"],
               ["**Datos / Col / Mat.**", "`26_std_collections_regex_unicode.dm`", "Colecciones genéricas, Unicode NFC/NFD/grafemas, formateo, regex Thompson NFA y glob.", "`dm run programs/26_std_collections_regex_unicode.dm`"],
               ["**Datos / Col / Mat.**", "`27_std_formats_compress_db.dm`", "Compresión/TAR, `ValueArena` unificado (JSON/TOML/YAML), CSV/Env y SQLite (`SqlValue`, Blob, transacciones).", "`dm run programs/27_std_formats_compress_db.dm`"],
-              ["**Datos / Col / Mat.**", "`28_std_numeric_simd_hashes.dm`", "SIMD LLVM, `std.math.decimal` (`no_alloc`), `BigInt`, `Complex`, `stats`, `linalg` y FFT Radix-2.", "`dm run programs/28_std_numeric_simd_hashes.dm`"]
+              ["**Datos / Col / Mat.**", "`28_std_numeric_simd_hashes.dm`", "SIMD LLVM, `std.math.decimal` (`no_alloc`), `BigInt`, `Complex`, `stats`, `linalg` y FFT Radix-2.", "`dm run programs/28_std_numeric_simd_hashes.dm`"],
+              ["**Datos / Col / Mat.**", "`31_std_compress_full_test.dm`", "Suite completa `std.io.compress` en Demantoid puro: ZIP (`ZipEntry`), Bzip2 (`tarbz2_*`), Zstd (`tarzst_*`) y `xxh64`.", "`dm run programs/31_std_compress_full_test.dm`"]
             ]
           },
           {
             type: "callout",
             kind: "tip",
             title: "Audita y explora todo el catálogo con un solo comando",
-            text: "Ejecuta `dm check programs/*.dm` para validar los 29 programas a la vez, o `dm audit programs/29_std_https_tls_gzip.dm` para inspeccionar dependencias dinámicas (`-lssl`, `-lcrypto`, `-lsqlite3`, `-lz`) y entradas de TCB."
+            text: "Ejecuta `dm check programs/*.dm` para validar los 32 programas a la vez, o `dm audit programs/29_std_https_tls_gzip.dm` para inspeccionar dependencias dinámicas (`-lssl`, `-lcrypto`, `-lsqlite3`, `-lz`) y entradas de TCB."
           }
         ]
       }

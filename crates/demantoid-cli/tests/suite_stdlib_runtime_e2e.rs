@@ -4822,3 +4822,34 @@ end
     );
     assert_eq!(out, "CONCURRENCY_V2_OK:30:base-worker:42:50");
 }
+
+#[test]
+fn e2e_async_struct_method() {
+    let out = build_and_run(
+        "async_struct_method",
+        r##"module AsyncMethodTest
+import std.prelude
+
+struct Multiplier
+  factor: Int64
+end
+
+impl Multiplier
+  pub async def scale(x: Int64) -> Int64
+    @factor * x
+  end
+end
+
+def main -> Int64
+  m = Multiplier.new(factor: 7)
+  t1 = m.scale(6)
+  t2 = m.scale(3)
+  sum = t1.await + t2.wait
+  assert sum == 63
+  puts "ASYNC_METHOD_OK:#{sum}"
+  0
+end
+"##,
+    );
+    assert_eq!(out, "ASYNC_METHOD_OK:63");
+}

@@ -77,7 +77,16 @@ window.DEMANTOID_BLOCK5_ES = [
           },
           {
             type: "p",
-            text: "En fronteras de entrada no confiables (CLI, sockets, JSON), aplica **Parse, Don't Validate**: todo refinement type (`type PositiveU64 = UInt64 where self > 0`) sintetiza automáticamente un constructor fallible **`PositiveU64.try_new(val) -> Result[PositiveU64, String]`** utilizable en código cotidiano sin pruebas formales, mientras que dentro de `verified def` las guardas de rama permiten `PositiveU64.from(val)` con **cero código `trusted`**. Además, las cláusulas `requires`/`ensures` en funciones `def` normales (no-`verified`) se compilan como chequeos en tiempo de ejecución controlables vía `--contracts=always|debug|off`."
+            text: "En fronteras de entrada no confiables (CLI, sockets, JSON), aplica **Parse, Don't Validate**: todo refinement type (`type PositiveU64 = UInt64 where self > 0`) sintetiza automáticamente un constructor fallible **`PositiveU64.try_new(val) -> Result[PositiveU64, String]`** utilizable en código cotidiano sin pruebas formales, mientras que dentro de `verified def` las guardas de rama permiten `PositiveU64.from(val)` con **cero código `trusted`**. Además, las cláusulas `requires`/`ensures` en funciones `def` normales (no-`verified`) se compilan como chequeos en tiempo de ejecución controlables vía `--contracts=always|debug|off`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "ch51_try_new.dm — Parseo de entradas no confiables con `Type.try_new` hacia `verified total def`",
+            doctest: true,
+            verify: true,
+            code: "module Ch51TryNewDemo\n\ntype PositiveU64 = UInt64 where self > 0\ntype BasisPoints = UInt64 where self <= 10_000\n\nverified total def compute_fee(amount: PositiveU64, bps: BasisPoints) -> fee: UInt64\n  ensures fee <= amount\n  wide = (amount.to_u128 * bps.to_u128) / 10_000_u128\n  wide.to_u64_exact\nend\n\n# Parser en frontera: valida la entrada externa una sola vez mediante `try_new`\ndef quote_fee(raw_amount: UInt64, raw_bps: UInt64) -> Result[UInt64, String]\n  amount = try PositiveU64.try_new(raw_amount)\n  bps    = try BasisPoints.try_new(raw_bps)\n  Ok(compute_fee(amount, bps))\nend\n\ndef main -> Int64\n  assert quote_fee(0_u64, 250_u64).err?\n  assert quote_fee(1000_u64, 15_000_u64).err?\n  match quote_fee(10_000_u64, 250_u64)\n    when Ok(fee) then assert fee == 250_u64\n    when Err(_)  then return 1\n  end\n  0\nend",
+            caption: "Verificado con `dm verify` (`theorems=4/4, verifier=PASS, tcb_entries=0`). Las entradas no confiables se parsean una vez en la frontera vía `try_new` antes de entrar al núcleo verificado."
           }
         ]
       },
@@ -261,6 +270,12 @@ window.DEMANTOID_BLOCK5_ES = [
             rightTitle: "Compuerta anti-spec-gaming en CI (`specs.lock`)",
             rightLang: "bash",
             rightCode: "# 1. Congelar contratos revisados en specs.lock:\n$ dm verify src/ledger.dm --lock-specs specs/ledger.lock\nLOCKED specs.lock -> specs/ledger.lock (972f56bb...336567)\n\n# 2. Exigir en CI (falla al instante si cambió algún contrato o TCB):\n$ dm verify src/ledger.dm --check-lock specs/ledger.lock\nerror: specs.lock mismatch! Contracts or trusted boundaries changed.\n  expected: 972f56bb387f9ffec9c00866ec552e0e...\n  actual:   98143cd56c5404c0c90b5cfae6794c10..."
+          },
+          {
+            type: "code",
+            lang: "bash",
+            title: "Flujo práctico de CLI y CI: `dm verify --suggest` y `--check-lock specs.lock`",
+            code: "# Iteración local: imprime cláusulas copiables `requires`/`invariant`/`decreases` para obligaciones fallidas\ndm verify --suggest src/ledger.dm\n\n# Compuerta CI: exige que contratos y TCB coincidan con el lockfile revisado antes de probar todos los teoremas\ndm verify --check-lock specs.lock src/ledger.dm"
           },
           {
             type: "h3",
@@ -629,6 +644,14 @@ window.DEMANTOID_BLOCK5_ES = [
             title: "ch54_ml_fp8.dm — Bloques LLM verificados en `std.ml` + OCP FP8/FP4 (basado en `examples/gpu_llm_demo.dm`)",
             doctest: true,
             code: "module Ch54MlFp8\n\nimport std.gpu\nimport std.ml\n\ndef main -> Int64\n  gate = [1.0_f32, 0.0_f32, -1.0_f32, 2.0_f32]\n  up   = [2.0_f32, 2.0_f32,  2.0_f32, 2.0_f32]\n  ffn  = ml.swiglu(gate, up)\n  normed = ml.rms_norm([3.0_f32, 4.0_f32], [1.0_f32, 1.0_f32])\n  mm     = ml.matmul([1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32], [5.0_f32, 6.0_f32, 7.0_f32, 8.0_f32], 2, 2, 2)\n  probs  = ml.softmax([1.0_f32, 2.0_f32, 3.0_f32])\n  kv     = ml.gqa_kv_head(5, 8, 2)\n\n  f8: Float8E4M3    = 1.5_f8\n  f8_e5: Float8E5M2 = 2.5_f8e5m2\n  p4: Float4x2      = Float4x2.pack(1.5_f4, -4.0_f4)\n\n  puts \"ffn[0]=#{ffn[0]} rms[0]=#{normed[0]} mm[0]=#{mm[0]} top=#{ml.argmax(probs)} kv=#{kv} fp8=#{f8} e5=#{f8_e5} fp4=(#{p4.lo}, #{p4.hi})\"\n  0\nend"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "ch54_quant_dispatch.dm — Respaldo por capacidades `dispatch gpu` + cuantización `Float8E4M3` / `Float4x2`",
+            doctest: true,
+            code: "module Ch54QuantDispatchDemo\n\nimport std.gpu\nimport std.ml\n\ndef select_weight_format -> StrView\n  dispatch gpu\n    when cap(\"matrix_fp4\") then \"fp4x2\"\n    when cap(\"matrix_fp8\") then \"fp8_e4m3\"\n    else \"fp32_fallback\"\n  end\nend\n\ndef main -> Int64\n  weights = [1.5_f32, -2.0_f32, 0.5_f32, 4.0_f32]\n  fmt = select_weight_format\n\n  # Cuantizar pesos FP32 a OCP FP8 (1 byte/peso) y FP4x2 empaquetado (2 pesos/byte)\n  q8 = ml.quantize_fp8_e4m3(weights)\n  r8 = ml.dequantize_fp8_e4m3(q8)\n  q4 = ml.quantize_fp4x2(weights)\n  r4 = ml.dequantize_fp4x2(q4, 4)\n\n  assert q8.size == 4_u64 && r8.size == 4_u64\n  assert q4.size == 2_u64 && r4.size == 4_u64\n  puts \"format=#{fmt} q8_bytes=#{q8.size} q4_bytes=#{q4.size}\"\n  0\nend",
+            caption: "Verificado con `dm check`. Selecciona el formato óptimo mediante `dispatch gpu` solo por capacidades y cuantiza pesos FP32 a OCP `Float8E4M3` (4× menor) y `Float4x2` (8× menor)."
           },
           {
             type: "code",

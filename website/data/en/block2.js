@@ -92,8 +92,8 @@ window.DEMANTOID_BLOCK2_EN = [
               {
                 label: "In-place `!` mutation",
                 lang: "dm",
-                intro: "Mutates the struct in place with zero allocations when you own a `mut` binding.",
-                code: "mut cfg = ServerConfig.local(8080_u16)\ncfg.scale_pool!(512)\n\n# Only `mut` bindings can call `!` mutators\nputs \"scaled max_conns=#{cfg.max_conns}\""
+                intro: "Local variables are mutable by default (mutating in place with zero allocations); function parameters require explicit `mut` for exclusivity.",
+                code: "cfg = ServerConfig.local(8080_u16)\ncfg.scale_pool!(512)\n\n# Local variables are mutable by default; function params require `mut`\nputs \"scaled max_conns=#{cfg.max_conns}\""
               }
             ]
           }
@@ -380,6 +380,12 @@ window.DEMANTOID_BLOCK2_EN = [
               ["`a ?? b` / `a ??= b`", "Lazy nullish coalescing / assignment", "`timeout = cfg.timeout ?? 30`"],
               ["`try expr`", "**Prefix error propagation** on `Result[T, E]`", "`cfg = try load_config(path)`"]
             ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Compile-Time Panic-Free Guarantee: `.unwrap` & `.unwrap_err` Are Banned (`T0020`)",
+            text: "Unlike Rust, Demantoid **forbids `.unwrap` and `.unwrap_err` at compile time** with diagnostic **`T0020`** (*\"`.unwrap` does not exist in Demantoid (Demantoid is a panic-free language)\"*). Every `Option[T]` and `Result[T, E]` must be handled explicitly using `??`, `??=`, `?.`, `try`, `or return`/`or next`/`or break`, `if v = opt`, or exhaustive `match`."
           }
         ]
       },
@@ -445,8 +451,8 @@ window.DEMANTOID_BLOCK2_EN = [
             type: "code",
             lang: "dm",
             doctest: true,
-            title: "error_flow_demo.dm — Narrowing, `try`, `defer`, `or return`, and `or do ... end`",
-            code: "module ErrorFlowDemo\nimport std.error\n\nenum ConfigError = MissingHost | InvalidPort(Int64)\n\nstruct Endpoint\n  host: String\n  port: Int64\nend\n\ndef parse_port(raw: Int64?) -> Result[Int64, ConfigError]\n  # Control-flow narrowing: `raw` narrows from `Int64?` to `Int64`\n  return Ok(8080) if raw == nil\n  return Err(ConfigError::InvalidPort(raw)) unless 1 <= raw <= 65_535\n  Ok(raw)\nend\n\ndef build_endpoint(host: StrView?, raw_port: Int64?) -> Result[Endpoint, ConfigError]\n  # `defer` ALWAYS executes on scope exit, even when `try` early-returns `Err`\n  defer { puts \"endpoint validation finished\" }\n\n  h = host or return Err(ConfigError::MissingHost)\n  port = try parse_port(raw_port)\n  Ok(Endpoint.new(host: h.to_string, port:))\nend\n\ndef main -> Int64\n  ep = build_endpoint(Some(\"api.demantoid.dev\"), Some(443)) or do\n    puts \"falling back to local endpoint\"\n    Endpoint.new(host: \"127.0.0.1\".to_string, port: 8080)\n  end\n  puts \"#{ep.host}:#{ep.port}\"\n  0\nend"
+            title: "error_flow_demo.dm — Narrowing, `?.`, `??=`, `.map_err`, `or next`/`or break`, `try`, and loop-scoped `defer`",
+            code: "module ErrorFlowDemo\nimport std.error\nimport std.text.string\n\nenum ConfigError = MissingHost | InvalidPort(Int64) | BadPortText\n\nstruct Address\n  city: String\nend\n\nstruct Profile\n  address: Address?\nend\n\nstruct Endpoint\n  host: String\n  port: Int64\nend\n\ndef parse_port(raw: Int64?) -> Result[Int64, ConfigError]\n  # Control-flow narrowing: `raw` narrows from `Int64?` to `Int64`\n  return Ok(8080) if raw == nil\n  return Err(ConfigError::InvalidPort(raw)) unless 1 <= raw <= 65_535\n  Ok(raw)\nend\n\ndef parse_port_text(raw: StrView) -> Result[Int64, ConfigError]\n  # `.map_err` converts lower-level parse errors into domain errors before `try`\n  n = try raw.trim.parse_int.map_err(|_| ConfigError::BadPortText)\n  parse_port(Some(n))\nend\n\ndef build_endpoint(host: StrView?, raw_port: Int64?) -> Result[Endpoint, ConfigError]\n  # Function-scoped `defer` runs on EVERY exit path (even when `try` returns `Err`)\n  defer { puts \"releasing validation lock\" }\n\n  h = host or return Err(ConfigError::MissingHost)\n  port = try parse_port(raw_port)\n  Ok(Endpoint.new(host: h.to_string, port:))\nend\n\ndef sum_valid_ports(entries: Array[StrView]) -> Int64\n  total = 0\n  for raw in entries\n    # Block-scoped `defer` inside a loop runs at the end of EACH iteration\n    defer { }\n    break if raw == \"STOP\"\n    port = parse_port_text(raw) or next\n    total += port\n  end\n  total\nend\n\ndef main -> Int64\n  # Safe navigation `?.` + lazy coalescing assignment `??=`\n  prof: Profile? = Some(Profile.new(address: Some(Address.new(city: \"Zurich\".to_string))))\n  city = prof?.address?.city ?? \"unknown\"\n  cached_port: Int64? = nil\n  cached_port ??= 443\n\n  ep = build_endpoint(Some(\"api.demantoid.dev\"), cached_port) or do\n    puts \"falling back to local endpoint\"\n    Endpoint.new(host: \"127.0.0.1\".to_string, port: 8080)\n  end\n  total = sum_valid_ports([\"80\", \"bad\", \"443\", \"STOP\", \"9000\"])\n  puts \"#{ep.host}:#{ep.port} city=#{city} sum=#{total}\"\n  0\nend"
           }
         ]
       },
@@ -613,6 +619,18 @@ window.DEMANTOID_BLOCK2_EN = [
             kind: "info",
             title: "Zero-allocation short interpolations",
             text: "Because any `String` up to **23 bytes** lives inline in SSO, short string interpolations like `\"id=#{id}\"` or `\"#{host}:#{port}\"` (when `<= 23B`) never touch `malloc` or `free`."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Tracing `String` COW detachment (`rc == 1` in-place vs `rc > 1` detach)",
+            code: "a = String.with_capacity(64)\na << \"demantoid-runtime-buffer-header\"   # Heap, rc == 1 -> mutates in place\nb = a.clone                               # O(1) atomic rc += 1 -> now rc == 2 (shared)\nb << \"-v2\"                                # Sees rc > 1 -> detaches b to unique buffer (rc == 1); a untouched\nb << \"-rc1\"                               # Now b has rc == 1 -> mutates in place again (0 copies)"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "`String` (O(1) COW) vs `Array[T]` (O(N) deep copy unless `take`)",
+            text: "`String.clone` is **O(1)** (bitwise copy for SSO/Static, atomic `rc += 1` for Heap with Copy-on-Write on mutation). By contrast, `Array[T]` is strictly uniquely owned: `arr.clone` performs an **O(N) deep copy** of its elements. When transferring ownership of a large `Array[T]` without copying, pass it explicitly with `take arr` (see [Ch. 3.1](#guide/mvs-ownership-raii))."
           }
         ]
       },
@@ -788,7 +806,7 @@ window.DEMANTOID_BLOCK2_EN = [
               ["`Printable`", "`def to_s -> String`", "Display formatting and `\"#{val}\"` string interpolation."],
               ["`Debug`", "`def inspect -> String`", "Developer-facing structural formatting (derivable via `#[derive(Debug)]`)."],
               ["`Default`", "`def default -> Self`", "`MyType.default` neutral initial values in generic containers."],
-              ["`Clone`", "`def clone -> Self`", "Explicit cloning of owned values (`Locked[T: Clone]`, `OnceCell[T: Clone]`)."],
+              ["`Clone`", "`def clone -> Self`", "Explicit cloning of owned values (`OnceCell[T: Clone]`, `Array.clone`; note `Locked[T]` mutates in place without requiring `Clone`)."],
               ["`Error`", "`def message -> StrView`, `def code -> Int64`", "Uniform typed error reporting across `std.error`."],
               ["`Copy` / `Drop`", "Compiler marker / `def drop!`", "Bitwise-copyable stack values (`Copy`) and deterministic LIFO RAII cleanup (`Drop`)."]
             ]
@@ -865,8 +883,8 @@ window.DEMANTOID_BLOCK2_EN = [
             type: "code",
             lang: "dm",
             doctest: true,
-            title: "traits_and_composition.dm — `const` generics, `via`/`delegate`, `extend` units, and `Enumerable[T]`",
-            code: "module TraitsAndComposition\nimport std.prelude\nimport std.col.iter\nimport std.os.time\nimport std.core.mem\n\n# 1. Generic struct with `const` generic capacity\nstruct SmallBuf[T: Copy, const N: Size]\n  data: FixedArray[T, N]\n  len: Size\nend\n\n# 2. Trait + zero-boilerplate composition (`via @field` and `delegate`)\ntrait Auditable\n  def audit_tag -> StrView\nend\n\nstruct AuditMeta\n  tag: String\n  rev: Int64\nend\n\nimpl Auditable for AuditMeta\n  pub def audit_tag -> StrView = @tag\nend\n\nimpl AuditMeta\n  pub def bump_rev!\n    @rev += 1\n  end\nend\n\nstruct Invoice\n  cents: Int64\n  audit: AuditMeta\nend\n\nimpl Auditable for Invoice via @audit\n\nimpl Invoice\n  delegate :bump_rev! to: @audit\nend\n\n# 3. Enumerable[T] with `yield` unlocks 19 zero-GC default methods\nstruct StepRange\n  start_v: Int64\n  stop_v: Int64\nend\n\nimpl Enumerable[Int64] for StepRange\n  pub def each\n    mut i = @start_v\n    while i < @stop_v\n      yield i\n      i += 1\n    end\n  end\nend\n\ndef main -> Int64\n  mut inv = Invoice.new(cents: 2_500, audit: AuditMeta.new(tag: \"INV-1\".to_string, rev: 1))\n  inv.bump_rev!\n\n  # Lexical `extend` units from `std.os.time` and `std.core.mem`\n  timeout = 5.seconds\n  buf_cap = 64.kb\n\n  # `Enumerable[Int64]` default methods (`select`, `map`, `reduce`)\n  r = StepRange.new(start_v: 1, stop_v: 6)\n  evens_sum = r.select { |x| x % 2 == 0 }.reduce(0) { |acc, x| acc + x }\n\n  puts \"tag=#{inv.audit_tag} rev=#{inv.audit.rev} timeout=#{timeout.as_ms}ms cap=#{buf_cap}B sum=#{evens_sum}\"\n  0\nend"
+            title: "traits_and_composition.dm — `const` generics, `via`/`delegate`, custom `extend` (primitive + user struct), and `Enumerable[T]`",
+            code: "module TraitsAndComposition\nimport std.prelude\nimport std.col.iter\nimport std.os.time\nimport std.core.mem\n\n# 1. Generic struct with `const` generic capacity\nstruct SmallBuf[T: Copy, const N: Size]\n  data: FixedArray[T, N]\n  len: Size\nend\n\n# 2. Trait + zero-boilerplate composition (`via @field` and `delegate`)\ntrait Auditable\n  def audit_tag -> StrView\nend\n\nstruct AuditMeta\n  tag: String\n  rev: Int64\nend\n\nimpl Auditable for AuditMeta\n  pub def audit_tag -> StrView = @tag\nend\n\nimpl AuditMeta\n  pub def bump_rev!\n    @rev += 1\n  end\nend\n\nstruct Invoice\n  cents: Int64\n  audit: AuditMeta\nend\n\nimpl Auditable for Invoice via @audit\n\nimpl Invoice\n  delegate :bump_rev! to: @audit\nend\n\n# 3. Lexical `extend`: custom domain units on `Int64` AND extending a user `struct`\nmodule FinanceUnits\n  extend Int64\n    pub def dollars -> Int64 = self * 100\n    pub def bps_of(amount: Int64) -> Int64 = (amount * self) / 10_000\n  end\n\n  extend Invoice\n    pub def summary_line -> String = \"#{self.audit_tag}: $#{self.cents / 100}\"\n  end\nend\n\nusing FinanceUnits\n\n# 4. Enumerable[T] with `yield` unlocks 19 zero-GC default methods\nstruct StepRange\n  start_v: Int64\n  stop_v: Int64\nend\n\nimpl Enumerable[Int64] for StepRange\n  pub def each\n    i = @start_v\n    while i < @stop_v\n      yield i\n      i += 1\n    end\n  end\nend\n\ndef main -> Int64\n  inv = Invoice.new(cents: 25.dollars, audit: AuditMeta.new(tag: \"INV-1\".to_string, rev: 1))\n  inv.bump_rev!\n  fee = 250.bps_of(inv.cents)\n\n  # Lexical `extend` units from `std.os.time` and `std.core.mem`\n  timeout = 5.seconds\n  buf_cap = 64.kb\n\n  # `Enumerable[Int64]` default methods (`select`, `map`, `reduce`)\n  r = StepRange.new(start_v: 1, stop_v: 6)\n  evens_sum = r.select { |x| x % 2 == 0 }.reduce(0) { |acc, x| acc + x }\n\n  puts \"#{inv.summary_line} fee=#{fee}c rev=#{inv.audit.rev} timeout=#{timeout.as_ms}ms cap=#{buf_cap}B sum=#{evens_sum}\"\n  0\nend"
           },
           {
             type: "callout",
@@ -1002,6 +1020,13 @@ window.DEMANTOID_BLOCK2_EN = [
             kind: "warning",
             title: "`#[derive(Debug)]` in `no_alloc` modules",
             text: "Because `Debug.inspect` returns an owned `String`, `#[derive(Debug)]` is statically rejected in `no_alloc` modules, whereas `#[derive(Equatable, Comparable, Hashable, Default, Clone)]` is 100% `no_alloc`-safe. For enums, `#[derive(Default)]` requires explicitly tagging a unit variant with `#[default]`."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            doctest: true,
+            title: "serde_and_alias.dm — `#[derive(Serialize, Deserialize)]` JSON roundtrip & `#[alias(...)]`",
+            code: "module SerdeAndAlias\nimport std.data.value\nimport std.data.json\n\n#[derive(Serialize, Deserialize)]\npub struct UserRecord\n  name: String\n  age: Int64\n  active: Bool\nend\n\n# Ruby-style function & method aliases with `#[alias(\"name1\", \"name2\")]`\n#[alias(\"greet_user\")]\ndef format_greeting(name: StrView) -> String\n  \"hello, #{name}\"\nend\n\nimpl UserRecord\n  #[alias(\"summary\", \"to_s\")]\n  pub def describe -> String\n    \"#{@name} (age=#{@age}, active=#{@active})\"\n  end\nend\n\ndef main -> Int64\n  u = UserRecord.new(name: \"Ada\".to_string, age: 36, active: true)\n  raw_json = u.to_json\n  restored = UserRecord.from_json(raw_json.as_str) or return 1\n  puts \"#{greet_user(restored.name)} | #{restored.summary} | json=#{raw_json}\"\n  0\nend"
           }
         ]
       },

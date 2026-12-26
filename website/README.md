@@ -1,6 +1,6 @@
 # Demantoid Official Interactive Documentation & Tutorial
 
-A **zero-dependency** static web application (pure HTML5 + CSS3 + vanilla JavaScript — no `node_modules` and no build step) offering the full step-by-step tutorial (including vendor-neutral GPU compute, FP8/FP4, and `std.ml`), language reference, interactive 65-module `std/` explorer, and live **Formal Verifier → LLVM 23** optimization pipeline visualizer, with built-in **English (default) and Spanish (`EN` / `ES`)** translation.
+A **zero-dependency** static web application (pure HTML5 + CSS3 + vanilla JavaScript — no `node_modules` and no build step) offering the full step-by-step tutorial (including vendor-neutral GPU compute, FP8/FP4, and `std.ml`), language reference, interactive 67-module `std/` explorer, and live **Formal Verifier → LLVM 23** optimization pipeline visualizer, with built-in **English (default) and Spanish (`EN` / `ES`)** translation.
 
 ## Quick Start
 
@@ -31,7 +31,7 @@ Open `website/index.html` directly in your browser. All scripts load cleanly wit
 - **Interactive Code Tabs & Local Progress**: Switch between Rust/Go/Ruby/TS/C++ comparisons, OS install steps, or verified vs LLVM IR views; mark chapters complete and solve end-of-chapter quizzes with instant feedback.
 - **Automated Doc Validation & Doctests**: Run `node website/scripts/validate_docs.mjs --check-dm` to verify JS syntax, 100% EN/ES parity, zero broken `#guide/` links, and run `dm check` / `dm verify` on standalone `.dm` examples.
 - **Native Demantoid Syntax Highlighter (`highlighter.js`)**: Single-pass tokenizer for formal verification and GPU keywords (`verified`, `total`, `requires`, `ensures`, `invariant`, `forall`, `proof`, `old`, `no_alloc`, `trusted`, `extern_spec`, `gpu`, `kernel`, `fast_math`, `dispatch`), `@fields`, `:symbols`, ranges `..`/`..=`/`...`, `==>`, `|>`, `#{interpolation}`, and raw strings `r#"..."#`, plus `bash`, `llvm`, `c`, `toml`, and `json`.
-- **Instant Search (`Ctrl+K` / `Cmd+K` or `/`)**: Accent-tolerant search across all chapters, sections, `dm` CLI commands, and all 65 `std/` modules in the active language with full keyboard navigation (`↑`, `↓`, `Enter`, `Esc`).
+- **Instant Search (`Ctrl+K` / `Cmd+K` or `/`)**: Accent-tolerant search across all chapters, sections, `dm` CLI commands, and all 67 `std/` modules in the active language with full keyboard navigation (`↑`, `↓`, `Enter`, `Esc`).
 - **Standard Library Explorer (`#stdlib`)**: Live filtering across all 12 domains (`Root`, `std.core.*`, `std.col.*`, `std.text.*`, `std.io.*`, `std.os.*`, `std.sync.*`, `std.crypto.*`, `std.net.*`, `std.data.*`, `std.math.*`, `std.gpu / std.ml`), `no_alloc` / `verified` toggle chips, and expandable API cards with copyable imports and examples.
 - **Interactive Verifier → LLVM 23 Pipeline**: Visually demonstrates how `requires`, `ensures`, `total`, `MVS`, and `no_alloc` lower to `@llvm.assume`, `range(...)`, `willreturn`, `noalias`, and `nofree`.
 
@@ -48,9 +48,9 @@ website/
 ├── serve.sh            # Zero-dependency local HTTP server launcher
 ├── README.md           # This guide
 └── data/
-    ├── stdlib-api.js   # Source-extracted API signatures & contracts for all 65 std/ modules
-    ├── en/             # English tutorial (block0.js..block7.js), guide metadata & 65-module stdlib catalog
-    └── es/             # Spanish tutorial (block0.js..block7.js), guide metadata & 65-module stdlib catalog
+    ├── stdlib-api.js   # Source-extracted API signatures & contracts for all 67 std/ modules
+    ├── en/             # English tutorial (block0.js..block7.js), guide metadata & 67-module stdlib catalog
+    └── es/             # Spanish tutorial (block0.js..block7.js), guide metadata & 67-module stdlib catalog
 ```
 
 ## Deep-Link Hash Routes
@@ -58,4 +58,4 @@ website/
 - `#home` — Overview, key metrics, interactive pipeline, and chapter roadmap.
 - `#guide/<slug>` — Specific tutorial chapter (and `#guide/<slug>/<section>`).
 - `#stdlib` & `#stdlib/<module>` — Standard library explorer (auto-expands the linked module).
-- `#cli` — Quick reference for all 11 `dm` subcommands and the proof-guided optimizer.
+- `#cli` — Quick reference for all 14 `dm` subcommands and the proof-guided optimizer.

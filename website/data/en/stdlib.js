@@ -1,4 +1,4 @@
-// Demantoid Standard Library Complete Reference (65 Modules · 12 Domains · EN)
+// Demantoid Standard Library Complete Reference (67 Modules · 12 Domains · EN)
 // Auto-loaded via <script src="data/en/stdlib.js"></script>
 
 window.DEMANTOID_I18N = window.DEMANTOID_I18N || {};
@@ -34,7 +34,7 @@ window.DEMANTOID_I18N.en.stdlib = {
       "id": "io",
       "label": "std.io.*",
       "prefix": "std.io",
-      "description": "Composable Reader/Writer/Seeker traits, buffered I/O, byte buffers, RAII filesystem access, safe path handling, and DEFLATE/Gzip/Zlib/LZ4/TAR."
+      "description": "Composable Reader/Writer/Seeker traits, buffered I/O, byte buffers, RAII filesystem access, safe path handling, and pure-Demantoid DEFLATE/Gzip/Zlib/LZ4/ZIP/Bzip2/Zstd/TAR."
     },
     {
       "id": "os",
@@ -52,7 +52,7 @@ window.DEMANTOID_I18N.en.stdlib = {
       "id": "crypto",
       "label": "std.crypto.*",
       "prefix": "std.crypto",
-      "description": "Modern cryptography with volatile zeroize! and constant-time equality (SHA-2/3, BLAKE2s, HMAC, AEAD, X25519, Ed25519), CSPRNG, codecs, and UUIDs."
+      "description": "Modern pure-Demantoid cryptography with volatile zeroize! and constant-time equality (SHA-2/3, BLAKE2s, HMAC, AEAD, X25519, Ed25519, P-256, RSA-PSS), native TLS 1.3, X.509/ASN.1 DER/PEM, CSPRNG, codecs, and UUIDs."
     },
     {
       "id": "net",
@@ -707,7 +707,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         {
           "title": "O(1) FixedPool64 Slab Manager & Memory Budget Units",
           "caption": "Manage connection IDs in a zero-heap bitmask slab pool and compute page-aligned memory budgets with .kb / .mb extensions.",
-          "code": "module SlabBudget\n\nimport std.core.mem\n\ndef main -> Int64\n  budget = 64.kb + 2.mb\n  page_aligned = mem.align_page_up(budget.to_u64 + 137_u64)\n  pad = mem.pad_bytes(budget.to_u64 + 137_u64, 4096_u64)\n  puts \"Budget=#{budget} B, aligned=#{page_aligned} B (pad=#{pad} B)\"\n\n  pool = FixedPool64.new\n  s0 = pool.alloc!(1001).unwrap\n  s1 = pool.alloc!(1002).unwrap\n  assert pool.used_count == 2_u64\n  assert pool.free!(s0)\n\n  stats = PoolStats.from_counts(pool.used_count, pool.capacity, 2_u64, 1_u64)\n  puts \"Pool active=#{stats.active}/#{stats.capacity} free=#{stats.free_pct}%\"\n  _ = pool.clear_secure!\n  assert pool.empty?\n  0\nend"
+          "code": "module SlabBudget\n\nimport std.core.mem\n\ndef main -> Int64\n  budget = 64.kb + 2.mb\n  page_aligned = mem.align_page_up(budget.to_u64 + 137_u64)\n  pad = mem.pad_bytes(budget.to_u64 + 137_u64, 4096_u64)\n  puts \"Budget=#{budget} B, aligned=#{page_aligned} B (pad=#{pad} B)\"\n\n  pool = FixedPool64.new\n  s0 = pool.alloc!(1001) or return 1\n  s1 = pool.alloc!(1002) or return 1\n  assert pool.used_count == 2_u64\n  assert pool.free!(s0)\n\n  stats = PoolStats.from_counts(pool.used_count, pool.capacity, 2_u64, 1_u64)\n  puts \"Pool active=#{stats.active}/#{stats.capacity} free=#{stats.free_pct}%\"\n  _ = pool.clear_secure!\n  assert pool.empty?\n  0\nend"
         }
       ],
       "snippet": "module SensorPipeline\nno_alloc\n\nimport std.core.mem\n\ndef main -> Int64\n  # 1. Buffer sliding-window sensor samples on the stack\n  samples = RingBufI64.new\n  assert samples.push!(410)\n  assert samples.push!(425)\n  assert samples.push!(418)\n  assert samples.size == 3_u64\n\n  first = samples.pop_or_zero!\n  assert first == 410 && samples.remaining == 62_u64\n\n  # 2. Allocate 16-byte aligned scratch regions inside BumpArena256\n  arena = BumpArena256.new\n  if off1 = arena.alloc_aligned!(12_u64, 8_u64)\n    assert off1 == 0_u64\n    assert arena.write_byte!(off1, 0xA5_u8)\n  end\n  if off2 = arena.alloc_aligned!(32_u64, 16_u64)\n    assert off2 == 16_u64\n  end\n\n  # Securely zero scratch memory before returning\n  _ = arena.reset_secure!\n  assert arena.used == 0_u64\n  0\nend"
@@ -961,7 +961,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         {
           "title": "Implementing Enumerable[T] on a Custom Struct",
           "caption": "Implement just `each` on a custom Fibonacci sequence struct to unlock map, select, find, and reduce automatically.",
-          "code": "module CustomEnumerable\n\nimport std.prelude\nimport std.col.iter\n\npub struct FibLimit\n  limit: Int64\nend\n\nimpl Enumerable[Int64] for FibLimit\n  pub def each\n    a = 0\n    b = 1\n    while a <= @limit\n      yield a\n      nxt = a + b\n      a = b\n      b = nxt\n    end\n  end\nend\n\ndef main -> Int64\n  fibs = FibLimit.new(limit: 100)\n  evens = fibs.select do |x| x % 2 == 0 end\n  sum_evens = fibs.reduce(0) do |acc, x|\n    if x % 2 == 0 then acc + x else acc end\n  end\n  first_big = fibs.find do |x| x > 50 end\n\n  puts \"Even Fibs <= 100 count=#{evens.size}, sum=#{sum_evens}\"\n  assert sum_evens == 44\n  assert first_big.unwrap == 55\n  0\nend"
+          "code": "module CustomEnumerable\n\nimport std.prelude\nimport std.col.iter\n\npub struct FibLimit\n  limit: Int64\nend\n\nimpl Enumerable[Int64] for FibLimit\n  pub def each\n    a = 0\n    b = 1\n    while a <= @limit\n      yield a\n      nxt = a + b\n      a = b\n      b = nxt\n    end\n  end\nend\n\ndef main -> Int64\n  fibs = FibLimit.new(limit: 100)\n  evens = fibs.select do |x| x % 2 == 0 end\n  sum_evens = fibs.reduce(0) do |acc, x|\n    if x % 2 == 0 then acc + x else acc end\n  end\n  first_big = fibs.find do |x| x > 50 end\n\n  puts \"Even Fibs <= 100 count=#{evens.size}, sum=#{sum_evens}\"\n  assert sum_evens == 44\n  assert (first_big ?? 0) == 55\n  0\nend"
         }
       ],
       "snippet": "module LazyPipeline\n\nimport std.prelude\nimport std.col.iter\n\ndef main -> Int64\n  # Lazily inspect page 2 (skip 5, take 4) of even timestamps paired with weights\n  timestamps = iter.range_iter_step(100, 200, 2)\n  page = iter.take_iter(iter.drop_iter(timestamps, 5), 4)\n  weights = iter.array_iter([10, 20, 30, 40, 50])\n\n  paired = iter.zip_iter(page, weights)\n  weighted_sum = paired.reduce(0) do |acc, pair|\n    (ts, w) = pair\n    acc + ts * w\n  end\n\n  puts \"Weighted page sum: #{weighted_sum}\"\n  assert weighted_sum > 0\n  0\nend"
@@ -1015,7 +1015,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         {
           "title": "Frequency Analysis & Bucket Grouping with tally and group_by",
           "caption": "Count HTTP status codes with map.tally and group endpoint paths by status class with map.group_by.",
-          "code": "module LogAggregator\n\nimport std.prelude\nimport std.col.map\n\npub struct RequestLog\n  path: String\n  status: Int64\nend\n\ndef main -> Int64\n  codes = [200, 200, 404, 500, 200, 404, 201]\n  counts = map.tally(codes)\n  puts \"200 OK count: #{counts.get_or(200, 0)}\"\n  assert counts.get_or(404, 0) == 2\n\n  logs = [\n    RequestLog.new(path: \"/health\", status: 200),\n    RequestLog.new(path: \"/orders\", status: 201),\n    RequestLog.new(path: \"/missing\", status: 404),\n    RequestLog.new(path: \"/pay\", status: 500)\n  ]\n  by_class = map.group_by(logs) do |r| r.status / 100 end\n\n  for (cls, entries) in by_class\n    puts \"#{cls}xx -> #{entries.size} request(s)\"\n  end\n  assert by_class.get(2).unwrap.size == 2_u64\n  0\nend"
+          "code": "module LogAggregator\n\nimport std.prelude\nimport std.col.map\n\npub struct RequestLog\n  path: String\n  status: Int64\nend\n\ndef main -> Int64\n  codes = [200, 200, 404, 500, 200, 404, 201]\n  counts = map.tally(codes)\n  puts \"200 OK count: #{counts.get_or(200, 0)}\"\n  assert counts.get_or(404, 0) == 2\n\n  logs = [\n    RequestLog.new(path: \"/health\", status: 200),\n    RequestLog.new(path: \"/orders\", status: 201),\n    RequestLog.new(path: \"/missing\", status: 404),\n    RequestLog.new(path: \"/pay\", status: 500)\n  ]\n  by_class = map.group_by(logs) do |r| r.status / 100 end\n\n  for (cls, entries) in by_class\n    puts \"#{cls}xx -> #{entries.size} request(s)\"\n  end\n  if Some(ok_entries) = by_class.get(2) then assert ok_entries.size == 2_u64 else assert false end\n  0\nend"
         },
         {
           "title": "Pre-Sized Symbol Table with Safe Updates & Deletion",
@@ -1023,7 +1023,7 @@ window.DEMANTOID_I18N.en.stdlib = {
           "code": "module EnvConfig\n\nimport std.prelude\nimport std.col.map\n\ndef main -> Int64\n  cfg = Map[String, Int64].with_capacity(32)\n  cfg.set!(\"max_conns\", 256)\n  cfg.set!(\"timeout_ms\", 5000)\n  cfg.set!(\"retries\", 3)\n\n  # Heterogeneous lookup & safe fallback\n  retries = cfg.get_or(\"retries\", 1)\n  workers = cfg.get_or(\"workers\", 8)\n  assert retries == 3 && workers == 8\n\n  if removed = cfg.delete!(\"retries\")\n    puts \"Removed deprecated retries=#{removed}\"\n  end\n  assert !cfg.has?(\"retries\") && cfg.size == 2\n\n  for (k, v) in cfg\n    puts \"  #{k} = #{v}\"\n  end\n  0\nend"
         }
       ],
-      "snippet": "module LogAggregator\n\nimport std.prelude\nimport std.col.map\n\npub struct RequestLog\n  path: String\n  status: Int64\nend\n\ndef main -> Int64\n  codes = [200, 200, 404, 500, 200, 404, 201]\n  counts = map.tally(codes)\n  puts \"200 OK count: #{counts.get_or(200, 0)}\"\n  assert counts.get_or(404, 0) == 2\n\n  logs = [\n    RequestLog.new(path: \"/health\", status: 200),\n    RequestLog.new(path: \"/orders\", status: 201),\n    RequestLog.new(path: \"/missing\", status: 404),\n    RequestLog.new(path: \"/pay\", status: 500)\n  ]\n  by_class = map.group_by(logs) do |r| r.status / 100 end\n\n  for (cls, entries) in by_class\n    puts \"#{cls}xx -> #{entries.size} request(s)\"\n  end\n  assert by_class.get(2).unwrap.size == 2_u64\n  0\nend"
+      "snippet": "module LogAggregator\n\nimport std.prelude\nimport std.col.map\n\npub struct RequestLog\n  path: String\n  status: Int64\nend\n\ndef main -> Int64\n  codes = [200, 200, 404, 500, 200, 404, 201]\n  counts = map.tally(codes)\n  puts \"200 OK count: #{counts.get_or(200, 0)}\"\n  assert counts.get_or(404, 0) == 2\n\n  logs = [\n    RequestLog.new(path: \"/health\", status: 200),\n    RequestLog.new(path: \"/orders\", status: 201),\n    RequestLog.new(path: \"/missing\", status: 404),\n    RequestLog.new(path: \"/pay\", status: 500)\n  ]\n  by_class = map.group_by(logs) do |r| r.status / 100 end\n\n  for (cls, entries) in by_class\n    puts \"#{cls}xx -> #{entries.size} request(s)\"\n  end\n  if Some(ok_entries) = by_class.get(2) then assert ok_entries.size == 2_u64 else assert false end\n  0\nend"
     },
     {
       "name": "std.col.set",
@@ -1141,15 +1141,15 @@ window.DEMANTOID_I18N.en.stdlib = {
         {
           "title": "O(1) Bounded LruCache & Min-Heap Task Scheduler",
           "caption": "Combine LruCache for hot session lookups with BinaryHeap (min-heap) to dispatch the earliest-deadline jobs first.",
-          "code": "module CacheAndScheduler\n\nimport std.prelude\nimport std.col.deque\n\npub struct Job\n  deadline_ms: Int64\n  id: Int64\nend\n\nimpl Comparable for Job\n  pub def compare(other: Job) -> Int64\n    @deadline_ms - other.deadline_ms\n  end\nend\n\ndef main -> Int64\n  # 1. Bounded LRU cache of capacity 2\n  cache = LruCache[String, Int64].with_capacity(2)\n  cache.put!(\"alpha\", 10)\n  cache.put!(\"beta\", 20)\n  assert cache.get!(\"alpha\").unwrap == 10 # promotes \"alpha\"\n  cache.put!(\"gamma\", 30)                # evicts \"beta\"\n  assert !cache.has?(\"beta\") && cache.has?(\"alpha\")\n\n  # 2. Min-heap scheduler pops smallest deadline first\n  pq = BinaryHeap[Job].new\n  pq.push!(Job.new(deadline_ms: 500, id: 1))\n  pq.push!(Job.new(deadline_ms: 120, id: 2))\n  pq.push!(Job.new(deadline_ms: 300, id: 3))\n\n  first = pq.pop!.unwrap\n  puts \"Next job id=#{first.id} due at #{first.deadline_ms}ms\"\n  assert first.id == 2\n  0\nend"
+          "code": "module CacheAndScheduler\n\nimport std.prelude\nimport std.col.deque\n\npub struct Job\n  deadline_ms: Int64\n  id: Int64\nend\n\nimpl Comparable for Job\n  pub def compare(other: Job) -> Int64\n    @deadline_ms - other.deadline_ms\n  end\nend\n\ndef main -> Int64\n  # 1. Bounded LRU cache of capacity 2\n  cache = LruCache[String, Int64].with_capacity(2)\n  cache.put!(\"alpha\", 10)\n  cache.put!(\"beta\", 20)\n  assert (cache.get!(\"alpha\") ?? 0) == 10 # promotes \"alpha\"\n  cache.put!(\"gamma\", 30)                # evicts \"beta\"\n  assert !cache.has?(\"beta\") && cache.has?(\"alpha\")\n\n  # 2. Min-heap scheduler pops smallest deadline first\n  pq = BinaryHeap[Job].new\n  pq.push!(Job.new(deadline_ms: 500, id: 1))\n  pq.push!(Job.new(deadline_ms: 120, id: 2))\n  pq.push!(Job.new(deadline_ms: 300, id: 3))\n\n  first = pq.pop! or return 1\n  puts \"Next job id=#{first.id} due at #{first.deadline_ms}ms\"\n  assert first.id == 2\n  0\nend"
         },
         {
           "title": "Connected Components with UnionFind & Work-Stealing Deque",
           "caption": "Cluster network hosts with UnionFind and traverse work items FIFO with Deque.",
-          "code": "module ClusterTopology\n\nimport std.prelude\nimport std.col.deque\n\ndef main -> Int64\n  # 6 servers: link (0,1), (1,2), and (3,4)\n  uf = UnionFind.new(6)\n  assert uf.union!(0, 1)\n  assert uf.union!(1, 2)\n  assert uf.union!(3, 4)\n\n  assert uf.connected!(0, 2)\n  assert !uf.connected!(0, 3)\n  assert uf.component_size!(0) == 3\n  assert uf.components == 3 # {0,1,2}, {3,4}, {5}\n\n  # FIFO work queue using Deque\n  q = Deque[Int64].new\n  q.push_back!(10)\n  q.push_back!(20)\n  q.push_front!(5)\n  assert q.pop_front!.unwrap == 5\n  assert q.pop_back!.unwrap == 20\n  puts \"Clusters=#{uf.components}, remaining queue=#{q.size}\"\n  0\nend"
+          "code": "module ClusterTopology\n\nimport std.prelude\nimport std.col.deque\n\ndef main -> Int64\n  # 6 servers: link (0,1), (1,2), and (3,4)\n  uf = UnionFind.new(6)\n  assert uf.union!(0, 1)\n  assert uf.union!(1, 2)\n  assert uf.union!(3, 4)\n\n  assert uf.connected!(0, 2)\n  assert !uf.connected!(0, 3)\n  assert uf.component_size!(0) == 3\n  assert uf.components == 3 # {0,1,2}, {3,4}, {5}\n\n  # FIFO work queue using Deque\n  q = Deque[Int64].new\n  q.push_back!(10)\n  q.push_back!(20)\n  q.push_front!(5)\n  assert (q.pop_front! ?? 0) == 5\n  assert (q.pop_back! ?? 0) == 20\n  puts \"Clusters=#{uf.components}, remaining queue=#{q.size}\"\n  0\nend"
         }
       ],
-      "snippet": "module CacheAndScheduler\n\nimport std.prelude\nimport std.col.deque\n\npub struct Job\n  deadline_ms: Int64\n  id: Int64\nend\n\nimpl Comparable for Job\n  pub def compare(other: Job) -> Int64\n    @deadline_ms - other.deadline_ms\n  end\nend\n\ndef main -> Int64\n  # 1. Bounded LRU cache of capacity 2\n  cache = LruCache[String, Int64].with_capacity(2)\n  cache.put!(\"alpha\", 10)\n  cache.put!(\"beta\", 20)\n  assert cache.get!(\"alpha\").unwrap == 10 # promotes \"alpha\"\n  cache.put!(\"gamma\", 30)                # evicts \"beta\"\n  assert !cache.has?(\"beta\") && cache.has?(\"alpha\")\n\n  # 2. Min-heap scheduler pops smallest deadline first\n  pq = BinaryHeap[Job].new\n  pq.push!(Job.new(deadline_ms: 500, id: 1))\n  pq.push!(Job.new(deadline_ms: 120, id: 2))\n  pq.push!(Job.new(deadline_ms: 300, id: 3))\n\n  first = pq.pop!.unwrap\n  puts \"Next job id=#{first.id} due at #{first.deadline_ms}ms\"\n  assert first.id == 2\n  0\nend"
+      "snippet": "module CacheAndScheduler\n\nimport std.prelude\nimport std.col.deque\n\npub struct Job\n  deadline_ms: Int64\n  id: Int64\nend\n\nimpl Comparable for Job\n  pub def compare(other: Job) -> Int64\n    @deadline_ms - other.deadline_ms\n  end\nend\n\ndef main -> Int64\n  # 1. Bounded LRU cache of capacity 2\n  cache = LruCache[String, Int64].with_capacity(2)\n  cache.put!(\"alpha\", 10)\n  cache.put!(\"beta\", 20)\n  assert (cache.get!(\"alpha\") ?? 0) == 10 # promotes \"alpha\"\n  cache.put!(\"gamma\", 30)                # evicts \"beta\"\n  assert !cache.has?(\"beta\") && cache.has?(\"alpha\")\n\n  # 2. Min-heap scheduler pops smallest deadline first\n  pq = BinaryHeap[Job].new\n  pq.push!(Job.new(deadline_ms: 500, id: 1))\n  pq.push!(Job.new(deadline_ms: 120, id: 2))\n  pq.push!(Job.new(deadline_ms: 300, id: 3))\n\n  first = pq.pop! or return 1\n  puts \"Next job id=#{first.id} due at #{first.deadline_ms}ms\"\n  assert first.id == 2\n  0\nend"
     },
     {
       "name": "std.col.array",
@@ -1212,15 +1212,15 @@ window.DEMANTOID_I18N.en.stdlib = {
         {
           "title": "Batching API Calls with chunks & Moving Averages with windows",
           "caption": "Split IDs into fixed-size batches with array.chunks and compute a 3-point moving average with array.windows and sum_f64.",
-          "code": "module BatchAndSmooth\n\nimport std.prelude\nimport std.col.array\n\ndef main -> Int64\n  # 1. Split 7 job IDs into API batches of size 3\n  ids = [101, 102, 103, 104, 105, 106, 107]\n  batches = array.chunks(ids, 3)\n  assert batches.size.to_int == array.chunk_count(7, 3)\n  for b in batches\n    puts \"Batch: [#{array.join(b, \", \")}]\"\n  end\n\n  # 2. Compute 3-sample moving average over sensor readings\n  readings = [10.0, 14.0, 12.0, 18.0, 20.0]\n  wins = array.windows(readings, 3)\n  assert wins.size.to_int == array.window_count(5, 3)\n  avgs = Array[Float64].new\n  for w in wins\n    avgs.push!(array.sum_f64(w) / 3.0)\n  end\n  puts \"Moving averages: [#{array.join(avgs, \", \")}]\"\n  assert array.first(avgs).unwrap == 12.0\n  0\nend"
+          "code": "module BatchAndSmooth\n\nimport std.prelude\nimport std.col.array\n\ndef main -> Int64\n  # 1. Split 7 job IDs into API batches of size 3\n  ids = [101, 102, 103, 104, 105, 106, 107]\n  batches = array.chunks(ids, 3)\n  assert batches.size.to_int == array.chunk_count(7, 3)\n  for b in batches\n    puts \"Batch: [#{array.join(b, \", \")}]\"\n  end\n\n  # 2. Compute 3-sample moving average over sensor readings\n  readings = [10.0, 14.0, 12.0, 18.0, 20.0]\n  wins = array.windows(readings, 3)\n  assert wins.size.to_int == array.window_count(5, 3)\n  avgs = Array[Float64].new\n  for w in wins\n    avgs.push!(array.sum_f64(w) / 3.0)\n  end\n  puts \"Moving averages: [#{array.join(avgs, \", \")}]\"\n  assert (array.first(avgs) ?? 0.0) == 12.0\n  0\nend"
         },
         {
           "title": "Order-Preserving Deduplication, Flattening & Linspace Sampling",
           "caption": "Flatten nested tag groups, deduplicate while preserving order, and generate evenly spaced evaluation grid points.",
-          "code": "module TagsAndGrid\n\nimport std.prelude\nimport std.col.array\n\ndef main -> Int64\n  groups = [\n    [\"core\", \"simd\", \"no_alloc\"],\n    [\"simd\", \"verified\", \"core\"]\n  ]\n  merged = array.uniq(array.flatten(groups))\n  puts \"Unique tags: #{array.join(merged, \" | \")}\"\n  assert merged.size == 4_u64\n  assert array.index_of(merged, \"verified\").unwrap == 3\n\n  # Generate 5 evenly spaced grid points from 0.0 to 1.0\n  grid = array.linspace(0.0, 1.0, 5)\n  assert grid.size == 5_u64\n  assert array.first(grid).unwrap == 0.0 && array.last(grid).unwrap == 1.0\n  0\nend"
+          "code": "module TagsAndGrid\n\nimport std.prelude\nimport std.col.array\n\ndef main -> Int64\n  groups = [\n    [\"core\", \"simd\", \"no_alloc\"],\n    [\"simd\", \"verified\", \"core\"]\n  ]\n  merged = array.uniq(array.flatten(groups))\n  puts \"Unique tags: #{array.join(merged, \" | \")}\"\n  assert merged.size == 4_u64\n  assert (array.index_of(merged, \"verified\") ?? -1) == 3\n\n  # Generate 5 evenly spaced grid points from 0.0 to 1.0\n  grid = array.linspace(0.0, 1.0, 5)\n  assert grid.size == 5_u64\n  assert (array.first(grid) ?? -1.0) == 0.0 && (array.last(grid) ?? -1.0) == 1.0\n  0\nend"
         }
       ],
-      "snippet": "module BatchAndSmooth\n\nimport std.prelude\nimport std.col.array\n\ndef main -> Int64\n  # 1. Split 7 job IDs into API batches of size 3\n  ids = [101, 102, 103, 104, 105, 106, 107]\n  batches = array.chunks(ids, 3)\n  assert batches.size.to_int == array.chunk_count(7, 3)\n  for b in batches\n    puts \"Batch: [#{array.join(b, \", \")}]\"\n  end\n\n  # 2. Compute 3-sample moving average over sensor readings\n  readings = [10.0, 14.0, 12.0, 18.0, 20.0]\n  wins = array.windows(readings, 3)\n  assert wins.size.to_int == array.window_count(5, 3)\n  avgs = Array[Float64].new\n  for w in wins\n    avgs.push!(array.sum_f64(w) / 3.0)\n  end\n  puts \"Moving averages: [#{array.join(avgs, \", \")}]\"\n  assert array.first(avgs).unwrap == 12.0\n  0\nend"
+      "snippet": "module BatchAndSmooth\n\nimport std.prelude\nimport std.col.array\n\ndef main -> Int64\n  # 1. Split 7 job IDs into API batches of size 3\n  ids = [101, 102, 103, 104, 105, 106, 107]\n  batches = array.chunks(ids, 3)\n  assert batches.size.to_int == array.chunk_count(7, 3)\n  for b in batches\n    puts \"Batch: [#{array.join(b, \", \")}]\"\n  end\n\n  # 2. Compute 3-sample moving average over sensor readings\n  readings = [10.0, 14.0, 12.0, 18.0, 20.0]\n  wins = array.windows(readings, 3)\n  assert wins.size.to_int == array.window_count(5, 3)\n  avgs = Array[Float64].new\n  for w in wins\n    avgs.push!(array.sum_f64(w) / 3.0)\n  end\n  puts \"Moving averages: [#{array.join(avgs, \", \")}]\"\n  assert (array.first(avgs) ?? 0.0) == 12.0\n  0\nend"
     },
     {
       "name": "std.col.algo",
@@ -2005,13 +2005,14 @@ window.DEMANTOID_I18N.en.stdlib = {
       "sourceFile": "std/io/compress.dm",
       "noAlloc": false,
       "verified": true,
-      "shortDesc": "Pure-Demantoid RLE, LZ4, DEFLATE, Gzip, Zlib, and zip-slip-hardened POSIX TAR/TAR.GZ archives.",
-      "summary": "Zero-C-dependency compression and archiving suite implementing PackBits RLE, block LZ4, RFC 1951 DEFLATE (stored, fixed Huffman, and dynamic Huffman), RFC 1952 Gzip, RFC 1950 Zlib, and zip-slip-hardened POSIX ustar TAR/TAR.GZ archives with 4 formally verified bounds and 512-byte alignment kernels.",
+      "shortDesc": "Pure-Demantoid RLE, LZ4, DEFLATE, Gzip, Zlib, ZIP, Bzip2, Zstd, xxHash64, and zip-slip-hardened TAR archives.",
+      "summary": "Zero-C-dependency compression and archiving suite implementing PackBits RLE, block LZ4, RFC 1951 DEFLATE (dynamic Huffman), Gzip, Zlib, PKZIP (`zip_pack`/`zip_unpack`), Bzip2 (`bzip2_*`/`tarbz2_*`), RFC 8878 Zstandard (`zstd_*`/`tarzst_*`), `xxh64`, and zip-slip-hardened POSIX ustar TAR archives with 7 formally verified bounds and header kernels.",
       "why": "Linking external C compression libraries (`libz`, `liblz4`, `libarchive`) complicates static builds and cross-compilation, while untrusted archives routinely carry decompression-bomb and zip-slip (`../`) payloads. `std.io.compress` delivers self-contained codecs with explicit `max_out` caps and path validation.",
       "when": "Import `std.io.compress` for HTTP Gzip/Deflate bodies, Zlib streams, fast LZ4 caching/snapshots, or building/unpacking `.tar` and `.tar.gz` release bundles without native C dependencies.",
       "how": "Every decompressor accepts a mandatory `max_out: Int64` cap to defeat zip bombs, returning `IoError` if output exceeds the limit or checksums (CRC-32 for Gzip, Adler-32 for Zlib) fail. TAR packing/unpacking aligns records to 512-byte blocks via verified `tar_pad_size`/`tar_aligned_size` kernels and validates member paths with `tar_safe_path?`.",
       "types": [
-        "TarEntry"
+        "TarEntry",
+        "ZipEntry"
       ],
       "functions": [
         "lz4_compress_bound",
@@ -2035,10 +2036,27 @@ window.DEMANTOID_I18N.en.stdlib = {
         "tar_list",
         "tar_extract_entry",
         "targz_pack",
-        "targz_unpack"
+        "targz_unpack",
+        "zip_local_header_len",
+        "bzip2_block_limit",
+        "zstd_block_header_size",
+        "zip_pack",
+        "zip_list",
+        "zip_unpack",
+        "zip_extract_entry",
+        "bzip2_compress",
+        "bzip2_decompress",
+        "tarbz2_pack",
+        "tarbz2_unpack",
+        "xxh64",
+        "zstd_compress",
+        "zstd_decompress",
+        "tarzst_pack",
+        "tarzst_unpack"
       ],
       "typeDocs": {
-        "TarEntry": "Represents a single POSIX ustar archive member with `name`, `size`, `mode`, `mtime`, `typeflag`, and raw `data`, plus `file`, `text_file`, and `dir` constructors."
+        "TarEntry": "Represents a single POSIX ustar archive member with `name`, `size`, `mode`, `mtime`, `typeflag`, and raw `data`, plus `file`, `text_file`, and `dir` constructors.",
+        "ZipEntry": "Represents a PKZIP archive entry with `name`, compression method, CRC-32, and `data`, plus `file`, `stored_file`, `text_file`, and `dir` constructors."
       },
       "fnDocs": {
         "lz4_compress_bound": "Formally verified kernel returning the worst-case compressed byte size for an LZ4 block of `n` bytes.",
@@ -2063,7 +2081,23 @@ window.DEMANTOID_I18N.en.stdlib = {
         "targz_pack": "Packs `TarEntry` items into a Gzip-compressed `.tar.gz` archive.",
         "targz_unpack": "Decompresses (bounded by `max_out`) and unpacks a `.tar.gz` archive safely.",
         "TarEntry#text_file": "Constructs a regular-file `TarEntry` from UTF-8 text content.",
-        "TarEntry#data_as_string": "Converts the entry's raw payload bytes into an owned `String`."
+        "TarEntry#data_as_string": "Converts the entry's raw payload bytes into an owned `String`.",
+        "zip_local_header_len": "Formally verified kernel returning the exact PKZIP local file header byte size (`30 + name_len + extra_len`).",
+        "bzip2_block_limit": "Formally verified kernel returning the exact Bzip2 block size (`level * 100_000`) for levels `1..=9`.",
+        "zstd_block_header_size": "Formally verified kernel confirming the 3-byte RFC 8878 Zstandard block header bound.",
+        "zip_pack": "Packs an array of `ZipEntry` items into a standard PKZIP `.zip` archive with CRC-32 and Central Directory.",
+        "zip_list": "Lists entry names from a `.zip` archive's Central Directory without decompressing payloads.",
+        "zip_unpack": "Unpacks a `.zip` archive enforcing `max_out`, CRC-32 integrity, and zip-slip path rejection.",
+        "zip_extract_entry": "Extracts a single named `ZipEntry` from a `.zip` archive bounded by `max_out`.",
+        "bzip2_compress": "Compresses bytes using pure-Demantoid Bzip2 (BWT + MTF + Huffman).",
+        "bzip2_decompress": "Decompresses and CRC-verifies a Bzip2 stream up to `max_out` bytes.",
+        "tarbz2_pack": "Packs `TarEntry` items into a Bzip2-compressed `.tar.bz2` archive.",
+        "tarbz2_unpack": "Decompresses (bounded by `max_out`) and unpacks a `.tar.bz2` archive safely.",
+        "xxh64": "Computes the 64-bit xxHash64 checksum used for fast hashing and Zstd content checksums.",
+        "zstd_compress": "Compresses bytes into an RFC 8878 Zstandard (`.zst`) frame with xxHash64 integrity.",
+        "zstd_decompress": "Decompresses and validates an RFC 8878 Zstandard frame up to `max_out` bytes.",
+        "tarzst_pack": "Packs `TarEntry` items into a Zstd-compressed `.tar.zst` archive.",
+        "tarzst_unpack": "Decompresses (bounded by `max_out`) and unpacks a `.tar.zst` archive safely."
       },
       "examples": [
         {
@@ -2075,6 +2109,11 @@ window.DEMANTOID_I18N.en.stdlib = {
           "title": "Comparing Gzip vs LZ4 Compression for Payload Caching",
           "caption": "Compresses repetitive JSON-like telemetry with both Gzip (for wire transfer) and LZ4 (for low-latency cache storage) and verifies round-trip integrity.",
           "code": "import std.io.compress\nimport std.error\n\ndef benchmark_codecs(payload: StrView) -> Result[Unit, IoError]\n  raw = payload.as_bytes.to_array\n  gz  = compress.gzip_compress(raw)\n  lz4 = compress.lz4_compress(raw)\n  restored_gz  = try compress.gzip_decompress(gz, 1_048_576)\n  restored_lz4 = try compress.lz4_decompress(lz4, 1_048_576)\n  puts \"raw=#{raw.size} gzip=#{gz.size} lz4=#{lz4.size} ok=#{restored_gz.size == restored_lz4.size}\"\n  Ok(Unit)\nend"
+        },
+        {
+          "title": "Packing a ZIP Archive & Compressing with Zstd + Bzip2",
+          "caption": "Builds a pure-Demantoid `.zip` archive, extracts a single entry, and verifies Zstd (`zstd_compress`) and Bzip2 (`bzip2_compress`) roundtrips with zero C libraries.",
+          "code": "import std.io.compress\nimport std.error\n\ndef zip_and_zstd_demo -> Result[Unit, IoError]\n  entries = [\n    ZipEntry.text_file(\"docs/README.txt\", \"Demantoid pure-std ZIP\\n\"),\n    ZipEntry.stored_file(\"meta/version.txt\", \"0.2.0\".as_bytes.to_array)\n  ]\n  archive = try compress.zip_pack(entries)\n  readme = try compress.zip_extract_entry(archive, \"docs/README.txt\", 65_536)\n  assert readme.data_as_string == \"Demantoid pure-std ZIP\\n\"\n\n  raw = \"zstd + bzip2 pure-Demantoid compression roundtrip! \".as_bytes.to_array\n  zst = compress.zstd_compress(raw)\n  bz2 = compress.bzip2_compress(raw)\n  out_zst = try compress.zstd_decompress(zst, 65_536)\n  out_bz2 = try compress.bzip2_decompress(bz2, 65_536)\n  assert compress.xxh64(out_zst, 0_u64) == compress.xxh64(out_bz2, 0_u64)\n  Ok(Unit)\nend"
         }
       ],
       "snippet": "import std.io.compress\nimport std.error\n\ndef build_and_verify_bundle -> Result[Int64, IoError]\n  entries = [\n    TarEntry.dir(\"release/\"),\n    TarEntry.text_file(\"release/manifest.toml\", \"version = \\\"1.2.0\\\"\\n\"),\n    TarEntry.text_file(\"release/NOTES.md\", \"# Release 1.2.0\\nAll checks passed.\\n\")\n  ]\n  tgz = try compress.targz_pack(entries)\n  extracted = try compress.targz_unpack(tgz, 4_194_304)\n  for e in extracted\n    return Err(IoError.other(\"unsafe path\")) unless compress.tar_safe_path?(e.name)\n    if !e.is_dir?\n      puts \"#{e.name}: #{e.size} bytes\"\n    end\n  end\n  Ok(tgz.size.to_i64)\nend"
@@ -2581,10 +2620,13 @@ window.DEMANTOID_I18N.en.stdlib = {
         "level_name",
         "should_emit?",
         "field",
+        "kv",
+        "default_logger",
+        "debug!",
         "info!",
         "warn!",
         "error!",
-        "debug!",
+        "debug_kv!",
         "info_kv!",
         "warn_kv!",
         "error_kv!",
@@ -2619,7 +2661,10 @@ window.DEMANTOID_I18N.en.stdlib = {
         "Logger#log_fields!": "Emits a structured message with fields directly if enabled by `min_level`.",
         "Logger#info!": "Emits an `Info`-level message if enabled.",
         "Logger#warn!": "Emits a `Warn`-level message if enabled.",
-        "Logger#error!": "Emits an `Error`-level message if enabled."
+        "Logger#error!": "Emits an `Error`-level message if enabled.",
+        "kv": "Alias for `field(key, value)` constructing a structured `LogField` pair.",
+        "default_logger": "Returns a default text-mode `Logger` initialized at `LogLevel::Info`.",
+        "debug_kv!": "Emits a `Debug`-level structured log entry with inline key-value pairs."
       },
       "examples": [
         {
@@ -2816,7 +2861,7 @@ window.DEMANTOID_I18N.en.stdlib = {
       "noAlloc": false,
       "verified": true,
       "shortDesc": "POSIX mutexes, RwLock, Condvar, Barrier, Semaphore, and thread-safe Locked[T] / OnceCell[T] wrappers.",
-      "summary": "Provides a complete POSIX synchronization toolkit with deterministic RAII cleanup (`Mutex`, `MutexI64`, `RwLock`, `Condvar`, `Barrier`, `OnceFlag`, `Semaphore`) alongside typed thread-safe containers `Locked[T: Clone]` and `OnceCell[T: Clone]`.",
+      "summary": "Provides a complete POSIX synchronization toolkit with deterministic RAII cleanup (`Mutex`, `MutexI64`, `RwLock`, `Condvar`, `Barrier`, `OnceFlag`, `Semaphore`) alongside typed thread-safe containers `Locked[T]` (scoped `lock! do |mut v| ... end`, no `Clone` bound required) and `OnceCell[T: Clone]`.",
       "why": "Coordinating complex shared state, read-heavy caches, concurrency limits, and multi-phase worker pipelines requires blocking OS primitives rather than busy-spinning on atomics. Managing raw pthread handles manually is error-prone and leaks kernel resources on early returns.",
       "when": "Use `Locked[T]` and `OnceCell[T]` for ergonomic, race-free shared state and one-time lazy initialization across `task_scope` threads. Use `RwLock` for read-mostly configurations, `Semaphore` to bound concurrent jobs/connections, `Barrier` for phased parallel algorithms, and `Mutex` + `Condvar` for custom wait conditions; prefer `std.sync.channel` for producer-consumer work queues.",
       "how": "`Mutex`, `RwLock`, and `Condvar` wrap POSIX `pthread_mutex_t`, `pthread_rwlock_t`, and `pthread_cond_t` through `dm_rt` with `impl Drop` destructors. Generic `Locked[T]` and `OnceCell[T]` store values inside a single-slot heap array guarded by a `Mutex` (and an `AtomicBool` fast path in `OnceCell`) so shallow captures in `task_scope` share one synchronized cell; `barrier_next_gen` and `semaphore_add_permits` are formally verified against overflow.",
@@ -2843,7 +2888,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         "Barrier": "Reusable multi-thread rendezvous barrier that releases all `parties` together and elects exactly one leader per generation.",
         "OnceFlag": "Lightweight atomic one-time execution gate ensuring initialization runs at most once across threads.",
         "Semaphore": "Counting semaphore built on `Mutex` + `Condvar` + `AtomicI64` for bounding concurrent resource access.",
-        "Locked": "Generic `Locked[T: Clone]` wrapper pairing a heap-backed slot with a `Mutex` for safe cross-thread state sharing.",
+        "Locked": "Generic `Locked[T]` wrapper (no `Clone` bound) pairing a heap-backed slot with a `Mutex`; access or mutate `T` exclusively inside `locked.lock! do |mut v| ... end`.",
         "OnceCell": "Generic `OnceCell[T: Clone]` thread-safe container initialized at most once with lock-free read checks after publication."
       },
       "fnDocs": {
@@ -2859,9 +2904,9 @@ window.DEMANTOID_I18N.en.stdlib = {
         "Barrier#wait!": "Blocks until all `parties` arrive; returns `true` for the single elected leader thread and `false` for others.",
         "Semaphore#acquire!": "Decrements an available permit, blocking until another thread calls `release!` if none remain.",
         "Semaphore#release!": "Returns one permit to the semaphore and wakes a waiting thread.",
-        "Locked#get_copy": "Locks the cell, clones the stored value `T`, and releases the lock immediately.",
-        "Locked#swap!": "Replaces the protected value under the lock and returns the previous value.",
-        "OnceCell#get_or_init!": "Initializes the cell on the first caller with `val` and returns the winning value to all callers."
+        "OnceCell#get_or_init!": "Initializes the cell on the first caller with `val` and returns the winning value to all callers.",
+        "Locked#new": "Creates a new mutex-protected `Locked[T]` taking ownership of `val` (`Locked[T].new(take val)`).",
+        "Locked#lock!": "Acquires the mutex, yields exclusive `mut v: T` to the inline block (`locked.lock! do |mut v| ... end`), and guarantees unlock on exit."
       },
       "examples": [
         {
@@ -2871,8 +2916,8 @@ window.DEMANTOID_I18N.en.stdlib = {
         },
         {
           "title": "Two-Phase Parallel Computation with Barrier & Locked[T]",
-          "caption": "Synchronizes three threads across phases using `Barrier`, elects a single leader to publish state into `Locked[String]`, and guards reads.",
-          "code": "import std.sync.mutex\n\ndef phased_pipeline_demo\n  bar = Barrier.new(3)\n  stage = Locked[String].new(take \"booting\".to_string)\n\n  leaders = task_scope do |s|\n    w1 = s.spawn do\n      is_leader = bar.wait!\n      if is_leader then _ = stage.swap!(take \"phase-2\".to_string) end\n      _ = bar.wait!\n      if is_leader then 1 else 0 end\n    end\n\n    w2 = s.spawn do\n      is_leader = bar.wait!\n      if is_leader then _ = stage.swap!(take \"phase-2\".to_string) end\n      _ = bar.wait!\n      if is_leader then 1 else 0 end\n    end\n\n    main_leader = bar.wait!\n    if main_leader then _ = stage.swap!(take \"phase-2\".to_string) end\n    _ = bar.wait!\n\n    (if main_leader then 1 else 0 end) + w1.join + w2.join\n  end\n\n  puts \"elected_leaders=#{leaders} stage=#{stage.get_copy}\"\nend"
+          "caption": "Synchronizes three threads across phases using `Barrier`, elects a single leader to update state inside `Locked[String].lock! do |mut v| ... end`, and reads it safely.",
+          "code": "import std.sync.mutex\n\ndef phased_pipeline_demo\n  bar = Barrier.new(3)\n  stage = Locked[String].new(take \"booting\".to_string)\n\n  leaders = task_scope do |s|\n    w1 = s.spawn do\n      is_leader = bar.wait!\n      if is_leader then stage.lock! do |mut st| st = \"phase-2\".to_string end end\n      _ = bar.wait!\n      if is_leader then 1 else 0 end\n    end\n\n    w2 = s.spawn do\n      is_leader = bar.wait!\n      if is_leader then stage.lock! do |mut st| st = \"phase-2\".to_string end end\n      _ = bar.wait!\n      if is_leader then 1 else 0 end\n    end\n\n    main_leader = bar.wait!\n    if main_leader then stage.lock! do |mut st| st = \"phase-2\".to_string end end\n    _ = bar.wait!\n\n    (if main_leader then 1 else 0 end) + w1.join + w2.join\n  end\n\n  stage.lock! do |mut st|\n    puts \"elected_leaders=#{leaders} stage=#{st}\"\n  end\nend"
         }
       ],
       "snippet": "import std.sync.mutex\nimport std.sync.thread\n\ndef bounded_pool_demo\n  endpoint = OnceCell[String].new\n  permits = Semaphore.new(2)\n  completed = MutexI64.new(0)\n\n  task_scope do |s|\n    i = 0\n    while i < 4\n      id = i\n      _ = s.spawn do\n        url = endpoint.get_or_init!(take \"https://api.example.com\".to_string)\n        permits.acquire!\n        defer { permits.release! }\n\n        thread.sleep_ms(10)\n        n = completed.add!(1)\n        puts \"worker=#{id} url=#{url} done=#{n}\"\n        0\n      end\n      i += 1\n    end\n  end\n\n  puts \"total_completed=#{completed.get} available_permits=#{permits.available}\"\nend"
@@ -2926,7 +2971,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         {
           "title": "Bounded MPMC Worker Pool with Graceful Drain",
           "caption": "Fans jobs out across two consumer threads using `Channel[Int64].bounded(16)`, closes cleanly after producers finish, and aggregates results.",
-          "code": "import std.sync.channel\n\ndef mpmc_pipeline -> Int64\n  jobs = Channel[Int64].bounded(16)\n\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = jobs.send!(take i)\n        i += 1\n      end\n      jobs.close!\n      0\n    end\n\n    c1 = s.spawn do\n      acc = 0\n      while true\n        item = jobs.recv!\n        break if item.none?\n        acc += item.unwrap * 2\n      end\n      acc\n    end\n\n    c2 = s.spawn do\n      acc = 0\n      while true\n        item = jobs.recv!\n        break if item.none?\n        acc += item.unwrap * 2\n      end\n      acc\n    end\n\n    _ = prod.join\n    c1.join + c2.join\n  end\n\n  puts \"sum_of_doubled_jobs=#{total}\"\n  total\nend"
+          "code": "import std.sync.channel\n\ndef mpmc_pipeline -> Int64\n  jobs = Channel[Int64].bounded(16)\n\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = jobs.send!(take i)\n        i += 1\n      end\n      jobs.close!\n      0\n    end\n\n    c1 = s.spawn do\n      acc = 0\n      while Some(item) = jobs.recv!\n        acc += item * 2\n      end\n      acc\n    end\n\n    c2 = s.spawn do\n      acc = 0\n      while Some(item) = jobs.recv!\n        acc += item * 2\n      end\n      acc\n    end\n\n    _ = prod.join\n    c1.join + c2.join\n  end\n\n  puts \"sum_of_doubled_jobs=#{total}\"\n  total\nend"
         },
         {
           "title": "Zero-Heap Telemetry Batching with SpscRingI64",
@@ -2934,7 +2979,7 @@ window.DEMANTOID_I18N.en.stdlib = {
           "code": "import std.sync.channel\n\ndef flush_latency_batch\n  ring = SpscRingI64.new\n  samples = [120, 145, 98, 210, 134]\n  for us in samples\n    break if !ring.push!(us)\n  end\n\n  puts \"buffered=#{ring.size} capacity=#{ring.capacity}\"\n  total = 0\n  count = 0\n  while !ring.empty?\n    if v = ring.pop!\n      total += v\n      count += 1\n    end\n  end\n  puts \"avg_us=#{if count > 0 then total / count else 0 end}\"\nend"
         }
       ],
-      "snippet": "import std.sync.channel\n\ndef mpmc_pipeline -> Int64\n  jobs = Channel[Int64].bounded(16)\n\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = jobs.send!(take i)\n        i += 1\n      end\n      jobs.close!\n      0\n    end\n\n    c1 = s.spawn do\n      acc = 0\n      while true\n        item = jobs.recv!\n        break if item.none?\n        acc += item.unwrap * 2\n      end\n      acc\n    end\n\n    c2 = s.spawn do\n      acc = 0\n      while true\n        item = jobs.recv!\n        break if item.none?\n        acc += item.unwrap * 2\n      end\n      acc\n    end\n\n    _ = prod.join\n    c1.join + c2.join\n  end\n\n  puts \"sum_of_doubled_jobs=#{total}\"\n  total\nend"
+      "snippet": "import std.sync.channel\n\ndef mpmc_pipeline -> Int64\n  jobs = Channel[Int64].bounded(16)\n\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = jobs.send!(take i)\n        i += 1\n      end\n      jobs.close!\n      0\n    end\n\n    c1 = s.spawn do\n      acc = 0\n      while Some(item) = jobs.recv!\n        acc += item * 2\n      end\n      acc\n    end\n\n    c2 = s.spawn do\n      acc = 0\n      while Some(item) = jobs.recv!\n        acc += item * 2\n      end\n      acc\n    end\n\n    _ = prod.join\n    c1.join + c2.join\n  end\n\n  puts \"sum_of_doubled_jobs=#{total}\"\n  total\nend"
     },
     {
       "name": "std.sync.thread",
@@ -3121,13 +3166,14 @@ window.DEMANTOID_I18N.en.stdlib = {
       "sourceFile": "std/crypto.dm",
       "noAlloc": false,
       "verified": true,
-      "shortDesc": "Production crypto: SHA-2/3, BLAKE2s, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, AES-256-GCM, X25519, Ed25519.",
-      "summary": "Pure-Demantoid modern cryptography hardened with `dm_rt` constant-time comparisons (`ct_eq?`), volatile memory scrubbing (`zeroize!`), and runtime hardware acceleration via `dispatch cpu`.",
+      "shortDesc": "Production crypto: SHA-256/384/512/SHA-3, BLAKE2s, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, AES-128/256-GCM, X25519, Ed25519, P-256, RSA-PSS.",
+      "summary": "Pure-Demantoid modern cryptography hardened with `dm_rt` constant-time comparisons (`ct_eq?`), volatile memory scrubbing (`zeroize!`), runtime `dispatch cpu` hardware acceleration, SHA-256/384/512/SHA-3, AES-128/256-GCM, ChaCha20-Poly1305, X25519, Ed25519, ECDSA/ECDH P-256, and RSA PKCS#1 v1.5 / RSA-PSS.",
       "why": "Applications routinely need content hashing, password/key derivation, authenticated encryption, key exchange, and digital signatures without exposing timing side channels, compiler-elided secret wipes, or fragile OpenSSL C boilerplate.",
       "when": "Import `std.crypto` for application-level hashing (`sha256`, `blake2s`, `sha3_256`), webhook/token MACs (`hmac_sha256`), key derivation (`hkdf_sha256`, `pbkdf2_sha256`), AEAD encryption (`aes256_gcm_*`, `chacha20_poly1305_*`), X25519 ECDH, and Ed25519 signatures. Use `std.crypto.rand` to generate keys/nonces and `std.net.tls` for transport-layer TLS connections.",
       "how": "All algorithms are written in pure Demantoid with runtime `dispatch cpu` acceleration for SHA-NI, AES-NI / ARMv8-AES, and PCLMULQDQ / PMULL GHASH, automatically falling back to constant-time algebraic S-Box and GHASH implementations on CPUs without those extensions. `ct_eq?` and `zeroize!` call hardened `dm_rt` primitives that prevent timing leaks and dead-store elimination; four padding/block kernels (`sha256_padded_len`, `sha512_padded_len`, `pad16_len`, `hkdf_blocks`) are formally verified.",
       "types": [
         "Sha256Hasher",
+        "Sha384Hasher",
         "Sha512Hasher",
         "Sha1Hasher",
         "Blake2sHasher",
@@ -3189,7 +3235,26 @@ window.DEMANTOID_I18N.en.stdlib = {
         "x25519_public_key",
         "ed25519_public_key",
         "ed25519_sign",
-        "ed25519_verify"
+        "ed25519_verify",
+        "sha384",
+        "sha384_hex",
+        "hmac_sha384",
+        "hmac_sha384_hex",
+        "hkdf_sha384_extract",
+        "hkdf_sha384_expand",
+        "hkdf_sha384",
+        "aes128_gcm_encrypt",
+        "aes128_gcm_decrypt",
+        "p256_public_key",
+        "p256_ecdh",
+        "p256_sign",
+        "p256_verify",
+        "rsa_pkcs1_v15_sign_sha256",
+        "rsa_pkcs1_v15_verify_sha256",
+        "rsa_pkcs1_v15_verify_sha384",
+        "rsa_pss_sign_sha256",
+        "rsa_pss_verify_sha256",
+        "rsa_pss_verify_sha384"
       ],
       "typeDocs": {
         "Sha256Hasher": "Incremental streaming FIPS 180-4 SHA-256 hasher producing a 32-byte digest or lowercase hex string.",
@@ -3197,7 +3262,8 @@ window.DEMANTOID_I18N.en.stdlib = {
         "Sha1Hasher": "Incremental streaming SHA-1 hasher retained for legacy compatibility (RFC 6455 WebSocket handshakes and UUIDv5).",
         "Blake2sHasher": "Incremental streaming RFC 7693 BLAKE2s-256 hasher offering high speed on 32- and 64-bit CPUs.",
         "Sha3_256Hasher": "Incremental streaming FIPS 202 SHA3-256 (Keccak-f[1600]) sponge hasher producing a 32-byte digest.",
-        "AeadCiphertext": "Authenticated encryption output struct pairing `ciphertext: Array[UInt8]` with its 16-byte authentication `tag`."
+        "AeadCiphertext": "Authenticated encryption output struct pairing `ciphertext: Array[UInt8]` with its 16-byte authentication `tag`.",
+        "Sha384Hasher": "Incremental streaming FIPS 180-4 SHA-384 hasher producing a 48-byte digest or lowercase hex string."
       },
       "fnDocs": {
         "ct_eq?": "Constant-time byte-slice comparison preventing timing side channels when verifying MACs, tokens, or digests.",
@@ -3216,7 +3282,20 @@ window.DEMANTOID_I18N.en.stdlib = {
         "x25519_public_key": "Derives the 32-byte Curve25519 public key from a 32-byte secret scalar per RFC 7748.",
         "try_x25519": "Computes the 32-byte X25519 shared secret and rejects all-zero low-order points with `CryptoError`.",
         "ed25519_sign": "Produces a deterministic 64-byte RFC 8032 Ed25519 signature over `msg` from a 32-byte private seed.",
-        "ed25519_verify": "Verifies a 64-byte Ed25519 signature against `pub_key` and `msg`, returning `true` only if cryptographically valid."
+        "ed25519_verify": "Verifies a 64-byte Ed25519 signature against `pub_key` and `msg`, returning `true` only if cryptographically valid.",
+        "sha384_hex": "Computes the one-shot FIPS 180-4 SHA-384 digest of `data` as a 96-character lowercase hex string.",
+        "hmac_sha384": "Computes an RFC 2104 HMAC-SHA384 48-byte authentication tag for `msg` under `key`.",
+        "hkdf_sha384": "Runs RFC 5869 HKDF-Extract + HKDF-Expand with SHA-384 (used by `TLS_AES_256_GCM_SHA384`).",
+        "aes128_gcm_encrypt": "Encrypts and authenticates data using NIST SP 800-38D AES-128-GCM with a 16-byte key and 12-byte nonce.",
+        "aes128_gcm_decrypt": "Verifies the 16-byte GHASH tag in constant time and decrypts AES-128-GCM ciphertext.",
+        "p256_public_key": "Derives the 65-byte uncompressed NIST P-256 (`secp256r1`) public key from a 32-byte private scalar.",
+        "p256_ecdh": "Computes the 32-byte ECDH shared secret on NIST P-256 (`secp256r1`).",
+        "p256_sign": "Signs `msg` with ECDSA P-256 / SHA-256 (RFC 6979 deterministic nonce), returning a 64-byte `(r || s)` signature.",
+        "p256_verify": "Verifies a 64-byte ECDSA P-256 / SHA-256 signature against `pub_key` and `msg`.",
+        "rsa_pkcs1_v15_sign_sha256": "Produces an RSASSA-PKCS1-v1_5 SHA-256 signature using big-endian RSA modulus `n` and private exponent `d`.",
+        "rsa_pkcs1_v15_verify_sha256": "Verifies an RSASSA-PKCS1-v1_5 SHA-256 signature against big-endian `(n, e)`.",
+        "rsa_pss_sign_sha256": "Produces an RSASSA-PSS (RFC 8017) SHA-256 signature with caller-supplied salt.",
+        "rsa_pss_verify_sha256": "Verifies an RSASSA-PSS (RFC 8017) SHA-256 signature against big-endian `(n, e)`."
       },
       "examples": [
         {
@@ -3228,9 +3307,154 @@ window.DEMANTOID_I18N.en.stdlib = {
           "title": "Ed25519 Artifact Signing & Streaming SHA-256 Verification",
           "caption": "Computes a streaming SHA-256 digest over chunks, signs the digest with Ed25519, and verifies authenticity.",
           "code": "import std.crypto\nimport std.crypto.rand\n\ndef sign_and_verify_release -> Bool\n  raw_seed = rand.csprng_bytes(32)\n  seed: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    seed[i] = raw_seed[i]\n    i += 1\n  end\n  defer { crypto.zeroize_fixed32!(mut seed) }\n\n  hasher = Sha256Hasher.new\n  hasher.update_str!(\"release-v1.0.0\\n\")\n  hasher.update_str!(\"binary-manifest-chunk\")\n  digest_hex = hasher.finalize_hex\n\n  pub_key = crypto.ed25519_public_key(seed)\n  sig = crypto.ed25519_sign(seed, digest_hex.as_bytes)\n\n  valid = crypto.ed25519_verify(pub_key, digest_hex.as_bytes, sig)\n  rejected = !crypto.ed25519_verify(pub_key, \"tampered\".as_bytes, sig)\n  puts \"sha256=#{digest_hex} valid=#{valid} tamper_rejected=#{rejected}\"\n  valid && rejected\nend"
+        },
+        {
+          "title": "NIST P-256 ECDH + ECDSA Signing & AES-128-GCM AEAD",
+          "caption": "Performs P-256 key agreement, signs a payload with deterministic ECDSA P-256, and seals it with AES-128-GCM.",
+          "code": "import std.crypto\nimport std.error\n\ndef p256_and_aes128_demo -> Result[Unit, CryptoError]\n  mut alice: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  mut bob: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  alice[31] = 11_u8\n  bob[31] = 29_u8\n  alice_pub = try crypto.p256_public_key(alice)\n  bob_pub = try crypto.p256_public_key(bob)\n  sh_a = try crypto.p256_ecdh(alice, bob_pub.as_bytes)\n  sh_b = try crypto.p256_ecdh(bob, alice_pub.as_bytes)\n  assert crypto.ct_eq_fixed32?(sh_a, sh_b)\n\n  msg = \"signed-p256-payload\".as_bytes\n  sig = try crypto.p256_sign(alice, msg)\n  assert crypto.p256_verify(alice_pub.as_bytes, msg, sig.as_bytes)\n\n  mut k128: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 16\n    k128[i] = sh_a[i]\n    i += 1\n  end\n  nonce: FixedArray[UInt8, 12] = FixedArray.filled(3_u8)\n  sealed = crypto.aes128_gcm_encrypt(k128, nonce, \"v1\".as_bytes, msg)\n  opened = try crypto.aes128_gcm_decrypt(k128, nonce, \"v1\".as_bytes, sealed.ciphertext.as_bytes, sealed.tag)\n  assert opened.size == msg.size.to_u64\n  crypto.zeroize_fixed32!(mut alice)\n  crypto.zeroize_fixed32!(mut bob)\n  Ok(Unit)\nend"
         }
       ],
       "snippet": "import std.crypto\nimport std.crypto.rand\nimport std.error\n\ndef random_key32 -> FixedArray[UInt8, 32]\n  raw = rand.csprng_bytes(32)\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  out\nend\n\ndef random_nonce12 -> FixedArray[UInt8, 12]\n  raw = rand.csprng_bytes(12)\n  out: FixedArray[UInt8, 12] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 12\n    out[i] = raw[i]\n    i += 1\n  end\n  out\nend\n\ndef sealed_envelope_demo -> Result[Bool, CryptoError]\n  mut alice_priv = random_key32\n  mut bob_priv = random_key32\n  defer {\n    crypto.zeroize_fixed32!(mut alice_priv)\n    crypto.zeroize_fixed32!(mut bob_priv)\n  }\n\n  shared = try crypto.try_x25519(alice_priv, crypto.x25519_public_key(bob_priv))\n  dk = try crypto.try_hkdf_sha256(\"app-salt\".as_bytes, crypto.fixed32_to_hex(shared).as_bytes, \"session-v1\".as_bytes, 32)\n  sess_key: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    sess_key[i] = dk[i]\n    i += 1\n  end\n  defer { crypto.zeroize_fixed32!(mut sess_key) }\n\n  nonce = random_nonce12\n  aad = \"tenant:42\"\n  pt = \"confidential invoice payload\"\n  sealed = crypto.aes256_gcm_encrypt(sess_key, nonce, aad.as_bytes, pt.as_bytes)\n  opened = try crypto.aes256_gcm_decrypt(sess_key, nonce, aad.as_bytes, sealed.ciphertext.as_bytes, sealed.tag)\n  Ok(crypto.ct_eq?(opened.as_bytes, pt.as_bytes))\nend"
+    },
+    {
+      "name": "std.crypto.tls",
+      "domain": "crypto",
+      "sourceFile": "std/crypto/tls.dm",
+      "noAlloc": false,
+      "verified": true,
+      "shortDesc": "100% pure-Demantoid native TLS 1.3 (RFC 8446) client and server streams with zero OpenSSL dependency.",
+      "summary": "Pure-Demantoid RFC 8446 TLS 1.3 implementation supporting `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256`, X25519 and secp256r1 (P-256) key exchange, Ed25519 / ECDSA P-256 / RSA-PSS / RSA-PKCS#1 v1.5 certificate verification, verified framing contracts (`tls13_record_ciphertext_len`, `tls13_hkdf_label_len`), and RAII `NativeTlsStream` implementing `Reader`, `Writer`, and `Drop`.",
+      "why": "Linking OpenSSL or BoringSSL complicates static cross-compilation, bloats binary size, and introduces a large C TCB. `std.crypto.tls` provides an auditable, memory-safe, zero-C-dependency TLS 1.3 stack built directly on `std.crypto` and `std.crypto.x509`.",
+      "when": "Import `std.crypto.tls` when you want pure-Demantoid TLS 1.3 client/server transport with zero external C libraries (static binaries, embedded/edge services, self-signed Ed25519 microservices). Use `std.net.tls` when you specifically need legacy TLS 1.2 interoperability via OpenSSL.",
+      "how": "Implements the full RFC 8446 key schedule (`tls13_hkdf_extract`, `tls13_hkdf_expand_label`, `tls13_derive_secret`, `tls13_derive_traffic_keys`, `tls13_compute_finished`) and encrypted record framing over `TcpStream`. `NativeTlsClientConfig` verifies X.509 certificate chains and hostnames via `std.crypto.x509`; `NativeTlsServerConfig.self_signed_ed25519` can mint ephemeral Ed25519 identities on the fly. Both record ciphertext sizing and HKDF label length bounds are formally proved with `dm verify`.",
+      "types": [
+        "Tls13TrafficKeys",
+        "NativeTlsClientConfig",
+        "NativeTlsServerConfig",
+        "NativeTlsStream"
+      ],
+      "functions": [
+        "tls13_record_ciphertext_len",
+        "tls13_hkdf_label_len",
+        "tls13_hash",
+        "tls13_hmac",
+        "tls13_hkdf_extract",
+        "tls13_hkdf_expand_label",
+        "tls13_derive_secret",
+        "tls13_derive_secret_from_hash",
+        "tls13_derive_traffic_keys",
+        "tls13_compute_finished"
+      ],
+      "typeDocs": {
+        "Tls13TrafficKeys": "Derived TLS 1.3 AEAD `key` and 12-byte `iv` pair for a negotiated cipher suite.",
+        "NativeTlsClientConfig": "TLS 1.3 client configuration with SNI hostname, CA trust roots (`with_ca_pem!`, `with_ca_file!`), and ALPN (`with_alpn!`).",
+        "NativeTlsServerConfig": "TLS 1.3 server identity loaded from PEM memory/files (`from_pem_memory`, `from_pem_files`) or generated via `self_signed_ed25519`.",
+        "NativeTlsStream": "RAII TLS 1.3 connection (`connect`, `connect_stream`, `accept`) implementing `Reader`, `Writer`, and `Drop`."
+      },
+      "fnDocs": {
+        "tls13_record_ciphertext_len": "Formally verified total kernel proving exact TLS 1.3 record ciphertext length (`plaintext_len + 17`) stays within RFC 8446 limits.",
+        "tls13_hkdf_label_len": "Formally verified total kernel computing the exact byte length of an RFC 8446 `HkdfLabel` structure.",
+        "tls13_hash": "Computes transcript hash using SHA-256 or SHA-384 according to the cipher suite.",
+        "tls13_hmac": "Computes HMAC-SHA256 or HMAC-SHA384 for TLS 1.3 key schedule steps.",
+        "tls13_hkdf_extract": "Runs RFC 8446 `HKDF-Extract(salt, IKM)` using SHA-256 or SHA-384.",
+        "tls13_hkdf_expand_label": "Runs RFC 8446 `HKDF-Expand-Label(Secret, Label, Context, Length)` with the `tls13 ` prefix.",
+        "tls13_derive_secret": "Derives a TLS 1.3 secret from `secret`, `label`, and raw handshake `transcript`.",
+        "tls13_derive_secret_from_hash": "Derives a TLS 1.3 secret from a precomputed transcript hash.",
+        "tls13_derive_traffic_keys": "Derives `Tls13TrafficKeys` (`key` + `iv`) from a traffic secret for the negotiated cipher suite.",
+        "tls13_compute_finished": "Computes the RFC 8446 `Finished` verify_data MAC over the handshake transcript.",
+        "NativeTlsClientConfig#default": "Creates a secure-by-default TLS 1.3 client config verifying certificates for `sni`.",
+        "NativeTlsClientConfig#with_ca_pem!": "Adds one or more PEM-encoded CA certificates to the client's trust store.",
+        "NativeTlsServerConfig#self_signed_ed25519": "Generates an in-memory self-signed Ed25519 X.509 certificate and private key for `common_name`.",
+        "NativeTlsStream#connect": "Opens a TCP connection and completes a pure-Demantoid TLS 1.3 client handshake.",
+        "NativeTlsStream#accept": "Completes a pure-Demantoid TLS 1.3 server handshake over an accepted `TcpStream`."
+      },
+      "examples": [
+        {
+          "title": "Pure-Demantoid TLS 1.3 Loopback Server & Client (Zero OpenSSL)",
+          "caption": "Generates an in-memory Ed25519 server certificate, performs a full TLS 1.3 handshake over `TcpListener`/`TcpStream`, and exchanges encrypted payloads with zero C dependencies.",
+          "code": "import std.net\nimport std.crypto.tls\nimport std.error\n\ndef native_tls13_echo -> Result[String, TlsError]\n  srv_cfg = try NativeTlsServerConfig.self_signed_ed25519(\"localhost\")\n  listener = TcpListener.bind(\"127.0.0.1\", 0) or return Err(TlsError.handshake(\"bind failed\"))\n  port = listener.local_port or return Err(TlsError.handshake(\"port failed\"))\n\n  reply = task_scope do |s|\n    srv = s.spawn do\n      if Ok((tcp, _peer)) = listener.accept!\n        if Ok(mut tls_srv) = NativeTlsStream.accept(take tcp, srv_cfg)\n          if Ok(msg) = tls_srv.read_all_str!\n            _ = tls_srv.write_all_str!(\"tls13-echo: #{msg}\")\n          end\n          tls_srv.close!\n        end\n      end\n      0\n    end\n\n    mut cli_cfg = NativeTlsClientConfig.default(\"localhost\")\n    cli_cfg.with_ca_pem!(srv_cfg.cert_pem)\n    mut cli = try NativeTlsStream.connect(\"127.0.0.1\", port, cli_cfg)\n    _ = cli.write_all_str!(\"hello native tls 1.3\")\n    got = cli.read_all_str! or return Err(TlsError.handshake(\"read failed\"))\n    cli.close!\n    _ = srv.join\n    got\n  end\n  Ok(reply)\nend"
+        }
+      ],
+      "snippet": "import std.net\nimport std.crypto.tls\nimport std.error\n\ndef native_tls13_echo -> Result[String, TlsError]\n  srv_cfg = try NativeTlsServerConfig.self_signed_ed25519(\"localhost\")\n  listener = TcpListener.bind(\"127.0.0.1\", 0) or return Err(TlsError.handshake(\"bind failed\"))\n  port = listener.local_port or return Err(TlsError.handshake(\"port failed\"))\n\n  reply = task_scope do |s|\n    srv = s.spawn do\n      if Ok((tcp, _peer)) = listener.accept!\n        if Ok(mut tls_srv) = NativeTlsStream.accept(take tcp, srv_cfg)\n          if Ok(msg) = tls_srv.read_all_str!\n            _ = tls_srv.write_all_str!(\"tls13-echo: #{msg}\")\n          end\n          tls_srv.close!\n        end\n      end\n      0\n    end\n\n    mut cli_cfg = NativeTlsClientConfig.default(\"localhost\")\n    cli_cfg.with_ca_pem!(srv_cfg.cert_pem)\n    mut cli = try NativeTlsStream.connect(\"127.0.0.1\", port, cli_cfg)\n    _ = cli.write_all_str!(\"hello native tls 1.3\")\n    got = cli.read_all_str! or return Err(TlsError.handshake(\"read failed\"))\n    cli.close!\n    _ = srv.join\n    got\n  end\n  Ok(reply)\nend"
+    },
+    {
+      "name": "std.crypto.x509",
+      "domain": "crypto",
+      "sourceFile": "std/crypto/x509.dm",
+      "noAlloc": false,
+      "verified": true,
+      "shortDesc": "Pure-Demantoid ASN.1 DER, PEM, X.509 v3 certificate parsing, chain/hostname verification, and Ed25519 cert generation.",
+      "summary": "Zero-C-dependency PKI foundation implementing strict ASN.1 DER TLV encoding/decoding (with formally verified `der_length_octets` and `der_tlv_total_len` kernels), PEM armor codecs, X.509 v3 certificate and PKCS#8/SEC1/PKCS#1 private key parsing, SAN/CN hostname matching (`dns_pattern_matches?`, `matches_hostname?`), chain verification (`verify_cert_chain`), and self-signed Ed25519 certificate generation.",
+      "why": "ASN.1 DER parsers in C have a long history of length-overflow and out-of-bounds CVEs. `std.crypto.x509` parses certificates, keys, and ECDSA DER signatures in bounds-checked Demantoid with formally verified TLV length math.",
+      "when": "Import `std.crypto.x509` to inspect PEM/DER X.509 certificates, verify certificate chains and wildcard DNS SANs, parse PKCS#8/EC/RSA private keys, encode/decode ECDSA DER signatures, or mint self-signed Ed25519 certificates for mTLS and testing.",
+      "how": "Parses DER TLV elements strictly (`der_read`, `der_read_children`) with overflow-checked bounds proved by `der_length_octets` and `der_tlv_total_len`. Dispatches signature verification (`verify_issued_by?`) across Ed25519, ECDSA P-256, RSA PKCS#1 v1.5, and RSA-PSS using pure-Demantoid `std.crypto` primitives.",
+      "types": [
+        "DerElem",
+        "PemBlock",
+        "X509SigAlg",
+        "X509PublicKey",
+        "X509PrivateKey",
+        "X509Cert"
+      ],
+      "functions": [
+        "der_length_octets",
+        "der_tlv_total_len",
+        "der_read",
+        "der_slice",
+        "der_value_bytes",
+        "der_raw_bytes",
+        "der_read_children",
+        "der_encode_tlv",
+        "der_encode_integer",
+        "der_encode_ecdsa_sig",
+        "der_decode_ecdsa_sig",
+        "pem_decode_all",
+        "pem_decode_first",
+        "pem_encode",
+        "parse_cert_der",
+        "parse_certs_pem",
+        "parse_private_key_der",
+        "parse_private_key_pem",
+        "dns_pattern_matches?",
+        "verify_cert_chain",
+        "generate_self_signed_ed25519_der",
+        "encode_ed25519_pkcs8_pem"
+      ],
+      "typeDocs": {
+        "DerElem": "Parsed ASN.1 DER TLV header (`tag`, `start`, `value_start`, `value_len`, `next_off`).",
+        "PemBlock": "Decoded PEM armor block pairing `label: String` (e.g. `\"CERTIFICATE\"`) with raw DER `bytes`.",
+        "X509SigAlg": "Certificate signature algorithm enum (`Ed25519`, `EcdsaSha256`, `RsaSha256`, `RsaSha384`, `RsaPssSha256`, `RsaPssSha384`, `Unknown`).",
+        "X509PublicKey": "Parsed SubjectPublicKeyInfo sum type (`Ed25519`, `EcP256`, `Rsa(n, e)`, `Unknown`).",
+        "X509PrivateKey": "Parsed PKCS#8/SEC1/PKCS#1 private key sum type (`Ed25519`, `EcP256`, `Rsa(n, e, d)`).",
+        "X509Cert": "Parsed X.509 v3 certificate exposing `subject_cn`, `issuer_cn`, `san_dns`, `is_ca`, `sig_alg`, `pub_key`, `matches_hostname?`, and `verify_issued_by?`."
+      },
+      "fnDocs": {
+        "der_length_octets": "Formally verified total kernel returning the exact DER length-field byte count (`1..=5`) for `content_len`.",
+        "der_tlv_total_len": "Formally verified total kernel proving exact total DER TLV byte length (`1 + len_octets + content_len`).",
+        "der_read": "Reads one strict ASN.1 DER TLV element at `off`, rejecting truncated or indefinite lengths.",
+        "der_encode_tlv": "Encodes a DER tag, definite length, and content payload into a byte array.",
+        "der_encode_ecdsa_sig": "Encodes a 64-byte `(r || s)` ECDSA P-256 signature as an ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`.",
+        "der_decode_ecdsa_sig": "Decodes an ASN.1 DER ECDSA signature into a fixed 64-byte `(r || s)` buffer.",
+        "pem_decode_all": "Decodes all PEM-armored blocks in `pem_text` into `Array[PemBlock]`.",
+        "pem_encode": "Encodes raw DER bytes into 64-column Base64 PEM armor with `label`.",
+        "parse_cert_der": "Parses a DER-encoded X.509 v3 certificate into `X509Cert`.",
+        "parse_certs_pem": "Parses a PEM bundle of one or more X.509 certificates.",
+        "parse_private_key_pem": "Parses a PKCS#8, SEC1 EC, or PKCS#1 RSA private key from PEM.",
+        "dns_pattern_matches?": "Matches a certificate SAN/CN DNS pattern (including single-label `*` wildcards) against `host`.",
+        "verify_cert_chain": "Verifies a leaf-to-root X.509 certificate chain against `roots` and checks hostname match for `host`.",
+        "generate_self_signed_ed25519_der": "Mints a valid DER-encoded self-signed X.509 v3 certificate with SAN for `common_name` from a 32-byte Ed25519 seed.",
+        "encode_ed25519_pkcs8_pem": "Encodes a 32-byte Ed25519 seed as a PKCS#8 `PRIVATE KEY` PEM string.",
+        "X509Cert#matches_hostname?": "Returns `true` if `host` matches any DNS SAN entry (or CN fallback) in the certificate.",
+        "X509Cert#verify_issued_by?": "Cryptographically verifies this certificate's TBS signature using `issuer`'s public key."
+      },
+      "examples": [
+        {
+          "title": "Minting, Parsing & Verifying a Self-Signed Ed25519 X.509 v3 Certificate",
+          "caption": "Generates a DER + PEM X.509 v3 certificate from a 32-byte seed, parses it back, and verifies both its signature chain and hostname match.",
+          "code": "import std.crypto.x509\nimport std.crypto.rand\nimport std.error\n\ndef demo_x509_roundtrip -> Result[Unit, CryptoError]\n  raw = rand.csprng_bytes(32)\n  mut seed: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    seed[i] = raw[i]\n    i += 1\n  end\n\n  der = x509.generate_self_signed_ed25519_der(seed, \"api.internal.local\")\n  pem = x509.pem_encode(\"CERTIFICATE\", der.as_bytes)\n  certs = try x509.parse_certs_pem(pem)\n  try x509.verify_cert_chain(certs, certs, \"api.internal.local\")\n  assert certs[0].matches_hostname?(\"api.internal.local\")\n  assert !certs[0].matches_hostname?(\"evil.example.com\")\n  Ok(Unit)\nend"
+        }
+      ],
+      "snippet": "import std.crypto.x509\nimport std.crypto.rand\nimport std.error\n\ndef demo_x509_roundtrip -> Result[Unit, CryptoError]\n  raw = rand.csprng_bytes(32)\n  mut seed: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    seed[i] = raw[i]\n    i += 1\n  end\n\n  der = x509.generate_self_signed_ed25519_der(seed, \"api.internal.local\")\n  pem = x509.pem_encode(\"CERTIFICATE\", der.as_bytes)\n  certs = try x509.parse_certs_pem(pem)\n  try x509.verify_cert_chain(certs, certs, \"api.internal.local\")\n  assert certs[0].matches_hostname?(\"api.internal.local\")\n  assert !certs[0].matches_hostname?(\"evil.example.com\")\n  Ok(Unit)\nend"
     },
     {
       "name": "std.crypto.rand",
@@ -3483,7 +3707,7 @@ window.DEMANTOID_I18N.en.stdlib = {
         {
           "title": "Loopback TCP Echo Exchange Inside task_scope",
           "caption": "Binds an ephemeral `TcpListener`, spawns a client in `task_scope`, exchanges messages with `shutdown!`, and closes cleanly via RAII.",
-          "code": "import std.net\nimport std.error\n\ndef tcp_echo_demo -> Result[String, IoError]\n  listener = try TcpListener.bind(\"127.0.0.1\", 0)\n  port = try listener.local_port\n\n  reply = task_scope do |s|\n    srv = s.spawn do\n      (peer, _addr) = listener.accept!.unwrap\n      msg = peer.read_all_str!.unwrap\n      _ = peer.write_all_str!(\"echo: #{msg}\")\n      _ = peer.shutdown!(net.SHUTDOWN_WRITE)\n      0\n    end\n\n    cli = try TcpStream.connect_timeout(\"127.0.0.1\", port, 2000)\n    try cli.set_nodelay!(true)\n    try cli.write_all_str!(\"hello tcp\")\n    try cli.shutdown!(net.SHUTDOWN_WRITE)\n    got = try cli.read_all_str!\n    _ = srv.join\n    got\n  end\n\n  puts \"received=#{reply}\"\n  Ok(reply)\nend"
+          "code": "import std.net\nimport std.error\n\ndef tcp_echo_demo -> Result[String, IoError]\n  listener = try TcpListener.bind(\"127.0.0.1\", 0)\n  port = try listener.local_port\n\n  reply = task_scope do |s|\n    srv = s.spawn do\n      if Ok((peer, _addr)) = listener.accept!\n        if Ok(msg) = peer.read_all_str!\n          _ = peer.write_all_str!(\"echo: #{msg}\")\n          _ = peer.shutdown!(net.SHUTDOWN_WRITE)\n        end\n      end\n      0\n    end\n\n    cli = try TcpStream.connect_timeout(\"127.0.0.1\", port, 2000)\n    try cli.set_nodelay!(true)\n    try cli.write_all_str!(\"hello tcp\")\n    try cli.shutdown!(net.SHUTDOWN_WRITE)\n    got = try cli.read_all_str!\n    _ = srv.join\n    got\n  end\n\n  puts \"received=#{reply}\"\n  Ok(reply)\nend"
         },
         {
           "title": "IPv4/IPv6 Validation & CIDR Subnet Allowlist",
@@ -3491,7 +3715,7 @@ window.DEMANTOID_I18N.en.stdlib = {
           "code": "import std.net\nimport std.error\n\ndef allowed_client?(raw_ip: StrView) -> Result[Bool, ParseError]\n  corp_net = Ipv4Addr.new(10_u8, 24_u8, 0_u8, 0_u8)\n  ip = try net.parse_ip(raw_ip)\n\n  allowed = match ip\n    when IpAddr::V4(v4) then v4.is_loopback? || v4.in_cidr?(corp_net, 16)\n    when IpAddr::V6(v6) then v6.is_loopback?\n  end\n  puts \"ip=#{net.ip_to_s(ip)} allowed=#{allowed}\"\n  Ok(allowed)\nend"
         }
       ],
-      "snippet": "import std.net\nimport std.error\n\ndef tcp_echo_demo -> Result[String, IoError]\n  listener = try TcpListener.bind(\"127.0.0.1\", 0)\n  port = try listener.local_port\n\n  reply = task_scope do |s|\n    srv = s.spawn do\n      (peer, _addr) = listener.accept!.unwrap\n      msg = peer.read_all_str!.unwrap\n      _ = peer.write_all_str!(\"echo: #{msg}\")\n      _ = peer.shutdown!(net.SHUTDOWN_WRITE)\n      0\n    end\n\n    cli = try TcpStream.connect_timeout(\"127.0.0.1\", port, 2000)\n    try cli.set_nodelay!(true)\n    try cli.write_all_str!(\"hello tcp\")\n    try cli.shutdown!(net.SHUTDOWN_WRITE)\n    got = try cli.read_all_str!\n    _ = srv.join\n    got\n  end\n\n  puts \"received=#{reply}\"\n  Ok(reply)\nend"
+      "snippet": "import std.net\nimport std.error\n\ndef tcp_echo_demo -> Result[String, IoError]\n  listener = try TcpListener.bind(\"127.0.0.1\", 0)\n  port = try listener.local_port\n\n  reply = task_scope do |s|\n    srv = s.spawn do\n      if Ok((peer, _addr)) = listener.accept!\n        if Ok(msg) = peer.read_all_str!\n          _ = peer.write_all_str!(\"echo: #{msg}\")\n          _ = peer.shutdown!(net.SHUTDOWN_WRITE)\n        end\n      end\n      0\n    end\n\n    cli = try TcpStream.connect_timeout(\"127.0.0.1\", port, 2000)\n    try cli.set_nodelay!(true)\n    try cli.write_all_str!(\"hello tcp\")\n    try cli.shutdown!(net.SHUTDOWN_WRITE)\n    got = try cli.read_all_str!\n    _ = srv.join\n    got\n  end\n\n  puts \"received=#{reply}\"\n  Ok(reply)\nend"
     },
     {
       "name": "std.net.dns",

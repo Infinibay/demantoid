@@ -12,7 +12,7 @@ window.DEMANTOID_I18N.en.guide = {
       "Deterministic 5-layer MVS memory safety without GC or <'a>, native LLVM 23 compilation, built-in formal verification, and vendor-neutral GPU compute.",
     stats: [
       { value: "34", label: "Deep Chapters (8 Blocks)" },
-      { value: "65", label: "std/ Modules" },
+      { value: "67", label: "std/ Modules" },
       { value: "350+", label: "Native Theorems" },
       { value: "LLVM 23", label: "CPU + GPU (PTX/AMDGCN/SPIR-V)" }
     ]
@@ -167,7 +167,7 @@ window.DEMANTOID_I18N.en.guide = {
     {
       id: "bloque-6",
       title: "Block 6 · Mastering the Standard Library",
-      subtitle: "Domain-by-domain narrative guides showing how Demantoid's 65 std/ modules compose in real software."
+      subtitle: "Domain-by-domain narrative guides showing how Demantoid's 67 std/ modules compose in real software."
     },
     {
       id: "bloque-7",

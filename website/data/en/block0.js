@@ -91,7 +91,7 @@ window.DEMANTOID_BLOCK0_EN = [
                 "5-layer MVS + RAII (`mut`/`take`, 2nd-class views, `region`, `Pool[T]`). Zero GC, zero `<'a>`.",
                 "**Built-in** pure-Rust verifier (`dm verify`), 0 external deps, proof-guided LLVM 23.",
                 "Ruby + TypeScript syntax; low friction for daily app & systems code.",
-                "Younger ecosystem and smaller third-party package registry than Rust/Go/C++; relies on first-class C FFI (`extern_spec`) and its 65-module `std/`."
+                "Younger ecosystem and smaller third-party package registry than Rust/Go/C++; relies on first-class C FFI (`extern_spec`) and its 67-module `std/`."
               ],
               [
                 "**Rust**",
@@ -145,6 +145,12 @@ window.DEMANTOID_BLOCK0_EN = [
           {
             type: "p",
             text: "To see how MVS, Ruby/TS ergonomics, and native verification reinforce one another, inspect this standalone extract adapted from `examples/02_verified_ledger.dm`. Notice what is **absent**: no `<'a>` lifetimes, no `requires from != to` anti-aliasing precondition, and no external Z3 solver."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "How to read contracts at a glance",
+            text: "**`where`** refines a type with a rule that every value of that type obeys (`UInt64 where self > 0`). **`requires`** states what a caller must guarantee on entry. **`ensures`** states what the function mathematically proves on return. **`old(expr)`** refers to a mutable parameter's value *before* the function ran."
           },
           {
             type: "code",
@@ -271,7 +277,7 @@ window.DEMANTOID_BLOCK0_EN = [
               },
               {
                 label: "Building from Source & Full Verification",
-                intro: "If you are hacking on the compiler or want to verify the entire 65-module stdlib and 350+ native theorems locally:",
+                intro: "If you are hacking on the compiler or want to verify the entire 67-module stdlib and 350+ native theorems locally:",
                 lang: "bash",
                 title: "Build + full workspace test suite",
                 code: "# 1. Build optimized CLI and pure-Rust runtime\ncargo build --release -p demantoid-cli -p demantoid-rt\n\n# 2. Run the full workspace suite (compiler, verifier, LSP, stdlib, E2E)\ncargo test --workspace\n\n# 3. Sanity-check CLI subcommands\n./target/release/dm --help"
@@ -298,7 +304,7 @@ window.DEMANTOID_BLOCK0_EN = [
             type: "code",
             lang: "bash",
             title: "Scaffolding and running your first project",
-            code: "$ dm init my_app\nCREATED my_app/demantoid.toml\nCREATED my_app/src/main.dm\nCREATED my_app/tests/main_test.dm\nCREATED my_app/specs/.keep\nInitialized Demantoid project `my_app` in my_app\n\n$ cd my_app\n$ dm run src/main.dm"
+            code: "$ dm init my_app\nCREATED my_app/demantoid.toml\nCREATED my_app/src/main.dm\nCREATED my_app/tests/main_test.dm\nCREATED my_app/specs/.keep\nInitialized Demantoid project `my_app` in my_app\n\n$ cd my_app\n$ dm run"
           },
           {
             type: "code",
@@ -309,7 +315,7 @@ window.DEMANTOID_BLOCK0_EN = [
           },
           {
             type: "p",
-            text: "The full CLI has 11 subcommands (covered in detail in [Ch. 7.2](#guide/tooling-bench-fmt-lsp)), but **five commands** cover 95% of your day-one workflow:"
+            text: "The full CLI has 14 subcommands (covered in detail in [Ch. 7.2](#guide/tooling-bench-fmt-lsp)), but **five commands** cover 95% of your day-one workflow:"
           },
           {
             type: "table",
@@ -318,7 +324,7 @@ window.DEMANTOID_BLOCK0_EN = [
             rows: [
               ["`dm check`", "Resolves imports and checks types, MVS exclusivity (`mut`/`take`), 2nd-class views, exhaustive `match`, and `no_alloc`.", "`dm check src/main.dm`"],
               ["`dm verify`", "Runs the native pure-Rust formal verifier on all `verified`/`total` contracts and struct `invariant`s.", "`dm verify src/main.dm`"],
-              ["`dm run`", "Compiles natively (default `-O1` for fast iteration) and runs the resulting binary.", "`dm run src/main.dm -- --verbose`"],
+              ["`dm run`", "Compiles natively (default `-O1` for fast iteration) and runs the resulting binary (auto-resolving `demantoid.toml` entry when no file is given).", "`dm run -- --verbose`"],
               ["`dm test`", "Discovers and natively executes all `*_test.dm` and `*_spec.dm` suites with `#[cfg(test)]` enabled.", "`dm test tests/`"],
               ["`dm fmt`", "Formats `.dm` files into canonical 2-space Ruby style (`--check` fails CI on diffs).", "`dm fmt src/main.dm`"]
             ]
@@ -337,7 +343,19 @@ window.DEMANTOID_BLOCK0_EN = [
         blocks: [
           {
             type: "p",
-            text: "Below is a single, self-contained Demantoid program that exercises the core building blocks you will use every day: **structs**, **enums**, **`Option`/`Result` + prefix `try`**, **Ruby ranges (`..` vs `...`)**, **zero-GC inlined blocks (`it`)**, **exclusive `mut`**, and a **`verified total def`** contract."
+            text: "Every Demantoid file starts with a `module` name, defines an entry point `def main`, and prints lines with parenless `puts`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "hello.dm — Minimal Hello, World! (run with `dm run hello.dm`)",
+            doctest: true,
+            code: "module Hello\n\ndef main\n  puts \"Hello, Demantoid!\"\nend",
+            caption: "`module Hello` declares the file's namespace, `def main` is the program entry point, and `puts` prints a line with a trailing newline."
+          },
+          {
+            type: "p",
+            text: "Now let's step up to a single, self-contained Demantoid program that exercises the core building blocks you will use every day: **structs**, **enums**, **`Option`/`Result` + prefix `try`**, **Ruby ranges (`..` vs `...`)**, **zero-GC inlined blocks (`it`)**, **exclusive `mut`**, and a **`verified total def`** contract."
           },
           {
             type: "list",
@@ -459,7 +477,7 @@ window.DEMANTOID_BLOCK0_EN = [
                 intro: "Keep zero-cost abstractions, RAII, ADTs, and exclusive mutability — drop `<'a>` lifetimes, `Rc<RefCell<T>>`, and `Pin`. Use `mut`/`take` for ownership, `Pool[T]`/`Handle[T]` for graphs, prefix `try` instead of postfix `?`, and `0...n` for half-open ranges.",
                 lang: "dm",
                 title: "Rust instincts -> Idiomatic Demantoid",
-                code: "# Rust:  fn deposit(acc: &mut Account, amt: u64) -> Result<u64, Err>\n# Demantoid: explicit `mut` at param AND call site; no `&mut`, no `<'a>`\ndef deposit!(mut acc: Account, amt: UInt64) -> Result[UInt64, StrView]\n  next_bal = acc.balance.checked_add(amt) or return Err(\"overflow\")\n  acc.balance = next_bal\n  Ok(next_bal)\nend\n\n# Rust:  let v = parse(s)?;   // postfix ?\n# Demantoid: prefix `try` (`?` is strictly for boolean predicates like `empty?`)\ndef load_total(raw: StrView, mut acc: Account) -> Result[UInt64, StrView]\n  amt = try raw.trim.parse_u64.map_err(|_| \"bad int\")\n  try deposit!(mut acc, amt)\nend\n\n# Rust:  Rc<RefCell<Node>> or Arena indices for graphs/trees\n# Demantoid: Layer 4 generational Pool[T] + Handle[T] (cycle-free, no lifetimes)\n#   pool = Pool[Node].new\n#   h    = pool.insert!(node)\n#   pool.get(h)   # -> Option[Node]\n\n# Rust:  for i in 0..n   (exclusive)\n# Demantoid: `0...n` is exclusive [0, n); `0..n` is inclusive [0, n]!\ndef sum_prefix(xs: Array[Int64]) -> Int64\n  mut total = 0\n  for i in 0...xs.size\n    total += xs[i]\n  end\n  total\nend"
+                code: "# Rust:  fn deposit(acc: &mut Account, amt: u64) -> Result<u64, Err>\n# Demantoid: explicit `mut` at param AND call site; no `&mut`, no `<'a>`\ndef deposit!(mut acc: Account, amt: UInt64) -> Result[UInt64, StrView]\n  next_bal = acc.balance.checked_add(amt) or return Err(\"overflow\")\n  acc.balance = next_bal\n  Ok(next_bal)\nend\n\n# Rust:  let v = parse(s)?;   // postfix ?\n# Demantoid: prefix `try` (`?` is strictly for boolean predicates like `empty?`)\ndef load_total(raw: StrView, mut acc: Account) -> Result[UInt64, StrView]\n  amt = try raw.trim.parse_u64.map_err(|_| \"bad int\")\n  try deposit!(mut acc, amt)\nend\n\n# Rust:  Rc<RefCell<Node>> or Arena indices for graphs/trees\n# Demantoid: Layer 4 generational Pool[T] + Handle[T] (cycle-free, no lifetimes)\n#   pool = Pool[Node].new\n#   h    = pool.insert!(node)\n#   if pool.contains?(h) then pool[h] end   # O(1) generation-checked access\n\n# Rust:  for i in 0..n   (exclusive)\n# Demantoid: `0...n` is exclusive [0, n); `0..n` is inclusive [0, n]!\ndef sum_prefix(xs: Array[Int64]) -> Int64\n  mut total = 0\n  for i in 0...xs.size\n    total += xs[i]\n  end\n  total\nend"
               },
               {
                 label: "From Go",
@@ -480,7 +498,7 @@ window.DEMANTOID_BLOCK0_EN = [
                 intro: "Keep `no_alloc`, exact `#[repr(C, align(N))]` layouts, native SIMD (`u8x16`..`f64x4`), MMIO, and deterministic RAII (`Drop`/`defer`) — eliminate silent UB, header include hell, and un-audited unsafe casts. Every C symbol lives in `extern_spec` and every unsafe call is isolated in `trusted(reason: \"...\")` and listed by `dm audit`.",
                 lang: "dm",
                 title: "C / C++ instincts -> Idiomatic Demantoid",
-                code: "no_alloc\n\n# Exact C ABI layout + explicit cache-line alignment\n#[repr(C, align(64))]\nstruct PacketHeader\n  magic:   UInt32\n  length:  UInt16\n  flags:   UInt16\nend\n\n# Native SIMD (`Vec[T, N]` aliases) with zero intrinsics boilerplate\ndef add_scaled_f32x4(a: f32x4, b: f32x4, k: Float32) -> f32x4\n  a + b * f32x4.splat(k)\nend\n\n# Explicit, auditable C FFI boundary (tracked by `dm audit --json`)\nextern_spec(\"m\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\ndef safe_hypot(x: Float64, y: Float64) -> Float64\n  trusted(reason: \"libm hypot is pure and total for IEEE-754 Float64\") do\n    c_hypot(x, y)\n  end\nend"
+                code: "no_alloc\n\n# Exact C ABI layout + explicit cache-line alignment\n#[repr(C, align(64))]\nstruct PacketHeader\n  magic:   UInt32\n  length:  UInt16\n  flags:   UInt16\nend\n\n# Native SIMD (`Vec[T, N]` aliases) with zero intrinsics boilerplate\ndef add_scaled_f32x4(a: f32x4, b: f32x4, k: Float32) -> f32x4\n  a + b * f32x4.splat(k)\nend\n\n# Explicit, auditable C FFI boundary (tracked by `dm audit --json`)\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\ndef safe_hypot(x: Float64, y: Float64) -> Float64\n  trusted(reason: \"libm hypot is pure and total for IEEE-754 Float64\") do\n    libm.c_hypot(x, y)\n  end\nend"
               }
             ]
           }

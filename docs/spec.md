@@ -12,10 +12,10 @@
 2. **Deterministic memory without GC or `<'a>`:** 5-layer *Mutable Value Semantics* (MVS) + deterministic RAII (`impl Drop` LIFO):
    - Layer 1: `struct` owns its fields (no stored borrowed references), immutable borrow by default, exclusive `mut`, `take` to transfer ownership, `uses(@field)` for partial borrows.
    - Layer 2: 2nd-class views (`StrView`, `Bytes`/`Slice[T]`, `view struct`, `view def`) that live exclusively on the stack/in registers and never escape into a regular `struct`.
-   - Layer 3: typed lexical regions (`region do |arena|`) as explicit capabilities for phase-scoped memory.
-   - Layer 4: dynamic lifetimes via `Pool[T]` + `Handle[T]` (8-byte generational handles) and `Shared[T]` (immutable acyclic ARC).
-   - Layer 5: structured concurrency (`task_scope do |s| ... s.spawn { ... } ... end`, safe even inside `while`/`for` loops) and detached tasks (`spawn_detached`).
-3. **High-performance ergonomic text (2 core string types):** clean separation between **`String`** (owned, 24B/12B, 4-state tagged: 23B/11B inline SSO + `.rodata` Static + ARC Heap + Region + free `\0` terminator, mutable under `mut` via COW + inline SSO with `String.new`/`String.with_capacity(n)`/`<<`/`push!`/`push_str!`/`push_byte!`/`push_char!`/`clear!`/`reserve!`/`truncate!`, and O(1) ARC `.clone`) and **`StrView`** (16B/8B `Copy` 2nd-class borrowed view with automatic coercion from `String` and literals, unified `extend StrView` methods auto-dispatched on `String`, and heterogeneous `Map[String, V]` lookup), plus **`ffi.CStr`** (`std.os.ffi`) strictly for C FFI pointers (`String.as_cstr -> ffi.CStr`).
+   - Layer 3: typed lexical regions (`region do |arena|`) as explicit capabilities for phase-scoped string arena memory (`arena.alloc_string`, `arena.used`).
+   - Layer 4: dynamic lifetimes via `Pool[T]` + `Handle[T]` (8-byte generational handles) and `Shared[T]` (immutable acyclic ARC — typechecked, codegen/runtime on roadmap).
+   - Layer 5: structured dual-executor concurrency (`task_scope do |s| ... s.spawn { ... } ... end` for CPU threads + `io_scope do |s| ... end` for I/O tasks, safe even inside `while`/`for` loops), `async def` returning `Task[T]` (`.await`/`.wait`/`.join`), `s.spawn(take x)`, `Locked[T].lock!` (no `Clone` bound), and detached tasks (`spawn_detached`).
+3. **High-performance ergonomic text (2 core string types):** clean separation between **`String`** (owned, 24B/12B, 4-state tagged: 23B/11B inline SSO + `.rodata` Static + ARC Heap + Region + free `\0` terminator, mutable under `mut` via COW + inline SSO with `String.new`/`String.with_capacity(n)`/`<<`/`push!`/`push_str!`/`push_byte!`/`push_char!`/`clear!`/`reserve!`/`truncate!`, and O(1) ARC `.clone`) and **`StrView`** (16B/8B `Copy` 2nd-class borrowed view with automatic coercion from `String` and literals, unified `extend StrView` methods auto-dispatched on `String`, and heterogeneous `Map[String, V]` lookup), plus **`ffi.CStr`** (`std.os.ffi`) strictly for C FFI pointers (`String.as_cstr -> ffi.CStr`). **67 standard library modules** span 11 hierarchical domains + 3 root modules, including pure-Demantoid `std.crypto.tls` and `std.crypto.x509`.
 4. **Composition without inheritance:** `trait` + `impl` (including default methods with `yield` such as `Enumerable[T]` and impls on primitive types), monomorphized static polymorphism by default (`x: Drawable`), explicit dynamic dispatch (`any Drawable`), closed sum types (`enum ... via variants`), delegation (`impl T for S via @field`, `delegate :m to: @field`), and lexical extensions (`extend`).
 5. **First-class modern x86_64 and ARM64 hardware:** 128-bit integers (`Int128`/`UInt128`) + double-width arithmetic (`widening_mul`, `carrying_add`, `borrowing_sub`, `div_rem_u64`), half-precision floats (`Float16`/`BFloat16`), native SIMD (`Vec[T, N]` and aliases `u8x16`..`f64x4`), `saturating do ... end` blocks, dynamic CPU dispatch (`dispatch cpu`, `#[target_feature]`, `#[multiversion]`), explicit alignment (`#[repr(C, align(N))]`), 128-bit atomics (`Atomic.*_u128` / `AtomicU128` → `CMPXCHG16B`/`CASP`), bit iteration (`for bit in mask.ones` → `TZCNT`+`BLSR`), hardware bit-ops (`rotl`/`rotr`/`bit_reverse`/`pext`/`pdep`/`clmul`), CPU/cache primitives (`Cpu.*`, `Mem.prefetch_*`/`stream_store_*`/`stream_copy!`), and crypto/CRC acceleration (`CryptoHw.*`).
 6. **Native formal verification in pure Rust (0 external dependencies):** `requires` / `ensures` / `invariant` / `decreases` contracts and inline `where` refinements, `verified` / `total` / `pure` modifiers, mathematical `spec def` functions, `proof { ... }` blocks, `trusted(reason: "...")` boundary, and `extern_spec`, built on a pure functional **VIR** (exact LIA solver + GMI cuts + bitwise reasoning + 8..128-bit integers + MVS + concrete counterexamples + `specs.lock`).
@@ -44,9 +44,11 @@ true     false     nil
 
 # Contextual (remain valid identifiers outside their syntactic forms)
 saturating (in `saturating do ... end`)
-dispatch   (in `dispatch cpu when ... else ... end`)
-cpu        (after `dispatch`)
+dispatch   (in `dispatch cpu when ... else ... end` and `dispatch gpu ...`)
+cpu / gpu  (after `dispatch` or `gpu kernel def`)
 task_scope (in `task_scope do |s| ... end`)
+io_scope   (in `io_scope do |s| ... end`)
+async      (in `async def ...`)
 ```
 
 ### 2.3 Identifiers, Suffixes, and Sigils
@@ -93,7 +95,7 @@ TopItem        ::= Attribute* (
 Attribute      ::= "#[" Ident ("(" AttrArgs? ")")? "]" Term?
 (* Examples: #[repr(C)], #[repr(C, align(16))], #[align(64)],
              #[derive(Equatable, Comparable, Hashable, Printable, Clone, Default, Serialize, Deserialize)],
-             #[extern_c(no_unwind)],
+             #[alias("alt_name")], #[extern_c(no_unwind)],
              #[cfg(all(target_os = "linux", not(test)))],
              #[target_feature("avx2,fma")],
              #[multiversion("x86_64:avx2,fma", "x86_64:sse4.2", "aarch64:neon")] *)
@@ -137,7 +139,7 @@ FnDecl         ::= FnModifier* "def" Ident GenericParams? ParamList?
                    | Term                  (* abstract signature in trait / extern_spec *)
                    )
 
-FnModifier     ::= "pub" | "verified" | "total" | "pure" | "spec" | "view" | "safe"
+FnModifier     ::= "pub" | "async" | "verified" | "total" | "pure" | "spec" | "view" | "safe"
                  | "trusted" ("(" NamedArgList? ")")?
 
 ParamList      ::= "(" (Param ("," Param)* ","?)? ")"
@@ -254,15 +256,31 @@ See [docs/gpu.md](gpu.md) for the complete GPU & ML guide.
 
 ## 5. Core Semantic Rules (MVS, ABI, and Verification)
 
-### 5.1 Ownership, Borrowing, and Views (MVS without `<'a>`)
-1. **A regular `struct` exclusively owns its fields:** no field of a regular `struct` may have a view type (`StrView`, `Bytes`, `GpuSlice[T]`, `Slice[T]`, `view struct`).
-2. **Parameters:**
-   - `x: T` (no modifier): immutable borrow for the duration of the call (zero copies, zero moves).
-   - `mut x: T`: exclusive mutable borrow (two `mut` arguments may never alias → LLVM `noalias` attribute).
-   - `take x: T`: transfers ownership to the callee (the caller can no longer use `x`).
-3. **2nd-class views (`view struct`, `StrView`, `Bytes`, `view def`):** lexically bounded to the intersection of their borrowed sources, without `<'a>` annotations.
-4. **Blocks vs. Scoped Lambdas:** `do |x| ... end` and `{ |x| ... }` are **non-escaping inlined blocks** by default (0 heap, supporting `break`/`next`/`return`/`try` with RAII). Lambdas `|x| expr` / `|x: T| expr` passed to array/iterator methods (`filter`, `select`, `map`, `reduce`, `each`, `any?`, `all?`, `find`, etc.) support **scoped read-only captures** of outer locals (e.g., `arr.filter(|x| x > threshold)`), inlined directly into the enclosing stack frame with zero heap allocation and full MVS safety. Non-capturing `Fn(...) -> R` types enable typed function-pointer callbacks.
-5. **Independent lexical scoping per branch:** local variables introduced in `if`/`elsif`/`else` or `match` branches do not leak their type or shadow/truncate identically named variables in sibling branches.
+### 5.1 Ownership, Value Categories, Borrowing, Views, and Concurrency (MVS without `<'a>`)
+1. **Three Value Categories:**
+   - **`Copy` (stack/register):** scalars, `Handle[T]`, `StrView`, `Bytes`, `RawPtr`, and POD structs → bitwise copy (0 heap).
+   - **Clonable Owned (RAII):** `String` (**O(1) COW + 23B SSO**), `Array[T]` (**unique-owner O(N) deep copy — NOT COW**), `Map[K, V]`/`Set[T]`, and plain structs containing them → `b = a` / `arr.push!(a)` / `S.new(f: a)` clones `a` (`a` remains valid); `take a` performs a 0-copy move (`M0001` on reuse); `return local` is a 0-copy move; `return param`/`@field` clones.
+   - **Move-only Resources:** `struct` with `impl Drop`, `Pool[T]`, `DmRegion`, `File`, and FFI handles (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`) → always moved, never implicitly cloned (`M0001`/`M0006`).
+2. **A regular `struct` exclusively owns its fields:** no field of a regular `struct` may have a view type (`StrView`, `Bytes`, `GpuSlice[T]`, `Slice[T]`, `view struct`) (`M0005`).
+3. **Local `mut` vs Parameter `mut`:**
+   - Local bindings are mutable by default (`mut` on locals is optional and stripped by `dm fix`).
+   - Function parameters are immutable borrows by default (`x: T`, zero copies, zero moves; mutating triggers `M0002`/`M0003`).
+   - `mut x: T`: exclusive mutable borrow required at both declaration and call site (`M0004` forbids aliasing → LLVM `noalias`).
+   - `take x: T`: transfers ownership to the callee (`M0001` forbids caller reuse).
+   - `uses(@field)` / `uses(mut @field)`: partial field borrows on `self`.
+4. **2nd-class views (`view struct`, `StrView`, `Bytes`, `view def`):** lexically bounded to the intersection of their borrowed sources, without `<'a>` annotations (`M0005` forbids escaping local views). Returning `StrView` from `@field` borrows directly without SSO dangling; mixed `String` + `StrView` branches in `if`/`match` widen to `StrView` with 0 heap allocations.
+5. **Regions (`region do |arena|`), Pools (`Pool[T]`), and `Shared[T]`:**
+   - `region do |arena| ... end` currently exposes O(1) bump string allocation (`arena.alloc_string`, `arena.used`) with O(1) bulk reclamation at `end`. `DM_TAG_REGION` strings must not escape their `region` block (promote with `.to_string` before returning/storing).
+   - `Pool[T]` + 8-byte `Copy` `Handle[T]` (`(idx: UInt32, gen: UInt32)`) provides contiguous generational storage: `pool[h]` aborts on stale/invalid handles; guard with `pool.contains?(h)` (or safe `Option` lookup such as `FixedPool64.get(idx)` in `std.core.mem`).
+   - `Shared[T]` (immutable acyclic ARC) is recognized by the typechecker as part of the Layer-4 design and is on the codegen/runtime roadmap; today, share across `task_scope` via `String` O(1) COW, `s.spawn(take x)`, or `Locked[T].lock!`.
+6. **Structured Dual-Executor Concurrency & `async def`:**
+   - `task_scope do |s| ... end` (OS-thread CPU pool) and `io_scope do |s| ... end` (I/O executor) enforce structured join on scope exit.
+   - `async def foo(...) -> T` returns a `Task[T]` handle resolved via `.await`, `.wait`, or `.join`; unjoined non-`_` task handles emit warning `W0001`.
+   - `s.spawn(take x) do |mut x| ... end` moves ownership into a worker (`M0001` on parent reuse); mutating an outer non-sync local inside `s.spawn` or mutating a local in the parent while borrowed by an active spawn is rejected with `M0010`.
+   - `Locked[T].lock!` (`std.sync.mutex`) yields direct mutable access to the inner `T` with RAII unlock and requires **no `Clone` bound**.
+7. **Blocks vs. Scoped Lambdas:** `do |x| ... end` and `{ |x| ... }` are **non-escaping inlined blocks** by default (0 heap, supporting `break`/`next`/`return`/`try` with RAII). Lambdas `|x| expr` / `|x: T| expr` passed to array/iterator methods (`filter`, `select`, `map`, `reduce`, `each`, `any?`, `all?`, `find`, etc.) support **scoped read-only captures** of outer locals (e.g., `arr.filter(|x| x > threshold)`), inlined directly into the enclosing stack frame with zero heap allocation and full MVS safety. Non-capturing `Fn(...) -> R` types enable typed function-pointer callbacks.
+8. **Independent lexical scoping per branch & panic-free `Option`/`Result`:** local variables introduced in `if`/`elsif`/`else` or `match` branches do not leak their type or shadow/truncate identically named variables in sibling branches. `.unwrap` and `.unwrap_err` are statically banned with **`T0020`** (use `match`, `if Some(x) = ...`, `try`, `??`, `or`, or `.unwrap_or`).
+9. **Method aliases (`#[alias("name")]`):** attaches zero-overhead alternative method names resolved at compile time.
 
 ### 5.2 ABI Memory Layout
 - **`String`:** 24 bytes (64-bit) / 12 bytes (32-bit), 4-state tagged: 23B/11B inline SSO + `.rodata` Static + ARC Heap + Region + free `\0` terminator for C FFI (`String.as_cstr -> ffi.CStr`, O(1) zero-alloc). Mutable under `mut` via COW + inline SSO (`String.new`, `String.with_capacity(n)`, `<<`, `push!`, `push_str!`, `push_byte!`, `push_char!`, `clear!`, `reserve!`, `truncate!`), O(1) ARC `.clone`, zero-alloc SSO for strings and interpolations `<= 23B`.
@@ -280,7 +298,7 @@ See [docs/gpu.md](gpu.md) for the complete GPU & ML guide.
 - **Release Verified (`dm build --verified -O2|-O3`):** requires full verification, validates `specs.lock`, and reports TCB via `dm audit --strict-ffi --json`; eliminates redundant runtime checks in `verified def` functions and injects `@llvm.assume`, `range(...)`, `nsw`/`nuw`, and `willreturn`.
 
 ### 5.4 C FFI & Allocator Boundary (DME ↔ `libc`)
-- **Disjoint Allocator Domains:** Demantoid heap objects (`String`, `Array`, `Pool`, `Region`) live in the **Demantoid Memory Engine (DME)**, completely separate from `libc` `malloc`/`free` and third-party C library heaps (`sqlite3_free`, `OPENSSL_free`, Windows DLL CRTs). Cross-allocator frees are prevented statically by ownership wrappers and trapped dynamically in debug mode (`DM_ALLOC_DEBUG=1` / `dm test --ffi-debug`) via DME's O(1) 2-bit radix segment registry (`dme_owns_ptr`) and quarantine poisoning.
+- **Disjoint Allocator Domains:** Demantoid heap objects (`String`, `Array`, `Pool`, `Region`) live in the **Demantoid Memory Engine (DME)**—a pure-Rust allocator built on lock-free per-thread slabs, workload `AllocHint`s, configurable `--alloc-profile` / `DM_ALLOC_PROFILE` (`balanced`, `low-footprint`, `throughput`, `realtime`), and an O(1) 2-bit radix segment registry (`dme_owns_ptr`)—completely separate from `libc` `malloc`/`free` and third-party C library heaps (`sqlite3_free`, `OPENSSL_free`, Windows DLL CRTs). Cross-allocator frees are prevented statically by ownership wrappers and trapped dynamically in debug mode (`DM_ALLOC_DEBUG=1` / `dm test --ffi-debug`) with quarantine poisoning and `[DME FFI TRAP]` aborts.
 - **Extended `extern_spec` & `pub trusted def`:**
   - `extern_spec("lib", link: "...", allocator: "libc"|"dme"|"custom", sandbox: "none"|"process")` declares the C library's memory domain and isolation policy.
   - `safe def` marks total/pure C functions callable without a `trusted` block; `#[extern_c(no_unwind)]` guarantees no unwinding crosses the C ABI boundary; `pub trusted def` encapsulates a vetted safe API over internal `trusted` calls.
@@ -295,8 +313,9 @@ All compiler diagnostics carry a stable phase prefix and 4-digit code rendered w
 | **`L`** | Lexer (`demantoid-lexer`) | Unterminated string/interpolation, invalid numeric literal or escape (`L0001`–`L0011`) |
 | **`P`** | Parser (`demantoid-parser`) | Unexpected token, missing `end`, malformed contract or pattern |
 | **`D`** | Derive (`demantoid-ast`) | Unsupported `#[derive(...)]` target or field trait requirement (`D0001`–`D0006`) |
-| **`T`** | Type Checker (`demantoid-typeck`) | Type mismatch, undefined symbol (`T0002`), trait bound violation, non-exhaustive `match` |
-| **`M`** | MVS & Views (`demantoid-typeck`) | Use-after-move, mutable aliasing, escaping 2nd-class view |
+| **`T`** | Type Checker (`demantoid-typeck`) | Type mismatch, undefined symbol (`T0002`), banned `.unwrap`/`.unwrap_err` (`T0020`), trait bound violation, non-exhaustive `match` |
+| **`M`** | MVS & Views (`demantoid-typeck`) | Use-after-move (`M0001`), immutable mutation (`M0002`/`M0003`), mutable aliasing (`M0004`), view escape (`M0005`), `Drop` move out (`M0006`), `task_scope` data-race (`M0010`) |
+| **`W`** | Warnings (`demantoid-typeck`) | Unused `task_scope` / `async` task handle (`W0001`) |
 | **`N`** | `no_alloc` (`demantoid-typeck`) | Heap-allocating type or call inside a `no_alloc` module or GPU kernel |
 | **`F`** | FFI Safety (`demantoid-typeck`) | Unwrapped `extern_spec` call outside `trusted`, invalid FFI ABI or ownership annotation |
 | **`V`** | Formal Verifier (`demantoid-verify`) | Unproved `requires`/`ensures`/`invariant`/`decreases`, division safety, counterexample (`V0001`–`V0013`) |

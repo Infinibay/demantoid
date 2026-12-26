@@ -1,4 +1,4 @@
-// Documentación de Demantoid — Bloque 6: Dominando la Biblioteca Estándar (65 Módulos)
+// Documentación de Demantoid — Bloque 6: Dominando la Biblioteca Estándar (67 Módulos)
 // Capítulos 6.1, 6.2, 6.3, 6.4 (Español)
 // Cargado antes de website/data/es/guide.js
 
@@ -106,7 +106,7 @@ window.DEMANTOID_BLOCK6_ES = [
             type: "code",
             lang: "dm",
             title: "Componiendo `Map`, `LruCache`, `BinaryHeap`, `UnionFind` y `algo.sort!` genérico",
-            code: "import std.col.map\nimport std.col.deque\nimport std.col.algo\nimport std.col.array\n\ndef collection_tour\n  # 1. Conteo de frecuencias con map.tally + iteración por tuplas\n  words = Array[String].new\n  words.push!(\"ruby\")\n  words.push!(\"rust\")\n  words.push!(\"ruby\")\n  counts = map.tally(words)\n  for (word, freq) in counts\n    puts \"#{word}: #{freq}\"\n  end\n\n  # 2. Caché LRU acotada en O(1)\n  cache = LruCache[String, Int64].with_capacity(2)\n  cache.put!(\"a\".to_string, 1)\n  cache.put!(\"b\".to_string, 2)\n  _ = cache.get!(\"a\".to_string)   # promueve \"a\" a más reciente\n  cache.put!(\"c\".to_string, 3)    # desaloja \"b\"\n  assert !cache.has?(\"b\".to_string) && cache.has?(\"a\".to_string)\n\n  # 3. Introsort genérico in-place + búsqueda binaria + deduplicación\n  nums = [42, -5, 19, 7, 7, 0]\n  algo.sort!(mut nums)\n  assert algo.binary_search(nums, 19).unwrap == 4\n  algo.dedup!(mut nums)\n  assert array.join(nums, \",\") == \"-5,0,7,19,42\"\n\n  # 4. Componentes conexas con Union-Find\n  dsu = UnionFind.new(5)\n  _ = dsu.union!(0, 1)\n  _ = dsu.union!(1, 2)\n  assert dsu.connected!(0, 2) && dsu.component_size!(0) == 3\nend"
+            code: "import std.col.map\nimport std.col.deque\nimport std.col.algo\nimport std.col.array\n\ndef collection_tour\n  # 1. Conteo de frecuencias con map.tally + iteración por tuplas\n  words = Array[String].new\n  words.push!(\"ruby\")\n  words.push!(\"rust\")\n  words.push!(\"ruby\")\n  counts = map.tally(words)\n  for (word, freq) in counts\n    puts \"#{word}: #{freq}\"\n  end\n\n  # 2. Caché LRU acotada en O(1)\n  cache = LruCache[String, Int64].with_capacity(2)\n  cache.put!(\"a\".to_string, 1)\n  cache.put!(\"b\".to_string, 2)\n  _ = cache.get!(\"a\".to_string)   # promueve \"a\" a más reciente\n  cache.put!(\"c\".to_string, 3)    # desaloja \"b\"\n  assert !cache.has?(\"b\".to_string) && cache.has?(\"a\".to_string)\n\n  # 3. Introsort genérico in-place + búsqueda binaria + deduplicación\n  nums = [42, -5, 19, 7, 7, 0]\n  algo.sort!(mut nums)\n  assert (algo.binary_search(nums, 19) ?? -1) == 4\n  algo.dedup!(mut nums)\n  assert array.join(nums, \",\") == \"-5,0,7,19,42\"\n\n  # 4. Componentes conexas con Union-Find\n  dsu = UnionFind.new(5)\n  _ = dsu.union!(0, 1)\n  _ = dsu.union!(1, 2)\n  assert dsu.connected!(0, 2) && dsu.component_size!(0) == 3\nend"
           }
         ]
       },
@@ -171,7 +171,7 @@ window.DEMANTOID_BLOCK6_ES = [
             lang: "dm",
             doctest: true,
             title: "Pipeline completo: iteradores perezosos, `Map`, `algo.sort!`, Unicode NFC, regex Thompson NFA y glob",
-            code: "module StdColTextPipeline\n\nimport std.col.iter\nimport std.col.map\nimport std.col.algo\nimport std.text.unicode\nimport std.text.regex\nimport std.text.glob\nimport std.text.fmt\n\ndef main -> Int64\n  # 1. Pipeline perezoso: suma pares en [0, 10) sin reservar ningún Array\n  even_sum = iter.range_iter_step(0, 10, 2).sum!\n  assert even_sum == 20\n\n  # 2. Extrae códigos de estado con regex Thompson NFA en tiempo lineal y los cuenta\n  re_status = Regex.compile(\"status=[0-9]+\").unwrap\n  log_blob = \"GET /api status=200; POST /auth status=401; GET /health status=200\"\n  matches = re_status.find_all(log_blob)\n  tags = Array[String].new\n  i = 0\n  while i < matches.size.to_int\n    tags.push!(matches[i].as_str.to_string)\n    i += 1\n  end\n  counts = map.tally(tags)\n  assert counts.get(\"status=200\").unwrap == 2\n  assert counts.get(\"status=401\").unwrap == 1\n\n  # 3. Normalización Unicode NFC y equivalencia de case-folding\n  decomposed = \"cafe\" + unicode.encode_char(0x0301).unwrap\n  assert unicode.normalize_nfc(decomposed) == \"café\"\n  assert unicode.case_fold_eq?(\"CAFÉ\", decomposed)\n  assert unicode.display_width(\"日本語\") == 6\n\n  # 4. Filtrado glob + introsort genérico + formato legible\n  paths = Array[String].new\n  paths.push!(\"src/net/http.dm\")\n  paths.push!(\"src/col/map.dm\")\n  paths.push!(\"README.md\")\n  dm_files = glob.filter(\"src/**/*.dm\", paths)\n  algo.sort!(mut dm_files)\n  assert dm_files.size == 2_u64 && dm_files[0] == \"src/col/map.dm\"\n  assert fmt.bytes_human(2048_u64) == \"2.00 KiB\"\n  0\nend"
+            code: "module StdColTextPipeline\n\nimport std.col.iter\nimport std.col.map\nimport std.col.algo\nimport std.text.unicode\nimport std.text.regex\nimport std.text.glob\nimport std.text.fmt\n\ndef main -> Int64\n  # 1. Pipeline perezoso: suma pares en [0, 10) sin reservar ningún Array\n  even_sum = iter.range_iter_step(0, 10, 2).sum!\n  assert even_sum == 20\n\n  # 2. Extrae códigos de estado con regex Thompson NFA en tiempo lineal y los cuenta\n  re_status = Regex.compile(\"status=[0-9]+\") or return 1\n  log_blob = \"GET /api status=200; POST /auth status=401; GET /health status=200\"\n  matches = re_status.find_all(log_blob)\n  tags = Array[String].new\n  i = 0\n  while i < matches.size.to_int\n    tags.push!(matches[i].as_str.to_string)\n    i += 1\n  end\n  counts = map.tally(tags)\n  assert (counts.get(\"status=200\") ?? 0) == 2\n  assert (counts.get(\"status=401\") ?? 0) == 1\n\n  # 3. Normalización Unicode NFC y equivalencia de case-folding\n  accent = unicode.encode_char(0x0301) or return 1\n  decomposed = \"cafe\" + accent\n  assert unicode.normalize_nfc(decomposed) == \"café\"\n  assert unicode.case_fold_eq?(\"CAFÉ\", decomposed)\n  assert unicode.display_width(\"日本語\") == 6\n\n  # 4. Filtrado glob + introsort genérico + formato legible\n  paths = Array[String].new\n  paths.push!(\"src/net/http.dm\")\n  paths.push!(\"src/col/map.dm\")\n  paths.push!(\"README.md\")\n  dm_files = glob.filter(\"src/**/*.dm\", paths)\n  algo.sort!(mut dm_files)\n  assert dm_files.size == 2_u64 && dm_files[0] == \"src/col/map.dm\"\n  assert fmt.bytes_human(2048_u64) == \"2.00 KiB\"\n  0\nend"
           }
         ]
       }
@@ -267,6 +267,12 @@ window.DEMANTOID_BLOCK6_ES = [
             why: "Acoplar parsers, loggers o serializadores directamente a `File` o `TcpStream` dificulta componerlos y complica sus pruebas unitarias.",
             when: "Escribe tus funciones de I/O contra `[R: Reader]` o `[W: Writer]` siempre que solo necesites flujos secuenciales de bytes; envuelve bucles calientes en `BufReader`/`BufWriter`.",
             how: "Las restricciones de traits genéricos se monomorfizan en compilación, de modo que `io.copy!(mut reader, mut writer)` no introduce ningún despacho dinámico."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "`BufWriter[Cursor]` con buffer e `io.copy!` genérico (`std.io`)",
+            code: "import std.io\nimport std.error\n\ndef buffered_copy_demo -> Result[String, IoError]\n  mut src = Cursor.from_str(\"línea 1\\nlínea 2\\n\")\n  mut dst = Cursor.new\n  mut bw  = BufWriter[Cursor].with_capacity(take dst, 256)\n  _ = try io.copy!(mut src, mut bw)\n  try bw.flush!\n  inner = bw.into_inner!\n  Ok(inner.to_string)\nend"
           }
         ]
       },
@@ -295,10 +301,16 @@ window.DEMANTOID_BLOCK6_ES = [
               ],
               [
                 "[std.io.compress](#stdlib/std.io.compress)",
-                "DEFLATE (Huffman dinámico + LZ77), Gzip (RFC 1952), Zlib (RFC 1950), LZ4, RLE, ustar TAR (`TarEntry`, `tar_pack`, `tar_extract_entry`), `targz_pack`/`targz_unpack`",
-                "100% Demantoid puro (¡cero dependencias C de `libz`/`liblz4`!). Verifica CRC32 (Gzip) y Adler32 (Zlib) al decodificar, impone topes contra zip-bombs y rechaza rutas zip-slip mediante `compress.tar_safe_path?`."
+                "DEFLATE (Huffman dinámico + LZ77), Gzip (RFC 1952), Zlib (RFC 1950), LZ4, RLE, PKZIP (`ZipEntry`, `zip_pack`/`zip_unpack`), Bzip2 (`bzip2_*`/`tarbz2_*`), Zstd (`zstd_*`/`tarzst_*`), `xxh64`, ustar TAR (`TarEntry`, `tar_pack`, `targz_pack`)",
+                "100% Demantoid puro (¡cero dependencias C de `libz`/`liblz4`/`libzstd`/`libbz2`!). Verifica CRC32, Adler32 y xxHash64 al decodificar, impone topes contra zip-bombs y rechaza rutas zip-slip mediante `compress.tar_safe_path?`."
               ]
             ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Ida y vuelta ZIP, Zstd y Gzip en Demantoid puro (`std.io.compress`)",
+            code: "import std.io.compress\nimport std.error\n\ndef compress_formats_demo -> Result[Unit, IoError]\n  zip_bytes = try compress.zip_pack([ZipEntry.text_file(\"app.cfg\", \"mode=fast\\n\")])\n  entry = try compress.zip_extract_entry(zip_bytes, \"app.cfg\", 65_536)\n  assert entry.data_as_string == \"mode=fast\\n\"\n\n  raw = \"telemetría de alto rendimiento\".as_bytes.to_array\n  zst = compress.zstd_compress(raw)\n  gz  = compress.gzip_compress(raw)\n  out_zst = try compress.zstd_decompress(zst, 65_536)\n  out_gz  = try compress.gzip_decompress(gz, 65_536)\n  assert compress.xxh64(out_zst, 0_u64) == compress.xxh64(out_gz, 0_u64)\n  Ok(Unit)\nend"
           },
           {
             type: "callout",
@@ -362,6 +374,12 @@ window.DEMANTOID_BLOCK6_ES = [
                 "Utilidades auditables de FFI en C explicadas en detalle en el [Cap. 4.4](#guide/c-ffi-and-audit)."
               ]
             ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Flags CLI declarativos y `Duration` / `DateTime` (`std.os.cli` + `std.os.time`)",
+            code: "import std.os.cli\nimport std.os.time\nimport std.error\n\ndef parse_cli_and_time(argv: Array[String]) -> Result[Int64, ParseError]\n  spec = CliSpec.new(\"worker\", \"Ejecutor de trabajos en segundo plano\")\n  spec.flag!(\"verbose\", \"v\", \"Activar logs de depuración\")\n  spec.option!(\"timeout-s\", \"t\", \"Timeout en segundos\", \"30\")\n  args = try cli.parse(spec, argv)\n  secs = args.get_i64(\"timeout-s\") ?? 30\n  budget = secs.seconds.add(250.ms)\n  dt = DateTime.from_unix(1_735_689_600)\n  puts \"inicio=#{dt.to_iso8601} presupuesto_ms=#{budget.as_ms}\"\n  Ok(budget.as_ms)\nend"
           }
         ]
       },
@@ -378,7 +396,7 @@ window.DEMANTOID_BLOCK6_ES = [
             lang: "dm",
             doctest: true,
             title: "Guarda de rutas segura, ida y vuelta `.tar.gz` en Demantoid puro, `Cursor` `Writer` y `Duration`",
-            code: "module StdIoOsPipeline\n\nimport std.io\nimport std.io.path\nimport std.io.compress\nimport std.os.time\n\ndef main -> Int64\n  # 1. Guarda verificada contra traversal antes de tocar cualquier archivo\n  assert path.is_within_root?(\"/srv/app\", \"/srv/app/releases/v1.tar.gz\")\n  assert !path.is_within_root?(\"/srv/app\", \"/srv/app/../../etc/passwd\")\n\n  # 2. Ida y vuelta ustar TAR + Gzip en Demantoid puro (con topes zip-slip y zip-bomb)\n  entries = Array[TarEntry].new\n  entries.push!(TarEntry.dir(\"pkg\"))\n  entries.push!(TarEntry.text_file(\"pkg/config.toml\", \"port = 8080\\n\"))\n  tgz = compress.targz_pack(entries).unwrap\n  unpacked = compress.targz_unpack(tgz, 65536).unwrap\n  assert unpacked.size == 2_u64\n  assert unpacked[1].data_as_string == \"port = 8080\\n\"\n\n  # 3. Writer genérico mediante Cursor en memoria\n  cur = Cursor.new\n  _ = io.write_all!(mut cur, unpacked[1].data_as_string.as_bytes).unwrap\n  assert cur.to_string == \"port = 8080\\n\"\n\n  # 4. Unidades ergonómicas Duration (extend Int64) + helpers verificados de calendario\n  timeout = 2.seconds.add(500.ms)\n  assert timeout.as_ms == 2500\n  assert time.is_leap_year?(2024) && !time.is_leap_year?(2100)\n  assert time.days_in_month(2024, 2) == 29\n  0\nend"
+            code: "module StdIoOsPipeline\n\nimport std.io\nimport std.io.path\nimport std.io.compress\nimport std.os.time\n\ndef main -> Int64\n  # 1. Guarda verificada contra traversal antes de tocar cualquier archivo\n  assert path.is_within_root?(\"/srv/app\", \"/srv/app/releases/v1.tar.gz\")\n  assert !path.is_within_root?(\"/srv/app\", \"/srv/app/../../etc/passwd\")\n\n  # 2. Ida y vuelta ustar TAR + Gzip en Demantoid puro (con topes zip-slip y zip-bomb)\n  entries = Array[TarEntry].new\n  entries.push!(TarEntry.dir(\"pkg\"))\n  entries.push!(TarEntry.text_file(\"pkg/config.toml\", \"port = 8080\\n\"))\n  tgz = compress.targz_pack(entries) or return 1\n  unpacked = compress.targz_unpack(tgz, 65536) or return 1\n  assert unpacked.size == 2_u64\n  assert unpacked[1].data_as_string == \"port = 8080\\n\"\n\n  # 3. Writer genérico mediante Cursor en memoria\n  cur = Cursor.new\n  _ = io.write_all!(mut cur, unpacked[1].data_as_string.as_bytes) or return 1\n  assert cur.to_string == \"port = 8080\\n\"\n\n  # 4. Unidades ergonómicas Duration (extend Int64) + helpers verificados de calendario\n  timeout = 2.seconds.add(500.ms)\n  assert timeout.as_ms == 2500\n  assert time.is_leap_year?(2024) && !time.is_leap_year?(2100)\n  assert time.days_in_month(2024, 2) == 29\n  0\nend"
           }
         ]
       }
@@ -454,7 +472,7 @@ window.DEMANTOID_BLOCK6_ES = [
     sections: [
       {
         id: "net-tls-http-ws",
-        title: "Sockets RAII, DNS, OpenSSL TLS 1.2/1.3, HTTP/HTTPS y WebSockets",
+        title: "Sockets RAII, DNS, TLS 1.3 nativo vs OpenSSL TLS, HTTP/HTTPS y WebSockets",
         blocks: [
           {
             type: "p",
@@ -478,7 +496,7 @@ window.DEMANTOID_BLOCK6_ES = [
               [
                 "[std.net.tls](#stdlib/std.net.tls)",
                 "`TlsConfig` (SNI, `with_ca_file!`, `with_min_version!(0x0304_u16)`), `TlsStream` (`connect`, `accept_stream`, `protocol_version`)",
-                "Respaldado por OpenSSL TLS 1.2/1.3 (enlazado automáticamente solo si se importa) con guardas verificadas de tamaño de registro RFC 8446."
+                "TLS 1.2/1.3 vía FFI con OpenSSL (enlazado automáticamente solo si se importa) para compatibilidad heredada con TLS 1.2; para TLS 1.3 en Demantoid puro sin dependencias C, usa [std.crypto.tls](#stdlib/std.crypto.tls) + [std.crypto.x509](#stdlib/std.crypto.x509)."
               ],
               [
                 "[std.net.url](#stdlib/std.net.url)",
@@ -505,17 +523,24 @@ window.DEMANTOID_BLOCK6_ES = [
         blocks: [
           {
             type: "p",
-            text: "En lugar de exponer cifrados de bloque crudos sin autenticación propensos a errores, [std.crypto](#stdlib/std.crypto) se centra en primitivas modernas resistentes al mal uso junto con [std.crypto.rand](#stdlib/std.crypto.rand), [std.crypto.encoding](#stdlib/std.crypto.encoding) y [std.crypto.uuid](#stdlib/std.crypto.uuid):"
+            text: "En lugar de exponer cifrados de bloque crudos sin autenticación propensos a errores, [std.crypto](#stdlib/std.crypto) se centra en primitivas modernas resistentes al mal uso junto con [std.crypto.tls](#stdlib/std.crypto.tls), [std.crypto.x509](#stdlib/std.crypto.x509), [std.crypto.rand](#stdlib/std.crypto.rand), [std.crypto.encoding](#stdlib/std.crypto.encoding) y [std.crypto.uuid](#stdlib/std.crypto.uuid):"
           },
           {
             type: "list",
             ordered: false,
             items: [
-              "**Hashing y KDFs ([std.crypto](#stdlib/std.crypto)):** SHA-256, SHA-512, SHA-3, BLAKE2s, HMAC-SHA256, HKDF-SHA256 (`crypto.hkdf_sha256`) y PBKDF2.",
-              "**Cifrado autenticado (AEAD):** ChaCha20-Poly1305 y AES-256-GCM (`crypto.aes256_gcm_encrypt` / `aes256_gcm_decrypt`) con datos asociados autenticados (AAD) y etiquetas de autenticación.",
-              "**Acuerdo de claves y firmas de curva elíptica:** Diffie-Hellman X25519 (`x25519_public_key`, `x25519`) y firmas Ed25519 (`ed25519_public_key`, `ed25519_sign`, `ed25519_verify`).",
+              "**Hashing y KDFs ([std.crypto](#stdlib/std.crypto)):** SHA-256, SHA-384, SHA-512, SHA-3, BLAKE2s, HMAC-SHA256/384, HKDF-SHA256/384 (`crypto.hkdf_sha256`, `crypto.hkdf_sha384`) y PBKDF2.",
+              "**Cifrado autenticado (AEAD):** ChaCha20-Poly1305, AES-128-GCM y AES-256-GCM (`crypto.aes128_gcm_*`, `crypto.aes256_gcm_*`) con datos asociados autenticados (AAD) y etiquetas de 16 bytes.",
+              "**Acuerdo de claves y firmas asimétricas:** Diffie-Hellman X25519, firmas Ed25519, ECDH y ECDSA NIST P-256 (`p256_ecdh`, `p256_sign`, `p256_verify`), además de RSA PKCS#1 v1.5 y RSA-PSS (`rsa_pss_sign_sha256`, `rsa_pss_verify_sha256`).",
+              "**TLS 1.3 nativo y X.509 en Demantoid puro ([std.crypto.tls](#stdlib/std.crypto.tls), [std.crypto.x509](#stdlib/std.crypto.x509)):** handshakes cliente/servidor RFC 8446 completos (`NativeTlsStream`), códecs ASN.1 DER/PEM, verificación de cadena/hostname X.509 v3 y emisión de certificados Ed25519 autofirmados con **cero dependencia de OpenSSL**.",
               "**CSPRNG, codificaciones y UUIDs:** aleatoriedad criptográfica del SO (`rand.csprng_bytes` en [std.crypto.rand](#stdlib/std.crypto.rand)), Hex/Base32/Base64/Base64URL en [std.crypto.encoding](#stdlib/std.crypto.encoding) y UUIDv4/v5/v7 ordenables por tiempo en [std.crypto.uuid](#stdlib/std.crypto.uuid)."
             ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "TLS 1.3 nativo + X.509 en Demantoid puro y firma NIST P-256 (`std.crypto.{tls,x509}` + `std.crypto`)",
+            code: "import std.crypto\nimport std.crypto.x509\nimport std.crypto.tls\nimport std.error\n\ndef native_pki_and_p256_demo -> Result[Unit, CryptoError]\n  # 1. Firma y verificación ECDSA NIST P-256 (determinista RFC 6979)\n  mut priv: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  priv[31] = 19_u8\n  pub_k = try crypto.p256_public_key(priv)\n  sig = try crypto.p256_sign(priv, \"release-v0.2\".as_bytes)\n  assert crypto.p256_verify(pub_k.as_bytes, \"release-v0.2\".as_bytes, sig.as_bytes)\n  crypto.zeroize_fixed32!(mut priv)\n\n  # 2. Certificado X.509 v3 en Demantoid puro + verificación de cadena/hostname (cero OpenSSL)\n  mut seed: FixedArray[UInt8, 32] = FixedArray.filled(7_u8)\n  der = x509.generate_self_signed_ed25519_der(seed, \"edge.demantoid.dev\")\n  cert = try x509.parse_cert_der(der.as_bytes)\n  try x509.verify_cert_chain([cert], [cert], \"edge.demantoid.dev\")\n  assert tls.tls13_record_ciphertext_len(1024) == 1041\n  Ok(Unit)\nend"
           },
           {
             type: "callout",
@@ -547,6 +572,12 @@ window.DEMANTOID_BLOCK6_ES = [
               "**[std.data.envfile](#stdlib/std.data.envfile):** parseo de `.env` (`dotenv_parse`, `dotenv_get_i64`, `dotenv_get_bool?`) y archivos INI con secuencias de escape e interpolación `${VAR}`.",
               "**[std.data.sqlite](#stdlib/std.data.sqlite):** `SqliteDb` RAII (`open`, `open_memory`), `PreparedStmt` parametrizados (`bind_null!`, `bind_int!`, `bind_real!`, `bind_text!`, `bind_blob!`) que evitan la inyección SQL, transacciones explícitas `begin!`/`commit!`/`rollback!` (y guardas `Transaction` con rollback automático), y `SqlValue` fuertemente tipado donde `SqlValue::Null` jamás se confunde con el texto literal `\"NULL\"` y `SqlValue::Blob` preserva bytes `0x00` incrustados intactos."
             ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "`PreparedStmt` parametrizado y `SqlValue` tipado (`std.data.sqlite`)",
+            code: "import std.data.sqlite\nimport std.error\n\ndef sqlite_demo -> Result[Int64, DbError]\n  db = try SqliteDb.open_memory\n  try db.exec!(\"CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, note TEXT)\")\n  stmt = try db.prepare(\"INSERT INTO items (id, name, note) VALUES (?1, ?2, ?3)\")\n  try stmt.bind_int!(1, 1)\n  try stmt.bind_text!(2, \"gem\")\n  try stmt.bind_null!(3)\n  try stmt.execute!\n\n  q = try db.prepare(\"SELECT name, note FROM items WHERE id = ?1\")\n  try q.bind_int!(1, 1)\n  rows = try q.query_all!\n  Ok(rows.size.to_i64)\nend"
           }
         ]
       },
@@ -563,7 +594,7 @@ window.DEMANTOID_BLOCK6_ES = [
             lang: "dm",
             doctest: true,
             title: "`ValueArena` unificado (TOML → JSON) + X25519 / HKDF-SHA256 / AES-256-GCM + `zeroize!`",
-            code: "module StdNetCryptoDataDemo\n\nimport std.data.value\nimport std.data.toml\nimport std.data.json\nimport std.crypto\nimport std.crypto.rand\n\ndef random32 -> FixedArray[UInt8, 32]\n  raw = rand.csprng_bytes(32)\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  out\nend\n\ndef main -> Int64\n  # 1. Parsea TOML en ValueArena, consulta en O(1) y re-emite como JSON\n  cfg_toml = \"[service]\\nname = \\\"ledger\\\"\\nport = 8443\\n\"\n  arena = toml.parse(cfg_toml).unwrap\n  port_id = arena.path(arena.root, \"service.port\").unwrap\n  assert arena.as_int(port_id).unwrap == 8443\n  payload_json = json.stringify(arena)\n  assert payload_json.contains?(\"\\\"ledger\\\"\")\n\n  # 2. Acuerdo de claves X25519 + HKDF-SHA256 + AEAD AES-256-GCM\n  alice_priv = random32\n  bob_priv = random32\n  shared_a = crypto.x25519(alice_priv, crypto.x25519_public_key(bob_priv))\n  shared_b = crypto.x25519(bob_priv, crypto.x25519_public_key(alice_priv))\n  assert crypto.ct_eq_fixed32?(shared_a, shared_b)\n\n  key_vec = crypto.hkdf_sha256(\"salt\".as_bytes, crypto.fixed32_to_hex(shared_a).as_bytes, \"cfg-aead\".as_bytes, 32)\n  aes_key: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    aes_key[i] = key_vec[i]\n    i += 1\n  end\n  nonce: FixedArray[UInt8, 12] = FixedArray.filled(7_u8)\n  sealed = crypto.aes256_gcm_encrypt(aes_key, nonce, \"config-v1\".as_bytes, payload_json.as_bytes)\n  opened = crypto.aes256_gcm_decrypt(aes_key, nonce, \"config-v1\".as_bytes, sealed.ciphertext.as_bytes, sealed.tag).unwrap\n  assert opened.size == payload_json.size.to_u64\n\n  # 3. Borra secretos con barrera volátil antes de salir\n  crypto.zeroize_fixed32!(mut alice_priv)\n  crypto.zeroize_fixed32!(mut bob_priv)\n  crypto.zeroize_fixed32!(mut aes_key)\n  0\nend"
+            code: "module StdNetCryptoDataDemo\n\nimport std.data.value\nimport std.data.toml\nimport std.data.json\nimport std.crypto\nimport std.crypto.rand\n\ndef random32 -> FixedArray[UInt8, 32]\n  raw = rand.csprng_bytes(32)\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  out\nend\n\ndef main -> Int64\n  # 1. Parsea TOML en ValueArena, consulta en O(1) y re-emite como JSON\n  cfg_toml = \"[service]\\nname = \\\"ledger\\\"\\nport = 8443\\n\"\n  arena = toml.parse(cfg_toml) or return 1\n  port_id = arena.path(arena.root, \"service.port\") or return 1\n  assert (arena.as_int(port_id) ?? 0) == 8443\n  payload_json = json.stringify(arena)\n  assert payload_json.contains?(\"\\\"ledger\\\"\")\n\n  # 2. Acuerdo de claves X25519 + HKDF-SHA256 + AEAD AES-256-GCM\n  alice_priv = random32\n  bob_priv = random32\n  shared_a = crypto.x25519(alice_priv, crypto.x25519_public_key(bob_priv))\n  shared_b = crypto.x25519(bob_priv, crypto.x25519_public_key(alice_priv))\n  assert crypto.ct_eq_fixed32?(shared_a, shared_b)\n\n  key_vec = crypto.hkdf_sha256(\"salt\".as_bytes, crypto.fixed32_to_hex(shared_a).as_bytes, \"cfg-aead\".as_bytes, 32)\n  aes_key: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    aes_key[i] = key_vec[i]\n    i += 1\n  end\n  nonce: FixedArray[UInt8, 12] = FixedArray.filled(7_u8)\n  sealed = crypto.aes256_gcm_encrypt(aes_key, nonce, \"config-v1\".as_bytes, payload_json.as_bytes)\n  opened = crypto.aes256_gcm_decrypt(aes_key, nonce, \"config-v1\".as_bytes, sealed.ciphertext.as_bytes, sealed.tag) or return 1\n  assert opened.size == payload_json.size.to_u64\n\n  # 3. Borra secretos con barrera volátil antes de salir\n  crypto.zeroize_fixed32!(mut alice_priv)\n  crypto.zeroize_fixed32!(mut bob_priv)\n  crypto.zeroize_fixed32!(mut aes_key)\n  0\nend"
           },
           {
             type: "p",
@@ -573,7 +604,7 @@ window.DEMANTOID_BLOCK6_ES = [
             type: "code",
             lang: "dm",
             title: "HTTPS TLS 1.3 + Gzip automático de extremo a extremo (`programs/29_std_https_tls_gzip.dm`)",
-            code: "import std.net\nimport std.net.tls\nimport std.net.http\nimport std.io.compress\n\ndef serve_and_fetch(cert_path: StrView, key_path: StrView) -> Result[String, String]\n  mut listener = try TcpListener.bind(\"127.0.0.1\", 0)\n  port = try listener.local_port\n  payload = \"{\\\"service\\\":\\\"demantoid-https\\\",\\\"tls\\\":\\\"1.3\\\"}\"\n\n  task_scope do |s|\n    srv = s.spawn {\n      stream, _peer = listener.accept!.unwrap\n      tstream = TlsStream.accept_stream(take stream, cert_path, key_path).unwrap\n      _req = http.read_request_from!(mut tstream).unwrap\n      gz = compress.gzip_compress(payload.as_bytes.to_array)\n      resp = HttpResponse.bytes(200, \"application/json\", gz)\n      resp.set_header!(\"Content-Encoding\", \"gzip\")\n      _ = http.write_response_to!(mut tstream, resp)\n      tstream.close!\n    }\n\n    tls_cfg = TlsConfig.default(\"localhost\")\n    tls_cfg.with_ca_file!(cert_path)\n    tls_cfg.with_min_version!(0x0304_u16) # Exige TLS 1.3\n\n    client = HttpClient.new\n    client.with_timeout!(5000)\n    client.with_tls_config!(tls_cfg)\n\n    resp = client.get(\"https://127.0.0.1:#{port}/api\").unwrap\n    assert resp.status == 200 && resp.body_str == payload.to_string\n    srv.join\n    Ok(resp.body_str)\n  end\nend"
+            code: "import std.net\nimport std.net.tls\nimport std.net.http\nimport std.io.compress\n\ndef serve_and_fetch(cert_path: StrView, key_path: StrView) -> Result[String, String]\n  mut listener = TcpListener.bind(\"127.0.0.1\", 0) or return Err(\"falló bind\")\n  port = listener.local_port or return Err(\"falló port\")\n  payload = \"{\\\"service\\\":\\\"demantoid-https\\\",\\\"tls\\\":\\\"1.3\\\"}\"\n\n  task_scope do |s|\n    srv = s.spawn {\n      if Ok((stream, _peer)) = listener.accept!\n        if Ok(mut tstream) = TlsStream.accept_stream(take stream, cert_path, key_path)\n          if Ok(_req) = http.read_request_from!(mut tstream)\n            gz = compress.gzip_compress(payload.as_bytes.to_array)\n            resp = HttpResponse.bytes(200, \"application/json\", gz)\n            resp.set_header!(\"Content-Encoding\", \"gzip\")\n            _ = http.write_response_to!(mut tstream, resp)\n          end\n          tstream.close!\n        end\n      end\n    }\n\n    tls_cfg = TlsConfig.default(\"localhost\")\n    tls_cfg.with_ca_file!(cert_path)\n    tls_cfg.with_min_version!(0x0304_u16) # Exige TLS 1.3\n\n    client = HttpClient.new\n    client.with_timeout!(5000)\n    client.with_tls_config!(tls_cfg)\n\n    resp = client.get(\"https://127.0.0.1:#{port}/api\") or return Err(\"falló get\")\n    assert resp.status == 200 && resp.body_str == payload.to_string\n    srv.join\n    Ok(resp.body_str)\n  end\nend"
           }
         ]
       }
@@ -706,7 +737,7 @@ window.DEMANTOID_BLOCK6_ES = [
             leftCode: "# El flotante binario no representa 0.10 ni 0.20 exactamente:\nsum = 0.10 + 0.20\n# sum == 0.30000000000000004 (NO 0.30!)\n\n# El redondeo fiscal acumula errores silenciosos en facturas:\nsubtotal = 19.99 * 3.0\ntax = subtotal * 0.0825\n# Obliga a parches con épsilon por todas partes",
             rightTitle: "std.math.decimal (100% no_alloc y exacto)",
             rightLang: "dm",
-            rightCode: "import std.math.decimal\n\nd1 = Decimal.parse(\"0.10\").unwrap\nd2 = Decimal.parse(\"0.20\").unwrap\nassert d1.add(d2).equals?(Decimal.parse(\"0.30\").unwrap)\n\nprice = Decimal.from_cents(1999)          # 19.99\nsubtotal = price.mul(Decimal.from_int(3)) # 59.97\ntax = subtotal.mul(Decimal.parse(\"0.0825\").unwrap).round(2)\nassert subtotal.add(tax).format.eq_str?(\"64.92\")"
+            rightCode: "import std.math.decimal\n\ndef invoice_total -> Result[Decimal, DecimalError]\n  d1 = try Decimal.parse(\"0.10\")\n  d2 = try Decimal.parse(\"0.20\")\n  d3 = try Decimal.parse(\"0.30\")\n  assert d1.add(d2).equals?(d3)\n\n  price = Decimal.from_cents(1999)          # 19.99\n  subtotal = price.mul(Decimal.from_int(3)) # 59.97\n  rate = try Decimal.parse(\"0.0825\")\n  tax = subtotal.mul(rate).round(2)\n  total = subtotal.add(tax)\n  assert total.format.eq_str?(\"64.92\")\n  Ok(total)\nend"
           }
         ]
       },
@@ -725,6 +756,12 @@ window.DEMANTOID_BLOCK6_ES = [
               "**Streaming y contraste de hipótesis ([std.math.stats](#stdlib/std.math.stats)):** alimenta métricas ilimitadas en `WelfordStats.empty` (`push!`, `mean`, `variance`, `stddev`) en memoria O(1), resume arrays con `stats.summary(xs) -> Summary5`, ajusta rectas con `stats.linear_regression(xs, ys) -> LinearFit` y compara cohortes A/B con varianzas distintas mediante `stats.t_test_welch(a, b) -> WelchTTest`.",
               "**Álgebra lineal SIMD y análisis espectral ([std.math.linalg](#stdlib/std.math.linalg)):** `Matrix` soporta `matmul` acelerado con SIMD, `lu_solve` con pivoteo parcial, `det`, `inverse`, `qr_decomp` de Householder (`QrDecomp` donde `Q * R == A` y `Q^T * Q == I`), `cholesky` para matrices simétricas definidas positivas y `fft`/`ifft` Radix-2 en potencias de dos sobre `Array[Complex]`."
             ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "`WelfordStats` en streaming y resolución LU en `Matrix` SIMD (`std.math.stats` + `std.math.linalg`)",
+            code: "import std.math.stats\nimport std.math.linalg\n\ndef stats_and_linalg_demo -> Option[Float64]\n  mut w = WelfordStats.empty\n  for x in [10.0, 12.0, 14.0, 16.0]\n    w.push!(x)\n  end\n  fit = stats.linear_regression([1.0, 2.0, 3.0], [3.0, 5.0, 7.0])\n  a = Matrix.from_data(2, 2, [2.0, 1.0, 1.0, 3.0])\n  sol = linalg.lu_solve(a, [5.0, 10.0]) or return None\n  Some(w.mean + fit.slope + sol[0])\nend"
           },
           {
             type: "callout",
@@ -747,7 +784,7 @@ window.DEMANTOID_BLOCK6_ES = [
             lang: "dm",
             doctest: true,
             title: "De extremo a extremo con `std.math*`: núcleos verificados, `Decimal`, `BigInt`, `WelfordStats`, `QrDecomp` y FFT",
-            code: "module StdMathSuiteDemo\n\nimport std.math\nimport std.math.decimal\nimport std.math.bigint\nimport std.math.stats\nimport std.math.linalg\n\ndef main -> Int64\n  # 1. Aritmética entera verificada sin overflow + identidad de Euler en Complex\n  assert math.midpoint(10, 20) == 15\n  assert math.div_ceil(10, 3) == 4\n  euler = Complex.new(re: 0.0, im: math.PI).exp.add(Complex.one)\n  assert euler.approx_eq?(Complex.zero, 0.000001)\n\n  # 2. Cálculo financiero exacto Decimal 100% no_alloc\n  unit_price = Decimal.from_cents(1999)\n  subtotal = unit_price.mul(Decimal.from_int(3))\n  tax = subtotal.mul(Decimal.parse(\"0.0825\").unwrap).round(2)\n  assert subtotal.add(tax).format.eq_str?(\"64.92\")\n\n  # 3. BigInt de precisión arbitraria (2^128)\n  p128 = BigInt.from_i64(2).pow(128)\n  assert p128.to_s == \"340282366920938463463374607431768211456\"\n\n  # 4. WelfordStats en streaming + prueba t de Welch\n  w = WelfordStats.empty\n  w.push!(2.0)\n  w.push!(4.0)\n  w.push!(4.0)\n  w.push!(4.0)\n  w.push!(5.0)\n  w.push!(5.0)\n  w.push!(7.0)\n  w.push!(9.0)\n  assert math.approx_eq?(w.stddev, 2.0, 0.000001)\n  wt = stats.t_test_welch([10.0, 11.0, 12.0, 13.0, 14.0], [2.0, 3.0, 4.0, 5.0, 6.0])\n  assert math.approx_eq?(wt.mean_diff, 8.0, 0.000001)\n\n  # 5. Álgebra lineal SIMD (LU + QR) y ida y vuelta FFT/IFFT Radix-2\n  a = Matrix.from_data(3, 3, [0.0, 2.0, 1.0, 1.0, -2.0, -3.0, -1.0, 1.0, 2.0])\n  sol = linalg.lu_solve(a, [3.0, 0.0, -1.0]).unwrap\n  assert math.approx_eq?(sol[0], 1.0, 0.000001) && math.approx_eq?(sol[1], 2.0, 0.000001)\n  qr = linalg.qr_decomp(a).unwrap\n  recon = linalg.matmul(qr.q, qr.r).unwrap\n  assert math.approx_eq?(recon.get(0, 1), 2.0, 0.000001)\n\n  sig = Array[Complex].with_capacity(4_u64)\n  sig.push!(Complex.new(re: 1.0, im: 0.0))\n  sig.push!(Complex.new(re: 2.0, im: 0.0))\n  sig.push!(Complex.new(re: 3.0, im: 0.0))\n  sig.push!(Complex.new(re: 4.0, im: 0.0))\n  recovered = linalg.ifft(linalg.fft(sig))\n  assert recovered[2].approx_eq?(sig[2], 0.000001)\n  0\nend"
+            code: "module StdMathSuiteDemo\n\nimport std.math\nimport std.math.decimal\nimport std.math.bigint\nimport std.math.stats\nimport std.math.linalg\n\ndef main -> Int64\n  # 1. Aritmética entera verificada sin overflow + identidad de Euler en Complex\n  assert math.midpoint(10, 20) == 15\n  assert math.div_ceil(10, 3) == 4\n  euler = Complex.new(re: 0.0, im: math.PI).exp.add(Complex.one)\n  assert euler.approx_eq?(Complex.zero, 0.000001)\n\n  # 2. Cálculo financiero exacto Decimal 100% no_alloc\n  unit_price = Decimal.from_cents(1999)\n  subtotal = unit_price.mul(Decimal.from_int(3))\n  rate = Decimal.parse(\"0.0825\") or return 1\n  tax = subtotal.mul(rate).round(2)\n  assert subtotal.add(tax).format.eq_str?(\"64.92\")\n\n  # 3. BigInt de precisión arbitraria (2^128)\n  p128 = BigInt.from_i64(2).pow(128)\n  assert p128.to_s == \"340282366920938463463374607431768211456\"\n\n  # 4. WelfordStats en streaming + prueba t de Welch\n  w = WelfordStats.empty\n  w.push!(2.0)\n  w.push!(4.0)\n  w.push!(4.0)\n  w.push!(4.0)\n  w.push!(5.0)\n  w.push!(5.0)\n  w.push!(7.0)\n  w.push!(9.0)\n  assert math.approx_eq?(w.stddev, 2.0, 0.000001)\n  wt = stats.t_test_welch([10.0, 11.0, 12.0, 13.0, 14.0], [2.0, 3.0, 4.0, 5.0, 6.0])\n  assert math.approx_eq?(wt.mean_diff, 8.0, 0.000001)\n\n  # 5. Álgebra lineal SIMD (LU + QR) y ida y vuelta FFT/IFFT Radix-2\n  a = Matrix.from_data(3, 3, [0.0, 2.0, 1.0, 1.0, -2.0, -3.0, -1.0, 1.0, 2.0])\n  sol = linalg.lu_solve(a, [3.0, 0.0, -1.0]) or return 1\n  assert math.approx_eq?(sol[0], 1.0, 0.000001) && math.approx_eq?(sol[1], 2.0, 0.000001)\n  qr = linalg.qr_decomp(a) or return 1\n  recon = linalg.matmul(qr.q, qr.r) or return 1\n  assert math.approx_eq?(recon.get(0, 1), 2.0, 0.000001)\n\n  sig = Array[Complex].with_capacity(4_u64)\n  sig.push!(Complex.new(re: 1.0, im: 0.0))\n  sig.push!(Complex.new(re: 2.0, im: 0.0))\n  sig.push!(Complex.new(re: 3.0, im: 0.0))\n  sig.push!(Complex.new(re: 4.0, im: 0.0))\n  recovered = linalg.ifft(linalg.fft(sig))\n  assert recovered[2].approx_eq?(sig[2], 0.000001)\n  0\nend"
           }
         ]
       }

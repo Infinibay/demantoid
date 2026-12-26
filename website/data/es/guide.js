@@ -12,7 +12,7 @@ window.DEMANTOID_I18N.es.guide = {
       "Seguridad de memoria MVS en 5 capas sin GC ni <'a>, compilación nativa LLVM 23, verificación formal integrada y cómputo GPU agnóstico.",
     stats: [
       { value: "34", label: "Capítulos (8 Bloques)" },
-      { value: "65", label: "Módulos std/" },
+      { value: "67", label: "Módulos std/" },
       { value: "350+", label: "Teoremas nativos" },
       { value: "LLVM 23", label: "CPU + GPU (PTX/AMDGCN/SPIR-V)" }
     ]
@@ -22,7 +22,7 @@ window.DEMANTOID_I18N.es.guide = {
     {
       cmd: "dm init",
       usage: "dm init <dir> [--force]",
-      example: "dm init mi_app && cd mi_app && dm run src/main.dm",
+      example: "dm init mi_app && cd mi_app && dm run",
       summary:
         "Crea un proyecto nuevo con `demantoid.toml`, `src/main.dm`, `tests/main_test.dm` y `specs/`.",
       chapterSlug: "install-and-tour"
@@ -167,7 +167,7 @@ window.DEMANTOID_I18N.es.guide = {
     {
       id: "bloque-6",
       title: "Bloque 6 · Dominando la Biblioteca Estándar",
-      subtitle: "Guías narrativas por dominio que muestran cómo combinar los 65 módulos de std/ en software real."
+      subtitle: "Guías narrativas por dominio que muestran cómo combinar los 67 módulos de std/ en software real."
     },
     {
       id: "bloque-7",

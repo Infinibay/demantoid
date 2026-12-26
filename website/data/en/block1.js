@@ -29,7 +29,7 @@ window.DEMANTOID_BLOCK1_EN = [
           },
           {
             type: "p",
-            text: "Variable bindings follow **Mutable Value Semantics (MVS)**: local variables are declared on first assignment with full type inference (`count = 0`) or an explicit annotation (`mask: UInt32 = 0xFF_u32`) and can be reassigned within their lexical scope. Function parameters, however, are **immutable borrows by default** — mutating a caller's value requires marking both the parameter and the call site with `mut` (see [Ch. 3.1](#guide/mvs-ownership-raii))."
+            text: "Variable bindings follow **Mutable Value Semantics (MVS)**: **local variables are mutable by default** (`x = 1; x += 1`, or explicitly typed `mask: UInt32 = 0xFF_u32`). Writing `mut` on a local declaration is optional and automatically stripped by `dm fix`. Function parameters, however, are **immutable borrows by default** — mutating a caller's value requires marking both the parameter and the call site with `mut` so the compiler can enforce exclusivity and emit LLVM `noalias` (see [Ch. 3.1](#guide/mvs-ownership-raii))."
           },
           {
             type: "p",
@@ -49,25 +49,35 @@ window.DEMANTOID_BLOCK1_EN = [
         blocks: [
           {
             type: "p",
-            text: "Every primitive in Demantoid has an **exact bit width** and is `Copy` (passed in registers or on the stack with zero heap allocation). Beyond standard 8..64-bit integers and IEEE 754 floats, Demantoid natively includes **128-bit integers**, **IEEE `Float16` / `BFloat16`**, and **OCP Microscaling FP8 / FP4** formats for AI/ML and GPU compute ([Ch. 5.4](#guide/gpu-compute-and-ml))."
+            text: "Every primitive in Demantoid has an **exact bit width** and is `Copy` (passed in registers or on the stack with zero heap allocation). Most application code only needs five **everyday types**, while systems, binary-protocol, and AI/ML/GPU code can reach for exact-width integers, 128-bit math, and OCP FP8/FP4 formats ([Ch. 5.4](#guide/gpu-compute-and-ml))."
           },
           {
             type: "table",
-            caption: "All built-in primitive types in Demantoid",
+            caption: "Everyday types you will use in 95% of Demantoid code",
+            headers: ["Type (aliases)", "Width", "Format / Semantics", "Primary Use"],
+            rows: [
+              ["`Int64` (`Int`, `I64`)", "8 B", "Two's-complement signed (`-2^63 .. 2^63 - 1`)", "Default type for integer literals (`count = 42`)."],
+              ["`Float64` (`Float`, `F64`)", "8 B", "IEEE 754 binary64", "Default type for floating-point literals (`pi = 3.14`)."],
+              ["`Bool`", "1 B", "`true` or `false`", "Predicates (`?`), branch conditions, and logical contracts."],
+              ["`Char`", "4 B", "Unicode scalar value (`U+0000 .. U+10FFFF`)", "Single characters (`'A'`, `'é'`, `'\\n'`)."],
+              ["`String` / `StrView`", "24 B / 16 B", "Owned UTF-8 (23B SSO + ARC COW) / 2nd-class slice", "All text storage (`String`) and read-only text params (`StrView`, [Ch. 2.4](#guide/strings-and-views))."],
+              ["`Unit` (`Void`)", "0 B", "Single value `Unit`", "Procedures returning no data and `Result[Unit, E]`."]
+            ]
+          },
+          {
+            type: "table",
+            caption: "Systems, fixed-width, and ML/GPU primitive types",
             headers: ["Type (aliases)", "Width", "Range / Format", "Primary Use"],
             rows: [
-              ["`Int8` (`I8`) .. `Int64` (`Int`, `I64`)", "1, 2, 4, 8 B", "Two's-complement signed (`-2^(n-1) .. 2^(n-1)-1`)", "`Int64` is the default integer type; narrower widths match binary protocols and C ABI."],
+              ["`Int8` (`I8`), `Int16` (`I16`), `Int32` (`I32`)", "1, 2, 4 B", "Fixed-width signed (`_i8`, `_i16`, `_i32`)", "Binary protocols, compact structs, and C ABI interop."],
               ["`Int128` (`I128`)", "16 B", "`-2^127 .. 2^127 - 1` (`_i128`)", "Overflow-free financial math, wide accumulators, and formal verification."],
               ["`UInt8` (`U8`, `Byte`) .. `UInt64` (`UInt`, `U64`)", "1, 2, 4, 8 B", "Unsigned (`0 .. 2^n - 1`)", "Bytes (`UInt8`), ports (`UInt16`), MMIO/CRC (`UInt32`), hashes/IDs (`UInt64`)."],
               ["`UInt128` (`U128`)", "16 B", "`0 .. 2^128 - 1` (`_u128`)", "Double-width `widening_mul`, UUIDs, IPv6, `AtomicU128` (`CMPXCHG16B`/`CASP`)."],
-              ["`Size` / `USize` / `ISize`", "Ptr width (8 B on 64-bit)", "Unsigned (`Size`/`USize`) or signed (`ISize`) address-width integer", "Collection lengths, array indices, `FixedArray` bounds, and C `size_t` / `ptrdiff_t`."],
-              ["`Float32` (`F32`), `Float64` (`Float`, `F64`)", "4 B / 8 B", "IEEE 754 binary32 / binary64", "General floating-point math (`Float64` is default for float literals); DSP/graphics (`Float32`)."],
+              ["`Size` / `USize` / `ISize`", "Ptr width (8 B on 64-bit)", "Address-width unsigned (`Size`/`USize`) or signed (`ISize`)", "Collection lengths, array indices, `FixedArray` bounds, and C `size_t` / `ptrdiff_t`."],
+              ["`Float32` (`F32`)", "4 B", "IEEE 754 binary32 (`_f32`)", "DSP, graphics, SIMD `f32x4`/`f32x8`, and GPU kernels."],
               ["`Float16` (`F16`), `BFloat16` (`BF16`)", "2 B / 2 B", "LLVM `half` (`_f16`) and `bfloat` (`_bf16`)", "ML inference/training weights, HDR rendering, and `f16x8`/`bf16x8` SIMD."],
               ["`Float8E4M3` (`FP8`), `Float8E5M2`", "1 B / 1 B", "OCP FP8 (E4M3 for weights/activations, E5M2 for gradients)", "Low-precision tensor compute and quantization with `.to_f8e4m3` / `.to_f8e5m2` / `.to_f32`."],
               ["`Float4E2M1` (`FP4`), `Float4x2` (`FP4x2`)", "4-bit / 1 B packed", "OCP FP4; `Float4x2.pack(lo, hi)` packs two FP4 values into 1 byte (`.lo`, `.hi`)", "Sub-byte LLM weight packing and quantized GPU kernels."],
-              ["`Bool`", "1 B", "`true` or `false`", "Predicates (`?`), branch conditions, and logical contracts."],
-              ["`Char`", "4 B", "Unicode scalar value (`U+0000 .. U+10FFFF`)", "Single characters (`'A'`, `'é'`, `'\\x41'`, `'\\n'`)."],
-              ["`Unit` (`Void`)", "0 B", "Single value `Unit`", "Procedures that return no data and `Result[Unit, E]`."],
               ["`RawPtr` (`Ptr`)", "Ptr width", "Opaque untyped C pointer (`void *`)", "C FFI handles inside `extern_spec` and `trusted(reason: ...)` ([Ch. 4.4](#guide/c-ffi-and-audit))."]
             ]
           },
@@ -294,9 +304,9 @@ window.DEMANTOID_BLOCK1_EN = [
           {
             type: "code",
             lang: "dm",
-            title: "control_flow_tour.dm — Guards, Ruby ranges, mask.ones & exhaustive match",
+            title: "control_flow_tour.dm — Guards, Ruby ranges & slicing, while Some, tuple match & mask.ones",
             doctest: true,
-            code: "module ControlFlowTour\n\nimport std.prelude\nimport std.col.map\n\nenum HttpStatus = Ok(Int64) | Redirect(StrView) | ClientErr(Int64) | ServerErr\n\ndef classify_code(code: Int64) -> StrView\n  return \"invalid\" unless 100 <= code <= 599\n  case code\n  when 200, 201, 204 then \"success\"\n  when 300...400     then \"redirect\"\n  when 400..499      then \"client_error\"\n  when 500..=599     then \"server_error\"\n  when _             then \"other\"\n  end\nend\n\ndef describe_status(st: HttpStatus) -> String\n  match st\n  when HttpStatus::Ok(bytes)       then \"200 OK (#{bytes}B)\"\n  when HttpStatus::Redirect(loc)   then \"302 -> #{loc}\"\n  when HttpStatus::ClientErr(code) then \"4xx (#{code})\"\n  when HttpStatus::ServerErr       then \"500 Internal Error\"\n  end\nend\n\ndef first_positive(nums: Array[Int64]) -> Int64?\n  for n in nums\n    next if n <= 0\n    return Some(n)\n  end\n  None\nend\n\ndef main -> Int64\n  # 1. `if v = opt` binding condition & chained comparisons\n  opt = first_positive([-3, 0, 7, 12])\n  found = if v = opt\n    v * 10\n  else\n    -1\n  end\n\n  # 2. Ruby-style ranges: `..` inclusive vs `...` exclusive\n  inc_sum = 0\n  for i in 1..5\n    inc_sum += i\n  end\n\n  items = [10, 20, 30, 40]\n  exc_sum = 0\n  for idx in 0...items.size\n    exc_sum += items[idx]\n  end\n\n  # 3. Membership `in` / `not in` / `!in`\n  port = 8080\n  safe = (1024 <= port <= 65_535) && (port not in (3306, 5432)) && (port !in 0..1023)\n\n  # 4. `for (k, v) in map` & `for bit in mask.ones` (TZCNT + BLSR)\n  scores = { \"ada\" => 95, \"linus\" => 90 }\n  map_total = 0\n  for (name, pts) in scores\n    map_total += pts if name != \"\"\n  end\n\n  mask: UInt64 = 0b10110_u64\n  bit_sum: UInt64 = 0_u64\n  for bit in mask.ones\n    bit_sum += bit\n  end\n\n  puts \"found=#{found} inc=#{inc_sum} exc=#{exc_sum} safe=#{safe}\"\n  puts \"map=#{map_total} bits=#{bit_sum} cls=#{classify_code(302)} #{describe_status(HttpStatus::Ok(512))}\"\n  0\nend"
+            code: "module ControlFlowTour\n\nimport std.prelude\nimport std.col.map\n\nenum HttpStatus = Ok(Int64) | Redirect(StrView) | ClientErr(Int64) | ServerErr\n\ndef classify_code(code: Int64) -> StrView\n  return \"invalid\" unless 100 <= code <= 599\n  case code\n  when 200, 201, 204 then \"success\"\n  when 300...400     then \"redirect\"\n  when 400..499      then \"client_error\"\n  when 500..=599     then \"server_error\"\n  when _             then \"other\"\n  end\nend\n\n# Tuple patterns + multi-line `when` arms\ndef quadrant(pt: (Int64, Int64)) -> StrView\n  match pt\n  when (0, 0)\n    \"origin\"\n  when (0, _)\n    \"y-axis\"\n  when (_, 0)\n    \"x-axis\"\n  when (x, y)\n    (x > 0 && y > 0) ? \"Q1\" : \"other\"\n  end\nend\n\ndef describe_status(st: HttpStatus) -> String\n  match st\n  when HttpStatus::Ok(bytes)       then \"200 OK (#{bytes}B)\"\n  when HttpStatus::Redirect(loc)   then \"302 -> #{loc}\"\n  when HttpStatus::ClientErr(code) then \"4xx (#{code})\"\n  when HttpStatus::ServerErr       then \"500 Internal Error\"\n  end\nend\n\ndef first_positive(nums: Array[Int64]) -> Int64?\n  for n in nums\n    next if n <= 0\n    return Some(n)\n  end\n  None\nend\n\ndef main -> Int64\n  # 1. `if v = opt` binding condition & chained comparisons\n  opt = first_positive([-3, 0, 7, 12])\n  found = if v = opt\n    v * 10\n  else\n    -1\n  end\n\n  # 2. Ruby-style ranges & half-open slicing (`0...3`, `text[4..]`)\n  inc_sum = 0\n  for i in 1..5\n    inc_sum += i\n  end\n\n  items = [10, 20, 30, 40]\n  exc_sum = 0\n  for idx in 0...items.size\n    exc_sum += items[idx]\n  end\n  text = \"GET /health\"\n  verb = text[0...3]\n  path = text[4..]\n\n  # 3. `while Some(x) =` pattern-binding loop\n  stack = [10, 20, 30]\n  popped_sum = 0\n  while Some(x) = stack.pop!\n    popped_sum += x\n  end\n\n  # 4. Membership `in` / `not in` / `!in`\n  port = 8080\n  safe = (port in 1024..65_535) && (port not in (3306, 5432)) && (port !in 0..1023)\n\n  # 5. `for (k, v) in map` & `for bit in mask.ones` (TZCNT + BLSR)\n  scores = { \"ada\" => 95, \"linus\" => 90 }\n  map_total = 0\n  for (name, pts) in scores\n    map_total += pts if name != \"\"\n  end\n\n  mask: UInt64 = 0b10110_u64\n  bit_sum: UInt64 = 0_u64\n  for bit in mask.ones\n    bit_sum += bit\n  end\n\n  puts \"found=#{found} inc=#{inc_sum} exc=#{exc_sum} slice=#{verb}:#{path} popped=#{popped_sum}\"\n  puts \"safe=#{safe} quad=#{quadrant((3, 4))} map=#{map_total} bits=#{bit_sum} cls=#{classify_code(302)} #{describe_status(HttpStatus::Ok(512))}\"\n  0\nend"
           }
         ]
       }
@@ -572,14 +582,14 @@ window.DEMANTOID_BLOCK1_EN = [
           },
           {
             type: "table",
-            caption: "Inline blocks vs. first-class `Fn(...)` function values",
-            headers: ["Property", "Inline Block (`do |x|`, `{ ... }`, `yield`)", "First-Class `Fn(A, B) -> R`"],
+            caption: "Inline blocks vs. scoped capturing lambdas vs. first-class `Fn(...)` function values",
+            headers: ["Property", "Inline Block (`do |x|`, `{ ... }`, `yield`)", "Scoped Read-Only Capturing Lambda (`nums.filter(|x| x > t)`)", "First-Class `Fn(A, B) -> R`"],
             rows: [
-              ["**Heap allocation**", "0 bytes (inlined at compile time)", "0 bytes (plain function pointer)"],
-              ["**Can read/mutate local variables?**", "Yes — directly on the caller's stack frame", "No — strictly non-capturing (compile error on capture)"],
-              ["**Can store in `struct` or `Array`?**", "No (non-escaping)", "Yes (`handler: Fn(Int64) -> Int64`)"],
-              ["**`break` / `next` / non-local `return` / `try`**", "Supported natively", "N/A (independent function body)"],
-              ["**`no_alloc` compatible?**", "Yes", "Yes"]
+              ["**Heap allocation**", "0 bytes (inlined at compile time)", "0 bytes (inlined on caller's stack frame)", "0 bytes (plain function pointer)"],
+              ["**Capture outer locals?**", "Yes — read & mutate directly on caller's stack", "Yes — **read-only** capture in non-escaping iterator methods", "No — strictly non-capturing (`T0012` error on capture)"],
+              ["**Can store in `struct` or `Array`?**", "No (non-escaping)", "No (non-escaping)", "Yes (`handler: Fn(Int64) -> Int64`)"],
+              ["**`break` / `next` / non-local `return` / `try`**", "Supported natively", "Expression body only", "N/A (independent function body)"],
+              ["**`no_alloc` compatible?**", "Yes", "Yes", "Yes"]
             ]
           }
         ]
@@ -610,7 +620,7 @@ window.DEMANTOID_BLOCK1_EN = [
             lang: "dm",
             title: "blocks_and_lambdas.dm — yield, it, &:method, non-local return & Fn values",
             doctest: true,
-            code: "module BlocksAndLambdas\n\n# 1. Zero-GC inline higher-order function using `yield`\ndef each_multiple(limit: Int64, step: Int64)\n  i = step\n  while i <= limit\n    yield i\n    i += step\n  end\nend\n\n# Non-local `return` inside an inline block exits `find_first_above` cleanly\ndef find_first_above(limit: Int64, step: Int64, threshold: Int64) -> Int64?\n  each_multiple(limit, step) do |n|\n    return Some(n) if n > threshold\n  end\n  None\nend\n\n# 2. First-class non-capturing function type `Fn(A, B) -> R`\nstruct BinOp\n  name: String\n  apply: Fn(Int64, Int64) -> Int64\nend\n\ndef combine(a: Int64, b: Int64, op: Fn(Int64, Int64) -> Int64) -> Int64 = op(a, b)\n\ndef multiply(a: Int64, b: Int64) -> Int64 = a * b\n\ndef main -> Int64\n  # Inline blocks: explicit `|x|`, implicit `it`, and `&:method`\n  nums = [1, 2, 3, 4, 5, 6]\n  evens = nums.select { |x| x % 2 == 0 }\n  tripled = evens.map { it * 3 }\n  words = [\"zero\", \"gc\", \"blocks\"]\n  lengths = words.map(&:size)\n\n  # Mutating local variable + `break` inside `do |x| ... end` (0 heap)\n  sum = 0\n  each_multiple(30, 4) do |m|\n    break if m > 16\n    sum += m\n  end\n\n  first_hit = find_first_above(50, 7, 25) ?? -1\n\n  # First-class `Fn` values: typed lambda, inferred lambda, named function\n  adder = BinOp.new(name: \"add\", apply: |x: Int64, y: Int64| x + y)\n  r1 = adder.apply(10, 32)\n  r2 = combine(6, 7, multiply)\n  r3 = combine(20, 5, |x, y| x - y)\n\n  puts \"tripled=#{tripled.size} lens=#{lengths.size} sum=#{sum} hit=#{first_hit}\"\n  puts \"fn_results=#{r1},#{r2},#{r3}\"\n  0\nend"
+            code: "module BlocksAndLambdas\n\n# 1. Zero-GC inline higher-order function using `yield`\ndef each_multiple(limit: Int64, step: Int64)\n  i = step\n  while i <= limit\n    yield i\n    i += step\n  end\nend\n\n# Non-local `return` inside an inline block exits `find_first_above` cleanly\ndef find_first_above(limit: Int64, step: Int64, threshold: Int64) -> Int64?\n  each_multiple(limit, step) do |n|\n    return Some(n) if n > threshold\n  end\n  None\nend\n\n# 2. First-class non-capturing function type `Fn(A, B) -> R`\nstruct BinOp\n  name: String\n  apply: Fn(Int64, Int64) -> Int64\nend\n\ndef combine(a: Int64, b: Int64, op: Fn(Int64, Int64) -> Int64) -> Int64 = op(a, b)\n\ndef multiply(a: Int64, b: Int64) -> Int64 = a * b\n\ndef main -> Int64\n  # Inline blocks: explicit `|x|`, implicit `it`, and `&:method`\n  nums = [1, 2, 3, 4, 5, 6]\n  evens = nums.select { |x| x % 2 == 0 }\n  tripled = evens.map { it * 3 }\n  words = [\"zero\", \"gc\", \"blocks\"]\n  lengths = words.map(&:size)\n\n  # Scoped read-only capturing lambda in a non-escaping iterator method (0 heap)\n  threshold = 3\n  above = nums.filter(|x| x > threshold)\n\n  # Mutating local variable + `break` inside `do |x| ... end` (0 heap)\n  sum = 0\n  each_multiple(30, 4) do |m|\n    break if m > 16\n    sum += m\n  end\n\n  first_hit = find_first_above(50, 7, 25) ?? -1\n\n  # First-class `Fn` values: typed lambda, inferred lambda, named function\n  adder = BinOp.new(name: \"add\", apply: |x: Int64, y: Int64| x + y)\n  r1 = adder.apply(10, 32)\n  r2 = combine(6, 7, multiply)\n  r3 = combine(20, 5, |x, y| x - y)\n\n  puts \"tripled=#{tripled.size} above=#{above.size} lens=#{lengths.size} sum=#{sum} hit=#{first_hit}\"\n  puts \"fn_results=#{r1},#{r2},#{r3}\"\n  0\nend"
           }
         ]
       }

@@ -29,7 +29,7 @@ window.DEMANTOID_BLOCK1_ES = [
           },
           {
             type: "p",
-            text: "Los enlaces siguen **Semántica de Valores Mutables (MVS)**: las variables locales se declaran en su primera asignación con inferencia completa (`count = 0`) o anotación explícita (`mask: UInt32 = 0xFF_u32`) y pueden reasignarse dentro de su ámbito léxico. Los parámetros de función, en cambio, son **préstamos inmutables por defecto**: mutar el valor del llamador exige anotar `mut` tanto en la firma como en el sitio de llamada (ver [Cap. 3.1](#guide/mvs-ownership-raii))."
+            text: "Los enlaces siguen **Semántica de Valores Mutables (MVS)**: **las variables locales son mutables por defecto** (`x = 1; x += 1`, o con tipo explícito `mask: UInt32 = 0xFF_u32`). Escribir `mut` en una declaración local es opcional y `dm fix` lo limpia automáticamente. Los parámetros de función, en cambio, son **préstamos inmutables por defecto**: mutar el valor del llamador exige anotar `mut` tanto en la firma como en el sitio de llamada para garantizar exclusividad y emitir `noalias` en LLVM (ver [Cap. 3.1](#guide/mvs-ownership-raii))."
           },
           {
             type: "p",
@@ -49,25 +49,35 @@ window.DEMANTOID_BLOCK1_ES = [
         blocks: [
           {
             type: "p",
-            text: "Cada primitivo de Demantoid tiene un **ancho de bits exacto** y es `Copy` (se pasa en registros o pila con cero asignaciones en el heap). Además de enteros de 8..64 bits y flotantes IEEE 754, Demantoid integra nativamente **enteros de 128 bits**, **`Float16` / `BFloat16`** y los formatos **OCP Microscaling FP8 / FP4** para IA/ML y cómputo GPU ([Cap. 5.4](#guide/gpu-compute-and-ml))."
+            text: "Cada primitivo de Demantoid tiene un **ancho de bits exacto** y es `Copy` (se pasa en registros o pila con cero asignaciones en el heap). La gran mayoría del código de aplicaciones solo necesita cinco **tipos cotidianos**, mientras que el código de sistemas, protocolos binarios e IA/ML/GPU dispone de enteros de ancho exacto, aritmética de 128 bits y formatos OCP FP8/FP4 ([Cap. 5.4](#guide/gpu-compute-and-ml))."
           },
           {
             type: "table",
-            caption: "Todos los tipos primitivos integrados en Demantoid",
+            caption: "Tipos cotidianos que usarás en el 95% de tu código Demantoid",
+            headers: ["Tipo (alias)", "Ancho", "Formato / Semántica", "Uso principal"],
+            rows: [
+              ["`Int64` (`Int`, `I64`)", "8 B", "Entero con signo en complemento a dos (`-2^63 .. 2^63 - 1`)", "Tipo por defecto para literales enteros (`count = 42`)."],
+              ["`Float64` (`Float`, `F64`)", "8 B", "IEEE 754 binary64", "Tipo por defecto para literales flotantes (`pi = 3.14`)."],
+              ["`Bool`", "1 B", "`true` o `false`", "Predicados (`?`), condiciones de rama y contratos lógicos."],
+              ["`Char`", "4 B", "Escalar Unicode (`U+0000 .. U+10FFFF`)", "Caracteres individuales (`'A'`, `'é'`, `'\\n'`)."],
+              ["`String` / `StrView`", "24 B / 16 B", "UTF-8 propietario (SSO 23B + ARC COW) / vista de 2ª clase", "Todo texto almacenado (`String`) y parámetros de solo lectura (`StrView`, [Cap. 2.4](#guide/strings-and-views))."],
+              ["`Unit` (`Void`)", "0 B", "Valor único `Unit`", "Procedimientos sin dato de retorno y `Result[Unit, E]`."]
+            ]
+          },
+          {
+            type: "table",
+            caption: "Tipos primitivos de sistemas, ancho exacto y ML/GPU",
             headers: ["Tipo (alias)", "Ancho", "Rango / Formato", "Uso principal"],
             rows: [
-              ["`Int8` (`I8`) .. `Int64` (`Int`, `I64`)", "1, 2, 4, 8 B", "Entero con signo en complemento a dos (`-2^(n-1) .. 2^(n-1)-1`)", "`Int64` es el entero por defecto; anchos menores para protocolos binarios y ABI de C."],
+              ["`Int8` (`I8`), `Int16` (`I16`), `Int32` (`I32`)", "1, 2, 4 B", "Enteros con signo de ancho fijo (`_i8`, `_i16`, `_i32`)", "Protocolos binarios, structs compactos e interoperabilidad C ABI."],
               ["`Int128` (`I128`)", "16 B", "`-2^127 .. 2^127 - 1` (`_i128`)", "Finanzas sin desbordamiento, acumuladores amplios y verificación formal."],
               ["`UInt8` (`U8`, `Byte`) .. `UInt64` (`UInt`, `U64`)", "1, 2, 4, 8 B", "Sin signo (`0 .. 2^n - 1`)", "Bytes (`UInt8`), puertos (`UInt16`), MMIO/CRC (`UInt32`), hashes/IDs (`UInt64`)."],
               ["`UInt128` (`U128`)", "16 B", "`0 .. 2^128 - 1` (`_u128`)", "Aritmética de doble ancho `widening_mul`, UUIDs, IPv6, `AtomicU128` (`CMPXCHG16B`/`CASP`)."],
               ["`Size` / `USize` / `ISize`", "Ancho de puntero (8 B en 64-bit)", "Entero sin signo (`Size`/`USize`) o con signo (`ISize`) del ancho de dirección", "Longitudes de colecciones, índices, cotas de `FixedArray` y `size_t` / `ptrdiff_t` de C."],
-              ["`Float32` (`F32`), `Float64` (`Float`, `F64`)", "4 B / 8 B", "IEEE 754 binary32 / binary64", "Cálculo general (`Float64` es el tipo por defecto de literales flotantes); DSP/gráficos (`Float32`)."],
+              ["`Float32` (`F32`)", "4 B", "IEEE 754 binary32 (`_f32`)", "DSP, gráficos, SIMD `f32x4`/`f32x8` y kernels GPU."],
               ["`Float16` (`F16`), `BFloat16` (`BF16`)", "2 B / 2 B", "LLVM `half` (`_f16`) y `bfloat` (`_bf16`)", "Pesos de inferencia/entrenamiento ML, gráficos HDR y SIMD `f16x8`/`bf16x8`."],
               ["`Float8E4M3` (`FP8`), `Float8E5M2`", "1 B / 1 B", "OCP FP8 (E4M3 para pesos/activaciones, E5M2 para gradientes)", "Cómputo tensorial de baja precisión y cuantización con `.to_f8e4m3` / `.to_f8e5m2` / `.to_f32`."],
               ["`Float4E2M1` (`FP4`), `Float4x2` (`FP4x2`)", "4 bits / 1 B empaquetado", "OCP FP4; `Float4x2.pack(lo, hi)` empaqueta dos FP4 en 1 byte (`.lo`, `.hi`)", "Empaquetado sub-byte de pesos LLM y kernels GPU cuantizados."],
-              ["`Bool`", "1 B", "`true` o `false`", "Predicados (`?`), condiciones de rama y contratos lógicos."],
-              ["`Char`", "4 B", "Escalar Unicode (`U+0000 .. U+10FFFF`)", "Caracteres individuales (`'A'`, `'é'`, `'\\x41'`, `'\\n'`)."],
-              ["`Unit` (`Void`)", "0 B", "Valor único `Unit`", "Procedimientos sin dato de retorno y `Result[Unit, E]`."],
               ["`RawPtr` (`Ptr`)", "Ancho de puntero", "Puntero opaco de C (`void *`)", "Handles de C dentro de `extern_spec` y `trusted(reason: ...)` ([Cap. 4.4](#guide/c-ffi-and-audit))."]
             ]
           },
@@ -294,9 +304,9 @@ window.DEMANTOID_BLOCK1_ES = [
           {
             type: "code",
             lang: "dm",
-            title: "control_flow_tour.dm — Guardias, rangos Ruby, mask.ones y match exhaustivo",
+            title: "control_flow_tour.dm — Guardias, rangos y slicing, while Some, match de tuplas y mask.ones",
             doctest: true,
-            code: "module ControlFlowTour\n\nimport std.prelude\nimport std.col.map\n\nenum HttpStatus = Ok(Int64) | Redirect(StrView) | ClientErr(Int64) | ServerErr\n\ndef classify_code(code: Int64) -> StrView\n  return \"invalid\" unless 100 <= code <= 599\n  case code\n  when 200, 201, 204 then \"success\"\n  when 300...400     then \"redirect\"\n  when 400..499      then \"client_error\"\n  when 500..=599     then \"server_error\"\n  when _             then \"other\"\n  end\nend\n\ndef describe_status(st: HttpStatus) -> String\n  match st\n  when HttpStatus::Ok(bytes)       then \"200 OK (#{bytes}B)\"\n  when HttpStatus::Redirect(loc)   then \"302 -> #{loc}\"\n  when HttpStatus::ClientErr(code) then \"4xx (#{code})\"\n  when HttpStatus::ServerErr       then \"500 Internal Error\"\n  end\nend\n\ndef first_positive(nums: Array[Int64]) -> Int64?\n  for n in nums\n    next if n <= 0\n    return Some(n)\n  end\n  None\nend\n\ndef main -> Int64\n  # 1. Condición de enlace `if v = opt` y comparaciones encadenadas\n  opt = first_positive([-3, 0, 7, 12])\n  found = if v = opt\n    v * 10\n  else\n    -1\n  end\n\n  # 2. Rangos estilo Ruby: `..` inclusivo vs `...` exclusivo\n  inc_sum = 0\n  for i in 1..5\n    inc_sum += i\n  end\n\n  items = [10, 20, 30, 40]\n  exc_sum = 0\n  for idx in 0...items.size\n    exc_sum += items[idx]\n  end\n\n  # 3. Pertenencia `in` / `not in` / `!in`\n  port = 8080\n  safe = (1024 <= port <= 65_535) && (port not in (3306, 5432)) && (port !in 0..1023)\n\n  # 4. `for (k, v) in map` y `for bit in mask.ones` (TZCNT + BLSR)\n  scores = { \"ada\" => 95, \"linus\" => 90 }\n  map_total = 0\n  for (name, pts) in scores\n    map_total += pts if name != \"\"\n  end\n\n  mask: UInt64 = 0b10110_u64\n  bit_sum: UInt64 = 0_u64\n  for bit in mask.ones\n    bit_sum += bit\n  end\n\n  puts \"found=#{found} inc=#{inc_sum} exc=#{exc_sum} safe=#{safe}\"\n  puts \"map=#{map_total} bits=#{bit_sum} cls=#{classify_code(302)} #{describe_status(HttpStatus::Ok(512))}\"\n  0\nend"
+            code: "module ControlFlowTour\n\nimport std.prelude\nimport std.col.map\n\nenum HttpStatus = Ok(Int64) | Redirect(StrView) | ClientErr(Int64) | ServerErr\n\ndef classify_code(code: Int64) -> StrView\n  return \"invalid\" unless 100 <= code <= 599\n  case code\n  when 200, 201, 204 then \"success\"\n  when 300...400     then \"redirect\"\n  when 400..499      then \"client_error\"\n  when 500..=599     then \"server_error\"\n  when _             then \"other\"\n  end\nend\n\n# Patrones de tupla + brazos `when` multilínea\ndef quadrant(pt: (Int64, Int64)) -> StrView\n  match pt\n  when (0, 0)\n    \"origin\"\n  when (0, _)\n    \"y-axis\"\n  when (_, 0)\n    \"x-axis\"\n  when (x, y)\n    (x > 0 && y > 0) ? \"Q1\" : \"other\"\n  end\nend\n\ndef describe_status(st: HttpStatus) -> String\n  match st\n  when HttpStatus::Ok(bytes)       then \"200 OK (#{bytes}B)\"\n  when HttpStatus::Redirect(loc)   then \"302 -> #{loc}\"\n  when HttpStatus::ClientErr(code) then \"4xx (#{code})\"\n  when HttpStatus::ServerErr       then \"500 Internal Error\"\n  end\nend\n\ndef first_positive(nums: Array[Int64]) -> Int64?\n  for n in nums\n    next if n <= 0\n    return Some(n)\n  end\n  None\nend\n\ndef main -> Int64\n  # 1. Condición de enlace `if v = opt` y comparaciones encadenadas\n  opt = first_positive([-3, 0, 7, 12])\n  found = if v = opt\n    v * 10\n  else\n    -1\n  end\n\n  # 2. Rangos estilo Ruby y slicing semiabierto (`0...3`, `text[4..]`)\n  inc_sum = 0\n  for i in 1..5\n    inc_sum += i\n  end\n\n  items = [10, 20, 30, 40]\n  exc_sum = 0\n  for idx in 0...items.size\n    exc_sum += items[idx]\n  end\n  text = \"GET /health\"\n  verb = text[0...3]\n  path = text[4..]\n\n  # 3. Bucle con enlace de patrón `while Some(x) =`\n  stack = [10, 20, 30]\n  popped_sum = 0\n  while Some(x) = stack.pop!\n    popped_sum += x\n  end\n\n  # 4. Pertenencia `in` / `not in` / `!in`\n  port = 8080\n  safe = (port in 1024..65_535) && (port not in (3306, 5432)) && (port !in 0..1023)\n\n  # 5. `for (k, v) in map` y `for bit in mask.ones` (TZCNT + BLSR)\n  scores = { \"ada\" => 95, \"linus\" => 90 }\n  map_total = 0\n  for (name, pts) in scores\n    map_total += pts if name != \"\"\n  end\n\n  mask: UInt64 = 0b10110_u64\n  bit_sum: UInt64 = 0_u64\n  for bit in mask.ones\n    bit_sum += bit\n  end\n\n  puts \"found=#{found} inc=#{inc_sum} exc=#{exc_sum} slice=#{verb}:#{path} popped=#{popped_sum}\"\n  puts \"safe=#{safe} quad=#{quadrant((3, 4))} map=#{map_total} bits=#{bit_sum} cls=#{classify_code(302)} #{describe_status(HttpStatus::Ok(512))}\"\n  0\nend"
           }
         ]
       }
@@ -572,14 +582,14 @@ window.DEMANTOID_BLOCK1_ES = [
           },
           {
             type: "table",
-            caption: "Bloques inline frente a valores de función de primera clase `Fn(...)`",
-            headers: ["Propiedad", "Bloque Inline (`do |x|`, `{ ... }`, `yield`)", "Función de Primera Clase `Fn(A, B) -> R`"],
+            caption: "Bloques inline frente a lambdas capturantes de ámbito y valores `Fn(...)` de primera clase",
+            headers: ["Propiedad", "Bloque Inline (`do |x|`, `{ ... }`, `yield`)", "Lambda Capturante de Solo Lectura (`nums.filter(|x| x > t)`)", "Función de Primera Clase `Fn(A, B) -> R`"],
             rows: [
-              ["**Asignación en heap**", "0 bytes (expandido inline en compilación)", "0 bytes (puntero a función plano)"],
-              ["**¿Lee/muta variables locales?**", "Sí — directamente sobre la pila del llamador", "No — estrictamente no capturante (error en compilación si captura)"],
-              ["**¿Almacenable en `struct` o `Array`?**", "No (no escapa)", "Sí (`handler: Fn(Int64) -> Int64`)"],
-              ["**`break` / `next` / `return` no local / `try`**", "Soportados nativamente", "N/A (cuerpo de función independiente)"],
-              ["**¿Compatible con `no_alloc`?**", "Sí", "Sí"]
+              ["**Asignación en heap**", "0 bytes (expandido inline en compilación)", "0 bytes (expandido inline en la pila del llamador)", "0 bytes (puntero a función plano)"],
+              ["**¿Captura variables locales?**", "Sí — lee y muta directamente en la pila del llamador", "Sí — captura de **solo lectura** en métodos iteradores no-escapantes", "No — estrictamente no capturante (error `T0012` si captura)"],
+              ["**¿Almacenable en `struct` o `Array`?**", "No (no escapa)", "No (no escapa)", "Sí (`handler: Fn(Int64) -> Int64`)"],
+              ["**`break` / `next` / `return` no local / `try`**", "Soportados nativamente", "Solo cuerpo de expresión", "N/A (cuerpo de función independiente)"],
+              ["**¿Compatible con `no_alloc`?**", "Sí", "Sí", "Sí"]
             ]
           }
         ]
@@ -610,7 +620,7 @@ window.DEMANTOID_BLOCK1_ES = [
             lang: "dm",
             title: "blocks_and_lambdas.dm — yield, it, &:method, return no local y valores Fn",
             doctest: true,
-            code: "module BlocksAndLambdas\n\n# 1. Función de orden superior zero-GC usando `yield`\ndef each_multiple(limit: Int64, step: Int64)\n  i = step\n  while i <= limit\n    yield i\n    i += step\n  end\nend\n\n# `return` no local dentro de un bloque inline sale limpiamente de `find_first_above`\ndef find_first_above(limit: Int64, step: Int64, threshold: Int64) -> Int64?\n  each_multiple(limit, step) do |n|\n    return Some(n) if n > threshold\n  end\n  None\nend\n\n# 2. Tipo de función no capturante de primera clase `Fn(A, B) -> R`\nstruct BinOp\n  name: String\n  apply: Fn(Int64, Int64) -> Int64\nend\n\ndef combine(a: Int64, b: Int64, op: Fn(Int64, Int64) -> Int64) -> Int64 = op(a, b)\n\ndef multiply(a: Int64, b: Int64) -> Int64 = a * b\n\ndef main -> Int64\n  # Bloques inline: `|x|` explícito, `it` implícito y `&:method`\n  nums = [1, 2, 3, 4, 5, 6]\n  evens = nums.select { |x| x % 2 == 0 }\n  tripled = evens.map { it * 3 }\n  words = [\"zero\", \"gc\", \"blocks\"]\n  lengths = words.map(&:size)\n\n  # Mutación de variable local + `break` dentro de `do |x| ... end` (0 heap)\n  sum = 0\n  each_multiple(30, 4) do |m|\n    break if m > 16\n    sum += m\n  end\n\n  first_hit = find_first_above(50, 7, 25) ?? -1\n\n  # Valores `Fn` de primera clase: lambda tipada, inferida y función nombrada\n  adder = BinOp.new(name: \"add\", apply: |x: Int64, y: Int64| x + y)\n  r1 = adder.apply(10, 32)\n  r2 = combine(6, 7, multiply)\n  r3 = combine(20, 5, |x, y| x - y)\n\n  puts \"tripled=#{tripled.size} lens=#{lengths.size} sum=#{sum} hit=#{first_hit}\"\n  puts \"fn_results=#{r1},#{r2},#{r3}\"\n  0\nend"
+            code: "module BlocksAndLambdas\n\n# 1. Función de orden superior zero-GC usando `yield`\ndef each_multiple(limit: Int64, step: Int64)\n  i = step\n  while i <= limit\n    yield i\n    i += step\n  end\nend\n\n# `return` no local dentro de un bloque inline sale limpiamente de `find_first_above`\ndef find_first_above(limit: Int64, step: Int64, threshold: Int64) -> Int64?\n  each_multiple(limit, step) do |n|\n    return Some(n) if n > threshold\n  end\n  None\nend\n\n# 2. Tipo de función no capturante de primera clase `Fn(A, B) -> R`\nstruct BinOp\n  name: String\n  apply: Fn(Int64, Int64) -> Int64\nend\n\ndef combine(a: Int64, b: Int64, op: Fn(Int64, Int64) -> Int64) -> Int64 = op(a, b)\n\ndef multiply(a: Int64, b: Int64) -> Int64 = a * b\n\ndef main -> Int64\n  # Bloques inline: `|x|` explícito, `it` implícito y `&:method`\n  nums = [1, 2, 3, 4, 5, 6]\n  evens = nums.select { |x| x % 2 == 0 }\n  tripled = evens.map { it * 3 }\n  words = [\"zero\", \"gc\", \"blocks\"]\n  lengths = words.map(&:size)\n\n  # Lambda capturante de solo lectura en método iterador no-escapante (0 heap)\n  threshold = 3\n  above = nums.filter(|x| x > threshold)\n\n  # Mutación de variable local + `break` dentro de `do |x| ... end` (0 heap)\n  sum = 0\n  each_multiple(30, 4) do |m|\n    break if m > 16\n    sum += m\n  end\n\n  first_hit = find_first_above(50, 7, 25) ?? -1\n\n  # Valores `Fn` de primera clase: lambda tipada, inferida y función nombrada\n  adder = BinOp.new(name: \"add\", apply: |x: Int64, y: Int64| x + y)\n  r1 = adder.apply(10, 32)\n  r2 = combine(6, 7, multiply)\n  r3 = combine(20, 5, |x, y| x - y)\n\n  puts \"tripled=#{tripled.size} above=#{above.size} lens=#{lengths.size} sum=#{sum} hit=#{first_hit}\"\n  puts \"fn_results=#{r1},#{r2},#{r3}\"\n  0\nend"
           }
         ]
       }

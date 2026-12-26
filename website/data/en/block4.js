@@ -13,22 +13,22 @@ window.DEMANTOID_BLOCK4_EN = [
     title: "Layer 5: Structured Concurrency (`task_scope`) & `std.sync.*`",
     shortTitle: "Concurrency & std.sync",
     level: "Intermediate",
-    readMinutes: 18,
+    readMinutes: 22,
     cardSummary:
-      "Write race-free multi-threaded systems with POSIX pthread `task_scope`, `spawn_detached`, hardware atomics (`AtomicU128` 128-bit CAS), typed `Locked[T]`/`Channel[T]`, multi-FD `PollSet` + `TimerQueue`, and compiler auto-parallelization.",
+      "Write race-free concurrent systems with dual executors (`task_scope` OS threads & cooperative `io_scope`), `async def` / `Task[T]`, MVS `s.spawn(take buf)`, zero-copy `Locked[T].lock!`, hardware atomics (`AtomicU128`, `InlineAtomic*`), `Channel[T]`, `std.sync.par`, `PollSet` + `TimerQueue`, and compiler auto-parallelization.",
     summary:
-      "Layer 5 of Demantoid's MVS memory model brings structured concurrency directly into the language: lexical `task_scope` blocks with guaranteed auto-join on POSIX pthreads, `spawn_detached` for fire-and-forget owned work, the complete `std.sync.*` suite (`atomic`, `mutex`, `channel`, `par`, `reactor`), and LLVM-backed loop auto-parallelization.",
-    badges: ["Layer 5", "task_scope", "AtomicU128", "Channel[T]", "PollSet", "--auto-parallel"],
+      "Layer 5 of Demantoid's MVS memory model pairs dual structured executors (`task_scope` on POSIX pthreads and cooperative single-threaded `io_scope`) with `async def`/`Task[T]`, compile-time data-race prevention (`M0010`/`M0001`/`W0001`), the full `std.sync.*` suite (`atomic`, `mutex`, `channel`, `par`, `reactor`), and LLVM-backed loop auto-parallelization.",
+    badges: ["Layer 5", "task_scope & io_scope", "async def", "Locked[T]", "Channel[T]", "std.sync.par"],
     sections: [
       {
         id: "structured-task-scope",
-        title: "Structured Concurrency with `task_scope` and `spawn_detached`",
+        title: "Dual Executors (`task_scope` vs `io_scope`) & `async def` / `Task[T]`",
         blocks: [
           {
             type: "concept",
             why: "Unstructured threads (`pthread_create` or detached goroutines) outlive stack frames, leak handles on early returns, and force either a tracing GC or heavy `Arc<Mutex<T>>` wrappers just to share read-only context across workers.",
-            when: "Use `task_scope do |scope| ... end` whenever work fans out into parallel OS threads that must complete before the enclosing function continues. Use `spawn_detached(take payload) do |p| ... end` only for genuinely independent background tasks (such as async audit logging) that take full ownership of their inputs.",
-            how: "`task_scope` spawns real POSIX pthreads, lets workers borrow outer read-only locals safely because the scope guarantees every spawned task finishes before the lexical frame exits, returns the block's final expression, and auto-joins any unjoined handles—even when used inside loops."
+            when: "Use `task_scope do |s| ... end` for CPU-bound or blocking parallel work on real OS threads. Use `io_scope do |io| ... end` for lightweight cooperative single-threaded orchestration with zero `pthread_create` overhead. Mark functions or struct methods `async def` when you want composable `Task[T]` handles.",
+            how: "`task_scope` spawns POSIX pthreads (`dm_task_spawn`), while `io_scope` runs both `io.spawn` and `async def` calls inline on the calling OS thread. Both scopes guarantee auto-joining of all unjoined handles before exiting—even inside loops. Demantoid uses this dual-executor model (OS threads + cooperative `io_scope` + persistent `dm_par_*` thread pool), **not** an M:N stackful green-thread runtime."
           },
           {
             type: "p",
@@ -39,27 +39,71 @@ window.DEMANTOID_BLOCK4_EN = [
             lang: "dm",
             title: "Structured fan-out on POSIX pthreads (`programs/19_raii_and_task_scope.dm`)",
             code: "salt: UInt64 = 0xDEADBEEF_u64\ntag = \"pthread-worker\"\n\ncombined = task_scope do |scope|\n  t_fib_a = scope.spawn { fib(28) }\n  t_fib_b = scope.spawn { fib(29) }\n  t_chk_a = scope.spawn { range_checksum(0, 50000, salt) }\n  t_label = scope.spawn do\n    \"#{tag}:fib20=#{fib(20)}\"\n  end\n\n  # Unjoined background task: guaranteed to auto-join before `task_scope` exits\n  _bg = scope.spawn { range_checksum(50000, 100000, salt) }\n\n  fa = t_fib_a.join\n  fb = t_fib_b.join\n  _ca = t_chk_a.join\n  _lbl = t_label.join\n  fa + fb\nend",
-            caption: "Outer immutable bindings (`salt`, `tag`) are safely read by all workers without `Arc` cloning because `task_scope` never returns while a worker is still running."
+            caption: "Outer immutable bindings (`salt`, `tag`) are safely read by all workers without manual `Arc` wrappers because `task_scope` never returns while a worker is still running."
           },
           {
             type: "h3",
-            text: "Fire-and-Forget Ownership Transfer with `spawn_detached`"
+            text: "`async def`, `Task[T]`, and Dual Executors (`task_scope` vs `io_scope`)"
           },
           {
             type: "p",
-            text: "When a request handler needs to dispatch background work that outlives the current scope (for example, shipping an audit record after responding to an HTTP client), `spawn_detached` requires explicit ownership transfer via `take`. Because the spawned thread owns the moved value exclusively, it cannot hold a dangling borrow into the caller's stack or [lexical region](#guide/regions-and-pools):"
+            text: "Both free functions and `struct` methods can be declared `async def`, returning a `Task[T]` resolved via `.await`, `.wait`, or `.join`. Inside `task_scope` or `io_scope`, unawaited tasks are automatically joined at scope exit; at top level, resolve each `Task[T]` explicitly with `.await`/`.wait`. Inside `io_scope do |io| ... end`, both `io.spawn` and `async def` execute cooperatively on the calling OS thread with zero `pthread_create` overhead. Today, `task_scope` (structured OS threads) and `io_scope` (cooperative single-thread) are the production executors; `spawn_detached` for fire-and-forget outliving work is on the runtime roadmap."
           },
           {
             type: "code",
             lang: "dm",
-            title: "Detached background work with explicit `take` ownership (`examples/01_http_mini_server.dm`)",
-            code: "log_entry = \"[200 OK] GET /health\".to_string\nspawn_detached(take log_entry) do |msg|\n  # `msg` is exclusively owned by this detached OS thread and dropped when the block ends\n  write_audit_line(msg)\nend"
+            title: "Runnable `async def` (free function + struct method) with `task_scope` and `io_scope`",
+            doctest: true,
+            code: "module AsyncDualExecutorDemo\n\nstruct WorkerPool\n  factor: Int64\nend\n\nimpl WorkerPool\n  async def scale(x: Int64) -> Int64\n    x * @factor\n  end\nend\n\nasync def square(n: Int64) -> Int64\n  n * n\nend\n\ndef main -> Int64\n  pool = WorkerPool.new(factor: 3)\n\n  # Top-level async calls return `Task[T]`, resolved via `.await`, `.wait`, or `.join`\n  t1 = square(7)\n  t2 = pool.scale(10)\n  assert t1.await == 49\n  assert t2.wait == 30\n\n  # Parallel OS threads (`task_scope`) for CPU-bound fan-out\n  cpu_sum = task_scope do |s|\n    a = s.spawn { square(6).await }\n    b = s.spawn { pool.scale(8).await }\n    a.join + b.join\n  end\n  assert cpu_sum == 60\n\n  # Cooperative single-threaded executor (`io_scope`): zero pthread_create overhead\n  io_sum = io_scope do |io|\n    a = io.spawn { 10 + 5 }\n    b = io.spawn { pool.scale(4).await }\n    a.await + b.await\n  end\n  assert io_sum == 27\n  0\nend",
+            caption: "Verified with `dm check`. Combines `async def` free functions and struct methods with both production executors (`task_scope` and `io_scope`)."
           },
           {
             type: "callout",
             kind: "tip",
-            title: "Safe inside loops",
-            text: "Because `task_scope` tracks and joins all handles created within its body on every iteration before exiting the scope, placing a `task_scope` inside a `while` or `for` loop (for example, per-batch or per-epoch parallel workers) cleanly reclaims pthread resources with zero leaks."
+            title: "Safe inside loops & zero M:N runtime overhead",
+            text: "Because `task_scope` and `io_scope` track and auto-join all handles created within their bodies before exiting each iteration, placing either scope inside a `while` or `for` loop cleanly reclaims resources with zero leaks and zero M:N green-thread scheduler overhead."
+          }
+        ]
+      },
+      {
+        id: "mvs-memory-and-data-race-prevention",
+        title: "MVS Data-Race Prevention (`M0010`/`M0001`/`W0001`) & Memory Under Concurrency",
+        blocks: [
+          {
+            type: "concept",
+            why: "Data races happen when two threads unsynchronizedly mutate—or read and mutate—the same memory. Meanwhile, blindly capturing a large `Array[T]` into a spawned closure can trigger expensive hidden clones if you do not know how the runtime moves or shares each type.",
+            when: "Transfer exclusive mutable ownership into a worker with `s.spawn(take buf) do |mut b| ... end`, share synchronized mutable state with `Locked[T]`/`Channel[T]`/`Atomic*`, and use `std.sync.par` for large read-only or in-place parallel arrays.",
+            how: "`dm check` rejects mutating an outer non-sync variable from a spawned closure (`M0010`), rejects reusing a binding moved via `take` (`M0001`), and warns when a binding is shadowed or unused (`W0001`). Sync handles (`Locked[T]`, `Channel[T]`, `Atomic*`, `Mutex`, `RwLock`, `OnceCell`, `CancelToken`, `PollSet`, sockets) are on the compiler's Sync-Type Allowlist and are exempt from `M0010`."
+          },
+          {
+            type: "table",
+            caption: "Memory Under Concurrency: exact capture & ownership behavior across `task_scope`",
+            headers: ["Capture / Transfer Pattern", "Memory Behavior", "Compiler Check & Guidance"],
+            rows: [
+              ["`Copy` locals (`Int64`, `Float64`, `Bool`, `UInt64`)", "Copied by value into the task environment.", "Zero heap overhead; safe across any number of workers."],
+              ["`String` captured read-only", "**O(1) ARC refcount bump** (or 24B SSO/Static copy), safe COW detach on mutation, dropped when worker exits.", "Fast and safe to share read-only across workers without manual `Arc`."],
+              ["`Array[T]` / plain structs captured read-only", "**O(N) deep-clone** into the task environment!", "Avoid capturing huge arrays by value—prefer `std.sync.par`, `s.spawn(take arr)`, or `Locked[Array[T]]`."],
+              ["`s.spawn(take x) do |mut y| ... end`", "**0-copy ownership transfer** into the worker.", "`M0001` use-after-move error if the parent tries to reuse `x` after `take`."],
+              ["Sync handles (`Locked[T]`, `Channel[T]`, `Atomic*`, `Mutex`, `RwLock`, `OnceCell`, `CancelToken`, `PollSet`, sockets)", "Exempt from `M0010`; shallow-copied handle into worker, parent drops deterministically after `task_scope` auto-joins.", "Use for synchronized shared mutable state across threads."],
+              ["Views (`StrView`, `Bytes`, `view struct`)", "Zero-copy borrow inside `task_scope` (`auto-join` guarantees lifetime).", "2nd-class views can never be stored inside `Locked[T]` or sent through `Channel[T]`."]
+            ]
+          },
+          {
+            type: "compare",
+            leftTitle: "Rejected at compile time (`M0010` / `M0001`)",
+            leftLang: "dm",
+            leftCode: "buf = [1, 2, 3]\ntask_scope do |s|\n  # ERROR M0010: cannot mutate outer non-sync\n  # local `buf` inside spawned task\n  _t = s.spawn { buf.push!(4); 0 }\nend\n\ntask_scope do |s|\n  _t = s.spawn(take buf) do |mut b|\n    b.push!(4); 0\n  end\n  # ERROR M0001: use of moved value `buf`\n  _n = buf.size\nend",
+            rightTitle: "Safe MVS patterns (`take` move & `Locked[T].lock!`)",
+            rightLang: "dm",
+            rightCode: "# 1. Zero-copy move for exclusive worker ownership\nbuf = [1, 2, 3]\nsum = task_scope do |s|\n  h = s.spawn(take buf) do |mut b|\n    b.push!(4)\n    b.size.to_int\n  end\n  h.join\nend\n\n# 2. Zero-copy synchronized mutation via Locked[T]\nshared = Locked[Array[Int64]].new(take [1, 2])\ntask_scope do |s|\n  _a = s.spawn { shared.lock! { |mut v| v.push!(3) }; 0 }\n  _b = s.spawn { shared.lock! { |mut v| v.push!(4) }; 0 }\nend"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Runnable MVS concurrency: `s.spawn(take buf)` and zero-copy `Locked[T].lock!`",
+            doctest: true,
+            code: "module MvsConcurrencyDemo\n\nimport std.sync.mutex\n\ndef main -> Int64\n  # 1. Zero-copy ownership transfer into a worker via `s.spawn(take buf)`\n  buf = [10, 20, 30, 40]\n  moved_sum = task_scope do |s|\n    h = s.spawn(take buf) do |mut b|\n      b.push!(50)\n      acc = 0\n      for x in b\n        acc += x\n      end\n      acc\n    end\n    h.join\n  end\n  assert moved_sum == 150\n\n  # 2. Shared mutable state via `Locked[T]` (zero-copy, no `Clone` bound, `defer` unlock)\n  log = Locked[Array[Int64]].new(take Array[Int64].new)\n  task_scope do |s|\n    _a = s.spawn do\n      log.lock! do |mut items|\n        items.push!(1)\n      end\n      0\n    end\n    _b = s.spawn do\n      log.lock! do |mut items|\n        items.push!(2)\n      end\n      0\n    end\n  end\n\n  total_items = 0\n  log.lock! do |mut items|\n    total_items = items.size.to_int\n  end\n  assert total_items == 2\n  0\nend",
+            caption: "Verified with `dm check`. `Locked[T].lock! do |mut v| ... end` yields direct in-place mutable access without requiring `Clone` and unlocks deterministically via `defer`."
           }
         ]
       },
@@ -70,8 +114,8 @@ window.DEMANTOID_BLOCK4_EN = [
           {
             type: "concept",
             why: "Sharing mutable state across threads requires hardware memory ordering guarantees. Raw lock-free code is prone to ABA bugs on 64-bit pointers, while untyped locks invite forgetting to lock before reading protected data.",
-            when: "Use `AtomicI64` and `AtomicBool` for counters and flags, `AtomicU128` for ABA-free lock-free structures (pointer + 64-bit generation tag), `Locked[T]` to bind data directly to its mutex, `OnceCell[T]` for thread-safe lazy singletons, and `RwLock`/`Barrier`/`Semaphore` for multi-phase coordination.",
-            how: "`AtomicI64` and `AtomicBool` wrap C11 `<stdatomic.h>` cells with explicit `ORDER_RELAXED`/`ACQUIRE`/`RELEASE`/`ACQ_REL`/`SEQ_CST` orderings and `impl Drop`. `AtomicU128` is a `#[repr(C, align(16))]` inline cell that lowers directly to `LOCK CMPXCHG16B` on x86_64 and `CASP` on ARM64."
+            when: "Use `AtomicI64`, `AtomicU64`, `AtomicI32`, and `AtomicBool` for heap-backed RAII atomic handles across threads; `InlineAtomicI64`/`InlineAtomicU64` for zero-alloc struct-embedded atomics; `AtomicU128` for ABA-free lock-free structures; `Locked[T]` for zero-copy mutex-guarded values; `OnceCell[T]` for lazy singletons; and `RwLock`/`Barrier`/`Semaphore` for multi-phase coordination.",
+            how: "Heap atomics wrap C11/LLVM atomic cells with explicit `ORDER_RELAXED`/`ACQUIRE`/`RELEASE`/`ACQ_REL`/`SEQ_CST` orderings and `impl Drop`. `InlineAtomicI64`/`InlineAtomicU64` use inline LLVM atomics with 0 `malloc` and 0 C FFI. `AtomicU128` is `#[repr(C, align(16))]`, lowering directly to `LOCK CMPXCHG16B` on x86_64 and `CASP` on ARM64."
           },
           {
             type: "table",
@@ -79,11 +123,13 @@ window.DEMANTOID_BLOCK4_EN = [
             headers: ["Type / Module", "Backing Mechanism", "Key Operations", "Primary Use Case"],
             rows: [
               ["`AtomicI64` (`std.sync.atomic`)", "C11 `_Atomic int64_t` (RAII `Drop`)", "`load`, `store!`, `fetch_add!`, `compare_exchange!`, `*_ord`", "Lock-free metrics, sequence numbers, work stealing."],
+              ["`AtomicU64` / `AtomicI32` (`std.sync.atomic`)", "LLVM native atomic cell (RAII `Drop`)", "`load`/`load_acquire`, `store!`/`store_release!`, `fetch_add!`, `compare_exchange!`", "Unsigned bitmasks/counters (`AtomicU64`) and compact 32-bit states (`AtomicI32`)."],
+              ["`InlineAtomicI64` / `InlineAtomicU64` (`std.sync.atomic`)", "Zero-alloc inline LLVM atomics (0 `malloc`, 0 C FFI)", "`new`, `load*`, `store*!`, `swap!`, `compare_exchange!`, `fetch_add!`", "Struct-embedded atomics, lock-free rings, shared buffers."],
               ["`AtomicBool` (`std.sync.atomic`)", "C11 `_Atomic bool` / 32-bit inline", "`load`, `store!`, `swap!`, `compare_exchange!`", "Shutdown flags, spinlocks, one-shot readiness."],
               ["`AtomicU128` (`std.sync.atomic`)", "`#[repr(C, align(16))]` (`CMPXCHG16B`/`CASP`)", "`pack(lo, hi)`, `unpack_lo`, `unpack_hi`, `load`, `compare_exchange!`", "ABA-free lock-free stacks/queues (`ptr` + `gen`)."],
               ["`Mutex` / `MutexI64` (`std.sync.mutex`)", "POSIX `pthread_mutex_t`", "`lock!`, `try_lock!`, `unlock!`; `MutexI64.add!`", "Low-level mutual exclusion and atomic integer boxes."],
-              ["`Locked[T]` (`std.sync.mutex`)", "Generic mutex-guarded value", "`get_copy`, `set!`, `swap!`", "Type-safe shared state where data cannot be accessed unlocked."],
-              ["`OnceCell[T]` (`std.sync.mutex`)", "Thread-safe single-assignment cell", "`set!`, `get`, `get_or_init!`, `is_init?`", "Race-free lazy initialization across worker threads."],
+              ["`Locked[T]` (`std.sync.mutex`)", "Generic mutex-guarded slot (zero-copy, no `Clone` bound)", "`Locked[T].new(take val)`, `lock! do |mut v| ... end` (`defer` unlock)", "Type-safe shared mutable state where data cannot be accessed unlocked."],
+              ["`OnceCell[T]` (`std.sync.mutex`)", "Thread-safe single-assignment cell (`T: Clone`)", "`set!`, `get`, `get_or_init!`, `is_init?`", "Race-free lazy initialization across worker threads."],
               ["`RwLock` / `Barrier` / `Semaphore`", "POSIX reader-writer & condvar", "`read_lock!`, `write_lock!`, `wait!`, `acquire!`, `release!`", "Read-heavy tables, phased parallel steps, bounded concurrency."]
             ]
           },
@@ -100,27 +146,36 @@ window.DEMANTOID_BLOCK4_EN = [
           {
             type: "concept",
             why: "Hand-rolling producer-consumer queues, parallel array reductions, or non-blocking I/O event loops over raw `poll(2)` and timers leads to subtle wake-up races and timer memory leaks.",
-            when: "Use `Channel[T]` for typed MPMC pipelines (bounded backpressure or unbounded), `SpscRingI64` for zero-allocation single-producer/single-consumer hot paths, `std.sync.par` for explicit multi-core array reductions, and `std.sync.reactor` (`PollSet`, `TimerQueue`, `CancelToken`) for event-driven services.",
-            how: "`Channel[T].bounded(cap)` applies backpressure on `send!` and yields `None` from `recv!` once closed and drained. `PollSet` multiplexes real POSIX file descriptors, `TimerQueue` schedules deadlines in an `O(log N)` binary heap with automatic cancelled-entry pruning, and `CancelToken` propagates cooperative cancellation atomically."
+            when: "Use `Channel[T]` for typed MPMC pipelines (with `or break`, `recv_timeout!`, and `select_first`), `SpscRingI64` for zero-allocation single-producer/single-consumer hot paths, `std.sync.par` for explicit multi-core array reductions (`PAR_MIN_CHUNK = 2048`), and `std.sync.reactor` (`PollSet`, `TimerQueue`, `CancelToken`) for event-driven services.",
+            how: "`Channel[T].bounded(cap)` applies backpressure on `send!` and yields `None` from `recv!` once closed and drained—handled cleanly with `item = ch.recv! or break`. `PollSet` multiplexes real POSIX file descriptors, `TimerQueue` schedules deadlines in an `O(log N)` binary heap with automatic cancelled-entry pruning, and `CancelToken` + `Deadline` propagate cooperative cancellation."
           },
           {
             type: "code",
             lang: "dm",
-            title: "Complete runnable concurrency example: `task_scope`, `Channel[T]`, `AtomicI64`, `OnceCell[T]` & `AtomicU128`",
+            title: "Panic-free channels (`or break`, `recv_timeout!`, `select_first`), `SpscRingI64`, `CancelToken` & `AtomicU128`",
             doctest: true,
-            code: "module ParallelPipelineDemo\n\nimport std.sync.atomic\nimport std.sync.channel\nimport std.sync.mutex\nimport std.sync.par\n\ndef main -> Int64\n  processed = AtomicI64.new(0)\n  ch = Channel[Int64].bounded(16)\n  config = OnceCell[String].new\n\n  total = task_scope do |scope|\n    producer = scope.spawn do\n      _ = config.set!(\"worker-v1\".to_string)\n      i = 1\n      while i <= 100\n        _ = ch.send!(i)\n        i += 1\n      end\n      ch.close!\n      0\n    end\n\n    worker = scope.spawn do\n      acc = 0\n      while true\n        item = ch.recv!\n        break if item.none?\n        processed.fetch_add!(1)\n        acc += item.unwrap\n      end\n      acc\n    end\n\n    _ = producer.join\n    worker.join\n  end\n\n  assert total == 5050\n  assert processed.load == 100\n  assert config.is_init?\n\n  # Lock-free 128-bit atomic CAS (tagged pointer + generation)\n  v0 = AtomicU128.pack(0x1000_u64, 1_u64)\n  v1 = AtomicU128.pack(0x2000_u64, 2_u64)\n  head = AtomicU128.new(v0)\n  assert head.compare_exchange!(v0, v1)\n  assert AtomicU128.unpack_hi(head.load) == 2_u64\n  0\nend",
-            caption: "Verified with `dm check`. Combines structured `task_scope`, bounded MPMC `Channel[Int64]`, `AtomicI64`, `OnceCell[String]`, and 128-bit `AtomicU128` CAS."
+            code: "module ChannelAndCancelDemo\n\nimport std.sync.atomic\nimport std.sync.channel\nimport std.sync.mutex\nimport std.sync.reactor\nimport std.sync.thread\n\ndef main -> Int64\n  processed = AtomicI64.new(0)\n  ch = Channel[Int64].bounded(16)\n  config = OnceCell[String].new\n  cancel = CancelToken.new\n  deadline = Deadline.after_ms(500)\n\n  total = task_scope do |s|\n    producer = s.spawn do\n      _ = config.set!(\"worker-v1\".to_string)\n      i = 1\n      while i <= 100 && !cancel.cancelled? && !deadline.expired?\n        _ = ch.send!(i)\n        i += 1\n      end\n      ch.close!\n      0\n    end\n\n    worker = s.spawn do\n      acc = 0\n      while true\n        # Panic-free receive: exits cleanly when closed and drained\n        item = ch.recv! or break\n        processed.fetch_add!(1)\n        acc += item\n      end\n      acc\n    end\n\n    _ = producer.join\n    worker.join\n  end\n\n  assert total == 5050\n  assert processed.load == 100\n  assert config.is_init?\n\n  # Timeout receive & multi-channel `select_first`\n  ch_a = Channel[Int64].bounded(4)\n  ch_b = Channel[Int64].bounded(4)\n  assert ch_a.recv_timeout!(1).none?\n  _ = ch_b.send!(42)\n  if chosen = channel.select_first(mut ch_a, mut ch_b, 50)\n    assert chosen == 42\n  else\n    return 1\n  end\n\n  # Zero-heap lock-free SPSC ring (`SpscRingI64`)\n  ring = SpscRingI64.new\n  assert ring.push!(99)\n  if popped = ring.pop!\n    assert popped == 99\n  else\n    return 1\n  end\n\n  # Lock-free 128-bit atomic CAS (tagged pointer + generation)\n  v0 = AtomicU128.pack(0x1000_u64, 1_u64)\n  v1 = AtomicU128.pack(0x2000_u64, 2_u64)\n  head = AtomicU128.new(v0)\n  assert head.compare_exchange!(v0, v1)\n  assert AtomicU128.unpack_hi(head.load) == 2_u64\n  0\nend",
+            caption: "Verified with `dm check` (panic-free). Combines `Channel[Int64]` with `or break`, `recv_timeout!`, `select_first`, `SpscRingI64`, `CancelToken`, `Deadline`, `OnceCell[String]`, and `AtomicU128`."
           },
           {
             type: "p",
-            text: "For event-driven servers and I/O multiplexing, `std.sync.reactor` provides three composable building blocks (demonstrated end-to-end in `programs/25_std_sync_crypto_uuid.dm`):"
+            text: "For data-parallel numeric arrays and event-driven servers, `std.sync.par` (which automatically falls back to sequential execution below `PAR_MIN_CHUNK = 2048` elements) and `std.sync.reactor` (`PollSet`, `TimerQueue`, and formally verified `effective_timeout_ms`) compose cleanly:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Runnable `std.sync.par` reductions/transforms & `std.sync.reactor` (`PollSet` + `TimerQueue`)",
+            doctest: true,
+            code: "module ParAndReactorDemo\n\nimport std.sync.par\nimport std.sync.reactor\n\ndef main -> Int64\n  # 1. Explicit multi-core reductions & in-place transform (`PAR_MIN_CHUNK = 2048`)\n  nums = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n  assert par.sum_i64(nums) == 55\n\n  xs = [1.0, 2.0, 3.0, 4.0]\n  ys = [10.0, 20.0, 30.0, 40.0]\n  assert par.dot_f64(xs, ys) == 300.0\n  par.scale_f64!(mut xs, 2.0)\n  assert xs[0] == 2.0 && xs[3] == 8.0\n\n  # 2. Multi-FD `PollSet` + O(log N) `TimerQueue` + verified `effective_timeout_ms`\n  ps = PollSet.new\n  tq = TimerQueue.new\n  t_cancel = tq.schedule_after_ms!(100)\n  t_live = tq.schedule_after_ms!(1)\n  assert tq.cancel!(t_cancel)\n\n  wait_ms = reactor.effective_timeout_ms(50, tq.next_deadline_ms)\n  assert wait_ms >= 0 && wait_ms <= 50\n  match ps.poll!(wait_ms)\n    when Ok(events) then assert events.size == 0_u64\n    when Err(_) then return 1\n  end\n  if fired = tq.wait_next!\n    assert fired == t_live\n  else\n    return 1\n  end\n  0\nend",
+            caption: "Verified with `dm check`. `par.sum_i64`, `par.dot_f64`, and `par.scale_f64!` split large arrays across OS threads (`PAR_MIN_CHUNK = 2048`) while `PollSet` + `TimerQueue` drive non-blocking event loops."
           },
           {
             type: "list",
             ordered: false,
             items: [
+              "**`std.sync.par`:** provides `par.sum_i64`, `par.sum_f64`, `par.dot_f64`, `par.min_i64`, `par.max_i64`, and in-place `par.scale_f64!` with automatic sequential fallback below `PAR_MIN_CHUNK = 2048`.",
               "**`PollSet`:** registers multiple POSIX file descriptors (`POLL_IN` / `POLL_OUT`), waits via `poll!(timeout_ms)`, and returns ready events (`ev.fd`, `ev.readable?`).",
-              "**`TimerQueue`:** schedules timers via `schedule_after_ms!(ms)`, supports `O(1)` logical `cancel!(tid)` with automatic heap pruning so cancelling thousands of timers never leaks memory, and blocks until the next deadline via `wait_next!`.",
+              "**`TimerQueue`:** schedules timers via `schedule_after_ms!(ms)`, supports `O(1)` logical `cancel!(tid)` with automatic heap pruning so cancelling thousands of timers never leaks memory, and computes `next_deadline_ms` for `reactor.effective_timeout_ms`.",
               "**`CancelToken`:** atomic cooperative cancellation flag (`cancel!`, `cancelled?`) shared cleanly across `task_scope` workers alongside `Deadline.after_ms(ms)` from `std.sync.thread`."
             ]
           }
@@ -181,15 +236,15 @@ window.DEMANTOID_BLOCK4_EN = [
         explanation: "`AtomicU128` enforces 16-byte alignment required by `CMPXCHG16B`/`CASP`, allowing lock-free algorithms to atomically update `(pointer, generation)` together and eliminate ABA races."
       },
       {
-        question: "When should you use `spawn_detached` instead of `task_scope`, and what ownership rule does it enforce?",
+        question: "What happens in memory when a large `Array[T]` is captured read-only inside `s.spawn { ... }` vs moved via `s.spawn(take arr)` or wrapped in `Locked[Array[T]]`?",
         options: [
-          "Use it for all parallel loops; it allows borrowing stack references freely",
-          "Use it for background work that outlives the current lexical scope; inputs must be explicitly moved via `take`",
-          "Use it only inside `no_alloc` modules; it runs on the main thread",
-          "Use it whenever you need a return value via `.join`"
+          "Capturing an `Array[T]` read-only bumps an O(1) ARC refcount like `String`",
+          "Capturing an `Array[T]` read-only performs an O(N) deep-clone into the task environment; use `s.spawn(take arr)` (0-copy move), `Locked[Array[T]]`, or `std.sync.par` for large arrays",
+          "Arrays cannot be used inside `task_scope` at all",
+          "`s.spawn(take arr)` deep-clones the array twice"
         ],
         answerIndex: 1,
-        explanation: "Because a detached thread can outlive the spawning stack frame, `spawn_detached(take payload)` requires transferring full ownership via `take` so no borrowed reference can dangle."
+        explanation: "While `String` uses O(1) ARC refcounting on read-only capture, `Array[T]` and plain structs are deep-cloned into the task environment. Use `s.spawn(take arr)` for 0-copy ownership transfer (`M0001` prevents parent reuse), `Locked[Array[T]]` for synchronized sharing, or `std.sync.par` for parallel reductions."
       },
       {
         question: "Which CLI flags let you tune the minimum iteration threshold for compiler auto-parallelization and verify which loops were parallelized?",
@@ -274,6 +329,12 @@ window.DEMANTOID_BLOCK4_EN = [
           {
             type: "p",
             text: "Remember that Demantoid intentionally omits unary `~` for bitwise inversion—use explicit XOR masks such as `x ^ 0xFFFFFFFF_u32` or `x ^ 0xFFFFFFFFFFFFFFFF_u64` so the bit width is always unambiguous."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "Multi-use-case `std.core.bits`: 2D Morton Z-order (`pdep64`/`pext64`) & exact 128-bit multiply",
+            code: "# 1. Pack & unpack 2D grid coordinates (x, y) into a 64-bit Morton Z-order key (BMI2 PDEP/PEXT)\nEVEN_BITS: UInt64 = 0x5555555555555555_u64\nODD_BITS:  UInt64 = 0xAAAAAAAAAAAAAAAA_u64\nmorton = bits.pdep64(x, EVEN_BITS) | bits.pdep64(y, ODD_BITS)\norig_x = bits.pext64(morton, EVEN_BITS)\norig_y = bits.pext64(morton, ODD_BITS)\n\n# 2. Exact 64x64 -> 128-bit product without overflow (MULX / MUL+UMULH)\n(lo, hi) = bits.widening_mul64(a, b)\n# 3. Carry-less GF(2) multiply for AES-GCM GHASH / CRC folding (PCLMULQDQ / PMULL)\ngf_prod: UInt128 = bits.clmul64(a, b)"
           }
         ]
       },
@@ -403,7 +464,13 @@ window.DEMANTOID_BLOCK4_EN = [
           },
           {
             type: "p",
-            text: "Combining `.load`, lane comparison `(v == needle).bitmask`, and `for bit in mask.ones` gives you `simdjson`-style structural scanning in clean, readable Demantoid with zero raw intrinsics."
+            text: "Combining `.load`, lane comparison `(v == needle).bitmask`, and `for bit in mask.ones` gives you `simdjson`-style structural scanning in clean, readable Demantoid with zero raw intrinsics:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "SIMD byte-scanning pattern: `.bitmask` + zero-alloc `for bit in mask.ones`",
+            code: "# Scan 16 bytes at once for JSON structural delimiters (',' = 44, ':' = 58)\nv = u8x16.load(ptr, offset)\nmask = ((v == 44_u8) | (v == 58_u8)).bitmask\nfor bit in mask.ones\n  pos = offset + bit.to_i64\n  record_token_pos!(pos)\nend"
           }
         ]
       },
@@ -420,8 +487,8 @@ window.DEMANTOID_BLOCK4_EN = [
           {
             type: "code",
             lang: "dm",
-            title: "Branchless 16-lane absolute difference using `saturating do` (`std/core/simd.dm`)",
-            code: "# Computes |a - b| across 16 UInt8 lanes in 3 instructions (PSUBUSB + PSUBUSB + POR)\ndiff = saturating do\n  (a - b) | (b - a)\nend"
+            title: "Branchless SIMD pixel clamping & 16-lane SAD using `saturating do`",
+            code: "# 1. Clamp brightness boost to 255 across 16 UInt8 pixels in 1 instruction (PADDUSB / UQADD)\nbrightened = saturating do\n  pixels + u8x16.splat(32_u8)\nend\n\n# 2. Compute |a - b| across 16 UInt8 lanes in 3 instructions (PSUBUSB + PSUBUSB + POR)\ndiff = saturating do\n  (a - b) | (b - a)\nend"
           }
         ]
       },
@@ -568,15 +635,27 @@ window.DEMANTOID_BLOCK4_EN = [
             type: "concept",
             why: "Exposing raw `RawPtr` values across APIs invites null dereferences, allocator mismatches, silent leaks on early `return`/`try`, and double-free vulnerabilities.",
             when: "Use `CAllocBuf` for `libc`-allocated buffers, `DmeRawBuf` for DME-allocated raw buffers, `CString.try_new` for NUL-validated strings, `ForeignHandle` for custom C destructors (`transfer_if!` for conditional C ownership transfer), and `OutSlot` for C `T**` out-parameters.",
-            how: "All wrappers in `std.os.ffi` are move-only structs with deterministic `impl Drop` cleanup that nullify their internal pointer on `free!`, `close!`, or `into_raw!`. Because `CAllocBuf` and `DmeRawBuf` are distinct types, passing a DME buffer to `libc::free` is rejected at compile time."
+            how: "All wrappers in `std.os.ffi` are move-only structs with deterministic `impl Drop` cleanup that nullify their internal pointer on `free!`, `close!`, or `into_raw!`. Because `CAllocBuf` and `DmeRawBuf` are distinct types, passing a DME buffer to `libc::free` is rejected at compile time (see [No-Alloc & DME](#guide/no-alloc-and-dme) for DME's slab/page architecture)."
+          },
+          {
+            type: "table",
+            caption: "Allocator-typed RAII wrappers in `std.os.ffi`",
+            headers: ["Type in `std.os.ffi`", "Allocator / Role", "Key Operations"],
+            rows: [
+              ["`CAllocBuf`", "`:libc` heap (RAII `Drop` → `ffi.free`)", "`alloc`, `from_raw` (rejects DME pointers), `realloc!`, `as_ptr`, `into_raw!`, `free!`"],
+              ["`DmeRawBuf`", "`:dme` heap (RAII `Drop` → `dm_rt_dme_free`)", "`alloc`, `from_raw` (requires `dme_owns_ptr?`), `realloc!`, `usable_size`, `as_ptr`, `into_raw!`"],
+              ["`CString`", "Validated C string (0 interior `\\0` bytes)", "`try_new(s)` → `Result[CString, String]`, `as_cstr`, `as_str`, `len`"],
+              ["`ForeignHandle`", "Opaque C handle with `Fn(RawPtr)` destructor", "`from_raw(ptr, dtor)`, `as_ptr`, `into_raw!`, `transfer_if!(ok)`, `close!`"],
+              ["`OutSlot`", "`NULL`-initialized container for `T**` out-params", "`empty`, `null?`, `get`, `set!`, `take_raw!`"]
+            ]
           },
           {
             type: "code",
             lang: "dm",
             title: "Safe FFI with `safe def`, `CAllocBuf`, `DmeRawBuf`, `CString`, `ForeignHandle` & `OutSlot`",
             doctest: true,
-            code: "module SafeFfiRaiiDemo\n\nimport std.os.ffi\n\nextern_spec(\"libm\", link: \"m\", allocator: :none)\n  safe def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\ndef noop_dtor(p: RawPtr)\n  _ = p\nend\n\ndef main -> Int64\n  # 1. `safe def` (pointer-free C math) requires no `trusted` block\n  assert libm.c_hypot(3.0, 4.0) == 5.0\n\n  # 2. Disjoint allocator-typed RAII buffers (`libc` vs DME)\n  match CAllocBuf.alloc(64_u64)\n    when Some(cbuf)\n      assert !ffi.dme_owns_ptr?(cbuf.as_ptr)\n      assert cbuf.realloc!(128_u64)\n      trusted(reason: \"write within 128-byte CAllocBuf\") do\n        ffi.write_u64!(cbuf.as_ptr, 0_u64, 0x1234_5678_u64)\n        assert ffi.read_u64(cbuf.as_ptr, 0_u64) == 0x1234_5678_u64\n      end\n    when None then return 1\n  end\n\n  match DmeRawBuf.alloc(32_u64)\n    when Some(dbuf)\n      assert ffi.dme_owns_ptr?(dbuf.as_ptr)\n      assert dbuf.usable_size >= 32_u64\n    when None then return 1\n  end\n\n  # 3. Validated NUL-free CString & OutSlot / ForeignHandle\n  assert CString.try_new(\"bad\\0str\").err?\n  cs = CString.try_new(\"Demantoid\").unwrap\n  assert ffi.c_strlen(cs.as_str) == 9_u64\n\n  slot = OutSlot.empty\n  assert slot.null?\n\n  match CAllocBuf.alloc(16_u64)\n    when Some(tmp)\n      raw = trusted(reason: \"hand off CAllocBuf pointer to ForeignHandle\") { tmp.into_raw! }\n      fh = trusted(reason: \"wrap non-null raw handle\") { ForeignHandle.from_raw(raw, noop_dtor).unwrap }\n      assert fh.valid?\n      # Conditional transfer (e.g. SSL_CTX_add_extra_chain_cert): disarm Drop on success\n      assert fh.transfer_if!(true)\n      trusted(reason: \"release manually after transfer_if! disarmed Drop\") { ffi.free(raw) }\n    when None then return 1\n  end\n  0\nend",
-            caption: "Verified with `dm check`. `CAllocBuf`, `DmeRawBuf`, `CString`, `OutSlot`, and `ForeignHandle` automatically clean up on every exit path with zero manual `free` boilerplate."
+            code: "module SafeFfiRaiiDemo\n\nimport std.os.ffi\n\nextern_spec(\"libm\", link: \"m\", allocator: :none)\n  safe def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\ndef noop_dtor(p: RawPtr)\n  _ = p\nend\n\ndef main -> Int64\n  # 1. `safe def` (pointer-free C math) requires no `trusted` block\n  assert libm.c_hypot(3.0, 4.0) == 5.0\n\n  # 2. Disjoint allocator-typed RAII buffers (`libc` vs DME)\n  match CAllocBuf.alloc(64_u64)\n    when Some(cbuf)\n      assert !ffi.dme_owns_ptr?(cbuf.as_ptr)\n      assert cbuf.realloc!(128_u64)\n      trusted(reason: \"write within 128-byte CAllocBuf\") do\n        ffi.write_u64!(cbuf.as_ptr, 0_u64, 0x1234_5678_u64)\n        assert ffi.read_u64(cbuf.as_ptr, 0_u64) == 0x1234_5678_u64\n      end\n    when None then return 1\n  end\n\n  match DmeRawBuf.alloc(32_u64)\n    when Some(dbuf)\n      assert ffi.dme_owns_ptr?(dbuf.as_ptr)\n      assert dbuf.usable_size >= 32_u64\n    when None then return 1\n  end\n\n  # 3. Validated NUL-free CString & OutSlot / ForeignHandle (panic-free)\n  assert CString.try_new(\"bad\\0str\").err?\n  cs = CString.try_new(\"Demantoid\") or return 1\n  assert ffi.c_strlen(cs.as_str) == 9_u64\n\n  slot = OutSlot.empty\n  assert slot.null?\n\n  match CAllocBuf.alloc(16_u64)\n    when Some(tmp)\n      raw = trusted(reason: \"hand off CAllocBuf pointer to ForeignHandle\") { tmp.into_raw! }\n      fh_opt = trusted(reason: \"wrap non-null raw handle\") { ForeignHandle.from_raw(raw, noop_dtor) }\n      match fh_opt\n        when Some(fh)\n          assert fh.valid?\n          # Conditional transfer (e.g. SSL_CTX_add_extra_chain_cert): disarm Drop on success\n          assert fh.transfer_if!(true)\n          trusted(reason: \"release manually after transfer_if! disarmed Drop\") { ffi.free(raw) }\n        when None\n          trusted(reason: \"release raw pointer if handle creation failed\") { ffi.free(raw) }\n          return 1\n      end\n    when None then return 1\n  end\n  0\nend",
+            caption: "Verified with `dm check` (panic-free). `CAllocBuf`, `DmeRawBuf`, `CString`, `OutSlot`, and `ForeignHandle` automatically clean up on every exit path with zero manual `free` boilerplate."
           },
           {
             type: "callout",

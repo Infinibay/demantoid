@@ -141,14 +141,65 @@ window.DEMANTOID_BLOCK3_EN = [
           },
           {
             type: "p",
-            text: "Notice how call sites read like documentation: `transfer!(mut alice, mut bob, 150)` visibly mutates both accounts, `close_account(take alice)` visibly consumes `alice`, and `apply_fee(uses(@fee_bps), mut amt)` proves `@fee_bps` is disjoint from `@balances`:"
+            text: "Notice how call sites read like documentation: `transfer!(mut alice, mut bob, 150)` visibly mutates both accounts, `close_account(take alice)` visibly consumes `alice`, and `apply_fee!(mut @balances)` borrows `@fee_bps` read-only via `uses(@fee_bps)` while mutating the disjoint `@balances` field:"
           },
           {
             type: "code",
             lang: "dm",
             title: "mvs_modes_demo.dm",
             doctest: true,
-            code: "module MvsModesDemo\n\nstruct Account\n  owner: String\n  balance: Int64\nend\n\nstruct Ledger\n  fee_bps: Int64\n  balances: Array[Int64]\nend\n\nimpl Ledger\n  # Partial field borrow: reads only `@fee_bps`, disjoint from `@balances`\n  pub def apply_fee(uses(@fee_bps), mut amount: Int64)\n    amount = amount - (amount * @fee_bps) / 10_000\n  end\n\n  pub def settle_all!\n    n = @balances.size.to_i64\n    for i in 0...n\n      amt = @balances[i]\n      apply_fee(mut amt)\n      @balances[i] = amt\n    end\n  end\nend\n\n# Exclusive mutable borrows -> LLVM `noalias`\ndef transfer!(mut src: Account, mut dst: Account, amount: Int64) -> Bool\n  return false if amount <= 0 || src.balance < amount\n  src.balance -= amount\n  dst.balance += amount\n  true\nend\n\n# Ownership transfer (`take`): caller can no longer use `acc`\ndef close_account(take acc: Account) -> Int64\n  acc.balance\nend\n\ndef main -> Int64\n  mut alice = Account.new(owner: \"Alice\".to_string, balance: 500)\n  mut bob   = Account.new(owner: \"Bob\".to_string,   balance: 200)\n\n  ok = transfer!(mut alice, mut bob, 150)\n  assert ok && alice.balance == 350 && bob.balance == 350\n\n  mut ledger = Ledger.new(fee_bps: 100, balances: [10_000, 20_000])\n  ledger.settle_all!\n  assert ledger.balances[0] == 9_900\n\n  final_bal = close_account(take alice)\n  puts \"Closed Alice (#{final_bal}), Bob=#{bob.balance}\"\n  0\nend"
+            code: "module MvsModesDemo\n\nstruct Account\n  owner: String\n  balance: Int64\nend\n\nstruct Ledger\n  fee_bps: Int64\n  balances: Array[Int64]\nend\n\nimpl Ledger\n  # Partial field borrow: reads only `@fee_bps`, disjoint from `@balances`\n  pub def apply_fee!(uses(@fee_bps), mut target: Array[Int64])\n    n = target.size.to_i64\n    for i in 0...n\n      amt = target[i]\n      target[i] = amt - (amt * @fee_bps) / 10_000\n    end\n  end\n\n  pub def settle_all!\n    # Borrows `@fee_bps` read-only while mutating disjoint field `@balances`\n    apply_fee!(mut @balances)\n  end\nend\n\n# Exclusive mutable borrows -> LLVM `noalias`\ndef transfer!(mut src: Account, mut dst: Account, amount: Int64) -> Bool\n  return false if amount <= 0 || src.balance < amount\n  src.balance -= amount\n  dst.balance += amount\n  true\nend\n\n# Ownership transfer (`take`): caller can no longer use `acc`\ndef close_account(take acc: Account) -> Int64\n  acc.balance\nend\n\ndef main -> Int64\n  # Local bindings are mutable by default; `mut` is only required on parameters & call sites\n  alice = Account.new(owner: \"Alice\".to_string, balance: 500)\n  bob   = Account.new(owner: \"Bob\".to_string,   balance: 200)\n\n  ok = transfer!(mut alice, mut bob, 150)\n  assert ok && alice.balance == 350 && bob.balance == 350\n\n  ledger = Ledger.new(fee_bps: 100, balances: [10_000, 20_000])\n  ledger.settle_all!\n  assert ledger.balances[0] == 9_900 && ledger.balances[1] == 19_800\n\n  final_bal = close_account(take alice)\n  puts \"Closed Alice (#{final_bal}), Bob=#{bob.balance}\"\n  0\nend"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Local `mut` vs Parameter `mut`",
+            text: "Local bindings (`alice = Account.new(...)`) are **mutable by default**—writing `mut` on a local variable is optional and automatically stripped by `dm fix`. By contrast, **function parameters are immutable borrows by default** (`M0002` / `M0003`): to mutate a parameter in place, you must write `mut` at both the parameter declaration (`def edit!(mut x: T)`) and the call site (`edit!(mut val)`), guaranteeing exclusivity (`noalias`)."
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 3.1.3 Day-to-Day Memory Cheat Sheet & 3-Category Value Taxonomy
+      // -----------------------------------------------------------------------
+      {
+        id: "value-taxonomy-cheat-sheet",
+        title: "Day-to-Day Memory Cheat Sheet & 3-Category Value Taxonomy",
+        blocks: [
+          {
+            type: "p",
+            text: "Every value in Demantoid falls into exactly one of **3 ownership categories**. Knowing which category a type belongs to immediately tells you whether assignment copies, clones, or moves—and whether `take` saves an O(N) allocation:"
+          },
+          {
+            type: "table",
+            caption: "The 3-category value taxonomy in Demantoid",
+            headers: ["Category", "Types", "Assignment / Push / Construct (`b = a`, `arr.push!(a)`, `S.new(f: a)`)", "`take a` / `return` Semantics"],
+            rows: [
+              [
+                "**1. `Copy`** *(stack/register)*",
+                "Scalars (`Int8..128`, `UInt8..128`, `Float16/32/64`, `Bool`, `Char`), `Handle[T]`, `StrView`, `Bytes`, `RawPtr`, POD `struct`s",
+                "**Bitwise copy** (0 heap allocations); `a` stays valid.",
+                "Always trivial bitwise copy (0 heap)."
+              ],
+              [
+                "**2. Clonable Owned** *(RAII)*",
+                "`String` (**O(1) COW + 23B SSO**), `Array[T]` (**O(N) deep copy — NOT COW!**), `Map[K, V]`, `Set[T]`, plain `struct`s containing them",
+                "**Implicitly clones `a`** (`a` stays valid). `String` clone is an O(1) atomic refcount bump; `Array[T]`/`Map`/`Set` clone allocates and copies all elements.",
+                "`take a` performs a **0-copy move** (`M0001` on reuse). `return local` is a **0-copy move**; `return param` / `return @field` clones."
+              ],
+              [
+                "**3. Move-Only Resources**",
+                "`struct` with `impl Drop`, `Pool[T]`, `DmRegion`, `File`, FFI handles (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`)",
+                "**Always moved**, never implicitly cloned (`M0001` on reuse, `M0006` if moving out of a borrowed param or `@field`).",
+                "Single deterministic owner; `drop!` runs exactly once."
+              ]
+            ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "#1 Performance Trap: `String` is O(1) COW, `Array[T]` is O(N) Deep-Copy!",
+            text: "`String` uses Copy-on-Write (COW) + 23-byte SSO, so cloning a `String` is O(1). **`Array[T]` is unique-owner and NOT COW**—passing or storing an `Array[T]` without `take` performs an **O(N) deep copy** of the entire buffer! Always write `take` when transferring a local `Array[T]` into a struct or collection:<br>• `User.new(tags: tags)` → **O(N) deep clone** (`tags` stays valid)<br>• `User.new(tags: take tags)` → **O(1) zero-copy move** (`tags` is moved; reuse triggers `M0001`)"
           }
         ]
       },
@@ -176,6 +227,20 @@ window.DEMANTOID_BLOCK3_EN = [
             rightTitle: "Real `dm check` output",
             rightLang: "text",
             rightCode: "$ dm check err_layer1.dm\nerror: cannot mutate `@balance`: declared read-only in `uses(...)`; use `uses(mut @balance)`\n  --> err_layer1.dm:10:5\n   |\n 10|     @balance = 99\n   |     ^^^^^^^^\nerror: cannot pass immutable parameter `v` as `mut` (MVS rule: declare parameter as `mut v`)\n  --> err_layer1.dm:19:11\n   |\n 19|   rename!(mut v.name)\n   |           ^^^^^^^^^^\nerror: cannot pass `mut v1` more than once in the same call (mutable aliasing violates MVS exclusive mutability)\n  --> err_layer1.dm:31:21\n   |\n 31|   transfer!(mut v1, mut v1)\n   |                     ^^^^^^\nerror: use of moved value `v1` (ownership was already transferred via `take`)\n  --> err_layer1.dm:33:8\n   |\n 33|   puts v1.name\n   |        ^^"
+          },
+          {
+            type: "table",
+            caption: "MVS diagnostic quick reference (`M0001`–`M0006` & `M0010`)",
+            headers: ["Code", "Violation", "How to Fix"],
+            rows: [
+              ["`M0001`", "Use of a moved value (after `take`, moving a `Drop` resource, or `s.spawn(take x)`).", "Do not reuse the variable after moving it, or `.clone` before transferring if a copy is needed."],
+              ["`M0002`", "Mutating an immutable parameter or a read-only `uses(@field)`.", "Declare the parameter `mut x: T` or change `uses(@f)` to `uses(mut @f)`."],
+              ["`M0003`", "Passing an immutable parameter (or projected field `mut v.name`) as `mut`.", "Mark the enclosing parameter `mut v: T` (or borrow a local copy)."],
+              ["`M0004`", "Mutable aliasing in the same call (`mut a, mut a`, `mut a` + read `a`, or `mut a` + `take a`).", "Split into separate statements or pass a separate value/clone."],
+              ["`M0005`", "Second-class view escape: storing `StrView`/`Bytes`/`Slice[T]`/`view struct` in a regular `struct` or returning a view of a dropped local.", "Store owned `String`/offsets/`Handle[T]`, mark the struct `view struct`, or borrow from a parameter ([Ch. 3.2](#guide/second-class-views))."],
+              ["`M0006`", "Moving a move-only `Drop` resource out of a borrowed parameter or `@field`.", "Accept the parameter as `take x: T`, borrow it instead, or swap/extract via `Option`."],
+              ["`M0010`", "Concurrent MVS violation in `task_scope`: mutating an outer non-sync local inside `s.spawn` or mutating a local in the parent while borrowed by an active spawn.", "Move ownership with `s.spawn(take x) do |mut x|`, wait until `task_scope` exits, or synchronize with `Locked[T]` / `Atomic*` / `Channel[T]` ([Ch. 4.1](#guide/concurrency-task-scope))."]
+            ]
           }
         ]
       },
@@ -368,6 +433,48 @@ window.DEMANTOID_BLOCK3_EN = [
           {
             type: "p",
             text: "Because `String` automatically coerces to `StrView` at call sites (and `extend StrView` methods auto-dispatch on owned `String` as well), you almost always write read-only functions accepting `StrView` or `Bytes`. Callers can pass string literals (`.rodata`), owned `String`s, or slices `raw[a...b]` interchangeably with zero ceremony."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "`view def` vs plain `def` returning `StrView` / `view struct`",
+            text: "A plain `def` returning `StrView`, `Bytes`, `Slice[T]`, or a `view struct` already enforces MVS Rule 2 (forbidding local view escapes with `M0005`). Adding the `view def` modifier is an explicit, self-documenting contract on the function signature signaling that the return value is a zero-copy borrow tied to its inputs."
+          },
+          {
+            type: "p",
+            text: "Two compiler guarantees make returning views effortless and completely allocation-free: (1) returning `StrView` directly from `@field` (`def host_view -> StrView = @host`) borrows directly from the receiver's field without copying into a callee-local SSO slot (no dangling pointers even at `-O0`), and (2) `if`/`match` expressions mixing owned `String` and `StrView` branches automatically widen to `StrView` with **0 heap allocations**:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "view_return_and_widen.dm",
+            doctest: true,
+            code: "module ViewReturnAndWiden\n\nstruct Endpoint\n  host: String\n  fallback: String\nend\n\nimpl Endpoint\n  # Returns `StrView` directly from `@host` (borrows receiver field, 0 copies, no SSO dangling)\n  pub view def host_view -> StrView = @host\n\n  # Mixed owned `String` (`@host`) and `StrView` (`\"localhost\"`) branches\n  # widen automatically to `StrView` with 0 heap allocations\n  pub def effective_host(use_local: Bool) -> StrView\n    if use_local\n      \"localhost\"\n    else\n      @host\n    end\n  end\nend\n\ndef pick_label(custom: String, use_default: Bool) -> StrView\n  # `match` / `if` with mixed `String` + `StrView` widens to `StrView` (0 alloc)\n  match use_default\n  when true  then \"default\"\n  when false then custom\n  end\nend\n\ndef main -> Int64\n  ep = Endpoint.new(host: \"api.demantoid.dev\".to_string, fallback: \"127.0.0.1\".to_string)\n  assert ep.host_view == \"api.demantoid.dev\"\n  assert ep.effective_host(true) == \"localhost\"\n  assert ep.effective_host(false) == \"api.demantoid.dev\"\n\n  custom = \"prod-eu-1\".to_string\n  assert pick_label(custom, false) == \"prod-eu-1\"\n  assert pick_label(custom, true) == \"default\"\n  puts \"host=#{ep.host_view} label=#{pick_label(custom, false)}\"\n  0\nend"
+          },
+          {
+            type: "table",
+            caption: "`Bytes` vs `Array[UInt8]` vs `FixedArray[UInt8, N]` — choosing and converting byte containers",
+            headers: ["Type", "Storage & Ownership", "`no_alloc`?", "Conversions & Typical Use"],
+            rows: [
+              [
+                "`Bytes`",
+                "16 B `(ptr, len)` `Copy` 2nd-class view (read-only)",
+                "**Yes**",
+                "Borrow via `arr.as_bytes` or `str.as_bytes`; sub-slice with `b.slice(a, len)`; materialize owned copy via `b.to_array`."
+              ],
+              [
+                "`Array[UInt8]`",
+                "Owned growable heap buffer (unique-owner, O(N) deep-copy unless `take`)",
+                "No",
+                "Build dynamically with `Array[UInt8].with_capacity(n)`, `.push!`, `.extend_bytes!(b)`, `.clear!`; borrow zero-copy via `arr.as_bytes`."
+              ],
+              [
+                "`FixedArray[UInt8, N]`",
+                "Inline `N`-byte value on stack or inside a `struct` (0 heap)",
+                "**Yes**",
+                "Construct via `FixedArray.filled(0_u8)`; raw pointer via `.as_ptr` / `.as_mut_ptr`. Ideal for packet headers, ring buffers, and crypto keys."
+              ]
+            ]
           }
         ]
       },
@@ -479,7 +586,7 @@ window.DEMANTOID_BLOCK3_EN = [
             type: "concept",
             why: "Servers, game engines, and compilers operate in discrete phases (an HTTP request, a render frame, a compilation pass) that allocate hundreds of short-lived strings and discard them all at once. Individual `malloc`/`free` calls fragment the heap and burn CPU on allocator bookkeeping.",
             when: "Wrap a bounded processing phase in `region do |arena| ... end` whenever temporary strings share the exact same lexical lifetime and can be reclaimed in one O(1) sweep.",
-            how: "`arena.alloc_string(...)` bumps a contiguous linear cursor in O(1) with tight L1/L2 cache locality. Region strings carry the `DM_TAG_REGION` tag (no per-object ARC header), and exiting the `region` block—even via `return` or `try`—reclaims the entire arena in O(1)."
+            how: "`arena.alloc_string(...)` bumps a contiguous linear cursor in O(1) with tight L1/L2 cache locality. Currently `region do |arena| ... end` exposes string arena allocation (`arena.alloc_string` and `arena.used`). Region strings carry the `DM_TAG_REGION` tag (no per-object ARC header), and exiting the `region` block—even via `return` or `try`—reclaims the entire arena in O(1)."
           },
           {
             type: "list",
@@ -489,6 +596,12 @@ window.DEMANTOID_BLOCK3_EN = [
               "**Live telemetry:** `arena.used` returns the exact byte count allocated in the current phase (`UInt64`), composable with `std.core.mem` helpers like `mem.align16_up`.",
               "**Deterministic O(1) bulk reclamation:** At `end`, the entire arena resets/frees in one step—zero per-object `free()` loops, zero GC pauses."
             ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Never escape a `DM_TAG_REGION` string outside its `region` block",
+            text: "Because `region` frees its entire slab in O(1) at `end`, a `DM_TAG_REGION` string must **never** outlive its enclosing `region` block. If a value computed inside the arena needs to be returned or stored in an outer struct/collection, promote it to a heap-owned `String` via `.to_string` (or detach/copy it) before exiting the block."
           },
           {
             type: "code",
@@ -526,11 +639,17 @@ window.DEMANTOID_BLOCK3_EN = [
             rows: [
               ["`pool = Pool[T].new`", "O(1)", "Creates an empty contiguous generational pool (freed automatically via RAII `Drop`)."],
               ["`h = pool.insert!(val)`", "Amortized O(1)", "Stores `val` (reusing freed slots when available) and returns an 8-byte `Copy` `Handle[T]`."],
-              ["`pool[h]` / `pool[h].field = ...`", "O(1)", "Direct generation-checked read or in-place mutation of the live node."],
+              ["`pool[h]` / `pool[h].field = ...`", "O(1)", "Direct generation-checked read or in-place mutation of the live node (**aborts immediately on a stale or invalid handle**)."],
+              ["`pool.contains?(h)` / safe `Option` lookup (`pool.get(h)`)", "O(1)", "Checks `h.idx` occupancy AND `slot.gen == h.gen` without aborting. Guard `pool[h]` with `pool.contains?(h)` when a handle may be stale (or use `FixedPool64.get(idx) -> Option[Int64]` in `std.core.mem`)."],
               ["`pool.remove!(h) -> Bool`", "O(1)", "Destroys the node, pushes the slot to the free list, and bumps the slot's generation counter."],
-              ["`pool.contains?(h) -> Bool`", "O(1)", "Returns `true` iff `h.idx` is occupied AND `slot.gen == h.gen` (detects stale handles safely)."],
               ["`h.idx`, `h.gen`, `pool.size`", "O(1)", "Inspect the 32-bit slot index, 32-bit generation tag, and active element count."]
             ]
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Safe `Option` lookup vs `pool[h]`",
+            text: "Indexing `pool[h]` asserts that `h` is live and **aborts** on a stale or out-of-bounds handle—ideal when your algorithm owns the graph invariant. Whenever a handle might have been removed elsewhere, check `pool.contains?(h)` first (returning `Option[T]` via `if pool.contains?(h) then Some(pool[h]) else None end`, or `.get(idx)` on `std.core.mem.FixedPool64`) instead of indexing blindly."
           },
           {
             type: "code",
@@ -543,7 +662,7 @@ window.DEMANTOID_BLOCK3_EN = [
       },
 
       // -----------------------------------------------------------------------
-      // 3.3.3 Immutable Acyclic Sharing with Shared[T]
+      // 3.3.3 Immutable Acyclic Sharing with Shared[T] (Roadmap & Today's Idioms)
       // -----------------------------------------------------------------------
       {
         id: "shared-acyclic-rc",
@@ -551,27 +670,28 @@ window.DEMANTOID_BLOCK3_EN = [
         blocks: [
           {
             type: "concept",
-            why: "Sometimes an immutable configuration snapshot, routing table, or telemetry message needs to be handed to multiple readers or detached background tasks (like `audit_log` in `examples/01_http_mini_server.dm`) without deep-cloning the payload.",
-            when: "Wrap immutable, read-only values in `Shared.new(val)` when ownership must be shared across independent scopes or detached tasks.",
-            how: "`Shared[T]` uses atomic reference counting (ARC) for O(1) cheap sharing and deterministic destruction when the last handle drops. Because `Shared[T]` exposes only **immutable** access, you cannot wire two `Shared[T]` objects into a mutable reference cycle—guaranteeing acyclic, leak-free teardown."
+            why: "Sometimes an immutable configuration snapshot, routing table, or telemetry message needs to be shared across multiple readers or detached background tasks without deep-cloning the payload.",
+            when: "`Shared[T]` is part of Demantoid's Layer-4 acyclic-RC design for read-only multi-owner sharing. Today, `Shared[T]` is recognized by the typechecker and is on the **codegen/runtime roadmap**.",
+            how: "By design, `Shared[T]` exposes only **immutable** atomic reference-counted (ARC) access, making mutable reference cycles impossible by construction. While full `Shared[T]` codegen/runtime lowering is on the roadmap, Demantoid already provides three zero-GC production alternatives for sharing data across `task_scope` workers."
           },
           {
             type: "callout",
             kind: "info",
-            title: "Need shared *mutable* state across threads?",
-            text: "`Shared[T]` is strictly for immutable data. When multiple OS threads must mutate shared state concurrently, use Layer 5 primitives from `std.sync.*`—`Locked[T]`, `Channel[T]`, `OnceCell[T]`, or `AtomicI64` ([Ch. 4.1](#guide/concurrency-task-scope))."
+            title: "Current Status & What to Use Today Across `task_scope` Workers",
+            text: "`Shared[T]` is typechecked as part of the Layer-4 design and is on the codegen/runtime roadmap. Today, for sharing data across `task_scope` workers ([Ch. 4.1](#guide/concurrency-task-scope)), use:<br>1. **`String` O(1) COW** for immutable text snapshots (cloning bumps an atomic refcount in O(1)),<br>2. **`s.spawn(take x) do |mut x| ... end`** for 0-copy ownership transfer of `Array[T]` or structs into a worker, or<br>3. **`Locked[T].lock!`** (`std.sync.mutex`) for synchronized shared mutable state without requiring a `Clone` bound."
           },
           {
             type: "table",
-            caption: "Quick decision matrix: choosing the right MVS layer",
+            caption: "Architectural decision matrix: choosing the right memory strategy",
             headers: ["Pattern / Requirement", "Use This Primitive", "Why"],
             rows: [
-              ["Default structs, files, sockets, local collections", "**Layer 1:** `T`, `mut T`, `take T`, `impl Drop`", "Zero overhead, LLVM `noalias`, deterministic LIFO RAII."],
-              ["Zero-copy parsing, slicing, read-only string params", "**Layer 2:** `StrView`, `Bytes`, `view struct`", "0 heap allocs, 0 copies, 0 `<'a>` lifetimes."],
-              ["Many short-lived strings in a request/frame/pass", "**Layer 3:** `region do |arena|`", "O(1) bump alloc + O(1) bulk free, zero fragmentation."],
-              ["Graphs, parent pointers, ASTs, ECS entities", "**Layer 4:** `Pool[T]` + `Handle[T]`", "Cache-contiguous, zero cycles, O(1) generation checks."],
-              ["Immutable config/telemetry shared across tasks", "**Layer 4:** `Shared[T]`", "O(1) atomic refcount, acyclic by construction."],
-              ["Hard real-time, IRQs, kernels, Wasm32", "**Bare-Metal:** `no_alloc` + `FixedArray`", "Compile-time proof of 0 heap allocations."]
+              ["Default structs, files, sockets, local collections", "**Layer 1 (Normal MVS):** `T`, `mut T`, `take T`, `impl Drop`", "Zero overhead, LLVM `noalias`, deterministic LIFO RAII."],
+              ["Zero-copy parsing, slicing, read-only string params", "**Layer 2 (Views):** `StrView`, `Bytes`, `view struct`", "0 heap allocs, 0 copies, 0 `<'a>` lifetimes."],
+              ["Many short-lived strings in a request/frame/pass", "**Layer 3 (`region`):** `region do |arena|`", "O(1) bump alloc + O(1) bulk free, zero fragmentation."],
+              ["Graphs, parent pointers, ASTs, ECS entities", "**Layer 4 (`Pool[T]`):** `Pool[T]` + `Handle[T]`", "Cache-contiguous, zero cycles, O(1) generation checks."],
+              ["Dynamic JSON/TOML/YAML trees without per-node heap churn", "**Arena (`std.data.value`):** `ValueArena`", "Flat O(1)-indexed arena for heterogeneous document trees; freed in one drop."],
+              ["Shared state across `task_scope` threads", "**Layer 5 (`std.sync`):** `String` COW, `s.spawn(take x)`, `Locked[T].lock!`, `Channel[T]`", "Data-race-free multi-core concurrency (`M0010`) today; `Shared[T]` ARC is on the roadmap."],
+              ["Hard real-time, IRQs, kernels, Wasm32", "**Bare-Metal (`no_alloc`):** `no_alloc` + `FixedArray`", "Compile-time proof of 0 heap allocations."]
             ]
           }
         ]
@@ -747,7 +867,7 @@ window.DEMANTOID_BLOCK3_EN = [
             type: "concept",
             why: "No single allocator tuning fits every workload: a short-lived CLI or memory-capped container wants minimal RSS, an analytics server wants Transparent Huge Pages and large hot caches, and a low-latency trading or audio loop cannot tolerate minor page-fault spikes.",
             when: "Keep the default `balanced` profile for general applications, or pass `--alloc-profile <profile>` to `dm build` (or set `DM_ALLOC_PROFILE=<profile>` at runtime) to match your deployment's memory/latency envelope.",
-            how: "DME (`crates/demantoid-rt`) is Demantoid's pure-Rust slab/segment allocator. The selected profile configures hot free-slice caching, segment cache depth, OS decommit aggressiveness, Transparent Huge Page hints (`MADV_HUGEPAGE`), and write pre-faulting (`MADV_POPULATE_WRITE`)."
+            how: "DME (`crates/demantoid-rt`) is Demantoid's pure-Rust slab/segment allocator built on **lock-free per-thread slabs**, workload **`AllocHint`s** (guiding placement and sizing), and an **O(1) 2-bit radix segment registry (`dme_owns_ptr`)** that distinguishes DME memory from `libc` or C library heaps in a single lookup. The selected profile configures hot free-slice caching, segment cache depth, OS decommit aggressiveness, Transparent Huge Page hints (`MADV_HUGEPAGE`), and write pre-faulting (`MADV_POPULATE_WRITE`)."
           },
           {
             type: "table",
@@ -787,8 +907,35 @@ window.DEMANTOID_BLOCK3_EN = [
           {
             type: "code",
             lang: "bash",
-            title: "Selecting a DME allocator profile at build time or runtime",
-            code: "# Bake a profile into the compiled binary at startup\ndm build -O3 --alloc-profile low-footprint src/cli.dm -o bin/cli\ndm build -O3 --alloc-profile throughput    src/server.dm -o bin/server\ndm build -O3 --alloc-profile realtime      src/engine.dm -o bin/engine\n\n# Or override the default `balanced` profile via environment variable at runtime\nDM_ALLOC_PROFILE=low-footprint ./bin/app"
+            title: "Selecting a DME allocator profile and enabling FFI debug traps",
+            code: "# Bake a profile into the compiled binary at startup\ndm build -O3 --alloc-profile low-footprint src/cli.dm -o bin/cli\ndm build -O3 --alloc-profile throughput    src/server.dm -o bin/server\ndm build -O3 --alloc-profile realtime      src/engine.dm -o bin/engine\n\n# Or override the default `balanced` profile via environment variable at runtime\nDM_ALLOC_PROFILE=low-footprint ./bin/app\n\n# Enable DME quarantine poisoning + `[DME FFI TRAP]` cross-allocator checks\nDM_ALLOC_DEBUG=1 ./bin/app\ndm test --ffi-debug"
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Allocator Isolation & `[DME FFI TRAP]` (`DM_ALLOC_DEBUG=1` / `--ffi-debug`)",
+            text: "DME memory is completely disjoint from `libc` `malloc`/`free` and third-party C heaps (`sqlite3_free`, `OPENSSL_free`). Enabling `DM_ALLOC_DEBUG=1` (or running `dm test --ffi-debug`) activates freed-slot quarantine poisoning and O(1) `dme_owns_ptr` validation—immediately aborting with `[DME FFI TRAP]` if foreign C memory is passed to DME or vice versa. See [Ch. 4.3 — C FFI & Audit](#guide/c-ffi-and-audit) for RAII FFI wrappers (`CAllocBuf`, `DmeRawBuf`, `ForeignHandle`)."
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 3.4.5 Zero-Allocation Hot Loop Patterns
+      // -----------------------------------------------------------------------
+      {
+        id: "zero-alloc-hot-loops",
+        title: "Zero-Allocation Hot Loop Patterns",
+        blocks: [
+          {
+            type: "p",
+            text: "Even outside `no_alloc` modules, combining Demantoid's Layer 1–3 primitives lets your hot loops run at **0 heap allocations per iteration**. Six idiomatic patterns cover nearly every performance-critical inner loop: (1) pre-allocate `String.with_capacity(n)` / `Array.with_capacity(n)` outside the loop and reset with `.clear!`, (2) query `Map[String, V]` with a `StrView` (heterogeneous lookup), (3) keep bounded accumulators on the stack in `FixedArray`, (4) isolate temporary formatted strings in a `region`, (5) chain lazy iterators from `std.col.iter`, and (6) transfer finished buffers in O(1) with `take`:"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "zero_alloc_hot_loops.dm",
+            doctest: true,
+            code: "module ZeroAllocHotLoops\nimport std.col.map\nimport std.col.iter\n\nstruct Batch\n  items: Array[Int64]\nend\n\ndef main -> Int64\n  # 1. Pre-allocate + `.clear!` to reuse heap capacity across iterations (0 reallocs)\n  line_buf = String.with_capacity(64_u64)\n  scratch  = Array[Int64].with_capacity(16_u64)\n\n  # 2. Heterogeneous `Map[String, Int64]` lookup with `StrView` (0 String allocations)\n  routes = Map[String, Int64].new\n  routes.set!(\"/health\".to_string, 200)\n  routes.set!(\"/metrics\".to_string, 200)\n\n  # 3. Stack-only `FixedArray` for bounded hot-loop accumulators\n  counts: FixedArray[Int64, 4] = FixedArray.filled(0)\n\n  for i in 0...3\n    line_buf.clear!\n    line_buf << \"/health\"\n    view: StrView = line_buf\n    status = routes.get(view) ?? 404\n    assert status == 200\n\n    scratch.clear!\n    scratch.push!(i + 1)\n    scratch.push!((i + 1) * 10)\n    counts[i] = scratch[0] + scratch[1]\n\n    # 4. Lexical `region` for phase-scoped scratch strings (O(1) bump + O(1) bulk free)\n    region do |arena|\n      tag = arena.alloc_string(\"iter_#{i}\")\n      assert tag.size > 0\n    end\n  end\n\n  # 5. Lazy iterator (`std.col.iter.TakeIter`): 0 intermediate `Array` allocations\n  taken = iter.TakeIter[iter.RangeIter, Int64].from_iter(iter.range_iter(1, 10), 5)\n  total = 0\n  while Some(x) = taken.next!\n    total += x\n  end\n  assert total == 15\n\n  # 6. `take` moves `Array[Int64]` in O(1) instead of O(N) deep-cloning\n  batch = Batch.new(items: take scratch)\n  assert batch.items.size == 2_u64 && counts[2] == 33\n  puts \"hot_loop ok: total=#{total} batch=#{batch.items.size}\"\n  0\nend"
           }
         ]
       }

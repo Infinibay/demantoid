@@ -323,7 +323,7 @@ impl Checker {
                             .and_then(|m| {
                                 self.module_pub_fns
                                     .get(&(m.clone(), field.to_string()))
-                                    .map(|sig| (sig.ret.clone(), Some(sig.clone())))
+                                    .map(|sig| (sig.effective_ret(), Some(sig.clone())))
                                     .or_else(|| {
                                         self.module_pub_consts
                                             .get(&(m, field.to_string()))
@@ -348,7 +348,7 @@ impl Checker {
                             .or_else(|| {
                                 self.methods
                                     .get(&(bname.clone(), field.to_string()))
-                                    .map(|sig| (sig.ret.clone(), Some(sig.clone())))
+                                    .map(|sig| (sig.effective_ret(), Some(sig.clone())))
                             })
                             .or_else(|| self.resolve_constructor_type(base, field).map(|t| (t, None)))
                     }
@@ -368,7 +368,7 @@ impl Checker {
                 if !env.contains_key(root) {
                     if let Some(m) = self.import_aliases.get(&dotted).cloned() {
                         if let Some(sig) = self.module_pub_fns.get(&(m.clone(), field.to_string())) {
-                            let ty = sig.ret.clone();
+                            let ty = sig.effective_ret();
                             let origin = if ty.is_copy() || ty.is_view() {
                                 Origin::StaticLit
                             } else {
@@ -420,7 +420,7 @@ impl Checker {
                         let static_ty = self
                             .methods
                             .get(&(bname.to_string(), field.to_string()))
-                            .map(|sig| (sig.ret.clone(), Some(sig.clone())))
+                            .map(|sig| (sig.effective_ret(), Some(sig.clone())))
                             .or_else(|| {
                                 self.resolve_constructor_type(base, field).map(|t| (t, None))
                             });
@@ -443,7 +443,7 @@ impl Checker {
                         let static_ty = self
                             .methods
                             .get(&(bname.to_string(), field.to_string()))
-                            .map(|sig| (sig.ret.clone(), Some(sig.clone())))
+                            .map(|sig| (sig.effective_ret(), Some(sig.clone())))
                             .or_else(|| {
                                 self.resolve_constructor_type(base, field).map(|t| (t, None))
                             });
@@ -529,7 +529,7 @@ impl Checker {
                 .or_else(|| {
                     self.methods.get(&(name.clone(), field.to_string())).map(|s| {
                         resolved_sig = Some(s.clone());
-                        s.ret.clone()
+                        s.effective_ret()
                     })
                 })
                 .unwrap_or(Ty::Unknown),
@@ -578,7 +578,7 @@ impl Checker {
                         .get(&("Map".to_string(), field.to_string()))
                         .map(|s| {
                             resolved_sig = Some(s.clone());
-                            s.ret.clone()
+                            s.effective_ret()
                         })
                         .unwrap_or(Ty::Unknown),
                 }
@@ -697,7 +697,7 @@ impl Checker {
                         .get(&(tn.to_string(), field.to_string()))
                         .map(|s| {
                             resolved_sig = Some(s.clone());
-                            s.ret.clone()
+                            s.effective_ret()
                         })
                         .unwrap_or(Ty::Unknown)
                 }
@@ -788,7 +788,7 @@ impl Checker {
                         .get(&(tn.to_string(), field.to_string()))
                         .map(|s| {
                             resolved_sig = Some(s.clone());
-                            s.ret.clone()
+                            s.effective_ret()
                         })
                         .unwrap_or(Ty::Unknown)
                 }
@@ -798,7 +798,7 @@ impl Checker {
                 .get(&("Bool".to_string(), field.to_string()))
                 .map(|s| {
                     resolved_sig = Some(s.clone());
-                    s.ret.clone()
+                    s.effective_ret()
                 })
                 .unwrap_or(Ty::Unknown),
             Ty::Char => self
@@ -806,7 +806,7 @@ impl Checker {
                 .get(&("Char".to_string(), field.to_string()))
                 .map(|s| {
                     resolved_sig = Some(s.clone());
-                    s.ret.clone()
+                    s.effective_ret()
                 })
                 .unwrap_or(Ty::Unknown),
             Ty::String | Ty::Str => match field {
@@ -943,7 +943,7 @@ impl Checker {
                         .or_else(|| self.methods.get(&("Str".to_string(), field.to_string())))
                         .map(|s| {
                             resolved_sig = Some(s.clone());
-                            s.ret.clone()
+                            s.effective_ret()
                         })
                         .unwrap_or(Ty::Unknown)
                 }
