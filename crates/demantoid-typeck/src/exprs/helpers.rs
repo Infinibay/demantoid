@@ -44,6 +44,7 @@ impl Checker {
                 Some(Ty::Map(Box::new(first_ty), Box::new(second_ty)))
             }
             "Pool" => Some(Ty::Pool(Box::new(first_ty))),
+            "Shared" => Some(Ty::Shared(Box::new(first_ty))),
             "FixedArray" => {
                 let len = type_args.get(1).and_then(|a| match a {
                     TypeArg::ConstExpr(Expr {
@@ -152,7 +153,11 @@ impl Checker {
                 visiting.remove(name);
                 res
             }
-            Ty::Option(inner) | Ty::Array(inner) | Ty::FixedArray(inner, _) | Ty::Pool(inner) => {
+            Ty::Option(inner)
+            | Ty::Array(inner)
+            | Ty::FixedArray(inner, _)
+            | Ty::Pool(inner)
+            | Ty::Shared(inner) => {
                 self.contains_custom_drop_inner(inner, visiting)
             }
             Ty::Result(ok, err) => {
@@ -417,7 +422,7 @@ impl Checker {
             return true;
         }
         match ty.base_ty() {
-            Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) => true,
+            Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) | Ty::Shared(_) => true,
             Ty::Option(inner) => self.is_droppable_ty_inner(inner, visiting),
             Ty::Result(ok, err) => {
                 self.is_droppable_ty_inner(ok, visiting)

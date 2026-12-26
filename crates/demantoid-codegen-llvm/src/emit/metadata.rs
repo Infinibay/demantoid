@@ -100,6 +100,146 @@ impl LlvmCodegen {
         self.extra_decls.insert(decl.to_string());
     }
 
+    // ==================== DWARF Debug Info (`!DICompileUnit`, `!DISubprogram`, `!DILocation`) ====================
+
+    fn escape_di_str(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    pub(crate) fn span_line_col(&self, span: Span) -> (u32, u32) {
+        let off = span.start;
+        if self.source_line_starts.len() <= 1 {
+            return (1, 1);
+        }
+        let line_idx = match self.source_line_starts.binary_search(&off) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = self.source_line_starts[line_idx];
+        let line = (line_idx + 1) as u32;
+        let col = (off.saturating_sub(line_start) + 1) as u32;
+        (line, col)
+    }
+
+    pub(crate) fn ensure_dwarf_cu(&mut self) -> (usize, usize, usize) {
+        if let (Some(cu), Some(fi), Some(st)) = (self.di_cu_id, self.di_file_id, self.di_subr_ty_id)
+        {
+            return (cu, fi, st);
+        }
+        let (filename, directory) = if let Some(ref p) = self.opts.source_file {
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("main.dm")
+                .to_string();
+            let dir = p
+                .parent()
+                .and_then(|d| {
+                    if d.as_os_str().is_empty() {
+                        std::env::current_dir().ok()
+                    } else {
+                        d.canonicalize().ok().or_else(|| Some(d.to_path_buf()))
+                    }
+                })
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".to_string());
+            (fname, dir)
+        } else {
+            let dir = std::env::current_dir()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_string());
+            ("main.dm".to_string(), dir)
+        };
+
+        let file_id = self.next_md_id;
+        self.next_md_id += 1;
+        let cu_id = self.next_md_id;
+        self.next_md_id += 1;
+        let empty_types_id = self.next_md_id;
+        self.next_md_id += 1;
+        let subr_ty_id = self.next_md_id;
+        self.next_md_id += 1;
+
+        let is_opt = self.opts.opt_level != OptLevel::O0;
+        self.di_md_nodes.push(format!(
+            "!{file_id} = !DIFile(filename: \"{}\", directory: \"{}\")",
+            Self::escape_di_str(&filename),
+            Self::escape_di_str(&directory)
+        ));
+        self.di_md_nodes.push(format!(
+            "!{cu_id} = distinct !DICompileUnit(language: DW_LANG_C99, file: !{file_id}, producer: \"Demantoid Compiler (dm)\", isOptimized: {is_opt}, runtimeVersion: 0, emissionKind: FullDebug)"
+        ));
+        self.di_md_nodes.push(format!("!{empty_types_id} = !{{null}}"));
+        self.di_md_nodes.push(format!(
+            "!{subr_ty_id} = !DISubroutineType(types: !{empty_types_id})"
+        ));
+
+        self.di_file_id = Some(file_id);
+        self.di_cu_id = Some(cu_id);
+        self.di_subr_ty_id = Some(subr_ty_id);
+        (cu_id, file_id, subr_ty_id)
+    }
+
+    pub(crate) fn create_di_subprogram(
+        &mut self,
+        dm_name: &str,
+        llvm_name: &str,
+        line: u32,
+    ) -> usize {
+        let (cu_id, file_id, subr_ty_id) = self.ensure_dwarf_cu();
+        let sp_id = self.next_md_id;
+        self.next_md_id += 1;
+        let eff_line = line.max(1);
+        self.di_md_nodes.push(format!(
+            "!{sp_id} = distinct !DISubprogram(name: \"{}\", linkageName: \"{}\", scope: !{file_id}, file: !{file_id}, line: {eff_line}, type: !{subr_ty_id}, scopeLine: {eff_line}, spFlags: DISPFlagDefinition, unit: !{cu_id})",
+            Self::escape_di_str(dm_name),
+            Self::escape_di_str(llvm_name),
+        ));
+        sp_id
+    }
+
+    pub(crate) fn get_or_create_di_loc(&mut self, sp_id: usize, line: u32, col: u32) -> usize {
+        let eff_line = line.max(1);
+        let key = (sp_id, eff_line, col);
+        if let Some(&id) = self.di_loc_cache.get(&key) {
+            return id;
+        }
+        let id = self.next_md_id;
+        self.next_md_id += 1;
+        self.di_md_nodes.push(format!(
+            "!{id} = !DILocation(line: {eff_line}, column: {col}, scope: !{sp_id})"
+        ));
+        self.di_loc_cache.insert(key, id);
+        id
+    }
+
+    pub(crate) fn stamp_ir_slice_with_dbg(&mut self, start_idx: usize, loc_id: usize) {
+        if start_idx >= self.body_ir.len() {
+            return;
+        }
+        let slice = &self.body_ir[start_idx..];
+        let mut out = String::with_capacity(slice.len() + 256);
+        for line in slice.split_inclusive('\n') {
+            let trimmed_nl = line.trim_end_matches('\n');
+            let should_stamp = trimmed_nl.starts_with("  ")
+                && !trimmed_nl.starts_with("    ")
+                && !trimmed_nl.starts_with("  ;")
+                && !trimmed_nl.starts_with("  ]")
+                && !trimmed_nl.ends_with('[')
+                && !trimmed_nl.contains("!dbg");
+            if should_stamp {
+                out.push_str(trimmed_nl);
+                let _ = write!(out, ", !dbg !{loc_id}");
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else {
+                out.push_str(line);
+            }
+        }
+        self.body_ir.replace_range(start_idx.., &out);
+    }
+
     pub(crate) fn nontemporal_md(&mut self) -> usize {
         if let Some(id) = self.nontemporal_md_id {
             return id;

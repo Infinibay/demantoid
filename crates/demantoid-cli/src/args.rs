@@ -103,6 +103,7 @@ pub(crate) struct OptOverrides {
     pgo_use: Option<PathBuf>,
     emit_relocs: bool,
     rt_lto: bool,
+    debug_info: Option<bool>,
 }
 
 impl OptOverrides {
@@ -116,6 +117,11 @@ impl OptOverrides {
         match cur {
             "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Ofast" => {
                 self.opt_level = OptLevel::from_str(cur);
+                *i += 1;
+                return Ok(true);
+            }
+            "-g" | "--debug" => {
+                self.debug_info = Some(true);
                 *i += 1;
                 return Ok(true);
             }
@@ -336,6 +342,9 @@ impl OptOverrides {
         }
         if let Some(ap) = self.alloc_profile {
             opts.alloc_profile = ap;
+        }
+        if let Some(di) = self.debug_info {
+            opts.debug_info = di;
         }
         opts.emit_opt_report = self.emit_opt_report;
         opts.link_libs = link_libs;

@@ -2140,6 +2140,98 @@ impl LlvmCodegen {
             }
         }
 
+        // 5b. Shared[T] methods (immutable ARC)
+        if let CgTy::DmShared(elem_ty) = bval.ty.clone() {
+            match field {
+                "get" => {
+                    let payload_ptr = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {payload_ptr} = call ptr @dm_shared_get_ptr(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    if self.is_droppable(&elem_ty) {
+                        if elem_ty.is_aggregate() {
+                            let out = self.alloc_agg(&elem_ty);
+                            self.emit_clone_into_ptr(&out.reg, &payload_ptr, &elem_ty);
+                            return out;
+                        } else {
+                            let slot = self.fresh_tmp();
+                            let ll = elem_ty.llvm_name(self.opts.target);
+                            writeln!(self.entry_allocas, "  {slot} = alloca {ll}").unwrap();
+                            self.emit_clone_into_ptr(&slot, &payload_ptr, &elem_ty);
+                            let loaded = self.fresh_tmp();
+                            writeln!(self.body_ir, "  {loaded} = load {ll}, ptr {slot}").unwrap();
+                            return Val {
+                                reg: loaded,
+                                ty: *elem_ty,
+                            };
+                        }
+                    } else if elem_ty.is_aggregate() {
+                        let out = self.alloc_agg(&elem_ty);
+                        self.emit_memcpy(&out.reg, &payload_ptr, &elem_ty);
+                        return out;
+                    } else if matches!(elem_ty.as_ref(), CgTy::Void) {
+                        return Val {
+                            reg: "0".to_string(),
+                            ty: CgTy::Void,
+                        };
+                    } else {
+                        let ll = elem_ty.llvm_name(self.opts.target);
+                        let loaded = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {loaded} = load {ll}, ptr {payload_ptr}")
+                            .unwrap();
+                        return Val {
+                            reg: loaded,
+                            ty: *elem_ty,
+                        };
+                    }
+                }
+                "clone" => {
+                    let r = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {r} = call ptr @dm_shared_retain(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: r,
+                        ty: CgTy::DmShared(elem_ty),
+                    };
+                }
+                "strong_count" => {
+                    let c = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {c} = call i64 @dm_shared_strong_count(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: c,
+                        ty: CgTy::I64,
+                    };
+                }
+                "ptr_eq?" if !args.is_empty() => {
+                    let other = self.emit_expr(&args[0].value, fctx);
+                    let eq = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {eq} = call i1 @dm_shared_ptr_eq(ptr {}, ptr {})",
+                        bval.reg, other.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: eq,
+                        ty: CgTy::I1,
+                    };
+                }
+                _ => {}
+            }
+        }
+
         // 6. Pool[T] methods
         if let CgTy::DmPool(elem_ty) = bval.ty.clone() {
             let sz = self.opts.target.size_ty();

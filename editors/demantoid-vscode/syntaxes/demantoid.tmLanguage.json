@@ -139,7 +139,7 @@
         },
         {
           "name": "constant.numeric.float.demantoid",
-          "match": "\\b([0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?)(_?f(?:32|64))?\\b",
+          "match": "\\b([0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?)(_?(?:f(?:4|4e2m1|8|8e4m3|8e5m2|16|32|64)|bf16))?\\b",
           "captures": {
             "1": { "name": "constant.numeric.float.demantoid" },
             "2": { "name": "storage.type.numeric.suffix.demantoid" }
@@ -165,11 +165,18 @@
           }
         },
         {
-          "match": "\\b(view)\\s+(struct)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "match": "\\b(view|bitfield)\\s+(struct)\\s+([A-Z][a-zA-Z0-9_]*)",
           "captures": {
             "1": { "name": "storage.modifier.view.demantoid" },
             "2": { "name": "keyword.declaration.struct.demantoid" },
             "3": { "name": "entity.name.type.struct.demantoid" }
+          }
+        },
+        {
+          "match": "\\b(factory)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.factory.demantoid" },
+            "2": { "name": "entity.name.type.struct.demantoid" }
           }
         },
         {
@@ -227,7 +234,7 @@
       "patterns": [
         {
           "name": "storage.modifier.verification.demantoid",
-          "match": "\\b(verified|total|pure|spec|trusted|no_alloc)\\b"
+          "match": "\\b(verified|total|pure|spec|trusted|no_alloc|freestanding|async|gpu|kernel|safe)\\b"
         },
         {
           "name": "keyword.control.verification.demantoid",
@@ -235,15 +242,15 @@
         },
         {
           "name": "support.function.verification.demantoid",
-          "match": "\\b(old)\\b"
+          "match": "\\b(old|global_asm|asm)\\b"
         },
         {
           "name": "keyword.other.ffi.demantoid",
-          "match": "\\b(extern_spec|as)\\b"
+          "match": "\\b(extern_spec|as|borrows|borrows_mut|borrows_static|consumes|out_owned|returns_owned)\\b"
         },
         {
           "name": "keyword.other.ffi.link.demantoid",
-          "match": "\\b(link)(?=\\s*:)"
+          "match": "\\b(link|allocator|sandbox)(?=\\s*:)"
         },
         {
           "name": "entity.other.attribute-name.verification.demantoid",
@@ -255,19 +262,19 @@
       "patterns": [
         {
           "name": "keyword.control.demantoid",
-          "match": "\\b(if|elsif|else|then|unless|while|match|when|return|break|next|do|end|try|or|defer|region|task_scope)\\b"
+          "match": "\\b(if|elsif|else|then|unless|while|for|match|case|when|return|break|next|do|end|try|or|defer|region|task_scope|io_scope|dispatch|saturating|fast_math|with|await)\\b"
         },
         {
           "name": "keyword.other.demantoid",
-          "match": "\\b(module|import|using|impl|for|via|delegate|to|extend|where)\\b"
+          "match": "\\b(module|import|using|impl|for|via|delegate|to|extend|where|factory|transient|sequence|after_build)\\b"
         },
         {
           "name": "storage.modifier.demantoid",
-          "match": "\\b(pub|mut|take|uses|view|any|const|type|def|struct|enum|trait)\\b"
+          "match": "\\b(pub|mut|take|uses|view|bitfield|static|any|const|type|def|struct|enum|trait)\\b"
         },
         {
           "name": "variable.language.self.demantoid",
-          "match": "\\bself\\b"
+          "match": "\\b(self|it)\\b"
         },
         {
           "name": "support.type.self.demantoid",
@@ -275,7 +282,7 @@
         },
         {
           "name": "support.function.builtin.demantoid",
-          "match": "\\b(assert|puts|eputs|print|eprint|spawn_detached)\\b"
+          "match": "\\b(assert|puts|eputs|print|eprint|spawn_detached|describe|context|xit|pending|before_each|after_each|before_all|after_all|expect|expect_snapshot!|allow|expect_call|expect_no_call|spy|mock|with_mocks|in_order)\\b"
         }
       ]
     },
@@ -319,7 +326,7 @@
         },
         {
           "name": "support.type.primitive.demantoid",
-          "match": "\\b(Bool|Char|Int|Int8|Int16|Int32|Int64|Int128|UInt8|UInt16|UInt32|UInt64|UInt128|ISize|USize|Size|Float16|BFloat16|Float32|Float64|String|StrView|Bytes|ByteSlice|Slice|Array|FixedArray|Hash|Pool|Handle|Shared|Ref|Arena|Channel|Path|CStr|RawPtr|Ptr|MmioReg|MmioReadReg|Seq|Drop|Copy|Ffi)\\b"
+          "match": "\\b(Bool|Char|Int|Int8|Int16|Int32|Int64|Int128|UInt8|UInt16|UInt32|UInt64|UInt128|ISize|USize|Size|Float16|BFloat16|Float8E4M3|Float8E5M2|Float4E2M1|Float4x2|F8E4M3|F8E5M2|F4E2M1|FP8|FP4|FP4x2|Float32|Float64|Never|String|StrView|Bytes|ByteSlice|Slice|GpuSlice|GpuBufF32|GpuBufI32|Vec|Array|FixedArray|Map|Set|Deque|BinaryHeap|LruCache|BitVec|UnionFind|Hash|Pool|Handle|Shared|Task|Locked|Ref|Arena|Channel|Path|CStr|RawPtr|Ptr|MmioReg|MmioReg32|MmioReg64|MmioReadReg|Seq|Drop|Copy|Ffi|Factory|AtomicI64|AtomicU64|AtomicU128|AtomicBool)\\b"
         },
         {
           "name": "constant.other.caps.demantoid",
@@ -378,7 +385,7 @@
         },
         {
           "name": "keyword.operator.optional.demantoid",
-          "match": "\\?\\?|\\?\\.|&\\."
+          "match": "\\?\\?=|\\?\\?|\\?\\.|&\\.|\\|>"
         },
         {
           "name": "keyword.operator.range.demantoid",

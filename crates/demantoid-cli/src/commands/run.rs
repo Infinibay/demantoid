@@ -8,7 +8,7 @@ use demantoid_verify::{verify_program, VerifyOptions};
 
 use crate::args::{try_parse_bench_flag, OptOverrides};
 use crate::cache::{cache_bin_path, compute_build_key, store_cached_binary};
-use crate::manifest::discover_manifest;
+use crate::manifest::{discover_manifest, ensure_git_deps};
 use crate::util::{cli_error, make_unique_temp_bin, nonzero_exit_code, render_errors, CliTempFile};
 
 pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
@@ -131,6 +131,12 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
         return ExitCode::FAILURE;
     };
     if let Some(ref m) = manifest {
+        if !m.git_deps.is_empty() {
+            if let Err(e) = ensure_git_deps(m, false) {
+                cli_error("C0002", &format!("failed to resolve git dependencies: {e}"), None);
+                return ExitCode::FAILURE;
+            }
+        }
         for lib in &m.link_libs {
             if !link_libs.contains(lib) {
                 link_libs.push(lib.clone());
@@ -190,7 +196,7 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
         }
     }
 
-    let opts = opt_overrides.to_codegen_options(
+    let mut opts = opt_overrides.to_codegen_options(
         OptLevel::O1,
         host_target,
         verified_gate,
@@ -198,6 +204,7 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
         link_dirs,
         c_sources,
     );
+    opts.source_file = Some(PathBuf::from(&path));
 
     // Fast incremental path: reuse cached native binary from `.dm-cache/` when unchanged
     let cache_root = manifest

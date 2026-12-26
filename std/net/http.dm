@@ -24,6 +24,7 @@ import std.crypto.encoding
 import std.crypto.rand
 import std.net
 import std.net.tls
+import std.crypto.tls
 import std.net.url
 import std.sync.atomic
 
@@ -4226,7 +4227,7 @@ end
 
 def https_worker_loop(
     listen_fd: Int32,
-    shared_ctx: RawPtr,
+    shared_cfg: Shared[NativeTlsServerConfig],
     handshake_timeout_ms: Int64,
     router: HttpRouter,
     cfg: HttpServerConfig,
@@ -4243,9 +4244,7 @@ def https_worker_loop(
         end
         break
     end
-    tls_res = trusted(reason: "shared_ctx is borrowed from live HttpsServer::acceptor outliving this task_scope worker") do
-      TlsAcceptor.accept_fd_shared(shared_ctx, handshake_timeout_ms, cfd)
-    end
+    tls_res = TlsAcceptor.accept_fd_shared(shared_cfg.clone, handshake_timeout_ms, cfd)
     match tls_res
       when Err(_) then
         next
@@ -4269,7 +4268,7 @@ end
 def run_https_workers_rec(
     workers: Int64,
     listen_fd: Int32,
-    shared_ctx: RawPtr,
+    shared_cfg: Shared[NativeTlsServerConfig],
     handshake_timeout_ms: Int64,
     router: HttpRouter,
     cfg: HttpServerConfig,
@@ -4277,12 +4276,12 @@ def run_https_workers_rec(
     max_requests: Int64
   ) -> Int64
   if workers <= 1
-    return https_worker_loop(listen_fd, shared_ctx, handshake_timeout_ms, router, cfg, served, max_requests)
+    return https_worker_loop(listen_fd, shared_cfg.clone, handshake_timeout_ms, router, cfg, served, max_requests)
   end
   half = workers / 2
   task_scope do |s|
-    left = s.spawn { run_https_workers_rec(half, listen_fd, shared_ctx, handshake_timeout_ms, router, cfg, served, max_requests) }
-    right = run_https_workers_rec(workers - half, listen_fd, shared_ctx, handshake_timeout_ms, router, cfg, served, max_requests)
+    left = s.spawn { run_https_workers_rec(half, listen_fd, shared_cfg.clone, handshake_timeout_ms, router, cfg, served, max_requests) }
+    right = run_https_workers_rec(workers - half, listen_fd, shared_cfg.clone, handshake_timeout_ms, router, cfg, served, max_requests)
     left.join + right
   end
 end
@@ -4625,10 +4624,8 @@ impl HttpsServer
     end
     configure_listener_poll!(@listener.fd, 100)
     served = AtomicI64.new(0)
-    raw_ctx = trusted(reason: "@acceptor stays alive for the entire duration of run_https_workers_rec") do
-      @acceptor.raw_ctx
-    end
-    _ = run_https_workers_rec(w, @listener.fd, raw_ctx, @handshake_timeout_ms, router, @config, served, max_requests)
+    shared_cfg = @acceptor.shared_config
+    _ = run_https_workers_rec(w, @listener.fd, shared_cfg, @handshake_timeout_ms, router, @config, served, max_requests)
     Ok(served.load)
   end
 

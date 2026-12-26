@@ -49,6 +49,7 @@ pub struct CodegenOptions {
     pub c_sources: Vec<PathBuf>,
     pub freestanding: bool,
     pub linker_script: Option<PathBuf>,
+    pub source_file: Option<PathBuf>,
 }
 
 impl CodegenOptions {
@@ -79,6 +80,7 @@ impl CodegenOptions {
             c_sources: Vec::new(),
             freestanding: spec.is_bare_metal(),
             linker_script: None,
+            source_file: None,
         }
     }
 
@@ -164,6 +166,7 @@ pub fn compile_to_native_full(
         auto_libs,
         freestanding: is_freestanding,
         linker_script: opts.linker_script.clone(),
+        debug_info: opts.debug_info,
     };
 
     pipeline::run_llvm_pipeline(&raw_ir, &opts.to_opt_config(), &link_cfg, emit, &mut stats)?;
@@ -285,6 +288,12 @@ pub(crate) struct LlvmCodegen {
     pub(crate) entry_allocas: String,
     pub(crate) str_cache: HashMap<String, (String, usize)>,
     pub(crate) loop_md_nodes: Vec<String>,
+    pub(crate) di_cu_id: Option<usize>,
+    pub(crate) di_file_id: Option<usize>,
+    pub(crate) di_subr_ty_id: Option<usize>,
+    pub(crate) di_loc_cache: HashMap<(usize, u32, u32), usize>,
+    pub(crate) di_md_nodes: Vec<String>,
+    pub(crate) source_line_starts: Vec<usize>,
     pub(crate) next_md_id: usize,
     pub(crate) str_counter: usize,
     pub(crate) tmp_counter: usize,
@@ -311,6 +320,7 @@ pub(crate) struct LlvmCodegen {
     pub(crate) mock_helper_counter: usize,
     pub(crate) mock_clone_fns: HashMap<String, String>,
     pub(crate) mock_drop_fns: HashMap<String, String>,
+    pub(crate) shared_drop_fns: HashMap<String, String>,
     pub(crate) mock_eq_fns: HashMap<String, String>,
     pub(crate) errors: Vec<Diagnostic>,
 }
@@ -399,6 +409,21 @@ impl LlvmCodegen {
         all_modules.push((main_mod.clone(), false, main_items));
         let is_freestanding =
             checked.freestanding || opts.freestanding || opts.target_spec().is_bare_metal();
+        let source_line_starts = opts
+            .source_file
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|src| {
+                let mut v = vec![0usize];
+                for (idx, b) in src.bytes().enumerate() {
+                    if b == b'\n' {
+                        v.push(idx + 1);
+                    }
+                }
+                v
+            })
+            .unwrap_or_else(|| vec![0usize]);
+
         Self {
             opts,
             analysis,
@@ -455,6 +480,12 @@ impl LlvmCodegen {
             entry_allocas: String::new(),
             str_cache: HashMap::new(),
             loop_md_nodes: Vec::new(),
+            di_cu_id: None,
+            di_file_id: None,
+            di_subr_ty_id: None,
+            di_loc_cache: HashMap::new(),
+            di_md_nodes: Vec::new(),
+            source_line_starts,
             next_md_id: 1,
             str_counter: 0,
             tmp_counter: 0,
@@ -481,6 +512,7 @@ impl LlvmCodegen {
             mock_helper_counter: 0,
             mock_clone_fns: HashMap::new(),
             mock_drop_fns: HashMap::new(),
+            shared_drop_fns: HashMap::new(),
             mock_eq_fns: HashMap::new(),
             errors: Vec::new(),
         }
@@ -578,12 +610,22 @@ impl LlvmCodegen {
         // Emit C `main(argc, argv)` wrapper if Demantoid defines `def main` (hosted mode only)
         if !self.freestanding {
             if let Some(main_meta) = self.fn_metas.get("main").cloned() {
+            let main_dbg_sp = if self.opts.debug_info {
+                Some(self.create_di_subprogram("main", "main", 1))
+            } else {
+                None
+            };
+            let main_dbg_clause = match main_dbg_sp {
+                Some(sp_id) => format!(" !dbg !{sp_id}"),
+                None => String::new(),
+            };
             writeln!(
                 self.body_ir,
-                "\ndefine i32 @main(i32 %argc, ptr %argv) #0 {{"
+                "\ndefine i32 @main(i32 %argc, ptr %argv) #0{main_dbg_clause} {{"
             )
             .unwrap();
             writeln!(self.body_ir, "entry:").unwrap();
+            let main_body_start = self.body_ir.len();
             writeln!(
                 self.body_ir,
                 "  call void @dm_rt_init_args(i32 %argc, ptr %argv)"
@@ -656,6 +698,10 @@ impl LlvmCodegen {
                     }
                     writeln!(self.body_ir, "  ret i32 0").unwrap();
                 }
+            }
+            if let Some(sp_id) = main_dbg_sp {
+                let loc = self.get_or_create_di_loc(sp_id, 1, 1);
+                self.stamp_ir_slice_with_dbg(main_body_start, loc);
             }
             writeln!(self.body_ir, "}}").unwrap();
             }
@@ -784,6 +830,20 @@ impl LlvmCodegen {
         if !self.loop_md_nodes.is_empty() {
             writeln!(full).unwrap();
             for node in &self.loop_md_nodes {
+                writeln!(full, "{node}").unwrap();
+            }
+        }
+        if let Some(cu_id) = self.di_cu_id {
+            let dwarf_ver_id = self.next_md_id;
+            self.next_md_id += 1;
+            let dbg_ver_id = self.next_md_id;
+            self.next_md_id += 1;
+            writeln!(full).unwrap();
+            writeln!(full, "!llvm.dbg.cu = !{{!{cu_id}}}").unwrap();
+            writeln!(full, "!llvm.module.flags = !{{!{dwarf_ver_id}, !{dbg_ver_id}}}").unwrap();
+            writeln!(full, "!{dwarf_ver_id} = !{{i32 7, !\"Dwarf Version\", i32 4}}").unwrap();
+            writeln!(full, "!{dbg_ver_id} = !{{i32 2, !\"Debug Info Version\", i32 3}}").unwrap();
+            for node in &self.di_md_nodes {
                 writeln!(full, "{node}").unwrap();
             }
         }

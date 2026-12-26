@@ -606,6 +606,30 @@ pub def parse_cert_der(der: Bytes) -> Result[X509Cert, CryptoError]
               while gi < gnames.size.to_int
                 if gnames[gi].tag == 0x82_u8 # dNSName [2] IMPLICIT IA5String
                   san_dns.push!(der_str_from_elem(der, gnames[gi]))
+                elsif gnames[gi].tag == 0x87_u8 # iPAddress [7] IMPLICIT OCTET STRING (RFC 5280)
+                  vs = gnames[gi].value_start
+                  vl = gnames[gi].value_len
+                  if vl == 4
+                    b0 = der[vs].to_i64
+                    b1 = der[vs + 1].to_i64
+                    b2 = der[vs + 2].to_i64
+                    b3 = der[vs + 3].to_i64
+                    san_dns.push!("#{b0}.#{b1}.#{b2}.#{b3}")
+                  elsif vl == 16
+                    # Check common ::1 loopback and generic 8-group IPv6
+                    is_loopback = true
+                    zi = 0
+                    while zi < 15
+                      if der[vs + zi] != 0_u8
+                        is_loopback = false
+                        break
+                      end
+                      zi += 1
+                    end
+                    if is_loopback && der[vs + 15] == 1_u8
+                      san_dns.push!("::1")
+                    end
+                  end
                 end
                 gi += 1
               end

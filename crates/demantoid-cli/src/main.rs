@@ -14,6 +14,7 @@ use commands::bench::cmd_bench;
 use commands::build::cmd_build;
 use commands::check::cmd_check;
 use commands::cmd_lsp;
+use commands::deps::{cmd_add, cmd_update};
 use commands::doc::cmd_doc;
 use commands::fix::cmd_fix;
 use commands::fmt::cmd_fmt;
@@ -118,6 +119,8 @@ fn main() -> ExitCode {
             cmd_repl(std_root.as_deref(), rt_path.as_deref())
         }
         "init" => cmd_init(&args[1..]),
+        "add" => cmd_add(&args[1..]),
+        "update" => cmd_update(&args[1..]),
         "test" => {
             let rt_path = resolve_rt();
             cmd_test(&args[1..], std_root.as_deref(), rt_path.as_deref())

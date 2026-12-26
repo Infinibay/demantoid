@@ -40,6 +40,7 @@ pub enum Ty {
     FixedArray(Box<Ty>, Option<usize>),
     Map(Box<Ty>, Box<Ty>),
     Pool(Box<Ty>),
+    Shared(Box<Ty>),
     Handle(Box<Ty>),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
@@ -113,6 +114,7 @@ impl Ty {
             Ty::FixedArray(inner, None) => format!("FixedArray[{}]", inner.display_name()),
             Ty::Map(k, v) => format!("Map[{}, {}]", k.display_name(), v.display_name()),
             Ty::Pool(inner) => format!("Pool[{}]", inner.display_name()),
+            Ty::Shared(inner) => format!("Shared[{}]", inner.display_name()),
             Ty::Handle(inner) => format!("Handle[{}]", inner.display_name()),
             Ty::Option(inner) => format!("Option[{}]", inner.display_name()),
             Ty::Result(ok, err) => format!("Result[{}, {}]", ok.display_name(), err.display_name()),
@@ -155,6 +157,7 @@ impl Ty {
             Ty::Array(inner)
             | Ty::FixedArray(inner, _)
             | Ty::Pool(inner)
+            | Ty::Shared(inner)
             | Ty::Option(inner) => inner.contains_view(),
             Ty::Map(k, v) => k.contains_view() || v.contains_view(),
             Ty::Result(ok, err) => ok.contains_view() || err.contains_view(),
@@ -336,6 +339,7 @@ impl Ty {
             (Ty::Map(_, _), Ty::Struct { name, .. }) if name == "Map" => true,
             (Ty::Struct { name, .. }, Ty::Map(_, _)) if name == "Map" => true,
             (Ty::Pool(a), Ty::Pool(b)) => a.can_coerce_to(b),
+            (Ty::Shared(a), Ty::Shared(b)) => a.can_coerce_to(b),
             (Ty::Handle(a), Ty::Handle(b)) => a.can_coerce_to(b),
             (Ty::Option(a), Ty::Option(b)) => a.can_coerce_to(b),
             (Ty::Result(ok1, e1), Ty::Result(ok2, e2)) => {
@@ -372,6 +376,7 @@ impl Ty {
             Ty::FixedArray(inner, len) => Ty::FixedArray(Box::new(inner.subst(map)), *len),
             Ty::Map(k, v) => Ty::Map(Box::new(k.subst(map)), Box::new(v.subst(map))),
             Ty::Pool(inner) => Ty::Pool(Box::new(inner.subst(map))),
+            Ty::Shared(inner) => Ty::Shared(Box::new(inner.subst(map))),
             Ty::Handle(inner) => Ty::Handle(Box::new(inner.subst(map))),
             Ty::Option(inner) => Ty::Option(Box::new(inner.subst(map))),
             Ty::Result(ok, err) => Ty::Result(Box::new(ok.subst(map)), Box::new(err.subst(map))),

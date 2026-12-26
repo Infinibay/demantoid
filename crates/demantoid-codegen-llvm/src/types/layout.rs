@@ -1017,6 +1017,16 @@ impl LlvmCodegen {
                             .unwrap_or(CgTy::I64);
                         CgTy::DmPool(Box::new(inner))
                     }
+                    "Shared" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.lower_type(t, subst)),
+                                _ => None,
+                            })
+                            .unwrap_or(CgTy::I64);
+                        CgTy::DmShared(Box::new(inner))
+                    }
                     "Handle" => {
                         let inner = args
                             .first()

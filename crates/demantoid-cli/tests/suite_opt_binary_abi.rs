@@ -3659,3 +3659,108 @@ module NoAllocBin
         );
     }
 }
+
+#[test]
+fn opt_87_smart_dead_stripping_eliminates_unused_rt_and_shrinks_binary() {
+    let dir = TestDir::new("smart_gc_sections");
+    let src = r#"
+module MinimalBin
+
+def main -> Int64
+  puts "SMART_GC_OK"
+  0
+end
+"#;
+    let built = build_native_with_dm(&dir, "minimal_gc", src, &["-O3"]);
+    assert_eq!(run_bin(&built.bin).trim(), "SMART_GC_OK");
+
+    let size_bytes = std::fs::metadata(&built.bin)
+        .expect("stat built binary")
+        .len();
+    assert!(
+        size_bytes < 1_500_000,
+        "release binary should be dead-stripped below 1.5 MB, got {} bytes",
+        size_bytes
+    );
+
+    let nm_out = std::process::Command::new("nm")
+        .arg(&built.bin)
+        .output()
+        .expect("run nm");
+    let syms = String::from_utf8_lossy(&nm_out.stdout);
+    for forbidden in [
+        "dm_gpu_launch_kernel",
+        "dm_mock_scope_exit",
+        "dm_proc_run",
+        "dm_net_tcp_connect",
+    ] {
+        assert!(
+            !syms.contains(forbidden),
+            "minimal binary must not pull unused runtime symbol `{forbidden}`"
+        );
+    }
+}
+
+#[test]
+fn opt_88_dwarf_debug_info_emits_source_lines_with_g_and_o0() {
+    let dir = TestDir::new("dwarf_debug_info");
+    let src = r#"module DwarfDemo
+
+def add_twice(a: Int64, b: Int64) -> Int64
+  x = a + b
+  x + b
+end
+
+def main -> Int64
+  res = add_twice(10, 16)
+  puts "DWARF_OK:#{res}"
+  0
+end
+"#;
+    // 1. `-g -O2` emits DWARF IR metadata + preserves `.debug_line` in optimized binary
+    let built = build_native_with_dm(&dir, "dwarf_demo", src, &["-O2", "-g"]);
+    assert_eq!(run_bin(&built.bin).trim(), "DWARF_OK:42");
+    assert!(
+        built.opt_ll.contains("!DICompileUnit("),
+        "expected !DICompileUnit in IR"
+    );
+    assert!(
+        built.opt_ll.contains("!DISubprogram(name: \"main\""),
+        "expected !DISubprogram for main in -O2 -g IR"
+    );
+    assert!(
+        built.opt_ll.contains("!DILocation(line:"),
+        "expected !DILocation in IR"
+    );
+
+    let readelf_out = std::process::Command::new("readelf")
+        .args(["--debug-dump=decodedline"])
+        .arg(&built.bin)
+        .output()
+        .expect("run readelf");
+    assert!(readelf_out.status.success(), "readelf failed");
+    let line_table = String::from_utf8_lossy(&readelf_out.stdout);
+    assert!(
+        line_table.contains("dwarf_demo.dm"),
+        "DWARF decoded line table must reference `dwarf_demo.dm`, got:\n{}",
+        &line_table[..line_table.len().min(1200)]
+    );
+
+    // 2. `-O0` emits DWARF by default (preserving non-inlined `add_twice`)
+    let built_o0 = build_native_with_dm(&dir, "dwarf_demo_o0", src, &["-O0"]);
+    assert_eq!(run_bin(&built_o0.bin).trim(), "DWARF_OK:42");
+    assert!(
+        built_o0.opt_ll.contains("!DISubprogram(name: \"add_twice\""),
+        "expected !DISubprogram for add_twice in -O0 IR"
+    );
+    let readelf_o0 = std::process::Command::new("readelf")
+        .args(["--debug-dump=decodedline"])
+        .arg(&built_o0.bin)
+        .output()
+        .expect("run readelf -O0");
+    let line_table_o0 = String::from_utf8_lossy(&readelf_o0.stdout);
+    assert!(
+        line_table_o0.contains("dwarf_demo_o0.dm"),
+        "-O0 DWARF decoded line table must reference `dwarf_demo_o0.dm`"
+    );
+}

@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "demantoid-ast"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "demantoid-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "demantoid-ast",
  "demantoid-codegen-llvm",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "demantoid-codegen-llvm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "demantoid-ast",
  "demantoid-opt",
@@ -29,14 +29,14 @@ dependencies = [
 
 [[package]]
 name = "demantoid-lexer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "demantoid-ast",
 ]
 
 [[package]]
 name = "demantoid-lsp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "demantoid-ast",
  "demantoid-parser",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "demantoid-opt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "demantoid-ast",
  "demantoid-parser",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "demantoid-parser"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "demantoid-ast",
  "demantoid-lexer",
@@ -63,11 +63,11 @@ dependencies = [
 
 [[package]]
 name = "demantoid-rt"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "demantoid-typeck"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "demantoid-ast",
  "demantoid-parser",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "demantoid-verify"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "demantoid-ast",
  "demantoid-parser",

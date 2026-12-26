@@ -157,7 +157,7 @@ pub(super) fn is_int_ty(ty: &Ty) -> bool {
 
 pub(super) fn is_impure_capability_ty(ty: &Ty) -> bool {
     match ty.base_ty() {
-        Ty::Region | Ty::Pool(_) | Ty::RawPtr | Ty::CStr | Ty::Fn { .. } => true,
+        Ty::Region | Ty::Pool(_) | Ty::Shared(_) | Ty::RawPtr | Ty::CStr | Ty::Fn { .. } => true,
         Ty::Struct { name, .. } => matches!(
             name.as_str(),
             "Clock" | "Env" | "File" | "Ffi" | "Region" | "Arena" | "TaskScope" | "Rng" | "Rand"
@@ -169,7 +169,7 @@ pub(super) fn is_impure_capability_ty(ty: &Ty) -> bool {
 
 pub(super) fn is_droppable_ty(ty: &Ty, index: &SharedIndex<'_>) -> bool {
     match ty.base_ty() {
-        Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) | Ty::Region | Ty::Path => true,
+        Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) | Ty::Shared(_) | Ty::Region | Ty::Path => true,
         Ty::Struct { name, is_view } => !*is_view && index.droppable_types.contains(name),
         Ty::Option(inner) => is_droppable_ty(inner, index),
         Ty::Result(ok, err) => is_droppable_ty(ok, index) || is_droppable_ty(err, index),
@@ -316,6 +316,7 @@ pub(super) fn is_impure_module_or_type(name: &str) -> bool {
     matches!(
         name,
         "Clock"
+            | "Shared"
             | "Env"
             | "File"
             | "Ffi"

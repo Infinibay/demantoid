@@ -392,6 +392,7 @@ pub struct LinkConfig {
     pub auto_libs: Vec<String>,
     pub freestanding: bool,
     pub linker_script: Option<PathBuf>,
+    pub debug_info: bool,
 }
 
 /// Output artifact paths produced by the LLVM pipeline.
@@ -1370,6 +1371,8 @@ pub fn run_llvm_pipeline_with_options(
         let mut llc_cmd = Command::new("llc");
         llc_cmd
             .args(&backend_args)
+            .arg("-function-sections")
+            .arg("-data-sections")
             .arg("-filetype=obj")
             .arg(&codegen_input_path)
             .arg("-o")
@@ -1383,11 +1386,37 @@ pub fn run_llvm_pipeline_with_options(
 
         let mut link_cmd = Command::new("clang");
         link_cmd.arg(format!("--target={}", spec.triple()));
-        if opt_cfg.level == OptLevel::O0 {
+        if opt_cfg.level == OptLevel::O0 || link_cfg.debug_info {
             link_cmd.arg("-g");
         }
         if matches!(spec.os, TargetOs::Linux | TargetOs::Freebsd) && has_lld() {
             link_cmd.arg("-fuse-ld=lld");
+        }
+        // Smart dead-stripping: only link referenced functions/data from user code, std/, and demantoid-rt.
+        match spec.os {
+            TargetOs::Linux | TargetOs::Freebsd => {
+                link_cmd.arg("-Wl,--gc-sections");
+                if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
+                    link_cmd.arg("-Wl,--strip-debug");
+                }
+            }
+            TargetOs::Macos => {
+                link_cmd.arg("-Wl,-dead_strip");
+                if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
+                    link_cmd.arg("-Wl,-S");
+                }
+            }
+            TargetOs::Windows => {
+                if spec.triple().contains("msvc") {
+                    link_cmd.arg("-Wl,/OPT:REF");
+                } else {
+                    link_cmd.arg("-Wl,--gc-sections");
+                    if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
+                        link_cmd.arg("-Wl,--strip-debug");
+                    }
+                }
+            }
+            _ => {}
         }
         for flag in pgo_and_bolt_link_args(
             &pipeline_opts.pgo_mode,
@@ -1490,6 +1519,7 @@ mod tests {
             auto_libs: Vec::new(),
             freestanding: false,
             linker_script: None,
+            debug_info: false,
         }
     }
 

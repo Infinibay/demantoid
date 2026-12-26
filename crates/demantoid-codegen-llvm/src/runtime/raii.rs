@@ -16,6 +16,7 @@ impl LlvmCodegen {
             CgTy::DmString
             | CgTy::DmArray(_)
             | CgTy::DmPool(_)
+            | CgTy::DmShared(_)
             | CgTy::DmRegion => true,
             CgTy::Struct(name) => {
                 if !visiting.insert(name.clone()) {
@@ -219,6 +220,11 @@ impl LlvmCodegen {
             }
             CgTy::DmPool(_) => {
                 writeln!(self.body_ir, "  call void @dm_pool_free(ptr {ptr})").unwrap();
+            }
+            CgTy::DmShared(_) => {
+                let s = self.fresh_tmp();
+                writeln!(self.body_ir, "  {s} = load ptr, ptr {ptr}").unwrap();
+                writeln!(self.body_ir, "  call void @dm_shared_release(ptr {s})").unwrap();
             }
             CgTy::DmRegion => {
                 let r = self.fresh_tmp();
@@ -566,6 +572,13 @@ impl LlvmCodegen {
         match ty {
             CgTy::DmString => {
                 self.emit_string_clone(dst, src);
+            }
+            CgTy::DmShared(_) => {
+                let s = self.fresh_tmp();
+                let r = self.fresh_tmp();
+                writeln!(self.body_ir, "  {s} = load ptr, ptr {src}").unwrap();
+                writeln!(self.body_ir, "  {r} = call ptr @dm_shared_retain(ptr {s})").unwrap();
+                writeln!(self.body_ir, "  store ptr {r}, ptr {dst}").unwrap();
             }
             CgTy::DmArray(elem_ty) => {
                 let (src_data, len) = self.hoist_array_data_and_len(src);

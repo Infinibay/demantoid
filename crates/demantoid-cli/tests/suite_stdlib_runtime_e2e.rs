@@ -4853,3 +4853,372 @@ end
     );
     assert_eq!(out, "ASYNC_METHOD_OK:63");
 }
+
+#[test]
+fn e2e_shared_arc_raii_and_multithreaded() {
+    let out = build_and_run(
+        "shared_arc_mt",
+        r##"module SharedArcTest
+import std.prelude
+import std.sync.atomic
+
+struct Config
+  host: String
+  port: Int64
+end
+
+struct TrackedResource
+  counter: RawPtr
+  id: Int64
+end
+
+impl Drop for TrackedResource
+  def drop!
+    _ = Atomic.fetch_add_i64(@counter, @id)
+  end
+end
+
+def read_port(cfg: Shared[Config]) -> Int64
+  cfg.get.port
+end
+
+def main -> Int64
+  # 1. Scalar Shared[Int64]
+  s1 = Shared.new(42)
+  assert s1.get == 42
+  assert s1.strong_count == 1
+  s2 = s1.clone
+  assert s1.ptr_eq?(s2)
+  assert s1.strong_count == 2
+
+  # 2. Custom Drop inside Shared[T]: must run exactly once when last handle drops
+  drops = AtomicI64.new(0)
+  if true
+    r1 = Shared.new(TrackedResource.new(counter: drops.ptr, id: 77))
+    r2 = r1.clone
+    assert r1.strong_count == 2
+    assert r2.strong_count == 2
+  end
+  assert drops.load == 77
+
+  # 3. Multithreaded sharing across task_scope
+  cfg = Shared.new(Config.new(host: "hyperion.local".to_string, port: 8443))
+  total = task_scope do |scope|
+    t1 = scope.spawn { read_port(cfg) }
+    t2 = scope.spawn { cfg.get.port + cfg.get.host.size }
+    t3 = scope.spawn { read_port(cfg) }
+    t1.join + t2.join + t3.join
+  end
+  assert cfg.strong_count == 1
+  puts "SHARED_OK:#{s1.get}:#{drops.load}:#{total}"
+  0
+end
+"##,
+    );
+    assert_eq!(out, "SHARED_OK:42:77:25343");
+}
+
+#[test]
+fn e2e_shared_negative_no_alloc_and_view_escape() {
+    let dir = TempDirGuard::new("shared_neg");
+    let f1 = dir.path().join("no_alloc.dm");
+    fs::write(
+        &f1,
+        r##"module SharedNoAlloc
+no_alloc
+def main -> Int64
+  s = Shared.new(10)
+  s.get
+end
+"##,
+    )
+    .unwrap();
+    let out1 = Command::new(dm_bin())
+        .arg("check")
+        .arg(&f1)
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert!(!out1.status.success(), "Shared.new must fail in no_alloc");
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        stderr1.contains("N0001"),
+        "expected N0001 in stderr, got:\n{stderr1}"
+    );
+
+    let f2 = dir.path().join("view_escape.dm");
+    fs::write(
+        &f2,
+        r##"module SharedViewEscape
+def wrap(v: StrView) -> Int64
+  s = Shared.new(v)
+  s.strong_count
+end
+"##,
+    )
+    .unwrap();
+    let out2 = Command::new(dm_bin())
+        .arg("check")
+        .arg(&f2)
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert!(
+        !out2.status.success(),
+        "Shared.new(StrView) must fail with M0005"
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("M0005"),
+        "expected M0005 in stderr, got:\n{stderr2}"
+    );
+}
+
+#[test]
+fn e2e_git_versioned_deps_lockfile_add_and_update() {
+    let dir = TempDirGuard::new("git_deps_semver");
+    let lib_repo = dir.path().join("mathlib_repo");
+    fs::create_dir_all(lib_repo.join("src")).unwrap();
+
+    // Helper to run git in lib_repo
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&lib_repo)
+            .env("GIT_AUTHOR_NAME", "Demantoid Test")
+            .env("GIT_AUTHOR_EMAIL", "test@demantoid.dev")
+            .env("GIT_COMMITTER_NAME", "Demantoid Test")
+            .env("GIT_COMMITTER_EMAIL", "test@demantoid.dev")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&["init", "--quiet"]);
+    fs::write(
+        lib_repo.join("src").join("lib.dm"),
+        "module MathLib\npub def magic -> Int64 = 100\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "v0.1.0", "--quiet"]);
+    git(&["tag", "v0.1.0"]);
+
+    // Add a breaking v0.2.0 tag (should NOT be selected by `^0.1.0`)
+    fs::write(
+        lib_repo.join("src").join("lib.dm"),
+        "module MathLib\npub def magic -> Int64 = 999\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "v0.2.0", "--quiet"]);
+    git(&["tag", "v0.2.0"]);
+
+    // Create consumer project
+    let app_dir = dir.path().join("my_app");
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::write(
+        app_dir.join("demantoid.toml"),
+        "[package]\nname = \"my_app\"\nversion = \"0.1.0\"\nentry = \"src/main.dm\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src").join("main.dm"),
+        "module MyApp\nimport mathlib\ndef main -> Int64\n  puts \"MAGIC=#{mathlib.magic}\"\n  0\nend\n",
+    )
+    .unwrap();
+
+    // 1. `dm add mathlib --git <local_repo> --version ^0.1.0`
+    let add_out = Command::new(dm_bin())
+        .args([
+            "add",
+            "mathlib",
+            "--git",
+            lib_repo.to_str().unwrap(),
+            "--version",
+            "^0.1.0",
+        ])
+        .current_dir(&app_dir)
+        .output()
+        .expect("dm add");
+    assert!(
+        add_out.status.success(),
+        "dm add failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&add_out.stdout),
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let lock_src = fs::read_to_string(app_dir.join("demantoid.lock")).expect("demantoid.lock");
+    assert!(lock_src.contains("name = \"mathlib\""), "lockfile:\n{lock_src}");
+    assert!(lock_src.contains("tag = \"v0.1.0\""), "lockfile:\n{lock_src}");
+
+    // 2. `dm run` resolves `import mathlib` from `.dm-cache/deps/` and outputs MAGIC=100
+    let run1 = Command::new(dm_bin())
+        .args(["run"])
+        .current_dir(&app_dir)
+        .output()
+        .expect("dm run");
+    assert!(
+        run1.status.success(),
+        "dm run failed:\nstderr: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "MAGIC=100");
+
+    // 3. Publish compatible patch tag `v0.1.2` on v0.1.0 branch and run `dm update`
+    git(&["checkout", "-q", "v0.1.0"]);
+    fs::write(
+        lib_repo.join("src").join("lib.dm"),
+        "module MathLib\npub def magic -> Int64 = 102\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "v0.1.2", "--quiet"]);
+    git(&["tag", "v0.1.2"]);
+
+    let upd = Command::new(dm_bin())
+        .args(["update"])
+        .current_dir(&app_dir)
+        .output()
+        .expect("dm update");
+    assert!(
+        upd.status.success(),
+        "dm update failed:\nstderr: {}",
+        String::from_utf8_lossy(&upd.stderr)
+    );
+    let lock_src2 = fs::read_to_string(app_dir.join("demantoid.lock")).expect("demantoid.lock 2");
+    assert!(lock_src2.contains("tag = \"v0.1.2\""), "lockfile2:\n{lock_src2}");
+
+    // 4. `dm run` invalidates cache automatically and outputs MAGIC=102
+    let run2 = Command::new(dm_bin())
+        .args(["run"])
+        .current_dir(&app_dir)
+        .output()
+        .expect("dm run 2");
+    assert!(
+        run2.status.success(),
+        "dm run 2 failed:\nstderr: {}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "MAGIC=102");
+}
+
+#[test]
+fn e2e_io_scope_reactor_fibers_interleaving_timers_and_loopback_tcp() {
+    let out = build_and_run(
+        "io_scope_reactor_fibers",
+        r##"module IoScopeReactorTest
+import std.prelude
+import std.net
+import std.os.time
+import std.sync.atomic
+import std.sync.thread
+import std.sync.reactor
+
+async def timed_worker(ms: Int64, val: Int64) -> Int64
+  reactor.io_sleep_ms!(ms)
+  val
+end
+
+def main -> Int64
+  main_tid = thread.current_id
+
+  # 1. True cooperative interleaving on a SINGLE OS thread (impossible if inline/synchronous!)
+  step = AtomicI64.new(0)
+  seq = AtomicI64.new(0)
+  interleaved = io_scope do |io|
+    fa = io.spawn do
+      assert thread.current_id == main_tid
+      # Step 1 -> A runs first
+      s1 = seq.fetch_add!(1)
+      reactor.io_yield!
+      # After yield, B must have incremented step to 1!
+      b_ran = step.load
+      s2 = seq.fetch_add!(10)
+      b_ran + (s1 - s1) + (s2 - s2)
+    end
+    fb = io.spawn do
+      assert thread.current_id == main_tid
+      p1 = step.fetch_add!(1)
+      reactor.io_yield!
+      p2 = seq.fetch_add!(100)
+      1 + (p1 - p1) + (p2 - p2)
+    end
+    fa.await + fb.await
+  end
+  assert interleaved == 2
+  assert seq.load == 111
+
+  # 2. Concurrent timers via reactor: 4 x 40ms tasks must finish well under 150ms (parallel!)
+  t0 = Clock.monotonic_ns
+  timer_sum = io_scope do |io|
+    t1 = timed_worker(40, 10)
+    t2 = timed_worker(40, 20)
+    t3 = timed_worker(40, 30)
+    t4 = timed_worker(40, 40)
+    t1.await + t2.await + t3.await + t4.await
+  end
+  elapsed_ms = (Clock.monotonic_ns - t0) / 1_000_000
+  assert timer_sum == 100
+  assert elapsed_ms < 145
+
+  # 3. Single-threaded loopback TCP server + client multiplexed via poll(2) inside io_scope!
+  listener = TcpListener.bind("127.0.0.1", 0) or return 1
+  nb0 = listener.set_nonblocking!(true)
+  assert nb0.ok?
+  port = listener.local_port or return 2
+  lfd = listener.fd
+
+  tcp_ok = io_scope do |io|
+    srv = io.spawn do
+      assert thread.current_id == main_tid
+      ready = reactor.io_wait_readable!(lfd, 2000)
+      assert ready
+      (conn, _peer) = listener.accept! or return 0
+      nb1 = conn.set_nonblocking!(true)
+      assert nb1.ok?
+      cfd = conn.fd
+      assert reactor.io_wait_readable!(cfd, 2000)
+      buf = Array[UInt8].new
+      n = conn.read!(mut buf, 16) or return 0
+      assert n == 4
+      assert reactor.io_wait_writable!(cfd, 2000)
+      w1 = conn.write_all!("PONG".as_bytes) or return 0
+      conn.close!
+      1
+    end
+    cli = io.spawn do
+      assert thread.current_id == main_tid
+      # Yield once so server registers on poll(2) before client connects
+      reactor.io_yield!
+      sock = TcpStream.connect("127.0.0.1", port) or return 0
+      nb2 = sock.set_nonblocking!(true)
+      assert nb2.ok?
+      sfd = sock.fd
+      assert reactor.io_wait_writable!(sfd, 2000)
+      w2 = sock.write_all!("PING".as_bytes) or return 0
+      assert reactor.io_wait_readable!(sfd, 2000)
+      rbuf = Array[UInt8].new
+      rn = sock.read!(mut rbuf, 16) or return 0
+      sock.close!
+      if rn == 4 && rbuf[0] == 80_u8 && rbuf[1] == 79_u8 && rbuf[2] == 78_u8 && rbuf[3] == 71_u8
+        1
+      else
+        0
+      end
+    end
+    srv.await + cli.await
+  end
+  listener.close!
+  assert tcp_ok == 2
+
+  puts "IO_REACTOR_OK:#{seq.load}:#{timer_sum}:#{tcp_ok}"
+  0
+end
+"##,
+    );
+    assert_eq!(out, "IO_REACTOR_OK:111:100:2");
+}

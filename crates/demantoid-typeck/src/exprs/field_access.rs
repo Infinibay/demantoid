@@ -505,6 +505,7 @@ impl Checker {
                         | "to_a"
                 ),
                 Ty::Pool(_) => matches!(field, "insert!" | "new" | "clone"),
+                Ty::Shared(_) => matches!(field, "new" | "clone"),
                 Ty::Map(_, _) => matches!(field, "set!" | "keys" | "values" | "entries" | "clone"),
                 _ => false,
             };
@@ -1026,6 +1027,13 @@ impl Checker {
                 "size" | "len" => Ty::UInt64,
                 "empty?" => Ty::Bool,
                 "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
+                _ => Ty::Unknown,
+            },
+            Ty::Shared(inner) => match field {
+                "get" => inner.as_ref().clone(),
+                "clone" => Ty::Shared(inner.clone()),
+                "strong_count" => Ty::Int64,
+                "ptr_eq?" => Ty::Bool,
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,

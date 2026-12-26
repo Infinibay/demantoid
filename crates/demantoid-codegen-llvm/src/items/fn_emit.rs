@@ -331,7 +331,7 @@ impl LlvmCodegen {
                 };
                 (sz, sz.next_power_of_two().clamp(1, 64))
             }
-            CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::TaskScope => (p, p),
+            CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::DmShared(_) | CgTy::TaskScope => (p, p),
             CgTy::TaskHandle(_) => (p * 2, p),
             CgTy::DmString => (p * 3, p),
             CgTy::DmStr | CgTy::DmBytes | CgTy::GpuSlice(_) => (p * 2, p),
@@ -1062,9 +1062,20 @@ impl LlvmCodegen {
             fn_attrs.push("noreturn".to_string());
         }
 
+        let (fn_line, fn_col) = self.span_line_col(f.span);
+        let fn_di_sp = if self.opts.debug_info && !self.freestanding && !is_naked {
+            Some(self.create_di_subprogram(&f.name, &meta.llvm_name, fn_line))
+        } else {
+            None
+        };
+        let dbg_clause = match fn_di_sp {
+            Some(sp_id) => format!(" !dbg !{sp_id}"),
+            None => String::new(),
+        };
+
         writeln!(
             self.body_ir,
-            "\ndefine {linkage}{cc}{ret_ll} @{}({}) {}{} {{",
+            "\ndefine {linkage}{cc}{ret_ll} @{}({}) {}{}{} {{",
             meta.llvm_name,
             sig_parts.join(", "),
             fn_attrs.join(" "),
@@ -1072,7 +1083,8 @@ impl LlvmCodegen {
                 String::new()
             } else {
                 format!(" {}", section_clause.trim_end())
-            }
+            },
+            dbg_clause
         )
         .unwrap();
         writeln!(self.body_ir, "entry:").unwrap();
@@ -1350,6 +1362,7 @@ impl LlvmCodegen {
                         if fctx.terminated {
                             break;
                         }
+                        let stmt_ir_start = self.body_ir.len();
                         let is_tail = idx + 1 == len;
                         if is_tail && !matches!(fctx.ret_ty, CgTy::Void) {
                             if let StmtKind::Expr(e) = &stmt.kind {
@@ -1360,10 +1373,20 @@ impl LlvmCodegen {
                                     let v = self.materialize_return_val(e, v, &mut fctx);
                                     self.emit_return_val(Some(v), &mut fctx);
                                 }
+                                if let Some(sp_id) = fn_di_sp {
+                                    let (sl, sc) = self.span_line_col(stmt.span);
+                                    let loc = self.get_or_create_di_loc(sp_id, sl, sc);
+                                    self.stamp_ir_slice_with_dbg(stmt_ir_start, loc);
+                                }
                                 continue;
                             }
                         }
                         self.emit_stmt(stmt, &mut fctx);
+                        if let Some(sp_id) = fn_di_sp {
+                            let (sl, sc) = self.span_line_col(stmt.span);
+                            let loc = self.get_or_create_di_loc(sp_id, sl, sc);
+                            self.stamp_ir_slice_with_dbg(stmt_ir_start, loc);
+                        }
                     }
                     if !fctx.terminated {
                         if matches!(fctx.ret_ty, CgTy::Void) {
@@ -1377,6 +1400,10 @@ impl LlvmCodegen {
             }
         }
 
+        if let Some(sp_id) = fn_di_sp {
+            let fn_loc = self.get_or_create_di_loc(sp_id, fn_line, fn_col);
+            self.stamp_ir_slice_with_dbg(0, fn_loc);
+        }
         let fn_body = std::mem::replace(&mut self.body_ir, saved_body);
         self.body_ir.push_str(&self.entry_allocas);
         self.body_ir.push_str(&fn_body);

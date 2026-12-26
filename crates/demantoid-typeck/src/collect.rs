@@ -365,6 +365,7 @@ impl Checker {
             | Ty::Array(inner)
             | Ty::FixedArray(inner, _)
             | Ty::Pool(inner)
+            | Ty::Shared(inner)
             | Ty::Handle(inner)
             | Ty::GpuSlice(inner) => Self::ty_contains_raw_ffi_ptr(inner),
             Ty::Result(ok, err) | Ty::Map(ok, err) => {
@@ -574,6 +575,16 @@ impl Checker {
                             })
                             .unwrap_or(Ty::Unknown);
                         Ty::Pool(Box::new(inner))
+                    }
+                    "Shared" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Ty::Shared(Box::new(inner))
                     }
                     "Handle" => {
                         let inner = args

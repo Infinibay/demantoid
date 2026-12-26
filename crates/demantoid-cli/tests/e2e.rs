@@ -41,7 +41,7 @@ fn checks_all_62_std_modules() {
     let mut std_files = Vec::new();
     collect_dm_files_recursive(&root.join("std"), &mut std_files);
     std_files.sort();
-    assert_eq!(std_files.len(), 65, "expected 65 std/**/*.dm modules");
+    assert_eq!(std_files.len(), 68, "expected 68 std/**/*.dm modules");
 
     for f in std_files {
         let out = Command::new(&dm)
@@ -67,7 +67,7 @@ fn imports_all_62_std_modules_together_with_zero_collisions() {
     let mut std_files = Vec::new();
     collect_dm_files_recursive(&root.join("std"), &mut std_files);
     std_files.sort();
-    assert_eq!(std_files.len(), 65);
+    assert_eq!(std_files.len(), 68);
 
     let mut src = String::from("module TotalImportE2e\n\n");
     for f in &std_files {
@@ -209,7 +209,7 @@ fn compiles_and_executes_all_29_programs_natively() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "dm"))
         .collect();
     programs.sort();
-    assert_eq!(programs.len(), 29, "expected 29 runnable .dm programs");
+    assert_eq!(programs.len(), 32, "expected 32 runnable .dm programs");
 
     for prog in programs {
         let mut cmd = Command::new(&dm);

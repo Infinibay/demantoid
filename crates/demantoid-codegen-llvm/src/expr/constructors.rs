@@ -356,6 +356,9 @@ impl LlvmCodegen {
             if name == "Array" && field == "filled" && args.len() >= 2 {
                 return Some(self.emit_array_filled(None, args, fctx));
             }
+            if name == "Shared" && field == "new" && !args.is_empty() {
+                return Some(self.emit_shared_new(None, &args[0], fctx));
+            }
             if self.structs.contains_key(&name) {
                 return Some(self.emit_struct_init(&name, args, fctx));
             }
@@ -510,6 +513,13 @@ impl LlvmCodegen {
                         )
                         .unwrap();
                         return Some(out);
+                    }
+                    if name == "Shared" && field == "new" && !args.is_empty() {
+                        let explicit_ty = type_args.first().and_then(|a| match a {
+                            TypeArg::Type(t) => Some(self.lower_type(t, &fctx.subst)),
+                            _ => None,
+                        });
+                        return Some(self.emit_shared_new(explicit_ty, &args[0], fctx));
                     }
                     if self.generic_structs.contains_key(&name) {
                         let mangled =
@@ -672,4 +682,71 @@ impl LlvmCodegen {
         out
     }
 
+    pub(crate) fn ensure_shared_drop_fn(&mut self, elem_ty: &CgTy) -> Option<String> {
+        if !self.is_droppable(elem_ty) {
+            return None;
+        }
+        let mangle = elem_ty.mangle();
+        if let Some(existing) = self.shared_drop_fns.get(&mangle) {
+            return Some(existing.clone());
+        }
+        let fn_name = format!("__dm_shared_drop_{mangle}");
+        self.shared_drop_fns.insert(mangle, fn_name.clone());
+
+        let saved_body = std::mem::take(&mut self.body_ir);
+        let saved_allocas = std::mem::take(&mut self.entry_allocas);
+        self.emit_drop_call("%p", elem_ty);
+        let drop_body = std::mem::replace(&mut self.body_ir, saved_body);
+        let drop_allocas = std::mem::replace(&mut self.entry_allocas, saved_allocas);
+
+        let mut fn_ir = String::new();
+        writeln!(fn_ir, "define internal void @{fn_name}(ptr %p) {{").unwrap();
+        writeln!(fn_ir, "entry:").unwrap();
+        fn_ir.push_str(&drop_allocas);
+        fn_ir.push_str(&drop_body);
+        writeln!(fn_ir, "  ret void").unwrap();
+        writeln!(fn_ir, "}}\n").unwrap();
+        self.outlined_fns.push_str(&fn_ir);
+        Some(fn_name)
+    }
+
+    pub(crate) fn emit_shared_new(
+        &mut self,
+        explicit_elem: Option<CgTy>,
+        arg: &Arg,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let prev_exp = fctx.expected_ty.take();
+        if let Some(ref et) = explicit_elem {
+            fctx.expected_ty = Some(et.clone());
+        }
+        let raw_val = self.emit_expr(&arg.value, fctx);
+        fctx.expected_ty = prev_exp;
+
+        let elem_ty = explicit_elem.unwrap_or_else(|| raw_val.ty.clone());
+        let coerced = self.coerce_val(raw_val, &elem_ty);
+        let owned = self.materialize_owned_sink(&arg.value, coerced, fctx);
+        let slot = self.store_to_slot(&owned);
+
+        let sz = self.opts.target.size_ty();
+        let esz = elem_ty.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+        let ealign = elem_ty
+            .align_of(self.opts.target, &self.structs, &self.payload_enums)
+            .max(1);
+        let drop_fn = match self.ensure_shared_drop_fn(&elem_ty) {
+            Some(name) => format!("@{name}"),
+            None => "null".to_string(),
+        };
+        let res = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {res} = call ptr @dm_shared_new(ptr {}, {sz} {esz}, {sz} {ealign}, ptr {drop_fn})",
+            slot.ptr
+        )
+        .unwrap();
+        Val {
+            reg: res,
+            ty: CgTy::DmShared(Box::new(elem_ty)),
+        }
+    }
 }

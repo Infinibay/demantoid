@@ -71,6 +71,12 @@ declare ptr @dm_rt_pool_get_ptr(ptr, ptr) #10
 declare i1 @dm_rt_pool_remove(ptr, ptr) #7
 declare {sz} @dm_pool_len(ptr) #2
 declare void @dm_pool_free(ptr) #9
+declare ptr @dm_shared_new(ptr, {sz}, {sz}, ptr) #10
+declare ptr @dm_shared_retain(ptr) #10
+declare void @dm_shared_release(ptr) #10
+declare ptr @dm_shared_get_ptr(ptr) #2
+declare i64 @dm_shared_strong_count(ptr) #10
+declare zeroext i1 @dm_shared_ptr_eq(ptr, ptr) #5
 declare ptr @dm_region_new({sz}) #10
 declare ptr @dm_region_alloc(ptr, {sz}, {sz}) #10
 declare void @dm_rt_region_alloc_string(ptr, ptr, ptr) #10
@@ -170,6 +176,7 @@ declare {sz} @dm_rt_ffi_cstr_len(ptr) #5
 declare ptr @dm_rt_ffi_alloc({sz}) #10
 declare void @dm_rt_ffi_free(ptr) #9
 declare ptr @dm_task_spawn(ptr, ptr) #0
+declare ptr @dm_io_spawn(ptr, ptr) #0
 declare void @dm_task_join(ptr) #0
 declare i64 @dm_par_num_threads() #0
 declare void @dm_par_for(i64, i64, i64, ptr, ptr) #0

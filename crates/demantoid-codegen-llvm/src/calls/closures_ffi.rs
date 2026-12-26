@@ -973,13 +973,14 @@ impl LlvmCodegen {
         }
 
         if fctx.in_io_scope {
-            // Cooperative single-threaded execution inside `io_scope`
+            // Cooperative single-threaded fiber multiplexed over the `poll(2)` reactor inside `io_scope`
+            let spawned = self.fresh_tmp();
             writeln!(
                 self.body_ir,
-                "  call ptr @{tramp_name}(ptr {env_ptr})"
+                "  {spawned} = call ptr @dm_io_spawn(ptr @{tramp_name}, ptr {env_ptr})"
             )
             .unwrap();
-            writeln!(self.body_ir, "  store ptr null, ptr {node_ptr}").unwrap();
+            writeln!(self.body_ir, "  store ptr {spawned}, ptr {node_ptr}").unwrap();
         } else {
             // Concurrent OS-thread execution (default & inside `task_scope`)
             let spawned = self.fresh_tmp();

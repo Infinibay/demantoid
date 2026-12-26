@@ -851,6 +851,7 @@ pub unsafe extern "C" fn dm_chan_str_is_closed(ch: *mut c_void) -> bool {
 
 pub struct DmTask {
     handle: Option<JoinHandle<()>>,
+    fiber_id: Option<u64>,
 }
 
 struct SendTaskArgs {
@@ -880,7 +881,22 @@ pub extern "C" fn dm_task_spawn(
     } else {
         None
     };
-    Box::into_raw(Box::new(DmTask { handle }))
+    Box::into_raw(Box::new(DmTask {
+        handle,
+        fiber_id: None,
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn dm_io_spawn(
+    func: Option<extern "C" fn(*mut c_void) -> *mut c_void>,
+    ctx: *mut c_void,
+) -> *mut DmTask {
+    let fiber_id = func.map(|f| crate::io_exec::spawn_fiber(f, ctx));
+    Box::into_raw(Box::new(DmTask {
+        handle: None,
+        fiber_id,
+    }))
 }
 
 #[no_mangle]
@@ -889,6 +905,9 @@ pub unsafe extern "C" fn dm_task_join(t: *mut DmTask) {
         return;
     }
     let mut task = Box::from_raw(t);
+    if let Some(fid) = task.fiber_id.take() {
+        crate::io_exec::join_fiber(fid);
+    }
     if let Some(h) = task.handle.take() {
         let _ = h.join();
     }

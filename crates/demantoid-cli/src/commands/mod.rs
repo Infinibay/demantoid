@@ -2,6 +2,7 @@ pub(crate) mod audit;
 pub(crate) mod bench;
 pub(crate) mod build;
 pub(crate) mod check;
+pub(crate) mod deps;
 pub(crate) mod doc;
 pub(crate) mod fix;
 pub(crate) mod fmt;

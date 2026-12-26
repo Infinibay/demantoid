@@ -41,6 +41,7 @@ pub(crate) enum CgTy {
     DmRegion,
     DmArray(Box<CgTy>),
     DmPool(Box<CgTy>),
+    DmShared(Box<CgTy>),
     DmHandle(Box<CgTy>),
     FixedArray(Box<CgTy>, usize),
     Struct(String),
@@ -217,7 +218,7 @@ impl CgTy {
             CgTy::RawPtr | CgTy::TaskScope | CgTy::Fn { .. } => "ptr".to_string(),
             CgTy::DmString => "%DmString".to_string(),
             CgTy::DmStr | CgTy::DmBytes | CgTy::GpuSlice(_) => "%DmStr".to_string(),
-            CgTy::DmRegion => "ptr".to_string(),
+            CgTy::DmRegion | CgTy::DmShared(_) => "ptr".to_string(),
             CgTy::DmArray(_) => "%DmArray".to_string(),
             CgTy::DmPool(_) => "%DmPool".to_string(),
             CgTy::DmHandle(_) => "%DmHandle".to_string(),
@@ -269,6 +270,7 @@ impl CgTy {
             CgTy::RawPtr
             | CgTy::Fn { .. }
             | CgTy::DmRegion
+            | CgTy::DmShared(_)
             | CgTy::DmString
             | CgTy::DmStr
             | CgTy::DmBytes
@@ -355,7 +357,7 @@ impl CgTy {
                     elem.byte_size(arch, structs, payload_enums) * n
                 }
             }
-            CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::TaskScope => p,
+            CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::DmShared(_) | CgTy::TaskScope => p,
             CgTy::TaskHandle(_) => p * 2,
             CgTy::DmString => p * 3,
             CgTy::DmStr | CgTy::DmBytes | CgTy::GpuSlice(_) => p * 2,
@@ -429,6 +431,7 @@ impl CgTy {
             CgTy::DmRegion => "DmRegion".to_string(),
             CgTy::DmArray(t) => format!("Arr_{}", t.mangle()),
             CgTy::DmPool(t) => format!("Pool_{}", t.mangle()),
+            CgTy::DmShared(t) => format!("Shared_{}", t.mangle()),
             CgTy::DmHandle(t) => format!("Handle_{}", t.mangle()),
             CgTy::FixedArray(t, n) => format!("FA{n}_{}", t.mangle()),
             CgTy::Struct(s) => s.clone(),

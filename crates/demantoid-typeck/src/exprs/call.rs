@@ -405,6 +405,9 @@ impl Checker {
                 (&base.kind, member.as_str()),
                 (ExprKind::Ident(b), "Ok" | "Err") if b == "Result"
             ),
+            ExprKind::FieldAccess { base, field, .. } if field == "new" => {
+                matches!(Self::extract_root_ident(base), Some("Shared"))
+            }
             _ => false,
         };
         let is_struct_ctor_call = ctor_struct_info.is_some()
@@ -891,6 +894,32 @@ impl Checker {
             ExprKind::FieldAccess { base, field, .. }
                 if matches!(field.as_str(), "new" | "with_capacity" | "filled") =>
             {
+                if field == "new" && matches!(Self::extract_root_ident(base), Some("Shared")) {
+                    if first_arg_ty.contains_view() {
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`Shared.new` cannot store borrowed view type `{}` on the heap",
+                                    first_arg_ty.display_name()
+                                ),
+                                span,
+                            )
+                            .with_code("M0005")
+                            .with_label("view type cannot escape into `Shared[T]`")
+                            .with_help("convert views to owned values (e.g., `.to_string`) before wrapping in `Shared.new`"),
+                        );
+                    }
+                    let explicit = self.resolve_constructor_type(base, field);
+                    if let Some(Ty::Shared(inner)) = explicit {
+                        if !matches!(inner.as_ref(), Ty::Unknown) {
+                            Ty::Shared(inner)
+                        } else {
+                            Ty::Shared(Box::new(first_arg_ty))
+                        }
+                    } else {
+                        Ty::Shared(Box::new(first_arg_ty))
+                    }
+                } else {
                 let ctor_ty = if !matches!(callee_ty, Ty::Unknown) {
                     if generic_subst.is_empty() {
                         callee_ty
@@ -981,6 +1010,7 @@ impl Checker {
                     }
                 } else {
                     ctor_ty
+                }
                 }
             }
             ExprKind::FieldAccess { field, .. } if field == "extend_bytes!" => {

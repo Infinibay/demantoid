@@ -2,7 +2,7 @@
   "name": "demantoid-lang",
   "displayName": "Demantoid Language",
   "description": "Language support for Demantoid (.dm): Ruby + TypeScript ergonomics, Mutable Value Semantics (zero-GC), LLVM native compilation, and native formal verification.",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "publisher": "demantoid",
   "license": "MIT",
   "icon": "icons/demantoid.svg",

@@ -81,6 +81,11 @@ pub def halt
   end
 end
 
+#[cfg(not(any(arch = "x86_64", arch = "x86", arch = "aarch64", arch = "riscv64")))]
+pub def halt
+  Cpu.spin_hint
+end
+
 # Permanently halts the CPU (useful in `#[panic_handler]` and `#[entry]` tails).
 pub def halt_forever -> Never
   while true

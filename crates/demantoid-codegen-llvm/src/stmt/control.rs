@@ -198,16 +198,46 @@ impl LlvmCodegen {
                     CgTy::Option(inner) => {
                         let cmp = self.emit_option_is_some(&cv);
                         let ll = cv.ty.llvm_name(self.opts.target);
-                        (cmp, Some((pattern.clone(), cv, Some((*inner, ll)))))
+                        let inner_pat = match pattern {
+                            Pattern::Variant { path, args }
+                                if path.last().map(String::as_str) == Some("Some")
+                                    && args.len() == 1 =>
+                            {
+                                args[0].clone()
+                            }
+                            _ => pattern.clone(),
+                        };
+                        (cmp, Some((inner_pat, cv, Some((*inner, ll)))))
                     }
-                    CgTy::Result(ok, _) => {
+                    CgTy::Result(ok, err) => {
+                        let is_err_pat = matches!(
+                            pattern,
+                            Pattern::Variant { path, .. }
+                                if path.last().map(String::as_str) == Some("Err")
+                        );
                         let ll = cv.ty.llvm_name(self.opts.target);
                         let tag = self.load_tag_i8(&ll, &cv.reg);
                         let cmp = self.fresh_tmp();
-                        writeln!(self.body_ir, "  {cmp} = icmp ne i8 {tag}, 0").unwrap();
+                        if is_err_pat {
+                            writeln!(self.body_ir, "  {cmp} = icmp eq i8 {tag}, 0").unwrap();
+                        } else {
+                            writeln!(self.body_ir, "  {cmp} = icmp ne i8 {tag}, 0").unwrap();
+                        }
+                        let payload_ty = if is_err_pat { *err } else { *ok };
+                        let inner_pat = match pattern {
+                            Pattern::Variant { path, args }
+                                if matches!(
+                                    path.last().map(String::as_str),
+                                    Some("Ok" | "Err")
+                                ) && args.len() == 1 =>
+                            {
+                                args[0].clone()
+                            }
+                            _ => pattern.clone(),
+                        };
                         (
                             Val { reg: cmp, ty: CgTy::I1 },
-                            Some((pattern.clone(), cv, Some((*ok, ll)))),
+                            Some((inner_pat, cv, Some((payload_ty, ll)))),
                         )
                     }
                     _ => (self.coerce_to_i1(&cv), Some((pattern.clone(), cv, None))),
@@ -833,13 +863,14 @@ impl LlvmCodegen {
         }
 
         if fctx.in_io_scope {
-            // Cooperative single-threaded execution: run inline on current thread, zero pthread_create!
+            // Cooperative single-threaded fiber multiplexed over the `poll(2)` reactor (zero pthread_create!)
+            let spawned = self.fresh_tmp();
             writeln!(
                 self.body_ir,
-                "  call ptr @{task_fn_name}(ptr {env_ptr})"
+                "  {spawned} = call ptr @dm_io_spawn(ptr @{task_fn_name}, ptr {env_ptr})"
             )
             .unwrap();
-            writeln!(self.body_ir, "  store ptr null, ptr {node_ptr}").unwrap();
+            writeln!(self.body_ir, "  store ptr {spawned}, ptr {node_ptr}").unwrap();
         } else {
             let spawned = self.fresh_tmp();
             writeln!(

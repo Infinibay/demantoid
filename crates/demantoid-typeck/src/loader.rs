@@ -234,6 +234,144 @@ pub fn resolve_import_path(
         if from_src.exists() {
             return Some(from_src);
         }
+        // Resolve package dependencies declared in `demantoid.toml` or pinned in `demantoid.lock`
+        if let Some(dep_name) = segments.first() {
+            if let Some(dep_root) = resolve_dep_root(&pkg_root, dep_name) {
+                if let Some(found) = resolve_inside_dep(&dep_root, dep_name, &segments[1..]) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_inside_dep(dep_root: &Path, dep_name: &str, rest: &[String]) -> Option<PathBuf> {
+    if rest.is_empty() {
+        for cand in [
+            dep_root.join("src").join("lib.dm"),
+            dep_root.join("lib.dm"),
+            dep_root.join("src").join(format!("{dep_name}.dm")),
+            dep_root.join(format!("{dep_name}.dm")),
+            dep_root.join("src").join("main.dm"),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+    for prefix in [dep_root.join("src"), dep_root.to_path_buf()] {
+        let mut p = prefix;
+        for seg in rest {
+            p.push(seg);
+        }
+        p.set_extension("dm");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_dep_root(pkg_root: &Path, dep_name: &str) -> Option<PathBuf> {
+    // 1. Check `demantoid.toml` for a local `path` dependency
+    let manifest_path = pkg_root.join("demantoid.toml");
+    if let Ok(content) = std::fs::read_to_string(&manifest_path) {
+        let mut in_deps = false;
+        for raw_line in content.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_deps = line[1..line.len() - 1].trim() == "dependencies";
+                continue;
+            }
+            if !in_deps {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == dep_name {
+                    let val = v.trim();
+                    if let Some(p) = extract_toml_dep_path(val) {
+                        let pb = PathBuf::from(p);
+                        let resolved = if pb.is_absolute() {
+                            pb
+                        } else {
+                            pkg_root.join(pb)
+                        };
+                        if resolved.is_dir() {
+                            return Some(resolved);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Check `demantoid.lock` + `.dm-cache/deps/<name>-<short_rev>` for a fetched Git dependency
+    let lock_path = pkg_root.join("demantoid.lock");
+    if let Ok(lock_src) = std::fs::read_to_string(&lock_path) {
+        let mut cur_name: Option<String> = None;
+        let mut cur_rev: Option<String> = None;
+        for raw_line in lock_src.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line == "[[package]]" {
+                if cur_name.as_deref() == Some(dep_name) {
+                    if let Some(ref rev) = cur_rev {
+                        let short = &rev[..rev.len().min(12)];
+                        let dir = pkg_root.join(".dm-cache").join("deps").join(format!("{dep_name}-{short}"));
+                        if dir.is_dir() {
+                            return Some(dir);
+                        }
+                    }
+                }
+                cur_name = None;
+                cur_rev = None;
+            } else if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let val = v.trim().trim_matches('"');
+                if key == "name" {
+                    cur_name = Some(val.to_string());
+                } else if key == "rev" {
+                    cur_rev = Some(val.to_string());
+                }
+            }
+        }
+        if cur_name.as_deref() == Some(dep_name) {
+            if let Some(ref rev) = cur_rev {
+                let short = &rev[..rev.len().min(12)];
+                let dir = pkg_root.join(".dm-cache").join("deps").join(format!("{dep_name}-{short}"));
+                if dir.is_dir() {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    // 3. Fallback: `.dm-cache/deps/<dep_name>`
+    let direct = pkg_root.join(".dm-cache").join("deps").join(dep_name);
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    None
+}
+
+fn extract_toml_dep_path(val: &str) -> Option<String> {
+    let t = val.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        return Some(t[1..t.len() - 1].to_string());
+    }
+    if t.starts_with('{') && t.ends_with('}') {
+        for pair in t[1..t.len() - 1].split(',') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.trim() == "path" {
+                    let vt = v.trim();
+                    if vt.len() >= 2 && ((vt.starts_with('"') && vt.ends_with('"')) || (vt.starts_with('\'') && vt.ends_with('\''))) {
+                        return Some(vt[1..vt.len() - 1].to_string());
+                    }
+                }
+            }
+        }
     }
     None
 }

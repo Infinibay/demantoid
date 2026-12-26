@@ -542,7 +542,7 @@ fn std_catalog_loads_all_63_modules_and_reloads_once() {
     assert!(empty.modules.is_empty());
 
     empty.reload_if_needed(Some(workspace_std_root()));
-    assert_eq!(empty.modules.len(), 65, "expected all 65 std modules");
+    assert_eq!(empty.modules.len(), 68, "expected all 68 std modules");
     for (name, info) in &empty.modules {
         assert!(!info.summary.is_empty(), "empty summary for std.{name}");
         assert!(info.uri.starts_with("file:///"), "bad uri for std.{name}: {}", info.uri);
@@ -551,7 +551,7 @@ fn std_catalog_loads_all_63_modules_and_reloads_once() {
 
     // Subsequent reload_if_needed does NOT overwrite already loaded catalog
     empty.reload_if_needed(Some(PathBuf::from("/nonexistent_dir_xyz")));
-    assert_eq!(empty.modules.len(), 65);
+    assert_eq!(empty.modules.len(), 68);
 }
 
 // ============================================================================
@@ -1848,7 +1848,7 @@ import std.zzz_nonexistent.
     ]);
 
     let all_std = completion_labels(&replies[2]);
-    assert_eq!(all_std.len(), 65, "expected all 65 std modules");
+    assert_eq!(all_std.len(), 68, "expected all 68 std modules");
     assert!(all_std.contains(&"prelude") && all_std.contains(&"core.bits") && all_std.contains(&"net.ws"));
 
     let core_sub = completion_labels(&replies[3]);

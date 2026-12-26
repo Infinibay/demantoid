@@ -7,7 +7,7 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{verify_program, VerifyOptions};
 
 use crate::args::{resolve_target_spec, try_parse_bench_flag, try_parse_target_arg, OptOverrides};
-use crate::manifest::discover_manifest;
+use crate::manifest::{discover_manifest, ensure_git_deps};
 use crate::util::{cli_error, render_errors};
 
 pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Option<&Path>) -> ExitCode {
@@ -159,6 +159,12 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
         return ExitCode::FAILURE;
     };
     if let Some(ref m) = manifest {
+        if !m.git_deps.is_empty() {
+            if let Err(e) = ensure_git_deps(m, false) {
+                cli_error("C0002", &format!("failed to resolve git dependencies: {e}"), None);
+                return ExitCode::FAILURE;
+            }
+        }
         for lib in &m.link_libs {
             if !link_libs.contains(lib) {
                 link_libs.push(lib.clone());
@@ -267,6 +273,7 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
     );
     opts.freestanding = is_freestanding;
     opts.linker_script = linker_script;
+    opts.source_file = Some(PathBuf::from(&path));
     let emit = opt_overrides.emit_targets(&out_path);
     let pipeline_opts = opt_overrides.to_pipeline_options();
 

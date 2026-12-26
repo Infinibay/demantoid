@@ -13,6 +13,36 @@ import std.sync.thread
 
 extern_spec("dm_rt")
   def dm_sys_poll_many(fds: RawPtr, events: RawPtr, revents: RawPtr, count: Int32, timeout_ms: Int32) -> Int32 as "dm_sys_poll_many"
+  def dm_io_yield as "dm_io_yield"
+  def dm_io_sleep_ms(ms: Int64) as "dm_io_sleep_ms"
+  def dm_io_wait_fd(fd: Int32, events: Int16, timeout_ms: Int64) -> Int32 as "dm_io_wait_fd"
+end
+
+# Cooperative `io_scope` fiber & reactor primitives (single-threaded, zero pthread_create).
+pub def io_yield!
+  trusted(reason: "dm_io_yield cooperatively yields current io_scope fiber to the reactor scheduler") do
+    dm_rt.dm_io_yield
+  end
+end
+
+pub def io_sleep_ms!(ms: Int64)
+  trusted(reason: "dm_io_sleep_ms parks current io_scope fiber until monotonic timer deadline") do
+    dm_rt.dm_io_sleep_ms(ms)
+  end
+end
+
+pub def io_wait_readable!(fd: Int32, timeout_ms: Int64) -> Bool
+  rc = trusted(reason: "dm_io_wait_fd multiplexes non-blocking fd readability over poll(2) reactor") do
+    dm_rt.dm_io_wait_fd(fd, POLL_IN, timeout_ms)
+  end
+  rc > 0_i32
+end
+
+pub def io_wait_writable!(fd: Int32, timeout_ms: Int64) -> Bool
+  rc = trusted(reason: "dm_io_wait_fd multiplexes non-blocking fd writability over poll(2) reactor") do
+    dm_rt.dm_io_wait_fd(fd, POLL_OUT, timeout_ms)
+  end
+  rc > 0_i32
 end
 
 pub const POLL_IN: Int16 = 1_i16
