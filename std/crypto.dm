@@ -1,16 +1,17 @@
 # Demantoid Standard Library — Production Cryptography Suite
 # Pure Demantoid implementations + hardened dm_rt constant-time & volatile zeroization primitives:
-#   - Hardened security primitives: ct_eq?, zeroize!, zeroize_fixed32!, zeroize_fixed64!
+#   - Hardened security primitives: ct_eq?, zeroize!, zeroize_fixed32!, zeroize_fixed48!, zeroize_fixed64!
 #   - Fast non-crypto hashes: fnv1a_64, fnv1a_32, djb2_64
-#   - Cryptographic hashes: SHA-256, SHA-512, SHA-1, BLAKE2s-256, SHA3-256 (FIPS 202 Keccak-f[1600])
-#   - MACs & KDFs: HMAC-SHA256, HMAC-SHA512, HKDF-SHA256, PBKDF2-HMAC-SHA256
-#   - AEAD ciphers: ChaCha20-Poly1305 (RFC 8439) & AES-256-GCM (NIST SP 800-38D)
-#   - Asymmetric cryptography: X25519 (RFC 7748) & Ed25519 (RFC 8032)
+#   - Cryptographic hashes: SHA-256, SHA-384, SHA-512, SHA-1, BLAKE2s-256, SHA3-256 (FIPS 202 Keccak-f[1600])
+#   - MACs & KDFs: HMAC-SHA256/384/512, HKDF-SHA256/384, PBKDF2-HMAC-SHA256
+#   - AEAD ciphers: ChaCha20-Poly1305 (RFC 8439), AES-128-GCM & AES-256-GCM (NIST SP 800-38D)
+#   - Asymmetric cryptography: X25519 (RFC 7748), Ed25519 (RFC 8032), NIST P-256 ECDH/ECDSA (RFC 6979), RSA PKCS#1 v1.5 & RSA-PSS (RFC 8017)
 
 module StdCrypto
 
 import std.prelude
 import std.error
+import std.math.bigint
 
 extern_spec("dm_rt")
   def rt_ct_eq(a: Bytes, b: Bytes) -> Bool as "dm_crypto_ct_eq"
@@ -1993,8 +1994,7 @@ pub def try_hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Bytes, out_len:
 end
 
 pub def hkdf_sha256_expand(prk: FixedArray[UInt8, 32], info: Bytes, out_len: Int64) -> Array[UInt8]
-  res = try_hkdf_sha256_expand(prk, info, out_len)
-  res.unwrap_or(Array[UInt8].new)
+  try_hkdf_sha256_expand(prk, info, out_len).unwrap_or(Array[UInt8].new)
 end
 
 pub def try_hkdf_sha256(salt: Bytes, ikm: Bytes, info: Bytes, out_len: Int64) -> Result[Array[UInt8], CryptoError]
@@ -2072,8 +2072,7 @@ pub def try_pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_le
 end
 
 pub def pbkdf2_sha256(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> Array[UInt8]
-  res = try_pbkdf2_sha256(password, salt, iterations, dk_len)
-  res.unwrap_or(Array[UInt8].new)
+  try_pbkdf2_sha256(password, salt, iterations, dk_len).unwrap_or(Array[UInt8].new)
 end
 
 pub def pbkdf2_sha256_hex(password: Bytes, salt: Bytes, iterations: Int64, dk_len: Int64) -> String
@@ -3724,4 +3723,1341 @@ pub def ed25519_verify(pub_key: FixedArray[UInt8, 32], msg: Bytes, sig: FixedArr
   r_check = ed_pack(ed_add(sb_pt, ka_pt))
 
   ct_eq_fixed32?(r_check, r_sig)
+end
+
+# ============================================================================
+# SHA-384 (FIPS 180-4) + HMAC-SHA384 + HKDF-SHA384
+# ============================================================================
+
+pub def zeroize_fixed48!(mut buf: FixedArray[UInt8, 48])
+  i = 0
+  while i < 48
+    buf[i] = 0_u8
+    i += 1
+  end
+end
+
+pub def ct_eq_fixed48?(a: FixedArray[UInt8, 48], b: FixedArray[UInt8, 48]) -> Bool
+  diff = 0_u8
+  i = 0
+  while i < 48
+    diff = diff | (a[i] ^ b[i])
+    i += 1
+  end
+  diff == 0_u8
+end
+
+pub def fixed48_to_hex(d: FixedArray[UInt8, 48]) -> String
+  out = String.with_capacity(96)
+  i = 0
+  while i < 48
+    b = d[i].to_u32
+    out.push_byte!(hex_nibble_lower(b >> 4_u32))
+    out.push_byte!(hex_nibble_lower(b & 15_u32))
+    i += 1
+  end
+  out
+end
+
+def sha384_init -> Sha512Ctx
+  ctx = sha512_init()
+  ctx.h[0] = 0xcbbb9d5dc1059ed8_u64
+  ctx.h[1] = 0x629a292a367cd507_u64
+  ctx.h[2] = 0x9159015a3070dd17_u64
+  ctx.h[3] = 0x152fecd8f70e5939_u64
+  ctx.h[4] = 0x67332667ffc00b31_u64
+  ctx.h[5] = 0x8eb44a8768581511_u64
+  ctx.h[6] = 0xdb0c2e0d64f98fa7_u64
+  ctx.h[7] = 0x47b5481dbefa4fa4_u64
+  ctx
+end
+
+def sha384_finish!(mut ctx: Sha512Ctx) -> FixedArray[UInt8, 48]
+  full = sha512_finish!(mut ctx)
+  out: FixedArray[UInt8, 48] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 48
+    out[i] = full[i]
+    i += 1
+  end
+  out
+end
+
+pub struct Sha384Hasher
+  ctx: Sha512Ctx
+end
+
+impl Sha384Hasher
+  pub def new -> Sha384Hasher
+    Sha384Hasher.new(ctx: sha384_init())
+  end
+
+  pub def update!(data: Bytes)
+    sha512_update_bytes!(mut @ctx, data)
+  end
+
+  pub def update_str!(s: StrView)
+    sha512_update_bytes!(mut @ctx, s.as_bytes)
+  end
+
+  pub def update_byte!(b: UInt8)
+    sha512_push_byte!(mut @ctx, b)
+  end
+
+  pub def finalize -> FixedArray[UInt8, 48]
+    c = @ctx
+    sha384_finish!(mut c)
+  end
+
+  pub def finalize_hex -> String
+    fixed48_to_hex(finalize)
+  end
+end
+
+pub def sha384(data: Bytes) -> FixedArray[UInt8, 48]
+  ctx = sha384_init()
+  sha512_update_bytes!(mut ctx, data)
+  sha384_finish!(mut ctx)
+end
+
+pub def sha384_hex(data: Bytes) -> String
+  fixed48_to_hex(sha384(data))
+end
+
+pub def hmac_sha384(key: Bytes, msg: Bytes) -> FixedArray[UInt8, 48]
+  kblk: FixedArray[UInt8, 128] = FixedArray.filled(0_u8)
+  klen = key.size.to_int
+  if klen > 128
+    kh = sha384(key)
+    i = 0
+    while i < 48
+      kblk[i] = kh[i]
+      i += 1
+    end
+  else
+    i = 0
+    while i < klen
+      kblk[i] = key.byte_at(i)
+      i += 1
+    end
+  end
+
+  inner = Sha384Hasher.new
+  i = 0
+  while i < 128
+    inner.update_byte!(kblk[i] ^ 0x36_u8)
+    i += 1
+  end
+  inner.update!(msg)
+  idig = inner.finalize
+
+  outer = Sha384Hasher.new
+  i = 0
+  while i < 128
+    outer.update_byte!(kblk[i] ^ 0x5c_u8)
+    i += 1
+  end
+  i = 0
+  while i < 48
+    outer.update_byte!(idig[i])
+    i += 1
+  end
+  outer.finalize
+end
+
+pub def hmac_sha384_hex(key: Bytes, msg: Bytes) -> String
+  fixed48_to_hex(hmac_sha384(key, msg))
+end
+
+pub def hkdf_sha384_extract(salt: Bytes, ikm: Bytes) -> FixedArray[UInt8, 48]
+  if salt.size.to_int == 0
+    zeros = Array[UInt8].with_capacity(48_u64)
+    i = 0
+    while i < 48
+      zeros.push!(0_u8)
+      i += 1
+    end
+    hmac_sha384(zeros.as_bytes, ikm)
+  else
+    hmac_sha384(salt, ikm)
+  end
+end
+
+pub def try_hkdf_sha384_expand(prk: FixedArray[UInt8, 48], info: Bytes, out_len: Int64) -> Result[Array[UInt8], CryptoError]
+  return Err(CryptoError.invalid_input("hkdf-sha384: invalid out_len")) if out_len < 0 || out_len > 12240
+  out = Array[UInt8].with_capacity(out_len.to_size)
+  return Ok(out) if out_len == 0
+  prk_arr = Array[UInt8].with_capacity(48_u64)
+  i = 0
+  while i < 48
+    prk_arr.push!(prk[i])
+    i += 1
+  end
+  nblocks = (out_len + 47) / 48
+  prev = Array[UInt8].new
+  ctr = 1
+  while ctr <= nblocks
+    msg = Array[UInt8].with_capacity((prev.size.to_int + info.size.to_int + 1).to_size)
+    k = 0
+    while k < prev.size.to_int
+      msg.push!(prev[k])
+      k += 1
+    end
+    k = 0
+    while k < info.size.to_int
+      msg.push!(info.byte_at(k))
+      k += 1
+    end
+    msg.push!(ctr.to_u8)
+    t = hmac_sha384(prk_arr.as_bytes, msg.as_bytes)
+    prev = Array[UInt8].with_capacity(48_u64)
+    k = 0
+    while k < 48
+      prev.push!(t[k])
+      if out.size.to_int < out_len
+        out.push!(t[k])
+      end
+      k += 1
+    end
+    ctr += 1
+  end
+  zeroize!(mut prk_arr)
+  zeroize!(mut prev)
+  Ok(out)
+end
+
+pub def hkdf_sha384_expand(prk: FixedArray[UInt8, 48], info: Bytes, out_len: Int64) -> Array[UInt8]
+  try_hkdf_sha384_expand(prk, info, out_len).unwrap_or(Array[UInt8].new)
+end
+
+pub def try_hkdf_sha384(salt: Bytes, ikm: Bytes, info: Bytes, out_len: Int64) -> Result[Array[UInt8], CryptoError]
+  prk = hkdf_sha384_extract(salt, ikm)
+  res = try_hkdf_sha384_expand(prk, info, out_len)
+  zeroize_fixed48!(mut prk)
+  res
+end
+
+pub def hkdf_sha384(salt: Bytes, ikm: Bytes, info: Bytes, out_len: Int64) -> Array[UInt8]
+  try_hkdf_sha384(salt, ikm, info, out_len).unwrap_or(Array[UInt8].new)
+end
+
+# ============================================================================
+# AES-128-GCM (NIST SP 800-38D — Mandatory TLS 1.3 Cipher Suite)
+# ============================================================================
+
+def zeroize_u32_44!(mut buf: FixedArray[UInt32, 44])
+  i = 0
+  while i < 44
+    buf[i] = 0_u32
+    i += 1
+  end
+end
+
+def aes128_rot_word(w: UInt32) -> UInt32
+  (w << 8_u32) | (w >> 24_u32)
+end
+
+def aes128_key_schedule(key: FixedArray[UInt8, 16]) -> FixedArray[UInt32, 44]
+  rcon = [0x01000000_u32, 0x02000000_u32, 0x04000000_u32, 0x08000000_u32, 0x10000000_u32, 0x20000000_u32, 0x40000000_u32, 0x80000000_u32, 0x1b000000_u32, 0x36000000_u32]
+  w: FixedArray[UInt32, 44] = FixedArray.filled(0_u32)
+  i = 0
+  while i < 4
+    j = i * 4
+    w[i] = (key[j].to_u32 << 24_u32) | (key[j + 1].to_u32 << 16_u32) | (key[j + 2].to_u32 << 8_u32) | key[j + 3].to_u32
+    i += 1
+  end
+  i = 4
+  while i < 44
+    tmp = w[i - 1]
+    if (i % 4) == 0
+      tmp = aes_sub_word(aes128_rot_word(tmp)) ^ rcon[(i / 4) - 1]
+    end
+    w[i] = w[i - 4] ^ tmp
+    i += 1
+  end
+  w
+end
+
+def aes128_add_round_key!(mut s: FixedArray[UInt8, 16], rk: FixedArray[UInt32, 44], round: Int64)
+  c = 0
+  while c < 4
+    word = rk[round * 4 + c]
+    base = c * 4
+    s[base]     = s[base]     ^ ((word >> 24_u32) & 255_u32).to_u8
+    s[base + 1] = s[base + 1] ^ ((word >> 16_u32) & 255_u32).to_u8
+    s[base + 2] = s[base + 2] ^ ((word >> 8_u32)  & 255_u32).to_u8
+    s[base + 3] = s[base + 3] ^ (word & 255_u32).to_u8
+    c += 1
+  end
+end
+
+def aes128_sub_bytes!(mut s: FixedArray[UInt8, 16])
+  i = 0
+  while i < 16
+    s[i] = aes_sbox(s[i])
+    i += 1
+  end
+end
+
+def aes128_shift_rows!(mut s: FixedArray[UInt8, 16])
+  t = s[1]
+  s[1] = s[5]
+  s[5] = s[9]
+  s[9] = s[13]
+  s[13] = t
+
+  t1 = s[2]
+  t2 = s[6]
+  s[2] = s[10]
+  s[6] = s[14]
+  s[10] = t1
+  s[14] = t2
+
+  t3 = s[15]
+  s[15] = s[11]
+  s[11] = s[7]
+  s[7] = s[3]
+  s[3] = t3
+end
+
+def aes128_mix_columns!(mut s: FixedArray[UInt8, 16])
+  c = 0
+  while c < 4
+    i = c * 4
+    a0 = s[i]
+    a1 = s[i + 1]
+    a2 = s[i + 2]
+    a3 = s[i + 3]
+    s[i]     = aes_xtime(a0) ^ aes_xtime(a1) ^ a1 ^ a2 ^ a3
+    s[i + 1] = a0 ^ aes_xtime(a1) ^ aes_xtime(a2) ^ a2 ^ a3
+    s[i + 2] = a0 ^ a1 ^ aes_xtime(a2) ^ aes_xtime(a3) ^ a3
+    s[i + 3] = aes_xtime(a0) ^ a0 ^ a1 ^ a2 ^ aes_xtime(a3)
+    c += 1
+  end
+end
+
+def aes128_encrypt_block(rk: FixedArray[UInt32, 44], input: FixedArray[UInt8, 16]) -> FixedArray[UInt8, 16]
+  s = input
+  aes128_add_round_key!(mut s, rk, 0)
+  r = 1
+  while r <= 9
+    aes128_sub_bytes!(mut s)
+    aes128_shift_rows!(mut s)
+    aes128_mix_columns!(mut s)
+    aes128_add_round_key!(mut s, rk, r)
+    r += 1
+  end
+  aes128_sub_bytes!(mut s)
+  aes128_shift_rows!(mut s)
+  aes128_add_round_key!(mut s, rk, 10)
+  s
+end
+
+def gcm128_gctr(rk: FixedArray[UInt32, 44], icb: FixedArray[UInt8, 16], data: Bytes) -> Array[UInt8]
+  n = data.size.to_int
+  out = Array[UInt8].with_capacity(n.to_size)
+  cb = icb
+  off = 0
+  while off < n
+    ks = aes128_encrypt_block(rk, cb)
+    j = 0
+    while j < 16 && off + j < n
+      out.push!(data.byte_at(off + j) ^ ks[j])
+      j += 1
+    end
+    zeroize_fixed16!(mut ks)
+    gcm_inc32!(mut cb)
+    off += 16
+  end
+  out
+end
+
+def gcm128_compute_tag(rk: FixedArray[UInt32, 44], j0: FixedArray[UInt8, 16], aad: Bytes, ciphertext: Bytes) -> FixedArray[UInt8, 16]
+  zeros: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  h_blk = aes128_encrypt_block(rk, zeros)
+  h = GcmState.new(hi: be64_fixed16(h_blk, 0), lo: be64_fixed16(h_blk, 8))
+  zeroize_fixed16!(mut h_blk)
+
+  s = GcmState.new(hi: 0_u64, lo: 0_u64)
+  ghash_update_bytes!(mut s, h, aad)
+  ghash_update_bytes!(mut s, h, ciphertext)
+  s.hi = s.hi ^ (aad.size * 8_u64)
+  s.lo = s.lo ^ (ciphertext.size * 8_u64)
+  s = ghash_mul(s, h)
+
+  mask = aes128_encrypt_block(rk, j0)
+  tag: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 8
+    shift = ((7 - i) * 8).to_u64
+    tag[i]     = (((s.hi >> shift) & 255_u64).to_u8) ^ mask[i]
+    tag[i + 8] = (((s.lo >> shift) & 255_u64).to_u8) ^ mask[i + 8]
+    i += 1
+  end
+  zeroize_fixed16!(mut mask)
+  tag
+end
+
+pub def aes128_gcm_encrypt(key: FixedArray[UInt8, 16], nonce: FixedArray[UInt8, 12], aad: Bytes, plaintext: Bytes) -> AeadCiphertext
+  rk = aes128_key_schedule(key)
+  j0 = gcm_make_j0(nonce)
+  icb = j0
+  gcm_inc32!(mut icb)
+  ct = gcm128_gctr(rk, icb, plaintext)
+  tag = gcm128_compute_tag(rk, j0, aad, ct.as_bytes)
+  zeroize_u32_44!(mut rk)
+  AeadCiphertext.new(ciphertext: ct, tag: tag)
+end
+
+pub def aes128_gcm_decrypt(key: FixedArray[UInt8, 16], nonce: FixedArray[UInt8, 12], aad: Bytes, ciphertext: Bytes, tag: FixedArray[UInt8, 16]) -> Result[Array[UInt8], CryptoError]
+  if ciphertext.size.to_int > 68719476704
+    return Err(CryptoError.invalid_input("aes128-gcm: ciphertext exceeds 64 GiB counter limit"))
+  end
+  rk = aes128_key_schedule(key)
+  j0 = gcm_make_j0(nonce)
+  expected = gcm128_compute_tag(rk, j0, aad, ciphertext)
+  if !ct_eq_fixed16?(tag, expected)
+    zeroize_u32_44!(mut rk)
+    return Err(CryptoError.of("aes128-gcm: authentication tag mismatch"))
+  end
+  icb = j0
+  gcm_inc32!(mut icb)
+  pt = gcm128_gctr(rk, icb, ciphertext)
+  zeroize_u32_44!(mut rk)
+  Ok(pt)
+end
+
+# ============================================================================
+# BigInt Big-Endian Byte Helpers (for NIST P-256 & RSA)
+# ============================================================================
+
+pub def bigint_from_be_bytes(data: Bytes) -> BigInt
+  n = data.size.to_int
+  acc = BigInt.zero
+  base24 = BigInt.from_i64(16777216)
+  base8 = BigInt.from_i64(256)
+  i = 0
+  while i + 3 <= n
+    chunk = (data.byte_at(i).to_i64 << 16) | (data.byte_at(i + 1).to_i64 << 8) | data.byte_at(i + 2).to_i64
+    acc = acc.mul(base24).add(BigInt.from_i64(chunk))
+    i += 3
+  end
+  while i < n
+    acc = acc.mul(base8).add(BigInt.from_i64(data.byte_at(i).to_i64))
+    i += 1
+  end
+  acc
+end
+
+pub def bigint_to_be_bytes(val: BigInt, out_len: Int64) -> Array[UInt8]
+  out = Array[UInt8].with_capacity(out_len.to_size)
+  i = 0
+  while i < out_len
+    out.push!(0_u8)
+    i += 1
+  end
+  cur = val.abs
+  base256 = BigInt.from_i64(256)
+  pos = out_len - 1
+  while pos >= 0 && !cur.zero?
+    dr = cur.div_rem(base256) or break
+    rem_s = dr.rem.to_s
+    rem_v = 0
+    ri = 0
+    while ri < rem_s.size
+      rem_v = rem_v * 10 + (rem_s.byte_at(ri).to_i64 - 48)
+      ri += 1
+    end
+    out[pos] = rem_v.to_u8
+    cur = dr.quot
+    pos -= 1
+  end
+  out
+end
+
+def bigint_mod(a: BigInt, m: BigInt) -> BigInt
+  dr = a.div_rem(m) or return BigInt.zero
+  r = dr.rem
+  if r.neg?
+    r.add(m)
+  else
+    r
+  end
+end
+
+def bigint_mod_inv(a: BigInt, m: BigInt) -> Result[BigInt, CryptoError]
+  # Fermat's little theorem for prime m: a^(m - 2) mod m
+  a_mod = bigint_mod(a, m)
+  return Err(CryptoError.invalid_input("modular inverse of zero")) if a_mod.zero?
+  exp = m.sub(BigInt.from_i64(2))
+  match a_mod.mod_pow(exp, m)
+    when Ok(v)  then Ok(v)
+    when Err(_) then Err(CryptoError.of("mod_pow failed"))
+  end
+end
+
+# ============================================================================
+# NIST P-256 (secp256r1) Elliptic Curve — ECDH & ECDSA (RFC 6979)
+# ============================================================================
+
+def p256_p -> BigInt
+  # 2^256 - 2^224 + 2^192 + 2^96 - 1
+  BigInt.parse("115792089210356248762697446949407573530086143415290314195533631308867097853951").unwrap_or(BigInt.zero)
+end
+
+def p256_n -> BigInt
+  BigInt.parse("115792089210356248762697446949407573529996955224135760342422259061068512044369").unwrap_or(BigInt.zero)
+end
+
+def p256_b -> BigInt
+  BigInt.parse("41058363725152142129326129780047268409114441015993725554835256314039467401291").unwrap_or(BigInt.zero)
+end
+
+def p256_gx -> BigInt
+  BigInt.parse("48439561293906451759052585252797914202762949526041747995844080717082404635286").unwrap_or(BigInt.zero)
+end
+
+def p256_gy -> BigInt
+  BigInt.parse("36134250956749795798585127919587881956611106672985015071877198253568414405109").unwrap_or(BigInt.zero)
+end
+
+struct P256Jac
+  x: BigInt
+  y: BigInt
+  z: BigInt
+  inf: Bool
+end
+
+impl P256Jac
+  def infinity -> P256Jac
+    P256Jac.new(x: BigInt.zero, y: BigInt.one, z: BigInt.zero, inf: true)
+  end
+
+  def from_affine(x: BigInt, y: BigInt) -> P256Jac
+    P256Jac.new(x: x, y: y, z: BigInt.one, inf: false)
+  end
+end
+
+def p256_double(pt: P256Jac, p: BigInt) -> P256Jac
+  return P256Jac.infinity if pt.inf || pt.y.zero?
+  # Standard Jacobian doubling for a = -3:
+  # delta = Z^2
+  # gamma = Y^2
+  # beta  = X * gamma
+  # alpha = 3 * (X - delta) * (X + delta)
+  # X3 = alpha^2 - 8*beta
+  # Z3 = (Y + Z)^2 - gamma - delta
+  # Y3 = alpha * (4*beta - X3) - 8*gamma^2
+  delta = bigint_mod(pt.z.mul(pt.z), p)
+  gamma = bigint_mod(pt.y.mul(pt.y), p)
+  beta  = bigint_mod(pt.x.mul(gamma), p)
+  alpha = bigint_mod(BigInt.from_i64(3).mul(pt.x.sub(delta)).mul(pt.x.add(delta)), p)
+  x3 = bigint_mod(alpha.mul(alpha).sub(BigInt.from_i64(8).mul(beta)), p)
+  yz = pt.y.add(pt.z)
+  z3 = bigint_mod(yz.mul(yz).sub(gamma).sub(delta), p)
+  y3 = bigint_mod(alpha.mul(BigInt.from_i64(4).mul(beta).sub(x3)).sub(BigInt.from_i64(8).mul(gamma).mul(gamma)), p)
+  P256Jac.new(x: x3, y: y3, z: z3, inf: false)
+end
+
+def p256_add(a: P256Jac, b: P256Jac, p: BigInt) -> P256Jac
+  return b if a.inf
+  return a if b.inf
+  z1z1 = bigint_mod(a.z.mul(a.z), p)
+  z2z2 = bigint_mod(b.z.mul(b.z), p)
+  u1 = bigint_mod(a.x.mul(z2z2), p)
+  u2 = bigint_mod(b.x.mul(z1z1), p)
+  s1 = bigint_mod(a.y.mul(b.z).mul(z2z2), p)
+  s2 = bigint_mod(b.y.mul(a.z).mul(z1z1), p)
+  h = bigint_mod(u2.sub(u1), p)
+  r = bigint_mod(s2.sub(s1), p)
+  if h.zero?
+    if r.zero?
+      return p256_double(a, p)
+    else
+      return P256Jac.infinity
+    end
+  end
+  hh = bigint_mod(h.mul(h), p)
+  hhh = bigint_mod(h.mul(hh), p)
+  v = bigint_mod(u1.mul(hh), p)
+  x3 = bigint_mod(r.mul(r).sub(hhh).sub(BigInt.from_i64(2).mul(v)), p)
+  y3 = bigint_mod(r.mul(v.sub(x3)).sub(s1.mul(hhh)), p)
+  z3 = bigint_mod(h.mul(a.z).mul(b.z), p)
+  P256Jac.new(x: x3, y: y3, z: z3, inf: false)
+end
+
+def p256_scalar_mul(pt: P256Jac, scalar: BigInt, p: BigInt) -> P256Jac
+  s_bytes = bigint_to_be_bytes(scalar, 32)
+  res = P256Jac.infinity
+  bi = 0
+  while bi < 32
+    b = s_bytes[bi].to_i64
+    bit = 7
+    while bit >= 0
+      res = p256_double(res, p)
+      if ((b >> bit) & 1) == 1
+        res = p256_add(res, pt, p)
+      end
+      bit -= 1
+    end
+    bi += 1
+  end
+  res
+end
+
+struct P256Affine
+  x: BigInt
+  y: BigInt
+end
+
+def p256_to_affine(pt: P256Jac, p: BigInt) -> Result[P256Affine, CryptoError]
+  return Err(CryptoError.invalid_input("P-256 point at infinity")) if pt.inf || pt.z.zero?
+  zinv = try bigint_mod_inv(pt.z, p)
+  zinv2 = bigint_mod(zinv.mul(zinv), p)
+  zinv3 = bigint_mod(zinv2.mul(zinv), p)
+  ax = bigint_mod(pt.x.mul(zinv2), p)
+  ay = bigint_mod(pt.y.mul(zinv3), p)
+  Ok(P256Affine.new(x: ax, y: ay))
+end
+
+def p256_parse_uncompressed(pub_bytes: Bytes, p: BigInt) -> Result[P256Jac, CryptoError]
+  return Err(CryptoError.invalid_input("P-256 public key must be 65 bytes uncompressed (0x04 || X || Y)")) if pub_bytes.size.to_int != 65 || pub_bytes.byte_at(0) != 0x04_u8
+  xb = Array[UInt8].with_capacity(32_u64)
+  yb = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    xb.push!(pub_bytes.byte_at(1 + i))
+    yb.push!(pub_bytes.byte_at(33 + i))
+    i += 1
+  end
+  x = bigint_from_be_bytes(xb.as_bytes)
+  y = bigint_from_be_bytes(yb.as_bytes)
+  return Err(CryptoError.invalid_input("P-256 coordinates >= p")) if x.compare(p) >= 0 || y.compare(p) >= 0
+  # Verify y^2 == x^3 - 3x + b (mod p)
+  lhs = bigint_mod(y.mul(y), p)
+  rhs = bigint_mod(x.mul(x).mul(x).sub(BigInt.from_i64(3).mul(x)).add(p256_b()), p)
+  return Err(CryptoError.invalid_input("P-256 point not on curve")) if lhs.compare(rhs) != 0
+  Ok(P256Jac.from_affine(x, y))
+end
+
+pub def p256_public_key(priv: FixedArray[UInt8, 32]) -> Result[FixedArray[UInt8, 65], CryptoError]
+  p = p256_p()
+  n = p256_n()
+  pb = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    pb.push!(priv[i])
+    i += 1
+  end
+  d = bigint_from_be_bytes(pb.as_bytes)
+  zeroize!(mut pb)
+  return Err(CryptoError.invalid_input("P-256 private scalar out of range [1, n-1]")) if d.zero? || d.compare(n) >= 0
+  g = P256Jac.from_affine(p256_gx(), p256_gy())
+  q = p256_scalar_mul(g, d, p)
+  aff = try p256_to_affine(q, p)
+  xb = bigint_to_be_bytes(aff.x, 32)
+  yb = bigint_to_be_bytes(aff.y, 32)
+  out: FixedArray[UInt8, 65] = FixedArray.filled(0_u8)
+  out[0] = 0x04_u8
+  i = 0
+  while i < 32
+    out[1 + i] = xb[i]
+    out[33 + i] = yb[i]
+    i += 1
+  end
+  Ok(out)
+end
+
+pub def p256_ecdh(priv: FixedArray[UInt8, 32], peer_pub: Bytes) -> Result[FixedArray[UInt8, 32], CryptoError]
+  p = p256_p()
+  n = p256_n()
+  pb = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    pb.push!(priv[i])
+    i += 1
+  end
+  d = bigint_from_be_bytes(pb.as_bytes)
+  zeroize!(mut pb)
+  return Err(CryptoError.invalid_input("P-256 private scalar out of range")) if d.zero? || d.compare(n) >= 0
+  peer = try p256_parse_uncompressed(peer_pub, p)
+  shared = p256_scalar_mul(peer, d, p)
+  aff = try p256_to_affine(shared, p)
+  xb = bigint_to_be_bytes(aff.x, 32)
+  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 32
+    out[i] = xb[i]
+    i += 1
+  end
+  zeroize!(mut xb)
+  Ok(out)
+end
+
+# RFC 6979 deterministic nonce generation (HMAC-SHA256) for P-256
+def p256_rfc6979_k(priv: FixedArray[UInt8, 32], digest32: Array[UInt8], n: BigInt) -> BigInt
+  v = Array[UInt8].with_capacity(32_u64)
+  k = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    v.push!(0x01_u8)
+    k.push!(0x00_u8)
+    i += 1
+  end
+
+  # K = HMAC(K, V || 0x00 || priv || h1)
+  m0 = Array[UInt8].with_capacity(97_u64)
+  i = 0
+  while i < 32
+    m0.push!(v[i])
+    i += 1
+  end
+  m0.push!(0x00_u8)
+  i = 0
+  while i < 32
+    m0.push!(priv[i])
+    i += 1
+  end
+  i = 0
+  while i < 32
+    m0.push!(digest32[i])
+    i += 1
+  end
+  kh = hmac_sha256(k.as_bytes, m0.as_bytes)
+  i = 0
+  while i < 32
+    k[i] = kh[i]
+    i += 1
+  end
+  vh = hmac_sha256(k.as_bytes, v.as_bytes)
+  i = 0
+  while i < 32
+    v[i] = vh[i]
+    i += 1
+  end
+
+  # K = HMAC(K, V || 0x01 || priv || h1)
+  i = 0
+  while i < 32
+    m0[i] = v[i]
+    i += 1
+  end
+  m0[32] = 0x01_u8
+  kh2 = hmac_sha256(k.as_bytes, m0.as_bytes)
+  i = 0
+  while i < 32
+    k[i] = kh2[i]
+    i += 1
+  end
+  vh2 = hmac_sha256(k.as_bytes, v.as_bytes)
+  i = 0
+  while i < 32
+    v[i] = vh2[i]
+    i += 1
+  end
+
+  while true
+    vh3 = hmac_sha256(k.as_bytes, v.as_bytes)
+    i = 0
+    while i < 32
+      v[i] = vh3[i]
+      i += 1
+    end
+    cand = bigint_from_be_bytes(v.as_bytes)
+    if !cand.zero? && cand.compare(n) < 0
+      zeroize!(mut m0)
+      zeroize!(mut k)
+      zeroize!(mut v)
+      return cand
+    end
+    # Retry with K = HMAC(K, V || 0x00)
+    m_retry = Array[UInt8].with_capacity(33_u64)
+    i = 0
+    while i < 32
+      m_retry.push!(v[i])
+      i += 1
+    end
+    m_retry.push!(0x00_u8)
+    kr = hmac_sha256(k.as_bytes, m_retry.as_bytes)
+    i = 0
+    while i < 32
+      k[i] = kr[i]
+      i += 1
+    end
+    vr = hmac_sha256(k.as_bytes, v.as_bytes)
+    i = 0
+    while i < 32
+      v[i] = vr[i]
+      i += 1
+    end
+  end
+  BigInt.one
+end
+
+pub def p256_sign_digest(priv: FixedArray[UInt8, 32], digest: Bytes) -> Result[FixedArray[UInt8, 64], CryptoError]
+  p = p256_p()
+  n = p256_n()
+  pb = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    pb.push!(priv[i])
+    i += 1
+  end
+  d = bigint_from_be_bytes(pb.as_bytes)
+  zeroize!(mut pb)
+  return Err(CryptoError.invalid_input("P-256 private key out of range")) if d.zero? || d.compare(n) >= 0
+
+  # Truncate/left-pad digest to 32 bytes
+  d32 = Array[UInt8].with_capacity(32_u64)
+  dlen = digest.size.to_int
+  if dlen >= 32
+    i = 0
+    while i < 32
+      d32.push!(digest.byte_at(i))
+      i += 1
+    end
+  else
+    i = 0
+    while i < 32 - dlen
+      d32.push!(0_u8)
+      i += 1
+    end
+    i = 0
+    while i < dlen
+      d32.push!(digest.byte_at(i))
+      i += 1
+    end
+  end
+  z = bigint_from_be_bytes(d32.as_bytes)
+  k = p256_rfc6979_k(priv, d32, n)
+  g = P256Jac.from_affine(p256_gx(), p256_gy())
+  rp = p256_scalar_mul(g, k, p)
+  aff = try p256_to_affine(rp, p)
+  r = bigint_mod(aff.x, n)
+  return Err(CryptoError.of("P-256 r == 0")) if r.zero?
+  kinv = try bigint_mod_inv(k, n)
+  s = bigint_mod(kinv.mul(z.add(r.mul(d))), n)
+  return Err(CryptoError.of("P-256 s == 0")) if s.zero?
+
+  rb = bigint_to_be_bytes(r, 32)
+  sb = bigint_to_be_bytes(s, 32)
+  sig: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
+  i = 0
+  while i < 32
+    sig[i] = rb[i]
+    sig[32 + i] = sb[i]
+    i += 1
+  end
+  Ok(sig)
+end
+
+pub def p256_sign(priv: FixedArray[UInt8, 32], msg: Bytes) -> Result[FixedArray[UInt8, 64], CryptoError]
+  h = sha256(msg)
+  ha = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    ha.push!(h[i])
+    i += 1
+  end
+  p256_sign_digest(priv, ha.as_bytes)
+end
+
+pub def p256_verify_digest(pub_key: Bytes, digest: Bytes, sig_rs: Bytes) -> Bool
+  return false if sig_rs.size.to_int != 64
+  p = p256_p()
+  n = p256_n()
+  q = match p256_parse_uncompressed(pub_key, p)
+    when Ok(pt) then pt
+    when Err(_) then return false
+  end
+
+  rb = Array[UInt8].with_capacity(32_u64)
+  sb = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    rb.push!(sig_rs.byte_at(i))
+    sb.push!(sig_rs.byte_at(32 + i))
+    i += 1
+  end
+  r = bigint_from_be_bytes(rb.as_bytes)
+  s = bigint_from_be_bytes(sb.as_bytes)
+  return false if r.zero? || r.compare(n) >= 0 || s.zero? || s.compare(n) >= 0
+
+  # Leftmost 32 bytes of digest
+  dlen = digest.size.to_int
+  use_len = if dlen > 32 then 32 else dlen end
+  db = Array[UInt8].with_capacity(use_len.to_size)
+  i = 0
+  while i < use_len
+    db.push!(digest.byte_at(i))
+    i += 1
+  end
+  z = bigint_from_be_bytes(db.as_bytes)
+
+  w = match bigint_mod_inv(s, n)
+    when Ok(v)  then v
+    when Err(_) then return false
+  end
+  u1 = bigint_mod(z.mul(w), n)
+  u2 = bigint_mod(r.mul(w), n)
+
+  g = P256Jac.from_affine(p256_gx(), p256_gy())
+  p1 = p256_scalar_mul(g, u1, p)
+  p2 = p256_scalar_mul(q, u2, p)
+  sum = p256_add(p1, p2, p)
+  aff = match p256_to_affine(sum, p)
+    when Ok(a)  then a
+    when Err(_) then return false
+  end
+  bigint_mod(aff.x, n).compare(r) == 0
+end
+
+pub def p256_verify(pub_key: Bytes, msg: Bytes, sig_rs: Bytes) -> Bool
+  h = sha256(msg)
+  ha = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    ha.push!(h[i])
+    i += 1
+  end
+  p256_verify_digest(pub_key, ha.as_bytes, sig_rs)
+end
+
+# ============================================================================
+# RSA (RFC 8017 — PKCS#1 v1.5 & RSA-PSS with SHA-256 / SHA-384)
+# ============================================================================
+
+pub def rsa_mgf1_sha256(seed: Bytes, mask_len: Int64) -> Array[UInt8]
+  out = Array[UInt8].with_capacity(mask_len.to_size)
+  ctr = 0_u32
+  slen = seed.size.to_int
+  while out.size.to_int < mask_len
+    buf = Array[UInt8].with_capacity((slen + 4).to_size)
+    i = 0
+    while i < slen
+      buf.push!(seed.byte_at(i))
+      i += 1
+    end
+    buf.push!(((ctr >> 24_u32) & 255_u32).to_u8)
+    buf.push!(((ctr >> 16_u32) & 255_u32).to_u8)
+    buf.push!(((ctr >> 8_u32) & 255_u32).to_u8)
+    buf.push!((ctr & 255_u32).to_u8)
+    h = sha256(buf.as_bytes)
+    i = 0
+    while i < 32 && out.size.to_int < mask_len
+      out.push!(h[i])
+      i += 1
+    end
+    ctr += 1_u32
+  end
+  out
+end
+
+pub def rsa_mgf1_sha384(seed: Bytes, mask_len: Int64) -> Array[UInt8]
+  out = Array[UInt8].with_capacity(mask_len.to_size)
+  ctr = 0_u32
+  slen = seed.size.to_int
+  while out.size.to_int < mask_len
+    buf = Array[UInt8].with_capacity((slen + 4).to_size)
+    i = 0
+    while i < slen
+      buf.push!(seed.byte_at(i))
+      i += 1
+    end
+    buf.push!(((ctr >> 24_u32) & 255_u32).to_u8)
+    buf.push!(((ctr >> 16_u32) & 255_u32).to_u8)
+    buf.push!(((ctr >> 8_u32) & 255_u32).to_u8)
+    buf.push!((ctr & 255_u32).to_u8)
+    h = sha384(buf.as_bytes)
+    i = 0
+    while i < 48 && out.size.to_int < mask_len
+      out.push!(h[i])
+      i += 1
+    end
+    ctr += 1_u32
+  end
+  out
+end
+
+def rsa_modulus_byte_len(n_be: Bytes) -> Int64
+  # Strip leading zero bytes
+  i = 0
+  len = n_be.size.to_int
+  while i < len && n_be.byte_at(i) == 0_u8
+    i += 1
+  end
+  len - i
+end
+
+def rsa_modulus_bit_len(n_be: Bytes) -> Int64
+  i = 0
+  len = n_be.size.to_int
+  while i < len && n_be.byte_at(i) == 0_u8
+    i += 1
+  end
+  return 0 if i >= len
+  top = n_be.byte_at(i).to_i64
+  bits = 0
+  while top > 0
+    top = top >> 1
+    bits += 1
+  end
+  (len - i - 1) * 8 + bits
+end
+
+def rsa_verify_pkcs1_v15_digest(n_be: Bytes, e_be: Bytes, digest_prefix: Array[UInt8], digest: Bytes, sig: Bytes) -> Bool
+  k = rsa_modulus_byte_len(n_be)
+  return false if k < 64 || sig.size.to_int != k
+  n = bigint_from_be_bytes(n_be)
+  e = bigint_from_be_bytes(e_be)
+  s = bigint_from_be_bytes(sig)
+  return false if s.compare(n) >= 0 || e.zero?
+  m = match s.mod_pow(e, n)
+    when Ok(v)  then v
+    when Err(_) then return false
+  end
+  em = bigint_to_be_bytes(m, k)
+
+  t_len = digest_prefix.size.to_int + digest.size.to_int
+  return false if k < t_len + 11
+
+  # Build expected EM: 0x00 || 0x01 || 0xFF...0xFF || 0x00 || DigestInfo
+  expected = Array[UInt8].with_capacity(k.to_size)
+  expected.push!(0x00_u8)
+  expected.push!(0x01_u8)
+  ps_len = k - t_len - 3
+  i = 0
+  while i < ps_len
+    expected.push!(0xFF_u8)
+    i += 1
+  end
+  expected.push!(0x00_u8)
+  i = 0
+  while i < digest_prefix.size.to_int
+    expected.push!(digest_prefix[i])
+    i += 1
+  end
+  i = 0
+  while i < digest.size.to_int
+    expected.push!(digest.byte_at(i))
+    i += 1
+  end
+  ct_eq?(em.as_bytes, expected.as_bytes)
+end
+
+pub def rsa_pkcs1_v15_verify_sha256(n_be: Bytes, e_be: Bytes, msg: Bytes, sig: Bytes) -> Bool
+  prefix = [0x30_u8, 0x31_u8, 0x30_u8, 0x0d_u8, 0x06_u8, 0x09_u8, 0x60_u8, 0x86_u8, 0x48_u8, 0x01_u8, 0x65_u8, 0x03_u8, 0x04_u8, 0x02_u8, 0x01_u8, 0x05_u8, 0x00_u8, 0x04_u8, 0x20_u8]
+  h = sha256(msg)
+  ha = Array[UInt8].with_capacity(32_u64)
+  i = 0
+  while i < 32
+    ha.push!(h[i])
+    i += 1
+  end
+  rsa_verify_pkcs1_v15_digest(n_be, e_be, prefix, ha.as_bytes, sig)
+end
+
+pub def rsa_pkcs1_v15_verify_sha384(n_be: Bytes, e_be: Bytes, msg: Bytes, sig: Bytes) -> Bool
+  prefix = [0x30_u8, 0x41_u8, 0x30_u8, 0x0d_u8, 0x06_u8, 0x09_u8, 0x60_u8, 0x86_u8, 0x48_u8, 0x01_u8, 0x65_u8, 0x03_u8, 0x04_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x00_u8, 0x04_u8, 0x30_u8]
+  h = sha384(msg)
+  ha = Array[UInt8].with_capacity(48_u64)
+  i = 0
+  while i < 48
+    ha.push!(h[i])
+    i += 1
+  end
+  rsa_verify_pkcs1_v15_digest(n_be, e_be, prefix, ha.as_bytes, sig)
+end
+
+pub def rsa_pkcs1_v15_sign_sha256(n_be: Bytes, d_be: Bytes, msg: Bytes) -> Result[Array[UInt8], CryptoError]
+  k = rsa_modulus_byte_len(n_be)
+  prefix = [0x30_u8, 0x31_u8, 0x30_u8, 0x0d_u8, 0x06_u8, 0x09_u8, 0x60_u8, 0x86_u8, 0x48_u8, 0x01_u8, 0x65_u8, 0x03_u8, 0x04_u8, 0x02_u8, 0x01_u8, 0x05_u8, 0x00_u8, 0x04_u8, 0x20_u8]
+  t_len = prefix.size.to_int + 32
+  return Err(CryptoError.invalid_input("RSA modulus too small for PKCS#1 v1.5 SHA-256")) if k < t_len + 11
+
+  h = sha256(msg)
+  em = Array[UInt8].with_capacity(k.to_size)
+  em.push!(0x00_u8)
+  em.push!(0x01_u8)
+  ps_len = k - t_len - 3
+  i = 0
+  while i < ps_len
+    em.push!(0xFF_u8)
+    i += 1
+  end
+  em.push!(0x00_u8)
+  i = 0
+  while i < prefix.size.to_int
+    em.push!(prefix[i])
+    i += 1
+  end
+  i = 0
+  while i < 32
+    em.push!(h[i])
+    i += 1
+  end
+
+  n = bigint_from_be_bytes(n_be)
+  d = bigint_from_be_bytes(d_be)
+  m = bigint_from_be_bytes(em.as_bytes)
+  sig_int = match m.mod_pow(d, n)
+    when Ok(v)  then v
+    when Err(_) then return Err(CryptoError.of("RSA mod_pow failed"))
+  end
+  Ok(bigint_to_be_bytes(sig_int, k))
+end
+
+pub def rsa_pss_verify_sha256(n_be: Bytes, e_be: Bytes, msg: Bytes, sig: Bytes) -> Bool
+  k = rsa_modulus_byte_len(n_be)
+  mod_bits = rsa_modulus_bit_len(n_be)
+  em_bits = mod_bits - 1
+  em_len = (em_bits + 7) / 8
+  h_len = 32
+  s_len = 32
+  return false if k < 64 || sig.size.to_int != k || em_len < h_len + s_len + 2
+
+  n = bigint_from_be_bytes(n_be)
+  e = bigint_from_be_bytes(e_be)
+  s = bigint_from_be_bytes(sig)
+  return false if s.compare(n) >= 0 || e.zero?
+  m = match s.mod_pow(e, n)
+    when Ok(v)  then v
+    when Err(_) then return false
+  end
+  em = bigint_to_be_bytes(m, em_len)
+
+  return false if em[em_len - 1] != 0xBC_u8
+  db_len = em_len - h_len - 1
+  masked_db = Array[UInt8].with_capacity(db_len.to_size)
+  i = 0
+  while i < db_len
+    masked_db.push!(em[i])
+    i += 1
+  end
+  h_arr = Array[UInt8].with_capacity(h_len.to_size)
+  i = 0
+  while i < h_len
+    h_arr.push!(em[db_len + i])
+    i += 1
+  end
+
+  top_zero_bits = 8 * em_len - em_bits
+  if top_zero_bits > 0
+    top_mask = (0xFF_u64 << (8 - top_zero_bits).to_u64) & 0xFF_u64
+    return false if (masked_db[0].to_u64 & top_mask) != 0_u64
+  end
+
+  db_mask = rsa_mgf1_sha256(h_arr.as_bytes, db_len)
+  db = Array[UInt8].with_capacity(db_len.to_size)
+  i = 0
+  while i < db_len
+    db.push!(masked_db[i] ^ db_mask[i])
+    i += 1
+  end
+  if top_zero_bits > 0
+    keep_mask = (0xFF_u64 >> top_zero_bits.to_u64).to_u8
+    db[0] = db[0] & keep_mask
+  end
+
+  ps_end = db_len - s_len - 1
+  i = 0
+  while i < ps_end
+    return false if db[i] != 0x00_u8
+    i += 1
+  end
+  return false if db[ps_end] != 0x01_u8
+
+  m_hash = sha256(msg)
+  m_prime = Array[UInt8].with_capacity((8 + h_len + s_len).to_size)
+  i = 0
+  while i < 8
+    m_prime.push!(0x00_u8)
+    i += 1
+  end
+  i = 0
+  while i < h_len
+    m_prime.push!(m_hash[i])
+    i += 1
+  end
+  i = 0
+  while i < s_len
+    m_prime.push!(db[ps_end + 1 + i])
+    i += 1
+  end
+
+  h_prime = sha256(m_prime.as_bytes)
+  hp_arr = Array[UInt8].with_capacity(h_len.to_size)
+  i = 0
+  while i < h_len
+    hp_arr.push!(h_prime[i])
+    i += 1
+  end
+  ct_eq?(h_arr.as_bytes, hp_arr.as_bytes)
+end
+
+pub def rsa_pss_verify_sha384(n_be: Bytes, e_be: Bytes, msg: Bytes, sig: Bytes) -> Bool
+  k = rsa_modulus_byte_len(n_be)
+  mod_bits = rsa_modulus_bit_len(n_be)
+  em_bits = mod_bits - 1
+  em_len = (em_bits + 7) / 8
+  h_len = 48
+  s_len = 48
+  return false if k < 128 || sig.size.to_int != k || em_len < h_len + s_len + 2
+
+  n = bigint_from_be_bytes(n_be)
+  e = bigint_from_be_bytes(e_be)
+  s = bigint_from_be_bytes(sig)
+  return false if s.compare(n) >= 0 || e.zero?
+  m = match s.mod_pow(e, n)
+    when Ok(v)  then v
+    when Err(_) then return false
+  end
+  em = bigint_to_be_bytes(m, em_len)
+
+  return false if em[em_len - 1] != 0xBC_u8
+  db_len = em_len - h_len - 1
+  masked_db = Array[UInt8].with_capacity(db_len.to_size)
+  i = 0
+  while i < db_len
+    masked_db.push!(em[i])
+    i += 1
+  end
+  h_arr = Array[UInt8].with_capacity(h_len.to_size)
+  i = 0
+  while i < h_len
+    h_arr.push!(em[db_len + i])
+    i += 1
+  end
+
+  top_zero_bits = 8 * em_len - em_bits
+  if top_zero_bits > 0
+    top_mask = (0xFF_u64 << (8 - top_zero_bits).to_u64) & 0xFF_u64
+    return false if (masked_db[0].to_u64 & top_mask) != 0_u64
+  end
+
+  db_mask = rsa_mgf1_sha384(h_arr.as_bytes, db_len)
+  db = Array[UInt8].with_capacity(db_len.to_size)
+  i = 0
+  while i < db_len
+    db.push!(masked_db[i] ^ db_mask[i])
+    i += 1
+  end
+  if top_zero_bits > 0
+    keep_mask = (0xFF_u64 >> top_zero_bits.to_u64).to_u8
+    db[0] = db[0] & keep_mask
+  end
+
+  ps_end = db_len - s_len - 1
+  i = 0
+  while i < ps_end
+    return false if db[i] != 0x00_u8
+    i += 1
+  end
+  return false if db[ps_end] != 0x01_u8
+
+  m_hash = sha384(msg)
+  m_prime = Array[UInt8].with_capacity((8 + h_len + s_len).to_size)
+  i = 0
+  while i < 8
+    m_prime.push!(0x00_u8)
+    i += 1
+  end
+  i = 0
+  while i < h_len
+    m_prime.push!(m_hash[i])
+    i += 1
+  end
+  i = 0
+  while i < s_len
+    m_prime.push!(db[ps_end + 1 + i])
+    i += 1
+  end
+
+  h_prime = sha384(m_prime.as_bytes)
+  hp_arr = Array[UInt8].with_capacity(h_len.to_size)
+  i = 0
+  while i < h_len
+    hp_arr.push!(h_prime[i])
+    i += 1
+  end
+  ct_eq?(h_arr.as_bytes, hp_arr.as_bytes)
+end
+
+pub def rsa_pss_sign_sha256(n_be: Bytes, d_be: Bytes, msg: Bytes, salt: Bytes) -> Result[Array[UInt8], CryptoError]
+  k = rsa_modulus_byte_len(n_be)
+  mod_bits = rsa_modulus_bit_len(n_be)
+  em_bits = mod_bits - 1
+  em_len = (em_bits + 7) / 8
+  h_len = 32
+  s_len = salt.size.to_int
+  return Err(CryptoError.invalid_input("RSA-PSS salt must be 32 bytes for SHA-256")) if s_len != 32
+  return Err(CryptoError.invalid_input("RSA modulus too small for RSA-PSS SHA-256")) if em_len < h_len + s_len + 2
+
+  m_hash = sha256(msg)
+  m_prime = Array[UInt8].with_capacity((8 + h_len + s_len).to_size)
+  i = 0
+  while i < 8
+    m_prime.push!(0x00_u8)
+    i += 1
+  end
+  i = 0
+  while i < h_len
+    m_prime.push!(m_hash[i])
+    i += 1
+  end
+  i = 0
+  while i < s_len
+    m_prime.push!(salt.byte_at(i))
+    i += 1
+  end
+  h = sha256(m_prime.as_bytes)
+  h_arr = Array[UInt8].with_capacity(h_len.to_size)
+  i = 0
+  while i < h_len
+    h_arr.push!(h[i])
+    i += 1
+  end
+
+  db_len = em_len - h_len - 1
+  db = Array[UInt8].with_capacity(db_len.to_size)
+  ps_len = db_len - s_len - 1
+  i = 0
+  while i < ps_len
+    db.push!(0x00_u8)
+    i += 1
+  end
+  db.push!(0x01_u8)
+  i = 0
+  while i < s_len
+    db.push!(salt.byte_at(i))
+    i += 1
+  end
+
+  db_mask = rsa_mgf1_sha256(h_arr.as_bytes, db_len)
+  em = Array[UInt8].with_capacity(em_len.to_size)
+  i = 0
+  while i < db_len
+    em.push!(db[i] ^ db_mask[i])
+    i += 1
+  end
+  top_zero_bits = 8 * em_len - em_bits
+  if top_zero_bits > 0
+    keep_mask = (0xFF_u64 >> top_zero_bits.to_u64).to_u8
+    em[0] = em[0] & keep_mask
+  end
+  i = 0
+  while i < h_len
+    em.push!(h_arr[i])
+    i += 1
+  end
+  em.push!(0xBC_u8)
+
+  n = bigint_from_be_bytes(n_be)
+  d = bigint_from_be_bytes(d_be)
+  m = bigint_from_be_bytes(em.as_bytes)
+  sig_int = match m.mod_pow(d, n)
+    when Ok(v)  then v
+    when Err(_) then return Err(CryptoError.of("RSA-PSS mod_pow failed"))
+  end
+  Ok(bigint_to_be_bytes(sig_int, k))
 end
