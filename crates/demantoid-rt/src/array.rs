@@ -173,7 +173,7 @@ pub unsafe extern "C" fn dm_array_reverse(a: *mut DmArray) {
     }
     let tmp = dme_alloc(es, AllocHint::Scratch);
     if tmp.is_null() {
-        std::process::abort();
+        crate::io::raw_abort();
     }
     for i in 0..half {
         let pi = data.add(i * es);

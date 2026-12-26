@@ -226,6 +226,8 @@ pub fn resolve_rust_runtime_lib(workspace_hint: Option<&Path>) -> Option<PathBuf
             .arg("build")
             .arg("-p")
             .arg("demantoid-rt")
+            .arg("-p")
+            .arg("demantoid-rt-core")
             .arg("--release")
             .arg("--target-dir")
             .arg(&cache_dir)
@@ -393,6 +395,211 @@ pub struct LinkConfig {
     pub freestanding: bool,
     pub linker_script: Option<PathBuf>,
     pub debug_info: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeLinkMode {
+    None,
+    CoreOnly,
+    Full,
+}
+
+const CORE_RT_SYMBOLS: &[&str] = &[
+    "dm_puts_str",
+    "dm_print_str",
+    "dm_eputs_str",
+    "dm_rt_puts_str",
+    "dm_rt_print_str",
+    "dm_rt_eputs_str",
+    "dm_rt_eprint_str",
+    "dm_puts_i64",
+    "dm_puts_u64",
+    "dm_puts_i128",
+    "dm_puts_u128",
+    "dm_puts_f64",
+    "dm_puts_bool",
+    "dm_rt_stdout_flush",
+    "dm_rt_stderr_flush",
+    "dm_contract_fail",
+    "dm_panic",
+    "dm_rt_panic",
+    "dm_rt_oob_abort",
+    "dm_rt_array_oob_abort",
+    "dm_abort",
+    "dm_rt_string_new",
+    "dm_rt_string_with_capacity",
+    "dm_rt_string_from_static",
+    "dm_rt_string_from_bytes",
+    "dm_rt_string_as_str",
+    "dm_rt_string_clone",
+    "dm_rt_string_drop",
+    "dm_rt_string_push_str",
+    "dm_rt_string_push_bytes",
+    "dm_rt_string_push_byte",
+    "dm_rt_string_push_char",
+    "dm_rt_string_push_i64",
+    "dm_rt_string_push_u64",
+    "dm_rt_string_push_i128",
+    "dm_rt_string_push_u128",
+    "dm_rt_string_push_f64",
+    "dm_rt_string_push_bool",
+    "dm_rt_string_clear",
+    "dm_rt_string_reserve",
+    "dm_rt_string_truncate",
+    "dm_rt_f64_format",
+    "dm_rt_str_len",
+    "dm_rt_str_is_empty",
+    "dm_rt_str_is_blank",
+    "dm_rt_str_eq",
+    "dm_rt_str_trim",
+    "dm_rt_str_starts_with",
+    "dm_rt_str_ends_with",
+    "dm_rt_str_contains",
+    "dm_rt_str_index_of_char",
+    "dm_rt_str_index_of_str",
+    "dm_rt_str_rindex_of_char",
+    "dm_rt_str_rindex_of_str",
+    "dm_rt_str_strip_prefix",
+    "dm_rt_str_strip_suffix",
+    "dm_rt_str_slice",
+    "dm_rt_str_take_chars",
+    "dm_rt_str_byte_at",
+    "dm_rt_str_to_string",
+    "dm_rt_str_upcase",
+    "dm_rt_str_downcase",
+    "dm_rt_str_parse_i64",
+    "dm_rt_str_concat",
+    "dm_rt_str_eq_ci",
+    "dm_rt_array_new",
+    "dm_rt_array_with_capacity",
+    "dm_rt_array_filled_zero",
+    "dm_rt_array_grow_one",
+    "dm_array_push",
+    "dm_array_pop",
+    "dm_array_get_ptr",
+    "dm_array_len",
+    "dm_array_clear",
+    "dm_array_reverse",
+    "dm_rt_array_resize_u8",
+    "dm_rt_array_extend_bytes",
+    "dm_array_free",
+    "dm_cpu_feature_mask",
+    "dm_cpu_mask_matches",
+    "dm_cpu_spin_hint",
+    "dm_cpu_cycles",
+    "dm_rt_time_monotonic_ns",
+];
+
+fn select_runtime_link_mode_from_obj(
+    obj_path: &Path,
+    fallback_ir: &str,
+    has_core_lib: bool,
+) -> RuntimeLinkMode {
+    if let Ok(out) = Command::new("llvm-nm")
+        .args(["--undefined-only", "--just-symbol-name"])
+        .arg(obj_path)
+        .output()
+    {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut any_rt = false;
+            for line in stdout.lines() {
+                let raw = line.trim();
+                if raw.starts_with("_ZN")
+                    || raw.starts_with("__ZN")
+                    || raw.starts_with("rust_")
+                    || raw.starts_with("_rust_")
+                {
+                    return RuntimeLinkMode::Full;
+                }
+                let sym = raw
+                    .strip_prefix('_')
+                    .filter(|s| s.starts_with("dm_") || s.starts_with("dme_"))
+                    .unwrap_or(raw);
+                if sym.starts_with("dm_") || sym.starts_with("dme_") {
+                    any_rt = true;
+                    if !has_core_lib || !CORE_RT_SYMBOLS.contains(&sym) {
+                        return RuntimeLinkMode::Full;
+                    }
+                }
+            }
+            return if !any_rt {
+                RuntimeLinkMode::None
+            } else if has_core_lib {
+                RuntimeLinkMode::CoreOnly
+            } else {
+                RuntimeLinkMode::Full
+            };
+        }
+    }
+    select_runtime_link_mode(fallback_ir, has_core_lib)
+}
+
+fn select_runtime_link_mode(ir: &str, has_core_lib: bool) -> RuntimeLinkMode {
+    let mut defined: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for line in ir.lines() {
+        let t = line.trim_start();
+        if t.starts_with("define ") {
+            if let Some(at) = t.find('@') {
+                let rest = &t[at + 1..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                if end > 0 {
+                    defined.insert(&rest[..end]);
+                }
+            }
+        }
+    }
+
+    let mut in_body = false;
+    let mut any_rt = false;
+    for line in ir.lines() {
+        let t = line.trim();
+        if t.starts_with("define ") {
+            in_body = true;
+            continue;
+        }
+        if t == "}" {
+            in_body = false;
+            continue;
+        }
+        if !in_body {
+            continue;
+        }
+        // Scan all `@dm_*` or `@dme_*` symbol references inside function bodies
+        let bytes = t.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            if bytes[idx] == b'@' {
+                let start = idx + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let sym = &t[start..end];
+                if (sym.starts_with("dm_") || sym.starts_with("dme_")) && !defined.contains(sym) {
+                    any_rt = true;
+                    if !has_core_lib || !CORE_RT_SYMBOLS.contains(&sym) {
+                        return RuntimeLinkMode::Full;
+                    }
+                }
+                idx = end;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    if !any_rt {
+        RuntimeLinkMode::None
+    } else if has_core_lib {
+        RuntimeLinkMode::CoreOnly
+    } else {
+        RuntimeLinkMode::Full
+    }
 }
 
 /// Output artifact paths produced by the LLVM pipeline.
@@ -1141,6 +1348,7 @@ pub fn run_llvm_pipeline_with_options(
 
     // Optional cross-language bitcode LTO with `libdemantoid_rt.bc` when enabled and
     // LLVM major versions match; automatically falls back to native `libdemantoid_rt.a`.
+    let mut rt_bitcode_merged = false;
     if pipeline_opts.rt_bitcode_lto
         && !link_cfg.freestanding
         && opt_cfg.target_spec().supports_native_host_link()
@@ -1163,6 +1371,7 @@ pub fn run_llvm_pipeline_with_options(
             .is_ok()
             {
                 opt_input_path = merged_rt_bc;
+                rt_bitcode_merged = true;
             }
         }
     }
@@ -1393,16 +1602,24 @@ pub fn run_llvm_pipeline_with_options(
             link_cmd.arg("-fuse-ld=lld");
         }
         // Smart dead-stripping: only link referenced functions/data from user code, std/, and demantoid-rt.
+        let strip_all = opt_cfg.level.is_size() && !link_cfg.debug_info;
         match spec.os {
             TargetOs::Linux | TargetOs::Freebsd => {
                 link_cmd.arg("-Wl,--gc-sections");
-                if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
+                if has_lld() {
+                    link_cmd.arg("-Wl,--icf=safe");
+                }
+                if strip_all {
+                    link_cmd.arg("-Wl,--strip-all");
+                } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
                     link_cmd.arg("-Wl,--strip-debug");
                 }
             }
             TargetOs::Macos => {
                 link_cmd.arg("-Wl,-dead_strip");
-                if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
+                if strip_all {
+                    link_cmd.arg("-Wl,-S").arg("-Wl,-x");
+                } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
                     link_cmd.arg("-Wl,-S");
                 }
             }
@@ -1411,7 +1628,9 @@ pub fn run_llvm_pipeline_with_options(
                     link_cmd.arg("-Wl,/OPT:REF");
                 } else {
                     link_cmd.arg("-Wl,--gc-sections");
-                    if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
+                    if strip_all {
+                        link_cmd.arg("-Wl,--strip-all");
+                    } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
                         link_cmd.arg("-Wl,--strip-debug");
                     }
                 }
@@ -1448,8 +1667,30 @@ pub fn run_llvm_pipeline_with_options(
             }
         }
 
-        // Link pure-Rust demantoid-rt staticlib (`libdemantoid_rt.a`).
-        link_cmd.arg(&link_cfg.runtime_c_path);
+        // Smart 3-tier runtime selection:
+        //   - None:     zero external `@dm_*` calls -> skip runtime completely (~4 KB binary!)
+        //   - CoreOnly: all `@dm_*` calls satisfied by `#![no_std]` `libdemantoid_rt_core.a` (~8-20 KB, 0 Rust std!)
+        //   - Full:     needs full `libdemantoid_rt.a` (String/Array/DME/FS/Net/Sync/GPU)
+        let rt_core_name = if cfg!(windows) {
+            "demantoid_rt_core.lib"
+        } else {
+            "libdemantoid_rt_core.a"
+        };
+        let rt_core_path = link_cfg.runtime_c_path.with_file_name(rt_core_name);
+        let rt_mode = if rt_bitcode_merged {
+            RuntimeLinkMode::Full
+        } else {
+            select_runtime_link_mode_from_obj(&obj_path, raw_ir, rt_core_path.is_file())
+        };
+        match rt_mode {
+            RuntimeLinkMode::None => {}
+            RuntimeLinkMode::CoreOnly => {
+                link_cmd.arg(&rt_core_path);
+            }
+            RuntimeLinkMode::Full => {
+                link_cmd.arg(&link_cfg.runtime_c_path);
+            }
+        }
 
         for dir in &link_cfg.link_dirs {
             link_cmd.arg(format!("-L{dir}"));

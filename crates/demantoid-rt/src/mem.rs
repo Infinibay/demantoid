@@ -16,24 +16,32 @@ extern "C" {
 #[inline(never)]
 #[cold]
 pub(crate) fn dm_oom_abort(what: &str) -> ! {
-    eprintln!("demantoid: allocation overflow or out of memory in {what}");
-    std::process::abort();
+    crate::io::raw_write_stderr_str("demantoid: allocation overflow or out of memory in ");
+    crate::io::raw_write_stderr_str(what);
+    crate::io::raw_write_stderr_str("\n");
+    crate::io::raw_abort();
 }
 
 #[inline(never)]
 #[cold]
 pub(crate) fn dm_str_oob_abort(idx: usize, len: usize) -> ! {
-    eprintln!("index out of bounds: byte index {idx} is outside 0...{len}");
-    crate::io::maybe_print_backtrace();
-    std::process::exit(101);
+    crate::io::raw_write_stderr_str("index out of bounds: byte index ");
+    crate::io::raw_write_u64(2, idx as u64);
+    crate::io::raw_write_stderr_str(" is outside 0...");
+    crate::io::raw_write_u64(2, len as u64);
+    crate::io::raw_write_stderr_str("\n");
+    crate::io::raw_exit(101);
 }
 
 #[inline(never)]
 #[cold]
 pub(crate) fn dm_array_oob_abort(idx: usize, len: usize) -> ! {
-    eprintln!("index out of bounds: array index {idx} is outside 0...{len}");
-    crate::io::maybe_print_backtrace();
-    std::process::exit(101);
+    crate::io::raw_write_stderr_str("index out of bounds: array index ");
+    crate::io::raw_write_u64(2, idx as u64);
+    crate::io::raw_write_stderr_str(" is outside 0...");
+    crate::io::raw_write_u64(2, len as u64);
+    crate::io::raw_write_stderr_str("\n");
+    crate::io::raw_exit(101);
 }
 
 #[no_mangle]
@@ -119,11 +127,12 @@ unsafe fn dm_pool_slot_ptr(pool: &DmPool, idx: usize) -> *mut u8 {
 #[inline(never)]
 #[cold]
 fn dm_pool_invalid_abort(h: DmHandle) -> ! {
-    eprintln!(
-        "demantoid: stale or invalid Handle(idx={}, gen={})",
-        h.idx, h.gen
-    );
-    std::process::abort();
+    crate::io::raw_write_stderr_str("demantoid: stale or invalid Handle(idx=");
+    crate::io::raw_write_u64(2, h.idx as u64);
+    crate::io::raw_write_stderr_str(", gen=");
+    crate::io::raw_write_u64(2, h.gen as u64);
+    crate::io::raw_write_stderr_str(")\n");
+    crate::io::raw_abort();
 }
 
 #[no_mangle]

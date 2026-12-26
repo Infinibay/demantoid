@@ -626,11 +626,13 @@ impl LlvmCodegen {
             .unwrap();
             writeln!(self.body_ir, "entry:").unwrap();
             let main_body_start = self.body_ir.len();
-            writeln!(
-                self.body_ir,
-                "  call void @dm_rt_init_args(i32 %argc, ptr %argv)"
-            )
-            .unwrap();
+            if self.body_ir.contains("@dm_rt_args_") || self.outlined_fns.contains("@dm_rt_args_") {
+                writeln!(
+                    self.body_ir,
+                    "  call void @dm_rt_init_args(i32 %argc, ptr %argv)"
+                )
+                .unwrap();
+            }
             match main_meta.ret {
                 CgTy::Void => {
                     writeln!(self.body_ir, "  call void @{}()", main_meta.llvm_name).unwrap();

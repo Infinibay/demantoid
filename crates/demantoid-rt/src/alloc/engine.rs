@@ -109,26 +109,29 @@ pub unsafe fn dme_usable_size(ptr: *const u8) -> usize {
 
 #[cold]
 #[inline(never)]
+fn dme_trap(msg: &str, ptr: *const u8) -> ! {
+    crate::io::raw_write_stderr_str(msg);
+    crate::io::raw_write_stderr_str(" ");
+    crate::io::raw_write_stderr_hex(ptr as usize);
+    crate::io::raw_write_stderr_str("\n");
+    crate::io::raw_abort();
+}
+
+#[cold]
+#[inline(never)]
 unsafe fn dme_free_debug_checked(ptr: *mut u8) {
     let kind = dme_ptr_kind(ptr);
     if kind == PTR_KIND_FOREIGN || kind == PTR_KIND_HUGE_CONT {
-        eprintln!(
-            "[DME FFI TRAP] attempted dme_free on non-DME or interior huge pointer {ptr:p} (kind={kind})"
-        );
-        std::process::abort();
+        dme_trap("[DME FFI TRAP] attempted dme_free on non-DME or interior huge pointer", ptr);
     }
     let seg = SegmentHeader::from_ptr(ptr);
     if (*seg).magic != DME_SEG_MAGIC {
-        eprintln!("[DME FFI TRAP] corrupted or non-DME segment header at {seg:p} for {ptr:p}");
-        std::process::abort();
+        dme_trap("[DME FFI TRAP] corrupted or non-DME segment header for", ptr);
     }
     if (*seg).kind == SEG_KIND_HUGE {
         let expected = (seg as usize) + (*seg).huge_data_offset;
         if (ptr as usize) != expected {
-            eprintln!(
-                "[DME DEBUG TRAP] interior pointer free on huge segment: ptr={ptr:p}, base=0x{expected:x}"
-            );
-            std::process::abort();
+            dme_trap("[DME DEBUG TRAP] interior pointer free on huge segment", ptr);
         }
         free_huge(seg);
         return;
@@ -136,36 +139,26 @@ unsafe fn dme_free_debug_checked(ptr: *mut u8) {
 
     let slice_idx = ((ptr as usize) - (seg as usize)) >> SLICE_SHIFT;
     if slice_idx == 0 || ((*seg).slice_bitmap & (1u32 << slice_idx)) == 0 {
-        eprintln!(
-            "[DME DEBUG TRAP] invalid or already-freed slice {slice_idx} for ptr {ptr:p}"
-        );
-        std::process::abort();
+        dme_trap("[DME DEBUG TRAP] invalid or already-freed slice for ptr", ptr);
     }
     let page = &(*seg).pages[slice_idx];
     let (blk_idx, poison_len) = if page.class_idx == CLASS_LARGE {
         let base = SegmentHeader::slice_base(seg, slice_idx);
         if ptr != base {
-            eprintln!(
-                "[DME DEBUG TRAP] interior pointer free on large slice: ptr={ptr:p}, base={base:p}"
-            );
-            std::process::abort();
+            dme_trap("[DME DEBUG TRAP] interior pointer free on large slice", ptr);
         }
         (0usize, page.block_size as usize)
     } else {
         let bs = page.block_size as usize;
         let off = (ptr as usize).wrapping_sub(page.slice_base as usize);
         if bs == 0 || !off.is_multiple_of(bs) {
-            eprintln!(
-                "[DME DEBUG TRAP] misaligned/interior pointer free on small slice: ptr={ptr:p}, block_size={bs}"
-            );
-            std::process::abort();
+            dme_trap("[DME DEBUG TRAP] misaligned/interior pointer free on small slice", ptr);
         }
         (off / bs, bs)
     };
 
     if dme_is_debug() && !(*seg).debug_check_and_clear_alloc(slice_idx, blk_idx) {
-        eprintln!("[DME DEBUG TRAP] double-free detected at {ptr:p}");
-        std::process::abort();
+        dme_trap("[DME DEBUG TRAP] double-free detected at", ptr);
     }
 
     let is_debug = dme_is_debug();
@@ -230,10 +223,7 @@ unsafe fn dme_free_slow(seg: *mut SegmentHeader, ptr: *mut u8, owner: u64) {
     // Always verify DME ownership on the cold path (~1-2 ns, 0 cost on fast path).
     let kind = dme_ptr_kind(ptr);
     if kind == PTR_KIND_FOREIGN || kind == PTR_KIND_HUGE_CONT {
-        eprintln!(
-            "[DME FFI TRAP] attempted dme_free on non-DME or interior huge pointer {ptr:p} (kind={kind})"
-        );
-        std::process::abort();
+        dme_trap("[DME FFI TRAP] attempted dme_free on non-DME or interior huge pointer", ptr);
     }
     if (*seg).kind == SEG_KIND_HUGE {
         free_huge(seg);
@@ -265,10 +255,7 @@ pub unsafe fn dme_realloc(ptr: *mut u8, new_size: usize, hint: AllocHint) -> *mu
     if dme_check_enabled() {
         let kind = dme_ptr_kind(ptr);
         if kind == PTR_KIND_FOREIGN || kind == PTR_KIND_HUGE_CONT {
-            eprintln!(
-                "[DME FFI TRAP] attempted dme_realloc on non-DME or interior huge pointer {ptr:p} (kind={kind})"
-            );
-            std::process::abort();
+            dme_trap("[DME FFI TRAP] attempted dme_realloc on non-DME or interior huge pointer", ptr);
         }
     }
 

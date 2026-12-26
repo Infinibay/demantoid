@@ -1,6 +1,6 @@
 //! Standard I/O (stdout/stderr/stdin) and Design-by-Contract / panic handlers.
 
-use core::ffi::{c_char, c_int, CStr};
+use core::ffi::{c_char, c_int, c_void, CStr};
 use std::io::{self, BufRead, Read, Write};
 
 use crate::math::format_f64_g6;
@@ -8,69 +8,205 @@ use crate::string::{
     dm_rt_string_push_str, dm_string_from_rust_bytes, dm_string_from_static, DmStr, DmString,
 };
 
+extern "C" {
+    #[cfg(unix)]
+    fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    #[cfg(windows)]
+    #[link_name = "_write"]
+    fn write(fd: c_int, buf: *const c_void, count: core::ffi::c_uint) -> c_int;
+    fn abort() -> !;
+    #[cfg(unix)]
+    fn _exit(status: c_int) -> !;
+    #[cfg(windows)]
+    fn exit(status: c_int) -> !;
+}
+
+#[inline]
+pub(crate) fn raw_write_fd(fd: c_int, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let rem = bytes.len() - off;
+        let ptr = unsafe { bytes.as_ptr().add(off) as *const c_void };
+        #[cfg(unix)]
+        let n = unsafe { write(fd, ptr, rem) };
+        #[cfg(windows)]
+        let n = unsafe { write(fd, ptr, rem.min(u32::MAX as usize) as core::ffi::c_uint) as isize };
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
+    }
+}
+
+#[inline]
+pub(crate) fn raw_write_stdout(bytes: &[u8]) {
+    raw_write_fd(1, bytes);
+}
+
+#[inline]
+pub(crate) fn raw_write_stderr(bytes: &[u8]) {
+    raw_write_fd(2, bytes);
+}
+
+#[inline]
+pub(crate) fn raw_write_stderr_str(s: &str) {
+    raw_write_stderr(s.as_bytes());
+}
+
+pub(crate) fn raw_write_u64(fd: c_int, mut v: u64) {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    if v == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while v > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    raw_write_fd(fd, &buf[pos..]);
+}
+
+pub(crate) fn raw_write_i64(fd: c_int, v: i64) {
+    if v < 0 {
+        raw_write_fd(fd, b"-");
+        raw_write_u64(fd, v.unsigned_abs());
+    } else {
+        raw_write_u64(fd, v as u64);
+    }
+}
+
+pub(crate) fn raw_write_u128(fd: c_int, mut v: u128) {
+    let mut buf = [0u8; 44];
+    let mut pos = buf.len();
+    if v == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while v > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    raw_write_fd(fd, &buf[pos..]);
+}
+
+pub(crate) fn raw_write_i128(fd: c_int, v: i128) {
+    if v < 0 {
+        raw_write_fd(fd, b"-");
+        raw_write_u128(fd, v.unsigned_abs());
+    } else {
+        raw_write_u128(fd, v as u128);
+    }
+}
+
+pub(crate) fn raw_write_stderr_hex(mut v: usize) {
+    let mut buf = [0u8; 20];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut tmp = [0u8; 16];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 {
+            let d = (v & 0xf) as u8;
+            tmp[n] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+            n += 1;
+            v >>= 4;
+        }
+    }
+    for i in 0..n {
+        buf[2 + i] = tmp[n - 1 - i];
+    }
+    raw_write_stderr(&buf[..(2 + n)]);
+}
+
+#[inline(never)]
+#[cold]
+pub(crate) fn raw_abort() -> ! {
+    unsafe { abort() }
+}
+
+#[inline(never)]
+#[cold]
+pub(crate) fn raw_exit(code: c_int) -> ! {
+    #[cfg(unix)]
+    unsafe {
+        _exit(code)
+    }
+    #[cfg(windows)]
+    unsafe {
+        exit(code)
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dm_puts_str(s: DmStr) {
-    let mut out = io::stdout().lock();
     if s.len > 0 && !s.ptr.is_null() {
-        let _ = out.write_all(s.as_slice());
+        raw_write_stdout(s.as_slice());
     }
-    let _ = out.write_all(b"\n");
+    raw_write_stdout(b"\n");
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_print_str(s: DmStr) {
     if s.len > 0 && !s.ptr.is_null() {
-        let mut out = io::stdout().lock();
-        let _ = out.write_all(s.as_slice());
+        raw_write_stdout(s.as_slice());
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_eputs_str(s: DmStr) {
-    let mut err = io::stderr().lock();
     if s.len > 0 && !s.ptr.is_null() {
-        let _ = err.write_all(s.as_slice());
+        raw_write_stderr(s.as_slice());
     }
-    let _ = err.write_all(b"\n");
+    raw_write_stderr(b"\n");
 }
 
 #[no_mangle]
 pub extern "C" fn dm_puts_i64(v: i64) {
-    let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{v}");
+    raw_write_i64(1, v);
+    raw_write_stdout(b"\n");
 }
 
 #[no_mangle]
 pub extern "C" fn dm_puts_u64(v: u64) {
-    let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{v}");
+    raw_write_u64(1, v);
+    raw_write_stdout(b"\n");
 }
 
 #[no_mangle]
 pub extern "C" fn dm_puts_i128(lo: u64, hi: i64) {
     let val = ((lo as u128) | ((hi as u64 as u128) << 64)) as i128;
-    let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{val}");
+    raw_write_i128(1, val);
+    raw_write_stdout(b"\n");
 }
 
 #[no_mangle]
 pub extern "C" fn dm_puts_u128(lo: u64, hi: u64) {
     let val = (lo as u128) | ((hi as u128) << 64);
-    let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{val}");
+    raw_write_u128(1, val);
+    raw_write_stdout(b"\n");
 }
 
 #[no_mangle]
 pub extern "C" fn dm_puts_f64(v: f64) {
-    let mut out = io::stdout().lock();
     let s = format_f64_g6(v);
-    let _ = writeln!(out, "{s}");
+    raw_write_stdout(s.as_bytes());
+    raw_write_stdout(b"\n");
 }
 
 #[no_mangle]
 pub extern "C" fn dm_puts_bool(v: c_int) {
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(if v != 0 { b"true\n" } else { b"false\n" });
+    raw_write_stdout(if v != 0 { b"true\n" } else { b"false\n" });
 }
 
 #[no_mangle]
@@ -97,19 +233,18 @@ pub unsafe extern "C" fn dm_rt_eputs_str(s: *const DmStr) {
 #[no_mangle]
 pub unsafe extern "C" fn dm_rt_eprint_str(s: *const DmStr) {
     if !s.is_null() && (*s).len > 0 && !(*s).ptr.is_null() {
-        let mut err = io::stderr().lock();
-        let _ = err.write_all((*s).as_slice());
+        raw_write_stderr((*s).as_slice());
     }
 }
 
 #[no_mangle]
 pub extern "C" fn dm_rt_stdout_flush() {
-    let _ = io::stdout().flush();
+    // Unbuffered raw write(1, ...) flushes immediately.
 }
 
 #[no_mangle]
 pub extern "C" fn dm_rt_stderr_flush() {
-    let _ = io::stderr().flush();
+    // Unbuffered raw write(2, ...) flushes immediately.
 }
 
 #[no_mangle]
@@ -211,12 +346,14 @@ pub unsafe extern "C" fn dm_contract_fail(
     fn_name: *const c_char,
     expr: *const c_char,
 ) -> ! {
-    let k = cstr_to_str(kind, "");
-    let f = cstr_to_str(fn_name, "");
-    let e = cstr_to_str(expr, "");
-    let _ = writeln!(std::io::stderr(), "CONTRACT VIOLATION [{k}] in `{f}`: {e}");
-    maybe_print_backtrace();
-    std::process::exit(101);
+    raw_write_stderr_str("CONTRACT VIOLATION [");
+    raw_write_stderr_str(cstr_to_str(kind, ""));
+    raw_write_stderr_str("] in `");
+    raw_write_stderr_str(cstr_to_str(fn_name, ""));
+    raw_write_stderr_str("`: ");
+    raw_write_stderr_str(cstr_to_str(expr, ""));
+    raw_write_stderr_str("\n");
+    raw_exit(101);
 }
 
 #[no_mangle]
@@ -245,23 +382,23 @@ pub unsafe extern "C" fn dm_rt_contract_fail_at(
 #[no_mangle]
 #[cold]
 pub unsafe extern "C" fn dm_panic(msg: *const c_char) -> ! {
-    let m = cstr_to_str(msg, "panic");
-    let _ = writeln!(std::io::stderr(), "demantoid panic: {m}");
-    maybe_print_backtrace();
-    std::process::exit(101);
+    raw_write_stderr_str("demantoid panic: ");
+    raw_write_stderr_str(cstr_to_str(msg, "panic"));
+    raw_write_stderr_str("\n");
+    raw_exit(101);
 }
 
 #[no_mangle]
 #[cold]
 pub unsafe extern "C" fn dm_rt_panic(msg: *const DmStr) -> ! {
-    let text = if msg.is_null() {
-        String::from("panic")
+    raw_write_stderr_str("panic: ");
+    if msg.is_null() || (*msg).ptr.is_null() || (*msg).len == 0 {
+        raw_write_stderr_str("panic");
     } else {
-        String::from_utf8_lossy((*msg).as_slice()).into_owned()
-    };
-    let _ = writeln!(std::io::stderr(), "panic: {text}");
-    maybe_print_backtrace();
-    std::process::exit(101);
+        raw_write_stderr((*msg).as_slice());
+    }
+    raw_write_stderr_str("\n");
+    raw_exit(101);
 }
 
 #[no_mangle]
@@ -289,12 +426,12 @@ pub unsafe extern "C" fn dm_rt_panic_at(
 #[no_mangle]
 #[cold]
 pub extern "C" fn dm_rt_oob_abort(index: i64, len: i64) -> ! {
-    let _ = writeln!(
-        std::io::stderr(),
-        "index out of bounds: index {index} is outside 0...{len}"
-    );
-    maybe_print_backtrace();
-    std::process::exit(101);
+    raw_write_stderr_str("index out of bounds: index ");
+    raw_write_i64(2, index);
+    raw_write_stderr_str(" is outside 0...");
+    raw_write_i64(2, len);
+    raw_write_stderr_str("\n");
+    raw_exit(101);
 }
 
 #[no_mangle]
@@ -323,5 +460,5 @@ pub unsafe extern "C" fn dm_rt_oob_abort_at(
 
 #[no_mangle]
 pub extern "C" fn dm_abort() -> ! {
-    std::process::abort();
+    raw_abort();
 }

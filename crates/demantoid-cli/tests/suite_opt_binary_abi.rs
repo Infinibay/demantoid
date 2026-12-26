@@ -3678,8 +3678,8 @@ end
         .expect("stat built binary")
         .len();
     assert!(
-        size_bytes < 1_500_000,
-        "release binary should be dead-stripped below 1.5 MB, got {} bytes",
+        size_bytes < 40_000,
+        "minimal puts release binary should use no_std core runtime (< 40 KB), got {} bytes",
         size_bytes
     );
 
@@ -3762,5 +3762,56 @@ end
     assert!(
         line_table_o0.contains("dwarf_demo_o0.dm"),
         "-O0 DWARF decoded line table must reference `dwarf_demo_o0.dm`"
+    );
+}
+
+#[test]
+fn opt_89_three_tier_runtime_minimizes_binary_size_at_o3_and_oz() {
+    let dir = TestDir::new("three_tier_rt_size");
+
+    // Tier 1 (RuntimeLinkMode::None): pure return 0 -> zero runtime linked
+    let src_none = "module PureZero\ndef main -> Int64\n  0\nend\n";
+    let b_none_o3 = build_native_with_dm(&dir, "pure_zero_o3", src_none, &["-O3"]);
+    let b_none_oz = build_native_with_dm(&dir, "pure_zero_oz", src_none, &["-Oz"]);
+    assert_eq!(run_bin(&b_none_o3.bin), "");
+    assert_eq!(run_bin(&b_none_oz.bin), "");
+    let sz_none_o3 = std::fs::metadata(&b_none_o3.bin).unwrap().len();
+    let sz_none_oz = std::fs::metadata(&b_none_oz.bin).unwrap().len();
+    assert!(
+        sz_none_o3 < 16_384,
+        "Tier-None -O3 binary should be < 16 KB, got {sz_none_o3} bytes"
+    );
+    assert!(
+        sz_none_oz < 12_288,
+        "Tier-None -Oz binary should be < 12 KB, got {sz_none_oz} bytes"
+    );
+
+    // Tier 2 (RuntimeLinkMode::CoreOnly): puts + String interpolation + Array + Str helpers
+    let src_core = r#"module CoreOnlyDemo
+def main -> Int64
+  mut arr: Array[Int64] = []
+  arr.push!(10)
+  arr.push!(32)
+  sum = arr[0] + arr[1]
+  msg = "  hello #{sum}  "
+  trimmed = msg.as_str.trim
+  up = trimmed.upcase
+  puts up
+  0
+end
+"#;
+    let b_core_o3 = build_native_with_dm(&dir, "core_only_o3", src_core, &["-O3"]);
+    let b_core_oz = build_native_with_dm(&dir, "core_only_oz", src_core, &["-Oz"]);
+    assert_eq!(run_bin(&b_core_o3.bin).trim(), "HELLO 42");
+    assert_eq!(run_bin(&b_core_oz.bin).trim(), "HELLO 42");
+    let sz_core_o3 = std::fs::metadata(&b_core_o3.bin).unwrap().len();
+    let sz_core_oz = std::fs::metadata(&b_core_oz.bin).unwrap().len();
+    assert!(
+        sz_core_o3 < 40_960,
+        "Tier-CoreOnly -O3 binary should be < 40 KB, got {sz_core_o3} bytes"
+    );
+    assert!(
+        sz_core_oz < 32_768,
+        "Tier-CoreOnly -Oz binary should be < 32 KB, got {sz_core_oz} bytes"
     );
 }

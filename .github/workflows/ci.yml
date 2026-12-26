@@ -45,7 +45,7 @@ jobs:
           llvm-link --version
 
       - name: Build pure-Rust runtime & compiler CLI
-        run: cargo build --release -p demantoid-rt -p demantoid-cli
+        run: cargo build --release -p demantoid-rt -p demantoid-rt-core -p demantoid-cli
 
       - name: Run Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings

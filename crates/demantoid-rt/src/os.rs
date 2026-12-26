@@ -2,7 +2,7 @@
 
 use core::ffi::{c_char, c_int, CStr};
 use std::io;
-use std::sync::{Mutex, RwLock, RwLockReadGuard};
+use std::sync::{RwLock, RwLockReadGuard};
 
 static ENV_LOCK: RwLock<()> = RwLock::new(());
 
@@ -314,34 +314,23 @@ pub extern "C" fn dm_os_errno_to_kind(err: i32) -> i32 {
 
 // ==================== CLI Args & Env ====================
 
-static ARGS_STORE: Mutex<Option<Vec<Vec<u8>>>> = Mutex::new(None);
+static ARGC_STORE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+static ARGV_STORE: core::sync::atomic::AtomicPtr<*const c_char> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 #[no_mangle]
 pub unsafe extern "C" fn dm_rt_init_args(argc: c_int, argv: *const *const c_char) {
-    let mut list = Vec::new();
-    if argc > 0 && !argv.is_null() {
-        for i in 0..(argc as usize) {
-            let p = *argv.add(i);
-            if p.is_null() {
-                list.push(Vec::new());
-            } else {
-                list.push(CStr::from_ptr(p).to_bytes().to_vec());
-            }
-        }
-    }
-    if let Ok(mut guard) = ARGS_STORE.lock() {
-        *guard = Some(list);
-    }
+    ARGC_STORE.store(argc, core::sync::atomic::Ordering::Relaxed);
+    ARGV_STORE.store(
+        argv as *mut *const c_char,
+        core::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 #[no_mangle]
 pub extern "C" fn dm_rt_args_count() -> i64 {
-    if let Ok(guard) = ARGS_STORE.lock() {
-        if let Some(ref v) = *guard {
-            return v.len() as i64;
-        }
-    }
-    0
+    let n = ARGC_STORE.load(core::sync::atomic::Ordering::Relaxed);
+    if n > 0 { n as i64 } else { 0 }
 }
 
 #[no_mangle]
@@ -349,16 +338,13 @@ pub unsafe extern "C" fn dm_rt_args_get(out: *mut DmString, idx: i64) {
     if out.is_null() {
         return;
     }
-    let Ok(i) = usize::try_from(idx) else {
-        *out = dm_string_from_static(c"".as_ptr(), 0);
-        return;
-    };
-    if let Ok(guard) = ARGS_STORE.lock() {
-        if let Some(ref v) = *guard {
-            if let Some(bytes) = v.get(i) {
-                *out = dm_string_from_rust_bytes(bytes);
-                return;
-            }
+    let n = ARGC_STORE.load(core::sync::atomic::Ordering::Relaxed);
+    let argv = ARGV_STORE.load(core::sync::atomic::Ordering::Relaxed);
+    if idx >= 0 && idx < (n as i64) && !argv.is_null() {
+        let p = *argv.add(idx as usize);
+        if !p.is_null() {
+            *out = dm_string_from_rust_bytes(CStr::from_ptr(p).to_bytes());
+            return;
         }
     }
     *out = dm_string_from_static(c"".as_ptr(), 0);

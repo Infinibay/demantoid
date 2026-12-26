@@ -1,0 +1,10 @@
+[package]
+name = "demantoid-rt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-std minimal core C-ABI runtime for Demantoid (puts, print, panic/oob/contract aborts)"
+
+[lib]
+name = "demantoid_rt_core"
+crate-type = ["staticlib"]

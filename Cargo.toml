@@ -10,6 +10,7 @@ members = [
     "crates/demantoid-codegen-llvm",
     "crates/demantoid-lsp",
     "crates/demantoid-rt",
+    "crates/demantoid-rt-core",
     "crates/demantoid-cli",
 ]
 
@@ -19,3 +20,6 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/Infinibay/demantoid"
 homepage = "https://infinibay.github.io/demantoid/"
+
+[profile.release]
+panic = "abort"

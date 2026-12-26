@@ -66,6 +66,10 @@ name = "demantoid-rt"
 version = "0.3.0"
 
 [[package]]
+name = "demantoid-rt-core"
+version = "0.3.0"
+
+[[package]]
 name = "demantoid-typeck"
 version = "0.3.0"
 dependencies = [

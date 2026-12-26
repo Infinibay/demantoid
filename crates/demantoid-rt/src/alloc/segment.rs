@@ -596,10 +596,10 @@ pub(crate) unsafe fn free_huge(seg: *mut SegmentHeader) {
     let total = (*seg).huge_total_size;
     let prev_kind = unregister_huge_segment(seg as *const u8, total);
     if dme_check_enabled() && prev_kind != PTR_KIND_HUGE_HEAD {
-        eprintln!(
-            "[DME DEBUG TRAP] double-free or invalid huge segment release at {seg:p} (prev_kind={prev_kind})"
-        );
-        std::process::abort();
+        crate::io::raw_write_stderr_str("[DME DEBUG TRAP] double-free or invalid huge segment release at ");
+        crate::io::raw_write_stderr_hex(seg as usize);
+        crate::io::raw_write_stderr_str("\n");
+        crate::io::raw_abort();
     }
     os_release(seg as *mut u8, total);
     STAT_HUGE_RELEASE.fetch_add(1, Ordering::Relaxed);

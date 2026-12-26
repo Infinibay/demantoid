@@ -111,11 +111,10 @@ impl ThreadHeap {
         // Verify poison integrity (catches use-after-free writes while in quarantine).
         for i in 0..check_len {
             if *old_ptr.add(i) != POISON_FREE {
-                eprintln!(
-                    "[DME DEBUG TRAP] use-after-free write detected in quarantined block {old_ptr:p} at byte offset {i} (expected 0x{POISON_FREE:02X}, found 0x{:02X})",
-                    *old_ptr.add(i)
-                );
-                std::process::abort();
+                crate::io::raw_write_stderr_str("[DME DEBUG TRAP] use-after-free write detected in quarantined block ");
+                crate::io::raw_write_stderr_hex(old_ptr as usize);
+                crate::io::raw_write_stderr_str("\n");
+                crate::io::raw_abort();
             }
         }
         self.free_local(seg, old_ptr);

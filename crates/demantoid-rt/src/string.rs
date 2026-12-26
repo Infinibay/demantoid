@@ -239,8 +239,10 @@ pub unsafe extern "C" fn dm_string_from_bytes(ptr_val: *const c_char, len: usize
     );
     let hdr = dme_alloc(total, AllocHint::Immutable) as *mut DmHeapStrHeader;
     if hdr.is_null() {
-        eprintln!("demantoid: out of memory allocating String ({len} bytes)");
-        std::process::abort();
+        crate::io::raw_write_stderr_str("demantoid: out of memory allocating String (");
+        crate::io::raw_write_u64(2, len as u64);
+        crate::io::raw_write_stderr_str(" bytes)\n");
+        crate::io::raw_abort();
     }
     ptr::write(
         hdr,
@@ -288,7 +290,7 @@ pub unsafe extern "C" fn dm_string_clone(s: *const DmString) -> DmString {
         let hdr = (ptr_val as *mut DmHeapStrHeader).sub(1);
         let old = (*hdr).rc.fetch_add(1, Ordering::Relaxed);
         if old > (isize::MAX as usize) {
-            std::process::abort();
+            crate::io::raw_abort();
         }
     }
     *sr
