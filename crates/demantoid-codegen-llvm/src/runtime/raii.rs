@@ -1118,11 +1118,6 @@ impl LlvmCodegen {
                     self.mark_expr_escaped(e, fctx);
                 }
             }
-            ExprKind::FieldAccess { base, field, .. } => {
-                if matches!(field.as_str(), "unwrap" | "unwrap_err") {
-                    self.mark_expr_escaped(base, fctx);
-                }
-            }
             ExprKind::OrControl { expr: inner, .. } => {
                 self.mark_expr_escaped(inner, fctx);
             }
@@ -1135,7 +1130,7 @@ impl LlvmCodegen {
             }
             ExprKind::Call { callee, args, .. } => {
                 if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
-                    if matches!(field.as_str(), "unwrap" | "unwrap_err" | "unwrap_or") {
+                    if field == "unwrap_or" {
                         self.mark_expr_escaped(base, fctx);
                         return;
                     }
@@ -1245,9 +1240,6 @@ impl LlvmCodegen {
                         elems.get(idx).cloned()
                     }
                     (CgTy::DmArray(elem), "first" | "last") => Some((**elem).clone()),
-                    (CgTy::Option(inner), "unwrap") => Some((**inner).clone()),
-                    (CgTy::Result(ok, _), "unwrap") => Some((**ok).clone()),
-                    (CgTy::Result(_, err), "unwrap_err") => Some((**err).clone()),
                     _ => None,
                 }
             }
@@ -1272,9 +1264,6 @@ impl LlvmCodegen {
                     let bty = self.infer_lvalue_cgty(base, fctx)?;
                     match (&bty, field.as_str()) {
                         (CgTy::DmArray(elem), "first" | "last") => Some((**elem).clone()),
-                        (CgTy::Option(inner), "unwrap") => Some((**inner).clone()),
-                        (CgTy::Result(ok, _), "unwrap") => Some((**ok).clone()),
-                        (CgTy::Result(_, err), "unwrap_err") => Some((**err).clone()),
                         _ => None,
                     }
                 } else {
@@ -1326,9 +1315,6 @@ impl LlvmCodegen {
                 if matches!(field.as_str(), "first" | "last") {
                     return false;
                 }
-                if matches!(field.as_str(), "unwrap" | "unwrap_err") {
-                    return self.expr_produces_fresh_owned(base, fctx);
-                }
                 if field == "new" {
                     return true;
                 }
@@ -1373,9 +1359,6 @@ impl LlvmCodegen {
                 if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
                     if matches!(field.as_str(), "first" | "last") {
                         return false;
-                    }
-                    if matches!(field.as_str(), "unwrap" | "unwrap_err") {
-                        return self.expr_produces_fresh_owned(base, fctx);
                     }
                     if field == "unwrap_or" {
                         return self.expr_produces_fresh_owned(base, fctx)

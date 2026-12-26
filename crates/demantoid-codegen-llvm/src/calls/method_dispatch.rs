@@ -2245,7 +2245,7 @@ impl LlvmCodegen {
             }
         }
 
-        // 8b. Option[T] methods: .some?, .none?, .unwrap, .unwrap_or
+        // 8b. Option[T] methods: .some?, .none?, .unwrap_or
         if let CgTy::Option(inner) = bval.ty.clone() {
             match field {
                 "some?" | "is_some?" => {
@@ -2254,18 +2254,6 @@ impl LlvmCodegen {
                 "none?" | "is_none?" => {
                     return self.emit_option_is_none(&bval);
                 }
-                "unwrap" => {
-                    let is_some = self.emit_option_is_some(&bval);
-                    let fname = fctx.fn_name.clone();
-                    self.emit_contract_assert("unwrap", &fname, &is_some);
-                    let inner_val = self.emit_option_payload(&bval, &inner);
-                    if inner.is_aggregate() {
-                        let out = self.alloc_agg(&inner);
-                        self.emit_memcpy(&out.reg, &inner_val.reg, &inner);
-                        return out;
-                    }
-                    return inner_val;
-                }
                 "unwrap_or" if !args.is_empty() => {
                     return self.emit_option_or_result_unwrap_or(bval, &inner, &args[0].value, fctx);
                 }
@@ -2273,8 +2261,8 @@ impl LlvmCodegen {
             }
         }
 
-        // 8c. Result[T, E] methods: .ok?, .err?, .unwrap, .unwrap_or, .unwrap_err
-        if let CgTy::Result(ok, err) = bval.ty.clone() {
+        // 8c. Result[T, E] methods: .ok?, .err?, .unwrap_or
+        if let CgTy::Result(ok, _err) = bval.ty.clone() {
             let res_ll = bval.ty.llvm_name(self.opts.target);
             match field {
                 "ok?" | "is_ok?" => {
@@ -2288,48 +2276,6 @@ impl LlvmCodegen {
                     let t = self.fresh_tmp();
                     writeln!(self.body_ir, "  {t} = icmp eq i8 {tag}, 0").unwrap();
                     return Val { reg: t, ty: CgTy::I1 };
-                }
-                "unwrap" => {
-                    let tag = self.load_tag_i8(&res_ll, &bval.reg);
-                    let is_ok = self.fresh_tmp();
-                    writeln!(self.body_ir, "  {is_ok} = icmp ne i8 {tag}, 0").unwrap();
-                    let fname = fctx.fn_name.clone();
-                    self.emit_contract_assert(
-                        "unwrap",
-                        &fname,
-                        &Val {
-                            reg: is_ok,
-                            ty: CgTy::I1,
-                        },
-                    );
-                    let ok_val = self.load_agg_field(&res_ll, &bval.reg, 1, &ok);
-                    if ok.is_aggregate() {
-                        let out = self.alloc_agg(&ok);
-                        self.emit_memcpy(&out.reg, &ok_val.reg, &ok);
-                        return out;
-                    }
-                    return ok_val;
-                }
-                "unwrap_err" => {
-                    let tag = self.load_tag_i8(&res_ll, &bval.reg);
-                    let is_err = self.fresh_tmp();
-                    writeln!(self.body_ir, "  {is_err} = icmp eq i8 {tag}, 0").unwrap();
-                    let fname = fctx.fn_name.clone();
-                    self.emit_contract_assert(
-                        "unwrap_err",
-                        &fname,
-                        &Val {
-                            reg: is_err,
-                            ty: CgTy::I1,
-                        },
-                    );
-                    let err_val = self.load_agg_field(&res_ll, &bval.reg, 1, &err);
-                    if err.is_aggregate() {
-                        let out = self.alloc_agg(&err);
-                        self.emit_memcpy(&out.reg, &err_val.reg, &err);
-                        return out;
-                    }
-                    return err_val;
                 }
                 "unwrap_or" if !args.is_empty() => {
                     return self.emit_option_or_result_unwrap_or(bval, &ok, &args[0].value, fctx);

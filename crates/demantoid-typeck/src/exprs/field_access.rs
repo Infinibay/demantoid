@@ -610,13 +610,13 @@ impl Checker {
                 "unwrap" => {
                     self.errors.push(
                         Diagnostic::new(
-                            "`.unwrap` is forbidden in Demantoid (no-panic language)".to_string(),
+                            "`.unwrap` does not exist in Demantoid (Demantoid is a panic-free language)".to_string(),
                             span,
                         )
                         .with_code("T0020")
-                        .with_label("panicking unwrap is disallowed")
+                        .with_label("`.unwrap` is not part of the language because it can panic at runtime")
                         .with_help(
-                            "handle `Option` without panicking using `try`, `?? fallback`, `or return ...`, `if Some(v) = ...`, or `match`",
+                            "handle `Option` explicitly without panicking: `opt ?? default`, `opt.unwrap_or(default)`, `opt or return ...`, `try opt`, or `match opt when Some(v) ... when None ... end`",
                         ),
                     );
                     inner.as_ref().clone()
@@ -629,13 +629,13 @@ impl Checker {
                 "unwrap" | "unwrap_err" => {
                     self.errors.push(
                         Diagnostic::new(
-                            format!("`.{field}` is forbidden in Demantoid (no-panic language)"),
+                            format!("`.{field}` does not exist in Demantoid (Demantoid is a panic-free language)"),
                             span,
                         )
                         .with_code("T0020")
-                        .with_label("panicking unwrap is disallowed")
+                        .with_label(format!("`.{field}` is not part of the language because it can panic at runtime"))
                         .with_help(
-                            "handle `Result` without panicking using `try`, `or return ...`, `if Ok(v) = ...`, `if Err(e) = ...`, or `match`",
+                            "handle `Result` explicitly without panicking: `try res`, `res.unwrap_or(default)`, `res or return ...`, or `match res when Ok(v) ... when Err(e) ... end`",
                         ),
                     );
                     if field == "unwrap" {
@@ -1055,13 +1055,13 @@ impl Checker {
                     "unwrap" => {
                         self.errors.push(
                             Diagnostic::new(
-                                "`.unwrap` is forbidden in Demantoid (no-panic language)".to_string(),
+                                "`.unwrap` does not exist in Demantoid (Demantoid is a panic-free language)".to_string(),
                                 span,
                             )
                             .with_code("T0020")
-                            .with_label("panicking unwrap is disallowed")
+                            .with_label("`.unwrap` is not part of the language because it can panic at runtime")
                             .with_help(
-                                "this `Option` is already narrowed — use it directly, or handle with `if Some(v) = ...` / `match`",
+                                "this `Option` is already narrowed to its inner value — use the variable directly instead of `.unwrap`",
                             ),
                         );
                         inner_ty = opt_inner;

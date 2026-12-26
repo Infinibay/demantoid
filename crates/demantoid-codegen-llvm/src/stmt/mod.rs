@@ -983,7 +983,7 @@ impl LlvmCodegen {
             return None;
         }
         match field {
-            "unwrap" | "unwrap_or" => {
+            "unwrap_or" => {
                 let slot = fctx.locals.get(name)?;
                 Some(self.load_slot(slot))
             }

@@ -16,9 +16,6 @@ impl LlvmCodegen {
                     if matches!(field.as_str(), "first" | "last") {
                         return false;
                     }
-                    if matches!(field.as_str(), "unwrap" | "unwrap_err") {
-                        return self.is_fresh_unowned_string_expr(base, fctx);
-                    }
                     if field == "unwrap_or" {
                         return self.is_fresh_unowned_string_expr(base, fctx)
                             && args
@@ -35,9 +32,6 @@ impl LlvmCodegen {
             } => {
                 if matches!(field.as_str(), "first" | "last") {
                     return false;
-                }
-                if matches!(field.as_str(), "unwrap" | "unwrap_err") {
-                    return self.is_fresh_unowned_string_expr(base, fctx);
                 }
                 if matches!(
                     field.as_str(),

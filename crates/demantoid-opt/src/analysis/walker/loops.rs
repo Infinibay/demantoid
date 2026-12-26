@@ -956,10 +956,7 @@ impl<'a> FnWalker<'a> {
                 self.is_expr_loop_pure(base, callees) && self.is_expr_loop_pure(index, callees)
             }
             ExprKind::FieldAccess { base, field, .. } => {
-                if field.ends_with('!')
-                    || is_impure_builtin_name(field)
-                    || matches!(field.as_str(), "unwrap" | "unwrap_err")
-                {
+                if field.ends_with('!') || is_impure_builtin_name(field) {
                     return false;
                 }
                 if !self.is_expr_loop_pure(base, callees) {
@@ -1017,10 +1014,7 @@ impl<'a> FnWalker<'a> {
                         false
                     }
                     ExprKind::FieldAccess { base, field, .. } => {
-                        if field.ends_with('!')
-                            || is_impure_builtin_name(field)
-                            || matches!(field.as_str(), "unwrap" | "unwrap_err")
-                        {
+                        if field.ends_with('!') || is_impure_builtin_name(field) {
                             return false;
                         }
                         if let ExprKind::Ident(bname) = &base.kind {

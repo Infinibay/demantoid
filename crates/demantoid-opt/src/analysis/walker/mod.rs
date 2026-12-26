@@ -1177,11 +1177,6 @@ impl<'a> FnWalker<'a> {
                     self.has_sync_or_io_call = true;
                     return;
                 }
-                if matches!(field.as_str(), "unwrap" | "unwrap_err") {
-                    self.has_trapping = true;
-                    self.purity = Purity::Impure;
-                    return;
-                }
                 if let Ty::Struct { name, .. } = &bty {
                     if self
                         .index
