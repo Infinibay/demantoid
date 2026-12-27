@@ -597,7 +597,7 @@ impl Checker {
             }
             Ty::Option(inner) if safe_nav => {
                 let deref_inner = match inner.base_ty() {
-                    Ty::Box(b) => b.base_ty(),
+                    Ty::Box(b) | Ty::Shared(b) => b.base_ty(),
                     other => other,
                 };
                 match deref_inner {
@@ -1139,7 +1139,63 @@ impl Checker {
                 "clone" => Ty::Shared(inner.clone()),
                 "strong_count" => Ty::Int64,
                 "ptr_eq?" => Ty::Bool,
-                _ => Ty::Unknown,
+                _ => {
+                    let res = match inner.base_ty() {
+                        Ty::Struct { name, .. } => self
+                            .structs
+                            .get(name)
+                            .and_then(|st| st.field_map.get(field))
+                            .cloned()
+                            .or_else(|| {
+                                self.methods.get(&(name.clone(), field.to_string())).map(|s| {
+                                    resolved_sig = Some(s.clone());
+                                    s.effective_ret()
+                                })
+                            })
+                            .unwrap_or(Ty::Unknown),
+                        Ty::Enum(name) => self
+                            .methods
+                            .get(&(name.clone(), field.to_string()))
+                            .map(|s| {
+                                resolved_sig = Some(s.clone());
+                                s.effective_ret()
+                            })
+                            .unwrap_or(Ty::Unknown),
+                        Ty::String | Ty::Str => match field {
+                            "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
+                            "empty?" | "blank?" => Ty::Bool,
+                            "trim" | "as_str" | "slice" | "slice_bytes" => Ty::Str,
+                            _ => Ty::Unknown,
+                        },
+                        _ => Ty::Unknown,
+                    };
+                    if resolved_sig.is_some() {
+                        let inner_type_name = match inner.base_ty() {
+                            Ty::Struct { name, .. } | Ty::Enum(name) => Some(name.clone()),
+                            _ => None,
+                        };
+                        let is_mutating_method = field.ends_with('!')
+                            || inner_type_name.as_ref().is_some_and(|tn| {
+                                self.mutating_methods
+                                    .contains(&(tn.clone(), field.to_string()))
+                            });
+                        if is_mutating_method {
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "cannot call mutating method `{field}` on immutable `Shared[{}]` (acyclic ARC is strictly read-only)",
+                                        inner.display_name()
+                                    ),
+                                    span,
+                                )
+                                .with_code("M0002")
+                                .with_label("`Shared[T]` exposes read-only access to prevent reference cycles")
+                                .with_help("clone the inner value via `.get`, or use `Locked[T]` (`std.sync.mutex`) for shared mutable state"),
+                            );
+                        }
+                    }
+                    res
+                }
             },
             Ty::Box(inner) => match field {
                 "value" | "unbox" | "into_inner" => inner.as_ref().clone(),

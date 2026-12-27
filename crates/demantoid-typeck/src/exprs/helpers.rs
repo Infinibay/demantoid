@@ -381,7 +381,19 @@ impl Checker {
         }
         if let Some(root) = Self::extract_mut_target_ident(receiver) {
             if let Some(info) = env.get(root) {
-                if info.is_immutable_param {
+                if matches!(info.ty.base_ty(), Ty::Shared(_)) {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "cannot mutate through immutable `Shared` binding `{root}` via {op_desc} (acyclic ARC is strictly read-only)"
+                            ),
+                            span,
+                        )
+                        .with_code("M0002")
+                        .with_label(format!("`{root}` is an immutable `Shared[T]`"))
+                        .with_help("extract an owned copy via `.get`, or use `Locked[T]` (`std.sync.mutex`) for shared mutable state"),
+                    );
+                } else if info.is_immutable_param {
                     self.errors.push(
                         Diagnostic::new(
                             format!(
@@ -413,7 +425,19 @@ impl Checker {
         }
         if let Some(root) = Self::extract_mut_target_ident(receiver) {
             if let Some(info) = env.get(root) {
-                if info.is_immutable_param {
+                if matches!(info.ty.base_ty(), Ty::Shared(_)) {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "cannot mutate through immutable `Shared` binding `{root}` via {op_desc} (acyclic ARC is strictly read-only)"
+                            ),
+                            span,
+                        )
+                        .with_code("M0002")
+                        .with_label(format!("`{root}` is an immutable `Shared[T]`"))
+                        .with_help("extract an owned copy via `.get`, or use `Locked[T]` (`std.sync.mutex`) for shared mutable state"),
+                    );
+                } else if info.is_immutable_param {
                     self.errors.push(
                         Diagnostic::new(
                             format!(

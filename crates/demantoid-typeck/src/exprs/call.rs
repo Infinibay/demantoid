@@ -578,7 +578,21 @@ impl Checker {
                     if let Some(root) = Self::extract_root_key(inner_expr) {
                         if !root.starts_with('@') {
                             if let Some(info) = env.get(&root) {
-                                if info.is_immutable_param
+                                if matches!(info.ty.base_ty(), Ty::Shared(_))
+                                    && !matches!(inner_expr.kind, ExprKind::Ident(_))
+                                {
+                                    self.errors.push(
+                                        Diagnostic::new(
+                                            format!(
+                                                "cannot pass field/element of immutable `Shared` binding `{root}` as `mut` (acyclic ARC is strictly read-only)"
+                                            ),
+                                            arg.span,
+                                        )
+                                        .with_code("M0002")
+                                        .with_label(format!("`{root}` is an immutable `Shared[T]`"))
+                                        .with_help("extract an owned copy via `.get`, or use `Locked[T]` (`std.sync.mutex`) for shared mutable state"),
+                                    );
+                                } else if info.is_immutable_param
                                     && (matches!(info.ty.base_ty(), Ty::String)
                                         || matches!(arg_ty.base_ty(), Ty::String))
                                 {

@@ -802,6 +802,23 @@ impl Checker {
                                 }
                                 if let Some(proot) = Self::extract_root_key(lhs) {
                                     Self::invalidate_pool_cursors(&proot, lhs.span, env);
+                                    if !proot.starts_with('@') {
+                                        if let Some(info) = env.get(&proot) {
+                                            if matches!(info.ty.base_ty(), Ty::Shared(_)) {
+                                                self.errors.push(
+                                                    Diagnostic::new(
+                                                        format!(
+                                                            "cannot mutate through immutable `Shared` binding `{proot}` (acyclic ARC is strictly read-only to prevent reference cycles)"
+                                                        ),
+                                                        lhs.span,
+                                                    )
+                                                    .with_code("M0002")
+                                                    .with_label(format!("`{proot}` is an immutable `Shared[T]`"))
+                                                    .with_help("extract an owned copy via `.get`, or use `Locked[T]` (`std.sync.mutex`) for shared mutable state"),
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                                 let mut handled_index_mut = false;
                                 if *op == AssignOp::Assign {

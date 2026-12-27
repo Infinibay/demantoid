@@ -1476,6 +1476,15 @@ impl LlvmCodegen {
                         }
                         inner.as_ref()
                     }
+                    CgTy::DmShared(inner) => {
+                        if matches!(
+                            field.as_str(),
+                            "get" | "clone" | "strong_count" | "ptr_eq?"
+                        ) {
+                            return None;
+                        }
+                        inner.as_ref()
+                    }
                     other => other,
                 };
                 match (bty_deref, field.as_str()) {

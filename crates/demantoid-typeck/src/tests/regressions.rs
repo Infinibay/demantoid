@@ -2190,3 +2190,91 @@ end
         "expected M0005, got: {errs:?}"
     );
 }
+
+#[test]
+fn shared_auto_deref_and_immutability_positive_and_negative() {
+    let ok_src = r##"
+struct Config
+  host: String
+  port: Int64
+end
+impl Config
+  def endpoint -> String = "#{@host}:#{@port}"
+  def set_port!(p: Int64)
+    @port = p
+  end
+end
+def read_opt(c: Shared[Config]?) -> Int64
+  c?.port ?? 80
+end
+def main -> Int64
+  cfg = Shared.new(Config.new(host: "api.local".to_string, port: 8443))
+  cfg2 = cfg.clone
+  assert cfg.ptr_eq?(cfg2)
+  assert cfg.strong_count == 2
+  h = cfg.host
+  p = cfg.port
+  ep = cfg.endpoint
+  puts "#{h}:#{p} (#{ep})"
+  read_opt(cfg)
+end
+"##;
+    check_str(ok_src).expect("Shared[T] auto-deref positive case should typecheck");
+
+    // Negative 1: mutating field through Shared[T] -> M0002
+    let bad_field_mut = r#"
+struct Config
+  port: Int64
+end
+def main
+  cfg = Shared.new(Config.new(port: 8443))
+  cfg.port = 9000
+end
+"#;
+    let errs = check_str(bad_field_mut).expect_err("mutating Shared field must fail with M0002");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0002")),
+        "expected M0002, got: {errs:?}"
+    );
+
+    // Negative 2: calling mutating method (`!` or writing `@field`) on Shared[T] -> M0002
+    let bad_method_mut = r#"
+struct Config
+  port: Int64
+end
+impl Config
+  def silent_bump
+    @port += 1
+  end
+end
+def main
+  cfg = Shared.new(Config.new(port: 8443))
+  cfg.silent_bump
+end
+"#;
+    let errs = check_str(bad_method_mut)
+        .expect_err("calling mutating method on Shared must fail with M0002");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0002")),
+        "expected M0002, got: {errs:?}"
+    );
+
+    // Negative 3: passing `mut cfg.port` -> M0002
+    let bad_mut_arg = r#"
+struct Config
+  port: Int64
+end
+def inc!(mut n: Int64)
+  n += 1
+end
+def main
+  cfg = Shared.new(Config.new(port: 8443))
+  inc!(mut cfg.port)
+end
+"#;
+    let errs = check_str(bad_mut_arg).expect_err("passing mut cfg.port must fail with M0002");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0002")),
+        "expected M0002, got: {errs:?}"
+    );
+}

@@ -210,9 +210,20 @@ impl Checker {
                                 m_names.extend(attr.args.iter().cloned());
                             }
                         }
+                        let has_mut_uses = m.params.iter().any(|p| match p {
+                            Param::Uses { items, .. } => items.iter().any(|u| u.is_mut),
+                            _ => false,
+                        });
+                        let is_mutating_self = m.name.ends_with('!')
+                            || has_mut_uses
+                            || m.body.as_ref().is_some_and(Self::body_mutates_self);
                         for mn in m_names {
                             self.methods
                                 .insert((target_name.clone(), mn.clone()), sig.clone());
+                            if is_mutating_self {
+                                self.mutating_methods
+                                    .insert((target_name.clone(), mn.clone()));
+                            }
                             if !m.generics.is_empty() {
                                 self.method_generics
                                     .insert((target_name.clone(), mn), m.generics.clone());
@@ -375,6 +386,115 @@ impl Checker {
             }
             Ty::Tuple(elems) => elems.iter().any(Self::ty_contains_raw_ffi_ptr),
             Ty::Refined { base, .. } => Self::ty_contains_raw_ffi_ptr(base),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn body_mutates_self(body: &FnBody) -> bool {
+        match body {
+            FnBody::Block(stmts) => Self::stmts_mutate_self(stmts),
+            FnBody::Expr(expr) => Self::expr_mutates_self(expr),
+        }
+    }
+
+    fn stmts_mutate_self(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(Self::stmt_mutates_self)
+    }
+
+    fn stmt_mutates_self(stmt: &Stmt) -> bool {
+        match &stmt.kind {
+            StmtKind::Assign { target, value, .. } => {
+                let target_writes_self = match target {
+                    AssignTarget::Expr(lhs) => Self::extract_root_field_ref(lhs).is_some(),
+                    AssignTarget::Multi(ts) => {
+                        ts.iter().any(|lhs| Self::extract_root_field_ref(lhs).is_some())
+                    }
+                    AssignTarget::StructFields(_) | AssignTarget::Tuple(_) => false,
+                };
+                target_writes_self || Self::expr_mutates_self(value)
+            }
+            StmtKind::TypedLet { value, .. } | StmtKind::Expr(value) => {
+                Self::expr_mutates_self(value)
+            }
+            StmtKind::Return { value, .. } => value.as_ref().is_some_and(Self::expr_mutates_self),
+            StmtKind::While { cond, body, .. } => {
+                Self::expr_mutates_self(cond) || Self::stmts_mutate_self(body)
+            }
+            StmtKind::For { iter, body, .. } => {
+                Self::expr_mutates_self(iter) || Self::stmts_mutate_self(body)
+            }
+            StmtKind::Defer(body) => Self::stmts_mutate_self(body),
+            _ => false,
+        }
+    }
+
+    fn expr_mutates_self(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call {
+                callee,
+                args,
+                block,
+                ..
+            } => {
+                let callee_mut = match &callee.kind {
+                    ExprKind::FieldAccess { base, field, .. } => {
+                        (field.ends_with('!') && Self::extract_root_field_ref(base).is_some())
+                            || Self::expr_mutates_self(base)
+                    }
+                    ExprKind::Ident(name) if name.ends_with('!') => true,
+                    _ => Self::expr_mutates_self(callee),
+                };
+                let args_mut = args.iter().any(|a| {
+                    matches!(
+                        &a.value.kind,
+                        ExprKind::Unary {
+                            op: UnaryOp::Mut,
+                            expr: inner
+                        } if Self::extract_root_field_ref(inner).is_some()
+                    ) || Self::expr_mutates_self(&a.value)
+                });
+                let blk_mut = block
+                    .as_ref()
+                    .is_some_and(|b| Self::stmts_mutate_self(&b.body));
+                callee_mut || args_mut || blk_mut
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                elsifs,
+                else_branch,
+            } => {
+                let cond_mut = match cond.as_ref() {
+                    IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                        Self::expr_mutates_self(e)
+                    }
+                };
+                cond_mut
+                    || Self::stmts_mutate_self(then_branch)
+                    || elsifs.iter().any(|(c, b)| {
+                        let cm = match c {
+                            IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                                Self::expr_mutates_self(e)
+                            }
+                        };
+                        cm || Self::stmts_mutate_self(b)
+                    })
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|b| Self::stmts_mutate_self(b))
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                Self::expr_mutates_self(scrutinee)
+                    || arms.iter().any(|a| Self::stmts_mutate_self(&a.body))
+            }
+            ExprKind::Binary { left, right, .. } => {
+                Self::expr_mutates_self(left) || Self::expr_mutates_self(right)
+            }
+            ExprKind::Unary { expr: inner, .. } => Self::expr_mutates_self(inner),
+            ExprKind::FieldAccess { base, field, .. } => {
+                (field.ends_with('!') && Self::extract_root_field_ref(base).is_some())
+                    || Self::expr_mutates_self(base)
+            }
             _ => false,
         }
     }

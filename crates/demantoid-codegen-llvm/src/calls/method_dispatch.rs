@@ -2228,7 +2228,23 @@ impl LlvmCodegen {
                         ty: CgTy::I1,
                     };
                 }
-                _ => {}
+                _ => {
+                    let payload_ptr = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {payload_ptr} = call ptr @dm_shared_get_ptr(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    let inner_val = self.emit_unbox_borrow(
+                        &Val {
+                            reg: payload_ptr,
+                            ty: CgTy::RawPtr,
+                        },
+                        &elem_ty,
+                    );
+                    return self.emit_field_or_method(inner_val, field, args, block, fctx);
+                }
             }
         }
 

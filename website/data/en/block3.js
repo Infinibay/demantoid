@@ -1046,23 +1046,95 @@ window.DEMANTOID_BLOCK3_EN = [
       },
 
       // -----------------------------------------------------------------------
-      // 3.3.3 Immutable Acyclic Sharing with Shared[T] (Roadmap & Today's Idioms)
+      // 3.3.4 Immutable Acyclic Sharing with Shared[T] (O(1) ARC)
       // -----------------------------------------------------------------------
       {
         id: "shared-acyclic-rc",
         title: "Immutable Acyclic Sharing with `Shared[T]`",
         blocks: [
           {
-            type: "concept",
-            why: "Sometimes an immutable configuration snapshot, routing table, or telemetry message needs to be shared across multiple readers or detached background tasks without deep-cloning the payload.",
-            when: "`Shared[T]` is part of Demantoid's Layer-4 acyclic-RC design for read-only multi-owner sharing. Today, `Shared[T]` is recognized by the typechecker and is on the **codegen/runtime roadmap**.",
-            how: "By design, `Shared[T]` exposes only **immutable** atomic reference-counted (ARC) access, making mutable reference cycles impossible by construction. While full `Shared[T]` codegen/runtime lowering is on the roadmap, Demantoid already provides three zero-GC production alternatives for sharing data across `task_scope` workers."
+            type: "p",
+            text: "**The problem:** imagine loading a large configuration snapshot, routing table, or read-only lookup model that **multiple structs or parallel `task_scope` workers** need to read at the same time. In Layer 1, cloning a `struct` with arrays costs **O(N)**; wrapping it in `Locked[T]` (a mutex) adds needless lock contention when nobody mutates it."
           },
           {
-            type: "callout",
-            kind: "info",
-            title: "Current Status & What to Use Today Across `task_scope` Workers",
-            text: "`Shared[T]` is recognized by the typechecker as part of the Layer-4 design, but **using it in `dm run` or `dm build` today triggers a codegen/runtime not-yet-implemented error**. For production data sharing across `task_scope` workers ([Ch. 4.1](#guide/concurrency-task-scope)), stick to these three alternatives today: (1) **`String` O(1) COW** for immutable text snapshots, (2) **`s.spawn(take x) do |mut x| ... end`** for 0-copy ownership transfer of `Array[T]` or structs into a worker, or (3) **`Locked[T].lock!`** (`std.sync.mutex`) for synchronized shared mutable state."
+            type: "p",
+            text: "**The solution (`Shared[T]`):** wrap the value once via `Shared.new(val)` in an **atomic reference-counted (ARC)** heap block. Calling `cfg.clone` only bumps an atomic counter in **O(1) with zero payload copy**, reading fields (`cfg.host`, `cfg.port`) and read-only methods (`cfg.endpoint`) works via **direct zero-copy auto-deref**, and `Drop` runs **exactly once** when the last handle goes out of scope."
+          },
+          {
+            type: "concept",
+            why: "Lets you share large immutable data across multiple owners or `task_scope` threads in O(1) without deep-cloning the payload or paying `Mutex` lock contention.",
+            when: "Use it for configuration snapshots, routing tables, read-only dictionaries, or immutable telemetry events read from many places or parallel tasks.",
+            how: "`Shared[T]` is **strictly immutable**: `dm check` rejects with `M0002` any attempt to mutate a field or call a mutating method through `Shared[T]`. Without interior mutability, **reference cycles are mathematically impossible** — zero memory leaks and zero GC."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "shared_arc_demo.dm — Sharing immutable config in O(1) across `task_scope` threads",
+            doctest: true,
+            code: "module SharedArcDemo\n\nstruct ServerConfig\n  host: String\n  port: Int64\n  max_conns: Int64\nend\n\nimpl ServerConfig\n  pub def endpoint -> String = \"#{@host}:#{@port}\"\nend\n\ndef read_budget(cfg: Shared[ServerConfig]) -> Int64\n  # Read-only auto-deref: accesses fields directly without cloning `ServerConfig`\n  cfg.port + cfg.max_conns\nend\n\ndef main -> Int64\n  cfg = Shared.new(ServerConfig.new(\n    host: \"api.demantoid.dev\".to_string,\n    port: 8443,\n    max_conns: 512\n  ))\n  assert cfg.strong_count == 1\n\n  # `.clone` only bumps the atomic refcount in O(1) (points to the same allocation)\n  cfg2 = cfg.clone\n  assert cfg.ptr_eq?(cfg2) && cfg.strong_count == 2\n  assert cfg.endpoint == \"api.demantoid.dev:8443\"\n\n  # Zero-copy, race-free sharing across parallel `task_scope` workers\n  total = task_scope do |scope|\n    w1 = scope.spawn { read_budget(cfg) }\n    w2 = scope.spawn { cfg.port + cfg.host.size }\n    w3 = scope.spawn { read_budget(cfg2) }\n    w1.join + w2.join + w3.join\n  end\n\n  assert cfg.strong_count == 2\n  puts \"endpoint=#{cfg.endpoint}, parallel_total=#{total}\"\n  0\nend",
+            caption: "Output: `endpoint=api.demantoid.dev:8443, parallel_total=26370`. On exit from `main`, `cfg2` and `cfg` decrement the atomic refcount and free `ServerConfig` exactly once. See the full custom-`Drop` example in `examples/09_shared_acyclic_arc.dm`."
+          },
+          {
+            type: "table",
+            caption: "`Shared[T]` operations",
+            headers: ["Operation", "Complexity", "Semantics"],
+            rows: [
+              ["`s = Shared.new(val)`", "O(1)", "Moves `val` into an ARC heap allocation (`strong_count = 1`); forbidden in `no_alloc` (`N0001`) and rejects 2nd-class views (`M0005`)."],
+              ["`s.field` / `s.read_method`", "O(1)", "**Read-only auto-deref** directly into the inner value (never clones the enclosing struct; rejects writes and mutators with `M0002`)."],
+              ["`s2 = s.clone`", "O(1)", "Atomically increments the refcount and returns another handle to the **same** heap allocation."],
+              ["`s.get -> T`", "O(1) / O(N)", "Extracts an independent owned clone of `T` when you need a local mutable copy."],
+              ["`s.strong_count -> Int64` / `s.ptr_eq?(s2) -> Bool`", "O(1)", "Queries how many live handles share the block and whether two handles point to the exact same allocation."]
+            ]
+          },
+          {
+            type: "contract_guard",
+            eyebrow: "Shared[T] Guarantees · M0002, M0005 & N0001",
+            title: "3 `Shared[T]` bugs rejected at compile time",
+            subtitle: "`Shared[T]` makes cycles impossible by banning interior mutation (`M0002`), prevents dangling views (`M0005`), and honors `no_alloc` (`N0001`). Click each case:",
+            cases: [
+              {
+                label: "1. Mutate Shared",
+                errorCode: "M0002",
+                intro: "Trying to write a field through `Shared[Config]` (`cfg.port = 9000`): allowing that would open the door to data races and reference cycles.",
+                codeTitle: "m0002_shared_mut.dm — Mutating a Shared[T] field",
+                stage: "Immutable ARC",
+                statusLabel: "✕ Read-only",
+                bugLines: [9],
+                code: "module SharedMut\n\nstruct Config\n  port: Int64\nend\n\ndef main\n  cfg = Shared.new(Config.new(port: 8443))\n  cfg.port = 9000\nend",
+                command: "dm check m0002_shared_mut.dm",
+                output: "error[M0002]: cannot mutate through immutable `Shared` binding `cfg` (acyclic ARC is strictly read-only to prevent reference cycles)\n  --> m0002_shared_mut.dm:9:3\n   |\n 9 |   cfg.port = 9000\n   |   ^^^^^^^^ `cfg` is an immutable `Shared[T]`\n   |\n   = help: extract an owned copy via `.get`, or use `Locked[T]` (`std.sync.mutex`) for shared mutable state",
+                whyTitle: "How to fix it",
+                explanation: "If you want a modified local copy, extract it via `local = cfg.get` (or `cfg.get with { port: 9000 }`). If multiple threads need to **mutate** shared state, use `Locked[T]` (`std.sync.mutex`, [Ch. 4.1](#guide/concurrency-task-scope))."
+              },
+              {
+                label: "2. View in Shared",
+                errorCode: "M0005",
+                intro: "Trying to wrap a 2nd-class view (`StrView`) inside `Shared.new(v)` to move it onto the heap.",
+                codeTitle: "m0005_shared_view.dm — StrView inside Shared",
+                stage: "2nd-class view",
+                statusLabel: "✕ View escape",
+                bugLines: [4],
+                code: "module SharedView\n\ndef wrap(v: StrView) -> Int64\n  s = Shared.new(v)\n  s.strong_count\nend",
+                command: "dm check m0005_shared_view.dm",
+                output: "error[M0005]: `Shared.new` cannot store borrowed view type `StrView` on the heap\n  --> m0005_shared_view.dm:4:7\n   |\n 4 |   s = Shared.new(v)\n   |       ^^^^^^^^^^^^^ view type cannot escape into `Shared[T]`\n   |\n   = help: convert views to owned values (e.g., `.to_string`) before wrapping in `Shared.new`",
+                whyTitle: "How to fix it",
+                explanation: "Convert the view to an owned value first (`Shared.new(v.to_string)`) so the ARC allocation owns its bytes independently of any stack frame."
+              },
+              {
+                label: "3. In no_alloc",
+                errorCode: "N0001",
+                intro: "Calling `Shared.new(42)` inside a `no_alloc` module where every dynamic heap allocation is forbidden.",
+                codeTitle: "n0001_shared_no_alloc.dm — Shared in no_alloc",
+                stage: "no_alloc check",
+                statusLabel: "✕ Heap forbidden",
+                bugLines: [5],
+                code: "module SharedNoAlloc\n  no_alloc\n\ndef make_shared -> Int64\n  s = Shared.new(42)\n  s.get\nend",
+                command: "dm check n0001_shared_no_alloc.dm",
+                output: "error[N0001]: `Shared.new` allocates on the heap, which is forbidden in a `no_alloc` module\n  --> n0001_shared_no_alloc.dm:5:7\n   |\n 5 |   s = Shared.new(42)\n   |       ^^^^^^^^^^ heap allocation forbidden in `no_alloc`\n   |\n   = help: use stack/fixed-capacity types (`FixedArray[T, N]`, `StrView`, `Bytes`, `std.core.*`) or remove `no_alloc`",
+                whyTitle: "How to fix it",
+                explanation: "Inside `no_alloc` modules, stick to stack values, `const`/`static` tables, or fixed-capacity buffers (`FixedArray[T, N]`)."
+              }
+            ]
           },
           {
             type: "table",
@@ -1074,8 +1146,9 @@ window.DEMANTOID_BLOCK3_EN = [
               ["Zero-copy parsing, slicing, ephemeral pool traversal", "**Layer 2 (Views):** `StrView`, `Bytes`, `view struct`, `PoolCursor[T]`", "0 heap allocs, 0 copies, 0 `<'a>` lifetimes."],
               ["Many short-lived strings in a request/frame/pass", "**Layer 3 (`region`):** `region do |arena|`", "O(1) bump alloc + O(1) bulk free, zero fragmentation."],
               ["Graphs, shared targets, parent pointers, ECS entities", "**Layer 4 (`Pool[T]`):** `Pool[T]` + `Handle[T]?` + `pool.at(h)`", "Cache-contiguous, zero cycles, 8 B `Handle[T]?`, `gen` + `pool_id` checks, and element-wise `Drop`."],
+              ["Immutable snapshots shared across multiple owners or threads", "**Layer 4 (`Shared[T]`):** `Shared.new(val)` + `.clone` + auto-deref", "O(1) atomic ARC, zero-copy lock-free reads, cycles impossible (`M0002`), single `Drop`."],
               ["Dynamic JSON/TOML/YAML trees without per-node heap churn", "**Arena (`std.data.value`):** `ValueArena`", "Flat O(1)-indexed arena for heterogeneous document trees; freed in one drop."],
-              ["Shared state across `task_scope` threads", "**Layer 5 (`std.sync`):** `String` COW, `s.spawn(take x)`, `Locked[T].lock!`, `Channel[T]`", "Data-race-free multi-core concurrency (`M0010`) today; `Shared[T]` ARC is on the roadmap."],
+              ["Shared mutable state across `task_scope` threads", "**Layer 5 (`std.sync`):** `s.spawn(take x)`, `Locked[T].lock!`, `Channel[T]`, `Atomic*`", "Data-race-free multi-core concurrency (`M0010`) with explicit synchronization."],
               ["Hard real-time, IRQs, kernels, Wasm32", "**Bare-Metal (`no_alloc`):** `no_alloc` + `FixedArray`", "Compile-time proof of 0 heap allocations."]
             ]
           }

@@ -1046,23 +1046,95 @@ window.DEMANTOID_BLOCK3_ES = [
       },
 
       // -----------------------------------------------------------------------
-      // 3.3.3 Compartición Inmutable Acíclica con Shared[T] (Roadmap y Patrones Actuales)
+      // 3.3.4 Compartición Inmutable Acíclica con Shared[T] (ARC O(1))
       // -----------------------------------------------------------------------
       {
         id: "shared-acyclic-rc",
         title: "Compartición Inmutable Acíclica con `Shared[T]`",
         blocks: [
           {
-            type: "concept",
-            why: "A veces una instantánea inmutable de configuración, una tabla de rutas o un evento de telemetría debe compartirse entre múltiples lectores o tareas en segundo plano sin clonar el payload completo.",
-            when: "`Shared[T]` forma parte del diseño acíclico-RC de Capa 4 de Demantoid para compartición inmutable entre múltiples dueños. Hoy en día, `Shared[T]` es reconocido por el verificador de tipos y figura en el **roadmap de codegen y runtime**.",
-            how: "Por diseño, `Shared[T]` expone únicamente acceso **inmutable** con conteo de referencias atómico (ARC), haciendo imposibles los ciclos mutables por construcción. Mientras se completa el soporte de codegen/runtime de `Shared[T]`, Demantoid ya ofrece tres alternativas zero-GC en producción para compartir datos entre workers de `task_scope`."
+            type: "p",
+            text: "**El problema:** imagina que cargas una configuración grande, una tabla de rutas o un modelo de solo lectura y necesitas que **varios structs o varios workers de `task_scope`** lo lean a la vez. En Capa 1, copiar un `struct` con arrays dentro cuesta **O(N)**; y envolverlo en `Locked[T]` (un mutex) añade contención de locks innecesaria cuando nadie va a modificarlo."
           },
           {
-            type: "callout",
-            kind: "info",
-            title: "Estado Actual y Qué Usar Hoy Entre Workers de `task_scope`",
-            text: "`Shared[T]` está reconocido en el typechecker como parte del diseño de Capa 4, pero **usarlo en `dm run` o `dm build` hoy dispara un error de codegen/runtime aún no implementado**. Para compartir datos en producción entre workers de `task_scope` ([Cap. 4.1](#guide/concurrency-task-scope)), utiliza hoy una de estas tres alternativas: (1) **`String` COW O(1)** para instantáneas de texto inmutables, (2) **`s.spawn(take x) do |mut x| ... end`** para mover `Array[T]` o structs en O(1) sin copias a un worker, o (3) **`Locked[T].lock!`** (`std.sync.mutex`) para estado compartido mutable sincronizado."
+            type: "p",
+            text: "**La solución (`Shared[T]`):** envuelve el valor una sola vez con `Shared.new(val)` en un bloque con **conteo de referencias atómico (ARC)**. Hacer `cfg.clone` solo incrementa un contador atómico en **O(1) sin copiar el contenido**, leer campos (`cfg.host`, `cfg.port`) y métodos de solo lectura (`cfg.endpoint`) funciona por **auto-deref directo sin clonar el struct**, y `Drop` corre **una sola vez** cuando cae el último handle."
+          },
+          {
+            type: "concept",
+            why: "Permite compartir datos inmutables grandes entre múltiples dueños o hilos de `task_scope` en O(1) sin copiar el payload ni pagar contención de `Mutex`.",
+            when: "Úsalo para snapshots de configuración, tablas de rutas, diccionarios o eventos inmutables leídos desde múltiples sitios o tareas en paralelo.",
+            how: "`Shared[T]` es **estrictamente inmutable**: `dm check` rechaza con `M0002` cualquier intento de modificar un campo o llamar un método mutador a través de `Shared[T]`. Sin mutabilidad interior, **es matemáticamente imposible crear ciclos de referencias** — cero fugas de memoria y cero GC."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "shared_arc_demo.dm — Compartir configuración inmutable en O(1) entre hilos de `task_scope`",
+            doctest: true,
+            code: "module SharedArcDemo\n\nstruct ServerConfig\n  host: String\n  port: Int64\n  max_conns: Int64\nend\n\nimpl ServerConfig\n  pub def endpoint -> String = \"#{@host}:#{@port}\"\nend\n\ndef read_budget(cfg: Shared[ServerConfig]) -> Int64\n  # Auto-deref de solo lectura: accede a campos directo sin clonar `ServerConfig`\n  cfg.port + cfg.max_conns\nend\n\ndef main -> Int64\n  cfg = Shared.new(ServerConfig.new(\n    host: \"api.demantoid.dev\".to_string,\n    port: 8443,\n    max_conns: 512\n  ))\n  assert cfg.strong_count == 1\n\n  # `.clone` solo incrementa el contador atómico en O(1) (apunta al mismo bloque)\n  cfg2 = cfg.clone\n  assert cfg.ptr_eq?(cfg2) && cfg.strong_count == 2\n  assert cfg.endpoint == \"api.demantoid.dev:8443\"\n\n  # Compartición segura y sin copias entre workers paralelos de `task_scope`\n  total = task_scope do |scope|\n    w1 = scope.spawn { read_budget(cfg) }\n    w2 = scope.spawn { cfg.port + cfg.host.size }\n    w3 = scope.spawn { read_budget(cfg2) }\n    w1.join + w2.join + w3.join\n  end\n\n  assert cfg.strong_count == 2\n  puts \"endpoint=#{cfg.endpoint}, parallel_total=#{total}\"\n  0\nend",
+            caption: "Salida: `endpoint=api.demantoid.dev:8443, parallel_total=26370`. Al salir de `main`, `cfg2` y `cfg` decrementan el contador atómico y liberan `ServerConfig` una única vez. Consulta el ejemplo completo con `Drop` personalizado en `examples/09_shared_acyclic_arc.dm`."
+          },
+          {
+            type: "table",
+            caption: "Operaciones de `Shared[T]`",
+            headers: ["Operación", "Complejidad", "Semántica"],
+            rows: [
+              ["`s = Shared.new(val)`", "O(1)", "Mueve `val` a un bloque ARC en heap (`strong_count = 1`); prohibido en `no_alloc` (`N0001`) y rechaza vistas de 2ª clase (`M0005`)."],
+              ["`s.campo` / `s.metodo_lectura`", "O(1)", "**Auto-deref de solo lectura** directo al valor interno (sin clonar el struct contenedor; rechaza escrituras y mutadores con `M0002`)."],
+              ["`s2 = s.clone`", "O(1)", "Incrementa el contador atómico y devuelve otro handle al **mismo** bloque en heap."],
+              ["`s.get -> T`", "O(1) / O(N)", "Extrae una copia propietaria independiente de `T` si necesitas una versión mutable local."],
+              ["`s.strong_count -> Int64` / `s.ptr_eq?(s2) -> Bool`", "O(1)", "Consulta cuántos handles vivos comparten el bloque y si dos handles apuntan exactamente a la misma asignación."]
+            ]
+          },
+          {
+            type: "contract_guard",
+            eyebrow: "Garantías de Shared[T] · M0002, M0005 y N0001",
+            title: "3 errores con `Shared[T]` bloqueados en compilación",
+            subtitle: "`Shared[T]` impide ciclos prohibiendo la mutación interior (`M0002`), evita punteros colgantes bloqueando vistas de 2ª clase (`M0005`) y respeta `no_alloc` (`N0001`). Haz clic en cada caso:",
+            cases: [
+              {
+                label: "1. Mutar Shared",
+                errorCode: "M0002",
+                intro: "Intentar modificar un campo dentro de `Shared[Config]` (`cfg.port = 9000`): permitirlo habilitaría data races entre hilos y ciclos de referencias.",
+                codeTitle: "m0002_shared_mut.dm — Mutar un campo de Shared[T]",
+                stage: "ARC inmutable",
+                statusLabel: "✕ Solo lectura",
+                bugLines: [9],
+                code: "module SharedMut\n\nstruct Config\n  port: Int64\nend\n\ndef main\n  cfg = Shared.new(Config.new(port: 8443))\n  cfg.port = 9000\nend",
+                command: "dm check m0002_shared_mut.dm",
+                output: "error[M0002]: cannot mutate through immutable `Shared` binding `cfg` (acyclic ARC is strictly read-only to prevent reference cycles)\n  --> m0002_shared_mut.dm:9:3\n   |\n 9 |   cfg.port = 9000\n   |   ^^^^^^^^ `cfg` is an immutable `Shared[T]`\n   |\n   = help: extract an owned copy via `.get`, or use `Locked[T]` (`std.sync.mutex`) for shared mutable state",
+                whyTitle: "Cómo corregirlo",
+                explanation: "Si necesitas una copia modificada local, extráela con `local = cfg.get` (o `cfg.get with { port: 9000 }`). Si múltiples hilos necesitan **mutar** el mismo estado compartido, usa `Locked[T]` (`std.sync.mutex`, [Cap. 4.1](#guide/concurrency-task-scope))."
+              },
+              {
+                label: "2. Vista en Shared",
+                errorCode: "M0005",
+                intro: "Intentar envolver una vista de 2ª clase (`StrView`) dentro de `Shared.new(v)` para subirla al heap.",
+                codeTitle: "m0005_shared_view.dm — StrView dentro de Shared",
+                stage: "2ª clase",
+                statusLabel: "✕ Escape de vista",
+                bugLines: [4],
+                code: "module SharedView\n\ndef wrap(v: StrView) -> Int64\n  s = Shared.new(v)\n  s.strong_count\nend",
+                command: "dm check m0005_shared_view.dm",
+                output: "error[M0005]: `Shared.new` cannot store borrowed view type `StrView` on the heap\n  --> m0005_shared_view.dm:4:7\n   |\n 4 |   s = Shared.new(v)\n   |       ^^^^^^^^^^^^^ view type cannot escape into `Shared[T]`\n   |\n   = help: convert views to owned values (e.g., `.to_string`) before wrapping in `Shared.new`",
+                whyTitle: "Cómo corregirlo",
+                explanation: "Convierte la vista en un valor propietario primero (`Shared.new(v.to_string)`) para que el bloque ARC posea sus datos con total independencia del stack."
+              },
+              {
+                label: "3. En no_alloc",
+                errorCode: "N0001",
+                intro: "Llamar a `Shared.new(42)` dentro de un módulo `no_alloc`, donde cualquier reserva dinámica en heap está prohibida.",
+                codeTitle: "n0001_shared_no_alloc.dm — Shared en no_alloc",
+                stage: "Frontera no_alloc",
+                statusLabel: "✕ Heap prohibido",
+                bugLines: [5],
+                code: "module SharedNoAlloc\n  no_alloc\n\ndef make_shared -> Int64\n  s = Shared.new(42)\n  s.get\nend",
+                command: "dm check n0001_shared_no_alloc.dm",
+                output: "error[N0001]: `Shared.new` allocates on the heap, which is forbidden in a `no_alloc` module\n  --> n0001_shared_no_alloc.dm:5:7\n   |\n 5 |   s = Shared.new(42)\n   |       ^^^^^^^^^^ heap allocation forbidden in `no_alloc`\n   |\n   = help: use stack/fixed-capacity types (`FixedArray[T, N]`, `StrView`, `Bytes`, `std.core.*`) or remove `no_alloc`",
+                whyTitle: "Cómo corregirlo",
+                explanation: "En módulos `no_alloc` usa valores en stack, `const`/`static` o buffers de capacidad fija (`FixedArray[T, N]`)."
+              }
+            ]
           },
           {
             type: "table",
@@ -1074,8 +1146,9 @@ window.DEMANTOID_BLOCK3_ES = [
               ["Parsing zero-copy, slicing, navegación efímera en pools", "**Capa 2 (Vistas):** `StrView`, `Bytes`, `view struct`, `PoolCursor[T]`", "0 reservas en heap, 0 copias, 0 lifetimes `<'a>`."],
               ["Muchos strings efímeros en una petición/frame/pasada", "**Capa 3 (`region`):** `region do |arena|`", "Bump O(1) + liberación masiva O(1), cero fragmentación."],
               ["Grafos, objetivos compartidos, punteros al padre, entidades ECS", "**Capa 4 (`Pool[T]`):** `Pool[T]` + `Handle[T]?` + `pool.at(h)`", "Contiguo en caché, cero ciclos, `Handle[T]?` de 8 B, checks de `gen` + `pool_id` y `Drop` por elemento."],
+              ["Snapshots inmutables compartidos entre múltiples dueños o hilos", "**Capa 4 (`Shared[T]`):** `Shared.new(val)` + `.clone` + auto-deref", "ARC atómico O(1), lectura sin copias ni locks, ciclos imposibles (`M0002`) y `Drop` único."],
               ["Árboles dinámicos JSON/TOML/YAML sin churn por nodo", "**Arena (`std.data.value`):** `ValueArena`", "Arena plana indexada en O(1) para documentos heterogéneos; se libera de una sola vez."],
-              ["Estado compartido entre hilos de `task_scope`", "**Capa 5 (`std.sync`):** `String` COW, `s.spawn(take x)`, `Locked[T].lock!`, `Channel[T]`", "Concurrencia multinúcleo libre de data races (`M0010`) hoy; `Shared[T]` ARC está en roadmap."],
+              ["Estado mutable compartido entre hilos de `task_scope`", "**Capa 5 (`std.sync`):** `s.spawn(take x)`, `Locked[T].lock!`, `Channel[T]`, `Atomic*`", "Concurrencia multinúcleo libre de data races (`M0010`) con sincronización explícita."],
               ["Tiempo real estricto, IRQs, kernels, Wasm32", "**Bare-Metal (`no_alloc`):** `no_alloc` + `FixedArray`", "Prueba en compilación de 0 reservas en heap."]
             ]
           }

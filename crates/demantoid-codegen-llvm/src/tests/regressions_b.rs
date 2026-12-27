@@ -1656,5 +1656,60 @@ end
     }
 }
 
+#[test]
+fn shared_auto_deref_and_arc_e2e_o0_and_o3() {
+    let src = r##"module SharedAutoDerefE2E
+
+static mut DROPS: Int64 = 0
+
+struct Config
+  host: String
+  port: Int64
+end
+
+impl Config
+  def endpoint -> String = "#{@host}:#{@port}"
+end
+
+impl Drop for Config
+  def drop!
+    trusted(reason: "test drop counter") do
+      DROPS += 1
+    end
+  end
+end
+
+def main -> Int64
+  mut ep = "".to_string
+  mut copied_host = "".to_string
+  if true
+    cfg = Shared.new(Config.new(host: "edge.local".to_string, port: 9443))
+    cfg2 = cfg.clone
+    assert cfg.ptr_eq?(cfg2)
+    assert cfg.strong_count == 2
+    # Auto-deref field & method reads (borrowed, no double-free on `copied_host`)
+    copied_host = cfg.host
+    ep = cfg2.endpoint
+    assert cfg.port == 9443
+    assert cfg2.host == "edge.local"
+  end
+  # Drop must have run EXACTLY once when both Shared handles went out of scope
+  mut d = 0
+  trusted(reason: "read drop counter") do
+    d = DROPS
+  end
+  puts "SHARED_DEREF_OK:#{copied_host}:#{ep}:drops=#{d}"
+  0
+end
+"##;
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let out = compile_and_run_v02(src, CodegenOptions::for_level(level, TargetArch::X86_64));
+        assert_eq!(
+            out, "SHARED_DEREF_OK:edge.local:edge.local:9443:drops=1",
+            "failed at {level:?}"
+        );
+    }
+}
+
 
 
