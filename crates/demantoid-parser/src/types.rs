@@ -132,6 +132,19 @@ impl Parser {
 
     pub(crate) fn parse_type_atom(&mut self) -> Result<TypeExpr, ()> {
         let start = self.peek().span;
+        let is_indirect = self.at_ident("indirect")
+            && !matches!(
+                self.peek_at(1).kind,
+                TokenKind::Colon
+                    | TokenKind::Comma
+                    | TokenKind::RParen
+                    | TokenKind::RBracket
+                    | TokenKind::Newline
+                    | TokenKind::Eof
+            );
+        if is_indirect {
+            self.bump();
+        }
         let mut ty = if matches!(self.peek_kind(), TokenKind::LParen) {
             self.bump();
             let mut elems = Vec::new();
@@ -229,6 +242,14 @@ impl Parser {
                 }
             }
         };
+
+        if is_indirect {
+            let span = start.merge(ty.span);
+            ty = TypeExpr {
+                kind: TypeKind::Indirect(Box::new(ty)),
+                span,
+            };
+        }
 
         while matches!(self.peek_kind(), TokenKind::Question) {
             let q = self.bump().span;

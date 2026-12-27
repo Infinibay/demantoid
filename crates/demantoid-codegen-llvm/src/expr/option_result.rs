@@ -49,6 +49,39 @@ impl LlvmCodegen {
             writeln!(self.body_ir, "  {t} = icmp ne i32 {}, -1", opt_val.reg).unwrap();
             return Val { reg: t, ty: CgTy::I1 };
         }
+        if opt_val.ty.is_niche_option_box() {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = icmp ne ptr {}, null", opt_val.reg).unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
+        if opt_val.ty.is_niche_option_handle() {
+            let gep = self.fresh_tmp();
+            let gen = self.fresh_tmp();
+            let t = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {gep} = getelementptr inbounds nuw %DmHandle, ptr {}, i32 0, i32 1",
+                opt_val.reg
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {gen} = load i32, ptr {gep}").unwrap();
+            writeln!(self.body_ir, "  {t} = icmp ne i32 {gen}, 0").unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
+        if opt_val.ty.is_niche_option_cursor() {
+            let gep = self.fresh_tmp();
+            let pptr = self.fresh_tmp();
+            let t = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 0",
+                opt_val.reg
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {pptr} = load ptr, ptr {gep}").unwrap();
+            writeln!(self.body_ir, "  {t} = icmp ne ptr {pptr}, null").unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
         let opt_ll = opt_val.ty.llvm_name(self.opts.target);
         let tag = self.load_tag_i8(&opt_ll, &opt_val.reg);
         let t = self.fresh_tmp();
@@ -67,6 +100,39 @@ impl LlvmCodegen {
             writeln!(self.body_ir, "  {t} = icmp eq i32 {}, -1", opt_val.reg).unwrap();
             return Val { reg: t, ty: CgTy::I1 };
         }
+        if opt_val.ty.is_niche_option_box() {
+            let t = self.fresh_tmp();
+            writeln!(self.body_ir, "  {t} = icmp eq ptr {}, null", opt_val.reg).unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
+        if opt_val.ty.is_niche_option_handle() {
+            let gep = self.fresh_tmp();
+            let gen = self.fresh_tmp();
+            let t = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {gep} = getelementptr inbounds nuw %DmHandle, ptr {}, i32 0, i32 1",
+                opt_val.reg
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {gen} = load i32, ptr {gep}").unwrap();
+            writeln!(self.body_ir, "  {t} = icmp eq i32 {gen}, 0").unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
+        if opt_val.ty.is_niche_option_cursor() {
+            let gep = self.fresh_tmp();
+            let pptr = self.fresh_tmp();
+            let t = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 0",
+                opt_val.reg
+            )
+            .unwrap();
+            writeln!(self.body_ir, "  {pptr} = load ptr, ptr {gep}").unwrap();
+            writeln!(self.body_ir, "  {t} = icmp eq ptr {pptr}, null").unwrap();
+            return Val { reg: t, ty: CgTy::I1 };
+        }
         let opt_ll = opt_val.ty.llvm_name(self.opts.target);
         let tag = self.load_tag_i8(&opt_ll, &opt_val.reg);
         let t = self.fresh_tmp();
@@ -80,7 +146,11 @@ impl LlvmCodegen {
             writeln!(self.body_ir, "  {t} = trunc i8 {} to i1", opt_val.reg).unwrap();
             return Val { reg: t, ty: CgTy::I1 };
         }
-        if opt_val.ty.is_niche_option_enum() {
+        if opt_val.ty.is_niche_option_enum()
+            || opt_val.ty.is_niche_option_box()
+            || opt_val.ty.is_niche_option_handle()
+            || opt_val.ty.is_niche_option_cursor()
+        {
             return Val {
                 reg: opt_val.reg.clone(),
                 ty: inner_ty.clone(),
@@ -99,7 +169,10 @@ impl LlvmCodegen {
                 ty: CgTy::Option(Box::new(CgTy::I1)),
             };
         }
-        if matches!(val.ty, CgTy::Enum(_)) {
+        if matches!(
+            val.ty,
+            CgTy::Enum(_) | CgTy::Box(_) | CgTy::DmHandle(_) | CgTy::PoolCursor(_)
+        ) {
             return Val {
                 reg: val.reg,
                 ty: CgTy::Option(Box::new(val.ty)),

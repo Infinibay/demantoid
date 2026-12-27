@@ -331,12 +331,18 @@ impl Checker {
                         Ty::Option(inner) if vname == "Some" && i == 0 => inner.as_ref().clone(),
                         Ty::Result(ok, _) if vname == "Ok" && i == 0 => ok.as_ref().clone(),
                         Ty::Result(_, err) if vname == "Err" && i == 0 => err.as_ref().clone(),
-                        Ty::Enum(ename) => self
-                            .enum_variants
-                            .get(&(ename.clone(), vname.to_string()))
-                            .and_then(|ftys| ftys.get(i))
-                            .cloned()
-                            .unwrap_or(Ty::Unknown),
+                        Ty::Enum(ename) => {
+                            let raw = self
+                                .enum_variants
+                                .get(&(ename.clone(), vname.to_string()))
+                                .and_then(|ftys| ftys.get(i))
+                                .cloned()
+                                .unwrap_or(Ty::Unknown);
+                            match raw {
+                                Ty::Box(inner) => *inner,
+                                other => other,
+                            }
+                        }
                         _ => Ty::Unknown,
                     };
                     self.check_pattern(p, &elem, span, env, ctx);
@@ -429,7 +435,10 @@ impl Checker {
                             .cloned()
                             .unwrap_or_default();
                         for (i, p) in args.iter().enumerate() {
-                            let fty = ftys.get(i).cloned().unwrap_or(Ty::Unknown);
+                            let fty = match ftys.get(i).cloned().unwrap_or(Ty::Unknown) {
+                                Ty::Box(inner) => *inner,
+                                other => other,
+                            };
                             self.bind_pattern(p, &fty, origin, env, allow_const_patterns);
                         }
                     }

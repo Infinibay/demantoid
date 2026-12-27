@@ -64,11 +64,17 @@ declare void @dm_array_free(ptr captures(none)) #9
 declare ptr @dm_rt_array_data_ptr(ptr captures(none)) #2
 declare void @dm_rt_array_resize_u8(ptr captures(none), {sz}) #0
 declare void @dm_rt_bytes_to_array(ptr captures(none), ptr captures(none)) #10
+declare ptr @dm_rt_box_alloc({sz}) #10
+declare void @dm_rt_box_free(ptr) #9
 declare void @dm_rt_pool_new(ptr, {sz}) #3
 declare void @dm_rt_pool_insert(ptr, ptr, ptr) #0
 declare i1 @dm_rt_pool_contains(ptr, ptr) #5
 declare ptr @dm_rt_pool_get_ptr(ptr, ptr) #10
+declare ptr @dm_rt_pool_try_get_ptr(ptr, ptr) #5
 declare i1 @dm_rt_pool_remove(ptr, ptr) #7
+declare i1 @dm_rt_pool_take(ptr, ptr, ptr) #7
+declare ptr @dm_rt_pool_next_live(ptr, ptr, ptr) #7
+declare i1 @dm_rt_pool_pair_ptrs(ptr, ptr, ptr, ptr, ptr) #7
 declare {sz} @dm_pool_len(ptr) #2
 declare void @dm_pool_free(ptr) #9
 declare ptr @dm_shared_new(ptr, {sz}, {sz}, ptr) #10

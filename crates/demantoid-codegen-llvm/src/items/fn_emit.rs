@@ -331,12 +331,13 @@ impl LlvmCodegen {
                 };
                 (sz, sz.next_power_of_two().clamp(1, 64))
             }
-            CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::DmShared(_) | CgTy::TaskScope => (p, p),
+            CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::DmShared(_) | CgTy::Box(_) | CgTy::TaskScope => (p, p),
             CgTy::TaskHandle(_) => (p * 2, p),
             CgTy::DmString => (p * 3, p),
             CgTy::DmStr | CgTy::DmBytes | CgTy::GpuSlice(_) => (p * 2, p),
             CgTy::DmArray(_) => (p * 4, p),
             CgTy::DmPool(_) => (p * 5, p),
+            CgTy::PoolCursor(_) => (p + 8, p),
             CgTy::DmHandle(_) => (8, 4),
             CgTy::Struct(name) => {
                 let layout = self.structs.get(name)?;
@@ -359,6 +360,9 @@ impl LlvmCodegen {
             }
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => (1, 1),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => (4, 4),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Box(_)) => (p, p),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::DmHandle(_)) => (8, 4),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)) => (p + 8, p),
             CgTy::Option(inner) => {
                 let (s, a) = if matches!(inner.as_ref(), CgTy::Void) {
                     (1, 1)

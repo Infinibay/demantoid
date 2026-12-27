@@ -485,6 +485,80 @@ impl LlvmCodegen {
 
                 writeln!(self.body_ir, "{end_l}:").unwrap();
             }
+            // Fast path 4b: Generational `Pool[T]` (`for (h, node) in pool`)
+            CgTy::DmPool(elem_ty) => {
+                let cur_idx = self.fresh_tmp();
+                writeln!(self.entry_allocas, "  {cur_idx} = alloca i32").unwrap();
+                writeln!(self.body_ir, "  store i32 0, ptr {cur_idx}").unwrap();
+                let h_slot = self.alloc_agg(&CgTy::DmHandle(elem_ty.clone()));
+
+                let cond_l = self.fresh_lbl("for_pool_c");
+                let body_l = self.fresh_lbl("for_pool_b");
+                let end_l = self.fresh_lbl("for_pool_e");
+
+                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                writeln!(self.body_ir, "{cond_l}:").unwrap();
+                let ep = self.fresh_tmp();
+                let live = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {ep} = call ptr @dm_rt_pool_next_live(ptr {}, ptr {cur_idx}, ptr {})",
+                    iter_val.reg, h_slot.reg
+                )
+                .unwrap();
+                writeln!(self.body_ir, "  {live} = icmp ne ptr {ep}, null").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {live}, label %{body_l}, label %{end_l}"
+                )
+                .unwrap();
+
+                writeln!(self.body_ir, "{body_l}:").unwrap();
+                let elem_val = self.load_slot(&LocalSlot {
+                    ptr: ep,
+                    ty: (*elem_ty).clone(),
+                });
+                let pre_locals = fctx.locals.clone();
+                let saved_narrowed = fctx.narrowed_option_origins.clone();
+                let mut saved_binds = Vec::new();
+                if let Pattern::Tuple(subpats) = pattern {
+                    if let Some(p0) = subpats.first() {
+                        self.bind_runtime_pattern(p0, h_slot.clone(), fctx, &mut saved_binds);
+                    }
+                    if let Some(p1) = subpats.get(1) {
+                        self.bind_runtime_pattern(p1, elem_val, fctx, &mut saved_binds);
+                    }
+                } else {
+                    let tup_ty = CgTy::Tuple(vec![CgTy::DmHandle(elem_ty.clone()), (*elem_ty).clone()]);
+                    let tup = self.alloc_agg(&tup_ty);
+                    let tup_ll = tup_ty.llvm_name(self.opts.target);
+                    let g0 = self.fresh_tmp();
+                    let g1 = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {g0} = getelementptr inbounds {tup_ll}, ptr {}, i32 0, i32 0", tup.reg).unwrap();
+                    self.store_into_ptr(&g0, &h_slot);
+                    writeln!(self.body_ir, "  {g1} = getelementptr inbounds {tup_ll}, ptr {}, i32 0, i32 1", tup.reg).unwrap();
+                    self.store_into_ptr(&g1, &elem_val);
+                    self.bind_runtime_pattern(pattern, tup, fctx, &mut saved_binds);
+                }
+                let drop_depth = fctx.drop_scopes.len();
+                fctx.drop_scopes.push(Vec::new());
+                fctx.loop_stack
+                    .push((end_l.clone(), drop_depth, cond_l.clone(), drop_depth));
+                for s in body {
+                    self.emit_stmt(s, fctx);
+                }
+                fctx.loop_stack.pop();
+                let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
+                Self::restore_pattern_bindings(fctx, saved_binds);
+                Self::restore_scoped_locals(&pre_locals, &saved_narrowed, fctx);
+                if !fctx.terminated {
+                    self.emit_drop_scope_vars(&iter_drops);
+                    writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                }
+                fctx.terminated = false;
+
+                writeln!(self.body_ir, "{end_l}:").unwrap();
+            }
             // Fast path 5: Struct implementing `next!`, `.iter` -> `next!`, or `each` (Enumerable!)
             CgTy::Struct(sname) => {
                 // 5a: Direct `next! -> Option[T]`

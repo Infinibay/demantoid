@@ -45,7 +45,7 @@ window.DEMANTOID_BLOCK0_EN = [
               ],
               [
                 "**2. 5-Layer Deterministic MVS (Zero GC, Zero `<'a>`)**",
-                "Owned values & exclusive `mut`/`take`/`uses(@field)` (Layer 1), stack-confined 2nd-class views `StrView`/`Bytes`/`view struct` (Layer 2), lexical arenas `region do |arena|` (Layer 3), cycle-free generational `Pool[T]`/`Handle[T]` (Layer 4), structured `task_scope` threads (Layer 5), LIFO RAII (`Drop`/`defer`), plus module-level `no_alloc`.",
+                "Owned values, `Box[T]`/`indirect` for recursive trees, and exclusive `mut`/`take`/`uses(@field)` (Layer 1), stack-confined 2nd-class views `StrView`/`Bytes`/`view struct`/`PoolCursor[T]` (Layer 2), lexical arenas `region do |arena|` (Layer 3), cycle-free generational `Pool[T]`/`Handle[T]?` (Layer 4), structured `task_scope` threads (Layer 5), LIFO RAII (`Drop`/`defer`), plus module-level `no_alloc`.",
                 "[Ch. 3.1](#guide/mvs-ownership-raii) – [Ch. 3.4](#guide/no-alloc-and-dme)"
               ],
               [
@@ -98,7 +98,7 @@ window.DEMANTOID_BLOCK0_EN = [
                 "Affine ownership + explicit lifetime parameters (`<'a>`) + borrow checker.",
                 "External tools (Kani, Verus, Prusti, Creusot) with separate installs/toolchains.",
                 "High expressive power, steep initial friction on lifetimes, self-referential structs, and `Pin`.",
-                "Rust has a massive crate ecosystem and battle-tested async tooling; Demantoid trades arbitrary long-lived reference graphs in structs for zero `<'a>` and `Pool[T]`/`Handle[T]`."
+                "Rust has a massive crate ecosystem and battle-tested async tooling; Demantoid trades arbitrary long-lived reference graphs in structs for zero `<'a>`, `indirect`/`Box[T]` for owned trees, and `Pool[T]`/`Handle[T]?` for graphs."
               ],
               [
                 "**Go**",
@@ -134,7 +134,7 @@ window.DEMANTOID_BLOCK0_EN = [
             type: "callout",
             kind: "tip",
             title: "The key architectural trade-off of MVS",
-            text: "Demantoid deliberately forbids storing borrowed references (`StrView`, `Bytes`, `view struct`) inside regular heap-storable `struct`s. That single rule eliminates `<'a>` lifetime annotations from the entire language. When you need graphs, DOM trees, or doubly-linked structures, you use Layer 4 (`Pool[T]` + `Handle[T]`), which is both cache-friendly and cycle-free — see [Ch. 3.3](#guide/regions-and-pools)."
+            text: "Demantoid deliberately forbids storing borrowed references (`StrView`, `Bytes`, `view struct`, `PoolCursor[T]`) inside regular heap-storable `struct`s. That single rule eliminates `<'a>` lifetime annotations from the entire language. For owned recursive trees (ASTs, lists), use Layer 1 `indirect` / `Box[T]`; for graphs, shared targets, or parent-linked trees, use Layer 4 (`Pool[T]` + `Handle[T]?` + `pool.at(h)`), which is both cache-friendly and cycle-free — see [Ch. 3.3](#guide/regions-and-pools)."
           },
           {
             type: "callout",
@@ -553,10 +553,10 @@ window.DEMANTOID_BLOCK0_EN = [
             tabs: [
               {
                 label: "From Rust",
-                intro: "Keep zero-cost abstractions, RAII, ADTs, and exclusive mutability — drop `<'a>` lifetimes, `Rc<RefCell<T>>`, and `Pin`. Use `mut`/`take` for ownership, `Pool[T]`/`Handle[T]` for graphs, prefix `try` instead of postfix `?`, and `0...n` for half-open ranges.",
+                intro: "Keep zero-cost abstractions, RAII, ADTs, and exclusive mutability — drop `<'a>` lifetimes, `Rc<RefCell<T>>`, and `Pin`. Use `mut`/`take` for ownership, `indirect`/`Box[T]` for owned trees, `Pool[T]`/`Handle[T]?` + `pool.at(h)` for graphs, prefix `try` instead of postfix `?`, and `0...n` for half-open ranges.",
                 lang: "dm",
                 title: "Rust instincts -> Idiomatic Demantoid",
-                code: "# Rust:  fn deposit(acc: &mut Account, amt: u64) -> Result<u64, Err>\n# Demantoid: explicit `mut` at param AND call site; no `&mut`, no `<'a>`\ndef deposit!(mut acc: Account, amt: UInt64) -> Result[UInt64, StrView]\n  next_bal = acc.balance.checked_add(amt) or return Err(\"overflow\")\n  acc.balance = next_bal\n  Ok(next_bal)\nend\n\n# Rust:  let v = parse(s)?;   // postfix ?\n# Demantoid: prefix `try` (`?` is strictly for boolean predicates like `empty?`)\ndef load_total(raw: StrView, mut acc: Account) -> Result[UInt64, StrView]\n  amt = try raw.trim.parse_u64.map_err(|_| \"bad int\")\n  try deposit!(mut acc, amt)\nend\n\n# Rust:  Rc<RefCell<Node>> or Arena indices for graphs/trees\n# Demantoid: Layer 4 generational Pool[T] + Handle[T] (cycle-free, no lifetimes)\n#   pool = Pool[Node].new\n#   h    = pool.insert!(node)\n#   if pool.contains?(h) then pool[h] end   # O(1) generation-checked access\n\n# Rust:  for i in 0..n   (exclusive)\n# Demantoid: `0...n` is exclusive [0, n); `0..n` is inclusive [0, n]!\ndef sum_prefix(xs: Array[Int64]) -> Int64\n  mut total = 0\n  for i in 0...xs.size\n    total += xs[i]\n  end\n  total\nend"
+                code: "# Rust:  fn deposit(acc: &mut Account, amt: u64) -> Result<u64, Err>\n# Demantoid: explicit `mut` at param AND call site; no `&mut`, no `<'a>`\ndef deposit!(mut acc: Account, amt: UInt64) -> Result[UInt64, StrView]\n  next_bal = acc.balance.checked_add(amt) or return Err(\"overflow\")\n  acc.balance = next_bal\n  Ok(next_bal)\nend\n\n# Rust:  let v = parse(s)?;   // postfix ?\n# Demantoid: prefix `try` (`?` is strictly for boolean predicates like `empty?`)\ndef load_total(raw: StrView, mut acc: Account) -> Result[UInt64, StrView]\n  amt = try raw.trim.parse_u64.map_err(|_| \"bad int\")\n  try deposit!(mut acc, amt)\nend\n\n# Rust:  enum Expr { Lit(i64), Add(Box<Expr>, Box<Expr>) }  (owned tree)\n# Demantoid: `indirect enum` (Layer 1, single owner, 0 Pool, recursive RAII)\n#   indirect enum Expr = | Lit(Int64) | Add(Expr, Expr)\n\n# Rust:  Rc<RefCell<Node>> or Arena indices for graphs / parent pointers\n# Demantoid: Layer 4 Pool[T] + Handle[T]? (8 B niche) + `pool.at(h)` cursor\n#   pool = Pool[Node].new\n#   h    = pool.insert!(node)\n#   if cur = pool.at(h) then cur.parent?.name ?? \"root\" end\n\n# Rust:  for i in 0..n   (exclusive)\n# Demantoid: `0...n` is exclusive [0, n); `0..n` is inclusive [0, n]!\ndef sum_prefix(xs: Array[Int64]) -> Int64\n  mut total = 0\n  for i in 0...xs.size\n    total += xs[i]\n  end\n  total\nend"
               },
               {
                 label: "From Go",
@@ -602,7 +602,8 @@ window.DEMANTOID_BLOCK0_EN = [
               ["Nullish coalescing", "`a ?? b` (TS) / `.unwrap_or_else` (Rust)", "`opt ?? fallback` and `opt ??= init`", "[Ch. 2.3](#guide/error-handling)"],
               ["String slice vs owned", "`&str` vs `String` (Rust) / `string_view`", "`StrView` (2nd-class) vs `String` (COW+SSO)", "[Ch. 2.4](#guide/strings-and-views)"],
               ["Half-open range", "`0..n` (Rust) / `for (i=0; i<n; i++)`", "`0...n` (`0..n` is **inclusive**!)", "[Ch. 1.2](#guide/control-flow-and-matching)"],
-              ["Graphs / parent ptrs", "`Rc<RefCell<T>>` / `shared_ptr`", "`Pool[T]` + `Handle[T]` (generational)", "[Ch. 3.3](#guide/regions-and-pools)"],
+              ["Owned recursive trees / ASTs", "`Box<T>` (Rust) / `unique_ptr<T>` (C++)", "`indirect enum` / `indirect Node?` / `Box[T]`", "[Ch. 3.3](#guide/regions-and-pools)"],
+              ["Graphs / parent ptrs", "`Rc<RefCell<T>>` / `shared_ptr`", "`Pool[T]` + `Handle[T]?` + `pool.at(h)`", "[Ch. 3.3](#guide/regions-and-pools)"],
               ["Cleanup on scope exit", "`defer` (Go) / `Drop` (Rust/C++)", "Both `defer ... end` and `impl Drop` (LIFO)", "[Ch. 3.1](#guide/mvs-ownership-raii)"],
               ["Unsafe / FFI isolation", "`unsafe { ... }` / `extern \"C\"`", "`extern_spec` + `trusted(reason: \"...\")` + `dm audit`", "[Ch. 4.4](#guide/c-ffi-and-audit)"]
             ]

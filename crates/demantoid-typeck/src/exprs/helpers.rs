@@ -45,6 +45,7 @@ impl Checker {
             }
             "Pool" => Some(Ty::Pool(Box::new(first_ty))),
             "Shared" => Some(Ty::Shared(Box::new(first_ty))),
+            "Box" if !self.structs.contains_key("Box") => Some(Ty::Box(Box::new(first_ty))),
             "FixedArray" => {
                 let len = type_args.get(1).and_then(|a| match a {
                     TypeArg::ConstExpr(Expr {
@@ -157,8 +158,27 @@ impl Checker {
             | Ty::Array(inner)
             | Ty::FixedArray(inner, _)
             | Ty::Pool(inner)
-            | Ty::Shared(inner) => {
+            | Ty::Shared(inner)
+            | Ty::Box(inner) => {
                 self.contains_custom_drop_inner(inner, visiting)
+            }
+            Ty::Enum(ename) => {
+                let key = format!("enum:{ename}");
+                if !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let res = self.enums.get(ename).is_some_and(|variants| {
+                    variants.iter().any(|v| {
+                        self.enum_variants
+                            .get(&(ename.clone(), v.clone()))
+                            .is_some_and(|ftys| {
+                                ftys.iter()
+                                    .any(|ft| self.contains_custom_drop_inner(ft, visiting))
+                            })
+                    })
+                });
+                visiting.remove(&key);
+                res
             }
             Ty::Result(ok, err) => {
                 self.contains_custom_drop_inner(ok, visiting)
@@ -422,7 +442,25 @@ impl Checker {
             return true;
         }
         match ty.base_ty() {
-            Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) | Ty::Shared(_) => true,
+            Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) | Ty::Shared(_) | Ty::Box(_) => {
+                true
+            }
+            Ty::Enum(ename) => {
+                let key = format!("enum:{ename}");
+                if !visiting.insert(key) {
+                    return false;
+                }
+                self.enums.get(ename).is_some_and(|variants| {
+                    variants.iter().any(|v| {
+                        self.enum_variants
+                            .get(&(ename.clone(), v.clone()))
+                            .is_some_and(|ftys| {
+                                ftys.iter()
+                                    .any(|ft| self.is_droppable_ty_inner(ft, visiting))
+                            })
+                    })
+                })
+            }
             Ty::Option(inner) => self.is_droppable_ty_inner(inner, visiting),
             Ty::Result(ok, err) => {
                 self.is_droppable_ty_inner(ok, visiting)
@@ -728,6 +766,85 @@ impl Checker {
             }
             ExprKind::Call { callee, .. } => Self::extract_root_key(callee),
             _ => None,
+        }
+    }
+
+    pub(crate) fn ty_has_pool_cursor(ty: &Ty) -> bool {
+        match ty.base_ty() {
+            Ty::PoolCursor(_) => true,
+            Ty::Option(inner) => Self::ty_has_pool_cursor(inner),
+            Ty::Result(ok, err) => Self::ty_has_pool_cursor(ok) || Self::ty_has_pool_cursor(err),
+            Ty::Tuple(es) => es.iter().any(Self::ty_has_pool_cursor),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn extract_cursor_pool_root(
+        expr: &Expr,
+        env: &HashMap<String, VarInfo>,
+    ) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Ident(n) => env.get(n).and_then(|v| v.cursor_pool_root.clone()),
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if field == "at" {
+                        return Self::extract_root_key(base);
+                    }
+                    if field == "go" {
+                        return Self::extract_cursor_pool_root(base, env);
+                    }
+                }
+                Self::extract_cursor_pool_root(callee, env)
+            }
+            ExprKind::FieldAccess { base, .. } => Self::extract_cursor_pool_root(base, env),
+            ExprKind::OrControl { expr: inner, .. }
+            | ExprKind::Unary { expr: inner, .. } => Self::extract_cursor_pool_root(inner, env),
+            ExprKind::Binary {
+                op: BinOp::Coalesce,
+                left,
+                ..
+            } => Self::extract_cursor_pool_root(left, env),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn invalidate_pool_cursors(
+        pool_root: &str,
+        mut_span: Span,
+        env: &mut HashMap<String, VarInfo>,
+    ) {
+        for info in env.values_mut() {
+            if info.cursor_pool_root.as_deref() == Some(pool_root) && info.invalidated_span.is_none()
+            {
+                info.invalidated_span = Some(mut_span);
+            }
+        }
+    }
+
+    pub(crate) fn set_pattern_cursor_root(
+        pat: &Pattern,
+        pool_root: &str,
+        env: &mut HashMap<String, VarInfo>,
+    ) {
+        match pat {
+            Pattern::Ident(name) => {
+                if let Some(info) = env.get_mut(name) {
+                    if Self::ty_has_pool_cursor(&info.ty) {
+                        info.cursor_pool_root = Some(pool_root.to_string());
+                    }
+                }
+            }
+            Pattern::Tuple(ps) | Pattern::Or(ps) => {
+                for p in ps {
+                    Self::set_pattern_cursor_root(p, pool_root, env);
+                }
+            }
+            Pattern::Variant { args, .. } => {
+                for p in args {
+                    Self::set_pattern_cursor_root(p, pool_root, env);
+                }
+            }
+            Pattern::Wildcard | Pattern::Literal(_) | Pattern::Range { .. } => {}
         }
     }
 

@@ -75,11 +75,20 @@ impl Checker {
                     self.unify_type_param(p_in, a_in, subst, fn_name, span);
                 }
             }
+            Ty::PoolCursor(p_in) => {
+                if let Ty::PoolCursor(a_in) = arg_ty.base_ty() {
+                    self.unify_type_param(p_in, a_in, subst, fn_name, span);
+                }
+            }
             Ty::Shared(p_in) => {
                 if let Ty::Shared(a_in) = arg_ty.base_ty() {
                     self.unify_type_param(p_in, a_in, subst, fn_name, span);
                 }
             }
+            Ty::Box(p_in) => match arg_ty.base_ty() {
+                Ty::Box(a_in) => self.unify_type_param(p_in, a_in, subst, fn_name, span),
+                other => self.unify_type_param(p_in, other, subst, fn_name, span),
+            },
             Ty::Handle(p_in) => {
                 if let Ty::Handle(a_in) = arg_ty.base_ty() {
                     self.unify_type_param(p_in, a_in, subst, fn_name, span);

@@ -18,6 +18,9 @@ impl LlvmCodegen {
             CgTy::Option(inner)
             | CgTy::DmArray(inner)
             | CgTy::DmPool(inner)
+            | CgTy::PoolCursor(inner)
+            | CgTy::DmShared(inner)
+            | CgTy::Box(inner)
             | CgTy::DmHandle(inner)
             | CgTy::FixedArray(inner, _)
             | CgTy::GpuSlice(inner)
@@ -881,7 +884,10 @@ impl LlvmCodegen {
     pub(crate) fn type_ident(&self, ty: &TypeExpr) -> String {
         match &ty.kind {
             TypeKind::Named { path, .. } => path.last().cloned().unwrap_or_default(),
-            TypeKind::Optional(inner) | TypeKind::Mut(inner) | TypeKind::Any(inner) => {
+            TypeKind::Optional(inner)
+            | TypeKind::Mut(inner)
+            | TypeKind::Any(inner)
+            | TypeKind::Indirect(inner) => {
                 self.type_ident(inner)
             }
             _ => String::new(),
@@ -1017,6 +1023,16 @@ impl LlvmCodegen {
                             .unwrap_or(CgTy::I64);
                         CgTy::DmPool(Box::new(inner))
                     }
+                    "PoolCursor" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.lower_type(t, subst)),
+                                _ => None,
+                            })
+                            .unwrap_or(CgTy::I64);
+                        CgTy::PoolCursor(Box::new(inner))
+                    }
                     "Shared" => {
                         let inner = args
                             .first()
@@ -1026,6 +1042,19 @@ impl LlvmCodegen {
                             })
                             .unwrap_or(CgTy::I64);
                         CgTy::DmShared(Box::new(inner))
+                    }
+                    "Box"
+                        if !self.structs.contains_key("Box")
+                            && !self.generic_structs.contains_key("Box") =>
+                    {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.lower_type(t, subst)),
+                                _ => None,
+                            })
+                            .unwrap_or(CgTy::I64);
+                        CgTy::Box(Box::new(inner))
                     }
                     "Handle" => {
                         let inner = args
@@ -1086,6 +1115,7 @@ impl LlvmCodegen {
                 }
             }
             TypeKind::Optional(inner) => CgTy::Option(Box::new(self.lower_type(inner, subst))),
+            TypeKind::Indirect(inner) => CgTy::Box(Box::new(self.lower_type(inner, subst))),
             TypeKind::Tuple(elems) => {
                 CgTy::Tuple(elems.iter().map(|t| self.lower_type(t, subst)).collect())
             }

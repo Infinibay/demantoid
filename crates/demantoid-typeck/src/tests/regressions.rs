@@ -1949,3 +1949,244 @@ end
         "expected T0020, got: {errs:?}"
     );
 }
+
+#[test]
+fn track1_box_and_indirect_positive_and_negative() {
+    // Positive: indirect enum, indirect struct, explicit Box[T], auto-box & auto-deref
+    let ok = r#"
+module Track1BoxOk
+
+indirect enum Expr =
+  | Lit(Int64)
+  | Add(Expr, Expr)
+  | Neg(Expr)
+
+struct Node
+  val: Int64
+  tail: indirect Node?
+end
+
+def eval(e: Expr) -> Int64
+  match e
+  when Expr::Lit(n) then n
+  when Expr::Add(l, r) then eval(l) + eval(r)
+  when Expr::Neg(x) then -eval(x)
+  end
+end
+
+def main -> Int64
+  e = Expr::Add(Expr::Lit(1), Expr::Neg(Expr::Lit(2)))
+  n = Node.new(val: 10, tail: Node.new(val: 20, tail: nil))
+  b = Box.new(42)
+  eval(e) + (n.tail?.val ?? 0) + b.value
+end
+"#;
+    check_str(ok).expect("valid Box[T] and indirect code must typecheck");
+
+    // Negative 1: direct recursive enum without `indirect` or `Box[T]` -> T0025
+    let bad_rec_enum = r#"
+enum BadExpr = Lit(Int64) | Add(BadExpr, BadExpr)
+"#;
+    let errs = check_str(bad_rec_enum).expect_err("unboxed recursive enum must fail with T0025");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0025")),
+        "expected T0025, got: {errs:?}"
+    );
+
+    // Negative 2: direct recursive struct without `indirect` or `Box[T]` -> T0025
+    let bad_rec_struct = r#"
+struct BadNode
+  val: Int64
+  tail: BadNode?
+end
+"#;
+    let errs = check_str(bad_rec_struct).expect_err("unboxed recursive struct must fail with T0025");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0025")),
+        "expected T0025, got: {errs:?}"
+    );
+
+    // Negative 3: mutual direct recursion A -> B -> A -> T0025
+    let bad_mutual = r#"
+struct A
+  b: B
+end
+struct B
+  a: A?
+end
+"#;
+    let errs = check_str(bad_mutual).expect_err("mutual direct recursion must fail with T0025");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0025")),
+        "expected T0025, got: {errs:?}"
+    );
+
+    // Negative 4: `no_alloc` rejects Box.new, indirect enum ctor, and indirect struct field
+    let bad_no_alloc_box = r#"
+no_alloc
+def f -> Box[Int64]
+  Box.new(1)
+end
+"#;
+    let errs = check_str(bad_no_alloc_box).expect_err("Box.new in no_alloc must fail with N0001");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("N0001")),
+        "expected N0001, got: {errs:?}"
+    );
+
+    let bad_no_alloc_indirect = r#"
+no_alloc
+indirect enum E = Lit(Int64) | Neg(E)
+def f -> E
+  E::Neg(E::Lit(1))
+end
+"#;
+    let errs = check_str(bad_no_alloc_indirect).expect_err("indirect enum ctor in no_alloc must fail with N0001");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("N0001")),
+        "expected N0001, got: {errs:?}"
+    );
+
+    // Negative 5: view cannot be boxed into `Box[StrView]` -> M0005
+    let bad_view_box = r#"
+def bad(v: StrView) -> Box[StrView]
+  Box.new(v)
+end
+"#;
+    let errs = check_str(bad_view_box).expect_err("Box.new(StrView) must fail with M0005");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0005")),
+        "expected M0005, got: {errs:?}"
+    );
+
+    // Negative 6: use-after-move (`take`) on Box[T] -> M0001
+    let bad_move_box = r#"
+def consume(take b: Box[Int64]) -> Int64
+  b.value
+end
+def bad -> Int64
+  b = Box.new(7)
+  a = consume(take b)
+  a + b.value
+end
+"#;
+    let errs = check_str(bad_move_box).expect_err("use after take on Box[T] must fail with M0001");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0001")),
+        "expected M0001, got: {errs:?}"
+    );
+}
+
+#[test]
+fn track2_pool_ergonomics_and_pool_cursor_positive_and_negative() {
+    // Positive: get, take!, for (h, n) in pool, each_mut, with_pair!, pool.at(h) chaining
+    let ok = r#"
+module Track2PoolOk
+
+struct Node
+  name: String
+  hp: Int64
+  parent: Handle[Node]?
+end
+
+def main -> Int64
+  pool = Pool[Node].new
+  root = pool.insert!(Node.new(name: "root", hp: 100, parent: nil))
+  mid = pool.insert!(Node.new(name: "mid", hp: 80, parent: root))
+  leaf = pool.insert!(Node.new(name: "leaf", hp: 50, parent: mid))
+
+  if got = pool.get(leaf)
+    _ = got.hp
+  end
+
+  total = 0
+  for (h, n) in pool
+    _ = h.idx
+    total += n.hp
+  end
+
+  pool.each_mut do |h, mut n|
+    _ = h.gen
+    n.hp += 1
+  end
+
+  ok = pool.with_pair!(root, leaf) do |mut a, mut b|
+    a.hp -= 10
+    b.hp += 10
+  end
+  _ = ok
+
+  if cur = pool.at(leaf)
+    gname = cur.parent?.parent?.name ?? "none"
+    _ = gname
+    raw_h: Handle[Node] = cur.handle
+    if jumped = cur.go(root)
+      _ = jumped.name
+    end
+    _ = raw_h
+  end
+
+  # Mutating pool AFTER last use of `cur` is allowed (NLL-style!)
+  taken = pool.take!(leaf)
+  _ = taken
+  total
+end
+"#;
+    check_str(ok).expect("valid Track 2 Pool & PoolCursor code must typecheck");
+
+    // Negative 1: mutating pool while PoolCursor is still used afterward -> M0004
+    let bad_cursor_mut = r#"
+struct Node
+  name: String
+end
+
+def bad
+  pool = Pool[Node].new
+  h = pool.insert!(Node.new(name: "a"))
+  if cur = pool.at(h)
+    _ = pool.insert!(Node.new(name: "b"))
+    _ = cur.name
+  end
+end
+"#;
+    let errs = check_str(bad_cursor_mut)
+        .expect_err("using PoolCursor after mutating backing Pool must fail with M0004");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0004")),
+        "expected M0004, got: {errs:?}"
+    );
+
+    // Negative 2: storing PoolCursor in persistent struct -> M0005
+    let bad_cursor_struct = r#"
+struct Node
+  val: Int64
+end
+struct BadHolder
+  cur: PoolCursor[Node]
+end
+"#;
+    let errs = check_str(bad_cursor_struct)
+        .expect_err("storing PoolCursor in persistent struct must fail with M0005");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0005")),
+        "expected M0005, got: {errs:?}"
+    );
+
+    // Negative 3: returning PoolCursor derived from local Pool -> M0005
+    let bad_cursor_escape = r#"
+struct Node
+  val: Int64
+end
+def bad -> PoolCursor[Node]?
+  pool = Pool[Node].new
+  h = pool.insert!(Node.new(val: 1))
+  pool.at(h)
+end
+"#;
+    let errs = check_str(bad_cursor_escape)
+        .expect_err("returning PoolCursor from local Pool must fail with M0005");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0005")),
+        "expected M0005, got: {errs:?}"
+    );
+}

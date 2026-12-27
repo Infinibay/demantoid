@@ -401,7 +401,14 @@ impl Checker {
                 } else {
                     Origin::LocalOwned
                 };
-                env.insert(name.clone(), VarInfo::new(declared, final_origin));
+                let cursor_root = if Self::ty_has_pool_cursor(&declared) {
+                    Self::extract_cursor_pool_root(value, env)
+                } else {
+                    None
+                };
+                let mut vi = VarInfo::new(declared, final_origin);
+                vi.cursor_pool_root = cursor_root;
+                env.insert(name.clone(), vi);
             }
             StmtKind::Assign { target, op, value } => {
                 // Propagate the LHS variable/field type as expected type for unsuffixed literals
@@ -691,7 +698,16 @@ impl Checker {
                                 } else {
                                     Origin::LocalOwned
                                 };
+                                let cursor_root = if Self::ty_has_pool_cursor(&val_ty) {
+                                    Self::extract_cursor_pool_root(value, env)
+                                } else {
+                                    None
+                                };
                                 self.assign_ident_in_env(env, name, val_ty, var_origin, value.span);
+                                if let Some(info) = env.get_mut(name) {
+                                    info.cursor_pool_root = cursor_root;
+                                    info.invalidated_span = None;
+                                }
                             }
                             (ExprKind::Ident(name), _) if !env.contains_key(name) && self.statics.contains_key(name) => {
                                 if let Some((sty, is_mut)) = self.statics.get(name).cloned() {
@@ -783,6 +799,9 @@ impl Checker {
                             _ => {
                                 if let Some(root_field) = Self::extract_root_field_ref(lhs) {
                                     self.check_field_access_uses(root_field, true, lhs.span, ctx);
+                                }
+                                if let Some(proot) = Self::extract_root_key(lhs) {
+                                    Self::invalidate_pool_cursors(&proot, lhs.span, env);
                                 }
                                 let mut handled_index_mut = false;
                                 if *op == AssignOp::Assign {
@@ -1212,6 +1231,8 @@ impl Checker {
                                 moved: false,
                                 moved_span: None,
                                 is_immutable_param: existing.is_immutable_param,
+                                cursor_pool_root: existing.cursor_pool_root,
+                                invalidated_span: None,
                             },
                         );
                         return;
@@ -1371,6 +1392,7 @@ impl Checker {
             Ty::BitOnesIter => Ty::UInt64,
             Ty::Str | Ty::String | Ty::Bytes => Ty::UInt8,
             Ty::Map(k, v) => Ty::Tuple(vec![(**k).clone(), (**v).clone()]),
+            Ty::Pool(elem) => Ty::Tuple(vec![Ty::Handle(elem.clone()), (**elem).clone()]),
             Ty::Struct { name, .. } => {
                 if let Some(args) = self
                     .trait_impl_args

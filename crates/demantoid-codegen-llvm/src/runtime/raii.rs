@@ -17,6 +17,7 @@ impl LlvmCodegen {
             | CgTy::DmArray(_)
             | CgTy::DmPool(_)
             | CgTy::DmShared(_)
+            | CgTy::Box(_)
             | CgTy::DmRegion => true,
             CgTy::Struct(name) => {
                 if !visiting.insert(name.clone()) {
@@ -218,13 +219,46 @@ impl LlvmCodegen {
                 }
                 writeln!(self.body_ir, "  call void @dm_array_free(ptr {ptr})").unwrap();
             }
-            CgTy::DmPool(_) => {
+            CgTy::DmPool(elem) => {
+                if self.is_droppable_inner(elem, visiting) {
+                    let cur_ptr = self.fresh_tmp();
+                    writeln!(self.entry_allocas, "  {cur_ptr} = alloca i32").unwrap();
+                    writeln!(self.body_ir, "  store i32 0, ptr {cur_ptr}").unwrap();
+                    let cond_lbl = self.fresh_lbl("pool_drop_c");
+                    let body_lbl = self.fresh_lbl("pool_drop_b");
+                    let done_lbl = self.fresh_lbl("pool_drop_d");
+                    writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                    writeln!(self.body_ir, "{cond_lbl}:").unwrap();
+                    let ep = self.fresh_tmp();
+                    let live = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {ep} = call ptr @dm_rt_pool_next_live(ptr {ptr}, ptr {cur_ptr}, ptr null)"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {live} = icmp ne ptr {ep}, null").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {live}, label %{body_lbl}, label %{done_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{body_lbl}:").unwrap();
+                    self.emit_drop_call_inner(&ep, elem, visiting);
+                    writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                }
                 writeln!(self.body_ir, "  call void @dm_pool_free(ptr {ptr})").unwrap();
             }
             CgTy::DmShared(_) => {
                 let s = self.fresh_tmp();
                 writeln!(self.body_ir, "  {s} = load ptr, ptr {ptr}").unwrap();
                 writeln!(self.body_ir, "  call void @dm_shared_release(ptr {s})").unwrap();
+            }
+            CgTy::Box(inner) => {
+                let p = self.fresh_tmp();
+                let drop_fn = self.ensure_box_drop_fn(inner);
+                writeln!(self.body_ir, "  {p} = load ptr, ptr {ptr}").unwrap();
+                writeln!(self.body_ir, "  call void @{drop_fn}(ptr {p})").unwrap();
             }
             CgTy::DmRegion => {
                 let r = self.fresh_tmp();
@@ -268,7 +302,12 @@ impl LlvmCodegen {
                 visiting.remove(name);
             }
             CgTy::Option(inner) => {
-                if self.is_droppable_inner(inner, visiting) {
+                if let CgTy::Box(box_inner) = inner.as_ref() {
+                    let p = self.fresh_tmp();
+                    let drop_fn = self.ensure_box_drop_fn(box_inner);
+                    writeln!(self.body_ir, "  {p} = load ptr, ptr {ptr}").unwrap();
+                    writeln!(self.body_ir, "  call void @{drop_fn}(ptr {p})").unwrap();
+                } else if self.is_droppable_inner(inner, visiting) {
                     let opt_ll = ty.llvm_name(self.opts.target);
                     let tag = self.load_tag_i8(&opt_ll, ptr);
                     let is_some = self.fresh_tmp();
@@ -519,7 +558,7 @@ impl LlvmCodegen {
                 visiting.remove(&format!("s:{name}"));
                 hit
             }
-            CgTy::DmArray(e) | CgTy::FixedArray(e, _) | CgTy::Option(e) => {
+            CgTy::DmArray(e) | CgTy::FixedArray(e, _) | CgTy::Option(e) | CgTy::Box(e) => {
                 self.contains_custom_drop_inner(e, visiting)
             }
             CgTy::Result(ok, err) => {
@@ -578,6 +617,14 @@ impl LlvmCodegen {
                 let r = self.fresh_tmp();
                 writeln!(self.body_ir, "  {s} = load ptr, ptr {src}").unwrap();
                 writeln!(self.body_ir, "  {r} = call ptr @dm_shared_retain(ptr {s})").unwrap();
+                writeln!(self.body_ir, "  store ptr {r}, ptr {dst}").unwrap();
+            }
+            CgTy::Box(inner) => {
+                let s = self.fresh_tmp();
+                let r = self.fresh_tmp();
+                let clone_fn = self.ensure_box_clone_fn(inner);
+                writeln!(self.body_ir, "  {s} = load ptr, ptr {src}").unwrap();
+                writeln!(self.body_ir, "  {r} = call ptr @{clone_fn}(ptr {s})").unwrap();
                 writeln!(self.body_ir, "  store ptr {r}, ptr {dst}").unwrap();
             }
             CgTy::DmArray(elem_ty) => {
@@ -790,23 +837,32 @@ impl LlvmCodegen {
                 visiting.remove(&format!("s:{sname}"));
             }
             CgTy::Option(inner) => {
-                self.emit_memcpy(dst, src, ty);
-                if self.is_droppable(inner) {
-                    let ll = ty.llvm_name(self.opts.target);
-                    let tag = self.load_tag_i8(&ll, src);
-                    let is_some = self.fresh_tmp();
-                    let s_l = self.fresh_lbl("opt_cl_s");
-                    let d_l = self.fresh_lbl("opt_cl_d");
-                    writeln!(self.body_ir, "  {is_some} = icmp eq i8 {tag}, 1").unwrap();
-                    writeln!(self.body_ir, "  br i1 {is_some}, label %{s_l}, label %{d_l}").unwrap();
-                    writeln!(self.body_ir, "{s_l}:").unwrap();
-                    let sp = self.fresh_tmp();
-                    let dp = self.fresh_tmp();
-                    writeln!(self.body_ir, "  {sp} = getelementptr inbounds {ll}, ptr {src}, i32 0, i32 1").unwrap();
-                    writeln!(self.body_ir, "  {dp} = getelementptr inbounds {ll}, ptr {dst}, i32 0, i32 1").unwrap();
-                    self.emit_clone_into_ptr_inner(&dp, &sp, inner, visiting);
-                    writeln!(self.body_ir, "  br label %{d_l}").unwrap();
-                    writeln!(self.body_ir, "{d_l}:").unwrap();
+                if let CgTy::Box(box_inner) = inner.as_ref() {
+                    let s = self.fresh_tmp();
+                    let r = self.fresh_tmp();
+                    let clone_fn = self.ensure_box_clone_fn(box_inner);
+                    writeln!(self.body_ir, "  {s} = load ptr, ptr {src}").unwrap();
+                    writeln!(self.body_ir, "  {r} = call ptr @{clone_fn}(ptr {s})").unwrap();
+                    writeln!(self.body_ir, "  store ptr {r}, ptr {dst}").unwrap();
+                } else {
+                    self.emit_memcpy(dst, src, ty);
+                    if self.is_droppable(inner) {
+                        let ll = ty.llvm_name(self.opts.target);
+                        let tag = self.load_tag_i8(&ll, src);
+                        let is_some = self.fresh_tmp();
+                        let s_l = self.fresh_lbl("opt_cl_s");
+                        let d_l = self.fresh_lbl("opt_cl_d");
+                        writeln!(self.body_ir, "  {is_some} = icmp eq i8 {tag}, 1").unwrap();
+                        writeln!(self.body_ir, "  br i1 {is_some}, label %{s_l}, label %{d_l}").unwrap();
+                        writeln!(self.body_ir, "{s_l}:").unwrap();
+                        let sp = self.fresh_tmp();
+                        let dp = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {sp} = getelementptr inbounds {ll}, ptr {src}, i32 0, i32 1").unwrap();
+                        writeln!(self.body_ir, "  {dp} = getelementptr inbounds {ll}, ptr {dst}, i32 0, i32 1").unwrap();
+                        self.emit_clone_into_ptr_inner(&dp, &sp, inner, visiting);
+                        writeln!(self.body_ir, "  br label %{d_l}").unwrap();
+                        writeln!(self.body_ir, "{d_l}:").unwrap();
+                    }
                 }
             }
             CgTy::Result(ok, err) => {
@@ -1082,13 +1138,183 @@ impl LlvmCodegen {
             && !self.contains_custom_drop(&val.ty)
             && !self.expr_produces_fresh_owned(expr, fctx)
         {
-            let cloned = self.alloc_agg(&val.ty);
-            self.emit_clone_into_ptr(&cloned.reg, &val.reg, &val.ty);
-            cloned
+            self.clone_val(&val)
         } else {
             self.mark_expr_escaped(expr, fctx);
             val
         }
+    }
+
+    pub(crate) fn clone_val(&mut self, val: &Val) -> Val {
+        if val.ty.is_aggregate() {
+            let cloned = self.alloc_agg(&val.ty);
+            self.emit_clone_into_ptr(&cloned.reg, &val.reg, &val.ty);
+            cloned
+        } else {
+            let src_slot = self.store_to_slot(val);
+            let dst_slot = self.alloc_agg(&val.ty);
+            self.emit_clone_into_ptr(&dst_slot.reg, &src_slot.ptr, &val.ty);
+            self.load_slot(&LocalSlot {
+                ptr: dst_slot.reg,
+                ty: val.ty.clone(),
+            })
+        }
+    }
+
+    pub(crate) fn emit_box_value(&mut self, owned_val: Val) -> Val {
+        let sz = self.opts.target.size_ty();
+        let esz = owned_val
+            .ty
+            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .max(1);
+        let ptr = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {ptr} = call ptr @dm_rt_box_alloc({sz} {esz})"
+        )
+        .unwrap();
+        if !matches!(owned_val.ty, CgTy::Void) {
+            self.store_into_ptr(&ptr, &owned_val);
+        }
+        Val {
+            reg: ptr,
+            ty: CgTy::Box(Box::new(owned_val.ty)),
+        }
+    }
+
+    pub(crate) fn emit_unbox_borrow(&mut self, box_val: &Val, inner_ty: &CgTy) -> Val {
+        if matches!(inner_ty, CgTy::Void) {
+            Val {
+                reg: "0".to_string(),
+                ty: CgTy::Void,
+            }
+        } else if inner_ty.is_aggregate() {
+            Val {
+                reg: box_val.reg.clone(),
+                ty: inner_ty.clone(),
+            }
+        } else {
+            let ll = inner_ty.llvm_name(self.opts.target);
+            let loaded = self.fresh_tmp();
+            writeln!(self.body_ir, "  {loaded} = load {ll}, ptr {}", box_val.reg).unwrap();
+            Val {
+                reg: loaded,
+                ty: inner_ty.clone(),
+            }
+        }
+    }
+
+    pub(crate) fn ensure_box_drop_fn(&mut self, elem_ty: &CgTy) -> String {
+        let mangle = elem_ty.mangle();
+        if let Some(existing) = self.box_drop_fns.get(&mangle) {
+            return existing.clone();
+        }
+        let fn_name = format!("__dm_box_drop_{mangle}");
+        self.box_drop_fns.insert(mangle, fn_name.clone());
+
+        let saved_body = std::mem::take(&mut self.body_ir);
+        let saved_allocas = std::mem::take(&mut self.entry_allocas);
+        let is_nonnull = self.fresh_tmp();
+        let drop_lbl = self.fresh_lbl("box_drop_nn");
+        let done_lbl = self.fresh_lbl("box_drop_done");
+        writeln!(self.body_ir, "  {is_nonnull} = icmp ne ptr %p, null").unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {is_nonnull}, label %{drop_lbl}, label %{done_lbl}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "{drop_lbl}:").unwrap();
+        if self.is_droppable(elem_ty) {
+            self.emit_drop_call("%p", elem_ty);
+        }
+        writeln!(self.body_ir, "  call void @dm_rt_box_free(ptr %p)").unwrap();
+        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+
+        let drop_body = std::mem::replace(&mut self.body_ir, saved_body);
+        let drop_allocas = std::mem::replace(&mut self.entry_allocas, saved_allocas);
+
+        let mut fn_ir = String::new();
+        writeln!(fn_ir, "define internal void @{fn_name}(ptr %p) {{").unwrap();
+        writeln!(fn_ir, "entry:").unwrap();
+        fn_ir.push_str(&drop_allocas);
+        fn_ir.push_str(&drop_body);
+        writeln!(fn_ir, "  ret void").unwrap();
+        writeln!(fn_ir, "}}\n").unwrap();
+        self.outlined_fns.push_str(&fn_ir);
+        fn_name
+    }
+
+    pub(crate) fn ensure_box_clone_fn(&mut self, elem_ty: &CgTy) -> String {
+        let mangle = elem_ty.mangle();
+        if let Some(existing) = self.box_clone_fns.get(&mangle) {
+            return existing.clone();
+        }
+        let fn_name = format!("__dm_box_clone_{mangle}");
+        self.box_clone_fns.insert(mangle, fn_name.clone());
+
+        let saved_body = std::mem::take(&mut self.body_ir);
+        let saved_allocas = std::mem::take(&mut self.entry_allocas);
+        let sz = self.opts.target.size_ty();
+        let esz = elem_ty
+            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .max(1);
+        let is_nonnull = self.fresh_tmp();
+        let clone_lbl = self.fresh_lbl("box_clone_nn");
+        let null_lbl = self.fresh_lbl("box_clone_null");
+        writeln!(self.body_ir, "  {is_nonnull} = icmp ne ptr %src, null").unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {is_nonnull}, label %{clone_lbl}, label %{null_lbl}"
+        )
+        .unwrap();
+        writeln!(self.body_ir, "{clone_lbl}:").unwrap();
+        let dst = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {dst} = call ptr @dm_rt_box_alloc({sz} {esz})"
+        )
+        .unwrap();
+        self.emit_clone_into_ptr(&dst, "%src", elem_ty);
+        writeln!(self.body_ir, "  ret ptr {dst}").unwrap();
+        writeln!(self.body_ir, "{null_lbl}:").unwrap();
+        writeln!(self.body_ir, "  ret ptr null").unwrap();
+
+        let clone_body = std::mem::replace(&mut self.body_ir, saved_body);
+        let clone_allocas = std::mem::replace(&mut self.entry_allocas, saved_allocas);
+
+        let mut fn_ir = String::new();
+        writeln!(fn_ir, "define internal ptr @{fn_name}(ptr %src) {{").unwrap();
+        writeln!(fn_ir, "entry:").unwrap();
+        fn_ir.push_str(&clone_allocas);
+        fn_ir.push_str(&clone_body);
+        writeln!(fn_ir, "}}\n").unwrap();
+        self.outlined_fns.push_str(&fn_ir);
+        fn_name
+    }
+
+    pub(crate) fn coerce_and_materialize_sink(
+        &mut self,
+        expr: &Expr,
+        val: Val,
+        target: &CgTy,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        if let CgTy::Box(dst_inner) = target {
+            if !matches!(val.ty, CgTy::Box(_)) {
+                let cv = self.coerce_val(val, dst_inner);
+                let owned = self.materialize_owned_sink(expr, cv, fctx);
+                return self.emit_box_value(owned);
+            }
+        }
+        if let CgTy::Option(opt_inner) = target {
+            if matches!(opt_inner.as_ref(), CgTy::Box(_)) && !matches!(val.ty, CgTy::Option(_)) {
+                let boxed = self.coerce_and_materialize_sink(expr, val, opt_inner, fctx);
+                return self.make_some(boxed);
+            }
+        }
+        let cv = self.coerce_val(val, target);
+        self.materialize_owned_sink(expr, cv, fctx)
     }
 
     pub(crate) fn materialize_owned_sink(&mut self, expr: &Expr, val: Val, fctx: &mut FnEmitCtx) -> Val {
@@ -1112,9 +1338,7 @@ impl LlvmCodegen {
             self.mark_expr_escaped(expr, fctx);
             val
         } else {
-            let cloned = self.alloc_agg(&val.ty);
-            self.emit_clone_into_ptr(&cloned.reg, &val.reg, &val.ty);
-            cloned
+            self.clone_val(&val)
         }
     }
 
@@ -1239,7 +1463,22 @@ impl LlvmCodegen {
                 safe_nav: false,
             } => {
                 let bty = self.infer_lvalue_cgty(base, fctx)?;
-                match (&bty, field.as_str()) {
+                let bty_deref = match &bty {
+                    CgTy::Box(inner) => {
+                        if matches!(field.as_str(), "value" | "unbox" | "into_inner") {
+                            return Some((**inner).clone());
+                        }
+                        inner.as_ref()
+                    }
+                    CgTy::PoolCursor(inner) => {
+                        if field == "handle" {
+                            return Some(CgTy::DmHandle(inner.clone()));
+                        }
+                        inner.as_ref()
+                    }
+                    other => other,
+                };
+                match (bty_deref, field.as_str()) {
                     (CgTy::Struct(sname), _) => {
                         let layout = self.structs.get(sname)?;
                         layout
@@ -1343,6 +1582,8 @@ impl LlvmCodegen {
                                 | "String"
                                 | "Array"
                                 | "Pool"
+                                | "Shared"
+                                | "Box"
                         ) || self.structs.contains_key(bname)
                             || self.generic_structs.contains_key(bname)
                             || self.extern_fns.contains_key(&(bname.clone(), field.clone())))
@@ -1355,7 +1596,12 @@ impl LlvmCodegen {
                 }
                 if *safe_nav {
                     if let Some(CgTy::Option(inner)) = self.infer_lvalue_cgty(base, fctx) {
-                        if let CgTy::Struct(sname) = inner.as_ref() {
+                        let inner_deref = match inner.as_ref() {
+                            CgTy::Box(b) => b.as_ref(),
+                            CgTy::PoolCursor(c) => c.as_ref(),
+                            other => other,
+                        };
+                        if let CgTy::Struct(sname) = inner_deref {
                             if self
                                 .structs
                                 .get(sname)

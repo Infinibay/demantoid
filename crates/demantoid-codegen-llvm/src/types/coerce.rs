@@ -27,7 +27,7 @@ impl LlvmCodegen {
             return Val { reg: t, ty: CgTy::I1 };
         }
         let t = self.fresh_tmp();
-        if matches!(v.ty, CgTy::RawPtr | CgTy::DmRegion) {
+        if matches!(v.ty, CgTy::RawPtr | CgTy::DmRegion | CgTy::DmShared(_) | CgTy::Box(_)) {
             writeln!(self.body_ir, "  {t} = icmp ne ptr {}, null", v.reg).unwrap();
         } else if v.ty.is_float() {
             let lt = v.ty.llvm_name(self.opts.target);
@@ -90,6 +90,19 @@ impl LlvmCodegen {
                 .unwrap();
             }
             return out;
+        }
+        // Box auto-box (`T -> Box[T]`) and auto-deref (`Box[T] -> T`)
+        if let CgTy::Box(dst_inner) = target {
+            if !matches!(v.ty, CgTy::Box(_)) {
+                let cv = self.coerce_val(v, dst_inner);
+                return self.emit_box_value(cv);
+            }
+        }
+        if let CgTy::Box(src_inner) = v.ty.clone() {
+            if !matches!(target, CgTy::Box(_)) {
+                let unboxed = self.emit_unbox_borrow(&v, &src_inner);
+                return self.coerce_val(unboxed, target);
+            }
         }
         // Option coercions: Option(A) -> Option(B), and T -> Option(T)
         if let CgTy::Option(dst_inner) = target {

@@ -114,7 +114,10 @@ impl ReachState {
                     self.visit_type_expr(t);
                 }
             }
-            TypeKind::Optional(inner) | TypeKind::Any(inner) | TypeKind::Mut(inner) => {
+            TypeKind::Optional(inner)
+            | TypeKind::Indirect(inner)
+            | TypeKind::Any(inner)
+            | TypeKind::Mut(inner) => {
                 self.visit_type_expr(inner);
             }
             TypeKind::Fn { params, ret } => {

@@ -210,6 +210,21 @@ impl<'a> VirLowerer<'a> {
                         return seq_sum;
                     }
                 }
+                if matches!(field.as_str(), "unbox" | "into_inner")
+                    || (field == "value"
+                        && matches!(
+                            self.infer_expr_ty(base, var_types).as_ref().map(|t| t.base_ty()),
+                            Some(Ty::Box(_))
+                        ))
+                {
+                    return self.lower_expr_with_consts(
+                        base,
+                        self_replacement,
+                        env,
+                        var_types,
+                        active_consts,
+                    );
+                }
                 if field == "to_int"
                     || field == "to_i128"
                     || field == "to_u64_exact"
@@ -409,6 +424,25 @@ impl<'a> VirLowerer<'a> {
                             active_consts,
                         );
                         return VirExpr::tdiv(l, r);
+                    }
+                    // Transparent `Box.new(x)` / `Box[T].new(x)` in VIR
+                    if field == "new" && args.len() == 1 && !self.structs.contains_key("Box") {
+                        let is_box = match &base.kind {
+                            ExprKind::Ident(n) => n == "Box",
+                            ExprKind::Call { callee: inner_c, .. } => {
+                                matches!(&inner_c.kind, ExprKind::Ident(n) if n == "Box")
+                            }
+                            _ => false,
+                        };
+                        if is_box {
+                            return self.lower_expr_with_consts(
+                                &args[0].value,
+                                self_replacement,
+                                env,
+                                var_types,
+                                active_consts,
+                            );
+                        }
                     }
                     // Struct auto-constructor `MyStruct.new(field: val, ...)` (when no custom `def new`)
                     if field == "new" {

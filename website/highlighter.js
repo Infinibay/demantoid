@@ -24,7 +24,7 @@
 
   var CONTROL_KEYWORDS = new Set([
     "module", "def", "end", "struct", "enum", "trait", "impl", "extend",
-    "view", "mut", "take", "uses", "region", "task_scope", "defer",
+    "view", "indirect", "mut", "take", "uses", "region", "task_scope", "defer",
     "match", "case", "when", "if", "elsif", "else", "then", "unless",
     "while", "for", "in", "not", "return", "break", "next", "or",
     "try", "with", "do", "const", "type", "where", "import", "using",
@@ -49,7 +49,7 @@
     "f16x8", "bf16x8", "f32x4", "f32x8", "f64x2", "f64x4",
     "String", "StrView", "Bytes", "ByteSlice",
     "Slice", "Array", "FixedArray", "Map", "Set", "Deque", "BinaryHeap",
-    "Hash", "Pool", "Handle", "Shared", "Ref", "Arena", "Channel",
+    "Hash", "Box", "Pool", "Handle", "PoolCursor", "Shared", "Ref", "Arena", "Channel",
     "Locked", "OnceCell", "Mutex", "AtomicI64", "AtomicBool", "AtomicU128",
     "Cpu", "Gpu", "GpuSlice", "GpuBufF32", "GpuBufI32", "CryptoHw", "Mem", "Atomic", "Bits",
     "Path", "CStr", "RawPtr", "Ptr", "MmioReg", "MmioReadReg",

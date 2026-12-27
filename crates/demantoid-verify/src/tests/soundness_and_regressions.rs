@@ -1217,3 +1217,63 @@ end
     verify_program(&check_str(oob_off_by_one).unwrap(), &VerifyOptions::default())
         .expect_err("off-by-one GPU kernel write MUST be rejected by verifier");
 }
+
+#[test]
+fn verifier_box_and_indirect_enum_positive_and_negative() {
+    let valid_src = r#"
+module VerifyBoxOk
+
+indirect enum Expr =
+  | Lit(Int64)
+  | Add(Expr, Expr)
+
+verified total def safe_node_score(e: Expr, weight: Int64) -> r: Int64
+  requires weight >= 1 && weight <= 10
+  ensures  r >= 0
+  match e
+  when Expr::Lit(n)
+    if n >= 0 then n / weight else 0 end
+  when Expr::Add(_, _)
+    100 / weight
+  end
+end
+
+verified total def unbox_safe_div(b: Box[Int64], x: Int64) -> r: Int64
+  requires b.value > 0 && x >= 0
+  ensures  r >= 0
+  x / b.value
+end
+"#;
+    let rep = verify_program(&check_str(valid_src).unwrap(), &VerifyOptions::default())
+        .expect("valid verified functions over indirect enum and Box[T] must pass");
+    assert!(rep.theorems_proved >= 2 && rep.verified);
+
+    // Negative 1 (adversarial): division by zero inside indirect enum match arm MUST fail!
+    let bad_enum_div = r#"
+module VerifyBoxBadDiv
+
+indirect enum Expr =
+  | Lit(Int64)
+  | Add(Expr, Expr)
+
+verified total def bad_score(e: Expr, d: Int64) -> Int64
+  match e
+  when Expr::Lit(_) then 1
+  when Expr::Add(_, _) then 10 / d
+  end
+end
+"#;
+    verify_program(&check_str(bad_enum_div).unwrap(), &VerifyOptions::default())
+        .expect_err("unguarded division inside indirect enum match arm MUST be rejected");
+
+    // Negative 2 (adversarial): Box[Int64] without `b.value > 0` guard MUST fail!
+    let bad_box_div = r#"
+module VerifyBoxBadUnbox
+
+verified total def bad_unbox(b: Box[Int64], x: Int64) -> Int64
+  x / b.value
+end
+"#;
+    verify_program(&check_str(bad_box_div).unwrap(), &VerifyOptions::default())
+        .expect_err("unguarded division by Box[Int64].value MUST be rejected");
+}

@@ -156,6 +156,9 @@ impl Checker {
         // Pass 2: check MVS Rule 1 (no view fields inside persistent structs)
         self.check_struct_view_rules(&all_items);
 
+        // Pass 2b: reject infinite-size direct value recursion (suggest `indirect` / `Box[T]` or `Pool[T]`)
+        self.check_recursive_value_types(&all_items);
+
         // Pass 3: check traits, impls, `via`, `delegate`, and `factory` declarations
         self.check_impl_rules(&all_items);
         self.collect_factories_in(&all_items);

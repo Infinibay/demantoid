@@ -859,7 +859,7 @@ impl<'a> Lexer<'a> {
 
         // Ruby-style predicate (`empty?`) or in-place mutation (`push!`) suffixes.
         // Never attach `?`/`!` to control-flow or literal keywords (except known method names
-        // `nil?`, `match?`, and `next!`), only attach to lowercase identifiers, and never steal
+        // `nil?`, `match?`, `next!`, and `take!`), only attach to lowercase identifiers, and never steal
         // `?.`, `??`, or `!=`.
         let base_text = &self.src[start..self.pos];
         let is_non_suffix_kw = matches!(
@@ -878,7 +878,6 @@ impl<'a> Lexer<'a> {
                 | "type"
                 | "where"
                 | "mut"
-                | "take"
                 | "if"
                 | "elsif"
                 | "else"
@@ -897,7 +896,7 @@ impl<'a> Lexer<'a> {
         if starts_lower && !is_non_suffix_kw {
             match self.peek() {
                 Some(b'?')
-                    if !matches!(base_text, "next" | "true" | "false")
+                    if !matches!(base_text, "next" | "take" | "true" | "false")
                         && !matches!(self.peek_at(1), Some(b'.' | b'?')) =>
                 {
                     self.pos += 1;

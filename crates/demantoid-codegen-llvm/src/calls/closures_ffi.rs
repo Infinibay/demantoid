@@ -966,7 +966,12 @@ impl LlvmCodegen {
             )
             .unwrap();
             if self.is_droppable(pty) && !self.contains_custom_drop(pty) {
-                self.emit_clone_into_ptr(&agep, &cv.reg, pty);
+                if pty.is_aggregate() {
+                    self.emit_clone_into_ptr(&agep, &cv.reg, pty);
+                } else {
+                    let cloned = self.clone_val(cv);
+                    self.store_into_ptr(&agep, &cloned);
+                }
             } else {
                 self.store_into_ptr(&agep, cv);
             }

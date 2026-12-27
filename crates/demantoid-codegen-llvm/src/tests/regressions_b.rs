@@ -1408,5 +1408,253 @@ end
     );
 }
 
+#[test]
+fn track1_box_and_indirect_e2e_o0_and_o3() {
+    let src = r##"
+module Track1BoxE2E
+
+indirect enum Expr =
+  | Lit(Int64)
+  | Add(Expr, Expr)
+  | Mul(Expr, Expr)
+  | Neg(Expr)
+
+def eval(e: Expr) -> Int64
+  match e
+  when Expr::Lit(n) then n
+  when Expr::Add(l, r) then eval(l) + eval(r)
+  when Expr::Mul(l, r) then eval(l) * eval(r)
+  when Expr::Neg(x) then -eval(x)
+  end
+end
+
+struct Node
+  val: Int64
+  tail: indirect Node?
+end
+
+def sum_list(n: Node) -> Int64
+  acc = n.val
+  if nxt = n.tail
+    acc + sum_list(nxt)
+  else
+    acc
+  end
+end
+
+static mut DROPS: Int64 = 0
+
+struct Tracked
+  id: Int64
+end
+
+impl Drop for Tracked
+  def drop!
+    trusted(reason: "test drop counter") do
+      DROPS += 1
+    end
+  end
+end
+
+indirect enum TrackedTree =
+  | Leaf(Tracked)
+  | Branch(TrackedTree, TrackedTree)
+
+def run_drop_test
+  t = TrackedTree::Branch(
+    TrackedTree::Leaf(Tracked.new(id: 1)),
+    TrackedTree::Branch(
+      TrackedTree::Leaf(Tracked.new(id: 2)),
+      TrackedTree::Leaf(Tracked.new(id: 3)),
+    ),
+  )
+end
+
+struct Counter
+  n: Int64
+end
+
+def main -> Int64
+  e = Expr::Mul(
+    Expr::Add(Expr::Lit(2), Expr::Lit(3)),
+    Expr::Neg(Expr::Lit(-8)),
+  )
+  e2 = e
+  assert(eval(e) == 40)
+  assert(eval(e2) == 40)
+
+  list = Node.new(
+    val: 10,
+    tail: Node.new(
+      val: 20,
+      tail: Node.new(val: 30, tail: nil),
+    ),
+  )
+  assert(sum_list(list) == 60)
+  assert((list.tail?.val ?? 0) == 20)
+  assert((list.tail?.tail?.val ?? 0) == 30)
+  assert((list.tail?.tail?.tail?.val ?? -1) == -1)
+  assert(Mem.size_of[Box[Node]]() == 8_u64)
+  assert(Mem.size_of[Box[Node]?]() == 8_u64)
+
+  b1 = Box.new(Counter.new(n: 5))
+  b2 = b1.clone
+  b2.n = 99
+  assert(b1.n == 5)
+  assert(b2.n == 99)
+
+  run_drop_test()
+  drops = trusted(reason: "read drop counter") do
+    DROPS
+  end
+  assert(drops == 3)
+  puts "BOX_OK:#{eval(e)}:#{sum_list(list)}:#{drops}"
+  0
+end
+"##;
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let out = compile_and_run_v02(src, CodegenOptions::for_level(level, TargetArch::X86_64));
+        assert_eq!(out, "BOX_OK:40:60:3", "failed at {level:?}");
+    }
+}
+
+#[test]
+fn track2_pool_safety_ergonomics_and_cursor_e2e_o0_and_o3() {
+    let src = r##"
+module Track2PoolE2E
+
+static mut POOL_DROPS: Int64 = 0
+
+struct TrackedItem
+  id: Int64
+end
+
+impl Drop for TrackedItem
+  def drop!
+    trusted(reason: "test pool drop counter") do
+      POOL_DROPS += 1
+    end
+  end
+end
+
+struct Node
+  name: String
+  hp: Int64
+  parent: Handle[Node]?
+end
+
+def run_drop_pool_test
+  p = Pool[TrackedItem].new
+  h1 = p.insert!(TrackedItem.new(id: 1))
+  h2 = p.insert!(TrackedItem.new(id: 2))
+  h3 = p.insert!(TrackedItem.new(id: 3))
+  # 1. remove! must drop h1 immediately (POOL_DROPS -> 1)
+  assert(p.remove!(h1))
+  assert(!p.remove!(h1))
+  # 2. take! moves h2 out cleanly (drops when `taken` exits scope -> +1)
+  taken = p.take!(h2)
+  assert(taken.some?)
+  # 3. h3 remains in pool and must drop on pool scope exit (-> +1, total = 3)
+  _ = h3
+end
+
+def main -> Int64
+  # 1. Handle[T]? 8-byte niche size
+  assert(Mem.size_of[Handle[Node]]() == 8_u64)
+  assert(Mem.size_of[Handle[Node]?]() == 8_u64)
+
+  # 2. Cross-pool pool_id rejection
+  p1 = Pool[Int64].new
+  p2 = Pool[Int64].new
+  ha = p1.insert!(100)
+  hb = p2.insert!(200)
+  assert(ha.gen == 1_u32)
+  assert(p1.contains?(ha))
+  assert(!p2.contains?(ha))
+  assert(p2.get(ha).none?)
+  assert(p1.get(hb).none?)
+  assert(p1.get(ha) == Some(100))
+
+  # 3. Element-wise Drop on remove!, take!, and Pool exit (3 items -> exactly 3 drops)
+  run_drop_pool_test()
+  drops = trusted(reason: "read pool drop counter") do
+    POOL_DROPS
+  end
+  assert(drops == 3)
+
+  # 4. Ergonomic Pool API: get, take!, for (h, node) in pool, each_mut, with_pair!, PoolCursor
+  world = Pool[Node].new
+  root = world.insert!(Node.new(name: "Root", hp: 100, parent: nil))
+  mid = world.insert!(Node.new(name: "Mid", hp: 80, parent: root))
+  leaf = world.insert!(Node.new(name: "Leaf", hp: 50, parent: mid))
+  temp = world.insert!(Node.new(name: "Temp", hp: 999, parent: nil))
+  assert(world.remove!(temp))
+  assert(world.len == 3_u64)
+  assert(!world.empty?)
+
+  # for (h, node) in pool skips the removed `temp` hole!
+  mut sum_hp = 0
+  mut live_cnt = 0
+  for (h, n) in world
+    assert(world.contains?(h))
+    sum_hp += n.hp
+    live_cnt += 1
+  end
+  assert(live_cnt == 3)
+  assert(sum_hp == 230)
+
+  # each_mut mutates in place!
+  world.each_mut do |h, mut n|
+    _ = h
+    n.hp += 10
+  end
+  assert((world.get(root)?.hp ?? 0) == 110)
+  assert((world.get(leaf)?.hp ?? 0) == 60)
+
+  # with_pair! mutates two distinct handles safely, rejects same-handle aliasing!
+  assert(!world.with_pair!(root, root) do |mut a, mut b|
+    a.hp = 0
+    b.hp = 0
+  end)
+  assert(world.with_pair!(root, leaf) do |mut a, mut b|
+    a.hp -= 25
+    b.hp += 25
+  end)
+  assert((world.get(root)?.hp ?? 0) == 85)
+  assert((world.get(leaf)?.hp ?? 0) == 85)
+
+  # PoolCursor automatic deref chaining!
+  mut ancestor = "none"
+  mut jumped_hp = 0
+  if cur = world.at(leaf)
+    ancestor = cur.parent?.parent?.name ?? "missing"
+    assert(cur.parent?.parent?.parent?.name.none?)
+    assert(cur.handle == leaf)
+    if rcur = cur.go(root)
+      jumped_hp = rcur.hp
+    end
+  end
+  assert(ancestor == "Root")
+  assert(jumped_hp == 85)
+
+  # Removing `mid` invalidates `leaf.parent` safely: `cur.parent` becomes None!
+  taken_mid = world.take!(mid)
+  assert((taken_mid?.name ?? "") == "Mid")
+  mut broken_chain = "fallback"
+  if cur2 = world.at(leaf)
+    broken_chain = cur2.parent?.name ?? "broken"
+  end
+  assert(broken_chain == "broken")
+
+  puts "POOL_OK:#{drops}:#{ancestor}:#{jumped_hp}:#{broken_chain}"
+  0
+end
+"##;
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let out = compile_and_run_v02(src, CodegenOptions::for_level(level, TargetArch::X86_64));
+        assert_eq!(out, "POOL_OK:3:Root:85:broken", "failed at {level:?}");
+    }
+}
+
 
 

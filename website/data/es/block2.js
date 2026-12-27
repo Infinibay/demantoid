@@ -246,15 +246,23 @@ window.DEMANTOID_BLOCK2_ES = [
             rows: [
               ["**`enum` unitario**", "Un único discriminante entero compacto (`i8` / `i32`)", "Cero sobrecarga de payload; cabe en un registro de CPU y baja a jump tables."],
               ["**`enum` con payload**", "Tag discriminante + unión alineada al tamaño de la variante mayor", "El tamaño es `tag + padding + max(sizeof(variante))`, nunca la suma de todas las variantes y sin boxing en heap."],
-              ["**`Option[T]` (`T?`)**", "Optimización *niche* cuando `T` posee patrones de bits inválidos (p. ej. `Bool`, tags/refs no nulos); si no, `{ i8, T }` sin boxing", "Cero byte extra de tag en tipos con niche; amigable con stack/registros y cero punteros GC."],
+              ["**`Option[T]` (`T?`)**", "Optimización *niche* cuando `T` posee patrones de bits inválidos (`Bool`, `Box[T]?` en 8 B con `null = None`, `Handle[T]?` en 8 B con `gen == 0`, tags no nulos); si no, `{ i8, T }` sin boxing", "Cero byte extra de tag en tipos con niche (`Box[T]?`, `Handle[T]?`, `Bool?`); amigable con stack/registros y cero punteros GC."],
               ["**`Result[T, E]`**", "Unión solapada `{ i8, union(T, E) }`", "`Ok(T)` y `Err(E)` comparten el mismo espacio de payload en lugar de reservar `sizeof(T) + sizeof(E)`."]
             ]
           },
           {
             type: "callout",
             kind: "info",
-            title: "Polimorfismo sin asignaciones, enums recursivos y métodos `impl`",
-            text: "Cuando el conjunto de variantes se conoce en compilación (nodos AST, widgets UI, tramas de protocolo), un `enum` con payload combinado con `impl Trait for MiEnum via variants` ([Cap. 2.5](#guide/generics-traits-extend)) ofrece despacho polimórfico con **cero heap y cero indirección de vtable**. Los enums también admiten bloques `impl MiEnum` propios, y cuando una variante tiene varios campos conviene envolver un `struct` nombrado dentro de ella (p. ej. `Shipped(ShipmentInfo)`). ¿Y si intentas escribir un enum recursivo como `enum Expr = Lit(Int64) | Add(Expr, Expr)`? Como los enums se alojan inline sin boxing, tendría tamaño infinito y es error de compilación: modela árboles/ASTs recursivos con `Pool[Expr]` + `Handle[Expr]` ([Cap. 3.3](#guide/regions-and-pools)) o índices en un `Array[Expr]`."
+            title: "Polimorfismo sin asignaciones, enums recursivos (`indirect enum`) y métodos `impl`",
+            text: "Cuando el conjunto de variantes se conoce en compilación (nodos AST, widgets UI, tramas de protocolo), un `enum` con payload combinado con `impl Trait for MiEnum via variants` ([Cap. 2.5](#guide/generics-traits-extend)) ofrece despacho polimórfico con **cero heap y cero indirección de vtable**. Los enums también admiten bloques `impl MiEnum` propios, y cuando una variante tiene varios campos conviene envolver un `struct` nombrado dentro de ella (p. ej. `Shipped(ShipmentInfo)`). ¿Y si necesitas un **enum recursivo** como un árbol AST (`Lit(Int64) | Add(Expr, Expr)`)? Sin indirección tendría tamaño infinito y `dm check` lo rechaza con **`T0025`**: basta añadir la palabra clave **`indirect enum Expr = ...`** (que empaqueta los payloads recursivos en `Box[T]` automáticamente, con un único dueño y `Drop` recursivo, sin necesitar `Pool[T]`). Reserva `Pool[T]` + `Handle[T]?` solo para grafos, objetivos compartidos o punteros al padre ([Cap. 3.3](#guide/regions-and-pools))."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            doctest: true,
+            title: "indirect_ast_expr.dm — AST recursivo propio con `indirect enum` (Capa 1, cero Pool)",
+            code: "module IndirectAstExpr\n\n# `indirect enum` añade indirección `Box[T]` automática a las cargas recursivas (0 Pool, 0 <'a>)\nindirect enum Expr =\n  | Lit(Int64)\n  | Add(Expr, Expr)\n  | Mul(Expr, Expr)\n\ndef eval(e: Expr) -> Int64\n  match e\n  when Expr::Lit(n)    then n\n  when Expr::Add(a, b) then eval(a) + eval(b)\n  when Expr::Mul(a, b) then eval(a) * eval(b)\n  end\nend\n\ndef main -> Int64\n  tree = Expr::Add(Expr::Lit(2), Expr::Mul(Expr::Lit(3), Expr::Lit(4)))\n  assert eval(tree) == 14\n  puts \"eval(2 + 3 * 4) = #{eval(tree)}\"\n  0\nend",
+            caption: "Cada subárbol tiene un único dueño y se libera recursivamente al salir de `main` (detalles completos de `indirect` y `Box[T]` en el [Cap. 3.3](#guide/regions-and-pools))."
           }
         ]
       },

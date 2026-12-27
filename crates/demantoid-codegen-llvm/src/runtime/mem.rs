@@ -147,6 +147,12 @@ impl LlvmCodegen {
                 ty: ty.clone(),
             };
         }
+        if ty.is_niche_option_box() {
+            return Val {
+                reg: "null".to_string(),
+                ty: ty.clone(),
+            };
+        }
         if ty.is_aggregate() {
             let p = self.alloc_agg(ty);
             let lt = ty.llvm_name(self.opts.target);
@@ -162,7 +168,7 @@ impl LlvmCodegen {
                 reg: "0.0".to_string(),
                 ty: ty.clone(),
             }
-        } else if matches!(ty, CgTy::RawPtr | CgTy::DmRegion) {
+        } else if matches!(ty, CgTy::RawPtr | CgTy::DmRegion | CgTy::DmShared(_) | CgTy::Box(_)) {
             Val {
                 reg: "null".to_string(),
                 ty: ty.clone(),
@@ -303,15 +309,37 @@ impl LlvmCodegen {
                 Some((gep, fty.clone()))
             }
             ExprKind::FieldAccess { base, field, .. } => {
-                if !matches!(
-                    self.infer_lvalue_cgty(base, fctx),
-                    Some(CgTy::Struct(ref sname))
-                        if self.structs.get(sname).is_some_and(|l| l.fields.iter().any(|(n, _)| n == field))
-                ) {
+                let base_ty = self.infer_lvalue_cgty(base, fctx);
+                let is_valid = match base_ty.as_ref() {
+                    Some(CgTy::Struct(sname)) => self
+                        .structs
+                        .get(sname)
+                        .is_some_and(|l| l.fields.iter().any(|(n, _)| n == field)),
+                    Some(CgTy::Box(inner)) => {
+                        matches!(field.as_str(), "value" | "unbox" | "into_inner")
+                            || matches!(
+                                inner.as_ref(),
+                                CgTy::Struct(sname)
+                                    if self.structs.get(sname).is_some_and(|l| l.fields.iter().any(|(n, _)| n == field))
+                            )
+                    }
+                    _ => false,
+                };
+                if !is_valid {
                     return None;
                 }
                 let (bptr, bty) = self.emit_lvalue_ptr(base, fctx)?;
-                if let CgTy::Struct(sname) = bty {
+                let (eff_ptr, eff_ty) = if let CgTy::Box(inner) = bty {
+                    let bp = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {bp} = load ptr, ptr {bptr}").unwrap();
+                    if matches!(field.as_str(), "value" | "unbox" | "into_inner") {
+                        return Some((bp, *inner));
+                    }
+                    (bp, *inner)
+                } else {
+                    (bptr, bty)
+                };
+                if let CgTy::Struct(sname) = eff_ty {
                     let layout = self.structs.get(&sname)?.clone();
                     let (idx, (_, fty)) = layout
                         .fields
@@ -322,7 +350,7 @@ impl LlvmCodegen {
                     let gep = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
-                        "  {gep} = getelementptr inbounds nuw %struct.{sname}, ptr {bptr}, i32 0, i32 {lidx}"
+                        "  {gep} = getelementptr inbounds nuw %struct.{sname}, ptr {eff_ptr}, i32 0, i32 {lidx}"
                     )
                     .unwrap();
                     return Some((gep, fty.clone()));

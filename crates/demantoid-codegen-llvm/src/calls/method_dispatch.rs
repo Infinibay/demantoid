@@ -2232,6 +2232,33 @@ impl LlvmCodegen {
             }
         }
 
+        // 5c. Box[T] methods & auto-deref (owned unique heap allocation)
+        if let CgTy::Box(elem_ty) = bval.ty.clone() {
+            match field {
+                "value" | "unbox" | "into_inner" => {
+                    return self.emit_unbox_borrow(&bval, &elem_ty);
+                }
+                "clone" => {
+                    let clone_fn = self.ensure_box_clone_fn(&elem_ty);
+                    let r = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {r} = call ptr @{clone_fn}(ptr {})",
+                        bval.reg
+                    )
+                    .unwrap();
+                    return Val {
+                        reg: r,
+                        ty: CgTy::Box(elem_ty),
+                    };
+                }
+                _ => {
+                    let inner_val = self.emit_unbox_borrow(&bval, &elem_ty);
+                    return self.emit_field_or_method(inner_val, field, args, block, fctx);
+                }
+            }
+        }
+
         // 6. Pool[T] methods
         if let CgTy::DmPool(elem_ty) = bval.ty.clone() {
             let sz = self.opts.target.size_ty();
@@ -2249,11 +2276,10 @@ impl LlvmCodegen {
                     return self.from_size_val(t);
                 }
                 "insert!" if !args.is_empty() => {
+                    let prev_exp = fctx.expected_ty.replace((*elem_ty).clone());
                     let v = self.emit_expr(&args[0].value, fctx);
-                    if self.is_droppable(&elem_ty) {
-                        self.mark_expr_escaped(&args[0].value, fctx);
-                    }
-                    let cv = self.coerce_val(v, &elem_ty);
+                    fctx.expected_ty = prev_exp;
+                    let cv = self.coerce_and_materialize_sink(&args[0].value, v, &elem_ty, fctx);
                     let s = self.store_to_slot(&cv);
                     let h = self.alloc_agg(&CgTy::DmHandle(elem_ty));
                     writeln!(
@@ -2277,6 +2303,28 @@ impl LlvmCodegen {
                 }
                 "remove!" if !args.is_empty() => {
                     let h = self.emit_expr(&args[0].value, fctx);
+                    if self.is_droppable(&elem_ty) {
+                        let ep = self.fresh_tmp();
+                        let live = self.fresh_tmp();
+                        let drop_lbl = self.fresh_lbl("pool_rm_drop");
+                        let done_lbl = self.fresh_lbl("pool_rm_done");
+                        writeln!(
+                            self.body_ir,
+                            "  {ep} = call ptr @dm_rt_pool_try_get_ptr(ptr {}, ptr {})",
+                            bval.reg, h.reg
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "  {live} = icmp ne ptr {ep}, null").unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {live}, label %{drop_lbl}, label %{done_lbl}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "{drop_lbl}:").unwrap();
+                        self.emit_drop_call(&ep, &elem_ty);
+                        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                        writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                    }
                     let t = self.fresh_tmp();
                     writeln!(
                         self.body_ir,
@@ -2286,7 +2334,442 @@ impl LlvmCodegen {
                     .unwrap();
                     return Val { reg: t, ty: CgTy::I1 };
                 }
+                "empty?" | "is_empty?" => {
+                    let gep = self.fresh_tmp();
+                    let len = self.fresh_tmp();
+                    let cmp = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {gep} = getelementptr inbounds nuw %DmPool, ptr {}, i32 0, i32 3",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {len} = load {sz}, ptr {gep}").unwrap();
+                    writeln!(self.body_ir, "  {cmp} = icmp eq {sz} {len}, 0").unwrap();
+                    return Val { reg: cmp, ty: CgTy::I1 };
+                }
+                "get" if !args.is_empty() => {
+                    let h = self.emit_expr(&args[0].value, fctx);
+                    let opt_ty = CgTy::Option(elem_ty.clone());
+                    let out_init = self.zero_val(&opt_ty);
+                    let out_slot = self.alloc_and_init_slot(&out_init);
+                    let ep = self.fresh_tmp();
+                    let live = self.fresh_tmp();
+                    let live_lbl = self.fresh_lbl("pool_get_live");
+                    let done_lbl = self.fresh_lbl("pool_get_done");
+                    writeln!(
+                        self.body_ir,
+                        "  {ep} = call ptr @dm_rt_pool_try_get_ptr(ptr {}, ptr {})",
+                        bval.reg, h.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {live} = icmp ne ptr {ep}, null").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {live}, label %{live_lbl}, label %{done_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{live_lbl}:").unwrap();
+                    let val = if self.is_droppable(&elem_ty) {
+                        if elem_ty.is_aggregate() {
+                            let cloned = self.alloc_agg(&elem_ty);
+                            self.emit_clone_into_ptr(&cloned.reg, &ep, &elem_ty);
+                            cloned
+                        } else {
+                            let tmp_slot = self.alloc_agg(&elem_ty);
+                            self.emit_clone_into_ptr(&tmp_slot.reg, &ep, &elem_ty);
+                            self.load_slot(&LocalSlot {
+                                ptr: tmp_slot.reg,
+                                ty: (*elem_ty).clone(),
+                            })
+                        }
+                    } else if elem_ty.is_aggregate() {
+                        let copy = self.alloc_agg(&elem_ty);
+                        self.emit_memcpy(&copy.reg, &ep, &elem_ty);
+                        copy
+                    } else {
+                        self.load_slot(&LocalSlot {
+                            ptr: ep,
+                            ty: (*elem_ty).clone(),
+                        })
+                    };
+                    let some_v = self.make_some(val);
+                    self.store_into_ptr(&out_slot.ptr, &some_v);
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                    return self.load_slot(&out_slot);
+                }
+                "take!" if !args.is_empty() => {
+                    let h = self.emit_expr(&args[0].value, fctx);
+                    let opt_ty = CgTy::Option(elem_ty.clone());
+                    let out_init = self.zero_val(&opt_ty);
+                    let out_slot = self.alloc_and_init_slot(&out_init);
+                    let tmp_elem = self.alloc_agg(&elem_ty);
+                    let ok = self.fresh_tmp();
+                    let ok_lbl = self.fresh_lbl("pool_take_ok");
+                    let done_lbl = self.fresh_lbl("pool_take_done");
+                    writeln!(
+                        self.body_ir,
+                        "  {ok} = call i1 @dm_rt_pool_take(ptr {}, ptr {}, ptr {})",
+                        bval.reg, h.reg, tmp_elem.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {ok}, label %{ok_lbl}, label %{done_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                    let elem_v = self.load_slot(&LocalSlot {
+                        ptr: tmp_elem.reg,
+                        ty: (*elem_ty).clone(),
+                    });
+                    let some_v = self.make_some(elem_v);
+                    self.store_into_ptr(&out_slot.ptr, &some_v);
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                    return self.load_slot(&out_slot);
+                }
+                "at" if !args.is_empty() => {
+                    let h = self.emit_expr(&args[0].value, fctx);
+                    let cur_opt_ty = CgTy::Option(Box::new(CgTy::PoolCursor(elem_ty.clone())));
+                    let out = self.zero_val(&cur_opt_ty);
+                    let live = self.fresh_tmp();
+                    let ok_lbl = self.fresh_lbl("pool_at_ok");
+                    let done_lbl = self.fresh_lbl("pool_at_done");
+                    writeln!(
+                        self.body_ir,
+                        "  {live} = call i1 @dm_rt_pool_contains(ptr {}, ptr {})",
+                        bval.reg, h.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {live}, label %{ok_lbl}, label %{done_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                    let p_gep = self.fresh_tmp();
+                    let h_gep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {p_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 0",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store ptr {}, ptr {p_gep}", bval.reg).unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {h_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 1",
+                        out.reg
+                    )
+                    .unwrap();
+                    self.emit_memcpy(&h_gep, &h.reg, &CgTy::DmHandle(elem_ty));
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                    return out;
+                }
+                "each_mut" if block.is_some() => {
+                    let blk = block.unwrap();
+                    let cur_idx = self.fresh_tmp();
+                    writeln!(self.entry_allocas, "  {cur_idx} = alloca i32").unwrap();
+                    writeln!(self.body_ir, "  store i32 0, ptr {cur_idx}").unwrap();
+                    let h_slot = self.alloc_agg(&CgTy::DmHandle(elem_ty.clone()));
+                    let cond_l = self.fresh_lbl("pool_eachm_c");
+                    let body_l = self.fresh_lbl("pool_eachm_b");
+                    let end_l = self.fresh_lbl("pool_eachm_e");
+                    writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                    writeln!(self.body_ir, "{cond_l}:").unwrap();
+                    let ep = self.fresh_tmp();
+                    let live = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {ep} = call ptr @dm_rt_pool_next_live(ptr {}, ptr {cur_idx}, ptr {})",
+                        bval.reg, h_slot.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {live} = icmp ne ptr {ep}, null").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {live}, label %{body_l}, label %{end_l}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{body_l}:").unwrap();
+                    let pre_locals = fctx.locals.clone();
+                    let saved_narrowed = fctx.narrowed_option_origins.clone();
+                    if let Some(p0) = blk.params.first() {
+                        if p0 != "_" {
+                            fctx.locals.insert(
+                                p0.clone(),
+                                LocalSlot {
+                                    ptr: h_slot.reg.clone(),
+                                    ty: CgTy::DmHandle(elem_ty.clone()),
+                                },
+                            );
+                        }
+                    }
+                    if let Some(p1) = blk.params.get(1) {
+                        if p1 != "_" {
+                            fctx.locals.insert(
+                                p1.clone(),
+                                LocalSlot {
+                                    ptr: ep,
+                                    ty: (*elem_ty).clone(),
+                                },
+                            );
+                        }
+                    }
+                    let drop_depth = fctx.drop_scopes.len();
+                    fctx.drop_scopes.push(Vec::new());
+                    fctx.loop_stack
+                        .push((end_l.clone(), drop_depth, cond_l.clone(), drop_depth));
+                    for s in &blk.body {
+                        self.emit_stmt(s, fctx);
+                    }
+                    fctx.loop_stack.pop();
+                    let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
+                    Self::restore_scoped_locals(&pre_locals, &saved_narrowed, fctx);
+                    if !fctx.terminated {
+                        self.emit_drop_scope_vars(&iter_drops);
+                        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+                    }
+                    fctx.terminated = false;
+                    writeln!(self.body_ir, "{end_l}:").unwrap();
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::Void,
+                    };
+                }
+                "with_pair!" if args.len() >= 2 && block.is_some() => {
+                    let blk = block.unwrap();
+                    let ha = self.emit_expr(&args[0].value, fctx);
+                    let hb = self.emit_expr(&args[1].value, fctx);
+                    let pa_slot = self.fresh_tmp();
+                    let pb_slot = self.fresh_tmp();
+                    writeln!(self.entry_allocas, "  {pa_slot} = alloca ptr").unwrap();
+                    writeln!(self.entry_allocas, "  {pb_slot} = alloca ptr").unwrap();
+                    let ok = self.fresh_tmp();
+                    let ok_lbl = self.fresh_lbl("pool_pair_ok");
+                    let done_lbl = self.fresh_lbl("pool_pair_done");
+                    writeln!(
+                        self.body_ir,
+                        "  {ok} = call i1 @dm_rt_pool_pair_ptrs(ptr {}, ptr {}, ptr {}, ptr {pa_slot}, ptr {pb_slot})",
+                        bval.reg, ha.reg, hb.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {ok}, label %{ok_lbl}, label %{done_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                    let pa = self.fresh_tmp();
+                    let pb = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {pa} = load ptr, ptr {pa_slot}").unwrap();
+                    writeln!(self.body_ir, "  {pb} = load ptr, ptr {pb_slot}").unwrap();
+                    let pre_locals = fctx.locals.clone();
+                    let saved_narrowed = fctx.narrowed_option_origins.clone();
+                    if let Some(p0) = blk.params.first() {
+                        if p0 != "_" {
+                            fctx.locals.insert(
+                                p0.clone(),
+                                LocalSlot {
+                                    ptr: pa,
+                                    ty: (*elem_ty).clone(),
+                                },
+                            );
+                        }
+                    }
+                    if let Some(p1) = blk.params.get(1) {
+                        if p1 != "_" {
+                            fctx.locals.insert(
+                                p1.clone(),
+                                LocalSlot {
+                                    ptr: pb,
+                                    ty: (*elem_ty).clone(),
+                                },
+                            );
+                        }
+                    }
+                    fctx.drop_scopes.push(Vec::new());
+                    for s in &blk.body {
+                        self.emit_stmt(s, fctx);
+                    }
+                    let blk_drops = fctx.drop_scopes.pop().unwrap_or_default();
+                    Self::restore_scoped_locals(&pre_locals, &saved_narrowed, fctx);
+                    if !fctx.terminated {
+                        self.emit_drop_scope_vars(&blk_drops);
+                        writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    }
+                    fctx.terminated = false;
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                    return Val {
+                        reg: ok,
+                        ty: CgTy::I1,
+                    };
+                }
                 _ => {}
+            }
+        }
+
+        // 6b. PoolCursor[T] methods & automatic deref chaining (`cur.parent?.parent?.name`)
+        if let CgTy::PoolCursor(elem_ty) = bval.ty.clone() {
+            match field {
+                "handle" => {
+                    let h_gep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {h_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 1",
+                        bval.reg
+                    )
+                    .unwrap();
+                    let out_h = self.alloc_agg(&CgTy::DmHandle(elem_ty.clone()));
+                    self.emit_memcpy(&out_h.reg, &h_gep, &CgTy::DmHandle(elem_ty));
+                    return out_h;
+                }
+                "go" if !args.is_empty() => {
+                    let p_gep = self.fresh_tmp();
+                    let pool_ptr = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {p_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 0",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {pool_ptr} = load ptr, ptr {p_gep}").unwrap();
+                    let target_h = self.emit_expr(&args[0].value, fctx);
+                    let cur_opt_ty = CgTy::Option(Box::new(CgTy::PoolCursor(elem_ty.clone())));
+                    let out = self.zero_val(&cur_opt_ty);
+                    let live = self.fresh_tmp();
+                    let ok_lbl = self.fresh_lbl("pcur_go_ok");
+                    let done_lbl = self.fresh_lbl("pcur_go_done");
+                    writeln!(
+                        self.body_ir,
+                        "  {live} = call i1 @dm_rt_pool_contains(ptr {pool_ptr}, ptr {})",
+                        target_h.reg
+                    )
+                    .unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  br i1 {live}, label %{ok_lbl}, label %{done_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                    let op_gep = self.fresh_tmp();
+                    let oh_gep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {op_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 0",
+                        out.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  store ptr {pool_ptr}, ptr {op_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {oh_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 1",
+                        out.reg
+                    )
+                    .unwrap();
+                    self.emit_memcpy(&oh_gep, &target_h.reg, &CgTy::DmHandle(elem_ty));
+                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                    return out;
+                }
+                _ => {
+                    let p_gep = self.fresh_tmp();
+                    let pool_ptr = self.fresh_tmp();
+                    let h_gep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {p_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 0",
+                        bval.reg
+                    )
+                    .unwrap();
+                    writeln!(self.body_ir, "  {pool_ptr} = load ptr, ptr {p_gep}").unwrap();
+                    writeln!(
+                        self.body_ir,
+                        "  {h_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 1",
+                        bval.reg
+                    )
+                    .unwrap();
+                    let ep = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {ep} = call ptr @dm_rt_pool_get_ptr(ptr {pool_ptr}, ptr {h_gep})"
+                    )
+                    .unwrap();
+                    // Auto-deref same-pool `Handle[T]` / `Handle[T]?` struct fields to `PoolCursor[T]?`!
+                    if let CgTy::Struct(ref sname) = *elem_ty {
+                        if let Some(layout) = self.structs.get(sname).cloned() {
+                            if let Some((idx, (_, fty))) = layout
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, (n, _))| n == field)
+                            {
+                                let is_same_pool_handle = match fty {
+                                    CgTy::DmHandle(t) => t.as_ref() == elem_ty.as_ref(),
+                                    CgTy::Option(inner) => matches!(
+                                        inner.as_ref(),
+                                        CgTy::DmHandle(t) if t.as_ref() == elem_ty.as_ref()
+                                    ),
+                                    _ => false,
+                                };
+                                if is_same_pool_handle {
+                                    let lidx = layout.llvm_field_idx(idx);
+                                    let fgep = self.fresh_tmp();
+                                    writeln!(
+                                        self.body_ir,
+                                        "  {fgep} = getelementptr inbounds nuw %struct.{sname}, ptr {ep}, i32 0, i32 {lidx}"
+                                    )
+                                    .unwrap();
+                                    let cur_opt_ty =
+                                        CgTy::Option(Box::new(CgTy::PoolCursor(elem_ty.clone())));
+                                    let out = self.zero_val(&cur_opt_ty);
+                                    let live = self.fresh_tmp();
+                                    let ok_lbl = self.fresh_lbl("pcur_deref_ok");
+                                    let done_lbl = self.fresh_lbl("pcur_deref_done");
+                                    writeln!(
+                                        self.body_ir,
+                                        "  {live} = call i1 @dm_rt_pool_contains(ptr {pool_ptr}, ptr {fgep})"
+                                    )
+                                    .unwrap();
+                                    writeln!(
+                                        self.body_ir,
+                                        "  br i1 {live}, label %{ok_lbl}, label %{done_lbl}"
+                                    )
+                                    .unwrap();
+                                    writeln!(self.body_ir, "{ok_lbl}:").unwrap();
+                                    let op_gep = self.fresh_tmp();
+                                    let oh_gep = self.fresh_tmp();
+                                    writeln!(
+                                        self.body_ir,
+                                        "  {op_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 0",
+                                        out.reg
+                                    )
+                                    .unwrap();
+                                    writeln!(self.body_ir, "  store ptr {pool_ptr}, ptr {op_gep}")
+                                        .unwrap();
+                                    writeln!(
+                                        self.body_ir,
+                                        "  {oh_gep} = getelementptr inbounds nuw %DmPoolCursor, ptr {}, i32 0, i32 1",
+                                        out.reg
+                                    )
+                                    .unwrap();
+                                    self.emit_memcpy(&oh_gep, &fgep, &CgTy::DmHandle(elem_ty));
+                                    writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
+                                    writeln!(self.body_ir, "{done_lbl}:").unwrap();
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                    let elem_val = self.load_slot(&LocalSlot {
+                        ptr: ep,
+                        ty: (*elem_ty).clone(),
+                    });
+                    return self.emit_field_or_method(elem_val, field, args, block, fctx);
+                }
             }
         }
 
@@ -2302,6 +2785,14 @@ impl LlvmCodegen {
             )
             .unwrap();
             writeln!(self.body_ir, "  {t} = load i32, ptr {gep}").unwrap();
+            if field == "gen" {
+                let masked = self.fresh_tmp();
+                writeln!(self.body_ir, "  {masked} = and i32 {t}, 1048575").unwrap();
+                return Val {
+                    reg: masked,
+                    ty: CgTy::U32,
+                };
+            }
             return Val { reg: t, ty: CgTy::U32 };
         }
 

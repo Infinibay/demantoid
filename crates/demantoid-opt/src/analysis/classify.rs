@@ -8,7 +8,10 @@ use super::types::SharedIndex;
 pub(crate) fn type_expr_name(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeKind::Named { path, .. } => path.last().cloned().unwrap_or_default(),
-        TypeKind::Any(inner) | TypeKind::Mut(inner) | TypeKind::Optional(inner) => {
+        TypeKind::Any(inner)
+        | TypeKind::Mut(inner)
+        | TypeKind::Optional(inner)
+        | TypeKind::Indirect(inner) => {
             type_expr_name(inner)
         }
         _ => String::new(),
@@ -78,7 +81,18 @@ pub(super) fn resolve_simple_ty(ty: &TypeExpr, checked: &CheckedProgram) -> Ty {
                     Ty::Map(Box::new(k), Box::new(v))
                 }
                 "Pool" => Ty::Pool(Box::new(Ty::Unknown)),
+                "PoolCursor" => Ty::PoolCursor(Box::new(Ty::Unknown)),
                 "Handle" => Ty::Handle(Box::new(Ty::Unknown)),
+                "Box" if !checked.structs.contains_key("Box") => {
+                    let inner = args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(resolve_simple_ty(t, checked)),
+                            _ => None,
+                        })
+                        .unwrap_or(Ty::Unknown);
+                    Ty::Box(Box::new(inner))
+                }
                 "Option" => {
                     let inner = args
                         .first()
@@ -107,6 +121,7 @@ pub(super) fn resolve_simple_ty(ty: &TypeExpr, checked: &CheckedProgram) -> Ty {
             }
         }
         TypeKind::Optional(inner) => Ty::Option(Box::new(resolve_simple_ty(inner, checked))),
+        TypeKind::Indirect(inner) => Ty::Box(Box::new(resolve_simple_ty(inner, checked))),
         TypeKind::Mut(inner) => resolve_simple_ty(inner, checked),
         TypeKind::Tuple(elems) => {
             Ty::Tuple(elems.iter().map(|t| resolve_simple_ty(t, checked)).collect())
@@ -169,7 +184,14 @@ pub(super) fn is_impure_capability_ty(ty: &Ty) -> bool {
 
 pub(super) fn is_droppable_ty(ty: &Ty, index: &SharedIndex<'_>) -> bool {
     match ty.base_ty() {
-        Ty::String | Ty::Array(_) | Ty::Map(_, _) | Ty::Pool(_) | Ty::Shared(_) | Ty::Region | Ty::Path => true,
+        Ty::String
+        | Ty::Array(_)
+        | Ty::Map(_, _)
+        | Ty::Pool(_)
+        | Ty::Box(_)
+        | Ty::Shared(_)
+        | Ty::Region
+        | Ty::Path => true,
         Ty::Struct { name, is_view } => !*is_view && index.droppable_types.contains(name),
         Ty::Option(inner) => is_droppable_ty(inner, index),
         Ty::Result(ok, err) => is_droppable_ty(ok, index) || is_droppable_ty(err, index),
@@ -353,7 +375,7 @@ pub(super) fn type_expr_mentions_trait(
                     TypeArg::ConstExpr(_) => false,
                 })
         }
-        TypeKind::Optional(inner) | TypeKind::Mut(inner) => {
+        TypeKind::Optional(inner) | TypeKind::Mut(inner) | TypeKind::Indirect(inner) => {
             type_expr_mentions_trait(inner, traits)
         }
         TypeKind::Tuple(ts) | TypeKind::Sum(ts) => {

@@ -32,10 +32,11 @@ impl Checker {
                     return (Ty::String, Origin::LocalOwned, None);
                 }
                 if self.no_alloc {
-                    if matches!(
+                    let is_heap_ctor = matches!(
                         bname.as_str(),
                         "Array" | "String" | "Map" | "Hash" | "Pool" | "Shared"
-                    ) && matches!(field, "new" | "with_capacity" | "filled")
+                    ) || (bname == "Box" && !self.structs.contains_key("Box"));
+                    if is_heap_ctor && matches!(field, "new" | "with_capacity" | "filled")
                     {
                         self.errors.push(
                             Diagnostic::new(
@@ -390,10 +391,11 @@ impl Checker {
             }
             if self.no_alloc {
                 if let Some(root) = Self::extract_root_ident(base) {
-                    if matches!(
+                    let is_heap_ctor = matches!(
                         root,
                         "Array" | "String" | "Map" | "Hash" | "Pool" | "Shared"
-                    ) && matches!(field, "new" | "with_capacity" | "filled")
+                    ) || (root == "Box" && !self.structs.contains_key("Box"));
+                    if is_heap_ctor && matches!(field, "new" | "with_capacity" | "filled")
                     {
                         self.errors.push(
                             Diagnostic::new(
@@ -505,7 +507,7 @@ impl Checker {
                         | "to_a"
                 ),
                 Ty::Pool(_) => matches!(field, "insert!" | "new" | "clone"),
-                Ty::Shared(_) => matches!(field, "new" | "clone"),
+                Ty::Shared(_) | Ty::Box(_) => matches!(field, "new" | "clone"),
                 Ty::Map(_, _) => matches!(field, "set!" | "keys" | "values" | "entries" | "clone"),
                 _ => false,
             };
@@ -533,6 +535,14 @@ impl Checker {
                         resolved_sig = Some(s.clone());
                         s.effective_ret()
                     })
+                })
+                .unwrap_or(Ty::Unknown),
+            Ty::Enum(name) => self
+                .methods
+                .get(&(name.clone(), field.to_string()))
+                .map(|s| {
+                    resolved_sig = Some(s.clone());
+                    s.effective_ret()
                 })
                 .unwrap_or(Ty::Unknown),
             Ty::Map(k, v) => {
@@ -585,27 +595,71 @@ impl Checker {
                         .unwrap_or(Ty::Unknown),
                 }
             }
-            Ty::Option(inner) if safe_nav => match inner.base_ty() {
-                Ty::Struct { name, .. } => self
-                    .structs
-                    .get(name)
-                    .and_then(|st| st.field_map.get(field))
-                    .cloned()
-                    .or_else(|| {
-                        self.methods.get(&(name.clone(), field.to_string())).map(|s| {
+            Ty::Option(inner) if safe_nav => {
+                let deref_inner = match inner.base_ty() {
+                    Ty::Box(b) => b.base_ty(),
+                    other => other,
+                };
+                match deref_inner {
+                    Ty::Struct { name, .. } => self
+                        .structs
+                        .get(name)
+                        .and_then(|st| st.field_map.get(field))
+                        .cloned()
+                        .or_else(|| {
+                            self.methods.get(&(name.clone(), field.to_string())).map(|s| {
+                                resolved_sig = Some(s.clone());
+                                s.ret.clone()
+                            })
+                        })
+                        .unwrap_or(Ty::Unknown),
+                    Ty::Enum(name) => self
+                        .methods
+                        .get(&(name.clone(), field.to_string()))
+                        .map(|s| {
                             resolved_sig = Some(s.clone());
                             s.ret.clone()
                         })
-                    })
-                    .unwrap_or(Ty::Unknown),
-                Ty::String | Ty::Str => match field {
-                    "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
-                    "empty?" | "blank?" => Ty::Bool,
-                    "trim" | "as_str" | "slice" | "slice_bytes" => Ty::Str,
+                        .unwrap_or(Ty::Unknown),
+                    Ty::PoolCursor(elem) => match field {
+                        "handle" => Ty::Handle(elem.clone()),
+                        "go" => Ty::Option(Box::new(Ty::PoolCursor(elem.clone()))),
+                        _ => match elem.base_ty() {
+                            Ty::Struct { name, .. } => self
+                                .structs
+                                .get(name)
+                                .and_then(|st| st.field_map.get(field))
+                                .cloned()
+                                .map(|fty| match fty.base_ty() {
+                                    Ty::Handle(t) if t.base_ty() == elem.base_ty() => {
+                                        Ty::Option(Box::new(Ty::PoolCursor(elem.clone())))
+                                    }
+                                    Ty::Option(inner_h)
+                                        if matches!(inner_h.base_ty(), Ty::Handle(t) if t.base_ty() == elem.base_ty()) =>
+                                    {
+                                        Ty::Option(Box::new(Ty::PoolCursor(elem.clone())))
+                                    }
+                                    _ => fty,
+                                })
+                                .or_else(|| {
+                                    self.methods.get(&(name.clone(), field.to_string())).map(|s| {
+                                        resolved_sig = Some(s.clone());
+                                        s.ret.clone()
+                                    })
+                                })
+                                .unwrap_or(Ty::Unknown),
+                            _ => Ty::Unknown,
+                        },
+                    },
+                    Ty::String | Ty::Str => match field {
+                        "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
+                        "empty?" | "blank?" => Ty::Bool,
+                        "trim" | "as_str" | "slice" | "slice_bytes" => Ty::Str,
+                        _ => Ty::Unknown,
+                    },
                     _ => Ty::Unknown,
-                },
-                _ => Ty::Unknown,
-            },
+                }
+            }
             Ty::Option(inner) => match field {
                 "some?" | "is_some?" | "none?" | "is_none?" => Ty::Bool,
                 "unwrap_or" => inner.as_ref().clone(),
@@ -1029,12 +1083,96 @@ impl Checker {
                 "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
                 _ => Ty::Unknown,
             },
+            Ty::Pool(elem) => match field {
+                "size" | "len" => Ty::UInt64,
+                "empty?" | "is_empty?" | "contains?" | "remove!" | "with_pair!" => Ty::Bool,
+                "insert!" => Ty::Handle(elem.clone()),
+                "get" | "take!" => Ty::Option(elem.clone()),
+                "at" => Ty::Option(Box::new(Ty::PoolCursor(elem.clone()))),
+                "each_mut" => Ty::Unit,
+                _ => Ty::Unknown,
+            },
+            Ty::Handle(_) => match field {
+                "idx" | "gen" => Ty::UInt32,
+                _ => Ty::Unknown,
+            },
+            Ty::PoolCursor(elem) => match field {
+                "handle" => Ty::Handle(elem.clone()),
+                "go" => Ty::Option(Box::new(Ty::PoolCursor(elem.clone()))),
+                _ => match elem.base_ty() {
+                    Ty::Struct { name, .. } => self
+                        .structs
+                        .get(name)
+                        .and_then(|st| st.field_map.get(field))
+                        .cloned()
+                        .map(|fty| match fty.base_ty() {
+                            Ty::Handle(t) if t.base_ty() == elem.base_ty() => {
+                                Ty::Option(Box::new(Ty::PoolCursor(elem.clone())))
+                            }
+                            Ty::Option(inner_h)
+                                if matches!(inner_h.base_ty(), Ty::Handle(t) if t.base_ty() == elem.base_ty()) =>
+                            {
+                                Ty::Option(Box::new(Ty::PoolCursor(elem.clone())))
+                            }
+                            _ => fty,
+                        })
+                        .or_else(|| {
+                            self.methods.get(&(name.clone(), field.to_string())).map(|s| {
+                                resolved_sig = Some(s.clone());
+                                s.effective_ret()
+                            })
+                        })
+                        .unwrap_or(Ty::Unknown),
+                    Ty::Enum(name) => self
+                        .methods
+                        .get(&(name.clone(), field.to_string()))
+                        .map(|s| {
+                            resolved_sig = Some(s.clone());
+                            s.effective_ret()
+                        })
+                        .unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                },
+            },
             Ty::Shared(inner) => match field {
                 "get" => inner.as_ref().clone(),
                 "clone" => Ty::Shared(inner.clone()),
                 "strong_count" => Ty::Int64,
                 "ptr_eq?" => Ty::Bool,
                 _ => Ty::Unknown,
+            },
+            Ty::Box(inner) => match field {
+                "value" | "unbox" | "into_inner" => inner.as_ref().clone(),
+                "clone" => Ty::Box(inner.clone()),
+                _ => match inner.base_ty() {
+                    Ty::Struct { name, .. } => self
+                        .structs
+                        .get(name)
+                        .and_then(|st| st.field_map.get(field))
+                        .cloned()
+                        .or_else(|| {
+                            self.methods.get(&(name.clone(), field.to_string())).map(|s| {
+                                resolved_sig = Some(s.clone());
+                                s.effective_ret()
+                            })
+                        })
+                        .unwrap_or(Ty::Unknown),
+                    Ty::Enum(name) => self
+                        .methods
+                        .get(&(name.clone(), field.to_string()))
+                        .map(|s| {
+                            resolved_sig = Some(s.clone());
+                            s.effective_ret()
+                        })
+                        .unwrap_or(Ty::Unknown),
+                    Ty::String | Ty::Str => match field {
+                        "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
+                        "empty?" | "blank?" => Ty::Bool,
+                        "trim" | "as_str" | "slice" | "slice_bytes" => Ty::Str,
+                        _ => Ty::Unknown,
+                    },
+                    _ => Ty::Unknown,
+                },
             },
             _ => Ty::Unknown,
         };
@@ -1159,7 +1297,7 @@ impl Checker {
                 }
             }
         }
-        let res_ty = if safe_nav {
+        let res_ty = if safe_nav && !matches!(inner_ty, Ty::Option(_)) {
             Ty::Option(Box::new(inner_ty))
         } else {
             inner_ty

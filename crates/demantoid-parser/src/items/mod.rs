@@ -241,7 +241,11 @@ impl Parser {
             TokenKind::Ident(s) if s == "global_asm" => ItemKind::GlobalAsm(self.parse_global_asm()?),
             TokenKind::KwType => ItemKind::TypeAlias(self.parse_type_alias(false)?),
             TokenKind::KwStruct => ItemKind::Struct(self.parse_struct(false, false)?),
-            TokenKind::KwEnum => ItemKind::Enum(self.parse_enum(false)?),
+            TokenKind::KwEnum => ItemKind::Enum(self.parse_enum(false, false)?),
+            TokenKind::Ident(s) if s == "indirect" && matches!(self.peek_at(1).kind, TokenKind::KwEnum) => {
+                self.bump();
+                ItemKind::Enum(self.parse_enum(false, true)?)
+            }
             TokenKind::KwTrait => ItemKind::Trait(self.parse_trait(false)?),
             TokenKind::KwImpl => ItemKind::Impl(self.parse_impl()?),
             TokenKind::Ident(s) if s == "extend" => ItemKind::Extend(self.parse_extend()?),
@@ -280,7 +284,14 @@ impl Parser {
                     }
                     TokenKind::KwEnum => {
                         self.bump();
-                        ItemKind::Enum(self.parse_enum(true)?)
+                        ItemKind::Enum(self.parse_enum(true, false)?)
+                    }
+                    TokenKind::Ident(s)
+                        if s == "indirect" && matches!(self.peek_at(2).kind, TokenKind::KwEnum) =>
+                    {
+                        self.bump();
+                        self.bump();
+                        ItemKind::Enum(self.parse_enum(true, true)?)
                     }
                     TokenKind::KwTrait => {
                         self.bump();

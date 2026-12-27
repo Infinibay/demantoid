@@ -24,14 +24,16 @@ impl<'a> VirLowerer<'a> {
     pub(super) fn resolve_type_name(&self, ty: &TypeExpr) -> String {
         match &ty.kind {
             TypeKind::Named { path, .. } => path.last().cloned().unwrap_or_default(),
-            TypeKind::Mut(inner) => self.resolve_type_name(inner),
+            TypeKind::Mut(inner) | TypeKind::Indirect(inner) => self.resolve_type_name(inner),
             _ => String::new(),
         }
     }
 
     pub(super) fn resolve_type_expr_to_ty(&self, ty: &TypeExpr) -> Option<Ty> {
         match &ty.kind {
-            TypeKind::Mut(inner) => self.resolve_type_expr_to_ty(inner),
+            TypeKind::Mut(inner) | TypeKind::Indirect(inner) => {
+                self.resolve_type_expr_to_ty(inner)
+            }
             TypeKind::Optional(inner) => {
                 let inner_ty = self.resolve_type_expr_to_ty(inner).unwrap_or(Ty::Unknown);
                 Some(Ty::Option(Box::new(inner_ty)))
@@ -104,6 +106,13 @@ impl<'a> VirLowerer<'a> {
                             })
                             .unwrap_or(Ty::Unknown);
                         Some(Ty::Option(Box::new(elem)))
+                    }
+                    "Box" if !self.structs.contains_key("Box") => {
+                        args.first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => self.resolve_type_expr_to_ty(t),
+                                _ => None,
+                            })
                     }
                     "Result" => {
                         let ok = args

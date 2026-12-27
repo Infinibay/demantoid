@@ -266,6 +266,26 @@ impl Checker {
                         }
                         self.errors.push(diag);
                     }
+                    if let Some(mspan) = info.invalidated_span {
+                        let pool_desc = info
+                            .cursor_pool_root
+                            .as_deref()
+                            .unwrap_or("pool");
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "cannot use `PoolCursor` `{name}` after mutating backing `Pool` `{pool_desc}` (MVS exclusive mutability)"
+                                ),
+                                expr.span,
+                            )
+                            .with_code("M0004")
+                            .with_label(format!("`{name}` used here after `{pool_desc}` was mutated"))
+                            .with_secondary_label(mspan, format!("`{pool_desc}` was mutated here"))
+                            .with_help(format!(
+                                "re-acquire a fresh cursor via `{pool_desc}.at(h)` after mutating `{pool_desc}`, or extract `{name}.handle` beforehand"
+                            )),
+                        );
+                    }
                     (info.ty, info.origin)
                 } else if let Some(cty) = self.consts.get(name).or_else(|| {
                     self.module_pub_consts
@@ -408,8 +428,10 @@ impl Checker {
                             | "Set"
                             | "Deque"
                             | "Pool"
+                            | "PoolCursor"
                             | "Handle"
                             | "Shared"
+                            | "Box"
                             | "FixedArray"
                             | "Result"
                             | "Option"
@@ -1323,6 +1345,9 @@ impl Checker {
                         then_env = env.clone();
                         self.check_pattern(pattern, &bound_ty, value.span, &mut then_env, ctx);
                         self.bind_pattern(pattern, &bound_ty, vorig, &mut then_env, false);
+                        if let Some(proot) = Self::extract_cursor_pool_root(value, env) {
+                            Self::set_pattern_cursor_root(pattern, &proot, &mut then_env);
+                        }
                     }
                 }
                 let mut res_ty = Ty::Unit;
@@ -1375,6 +1400,9 @@ impl Checker {
                             };
                             self.check_pattern(pattern, &bound_ty, value.span, &mut e_env, ctx);
                             self.bind_pattern(pattern, &bound_ty, vorig, &mut e_env, false);
+                            if let Some(proot) = Self::extract_cursor_pool_root(value, &e_env) {
+                                Self::set_pattern_cursor_root(pattern, &proot, &mut e_env);
+                            }
                         }
                     }
                     let b_diverges = Self::stmts_always_diverge(b);

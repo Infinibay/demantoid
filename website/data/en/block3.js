@@ -91,14 +91,14 @@ window.DEMANTOID_BLOCK3_EN = [
             rows: [
               [
                 "**Layer 1 · Ownership + RAII**",
-                "Everyday code: structs, collections, files, sockets, locks.",
-                "`x: T`, `mut x: T`, `take x: T`, `uses(@f)`, `Drop`, `defer`",
+                "Everyday code: structs, collections, owned recursive trees (ASTs), files, and sockets.",
+                "`x: T`, `mut`, `take`, `uses(@f)`, `Box[T]`/`indirect`, `Drop`, `defer`",
                 "**This chapter (3.1)**"
               ],
               [
                 "**Layer 2 · 2nd-Class Views**",
-                "Slicing strings or byte buffers with zero copies.",
-                "`StrView`, `Bytes`, `Slice[T]`, `view struct`",
+                "Slicing strings, byte buffers, or traversing `Pool` nodes with zero copies.",
+                "`StrView`, `Bytes`, `Slice[T]`, `view struct`, `PoolCursor[T]`",
                 "[Ch. 3.2](#guide/second-class-views)"
               ],
               [
@@ -109,8 +109,8 @@ window.DEMANTOID_BLOCK3_EN = [
               ],
               [
                 "**Layer 4 · Generational Pools**",
-                "Cyclic graphs, parent-linked trees, or ASTs.",
-                "`Pool[T]` + `Handle[T]` *(8 bytes, `Copy`)*",
+                "Cyclic graphs, shared targets, or parent-linked trees.",
+                "`Pool[T]` + `Handle[T]?` *(8 B niche)* + `pool.at(h)`",
                 "[Ch. 3.3](#guide/regions-and-pools)"
               ],
               [
@@ -265,7 +265,7 @@ window.DEMANTOID_BLOCK3_EN = [
             ordered: true,
             items: [
               "**`Copy` types (small & flat)**: numbers (`Int64`, `Float64`), `Bool`, `Char`, `Handle[T]`, and views like `StrView`. Assigning copies a few bytes in registers (0 heap); both variables remain valid.",
-              "**Clonable owned types**: `String`, `Array[T]`, `Map[K, V]`, `Set[T]`, and plain structs containing them. Assigning without `take` **clones** to keep values independent (`a` stays valid). Writing **`take a`** skips cloning and moves in O(1).",
+              "**Clonable owned types**: `String`, `Array[T]`, `Map[K, V]`, `Set[T]`, `Box[T]`/`indirect`, and plain structs containing them. Assigning without `take` **clones** to keep values independent (`a` stays valid). Writing **`take a`** skips cloning and moves in O(1).",
               "**Move-only resources**: `File`, `Pool[T]`, C handles, or any `struct` with `impl Drop`. Silently duplicating an open file makes no sense, so these **always move** and are never implicitly cloned."
             ]
           },
@@ -306,7 +306,7 @@ window.DEMANTOID_BLOCK3_EN = [
               ],
               [
                 "**2. Clonable Owned**",
-                "`String` *(O(1) COW)*, `Array[T]` *(O(N) deep copy)*, `Map`, `Set`, regular structs",
+                "`String` *(O(1) COW)*, `Array[T]` *(O(N) deep copy)*, `Box[T]`/`indirect`, `Map`, `Set`, regular structs",
                 "Automatically clones `a` (`a` stays valid).",
                 "`take a` and `return local` move in **O(1) zero-copy** (`M0001` if `a` is reused)."
               ],
@@ -408,8 +408,8 @@ window.DEMANTOID_BLOCK3_EN = [
               ["`M0001`", "Use of a moved value (after `take`, moving a `Drop` resource, or `s.spawn(take x)`).", "Do not reuse the variable after moving it, or `.clone` first if a copy is needed."],
               ["`M0002`", "Mutating an immutable parameter or a read-only `uses(@field)`.", "Declare `mut x: T` or change `uses(@f)` to `uses(mut @f)`."],
               ["`M0003`", "Passing an immutable parameter (or field `mut v.name`) as `mut`.", "Declare the enclosing parameter as `mut v: T`."],
-              ["`M0004`", "Mutable aliasing in the same call (`mut a, mut a`, or `mut a` + read/`take` of `a`).", "Use two distinct values or split into two separate statements."],
-              ["`M0005`", "Second-class view escape: storing `StrView`/`Bytes` in a regular `struct` or returning a view of a local.", "Store `String`/offsets/`Handle[T]` or use `view struct` ([Ch. 3.2](#guide/second-class-views))."],
+              ["`M0004`", "Mutable aliasing in the same call (`mut a, mut a`, or `mut a` + read/`take` of `a`), or using a `PoolCursor` after mutating its `Pool`.", "Use two distinct values, split into two statements, or re-acquire `pool.at(h)` after mutating."],
+              ["`M0005`", "Second-class view escape: storing `StrView`/`Bytes`/`PoolCursor[T]` in a regular `struct` or returning a view of a local.", "Store `String`/offsets/`Handle[T]` or use `view struct` ([Ch. 3.2](#guide/second-class-views))."],
               ["`M0006`", "Moving a move-only `Drop` resource out of a borrowed parameter or `@field`.", "Accept it as `take x: T`, borrow it, or extract via `Option`."],
               ["`M0010`", "Concurrent MVS violation in `task_scope` (mutating an unsynchronized shared local).", "Move via `s.spawn(take x)` or synchronize with `Locked[T]` / `Atomic*` / `Channel[T]` ([Ch. 4.1](#guide/concurrency-task-scope))."]
             ]
@@ -641,6 +641,12 @@ window.DEMANTOID_BLOCK3_EN = [
                 "Typed read-only slice over `Array[T]` or `FixedArray[T, N]` without cloning."
               ],
               [
+                "`PoolCursor[T]`",
+                "**16 B / 8 B** `(pool_ptr, Handle[T])`",
+                "`Copy`, 2nd-class *(non-escapable)*",
+                "Ephemeral cursor created via `pool.at(h)` for multi-hop graph/tree traversal like `cur.parent?.parent?.name` without repeating `pool[...]` ([Ch. 3.3](#guide/regions-and-pools))."
+              ],
+              [
                 "`view struct`",
                 "Sum of fields *(stack/registers only)*",
                 "2nd-class *(non-escapable)*",
@@ -795,18 +801,63 @@ window.DEMANTOID_BLOCK3_EN = [
     slug: "regions-and-pools",
     part: "bloque-3",
     number: "3.3",
-    title: "Layers 3 & 4: Lexical `region` Arenas, `Pool[T]`/`Handle[T]` & `Shared[T]`",
-    shortTitle: "Regions, Pools & Shared",
+    title: "Layers 1, 3 & 4: `indirect`/`Box[T]` Trees, `region` Arenas & `Pool[T]`/`Handle[T]?`",
+    shortTitle: "Trees, Regions & Pools",
     level: "Intermediate",
-    readMinutes: 14,
+    readMinutes: 18,
     cardSummary:
-      "Phase-scoped O(1) bump arenas (`region do |arena|`), cache-contiguous generational graphs/trees (`Pool[T]` + 8-byte `Handle[T]` with zero cycles and zero ABA bugs), and immutable acyclic `Shared[T]`.",
+      "When to use owned recursive trees (`indirect` / `Box[T]`) vs graphs and shared targets (`Pool[T]` + 8-byte `Handle[T]?` + `pool.at(h)` cursor), plus O(1) bump arenas (`region do |arena|`) and `Shared[T]`.",
     summary:
-      "How Layers 3 and 4 handle the two workloads where strict single-owner trees (Layer 1) aren't ideal: phase-oriented scratch allocation via lexical `region` arenas, cyclic/parent-linked graphs via `Pool[T]` + `Handle[T]`, and immutable read-only sharing via `Shared[T]`.",
-    badges: ["MVS Layer 3", "MVS Layer 4", "region Arena", "Pool[T] / Handle[T]", "Shared[T]"],
+      "Complete guide to dynamic and linked structures with zero GC and zero `<'a>`: owned recursive trees & ASTs via `indirect` / `Box[T]` (Layer 1), phase-scoped `region do |arena|` arenas (Layer 3), graphs/parent pointers/shared targets via `Pool[T]`, 8-byte niche `Handle[T]?`, and `PoolCursor[T]` (`pool.at(h)`, Layer 4), plus `Shared[T]` and the architectural decision matrix.",
+    badges: ["indirect / Box[T]", "region Arena", "Pool[T] / Handle[T]?", "PoolCursor[T]", "Shared[T]"],
     sections: [
       // -----------------------------------------------------------------------
-      // 3.3.1 Layer 3: Lexical region Arenas
+      // 3.3.1 Owned Recursive Trees: indirect & Box[T] (Zero Pool!)
+      // -----------------------------------------------------------------------
+      {
+        id: "owned-recursive-trees",
+        title: "First: Is It an Owned Tree? Use `indirect` / `Box[T]` (Zero `Pool`)",
+        blocks: [
+          {
+            type: "p",
+            text: "Before reaching for `Pool[T]`, ask one simple question: **does every child node have a single owner** (an AST, binary tree, or singly-linked list), **or do multiple objects point to the same node / need cycles and parent pointers**?"
+          },
+          {
+            type: "p",
+            text: "**The problem:** if you write a plain recursive AST like `enum Expr = Lit(Int64) | Add(Expr, Expr)`, Demantoid lays out enums and structs **unboxed and inline**, so `Expr` would contain another `Expr` forever. `dm check` immediately rejects it with **`error[T0025]`**. Forcing you to spin up a `Pool[Expr]` and thread `pool` into every recursive function would be unnecessary boilerplate when your tree has no cycles and no shared targets."
+          },
+          {
+            type: "p",
+            text: "**The solution (Layer 1 · `indirect` and `Box[T]`):** add a single keyword — **`indirect`** — to insert a uniquely owned heap pointer (`Box[T]`, 8 bytes on 64-bit):"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**`indirect enum Expr = ...`**: automatically boxes recursive variant payloads in `Box[Expr]`. Construction (`Expr::Add(Expr::Lit(2), ...)`) and pattern matching (`when Expr::Add(a, b)`) auto-box and auto-unbox **100% transparently**.",
+              "**`tail: indirect ListNode?`**: desugars to `Option[Box[ListNode]]`, which uses an **8-byte niche pointer** (`null` = `None`, non-null = `Some(Box[ListNode])`, **0 extra tag bytes**) and chains cleanly with safe navigation `node.tail?.tail?.head`.",
+              "**Explicit `Box[T]` (`Box.new(val)`)**: unique heap owner with field/method auto-deref (`b.head = 99`), `.value` / `.unbox`, deep clone on copy, O(1) move on `take`, automatic recursive `Drop` on scope exit, and native support in `dm verify`."
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "recursive_ast_box_demo.dm — Owned recursive AST & list with `indirect` and `Box[T]` (zero `Pool`)",
+            doctest: true,
+            code: "module RecursiveAstBoxDemo\n\n# 1) Owned AST: `indirect enum` avoids infinite size (T0025) with zero Pool boilerplate\nindirect enum Expr =\n  | Lit(Int64)\n  | Add(Expr, Expr)\n  | Mul(Expr, Expr)\n\ndef eval(e: Expr) -> Int64\n  match e\n  when Expr::Lit(n)    then n\n  when Expr::Add(a, b) then eval(a) + eval(b)\n  when Expr::Mul(a, b) then eval(a) * eval(b)\n  end\nend\n\n# 2) Recursive struct: `indirect ListNode?` compiles to an 8-byte niche pointer (null = None)\nstruct ListNode\n  head: Int64\n  tail: indirect ListNode?\nend\n\ndef main -> Int64\n  ast = Expr::Add(Expr::Lit(2), Expr::Mul(Expr::Lit(3), Expr::Lit(4)))\n  assert eval(ast) == 14\n\n  n3 = ListNode.new(head: 30, tail: nil)\n  n2 = ListNode.new(head: 20, tail: n3)\n  n1 = ListNode.new(head: 10, tail: n2)\n  assert (n1.tail?.tail?.head ?? -1) == 30\n\n  # 3) Explicit `Box[T]`: field reads and mutations auto-deref transparently\n  b = Box.new(ListNode.new(head: 7, tail: nil))\n  b.head = 99\n  assert b.head == 99\n  puts \"eval=#{eval(ast)}, third=#{n1.tail?.tail?.head ?? -1}, box=#{b.head}\"\n  0\nend",
+            caption: "Output: `eval=14, third=30, box=99`. At the end of `main`, every node is freed recursively via RAII (0 GC, 0 `<'a>`). See the full verified example in `examples/08_recursive_ast_box.dm`."
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "One-sentence rule of thumb: `indirect`/`Box[T]` vs `Pool[T]`?",
+            text: "If **every node has a single owner** (ASTs, expression trees, singly-linked lists, binary trees without parent pointers), use **`indirect` / `Box[T]`**. If **two objects point to the same node**, or you need **parent pointers** (`child.parent`) or **cycles** (graphs, UI scene trees, game entities), use **`Pool[T]` + `Handle[T]?`** below."
+          }
+        ]
+      },
+
+      // -----------------------------------------------------------------------
+      // 3.3.2 Layer 3: Lexical region Arenas
       // -----------------------------------------------------------------------
       {
         id: "lexical-regions",
@@ -851,43 +902,145 @@ window.DEMANTOID_BLOCK3_EN = [
       },
 
       // -----------------------------------------------------------------------
-      // 3.3.2 Layer 4: Pool[T] + 8-Byte Generational Handle[T]
+      // 3.3.3 Layer 4: Pool[T], 8-Byte Niche Handle[T]? & PoolCursor[T]
       // -----------------------------------------------------------------------
       {
         id: "generational-pools",
-        title: "Layer 4: `Pool[T]` + 8-Byte Generational `Handle[T]`",
+        title: "Layer 4: `Pool[T]`, Generational `Handle[T]?` & `PoolCursor[T]` (`pool.at(h)`)",
         blocks: [
           {
-            type: "concept",
-            why: "Strict tree ownership (Layer 1) cannot directly represent cyclic directed graphs, doubly linked structures, ASTs with parent pointers, or UI scene graphs. Meanwhile, Rust's `Rc<RefCell<T>>` leaks cycles, scatters nodes across the heap, and risks runtime borrow panics.",
-            when: "Use `Pool[T]` + `Handle[T]` for graphs, trees with parent pointers, entity-component tables, and compiler IRs where multiple nodes reference each other freely.",
-            how: "`Pool[T]` owns all nodes in a single cache-contiguous array and frees everything deterministically via RAII `Drop`. Each `Handle[T]` is an 8-byte `Copy` pair `(idx: UInt32, gen: UInt32)`. Calling `pool.remove!(h)` increments the slot's generation counter, so stale handles are caught in O(1) with **zero ABA bugs** even after the slot is reused."
+            type: "p",
+            text: "Now suppose `indirect` / `Box[T]` is **no longer enough** because **two towers** (`tower_a` and `tower_b`) target **the exact same enemy** (`Orc`), or in a UI scene tree every button points back to its parent panel (`parent: Handle[Node]?`) while the panel holds a list of its children."
+          },
+          {
+            type: "h3",
+            text: "The problem: why do the 3 obvious attempts fail?"
+          },
+          {
+            type: "list",
+            ordered: true,
+            items: [
+              "**Attempt 1 — Storing `target: Entity` (or `Box[Entity]`) inside `Tower`:** in Layer 1 every value has a single owner, so `Tower.new(target: orc)` would **copy** the Orc. When `tower_a` subtracts 15 HP from its private copy, the real Orc is untouched — and a parent and child owning each other creates an impossible cycle.",
+              "**Attempt 2 — Storing a borrowed reference/view inside `Tower`:** regular `struct`s cannot store borrowed views (MVS Rule 1 — the rule that eliminates `<'a>` lifetimes).",
+              "**Attempt 3 — Putting everything in an `Array[Entity]` and storing `target_idx: Int64 = 1`:** when the **Orc** at slot `1` dies and a **Villager** later spawns in slot `1`, `tower_a` still holds `target_idx = 1` and **shoots the Villager thinking it is still the Orc!**"
+            ]
+          },
+          {
+            type: "h3",
+            text: "The solution: `Pool[T]` (single owner) + `Handle[T]?` (8-byte ticket with generation & `pool_id`)"
+          },
+          {
+            type: "p",
+            text: "**`Pool[Entity]`** is the **single owner** of all entities (cache-contiguous, cycle-free, running element-wise `Drop` on removal and on pool exit). On insertion it returns a **`Handle[Entity]`**: an **8-byte `Copy` ticket** packing `(idx: 32 bits, pool_id: 12 bits, gen: 20 bits)`:"
+          },
+          {
+            type: "list",
+            ordered: false,
+            items: [
+              "**Zero ABA bugs:** removing the Orc (`remove!` or `take!`) bumps the slot's `gen`. When the Villager reuses that slot, it gets a brand-new `gen`, immediately invalidating every stale ticket.",
+              "**Zero cross-pool confusion:** the embedded 12-bit `pool_id` automatically rejects handles coming from any other `Pool` (`world.get(other_handle) == nil`).",
+              "**8-byte `Handle[T]?` (`gen == 0` niche):** expressing \"no target\" or \"no parent\" is simply `target: Handle[Entity]? = nil` — **0 extra bytes**, with no sentinel `Handle.new` or `has_parent: Bool` flags."
+            ]
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "pool_targets_demo.dm — Shared targets, `Handle[Entity]?`, `get`, `take!`, `with_pair!`, and `each_mut`",
+            doctest: true,
+            code: "module PoolTargetsDemo\n\nstruct Entity\n  name: String\n  hp: Int64\nend\n\nstruct Tower\n  target: Handle[Entity]?  # 8-byte niche (`nil` = no target; `Copy`)\nend\n\ndef main -> Int64\n  world = Pool[Entity].new\n\n  hero = world.insert!(Entity.new(name: \"Hero\".to_string, hp: 100))\n  orc  = world.insert!(Entity.new(name: \"Orc\".to_string,  hp: 30))\n\n  # Two towers target THE SAME real Orc (no copy, no `<'a>` lifetimes)\n  tower_a = Tower.new(target: orc)\n  tower_b = Tower.new(target: orc)\n\n  # Safely mutate 2 disjoint nodes simultaneously via `with_pair!` (rejects same handle)\n  swapped = world.with_pair!(hero, orc) do |mut h, mut o|\n    h.hp += 10\n    o.hp -= 15\n  end\n  assert swapped && world[hero].hp == 110 && world[orc].hp == 15\n\n  # `take!` extracts the owned Orc and bumps the slot generation in one step\n  if fallen = world.take!(orc)\n    assert fallen.name == \"Orc\"\n  end\n\n  # A Villager spawns in the SAME slot, but with a strictly newer `gen`\n  villager = world.insert!(Entity.new(name: \"Villager\".to_string, hp: 50))\n  assert villager.idx == orc.idx && villager.gen != orc.gen\n\n  # `world.get(h) -> Entity?` never traps: tower_a's stale ticket cleanly returns `nil`\n  if t = tower_a.target\n    assert world.get(t) == nil\n  end\n  if t = tower_b.target\n    assert !world.contains?(t)\n  end\n\n  # Traverse all live nodes with `for (h, e) in world` and `each_mut`\n  world.each_mut do |_h, mut e|\n    e.hp += 1\n  end\n  total_hp = 0\n  for (_h, e) in world\n    total_hp += e.hp\n  end\n  assert total_hp == 162\n  puts \"Villager safe (hp=#{world[villager].hp}), total_hp=#{total_hp}\"\n  0\nend",
+            caption: "Output: `Villager safe (hp=51), total_hp=162`. `Handle[T]?`, `get`, `take!`, `for (h, e) in pool`, `each_mut`, and `with_pair!` eliminate manual sentinels and accidental traps."
+          },
+          {
+            type: "h3",
+            text: "Ergonomic Multi-Hop Navigation: `PoolCursor[T]` (`pool.at(h)`)"
+          },
+          {
+            type: "p",
+            text: "**The problem:** walking several hops up a tree or across a graph with raw handles (`tree[tree[tree[leaf].parent].parent].name`) is noisy and forces manual checks at every step in case a link is `nil` or points to a removed node."
+          },
+          {
+            type: "p",
+            text: "**The solution:** **`tree.at(leaf)`** returns a **`PoolCursor[Node]?`** (a 16-byte **2nd-class view** `{ pool_ptr, Handle[Node] }`, niche `null = None`). On a cursor, accessing any same-type `Handle[Node]` or `Handle[Node]?` field **automatically dereferences** to `PoolCursor[Node]?`, letting you chain hops cleanly with `?.` — while `dm check` statically blocks using a cursor after mutating the pool (`M0004`) or storing it in a persistent `struct` (`M0005`):"
+          },
+          {
+            type: "code",
+            lang: "dm",
+            title: "pool_cursor_tree_demo.dm — Chaining `cur.parent?.parent?.name` without repeating `tree[...]`",
+            doctest: true,
+            code: "module PoolCursorTreeDemo\n\nstruct UiNode\n  name: String\n  parent: Handle[UiNode]?   # 8 B niche (`nil` at the root)\nend\n\ndef main -> Int64\n  tree = Pool[UiNode].new\n  root = tree.insert!(UiNode.new(name: \"Window\".to_string, parent: nil))\n  bar  = tree.insert!(UiNode.new(name: \"Toolbar\".to_string, parent: root))\n  btn  = tree.insert!(UiNode.new(name: \"SaveBtn\".to_string, parent: bar))\n\n  # `tree.at(btn)` returns `PoolCursor[UiNode]?`: chain hops cleanly with `?.`\n  if cur = tree.at(btn)\n    parent_name = cur.parent?.name ?? \"none\"\n    grand_name  = cur.parent?.parent?.name ?? \"none\"\n    assert cur.name == \"SaveBtn\" && cur.handle == btn\n    assert parent_name == \"Toolbar\" && grand_name == \"Window\"\n    puts \"#{cur.name} -> #{parent_name} -> #{grand_name}\"\n  end\n\n  # If the parent is removed, following the link safely returns `nil` (no trap)\n  assert tree.remove!(bar)\n  if cur = tree.at(btn)\n    assert cur.parent == nil\n  end\n  0\nend",
+            caption: "Output: `SaveBtn -> Toolbar -> Window`. To hop to an external handle (e.g., from a children array), call `cur.go(child_h) -> PoolCursor[T]?`."
           },
           {
             type: "table",
-            caption: "`Pool[T]` and `Handle[T]` core operations",
+            caption: "Complete `Pool[T]`, `Handle[T]?`, and `PoolCursor[T]` operations",
             headers: ["Operation", "Complexity", "Semantics"],
             rows: [
-              ["`pool = Pool[T].new`", "O(1)", "Creates an empty contiguous generational pool (freed automatically via RAII `Drop`)."],
+              ["`pool = Pool[T].new`", "O(1)", "Creates an empty contiguous generational pool with a unique `pool_id` (runs element-wise `Drop` on scope exit)."],
               ["`h = pool.insert!(val)`", "Amortized O(1)", "Stores `val` (reusing freed slots when available) and returns an 8-byte `Copy` `Handle[T]`."],
-              ["`pool[h]` / `pool[h].field = ...`", "O(1)", "Direct generation-checked read or in-place mutation of the live node (**aborts immediately on a stale or invalid handle**)."],
-              ["`pool.contains?(h)` (safe liveness check)", "O(1)", "Checks `h.idx` occupancy AND `slot.gen == h.gen` without aborting. Guard `pool[h]` with `pool.contains?(h)` when a handle may be stale (or use `FixedPool64.get(idx) -> Option[Int64]` in `std.core.mem`)."],
-              ["`pool.remove!(h) -> Bool`", "O(1)", "Destroys the node, pushes the slot to the free list, and bumps the slot's generation counter."],
-              ["`h.idx`, `h.gen`, `pool.size`", "O(1)", "Inspect the 32-bit slot index, 32-bit generation tag, and active element count."]
+              ["`pool.get(h) -> T?`", "O(1)", "**Safe non-trapping lookup:** returns `Some(val)` if `h` belongs to this pool and is alive, or `nil` if stale or from another pool."],
+              ["`pool[h]` / `pool[h].field = ...`", "O(1)", "Direct generation- and `pool_id`-checked read or in-place mutation (**traps if `h` is stale**)."],
+              ["`pool.remove!(h) -> Bool` / `pool.take!(h) -> T?`", "O(1)", "`remove!` runs `Drop` on the element and bumps generation; `take!` moves the owned `T?` out instead of dropping it."],
+              ["`for (h, node) in pool` / `pool.each_mut do |h, mut node|`", "O(N)", "Iterates all live slots skipping free holes (read-only or in-place mutable)."],
+              ["`pool.with_pair!(h1, h2) do |mut a, mut b|`", "O(1)", "Borrows two distinct live nodes mutably at once (returns `false` if `h1 == h2` or either is invalid)."],
+              ["`pool.at(h) -> PoolCursor[T]?`", "O(1)", "Opens an ephemeral 2nd-class view with auto-deref `cur.parent?.parent?.name`, `cur.handle`, and `cur.go(h2)`."],
+              ["`pool.contains?(h)`, `pool.size`, `pool.empty?`, `h.idx`, `h.gen`", "O(1)", "Non-trapping liveness check, active element count, 32-bit slot index, and 20-bit generation tag."]
+            ]
+          },
+          {
+            type: "contract_guard",
+            eyebrow: "Compile-Time Safety · T0025, M0004 & M0005",
+            title: "3 common tree and pool bugs rejected by `dm check`",
+            subtitle: "Neither infinite-size recursion, nor using a cursor after mutating its `Pool`, nor escaping a `PoolCursor` into a persistent `struct` can ever reach runtime. Click each case:",
+            cases: [
+              {
+                label: "1. Missing indirect",
+                errorCode: "T0025",
+                intro: "Defining a recursive enum without `indirect` or `Box[T]`: because enums are laid out unboxed and inline, it would have infinite size.",
+                codeTitle: "t0025_recursive.dm — Recursive enum without indirection",
+                stage: "Type layout",
+                statusLabel: "✕ Infinite size",
+                bugLines: [3],
+                code: "module BadRecursive\n\nenum Expr =\n  | Lit(Int64)\n  | Add(Expr, Expr)",
+                command: "dm check t0025_recursive.dm",
+                output: "error[T0025]: recursive type `Expr` has infinite size (Expr -> Expr)\n  --> t0025_recursive.dm:3:1\n   |\n 3 | enum Expr =\n   | ^^^^^^^^^^^ recursive without indirection (`Expr -> Expr`)\n   |\n   = help: add indirection with `indirect` (e.g. `indirect enum ...` or `next: indirect Node?`) or `Box[T]` for owned trees, or use `Pool[T]` + `Handle[T]` for graphs",
+                whyTitle: "How to fix it",
+                explanation: "If every node has a single owner (AST/tree), change line 3 to `indirect enum Expr =` (or wrap child fields in `Box[Expr]`). If the structure has cycles or shared targets, use `Pool[Expr]` + `Handle[Expr]`."
+              },
+              {
+                label: "2. Cursor after mut",
+                errorCode: "M0004",
+                intro: "Holding a `PoolCursor` (`cur = tree.at(r)`), mutating the `Pool` (`tree.remove!(r)` or `tree.insert!(...)`), and reading `cur.name` afterwards.",
+                codeTitle: "m0004_cursor_mut.dm — Using a `PoolCursor` after mutating its `Pool`",
+                stage: "MVS exclusivity",
+                statusLabel: "✕ Invalidated cursor",
+                bugLines: [12, 13],
+                code: "module CursorMut\n\nstruct Node\n  name: String\n  parent: Handle[Node]?\nend\n\ndef main\n  tree = Pool[Node].new\n  r = tree.insert!(Node.new(name: \"Root\".to_string, parent: nil))\n  if cur = tree.at(r)\n    tree.remove!(r)\n    puts cur.name\n  end\nend",
+                command: "dm check m0004_cursor_mut.dm",
+                output: "error[M0004]: cannot use `PoolCursor` `cur` after mutating backing `Pool` `tree` (MVS exclusive mutability)\n  --> m0004_cursor_mut.dm:13:10\n   |\n13 |     puts cur.name\n   |          ^^^ `cur` used here after `tree` was mutated\n...\n12 |     tree.remove!(r)\n   |     --------------- `tree` was mutated here\n   |\n   = help: re-acquire a fresh cursor via `tree.at(h)` after mutating `tree`, or extract `cur.handle` beforehand",
+                whyTitle: "How to fix it",
+                explanation: "Mutating `tree` can reallocate its backing array or destroy the node. Finish reading or save `h = cur.handle` **before** mutating `tree`, then re-acquire a fresh cursor via `tree.at(h)` afterwards."
+              },
+              {
+                label: "3. Escaping cursor",
+                errorCode: "M0005",
+                intro: "Attempting to store a `PoolCursor[Node]` inside a regular persistent `struct` (`BadCache`) instead of storing a `Handle[Node]`.",
+                codeTitle: "m0005_cursor_struct.dm — PoolCursor in struct",
+                stage: "2nd-class view",
+                statusLabel: "✕ View escape",
+                bugLines: [8],
+                code: "module CursorStruct\n\nstruct Node\n  name: String\nend\n\nstruct BadCache\n  saved: PoolCursor[Node]\nend",
+                command: "dm check m0005_cursor_struct.dm",
+                output: "error[M0005]: persistent struct `BadCache` cannot store second-class view field `saved` (MVS rule: structs own their fields, zero <'a>); use owned `String`, `Range[Size]`, `Handle[T]`, or mark `BadCache` as `view struct`\n  --> m0005_cursor_struct.dm:8:3\n   |\n 8 |   saved: PoolCursor[Node]\n   |   ^^^^^^^^^^^^^^^^^^^^^^^ second-class view field `saved` in persistent struct\n   |\n   = help: store an owned type (`String`, `Array[UInt8]`, `Handle[T]`) or declare `view struct BadCache`",
+                whyTitle: "How to fix it",
+                explanation: "`PoolCursor[T]` holds a borrowed pointer into the `Pool` (a 2nd-class view). To persist a node reference inside a `struct`, store **`Handle[Node]`** (or `Handle[Node]?`, 8-byte `Copy`) and open a cursor via `pool.at(cache.saved)` when traversing."
+              }
             ]
           },
           {
             type: "callout",
             kind: "tip",
-            title: "Safe liveness checks, pool growth, double removal & `Handle[T].new`",
-            text: "Indexing `pool[h]` asserts that `h` is live and **aborts** on a stale handle — check `pool.contains?(h)` first whenever a handle may have been removed. If `Pool[T]` grows on `insert!`, all existing `Handle[T]` values stay 100% valid across reallocations because handles store `(idx, gen)` indices, never raw pointers. Calling `remove!(h)` twice is safe and idempotent (the stale generation is ignored and returns `false`). Never mix handles across different pools (`pool_a` vs `pool_b`), as indices are local to each pool. Finally, `Handle[Node].new` creates the invalid sentinel (`gen == 0`, always `contains? == false`), and when the `Pool` itself drops at scope exit, `Drop` runs on every live element."
-          },
-          {
-            type: "code",
-            lang: "dm",
-            title: "pool_graph_demo.dm",
-            doctest: true,
-            code: "module PoolGraphDemo\n\nstruct Node\n  name: String\n  weight: Int64\n  parent: Handle[Node]\nend\n\ndef main -> Int64\n  pool = Pool[Node].new\n  nil_h = Handle[Node].new\n\n  root  = pool.insert!(Node.new(name: \"Root\".to_string,  weight: 100, parent: nil_h))\n  left  = pool.insert!(Node.new(name: \"Left\".to_string,  weight: 40,  parent: root))\n  right = pool.insert!(Node.new(name: \"Right\".to_string, weight: 60,  parent: root))\n\n  # O(1) in-place mutation through generational handle\n  pool[left].weight += 15\n  assert pool[left].weight == 55\n  assert pool[pool[right].parent].name == \"Root\"\n\n  # O(1) removal bumps slot generation, invalidating `left`\n  assert pool.remove!(left)\n  assert !pool.contains?(left)\n\n  # Reusing the physical slot assigns a new generation -> zero ABA bugs\n  reborn = pool.insert!(Node.new(name: \"Reborn\".to_string, weight: 99, parent: root))\n  assert !pool.contains?(left)\n  assert pool.contains?(reborn)\n  puts \"Reused slot idx=#{reborn.idx} gen=#{reborn.gen} (old gen=#{left.gen}, alive?=#{pool.contains?(left)})\"\n  0\nend"
+            title: "Pool growth, idempotent removal & cross-pool safety",
+            text: "If `Pool[T]` grows during `insert!`, all existing `Handle[T]` values stay 100% valid across reallocations because handles store `(idx, pool_id, gen)` indices, never raw pointers. Calling `remove!(h)` or `take!(h)` twice is safe and idempotent (`false` / `nil`). And thanks to the embedded 12-bit `pool_id`, passing a handle from `pool_a` into `pool_b.get(h)` or `pool_b.contains?(h)` cleanly returns `nil` / `false` instead of reading the wrong node."
           }
         ]
       },
@@ -917,9 +1070,10 @@ window.DEMANTOID_BLOCK3_EN = [
             headers: ["Pattern / Requirement", "Use This Primitive", "Why"],
             rows: [
               ["Default structs, files, sockets, local collections", "**Layer 1 (Normal MVS):** `T`, `mut T`, `take T`, `impl Drop`", "Zero overhead, LLVM `noalias`, deterministic LIFO RAII."],
-              ["Zero-copy parsing, slicing, read-only string params", "**Layer 2 (Views):** `StrView`, `Bytes`, `view struct`", "0 heap allocs, 0 copies, 0 `<'a>` lifetimes."],
+              ["Owned recursive trees, ASTs, singly-linked lists (single owner)", "**Layer 1 (`indirect` / `Box[T]`):** `indirect enum`, `indirect Node?`, `Box[T]`", "Zero Pool boilerplate, 8 B `Box[T]?` niche, recursive `Drop`, and `dm verify` compatible."],
+              ["Zero-copy parsing, slicing, ephemeral pool traversal", "**Layer 2 (Views):** `StrView`, `Bytes`, `view struct`, `PoolCursor[T]`", "0 heap allocs, 0 copies, 0 `<'a>` lifetimes."],
               ["Many short-lived strings in a request/frame/pass", "**Layer 3 (`region`):** `region do |arena|`", "O(1) bump alloc + O(1) bulk free, zero fragmentation."],
-              ["Graphs, parent pointers, ASTs, ECS entities", "**Layer 4 (`Pool[T]`):** `Pool[T]` + `Handle[T]`", "Cache-contiguous, zero cycles, O(1) generation checks."],
+              ["Graphs, shared targets, parent pointers, ECS entities", "**Layer 4 (`Pool[T]`):** `Pool[T]` + `Handle[T]?` + `pool.at(h)`", "Cache-contiguous, zero cycles, 8 B `Handle[T]?`, `gen` + `pool_id` checks, and element-wise `Drop`."],
               ["Dynamic JSON/TOML/YAML trees without per-node heap churn", "**Arena (`std.data.value`):** `ValueArena`", "Flat O(1)-indexed arena for heterogeneous document trees; freed in one drop."],
               ["Shared state across `task_scope` threads", "**Layer 5 (`std.sync`):** `String` COW, `s.spawn(take x)`, `Locked[T].lock!`, `Channel[T]`", "Data-race-free multi-core concurrency (`M0010`) today; `Shared[T]` ARC is on the roadmap."],
               ["Hard real-time, IRQs, kernels, Wasm32", "**Bare-Metal (`no_alloc`):** `no_alloc` + `FixedArray`", "Compile-time proof of 0 heap allocations."]
@@ -929,6 +1083,42 @@ window.DEMANTOID_BLOCK3_EN = [
       }
     ],
     quiz: [
+      {
+        question: "You need to represent a recursive arithmetic AST (`Lit`, `Add`, `Mul`) where every parent uniquely owns its subtrees (no cycles, no parent pointers). What is the cleanest solution?",
+        options: [
+          "Create a `Pool[Expr]` and thread the pool through every recursive function",
+          "Declare `indirect enum Expr = | Lit(Int64) | Add(Expr, Expr) | Mul(Expr, Expr)` (or `Box[Expr]`) in Layer 1",
+          "Write a plain `enum Expr` without `indirect`",
+          "Store `PoolCursor[Expr]` inside the enum"
+        ],
+        answerIndex: 1,
+        explanation:
+          "`indirect enum` / `Box[T]` solves single-owner recursive trees in Layer 1 with zero Pool boilerplate, deterministic recursive `Drop`, and direct `dm verify` support."
+      },
+      {
+        question: "Why does `dm check` reject with `M0004` using a `PoolCursor` (`cur = tree.at(h)`) after calling `tree.remove!(h)` or `tree.insert!(...)`?",
+        options: [
+          "Because `PoolCursor[T]` cannot read `String` fields",
+          "Because `PoolCursor[T]` is a 2nd-class view into the `Pool` and mutating the pool can reallocate its storage or invalidate the node",
+          "Because `Pool[T]` is immutable after creation",
+          "Because `PoolCursor[T]` only works in `no_alloc` modules"
+        ],
+        answerIndex: 1,
+        explanation:
+          "Just like Layer 2 views, `PoolCursor[T]` enforces MVS exclusivity: finish reading it (or save `cur.handle`) before mutating the `Pool`, then open a fresh cursor with `tree.at(h)`."
+      },
+      {
+        question: "How does `Pool[T]` + `Handle[T]?` prevent both the ABA bug and accidentally mixing handles between two different pools?",
+        options: [
+          "It never reuses freed slots",
+          "Each `Handle[T]` packs `(idx, pool_id, gen)` into 8 bytes: `remove!`/`take!` bumps `gen` on free and `pool_id` identifies the owning pool (with `gen == 0` encoding `None` in `Handle[T]?`)",
+          "It pauses all threads to scan the stack for old handles",
+          "It wraps every node in `Shared[T]`"
+        ],
+        answerIndex: 1,
+        explanation:
+          "The 8-byte `(idx: 32b, pool_id: 12b, gen: 20b)` ticket rejects in O(1) both stale handles after slot reuse and handles minted by another `Pool`, while `Handle[T]?` uses `gen == 0` as a zero-overhead niche."
+      },
       {
         question: "What is the main advantage of `region do |arena|` over allocating dozens of temporary `String`s on the general heap?",
         options: [
@@ -940,42 +1130,6 @@ window.DEMANTOID_BLOCK3_EN = [
         answerIndex: 1,
         explanation:
           "Lexical regions turn phase-scoped scratch allocations into O(1) pointer bumps and reclaim the entire slab deterministically at `end`."
-      },
-      {
-        question: "How does `Pool[T]` + `Handle[T]` prevent the ABA bug when a deleted slot is reused by a new `insert!`?",
-        options: [
-          "It never reuses freed slots",
-          "It pauses all threads to scan the stack for old handles",
-          "Each `Handle[T]` stores `(idx, gen)` and `remove!` increments the slot's generation, so `pool.contains?(old_h)` returns `false` even after reuse",
-          "It wraps every node in `Shared[T]`"
-        ],
-        answerIndex: 2,
-        explanation:
-          "Because the reused slot carries a strictly newer generation number, any stale handle fails the O(1) `slot.gen == h.gen` check."
-      },
-      {
-        question: "Why can't `Shared[T]` leak memory through reference cycles?",
-        options: [
-          "Demantoid runs a background cycle-collecting GC",
-          "`Shared[T]` only allows immutable access, so you cannot mutate an existing `Shared[T]` to point back to itself",
-          "`Shared[T]` is limited to primitive integers",
-          "`Shared[T]` automatically expires after 1 second"
-        ],
-        answerIndex: 1,
-        explanation:
-          "Without interior mutability inside `Shared[T]`, reference graphs are acyclic by construction; for cyclic graphs, use `Pool[T]` + `Handle[T]`."
-      },
-      {
-        question: "What is the size and copyability of `Handle[T]`?",
-        options: [
-          "24 bytes, move-only",
-          "8 bytes `(idx: UInt32, gen: UInt32)`, `Copy`",
-          "16 bytes, non-escapable second-class view",
-          "32 bytes with a mutex header"
-        ],
-        answerIndex: 1,
-        explanation:
-          "`Handle[T]` is a compact 8-byte `Copy` value that can be stored freely in persistent structs, arrays, and other pool nodes."
       }
     ]
   },
@@ -1025,7 +1179,7 @@ window.DEMANTOID_BLOCK3_EN = [
               ],
               [
                 "Second-class views: `StrView`, `Bytes`, `Slice[T]`, `view struct`, `view def`, `.rodata` string literals, `ffi.CStr`",
-                "`Pool[T]`, `Map[K, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T]`, `LruCache[K, V]`, `Shared[T]`"
+                "`Box[T]` / `indirect`, `Pool[T]`, `Map[K, V]`, `Set[T]`, `Deque[T]`, `BinaryHeap[T]`, `LruCache[K, V]`, `Shared[T]`"
               ],
               [
                 "All **9 `no_alloc` stdlib modules**: `std.core.bits`, `std.core.checksum`, `std.core.cpu`, `std.core.endian`, `std.core.mem`, `std.core.mmio`, `std.core.simd`, `std.math.decimal`, `std.sync.thread`",

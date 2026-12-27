@@ -692,6 +692,7 @@ pub enum TypeKind {
     },
     Tuple(Vec<TypeExpr>),
     Optional(Box<TypeExpr>),
+    Indirect(Box<TypeExpr>),
     Any(Box<TypeExpr>),
     Mut(Box<TypeExpr>),
     Sum(Vec<TypeExpr>),

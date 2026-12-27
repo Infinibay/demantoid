@@ -246,15 +246,23 @@ window.DEMANTOID_BLOCK2_EN = [
             rows: [
               ["**Unit `enum`**", "Single compact integer tag (`i8` / `i32`)", "Zero payload overhead; fits in a single CPU register and lowers to jump tables."],
               ["**Payload `enum`**", "Discriminant tag + max-variant aligned union payload", "Size is `tag + padding + max(sizeof(variant))` — never the sum of all variants and zero heap boxing."],
-              ["**`Option[T]` (`T?`)**", "Niche-optimized when `T` has invalid bit patterns (e.g., `Bool`, non-null refs/tags), else unboxed `{ i8, T }`", "Zero extra tag byte for niche-eligible types; stack/register friendly with zero GC pointers."],
+              ["**`Option[T]` (`T?`)**", "Niche-optimized when `T` has invalid bit patterns (`Bool`, 8 B `Box[T]?` with `null = None`, 8 B `Handle[T]?` with `gen == 0`, non-null tags), else unboxed `{ i8, T }`", "Zero extra tag byte for niche-eligible types (`Box[T]?`, `Handle[T]?`, `Bool?`); stack/register friendly with zero GC pointers."],
               ["**`Result[T, E]`**", "Overlapping union `{ i8, union(T, E) }`", "`Ok(T)` and `Err(E)` share the same payload storage instead of allocating `sizeof(T) + sizeof(E)`."]
             ]
           },
           {
             type: "callout",
             kind: "info",
-            title: "Zero-allocation polymorphism, recursive enums & `impl` methods",
-            text: "When the set of variants is known at compile time (AST nodes, UI widgets, protocol frames), a payload `enum` paired with `impl Trait for MyEnum via variants` ([Ch. 2.5](#guide/generics-traits-extend)) gives you polymorphic dispatch with **zero heap allocation and zero vtable indirection**. Enums can also have their own `impl MyEnum` blocks, and when a variant needs several fields, wrapping a named `struct` inside the variant (e.g., `Shipped(ShipmentInfo)`) is idiomatic. What if you try to write a recursive enum like `enum Expr = Lit(Int64) | Add(Expr, Expr)`? Because enums are stored inline without boxing, that has infinite size and is a compile error — represent recursive trees/ASTs with `Pool[Expr]` + `Handle[Expr]` ([Ch. 3.3](#guide/regions-and-pools)) or indices into an `Array[Expr]`."
+            title: "Zero-allocation polymorphism, recursive enums (`indirect enum`) & `impl` methods",
+            text: "When the set of variants is known at compile time (AST nodes, UI widgets, protocol frames), a payload `enum` paired with `impl Trait for MyEnum via variants` ([Ch. 2.5](#guide/generics-traits-extend)) gives you polymorphic dispatch with **zero heap allocation and zero vtable indirection**. Enums can also have their own `impl MyEnum` blocks, and when a variant needs several fields, wrapping a named `struct` inside the variant (e.g., `Shipped(ShipmentInfo)`) is idiomatic. What if you need a **recursive enum** like an AST (`Lit(Int64) | Add(Expr, Expr)`)? Without indirection it has infinite size and `dm check` rejects it with **`T0025`**: simply add the **`indirect enum Expr = ...`** modifier (which automatically heap-boxes recursive payloads via `Box[T]` with single ownership and recursive `Drop` — no `Pool[T]` needed). Reserve `Pool[T]` + `Handle[T]?` for graphs, shared targets, and parent pointers ([Ch. 3.3](#guide/regions-and-pools))."
+          },
+          {
+            type: "code",
+            lang: "dm",
+            doctest: true,
+            title: "indirect_ast_expr.dm — Owned recursive AST with `indirect enum` (Layer 1, zero Pool)",
+            code: "module IndirectAstExpr\n\n# `indirect enum` automatically adds `Box[T]` indirection to recursive payloads (0 Pool, 0 <'a>)\nindirect enum Expr =\n  | Lit(Int64)\n  | Add(Expr, Expr)\n  | Mul(Expr, Expr)\n\ndef eval(e: Expr) -> Int64\n  match e\n  when Expr::Lit(n)    then n\n  when Expr::Add(a, b) then eval(a) + eval(b)\n  when Expr::Mul(a, b) then eval(a) * eval(b)\n  end\nend\n\ndef main -> Int64\n  tree = Expr::Add(Expr::Lit(2), Expr::Mul(Expr::Lit(3), Expr::Lit(4)))\n  assert eval(tree) == 14\n  puts \"eval(2 + 3 * 4) = #{eval(tree)}\"\n  0\nend",
+            caption: "Each subtree has a single owner and is freed recursively when leaving `main` (full `indirect` & `Box[T]` guide in [Ch. 3.3](#guide/regions-and-pools))."
           }
         ]
       },

@@ -526,8 +526,44 @@ impl LlvmCodegen {
     pub(crate) fn emit_binop_with_flags(&mut self, op: BinOp, lv: Val, rv: Val, nsw: bool, nuw: bool) -> Val {
         // Option == Option / Option != Option
         if matches!(op, BinOp::Eq | BinOp::Ne) {
+            if let (CgTy::DmHandle(_), CgTy::DmHandle(_)) = (&lv.ty, &rv.ty) {
+                let l_idx_p = self.fresh_tmp();
+                let r_idx_p = self.fresh_tmp();
+                let l_gen_p = self.fresh_tmp();
+                let r_gen_p = self.fresh_tmp();
+                let l_idx = self.fresh_tmp();
+                let r_idx = self.fresh_tmp();
+                let l_gen = self.fresh_tmp();
+                let r_gen = self.fresh_tmp();
+                let eq_idx = self.fresh_tmp();
+                let eq_gen = self.fresh_tmp();
+                let both_eq = self.fresh_tmp();
+                writeln!(self.body_ir, "  {l_idx_p} = getelementptr inbounds nuw %DmHandle, ptr {}, i32 0, i32 0", lv.reg).unwrap();
+                writeln!(self.body_ir, "  {r_idx_p} = getelementptr inbounds nuw %DmHandle, ptr {}, i32 0, i32 0", rv.reg).unwrap();
+                writeln!(self.body_ir, "  {l_gen_p} = getelementptr inbounds nuw %DmHandle, ptr {}, i32 0, i32 1", lv.reg).unwrap();
+                writeln!(self.body_ir, "  {r_gen_p} = getelementptr inbounds nuw %DmHandle, ptr {}, i32 0, i32 1", rv.reg).unwrap();
+                writeln!(self.body_ir, "  {l_idx} = load i32, ptr {l_idx_p}").unwrap();
+                writeln!(self.body_ir, "  {r_idx} = load i32, ptr {r_idx_p}").unwrap();
+                writeln!(self.body_ir, "  {l_gen} = load i32, ptr {l_gen_p}").unwrap();
+                writeln!(self.body_ir, "  {r_gen} = load i32, ptr {r_gen_p}").unwrap();
+                writeln!(self.body_ir, "  {eq_idx} = icmp eq i32 {l_idx}, {r_idx}").unwrap();
+                writeln!(self.body_ir, "  {eq_gen} = icmp eq i32 {l_gen}, {r_gen}").unwrap();
+                writeln!(self.body_ir, "  {both_eq} = and i1 {eq_idx}, {eq_gen}").unwrap();
+                if op == BinOp::Eq {
+                    return Val { reg: both_eq, ty: CgTy::I1 };
+                } else {
+                    let ne = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {ne} = xor i1 {both_eq}, true").unwrap();
+                    return Val { reg: ne, ty: CgTy::I1 };
+                }
+            }
+            if let (CgTy::Box(li), CgTy::Box(ri)) = (lv.ty.clone(), rv.ty.clone()) {
+                let lu = self.emit_unbox_borrow(&lv, &li);
+                let ru = self.emit_unbox_borrow(&rv, &ri);
+                return self.emit_binop_with_flags(op, lu, ru, nsw, nuw);
+            }
             if let (CgTy::Option(li), CgTy::Option(ri)) = (lv.ty.clone(), rv.ty.clone()) {
-                if lv.ty.is_niche_option() && lv.ty == rv.ty {
+                if (lv.ty.is_niche_option_bool() || lv.ty.is_niche_option_enum()) && lv.ty == rv.ty {
                     let lt = lv.ty.llvm_name(self.opts.target);
                     let pred = if op == BinOp::Eq { "eq" } else { "ne" };
                     let t = self.fresh_tmp();

@@ -321,6 +321,8 @@ pub(crate) struct LlvmCodegen {
     pub(crate) mock_clone_fns: HashMap<String, String>,
     pub(crate) mock_drop_fns: HashMap<String, String>,
     pub(crate) shared_drop_fns: HashMap<String, String>,
+    pub(crate) box_drop_fns: HashMap<String, String>,
+    pub(crate) box_clone_fns: HashMap<String, String>,
     pub(crate) mock_eq_fns: HashMap<String, String>,
     pub(crate) errors: Vec<Diagnostic>,
 }
@@ -513,6 +515,8 @@ impl LlvmCodegen {
             mock_clone_fns: HashMap::new(),
             mock_drop_fns: HashMap::new(),
             shared_drop_fns: HashMap::new(),
+            box_drop_fns: HashMap::new(),
+            box_clone_fns: HashMap::new(),
             mock_eq_fns: HashMap::new(),
             errors: Vec::new(),
         }
@@ -729,6 +733,7 @@ impl LlvmCodegen {
         writeln!(full, "%DmArray = type {{ ptr, {sz}, {sz}, {sz} }}").unwrap();
         writeln!(full, "%DmPool = type {{ ptr, {sz}, {sz}, {sz}, {sz} }}").unwrap();
         writeln!(full, "%DmHandle = type {{ i32, i32 }}").unwrap();
+        writeln!(full, "%DmPoolCursor = type {{ ptr, %DmHandle }}").unwrap();
         writeln!(full).unwrap();
 
         // Struct type declarations

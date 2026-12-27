@@ -429,6 +429,7 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
             format!("({})", inner.join(", "))
         }
         TypeKind::Optional(inner) => format!("{}?", format_type_expr(inner)),
+        TypeKind::Indirect(inner) => format!("indirect {}", format_type_expr(inner)),
         TypeKind::Any(inner) => format!("any {}", format_type_expr(inner)),
         TypeKind::Mut(inner) => format!("mut {}", format_type_expr(inner)),
         TypeKind::Sum(parts) => parts
@@ -689,7 +690,9 @@ fn slice_span(source: &str, span: Span) -> Option<&str> {
 fn type_head_name(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeKind::Named { path, .. } => path.last().cloned().unwrap_or_default(),
-        TypeKind::Any(i) | TypeKind::Mut(i) | TypeKind::Optional(i) => type_head_name(i),
+        TypeKind::Any(i) | TypeKind::Mut(i) | TypeKind::Optional(i) | TypeKind::Indirect(i) => {
+            type_head_name(i)
+        }
         _ => String::new(),
     }
 }

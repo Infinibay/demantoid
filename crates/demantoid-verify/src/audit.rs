@@ -124,7 +124,10 @@ fn type_expr_has_raw_ptr(ty: &TypeExpr) -> bool {
                 TypeArg::ConstExpr(_) => false,
             })
         }
-        TypeKind::Optional(inner) | TypeKind::Any(inner) | TypeKind::Mut(inner) => {
+        TypeKind::Optional(inner)
+        | TypeKind::Indirect(inner)
+        | TypeKind::Any(inner)
+        | TypeKind::Mut(inner) => {
             type_expr_has_raw_ptr(inner)
         }
         TypeKind::Tuple(elems) | TypeKind::Sum(elems) => elems.iter().any(type_expr_has_raw_ptr),

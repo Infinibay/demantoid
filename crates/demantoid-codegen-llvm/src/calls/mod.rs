@@ -559,8 +559,7 @@ impl LlvmCodegen {
                             let prev_exp = fctx.expected_ty.replace(fty.clone());
                             let av = self.emit_expr(&a.value, fctx);
                             fctx.expected_ty = prev_exp;
-                            let cv = self.coerce_val(av, fty);
-                            let cv = self.materialize_owned_sink(&a.value, cv, fctx);
+                            let cv = self.coerce_and_materialize_sink(&a.value, av, fty, fctx);
                             let fptr = self.emit_byte_offset_gep(&out.reg, foff);
                             self.store_into_ptr(&fptr, &cv);
                         }
@@ -597,15 +596,14 @@ impl LlvmCodegen {
                     }
                 };
                 fctx.expected_ty = prev_exp;
-                let inner_val = if let Some(ti) = target_inner {
-                    self.coerce_val(v, &ti)
+                let inner_val = if let Some(a0) = args.first() {
+                    if let Some(ti) = target_inner {
+                        self.coerce_and_materialize_sink(&a0.value, v, &ti, fctx)
+                    } else {
+                        self.materialize_owned_sink(&a0.value, v, fctx)
+                    }
                 } else {
                     v
-                };
-                let inner_val = if let Some(a0) = args.first() {
-                    self.materialize_owned_sink(&a0.value, inner_val, fctx)
-                } else {
-                    inner_val
                 };
                 return self.make_some(inner_val);
             }

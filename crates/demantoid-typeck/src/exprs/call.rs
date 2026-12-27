@@ -392,6 +392,39 @@ impl Checker {
             }
         }
 
+        // Check `no_alloc` on enum variant constructors containing `indirect` / `Box[T]` fields.
+        if self.no_alloc {
+            if let ExprKind::Path { base, member } = &callee.kind {
+                if let ExprKind::Ident(ename) = &base.kind {
+                    if let Some(ftys) = self.enum_variants.get(&(ename.clone(), member.clone())).cloned() {
+                        for (i, fty) in ftys.iter().enumerate() {
+                            let is_boxed_alloc = match fty.base_ty() {
+                                Ty::Box(_) => true,
+                                Ty::Option(inner) if matches!(inner.base_ty(), Ty::Box(_)) => args
+                                    .get(i)
+                                    .is_some_and(|a| !Self::is_nil_expr(&a.value)),
+                                _ => false,
+                            };
+                            if is_boxed_alloc {
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "`{ename}::{member}` allocates an `indirect`/`Box` payload on the heap, which is forbidden in a `no_alloc` module"
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("N0001")
+                                    .with_label("heap allocation via `indirect`/`Box` forbidden in `no_alloc`")
+                                    .with_help("use stack/fixed-capacity types (`FixedArray[T, N]`) or remove `no_alloc`"),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Enforce MVS linear ownership for custom-`Drop` structs placed into struct
         // literals (`Holder.new(a: a)`) or `Some`/`Ok`/`Err`:
         // moving a local marks it moved (so subsequent use is a compile error), while
@@ -407,6 +440,8 @@ impl Checker {
             ),
             ExprKind::FieldAccess { base, field, .. } if field == "new" => {
                 matches!(Self::extract_root_ident(base), Some("Shared"))
+                    || (matches!(Self::extract_root_ident(base), Some("Box"))
+                        && !self.structs.contains_key("Box"))
             }
             _ => false,
         };
@@ -799,18 +834,54 @@ impl Checker {
                     Self::propagate_unnarrowings(env, &inner);
                     locked_block_ret_ty = Some(blk_ret);
                 } else {
+                    // Check `pool.each_mut do |h, mut node| ... end` and `pool.with_pair!(a, b) do |mut na, mut nb| ... end`
+                    let pool_blk_info: Option<(String, Ty)> =
+                        if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                            if matches!(field.as_str(), "each_mut" | "with_pair!") {
+                                let (rty, _) = self.check_expr(base, env, ctx);
+                                if let Ty::Pool(elem) = rty.base_ty() {
+                                    Some((field.clone(), (**elem).clone()))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                     let mut inner = env.clone();
-                    for p in &blk.params {
-                        inner.insert(p.clone(), VarInfo::new(Ty::Unknown, Origin::Param));
+                    if let Some((ref method_name, ref elem_ty)) = pool_blk_info {
+                        if method_name == "each_mut" {
+                            if let Some(p0) = blk.params.first() {
+                                inner.insert(
+                                    p0.clone(),
+                                    VarInfo::new(Ty::Handle(Box::new(elem_ty.clone())), Origin::StaticLit),
+                                );
+                            }
+                            if let Some(p1) = blk.params.get(1) {
+                                inner.insert(p1.clone(), VarInfo::new(elem_ty.clone(), Origin::LocalOwned));
+                            }
+                        } else {
+                            for p in &blk.params {
+                                inner.insert(p.clone(), VarInfo::new(elem_ty.clone(), Origin::LocalOwned));
+                            }
+                        }
+                    } else {
+                        for p in &blk.params {
+                            inner.insert(p.clone(), VarInfo::new(Ty::Unknown, Origin::Param));
+                        }
                     }
                     let blk_ctx = FnCtx {
-                        in_loop: true,
+                        in_loop: pool_blk_info.as_ref().is_none_or(|(m, _)| m == "each_mut"),
                         ..ctx.clone()
                     };
                     for s in &blk.body {
                         self.check_stmt(s, &mut inner, &blk_ctx, false);
                     }
-                    self.check_loop_moved_outer_vars(env, &inner, &blk.body);
+                    if blk_ctx.in_loop {
+                        self.check_loop_moved_outer_vars(env, &inner, &blk.body);
+                    }
                     Self::propagate_moves(env, &inner);
                     Self::propagate_unnarrowings(env, &inner);
                 }
@@ -918,6 +989,34 @@ impl Checker {
                         }
                     } else {
                         Ty::Shared(Box::new(first_arg_ty))
+                    }
+                } else if field == "new"
+                    && matches!(Self::extract_root_ident(base), Some("Box"))
+                    && !self.structs.contains_key("Box")
+                {
+                    if first_arg_ty.contains_view() {
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`Box.new` cannot store borrowed view type `{}` on the heap",
+                                    first_arg_ty.display_name()
+                                ),
+                                span,
+                            )
+                            .with_code("M0005")
+                            .with_label("view type cannot escape into `Box[T]`")
+                            .with_help("convert views to owned values (e.g., `.to_string`) before wrapping in `Box.new`"),
+                        );
+                    }
+                    let explicit = self.resolve_constructor_type(base, field);
+                    if let Some(Ty::Box(inner)) = explicit {
+                        if !matches!(inner.as_ref(), Ty::Unknown) {
+                            Ty::Box(inner)
+                        } else {
+                            Ty::Box(Box::new(first_arg_ty))
+                        }
+                    } else {
+                        Ty::Box(Box::new(first_arg_ty))
                     }
                 } else {
                 let ctor_ty = if !matches!(callee_ty, Ty::Unknown) {
@@ -1071,6 +1170,24 @@ impl Checker {
         }
         };
 
+        // Invalidate any live `PoolCursor`s derived from a `Pool` that is mutated by this call!
+        for (mroot, mspan) in &mut_roots {
+            Self::invalidate_pool_cursors(mroot, *mspan, env);
+        }
+        for (troot, tspan) in &take_roots {
+            Self::invalidate_pool_cursors(troot, *tspan, env);
+        }
+        if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+            if matches!(
+                field.as_str(),
+                "insert!" | "remove!" | "take!" | "each_mut" | "with_pair!"
+            ) {
+                if let Some(proot) = Self::extract_root_key(base) {
+                    Self::invalidate_pool_cursors(&proot, span, env);
+                }
+            }
+        }
+
         let res_origin = if ret_ty.is_copy() && !ret_ty.is_view() {
             Origin::StaticLit
         } else if ret_ty.is_view() || matches!(ret_ty, Ty::Unknown) {
@@ -1105,6 +1222,29 @@ impl Checker {
                 );
             }
             if let Some(expected) = st.field_map.get(fname) {
+                if self.no_alloc {
+                    let is_boxed_alloc = match expected.base_ty() {
+                        Ty::Box(_) => true,
+                        Ty::Option(inner) if matches!(inner.base_ty(), Ty::Box(_)) => {
+                            !Self::is_nil_expr(&arg.value)
+                        }
+                        _ => false,
+                    };
+                    if is_boxed_alloc {
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "initializing `indirect`/`Box` field `{fname}` in `{}` allocates on the heap, which is forbidden in a `no_alloc` module",
+                                    st.name
+                                ),
+                                arg.span,
+                            )
+                            .with_code("N0001")
+                            .with_label("heap allocation via `indirect`/`Box` forbidden in `no_alloc`")
+                            .with_help("use stack/fixed-capacity types or remove `no_alloc`"),
+                        );
+                    }
+                }
                 if !arg_ty.can_coerce_to(expected) {
                     self.errors.push(Self::type_mismatch_diag(
                         format!(

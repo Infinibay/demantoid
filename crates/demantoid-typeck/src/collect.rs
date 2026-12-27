@@ -365,7 +365,9 @@ impl Checker {
             | Ty::Array(inner)
             | Ty::FixedArray(inner, _)
             | Ty::Pool(inner)
+            | Ty::PoolCursor(inner)
             | Ty::Shared(inner)
+            | Ty::Box(inner)
             | Ty::Handle(inner)
             | Ty::GpuSlice(inner) => Self::ty_contains_raw_ffi_ptr(inner),
             Ty::Result(ok, err) | Ty::Map(ok, err) => {
@@ -430,9 +432,10 @@ impl Checker {
     pub(crate) fn type_name(&self, ty: &TypeExpr) -> String {
         match &ty.kind {
             TypeKind::Named { path, .. } => path.last().cloned().unwrap_or_default(),
-            TypeKind::Any(inner) | TypeKind::Mut(inner) | TypeKind::Optional(inner) => {
-                self.type_name(inner)
-            }
+            TypeKind::Any(inner)
+            | TypeKind::Mut(inner)
+            | TypeKind::Optional(inner)
+            | TypeKind::Indirect(inner) => self.type_name(inner),
             _ => String::new(),
         }
     }
@@ -576,6 +579,16 @@ impl Checker {
                             .unwrap_or(Ty::Unknown);
                         Ty::Pool(Box::new(inner))
                     }
+                    "PoolCursor" => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Ty::PoolCursor(Box::new(inner))
+                    }
                     "Shared" => {
                         let inner = args
                             .first()
@@ -585,6 +598,16 @@ impl Checker {
                             })
                             .unwrap_or(Ty::Unknown);
                         Ty::Shared(Box::new(inner))
+                    }
+                    "Box" if !self.structs.contains_key("Box") => {
+                        let inner = args
+                            .first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        Ty::Box(Box::new(inner))
                     }
                     "Handle" => {
                         let inner = args
@@ -651,6 +674,7 @@ impl Checker {
                 Ty::Tuple(elems.iter().map(|t| self.resolve_type(t)).collect())
             }
             TypeKind::Optional(inner) => Ty::Option(Box::new(self.resolve_type(inner))),
+            TypeKind::Indirect(inner) => Ty::Box(Box::new(self.resolve_type(inner))),
             TypeKind::Any(inner) => Ty::AnyTrait(self.type_name(inner)),
             TypeKind::Mut(inner) => self.resolve_type(inner),
             TypeKind::Sum(parts) => Ty::Trait(

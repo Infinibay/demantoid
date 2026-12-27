@@ -45,7 +45,7 @@ window.DEMANTOID_BLOCK0_ES = [
               ],
               [
                 "**2. Memoria MVS Determinista en 5 Capas (Cero GC, Cero `<'a>`)**",
-                "Valores propios y `mut`/`take`/`uses(@campo)` exclusivos (Capa 1), vistas de 2ª clase en stack `StrView`/`Bytes`/`view struct` (Capa 2), arenas léxicas `region do |arena|` (Capa 3), `Pool[T]`/`Handle[T]` generacionales sin ciclos (Capa 4), hilos estructurados `task_scope` (Capa 5), RAII LIFO (`Drop`/`defer`) y modo `no_alloc`.",
+                "Valores propios, `Box[T]`/`indirect` para árboles recursivos y `mut`/`take`/`uses(@campo)` exclusivos (Capa 1), vistas de 2ª clase en stack `StrView`/`Bytes`/`view struct`/`PoolCursor[T]` (Capa 2), arenas léxicas `region do |arena|` (Capa 3), `Pool[T]`/`Handle[T]?` generacionales sin ciclos (Capa 4), hilos estructurados `task_scope` (Capa 5), RAII LIFO (`Drop`/`defer`) y modo `no_alloc`.",
                 "[Cap. 3.1](#guide/mvs-ownership-raii) – [Cap. 3.4](#guide/no-alloc-and-dme)"
               ],
               [
@@ -98,7 +98,7 @@ window.DEMANTOID_BLOCK0_ES = [
                 "Propiedad afín + lifetimes explícitos (`<'a>`) + borrow checker.",
                 "Herramientas externas (Kani, Verus, Prusti, Creusot) con toolchains separados.",
                 "Alta expresividad, fricción inicial notable con lifetimes, structs auto-referenciales y `Pin`.",
-                "Rust cuenta con un ecosistema masivo de crates y tooling async maduro; Demantoid cambia referencias almacenadas en structs por cero `<'a>` y `Pool[T]`/`Handle[T]`."
+                "Rust cuenta con un ecosistema masivo de crates y tooling async maduro; Demantoid cambia referencias almacenadas en structs por cero `<'a>`, `indirect`/`Box[T]` para árboles propios y `Pool[T]`/`Handle[T]?` para grafos."
               ],
               [
                 "**Go**",
@@ -134,7 +134,7 @@ window.DEMANTOID_BLOCK0_ES = [
             type: "callout",
             kind: "tip",
             title: "El compromiso arquitectónico clave de MVS",
-            text: "Demantoid prohíbe deliberadamente almacenar referencias prestadas (`StrView`, `Bytes`, `view struct`) dentro de `struct`s regulares almacenables en heap. Esa única regla elimina las anotaciones de lifetime `<'a>` de todo el lenguaje. Cuando necesitas grafos, árboles DOM o listas doblemente enlazadas, usas la Capa 4 (`Pool[T]` + `Handle[T]`), que es amigable con la caché y libre de ciclos — consulta el [Cap. 3.3](#guide/regions-and-pools)."
+            text: "Demantoid prohíbe deliberadamente almacenar referencias prestadas (`StrView`, `Bytes`, `view struct`, `PoolCursor[T]`) dentro de `struct`s regulares almacenables en heap. Esa única regla elimina las anotaciones de lifetime `<'a>` de todo el lenguaje. Para árboles recursivos propios (ASTs, listas) usa `indirect` / `Box[T]` en Capa 1; y para grafos, objetivos compartidos o árboles con puntero al padre usa Capa 4 (`Pool[T]` + `Handle[T]?` + `pool.at(h)`), amigable con la caché y libre de ciclos — consulta el [Cap. 3.3](#guide/regions-and-pools)."
           },
           {
             type: "callout",
@@ -553,10 +553,10 @@ window.DEMANTOID_BLOCK0_ES = [
             tabs: [
               {
                 label: "Desde Rust",
-                intro: "Conservas abstracciones de costo cero, RAII, ADTs y mutabilidad exclusiva — pero eliminas `<'a>`, `Rc<RefCell<T>>` y `Pin`. Usa `mut`/`take` para propiedad, `Pool[T]`/`Handle[T]` para grafos, `try` prefijo en lugar de `?` posfijo y `0...n` para rangos semiabiertos.",
+                intro: "Conservas abstracciones de costo cero, RAII, ADTs y mutabilidad exclusiva — pero eliminas `<'a>`, `Rc<RefCell<T>>` y `Pin`. Usa `mut`/`take` para propiedad, `indirect`/`Box[T]` para árboles propios, `Pool[T]`/`Handle[T]?` + `pool.at(h)` para grafos, `try` prefijo en lugar de `?` posfijo y `0...n` para rangos semiabiertos.",
                 lang: "dm",
                 title: "Instintos de Rust -> Demantoid idiomático",
-                code: "# Rust:  fn deposit(acc: &mut Account, amt: u64) -> Result<u64, Err>\n# Demantoid: `mut` explícito en parámetro Y llamada; sin `&mut` ni `<'a>`\ndef deposit!(mut acc: Account, amt: UInt64) -> Result[UInt64, StrView]\n  next_bal = acc.balance.checked_add(amt) or return Err(\"overflow\")\n  acc.balance = next_bal\n  Ok(next_bal)\nend\n\n# Rust:  let v = parse(s)?;   // ? posfijo\n# Demantoid: `try` prefijo (`?` es estricto para predicados como `empty?`)\ndef load_total(raw: StrView, mut acc: Account) -> Result[UInt64, StrView]\n  amt = try raw.trim.parse_u64.map_err(|_| \"bad int\")\n  try deposit!(mut acc, amt)\nend\n\n# Rust:  Rc<RefCell<Node>> o índices en Arena para grafos/árboles\n# Demantoid: Capa 4 Pool[T] + Handle[T] generacional (sin ciclos ni lifetimes)\n#   pool = Pool[Node].new\n#   h    = pool.insert!(node)\n#   if pool.contains?(h) then pool[h] end   # acceso O(1) validado por generación\n\n# Rust:  for i in 0..n   (exclusivo)\n# Demantoid: `0...n` es exclusivo [0, n); `0..n` es inclusivo [0, n]\ndef sum_prefix(xs: Array[Int64]) -> Int64\n  mut total = 0\n  for i in 0...xs.size\n    total += xs[i]\n  end\n  total\nend"
+                code: "# Rust:  fn deposit(acc: &mut Account, amt: u64) -> Result<u64, Err>\n# Demantoid: `mut` explícito en parámetro Y llamada; sin `&mut` ni `<'a>`\ndef deposit!(mut acc: Account, amt: UInt64) -> Result[UInt64, StrView]\n  next_bal = acc.balance.checked_add(amt) or return Err(\"overflow\")\n  acc.balance = next_bal\n  Ok(next_bal)\nend\n\n# Rust:  let v = parse(s)?;   // ? posfijo\n# Demantoid: `try` prefijo (`?` es estricto para predicados como `empty?`)\ndef load_total(raw: StrView, mut acc: Account) -> Result[UInt64, StrView]\n  amt = try raw.trim.parse_u64.map_err(|_| \"bad int\")\n  try deposit!(mut acc, amt)\nend\n\n# Rust:  enum Expr { Lit(i64), Add(Box<Expr>, Box<Expr>) }  (árbol propio)\n# Demantoid: `indirect enum` (Capa 1, dueño único, 0 Pool, RAII recursivo)\n#   indirect enum Expr = | Lit(Int64) | Add(Expr, Expr)\n\n# Rust:  Rc<RefCell<Node>> o índices en Arena para grafos / punteros al padre\n# Demantoid: Capa 4 Pool[T] + Handle[T]? (8 B niche) + cursor `pool.at(h)`\n#   pool = Pool[Node].new\n#   h    = pool.insert!(node)\n#   if cur = pool.at(h) then cur.parent?.name ?? \"root\" end\n\n# Rust:  for i in 0..n   (exclusivo)\n# Demantoid: `0...n` es exclusivo [0, n); `0..n` es inclusivo [0, n]\ndef sum_prefix(xs: Array[Int64]) -> Int64\n  mut total = 0\n  for i in 0...xs.size\n    total += xs[i]\n  end\n  total\nend"
               },
               {
                 label: "Desde Go",
@@ -602,7 +602,8 @@ window.DEMANTOID_BLOCK0_ES = [
               ["Coalescencia nula", "`a ?? b` (TS) / `.unwrap_or_else` (Rust)", "`opt ?? fallback` y `opt ??= init`", "[Cap. 2.3](#guide/error-handling)"],
               ["Slice vs String propio", "`&str` vs `String` (Rust) / `string_view`", "`StrView` (2ª clase) vs `String` (COW+SSO)", "[Cap. 2.4](#guide/strings-and-views)"],
               ["Rango semiabierto", "`0..n` (Rust) / `for (i=0; i<n; i++)`", "`0...n` (¡`0..n` es **inclusivo**!)", "[Cap. 1.2](#guide/control-flow-and-matching)"],
-              ["Grafos / punteros padre", "`Rc<RefCell<T>>` / `shared_ptr`", "`Pool[T]` + `Handle[T]` (generacional)", "[Cap. 3.3](#guide/regions-and-pools)"],
+              ["Árboles recursivos / ASTs", "`Box<T>` (Rust) / `unique_ptr<T>` (C++)", "`indirect enum` / `indirect Node?` / `Box[T]`", "[Cap. 3.3](#guide/regions-and-pools)"],
+              ["Grafos / punteros padre", "`Rc<RefCell<T>>` / `shared_ptr`", "`Pool[T]` + `Handle[T]?` + `pool.at(h)`", "[Cap. 3.3](#guide/regions-and-pools)"],
               ["Limpieza al salir", "`defer` (Go) / `Drop` (Rust/C++)", "Ambos: `defer ... end` e `impl Drop` (LIFO)", "[Cap. 3.1](#guide/mvs-ownership-raii)"],
               ["Aislamiento unsafe / FFI", "`unsafe { ... }` / `extern \"C\"`", "`extern_spec` + `trusted(reason: \"...\")` + `dm audit`", "[Cap. 4.4](#guide/c-ffi-and-audit)"]
             ]

@@ -41,7 +41,9 @@ pub(crate) enum CgTy {
     DmRegion,
     DmArray(Box<CgTy>),
     DmPool(Box<CgTy>),
+    PoolCursor(Box<CgTy>),
     DmShared(Box<CgTy>),
+    Box(Box<CgTy>),
     DmHandle(Box<CgTy>),
     FixedArray(Box<CgTy>, usize),
     Struct(String),
@@ -70,6 +72,7 @@ impl CgTy {
             | CgTy::GpuSlice(_)
             | CgTy::DmArray(_)
             | CgTy::DmPool(_)
+            | CgTy::PoolCursor(_)
             | CgTy::DmHandle(_)
             | CgTy::FixedArray(_, _)
             | CgTy::Struct(_)
@@ -77,7 +80,7 @@ impl CgTy {
             | CgTy::Result(_, _)
             | CgTy::Tuple(_)
             | CgTy::TaskHandle(_) => true,
-            CgTy::Option(inner) => !matches!(inner.as_ref(), CgTy::I1 | CgTy::Enum(_)),
+            CgTy::Option(inner) => !matches!(inner.as_ref(), CgTy::I1 | CgTy::Enum(_) | CgTy::Box(_)),
             _ => false,
         }
     }
@@ -90,8 +93,24 @@ impl CgTy {
         matches!(self, CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)))
     }
 
+    pub(crate) fn is_niche_option_box(&self) -> bool {
+        matches!(self, CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Box(_)))
+    }
+
+    pub(crate) fn is_niche_option_handle(&self) -> bool {
+        matches!(self, CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::DmHandle(_)))
+    }
+
+    pub(crate) fn is_niche_option_cursor(&self) -> bool {
+        matches!(self, CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)))
+    }
+
     pub(crate) fn is_niche_option(&self) -> bool {
-        self.is_niche_option_bool() || self.is_niche_option_enum()
+        self.is_niche_option_bool()
+            || self.is_niche_option_enum()
+            || self.is_niche_option_box()
+            || self.is_niche_option_handle()
+            || self.is_niche_option_cursor()
     }
 
     pub(crate) fn result_union_layout(
@@ -218,15 +237,19 @@ impl CgTy {
             CgTy::RawPtr | CgTy::TaskScope | CgTy::Fn { .. } => "ptr".to_string(),
             CgTy::DmString => "%DmString".to_string(),
             CgTy::DmStr | CgTy::DmBytes | CgTy::GpuSlice(_) => "%DmStr".to_string(),
-            CgTy::DmRegion | CgTy::DmShared(_) => "ptr".to_string(),
+            CgTy::DmRegion | CgTy::DmShared(_) | CgTy::Box(_) => "ptr".to_string(),
             CgTy::DmArray(_) => "%DmArray".to_string(),
             CgTy::DmPool(_) => "%DmPool".to_string(),
+            CgTy::PoolCursor(_) => "%DmPoolCursor".to_string(),
             CgTy::DmHandle(_) => "%DmHandle".to_string(),
             CgTy::FixedArray(elem, n) => format!("[{n} x {}]", elem.llvm_slot_name(arch)),
             CgTy::Struct(name) => format!("%struct.{name}"),
             CgTy::PayloadEnum(name) => format!("%enum.{name}"),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => "i8".to_string(),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => "i32".to_string(),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Box(_)) => "ptr".to_string(),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::DmHandle(_)) => "%DmHandle".to_string(),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)) => "%DmPoolCursor".to_string(),
             CgTy::Option(inner) => format!("{{ i8, {} }}", inner.llvm_slot_name(arch)),
             CgTy::Result(ok, err) => format!("%res.{}__{}", ok.mangle(), err.mangle()),
             CgTy::Tuple(elems) => {
@@ -271,12 +294,14 @@ impl CgTy {
             | CgTy::Fn { .. }
             | CgTy::DmRegion
             | CgTy::DmShared(_)
+            | CgTy::Box(_)
             | CgTy::DmString
             | CgTy::DmStr
             | CgTy::DmBytes
             | CgTy::GpuSlice(_)
             | CgTy::DmArray(_)
             | CgTy::DmPool(_)
+            | CgTy::PoolCursor(_)
             | CgTy::TaskScope
             | CgTy::TaskHandle(_) => p,
             CgTy::DmHandle(_) => 4,
@@ -285,6 +310,9 @@ impl CgTy {
             CgTy::PayloadEnum(name) => payload_enums.get(name).map(|e| e.total_align).unwrap_or(4),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => 4,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Box(_)) => p,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::DmHandle(_)) => 4,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)) => p,
             CgTy::Option(inner) => inner.align_of(arch, structs, payload_enums).max(1),
             CgTy::Result(ok, err) => {
                 Self::result_union_layout(ok, err, arch, structs, payload_enums).1
@@ -310,6 +338,9 @@ impl CgTy {
             CgTy::PayloadEnum(name) => payload_enums.get(name).map(|e| e.llvm_align).unwrap_or(1),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => 4,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Box(_)) => arch.ptr_bytes(),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::DmHandle(_)) => 4,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)) => arch.ptr_bytes(),
             CgTy::Option(inner) => inner.llvm_align_of(arch, structs, payload_enums).max(1),
             CgTy::Result(ok, err) => {
                 Self::result_union_layout(ok, err, arch, structs, payload_enums).4
@@ -357,18 +388,22 @@ impl CgTy {
                     elem.byte_size(arch, structs, payload_enums) * n
                 }
             }
-            CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::DmShared(_) | CgTy::TaskScope => p,
+            CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::DmShared(_) | CgTy::Box(_) | CgTy::TaskScope => p,
             CgTy::TaskHandle(_) => p * 2,
             CgTy::DmString => p * 3,
             CgTy::DmStr | CgTy::DmBytes | CgTy::GpuSlice(_) => p * 2,
             CgTy::DmArray(_) => p * 4,
             CgTy::DmPool(_) => p * 5,
+            CgTy::PoolCursor(_) => p + 8,
             CgTy::DmHandle(_) => 8,
             CgTy::FixedArray(elem, n) => elem.slot_size(arch, structs, payload_enums) * n,
             CgTy::Struct(name) => structs.get(name).map(|s| s.size).unwrap_or(8),
             CgTy::PayloadEnum(name) => payload_enums.get(name).map(|e| e.total_size).unwrap_or(8),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => 4,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Box(_)) => p,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::DmHandle(_)) => 8,
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)) => p + 8,
             CgTy::Option(inner) => {
                 let s = inner.slot_size(arch, structs, payload_enums);
                 let a = inner.align_of(arch, structs, payload_enums).max(1);
@@ -431,7 +466,9 @@ impl CgTy {
             CgTy::DmRegion => "DmRegion".to_string(),
             CgTy::DmArray(t) => format!("Arr_{}", t.mangle()),
             CgTy::DmPool(t) => format!("Pool_{}", t.mangle()),
+            CgTy::PoolCursor(t) => format!("PoolCursor_{}", t.mangle()),
             CgTy::DmShared(t) => format!("Shared_{}", t.mangle()),
+            CgTy::Box(t) => format!("Box_{}", t.mangle()),
             CgTy::DmHandle(t) => format!("Handle_{}", t.mangle()),
             CgTy::FixedArray(t, n) => format!("FA{n}_{}", t.mangle()),
             CgTy::Struct(s) => s.clone(),

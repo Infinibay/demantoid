@@ -22,9 +22,20 @@ impl Parser {
                 self.bump();
                 invariants.push(self.parse_expr()?);
             } else {
+                let field_indirect = self.at_ident("indirect")
+                    && !matches!(self.peek_at(1).kind, TokenKind::Colon);
+                let ind_start = if field_indirect {
+                    Some(self.bump().span)
+                } else {
+                    None
+                };
                 let (fname, fstart) = self.expect_ident("field name")?;
+                let fstart = ind_start.unwrap_or(fstart);
                 self.expect(TokenKind::Colon, "`:`")?;
-                let ty = self.parse_type()?;
+                let mut ty = self.parse_type()?;
+                if field_indirect {
+                    ty = Self::wrap_type_indirect(ty);
+                }
                 let span = fattrs
                     .first()
                     .map_or(fstart, |a| a.span)
@@ -50,12 +61,58 @@ impl Parser {
         })
     }
 
-    pub(crate) fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, ()> {
+    fn wrap_type_indirect(ty: TypeExpr) -> TypeExpr {
+        let span = ty.span;
+        match ty.kind {
+            TypeKind::Indirect(_) => ty,
+            TypeKind::Optional(inner) => TypeExpr {
+                kind: TypeKind::Optional(Box::new(Self::wrap_type_indirect(*inner))),
+                span,
+            },
+            _ => TypeExpr {
+                kind: TypeKind::Indirect(Box::new(ty)),
+                span,
+            },
+        }
+    }
+
+    fn wrap_indirect_if_mentions(ty: TypeExpr, target_name: &str) -> TypeExpr {
+        let span = ty.span;
+        match ty.kind {
+            TypeKind::Indirect(_) => ty,
+            TypeKind::Optional(inner) => TypeExpr {
+                kind: TypeKind::Optional(Box::new(Self::wrap_indirect_if_mentions(*inner, target_name))),
+                span,
+            },
+            TypeKind::Tuple(elems) => TypeExpr {
+                kind: TypeKind::Tuple(
+                    elems
+                        .into_iter()
+                        .map(|e| Self::wrap_indirect_if_mentions(e, target_name))
+                        .collect(),
+                ),
+                span,
+            },
+            TypeKind::Named { ref path, .. } if path.last().is_some_and(|p| p == target_name) => {
+                TypeExpr {
+                    kind: TypeKind::Indirect(Box::new(ty)),
+                    span,
+                }
+            }
+            _ => ty,
+        }
+    }
+
+    pub(crate) fn parse_enum(&mut self, is_pub: bool, is_indirect: bool) -> Result<EnumDecl, ()> {
         self.expect(TokenKind::KwEnum, "`enum`")?;
         let (name, _) = self.expect_ident("enum name")?;
         let generics = self.parse_opt_generic_params()?;
         self.expect(TokenKind::Eq, "`=`")?;
         self.skip_only_newlines();
+        if matches!(self.peek_kind(), TokenKind::Pipe) {
+            self.bump();
+            self.skip_only_newlines();
+        }
 
         let mut variants = Vec::new();
         loop {
@@ -66,7 +123,11 @@ impl Parser {
             if matches!(self.peek_kind(), TokenKind::LParen) {
                 self.bump();
                 while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-                    fields.push(self.parse_type()?);
+                    let mut fty = self.parse_type()?;
+                    if is_indirect {
+                        fty = Self::wrap_indirect_if_mentions(fty, &name);
+                    }
+                    fields.push(fty);
                     if matches!(self.peek_kind(), TokenKind::Comma) {
                         self.bump();
                     } else {
@@ -82,10 +143,13 @@ impl Parser {
                 fields,
                 span,
             });
+            let saved_pos = self.pos;
+            self.skip_only_newlines();
             if matches!(self.peek_kind(), TokenKind::Pipe) {
                 self.bump();
                 self.skip_only_newlines();
             } else {
+                self.pos = saved_pos;
                 break;
             }
         }

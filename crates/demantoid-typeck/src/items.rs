@@ -373,7 +373,10 @@ impl Checker {
                     }
                 }
             }
-            TypeKind::Optional(inner) | TypeKind::Mut(inner) | TypeKind::Any(inner) => {
+            TypeKind::Optional(inner)
+            | TypeKind::Mut(inner)
+            | TypeKind::Any(inner)
+            | TypeKind::Indirect(inner) => {
                 self.check_removed_string_type_expr(inner);
             }
             TypeKind::Tuple(elems) | TypeKind::Sum(elems) => {
@@ -435,6 +438,135 @@ impl Checker {
                     self.active_type_params = prev_tp;
                 }
                 _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn check_recursive_value_types(&mut self, items: &[Item]) {
+        use std::collections::HashMap;
+
+        fn collect_direct_deps(ty: &Ty, out: &mut Vec<String>) {
+            match ty.base_ty() {
+                Ty::Struct { name, .. } | Ty::Enum(name) => out.push(name.clone()),
+                Ty::Option(inner) | Ty::FixedArray(inner, _) => collect_direct_deps(inner, out),
+                Ty::Result(ok, err) => {
+                    collect_direct_deps(ok, out);
+                    collect_direct_deps(err, out);
+                }
+                Ty::Tuple(elems) => {
+                    for e in elems {
+                        collect_direct_deps(e, out);
+                    }
+                }
+                // Indirection breaks infinite-size recursion:
+                Ty::Box(_)
+                | Ty::Array(_)
+                | Ty::Map(_, _)
+                | Ty::Pool(_)
+                | Ty::Shared(_)
+                | Ty::Handle(_)
+                | Ty::RawPtr
+                | Ty::GpuSlice(_)
+                | Ty::Fn { .. } => {}
+                _ => {}
+            }
+        }
+
+        fn collect_decls(
+            checker: &mut Checker,
+            items: &[Item],
+            edges: &mut HashMap<String, Vec<String>>,
+            spans: &mut HashMap<String, Span>,
+            order: &mut Vec<String>,
+        ) {
+            for item in items {
+                match &item.kind {
+                    ItemKind::Module(m) => collect_decls(checker, &m.items, edges, spans, order),
+                    ItemKind::Struct(st) => {
+                        let prev_tp = checker.push_generic_params(&st.generics);
+                        let mut deps = Vec::new();
+                        for f in &st.fields {
+                            let fty = checker.resolve_type(&f.ty);
+                            collect_direct_deps(&fty, &mut deps);
+                        }
+                        checker.active_type_params = prev_tp;
+                        if !spans.contains_key(&st.name) {
+                            order.push(st.name.clone());
+                        }
+                        spans.insert(st.name.clone(), item.span);
+                        edges.insert(st.name.clone(), deps);
+                    }
+                    ItemKind::Enum(en) => {
+                        let prev_tp = checker.push_generic_params(&en.generics);
+                        let mut deps = Vec::new();
+                        for v in &en.variants {
+                            for ft in &v.fields {
+                                let fty = checker.resolve_type(ft);
+                                collect_direct_deps(&fty, &mut deps);
+                            }
+                        }
+                        checker.active_type_params = prev_tp;
+                        if !spans.contains_key(&en.name) {
+                            order.push(en.name.clone());
+                        }
+                        spans.insert(en.name.clone(), item.span);
+                        edges.insert(en.name.clone(), deps);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+        let mut spans: HashMap<String, Span> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        collect_decls(self, items, &mut edges, &mut spans, &mut order);
+
+        fn find_cycle(
+            start: &str,
+            curr: &str,
+            edges: &HashMap<String, Vec<String>>,
+            visited: &mut HashSet<String>,
+            path: &mut Vec<String>,
+        ) -> bool {
+            let Some(nexts) = edges.get(curr) else {
+                return false;
+            };
+            for next in nexts {
+                if next == start {
+                    path.push(next.clone());
+                    return true;
+                }
+                if visited.insert(next.clone()) {
+                    path.push(next.clone());
+                    if find_cycle(start, next, edges, visited, path) {
+                        return true;
+                    }
+                    path.pop();
+                }
+            }
+            false
+        }
+
+        for name in order {
+            let mut visited = HashSet::new();
+            let mut path = vec![name.clone()];
+            if find_cycle(&name, &name, &edges, &mut visited, &mut path) {
+                let cycle_desc = path.join(" -> ");
+                let span = spans[&name];
+                self.errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "recursive type `{name}` has infinite size ({cycle_desc})"
+                        ),
+                        span,
+                    )
+                    .with_code("T0025")
+                    .with_label(format!("recursive without indirection (`{cycle_desc}`)"))
+                    .with_help(
+                        "add indirection with `indirect` (e.g. `indirect enum ...` or `next: indirect Node?`) or `Box[T]` for owned trees, or use `Pool[T]` + `Handle[T]` for graphs",
+                    ),
+                );
             }
         }
     }

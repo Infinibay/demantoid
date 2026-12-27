@@ -84,7 +84,12 @@ impl LlvmCodegen {
                                 if matches!(p, Pattern::Wildcard | Pattern::Literal(_)) {
                                     continue;
                                 }
-                                let fv = self.load_payload_enum_field(&val.reg, foff, fty);
+                                let raw_fv = self.load_payload_enum_field(&val.reg, foff, fty);
+                                let fv = if let CgTy::Box(inner) = fty {
+                                    self.emit_unbox_borrow(&raw_fv, inner)
+                                } else {
+                                    raw_fv
+                                };
                                 self.bind_runtime_pattern_inner(
                                     p,
                                     fv,

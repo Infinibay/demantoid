@@ -146,7 +146,7 @@ impl SceneTree
   end
 
   def remove_subtree!(h: Handle[SceneNode])
-    if node = @nodes.remove!(h)
+    if node = @nodes.take!(h)
       node.children.each { |ch| remove_subtree!(ch) }
     end
   end
@@ -162,7 +162,7 @@ impl SceneTree
   end
 
   pub def refresh_all!
-    @nodes.each_mut do |node|
+    @nodes.each_mut do |_h, mut node|
       apply_theme_to(mut node) # Compiles cleanly without fighting the borrow checker!
     end
   end

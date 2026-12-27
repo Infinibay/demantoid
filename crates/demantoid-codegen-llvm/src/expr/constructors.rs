@@ -359,6 +359,14 @@ impl LlvmCodegen {
             if name == "Shared" && field == "new" && !args.is_empty() {
                 return Some(self.emit_shared_new(None, &args[0], fctx));
             }
+            if name == "Box"
+                && field == "new"
+                && !args.is_empty()
+                && !self.structs.contains_key("Box")
+                && !self.generic_structs.contains_key("Box")
+            {
+                return Some(self.emit_box_new(None, &args[0], fctx));
+            }
             if self.structs.contains_key(&name) {
                 return Some(self.emit_struct_init(&name, args, fctx));
             }
@@ -521,6 +529,18 @@ impl LlvmCodegen {
                         });
                         return Some(self.emit_shared_new(explicit_ty, &args[0], fctx));
                     }
+                    if name == "Box"
+                        && field == "new"
+                        && !args.is_empty()
+                        && !self.structs.contains_key("Box")
+                        && !self.generic_structs.contains_key("Box")
+                    {
+                        let explicit_ty = type_args.first().and_then(|a| match a {
+                            TypeArg::Type(t) => Some(self.lower_type(t, &fctx.subst)),
+                            _ => None,
+                        });
+                        return Some(self.emit_box_new(explicit_ty, &args[0], fctx));
+                    }
                     if self.generic_structs.contains_key(&name) {
                         let mangled =
                             self.instantiate_struct_from_type_args(&name, type_args, &fctx.subst);
@@ -659,8 +679,7 @@ impl LlvmCodegen {
             fctx.expected_ty = prev_exp;
             if let Some(idx) = fidx {
                 if let Some((_, fty)) = layout.fields.get(idx) {
-                    let c = self.coerce_val(val, fty);
-                    let c = self.materialize_owned_sink(&arg.value, c, fctx);
+                    let c = self.coerce_and_materialize_sink(&arg.value, val, fty, fctx);
                     let lidx = layout.llvm_field_idx(idx);
                     let gep = self.fresh_tmp();
                     writeln!(
@@ -748,5 +767,24 @@ impl LlvmCodegen {
             reg: res,
             ty: CgTy::DmShared(Box::new(elem_ty)),
         }
+    }
+
+    pub(crate) fn emit_box_new(
+        &mut self,
+        explicit_elem: Option<CgTy>,
+        arg: &Arg,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let prev_exp = fctx.expected_ty.take();
+        if let Some(ref et) = explicit_elem {
+            fctx.expected_ty = Some(et.clone());
+        }
+        let raw_val = self.emit_expr(&arg.value, fctx);
+        fctx.expected_ty = prev_exp;
+
+        let elem_ty = explicit_elem.unwrap_or_else(|| raw_val.ty.clone());
+        let coerced = self.coerce_val(raw_val, &elem_ty);
+        let owned = self.materialize_owned_sink(&arg.value, coerced, fctx);
+        self.emit_box_value(owned)
     }
 }

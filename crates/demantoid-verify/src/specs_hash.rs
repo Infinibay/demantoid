@@ -356,6 +356,10 @@ fn write_canonical_type(ty: &TypeExpr, out: &mut String) {
             write_canonical_type(inner, out);
             write!(out, "?").unwrap();
         }
+        TypeKind::Indirect(inner) => {
+            write!(out, "indirect ").unwrap();
+            write_canonical_type(inner, out);
+        }
         TypeKind::Any(inner) => {
             write!(out, "any ").unwrap();
             write_canonical_type(inner, out);

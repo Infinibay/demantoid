@@ -40,7 +40,9 @@ pub enum Ty {
     FixedArray(Box<Ty>, Option<usize>),
     Map(Box<Ty>, Box<Ty>),
     Pool(Box<Ty>),
+    PoolCursor(Box<Ty>),
     Shared(Box<Ty>),
+    Box(Box<Ty>),
     Handle(Box<Ty>),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
@@ -114,7 +116,9 @@ impl Ty {
             Ty::FixedArray(inner, None) => format!("FixedArray[{}]", inner.display_name()),
             Ty::Map(k, v) => format!("Map[{}, {}]", k.display_name(), v.display_name()),
             Ty::Pool(inner) => format!("Pool[{}]", inner.display_name()),
+            Ty::PoolCursor(inner) => format!("PoolCursor[{}]", inner.display_name()),
             Ty::Shared(inner) => format!("Shared[{}]", inner.display_name()),
+            Ty::Box(inner) => format!("Box[{}]", inner.display_name()),
             Ty::Handle(inner) => format!("Handle[{}]", inner.display_name()),
             Ty::Option(inner) => format!("Option[{}]", inner.display_name()),
             Ty::Result(ok, err) => format!("Result[{}, {}]", ok.display_name(), err.display_name()),
@@ -139,7 +143,7 @@ impl Ty {
 
     pub fn is_view(&self) -> bool {
         match self {
-            Ty::Str | Ty::Bytes | Ty::GpuSlice(_) => true,
+            Ty::Str | Ty::Bytes | Ty::GpuSlice(_) | Ty::PoolCursor(_) => true,
             Ty::Struct { is_view, .. } => *is_view,
             Ty::Option(inner) => inner.is_view(),
             Ty::Result(ok, err) => ok.is_view() || err.is_view(),
@@ -152,12 +156,13 @@ impl Ty {
 
     pub fn contains_view(&self) -> bool {
         match self {
-            Ty::Str | Ty::Bytes | Ty::GpuSlice(_) => true,
+            Ty::Str | Ty::Bytes | Ty::GpuSlice(_) | Ty::PoolCursor(_) => true,
             Ty::Struct { is_view, .. } => *is_view,
             Ty::Array(inner)
             | Ty::FixedArray(inner, _)
             | Ty::Pool(inner)
             | Ty::Shared(inner)
+            | Ty::Box(inner)
             | Ty::Option(inner) => inner.contains_view(),
             Ty::Map(k, v) => k.contains_view() || v.contains_view(),
             Ty::Result(ok, err) => ok.contains_view() || err.contains_view(),
@@ -200,6 +205,7 @@ impl Ty {
             | Ty::CStr
             | Ty::RawPtr
             | Ty::Handle(_)
+            | Ty::PoolCursor(_)
             | Ty::Enum(_)
             | Ty::Fn { .. } => true,
             Ty::Refined { base, .. } => base.is_copy(),
@@ -328,6 +334,18 @@ impl Ty {
                 return true;
             }
         }
+        // Auto-box `T -> Box[T]` (ergonomics for `indirect` fields/variants)
+        if let Ty::Box(inner) = target {
+            if !matches!(self, Ty::Box(_)) && self.can_coerce_to(inner) {
+                return true;
+            }
+        }
+        // Auto-deref `Box[T] -> T` when passing or reading a boxed value
+        if let Ty::Box(inner) = self {
+            if !matches!(target, Ty::Box(_)) && inner.can_coerce_to(target) {
+                return true;
+            }
+        }
         match (self, target) {
             (Ty::Array(a), Ty::Array(b)) => a.can_coerce_to(b),
             (Ty::GpuSlice(a), Ty::GpuSlice(b)) => a.can_coerce_to(b),
@@ -339,7 +357,9 @@ impl Ty {
             (Ty::Map(_, _), Ty::Struct { name, .. }) if name == "Map" => true,
             (Ty::Struct { name, .. }, Ty::Map(_, _)) if name == "Map" => true,
             (Ty::Pool(a), Ty::Pool(b)) => a.can_coerce_to(b),
+            (Ty::PoolCursor(a), Ty::PoolCursor(b)) => a.can_coerce_to(b),
             (Ty::Shared(a), Ty::Shared(b)) => a.can_coerce_to(b),
+            (Ty::Box(a), Ty::Box(b)) => a.can_coerce_to(b),
             (Ty::Handle(a), Ty::Handle(b)) => a.can_coerce_to(b),
             (Ty::Option(a), Ty::Option(b)) => a.can_coerce_to(b),
             (Ty::Result(ok1, e1), Ty::Result(ok2, e2)) => {
@@ -376,7 +396,9 @@ impl Ty {
             Ty::FixedArray(inner, len) => Ty::FixedArray(Box::new(inner.subst(map)), *len),
             Ty::Map(k, v) => Ty::Map(Box::new(k.subst(map)), Box::new(v.subst(map))),
             Ty::Pool(inner) => Ty::Pool(Box::new(inner.subst(map))),
+            Ty::PoolCursor(inner) => Ty::PoolCursor(Box::new(inner.subst(map))),
             Ty::Shared(inner) => Ty::Shared(Box::new(inner.subst(map))),
+            Ty::Box(inner) => Ty::Box(Box::new(inner.subst(map))),
             Ty::Handle(inner) => Ty::Handle(Box::new(inner.subst(map))),
             Ty::Option(inner) => Ty::Option(Box::new(inner.subst(map))),
             Ty::Result(ok, err) => Ty::Result(Box::new(ok.subst(map)), Box::new(err.subst(map))),
@@ -487,6 +509,8 @@ pub(crate) struct VarInfo {
     pub(crate) moved: bool,
     pub(crate) moved_span: Option<Span>,
     pub(crate) is_immutable_param: bool,
+    pub(crate) cursor_pool_root: Option<String>,
+    pub(crate) invalidated_span: Option<Span>,
 }
 
 impl VarInfo {
@@ -498,6 +522,8 @@ impl VarInfo {
             moved: false,
             moved_span: None,
             is_immutable_param: false,
+            cursor_pool_root: None,
+            invalidated_span: None,
         }
     }
 
@@ -509,6 +535,8 @@ impl VarInfo {
             moved: false,
             moved_span: None,
             is_immutable_param: is_immutable,
+            cursor_pool_root: None,
+            invalidated_span: None,
         }
     }
 }

@@ -43,9 +43,7 @@ impl LlvmCodegen {
                     && !self.contains_custom_drop(&val.ty)
                     && (!fresh || is_local_ident)
                 {
-                    let cloned = self.alloc_agg(&val.ty);
-                    self.emit_clone_into_ptr(&cloned.reg, &val.reg, &val.ty);
-                    val = cloned;
+                    val = self.clone_val(&val);
                     owned = true;
                 } else if fresh && self.is_droppable(&target_ty) {
                     self.mark_expr_escaped(value, fctx);
@@ -397,13 +395,7 @@ impl LlvmCodegen {
                                                 && !self.contains_custom_drop(&rhs_val.ty)
                                                 && (!fresh || is_local_ident)
                                             {
-                                                let cloned = self.alloc_agg(&rhs_val.ty);
-                                                self.emit_clone_into_ptr(
-                                                    &cloned.reg,
-                                                    &rhs_val.reg,
-                                                    &rhs_val.ty,
-                                                );
-                                                rhs_val = cloned;
+                                                rhs_val = self.clone_val(&rhs_val);
                                                 owned = true;
                                             } else if fresh && self.is_droppable(&existing.ty) {
                                                 self.mark_expr_escaped(value, fctx);
@@ -456,13 +448,7 @@ impl LlvmCodegen {
                                             && !self.contains_custom_drop(&rhs_val.ty)
                                             && (!fresh || is_local_ident)
                                         {
-                                            let cloned = self.alloc_agg(&rhs_val.ty);
-                                            self.emit_clone_into_ptr(
-                                                &cloned.reg,
-                                                &rhs_val.reg,
-                                                &rhs_val.ty,
-                                            );
-                                            rhs_val = cloned;
+                                            rhs_val = self.clone_val(&rhs_val);
                                             owned = true;
                                         } else if fresh && self.is_droppable(&rhs_val.ty) {
                                             self.mark_expr_escaped(value, fctx);
@@ -751,9 +737,7 @@ impl LlvmCodegen {
         let mut ev_val = ev;
         let mut owned = fresh;
         if !fresh && self.is_droppable(&ev_val.ty) && !self.contains_custom_drop(&ev_val.ty) {
-            let cloned = self.alloc_agg(&ev_val.ty);
-            self.emit_clone_into_ptr(&cloned.reg, &ev_val.reg, &ev_val.ty);
-            ev_val = cloned;
+            ev_val = self.clone_val(&ev_val);
             owned = true;
         }
         if let Some(existing) = fctx.locals.get(name).cloned() {
