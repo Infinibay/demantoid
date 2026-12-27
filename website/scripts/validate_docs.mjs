@@ -133,6 +133,13 @@ function scanBlocks(blocks, where) {
       scanTextForLinks(t.intro, where);
       scanTextForLinks(t.caption, where);
     });
+    if (Array.isArray(b.cases)) {
+      scanTextForLinks(b.subtitle, where);
+      b.cases.forEach((c) => {
+        scanTextForLinks(c.intro, where);
+        scanTextForLinks(c.explanation, where);
+      });
+    }
   }
 }
 

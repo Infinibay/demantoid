@@ -59,7 +59,7 @@ window.DEMANTOID_BLOCK2_ES = [
             ordered: false,
             items: [
               "**Los predicados terminan en `?`:** consultas booleanas de solo lectura como `empty?`, `tls_enabled?` o `valid?` toman un préstamo inmutable de `self`.",
-              "**Los mutadores in-place terminan en `!`:** los métodos que modifican `@field` (como `deposit!`, `reset!`, `push!`) exigen automáticamente un receptor `mut` en el punto de llamada.",
+              "**Los mutadores in-place terminan en `!`:** los sufijos `?` y `!` son **convenciones de nombres** verificadas por estilo/linter para que las mutaciones salten a la vista; la mutabilidad real la impone MVS estáticamente (modificar `@field` exige un receptor `mut` en la llamada sin importar el nombre).",
               "**Constructores fábrica:** define métodos asociados como `def open(...) -> Account` dentro de `impl` para validar entradas, calcular valores por defecto o promover parámetros `StrView` a `String` propietarios mediante `.to_string`."
             ]
           },
@@ -77,7 +77,13 @@ window.DEMANTOID_BLOCK2_ES = [
         blocks: [
           {
             type: "p",
-            text: "Cuando quieres derivar una copia modificada de una configuración o instantánea de estado sin mutar la original, usa la actualización funcional `cfg with { campo: nuevo_val }`. El compilador construye un nuevo valor clonando de forma segura los campos propietarios no modificados (`String`, `Array`, structs anidados) y aplicando tus cambios — incluyendo shorthand (`cfg with { port:, tls: true }`). Combínalo con la desestructuración estilo TypeScript (`{ host, port } = cfg` o `{ host: h, port: p } = cfg`) para extraer solo los campos que necesitas."
+            text: "Cuando quieres derivar una copia modificada de una configuración o instantánea de estado sin mutar la original, usa la actualización funcional `cfg with { campo: nuevo_val }`. El compilador construye un nuevo valor copiando/clonando los campos no modificados y aplicando tus cambios — incluyendo shorthand (`cfg with { port:, tls: true }`). Combínalo con la desestructuración estilo TypeScript (`{ host, port } = cfg` o `{ host: h, port: p } = cfg`) para extraer solo los campos que necesitas."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Qué ocurre con cada campo no modificado en `with`?",
+            text: "Los campos `String` se clonan en **O(1)** (ARC COW o copia SSO de 23B). Los campos `Array[T]` no modificados se **clonan en profundidad O(N)** salvo que construyas el struct moviéndolos con `take`. Y si el struct contiene un **recurso solo-movimiento con `impl Drop`** (como `File` o `Pool[T]`), `with` no puede clonarlo implícitamente: reconstruye el valor pasando `take` explícitamente."
           },
           {
             type: "tabs",
@@ -111,8 +117,10 @@ window.DEMANTOID_BLOCK2_ES = [
             type: "list",
             ordered: false,
             items: [
-              "**En `dm verify` / `dm build --verified`:** el verificador formal nativo en Rust puro **asume** automáticamente cada `invariant` directo y anidado al entrar en un método `verified` y **demuestra** que sigue cumpliéndose al salir (incluyendo mutaciones `mut` y expresiones `with`).",
-              "**En desarrollo (`dm run` / `dm test`):** los invariantes permanecen activos como guardias en tiempo de ejecución que abortan rápido con código `101` si código no verificado produce un estado inválido."
+              "**En `dm verify` / `dm build --verified`:** el verificador formal nativo en Rust puro **asume** automáticamente cada `invariant` directo y anidado al entrar en un método `verified` y **demuestra** que sigue cumpliéndose en constructores (`Tipo.new`), expresiones `with` y salidas de métodos `mut`.",
+              "**Si un invariante se rompe en código no verificado (`Tipo.new`, `with` o salida de método):** las guardias en runtime permanecen activas por defecto y abortan rápido con código de salida `101` (salvo que desactives explícitamente los contratos en runtime con `--no-runtime-contracts`).",
+              "**Rotura temporal a mitad de método:** un método puede violar temporalmente el invariante entre dos líneas intermedias (p. ej. al actualizar `@balance` y `@credit_limit` por separado), siempre que el invariante vuelva a cumplirse antes de retornar.",
+              "**Mutación directa desde código externo (`acc.balance = ...`):** asignar campos directamente desde fuera elude los métodos de validación; para blindar invariantes de dominio entre módulos, mantén el estado encapsulado y expón constructores y mutadores validados en `impl`."
             ]
           },
           {
@@ -121,7 +129,7 @@ window.DEMANTOID_BLOCK2_ES = [
             doctest: true,
             verify: true,
             title: "account_invariants.dm — `invariant` de struct, métodos `verified`, `with` y desestructuración",
-            code: "module AccountInvariants\n\npub struct LedgerAccount\n  id: UInt64\n  owner: String\n  balance: UInt64\n  credit_limit: UInt64\n\n  invariant @balance <= @credit_limit\nend\n\nimpl LedgerAccount\n  pub def open(id: UInt64, owner: StrView, credit_limit: UInt64) -> LedgerAccount\n    LedgerAccount.new(id:, owner: owner.to_string, balance: 0_u64, credit_limit:)\n  end\n\n  pub def empty? -> Bool = @balance == 0_u64\n\n  pub verified total def deposit!(amount: UInt64) -> Bool\n    requires amount <= @credit_limit - @balance\n    ensures  @balance == old(@balance) + amount\n\n    @balance += amount\n    true\n  end\n\n  pub verified total def withdraw!(amount: UInt64) -> Bool\n    requires amount <= @balance\n    ensures  @balance == old(@balance) - amount\n\n    @balance -= amount\n    true\n  end\nend\n\ndef main -> Int64\n  mut acc = LedgerAccount.open(1_u64, \"Ada\", 10_000_u64)\n  acc.deposit!(3_500_u64)\n  acc.withdraw!(500_u64)\n\n  # Actualización funcional (`with`): clona de forma segura los campos propietarios no modificados\n  upgraded = acc with { credit_limit: 50_000_u64 }\n\n  # Desestructuración con shorthand y renombrado de campos\n  { owner, balance: bal, credit_limit: cap } = upgraded\n  puts \"#{owner}: #{bal}/#{cap} (empty=#{upgraded.empty?})\"\n  0\nend"
+            code: "module AccountInvariants\n\npub struct LedgerAccount\n  id: UInt64\n  owner: String\n  balance: UInt64\n  credit_limit: UInt64\n\n  invariant @balance <= @credit_limit\nend\n\nimpl LedgerAccount\n  pub def open(id: UInt64, owner: StrView, credit_limit: UInt64) -> LedgerAccount\n    LedgerAccount.new(id:, owner: owner.to_string, balance: 0_u64, credit_limit:)\n  end\n\n  pub def empty? -> Bool = @balance == 0_u64\n\n  pub verified total def deposit!(amount: UInt64) -> Bool\n    requires amount <= @credit_limit - @balance\n    ensures  @balance == old(@balance) + amount\n\n    @balance += amount\n    true\n  end\n\n  pub verified total def withdraw!(amount: UInt64) -> Bool\n    requires amount <= @balance\n    ensures  @balance == old(@balance) - amount\n\n    @balance -= amount\n    true\n  end\nend\n\ndef main -> Int64\n  acc = LedgerAccount.open(1_u64, \"Ada\", 10_000_u64)\n  acc.deposit!(3_500_u64)\n  acc.withdraw!(500_u64)\n\n  # Actualización funcional (`with`): clona de forma segura los campos propietarios no modificados\n  upgraded = acc with { credit_limit: 50_000_u64 }\n\n  # Desestructuración con shorthand y renombrado de campos\n  { owner, balance: bal, credit_limit: cap } = upgraded\n  puts \"#{owner}: #{bal}/#{cap} (empty=#{upgraded.empty?})\"\n  0\nend"
           },
           {
             type: "callout",
@@ -245,8 +253,8 @@ window.DEMANTOID_BLOCK2_ES = [
           {
             type: "callout",
             kind: "info",
-            title: "Polimorfismo sin asignaciones para conjuntos cerrados de tipos",
-            text: "Cuando el conjunto de variantes se conoce en compilación (nodos AST, widgets UI, tramas de protocolo), un `enum` con payload combinado con `impl Trait for MiEnum via variants` ([Cap. 2.5](#guide/generics-traits-extend)) ofrece despacho polimórfico con **cero heap y cero indirección de vtable**."
+            title: "Polimorfismo sin asignaciones, enums recursivos y métodos `impl`",
+            text: "Cuando el conjunto de variantes se conoce en compilación (nodos AST, widgets UI, tramas de protocolo), un `enum` con payload combinado con `impl Trait for MiEnum via variants` ([Cap. 2.5](#guide/generics-traits-extend)) ofrece despacho polimórfico con **cero heap y cero indirección de vtable**. Los enums también admiten bloques `impl MiEnum` propios, y cuando una variante tiene varios campos conviene envolver un `struct` nombrado dentro de ella (p. ej. `Shipped(ShipmentInfo)`). ¿Y si intentas escribir un enum recursivo como `enum Expr = Lit(Int64) | Add(Expr, Expr)`? Como los enums se alojan inline sin boxing, tendría tamaño infinito y es error de compilación: modela árboles/ASTs recursivos con `Pool[Expr]` + `Handle[Expr]` ([Cap. 3.3](#guide/regions-and-pools)) o índices en un `Array[Expr]`."
           }
         ]
       },
@@ -273,6 +281,10 @@ window.DEMANTOID_BLOCK2_ES = [
             doctest: true,
             title: "order_state_machine.dm — Máquina de estados ADT completa con `match` exhaustivo",
             code: "module OrderStateMachine\n\nenum OrderState =\n  Draft(Int64) |\n  Submitted(Int64, String) |\n  Shipped(Int64, String, String) |\n  Cancelled(String)\n\ndef submit(state: OrderState, invoice_id: StrView) -> Result[OrderState, StrView]\n  match state\n  when OrderState::Draft(cents)\n    return Err(\"cannot submit empty order\") if cents <= 0\n    Ok(OrderState::Submitted(cents, invoice_id.to_string))\n  when OrderState::Submitted(_, _) then Err(\"already submitted\")\n  when OrderState::Shipped(_, _, _) then Err(\"already shipped\")\n  when OrderState::Cancelled(_) then Err(\"order was cancelled\")\n  end\nend\n\ndef ship(state: OrderState, tracking: StrView) -> Result[OrderState, StrView]\n  match state\n  when OrderState::Submitted(cents, inv)\n    Ok(OrderState::Shipped(cents, inv, tracking.to_string))\n  when OrderState::Draft(_) then Err(\"submit before shipping\")\n  when OrderState::Shipped(_, _, _) then Err(\"already shipped\")\n  when OrderState::Cancelled(_) then Err(\"order was cancelled\")\n  end\nend\n\ndef describe(state: OrderState) -> String\n  match state\n  when OrderState::Draft(cents)          then \"draft(#{cents}c)\"\n  when OrderState::Submitted(cents, inv) then \"submitted(#{inv}: #{cents}c)\"\n  when OrderState::Shipped(_, inv, trk)  then \"shipped(#{inv}, tracking=#{trk})\"\n  when OrderState::Cancelled(reason)     then \"cancelled(#{reason})\"\n  end\nend\n\ndef main -> Int64\n  s0 = OrderState::Draft(4_999)\n  s1 = submit(s0, \"INV-1042\") or return 1\n  s2 = ship(s1, \"TRK-9981\") or return 1\n  puts describe(s2)\n  0\nend"
+          },
+          {
+            type: "p",
+            text: "Cuando haces `match` sobre un enum prestado con payloads propietarios como `String` (`when OrderState::Submitted(cents, inv)`), enlazar `inv` presta o clona `String` en O(1) COW dejando el enum original intacto. Si una variante transporta un recurso solo-movimiento con `impl Drop` (como `File`), extraerlo por valor exige poseer el enum mediante `take` (de lo contrario `dm check` lo rechaza con `M0006`). Además, los enums unitarios admiten `==`/`!=` directamente, mientras que los enums con payload requieren `#[derive(Equatable)]` o un `impl Equatable` explícito."
           }
         ]
       },
@@ -282,7 +294,7 @@ window.DEMANTOID_BLOCK2_ES = [
         blocks: [
           {
             type: "p",
-            text: "`dm check` verifica **exhaustividad** en todo `match` sobre `enum`, `Option`, `Result` y `Bool`. Cuando tu producto evoluciona y añades una variante nueva — por ejemplo `Refunded(Int64, String)` a `OrderState` — el compilador señala al instante cada `match` del proyecto que debe contemplarla, siempre que evites comodines `when _` innecesarios."
+            text: "`dm check` verifica **exhaustividad** en todo `match` sobre `enum`, `Option`, `Result` y `Bool`. Cuando tu producto evoluciona y añades una variante nueva — por ejemplo `Refunded(Int64, String)` a `OrderState` — el compilador señala al instante cada `match` del proyecto que debe contemplarla, siempre que evites comodines `when _` innecesarios. Ten en cuenta también que las ramas con guarda (`when Shape::Circle(r) if r > 0.0`) se evalúan en runtime y **no satisfacen la exhaustividad** por sí solas: necesitarás una rama sin guarda de respaldo (como `when Shape::Circle(_)`) para cubrir el resto de valores."
           },
           {
             type: "compare",
@@ -378,14 +390,14 @@ window.DEMANTOID_BLOCK2_ES = [
               ["`T?`", "Abreviatura de `Option[T]`", "`port: Int64?`, `user: User?`"],
               ["`a?.b` / `a&.b`", "Navegación segura sobre `Option[T]`", "`city = profile?.address?.city`"],
               ["`a ?? b` / `a ??= b`", "Coalescencia perezosa / asignación coalescente", "`timeout = cfg.timeout ?? 30`"],
-              ["`try expr`", "**Propagación prefija de errores** sobre `Result[T, E]`", "`cfg = try load_config(path)`"]
+              ["`try expr`", "**Propagación prefija de errores** sobre `Result[T, E]` u `Option[T]`", "`cfg = try load_config(path)`"]
             ]
           },
           {
             type: "callout",
             kind: "warning",
-            title: "Garantía sin pánicos en compilación: `.unwrap` y `.unwrap_err` están prohibidos (`T0020`)",
-            text: "A diferencia de Rust, Demantoid **prohíbe `.unwrap` y `.unwrap_err` en tiempo de compilación** con el diagnóstico **`T0020`** (*«`.unwrap` does not exist in Demantoid (Demantoid is a panic-free language)»*). Todo `Option[T]` y `Result[T, E]` debe manejarse explícitamente con `??`, `??=`, `?.`, `try`, `or return`/`or next`/`or break`, `if v = opt` o `match` exhaustivo."
+            title: "Sin excepciones ni `.unwrap` (`T0020`) — y qué significa «panic-free»",
+            text: "A diferencia de Rust, Demantoid no tiene excepciones y **prohíbe `.unwrap` y `.unwrap_err` en compilación** con **`T0020`** (*«`.unwrap` does not exist in Demantoid (Demantoid is a panic-free language)»*). Todo `Option[T]` y `Result[T, E]` se maneja explícitamente con `??`, `??=`, `?.`, `try`, `or return`/`or next`/`or break`, `if v = opt` o `match` exhaustivo. Las trampas en tiempo de ejecución (índice fuera de rango, división por cero o `invariant` roto en código no verificado) existen solo como redes de seguridad *fail-fast* y se eliminan estáticamente en código `verified`."
           }
         ]
       },
@@ -412,7 +424,7 @@ window.DEMANTOID_BLOCK2_ES = [
           },
           {
             type: "p",
-            text: "El estrechamiento es **sólido ante mutaciones**: si a una variable `mut` estrechada se le vuelve a asignar `nil` (u otro `Option[T]`), el comprobador de tipos la **ensancha inmediatamente** de vuelta a `Option[T]`:"
+            text: "El estrechamiento aplica a **variables locales y parámetros** y es **sólido ante mutaciones**: si a una variable `mut` estrechada se le vuelve a asignar `nil` (u otro `Option[T]`), el comprobador de tipos la **ensancha inmediatamente** de vuelta a `Option[T]`. Para campos de `struct` (como `prof.address`), enlaza primero una variable local con `if addr = prof.address ... end` para trabajar sobre un valor estrechado estable:"
           },
           {
             type: "compare",
@@ -446,6 +458,12 @@ window.DEMANTOID_BLOCK2_ES = [
               "**`val = expr or fallback`:** sustituye con un valor por defecto en una sola expresión.",
               "**`val = expr or do ... end`:** registra logs, métricas o recuperación multipaso y devuelve un valor alternativo."
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Y si `try` se usa con `Option[T]`, `main -> Int64` o tipos de error distintos?",
+            text: "`try` funciona sobre `Result[T, E]` (retornando `Err(e)`) y sobre `Option[T]` (retornando `None`) cuando la función contenedora devuelve un tipo compatible; usar `try` dentro de `def main -> Int64` es error de compilación (manéjalo con `match`, `??` u `or return 1`). Si los tipos de error difieren (`Result[T, E1]` dentro de `-> Result[U, E2]`), **no hay conversiones implícitas ocultas**: mapea explícitamente con `.map_err(...)` u `or return Err(...)`. Y si necesitas inspeccionar el valor `e` del error, usa `match` (ya que `or return` / `or do ... end` tratan el fallo sin enlazar `e`)."
           },
           {
             type: "code",
@@ -611,7 +629,7 @@ window.DEMANTOID_BLOCK2_ES = [
               "**Constructores:** `String.new` (SSO inline vacío, 0 allocs) y `String.with_capacity(n)` (buffer heap único preasignado cuando conoces el tamaño final).",
               "**Anexado:** `s << \"trozo\"` (encadenable: `s << a << b`), `s.push!(\"trozo\")`, `s.push_str!(view)`, `s.push_byte!(0x0A_u8)`, `s.push_char!('λ')`.",
               "**Capacidad y recorte:** `s.reserve!(extra)`, `s.clear!` (conserva la capacidad para reutilizarla en bucles) y `s.truncate!(nuevo_byte_len)`.",
-              "**Compartición:** `s.clone` es O(1) — copia bit a bit en SSO/Static, un único incremento atómico en Heap — y mutar cualquiera de las copias desacopla por COW solo si sigue compartida."
+              "**Compartición (`b = a` vs `b = a.clone`):** para `String`, tanto `b = a` como `b = a.clone` ejecutan la misma copia O(1) (bit a bit en SSO/Static o incremento atómico `rc += 1` en Heap); `.clone` se usa de forma explícita al extraer una copia propietaria desde parámetros prestados o contenedores, y mutar cualquiera de las copias desacopla por COW solo si sigue compartida."
             ]
           },
           {
@@ -655,13 +673,13 @@ window.DEMANTOID_BLOCK2_ES = [
               {
                 label: "Indexación de Bytes y Slicing",
                 lang: "dm",
-                intro: "`.byte_len` (`.len`/`.size`) devuelve `Int64`; `s[i]` devuelve `UInt8`; el slicing estilo Ruby `s[a...b]` (exclusivo) o `.slice_bytes(a, b)` devuelve un `StrView` zero-copy.",
+                intro: "`.byte_len` (`.len`/`.size`) devuelve `Int64`; `s[i]` devuelve `UInt8`; el slicing estilo Ruby `s[a...b]` (exclusivo) o `s[a..b]` (inclusivo) corta **bytes** en un `StrView` zero-copy. Cortar fuera de rango aborta en runtime y cortar a mitad de un carácter UTF-8 multibyte (como `\"café 🚀\"[0...4]`) parte la secuencia: usa `std.text.unicode` (`char_indices`, `graphemes`, `truncate`) para mantener fronteras UTF-8 válidas.",
                 code: "line: StrView = \"GET /health HTTP/1.1\"\nmethod: StrView = line[0...3]           # \"GET\" (0 copias)\nfirst_byte: UInt8 = line[0]             # 71_u8 ('G')\npos: Int64? = line.find(\"/health\")      # Some(4)\nputs \"#{method} first=#{first_byte} pos=#{pos ?? -1}\""
               },
               {
                 label: "C FFI (`ffi.CStr`)",
                 lang: "dm",
-                intro: "Solo `String` propietario ofrece `.as_cstr -> ffi.CStr` (O(1), `\\0` garantizado). Un `StrView` puede ser un slice sin `\\0` final, así que promuévelo explícitamente con `.to_string.as_cstr`.",
+                intro: "Solo `String` propietario ofrece `.as_cstr -> ffi.CStr` (O(1), `\\0` garantizado). Guarda siempre `owned = label.to_string` en una variable local antes de llamar `.as_cstr` — hacerlo sobre un temporal liberaría el buffer al instante dejando un puntero colgante — y recuerda que las funciones C se detienen en el primer byte `\\0`.",
                 code: "import std.os.ffi\n\ndef pass_to_c(label: StrView)\n  owned = label.to_string    # garantiza '\\0' final\n  c_ptr: ffi.CStr = owned.as_cstr\n  # pasa `c_ptr` dentro de `trusted(reason: \"...\") do ... end`\nend"
               }
             ]
@@ -678,7 +696,7 @@ window.DEMANTOID_BLOCK2_ES = [
           },
           {
             type: "p",
-            text: "Distingue siempre **bytes, escalares y grafemas**: `.byte_len` mide bytes en O(1), `unicode.char_count` / `take_chars` opera sobre escalares UTF-8 (`Char`) y `.graphemes` de `std.text.unicode` divide caracteres percibidos por el usuario (UAX #29, incluyendo tildes combinadas y emojis compuestos)."
+            text: "Distingue siempre **bytes, escalares y grafemas**: `.byte_len` mide bytes en O(1), `unicode.char_count` / `char_indices` / `take_chars` / `truncate` opera sobre escalares UTF-8 (`Char`) respetando límites multibyte, y `.graphemes` de `std.text.unicode` divide caracteres percibidos por el usuario (UAX #29, incluyendo tildes combinadas y emojis compuestos). Además, nunca conserves un `StrView` prestado a través de una mutación (`<<`, `clear!`, `truncate!`) que pueda realojar o sobrescribir su `String` propietario: termina de leer la vista (o promuévela con `.to_string`) antes de mutar."
           },
           {
             type: "code",
@@ -777,7 +795,7 @@ window.DEMANTOID_BLOCK2_ES = [
           },
           {
             type: "p",
-            text: "Los parámetros genéricos usan corchetes `[T]` con cotas de trait opcionales (`[K: Hashable + Equatable]`). Los **genéricos `const`** (`[const N: Size]`) propagan enteros de compilación directamente al layout de `FixedArray[T, N]` — clave para ring buffers, bloques criptográficos y código `no_alloc`."
+            text: "Los parámetros genéricos usan corchetes `[T]` con cotas de trait opcionales (`[K: Hashable + Equatable]`); pasar un tipo que no satisfaga todas las cotas requeridas es rechazado en compilación por `dm check`. Los **genéricos `const`** (`[const N: Size]`) propagan enteros de compilación directamente al layout de `FixedArray[T, N]` — clave para ring buffers, bloques criptográficos y código `no_alloc`."
           },
           {
             type: "code",
@@ -837,8 +855,8 @@ window.DEMANTOID_BLOCK2_ES = [
           {
             type: "callout",
             kind: "info",
-            title: "Sin penalización global de \"object-safety\"",
-            text: "En Demantoid, tener un método solo-estático como `def clone_self -> Self` en `Drawable` **no** impide usar `any Drawable` para llamar a `draw`: únicamente ese método estático queda restringido a través de `any Drawable`."
+            title: "Límites de `any Trait`: buffer SOO, métodos `-> Self` y sin downcasting",
+            text: "En Demantoid, tener un método solo-estático como `def clone_self -> Self` en `Drawable` **no** impide usar `any Drawable` para llamar a `draw`: únicamente ese método `-> Self` se rechaza a través de `any Drawable`. Si un valor supera el buffer inline SOO de `any Trait`, se aloja transparentemente en heap (por eso conviene evitar `any Trait` en `no_alloc`). Tampoco existe downcasting en runtime: cuando necesites distinguir tipos concretos sobre un conjunto cerrado, usa un `enum` ADT con `via variants`."
           }
         ]
       },
@@ -855,8 +873,8 @@ window.DEMANTOID_BLOCK2_ES = [
             ordered: false,
             items: [
               "**`impl Trait for Struct via @field`:** delega toda la implementación de un trait a un campo compuesto en una sola línea, sin ocultamiento silencioso.",
-              "**`impl Trait for Enum via variants`:** genera un `match` exhaustivo que reenvía cada método del trait a la implementación propia de cada variante (cero vtable).",
-              "**`delegate :m1, :m2 to: @field`:** reenvía métodos inherentes seleccionados dentro de un bloque `impl Struct` directamente a un componente interno."
+              "**`impl Trait for Enum via variants`:** genera un `match` exhaustivo que reenvía cada método del trait a la implementación propia de cada variante (cero vtable); si falta el trait en alguna variante, `dm check` lo rechaza en compilación.",
+              "**`delegate :m1, :m2 to: @field`:** reenvía métodos inherentes seleccionados dentro de un bloque `impl Struct` directamente a un componente interno, permitiendo sobrescribir métodos concretos en el mismo `impl`."
             ]
           },
           {
@@ -873,11 +891,11 @@ window.DEMANTOID_BLOCK2_ES = [
         blocks: [
           {
             type: "p",
-            text: "**`extend Tipo ... end`** trae los DSL expresivos de Ruby (`5.seconds`, `64.kb`, `text.blank?`) a un lenguaje de sistemas compilado **sin monkey-patching global**: las extensiones son 100% estáticas, de costo cero y tienen alcance léxico limitado a los módulos que hacen `import` o `using`."
+            text: "**`extend Tipo ... end`** trae los DSL expresivos de Ruby (`5.seconds`, `64.kb`, `text.blank?`) a un lenguaje de sistemas compilado **sin monkey-patching global**: las extensiones son 100% estáticas, de costo cero y tienen alcance léxico (`import std.os.time` activa automáticamente los bloques `extend` de ese módulo en el archivo importador; `using LocalMod` activa los bloques `extend` de un módulo anidado en el mismo archivo). Si dos traits o módulos `extend` definen el mismo nombre de método, `dm check` reporta un error de ambigüedad en compilación: desambigua llamando de forma cualificada (`mod.func(x)`) o sobrescribiendo en `impl`."
           },
           {
             type: "p",
-            text: "Del mismo modo, implementar **`Enumerable[T]`** con un único método `def each` que llame a **`yield item`** desbloquea automáticamente 19 métodos por defecto al estilo Ruby sin GC (`map`, `select`, `reject`, `reduce`, `find`, `any?`, `all?`, `count`, `take`, `drop`, `min_by`, `max_by`, etc.) — todos inline sin closures en heap."
+            text: "Del mismo modo, implementar **`Enumerable[T]`** con un único método `def each` que llame a **`yield item`** desbloquea automáticamente 19 métodos por defecto al estilo Ruby sin GC ni closures en heap (`map`, `select`, `reject`, `reduce`, `find`, `any?`, `all?`, `count`, `take`, `drop`, `min_by`, `max_by`, etc.). Ten presente que los métodos transformadores de `Enumerable` como `.select` y `.map` materializan un `Array[T]` resultado; cuando necesites **cero arrays intermedios**, encadena los adaptadores perezosos de `Iterator[T]`."
           },
           {
             type: "code",
@@ -978,8 +996,8 @@ window.DEMANTOID_BLOCK2_ES = [
             type: "list",
             ordered: false,
             items: [
-              "**Privado por defecto:** cada `def`, `struct`, `enum`, `trait`, `type` y `const` es privado al módulo salvo que lleve el prefijo `pub`.",
-              "**Imports cualificados:** `import std.data.json` enlaza el segmento final (`json.parse(...)`); `import std.data.json as js` lo renombra para evitar colisiones o acortar prefijos.",
+              "**Privado por defecto y `pub struct`:** cada `def`, `struct`, `enum`, `trait`, `type` y `const` es privado al módulo salvo que lleve `pub`. Marcar `pub struct` exporta el tipo y sus campos siguen las reglas de visibilidad del módulo mientras los helpers sin `pub` permanecen internos.",
+              "**Rutas multi-archivo, colisiones y ciclos:** en proyectos con `src/`, el archivo `src/billing/tax.dm` se importa como `import billing.tax` (cualificado por el segmento final: `tax.calc(...)`). Los imports circulares se rechazan en compilación, y si dos módulos comparten nombre final usa un alias (`import a.cfg as a_cfg`).",
               "**Módulos anidados `module Sub ... end`:** agrupa helpers de plataforma, constantes o submódulos internos en un mismo archivo e invócalos con `Sub.helper(...)`.",
               "**`using ExtModule`:** activa los métodos léxicos `extend` definidos dentro de un módulo de extensión local o importado."
             ]
@@ -1018,8 +1036,8 @@ window.DEMANTOID_BLOCK2_ES = [
           {
             type: "callout",
             kind: "warning",
-            title: "`#[derive(Debug)]` en módulos `no_alloc`",
-            text: "Como `Debug.inspect` devuelve un `String` propietario, `#[derive(Debug)]` se rechaza estáticamente en módulos `no_alloc`, mientras que `#[derive(Equatable, Comparable, Hashable, Default, Clone)]` es 100% seguro en `no_alloc`. En enums, `#[derive(Default)]` exige etiquetar explícitamente una variante unitaria con `#[default]`."
+            title: "Casos borde de `#[derive(...)]` y `#[alias(...)]`",
+            text: "`#[derive(...)]` falla en compilación si algún campo no implementa el trait derivado. Evita `#[derive(Default)]` en structs cuyos valores cero violen un `invariant`, y recuerda que en enums exige marcar una variante unitaria con `#[default]`. En `no_alloc`, `#[derive(Debug)]` está prohibido (asigna `String`), mientras que `Equatable`/`Comparable`/`Hashable`/`Default`/`Clone` son 100% seguros. Al deserializar, `from_json` devuelve `Err(...)` de forma segura ante JSON malformado o campos obligatorios ausentes. En el ejemplo inferior, `#[alias(\"greet_user\")]` registra sinónimos en compilación de costo cero para funciones o métodos."
           },
           {
             type: "code",
@@ -1036,7 +1054,7 @@ window.DEMANTOID_BLOCK2_ES = [
         blocks: [
           {
             type: "p",
-            text: "`#[cfg(...)]` descarta el código no coincidente **antes del type checker y codegen**, de modo que syscalls de plataforma, helpers de test o benchmarks nunca contaminan otros targets. Puedes aplicar `#[cfg(...)]` a **ítems de nivel superior, ítems de módulos anidados, campos de struct, variantes de enum, ramas de `match` y sentencias**."
+            text: "`#[cfg(...)]` descarta el código no coincidente **después del parseo sintáctico y antes del type checker y codegen**: las ramas inactivas siguen validando su sintaxis, pero solo se verifican en tipos al compilar para ese target (`dm check --target ...`), de modo que syscalls de plataforma, helpers de test o benchmarks nunca contaminan otros objetivos. Si ninguna rama `#[cfg]` coincide con el target activo, invocar el símbolo ausente falla limpiamente en `dm check`. Puedes aplicar `#[cfg(...)]` a **ítems de nivel superior, ítems de módulos anidados, campos de struct, variantes de enum, ramas de `match` y sentencias**."
           },
           {
             type: "table",

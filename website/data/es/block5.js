@@ -45,6 +45,10 @@ window.DEMANTOID_BLOCK5_ES = [
             rightCode: "error: formal verification failed in Demantoid native verifier\n  (module `Main`, fn `clamp_percentage`,\n   obligation `clamp_percentage_ensures_0` [postcondition (`ensures`)]):\n  postcondition or safety obligation is not entailed on a reachable branch\n  goal: (if (v < 0) then ((0 >= 0) && (0 <= 100))\n         else (if (v > 1000) then ((100 >= 0) && (100 <= 100))\n               else ((v >= 0) && (v <= 100))))\n  counterexample: v = 101\n  --> clamp_bug.dm:2:3"
           },
           {
+            type: "p",
+            text: "Distingue los tres modificadores de verificación: `verified def` demuestra contratos y obligaciones de seguridad (pero permite bucles sin prueba de terminación); `total def` exige terminación finita garantizada; y `verified total def` demuestra **ambos**, desbloqueando el atributo `willreturn` en LLVM. Si una función `verified` llama a una `def` normal no verificada, el valor devuelto se trata como **opaco/sin restricciones** salvo que tenga cláusulas `ensures` verificadas (o sea un `extern_spec` axiomático)."
+          },
+          {
             type: "callout",
             kind: "tip",
             title: "Cuándo escribir contratos `verified` (nunca tautologías triviales)",
@@ -77,7 +81,7 @@ window.DEMANTOID_BLOCK5_ES = [
           },
           {
             type: "p",
-            text: "En fronteras de entrada no confiables (CLI, sockets, JSON), aplica **Parse, Don't Validate**: todo refinement type (`type PositiveU64 = UInt64 where self > 0`) sintetiza automáticamente un constructor fallible **`PositiveU64.try_new(val) -> Result[PositiveU64, String]`** utilizable en código cotidiano sin pruebas formales, mientras que dentro de `verified def` las guardas de rama permiten `PositiveU64.from(val)` con **cero código `trusted`**. Además, las cláusulas `requires`/`ensures` en funciones `def` normales (no-`verified`) se compilan como chequeos en tiempo de ejecución controlables vía `--contracts=always|debug|off`:"
+            text: "Dentro de funciones `verified`, el desbordamiento entero en `+`, `-` y `*` se comprueba **automáticamente** como obligación formal (`V0002` con contraejemplo concreto si una operación puede desbordar su ancho). En fronteras de entrada no confiables (CLI, sockets, JSON), aplica **Parse, Don't Validate**: todo refinement type (`type PositiveU64 = UInt64 where self > 0`) sintetiza automáticamente un constructor fallible **`PositiveU64.try_new(val) -> Result[PositiveU64, String]`** utilizable en código cotidiano sin pruebas formales, mientras que dentro de `verified def` las guardas de rama permiten `PositiveU64.from(val)` con **cero código `trusted`**. Si código no verificado llama a una función `verified` violando su `requires`, los chequeos de contratos en runtime protegen la frontera por defecto (abortando con salida `101`) salvo que se desactiven; tanto en `def` normales como en compilaciones de producción, `--runtime-contracts` y `--no-runtime-contracts` son alias directos de `--contracts=always` y `--contracts=off` (junto con `--contracts=debug`, ver [Capítulo 5.3](#guide/llvm-proof-optimization)):"
           },
           {
             type: "code",
@@ -108,6 +112,10 @@ window.DEMANTOID_BLOCK5_ES = [
             verify: true,
             code: "module Ch51MvsInvariants\n\ntype PositiveU64 = UInt64 where self > 0\n\nstruct Account\n  id: UInt64\n  balance: UInt64\n  frozen: Bool\nend\n\nenum TransferError = AccountFrozen | InsufficientFunds | BalanceOverflow\n\n# MVS prohíbe `transfer!(mut a, mut a, 10)` al compilar -> ¡no hace falta `requires from != to`!\nverified total def transfer!(\n  mut from: Account,\n  mut to: Account,\n  amount: PositiveU64\n) -> res: Result[Unit, TransferError]\n  ensures match res\n    when Ok(_)\n      !old(from.frozen) && !old(to.frozen) &&\n      from.balance == old(from.balance) - amount &&\n      to.balance   == old(to.balance) + amount &&\n      from.balance.to_int + to.balance.to_int ==\n        old(from.balance).to_int + old(to.balance).to_int\n    when Err(_)\n      from == old(from) && to == old(to)\n  end\n\n  return Err(TransferError::AccountFrozen) if from.frozen || to.frozen\n  return Err(TransferError::InsufficientFunds) if from.balance < amount\n  new_to = to.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\n\n  from.balance -= amount\n  to.balance    = new_to\n  Ok(Unit)\nend\n\nstruct BoundedCounter\n  val: UInt64\n  limit: UInt64\n\n  invariant @limit > 0\n  invariant @val <= @limit\nend\n\nimpl BoundedCounter\n  verified total def try_inc! -> ok: Bool\n    ensures ok  ==> (@val == old(@val) + 1)\n    ensures !ok ==> (@val == old(@val))\n\n    return false if @val == @limit\n    @val += 1\n    true\n  end\nend",
             caption: "Verificado con `dm verify` (`theorems=5/5, verifier=PASS`). Los structs anidados (ej. un `UartDriver` con dos campos `FixedRingBuf`) heredan y redemuestran automáticamente sus `invariant` internos."
+          },
+          {
+            type: "p",
+            text: "¿Qué ocurre si alguien construye `BoundedCounter.new(val: 10, limit: 5)`? Dentro de código `verified`, `dm verify` lo rechaza estáticamente con contraejemplo `StructInvariant`; en código no verificado, el chequeo de invariante en runtime aborta al instante (código de salida `101`). Para mutaciones posteriores, evita modificar campos con invariante directamente desde fuera (`c.val = 999`) y encapsula las transiciones de estado en métodos validados dentro de `impl`."
           },
           {
             type: "table",
@@ -228,6 +236,12 @@ window.DEMANTOID_BLOCK5_ES = [
           {
             type: "p",
             text: "Observa cómo MVS y McCarthy ROW se complementan: MVS garantiza que dos parámetros `mut` distintos nunca hacen aliasing, pero dos índices enteros `i` y `j` sobre el *mismo* array sí pueden coincidir (`i = 0, j = 0`). Si omites `i != j`, escribes `0..i` en lugar de `0...i` o quitas `decreases` en recursión, `dm verify` rechaza el programa al instante con un contraejemplo concreto."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "La regla del corte inductivo: por qué un bucle con invariante verdadero aún puede fallar tras `end`",
+            text: "Tras cerrar un `while`, el verificador **olvida el cuerpo del bucle** y conoce únicamente `invariants && !(condición_del_bucle)`. Por eso tu `invariant` debe ser lo bastante fuerte para implicar `ensures` al terminar (en `all_positive?`, `i <= 4` junto con `!(i < 4)` deduce `i == 4` y convierte `0...i` en `0...4`). Además, toda medida `decreases` debe mantenerse `>= 0` y decrecer estrictamente en cada iteración o llamada recursiva —si puede volverse negativa o estancarse, `dm verify` falla. Los bucles verificados también admiten `break`, `next` y rangos contados `for i in 0...n`."
           }
         ]
       },
@@ -249,6 +263,10 @@ window.DEMANTOID_BLOCK5_ES = [
             verify: true,
             code: "module Ch52SpecProof\n\ntype PositiveU64 = UInt64 where self > 0\n\nstruct Account\n  id: UInt64\n  balance: UInt64\n  frozen: Bool\nend\n\nenum TransferError = AccountFrozen | InsufficientFunds | BalanceOverflow\n\nstruct Ledger\n  accounts: Array[Account]\nend\n\nimpl Ledger\n  # Modelo matemático fantasma sobre `Int` ilimitado (borrado al compilar)\n  spec def total_supply -> Int\n    @accounts.view.map(|a| a.balance.to_int).sum\n  end\n\n  verified total def transfer_by_index!(\n    i: Size,\n    j: Size,\n    amount: PositiveU64\n  ) -> res: Result[Unit, TransferError]\n    requires i < @accounts.size && j < @accounts.size\n    requires i != j\n    ensures  total_supply == old(total_supply)\n\n    from_acc = @accounts[i]\n    to_acc   = @accounts[j]\n\n    return Err(TransferError::AccountFrozen) if from_acc.frozen || to_acc.frozen\n    return Err(TransferError::InsufficientFunds) if from_acc.balance < amount\n    new_to = to_acc.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\n\n    @accounts[i].balance = from_acc.balance - amount\n    @accounts[j].balance = new_to\n\n    proof {\n      # `ProofLemma` verificado: prueba límites, `i != j` y deltas exactos (-amount, +amount)\n      Seq.lemma_sum_two_updates(@accounts.view, i, -amount.to_int, j, amount.to_int)\n    }\n\n    Ok(Unit)\n  end\nend",
             caption: "Verificado con `dm verify` (`theorems=3/3, verifier=PASS, tcb_entries=0`). Quitar `requires i != j` o sumar `+amount` a ambas cuentas falla inmediatamente en `ProofLemma` o `Ensures`."
+          },
+          {
+            type: "p",
+            text: "Llamar a un `spec def` desde código ejecutable en runtime es un **error de compilación**, ya que el código fantasma se borra por completo antes de generar código máquina. Los lemas `Seq.lemma_*` (como `Seq.lemma_sum_two_updates`) son axiomas de secuencias verificados integrados en el solver, y puedes escribir tus propios helpers `spec def` y bloques `proof { ... }` para guiar invariantes complejos."
           }
         ]
       },
@@ -258,7 +276,7 @@ window.DEMANTOID_BLOCK5_ES = [
         blocks: [
           {
             type: "concept",
-            why: "En equipos grandes y flujos asistidos por IA existe el riesgo de ***spec gaming***: «arreglar» una prueba fallida debilitando un `ensures` o escondiendo código bajo `trusted`.",
+            why: "En equipos grandes y flujos asistidos por IA existe el riesgo de *spec gaming*: «arreglar» una prueba fallida debilitando un `ensures` o escondiendo código bajo `trusted`.",
             when: "Emite certificados `.vir.txt` (`--emit-cert`) para auditorías, usa `dm verify --suggest` para recibir cláusulas copiables (`requires`/`decreases`/`invariant`) ante fallos agrupados por causa raíz con `secondary_labels`, y bloquea CI con `dm verify --check-lock specs.lock`.",
             how: "`--lock-specs` calcula el hash SHA-256 canónico de cada contrato, invariante de struct y frontera `trusted`/`extern_spec`. `--check-lock` verifica esa huella **antes** de ejecutar el solver."
           },
@@ -278,6 +296,10 @@ window.DEMANTOID_BLOCK5_ES = [
             code: "# Iteración local: imprime cláusulas copiables `requires`/`invariant`/`decreases` para obligaciones fallidas\ndm verify --suggest src/ledger.dm\n\n# Compuerta CI: exige que contratos y TCB coincidan con el lockfile revisado antes de probar todos los teoremas\ndm verify --check-lock specs.lock src/ledger.dm"
           },
           {
+            type: "p",
+            text: "Cuando una refactorización cambia solo el **cuerpo** de una función verificada sin tocar sus contratos ni sus bloques `trusted`, el hash SHA-256 de `specs.lock` permanece intacto. Si un cambio de especificación es legítimo y aprobado en revisión de código, regenera el lockfile explícitamente con `dm verify src/ledger.dm --lock-specs specs/ledger.lock` y sube el diff del lockfile en el mismo PR."
+          },
+          {
             type: "h3",
             text: "Fronteras Honestas del Solver: Qué Queda Fuera de `verified total def`"
           },
@@ -294,7 +316,8 @@ window.DEMANTOID_BLOCK5_ES = [
               ["Bitwise (`&`, `|`, `^`, `<<`, `>>`), máscaras y alineamiento potencia de 2", "**Nativo completo**", "Ideal para registros MMIO, cabeceras de paquetes y bitfields."],
               ["Structs MVS, `invariant` directos/anidados, `FixedArray`/`Array`/`Bytes` (McCarthy ROW), `GpuSlice` (`GpuBoundsSafe`)", "**Nativo completo**", "Usa `i != j` en índices del mismo array y `return if i >= n` en kernels GPU."],
               ["`if`/`elsif`, `match`/`case` (Or, Range, ADTs), `while` (`invariant`/`decreases`/`forall 0...i`), `decreases` recursivo, `spec def` + `proof`", "**Nativo completo**", "Usa siempre `0...i` semiabierto en `forall` y acota resultados recursivos contra overflow."],
-              ["Flotantes IEEE-754 (`Float16`/`BFloat16`/`Float32`/`Float64`)", "**Fuera del núcleo SMT**", "Mantén aritmética flotante en `def` o `gpu kernel def`; verifica índices y dimensiones en helpers `verified`."],
+              ["Multiplicación entera no lineal (`x * y` con dos variables libres) y timeout / respaldo `Opaque`", "**Parcial / Respaldo `Opaque`**", "Combinaciones lineales (`k * x`) y divisores constantes se prueban nativamente; si una expresión no lineal o demasiado compleja cae en `Opaque` (con nota diagnóstica explícita), acota rangos o factoriza con helpers/lemas."],
+              ["Flotantes IEEE-754 (`Float16`/`BFloat16`/`Float32`/`Float64`)", "**Cómputo permitido; redondeo fuera del SMT**", "El cálculo flotante está permitido dentro de `verified` y `verified gpu kernel def` ([Capítulo 5.4](#guide/gpu-compute-and-ml)) siempre que los predicados de contrato restrinjan enteros, tamaños y límites."],
               ["Operaciones de `String`/`StrView` en heap (regex, JSON, formato) e I/O", "**Opaco (fuera de `verified`)**", "Parsea texto externo una vez en la frontera hacia tipos refinados y pásalos a `verified total def`."],
               ["Bucles `while` sin anotaciones o recursión sin cota", "**Rechazado en `verified total`**", "Añade `invariant` + `decreases`, o deja bucles de eventos/I/O en `def` normal."],
               ["FFI en C (`extern_spec`) y bloques `trusted`", "**Frontera axiomática (TCB)**", "Encapsula en structs RAII mínimos y audita con `dm audit` ([FFI en C y Auditoría](#guide/c-ffi-and-audit))."]
@@ -418,6 +441,12 @@ window.DEMANTOID_BLOCK5_ES = [
             kind: "verified",
             title: "Cero UB en código no verificado o `trusted`",
             text: "`demantoid-codegen-llvm` nunca emite `@llvm.assume`, `range(...)` ni `nsw`/`nuw` derivados de contratos en funciones sin `verified`, en funciones `trusted` o cuando `--runtime-contracts` está activo. Además, los mutadores ARC integrados (`<<`, `push!*`, `clone`) desactivan `nosync` para que `-O3` jamás rompa atómicos entre hilos."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Solidez en fronteras no verificadas, C FFI y contratos `trusted`/`extern_spec`",
+            text: "Bajo `--verified -O3`, los chequeos en runtime se eliden y los `requires` pasan a `@llvm.assume`: si código no verificado o un llamador en C viola un `requires`, entregar una suposición falsa a LLVM provoca **Undefined Behavior (UB)**. Valida siempre las entradas externas en la frontera pública (p. ej. `Type.try_new`) o conserva `--runtime-contracts` (`--contracts=always`) cuando llamadores no confiables invoquen funciones verificadas directamente. De igual modo, un `ensures` falso dentro de `trusted` o `extern_spec` puede inyectar hechos inválidos (`@llvm.assume` / `range(...)`) — motivo por el cual `dm audit --strict-ffi` y `specs.lock` aíslan cada entrada TCB para revisión obligatoria."
           }
         ]
       },
@@ -458,13 +487,13 @@ window.DEMANTOID_BLOCK5_ES = [
             caption: "Flags completos de optimización, LTO, PGO e inspección en `dm build`",
             headers: ["Flag", "Comportamiento exacto"],
             rows: [
-              ["`-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`, `-Ofast`", "`-O1` es el valor por defecto de `dm run`; `-O2` (thin LTO) de `dm build`; `-O3` activa full LTO + auto-parallel POSIX; `-Os`/`-Oz` optimizan tamaño; `-Ofast` añade `--fast-math`."],
+              ["`-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`, `-Ofast`", "`-O1` es el valor por defecto de `dm run`; `-O2` (thin LTO) de `dm build`; `-O3` activa full LTO + auto-parallel POSIX; `-Os`/`-Oz` optimizan tamaño; `-Ofast` añade `--fast-math` (permite reasociación FP y asume ausencia de `NaN`/`Inf`, así que nunca lo uses donde se requiera reproducibilidad estricta IEEE-754 o propagación de `NaN`)."],
               ["`--verified`", "Ejecuta `demantoid-verify` antes de generar código (aborta si falla algún teorema) y elide automáticamente chequeos de contratos en runtime a partir de `-O2`."],
-              ["`--runtime-contracts` / `--no-runtime-contracts`", "Fuerza explícitamente conservar o eliminar los chequeos de contratos en runtime, anulando el comportamiento por defecto de `--verified`."],
+              ["`--runtime-contracts` / `--no-runtime-contracts`", "Alias abreviados de `--contracts=always` y `--contracts=off` (junto con `--contracts=debug`): fuerzan conservar o eliminar los chequeos en runtime anulando el valor por defecto de `--verified`."],
               ["`--lto none|thin|full`", "Selecciona *Link-Time Optimization* entre módulos Demantoid compilados."],
               ["`--rt-lto`", "Habilita LTO multi-lenguaje con el bitcode de `demantoid-rt` para inline directo de helpers calientes del runtime en código de usuario."],
               ["`--pgo-gen` / `--pgo-use <profile>`", "Optimización Guiada por Perfil en dos fases: instrumenta un binario de entrenamiento (`--pgo-gen`), fusiona con `llvm-profdata` y recompila (`--pgo-use`) con pesos reales de ramas."],
-              ["`--auto-parallel` / `--no-auto-parallel` / `--par-threshold <n>`", "Paraleliza bucles puros de reducción `Int64` (`+=`/`*=`, paso `+1`) sobre pthreads cuando las iteraciones son `>= n` (por defecto `262144`)."],
+              ["`--auto-parallel` / `--no-auto-parallel` / `--par-threshold <n>`", "Paraleliza bucles puros de reducción `Int64` y `Float64` (`+=`/`*=`, paso `+1`) sobre pthreads cuando las iteraciones son `>= n` (por defecto `262144`)."],
               ["`--opt-report`", "Imprime conteos exactos de plegado AST, pureza/aliasing, `@llvm.assume`/`range`/`nsw`/`nuw` emitidos y reducción de líneas de IR."],
               ["`--emit-llvm <f.ll>` / `--emit-llvm-unopt <f.ll>` / `--emit-asm <f.s>` / `--emit-bc <f.bc>`", "Guarda el IR optimizado, el IR previo a `opt`, ensamblador nativo o bitcode LLVM para inspección."]
             ]
@@ -581,6 +610,10 @@ window.DEMANTOID_BLOCK5_ES = [
             ]
           },
           {
+            type: "p",
+            text: "Si hay varios drivers o dispositivos en el sistema, `demantoid-rt` selecciona automáticamente por prioridad —NVIDIA CUDA (`libcuda.so.1`) → AMD ROCm (`libamdhip64.so`) → Intel Level Zero / SPIR-V (`libze_loader.so.1`) → fallback CPU— y `DEMANTOID_GPU_BACKEND=cpu` permite forzar el ejecutor CPU determinista en cualquier momento. Dentro de `gpu kernel def`, las asignaciones en heap y la E/S del host (`puts`, archivos, sockets) están prohibidas, y las características exclusivas de GPU como `shared_mem` o `subgroup_shuffle` se protegen mediante `dispatch gpu` (cayendo limpiamente a la rama `else` en CPU)."
+          },
+          {
             type: "callout",
             kind: "info",
             title: "Matemática de dispositivo autocontenida (cero `libdevice` ni OCML)",
@@ -612,6 +645,12 @@ window.DEMANTOID_BLOCK5_ES = [
             kind: "warning",
             title: "Por qué los nombres de fabricante se rechazan estáticamente en `dispatch gpu`",
             text: "Escribir `when cap(\"cuda\")`, `when cap(\"rocm\")`, `when cap(\"nvidia\")`, `when cap(\"amd\")` o `when cap(\"intel\")` es un **error de compilación en `dm check`**. Despachar únicamente por capacidades canónicas (`f16`, `bf16`, `fp8`, `fp4`, `matrix_f16`, `matrix_bf16`, `matrix_fp8`, `matrix_fp4`, `subgroup_shuffle`, `shared_mem`, `async_copy`, `atomics_f32`, `hardware_gpu`) garantiza que tu código se acelere en cualquier GPU actual o futura que implemente la característica."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Semántica de `fast_math do`, límites del host, VRAM OOM y carreras entre hilos GPU",
+            text: "`fast_math do ... end` emite banderas LLVM fast-math (`nnan ninf reassoc contract` / fusión FMA): omítelo si las entradas pueden contener `NaN`/`Inf` o exigen reproducibilidad estricta IEEE-754. En el lanzamiento, `Gpu.launch` valida los límites de buffers del host y errores de VRAM OOM y sincroniza antes de `to_array`; pasa siempre buffers distintos para entradas y `mut out` (nunca hagas aliasing entre `d_x` y `d_out`). Recuerda también que `GpuBoundsSafe` demuestra seguridad de **límites de memoria**, mientras que evitar carreras de escritura entre hilos GPU (asegurando que cada hilo escriba en un índice único como `out[gid]`) sigue siendo responsabilidad del autor del kernel."
           }
         ]
       },
@@ -652,6 +691,12 @@ window.DEMANTOID_BLOCK5_ES = [
             doctest: true,
             code: "module Ch54QuantDispatchDemo\n\nimport std.gpu\nimport std.ml\n\ndef select_weight_format -> StrView\n  dispatch gpu\n    when cap(\"matrix_fp4\") then \"fp4x2\"\n    when cap(\"matrix_fp8\") then \"fp8_e4m3\"\n    else \"fp32_fallback\"\n  end\nend\n\ndef main -> Int64\n  weights = [1.5_f32, -2.0_f32, 0.5_f32, 4.0_f32]\n  fmt = select_weight_format\n\n  # Cuantizar pesos FP32 a OCP FP8 (1 byte/peso) y FP4x2 empaquetado (2 pesos/byte)\n  q8 = ml.quantize_fp8_e4m3(weights)\n  r8 = ml.dequantize_fp8_e4m3(q8)\n  q4 = ml.quantize_fp4x2(weights)\n  r4 = ml.dequantize_fp4x2(q4, 4)\n\n  assert q8.size == 4_u64 && r8.size == 4_u64\n  assert q4.size == 2_u64 && r4.size == 4_u64\n  puts \"format=#{fmt} q8_bytes=#{q8.size} q4_bytes=#{q4.size}\"\n  0\nend",
             caption: "Verificado con `dm check`. Selecciona el formato óptimo mediante `dispatch gpu` solo por capacidades y cuantiza pesos FP32 a OCP `Float8E4M3` (4× menor) y `Float4x2` (8× menor)."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Saturación FP8/FP4, longitudes impares, dimensiones en `ml.matmul` y ejecución GPU vs. CPU",
+            text: "Al convertir valores fuera de rango, los tipos OCP saturan limpiamente al máximo finito (`Float8E4M3` acota en `±448.0`; `Float4E2M1` en `±6.0`). En `ml.quantize_fp4x2`, una longitud impar rellena el nibble alto final con `0.0_f4` (y `dequantize_fp4x2(q4, count)` recorta al `count` original). Antes de llamar a `ml.matmul(a, b, m, n, k)`, asegura que `a.len == m * k` y `b.len == k * n`. Por último, en `std.ml` los kernels sobre `GpuBufF32` y los wrappers respaldados por `Gpu.launch` (`silu`, `gelu`, `swiglu`, `geglu`, `softcap`, `matmul`, `adamw_step!`) se ejecutan en el backend GPU activo (con respaldo automático a CPU), mientras que utilidades de host sobre `Array[Float32]` (`rms_norm`, `layer_norm`, `softmax`, `rope_apply!`, `argmax` y cuantización) corren directamente en CPU."
           },
           {
             type: "code",

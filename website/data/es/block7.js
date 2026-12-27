@@ -63,6 +63,12 @@ window.DEMANTOID_BLOCK7_ES = [
             lang: "bash",
             title: "Ejecutar, filtrar y verificar tipos en suites de pruebas",
             code: "# Descubrir y ejecutar en paralelo todos los *_test.dm y *_spec.dm en tests/\ndm test tests/\n\n# Ejecutar con trampas DME FFI (`DM_ALLOC_DEBUG=1`) o actualizar snapshots\ndm test tests/ --ffi-debug\ndm test tests/ --update-snapshots\n\n# Filtrar ejemplos, activar verificación o validar código #[cfg(test)] sin enlazar\ndm test examples/07_rspec_factories_and_mocks_spec.dm --filter \"Factories\"\ndm check --test src/billing.dm"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Primera ejecución de `expect_snapshot!` y bloques `describe` junto a código fuente",
+            text: "**Snapshots en local y en CI:** `test.expect_snapshot!(name, actual)` compara contra `__snapshots__/<name>.snap` (en la primera ejecución crea la línea base si el archivo aún no existe; una vez confirmado en git, cualquier divergencia falla el test en CI a menos que pases explícitamente `dm test --update-snapshots` o `DM_UPDATE_SNAPSHOTS=1`). **Tests junto al código de producción:** los bloques `#[cfg(test)] describe ... end` pueden vivir tanto en archivos dedicados `*_spec.dm` / `*_test.dm` como directamente dentro de módulos `src/*.dm` normales, ya que `dm build` los elimina por completo del binario de release."
           }
         ]
       },
@@ -102,8 +108,8 @@ window.DEMANTOID_BLOCK7_ES = [
           {
             type: "callout",
             kind: "tip",
-            title: "Orden determinista de hooks y fallos suaves",
-            text: "Los hooks `before_each` se ejecutan **de afuera hacia adentro** (padre → hijo) mientras `after_each` y `after_all` se ejecutan **de adentro hacia afuera** (LIFO). Como `expect(...)` acumula fallos suaves dentro de `it`, la limpieza siempre corre y el resumen final lista todos los ejemplos fallidos juntos."
+            title: "Orden determinista de hooks, fallos suaves vs `assert` y fixtures bajo MVS",
+            text: "**Ciclo de vida y fallos en hooks:** `before_each` corre **de afuera hacia adentro** (padre → hijo) y `after_each`/`after_all` **de adentro hacia afuera** (LIFO). Si `before_each` falla, el cuerpo del `it` se omite pero `after_each` sigue ejecutándose para limpiar recursos. **`expect(...)` vs `assert`:** prefiere `expect(...)` dentro de `it` — registra fallos suaves para que `after_each` y los ejemplos siguientes sigan corriendo, mientras que un `assert` duro aborta de inmediato. **Fixtures bajo MVS:** evita globales mutables compartidos; usa funciones helper/factories que devuelvan structs propios nuevos por cada `it`, o reinicia estado propio deterministamente en `before_each`."
           }
         ]
       },
@@ -133,6 +139,12 @@ window.DEMANTOID_BLOCK7_ES = [
             lang: "dm",
             title: "Factories tipadas con secuencias, transients, traits y `parent:` (`examples/07_rspec_factories_and_mocks_spec.dm`)",
             code: "#[cfg(test)]\nfactory Org do\n  sequence(:id) { |n| n * 10 }\n  name \"Demantoid Labs\"\nend\n\n#[cfg(test)]\nfactory User do\n  sequence(:id) { |n| n }\n  sequence(:email) { |n, ctx| \"user#{n}@#{ctx.domain}\" }\n  name   \"  Alice  \"\n  role   Role::Member\n  active true\n  tags   []\n\n  transient do\n    domain \"example.com\"\n    tag_count 0\n  end\n\n  trait :admin do\n    role Role::Admin\n    name \"  Admin  \"\n  end\n\n  trait :with_tags do\n    after_build do |mut u, ctx|\n      i = 0\n      while i < ctx.tag_count\n        u.tags.push!(\"tag-#{i}\")\n        i += 1\n      end\n    end\n  end\n\n  org { Factory.build(Org) }\n  after_build { |mut u| u.normalize! }\nend\n\n#[cfg(test)]\nfactory :super_admin, User, parent: User do\n  role Role::SuperAdmin\n  active true\nend\n\n# Uso dentro de `it`:\n# Factory.reset_sequences!\n# u1 = Factory.build(User)                                          # id=1, email=\"user1@example.com\", name=\"Alice\"\n# u2 = User.factory(:admin, :with_tags, domain: \"demantoid.dev\", tag_count: 2)\n# batch = Factory.build_list(User, 4, :with_tags, tag_count: 3)\n# (p1, p2) = Factory.build_pair(User)"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Persistencia de secuencias y precedencia entre traits",
+            text: "Los contadores `sequence(:campo)` persisten de forma monotónica entre specs de la misma ejecución — llama a `Factory.reset_sequences!` dentro de `before_each` siempre que tus pruebas aserten IDs deterministas independientes del orden de ejecución. Al apilar varios traits que modifican el mismo campo (`User.factory(:member, :admin)`), **los traits posteriores sobrescriben a los anteriores**, y las sobreescrituras explícitas por nombre tienen siempre la última palabra."
           }
         ]
       },
@@ -167,6 +179,12 @@ window.DEMANTOID_BLOCK7_ES = [
             lang: "dm",
             title: "Relojes deterministas, stubs por instancia seguros con MVS, spies, `in_order` y `mock(Trait)` (`examples/07_rspec_factories_and_mocks_spec.dm`)",
             code: "#[cfg(test)]\ndescribe \"Factories & Native Mocks\" do\n  it \"supports MVS-safe instance mocking, Clock sequences, and compile-time trait doubles\" do\n    # 1. Secuencia determinista en el reloj monotónico\n    allow(Clock.monotonic_ns).to_return_sequence([1000, 2000, 5000])\n    expect(Clock.monotonic_ns).to_eq(1000)\n    expect(Clock.monotonic_ns).to_eq(2000)\n    expect(Clock.monotonic_ns).to_eq(5000)\n\n    # 2. Mocking de instancia concreta: stubbea `bus_a` mientras `bus_b` corre código real\n    bus_a = PciBus.new_q35\n    bus_b = PciBus.new_q35\n    allow(bus_a.ecam_read).to_return(0x1234_5678_u64)\n    expect(bus_a.ecam_read(0xE000_0000_u64, 4_u32)).to_eq(0x1234_5678_u64)\n    expect(bus_b.ecam_read(0xE000_0000_u64, 4_u32)).to_eq(0x29C0_8086_u64)\n\n    # 3. Doble de trait en tiempo de compilación: 0 vtable, 0 costo en producción\n    store = mock(BlockStore) do |m|\n      m.allow(:sector_size).to_return(512_u64)\n      m.expect(:read_sector).with(0_u64).once.and_return(Ok(0xAA55))\n      m.expect(:flush!).never\n    end\n    expect(boot_sector(store)).to_be_ok_eq(0xAA55)\n  end\n\n  it \"verifies spies, argument matchers, and strict call ordering\" do\n    with_mocks do\n      spy(AhciController#mmio_write!)\n      in_order do\n        expect_call(AhciController#mmio_write!).with(0xC002_0004_u64, 4_u32, any_arg).once\n        expect_no_call(dangerous_reset)\n      end\n      mut ahci = AhciController.new(writes: 0)\n      ahci.mmio_write!(0xC002_0004_u64, 4_u32, 0xDEADBEEF_u64)\n      expect(ahci.writes).to_eq(1)\n    end\n  end\nend"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Cuándo se verifican las expectativas, métodos no stubbeados y concurrencia",
+            text: "**Verificación automática al salir:** las expectativas (`expect_call`, `expect_no_call`, `in_order`) se comprueban al cerrar el bloque `it` o `with_mocks do ... end`; si un método esperado **nunca fue llamado**, se invocó de más o rompió el orden de `in_order`, el spec falla mostrando los conteos esperados frente a los reales. **Métodos sin stub:** invocar un método no configurado sobre un doble `mock(Trait)` falla el test con un diagnóstico claro (en cambio, `allow` sobre funciones o instancias reales deja pasar al código original cuando los argumentos no coinciden). **MVS y concurrencia:** los mocks de instancia sobreviven limpiamente a movimientos `take` y quedan aislados por test; evita compartir estado de mocks sin sincronización entre hilos de `task_scope`."
           },
           {
             type: "callout",
@@ -277,7 +295,13 @@ window.DEMANTOID_BLOCK7_ES = [
             type: "callout",
             kind: "tip",
             title: "Mide directamente la optimización guiada por pruebas",
-            text: "Pasa `--verified --opt-report` a `dm bench` para observar cómo las cláusulas demostradas `requires`/`ensures`/`invariant` inyectan `@llvm.assume`, `range(...)` y `willreturn` en LLVM 23 (consulta [Optimización Guiada por Pruebas en LLVM](#guide/llvm-proof-optimization))."
+            text: "Pasa `--verified --opt-report` a `dm bench` para observar cómo las cláusulas demostradas `requires`/`ensures`/`invariant` inyectan `@llvm.assume`, `range(...)` y `willreturn` en LLVM 23 (consulta [Optimización Guiada por Pruebas en LLVM](#guide/llvm-proof-optimization)). Si alguna prueba falla, `dm bench --verified` aborta **antes de cronometrar** para nunca reportar cifras de código no verificado."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "¿Y si LLVM `-O3` pliega a constante o elimina mi bucle de benchmark puro?",
+            text: "En bucles puros sin efectos visibles, LLVM `-O3` puede plegar el resultado en tiempo de compilación o eliminar código muerto hasta reducir el tiempo a `0 ns`. Alimenta siempre entradas dependientes de ejecución (o acumula y retorna/inspecciona el resultado final fuera del bucle medido, p. ej. imprimiendo o asertando el checksum) para obligar a que el trabajo real se ejecute en cada iteración."
           }
         ]
       },
@@ -297,14 +321,25 @@ window.DEMANTOID_BLOCK7_ES = [
             items: [
               "**Consciente del AST:** distingue limpiamente encabezados `module Foo` de bloques `module Foo ... end` y firmas abstractas en `trait`/`extern_spec` frente a métodos por defecto con cuerpo.",
               "**Cero pérdida de contenido:** jamás reescribe ni borra comentarios, atributos `#[repr(C, align(N))]` ni cláusulas `requires`/`ensures`/`invariant`.",
-              "**Compuerta rápida de CI (`--check`):** imprime `OK   <ruta>` o `DIFF <ruta>` sin modificar archivos y retorna código de salida distinto de cero ante cualquier diferencia."
+              "**Compuerta rápida de CI (`--check`):** imprime `OK   <ruta>` o `DIFF <ruta>` sin modificar archivos y retorna código de salida distinto de cero ante cualquier diferencia.",
+              "**Herramientas diarias (`dm fix`, `dm repl`, `dm doc`, `.dm-cache/`):** `dm fix [--dry-run]` aplica sugerencias mecánicas `FixIt` del compilador; `dm repl` abre una sesión interactiva `-O0`; `dm doc <ruta> [--out <dir>]` genera documentación Markdown desde firmas `pub` y contratos; y `dm run` reutiliza artefactos incrementales en `.dm-cache/`. Todos los errores llevan códigos de dominio estables (`L`/`P`/`D`/`T`/`M`/`N`/`F`/`V`/`G`/`C`) y soportan `DM_BACKTRACE=1`."
             ]
+          },
+          {
+            type: "p",
+            text: "Además del formateo, el binario único incluye tres utilidades complementarias para el día a día: `dm fix` aplica parches `FixIt` seguros sugeridos por el parser y el typechecker (con `--dry-run` para vista previa), `dm repl` ofrece exploración interactiva inmediata y `dm doc` genera referencia Markdown directamente desde tus comentarios `#`, firmas `pub` y contratos `requires`/`ensures`."
           },
           {
             type: "code",
             lang: "bash",
             title: "Formateo, Quick Fixes (`dm fix`), REPL (`dm repl`) y Documentación (`dm doc`)",
-            code: "# Formatear archivos en sitio o verificar estilo en CI\ndm fmt src/*.dm tests/*_test.dm tests/*_spec.dm\ndm fmt --check src/*.dm\n\n# Aplicar automáticamente FixIts seguros del parser y typechecker\ndm fix src/main.dm\n\n# Sesiones interactivas y generación de documentación Markdown desde `#` + contratos\ndm repl\ndm doc std/os/ffi.dm --out docs/api"
+            code: "# Formatear archivos en sitio o verificar estilo en CI\ndm fmt src/*.dm tests/*_test.dm tests/*_spec.dm\ndm fmt --check src/*.dm tests/*_test.dm tests/*_spec.dm\n\n# Aplicar automáticamente FixIts seguros (--dry-run previsualiza sin editar)\ndm fix --dry-run src/main.dm\ndm fix src/main.dm\n\n# Sesiones interactivas -O0 y generación de documentación Markdown desde pub + contratos\ndm repl\ndm doc std/os/ffi.dm --out docs/api"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Qué pasa si `dm fmt` o `dm fix` corren sobre un archivo con errores de sintaxis?",
+            text: "Ambos abortan de forma segura con código de salida distinto de cero y el diagnóstico del parser **sin modificar ni truncar el archivo en disco**."
           }
         ]
       },
@@ -323,10 +358,11 @@ window.DEMANTOID_BLOCK7_ES = [
             caption: "Capacidades en vivo ofrecidas por `dm lsp`",
             headers: ["Capacidad LSP", "Método / Disparador", "Qué obtienes en el editor"],
             rows: [
-              ["**Diagnósticos con códigos y verificación en `didSave`**", "`didOpen`, `didChange`, `didSave`, `didClose`", "Publica códigos estructurados (`L`/`P`/`D`/`T`/`M`/`N`/`F`/`V`/`G`/`C`), `Severity::Warning`, `label`, `notes` y `helps`; expande `#[derive(...)]`, lee buffers abiertos en imports locales y corre `demantoid-verify` al guardar (`didSave`)."],
-              ["**Quick Fixes y Formateo**", "`textDocument/codeAction`, `textDocument/formatting`", "Aplica `FixIt` en 1 clic (`Ctrl+.`) y formatea con `dm fmt` directamente en el editor."],
-              ["**Hover e Inlay Hints semánticos**", "`textDocument/hover`, `textDocument/inlayHint`, `textDocument/signatureHelp`", "Tipos inferidos en variables locales y firmas, estado `verified total` y contratos `requires`/`ensures`."],
-              ["**Navegación y Refactoring**", "`definition`, `documentSymbol`, `references`, `rename`, `completion`", "Salto a definiciones locales y `std/`, esquema de símbolos (`Ctrl+Shift+O`), referencias, renombrado y autocompletado."]
+              ["**Diagnósticos en vivo y verificación en `didSave`**", "`didOpen`, `didChange`, `didSave`, `didClose`", "Diagnósticos en tiempo real de sintaxis, tipos, MVS (`mut`/`take`/`uses`), vistas de 2ª clase y `no_alloc`; ejecuta `demantoid-verify` en `didSave` para funciones `verified` y activa `#[cfg(test)]`/`#[cfg(bench)]` según el archivo."],
+              ["**Hover semántico e Inlay Hints**", "`textDocument/hover`, `textDocument/inlayHint`", "Tipos inferidos en variables locales sin anotación, pistas `: Type` en línea, firmas completas, estado `verified total` y contratos `requires`/`ensures`."],
+              ["**Quick Fixes y Formateo**", "`textDocument/codeAction`, `textDocument/formatting`", "Aplica `FixIt` del compilador en 1 clic (`Ctrl+.`) y formatea canónicamente con `dm fmt` al guardar."],
+              ["**Autocompletado y Signature Help**", "`textDocument/completion`, `textDocument/signatureHelp`", "`@campos`, métodos de struct/trait/extend, palabras clave, los 67 módulos `std.*` y firmas de parámetros en vivo con seguimiento de `activeParameter`."],
+              ["**Navegación, Símbolos y Renombrado**", "`documentSymbol`, `definition`, `references`, `rename`", "Esquema de símbolos (`Ctrl+Shift+O`), salto a definiciones locales y en `std/`, búsqueda de referencias y renombrado en el documento."]
             ]
           },
           {
@@ -340,6 +376,12 @@ window.DEMANTOID_BLOCK7_ES = [
             lang: "json",
             title: "Configuración opcional en `.vscode/settings.json` para un binario personalizado",
             code: "{\n  \"demantoid.compilerPath\": \"${workspaceFolder}/target/release/dm\",\n  \"demantoid.enableLsp\": true\n}"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Neovim / Helix / Zed y fluidez de `didSave`",
+            text: "Para cualquier editor LSP genérico (Neovim `lspconfig`, Helix `languages.toml`, Zed), basta registrar el comando `dm lsp` sobre `stdio` con marcador de raíz `demantoid.toml` (o `.git`). Al guardar, la verificación formal `demantoid-verify` corre de forma asíncrona/incremental sobre `didSave` sin congelar el teclado ni el autocompletado mientras escribes."
           }
         ]
       },
@@ -364,6 +406,12 @@ window.DEMANTOID_BLOCK7_ES = [
             kind: "verified",
             title: "Protege contra la deriva silenciosa de contratos con `specs.lock`",
             text: "Cuando fortalezcas o actualices intencionalmente un contrato formal o un símbolo FFI auditado, regenera el lockfile con `dm verify src/core_ledger.dm --lock-specs specs/specs.lock` y revisa explícitamente el diff de `specs.lock` en el pull request (ver [Verificación Formal II](#guide/formal-verification-2) y [C FFI y Auditoría TCB](#guide/c-ffi-and-audit))."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Consejos prácticos de CI: subdirectorios, caché `.dm-cache/` y cross-compilación",
+            text: "**Proyectos anidados:** si `src/` tiene subdirectorios, sustituye `src/*.dm` por `$(find src -name '*.dm')` en las etapas `dm fmt --check` y `dm check`. **Velocidad en CI:** cachea `.dm-cache/` entre ejecuciones del pipeline para reutilizar artefactos incrementales. **Cross-compilación (`--target arm64`):** enlazar un ejecutable para una arquitectura extranjera requiere un sysroot/linker del objetivo instalado en el runner, mientras que `dm build --target arm64 --emit=obj`, `dm check` y `dm verify` funcionan de inmediato sin toolchain cruzada."
           }
         ]
       }
@@ -455,7 +503,7 @@ window.DEMANTOID_BLOCK7_ES = [
                 label: "1. JSON/TOML ValueArena",
                 lang: "dm",
                 title: "Parsear JSON y TOML en un `ValueArena` unificado y consultar con seguridad (`std.data.{value,json,toml}`)",
-                intro: "Parsea tanto JSON como TOML en exactamente el mismo DOM O(1) `ValueArena`, consulta rutas anidadas de forma segura y convierte TOML directamente a JSON sin structs intermedios (ver [Redes, Criptografía y Datos](#guide/std-net-crypto-and-data)).",
+                intro: "Parsea tanto JSON como TOML en exactamente el mismo DOM O(1) `ValueArena`, consulta rutas anidadas de forma segura y convierte TOML directamente a JSON sin structs intermedios (ver [Redes, Criptografía y Datos](#guide/std-net-crypto-and-data)). Nota: `?? 0` provee un valor por defecto ante claves ausentes o de tipo distinto; para validación estricta de configuración usa `ja.as_int(port_id) or return 1` (o `or return Err(...)`).",
                 code: "module RecipeValueArena\n\nimport std.data.value\nimport std.data.json\nimport std.data.toml\n\ndef main -> Int64\n  # 1. Parsear JSON en un ValueArena O(1) y consultar rutas anidadas con seguridad\n  raw_json = \"{\\\"service\\\":{\\\"name\\\":\\\"billing\\\",\\\"port\\\":8080,\\\"replicas\\\":3}}\"\n  ja = json.parse(raw_json) or return 1\n  name_id = ja.path(ja.root, \"service.name\") or return 1\n  port_id = ja.path(ja.root, \"service.port\") or return 1\n  puts \"JSON service=#{ja.as_str(name_id) ?? \"\"} port=#{ja.as_int(port_id) ?? 0}\"\n\n  # 2. Parsear TOML en el mismo ValueArena y convertir TOML -> JSON\n  raw_toml = \"port = 9090\\n[server]\\nhost = \\\"127.0.0.1\\\"\\n\"\n  ta = toml.parse(raw_toml) or return 1\n  host_id = ta.path(ta.root, \"server.host\") or return 1\n  puts \"TOML host=#{ta.as_str(host_id) ?? \"\"} as JSON: #{json.stringify(ta)}\"\n  0\nend"
               },
               {
@@ -469,21 +517,21 @@ window.DEMANTOID_BLOCK7_ES = [
                 label: "3. Firma y Verificación Ed25519",
                 lang: "dm",
                 title: "Firmar y verificar mensajes con Ed25519 + `zeroize!` volátil (`std.crypto`)",
-                intro: "Deriva una clave pública Ed25519 a partir de una semilla de 32 bytes, firma y verifica payloads según RFC 8032 y borra el material secreto de memoria con escrituras volátiles `crypto.zeroize_fixed32!`.",
-                code: "module RecipeEd25519\n\nimport std.crypto\nimport std.crypto.encoding\n\ndef seed_from_hex(hex: StrView) -> Result[FixedArray[UInt8, 32], ParseError]\n  raw = try encoding.hex_decode(hex)\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  Ok(out)\nend\n\ndef main -> Int64\n  mut seed = seed_from_hex(\"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\") or return 1\n  pub_key  = crypto.ed25519_public_key(seed)\n  payload  = \"release-v0.2.0:sha256=abcdef\"\n\n  sig = crypto.ed25519_sign(seed, payload.as_bytes)\n  assert crypto.ed25519_verify(pub_key, payload.as_bytes, sig)\n  assert !crypto.ed25519_verify(pub_key, \"tampered\".as_bytes, sig)\n\n  # Borrar material secreto con escrituras volátiles\n  crypto.zeroize_fixed32!(mut seed)\n  0\nend"
+                intro: "Deriva una clave pública Ed25519 a partir de una semilla de 32 bytes (validando `raw.size == 32_u64` antes de copiar para que cadenas hex cortas o largas jamás entren en pánico ni se trunquen silenciosamente), firma y verifica payloads según RFC 8032 y borra el material secreto con escrituras volátiles `crypto.zeroize_fixed32!`.",
+                code: "module RecipeEd25519\n\nimport std.crypto\nimport std.crypto.encoding\nimport std.error\n\ndef seed_from_hex(hex: StrView) -> Result[FixedArray[UInt8, 32], ParseError]\n  raw = try encoding.hex_decode(hex)\n  return Err(ParseError.at(0, \"expected 32-byte hex seed\")) if raw.size != 32_u64\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  Ok(out)\nend\n\ndef main -> Int64\n  mut seed = seed_from_hex(\"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\") or return 1\n  pub_key  = crypto.ed25519_public_key(seed)\n  payload  = \"release-v0.2.0:sha256=abcdef\"\n\n  sig = crypto.ed25519_sign(seed, payload.as_bytes)\n  assert crypto.ed25519_verify(pub_key, payload.as_bytes, sig)\n  assert !crypto.ed25519_verify(pub_key, \"tampered\".as_bytes, sig)\n\n  # Borrar material secreto con escrituras volátiles\n  crypto.zeroize_fixed32!(mut seed)\n  0\nend"
               },
               {
                 label: "4. task_scope + Channel",
                 lang: "dm",
                 title: "Productor/consumidor paralelo estructurado con `task_scope` y `Channel[T]`",
-                intro: "Distribuye trabajo entre hilos reales del SO con `task_scope` (con auto-join garantizado al salir del bloque) y coordina contrapresión mediante un `Channel[Int64]` acotado (ver [Concurrencia Estructurada](#guide/concurrency-task-scope)).",
-                code: "module RecipeTaskChannel\n\nimport std.sync.channel\n\ndef main -> Int64\n  ch = Channel[Int64].bounded(16)\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = ch.send!(i * i)\n        i += 1\n      end\n      ch.close!\n      0\n    end\n    cons = s.spawn do\n      acc = 0\n      while Some(item) = ch.recv!\n        acc += item\n      end\n      acc\n    end\n    _ = prod.join\n    cons.join\n  end\n  puts \"Sum of squares 1..50 = #{total}\"\n  0\nend"
+                intro: "Distribuye trabajo entre hilos reales del SO con `task_scope` (con auto-join garantizado al salir del bloque) y coordina contrapresión mediante un `Channel[Int64]` acotado (ver [Concurrencia Estructurada](#guide/concurrency-task-scope)). **Advertencia:** olvidar `ch.close!` — o retornar antes de cerrar el canal — bloquea indefinidamente al consumidor esperando en `ch.recv!`; en producción envuélvelo siempre con `defer { ch.close! }`.",
+                code: "module RecipeTaskChannel\n\nimport std.sync.channel\n\ndef main -> Int64\n  ch = Channel[Int64].bounded(16)\n  total = task_scope do |s|\n    prod = s.spawn do\n      defer { ch.close! }\n      i = 1\n      while i <= 50\n        _ = ch.send!(i * i)\n        i += 1\n      end\n      0\n    end\n    cons = s.spawn do\n      acc = 0\n      while Some(item) = ch.recv!\n        acc += item\n      end\n      acc\n    end\n    _ = prod.join\n    cons.join\n  end\n  puts \"Sum of squares 1..50 = #{total}\"\n  0\nend"
               },
               {
                 label: "5. C FFI Seguro + Drop",
                 lang: "dm",
                 title: "Envolver una biblioteca C con `extern_spec`, `trusted(reason: ...)` e `impl Drop`",
-                intro: "Encapsula un `RawPtr` opaco de C dentro de un struct propietario con comprobaciones de nulo, `close!` idempotente, `impl Drop` determinista y auto-enlace por módulo (`link: \"m\"`) auditable vía `dm audit` (ver [C FFI y Auditoría TCB](#guide/c-ffi-and-audit)).",
+                intro: "Encapsula un `RawPtr` opaco de C dentro de un struct propietario con comprobaciones de nulo, `close!` idempotente, `impl Drop` determinista y auto-enlace por módulo (`link: \"m\"`) auditable vía `dm audit` (ver [C FFI y Auditoría TCB](#guide/c-ffi-and-audit)). En producción, comprueba `return None if ffi.null?(ptr)` para devolver `Option[SafeCounter]` si falla la reserva en C, y enlaza tu biblioteca real con `--c-src counter.c` (o `link: \"counter_c\"`).",
                 code: "module RecipeCFfiRaii\n\nimport std.os.ffi\n\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\nextern_spec(\"counter_c\")\n  def create(label: ffi.CStr, init: Int64) -> RawPtr as \"dm_counter_create\"\n  def inc!(handle: RawPtr) -> Int64                  as \"dm_counter_inc\"\n  def free!(handle: RawPtr)                          as \"dm_counter_free\"\nend\n\npub struct SafeCounter\n  raw: RawPtr\nend\n\nimpl Drop for SafeCounter\n  def drop!\n    close!\n  end\nend\n\nimpl SafeCounter\n  pub def open(label: StrView, init: Int64) -> SafeCounter\n    owned = label.to_string\n    ptr = trusted(reason: \"dm_counter_create copies NUL-terminated label and returns owned handle\") do\n      counter_c.create(owned.as_cstr, init)\n    end\n    SafeCounter.new(raw: ptr)\n  end\n\n  pub def inc! -> Int64\n    return 0 if ffi.null?(@raw)\n    trusted(reason: \"@raw is verified non-null before calling dm_counter_inc\") do\n      counter_c.inc!(@raw)\n    end\n  end\n\n  pub def close!\n    if !ffi.null?(@raw)\n      trusted(reason: \"dm_counter_free releases handle at most once\") do\n        counter_c.free!(@raw)\n      end\n      @raw = ffi.null\n    end\n  end\nend\n\npub def distance(a: Float64, b: Float64) -> Float64\n  trusted(reason: \"libm hypot is pure IEEE-754 math with no pointers\") do\n    libm.c_hypot(a, b)\n  end\nend"
               }
             ]
@@ -518,6 +566,12 @@ window.DEMANTOID_BLOCK7_ES = [
             lang: "bash",
             title: "Validar, demostrar los 52 teoremas y ejecutar las demos de specs y GPU",
             code: "# 1. Verificar tipos en las 8 arquitecturas de referencia\ndm check examples/01_http_mini_server.dm examples/02_verified_ledger.dm \\\n         examples/03_graph_and_ui_traits.dm examples/04_baremetal_uart_ringbuf.dm \\\n         examples/05_zero_copy_packet_parser.dm examples/06_slab_allocator_and_ffi.dm \\\n         examples/gpu_llm_demo.dm\ndm check --test examples/07_rspec_factories_and_mocks_spec.dm\n\n# 2. Demostrar los 52 teoremas formales (9 + 16 + 7 + 17 + 3)\ndm verify examples/02_verified_ledger.dm         # theorems=9/9,  verifier=PASS\ndm verify examples/04_baremetal_uart_ringbuf.dm  # theorems=16/16, verifier=PASS\ndm verify examples/05_zero_copy_packet_parser.dm # theorems=7/7,  verifier=PASS\ndm verify examples/06_slab_allocator_and_ffi.dm  # theorems=17/17, verifier=PASS\ndm verify examples/gpu_llm_demo.dm               # theorems=3/3,  verifier=PASS\n\n# 3. Ejecutar la spec RSpec/Factories/Mocks y la demo GPU agnóstica\ndm test examples/07_rspec_factories_and_mocks_spec.dm\ndm run  examples/gpu_llm_demo.dm"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Y si mi máquina no tiene GPU (o le faltan librerías C)?",
+            text: "`examples/gpu_llm_demo.dm` utiliza automáticamente el **fallback de CPU integrado** si no hay hardware ni drivers de GPU instalados. En Linux, únicamente los programas que enlazan explícitamente OpenSSL o SQLite (como `programs/29_std_https_tls_gzip.dm` y `27_std_formats_compress_db.dm`) requieren los paquetes de desarrollo `libssl-dev` / `libsqlite3-dev`; en cambio, `programs/33_std_native_tls13_test.dm` y `programs/31_std_compress_full_test.dm` corren 100% en Demantoid puro con cero dependencias C."
           }
         ]
       },
@@ -572,7 +626,7 @@ window.DEMANTOID_BLOCK7_ES = [
             type: "callout",
             kind: "tip",
             title: "Audita y explora todo el catálogo con un solo comando",
-            text: "Ejecuta `dm check programs/*.dm` para validar los 32 programas a la vez, o `dm audit programs/29_std_https_tls_gzip.dm` para inspeccionar dependencias dinámicas (`-lssl`, `-lcrypto`, `-lsqlite3`, `-lz`) y entradas de TCB."
+            text: "Ejecuta `dm check programs/*.dm` para validar los 32 programas a la vez, o `dm audit programs/29_std_https_tls_gzip.dm` para inspeccionar sus entradas de TCB y dependencias dinámicas (`-lssl`, `-lcrypto`, `-lsqlite3` — sin `-lz`, ya que `std.io.compress` implementa DEFLATE y Gzip al 100% en Demantoid puro sin `libz`)."
           }
         ]
       }

@@ -47,7 +47,7 @@ window.DEMANTOID_BLOCK4_EN = [
           },
           {
             type: "p",
-            text: "Both free functions and `struct` methods can be declared `async def`, returning a `Task[T]` resolved via `.await`, `.wait`, or `.join`. Inside `task_scope` or `io_scope`, unawaited tasks are automatically joined at scope exit; at top level, resolve each `Task[T]` explicitly with `.await`/`.wait`. Inside `io_scope do |io| ... end`, both `io.spawn` and `async def` execute cooperatively on the calling OS thread with zero `pthread_create` overhead. Today, `task_scope` (structured OS threads) and `io_scope` (cooperative single-thread) are the production executors; `spawn_detached` for fire-and-forget outliving work is on the runtime roadmap."
+            text: "Both free functions and `struct` methods can be declared `async def`, returning a `Task[T]` resolved via `.await`, `.wait`, or `.join` (all three wait for completion and move the result to the caller; `.join` also collects results from OS-thread handles spawned via `scope.spawn`). Inside `task_scope` or `io_scope`, unawaited tasks are automatically joined at scope exit; at top level, resolve each `Task[T]` explicitly with `.await`/`.wait`. Inside `io_scope do |io| ... end`, both `io.spawn` and `async def` execute cooperatively on the calling OS thread with zero `pthread_create` overhead. Today, `task_scope` (structured OS threads) and `io_scope` (cooperative single-thread) are the production executors; `spawn_detached` for fire-and-forget outliving work is on the runtime roadmap."
           },
           {
             type: "code",
@@ -62,6 +62,12 @@ window.DEMANTOID_BLOCK4_EN = [
             kind: "tip",
             title: "Safe inside loops & zero M:N runtime overhead",
             text: "Because `task_scope` and `io_scope` track and auto-join all handles created within their bodies before exiting each iteration, placing either scope inside a `while` or `for` loop cleanly reclaims resources with zero leaks and zero M:N green-thread scheduler overhead."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Errors, early exits (`return`/`try`), fatal `assert` traps & `io_scope` blocking",
+            text: "If a spawned task returns `Err(...)`, the error comes back cleanly to the parent via `.join` (`Result[T, E]`). If the parent hits an early `return` or propagates an error with `try` inside `task_scope`, remaining handles are still auto-joined before the scope exits; an unrecoverable `assert` trap inside a worker, however, aborts the process. Finally, because `io_scope` runs cooperatively on the calling OS thread, blocking syscalls or tight CPU loops starve sibling tasks—offload CPU-bound or blocking work to `task_scope`."
           }
         ]
       },
@@ -104,6 +110,12 @@ window.DEMANTOID_BLOCK4_EN = [
             doctest: true,
             code: "module MvsConcurrencyDemo\n\nimport std.sync.mutex\n\ndef main -> Int64\n  # 1. Zero-copy ownership transfer into a worker via `s.spawn(take buf)`\n  buf = [10, 20, 30, 40]\n  moved_sum = task_scope do |s|\n    h = s.spawn(take buf) do |mut b|\n      b.push!(50)\n      acc = 0\n      for x in b\n        acc += x\n      end\n      acc\n    end\n    h.join\n  end\n  assert moved_sum == 150\n\n  # 2. Shared mutable state via `Locked[T]` (zero-copy, no `Clone` bound, `defer` unlock)\n  log = Locked[Array[Int64]].new(take Array[Int64].new)\n  task_scope do |s|\n    _a = s.spawn do\n      log.lock! do |mut items|\n        items.push!(1)\n      end\n      0\n    end\n    _b = s.spawn do\n      log.lock! do |mut items|\n        items.push!(2)\n      end\n      0\n    end\n  end\n\n  total_items = 0\n  log.lock! do |mut items|\n    total_items = items.size.to_int\n  end\n  assert total_items == 2\n  0\nend",
             caption: "Verified with `dm check`. `Locked[T].lock! do |mut v| ... end` yields direct in-place mutable access without requiring `Clone` and unlocks deterministically via `defer`."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Deadlocks & double-`take`: what MVS prevents vs. what remains up to you",
+            text: "`Locked[T]` eliminates **data races**, not **deadlocks**: its mutex is non-reentrant (nesting `shared.lock!` inside itself on the same thread deadlocks immediately) and multiple locks must always be acquired in a consistent global order. By contrast, passing `take buf` to two sibling `s.spawn` calls is caught statically at compile time with error `M0001` (use-after-move)."
           }
         ]
       },
@@ -174,10 +186,16 @@ window.DEMANTOID_BLOCK4_EN = [
             ordered: false,
             items: [
               "**`std.sync.par`:** provides `par.sum_i64`, `par.sum_f64`, `par.dot_f64`, `par.min_i64`, `par.max_i64`, and in-place `par.scale_f64!` with automatic sequential fallback below `PAR_MIN_CHUNK = 2048`.",
-              "**`PollSet`:** registers multiple POSIX file descriptors (`POLL_IN` / `POLL_OUT`), waits via `poll!(timeout_ms)`, and returns ready events (`ev.fd`, `ev.readable?`).",
+              "**`PollSet`:** registers multiple POSIX file descriptors (`POLL_IN` / `POLL_OUT`), waits via `poll!(timeout_ms)`, and returns `Ok([])` on timeout, `Ok(events)` on ready or hung-up FDs (`ev.fd`, `ev.readable?`, `ev.writable?`, `ev.hangup?`, `ev.error?`), or `Err(IoError)` on OS errors.",
               "**`TimerQueue`:** schedules timers via `schedule_after_ms!(ms)`, supports `O(1)` logical `cancel!(tid)` with automatic heap pruning so cancelling thousands of timers never leaks memory, and computes `next_deadline_ms` for `reactor.effective_timeout_ms`.",
               "**`CancelToken`:** atomic cooperative cancellation flag (`cancel!`, `cancelled?`) shared cleanly across `task_scope` workers alongside `Deadline.after_ms(ms)` from `std.sync.thread`."
             ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Bounded `Channel[T]` backpressure, forgetting `ch.close!` & `SpscRingI64` discipline",
+            text: "On a bounded `Channel[T]`, `send!` blocks while full (backpressure) and returns `false` once the channel is closed. **Forgetting `ch.close!`—for example on an early error `return`—deadlocks** consumers waiting in `ch.recv! or break` and stalls `task_scope` exit: always pair the producer with `defer { ch.close! }`. Meanwhile, `SpscRingI64` is strictly **single-producer / single-consumer** (`push!` returns `false` without blocking when full)."
           }
         ]
       },
@@ -202,6 +220,12 @@ window.DEMANTOID_BLOCK4_EN = [
             lang: "bash",
             title: "Inspecting and tuning auto-parallelization from the CLI",
             code: "# Build at -O3 with optimization report and custom trip-count threshold\ndm build -O3 --auto-parallel --par-threshold 50000 --opt-report programs/20_optimizer_simd_parallel_bench.dm -o bench\n\n# Disable auto-parallelization explicitly when benchmarking single-core latency\ndm build -O3 --no-auto-parallel programs/20_optimizer_simd_parallel_bench.dm -o bench_1t"
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Loop eligibility & IEEE-754 rounding in `Float64` reductions",
+            text: "`--auto-parallel` parallelizes pure `Int64` and `Float64` reductions (`+=` / `*=`, step `+1`) and automatically disqualifies loops with `break`, side effects, or aliasing writes. Because IEEE-754 floating-point addition is not strictly associative, parallel `Float64` reductions may differ in the last ULP compared to sequential execution; pass `--no-auto-parallel` when strict bit-for-bit reproducibility is required."
           },
           {
             type: "callout",
@@ -298,6 +322,12 @@ window.DEMANTOID_BLOCK4_EN = [
             kind: "tip",
             title: "Zero-heap guarantee across `std.core.*`",
             text: "Every module under `std.core.*` (`bits`, `endian`, `mmio`, `mem`, `cpu`, `checksum`, `simd`) declares `no_alloc`, meaning it compiles with zero heap allocations and is safe for firmware, kernels, and [DME bare-metal targets](#guide/no-alloc-and-dme)."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Packed wire formats, power-of-two `align(N)` & C-ABI field rules",
+            text: "`align(N)` strictly requires a power of two (`1, 2, 4, 8, 16, 32, 64...`); any other value is rejected at compile time. For unaligned/packed binary wire protocols without padding, parse and serialize bytes explicitly with `std.core.endian` instead of raw packed struct casts. Likewise, keep only fixed-size C-ABI types inside `#[repr(C)]` structs shared with C—never Demantoid-managed containers such as `String` or `Array[T]`."
           }
         ]
       },
@@ -328,7 +358,7 @@ window.DEMANTOID_BLOCK4_EN = [
           },
           {
             type: "p",
-            text: "Remember that Demantoid intentionally omits unary `~` for bitwise inversion—use explicit XOR masks such as `x ^ 0xFFFFFFFF_u32` or `x ^ 0xFFFFFFFFFFFFFFFF_u64` so the bit width is always unambiguous."
+            text: "Remember that Demantoid intentionally omits unary `~` for bitwise inversion—use explicit XOR masks such as `x ^ 0xFFFFFFFF_u32` or `x ^ 0xFFFFFFFFFFFFFFFF_u64` so the bit width is always unambiguous. On edge cases: `bits.rotl64` and `bits.rotr64` cleanly wrap shift counts modulo 64, whereas `bits.div_rem_u128_u64(n, divisor)` requires `divisor > 0` and that the quotient fits in `UInt64` (i.e., `hi < divisor`, where `hi = (n >> 64).to_u64`)—check both preconditions before calling to avoid a hardware `#DE` trap."
           },
           {
             type: "code",
@@ -357,6 +387,10 @@ window.DEMANTOID_BLOCK4_EN = [
             caption: "100% `no_alloc` and verified with `dm check`. Exercises `#[repr(C, align(64))]`, `Mem.size_of`/`align_of`, `std.core.bits`, `MmioReg32`, and `std.core.cpu`."
           },
           {
+            type: "p",
+            text: "For zero-copy, alignment-safe binary protocol parsing, `std.core.endian` provides bounds-checked readers over `Bytes`—for instance, `endian.try_read_be_u32(buf, off)` checks `off <= buf.size && buf.size - off >= 4` and returns `Option[UInt32]` (`None` on truncated frames), while `endian.read_be_u32(buf, off)` expects pre-validated offsets and `endian.write_be_u32(val)` returns a zero-alloc `FixedArray[UInt8, 4]`."
+          },
+          {
             type: "h3",
             text: "Cache Prefetching, Non-Temporal Stores & Hardware CRC32C"
           },
@@ -369,6 +403,12 @@ window.DEMANTOID_BLOCK4_EN = [
               "**`cpu.cycles` & `cpu.spin_hint`:** read hardware cycle counters (`RDTSC` / `CNTVCT_EL0`) for nanosecond micro-profiling and emit `PAUSE`/`YIELD` inside spin-wait loops (paired with formally verified `cpu.backoff_next`).",
               "**`std.core.checksum`:** computes IEEE CRC-32, hardware-accelerated CRC-32C (SSE4.2 / ARMv8 CRC via `dispatch cpu`), xxHash64, and SipHash-2-4 with zero heap allocations."
             ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Simulated vs. real hardware MMIO & memory fences after streaming stores",
+            text: "`MmioReg32`/`MmioReg64` are safe in-memory simulated models for host tests and formal proofs; for real volatile reads/writes to hardware addresses use `HwMmioReg32`/`HwMmioReg64` inside a `trusted` boundary. Furthermore, because `mem.stream_store_*` and `stream_copy!` bypass normal cache coherence, always issue an explicit memory fence (e.g., an `ORDER_RELEASE` atomic fence / `SFENCE`) before subsequent normal reads expect to observe the written data."
           }
         ]
       }
@@ -471,6 +511,12 @@ window.DEMANTOID_BLOCK4_EN = [
             lang: "dm",
             title: "SIMD byte-scanning pattern: `.bitmask` + zero-alloc `for bit in mask.ones`",
             code: "# Scan 16 bytes at once for JSON structural delimiters (',' = 44, ':' = 58)\nv = u8x16.load(ptr, offset)\nmask = ((v == 44_u8) | (v == 58_u8)).bitmask\nfor bit in mask.ones\n  pos = offset + bit.to_i64\n  record_token_pos!(pos)\nend"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Non-multiple buffer tails & 256-bit vectors on CPUs without AVX2",
+            text: "When a buffer's length is not a multiple of 16 or 32, always guard the SIMD loop with `offset + lanes <= buf.size` (never load past `buf.size`) and handle the remaining bytes with a **scalar tail loop** (`while i < n`). If you use 256-bit vectors (`u8x32` or `f64x4`) on a CPU without AVX2, LLVM automatically legalizes and splits each operation into 128-bit instructions—no `SIGILL` crash."
           }
         ]
       },
@@ -489,6 +535,10 @@ window.DEMANTOID_BLOCK4_EN = [
             lang: "dm",
             title: "Branchless SIMD pixel clamping & 16-lane SAD using `saturating do`",
             code: "# 1. Clamp brightness boost to 255 across 16 UInt8 pixels in 1 instruction (PADDUSB / UQADD)\nbrightened = saturating do\n  pixels + u8x16.splat(32_u8)\nend\n\n# 2. Compute |a - b| across 16 UInt8 lanes in 3 instructions (PSUBUSB + PSUBUSB + POR)\ndiff = saturating do\n  (a - b) | (b - a)\nend"
+          },
+          {
+            type: "p",
+            text: "Note that `saturating do ... end` is strictly **lexical** and applies only to integer or SIMD vector `+` and `-` operations written directly inside the block: `*`, `/`, floating-point math, and helper functions called from inside keep their normal semantics."
           }
         ]
       },
@@ -518,6 +568,12 @@ window.DEMANTOID_BLOCK4_EN = [
             rightTitle: "`#[target_feature]` + explicit `dispatch cpu`",
             rightLang: "dm",
             rightCode: "# Use when arms have different vector widths or algorithms\n#[target_feature(\"avx2\")]\ndef scan_avx2(p: RawPtr, n: Size, b: UInt8) -> Int64\n  # 32-byte u8x32 loop\n  0\nend\n\npub def scan(buf: Bytes, b: UInt8) -> Int64\n  dispatch cpu\n    when x86_64(\"avx2\") then scan_avx2(buf.as_ptr, buf.size, b)\n    else simd.find_byte(buf, b)\n  end\nend"
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Mandatory `else` fallback & never call `#[target_feature]` unguarded",
+            text: "In `dispatch cpu`, the `else` fallback branch is **mandatory**, guaranteeing portability when no optional SIMD extension is available. Never call a `#[target_feature(\"avx2\")]` function directly outside a matching `dispatch cpu` guard—executing unguarded AVX2 instructions on older CPUs traps immediately with `SIGILL`."
           }
         ]
       }
@@ -623,7 +679,7 @@ window.DEMANTOID_BLOCK4_EN = [
           },
           {
             type: "p",
-            text: "Notice the distinction between `trusted(reason: \"...\") def` and `pub trusted def`: a function with `trusted(reason: \"...\")` justifies and encapsulates its own TCB boundary (so callers invoke it safely), whereas a `pub trusted def` (without `reason:`) pushes the safety obligation to the caller, requiring every call site to live inside a justified `trusted(reason: \"...\") do ... end` block. Crucially, `trusted` **never disables type checking or MVS exclusivity**."
+            text: "Notice the distinction between `trusted(reason: \"...\") def` and `pub trusted def`: a function with `trusted(reason: \"...\")` justifies and encapsulates its own TCB boundary (so callers invoke it safely), whereas a `pub trusted def` (without `reason:`) pushes the safety obligation to the caller, requiring every call site to live inside a justified `trusted(reason: \"...\") do ... end` block. Crucially, `trusted` **never disables type checking or MVS exclusivity**. Whenever a C function annotated `nullable: true` can return `NULL`, always check `ffi.null?(ptr)` before dereferencing (and wrap valid pointers immediately in `Option`/`Result`, `CAllocBuf`, or `ForeignHandle`); C errors reported via `errno` can be inspected through `std.os.ffi`/libc helpers and mapped to `IoError` or `Result`."
           }
         ]
       },
@@ -661,7 +717,13 @@ window.DEMANTOID_BLOCK4_EN = [
             type: "callout",
             kind: "warning",
             title: "Never call `.as_cstr` on a borrowed `StrView`",
-            text: "Every owned `String` maintains a native trailing `\\0` byte (exposing `CStr` in O(1)), whereas a `StrView` sub-slice may not be NUL-terminated. `dm check` rejects `view.as_cstr` at compile time—use `CString.try_new(view)` (which also rejects interior `\\0` bytes) or `view.to_string.as_cstr` (see [Strings & Views](#guide/strings-and-views))."
+            text: "Every owned `String` maintains a native trailing `\\0` byte (exposing `CStr` in O(1)), whereas a `StrView` sub-slice may not be NUL-terminated. `dm check` rejects `view.as_cstr` at compile time—use `CString.try_new(view)` (which also rejects interior `\\0` bytes) or `view.to_string.as_cstr` (see [Strings & Views](#guide/strings-and-views)). Use `cs.as_str` (`StrView`) for safe `std.os.ffi` wrappers like `ffi.c_strlen(cs.as_str)` and `cs.as_cstr` / `owned.as_cstr` (NUL-terminated `CStr`) when calling raw `extern_spec` C symbols."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Leaks with raw `returns_owned` pointers & failure-safe `CAllocBuf.realloc!`",
+            text: "A raw `RawPtr` returned by `returns_owned` does **not** auto-free on scope exit—pair it immediately with `defer { ... }` or wrap it in `CAllocBuf.from_raw` / `ForeignHandle.from_raw` (`impl Drop`). Moreover, unlike raw C `p = realloc(p, n)` (which leaks `p` on OOM), if `CAllocBuf.realloc!` returns `false` it preserves the original valid buffer intact so nothing leaks."
           }
         ]
       },
@@ -693,6 +755,12 @@ window.DEMANTOID_BLOCK4_EN = [
               ["`DmeScopedCTracker` + `dm_rt_dme_*` hooks", "Per-scope in `std.os.ffi`", "Routes C libraries with allocator hooks (`zlib`, `libexpat`, `sqlite3`) into DME and verifies exact `0` live blocks / `0` live bytes on teardown."],
               ["`run_process_sandbox` (`sandbox: :process`)", "Per-call for untrusted C", "OS process isolation (`fork` + `RLIMIT_AS`/`RLIMIT_CPU` + `poll` timeout + `SIGKILL`) with copy-on-verify `TaintedBytes`."]
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "`#[extern_c(no_unwind)]`, `DmeScopedCTracker.finish!` & `run_process_sandbox` arguments",
+            text: "`#[extern_c(no_unwind)]` guarantees that any fatal trap inside a Demantoid callback aborts deterministically rather than unwinding across C stack frames (preventing UB). `DmeScopedCTracker.finish!` returns the exact count of leaked DME blocks (`0` when clean), ideal for test and CI leak assertions. In `ffi.run_process_sandbox(worker_fn, payload, max_out_bytes, timeout_ms, mem_limit_mb, cpu_limit_secs)`, the 4 numeric arguments configure: maximum output bytes, wall-clock timeout in milliseconds, virtual memory cap in MB (`RLIMIT_AS`), and CPU-time cap in seconds (`RLIMIT_CPU`); output returns wrapped in `TaintedBytes`—untrusted external bytes that must be validated via `verify_non_empty`/`verify_max_len` before use."
           }
         ]
       },
@@ -805,6 +873,10 @@ window.DEMANTOID_BLOCK4_EN = [
               ["32-bit CPUs", "`x86`, `arm32` (`arm`), `wasm32`", "`i686-unknown-linux-gnu`, `armv7a-none-eabi`, `wasm32-wasi`", "`Size`/`USize` = 4 bytes; ideal for embedded MCU and Wasm sandboxes."],
               ["OS Targets (`--os`)", "`linux`, `macos`, `windows`, `freebsd`, `wasi`, `none`", "`x86_64-pc-windows-gnu`, `wasm32-wasi`, `thumbv7em-none-eabihf`", "Use `--os none` with `no_alloc` for freestanding bare-metal targets."]
             ]
+          },
+          {
+            type: "p",
+            text: "Keep standard-library availability in mind on constrained targets: bare-metal `--os none` supports `no_alloc` code and `std.core.*` (no OS filesystem `std.os.fs`, sockets `std.net.*`, or pthreads `task_scope`), whereas `wasm32-wasi` supports WASI I/O, files, and clocks but not native POSIX `pthreads` or raw POSIX sockets."
           }
         ]
       },
@@ -825,6 +897,10 @@ window.DEMANTOID_BLOCK4_EN = [
             doctest: true,
             code: "module CrossTargetDemo\nno_alloc\n\n#[cfg(target_arch = \"x86_64\")]\npub def cache_line_bytes -> UInt64 = 64_u64\n\n#[cfg(target_arch = \"aarch64\")]\npub def cache_line_bytes -> UInt64 = 128_u64\n\n#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\npub def cache_line_bytes -> UInt64 = 64_u64\n\n#[cfg(os = \"wasi\")]\npub def target_label -> StrView = \"wasm32-wasi\"\n\n#[cfg(not(os = \"wasi\"))]\npub def target_label -> StrView = \"native-host\"\n\ndef main -> Int64\n  assert cache_line_bytes >= 64_u64\n  assert target_label.size > 0_u64\n  0\nend",
             caption: "Verified with `dm check`. Adapts constants and bindings cleanly across architectures and OS targets with zero heap allocations."
+          },
+          {
+            type: "p",
+            text: "`#[cfg(...)]` applies to top-level declarations (`def`, `struct`, `enum`, `const`, `impl`). If two `#[cfg]` definitions match the same target simultaneously, `dm check` reports a duplicate-definition error; if none match, callers fail with an undefined-symbol error—so always provide a catch-all `#[cfg(not(...))]` fallback arm."
           }
         ]
       },
@@ -869,8 +945,8 @@ window.DEMANTOID_BLOCK4_EN = [
           {
             type: "callout",
             kind: "tip",
-            title: "Cross-check in CI without target hardware",
-            text: "Even on an x86_64 CI runner without ARM64 or RISC-V sysroot linkers installed, running `dm check --target <arch> --os <os>` and `dm verify --target <arch> --os <os>` catches 32-bit vs 64-bit `Size` mismatches, broken `#[cfg]` arms, and `no_alloc` regressions in milliseconds."
+            title: "Cross-check & emit `.o` objects in CI without a target linker or sysroot",
+            text: "On an x86_64 CI runner without ARM64 or RISC-V cross-linkers or sysroots installed, running `dm check --target <arch> --os <os>`, `dm verify --target <arch> --os <os>`, or emitting object/assembly output (`-o dist/app.o`, `--emit-asm`, `--emit-llvm`) requires **zero** cross-linker or sysroot, catching 32-bit vs 64-bit `Size` mismatches, broken `#[cfg]` arms, and `no_alloc` regressions in milliseconds. Only linking a final foreign executable requires the target cross-linker/sysroot (plus target C libraries if linking OpenSSL or SQLite)."
           }
         ]
       }

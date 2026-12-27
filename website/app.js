@@ -70,6 +70,13 @@
       codeBadgeTestedTitle: "Checked with dm check in CI",
       codeBadgeVerified: "✓ Verified",
       codeBadgeVerifiedTitle: "Mathematically proved with dm verify",
+      codeBadgeRejected: "✕ Contract broken",
+      codeBadgeRejectedTitle: "Rejected at compile time — no binary is produced",
+      contractGuardEyebrow: "Compiler Gate · Compile-Time Rejection",
+      contractGuardBrokenLabel: "Bug introduced",
+      contractGuardDiagLabel: "Compiler output",
+      contractGuardExitBadge: "✕ exit 1 · Build blocked",
+      contractGuardWhyLabel: "What the compiler just proved",
       copyImport: "Copy import",
       toastCopied: "Copied to clipboard",
       toastCopyFailed: "Could not copy automatically",
@@ -242,6 +249,13 @@
       codeBadgeTestedTitle: "Comprobado con dm check en CI",
       codeBadgeVerified: "✓ Verificado",
       codeBadgeVerifiedTitle: "Demostrado matemáticamente con dm verify",
+      codeBadgeRejected: "✕ Contrato roto",
+      codeBadgeRejectedTitle: "Rechazado en compilación — no se genera ningún binario",
+      contractGuardEyebrow: "Barrera del Compilador · Rechazo Estático",
+      contractGuardBrokenLabel: "Error introducido",
+      contractGuardDiagLabel: "Salida del compilador",
+      contractGuardExitBadge: "✕ exit 1 · Compilación bloqueada",
+      contractGuardWhyLabel: "Qué acaba de demostrar el compilador",
       copyImport: "Copiar import",
       toastCopied: "Copiado al portapapeles",
       toastCopyFailed: "No se pudo copiar automáticamente",
@@ -995,24 +1009,28 @@
   function renderTable(block) {
     var headers = Array.isArray(block.headers) ? block.headers : [];
     var rows = Array.isArray(block.rows) ? block.rows : [];
+    var colCount = headers.length || (rows[0] ? rows[0].length : 0);
     var labelAttr = block.caption ? ' aria-label="' + escapeHtml(stripInlineMarkdown(block.caption)) + '"' : "";
-    var html = '<div class="table-wrap" tabindex="0" role="region"' + labelAttr + ">";
+    var plainHeaders = headers.map(function (h) { return stripInlineMarkdown(h); });
+    var html = '<div class="table-card">';
     if (block.caption) {
       html += '<div class="table-caption">' + renderInlineMarkdown(block.caption) + "</div>";
     }
-    html += '<table class="doc-table">';
+    html += '<div class="table-wrap" tabindex="0" role="region"' + labelAttr + ">";
+    html += '<table class="doc-table" data-cols="' + colCount + '">';
     if (headers.length) {
       html += "<thead><tr>" + headers.map(function (h) {
-        return "<th>" + renderInlineMarkdown(h) + "</th>";
+        return '<th scope="col">' + renderInlineMarkdown(h) + "</th>";
       }).join("") + "</tr></thead>";
     }
     html += "<tbody>";
     rows.forEach(function (row) {
-      html += "<tr>" + (Array.isArray(row) ? row : []).map(function (cell) {
-        return "<td>" + renderInlineMarkdown(cell) + "</td>";
+      html += "<tr>" + (Array.isArray(row) ? row : []).map(function (cell, idx) {
+        var lbl = plainHeaders[idx] ? ' data-label="' + escapeHtml(plainHeaders[idx]) + '"' : "";
+        return "<td" + lbl + ">" + renderInlineMarkdown(cell) + "</td>";
       }).join("") + "</tr>";
     });
-    html += "</tbody></table></div>";
+    html += "</tbody></table></div></div>";
     return html;
   }
 
@@ -1062,6 +1080,127 @@
   }
 
   var tabsBlockSeq = 0;
+
+  function highlightWithBugLines(code, lang, bugLines) {
+    var highlighted = HL.highlight(code || "", lang || "dm");
+    if (!Array.isArray(bugLines) || !bugLines.length) return highlighted;
+    var bugSet = new Set(bugLines.map(Number));
+    var lines = highlighted.split("\n");
+    var out = "";
+    for (var i = 0; i < lines.length; i++) {
+      var isBug = bugSet.has(i + 1);
+      if (isBug) {
+        out += '<span class="code-line-bug">' + lines[i] + "</span>";
+      } else {
+        out += lines[i];
+        if (i < lines.length - 1) out += "\n";
+      }
+    }
+    return out;
+  }
+
+  function renderContractGuard(block) {
+    var cases = Array.isArray(block.cases) ? block.cases : [];
+    if (!cases.length) return "";
+    var t = ui();
+    var groupId = "cguard-" + (++tabsBlockSeq);
+    var html = '<div class="contract-guard" data-cg-group="' + groupId + '">';
+
+    html += '<div class="cg-header">';
+    html += '<div class="cg-header-copy">';
+    html += '<div class="cg-eyebrow"><span class="cg-eyebrow-dot" aria-hidden="true">✕</span><span>' + escapeHtml(block.eyebrow || t.contractGuardEyebrow) + "</span></div>";
+    if (block.title) {
+      html += '<h3 class="cg-title">' + renderInlineMarkdown(block.title, { noLinks: true }) + "</h3>";
+    }
+    if (block.subtitle) {
+      html += '<p class="cg-subtitle">' + renderInlineMarkdown(block.subtitle) + "</p>";
+    }
+    html += "</div></div>";
+
+    html += '<div class="cg-tablist" role="tablist" aria-label="' + escapeHtml(stripInlineMarkdown(block.title || t.contractGuardEyebrow)) + '">';
+    cases.forEach(function (c, idx) {
+      var isAct = idx === 0;
+      var tabId = groupId + "-tab-" + idx;
+      html += '<button type="button" role="tab" class="cg-tab" id="' + tabId + '" aria-selected="' + (isAct ? "true" : "false") + '" tabindex="' + (isAct ? "0" : "-1") + '" data-cg-tab="' + groupId + '" data-cg-idx="' + idx + '">';
+      html += '<span class="cg-tab-label">' + escapeHtml(c.label || ("Case " + (idx + 1))) + "</span>";
+      if (c.errorCode) {
+        html += '<span class="cg-tab-code">' + escapeHtml(c.errorCode) + "</span>";
+      }
+      html += "</button>";
+    });
+    html += "</div>";
+
+    cases.forEach(function (c, idx) {
+      var isAct = idx === 0;
+      var tabId = groupId + "-tab-" + idx;
+      html += '<div class="cg-panel" role="tabpanel" aria-labelledby="' + tabId + '" data-cg-panel="' + groupId + '" data-cg-idx="' + idx + '"' + (isAct ? "" : ' hidden="until-found"') + ">";
+      html += '<div class="cg-panel-inner">';
+
+      if (c.intro) {
+        html += '<p class="cg-case-intro">' + renderInlineMarkdown(c.intro) + "</p>";
+      }
+
+      // Broken code card
+      html += '<div class="code-card code-card-broken">';
+      html += '<div class="code-header">';
+      html += '<div class="code-header-left">';
+      html += '<span class="code-dots" aria-hidden="true"><span></span><span></span><span></span></span>';
+      html += '<span class="code-title">' + renderInlineMarkdown(c.codeTitle || "verified_ledger.dm", { noLinks: true }) + "</span>";
+      html += '<span class="code-lang-tag">' + escapeHtml(c.stage || t.contractGuardBrokenLabel) + "</span>";
+      html += "</div>";
+      html += '<div class="code-header-right">';
+      html += '<span class="code-status-badge code-status-rejected" title="' + escapeHtml(t.codeBadgeRejectedTitle) + '">' + escapeHtml(c.statusLabel || t.codeBadgeRejected) + "</span>";
+      html += "</div></div>";
+      html += '<pre class="code-pre"><code>' + highlightWithBugLines(c.code || "", "dm", c.bugLines) + "</code></pre>";
+      html += "</div>";
+
+      // Compiler / verifier terminal diagnostic card
+      html += '<div class="cg-diag-card">';
+      html += '<div class="cg-diag-header">';
+      html += '<div class="cg-diag-cmd"><span class="cg-diag-prompt" aria-hidden="true">$</span><code>' + escapeHtml(c.command || "dm verify verified_ledger.dm") + "</code></div>";
+      html += '<span class="cg-exit-badge">' + escapeHtml(c.exitBadge || t.contractGuardExitBadge) + "</span>";
+      html += "</div>";
+      html += '<pre class="cg-diag-pre"><code>' + HL.highlight(c.output || "", "diag") + "</code></pre>";
+      html += "</div>";
+
+      // Plain-language explanation of counterexample & proof failure
+      if (c.explanation) {
+        html += '<div class="cg-takeaway">';
+        html += '<div class="cg-takeaway-label"><span>◆</span><span>' + escapeHtml(c.whyTitle || t.contractGuardWhyLabel) + "</span></div>";
+        html += '<div class="cg-takeaway-body">' + renderInlineMarkdown(c.explanation) + "</div>";
+        html += "</div>";
+      }
+
+      html += "</div></div>";
+    });
+
+    html += "</div>";
+    return html;
+  }
+
+  function activateContractGuardTab(container, groupId, targetIdx, shouldFocus) {
+    if (!container) return;
+    var tabs = container.querySelectorAll('.cg-tab[data-cg-tab="' + groupId + '"]');
+    var panels = container.querySelectorAll('.cg-panel[data-cg-panel="' + groupId + '"]');
+    var activeTab = null;
+    tabs.forEach(function (b) {
+      var act = Number(b.getAttribute("data-cg-idx")) === targetIdx;
+      b.setAttribute("aria-selected", act ? "true" : "false");
+      b.setAttribute("tabindex", act ? "0" : "-1");
+      if (act) activeTab = b;
+    });
+    panels.forEach(function (p) {
+      var act = Number(p.getAttribute("data-cg-idx")) === targetIdx;
+      if (act) p.removeAttribute("hidden");
+      else p.setAttribute("hidden", "until-found");
+    });
+    if (activeTab) {
+      if (shouldFocus) activeTab.focus();
+      if (typeof activeTab.scrollIntoView === "function") {
+        activeTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }
+  }
 
   function renderCodeTabs(block) {
     var tabs = Array.isArray(block.tabs) ? block.tabs : [];
@@ -1120,6 +1259,8 @@
         return renderCodeBlock(block);
       case "tabs":
         return renderCodeTabs(block);
+      case "contract_guard":
+        return renderContractGuard(block);
       case "callout":
         return renderCallout(block);
       case "table":
@@ -2661,6 +2802,14 @@
         return;
       }
 
+      var cgTab = target.closest(".cg-tab[data-cg-tab]");
+      if (cgTab) {
+        var cgGrp = cgTab.getAttribute("data-cg-tab");
+        var cgIdx = Number(cgTab.getAttribute("data-cg-idx"));
+        activateContractGuardTab(cgTab.closest(".contract-guard"), cgGrp, cgIdx, false);
+        return;
+      }
+
       var tabBtn = target.closest(".code-tab-btn[data-tab-group]");
       if (tabBtn) {
         var grp = tabBtn.getAttribute("data-tab-group");
@@ -2815,7 +2964,39 @@
       });
     }
 
+    document.addEventListener("beforematch", function (ev) {
+      var panel = ev.target && ev.target.closest ? ev.target.closest(".cg-panel[data-cg-panel]") : null;
+      if (panel) {
+        activateContractGuardTab(
+          panel.closest(".contract-guard"),
+          panel.getAttribute("data-cg-panel"),
+          Number(panel.getAttribute("data-cg-idx")),
+          false
+        );
+      }
+    });
+
     document.addEventListener("keydown", function (ev) {
+      var cgTab = ev.target && ev.target.closest ? ev.target.closest(".cg-tab[data-cg-tab]") : null;
+      if (cgTab && (ev.key === "ArrowRight" || ev.key === "ArrowLeft" || ev.key === "Home" || ev.key === "End")) {
+        var cgContainer = cgTab.closest(".contract-guard");
+        var cgGrp = cgTab.getAttribute("data-cg-tab");
+        if (cgContainer && cgGrp) {
+          var tabs = Array.prototype.slice.call(cgContainer.querySelectorAll('.cg-tab[data-cg-tab="' + cgGrp + '"]'));
+          if (tabs.length) {
+            var cur = tabs.indexOf(cgTab);
+            var next = cur;
+            if (ev.key === "ArrowRight") next = (cur + 1) % tabs.length;
+            else if (ev.key === "ArrowLeft") next = (cur - 1 + tabs.length) % tabs.length;
+            else if (ev.key === "Home") next = 0;
+            else if (ev.key === "End") next = tabs.length - 1;
+            ev.preventDefault();
+            activateContractGuardTab(cgContainer, cgGrp, next, true);
+            return;
+          }
+        }
+      }
+
       var tag = (ev.target && ev.target.tagName) || "";
       var isTyping = tag === "INPUT" || tag === "TEXTAREA" || (ev.target && ev.target.isContentEditable);
 

@@ -40,6 +40,12 @@ window.DEMANTOID_BLOCK1_ES = [
             why: "Separar la mutabilidad local de `mut` en la frontera de funciones elimina el aliasing accidental y permite a LLVM emitir atributos `noalias` y `readonly` sin anotaciones de lifetimes `<'a>`.",
             when: "Usa `const` para límites de protocolo o dominio, `x = expr` para estado local y `mut x: T` en parámetros siempre que una función modifique datos del llamador in-place.",
             how: "El parser trata los saltos de línea como fin de sentencia salvo cuando la expresión queda claramente abierta (operador binario al final, `(`, `[`, `{` abiertos o un pipeline `|>` al inicio de la línea siguiente)."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Y si reasigno una variable dentro de `if`/`for`, cambio su tipo o me paso de rango?",
+            text: "(1) **Reasignación frente a shadowing:** escribir `x = 10` dentro de un `if` o `for` **reasigna** la variable `x` externa si ya existe en un ámbito envolvente (solo crea una variable nueva si `x` no existía antes). (2) **Tipo estático fijo:** una vez inferido o declarado, el tipo nunca cambia — asignar un `String` a una variable `Int64` falla en `dm check`. (3) **`const` y literales fuera de rango:** `const` exige expresiones constantes evaluables en compilación, y los literales fuera de rango como `x: UInt8 = 300` son rechazados por `dm check`."
           }
         ]
       },
@@ -108,7 +114,7 @@ window.DEMANTOID_BLOCK1_ES = [
             caption: "Tabla completa de precedencia de operadores (Nivel 1 liga más fuerte, Nivel 18 más externo)",
             headers: ["Nivel", "Operadores / Formas", "Asoc.", "Notas"],
             rows: [
-              ["**1**", "`.f`, `.m()`, `?.`, `&.m`, `[i]`, `(args)`, `::`, `with { ... }`, `do ... end`, `{ ... }`", "Izq.", "Acceso a miembros, navegación segura, llamadas, indexado/slicing, actualización funcional, bloques."],
+              ["**1**", "`.f`, `.m()`, `?.`, `[i]`, `(args)`, `::`, `with { ... }`, `do ... end`, `{ ... }`", "Izq.", "Acceso a miembros, encadenamiento opcional `?.` sobre `Option`, llamadas, indexado/slicing, actualización funcional y bloques."],
               ["**2**", "`!`, `-` unario, `try`, `take`, `mut`, prefijos `..b` / `..=b` / `...b`", "Der.", "`try` propaga `Err`; `take` transfiere propiedad; **no existe `~` unario**."],
               ["**3**", "`*`, `/`, `%`", "Izq.", "Multiplicativos (`/` y `%` generan obligaciones `DivSafe` en código `verified`)."],
               ["**4**", "`+`, `-`", "Izq.", "Aditivos (compilan a aritmética saturante dentro de `saturating do ... end`)."],
@@ -124,6 +130,12 @@ window.DEMANTOID_BLOCK1_ES = [
               ["**17**", "`or return`, `or next`, `or break`, `or do ... end`, `or expr`", "Izq.", "Respaldo de control de flujo sobre `Option` y `Result`."],
               ["**18**", "`=`, `+=`, `-=`, `*=`, `/=`, `??=`", "Der.", "Asignación simple, compuesta y asignación coalescente perezosa."]
             ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "¿Qué pasa en runtime si hay overflow, división por cero o casts fuera de rango?",
+            text: "(1) **Aritmética entera:** los operadores `+`, `-`, `*` por defecto compilan a aritmética nativa en complemento a dos (y `/` o `%` por cero producen trap en hardware); cuando necesites protección explícita usa métodos `checked_*` (que devuelven `Option`), bloques `saturating do ... end` (aritmética saturante), o funciones `verified` donde `dm verify` exige pruebas `DivSafe` y de no-overflow. (2) **Casts explícitos:** conversiones como `300.to_u8` o `(-5).to_u8` truncan/envuelven en complemento a dos salvo que acotes antes (como `clamp_u8` abajo) o uses `.to_u64_exact` en código `verified`. (3) **Desplazamientos y flotantes:** `>>` es aritmético (conserva el signo) en enteros con signo y lógico (rellena con ceros) en sin signo; los flotantes siguen IEEE-754 (`NaN != NaN`, `1.0 / 0.0 == Inf`)."
           },
           {
             type: "code",
@@ -227,6 +239,12 @@ window.DEMANTOID_BLOCK1_ES = [
             why: "Las guardias postfijas (`return ... if`, `next unless`) y las comparaciones encadenadas mantienen el camino principal pegado al margen izquierdo y hacen que las cotas se lean como matemáticas.",
             when: "Usa guardias postfijas para precondiciones y filtrado en bucles; usa `if v = opt` cuando necesites enlazar el valor interno de un `Option[T]` y manejar además la rama `else`.",
             how: "Tanto `if` como `match` exigen que todas sus ramas produzcan tipos compatibles cuando se usan como expresión de valor; `unless` es la negación exacta de `if` (no admite `elsif`)."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Y si pongo un número o `String` en un `if`, o escribo `if` sin `else`?",
+            text: "Demantoid **no tiene truthiness implícito** (a diferencia de Ruby o JS): `if` y `unless` exigen un `Bool` estricto (`if count` o `if name` fallan `dm check`; escribe `if count != 0` o `if !name.empty?`). La única excepción es `if v = opt`, que desenvuelve `Option[T]` con `v` acotado estrictamente a la rama `if`. Un `if` sin `else` evalúa a `Unit` (solo usable como sentencia), y `unless` no admite `elsif`."
           }
         ]
       },
@@ -270,6 +288,12 @@ window.DEMANTOID_BLOCK1_ES = [
           {
             type: "p",
             text: "Para algoritmos con bitboards y máscaras de bits, `for bit in mask.ones ... end` recorre el índice base 0 de cada bit encendido en un `UInt64` (o `UInt32`), compilando directamente a un bucle de hardware **`TZCNT` + `BLSR`** (`mask &= mask - 1`) sin asignaciones."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Casos borde en rangos, indexado y bucles",
+            text: "(1) **Rangos vacíos o invertidos:** `for i in 5..1` y `for i in 0...0` ejecutan **0 iteraciones** sin error. (2) **Indexado fuera de rango:** `arr[99]` produce un **trap en runtime**; usa `arr.get(idx)` para obtener un `Option[T]` seguro. (3) **Slicing de cadenas:** `s[a...b]` indexa **bytes (`UInt8`)**, no caracteres Unicode — ver [Cap. 2.4](#guide/strings-and-views) para manejo UTF-8 seguro. (4) **Bucles infinitos y anidados:** `while true ... end` expresa bucles abiertos, y `break`/`next` afectan siempre al bucle más interno."
           }
         ]
       },
@@ -300,6 +324,16 @@ window.DEMANTOID_BLOCK1_ES = [
             rightTitle: "Error real de exhaustividad en `dm check`",
             rightLang: "text",
             rightCode: "$ dm check incomplete_match.dm\nerror: non-exhaustive `match` on enum `HttpStatus`: missing variant(s) ServerErr\n  --> incomplete_match.dm:4:3\n   |\n  4|   match st\n   |   ^^^^^^^"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Y si dos brazos se solapan, llevan guardias o hago `match` sobre `Int64`/`String`?",
+            text: "(1) **Orden y cero fallthrough:** los brazos se prueban de arriba abajo y **gana la primera coincidencia** sin fallthrough. (2) **Guardias:** un brazo con guardia (`when x if x > 0`) no cuenta como exhaustivo sin un brazo de respaldo posterior. (3) **Constructores calificados:** `Some`, `None`, `Ok` y `Err` viven en el preludio global (sin prefijo), mientras que los enums propios usan `Tipo::Variante`. (4) **Tipos abiertos:** sobre `Int64` o `String`, un comodín `when _` es obligatorio."
+          },
+          {
+            type: "p",
+            text: "El siguiente programa integra estas construcciones (nota: `Int64?` en `first_positive` es abreviatura de `Option[Int64]`, detallado en el [Cap. 2.3](#guide/error-handling)):"
           },
           {
             type: "code",
@@ -397,6 +431,12 @@ window.DEMANTOID_BLOCK1_ES = [
               "**Punning de argumentos y campos:** cuando una variable local comparte el nombre del parámetro o campo, escribe `Endpoint.new(host:, port:, tls: false)` en lugar de `host: host, port: port`.",
               "**Sufijos semánticos `?` y `!`:** `?` se reserva estrictamente para predicados booleanos (`empty?`, `valid_port?`, `contains?`) — **nunca** para propagar errores (`Result` usa el prefijo `try`, ver [Cap. 2.3](#guide/error-handling)). `!` marca mutadores in-place (`push!`, `sort!`, `push_clamped!`) acompañados de `mut`."
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Y si omito `-> RetTipo`, defino sobrecargas o llamo antes de declarar?",
+            text: "(1) **Retorno por defecto `Unit`:** omitir `-> RetTipo` equivale a `-> Unit`; devolver un valor no-`Unit` falla `dm check`. (2) **Sin sobrecarga ad-hoc:** no puede haber dos `def` con el mismo nombre en un módulo (usa nombres claros, valores por defecto o traits en el [Cap. 2.5](#guide/generics-traits-extend)). (3) **Referencias adelantadas y recursión:** funcionan libremente en cualquier orden dentro del módulo. (4) **Defaults frescos:** cada valor por defecto se evalúa de nuevo en cada llamada (nunca hay mutación compartida como en Python). (5) **Paréntesis:** las llamadas sin paréntesis funcionan en sentencias y getters sin argumentos (`xs.size`); usa paréntesis dentro de expresiones anidadas."
           }
         ]
       },
@@ -420,6 +460,12 @@ window.DEMANTOID_BLOCK1_ES = [
               ["**Array spread**", "`merged = [...left, 3, ...right]`", "Expande los elementos de cada array de forma plana en un nuevo literal `Array[T]`."],
               ["**Literales de mapa**", "`codes = { \"ok\" => 200, \"not_found\" => 404 }`", "Construye un `Map[K, V]` tipado (`std.col.map`) con pares `=>`."]
             ]
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Detalles clave al desestructurar y construir colecciones",
+            text: "(1) **Desestructuración parcial e ignorar valores:** en tuplas usa `_` para descartar elementos (`lo, _ = min_max(42, 7)`), y en structs basta listar solo los campos que necesitas (`{ host } = ep`). (2) **Array vacío `[]`:** sin contexto de tipo, un literal vacío exige anotación (`xs: Array[Int64] = []`). (3) **Literales de mapa:** `{ \"k\" => v }` requiere `import std.col.map` en el módulo."
           }
         ]
       },
@@ -454,6 +500,12 @@ window.DEMANTOID_BLOCK1_ES = [
                 code: "doubled = double(raw_value)\nresult = add_offset(doubled, 12)"
               }
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Y si necesito pasar el valor a otro argumento o combinar `|>` con `try`?",
+            text: "`|>` inserta siempre el resultado izquierdo como **primer argumento** de la llamada siguiente. Cuando una función espera el dato en otra posición, o cuando una etapa devuelve `Result` y necesita `try`, enlaza una variable intermedia o crea un pequeño helper `def ... =`."
           },
           {
             type: "code",
@@ -591,6 +643,12 @@ window.DEMANTOID_BLOCK1_ES = [
               ["**`break` / `next` / `return` no local / `try`**", "Soportados nativamente", "Solo cuerpo de expresión", "N/A (cuerpo de función independiente)"],
               ["**¿Compatible con `no_alloc`?**", "Sí", "Sí", "Sí"]
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Y si llamo a un `def` con `yield` sin bloque, anido `it` o uso `break` en bucles anidados?",
+            text: "(1) **Bloque obligatorio y sin recursión:** llamar a una función que hace `yield` sin pasar bloque es error de compilación; como `yield` se expande inline estáticamente, no puede ser recursiva. (2) **Valor de `yield`:** puedes capturar el resultado del bloque con `res = yield x`. (3) **`it` anidado:** el `it` interno oculta al `it` externo — usa parámetros explícitos `do |x|` al anidar. (4) **Alcance de `break`/`next`:** dentro de un bloque inline, `break` y `next` salen o continúan solo esa llamada con `yield` más interna (no un `for` exterior)."
           }
         ]
       },
@@ -614,6 +672,12 @@ window.DEMANTOID_BLOCK1_ES = [
             rightTitle: "Diagnóstico real de `dm check`",
             rightLang: "text",
             rightCode: "$ dm check capturing_fn.dm\nerror: cannot capture local variable `offset` in non-capturing `Fn` lambda\n  --> capturing_fn.dm:5:17\n   |\n  5|   apply(|x| x + offset, 5)\n   |                 ^^^^^^"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "¿Y si SÍ necesito un callback con estado en un `struct` o `Array`?",
+            text: "Tienes dos patrones limpios con cero GC: (1) guarda los campos de contexto en un `struct` junto a un puntero no capturante `Fn(Ctx, Arg) -> Ret` (p. ej. un `struct Scaler` con campos `factor: Int64` y `apply: Fn(Int64, Int64) -> Int64`), o (2) define un `trait` e impleméntalo en un `struct` que posea el estado ([Cap. 2.5](#guide/generics-traits-extend)). Además, recuerda la diferencia en iteradores: un **bloque inline** `{ |x| sum += x }` permite **captura mutable**, mientras que una **lambda entre paréntesis** `(|x| x > threshold)` permite solo **captura de lectura**."
           },
           {
             type: "code",
@@ -729,7 +793,7 @@ window.DEMANTOID_BLOCK1_ES = [
           },
           {
             type: "p",
-            text: "`os.args` devuelve `Array[String]` donde `argv[0]` es la ruta del ejecutable y `argv[1...argv.size]` son los argumentos del usuario. Observa cómo `for i in 1...argv.size` usa el rango Ruby **exclusivo** `...`, y `case arg` maneja flags cortos y largos con patrones Or (`when \"-i\", \"--ignore-case\"`)."
+            text: "`os.args` devuelve `Array[String]` donde `argv[0]` es la ruta del ejecutable y `argv[1...argv.size]` son los argumentos del usuario. Observa cómo `for i in 1...argv.size` usa el rango Ruby **exclusivo** `...`, y `case arg` maneja flags cortos y largos con patrones Or (`when \"-i\", \"--ignore-case\"`). Como `argv` es un parámetro prestado y `positional[0]` vive dentro del array local, `arg.clone` y `positional[0].clone` obtienen un `String` propio para `SearchConfig` en **O(1)** vía COW+SSO (ver [Cap. 2.4](#guide/strings-and-views) y [Cap. 3.1](#guide/mvs-ownership-raii))."
           },
           {
             type: "h3",
@@ -765,6 +829,12 @@ window.DEMANTOID_BLOCK1_ES = [
             lang: "bash",
             title: "Comprobar tipos, ejecutar con flags y compilar un binario nativo optimizado",
             code: "# 1. Comprobar tipos y propiedad MVS\ndm check src/main.dm\n\n# 2. Ejecutar directamente reenviando flags después de `--`\ndm run src/main.dm -- -n -i \"searchconfig\" src/main.dm\n# 7:struct SearchConfig\n# 32:def parse_config(argv: Array[String]) -> Result[SearchConfig, String]\n# 51:  Ok(SearchConfig.new(\n# 59:def search_file(cfg: SearchConfig) -> Result[Int64, String]\n\n# 3. Compilar un binario nativo optimizado independiente\ndm build -O2 src/main.dm -o dmgrep\n./dmgrep -n \"module\" src/main.dm"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "¿Y si busco texto UTF-8 no ASCII, paso un flag desconocido o uso pipes?",
+            text: "(1) **Texto UTF-8 como `\"café\"` o `\"Árbol\"`:** `ascii_downcase` solo transforma bytes ASCII (`A`–`Z`) y deja intactos los bytes `>= 0x80`, sin corromper secuencias UTF-8 multibyte; para case folding Unicode completo usa `std.text.unicode` ([Cap. 2.4](#guide/strings-and-views) y [Cap. 6.1](#guide/std-collections-and-text)). (2) **Flags desconocidos como `--typo`:** esta versión mínima los recoge en `when _` como argumentos posicionales — excelente ejercicio rechazar cualquier argumento que empiece por `\"-\"` no reconocido. (3) **Errores en pipelines:** en una CLI de producción imprime errores con `eputs` (a `stderr`) en lugar de `puts` para no mezclarlos con resultados enviados por `stdout`."
           },
           {
             type: "callout",

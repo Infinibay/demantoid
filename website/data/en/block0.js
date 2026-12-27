@@ -135,6 +135,12 @@ window.DEMANTOID_BLOCK0_EN = [
             kind: "tip",
             title: "The key architectural trade-off of MVS",
             text: "Demantoid deliberately forbids storing borrowed references (`StrView`, `Bytes`, `view struct`) inside regular heap-storable `struct`s. That single rule eliminates `<'a>` lifetime annotations from the entire language. When you need graphs, DOM trees, or doubly-linked structures, you use Layer 4 (`Pool[T]` + `Handle[T]`), which is both cache-friendly and cycle-free — see [Ch. 3.3](#guide/regions-and-pools)."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if I pass a large struct, String, or Array to a function?",
+            text: "MVS does **not** silently deep-copy values on every call. Default immutable parameters are passed as **zero-copy** read-only borrows; `String` uses **23B SSO + O(1) ARC COW** (`.clone` only bumps an atomic refcount and copies on mutation only when shared); and `take` moves ownership of a large `Array[T]` or struct in **O(1)** by transferring its descriptor without duplicating elements ([Ch. 3.1](#guide/mvs-ownership-raii))."
           }
         ]
       },
@@ -150,7 +156,7 @@ window.DEMANTOID_BLOCK0_EN = [
             type: "callout",
             kind: "info",
             title: "How to read contracts at a glance",
-            text: "**`where`** refines a type with a rule that every value of that type obeys (`UInt64 where self > 0`). **`requires`** states what a caller must guarantee on entry. **`ensures`** states what the function mathematically proves on return. **`old(expr)`** refers to a mutable parameter's value *before* the function ran."
+            text: "**`where`** refines a type with a rule that every value of that type obeys (`UInt64 where self > 0`). **`requires`** states what a caller must guarantee on entry. **`ensures`** states what the function mathematically proves on return. **`old(expr)`** refers to a mutable parameter's value *before* the function ran. In the example below you'll also see **`.to_int`** (an unbounded mathematical integer used in specs — never overflows), **`.to_u64_exact`** (a proof-checked non-truncating narrowing cast), and **`or return`** (early return when an `Option`/`Result` is `None`/`Err`)."
           },
           {
             type: "code",
@@ -162,10 +168,71 @@ window.DEMANTOID_BLOCK0_EN = [
             caption: "Verified natively in milliseconds by `dm verify`: 6/6 theorems proved (conservation of money, rollback on error, exact 128-bit widening without truncation, and zero overflow)."
           },
           {
+            type: "contract_guard",
+            title: "What happens if a bug breaks the contract? The compiler refuses to build",
+            subtitle: "Contracts are not comments or runtime-only assertions: if a developer introduces a bug that violates a guarantee, `dm verify` / `dm build --verified` **blocks compilation** (`exit 1`, emitting no binary) and synthesizes a **concrete counterexample**. Click each realistic bug below to see the compiler reject it:",
+            cases: [
+              {
+                label: "1. Broken rollback",
+                errorCode: "V0007",
+                intro: "A classic production bug: a developer swaps two lines in `transfer!` and debits `from.balance` **before** checking whether `to.balance.checked_add(amount)` overflows. On overflow, `transfer!` returns `Err(BalanceOverflow)` after already deducting the money.",
+                codeTitle: "verified_ledger.dm — transfer! (lines 33-37)",
+                stage: "Bug in transfer!",
+                bugLines: [2],
+                code: "# Bug: debit `from` BEFORE checking if `to` overflows\nfrom.balance -= amount\nnew_to = to.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\nto.balance = new_to\nOk(Unit)",
+                command: "dm verify verified_ledger.dm",
+                output: "error[V0007]: postcondition may be violated in `transfer!`\n  --> verified_ledger.dm:19:3\n   |\n19 |   ensures match res\n   |   ^^^^^^^^^^^^^^^^^ return value may not satisfy `ensures`\n   |\n   = note: required: Err(BalanceOverflow) => from with { balance: from.balance - amount } == from\n   = note: counterexample: amount = 1, from.balance = 1, from.frozen = 0,\n                           to.balance = 18446744073709551615, to.frozen = 0\n   = help: strengthen `transfer!`'s `requires` preconditions or fix the returned value",
+                explanation: "Without writing a single unit test, the verifier invented the exact edge case (`to.balance = 18446744073709551615`, i.e. `UInt64::MAX`, `from.balance = 1`, `amount = 1`). It proved that returning `Err(BalanceOverflow)` leaves `from.balance` decremented to `0` — violating atomic rollback `from == old(from)` and destroying funds."
+              },
+              {
+                label: "2. Frozen account",
+                errorCode: "V0007",
+                intro: "During a refactor, a developer checks only `if from.frozen` and forgets `|| to.frozen`, silently allowing funds to be credited into a frozen account.",
+                codeTitle: "verified_ledger.dm — transfer! (line 30)",
+                stage: "Bug in transfer!",
+                bugLines: [2],
+                code: "# Bug: missing `|| to.frozen` guard\nreturn Err(TransferError::AccountFrozen) if from.frozen\nreturn Err(TransferError::InsufficientFunds) if from.balance < amount",
+                command: "dm verify verified_ledger.dm",
+                output: "error[V0007]: postcondition may be violated in `transfer!`\n  --> verified_ledger.dm:19:3\n   |\n19 |   ensures match res\n   |   ^^^^^^^^^^^^^^^^^ return value may not satisfy the function's `ensures` contract\n   |\n   = note: required: ... if Ok(()) is Ok then !from.frozen && !to.frozen && ...\n   = note: counterexample: amount = 1, from.balance = 1, from.frozen = 0, to.balance = 0, to.frozen = 1\n   = help: strengthen `transfer!`'s `requires` preconditions or fix the returned value",
+                explanation: "The compiler immediately discovers a valid execution with `from.frozen = 0` and **`to.frozen = 1`** that returns `Ok(Unit)`, violating `!old(to.frozen)`. Compilation stops until the missing guard is restored."
+              },
+              {
+                label: "3. 10× fee typo",
+                errorCode: "V0002",
+                intro: "One missing zero in `compute_fee`: the developer types `/ 1_000_u128` instead of `/ 10_000_u128`. Beyond charging a 10× fee, `wide` can now exceed `UInt64::MAX` and silently truncate.",
+                codeTitle: "verified_ledger.dm — compute_fee (lines 40-46)",
+                stage: "Bug in compute_fee",
+                bugLines: [6],
+                code: "verified total def compute_fee(amount: UInt64, bps: BasisPoints) -> fee: UInt64\n  ensures fee <= amount\n  ensures fee.to_int == (amount.to_int * bps.to_int) / 10_000\n\n  # Bug: dropped a zero in the divisor (1_000 instead of 10_000)\n  wide = (amount.to_u128 * bps.to_u128) / 1_000_u128\n  wide.to_u64_exact\nend",
+                command: "dm verify verified_ledger.dm",
+                output: "error[V0002]: possible integer overflow/underflow or exact integer cast out of bounds in `compute_fee`\n  --> verified_ledger.dm:45:3\n   |\n45 |   wide.to_u64_exact\n   |   ^^^^^^^^^^^^^^^^^ result may fall outside the valid integer range\n   |\n   = note: required: amount * bps / 1000 within UInt64 (0..=UInt64::MAX)\n   = note: counterexample: amount = 1844674407370955162, bps = 1001\n   = help: guard the operation before adding/subtracting/casting (e.g. check bounds or use saturating arithmetic)\n\nerror[V0007]: postcondition may be violated in `compute_fee`\n  --> verified_ledger.dm:41:3\n   |\n41 |   ensures fee <= amount\n   |   ^^^^^^^^^^^^^^^^^^^^^ return value may not satisfy the function's `ensures` contract\n   |\n   = note: required: amount * bps / 1000 <= amount\n   = note: counterexample: amount = 1, bps = 1",
+                explanation: "The verifier catches **both bugs at once**: `V0002` synthesizes `amount = 1844674407370955162, bps = 1001` proving `wide.to_u64_exact` overflows `UInt64`, while `V0007` refutes both `fee <= amount` and the exact basis-points formula."
+              },
+              {
+                label: "4. Aliasing / 0",
+                errorCode: "M0004",
+                intro: "**Callers** cannot bypass the guarantees either: passing the same account twice as `mut` is blocked by MVS in `dm check`, and passing `0_u64` for `PositiveU64` is blocked by the verifier in `dm verify`.",
+                codeTitle: "verified_ledger.dm — Invalid callers",
+                stage: "Caller bug",
+                bugLines: [3, 8],
+                code: "# Bug A: mutable aliasing (passing `a` as both source and destination)\ndef bad_self_transfer(mut a: Account) -> Result[Unit, TransferError]\n  transfer!(mut a, mut a, 10_u64)\nend\n\n# Bug B: passing 0_u64 where the contract requires `PositiveU64` (self > 0)\nverified total def bad_zero(mut a: Account, mut b: Account) -> Result[Unit, TransferError]\n  transfer!(mut a, mut b, 0_u64)\nend",
+                command: "dm build --verified verified_ledger.dm",
+                output: "error[M0004]: cannot pass `mut a` more than once in the same call (mutable aliasing violates MVS exclusive mutability)\n  --> verified_ledger.dm:49:20\n   |\n49 |   transfer!(mut a, mut a, 10_u64)\n   |                    ^^^^^ second mutable access to `a` in this call\n   |\n   = help: MVS requires exclusive mutable access: copy/clone one value or split into two separate calls\n\nerror[V0006]: call precondition for `transfer!` is not guaranteed in `bad_zero`\n  --> verified_ledger.dm:53:3\n   |\n53 |   transfer!(mut a, mut b, 0_u64)\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot prove `0 > 0` at this call\n   |\n   = note: counterexample: a.balance = 0, a.id = 0, b.balance = 0, b.id = 0\n   = help: check `0 > 0` before calling `transfer!`, or add `requires 0 > 0` to `bad_zero`",
+                explanation: "Guarantees are enforced in both directions: the function proves its `ensures` on return, and **every call site** must satisfy both MVS exclusivity (`M0004`) and `where` refinements (`V0006`) before the code can compile."
+              }
+            ]
+          },
+          {
             type: "callout",
             kind: "verified",
             title: "How MVS + Verifier + LLVM 23 reinforce each other here",
             text: "1) Because MVS forbids calling `transfer!(mut a, mut a, 10)`, the verifier knows `from` and `to` are disjoint without you writing `requires from != to`. 2) `compute_fee` proves `wide <= amount <= UInt64::MAX`, so `wide.to_u64_exact` is mathematically guaranteed never to truncate. 3) With `dm build --verified -O3`, LLVM 23 receives `noalias` on `from`/`to`, `willreturn` from `total`, and `@llvm.assume` / `range(...)` metadata from the proved contracts."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if a normal `def` calls a `verified` function, or a function uses floats and I/O?",
+            text: "Verification is **opt-in per function**. (1) If a normal unverified `def` calls `transfer!` with a runtime `UInt64`, callers stay ergonomic and runtime contract checks guard the boundary unless disabled, whereas `verified` callers prove `PositiveU64` statically. (2) If a function uses IEEE-754 floats, I/O, or complex loops outside the prover's scope, keep it as a normal `def` and isolate pure or critical invariants inside `verified total def` ([Ch. 5.1](#guide/formal-verification-1))."
           }
         ]
       }
@@ -289,6 +356,12 @@ window.DEMANTOID_BLOCK0_EN = [
             kind: "tip",
             title: "Zero environment variables required",
             text: "`dm` automatically discovers `std/` and `libdemantoid_rt.a` by walking up from the current working directory and, if not found there, walking up from the resolved path of the `dm` binary itself (following symlinks)."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if my distro ships an older LLVM or I'm on Windows?",
+            text: "**LLVM 23** (or a recent Clang compatible with the emitted IR) is recommended. On Ubuntu/Debian with older distro repositories, install a modern release from **apt.llvm.org** and ensure `clang`, `opt`, and `llc` are on your `PATH`. On **Windows**, the supported setup is **WSL2** with a Linux distribution following the Linux tab above."
           }
         ]
       },
@@ -334,6 +407,12 @@ window.DEMANTOID_BLOCK0_EN = [
             kind: "verified",
             title: "Fail-closed builds with `--verified`",
             text: "Passing `--verified` to `dm build` or `dm run` runs `dm verify` first and **aborts code generation** if any theorem fails. At `-O2`/`-O3`, `--verified` also feeds proved invariants into LLVM 23 as `@llvm.assume` and `range(...)` metadata — see [Ch. 5.3](#guide/llvm-proof-optimization)."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if `specs/specs.lock` doesn't exist yet or my file has zero `verified` functions?",
+            text: "If your file has no `verified` functions or `invariant`s yet, `dm verify` succeeds cleanly reporting **`0/0` theorems**. `specs/specs.lock` is generated the first time you run `dm verify --write-lock specs/specs.lock` and verified afterward in CI via `dm verify --check-lock specs/specs.lock`."
           }
         ]
       },
@@ -351,7 +430,7 @@ window.DEMANTOID_BLOCK0_EN = [
             title: "hello.dm — Minimal Hello, World! (run with `dm run hello.dm`)",
             doctest: true,
             code: "module Hello\n\ndef main\n  puts \"Hello, Demantoid!\"\nend",
-            caption: "`module Hello` declares the file's namespace, `def main` is the program entry point, and `puts` prints a line with a trailing newline."
+            caption: "`module Hello` declares the file's namespace (it does not have to match the `.dm` filename literally), `def main` returns `Unit` (exit code `0`; write `def main -> Int64` when you need an explicit exit code), and `puts` prints a line with a trailing newline."
           },
           {
             type: "p",
@@ -373,7 +452,7 @@ window.DEMANTOID_BLOCK0_EN = [
             title: "inventory_tour.dm — Complete standalone 15-minute tour (checked & verified)",
             doctest: true,
             verify: true,
-            code: "module InventoryTour\n\n# 1. Structs & Algebraic Data Types (payload enums)\nstruct Item\n  sku: String\n  stock: UInt64\n  unit_cents: UInt64\nend\n\nenum RestockError = NegativeDelta | Overflow\n\n# 2. Formally verified, total function with MVS exclusive `mut`\nverified total def restock!(mut item: Item, added: UInt64) -> res: Result[UInt64, RestockError]\n  ensures match res\n    when Ok(total)\n      item.stock == total && total == old(item.stock) + added\n    when Err(_)\n      item.stock == old(item.stock)\n  end\n\n  return Err(RestockError::NegativeDelta) if added == 0\n  next_stock = item.stock.checked_add(added) or return Err(RestockError::Overflow)\n  item.stock = next_stock\n  Ok(next_stock)\nend\n\n# 3. Result + prefix `try`, Option narrowing, Ruby ranges & zero-GC blocks\ndef batch_restock(mut item: Item, shipments: Array[UInt64]) -> Result[UInt64, RestockError]\n  for i in 0...shipments.size\n    qty = shipments[i]\n    next if qty == 0\n    try restock!(mut item, qty)\n  end\n  Ok(item.stock)\nend\n\ndef find_first_over(values: Array[Int64], threshold: Int64) -> Option[Int64]\n  for v in values\n    return Some(v) if v > threshold\n  end\n  None\nend\n\ndef main\n  mut widget = Item.new(sku: \"DM-01\", stock: 10, unit_cents: 450)\n  shipments: Array[UInt64] = [5, 0, 12]\n\n  match batch_restock(mut widget, shipments)\n    when Ok(total) then puts \"#{widget.sku}: stock=#{total}\"\n    when Err(_)    then puts \"restock failed\"\n  end\n\n  # Ruby ranges: `1..5` is inclusive [1, 5]; `0...5` is exclusive [0, 5)\n  mut sum = 0\n  for n in 1..5\n    sum += n\n  end\n\n  # Zero-GC inlined blocks with implicit `it` and `do |x|`\n  scores = [72, 95, 88, 61, 100]\n  curved = scores.select { it >= 80 }.map { it + 5 }\n  best = find_first_over(curved, 95) ?? 0\n  puts \"sum=#{sum}, curved=#{curved.size}, best=#{best}\"\nend",
+            code: "module InventoryTour\n\n# 1. Structs & Algebraic Data Types (payload enums)\nstruct Item\n  sku: String\n  stock: UInt64\n  unit_cents: UInt64\nend\n\nenum RestockError = NegativeDelta | Overflow\n\n# 2. Formally verified, total function with MVS exclusive `mut`\nverified total def restock!(mut item: Item, added: UInt64) -> res: Result[UInt64, RestockError]\n  ensures match res\n    when Ok(total)\n      item.stock == total && total == old(item.stock) + added\n    when Err(_)\n      item.stock == old(item.stock)\n  end\n\n  return Err(RestockError::NegativeDelta) if added == 0\n  next_stock = item.stock.checked_add(added) or return Err(RestockError::Overflow)\n  item.stock = next_stock\n  Ok(next_stock)\nend\n\n# 3. Result + prefix `try`, Option fallback with ??, Ruby ranges & zero-GC blocks\ndef batch_restock(mut item: Item, shipments: Array[UInt64]) -> Result[UInt64, RestockError]\n  for i in 0...shipments.size\n    qty = shipments[i]\n    next if qty == 0\n    try restock!(mut item, qty)\n  end\n  Ok(item.stock)\nend\n\ndef find_first_over(values: Array[Int64], threshold: Int64) -> Option[Int64]\n  for v in values\n    return Some(v) if v > threshold\n  end\n  None\nend\n\ndef main\n  mut widget = Item.new(sku: \"DM-01\", stock: 10, unit_cents: 450)\n  shipments: Array[UInt64] = [5, 0, 12]\n\n  match batch_restock(mut widget, shipments)\n    when Ok(total) then puts \"#{widget.sku}: stock=#{total}\"\n    when Err(_)    then puts \"restock failed\"\n  end\n\n  # Ruby ranges: `1..5` is inclusive [1, 5]; `0...5` is exclusive [0, 5)\n  mut sum = 0\n  for n in 1..5\n    sum += n\n  end\n\n  # Zero-GC inlined blocks with implicit `it` and `do |x|`\n  scores = [72, 95, 88, 61, 100]\n  curved = scores.select { it >= 80 }.map { it + 5 }\n  best = find_first_over(curved, 95) ?? 0\n  puts \"sum=#{sum}, curved=#{curved.size}, best=#{best}\"\nend",
             caption: "Save as `inventory_tour.dm` and run `dm verify inventory_tour.dm` (1/1 theorem PASS) followed by `dm run inventory_tour.dm` -> prints `DM-01: stock=27` and `sum=15, curved=3, best=100`."
           },
           {
@@ -522,7 +601,7 @@ window.DEMANTOID_BLOCK0_EN = [
               ["Error propagation", "`expr?` (Rust) / `if err != nil` (Go)", "`try expr` or `expr or return Err(e)`", "[Ch. 2.3](#guide/error-handling)"],
               ["Nullish coalescing", "`a ?? b` (TS) / `.unwrap_or_else` (Rust)", "`opt ?? fallback` and `opt ??= init`", "[Ch. 2.3](#guide/error-handling)"],
               ["String slice vs owned", "`&str` vs `String` (Rust) / `string_view`", "`StrView` (2nd-class) vs `String` (COW+SSO)", "[Ch. 2.4](#guide/strings-and-views)"],
-              ["Half-open range", "`0..n` (Rust) / `for (i=0; i<n; i++)`", "`0...n` (`0..n` is **inclusive**!)", "[Ch. 1.1](#guide/syntax-and-primitives)"],
+              ["Half-open range", "`0..n` (Rust) / `for (i=0; i<n; i++)`", "`0...n` (`0..n` is **inclusive**!)", "[Ch. 1.2](#guide/control-flow-and-matching)"],
               ["Graphs / parent ptrs", "`Rc<RefCell<T>>` / `shared_ptr`", "`Pool[T]` + `Handle[T]` (generational)", "[Ch. 3.3](#guide/regions-and-pools)"],
               ["Cleanup on scope exit", "`defer` (Go) / `Drop` (Rust/C++)", "Both `defer ... end` and `impl Drop` (LIFO)", "[Ch. 3.1](#guide/mvs-ownership-raii)"],
               ["Unsafe / FFI isolation", "`unsafe { ... }` / `extern \"C\"`", "`extern_spec` + `trusted(reason: \"...\")` + `dm audit`", "[Ch. 4.4](#guide/c-ffi-and-audit)"]
@@ -580,6 +659,12 @@ window.DEMANTOID_BLOCK0_EN = [
                 "Export with `pub def`/`pub struct`, and convert `StrView` with `view.to_string.as_cstr` at C FFI boundaries."
               ]
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Three quick follow-up questions raised by these examples",
+            text: "(1) **Why is `Result[UInt64, StrView]` legal if `struct { s: StrView }` isn't?** Stack-only wrappers like `Option`/`Result` remain second-class (cannot be stored in heap structs), and returning a view into a *local* `String` is still rejected with `M0005`. (2) **Does `try` throw exceptions, and how does `task_scope` run?** Demantoid has no exceptions: `try` strictly propagates `Result`/`Option`, and `task_scope` runs OS threads with automatic join on scope exit (read-only captures unless explicitly moved with `take`). (3) **Does `pub struct` expose all fields?** `pub struct` makes the type visible across modules, while fields follow visibility rules ([Ch. 2.6](#guide/modules-attributes-projects))."
           },
           {
             type: "callout",

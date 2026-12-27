@@ -47,6 +47,10 @@ window.DEMANTOID_BLOCK6_EN = [
             how: "Both traits rely on compile-time specialization: `Enumerable[T]` inlines `yield` blocks with zero closure heap frames, while `Iterator[T]` wraps state in stack structs whose `next!` calls LLVM devirtualizes and unrolls."
           },
           {
+            type: "p",
+            text: "What happens if you keep calling `next!` on an exhausted `Iterator[T]`? It safely continues returning `None` without panicking. When you need to materialize a lazy iterator into an `Array`, consume it with `for x in iter` (or call `.to_array!` on `RangeIter` / `.to_a` on `Enumerable[T]` types)."
+          },
+          {
             type: "table",
             caption: "The 7 `std.col.*` modules at a glance",
             headers: ["Module", "Key types & algorithms", "When to reach for it"],
@@ -107,6 +111,12 @@ window.DEMANTOID_BLOCK6_EN = [
             lang: "dm",
             title: "Composing `Map`, `LruCache`, `BinaryHeap`, `UnionFind`, and generic `algo.sort!`",
             code: "import std.col.map\nimport std.col.deque\nimport std.col.algo\nimport std.col.array\n\ndef collection_tour\n  # 1. Frequency counting with map.tally + tuple iteration\n  words = Array[String].new\n  words.push!(\"ruby\")\n  words.push!(\"rust\")\n  words.push!(\"ruby\")\n  counts = map.tally(words)\n  for (word, freq) in counts\n    puts \"#{word}: #{freq}\"\n  end\n\n  # 2. Bounded O(1) LRU cache\n  cache = LruCache[String, Int64].with_capacity(2)\n  cache.put!(\"a\".to_string, 1)\n  cache.put!(\"b\".to_string, 2)\n  _ = cache.get!(\"a\".to_string)   # promotes \"a\" to most-recently-used\n  cache.put!(\"c\".to_string, 3)    # evicts \"b\"\n  assert !cache.has?(\"b\".to_string) && cache.has?(\"a\".to_string)\n\n  # 3. Generic in-place introsort + binary search + deduplication\n  nums = [42, -5, 19, 7, 7, 0]\n  algo.sort!(mut nums)\n  assert (algo.binary_search(nums, 19) ?? -1) == 4\n  algo.dedup!(mut nums)\n  assert array.join(nums, \",\") == \"-5,0,7,19,42\"\n\n  # 4. Disjoint-set connected components\n  dsu = UnionFind.new(5)\n  _ = dsu.union!(0, 1)\n  _ = dsu.union!(1, 2)\n  assert dsu.connected!(0, 2) && dsu.component_size!(0) == 3\nend"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Common `std.col.*` edge cases: missing keys, empty pops, sorting preconditions & owned keys",
+            text: "**Missing keys & empty containers:** `Map.get(k)` returns `Option[V]` (`None` when absent — hence `?? 0`), and `Deque.pop_front!`/`pop_back!` as well as `BinaryHeap.pop!` return `Option[T]` (`None` when empty, never panicking). Any custom struct implementing `Hashable + Equatable` works as a `Map`/`Set` key. **Sorted preconditions & max-heaps:** both `algo.binary_search` and `algo.dedup!` require a sorted array first (`algo.sort!(mut nums)`), otherwise results are meaningless; `BinaryHeap[T]` is a min-heap by default — for a max-heap, negate numeric keys or wrap elements in a struct with reversed `Comparable`. **Why `\"a\".to_string`:** string literals are borrowed `StrView` slices (2nd-class non-storable views under MVS), so owning containers like `Map[String, V]` or `LruCache[String, V]` store owned `String` keys."
           }
         ]
       },
@@ -155,6 +165,12 @@ window.DEMANTOID_BLOCK6_EN = [
             kind: "tip",
             title: "Why Thompson NFA matters in production (`std.text.regex`)",
             text: "Backtracking regex engines (PCRE, Python `re`, JavaScript `RegExp`) take exponential `O(2^N)` time on adversarial inputs like matching `(a+)+b` against 60 `'a'` characters followed by `'c'`, enabling Regular Expression Denial-of-Service (ReDoS). Demantoid's [std.text.regex](#stdlib/std.text.regex) simulates all active NFA states in lockstep in strict `O(N · M)` time — the exact same pathological test in `programs/26_std_collections_regex_unicode.dm` finishes in under a millisecond."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if a regex uses backreferences/lookarounds or receives invalid UTF-8?",
+            text: "**Intentional regex limits:** to guarantee ReDoS-free linear time, `Regex.compile` intentionally rejects backreferences (`\\1`), lookarounds (`(?=...)`), and malformed syntax with `Err(ParseError)`. **Untrusted UTF-8 & length units:** validate external input first with `unicode.valid?`, and pick the right unit: `.size` measures UTF-8 **bytes**, `unicode.char_count` counts **Unicode scalar values** (code points), `unicode.grapheme_count` counts **user-perceived characters** (UAX #29 grapheme clusters such as combining accents or ZWJ emoji), and `unicode.display_width` measures **terminal columns** (2 cells for CJK and wide emoji)."
           }
         ]
       },
@@ -273,6 +289,12 @@ window.DEMANTOID_BLOCK6_EN = [
             lang: "dm",
             title: "Buffered `BufWriter[Cursor]` and generic `io.copy!` (`std.io`)",
             code: "import std.io\nimport std.error\n\ndef buffered_copy_demo -> Result[String, IoError]\n  mut src = Cursor.from_str(\"line 1\\nline 2\\n\")\n  mut dst = Cursor.new\n  mut bw  = BufWriter[Cursor].with_capacity(take dst, 256)\n  _ = try io.copy!(mut src, mut bw)\n  try bw.flush!\n  inner = bw.into_inner!\n  Ok(inner.to_string)\nend"
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Why call `try bw.flush!` if `BufWriter` already flushes in `Drop`? (plus `read_exact!` vs `read_all!`)",
+            text: "Because `def drop!` cannot return a `Result`, any I/O error (disk full, broken pipe, or socket reset) during an implicit drop flush is silently discarded. Whenever durability matters, always call `try bw.flush!` explicitly before dropping. On the read side, distinguish `io.read_exact!` (returns `Err(IoError)` on premature EOF before filling the requested byte count) from `io.read_all!` (reads cleanly until EOF and returns `Ok(bytes)`)."
           }
         ]
       },
@@ -315,8 +337,8 @@ window.DEMANTOID_BLOCK6_EN = [
           {
             type: "callout",
             kind: "warning",
-            title: "Zip-slip & zip-bomb defense built into `std.io.compress`",
-            text: "Every decompression function (`gzip_decompress`, `zlib_decompress`, `lz4_decompress`, `deflate_decompress`, `targz_unpack`) takes an explicit `max_out_bytes` cap so a 10 KB malicious payload cannot expand into gigabytes of RAM. Likewise, `tar_pack` and `targz_unpack` reject absolute paths (`/etc/passwd`) and parent escapes (`../secret.txt`) using `compress.tar_safe_path?`."
+            title: "Symlinks, zip-slip, zip-bombs & I/O errors in `std.io.{fs,path,compress}`",
+            text: "**Symlinks inside `root`:** `path.is_within_root?(root, target)` is purely lexical — on untrusted filesystems where a symlink inside `root` might point to `/etc/passwd`, canonicalize on disk with `fs.realpath` **before** calling `is_within_root?`. **Zip-bombs, corrupt streams & missing files:** every decompression function (`gzip_decompress`, `zlib_decompress`, `lz4_decompress`, `deflate_decompress`, `targz_unpack`) requires `max_out_bytes`, and `tar_pack`/`targz_unpack` reject parent escapes (`../`) and absolute paths via `compress.tar_safe_path?`. Corrupt checksums, truncated streams, payloads exceeding `max_out_bytes`, missing archive entries or files, and cross-filesystem renames all return typed `Err(IoError)` cleanly (zero panics)."
           }
         ]
       },
@@ -380,6 +402,12 @@ window.DEMANTOID_BLOCK6_EN = [
             lang: "dm",
             title: "Declarative CLI flags & `Duration` / `DateTime` (`std.os.cli` + `std.os.time`)",
             code: "import std.os.cli\nimport std.os.time\nimport std.error\n\ndef parse_cli_and_time(argv: Array[String]) -> Result[Int64, ParseError]\n  spec = CliSpec.new(\"worker\", \"Background job runner\")\n  spec.flag!(\"verbose\", \"v\", \"Enable debug logs\")\n  spec.option!(\"timeout-s\", \"t\", \"Job timeout in seconds\", \"30\")\n  args = try cli.parse(spec, argv)\n  secs = args.get_i64(\"timeout-s\") ?? 30\n  budget = secs.seconds.add(250.ms)\n  dt = DateTime.from_unix(1_735_689_600)\n  puts \"start=#{dt.to_iso8601} budget_ms=#{budget.as_ms}\"\n  Ok(budget.as_ms)\nend"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Subprocess exit codes, invalid CLI flags & `Instant` vs `DateTime`",
+            text: "**`Command`:** a missing binary or spawn failure returns `Err(IoError)`, whereas a process that launches and exits with a non-zero exit code returns `Ok(Output)` — always inspect `out.status == 0`. **`std.os.cli`:** unknown flags or invalid integer values (such as `--timeout-s abc` parsed via `get_opt_i64`) return `Err(ParseError)` cleanly instead of silently falling back; `--help` is handled structurally via `help_requested?` and `help_text`. **`Instant` vs `DateTime`:** use monotonic `Instant` for elapsed durations and timeouts (immune to NTP jumps and DST transitions), and `DateTime` + TZif `TimeZone` for wall-clock timestamps and calendar display."
           }
         ]
       },
@@ -514,6 +542,12 @@ window.DEMANTOID_BLOCK6_EN = [
                 "Full RFC 6455 framing over any `Reader`/`Writer` (including `TcpStream`, `TlsStream`, or `Cursor` for tests)."
               ]
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Invalid TLS certificates & HTTP 4xx/5xx responses",
+            text: "**Default TLS verification:** `TlsConfig` verifies certificates against the system CA bundle (or a custom CA pinned via `with_ca_file!`), returning `Err(TlsError)` on expiry, untrusted issuers, or hostname/SAN mismatches (note in the loopback example below that `TlsConfig.default(\"localhost\")` matches the server certificate's `localhost` SAN even when dialing `127.0.0.1`). **HTTP 404/500 & redirects:** HTTP `4xx`/`5xx` server responses return `Ok(resp)` (always check `resp.status`), whereas DNS, socket, timeout, or TLS failures return `Err(...)`; automatic gzip decompression also enforces size caps against zip bombs."
           }
         ]
       },
@@ -578,6 +612,12 @@ window.DEMANTOID_BLOCK6_EN = [
             lang: "dm",
             title: "Parameterized `PreparedStmt` & typed `SqlValue` (`std.data.sqlite`)",
             code: "import std.data.sqlite\nimport std.error\n\ndef sqlite_demo -> Result[Int64, DbError]\n  db = try SqliteDb.open_memory\n  try db.exec!(\"CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, note TEXT)\")\n  stmt = try db.prepare(\"INSERT INTO items (id, name, note) VALUES (?1, ?2, ?3)\")\n  try stmt.bind_int!(1, 1)\n  try stmt.bind_text!(2, \"gem\")\n  try stmt.bind_null!(3)\n  try stmt.execute!\n\n  q = try db.prepare(\"SELECT name, note FROM items WHERE id = ?1\")\n  try q.bind_int!(1, 1)\n  rows = try q.query_all!\n  Ok(rows.size.to_i64)\nend"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Malformed `ValueArena` input, `SqlValue` matching & SQLite auto-rollback",
+            text: "**JSON/TOML/YAML & type mismatches:** syntax errors return `Err(ParseError)` with exact `line` and `col`, and `arena.as_int(id)` returns `None` (no implicit string-to-int coercion) if a field contains `\"8443\"` instead of `8443`. **SQLite `SqlValue` & `Transaction`:** match columns exhaustively across `SqlValue::Null | SqlValue::Int(n) | SqlValue::Real(f) | SqlValue::Text(s) | SqlValue::Blob(b)`; an uncommitted `Transaction` automatically rolls back in `Drop` on any early `try` exit, and constraint violations or busy locks return typed `Err(DbError)`."
           }
         ]
       },
@@ -595,6 +635,12 @@ window.DEMANTOID_BLOCK6_EN = [
             doctest: true,
             title: "Unified `ValueArena` (TOML → JSON) + X25519 / HKDF-SHA256 / AES-256-GCM + `zeroize!`",
             code: "module StdNetCryptoDataDemo\n\nimport std.data.value\nimport std.data.toml\nimport std.data.json\nimport std.crypto\nimport std.crypto.rand\n\ndef random32 -> FixedArray[UInt8, 32]\n  raw = rand.csprng_bytes(32)\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  out\nend\n\ndef main -> Int64\n  # 1. Parse TOML into ValueArena, query O(1), and re-emit as JSON!\n  cfg_toml = \"[service]\\nname = \\\"ledger\\\"\\nport = 8443\\n\"\n  arena = toml.parse(cfg_toml) or return 1\n  port_id = arena.path(arena.root, \"service.port\") or return 1\n  assert (arena.as_int(port_id) ?? 0) == 8443\n  payload_json = json.stringify(arena)\n  assert payload_json.contains?(\"\\\"ledger\\\"\")\n\n  # 2. X25519 key agreement + HKDF-SHA256 + AES-256-GCM AEAD\n  alice_priv = random32\n  bob_priv = random32\n  shared_a = crypto.x25519(alice_priv, crypto.x25519_public_key(bob_priv))\n  shared_b = crypto.x25519(bob_priv, crypto.x25519_public_key(alice_priv))\n  assert crypto.ct_eq_fixed32?(shared_a, shared_b)\n\n  key_vec = crypto.hkdf_sha256(\"salt\".as_bytes, crypto.fixed32_to_hex(shared_a).as_bytes, \"cfg-aead\".as_bytes, 32)\n  aes_key: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    aes_key[i] = key_vec[i]\n    i += 1\n  end\n  nonce: FixedArray[UInt8, 12] = FixedArray.filled(7_u8)\n  sealed = crypto.aes256_gcm_encrypt(aes_key, nonce, \"config-v1\".as_bytes, payload_json.as_bytes)\n  opened = crypto.aes256_gcm_decrypt(aes_key, nonce, \"config-v1\".as_bytes, sealed.ciphertext.as_bytes, sealed.tag) or return 1\n  assert opened.size == payload_json.size.to_u64\n\n  # 3. Scrub secrets with volatile barrier before exit\n  crypto.zeroize_fixed32!(mut alice_priv)\n  crypto.zeroize_fixed32!(mut bob_priv)\n  crypto.zeroize_fixed32!(mut aes_key)\n  0\nend"
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "NEVER reuse an AEAD `(key, nonce)` pair in production",
+            text: "The `nonce = FixedArray.filled(7_u8)` in the snippet above is **ONLY for deterministic doctests**. In production, **NEVER reuse a `(key, nonce)` pair** in AES-256-GCM or ChaCha20-Poly1305: nonce reuse catastrophically breaks both confidentiality and authentication. Always generate a fresh 12-byte nonce via `rand.csprng_bytes(12)` / `rand.csprng_fill!` (or a strictly unique counter per key). Moreover, any tampered ciphertext, AAD, or 16-byte tag causes `aes256_gcm_decrypt` / `chacha20_poly1305_decrypt` to return `Err(CryptoError)` with zero plaintext leaked."
           },
           {
             type: "p",
@@ -644,7 +690,7 @@ window.DEMANTOID_BLOCK6_EN = [
         ],
         answerIndex: 1,
         explanation:
-          "`SqlValue` is a true sum type (`Null`, `Integer`, `Real`, `Text`, `Blob`), so `SqlValue::Null` never collides with `SqlValue::Text(\"NULL\")` and binary blobs preserve embedded NUL bytes."
+          "`SqlValue` is a true sum type (`Null`, `Int`, `Real`, `Text`, `Blob`), so `SqlValue::Null` never collides with `SqlValue::Text(\"NULL\")` and binary blobs preserve embedded NUL bytes."
       },
       {
         question: "What happens when `HttpClient` receives an HTTP response with `Content-Encoding: gzip`?",
@@ -738,6 +784,12 @@ window.DEMANTOID_BLOCK6_EN = [
             rightTitle: "std.math.decimal (100% no_alloc & exact)",
             rightLang: "dm",
             rightCode: "import std.math.decimal\n\ndef invoice_total -> Result[Decimal, DecimalError]\n  d1 = try Decimal.parse(\"0.10\")\n  d2 = try Decimal.parse(\"0.20\")\n  d3 = try Decimal.parse(\"0.30\")\n  assert d1.add(d2).equals?(d3)\n\n  price = Decimal.from_cents(1999)          # 19.99\n  subtotal = price.mul(Decimal.from_int(3)) # 59.97\n  rate = try Decimal.parse(\"0.0825\")\n  tax = subtotal.mul(rate).round(2)\n  total = subtotal.add(tax)\n  assert total.format.eq_str?(\"64.92\")\n  Ok(total)\nend"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Division, banker's rounding & edge cases in `Decimal`, `math.safe_div`, and `BigInt`",
+            text: "**`Decimal.div` & rounding modes:** `Decimal.div(other, target_scale) -> Result[Decimal, DecimalError]` requires an explicit `target_scale` (preventing infinite repeating expansions like `1 / 3`) and returns `Err(DecimalError)` on division by zero or overflow. Use `.round(places)` for round-half-away-from-zero or `.round_half_even(places)` for IEEE 754 banker's rounding. **`math.safe_div` & `BigInt`:** `math.safe_div(a, b)` statically enforces `b: NonZeroI64` and `!(a == Int64::MIN && b == -1)`; `BigInt.parse` returns `Result[BigInt, ParseError]` on malformed strings, and `BigInt.div_rem` rejects divisor `0` with `Err(ParseError)`."
           }
         ]
       },
@@ -768,6 +820,12 @@ window.DEMANTOID_BLOCK6_EN = [
             kind: "info",
             title: "Need raw SIMD lanes or GPU kernels?",
             text: "`std.math.linalg` builds on `std.core.simd` (`Vec4f64`, `Vec4f32`, `Vec4i32`, `Vec16u8`) and `#[multiversion]`. When you want to write custom SIMD kernels or offload large matrix workloads to GPUs, see [Ch. 4.3 · Native SIMD & CPU Dispatch](#guide/simd-and-cpu-dispatch) and [Ch. 5.4 · Vendor-Neutral GPU Compute & ML](#guide/gpu-compute-and-ml)."
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Safe edge cases in `WelfordStats` and `std.math.linalg`",
+            text: "**`WelfordStats` with 0 or 1 sample:** returns `0.0` cleanly — never `NaN` or division by zero (`variance` and `stddev` return `0.0` when `count == 0`; `sample_variance` and `sample_stddev` return `0.0` when `count < 2`). **Singular matrices, dimensions & FFT:** singular matrices in `lu_solve`/`inverse`, non-SPD matrices in `cholesky`, and dimension mismatches in `matmul` all return `Err(ParseError)` cleanly instead of panicking or producing silent garbage; for `linalg.fft`/`ifft`, power-of-two lengths run the `O(N log N)` Radix-2 FFT while non-power-of-two lengths fall back cleanly to an exact `O(N²)` DFT (and empty inputs return `[]`)."
           }
         ]
       },

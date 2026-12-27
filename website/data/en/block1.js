@@ -40,6 +40,12 @@ window.DEMANTOID_BLOCK1_EN = [
             why: "Separating local mutability from function-boundary `mut` eliminates accidental aliasing and lets LLVM emit `noalias` and `readonly` attributes without a borrow-checker lifetime syntax.",
             when: "Use `const` for fixed protocol/domain limits, plain `x = expr` for local state, and `mut x: T` on parameters whenever a function mutates caller-owned data in place.",
             how: "The parser treats newlines as statement terminators unless an expression is clearly incomplete (e.g., trailing binary operator, open `(`, `[`, `{`, or a leading `|>` pipeline on the next line)."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if I reassign a variable inside `if`/`for`, change its type, or overflow a literal?",
+            text: "(1) **Reassignment vs. shadowing:** writing `x = 10` inside an `if` or `for` **reassigns** the outer `x` if it already exists in an enclosing scope (a new local binding is created only if `x` was unseen). (2) **Fixed static types:** once inferred or annotated, a variable's type never changes — assigning a `String` to an `Int64` variable fails `dm check`. (3) **Compile-time `const` & out-of-range literals:** `const` requires compile-time constant expressions, and out-of-range literals like `x: UInt8 = 300` fail `dm check`."
           }
         ]
       },
@@ -108,7 +114,7 @@ window.DEMANTOID_BLOCK1_EN = [
             caption: "Complete operator precedence table (Level 1 binds tightest, Level 18 outermost)",
             headers: ["Level", "Operators / Forms", "Assoc.", "Notes"],
             rows: [
-              ["**1**", "`.f`, `.m()`, `?.`, `&.m`, `[i]`, `(args)`, `::`, `with { ... }`, `do ... end`, `{ ... }`", "Left", "Member access, safe navigation, calls, indexing/slicing, functional update, inline blocks."],
+              ["**1**", "`.f`, `.m()`, `?.`, `[i]`, `(args)`, `::`, `with { ... }`, `do ... end`, `{ ... }`", "Left", "Member access, optional chaining `?.` on `Option`, calls, indexing/slicing, functional update, and inline blocks."],
               ["**2**", "`!`, unary `-`, `try`, `take`, `mut`, prefix `..b` / `..=b` / `...b`", "Right", "`try` propagates `Err`; `take` moves ownership; **no unary `~`**."],
               ["**3**", "`*`, `/`, `%`", "Left", "Multiplicative (`/` and `%` emit `DivSafe` obligations in `verified` code)."],
               ["**4**", "`+`, `-`", "Left", "Additive (wraps to saturating ops inside `saturating do ... end`)."],
@@ -124,6 +130,12 @@ window.DEMANTOID_BLOCK1_EN = [
               ["**17**", "`or return`, `or next`, `or break`, `or do ... end`, `or expr`", "Left", "Fallback control flow on `Option` and `Result`."],
               ["**18**", "`=`, `+=`, `-=`, `*=`, `/=`, `??=`", "Right", "Assignment, compound assignment, and lazy coalescing assignment."]
             ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "What Happens at Runtime on Overflow, Div-by-Zero, or Out-of-Range Casts?",
+            text: "(1) **Integer arithmetic:** default `+`, `-`, `*` compile to native two's-complement arithmetic (and integer `/` or `%` by zero traps in hardware); when you need explicit bounds protection, use `checked_*` methods (returning `Option`), `saturating do ... end` blocks (clamping arithmetic), or `verified` functions where `dm verify` enforces `DivSafe` and overflow proof obligations. (2) **Explicit casts:** narrowing casts like `300.to_u8` or `(-5).to_u8` truncate/wrap in two's complement unless you guard bounds first (like `clamp_u8` below) or use `.to_u64_exact` in `verified` code. (3) **Bit shifts & floats:** `>>` is arithmetic (sign-extending) on signed integers and logical (zero-filling) on unsigned integers; floats follow IEEE-754 (`NaN != NaN`, `1.0 / 0.0 == Inf`)."
           },
           {
             type: "code",
@@ -227,6 +239,12 @@ window.DEMANTOID_BLOCK1_EN = [
             why: "Postfix guards (`return ... if`, `next unless`) and chained comparisons keep the happy path at the left margin and make range bounds read like mathematics.",
             when: "Use postfix guards for preconditions and loop filtering; use `if v = opt` when you want to bind the inner value of an `Option[T]` and also handle the `else` branch.",
             how: "Both `if` and `match` require all branches to produce compatible types when used as a value expression; `unless` is the exact negation of `if` (no `elsif` allowed with `unless`)."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if I put a number or `String` in an `if`, or write `if` without `else`?",
+            text: "Demantoid has **no implicit truthiness** (unlike Ruby or JS): `if` and `unless` require a strict `Bool` (`if count` or `if name` fail `dm check`; write `if count != 0` or `if !name.empty?`). The only exception is `if v = opt`, which unwraps `Option[T]` with `v` scoped strictly to the `if` branch. An `if` without `else` evaluates to `Unit` (usable only as a statement), and `unless` cannot have `elsif`."
           }
         ]
       },
@@ -270,6 +288,12 @@ window.DEMANTOID_BLOCK1_EN = [
           {
             type: "p",
             text: "For bitboard and bitmask algorithms, `for bit in mask.ones ... end` iterates over the 0-based index of every set bit in a `UInt64` (or `UInt32`) mask, lowering directly to a zero-allocation **`TZCNT` + `BLSR`** (`mask &= mask - 1`) hardware loop."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Edge cases in ranges, indexing, and loops",
+            text: "(1) **Empty or reversed ranges:** `for i in 5..1` and `for i in 0...0` execute **0 iterations** cleanly. (2) **Out-of-bounds indexing:** `arr[99]` **traps at runtime**; use `arr.get(idx)` for a safe `Option[T]`. (3) **String slicing:** `s[a...b]` indexes **bytes (`UInt8`)**, not Unicode code points — see [Ch. 2.4](#guide/strings-and-views) for safe UTF-8 handling. (4) **Infinite & nested loops:** `while true ... end` expresses open-ended loops, and `break`/`next` always affect the innermost loop."
           }
         ]
       },
@@ -300,6 +324,16 @@ window.DEMANTOID_BLOCK1_EN = [
             rightTitle: "Real `dm check` exhaustiveness error",
             rightLang: "text",
             rightCode: "$ dm check incomplete_match.dm\nerror: non-exhaustive `match` on enum `HttpStatus`: missing variant(s) ServerErr\n  --> incomplete_match.dm:4:3\n   |\n  4|   match st\n   |   ^^^^^^^"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if arms overlap, use guards, or match on `Int64`/`String`?",
+            text: "(1) **Order & zero fallthrough:** arms are tested top-to-bottom and the **first match wins** with zero fallthrough. (2) **Guarded arms:** a guarded arm (`when x if x > 0`) does not count as exhaustive without a fallback arm. (3) **Qualified constructors:** `Some`, `None`, `Ok`, and `Err` live in the global prelude (unqualified), while custom enums use `Type::Variant`. (4) **Open types:** matching on `Int64` or `String` always requires a `when _` catch-all arm."
+          },
+          {
+            type: "p",
+            text: "The following program ties these constructs together (note: `Int64?` on `first_positive` is shorthand for `Option[Int64]`, covered in depth in [Ch. 2.3](#guide/error-handling)):"
           },
           {
             type: "code",
@@ -397,6 +431,12 @@ window.DEMANTOID_BLOCK1_EN = [
               "**Named argument & field punning:** when a local variable shares the parameter or field name, write `Endpoint.new(host:, port:, tls: false)` instead of `host: host, port: port`.",
               "**Semantic `?` and `!` suffixes:** `?` is reserved strictly for boolean predicates (`empty?`, `valid_port?`, `contains?`) — **never** error propagation (`Result` uses prefix `try`, see [Ch. 2.3](#guide/error-handling)). `!` marks in-place mutators (`push!`, `sort!`, `push_clamped!`) paired with `mut`."
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if I omit `-> RetType`, overload a name, or call before declaring?",
+            text: "(1) **Default `Unit` return:** omitting `-> RetType` defaults to `-> Unit`; returning a non-`Unit` value fails `dm check`. (2) **No ad-hoc overloading:** two `def`s in the same module cannot share a name with different signatures (use distinct names, default arguments, or traits in [Ch. 2.5](#guide/generics-traits-extend)). (3) **Forward references & recursion:** both work in any declaration order within a module. (4) **Fresh defaults:** default parameter expressions are evaluated fresh on every call (never shared mutable defaults like Python). (5) **Parentheses:** paren-free calls work on statements and zero-arg getters (`xs.size`); use parentheses inside nested expressions."
           }
         ]
       },
@@ -420,6 +460,12 @@ window.DEMANTOID_BLOCK1_EN = [
               ["**Array spread**", "`merged = [...left, 3, ...right]`", "Splices array elements flat into a new `Array[T]` literal."],
               ["**Map literals**", "`codes = { \"ok\" => 200, \"not_found\" => 404 }`", "Constructs a typed `Map[K, V]` (`std.col.map`) with `=>` pairs."]
             ]
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Key details when destructuring and building collections",
+            text: "(1) **Partial destructuring & ignoring values:** use `_` to discard tuple elements (`lo, _ = min_max(42, 7)`), and in structs simply list only the fields you need (`{ host } = ep`). (2) **Empty array `[]`:** an unconstrained empty literal needs a type annotation (`xs: Array[Int64] = []`). (3) **Map literals:** `{ \"k\" => v }` requires `import std.col.map` in the module."
           }
         ]
       },
@@ -454,6 +500,12 @@ window.DEMANTOID_BLOCK1_EN = [
                 code: "doubled = double(raw_value)\nresult = add_offset(doubled, 12)"
               }
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if I need to pass the value to a later argument or combine `|>` with `try`?",
+            text: "`|>` always injects the left-hand result as the **first argument** of the next call. When a function expects the value in another position, or when an intermediate step returns a `Result` needing `try`, bind an intermediate variable or extract a tiny `def ... =` helper."
           },
           {
             type: "code",
@@ -591,6 +643,12 @@ window.DEMANTOID_BLOCK1_EN = [
               ["**`break` / `next` / non-local `return` / `try`**", "Supported natively", "Expression body only", "N/A (independent function body)"],
               ["**`no_alloc` compatible?**", "Yes", "Yes", "Yes"]
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if I omit the block on a yielding `def`, nest `it`, or `break` in nested loops?",
+            text: "(1) **Mandatory block & no recursion:** calling a `yield`ing `def` without a block is a compile error; because `yield` is statically inlined, yielding functions cannot recurse. (2) **Capturing the block's value:** capture the value returned by the block via `res = yield x`. (3) **Nested `it`:** inner `it` shadows outer `it` — prefer explicit `do |x|` parameters when nesting. (4) **Scope of `break`/`next`:** inside an inline block, `break` and `next` exit or continue only that innermost yielding call (not an outer `for`)."
           }
         ]
       },
@@ -614,6 +672,12 @@ window.DEMANTOID_BLOCK1_EN = [
             rightTitle: "Real `dm check` diagnostic",
             rightLang: "text",
             rightCode: "$ dm check capturing_fn.dm\nerror: cannot capture local variable `offset` in non-capturing `Fn` lambda\n  --> capturing_fn.dm:5:17\n   |\n  5|   apply(|x| x + offset, 5)\n   |                 ^^^^^^"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "What if I DO need a stateful callback in a `struct` or `Array`?",
+            text: "You have two clean zero-GC patterns: (1) store the context fields in a `struct` alongside a non-capturing `Fn(Ctx, Arg) -> Ret` pointer (e.g. a `struct Scaler` with fields `factor: Int64` and `apply: Fn(Int64, Int64) -> Int64`), or (2) define a `trait` and implement it on a `struct` owning the state ([Ch. 2.5](#guide/generics-traits-extend)). Also keep in mind the iterator syntax distinction: an **inline block** `{ |x| sum += x }` allows **mutable capture**, whereas a **parenthesized lambda** `(|x| x > threshold)` allows **read-only capture** only."
           },
           {
             type: "code",
@@ -729,7 +793,7 @@ window.DEMANTOID_BLOCK1_EN = [
           },
           {
             type: "p",
-            text: "`os.args` returns `Array[String]` where `argv[0]` is the executable path and `argv[1...argv.size]` are the user's arguments. Notice how `for i in 1...argv.size` uses the **exclusive** Ruby range `...`, and `case arg` handles both short and long flags with Or-patterns (`when \"-i\", \"--ignore-case\"`)."
+            text: "`os.args` returns `Array[String]` where `argv[0]` is the executable path and `argv[1...argv.size]` are the user's arguments. Notice how `for i in 1...argv.size` uses the **exclusive** Ruby range `...`, and `case arg` handles both short and long flags with Or-patterns (`when \"-i\", \"--ignore-case\"`). Because `argv` is a borrowed parameter and `positional[0]` belongs to the local array, `arg.clone` and `positional[0].clone` produce an owned `String` for `SearchConfig` in **O(1)** via COW+SSO (covered in [Ch. 2.4](#guide/strings-and-views) & [Ch. 3.1](#guide/mvs-ownership-raii))."
           },
           {
             type: "h3",
@@ -765,6 +829,12 @@ window.DEMANTOID_BLOCK1_EN = [
             lang: "bash",
             title: "Type-check, run with flags, and build an optimized native binary",
             code: "# 1. Type-check and validate MVS ownership\ndm check src/main.dm\n\n# 2. Run directly, forwarding flags after `--`\ndm run src/main.dm -- -n -i \"searchconfig\" src/main.dm\n# 7:struct SearchConfig\n# 32:def parse_config(argv: Array[String]) -> Result[SearchConfig, String]\n# 51:  Ok(SearchConfig.new(\n# 59:def search_file(cfg: SearchConfig) -> Result[Int64, String]\n\n# 3. Compile an optimized standalone native binary\ndm build -O2 src/main.dm -o dmgrep\n./dmgrep -n \"module\" src/main.dm"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if I search non-ASCII UTF-8 text, pass an unknown flag, or pipe output?",
+            text: "(1) **UTF-8 text like `\"café\"` or `\"Árbol\"`:** `ascii_downcase` only transforms ASCII bytes (`A`–`Z`) and leaves bytes `>= 0x80` untouched, so it never corrupts multi-byte UTF-8 sequences; for full Unicode case folding use `std.text.unicode` ([Ch. 2.4](#guide/strings-and-views) & [Ch. 6.1](#guide/std-collections-and-text)). (2) **Unknown flags like `--typo`:** this minimal version falls into `when _` and treats them as positional args — a great exercise is rejecting any unrecognized leading `\"-\"` flag in `parse_config`. (3) **Errors when piping output:** in a production CLI, print error messages with `eputs` (to `stderr`) instead of `puts` so errors never pollute matched lines on `stdout`."
           },
           {
             type: "callout",

@@ -48,7 +48,7 @@ window.DEMANTOID_BLOCK7_EN = [
               ["`test.err!`", "`err![T, E](res: Result[T, E]) -> E`", "Returns `e` on `Err(e)` or fails if given `Ok`."],
               ["`test.some!`", "`some![T](opt: Option[T]) -> T`", "Returns `v` on `Some(v)` or fails on `None`."],
               ["`test.none!`", "`none![T](opt: Option[T])`", "Asserts `opt.none?` and fails if `Some(...)`."],
-              ["`test.expect_snapshot!`", "`expect_snapshot!(name: StrView, actual: StrView)`", "Compares `actual` against `snapshots/<name>.snap` (creates or updates baselines with `dm test --update-snapshots`)."]
+              ["`test.expect_snapshot!`", "`expect_snapshot!(name: StrView, actual: StrView)`", "Compares `actual` against `__snapshots__/<name>.snap` and updates with `--update-snapshots` (`DM_UPDATE_SNAPSHOTS=1`)."]
             ]
           },
           {
@@ -56,13 +56,19 @@ window.DEMANTOID_BLOCK7_EN = [
             lang: "dm",
             doctest: true,
             title: "Lean unit test with classic `std.test` assertions (`tests/math_suite_test.dm`)",
-            code: "module MathSuiteTest\n\nimport std.test\nimport std.math\n\ndef parse_port(raw: StrView) -> Result[Int64, String]\n  if raw == \"8080\"\n    Ok(8080)\n  else\n    Err(\"unsupported port: #{raw}\")\n  end\nend\n\ndef main\n  test.eq!(math.gcd(48, 18), 6)\n  test.ne!(math.clamp_i64(150, 0, 100), 150)\n  test.approx!(math.sqrt(2.0), 1.41421356, 1.0e-6)\n  test.true!(math.is_prime?(97), \"97 must be prime\")\n  test.false!(math.is_prime?(98), \"98 is composite\")\n\n  port = test.ok!(parse_port(\"8080\"))\n  test.eq!(port, 8080)\n  err_msg = test.err!(parse_port(\"9999\"))\n  test.true!(err_msg.contains?(\"9999\"), \"error includes bad port\")\n\n  val = test.some!(Some(42))\n  test.eq!(val, 42)\n  test.none!(None)\n\n  # Snapshot testing (creates/updates snapshots/port_report.snap with --update-snapshots)\n  test.expect_snapshot!(\"port_report\", \"port=#{port} status=ok\")\nend"
+            code: "module MathSuiteTest\n\nimport std.test\nimport std.math\n\ndef parse_port(raw: StrView) -> Result[Int64, String]\n  if raw == \"8080\"\n    Ok(8080)\n  else\n    Err(\"unsupported port: #{raw}\")\n  end\nend\n\ndef main\n  test.eq!(math.gcd(48, 18), 6)\n  test.ne!(math.clamp_i64(150, 0, 100), 150)\n  test.approx!(math.sqrt(2.0), 1.41421356, 1.0e-6)\n  test.true!(math.is_prime?(97), \"97 must be prime\")\n  test.false!(math.is_prime?(98), \"98 is composite\")\n\n  port = test.ok!(parse_port(\"8080\"))\n  test.eq!(port, 8080)\n  err_msg = test.err!(parse_port(\"9999\"))\n  test.true!(err_msg.contains?(\"9999\"), \"error includes bad port\")\n\n  val = test.some!(Some(42))\n  test.eq!(val, 42)\n  test.none!(None)\n\n  # Snapshot testing (creates/updates __snapshots__/port_report.snap with --update-snapshots)\n  test.expect_snapshot!(\"port_report\", \"port=#{port} status=ok\")\nend"
           },
           {
             type: "code",
             lang: "bash",
             title: "Running, filtering, and type-checking test suites",
             code: "# Discover and run every *_test.dm and *_spec.dm under tests/\ndm test tests/\n\n# Run only examples matching a substring (sets DM_TEST_FILTER)\ndm test examples/07_rspec_factories_and_mocks_spec.dm --filter \"Factories\"\n\n# Run the full suite at -O2, update snapshots, or type-check #[cfg(test)] code\ndm test -O2\ndm test --update-snapshots\ndm check --test src/billing.dm"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "First-run `expect_snapshot!` behavior & mixing `describe` inside source files",
+            text: "**Snapshots locally & in CI:** `test.expect_snapshot!(name, actual)` compares against `__snapshots__/<name>.snap` (creating the baseline on first run if missing; once committed to git, any drift fails CI unless `dm test --update-snapshots` or `DM_UPDATE_SNAPSHOTS=1` is explicitly passed). **Co-locating specs with source code:** `#[cfg(test)] describe ... end` blocks can live either in dedicated `*_spec.dm` / `*_test.dm` files or directly inside regular `src/*.dm` modules — `dm build` strips them completely from release binaries."
           }
         ]
       },
@@ -102,8 +108,8 @@ window.DEMANTOID_BLOCK7_EN = [
           {
             type: "callout",
             kind: "tip",
-            title: "Deterministic hook ordering and soft failures",
-            text: "`before_each` hooks execute **outer → inner** (parent to child) while `after_each` and `after_all` execute **inner → outer** (LIFO). Because `expect(...)` records soft failures inside `it`, cleanup hooks always run and the final summary reports every failing example together."
+            title: "Deterministic hook ordering, soft failures vs `assert`, and MVS fixtures",
+            text: "**Lifecycle & failing hooks:** `before_each` hooks execute **outer → inner** (parent to child) while `after_each` and `after_all` execute **inner → outer** (LIFO). If `before_each` fails, the `it` body is skipped while `after_each` still runs for teardown. **`expect(...)` vs hard `assert`:** prefer `expect(...)` inside `it` — it records soft failures so `after_each` and subsequent examples keep running, whereas a hard `assert` traps immediately. **Sharing fixtures under MVS:** avoid shared mutable globals; use helper/factory functions that return fresh owned structs per `it`, or reset owned fixture state deterministically inside `before_each`."
           }
         ]
       },
@@ -133,6 +139,12 @@ window.DEMANTOID_BLOCK7_EN = [
             lang: "dm",
             title: "Typed factories with sequences, transients, traits, and `parent:` (`examples/07_rspec_factories_and_mocks_spec.dm`)",
             code: "#[cfg(test)]\nfactory Org do\n  sequence(:id) { |n| n * 10 }\n  name \"Demantoid Labs\"\nend\n\n#[cfg(test)]\nfactory User do\n  sequence(:id) { |n| n }\n  sequence(:email) { |n, ctx| \"user#{n}@#{ctx.domain}\" }\n  name   \"  Alice  \"\n  role   Role::Member\n  active true\n  tags   []\n\n  transient do\n    domain \"example.com\"\n    tag_count 0\n  end\n\n  trait :admin do\n    role Role::Admin\n    name \"  Admin  \"\n  end\n\n  trait :with_tags do\n    after_build do |mut u, ctx|\n      i = 0\n      while i < ctx.tag_count\n        u.tags.push!(\"tag-#{i}\")\n        i += 1\n      end\n    end\n  end\n\n  org { Factory.build(Org) }\n  after_build { |mut u| u.normalize! }\nend\n\n#[cfg(test)]\nfactory :super_admin, User, parent: User do\n  role Role::SuperAdmin\n  active true\nend\n\n# Usage inside `it`:\n# Factory.reset_sequences!\n# u1 = Factory.build(User)                                          # id=1, email=\"user1@example.com\", name=\"Alice\"\n# u2 = User.factory(:admin, :with_tags, domain: \"demantoid.dev\", tag_count: 2)\n# batch = Factory.build_list(User, 4, :with_tags, tag_count: 3)\n# (p1, p2) = Factory.build_pair(User)"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Sequence persistence & trait override precedence",
+            text: "`sequence(:field)` counters persist monotonically across specs in the same test run — call `Factory.reset_sequences!` inside `before_each` whenever tests assert deterministic IDs independent of execution order. When stacking multiple traits that set the same field (`User.factory(:member, :admin)`), **later traits override earlier ones**, and explicit keyword overrides always take final precedence."
           }
         ]
       },
@@ -167,6 +179,12 @@ window.DEMANTOID_BLOCK7_EN = [
             lang: "dm",
             title: "Deterministic clocks, MVS-safe instance stubs, spies, `in_order`, and `mock(Trait)` (`examples/07_rspec_factories_and_mocks_spec.dm`)",
             code: "#[cfg(test)]\ndescribe \"Factories & Native Mocks\" do\n  it \"supports MVS-safe instance mocking, Clock sequences, and compile-time trait doubles\" do\n    # 1. Deterministic monotonic clock sequence\n    allow(Clock.monotonic_ns).to_return_sequence([1000, 2000, 5000])\n    expect(Clock.monotonic_ns).to_eq(1000)\n    expect(Clock.monotonic_ns).to_eq(2000)\n    expect(Clock.monotonic_ns).to_eq(5000)\n\n    # 2. Concrete instance mocking: stubs `bus_a` while `bus_b` runs real code\n    bus_a = PciBus.new_q35\n    bus_b = PciBus.new_q35\n    allow(bus_a.ecam_read).to_return(0x1234_5678_u64)\n    expect(bus_a.ecam_read(0xE000_0000_u64, 4_u32)).to_eq(0x1234_5678_u64)\n    expect(bus_b.ecam_read(0xE000_0000_u64, 4_u32)).to_eq(0x29C0_8086_u64)\n\n    # 3. Compile-time trait double: zero vtable, zero production cost\n    store = mock(BlockStore) do |m|\n      m.allow(:sector_size).to_return(512_u64)\n      m.expect(:read_sector).with(0_u64).once.and_return(Ok(0xAA55))\n      m.expect(:flush!).never\n    end\n    expect(boot_sector(store)).to_be_ok_eq(0xAA55)\n  end\n\n  it \"verifies spies, argument matchers, and strict call ordering\" do\n    with_mocks do\n      spy(AhciController#mmio_write!)\n      in_order do\n        expect_call(AhciController#mmio_write!).with(0xC002_0004_u64, 4_u32, any_arg).once\n        expect_no_call(dangerous_reset)\n      end\n      mut ahci = AhciController.new(writes: 0)\n      ahci.mmio_write!(0xC002_0004_u64, 4_u32, 0xDEADBEEF_u64)\n      expect(ahci.writes).to_eq(1)\n    end\n  end\nend"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "When expectations are verified, unstubbed methods & concurrency",
+            text: "**Automatic verification on exit:** expectations (`expect_call`, `expect_no_call`, `in_order`) are verified at the end of `it` or `with_mocks do ... end` — if an expected method was **never called**, called too many times, or invoked out of `in_order`, the spec fails with expected vs actual counts. **Unstubbed methods:** calling an unstubbed method on a `mock(Trait)` double fails the test clearly (whereas `allow` on a real function or instance falls through to the real implementation for non-matching arguments). **MVS & concurrency:** instance mocks survive `take` ownership moves and remain isolated per test; avoid sharing unsynchronized mock state across `task_scope` worker threads."
           },
           {
             type: "callout",
@@ -277,7 +295,13 @@ window.DEMANTOID_BLOCK7_EN = [
             type: "callout",
             kind: "tip",
             title: "Measure proof-guided optimization directly",
-            text: "Pass `--verified --opt-report` to `dm bench` to see how proven `requires`/`ensures`/`invariant` clauses inject `@llvm.assume`, `range(...)`, and `willreturn` into LLVM 23 (see [Proof-Guided LLVM Optimization](#guide/llvm-proof-optimization))."
+            text: "Pass `--verified --opt-report` to `dm bench` to see how proven `requires`/`ensures`/`invariant` clauses inject `@llvm.assume`, `range(...)`, and `willreturn` into LLVM 23 (see [Proof-Guided LLVM Optimization](#guide/llvm-proof-optimization)). If any formal proof fails, `dm bench --verified` fails **before timing** so unverified code is never benchmarked."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "What if LLVM `-O3` constant-folds or eliminates my pure benchmark loop?",
+            text: "On pure loops with no observable side effects, LLVM `-O3` can constant-fold or dead-code-eliminate the entire loop down to `0 ns`. Always feed runtime-dependent inputs or accumulate and return/inspect the final result outside the timed loop (e.g., printing or asserting the checksum) so `-O3` must execute the actual work."
           }
         ]
       },
@@ -302,10 +326,20 @@ window.DEMANTOID_BLOCK7_EN = [
             ]
           },
           {
+            type: "p",
+            text: "Alongside formatting, the single binary ships three complementary daily tools: `dm fix` applies safe mechanical `FixIt` patches emitted by the parser and typechecker (with `--dry-run` to preview changes), `dm repl` provides an immediate interactive session, and `dm doc` generates Markdown API reference pages directly from `#` comments, `pub` signatures, and `requires`/`ensures` contracts."
+          },
+          {
             type: "code",
             lang: "bash",
             title: "Formatting, Quick Fixes (`dm fix`), REPL (`dm repl`) & Docs (`dm doc`)",
             code: "# Format files in place or enforce canonical style in CI\ndm fmt src/*.dm tests/*_test.dm tests/*_spec.dm\ndm fmt --check src/*.dm tests/*_test.dm tests/*_spec.dm\n\n# Apply safe mechanical FixIt suggestions (--dry-run previews without editing)\ndm fix --dry-run src/main.dm\ndm fix src/main.dm\n\n# Interactive -O0 REPL and Markdown API doc generation from pub signatures + contracts\ndm repl\ndm doc std/os/ffi.dm --out docs/api"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if `dm fmt` or `dm fix` runs on a file with syntax errors?",
+            text: "Both abort safely with a non-zero exit code and parser diagnostic **without modifying or truncating the file on disk**."
           }
         ]
       },
@@ -342,6 +376,12 @@ window.DEMANTOID_BLOCK7_EN = [
             lang: "json",
             title: "Workspace `.vscode/settings.json` for a custom compiler binary",
             code: "{\n  \"demantoid.compilerPath\": \"${workspaceFolder}/target/release/dm\",\n  \"demantoid.enableLsp\": true\n}"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Neovim / Helix / Zed setup & responsive `didSave` verification",
+            text: "For any generic LSP editor (Neovim `lspconfig`, Helix `languages.toml`, Zed), configure the command `dm lsp` over `stdio` with root marker `demantoid.toml` (or `.git`). On save, formal verification (`demantoid-verify`) runs asynchronously/incrementally on `didSave` without freezing typing or completions."
           }
         ]
       },
@@ -366,6 +406,12 @@ window.DEMANTOID_BLOCK7_EN = [
             kind: "verified",
             title: "Guard against silent spec drift with `specs.lock`",
             text: "Whenever you intentionally strengthen or update a formal contract or audited FFI symbol, regenerate the SHA-256 lockfile with `dm verify src/core_ledger.dm --lock-specs specs/specs.lock` and review the `specs.lock` diff explicitly in the pull request (see [Formal Verification II](#guide/formal-verification-2) and [C FFI & TCB Audit](#guide/c-ffi-and-audit))."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Practical CI tips: subdirectories, `.dm-cache/` & cross-compilation",
+            text: "**Nested directories:** when `src/` contains subdirectories, replace `src/*.dm` with `$(find src -name '*.dm')` in the `dm fmt --check` and `dm check` stages. **Faster CI runs:** cache `.dm-cache/` between workflow runs to reuse incremental compilation artifacts. **Cross-compilation (`--target arm64`):** linking a foreign executable requires a target sysroot/linker installed on the runner, whereas `dm build --target arm64 --emit=obj`, `dm check`, and `dm verify` work out of the box with zero cross-toolchain."
           }
         ]
       }
@@ -457,7 +503,7 @@ window.DEMANTOID_BLOCK7_EN = [
                 label: "1. JSON/TOML ValueArena",
                 lang: "dm",
                 title: "Parse JSON & TOML into unified `ValueArena` and query safely (`std.data.{value,json,toml}`)",
-                intro: "Parse both JSON and TOML into the exact same O(1) `ValueArena` DOM, query nested paths safely, and even convert TOML directly to JSON with zero intermediate structs (see [Networking, Crypto & Data](#guide/std-net-crypto-and-data)).",
+                intro: "Parse both JSON and TOML into the exact same O(1) `ValueArena` DOM, query nested paths safely, and even convert TOML directly to JSON with zero intermediate structs (see [Networking, Crypto & Data](#guide/std-net-crypto-and-data)). Note: `?? 0` provides a fallback for missing or non-integer keys — use `ja.as_int(port_id) or return 1` (or `or return Err(...)`) when strict config validation is required.",
                 code: "module RecipeValueArena\n\nimport std.data.value\nimport std.data.json\nimport std.data.toml\n\ndef main -> Int64\n  # 1. Parse JSON into an O(1) ValueArena and query nested paths safely\n  raw_json = \"{\\\"service\\\":{\\\"name\\\":\\\"billing\\\",\\\"port\\\":8080,\\\"replicas\\\":3}}\"\n  ja = json.parse(raw_json) or return 1\n  name_id = ja.path(ja.root, \"service.name\") or return 1\n  port_id = ja.path(ja.root, \"service.port\") or return 1\n  puts \"JSON service=#{ja.as_str(name_id) ?? \"\"} port=#{ja.as_int(port_id) ?? 0}\"\n\n  # 2. Parse TOML into the exact same ValueArena and convert TOML -> JSON\n  raw_toml = \"port = 9090\\n[server]\\nhost = \\\"127.0.0.1\\\"\\n\"\n  ta = toml.parse(raw_toml) or return 1\n  host_id = ta.path(ta.root, \"server.host\") or return 1\n  puts \"TOML host=#{ta.as_str(host_id) ?? \"\"} as JSON: #{json.stringify(ta)}\"\n  0\nend"
               },
               {
@@ -471,21 +517,21 @@ window.DEMANTOID_BLOCK7_EN = [
                 label: "3. Ed25519 Sign & Verify",
                 lang: "dm",
                 title: "Sign & verify messages with Ed25519 + volatile `zeroize!` (`std.crypto`)",
-                intro: "Derive an Ed25519 public key from a 32-byte seed, sign and verify payloads per RFC 8032, and wipe secret key material from memory using volatile `crypto.zeroize_fixed32!`.",
-                code: "module RecipeEd25519\n\nimport std.crypto\nimport std.crypto.encoding\n\ndef seed_from_hex(hex: StrView) -> Result[FixedArray[UInt8, 32], ParseError]\n  raw = try encoding.hex_decode(hex)\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  Ok(out)\nend\n\ndef main -> Int64\n  mut seed = seed_from_hex(\"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\") or return 1\n  pub_key  = crypto.ed25519_public_key(seed)\n  payload  = \"release-v0.2.0:sha256=abcdef\"\n\n  sig = crypto.ed25519_sign(seed, payload.as_bytes)\n  assert crypto.ed25519_verify(pub_key, payload.as_bytes, sig)\n  assert !crypto.ed25519_verify(pub_key, \"tampered\".as_bytes, sig)\n\n  # Scrub secret key material with volatile writes\n  crypto.zeroize_fixed32!(mut seed)\n  0\nend"
+                intro: "Derive an Ed25519 public key from a 32-byte seed (guarding `raw.size == 32_u64` before copying so short or long hex never panics or silently truncates), sign and verify payloads per RFC 8032, and wipe secret key material from memory using volatile `crypto.zeroize_fixed32!`.",
+                code: "module RecipeEd25519\n\nimport std.crypto\nimport std.crypto.encoding\nimport std.error\n\ndef seed_from_hex(hex: StrView) -> Result[FixedArray[UInt8, 32], ParseError]\n  raw = try encoding.hex_decode(hex)\n  return Err(ParseError.at(0, \"expected 32-byte hex seed\")) if raw.size != 32_u64\n  out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)\n  i = 0\n  while i < 32\n    out[i] = raw[i]\n    i += 1\n  end\n  Ok(out)\nend\n\ndef main -> Int64\n  mut seed = seed_from_hex(\"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\") or return 1\n  pub_key  = crypto.ed25519_public_key(seed)\n  payload  = \"release-v0.2.0:sha256=abcdef\"\n\n  sig = crypto.ed25519_sign(seed, payload.as_bytes)\n  assert crypto.ed25519_verify(pub_key, payload.as_bytes, sig)\n  assert !crypto.ed25519_verify(pub_key, \"tampered\".as_bytes, sig)\n\n  # Scrub secret key material with volatile writes\n  crypto.zeroize_fixed32!(mut seed)\n  0\nend"
               },
               {
                 label: "4. task_scope + Channel",
                 lang: "dm",
                 title: "Structured parallel producer/consumer with `task_scope` & `Channel[T]`",
-                intro: "Fan out work across real OS threads with `task_scope` (auto-joining before scope exit) and coordinate backpressure via a bounded generic `Channel[Int64]` (see [Structured Concurrency](#guide/concurrency-task-scope)).",
-                code: "module RecipeTaskChannel\n\nimport std.sync.channel\n\ndef main -> Int64\n  ch = Channel[Int64].bounded(16)\n  total = task_scope do |s|\n    prod = s.spawn do\n      i = 1\n      while i <= 50\n        _ = ch.send!(i * i)\n        i += 1\n      end\n      ch.close!\n      0\n    end\n    cons = s.spawn do\n      acc = 0\n      while Some(item) = ch.recv!\n        acc += item\n      end\n      acc\n    end\n    _ = prod.join\n    cons.join\n  end\n  puts \"Sum of squares 1..50 = #{total}\"\n  0\nend"
+                intro: "Fan out work across real OS threads with `task_scope` (auto-joining before scope exit) and coordinate backpressure via a bounded generic `Channel[Int64]` (see [Structured Concurrency](#guide/concurrency-task-scope)). **Warning:** forgetting `ch.close!` — or returning early before closing — deadlocks the consumer waiting on `ch.recv!`; always pair with `defer { ch.close! }` in production.",
+                code: "module RecipeTaskChannel\n\nimport std.sync.channel\n\ndef main -> Int64\n  ch = Channel[Int64].bounded(16)\n  total = task_scope do |s|\n    prod = s.spawn do\n      defer { ch.close! }\n      i = 1\n      while i <= 50\n        _ = ch.send!(i * i)\n        i += 1\n      end\n      0\n    end\n    cons = s.spawn do\n      acc = 0\n      while Some(item) = ch.recv!\n        acc += item\n      end\n      acc\n    end\n    _ = prod.join\n    cons.join\n  end\n  puts \"Sum of squares 1..50 = #{total}\"\n  0\nend"
               },
               {
                 label: "5. Safe C FFI + Drop",
                 lang: "dm",
                 title: "Wrap a C library safely with `extern_spec`, `trusted(reason: ...)`, and `impl Drop`",
-                intro: "Encapsulate an opaque C `RawPtr` inside an owning struct with null checks, idempotent `close!`, deterministic `impl Drop`, and module-scoped auto-linking (`link: \"m\"`) auditable via `dm audit` (see [C FFI & TCB Audit](#guide/c-ffi-and-audit)).",
+                intro: "Encapsulate an opaque C `RawPtr` inside an owning struct with null checks, idempotent `close!`, deterministic `impl Drop`, and module-scoped auto-linking (`link: \"m\"`) auditable via `dm audit` (see [C FFI & TCB Audit](#guide/c-ffi-and-audit)). In production, check `return None if ffi.null?(ptr)` to return `Option[SafeCounter]` on C allocation failure, and pass `--c-src counter.c` (or `link: \"counter_c\"`) when linking a real C library.",
                 code: "module RecipeCFfiRaii\n\nimport std.os.ffi\n\nextern_spec(\"libm\", link: \"m\")\n  def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend\n\nextern_spec(\"counter_c\")\n  def create(label: ffi.CStr, init: Int64) -> RawPtr as \"dm_counter_create\"\n  def inc!(handle: RawPtr) -> Int64                  as \"dm_counter_inc\"\n  def free!(handle: RawPtr)                          as \"dm_counter_free\"\nend\n\npub struct SafeCounter\n  raw: RawPtr\nend\n\nimpl Drop for SafeCounter\n  def drop!\n    close!\n  end\nend\n\nimpl SafeCounter\n  pub def open(label: StrView, init: Int64) -> SafeCounter\n    owned = label.to_string\n    ptr = trusted(reason: \"dm_counter_create copies NUL-terminated label and returns owned handle\") do\n      counter_c.create(owned.as_cstr, init)\n    end\n    SafeCounter.new(raw: ptr)\n  end\n\n  pub def inc! -> Int64\n    return 0 if ffi.null?(@raw)\n    trusted(reason: \"@raw is verified non-null before calling dm_counter_inc\") do\n      counter_c.inc!(@raw)\n    end\n  end\n\n  pub def close!\n    if !ffi.null?(@raw)\n      trusted(reason: \"dm_counter_free releases handle at most once\") do\n        counter_c.free!(@raw)\n      end\n      @raw = ffi.null\n    end\n  end\nend\n\npub def distance(a: Float64, b: Float64) -> Float64\n  trusted(reason: \"libm hypot is pure IEEE-754 math with no pointers\") do\n    libm.c_hypot(a, b)\n  end\nend"
               }
             ]
@@ -520,6 +566,12 @@ window.DEMANTOID_BLOCK7_EN = [
             lang: "bash",
             title: "Validate, prove all 52 theorems, and run the spec & GPU demos",
             code: "# 1. Type-check all 8 reference architectures\ndm check examples/01_http_mini_server.dm examples/02_verified_ledger.dm \\\n         examples/03_graph_and_ui_traits.dm examples/04_baremetal_uart_ringbuf.dm \\\n         examples/05_zero_copy_packet_parser.dm examples/06_slab_allocator_and_ffi.dm \\\n         examples/gpu_llm_demo.dm\ndm check --test examples/07_rspec_factories_and_mocks_spec.dm\n\n# 2. Prove all 52 formal theorems (9 + 16 + 7 + 17 + 3)\ndm verify examples/02_verified_ledger.dm         # theorems=9/9,  verifier=PASS\ndm verify examples/04_baremetal_uart_ringbuf.dm  # theorems=16/16, verifier=PASS\ndm verify examples/05_zero_copy_packet_parser.dm # theorems=7/7,  verifier=PASS\ndm verify examples/06_slab_allocator_and_ffi.dm  # theorems=17/17, verifier=PASS\ndm verify examples/gpu_llm_demo.dm               # theorems=3/3,  verifier=PASS\n\n# 3. Execute the RSpec/Factories/Mocks spec and the vendor-neutral GPU demo\ndm test examples/07_rspec_factories_and_mocks_spec.dm\ndm run  examples/gpu_llm_demo.dm"
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "What if my machine has no GPU (or lacks C dev libraries)?",
+            text: "`examples/gpu_llm_demo.dm` automatically executes on the **built-in CPU fallback** with zero GPU hardware or vendor drivers required. On Linux, only programs that explicitly link OpenSSL or SQLite (such as `programs/29_std_https_tls_gzip.dm` and `27_std_formats_compress_db.dm`) require `libssl-dev` / `libsqlite3-dev`; by contrast, `programs/33_std_native_tls13_test.dm` and `programs/31_std_compress_full_test.dm` run 100% in pure Demantoid with zero C dependencies."
           }
         ]
       },
@@ -574,7 +626,7 @@ window.DEMANTOID_BLOCK7_EN = [
             type: "callout",
             kind: "tip",
             title: "Audit and explore the entire catalog in one command",
-            text: "Run `dm check programs/*.dm` to validate all 32 programs at once, or `dm audit programs/29_std_https_tls_gzip.dm` to inspect dynamic link dependencies (`-lssl`, `-lcrypto`, `-lsqlite3`, `-lz`) and TCB entries."
+            text: "Run `dm check programs/*.dm` to validate all 32 programs at once, or `dm audit programs/29_std_https_tls_gzip.dm` to inspect its TCB entries and dynamic link dependencies (`-lssl`, `-lcrypto`, `-lsqlite3` — zero `-lz`, because `std.io.compress` implements DEFLATE and Gzip 100% in pure Demantoid with no `libz` dependency)."
           }
         ]
       }

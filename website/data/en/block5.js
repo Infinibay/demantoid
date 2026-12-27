@@ -45,6 +45,10 @@ window.DEMANTOID_BLOCK5_EN = [
             rightCode: "error: formal verification failed in Demantoid native verifier\n  (module `Main`, fn `clamp_percentage`,\n   obligation `clamp_percentage_ensures_0` [postcondition (`ensures`)]):\n  postcondition or safety obligation is not entailed on a reachable branch\n  goal: (if (v < 0) then ((0 >= 0) && (0 <= 100))\n         else (if (v > 1000) then ((100 >= 0) && (100 <= 100))\n               else ((v >= 0) && (v <= 100))))\n  counterexample: v = 101\n  --> clamp_bug.dm:2:3"
           },
           {
+            type: "p",
+            text: "Keep the three verification modifiers distinct: `verified def` proves all contracts and safety obligations (while allowing loops without a termination proof); `total def` enforces guaranteed finite termination; and `verified total def` proves **both**, unlocking LLVM's `willreturn` attribute. Calling a regular unverified `def` from inside a `verified` function is allowed, but its return value is treated as **opaque/unconstrained** unless it carries verified `ensures` (or is an axiomatic `extern_spec`)."
+          },
+          {
             type: "callout",
             kind: "tip",
             title: "When to write `verified` contracts (never trivial tautologies)",
@@ -77,7 +81,7 @@ window.DEMANTOID_BLOCK5_EN = [
           },
           {
             type: "p",
-            text: "At untrusted I/O boundaries (CLI, sockets, JSON), apply **Parse, Don't Validate**: every refinement alias `type Name = Base where <pred>` automatically synthesizes a safe constructor **`Name.try_new(val: Base) -> Result[Name, String]`** (for example, `PositiveU64.try_new(10)` returns `Ok(10)` and `PositiveU64.try_new(0)` returns `Err(...)`). Inside regular (non-`verified`) `def` functions, `requires` and `ensures` clauses execute as runtime checks controlled by `--contracts=always|debug|off` (default `always`), whereas `verified def` proves them mathematically at compile time and elides them in `--verified` release builds:"
+            text: "Inside `verified` functions, integer `+`, `-`, and `*` overflow is checked **automatically** as a formal proof obligation (`V0002` with a concrete counterexample whenever an operation can overflow its bit width). At untrusted I/O boundaries (CLI, sockets, JSON), apply **Parse, Don't Validate**: every refinement alias `type Name = Base where <pred>` automatically synthesizes a safe constructor **`Name.try_new(val: Base) -> Result[Name, String]`** (for example, `PositiveU64.try_new(10)` returns `Ok(10)` and `PositiveU64.try_new(0)` returns `Err(...)`). When unverified code calls a `verified` function with arguments that violate `requires`, runtime contract checks guard the boundary by default (trapping cleanly with exit code `101`) unless disabled; across both regular `def` and release builds, `--runtime-contracts` and `--no-runtime-contracts` are shorthand aliases for `--contracts=always` and `--contracts=off` (alongside `--contracts=debug`, see [Chapter 5.3](#guide/llvm-proof-optimization)):"
           },
           {
             type: "code",
@@ -108,6 +112,10 @@ window.DEMANTOID_BLOCK5_EN = [
             verify: true,
             code: "module Ch51MvsInvariants\n\ntype PositiveU64 = UInt64 where self > 0\n\nstruct Account\n  id: UInt64\n  balance: UInt64\n  frozen: Bool\nend\n\nenum TransferError = AccountFrozen | InsufficientFunds | BalanceOverflow\n\n# MVS forbids `transfer!(mut a, mut a, 10)` at compile time -> no `requires from != to`!\nverified total def transfer!(\n  mut from: Account,\n  mut to: Account,\n  amount: PositiveU64\n) -> res: Result[Unit, TransferError]\n  ensures match res\n    when Ok(_)\n      !old(from.frozen) && !old(to.frozen) &&\n      from.balance == old(from.balance) - amount &&\n      to.balance   == old(to.balance) + amount &&\n      from.balance.to_int + to.balance.to_int ==\n        old(from.balance).to_int + old(to.balance).to_int\n    when Err(_)\n      from == old(from) && to == old(to)\n  end\n\n  return Err(TransferError::AccountFrozen) if from.frozen || to.frozen\n  return Err(TransferError::InsufficientFunds) if from.balance < amount\n  new_to = to.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\n\n  from.balance -= amount\n  to.balance    = new_to\n  Ok(Unit)\nend\n\nstruct BoundedCounter\n  val: UInt64\n  limit: UInt64\n\n  invariant @limit > 0\n  invariant @val <= @limit\nend\n\nimpl BoundedCounter\n  verified total def try_inc! -> ok: Bool\n    ensures ok  ==> (@val == old(@val) + 1)\n    ensures !ok ==> (@val == old(@val))\n\n    return false if @val == @limit\n    @val += 1\n    true\n  end\nend",
             caption: "Verified with `dm verify` (`theorems=5/5, verifier=PASS`). Nested structs (e.g. a `UartDriver` holding two `FixedRingBuf` fields) automatically inherit and re-prove their inner `invariant`s."
+          },
+          {
+            type: "p",
+            text: "What happens if someone constructs `BoundedCounter.new(val: 10, limit: 5)`? Inside `verified` code, `dm verify` rejects it statically with a `StructInvariant` counterexample; in unverified code, the runtime invariant check traps immediately (exit code `101`). For subsequent mutations, avoid assigning invariant-bearing fields directly from outside (`c.val = 999`)—encapsulate state transitions in validated `impl` methods."
           },
           {
             type: "table",
@@ -228,6 +236,12 @@ window.DEMANTOID_BLOCK5_EN = [
           {
             type: "p",
             text: "Notice how MVS and McCarthy ROW complement each other: MVS proves two distinct `mut` parameters never alias, whereas two integer indices `i` and `j` into the *same* array can still coincide (`i = 0, j = 0`). Omit `i != j`, write `0..i` instead of `0...i`, or drop `decreases` on recursion, and `dm verify` rejects the program immediately with a concrete counterexample."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "The inductive cut rule: why a loop with a true invariant can still fail after `end`",
+            text: "After a `while` loop finishes, the verifier **forgets the loop body** and knows only `invariants && !(loop_cond)`. Your `invariant` must therefore be strong enough to imply `ensures` once the loop exits (in `all_positive?`, `i <= 4` combined with `!(i < 4)` yields `i == 4`, turning `0...i` into `0...4`). Likewise, every `decreases` measure must remain `>= 0` and strictly shrink on every iteration or recursive call—if it can go negative or stall, `dm verify` rejects it. Verified loops also support `break`, `next`, and counted `for i in 0...n` loops."
           }
         ]
       },
@@ -249,6 +263,10 @@ window.DEMANTOID_BLOCK5_EN = [
             verify: true,
             code: "module Ch52SpecProof\n\ntype PositiveU64 = UInt64 where self > 0\n\nstruct Account\n  id: UInt64\n  balance: UInt64\n  frozen: Bool\nend\n\nenum TransferError = AccountFrozen | InsufficientFunds | BalanceOverflow\n\nstruct Ledger\n  accounts: Array[Account]\nend\n\nimpl Ledger\n  # Ghost mathematical model over unbounded `Int` (erased at compile time)\n  spec def total_supply -> Int\n    @accounts.view.map(|a| a.balance.to_int).sum\n  end\n\n  verified total def transfer_by_index!(\n    i: Size,\n    j: Size,\n    amount: PositiveU64\n  ) -> res: Result[Unit, TransferError]\n    requires i < @accounts.size && j < @accounts.size\n    requires i != j\n    ensures  total_supply == old(total_supply)\n\n    from_acc = @accounts[i]\n    to_acc   = @accounts[j]\n\n    return Err(TransferError::AccountFrozen) if from_acc.frozen || to_acc.frozen\n    return Err(TransferError::InsufficientFunds) if from_acc.balance < amount\n    new_to = to_acc.balance.checked_add(amount) or return Err(TransferError::BalanceOverflow)\n\n    @accounts[i].balance = from_acc.balance - amount\n    @accounts[j].balance = new_to\n\n    proof {\n      # Checked `ProofLemma`: proves bounds, `i != j`, and exact deltas (-amount, +amount)\n      Seq.lemma_sum_two_updates(@accounts.view, i, -amount.to_int, j, amount.to_int)\n    }\n\n    Ok(Unit)\n  end\nend",
             caption: "Verified with `dm verify` (`theorems=3/3, verifier=PASS, tcb_entries=0`). Removing `requires i != j` or adding `+amount` to both accounts immediately fails `ProofLemma` or `Ensures`."
+          },
+          {
+            type: "p",
+            text: "Calling a `spec def` from executable runtime code is rejected at compile time because ghost code is completely erased before machine codegen. `Seq.lemma_*` lemmas (such as `Seq.lemma_sum_two_updates`) are built-in verified sequence axioms shipped with the solver, and you can also write custom `spec def` helpers and `proof { ... }` blocks to guide complex inductive invariants."
           }
         ]
       },
@@ -258,7 +276,7 @@ window.DEMANTOID_BLOCK5_EN = [
         blocks: [
           {
             type: "concept",
-            why: "In team repos and AI-assisted workflows, a subtle failure mode is ***spec gaming***: making a failing proof pass by weakening an `ensures` clause or slipping in a `trusted` block.",
+            why: "In team repos and AI-assisted workflows, a subtle failure mode is *spec gaming*: making a failing proof pass by weakening an `ensures` clause or slipping in a `trusted` block.",
             when: "Emit `.vir.txt` certificates (`--emit-cert`) for compliance audits, and gate CI with `dm verify --check-lock specs.lock` whenever formal contracts must never drift without explicit review.",
             how: "`--lock-specs` hashes the canonical AST of every contract, struct invariant, and `trusted`/`extern_spec` boundary into a SHA-256 lockfile. `--check-lock` verifies that hash **before** running the solver."
           },
@@ -278,6 +296,10 @@ window.DEMANTOID_BLOCK5_EN = [
             code: "# Local iteration: print copy-pasteable `requires`/`invariant`/`decreases` hints for failing obligations\ndm verify --suggest src/ledger.dm\n\n# CI gate: ensure contracts & TCB match the reviewed lockfile before proving all theorems\ndm verify --check-lock specs.lock src/ledger.dm"
           },
           {
+            type: "p",
+            text: "When a refactor changes only a verified function's **body** without altering contracts or `trusted` blocks, the `specs.lock` SHA-256 fingerprint stays unchanged. When a contract update is intentional and approved in code review, explicitly refresh the lockfile via `dm verify src/ledger.dm --lock-specs specs/ledger.lock` and include the lockfile diff in the same PR."
+          },
+          {
             type: "h3",
             text: "Honest Solver Boundaries: What Stays Outside `verified total def`"
           },
@@ -294,7 +316,8 @@ window.DEMANTOID_BLOCK5_EN = [
               ["Bitwise (`&`, `|`, `^`, `<<`, `>>`), masks & power-of-2 alignment", "**Full native**", "Ideal for MMIO registers, packet headers, and bitfields."],
               ["MVS structs, direct/nested `invariant`, `FixedArray`/`Array`/`Bytes` (McCarthy ROW), `GpuSlice` (`GpuBoundsSafe`)", "**Full native**", "Use disjoint `i != j` on same-array indices and `return if i >= n` in GPU kernels."],
               ["`if`/`elsif`, `match`/`case` (Or, Range, ADTs), `while` (`invariant`/`decreases`/`forall 0...i`), recursive `decreases`, `spec def` + `proof`", "**Full native**", "Always use half-open `0...i` in `forall` and bound recursive results against overflow."],
-              ["IEEE-754 floats (`Float16`/`BFloat16`/`Float32`/`Float64`)", "**Outside SMT core**", "Keep float math in regular `def` or `gpu kernel def`; verify array/slice bounds and dimensions in `verified` helpers."],
+              ["Non-linear integer multiplication (`x * y` with two unconstrained variables) & solver timeout / `Opaque` fallback", "**Partial / `Opaque` fallback**", "Linear terms (`k * x`) and constant divisors prove natively; if a non-linear product or complex expression falls back to `Opaque` (with an explicit diagnostic note), bound ranges or factor it through helper lemmas."],
+              ["IEEE-754 floats (`Float16`/`BFloat16`/`Float32`/`Float64`)", "**Compute allowed; rounding outside SMT**", "Float computation is allowed inside `verified` and `verified gpu kernel def` ([Chapter 5.4](#guide/gpu-compute-and-ml)) as long as contract predicates constrain exact integers, lengths, and bounds."],
               ["Heap `String`/`StrView` ops (regex, JSON, formatting) & I/O", "**Opaque (outside `verified`)**", "Parse untrusted text once at the boundary into refined types, then pass refined values into `verified total def`."],
               ["Unannotated `while` loops or unbounded recursion", "**Rejected in `verified total`**", "Add `invariant` + `decreases`, or keep event/I/O loops in regular `def`."],
               ["C FFI (`extern_spec`) & `trusted` blocks", "**Axiom boundary (TCB)**", "Wrap in minimal RAII structs and audit with `dm audit` ([C FFI & Audit](#guide/c-ffi-and-audit))."]
@@ -418,6 +441,12 @@ window.DEMANTOID_BLOCK5_EN = [
             kind: "verified",
             title: "Zero UB in unverified or `trusted` code",
             text: "`demantoid-codegen-llvm` never emits `@llvm.assume`, `range(...)`, or contract-derived `nsw`/`nuw` on unverified functions, on `trusted` functions, or when `--runtime-contracts` is active. Built-in ARC mutators (`<<`, `push!*`, `clone`) also clear `nosync` so `-O3` never miscompiles cross-thread atomics."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Soundness at unverified boundaries, C callers & `trusted`/`extern_spec` contracts",
+            text: "Under `--verified -O3`, runtime contract checks are elided and `requires` clauses feed `@llvm.assume`: if an unverified or C caller violates `requires`, feeding a false assumption to LLVM causes **Undefined Behavior (UB)**. Always validate untrusted inputs at public API boundaries (e.g., `Type.try_new`) or keep `--runtime-contracts` (`--contracts=always`) whenever untrusted callers invoke verified functions directly. Similarly, a false `ensures` inside `trusted` or `extern_spec` can inject untrue `@llvm.assume` / `range(...)` facts—which is why `dm audit --strict-ffi` and `specs.lock` isolate every TCB entry for mandatory review."
           }
         ]
       },
@@ -458,13 +487,13 @@ window.DEMANTOID_BLOCK5_EN = [
             caption: "Complete `dm build` optimization, LTO, PGO, and inspection flags",
             headers: ["Flag", "Exact behavior"],
             rows: [
-              ["`-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`, `-Ofast`", "`-O1` is default for `dm run`; `-O2` (thin LTO) for `dm build`; `-O3` enables full LTO + POSIX auto-parallel; `-Os`/`-Oz` optimize size; `-Ofast` adds `--fast-math`."],
+              ["`-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`, `-Ofast`", "`-O1` is default for `dm run`; `-O2` (thin LTO) for `dm build`; `-O3` enables full LTO + POSIX auto-parallel; `-Os`/`-Oz` optimize size; `-Ofast` adds `--fast-math` (allows FP reassociation and assumes no `NaN`/`Inf`, so never use it where strict IEEE-754 reproducibility or `NaN` propagation is required)."],
               ["`--verified`", "Runs `demantoid-verify` before codegen (fails build on any unproved theorem) and automatically strips redundant runtime contract checks at `-O2`+."],
-              ["`--runtime-contracts` / `--no-runtime-contracts`", "Explicitly keeps or strips runtime contract checks, overriding `--verified`'s default."],
+              ["`--runtime-contracts` / `--no-runtime-contracts`", "Shorthand aliases for `--contracts=always` and `--contracts=off` (alongside `--contracts=debug`): explicitly keep or strip runtime contract checks, overriding `--verified`'s default."],
               ["`--lto none|thin|full`", "Selects Link-Time Optimization across compiled Demantoid modules."],
               ["`--rt-lto`", "Enables cross-language LTO into `demantoid-rt` bitcode so hot runtime helpers inline directly into user code."],
               ["`--pgo-gen` / `--pgo-use <profile>`", "Two-stage Profile-Guided Optimization: instrument a training binary (`--pgo-gen`), merge with `llvm-profdata`, and rebuild (`--pgo-use`) for hot-path layout and branch weights."],
-              ["`--auto-parallel` / `--no-auto-parallel` / `--par-threshold <n>`", "Parallelizes pure `+1`-strided `Int64` `+=`/`*=` reduction loops across pthreads when iterations `>= n` (default `262144`)."],
+              ["`--auto-parallel` / `--no-auto-parallel` / `--par-threshold <n>`", "Parallelizes pure `+1`-strided `Int64` and `Float64` `+=`/`*=` reduction loops across pthreads when iterations `>= n` (default `262144`)."],
               ["`--opt-report`", "Prints exact AST folding counts, purity/aliasing totals, emitted `@llvm.assume`/`range`/`nsw`/`nuw` counts, and IR line reduction."],
               ["`--emit-llvm <f.ll>` / `--emit-llvm-unopt <f.ll>` / `--emit-asm <f.s>` / `--emit-bc <f.bc>`", "Dumps optimized IR, pre-`opt` IR, target assembly, or LLVM bitcode for inspection."]
             ]
@@ -581,6 +610,10 @@ window.DEMANTOID_BLOCK5_EN = [
             ]
           },
           {
+            type: "p",
+            text: "When multiple GPU drivers exist on a machine, `demantoid-rt` probes automatically in priority order—NVIDIA CUDA (`libcuda.so.1`) → AMD ROCm (`libamdhip64.so`) → Intel Level Zero / SPIR-V (`libze_loader.so.1`) → host CPU fallback—and `DEMANTOID_GPU_BACKEND=cpu` forces the deterministic CPU executor at any time. Inside `gpu kernel def`, heap allocation and host I/O (`puts`, files, sockets) are forbidden, and GPU-only features like `shared_mem` or `subgroup_shuffle` are guarded via `dispatch gpu` (falling back cleanly to the `else` arm on CPU)."
+          },
+          {
             type: "callout",
             kind: "info",
             title: "Self-contained device math (zero `libdevice` or OCML)",
@@ -612,6 +645,12 @@ window.DEMANTOID_BLOCK5_EN = [
             kind: "warning",
             title: "Why vendor names are statically rejected in `dispatch gpu`",
             text: "Writing `when cap(\"cuda\")`, `when cap(\"rocm\")`, `when cap(\"nvidia\")`, `when cap(\"amd\")`, or `when cap(\"intel\")` is a **compile-time error in `dm check`**. Dispatching strictly on canonical hardware capabilities (`f16`, `bf16`, `fp8`, `fp4`, `matrix_f16`, `matrix_bf16`, `matrix_fp8`, `matrix_fp4`, `subgroup_shuffle`, `shared_mem`, `async_copy`, `atomics_f32`, `hardware_gpu`) ensures your code automatically accelerates on any current or future GPU that supports the feature."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "`fast_math do` flags, host bounds, VRAM OOM & GPU inter-thread races",
+            text: "`fast_math do ... end` emits LLVM fast-math flags (`nnan ninf reassoc contract` / FMA fusion): omit it whenever inputs may contain `NaN`/`Inf` or require strict IEEE-754 reproducibility. On launch, `Gpu.launch` validates host buffer bounds and VRAM OOM failures and synchronizes before `to_array`; always pass distinct buffers for inputs and `mut out` (never alias `d_x` with `d_out`). Finally, remember that `GpuBoundsSafe` proves **memory bounds safety**, whereas avoiding write-write data races between GPU threads (e.g., giving each thread a unique `out[gid]`) remains the kernel author's responsibility."
           }
         ]
       },
@@ -652,6 +691,12 @@ window.DEMANTOID_BLOCK5_EN = [
             doctest: true,
             code: "module Ch54QuantDispatchDemo\n\nimport std.gpu\nimport std.ml\n\ndef select_weight_format -> StrView\n  dispatch gpu\n    when cap(\"matrix_fp4\") then \"fp4x2\"\n    when cap(\"matrix_fp8\") then \"fp8_e4m3\"\n    else \"fp32_fallback\"\n  end\nend\n\ndef main -> Int64\n  weights = [1.5_f32, -2.0_f32, 0.5_f32, 4.0_f32]\n  fmt = select_weight_format\n\n  # Quantize FP32 weights to OCP FP8 (1 byte/weight) and packed FP4x2 (2 weights/byte)\n  q8 = ml.quantize_fp8_e4m3(weights)\n  r8 = ml.dequantize_fp8_e4m3(q8)\n  q4 = ml.quantize_fp4x2(weights)\n  r4 = ml.dequantize_fp4x2(q4, 4)\n\n  assert q8.size == 4_u64 && r8.size == 4_u64\n  assert q4.size == 2_u64 && r4.size == 4_u64\n  puts \"format=#{fmt} q8_bytes=#{q8.size} q4_bytes=#{q4.size}\"\n  0\nend",
             caption: "Verified with `dm check`. Selects the optimal quantization format via capability-only `dispatch gpu` and round-trips FP32 weights through OCP `Float8E4M3` (4× smaller) and `Float4x2` (8× smaller)."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "OCP FP8/FP4 saturation, odd lengths, `ml.matmul` shapes & GPU vs. CPU execution",
+            text: "Out-of-range values saturate cleanly to each OCP format's finite maximum (`Float8E4M3` clamps to `±448.0`; `Float4E2M1` clamps to `±6.0`). In `ml.quantize_fp4x2`, an odd input length pads the final byte's high nibble with `0.0_f4` (and `dequantize_fp4x2(q4, count)` trims back to the original `count`). Before calling `ml.matmul(a, b, m, n, k)`, ensure `a.len == m * k` and `b.len == k * n`. Finally, in `std.ml`, `GpuBufF32` kernels and `Gpu.launch`-backed wrappers (`silu`, `gelu`, `swiglu`, `geglu`, `softcap`, `matmul`, `adamw_step!`) execute on the active GPU backend (falling back cleanly to CPU), while host `Array[Float32]` helpers (`rms_norm`, `layer_norm`, `softmax`, `rope_apply!`, `argmax`, and quantization) run directly on CPU."
           },
           {
             type: "code",

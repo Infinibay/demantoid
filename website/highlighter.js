@@ -644,11 +644,69 @@
     return out;
   }
 
+  function tokenizeDiag(src) {
+    var lines = src.split("\n");
+    var inCounter = false;
+    return lines.map(function (line) {
+      if (inCounter) {
+        if (/^\s{10,}\S/.test(line) && !/^\s*=/.test(line)) {
+          return span("diag-counter-val", line);
+        }
+        inCounter = false;
+      }
+      if (/^\s*\$\s+/.test(line)) {
+        var mCmd = line.match(/^(\s*\$)(\s+)(.*)$/);
+        if (mCmd) {
+          return span("diag-prompt", mCmd[1]) + mCmd[2] + tokenizeBash(mCmd[3]);
+        }
+      }
+      var mErr = line.match(/^(\s*error(?:\[[^\]]+\])?:)(.*)$/);
+      if (mErr) {
+        return span("diag-error", mErr[1]) + span("diag-error-msg", mErr[2]);
+      }
+      var mArrow = line.match(/^(\s*-->)(.*)$/);
+      if (mArrow) {
+        return span("diag-arrow", mArrow[1]) + span("diag-path", mArrow[2]);
+      }
+      var mCounter = line.match(/^(\s*=\s*note:\s*counterexample:)(.*)$/);
+      if (mCounter) {
+        inCounter = true;
+        return span("diag-counter-label", mCounter[1]) + span("diag-counter-val", mCounter[2]);
+      }
+      var mNote = line.match(/^(\s*=\s*note:)(.*)$/);
+      if (mNote) {
+        return span("diag-note", mNote[1]) + escapeHtml(mNote[2]);
+      }
+      var mHelp = line.match(/^(\s*=\s*help:)(.*)$/);
+      if (mHelp) {
+        return span("diag-help", mHelp[1]) + escapeHtml(mHelp[2]);
+      }
+      var mCaret = line.match(/^(\s*\d*\s*\|)(\s*\^+[~^]*)(.*)$/);
+      if (mCaret) {
+        return span("diag-gutter", mCaret[1]) + span("diag-caret", mCaret[2] + mCaret[3]);
+      }
+      var mCode = line.match(/^(\s*\d+\s*\|)(.*)$/);
+      if (mCode) {
+        return span("diag-gutter", mCode[1]) + tokenizeDemantoid(mCode[2]);
+      }
+      if (/^\s*\|$/.test(line)) {
+        return span("diag-gutter", line);
+      }
+      if (/^\s*#/.test(line)) {
+        return span("comment", line);
+      }
+      return escapeHtml(line);
+    }).join("\n");
+  }
+
   function highlight(code, lang) {
     var text = String(code == null ? "" : code);
     var normalized = String(lang || "dm").toLowerCase().trim();
     if (normalized === "dm" || normalized === "demantoid") {
       return tokenizeDemantoid(text);
+    }
+    if (normalized === "diag" || normalized === "diagnostic") {
+      return tokenizeDiag(text);
     }
     if (normalized === "bash" || normalized === "sh" || normalized === "shell" || normalized === "zsh") {
       return tokenizeBash(text);

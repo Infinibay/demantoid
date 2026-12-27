@@ -47,7 +47,7 @@ window.DEMANTOID_BLOCK4_ES = [
           },
           {
             type: "p",
-            text: "Tanto funciones libres como métodos de `struct` pueden declararse `async def`, devolviendo un `Task[T]` resuelto con `.await`, `.wait` o `.join`. Dentro de `task_scope` o `io_scope`, las tareas no esperadas hacen auto-join al salir del bloque; a nivel superior, resuelve cada `Task[T]` explícitamente con `.await`/`.wait`. Dentro de `io_scope do |io| ... end`, tanto `io.spawn` como `async def` corren de forma cooperativa en el hilo del SO llamador con cero sobrecoste de `pthread_create`. Hoy, `task_scope` (hilos estructurados del SO) e `io_scope` (cooperativo monohilo) son los ejecutores en producción; `spawn_detached` para tareas fire-and-forget que sobreviven al ámbito está en la hoja de ruta del runtime."
+            text: "Tanto funciones libres como métodos de `struct` pueden declararse `async def`, devolviendo un `Task[T]` resuelto con `.await`, `.wait` o `.join` (los tres esperan la finalización y mueven el resultado al llamador; `.join` también recoge resultados de handles de hilos del SO creados con `scope.spawn`). Dentro de `task_scope` o `io_scope`, las tareas no esperadas hacen auto-join al salir del bloque; a nivel superior, resuelve cada `Task[T]` explícitamente con `.await`/`.wait`. Dentro de `io_scope do |io| ... end`, tanto `io.spawn` como `async def` corren de forma cooperativa en el hilo del SO llamador con cero sobrecoste de `pthread_create`. Hoy, `task_scope` (hilos estructurados del SO) e `io_scope` (cooperativo monohilo) son los ejecutores en producción; `spawn_detached` para tareas fire-and-forget que sobreviven al ámbito está en la hoja de ruta del runtime."
           },
           {
             type: "code",
@@ -62,6 +62,12 @@ window.DEMANTOID_BLOCK4_ES = [
             kind: "tip",
             title: "Seguro dentro de bucles y sin sobrecoste de runtime M:N",
             text: "Como `task_scope` e `io_scope` rastrean y hacen auto-join de todos los handles creados en su cuerpo antes de salir en cada iteración, colocar cualquiera de los dos dentro de un bucle `while` o `for` libera recursos limpiamente sin fugas ni planificador de hilos verdes M:N."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Errores, salidas tempranas (`return`/`try`), trampas `assert` y bloqueo en `io_scope`",
+            text: "Si una tarea lanzada devuelve `Err(...)`, el error regresa limpiamente al padre a través de `.join` (`Result[T, E]`). Si el padre ejecuta un `return` temprano o propaga un error con `try` dentro de `task_scope`, el ámbito hace auto-join de los handles restantes antes de salir; en cambio, una trampa fatal `assert` dentro de un worker aborta el proceso. Por último, como `io_scope` es cooperativo sobre el hilo llamador, cualquier syscall bloqueante o bucle intensivo de CPU dejará sin turno a las tareas hermanas: delega el trabajo de CPU o bloqueante a `task_scope`."
           }
         ]
       },
@@ -82,7 +88,7 @@ window.DEMANTOID_BLOCK4_ES = [
             rows: [
               ["Locales `Copy` (`Int64`, `Float64`, `Bool`, `UInt64`)", "Copiados por valor al entorno de la tarea.", "Cero sobrecoste en el heap; seguro en cualquier número de workers."],
               ["`String` capturado de solo lectura", "**Incremento O(1) de refcount ARC** (o copia SSO/Static de 24B), COW detach seguro al mutar, liberado al salir el worker.", "Rápido y seguro para compartir en solo lectura sin `Arc` manual."],
-              ["`Array[T]` / structs planos capturados de solo lectura", "**¡Clonado profundo O(N)** al entorno de la tarea!", "Evita capturar arrays grandes por valor: usa `std.sync.par`, `s.spawn(take arr)` o `Locked[Array[T]]`."],
+              ["`Array[T]` / structs planos capturados de solo lectura", "**¡Clonado profundo O(N)!** Copia el buffer completo al entorno de la tarea.", "Evita capturar arrays grandes por valor: usa `std.sync.par`, `s.spawn(take arr)` o `Locked[Array[T]]`."],
               ["`s.spawn(take x) do |mut y| ... end`", "**Transferencia de propiedad 0-copy** al worker.", "Error `M0001` (use-after-move) si el padre intenta reusar `x` tras `take`."],
               ["Handles Sync (`Locked[T]`, `Channel[T]`, `Atomic*`, `Mutex`, `RwLock`, `OnceCell`, `CancelToken`, `PollSet`, sockets)", "Exentos de `M0010`; copia superficial del handle al worker, el padre libera determinísticamente tras el auto-join de `task_scope`.", "Úsalos para estado mutable compartido y sincronizado entre hilos."],
               ["Vistas (`StrView`, `Bytes`, `view struct`)", "Préstamo 0-copy dentro de `task_scope` (el auto-join garantiza el tiempo de vida).", "Las vistas de 2.ª clase nunca pueden almacenarse en `Locked[T]` ni enviarse por `Channel[T]`."]
@@ -104,6 +110,12 @@ window.DEMANTOID_BLOCK4_ES = [
             doctest: true,
             code: "module MvsConcurrencyDemo\n\nimport std.sync.mutex\n\ndef main -> Int64\n  # 1. Transferencia de propiedad 0-copy a un worker vía `s.spawn(take buf)`\n  buf = [10, 20, 30, 40]\n  moved_sum = task_scope do |s|\n    h = s.spawn(take buf) do |mut b|\n      b.push!(50)\n      acc = 0\n      for x in b\n        acc += x\n      end\n      acc\n    end\n    h.join\n  end\n  assert moved_sum == 150\n\n  # 2. Estado mutable compartido con `Locked[T]` (0-copy, sin `Clone`, unlock determinista `defer`)\n  log = Locked[Array[Int64]].new(take Array[Int64].new)\n  task_scope do |s|\n    _a = s.spawn do\n      log.lock! do |mut items|\n        items.push!(1)\n      end\n      0\n    end\n    _b = s.spawn do\n      log.lock! do |mut items|\n        items.push!(2)\n      end\n      0\n    end\n  end\n\n  total_items = 0\n  log.lock! do |mut items|\n    total_items = items.size.to_int\n  end\n  assert total_items == 2\n  0\nend",
             caption: "Verificado con `dm check`. `Locked[T].lock! do |mut v| ... end` cede acceso mutable directo in-place sin exigir `Clone` y libera el lock determinísticamente con `defer`."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Deadlocks y doble `take`: qué previene MVS y qué depende del diseño",
+            text: "`Locked[T]` elimina las **carreras de datos**, no los **deadlocks**: su mutex no es reentrante (llamar a `shared.lock!` anidado desde el mismo hilo produce un deadlock inmediato) y, si adquieres dos locks, debes tomarlos siempre en el mismo orden global. En cambio, intentar pasar `take buf` a dos llamadas hermanas `s.spawn` sí se bloquea en compilación con error `M0001` (use-after-move)."
           }
         ]
       },
@@ -174,10 +186,16 @@ window.DEMANTOID_BLOCK4_ES = [
             ordered: false,
             items: [
               "**`std.sync.par`:** ofrece `par.sum_i64`, `par.sum_f64`, `par.dot_f64`, `par.min_i64`, `par.max_i64` y `par.scale_f64!` in-place con respaldo secuencial automático bajo `PAR_MIN_CHUNK = 2048`.",
-              "**`PollSet`:** registra múltiples descriptores POSIX (`POLL_IN` / `POLL_OUT`), espera mediante `poll!(timeout_ms)` y devuelve los eventos listos (`ev.fd`, `ev.readable?`).",
+              "**`PollSet`:** registra múltiples descriptores POSIX (`POLL_IN` / `POLL_OUT`), espera mediante `poll!(timeout_ms)` y devuelve `Ok([])` al expirar el timeout, `Ok(events)` con descriptores listos o colgados (`ev.fd`, `ev.readable?`, `ev.writable?`, `ev.hangup?`, `ev.error?`), o `Err(IoError)` ante errores del SO.",
               "**`TimerQueue`:** programa temporizadores con `schedule_after_ms!(ms)`, soporta cancelación lógica `O(1)` (`cancel!(tid)`) con poda automática del heap para no filtrar memoria y calcula `next_deadline_ms` para `reactor.effective_timeout_ms`.",
               "**`CancelToken`:** bandera atómica de cancelación cooperativa (`cancel!`, `cancelled?`) compartida limpiamente entre workers de `task_scope` junto con `Deadline.after_ms(ms)` de `std.sync.thread`."
             ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Contrapresión en `Channel[T]`, olvido de `ch.close!` y regla SPSC de `SpscRingI64`",
+            text: "En un `Channel[T]` acotado, `send!` bloquea mientras el buffer está lleno (contrapresión) y devuelve `false` si el canal ya se cerró. **Olvidar `ch.close!` —por ejemplo tras un `return` temprano por error— bloquea indefinidamente** a los consumidores en `ch.recv! or break` y congela la salida de `task_scope`: empareja siempre el productor con `defer { ch.close! }`. Por su parte, `SpscRingI64` es estrictamente **un solo productor y un solo consumidor** (`push!` devuelve `false` sin bloquear cuando está lleno)."
           }
         ]
       },
@@ -202,6 +220,12 @@ window.DEMANTOID_BLOCK4_ES = [
             lang: "bash",
             title: "Inspeccionando y ajustando la autoparalelización desde la CLI",
             code: "# Compilar con -O3, reporte de optimizaciones y umbral personalizado\ndm build -O3 --auto-parallel --par-threshold 50000 --opt-report programs/20_optimizer_simd_parallel_bench.dm -o bench\n\n# Desactivar autoparalelización explícitamente al medir latencia mono-núcleo\ndm build -O3 --no-auto-parallel programs/20_optimizer_simd_parallel_bench.dm -o bench_1t"
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Elegibilidad de bucles y redondeo IEEE-754 en reducciones `Float64`",
+            text: "`--auto-parallel` paraleliza reducciones puras de `Int64` y `Float64` (`+=` / `*=`, paso `+1`) y descarta automáticamente bucles con `break`, efectos laterales o escrituras con aliasing. Como la suma en coma flotante IEEE-754 no es estrictamente asociativa, las reducciones paralelas de `Float64` pueden variar en el último ULP frente al orden secuencial; usa `--no-auto-parallel` cuando necesites reproducibilidad bit a bit."
           },
           {
             type: "callout",
@@ -298,6 +322,12 @@ window.DEMANTOID_BLOCK4_ES = [
             kind: "tip",
             title: "Garantía cero heap en todo `std.core.*`",
             text: "Todos los módulos bajo `std.core.*` (`bits`, `endian`, `mmio`, `mem`, `cpu`, `checksum`, `simd`) declaran `no_alloc`, por lo que compilan con cero asignaciones en el heap y son aptos para firmware, kernels y [objetivos bare-metal DME](#guide/no-alloc-and-dme)."
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Protocolos empaquetados, potencias de dos en `align(N)` y tipos C-ABI",
+            text: "`align(N)` exige estrictamente una potencia de dos (`1, 2, 4, 8, 16, 32, 64...`); cualquier otro valor se rechaza en compilación. Para formatos binarios de red sin relleno (packed/desalineados), lee y escribe bytes explícitamente con `std.core.endian` en lugar de hacer casts crudos de structs empaquetados. Además, en structs `#[repr(C)]` compartidos con C usa únicamente tipos C-ABI de tamaño fijo, nunca contenedores gestionados por Demantoid como `String` o `Array[T]`."
           }
         ]
       },
@@ -328,7 +358,7 @@ window.DEMANTOID_BLOCK4_ES = [
           },
           {
             type: "p",
-            text: "Recuerda que Demantoid omite intencionadamente el operador unario `~` para inversión de bits: usa máscaras XOR explícitas como `x ^ 0xFFFFFFFF_u32` o `x ^ 0xFFFFFFFFFFFFFFFF_u64` para que el ancho de bits sea siempre inequívoco."
+            text: "Recuerda que Demantoid omite intencionadamente el operador unario `~` para inversión de bits: usa máscaras XOR explícitas como `x ^ 0xFFFFFFFF_u32` o `x ^ 0xFFFFFFFFFFFFFFFF_u64` para que el ancho de bits sea siempre inequívoco. Respecto a casos límite: `bits.rotl64` y `bits.rotr64` envuelven el desplazamiento módulo 64 limpiamente, mientras que `bits.div_rem_u128_u64(n, divisor)` exige `divisor > 0` y que el cociente quepa en `UInt64` (es decir, `hi < divisor`, donde `hi = (n >> 64).to_u64`) — valida ambas precondiciones antes de llamar para evitar una trampa de hardware `#DE`."
           },
           {
             type: "code",
@@ -357,6 +387,10 @@ window.DEMANTOID_BLOCK4_ES = [
             caption: "100% `no_alloc` y verificado con `dm check`. Ejercita `#[repr(C, align(64))]`, `Mem.size_of`/`align_of`, `std.core.bits`, `MmioReg32` y `std.core.cpu`."
           },
           {
+            type: "p",
+            text: "Para parsear y serializar protocolos binarios sin copias ni fallos de alineación, `std.core.endian` ofrece lectores con comprobación de límites sobre `Bytes` —por ejemplo, `endian.try_read_be_u32(buf, off)` comprueba `off <= buf.size && buf.size - off >= 4` y devuelve `Option[UInt32]` (`None` en tramas truncadas), mientras `endian.read_be_u32(buf, off)` asume límites ya validados y `endian.write_be_u32(val)` devuelve un `FixedArray[UInt8, 4]` sin heap."
+          },
+          {
             type: "h3",
             text: "Prefetching de Caché, Escrituras No Temporales y CRC32C por Hardware"
           },
@@ -369,6 +403,12 @@ window.DEMANTOID_BLOCK4_ES = [
               "**`cpu.cycles` y `cpu.spin_hint`:** leen contadores de ciclos de hardware (`RDTSC` / `CNTVCT_EL0`) para perfilado de nanosegundos y emiten `PAUSE`/`YIELD` en bucles spin-wait (junto con `cpu.backoff_next` verificado formalmente).",
               "**`std.core.checksum`:** calcula CRC-32 IEEE, CRC-32C acelerado por hardware (SSE4.2 / ARMv8 CRC vía `dispatch cpu`), xxHash64 y SipHash-2-4 sin asignaciones en el heap."
             ]
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "MMIO simulado vs. hardware real y barreras tras escrituras no temporales",
+            text: "`MmioReg32`/`MmioReg64` son modelos simulados seguros en memoria para tests en el host y pruebas formales; para lecturas/escrituras volátiles reales sobre direcciones físicas usa `HwMmioReg32`/`HwMmioReg64` dentro de una frontera `trusted`. Además, como `mem.stream_store_*` y `stream_copy!` omiten la ruta normal de caché, emite siempre una barrera de memoria explícita (p. ej. fence atómico `ORDER_RELEASE`/`SFENCE`) antes de que lecturas normales posteriores esperen observar los datos escritos."
           }
         ]
       }
@@ -471,6 +511,12 @@ window.DEMANTOID_BLOCK4_ES = [
             lang: "dm",
             title: "Patrón de escaneo SIMD de bytes: `.bitmask` + `for bit in mask.ones` zero-alloc",
             code: "# Escanea 16 bytes a la vez buscando delimitadores estructurales JSON (',' = 44, ':' = 58)\nv = u8x16.load(ptr, offset)\nmask = ((v == 44_u8) | (v == 58_u8)).bitmask\nfor bit in mask.ones\n  pos = offset + bit.to_i64\n  record_token_pos!(pos)\nend"
+          },
+          {
+            type: "callout",
+            kind: "tip",
+            title: "Colas no múltiplos de 16/32 y vectores de 256 bits en CPUs sin AVX2",
+            text: "Cuando la longitud del buffer no es múltiplo de 16 o 32, protege siempre el bucle SIMD con `offset + lanes <= buf.size` (nunca cargues más allá de `buf.size`) y procesa los bytes sobrantes con un **bucle escalar de cola** (`while i < n`). Si utilizas vectores de 256 bits (`u8x32` o `f64x4`) en una CPU sin AVX2, LLVM legaliza y divide automáticamente cada operación en instrucciones de 128 bits sin provocar ningún fallo `SIGILL`."
           }
         ]
       },
@@ -489,6 +535,10 @@ window.DEMANTOID_BLOCK4_ES = [
             lang: "dm",
             title: "Saturación de píxeles sin ramas y SAD de 16 carriles con `saturating do`",
             code: "# 1. Aumentar brillo acotado a 255 en 16 píxeles UInt8 en 1 instrucción (PADDUSB / UQADD)\nbrightened = saturating do\n  pixels + u8x16.splat(32_u8)\nend\n\n# 2. Calcula |a - b| en 16 carriles UInt8 en 3 instrucciones (PSUBUSB + PSUBUSB + POR)\ndiff = saturating do\n  (a - b) | (b - a)\nend"
+          },
+          {
+            type: "p",
+            text: "Ten en cuenta que `saturating do ... end` tiene alcance estrictamente **léxico** y aplica solo a operaciones enteras o vectoriales `+` y `-` escritas dentro del bloque: `*`, `/`, la aritmética en coma flotante y las funciones auxiliares invocadas desde dentro conservan su semántica normal."
           }
         ]
       },
@@ -518,6 +568,12 @@ window.DEMANTOID_BLOCK4_ES = [
             rightTitle: "`#[target_feature]` + `dispatch cpu` explícito",
             rightLang: "dm",
             rightCode: "# Úsalo cuando cada rama emplea un ancho vectorial o algoritmo distinto\n#[target_feature(\"avx2\")]\ndef scan_avx2(p: RawPtr, n: Size, b: UInt8) -> Int64\n  # Bucle u8x32 de 32 bytes\n  0\nend\n\npub def scan(buf: Bytes, b: UInt8) -> Int64\n  dispatch cpu\n    when x86_64(\"avx2\") then scan_avx2(buf.as_ptr, buf.size, b)\n    else simd.find_byte(buf, b)\n  end\nend"
+          },
+          {
+            type: "callout",
+            kind: "warning",
+            title: "Rama `else` obligatoria y peligro de llamar a `#[target_feature]` sin guardia",
+            text: "En `dispatch cpu`, la rama de respaldo `else` es **obligatoria** para garantizar portabilidad cuando la CPU carece de extensiones SIMD opcionales. Nunca llames directamente a una función marcada `#[target_feature(\"avx2\")]` fuera de una guardia `dispatch cpu` correspondiente: ejecutar instrucciones AVX2 sin comprobar CPUID aborta con `SIGILL` en CPUs antiguas."
           }
         ]
       }
@@ -618,11 +674,11 @@ window.DEMANTOID_BLOCK4_ES = [
             leftCode: "int    abs(int x);\nsize_t strlen(const char *s);\nchar  *strdup(const char *s);\nvoid   free(void *ptr);\ndouble hypot(double x, double y);",
             rightTitle: "`extern_spec` en Demantoid con allocators, `safe def` y ownership",
             rightLang: "dm",
-            rightCode: "extern_spec(\"libc\", allocator: :libc)\n  safe def c_abs(x: Int32) -> Int32 as \"abs\"\n  def c_strlen(borrows s: CStr) -> Size as \"strlen\"\n  def c_strdup(borrows s: CStr) -> returns_owned(allocator: :libc, nullable: true) RawPtr as \"strdup\"\n  def c_free(consumes(allocator: :libc) ptr: RawPtr) as \"free\"\nend\n\nextern_spec(\"libm\", link: \"m\", allocator: :none)\n  safe def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
+            rightCode: "extern_spec(\"libc\", allocator: :libc)\n  safe def c_abs(x: Int32) -> Int32 as \"abs\"\n  def c_strlen(borrows s: CStr) -> Size as \"strlen\"\n  def c_strdup(borrows s: CStr)\n    -> returns_owned(allocator: :libc, nullable: true) RawPtr as \"strdup\"\n  def c_free(consumes(allocator: :libc) ptr: RawPtr) as \"free\"\nend\n\nextern_spec(\"libm\", link: \"m\", allocator: :none)\n  safe def c_hypot(x: Float64, y: Float64) -> Float64 as \"hypot\"\nend"
           },
           {
             type: "p",
-            text: "De forma crucial, `trusted` **nunca desactiva el comprobador de tipos ni la exclusividad MVS**. Incluso dentro de un bloque `trusted`, `dm check` rechaza pasar un `String` donde se espera `ffi.CStr`, rechaza el aliasing mutable (`mut v` pasado dos veces) y rechaza volver a usar un puntero tras una llamada `consumes`."
+            text: "De forma crucial, `trusted` **nunca desactiva el comprobador de tipos ni la exclusividad MVS**. Incluso dentro de un bloque `trusted`, `dm check` rechaza pasar un `String` donde se espera `ffi.CStr`, rechaza el aliasing mutable (`mut v` pasado dos veces) y rechaza volver a usar un puntero tras una llamada `consumes`. Cuando una función C anotada con `nullable: true` puede devolver `NULL`, comprueba siempre `ffi.null?(ptr)` antes de desreferenciar (y envuelve el puntero válido de inmediato en `Option`/`Result`, `CAllocBuf` o `ForeignHandle`); si la biblioteca informa fallos mediante `errno`, inspecciónalo con helpers de `std.os.ffi`/libc y tradúcelo a `IoError` o `Result`."
           }
         ]
       },
@@ -660,7 +716,13 @@ window.DEMANTOID_BLOCK4_ES = [
             type: "callout",
             kind: "warning",
             title: "Nunca llames a `.as_cstr` sobre un `StrView` prestado",
-            text: "Un `StrView` puede ser una sub-vista que termina a mitad de un buffer sin byte `\\0`. `dm check` rechaza `view.as_cstr` en tiempo de compilación: materializa siempre una cadena propia con `view.to_string.as_cstr` o `CString.try_new(view)` (ver [Strings y Vistas](#guide/strings-and-views))."
+            text: "Un `StrView` puede ser una sub-vista que termina a mitad de un buffer sin byte `\\0`. `dm check` rechaza `view.as_cstr` en tiempo de compilación: materializa siempre una cadena propia con `view.to_string.as_cstr` o `CString.try_new(view)` (ver [Strings y Vistas](#guide/strings-and-views)). Usa `cs.as_str` (`StrView`) para wrappers seguros de `std.os.ffi` como `ffi.c_strlen(cs.as_str)` y `cs.as_cstr` / `owned.as_cstr` (`CStr` terminado en NUL) al pasar directamente a símbolos crudos de `extern_spec`."
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Fugas con `returns_owned` crudo y seguridad de `CAllocBuf.realloc!` ante fallos",
+            text: "Un `RawPtr` devuelto por `returns_owned` **no se libera solo** al salir del ámbito: emparéjalo al instante con `defer { ... }` o transfiérelo a `CAllocBuf.from_raw` / `ForeignHandle.from_raw` (`impl Drop`). Además, a diferencia del clásico bug en C `p = realloc(p, n)` que pierde `p` si falla la reserva, si `CAllocBuf.realloc!` devuelve `false` conserva intacto el búfer original válido sin fugas de memoria."
           }
         ]
       },
@@ -692,6 +754,12 @@ window.DEMANTOID_BLOCK4_ES = [
               ["`DmeScopedCTracker` + hooks `dm_rt_dme_*`", "Por ámbito en `std.os.ffi`", "Dirige librerías C con hooks de allocator (`zlib`, `libexpat`, `sqlite3`) hacia DME y verifica exactamente `0` bloques / `0` bytes vivos al cerrar."],
               ["`run_process_sandbox` (`sandbox: :process`)", "Por llamada para C no confiable", "Aislamiento de proceso del SO (`fork` + `RLIMIT_AS`/`RLIMIT_CPU` + timeout `poll` + `SIGKILL`) con `TaintedBytes` (copy-on-verify)."]
             ]
+          },
+          {
+            type: "callout",
+            kind: "info",
+            title: "Semántica de `#[extern_c(no_unwind)]`, `DmeScopedCTracker.finish!` y parámetros de `run_process_sandbox`",
+            text: "`#[extern_c(no_unwind)]` garantiza que cualquier trampa fatal dentro de un callback aborte de forma determinista en lugar de desenrollar la pila a través de marcos C (evitando UB). `DmeScopedCTracker.finish!` devuelve el número exacto de bloques DME fugados (`0` si está limpio), listo para aserciones en tests/CI. En `ffi.run_process_sandbox(worker_fn, payload, max_out_bytes, timeout_ms, mem_limit_mb, cpu_limit_secs)`, los 4 argumentos numéricos fijan: tamaño máximo de salida en bytes, timeout en milisegundos, límite de RAM en MB (`RLIMIT_AS`) y límite de CPU en segundos (`RLIMIT_CPU`); los datos devueltos llegan envueltos en `TaintedBytes` (bytes externos no confiables que debes validar con `verify_non_empty`/`verify_max_len` antes de usar)."
           }
         ]
       },
@@ -804,6 +872,10 @@ window.DEMANTOID_BLOCK4_ES = [
               ["CPUs de 32 bits", "`x86`, `arm32` (`arm`), `wasm32`", "`i686-unknown-linux-gnu`, `armv7a-none-eabi`, `wasm32-wasi`", "`Size`/`USize` = 4 bytes; ideal para MCUs embebidos y sandboxes Wasm."],
               ["Objetivos de SO (`--os`)", "`linux`, `macos`, `windows`, `freebsd`, `wasi`, `none`", "`x86_64-pc-windows-gnu`, `wasm32-wasi`, `thumbv7em-none-eabihf`", "Usa `--os none` junto con `no_alloc` para destinos bare-metal sin SO."]
             ]
+          },
+          {
+            type: "p",
+            text: "Ten presente qué módulos de la biblioteca estándar están disponibles en entornos restringidos: en bare-metal `--os none` solo operan `no_alloc` y `std.core.*` (no hay sistema de archivos `std.os.fs`, sockets `std.net.*` ni pthreads `task_scope`), mientras que `wasm32-wasi` soporta I/O, archivos y relojes WASI pero no `pthreads` nativos ni sockets POSIX crudos."
           }
         ]
       },
@@ -824,6 +896,10 @@ window.DEMANTOID_BLOCK4_ES = [
             doctest: true,
             code: "module CrossTargetDemo\nno_alloc\n\n#[cfg(target_arch = \"x86_64\")]\npub def cache_line_bytes -> UInt64 = 64_u64\n\n#[cfg(target_arch = \"aarch64\")]\npub def cache_line_bytes -> UInt64 = 128_u64\n\n#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\npub def cache_line_bytes -> UInt64 = 64_u64\n\n#[cfg(os = \"wasi\")]\npub def target_label -> StrView = \"wasm32-wasi\"\n\n#[cfg(not(os = \"wasi\"))]\npub def target_label -> StrView = \"native-host\"\n\ndef main -> Int64\n  assert cache_line_bytes >= 64_u64\n  assert target_label.size > 0_u64\n  0\nend",
             caption: "Verificado con `dm check`. Adapta constantes y enlaces limpiamente entre arquitecturas y sistemas operativos con cero asignaciones en el heap."
+          },
+          {
+            type: "p",
+            text: "`#[cfg(...)]` aplica a declaraciones de nivel superior (`def`, `struct`, `enum`, `const`, `impl`). Si dos definiciones con `#[cfg]` coinciden a la vez para un mismo objetivo, `dm check` informa error de definición duplicada; si ninguna coincide, cualquier llamador falla con símbolo no definido — por ello conviene incluir siempre una rama de respaldo `#[cfg(not(...))]`."
           }
         ]
       },
@@ -868,8 +944,8 @@ window.DEMANTOID_BLOCK4_ES = [
           {
             type: "callout",
             kind: "tip",
-            title: "Comprobación cruzada en CI sin hardware de destino",
-            text: "Incluso en un runner CI x86_64 sin sysroots ni enlazadores ARM64 o RISC-V instalados, ejecutar `dm check --target <arch> --os <os>` y `dm verify --target <arch> --os <os>` detecta incompatibilidades de `Size` entre 32 y 64 bits, ramas `#[cfg]` rotas y regresiones `no_alloc` en milisegundos."
+            title: "Comprobación cruzada y objetos `.o` en CI sin enlazador ni sysroot de destino",
+            text: "En un runner x86_64 sin enlazadores ni sysroots ARM64 o RISC-V instalados, ejecutar `dm check --target <arch> --os <os>`, `dm verify --target <arch> --os <os>` o emitir archivos objeto/ensamblador (`-o dist/app.o`, `--emit-asm`, `--emit-llvm`) **no requiere ningún cross-linker ni sysroot**, y detecta incompatibilidades de `Size` (32 vs 64 bits), ramas `#[cfg]` rotas y regresiones `no_alloc` en milisegundos. Solo al enlazar un ejecutable final extranjero necesitas el enlazador/sysroot del destino (y sus bibliotecas C si usas OpenSSL o SQLite)."
           }
         ]
       }
