@@ -71,6 +71,7 @@ pub(crate) struct FnEmitCtx {
     pub(crate) mock_builders: HashMap<String, (String, String)>,
     pub(crate) coalesced_array_bounds: HashMap<(String, String), CoalescedArrayBounds>,
     pub(crate) unchecked_arrays: HashMap<String, UncheckedArrayInfo>,
+    pub(crate) unchecked_push_arrays: HashMap<String, UncheckedPushInfo>,
     pub(crate) in_versioned_loop: bool,
     pub(crate) in_assume_guarded_loop: bool,
     pub(crate) ret_by_val: bool,
@@ -85,6 +86,13 @@ pub(crate) struct FnEmitCtx {
 #[derive(Clone)]
 pub(crate) struct UncheckedArrayInfo {
     pub(crate) data_ptr: String,
+    pub(crate) alias_mds: Option<(usize, usize)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct UncheckedPushInfo {
+    pub(crate) data_ptr: String,
+    pub(crate) len_slot_ptr: String,
     pub(crate) alias_mds: Option<(usize, usize)>,
 }
 

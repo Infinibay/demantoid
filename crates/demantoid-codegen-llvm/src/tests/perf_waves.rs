@@ -2035,3 +2035,135 @@ end
         "Signed overflow in `pos + mlen < limit` MUST take slow path and abort on OOB at -O3!"
     );
 }
+
+#[test]
+fn wave9_push_versioning_zero_trip_skip_and_offset_assume_soundness() {
+    let src = r##"
+module Wave9PushAndOffsetBceTest
+
+def main -> Int64
+  # 1. Pre-allocated dual-array push! with if/else branches -> hits `while_push_fast` with !noalias
+  n = 64
+  mut a = Array[UInt8].with_capacity(n.to_u64)
+  mut b = Array[UInt8].with_capacity(n.to_u64)
+  mut i = 0
+  while i < n
+    if (i & 1) == 0
+      a.push!((i & 255).to_u8)
+    else
+      a.push!(((i * 3) & 255).to_u8)
+    end
+    b.push!(0_u8)
+    i += 1
+  end
+
+  # 2. Under-allocated Array.new -> guard fails -> takes `while_push_slow` and grows cleanly
+  mut dyn_arr = Array[Int64].new
+  mut j = 0
+  while j < 20
+    dyn_arr.push!(j * 2)
+    j += 1
+  end
+
+  # 3. Early `break` inside push-versioned loop MUST flush exact length back to header
+  mut brk = Array[Int64].with_capacity(32_u64)
+  mut k = 0
+  while k < 32
+    break if k == 7
+    brk.push!(k + 10)
+    k += 1
+  end
+
+  # 4. Self-reading `arr.push!(arr[0])` MUST NOT take `while_push_fast` (stale len would misbehave)
+  mut self_a = Array[Int64].with_capacity(10_u64)
+  self_a.push!(5)
+  mut m = 0
+  while m < 4
+    self_a.push!(self_a[self_a.len.to_i64 - 1] + 1)
+    m += 1
+  end
+
+  # 5. Zero-trip counted loop (`p >= end`) must skip cleanly without OOB or mutation
+  mut dst = Array[UInt8].filled(8, 9_u8)
+  mut p = 10
+  mut q = 0
+  while p < 4
+    dst[q] = a[p]
+    p += 1
+    q += 1
+  end
+
+  puts "#{a.len}|#{a[5]}|#{b.len}|#{b[63]}|#{dyn_arr.len}|#{dyn_arr[19]}|#{brk.len}|#{brk[6]}|#{self_a.len}|#{self_a[4]}|#{q}|#{dst[0]}"
+  0
+end
+"##;
+    let checked = check_str(src).expect("typecheck wave9 ok");
+    let opts_o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+    let ir = emit_llvm_ir(&checked, &opts_o3).expect("ir wave9 ok");
+
+    // Verify `while_push_fast`, `!noalias`, and zero-trip skip labels are emitted.
+    assert!(
+        ir.contains("while_push_fast"),
+        "expected capacity-versioned `while_push_fast` in IR"
+    );
+    assert!(
+        ir.contains("while_cnt_skip"),
+        "expected zero-trip pre-header skip `while_cnt_skip` in IR"
+    );
+    assert!(
+        ir.contains("!noalias"),
+        "expected disjoint MVS `!noalias` metadata in dual-array push loop"
+    );
+
+    // Native execution parity: -O0 == -O3
+    let out_o0 = compile_and_run_v02(
+        src,
+        CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+    );
+    let out_o3 = compile_and_run_v02(src, opts_o3.clone());
+    assert_eq!(out_o0, out_o3);
+    // a.len=64, a[5]=15, b.len=64, b[63]=0, dyn_arr.len=20, dyn_arr[19]=38,
+    // brk.len=7, brk[6]=16, self_a=[5,6,7,8,9] (len=5, [4]=9), q=0, dst[0]=9
+    assert_eq!(out_o3, "64|15|64|0|20|38|7|16|5|9|0|9");
+
+    // Negative soundness test: outer `while pos < limit` with unconditional `src[pos + 3]`
+    // when `limit == src.len` MUST fail the `limit + 3 <= src.len` guard, take `while_bce_slow`,
+    // and abort cleanly on OOB at -O3!
+    let oob_off_src = r##"
+module Wave9OuterOffsetOobTest
+def main -> Int64
+  mut src = Array[UInt8].filled(10, 1_u8)
+  limit = 10
+  mut pos = 0
+  mut acc = 0
+  while pos < limit
+    v = src[pos].to_i64 + src[pos + 3].to_i64
+    mut k = 0
+    while k < 2
+      acc += v
+      k += 1
+    end
+    pos += 1
+  end
+  puts "#{acc}"
+  0
+end
+"##;
+    let checked_oob = check_str(oob_off_src).expect("typecheck wave9 oob ok");
+    let pid = std::process::id();
+    let rt_path = resolve_rust_runtime_lib(Some(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    ))
+    .expect("rt lib");
+    let oob_bin = std::env::temp_dir().join(format!("dm_wave9_oob_off_{pid}"));
+    compile_to_native(&checked_oob, &opts_o3, &rt_path, &oob_bin, None, None)
+        .expect("compile wave9 oob ok");
+    let oob_run = std::process::Command::new(&oob_bin)
+        .output()
+        .expect("run wave9 oob");
+    let _ = std::fs::remove_file(&oob_bin);
+    assert!(
+        !oob_run.status.success(),
+        "OOB `src[pos + 3]` when `limit == src.len` MUST take slow path and abort at -O3!"
+    );
+}

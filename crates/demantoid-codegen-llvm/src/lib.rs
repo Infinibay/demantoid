@@ -27,7 +27,8 @@ pub use pipeline::{resolve_rust_runtime_lib, EmitTargets, LinkConfig};
 
 pub(crate) use emit::ctx::{
     parse_int_literal, parse_int_literal_i128, parse_int_literal_u128, sanitize_sym,
-    CoalescedArrayBounds, DropVar, FnEmitCtx, InlineRetFrame, UncheckedArrayInfo, YieldTarget,
+    CoalescedArrayBounds, DropVar, FnEmitCtx, InlineRetFrame, UncheckedArrayInfo,
+    UncheckedPushInfo, YieldTarget,
 };
 pub(crate) use emit::LlvmCodegen;
 pub(crate) use types::{

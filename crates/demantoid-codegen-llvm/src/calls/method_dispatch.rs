@@ -1460,6 +1460,73 @@ impl LlvmCodegen {
                         };
                     }
                     if !elem_ty.is_aggregate() && self.can_direct_gep_array_elem_checked(&elem_ty) {
+                        // AOT pre-loop capacity-versioned `push!` fast path:
+                        // `data_ptr` is hoisted and `len + iters * max_pushes <= cap` is already
+                        // proven before the loop, so we emit a direct store into `data[len]`
+                        // with zero `len < cap` branch, zero `grow_one`, and zero header traffic!
+                        let unchecked_push = fctx.unchecked_push_arrays.iter().find_map(|(n, info)| {
+                            fctx.locals
+                                .get(n)
+                                .filter(|s| s.ptr == bval.reg)
+                                .map(|_| info.clone())
+                        });
+                        if let Some(pinfo) = unchecked_push {
+                            let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+                            let scalar_tbaa = self.tbaa_scalar_md();
+                            let cur_len = self.fresh_tmp();
+                            let eptr = self.fresh_tmp();
+                            let next_len = self.fresh_tmp();
+                            let store_ll = if cv.ty == CgTy::I1 {
+                                "i8".to_string()
+                            } else {
+                                elem_ll.clone()
+                            };
+                            writeln!(
+                                self.body_ir,
+                                "  {cur_len} = load {sz}, ptr {}",
+                                pinfo.len_slot_ptr
+                            )
+                            .unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  {eptr} = getelementptr inbounds nuw {store_ll}, ptr {}, {sz} {cur_len}",
+                                pinfo.data_ptr
+                            )
+                            .unwrap();
+                            let alias_suffix = if let Some((scope_md, noalias_md)) = pinfo.alias_mds
+                            {
+                                format!(", !alias.scope !{scope_md}, !noalias !{noalias_md}")
+                            } else {
+                                String::new()
+                            };
+                            let sv = if cv.ty == CgTy::I1 {
+                                let z = self.fresh_tmp();
+                                writeln!(self.body_ir, "  {z} = zext i1 {} to i8", cv.reg).unwrap();
+                                z
+                            } else {
+                                cv.reg.clone()
+                            };
+                            writeln!(
+                                self.body_ir,
+                                "  store {store_ll} {sv}, ptr {eptr}, !tbaa !{scalar_tbaa}{alias_suffix}"
+                            )
+                            .unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  {next_len} = add nuw nsw {sz} {cur_len}, 1"
+                            )
+                            .unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  store {sz} {next_len}, ptr {}",
+                                pinfo.len_slot_ptr
+                            )
+                            .unwrap();
+                            return Val {
+                                reg: "0".to_string(),
+                                ty: CgTy::Void,
+                            };
+                        }
                         // Scalar fast-path with cold out-of-line `@dm_rt_array_grow_one`:
                         // `cv` is already in an SSA register (immune to self-aliasing on realloc),
                         // so both paths converge to a single inline store + `len += 1` with zero
@@ -1514,6 +1581,27 @@ impl LlvmCodegen {
                             bval.reg
                         )
                         .unwrap();
+                        if !matches!(self.opts.opt_level, OptLevel::O0) {
+                            // `dm_rt_array_grow_one` never shrinks `cap` and always ensures
+                            // `cap > len` (or aborts on OOM). Exposing `new_cap >= old_cap`
+                            // lets LLVM prove `cap >= N` is loop-invariant across `with_capacity(N)`
+                            // + `push!` loops and eliminate `arr_push_slow` completely.
+                            let grown_cap = self.fresh_tmp();
+                            let cap_mono = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {grown_cap} = load {sz}, ptr {cap_gep}, !tbaa !{hdr_tbaa}"
+                            )
+                            .unwrap();
+                            writeln!(
+                                self.body_ir,
+                                "  {cap_mono} = icmp uge {sz} {grown_cap}, {cap_val}"
+                            )
+                            .unwrap();
+                            writeln!(self.body_ir, "  call void @llvm.assume(i1 {cap_mono})")
+                                .unwrap();
+                            self.stats.assumes_emitted += 1;
+                        }
                         writeln!(self.body_ir, "  br label %{store_lbl}").unwrap();
                         writeln!(self.body_ir, "{store_lbl}:").unwrap();
                         let data_ptr = self.fresh_tmp();

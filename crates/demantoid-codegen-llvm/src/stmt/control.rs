@@ -697,6 +697,7 @@ impl LlvmCodegen {
             mock_builders: HashMap::new(),
             coalesced_array_bounds: HashMap::new(),
             unchecked_arrays: HashMap::new(),
+            unchecked_push_arrays: HashMap::new(),
             in_versioned_loop: false,
             in_assume_guarded_loop: false,
             ret_by_val: false,
