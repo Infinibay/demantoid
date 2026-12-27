@@ -72,6 +72,7 @@ pub(crate) struct FnEmitCtx {
     pub(crate) coalesced_array_bounds: HashMap<(String, String), CoalescedArrayBounds>,
     pub(crate) unchecked_arrays: HashMap<String, UncheckedArrayInfo>,
     pub(crate) in_versioned_loop: bool,
+    pub(crate) in_assume_guarded_loop: bool,
     pub(crate) ret_by_val: bool,
     pub(crate) rvo_dest: Option<String>,
     pub(crate) allow_verified_opts: bool,

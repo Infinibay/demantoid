@@ -339,6 +339,7 @@ declare void @free(ptr) #0
             coalesced_array_bounds: HashMap::new(),
             unchecked_arrays: HashMap::new(),
             in_versioned_loop: false,
+            in_assume_guarded_loop: false,
             ret_by_val: false,
             rvo_dest: None,
             allow_verified_opts: false,

@@ -1410,6 +1410,11 @@ pub fn run_llvm_pipeline_with_options(
         if opt_cfg.level.is_aggressive() {
             opt_cmd.arg("-enable-loop-distribute");
             opt_cmd.arg("-enable-loop-flatten");
+            if opt_cfg.target_spec().arch == TargetArch::X86_64 {
+                // Avoid unprofitable high-shuffle/high-spill SLP trees (e.g. mixed
+                // 128/256-bit sqrt/div trees on AVX2) while keeping profitable SIMD.
+                opt_cmd.arg("-slp-threshold=4");
+            }
         }
         if can_internalize && pass_pipeline.starts_with("internalize") {
             opt_cmd.arg("-internalize-public-api-list=main");

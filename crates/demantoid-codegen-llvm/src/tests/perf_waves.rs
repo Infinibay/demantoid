@@ -1824,3 +1824,214 @@ end
     let out = compile_and_run_v02(src, opts);
     assert_eq!(out, "380");
 }
+
+#[test]
+fn wave8_nested_assume_leaf_bce_and_bounded_cond_soundness() {
+    // 1. Nested outer `while` (assume-guarded) + inner merge/copy leaf loops (BCE-versioned)
+    // 2. Outer `while` touching both IV-indexed `src` and hash-indexed small `ht` (must NOT guard `limit <= ht.len`)
+    // 3. Bounded-condition scan loop `while pos + mlen < limit && src[cand + mlen] == src[pos + mlen]`
+    let src = r##"
+module Wave8NestedLeafBceTest
+
+def merge_pass!(src: Array[Int64], mut dst: Array[Int64], n: Int64, width: Int64)
+  mut left = 0
+  while left < n
+    mid = left + width
+    mid = if mid > n then n else mid end
+    right = left + width * 2
+    right = if right > n then n else right end
+    mut i = left
+    mut j = mid
+    mut k = left
+    while i < mid && j < right
+      if src[i] <= src[j]
+        dst[k] = src[i]
+        i += 1
+      else
+        dst[k] = src[j]
+        j += 1
+      end
+      k += 1
+    end
+    while i < mid
+      dst[k] = src[i]
+      i += 1
+      k += 1
+    end
+    while j < right
+      dst[k] = src[j]
+      j += 1
+      k += 1
+    end
+    left += width * 2
+  end
+end
+
+def scan_matches(src: Array[UInt8], n: Int64) -> Int64
+  # Small hash table (len=16 << n) indexed by hash, NOT by outer IV `pos`.
+  mut ht = Array[Int64].filled(16, -1)
+  limit = n
+  mut pos = 0
+  mut total = 0
+  while pos < limit
+    h = src[pos].to_i64 & 15
+    cand = ht[h]
+    ht[h] = pos
+    if cand >= 0 && cand < pos
+      mut mlen = 0
+      while pos + mlen < limit && src[cand + mlen] == src[pos + mlen]
+        mlen += 1
+      end
+      total += mlen
+    end
+    pos += 1
+  end
+  total
+end
+
+def main -> Int64
+  mut a = Array[Int64].with_capacity(8_u64)
+  a.push!(7)
+  a.push!(2)
+  a.push!(5)
+  a.push!(1)
+  a.push!(8)
+  a.push!(3)
+  a.push!(6)
+  a.push!(4)
+  mut b = Array[Int64].filled(8, 0)
+  merge_pass!(a, mut b, 8, 1)
+  merge_pass!(b, mut a, 8, 2)
+  merge_pass!(a, mut b, 8, 4)
+
+  mut s = Array[UInt8].with_capacity(32_u64)
+  mut i = 0
+  while i < 32
+    s.push!(((i % 8) + 65).to_u8)
+    i += 1
+  end
+  m = scan_matches(s, 32)
+  puts "#{b[0]},#{b[3]},#{b[7]}|#{m}"
+  0
+end
+"##;
+    let checked = check_str(src).expect("typecheck wave8 ok");
+    let opts_o3 = CodegenOptions::for_level(OptLevel::O3, TargetArch::X86_64);
+    let ir = emit_llvm_ir(&checked, &opts_o3).expect("ir wave8 ok");
+
+    // Verify `merge_pass!` emits inner `while_fast` + `!noalias` without being blocked by the outer loop.
+    let mp_ir = ir
+        .split("define ")
+        .find(|s| s.contains("@dm_fn_merge_pass_bang("))
+        .expect("merge_pass_bang define");
+    assert!(
+        mp_ir.contains("while_fast"),
+        "inner merge/copy loops inside outer pass loop must emit while_fast"
+    );
+    assert!(
+        mp_ir.contains("!noalias"),
+        "inner merge/copy loops should attach disjoint !noalias metadata"
+    );
+
+    // Verify `scan_matches` emits BOTH outer `while_bce_fast` (guarding `src`, NOT small `ht`)
+    // AND inner `while_fast` on the bounded-condition scan loop (proving `in_assume_guarded_loop`
+    // does not block inner leaf BCE versioning!).
+    let sm_ir = ir
+        .split("define ")
+        .find(|s| s.contains("@dm_fn_scan_matches("))
+        .expect("scan_matches define");
+    assert!(
+        sm_ir.contains("while_bce_fast"),
+        "outer loop in scan_matches should emit while_bce_fast"
+    );
+    assert!(
+        sm_ir.contains("while_fast"),
+        "bounded-condition inner scan loop inside while_bce_fast must still emit while_fast"
+    );
+    // Ensure `while_bce_fast` only checks `src.len` (1 `icmp ule i64`), not `ht.len` (which is 16 < 32).
+    let bce_hdr = sm_ir
+        .split("while_bce_fast:")
+        .next()
+        .expect("preheader before while_bce_fast");
+    assert_eq!(
+        bce_hdr.matches("icmp ule i64").count(),
+        1,
+        "outer assume-guard must only check IV-indexed `src`, not hash-indexed `ht`:\n{bce_hdr}"
+    );
+
+    // Native execution parity: -O0 == -O3
+    let out_o0 = compile_and_run_v02(
+        src,
+        CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+    );
+    let out_o3 = compile_and_run_v02(src, opts_o3.clone());
+    assert_eq!(out_o0, out_o3);
+    // b is sorted [1..8] -> 1,4,8; scan_matches on 4 repeats of 8 unique bytes:
+    // pos 8..15 match 24..17 (sum 164), pos 16..23 match 16..9 (sum 100), pos 24..31 match 8..1 (sum 36) -> 300
+    assert_eq!(out_o3, "1,4,8|300");
+
+    // Negative soundness test 1: OOB in bounded-condition scan loop (`cand > pos`) MUST still abort at -O3!
+    let oob_cand_src = r##"
+module Wave8OobCandTest
+def main -> Int64
+  mut src = Array[UInt8].filled(10, 65_u8)
+  pos = 2
+  cand = 6
+  limit = 10
+  mut mlen = 0
+  # `pos + mlen < 10` allows mlen up to 7, so `cand + mlen` hits 10 (OOB!) and MUST abort!
+  while pos + mlen < limit && src[cand + mlen] == src[pos + mlen]
+    mlen += 1
+  end
+  puts "#{mlen}"
+  0
+end
+"##;
+    let checked_oob1 = check_str(oob_cand_src).expect("typecheck oob1 ok");
+    let pid = std::process::id();
+    let rt_path = resolve_rust_runtime_lib(Some(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    ))
+    .expect("rt lib");
+    let oob1_bin = std::env::temp_dir().join(format!("dm_wave8_oob_cand_{pid}"));
+    compile_to_native(&checked_oob1, &opts_o3, &rt_path, &oob1_bin, None, None)
+        .expect("compile oob1 ok");
+    let oob1_run = std::process::Command::new(&oob1_bin)
+        .output()
+        .expect("run oob1");
+    let _ = std::fs::remove_file(&oob1_bin);
+    assert!(
+        !oob1_run.status.success(),
+        "Real OOB access in `src[cand + mlen]` (cand > pos) MUST abort at -O3!"
+    );
+
+    // Negative soundness test 2: signed overflow in `base + mlen` on entry (`mlen` starts huge) MUST still abort at -O3!
+    let oob_ovf_src = r##"
+module Wave8OobOverflowTest
+def main -> Int64
+  mut src = Array[UInt8].filled(10, 65_u8)
+  pos = 5
+  cand = 0
+  limit = 10
+  mut mlen = 9223372036854775806
+  # `pos + mlen` wraps negative (< limit), so loop condition is true and `src[cand + mlen]` MUST abort!
+  while pos + mlen < limit && src[cand + mlen] == src[pos + mlen]
+    mlen += 1
+  end
+  puts "#{mlen}"
+  0
+end
+"##;
+    let checked_oob2 = check_str(oob_ovf_src).expect("typecheck oob2 ok");
+    let oob2_bin = std::env::temp_dir().join(format!("dm_wave8_oob_ovf_{pid}"));
+    compile_to_native(&checked_oob2, &opts_o3, &rt_path, &oob2_bin, None, None)
+        .expect("compile oob2 ok");
+    let oob2_run = std::process::Command::new(&oob2_bin)
+        .output()
+        .expect("run oob2");
+    let _ = std::fs::remove_file(&oob2_bin);
+    assert!(
+        !oob2_run.status.success(),
+        "Signed overflow in `pos + mlen < limit` MUST take slow path and abort on OOB at -O3!"
+    );
+}
