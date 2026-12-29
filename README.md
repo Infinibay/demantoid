@@ -1,5 +1,9 @@
 <div align="center">
 
+<a href="https://infinibay.github.io/demantoid/">
+  <img src="./docs/assets/banner.png" alt="Demantoid — Fast as C. Safe as Rust. Clear as Ruby." width="100%" />
+</a>
+
 # Demantoid
 
 **Fast as C. Safe as Rust. Clear as Ruby.**
