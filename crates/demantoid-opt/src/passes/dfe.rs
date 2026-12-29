@@ -21,6 +21,7 @@ pub(super) fn has_main_fn(items: &[Item]) -> bool {
 
 struct DfeCollector<'a> {
     free_fns: HashMap<String, Vec<&'a FnDecl>>,
+    exported_roots: Vec<String>,
     structs: HashMap<String, Vec<&'a StructDecl>>,
     enums: HashMap<String, Vec<&'a EnumDecl>>,
     traits: HashMap<String, Vec<&'a TraitDecl>>,
@@ -35,6 +36,7 @@ impl<'a> DfeCollector<'a> {
     fn new() -> Self {
         Self {
             free_fns: HashMap::new(),
+            exported_roots: Vec::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
             traits: HashMap::new(),
@@ -57,6 +59,20 @@ impl<'a> DfeCollector<'a> {
                             for alias in &attr.args {
                                 self.free_fns.entry(alias.clone()).or_default().push(f);
                             }
+                        }
+                        if matches!(
+                            attr.name.as_str(),
+                            "export"
+                                | "entry"
+                                | "interrupt"
+                                | "naked"
+                                | "panic_handler"
+                                | "alloc"
+                                | "free"
+                                | "realloc"
+                                | "oom_handler"
+                        ) {
+                            self.exported_roots.push(f.name.clone());
                         }
                     }
                 }
@@ -467,8 +483,11 @@ pub(super) fn eliminate_dead_functions(opt: &mut CheckedProgram, cfg: &OptConfig
             include_contracts: cfg.runtime_contracts,
         };
 
-        // Seed from `main`, top-level `ConstDecl`s, and `ExternSpec` contracts.
+        // Seed from `main`, `#[export]` / runtime-hook functions, top-level `ConstDecl`s, and `ExternSpec` contracts.
         st.reachable_fns.insert("main".to_string());
+        for root in &collector.exported_roots {
+            st.reachable_fns.insert(root.clone());
+        }
         for c in &collector.consts {
             st.visit_type_expr(&c.ty);
             st.visit_expr(&c.value);

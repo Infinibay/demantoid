@@ -3383,3 +3383,194 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_shared_cdylib_build_std_net_symbol_isolation_and_c11_dlopen() {
+    let dir = std::env::temp_dir().join(format!(
+        "dm_shared_so_e2e_{}_{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let dm_src = dir.join("shared_api.dm");
+    std::fs::write(
+        &dm_src,
+        r##"
+module SharedApiTest
+
+import std.net as net
+
+def internal_helper(a: Int64, b: Int64) -> Int64
+  mut xs = Array[Int64].new
+  xs.push!(a)
+  xs.push!(b)
+  xs.push!(a + b)
+  s = "sum=#{xs[2]}"
+  xs[2] + s.size
+end
+
+#[export("dm_shared_compute")]
+pub def dm_shared_compute(a: Int64, b: Int64) -> Int64
+  internal_helper(a, b)
+end
+
+#[export("dm_shared_net_bind")]
+pub def dm_shared_net_bind -> Int64
+  match net.TcpListener.bind("127.0.0.1", 0)
+    when Ok(listener)
+      res = match listener.local_port
+        when Ok(p) then if p > 0 then 1 else -1 end
+        when Err(_) then -3
+      end
+      listener.close!
+      res
+    when Err(_)
+      -2
+  end
+end
+
+# Also define a CLI self-test `main` to verify `--shared` does NOT export `main`
+# and DFE does NOT drop `#[export]` symbols!
+def main -> Int64
+  0
+end
+"##,
+    )
+    .unwrap();
+
+    let so_explicit = dir.join("libshared_explicit.so");
+    let so_auto = dir.join("libshared_auto.so");
+
+    // 1. Explicit `--shared` at `-O3`
+    let out1 = run_dm(&[
+        "build",
+        "--shared",
+        "-O3",
+        "-o",
+        so_explicit.to_str().unwrap(),
+        dm_src.to_str().unwrap(),
+    ]);
+    assert_no_ice(&out1, "shared_explicit_o3");
+    assert!(
+        out1.status.success(),
+        "dm build --shared -O3 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. Auto-detected `.so` at `-O2`
+    let out2 = run_dm(&[
+        "build",
+        "-O2",
+        "-o",
+        so_auto.to_str().unwrap(),
+        dm_src.to_str().unwrap(),
+    ]);
+    assert_no_ice(&out2, "shared_auto_o2");
+    assert!(
+        out2.status.success(),
+        "dm build -o *.so failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 3. Verify symbol isolation via `nm -D --defined-only`: ONLY `#[export]` symbols visible!
+    for so_path in [&so_explicit, &so_auto] {
+        let nm = std::process::Command::new("nm")
+            .args(["-D", "--defined-only", "-g", "--format=posix"])
+            .arg(so_path)
+            .output()
+            .expect("run nm -D");
+        assert!(nm.status.success(), "nm -D failed on {}", so_path.display());
+        let syms: Vec<String> = String::from_utf8_lossy(&nm.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next().map(String::from))
+            .filter(|s| !s.starts_with('_')) // allow ELF standard _init/_fini/__bss_start if any
+            .collect();
+        assert_eq!(
+            syms,
+            vec![
+                "dm_shared_compute".to_string(),
+                "dm_shared_net_bind".to_string()
+            ],
+            "shared library {} leaked unexpected dynamic symbols: {:?}",
+            so_path.display(),
+            syms
+        );
+    }
+
+    // 4. Verify live `dlopen` + `dlsym` execution from a strict C11 harness!
+    let harness_c = dir.join("harness.c");
+    let harness_bin = dir.join("harness");
+    std::fs::write(
+        &harness_c,
+        r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef int64_t (*compute_fn)(int64_t, int64_t);
+typedef int64_t (*net_bind_fn)(void);
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        fprintf(stderr, "dlopen failed: %s\n", dlerror());
+        return 3;
+    }
+    compute_fn f_comp = (compute_fn)dlsym(h, "dm_shared_compute");
+    net_bind_fn f_net = (net_bind_fn)dlsym(h, "dm_shared_net_bind");
+    void *f_hidden = dlsym(h, "internal_helper");
+    void *f_main = dlsym(h, "main");
+    if (!f_comp || !f_net || f_hidden != NULL || f_main != NULL) {
+        fprintf(stderr, "symbol check failed: comp=%p net=%p hidden=%p main=%p\n",
+                (void*)f_comp, (void*)f_net, f_hidden, f_main);
+        return 4;
+    }
+    /* a=10, b=20 => sum=30, "sum=30".size == 6 => 36 */
+    int64_t r1 = f_comp(10, 20);
+    int64_t r2 = f_net();
+    printf("SHARED_OK:%lld:%lld\n", (long long)r1, (long long)r2);
+    dlclose(h);
+    return (r1 == 36 && r2 == 1) ? 0 : 5;
+}
+"#,
+    )
+    .unwrap();
+
+    let cc = std::process::Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg(&harness_c)
+        .arg("-ldl")
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("compile C11 harness");
+    assert!(
+        cc.status.success(),
+        "C11 harness compile failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    for so_path in [&so_explicit, &so_auto] {
+        let run = std::process::Command::new(&harness_bin)
+            .arg(so_path)
+            .output()
+            .expect("run C11 harness");
+        assert!(
+            run.status.success(),
+            "C11 dlopen harness failed on {}:\nstdout: {}\nstderr: {}",
+            so_path.display(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "SHARED_OK:36:1"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

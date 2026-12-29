@@ -393,6 +393,8 @@ pub struct LinkConfig {
     pub link_dirs: Vec<String>,
     pub auto_libs: Vec<String>,
     pub freestanding: bool,
+    pub shared: bool,
+    pub exported_syms: Vec<String>,
     pub linker_script: Option<PathBuf>,
     pub debug_info: bool,
 }
@@ -1386,11 +1388,28 @@ pub fn run_llvm_pipeline_with_options(
 
     let has_main = ir_defines_main(raw_ir);
     let has_unlinked_c_sources = c_sources_linked_in_ir.iter().any(|&linked| !linked);
+    let public_api_list: Option<String> = if link_cfg.shared {
+        if !link_cfg.exported_syms.is_empty() {
+            Some(link_cfg.exported_syms.join(","))
+        } else {
+            None
+        }
+    } else if has_main {
+        if link_cfg.exported_syms.is_empty() {
+            Some("main".to_string())
+        } else {
+            let mut list = vec!["main".to_string()];
+            list.extend(link_cfg.exported_syms.iter().cloned());
+            Some(list.join(","))
+        }
+    } else {
+        None
+    };
     let can_internalize = !link_cfg.freestanding
         && opt_cfg.target_spec().supports_native_host_link()
         && opt_cfg.lto != LtoMode::None
         && opt_cfg.level != OptLevel::O0
-        && has_main
+        && public_api_list.is_some()
         && !has_unlinked_c_sources;
 
     let selected_pipeline = build_opt_pipeline(opt_cfg.level, can_internalize).or_else(|| {
@@ -1417,7 +1436,9 @@ pub fn run_llvm_pipeline_with_options(
             }
         }
         if can_internalize && pass_pipeline.starts_with("internalize") {
-            opt_cmd.arg("-internalize-public-api-list=main");
+            if let Some(ref api_list) = public_api_list {
+                opt_cmd.arg(format!("-internalize-public-api-list={api_list}"));
+            }
         }
         for pgo_arg in pgo_opt_args(&pipeline_opts.pgo_mode, resolved_pgo_profile.as_deref()) {
             opt_cmd.arg(pgo_arg);
@@ -1495,9 +1516,15 @@ pub fn run_llvm_pipeline_with_options(
     // -------------------------------------------------------------------------
     // Stage 5: Architecture-Specific Machine Codegen (`llc`) & Linking (`clang`)
     // -------------------------------------------------------------------------
-    let backend_args = llc_args(opt_cfg, &cpu, mattr_arg.as_deref());
-
+    let mut backend_args = llc_args(opt_cfg, &cpu, mattr_arg.as_deref());
     let spec = opt_cfg.target_spec();
+    if link_cfg.shared
+        && !matches!(spec.os, TargetOs::Windows | TargetOs::Wasi)
+        && spec.arch != TargetArch::Wasm32
+        && !backend_args.iter().any(|a| a.starts_with("-relocation-model="))
+    {
+        backend_args.push("-relocation-model=pic".to_string());
+    }
 
     if let Some(asm_path) = emit.emit_asm {
         let mut llc_cmd = Command::new("llc");
@@ -1557,6 +1584,23 @@ pub fn run_llvm_pipeline_with_options(
             )?;
 
             let mut link_cmd = Command::new("ld.lld");
+            if link_cfg.shared {
+                link_cmd.arg("-shared");
+                if !link_cfg.exported_syms.is_empty()
+                    && matches!(spec.os, TargetOs::Linux | TargetOs::Freebsd)
+                {
+                    let ver_path = temps.make_temp("dm_exports", "ver");
+                    let mut script = String::from("{\n  global:\n");
+                    for sym in &link_cfg.exported_syms {
+                        script.push_str(&format!("    {sym};\n"));
+                    }
+                    script.push_str("  local:\n    *;\n};\n");
+                    std::fs::write(&ver_path, script).map_err(|e| {
+                        diag(format!("failed to write linker version script: {e}"))
+                    })?;
+                    link_cmd.arg(format!("--version-script={}", ver_path.display()));
+                }
+            }
             if let Some(ref script) = link_cfg.linker_script {
                 link_cmd.arg("-T").arg(script);
             }
@@ -1600,6 +1644,13 @@ pub fn run_llvm_pipeline_with_options(
 
         let mut link_cmd = Command::new("clang");
         link_cmd.arg(format!("--target={}", spec.triple()));
+        if link_cfg.shared {
+            if spec.os == TargetOs::Macos {
+                link_cmd.arg("-dynamiclib");
+            } else {
+                link_cmd.arg("-shared");
+            }
+        }
         if opt_cfg.level == OptLevel::O0 || link_cfg.debug_info {
             link_cmd.arg("-g");
         }
@@ -1607,12 +1658,30 @@ pub fn run_llvm_pipeline_with_options(
             link_cmd.arg("-fuse-ld=lld");
         }
         // Smart dead-stripping: only link referenced functions/data from user code, std/, and demantoid-rt.
-        let strip_all = opt_cfg.level.is_size() && !link_cfg.debug_info;
+        let strip_all = opt_cfg.level.is_size() && !link_cfg.debug_info && !link_cfg.shared;
         match spec.os {
             TargetOs::Linux | TargetOs::Freebsd => {
                 link_cmd.arg("-Wl,--gc-sections");
                 if has_lld() {
                     link_cmd.arg("-Wl,--icf=safe");
+                }
+                if link_cfg.shared {
+                    // Hide all symbols pulled from static archives (`libdemantoid_rt.a`, etc.)
+                    // and export ONLY `#[export(...)]` C-ABI symbols so the `.so` never clashes
+                    // with symbols in host applications (`vkcube`, Blender, DXVK, etc.).
+                    link_cmd.arg("-Wl,--exclude-libs,ALL");
+                    if !link_cfg.exported_syms.is_empty() {
+                        let ver_path = temps.make_temp("dm_exports", "ver");
+                        let mut script = String::from("{\n  global:\n");
+                        for sym in &link_cfg.exported_syms {
+                            script.push_str(&format!("    {sym};\n"));
+                        }
+                        script.push_str("  local:\n    *;\n};\n");
+                        std::fs::write(&ver_path, script).map_err(|e| {
+                            diag(format!("failed to write linker version script: {e}"))
+                        })?;
+                        link_cmd.arg(format!("-Wl,--version-script={}", ver_path.display()));
+                    }
                 }
                 if strip_all {
                     link_cmd.arg("-Wl,--strip-all");
@@ -1622,6 +1691,17 @@ pub fn run_llvm_pipeline_with_options(
             }
             TargetOs::Macos => {
                 link_cmd.arg("-Wl,-dead_strip");
+                if link_cfg.shared && !link_cfg.exported_syms.is_empty() {
+                    let exp_path = temps.make_temp("dm_exports", "exp");
+                    let mut list = String::new();
+                    for sym in &link_cfg.exported_syms {
+                        list.push_str(&format!("_{sym}\n"));
+                    }
+                    std::fs::write(&exp_path, list).map_err(|e| {
+                        diag(format!("failed to write macOS exported symbols list: {e}"))
+                    })?;
+                    link_cmd.arg("-Wl,-exported_symbols_list").arg(&exp_path);
+                }
                 if strip_all {
                     link_cmd.arg("-Wl,-S").arg("-Wl,-x");
                 } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
@@ -1633,6 +1713,9 @@ pub fn run_llvm_pipeline_with_options(
                     link_cmd.arg("-Wl,/OPT:REF");
                 } else {
                     link_cmd.arg("-Wl,--gc-sections");
+                    if link_cfg.shared {
+                        link_cmd.arg("-Wl,--exclude-libs,ALL");
+                    }
                     if strip_all {
                         link_cmd.arg("-Wl,--strip-all");
                     } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
@@ -1764,6 +1847,8 @@ mod tests {
             link_dirs: Vec::new(),
             auto_libs: Vec::new(),
             freestanding: false,
+            shared: false,
+            exported_syms: Vec::new(),
             linker_script: None,
             debug_info: false,
         }

@@ -49,6 +49,7 @@ pub struct CodegenOptions {
     pub link_dirs: Vec<String>,
     pub c_sources: Vec<PathBuf>,
     pub freestanding: bool,
+    pub shared: bool,
     pub linker_script: Option<PathBuf>,
     pub source_file: Option<PathBuf>,
 }
@@ -81,6 +82,7 @@ impl CodegenOptions {
             link_dirs: Vec::new(),
             c_sources: Vec::new(),
             freestanding: spec.is_bare_metal(),
+            shared: false,
             linker_script: None,
             source_file: None,
         }
@@ -132,11 +134,21 @@ pub fn emit_llvm_ir_with_stats(
     checked: &CheckedProgram,
     opts: &CodegenOptions,
 ) -> Result<(String, OptStats), Vec<Diagnostic>> {
+    let (ir, stats, _) = emit_llvm_ir_with_exports(checked, opts)?;
+    Ok((ir, stats))
+}
+
+fn emit_llvm_ir_with_exports(
+    checked: &CheckedProgram,
+    opts: &CodegenOptions,
+) -> Result<(String, OptStats, Vec<String>), Vec<Diagnostic>> {
     let opt_cfg = opts.to_opt_config();
     let (opt_checked, analysis, stats) = demantoid_opt::optimize_program(checked, &opt_cfg);
     let mut cg = LlvmCodegen::new(&opt_checked, opts.clone(), analysis, stats);
     let ir = cg.generate()?;
-    Ok((ir, cg.stats))
+    let mut exported_syms: Vec<String> = cg.exported_fn_syms.into_iter().collect();
+    exported_syms.sort();
+    Ok((ir, cg.stats, exported_syms))
 }
 
 pub fn compile_to_native_full(
@@ -145,7 +157,7 @@ pub fn compile_to_native_full(
     runtime_c_path: &Path,
     emit: &EmitTargets<'_>,
 ) -> Result<OptStats, Vec<Diagnostic>> {
-    let (raw_ir, mut stats) = emit_llvm_ir_with_stats(checked, opts)?;
+    let (raw_ir, mut stats, exported_syms) = emit_llvm_ir_with_exports(checked, opts)?;
 
     let cfg_ctx = opts
         .target_spec()
@@ -167,6 +179,8 @@ pub fn compile_to_native_full(
         link_dirs: opts.link_dirs.clone(),
         auto_libs,
         freestanding: is_freestanding,
+        shared: opts.shared,
+        exported_syms,
         linker_script: opts.linker_script.clone(),
         debug_info: opts.debug_info,
     };
@@ -613,8 +627,12 @@ impl LlvmCodegen {
             self.emit_fn_decl(&fdecl, owner.as_deref(), Some(&mono_name), &subst)?;
         }
 
-        // Emit C `main(argc, argv)` wrapper if Demantoid defines `def main` (hosted mode only)
-        if !self.freestanding {
+        // Emit C `main(argc, argv)` wrapper if Demantoid defines `def main` (hosted executable mode only;
+        // shared libraries never export a `main` symbol even if the source also defines a CLI self-test `main`).
+        if self.freestanding {
+            self.emit_freestanding_builtins();
+            self.emit_freestanding_hooks();
+        } else if !self.opts.shared {
             if let Some(main_meta) = self.fn_metas.get("main").cloned() {
             let main_dbg_sp = if self.opts.debug_info {
                 Some(self.create_di_subprogram("main", "main", 1))
@@ -713,9 +731,6 @@ impl LlvmCodegen {
             }
             writeln!(self.body_ir, "}}").unwrap();
             }
-        } else {
-            self.emit_freestanding_builtins();
-            self.emit_freestanding_hooks();
         }
 
         if !self.errors.is_empty() {

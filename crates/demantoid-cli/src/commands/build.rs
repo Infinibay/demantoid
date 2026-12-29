@@ -20,6 +20,7 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
     let mut cfg_bench_name: Option<String> = None;
     let mut verified_gate = false;
     let mut freestanding_flag = false;
+    let mut shared_flag = false;
     let mut linker_script: Option<PathBuf> = None;
     let mut opt_overrides = OptOverrides::default();
     let mut link_libs: Vec<String> = Vec::new();
@@ -85,6 +86,10 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
             }
             "--freestanding" => {
                 freestanding_flag = true;
+                i += 1;
+            }
+            "--shared" => {
+                shared_flag = true;
                 i += 1;
             }
             "--linker-script" | "-T" if i + 1 < args.len() => {
@@ -238,6 +243,15 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
         }
     }
 
+    let is_shared = shared_flag
+        || output.as_ref().is_some_and(|p| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            name.ends_with(".so")
+                || name.contains(".so.")
+                || name.ends_with(".dylib")
+                || name.ends_with(".dll")
+        });
+
     let out_path = output.unwrap_or_else(|| {
         if let Some(ref asm) = opt_overrides.emit_asm {
             return asm.clone();
@@ -246,7 +260,13 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("a.out");
-        if is_freestanding {
+        if is_shared {
+            match target.os {
+                TargetOs::Windows => PathBuf::from(format!("{stem}.dll")),
+                TargetOs::Macos => PathBuf::from(format!("lib{stem}.dylib")),
+                _ => PathBuf::from(format!("lib{stem}.so")),
+            }
+        } else if is_freestanding {
             if linker_script.is_some() {
                 PathBuf::from(format!("{stem}.elf"))
             } else {
@@ -272,6 +292,7 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
         c_sources,
     );
     opts.freestanding = is_freestanding;
+    opts.shared = is_shared;
     opts.linker_script = linker_script;
     opts.source_file = Some(PathBuf::from(&path));
     let emit = opt_overrides.emit_targets(&out_path);
