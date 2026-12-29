@@ -3237,3 +3237,73 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_ffi_indirect_call_cli_check_and_run() {
+    let dir = std::env::temp_dir().join(format!(
+        "dm_ffi_call_cli_{}_{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // Positive: live libc dlsym + Ffi.call[Size] & Ffi.call[Int32]
+    let good = dir.join("good_ffi_call.dm");
+    std::fs::write(
+        &good,
+        r##"
+module GoodFfiCall
+
+extern_spec("dl")
+  def dlopen(filename: RawPtr, flags: Int32) -> RawPtr as "dlopen"
+  def dlsym(handle: RawPtr, sym: CStr) -> RawPtr as "dlsym"
+end
+
+def main -> Int64
+  trusted(reason: "cli dlsym + Ffi.call test") do
+    h = dl.dlopen(Ffi.null, 1_i32)
+    fp_len = dl.dlsym(h, "strlen".to_string.as_cstr)
+    fp_abs = dl.dlsym(h, "abs".to_string.as_cstr)
+    n = Ffi.call[Size](fp_len, "helios".to_string.as_cstr)
+    a = Ffi.call[Int32](fp_abs, -77_i32)
+    puts "#{n},#{a}"
+  end
+  0
+end
+"##,
+    )
+    .unwrap();
+    let out_ok = run_dm(&["run", good.to_str().unwrap()]);
+    assert_no_ice(&out_ok, "cli_ffi_call_run");
+    assert!(
+        out_ok.status.success(),
+        "good_ffi_call failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_ok.stdout).trim(), "6,77");
+
+    // Negative: outside trusted -> F0001
+    let bad = dir.join("bad_ffi_call.dm");
+    std::fs::write(
+        &bad,
+        r##"
+module BadFfiCall
+def main -> Int64
+  _ = Ffi.call[Int32](Ffi.null, 1_i32)
+  0
+end
+"##,
+    )
+    .unwrap();
+    let out_bad = run_dm(&["check", bad.to_str().unwrap()]);
+    assert_no_ice(&out_bad, "cli_ffi_call_bad");
+    assert!(!out_bad.status.success());
+    let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        stderr_bad.contains("F0001") && stderr_bad.contains("trusted"),
+        "expected F0001 trusted error, got:\n{stderr_bad}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

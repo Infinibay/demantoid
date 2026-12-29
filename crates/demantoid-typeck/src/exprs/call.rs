@@ -24,6 +24,11 @@ impl Checker {
         {
             return res;
         }
+        if let Some(res) =
+            self.try_check_ffi_indirect_call(callee, type_args, args, block, span, env, ctx)
+        {
+            return res;
+        }
         // MVS Rule 3: Exclusive mutability — check no two `mut` args alias the same root
         // (variable or `@field`), no root is both `mut` and borrowed/taken in the same call,
         // and no method receiver aliases a `mut`/`take` argument.
@@ -1997,6 +2002,194 @@ impl Checker {
 
         Self::propagate_moves(env, &inner);
         Self::propagate_unnarrowings(env, &inner);
+    }
+
+    fn is_c_abi_scalar(ty: &Ty) -> bool {
+        matches!(
+            ty.base_ty(),
+            Ty::Bool
+                | Ty::Char
+                | Ty::Int8
+                | Ty::Int16
+                | Ty::Int32
+                | Ty::Int64
+                | Ty::Int128
+                | Ty::UInt8
+                | Ty::UInt16
+                | Ty::UInt32
+                | Ty::UInt64
+                | Ty::UInt128
+                | Ty::Float32
+                | Ty::Float64
+                | Ty::RawPtr
+                | Ty::CStr
+                | Ty::Unknown
+                | Ty::TypeParam(_)
+        )
+    }
+
+    fn is_c_abi_ret(ty: &Ty) -> bool {
+        matches!(ty.base_ty(), Ty::Unit) || Self::is_c_abi_scalar(ty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_check_ffi_indirect_call(
+        &mut self,
+        callee: &Expr,
+        type_args: &[TypeArg],
+        args: &[Arg],
+        block: &Option<Block>,
+        span: Span,
+        env: &mut HashMap<String, VarInfo>,
+        ctx: &FnCtx,
+    ) -> Option<(Ty, Origin)> {
+        let ExprKind::FieldAccess {
+            base,
+            field,
+            safe_nav: false,
+        } = &callee.kind
+        else {
+            return None;
+        };
+        let ExprKind::Ident(bname) = &base.kind else {
+            return None;
+        };
+        if bname != "Ffi" || field != "call" || env.contains_key("Ffi") {
+            return None;
+        }
+
+        if !ctx.in_trusted {
+            self.errors.push(
+                Diagnostic::new(
+                    "indirect C FFI call `Ffi.call` requires a `trusted(reason: \"...\")` block or `trusted def`",
+                    span,
+                )
+                .with_code("F0001")
+                .with_label("indirect function-pointer call requires a `trusted` context")
+                .with_help(
+                    "wrap this call in `trusted(reason: \"...\") do ... end` so `dm audit` can track it",
+                ),
+            );
+        }
+
+        if block.is_some() {
+            self.errors.push(
+                Diagnostic::new("`Ffi.call` does not accept a trailing block", span)
+                    .with_code("T0004")
+                    .with_label("unexpected block on `Ffi.call`"),
+            );
+        }
+
+        let ret_ty = if type_args.len() != 1 {
+            self.errors.push(
+                Diagnostic::new(
+                    format!(
+                        "`Ffi.call` requires exactly 1 return type argument (`Ffi.call[Ret](fp, ...)`), found {}",
+                        type_args.len()
+                    ),
+                    span,
+                )
+                .with_code("T0004")
+                .with_label("specify the C return type in `[...]`")
+                .with_help(
+                    "example: `Ffi.call[UInt32](fn_ptr, arg0, arg1)` or `Ffi.call[Unit](fn_ptr)`",
+                ),
+            );
+            Ty::Unknown
+        } else {
+            match &type_args[0] {
+                TypeArg::Type(t) => {
+                    let resolved = self.resolve_type(t);
+                    if !Self::is_c_abi_ret(&resolved) {
+                        let rs = resolved.display_name();
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`Ffi.call` return type `{rs}` is not a valid C-ABI scalar or `Unit`"
+                                ),
+                                span,
+                            )
+                            .with_code("F0005")
+                            .with_label(format!("unsupported C return type `{rs}`"))
+                            .with_help(
+                                "use `Unit`, `RawPtr`, `CStr`, `Bool`, `Float32`/`Float64`, or a fixed-width integer (`Int32`, `UInt32`, `Int64`, `UInt64`, `Size`, ...)",
+                            ),
+                        );
+                    }
+                    resolved
+                }
+                TypeArg::ConstExpr(_) => {
+                    self.errors.push(
+                        Diagnostic::new(
+                            "`Ffi.call` expects a return type argument, not a constant expression",
+                            span,
+                        )
+                        .with_code("T0004")
+                        .with_label("expected a type like `UInt32`, `Int32`, `RawPtr`, or `Unit`"),
+                    );
+                    Ty::Unknown
+                }
+            }
+        };
+
+        if args.is_empty() {
+            self.errors.push(
+                Diagnostic::new(
+                    "`Ffi.call` requires at least 1 argument: the `RawPtr` C function pointer",
+                    span,
+                )
+                .with_code("T0004")
+                .with_label("missing function pointer argument")
+                .with_help(
+                    "pass a `RawPtr` from `dlsym` / vtable as the first argument: `Ffi.call[Ret](fp, ...)`",
+                ),
+            );
+            return Some((ret_ty, Origin::StaticLit));
+        }
+
+        for (i, arg) in args.iter().enumerate() {
+            if arg.name.is_some() {
+                self.errors.push(
+                    Diagnostic::new("`Ffi.call` only accepts positional arguments", arg.span)
+                        .with_code("T0004")
+                        .with_label("unexpected named argument in C ABI call"),
+                );
+            }
+            let (aty, _) = self.check_expr(&arg.value, env, ctx);
+            if i == 0 {
+                if !matches!(aty.base_ty(), Ty::RawPtr | Ty::Unknown | Ty::TypeParam(_)) {
+                    let as_s = aty.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "first argument to `Ffi.call` must be a `RawPtr` function pointer, found `{as_s}`"
+                            ),
+                            arg.span,
+                        )
+                        .with_code("T0001")
+                        .with_label(format!("expected `RawPtr`, found `{as_s}`"))
+                        .with_help("obtain a function pointer via `dlsym` or `ffi.u64_to_ptr(...)`"),
+                    );
+                }
+            } else if !Self::is_c_abi_scalar(&aty) {
+                let as_s = aty.display_name();
+                self.errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "argument {i} of `Ffi.call` has non-C-ABI type `{as_s}`"
+                        ),
+                        arg.span,
+                    )
+                    .with_code("F0005")
+                    .with_label(format!("cannot pass `{as_s}` directly across C ABI"))
+                    .with_help(
+                        "pass a C scalar (`Int32`, `UInt32`, `UInt64`, `Float32`, `Float64`, `Bool`), `RawPtr` (via `.as_ptr` / `Mem.addr_of(...)`), or `CStr` (via `.as_cstr`)",
+                    ),
+                );
+            }
+        }
+
+        Some((ret_ty, Origin::StaticLit))
     }
 
     pub(crate) fn builtin_sig(name: &str, params: Vec<(&str, Ty)>, ret: Ty) -> FnSig {

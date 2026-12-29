@@ -891,7 +891,7 @@ impl LlvmCodegen {
                     "Simd" => return self.emit_simd_call(field, args, fctx),
                     "Clock" => return self.emit_clock_call(field, args, fctx),
                     "Env" => return self.emit_env_call(field, args, fctx),
-                    "Ffi" => return self.emit_ffi_call(field, args, fctx),
+                    "Ffi" => return self.emit_ffi_call(field, type_args, args, fctx),
                     "Target" => return self.emit_target_call(field),
                     "Mem" => return self.emit_mem_call(field, type_args, args, fctx),
                     "Atomic" => return self.emit_atomic_call(field, args, fctx),

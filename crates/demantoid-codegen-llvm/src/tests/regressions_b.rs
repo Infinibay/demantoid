@@ -2077,6 +2077,172 @@ end
     }
 }
 
+#[test]
+fn ffi_indirect_call_dlsym_and_11_arg_c_abi_e2e_o0_and_o3() {
+    // Write a tiny temp C test library (compiler test harness only!) exporting C functions
+    // with 0, 1, 2, 7 (NVENC nvEncGetEncodePresetConfigEx ABI), 11 (CUDA cuLaunchKernel ABI),
+    // void, bool, and float64 signatures, plus getter functions returning raw function pointers
+    // (simulating dlsym / C vtable slots) — invoked 100% via native `Ffi.call[Ret](fp, ...)`.
+    let c_path = std::env::temp_dir().join(format!(
+        "dm_ffi_indirect_test_{}_{}.c",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(
+        &c_path,
+        r#"#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+
+static uint32_t g_void_accum = 0;
+
+static uint32_t c_zero_arg(void) { return 0xCAFE0001u; }
+
+static void c_void_add(uint32_t *dst, uint32_t delta, bool flip, double scale) {
+    uint32_t v = (uint32_t)(delta * scale);
+    if (flip) v ^= 0xFFu;
+    *dst += v;
+    g_void_accum += v;
+}
+
+static uint32_t c_nvenc_7arg(
+    void *enc, uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, uint32_t tuning, uint32_t *out
+) {
+    if (!enc || !out) return 1u;
+    *out = (uint32_t)((g0 ^ g1 ^ g2 ^ g3) & 0xFFFFu) + tuning;
+    return 0u;
+}
+
+static uint32_t c_cuda_11arg(
+    void *fn,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t bx, uint32_t by, uint32_t bz,
+    uint32_t shared_mem,
+    void *stream, void *params, void *extra
+) {
+    if (!fn || !params) return 99u;
+    uint32_t *p = (uint32_t *)params;
+    *p = gx * 1000u + gy * 100u + gz * 10u + bx + by + bz + shared_mem
+         + (stream ? 1u : 0u) + (extra ? 2u : 0u);
+    return 0u;
+}
+
+void *dm_test_get_vtable_fn(int32_t slot) {
+    switch (slot) {
+        case 0: return (void *)&c_zero_arg;
+        case 1: return (void *)&c_void_add;
+        case 2: return (void *)&c_nvenc_7arg;
+        case 3: return (void *)&c_cuda_11arg;
+        default: return NULL;
+    }
+}
+"#,
+    )
+    .expect("write temp C harness");
+
+    let src = r##"module FfiIndirectE2E
+
+extern_spec("dl")
+  def dlopen(filename: RawPtr, flags: Int32) -> RawPtr as "dlopen"
+  def dlsym(handle: RawPtr, sym: CStr) -> RawPtr as "dlsym"
+end
+
+extern_spec("test_vtable")
+  def get_vtable_fn(slot: Int32) -> RawPtr as "dm_test_get_vtable_fn"
+end
+
+def main -> Int64
+  trusted(reason: "verify native Ffi.call indirect C-ABI dispatch") do
+    # 1. Live libc `dlsym` calls (`strlen` & `abs`)
+    h = dl.dlopen(Ffi.null, 1_i32)
+    assert !Ffi.null?(h)
+    fp_strlen = dl.dlsym(h, "strlen".to_string.as_cstr)
+    fp_abs = dl.dlsym(h, "abs".to_string.as_cstr)
+    assert !Ffi.null?(fp_strlen) && !Ffi.null?(fp_abs)
+    slen = Ffi.call[Size](fp_strlen, "demantoid".to_string.as_cstr)
+    aval = Ffi.call[Int32](fp_abs, -42_i32)
+    assert slen == 9_u64
+    assert aval == 42_i32
+
+    # 2. 0-arg vtable slot -> UInt32
+    fp0 = test_vtable.get_vtable_fn(0_i32)
+    r0 = Ffi.call[UInt32](fp0)
+    assert r0 == 0xCAFE0001_u32
+
+    # 3. Void (`Unit`) + Bool + Float64 vtable slot
+    fp1 = test_vtable.get_vtable_fn(1_i32)
+    mut acc: UInt32 = 10_u32
+    Ffi.call[Unit](fp1, Mem.addr_of(mut acc), 20_u32, false, 2.0)
+    assert acc == 50_u32
+
+    # 4. 7-arg NVENC `nvEncGetEncodePresetConfigEx`-shaped vtable call (register + stack spill!)
+    fp2 = test_vtable.get_vtable_fn(2_i32)
+    mut out7: UInt32 = 0_u32
+    rc7 = Ffi.call[UInt32](
+      fp2,
+      Mem.addr_of(mut acc),
+      0x1001_u64, 0x0002_u64, 0x0004_u64, 0x0008_u64,
+      7_u32,
+      Mem.addr_of(mut out7)
+    )
+    assert rc7 == 0_u32
+    assert out7 == (0x100F_u32 + 7_u32)
+
+    # 5. 11-arg CUDA `cuLaunchKernel`-shaped vtable call (6 reg + 5 stack args!)
+    fp3 = test_vtable.get_vtable_fn(3_i32)
+    mut out11: UInt32 = 0_u32
+    rc11 = Ffi.call[UInt32](
+      fp3,
+      fp0,
+      2_u32, 3_u32, 4_u32,
+      16_u32, 8_u32, 2_u32,
+      128_u32,
+      Ffi.null,
+      Mem.addr_of(mut out11),
+      fp1
+    )
+    assert rc11 == 0_u32
+    # 2*1000 + 3*100 + 4*10 + 16 + 8 + 2 + 128 + 0 + 2 = 2496
+    assert out11 == 2496_u32
+    puts "FFI_CALL_OK:#{slen}:#{aval}:#{acc}:#{out7}:#{out11}"
+  end
+  0
+end
+"##;
+
+    let checked = check_str(src).expect("Ffi.call E2E must typecheck");
+    let rt_path = resolve_rust_runtime_lib(Some(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    ))
+    .expect("demantoid-rt staticlib");
+
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let mut opts = CodegenOptions::for_level(level, TargetArch::X86_64);
+        opts.c_sources.push(c_path.clone());
+        let bin_path = std::env::temp_dir().join(format!(
+            "dm_ffi_indirect_bin_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        compile_to_native(&checked, &opts, &rt_path, &bin_path, None, None)
+            .unwrap_or_else(|e| panic!("native compile failed at {level:?}: {e:?}"));
+        let run = Command::new(&bin_path).output().expect("run binary");
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(
+            run.status.success(),
+            "binary failed at {level:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "FFI_CALL_OK:9:42:50:4118:2496",
+            "wrong output at {level:?}"
+        );
+    }
+    let _ = std::fs::remove_file(&c_path);
+}
+
 
 
 

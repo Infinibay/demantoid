@@ -343,7 +343,35 @@ impl LlvmCodegen {
         }
     }
 
-    pub(crate) fn emit_ffi_call(&mut self, method: &str, args: &[Arg], fctx: &mut FnEmitCtx) -> Val {
+    fn is_ffi_call_c_ret_ty(ty: &CgTy) -> bool {
+        matches!(
+            ty,
+            CgTy::Void
+                | CgTy::I1
+                | CgTy::Char
+                | CgTy::I8
+                | CgTy::I16
+                | CgTy::I32
+                | CgTy::I64
+                | CgTy::I128
+                | CgTy::U8
+                | CgTy::U16
+                | CgTy::U32
+                | CgTy::U64
+                | CgTy::U128
+                | CgTy::F32
+                | CgTy::F64
+                | CgTy::RawPtr
+        )
+    }
+
+    pub(crate) fn emit_ffi_call(
+        &mut self,
+        method: &str,
+        type_args: &[TypeArg],
+        args: &[Arg],
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
         let sz = self.opts.target.size_ty();
         match method {
             "null" => Val {
@@ -472,10 +500,142 @@ impl LlvmCodegen {
                     ty: CgTy::Void,
                 }
             }
-            _ => Val {
-                reg: "null".to_string(),
-                ty: CgTy::RawPtr,
-            },
+            "call" => {
+                if args.is_empty() {
+                    self.errors.push(
+                        Diagnostic::new(
+                            "codegen error: `Ffi.call` requires a `RawPtr` function pointer as its first argument",
+                            Span::default(),
+                        )
+                        .with_code("C0002"),
+                    );
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::I64,
+                    };
+                }
+                let ret_ty = match type_args.first() {
+                    Some(TypeArg::Type(te)) => self.lower_type(te, &fctx.subst),
+                    _ => {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "codegen error: `Ffi.call[Ret](fp, ...)` requires a return type argument `[Ret]`",
+                                Span::default(),
+                            )
+                            .with_code("C0002"),
+                        );
+                        return Val {
+                            reg: "0".to_string(),
+                            ty: CgTy::I64,
+                        };
+                    }
+                };
+                if !Self::is_ffi_call_c_ret_ty(&ret_ty) {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "codegen error: `Ffi.call` unsupported C return type `{ret_ty:?}`"
+                            ),
+                            Span::default(),
+                        )
+                        .with_code("C0002"),
+                    );
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::I64,
+                    };
+                }
+                let prev_exp = fctx.expected_ty.take();
+                let fp_raw = self.emit_expr(&args[0].value, fctx);
+                let fp = self.coerce_val(fp_raw, &CgTy::RawPtr);
+                let mut call_parts = Vec::with_capacity(args.len().saturating_sub(1));
+                for a in &args[1..] {
+                    let av = self.emit_expr(&a.value, fctx);
+                    match av.ty {
+                        CgTy::RawPtr => {
+                            call_parts.push(format!("ptr {}", av.reg));
+                        }
+                        CgTy::I1 => {
+                            call_parts.push(format!("i1 zeroext {}", av.reg));
+                        }
+                        CgTy::I8
+                        | CgTy::I16
+                        | CgTy::I32
+                        | CgTy::I64
+                        | CgTy::I128
+                        | CgTy::U8
+                        | CgTy::U16
+                        | CgTy::U32
+                        | CgTy::U64
+                        | CgTy::U128
+                        | CgTy::F32
+                        | CgTy::F64
+                        | CgTy::Char => {
+                            call_parts
+                                .push(format!("{} {}", av.ty.llvm_name(self.opts.target), av.reg));
+                        }
+                        other => {
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "codegen error: `Ffi.call` argument has non-C-ABI type `{other:?}`"
+                                    ),
+                                    a.span,
+                                )
+                                .with_code("C0002"),
+                            );
+                        }
+                    }
+                }
+                fctx.expected_ty = prev_exp;
+                let args_str = call_parts.join(", ");
+                match ret_ty {
+                    CgTy::Void => {
+                        writeln!(self.body_ir, "  call void {}({args_str})", fp.reg).unwrap();
+                        Val {
+                            reg: "0".to_string(),
+                            ty: CgTy::Void,
+                        }
+                    }
+                    CgTy::I1 => {
+                        let t = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {t} = call zeroext i1 {}({args_str})",
+                            fp.reg
+                        )
+                        .unwrap();
+                        Val {
+                            reg: t,
+                            ty: CgTy::I1,
+                        }
+                    }
+                    _ => {
+                        let ret_ll = ret_ty.llvm_name(self.opts.target);
+                        let t = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {t} = call {ret_ll} {}({args_str})",
+                            fp.reg
+                        )
+                        .unwrap();
+                        Val { reg: t, ty: ret_ty }
+                    }
+                }
+            }
+            _ => {
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("codegen error: unknown `Ffi.{method}` intrinsic"),
+                        Span::default(),
+                    )
+                    .with_code("C0002"),
+                );
+                Val {
+                    reg: "0".to_string(),
+                    ty: CgTy::I64,
+                }
+            }
         }
     }
 

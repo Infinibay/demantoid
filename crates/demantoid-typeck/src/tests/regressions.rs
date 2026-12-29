@@ -3059,3 +3059,83 @@ end
 "#;
     check_str(good_src).expect("direct pop!, if Some on Option, and if Err on Result must pass");
 }
+
+#[test]
+fn ffi_indirect_call_typeck_positive_and_negative() {
+    // Positive: 0, 1, 2, 7, 11 args + Unit/scalar/RawPtr returns + no_alloc module
+    let ok_src = r#"
+module FfiIndirectOk
+no_alloc
+
+def invoke_all(fp0: RawPtr, fp2: RawPtr, fp7: RawPtr, fp11: RawPtr, fp_void: RawPtr, p: RawPtr) -> UInt32
+  trusted(reason: "dynamic dlsym / vtable C-ABI calls") do
+    r0: UInt32 = Ffi.call[UInt32](fp0)
+    r2: Int32 = Ffi.call[Int32](fp2, p, 42_i32)
+    r7: UInt32 = Ffi.call[UInt32](fp7, p, 1_u64, 2_u64, 3_u64, 4_u64, 5_u32, p)
+    r11: UInt32 = Ffi.call[UInt32](fp11, p, 1_u32, 1_u32, 1_u32, 64_u32, 1_u32, 1_u32, 0_u32, p, p, p)
+    Ffi.call[Unit](fp_void, p, true, 1.5_f32, 2.5_f64)
+    r0 + r2.to_u32 + r7 + r11
+  end
+end
+"#;
+    check_str(ok_src).expect("Ffi.call[Ret](fp, ...) must typecheck across arities and no_alloc");
+
+    // Negative 1: outside `trusted(...)` -> F0001
+    let bad_untrusted = r#"
+module FfiUntrusted
+def bad(fp: RawPtr) -> UInt32
+  Ffi.call[UInt32](fp)
+end
+"#;
+    let errs = check_str(bad_untrusted).expect_err("Ffi.call outside trusted MUST fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("F0001")),
+        "expected F0001, got: {errs:?}"
+    );
+
+    // Negative 2: missing return type arg `[Ret]` -> T0004
+    let bad_no_ret = r#"
+module FfiNoRet
+def bad(fp: RawPtr) -> Int64
+  trusted(reason: "test") do
+    _ = Ffi.call(fp, 1_i32)
+  end
+  0
+end
+"#;
+    let errs = check_str(bad_no_ret).expect_err("Ffi.call without [Ret] MUST fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0004")),
+        "expected T0004, got: {errs:?}"
+    );
+
+    // Negative 3: non-RawPtr function pointer -> T0001
+    let bad_fp_ty = r#"
+module FfiBadFp
+def bad -> UInt32
+  trusted(reason: "test") do
+    Ffi.call[UInt32](123_u64)
+  end
+end
+"#;
+    let errs = check_str(bad_fp_ty).expect_err("Ffi.call with UInt64 fp MUST fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0001")),
+        "expected T0001, got: {errs:?}"
+    );
+
+    // Negative 4: non-C-ABI return type & non-C-ABI arg -> F0005
+    let bad_abi = r#"
+module FfiBadAbi
+def bad(fp: RawPtr, s: String) -> String
+  trusted(reason: "test") do
+    Ffi.call[String](fp, s)
+  end
+end
+"#;
+    let errs = check_str(bad_abi).expect_err("Ffi.call with String ret/arg MUST fail");
+    assert!(
+        errs.iter().filter(|e| e.code.as_deref() == Some("F0005")).count() >= 2,
+        "expected F0005 for both return type and arg, got: {errs:?}"
+    );
+}
