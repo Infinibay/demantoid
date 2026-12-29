@@ -16,6 +16,7 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut lock_specs: Option<PathBuf> = None;
     let mut check_lock: Option<PathBuf> = None;
     let mut suggest = false;
+    let mut audit_specs = false;
     let mut target_spec = TargetSpec::host();
     let mut os_override: Option<TargetOs> = None;
     let mut cfg_test = false;
@@ -39,6 +40,11 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
         if args[i] == "--suggest" {
             suggest = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--audit-specs" {
+            audit_specs = true;
             i += 1;
             continue;
         }
@@ -188,6 +194,7 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         emit_cert_dir,
         run_verifier: true,
         suggest,
+        audit_specs,
     };
 
     match verify_program(&checked, &opts) {
@@ -208,6 +215,15 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
                 if outcome.verified { "PASS" } else { "NONE" },
                 outcome.audit.entries.len()
             );
+            if let Some(ref sa) = outcome.spec_audit {
+                print!("{}", sa.format_text());
+                if sa.has_vacuous() {
+                    eprintln!(
+                        "error[V0016]: `dm verify --audit-specs` detected vacuous (unsatisfiable) `requires` preconditions"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(diags) => {

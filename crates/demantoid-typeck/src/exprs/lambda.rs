@@ -134,6 +134,7 @@ impl Checker {
             in_loop: false,
             uses_clause: None,
             in_trusted: outer_ctx.in_trusted,
+            in_locked_block: outer_ctx.in_locked_block,
         };
 
         let inferred_ret = if let Some(stmts) = block_body {

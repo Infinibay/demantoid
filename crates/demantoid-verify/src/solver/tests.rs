@@ -7,6 +7,7 @@ fn empty_module() -> VirModule {
         name: "Test".to_string(),
         functions: HashMap::new(),
         obligations: Vec::new(),
+        spec_profiles: Vec::new(),
     }
 }
 

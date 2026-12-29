@@ -610,6 +610,9 @@ fn format_struct_hover_markdown(st: &StructDecl, source: &str, owner: Option<&st
     if st.is_pub {
         code.push_str("pub ");
     }
+    if st.is_linear {
+        code.push_str("linear ");
+    }
     if st.is_view {
         code.push_str("view ");
     }
@@ -1804,7 +1807,9 @@ fn collect_item_completions(
             }
             ItemKind::Struct(st) => {
                 if st.name.starts_with(prefix) && seen.insert(st.name.clone()) {
-                    let detail = if st.is_view {
+                    let detail = if st.is_linear {
+                        format!("linear view struct {}", st.name)
+                    } else if st.is_view {
                         format!("view struct {}", st.name)
                     } else {
                         format!("struct {}", st.name)

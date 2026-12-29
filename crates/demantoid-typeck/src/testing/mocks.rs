@@ -234,6 +234,7 @@ impl Checker {
                 StructInfo {
                     name: mock_struct_name.clone(),
                     is_view: false,
+                    is_linear: false,
                     is_packed: false,
                     fields: vec![("__dm_mock_id".to_string(), Ty::UInt64, span)],
                     field_map,
@@ -746,6 +747,7 @@ impl Checker {
                                     uses_clause: None,
                                     in_loop: false,
                                     in_trusted: ctx.in_trusted,
+                                    in_locked_block: ctx.in_locked_block,
                                 };
                                 let got_ret = self.check_block_value(
                                     &blk.body,
@@ -1092,6 +1094,7 @@ impl Checker {
                     uses_clause: None,
                     in_loop: false,
                     in_trusted: ctx.in_trusted,
+                    in_locked_block: ctx.in_locked_block,
                 };
                 let rty = self.check_block_value(&blk.body, Some(&Ty::Bool), &mut blk_env, &blk_ctx);
                 if !matches!(rty, Ty::Bool | Ty::Unknown) {

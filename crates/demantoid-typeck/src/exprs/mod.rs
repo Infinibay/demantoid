@@ -3,7 +3,7 @@ mod field_access;
 mod helpers;
 mod lambda;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use demantoid_ast::*;
 
@@ -337,7 +337,7 @@ impl Checker {
                 {
                     if sig.params.is_empty() {
                         self.check_trusted_call_requirement(&sig, expr.span, ctx);
-                        (sig.ret.clone(), Origin::StaticLit)
+                        (sig.effective_ret(), Origin::StaticLit)
                     } else {
                         (
                             Ty::Fn {
@@ -369,7 +369,7 @@ impl Checker {
                 {
                     if sig.params.is_empty() {
                         self.check_trusted_call_requirement(&sig, expr.span, ctx);
-                        (sig.ret.clone(), Origin::StaticLit)
+                        (sig.effective_ret(), Origin::StaticLit)
                     } else {
                         (
                             Ty::Fn {
@@ -1321,6 +1321,9 @@ impl Checker {
                 elsifs,
                 else_branch,
             } => {
+                let before_env = env.clone();
+                let outer_keys: HashSet<String> = before_env.keys().cloned().collect();
+                let mut completed_branch_envs: Vec<HashMap<String, VarInfo>> = Vec::new();
                 let mut then_env;
                 let mut fallthrough_env = env.clone();
                 match cond.as_ref() {
@@ -1373,6 +1376,10 @@ impl Checker {
                     self.check_stmt(s, &mut then_env, ctx, false);
                 }
                 if !Self::stmts_always_return(then_branch) {
+                    if !then_diverges {
+                        self.check_unconsumed_linears(&then_env, Some(&outer_keys), expr.span);
+                        completed_branch_envs.push(then_env.clone());
+                    }
                     Self::propagate_unnarrowings(env, &then_env);
                     Self::propagate_moves(env, &then_env);
                 }
@@ -1447,6 +1454,10 @@ impl Checker {
                         self.check_stmt(s, &mut e_env, ctx, false);
                     }
                     if !Self::stmts_always_return(b) {
+                        if !b_diverges {
+                            self.check_unconsumed_linears(&e_env, Some(&outer_keys), expr.span);
+                            completed_branch_envs.push(e_env.clone());
+                        }
                         Self::propagate_unnarrowings(env, &e_env);
                         Self::propagate_moves(env, &e_env);
                     }
@@ -1495,9 +1506,20 @@ impl Checker {
                         self.check_stmt(s, &mut e_env, ctx, false);
                     }
                     if !Self::stmts_always_return(eb) {
+                        if !eb_diverges {
+                            self.check_unconsumed_linears(&e_env, Some(&outer_keys), expr.span);
+                            completed_branch_envs.push(e_env.clone());
+                        }
                         Self::propagate_unnarrowings(env, &e_env);
                         Self::propagate_moves(env, &e_env);
                     }
+                } else {
+                    completed_branch_envs.push(fallthrough_env);
+                }
+                {
+                    let refs: Vec<&HashMap<String, VarInfo>> =
+                        completed_branch_envs.iter().collect();
+                    self.check_linear_branch_agreement(&before_env, &refs, expr.span);
                 }
                 if all_diverge {
                     (Ty::Unknown, Origin::StaticLit)
@@ -1510,6 +1532,9 @@ impl Checker {
             ExprKind::Match { scrutinee, arms } => {
                 let (sty, sorig) = self.check_expr(scrutinee, env, ctx);
                 self.check_match_exhaustiveness(&sty, arms, expr.span);
+                let before_env = env.clone();
+                let outer_keys: HashSet<String> = before_env.keys().cloned().collect();
+                let mut completed_arm_envs: Vec<HashMap<String, VarInfo>> = Vec::new();
                 let mut res_ty = Ty::Unknown;
                 let mut res_orig = Origin::StaticLit;
                 let mut all_diverge = !arms.is_empty();
@@ -1558,9 +1583,16 @@ impl Checker {
                         self.check_stmt(s, &mut a_env, ctx, false);
                     }
                     if !arm_diverges {
+                        self.check_unconsumed_linears(&a_env, Some(&outer_keys), arm.span);
+                        completed_arm_envs.push(a_env.clone());
                         Self::propagate_unnarrowings(env, &a_env);
                         Self::propagate_moves(env, &a_env);
                     }
+                }
+                {
+                    let refs: Vec<&HashMap<String, VarInfo>> =
+                        completed_arm_envs.iter().collect();
+                    self.check_linear_branch_agreement(&before_env, &refs, expr.span);
                 }
                 if all_diverge {
                     (Ty::Unknown, Origin::StaticLit)

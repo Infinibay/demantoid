@@ -4,7 +4,12 @@ use demantoid_lexer::{Token, TokenKind};
 use crate::parser::Parser;
 
 impl Parser {
-    pub(crate) fn parse_struct(&mut self, is_pub: bool, is_view: bool) -> Result<StructDecl, ()> {
+    pub(crate) fn parse_struct(
+        &mut self,
+        is_pub: bool,
+        is_view: bool,
+        is_linear: bool,
+    ) -> Result<StructDecl, ()> {
         self.expect(TokenKind::KwStruct, "`struct`")?;
         let (name, _) = self.expect_ident("struct name")?;
         let generics = self.parse_opt_generic_params()?;
@@ -54,6 +59,7 @@ impl Parser {
         Ok(StructDecl {
             is_pub,
             is_view,
+            is_linear,
             name,
             generics,
             fields,

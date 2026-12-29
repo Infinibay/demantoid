@@ -3,6 +3,7 @@ pub mod bigint;
 pub mod human;
 pub mod simplex;
 pub mod solver;
+pub mod spec_audit;
 mod specs_hash;
 pub mod vir;
 
@@ -20,7 +21,10 @@ use crate::human::{collect_opaque_reasons, format_vir_human};
 use crate::solver::{format_counterexample, prove_obligation, ProofResult};
 use crate::vir::{ObligationKind, VirExpr, VirLowerer, VirObligation};
 
-pub use crate::audit::{audit_program, AuditEntry, AuditReport};
+pub use crate::audit::{audit_program, AuditEntry, AuditReport, Capability, ModuleCapabilities};
+pub use crate::spec_audit::{
+    audit_specs, SpecAuditFinding, SpecAuditKind, SpecAuditReport, SpecWitness,
+};
 pub use crate::specs_hash::{compute_specs_hash, compute_specs_hash_checked};
 
 #[derive(Debug, Clone)]
@@ -28,6 +32,7 @@ pub struct VerifyOptions {
     pub emit_cert_dir: Option<PathBuf>,
     pub run_verifier: bool,
     pub suggest: bool,
+    pub audit_specs: bool,
 }
 
 impl Default for VerifyOptions {
@@ -36,6 +41,7 @@ impl Default for VerifyOptions {
             emit_cert_dir: None,
             run_verifier: true,
             suggest: false,
+            audit_specs: false,
         }
     }
 }
@@ -48,6 +54,7 @@ pub struct VerifyOutcome {
     pub certificate: String,
     pub verified: bool,
     pub audit: AuditReport,
+    pub spec_audit: Option<SpecAuditReport>,
 }
 
 impl VerifyOutcome {
@@ -95,6 +102,11 @@ pub fn verify_program(
             certificate: cert,
             verified: false,
             audit,
+            spec_audit: if opts.audit_specs {
+                Some(audit_specs(&vir_mod))
+            } else {
+                None
+            },
         });
     }
 
@@ -112,6 +124,7 @@ pub fn verify_program(
             certificate: cert,
             verified: false,
             audit,
+            spec_audit: None,
         });
     }
 
@@ -137,6 +150,13 @@ pub fn verify_program(
             ObligationKind::LoopDecreases => "loop termination (`decreases`)".to_string(),
             ObligationKind::ProofLemma { lemma } => format!("proof lemma `{lemma}`"),
             ObligationKind::GpuBoundsSafe => "GPU buffer bounds safety (`0 <= idx < len`)".to_string(),
+            ObligationKind::GpuBarrierConvergent => {
+                "GPU barrier convergence (all workgroup threads must reach `gpu.barrier!` together)"
+                    .to_string()
+            }
+            ObligationKind::GpuDataRaceFree { slice_name } => {
+                format!("GPU inter-thread data-race freedom on `{slice_name}`")
+            }
         };
 
         match prove_obligation(&vir_mod, ob) {
@@ -190,6 +210,12 @@ pub fn verify_program(
         return Err(failures);
     }
 
+    let spec_audit = if opts.audit_specs {
+        Some(audit_specs(&vir_mod))
+    } else {
+        None
+    };
+
     Ok(VerifyOutcome {
         module,
         theorems_generated,
@@ -197,6 +223,7 @@ pub fn verify_program(
         certificate: cert,
         verified: true,
         audit,
+        spec_audit,
     })
 }
 
@@ -241,6 +268,10 @@ fn short_related_summary(f: &FailedObligation<'_>, primary_cex: Option<&str>) ->
         }
         ObligationKind::ProofLemma { lemma } => format!("proof lemma (`{lemma}`)"),
         ObligationKind::GpuBoundsSafe => "GPU bounds safety".to_string(),
+        ObligationKind::GpuBarrierConvergent => "GPU barrier convergence".to_string(),
+        ObligationKind::GpuDataRaceFree { slice_name } => {
+            format!("GPU data-race freedom (`{slice_name}`)")
+        }
     };
     let cex_suffix = match f.cex_str.as_deref() {
         Some(cex) if Some(cex) != primary_cex => format!(" (counterexample: {cex})"),
@@ -282,6 +313,7 @@ pub fn suggest_fixes_for_failure(ob: &VirObligation) -> Vec<String> {
         ObligationKind::GpuBoundsSafe => {
             vec![format!("requires {human_goal}")]
         }
+        ObligationKind::GpuBarrierConvergent | ObligationKind::GpuDataRaceFree { .. } => Vec::new(),
         ObligationKind::ProofLemma { .. } => Vec::new(),
     }
 }
@@ -496,6 +528,20 @@ fn build_failure_diagnostic(
             "cannot prove `0 <= idx < len` for this buffer access".to_string(),
             Some(format!("required: {human_goal}")),
             "guard the GPU buffer access with a bounds check before indexing".to_string(),
+        ),
+        ObligationKind::GpuBarrierConvergent => (
+            "V0014",
+            format!("divergent `gpu.barrier!` in `{fn_name}` may deadlock the workgroup"),
+            "not all threads in the workgroup are guaranteed to reach `gpu.barrier!` together".to_string(),
+            Some(format!("required workgroup agreement: {human_goal}")),
+            "move `gpu.barrier!` outside thread-divergent branches (`if`/`while`/`match` depending on `gpu.id`/`gpu.thread_id`) and before any thread-divergent early `return`".to_string(),
+        ),
+        ObligationKind::GpuDataRaceFree { slice_name } => (
+            "V0015",
+            format!("possible GPU data race writing to `{slice_name}` in `{fn_name}`"),
+            format!("two distinct threads may write to the same index of `{slice_name}` concurrently"),
+            Some(format!("required disjoint indices for `t1 != t2`: {human_goal}")),
+            format!("index `{slice_name}` injectively by thread coordinate (e.g. `out[gpu.id]`) or guard the write so at most one thread writes each element"),
         ),
     };
 

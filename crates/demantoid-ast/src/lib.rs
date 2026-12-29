@@ -411,6 +411,7 @@ pub struct TypeAliasDecl {
 pub struct StructDecl {
     pub is_pub: bool,
     pub is_view: bool,
+    pub is_linear: bool,
     pub name: String,
     pub generics: Vec<GenericParam>,
     pub fields: Vec<FieldDecl>,

@@ -15,6 +15,7 @@ impl Checker {
                         StructInfo {
                             name: st.name.clone(),
                             is_view: st.is_view,
+                            is_linear: st.is_linear,
                             is_packed: item.attrs.iter().any(|a| {
                                 a.name == "repr" && a.args.iter().any(|arg| arg == "packed")
                             }),
@@ -103,6 +104,7 @@ impl Checker {
                         StructInfo {
                             name: st.name.clone(),
                             is_view: st.is_view,
+                            is_linear: st.is_linear,
                             is_packed,
                             fields,
                             field_map,

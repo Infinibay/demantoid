@@ -718,6 +718,22 @@ pub enum ObligationKind {
     LoopDecreases,
     ProofLemma { lemma: String },
     GpuBoundsSafe,
+    GpuBarrierConvergent,
+    GpuDataRaceFree { slice_name: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct VirFnSpecProfile {
+    pub fn_name: String,
+    pub span: Span,
+    pub params: Vec<(String, VirType)>,
+    pub pre_assumptions: Vec<VirExpr>,
+    pub has_explicit_requires: bool,
+    pub ret_binding: String,
+    pub ret_ty: VirType,
+    pub post_params: Vec<(String, VirType)>,
+    pub post_type_bounds: Vec<VirExpr>,
+    pub ensures_clauses: Vec<(Span, VirExpr)>,
 }
 
 #[derive(Debug, Clone)]
@@ -749,4 +765,5 @@ pub struct VirModule {
     pub name: String,
     pub functions: HashMap<String, VirFnSummary>,
     pub obligations: Vec<VirObligation>,
+    pub spec_profiles: Vec<VirFnSpecProfile>,
 }

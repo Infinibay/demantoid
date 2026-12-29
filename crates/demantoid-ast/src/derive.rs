@@ -1927,6 +1927,7 @@ mod tests {
                 kind: ItemKind::Struct(StructDecl {
                     is_pub: true,
                     is_view: false,
+                    is_linear: false,
                     name: "Point".to_string(),
                     generics: Vec::new(),
                     fields: vec![
@@ -2014,6 +2015,7 @@ mod tests {
                     kind: ItemKind::Struct(StructDecl {
                         is_pub: true,
                         is_view: false,
+                        is_linear: false,
                         name: "Empty".to_string(),
                         generics: Vec::new(),
                         fields: Vec::new(),
@@ -2037,6 +2039,7 @@ mod tests {
                             kind: ItemKind::Struct(StructDecl {
                                 is_pub: true,
                                 is_view: false,
+                                is_linear: false,
                                 name: "Pair".to_string(),
                                 generics: vec![
                                     GenericParam::Type {
@@ -2133,6 +2136,7 @@ mod tests {
                     kind: ItemKind::Struct(StructDecl {
                         is_pub: false,
                         is_view: false,
+                        is_linear: false,
                         name: "EmptyDerive".to_string(),
                         generics: Vec::new(),
                         fields: Vec::new(),

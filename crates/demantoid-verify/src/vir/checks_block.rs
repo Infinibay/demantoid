@@ -78,10 +78,40 @@ impl<'a> VirLowerer<'a> {
                 }
                 StmtKind::Assign { target, op, value } => {
                     // Check target subexpressions (e.g. index or base in `arr[a/b] = v`)
+                    // and record writes to `GpuSlice` buffers for inter-thread race verification.
+                    let record_gpu_write = |lhs: &Expr,
+                                            guards: &[VirExpr],
+                                            env: &HashMap<String, VirExpr>,
+                                            types: &HashMap<String, Ty>,
+                                            out: &mut CheckCollector| {
+                        if let ExprKind::Index { base, index } = &lhs.kind {
+                            if matches!(
+                                self.infer_expr_ty(base, types)
+                                    .as_ref()
+                                    .map(|t| t.base_ty()),
+                                Some(Ty::GpuSlice(_))
+                            ) {
+                                let slice_name = match &base.kind {
+                                    ExprKind::Ident(n) => n.clone(),
+                                    ExprKind::FieldRef(f) => format!("@{f}"),
+                                    _ => "<gpu_slice>".to_string(),
+                                };
+                                let idx_vir =
+                                    self.lower_expr_internal(index, None, env, types);
+                                out.gpu_writes.push(GpuWriteCheck {
+                                    slice_name,
+                                    index: idx_vir,
+                                    guards: guards.to_vec(),
+                                    span: lhs.span,
+                                });
+                            }
+                        }
+                    };
                     match target {
                         AssignTarget::Expr(lhs) => {
                             if !matches!(lhs.kind, ExprKind::Ident(_) | ExprKind::FieldRef(_)) {
                                 self.collect_body_checks(lhs, guards, local_env, local_types, out);
+                                record_gpu_write(lhs, guards, local_env, local_types, out);
                             }
                         }
                         AssignTarget::Multi(targets) => {
@@ -94,6 +124,7 @@ impl<'a> VirLowerer<'a> {
                                         local_types,
                                         out,
                                     );
+                                    record_gpu_write(lhs, guards, local_env, local_types, out);
                                 }
                             }
                         }

@@ -180,6 +180,7 @@ fn fuzz_full_pipeline_no_panic(src: &str) {
                 emit_cert_dir: None,
                 run_verifier: true,
                 suggest: false,
+                audit_specs: false,
             },
         );
     }
@@ -3261,6 +3262,7 @@ end
             emit_cert_dir: None,
             run_verifier: true,
             suggest: false,
+            audit_specs: false,
         },
     );
     assert!(

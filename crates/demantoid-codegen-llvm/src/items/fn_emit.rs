@@ -452,6 +452,7 @@ impl LlvmCodegen {
         param_vals: &[(ParamMode, String, Val)],
     ) {
         if self.opts.runtime_contracts
+            || self.opts.retain_guards
             || self.opts.opt_level.llvm_numeric() < 2
             || fact.ensures_exprs.is_empty()
         {
@@ -809,6 +810,7 @@ impl LlvmCodegen {
         let allow_verified_opts = !is_generic_or_mono
             && is_verified
             && !self.opts.runtime_contracts
+            && !self.opts.retain_guards
             && self.opts.opt_level.llvm_numeric() >= 2;
 
         let ret_ll = if ret_uses_sret || matches!(meta.ret, CgTy::Void) {
@@ -1538,6 +1540,9 @@ impl LlvmCodegen {
 
     #[inline]
     pub(crate) fn should_emit_runtime_contracts(&self, is_verified: bool) -> bool {
+        if self.opts.retain_guards {
+            return true;
+        }
         if is_verified {
             self.opts.runtime_contracts
         } else {

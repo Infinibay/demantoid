@@ -147,6 +147,7 @@ impl Checker {
                 uses_clause: None,
                 in_loop: false,
                 in_trusted: false,
+                in_locked_block: None,
             };
             for anc in &chain {
                 for tr_decl in &anc.transients {
@@ -174,6 +175,7 @@ impl Checker {
                 StructInfo {
                     name: ctx_struct_name.clone(),
                     is_view: false,
+                    is_linear: false,
                     is_packed: false,
                     fields: ctx_fields,
                     field_map: transient_tys.clone(),
@@ -207,6 +209,7 @@ impl Checker {
             uses_clause: None,
             in_loop: false,
             in_trusted: false,
+            in_locked_block: None,
         };
         for f in fields {
             let Some(expected_ty) = st_info.field_map.get(&f.name).cloned() else {
@@ -243,6 +246,7 @@ impl Checker {
                         uses_clause: None,
                         in_loop: false,
                         in_trusted: false,
+                        in_locked_block: None,
                     };
                     let vty = self.check_block_value(&blk.body, Some(&expected_ty), &mut env, &blk_ctx);
                     if !vty.can_coerce_to(&expected_ty) {
@@ -267,6 +271,7 @@ impl Checker {
                         uses_clause: None,
                         in_loop: false,
                         in_trusted: false,
+                        in_locked_block: None,
                     };
                     let vty = self.check_block_value(&blk.body, Some(&expected_ty), &mut env, &blk_ctx);
                     if !vty.can_coerce_to(&expected_ty) {
@@ -292,6 +297,7 @@ impl Checker {
             uses_clause: None,
             in_loop: false,
             in_trusted: false,
+            in_locked_block: None,
         };
         for blk in hooks {
             let mut env = HashMap::new();

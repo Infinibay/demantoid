@@ -828,6 +828,24 @@ impl Checker {
                     None
                 };
                 if let Some(inner_t) = locked_inner_ty {
+                    if let Some(outer_span) = ctx.in_locked_block {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "cannot acquire a nested `Locked[T].lock!` while already holding another lock (AB-BA deadlock risk)",
+                                span,
+                            )
+                            .with_code("M0040")
+                            .with_label("nested `lock!` acquisition here")
+                            .with_secondary_label(outer_span, "outer `Locked[T].lock!` is still held here")
+                            .with_help(
+                                "release the outer lock before acquiring the second lock, or combine both fields into a single `Locked[State]`",
+                            ),
+                        );
+                    }
+                    let lock_ctx = FnCtx {
+                        in_locked_block: Some(span),
+                        ..ctx.clone()
+                    };
                     let mut inner = env.clone();
                     for p in &blk.params {
                         inner.insert(p.clone(), VarInfo::new(inner_t.clone(), Origin::LocalOwned));
@@ -837,12 +855,12 @@ impl Checker {
                     for (idx, s) in blk.body.iter().enumerate() {
                         if idx + 1 == len {
                             if let StmtKind::Expr(e) = &s.kind {
-                                let (t, _) = self.check_expr(e, &mut inner, ctx);
+                                let (t, _) = self.check_expr(e, &mut inner, &lock_ctx);
                                 blk_ret = t;
                                 continue;
                             }
                         }
-                        self.check_stmt(s, &mut inner, ctx, false);
+                        self.check_stmt(s, &mut inner, &lock_ctx, false);
                     }
                     Self::propagate_moves(env, &inner);
                     Self::propagate_unnarrowings(env, &inner);
@@ -1888,6 +1906,7 @@ impl Checker {
 
                 let spawn_ctx = FnCtx {
                     in_loop: false,
+                    in_locked_block: None,
                     ..ctx.clone()
                 };
                 for bs in &spawn_blk.body {

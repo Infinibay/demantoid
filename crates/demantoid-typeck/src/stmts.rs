@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use demantoid_ast::*;
 
@@ -29,6 +29,7 @@ impl Checker {
                         uses_clause: None,
                         in_loop: false,
                         in_trusted: false,
+                        in_locked_block: None,
                     };
                     let (vty, _) = self.check_expr(&c.value, &mut env, &ctx);
                     if !vty.can_coerce_to(&declared) {
@@ -53,6 +54,7 @@ impl Checker {
                             uses_clause: None,
                             in_loop: false,
                             in_trusted: false,
+                            in_locked_block: None,
                         };
                         let (vty, _) = self.check_expr(val, &mut env, &ctx);
                         if !vty.can_coerce_to(&declared) {
@@ -210,6 +212,7 @@ impl Checker {
             uses_clause,
             in_loop: false,
             in_trusted: f.modifiers.trusted_reason.is_some(),
+            in_locked_block: None,
         };
 
         for p in &f.params {
@@ -241,7 +244,12 @@ impl Checker {
                     }
                 }
                 let is_immutable = *mode == ParamMode::Borrow;
-                env.insert(name.clone(), VarInfo::new_param(rty, is_immutable));
+                let mut vi = VarInfo::new_param(rty.clone(), is_immutable);
+                if *mode == ParamMode::Take && self.is_ty_linear(&rty) {
+                    vi.linear_obligation = true;
+                    vi.def_span = Some(f.span);
+                }
+                env.insert(name.clone(), vi);
             }
         }
 
@@ -259,13 +267,20 @@ impl Checker {
                     Some(&ctx.ret_ty)
                 };
                 let (ty, origin) = self.check_expr_with_expected(expr, expected, &mut env, &ctx);
+                if !matches!(ctx.ret_ty, Ty::Unit) {
+                    self.mark_linear_consumed_if_ident(expr, &mut env);
+                }
                 self.check_return_safety(&ty, origin, expr.span, &ctx);
+                self.check_unconsumed_linears(&env, None, expr.span);
             }
             FnBody::Block(stmts) => {
                 let len = stmts.len();
                 for (idx, stmt) in stmts.iter().enumerate() {
                     let is_tail = idx + 1 == len;
                     self.check_stmt(stmt, &mut env, &ctx, is_tail);
+                }
+                if !Self::stmts_always_return(stmts) {
+                    self.check_unconsumed_linears(&env, None, f.span);
                 }
             }
         }
@@ -342,7 +357,19 @@ impl Checker {
                 };
                 let (ty, origin) = self.check_expr_with_expected(expr, expected, env, ctx);
                 if is_tail && !matches!(ctx.ret_ty, Ty::Unit) {
+                    self.mark_linear_consumed_if_ident(expr, env);
                     self.check_return_safety(&ty, origin, expr.span, ctx);
+                } else if !is_tail && self.is_ty_linear(&ty) {
+                    let ty_s = ty.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("linear view value of type `{ty_s}` is discarded without being consumed"),
+                            expr.span,
+                        )
+                        .with_code("M0042")
+                        .with_label(format!("unconsumed `linear view struct` value `{ty_s}`"))
+                        .with_help("bind the linear view to a variable and pass it to a consuming `take` function, or return it"),
+                    );
                 }
                 // Control-flow Option[T] narrowing after diverging `if` guards:
                 // e.g. `if x == nil; return 0; end` narrows `x` for the rest of the block!
@@ -386,6 +413,23 @@ impl Checker {
                 let declared = self.resolve_type(ty);
                 let (val_ty, origin) =
                     self.check_expr_with_expected(value, Some(&declared), env, ctx);
+                self.mark_linear_consumed_if_ident(value, env);
+                if let Some(existing) = env.get(name) {
+                    if existing.linear_obligation && !existing.moved {
+                        let ty_s = existing.ty.display_name();
+                        let mut diag = Diagnostic::new(
+                            format!("cannot overwrite unconsumed linear view `{name}` of type `{ty_s}`"),
+                            stmt.span,
+                        )
+                        .with_code("M0042")
+                        .with_label(format!("`{name}` has not been consumed yet"))
+                        .with_help(format!("consume `{name}` before rebinding it"));
+                        if let Some(sp) = existing.def_span {
+                            diag = diag.with_secondary_label(sp, "linear view created here");
+                        }
+                        self.errors.push(diag);
+                    }
+                }
                 if !val_ty.can_coerce_to(&declared) {
                     self.errors.push(Self::type_mismatch_diag(
                         format!("type mismatch in binding `{name}`: expected `{declared:?}`, found `{val_ty:?}`"),
@@ -406,8 +450,13 @@ impl Checker {
                 } else {
                     None
                 };
+                let is_lin = self.is_ty_linear(&declared);
                 let mut vi = VarInfo::new(declared, final_origin);
                 vi.cursor_pool_root = cursor_root;
+                if is_lin {
+                    vi.linear_obligation = true;
+                    vi.def_span = Some(stmt.span);
+                }
                 env.insert(name.clone(), vi);
             }
             StmtKind::Assign { target, op, value } => {
@@ -703,6 +752,7 @@ impl Checker {
                                 } else {
                                     None
                                 };
+                                self.mark_linear_consumed_if_ident(value, env);
                                 self.assign_ident_in_env(env, name, val_ty, var_origin, value.span);
                                 if let Some(info) = env.get_mut(name) {
                                     info.cursor_pool_root = cursor_root;
@@ -965,6 +1015,7 @@ impl Checker {
                     }
                     AssignTarget::StructFields(fields) => match val_ty.base_ty() {
                         Ty::Struct { name, .. } => {
+                            self.mark_linear_consumed_if_ident(value, env);
                             let st_opt = self.structs.get(name).cloned();
                             for (field_name, binding) in fields {
                                 let fty = if let Some(st) = &st_opt {
@@ -1070,7 +1121,9 @@ impl Checker {
                             &mut taken_env,
                             ctx,
                         );
+                        self.mark_linear_consumed_if_ident(v, &mut taken_env);
                         self.check_return_safety(&ty, origin, v.span, ctx);
+                        self.check_unconsumed_linears(&taken_env, None, stmt.span);
                     } else if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) {
                         let ret_s = ctx.ret_ty.display_name();
                         self.errors.push(
@@ -1082,6 +1135,8 @@ impl Checker {
                             .with_label(format!("expected a `{ret_s}` value after `return`"))
                             .with_help(format!("write `return <expr>` returning a `{ret_s}`")),
                         );
+                    } else {
+                        self.check_unconsumed_linears(env, None, stmt.span);
                     }
                     // After a guarded return, execution only continues when guard was NOT taken!
                     let fallthrough_narrow = if is_unless {
@@ -1103,7 +1158,9 @@ impl Checker {
                         env,
                         ctx,
                     );
+                    self.mark_linear_consumed_if_ident(v, env);
                     self.check_return_safety(&ty, origin, v.span, ctx);
+                    self.check_unconsumed_linears(env, None, stmt.span);
                 } else if !matches!(ctx.ret_ty, Ty::Unit | Ty::Unknown) {
                     let ret_s = ctx.ret_ty.display_name();
                     self.errors.push(
@@ -1115,6 +1172,8 @@ impl Checker {
                         .with_label(format!("expected a `{ret_s}` value after `return`"))
                         .with_help(format!("write `return <expr>` returning a `{ret_s}`")),
                     );
+                } else {
+                    self.check_unconsumed_linears(env, None, stmt.span);
                 }
             }
             StmtKind::Break { guard } | StmtKind::Next { guard } => {
@@ -1166,8 +1225,12 @@ impl Checker {
                     in_loop: true,
                     ..ctx.clone()
                 };
+                let outer_keys: HashSet<String> = env.keys().cloned().collect();
                 for s in body {
                     self.check_stmt(s, &mut inner, &loop_ctx, false);
+                }
+                if !Self::stmts_always_diverge(body) {
+                    self.check_unconsumed_linears(&inner, Some(&outer_keys), stmt.span);
                 }
                 self.check_loop_moved_outer_vars(env, &inner, body);
                 Self::propagate_unnarrowings(env, &inner);
@@ -1194,8 +1257,12 @@ impl Checker {
                     in_loop: true,
                     ..ctx.clone()
                 };
+                let outer_keys: HashSet<String> = env.keys().cloned().collect();
                 for s in body {
                     self.check_stmt(s, &mut inner, &loop_ctx, false);
+                }
+                if !Self::stmts_always_diverge(body) {
+                    self.check_unconsumed_linears(&inner, Some(&outer_keys), stmt.span);
                 }
                 self.check_loop_moved_outer_vars(env, &inner, body);
                 Self::propagate_unnarrowings(env, &inner);
@@ -1210,6 +1277,98 @@ impl Checker {
         }
     }
 
+    pub(crate) fn mark_linear_consumed_if_ident(
+        &self,
+        expr: &Expr,
+        env: &mut HashMap<String, VarInfo>,
+    ) {
+        if let ExprKind::Ident(vname) = &expr.kind {
+            if let Some(info) = env.get_mut(vname) {
+                if info.linear_obligation {
+                    info.moved = true;
+                    info.moved_span = Some(expr.span);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn check_unconsumed_linears(
+        &mut self,
+        env: &HashMap<String, VarInfo>,
+        outer_keys: Option<&HashSet<String>>,
+        exit_span: Span,
+    ) {
+        let mut names: Vec<&String> = env.keys().collect();
+        names.sort();
+        for name in names {
+            if outer_keys.is_some_and(|ok| ok.contains(name)) {
+                continue;
+            }
+            let info = &env[name];
+            if info.linear_obligation && !info.moved {
+                let ty_s = info.ty.display_name();
+                let mut diag = Diagnostic::new(
+                    format!(
+                        "linear view `{name}` of type `{ty_s}` must be explicitly consumed before leaving scope"
+                    ),
+                    exit_span,
+                )
+                .with_code("M0042")
+                .with_label(format!("`{name}` is still live and unconsumed here"))
+                .with_help(format!(
+                    "consume `{name}` by passing it to a `take` parameter (e.g. `finish!(take {name})`) or returning it"
+                ));
+                if let Some(sp) = info.def_span {
+                    diag = diag.with_secondary_label(sp, "linear view created here");
+                }
+                self.errors.push(diag);
+            }
+        }
+    }
+
+    pub(crate) fn check_linear_branch_agreement(
+        &mut self,
+        before_env: &HashMap<String, VarInfo>,
+        branch_envs: &[&HashMap<String, VarInfo>],
+        span: Span,
+    ) {
+        if branch_envs.len() < 2 {
+            return;
+        }
+        let mut names: Vec<&String> = before_env.keys().collect();
+        names.sort();
+        for name in names {
+            let before = &before_env[name];
+            if !before.linear_obligation || before.moved {
+                continue;
+            }
+            let any_consumed = branch_envs
+                .iter()
+                .any(|b| b.get(name).is_some_and(|v| v.moved));
+            let any_unconsumed = branch_envs
+                .iter()
+                .any(|b| b.get(name).is_some_and(|v| !v.moved));
+            if any_consumed && any_unconsumed {
+                let ty_s = before.ty.display_name();
+                let mut diag = Diagnostic::new(
+                    format!(
+                        "linear view `{name}` of type `{ty_s}` is consumed in some branches but not others"
+                    ),
+                    span,
+                )
+                .with_code("M0043")
+                .with_label(format!("inconsistent consumption of linear view `{name}` across branches"))
+                .with_help(format!(
+                    "either consume `{name}` in every non-returning branch, or consume it after the `if`/`match`"
+                ));
+                if let Some(sp) = before.def_span {
+                    diag = diag.with_secondary_label(sp, "linear view created here");
+                }
+                self.errors.push(diag);
+            }
+        }
+    }
+
     pub(crate) fn assign_ident_in_env(
         &mut self,
         env: &mut HashMap<String, VarInfo>,
@@ -1219,6 +1378,20 @@ impl Checker {
         span: Span,
     ) {
         if let Some(existing) = env.get(name).cloned() {
+            if existing.linear_obligation && !existing.moved {
+                let ty_s = existing.ty.display_name();
+                let mut diag = Diagnostic::new(
+                    format!("cannot overwrite unconsumed linear view `{name}` of type `{ty_s}`"),
+                    span,
+                )
+                .with_code("M0042")
+                .with_label(format!("`{name}` has not been consumed yet"))
+                .with_help(format!("consume `{name}` before reassigning it"));
+                if let Some(sp) = existing.def_span {
+                    diag = diag.with_secondary_label(sp, "linear view created here");
+                }
+                self.errors.push(diag);
+            }
             if let Some(orig_opt_ty) = existing.original_option_ty {
                 if matches!(val_ty.base_ty(), Ty::Option(_)) {
                     if !val_ty.can_coerce_to(&orig_opt_ty) {
@@ -1235,10 +1408,17 @@ impl Checker {
                             .with_label(format!("expected `{exp_s}`, found `{val_s}`")),
                         );
                     }
-                    env.insert(name.to_string(), VarInfo::new(orig_opt_ty, var_origin));
+                    let is_lin = self.is_ty_linear(&orig_opt_ty);
+                    let mut vi = VarInfo::new(orig_opt_ty, var_origin);
+                    if is_lin {
+                        vi.linear_obligation = true;
+                        vi.def_span = Some(span);
+                    }
+                    env.insert(name.to_string(), vi);
                     return;
                 } else if let Ty::Option(inner) = orig_opt_ty.base_ty() {
                     if val_ty.can_coerce_to(inner) {
+                        let is_lin = self.is_ty_linear(&orig_opt_ty);
                         env.insert(
                             name.to_string(),
                             VarInfo {
@@ -1250,6 +1430,8 @@ impl Checker {
                                 is_immutable_param: existing.is_immutable_param,
                                 cursor_pool_root: existing.cursor_pool_root,
                                 invalidated_span: None,
+                                linear_obligation: is_lin,
+                                def_span: if is_lin { Some(span) } else { None },
                             },
                         );
                         return;
@@ -1257,7 +1439,13 @@ impl Checker {
                 }
             }
         }
-        env.insert(name.to_string(), VarInfo::new(val_ty, var_origin));
+        let is_lin = self.is_ty_linear(&val_ty);
+        let mut vi = VarInfo::new(val_ty, var_origin);
+        if is_lin {
+            vi.linear_obligation = true;
+            vi.def_span = Some(span);
+        }
+        env.insert(name.to_string(), vi);
     }
 
     pub(crate) fn propagate_unnarrowings(

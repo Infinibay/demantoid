@@ -92,6 +92,7 @@ pub(crate) struct OptOverrides {
     auto_parallel: Option<bool>,
     parallel_threshold: Option<i64>,
     runtime_contracts: Option<bool>,
+    retain_guards: bool,
     contract_mode: Option<ContractMode>,
     alloc_profile: Option<AllocProfile>,
     emit_opt_report: bool,
@@ -143,6 +144,12 @@ impl OptOverrides {
             "--runtime-contracts" => {
                 self.runtime_contracts = Some(true);
                 self.contract_mode = Some(ContractMode::Always);
+                *i += 1;
+                return Ok(true);
+            }
+            "--retain-guards" | "--no-assume" => {
+                self.retain_guards = true;
+                self.runtime_contracts = Some(true);
                 *i += 1;
                 return Ok(true);
             }
@@ -316,7 +323,10 @@ impl OptOverrides {
         if let Some(cm) = self.contract_mode {
             opts.contract_mode = cm;
         }
-        opts.runtime_contracts = if self.contract_mode == Some(ContractMode::Debug) {
+        opts.retain_guards = self.retain_guards;
+        opts.runtime_contracts = if self.retain_guards {
+            true
+        } else if self.contract_mode == Some(ContractMode::Debug) {
             level == OptLevel::O0
         } else {
             self.runtime_contracts

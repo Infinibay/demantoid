@@ -150,10 +150,10 @@ fn print_usage() {
     println!("  dm check  <file.dm>... [--target <triple|arch|os>] [--os <linux|macos|windows|freebsd|wasi>] [--test] [--bench[=<name>]]");
     println!("                                              Typecheck + MVS/View/Trait/no_alloc + #[cfg] checks");
     println!("  dm verify <file.dm> [--target <triple|arch|os>] [--os <os>] [--test] [--bench[=<name>]] [--emit-cert <dir>]");
-    println!("                      [--lock-specs <f>] [--check-lock <f>]");
+    println!("                      [--suggest] [--audit-specs] [--lock-specs <f>] [--check-lock <f>]");
     println!("                                              Prove verified/total contracts via native Demantoid verifier");
     println!("  dm build  <file.dm> [-o <out>] [--target <triple|arch|os>] [--os <linux|macos|windows|freebsd|wasi>] [--test] [--bench[=<name>]]");
-    println!("                      [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified]");
+    println!("                      [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified] [--retain-guards]");
     println!("                      [--cpu <cpu>] [--features <+f1,+f2,...>] [--lto none|thin|full]");
     println!("                      [--fast-math] [--auto-parallel | --no-auto-parallel]");
     println!("                      [--par-threshold <n>] [--runtime-contracts | --no-runtime-contracts] [--opt-report]");
@@ -174,8 +174,8 @@ fn print_usage() {
     println!("                      [--verified] [--runtime-contracts | --no-runtime-contracts] [--opt-report]");
     println!("                      [-l <lib>] [-L <dir>] [--c-src <file.c>] [-- <args>...]");
     println!("                                              Parallel multi-tier compile & sequential runtime benchmark with #[cfg(bench)]");
-    println!("  dm audit  <file.dm> [--target <triple|arch|os>] [--os <os>] [--test] [--bench[=<name>]] [--strict-ffi] [--json]");
-    println!("                                              Audit TCB (trusted / extern_spec / hash)");
+    println!("  dm audit  <file.dm> [--target <triple|arch|os>] [--os <os>] [--test] [--bench[=<name>]] [--strict-ffi] [--check-caps] [--allow-caps <list>] [--json]");
+    println!("                                              Audit TCB (trusted / extern_spec / capabilities / hash)");
     println!("  dm fmt    <file.dm>... [--check]            Format `.dm` files (canonical 2-space style)");
     println!("  dm fix    <file.dm>... [--dry-run]          Apply deterministic FixIt suggestions automatically");
     println!("  dm doc    <file.dm|dir> [--out <dir>]       Generate Markdown docs from `#` comments & contracts");

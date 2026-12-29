@@ -2278,3 +2278,209 @@ end
         "expected M0002, got: {errs:?}"
     );
 }
+
+#[test]
+fn lock_held_rejects_nested_locks_and_await_while_locked() {
+    // Positive: sequential (non-nested) lock! blocks are allowed
+    let good_seq = r#"
+struct Locked[T]
+  slot: Array[T]
+end
+impl[T] Locked[T]
+  def lock!
+    yield @slot[0]
+  end
+end
+
+def main
+  a = Locked[Int64].new(slot: [1])
+  b = Locked[Int64].new(slot: [2])
+  v = a.lock! do |mut x|
+    x += 1
+    x
+  end
+  b.lock! do |mut y|
+    y += v
+  end
+end
+"#;
+    check_str(good_seq).expect("sequential non-nested Locked.lock! blocks must pass");
+
+    // Negative 1: nested Locked.lock! -> M0040 (AB-BA deadlock risk)
+    let bad_nested = r#"
+struct Locked[T]
+  slot: Array[T]
+end
+impl[T] Locked[T]
+  def lock!
+    yield @slot[0]
+  end
+end
+
+def main
+  a = Locked[Int64].new(slot: [1])
+  b = Locked[Int64].new(slot: [2])
+  a.lock! do |mut x|
+    b.lock! do |mut y|
+      x += y
+    end
+  end
+end
+"#;
+    let errs = check_str(bad_nested).expect_err("nested Locked.lock! MUST fail with M0040");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0040")),
+        "expected M0040, got: {errs:?}"
+    );
+
+    // Negative 2: `.await` while holding Locked.lock! -> M0041 (executor deadlock risk)
+    let bad_await = r#"
+struct Locked[T]
+  slot: Array[T]
+end
+impl[T] Locked[T]
+  def lock!
+    yield @slot[0]
+  end
+end
+
+async def fetch_one -> Int64
+  1
+end
+
+async def main
+  a = Locked[Int64].new(slot: [1])
+  a.lock! do |mut x|
+    t = fetch_one
+    x += t.await
+  end
+end
+"#;
+    let errs = check_str(bad_await).expect_err(".await inside Locked.lock! MUST fail with M0041");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0041")),
+        "expected M0041, got: {errs:?}"
+    );
+}
+
+#[test]
+fn linear_view_struct_must_be_consumed_on_all_paths() {
+    // Positive: consumed via `take` function, transferred to another var, or consumed in both branches
+    let good = r#"
+linear view struct TxGuard
+  id: Int64
+end
+
+def commit!(take tx: TxGuard) -> Int64
+  { id } = tx
+  id
+end
+
+def rollback!(take tx: TxGuard) -> Int64
+  { id } = tx
+  -id
+end
+
+def ok_both_branches(flag: Bool) -> Int64
+  tx = TxGuard.new(id: 42)
+  tx2 = tx
+  if flag
+    commit!(take tx2)
+  else
+    rollback!(take tx2)
+  end
+end
+
+def ok_early_return(flag: Bool) -> Int64
+  tx = TxGuard.new(id: 7)
+  if flag
+    return rollback!(take tx)
+  end
+  commit!(take tx)
+end
+"#;
+    check_str(good).expect("properly consumed linear view struct must pass");
+
+    // Negative 1: forgotten / silently dropped at end of scope -> M0042
+    let bad_drop = r#"
+linear view struct TxGuard
+  id: Int64
+end
+
+def leak_tx
+  tx = TxGuard.new(id: 1)
+  _ = tx.id
+end
+"#;
+    let errs = check_str(bad_drop).expect_err("unconsumed linear view struct MUST fail with M0042");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0042")),
+        "expected M0042, got: {errs:?}"
+    );
+
+    // Negative 2: consumed only in `if` branch, not `else` -> M0043
+    let bad_branch = r#"
+linear view struct TxGuard
+  id: Int64
+end
+
+def commit!(take tx: TxGuard)
+  { id } = tx
+  _ = id
+end
+
+def half_consumed(flag: Bool)
+  tx = TxGuard.new(id: 1)
+  if flag
+    commit!(take tx)
+  end
+end
+"#;
+    let errs = check_str(bad_branch).expect_err("half-consumed linear view MUST fail with M0043");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0043")),
+        "expected M0043, got: {errs:?}"
+    );
+
+    // Negative 3: early return while linear view is still unconsumed -> M0042
+    let bad_early_ret = r#"
+linear view struct TxGuard
+  id: Int64
+end
+
+def commit!(take tx: TxGuard)
+  { id } = tx
+  _ = id
+end
+
+def leak_on_return(flag: Bool) -> Int64
+  tx = TxGuard.new(id: 9)
+  return 0 if flag
+  commit!(take tx)
+  1
+end
+"#;
+    let errs = check_str(bad_early_ret)
+        .expect_err("early return with unconsumed linear view MUST fail with M0042");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0042")),
+        "expected M0042, got: {errs:?}"
+    );
+
+    // Negative 4: storing linear view struct inside a regular struct -> M0001 (inherited 2nd-class view rule!)
+    let bad_store = r#"
+linear view struct TxGuard
+  id: Int64
+end
+
+struct Holder
+  tx: TxGuard
+end
+"#;
+    let errs = check_str(bad_store)
+        .expect_err("storing linear view struct inside regular struct MUST fail with M0005");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("M0005")),
+        "expected M0005, got: {errs:?}"
+    );
+}

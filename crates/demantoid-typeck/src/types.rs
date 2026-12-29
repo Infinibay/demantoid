@@ -421,6 +421,7 @@ impl Ty {
 pub struct StructInfo {
     pub name: String,
     pub is_view: bool,
+    pub is_linear: bool,
     pub is_packed: bool,
     pub fields: Vec<(String, Ty, Span)>,
     pub field_map: HashMap<String, Ty>,
@@ -511,6 +512,8 @@ pub(crate) struct VarInfo {
     pub(crate) is_immutable_param: bool,
     pub(crate) cursor_pool_root: Option<String>,
     pub(crate) invalidated_span: Option<Span>,
+    pub(crate) linear_obligation: bool,
+    pub(crate) def_span: Option<Span>,
 }
 
 impl VarInfo {
@@ -524,6 +527,8 @@ impl VarInfo {
             is_immutable_param: false,
             cursor_pool_root: None,
             invalidated_span: None,
+            linear_obligation: false,
+            def_span: None,
         }
     }
 
@@ -537,6 +542,8 @@ impl VarInfo {
             is_immutable_param: is_immutable,
             cursor_pool_root: None,
             invalidated_span: None,
+            linear_obligation: false,
+            def_span: None,
         }
     }
 }
@@ -548,4 +555,5 @@ pub(crate) struct FnCtx {
     pub(crate) uses_clause: Option<HashMap<String, bool>>,
     pub(crate) in_loop: bool,
     pub(crate) in_trusted: bool,
+    pub(crate) in_locked_block: Option<Span>,
 }

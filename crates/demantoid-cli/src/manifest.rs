@@ -48,6 +48,8 @@ pub(crate) struct ProjectManifest {
     pub(crate) c_sources: Vec<PathBuf>,
     pub(crate) verify_gate: bool,
     pub(crate) specs_lock: Option<PathBuf>,
+    pub(crate) enforce_pure_deps: bool,
+    pub(crate) allowed_caps: BTreeMap<String, Vec<String>>,
     pub(crate) path_deps: BTreeMap<String, PathBuf>,
     pub(crate) git_deps: BTreeMap<String, GitDepSpec>,
 }
@@ -184,6 +186,18 @@ pub(crate) fn parse_manifest(src: &str, root_dir: &Path) -> ProjectManifest {
                 }
                 _ => {}
             },
+            "capabilities" => {
+                if key == "enforce_pure_deps" {
+                    if val == "true" {
+                        m.enforce_pure_deps = true;
+                    } else if val == "false" {
+                        m.enforce_pure_deps = false;
+                    }
+                } else {
+                    m.allowed_caps
+                        .insert(key.to_string(), parse_toml_string_array(val));
+                }
+            }
             "dependencies" => {
                 if let Some(git_spec) = parse_git_dep(val) {
                     m.git_deps.insert(key.to_string(), git_spec);
@@ -658,6 +672,10 @@ c_sources = ["c/shim.c"]
 verify_gate = true
 specs_lock = "specs/specs.lock"
 
+[capabilities]
+enforce_pure_deps = true
+netkit = ["Net"]
+
 [dependencies]
 mylib = { path = "../mylib" }
 netkit = { git = "https://example.com/netkit.git", version = "^1.2.0" }
@@ -671,6 +689,8 @@ netkit = { git = "https://example.com/netkit.git", version = "^1.2.0" }
         assert_eq!(m.link_dirs, vec!["/opt/lib"]);
         assert_eq!(m.resolved_c_sources(), vec![root.join("c/shim.c")]);
         assert!(m.verify_gate);
+        assert!(m.enforce_pure_deps);
+        assert_eq!(m.allowed_caps.get("netkit"), Some(&vec!["Net".to_string()]));
         assert_eq!(m.resolved_specs_lock(), Some(root.join("specs/specs.lock")));
         assert_eq!(
             m.path_deps.get("mylib"),

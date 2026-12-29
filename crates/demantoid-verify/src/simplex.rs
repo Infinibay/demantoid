@@ -447,12 +447,74 @@ impl LiaSolver {
                     }
                 }
                 None => {
-                    self.unsat = true;
-                    return LpResult::Unsat;
+                    // Zero-search independent Farkas row certificate check:
+                    // verify from raw variable bounds alone that row `i` is truly infeasible
+                    // before declaring UNSAT (fail-closed to `Limit` on any internal discrepancy).
+                    if self.verify_unsat_row_certificate(i, too_low) {
+                        self.unsat = true;
+                        return LpResult::Unsat;
+                    }
+                    return LpResult::Limit;
                 }
             }
         }
         LpResult::Limit
+    }
+
+    /// Independent, zero-search Farkas certificate check for a Simplex UNSAT tableau row.
+    ///
+    /// Given basic row `x_i = sum_j a_ij * x_j`:
+    /// - If `too_low` (`x_i` needs to increase to `lb_i`): every `a_ij > 0` must have a finite
+    ///   `ub_j` and every `a_ij < 0` must have a finite `lb_j`, and the exact rational maximum
+    ///   `sum_{a_ij > 0} a_ij * ub_j + sum_{a_ij < 0} a_ij * lb_j` must be strictly `< lb_i`.
+    /// - If `!too_low` (`x_i` needs to decrease to `ub_i`): every `a_ij > 0` must have a finite
+    ///   `lb_j` and every `a_ij < 0` must have a finite `ub_j`, and the exact rational minimum
+    ///   `sum_{a_ij > 0} a_ij * lb_j + sum_{a_ij < 0} a_ij * ub_j` must be strictly `> ub_i`.
+    pub fn verify_unsat_row_certificate(&self, basic_var: usize, too_low: bool) -> bool {
+        let Some(row) = self.basic_rows.get(&basic_var) else {
+            return false;
+        };
+        if too_low {
+            let Some(lb_i) = &self.lower[basic_var] else {
+                return false;
+            };
+            let mut max_rhs = BigRat::zero();
+            for (&j, a_ij) in row {
+                if a_ij.is_zero() {
+                    continue;
+                }
+                let bound = if a_ij.is_pos() {
+                    self.upper.get(j).and_then(|b| b.as_ref())
+                } else {
+                    self.lower.get(j).and_then(|b| b.as_ref())
+                };
+                let Some(b) = bound else {
+                    return false;
+                };
+                max_rhs = &max_rhs + &(a_ij * &BigRat::from_int(b.clone()));
+            }
+            max_rhs < BigRat::from_int(lb_i.clone())
+        } else {
+            let Some(ub_i) = &self.upper[basic_var] else {
+                return false;
+            };
+            let mut min_rhs = BigRat::zero();
+            for (&j, a_ij) in row {
+                if a_ij.is_zero() {
+                    continue;
+                }
+                let bound = if a_ij.is_pos() {
+                    self.lower.get(j).and_then(|b| b.as_ref())
+                } else {
+                    self.upper.get(j).and_then(|b| b.as_ref())
+                };
+                let Some(b) = bound else {
+                    return false;
+                };
+                min_rhs = &min_rhs + &(a_ij * &BigRat::from_int(b.clone()));
+            }
+            min_rhs > BigRat::from_int(ub_i.clone())
+        }
     }
 
     /// Push any non-basic variable with a fractional coefficient in row `i` to one of its bounds
@@ -852,5 +914,36 @@ mod tests {
             }
             other => panic!("expected Sat, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unsat_row_certificate_accepts_infeasible_and_rejects_feasible() {
+        // Infeasible LP: x <= 5, y <= 3, x + y >= 10 -> stored as slack s = -x - y <= -10 (too_low = false)
+        let mut s = LiaSolver::new(2);
+        s.add_le(&[(0, BigInt::one())], BigInt::from_i64(5));
+        s.add_le(&[(1, BigInt::one())], BigInt::from_i64(3));
+        s.add_ge(&[(0, BigInt::one()), (1, BigInt::one())], BigInt::from_i64(10));
+        assert_eq!(s.check_lp(), LpResult::Unsat);
+        let slack = *s.basic_rows.keys().next().expect("slack row exists");
+        assert!(
+            s.verify_unsat_row_certificate(slack, false),
+            "valid Farkas UNSAT row must pass certificate verification"
+        );
+        assert!(
+            !s.verify_unsat_row_certificate(slack, true),
+            "wrong direction must fail certificate verification"
+        );
+
+        // Feasible LP: x <= 5, y <= 5, x + y >= 10 -> min(-x - y) = -10 is NOT > -10 -> MUST reject!
+        let mut sat = LiaSolver::new(2);
+        sat.add_le(&[(0, BigInt::one())], BigInt::from_i64(5));
+        sat.add_le(&[(1, BigInt::one())], BigInt::from_i64(5));
+        sat.add_ge(&[(0, BigInt::one()), (1, BigInt::one())], BigInt::from_i64(10));
+        let sat_slack = *sat.basic_rows.keys().next().expect("slack row exists");
+        assert!(
+            !sat.verify_unsat_row_certificate(sat_slack, false),
+            "feasible row MUST be rejected by independent UNSAT certificate checker"
+        );
+        assert_eq!(sat.check_lp(), LpResult::Sat);
     }
 }

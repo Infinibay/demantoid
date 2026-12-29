@@ -214,6 +214,7 @@ impl<'a> VirLowerer<'a> {
         &self,
         entry: &FnEntry<'a>,
         out: &mut Vec<VirObligation>,
+        spec_profiles: &mut Vec<VirFnSpecProfile>,
     ) -> Result<Vec<(String, Span)>, Vec<Diagnostic>> {
         let f = entry.decl;
         let fn_name = &entry.full_name;
@@ -478,6 +479,18 @@ impl<'a> VirLowerer<'a> {
                 assumptions: all_assumptions,
                 goal: ex.goal,
             });
+        }
+
+        // 2d. GPU concurrency obligations (barrier convergence + symbolic data-race freedom)
+        if f.modifiers.is_gpu {
+            Self::emit_gpu_concurrency_obligations(
+                fn_name,
+                &params,
+                &hyps,
+                &collector.gpu_barriers,
+                &collector.gpu_writes,
+                out,
+            );
         }
 
         // 3. Postcondition (`ensures`), struct invariant preservation, and refined return type obligations
@@ -746,9 +759,390 @@ impl<'a> VirLowerer<'a> {
             self.in_bool_obligation_cps.set(prev_bool_cps);
         }
 
+        // 4. Record contract profile for `--audit-specs` (vacuity, tautology & adversarial witnesses)
+        if !f.modifiers.is_spec {
+            let has_explicit_requires = f
+                .contracts
+                .iter()
+                .any(|c| matches!(c.kind, ContractKind::Requires))
+                || self.has_refined_params(f);
+            if has_explicit_requires || !ensures_clauses.is_empty() {
+                let ret_ty = f
+                    .ret
+                    .as_ref()
+                    .map(|r| self.vir_type(&r.ty))
+                    .unwrap_or(VirType::Unit);
+                let mut post_params = Vec::new();
+                let mut post_type_bounds = Vec::new();
+                let mut spec_ensures_env = init_env.clone();
+
+                if let Some(r) = &f.ret {
+                    if !matches!(ret_ty, VirType::Unit) {
+                        post_params.push((ret_binding.clone(), ret_ty.clone()));
+                        let rv = VirExpr::Var(ret_binding.clone());
+                        post_type_bounds.extend(self.type_bounds_for(
+                            &rv,
+                            &r.ty,
+                            &fn_const_env,
+                            &var_types,
+                        ));
+                        spec_ensures_env.insert(ret_binding.clone(), rv);
+                    }
+                }
+                for (mp, mty) in &mut_struct_params {
+                    let post_name = format!("{mp}_post");
+                    let pv = VirExpr::Var(post_name.clone());
+                    let mvty = self.vir_type(mty);
+                    post_params.push((post_name, mvty));
+                    post_type_bounds.extend(self.type_bounds_for(
+                        &pv,
+                        mty,
+                        &fn_const_env,
+                        &var_types,
+                    ));
+                    spec_ensures_env.insert(mp.clone(), pv);
+                }
+
+                let mut lowered_ensures = Vec::new();
+                for c in &ensures_clauses {
+                    let lowered =
+                        self.lower_expr_internal(&c.expr, None, &spec_ensures_env, &var_types);
+                    lowered_ensures.push((c.span, lowered));
+                }
+
+                spec_profiles.push(VirFnSpecProfile {
+                    fn_name: fn_name.clone(),
+                    span: f.span,
+                    params: params.clone(),
+                    pre_assumptions: hyps.clone(),
+                    has_explicit_requires,
+                    ret_binding: ret_binding.clone(),
+                    ret_ty,
+                    post_params,
+                    post_type_bounds,
+                    ensures_clauses: lowered_ensures,
+                });
+            }
+        }
+
         *self.current_var_type_exprs.borrow_mut() = prev_vte;
         *self.current_const_env.borrow_mut() = prev_cenv;
         Ok(collector.callees_seen)
+    }
+
+    fn emit_gpu_concurrency_obligations(
+        fn_name: &str,
+        params: &[(String, VirType)],
+        hyps: &[VirExpr],
+        barriers: &[GpuBarrierCheck],
+        writes: &[GpuWriteCheck],
+        out: &mut Vec<VirObligation>,
+    ) {
+        const WG_VARYING: &[&str] = &[
+            "__gpu_id",
+            "__gpu_thread_id_x",
+            "__gpu_thread_id_y",
+            "__gpu_lane_id",
+        ];
+        const GLOBAL_VARYING: &[&str] = &[
+            "__gpu_id",
+            "__gpu_block_id_x",
+            "__gpu_thread_id_x",
+            "__gpu_block_id_y",
+            "__gpu_thread_id_y",
+            "__gpu_lane_id",
+        ];
+
+        fn collect_vars_in(e: &VirExpr, out: &mut HashSet<String>) {
+            match e {
+                VirExpr::Var(n) => {
+                    out.insert(n.clone());
+                }
+                VirExpr::Neg(a)
+                | VirExpr::Not(a)
+                | VirExpr::Field { base: a, .. }
+                | VirExpr::IsVariant { expr: a, .. }
+                | VirExpr::CtorArg { expr: a, .. } => {
+                    collect_vars_in(a, out);
+                }
+                VirExpr::Add(a, b)
+                | VirExpr::Sub(a, b)
+                | VirExpr::Mul(a, b)
+                | VirExpr::TDiv(a, b)
+                | VirExpr::TMod(a, b)
+                | VirExpr::BitAnd(a, b)
+                | VirExpr::BitOr(a, b)
+                | VirExpr::BitXor(a, b)
+                | VirExpr::Shl(a, b)
+                | VirExpr::Shr(a, b)
+                | VirExpr::Eq(a, b)
+                | VirExpr::Ne(a, b)
+                | VirExpr::Lt(a, b)
+                | VirExpr::Le(a, b)
+                | VirExpr::Gt(a, b)
+                | VirExpr::Ge(a, b)
+                | VirExpr::And(a, b)
+                | VirExpr::Or(a, b)
+                | VirExpr::Implies(a, b)
+                | VirExpr::Select { array: a, index: b }
+                | VirExpr::CountBool { array: a, len: b, .. }
+                | VirExpr::SeqSum { array: a, len: b, .. } => {
+                    collect_vars_in(a, out);
+                    collect_vars_in(b, out);
+                }
+                VirExpr::Ite(cond, then_e, else_e) => {
+                    collect_vars_in(cond, out);
+                    collect_vars_in(then_e, out);
+                    collect_vars_in(else_e, out);
+                }
+                VirExpr::Let { name, val, body } => {
+                    collect_vars_in(val, out);
+                    let mut inner = HashSet::new();
+                    collect_vars_in(body, &mut inner);
+                    inner.remove(name);
+                    out.extend(inner);
+                }
+                VirExpr::StructUpdate { base, updates } => {
+                    collect_vars_in(base, out);
+                    for (_, v) in updates {
+                        collect_vars_in(v, out);
+                    }
+                }
+                VirExpr::Store { array, index, value } => {
+                    collect_vars_in(array, out);
+                    collect_vars_in(index, out);
+                    collect_vars_in(value, out);
+                }
+                VirExpr::ForallRange { var, lo, hi, body } => {
+                    collect_vars_in(lo, out);
+                    collect_vars_in(hi, out);
+                    let mut inner = HashSet::new();
+                    collect_vars_in(body, &mut inner);
+                    inner.remove(var);
+                    out.extend(inner);
+                }
+                VirExpr::FnCall { args, .. } | VirExpr::Ctor { args, .. } => {
+                    for a in args {
+                        collect_vars_in(a, out);
+                    }
+                }
+                VirExpr::StructLit { fields, .. } => {
+                    for (_, v) in fields {
+                        collect_vars_in(v, out);
+                    }
+                }
+                VirExpr::Int(_) | VirExpr::Bool(_) | VirExpr::Unit | VirExpr::Opaque(_) => {}
+            }
+        }
+
+        fn conjoin(exprs: &[VirExpr]) -> VirExpr {
+            exprs
+                .iter()
+                .cloned()
+                .reduce(VirExpr::and)
+                .unwrap_or(VirExpr::Bool(true))
+        }
+
+        let uniform_param_names: HashSet<&str> = params
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .filter(|n| !GLOBAL_VARYING.contains(n))
+            .collect();
+
+        // (a) Barrier convergence: if any active guard before `gpu.barrier!` depends on
+        // workgroup-varying coordinates or thread-local loop state, prove that any two
+        // distinct threads in the same workgroup agree on reaching the barrier (`g(t1) <=> g(t2)`).
+        for (bi, bc) in barriers.iter().enumerate() {
+            let mut guard_vars = HashSet::new();
+            for g in &bc.guards {
+                collect_vars_in(g, &mut guard_vars);
+            }
+            let varying_vars: Vec<String> = guard_vars
+                .iter()
+                .filter(|v| {
+                    WG_VARYING.contains(&v.as_str())
+                        || (!uniform_param_names.contains(v.as_str())
+                            && !matches!(v.as_str(), "__gpu_block_id_x" | "__gpu_block_id_y"))
+                })
+                .cloned()
+                .collect();
+            if varying_vars.is_empty() {
+                continue;
+            }
+
+            let mut rename_set: HashSet<String> =
+                WG_VARYING.iter().map(|s| (*s).to_string()).collect();
+            rename_set.extend(varying_vars);
+
+            let mut s1 = HashMap::new();
+            let mut s2 = HashMap::new();
+            let mut ob_params: Vec<(String, VirType)> = params
+                .iter()
+                .filter(|(n, _)| !rename_set.contains(n))
+                .cloned()
+                .collect();
+            let mut sorted_renames: Vec<String> = rename_set.into_iter().collect();
+            sorted_renames.sort();
+            for v in &sorted_renames {
+                let v1 = format!("{v}_t1");
+                let v2 = format!("{v}_t2");
+                ob_params.push((v1.clone(), VirType::Int));
+                ob_params.push((v2.clone(), VirType::Int));
+                s1.insert(v.clone(), VirExpr::Var(v1));
+                s2.insert(v.clone(), VirExpr::Var(v2));
+            }
+
+            let mut assumptions = Vec::new();
+            for h in hyps {
+                let h1 = h.substitute(&s1);
+                let h2 = h.substitute(&s2);
+                assumptions.push(h1.clone());
+                if h2 != h1 {
+                    assumptions.push(h2);
+                }
+            }
+            // Two distinct threads in the same workgroup
+            assumptions.push(VirExpr::ne(
+                VirExpr::Var("__gpu_id_t1".to_string()),
+                VirExpr::Var("__gpu_id_t2".to_string()),
+            ));
+            assumptions.push(VirExpr::or(
+                VirExpr::ne(
+                    VirExpr::Var("__gpu_thread_id_x_t1".to_string()),
+                    VirExpr::Var("__gpu_thread_id_x_t2".to_string()),
+                ),
+                VirExpr::ne(
+                    VirExpr::Var("__gpu_thread_id_y_t1".to_string()),
+                    VirExpr::Var("__gpu_thread_id_y_t2".to_string()),
+                ),
+            ));
+
+            let g1 = conjoin(&bc.guards.iter().map(|g| g.substitute(&s1)).collect::<Vec<_>>());
+            let g2 = conjoin(&bc.guards.iter().map(|g| g.substitute(&s2)).collect::<Vec<_>>());
+            let goal = VirExpr::and(
+                VirExpr::implies(g1.clone(), g2.clone()),
+                VirExpr::implies(g2, g1),
+            );
+            out.push(VirObligation {
+                name: format!("{fn_name}_gpu_barrier_conv_{bi}"),
+                fn_name: fn_name.to_string(),
+                kind: ObligationKind::GpuBarrierConvergent,
+                span: bc.span,
+                params: ob_params,
+                assumptions,
+                goal,
+            });
+        }
+
+        // (b) Inter-thread data-race freedom on `mut GpuSlice[T]` writes:
+        // for every pair of writes `(wi, wj)` to the same slice (including `i == j`),
+        // prove that two distinct global threads `(t1 != t2)` that both execute their writes
+        // must write to distinct indices (`idx_i(t1) != idx_j(t2)`).
+        let mut grouped: Vec<(String, Vec<&GpuWriteCheck>)> = Vec::new();
+        for w in writes {
+            if let Some((_, list)) = grouped.iter_mut().find(|(name, _)| name == &w.slice_name) {
+                list.push(w);
+            } else {
+                grouped.push((w.slice_name.clone(), vec![w]));
+            }
+        }
+
+        let mut race_idx = 0usize;
+        for (slice_name, slice_writes) in grouped {
+            for (i, wi) in slice_writes.iter().enumerate() {
+                for wj in &slice_writes[i..] {
+                    let mut all_vars = HashSet::new();
+                    collect_vars_in(&wi.index, &mut all_vars);
+                    collect_vars_in(&wj.index, &mut all_vars);
+                    for g in wi.guards.iter().chain(wj.guards.iter()) {
+                        collect_vars_in(g, &mut all_vars);
+                    }
+                    let mut rename_set: HashSet<String> =
+                        GLOBAL_VARYING.iter().map(|s| (*s).to_string()).collect();
+                    for v in all_vars {
+                        if !uniform_param_names.contains(v.as_str()) {
+                            rename_set.insert(v);
+                        }
+                    }
+
+                    let mut s1 = HashMap::new();
+                    let mut s2 = HashMap::new();
+                    let mut ob_params: Vec<(String, VirType)> = params
+                        .iter()
+                        .filter(|(n, _)| !rename_set.contains(n))
+                        .cloned()
+                        .collect();
+                    let mut sorted_renames: Vec<String> = rename_set.into_iter().collect();
+                    sorted_renames.sort();
+                    for v in &sorted_renames {
+                        let v1 = format!("{v}_t1");
+                        let v2 = format!("{v}_t2");
+                        ob_params.push((v1.clone(), VirType::Int));
+                        ob_params.push((v2.clone(), VirType::Int));
+                        s1.insert(v.clone(), VirExpr::Var(v1));
+                        s2.insert(v.clone(), VirExpr::Var(v2));
+                    }
+
+                    let mut assumptions = Vec::new();
+                    for h in hyps {
+                        let h1 = h.substitute(&s1);
+                        let h2 = h.substitute(&s2);
+                        assumptions.push(h1.clone());
+                        if h2 != h1 {
+                            assumptions.push(h2);
+                        }
+                    }
+                    // Two distinct global threads
+                    assumptions.push(VirExpr::ne(
+                        VirExpr::Var("__gpu_id_t1".to_string()),
+                        VirExpr::Var("__gpu_id_t2".to_string()),
+                    ));
+                    assumptions.push(VirExpr::or(
+                        VirExpr::or(
+                            VirExpr::ne(
+                                VirExpr::Var("__gpu_block_id_x_t1".to_string()),
+                                VirExpr::Var("__gpu_block_id_x_t2".to_string()),
+                            ),
+                            VirExpr::ne(
+                                VirExpr::Var("__gpu_thread_id_x_t1".to_string()),
+                                VirExpr::Var("__gpu_thread_id_x_t2".to_string()),
+                            ),
+                        ),
+                        VirExpr::or(
+                            VirExpr::ne(
+                                VirExpr::Var("__gpu_block_id_y_t1".to_string()),
+                                VirExpr::Var("__gpu_block_id_y_t2".to_string()),
+                            ),
+                            VirExpr::ne(
+                                VirExpr::Var("__gpu_thread_id_y_t1".to_string()),
+                                VirExpr::Var("__gpu_thread_id_y_t2".to_string()),
+                            ),
+                        ),
+                    ));
+                    for g in &wi.guards {
+                        assumptions.push(g.substitute(&s1));
+                    }
+                    for g in &wj.guards {
+                        assumptions.push(g.substitute(&s2));
+                    }
+
+                    let idx1 = wi.index.substitute(&s1);
+                    let idx2 = wj.index.substitute(&s2);
+                    out.push(VirObligation {
+                        name: format!("{fn_name}_gpu_race_{slice_name}_{race_idx}"),
+                        fn_name: fn_name.to_string(),
+                        kind: ObligationKind::GpuDataRaceFree {
+                            slice_name: slice_name.clone(),
+                        },
+                        span: wj.span,
+                        params: ob_params,
+                        assumptions,
+                        goal: VirExpr::ne(idx1, idx2),
+                    });
+                    race_idx += 1;
+                }
+            }
+        }
     }
 
 }

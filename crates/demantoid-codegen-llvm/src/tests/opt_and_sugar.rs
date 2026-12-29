@@ -1068,6 +1068,26 @@ end
     let opts_o0 = CodegenOptions::for_level(OptLevel::O0, TargetArch::host());
     let ir_o0 = emit_llvm_ir(&checked, &opts_o0).expect("emit ir o0");
     assert!(ir_o0.contains("@dm_rt_contract_fail_at"), "O0 debug build must use dm_rt_contract_fail_at");
+
+    // `--retain-guards` quarantine at O3: MUST suppress `@llvm.assume` and retain runtime guards
+    // even on `verified def` with `runtime_contracts: false`!
+    let opts_quarantine = CodegenOptions {
+        opt_level: OptLevel::O3,
+        runtime_contracts: false,
+        retain_guards: true,
+        contract_mode: ContractMode::Always,
+        ..Default::default()
+    };
+    let ir_q = emit_llvm_ir(&checked, &opts_quarantine).expect("emit ir quarantine");
+    let ver_q = ir_q.split("verified_pos(").nth(1).unwrap().split("define ").next().unwrap();
+    assert!(
+        ver_q.contains("@dm_contract_fail"),
+        "--retain-guards must preserve runtime contract checks on verified def:\n{ver_q}"
+    );
+    assert!(
+        !ver_q.contains("@llvm.assume"),
+        "--retain-guards must quarantine and suppress @llvm.assume:\n{ver_q}"
+    );
 }
 
 #[test]

@@ -703,7 +703,25 @@ impl Checker {
                 _ => Ty::Unknown,
             },
             Ty::Task(inner) => match field {
-                "wait" | "await" | "join" => inner.as_ref().clone(),
+                "wait" | "await" | "join" => {
+                    if let Some(lock_span) = ctx.in_locked_block {
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "cannot call `.{field}` on a task while holding a `Locked[T]` OS mutex (risk of deadlock)"
+                                ),
+                                span,
+                            )
+                            .with_code("M0041")
+                            .with_label(format!("blocking/suspending `.{field}` inside `Locked[T].lock!`"))
+                            .with_secondary_label(lock_span, "mutex lock is held from here")
+                            .with_help(format!(
+                                "copy or extract the data you need, exit the `lock!` block, and then call `.{field}`"
+                            )),
+                        );
+                    }
+                    inner.as_ref().clone()
+                }
                 _ => Ty::Unknown,
             },
             Ty::Float64

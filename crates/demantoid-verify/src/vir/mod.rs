@@ -58,12 +58,28 @@ struct ExtraCheck {
     span: Span,
 }
 
+#[derive(Debug, Clone)]
+struct GpuBarrierCheck {
+    guards: Vec<VirExpr>,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct GpuWriteCheck {
+    slice_name: String,
+    index: VirExpr,
+    guards: Vec<VirExpr>,
+    span: Span,
+}
+
 #[derive(Default)]
 struct CheckCollector {
     divs: Vec<DivCheck>,
     calls: Vec<CallCheck>,
     casts: Vec<CastCheck>,
     extra: Vec<ExtraCheck>,
+    gpu_barriers: Vec<GpuBarrierCheck>,
+    gpu_writes: Vec<GpuWriteCheck>,
     callees_seen: Vec<(String, Span)>,
 }
 
@@ -414,6 +430,7 @@ impl<'a> VirLowerer<'a> {
 
         // Pass 2: collect all proof obligations for local verified/total/spec functions with bodies
         let mut obligations = Vec::new();
+        let mut spec_profiles = Vec::new();
         let mut call_graph: HashMap<String, Vec<(String, Span)>> = HashMap::new();
         let mut checked_in_graph: HashSet<String> = HashSet::new();
         let mut diagnostics = Vec::new();
@@ -425,7 +442,8 @@ impl<'a> VirLowerer<'a> {
                     && f.modifiers.trusted_reason.is_none();
             if is_checked_fn && f.body.is_some() {
                 let prev_spec = self.in_spec_fn.replace(f.modifiers.is_spec);
-                let callees_res = self.collect_fn_obligations(entry, &mut obligations);
+                let callees_res =
+                    self.collect_fn_obligations(entry, &mut obligations, &mut spec_profiles);
                 self.in_spec_fn.set(prev_spec);
                 let mut callees = callees_res?;
                 // Also record calls to unverified local helpers so mutual recursion
@@ -507,6 +525,7 @@ impl<'a> VirLowerer<'a> {
             name: module.to_string(),
             functions: self.fn_summaries.clone(),
             obligations,
+            spec_profiles,
         })
     }
 

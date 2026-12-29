@@ -289,6 +289,17 @@ impl<'a> VirLowerer<'a> {
                 for a in args {
                     self.collect_body_checks(&a.value, guards, env, var_types, out);
                 }
+                // Check `gpu.barrier!()` call form for divergent control-flow detection
+                if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
+                    if field == "barrier!"
+                        && matches!(&base.kind, ExprKind::Ident(n) if n == "gpu")
+                    {
+                        out.gpu_barriers.push(GpuBarrierCheck {
+                            guards: guards.clone(),
+                            span: expr.span,
+                        });
+                    }
+                }
                 // Check `.trunc_div(rhs)` safety
                 if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
                     if field == "trunc_div" && args.len() == 1 {
@@ -366,7 +377,14 @@ impl<'a> VirLowerer<'a> {
                 let pre_base_env = env.clone();
                 let pre_base_types = var_types.clone();
                 self.collect_body_checks(base, guards, env, var_types, out);
-                if field == "to_u64_exact" {
+                if field == "barrier!"
+                    && matches!(&base.kind, ExprKind::Ident(n) if n == "gpu")
+                {
+                    out.gpu_barriers.push(GpuBarrierCheck {
+                        guards: guards.clone(),
+                        span: expr.span,
+                    });
+                } else if field == "to_u64_exact" {
                     let b_vir =
                         self.lower_expr_internal(base, None, &pre_base_env, &pre_base_types);
                     out.casts.push(CastCheck {

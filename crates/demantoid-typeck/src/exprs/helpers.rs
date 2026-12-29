@@ -76,12 +76,32 @@ impl Checker {
         }
     }
 
+    pub(crate) fn is_ty_linear(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Struct { name, .. } => {
+                let base = name.split('[').next().unwrap_or(name);
+                self.structs.get(name).is_some_and(|s| s.is_linear)
+                    || self.structs.get(base).is_some_and(|s| s.is_linear)
+            }
+            Ty::Option(inner) | Ty::Refined { base: inner, .. } => self.is_ty_linear(inner),
+            Ty::Result(ok, err) => self.is_ty_linear(ok) || self.is_ty_linear(err),
+            Ty::Tuple(elems) => elems.iter().any(|e| self.is_ty_linear(e)),
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_ty_copy(&self, ty: &Ty) -> bool {
+        if self.is_ty_linear(ty) {
+            return false;
+        }
         let mut visiting = HashSet::new();
         self.is_ty_copy_inner(ty, &mut visiting)
     }
 
     fn is_ty_copy_inner(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
+        if self.is_ty_linear(ty) {
+            return false;
+        }
         match ty {
             Ty::Enum(ename) => {
                 if !visiting.insert(ename.clone()) {

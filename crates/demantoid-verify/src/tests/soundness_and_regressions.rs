@@ -1277,3 +1277,228 @@ end
     verify_program(&check_str(bad_box_div).unwrap(), &VerifyOptions::default())
         .expect_err("unguarded division by Box[Int64].value MUST be rejected");
 }
+
+#[test]
+fn verifier_spec_audit_detects_vacuity_tautologies_and_adversarial_witnesses() {
+    let opts = VerifyOptions {
+        audit_specs: true,
+        ..Default::default()
+    };
+
+    // 1. Vacuous `requires`: contradictory preconditions (`x > 10 && x < 5`)
+    let vacuous_src = r#"
+module AuditVacuous
+
+verified total def impossible_pre(x: Int64) -> r: Int64
+  requires x > 10 && x < 5
+  ensures  r == 999
+  0
+end
+"#;
+    let out = verify_program(&check_str(vacuous_src).unwrap(), &opts)
+        .expect("vacuous contract passes proof vacuously, then spec_audit catches it");
+    let sa = out.spec_audit.expect("spec_audit report must be present");
+    assert!(
+        sa.has_vacuous(),
+        "spec_audit MUST flag contradictory `requires x > 10 && x < 5` as vacuous: {sa:?}"
+    );
+
+    // 2. Tautological `ensures` on pure fn (`r >= 0` for UInt64) AND on MVS `mut` fn (`old(a.bal) >= 0`)
+    let taut_src = r#"
+module AuditTaut
+
+struct Boxed
+  bal: UInt64
+end
+
+verified total def trivial_u64(x: UInt64) -> r: UInt64
+  ensures r >= 0
+  x
+end
+
+verified total def trivial_mut(mut b: Boxed)
+  ensures old(b.bal) >= 0
+  b.bal = 1
+end
+"#;
+    let out = verify_program(&check_str(taut_src).unwrap(), &opts).unwrap();
+    let sa = out.spec_audit.unwrap();
+    assert!(!sa.has_vacuous());
+    let taut_fns: Vec<&str> = sa
+        .findings
+        .iter()
+        .filter(|f| f.kind == crate::SpecAuditKind::TautologicalEnsures)
+        .map(|f| f.fn_name.as_str())
+        .collect();
+    assert!(
+        taut_fns.contains(&"trivial_u64") && taut_fns.contains(&"trivial_mut"),
+        "both pure and mut tautological postconditions MUST be flagged: {taut_fns:?}"
+    );
+
+    // 3. Non-vacuous, non-tautological spec with slack -> clean findings + adversarial witnesses
+    let slack_src = r#"
+module AuditSlack
+
+verified total def loose_inc(x: Int64) -> r: Int64
+  requires x >= 0 && x < 100
+  ensures  r > x
+  x + 1
+end
+"#;
+    let out = verify_program(&check_str(slack_src).unwrap(), &opts).unwrap();
+    let sa = out.spec_audit.unwrap();
+    assert!(
+        sa.findings.is_empty(),
+        "sound non-tautological spec should have 0 audit findings: {:?}",
+        sa.findings
+    );
+    assert!(
+        !sa.witnesses.is_empty(),
+        "spec_audit should synthesize adversarial boundary witnesses allowed by `r > x`"
+    );
+    assert!(
+        sa.witnesses.iter().any(|w| w.probe_label == "max_i64_output" || w.probe_label == "large_output"),
+        "loose `r > x` contract should expose extreme output witness: {:?}",
+        sa.witnesses
+    );
+}
+
+#[test]
+fn verifier_gpu_barrier_convergence_and_data_race_positive_and_negative() {
+    // Positive 1: uniform barrier before divergent return + injective write `out[i]`
+    let good_gpu = r#"
+module GoodGpuConcurrency
+
+verified gpu kernel def uniform_barrier_and_injective(
+  x: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 0 && x.len == n && out.len == n
+  gpu.barrier!
+  if gpu.block_id == 0
+    gpu.barrier!
+  end
+  i = gpu.id
+  return if i >= n
+  out[i] = x[i]
+  out[i] = x[i]
+end
+
+verified gpu kernel def strided_injective(
+  x: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 0 && n <= 1000000 && x.len == n && out.len == n * 2
+  i = gpu.id
+  return if i >= n
+  out[i * 2] = x[i]
+end
+"#;
+    let rep = verify_program(&check_str(good_gpu).unwrap(), &VerifyOptions::default())
+        .expect("uniform GPU barriers and injective writes must verify cleanly");
+    assert!(rep.verified && rep.theorems_proved >= 4);
+
+    // Negative 1 (adversarial): `gpu.barrier!` AFTER divergent early `return if gpu.id >= n` -> DEADLOCK!
+    let bad_barrier_after_return = r#"
+module BadGpuBarrierReturn
+
+verified gpu kernel def deadlock_after_return(
+  x: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 0 && x.len == n && out.len == n
+  i = gpu.id
+  return if i >= n
+  gpu.barrier!
+  out[i] = x[i]
+end
+"#;
+    let errs = verify_program(&check_str(bad_barrier_after_return).unwrap(), &VerifyOptions::default())
+        .expect_err("gpu.barrier! after thread-divergent early return MUST be rejected");
+    assert!(
+        errs.iter().any(|d| d.code.as_deref() == Some("V0014")),
+        "expected V0014 divergent barrier diagnostic, got: {errs:?}"
+    );
+
+    // Negative 2 (adversarial): `gpu.barrier!` inside `if gpu.thread_id < 16` -> DEADLOCK!
+    let bad_barrier_if = r#"
+module BadGpuBarrierIf
+
+verified gpu kernel def deadlock_in_if(
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 0 && out.len == n
+  if gpu.thread_id < 16
+    gpu.barrier!
+  end
+end
+"#;
+    let errs = verify_program(&check_str(bad_barrier_if).unwrap(), &VerifyOptions::default())
+        .expect_err("gpu.barrier! inside thread-divergent if MUST be rejected");
+    assert!(errs.iter().any(|d| d.code.as_deref() == Some("V0014")));
+
+    // Negative 3 (adversarial): constant index write `out[0] = ...` -> DATA RACE!
+    let bad_race_const = r#"
+module BadGpuRaceConst
+
+verified gpu kernel def race_on_zero(
+  x: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 1 && x.len == n && out.len == n
+  i = gpu.id
+  return if i >= n
+  out[0] = x[i]
+end
+"#;
+    let errs = verify_program(&check_str(bad_race_const).unwrap(), &VerifyOptions::default())
+        .expect_err("writing out[0] from all threads MUST fail data-race check");
+    assert!(
+        errs.iter().any(|d| d.code.as_deref() == Some("V0015")),
+        "expected V0015 GPU data race diagnostic, got: {errs:?}"
+    );
+
+    // Negative 4 (adversarial): non-injective `out[i / 2]` -> DATA RACE!
+    let bad_race_div = r#"
+module BadGpuRaceDiv
+
+verified gpu kernel def race_div_two(
+  x: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 2 && x.len == n && out.len == n
+  i = gpu.id
+  return if i >= n
+  out[i / 2] = x[i]
+end
+"#;
+    let errs = verify_program(&check_str(bad_race_div).unwrap(), &VerifyOptions::default())
+        .expect_err("non-injective out[i / 2] write MUST fail data-race check");
+    assert!(errs.iter().any(|d| d.code.as_deref() == Some("V0015")));
+
+    // Negative 5 (adversarial): cross-write overlap `out[i]` and `out[i + 1]` -> DATA RACE!
+    let bad_race_cross = r#"
+module BadGpuRaceCross
+
+verified gpu kernel def race_neighbor(
+  x: GpuSlice[Float32],
+  mut out: GpuSlice[Float32],
+  n: Int64
+)
+  requires n >= 2 && n <= 1000000 && x.len == n && out.len == n + 1
+  i = gpu.id
+  return if i >= n
+  out[i] = x[i]
+  out[i + 1] = x[i]
+end
+"#;
+    let errs = verify_program(&check_str(bad_race_cross).unwrap(), &VerifyOptions::default())
+        .expect_err("overlapping neighbor writes out[i] and out[i + 1] MUST fail data-race check");
+    assert!(errs.iter().any(|d| d.code.as_deref() == Some("V0015")));
+}

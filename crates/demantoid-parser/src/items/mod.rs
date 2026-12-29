@@ -240,7 +240,7 @@ impl Parser {
             TokenKind::Ident(s) if s == "static" => ItemKind::Static(self.parse_static(false)?),
             TokenKind::Ident(s) if s == "global_asm" => ItemKind::GlobalAsm(self.parse_global_asm()?),
             TokenKind::KwType => ItemKind::TypeAlias(self.parse_type_alias(false)?),
-            TokenKind::KwStruct => ItemKind::Struct(self.parse_struct(false, false)?),
+            TokenKind::KwStruct => ItemKind::Struct(self.parse_struct(false, false, false)?),
             TokenKind::KwEnum => ItemKind::Enum(self.parse_enum(false, false)?),
             TokenKind::Ident(s) if s == "indirect" && matches!(self.peek_at(1).kind, TokenKind::KwEnum) => {
                 self.bump();
@@ -255,7 +255,31 @@ impl Parser {
             TokenKind::Ident(s) if s == "factory" => ItemKind::Factory(self.parse_factory(false)?),
             TokenKind::Ident(s) if s == "view" && matches!(self.peek_at(1).kind, TokenKind::KwStruct) => {
                 self.bump();
-                ItemKind::Struct(self.parse_struct(false, true)?)
+                ItemKind::Struct(self.parse_struct(false, true, false)?)
+            }
+            TokenKind::Ident(s)
+                if s == "linear"
+                    && matches!(&self.peek_at(1).kind, TokenKind::Ident(v) if v == "view")
+                    && matches!(self.peek_at(2).kind, TokenKind::KwStruct) =>
+            {
+                self.bump();
+                self.bump();
+                ItemKind::Struct(self.parse_struct(false, true, true)?)
+            }
+            TokenKind::Ident(s)
+                if s == "linear" && matches!(self.peek_at(1).kind, TokenKind::KwStruct) =>
+            {
+                let sp = self.bump().span;
+                self.errors.push(
+                    Diagnostic::new(
+                        "`linear` structs must be stack-only second-class views (`linear view struct`)",
+                        sp,
+                    )
+                    .with_code("P0021")
+                    .with_label("`linear` cannot be applied to heap-storable `struct`")
+                    .with_help("write `linear view struct Name ... end` so the linear obligation stays confined to the stack"),
+                );
+                ItemKind::Struct(self.parse_struct(false, true, true)?)
             }
             TokenKind::KwPub => {
                 match &self.peek_at(1).kind {
@@ -273,14 +297,40 @@ impl Parser {
                     }
                     TokenKind::KwStruct => {
                         self.bump();
-                        ItemKind::Struct(self.parse_struct(true, false)?)
+                        ItemKind::Struct(self.parse_struct(true, false, false)?)
                     }
                     TokenKind::Ident(s)
                         if s == "view" && matches!(self.peek_at(2).kind, TokenKind::KwStruct) =>
                     {
                         self.bump();
                         self.bump();
-                        ItemKind::Struct(self.parse_struct(true, true)?)
+                        ItemKind::Struct(self.parse_struct(true, true, false)?)
+                    }
+                    TokenKind::Ident(s)
+                        if s == "linear"
+                            && matches!(&self.peek_at(2).kind, TokenKind::Ident(v) if v == "view")
+                            && matches!(self.peek_at(3).kind, TokenKind::KwStruct) =>
+                    {
+                        self.bump();
+                        self.bump();
+                        self.bump();
+                        ItemKind::Struct(self.parse_struct(true, true, true)?)
+                    }
+                    TokenKind::Ident(s)
+                        if s == "linear" && matches!(self.peek_at(2).kind, TokenKind::KwStruct) =>
+                    {
+                        self.bump();
+                        let sp = self.bump().span;
+                        self.errors.push(
+                            Diagnostic::new(
+                                "`linear` structs must be stack-only second-class views (`pub linear view struct`)",
+                                sp,
+                            )
+                            .with_code("P0021")
+                            .with_label("`linear` cannot be applied to heap-storable `struct`")
+                            .with_help("write `pub linear view struct Name ... end`"),
+                        );
+                        ItemKind::Struct(self.parse_struct(true, true, true)?)
                     }
                     TokenKind::KwEnum => {
                         self.bump();

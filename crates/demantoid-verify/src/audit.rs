@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use demantoid_ast::*;
@@ -5,6 +6,58 @@ use demantoid_typeck::CheckedProgram;
 
 use crate::escape_json;
 use crate::specs_hash::compute_specs_hash_checked;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Capability {
+    Fs,
+    Net,
+    Process,
+    Env,
+    Ffi,
+    Unsafe,
+    Gpu,
+}
+
+impl Capability {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Capability::Fs => "Fs",
+            Capability::Net => "Net",
+            Capability::Process => "Process",
+            Capability::Env => "Env",
+            Capability::Ffi => "Ffi",
+            Capability::Unsafe => "Unsafe",
+            Capability::Gpu => "Gpu",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fs" | "filesystem" => Some(Capability::Fs),
+            "net" | "network" => Some(Capability::Net),
+            "process" | "proc" => Some(Capability::Process),
+            "env" | "os" => Some(Capability::Env),
+            "ffi" => Some(Capability::Ffi),
+            "unsafe" | "trusted" => Some(Capability::Unsafe),
+            "gpu" => Some(Capability::Gpu),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleCapabilities {
+    pub module: String,
+    pub is_root: bool,
+    pub is_stdlib: bool,
+    pub capabilities: Vec<Capability>,
+}
+
+impl ModuleCapabilities {
+    pub fn is_pure(&self) -> bool {
+        self.capabilities.is_empty()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
@@ -21,6 +74,7 @@ pub struct AuditReport {
     pub total_fns: usize,
     pub entries: Vec<AuditEntry>,
     pub strict_ffi_violations: Vec<AuditEntry>,
+    pub module_capabilities: Vec<ModuleCapabilities>,
     pub specs_hash: String,
 }
 
@@ -55,6 +109,31 @@ impl AuditReport {
                 escape_json(&v.kind),
                 escape_json(&v.name),
                 escape_json(&v.reason),
+                comma
+            )
+            .unwrap();
+        }
+        writeln!(out, "  ],").unwrap();
+        writeln!(out, "  \"module_capabilities\": [").unwrap();
+        for (i, mc) in self.module_capabilities.iter().enumerate() {
+            let comma = if i + 1 < self.module_capabilities.len() {
+                ","
+            } else {
+                ""
+            };
+            let caps_json: Vec<String> = mc
+                .capabilities
+                .iter()
+                .map(|c| format!("\"{}\"", c.as_str()))
+                .collect();
+            writeln!(
+                out,
+                "    {{\"module\": \"{}\", \"is_root\": {}, \"is_stdlib\": {}, \"pure\": {}, \"capabilities\": [{}]}}{}",
+                escape_json(&mc.module),
+                mc.is_root,
+                mc.is_stdlib,
+                mc.is_pure(),
+                caps_json.join(", "),
                 comma
             )
             .unwrap();
@@ -99,6 +178,13 @@ pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
         &mut total_fns,
     );
 
+    let mut module_capabilities = Vec::new();
+    module_capabilities.push(analyze_program_capabilities(&checked.program, &module, true));
+    for imp in &checked.imported_programs {
+        let imp_mod = imp.module.as_deref().unwrap_or("<imported>");
+        module_capabilities.push(analyze_program_capabilities(imp, imp_mod, false));
+    }
+
     let specs_hash = compute_specs_hash_checked(checked, &entries);
     AuditReport {
         module,
@@ -106,7 +192,377 @@ pub fn audit_program(checked: &CheckedProgram) -> AuditReport {
         total_fns,
         entries,
         strict_ffi_violations,
+        module_capabilities,
         specs_hash,
+    }
+}
+
+fn is_stdlib_module_name(name: &str) -> bool {
+    name.starts_with("Std") || name == "Prelude"
+}
+
+fn analyze_program_capabilities(
+    prog: &Program,
+    mod_name: &str,
+    is_root: bool,
+) -> ModuleCapabilities {
+    let mut caps = BTreeSet::new();
+    collect_directive_capabilities(&prog.directives, &mut caps);
+    collect_item_capabilities(&prog.items, &mut caps);
+    ModuleCapabilities {
+        module: mod_name.to_string(),
+        is_root,
+        is_stdlib: !is_root && is_stdlib_module_name(mod_name),
+        capabilities: caps.into_iter().collect(),
+    }
+}
+
+fn collect_directive_capabilities(directives: &[Directive], caps: &mut BTreeSet<Capability>) {
+    for d in directives {
+        if let Directive::Import { path, .. } = d {
+            let joined = path.join(".");
+            match joined.as_str() {
+                "std.io.fs" => {
+                    caps.insert(Capability::Fs);
+                }
+                "std.net"
+                | "std.net.dns"
+                | "std.net.tls"
+                | "std.net.http"
+                | "std.net.ws"
+                | "std.crypto.tls" => {
+                    caps.insert(Capability::Net);
+                }
+                "std.os.process" => {
+                    caps.insert(Capability::Process);
+                }
+                "std.os" | "std.os.sys" => {
+                    caps.insert(Capability::Env);
+                }
+                "std.os.ffi" => {
+                    caps.insert(Capability::Ffi);
+                }
+                "std.data.sqlite" => {
+                    caps.insert(Capability::Fs);
+                    caps.insert(Capability::Ffi);
+                }
+                "std.gpu" | "std.ml" => {
+                    caps.insert(Capability::Gpu);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_item_capabilities(items: &[Item], caps: &mut BTreeSet<Capability>) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Module(m) => {
+                collect_directive_capabilities(&m.directives, caps);
+                collect_item_capabilities(&m.items, caps);
+            }
+            ItemKind::ExternSpec(_) => {
+                caps.insert(Capability::Ffi);
+            }
+            ItemKind::GlobalAsm(_) => {
+                caps.insert(Capability::Unsafe);
+            }
+            ItemKind::Fn(f) => collect_fn_capabilities(f, caps),
+            ItemKind::Impl(im) => {
+                for m in &im.methods {
+                    collect_fn_capabilities(m, caps);
+                }
+            }
+            ItemKind::Extend(ex) => {
+                for m in &ex.methods {
+                    collect_fn_capabilities(m, caps);
+                }
+            }
+            ItemKind::Trait(tr) => {
+                for m in &tr.methods {
+                    collect_fn_capabilities(m, caps);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_fn_capabilities(f: &FnDecl, caps: &mut BTreeSet<Capability>) {
+    if f.modifiers.trusted_reason.is_some() {
+        caps.insert(Capability::Unsafe);
+    }
+    if f.modifiers.is_gpu || f.modifiers.is_gpu_kernel {
+        caps.insert(Capability::Gpu);
+    }
+    if let Some(body) = &f.body {
+        match body {
+            FnBody::Expr(e) => collect_expr_capabilities(e, caps),
+            FnBody::Block(stmts) => {
+                for s in stmts {
+                    collect_stmt_capabilities(s, caps);
+                }
+            }
+        }
+    }
+}
+
+fn collect_stmt_capabilities(stmt: &Stmt, caps: &mut BTreeSet<Capability>) {
+    match &stmt.kind {
+        StmtKind::Expr(e) | StmtKind::TypedLet { value: e, .. } => {
+            collect_expr_capabilities(e, caps);
+        }
+        StmtKind::Assign { target, value, .. } => {
+            match target {
+                AssignTarget::Expr(lhs) => collect_expr_capabilities(lhs, caps),
+                AssignTarget::Multi(ts) => {
+                    for t in ts {
+                        collect_expr_capabilities(t, caps);
+                    }
+                }
+                AssignTarget::Tuple(_) | AssignTarget::StructFields(_) => {}
+            }
+            collect_expr_capabilities(value, caps);
+        }
+        StmtKind::Return { value, guard } => {
+            if let Some(v) = value {
+                collect_expr_capabilities(v, caps);
+            }
+            if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                collect_expr_capabilities(c, caps);
+            }
+        }
+        StmtKind::Break { guard } | StmtKind::Next { guard } => {
+            if let Some(PostfixGuard::If(c) | PostfixGuard::Unless(c)) = guard {
+                collect_expr_capabilities(c, caps);
+            }
+        }
+        StmtKind::While { cond, body, .. } => {
+            collect_expr_capabilities(cond, caps);
+            for s in body {
+                collect_stmt_capabilities(s, caps);
+            }
+        }
+        StmtKind::For { iter, body, .. } => {
+            collect_expr_capabilities(iter, caps);
+            for s in body {
+                collect_stmt_capabilities(s, caps);
+            }
+        }
+        StmtKind::Defer(body) | StmtKind::Proof(body) => {
+            for s in body {
+                collect_stmt_capabilities(s, caps);
+            }
+        }
+    }
+}
+
+fn collect_expr_capabilities(expr: &Expr, caps: &mut BTreeSet<Capability>) {
+    match &expr.kind {
+        ExprKind::TrustedBlock { body, .. } => {
+            caps.insert(Capability::Unsafe);
+            for s in body {
+                collect_stmt_capabilities(s, caps);
+            }
+        }
+        ExprKind::InlineAsm(asm) => {
+            caps.insert(Capability::Unsafe);
+            for op in &asm.operands {
+                if let AsmOperand::In { expr, .. } = op {
+                    collect_expr_capabilities(expr, caps);
+                }
+            }
+        }
+        ExprKind::FieldAccess { base, field, .. } => {
+            if let ExprKind::Ident(b) = &base.kind {
+                match b.as_str() {
+                    "File" | "Fs" => {
+                        caps.insert(Capability::Fs);
+                    }
+                    "TcpStream" | "TcpListener" | "UdpSocket" | "Http" => {
+                        caps.insert(Capability::Net);
+                    }
+                    "Command" | "Process" => {
+                        caps.insert(Capability::Process);
+                    }
+                    "Os" | "Env" => {
+                        caps.insert(Capability::Env);
+                    }
+                    "Ffi" => {
+                        caps.insert(Capability::Ffi);
+                    }
+                    "Gpu" | "gpu" => {
+                        caps.insert(Capability::Gpu);
+                    }
+                    _ => {}
+                }
+            }
+            if field == "run_process_sandbox" {
+                caps.insert(Capability::Process);
+            }
+            collect_expr_capabilities(base, caps);
+        }
+        ExprKind::Call {
+            callee, args, block, ..
+        } => {
+            collect_expr_capabilities(callee, caps);
+            for a in args {
+                collect_expr_capabilities(&a.value, caps);
+            }
+            if let Some(b) = block {
+                for s in &b.body {
+                    collect_stmt_capabilities(s, caps);
+                }
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_capabilities(left, caps);
+            collect_expr_capabilities(right, caps);
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Spread(expr)
+        | ExprKind::Path { base: expr, .. }
+        | ExprKind::MethodRef { receiver: expr, .. } => {
+            collect_expr_capabilities(expr, caps);
+        }
+        ExprKind::Index { base, index } => {
+            collect_expr_capabilities(base, caps);
+            collect_expr_capabilities(index, caps);
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            elsifs,
+            else_branch,
+        } => {
+            match cond.as_ref() {
+                IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                    collect_expr_capabilities(e, caps);
+                }
+            }
+            for s in then_branch {
+                collect_stmt_capabilities(s, caps);
+            }
+            for (c, b) in elsifs {
+                match c {
+                    IfCond::Expr(e) | IfCond::Binding { value: e, .. } => {
+                        collect_expr_capabilities(e, caps);
+                    }
+                }
+                for s in b {
+                    collect_stmt_capabilities(s, caps);
+                }
+            }
+            if let Some(eb) = else_branch {
+                for s in eb {
+                    collect_stmt_capabilities(s, caps);
+                }
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_capabilities(scrutinee, caps);
+            for arm in arms {
+                for s in &arm.body {
+                    collect_stmt_capabilities(s, caps);
+                }
+            }
+        }
+        ExprKind::OrControl { expr, fallback } => {
+            collect_expr_capabilities(expr, caps);
+            match fallback {
+                OrFallback::Return(Some(e)) | OrFallback::Expr(e) => {
+                    collect_expr_capabilities(e, caps);
+                }
+                OrFallback::Block(stmts) => {
+                    for s in stmts {
+                        collect_stmt_capabilities(s, caps);
+                    }
+                }
+                OrFallback::Return(None) | OrFallback::Next | OrFallback::Break => {}
+            }
+        }
+        ExprKind::Lambda {
+            body, block_body, ..
+        } => {
+            collect_expr_capabilities(body, caps);
+            if let Some(stmts) = block_body {
+                for s in stmts {
+                    collect_stmt_capabilities(s, caps);
+                }
+            }
+        }
+        ExprKind::SaturatingBlock { body } | ExprKind::FastMathBlock { body } => {
+            for s in body {
+                collect_stmt_capabilities(s, caps);
+            }
+        }
+        ExprKind::DispatchCpu { arms, fallback } => {
+            for a in arms {
+                for s in &a.body {
+                    collect_stmt_capabilities(s, caps);
+                }
+            }
+            for s in fallback {
+                collect_stmt_capabilities(s, caps);
+            }
+        }
+        ExprKind::DispatchGpu { arms, fallback } => {
+            caps.insert(Capability::Gpu);
+            for a in arms {
+                for s in &a.body {
+                    collect_stmt_capabilities(s, caps);
+                }
+            }
+            for s in fallback {
+                collect_stmt_capabilities(s, caps);
+            }
+        }
+        ExprKind::Tuple(es) | ExprKind::ArrayLit(es) | ExprKind::Yield(es) => {
+            for e in es {
+                collect_expr_capabilities(e, caps);
+            }
+        }
+        ExprKind::MapLit(pairs) => {
+            for (k, v) in pairs {
+                collect_expr_capabilities(k, caps);
+                collect_expr_capabilities(v, caps);
+            }
+        }
+        ExprKind::StructUpdate { base, updates } => {
+            collect_expr_capabilities(base, caps);
+            for (_, v) in updates {
+                collect_expr_capabilities(v, caps);
+            }
+        }
+        ExprKind::InterpolatedString(parts) => {
+            for p in parts {
+                if let StringPart::Expr(e) = p {
+                    collect_expr_capabilities(e, caps);
+                }
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_expr_capabilities(s, caps);
+            }
+            if let Some(e) = end {
+                collect_expr_capabilities(e, caps);
+            }
+        }
+        ExprKind::Forall { domain, body, .. } => {
+            collect_expr_capabilities(domain, caps);
+            collect_expr_capabilities(body, caps);
+        }
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::Symbol(_)
+        | ExprKind::Nil
+        | ExprKind::Ident(_)
+        | ExprKind::FieldRef(_) => {}
     }
 }
 

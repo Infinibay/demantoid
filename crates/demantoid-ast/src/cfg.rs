@@ -901,6 +901,7 @@ mod tests {
                     kind: ItemKind::Struct(StructDecl {
                         is_pub: true,
                         is_view: false,
+                        is_linear: false,
                         name: "Handle".into(),
                         generics: Vec::new(),
                         fields: vec![

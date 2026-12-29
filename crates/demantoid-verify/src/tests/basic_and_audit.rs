@@ -1209,3 +1209,50 @@ end
     );
 }
 
+#[test]
+fn audit_reports_module_capabilities_and_pure_modules() {
+    let pure_src = r#"
+module PureMath
+
+verified total def add_one(x: Int64) -> r: Int64
+  requires x < Int64::MAX
+  ensures  r == x + 1
+  x + 1
+end
+"#;
+    let pure_rep = audit_program(&check_str(pure_src).unwrap());
+    assert_eq!(pure_rep.module_capabilities.len(), 1);
+    assert!(pure_rep.module_capabilities[0].is_pure());
+    assert!(pure_rep.to_json().contains("\"pure\": true"));
+
+    let mixed_src = r#"
+module MixedCaps
+
+extern_spec("libm")
+  safe def c_abs(x: Int64) -> Int64 as "llabs"
+end
+
+verified gpu kernel def k(mut out: GpuSlice[Float32], n: Int64)
+  requires n >= 0 && out.len == n
+  i = gpu.id
+  return if i >= n
+  out[i] = 1.0_f32
+end
+
+def run_unsafe -> Int64
+  trusted(reason: "demo") do
+    libm.c_abs(-5)
+  end
+end
+"#;
+    let mixed_rep = audit_program(&check_str(mixed_src).unwrap());
+    let root_caps = &mixed_rep.module_capabilities[0];
+    assert!(!root_caps.is_pure());
+    assert!(root_caps.capabilities.contains(&crate::Capability::Ffi));
+    assert!(root_caps.capabilities.contains(&crate::Capability::Gpu));
+    assert!(root_caps.capabilities.contains(&crate::Capability::Unsafe));
+    assert!(!root_caps.capabilities.contains(&crate::Capability::Net));
+    let json = mixed_rep.to_json();
+    assert!(json.contains("\"Ffi\"") && json.contains("\"Gpu\"") && json.contains("\"Unsafe\""));
+}
+
