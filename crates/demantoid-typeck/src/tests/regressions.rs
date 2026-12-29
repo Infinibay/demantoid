@@ -2484,3 +2484,417 @@ end
         "expected M0005, got: {errs:?}"
     );
 }
+
+#[test]
+fn bug1_rejects_unknown_struct_field_access_nested_and_indexed() {
+    // Exact repro from Helios/InfiniGPU migration (#36):
+    // `state.gpus[ord.to_i64].ledger.vram_total_mb` where GpuVramLedger has `total_mb`.
+    let bad_nested_indexed = r#"
+module UnknownFieldRepro
+
+struct GpuVramLedger
+  total_mb: UInt64
+  used_mb: UInt64
+end
+
+struct ManagedGpuEntry
+  ordinal: UInt32
+  ledger: GpuVramLedger
+end
+
+struct HostState
+  gpus: Array[ManagedGpuEntry]
+end
+
+def device_total_bytes(state: HostState, ord: UInt32) -> UInt64
+  state.gpus[ord.to_i64].ledger.vram_total_mb * 1_048_576_u64
+end
+"#;
+    let errs = check_str(bad_nested_indexed)
+        .expect_err("non-existent nested struct field MUST be rejected at typecheck");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0003")
+            && e.message.contains("vram_total_mb")
+            && e.message.contains("GpuVramLedger")),
+        "expected T0003 naming GpuVramLedger and vram_total_mb, got: {errs:?}"
+    );
+
+    // Also reject unknown `@field` inside impl, safe_nav `?.`, Shared/Box auto-deref, and static access to instance field.
+    let bad_self_field = r#"
+module BadSelfField
+struct Foo
+  count: Int64
+end
+impl Foo
+  def bad -> Int64 = @counts
+end
+"#;
+    let errs = check_str(bad_self_field).expect_err("unknown @field must fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0003") && e.message.contains("@counts")),
+        "expected T0003 for @counts, got: {errs:?}"
+    );
+
+    let bad_static_field = r#"
+module BadStaticField
+struct Foo
+  count: Int64
+end
+def bad -> Int64 = Foo.count
+"#;
+    let errs = check_str(bad_static_field).expect_err("static access to instance field must fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0003")),
+        "expected T0003, got: {errs:?}"
+    );
+
+    // Positive: valid nested indexed field access + trait delegation via @field
+    let good = r#"
+module GoodFieldAccess
+
+trait Named
+  def name -> StrView
+end
+
+struct GpuVramLedger
+  total_mb: UInt64
+end
+
+struct ManagedGpuEntry
+  ledger: GpuVramLedger
+end
+
+struct HostState
+  gpus: Array[ManagedGpuEntry]
+end
+
+struct Inner
+  label: String
+end
+
+impl Named for Inner
+  def name -> StrView = @label.as_str
+end
+
+struct Wrapper
+  inner: Inner
+end
+
+impl Named for Wrapper via @inner
+
+def ok(state: HostState, ord: UInt32, w: Wrapper) -> (UInt64, StrView)
+  (state.gpus[ord.to_i64].ledger.total_mb * 1_048_576_u64, w.name)
+end
+"#;
+    check_str(good).expect("valid nested field access and via-delegated trait method must pass");
+}
+
+#[test]
+fn bug2_rejects_clone_without_impl_on_struct_enum_array_and_unbounded_generic() {
+    // Repro #45: `.clone` on user struct without `def clone` / `#[derive(Clone)]`
+    let bad_struct_clone = r#"
+module BadStructClone
+
+struct RegisteredVm
+  vm_id: String
+  vsock_cid: UInt32
+end
+
+struct VmRegistry
+  vms: Array[RegisteredVm]
+end
+
+impl VmRegistry
+  pub def register!(entry: RegisteredVm)
+    @vms.push!(entry.clone)
+  end
+end
+"#;
+    let errs = check_str(bad_struct_clone)
+        .expect_err(".clone on user struct without def clone MUST fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0007")
+            && e.message.contains("RegisteredVm")
+            && e.message.contains("clone")),
+        "expected T0007 naming RegisteredVm and clone, got: {errs:?}"
+    );
+
+    // `.clone` on enum without `def clone`
+    let bad_enum_clone = r#"
+module BadEnumClone
+enum Kind = | A(String) | B(Int64)
+def bad(k: Kind) -> Kind = k.clone
+"#;
+    let errs = check_str(bad_enum_clone).expect_err(".clone on enum without def clone must fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0007") && e.message.contains("Kind")),
+        "expected T0007 for Kind.clone, got: {errs:?}"
+    );
+
+    // `.clone` on Array[T]
+    let bad_array_clone = r#"
+module BadArrayClone
+def bad(xs: Array[UInt8]) -> Array[UInt8] = xs.clone
+"#;
+    let errs = check_str(bad_array_clone).expect_err(".clone on Array[T] must fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0007") && e.message.contains("Array")),
+        "expected T0007 for Array.clone, got: {errs:?}"
+    );
+
+    // `.clone` on generic T without `: Clone` bound
+    let bad_generic_clone = r#"
+module BadGenericClone
+def dup[T](x: T) -> T = x.clone
+"#;
+    let errs = check_str(bad_generic_clone)
+        .expect_err(".clone on unbounded generic T must fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0007") && e.message.contains("Clone")),
+        "expected T0007 requiring Clone bound, got: {errs:?}"
+    );
+
+    // Instantiating generic struct `GenSlab[T: Clone]` with non-Clone struct
+    let bad_generic_struct_bound = r#"
+module BadGenericStructBound
+
+struct GenSlab[T: Clone]
+  items: Array[T]
+end
+
+impl[T: Clone] GenSlab[T]
+  pub def create -> GenSlab[T]
+    GenSlab[T].new(items: Array[T].new)
+  end
+end
+
+struct NoClone
+  s: String
+end
+
+def bad -> GenSlab[NoClone]
+  GenSlab[NoClone].create
+end
+"#;
+    let errs = check_str(bad_generic_struct_bound)
+        .expect_err("instantiating GenSlab[NoClone] without Clone impl MUST fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0007") && e.message.contains("NoClone")),
+        "expected T0007 for NoClone not satisfying Clone, got: {errs:?}"
+    );
+
+    // Positive: derived Clone, explicit def clone, bounded [T: Clone], String/Shared/Box clone
+    let good_clones = r#"
+module GoodClones
+
+#[derive(Clone)]
+struct DerivedItem
+  name: String
+  id: Int64
+end
+
+struct ManualItem
+  name: String
+end
+
+impl ManualItem
+  pub def clone -> Self
+    ManualItem.new(name: @name.clone)
+  end
+end
+
+struct GenSlab[T: Clone]
+  items: Array[T]
+end
+
+impl[T: Clone] GenSlab[T]
+  pub def create -> GenSlab[T]
+    GenSlab[T].new(items: Array[T].new)
+  end
+end
+
+def dup[T: Clone](x: T) -> T = x.clone
+
+def ok(d: DerivedItem, m: ManualItem, sh: Shared[Int64]) -> (DerivedItem, ManualItem, Shared[Int64])
+  _s1 = GenSlab[DerivedItem].create
+  _s2 = GenSlab[ManualItem].create
+  (dup(d), m.clone, sh.clone)
+end
+"#;
+    check_str(good_clones).expect("valid Clone implementations and bounds must pass");
+}
+
+#[test]
+fn bug3_rejects_misqualified_associated_call_on_imported_enum_and_struct() {
+    use std::collections::HashMap;
+    // Exact repro (#18): `reg.ShmError.from_geom_err(e)` where `from_geom_err` is a module fn `reg.from_geom_err`.
+    let reg_src = r#"
+module HeliosShmRegion
+
+pub enum ShmError =
+  | InvalidConfig(Int64)
+  | InvalidPacket(Int64)
+
+impl ShmError
+  pub def default_err -> ShmError
+    ShmError::InvalidConfig(0)
+  end
+end
+
+pub def from_geom_err(code: Int64) -> ShmError
+  ShmError::InvalidConfig(code)
+end
+"#;
+    let bad_caller_src = r#"
+module CallerBad
+import HeliosShmRegion as reg
+
+def bad -> reg.ShmError
+  reg.ShmError.from_geom_err(7)
+end
+"#;
+    let reg_prog = demantoid_parser::parse_str(reg_src).expect("parse reg");
+    let bad_prog = demantoid_parser::parse_str(bad_caller_src).expect("parse bad caller");
+    let mut aliases = HashMap::new();
+    aliases.insert("reg".to_string(), "HeliosShmRegion".to_string());
+
+    let errs = check_with_imports_and_aliases(bad_prog, vec![reg_prog.clone()], aliases.clone())
+        .expect_err("misqualified reg.ShmError.from_geom_err MUST be rejected");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0003")
+            && e.message.contains("from_geom_err")
+            && e.message.contains("ShmError")
+            && e.helps.iter().any(|h| h.contains("reg.from_geom_err"))),
+        "expected T0003 naming ShmError/from_geom_err with reg.from_geom_err hint, got: {errs:?}"
+    );
+
+    // Also reject dot-access of enum variant `reg.ShmError.InvalidConfig(1)`
+    let bad_dot_variant = r#"
+module CallerDotVariant
+import HeliosShmRegion as reg
+def bad -> reg.ShmError
+  reg.ShmError.InvalidConfig(1)
+end
+"#;
+    let bad_dot_prog = demantoid_parser::parse_str(bad_dot_variant).expect("parse dot variant");
+    let errs = check_with_imports_and_aliases(bad_dot_prog, vec![reg_prog.clone()], aliases.clone())
+        .expect_err("dot-qualified enum variant must fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0003")
+            && e.helps.iter().any(|h| h.contains("ShmError::InvalidConfig"))),
+        "expected T0003 suggesting ShmError::InvalidConfig, got: {errs:?}"
+    );
+
+    // Positive: `reg.from_geom_err(7)` and `reg.ShmError.default_err` both pass
+    let good_caller_src = r#"
+module CallerGood
+import HeliosShmRegion as reg
+
+def good -> (reg.ShmError, reg.ShmError)
+  (reg.from_geom_err(7), reg.ShmError.default_err)
+end
+"#;
+    let good_prog = demantoid_parser::parse_str(good_caller_src).expect("parse good caller");
+    check_with_imports_and_aliases(good_prog, vec![reg_prog], aliases)
+        .expect("properly qualified module fn and enum static method must pass");
+}
+
+#[test]
+fn bug4_disambiguates_colliding_structs_across_imported_modules_and_rejects_unqualified_ambiguity() {
+    use std::collections::HashMap;
+    let mod_a_src = r#"
+module ModA
+
+pub struct PacketHeader
+  magic: UInt32
+  tag: Int64
+end
+
+impl PacketHeader
+  pub def from_le_bytes(v: Int64) -> PacketHeader
+    PacketHeader.new(magic: 0xAAAA_u32, tag: v + 100)
+  end
+
+  pub def value -> Int64 = @tag
+end
+
+pub def take_a(h: PacketHeader) -> Int64 = h.value
+"#;
+    let mod_b_src = r#"
+module ModB
+
+pub struct PacketHeader
+  flags: UInt64
+  kind: Int64
+end
+
+impl PacketHeader
+  pub def from_le_bytes(v: Int64) -> PacketHeader
+    PacketHeader.new(flags: 0xBBBB_u64, kind: v * 7)
+  end
+
+  pub def value -> Int64 = @kind
+end
+
+pub def take_b(h: PacketHeader) -> Int64 = h.value
+"#;
+    let mod_a = demantoid_parser::parse_str(mod_a_src).expect("parse mod_a");
+    let mod_b = demantoid_parser::parse_str(mod_b_src).expect("parse mod_b");
+    let mut aliases = HashMap::new();
+    aliases.insert("a".to_string(), "ModA".to_string());
+    aliases.insert("b".to_string(), "ModB".to_string());
+
+    // Positive: qualified `a.PacketHeader` and `b.PacketHeader` coexist cleanly
+    let good_main_src = r#"
+module MainGood
+import ModA as a
+import ModB as b
+
+def run -> Int64
+  ha: a.PacketHeader = a.PacketHeader.from_le_bytes(5)
+  hb: b.PacketHeader = b.PacketHeader.from_le_bytes(5)
+  a.take_a(ha) + b.take_b(hb) + ha.magic.to_i64 + hb.flags.to_i64
+end
+"#;
+    let good_main = demantoid_parser::parse_str(good_main_src).expect("parse good main");
+    check_with_imports_and_aliases(good_main, vec![mod_a.clone(), mod_b.clone()], aliases.clone())
+        .expect("module-qualified colliding structs must typecheck cleanly without shadowing");
+
+    // Negative 1: passing `a.PacketHeader` where `b.PacketHeader` is expected -> type mismatch T0001
+    let bad_cross_src = r#"
+module MainCross
+import ModA as a
+import ModB as b
+
+def bad -> Int64
+  ha = a.PacketHeader.from_le_bytes(5)
+  b.take_b(ha)
+end
+"#;
+    let bad_cross = demantoid_parser::parse_str(bad_cross_src).expect("parse bad cross");
+    let errs = check_with_imports_and_aliases(bad_cross, vec![mod_a.clone(), mod_b.clone()], aliases.clone())
+        .expect_err("passing a.PacketHeader to b.take_b MUST fail with type mismatch");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0001")),
+        "expected T0001 type mismatch, got: {errs:?}"
+    );
+
+    // Negative 2: unqualified `PacketHeader` in consumer importing both -> ambiguity error T0013
+    let bad_ambig_src = r#"
+module MainAmbig
+import ModA as a
+import ModB as b
+
+def bad -> Int64
+  h = PacketHeader.from_le_bytes(5)
+  h.value
+end
+"#;
+    let bad_ambig = demantoid_parser::parse_str(bad_ambig_src).expect("parse bad ambig");
+    let errs = check_with_imports_and_aliases(bad_ambig, vec![mod_a, mod_b], aliases)
+        .expect_err("unqualified PacketHeader with two colliding imports MUST fail with ambiguity error");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0013") && e.message.contains("ambiguous")),
+        "expected T0013 ambiguity diagnostic, got: {errs:?}"
+    );
+}

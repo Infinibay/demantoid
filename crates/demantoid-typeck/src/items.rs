@@ -435,7 +435,7 @@ impl Checker {
                             );
                         }
                     }
-                    self.active_type_params = prev_tp;
+                    self.restore_generic_params(prev_tp);
                 }
                 _ => {}
             }
@@ -489,7 +489,7 @@ impl Checker {
                             let fty = checker.resolve_type(&f.ty);
                             collect_direct_deps(&fty, &mut deps);
                         }
-                        checker.active_type_params = prev_tp;
+                        checker.restore_generic_params(prev_tp);
                         if !spans.contains_key(&st.name) {
                             order.push(st.name.clone());
                         }
@@ -505,7 +505,7 @@ impl Checker {
                                 collect_direct_deps(&fty, &mut deps);
                             }
                         }
-                        checker.active_type_params = prev_tp;
+                        checker.restore_generic_params(prev_tp);
                         if !spans.contains_key(&en.name) {
                             order.push(en.name.clone());
                         }

@@ -2932,3 +2932,208 @@ end
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), "10,1");
 }
+
+#[test]
+fn e2e_silent_lowering_four_compiler_bugs_cli_and_runtime() {
+    // Bug 1: dm check rejects unknown nested indexed struct field access
+    let bad_field = r##"
+module CliBug1
+struct GpuVramLedger
+  total_mb: UInt64
+end
+struct ManagedGpuEntry
+  ledger: GpuVramLedger
+end
+struct HostState
+  gpus: Array[ManagedGpuEntry]
+end
+def bad(state: HostState, ord: UInt32) -> UInt64
+  state.gpus[ord.to_i64].ledger.vram_total_mb * 1_048_576_u64
+end
+"##;
+    assert_check_fail("cli_bug1_unknown_field", bad_field, "vram_total_mb");
+
+    // Bug 2: dm check rejects `.clone` on user struct without `def clone` AND on `Array[UInt8]`
+    let bad_struct_clone = r##"
+module CliBug2Struct
+struct Entry
+  name: String
+end
+def bad(e: Entry) -> Entry = e.clone
+"##;
+    assert_check_fail("cli_bug2_struct_clone", bad_struct_clone, "does not implement `clone`");
+
+    let bad_arr_clone = r##"
+module CliBug2Array
+def bad(a: Array[UInt8]) -> Array[UInt8] = a.clone
+"##;
+    assert_check_fail("cli_bug2_array_clone", bad_arr_clone, "does not implement `.clone`");
+
+    // Bug 3 & Bug 4: multi-file CLI check + native execution with two modules defining
+    // identical unqualified struct/enum names (`PacketHeader` + `ErrKind`) and misqualified enum call
+    let dir = std::env::temp_dir().join(format!(
+        "dm_four_bugs_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        dir.join("mod_a.dm"),
+        r##"
+module ModA
+
+pub struct PacketHeader
+  magic: UInt32
+  tag: Int64
+end
+
+impl PacketHeader
+  pub def from_le_bytes(v: Int64) -> PacketHeader
+    PacketHeader.new(magic: 0xAAAA_u32, tag: v + 100)
+  end
+
+  pub def tag_val -> Int64 = @tag
+end
+
+pub enum ErrKind =
+  | BadMagic(Int64)
+  | Truncated
+
+pub def from_geom_err(code: Int64) -> ErrKind
+  ErrKind::BadMagic(code)
+end
+"##,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("mod_b.dm"),
+        r##"
+module ModB
+
+pub struct PacketHeader
+  flags: UInt64
+  len: UInt64
+  kind: Int64
+end
+
+impl PacketHeader
+  pub def from_le_bytes(v: Int64) -> PacketHeader
+    PacketHeader.new(flags: 0xBBBB_u64, len: 64_u64, kind: v * 7)
+  end
+
+  pub def kind_val -> Int64 = @kind
+end
+
+pub enum ErrKind =
+  | Overflow
+  | BadCrc(Int64)
+"##,
+    )
+    .unwrap();
+
+    // Bug 3 negative: misqualified `a.ErrKind.from_geom_err(9)` must fail `dm check`
+    let bad_bug3 = dir.join("bad_bug3.dm");
+    std::fs::write(
+        &bad_bug3,
+        r##"
+module BadBug3
+import mod_a as a
+
+def main -> Int64
+  _e = a.ErrKind.from_geom_err(9)
+  0
+end
+"##,
+    )
+    .unwrap();
+    let out_b3 = run_dm(&["check", bad_bug3.to_str().unwrap()]);
+    assert_no_ice(&out_b3, "cli_bug3");
+    assert!(
+        !out_b3.status.success(),
+        "misqualified a.ErrKind.from_geom_err MUST fail dm check"
+    );
+    let stderr_b3 = String::from_utf8_lossy(&out_b3.stderr);
+    assert!(
+        stderr_b3.contains("from_geom_err") && stderr_b3.contains("a.from_geom_err"),
+        "expected diagnostic suggesting a.from_geom_err, got:\n{stderr_b3}"
+    );
+
+    // Bug 4 positive E2E: both `mod_a.PacketHeader` and `mod_b.PacketHeader` compile & run natively
+    // without method shadowing or struct layout collision!
+    let good_bug4 = dir.join("main_bug4.dm");
+    std::fs::write(
+        &good_bug4,
+        r##"
+module MainBug4
+import mod_a as a
+import mod_b as b
+
+def main -> Int64
+  ha = a.PacketHeader.from_le_bytes(5)
+  hb = b.PacketHeader.from_le_bytes(5)
+  assert(ha.magic == 0xAAAA_u32)
+  assert(ha.tag_val == 105)
+  assert(hb.flags == 0xBBBB_u64)
+  assert(hb.len == 64_u64)
+  assert(hb.kind_val == 35)
+  ea = a.from_geom_err(11)
+  eb = b.ErrKind::BadCrc(22)
+  va = match ea
+    when a.ErrKind::BadMagic(c) then c
+    when a.ErrKind::Truncated then -1
+  end
+  vb = match eb
+    when b.ErrKind::Overflow then -1
+    when b.ErrKind::BadCrc(c) then c
+  end
+  puts "#{ha.tag_val},#{hb.kind_val},#{va},#{vb}"
+  0
+end
+"##,
+    )
+    .unwrap();
+    let out_b4 = run_dm(&["run", good_bug4.to_str().unwrap()]);
+    assert_no_ice(&out_b4, "cli_bug4_run");
+    assert!(
+        out_b4.status.success(),
+        "Bug 4 multi-module disambiguated run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_b4.stdout),
+        String::from_utf8_lossy(&out_b4.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_b4.stdout).trim(), "105,35,11,22");
+
+    // Bug 4 negative: unqualified colliding `PacketHeader` fails `dm check`
+    let bad_bug4 = dir.join("bad_bug4.dm");
+    std::fs::write(
+        &bad_bug4,
+        r##"
+module BadBug4
+import mod_a as a
+import mod_b as b
+
+def main -> Int64
+  _h = PacketHeader.from_le_bytes(5)
+  0
+end
+"##,
+    )
+    .unwrap();
+    let out_b4_neg = run_dm(&["check", bad_bug4.to_str().unwrap()]);
+    assert_no_ice(&out_b4_neg, "cli_bug4_neg");
+    assert!(
+        !out_b4_neg.status.success(),
+        "unqualified colliding PacketHeader MUST fail dm check"
+    );
+    let stderr_b4_neg = String::from_utf8_lossy(&out_b4_neg.stderr);
+    assert!(
+        stderr_b4_neg.contains("ambiguous"),
+        "expected ambiguity diagnostic, got:\n{stderr_b4_neg}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

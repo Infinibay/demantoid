@@ -3101,14 +3101,44 @@ impl LlvmCodegen {
                     );
                 }
             }
+            let msg = if field == "clone" {
+                format!(
+                    "codegen error: cannot lower `.clone` on struct `{sname}` (no `clone` method defined)"
+                )
+            } else {
+                format!("codegen error: unresolved field or method `{field}` on struct `{sname}`")
+            };
+            self.errors.push(Diagnostic::new(msg, Span::default()).with_code("C0002"));
+            return Val {
+                reg: "0".to_string(),
+                ty: CgTy::I64,
+            };
         }
 
         // 9b. Methods defined on Enum / PayloadEnum types
-        if let CgTy::Enum(ename) | CgTy::PayloadEnum(ename) = &bval.ty {
+        if let CgTy::Enum(ename) | CgTy::PayloadEnum(ename) = bval.ty.clone() {
+            if let Some((bmod, bmdecl, bsubst)) = self.find_block_method(&ename, field) {
+                let self_ptr = if bval.ty.is_aggregate() {
+                    bval.reg.clone()
+                } else {
+                    self.store_to_slot(&bval).ptr
+                };
+                return self.emit_inline_yield_call(
+                    &bmdecl,
+                    Some((self_ptr, bval.ty)),
+                    &[],
+                    args,
+                    block,
+                    &bsubst,
+                    &bmod,
+                    fctx,
+                );
+            }
             if let Some(meta) = self
                 .method_metas
                 .get(&(ename.clone(), field.to_string()))
                 .cloned()
+                .or_else(|| self.ensure_generic_method(&ename, field))
             {
                 let self_ptr = if bval.ty.is_aggregate() {
                     bval.reg.clone()
@@ -3117,6 +3147,18 @@ impl LlvmCodegen {
                 };
                 return self.emit_direct_call_with_block(&meta, Some(&self_ptr), args, block, fctx);
             }
+            let msg = if field == "clone" {
+                format!(
+                    "codegen error: cannot lower `.clone` on enum `{ename}` (no `clone` method defined)"
+                )
+            } else {
+                format!("codegen error: unresolved method `{field}` on enum `{ename}`")
+            };
+            self.errors.push(Diagnostic::new(msg, Span::default()).with_code("C0002"));
+            return Val {
+                reg: "0".to_string(),
+                ty: CgTy::I64,
+            };
         }
 
         // 10. Trait / impl / extend methods defined on primitive or builtin types
@@ -3239,6 +3281,19 @@ impl LlvmCodegen {
                 }
                 _ => {}
             }
+        }
+
+        if field == "clone" {
+            self.errors.push(
+                Diagnostic::new(
+                    format!(
+                        "codegen error: cannot lower `.clone` on type `{:?}` (no `clone` implementation)",
+                        bval.ty
+                    ),
+                    Span::default(),
+                )
+                .with_code("C0002"),
+            );
         }
 
         Val {

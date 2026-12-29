@@ -92,7 +92,7 @@ impl Checker {
                             self.check_fn_body(m, Some(&tr.name));
                         }
                     }
-                    self.active_type_params = prev_tp;
+                    self.restore_generic_params(prev_tp);
                 }
                 ItemKind::Impl(im) => {
                     let prev_tp = self.push_generic_params(&im.generics);
@@ -101,7 +101,7 @@ impl Checker {
                     for m in &im.methods {
                         self.check_fn_body(m, Some(&target));
                     }
-                    self.active_type_params = prev_tp;
+                    self.restore_generic_params(prev_tp);
                 }
                 ItemKind::Extend(ex) => {
                     let target = Self::canonical_builtin_type_name(&self.type_name(&ex.target_ty));
@@ -254,7 +254,7 @@ impl Checker {
         }
 
         let Some(body) = &f.body else {
-            self.active_type_params = prev_tp;
+            self.restore_generic_params(prev_tp);
             self.no_alloc = prev_no_alloc;
             return;
         };
@@ -284,7 +284,7 @@ impl Checker {
                 }
             }
         }
-        self.active_type_params = prev_tp;
+        self.restore_generic_params(prev_tp);
         self.no_alloc = prev_no_alloc;
     }
 

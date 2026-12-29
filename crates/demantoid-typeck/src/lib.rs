@@ -5,6 +5,7 @@ pub use demantoid_ast::{CfgContext, CfgPredicate, TargetOs};
 
 mod checker;
 mod collect;
+mod disambig;
 mod exprs;
 mod generics;
 mod items;

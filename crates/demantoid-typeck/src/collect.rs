@@ -70,6 +70,7 @@ impl Checker {
         for item in items {
             match &item.kind {
                 ItemKind::Module(m) => {
+                    self.loaded_modules.insert(m.name.clone());
                     let next_mod = Some(m.name.as_str());
                     self.collect_definitions_in(&m.items, next_mod, is_imported);
                 }
@@ -86,6 +87,10 @@ impl Checker {
                     self.type_aliases.insert(ta.name.clone(), ty);
                 }
                 ItemKind::Struct(st) => {
+                    if !st.generics.is_empty() {
+                        self.struct_generics
+                            .insert(st.name.clone(), st.generics.clone());
+                    }
                     let prev_tp = self.push_generic_params(&st.generics);
                     let mut fields = Vec::new();
                     let mut field_map = HashMap::new();
@@ -94,7 +99,7 @@ impl Checker {
                         fields.push((f.name.clone(), ty.clone(), f.span));
                         field_map.insert(f.name.clone(), ty);
                     }
-                    self.active_type_params = prev_tp;
+                    self.restore_generic_params(prev_tp);
                     let is_packed = item
                         .attrs
                         .iter()
@@ -118,7 +123,7 @@ impl Checker {
                         self.enum_variants
                             .insert((en.name.clone(), v.name.clone()), ftys);
                     }
-                    self.active_type_params = prev_tp;
+                    self.restore_generic_params(prev_tp);
                 }
                 ItemKind::Const(c) => {
                     let ty = self.resolve_type(&c.ty);
@@ -141,7 +146,7 @@ impl Checker {
                 ItemKind::Fn(f) => {
                     let prev_tp = self.push_generic_params(&f.generics);
                     let sig = self.fn_to_sig(f);
-                    self.active_type_params = prev_tp;
+                    self.restore_generic_params(prev_tp);
                     let mut all_names = vec![f.name.clone()];
                     for attr in item.attrs.iter().chain(f.attrs.iter()) {
                         if attr.name == "alias" {
@@ -201,7 +206,7 @@ impl Checker {
                     for m in &im.methods {
                         let m_prev = self.push_generic_params(&m.generics);
                         let mut sig = self.fn_to_sig(m);
-                        self.active_type_params = m_prev;
+                        self.restore_generic_params(m_prev);
                         for (_, _, pty) in &mut sig.params {
                             *pty = pty.subst(&self_subst);
                         }
@@ -247,14 +252,17 @@ impl Checker {
                                         .methods
                                         .contains_key(&(target_name.clone(), dm.name.clone()))
                                     {
-                                        let dm_prev = self.active_type_params.clone();
+                                        let dm_prev = (
+                                            self.active_type_params.clone(),
+                                            self.active_type_param_bounds.clone(),
+                                        );
                                         for g in &tr_info.generics {
                                             self.active_type_params.insert(g.clone());
                                         }
                                         self.active_type_params.insert("Self".to_string());
                                         let _ = self.push_generic_params(&dm.generics);
                                         let mut sig = self.fn_to_sig(dm);
-                                        self.active_type_params = dm_prev;
+                                        self.restore_generic_params(dm_prev);
                                         for (_, _, pty) in &mut sig.params {
                                             *pty = pty.subst(&subst_map);
                                         }
@@ -267,7 +275,7 @@ impl Checker {
                         }
                     }
 
-                    self.active_type_params = prev_tp;
+                    self.restore_generic_params(prev_tp);
                     for d in &im.delegates {
                         for mname in &d.methods {
                             self.methods.insert(
@@ -315,7 +323,7 @@ impl Checker {
                     for m in &tr.methods {
                         sigs.insert(m.name.clone(), self.fn_to_sig(m));
                     }
-                    self.active_type_params = prev_tp;
+                    self.restore_generic_params(prev_tp);
                     if let Some(tinfo) = self.traits.get_mut(&tr.name) {
                         tinfo.method_sigs = sigs;
                     }
@@ -359,16 +367,59 @@ impl Checker {
         }
     }
 
-    pub(crate) fn push_generic_params(&mut self, generics: &[GenericParam]) -> HashSet<String> {
-        let prev = self.active_type_params.clone();
+    pub(crate) fn push_generic_params(
+        &mut self,
+        generics: &[GenericParam],
+    ) -> (HashSet<String>, HashMap<String, HashSet<String>>) {
+        let prev = (
+            self.active_type_params.clone(),
+            self.active_type_param_bounds.clone(),
+        );
         for g in generics {
             match g {
-                GenericParam::Type { name, .. } | GenericParam::Const { name, .. } => {
+                GenericParam::Type { name, bounds, .. } => {
+                    self.active_type_params.insert(name.clone());
+                    let mut bnames = Vec::new();
+                    for bound in bounds {
+                        match &bound.kind {
+                            TypeKind::Sum(parts) => {
+                                for p in parts {
+                                    let bn = self.type_name(p);
+                                    if !bn.is_empty() {
+                                        bnames.push(bn);
+                                    }
+                                }
+                            }
+                            _ => {
+                                let bn = self.type_name(bound);
+                                if !bn.is_empty() {
+                                    bnames.push(bn);
+                                }
+                            }
+                        }
+                    }
+                    let entry = self
+                        .active_type_param_bounds
+                        .entry(name.clone())
+                        .or_default();
+                    for bn in bnames {
+                        entry.insert(bn);
+                    }
+                }
+                GenericParam::Const { name, .. } => {
                     self.active_type_params.insert(name.clone());
                 }
             }
         }
         prev
+    }
+
+    pub(crate) fn restore_generic_params(
+        &mut self,
+        prev: (HashSet<String>, HashMap<String, HashSet<String>>),
+    ) {
+        self.active_type_params = prev.0;
+        self.active_type_param_bounds = prev.1;
     }
 
     pub(crate) fn ty_contains_raw_ffi_ptr(ty: &Ty) -> bool {

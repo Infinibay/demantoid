@@ -32,9 +32,11 @@ pub fn load_and_check_with_cfg(
 
     let mut imported_programs = Vec::new();
     let mut imported_paths = Vec::new();
+    let mut imported_local_aliases = Vec::new();
     let mut import_aliases = HashMap::new();
     let mut visited = HashSet::new();
     let mut canon_to_module = HashMap::new();
+    let mut used_mod_names = HashSet::new();
     let base_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
     // Seed `visited` with the root file so self-imports or cycles back to root do not
     // load and check the root program twice.
@@ -42,10 +44,13 @@ pub fn load_and_check_with_cfg(
         visited.insert(root_canon.clone());
         if let Some(ref m) = program.module {
             canon_to_module.insert(root_canon, m.clone());
+            used_mod_names.insert(m.clone());
         }
+    } else if let Some(ref m) = program.module {
+        used_mod_names.insert(m.clone());
     }
 
-    collect_imports(
+    let root_local_aliases = collect_imports(
         &program,
         base_dir,
         std_root,
@@ -53,15 +58,19 @@ pub fn load_and_check_with_cfg(
         true,
         &mut visited,
         &mut canon_to_module,
+        &mut used_mod_names,
         &mut imported_programs,
         &mut imported_paths,
+        &mut imported_local_aliases,
         &mut import_aliases,
     )?;
+    imported_local_aliases.push(root_local_aliases);
 
     check_with_imports_paths_and_cfg(
         program,
         imported_programs,
         imported_paths,
+        Some(imported_local_aliases),
         import_aliases,
         cfg,
     )
@@ -92,10 +101,13 @@ fn collect_imports(
     is_root: bool,
     visited: &mut HashSet<PathBuf>,
     canon_to_module: &mut HashMap<PathBuf, String>,
+    used_mod_names: &mut HashSet<String>,
     out: &mut Vec<Program>,
     out_paths: &mut Vec<Option<PathBuf>>,
+    out_local_aliases: &mut Vec<HashMap<String, String>>,
     aliases: &mut HashMap<String, String>,
-) -> Result<(), Vec<Diagnostic>> {
+) -> Result<HashMap<String, String>, Vec<Diagnostic>> {
+    let mut local_aliases = HashMap::new();
     for dir in collect_all_directives(program) {
         if let Directive::Import {
             path, alias, span, ..
@@ -116,6 +128,7 @@ fn collect_imports(
             let canon = file_path.canonicalize().unwrap_or(file_path.clone());
             let default_alias = path.last().cloned().unwrap_or_default();
             let eff_alias = alias.clone().unwrap_or_else(|| default_alias.clone());
+            let joined_path = path.join(".");
             if visited.insert(canon.clone()) {
                 let src = std::fs::read_to_string(&file_path).map_err(|e| {
                     vec![Diagnostic::new(
@@ -132,20 +145,35 @@ fn collect_imports(
                         .collect::<Vec<_>>()
                 })?;
                 filter_cfg(&mut parsed, cfg);
-                let mod_name = parsed
+                let base_mod_name = parsed
                     .module
                     .clone()
                     .unwrap_or_else(|| default_alias.clone());
+                let mod_name = if used_mod_names.insert(base_mod_name.clone()) {
+                    base_mod_name
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let cand = format!("{base_mod_name}__{n}");
+                        if used_mod_names.insert(cand.clone()) {
+                            break cand;
+                        }
+                        n += 1;
+                    }
+                };
+                parsed.module = Some(mod_name.clone());
                 canon_to_module.insert(canon, mod_name.clone());
+                local_aliases.insert(eff_alias.clone(), mod_name.clone());
+                local_aliases.insert(joined_path.clone(), mod_name.clone());
                 if is_root {
                     aliases.insert(eff_alias, mod_name.clone());
                 } else {
                     aliases.entry(eff_alias).or_insert_with(|| mod_name.clone());
                 }
                 aliases.entry(default_alias).or_insert(mod_name.clone());
-                aliases.entry(path.join(".")).or_insert(mod_name);
+                aliases.entry(joined_path).or_insert(mod_name);
                 let sub_dir = file_path.parent().unwrap_or(base_dir);
-                collect_imports(
+                let child_local_aliases = collect_imports(
                     &parsed,
                     sub_dir,
                     std_root,
@@ -153,30 +181,37 @@ fn collect_imports(
                     false,
                     visited,
                     canon_to_module,
+                    used_mod_names,
                     out,
                     out_paths,
+                    out_local_aliases,
                     aliases,
                 )?;
                 out.push(parsed);
                 out_paths.push(Some(file_path));
+                out_local_aliases.push(child_local_aliases);
             } else if let Some(mod_name) = canon_to_module.get(&canon).cloned() {
+                local_aliases.insert(eff_alias.clone(), mod_name.clone());
+                local_aliases.insert(joined_path.clone(), mod_name.clone());
                 if is_root {
                     aliases.insert(eff_alias, mod_name.clone());
                 } else {
                     aliases.entry(eff_alias).or_insert_with(|| mod_name.clone());
                 }
-                aliases.entry(path.join(".")).or_insert(mod_name);
+                aliases.entry(joined_path).or_insert(mod_name);
             } else if let Some(mod_name) = aliases.get(&default_alias).cloned() {
+                local_aliases.insert(eff_alias.clone(), mod_name.clone());
+                local_aliases.insert(joined_path.clone(), mod_name.clone());
                 if is_root {
                     aliases.insert(eff_alias, mod_name.clone());
                 } else {
                     aliases.entry(eff_alias).or_insert_with(|| mod_name.clone());
                 }
-                aliases.entry(path.join(".")).or_insert(mod_name);
+                aliases.entry(joined_path).or_insert(mod_name);
             }
         }
     }
-    Ok(())
+    Ok(local_aliases)
 }
 
 fn find_package_root(base_dir: &Path) -> Option<PathBuf> {
@@ -411,6 +446,7 @@ pub fn check_with_imports_and_cfg(
         program,
         imported_programs,
         imported_paths,
+        None,
         import_aliases,
         cfg,
     )
@@ -420,6 +456,7 @@ fn check_with_imports_paths_and_cfg(
     mut program: Program,
     mut imported_programs: Vec<Program>,
     imported_paths: Vec<Option<PathBuf>>,
+    per_program_imports: Option<Vec<HashMap<String, String>>>,
     import_aliases: HashMap<String, String>,
     cfg: &CfgContext,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
@@ -432,6 +469,13 @@ fn check_with_imports_paths_and_cfg(
     if !derive_errs.is_empty() {
         return Err(derive_errs);
     }
+    crate::disambig::disambiguate_colliding_types(
+        &mut program,
+        &mut imported_programs,
+        &imported_paths,
+        per_program_imports.as_deref(),
+        &import_aliases,
+    )?;
     let checker = Checker::new(
         program,
         imported_programs,

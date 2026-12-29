@@ -780,6 +780,29 @@ impl Checker {
                 self.check_call_args(&inst_sig, eff_args, &arg_tys, span);
             }
         } else if let Some(st) = &ctor_struct_info {
+            if !type_args.is_empty() {
+                if let Some(generics) = self.struct_generics.get(&st.name).cloned() {
+                    let mut subst = HashMap::new();
+                    let type_param_names: Vec<String> = generics
+                        .iter()
+                        .filter_map(|g| match g {
+                            GenericParam::Type { name, .. } => Some(name.clone()),
+                            GenericParam::Const { .. } => None,
+                        })
+                        .collect();
+                    let explicit_tys: Vec<Ty> = type_args
+                        .iter()
+                        .filter_map(|a| match a {
+                            TypeArg::Type(t) => Some(self.resolve_type(t)),
+                            TypeArg::ConstExpr(_) => None,
+                        })
+                        .collect();
+                    for (tp_name, ety) in type_param_names.iter().zip(explicit_tys.iter()) {
+                        subst.insert(tp_name.clone(), ety.clone());
+                    }
+                    self.check_generic_bounds(&generics, &subst, &st.name, span);
+                }
+            }
             if !eff_args.is_empty() && eff_args.iter().any(|a| a.name.is_some()) {
                 self.check_struct_ctor_args(st, eff_args, &arg_tys, span);
             }

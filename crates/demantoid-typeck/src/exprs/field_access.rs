@@ -321,38 +321,89 @@ impl Checker {
                                 None
                             }
                         });
-                        resolved_mod
-                            .and_then(|m| {
-                                self.module_pub_fns
-                                    .get(&(m.clone(), field.to_string()))
-                                    .map(|sig| (sig.effective_ret(), Some(sig.clone())))
-                                    .or_else(|| {
-                                        self.module_pub_consts
-                                            .get(&(m, field.to_string()))
-                                            .map(|ty| (ty.clone(), None))
-                                    })
-                                    .or_else(|| {
-                                        if self.enums.contains_key(field) {
-                                            Some((Ty::Enum(field.to_string()), None))
-                                        } else {
-                                            self.structs.get(field).map(|st| {
-                                                (
-                                                    Ty::Struct {
-                                                        name: st.name.clone(),
-                                                        is_view: st.is_view,
-                                                    },
-                                                    None,
-                                                )
-                                            })
-                                        }
-                                    })
-                            })
-                            .or_else(|| {
-                                self.methods
-                                    .get(&(bname.clone(), field.to_string()))
-                                    .map(|sig| (sig.effective_ret(), Some(sig.clone())))
-                            })
-                            .or_else(|| self.resolve_constructor_type(base, field).map(|t| (t, None)))
+                        if let Some(m) = resolved_mod {
+                            let found = self
+                                .module_pub_fns
+                                .get(&(m.clone(), field.to_string()))
+                                .map(|sig| (sig.effective_ret(), Some(sig.clone())))
+                                .or_else(|| {
+                                    self.module_pub_consts
+                                        .get(&(m.clone(), field.to_string()))
+                                        .map(|ty| (ty.clone(), None))
+                                })
+                                .or_else(|| {
+                                    if self.enums.contains_key(field) {
+                                        Some((Ty::Enum(field.to_string()), None))
+                                    } else if let Some(st) = self.structs.get(field) {
+                                        Some((
+                                            Ty::Struct {
+                                                name: st.name.clone(),
+                                                is_view: st.is_view,
+                                            },
+                                            None,
+                                        ))
+                                    } else if self.traits.contains_key(field) {
+                                        Some((Ty::Trait(field.to_string()), None))
+                                    } else if let Some(alias) = self.type_aliases.get(field) {
+                                        Some((alias.clone(), None))
+                                    } else if self.extern_libs.contains(field)
+                                        || self.factories.contains_key(field)
+                                    {
+                                        Some((Ty::Unknown, None))
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if found.is_none()
+                                && self.import_aliases.contains_key(bname)
+                                && self.loaded_modules.contains(&m)
+                                && !self.structs.contains_key(bname)
+                                && !self.enums.contains_key(bname)
+                                && !self.extern_libs.contains(bname)
+                            {
+                                let dotted_prefix = format!("{bname}.{field}");
+                                let is_submod_prefix = self.import_aliases.keys().any(|k| {
+                                    k == &dotted_prefix
+                                        || k.starts_with(&format!("{dotted_prefix}."))
+                                });
+                                if !is_submod_prefix {
+                                    let mut diag = Diagnostic::new(
+                                        format!(
+                                            "no public function, constant, or type `{field}` in module `{bname}`"
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("T0003")
+                                    .with_label(format!("`{field}` not found in module `{bname}`"));
+                                    let cands: Vec<&str> = self
+                                        .module_pub_fns
+                                        .keys()
+                                        .filter(|(mm, _)| mm == &m)
+                                        .map(|(_, n)| n.as_str())
+                                        .chain(
+                                            self.module_pub_consts
+                                                .keys()
+                                                .filter(|(mm, _)| mm == &m)
+                                                .map(|(_, n)| n.as_str()),
+                                        )
+                                        .collect();
+                                    if let Some(cand) = Self::closest_match(field, cands) {
+                                        diag = diag
+                                            .with_help(format!("did you mean `{bname}.{cand}`?"));
+                                    }
+                                    self.errors.push(diag);
+                                    return (Ty::Unknown, Origin::StaticLit, None);
+                                }
+                            }
+                            found
+                        } else {
+                            self.methods
+                                .get(&(bname.clone(), field.to_string()))
+                                .map(|sig| (sig.effective_ret(), Some(sig.clone())))
+                                .or_else(|| {
+                                    self.resolve_constructor_type(base, field).map(|t| (t, None))
+                                })
+                        }
                     }
                 };
                 if let Some((ty, sig)) = static_builtin_ty {
@@ -378,13 +429,66 @@ impl Checker {
                             };
                             return (ty, origin, Some(sig.clone()));
                         }
-                        if let Some(ty) = self.module_pub_consts.get(&(m, field.to_string())) {
+                        if let Some(ty) = self.module_pub_consts.get(&(m.clone(), field.to_string())) {
                             let origin = if ty.is_copy() || ty.is_view() {
                                 Origin::StaticLit
                             } else {
                                 Origin::LocalOwned
                             };
                             return (ty.clone(), origin, None);
+                        }
+                        if self.enums.contains_key(field) {
+                            return (Ty::Enum(field.to_string()), Origin::StaticLit, None);
+                        }
+                        if let Some(st) = self.structs.get(field) {
+                            let ty = Ty::Struct {
+                                name: st.name.clone(),
+                                is_view: st.is_view,
+                            };
+                            return (ty, Origin::StaticLit, None);
+                        }
+                        if self.traits.contains_key(field) {
+                            return (Ty::Trait(field.to_string()), Origin::StaticLit, None);
+                        }
+                        if let Some(alias) = self.type_aliases.get(field) {
+                            return (alias.clone(), Origin::StaticLit, None);
+                        }
+                        if self.loaded_modules.contains(&m)
+                            && !self.extern_libs.contains(field)
+                            && !self.factories.contains_key(field)
+                        {
+                            let dotted_prefix = format!("{dotted}.{field}");
+                            let is_submod_prefix = self.import_aliases.keys().any(|k| {
+                                k == &dotted_prefix || k.starts_with(&format!("{dotted_prefix}."))
+                            });
+                            if !is_submod_prefix {
+                                let mut diag = Diagnostic::new(
+                                    format!(
+                                        "no public function, constant, or type `{field}` in module `{dotted}`"
+                                    ),
+                                    span,
+                                )
+                                .with_code("T0003")
+                                .with_label(format!("`{field}` not found in module `{dotted}`"));
+                                let cands: Vec<&str> = self
+                                    .module_pub_fns
+                                    .keys()
+                                    .filter(|(mm, _)| mm == &m)
+                                    .map(|(_, n)| n.as_str())
+                                    .chain(
+                                        self.module_pub_consts
+                                            .keys()
+                                            .filter(|(mm, _)| mm == &m)
+                                            .map(|(_, n)| n.as_str()),
+                                    )
+                                    .collect();
+                                if let Some(cand) = Self::closest_match(field, cands) {
+                                    diag =
+                                        diag.with_help(format!("did you mean `{dotted}.{cand}`?"));
+                                }
+                                self.errors.push(diag);
+                                return (Ty::Unknown, Origin::StaticLit, None);
+                            }
                         }
                     }
                 }
@@ -420,6 +524,27 @@ impl Checker {
             {
                 if !type_args.is_empty() && args.is_empty() && block.is_none() {
                     if let Some(bname) = Self::extract_type_expr_ident(callee) {
+                        if let Some(generics) = self.struct_generics.get(bname).cloned() {
+                            let mut subst = HashMap::new();
+                            let type_param_names: Vec<String> = generics
+                                .iter()
+                                .filter_map(|g| match g {
+                                    GenericParam::Type { name, .. } => Some(name.clone()),
+                                    GenericParam::Const { .. } => None,
+                                })
+                                .collect();
+                            let explicit_tys: Vec<Ty> = type_args
+                                .iter()
+                                .filter_map(|a| match a {
+                                    TypeArg::Type(t) => Some(self.resolve_type(t)),
+                                    TypeArg::ConstExpr(_) => None,
+                                })
+                                .collect();
+                            for (tp_name, ety) in type_param_names.iter().zip(explicit_tys.iter()) {
+                                subst.insert(tp_name.clone(), ety.clone());
+                            }
+                            self.check_generic_bounds(&generics, &subst, bname, span);
+                        }
                         let static_ty = self
                             .methods
                             .get(&(bname.to_string(), field.to_string()))
@@ -523,28 +648,20 @@ impl Checker {
                 );
             }
         }
+        let is_static_recv = self.is_static_type_receiver(base, env);
         let mut resolved_sig: Option<FnSig> = None;
         let mut inner_ty = match bty.base_ty() {
-            Ty::Struct { name, .. } => self
-                .structs
-                .get(name)
-                .and_then(|st| st.field_map.get(field))
-                .cloned()
-                .or_else(|| {
-                    self.methods.get(&(name.clone(), field.to_string())).map(|s| {
-                        resolved_sig = Some(s.clone());
-                        s.effective_ret()
-                    })
-                })
-                .unwrap_or(Ty::Unknown),
-            Ty::Enum(name) => self
-                .methods
-                .get(&(name.clone(), field.to_string()))
-                .map(|s| {
-                    resolved_sig = Some(s.clone());
-                    s.effective_ret()
-                })
-                .unwrap_or(Ty::Unknown),
+            Ty::Struct { name, .. } => {
+                let (ty, sig) =
+                    self.resolve_struct_member(name, field, is_static_recv, base, span, env);
+                resolved_sig = sig;
+                ty
+            }
+            Ty::Enum(name) => {
+                let (ty, sig) = self.resolve_enum_member(name, field, base, span, env);
+                resolved_sig = sig;
+                ty
+            }
             Ty::Map(k, v) => {
                 // Heterogeneous lookup: Map[String, V] accepts `StrView` (`Ty::Str`) as well as `String`!
                 let lookup_k = if matches!(k.base_ty(), Ty::String) {
@@ -601,36 +718,26 @@ impl Checker {
                     other => other,
                 };
                 match deref_inner {
-                    Ty::Struct { name, .. } => self
-                        .structs
-                        .get(name)
-                        .and_then(|st| st.field_map.get(field))
-                        .cloned()
-                        .or_else(|| {
-                            self.methods.get(&(name.clone(), field.to_string())).map(|s| {
-                                resolved_sig = Some(s.clone());
-                                s.ret.clone()
-                            })
-                        })
-                        .unwrap_or(Ty::Unknown),
-                    Ty::Enum(name) => self
-                        .methods
-                        .get(&(name.clone(), field.to_string()))
-                        .map(|s| {
-                            resolved_sig = Some(s.clone());
-                            s.ret.clone()
-                        })
-                        .unwrap_or(Ty::Unknown),
+                    Ty::Struct { name, .. } => {
+                        let (ty, sig) =
+                            self.resolve_struct_member(name, field, false, base, span, env);
+                        resolved_sig = sig;
+                        ty
+                    }
+                    Ty::Enum(name) => {
+                        let (ty, sig) = self.resolve_enum_member(name, field, base, span, env);
+                        resolved_sig = sig;
+                        ty
+                    }
                     Ty::PoolCursor(elem) => match field {
                         "handle" => Ty::Handle(elem.clone()),
                         "go" => Ty::Option(Box::new(Ty::PoolCursor(elem.clone()))),
                         _ => match elem.base_ty() {
-                            Ty::Struct { name, .. } => self
-                                .structs
-                                .get(name)
-                                .and_then(|st| st.field_map.get(field))
-                                .cloned()
-                                .map(|fty| match fty.base_ty() {
+                            Ty::Struct { name, .. } => {
+                                let (ty, sig) =
+                                    self.resolve_struct_member(name, field, false, base, span, env);
+                                resolved_sig = sig;
+                                match ty.base_ty() {
                                     Ty::Handle(t) if t.base_ty() == elem.base_ty() => {
                                         Ty::Option(Box::new(Ty::PoolCursor(elem.clone())))
                                     }
@@ -639,15 +746,15 @@ impl Checker {
                                     {
                                         Ty::Option(Box::new(Ty::PoolCursor(elem.clone())))
                                     }
-                                    _ => fty,
-                                })
-                                .or_else(|| {
-                                    self.methods.get(&(name.clone(), field.to_string())).map(|s| {
-                                        resolved_sig = Some(s.clone());
-                                        s.ret.clone()
-                                    })
-                                })
-                                .unwrap_or(Ty::Unknown),
+                                    _ => ty,
+                                }
+                            }
+                            Ty::Enum(name) => {
+                                let (ty, sig) =
+                                    self.resolve_enum_member(name, field, base, span, env);
+                                resolved_sig = sig;
+                                ty
+                            }
                             _ => Ty::Unknown,
                         },
                     },
@@ -677,6 +784,19 @@ impl Checker {
                     );
                     inner.as_ref().clone()
                 }
+                "clone" => {
+                    let bty_s = bty.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("type `{bty_s}` does not implement `.clone`"),
+                            span,
+                        )
+                        .with_code("T0007")
+                        .with_label(format!("`{bty_s}` has no built-in `.clone` method"))
+                        .with_help("match the `Option` and clone the inner value explicitly (e.g. `match opt when Some(v) then Some(v.clone) when None then None end`)"),
+                    );
+                    Ty::Option(inner.clone())
+                }
                 _ => Ty::Unknown,
             },
             Ty::Result(ok, err) => match field {
@@ -699,6 +819,19 @@ impl Checker {
                     } else {
                         err.as_ref().clone()
                     }
+                }
+                "clone" => {
+                    let bty_s = bty.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("type `{bty_s}` does not implement `.clone`"),
+                            span,
+                        )
+                        .with_code("T0007")
+                        .with_label(format!("`{bty_s}` has no built-in `.clone` method"))
+                        .with_help("match the `Result` and clone its `Ok`/`Err` payload explicitly"),
+                    );
+                    Ty::Result(ok.clone(), err.clone())
                 }
                 _ => Ty::Unknown,
             },
@@ -1086,6 +1219,25 @@ impl Checker {
                 "count" => Ty::Int64,
                 "find" => Ty::Option(elem.clone()),
                 "reduce" | "inject" => Ty::Unknown,
+                "clone" => {
+                    if let Some(s) = self.methods.get(&("Array".to_string(), "clone".to_string())) {
+                        resolved_sig = Some(s.clone());
+                        s.ret.clone()
+                    } else {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "type `Array` does not implement `.clone`".to_string(),
+                                span,
+                            )
+                            .with_code("T0007")
+                            .with_label("`Array[T]` has no built-in `.clone` method")
+                            .with_help(
+                                "use `.to_a` for a shallow copy or build a new array cloning elements explicitly",
+                            ),
+                        );
+                        Ty::Array(elem.clone())
+                    }
+                }
                 _ => self
                     .methods
                     .get(&("Array".to_string(), field.to_string()))
@@ -1099,6 +1251,19 @@ impl Checker {
                 "size" | "len" => Ty::UInt64,
                 "empty?" => Ty::Bool,
                 "as_ptr" | "as_mut_ptr" => Ty::RawPtr,
+                "clone" => {
+                    let bty_s = bty.display_name();
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("type `{bty_s}` does not implement `.clone`"),
+                            span,
+                        )
+                        .with_code("T0007")
+                        .with_label(format!("`{bty_s}` has no built-in `.clone` method"))
+                        .with_help("copy `FixedArray` values by assignment or clone elements explicitly in a loop"),
+                    );
+                    bty.base_ty().clone()
+                }
                 _ => Ty::Unknown,
             },
             Ty::Pool(elem) => match field {
@@ -1118,12 +1283,11 @@ impl Checker {
                 "handle" => Ty::Handle(elem.clone()),
                 "go" => Ty::Option(Box::new(Ty::PoolCursor(elem.clone()))),
                 _ => match elem.base_ty() {
-                    Ty::Struct { name, .. } => self
-                        .structs
-                        .get(name)
-                        .and_then(|st| st.field_map.get(field))
-                        .cloned()
-                        .map(|fty| match fty.base_ty() {
+                    Ty::Struct { name, .. } => {
+                        let (ty, sig) =
+                            self.resolve_struct_member(name, field, false, base, span, env);
+                        resolved_sig = sig;
+                        match ty.base_ty() {
                             Ty::Handle(t) if t.base_ty() == elem.base_ty() => {
                                 Ty::Option(Box::new(Ty::PoolCursor(elem.clone())))
                             }
@@ -1132,23 +1296,14 @@ impl Checker {
                             {
                                 Ty::Option(Box::new(Ty::PoolCursor(elem.clone())))
                             }
-                            _ => fty,
-                        })
-                        .or_else(|| {
-                            self.methods.get(&(name.clone(), field.to_string())).map(|s| {
-                                resolved_sig = Some(s.clone());
-                                s.effective_ret()
-                            })
-                        })
-                        .unwrap_or(Ty::Unknown),
-                    Ty::Enum(name) => self
-                        .methods
-                        .get(&(name.clone(), field.to_string()))
-                        .map(|s| {
-                            resolved_sig = Some(s.clone());
-                            s.effective_ret()
-                        })
-                        .unwrap_or(Ty::Unknown),
+                            _ => ty,
+                        }
+                    }
+                    Ty::Enum(name) => {
+                        let (ty, sig) = self.resolve_enum_member(name, field, base, span, env);
+                        resolved_sig = sig;
+                        ty
+                    }
                     _ => Ty::Unknown,
                 },
             },
@@ -1159,26 +1314,18 @@ impl Checker {
                 "ptr_eq?" => Ty::Bool,
                 _ => {
                     let res = match inner.base_ty() {
-                        Ty::Struct { name, .. } => self
-                            .structs
-                            .get(name)
-                            .and_then(|st| st.field_map.get(field))
-                            .cloned()
-                            .or_else(|| {
-                                self.methods.get(&(name.clone(), field.to_string())).map(|s| {
-                                    resolved_sig = Some(s.clone());
-                                    s.effective_ret()
-                                })
-                            })
-                            .unwrap_or(Ty::Unknown),
-                        Ty::Enum(name) => self
-                            .methods
-                            .get(&(name.clone(), field.to_string()))
-                            .map(|s| {
-                                resolved_sig = Some(s.clone());
-                                s.effective_ret()
-                            })
-                            .unwrap_or(Ty::Unknown),
+                        Ty::Struct { name, .. } => {
+                            let (ty, sig) =
+                                self.resolve_struct_member(name, field, false, base, span, env);
+                            resolved_sig = sig;
+                            ty
+                        }
+                        Ty::Enum(name) => {
+                            let (ty, sig) =
+                                self.resolve_enum_member(name, field, base, span, env);
+                            resolved_sig = sig;
+                            ty
+                        }
                         Ty::String | Ty::Str => match field {
                             "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
                             "empty?" | "blank?" => Ty::Bool,
@@ -1219,26 +1366,17 @@ impl Checker {
                 "value" | "unbox" | "into_inner" => inner.as_ref().clone(),
                 "clone" => Ty::Box(inner.clone()),
                 _ => match inner.base_ty() {
-                    Ty::Struct { name, .. } => self
-                        .structs
-                        .get(name)
-                        .and_then(|st| st.field_map.get(field))
-                        .cloned()
-                        .or_else(|| {
-                            self.methods.get(&(name.clone(), field.to_string())).map(|s| {
-                                resolved_sig = Some(s.clone());
-                                s.effective_ret()
-                            })
-                        })
-                        .unwrap_or(Ty::Unknown),
-                    Ty::Enum(name) => self
-                        .methods
-                        .get(&(name.clone(), field.to_string()))
-                        .map(|s| {
-                            resolved_sig = Some(s.clone());
-                            s.effective_ret()
-                        })
-                        .unwrap_or(Ty::Unknown),
+                    Ty::Struct { name, .. } => {
+                        let (ty, sig) =
+                            self.resolve_struct_member(name, field, false, base, span, env);
+                        resolved_sig = sig;
+                        ty
+                    }
+                    Ty::Enum(name) => {
+                        let (ty, sig) = self.resolve_enum_member(name, field, base, span, env);
+                        resolved_sig = sig;
+                        ty
+                    }
                     Ty::String | Ty::Str => match field {
                         "size" | "len" | "byte_len" | "bytesize" => Ty::Int64,
                         "empty?" | "blank?" => Ty::Bool,
@@ -1248,6 +1386,26 @@ impl Checker {
                     _ => Ty::Unknown,
                 },
             },
+            Ty::TypeParam(tp) if field == "clone" => {
+                let has_clone_bound = self
+                    .active_type_param_bounds
+                    .get(tp)
+                    .is_some_and(|bs| bs.contains("Clone"));
+                if !has_clone_bound {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "cannot call `.clone` on generic type parameter `{tp}` without a `Clone` bound"
+                            ),
+                            span,
+                        )
+                        .with_code("T0007")
+                        .with_label(format!("`{tp}` is not constrained by `Clone`"))
+                        .with_help(format!("add a `Clone` trait bound: `[{tp}: Clone]`")),
+                    );
+                }
+                Ty::TypeParam(tp.clone())
+            }
             _ => Ty::Unknown,
         };
         if matches!(inner_ty, Ty::Unknown) && resolved_sig.is_none() {
@@ -1377,5 +1535,270 @@ impl Checker {
             inner_ty
         };
         (res_ty, borigin, resolved_sig)
+    }
+
+    fn is_option_or_result_builtin_field(field: &str) -> bool {
+        matches!(
+            field,
+            "unwrap"
+                | "unwrap_or"
+                | "some?"
+                | "is_some?"
+                | "none?"
+                | "is_none?"
+                | "ok?"
+                | "is_ok?"
+                | "err?"
+                | "is_err?"
+                | "unwrap_err"
+        )
+    }
+
+    fn is_static_type_receiver(&self, base: &Expr, env: &HashMap<String, VarInfo>) -> bool {
+        match &base.kind {
+            ExprKind::Ident(n) => {
+                !env.contains_key(n)
+                    && (self.structs.contains_key(n) || self.enums.contains_key(n))
+            }
+            ExprKind::FieldAccess {
+                base: inner,
+                field: tname,
+                safe_nav: false,
+            } => {
+                !Self::extract_root_ident(inner).is_some_and(|r| env.contains_key(r))
+                    && (self.structs.contains_key(tname) || self.enums.contains_key(tname))
+            }
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+                block,
+            } if !type_args.is_empty() && args.is_empty() && block.is_none() => {
+                Self::extract_type_expr_ident(callee)
+                    .is_some_and(|t| self.structs.contains_key(t) || self.enums.contains_key(t))
+            }
+            _ => false,
+        }
+    }
+
+    fn qualified_module_fn_hint(
+        &self,
+        base: &Expr,
+        field: &str,
+        env: &HashMap<String, VarInfo>,
+    ) -> Option<String> {
+        if let ExprKind::FieldAccess {
+            base: mod_base,
+            field: type_name,
+            safe_nav: false,
+        } = &base.kind
+        {
+            if let Some(mod_expr) = Self::extract_dotted_ident(mod_base) {
+                let root = mod_expr.split('.').next().unwrap_or("");
+                if !env.contains_key(root) {
+                    if let Some(m) = self.import_aliases.get(&mod_expr) {
+                        if self.module_pub_fns.contains_key(&(m.clone(), field.to_string())) {
+                            return Some(format!(
+                                "did you mean module function `{mod_expr}.{field}` instead of `{mod_expr}.{type_name}.{field}`?"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn lookup_trait_impl_method(&self, type_name: &str, field: &str) -> Option<(Ty, Option<FnSig>)> {
+        let impld = self.trait_impls.get(type_name)?;
+        for tr_name in impld {
+            if let Some(tr) = self.traits.get(tr_name) {
+                if tr.all_methods.contains(field) {
+                    let sig = tr.method_sigs.get(field).cloned();
+                    let ret = sig
+                        .as_ref()
+                        .map(FnSig::effective_ret)
+                        .unwrap_or(Ty::Unknown);
+                    return Some((ret, sig));
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_struct_member(
+        &mut self,
+        name: &str,
+        field: &str,
+        is_static_receiver: bool,
+        base: &Expr,
+        span: Span,
+        env: &HashMap<String, VarInfo>,
+    ) -> (Ty, Option<FnSig>) {
+        if !is_static_receiver {
+            if let Some(fty) = self
+                .structs
+                .get(name)
+                .and_then(|st| st.field_map.get(field))
+                .cloned()
+            {
+                return (fty, None);
+            }
+        }
+        if let Some(sig) = self.methods.get(&(name.to_string(), field.to_string())).cloned() {
+            return (sig.effective_ret(), Some(sig));
+        }
+        if name == "Map" {
+            let alias = match field {
+                "contains?" => Some("has?"),
+                "remove!" => Some("delete!"),
+                _ => None,
+            };
+            if let Some(a) = alias {
+                if let Some(sig) = self.methods.get(&("Map".to_string(), a.to_string())).cloned() {
+                    return (sig.effective_ret(), Some(sig));
+                }
+            }
+        }
+        if let Some((ret, sig)) = self.lookup_trait_impl_method(name, field) {
+            return (ret, sig);
+        }
+        if !is_static_receiver && Self::is_option_or_result_builtin_field(field) {
+            return (Ty::Unknown, None);
+        }
+        let Some(st) = self.structs.get(name).cloned() else {
+            return (Ty::Unknown, None);
+        };
+        if field == "clone" {
+            self.errors.push(
+                Diagnostic::new(
+                    format!("type `{name}` does not implement `clone`"),
+                    span,
+                )
+                .with_code("T0007")
+                .with_label(format!("no `clone` method or `Clone` implementation on `{name}`"))
+                .with_help(format!(
+                    "add `#[derive(Clone)]` above `struct {name}` or implement `pub def clone -> Self` in `impl {name}`"
+                )),
+            );
+            return (
+                Ty::Struct {
+                    name: st.name,
+                    is_view: st.is_view,
+                },
+                None,
+            );
+        }
+        let mut diag = if is_static_receiver {
+            Diagnostic::new(
+                format!("no associated function or method `{field}` on struct `{name}`"),
+                span,
+            )
+            .with_code("T0003")
+            .with_label(format!("no associated function `{field}` on `{name}`"))
+        } else {
+            Diagnostic::new(
+                format!("no field or method `{field}` on struct `{name}`"),
+                span,
+            )
+            .with_code("T0003")
+            .with_label(format!("unknown field or method `{field}` on `{name}`"))
+        };
+        if let Some(mod_hint) = self.qualified_module_fn_hint(base, field, env) {
+            diag = diag.with_help(mod_hint);
+        } else if is_static_receiver && st.field_map.contains_key(field) {
+            diag = diag.with_help(format!(
+                "`{field}` is an instance field on `{name}`, not an associated function"
+            ));
+        } else {
+            let mut cands: Vec<&str> = Vec::new();
+            if !is_static_receiver {
+                cands.extend(st.field_map.keys().map(String::as_str));
+            }
+            cands.extend(
+                self.methods
+                    .keys()
+                    .filter(|(t, _)| t == name)
+                    .map(|(_, m)| m.as_str()),
+            );
+            if let Some(cand) = Self::closest_match(field, cands) {
+                diag = diag.with_help(format!("did you mean `{cand}`?"));
+            } else if !is_static_receiver && !st.fields.is_empty() {
+                let fnames: Vec<&str> = st.fields.iter().take(8).map(|(n, _, _)| n.as_str()).collect();
+                let suffix = if st.fields.len() > 8 { ", ..." } else { "" };
+                diag = diag.with_help(format!(
+                    "available fields on `{name}`: {}{suffix}",
+                    fnames.join(", ")
+                ));
+            }
+        }
+        self.errors.push(diag);
+        (Ty::Unknown, None)
+    }
+
+    fn resolve_enum_member(
+        &mut self,
+        name: &str,
+        field: &str,
+        base: &Expr,
+        span: Span,
+        env: &HashMap<String, VarInfo>,
+    ) -> (Ty, Option<FnSig>) {
+        if let Some(sig) = self.methods.get(&(name.to_string(), field.to_string())).cloned() {
+            return (sig.effective_ret(), Some(sig));
+        }
+        if let Some((ret, sig)) = self.lookup_trait_impl_method(name, field) {
+            return (ret, sig);
+        }
+        if !self.is_static_type_receiver(base, env) && Self::is_option_or_result_builtin_field(field)
+        {
+            return (Ty::Unknown, None);
+        }
+        if !self.enums.contains_key(name) {
+            return (Ty::Unknown, None);
+        }
+        if field == "clone" {
+            self.errors.push(
+                Diagnostic::new(
+                    format!("type `{name}` does not implement `clone`"),
+                    span,
+                )
+                .with_code("T0007")
+                .with_label(format!("no `clone` method or `Clone` implementation on `{name}`"))
+                .with_help(format!(
+                    "add `#[derive(Clone)]` above `enum {name}` or implement `pub def clone -> Self` in `impl {name}`"
+                )),
+            );
+            return (Ty::Enum(name.to_string()), None);
+        }
+        let mut diag = Diagnostic::new(
+            format!("no method or associated function `{field}` on enum `{name}`"),
+            span,
+        )
+        .with_code("T0003")
+        .with_label(format!("`{name}` has no method `{field}`"));
+        if self
+            .enums
+            .get(name)
+            .is_some_and(|vs| vs.iter().any(|v| v == field))
+        {
+            diag = diag.with_help(format!(
+                "did you mean enum variant `{name}::{field}` (use `::` instead of `.`)?"
+            ));
+        } else if let Some(mod_hint) = self.qualified_module_fn_hint(base, field, env) {
+            diag = diag.with_help(mod_hint);
+        } else {
+            let cands: Vec<&str> = self
+                .methods
+                .keys()
+                .filter(|(t, _)| t == name)
+                .map(|(_, m)| m.as_str())
+                .collect();
+            if let Some(cand) = Self::closest_match(field, cands) {
+                diag = diag.with_help(format!("did you mean `{cand}`?"));
+            }
+        }
+        self.errors.push(diag);
+        (Ty::Unknown, None)
     }
 }

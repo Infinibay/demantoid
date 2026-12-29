@@ -235,6 +235,7 @@ impl Checker {
                     | Ty::UInt8,
                 "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
             ) | (Ty::String | Ty::Str, "Add")
+            | (Ty::Shared(_) | Ty::Box(_), "Clone")
         )
     }
 
@@ -259,7 +260,10 @@ impl Checker {
                         _ => vec![self.type_name(bound)],
                     };
                     for bname in bound_names {
-                        if bname.is_empty() || !self.traits.contains_key(&bname) {
+                        if bname.is_empty() {
+                            continue;
+                        }
+                        if bname != "Clone" && !self.traits.contains_key(&bname) {
                             continue;
                         }
                         let ok = self
@@ -267,6 +271,10 @@ impl Checker {
                             .get(tname)
                             .is_some_and(|s| s.contains(&bname))
                             || Self::is_builtin_prelude_trait_satisfied(concrete_ty, &bname)
+                            || (bname == "Clone"
+                                && self
+                                    .methods
+                                    .contains_key(&(tname.to_string(), "clone".to_string())))
                             || (bname == "Iterator"
                                 && self
                                     .methods

@@ -1711,5 +1711,116 @@ end
     }
 }
 
+#[test]
+fn codegen_defense_in_depth_rejects_unresolved_field_clone_and_static_call() {
+    use demantoid_ast::{Arg, Expr, ExprKind, FnBody, ItemKind, Span, StmtKind};
+
+    let valid_src = r#"module GuardBase
+struct Ledger
+  total_mb: UInt64
+end
+
+enum ShmError = Invalid | Overflow
+
+def main -> UInt64
+  l = Ledger.new(total_mb: 1024_u64)
+  l.total_mb
+end
+"#;
+    let base = check_str(valid_src).expect("base program must typecheck");
+    let opts = CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64);
+    let sp = Span::new(0, 1);
+
+    let with_tail_expr = |tail_expr: Expr| {
+        let mut synthetic = base.clone();
+        for item in &mut synthetic.program.items {
+            if let ItemKind::Fn(f) = &mut item.kind {
+                if f.name == "main" {
+                    if let Some(FnBody::Block(stmts)) = &mut f.body {
+                        let last = stmts.last_mut().expect("main has tail stmt");
+                        last.kind = StmtKind::Expr(tail_expr.clone());
+                    } else {
+                        panic!("expected FnBody::Block");
+                    }
+                }
+            }
+        }
+        synthetic
+    };
+
+    let ident_l = Expr {
+        kind: ExprKind::Ident("l".to_string()),
+        span: sp,
+    };
+    let ident_shm_err = Expr {
+        kind: ExprKind::Ident("ShmError".to_string()),
+        span: sp,
+    };
+
+    let cases: Vec<(&str, Expr)> = vec![
+        (
+            "unknown struct field",
+            Expr {
+                kind: ExprKind::FieldAccess {
+                    base: Box::new(ident_l.clone()),
+                    field: "vram_total_mb".to_string(),
+                    safe_nav: false,
+                },
+                span: sp,
+            },
+        ),
+        (
+            "unimplemented struct clone",
+            Expr {
+                kind: ExprKind::FieldAccess {
+                    base: Box::new(ident_l),
+                    field: "clone".to_string(),
+                    safe_nav: false,
+                },
+                span: sp,
+            },
+        ),
+        (
+            "missing static enum method",
+            Expr {
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        kind: ExprKind::FieldAccess {
+                            base: Box::new(ident_shm_err),
+                            field: "from_geom_err".to_string(),
+                            safe_nav: false,
+                        },
+                        span: sp,
+                    }),
+                    type_args: vec![],
+                    args: vec![Arg {
+                        name: None,
+                        value: Expr {
+                            kind: ExprKind::IntLit("1".to_string()),
+                            span: sp,
+                        },
+                        span: sp,
+                    }],
+                    block: None,
+                },
+                span: sp,
+            },
+        ),
+    ];
+
+    for (label, bad_expr) in cases {
+        let synthetic = with_tail_expr(bad_expr);
+        let res = emit_llvm_ir(&synthetic, &opts);
+        let errs = res.expect_err(&format!(
+            "codegen must NOT silently lower {label} to 0 / no-op"
+        ));
+        assert!(
+            errs.iter().any(|e| e.code.as_deref() == Some("C0002")),
+            "expected C0002 for {label}, got: {errs:?}"
+        );
+    }
+}
+
+
 
 

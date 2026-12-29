@@ -547,13 +547,32 @@ impl Checker {
             }
             ExprKind::FieldRef(field) => {
                 self.check_field_access_uses(field, false, expr.span, ctx);
-                let ty = ctx
-                    .self_struct
-                    .as_ref()
-                    .and_then(|s| self.structs.get(s))
-                    .and_then(|st| st.field_map.get(field))
-                    .cloned()
-                    .unwrap_or(Ty::Unknown);
+                let ty = if let Some(sname) = ctx.self_struct.as_ref() {
+                    if let Some(st) = self.structs.get(sname).cloned() {
+                        if let Some(fty) = st.field_map.get(field) {
+                            fty.clone()
+                        } else {
+                            let mut diag = Diagnostic::new(
+                                format!("unknown field `@{field}` on struct `{sname}`"),
+                                expr.span,
+                            )
+                            .with_code("T0003")
+                            .with_label(format!("no field `@{field}` on `{sname}`"));
+                            if let Some(cand) = Self::closest_match(
+                                field,
+                                st.field_map.keys().map(String::as_str),
+                            ) {
+                                diag = diag.with_help(format!("did you mean `@{cand}`?"));
+                            }
+                            self.errors.push(diag);
+                            Ty::Unknown
+                        }
+                    } else {
+                        Ty::Unknown
+                    }
+                } else {
+                    Ty::Unknown
+                };
                 (ty, Origin::Param)
             }
             ExprKind::ArrayLit(elems) => {

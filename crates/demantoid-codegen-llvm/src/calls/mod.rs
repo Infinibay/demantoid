@@ -1031,6 +1031,33 @@ impl LlvmCodegen {
                 }
             }
 
+            // Never silently lower an unresolved associated call on a struct/enum type to `i64 0`!
+            if let Some(bname) = self.resolve_type_expr_ident(base, Some(fctx)) {
+                let is_known_type = self.structs.contains_key(&bname)
+                    || self.generic_structs.contains_key(&bname)
+                    || self.enums.contains_key(&bname)
+                    || self.payload_enums.contains_key(&bname);
+                if is_known_type
+                    && !self.is_const_name(&bname)
+                    && !self.statics.contains_key(&bname)
+                    && !self.fn_metas.contains_key(&bname)
+                {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "codegen error: unresolved associated function or method `{bname}.{field}`"
+                            ),
+                            callee.span,
+                        )
+                        .with_code("C0002"),
+                    );
+                    return Val {
+                        reg: "0".to_string(),
+                        ty: CgTy::I64,
+                    };
+                }
+            }
+
             // If `base` is an Option[T] narrowed to T, still allow explicit `.unwrap()` / `.unwrap_or(...)` / `.some?` / `.none?`!
             if let Some(v) = self.try_emit_narrowed_option_method(base, field, fctx) {
                 return v;

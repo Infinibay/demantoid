@@ -261,7 +261,7 @@ end
 
 # Short alias for `field(key, value)` to keep structured log calls concise.
 pub def kv(key: StrView, value: StrView) -> LogField
-  LogField.of(key, value)
+  field(key, value)
 end
 
 def env_log_level -> LogLevel
@@ -286,7 +286,7 @@ pub def default_logger -> Logger
   if is_json
     Logger.json("app", lvl)
   else
-    Logger.text("app", lvl)
+    Logger.with_level("app", lvl)
   end
 end
 

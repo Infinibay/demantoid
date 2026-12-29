@@ -12,6 +12,7 @@ pub(crate) struct Checker {
     pub(crate) imported_programs: Vec<Program>,
     pub(crate) imported_paths: Vec<Option<PathBuf>>,
     pub(crate) import_aliases: HashMap<String, String>,
+    pub(crate) loaded_modules: HashSet<String>,
     pub(crate) module_pub_fns: HashMap<(String, String), FnSig>,
     pub(crate) module_pub_consts: HashMap<(String, String), Ty>,
     pub(crate) structs: HashMap<String, StructInfo>,
@@ -29,8 +30,10 @@ pub(crate) struct Checker {
     pub(crate) fn_generics: HashMap<String, Vec<GenericParam>>,
     pub(crate) module_fn_generics: HashMap<(String, String), Vec<GenericParam>>,
     pub(crate) method_generics: HashMap<(String, String), Vec<GenericParam>>,
+    pub(crate) struct_generics: HashMap<String, Vec<GenericParam>>,
     pub(crate) type_aliases: HashMap<String, Ty>,
     pub(crate) active_type_params: HashSet<String>,
+    pub(crate) active_type_param_bounds: HashMap<String, HashSet<String>>,
     pub(crate) no_alloc: bool,
     pub(crate) freestanding: bool,
     pub(crate) has_alloc_hooks: bool,
@@ -87,11 +90,18 @@ impl Checker {
         let cfg = cfg
             .with_no_alloc(no_alloc)
             .with_freestanding(freestanding);
+        let mut loaded_modules = HashSet::new();
+        for p in std::iter::once(&program).chain(imported_programs.iter()) {
+            if let Some(m) = &p.module {
+                loaded_modules.insert(m.clone());
+            }
+        }
         Self {
             program,
             imported_programs,
             imported_paths,
             import_aliases,
+            loaded_modules,
             module_pub_fns: HashMap::new(),
             module_pub_consts: HashMap::new(),
             structs: HashMap::new(),
@@ -109,8 +119,10 @@ impl Checker {
             fn_generics: HashMap::new(),
             module_fn_generics: HashMap::new(),
             method_generics: HashMap::new(),
+            struct_generics: HashMap::new(),
             type_aliases: HashMap::new(),
             active_type_params: HashSet::new(),
+            active_type_param_bounds: HashMap::new(),
             no_alloc,
             freestanding,
             has_alloc_hooks: false,
