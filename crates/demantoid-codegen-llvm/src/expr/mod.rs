@@ -1664,6 +1664,9 @@ impl LlvmCodegen {
             ExprKind::DispatchGpu { arms, fallback } => {
                 self.emit_dispatch_gpu(arms, fallback, fctx)
             }
+            ExprKind::Forall { var, domain, body } => {
+                self.emit_forall(var, domain, body, expr.span, fctx)
+            }
             _ => Val {
                 reg: "0".to_string(),
                 ty: CgTy::I64,
@@ -1671,4 +1674,194 @@ impl LlvmCodegen {
         }
     }
 
+    fn emit_forall(
+        &mut self,
+        var: &str,
+        domain: &Expr,
+        body: &Expr,
+        span: Span,
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let prev_exp = fctx.expected_ty.take();
+        let ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } = &domain.kind
+        else {
+            fctx.expected_ty = prev_exp;
+            self.errors.push(
+                Diagnostic::new(
+                    "codegen error: unsupported `forall` domain (expected integer range `lo...hi` or `lo..hi`)",
+                    span,
+                )
+                .with_code("C0002"),
+            );
+            return Val {
+                reg: "false".to_string(),
+                ty: CgTy::I1,
+            };
+        };
+
+        let is_untyped_int_lit = |e: &Expr| -> bool {
+            if let ExprKind::IntLit(s) = &e.kind {
+                !(s.ends_with("u8")
+                    || s.ends_with("u16")
+                    || s.ends_with("u32")
+                    || s.ends_with("u64")
+                    || s.ends_with("u128")
+                    || s.ends_with("i8")
+                    || s.ends_with("i16")
+                    || s.ends_with("i32")
+                    || s.ends_with("i64")
+                    || s.ends_with("i128"))
+            } else {
+                false
+            }
+        };
+
+        let start_raw = start
+            .as_ref()
+            .map(|e| self.emit_expr(e, fctx))
+            .unwrap_or(Val {
+                reg: "0".to_string(),
+                ty: CgTy::I64,
+            });
+        let end_raw = if let Some(ee) = end {
+            self.emit_expr(ee, fctx)
+        } else {
+            let max_str = match &start_raw.ty {
+                CgTy::I8 => i8::MAX.to_string(),
+                CgTy::I16 => i16::MAX.to_string(),
+                CgTy::I32 => i32::MAX.to_string(),
+                CgTy::I64 => i64::MAX.to_string(),
+                CgTy::I128 => i128::MAX.to_string(),
+                CgTy::U8 => u8::MAX.to_string(),
+                CgTy::U16 => u16::MAX.to_string(),
+                CgTy::U32 => u32::MAX.to_string(),
+                CgTy::U64 => u64::MAX.to_string(),
+                CgTy::U128 => u128::MAX.to_string(),
+                _ => i64::MAX.to_string(),
+            };
+            Val {
+                reg: max_str,
+                ty: start_raw.ty.clone(),
+            }
+        };
+
+        let idx_ty = if start.as_deref().is_none_or(is_untyped_int_lit) && end_raw.ty.is_int() {
+            end_raw.ty.clone()
+        } else if end.as_deref().is_some_and(is_untyped_int_lit) && start_raw.ty.is_int() {
+            start_raw.ty.clone()
+        } else if start_raw.ty == end_raw.ty && start_raw.ty.is_int() {
+            start_raw.ty.clone()
+        } else if start_raw.ty.is_unsigned() && end_raw.ty.is_unsigned() {
+            if start_raw.ty.int_bits().max(end_raw.ty.int_bits()) > 64 {
+                CgTy::U128
+            } else {
+                CgTy::U64
+            }
+        } else if start_raw.ty.int_bits().max(end_raw.ty.int_bits()) > 64 {
+            CgTy::I128
+        } else {
+            CgTy::I64
+        };
+
+        let start_val = self.coerce_val(start_raw, &idx_ty);
+        let end_val = self.coerce_val(end_raw, &idx_ty);
+        let idx_ll = idx_ty.llvm_name(self.opts.target);
+        let cmp_op = if idx_ty.is_unsigned() {
+            if *inclusive { "icmp ule" } else { "icmp ult" }
+        } else if *inclusive {
+            "icmp sle"
+        } else {
+            "icmp slt"
+        };
+
+        let res_slot = self.alloc_and_init_slot(&Val {
+            reg: "true".to_string(),
+            ty: CgTy::I1,
+        });
+        let idx_slot = self.alloc_and_init_slot(&start_val);
+
+        let cond_l = self.fresh_lbl("forall_c");
+        let body_l = self.fresh_lbl("forall_b");
+        let fail_l = self.fresh_lbl("forall_fail");
+        let step_l = self.fresh_lbl("forall_s");
+        let end_l = self.fresh_lbl("forall_e");
+
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        writeln!(self.body_ir, "{cond_l}:").unwrap();
+        let cur = self.load_slot(&idx_slot);
+        let cmp = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {cmp} = {cmp_op} {idx_ll} {}, {}",
+            cur.reg, end_val.reg
+        )
+        .unwrap();
+        writeln!(
+            self.body_ir,
+            "  br i1 {cmp}, label %{body_l}, label %{end_l}"
+        )
+        .unwrap();
+
+        writeln!(self.body_ir, "{body_l}:").unwrap();
+        let prev_var = fctx.locals.insert(var.to_string(), idx_slot.clone());
+        let prev_narrow = fctx.narrowed_option_origins.remove(var);
+        fctx.drop_scopes.push(Vec::new());
+        let bv = self.emit_expr(body, fctx);
+        let bi1 = self.coerce_to_i1(&bv);
+        let iter_drops = fctx.drop_scopes.pop().unwrap_or_default();
+        if let Some(old_slot) = prev_var {
+            fctx.locals.insert(var.to_string(), old_slot);
+        } else {
+            fctx.locals.remove(var);
+        }
+        if let Some(old_narrow) = prev_narrow {
+            fctx.narrowed_option_origins
+                .insert(var.to_string(), old_narrow);
+        }
+        if !fctx.terminated {
+            self.emit_drop_scope_vars(&iter_drops);
+            writeln!(
+                self.body_ir,
+                "  br i1 {}, label %{step_l}, label %{fail_l}",
+                bi1.reg
+            )
+            .unwrap();
+        }
+        fctx.terminated = false;
+
+        writeln!(self.body_ir, "{fail_l}:").unwrap();
+        writeln!(self.body_ir, "  store i1 false, ptr {}", res_slot.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{end_l}").unwrap();
+
+        writeln!(self.body_ir, "{step_l}:").unwrap();
+        let cur2 = self.load_slot(&idx_slot);
+        if *inclusive && end.is_some() {
+            let at_end = self.fresh_tmp();
+            let inc_l = self.fresh_lbl("forall_inc");
+            writeln!(
+                self.body_ir,
+                "  {at_end} = icmp eq {idx_ll} {}, {}",
+                cur2.reg, end_val.reg
+            )
+            .unwrap();
+            writeln!(
+                self.body_ir,
+                "  br i1 {at_end}, label %{end_l}, label %{inc_l}"
+            )
+            .unwrap();
+            writeln!(self.body_ir, "{inc_l}:").unwrap();
+        }
+        let next = self.fresh_tmp();
+        writeln!(self.body_ir, "  {next} = add {idx_ll} {}, 1", cur2.reg).unwrap();
+        writeln!(self.body_ir, "  store {idx_ll} {next}, ptr {}", idx_slot.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+
+        writeln!(self.body_ir, "{end_l}:").unwrap();
+        fctx.expected_ty = prev_exp;
+        self.load_slot(&res_slot)
+    }
 }

@@ -3307,3 +3307,79 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_forall_runtime_contract_verify_and_dm_test() {
+    let dir = std::env::temp_dir().join(format!(
+        "dm_forall_e2e_{}_{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let file = dir.join("forall_contract_test.dm");
+    std::fs::write(
+        &file,
+        r##"
+module ForallContractTest
+
+import std.test as t
+
+pub verified total def sum_nonneg(arr: FixedArray[Int64, 4], n: UInt64) -> res: Int64
+  requires n <= 4_u64
+  requires forall k in 0...n: arr[k] >= 0
+  requires forall k in 0...n: arr[k] <= 100
+  ensures  res >= 0
+  ensures  forall k in 0...n: res >= arr[k]
+
+  mut total: Int64 = 0
+  mut i: UInt64 = 0_u64
+  while i < n
+    invariant i <= n
+    invariant total >= 0
+    invariant forall k in 0...i: total >= arr[k]
+    decreases n - i
+    total += arr[i]
+    i += 1_u64
+  end
+  total
+end
+
+def main -> Int64
+  mut arr: FixedArray[Int64, 4] = FixedArray.filled(0)
+  arr[0] = 3
+  arr[1] = 7
+  arr[2] = 11
+  arr[3] = 19
+  t.eq!(sum_nonneg(arr, 0_u64), 0)
+  t.eq!(sum_nonneg(arr, 4_u64), 40)
+  t.true!(forall k in 0..3: arr[k] > 0, "all positive")
+  t.false!(forall k in 0...4: arr[k] < 15, "not all < 15")
+  0
+end
+"##,
+    )
+    .unwrap();
+
+    // 1. `dm verify` proves the `forall` contracts statically
+    let out_v = run_dm(&["verify", file.to_str().unwrap()]);
+    assert_no_ice(&out_v, "cli_forall_verify");
+    assert!(
+        out_v.status.success(),
+        "dm verify failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_v.stdout),
+        String::from_utf8_lossy(&out_v.stderr)
+    );
+
+    // 2. `dm test` compiles with runtime contracts enabled and executes cleanly!
+    let out_t = run_dm(&["test", file.to_str().unwrap()]);
+    assert_no_ice(&out_t, "cli_forall_test");
+    assert!(
+        out_t.status.success(),
+        "dm test with `requires/ensures forall` failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_t.stdout),
+        String::from_utf8_lossy(&out_t.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

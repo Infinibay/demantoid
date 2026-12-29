@@ -1653,6 +1653,7 @@ impl LlvmCodegen {
                     }
                 }
             },
+            ExprKind::Forall { .. } => Some(CgTy::I1),
             ExprKind::Tuple(es) => {
                 let mut ts = Vec::with_capacity(es.len());
                 for e in es {

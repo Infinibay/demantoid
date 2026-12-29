@@ -2243,6 +2243,121 @@ end
     let _ = std::fs::remove_file(&c_path);
 }
 
+#[test]
+fn forall_range_runtime_contracts_and_expressions_o0_and_o3() {
+    let src = r##"module ForallRuntimeE2E
+
+verified total def all_positive_sum(arr: FixedArray[Int64, 4], n: UInt64) -> res: Int64
+  requires n <= 4_u64
+  requires forall k in 0...n: arr[k] >= 0
+  requires forall k in 0...n: arr[k] <= 1000
+  ensures  res >= 0
+  ensures  forall k in 0...n: res >= arr[k]
+
+  mut acc: Int64 = 0
+  mut i: UInt64 = 0_u64
+  while i < n
+    invariant i <= n
+    invariant acc >= 0
+    invariant forall k in 0...i: acc >= arr[k]
+    decreases n - i
+    acc += arr[i]
+    i += 1_u64
+  end
+  acc
+end
+
+def check_inclusive_u8_max -> Bool
+  forall b in 250_u8..255_u8: b >= 250_u8
+end
+
+def check_empty_range_vacuously_true(n: UInt64) -> Bool
+  forall k in n...0_u64: false
+end
+
+def check_short_circuit_false(arr: FixedArray[Int64, 4]) -> Bool
+  forall k in 0...4_u64: arr[k] > 0
+end
+
+def check_nested_forall(n: Int64) -> Bool
+  forall i in 0...n: (forall j in 0..i: i >= j)
+end
+
+def main -> Int64
+  mut a: FixedArray[Int64, 4] = FixedArray.filled(0)
+  a[0] = 10
+  a[1] = 20
+  a[2] = 30
+  a[3] = 40
+  s0 = all_positive_sum(a, 0_u64)
+  s4 = all_positive_sum(a, 4_u64)
+  assert s0 == 0
+  assert s4 == 100
+  assert check_inclusive_u8_max()
+  assert check_empty_range_vacuously_true(5_u64)
+  assert check_short_circuit_false(a)
+  a[2] = -5
+  assert !check_short_circuit_false(a)
+  assert check_nested_forall(5)
+  # Ensure shadowed outer variable `k` is preserved across `forall k in ...`
+  k = 777
+  ok = forall k in 0...3: k < 10
+  assert ok && k == 777
+  puts "FORALL_OK:#{s0}:#{s4}:#{k}"
+  0
+end
+"##;
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let mut opts = CodegenOptions::for_level(level, TargetArch::X86_64);
+        opts.runtime_contracts = true;
+        let out = compile_and_run_v02(src, opts);
+        assert_eq!(out, "FORALL_OK:0:100:777", "failed at {level:?}");
+    }
+
+    // Negative runtime contract test: violating `requires forall` MUST trap cleanly!
+    let trap_src = r##"module ForallTrapE2E
+
+verified total def require_nonneg(arr: FixedArray[Int64, 4], n: UInt64) -> res: Int64
+  requires n <= 4_u64
+  requires forall k in 0...n: arr[k] >= 0
+  ensures  res == 1
+  1
+end
+
+def main -> Int64
+  mut a: FixedArray[Int64, 4] = FixedArray.filled(1)
+  a[2] = -1
+  _ = require_nonneg(a, 4_u64)
+  0
+end
+"##;
+    let checked = check_str(trap_src).expect("trap_src must typecheck");
+    let rt_path = resolve_rust_runtime_lib(Some(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    ))
+    .expect("demantoid-rt staticlib");
+    let bin_path = std::env::temp_dir().join(format!(
+        "dm_forall_trap_bin_{}_{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut opts = CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64);
+    opts.runtime_contracts = true;
+    compile_to_native(&checked, &opts, &rt_path, &bin_path, None, None)
+        .expect("compile trap_src");
+    let run = Command::new(&bin_path).output().expect("execute trap binary");
+    let _ = std::fs::remove_file(&bin_path);
+    assert!(
+        !run.status.success(),
+        "violated `requires forall` MUST trap at runtime!"
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.to_lowercase().contains("contract violation") && stderr.contains("requires"),
+        "expected requires contract violation, got:\n{stderr}"
+    );
+}
+
 
 
 
