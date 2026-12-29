@@ -444,7 +444,7 @@ impl ReachState {
 }
 
 pub(super) fn eliminate_dead_functions(opt: &mut CheckedProgram, cfg: &OptConfig, stats: &mut OptStats) {
-    let reachable_fns = {
+    let (reachable_fns, reachable_types, reachable_methods) = {
         let mut collector = DfeCollector::new();
         for prog in opt
             .imported_programs
@@ -580,7 +580,13 @@ pub(super) fn eliminate_dead_functions(opt: &mut CheckedProgram, cfg: &OptConfig
                     }
                 } else {
                     for (midx, m) in im.methods.iter().enumerate() {
-                        if st.reachable_methods.contains(&m.name)
+                        let alias_reachable = m
+                            .attrs
+                            .iter()
+                            .filter(|a| a.name == "alias")
+                            .flat_map(|a| a.args.iter())
+                            .any(|al| st.reachable_methods.contains(al));
+                        if (st.reachable_methods.contains(&m.name) || alias_reachable)
                             && st.visited_impl_methods.insert((idx, midx))
                         {
                             progressed = true;
@@ -602,7 +608,13 @@ pub(super) fn eliminate_dead_functions(opt: &mut CheckedProgram, cfg: &OptConfig
                     }
                 } else {
                     for (midx, m) in ex.methods.iter().enumerate() {
-                        if st.reachable_methods.contains(&m.name)
+                        let alias_reachable = m
+                            .attrs
+                            .iter()
+                            .filter(|a| a.name == "alias")
+                            .flat_map(|a| a.args.iter())
+                            .any(|al| st.reachable_methods.contains(al));
+                        if (st.reachable_methods.contains(&m.name) || alias_reachable)
                             && st.visited_extend_methods.insert((idx, midx))
                         {
                             progressed = true;
@@ -617,16 +629,25 @@ pub(super) fn eliminate_dead_functions(opt: &mut CheckedProgram, cfg: &OptConfig
             }
         }
 
-        st.reachable_fns
+        (st.reachable_fns, st.reachable_types, st.reachable_methods)
     };
 
     let mut eliminated_names: HashSet<String> = HashSet::new();
     for prog in &mut opt.imported_programs {
-        prune_dead_free_fns(&mut prog.items, &reachable_fns, &mut eliminated_names, stats);
+        prune_dead_free_fns(
+            &mut prog.items,
+            &reachable_fns,
+            &reachable_types,
+            &reachable_methods,
+            &mut eliminated_names,
+            stats,
+        );
     }
     prune_dead_free_fns(
         &mut opt.program.items,
         &reachable_fns,
+        &reachable_types,
+        &reachable_methods,
         &mut eliminated_names,
         stats,
     );
@@ -639,12 +660,21 @@ pub(super) fn eliminate_dead_functions(opt: &mut CheckedProgram, cfg: &OptConfig
 fn prune_dead_free_fns(
     items: &mut Vec<Item>,
     reachable_fns: &HashSet<String>,
+    reachable_types: &HashSet<String>,
+    reachable_methods: &HashSet<String>,
     eliminated_names: &mut HashSet<String>,
     stats: &mut OptStats,
 ) {
     items.retain_mut(|item| match &mut item.kind {
         ItemKind::Module(m) => {
-            prune_dead_free_fns(&mut m.items, reachable_fns, eliminated_names, stats);
+            prune_dead_free_fns(
+                &mut m.items,
+                reachable_fns,
+                reachable_types,
+                reachable_methods,
+                eliminated_names,
+                stats,
+            );
             true
         }
         ItemKind::Fn(f) => {
@@ -662,6 +692,45 @@ fn prune_dead_free_fns(
                 stats.dead_fns_eliminated += 1;
                 false
             }
+        }
+        ItemKind::Impl(im) => {
+            let target_name = type_expr_name(&im.target_ty);
+            let trait_name = im.trait_ty.as_ref().map(type_expr_name);
+            let impl_reachable = reachable_types.contains(&target_name)
+                || trait_name
+                    .as_deref()
+                    .is_some_and(|tn| reachable_types.contains(tn));
+            if !impl_reachable {
+                let before = im.methods.len();
+                im.methods.retain(|m| {
+                    let alias_reachable = m
+                        .attrs
+                        .iter()
+                        .filter(|a| a.name == "alias")
+                        .flat_map(|a| a.args.iter())
+                        .any(|al| reachable_methods.contains(al));
+                    reachable_methods.contains(&m.name) || alias_reachable
+                });
+                stats.dead_fns_eliminated += before - im.methods.len();
+            }
+            true
+        }
+        ItemKind::Extend(ex) => {
+            let target_name = type_expr_name(&ex.target_ty);
+            if !reachable_types.contains(&target_name) {
+                let before = ex.methods.len();
+                ex.methods.retain(|m| {
+                    let alias_reachable = m
+                        .attrs
+                        .iter()
+                        .filter(|a| a.name == "alias")
+                        .flat_map(|a| a.args.iter())
+                        .any(|al| reachable_methods.contains(al));
+                    reachable_methods.contains(&m.name) || alias_reachable
+                });
+                stats.dead_fns_eliminated += before - ex.methods.len();
+            }
+            true
         }
         _ => true,
     });

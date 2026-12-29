@@ -2522,7 +2522,7 @@ end
 
 def zeroize_u8_240!(mut buf: FixedArray[UInt8, 240])
   trusted(reason: "dm_crypto_zeroize scrubs 240-byte AES-256 byte round key table via volatile writes") do
-    CryptoRt.rt_crypto_zeroize(Mem.addr_of(mut buf), 240)
+    dm_rt.rt_crypto_zeroize(buf.as_mut_ptr, 240)
   end
 end
 

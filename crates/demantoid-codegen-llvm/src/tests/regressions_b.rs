@@ -1819,6 +1819,262 @@ end
             "expected C0002 for {label}, got: {errs:?}"
         );
     }
+
+    // Also verify C0002 defense-in-depth on unresolved integer method & variant pattern on UInt64
+    let int_method_bad = with_tail_expr(Expr {
+        kind: ExprKind::Call {
+            callee: Box::new(Expr {
+                kind: ExprKind::FieldAccess {
+                    base: Box::new(Expr {
+                        kind: ExprKind::IntLit("1_u64".to_string()),
+                        span: sp,
+                    }),
+                    field: "bogus_int_op".to_string(),
+                    safe_nav: false,
+                },
+                span: sp,
+            }),
+            type_args: vec![],
+            args: vec![Arg {
+                name: None,
+                value: Expr {
+                    kind: ExprKind::IntLit("2_u64".to_string()),
+                    span: sp,
+                },
+                span: sp,
+            }],
+            block: None,
+        },
+        span: sp,
+    });
+    let errs = emit_llvm_ir(&int_method_bad, &opts)
+        .expect_err("unresolved integer method must emit C0002 in codegen");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("C0002")),
+        "expected C0002 for unresolved int method, got: {errs:?}"
+    );
+
+    let variant_on_int_bad = with_tail_expr(Expr {
+        kind: ExprKind::Match {
+            scrutinee: Box::new(Expr {
+                kind: ExprKind::IntLit("42_u64".to_string()),
+                span: sp,
+            }),
+            arms: vec![demantoid_ast::MatchArm {
+                attrs: vec![],
+                pattern: demantoid_ast::Pattern::Variant {
+                    path: vec!["Some".to_string()],
+                    args: vec![demantoid_ast::Pattern::Ident("x".to_string())],
+                },
+                body: vec![demantoid_ast::Stmt {
+                    attrs: vec![],
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Ident("x".to_string()),
+                        span: sp,
+                    }),
+                    span: sp,
+                }],
+                span: sp,
+            }],
+        },
+        span: sp,
+    });
+    let errs = emit_llvm_ir(&variant_on_int_bad, &opts)
+        .expect_err("variant pattern on non-variant type must emit C0002 in codegen");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("C0002")),
+        "expected C0002 for variant pattern on UInt64, got: {errs:?}"
+    );
+}
+
+#[test]
+fn wrapping_int_ops_and_array_pop_all_element_sizes_o0_and_o3() {
+    let src = r##"module WrapAndPopE2E
+
+struct Pair
+  a: UInt16
+  b: UInt16
+end
+
+struct Big
+  x: UInt64
+  y: UInt64
+  z: UInt64
+end
+
+enum Msg = Empty | Num(UInt32) | Both(UInt64, UInt64)
+
+struct FreeSlab[T]
+  free_list: Array[UInt32]
+  items: Array[T]
+end
+
+impl[T] FreeSlab[T]
+  def create -> FreeSlab[T]
+    mut fl = Array[UInt32].new
+    mut k: UInt32 = 4_u32
+    while k > 0_u32
+      k -= 1_u32
+      fl.push!(k)
+    end
+    FreeSlab[T].new(free_list: take fl, items: Array[T].new)
+  end
+
+  def alloc_slot! -> UInt32
+    @free_list.pop!
+  end
+end
+
+def blake3_step(a: UInt32, b: UInt32, m: UInt32) -> UInt32
+  a.wrapping_add(b).wrapping_add(m)
+end
+
+def main -> Int64
+  # 1. Wrapping ops across integer widths (including exact wraparound boundaries)
+  assert 0xFF_u8.wrapping_add(2_u8) == 1_u8
+  assert 0_u8.wrapping_sub(1_u8) == 0xFF_u8
+  assert 200_u8.wrapping_mul(2_u8) == 144_u8
+  assert 1_u8.wrapping_neg == 255_u8
+
+  assert 0xFFFF_u16.wrapping_add(5_u16) == 4_u16
+  assert 2_u16.wrapping_sub(5_u16) == 65533_u16
+  assert 40000_u16.wrapping_mul(2_u16) == 14464_u16
+
+  assert 0xFFFF_FFFF_u32.wrapping_add(1_u32) == 0_u32
+  assert 0_u32.wrapping_sub(1_u32) == 0xFFFF_FFFF_u32
+  assert 0x8000_0001_u32.wrapping_mul(3_u32) == 0x8000_0003_u32
+  assert blake3_step(0x6A09E667_u32, 0xBB67AE85_u32, 0x3C6EF372_u32) == 0x61E0885E_u32
+
+  assert 0xFFFF_FFFF_FFFF_FFFF_u64.wrapping_add(1_u64) == 0_u64
+  assert 0_u64.wrapping_sub(1_u64) == 0xFFFF_FFFF_FFFF_FFFF_u64
+  assert 0x8000_0000_0000_0001_u64.wrapping_mul(3_u64) == 0x8000_0000_0000_0003_u64
+
+  assert 127_i8.wrapping_add(1_i8) == -128_i8
+  assert (-128_i8).wrapping_sub(1_i8) == 127_i8
+  assert (-128_i8).wrapping_neg == -128_i8
+  assert 2147483647_i32.wrapping_add(1_i32) == -2147483648_i32
+  assert 9223372036854775807.wrapping_add(1) == -9223372036854775808
+
+  assert 0xFFFF_FFFF_u32.saturating_add(10_u32) == 0xFFFF_FFFF_u32
+  assert 5_u32.saturating_sub(10_u32) == 0_u32
+
+  # 1b. Parameterized FixedArray[T, N].filled(v) (non-zero fill must NOT silently lower to 0)
+  fa = FixedArray[UInt64, 4].filled(7_u64)
+  assert fa[0] == 7_u64 && fa[3] == 7_u64
+
+  # 2. Array[T].pop! across Bool, UInt8, UInt16, UInt32, UInt64, Int64, structs, Option, String, PayloadEnum, generic field
+  mut ab = Array[Bool].new
+  ab.push!(true)
+  ab.push!(false)
+  assert ab.pop! == false
+  assert ab.pop! == true
+
+  mut a8 = Array[UInt8].new
+  a8.push!(30_u8)
+  a8.push!(20_u8)
+  a8.push!(10_u8)
+  assert a8.pop! == 10_u8
+  assert a8.pop! == 20_u8
+  assert a8.pop! == 30_u8
+
+  mut a16 = Array[UInt16].new
+  a16.push!(300_u16)
+  a16.push!(200_u16)
+  a16.push!(100_u16)
+  assert a16.pop! == 100_u16
+  assert a16.pop! == 200_u16
+  assert a16.pop! == 300_u16
+
+  mut a32 = Array[UInt32].new
+  a32.push!(3000_u32)
+  a32.push!(2000_u32)
+  a32.push!(1000_u32)
+  assert a32.pop! == 1000_u32
+  assert a32.pop! == 2000_u32
+  assert a32.pop! == 3000_u32
+
+  mut a64 = Array[UInt64].new
+  a64.push!(30000_u64)
+  a64.push!(20000_u64)
+  a64.push!(10000_u64)
+  assert a64.pop! == 10000_u64
+  assert a64.pop! == 20000_u64
+  assert a64.pop! == 30000_u64
+
+  mut ai64 = Array[Int64].new
+  ai64.push!(-10)
+  ai64.push!(20)
+  assert ai64.pop! == 20
+  assert ai64.pop! == -10
+
+  mut ap = Array[Pair].new
+  ap.push!(Pair.new(a: 1_u16, b: 2_u16))
+  ap.push!(Pair.new(a: 3_u16, b: 4_u16))
+  p1 = ap.pop!
+  p2 = ap.pop!
+  assert p1.a == 3_u16 && p1.b == 4_u16
+  assert p2.a == 1_u16 && p2.b == 2_u16
+
+  mut abig = Array[Big].new
+  abig.push!(Big.new(x: 1_u64, y: 2_u64, z: 3_u64))
+  abig.push!(Big.new(x: 4_u64, y: 5_u64, z: 6_u64))
+  g1 = abig.pop!
+  g2 = abig.pop!
+  assert g1.x == 4_u64 && g1.y == 5_u64 && g1.z == 6_u64
+  assert g2.x == 1_u64 && g2.y == 2_u64 && g2.z == 3_u64
+
+  mut ao = Array[Option[UInt32]].new
+  ao.push!(Some(7_u32))
+  ao.push!(None)
+  ao.push!(Some(9_u32))
+  o1 = ao.pop!
+  o2 = ao.pop!
+  o3 = ao.pop!
+  assert (match o1 when Some(v) then v when None then 0_u32 end) == 9_u32
+  assert (match o2 when Some(v) then v when None then 99_u32 end) == 99_u32
+  assert (match o3 when Some(v) then v when None then 0_u32 end) == 7_u32
+
+  mut am = Array[Msg].new
+  am.push!(Msg::Num(11_u32))
+  am.push!(Msg::Both(20_u64, 22_u64))
+  m1 = am.pop!
+  m2 = am.pop!
+  assert (match m1 when Msg::Both(x, y) then x + y when _ then 0_u64 end) == 42_u64
+  assert (match m2 when Msg::Num(n) then n.to_u64 when _ then 0_u64 end) == 11_u64
+
+  mut slab = FreeSlab[Int64].create
+  s0 = slab.alloc_slot!
+  s1 = slab.alloc_slot!
+  s2 = slab.alloc_slot!
+  s3 = slab.alloc_slot!
+  puts "OK:#{s0},#{s1},#{s2},#{s3}"
+  0
+end
+"##;
+    let checked = check_str(src).expect("wrapping + pop E2E must typecheck");
+    let ir_o0 = emit_llvm_ir(
+        &checked,
+        &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64),
+    )
+    .expect("IR emit ok");
+    // Verify genuine wrapping `add i32` (without nuw/nsw!) in blake3_step
+    assert!(
+        ir_o0.contains("= add i32 "),
+        "expected wrapping `add i32` without nuw/nsw in IR"
+    );
+    assert!(
+        ir_o0.contains("= sub i32 "),
+        "expected wrapping `sub i32` without nuw/nsw in IR"
+    );
+    assert!(
+        ir_o0.contains("= mul i32 "),
+        "expected wrapping `mul i32` without nuw/nsw in IR"
+    );
+
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let out = compile_and_run_v02(src, CodegenOptions::for_level(level, TargetArch::X86_64));
+        assert_eq!(out, "OK:0,1,2,3", "failed at {level:?}");
+    }
 }
 
 

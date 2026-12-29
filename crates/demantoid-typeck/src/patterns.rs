@@ -324,7 +324,51 @@ impl Checker {
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if !ty.is_unresolved() {
+                            let ty_s = ty.display_name();
+                            if matches!(vname, "Some" | "None") {
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "cannot match `Option` variant `{vname}` against non-Option type `{ty_s}`"
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("T0006")
+                                    .with_label(format!("expected `Option[...]`, found `{ty_s}`"))
+                                    .with_help(format!(
+                                        "use `{ty_s}` directly (note: `Array.pop!` returns `T` directly, not `Option[T]`) or wrap the scrutinee in `Option`"
+                                    )),
+                                );
+                            } else if matches!(vname, "Ok" | "Err") {
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "cannot match `Result` variant `{vname}` against non-Result type `{ty_s}`"
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("T0006")
+                                    .with_label(format!("expected `Result[..., ...]`, found `{ty_s}`"))
+                                    .with_help("match `Ok`/`Err` only against a `Result[T, E]` value"),
+                                );
+                            } else {
+                                let pat_s = path.join("::");
+                                self.errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "cannot match variant `{pat_s}` against non-enum type `{ty_s}`"
+                                        ),
+                                        span,
+                                    )
+                                    .with_code("T0006")
+                                    .with_label(format!("expected an enum, found `{ty_s}`"))
+                                    .with_help(format!("use a pattern matching `{ty_s}`")),
+                                );
+                            }
+                        }
+                    }
                 }
                 for (i, p) in args.iter().enumerate() {
                     let elem = match ty.base_ty() {

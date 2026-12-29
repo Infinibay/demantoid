@@ -3137,3 +3137,103 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_wrapping_ops_and_pop_variant_match_diagnostics_and_runtime() {
+    let dir = std::env::temp_dir().join(format!(
+        "dm_wrap_pop_e2e_{}_{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. Positive runtime: wrapping_add/sub/mul/neg + Array[UInt32].pop!
+    let good = dir.join("good_wrap_pop.dm");
+    std::fs::write(
+        &good,
+        r##"
+module GoodWrapPop
+
+def main -> Int64
+  a = 0xFFFF_FFFF_u32.wrapping_add(1_u32)
+  b = 0_u32.wrapping_sub(1_u32)
+  c = 0x8000_0001_u32.wrapping_mul(3_u32)
+  mut fl = Array[UInt32].new
+  fl.push!(3_u32)
+  fl.push!(2_u32)
+  fl.push!(1_u32)
+  fl.push!(0_u32)
+  p0 = fl.pop!
+  p1 = fl.pop!
+  p2 = fl.pop!
+  p3 = fl.pop!
+  puts "#{a},#{b},#{c},#{p0},#{p1},#{p2},#{p3}"
+  0
+end
+"##,
+    )
+    .unwrap();
+    let out_ok = run_dm(&["run", good.to_str().unwrap()]);
+    assert_no_ice(&out_ok, "cli_wrap_pop_ok");
+    assert!(
+        out_ok.status.success(),
+        "good_wrap_pop failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_ok.stdout).trim(),
+        "0,4294967295,2147483651,0,1,2,3"
+    );
+
+    // 2. Negative: unknown integer method must fail `dm check` with T0003
+    let bad_int = dir.join("bad_int_method.dm");
+    std::fs::write(
+        &bad_int,
+        r##"
+module BadIntMethod
+def main -> Int64
+  _x = 1_u32.nonexistent_op(2_u32)
+  0
+end
+"##,
+    )
+    .unwrap();
+    let out_bad_int = run_dm(&["check", bad_int.to_str().unwrap()]);
+    assert_no_ice(&out_bad_int, "cli_bad_int_method");
+    assert!(!out_bad_int.status.success());
+    let stderr_bi = String::from_utf8_lossy(&out_bad_int.stderr);
+    assert!(
+        stderr_bi.contains("T0003") && stderr_bi.contains("nonexistent_op"),
+        "expected T0003 for unknown int method, got:\n{stderr_bi}"
+    );
+
+    // 3. Negative: matching `Some(s)` on `Array[UInt32].pop!` must fail `dm check` with T0006
+    let bad_pop = dir.join("bad_pop_match.dm");
+    std::fs::write(
+        &bad_pop,
+        r##"
+module BadPopMatch
+def main -> Int64
+  mut fl = Array[UInt32].new
+  fl.push!(1_u32)
+  _v = match fl.pop!
+    when Some(s) then s
+    when None then 0_u32
+  end
+  0
+end
+"##,
+    )
+    .unwrap();
+    let out_bad_pop = run_dm(&["check", bad_pop.to_str().unwrap()]);
+    assert_no_ice(&out_bad_pop, "cli_bad_pop_match");
+    assert!(!out_bad_pop.status.success());
+    let stderr_bp = String::from_utf8_lossy(&out_bad_pop.stderr);
+    assert!(
+        stderr_bp.contains("T0006") && stderr_bp.contains("non-Option"),
+        "expected T0006 for matching Some on Array.pop!, got:\n{stderr_bp}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

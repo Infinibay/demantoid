@@ -1063,7 +1063,19 @@ impl LlvmCodegen {
                         .unwrap();
                         writeln!(self.body_ir, "{ok_lbl}:").unwrap();
                     }
-                    _ => {}
+                    _ => {
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "codegen error: cannot match variant pattern `{}` against non-variant type `{:?}`",
+                                    path.join("::"),
+                                    val.ty
+                                ),
+                                Span::default(),
+                            )
+                            .with_code("C0002"),
+                        );
+                    }
                 }
             }
             Pattern::Or(pats) => {

@@ -390,70 +390,7 @@ impl LlvmCodegen {
                 return Some(out);
             }
             if name == "FixedArray" {
-                let prev_exp = fctx.expected_ty.take();
-                let fill_val = args
-                    .first()
-                    .map(|a| self.emit_expr(&a.value, fctx))
-                    .unwrap_or(Val {
-                        reg: "0".to_string(),
-                        ty: CgTy::U8,
-                    });
-                fctx.expected_ty = prev_exp;
-                let (elem_ty, n) = match &fctx.expected_ty {
-                    Some(CgTy::FixedArray(e, n)) => ((**e).clone(), *n),
-                    _ => (fill_val.ty.clone(), 256),
-                };
-                let ty = CgTy::FixedArray(Box::new(elem_ty.clone()), n);
-                let is_trivial_zero = args.is_empty()
-                    || (!elem_ty.is_aggregate()
-                        && matches!(fill_val.reg.as_str(), "0" | "0.0" | "false" | "null"));
-                if is_trivial_zero || n == 0 {
-                    return Some(self.zero_val(&ty));
-                }
-                let out = self.alloc_agg(&ty);
-                let coerced = self.coerce_val(fill_val, &elem_ty);
-                let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
-                let idx_slot = self.store_to_slot(&Val {
-                    reg: "0".to_string(),
-                    ty: CgTy::I64,
-                });
-                let cond_l = self.fresh_lbl("fa_fill_cond");
-                let body_l = self.fresh_lbl("fa_fill_body");
-                let end_l = self.fresh_lbl("fa_fill_end");
-                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
-                writeln!(self.body_ir, "{cond_l}:").unwrap();
-                let cur = self.load_slot(&idx_slot);
-                let cmp = self.fresh_tmp();
-                writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {n}", cur.reg).unwrap();
-                writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}").unwrap();
-                writeln!(self.body_ir, "{body_l}:").unwrap();
-                let eptr = self.fresh_tmp();
-                writeln!(
-                    self.body_ir,
-                    "  {eptr} = getelementptr inbounds [{n} x {elem_ll}], ptr {}, i64 0, i64 {}",
-                    out.reg, cur.reg
-                )
-                .unwrap();
-                if elem_ty.is_aggregate() {
-                    let esz = elem_ty
-                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
-                        .max(1);
-                    let sz_ty = self.opts.target.size_ty();
-                    writeln!(
-                        self.body_ir,
-                        "  call void @llvm.memcpy.p0.p0.{sz_ty}(ptr {eptr}, ptr {}, {sz_ty} {esz}, i1 false)",
-                        coerced.reg
-                    )
-                    .unwrap();
-                } else if !matches!(elem_ty, CgTy::Void) {
-                    writeln!(self.body_ir, "  store {elem_ll} {}, ptr {eptr}", coerced.reg).unwrap();
-                }
-                let next_i = self.fresh_tmp();
-                writeln!(self.body_ir, "  {next_i} = add i64 {}, 1", cur.reg).unwrap();
-                writeln!(self.body_ir, "  store i64 {next_i}, ptr {}", idx_slot.ptr).unwrap();
-                writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
-                writeln!(self.body_ir, "{end_l}:").unwrap();
-                return Some(out);
+                return Some(self.emit_fixed_array_filled(None, args, fctx));
             }
             return None;
         }
@@ -546,6 +483,21 @@ impl LlvmCodegen {
                             self.instantiate_struct_from_type_args(&name, type_args, &fctx.subst);
                         return Some(self.emit_struct_init(&mangled, args, fctx));
                     }
+                    if name == "FixedArray" {
+                        let explicit_elem = type_args.first().and_then(|a| match a {
+                            TypeArg::Type(t) => Some(self.lower_type(t, &fctx.subst)),
+                            _ => None,
+                        });
+                        let explicit_n = type_args.get(1).and_then(|a| match a {
+                            TypeArg::ConstExpr(e) => self.eval_const_i64(e).map(|v| v.max(0) as usize),
+                            _ => None,
+                        });
+                        let explicit = match (explicit_elem, explicit_n) {
+                            (Some(e), Some(n)) => Some((e, n)),
+                            _ => None,
+                        };
+                        return Some(self.emit_fixed_array_filled(explicit, args, fctx));
+                    }
                     if name == "Handle" {
                         let elem_ty = type_args
                             .first()
@@ -562,6 +514,87 @@ impl LlvmCodegen {
             }
             _ => None,
         }
+    }
+
+    fn emit_fixed_array_filled(
+        &mut self,
+        explicit: Option<(CgTy, usize)>,
+        args: &[Arg],
+        fctx: &mut FnEmitCtx,
+    ) -> Val {
+        let prev_exp = fctx.expected_ty.take();
+        if let Some((ref e, _)) = explicit {
+            fctx.expected_ty = Some(e.clone());
+        } else if let Some(CgTy::FixedArray(ref e, _)) = prev_exp {
+            fctx.expected_ty = Some((**e).clone());
+        }
+        let fill_val = args
+            .first()
+            .map(|a| self.emit_expr(&a.value, fctx))
+            .unwrap_or(Val {
+                reg: "0".to_string(),
+                ty: CgTy::U8,
+            });
+        fctx.expected_ty = prev_exp;
+        let (elem_ty, n) = if let Some((e, n)) = explicit {
+            (e, n)
+        } else {
+            match &fctx.expected_ty {
+                Some(CgTy::FixedArray(e, n)) => ((**e).clone(), *n),
+                _ => (fill_val.ty.clone(), 256),
+            }
+        };
+        let ty = CgTy::FixedArray(Box::new(elem_ty.clone()), n);
+        let is_trivial_zero = args.is_empty()
+            || (!elem_ty.is_aggregate()
+                && matches!(fill_val.reg.as_str(), "0" | "0.0" | "false" | "null"));
+        if is_trivial_zero || n == 0 {
+            return self.zero_val(&ty);
+        }
+        let out = self.alloc_agg(&ty);
+        let coerced = self.coerce_val(fill_val, &elem_ty);
+        let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
+        let idx_slot = self.store_to_slot(&Val {
+            reg: "0".to_string(),
+            ty: CgTy::I64,
+        });
+        let cond_l = self.fresh_lbl("fa_fill_cond");
+        let body_l = self.fresh_lbl("fa_fill_body");
+        let end_l = self.fresh_lbl("fa_fill_end");
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        writeln!(self.body_ir, "{cond_l}:").unwrap();
+        let cur = self.load_slot(&idx_slot);
+        let cmp = self.fresh_tmp();
+        writeln!(self.body_ir, "  {cmp} = icmp slt i64 {}, {n}", cur.reg).unwrap();
+        writeln!(self.body_ir, "  br i1 {cmp}, label %{body_l}, label %{end_l}").unwrap();
+        writeln!(self.body_ir, "{body_l}:").unwrap();
+        let eptr = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {eptr} = getelementptr inbounds [{n} x {elem_ll}], ptr {}, i64 0, i64 {}",
+            out.reg, cur.reg
+        )
+        .unwrap();
+        if elem_ty.is_aggregate() {
+            let esz = elem_ty
+                .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                .max(1);
+            let sz_ty = self.opts.target.size_ty();
+            writeln!(
+                self.body_ir,
+                "  call void @llvm.memcpy.p0.p0.{sz_ty}(ptr {eptr}, ptr {}, {sz_ty} {esz}, i1 false)",
+                coerced.reg
+            )
+            .unwrap();
+        } else if !matches!(elem_ty, CgTy::Void) {
+            writeln!(self.body_ir, "  store {elem_ll} {}, ptr {eptr}", coerced.reg).unwrap();
+        }
+        let next_i = self.fresh_tmp();
+        writeln!(self.body_ir, "  {next_i} = add i64 {}, 1", cur.reg).unwrap();
+        writeln!(self.body_ir, "  store i64 {next_i}, ptr {}", idx_slot.ptr).unwrap();
+        writeln!(self.body_ir, "  br label %{cond_l}").unwrap();
+        writeln!(self.body_ir, "{end_l}:").unwrap();
+        out
     }
 
     pub(crate) fn emit_inferred_generic_struct_init(

@@ -127,9 +127,14 @@ impl LlvmCodegen {
                     self.stats.intrinsics_lowered += 1;
                     return self.coerce_val(Val { reg: t, ty: bval.ty }, &CgTy::U64);
                 }
-                "sat_add" | "sat_sub" if !args.is_empty() => {
-                    let rv = self.emit_expr(&args[0].value, fctx);
-                    let op = if field == "sat_add" {
+                "sat_add" | "sat_sub" | "saturating_add" | "saturating_sub" if !args.is_empty() => {
+                    let ty = bval.ty.clone();
+                    let prev_exp = fctx.expected_ty.take();
+                    fctx.expected_ty = Some(ty.clone());
+                    let rv_raw = self.emit_expr(&args[0].value, fctx);
+                    fctx.expected_ty = prev_exp;
+                    let rv = self.coerce_val(rv_raw, &ty);
+                    let op = if matches!(field, "sat_add" | "saturating_add") {
                         BinOp::Add
                     } else {
                         BinOp::Sub
@@ -137,6 +142,30 @@ impl LlvmCodegen {
                     if let Some(sv) = self.try_emit_saturating_binop(op, &bval, &rv) {
                         return sv;
                     }
+                }
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" if !args.is_empty() => {
+                    let ty = bval.ty.clone();
+                    let prev_exp = fctx.expected_ty.take();
+                    fctx.expected_ty = Some(ty.clone());
+                    let rv_raw = self.emit_expr(&args[0].value, fctx);
+                    fctx.expected_ty = prev_exp;
+                    let rv = self.coerce_val(rv_raw, &ty);
+                    let lt = ty.llvm_name(self.opts.target);
+                    let op = match field {
+                        "wrapping_add" => "add",
+                        "wrapping_sub" => "sub",
+                        _ => "mul",
+                    };
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = {op} {lt} {}, {}", bval.reg, rv.reg).unwrap();
+                    return Val { reg: t, ty };
+                }
+                "wrapping_neg" => {
+                    let ty = bval.ty.clone();
+                    let lt = ty.llvm_name(self.opts.target);
+                    let t = self.fresh_tmp();
+                    writeln!(self.body_ir, "  {t} = sub {lt} 0, {}", bval.reg).unwrap();
+                    return Val { reg: t, ty };
                 }
                 "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
                     if !args.is_empty() =>
@@ -3288,6 +3317,17 @@ impl LlvmCodegen {
                 Diagnostic::new(
                     format!(
                         "codegen error: cannot lower `.clone` on type `{:?}` (no `clone` implementation)",
+                        bval.ty
+                    ),
+                    Span::default(),
+                )
+                .with_code("C0002"),
+            );
+        } else if bval.ty.is_int() {
+            self.errors.push(
+                Diagnostic::new(
+                    format!(
+                        "codegen error: unresolved method `{field}` on integer type `{:?}`",
                         bval.ty
                     ),
                     Span::default(),

@@ -1359,14 +1359,18 @@ impl Checker {
                     }
                     IfCond::Binding { pattern, value } => {
                         let (vty, vorig) = self.check_expr(value, env, ctx);
-                        let bound_ty = match vty {
-                            Ty::Option(v) => *v,
-                            Ty::Result(ok, _) => *ok,
-                            other => other,
+                        let check_ty = if matches!(pattern, Pattern::Variant { .. }) {
+                            vty.clone()
+                        } else {
+                            match vty {
+                                Ty::Option(v) => *v,
+                                Ty::Result(ok, _) => *ok,
+                                other => other,
+                            }
                         };
                         then_env = env.clone();
-                        self.check_pattern(pattern, &bound_ty, value.span, &mut then_env, ctx);
-                        self.bind_pattern(pattern, &bound_ty, vorig, &mut then_env, false);
+                        self.check_pattern(pattern, &check_ty, value.span, &mut then_env, ctx);
+                        self.bind_pattern(pattern, &check_ty, vorig, &mut then_env, false);
                         if let Some(proot) = Self::extract_cursor_pool_root(value, env) {
                             Self::set_pattern_cursor_root(pattern, &proot, &mut then_env);
                         }
@@ -1419,13 +1423,17 @@ impl Checker {
                         }
                         IfCond::Binding { pattern, value } => {
                             let (vty, vorig) = self.check_expr(value, &mut e_env, ctx);
-                            let bound_ty = match vty {
-                                Ty::Option(v) => *v,
-                                Ty::Result(ok, _) => *ok,
-                                other => other,
+                            let check_ty = if matches!(pattern, Pattern::Variant { .. }) {
+                                vty.clone()
+                            } else {
+                                match vty {
+                                    Ty::Option(v) => *v,
+                                    Ty::Result(ok, _) => *ok,
+                                    other => other,
+                                }
                             };
-                            self.check_pattern(pattern, &bound_ty, value.span, &mut e_env, ctx);
-                            self.bind_pattern(pattern, &bound_ty, vorig, &mut e_env, false);
+                            self.check_pattern(pattern, &check_ty, value.span, &mut e_env, ctx);
+                            self.bind_pattern(pattern, &check_ty, vorig, &mut e_env, false);
                             if let Some(proot) = Self::extract_cursor_pool_root(value, &e_env) {
                                 Self::set_pattern_cursor_root(pattern, &proot, &mut e_env);
                             }

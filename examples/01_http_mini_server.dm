@@ -67,7 +67,8 @@ def render_catalog(user_name: StrView, products: Slice[Product]) -> String
   products.each do |p|
     dollars = p.price_cents / 100
     cents   = p.price_cents % 100
-    buf << "<li>#{Html.escaped(p.name)} — $#{dollars}.#{cents.pad_left(2, '0')}</li>"
+    cents_str = if cents < 10 then "0#{cents}" else "#{cents}" end
+    buf << "<li>#{Html.escaped(p.name)} — $#{dollars}.#{cents_str}</li>"
   end
 
   buf << "</ul>"

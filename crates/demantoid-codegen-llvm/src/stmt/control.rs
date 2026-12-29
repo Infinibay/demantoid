@@ -100,7 +100,21 @@ impl LlvmCodegen {
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if !args.is_empty() {
+                            self.errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "codegen error: cannot bind variant pattern `{}` on non-variant type `{:?}`",
+                                        path.join("::"),
+                                        val.ty
+                                    ),
+                                    Span::default(),
+                                )
+                                .with_code("C0002"),
+                            );
+                        }
+                    }
                 }
             }
             Pattern::Or(_) | Pattern::Range { .. } => {}

@@ -1755,15 +1755,24 @@ end
 
 #[test]
 fn ola2_scoped_lambda_captures_and_while_some_typecheck() {
-    // 1. Read-only outer capture in non-escaping iterator methods is allowed
+    // 1. Read-only outer capture in non-escaping iterator methods is allowed,
+    //    and `while Some(v) = expr` typechecks on real `Option[T]` producers.
     let scoped_ok = r#"
 def filter_above(xs: Array[Int64], threshold: Int64) -> Array[Int64]
   xs.filter(|x| x > threshold)
 end
 
+def next_opt!(mut xs: Array[Int64]) -> Option[Int64]
+  if xs.empty?
+    None
+  else
+    Some(xs.pop!)
+  end
+end
+
 def drain(mut xs: Array[Int64]) -> Int64
-  total = 0
-  while Some(v) = xs.pop!
+  mut total = 0
+  while Some(v) = next_opt!(xs)
     total += v
   end
   total
@@ -2897,4 +2906,156 @@ end
         errs.iter().any(|e| e.code.as_deref() == Some("T0013") && e.message.contains("ambiguous")),
         "expected T0013 ambiguity diagnostic, got: {errs:?}"
     );
+}
+
+#[test]
+fn bug5_wrapping_int_ops_and_unknown_int_method_rejection() {
+    // Positive: wrapping_add / wrapping_sub / wrapping_mul / wrapping_neg / saturating_add / saturating_sub
+    // across signed and unsigned integer widths
+    let ok_src = r#"
+module WrappingOk
+def check_all(
+  a8: UInt8, b8: UInt8,
+  a16: UInt16, b16: UInt16,
+  a32: UInt32, b32: UInt32,
+  a64: UInt64, b64: UInt64,
+  i32a: Int32, i32b: Int32,
+  i64a: Int64, i64b: Int64,
+  u128a: UInt128, u128b: UInt128,
+  i128a: Int128, i128b: Int128
+) -> UInt32
+  _r8: UInt8 = a8.wrapping_add(b8).wrapping_sub(1_u8).wrapping_mul(3_u8).wrapping_neg
+  _r16: UInt16 = a16.wrapping_add(b16).saturating_add(1_u16).saturating_sub(2_u16)
+  r32: UInt32 = a32.wrapping_add(b32).wrapping_sub(1_u32).wrapping_mul(5_u32)
+  _r64: UInt64 = a64.wrapping_add(b64).wrapping_mul(7_u64)
+  _ri32: Int32 = i32a.wrapping_add(i32b).wrapping_neg
+  _ri64: Int64 = i64a.wrapping_sub(i64b).wrapping_mul(2)
+  _ru128: UInt128 = u128a.wrapping_add(u128b)
+  _ri128: Int128 = i128a.wrapping_sub(i128b)
+  r32
+end
+"#;
+    check_str(ok_src).expect("wrapping and saturating integer methods must typecheck across all widths");
+
+    // Negative: unknown integer method must fail with T0003 (never silently lower to 0!)
+    let bad_src = r#"
+module BadIntMethod
+def bad(x: UInt32) -> UInt32
+  x.wrapping_ad(1_u32)
+end
+"#;
+    let errs = check_str(bad_src).expect_err("unknown integer method MUST fail typecheck");
+    assert!(
+        errs.iter().any(|e| {
+            e.code.as_deref() == Some("T0003")
+                && e.message.contains("wrapping_ad")
+                && e.message.contains("UInt32")
+                && e.helps.iter().any(|h| h.contains("wrapping_add"))
+        }),
+        "expected T0003 with did-you-mean `wrapping_add`, got: {errs:?}"
+    );
+}
+
+#[test]
+fn bug6_rejects_variant_pattern_on_non_option_result_enum_including_array_pop() {
+    // Negative 1: matching `Some(s)` / `None` on `Array[UInt32].pop!` (which returns `UInt32`, not `Option[UInt32]`)
+    let bad_match_pop = r#"
+module BadMatchPop
+def bad(mut free_list: Array[UInt32]) -> UInt32
+  match free_list.pop!
+    when Some(s) then s
+    when None then 0_u32
+  end
+end
+"#;
+    let errs = check_str(bad_match_pop)
+        .expect_err("matching Some/None against Array[UInt32].pop! MUST fail typecheck");
+    assert!(
+        errs.iter().any(|e| {
+            e.code.as_deref() == Some("T0006")
+                && e.message.contains("non-Option type `UInt32`")
+        }),
+        "expected T0006 non-Option diagnostic, got: {errs:?}"
+    );
+
+    // Negative 2: `while Some(v) = xs.pop!` on `Array[Int64]`
+    let bad_while_pop = r#"
+module BadWhilePop
+def bad(mut xs: Array[Int64]) -> Int64
+  mut total = 0
+  while Some(v) = xs.pop!
+    total += v
+  end
+  total
+end
+"#;
+    let errs = check_str(bad_while_pop)
+        .expect_err("`while Some(v) = xs.pop!` MUST fail typecheck");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0006")),
+        "expected T0006 for while Some on Array.pop!, got: {errs:?}"
+    );
+
+    // Negative 3: `if Some(v) = xs.pop!` on `Array[UInt32]`
+    let bad_if_pop = r#"
+module BadIfPop
+def bad(mut xs: Array[UInt32]) -> UInt32
+  if Some(v) = xs.pop!
+    v
+  else
+    0_u32
+  end
+end
+"#;
+    let errs = check_str(bad_if_pop)
+        .expect_err("`if Some(v) = xs.pop!` MUST fail typecheck");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0006")),
+        "expected T0006 for if Some on Array.pop!, got: {errs:?}"
+    );
+
+    // Negative 4: matching `Ok(v)` / `Err(e)` on `Int64`, and enum variant on `Int64`
+    let bad_res_and_enum = r#"
+module BadResEnum
+enum Color = Red | Blue
+def bad_res(x: Int64) -> Int64
+  match x
+    when Ok(v) then v
+    when _ then 0
+  end
+end
+def bad_enum(x: Int64) -> Int64
+  match x
+    when Color::Red then 1
+    when _ then 0
+  end
+end
+"#;
+    let errs = check_str(bad_res_and_enum)
+        .expect_err("matching Result/Enum variants on Int64 MUST fail typecheck");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0006") && e.message.contains("non-Result")),
+        "expected T0006 non-Result diagnostic, got: {errs:?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("T0006") && e.message.contains("non-enum")),
+        "expected T0006 non-enum diagnostic, got: {errs:?}"
+    );
+
+    // Positive: direct `xs.pop!`, `if Some(v) = opt`, `if Err(e) = res` all typecheck cleanly
+    let good_src = r#"
+module GoodPopAndBindings
+def ok(mut xs: Array[UInt32], opt: Option[UInt32], res: Result[UInt32, Int64]) -> Int64
+  a: UInt32 = xs.pop!
+  mut acc: Int64 = a.to_i64
+  if Some(v) = opt
+    acc += v.to_i64
+  end
+  if Err(code) = res
+    acc += code
+  end
+  acc
+end
+"#;
+    check_str(good_src).expect("direct pop!, if Some on Option, and if Err on Result must pass");
 }

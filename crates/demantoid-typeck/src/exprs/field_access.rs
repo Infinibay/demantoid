@@ -967,16 +967,35 @@ impl Checker {
                 "to_f32" => Ty::Float32,
                 "to_f64" => Ty::Float64,
                 "rotl" | "rotr" | "bit_reverse" | "pext" | "pdep" | "sat_add" | "sat_sub"
-                | "bswap" => bty.base_ty().clone(),
+                | "saturating_add" | "saturating_sub" | "bswap" => bty.base_ty().clone(),
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+                    let ret = bty.base_ty().clone();
+                    resolved_sig = Some(Self::builtin_sig(
+                        field,
+                        vec![("rhs", ret.clone())],
+                        ret.clone(),
+                    ));
+                    ret
+                }
+                "wrapping_neg" => {
+                    let ret = bty.base_ty().clone();
+                    resolved_sig = Some(Self::builtin_sig(field, vec![], ret.clone()));
+                    ret
+                }
                 "checked_add" | "checked_sub" | "checked_mul" | "checked_div" => {
                     Ty::Option(Box::new(bty.base_ty().clone()))
                 }
-                "popcount" | "clz" | "ctz" => Ty::UInt64,
+                "popcount" | "clz" | "ctz" | "hash64" => Ty::UInt64,
                 "clmul" => Ty::UInt128,
                 "widening_mul" => Ty::Tuple(vec![Ty::UInt64, Ty::UInt64]),
                 "carrying_add" | "borrowing_sub" => Ty::Tuple(vec![Ty::UInt64, Ty::Bool]),
                 "div_rem_u64" => Ty::Tuple(vec![Ty::UInt64, Ty::UInt64]),
                 "ones" => Ty::BitOnesIter,
+                "times" => Ty::Unit,
+                "clone" => bty.base_ty().clone(),
+                "equals?" => Ty::Bool,
+                "compare" => Ty::Int64,
+                "to_s" | "inspect" => Ty::String,
                 _ => {
                     let tn = match bty.base_ty() {
                         Ty::Int128 => "Int128",
@@ -991,13 +1010,77 @@ impl Checker {
                         Ty::UInt8 => "UInt8",
                         _ => "Int64",
                     };
-                    self.methods
-                        .get(&(tn.to_string(), field.to_string()))
-                        .map(|s| {
-                            resolved_sig = Some(s.clone());
-                            s.effective_ret()
-                        })
-                        .unwrap_or(Ty::Unknown)
+                    if let Some(s) = self.methods.get(&(tn.to_string(), field.to_string())) {
+                        resolved_sig = Some(s.clone());
+                        s.effective_ret()
+                    } else if let Some((ty, sig)) = self.lookup_trait_impl_method(tn, field) {
+                        resolved_sig = sig;
+                        ty
+                    } else {
+                        const INT_BUILTINS: &[&str] = &[
+                            "abs",
+                            "bit_reverse",
+                            "borrowing_sub",
+                            "bswap",
+                            "carrying_add",
+                            "checked_add",
+                            "checked_div",
+                            "checked_mul",
+                            "checked_sub",
+                            "clmul",
+                            "clone",
+                            "clz",
+                            "compare",
+                            "ctz",
+                            "div_rem_u64",
+                            "equals?",
+                            "hash64",
+                            "inspect",
+                            "ones",
+                            "pdep",
+                            "pext",
+                            "popcount",
+                            "rotl",
+                            "rotr",
+                            "sat_add",
+                            "sat_sub",
+                            "saturating_add",
+                            "saturating_sub",
+                            "times",
+                            "to_f16",
+                            "to_f32",
+                            "to_f64",
+                            "to_i8",
+                            "to_i16",
+                            "to_i32",
+                            "to_i64",
+                            "to_i128",
+                            "to_int",
+                            "to_s",
+                            "to_size",
+                            "to_u8",
+                            "to_u16",
+                            "to_u32",
+                            "to_u64",
+                            "to_u128",
+                            "widening_mul",
+                            "wrapping_add",
+                            "wrapping_mul",
+                            "wrapping_neg",
+                            "wrapping_sub",
+                        ];
+                        let mut diag = Diagnostic::new(
+                            format!("unknown method `{field}` on integer type `{tn}`"),
+                            span,
+                        )
+                        .with_code("T0003")
+                        .with_label(format!("no method `{field}` on `{tn}`"));
+                        if let Some(cand) = Self::closest_match(field, INT_BUILTINS.iter().copied()) {
+                            diag = diag.with_help(format!("did you mean `.{cand}`?"));
+                        }
+                        self.errors.push(diag);
+                        Ty::Unknown
+                    }
                 }
             },
             Ty::Bool => self
