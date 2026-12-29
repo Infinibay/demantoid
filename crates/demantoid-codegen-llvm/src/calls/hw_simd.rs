@@ -354,12 +354,9 @@ impl LlvmCodegen {
             }
             "spin_hint" => {
                 match self.opts.target {
-                    TargetArch::X86_64 => {
-                        writeln!(
-                            self.body_ir,
-                            "  call void asm sideeffect \"pause\", \"~{{dirflag}},~{{fpsr}},~{{flags}}\"()"
-                        )
-                        .unwrap();
+                    TargetArch::X86_64 | TargetArch::X86 => {
+                        self.declare_intrinsic("declare void @llvm.x86.sse2.pause()");
+                        writeln!(self.body_ir, "  call void @llvm.x86.sse2.pause()").unwrap();
                     }
                     TargetArch::Arm64 => {
                         writeln!(

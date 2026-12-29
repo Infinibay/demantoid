@@ -2197,12 +2197,15 @@ pub def do_spin
 end
 "#;
     let x86 = build_x86_64("cpu_41_x86", src, false, &["--lto", "none"], &[]);
-    assert!(x86.ir_unopt.contains("asm sideeffect \"pause\""));
+    assert!(x86.ir_unopt.contains("@llvm.x86.sse2.pause()"));
+    assert!(!x86.ir_unopt.contains("call void @dm_cpu_spin_hint("));
     let x86_body = disasm_function_body(&x86.obj_disasm, "do_spin");
     assert_contains_any(&x86_body, &["pause"], "x86_64 pause instruction");
+    assert!(!x86_body.contains("dm_cpu_spin_hint"));
 
     let arm = build_arm64("cpu_41_arm", src, &["--lto", "none"]);
     assert!(arm.ir_unopt.contains("asm sideeffect \"yield\""));
+    assert!(!arm.ir_unopt.contains("call void @dm_cpu_spin_hint("));
     let arm_body = disasm_function_body(&arm.disasm, "do_spin");
     assert_contains_any(&arm_body, &["yield"], "arm64 yield instruction");
 }
@@ -2237,11 +2240,14 @@ end
 
     let x86 = build_x86_64("cpu_42_x86", lib, false, &["--lto", "none"], &[]);
     assert!(x86.ir_unopt.contains("@llvm.readcyclecounter()"));
+    assert!(!x86.ir_unopt.contains("call i64 @dm_cpu_cycles("));
     let x86_body = disasm_function_body(&x86.obj_disasm, "read_tsc");
     assert_contains_any(&x86_body, &["rdtsc"], "x86_64 rdtsc instruction");
+    assert!(!x86_body.contains("dm_cpu_cycles"));
 
     let arm = build_arm64("cpu_42_arm", lib, &["--lto", "none"]);
     assert!(arm.ir_unopt.contains("@llvm.readcyclecounter()"));
+    assert!(!arm.ir_unopt.contains("call i64 @dm_cpu_cycles("));
     let arm_body = disasm_function_body(&arm.disasm, "read_tsc");
     assert_contains_any(&arm_body, &["cntvct_el0"], "arm64 cntvct_el0 cycle counter");
 }
