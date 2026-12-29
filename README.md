@@ -404,7 +404,7 @@ Demantoid includes a **zero-dependency** interactive documentation portal with f
   # or for VS Code:
   code --install-extension editors/demantoid-vscode/demantoid-lang-0.1.0.vsix
   ```
-- **Antigravity Agent Plugin (`.agents/plugins/demantoid/`)**: Bundled `demantoid-dev` skill and workspace rules for AI-assisted Demantoid development, formal proofs, and C FFI auditing.
+- **Portable Agent Skill & Plugin ([.agents/plugins/demantoid/](.agents/plugins/demantoid/README.md))**: Bundled `demantoid-dev` skill (with 6 progressive-disclosure reference guides covering MVS best practices, `dm verify` / `--audit-specs`, LLVM 23 performance & BCE/SIMD/GPU, auditable C FFI & freestanding kernels, all 68 `std/` modules, and the `dm` CLI) plus workspace rules — installable in **Antigravity**, **OpenAI Codex**, **Claude Code**, **Cursor**, or via `npx skills add Infinibay/demantoid --skill demantoid-dev`.
 
 ---
 

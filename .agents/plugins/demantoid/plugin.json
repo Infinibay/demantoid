@@ -1,12 +1,13 @@
 {
   "name": "demantoid",
   "displayName": "Demantoid",
-  "description": "Development skill and workspace rules for the Demantoid language: Ruby + TypeScript ergonomics, MVS memory safety without lifetimes, 63 hierarchical stdlib modules with Enumerable[T], native pure-Rust formal verification, C FFI bindings, and the dm CLI.",
-  "version": "0.1.0",
+  "description": "Portable engineering skill and workspace rules for Demantoid (.dm): Ruby + TypeScript ergonomics, 5-layer MVS (Box/indirect, Shared ARC, Pool/PoolCursor, region, linear view struct, task_scope/io_scope, Locked.lock!), panic-free error handling, native pure-Rust formal verification (--suggest, --audit-specs, specs.lock), LLVM 23 performance & BCE/SIMD/GPU tuning, auditable C FFI & capability policies, freestanding kernels, 68 std/ modules, and the dm CLI.",
+  "version": "0.3.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Write a verified total function in Demantoid and prove it with dm verify",
-    "Wrap a C library cleanly in Demantoid using extern_spec, trusted, and defer",
-    "Build a no_alloc binary parser in Demantoid using std.endian and view struct"
+    "Write a verified total function in Demantoid and audit its contracts with dm verify --suggest --audit-specs",
+    "Optimize a Demantoid hot loop for AOT bounds-check elimination (BCE), SIMD Vec[T, N], and LLVM 23 --opt-report",
+    "Wrap a C library safely in Demantoid using extern_spec, std.os.ffi RAII wrappers, and dm audit --strict-ffi --check-caps",
+    "Design a panic-free concurrent Demantoid module using Shared[T], Locked[T].lock!, and task_scope or io_scope"
   ]
 }
