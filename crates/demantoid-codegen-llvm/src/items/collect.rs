@@ -67,6 +67,7 @@ impl LlvmCodegen {
                             st.name.clone(),
                             StructLayout {
                                 fields: Vec::new(),
+                                field_offsets: Vec::new(),
                                 llvm_fields: vec!["i8".to_string()],
                                 llvm_field_indices: Vec::new(),
                                 llvm_align: 1,
@@ -285,7 +286,7 @@ impl LlvmCodegen {
                     .map(|sec| format!(", section \"{sec}\""))
                     .unwrap_or_default();
                 let align = attr_explicit_align(&item.attrs).unwrap_or_else(|| {
-                    cty.align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    cty.align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
                         .max(1)
                 });
                 let lt = cty.llvm_name(self.opts.target);
@@ -349,14 +350,23 @@ impl LlvmCodegen {
                                 }
                             }
                         } else {
-                            let combined_attrs: Vec<&Attribute> =
-                                item.attrs.iter().chain(f.attrs.iter()).collect();
+                            let combined_attrs: Vec<Attribute> = item
+                                .attrs
+                                .iter()
+                                .chain(f.attrs.iter())
+                                .cloned()
+                                .collect();
                             let export_name = combined_attrs
                                 .iter()
                                 .find(|a| a.name == "export")
-                                .and_then(|a| a.args.first())
+                                .and_then(|a| a.args.iter().find(|arg| !arg.contains(':')))
                                 .cloned();
                             let entry_attr = combined_attrs.iter().find(|a| a.name == "entry");
+                            let is_c_abi = combined_attrs
+                                .iter()
+                                .any(|a| matches!(a.name.as_str(), "export" | "extern_c"));
+                            let calling_conv =
+                                attr_calling_conv(&combined_attrs).unwrap_or(CallingConv::C);
                             let is_kernel_hook = combined_attrs.iter().any(|a| {
                                 matches!(
                                     a.name.as_str(),
@@ -389,9 +399,15 @@ impl LlvmCodegen {
                             } else {
                                 None
                             };
-                            let meta =
+                            let mut meta =
                                 self.build_fn_meta(f, None, ov_name.as_deref(), &HashMap::new());
+                            meta.is_c_abi = is_c_abi;
+                            meta.calling_conv = calling_conv;
                             if item.attrs.iter().any(|a| a.name == "multiversion") {
+                                self.no_direct_reg_fns.insert(meta.llvm_name.clone());
+                            }
+                            if is_c_abi {
+                                self.c_abi_fn_syms.insert(meta.llvm_name.clone());
                                 self.no_direct_reg_fns.insert(meta.llvm_name.clone());
                             }
                             if is_kernel_hook {
@@ -642,6 +658,8 @@ impl LlvmCodegen {
                                 .map(|r| self.lower_type(&r.ty, &HashMap::new()))
                                 .unwrap_or(CgTy::Void);
                             let c_name = m.extern_alias.clone().unwrap_or_else(|| m.name.clone());
+                            let calling_conv =
+                                attr_calling_conv(&m.attrs).unwrap_or(es.calling_conv);
                             self.extern_fns.insert(
                                 (es.lib_name.clone(), m.name.clone()),
                                 ExternFnMeta {
@@ -650,6 +668,7 @@ impl LlvmCodegen {
                                     c_name,
                                     params,
                                     ret,
+                                    calling_conv,
                                 },
                             );
                         }
@@ -968,7 +987,7 @@ impl LlvmCodegen {
         if llvm_name == "dm_fn_main" || raw_fn_name == "main" {
             return false;
         }
-        if self.exported_fn_syms.contains(llvm_name) {
+        if self.exported_fn_syms.contains(llvm_name) || self.c_abi_fn_syms.contains(llvm_name) {
             return false;
         }
         if owner.is_some_and(|o| o.starts_with("__dm_mock_")) {
@@ -989,7 +1008,46 @@ impl LlvmCodegen {
         self.fn_uses_fastcc_raw(&meta.llvm_name, raw_name, meta.is_method_of.as_deref())
     }
 
+    pub(crate) fn llvm_cc_prefix(&self, cc: CallingConv) -> &'static str {
+        match cc {
+            CallingConv::C => "",
+            CallingConv::Stdcall | CallingConv::System => {
+                if self.opts.target == TargetArch::X86 && self.opts.target_os == TargetOs::Windows {
+                    "x86_stdcallcc "
+                } else {
+                    ""
+                }
+            }
+        }
+    }
+
+    /// On Windows (`x86_64` and `i686`), 1/2/4/8-byte `#[repr(C)]` structs pass and return
+    /// by value in an integer register (`i8`/`i16`/`i32`/`i64`) across C ABI boundaries.
+    pub(crate) fn win_c_abi_small_struct_int_ty(&self, ty: &CgTy) -> Option<&'static str> {
+        if self.opts.target_os != TargetOs::Windows {
+            return None;
+        }
+        let CgTy::Struct(name) = ty else {
+            return None;
+        };
+        let layout = self.structs.get(name)?;
+        if !layout.repr_c {
+            return None;
+        }
+        match ty.byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums) {
+            1 => Some("i8"),
+            2 => Some("i16"),
+            4 => Some("i32"),
+            8 => Some("i64"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn fn_cc_prefix(&self, meta: &FnMeta) -> &'static str {
+        let c_cc = self.llvm_cc_prefix(meta.calling_conv);
+        if !c_cc.is_empty() {
+            return c_cc;
+        }
         if self.fn_uses_fastcc(meta) {
             "fastcc "
         } else {
@@ -1023,7 +1081,7 @@ impl LlvmCodegen {
         if !all_scalar {
             return false;
         }
-        let bytes = ty.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+        let bytes = ty.byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums);
         if bytes > 0 && bytes <= 16 {
             return true;
         }
@@ -1074,6 +1132,7 @@ impl LlvmCodegen {
 
     pub(crate) fn emit_return_expr(&mut self, expr: &Expr, fctx: &mut FnEmitCtx) -> Val {
         let can_rvo = !fctx.ret_by_val
+            && fctx.ret_int_abi_ty.is_none()
             && fctx.inline_ret_stack.is_empty()
             && fctx.task_env_ty.is_none()
             && !(self.opts.runtime_contracts && !fctx.contracts.is_empty())

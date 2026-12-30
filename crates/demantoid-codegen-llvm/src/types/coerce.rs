@@ -80,7 +80,7 @@ impl LlvmCodegen {
             let copy_elems = m.min(*n);
             if src_elem.as_ref() == dst_elem.as_ref() && copy_elems > 0 {
                 let bytes = copy_elems
-                    * dst_elem.slot_size(self.opts.target, &self.structs, &self.payload_enums);
+                    * dst_elem.slot_size(self.opts.target_spec(), &self.structs, &self.payload_enums);
                 let sz = self.opts.target.size_ty();
                 writeln!(
                     self.body_ir,

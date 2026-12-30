@@ -766,4 +766,5 @@ pub struct VirModule {
     pub functions: HashMap<String, VirFnSummary>,
     pub obligations: Vec<VirObligation>,
     pub spec_profiles: Vec<VirFnSpecProfile>,
+    pub fn_source_files: HashMap<String, std::path::PathBuf>,
 }

@@ -321,7 +321,10 @@ impl Parser {
     pub(crate) fn parse_type_arg(&mut self) -> Result<TypeArg, ()> {
         // Const expressions like `256`, `N + 1`, `(N + 1) * 2`, or `BLOCK_SIZE * CAPACITY`.
         // Disambiguate `(A, B)` tuple types and `Display + Eq` sum types from const expressions.
-        let is_const_expr = matches!(self.peek_kind(), TokenKind::IntLit(_))
+        let is_const_expr = matches!(
+            self.peek_kind(),
+            TokenKind::IntLit(_) | TokenKind::Colon | TokenKind::StringLit(_)
+        )
             || self.lparen_starts_const_expr()
             || match (self.peek_kind(), &self.peek_at(1).kind) {
                 (

@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use demantoid_ast::*;
 use demantoid_opt::{
     split_conjunctions, FnOptInfo,
-    OptLevel, TargetArch,
+    OptLevel, TargetArch, TargetOs,
 };
 
 use crate::*;
@@ -14,6 +14,10 @@ impl LlvmCodegen {
         let mut attr0 = vec!["nounwind"];
         if self.freestanding && self.opts.target == TargetArch::X86_64 {
             attr0.push("noredzone");
+        }
+        if self.freestanding && self.opts.target_os == TargetOs::Windows {
+            attr0.push("noimplicitfloat");
+            attr0.push("\"probe-stack\"=\"__chkstk\"");
         }
         if self.opts.opt_level.is_minsize() {
             attr0.push("minsize");
@@ -67,7 +71,15 @@ impl LlvmCodegen {
         .unwrap();
         writeln!(out, "attributes #9 = {{ nounwind willreturn }}").unwrap();
         writeln!(out, "attributes #10 = {{ nounwind nofree }}").unwrap();
-        writeln!(out, "attributes #11 = {{ cold noreturn nounwind }}").unwrap();
+        let mut attr11 = vec!["cold", "noreturn", "nounwind"];
+        if self.freestanding && self.opts.target == TargetArch::X86_64 {
+            attr11.push("noredzone");
+        }
+        if self.freestanding && self.opts.target_os == TargetOs::Windows {
+            attr11.push("noimplicitfloat");
+            attr11.push("\"probe-stack\"=\"__chkstk\"");
+        }
+        writeln!(out, "attributes #11 = {{ {} }}", attr11.join(" ")).unwrap();
         writeln!(
             out,
             "attributes #12 = {{ nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }}"
@@ -78,19 +90,22 @@ impl LlvmCodegen {
             "attributes #13 = {{ cold noinline nounwind memory(argmem: readwrite, inaccessiblemem: readwrite) }}"
         )
         .unwrap();
+        let mut attr14 = vec!["nounwind", "nobuiltin"];
         if self.freestanding && self.opts.target == TargetArch::X86_64 {
-            writeln!(
-                out,
-                "attributes #14 = {{ nounwind nobuiltin noredzone \"no-builtin-memcpy\" \"no-builtin-memset\" \"no-builtin-memmove\" \"no-builtin-memcmp\" \"no-builtin-strlen\" }}"
-            )
-            .unwrap();
-        } else {
-            writeln!(
-                out,
-                "attributes #14 = {{ nounwind nobuiltin \"no-builtin-memcpy\" \"no-builtin-memset\" \"no-builtin-memmove\" \"no-builtin-memcmp\" \"no-builtin-strlen\" }}"
-            )
-            .unwrap();
+            attr14.push("noredzone");
         }
+        if self.freestanding && self.opts.target_os == TargetOs::Windows {
+            attr14.push("noimplicitfloat");
+            attr14.push("\"probe-stack\"=\"__chkstk\"");
+        }
+        attr14.extend([
+            "\"no-builtin-memcpy\"",
+            "\"no-builtin-memset\"",
+            "\"no-builtin-memmove\"",
+            "\"no-builtin-memcmp\"",
+            "\"no-builtin-strlen\"",
+        ]);
+        writeln!(out, "attributes #14 = {{ {} }}", attr14.join(" ")).unwrap();
         for (idx, body) in self.extra_attr_groups.iter().enumerate() {
             writeln!(out, "attributes #{} = {{ {body} }}", 20 + idx).unwrap();
         }
@@ -436,7 +451,7 @@ impl LlvmCodegen {
 
                 let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
                 let elem_sz = elem_ty
-                    .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                    .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                     .max(1);
                 let sz = self.opts.target.size_ty();
                 let slot_val = self.alloc_agg(&arr_ty);
@@ -545,14 +560,14 @@ impl LlvmCodegen {
                             return None;
                         }
                         let esz = elem_ty
-                            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                             .max(1);
                         let total_bytes = cap.checked_mul(esz)?;
                         if total_bytes > 4096 {
                             return None;
                         }
                         let al = elem_ty
-                            .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                            .llvm_align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
                             .max(1);
                         let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
                         let sz = self.opts.target.size_ty();
@@ -640,14 +655,14 @@ impl LlvmCodegen {
                     return None;
                 }
                 let esz = elem_ty
-                    .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                    .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                     .max(1);
                 let total_bytes = cap.checked_mul(esz)?;
                 if total_bytes > 4096 {
                     return None;
                 }
                 let al = elem_ty
-                    .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .llvm_align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
                     .max(1);
                 let elem_ll = elem_ty.llvm_slot_name(self.opts.target);
                 let sz = self.opts.target.size_ty();
@@ -926,10 +941,10 @@ impl LlvmCodegen {
             if let Some(slot) = fctx.locals.get(arr_name) {
                 if let CgTy::DmArray(elem_ty) = &slot.ty {
                     let esz = elem_ty
-                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                         .max(1);
                     let al = elem_ty
-                        .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                        .llvm_align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
                         .max(1);
                     let hdr_tbaa = self.tbaa_dm_array_hdr_md();
                     let data_ptr = self.fresh_tmp();
@@ -1071,6 +1086,13 @@ impl LlvmCodegen {
 
     pub(crate) fn intern_target_feature_attr(&mut self, llvm_features: &str) -> String {
         let mut parts = vec!["nounwind".to_string()];
+        if self.freestanding && self.opts.target == TargetArch::X86_64 {
+            parts.push("noredzone".to_string());
+        }
+        if self.freestanding && self.opts.target_os == TargetOs::Windows {
+            parts.push("noimplicitfloat".to_string());
+            parts.push("\"probe-stack\"=\"__chkstk\"".to_string());
+        }
         if self.opts.opt_level.is_minsize() {
             parts.push("minsize".to_string());
             parts.push("optsize".to_string());

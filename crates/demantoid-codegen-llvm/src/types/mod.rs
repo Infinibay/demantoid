@@ -4,7 +4,7 @@ pub(crate) mod layout;
 use std::collections::HashMap;
 
 use demantoid_ast::*;
-use demantoid_opt::TargetArch;
+use demantoid_opt::{TargetArch, TargetSpec};
 
 use crate::testing::MockHandleCgInfo;
 
@@ -116,19 +116,19 @@ impl CgTy {
     pub(crate) fn result_union_layout(
         ok: &CgTy,
         err: &CgTy,
-        arch: TargetArch,
+        spec: TargetSpec,
         structs: &HashMap<String, StructLayout>,
         payload_enums: &HashMap<String, EnumLayout>,
     ) -> (usize, usize, &'static str, usize, usize, usize) {
-        let ok_s = ok.slot_size(arch, structs, payload_enums);
-        let ok_a = ok.align_of(arch, structs, payload_enums).max(1);
-        let err_s = err.slot_size(arch, structs, payload_enums);
-        let err_a = err.align_of(arch, structs, payload_enums).max(1);
+        let ok_s = ok.slot_size(spec, structs, payload_enums);
+        let ok_a = ok.align_of(spec, structs, payload_enums).max(1);
+        let err_s = err.slot_size(spec, structs, payload_enums);
+        let err_a = err.align_of(spec, structs, payload_enums).max(1);
         let payload_bytes = ok_s.max(err_s).max(1);
         let max_a = ok_a.max(err_a).max(1);
         let (unit_ty, unit_bytes, unit_align) = if max_a >= 16 {
             ("i128", 16usize, 16usize)
-        } else if max_a >= 8 && arch != TargetArch::X86 {
+        } else if max_a >= 8 && spec.i64_align() >= 8 {
             ("i64", 8usize, 8usize)
         } else if max_a >= 4 {
             ("i32", 4usize, 4usize)
@@ -268,26 +268,22 @@ impl CgTy {
 
     pub(crate) fn align_of(
         &self,
-        arch: TargetArch,
+        spec: TargetSpec,
         structs: &HashMap<String, StructLayout>,
         payload_enums: &HashMap<String, EnumLayout>,
     ) -> usize {
-        let p = arch.ptr_bytes();
+        let p = spec.arch.ptr_bytes();
         match self {
             CgTy::Void => 1,
             CgTy::I1 | CgTy::I8 | CgTy::U8 | CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 | CgTy::F4x2 => 1,
             CgTy::I16 | CgTy::U16 | CgTy::F16 | CgTy::BF16 => 2,
             CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::F32 | CgTy::Enum(_) => 4,
             CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter | CgTy::MockHandle(_) => {
-                if arch == TargetArch::X86 {
-                    4
-                } else {
-                    8
-                }
+                spec.i64_align()
             }
             CgTy::I128 | CgTy::U128 => 16,
             CgTy::SimdVec(elem, n) => {
-                let total = elem.byte_size(arch, structs, payload_enums) * n;
+                let total = elem.byte_size(spec, structs, payload_enums) * n;
                 total.next_power_of_two().clamp(1, 64)
             }
             CgTy::RawPtr
@@ -305,7 +301,7 @@ impl CgTy {
             | CgTy::TaskScope
             | CgTy::TaskHandle(_) => p,
             CgTy::DmHandle(_) => 4,
-            CgTy::FixedArray(elem, _) => elem.align_of(arch, structs, payload_enums),
+            CgTy::FixedArray(elem, _) => elem.align_of(spec, structs, payload_enums),
             CgTy::Struct(name) => structs.get(name).map(|s| s.align).unwrap_or(1),
             CgTy::PayloadEnum(name) => payload_enums.get(name).map(|e| e.total_align).unwrap_or(4),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
@@ -313,67 +309,67 @@ impl CgTy {
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Box(_)) => p,
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::DmHandle(_)) => 4,
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)) => p,
-            CgTy::Option(inner) => inner.align_of(arch, structs, payload_enums).max(1),
+            CgTy::Option(inner) => inner.align_of(spec, structs, payload_enums).max(1),
             CgTy::Result(ok, err) => {
-                Self::result_union_layout(ok, err, arch, structs, payload_enums).1
+                Self::result_union_layout(ok, err, spec, structs, payload_enums).1
             }
             CgTy::Tuple(elems) => elems
                 .iter()
-                .map(|e| e.align_of(arch, structs, payload_enums))
+                .map(|e| e.align_of(spec, structs, payload_enums))
                 .max()
                 .unwrap_or(1),
-            CgTy::Expectation(inner) => inner.align_of(arch, structs, payload_enums),
+            CgTy::Expectation(inner) => inner.align_of(spec, structs, payload_enums),
         }
     }
 
     pub(crate) fn llvm_align_of(
         &self,
-        arch: TargetArch,
+        spec: TargetSpec,
         structs: &HashMap<String, StructLayout>,
         payload_enums: &HashMap<String, EnumLayout>,
     ) -> usize {
         match self {
-            CgTy::FixedArray(elem, _) => elem.llvm_align_of(arch, structs, payload_enums),
+            CgTy::FixedArray(elem, _) => elem.llvm_align_of(spec, structs, payload_enums),
             CgTy::Struct(name) => structs.get(name).map(|s| s.llvm_align).unwrap_or(1),
             CgTy::PayloadEnum(name) => payload_enums.get(name).map(|e| e.llvm_align).unwrap_or(1),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Enum(_)) => 4,
-            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Box(_)) => arch.ptr_bytes(),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::Box(_)) => spec.arch.ptr_bytes(),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::DmHandle(_)) => 4,
-            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)) => arch.ptr_bytes(),
-            CgTy::Option(inner) => inner.llvm_align_of(arch, structs, payload_enums).max(1),
+            CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)) => spec.arch.ptr_bytes(),
+            CgTy::Option(inner) => inner.llvm_align_of(spec, structs, payload_enums).max(1),
             CgTy::Result(ok, err) => {
-                Self::result_union_layout(ok, err, arch, structs, payload_enums).4
+                Self::result_union_layout(ok, err, spec, structs, payload_enums).4
             }
             CgTy::Tuple(elems) => elems
                 .iter()
-                .map(|e| e.llvm_align_of(arch, structs, payload_enums))
+                .map(|e| e.llvm_align_of(spec, structs, payload_enums))
                 .max()
                 .unwrap_or(1),
-            _ => self.align_of(arch, structs, payload_enums),
+            _ => self.align_of(spec, structs, payload_enums),
         }
     }
 
     pub(crate) fn slot_size(
         &self,
-        arch: TargetArch,
+        spec: TargetSpec,
         structs: &HashMap<String, StructLayout>,
         payload_enums: &HashMap<String, EnumLayout>,
     ) -> usize {
         if matches!(self, CgTy::Void) {
             1
         } else {
-            self.byte_size(arch, structs, payload_enums)
+            self.byte_size(spec, structs, payload_enums)
         }
     }
 
     pub(crate) fn byte_size(
         &self,
-        arch: TargetArch,
+        spec: TargetSpec,
         structs: &HashMap<String, StructLayout>,
         payload_enums: &HashMap<String, EnumLayout>,
     ) -> usize {
-        let p = arch.ptr_bytes();
+        let p = spec.arch.ptr_bytes();
         match self {
             CgTy::Void => 0,
             CgTy::I1 | CgTy::I8 | CgTy::U8 | CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 | CgTy::F4x2 => 1,
@@ -385,7 +381,7 @@ impl CgTy {
                 if matches!(elem.as_ref(), CgTy::I1) {
                     (*n).div_ceil(8).max(1)
                 } else {
-                    elem.byte_size(arch, structs, payload_enums) * n
+                    elem.byte_size(spec, structs, payload_enums) * n
                 }
             }
             CgTy::RawPtr | CgTy::Fn { .. } | CgTy::DmRegion | CgTy::DmShared(_) | CgTy::Box(_) | CgTy::TaskScope => p,
@@ -396,7 +392,7 @@ impl CgTy {
             CgTy::DmPool(_) => p * 5,
             CgTy::PoolCursor(_) => p + 8,
             CgTy::DmHandle(_) => 8,
-            CgTy::FixedArray(elem, n) => elem.slot_size(arch, structs, payload_enums) * n,
+            CgTy::FixedArray(elem, n) => elem.slot_size(spec, structs, payload_enums) * n,
             CgTy::Struct(name) => structs.get(name).map(|s| s.size).unwrap_or(8),
             CgTy::PayloadEnum(name) => payload_enums.get(name).map(|e| e.total_size).unwrap_or(8),
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::I1) => 1,
@@ -405,20 +401,20 @@ impl CgTy {
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::DmHandle(_)) => 8,
             CgTy::Option(inner) if matches!(inner.as_ref(), CgTy::PoolCursor(_)) => p + 8,
             CgTy::Option(inner) => {
-                let s = inner.slot_size(arch, structs, payload_enums);
-                let a = inner.align_of(arch, structs, payload_enums).max(1);
+                let s = inner.slot_size(spec, structs, payload_enums);
+                let a = inner.align_of(spec, structs, payload_enums).max(1);
                 let off = (1 + a - 1) & !(a - 1);
                 ((off + s) + a - 1) & !(a - 1)
             }
             CgTy::Result(ok, err) => {
-                Self::result_union_layout(ok, err, arch, structs, payload_enums).5
+                Self::result_union_layout(ok, err, spec, structs, payload_enums).5
             }
             CgTy::Tuple(elems) => {
                 let mut offset = 0usize;
                 let mut max_align = 1usize;
                 for e in elems {
-                    let a = e.align_of(arch, structs, payload_enums).max(1);
-                    let s = e.slot_size(arch, structs, payload_enums);
+                    let a = e.align_of(spec, structs, payload_enums).max(1);
+                    let s = e.slot_size(spec, structs, payload_enums);
                     offset = (offset + a - 1) & !(a - 1);
                     offset += s;
                     max_align = max_align.max(a);
@@ -429,7 +425,7 @@ impl CgTy {
                     (offset + max_align - 1) & !(max_align - 1)
                 }
             }
-            CgTy::Expectation(inner) => inner.byte_size(arch, structs, payload_enums),
+            CgTy::Expectation(inner) => inner.byte_size(spec, structs, payload_enums),
         }
     }
 
@@ -494,6 +490,7 @@ impl CgTy {
 #[derive(Debug, Clone)]
 pub(crate) struct StructLayout {
     pub(crate) fields: Vec<(String, CgTy)>,
+    pub(crate) field_offsets: Vec<usize>,
     pub(crate) llvm_fields: Vec<String>,
     pub(crate) llvm_field_indices: Vec<usize>,
     pub(crate) llvm_align: usize,
@@ -555,6 +552,7 @@ pub(crate) struct ExternFnMeta {
     pub(crate) c_name: String,
     pub(crate) params: Vec<(ParamMode, String, CgTy)>,
     pub(crate) ret: CgTy,
+    pub(crate) calling_conv: CallingConv,
 }
 
 #[derive(Debug, Clone)]
@@ -566,6 +564,8 @@ pub(crate) struct FnMeta {
     pub(crate) ret: CgTy,
     pub(crate) is_method_of: Option<String>,
     pub(crate) is_async: bool,
+    pub(crate) calling_conv: CallingConv,
+    pub(crate) is_c_abi: bool,
 }
 
 #[derive(Debug, Clone)]

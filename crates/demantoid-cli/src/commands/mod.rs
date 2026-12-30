@@ -131,6 +131,54 @@ mod tests {
             ExitCode::SUCCESS
         );
 
+        // 3. DM-07: `dm verify --all-modules` catches invalid proofs in imported project modules,
+        // while default `dm verify` preserves single-file behavior, and valid imported modules pass.
+        let bad_helper = dir.join("bad_helper.dm");
+        std::fs::write(
+            &bad_helper,
+            "module BadHelper\npub verified total def broken(x: Int64) -> r: Int64\n  requires x >= 0\n  ensures r > x\n  x\nend\n",
+        )
+        .unwrap();
+        let root_importing_bad = dir.join("root_bad.dm");
+        std::fs::write(
+            &root_importing_bad,
+            "module RootBad\nimport bad_helper\nverified total def ok_root(n: Int64) -> r: Int64\n  requires n >= 0 && n < 100\n  ensures r == n + 1\n  n + 1\nend\n",
+        )
+        .unwrap();
+        // Default single-file mode only proves RootBad's obligations
+        assert_eq!(
+            cmd_verify(&to_strings(&[root_importing_bad.to_str().unwrap()]), None),
+            ExitCode::SUCCESS
+        );
+        // `--all-modules` MUST prove BadHelper::broken and fail!
+        assert_eq!(
+            cmd_verify(
+                &to_strings(&["--all-modules", root_importing_bad.to_str().unwrap()]),
+                None
+            ),
+            ExitCode::FAILURE
+        );
+
+        let good_helper = dir.join("good_helper.dm");
+        std::fs::write(
+            &good_helper,
+            "module GoodHelper\npub verified total def inc_ok(x: Int64) -> r: Int64\n  requires x >= 0 && x < 100\n  ensures r == x + 1\n  x + 1\nend\n",
+        )
+        .unwrap();
+        let root_importing_good = dir.join("root_good.dm");
+        std::fs::write(
+            &root_importing_good,
+            "module RootGood\nimport good_helper\nverified total def call_ok(n: Int64) -> r: Int64\n  requires n >= 0 && n < 50\n  ensures r == n + 1\n  good_helper.inc_ok(n)\nend\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cmd_verify(
+                &to_strings(&["--all-modules", root_importing_good.to_str().unwrap()]),
+                None
+            ),
+            ExitCode::SUCCESS
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

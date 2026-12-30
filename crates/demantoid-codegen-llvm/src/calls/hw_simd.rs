@@ -216,6 +216,7 @@ impl LlvmCodegen {
             in_versioned_loop: false,
             in_assume_guarded_loop: false,
             ret_by_val: false,
+            ret_int_abi_ty: None,
             rvo_dest: None,
             allow_verified_opts: false,
             verified_in_bounds: HashSet::new(),
@@ -1061,7 +1062,7 @@ impl LlvmCodegen {
                     ptr = p2;
                 }
                 let al = if method == "load_aligned" {
-                    vty.align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    vty.align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
                 } else {
                     1
                 };
@@ -1433,7 +1434,7 @@ impl LlvmCodegen {
                     1
                 } else {
                     bval.ty
-                        .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                        .align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
                 };
                 if field == "stream_store" {
                     let md = self.nontemporal_md();

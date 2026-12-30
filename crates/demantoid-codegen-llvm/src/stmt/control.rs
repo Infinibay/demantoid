@@ -727,6 +727,7 @@ impl LlvmCodegen {
             in_versioned_loop: false,
             in_assume_guarded_loop: false,
             ret_by_val: false,
+            ret_int_abi_ty: None,
             rvo_dest: None,
             allow_verified_opts: false,
             verified_in_bounds: HashSet::new(),

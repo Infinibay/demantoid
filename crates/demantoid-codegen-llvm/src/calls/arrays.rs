@@ -894,7 +894,7 @@ impl LlvmCodegen {
 
         let loop_ir = std::mem::replace(&mut self.body_ir, pre_loop_ir);
         let esz = res_elem_ty
-            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
             .max(1);
         writeln!(
             self.body_ir,
@@ -1020,7 +1020,7 @@ impl LlvmCodegen {
 
         let loop_ir = std::mem::replace(&mut self.body_ir, pre_loop_ir);
         let esz = res_elem_ty
-            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
             .max(1);
         writeln!(
             self.body_ir,
@@ -1051,7 +1051,7 @@ impl LlvmCodegen {
 
         let out_arr = self.alloc_agg(&CgTy::DmArray(Box::new(elem_ty.clone())));
         let esz = elem_ty
-            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
             .max(1);
         writeln!(
             self.body_ir,
@@ -1639,7 +1639,7 @@ impl LlvmCodegen {
 
         let out_arr = self.alloc_agg(&CgTy::DmArray(Box::new(elem_ty.clone())));
         let esz = elem_ty
-            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
             .max(1);
         writeln!(
             self.body_ir,

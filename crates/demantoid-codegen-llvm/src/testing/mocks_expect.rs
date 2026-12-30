@@ -637,7 +637,7 @@ impl LlvmCodegen {
                 let vptr = self.val_to_slot_ptr(&owned);
                 let vsize = info
                     .ret_ty
-                    .byte_size(self.opts.target, &self.structs, &self.payload_enums);
+                    .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums);
                 let clone_fn = self.get_or_emit_mock_clone_fn(&info.ret_ty);
                 let drop_fn = self.get_or_emit_mock_drop_fn(&info.ret_ty);
                 let _r = self.fresh_tmp();
@@ -650,7 +650,7 @@ impl LlvmCodegen {
             "to_return_sequence" | "and_return_sequence" => {
                 let vsize = info
                     .ret_ty
-                    .byte_size(self.opts.target, &self.structs, &self.payload_enums);
+                    .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums);
                 let clone_fn = self.get_or_emit_mock_clone_fn(&info.ret_ty);
                 let drop_fn = self.get_or_emit_mock_drop_fn(&info.ret_ty);
                 if let ExprKind::ArrayLit(elems) = &args[0].value.kind {
@@ -855,7 +855,7 @@ impl LlvmCodegen {
         });
 
         let vptr = self.val_to_slot_ptr(&owned);
-        let vsize = stored_ty.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+        let vsize = stored_ty.byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums);
         let eq_fn = self.get_or_emit_mock_eq_fn(param_ty, &stored_ty);
         let drop_fn = self.get_or_emit_mock_drop_fn(&stored_ty);
         let _r = self.fresh_tmp();

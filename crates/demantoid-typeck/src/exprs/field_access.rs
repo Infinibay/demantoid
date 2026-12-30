@@ -223,7 +223,7 @@ impl Checker {
                     ("File", "read") => Some((Ty::String, None)),
                     ("File", "write" | "exists?" | "append" | "remove") => Some((Ty::Bool, None)),
                     ("File", "size") => Some((Ty::Int64, None)),
-                    ("Ffi", "null" | "alloc" | "ptr_add") => Some((Ty::RawPtr, None)),
+                    ("Ffi", "null" | "alloc" | "ptr_add" | "fn_addr") => Some((Ty::RawPtr, None)),
                     ("Ffi", "null?") => Some((Ty::Bool, None)),
                     ("Ffi", "from_cstr" | "string_from_ptr") => Some((Ty::String, None)),
                     ("Ffi", "bytes_from_ptr") => Some((Ty::Bytes, None)),
@@ -253,7 +253,7 @@ impl Checker {
                         | "stream_store_u128"
                         | "stream_copy!",
                     ) => Some((Ty::Unit, None)),
-                    ("Mem", "size_of" | "align_of") => Some((Ty::UInt64, None)),
+                    ("Mem", "size_of" | "align_of" | "offset_of") => Some((Ty::UInt64, None)),
                     ("Mem", "addr_of") => Some((Ty::RawPtr, None)),
                     (
                         "Atomic",

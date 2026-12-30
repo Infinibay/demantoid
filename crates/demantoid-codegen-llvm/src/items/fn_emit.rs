@@ -58,7 +58,7 @@ impl LlvmCodegen {
                     let ov = if let Some(exp) = combined_attrs
                         .iter()
                         .find(|a| a.name == "export")
-                        .and_then(|a| a.args.first())
+                        .and_then(|a| a.args.iter().find(|arg| !arg.contains(':')))
                     {
                         Some(exp.clone())
                     } else if let Some(ea) = combined_attrs.iter().find(|a| a.name == "entry") {
@@ -322,7 +322,7 @@ impl LlvmCodegen {
             CgTy::I16 | CgTy::U16 | CgTy::F16 | CgTy::BF16 => (2, 2),
             CgTy::I32 | CgTy::U32 | CgTy::Char | CgTy::F32 | CgTy::Enum(_) => (4, 4),
             CgTy::I64 | CgTy::U64 | CgTy::F64 | CgTy::BitOnesIter | CgTy::MockHandle(_) => {
-                let a = if self.opts.target == TargetArch::X86 { 4 } else { 8 };
+                let a = self.opts.target_spec().i64_align();
                 (8, a)
             }
             CgTy::I128 | CgTy::U128 => (16, 16),
@@ -395,7 +395,7 @@ impl LlvmCodegen {
                 let max_a = ok_a.max(err_a).max(1);
                 let (unit_bytes, unit_align) = if max_a >= 16 {
                     (16usize, 16usize)
-                } else if max_a >= 8 && self.opts.target != TargetArch::X86 {
+                } else if max_a >= 8 && self.opts.target_spec().i64_align() >= 8 {
                     (8usize, 8usize)
                 } else if max_a >= 4 {
                     (4usize, 4usize)
@@ -502,6 +502,7 @@ impl LlvmCodegen {
             in_versioned_loop: false,
             in_assume_guarded_loop: false,
             ret_by_val: false,
+            ret_int_abi_ty: None,
             rvo_dest: None,
             allow_verified_opts: false,
             verified_in_bounds: HashSet::new(),
@@ -854,8 +855,16 @@ impl LlvmCodegen {
         let opt_enabled = self.opts.opt_level != OptLevel::O0;
         let use_fastcc = self.fn_uses_fastcc(&meta);
         let use_direct_reg = self.fn_uses_direct_reg(&meta);
+        let is_win_c_abi = meta.is_c_abi && self.opts.target_os == TargetOs::Windows;
+        let ret_int_abi_ty = if is_win_c_abi {
+            self.win_c_abi_small_struct_int_ty(&meta.ret)
+        } else {
+            None
+        };
         let ret_by_val = use_direct_reg && self.is_direct_reg_struct(&meta.ret);
-        let ret_uses_sret = ret_is_agg && !ret_by_val;
+        let ret_uses_sret = ret_is_agg && !ret_by_val && ret_int_abi_ty.is_none();
+        let ret_uses_c_sret_attr =
+            is_win_c_abi && ret_uses_sret && matches!(meta.ret, CgTy::Struct(_));
         let is_verified = f.modifiers.is_verified && f.modifiers.trusted_reason.is_none();
         let allow_verified_opts = !is_generic_or_mono
             && is_verified
@@ -865,6 +874,12 @@ impl LlvmCodegen {
 
         let ret_ll = if ret_uses_sret || matches!(meta.ret, CgTy::Void) {
             "void".to_string()
+        } else if let Some(int_ty) = ret_int_abi_ty {
+            if opt_enabled {
+                format!("noundef {int_ty}")
+            } else {
+                int_ty.to_string()
+            }
         } else if ret_by_val {
             meta.ret.llvm_name(self.opts.target)
         } else {
@@ -894,19 +909,30 @@ impl LlvmCodegen {
 
         let mut sig_parts = Vec::new();
         if ret_uses_sret {
+            let sret_clause = if ret_uses_c_sret_attr {
+                format!("sret({}) ", meta.ret.llvm_name(self.opts.target))
+            } else {
+                String::new()
+            };
             if opt_enabled {
                 let da = self.ptr_deref_align_attrs(&meta.ret);
-                let sz = meta
-                    .ret
-                    .byte_size(self.opts.target, &self.structs, &self.payload_enums);
+                let sz = meta.ret.byte_size(
+                    self.opts.target_spec(),
+                    &self.structs,
+                    &self.payload_enums,
+                );
                 if sz > 0 {
                     sig_parts.push(format!(
-                        "ptr noalias noundef writable captures(none) initializes((0, {sz})) {da} %_ret"
+                        "ptr {sret_clause}noalias noundef writable captures(none) initializes((0, {sz})) {da} %_ret"
                     ));
                 } else {
-                    sig_parts.push(format!("ptr noalias noundef writable captures(none) {da} %_ret"));
+                    sig_parts.push(format!(
+                        "ptr {sret_clause}noalias noundef writable captures(none) {da} %_ret"
+                    ));
                 }
                 self.stats.deref_nonnull_params += 1;
+            } else if ret_uses_c_sret_attr {
+                sig_parts.push(format!("ptr {sret_clause}%_ret"));
             } else {
                 sig_parts.push("ptr %_ret".to_string());
             }
@@ -947,10 +973,21 @@ impl LlvmCodegen {
         }
         let is_mv_clone = override_name.is_some_and(|n| n.contains("__mv_"));
         for (mode, pname, pty) in &meta.params {
+            let param_int_abi_ty = if is_win_c_abi && *mode != ParamMode::Mut {
+                self.win_c_abi_small_struct_int_ty(pty)
+            } else {
+                None
+            };
             let param_by_val =
                 use_direct_reg && *mode != ParamMode::Mut && self.is_direct_reg_struct(pty);
             let mv_simd_ptr = is_mv_clone && matches!(pty, CgTy::SimdVec(_, _));
-            if param_by_val {
+            if let Some(int_ty) = param_int_abi_ty {
+                if opt_enabled {
+                    sig_parts.push(format!("{int_ty} noundef %arg_{pname}"));
+                } else {
+                    sig_parts.push(format!("{int_ty} %arg_{pname}"));
+                }
+            } else if param_by_val {
                 sig_parts.push(format!("{} %arg_{pname}", pty.llvm_name(self.opts.target)));
             } else if pty.is_aggregate() || *mode == ParamMode::Mut || mv_simd_ptr {
                 if opt_enabled {
@@ -1049,10 +1086,15 @@ impl LlvmCodegen {
                 }
             }
             "x86_intrcc "
-        } else if use_fastcc && !is_exported_sym {
-            "fastcc "
         } else {
-            ""
+            let c_cc = self.llvm_cc_prefix(meta.calling_conv);
+            if !c_cc.is_empty() {
+                c_cc
+            } else if use_fastcc && !is_exported_sym {
+                "fastcc "
+            } else {
+                ""
+            }
         };
         let arch_str = self.opts.target.as_cfg_str();
         let llvm_feat_tokens: Vec<&str> = target_features
@@ -1230,6 +1272,7 @@ impl LlvmCodegen {
             in_versioned_loop: false,
             in_assume_guarded_loop: false,
             ret_by_val,
+            ret_int_abi_ty,
             rvo_dest: None,
             allow_verified_opts,
             verified_in_bounds,
@@ -1267,10 +1310,34 @@ impl LlvmCodegen {
 
         // Bind parameters into local slots
         for (mode, pname, pty) in &meta.params {
+            let param_int_abi_ty = if is_win_c_abi && *mode != ParamMode::Mut {
+                self.win_c_abi_small_struct_int_ty(pty)
+            } else {
+                None
+            };
             let param_by_val =
                 use_direct_reg && *mode != ParamMode::Mut && self.is_direct_reg_struct(pty);
             let mv_simd_ptr = is_mv_clone && matches!(pty, CgTy::SimdVec(_, _));
-            if !param_by_val && (pty.is_aggregate() || *mode == ParamMode::Mut || mv_simd_ptr) {
+            if let Some(int_ty) = param_int_abi_ty {
+                let slot = self.fresh_tmp();
+                let lt = pty.llvm_name(self.opts.target);
+                let al = pty
+                    .align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
+                    .max(1);
+                writeln!(self.entry_allocas, "  {slot} = alloca {lt}, align {al}").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  store {int_ty} %arg_{pname}, ptr {slot}, align {al}"
+                )
+                .unwrap();
+                fctx.locals.insert(
+                    pname.clone(),
+                    LocalSlot {
+                        ptr: slot,
+                        ty: pty.clone(),
+                    },
+                );
+            } else if !param_by_val && (pty.is_aggregate() || *mode == ParamMode::Mut || mv_simd_ptr) {
                 let slot = LocalSlot {
                     ptr: format!("%arg_{pname}"),
                     ty: pty.clone(),

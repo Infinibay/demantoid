@@ -342,9 +342,10 @@ declare void @llvm.assume(i1)"#
                     base_ll
                 }
             };
+            let cc = self.llvm_cc_prefix(emeta.calling_conv);
             writeln!(
                 out,
-                "declare {ret_ll} @{}({})",
+                "declare {cc}{ret_ll} @{}({})",
                 emeta.c_name,
                 param_tys.join(", ")
             )

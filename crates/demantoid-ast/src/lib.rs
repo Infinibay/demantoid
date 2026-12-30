@@ -523,12 +523,24 @@ pub enum FfiReturnOwnership {
     BorrowsStatic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallingConv {
+    /// Default C calling convention (`ccc` in LLVM).
+    #[default]
+    C,
+    /// Windows x86 `__stdcall` (`x86_stdcallcc` on `i686-pc-windows-*`, default `ccc` elsewhere).
+    Stdcall,
+    /// Platform system ABI (`x86_stdcallcc` on `i686-pc-windows-*`, Win64 `ccc` on `x86_64-pc-windows-*`, `ccc` elsewhere).
+    System,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExternSpecDecl {
     pub lib_name: String,
     pub link_lib: Option<String>,
     pub allocator: ExternAllocator,
     pub sandbox: ExternSandbox,
+    pub calling_conv: CallingConv,
     pub methods: Vec<FnDecl>,
 }
 
@@ -1107,6 +1119,42 @@ impl Program {
     }
 }
 
+/// Extracts an explicit calling convention from `#[extern_c(stdcall|system)]`
+/// or `#[export("...", cc: "stdcall"|"system")]`.
+pub fn attr_calling_conv(attrs: &[Attribute]) -> Option<CallingConv> {
+    for attr in attrs {
+        match attr.name.as_str() {
+            "extern_c" => {
+                for arg in &attr.args {
+                    let norm = arg.trim().to_ascii_lowercase();
+                    let val = norm.strip_prefix("cc:").unwrap_or(norm.as_str());
+                    match val {
+                        "stdcall" => return Some(CallingConv::Stdcall),
+                        "system" => return Some(CallingConv::System),
+                        "c" | "cdecl" => return Some(CallingConv::C),
+                        _ => {}
+                    }
+                }
+            }
+            "export" => {
+                for arg in &attr.args {
+                    let norm = arg.trim().to_ascii_lowercase();
+                    if let Some(val) = norm.strip_prefix("cc:") {
+                        match val {
+                            "stdcall" => return Some(CallingConv::Stdcall),
+                            "system" => return Some(CallingConv::System),
+                            "c" | "cdecl" => return Some(CallingConv::C),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Extracts an explicit power-of-two alignment from `#[repr(C, align(N))]` or `#[align(N)]`.
 pub fn attr_explicit_align(attrs: &[Attribute]) -> Option<usize> {
     for attr in attrs {
@@ -1189,6 +1237,10 @@ pub fn cpu_feature_llvm_token(arch: &str, feat: &str) -> Option<&'static str> {
     };
     let f = feat.trim().to_ascii_lowercase();
     match (arch_norm, f.as_str()) {
+        ("x86_64", "-mmx") => Some("-mmx"),
+        ("x86_64", "-sse") => Some("-sse"),
+        ("x86_64", "-sse2") => Some("-sse2"),
+        ("x86_64", "-avx") => Some("-avx"),
         ("x86_64", "sse2") => Some("+sse2"),
         ("x86_64", "ssse3") => Some("+ssse3"),
         ("x86_64", "sse4.1" | "sse41") => Some("+sse4.1"),

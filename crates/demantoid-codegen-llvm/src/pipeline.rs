@@ -1313,23 +1313,28 @@ pub fn run_llvm_pipeline_with_options(
     // -------------------------------------------------------------------------
     // Stage 2: Target CPU & Feature Resolution
     // -------------------------------------------------------------------------
-    let cpu = opt_cfg
-        .target
-        .resolved_cpu(opt_cfg.cpu.as_deref(), opt_cfg.level);
+    let freestanding_x64_no_feats = (link_cfg.freestanding || opt_cfg.target_spec().is_bare_metal())
+        && opt_cfg.target == TargetArch::X86_64
+        && opt_cfg.features.is_empty();
+    let cpu = if freestanding_x64_no_feats && opt_cfg.cpu.is_none() {
+        "x86-64".to_string()
+    } else {
+        opt_cfg
+            .target
+            .resolved_cpu(opt_cfg.cpu.as_deref(), opt_cfg.level)
+    };
     let mut raw_features = opt_cfg
         .target
         .resolved_features(opt_cfg.cpu.as_deref(), &opt_cfg.features, opt_cfg.level);
-    // In bare-metal x86_64 kernel mode, disable MMX/SSE/SSE2 by default unless
-    // the caller explicitly enabled SSE/AVX features, preventing unexpected XMM
-    // register spills before the kernel enables CR0/CR4 SSE support.
-    if (link_cfg.freestanding || opt_cfg.target_spec().is_bare_metal())
-        && opt_cfg.target == TargetArch::X86_64
-        && opt_cfg.features.is_empty()
-    {
+    // In bare-metal/freestanding x86_64 kernel mode, disable MMX/SSE/SSE2/AVX by default unless
+    // the caller explicitly enabled SSE/AVX features, preventing unexpected XMM/YMM/ZMM
+    // register spills in kernel/ISR/DIRQL code.
+    if freestanding_x64_no_feats {
         raw_features.clear();
         raw_features.push("-mmx".to_string());
         raw_features.push("-sse".to_string());
         raw_features.push("-sse2".to_string());
+        raw_features.push("-avx".to_string());
     }
     let features = normalize_features(opt_cfg.target, raw_features);
     let mattr_arg = if features.is_empty() {

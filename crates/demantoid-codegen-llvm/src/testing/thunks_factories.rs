@@ -553,7 +553,7 @@ impl LlvmCodegen {
             };
         };
         let elem_ty = CgTy::Struct(fac.target_struct.clone());
-        let elem_sz = elem_ty.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+        let elem_sz = elem_ty.byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums);
         let sz = self.opts.target.size_ty();
         let arr_slot = self.fresh_tmp();
         writeln!(self.entry_allocas, "  {arr_slot} = alloca %DmArray").unwrap();

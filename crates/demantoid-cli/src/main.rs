@@ -151,7 +151,7 @@ fn print_usage() {
     println!("  dm check  <file.dm>... [--target <triple|arch|os>] [--os <linux|macos|windows|freebsd|wasi>] [--test] [--bench[=<name>]]");
     println!("                                              Typecheck + MVS/View/Trait/no_alloc + #[cfg] checks");
     println!("  dm verify <file.dm> [--target <triple|arch|os>] [--os <os>] [--test] [--bench[=<name>]] [--emit-cert <dir>]");
-    println!("                      [--suggest] [--audit-specs] [--lock-specs <f>] [--check-lock <f>]");
+    println!("                      [--suggest] [--audit-specs] [--all-modules] [--lock-specs <f>] [--check-lock <f>]");
     println!("                                              Prove verified/total contracts via native Demantoid verifier");
     println!("  dm build  <file.dm> [-o <out>] [--target <triple|arch|os>] [--os <linux|macos|windows|freebsd|wasi>] [--test] [--bench[=<name>]]");
     println!("                      [-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast] [--opt-level <lvl>] [--verified] [--retain-guards]");

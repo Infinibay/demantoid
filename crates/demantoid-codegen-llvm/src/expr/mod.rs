@@ -617,7 +617,7 @@ impl LlvmCodegen {
                     let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
                     let arr = self.alloc_agg(&arr_ty);
                     let esz = elem_ty
-                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                         .max(1);
                     let sz = self.opts.target.size_ty();
                     if elems.is_empty() {
@@ -765,7 +765,7 @@ impl LlvmCodegen {
                     let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
                     let arr = self.alloc_agg(&arr_ty);
                     let esz = elem_ty
-                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                         .max(1);
                     let sz = self.opts.target.size_ty();
                     writeln!(

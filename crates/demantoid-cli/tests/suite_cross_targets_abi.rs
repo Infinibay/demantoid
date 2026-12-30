@@ -2872,3 +2872,398 @@ end
         assert_no_heap_symbols_any_format(&art, &format!("{target} std.core.* no_alloc"));
     }
 }
+
+#[test]
+fn m0_dm01_freestanding_win64_chkstk_noimplicitfloat_and_zero_xmm() {
+    let src = r#"
+module Win64KmdFreestanding
+freestanding
+
+#[panic_handler]
+def my_panic(msg: StrView, file: StrView, line: Int32) -> Never
+  _ = (msg, file, line)
+  while true
+  end
+end
+
+#[export("KmdBigStack")]
+pub def kmd_big_stack(out: RawPtr, seed: UInt64) -> UInt64
+  mut buf: FixedArray[UInt64, 1024] = FixedArray.filled(0_u64)
+  mut acc: UInt64 = seed
+  mut i: Int64 = 0
+  while i < 1024
+    buf[i] = acc ^ i.to_u64
+    acc = (acc * 131_u64) + buf[i]
+    i += 1
+  end
+  trusted(reason: "write result to caller pointer") do
+    Mem.volatile_write_u64(out, buf[1023])
+  end
+  acc
+end
+"#;
+    let art = build_target_obj(
+        "m0_dm01_win64_kmd",
+        "x86_64-pc-windows-gnu",
+        None,
+        src,
+        &["--freestanding", "-O3", "--lto", "none"],
+    );
+    // 1. Attribute groups #0 and #14 must carry probe-stack=__chkstk + noimplicitfloat, #11 must have noredzone.
+    let attr0 = art
+        .ir_unopt
+        .lines()
+        .find(|l| l.starts_with("attributes #0 ="))
+        .expect("missing attributes #0");
+    let attr11 = art
+        .ir_unopt
+        .lines()
+        .find(|l| l.starts_with("attributes #11 ="))
+        .expect("missing attributes #11");
+    let attr14 = art
+        .ir_unopt
+        .lines()
+        .find(|l| l.starts_with("attributes #14 ="))
+        .expect("missing attributes #14");
+    assert!(
+        attr0.contains("\"probe-stack\"=\"__chkstk\"") && attr0.contains("noimplicitfloat"),
+        "expected __chkstk + noimplicitfloat in #0: {attr0}"
+    );
+    assert!(
+        attr14.contains("\"probe-stack\"=\"__chkstk\"") && attr14.contains("noimplicitfloat"),
+        "expected __chkstk + noimplicitfloat in #14: {attr14}"
+    );
+    assert!(
+        attr11.contains("noredzone"),
+        "expected noredzone in #11: {attr11}"
+    );
+
+    // 2. Disassembly must probe stack via `__chkstk` (never `___chkstk_ms`) and emit ZERO XMM/YMM/ZMM/MM ops.
+    let dis = disasm_function_body(&art.disasm, "KmdBigStack");
+    assert!(
+        art.nm.contains("__chkstk") && !art.nm.contains("___chkstk_ms"),
+        "expected __chkstk and zero ___chkstk_ms in nm:\n{}",
+        art.nm
+    );
+    for forbidden in ["%xmm", "%ymm", "%zmm", "%mm0", "%mm1"] {
+        assert!(
+            !art.disasm.contains(forbidden),
+            "freestanding Win64 kernel .text must not contain `{forbidden}`:\n{dis}"
+        );
+    }
+}
+
+#[test]
+fn m0_dm02_dm05_win32_i686_i64_align_8_and_offset_of() {
+    let src = r#"
+module Win32LayoutCheck
+no_alloc
+
+#[repr(C)]
+struct Mixed64
+  tag: UInt32
+  val: UInt64
+end
+
+#[export("get_size")]
+pub def get_size -> UInt64
+  Mem.size_of[Mixed64]()
+end
+
+#[export("get_align")]
+pub def get_align -> UInt64
+  Mem.align_of[Mixed64]()
+end
+
+#[export("get_off_sym")]
+pub def get_off_sym -> UInt64
+  Mem.offset_of[Mixed64, :val]()
+end
+
+#[export("get_off_str")]
+pub def get_off_str -> UInt64
+  Mem.offset_of[Mixed64]("val")
+end
+"#;
+    // Win32 (`i686-pc-windows-gnu`): UInt64 aligns to 8 -> size=16, align=8, offset(val)=8
+    let win32 = build_target_obj(
+        "m0_dm02_win32",
+        "i686-pc-windows-gnu",
+        None,
+        src,
+        &["-O2", "--lto", "none"],
+    );
+    assert!(
+        win32.ir_opt.contains("define noundef i64 @get_size()") && win32.ir_opt.contains("ret i64 16"),
+        "expected Win32 Mixed64 size == 16:\n{}",
+        win32.ir_opt
+    );
+    assert!(
+        win32.ir_opt.contains("define noundef i64 @get_align()") && win32.ir_opt.contains("ret i64 8"),
+        "expected Win32 Mixed64 align == 8:\n{}",
+        win32.ir_opt
+    );
+    // Both :val and "val" fold to 8 on Win32
+    let off_sym_fn = win32
+        .ir_opt
+        .split("define ")
+        .find(|s| s.contains("@get_off_sym()"))
+        .expect("missing @get_off_sym");
+    assert!(
+        off_sym_fn.contains("ret i64 8"),
+        "expected Win32 offset_of(:val) == 8:\n{off_sym_fn}"
+    );
+    let off_str_fn = win32
+        .ir_opt
+        .split("define ")
+        .find(|s| s.contains("@get_off_str()"))
+        .expect("missing @get_off_str");
+    assert!(
+        off_str_fn.contains("ret i64 8"),
+        "expected Win32 offset_of(\"val\") == 8:\n{off_str_fn}"
+    );
+
+    // Linux 32-bit SysV (`x86`): UInt64 aligns to 4 -> size=12, align=4, offset(val)=4
+    let lin32 = build_target_obj(
+        "m0_dm02_lin32",
+        "x86",
+        None,
+        src,
+        &["-O2", "--lto", "none"],
+    );
+    let lin_size_fn = lin32
+        .ir_opt
+        .split("define ")
+        .find(|s| s.contains("@get_size()"))
+        .expect("missing @get_size");
+    assert!(
+        lin_size_fn.contains("ret i64 12"),
+        "expected Linux i686 Mixed64 size == 12:\n{lin_size_fn}"
+    );
+    let lin_off_fn = lin32
+        .ir_opt
+        .split("define ")
+        .find(|s| s.contains("@get_off_sym()"))
+        .expect("missing @get_off_sym");
+    assert!(
+        lin_off_fn.contains("ret i64 4"),
+        "expected Linux i686 offset_of(:val) == 4:\n{lin_off_fn}"
+    );
+}
+
+#[test]
+fn m0_dm03_stdcall_and_system_cc_win32_vs_win64() {
+    let src = r#"
+module Win32StdcallTest
+no_alloc
+
+extern_spec("win32lib", cc: :stdcall)
+  def ext_add(a: UInt32, b: UInt32) -> UInt32 as "ExtAdd"
+end
+
+#[export("OpenAdapter10_2", cc: "stdcall")]
+pub def open_adapter(a: UInt32, b: UInt32) -> UInt32
+  a + b
+end
+
+#[extern_c(no_unwind, system)]
+pub def sys_cb(x: UInt32, y: UInt32) -> UInt32
+  x ^ y
+end
+
+#[export("CallIndirect", cc: :system)]
+pub def call_indirect(fp: RawPtr, a: UInt32, b: UInt32) -> UInt32
+  trusted(reason: "indirect stdcall/system ABI test") do
+    r1 = win32lib.ext_add(a, b)
+    r2 = Ffi.call_stdcall[UInt32](fp, r1, b)
+    r3 = Ffi.call_system[UInt32](fp, r2, a)
+    r3
+  end
+end
+"#;
+    // Win32 (`i686-pc-windows-gnu`): x86_stdcallcc everywhere + callee stack cleanup (`retl $8`)
+    let win32 = build_target_obj(
+        "m0_dm03_win32",
+        "i686-pc-windows-gnu",
+        None,
+        src,
+        &["-O2", "--lto", "none"],
+    );
+    assert!(
+        win32.ir_unopt.contains("define x86_stdcallcc") && win32.ir_unopt.contains("@OpenAdapter10_2("),
+        "expected x86_stdcallcc on OpenAdapter10_2:\n{}",
+        win32.ir_unopt
+    );
+    assert!(
+        win32.ir_unopt.contains("declare x86_stdcallcc i32 @ExtAdd(i32, i32)"),
+        "expected x86_stdcallcc on extern_spec ExtAdd:\n{}",
+        win32.ir_unopt
+    );
+    assert!(
+        win32.ir_unopt.contains("call x86_stdcallcc i32 %"),
+        "expected x86_stdcallcc on Ffi.call_stdcall/call_system:\n{}",
+        win32.ir_unopt
+    );
+    let dis_open = disasm_function_body(&win32.disasm, "OpenAdapter10_2");
+    assert_contains_any(
+        &dis_open,
+        &["retl\t$8", "retl $8", "ret\t$8", "ret $8", "retl\t$0x8", "ret\t$0x8"],
+        "Win32 stdcall 2x u32 callee stack cleanup `retl $8`",
+    );
+
+    // Win64 (`x86_64-pc-windows-gnu`): NO x86_stdcallcc (unified Win64 ABI)
+    let win64 = build_target_obj(
+        "m0_dm03_win64",
+        "x86_64-pc-windows-gnu",
+        None,
+        src,
+        &["-O2", "--lto", "none"],
+    );
+    assert!(
+        !win64.ir_unopt.contains("x86_stdcallcc"),
+        "Win64 must NOT emit x86_stdcallcc:\n{}",
+        win64.ir_unopt
+    );
+}
+
+#[test]
+fn m0_dm04_win_c_abi_small_struct_by_value_and_sret() {
+    let src = r#"
+module WinCAbiStructs
+no_alloc
+
+#[repr(C)]
+struct Handle8
+  lo: UInt32
+  hi: UInt32
+end
+
+#[repr(C)]
+struct Odd12
+  a: UInt32
+  b: UInt32
+  c: UInt32
+end
+
+#[repr(C)]
+struct Alloc16
+  size: UInt64
+  align: UInt64
+end
+
+#[export("TransformHandle")]
+pub def transform_handle(h: Handle8, delta: UInt32) -> Handle8
+  Handle8.new(lo: h.lo + delta, hi: h.hi ^ delta)
+end
+
+#[extern_c]
+pub def make_odd12(x: UInt32) -> Odd12
+  Odd12.new(a: x, b: x + 1_u32, c: x + 2_u32)
+end
+
+#[export("GetAlloc16")]
+pub def get_alloc16(h: Handle8) -> Alloc16
+  Alloc16.new(size: h.lo.to_u64, align: h.hi.to_u64)
+end
+
+#[export("DirectCaller")]
+pub def direct_caller(v: UInt32) -> UInt64
+  h = Handle8.new(lo: v, hi: 64_u32)
+  h2 = transform_handle(h, 1_u32)
+  o = make_odd12(h2.lo)
+  a = get_alloc16(h2)
+  a.size + a.align + o.c.to_u64
+end
+"#;
+    for target in ["x86_64-pc-windows-gnu", "i686-pc-windows-gnu"] {
+        let art = build_target_obj(
+            &format!("m0_dm04_{}", target.replace('-', "_")),
+            target,
+            None,
+            src,
+            &["-O2", "--lto", "none"],
+        );
+        // 8-byte #[repr(C)] struct param & return pass as i64 register!
+        assert!(
+            art.ir_unopt.contains("define noundef i64 @TransformHandle(i64 noundef %arg_h, i32 noundef %arg_delta)"),
+            "[{target}] expected 8B Handle8 param & ret in i64:\n{}",
+            art.ir_unopt
+        );
+        // 12-byte non-pow2 #[repr(C)] struct on #[extern_c] uses ptr sret(%struct.Odd12) and NOT fastcc!
+        let odd_line = art
+            .ir_unopt
+            .lines()
+            .find(|l| l.starts_with("define ") && l.contains("@dm_fn_make_odd12("))
+            .expect("missing @dm_fn_make_odd12 definition");
+        assert!(
+            !odd_line.contains("fastcc") && odd_line.contains("ptr sret(%struct.Odd12)"),
+            "[{target}] expected non-fastcc sret(%struct.Odd12) on #[extern_c]:\n{odd_line}"
+        );
+        // 16-byte #[repr(C)] struct on #[export] uses ptr sret(%struct.Alloc16) and takes Handle8 as i64!
+        let alloc_line = art
+            .ir_unopt
+            .lines()
+            .find(|l| l.starts_with("define ") && l.contains("@GetAlloc16("))
+            .expect("missing @GetAlloc16 definition");
+        assert!(
+            alloc_line.contains("ptr sret(%struct.Alloc16)") && alloc_line.contains("i64 noundef %arg_h"),
+            "[{target}] expected sret(%struct.Alloc16) + i64 param on GetAlloc16:\n{alloc_line}"
+        );
+    }
+}
+
+#[test]
+fn m0_dm06_ffi_fn_addr_zero_arg_safe_and_non_fastcc() {
+    let src = r#"
+module FfiFnAddrTest
+no_alloc
+
+#[repr(C)]
+struct VTable
+  pfn_zero: RawPtr
+  pfn_add: RawPtr
+end
+
+def zero_cb -> UInt32
+  42_u32
+end
+
+def add_cb(a: UInt32, b: UInt32) -> UInt32
+  a + b
+end
+
+#[export("BuildAndInvoke")]
+pub def build_and_invoke(x: UInt32) -> UInt32
+  vt = VTable.new(pfn_zero: Ffi.fn_addr(zero_cb), pfn_add: Ffi.fn_addr(add_cb))
+  trusted(reason: "invoke vtable callbacks") do
+    z = Ffi.call[UInt32](vt.pfn_zero)
+    Ffi.call[UInt32](vt.pfn_add, z, x)
+  end
+end
+"#;
+    let art = build_target_obj(
+        "m0_dm06_win64",
+        "x86_64-pc-windows-gnu",
+        None,
+        src,
+        &["-O2", "--lto", "none"],
+    );
+    // zero_cb address must be stored as @dm_fn_zero_cb (not called directly inside VTable.new)
+    assert!(
+        art.ir_unopt.contains("store ptr @dm_fn_zero_cb"),
+        "expected Ffi.fn_addr(zero_cb) to store @dm_fn_zero_cb:\n{}",
+        art.ir_unopt
+    );
+    // Address-taken targets must NOT be fastcc!
+    for sym in ["@dm_fn_zero_cb(", "@dm_fn_add_cb("] {
+        let def_line = art
+            .ir_unopt
+            .lines()
+            .find(|l| l.starts_with("define ") && l.contains(sym))
+            .unwrap_or_else(|| panic!("missing definition for {sym}"));
+        assert!(
+            !def_line.contains("fastcc"),
+            "address-taken `{sym}` must stay non-fastcc:\n{def_line}"
+        );
+    }
+}

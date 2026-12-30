@@ -57,6 +57,23 @@ impl Parser {
                                 }
                                 self.expect(TokenKind::RParen, "`)`")?;
                                 format!("{ident}({})", nested.join(","))
+                            } else if matches!(self.peek_kind(), TokenKind::Colon | TokenKind::Eq) {
+                                self.bump();
+                                if matches!(self.peek_kind(), TokenKind::Colon) {
+                                    self.bump();
+                                }
+                                let val = match self.peek_kind().clone() {
+                                    TokenKind::StringLit(s) => {
+                                        self.bump();
+                                        s
+                                    }
+                                    TokenKind::IntLit(n) => {
+                                        self.bump();
+                                        n
+                                    }
+                                    _ => self.expect_ident_like("attribute value")?.0,
+                                };
+                                format!("{ident}:{val}")
                             } else {
                                 ident
                             }

@@ -11,6 +11,7 @@ pub(crate) struct Checker {
     pub(crate) program: Program,
     pub(crate) imported_programs: Vec<Program>,
     pub(crate) imported_paths: Vec<Option<PathBuf>>,
+    pub(crate) imported_is_stdlib: Vec<bool>,
     pub(crate) import_aliases: HashMap<String, String>,
     pub(crate) loaded_modules: HashSet<String>,
     pub(crate) module_pub_fns: HashMap<(String, String), FnSig>,
@@ -55,6 +56,7 @@ impl Checker {
         program: Program,
         imported_programs: Vec<Program>,
         imported_paths: Vec<Option<PathBuf>>,
+        imported_is_stdlib: Vec<bool>,
         mut import_aliases: HashMap<String, String>,
         cfg: CfgContext,
     ) -> Self {
@@ -100,6 +102,7 @@ impl Checker {
             program,
             imported_programs,
             imported_paths,
+            imported_is_stdlib,
             import_aliases,
             loaded_modules,
             module_pub_fns: HashMap::new(),
@@ -223,6 +226,8 @@ impl Checker {
             Ok(CheckedProgram {
                 program: self.program,
                 imported_programs: self.imported_programs,
+                imported_paths: self.imported_paths,
+                imported_is_stdlib: self.imported_is_stdlib,
                 import_aliases: self.import_aliases,
                 module_pub_fns: self.module_pub_fns,
                 structs: self.structs,

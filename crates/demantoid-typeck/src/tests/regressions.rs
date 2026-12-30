@@ -3139,3 +3139,99 @@ end
         "expected F0005 for both return type and arg, got: {errs:?}"
     );
 }
+
+#[test]
+fn m0_dm03_dm05_dm06_typeck_stdcall_offset_of_and_fn_addr() {
+    let valid = r#"
+module M0TypeckOk
+no_alloc
+
+#[repr(C)]
+struct Sample
+  tag: UInt32
+  addr: UInt64
+end
+
+extern_spec("winapi", cc: :stdcall)
+  def win_tick -> UInt32 as "GetTickCount"
+end
+
+#[extern_c(no_unwind, system)]
+def zero_cb -> UInt32
+  7_u32
+end
+
+#[export("AdapterOpen", cc: "stdcall")]
+def adapter_open(a: UInt32, b: UInt32) -> UInt32
+  a + b
+end
+
+def use_all -> UInt64
+  o1: UInt64 = Mem.offset_of[Sample, :addr]()
+  o2: UInt64 = Mem.offset_of[Sample]("addr")
+  o3: UInt64 = Mem.offset_of[Sample, "tag"]()
+  o4: UInt64 = Mem.offset_of[Sample](:tag)
+  p0: RawPtr = Ffi.fn_addr(zero_cb)
+  p1: RawPtr = Ffi.fn_addr(adapter_open)
+  r = trusted(reason: "test stdcall/system calls") do
+    t = winapi.win_tick()
+    a = Ffi.call_system[UInt32](p0)
+    b = Ffi.call_stdcall[UInt32](p1, t, a)
+    b
+  end
+  o1 + o2 + o3 + o4 + r.to_u64
+end
+"#;
+    check_str(valid).expect("valid M0 DM-03/DM-05/DM-06 program should typecheck");
+
+    // DM-05 negative: unknown field
+    let bad_field = r#"
+struct Foo
+  x: UInt32
+end
+def bad -> UInt64
+  Mem.offset_of[Foo, :missing]()
+end
+"#;
+    let errs = check_str(bad_field).expect_err("Mem.offset_of with unknown field MUST fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("has no field `missing`")),
+        "expected unknown field error, got: {errs:?}"
+    );
+
+    // DM-05 negative: non-struct type
+    let bad_ty = r#"
+def bad -> UInt64
+  Mem.offset_of[UInt64, :x]()
+end
+"#;
+    let errs = check_str(bad_ty).expect_err("Mem.offset_of on primitive MUST fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("requires a concrete struct type")),
+        "expected non-struct error, got: {errs:?}"
+    );
+
+    // DM-06 negative: unknown function
+    let bad_fn = r#"
+def bad -> RawPtr
+  Ffi.fn_addr(no_such_fn)
+end
+"#;
+    let errs = check_str(bad_fn).expect_err("Ffi.fn_addr on unknown fn MUST fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("unknown function `no_such_fn`")),
+        "expected unknown function error, got: {errs:?}"
+    );
+
+    // DM-03 negative: Ffi.call_stdcall outside trusted
+    let untrusted_stdcall = r#"
+def bad(fp: RawPtr) -> UInt32
+  Ffi.call_stdcall[UInt32](fp, 1_u32)
+end
+"#;
+    let errs = check_str(untrusted_stdcall).expect_err("untrusted Ffi.call_stdcall MUST fail");
+    assert!(
+        errs.iter().any(|e| e.code.as_deref() == Some("F0001")),
+        "expected F0001, got: {errs:?}"
+    );
+}

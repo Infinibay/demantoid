@@ -1461,7 +1461,7 @@ impl LlvmCodegen {
                         )
                         .unwrap();
                         let esz = elem_ty.byte_size(
-                            self.opts.target,
+                            self.opts.target_spec(),
                             &self.structs,
                             &self.payload_enums,
                         );
@@ -1721,7 +1721,7 @@ impl LlvmCodegen {
                         // typed load+store lets LLVM SROA/GVN forward constructor fields directly
                         // into `data[len]` instead of staging through `llvm.memcpy`.
                         let small_struct_bytes = if matches!(cv.ty, CgTy::Struct(_)) {
-                            cv.ty.byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                            cv.ty.byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                         } else {
                             usize::MAX
                         };
@@ -1729,7 +1729,7 @@ impl LlvmCodegen {
                             let lt = cv.ty.llvm_name(self.opts.target);
                             let al = cv
                                 .ty
-                                .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                                .llvm_align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
                                 .clamp(1, self.opts.target.ptr_bytes());
                             let loaded = self.fresh_tmp();
                             writeln!(

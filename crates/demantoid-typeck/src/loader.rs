@@ -108,6 +108,7 @@ pub fn load_and_check_with_cfg(
 
     let mut imported_programs = Vec::new();
     let mut imported_paths = Vec::new();
+    let mut imported_is_stdlib = Vec::new();
     let mut imported_local_aliases = Vec::new();
     let mut import_aliases = HashMap::new();
     let mut visited = HashSet::new();
@@ -137,6 +138,7 @@ pub fn load_and_check_with_cfg(
         &mut used_mod_names,
         &mut imported_programs,
         &mut imported_paths,
+        &mut imported_is_stdlib,
         &mut imported_local_aliases,
         &mut import_aliases,
     )?;
@@ -146,6 +148,7 @@ pub fn load_and_check_with_cfg(
         program,
         imported_programs,
         imported_paths,
+        imported_is_stdlib,
         Some(imported_local_aliases),
         import_aliases,
         cfg,
@@ -180,6 +183,7 @@ fn collect_imports(
     used_mod_names: &mut HashSet<String>,
     out: &mut Vec<Program>,
     out_paths: &mut Vec<Option<PathBuf>>,
+    out_is_stdlib: &mut Vec<bool>,
     out_local_aliases: &mut Vec<HashMap<String, String>>,
     aliases: &mut HashMap<String, String>,
 ) -> Result<HashMap<String, String>, Vec<Diagnostic>> {
@@ -202,6 +206,10 @@ fn collect_imports(
                 ))]
             })?;
             let canon = file_path.canonicalize().unwrap_or(file_path.clone());
+            let is_stdlib = path.first().map(|s| s.as_str()) == Some("std")
+                || std_root
+                    .and_then(|sr| sr.canonicalize().ok())
+                    .is_some_and(|sr| canon.starts_with(&sr));
             let default_alias = path.last().cloned().unwrap_or_default();
             let eff_alias = alias.clone().unwrap_or_else(|| default_alias.clone());
             let joined_path = path.join(".");
@@ -246,11 +254,13 @@ fn collect_imports(
                     used_mod_names,
                     out,
                     out_paths,
+                    out_is_stdlib,
                     out_local_aliases,
                     aliases,
                 )?;
                 out.push(parsed);
                 out_paths.push(Some(file_path));
+                out_is_stdlib.push(is_stdlib);
                 out_local_aliases.push(child_local_aliases);
             } else if let Some(mod_name) = canon_to_module.get(&canon).cloned() {
                 local_aliases.insert(eff_alias.clone(), mod_name.clone());
@@ -504,10 +514,12 @@ pub fn check_with_imports_and_cfg(
     cfg: &CfgContext,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
     let imported_paths = vec![None; imported_programs.len()];
+    let imported_is_stdlib = vec![false; imported_programs.len()];
     check_with_imports_paths_and_cfg(
         program,
         imported_programs,
         imported_paths,
+        imported_is_stdlib,
         None,
         import_aliases,
         cfg,
@@ -518,6 +530,7 @@ fn check_with_imports_paths_and_cfg(
     mut program: Program,
     mut imported_programs: Vec<Program>,
     imported_paths: Vec<Option<PathBuf>>,
+    imported_is_stdlib: Vec<bool>,
     per_program_imports: Option<Vec<HashMap<String, String>>>,
     import_aliases: HashMap<String, String>,
     cfg: &CfgContext,
@@ -542,6 +555,7 @@ fn check_with_imports_paths_and_cfg(
         program,
         imported_programs,
         imported_paths,
+        imported_is_stdlib,
         import_aliases,
         cfg.clone(),
     );

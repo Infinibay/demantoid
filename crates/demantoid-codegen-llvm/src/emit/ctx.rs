@@ -75,6 +75,7 @@ pub(crate) struct FnEmitCtx {
     pub(crate) in_versioned_loop: bool,
     pub(crate) in_assume_guarded_loop: bool,
     pub(crate) ret_by_val: bool,
+    pub(crate) ret_int_abi_ty: Option<&'static str>,
     pub(crate) rvo_dest: Option<String>,
     pub(crate) allow_verified_opts: bool,
     pub(crate) verified_in_bounds: HashSet<(String, String)>,

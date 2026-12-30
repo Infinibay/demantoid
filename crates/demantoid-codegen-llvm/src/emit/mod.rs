@@ -346,6 +346,7 @@ pub(crate) struct LlvmCodegen {
     pub(crate) in_fast_math: bool,
     pub(crate) freestanding: bool,
     pub(crate) exported_fn_syms: HashSet<String>,
+    pub(crate) c_abi_fn_syms: HashSet<String>,
     pub(crate) entry_sym: Option<String>,
     pub(crate) panic_handler_sym: Option<String>,
     pub(crate) alloc_handler_sym: Option<String>,
@@ -544,6 +545,7 @@ impl LlvmCodegen {
             in_fast_math: false,
             freestanding: is_freestanding,
             exported_fn_syms: HashSet::new(),
+            c_abi_fn_syms: HashSet::new(),
             entry_sym: None,
             panic_handler_sym: None,
             alloc_handler_sym: None,
@@ -857,7 +859,7 @@ impl LlvmCodegen {
             let (_, _, unit_ty, unit_count, _, _) = CgTy::result_union_layout(
                 ok,
                 err,
-                self.opts.target,
+                self.opts.target_spec(),
                 &self.structs,
                 &self.payload_enums,
             );

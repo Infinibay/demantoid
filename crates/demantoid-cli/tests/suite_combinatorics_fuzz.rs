@@ -181,6 +181,7 @@ fn fuzz_full_pipeline_no_panic(src: &str) {
                 run_verifier: true,
                 suggest: false,
                 audit_specs: false,
+                all_modules: false,
                 cache_dir: None,
             },
         );
@@ -3264,6 +3265,7 @@ end
             run_verifier: true,
             suggest: false,
             audit_specs: false,
+            all_modules: false,
             cache_dir: None,
         },
     );

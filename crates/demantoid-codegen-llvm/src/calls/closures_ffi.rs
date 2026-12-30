@@ -90,6 +90,7 @@ impl LlvmCodegen {
             in_versioned_loop: false,
             in_assume_guarded_loop: false,
             ret_by_val: false,
+            ret_int_abi_ty: None,
             rvo_dest: None,
             allow_verified_opts: false,
             verified_in_bounds: HashSet::new(),
@@ -505,11 +506,52 @@ impl LlvmCodegen {
                     ty: CgTy::Void,
                 }
             }
-            "call" => {
+            "fn_addr" if !args.is_empty() => {
+                let target_expr = &args[0].value;
+                let resolved_meta = match &target_expr.kind {
+                    ExprKind::Ident(name) => self
+                        .module_fn_metas
+                        .get(&(self.current_module.clone(), name.clone()))
+                        .cloned()
+                        .or_else(|| self.fn_metas.get(name).cloned()),
+                    ExprKind::FieldAccess { base, field, .. }
+                    | ExprKind::Path {
+                        base,
+                        member: field,
+                    } => {
+                        if let Some(target_mod) = self.resolve_module_expr(base, Some(fctx)) {
+                            self.module_fn_metas
+                                .get(&(target_mod, field.clone()))
+                                .cloned()
+                                .or_else(|| self.fn_metas.get(field).cloned())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(meta) = resolved_meta {
+                    Val {
+                        reg: format!("@{}", meta.llvm_name),
+                        ty: CgTy::RawPtr,
+                    }
+                } else {
+                    let prev_exp = fctx.expected_ty.replace(CgTy::RawPtr);
+                    let v = self.emit_expr(target_expr, fctx);
+                    fctx.expected_ty = prev_exp;
+                    self.coerce_val(v, &CgTy::RawPtr)
+                }
+            }
+            "call" | "call_stdcall" | "call_system" => {
+                let call_cc = match method {
+                    "call_stdcall" => self.llvm_cc_prefix(CallingConv::Stdcall),
+                    "call_system" => self.llvm_cc_prefix(CallingConv::System),
+                    _ => "",
+                };
                 if args.is_empty() {
                     self.errors.push(
                         Diagnostic::new(
-                            "codegen error: `Ffi.call` requires a `RawPtr` function pointer as its first argument",
+                            format!("codegen error: `Ffi.{method}` requires a `RawPtr` function pointer as its first argument"),
                             Span::default(),
                         )
                         .with_code("C0002"),
@@ -524,7 +566,7 @@ impl LlvmCodegen {
                     _ => {
                         self.errors.push(
                             Diagnostic::new(
-                                "codegen error: `Ffi.call[Ret](fp, ...)` requires a return type argument `[Ret]`",
+                                format!("codegen error: `Ffi.{method}[Ret](fp, ...)` requires a return type argument `[Ret]`"),
                                 Span::default(),
                             )
                             .with_code("C0002"),
@@ -539,7 +581,7 @@ impl LlvmCodegen {
                     self.errors.push(
                         Diagnostic::new(
                             format!(
-                                "codegen error: `Ffi.call` unsupported C return type `{ret_ty:?}`"
+                                "codegen error: `Ffi.{method}` unsupported C return type `{ret_ty:?}`"
                             ),
                             Span::default(),
                         )
@@ -583,7 +625,7 @@ impl LlvmCodegen {
                             self.errors.push(
                                 Diagnostic::new(
                                     format!(
-                                        "codegen error: `Ffi.call` argument has non-C-ABI type `{other:?}`"
+                                        "codegen error: `Ffi.{method}` argument has non-C-ABI type `{other:?}`"
                                     ),
                                     a.span,
                                 )
@@ -596,7 +638,8 @@ impl LlvmCodegen {
                 let args_str = call_parts.join(", ");
                 match ret_ty {
                     CgTy::Void => {
-                        writeln!(self.body_ir, "  call void {}({args_str})", fp.reg).unwrap();
+                        writeln!(self.body_ir, "  call {call_cc}void {}({args_str})", fp.reg)
+                            .unwrap();
                         Val {
                             reg: "0".to_string(),
                             ty: CgTy::Void,
@@ -606,7 +649,7 @@ impl LlvmCodegen {
                         let t = self.fresh_tmp();
                         writeln!(
                             self.body_ir,
-                            "  {t} = call zeroext i1 {}({args_str})",
+                            "  {t} = call {call_cc}zeroext i1 {}({args_str})",
                             fp.reg
                         )
                         .unwrap();
@@ -620,7 +663,7 @@ impl LlvmCodegen {
                         let t = self.fresh_tmp();
                         writeln!(
                             self.body_ir,
-                            "  {t} = call {ret_ll} {}({args_str})",
+                            "  {t} = call {call_cc}{ret_ll} {}({args_str})",
                             fp.reg
                         )
                         .unwrap();
@@ -748,10 +791,11 @@ impl LlvmCodegen {
             }
         }
 
+        let extern_cc = self.llvm_cc_prefix(emeta.calling_conv);
         let ret_val = if let Some(rs) = sret_slot {
             writeln!(
                 self.body_ir,
-                "  call void @{}({})",
+                "  call {extern_cc}void @{}({})",
                 emeta.c_name,
                 call_parts.join(", ")
             )
@@ -760,7 +804,7 @@ impl LlvmCodegen {
         } else if matches!(emeta.ret, CgTy::Void) {
             writeln!(
                 self.body_ir,
-                "  call void @{}({})",
+                "  call {extern_cc}void @{}({})",
                 emeta.c_name,
                 call_parts.join(", ")
             )
@@ -774,7 +818,7 @@ impl LlvmCodegen {
             let lt = emeta.ret.llvm_name(self.opts.target);
             writeln!(
                 self.body_ir,
-                "  {tmp} = call {lt} @{}({})",
+                "  {tmp} = call {extern_cc}{lt} @{}({})",
                 emeta.c_name,
                 call_parts.join(", ")
             )
@@ -793,7 +837,7 @@ impl LlvmCodegen {
             };
             writeln!(
                 self.body_ir,
-                "  {t} = call {rll} @{}({})",
+                "  {t} = call {extern_cc}{rll} @{}({})",
                 emeta.c_name,
                 call_parts.join(", ")
             )
@@ -1009,6 +1053,7 @@ impl LlvmCodegen {
             in_versioned_loop: false,
             in_assume_guarded_loop: false,
             ret_by_val: false,
+            ret_int_abi_ty: None,
             rvo_dest: None,
             allow_verified_opts: false,
             verified_in_bounds: HashSet::new(),
@@ -1222,12 +1267,28 @@ impl LlvmCodegen {
     ) -> Val {
         let use_direct_reg = self.fn_uses_direct_reg(meta);
         let cc = self.fn_cc_prefix(meta);
+        let is_win_c_abi = meta.is_c_abi && self.opts.target_os == TargetOs::Windows;
+        let ret_int_abi_ty = if is_win_c_abi {
+            self.win_c_abi_small_struct_int_ty(&meta.ret)
+        } else {
+            None
+        };
         let ret_by_val = use_direct_reg && self.is_direct_reg_struct(&meta.ret);
-        let ret_uses_sret = meta.ret.is_aggregate() && !ret_by_val;
+        let ret_uses_sret = meta.ret.is_aggregate() && !ret_by_val && ret_int_abi_ty.is_none();
+        let ret_uses_c_sret_attr =
+            is_win_c_abi && ret_uses_sret && matches!(meta.ret, CgTy::Struct(_));
         let mut call_parts = Vec::new();
         let ret_slot = if ret_uses_sret {
             let s = self.alloc_agg(&meta.ret);
-            call_parts.push(format!("ptr {}", s.reg));
+            if ret_uses_c_sret_attr {
+                call_parts.push(format!(
+                    "ptr sret({}) {}",
+                    meta.ret.llvm_name(self.opts.target),
+                    s.reg
+                ));
+            } else {
+                call_parts.push(format!("ptr {}", s.reg));
+            }
             Some(s)
         } else {
             None
@@ -1238,6 +1299,11 @@ impl LlvmCodegen {
         let mut eval_param_vals: Vec<(ParamMode, String, Val)> = Vec::new();
         let mut post_call_string_drops: Vec<String> = Vec::new();
         for ((mode, pname, pty), (aval, is_lvalue)) in meta.params.iter().zip(arg_vals) {
+            let param_int_abi_ty = if is_win_c_abi && *mode != ParamMode::Mut {
+                self.win_c_abi_small_struct_int_ty(pty)
+            } else {
+                None
+            };
             let param_by_val =
                 use_direct_reg && *mode != ParamMode::Mut && self.is_direct_reg_struct(pty);
             if *mode == ParamMode::Mut {
@@ -1248,6 +1314,20 @@ impl LlvmCodegen {
                     let s = self.store_to_slot(&cv);
                     call_parts.push(format!("ptr {}", s.ptr));
                 }
+            } else if let Some(int_ty) = param_int_abi_ty {
+                let cv = self.coerce_val(aval, pty);
+                let al = pty
+                    .align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
+                    .max(1);
+                let pv = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {pv} = load {int_ty}, ptr {}, align {al}",
+                    cv.reg
+                )
+                .unwrap();
+                call_parts.push(format!("{int_ty} {pv}"));
+                eval_param_vals.push((*mode, pname.clone(), cv));
             } else if param_by_val {
                 let cv = self.coerce_val(aval, pty);
                 let pll = pty.llvm_name(self.opts.target);
@@ -1288,6 +1368,27 @@ impl LlvmCodegen {
                 "  call {cc}void @{}({})",
                 meta.llvm_name,
                 call_parts.join(", ")
+            )
+            .unwrap();
+            rs
+        } else if let Some(int_ty) = ret_int_abi_ty {
+            let rv = self.fresh_tmp();
+            writeln!(
+                self.body_ir,
+                "  {rv} = {call_kw} {cc}{int_ty} @{}({})",
+                meta.llvm_name,
+                call_parts.join(", ")
+            )
+            .unwrap();
+            let rs = self.alloc_agg(&meta.ret);
+            let al = meta
+                .ret
+                .align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
+                .max(1);
+            writeln!(
+                self.body_ir,
+                "  store {int_ty} {rv}, ptr {}, align {al}",
+                rs.reg
             )
             .unwrap();
             rs

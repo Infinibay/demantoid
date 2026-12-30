@@ -473,6 +473,8 @@ impl FnSig {
 pub struct CheckedProgram {
     pub program: Program,
     pub imported_programs: Vec<Program>,
+    pub imported_paths: Vec<Option<std::path::PathBuf>>,
+    pub imported_is_stdlib: Vec<bool>,
     pub import_aliases: HashMap<String, String>, // alias -> target module name
     pub module_pub_fns: HashMap<(String, String), FnSig>, // (module_name, fn_name) -> pub sig
     pub structs: HashMap<String, StructInfo>,

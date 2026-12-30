@@ -558,6 +558,17 @@ impl TargetSpec {
         self.arch == TargetArch::Wasm32 || self.os == TargetOs::Wasi
     }
 
+    /// Alignment in bytes of 64-bit scalar types (`i64`, `u64`, `f64`).
+    /// 32-bit x86 SysV ABI aligns `i64`/`f64` to 4 bytes, whereas Win32 (MSVC/MinGW)
+    /// aligns them to 8 bytes (matching LLVM datalayout `i64:64`).
+    pub fn i64_align(self) -> usize {
+        if self.arch == TargetArch::X86 && self.os != TargetOs::Windows {
+            4
+        } else {
+            8
+        }
+    }
+
     pub fn is_bare_metal(self) -> bool {
         !self.is_wasm() && self.os == TargetOs::Unknown && self.abi == TargetAbi::None
     }

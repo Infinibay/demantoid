@@ -18,6 +18,7 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut check_lock: Option<PathBuf> = None;
     let mut suggest = false;
     let mut audit_specs = false;
+    let mut all_modules = false;
     let mut no_cache = false;
     let mut target_spec = TargetSpec::host();
     let mut os_override: Option<TargetOs> = None;
@@ -47,6 +48,11 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
         if args[i] == "--audit-specs" {
             audit_specs = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--all-modules" {
+            all_modules = true;
             i += 1;
             continue;
         }
@@ -207,6 +213,7 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         run_verifier: true,
         suggest,
         audit_specs,
+        all_modules,
         cache_dir,
     };
 

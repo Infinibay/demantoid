@@ -418,6 +418,7 @@ impl Parser {
         let mut link_lib = None;
         let mut allocator = ExternAllocator::None;
         let mut sandbox = ExternSandbox::None;
+        let mut calling_conv = CallingConv::C;
         while matches!(self.peek_kind(), TokenKind::Comma) {
             self.bump();
             self.skip_only_newlines();
@@ -475,17 +476,54 @@ impl Parser {
                         return Err(());
                     }
                 };
+            } else if self.at_ident("cc") {
+                self.bump();
+                self.expect(TokenKind::Colon, "`:` after `cc`")?;
+                let (sym, span) = match self.peek().clone() {
+                    Token {
+                        kind: TokenKind::StringLit(s),
+                        span,
+                    } => {
+                        self.bump();
+                        (s, span)
+                    }
+                    Token {
+                        kind: TokenKind::Colon,
+                        ..
+                    } => {
+                        self.bump();
+                        self.expect_ident_like("calling convention (`c`, `stdcall`, `system`)")?
+                    }
+                    _ => self.expect_ident_like("calling convention (`c`, `stdcall`, `system`)")?,
+                };
+                calling_conv = match sym.to_ascii_lowercase().as_str() {
+                    "c" | "cdecl" => CallingConv::C,
+                    "stdcall" => CallingConv::Stdcall,
+                    "system" => CallingConv::System,
+                    other => {
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("unknown extern_spec calling convention `{other}`; expected `:c`, `:stdcall`, or `:system`"),
+                                span,
+                            )
+                            .with_code("P0012")
+                            .with_label("unknown calling convention")
+                            .with_help("valid calling conventions: `:c`, `:stdcall`, `:system`"),
+                        );
+                        return Err(());
+                    }
+                };
             } else {
                 let other = self.peek().clone();
                 let found = crate::parser::display_token(&other.kind);
                 self.errors.push(
                     Diagnostic::new(
-                        format!("unknown extern_spec option {found}; expected `link:`, `allocator:`, or `sandbox:`"),
+                        format!("unknown extern_spec option {found}; expected `link:`, `allocator:`, `sandbox:`, or `cc:`"),
                         other.span,
                     )
                     .with_code("P0012")
                     .with_label("unknown `extern_spec` option")
-                    .with_help("supported options: `link: \"lib\"`, `allocator: :libc | :dme | :custom(...) | :none`, `sandbox: :none | :wasm | :process`"),
+                    .with_help("supported options: `link: \"lib\"`, `allocator: :libc | :dme | :custom(...) | :none`, `sandbox: :none | :wasm | :process`, `cc: :c | :stdcall | :system`"),
                 );
                 return Err(());
             }
@@ -505,6 +543,7 @@ impl Parser {
             link_lib,
             allocator,
             sandbox,
+            calling_conv,
             methods,
         })
     }

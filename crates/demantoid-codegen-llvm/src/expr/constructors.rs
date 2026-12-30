@@ -186,7 +186,7 @@ impl LlvmCodegen {
                     let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
                     let out = self.alloc_agg(&arr_ty);
                     let esz = elem_ty
-                        .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                        .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                         .max(1);
                     writeln!(
                         self.body_ir,
@@ -210,7 +210,7 @@ impl LlvmCodegen {
         let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
         let out = self.alloc_agg(&arr_ty);
         let esz = elem_ty
-            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
             .max(1);
 
         if is_zero_lit && !self.is_droppable(&elem_ty) {
@@ -413,7 +413,7 @@ impl LlvmCodegen {
                         let arr_ty = CgTy::DmArray(Box::new(elem_ty.clone()));
                         let out = self.alloc_agg(&arr_ty);
                         let esz = elem_ty
-                            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                             .max(1);
                         let sz = self.opts.target.size_ty();
                         if let Some(a0) = args.first() {
@@ -448,7 +448,7 @@ impl LlvmCodegen {
                         let pool_ty = CgTy::DmPool(Box::new(elem_ty.clone()));
                         let out = self.alloc_agg(&pool_ty);
                         let esz = elem_ty
-                            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                             .max(1);
                         let sz = self.opts.target.size_ty();
                         writeln!(
@@ -577,7 +577,7 @@ impl LlvmCodegen {
         .unwrap();
         if elem_ty.is_aggregate() {
             let esz = elem_ty
-                .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                 .max(1);
             let sz_ty = self.opts.target.size_ty();
             writeln!(
@@ -781,9 +781,9 @@ impl LlvmCodegen {
         let slot = self.store_to_slot(&owned);
 
         let sz = self.opts.target.size_ty();
-        let esz = elem_ty.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+        let esz = elem_ty.byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums);
         let ealign = elem_ty
-            .align_of(self.opts.target, &self.structs, &self.payload_enums)
+            .align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
             .max(1);
         let drop_fn = match self.ensure_shared_drop_fn(&elem_ty) {
             Some(name) => format!("@{name}"),

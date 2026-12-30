@@ -530,7 +530,7 @@ impl LlvmCodegen {
         if !matches!(ret, CgTy::Struct(_)) {
             return false;
         }
-        let sz = ret.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+        let sz = ret.byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums);
         if self.opts.target_os == TargetOs::Windows {
             // Win64 / Win32 ABI: only power-of-2 sizes <= 8 bytes return in a register.
             !matches!(sz, 1 | 2 | 4 | 8)
@@ -640,7 +640,7 @@ impl LlvmCodegen {
             CgTy::DmArray(elem_ty) => {
                 let (src_data, len) = self.hoist_array_data_and_len(src);
                 let esz = elem_ty
-                    .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+                    .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
                     .max(1);
                 writeln!(
                     self.body_ir,
@@ -1370,7 +1370,7 @@ impl LlvmCodegen {
         let sz = self.opts.target.size_ty();
         let esz = owned_val
             .ty
-            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
             .max(1);
         let ptr = self.fresh_tmp();
         writeln!(
@@ -1462,7 +1462,7 @@ impl LlvmCodegen {
         let saved_allocas = std::mem::take(&mut self.entry_allocas);
         let sz = self.opts.target.size_ty();
         let esz = elem_ty
-            .byte_size(self.opts.target, &self.structs, &self.payload_enums)
+            .byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums)
             .max(1);
         let is_nonnull = self.fresh_tmp();
         let clone_lbl = self.fresh_lbl("box_clone_nn");
@@ -2065,7 +2065,37 @@ impl LlvmCodegen {
         }
 
         // Prepare return value BEFORE dropping scope locals
-        let direct_ret = if fctx.ret_by_val {
+        let direct_ret = if let Some(int_ty) = fctx.ret_int_abi_ty {
+            let al = fctx
+                .ret_ty
+                .align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
+                .max(1);
+            if let Some(v) = coerced_val {
+                if v.ty.is_aggregate() && v.reg != "0" && v.reg != "null" {
+                    let loaded = self.fresh_tmp();
+                    writeln!(
+                        self.body_ir,
+                        "  {loaded} = load {int_ty}, ptr {}, align {al}",
+                        v.reg
+                    )
+                    .unwrap();
+                    Some(Val {
+                        reg: loaded,
+                        ty: fctx.ret_ty.clone(),
+                    })
+                } else {
+                    Some(Val {
+                        reg: "0".to_string(),
+                        ty: fctx.ret_ty.clone(),
+                    })
+                }
+            } else {
+                Some(Val {
+                    reg: "0".to_string(),
+                    ty: fctx.ret_ty.clone(),
+                })
+            }
+        } else if fctx.ret_by_val {
             let rlt = fctx.ret_ty.llvm_name(self.opts.target);
             if let Some(v) = coerced_val {
                 if v.ty.is_aggregate() && v.reg != "0" && v.reg != "null" {
@@ -2114,13 +2144,12 @@ impl LlvmCodegen {
 
         fctx.terminated = true;
         if let Some(v) = direct_ret {
-            writeln!(
-                self.body_ir,
-                "  ret {} {}",
-                fctx.ret_ty.llvm_name(self.opts.target),
-                v.reg
-            )
-            .unwrap();
+            let ret_llvm_ty = if let Some(int_ty) = fctx.ret_int_abi_ty {
+                int_ty.to_string()
+            } else {
+                fctx.ret_ty.llvm_name(self.opts.target)
+            };
+            writeln!(self.body_ir, "  ret {ret_llvm_ty} {}", v.reg).unwrap();
         } else {
             writeln!(self.body_ir, "  ret void").unwrap();
         }

@@ -14,9 +14,9 @@ impl LlvmCodegen {
             writeln!(self.body_ir, "  store {lt} zeroinitializer, ptr {dst}").unwrap();
             return;
         }
-        let bytes = ty.byte_size(self.opts.target, &self.structs, &self.payload_enums);
+        let bytes = ty.byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums);
         let al = ty
-            .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+            .llvm_align_of(self.opts.target_spec(), &self.structs, &self.payload_enums)
             .clamp(1, self.opts.target.ptr_bytes());
         let sz = self.opts.target.size_ty();
         if al > 1 {
@@ -43,7 +43,7 @@ impl LlvmCodegen {
         } else {
             let slot = self.fresh_tmp();
             let lt = v.ty.llvm_name(self.opts.target);
-            let al = v.ty.align_of(self.opts.target, &self.structs, &self.payload_enums);
+            let al = v.ty.align_of(self.opts.target_spec(), &self.structs, &self.payload_enums);
             if al > 8 {
                 writeln!(self.entry_allocas, "  {slot} = alloca {lt}, align {al}").unwrap();
                 writeln!(self.body_ir, "  store {lt} {}, ptr {slot}, align {al}", v.reg).unwrap();
@@ -122,7 +122,7 @@ impl LlvmCodegen {
         self.register_nested_result_types(ty);
         let p = self.fresh_tmp();
         let lt = ty.llvm_name(self.opts.target);
-        let al = ty.align_of(self.opts.target, &self.structs, &self.payload_enums);
+        let al = ty.align_of(self.opts.target_spec(), &self.structs, &self.payload_enums);
         if al > 8 {
             writeln!(self.entry_allocas, "  {p} = alloca {lt}, align {al}").unwrap();
         } else {
@@ -185,7 +185,7 @@ impl LlvmCodegen {
     pub(crate) fn alloc_and_init_slot(&mut self, v: &Val) -> LocalSlot {
         let p = self.fresh_tmp();
         let lt = v.ty.llvm_name(self.opts.target);
-        let al = v.ty.align_of(self.opts.target, &self.structs, &self.payload_enums);
+        let al = v.ty.align_of(self.opts.target_spec(), &self.structs, &self.payload_enums);
         if al > 8 {
             writeln!(self.entry_allocas, "  {p} = alloca {lt}, align {al}").unwrap();
         } else {

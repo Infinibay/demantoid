@@ -36,6 +36,9 @@ pub struct VerifyOptions {
     pub run_verifier: bool,
     pub suggest: bool,
     pub audit_specs: bool,
+    /// When true, prove obligations across all loaded non-stdlib project modules
+    /// instead of only the root file.
+    pub all_modules: bool,
     /// Optional `.dm-cache/` directory for sound per-obligation proof caching.
     pub cache_dir: Option<PathBuf>,
 }
@@ -47,6 +50,7 @@ impl Default for VerifyOptions {
             run_verifier: true,
             suggest: false,
             audit_specs: false,
+            all_modules: false,
             cache_dir: None,
         }
     }
@@ -84,7 +88,7 @@ pub fn verify_program(
     let module = audit.module.clone();
 
     let mut lowerer = VirLowerer::new(checked);
-    let vir_mod = lowerer.lower_module(&module)?;
+    let vir_mod = lowerer.lower_module_with_opts(&module, opts.all_modules)?;
     let theorems_generated = vir_mod.obligations.len();
 
     let mut cert = String::new();
@@ -244,7 +248,8 @@ pub fn verify_program(
         }
     }
 
-    let failures = group_and_build_diagnostics(&raw_failures, opts.suggest);
+    let failures =
+        group_and_build_diagnostics(&raw_failures, opts.suggest, &vir_mod.fn_source_files);
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     writeln!(
@@ -389,6 +394,7 @@ fn short_secondary_label(f: &FailedObligation<'_>) -> String {
 fn group_and_build_diagnostics(
     raw_failures: &[FailedObligation<'_>],
     include_suggestions: bool,
+    fn_source_files: &std::collections::HashMap<String, PathBuf>,
 ) -> Vec<Diagnostic> {
     let mut fn_order: Vec<&str> = Vec::new();
     for f in raw_failures {
@@ -403,6 +409,7 @@ fn group_and_build_diagnostics(
             .iter()
             .filter(|f| f.ob.fn_name == fn_name)
             .collect();
+        let start_len = out.len();
 
         if group.len() == 1 {
             let f = group[0];
@@ -412,6 +419,13 @@ fn group_and_build_diagnostics(
                 f.cex_str.as_deref(),
                 include_suggestions,
             ));
+            if let Some(src_path) = fn_source_files.get(fn_name) {
+                for d in &mut out[start_len..] {
+                    if d.file.is_none() {
+                        d.file = Some(src_path.clone());
+                    }
+                }
+            }
             continue;
         }
 
@@ -424,6 +438,13 @@ fn group_and_build_diagnostics(
                     f.cex_str.as_deref(),
                     include_suggestions,
                 ));
+            }
+            if let Some(src_path) = fn_source_files.get(fn_name) {
+                for d in &mut out[start_len..] {
+                    if d.file.is_none() {
+                        d.file = Some(src_path.clone());
+                    }
+                }
             }
             continue;
         }
@@ -487,6 +508,11 @@ fn group_and_build_diagnostics(
         diag = diag.with_help(
             "strengthen the loop condition (e.g. guard against underflow/overflow before mutating loop variables) or update the loop invariant so all loop checks hold together",
         );
+        if let Some(src_path) = fn_source_files.get(fn_name) {
+            if diag.file.is_none() {
+                diag.file = Some(src_path.clone());
+            }
+        }
         out.push(diag);
     }
 

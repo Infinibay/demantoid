@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use demantoid_ast::*;
-use demantoid_opt::TargetArch;
 
 use crate::*;
 use crate::gpu_codegen;
@@ -320,7 +319,7 @@ impl LlvmCodegen {
             "volatile_read_u64" if !args.is_empty() => {
                 let p = self.emit_addr_arg_to_ptr(&args[0].value, fctx);
                 let t = self.fresh_tmp();
-                let align = if self.opts.target == TargetArch::X86 { 4 } else { 8 };
+                let align = self.opts.target_spec().i64_align();
                 writeln!(
                     self.body_ir,
                     "  {t} = load volatile i64, ptr {p}, align {align}"
@@ -404,7 +403,7 @@ impl LlvmCodegen {
                 let p = self.emit_addr_arg_to_ptr(&args[0].value, fctx);
                 let v = self.emit_expr(&args[1].value, fctx);
                 let cv = self.coerce_val(v, &CgTy::U64);
-                let align = if self.opts.target == TargetArch::X86 { 4 } else { 8 };
+                let align = self.opts.target_spec().i64_align();
                 writeln!(
                     self.body_ir,
                     "  store volatile i64 {}, ptr {p}, align {align}",
@@ -461,7 +460,7 @@ impl LlvmCodegen {
                             _ => None,
                         },
                     })
-                    .map(|ct| ct.byte_size(self.opts.target, &self.structs, &self.payload_enums))
+                    .map(|ct| ct.byte_size(self.opts.target_spec(), &self.structs, &self.payload_enums))
                     .unwrap_or(0);
                 Val {
                     reg: sz.to_string(),
@@ -478,11 +477,61 @@ impl LlvmCodegen {
                             _ => None,
                         },
                     })
-                    .map(|ct| ct.align_of(self.opts.target, &self.structs, &self.payload_enums))
+                    .map(|ct| ct.align_of(self.opts.target_spec(), &self.structs, &self.payload_enums))
                     .unwrap_or(1);
                 Val {
                     reg: al.to_string(),
                     ty: CgTy::U64,
+                }
+            }
+            "offset_of" => {
+                let field_name = if type_args.len() >= 2 {
+                    match &type_args[1] {
+                        TypeArg::ConstExpr(e) => match &e.kind {
+                            ExprKind::Symbol(s) | ExprKind::StringLit(s) => Some(s.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                } else {
+                    args.first().and_then(|a| match &a.value.kind {
+                        ExprKind::Symbol(s) | ExprKind::StringLit(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                };
+                let offset = type_args
+                    .first()
+                    .and_then(|ta| match ta {
+                        TypeArg::Type(te) => Some(self.lower_type(te, &fctx.subst)),
+                        _ => None,
+                    })
+                    .and_then(|ct| match ct {
+                        CgTy::Struct(sname) => {
+                            let fname = field_name.as_deref()?;
+                            let layout = self.structs.get(&sname)?;
+                            let idx = layout.fields.iter().position(|(f, _)| f == fname)?;
+                            layout.field_offsets.get(idx).copied()
+                        }
+                        _ => None,
+                    });
+                match offset {
+                    Some(off) => Val {
+                        reg: off.to_string(),
+                        ty: CgTy::U64,
+                    },
+                    None => {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "codegen error: `Mem.offset_of` could not resolve struct field offset",
+                                Span::default(),
+                            )
+                            .with_code("C0002"),
+                        );
+                        Val {
+                            reg: "0".to_string(),
+                            ty: CgTy::U64,
+                        }
+                    }
                 }
             }
             "addr_of" if !args.is_empty() => {

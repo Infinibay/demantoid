@@ -327,12 +327,41 @@ impl<'a> VirLowerer<'a> {
     }
 
     pub fn lower_module(&mut self, module: &str) -> Result<VirModule, Vec<Diagnostic>> {
+        self.lower_module_with_opts(module, false)
+    }
+
+    pub fn lower_module_with_opts(
+        &mut self,
+        module: &str,
+        all_modules: bool,
+    ) -> Result<VirModule, Vec<Diagnostic>> {
         let mut all_entries: Vec<FnEntry<'a>> = Vec::new();
-        for p in &self.checked.imported_programs {
+        let mut entry_is_stdlib: Vec<bool> = Vec::new();
+        let mut fn_source_files: HashMap<String, std::path::PathBuf> = HashMap::new();
+        for (idx, p) in self.checked.imported_programs.iter().enumerate() {
+            let is_std = self
+                .checked
+                .imported_is_stdlib
+                .get(idx)
+                .copied()
+                .unwrap_or(false);
+            let imp_path = self
+                .checked
+                .imported_paths
+                .get(idx)
+                .and_then(|o| o.clone());
+            let before = all_entries.len();
             Self::collect_fn_entries(&p.items, p.module.as_deref(), &mut all_entries);
+            entry_is_stdlib.resize(all_entries.len(), is_std);
+            if let Some(ref path) = imp_path {
+                for entry in &all_entries[before..] {
+                    fn_source_files.insert(entry.full_name.clone(), path.clone());
+                }
+            }
         }
         let local_start = all_entries.len();
         Self::collect_fn_entries(&self.checked.program.items, None, &mut all_entries);
+        entry_is_stdlib.resize(all_entries.len(), false);
 
         // Pass 0: compute the transitive fixed-point closure of methods that mutate `self`
         // (either directly via `@field = ...` / `!` methods, or transitively by calling
@@ -429,13 +458,20 @@ impl<'a> VirLowerer<'a> {
         }
 
         // Pass 2: collect all proof obligations for local verified/total/spec functions with bodies
+        // (or across all loaded non-stdlib project modules when `all_modules` is true).
         let mut obligations = Vec::new();
         let mut spec_profiles = Vec::new();
         let mut call_graph: HashMap<String, Vec<(String, Span)>> = HashMap::new();
         let mut checked_in_graph: HashSet<String> = HashSet::new();
         let mut diagnostics = Vec::new();
 
-        for entry in &all_entries[local_start..] {
+        for (entry_idx, entry) in all_entries.iter().enumerate() {
+            if !all_modules && entry_idx < local_start {
+                continue;
+            }
+            if all_modules && entry_idx < local_start && entry_is_stdlib[entry_idx] {
+                continue;
+            }
             let f = entry.decl;
             let is_checked_fn =
                 (f.modifiers.is_verified || f.modifiers.is_total || f.modifiers.is_spec)
@@ -445,7 +481,19 @@ impl<'a> VirLowerer<'a> {
                 let callees_res =
                     self.collect_fn_obligations(entry, &mut obligations, &mut spec_profiles);
                 self.in_spec_fn.set(prev_spec);
-                let mut callees = callees_res?;
+                let mut callees = match callees_res {
+                    Ok(c) => c,
+                    Err(mut errs) => {
+                        if let Some(src_path) = fn_source_files.get(&entry.full_name) {
+                            for d in &mut errs {
+                                if d.file.is_none() {
+                                    d.file = Some(src_path.clone());
+                                }
+                            }
+                        }
+                        return Err(errs);
+                    }
+                };
                 // Also record calls to unverified local helpers so mutual recursion
                 // `verified f -> unverified g -> verified f` is caught even with `ensures true`!
                 if let Some(body) = &f.body {
@@ -481,38 +529,42 @@ impl<'a> VirLowerer<'a> {
             for (callee, span) in callees {
                 if callee == fn_name {
                     if !has_decreases {
-                        diagnostics.push(
-                            Diagnostic::new(
-                                format!(
-                                    "recursive verified/total/spec function `{fn_name}` requires a `decreases` termination measure"
-                                ),
-                                *span,
-                            )
-                            .with_code("V0011")
-                            .with_label(format!(
-                                "recursive call to `{fn_name}` without a `decreases` clause"
-                            ))
-                            .with_help(format!(
-                                "add `decreases <expr>` to `{fn_name}` (e.g. `decreases n`) where `<expr>` stays >= 0 and strictly decreases on each recursive call"
-                            )),
-                        );
-                    }
-                } else if can_reach(&call_graph, callee, fn_name, &mut HashSet::new()) {
-                    diagnostics.push(
-                        Diagnostic::new(
+                        let mut diag = Diagnostic::new(
                             format!(
-                                "mutually recursive verified/total/spec cycle between `{fn_name}` and `{callee}` lacks a termination proof"
+                                "recursive verified/total/spec function `{fn_name}` requires a `decreases` termination measure"
                             ),
                             *span,
                         )
-                        .with_code("V0012")
+                        .with_code("V0011")
                         .with_label(format!(
-                            "mutual recursion cycle `{fn_name}` -> `{callee}` -> `{fn_name}`"
+                            "recursive call to `{fn_name}` without a `decreases` clause"
                         ))
-                        .with_help(
-                            "refactor the mutual recursion into a single self-recursive function with a `decreases` measure, or into a `while` loop with `invariant` and `decreases`",
+                        .with_help(format!(
+                            "add `decreases <expr>` to `{fn_name}` (e.g. `decreases n`) where `<expr>` stays >= 0 and strictly decreases on each recursive call"
+                        ));
+                        if let Some(src_path) = fn_source_files.get(fn_name) {
+                            diag.file = Some(src_path.clone());
+                        }
+                        diagnostics.push(diag);
+                    }
+                } else if can_reach(&call_graph, callee, fn_name, &mut HashSet::new()) {
+                    let mut diag = Diagnostic::new(
+                        format!(
+                            "mutually recursive verified/total/spec cycle between `{fn_name}` and `{callee}` lacks a termination proof"
                         ),
+                        *span,
+                    )
+                    .with_code("V0012")
+                    .with_label(format!(
+                        "mutual recursion cycle `{fn_name}` -> `{callee}` -> `{fn_name}`"
+                    ))
+                    .with_help(
+                        "refactor the mutual recursion into a single self-recursive function with a `decreases` measure, or into a `while` loop with `invariant` and `decreases`",
                     );
+                    if let Some(src_path) = fn_source_files.get(fn_name) {
+                        diag.file = Some(src_path.clone());
+                    }
+                    diagnostics.push(diag);
                 }
             }
         }
@@ -526,6 +578,7 @@ impl<'a> VirLowerer<'a> {
             functions: self.fn_summaries.clone(),
             obligations,
             spec_profiles,
+            fn_source_files,
         })
     }
 

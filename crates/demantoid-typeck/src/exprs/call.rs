@@ -29,6 +29,16 @@ impl Checker {
         {
             return res;
         }
+        if let Some(res) =
+            self.try_check_ffi_fn_addr(callee, type_args, args, block, span, env)
+        {
+            return res;
+        }
+        if let Some(res) =
+            self.try_check_mem_offset_of(callee, type_args, args, block, span, env)
+        {
+            return res;
+        }
         // MVS Rule 3: Exclusive mutability — check no two `mut` args alias the same root
         // (variable or `@field`), no root is both `mut` and borrowed/taken in the same call,
         // and no method receiver aliases a `mut`/`take` argument.
@@ -2054,14 +2064,20 @@ impl Checker {
         let ExprKind::Ident(bname) = &base.kind else {
             return None;
         };
-        if bname != "Ffi" || field != "call" || env.contains_key("Ffi") {
+        if bname != "Ffi"
+            || !matches!(field.as_str(), "call" | "call_stdcall" | "call_system")
+            || env.contains_key("Ffi")
+        {
             return None;
         }
+        let call_name = format!("Ffi.{field}");
 
         if !ctx.in_trusted {
             self.errors.push(
                 Diagnostic::new(
-                    "indirect C FFI call `Ffi.call` requires a `trusted(reason: \"...\")` block or `trusted def`",
+                    format!(
+                        "indirect C FFI call `{call_name}` requires a `trusted(reason: \"...\")` block or `trusted def`"
+                    ),
                     span,
                 )
                 .with_code("F0001")
@@ -2074,9 +2090,9 @@ impl Checker {
 
         if block.is_some() {
             self.errors.push(
-                Diagnostic::new("`Ffi.call` does not accept a trailing block", span)
+                Diagnostic::new(format!("`{call_name}` does not accept a trailing block"), span)
                     .with_code("T0004")
-                    .with_label("unexpected block on `Ffi.call`"),
+                    .with_label(format!("unexpected block on `{call_name}`")),
             );
         }
 
@@ -2084,7 +2100,7 @@ impl Checker {
             self.errors.push(
                 Diagnostic::new(
                     format!(
-                        "`Ffi.call` requires exactly 1 return type argument (`Ffi.call[Ret](fp, ...)`), found {}",
+                        "`{call_name}` requires exactly 1 return type argument (`{call_name}[Ret](fp, ...)`), found {}",
                         type_args.len()
                     ),
                     span,
@@ -2092,7 +2108,7 @@ impl Checker {
                 .with_code("T0004")
                 .with_label("specify the C return type in `[...]`")
                 .with_help(
-                    "example: `Ffi.call[UInt32](fn_ptr, arg0, arg1)` or `Ffi.call[Unit](fn_ptr)`",
+                    format!("example: `{call_name}[UInt32](fn_ptr, arg0, arg1)` or `{call_name}[Unit](fn_ptr)`"),
                 ),
             );
             Ty::Unknown
@@ -2105,7 +2121,7 @@ impl Checker {
                         self.errors.push(
                             Diagnostic::new(
                                 format!(
-                                    "`Ffi.call` return type `{rs}` is not a valid C-ABI scalar or `Unit`"
+                                    "`{call_name}` return type `{rs}` is not a valid C-ABI scalar or `Unit`"
                                 ),
                                 span,
                             )
@@ -2121,7 +2137,7 @@ impl Checker {
                 TypeArg::ConstExpr(_) => {
                     self.errors.push(
                         Diagnostic::new(
-                            "`Ffi.call` expects a return type argument, not a constant expression",
+                            format!("`{call_name}` expects a return type argument, not a constant expression"),
                             span,
                         )
                         .with_code("T0004")
@@ -2135,13 +2151,13 @@ impl Checker {
         if args.is_empty() {
             self.errors.push(
                 Diagnostic::new(
-                    "`Ffi.call` requires at least 1 argument: the `RawPtr` C function pointer",
+                    format!("`{call_name}` requires at least 1 argument: the `RawPtr` C function pointer"),
                     span,
                 )
                 .with_code("T0004")
                 .with_label("missing function pointer argument")
                 .with_help(
-                    "pass a `RawPtr` from `dlsym` / vtable as the first argument: `Ffi.call[Ret](fp, ...)`",
+                    format!("pass a `RawPtr` from `dlsym` / vtable as the first argument: `{call_name}[Ret](fp, ...)`"),
                 ),
             );
             return Some((ret_ty, Origin::StaticLit));
@@ -2150,7 +2166,7 @@ impl Checker {
         for (i, arg) in args.iter().enumerate() {
             if arg.name.is_some() {
                 self.errors.push(
-                    Diagnostic::new("`Ffi.call` only accepts positional arguments", arg.span)
+                    Diagnostic::new(format!("`{call_name}` only accepts positional arguments"), arg.span)
                         .with_code("T0004")
                         .with_label("unexpected named argument in C ABI call"),
                 );
@@ -2162,13 +2178,13 @@ impl Checker {
                     self.errors.push(
                         Diagnostic::new(
                             format!(
-                                "first argument to `Ffi.call` must be a `RawPtr` function pointer, found `{as_s}`"
+                                "first argument to `{call_name}` must be a `RawPtr` function pointer, found `{as_s}`"
                             ),
                             arg.span,
                         )
                         .with_code("T0001")
                         .with_label(format!("expected `RawPtr`, found `{as_s}`"))
-                        .with_help("obtain a function pointer via `dlsym` or `ffi.u64_to_ptr(...)`"),
+                        .with_help("obtain a function pointer via `Ffi.fn_addr(...)`, `dlsym`, or `ffi.u64_to_ptr(...)`"),
                     );
                 }
             } else if !Self::is_c_abi_scalar(&aty) {
@@ -2176,7 +2192,7 @@ impl Checker {
                 self.errors.push(
                     Diagnostic::new(
                         format!(
-                            "argument {i} of `Ffi.call` has non-C-ABI type `{as_s}`"
+                            "argument {i} of `{call_name}` has non-C-ABI type `{as_s}`"
                         ),
                         arg.span,
                     )
@@ -2190,6 +2206,244 @@ impl Checker {
         }
 
         Some((ret_ty, Origin::StaticLit))
+    }
+
+    fn try_check_ffi_fn_addr(
+        &mut self,
+        callee: &Expr,
+        type_args: &[TypeArg],
+        args: &[Arg],
+        block: &Option<Block>,
+        span: Span,
+        env: &mut HashMap<String, VarInfo>,
+    ) -> Option<(Ty, Origin)> {
+        let ExprKind::FieldAccess {
+            base,
+            field,
+            safe_nav: false,
+        } = &callee.kind
+        else {
+            return None;
+        };
+        let ExprKind::Ident(bname) = &base.kind else {
+            return None;
+        };
+        if bname != "Ffi" || field != "fn_addr" || env.contains_key("Ffi") {
+            return None;
+        }
+        if block.is_some() {
+            self.errors.push(
+                Diagnostic::new("`Ffi.fn_addr` does not accept a trailing block", span)
+                    .with_code("T0004")
+                    .with_label("unexpected block on `Ffi.fn_addr`"),
+            );
+        }
+        if !type_args.is_empty() {
+            self.errors.push(
+                Diagnostic::new("`Ffi.fn_addr` does not take type arguments", span)
+                    .with_code("T0004")
+                    .with_label("unexpected type arguments on `Ffi.fn_addr`"),
+            );
+        }
+        if args.len() != 1 || args[0].name.is_some() {
+            self.errors.push(
+                Diagnostic::new(
+                    format!(
+                        "`Ffi.fn_addr` requires exactly 1 positional function name argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                )
+                .with_code("T0004")
+                .with_label("expected a single function identifier, e.g. `Ffi.fn_addr(my_callback)`"),
+            );
+            return Some((Ty::RawPtr, Origin::StaticLit));
+        }
+
+        let target = &args[0].value;
+        match &target.kind {
+            ExprKind::Ident(fname) => {
+                let is_known_fn = self.functions.contains_key(fname)
+                    || self.module_pub_fns.keys().any(|(_, f)| f == fname)
+                    || env
+                        .get(fname)
+                        .is_some_and(|v| matches!(v.ty.base_ty(), Ty::Fn { .. } | Ty::RawPtr));
+                if !is_known_fn {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("`Ffi.fn_addr`: unknown function `{fname}`"),
+                            target.span,
+                        )
+                        .with_code("T0003")
+                        .with_label(format!("no function named `{fname}` in scope"))
+                        .with_help("pass a free function or module-qualified function such as `Ffi.fn_addr(my_fn)` or `Ffi.fn_addr(mod.my_fn)`"),
+                    );
+                }
+            }
+            ExprKind::FieldAccess {
+                base: mbase,
+                field: fname,
+                safe_nav: false,
+            }
+            | ExprKind::Path {
+                base: mbase,
+                member: fname,
+            } => {
+                let mut found = false;
+                if let ExprKind::Ident(mname) = &mbase.kind {
+                    let resolved_mod = self
+                        .import_aliases
+                        .get(mname)
+                        .cloned()
+                        .unwrap_or_else(|| mname.clone());
+                    if self.module_pub_fns.contains_key(&(resolved_mod, fname.clone()))
+                        || self.module_pub_fns.contains_key(&(mname.clone(), fname.clone()))
+                    {
+                        found = true;
+                    }
+                }
+                if !found {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("`Ffi.fn_addr`: unknown module function `{fname}`"),
+                            target.span,
+                        )
+                        .with_code("T0003")
+                        .with_label(format!("could not resolve `{fname}` as a public function")),
+                    );
+                }
+            }
+            _ => {
+                self.errors.push(
+                    Diagnostic::new(
+                        "`Ffi.fn_addr` expects a function name (`Ffi.fn_addr(my_fn)` or `Ffi.fn_addr(mod.my_fn)`)",
+                        target.span,
+                    )
+                    .with_code("T0004")
+                    .with_label("expected a function identifier"),
+                );
+            }
+        }
+
+        Some((Ty::RawPtr, Origin::StaticLit))
+    }
+
+    fn try_check_mem_offset_of(
+        &mut self,
+        callee: &Expr,
+        type_args: &[TypeArg],
+        args: &[Arg],
+        block: &Option<Block>,
+        span: Span,
+        env: &HashMap<String, VarInfo>,
+    ) -> Option<(Ty, Origin)> {
+        let ExprKind::FieldAccess {
+            base,
+            field,
+            safe_nav: false,
+        } = &callee.kind
+        else {
+            return None;
+        };
+        let ExprKind::Ident(bname) = &base.kind else {
+            return None;
+        };
+        if bname != "Mem" || field != "offset_of" || env.contains_key("Mem") {
+            return None;
+        }
+        if block.is_some() {
+            self.errors.push(
+                Diagnostic::new("`Mem.offset_of` does not accept a trailing block", span)
+                    .with_code("T0004")
+                    .with_label("unexpected block on `Mem.offset_of`"),
+            );
+        }
+
+        let target_ty = match type_args.first() {
+            Some(TypeArg::Type(te)) => self.resolve_type(te),
+            _ => {
+                self.errors.push(
+                    Diagnostic::new(
+                        "`Mem.offset_of` requires a struct type argument (`Mem.offset_of[MyStruct, :field]()` or `Mem.offset_of[MyStruct](\"field\")`)",
+                        span,
+                    )
+                    .with_code("T0004")
+                    .with_label("missing struct type argument"),
+                );
+                return Some((Ty::UInt64, Origin::StaticLit));
+            }
+        };
+
+        let field_name: Option<(String, Span)> = if type_args.len() == 2 && args.is_empty() {
+            match &type_args[1] {
+                TypeArg::ConstExpr(e) => match &e.kind {
+                    ExprKind::Symbol(s) | ExprKind::StringLit(s) => Some((s.clone(), e.span)),
+                    _ => None,
+                },
+                TypeArg::Type(_) => None,
+            }
+        } else if type_args.len() == 1 && args.len() == 1 && args[0].name.is_none() {
+            match &args[0].value.kind {
+                ExprKind::Symbol(s) | ExprKind::StringLit(s) => {
+                    Some((s.clone(), args[0].value.span))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let Some((fname, fspan)) = field_name else {
+            self.errors.push(
+                Diagnostic::new(
+                    "`Mem.offset_of` requires a compile-time field symbol or string literal (`Mem.offset_of[T, :field]()` or `Mem.offset_of[T](\"field\")`)",
+                    span,
+                )
+                .with_code("T0004")
+                .with_label("expected `:field` or `\"field\"`"),
+            );
+            return Some((Ty::UInt64, Origin::StaticLit));
+        };
+
+        match target_ty.base_ty() {
+            Ty::Struct { name, .. } => {
+                if let Some(sinfo) = self.structs.get(name) {
+                    if !sinfo.field_map.contains_key(&fname) {
+                        self.errors.push(
+                            Diagnostic::new(
+                                format!("`Mem.offset_of`: struct `{name}` has no field `{fname}`"),
+                                fspan,
+                            )
+                            .with_code("T0003")
+                            .with_label(format!("unknown field `{fname}` on struct `{name}`")),
+                        );
+                    }
+                } else {
+                    self.errors.push(
+                        Diagnostic::new(
+                            format!("`Mem.offset_of`: unknown struct type `{name}`"),
+                            span,
+                        )
+                        .with_code("T0003")
+                        .with_label(format!("unknown struct `{name}`")),
+                    );
+                }
+            }
+            Ty::Unknown | Ty::TypeParam(_) => {}
+            other => {
+                let oname = other.display_name();
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("`Mem.offset_of` requires a concrete struct type, found `{oname}`"),
+                        span,
+                    )
+                    .with_code("T0001")
+                    .with_label(format!("`{oname}` is not a struct")),
+                );
+            }
+        }
+
+        Some((Ty::UInt64, Origin::StaticLit))
     }
 
     pub(crate) fn builtin_sig(name: &str, params: Vec<(&str, Ty)>, ret: Ty) -> FnSig {

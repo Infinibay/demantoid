@@ -48,14 +48,15 @@ impl LlvmCodegen {
         repr_c: bool,
         packed: bool,
     ) -> StructLayout {
+        let spec = self.opts.target_spec();
         let mut order: Vec<usize> = (0..fields.len()).collect();
         if !repr_c && !packed {
             order.sort_by_key(|&idx| {
                 let t = &fields[idx].1;
                 let a = t
-                    .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .align_of(spec, &self.structs, &self.payload_enums)
                     .max(1);
-                let s = t.slot_size(self.opts.target, &self.structs, &self.payload_enums);
+                let s = t.slot_size(spec, &self.structs, &self.payload_enums);
                 (std::cmp::Reverse(a), std::cmp::Reverse(s), idx)
             });
         }
@@ -63,24 +64,27 @@ impl LlvmCodegen {
         let mut max_align = if packed { 1 } else { explicit_align.unwrap_or(1).max(1) };
         let mut llvm_fields = Vec::new();
         let mut llvm_field_indices = vec![0usize; fields.len()];
+        let mut field_offsets = vec![0usize; fields.len()];
         let mut llvm_offset = 0usize;
         let mut max_llvm_align = 1usize;
         for &orig_idx in &order {
             let (_, t) = &fields[orig_idx];
-            let s = t.slot_size(self.opts.target, &self.structs, &self.payload_enums);
+            let s = t.slot_size(spec, &self.structs, &self.payload_enums);
             if packed {
+                field_offsets[orig_idx] = offset;
                 llvm_field_indices[orig_idx] = llvm_fields.len();
                 llvm_fields.push(t.llvm_slot_name(self.opts.target));
                 llvm_offset += s;
                 offset += s;
             } else {
                 let a = t
-                    .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .align_of(spec, &self.structs, &self.payload_enums)
                     .max(1);
                 let la = t
-                    .llvm_align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .llvm_align_of(spec, &self.structs, &self.payload_enums)
                     .max(1);
                 offset = (offset + a - 1) & !(a - 1);
+                field_offsets[orig_idx] = offset;
                 let natural_off = (llvm_offset + la - 1) & !(la - 1);
                 if natural_off < offset {
                     let pad = offset - llvm_offset;
@@ -119,6 +123,7 @@ impl LlvmCodegen {
         }
         StructLayout {
             fields,
+            field_offsets,
             llvm_fields,
             llvm_field_indices,
             llvm_align: max_llvm_align,
@@ -159,10 +164,11 @@ impl LlvmCodegen {
                 );
                 continue;
             }
+            let spec = self.opts.target_spec();
             let mut variant_align = 1usize;
             for fty in ftys {
                 let fa = fty
-                    .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .align_of(spec, &self.structs, &self.payload_enums)
                     .max(1);
                 variant_align = variant_align.max(fa);
             }
@@ -171,9 +177,9 @@ impl LlvmCodegen {
             let mut field_offsets = Vec::with_capacity(ftys.len());
             for fty in ftys {
                 let fa = fty
-                    .align_of(self.opts.target, &self.structs, &self.payload_enums)
+                    .align_of(spec, &self.structs, &self.payload_enums)
                     .max(1);
-                let fs = fty.slot_size(self.opts.target, &self.structs, &self.payload_enums);
+                let fs = fty.slot_size(spec, &self.structs, &self.payload_enums);
                 off = (off + fa - 1) & !(fa - 1);
                 field_offsets.push(off);
                 off += fs;
@@ -196,7 +202,7 @@ impl LlvmCodegen {
         let total_size = ((max_end + total_align - 1) & !(total_align - 1)).max(total_align);
         let (unit_ty, unit_bytes, llvm_align) = if total_align >= 16 {
             ("i128", 16usize, 16usize)
-        } else if total_align >= 8 && self.opts.target != TargetArch::X86 {
+        } else if total_align >= 8 && self.opts.target_spec().i64_align() >= 8 {
             ("i64", 8usize, 8usize)
         } else if total_align >= 4 {
             ("i32", 4usize, 4usize)
@@ -240,6 +246,7 @@ impl LlvmCodegen {
             mangled.clone(),
             StructLayout {
                 fields: Vec::new(),
+                field_offsets: Vec::new(),
                 llvm_fields: vec!["i8".to_string()],
                 llvm_field_indices: Vec::new(),
                 llvm_align: 1,
@@ -822,6 +829,11 @@ impl LlvmCodegen {
         let analysis_key = owner
             .map(|o| format!("{o}::{}", f.name))
             .unwrap_or_else(|| f.name.clone());
+        let calling_conv = attr_calling_conv(&f.attrs).unwrap_or(CallingConv::C);
+        let is_c_abi = f
+            .attrs
+            .iter()
+            .any(|a| matches!(a.name.as_str(), "export" | "extern_c"));
         FnMeta {
             llvm_name,
             analysis_key,
@@ -830,6 +842,8 @@ impl LlvmCodegen {
             ret,
             is_method_of: owner.map(|s| s.to_string()),
             is_async: f.modifiers.is_async,
+            calling_conv,
+            is_c_abi,
         }
     }
 

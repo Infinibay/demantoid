@@ -8,6 +8,7 @@ fn empty_module() -> VirModule {
         functions: HashMap::new(),
         obligations: Vec::new(),
         spec_profiles: Vec::new(),
+        fn_source_files: HashMap::new(),
     }
 }
 
