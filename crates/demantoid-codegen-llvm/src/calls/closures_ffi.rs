@@ -93,6 +93,7 @@ impl LlvmCodegen {
             stack_promoted_arrays: HashMap::new(),
             active_stack_promoted_arrays: HashSet::new(),
             container_alloc_hints: HashMap::new(),
+            mut_params: HashSet::new(),
         };
 
         for (pname, pty) in params.iter().zip(param_cgtys.iter()) {
@@ -1010,6 +1011,7 @@ impl LlvmCodegen {
             stack_promoted_arrays: HashMap::new(),
             active_stack_promoted_arrays: HashSet::new(),
             container_alloc_hints: HashMap::new(),
+            mut_params: HashSet::new(),
         };
 
         let tramp_self_ptr = if has_self {

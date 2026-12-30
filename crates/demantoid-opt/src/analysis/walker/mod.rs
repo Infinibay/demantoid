@@ -983,18 +983,34 @@ impl<'a> FnWalker<'a> {
             ExprKind::Unary { op, expr } => {
                 if matches!(op, UnaryOp::Mut | UnaryOp::Take) {
                     if let Some(root) = expr_root_ident(expr) {
+                        if root == "self" {
+                            self.uses_self = true;
+                            self.purity = Purity::Impure;
+                        }
                         if self.param_names.contains(root) {
                             self.all_mutated_params.insert(root.to_string());
+                            if self.mut_param_idx_by_name.contains_key(root)
+                                || self.borrow_params.contains(root)
+                                || matches!(
+                                    expr.kind,
+                                    ExprKind::FieldRef(_)
+                                        | ExprKind::FieldAccess { .. }
+                                        | ExprKind::Index { .. }
+                                )
+                            {
+                                self.purity = Purity::Impure;
+                            }
                         }
                         if self.borrow_params.contains(root) {
                             self.mutated_params.insert(root.to_string());
                         }
-                    }
-                    if matches!(op, UnaryOp::Mut) {
-                        if let ExprKind::FieldRef(_) = &expr.kind {
-                            self.uses_self = true;
-                            self.purity = Purity::Impure;
-                        }
+                    } else if matches!(
+                        expr.kind,
+                        ExprKind::FieldRef(_)
+                            | ExprKind::FieldAccess { .. }
+                            | ExprKind::Index { .. }
+                    ) {
+                        self.purity = Purity::Impure;
                     }
                 } else if matches!(op, UnaryOp::Neg) {
                     let ety = self.infer_expr_ty(expr);

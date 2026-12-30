@@ -221,6 +221,7 @@ impl LlvmCodegen {
             stack_promoted_arrays: HashMap::new(),
             active_stack_promoted_arrays: HashSet::new(),
             container_alloc_hints: HashMap::new(),
+            mut_params: HashSet::new(),
                 };
                 let mut arm_val = Val {
                     reg: "0".to_string(),

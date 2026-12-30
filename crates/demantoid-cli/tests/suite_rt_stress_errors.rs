@@ -3349,3 +3349,142 @@ end
     );
     assert_eq!(out, "MT_HEAP_OK:3240");
 }
+
+#[test]
+fn stress_take_field_reassign_nested_array_dm_alloc_debug_o0_and_o3_lto_full() {
+    // Regression for `out = take @field; @field = Pending.empty; out` UAF/double-free
+    // under DM_ALLOC_DEBUG=1 across both `dm run` (-O0) and `dm build -O3 --lto full`,
+    // including `Locked[T].lock!` guard `take inner; inner = Pending.empty`.
+    let root = repo_root();
+    let dm = dm_bin();
+    let tmp = TempDirGuard::new("take_field_repro");
+    let src_path = tmp.path().join("repro_take_field.dm");
+    fs::write(
+        &src_path,
+        r##"module ReproTakeField
+
+import std.sync.mutex
+
+struct Seg
+  off: UInt64
+end
+
+struct Pending
+  active: Bool
+  segs: Array[Seg]
+end
+
+impl Pending
+  pub def empty -> Pending
+    Pending.new(active: false, segs: Array[Seg].new)
+  end
+end
+
+struct Holder
+  p: Pending
+end
+
+impl Holder
+  pub def set_p!(off: UInt64)
+    mut segs = Array[Seg].new
+    segs.push!(Seg.new(off: off))
+    segs.push!(Seg.new(off: off + 1_u64))
+    @p = Pending.new(active: true, segs: take segs)
+  end
+
+  pub def take_p! -> Pending
+    out = take @p
+    @p = Pending.empty
+    out
+  end
+end
+
+def main -> Int64
+  mut h = Holder.new(p: Pending.empty)
+  mut sum = 0_u64
+  mut i = 0_u64
+  while i < 200_u64
+    h.set_p!(42_u64 + i)
+    got = h.take_p!
+    assert got.active && got.segs.size == 2_u64
+    assert got.segs[0].off == 42_u64 + i
+    assert got.segs[1].off == 43_u64 + i
+    assert !h.p.active && h.p.segs.size == 0_u64
+    sum += got.segs[0].off
+    i += 1_u64
+  end
+
+  # Also verify `take` inside `Locked[Pending].lock!` guard followed by reassignment
+  mut s0 = Array[Seg].new
+  s0.push!(Seg.new(off: 42_u64))
+  locked = Locked[Pending].new(Pending.new(active: true, segs: take s0))
+  taken_locked = locked.lock! do |mut inner|
+    out = take inner
+    inner = Pending.empty
+    out
+  end
+  assert taken_locked.active && taken_locked.segs.size == 1_u64 && taken_locked.segs[0].off == 42_u64
+
+  puts "REPRO_TAKE_FIELD_OK:#{sum}:#{taken_locked.segs[0].off}"
+  0
+end
+"##,
+    )
+    .unwrap();
+
+    // 1. `dm run` (-O0) with DM_ALLOC_DEBUG=1
+    let run_o0 = Command::new(&dm)
+        .current_dir(&root)
+        .env("DM_ALLOC_DEBUG", "1")
+        .args(["run", src_path.to_str().unwrap()])
+        .output()
+        .expect("dm run repro_take_field.dm");
+    assert!(
+        run_o0.status.success(),
+        "dm run (-O0) failed under DM_ALLOC_DEBUG=1:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_o0.stdout),
+        String::from_utf8_lossy(&run_o0.stderr)
+    );
+    // sum_{i=0..199} (42 + i) = 200*42 + 199*200/2 = 8400 + 19900 = 28300
+    assert_eq!(
+        String::from_utf8_lossy(&run_o0.stdout).trim(),
+        "REPRO_TAKE_FIELD_OK:28300:42"
+    );
+
+    // 2. `dm build -O3 --lto full` + run with DM_ALLOC_DEBUG=1
+    let bin_o3 = tmp.path().join("repro_take_field_o3");
+    let build_o3 = Command::new(&dm)
+        .current_dir(&root)
+        .args([
+            "build",
+            "-O3",
+            "--lto",
+            "full",
+            "-o",
+            bin_o3.to_str().unwrap(),
+            src_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("dm build -O3 --lto full");
+    assert!(
+        build_o3.status.success(),
+        "dm build -O3 --lto full failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build_o3.stdout),
+        String::from_utf8_lossy(&build_o3.stderr)
+    );
+    let run_o3 = Command::new(&bin_o3)
+        .env("DM_ALLOC_DEBUG", "1")
+        .output()
+        .expect("execute -O3 --lto full binary");
+    assert!(
+        run_o3.status.success(),
+        "-O3 --lto full binary failed under DM_ALLOC_DEBUG=1:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_o3.stdout),
+        String::from_utf8_lossy(&run_o3.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_o3.stdout).trim(),
+        "REPRO_TAKE_FIELD_OK:28300:42"
+    );
+}
+

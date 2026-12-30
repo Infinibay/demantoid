@@ -3086,6 +3086,7 @@ impl LlvmCodegen {
             stack_promoted_arrays: HashMap::new(),
             active_stack_promoted_arrays: HashSet::new(),
             container_alloc_hints: HashMap::new(),
+            mut_params: HashSet::new(),
         };
 
         let local_idx_ptr = self.fresh_tmp();

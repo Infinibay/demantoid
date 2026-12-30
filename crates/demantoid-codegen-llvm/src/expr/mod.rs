@@ -877,11 +877,7 @@ impl LlvmCodegen {
                         ty: CgTy::I1,
                     }
                 }
-                UnaryOp::Take => {
-                    let v = self.emit_expr(inner, fctx);
-                    self.mark_expr_escaped(inner, fctx);
-                    v
-                }
+                UnaryOp::Take => self.emit_take_expr(inner, fctx),
                 UnaryOp::Mut => self.emit_expr(inner, fctx),
                 UnaryOp::Try => self.emit_try_expr(inner, fctx),
             },

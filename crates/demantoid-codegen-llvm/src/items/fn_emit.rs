@@ -500,6 +500,7 @@ impl LlvmCodegen {
             stack_promoted_arrays: HashMap::new(),
             active_stack_promoted_arrays: HashSet::new(),
             container_alloc_hints: HashMap::new(),
+            mut_params: HashSet::new(),
         };
 
         if !matches!(ret_val.ty, CgTy::Void) {
@@ -1184,6 +1185,7 @@ impl LlvmCodegen {
             stack_promoted_arrays,
             active_stack_promoted_arrays: HashSet::new(),
             container_alloc_hints,
+            mut_params: HashSet::new(),
         };
 
         // Configure DME runtime allocator profile at `main` entry when a non-default profile is chosen.
@@ -1223,6 +1225,8 @@ impl LlvmCodegen {
                 };
                 if *mode == ParamMode::Take {
                     self.register_owned_local(pname, &slot, &mut fctx);
+                } else if *mode == ParamMode::Mut {
+                    fctx.mut_params.insert(pname.clone());
                 }
                 fctx.locals.insert(pname.clone(), slot);
             } else {

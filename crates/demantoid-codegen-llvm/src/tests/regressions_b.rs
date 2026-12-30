@@ -2358,6 +2358,262 @@ end
     );
 }
 
+#[test]
+fn take_field_and_place_neutralize_no_double_free_o0_and_o3() {
+    // Regression for `out = take @field; @field = fresh; out` UAF / double-free:
+    // taking ownership out of a mutable place (`@field`, `obj.field`, `arr[i]`,
+    // `mut` param) MUST move into a temporary and neutralize the source slot so
+    // neither an immediate reassignment drop nor the owner's destructor frees
+    // the moved-out heap buffer.
+    let src = r##"module TakeFieldNoDoubleFree
+
+struct Seg
+  off: UInt64
+end
+
+struct Pending
+  active: Bool
+  segs: Array[Seg]
+end
+
+impl Pending
+  pub def empty -> Pending
+    Pending.new(active: false, segs: Array[Seg].new)
+  end
+end
+
+enum Packet = Empty | Data(Array[Seg], String)
+
+struct Holder
+  p: Pending
+  q: Pending
+  items: Array[Pending]
+  label: String
+  opt: Option[Pending]
+  res_ok: Result[Pending, String]
+  res_err: Result[Pending, String]
+  pkt: Packet
+  boxed: Box[Pending]
+end
+
+impl Holder
+  pub def new_populated -> Holder
+    mut s1 = Array[Seg].new
+    s1.push!(Seg.new(off: 42_u64))
+    mut s2 = Array[Seg].new
+    s2.push!(Seg.new(off: 99_u64))
+    mut s3 = Array[Seg].new
+    s3.push!(Seg.new(off: 77_u64))
+    mut s4 = Array[Seg].new
+    s4.push!(Seg.new(off: 123_u64))
+    mut s5 = Array[Seg].new
+    s5.push!(Seg.new(off: 456_u64))
+    mut s6 = Array[Seg].new
+    s6.push!(Seg.new(off: 789_u64))
+    mut s7 = Array[Seg].new
+    s7.push!(Seg.new(off: 321_u64))
+    mut items = Array[Pending].new
+    items.push!(Pending.new(active: true, segs: take s3))
+    Holder.new(
+      p: Pending.new(active: true, segs: take s1),
+      q: Pending.new(active: true, segs: take s2),
+      items: take items,
+      label: "heap_allocated_long_string_payload_for_take_test".to_string,
+      opt: Some(Pending.new(active: true, segs: take s4)),
+      res_ok: Ok(Pending.new(active: true, segs: take s5)),
+      res_err: Err("heap_allocated_error_string_for_take_result_test".to_string),
+      pkt: Packet::Data(take s6, "heap_allocated_enum_string_payload_for_take_test".to_string),
+      boxed: Box.new(Pending.new(active: true, segs: take s7))
+    )
+  end
+
+  pub def take_p! -> Pending
+    out = take @p
+    @p = Pending.empty
+    out
+  end
+
+  pub def take_p_no_reassign! -> Pending
+    out = take @p
+    out
+  end
+
+  pub def swap_pq!
+    tmp = take @p
+    @p = take @q
+    @q = take tmp
+  end
+
+  pub def take_item0! -> Pending
+    out = take @items[0]
+    @items[0] = Pending.empty
+    out
+  end
+
+  pub def take_label! -> String
+    out = take @label
+    @label = "fresh_heap_allocated_replacement_string_payload".to_string
+    out
+  end
+
+  pub def take_opt! -> Option[Pending]
+    out = take @opt
+    @opt = None
+    out
+  end
+
+  pub def take_res_ok! -> Result[Pending, String]
+    out = take @res_ok
+    @res_ok = Err("replaced_err".to_string)
+    out
+  end
+
+  pub def take_res_err! -> Result[Pending, String]
+    out = take @res_err
+    @res_err = Ok(Pending.empty)
+    out
+  end
+
+  pub def take_pkt! -> Packet
+    out = take @pkt
+    @pkt = Packet::Empty
+    out
+  end
+
+  pub def take_boxed! -> Box[Pending]
+    out = take @boxed
+    @boxed = Box.new(Pending.empty)
+    out
+  end
+end
+
+def drain_mut_param!(mut p: Pending, early: Bool) -> Pending
+  out = take p
+  if early
+    return out
+  end
+  p = Pending.empty
+  out
+end
+
+def main -> Int64
+  # 1. Exact reproducer: `out = take @p; @p = Pending.empty; out`
+  mut h = Holder.new_populated
+  assert h.p.segs[0].off == 42_u64
+  got = h.take_p!
+  assert got.active && got.segs.size == 1_u64 && got.segs[0].off == 42_u64
+  assert !h.p.active && h.p.segs.size == 0_u64
+
+  # 2. Swap `@p` and `@q` via `take`
+  h.swap_pq!
+  assert h.p.active && h.p.segs.size == 1_u64 && h.p.segs[0].off == 99_u64
+  assert !h.q.active && h.q.segs.size == 0_u64
+
+  # 3. `take @items[0]; @items[0] = Pending.empty`
+  it0 = h.take_item0!
+  assert it0.active && it0.segs[0].off == 77_u64
+  assert h.items[0].segs.size == 0_u64
+
+  # 4. `take @label` (heap String), `take @opt`, `take @res_ok`, `take @res_err`, `take @pkt`, `take @boxed`
+  lbl = h.take_label!
+  assert lbl == "heap_allocated_long_string_payload_for_take_test"
+  assert h.label == "fresh_heap_allocated_replacement_string_payload"
+
+  o = h.take_opt!
+  o_off = match o
+  when Some(pv) then pv.segs[0].off
+  when None then 0_u64
+  end
+  assert o_off == 123_u64
+
+  rok = h.take_res_ok!
+  rok_off = match rok
+  when Ok(pv) then pv.segs[0].off
+  when Err(_) then 0_u64
+  end
+  assert rok_off == 456_u64
+
+  rerr = h.take_res_err!
+  rerr_ok = match rerr
+  when Ok(_) then false
+  when Err(msg) then msg == "heap_allocated_error_string_for_take_result_test"
+  end
+  assert rerr_ok
+
+  pk = h.take_pkt!
+  pk_off = match pk
+  when Packet::Data(segs, tag)
+    assert tag == "heap_allocated_enum_string_payload_for_take_test"
+    segs[0].off
+  when Packet::Empty then 0_u64
+  end
+  assert pk_off == 789_u64
+
+  bx = h.take_boxed!
+  assert bx.value.segs[0].off == 321_u64
+
+  # 5. `take @p` WITHOUT reassigning `@p` (owner drops neutralized slot cleanly)
+  got2 = h.take_p_no_reassign!
+  assert got2.segs[0].off == 99_u64
+
+  # 6. `take obj.field; obj.field = Pending.empty`
+  mut h2 = Holder.new_populated
+  f_out = take h2.p
+  h2.p = Pending.empty
+  assert f_out.segs[0].off == 42_u64
+
+  # 7. `take mut_param` both with reassign and with early return (no reassign)
+  mut s_a = Array[Seg].new
+  s_a.push!(Seg.new(off: 501_u64))
+  mut mp1 = Pending.new(active: true, segs: take s_a)
+  d1 = drain_mut_param!(mut mp1, false)
+  assert d1.segs[0].off == 501_u64 && mp1.segs.size == 0_u64
+
+  mut s_b = Array[Seg].new
+  s_b.push!(Seg.new(off: 502_u64))
+  mut mp2 = Pending.new(active: true, segs: take s_b)
+  d2 = drain_mut_param!(mut mp2, true)
+  assert d2.segs[0].off == 502_u64
+
+  puts "TAKE_PLACE_OK:#{got.segs[0].off}:#{got2.segs[0].off}:#{it0.segs[0].off}:#{o_off}:#{rok_off}:#{pk_off}:#{bx.value.segs[0].off}:#{d1.segs[0].off}:#{d2.segs[0].off}"
+  0
+end
+"##;
+    let checked = check_str(src).expect("take_field_and_place must typecheck");
+    let rt_path = resolve_rust_runtime_lib(Some(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    ))
+    .expect("demantoid-rt staticlib");
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let bin_path = std::env::temp_dir().join(format!(
+            "dm_take_field_{level:?}_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let opts = CodegenOptions::for_level(level, TargetArch::X86_64);
+        compile_to_native(&checked, &opts, &rt_path, &bin_path, None, None)
+            .unwrap_or_else(|e| panic!("compile failed at {level:?}: {e:?}"));
+        let run = Command::new(&bin_path)
+            .env("DM_ALLOC_DEBUG", "1")
+            .output()
+            .expect("execute binary");
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(
+            run.status.success(),
+            "failed at {level:?} with DM_ALLOC_DEBUG=1: status={:?}\nstdout:\n{}\nstderr:\n{}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "TAKE_PLACE_OK:42:99:77:123:456:789:321:501:502",
+            "wrong output at {level:?}"
+        );
+    }
+}
+
+
 
 
 

@@ -339,12 +339,13 @@ impl LlvmCodegen {
                     let tag = self.load_tag_i8(&res_ll, ptr);
                     let is_ok = self.fresh_tmp();
                     let ok_lbl = self.fresh_lbl("res_drop_ok");
+                    let not_ok_lbl = self.fresh_lbl("res_drop_not_ok");
                     let err_lbl = self.fresh_lbl("res_drop_err");
                     let done_lbl = self.fresh_lbl("res_drop_done");
                     writeln!(self.body_ir, "  {is_ok} = icmp eq i8 {tag}, 1").unwrap();
                     writeln!(
                         self.body_ir,
-                        "  br i1 {is_ok}, label %{ok_lbl}, label %{err_lbl}"
+                        "  br i1 {is_ok}, label %{ok_lbl}, label %{not_ok_lbl}"
                     )
                     .unwrap();
                     writeln!(self.body_ir, "{ok_lbl}:").unwrap();
@@ -358,8 +359,17 @@ impl LlvmCodegen {
                         self.emit_drop_call_inner(&gep, ok, visiting);
                     }
                     writeln!(self.body_ir, "  br label %{done_lbl}").unwrap();
-                    writeln!(self.body_ir, "{err_lbl}:").unwrap();
+                    writeln!(self.body_ir, "{not_ok_lbl}:").unwrap();
                     if err_drop {
+                        // Only tag == 0 is live Err; tag == 2 is the moved-out sentinel from `take`.
+                        let is_err = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {is_err} = icmp eq i8 {tag}, 0").unwrap();
+                        writeln!(
+                            self.body_ir,
+                            "  br i1 {is_err}, label %{err_lbl}, label %{done_lbl}"
+                        )
+                        .unwrap();
+                        writeln!(self.body_ir, "{err_lbl}:").unwrap();
                         let gep = self.fresh_tmp();
                         writeln!(
                             self.body_ir,
@@ -1118,6 +1128,201 @@ impl LlvmCodegen {
                     return;
                 }
             }
+        }
+    }
+
+    /// Lowers `take <inner>`.
+    ///
+    /// - For owned locals tracked by a `DropVar`, marks the dynamic liveness flag `false`.
+    /// - For mutable places without their own `DropVar` (`@field`, `obj.field`, `arr[i]`,
+    ///   `Locked[T].lock!` guard bindings, `mut` params), evaluates the place address once,
+    ///   moves the value into a fresh temporary BEFORE neutralizing the source slot in memory.
+    ///   That guarantees any subsequent drop of the source slot — whether from immediately
+    ///   reassigning `@field = fresh` or from the enclosing owner dropping on early return —
+    ///   is a safe no-op with zero UAF / double-free.
+    pub(crate) fn emit_take_expr(&mut self, inner: &Expr, fctx: &mut FnEmitCtx) -> Val {
+        if let ExprKind::Ident(name) = &inner.kind {
+            if self.find_drop_var(name, fctx).is_some() {
+                let v = self.emit_expr(inner, fctx);
+                self.mark_local_moved(name, fctx);
+                return v;
+            }
+        }
+
+        let is_mutable_place = matches!(
+            inner.kind,
+            ExprKind::FieldRef(_)
+                | ExprKind::FieldAccess { safe_nav: false, .. }
+                | ExprKind::Index { .. }
+        ) || matches!(
+            &inner.kind,
+            ExprKind::Ident(name)
+                if fctx
+                    .lock_guards
+                    .iter()
+                    .any(|(_, _, bp)| bp.as_deref() == Some(name.as_str()))
+                    || fctx.mut_params.contains(name)
+        );
+
+        if is_mutable_place {
+            if let Some((lptr, lty)) = self.emit_lvalue_ptr(inner, fctx) {
+                if self.is_droppable(&lty) {
+                    let moved_val = if lty.is_aggregate() {
+                        let tmp = self.alloc_agg(&lty);
+                        self.emit_memcpy(&tmp.reg, &lptr, &lty);
+                        tmp
+                    } else {
+                        self.load_slot(&LocalSlot {
+                            ptr: lptr.clone(),
+                            ty: lty.clone(),
+                        })
+                    };
+                    self.emit_neutralize_moved_slot(&lptr, &lty);
+                    return moved_val;
+                }
+                return self.load_slot(&LocalSlot {
+                    ptr: lptr,
+                    ty: lty,
+                });
+            }
+        }
+
+        let v = self.emit_expr(inner, fctx);
+        self.mark_expr_escaped(inner, fctx);
+        v
+    }
+
+    /// Places a moved-out lvalue slot into a drop-safe neutralized state so any
+    /// later `emit_drop_call(ptr, ty)` is a guaranteed no-op.
+    pub(crate) fn emit_neutralize_moved_slot(&mut self, ptr: &str, ty: &CgTy) {
+        let mut visiting = HashSet::new();
+        self.emit_neutralize_moved_slot_inner(ptr, ty, &mut visiting);
+    }
+
+    fn emit_neutralize_moved_slot_inner(
+        &mut self,
+        ptr: &str,
+        ty: &CgTy,
+        visiting: &mut HashSet<String>,
+    ) {
+        if !self.is_droppable_inner(ty, visiting) {
+            return;
+        }
+        match ty {
+            CgTy::DmString => {
+                // Valid empty SSO string (tag = DM_SSO_MAX != DM_TAG_HEAP): drop is a no-op.
+                self.emit_string_new(ptr);
+            }
+            CgTy::DmArray(_) => {
+                writeln!(self.body_ir, "  store %DmArray zeroinitializer, ptr {ptr}").unwrap();
+            }
+            CgTy::DmPool(_) => {
+                writeln!(self.body_ir, "  store %DmPool zeroinitializer, ptr {ptr}").unwrap();
+            }
+            CgTy::DmShared(_) | CgTy::Box(_) | CgTy::DmRegion => {
+                writeln!(self.body_ir, "  store ptr null, ptr {ptr}").unwrap();
+            }
+            CgTy::Option(inner) => {
+                if matches!(inner.as_ref(), CgTy::Box(_)) {
+                    writeln!(self.body_ir, "  store ptr null, ptr {ptr}").unwrap();
+                } else {
+                    let opt_ll = ty.llvm_name(self.opts.target);
+                    writeln!(self.body_ir, "  store {opt_ll} zeroinitializer, ptr {ptr}").unwrap();
+                }
+            }
+            CgTy::Result(_, _) => {
+                let res_ll = ty.llvm_name(self.opts.target);
+                writeln!(self.body_ir, "  store {res_ll} zeroinitializer, ptr {ptr}").unwrap();
+                let tag_p = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {tag_p} = getelementptr inbounds {res_ll}, ptr {ptr}, i32 0, i32 0"
+                )
+                .unwrap();
+                writeln!(self.body_ir, "  store i8 2, ptr {tag_p}").unwrap();
+            }
+            CgTy::PayloadEnum(name) => {
+                let key = format!("enum:{name}");
+                if !visiting.insert(key.clone()) {
+                    return;
+                }
+                if let Some(elayout) = self.payload_enums.get(name).cloned() {
+                    let ell = ty.llvm_name(self.opts.target);
+                    let tag_ty = elayout.tag_llvm_ty();
+                    writeln!(self.body_ir, "  store {ell} zeroinitializer, ptr {ptr}").unwrap();
+                    writeln!(self.body_ir, "  store {tag_ty} -1, ptr {ptr}").unwrap();
+                }
+                visiting.remove(&key);
+            }
+            CgTy::Struct(name) => {
+                if !visiting.insert(name.clone()) {
+                    return;
+                }
+                if let Some(layout) = self.structs.get(name).cloned() {
+                    for (idx, (_, fty)) in layout.fields.iter().enumerate() {
+                        if self.is_droppable_inner(fty, visiting) {
+                            let lidx = layout.llvm_field_idx(idx);
+                            let fgep = self.fresh_tmp();
+                            writeln!(
+                                self.body_ir,
+                                "  {fgep} = getelementptr inbounds %struct.{name}, ptr {ptr}, i32 0, i32 {lidx}"
+                            )
+                            .unwrap();
+                            self.emit_neutralize_moved_slot_inner(&fgep, fty, visiting);
+                        }
+                    }
+                }
+                visiting.remove(name);
+            }
+            CgTy::Tuple(elems) => {
+                let tup_ll = ty.llvm_name(self.opts.target);
+                for (idx, ety) in elems.iter().enumerate() {
+                    if self.is_droppable_inner(ety, visiting) {
+                        let gep = self.fresh_tmp();
+                        writeln!(
+                            self.body_ir,
+                            "  {gep} = getelementptr inbounds {tup_ll}, ptr {ptr}, i32 0, i32 {idx}"
+                        )
+                        .unwrap();
+                        self.emit_neutralize_moved_slot_inner(&gep, ety, visiting);
+                    }
+                }
+            }
+            CgTy::FixedArray(elem, n) if *n > 0 && self.is_droppable_inner(elem, visiting) => {
+                let sz = self.opts.target.size_ty();
+                let fa_ll = ty.llvm_name(self.opts.target);
+                let idx_ptr = self.fresh_tmp();
+                writeln!(self.entry_allocas, "  {idx_ptr} = alloca {sz}").unwrap();
+                writeln!(self.body_ir, "  store {sz} 0, ptr {idx_ptr}").unwrap();
+                let cond_lbl = self.fresh_lbl("fa_neut_c");
+                let body_lbl = self.fresh_lbl("fa_neut_b");
+                let done_lbl = self.fresh_lbl("fa_neut_d");
+                writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                writeln!(self.body_ir, "{cond_lbl}:").unwrap();
+                let iv = self.fresh_tmp();
+                let cmp = self.fresh_tmp();
+                writeln!(self.body_ir, "  {iv} = load {sz}, ptr {idx_ptr}").unwrap();
+                writeln!(self.body_ir, "  {cmp} = icmp ult {sz} {iv}, {n}").unwrap();
+                writeln!(
+                    self.body_ir,
+                    "  br i1 {cmp}, label %{body_lbl}, label %{done_lbl}"
+                )
+                .unwrap();
+                writeln!(self.body_ir, "{body_lbl}:").unwrap();
+                let egep = self.fresh_tmp();
+                writeln!(
+                    self.body_ir,
+                    "  {egep} = getelementptr inbounds {fa_ll}, ptr {ptr}, {sz} 0, {sz} {iv}"
+                )
+                .unwrap();
+                self.emit_neutralize_moved_slot_inner(&egep, elem, visiting);
+                let next = self.fresh_tmp();
+                writeln!(self.body_ir, "  {next} = add {sz} {iv}, 1").unwrap();
+                writeln!(self.body_ir, "  store {sz} {next}, ptr {idx_ptr}").unwrap();
+                writeln!(self.body_ir, "  br label %{cond_lbl}").unwrap();
+                writeln!(self.body_ir, "{done_lbl}:").unwrap();
+            }
+            _ => {}
         }
     }
 

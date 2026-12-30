@@ -647,8 +647,19 @@ impl LlvmCodegen {
                     _ => None,
                 })
                 .unwrap_or_else(|| format!("__task_arg_{idx}"));
-            let val = self.emit_expr(inner_expr, fctx);
-            self.mark_expr_escaped(inner_expr, fctx);
+            let val = if matches!(
+                arg.value.kind,
+                ExprKind::Unary {
+                    op: UnaryOp::Take,
+                    ..
+                }
+            ) {
+                self.emit_expr(&arg.value, fctx)
+            } else {
+                let v = self.emit_expr(inner_expr, fctx);
+                self.mark_expr_escaped(inner_expr, fctx);
+                v
+            };
             self.mark_ptr_moved(&val.reg, fctx);
             explicit_param_names.insert(pname.clone());
             explicit_moves.push((pname, val));
@@ -721,6 +732,7 @@ impl LlvmCodegen {
             stack_promoted_arrays: HashMap::new(),
             active_stack_promoted_arrays: HashSet::new(),
             container_alloc_hints: HashMap::new(),
+            mut_params: HashSet::new(),
         };
 
         for (i, (pname, val)) in explicit_moves.iter().enumerate() {

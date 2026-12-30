@@ -1120,3 +1120,64 @@ end
     );
     assert_eq!(idx_info.purity, Purity::Impure);
 }
+
+#[test]
+fn take_on_field_index_or_mut_param_marks_impure_not_readonly() {
+    // Regression: `out = take @p; out` neutralizes `@p` in memory at codegen time;
+    // `demantoid-opt` MUST NOT classify the method as `Purity::ReadOnly` (which would
+    // emit LLVM `readonly` on `%self` and allow `-O3` DSE to delete the neutralization store!).
+    let src = r#"
+module TakePuritySoundness
+
+struct Pending
+  segs: Array[Int64]
+end
+
+struct Holder
+  p: Pending
+  items: Array[Pending]
+end
+
+impl Holder
+  pub def take_p_no_reassign! -> Pending
+    out = take @p
+    out
+  end
+
+  pub def take_item_no_reassign! -> Pending
+    out = take @items[0]
+    out
+  end
+end
+
+def drain_mut!(mut p: Pending) -> Pending
+  out = take p
+  out
+end
+"#;
+    let checked = demantoid_typeck::check_str(src).expect("typecheck ok");
+    let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+    let (_prog, an, _stats) = optimize_program(&checked, &cfg);
+
+    let tp = &an.fn_info["Holder::take_p_no_reassign!"];
+    assert_eq!(
+        tp.purity,
+        Purity::Impure,
+        "take @p neutralizes self memory and MUST be Impure, not ReadOnly"
+    );
+
+    let ti = &an.fn_info["Holder::take_item_no_reassign!"];
+    assert_eq!(
+        ti.purity,
+        Purity::Impure,
+        "take @items[0] neutralizes self memory and MUST be Impure"
+    );
+
+    let dm = &an.fn_info["drain_mut!"];
+    assert_eq!(
+        dm.purity,
+        Purity::Impure,
+        "take mut_param neutralizes caller slot and MUST be Impure"
+    );
+}
+

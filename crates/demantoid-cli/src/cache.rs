@@ -81,6 +81,21 @@ pub(crate) fn compute_build_key(
     );
     feed_bytes(&mut h1, &mut h2, &src);
 
+    // Include compiler binary (`dm`) mtime/size so compiler upgrades always invalidate `.dm-cache/`.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(meta) = fs::metadata(&exe) {
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            feed_bytes(&mut h1, &mut h2, &meta.len().to_le_bytes());
+            feed_bytes(&mut h1, &mut h2, &secs.to_le_bytes());
+            feed_bytes(&mut h1, &mut h2, &nanos.to_le_bytes());
+        }
+    }
+
     // Include runtime staticlib mtime/size so rebuilds of demantoid-rt invalidate cache
     if let Ok(meta) = fs::metadata(rt_path) {
         let mtime = meta
