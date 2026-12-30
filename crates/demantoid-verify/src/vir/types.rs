@@ -360,7 +360,7 @@ impl<'a> VirLowerer<'a> {
         field: &str,
         env: Option<&HashMap<String, VirExpr>>,
         var_types: Option<&HashMap<String, Ty>>,
-    ) -> Option<(String, &'b (TypeExpr, Expr))> {
+    ) -> Option<(String, String, &'b (TypeExpr, Expr))> {
         let dotted = Self::extract_dotted_mod_path(base)?;
         let root = dotted.split('.').next().unwrap_or("");
         if env.is_some_and(|e| e.contains_key(root))
@@ -368,27 +368,21 @@ impl<'a> VirLowerer<'a> {
         {
             return None;
         }
-        let target_mod = self
-            .checked
-            .import_aliases
-            .get(&dotted)
-            .cloned()
-            .or_else(|| {
-                if self.known_modules.contains(&dotted) {
-                    Some(dotted.clone())
-                } else {
-                    None
-                }
-            })?;
+        let target_mod = self.resolve_module_alias(&dotted)?;
         self.module_consts
             .get(&(target_mod.clone(), field.to_string()))
-            .map(|c| (format!("{target_mod}.{field}"), c))
+            .map(|c| {
+                let key = format!("{target_mod}.{field}");
+                (target_mod, key, c)
+            })
     }
 
     pub(super) fn expr_idents_bound_in(&self, expr: &Expr, env: &HashMap<String, VirExpr>) -> bool {
         match &expr.kind {
             ExprKind::IntLit(_) | ExprKind::BoolLit(_) | ExprKind::Nil => true,
-            ExprKind::Ident(name) => env.contains_key(name) || self.consts.contains_key(name),
+            ExprKind::Ident(name) => {
+                env.contains_key(name) || self.lookup_unqualified_const(name).is_some()
+            }
             ExprKind::FieldAccess {
                 base,
                 field,
@@ -899,8 +893,34 @@ impl<'a> VirLowerer<'a> {
                 {
                     return Some(Ty::Int64);
                 }
-                if let Some((_, (cty, _))) = self.resolve_module_const(base, field, None, Some(var_types)) {
+                if let Some((_, _, (cty, _))) =
+                    self.resolve_module_const(base, field, None, Some(var_types))
+                {
                     return self.resolve_type_expr_to_ty(cty);
+                }
+                if field == "from_bits" {
+                    if let ExprKind::Ident(b) = &base.kind {
+                        match b.as_str() {
+                            "Float32" | "F32" => return Some(Ty::Float32),
+                            "Float64" | "F64" | "Float" => return Some(Ty::Float64),
+                            "Float16" | "F16" => return Some(Ty::Float16),
+                            "BFloat16" | "BF16" => return Some(Ty::BFloat16),
+                            _ => {}
+                        }
+                    }
+                }
+                if field == "to_bits" {
+                    if let Some(bty) = self.infer_expr_ty(base, var_types) {
+                        match bty.base_ty() {
+                            Ty::Float32 => return Some(Ty::UInt32),
+                            Ty::Float64 => return Some(Ty::UInt64),
+                            Ty::Float16 | Ty::BFloat16 => return Some(Ty::UInt16),
+                            Ty::Float8E4M3 | Ty::Float8E5M2 | Ty::Float4E2M1 => {
+                                return Some(Ty::UInt8);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 match field.as_str() {
                     "to_u128" => return Some(Ty::UInt128),

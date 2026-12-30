@@ -42,6 +42,7 @@ pub fn analyze_program(
 ) -> ProgramAnalysis {
     let mut all_fns: Vec<CollectedFn<'_>> = Vec::new();
     let mut const_names: HashSet<String> = HashSet::new();
+    let mut static_names: HashSet<String> = HashSet::new();
     let mut const_vals_opt: HashMap<String, Option<i128>> = HashMap::new();
     let mut type_refinements: HashMap<String, (TypeExpr, Expr)> = HashMap::new();
     let mut spec_fns: HashSet<String> = HashSet::new();
@@ -65,6 +66,7 @@ pub fn analyze_program(
             prog_no_alloc,
             &mut all_fns,
             &mut const_names,
+            &mut static_names,
             &mut const_vals_opt,
             &mut type_refinements,
             &mut spec_fns,
@@ -238,6 +240,7 @@ pub fn analyze_program(
         struct_fields,
         struct_field_types,
         const_names,
+        static_names,
         const_vals,
         type_refinements,
         spec_fns,
@@ -894,6 +897,7 @@ fn collect_program_items<'a>(
     no_alloc: bool,
     out: &mut Vec<CollectedFn<'a>>,
     const_names: &mut HashSet<String>,
+    static_names: &mut HashSet<String>,
     const_vals: &mut HashMap<String, Option<i128>>,
     type_refinements: &mut HashMap<String, (TypeExpr, Expr)>,
     spec_fns: &mut HashSet<String>,
@@ -914,6 +918,7 @@ fn collect_program_items<'a>(
                     mod_no_alloc,
                     out,
                     const_names,
+                    static_names,
                     const_vals,
                     type_refinements,
                     spec_fns,
@@ -940,6 +945,9 @@ fn collect_program_items<'a>(
                         }
                     })
                     .or_insert(val);
+            }
+            ItemKind::Static(s) => {
+                static_names.insert(s.name.clone());
             }
             ItemKind::TypeAlias(ta) => {
                 if let Some(ref pred) = ta.refinement {

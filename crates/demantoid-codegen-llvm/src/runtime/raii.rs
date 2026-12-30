@@ -1652,7 +1652,11 @@ impl LlvmCodegen {
     /// borrowed struct/tuple field projections from fresh method calls at arbitrary nesting depth.
     pub(crate) fn infer_lvalue_cgty(&self, expr: &Expr, fctx: &FnEmitCtx) -> Option<CgTy> {
         match &expr.kind {
-            ExprKind::Ident(n) => fctx.locals.get(n).map(|s| s.ty.clone()),
+            ExprKind::Ident(n) => fctx
+                .locals
+                .get(n)
+                .map(|s| s.ty.clone())
+                .or_else(|| self.statics.get(n).map(|(_, ty, _)| ty.clone())),
             ExprKind::FieldRef(field) => {
                 let owner = fctx.owner.as_ref()?;
                 let layout = self.structs.get(owner)?;

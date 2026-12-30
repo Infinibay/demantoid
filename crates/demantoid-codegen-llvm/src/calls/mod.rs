@@ -541,6 +541,11 @@ impl LlvmCodegen {
                     };
                     return self.emit_call(&ctor_expr, type_args, args, block, fctx);
                 }
+                if member == "from_bits" && !args.is_empty() {
+                    if let Some(val) = self.try_emit_float_from_bits(&ename, args, fctx) {
+                        return val;
+                    }
+                }
                 if let Some(elayout) = self.payload_enums.get(&ename).cloned() {
                     if let Some(vlayout) = elayout.variants.get(member).cloned() {
                         let pty = CgTy::PayloadEnum(ename.clone());
@@ -899,6 +904,14 @@ impl LlvmCodegen {
                     "Gpu" => return self.emit_gpu_call(field, args, fctx),
                     "Float4x2" | "FP4x2" if field == "pack" => {
                         return self.emit_gpu_call("fp4x2_pack", args, fctx);
+                    }
+                    "Float32" | "F32" | "Float64" | "F64" | "Float" | "Float16" | "F16"
+                    | "BFloat16" | "BF16"
+                        if field == "from_bits" && !args.is_empty() =>
+                    {
+                        if let Some(val) = self.try_emit_float_from_bits(bname, args, fctx) {
+                            return val;
+                        }
                     }
                     "CryptoHw" => return self.emit_crypto_hw_call(field, args, fctx),
                     _ => {
@@ -1726,6 +1739,35 @@ impl LlvmCodegen {
                 .push((mono_name, gdecl.clone(), None, subst, mod_ctx.to_string()));
         }
         self.emit_direct_call_with_lvalue_vals(&meta, None, eval_args, fctx)
+    }
+
+    pub(crate) fn try_emit_float_from_bits(
+        &mut self,
+        ty_name: &str,
+        args: &[Arg],
+        fctx: &mut FnEmitCtx,
+    ) -> Option<Val> {
+        let (int_ty, int_ll, float_ty, float_ll) = match ty_name {
+            "Float32" | "F32" => (CgTy::U32, "i32", CgTy::F32, "float"),
+            "Float64" | "F64" | "Float" => (CgTy::U64, "i64", CgTy::F64, "double"),
+            "Float16" | "F16" => (CgTy::U16, "i16", CgTy::F16, "half"),
+            "BFloat16" | "BF16" => (CgTy::U16, "i16", CgTy::BF16, "bfloat"),
+            _ => return None,
+        };
+        let av = self.emit_expr(&args[0].value, fctx);
+        let iv = self.coerce_val(av, &int_ty);
+        let t = self.fresh_tmp();
+        writeln!(
+            self.body_ir,
+            "  {t} = bitcast {int_ll} {} to {float_ll}",
+            iv.reg
+        )
+        .unwrap();
+        self.stats.intrinsics_lowered += 1;
+        Some(Val {
+            reg: t,
+            ty: float_ty,
+        })
     }
 
 }

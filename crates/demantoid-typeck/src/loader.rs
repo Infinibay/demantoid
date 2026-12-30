@@ -556,6 +556,7 @@ fn check_with_imports_paths_and_cfg(
         imported_programs,
         imported_paths,
         imported_is_stdlib,
+        per_program_imports.unwrap_or_default(),
         import_aliases,
         cfg.clone(),
     );

@@ -496,6 +496,7 @@ pub(super) struct SharedIndex<'a> {
     pub(super) struct_fields: HashSet<String>,
     pub(super) struct_field_types: HashMap<String, HashMap<String, AssumeBaseTy>>,
     pub(super) const_names: HashSet<String>,
+    pub(super) static_names: HashSet<String>,
     pub(super) const_vals: HashMap<String, i128>,
     pub(super) type_refinements: HashMap<String, (TypeExpr, Expr)>,
     pub(super) spec_fns: HashSet<String>,

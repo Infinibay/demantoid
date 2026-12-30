@@ -467,13 +467,7 @@ impl<'a> VirLowerer<'a> {
                     ExprKind::Ident(n) => self.checked.functions.get(n),
                     ExprKind::FieldAccess { base, field, .. } => {
                         if let Some(dotted) = Self::extract_dotted_mod_path(base) {
-                            let target_mod = self
-                                .checked
-                                .import_aliases
-                                .get(&dotted)
-                                .cloned()
-                                .unwrap_or(dotted);
-                            if self.known_modules.contains(&target_mod) {
+                            if self.resolve_module_alias(&dotted).is_some() {
                                 self.checked.functions.get(field)
                             } else {
                                 None
@@ -484,13 +478,7 @@ impl<'a> VirLowerer<'a> {
                     }
                     ExprKind::Path { base, member } => {
                         if let Some(dotted) = Self::extract_dotted_mod_path(base) {
-                            let target_mod = self
-                                .checked
-                                .import_aliases
-                                .get(&dotted)
-                                .cloned()
-                                .unwrap_or(dotted);
-                            if self.known_modules.contains(&target_mod) {
+                            if self.resolve_module_alias(&dotted).is_some() {
                                 self.checked.functions.get(member)
                             } else {
                                 None

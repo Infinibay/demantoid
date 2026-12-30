@@ -2613,6 +2613,191 @@ end
     }
 }
 
+#[test]
+fn float_to_bits_and_from_bits_o0_and_o3() {
+    let src = r##"module FloatBitsE2E
+
+def f32_bits(x: Float32) -> UInt32
+  x.to_bits
+end
+
+def f64_bits(x: Float64) -> UInt64
+  x.to_bits
+end
+
+def f32_roundtrip(bits: UInt32) -> UInt32
+  Float32.from_bits(bits).to_bits
+end
+
+def f64_roundtrip(bits: UInt64) -> UInt64
+  Float64.from_bits(bits).to_bits
+end
+
+def main -> Int64
+  assert f32_bits(0.0_f32) == 0x0000_0000_u32
+  assert f32_bits(-0.0_f32) == 0x8000_0000_u32
+  assert f32_bits(1.0_f32) == 0x3F80_0000_u32
+  assert f32_bits(-1.0_f32) == 0xBF80_0000_u32
+  assert f32_bits(0.5_f32) == 0x3F00_0000_u32
+  assert f32_bits(2.0_f32) == 0x4000_0000_u32
+  assert f32_bits(8.0_f32) == 0x4100_0000_u32
+  assert f32_bits(255.0_f32) == 0x437F_0000_u32
+  assert f32_bits(0.1_f32) == 0x3DCC_CCCD_u32
+  assert f32_roundtrip(0x3F80_0000_u32) == 0x3F80_0000_u32
+  assert Float32::from_bits(0xBF80_0000_u32) == -1.0_f32
+  assert F32.from_bits(0x437F_0000_u32) == 255.0_f32
+
+  assert f64_bits(0.0_f64) == 0x0000_0000_0000_0000_u64
+  assert f64_bits(1.0_f64) == 0x3FF0_0000_0000_0000_u64
+  assert f64_bits(-2.5_f64) == 0xC004_0000_0000_0000_u64
+  assert f64_roundtrip(0x3FF0_0000_0000_0000_u64) == 0x3FF0_0000_0000_0000_u64
+  assert Float64::from_bits(0xC004_0000_0000_0000_u64) == -2.5_f64
+  assert F64.from_bits(0x3FF0_0000_0000_0000_u64) == 1.0_f64
+
+  puts "FLOAT_BITS_OK:#{f32_bits(1.0_f32)}:#{f64_bits(1.0_f64)}"
+  0
+end
+"##;
+    let checked = check_str(src).expect("float_to_bits_and_from_bits must typecheck");
+    let ir = emit_llvm_ir(&checked, &CodegenOptions::for_level(OptLevel::O0, TargetArch::X86_64))
+        .expect("emit LLVM IR");
+    assert!(
+        ir.contains("bitcast float") && ir.contains("to i32"),
+        "expected `bitcast float ... to i32` in LLVM IR"
+    );
+    assert!(
+        ir.contains("bitcast double") && ir.contains("to i64"),
+        "expected `bitcast double ... to i64` in LLVM IR"
+    );
+    assert!(
+        ir.contains("bitcast i32") && ir.contains("to float"),
+        "expected `bitcast i32 ... to float` in LLVM IR"
+    );
+    assert!(
+        ir.contains("bitcast i64") && ir.contains("to double"),
+        "expected `bitcast i64 ... to double` in LLVM IR"
+    );
+
+    let rt_path = resolve_rust_runtime_lib(Some(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    ))
+    .expect("demantoid-rt staticlib");
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let bin_path = std::env::temp_dir().join(format!(
+            "dm_float_bits_{level:?}_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let opts = CodegenOptions::for_level(level, TargetArch::X86_64);
+        compile_to_native(&checked, &opts, &rt_path, &bin_path, None, None)
+            .unwrap_or_else(|e| panic!("compile failed at {level:?}: {e:?}"));
+        let run = Command::new(&bin_path).output().expect("execute binary");
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(
+            run.status.success(),
+            "failed at {level:?}: status={:?}\nstdout:\n{}\nstderr:\n{}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "FLOAT_BITS_OK:1065353216:4607182418800017408",
+            "wrong output at {level:?}"
+        );
+    }
+}
+
+#[test]
+fn static_mut_scalar_struct_and_fixed_array_writes_o0_and_o3() {
+    let src = r##"module StaticMutAggregateE2E
+
+struct Inner
+  vals: FixedArray[UInt32, 4]
+end
+
+struct State
+  x: UInt32
+  arr: FixedArray[UInt32, 4]
+  inner: Inner
+end
+
+impl State
+  pub def bump_x!(delta: UInt32)
+    @x += delta
+  end
+end
+
+static mut G_SCALAR: UInt32 = 0_u32
+static mut G_ARR: FixedArray[UInt32, 4]
+static mut G_S: State
+
+def write_globals!
+  trusted(reason: "test static mut writes") do
+    G_SCALAR = 7_u32
+    G_SCALAR += 3_u32
+    G_ARR[1] = 42_u32
+    G_ARR[1] += 8_u32
+    G_S.x = 11_u32
+    G_S.bump_x!(4_u32)
+    G_S.arr[2] = 22_u32
+    G_S.inner.vals[3] = 33_u32
+  end
+end
+
+def read_sum -> UInt32
+  trusted(reason: "test static mut reads") do
+    G_SCALAR + G_ARR[1] + G_S.x + G_S.arr[2] + G_S.inner.vals[3]
+  end
+end
+
+def main -> Int64
+  assert read_sum() == 0_u32
+  write_globals!()
+  trusted(reason: "test static mut assertions") do
+    assert G_SCALAR == 10_u32
+    assert G_ARR[1] == 50_u32
+    assert G_S.x == 15_u32
+    assert G_S.arr[2] == 22_u32
+    assert G_S.inner.vals[3] == 33_u32
+    total = read_sum()
+    assert total == 130_u32
+    puts "STATIC_MUT_OK:#{G_SCALAR}:#{G_ARR[1]}:#{G_S.x}:#{G_S.arr[2]}:#{G_S.inner.vals[3]}:#{total}"
+  end
+  0
+end
+"##;
+    let checked = check_str(src).expect("static_mut_aggregate must typecheck");
+    let rt_path = resolve_rust_runtime_lib(Some(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    ))
+    .expect("demantoid-rt staticlib");
+    for level in [OptLevel::O0, OptLevel::O3] {
+        let bin_path = std::env::temp_dir().join(format!(
+            "dm_static_mut_{level:?}_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let opts = CodegenOptions::for_level(level, TargetArch::X86_64);
+        compile_to_native(&checked, &opts, &rt_path, &bin_path, None, None)
+            .unwrap_or_else(|e| panic!("compile failed at {level:?}: {e:?}"));
+        let run = Command::new(&bin_path).output().expect("execute binary");
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(
+            run.status.success(),
+            "failed at {level:?}: status={:?}\nstdout:\n{}\nstderr:\n{}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "STATIC_MUT_OK:10:50:15:22:33:130",
+            "wrong output at {level:?}"
+        );
+    }
+}
+
 
 
 

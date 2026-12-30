@@ -1176,6 +1176,16 @@ impl Checker {
                                 "Float32" | "F32" => return (Ty::Float32, Origin::StaticLit),
                                 _ => {}
                             }
+                        } else if member == "from_bits" {
+                            match bname.as_str() {
+                                "Float64" | "F64" | "Float" => {
+                                    return (Ty::Float64, Origin::StaticLit)
+                                }
+                                "Float32" | "F32" => return (Ty::Float32, Origin::StaticLit),
+                                "Float16" | "F16" => return (Ty::Float16, Origin::StaticLit),
+                                "BFloat16" | "BF16" => return (Ty::BFloat16, Origin::StaticLit),
+                                _ => {}
+                            }
                         }
                     }
                 }

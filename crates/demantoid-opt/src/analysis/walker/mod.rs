@@ -517,34 +517,40 @@ impl<'a> FnWalker<'a> {
                             };
                             match &eff_lhs.kind {
                             ExprKind::Ident(name) => {
-                                if self.param_names.contains(name) {
-                                    self.all_mutated_params.insert(name.clone());
-                                }
-                                if self.borrow_params.contains(name) {
-                                    self.mutated_params.insert(name.clone());
+                                if !self.local_types.contains_key(name)
+                                    && self.index.static_names.contains(name)
+                                {
                                     self.purity = Purity::Impure;
-                                } else if self.param_names.contains(name) {
-                                    self.purity = Purity::Impure;
-                                }
-                                let vty = self.infer_expr_ty(value);
-                                if is_droppable_ty(&vty, self.index) {
-                                    self.has_droppable_local = true;
-                                }
-                                if *op == AssignOp::Assign {
-                                    if !self.local_types.contains_key(name)
-                                        || matches!(self.local_types.get(name), Some(Ty::Unknown))
-                                    {
-                                        self.local_types.insert(name.clone(), vty.clone());
-                                    }
-                                    let known_ty = self
-                                        .local_types
-                                        .get(name)
-                                        .cloned()
-                                        .unwrap_or(vty);
-                                    block_inits.insert(name.clone(), (value.clone(), known_ty.clone()));
-                                    self.var_inits.insert(name.clone(), (value.clone(), known_ty));
                                 } else {
-                                    block_inits.remove(name);
+                                    if self.param_names.contains(name) {
+                                        self.all_mutated_params.insert(name.clone());
+                                    }
+                                    if self.borrow_params.contains(name) {
+                                        self.mutated_params.insert(name.clone());
+                                        self.purity = Purity::Impure;
+                                    } else if self.param_names.contains(name) {
+                                        self.purity = Purity::Impure;
+                                    }
+                                    let vty = self.infer_expr_ty(value);
+                                    if is_droppable_ty(&vty, self.index) {
+                                        self.has_droppable_local = true;
+                                    }
+                                    if *op == AssignOp::Assign {
+                                        if !self.local_types.contains_key(name)
+                                            || matches!(self.local_types.get(name), Some(Ty::Unknown))
+                                        {
+                                            self.local_types.insert(name.clone(), vty.clone());
+                                        }
+                                        let known_ty = self
+                                            .local_types
+                                            .get(name)
+                                            .cloned()
+                                            .unwrap_or(vty);
+                                        block_inits.insert(name.clone(), (value.clone(), known_ty.clone()));
+                                        self.var_inits.insert(name.clone(), (value.clone(), known_ty));
+                                    } else {
+                                        block_inits.remove(name);
+                                    }
                                 }
                             }
                             ExprKind::FieldRef(_) => {
@@ -594,6 +600,12 @@ impl<'a> FnWalker<'a> {
                                 if n == "_" {
                                     continue;
                                 }
+                                if !self.local_types.contains_key(n)
+                                    && self.index.static_names.contains(n)
+                                {
+                                    self.purity = Purity::Impure;
+                                    continue;
+                                }
                                 if self.param_names.contains(n) {
                                     self.all_mutated_params.insert(n.clone());
                                 }
@@ -624,6 +636,12 @@ impl<'a> FnWalker<'a> {
                                 match &t.kind {
                                     ExprKind::Ident(n) => {
                                         if n == "_" {
+                                            continue;
+                                        }
+                                        if !self.local_types.contains_key(n)
+                                            && self.index.static_names.contains(n)
+                                        {
+                                            self.purity = Purity::Impure;
                                             continue;
                                         }
                                         if self.param_names.contains(n) {
@@ -943,8 +961,9 @@ impl<'a> FnWalker<'a> {
                     self.uses_self = true;
                 }
                 if !self.local_types.contains_key(name) && !self.index.const_names.contains(name) {
-                    // Possible 0-arg function or method call!
-                    if self.index.extern_methods.contains(name) || is_impure_builtin_name(name) {
+                    if self.index.static_names.contains(name) {
+                        self.purity = self.purity.meet(Purity::ReadOnly);
+                    } else if self.index.extern_methods.contains(name) || is_impure_builtin_name(name) {
                         self.purity = Purity::Impure;
                         self.has_free_or_unknown_call = true;
                         self.has_sync_or_io_call = true;
@@ -985,6 +1004,11 @@ impl<'a> FnWalker<'a> {
                     if let Some(root) = expr_root_ident(expr) {
                         if root == "self" {
                             self.uses_self = true;
+                            self.purity = Purity::Impure;
+                        }
+                        if !self.local_types.contains_key(root)
+                            && self.index.static_names.contains(root)
+                        {
                             self.purity = Purity::Impure;
                         }
                         if self.param_names.contains(root) {

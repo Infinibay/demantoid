@@ -464,8 +464,60 @@ impl LlvmCodegen {
             }
         }
 
-        // 2b. Float64/Float32 methods (`.abs`, `.floor`, `.ceil`, `.round`, `.sqrt`, `.to_i64`, etc.)
+        // 2b. Float64/Float32 methods (`.abs`, `.floor`, `.ceil`, `.round`, `.sqrt`, `.to_bits`, `.to_i64`, etc.)
         if bval.ty.is_float() {
+            if field == "to_bits" {
+                match bval.ty {
+                    CgTy::F32 => {
+                        let t = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {t} = bitcast float {} to i32", bval.reg)
+                            .unwrap();
+                        self.stats.intrinsics_lowered += 1;
+                        return Val {
+                            reg: t,
+                            ty: CgTy::U32,
+                        };
+                    }
+                    CgTy::F64 => {
+                        let t = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {t} = bitcast double {} to i64", bval.reg)
+                            .unwrap();
+                        self.stats.intrinsics_lowered += 1;
+                        return Val {
+                            reg: t,
+                            ty: CgTy::U64,
+                        };
+                    }
+                    CgTy::F16 => {
+                        let t = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {t} = bitcast half {} to i16", bval.reg)
+                            .unwrap();
+                        self.stats.intrinsics_lowered += 1;
+                        return Val {
+                            reg: t,
+                            ty: CgTy::U16,
+                        };
+                    }
+                    CgTy::BF16 => {
+                        let t = self.fresh_tmp();
+                        writeln!(self.body_ir, "  {t} = bitcast bfloat {} to i16", bval.reg)
+                            .unwrap();
+                        self.stats.intrinsics_lowered += 1;
+                        return Val {
+                            reg: t,
+                            ty: CgTy::U16,
+                        };
+                    }
+                    CgTy::F8E4M3 | CgTy::F8E5M2 | CgTy::F4E2M1 => {
+                        self.stats.intrinsics_lowered += 1;
+                        return Val {
+                            reg: bval.reg,
+                            ty: CgTy::U8,
+                        };
+                    }
+                    _ => {}
+                }
+            }
             let fv = self.coerce_val(bval.clone(), &CgTy::F64);
             match field {
                 "sqrt" => {

@@ -1046,24 +1046,13 @@ impl<'a> VirLowerer<'a> {
 
     pub(super) fn resolve_module_fn_name(&self, base: &Expr, member: &str) -> Option<String> {
         let dotted = Self::extract_dotted_mod_path(base)?;
-        let target_mod = self
-            .checked
-            .import_aliases
-            .get(&dotted)
-            .cloned()
-            .or_else(|| {
-                if self.known_modules.contains(&dotted) {
-                    Some(dotted.clone())
-                } else {
-                    None
-                }
-            })?;
+        let target_mod = self.resolve_module_alias(&dotted)?;
         let qualified = format!("{target_mod}::{member}");
-        if self.fn_summaries.contains_key(&qualified) {
+        if self.known_summary_fns.contains(&qualified) || self.fn_summaries.contains_key(&qualified) {
             return Some(qualified);
         }
         if self.checked.program.module.as_deref() == Some(target_mod.as_str())
-            && self.fn_summaries.contains_key(member)
+            && (self.known_summary_fns.contains(member) || self.fn_summaries.contains_key(member))
         {
             return Some(member.to_string());
         }
@@ -1072,9 +1061,7 @@ impl<'a> VirLowerer<'a> {
 
     pub(super) fn resolve_verified_callee_name_only(&self, callee: &Expr) -> Option<String> {
         match &callee.kind {
-            ExprKind::Ident(name) if name != "old" && self.fn_summaries.contains_key(name) => {
-                Some(name.clone())
-            }
+            ExprKind::Ident(name) if name != "old" => self.resolve_unqualified_summary_fn(name),
             ExprKind::FieldAccess { base, field, .. } => self.resolve_module_fn_name(base, field),
             ExprKind::Path { base, member } => self.resolve_module_fn_name(base, member),
             _ => None,
@@ -1093,7 +1080,9 @@ impl<'a> VirLowerer<'a> {
                 // Inside an `impl`/`extend` method, check implicit `self` verified method first
                 if let Some(owner) = var_types.get("self").and_then(ty_owner_name) {
                     let qualified = format!("{owner}.{name}");
-                    if self.fn_summaries.contains_key(&qualified) {
+                    if self.known_summary_fns.contains(&qualified)
+                        || self.fn_summaries.contains_key(&qualified)
+                    {
                         let self_vir = self_replacement
                             .cloned()
                             .or_else(|| env.get("self").cloned())
@@ -1101,8 +1090,8 @@ impl<'a> VirLowerer<'a> {
                         return Some((qualified, Some(self_vir)));
                     }
                 }
-                if self.fn_summaries.contains_key(name) {
-                    return Some((name.clone(), None));
+                if let Some(resolved) = self.resolve_unqualified_summary_fn(name) {
+                    return Some((resolved, None));
                 }
                 None
             }
@@ -1118,7 +1107,9 @@ impl<'a> VirLowerer<'a> {
                 // Check receiver type for verified `impl`/`extend` methods (`obj.method(...)`)
                 if let Some(owner) = self.infer_expr_ty(base, var_types).and_then(|t| ty_owner_name(&t)) {
                     let qualified = format!("{owner}.{field}");
-                    if self.fn_summaries.contains_key(&qualified) {
+                    if self.known_summary_fns.contains(&qualified)
+                        || self.fn_summaries.contains_key(&qualified)
+                    {
                         let recv_vir =
                             self.lower_expr_internal(base, self_replacement, env, var_types);
                         return Some((qualified, Some(recv_vir)));

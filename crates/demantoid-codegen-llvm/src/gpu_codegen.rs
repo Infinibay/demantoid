@@ -968,6 +968,25 @@ impl GpuEmitter {
                     "to_u64" | "to_size" => self.coerce(bv, &GpuScalarTy::U64),
                     "to_i32" => self.coerce(bv, &GpuScalarTy::I32),
                     "to_u32" => self.coerce(bv, &GpuScalarTy::U32),
+                    "to_bits" => match bv.ty {
+                        GpuScalarTy::F32 => {
+                            let t = self.fresh();
+                            writeln!(self.body, "  {t} = bitcast float {} to i32", bv.reg).unwrap();
+                            GVal {
+                                reg: t,
+                                ty: GpuScalarTy::U32,
+                            }
+                        }
+                        GpuScalarTy::F64 => {
+                            let t = self.fresh();
+                            writeln!(self.body, "  {t} = bitcast double {} to i64", bv.reg).unwrap();
+                            GVal {
+                                reg: t,
+                                ty: GpuScalarTy::U64,
+                            }
+                        }
+                        _ => bv,
+                    },
                     "abs" | "sqrt" | "rsqrt" | "exp" | "ln" | "log2" | "sin" | "cos" | "tanh"
                     | "floor" | "ceil" | "round" => self.emit_float_intrinsic(field, bv, &[]),
                     _ => bv,

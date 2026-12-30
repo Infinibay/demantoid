@@ -1181,3 +1181,88 @@ end
     );
 }
 
+#[test]
+fn static_mut_reads_and_writes_purity_soundness() {
+    let src = r#"
+module StaticPuritySoundness
+
+struct BoxedState
+  x: UInt32
+  arr: FixedArray[UInt32, 4]
+end
+
+static G_IMMUT_SCALAR: UInt32 = 5_u32
+static mut G_SCALAR: UInt32 = 0_u32
+static mut G_ARR: FixedArray[UInt32, 4]
+static mut G_S: BoxedState
+
+def write_scalar!
+  trusted(reason: "test") do
+    G_SCALAR = 7_u32
+  end
+end
+
+def write_arr!
+  trusted(reason: "test") do
+    G_ARR[1] = 42_u32
+  end
+end
+
+def write_struct!
+  trusted(reason: "test") do
+    G_S.x = 11_u32
+  end
+end
+
+def read_scalar -> UInt32
+  trusted(reason: "test") do
+    G_SCALAR
+  end
+end
+
+def read_immut_static -> UInt32
+  G_IMMUT_SCALAR
+end
+
+def read_arr -> UInt32
+  trusted(reason: "test") do
+    G_ARR[1]
+  end
+end
+"#;
+    let checked = demantoid_typeck::check_str(src).expect("typecheck ok");
+    let cfg = OptConfig::for_level(OptLevel::O3, TargetArch::X86_64);
+    let (_prog, an, _stats) = optimize_program(&checked, &cfg);
+
+    assert_eq!(
+        an.fn_info["write_scalar!"].purity,
+        Purity::Impure,
+        "writing static mut scalar MUST be Impure"
+    );
+    assert_eq!(
+        an.fn_info["write_arr!"].purity,
+        Purity::Impure,
+        "writing static mut FixedArray element MUST be Impure"
+    );
+    assert_eq!(
+        an.fn_info["write_struct!"].purity,
+        Purity::Impure,
+        "writing static mut struct field MUST be Impure"
+    );
+    assert_ne!(
+        an.fn_info["read_scalar"].purity,
+        Purity::Pure,
+        "reading static mut scalar MUST NOT be Pure (memory(none))"
+    );
+    assert_ne!(
+        an.fn_info["read_immut_static"].purity,
+        Purity::Pure,
+        "reading immutable static global MUST NOT be Pure (memory(none))"
+    );
+    assert_ne!(
+        an.fn_info["read_arr"].purity,
+        Purity::Pure,
+        "reading static mut FixedArray MUST NOT be Pure (memory(none))"
+    );
+}
+

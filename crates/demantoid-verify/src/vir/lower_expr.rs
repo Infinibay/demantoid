@@ -57,8 +57,11 @@ impl<'a> VirLowerer<'a> {
                             };
                         }
                     }
-                    if let Some((_, const_expr)) = self.consts.get(name) {
-                        if active_consts.insert(name.clone()) {
+                    if let Some((const_mod, const_key, (_, const_expr))) =
+                        self.lookup_unqualified_const(name)
+                    {
+                        if active_consts.insert(const_key.clone()) {
+                            let prev_mod = self.current_mod_prefix.replace(const_mod);
                             let v = self.lower_expr_with_consts(
                                 const_expr,
                                 None,
@@ -66,7 +69,8 @@ impl<'a> VirLowerer<'a> {
                                 &HashMap::new(),
                                 active_consts,
                             );
-                            active_consts.remove(name);
+                            self.current_mod_prefix.replace(prev_mod);
+                            active_consts.remove(&const_key);
                             v
                         } else {
                             VirExpr::Var(name.clone())
@@ -184,10 +188,11 @@ impl<'a> VirLowerer<'a> {
                         field: "size".to_string(),
                     };
                 }
-                if let Some((const_key, (_, const_expr))) =
+                if let Some((target_mod, const_key, (_, const_expr))) =
                     self.resolve_module_const(base, field, Some(env), Some(var_types))
                 {
                     if active_consts.insert(const_key.clone()) {
+                        let prev_mod = self.current_mod_prefix.replace(Some(target_mod));
                         let v = self.lower_expr_with_consts(
                             const_expr,
                             None,
@@ -195,6 +200,7 @@ impl<'a> VirLowerer<'a> {
                             &HashMap::new(),
                             active_consts,
                         );
+                        self.current_mod_prefix.replace(prev_mod);
                         active_consts.remove(&const_key);
                         return v;
                     }
@@ -308,9 +314,10 @@ impl<'a> VirLowerer<'a> {
                     self.resolve_verified_callee(expr, self_replacement, env, var_types)
                 {
                     if self
-                        .fn_summaries
+                        .fn_has_mut_params
                         .get(&callee_name)
-                        .map(|s| s.has_mut_params)
+                        .copied()
+                        .or_else(|| self.fn_summaries.get(&callee_name).map(|s| s.has_mut_params))
                         .unwrap_or(false)
                     {
                         return VirExpr::Opaque(self.fresh_tmp("mut_call"));
@@ -501,9 +508,10 @@ impl<'a> VirLowerer<'a> {
                     self.resolve_verified_callee(callee, self_replacement, env, var_types)
                 {
                     if self
-                        .fn_summaries
+                        .fn_has_mut_params
                         .get(&callee_name)
-                        .map(|s| s.has_mut_params)
+                        .copied()
+                        .or_else(|| self.fn_summaries.get(&callee_name).map(|s| s.has_mut_params))
                         .unwrap_or(false)
                     {
                         return VirExpr::Opaque(self.fresh_tmp("mut_call"));
@@ -565,7 +573,7 @@ impl<'a> VirLowerer<'a> {
                             })
                             .collect();
                         return VirExpr::FnCall {
-                            name: name.clone(),
+                            name: self.resolve_unqualified_any_fn(name),
                             args: lowered_args,
                         };
                     }

@@ -131,6 +131,10 @@ impl Checker {
                     ("Gpu", "fp4x2_pack") | ("Float4x2" | "FP4x2", "pack") => {
                         Some((Ty::Float4x2, None))
                     }
+                    ("Float32" | "F32", "from_bits") => Some((Ty::Float32, None)),
+                    ("Float64" | "F64" | "Float", "from_bits") => Some((Ty::Float64, None)),
+                    ("Float16" | "F16", "from_bits") => Some((Ty::Float16, None)),
+                    ("BFloat16" | "BF16", "from_bits") => Some((Ty::BFloat16, None)),
                     ("Gpu", "fp4x2_lo" | "fp4x2_hi") => Some((Ty::Float4E2M1, None)),
                     ("CryptoHw", "crc32c_u8" | "crc32c_u32" | "crc32c_u64") => {
                         Some((Ty::UInt32, None))
@@ -889,6 +893,12 @@ impl Checker {
                 "to_u32" => Ty::UInt32,
                 "to_u64" | "to_size" => Ty::UInt64,
                 "to_u128" => Ty::UInt128,
+                "to_bits" => match bty.base_ty() {
+                    Ty::Float32 => Ty::UInt32,
+                    Ty::Float64 => Ty::UInt64,
+                    Ty::Float16 | Ty::BFloat16 => Ty::UInt16,
+                    _ => Ty::UInt8,
+                },
                 "nan?" | "is_nan?" | "finite?" | "is_finite?" => Ty::Bool,
                 _ => {
                     let tn = match bty.base_ty() {

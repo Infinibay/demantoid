@@ -125,7 +125,9 @@ impl LlvmCodegen {
                             _ => None,
                         };
                         if let Some(name) = lhs_ident {
-                            if !fctx.locals.contains_key(name) {
+                            if !fctx.locals.contains_key(name)
+                                && !self.statics.contains_key(name)
+                            {
                                 if let Some(slot) = self
                                     .try_emit_stack_promoted_array(name, value, None, fctx)
                                     .or_else(|| {
@@ -160,6 +162,7 @@ impl LlvmCodegen {
                                 .get(name)
                                 .or_else(|| fctx.locals.get(name))
                                 .map(|s| s.ty.clone())
+                                .or_else(|| self.statics.get(name).map(|(_, ty, _)| ty.clone()))
                         })
                     }
                     _ => None,
@@ -441,6 +444,18 @@ impl LlvmCodegen {
                                                 }
                                             }
                                         }
+                                    } else if let Some((sym, sty, _)) = self.statics.get(name).cloned() {
+                                        let mut rhs_val = rhs;
+                                        if self.is_droppable(&rhs_val.ty)
+                                            && !self.contains_custom_drop(&rhs_val.ty)
+                                            && (!fresh || is_local_ident)
+                                        {
+                                            rhs_val = self.clone_val(&rhs_val);
+                                        } else if fresh && self.is_droppable(&sty) {
+                                            self.mark_expr_escaped(value, fctx);
+                                        }
+                                        let c = self.coerce_val(rhs_val, &sty);
+                                        self.store_into_ptr(&format!("@{sym}"), &c);
                                     } else {
                                         let mut owned = fresh;
                                         let mut rhs_val = rhs;

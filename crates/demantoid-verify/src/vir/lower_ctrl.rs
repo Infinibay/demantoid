@@ -675,26 +675,16 @@ impl<'a> VirLowerer<'a> {
                 {
                     out.push((cname, expr.span));
                 } else if let ExprKind::Ident(n) = &callee.kind {
-                    out.push((n.clone(), expr.span));
+                    out.push((self.resolve_unqualified_any_fn(n), expr.span));
                 } else if let ExprKind::FieldAccess { base, field, .. } = &callee.kind {
                     if let Some(dotted) = Self::extract_dotted_mod_path(base) {
-                        let target_mod = self
-                            .checked
-                            .import_aliases
-                            .get(&dotted)
-                            .cloned()
-                            .unwrap_or(dotted);
+                        let target_mod = self.resolve_module_alias(&dotted).unwrap_or(dotted);
                         out.push((format!("{target_mod}::{field}"), expr.span));
                     }
                     self.collect_all_callees_in_expr(base, var_types, out);
                 } else if let ExprKind::Path { base, member } = &callee.kind {
                     if let Some(dotted) = Self::extract_dotted_mod_path(base) {
-                        let target_mod = self
-                            .checked
-                            .import_aliases
-                            .get(&dotted)
-                            .cloned()
-                            .unwrap_or(dotted);
+                        let target_mod = self.resolve_module_alias(&dotted).unwrap_or(dotted);
                         out.push((format!("{target_mod}::{member}"), expr.span));
                     }
                 }

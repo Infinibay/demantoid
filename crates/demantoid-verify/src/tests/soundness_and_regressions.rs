@@ -1570,3 +1570,163 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn all_modules_resolves_same_module_siblings_and_local_aliases_across_packages() {
+    use demantoid_typeck::{load_and_check_with_cfg, CfgContext};
+
+    let dir = std::env::temp_dir().join(format!(
+        "dm_all_mods_cross_pkg_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(dir.join("pkg_a"));
+    let _ = std::fs::create_dir_all(dir.join("pkg_b"));
+
+    // pkg_a/constants.dm and pkg_b/constants.dm are BOTH imported as `c` in their
+    // respective packages, with DIFFERENT contracts and constants!
+    std::fs::write(
+        dir.join("pkg_a/constants.dm"),
+        r#"module PkgAConsts
+
+pub const HDR_BYTES: UInt64 = 32_u64
+
+pub verified total def align_up_8(n: UInt64) -> res: UInt64
+  requires n <= 262144_u64
+  ensures  res >= n && res < n + 8_u64
+  ensures  (res % 8_u64) == 0_u64 && res <= 262144_u64
+  ((n + 7_u64) / 8_u64) * 8_u64
+end
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("pkg_b/constants.dm"),
+        r#"module PkgBConsts
+
+pub const HDR_BYTES: UInt64 = 64_u64
+
+pub verified total def align_up_8(n: UInt64) -> res: UInt64
+  requires n <= 1024_u64
+  ensures  res >= n && res < n + 8_u64
+  ensures  (res % 8_u64) == 0_u64 && res <= 1024_u64
+  ((n + 7_u64) / 8_u64) * 8_u64
+end
+"#,
+    )
+    .unwrap();
+
+    // Both pkg_a/layout.dm and pkg_b/opcodes.dm define `shm_packet_total_len`!
+    // Furthermore, `packet_pad_bytes` is placed BEFORE `forward_helper` to exercise
+    // Pass 1a forward-reference resolution inside an imported module.
+    std::fs::write(
+        dir.join("pkg_a/layout.dm"),
+        r#"module PkgALayout
+
+import constants as c
+
+pub verified total def packet_pad_bytes(payload_len: UInt64) -> res: UInt64
+  requires payload_len <= 262112_u64
+  ensures  res < 8_u64 && c.HDR_BYTES + payload_len + res == shm_packet_total_len(payload_len)
+  shm_packet_total_len(payload_len) - (c.HDR_BYTES + payload_len)
+end
+
+pub verified total def shm_packet_total_len(payload_len: UInt64) -> res: UInt64
+  requires payload_len <= 262112_u64
+  ensures  res >= c.HDR_BYTES + payload_len && res < c.HDR_BYTES + payload_len + 8_u64
+  ensures  (res % 8_u64) == 0_u64 && res <= 262144_u64
+  c.align_up_8(c.HDR_BYTES + payload_len)
+end
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("pkg_b/opcodes.dm"),
+        r#"module PkgBOpcodes
+
+import constants as c
+
+pub verified total def shm_packet_total_len(payload_len: UInt64) -> res: UInt64
+  requires payload_len <= 960_u64
+  ensures  res >= c.HDR_BYTES + payload_len && res < c.HDR_BYTES + payload_len + 8_u64
+  ensures  (res % 8_u64) == 0_u64 && res <= 1024_u64
+  c.align_up_8(c.HDR_BYTES + payload_len)
+end
+
+pub verified total def op_pad(payload_len: UInt64) -> res: UInt64
+  requires payload_len <= 960_u64
+  ensures  res < 8_u64 && c.HDR_BYTES + payload_len + res == shm_packet_total_len(payload_len)
+  shm_packet_total_len(payload_len) - (c.HDR_BYTES + payload_len)
+end
+"#,
+    )
+    .unwrap();
+
+    // Root also defines a same-named `shm_packet_total_len` with a DIFFERENT contract!
+    std::fs::write(
+        dir.join("main.dm"),
+        r#"module RootPkg
+
+import pkg_a.layout as lay
+import pkg_b.opcodes as op
+
+pub verified total def shm_packet_total_len(x: UInt64) -> res: UInt64
+  requires x <= 100_u64
+  ensures  res == x + 1_u64
+  x + 1_u64
+end
+
+pub verified total def main_check(x: UInt64) -> res: UInt64
+  requires x <= 100_u64
+  ensures  res < 16_u64
+  lay.packet_pad_bytes(x) + op.op_pad(x)
+end
+"#,
+    )
+    .unwrap();
+
+    let checked = load_and_check_with_cfg(&dir.join("main.dm"), None, &CfgContext::host())
+        .expect("cross-package project must typecheck");
+    let opts = VerifyOptions {
+        all_modules: true,
+        ..VerifyOptions::default()
+    };
+    let out = verify_program(&checked, &opts)
+        .expect("--all-modules must resolve same-module siblings & per-module aliases cleanly");
+    assert!(out.verified && out.theorems_proved >= 6);
+
+    // Adversarial soundness negative: weaken pkg_a/layout.dm's sibling `shm_packet_total_len`
+    // so `packet_pad_bytes` is NO LONGER provable; it must NOT leak root's or pkg_b's summary!
+    std::fs::write(
+        dir.join("pkg_a/layout.dm"),
+        r#"module PkgALayout
+
+import constants as c
+
+pub verified total def packet_pad_bytes(payload_len: UInt64) -> res: UInt64
+  requires payload_len <= 262112_u64
+  ensures  res < 8_u64
+  shm_packet_total_len(payload_len) - (c.HDR_BYTES + payload_len)
+end
+
+pub verified total def shm_packet_total_len(payload_len: UInt64) -> res: UInt64
+  requires payload_len <= 262112_u64
+  ensures  res <= 262144_u64
+  0_u64
+end
+"#,
+    )
+    .unwrap();
+
+    let bad_checked = load_and_check_with_cfg(&dir.join("main.dm"), None, &CfgContext::host())
+        .expect("weakened cross-package project must typecheck");
+    verify_program(&bad_checked, &opts)
+        .expect_err("broken sibling contract in imported module MUST fail --all-modules");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
