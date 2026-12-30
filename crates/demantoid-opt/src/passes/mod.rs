@@ -41,7 +41,15 @@ pub fn optimize_program(
     let mut opt = checked.clone();
     let mut stats = OptStats::default();
 
-    // 1. Collect top-level ConstDecl values per program with tombstones so local
+    // 1. Pre-pass Dead Function Elimination (when `main` exists) so constant folding,
+    //    propagation, and bound simplification never waste time on hundreds of unreachable
+    //    imported stdlib functions.
+    let has_main = has_main_fn(&opt.program.items);
+    if has_main {
+        eliminate_dead_functions(&mut opt, cfg, &mut stats);
+    }
+
+    // 2. Collect top-level ConstDecl values per program with tombstones so local
     //    non-foldable/colliding consts shadow imported pub consts instead of leaking them.
     let mut pub_const_values: HashMap<String, Option<ConstValue>> = HashMap::new();
     let mut imported_local_envs: Vec<HashMap<String, Option<ConstValue>>> =
@@ -185,8 +193,9 @@ pub fn optimize_program(
         }
     }
 
-    // 3. Dead Function Elimination (only if `main` exists).
-    if has_main_fn(&opt.program.items) {
+    // 3. Post-pass Dead Function Elimination (only if constant folding eliminated dead
+    //    branches that may have made additional functions unreachable).
+    if has_main && stats.dead_branches_removed > 0 {
         eliminate_dead_functions(&mut opt, cfg, &mut stats);
     }
 

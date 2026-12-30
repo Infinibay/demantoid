@@ -125,6 +125,7 @@ fn main() -> ExitCode {
             let rt_path = resolve_rt();
             cmd_test(&args[1..], std_root.as_deref(), rt_path.as_deref())
         }
+        "cache" => cache::cmd_cache(&args[1..]),
         "lsp" => cmd_lsp(std_root),
         other => {
             let help = match util::suggest_subcommand(other) {
@@ -181,8 +182,10 @@ fn print_usage() {
     println!("  dm doc    <file.dm|dir> [--out <dir>]       Generate Markdown docs from `#` comments & contracts");
     println!("  dm repl                                     Start interactive Demantoid REPL");
     println!("  dm init   <dir>                             Scaffold a new Demantoid project");
-    println!("  dm test   [path] [--filter <substr>] [-O0..-O3|-Os|-Oz|-Ofast]");
-    println!("                                              Discover & run `*_test.dm` / `*_spec.dm` suites natively with #[cfg(test)] (default -O1)");
+    println!("  dm test   [path] [--watch|--online|-w] [--filter <substr>] [-O0..-O3|-Os|-Oz|-Ofast]");
+    println!("                                              Discover & run `*_test.dm` / `*_spec.dm` suites natively (or watch continuously on save)");
+    println!("  dm cache  <status|verify [--repair]|gc [--max-mb N]|clean> [--dir <path>]");
+    println!("                                              Inspect, verify, prune, or clean the versioned incremental build cache");
     println!("  dm lsp                                      Start the stdio JSON-RPC 2.0 Language Server");
     println!("  dm --version | -V                           Print compiler version");
     println!("  Global options: --color=auto|always|never");

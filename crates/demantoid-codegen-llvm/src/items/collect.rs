@@ -320,6 +320,10 @@ impl LlvmCodegen {
             for item in mod_items {
                 match &item.kind {
                     ItemKind::Fn(f) => {
+                        if f.modifiers.is_spec {
+                            self.spec_fn_names.insert(f.name.clone());
+                            continue;
+                        }
                         let mut all_names = vec![f.name.clone()];
                         for attr in item.attrs.iter().chain(f.attrs.iter()) {
                             if attr.name == "alias" {
@@ -422,6 +426,11 @@ impl LlvmCodegen {
                         }
                     }
                     ItemKind::Impl(im) => {
+                        for m in &im.methods {
+                            if m.modifiers.is_spec {
+                                self.spec_fn_names.insert(m.name.clone());
+                            }
+                        }
                         let raw_target = self.type_ident(&im.target_ty);
                         let target = Self::canonical_builtin_target(&raw_target).to_string();
                         let is_drop = im
@@ -564,6 +573,11 @@ impl LlvmCodegen {
                         }
                     }
                     ItemKind::Extend(ex) => {
+                        for m in &ex.methods {
+                            if m.modifiers.is_spec {
+                                self.spec_fn_names.insert(m.name.clone());
+                            }
+                        }
                         let raw_target = self.type_ident(&ex.target_ty);
                         let target = Self::canonical_builtin_target(&raw_target).to_string();
                         if self.generic_structs.contains_key(&target) {

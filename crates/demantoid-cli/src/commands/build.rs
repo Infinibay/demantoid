@@ -7,6 +7,10 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{verify_program, VerifyOptions};
 
 use crate::args::{resolve_target_spec, try_parse_bench_flag, try_parse_target_arg, OptOverrides};
+use crate::cache::{
+    compute_artifact_key, copy_cached_binary_to, get_verified_cached_binary, resolve_cache_dir,
+    store_cached_binary, BuildKeyInput,
+};
 use crate::manifest::{discover_manifest, ensure_git_deps};
 use crate::util::{cli_error, render_errors};
 
@@ -190,6 +194,102 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
         }
     }
     let target = resolve_target_spec(target_spec, os_override);
+    let cache_dir = resolve_cache_dir(manifest.as_ref());
+    let use_cache = !opt_overrides.no_cache;
+    let is_shared = shared_flag
+        || output.as_ref().is_some_and(|p| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            name.ends_with(".so")
+                || name.contains(".so.")
+                || name.ends_with(".dylib")
+                || name.ends_with(".dll")
+        });
+
+    // Ultra-fast Level-1 whole-binary cache check BEFORE parsing/typechecking when unchanged
+    // (100% sound: artifacts are only cached after typecheck + codegen + link succeed, and the
+    // key hashes root source + all transitive local & std imports + dm binary + LLVM + runtime + all flags).
+    if use_cache
+        && !verified_gate
+        && !freestanding_flag
+        && !target.is_bare_metal()
+        && !opt_overrides.to_codegen_options(OptLevel::O2, target, false, Vec::new(), Vec::new(), Vec::new()).emit_opt_report
+        && opt_overrides.emit_asm.is_none()
+        && rt_path.is_some()
+    {
+        let prelim_opts = {
+            let mut o = opt_overrides.to_codegen_options(
+                OptLevel::O2,
+                target,
+                verified_gate,
+                link_libs.clone(),
+                link_dirs.clone(),
+                c_sources.clone(),
+            );
+            o.freestanding = false;
+            o.shared = is_shared;
+            o.linker_script = linker_script.clone();
+            o.source_file = Some(PathBuf::from(&path));
+            o
+        };
+        let prelim_pipe = opt_overrides.to_pipeline_options();
+        let prelim_out = output.clone().unwrap_or_else(|| {
+            let stem = Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("a.out");
+            if is_shared {
+                match target.os {
+                    TargetOs::Windows => PathBuf::from(format!("{stem}.dll")),
+                    TargetOs::Macos => PathBuf::from(format!("lib{stem}.dylib")),
+                    _ => PathBuf::from(format!("lib{stem}.so")),
+                }
+            } else if target.supports_native_host_link() {
+                if target.os == TargetOs::Windows {
+                    PathBuf::from(format!("{stem}.exe"))
+                } else {
+                    PathBuf::from(stem)
+                }
+            } else {
+                PathBuf::from(format!("{stem}.o"))
+            }
+        });
+        let prelim_emit = opt_overrides.emit_targets(&prelim_out);
+        let can_fast_hit = prelim_emit.emit_llvm.is_none()
+            && prelim_emit.emit_llvm_unopt.is_none()
+            && prelim_emit.emit_bc.is_none()
+            && prelim_emit.emit_asm.is_none()
+            && prelim_pipe.pgo_mode == demantoid_codegen_llvm::pipeline::PgoMode::None
+            && !prelim_pipe.rt_bitcode_lto;
+        if can_fast_hit {
+            if let Some(rt) = rt_path {
+                if let Some(key) = compute_artifact_key(&BuildKeyInput {
+                    source_path: Path::new(&path),
+                    opts: &prelim_opts,
+                    verified_gate,
+                    cfg_test,
+                    cfg_bench,
+                    cfg_bench_name: cfg_bench_name.as_deref(),
+                    rt_path: rt,
+                    std_root,
+                }) {
+                    if let Some(cached) = get_verified_cached_binary(&cache_dir, &key) {
+                        if copy_cached_binary_to(&cached, &prelim_out).is_ok() {
+                            println!(
+                                "BUILT {} -> {} (target={}, opt={}, lto={}, cached)",
+                                path,
+                                prelim_out.display(),
+                                target.triple(),
+                                prelim_opts.opt_level.as_flag(),
+                                prelim_opts.lto.as_str(),
+                            );
+                            return ExitCode::SUCCESS;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let cfg = target
         .cfg_context(false)
         .with_freestanding(freestanding_flag || target.is_bare_metal())
@@ -222,7 +322,11 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
 
     // Iron Rule: if `--verified`, the native verifier MUST prove all obligations before emitting a binary!
     if verified_gate {
-        match verify_program(&checked, &VerifyOptions::default()) {
+        let v_opts = VerifyOptions {
+            cache_dir: if use_cache { Some(cache_dir.clone()) } else { None },
+            ..VerifyOptions::default()
+        };
+        match verify_program(&checked, &v_opts) {
             Ok(outcome) => {
                 println!(
                     "VERIFIED {path} ({}/{} theorems proved by native Demantoid verifier)",
@@ -242,15 +346,6 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
             }
         }
     }
-
-    let is_shared = shared_flag
-        || output.as_ref().is_some_and(|p| {
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            name.ends_with(".so")
-                || name.contains(".so.")
-                || name.ends_with(".dylib")
-                || name.ends_with(".dll")
-        });
 
     let out_path = output.unwrap_or_else(|| {
         if let Some(ref asm) = opt_overrides.emit_asm {
@@ -296,19 +391,75 @@ pub(crate) fn cmd_build(args: &[String], std_root: Option<&Path>, rt_path: Optio
     opts.linker_script = linker_script;
     opts.source_file = Some(PathBuf::from(&path));
     let emit = opt_overrides.emit_targets(&out_path);
-    let pipeline_opts = opt_overrides.to_pipeline_options();
+    let mut pipeline_opts = opt_overrides.to_pipeline_options();
+    if use_cache && pipeline_opts.cache_dir.is_none() {
+        pipeline_opts.cache_dir = Some(cache_dir.clone());
+    }
+
+    // Level-1 whole-binary cache fast path for unchanged builds (when no IR/asm/PGO/report dump requested)
+    let can_use_bin_cache = use_cache
+        && !opts.emit_opt_report
+        && emit.emit_llvm.is_none()
+        && emit.emit_llvm_unopt.is_none()
+        && emit.emit_bc.is_none()
+        && emit.emit_asm.is_none()
+        && pipeline_opts.pgo_mode == demantoid_codegen_llvm::pipeline::PgoMode::None
+        && !pipeline_opts.rt_bitcode_lto;
+
+    let artifact_key = if can_use_bin_cache {
+        compute_artifact_key(&BuildKeyInput {
+            source_path: Path::new(&path),
+            opts: &opts,
+            verified_gate,
+            cfg_test,
+            cfg_bench,
+            cfg_bench_name: checked.cfg.bench_name.as_deref(),
+            rt_path: rt,
+            std_root,
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref key) = artifact_key {
+        if let Some(cached) = get_verified_cached_binary(&cache_dir, key) {
+            if copy_cached_binary_to(&cached, &out_path).is_ok() {
+                println!(
+                    "BUILT {} -> {} (target={}, opt={}, lto={}, cached)",
+                    path,
+                    out_path.display(),
+                    target.triple(),
+                    opts.opt_level.as_flag(),
+                    opts.lto.as_str(),
+                );
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
 
     match pipeline::with_pipeline_options(pipeline_opts, || {
         compile_to_native_full(&checked, &opts, rt, &emit)
     }) {
         Ok(stats) => {
+            if let Some(ref key) = artifact_key {
+                store_cached_binary(&cache_dir, key, &out_path);
+            }
+            let inc_note = if stats.cgu_total > 0 && (opt_overrides.cache_stats || stats.cgu_cached > 0) {
+                format!(
+                    ", incremental={}/{} cached",
+                    stats.cgu_cached, stats.cgu_total
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "BUILT {} -> {} (target={}, opt={}, lto={})",
+                "BUILT {} -> {} (target={}, opt={}, lto={}{})",
                 path,
                 out_path.display(),
                 target.triple(),
                 opts.opt_level.as_flag(),
                 opts.lto.as_str(),
+                inc_note,
             );
             if opts.emit_opt_report {
                 print!("{}", stats.format_report(&opts.to_opt_config()));

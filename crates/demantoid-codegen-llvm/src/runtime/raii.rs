@@ -2040,7 +2040,7 @@ impl LlvmCodegen {
             let contracts = fctx.contracts.clone();
             let fname = fctx.fn_name.clone();
             for c in &contracts {
-                if matches!(c.kind, ContractKind::Ensures) {
+                if matches!(c.kind, ContractKind::Ensures) && !self.expr_uses_spec_fn(&c.expr) {
                     let ev = self.emit_expr(&c.expr, fctx);
                     self.emit_contract_assert("ensures", &fname, &ev);
                 }

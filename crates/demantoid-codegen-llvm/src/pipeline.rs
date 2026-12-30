@@ -9,6 +9,7 @@
 //! 5. Target machine codegen via `llc` (assembly or object file) and native linking via `clang`.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,10 +51,14 @@ pub struct PipelineOptions {
     pub emit_relocs: bool,
     /// Enable cross-language bitcode LTO with `libdemantoid_rt.bc` when LLVM versions match.
     pub rt_bitcode_lto: bool,
+    /// Optional `.dm-cache/` directory for incremental per-fragment `.o` caching.
+    pub cache_dir: Option<PathBuf>,
+    /// Disable incremental `.o` cache reads/writes (e.g. `--no-cache` or `DM_NO_CACHE=1`).
+    pub disable_cache: bool,
 }
 
 impl PipelineOptions {
-    /// Constructs default pipeline options, reading `DEMANTOID_RT_LTO` from the environment.
+    /// Constructs default pipeline options, reading `DEMANTOID_RT_LTO` and `DM_NO_CACHE` from the environment.
     pub fn from_env() -> Self {
         let rt_bitcode_lto = std::env::var("DEMANTOID_RT_LTO")
             .ok()
@@ -63,10 +68,24 @@ impl PipelineOptions {
                     "1" | "true" | "yes" | "on"
                 )
             });
+        let disable_cache = std::env::var("DM_NO_CACHE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        let cache_dir = std::env::var("DM_CACHE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         Self {
             pgo_mode: PgoMode::None,
             emit_relocs: false,
             rt_bitcode_lto,
+            cache_dir,
+            disable_cache,
         }
     }
 }
@@ -397,6 +416,8 @@ pub struct LinkConfig {
     pub exported_syms: Vec<String>,
     pub linker_script: Option<PathBuf>,
     pub debug_info: bool,
+    pub root_fn_syms: HashSet<String>,
+    pub sym_to_module: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,21 +513,29 @@ const CORE_RT_SYMBOLS: &[&str] = &[
     "dm_rt_time_monotonic_ns",
 ];
 
-fn select_runtime_link_mode_from_obj(
-    obj_path: &Path,
+fn select_runtime_link_mode_from_objs(
+    obj_paths: &[PathBuf],
+    defined_syms: &HashSet<&str>,
     fallback_ir: &str,
     has_core_lib: bool,
 ) -> RuntimeLinkMode {
-    if let Ok(out) = Command::new("llvm-nm")
-        .args(["--undefined-only", "--just-symbol-name"])
-        .arg(obj_path)
-        .output()
-    {
+    if obj_paths.is_empty() {
+        return select_runtime_link_mode(fallback_ir, has_core_lib);
+    }
+    let mut cmd = Command::new("llvm-nm");
+    cmd.args(["--undefined-only", "--just-symbol-name"]);
+    for obj in obj_paths {
+        cmd.arg(obj);
+    }
+    if let Ok(out) = cmd.output() {
         if out.status.success() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let mut any_rt = false;
             for line in stdout.lines() {
                 let raw = line.trim();
+                if raw.is_empty() || raw.ends_with(':') {
+                    continue;
+                }
                 if raw.starts_with("_ZN")
                     || raw.starts_with("__ZN")
                     || raw.starts_with("rust_")
@@ -518,6 +547,9 @@ fn select_runtime_link_mode_from_obj(
                     .strip_prefix('_')
                     .filter(|s| s.starts_with("dm_") || s.starts_with("dme_"))
                     .unwrap_or(raw);
+                if defined_syms.contains(sym) {
+                    continue;
+                }
                 if sym.starts_with("dm_") || sym.starts_with("dme_") {
                     any_rt = true;
                     if !has_core_lib || !CORE_RT_SYMBOLS.contains(&sym) {
@@ -1308,6 +1340,83 @@ pub fn run_llvm_pipeline_with_options(
     let use_fast_math = opt_cfg.fast_math || opt_cfg.level.is_fast_math();
 
     // -------------------------------------------------------------------------
+    // Fast Path: Function/Module-Fragment Incremental Compilation + Parallel CGUs
+    // -------------------------------------------------------------------------
+    let spec = opt_cfg.target_spec();
+    let use_incremental_cgus = spec.supports_native_host_link()
+        && !link_cfg.freestanding
+        && emit.emit_llvm.is_none()
+        && emit.emit_llvm_unopt.is_none()
+        && emit.emit_bc.is_none()
+        && emit.emit_asm.is_none()
+        && pipeline_opts.pgo_mode == PgoMode::None
+        && !pipeline_opts.rt_bitcode_lto
+        && opt_cfg.lto != LtoMode::Full;
+
+    if use_incremental_cgus {
+        let parsed = crate::incremental::ParsedIrModule::parse(raw_ir);
+        if !parsed.functions.is_empty() {
+            let mut backend_args = llc_args(opt_cfg, &cpu, mattr_arg.as_deref());
+            if link_cfg.shared
+                && !matches!(spec.os, TargetOs::Windows | TargetOs::Wasi)
+                && spec.arch != TargetArch::Wasm32
+                && !backend_args.iter().any(|a| a.starts_with("-relocation-model="))
+            {
+                backend_args.push("-relocation-model=pic".to_string());
+            }
+            let cgu_pipeline = build_opt_pipeline(opt_cfg.level, false);
+            let effective_cache_dir = if pipeline_opts.disable_cache {
+                None
+            } else {
+                pipeline_opts.cache_dir.as_deref()
+            };
+            let inc = crate::incremental::compile_module_incremental(
+                &parsed,
+                &link_cfg.root_fn_syms,
+                &link_cfg.sym_to_module,
+                opt_cfg,
+                &cpu,
+                mattr_arg.as_deref(),
+                cgu_pipeline,
+                &backend_args,
+                link_cfg.shared,
+                link_cfg.debug_info,
+                effective_cache_dir,
+                &temps.dir,
+            )?;
+            stats.cgu_total = inc.cgu_total;
+            stats.cgu_cached = inc.cgu_cached;
+            stats.cgu_compiled = inc.cgu_compiled;
+            stats.llvm_opt_ms = inc.llvm_opt_ms;
+            stats.ir_lines_after = stats.ir_lines_before;
+
+            let defined_syms: HashSet<&str> = parsed
+                .functions
+                .iter()
+                .map(|f| f.sym.as_str())
+                .collect();
+            let c_linked = vec![false; link_cfg.c_sources.len()];
+            link_native_objects(
+                &inc.obj_paths,
+                &defined_syms,
+                raw_ir,
+                opt_cfg,
+                link_cfg,
+                pipeline_opts,
+                emit,
+                &cpu,
+                &features,
+                use_fast_math,
+                &c_linked,
+                false,
+                &mut temps,
+            )?;
+            drop(temps);
+            return Ok(());
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Stage 3: Full-LTO User C Source Bitcode Linking + Optional Rust Runtime Bitcode LTO
     // -------------------------------------------------------------------------
     let mut c_sources_linked_in_ir = vec![false; link_cfg.c_sources.len()];
@@ -1642,172 +1751,22 @@ pub fn run_llvm_pipeline_with_options(
             &format!("emit native object for {}", spec.triple()),
         )?;
 
-        let mut link_cmd = Command::new("clang");
-        link_cmd.arg(format!("--target={}", spec.triple()));
-        if link_cfg.shared {
-            if spec.os == TargetOs::Macos {
-                link_cmd.arg("-dynamiclib");
-            } else {
-                link_cmd.arg("-shared");
-            }
-        }
-        if opt_cfg.level == OptLevel::O0 || link_cfg.debug_info {
-            link_cmd.arg("-g");
-        }
-        if matches!(spec.os, TargetOs::Linux | TargetOs::Freebsd) && has_lld() {
-            link_cmd.arg("-fuse-ld=lld");
-        }
-        // Smart dead-stripping: only link referenced functions/data from user code, std/, and demantoid-rt.
-        let strip_all = opt_cfg.level.is_size() && !link_cfg.debug_info && !link_cfg.shared;
-        match spec.os {
-            TargetOs::Linux | TargetOs::Freebsd => {
-                link_cmd.arg("-Wl,--gc-sections");
-                if has_lld() {
-                    link_cmd.arg("-Wl,--icf=safe");
-                }
-                if link_cfg.shared {
-                    // Hide all symbols pulled from static archives (`libdemantoid_rt.a`, etc.)
-                    // and export ONLY `#[export(...)]` C-ABI symbols so the `.so` never clashes
-                    // with symbols in host applications (`vkcube`, Blender, DXVK, etc.).
-                    link_cmd.arg("-Wl,--exclude-libs,ALL");
-                    if !link_cfg.exported_syms.is_empty() {
-                        let ver_path = temps.make_temp("dm_exports", "ver");
-                        let mut script = String::from("{\n  global:\n");
-                        for sym in &link_cfg.exported_syms {
-                            script.push_str(&format!("    {sym};\n"));
-                        }
-                        script.push_str("  local:\n    *;\n};\n");
-                        std::fs::write(&ver_path, script).map_err(|e| {
-                            diag(format!("failed to write linker version script: {e}"))
-                        })?;
-                        link_cmd.arg(format!("-Wl,--version-script={}", ver_path.display()));
-                    }
-                }
-                if strip_all {
-                    link_cmd.arg("-Wl,--strip-all");
-                } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
-                    link_cmd.arg("-Wl,--strip-debug");
-                }
-            }
-            TargetOs::Macos => {
-                link_cmd.arg("-Wl,-dead_strip");
-                if link_cfg.shared && !link_cfg.exported_syms.is_empty() {
-                    let exp_path = temps.make_temp("dm_exports", "exp");
-                    let mut list = String::new();
-                    for sym in &link_cfg.exported_syms {
-                        list.push_str(&format!("_{sym}\n"));
-                    }
-                    std::fs::write(&exp_path, list).map_err(|e| {
-                        diag(format!("failed to write macOS exported symbols list: {e}"))
-                    })?;
-                    link_cmd.arg("-Wl,-exported_symbols_list").arg(&exp_path);
-                }
-                if strip_all {
-                    link_cmd.arg("-Wl,-S").arg("-Wl,-x");
-                } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
-                    link_cmd.arg("-Wl,-S");
-                }
-            }
-            TargetOs::Windows => {
-                if spec.triple().contains("msvc") {
-                    link_cmd.arg("-Wl,/OPT:REF");
-                } else {
-                    link_cmd.arg("-Wl,--gc-sections");
-                    if link_cfg.shared {
-                        link_cmd.arg("-Wl,--exclude-libs,ALL");
-                    }
-                    if strip_all {
-                        link_cmd.arg("-Wl,--strip-all");
-                    } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
-                        link_cmd.arg("-Wl,--strip-debug");
-                    }
-                }
-            }
-            _ => {}
-        }
-        for flag in pgo_and_bolt_link_args(
-            &pipeline_opts.pgo_mode,
-            pipeline_opts.emit_relocs,
-            spec.os,
-        ) {
-            link_cmd.arg(flag);
-        }
-        link_cmd.arg(&obj_path);
-
-        let has_unlinked_c_file = link_cfg.c_sources.iter().enumerate().any(|(idx, path)| {
-            !c_sources_linked_in_ir.get(idx).copied().unwrap_or(false)
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("c"))
-        });
-
-        if has_unlinked_c_file {
-            link_cmd
-                .arg(clang_opt_flag(opt_cfg.level))
-                .arg("-fno-math-errno");
-            append_clang_target_args(&mut link_cmd, opt_cfg.target, &cpu, &features, use_fast_math);
-        }
-
-        for (idx, c_src) in link_cfg.c_sources.iter().enumerate() {
-            if !c_sources_linked_in_ir.get(idx).copied().unwrap_or(false) {
-                link_cmd.arg(c_src);
-            }
-        }
-
-        // Smart 3-tier runtime selection:
-        //   - None:     zero external `@dm_*` calls -> skip runtime completely (~4 KB binary!)
-        //   - CoreOnly: all `@dm_*` calls satisfied by `#![no_std]` `libdemantoid_rt_core.a` (~8-20 KB, 0 Rust std!)
-        //   - Full:     needs full `libdemantoid_rt.a` (String/Array/DME/FS/Net/Sync/GPU)
-        let rt_core_name = if cfg!(windows) {
-            "demantoid_rt_core.lib"
-        } else {
-            "libdemantoid_rt_core.a"
-        };
-        let rt_core_path = link_cfg.runtime_c_path.with_file_name(rt_core_name);
-        let rt_mode = if rt_bitcode_merged {
-            RuntimeLinkMode::Full
-        } else {
-            select_runtime_link_mode_from_obj(&obj_path, raw_ir, rt_core_path.is_file())
-        };
-        match rt_mode {
-            RuntimeLinkMode::None => {}
-            RuntimeLinkMode::CoreOnly => {
-                link_cmd.arg(&rt_core_path);
-            }
-            RuntimeLinkMode::Full => {
-                link_cmd.arg(&link_cfg.runtime_c_path);
-            }
-        }
-
-        for dir in &link_cfg.link_dirs {
-            link_cmd.arg(format!("-L{dir}"));
-        }
-        for lib in &link_cfg.link_libs {
-            link_cmd.arg(format!("-l{lib}"));
-        }
-        for lib in &link_cfg.auto_libs {
-            if !link_cfg.link_libs.contains(lib) {
-                link_cmd.arg(format!("-l{lib}"));
-            }
-        }
-
-        if spec.os == TargetOs::Windows {
-            link_cmd.args(["-lws2_32", "-lbcrypt", "-luserenv", "-lntdll"]);
-        } else {
-            if spec.needs_libm() {
-                link_cmd.arg("-lm");
-            }
-            if spec.needs_lpthread() {
-                link_cmd.arg("-lpthread");
-            }
-            if spec.os == TargetOs::Linux {
-                link_cmd.arg("-ldl");
-            }
-        }
-        link_cmd.arg("-o").arg(emit.output_path);
-
-        run_tool("clang", &mut link_cmd, "native link")?;
+        let empty_defined = HashSet::new();
+        link_native_objects(
+            &[obj_path],
+            &empty_defined,
+            raw_ir,
+            opt_cfg,
+            link_cfg,
+            pipeline_opts,
+            emit,
+            &cpu,
+            &features,
+            use_fast_math,
+            &c_sources_linked_in_ir,
+            rt_bitcode_merged,
+            &mut temps,
+        )?;
     } else {
         // Cross-target object emission (x86 / ARM64 / ARM32 / RISC-V 64 / Wasm32 / Windows / macOS / FreeBSD / WASI)
         let mut llc_cmd = Command::new("llc");
@@ -1826,6 +1785,190 @@ pub fn run_llvm_pipeline_with_options(
     }
 
     drop(temps);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_native_objects(
+    obj_paths: &[PathBuf],
+    defined_syms: &HashSet<&str>,
+    raw_ir: &str,
+    opt_cfg: &OptConfig,
+    link_cfg: &LinkConfig,
+    pipeline_opts: &PipelineOptions,
+    emit: &EmitTargets<'_>,
+    cpu: &str,
+    features: &[String],
+    use_fast_math: bool,
+    c_sources_linked_in_ir: &[bool],
+    rt_bitcode_merged: bool,
+    temps: &mut TempFileGuard,
+) -> Result<(), Vec<Diagnostic>> {
+    let spec = opt_cfg.target_spec();
+    let mut link_cmd = Command::new("clang");
+    link_cmd.arg(format!("--target={}", spec.triple()));
+    if link_cfg.shared {
+        if spec.os == TargetOs::Macos {
+            link_cmd.arg("-dynamiclib");
+        } else {
+            link_cmd.arg("-shared");
+        }
+    }
+    if opt_cfg.level == OptLevel::O0 || link_cfg.debug_info {
+        link_cmd.arg("-g");
+    }
+    if matches!(spec.os, TargetOs::Linux | TargetOs::Freebsd) && has_lld() {
+        link_cmd.arg("-fuse-ld=lld");
+    }
+    // Smart dead-stripping: only link referenced functions/data from user code, std/, and demantoid-rt.
+    let strip_all = opt_cfg.level.is_size() && !link_cfg.debug_info && !link_cfg.shared;
+    match spec.os {
+        TargetOs::Linux | TargetOs::Freebsd => {
+            link_cmd.arg("-Wl,--gc-sections");
+            if has_lld() {
+                link_cmd.arg("-Wl,--icf=safe");
+            }
+            if link_cfg.shared {
+                link_cmd.arg("-Wl,--exclude-libs,ALL");
+                if !link_cfg.exported_syms.is_empty() {
+                    let ver_path = temps.make_temp("dm_exports", "ver");
+                    let mut script = String::from("{\n  global:\n");
+                    for sym in &link_cfg.exported_syms {
+                        script.push_str(&format!("    {sym};\n"));
+                    }
+                    script.push_str("  local:\n    *;\n};\n");
+                    std::fs::write(&ver_path, script)
+                        .map_err(|e| diag(format!("failed to write linker version script: {e}")))?;
+                    link_cmd.arg(format!("-Wl,--version-script={}", ver_path.display()));
+                }
+            }
+            if strip_all {
+                link_cmd.arg("-Wl,--strip-all");
+            } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
+                link_cmd.arg("-Wl,--strip-debug");
+            }
+        }
+        TargetOs::Macos => {
+            link_cmd.arg("-Wl,-dead_strip");
+            if link_cfg.shared && !link_cfg.exported_syms.is_empty() {
+                let exp_path = temps.make_temp("dm_exports", "exp");
+                let mut list = String::new();
+                for sym in &link_cfg.exported_syms {
+                    list.push_str(&format!("_{sym}\n"));
+                }
+                std::fs::write(&exp_path, list).map_err(|e| {
+                    diag(format!("failed to write macOS exported symbols list: {e}"))
+                })?;
+                link_cmd.arg("-Wl,-exported_symbols_list").arg(&exp_path);
+            }
+            if strip_all {
+                link_cmd.arg("-Wl,-S").arg("-Wl,-x");
+            } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
+                link_cmd.arg("-Wl,-S");
+            }
+        }
+        TargetOs::Windows => {
+            if spec.triple().contains("msvc") {
+                link_cmd.arg("-Wl,/OPT:REF");
+            } else {
+                link_cmd.arg("-Wl,--gc-sections");
+                if link_cfg.shared {
+                    link_cmd.arg("-Wl,--exclude-libs,ALL");
+                }
+                if strip_all {
+                    link_cmd.arg("-Wl,--strip-all");
+                } else if opt_cfg.level != OptLevel::O0 && !link_cfg.debug_info {
+                    link_cmd.arg("-Wl,--strip-debug");
+                }
+            }
+        }
+        _ => {}
+    }
+    for flag in pgo_and_bolt_link_args(
+        &pipeline_opts.pgo_mode,
+        pipeline_opts.emit_relocs,
+        spec.os,
+    ) {
+        link_cmd.arg(flag);
+    }
+    for obj in obj_paths {
+        link_cmd.arg(obj);
+    }
+
+    let has_unlinked_c_file = link_cfg.c_sources.iter().enumerate().any(|(idx, path)| {
+        !c_sources_linked_in_ir.get(idx).copied().unwrap_or(false)
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("c"))
+    });
+
+    if has_unlinked_c_file {
+        link_cmd
+            .arg(clang_opt_flag(opt_cfg.level))
+            .arg("-fno-math-errno");
+        append_clang_target_args(&mut link_cmd, opt_cfg.target, cpu, features, use_fast_math);
+    }
+
+    for (idx, c_src) in link_cfg.c_sources.iter().enumerate() {
+        if !c_sources_linked_in_ir.get(idx).copied().unwrap_or(false) {
+            link_cmd.arg(c_src);
+        }
+    }
+
+    // Smart 3-tier runtime selection:
+    //   - None:     zero external `@dm_*` calls -> skip runtime completely (~4 KB binary!)
+    //   - CoreOnly: all `@dm_*` calls satisfied by `#![no_std]` `libdemantoid_rt_core.a` (~8-20 KB, 0 Rust std!)
+    //   - Full:     needs full `libdemantoid_rt.a` (String/Array/DME/FS/Net/Sync/GPU)
+    let rt_core_name = if cfg!(windows) {
+        "demantoid_rt_core.lib"
+    } else {
+        "libdemantoid_rt_core.a"
+    };
+    let rt_core_path = link_cfg.runtime_c_path.with_file_name(rt_core_name);
+    let rt_mode = if rt_bitcode_merged {
+        RuntimeLinkMode::Full
+    } else {
+        select_runtime_link_mode_from_objs(obj_paths, defined_syms, raw_ir, rt_core_path.is_file())
+    };
+    match rt_mode {
+        RuntimeLinkMode::None => {}
+        RuntimeLinkMode::CoreOnly => {
+            link_cmd.arg(&rt_core_path);
+        }
+        RuntimeLinkMode::Full => {
+            link_cmd.arg(&link_cfg.runtime_c_path);
+        }
+    }
+
+    for dir in &link_cfg.link_dirs {
+        link_cmd.arg(format!("-L{dir}"));
+    }
+    for lib in &link_cfg.link_libs {
+        link_cmd.arg(format!("-l{lib}"));
+    }
+    for lib in &link_cfg.auto_libs {
+        if !link_cfg.link_libs.contains(lib) {
+            link_cmd.arg(format!("-l{lib}"));
+        }
+    }
+
+    if spec.os == TargetOs::Windows {
+        link_cmd.args(["-lws2_32", "-lbcrypt", "-luserenv", "-lntdll"]);
+    } else {
+        if spec.needs_libm() {
+            link_cmd.arg("-lm");
+        }
+        if spec.needs_lpthread() {
+            link_cmd.arg("-lpthread");
+        }
+        if spec.os == TargetOs::Linux {
+            link_cmd.arg("-ldl");
+        }
+    }
+    link_cmd.arg("-o").arg(emit.output_path);
+
+    run_tool("clang", &mut link_cmd, "native link")?;
     Ok(())
 }
 
@@ -1851,6 +1994,8 @@ mod tests {
             exported_syms: Vec::new(),
             linker_script: None,
             debug_info: false,
+            root_fn_syms: HashSet::new(),
+            sym_to_module: HashMap::new(),
         }
     }
 
@@ -2147,6 +2292,8 @@ entry:
             pgo_mode: PgoMode::None,
             emit_relocs: false,
             rt_bitcode_lto: true,
+            cache_dir: None,
+            disable_cache: false,
         };
         let emit = EmitTargets {
             output_path: &bin,
@@ -2216,6 +2363,8 @@ exit:
             pgo_mode: PgoMode::Generate,
             emit_relocs: false,
             rt_bitcode_lto: false,
+            cache_dir: None,
+            disable_cache: false,
         };
         let mut stats = OptStats::default();
         run_llvm_pipeline_with_options(
@@ -2245,6 +2394,8 @@ exit:
             pgo_mode: PgoMode::Use(profraw.clone()),
             emit_relocs: true,
             rt_bitcode_lto: false,
+            cache_dir: None,
+            disable_cache: false,
         };
         let mut use_raw_stats = OptStats::default();
         run_llvm_pipeline_with_options(
@@ -2286,6 +2437,8 @@ exit:
             pgo_mode: PgoMode::Use(profdata),
             emit_relocs: true,
             rt_bitcode_lto: false,
+            cache_dir: None,
+            disable_cache: false,
         };
         let mut use_data_stats = OptStats::default();
         run_llvm_pipeline_with_options(

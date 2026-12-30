@@ -1033,6 +1033,15 @@ fn ansi(code: &str, text: &str) -> String {
 }
 
 fn matches_env_filter(full_name: &str) -> bool {
+    if let Ok(exact) = std::env::var("DM_TEST_EXACT_FILTERS") {
+        if !exact.is_empty()
+            && !exact
+                .lines()
+                .any(|target| !target.is_empty() && target == full_name)
+        {
+            return false;
+        }
+    }
     match std::env::var("DM_TEST_FILTER") {
         Ok(flt) if !flt.is_empty() => full_name.contains(&flt),
         _ => true,

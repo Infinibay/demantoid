@@ -664,6 +664,14 @@ impl SpecSuite
   end
 
   def matches_filter?(full_name: StrView) -> Bool
+    if Env.has?("DM_TEST_EXACT_FILTERS")
+      exact = Env.get("DM_TEST_EXACT_FILTERS")
+      if !exact.empty?
+        wrapped = "\n#{exact}\n"
+        needle = "\n#{full_name}\n"
+        return false if wrapped.find(needle).none?
+      end
+    end
     return true if @filter.empty?
     full_name.find(@filter).some?
   end

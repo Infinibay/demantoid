@@ -88,8 +88,9 @@ impl LlvmCodegen {
             if !llvm_toks.is_empty() {
                 let helper_id = self.lambda_counter;
                 self.lambda_counter += 1;
-                let helper_name = format!("dm_cpudisp_{helper_id}");
-                let env_ty_name = format!("%cpudisp_env_{helper_id}");
+                let parent_tag = sanitize_sym(&fctx.llvm_name);
+                let helper_name = format!("dm_cpudisp_{parent_tag}_{helper_id}");
+                let env_ty_name = format!("%cpudisp_env_{parent_tag}_{helper_id}");
 
                 let mut referenced = HashSet::new();
                 for s in &arm.body {

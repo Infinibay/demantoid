@@ -1,6 +1,7 @@
 //! LLVM 23 IR code generator and native/cross-target compiler for Demantoid.
 
 pub mod gpu_codegen;
+pub mod incremental;
 pub mod pipeline;
 
 mod calls;

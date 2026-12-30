@@ -684,9 +684,10 @@ impl LlvmCodegen {
 
         let task_id = self.task_counter;
         self.task_counter += 1;
-        let env_ty_name = format!("%task_env_{task_id}");
-        let node_ty_name = format!("%task_node_{task_id}");
-        let task_fn_name = format!("dm_task_{task_id}");
+        let parent_tag = sanitize_sym(&fctx.llvm_name);
+        let env_ty_name = format!("%task_env_{parent_tag}_{task_id}");
+        let node_ty_name = format!("%task_node_{parent_tag}_{task_id}");
+        let task_fn_name = format!("dm_task_{parent_tag}_{task_id}");
 
         let parent_body = std::mem::take(&mut self.body_ir);
         let parent_allocas = std::mem::take(&mut self.entry_allocas);

@@ -1502,3 +1502,71 @@ end
         .expect_err("overlapping neighbor writes out[i] and out[i + 1] MUST fail data-race check");
     assert!(errs.iter().any(|d| d.code.as_deref() == Some("V0015")));
 }
+
+#[test]
+fn verifier_proof_cache_soundness_and_adversarial_invalidation() {
+    let dir = std::env::temp_dir().join(format!("dm_verify_cache_sound_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = VerifyOptions {
+        cache_dir: Some(dir.clone()),
+        ..VerifyOptions::default()
+    };
+
+    // 1. Valid verified program populates proof cache cleanly
+    let valid_src = r#"
+module ProofCacheSound
+
+verified total def bump(x: Int64) -> r: Int64
+  requires x >= 0 && x <= 100
+  ensures r == x + 1
+  x + 1
+end
+
+verified total def caller(x: Int64) -> r: Int64
+  requires x >= 0 && x <= 100
+  ensures r >= 2
+  bump(x) + 1
+end
+"#;
+    let out1 = verify_program(&check_str(valid_src).unwrap(), &opts)
+        .expect("valid program must verify");
+    assert!(out1.verified);
+    let proof_files: Vec<_> = std::fs::read_dir(dir.join("verify"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(!proof_files.is_empty(), "expected proof cache files on disk");
+
+    // 2. Re-verifying identical program hits cache and passes
+    let out2 = verify_program(&check_str(valid_src).unwrap(), &opts)
+        .expect("cached re-verify must pass");
+    assert_eq!(out1.theorems_proved, out2.theorems_proved);
+
+    // 3. Adversarial negative #1: weaken callee `bump` ensures so `caller`'s postcondition breaks!
+    //    Caller's own code is UNTOUCHED, yet its cached proof MUST be invalidated and FAIL!
+    let broken_callee = r#"
+module ProofCacheSound
+
+verified total def bump(x: Int64) -> r: Int64
+  requires x >= 0 && x <= 100
+  ensures r >= 0
+  x
+end
+
+verified total def caller(x: Int64) -> r: Int64
+  requires x >= 0 && x <= 100
+  ensures r >= 2
+  bump(x) + 1
+end
+"#;
+    verify_program(&check_str(broken_callee).unwrap(), &opts)
+        .expect_err("mutating callee ensures MUST invalidate caller cached proof and FAIL");
+
+    // 4. Adversarial negative #2: corrupt ONLY the body while keeping `ensures r == x + 1`
+    let broken_body = valid_src.replace("\n  x + 1\n", "\n  x + 2\n");
+    assert_ne!(broken_body, valid_src);
+    verify_program(&check_str(&broken_body).unwrap(), &opts)
+        .expect_err("mutating body MUST invalidate proof cache and FAIL");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

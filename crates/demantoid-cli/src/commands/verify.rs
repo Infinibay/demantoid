@@ -7,6 +7,7 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{audit_program, verify_program, VerifyOptions};
 
 use crate::args::{parse_flag_value, resolve_target_spec, try_parse_bench_flag, try_parse_target_arg};
+use crate::cache::resolve_cache_dir;
 use crate::manifest::discover_manifest;
 use crate::util::{cli_error, render_errors};
 
@@ -17,6 +18,7 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
     let mut check_lock: Option<PathBuf> = None;
     let mut suggest = false;
     let mut audit_specs = false;
+    let mut no_cache = false;
     let mut target_spec = TargetSpec::host();
     let mut os_override: Option<TargetOs> = None;
     let mut cfg_test = false;
@@ -45,6 +47,11 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         }
         if args[i] == "--audit-specs" {
             audit_specs = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--no-cache" {
+            no_cache = true;
             i += 1;
             continue;
         }
@@ -190,11 +197,17 @@ pub(crate) fn cmd_verify(args: &[String], std_root: Option<&Path>) -> ExitCode {
         println!("LOCK OK ({actual_hash})");
     }
 
+    let cache_dir = if no_cache || std::env::var("DM_NO_CACHE").ok().as_deref() == Some("1") {
+        None
+    } else {
+        Some(resolve_cache_dir(manifest.as_ref()))
+    };
     let opts = VerifyOptions {
         emit_cert_dir,
         run_verifier: true,
         suggest,
         audit_specs,
+        cache_dir,
     };
 
     match verify_program(&checked, &opts) {

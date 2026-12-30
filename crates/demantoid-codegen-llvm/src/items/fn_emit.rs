@@ -43,7 +43,8 @@ impl LlvmCodegen {
                     }
                     return Ok(());
                 }
-                if !Self::fn_has_yield(f)
+                if !f.modifiers.is_spec
+                    && !Self::fn_has_yield(f)
                     && !self.fn_has_trait_param(f)
                     && f.generics.is_empty()
                     && f.body.is_some()
@@ -100,7 +101,7 @@ impl LlvmCodegen {
                     return Ok(());
                 }
                 for m in &im.methods {
-                    if m.body.is_some() && !Self::fn_has_yield(m) {
+                    if !m.modifiers.is_spec && m.body.is_some() && !Self::fn_has_yield(m) {
                         let sym = format!("dm_{target}__{}", sanitize_sym(&m.name));
                         if self.monomorphized.insert(sym) {
                             self.emit_fn_decl(m, Some(&target), None, &HashMap::new())?;
@@ -163,7 +164,7 @@ impl LlvmCodegen {
                     return Ok(());
                 }
                 for m in &ex.methods {
-                    if m.body.is_some() && !Self::fn_has_yield(m) {
+                    if !m.modifiers.is_spec && m.body.is_some() && !Self::fn_has_yield(m) {
                         let sym = format!("dm_{target}__{}", sanitize_sym(&m.name));
                         if self.monomorphized.insert(sym) {
                             self.emit_fn_decl(m, Some(&target), None, &HashMap::new())?;
@@ -202,6 +203,13 @@ impl LlvmCodegen {
         };
 
         let wrapper_name = format!("dm_{owner}__{}", sanitize_sym(method_name));
+        self.tmp_counter = 0;
+        self.lbl_counter = 0;
+        self.sym_to_module
+            .insert(wrapper_name.clone(), self.current_module.clone());
+        if self.current_module == self.root_module {
+            self.root_fn_syms.insert(wrapper_name.clone());
+        }
         let mut sig_params = Vec::new();
         let mut call_args = Vec::new();
 
@@ -594,6 +602,18 @@ impl LlvmCodegen {
         subst: &HashMap<String, CgTy>,
     ) -> Result<(), Vec<Diagnostic>> {
         let meta = self.build_fn_meta(f, owner, override_name, subst);
+        // Reset per-function SSA/label/helper counters so each emitted function's LLVM IR
+        // is position-independent and deterministic for incremental fragment caching.
+        self.tmp_counter = 0;
+        self.lbl_counter = 0;
+        self.lambda_counter = 0;
+        self.task_counter = 0;
+        self.par_counter = 0;
+        self.sym_to_module
+            .insert(meta.llvm_name.clone(), self.current_module.clone());
+        if self.current_module == self.root_module {
+            self.root_fn_syms.insert(meta.llvm_name.clone());
+        }
         let base_sym = format!("{}__mv_base", meta.llvm_name);
         self.no_direct_reg_fns.insert(meta.llvm_name.clone());
         self.no_direct_reg_fns.insert(base_sym.clone());
@@ -642,6 +662,7 @@ impl LlvmCodegen {
         };
         let mut sig_parts = Vec::new();
         let mut call_args = Vec::new();
+        let mut simd_spills: Vec<(String, String)> = Vec::new();
         if ret_is_agg {
             sig_parts.push("ptr %_ret".to_string());
             call_args.push("ptr %_ret".to_string());
@@ -654,6 +675,14 @@ impl LlvmCodegen {
             if pty.is_aggregate() || *mode == ParamMode::Mut {
                 sig_parts.push(format!("ptr %arg_{pname}"));
                 call_args.push(format!("ptr %arg_{pname}"));
+            } else if matches!(pty, CgTy::SimdVec(_, _)) {
+                // Pass SIMD vectors to feature-specialized `__mv_*` clones via stack pointer so
+                // mismatched caller/callee target-features (e.g. baseline SSE2 -> AVX2 ymm regs)
+                // never hit an x86-64 vector register ABI mismatch.
+                let ll = pty.llvm_name(self.opts.target);
+                sig_parts.push(format!("{ll} %arg_{pname}"));
+                simd_spills.push((pname.clone(), ll));
+                call_args.push(format!("ptr %_mv_p_{pname}"));
             } else {
                 let ll = pty.llvm_name(self.opts.target);
                 sig_parts.push(format!("{ll} %arg_{pname}"));
@@ -674,6 +703,14 @@ impl LlvmCodegen {
         )
         .unwrap();
         writeln!(self.body_ir, "entry:").unwrap();
+        for (pname, ll) in &simd_spills {
+            writeln!(self.body_ir, "  %_mv_p_{pname} = alloca {ll}").unwrap();
+            writeln!(
+                self.body_ir,
+                "  store {ll} %arg_{pname}, ptr %_mv_p_{pname}"
+            )
+            .unwrap();
+        }
         let call_args_str = call_args.join(", ");
         for (idx, (clone_sym, mask)) in variants.iter().enumerate() {
             let hit_lbl = format!("mv_hit_{idx}");
@@ -732,6 +769,18 @@ impl LlvmCodegen {
         target_features: &[String],
     ) -> Result<(), Vec<Diagnostic>> {
         let meta = self.build_fn_meta(f, owner, override_name, subst);
+        // Reset per-function SSA/label/helper counters so each emitted function's LLVM IR
+        // is position-independent and deterministic for incremental fragment caching.
+        self.tmp_counter = 0;
+        self.lbl_counter = 0;
+        self.lambda_counter = 0;
+        self.task_counter = 0;
+        self.par_counter = 0;
+        self.sym_to_module
+            .insert(meta.llvm_name.clone(), self.current_module.clone());
+        if self.current_module == self.root_module {
+            self.root_fn_syms.insert(meta.llvm_name.clone());
+        }
         let ret_is_agg = meta.ret.is_aggregate();
         let fn_key = owner
             .map(|o| format!("{o}::{}", f.name))
@@ -896,12 +945,14 @@ impl LlvmCodegen {
                 sig_parts.push("ptr %self".to_string());
             }
         }
+        let is_mv_clone = override_name.is_some_and(|n| n.contains("__mv_"));
         for (mode, pname, pty) in &meta.params {
             let param_by_val =
                 use_direct_reg && *mode != ParamMode::Mut && self.is_direct_reg_struct(pty);
+            let mv_simd_ptr = is_mv_clone && matches!(pty, CgTy::SimdVec(_, _));
             if param_by_val {
                 sig_parts.push(format!("{} %arg_{pname}", pty.llvm_name(self.opts.target)));
-            } else if pty.is_aggregate() || *mode == ParamMode::Mut {
+            } else if pty.is_aggregate() || *mode == ParamMode::Mut || mv_simd_ptr {
                 if opt_enabled {
                     let mut attrs = Vec::new();
                     if *mode == ParamMode::Mut {
@@ -1218,7 +1269,8 @@ impl LlvmCodegen {
         for (mode, pname, pty) in &meta.params {
             let param_by_val =
                 use_direct_reg && *mode != ParamMode::Mut && self.is_direct_reg_struct(pty);
-            if !param_by_val && (pty.is_aggregate() || *mode == ParamMode::Mut) {
+            let mv_simd_ptr = is_mv_clone && matches!(pty, CgTy::SimdVec(_, _));
+            if !param_by_val && (pty.is_aggregate() || *mode == ParamMode::Mut || mv_simd_ptr) {
                 let slot = LocalSlot {
                     ptr: format!("%arg_{pname}"),
                     ty: pty.clone(),
@@ -1253,6 +1305,9 @@ impl LlvmCodegen {
         let emit_rt_contracts = self.should_emit_runtime_contracts(f.modifiers.is_verified);
         if emit_rt_contracts && !f.contracts.is_empty() {
             for c in &f.contracts {
+                if self.expr_uses_spec_fn(&c.expr) {
+                    continue;
+                }
                 if matches!(c.kind, ContractKind::Requires) {
                     let v = self.emit_expr(&c.expr, &mut fctx);
                     self.emit_contract_assert("requires", &f.name, &v);
@@ -1543,6 +1598,61 @@ impl LlvmCodegen {
     }
 
     #[inline]
+    pub(crate) fn expr_uses_spec_fn(&self, expr: &Expr) -> bool {
+        if self.spec_fn_names.is_empty() {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Ident(name) => self.spec_fn_names.contains(name),
+            ExprKind::FieldAccess { base, field, .. } => {
+                self.spec_fn_names.contains(field) || self.expr_uses_spec_fn(base)
+            }
+            ExprKind::Call { callee, args, .. } => {
+                self.expr_uses_spec_fn(callee)
+                    || args.iter().any(|a| self.expr_uses_spec_fn(&a.value))
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.expr_uses_spec_fn(left) || self.expr_uses_spec_fn(right)
+            }
+            ExprKind::Unary { expr: e, .. } | ExprKind::Spread(e) => self.expr_uses_spec_fn(e),
+            ExprKind::Index { base, index } => {
+                self.expr_uses_spec_fn(base) || self.expr_uses_spec_fn(index)
+            }
+            ExprKind::Forall { domain, body, .. } => {
+                self.expr_uses_spec_fn(domain) || self.expr_uses_spec_fn(body)
+            }
+            ExprKind::Range { start, end, .. } => {
+                start.as_deref().is_some_and(|e| self.expr_uses_spec_fn(e))
+                    || end.as_deref().is_some_and(|e| self.expr_uses_spec_fn(e))
+            }
+            ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
+                es.iter().any(|e| self.expr_uses_spec_fn(e))
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                elsifs,
+                else_branch,
+            } => {
+                let cond_uses = match cond.as_ref() {
+                    IfCond::Expr(e) | IfCond::Binding { value: e, .. } => self.expr_uses_spec_fn(e),
+                };
+                cond_uses
+                    || then_branch.iter().any(|s| matches!(&s.kind, StmtKind::Expr(e) if self.expr_uses_spec_fn(e)))
+                    || elsifs.iter().any(|(c, b)| {
+                        let cu = match c {
+                            IfCond::Expr(e) | IfCond::Binding { value: e, .. } => self.expr_uses_spec_fn(e),
+                        };
+                        cu || b.iter().any(|s| matches!(&s.kind, StmtKind::Expr(e) if self.expr_uses_spec_fn(e)))
+                    })
+                    || else_branch.as_ref().is_some_and(|b| {
+                        b.iter().any(|s| matches!(&s.kind, StmtKind::Expr(e) if self.expr_uses_spec_fn(e)))
+                    })
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn should_emit_runtime_contracts(&self, is_verified: bool) -> bool {
         if self.opts.retain_guards {
             return true;

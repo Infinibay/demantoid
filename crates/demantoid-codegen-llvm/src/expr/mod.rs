@@ -1747,9 +1747,9 @@ impl LlvmCodegen {
 
         let idx_ty = if start.as_deref().is_none_or(is_untyped_int_lit) && end_raw.ty.is_int() {
             end_raw.ty.clone()
-        } else if end.as_deref().is_some_and(is_untyped_int_lit) && start_raw.ty.is_int() {
-            start_raw.ty.clone()
-        } else if start_raw.ty == end_raw.ty && start_raw.ty.is_int() {
+        } else if (end.as_deref().is_some_and(is_untyped_int_lit) || start_raw.ty == end_raw.ty)
+            && start_raw.ty.is_int()
+        {
             start_raw.ty.clone()
         } else if start_raw.ty.is_unsigned() && end_raw.ty.is_unsigned() {
             if start_raw.ty.int_bits().max(end_raw.ty.int_bits()) > 64 {

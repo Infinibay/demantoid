@@ -42,14 +42,17 @@ impl LlvmCodegen {
 
         let lambda_id = self.lambda_counter;
         self.lambda_counter += 1;
-        let llvm_name = format!("__dm_lambda_{lambda_id}");
+        let parent_tag = sanitize_sym(&outer_fctx.llvm_name);
+        let llvm_name = format!("__dm_lambda_{parent_tag}_{lambda_id}");
 
         let saved_body = std::mem::take(&mut self.body_ir);
         let saved_allocas = std::mem::take(&mut self.entry_allocas);
         let saved_tmp = self.tmp_counter;
         let saved_lbl = self.lbl_counter;
+        let saved_lambda = self.lambda_counter;
         self.tmp_counter = 0;
         self.lbl_counter = 0;
+        self.lambda_counter = 0;
 
         let initial_ret = explicit_or_exp_ret.clone().unwrap_or(CgTy::I64);
         let mut lctx = FnEmitCtx {
@@ -196,6 +199,7 @@ impl LlvmCodegen {
         let lambda_allocas = std::mem::replace(&mut self.entry_allocas, saved_allocas);
         self.tmp_counter = saved_tmp;
         self.lbl_counter = saved_lbl;
+        self.lambda_counter = saved_lambda;
 
         writeln!(
             self.outlined_fns,

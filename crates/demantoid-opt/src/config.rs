@@ -259,6 +259,9 @@ pub struct OptStats {
     pub ir_lines_after: usize,
     pub ast_opt_ms: u64,
     pub llvm_opt_ms: u64,
+    pub cgu_total: usize,
+    pub cgu_cached: usize,
+    pub cgu_compiled: usize,
 }
 
 impl OptStats {
@@ -391,6 +394,12 @@ impl OptStats {
         out.push_str("--- Backend & IR ---\n");
         out.push_str(&format!("  {:<28} {}\n", "Intrinsics lowered:", self.intrinsics_lowered));
         out.push_str(&format!("  {:<28} {}\n", "LLVM IR lines:", ir_delta));
+        if self.cgu_total > 0 {
+            out.push_str(&format!(
+                "  {:<28} {} total ({} cached, {} compiled)\n",
+                "Incremental CGUs:", self.cgu_total, self.cgu_cached, self.cgu_compiled
+            ));
+        }
         out.push_str(&format!(
             "  {:<28} ast={}ms, llvm={}ms (total={}ms)\n",
             "Timing:",

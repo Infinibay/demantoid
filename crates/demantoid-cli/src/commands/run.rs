@@ -7,7 +7,10 @@ use demantoid_typeck::load_and_check_with_cfg;
 use demantoid_verify::{verify_program, VerifyOptions};
 
 use crate::args::{try_parse_bench_flag, OptOverrides};
-use crate::cache::{cache_bin_path, compute_build_key, store_cached_binary};
+use crate::cache::{
+    compute_artifact_key, get_verified_cached_binary, resolve_cache_dir, store_cached_binary,
+    BuildKeyInput,
+};
 use crate::manifest::{discover_manifest, ensure_git_deps};
 use crate::util::{cli_error, make_unique_temp_bin, nonzero_exit_code, render_errors, CliTempFile};
 
@@ -166,6 +169,50 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
     };
 
     let host_target = TargetSpec::host();
+    let cache_dir = resolve_cache_dir(manifest.as_ref());
+    let use_cache = !opt_overrides.no_cache;
+    let mut opts = opt_overrides.to_codegen_options(
+        OptLevel::O1,
+        host_target,
+        verified_gate,
+        link_libs,
+        link_dirs,
+        c_sources,
+    );
+    opts.source_file = Some(PathBuf::from(&path));
+
+    // Ultra-fast Level-1 whole-binary cache check BEFORE parsing/typechecking when unchanged
+    let can_use_cache = use_cache
+        && !opts.emit_opt_report
+        && opt_overrides.emit_asm.is_none();
+    let cache_key = if can_use_cache {
+        compute_artifact_key(&BuildKeyInput {
+            source_path: Path::new(&path),
+            opts: &opts,
+            verified_gate,
+            cfg_test,
+            cfg_bench,
+            cfg_bench_name: cfg_bench_name.as_deref(),
+            rt_path: rt,
+            std_root,
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref key) = cache_key {
+        if let Some(cached) = get_verified_cached_binary(&cache_dir, key) {
+            return match Command::new(&cached).args(&pass_args).status() {
+                Ok(st) if st.success() => ExitCode::SUCCESS,
+                Ok(st) => nonzero_exit_code(st.code()),
+                Err(e) => {
+                    eprintln!("error: failed to run cached binary: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
+
     let checked = match load_and_check_with_cfg(
         Path::new(&path),
         std_root,
@@ -183,7 +230,11 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
     };
 
     if verified_gate {
-        if let Err(diags) = verify_program(&checked, &VerifyOptions::default()) {
+        let v_opts = VerifyOptions {
+            cache_dir: if use_cache { Some(cache_dir.clone()) } else { None },
+            ..VerifyOptions::default()
+        };
+        if let Err(diags) = verify_program(&checked, &v_opts) {
             let count = diags.len();
             render_errors(&path, &diags);
             eprintln!(
@@ -196,59 +247,13 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
         }
     }
 
-    let mut opts = opt_overrides.to_codegen_options(
-        OptLevel::O1,
-        host_target,
-        verified_gate,
-        link_libs,
-        link_dirs,
-        c_sources,
-    );
-    opts.source_file = Some(PathBuf::from(&path));
-
-    // Fast incremental path: reuse cached native binary from `.dm-cache/` when unchanged
-    let cache_root = manifest
-        .as_ref()
-        .map(|m| m.root_dir.clone())
-        .unwrap_or_else(std::env::temp_dir);
-    let can_use_cache = !opts.emit_opt_report
-        && opt_overrides.emit_asm.is_none()
-        && !cfg_test
-        && !cfg_bench;
-    let cache_key = if can_use_cache {
-        compute_build_key(
-            Path::new(&path),
-            opts.opt_level.as_flag(),
-            host_target.triple(),
-            verified_gate,
-            opts.runtime_contracts,
-            &opts.link_libs,
-            &opts.link_dirs,
-            &opts.c_sources,
-            rt,
-        )
-    } else {
-        None
-    };
-
-    if let Some(ref key) = cache_key {
-        let cached = cache_bin_path(&cache_root, key);
-        if cached.is_file() {
-            return match Command::new(&cached).args(&pass_args).status() {
-                Ok(st) if st.success() => ExitCode::SUCCESS,
-                Ok(st) => nonzero_exit_code(st.code()),
-                Err(e) => {
-                    eprintln!("error: failed to run cached binary: {e}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-    }
-
     let tmp_guard = CliTempFile(make_unique_temp_bin("dm_run"));
     let tmp_bin = tmp_guard.0.clone();
     let emit = opt_overrides.emit_targets(&tmp_bin);
-    let pipeline_opts = opt_overrides.to_pipeline_options();
+    let mut pipeline_opts = opt_overrides.to_pipeline_options();
+    if use_cache && pipeline_opts.cache_dir.is_none() {
+        pipeline_opts.cache_dir = Some(cache_dir.clone());
+    }
 
     let stats = match pipeline::with_pipeline_options(pipeline_opts, || {
         compile_to_native_full(&checked, &opts, rt, &emit)
@@ -260,7 +265,13 @@ pub(crate) fn cmd_run(args: &[String], std_root: Option<&Path>, rt_path: Option<
         }
     };
     if let Some(ref key) = cache_key {
-        store_cached_binary(&cache_root, key, &tmp_bin);
+        store_cached_binary(&cache_dir, key, &tmp_bin);
+    }
+    if opt_overrides.cache_stats && stats.cgu_total > 0 {
+        eprintln!(
+            "[cache] incremental: {}/{} fragments cached, {} compiled ({}ms)",
+            stats.cgu_cached, stats.cgu_total, stats.cgu_compiled, stats.llvm_opt_ms
+        );
     }
     if opts.emit_opt_report {
         print!("{}", stats.format_report(&opts.to_opt_config()));

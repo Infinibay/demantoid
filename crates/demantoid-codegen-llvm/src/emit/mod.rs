@@ -130,25 +130,39 @@ pub fn emit_llvm_ir(
     emit_llvm_ir_with_stats(checked, opts).map(|(ir, _)| ir)
 }
 
-pub fn emit_llvm_ir_with_stats(
-    checked: &CheckedProgram,
-    opts: &CodegenOptions,
-) -> Result<(String, OptStats), Vec<Diagnostic>> {
-    let (ir, stats, _) = emit_llvm_ir_with_exports(checked, opts)?;
-    Ok((ir, stats))
+struct EmittedProgramIr {
+    ir: String,
+    stats: OptStats,
+    exported_syms: Vec<String>,
+    root_fn_syms: HashSet<String>,
+    sym_to_module: HashMap<String, String>,
 }
 
 fn emit_llvm_ir_with_exports(
     checked: &CheckedProgram,
     opts: &CodegenOptions,
-) -> Result<(String, OptStats, Vec<String>), Vec<Diagnostic>> {
+) -> Result<EmittedProgramIr, Vec<Diagnostic>> {
     let opt_cfg = opts.to_opt_config();
     let (opt_checked, analysis, stats) = demantoid_opt::optimize_program(checked, &opt_cfg);
     let mut cg = LlvmCodegen::new(&opt_checked, opts.clone(), analysis, stats);
     let ir = cg.generate()?;
     let mut exported_syms: Vec<String> = cg.exported_fn_syms.into_iter().collect();
     exported_syms.sort();
-    Ok((ir, cg.stats, exported_syms))
+    Ok(EmittedProgramIr {
+        ir,
+        stats: cg.stats,
+        exported_syms,
+        root_fn_syms: cg.root_fn_syms,
+        sym_to_module: cg.sym_to_module,
+    })
+}
+
+pub fn emit_llvm_ir_with_stats(
+    checked: &CheckedProgram,
+    opts: &CodegenOptions,
+) -> Result<(String, OptStats), Vec<Diagnostic>> {
+    let emitted = emit_llvm_ir_with_exports(checked, opts)?;
+    Ok((emitted.ir, emitted.stats))
 }
 
 pub fn compile_to_native_full(
@@ -157,7 +171,13 @@ pub fn compile_to_native_full(
     runtime_c_path: &Path,
     emit: &EmitTargets<'_>,
 ) -> Result<OptStats, Vec<Diagnostic>> {
-    let (raw_ir, mut stats, exported_syms) = emit_llvm_ir_with_exports(checked, opts)?;
+    let EmittedProgramIr {
+        ir: raw_ir,
+        mut stats,
+        exported_syms,
+        root_fn_syms,
+        sym_to_module,
+    } = emit_llvm_ir_with_exports(checked, opts)?;
 
     let cfg_ctx = opts
         .target_spec()
@@ -183,6 +203,8 @@ pub fn compile_to_native_full(
         exported_syms,
         linker_script: opts.linker_script.clone(),
         debug_info: opts.debug_info,
+        root_fn_syms,
+        sym_to_module,
     };
 
     pipeline::run_llvm_pipeline(&raw_ir, &opts.to_opt_config(), &link_cfg, emit, &mut stats)?;
@@ -255,6 +277,9 @@ pub(crate) struct LlvmCodegen {
     pub(crate) all_modules: Vec<(String, bool, Vec<Item>)>, // (mod_name, is_imported, items)
     pub(crate) import_aliases: HashMap<String, String>,     // alias -> mod_name
     pub(crate) current_module: String,
+    pub(crate) root_module: String,
+    pub(crate) root_fn_syms: HashSet<String>,
+    pub(crate) sym_to_module: HashMap<String, String>,
     pub(crate) consts: HashMap<String, i64>,
     pub(crate) statics: HashMap<String, (String, CgTy, bool)>,
     pub(crate) const_decls: HashMap<String, (TypeExpr, Expr)>,
@@ -275,6 +300,7 @@ pub(crate) struct LlvmCodegen {
     pub(crate) fn_metas: HashMap<String, FnMeta>,
     pub(crate) module_fn_metas: HashMap<(String, String), FnMeta>,
     pub(crate) method_metas: HashMap<(String, String), FnMeta>,
+    pub(crate) spec_fn_names: HashSet<String>,
     pub(crate) block_fns: HashMap<String, (String, FnDecl)>,
     pub(crate) module_block_fns: HashMap<(String, String), FnDecl>,
     pub(crate) block_methods: HashMap<(String, String), (String, FnDecl)>,
@@ -449,7 +475,10 @@ impl LlvmCodegen {
             all_items,
             all_modules,
             import_aliases: checked.import_aliases.clone(),
-            current_module: main_mod,
+            current_module: main_mod.clone(),
+            root_module: main_mod,
+            root_fn_syms: HashSet::new(),
+            sym_to_module: HashMap::new(),
             consts: HashMap::new(),
             statics: HashMap::new(),
             const_decls,
@@ -470,6 +499,7 @@ impl LlvmCodegen {
             fn_metas: HashMap::new(),
             module_fn_metas: HashMap::new(),
             method_metas: HashMap::new(),
+            spec_fn_names: HashSet::new(),
             block_fns: HashMap::new(),
             module_block_fns: HashMap::new(),
             block_methods: HashMap::new(),
@@ -580,10 +610,21 @@ impl LlvmCodegen {
         if let Some(cached) = self.str_cache.get(s) {
             return cached.clone();
         }
-        let id = self.str_counter;
-        self.str_counter += 1;
-        let name = format!("@.str.{id}");
+        // Deterministic 128-bit FNV-1a content hash so editing strings in one function
+        // never renumbers string constants referenced by any other function.
         let bytes = s.as_bytes();
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 ^= b as u64;
+        }
+        h1 ^= bytes.len() as u64;
+        h2 ^= (bytes.len() as u64).rotate_left(17);
+        self.str_counter += 1;
+        let name = format!("@.str.{h1:016x}{h2:016x}");
         let mut escaped = String::new();
         for &b in bytes {
             if b.is_ascii_graphic() && b != b'"' && b != b'\\' {
@@ -730,6 +771,8 @@ impl LlvmCodegen {
                 self.stamp_ir_slice_with_dbg(main_body_start, loc);
             }
             writeln!(self.body_ir, "}}").unwrap();
+            self.root_fn_syms.insert("main".to_string());
+            self.sym_to_module.insert("main".to_string(), self.root_module.clone());
             }
         }
 

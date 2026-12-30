@@ -1,10 +1,96 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use demantoid_ast::*;
 use demantoid_parser::parse_str;
 
 use crate::{Checker, CheckedProgram};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ParsedAstCacheKey {
+    canon_path: PathBuf,
+    file_len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    cfg_key: String,
+}
+
+static PARSED_AST_CACHE: OnceLock<Mutex<HashMap<ParsedAstCacheKey, Program>>> = OnceLock::new();
+
+fn cfg_cache_key(cfg: &CfgContext) -> String {
+    format!(
+        "{:?}|{}|{}|{}|{:?}",
+        cfg.os,
+        cfg.arch,
+        cfg.freestanding,
+        cfg.test,
+        (&cfg.bench, &cfg.bench_name, cfg.no_alloc)
+    )
+}
+
+fn parse_file_cached(
+    file_path: &Path,
+    cfg: &CfgContext,
+    attach_file_to_diags: bool,
+) -> Result<Program, Vec<Diagnostic>> {
+    let canon = file_path.canonicalize().unwrap_or_else(|_| file_path.to_path_buf());
+    let cache_key = std::fs::metadata(&canon).ok().and_then(|meta| {
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))?;
+        Some(ParsedAstCacheKey {
+            canon_path: canon,
+            file_len: meta.len(),
+            mtime_secs: secs,
+            mtime_nanos: nanos,
+            cfg_key: cfg_cache_key(cfg),
+        })
+    });
+
+    if let Some(ref key) = cache_key {
+        let cache = PARSED_AST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(prog) = guard.get(key) {
+                return Ok(prog.clone());
+            }
+        }
+    }
+
+    let src = std::fs::read_to_string(file_path).map_err(|e| {
+        vec![Diagnostic::new(
+            format!("failed to read `{}`: {e}", file_path.display()),
+            Span::default(),
+        )
+        .with_code("T0013")
+        .with_label("could not read source file")
+        .with_help("verify that the file path exists and has read permissions")]
+    })?;
+    let mut parsed = parse_str(&src).map_err(|ds| {
+        if attach_file_to_diags {
+            ds.into_iter().map(|d| d.with_file(file_path)).collect()
+        } else {
+            ds
+        }
+    })?;
+    filter_cfg(&mut parsed, cfg);
+
+    if let Some(key) = cache_key {
+        let cache = PARSED_AST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            // Keep memory bounded during long-running watch/LSP sessions
+            if guard.len() >= 1024 {
+                guard.clear();
+            }
+            guard.insert(key, parsed.clone());
+        }
+    }
+
+    Ok(parsed)
+}
 
 pub fn load_and_check(
     source_path: &Path,
@@ -18,17 +104,7 @@ pub fn load_and_check_with_cfg(
     std_root: Option<&Path>,
     cfg: &CfgContext,
 ) -> Result<CheckedProgram, Vec<Diagnostic>> {
-    let src = std::fs::read_to_string(source_path).map_err(|e| {
-        vec![Diagnostic::new(
-            format!("failed to read `{}`: {e}", source_path.display()),
-            Span::default(),
-        )
-        .with_code("T0013")
-        .with_label("could not read source file")
-        .with_help("verify that the file path exists and has read permissions")]
-    })?;
-    let mut program = parse_str(&src)?;
-    filter_cfg(&mut program, cfg);
+    let program = parse_file_cached(source_path, cfg, false)?;
 
     let mut imported_programs = Vec::new();
     let mut imported_paths = Vec::new();
@@ -130,21 +206,7 @@ fn collect_imports(
             let eff_alias = alias.clone().unwrap_or_else(|| default_alias.clone());
             let joined_path = path.join(".");
             if visited.insert(canon.clone()) {
-                let src = std::fs::read_to_string(&file_path).map_err(|e| {
-                    vec![Diagnostic::new(
-                        format!("failed to read import `{}`: {e}", file_path.display()),
-                        *span,
-                    )
-                    .with_code("T0013")
-                    .with_label("could not read imported file")
-                    .with_help("verify that the imported `.dm` file is readable")]
-                })?;
-                let mut parsed = parse_str(&src).map_err(|ds| {
-                    ds.into_iter()
-                        .map(|d| d.with_file(&file_path))
-                        .collect::<Vec<_>>()
-                })?;
-                filter_cfg(&mut parsed, cfg);
+                let mut parsed = parse_file_cached(&file_path, cfg, true)?;
                 let base_mod_name = parsed
                     .module
                     .clone()

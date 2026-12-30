@@ -140,6 +140,11 @@ declare void @free(ptr) #0
 
     pub(crate) fn emit_single_trait_mock_method(&mut self, trait_name: &str, mock_struct: &str, m: &FnDecl) {
         let meta = self.build_fn_meta(m, Some(mock_struct), None, &HashMap::new());
+        self.tmp_counter = 0;
+        self.lbl_counter = 0;
+        self.sym_to_module
+            .insert(meta.llvm_name.clone(), self.root_module.clone());
+        self.root_fn_syms.insert(meta.llvm_name.clone());
         let ret_is_agg = meta.ret.is_aggregate();
         let ret_ll = if ret_is_agg || matches!(meta.ret, CgTy::Void) {
             "void".to_string()

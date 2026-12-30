@@ -105,6 +105,8 @@ pub(crate) struct OptOverrides {
     emit_relocs: bool,
     rt_lto: bool,
     debug_info: Option<bool>,
+    pub(crate) no_cache: bool,
+    pub(crate) cache_stats: bool,
 }
 
 impl OptOverrides {
@@ -179,6 +181,16 @@ impl OptOverrides {
             }
             "--rt-lto" => {
                 self.rt_lto = true;
+                *i += 1;
+                return Ok(true);
+            }
+            "--no-cache" => {
+                self.no_cache = true;
+                *i += 1;
+                return Ok(true);
+            }
+            "--cache-stats" => {
+                self.cache_stats = true;
                 *i += 1;
                 return Ok(true);
             }
@@ -386,6 +398,8 @@ impl OptOverrides {
             pgo_mode,
             emit_relocs: self.emit_relocs,
             rt_bitcode_lto: self.rt_lto || env_opts.rt_bitcode_lto,
+            cache_dir: env_opts.cache_dir,
+            disable_cache: self.no_cache || env_opts.disable_cache,
         }
     }
 }

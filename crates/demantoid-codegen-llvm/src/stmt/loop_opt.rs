@@ -3038,8 +3038,9 @@ impl LlvmCodegen {
 
         let par_id = self.par_counter;
         self.par_counter += 1;
-        let chunk_fn_name = format!("dm_par_chunk_{par_id}");
-        let env_ty_name = format!("%par_env_{par_id}");
+        let parent_tag = sanitize_sym(&fctx.llvm_name);
+        let chunk_fn_name = format!("dm_par_chunk_{parent_tag}_{par_id}");
+        let env_ty_name = format!("%par_env_{parent_tag}_{par_id}");
 
         // Outline `@dm_par_chunk_<id>(i64 %lo, i64 %hi, ptr %env)`
         let parent_body = std::mem::take(&mut self.body_ir);

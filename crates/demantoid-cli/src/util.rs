@@ -127,7 +127,7 @@ pub(crate) fn cli_error(code: &str, msg: &str, help: Option<&str>) {
 pub(crate) fn suggest_subcommand(unknown: &str) -> Option<&'static str> {
     const SUBCOMMANDS: &[&str] = &[
         "parse", "check", "verify", "audit", "build", "run", "bench", "fmt", "fix", "doc", "repl",
-        "init", "test", "lsp",
+        "init", "test", "cache", "lsp",
     ];
     let mut best: Option<(&'static str, usize)> = None;
     for &cand in SUBCOMMANDS {

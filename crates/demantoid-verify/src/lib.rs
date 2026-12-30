@@ -10,9 +10,12 @@ pub mod vir;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, UNIX_EPOCH};
 
 use demantoid_ast::*;
 use demantoid_typeck::CheckedProgram;
@@ -33,6 +36,8 @@ pub struct VerifyOptions {
     pub run_verifier: bool,
     pub suggest: bool,
     pub audit_specs: bool,
+    /// Optional `.dm-cache/` directory for sound per-obligation proof caching.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for VerifyOptions {
@@ -42,6 +47,7 @@ impl Default for VerifyOptions {
             run_verifier: true,
             suggest: false,
             audit_specs: false,
+            cache_dir: None,
         }
     }
 }
@@ -130,8 +136,53 @@ pub fn verify_program(
 
     let mut proved = 0usize;
     let mut raw_failures: Vec<FailedObligation<'_>> = Vec::new();
+    let cache_dir = opts.cache_dir.as_deref();
 
-    for ob in &vir_mod.obligations {
+    // Prove obligations in parallel when there are >= 4 obligations, with sound
+    // per-obligation proof caching keyed on the exact obligation + transitive spec closure
+    // + compiler binary fingerprint.
+    let proof_results: Vec<(usize, ProofResult)> = if vir_mod.obligations.len() >= 4 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(vir_mod.obligations.len());
+        let next_idx = AtomicUsize::new(0);
+        let collected: Mutex<Vec<(usize, ProofResult)>> =
+            Mutex::new(Vec::with_capacity(vir_mod.obligations.len()));
+        let vir_ref = &vir_mod;
+        let next_ref = &next_idx;
+        let col_ref = &collected;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(move || loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= vir_ref.obligations.len() {
+                        break;
+                    }
+                    let ob = &vir_ref.obligations[idx];
+                    let res = prove_obligation_cached(vir_ref, ob, cache_dir);
+                    col_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((idx, res));
+                });
+            }
+        });
+        let mut v = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+        v.sort_by_key(|(idx, _)| *idx);
+        v
+    } else {
+        vir_mod
+            .obligations
+            .iter()
+            .enumerate()
+            .map(|(idx, ob)| (idx, prove_obligation_cached(&vir_mod, ob, cache_dir)))
+            .collect()
+    };
+
+    for (idx, res) in proof_results {
+        let ob = &vir_mod.obligations[idx];
         let kind_label = match &ob.kind {
             ObligationKind::DivSafe => "division safety".to_string(),
             ObligationKind::CallRequires { callee } => {
@@ -159,7 +210,7 @@ pub fn verify_program(
             }
         };
 
-        match prove_obligation(&vir_mod, ob) {
+        match res {
             ProofResult::Proved { branches } => {
                 proved += 1;
                 writeln!(
@@ -682,5 +733,221 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         write!(hex, "{word:08x}").unwrap();
     }
     hex
+}
+
+// ============================================================================
+// Sound Per-Obligation Verification Proof Cache (`.dm-cache/verify/`)
+// ============================================================================
+
+const VERIFY_CACHE_SCHEMA: &str = "dm-inc-v1";
+static VERIFY_EXE_FP: OnceLock<String> = OnceLock::new();
+static VERIFY_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn verifier_exe_fingerprint() -> &'static str {
+    VERIFY_EXE_FP.get_or_init(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return "unknown".to_string();
+        };
+        let Ok(meta) = std::fs::metadata(&exe) else {
+            return "unknown".to_string();
+        };
+        let (secs, nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        format!("{}:{secs}:{nanos}", meta.len())
+    })
+}
+
+fn collect_fn_calls_in_vir(expr: &VirExpr, out: &mut BTreeSet<String>) {
+    match expr {
+        VirExpr::Int(_) | VirExpr::Bool(_) | VirExpr::Unit | VirExpr::Var(_) | VirExpr::Opaque(_) => {}
+        VirExpr::Neg(a) | VirExpr::Not(a) | VirExpr::IsVariant { expr: a, .. } | VirExpr::CtorArg { expr: a, .. } => {
+            collect_fn_calls_in_vir(a, out);
+        }
+        VirExpr::Add(a, b)
+        | VirExpr::Sub(a, b)
+        | VirExpr::Mul(a, b)
+        | VirExpr::TDiv(a, b)
+        | VirExpr::TMod(a, b)
+        | VirExpr::BitAnd(a, b)
+        | VirExpr::BitOr(a, b)
+        | VirExpr::BitXor(a, b)
+        | VirExpr::Shl(a, b)
+        | VirExpr::Shr(a, b)
+        | VirExpr::Eq(a, b)
+        | VirExpr::Ne(a, b)
+        | VirExpr::Lt(a, b)
+        | VirExpr::Le(a, b)
+        | VirExpr::Gt(a, b)
+        | VirExpr::Ge(a, b)
+        | VirExpr::And(a, b)
+        | VirExpr::Or(a, b)
+        | VirExpr::Implies(a, b)
+        | VirExpr::Select { array: a, index: b }
+        | VirExpr::CountBool { array: a, len: b, .. }
+        | VirExpr::SeqSum { array: a, len: b, .. } => {
+            collect_fn_calls_in_vir(a, out);
+            collect_fn_calls_in_vir(b, out);
+        }
+        VirExpr::Ite(c, t, e) => {
+            collect_fn_calls_in_vir(c, out);
+            collect_fn_calls_in_vir(t, out);
+            collect_fn_calls_in_vir(e, out);
+        }
+        VirExpr::Let { val, body, .. } => {
+            collect_fn_calls_in_vir(val, out);
+            collect_fn_calls_in_vir(body, out);
+        }
+        VirExpr::Field { base, .. } => collect_fn_calls_in_vir(base, out),
+        VirExpr::StructUpdate { base, updates } => {
+            collect_fn_calls_in_vir(base, out);
+            for (_, v) in updates {
+                collect_fn_calls_in_vir(v, out);
+            }
+        }
+        VirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_fn_calls_in_vir(v, out);
+            }
+        }
+        VirExpr::Ctor { args, .. } => {
+            for a in args {
+                collect_fn_calls_in_vir(a, out);
+            }
+        }
+        VirExpr::Store { array, index, value } => {
+            collect_fn_calls_in_vir(array, out);
+            collect_fn_calls_in_vir(index, out);
+            collect_fn_calls_in_vir(value, out);
+        }
+        VirExpr::ForallRange { lo, hi, body, .. } => {
+            collect_fn_calls_in_vir(lo, out);
+            collect_fn_calls_in_vir(hi, out);
+            collect_fn_calls_in_vir(body, out);
+        }
+        VirExpr::FnCall { name, args } => {
+            out.insert(name.clone());
+            for a in args {
+                collect_fn_calls_in_vir(a, out);
+            }
+        }
+    }
+}
+
+fn compute_obligation_cache_key(
+    vir_mod: &crate::vir::VirModule,
+    ob: &VirObligation,
+) -> String {
+    // Collect transitive closure of all `VirFnSummary` entries referenced by this obligation
+    // so editing an unrelated function never invalidates this obligation's proof, while editing
+    // ANY transitively called function's contract or pure body immediately invalidates it.
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut seeds = BTreeSet::new();
+    for a in &ob.assumptions {
+        collect_fn_calls_in_vir(a, &mut seeds);
+    }
+    collect_fn_calls_in_vir(&ob.goal, &mut seeds);
+    for s in seeds {
+        if visited.insert(s.clone()) {
+            queue.push_back(s);
+        }
+    }
+    while let Some(fname) = queue.pop_front() {
+        if let Some(summary) = vir_mod.functions.get(&fname) {
+            let mut next = BTreeSet::new();
+            for r in &summary.param_refinements {
+                collect_fn_calls_in_vir(r, &mut next);
+            }
+            for r in &summary.requires {
+                collect_fn_calls_in_vir(r, &mut next);
+            }
+            for e in &summary.ensures {
+                collect_fn_calls_in_vir(e, &mut next);
+            }
+            if let Some(ref body) = summary.pure_body {
+                collect_fn_calls_in_vir(body, &mut next);
+            }
+            for n in next {
+                if visited.insert(n.clone()) {
+                    queue.push_back(n);
+                }
+            }
+        }
+    }
+
+    let mut payload = String::with_capacity(512);
+    let _ = writeln!(payload, "schema={VERIFY_CACHE_SCHEMA}");
+    let _ = writeln!(payload, "version={}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(payload, "compiler_fp={}", verifier_exe_fingerprint());
+    let _ = writeln!(payload, "kind={:?}", ob.kind);
+    let _ = writeln!(payload, "params={:?}", ob.params);
+    let _ = writeln!(payload, "assumptions={:?}", ob.assumptions);
+    let _ = writeln!(payload, "goal={:?}", ob.goal);
+    for fname in &visited {
+        if let Some(summary) = vir_mod.functions.get(fname) {
+            let _ = writeln!(payload, "fn:{fname}={summary:?}");
+        }
+    }
+    sha256_hex(payload.as_bytes())
+}
+
+fn prove_obligation_cached(
+    vir_mod: &crate::vir::VirModule,
+    ob: &VirObligation,
+    cache_dir: Option<&Path>,
+) -> ProofResult {
+    let Some(cdir) = cache_dir else {
+        return prove_obligation(vir_mod, ob);
+    };
+    let key = compute_obligation_cache_key(vir_mod, ob);
+    let vdir = cdir.join("verify");
+    let proof_file = vdir.join(format!("proof_{}.ok", &key[..32]));
+    let expected_fp = verifier_exe_fingerprint();
+
+    if let Ok(text) = std::fs::read_to_string(&proof_file) {
+        let mut schema_ok = false;
+        let mut fp_ok = false;
+        let mut key_ok = false;
+        let mut branches: Option<usize> = None;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "schema" => schema_ok = v.trim() == VERIFY_CACHE_SCHEMA,
+                    "compiler_fp" => fp_ok = v.trim() == expected_fp,
+                    "key" => key_ok = v.trim() == key,
+                    "branches" => branches = v.trim().parse().ok(),
+                    _ => {}
+                }
+            }
+        }
+        if schema_ok && fp_ok && key_ok {
+            if let Some(b) = branches {
+                return ProofResult::Proved { branches: b };
+            }
+        }
+    }
+
+    let res = prove_obligation(vir_mod, ob);
+    if let ProofResult::Proved { branches } = res {
+        if std::fs::create_dir_all(&vdir).is_ok() {
+            let content = format!(
+                "schema={VERIFY_CACHE_SCHEMA}\ncompiler_version={}\ncompiler_fp={expected_fp}\nkey={key}\nfn_name={}\nbranches={branches}\n",
+                env!("CARGO_PKG_VERSION"),
+                ob.fn_name,
+            );
+            let seq = VERIFY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = vdir.join(format!("proof_{}.tmp.{}.{seq}", &key[..16], std::process::id()));
+            if std::fs::write(&tmp, content.as_bytes()).is_ok()
+                && std::fs::rename(&tmp, &proof_file).is_err()
+            {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+    res
 }
 
